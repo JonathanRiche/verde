@@ -1879,6 +1879,9 @@ const ChatTurn = struct {
     status: ChatTurnStatus = .running,
     consumed: bool = false,
     worker_done: bool = false,
+    // Durable completion may precede parent delivery. GC must not join a
+    // worker under the daemon lock until it has finished using that lock.
+    worker_exited: bool = false,
     /// True from turn acceptance (when the store is open) until the store
     /// receipt returns, so consume cannot race a pre-commit terminal status.
     durability_pending: bool = false,
@@ -2634,7 +2637,7 @@ pub const Daemon = struct {
             const turn = self.chat_turns.items[index];
             lockTurn(turn);
             // Never drop a turn while its store commit is still in flight.
-            const remove = turn.consumed and turn.worker_done and !turn.durability_pending;
+            const remove = turn.consumed and chatTurnCanReclaim(turn);
             turn.mutex.unlock();
             if (remove) {
                 self.chat_turns.orderedRemove(index).deinit(self.allocator);
@@ -7480,7 +7483,7 @@ pub const Daemon = struct {
                     "turn durability is still pending",
                 );
             }
-            const can_remove = turn.worker_done;
+            const can_remove = chatTurnCanReclaim(turn);
             turn.consumed = true;
             turn.mutex.unlock();
             if (can_remove) self.chat_turns.orderedRemove(index).deinit(self.allocator);
@@ -15565,6 +15568,7 @@ fn interruptChatTurnProvider(
 }
 
 fn chatTurnThread(daemon: *Daemon, turn: *ChatTurn) void {
+    defer markChatTurnWorkerExited(turn);
     const allocator = daemon.allocator;
     // Acceptance staging before provider work so a mid-turn kill still leaves
     // the user row + running ledger for the interrupted sweep. Must not run
@@ -15682,6 +15686,20 @@ fn chatTurnThread(daemon: *Daemon, turn: *ChatTurn) void {
 /// with backoff sleeps taken while holding NO locks (MAJOR-3).
 fn finalizeChatTurnWorker(daemon: *Daemon, turn: *ChatTurn) void {
     publishChatTurnDurable(daemon, turn, true);
+}
+
+// Called as the last worker action, after parent delivery and all lock-taking
+// cleanup. Once published, joining under the daemon lock cannot deadlock.
+fn markChatTurnWorkerExited(turn: *ChatTurn) void {
+    lockTurn(turn);
+    turn.worker_exited = true;
+    turn.mutex.unlock();
+}
+
+// Caller holds the turn mutex. Synthetic/restored turns have no worker.
+fn chatTurnCanReclaim(turn: *const ChatTurn) bool {
+    return turn.worker_done and !turn.durability_pending and
+        (turn.worker_thread == null or turn.worker_exited);
 }
 
 // Answer-ready commits use the same retry policy without releasing the live
@@ -21848,6 +21866,60 @@ test "archive mutation preserves metadata and large transcripts with normal muta
     );
     defer allocator.free(unknown);
     try std.testing.expect(std.mem.indexOf(u8, unknown, "unknown client_id") != null);
+}
+
+test "consumed durable turn is retained until its worker finishes bookkeeping" {
+    const allocator = std.testing.allocator;
+    var daemon = Daemon.init(allocator);
+    defer daemon.deinit();
+    const turn = try appendTestChatTurn(&daemon, allocator, "cleanup-turn", "cleanup-ws", "/tmp", "Cleanup", "hello", .completed, 10);
+    var release = std.atomic.Value(bool).init(false);
+    // Release on assertions too, before daemon teardown joins the worker.
+    defer release.store(true, .release);
+    turn.worker_thread = try std.Thread.spawn(.{}, struct {
+        fn run(d: *Daemon, t: *ChatTurn, gate: *std.atomic.Value(bool)) void {
+            // A finite deadline makes the old premature join fail the test
+            // rather than hanging the runner. No provider or live daemon.
+            var attempts: usize = 0;
+            while (!gate.load(.acquire) and attempts < 400) : (attempts += 1) {
+                platform_runtime.sleepMillis(5);
+            }
+            if (gate.load(.acquire)) {
+                // Parent delivery still needs this lock after durability.
+                lockDaemon(d);
+                d.mutex.unlock();
+            }
+            markChatTurnWorkerExited(t);
+        }
+    }.run, .{ &daemon, turn, &release });
+
+    const request = try allocator.dupe(u8,
+        \\{"jsonrpc":"2.0","id":1,"method":"chat.turn.consume","params":{"turn_id":"cleanup-turn"}}
+    );
+    defer allocator.free(request);
+    const response = try handleSessionizerRequestBytes(&daemon, request);
+    defer allocator.free(response);
+    try std.testing.expect(std.mem.indexOf(u8, response, "\"accepted\":true") != null);
+    try std.testing.expectEqual(@as(usize, 1), daemon.chat_turns.items.len);
+    lockDaemon(&daemon);
+    daemon.removeFinishedConsumedChatTurns();
+    daemon.mutex.unlock();
+    try std.testing.expectEqual(@as(usize, 1), daemon.chat_turns.items.len);
+
+    release.store(true, .release);
+    var exited = false;
+    var attempts: usize = 0;
+    while (!exited and attempts < 400) : (attempts += 1) {
+        lockTurn(turn);
+        exited = turn.worker_exited;
+        turn.mutex.unlock();
+        if (!exited) platform_runtime.sleepMillis(5);
+    }
+    try std.testing.expect(exited);
+    lockDaemon(&daemon);
+    daemon.removeFinishedConsumedChatTurns();
+    daemon.mutex.unlock();
+    try std.testing.expectEqual(@as(usize, 0), daemon.chat_turns.items.len);
 }
 
 test "answer-ready is durable and consumable while the provider worker still drains" {
