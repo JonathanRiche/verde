@@ -599,15 +599,14 @@ function SettingsSection(props: { title: string; note?: string; children: JSX.El
 }
 
 export function WorkspaceDialog() {
+  const [name, setName] = createSignal('')
   let pathField: HTMLInputElement | undefined
   const [path, setPath] = createSignal('')
   const [submitting, setSubmitting] = createSignal(false)
   const [browserOpen, setBrowserOpen] = createSignal(false)
   const [browserLoading, setBrowserLoading] = createSignal(false)
   const [browserError, setBrowserError] = createSignal<string | null>(null)
-  // The gateway refuses directory listing by design (security contract), so
-  // once it says so the Browse button is replaced by known-parent shortcuts.
-  const [browseUnsupported, setBrowseUnsupported] = createSignal(false)
+  let browseRequest = 0
   const parentFolders = () => {
     const parents = new Set<string>()
     for (const workspace of store.workspaces()) {
@@ -625,7 +624,11 @@ export function WorkspaceDialog() {
 
   const close = () => {
     if (submitting()) return
+    browseRequest += 1
+    setBrowserLoading(false)
+    setName('')
     setPath('')
+    if (pathField) pathField.value = ''
     setBrowserOpen(false)
     setBrowserError(null)
     setDirectoryListing(null)
@@ -633,23 +636,19 @@ export function WorkspaceDialog() {
   }
 
   const browse = async (requested_path?: string) => {
-    // The projected workspace can belong to a different host than verde-web,
-    // so an empty browser must start from the gateway machine's filesystem.
-    const target = requested_path ?? ((pathField?.value ?? path()).trim() || '/')
+    // Let the daemon choose its home directory when no folder is selected;
+    // the browser device's filesystem is unrelated to this workspace.
+    const target = requested_path ?? (pathField?.value ?? path()).trim()
+    const request = ++browseRequest
     setBrowserOpen(true)
     setBrowserLoading(true)
     setBrowserError(null)
     try {
       // HTTP on purpose: the shared websocket answers RPCs serially, so this
       // interactive browse must not queue behind a background projection sweep.
-      const response = await fetchRpc('web.directory.list', { path: target })
+      const response = await fetchRpc('workspace.directory.list', target ? { path: target } : {})
+      if (request !== browseRequest) return
       if (response.error || response.ok === false) {
-        if (response.error?.code === 'unsupported') {
-          setBrowseUnsupported(true)
-          setBrowserOpen(false)
-          setBrowserError('Folder browsing is turned off for web access. Type the full path, or tap a folder below to start from it.')
-          return
-        }
         setBrowserError(response.error?.message ?? 'could not list directory')
         return
       }
@@ -666,59 +665,65 @@ export function WorkspaceDialog() {
       setPath(listing.path)
       if (pathField) pathField.value = listing.path
     } catch (err) {
-      setBrowserError(err instanceof Error ? err.message : 'could not list directory')
+      if (request === browseRequest) setBrowserError(err instanceof Error ? err.message : 'could not list directory')
     } finally {
-      setBrowserLoading(false)
+      if (request === browseRequest) setBrowserLoading(false)
     }
   }
 
   const submit = async (event: SubmitEvent) => {
     event.preventDefault()
     const next = (pathField?.value ?? path()).trim()
-    if (!next || submitting()) return
+    if (submitting()) return
     setPath(next)
     setSubmitting(true)
-    const created = await store.createWorkspace(next)
+    const created = await store.createWorkspace(next, name())
     setSubmitting(false)
-    if (created) {
-      setPath('')
-      if (pathField) pathField.value = ''
-    }
+    if (created) close()
   }
 
   return (
     <Show when={store.workspaceDialogOpen()}>
       <div class="anim-fade fixed inset-0 z-40 bg-black/55" onClick={close}>
         <form
-          class="anim-pop mx-auto mt-[16vh] w-[32rem] max-w-[calc(100vw-2rem)] rounded-[10px] border border-[var(--border-muted)] bg-[var(--panel)] p-5 shadow-[0_24px_80px_rgba(0,0,0,0.55)]"
+          class="anim-pop mx-auto mt-[6vh] max-h-[88dvh] overflow-y-auto w-[32rem] max-w-[calc(100vw-2rem)] rounded-[10px] border border-[var(--border-muted)] bg-[var(--panel)] p-5 shadow-[0_24px_80px_rgba(0,0,0,0.55)]"
           onClick={(event) => event.stopPropagation()}
           onSubmit={submit}
         >
           <div class="wordmark text-[28px] leading-none">Add Workspace</div>
           <p class="mt-2 text-[13px] text-[var(--text-muted)]">
-            Enter the absolute path to a project directory on the machine running Verde.
+            Create a new workspace automatically, or browse for an existing folder on the machine running Verde.
           </p>
-          <div class="mt-4 flex gap-2">
+          <label class="mt-4 block text-[12px] text-[var(--text-muted)]" for="workspace-name">Workspace name</label>
+          <input
+            id="workspace-name"
+            class="mt-1 w-full rounded-[7px] border border-[var(--border-muted)] bg-[var(--chat-black)] px-3 py-2 text-[16px] outline-none lg:text-[13px] focus:border-[var(--accent)]"
+            placeholder="Optional name"
+            value={name()}
+            maxLength={256}
+            disabled={submitting()}
+            onInput={(event) => setName(event.currentTarget.value)}
+            onKeyDown={(event) => { if (event.key === 'Escape') close() }}
+          />
+          <div class="mt-3 flex gap-2">
             <input
               ref={(node) => { pathField = node }}
               class="mono min-w-0 flex-1 rounded-[7px] border border-[var(--border-muted)] bg-[var(--chat-black)] px-3 py-2 text-[16px] outline-none lg:text-[13px] focus:border-[var(--accent)]"
               aria-label="Workspace path"
-              placeholder="/path/to/project"
-              autofocus
+              placeholder="Optional folder path"
               onInput={(event) => setPath(event.currentTarget.value)}
               onKeyDown={(event) => {
                 if (event.key === 'Escape') close()
               }}
             />
-            <Show when={!browseUnsupported()}>
-              <button
-                type="button"
-                class="shrink-0 rounded-[7px] border border-[var(--border-muted)] px-3 py-2 text-[13px] hover:bg-[var(--accent-hover)]"
-                onClick={() => void browse()}
-              >
-                Browse…
-              </button>
-            </Show>
+            <button
+              type="button"
+              class="shrink-0 rounded-[7px] border border-[var(--border-muted)] px-3 py-2 text-[13px] hover:bg-[var(--accent-hover)]"
+              disabled={submitting() || browserLoading()}
+              onClick={() => void browse()}
+            >
+              Browse…
+            </button>
           </div>
           <Show when={parentFolders().length > 0}>
             <div class="mt-2 flex flex-wrap gap-1.5">
@@ -731,8 +736,8 @@ export function WorkspaceDialog() {
                       setPath(folder)
                       if (pathField) {
                         pathField.value = folder
-                        pathField.focus()
                       }
+                      void browse(folder)
                     }}
                   >
                     {folder}
@@ -768,7 +773,7 @@ export function WorkspaceDialog() {
                     {(directory) => (
                       <button
                         type="button"
-                        class="flex w-full items-center gap-2 rounded-[5px] px-3 py-1.5 text-left text-[13px] hover:bg-[var(--accent-hover)]"
+                        class="flex min-h-[44px] w-full items-center gap-2 rounded-[5px] px-3 py-2 text-left text-[13px] hover:bg-[var(--accent-hover)]"
                         onClick={() => void browse(directory.path)}
                       >
                         <span class="text-[var(--accent)]">▸</span>
@@ -798,9 +803,9 @@ export function WorkspaceDialog() {
             <button
               type="submit"
               class="rounded-[7px] bg-[var(--accent)] px-4 py-2 text-[13px] text-white disabled:opacity-50"
-              disabled={!path().trim() || submitting()}
+              disabled={submitting() || browserLoading()}
             >
-              {submitting() ? 'Adding…' : 'Add Workspace'}
+              {submitting() ? 'Adding…' : path().trim() ? 'Add Workspace' : 'Create Workspace'}
             </button>
           </div>
         </form>

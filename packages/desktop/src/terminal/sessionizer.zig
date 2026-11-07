@@ -2909,6 +2909,7 @@ pub const Daemon = struct {
     fn handleMethodRequest(self: *Daemon, id_value: std.json.Value, method: []const u8, params: std.json.Value) ![]u8 {
         // Store methods own their drain/capability precedence and unlock
         // lockDaemon for SQLite work; route before the generic mutator drain gate.
+        if (std.mem.eql(u8, method, "workspace.create")) return try workspaceCreateResponse(self, id_value, params);
         if (std.mem.eql(u8, method, directory_browser.METHOD)) return try workspaceDirectoryListResponse(self, id_value, params);
         if (std.mem.eql(u8, method, "workspace.close")) return try self.workspaceCloseResponse(id_value, params);
         if (std.mem.eql(u8, method, "chat.subagent.open")) return try self.chatSubagentOpenResponse(id_value, params);
@@ -13094,7 +13095,7 @@ const ServerRequestClass = enum { slow_registry, store, unlocked_method, normal 
 fn methodRunsUnlocked(method: []const u8) bool {
     // M4-P4: ledger identity guard on accept must read SQLite under the store
     // mutex only; the `.normal` outer lockDaemon window cannot nest that work.
-    return std.mem.eql(u8, method, "workspace.close") or std.mem.eql(u8, method, "chat.subagent.open") or
+    return std.mem.eql(u8, method, "workspace.create") or std.mem.eql(u8, method, "workspace.close") or std.mem.eql(u8, method, "chat.subagent.open") or
         std.mem.eql(u8, method, directory_browser.METHOD) or
         std.mem.startsWith(u8, method, "chat.links.") or std.mem.startsWith(u8, method, "chat.tasks.") or
         // Browser history is per-keystroke SQLite work under the store mutex
@@ -14665,6 +14666,107 @@ fn browserHistoryResponse(daemon: *Daemon, id_value: std.json.Value, method: []c
     return try okValueResponse(allocator, id_value, .{ .cleared = true });
 }
 
+/// Create a managed workspace or import a host directory without Desktop Live.
+/// The lifecycle lock serializes directory allocation with workspace closure.
+fn workspaceCreateResponse(daemon: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+    const allocator = daemon.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Request = struct { path: []const u8 = "", label: []const u8 = "", mutation: store_protocol.MutationHeader };
+    const request = std.json.parseFromValueLeaky(Request, arena, params, .{ .ignore_unknown_fields = true }) catch
+        return try errorResponseAlloc(allocator, id_value, "invalid_params", "workspace.create requires mutation metadata");
+    if (request.mutation.request_key.len == 0 or request.mutation.client_id.len == 0) return try errorResponseAlloc(allocator, id_value, "invalid_params", "missing mutation identity");
+    const requested_label = std.mem.trim(u8, request.label, &std.ascii.whitespace);
+    if (requested_label.len > 256 or !std.unicode.utf8ValidateSlice(requested_label)) return try errorResponseAlloc(allocator, id_value, "invalid_params", "workspace name is too long or invalid");
+    for (requested_label) |c| if (c < 0x20 or c == 0x7f) return try errorResponseAlloc(allocator, id_value, "invalid_params", "workspace name cannot contain control characters");
+    const requested_path = std.mem.trim(u8, request.path, &std.ascii.whitespace);
+    if (requested_path.len > 0 and !directory_browser.validPath(requested_path)) return try errorResponseAlloc(allocator, id_value, "invalid_params", "workspace path must be absolute without parent traversal");
+    daemon.workspace_lifecycle_mutex.lock();
+    defer daemon.workspace_lifecycle_mutex.unlock();
+    lockDaemon(daemon);
+    if (!daemon.accepting_mutations) {
+        daemon.mutex.unlock();
+        return try errorResponseAlloc(allocator, id_value, "invalid_state", "daemon is preparing shutdown");
+    }
+    if (daemon.registry.client(request.mutation.client_id) == null) {
+        daemon.mutex.unlock();
+        return try errorResponseAlloc(allocator, id_value, "invalid_params", "unknown client_id");
+    }
+    const service = daemon.store_service orelse {
+        daemon.mutex.unlock();
+        return try storeErrorResponse(allocator, id_value, error.StoreUnavailable);
+    };
+    _ = service.in_flight.fetchAdd(1, .monotonic);
+    daemon.mutex.unlock();
+    defer _ = service.in_flight.fetchSub(1, .monotonic);
+    var threaded: std.Io.Threaded = .init(allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const managed = requested_path.len == 0;
+    // Managed identities follow the logical request, so a retry reopens the
+    // same directory rather than allocating another workspace.
+    var workspace_id: []const u8 = if (managed) try std.fmt.allocPrint(arena, "{x}", .{std.hash.Wyhash.hash(0, request.mutation.request_key)}) else "";
+    var path: []const u8 = requested_path;
+    var label: []const u8 = "";
+    if (managed) {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        var existing = service.store.conn.rows("select path, label from workspaces where workspace_id = ?1", .{workspace_id}) catch return try storeErrorResponse(allocator, id_value, error.StoreUnavailable);
+        defer existing.deinit();
+        if (existing.next()) |row| {
+            path = try arena.dupe(u8, row.text(0));
+            label = try arena.dupe(u8, row.text(1));
+        }
+        if (existing.err) |_| return try storeErrorResponse(allocator, id_value, error.StoreUnavailable);
+    }
+    var created_directory = false;
+    defer if (created_directory) std.Io.Dir.cwd().deleteTree(io, path) catch {};
+    if (managed and path.len == 0) {
+        if (daemon.pref_path.len == 0) return try errorResponseAlloc(allocator, id_value, "invalid_state", "Verde data directory is unavailable");
+        const pref = std.mem.trimEnd(u8, daemon.pref_path, "/\\");
+        const data_root = if (std.mem.eql(u8, std.fs.path.basename(pref), "Native")) std.fs.path.dirname(pref) orelse pref else pref;
+        const root = try std.fs.path.join(arena, &.{ data_root, "workspaces" });
+        try std.Io.Dir.cwd().createDirPath(io, root);
+        var number: usize = 1;
+        while (number <= 100000) : (number += 1) {
+            path = try std.fmt.allocPrint(arena, "{s}/workspace-{d}", .{ root, number });
+            std.Io.Dir.cwd().createDir(io, path, .default_dir) catch |err| switch (err) {
+                error.PathAlreadyExists => continue,
+                else => return try errorResponseAlloc(allocator, id_value, "directory_unavailable", "could not create workspace folder"),
+            };
+            created_directory = true;
+            label = try std.fmt.allocPrint(arena, "Workspace {d}", .{number});
+            try @import("../workspace/folders.zig").initManaged(allocator, path);
+            break;
+        } else return try errorResponseAlloc(allocator, id_value, "directory_unavailable", "could not allocate workspace folder");
+    } else if (!managed) {
+        path = std.Io.Dir.cwd().realPathFileAlloc(io, path, arena) catch return try errorResponseAlloc(allocator, id_value, "not_found", "workspace directory not found");
+        const dir = std.Io.Dir.openDirAbsolute(io, path, .{}) catch return try errorResponseAlloc(allocator, id_value, "not_found", "workspace path is not a directory");
+        dir.close(io);
+        workspace_id = try std.fmt.allocPrint(arena, "{x}", .{std.hash.Wyhash.hash(0, path)});
+        label = std.fs.path.basename(path);
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        var existing = service.store.conn.rows("select workspace_id, label from workspaces where path = ?1", .{path}) catch return try storeErrorResponse(allocator, id_value, error.StoreUnavailable);
+        defer existing.deinit();
+        if (existing.next()) |row| {
+            workspace_id = try arena.dupe(u8, row.text(0));
+            label = try arena.dupe(u8, row.text(1));
+        }
+        if (existing.err) |_| return try storeErrorResponse(allocator, id_value, error.StoreUnavailable);
+    }
+    if (requested_label.len > 0) label = requested_label;
+    const write = blk: {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        if (service.draining) return try errorResponseAlloc(allocator, id_value, "invalid_state", "store is draining");
+        break :blk service.store.upsertWorkspace(.{ .mutation = request.mutation, .workspace = .{ .workspace_id = workspace_id, .path = path, .label = label } }) catch |err| return try storeErrorResponse(allocator, id_value, err);
+    };
+    created_directory = false;
+    return try okValueResponse(allocator, id_value, .{ .workspace_id = workspace_id, .path = path, .label = label, .store_revision = write.store_revision });
+}
+
 fn workspaceDirectoryListResponse(daemon: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
     return workspaceDirectoryListWithEnvironment(daemon, id_value, params, if (std.c.getenv("HOME")) |value| std.mem.span(value) else null, if (std.c.getenv(directory_browser.ROOTS_ENV)) |value| std.mem.span(value) else null);
 }
@@ -14672,7 +14774,7 @@ fn workspaceDirectoryListResponse(daemon: *Daemon, id_value: std.json.Value, par
 fn workspaceDirectoryListWithEnvironment(daemon: *Daemon, id_value: std.json.Value, params: std.json.Value, home: ?[]const u8, configured_roots: ?[]const u8) ![]u8 {
     const allocator = daemon.allocator;
     const path = if (params == .object) jsonString(params.object.get("path") orelse .null) else null;
-    if (path == null or !directory_browser.validPath(path.?)) {
+    if (path != null and !directory_browser.validPath(path.?)) {
         return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "directory path must be absolute without parent traversal");
     }
     var arena_state: std.heap.ArenaAllocator = .init(allocator);
@@ -14712,7 +14814,7 @@ fn workspaceDirectoryListWithEnvironment(daemon: *Daemon, id_value: std.json.Val
         var paths = std.mem.tokenizeScalar(u8, configured, ':');
         while (paths.next()) |root| try directory_browser.appendRoot(arena, io, &roots, root);
     }
-    const result = directory_browser.list(arena, io, roots.items, path.?) catch |err| return switch (err) {
+    const result = directory_browser.list(arena, io, roots.items, path orelse (if (roots.items.len > 0) roots.items[0] else return try errorResponseAlloc(allocator, id_value, "not_found", "no folders are available"))) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.ResponseTooLarge => error.ResponseTooLarge,
         error.FileNotFound, error.NotDir => try errorResponseAlloc(allocator, id_value, "not_found", "directory not found"),
@@ -23092,6 +23194,59 @@ fn expectPresetResponse(value: std.json.Value, preset: access_protocol.PairingPr
     try std.testing.expectEqual(try access_protocol.scopeMask(preset.scopes()), mask);
 }
 
+test "workspace create allocates managed folders, retries, and imports directories without desktop state" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(io, &buffer);
+    const pref = try std.fs.path.join(arena, &.{ buffer[0..len], "verde", "Native" });
+    const db_path = try testStoreDbPath(&tmp);
+    defer a.free(db_path);
+    var daemon = Daemon.initWithPrefPath(a, pref);
+    defer daemon.deinit();
+    try attachTestStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const client = try daemon.registry.registerClient(a, false, nowMs());
+    var first_path: []const u8 = "";
+    var first_id: []const u8 = "";
+    for ([_][]const u8{ "create-one", "create-one", "create-two" }, 0..) |key, index| {
+        const request = try std.json.Stringify.valueAlloc(arena, .{ .id = 1, .method = "workspace.create", .params = .{ .label = if (index < 2) "  Family trip  " else "", .mutation = .{ .request_key = key, .client_id = client.client_id } } }, .{});
+        const response = try daemon.handleRequest(request);
+        defer a.free(response);
+        var parsed = try headless.parseResponse(a, response);
+        defer parsed.deinit();
+        try std.testing.expect(parsed.response.isOk());
+        const result = parsed.response.result.?.object;
+        const path = result.get("path").?.string;
+        try std.testing.expectEqualStrings(if (index < 2) "Family trip" else "Workspace 2", result.get("label").?.string);
+        try std.testing.expect(std.mem.endsWith(u8, path, if (index < 2) "/verde/workspaces/workspace-1" else "/verde/workspaces/workspace-2"));
+        if (index == 0) {
+            first_path = try arena.dupe(u8, path);
+            first_id = try arena.dupe(u8, result.get("workspace_id").?.string);
+        } else if (index == 1) try std.testing.expectEqualStrings(first_id, result.get("workspace_id").?.string);
+        const config = try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(arena, &.{ path, "verde.toml" }), arena, .limited(1024));
+        try std.testing.expect(std.mem.indexOf(u8, config, "links = true") != null);
+    }
+    const imported = try std.json.Stringify.valueAlloc(arena, .{ .id = 2, .method = "workspace.create", .params = .{ .path = first_path, .label = "Imported project", .mutation = .{ .request_key = "import-existing", .client_id = client.client_id } } }, .{});
+    const response = try daemon.handleRequest(imported);
+    defer a.free(response);
+    var parsed = try headless.parseResponse(a, response);
+    defer parsed.deinit();
+    try std.testing.expect(parsed.response.isOk());
+    try std.testing.expectEqualStrings(first_id, parsed.response.result.?.object.get("workspace_id").?.string);
+    try std.testing.expectEqualStrings("Imported project", parsed.response.result.?.object.get("label").?.string);
+    daemon.accepting_mutations = false;
+    const drained = try daemon.handleRequest(imported);
+    defer a.free(drained);
+    try std.testing.expect(std.mem.indexOf(u8, drained, "invalid_state") != null);
+    try std.testing.expect(methodRunsUnlocked("workspace.create"));
+}
+
 test "directory RPC uses durable workspace parents and host roots without desktop state" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -23139,6 +23294,14 @@ test "directory RPC uses durable workspace parents and host roots without deskto
             try std.testing.expectEqual(@as(usize, 1), result.get("directories").?.array.items.len);
         } else try std.testing.expect(std.mem.indexOf(u8, response, "path_outside_roots") != null);
     }
+    var empty_params: std.json.ObjectMap = .empty;
+    defer empty_params.deinit(allocator);
+    const default_response = try workspaceDirectoryListWithEnvironment(&daemon, .{ .integer = 3 }, .{ .object = empty_params }, home, configured);
+    defer allocator.free(default_response);
+    var default_parsed = try headless.parseResponse(allocator, default_response);
+    defer default_parsed.deinit();
+    try std.testing.expect(default_parsed.response.isOk());
+    try std.testing.expectEqualStrings(home, default_parsed.response.result.?.object.get("path").?.string);
     // Real dispatch reaches the daemon handler without invoking Desktop Live.
     const invalid = try daemon.handleRequest(
         \\{"id":2,"method":"workspace.directory.list","params":{"path":"../escape"}}

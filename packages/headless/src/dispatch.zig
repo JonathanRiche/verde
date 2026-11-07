@@ -53,6 +53,7 @@ const MUTATING_METHODS = [_][]const u8{
     "daemon.stop",
     // Full store mutation surface.
     "state.snapshot.replace",
+    "workspace.create",
     "workspace.close",
     "workspace.upsert",
     "workspace.repository.upsert",

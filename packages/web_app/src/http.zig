@@ -4046,6 +4046,14 @@ test "paired directory listing uses repository read and the daemon route" {
     try std.testing.expectEqual(PairedRpcPolicy.insufficient_scope, pairedRpcPolicy("workspace.directory.list", 0));
 }
 
+test "workspace creation is daemon routed and requires repository write" {
+    const write = headless.access_protocol.scopeBit(.repository_write);
+    try std.testing.expect(!blockedRpcMethod("workspace.create"));
+    try std.testing.expect(@import("web_runtime").allowedMethod("workspace.create"));
+    try std.testing.expectEqual(@as(PairedRpcPolicy, .{ .authorize = write }), pairedRpcPolicy("workspace.create", write));
+    try std.testing.expectEqual(PairedRpcPolicy.insufficient_scope, pairedRpcPolicy("workspace.create", headless.access_protocol.scopeBit(.repository_read)));
+}
+
 test "workspace close is daemon routed and requires repository write" {
     const write = headless.access_protocol.scopeBit(.repository_write);
     try std.testing.expect(!blockedRpcMethod("workspace.close"));

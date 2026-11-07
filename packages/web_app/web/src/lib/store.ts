@@ -3582,19 +3582,25 @@ export function createAppStore() {
     return next
   }
 
-  const createWorkspace = async (path: string): Promise<boolean> => {
+  const createWorkspace = async (path: string, name = ""): Promise<boolean> => {
     const trimmed_path = path.trim()
-    if (!trimmed_path) {
-      setNotice('enter a workspace path')
-      return false
-    }
+    const label = name.trim()
     setNotice(null)
     try {
-      const created = await interactiveCall('workspace.create', { path: trimmed_path })
+      const client_id = await ensureClientId()
+      const created = await interactiveCall('workspace.create', {
+        ...(trimmed_path ? { path: trimmed_path } : {}),
+        ...(label ? { label } : {}),
+        mutation: { request_key: mintId('web:workspace.create:'), client_id },
+      })
       let workspace_id: string | undefined
       if (created.error || created.ok === false) {
         if (!methodUnavailable(created)) {
           setNotice(created.error?.message ?? 'could not add workspace')
+          return false
+        }
+        if (!trimmed_path) {
+          setNotice('Update Verde on the host to create a workspace automatically.')
           return false
         }
         workspace_id = linuxWorkspaceId(trimmed_path)
@@ -3606,7 +3612,7 @@ export function createAppStore() {
           },
           workspace: {
             workspace_id,
-            label: labelFromPath(trimmed_path),
+            label: label || labelFromPath(trimmed_path),
             path: trimmed_path,
           },
         })
@@ -3615,8 +3621,9 @@ export function createAppStore() {
           return false
         }
       } else {
+        const result = unwrapResult<{ workspace_id?: string }>(created)
         const rows = workspacesFromLiveListing(created)
-        workspace_id = rows?.find((item) => item.path === trimmed_path)?.workspace_id ?? rows?.at(-1)?.workspace_id
+        workspace_id = result?.workspace_id ?? rows?.find((item) => item.path === trimmed_path)?.workspace_id ?? rows?.at(-1)?.workspace_id
       }
       liveWorkspaces = null
       liveLayouts = {}
