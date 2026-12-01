@@ -6,6 +6,7 @@ import {
   COMPARE_ISSUES_URL,
   COMPARE_LAST_CHECKED,
   COMPARE_TITLE,
+  COMPARE_VERDE_VERSION,
   compareHighlights,
   compareNotes,
   compareProducts,
@@ -114,7 +115,8 @@ function Compare() {
           behind. Where we did not check something, the table says so.
         </p>
         <p class="compare-checked">
-          <strong>Last checked: {COMPARE_LAST_CHECKED}.</strong> These products
+          <strong>Last checked: {COMPARE_LAST_CHECKED}.</strong> Verde’s own
+          column describes Verde {COMPARE_VERDE_VERSION}. These products
           change fast. If something here is wrong or out of date,{' '}
           <a href={COMPARE_ISSUES_URL} target="_blank" rel="noreferrer" class="compare-link">
             open a GitHub issue

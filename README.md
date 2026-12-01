@@ -256,6 +256,10 @@ revive = "attach_or_create"
 hooks = true
 ```
 
+### Review, ship, and rewind
+
+The **Changes** panel shows which chat changed which file. Commit a chat's changes, push, and open a pull request, then watch its checks, send failures back to the chat, and merge without leaving the desktop app (GitHub only, through the `gh` CLI). Start a chat from a GitHub issue with **Start from GitHub issue…**, rewind a Claude chat and the files it changed to one of your earlier messages, and see your Claude and Codex plan limits in **Settings → Usage**.
+
 ### Headless session daemon
 
 Chat turns and terminal sessions live in a **session daemon**, not in the window. The GUI, CLI, MCP bridge, web client and mobile apps all attach to it as clients. If you close the window, agent turns keep running and their results are saved. When a new Verde version starts, the daemon finishes its current work and upgrades itself. Drafts, image attachments and transcripts persist across restarts.

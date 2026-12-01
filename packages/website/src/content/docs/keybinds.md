@@ -18,6 +18,7 @@ in your Verde config — see [Remapping](#remapping) below.
 | -------------------------- | ------------------------------------- |
 | `Ctrl+Shift+P` / `Cmd+Shift+P` | Command palette                    |
 | unbound                     | Open Settings (`keybinds.settings`) |
+| unbound                     | Start from GitHub issue (`keybinds.start_from_issue`) |
 | `Ctrl+Shift+Space`          | Toggle the Companion (when enabled in Settings) |
 | `Ctrl+Alt+Space`            | Start or end Live voice with the Companion |
 | `Ctrl+Alt+M`                | Mute or unmute the mic during Live voice |

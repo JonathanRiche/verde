@@ -14,6 +14,8 @@
 import { SITE_ORIGIN } from '../lib/seo'
 
 export const COMPARE_LAST_CHECKED = 'November 23, 2026'
+/** Verde release the Verde column and Verde-side text describe. */
+export const COMPARE_VERDE_VERSION = 'v0.1.131'
 export const COMPARE_ISSUES_URL = 'https://github.com/JonathanRiche/verde/issues/new'
 export const COMPARE_TITLE = 'Verde compared with other agent workspaces'
 export const COMPARE_DESCRIPTION =
@@ -123,15 +125,15 @@ export const compareRows: readonly CompareRow[] = [
   },
   {
     label: 'Open PR, checks, and merge in the app',
-    cells: ['Opens the PR on GitHub; no checks or merge', 'Yes', 'Yes', 'Yes', 'Yes', 'Yes', 'Yes', NC],
+    cells: ['Desktop app, GitHub only; merging only on the computer running Verde', 'Yes', 'Yes', 'Yes', 'Yes', 'Yes', 'Yes', NC],
   },
   {
     label: 'Issue intake (GitHub, Linear, …)',
-    cells: ['No', 'Yes', 'Yes', 'Yes', NC, 'Yes (Linear on Pro)', 'Yes', NC],
+    cells: ['GitHub Issues only (desktop app and web client)', 'Yes', 'Yes', 'Yes', NC, 'Yes (Linear on Pro)', 'Yes', NC],
   },
   {
     label: 'Rewind a turn / checkpoints',
-    cells: ['No', 'Yes', 'Yes', NC, 'Yes', NC, NC, NC],
+    cells: ['Claude chats on the desktop app only', 'Yes', 'Yes', NC, 'Yes', NC, NC, NC],
   },
 ]
 
@@ -175,16 +177,16 @@ export const verdeGaps: readonly CompareItem[] = [
     body: 'Every other tool on this page can put each task in its own git worktree. Verde’s chats share the project’s checkout. Its Changes panel shows which chat changed which file, but it does not isolate them. You can run `git worktree add` yourself and import that folder as its own project; Verde will not create or clean it up for you.',
   },
   {
-    title: 'No checks or merge flow.',
-    body: 'Verde can commit a chat’s changes, commit them on a new branch, push, and open the pull request on GitHub through the GitHub CLI (`gh`). It stops there: watching CI and merging happen in a terminal or on your Git host, and other Git hosts are not supported. T3 Code, Conductor, Orca, Paseo, Paradev, and Emdash cover checks and merge inside the app.',
+    title: 'Pull requests, checks, and merge work with GitHub only.',
+    body: 'The desktop app commits a chat’s changes, pushes, opens the pull request, shows its checks, drafts failing check logs into the chat, and merges, all through the GitHub CLI (`gh`). Other Git hosts are not supported. Merging works only on the computer running Verde. The web client and phone apps can create a pull request but do not show checks or merge.',
   },
   {
-    title: 'No issue intake.',
-    body: 'Verde does not pull tasks from GitHub Issues, Linear, or other trackers. Paste the issue into a chat or let the agent fetch it with its own tools.',
+    title: 'Issue intake is GitHub only.',
+    body: 'You can start a chat from a GitHub issue in the desktop app and the web client. Verde does not read Linear or other trackers, and the phone apps cannot pick an issue yet.',
   },
   {
-    title: 'No turn rewind or checkpoints.',
-    body: 'You cannot roll a chat and its file changes back to an earlier turn. Commit often if you want restore points.',
+    title: 'Rewind works for Claude chats only.',
+    body: 'In the desktop app you can rewind a Claude chat to one of your earlier messages. That restores the conversation and the files the chat changed, except files edited since by you or another chat. Undo lasts until your next message. Chats with other providers cannot be rewound yet, and the web and phone clients cannot rewind.',
   },
   {
     title: 'No plugins.',
@@ -206,16 +208,16 @@ export const pickSomethingElse: readonly CompareItem[] = [
     body: 'Any of the other seven tools does this.',
   },
   {
-    title: 'You want to watch checks and merge without leaving the app.',
-    body: 'Look at T3 Code, Conductor, Orca, Paseo, Paradev, or Emdash.',
+    title: 'Your pull requests are not on GitHub.',
+    body: 'Verde’s pull request, checks, and merge flow works with GitHub only. T3 Code, Conductor, Orca, Paseo, Paradev, and Emdash cover checks and merge inside the app; we did not check which Git hosts they support.',
   },
   {
-    title: 'Your work starts from an issue tracker.',
-    body: 'T3 Code, Conductor, Orca, and Emdash take issues in directly; Paradev does too, with Linear on its Pro plan.',
+    title: 'Your work starts from a tracker other than GitHub Issues.',
+    body: 'Verde reads GitHub issues only. T3 Code, Conductor, Orca, and Emdash take issues in directly; Paradev does too, with Linear on its Pro plan.',
   },
   {
-    title: 'You rely on rewinding an agent to an earlier turn.',
-    body: 'T3 Code, Conductor, and Paseo have checkpoints.',
+    title: 'You rely on rewinding agents other than Claude to an earlier turn.',
+    body: 'Verde rewinds Claude chats only. T3 Code, Conductor, and Paseo have checkpoints.',
   },
   {
     title: 'You need a phone app from the app stores today.',
@@ -237,7 +239,7 @@ export function renderCompareMarkdown(): string {
     `# ${COMPARE_TITLE}`,
     '',
     `Source: ${SITE_ORIGIN}/compare`,
-    `Last checked: ${COMPARE_LAST_CHECKED}. Competitor facts come from each tool's own repo, docs, or changelog on that date. These products change fast; report a mistake at ${COMPARE_ISSUES_URL}.`,
+    `Last checked: ${COMPARE_LAST_CHECKED}. Competitor facts come from each tool's own repo, docs, or changelog on that date. Verde's own column describes Verde ${COMPARE_VERDE_VERSION}. These products change fast; report a mistake at ${COMPARE_ISSUES_URL}.`,
     '',
     '## Where Verde is different',
     '',

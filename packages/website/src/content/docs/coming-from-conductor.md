@@ -16,8 +16,9 @@ Verde is not a drop-in replacement. It is missing several things Conductor
 does, and this page lists them below so you can decide before you switch.
 
 **Last checked: November 23, 2026.** Statements about Conductor come from its
-own docs and changelog on that date. If something here is wrong or out of
-date, [open a GitHub issue](https://github.com/JonathanRiche/verde/issues/new).
+own docs and changelog on that date. Statements about Verde describe Verde
+v0.1.131. If something here is wrong or out of date,
+[open a GitHub issue](https://github.com/JonathanRiche/verde/issues/new).
 For the wider picture, see [Verde compared with other agent workspaces](/compare).
 
 ## How the concepts map
@@ -27,7 +28,7 @@ For the wider picture, see [Verde compared with other agent workspaces](/compare
 | A workspace per task | A workspace is a project folder you import from the sidebar. Chats, terminals, and a browser pane tile inside it. | Verde does not create a git worktree per task. Every chat in a workspace works in the same checkout. |
 | Agent sessions | Chat threads. Codex, Claude Code, OpenCode, Cursor, Pi, FX, Grok Build, Antigravity, and Muse Code run in native chat panes, and most of them can also run as their own TUI in a terminal pane. Amp runs as a TUI only. | Chat turns run in Verde's session daemon, so they keep going when you close the app. Conductor's local sessions end when the app closes. |
 | Terminals | Terminal panes, tiled next to your chats, plus a terminal dock. A `verde.toml` can declare long-running processes such as a dev server. | Terminal sessions also live in the daemon and survive closing the app. |
-| Reviewing and committing changes | The **Changes** view in the right side panel (`Ctrl+Alt+S`, or `Cmd+Alt+S` on macOS) lists uncommitted changes across the workspace's repositories, with diffs, filterable by the chat that made them. From there you can commit a chat's changes, commit them on a new branch, or commit and push when the repository has a remote. After a push to a GitHub feature branch, **Create pull request** opens the PR through the GitHub CLI. | It stops at opening the pull request. There is no checks or merge view. |
+| Reviewing and committing changes | The **Changes** view in the right side panel (`Ctrl+Alt+S`, or `Cmd+Alt+S` on macOS) lists uncommitted changes across the workspace's repositories, with diffs, filterable by the chat that made them. From there you can commit a chat's changes, commit them on a new branch, or commit and push when the repository has a remote. After a push to a GitHub feature branch, **Create pull request** opens the PR through the GitHub CLI, and the same dialog then shows its checks and merges it. | Pull requests, checks, and merge work with GitHub only. Merging works only in the desktop app on the computer running Verde. |
 
 ## What you gain
 
@@ -62,14 +63,19 @@ For the wider picture, see [Verde compared with other agent workspaces](/compare
   each other's edits. To isolate a task, create the worktree yourself and
   import that folder as its own project (see below). Verde will not create or
   clean it up.
-- **The checks and merge flow.** Verde commits, pushes, and opens GitHub
-  pull requests. Watching CI and merging happen in a terminal pane or on your
-  Git host.
-- **Checkpoints.** You cannot rewind a chat and its file changes to an earlier
-  turn. Commit often if you want restore points.
-- **Issue intake.** Verde does not pull tasks from GitHub Issues, Linear, or
-  other trackers. Paste the issue into the chat, or let the agent fetch it
-  with its own tools.
+- **Pull requests on other Git hosts.** Verde's pull request, checks, and
+  merge flow uses the GitHub CLI and works with GitHub only. The web client
+  and phone apps can create a pull request but do not show checks or merge.
+- **Checkpoints for every agent.** Rewinding a chat and its file changes to
+  an earlier message works for Claude chats in the desktop app only (see
+  [Rewind to an earlier message](/docs/chat#rewind-to-an-earlier-message)).
+  For other agents, commit often if you want restore points.
+- **Trackers other than GitHub Issues.** Verde starts chats from GitHub
+  issues (desktop app and web client), not from Linear or other trackers, and
+  the phone apps cannot pick an issue yet; see
+  [Start from a GitHub issue](/docs/chat#start-from-a-github-issue). For other
+  trackers, paste the issue into the chat, or let the agent fetch it with its
+  own tools.
 - **Cloud workspaces.** Conductor's cloud workspaces keep running after you
   close the app. Verde has no hosted machines; its web client and phone apps
   pair with machines you run, such as a home server or a cloud VM.
@@ -106,3 +112,19 @@ with `gh auth login`. The title and description are written by the model you
 set for commit messages (falling back to the commit text); edit them before you
 create the PR, or create it as a draft. If the branch already has an open PR,
 Verde shows that one. For other Git hosts, run their CLI in a terminal pane.
+
+## Checks and merging
+
+Once the PR exists, the same dialog (also **Open pull request** in the command
+palette) shows its state and checks. **Send failures to chat** drafts the
+failing checks, with excerpts of failed GitHub Actions logs, into the chat's
+composer for you to review and send. A draft PR can be marked ready for review
+there. **Merge** uses a method the repository allows and is pinned to the
+commit you saw, so a push after you looked is never merged by accident. Verde
+refuses to merge while checks fail or are still running unless you choose
+**Merge anyway**. **Auto-merge** turns on GitHub's auto-merge, which waits
+only for the checks and reviews the branch rules require; when GitHub would
+merge at once, Verde refuses and asks you to use Merge instead. Pull requests
+opened in Verde notify you once when their checks pass or fail. Merging is only
+available on the computer running Verde, not from paired phones or the web
+client.

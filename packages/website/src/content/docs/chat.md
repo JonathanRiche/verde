@@ -98,6 +98,21 @@ Verde searches the imported workspace, shows up to eight matching files, and
 inserts the selected relative path into the prompt. Use the arrow keys and
 `Enter`, or click a result.
 
+## Start from a GitHub issue
+
+In the desktop app, run **Start from GitHub issue…** from the command palette
+(unbound by default; `keybinds.start_from_issue`) to pick an issue of the
+workspace's GitHub repository, or type `/issue 123` (a number,
+`owner/repo#123`, or an issue URL) in the composer. Pasting a GitHub issue or
+pull request URL attaches it as well. When you send, the issue's text is added
+to your message, framed as text written by GitHub users, and the chat is
+linked to the issue: the pane header shows the link, and a pull request opened
+from that chat gets a `Closes #N` line. Verde reads issues through the GitHub
+CLI (`gh`) on the machine running Verde, and only from the workspace's own
+GitHub remotes. The web client has the same picker; the phone apps do not yet.
+From the shell, use `verde live issue list|view` and
+`verde live chat send --issue`. GitHub is the only tracker supported.
+
 ## History and provider threads
 
 Each workspace ends with a **History · N** row in the expanded sidebar. It
@@ -116,6 +131,33 @@ thread** when they have a provider thread ID and no request is running. The
 same thread menu can open a linked thread in its provider TUI, return a TUI
 thread to chat, or archive the thread. Archiving removes it from the active
 sidebar without deleting its persisted transcript.
+
+## Rewind to an earlier message
+
+In a Claude chat in the desktop app, hover one of your messages and choose
+**Rewind to here…**, or run **Rewind current chat to an earlier message** from
+the command palette. The sheet lists the messages the rewind removes and every
+file the chat changed since then. Only files still exactly as this chat left
+them can be restored; anything you or another chat changed since is kept as
+it is. Pick **Conversation only** to leave every file alone, or tick **Put this
+message back in the composer** to edit and resend it. Rewinding never touches
+commits, the index, or branches, and git-ignored files are not tracked. The
+transcript then shows an **Undo rewind** row, which works until you send your
+next message.
+
+Rewind is available for Claude chats only; chats with other agents cannot be
+rewound yet. Messages sent before Verde v0.1.131 cannot rewind the
+conversation, and turns without saved file copies keep their file changes.
+The web client and phone apps cannot rewind.
+
+## Plan usage and limits
+
+**Settings → Usage** (or **Show usage** in the command palette) lists each
+installed provider's plan limits, such as the 5-hour and weekly windows, with
+reset times, exactly as the provider reports them. Verde reads Claude and
+Codex limits without starting a model turn; for other providers the page says
+why it cannot read them. In Claude and Codex chats, `/usage` still asks the
+provider directly.
 
 ## Approvals and input requests
 

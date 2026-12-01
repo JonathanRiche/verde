@@ -552,7 +552,10 @@ Each supervisor:
 - pauses without burning retries while the device is offline;
 - remains blocked on authentication, identity, certificate, or configuration
   failures until the relevant input changes;
-- resumes the same runtime-qualified threads and PTYs after reconnect; and
+- resumes the same runtime-qualified threads and PTYs after reconnect;
+- on the phone apps, keeps a ready connection for up to 30 s while the app is
+  in the background, checks that it is still alive on return, and shows a
+  quiet "Reconnecting…" notice only after about 2 s without a connection; and
 - removes cached credentials and runtime-owned client state on explicit
   removal, without deleting server data.
 
