@@ -279,6 +279,12 @@ verde open http://localhost:3000
 
 Agents get the same chat surface over MCP (`verde mcp`). They can open panes, send prompts, read transcripts and queue follow-ups mid-turn. These calls go straight to the daemon, so they never steal focus or touch your composer.
 
+To teach Claude Code, Codex, Cursor or OpenCode how to drive Verde (delegation, leased builds, processes, the browser and schedules), install the agent skill:
+
+```bash
+npx skills add JonathanRiche/verde --skill verde
+```
+
 → Full surface: [CLI reference](https://verdeai.dev/docs/cli)
 
 ### Themes that match your rig
