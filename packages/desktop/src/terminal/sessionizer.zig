@@ -1566,6 +1566,8 @@ const PtySession = struct {
     /// OSC 7501 Program Status reports seen in this PTY's output; the drain
     /// thread publishes them to the pane's surface (see `program_status.zig`).
     program_status: program_status.Pane = .{},
+    /// The exit-time clear of this session's live surface was collected.
+    surface_exit_cleared: bool = false,
     created_at_ms: i64,
     last_attached_at_ms: ?i64 = null,
     attach_clients: std.ArrayList(AttachClient) = .empty,
@@ -1664,7 +1666,7 @@ const PtySession = struct {
             self.program_status.processExited();
             return;
         }
-        if (self.program_status.needsForegroundCheck(self.child_pid)) {
+        if (self.program_status.needsForegroundCheck()) {
             self.program_status.observeForeground(self.foregroundProcessGroup(), self.child_pid);
         }
     }
@@ -2639,6 +2641,9 @@ pub const Daemon = struct {
     instance_id: []u8,
     registry: process_registry.ProcessRegistry,
     sessions: std.ArrayList(*PtySession) = .empty,
+    /// Sessions removed before the drain thread cleared their live surface;
+    /// it clears them next tick. Guarded by lockDaemon.
+    ended_surface_sessions: std.ArrayList(EndedSurfaceSession) = .empty,
     chat_turns: std.ArrayList(*ChatTurn) = .empty,
     /// Agent-sent prompts (MCP send_chat_message) that arrived while their
     /// thread already had a turn, in arrival order. Each starts as the next
@@ -2776,6 +2781,8 @@ pub const Daemon = struct {
         self.allocator.free(self.instance_id);
         for (self.sessions.items) |session| session.deinit(self.allocator);
         self.sessions.deinit(self.allocator);
+        for (self.ended_surface_sessions.items) |ended| ended.deinit(self.allocator);
+        self.ended_surface_sessions.deinit(self.allocator);
         for (self.chat_turns.items) |turn| turn.deinit(self.allocator);
         self.chat_turns.deinit(self.allocator);
         for (self.queued_agent_prompts.items) |queued| queued.turn.deinit(self.allocator);
@@ -3092,7 +3099,24 @@ pub const Daemon = struct {
     fn removeAt(self: *Daemon, index: usize) void {
         const session = self.sessions.orderedRemove(index);
         self.publishSessionChange(session);
+        self.queueSurfaceExitClear(session);
         session.deinit(self.allocator);
+    }
+
+    /// Cleanup, replacement, and orphan reaping can free an exited session
+    /// before the drain thread cleared its live surface; hand that over.
+    fn queueSurfaceExitClear(self: *Daemon, session: *const PtySession) void {
+        if (session.surface_exit_cleared or isManagedSessionId(session.session_id)) return;
+        // Without a store there is no surface to clear, and nothing drains the queue.
+        if (self.store_service == null) return;
+        const ended = EndedSurfaceSession.init(self.allocator, session) catch |err| {
+            log.warn("surface exit clear lost id_len={d} err={s}", .{ session.session_id.len, @errorName(err) });
+            return;
+        };
+        self.ended_surface_sessions.append(self.allocator, ended) catch |err| {
+            ended.deinit(self.allocator);
+            log.warn("surface exit clear lost id_len={d} err={s}", .{ session.session_id.len, @errorName(err) });
+        };
     }
 
     /// Journal a `session.list` change so `core.changes` clients (phone, web)
@@ -4381,14 +4405,35 @@ pub const Daemon = struct {
         const service = self.store_service orelse return &.{};
         if (service.draining) return &.{};
         var publications: std.ArrayList(ProgramStatusPublication) = .empty;
+        // Removed sessions first, so a replacement reusing the id publishes after.
+        var ended_taken: usize = 0;
+        for (self.ended_surface_sessions.items) |ended| {
+            const publication = surfaceExitClearPublicationAlloc(arena, ended.session_id, ended.request_key) catch break;
+            publications.append(arena, publication) catch break;
+            ended_taken += 1;
+        }
+        if (ended_taken == self.ended_surface_sessions.items.len) {
+            for (self.ended_surface_sessions.items) |ended| ended.deinit(self.allocator);
+            self.ended_surface_sessions.clearRetainingCapacity();
+        }
         for (self.sessions.items) |session| {
             if (isManagedSessionId(session.session_id)) continue;
-            const pending = session.program_status.nextPublication(now_ms) orelse continue;
-            const publication = programStatusPublicationAlloc(arena, session, pending) catch |err| {
-                log.warn("program status snapshot failed id_len={d} err={s}", .{ session.session_id.len, @errorName(err) });
-                continue;
-            };
-            publications.append(arena, publication) catch break;
+            if (session.program_status.nextPublication(now_ms)) |pending| {
+                const publication = programStatusPublicationAlloc(arena, session, pending) catch |err| {
+                    log.warn("program status snapshot failed id_len={d} err={s}", .{ session.session_id.len, @errorName(err) });
+                    continue;
+                };
+                publications.append(arena, publication) catch break;
+            }
+            // Whoever wrote the surface (OSC 7501, a hook, a client's stale
+            // snapshot), a session that has exited is no longer working or
+            // waiting. Queued after the pane's final change, so done stays.
+            if (!session.running and !session.surface_exit_cleared) {
+                const request_key = surfaceExitClearKeyAlloc(arena, session) catch continue;
+                const publication = surfaceExitClearPublicationAlloc(arena, session.session_id, request_key) catch continue;
+                publications.append(arena, publication) catch break;
+                session.surface_exit_cleared = true;
+            }
         }
         return publications.items;
     }
@@ -4414,11 +4459,20 @@ pub const Daemon = struct {
                 lockStoreService(service);
                 defer service.mutex.unlock();
                 const result = switch (publication.action) {
-                    .clear => service.store.clearSurface(.{
-                        .mutation = mutation,
-                        .session_id = publication.session_id,
-                        .workspace_id = publication.workspace_id,
-                    }),
+                    .clear => clear: {
+                        // Only a live status ends here; done/error wait for the user.
+                        const live = surfaceIsLive(&service.store, publication.session_id) catch |err| {
+                            log.warn("program status surface read failed id_len={d} err={s}", .{ publication.session_id.len, @errorName(err) });
+                            continue;
+                        };
+                        if (!live) continue;
+                        // By session only: a client may have re-written the row
+                        // under another workspace id.
+                        break :clear service.store.clearSurface(.{
+                            .mutation = mutation,
+                            .session_id = publication.session_id,
+                        });
+                    },
                     .status => |published| service.store.upsertSurface(.{
                         .mutation = mutation,
                         .surface = .{
@@ -4444,10 +4498,35 @@ pub const Daemon = struct {
                 };
             };
             switch (publication.action) {
-                .clear => {},
+                .clear => if (write_result.applied) self.deliverProgramStatusClearToLive(publication, write_result.store_revision),
                 .status => |published| self.deliverProgramStatusToLive(publication, published.status, write_result.store_revision, changed_at_ms),
             }
         }
+    }
+
+    /// Clears go live like statuses: a GUI left showing the old status keeps
+    /// it, and its next state snapshot would write it back to the store.
+    fn deliverProgramStatusClearToLive(self: *Daemon, publication: ProgramStatusPublication, store_revision: u64) void {
+        const endpoint = platform_live_endpoint.alloc(self.allocator, self.pref_path) catch return;
+        defer self.allocator.free(endpoint);
+
+        var request_writer: std.Io.Writer.Allocating = .init(self.allocator);
+        defer request_writer.deinit();
+        var json: std.json.Stringify = .{ .writer = &request_writer.writer, .options = .{} };
+        json.write(.{
+            .id = "program-status",
+            .method = "notification.clear",
+            .params = .{
+                .session_id = publication.session_id,
+                .store_request_key = publication.request_key,
+                .store_revision = store_revision,
+            },
+        }) catch return;
+        const request = request_writer.toOwnedSlice() catch return;
+        defer self.allocator.free(request);
+        // Runs on the drain thread: keep a hung GUI from stalling PTY reads.
+        const response = platform_ipc.requestAlloc(self.allocator, endpoint, request, .{ .timeout_ms = 250 }) catch return;
+        self.allocator.free(response);
     }
 
     fn deliverProgramStatusToLive(
@@ -11572,6 +11651,7 @@ fn maybeInitStoreService(daemon: *Daemon) !void {
     // Crash recovery: any non-terminal ledger rows left by a killed predecessor
     // become `interrupted` before the writer is published.
     try sweepInterruptedChatTurns(&service.store);
+    sweepStaleLiveSurfaces(&service.store);
     try chat_links.recoverTasks(service.store.conn, daemon.allocator, nowMs());
     // A restart must never wake an idle parent. Steers already reached the
     // parent turn this restart interrupted; results parked behind a
@@ -11591,6 +11671,17 @@ fn replaceDaemonRuntimeIdentity(daemon: *Daemon, identity: daemon_runtime_identi
     daemon.allocator.free(daemon.instance_id);
     daemon.runtime_id = identity.runtime_id;
     daemon.instance_id = identity.instance_id;
+}
+
+/// No PTY outlives its daemon (prepareShutdown refuses while sessions run),
+/// so a `working`/`waiting` surface found at startup belongs to a session
+/// that no longer exists. `done`/`error` stay until the user sees them. A
+/// failure only leaves stale badges, so it does not fail readiness.
+fn sweepStaleLiveSurfaces(store: *daemon_store.Store) void {
+    // surfaceStatusCode ordinals: working = 1, waiting = 2.
+    store.conn.execNoArgs("delete from surface_completions where status in (1, 2)") catch |err| {
+        log.warn("stale surface sweep failed err={s}", .{@errorName(err)});
+    };
 }
 
 /// Mark dangling non-terminal ledger rows interrupted. Runs under the store
@@ -15032,6 +15123,53 @@ fn programStatusPublicationAlloc(
     };
 }
 
+/// A removed session whose exit-time surface clear is still to be written.
+const EndedSurfaceSession = struct {
+    session_id: []u8,
+    request_key: []u8,
+
+    fn init(allocator: std.mem.Allocator, session: *const PtySession) !EndedSurfaceSession {
+        const session_id = try allocator.dupe(u8, session.session_id);
+        errdefer allocator.free(session_id);
+        return .{ .session_id = session_id, .request_key = try surfaceExitClearKeyAlloc(allocator, session) };
+    }
+
+    fn deinit(self: EndedSurfaceSession, allocator: std.mem.Allocator) void {
+        allocator.free(self.session_id);
+        allocator.free(self.request_key);
+    }
+};
+
+/// One exit-time clear per PTY, keyed like the OSC 7501 publications.
+fn surfaceExitClearKeyAlloc(allocator: std.mem.Allocator, session: *const PtySession) ![]u8 {
+    return std.fmt.allocPrint(allocator, "session-exit:{s}:{d}:{d}", .{ session.session_id, session.created_at_ms, session.child_pid });
+}
+
+fn surfaceExitClearPublicationAlloc(arena: std.mem.Allocator, session_id: []const u8, request_key: []const u8) !Daemon.ProgramStatusPublication {
+    return .{
+        .session_id = try arena.dupe(u8, session_id),
+        .workspace_id = "",
+        .workspace_path = "",
+        .dock_id = 0,
+        .pane_id = 0,
+        .request_key = try arena.dupe(u8, request_key),
+        .action = .clear,
+        .provider = null,
+        .event_title = "",
+        .event_body = null,
+    };
+}
+
+/// Whether the session's durable surface is `working` or `waiting`. Caller
+/// holds the store service mutex.
+fn surfaceIsLive(store: *daemon_store.Store, session_id: []const u8) !bool {
+    const row = (try store.conn.row("select status from surface_completions where session_id = ?1", .{session_id})) orelse return false;
+    defer row.deinit();
+    // surfaceStatusCode ordinals: working = 1, waiting = 2.
+    const status = row.int(0);
+    return status == 1 or status == 2;
+}
+
 fn exposeTerminalLifecycleSocket(socket_path: [:0]const u8, session_id: [:0]const u8) void {
     // A provider launched later from an interactive shell must still report to
     // its owning Verde pane, even when Verde inherited Herdr from its parent.
@@ -15142,7 +15280,10 @@ fn writeSessionSummary(s: *std.json.Stringify, session: *const PtySession) !void
     var comm_buffer: [64]u8 = undefined;
     try s.objectField("foreground_process");
     if (session.foregroundProcessGroup()) |pgrp| {
-        if (processComm(pgrp, &comm_buffer)) |comm| try s.write(comm) else try s.write(null);
+        if (processComm(pgrp, &comm_buffer)) |comm| {
+            // Until it execs, the forked child is still a copy of this daemon.
+            if (pgrp == session.child_pid and isOwnProcessComm(comm)) try s.write(null) else try s.write(comm);
+        } else try s.write(null);
     } else try s.write(null);
     try s.objectField("child_process_count");
     try s.write(childProcessCount(session.child_pid));
@@ -22429,6 +22570,12 @@ fn processComm(pid: usize, buffer: []u8) ?[]const u8 {
     return if (trimmed.len == 0) null else trimmed;
 }
 
+fn isOwnProcessComm(comm: []const u8) bool {
+    var own_buffer: [64]u8 = undefined;
+    const own = processComm(@intCast(std.c.getpid()), &own_buffer) orelse return false;
+    return std.mem.eql(u8, comm, own);
+}
+
 fn childProcessCount(pid: usize) ?usize {
     if (builtin.os.tag != .linux or pid == 0) return null;
     return linuxChildProcessCount(@intCast(pid));
@@ -23209,6 +23356,323 @@ test "session.kill ends PTY children that ignore SIGTERM" {
         try std.testing.expect(!daemon.find(case.id).?.running);
         try std.testing.expect(std.c.kill(pid, @enumFromInt(0)) != 0);
     }
+}
+
+// surfaceStatusCode ordinals of `surface_completions.status`.
+const TEST_SURFACE_WORKING: i64 = 1;
+const TEST_SURFACE_WAITING: i64 = 2;
+const TEST_SURFACE_DONE: i64 = 3;
+const TEST_SURFACE_ERROR: i64 = 4;
+
+/// OSC 7501 lifecycle fixture: a real interactive bash PTY (no rc files, so
+/// no OSC 133 prompt marks, and no history file) in a daemon with a temporary
+/// store. `tick` is one drain-thread program-status step.
+const ProgramStatusShellFixture = struct {
+    tmp: std.testing.TmpDir,
+    path_buf: [std.Io.Dir.max_path_bytes]u8,
+    tmp_path: []const u8,
+    db_path: []u8,
+    daemon: Daemon,
+
+    const PROMPT = "psqa> ";
+    const TIMEOUT_MS: i64 = 5000;
+
+    fn init(self: *ProgramStatusShellFixture) !void {
+        if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+        if (std.c.access("/bin/bash", std.c.X_OK) != 0 or std.c.access("/usr/bin/env", std.c.X_OK) != 0) return error.SkipZigTest;
+        // Keep test surfaces off the user's desktop: without an override the
+        // live endpoint resolves under the temporary pref path (no listener).
+        _ = unsetenv("VERDE_LIVE_ENDPOINT");
+        _ = unsetenv("VERDE_LIVE_SOCKET");
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        self.tmp_path = self.path_buf[0..try self.tmp.dir.realPath(std.testing.io, &self.path_buf)];
+        self.db_path = try std.fs.path.join(std.testing.allocator, &.{ self.tmp_path, "state.sqlite" });
+        errdefer std.testing.allocator.free(self.db_path);
+        self.daemon = Daemon.initWithPrefPath(std.testing.allocator, self.tmp_path);
+        errdefer self.daemon.deinit();
+        try attachTestStoreService(&self.daemon, self.db_path);
+    }
+
+    fn deinit(self: *ProgramStatusShellFixture) void {
+        for (self.daemon.sessions.items) |session| {
+            _ = session.forceTerminate();
+            _ = self.daemon.waitForManagedSessionStopped(session.session_id, 2000);
+        }
+        detachTestStoreService(&self.daemon);
+        self.daemon.deinit();
+        std.testing.allocator.free(self.db_path);
+        self.tmp.cleanup();
+    }
+
+    /// Starts the shell the way `verde session new -- bash --norc` does (no
+    /// workspace id, dock, or pane) and waits for its first prompt.
+    fn startShell(self: *ProgramStatusShellFixture, session_id: []const u8) !void {
+        const request = try std.json.Stringify.valueAlloc(std.testing.allocator, .{
+            .jsonrpc = "2.0",
+            .id = 1,
+            .method = "session.create",
+            .params = .{
+                .id = session_id,
+                .cwd = self.tmp_path,
+                .workspace_path = self.tmp_path,
+                .pref_path = self.tmp_path,
+                .command = &[_][]const u8{ "/usr/bin/env", "HISTFILE=/dev/null", "PS1=" ++ PROMPT, "/bin/bash", "--norc", "--noprofile", "-i" },
+            },
+        }, .{});
+        defer std.testing.allocator.free(request);
+        const response = try testSessionRpc(&self.daemon, request);
+        defer std.testing.allocator.free(response);
+        try std.testing.expect(std.mem.indexOf(u8, response, "\"error\"") == null);
+        try self.awaitPrompts(session_id, 1);
+    }
+
+    fn typeLine(self: *ProgramStatusShellFixture, session_id: []const u8, line: []const u8) !void {
+        lockDaemon(&self.daemon);
+        defer self.daemon.mutex.unlock();
+        const session = self.daemon.find(session_id) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(try session.writeInput(line));
+    }
+
+    fn tick(self: *ProgramStatusShellFixture) void {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        lockDaemon(&self.daemon);
+        self.daemon.pollSessions();
+        const publications = self.daemon.collectProgramStatusPublications(arena.allocator(), nowMs());
+        self.daemon.mutex.unlock();
+        self.daemon.publishProgramStatus(publications);
+    }
+
+    fn surfaceStatus(self: *ProgramStatusShellFixture, session_id: []const u8) !?i64 {
+        const service = self.daemon.store_service.?;
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        const row = (try service.store.conn.row("select status from surface_completions where session_id = ?1", .{session_id})) orelse return null;
+        defer row.deinit();
+        return row.int(0);
+    }
+
+    fn awaitStatus(self: *ProgramStatusShellFixture, session_id: []const u8, expected: ?i64) !void {
+        const deadline = nowMs() + TIMEOUT_MS;
+        while (true) {
+            self.tick();
+            const status = try self.surfaceStatus(session_id);
+            if (optionalI64Eql(status, expected)) return;
+            if (nowMs() >= deadline) {
+                std.debug.print("surface {s}: status {?d}, expected {?d}\n", .{ session_id, status, expected });
+                return error.TestUnexpectedResult;
+            }
+            sleepMs(20);
+        }
+    }
+
+    /// The status stays put across drain ticks for `duration_ms`.
+    fn expectStatusHolds(self: *ProgramStatusShellFixture, session_id: []const u8, expected: ?i64, duration_ms: i64) !void {
+        const until = nowMs() + duration_ms;
+        while (nowMs() < until) {
+            self.tick();
+            const status = try self.surfaceStatus(session_id);
+            if (!optionalI64Eql(status, expected)) {
+                std.debug.print("surface {s}: status {?d}, expected it to stay {?d}\n", .{ session_id, status, expected });
+                return error.TestUnexpectedResult;
+            }
+            sleepMs(20);
+        }
+    }
+
+    fn awaitPrompts(self: *ProgramStatusShellFixture, session_id: []const u8, count: usize) !void {
+        const deadline = nowMs() + TIMEOUT_MS;
+        while (true) {
+            self.tick();
+            const seen = seen: {
+                lockDaemon(&self.daemon);
+                defer self.daemon.mutex.unlock();
+                const session = self.daemon.find(session_id) orelse return error.TestUnexpectedResult;
+                break :seen std.mem.count(u8, session.output_ring.items, PROMPT);
+            };
+            if (seen >= count) return;
+            if (nowMs() >= deadline) return error.TestUnexpectedResult;
+            sleepMs(20);
+        }
+    }
+
+    fn awaitExited(self: *ProgramStatusShellFixture, session_id: []const u8) !void {
+        const deadline = nowMs() + TIMEOUT_MS;
+        while (true) {
+            self.tick();
+            const running = running: {
+                lockDaemon(&self.daemon);
+                defer self.daemon.mutex.unlock();
+                const session = self.daemon.find(session_id) orelse return;
+                break :running session.running;
+            };
+            if (!running) return;
+            if (nowMs() >= deadline) return error.TestUnexpectedResult;
+            sleepMs(20);
+        }
+    }
+};
+
+fn optionalI64Eql(a: ?i64, b: ?i64) bool {
+    if (a) |left| return if (b) |right| left == right else false;
+    return b == null;
+}
+
+test "program status clears a blocked report when the reporting child exits" {
+    var fixture: ProgramStatusShellFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const id = "ps-child-exit";
+    try fixture.startShell(id);
+    // A child in its own foreground job reports, then exits on its own.
+    try fixture.typeLine(id, "/bin/sh -c 'printf \"\\033]7501;state=blocked:kind=question:app=qa\\007\"; sleep 1'\n");
+    try fixture.awaitStatus(id, TEST_SURFACE_WAITING);
+    try fixture.awaitStatus(id, null);
+    try fixture.awaitPrompts(id, 2);
+    try fixture.expectStatusHolds(id, null, 200);
+}
+
+test "program status keeps a shell's own blocked report until its next command" {
+    var fixture: ProgramStatusShellFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const id = "ps-shell-report";
+    try fixture.startShell(id);
+    // The shell's builtin printf reports from the shell's own process group:
+    // no program exited, so the report stands while the prompt sits idle.
+    try fixture.typeLine(id, "printf '\\033]7501;state=blocked:kind=permission:app=qa\\007'\n");
+    try fixture.awaitStatus(id, TEST_SURFACE_WAITING);
+    try fixture.awaitPrompts(id, 2);
+    try fixture.expectStatusHolds(id, TEST_SURFACE_WAITING, 300);
+    // The next command handing the terminal back to the shell is a new
+    // prompt cycle (bash --norc emits no OSC 133 A to mark it).
+    try fixture.typeLine(id, "sleep 0.3\n");
+    try fixture.awaitStatus(id, null);
+}
+
+test "program status clears live surfaces when the session's shell exits" {
+    var fixture: ProgramStatusShellFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const id = "ps-shell-exit";
+    try fixture.startShell(id);
+    try fixture.typeLine(id, "printf '\\033]7501;state=blocked:kind=question:app=qa\\007'\n");
+    try fixture.awaitStatus(id, TEST_SURFACE_WAITING);
+    try fixture.typeLine(id, "exit\n");
+    try fixture.awaitExited(id);
+    try fixture.awaitStatus(id, null);
+
+    // A live row the daemon did not publish (a hook, or a client that
+    // re-wrote a stale row) must not outlive the session either.
+    const hook_id = "ps-hook-exit";
+    try fixture.startShell(hook_id);
+    {
+        const service = fixture.daemon.store_service.?;
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        _ = try service.store.upsertSurface(.{
+            .mutation = .{ .request_key = "cli:notify:ps-hook-exit:1", .client_id = "test" },
+            .surface = .{
+                .session_id = hook_id,
+                .workspace_id = "",
+                .workspace_path = fixture.tmp_path,
+                .dock_id = 0,
+                .pane_id = 0,
+                .title = "",
+                .status = "working",
+                .status_changed_at_ms = nowMs(),
+                .completed_at_ms = 0,
+            },
+        });
+    }
+    try fixture.expectStatusHolds(hook_id, TEST_SURFACE_WORKING, 100);
+    try fixture.typeLine(hook_id, "exit\n");
+    try fixture.awaitExited(hook_id);
+    try fixture.awaitStatus(hook_id, null);
+}
+
+test "session.kill clears a live program status surface, even when cleaned up at once" {
+    var fixture: ProgramStatusShellFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const id = "ps-kill";
+    try fixture.startShell(id);
+    try fixture.typeLine(id, "printf '\\033]7501;state=blocked:kind=question:app=qa\\007'\n");
+    try fixture.awaitStatus(id, TEST_SURFACE_WAITING);
+    const kill_response = try testSessionRpc(&fixture.daemon, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session.kill\",\"params\":{\"id\":\"ps-kill\"}}");
+    defer std.testing.allocator.free(kill_response);
+    try std.testing.expect(std.mem.indexOf(u8, kill_response, "\"exited\":true") != null);
+    try fixture.awaitStatus(id, null);
+
+    // Kill, then remove the exited session before any drain tick runs.
+    const cleaned_id = "ps-kill-cleanup";
+    try fixture.startShell(cleaned_id);
+    try fixture.typeLine(cleaned_id, "/bin/sh -c 'printf \"\\033]7501;state=working:app=qa\\007\"; exec sleep 30'\n");
+    try fixture.awaitStatus(cleaned_id, TEST_SURFACE_WORKING);
+    const cleaned_kill = try testSessionRpc(&fixture.daemon, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session.kill\",\"params\":{\"id\":\"ps-kill-cleanup\"}}");
+    defer std.testing.allocator.free(cleaned_kill);
+    try std.testing.expect(std.mem.indexOf(u8, cleaned_kill, "\"exited\":true") != null);
+    const cleanup = try testSessionRpc(&fixture.daemon, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session.cleanup\",\"params\":{}}");
+    defer std.testing.allocator.free(cleanup);
+    try std.testing.expect(fixture.daemon.find(cleaned_id) == null);
+    try fixture.awaitStatus(cleaned_id, null);
+}
+
+test "program status keeps done and error after the session exits" {
+    var fixture: ProgramStatusShellFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const Case = struct { id: []const u8, line: []const u8, status: i64 };
+    const cases = [_]Case{
+        .{ .id = "ps-done-exit", .line = "printf '\\033]7501;state=done:app=qa\\007'\n", .status = TEST_SURFACE_DONE },
+        .{ .id = "ps-error-exit", .line = "/bin/sh -c 'printf \"\\033]7501;state=error:app=qa\\007\"'\n", .status = TEST_SURFACE_ERROR },
+    };
+    for (cases) |case| {
+        try fixture.startShell(case.id);
+        try fixture.typeLine(case.id, case.line);
+        try fixture.awaitStatus(case.id, case.status);
+        try fixture.typeLine(case.id, "exit\n");
+        try fixture.awaitExited(case.id);
+        try fixture.expectStatusHolds(case.id, case.status, 300);
+    }
+}
+
+test "program status startup sweep drops live surfaces left by a dead daemon" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var daemon = Daemon.init(allocator);
+    defer daemon.deinit();
+    try attachTestStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const store = &daemon.store_service.?.store;
+
+    const statuses = [_][]const u8{ "working", "waiting", "done", "error" };
+    for (statuses, 0..) |status, index| {
+        var key_buf: [32]u8 = undefined;
+        _ = try store.upsertSurface(.{
+            .mutation = .{ .request_key = try std.fmt.bufPrint(&key_buf, "sweep-test:{d}", .{index}), .client_id = "test" },
+            .surface = .{
+                .session_id = status,
+                .workspace_id = "",
+                .workspace_path = "/tmp",
+                .dock_id = 0,
+                .pane_id = 0,
+                .title = "",
+                .status = status,
+                .status_changed_at_ms = 1,
+                .completed_at_ms = if (std.mem.eql(u8, status, "done")) 1 else 0,
+            },
+        });
+    }
+    sweepStaleLiveSurfaces(store);
+    try std.testing.expect(try store.surfaceStateAbsent("working"));
+    try std.testing.expect(try store.surfaceStateAbsent("waiting"));
+    try std.testing.expect(!try store.surfaceStateAbsent("done"));
+    try std.testing.expect(!try store.surfaceStateAbsent("error"));
 }
 
 test "process.wait is a bounded immediate check" {

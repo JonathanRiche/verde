@@ -457,6 +457,10 @@ pub const Pane = struct {
     published: ?Published = null,
     /// Foreground process group when the latest report was applied.
     report_pgrp: ?usize = null,
+    /// A foreground job ran since the shell's own latest report. The shell
+    /// is also the reporter when a short-lived child exited before its
+    /// output was read, so its report ends with the next command cycle.
+    shell_job_seen: bool = false,
     /// A lifecycle hook (`verde notify`) reported for this pane while
     /// `hook_pgrp` was in the foreground. Hooks carry richer data (session
     /// titles, subagents, provider thread ids), so they win for that program.
@@ -487,27 +491,38 @@ pub const Pane = struct {
     /// Foreground process group of the program whose report was just applied.
     pub fn noteReporter(self: *Pane, foreground: ?usize) void {
         self.report_pgrp = foreground;
+        self.shell_job_seen = false;
     }
 
-    /// The reporting program left the foreground and its shell took it back:
-    /// treat that as the program's exit (Verde's PTY child is the shell).
+    /// The shell taking the foreground back ends the reporting program
+    /// (Verde's PTY child is the shell). A report from the shell itself has
+    /// no program to exit, so it ends when the shell gets the terminal back
+    /// from a later job: a new prompt cycle, for shells without OSC 133.
     pub fn observeForeground(self: *Pane, current: ?usize, shell_pgrp: usize) void {
         const reporter = self.report_pgrp orelse return;
-        if (reporter == shell_pgrp) return;
-        if (current == null or current.? != shell_pgrp) return;
+        const foreground = current orelse return;
+        if (foreground != shell_pgrp) {
+            if (reporter == shell_pgrp) self.shell_job_seen = true;
+            return;
+        }
+        if (reporter == shell_pgrp and !self.shell_job_seen) return;
         self.tracker.dropLive();
         self.report_pgrp = null;
+        self.shell_job_seen = false;
         self.hook_reported = false;
     }
 
-    pub fn needsForegroundCheck(self: *const Pane, shell_pgrp: usize) bool {
-        const reporter = self.report_pgrp orelse return false;
-        return reporter != shell_pgrp and self.tracker.hasLive();
+    pub fn needsForegroundCheck(self: *const Pane) bool {
+        return self.report_pgrp != null and self.tracker.hasLive();
     }
 
     pub fn processExited(self: *Pane) void {
         self.tracker.dropLive();
         self.report_pgrp = null;
+        self.shell_job_seen = false;
+        // The final change must not wait out the rate limit: the session can
+        // be removed before the next drain tick.
+        self.last_publish_ms = 0;
     }
 
     pub fn noteHookReport(self: *Pane, foreground: ?usize) void {
@@ -938,21 +953,49 @@ test "program status pane treats the shell regaining the foreground as exit" {
     const shell: usize = 100;
     _ = pane.observe(testing.allocator, "\x1b]7501;state=working\x07");
     pane.noteReporter(200);
-    try testing.expect(pane.needsForegroundCheck(shell));
+    try testing.expect(pane.needsForegroundCheck());
     pane.observeForeground(200, shell);
     try testing.expect(pane.tracker.hasLive());
     pane.observeForeground(300, shell);
     try testing.expect(pane.tracker.hasLive());
     pane.observeForeground(shell, shell);
     try testing.expect(!pane.tracker.hasLive());
-    try testing.expect(!pane.needsForegroundCheck(shell));
+    try testing.expect(!pane.needsForegroundCheck());
 
-    // Reports from the shell itself are not dropped when it has the foreground.
-    _ = pane.observe(testing.allocator, "\x1b]7501;state=working\x07");
+    // A report from the shell itself stands while the shell sits at its
+    // prompt, and ends once a later job hands the terminal back.
+    _ = pane.observe(testing.allocator, "\x1b]7501;state=blocked\x07");
     pane.noteReporter(shell);
-    try testing.expect(!pane.needsForegroundCheck(shell));
+    try testing.expect(pane.needsForegroundCheck());
+    pane.observeForeground(shell, shell);
+    pane.observeForeground(null, shell);
+    try testing.expect(pane.tracker.hasLive());
+    pane.observeForeground(400, shell);
+    try testing.expect(pane.tracker.hasLive());
+    pane.observeForeground(shell, shell);
+    try testing.expect(!pane.tracker.hasLive());
+
+    // A new report resets that: the job seen earlier does not end it.
+    _ = pane.observe(testing.allocator, "\x1b]7501;state=working\x07");
+    pane.noteReporter(400);
+    pane.observeForeground(400, shell);
+    _ = pane.observe(testing.allocator, "\x1b]7501;state=blocked\x07");
+    pane.noteReporter(shell);
+    pane.observeForeground(shell, shell);
+    try testing.expect(pane.tracker.hasLive());
     pane.processExited();
     try testing.expect(!pane.tracker.hasLive());
+}
+
+test "program status publishes the change at process exit without waiting out the rate limit" {
+    var pane: Pane = .{};
+    defer pane.deinit(testing.allocator);
+    _ = pane.observe(testing.allocator, "\x1b]7501;state=blocked\x07");
+    pane.noteReporter(100);
+    try testing.expectEqual(SurfaceStatus.waiting, pane.nextPublication(1000).?.action.status.status);
+    pane.processExited();
+    try testing.expect(pane.nextPublication(1001).?.action == .clear);
+    try testing.expect(pane.nextPublication(1002) == null);
 }
 
 test "program status names providers and notification titles" {
