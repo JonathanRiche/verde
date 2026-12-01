@@ -1799,7 +1799,7 @@ fn handleRpc(
                     allocator,
                     parsed.request.id,
                     "forbidden",
-                    "method is not available to paired sessions",
+                    headless.access_protocol.pairedDenialMessage(parsed.request.method) orelse "method is not available to paired sessions",
                 );
                 defer allocator.free(forbidden);
                 try respondJson(request, .forbidden, forbidden);
@@ -2190,7 +2190,7 @@ fn serveWebSocket(
                         allocator,
                         parsed.request.id,
                         "forbidden",
-                        "method is not authorized for this paired session",
+                        headless.access_protocol.pairedDenialMessage(parsed.request.method) orelse "method is not authorized for this paired session",
                     );
                     defer allocator.free(encoded);
                     session.send(encoded) catch {};

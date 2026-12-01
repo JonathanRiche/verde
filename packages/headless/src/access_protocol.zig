@@ -424,9 +424,8 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     .{ .method = "git.changes.pr_message", .scope_mask = REPOSITORY_READ },
     .{ .method = "git.changes.pr_create", .scope_mask = GIT_COMMIT },
     .{ .method = "git.changes.pr_status", .scope_mask = REPOSITORY_READ },
-    // Merging and marking ready act on the chat's own PR, like pr_create;
-    // the daemon re-checks draft, checks and mergeability before merging.
-    .{ .method = "git.changes.pr_merge", .scope_mask = GIT_COMMIT },
+    // Marking ready acts on the chat's own PR, like pr_create. pr_merge is
+    // appended below from PR_MERGE_PAIRED_SCOPE_MASK (owner-only for now).
     .{ .method = "git.changes.pr_ready", .scope_mask = GIT_COMMIT },
     // Rewind preview reads the chat's files and freezes an in-memory plan,
     // like a commit review. `chat.rewind.apply` / `chat.rewind.undo` write the
@@ -467,7 +466,31 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     .{ .method = "process.start", .scope_mask = PROCESS_WRITE },
     .{ .method = "process.restart", .scope_mask = PROCESS_WRITE },
     .{ .method = "process.stop", .scope_mask = PROCESS_WRITE },
-};
+} ++ PR_MERGE_PAIRED_ENTRY;
+
+/// Who may merge a pull request from a paired device: `git.changes.pr_merge`,
+/// which also turns on auto-merge, lands commits on the base branch (usually
+/// the default branch). Owner decision pending: null keeps it owner-only
+/// (paired sessions are refused with `PR_MERGE_OWNER_ONLY_MESSAGE`). To let
+/// the Chat preset merge like it creates PRs, change only this line to
+/// `GIT_COMMIT` (chat:write + repository:read).
+pub const PR_MERGE_PAIRED_SCOPE_MASK: ?u16 = null;
+
+pub const METHOD_PR_MERGE: []const u8 = "git.changes.pr_merge";
+pub const PR_MERGE_OWNER_ONLY_MESSAGE: []const u8 = "Merging is only available on the computer running Verde.";
+
+const PR_MERGE_PAIRED_ENTRY = if (PR_MERGE_PAIRED_SCOPE_MASK) |mask|
+    [1]PairedRpcMethod{.{ .method = METHOD_PR_MERGE, .scope_mask = mask }}
+else
+    [0]PairedRpcMethod{};
+
+/// The user-facing reason a paired session may not call `method`, for
+/// methods refused on purpose; null for every other refusal (the gateway's
+/// generic message).
+pub fn pairedDenialMessage(method: []const u8) ?[]const u8 {
+    if (PR_MERGE_PAIRED_SCOPE_MASK == null and std.mem.eql(u8, method, METHOD_PR_MERGE)) return PR_MERGE_OWNER_ONLY_MESSAGE;
+    return null;
+}
 
 /// Return the exact scope mask required to forward one runtime RPC through a
 /// paired session. Unknown and owner-only methods return null and therefore
@@ -1043,6 +1066,28 @@ test "paired RPC scope policy is exact and fails closed" {
     try std.testing.expect(requiredScopeMaskForRpc("daemon.stop") == null);
     try std.testing.expect(requiredScopeMaskForRpc("future.method") == null);
     try std.testing.expect(requiredScopeMaskForRpc(METHOD_DAEMON_DEVICE_AUTHORIZE) == null);
+}
+
+test "merging a pull request follows the one owner-only switch; status and ready stay paired" {
+    const chat_preset = scopeBit(.chat_write) | scopeBit(.repository_read);
+    try std.testing.expectEqual(scopeBit(.repository_read), requiredScopeMaskForRpc("git.changes.pr_status").?);
+    try std.testing.expectEqual(chat_preset, requiredScopeMaskForRpc("git.changes.pr_ready").?);
+    try std.testing.expectEqual(chat_preset, requiredScopeMaskForRpc("git.changes.pr_create").?);
+    // pr_merge (and with it auto-merge) is reachable exactly when the switch says so.
+    try std.testing.expectEqual(PR_MERGE_PAIRED_SCOPE_MASK, requiredScopeMaskForRpc(METHOD_PR_MERGE));
+    if (PR_MERGE_PAIRED_SCOPE_MASK == null) {
+        try std.testing.expect(requiredScopeMaskForRpc(METHOD_PR_MERGE) == null);
+        try std.testing.expectEqualStrings("Merging is only available on the computer running Verde.", pairedDenialMessage(METHOD_PR_MERGE).?);
+    } else {
+        try std.testing.expect(pairedDenialMessage(METHOD_PR_MERGE) == null);
+    }
+    var listed: usize = 0;
+    for (PAIRED_RPC_METHODS) |entry| {
+        if (std.mem.eql(u8, entry.method, METHOD_PR_MERGE)) listed += 1;
+    }
+    try std.testing.expectEqual(@as(usize, if (PR_MERGE_PAIRED_SCOPE_MASK == null) 0 else 1), listed);
+    try std.testing.expect(pairedDenialMessage("git.changes.pr_ready") == null);
+    try std.testing.expect(pairedDenialMessage("daemon.stop") == null);
 }
 
 test "rewind preview needs chat:write + repository:read and apply/undo stay owner-only" {

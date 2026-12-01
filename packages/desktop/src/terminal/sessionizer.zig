@@ -20152,6 +20152,7 @@ fn gitChangesPrStatusResponse(daemon: *Daemon, id_value: std.json.Value, params:
         }
     };
     const status = switch (try pull_request_status.fetchStatus(runner, arena, target.root, target.repo, number, .{
+        .now_ms = nowMs(),
         .include_merge_options = request.include_merge_options,
         .include_failure_logs = request.include_failure_logs,
     })) {
@@ -20191,6 +20192,7 @@ fn gitChangesPrMergeResponse(daemon: *Daemon, id_value: std.json.Value, params: 
         return try gitChangesPrFailureResponse(allocator, id_value, pull_request.gh_missing);
     const merged = switch (try pull_request_status.merge(runner, arena, request.root, repo, .{
         .number = request.number,
+        .now_ms = nowMs(),
         .method = request.method,
         .delete_branch = request.delete_branch,
         .auto = request.auto,
@@ -27581,6 +27583,10 @@ const TestScriptedGh = struct {
     merge: pull_request.RunResult = .{ .exit_code = 0, .stdout = "" },
     ready: pull_request.RunResult = .{ .exit_code = 0, .stdout = "" },
     delete: pull_request.RunResult = .{ .exit_code = 0, .stdout = "" },
+    /// `enablePullRequestAutoMerge` (`gh api graphql -f query=mutation…`).
+    enable: pull_request.RunResult = .{ .exit_code = 0, .stdout = "{\"data\":{\"enablePullRequestAutoMerge\":{\"pullRequest\":{\"autoMergeRequest\":{\"enabledAt\":\"2026-12-01T18:00:00Z\"}}}}}" },
+    /// The check history query of the post-push grace period.
+    history: pull_request.RunResult = .{ .exit_code = 0, .stdout = "{\"data\":{\"repository\":{\"pullRequest\":{\"commits\":{\"nodes\":[]}},\"pullRequests\":{\"nodes\":[{\"commits\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":{\"state\":\"SUCCESS\"}}}]}}]},\"defaultBranchRef\":null}}}" },
     calls: std.ArrayList([]const u8) = .empty,
 
     fn runner(self: *TestScriptedGh) pull_request.Runner {
@@ -27594,7 +27600,13 @@ const TestScriptedGh = struct {
         std.debug.assert(timeout_ms > 0);
         if (self.missing) return error.GhMissing;
         self.calls.append(self.arena, std.mem.join(self.arena, " ", args) catch return error.OutOfMemory) catch return error.OutOfMemory;
-        if (std.mem.eql(u8, args[0], "api")) return if (std.mem.eql(u8, args[1], "graphql")) self.repo else self.delete;
+        if (std.mem.eql(u8, args[0], "api") and std.mem.eql(u8, args[1], "graphql")) {
+            const query = args[5];
+            if (std.mem.startsWith(u8, query, "query=mutation")) return self.enable;
+            if (std.mem.eql(u8, query, "query=" ++ pull_request_status.CHECK_HISTORY_QUERY)) return self.history;
+            return self.repo;
+        }
+        if (std.mem.eql(u8, args[0], "api")) return self.delete;
         if (std.mem.eql(u8, args[0], "run")) return self.log;
         if (std.mem.eql(u8, args[1], "view")) return self.view;
         if (std.mem.eql(u8, args[1], "checks")) return self.checks;
@@ -27608,12 +27620,43 @@ const TestScriptedGh = struct {
         for (self.calls.items) |call| if (std.mem.startsWith(u8, call, prefix)) return true;
         return false;
     }
+
+    fn countCalls(self: *const TestScriptedGh, needle: []const u8) usize {
+        var count: usize = 0;
+        for (self.calls.items) |call| {
+            if (std.mem.indexOf(u8, call, needle) != null) count += 1;
+        }
+        return count;
+    }
 };
 
+/// A PR last updated long before any test clock: no post-push grace.
+const TEST_PR_UPDATED_LONG_AGO = "2026-01-02T03:04:05Z";
+
 fn testPrView(arena: std.mem.Allocator, state: []const u8, draft: bool, mergeable: []const u8, merge_state: []const u8, with_checks: bool) ![]const u8 {
+    return testPrViewAt(arena, state, draft, mergeable, merge_state, with_checks, TEST_PR_UPDATED_LONG_AGO);
+}
+
+fn testPrViewAt(arena: std.mem.Allocator, state: []const u8, draft: bool, mergeable: []const u8, merge_state: []const u8, with_checks: bool, updated_at: []const u8) ![]const u8 {
     return std.fmt.allocPrint(arena,
-        \\{{"autoMergeRequest":null,"baseRefName":"main","headRefName":"feature/x","headRefOid":"1111111111111111111111111111111111111111","isDraft":{s},"mergeStateStatus":"{s}","mergeable":"{s}","number":12,"reviewDecision":"","state":"{s}","statusCheckRollup":{s},"title":"Add X","url":"https://github.com/acme/app/pull/12"}}
-    , .{ if (draft) "true" else "false", merge_state, mergeable, state, if (with_checks) "[{\"__typename\":\"CheckRun\",\"name\":\"build\"}]" else "[]" });
+        \\{{"autoMergeRequest":null,"baseRefName":"main","headRefName":"feature/x","headRefOid":"1111111111111111111111111111111111111111","id":"PR_kwTEST12","isDraft":{s},"mergeStateStatus":"{s}","mergeable":"{s}","number":12,"reviewDecision":"","state":"{s}","statusCheckRollup":{s},"title":"Add X","updatedAt":"{s}","url":"https://github.com/acme/app/pull/12"}}
+    , .{ if (draft) "true" else "false", merge_state, mergeable, state, if (with_checks) "[{\"__typename\":\"CheckRun\",\"name\":\"build\"}]" else "[]", updated_at });
+}
+
+/// GitHub's `updatedAt` form of a Unix ms time.
+fn testGithubTimestamp(arena: std.mem.Allocator, ms: i64) ![]const u8 {
+    const epoch: std.time.epoch.EpochSeconds = .{ .secs = @intCast(@divFloor(ms, 1000)) };
+    const year_day = epoch.getEpochDay().calculateYearDay();
+    const month_day = year_day.calculateMonthDay();
+    const day_seconds = epoch.getDaySeconds();
+    return std.fmt.allocPrint(arena, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
+        year_day.year,
+        month_day.month.numeric(),
+        month_day.day_index + 1,
+        day_seconds.getHoursIntoDay(),
+        day_seconds.getMinutesIntoHour(),
+        day_seconds.getSecondsIntoMinute(),
+    });
 }
 
 /// Sends one RPC through the daemon's request path; returns the parsed reply.
@@ -27760,7 +27803,137 @@ test "pull request status, merge guard rails and gh failures run end to end agai
     gh.missing = true;
     const missing = try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_MERGE, .{ .workspace_id = "ws-pr", .root = root, .number = 12 });
     try std.testing.expectEqualStrings(git_changes_protocol.ERR_GH_MISSING, testPrErrorCode(missing));
+    // No call of this whole run asked gh to merge with `--auto`.
+    try std.testing.expectEqual(@as(usize, 0), gh.countCalls("--auto"));
 }
+
+test "pull request auto-merge and the post-push grace period run end to end against a scripted gh" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const root = root_buffer[0..root_len];
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var git = git_changes.Git.init(arena) catch return error.SkipZigTest;
+    defer git.deinit();
+    for ([_][]const []const u8{
+        &.{ "init", "-q", "-b", "main" },
+        &.{ "remote", "add", "origin", "git@github.com:acme/app.git" },
+        &.{ "checkout", "-q", "-b", "feature/x" },
+    }) |args| {
+        const result = try git.run(root, args, .{ .read_only = false });
+        if (!result.ok()) return error.SkipZigTest;
+    }
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    var gh: TestScriptedGh = .{ .arena = arena };
+    gh.repo = .{ .exit_code = 0, .stdout = "{\"data\":{\"repository\":{\"autoMergeAllowed\":true,\"mergeCommitAllowed\":true,\"squashMergeAllowed\":true,\"rebaseMergeAllowed\":true,\"viewerDefaultMergeMethod\":\"SQUASH\",\"deleteBranchOnMerge\":false}}}" };
+    daemon.gh_runner_override = gh.runner();
+    {
+        daemon.git_changes.mutex.lock();
+        defer daemon.git_changes.mutex.unlock();
+        gitChangesRememberRootLocked(&daemon, "ws-pr", root);
+    }
+    const head = "1111111111111111111111111111111111111111";
+    const pending_check = "[{\"bucket\":\"pending\",\"link\":\"\",\"name\":\"build\",\"state\":\"IN_PROGRESS\",\"workflow\":\"CI\"}]";
+    const failing_check = "[{\"bucket\":\"fail\",\"link\":\"\",\"name\":\"build\",\"state\":\"FAILURE\",\"workflow\":\"CI\"}]";
+
+    // The sandbox case: checks GitHub does not require (merge state
+    // UNSTABLE). Auto-merge would merge at once, so it is refused before
+    // GitHub is asked anything that could merge.
+    gh.view = .{ .exit_code = 0, .stdout = try testPrView(arena, "OPEN", false, "MERGEABLE", "UNSTABLE", true) };
+    gh.checks = .{ .exit_code = 0, .stdout = failing_check };
+    const failing_auto = try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_MERGE, .{ .workspace_id = "ws-pr", .root = root, .number = 12, .auto = true, .head_sha = head });
+    try std.testing.expectEqualStrings(git_changes_protocol.ERR_CHECKS_FAILING, testPrErrorCode(failing_auto));
+    const overridden_auto = try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_MERGE, .{ .workspace_id = "ws-pr", .root = root, .number = 12, .auto = true, .override_checks = true, .head_sha = head });
+    try std.testing.expectEqualStrings(git_changes_protocol.ERR_AUTO_MERGE_WOULD_MERGE_NOW, testPrErrorCode(overridden_auto));
+    try std.testing.expectEqualStrings("GitHub would merge this now: its checks are not required. Use Merge (or Merge anyway) instead.", overridden_auto.object.get("error").?.object.get("message").?.string);
+    gh.checks = .{ .exit_code = 0, .stdout = pending_check };
+    const pending_auto = try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_MERGE, .{ .workspace_id = "ws-pr", .root = root, .number = 12, .auto = true, .head_sha = head });
+    try std.testing.expectEqualStrings(git_changes_protocol.ERR_AUTO_MERGE_WOULD_MERGE_NOW, testPrErrorCode(pending_auto));
+    // Everything passed: nothing to wait for, so not auto-merge either.
+    gh.view = .{ .exit_code = 0, .stdout = try testPrView(arena, "OPEN", false, "MERGEABLE", "CLEAN", true) };
+    gh.checks = .{ .exit_code = 0, .stdout = "[{\"bucket\":\"pass\",\"link\":\"\",\"name\":\"build\",\"state\":\"SUCCESS\",\"workflow\":\"CI\"}]" };
+    const clean_auto = try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_MERGE, .{ .workspace_id = "ws-pr", .root = root, .number = 12, .auto = true });
+    try std.testing.expectEqualStrings(git_changes_protocol.ERR_AUTO_MERGE_WOULD_MERGE_NOW, testPrErrorCode(clean_auto));
+    try std.testing.expectEqual(@as(usize, 0), gh.countCalls("pr merge"));
+    try std.testing.expectEqual(@as(usize, 0), gh.countCalls("enablePullRequestAutoMerge"));
+
+    // Required checks running (BLOCKED): GitHub's auto-merge is turned on
+    // through the mutation, pinned to the head; `gh pr merge` never runs.
+    gh.view = .{ .exit_code = 0, .stdout = try testPrView(arena, "OPEN", false, "MERGEABLE", "BLOCKED", true) };
+    gh.checks = .{ .exit_code = 0, .stdout = pending_check };
+    const armed = (try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_MERGE, .{ .workspace_id = "ws-pr", .root = root, .number = 12, .auto = true, .method = "rebase", .head_sha = head })).object.get("result").?.object;
+    try std.testing.expectEqualStrings("auto_merge_enabled", armed.get("outcome").?.string);
+    try std.testing.expectEqualStrings("rebase", armed.get("method").?.string);
+    try std.testing.expectEqual(@as(usize, 1), gh.countCalls("enablePullRequestAutoMerge(input:{pullRequestId:$pullRequestId,expectedHeadOid:$expectedHeadOid,mergeMethod:REBASE})"));
+    try std.testing.expectEqual(@as(usize, 1), gh.countCalls("-f pullRequestId=PR_kwTEST12 -f expectedHeadOid=" ++ head));
+    try std.testing.expectEqual(@as(usize, 0), gh.countCalls("pr merge"));
+    // A race: GitHub now sees it mergeable and refuses; nothing merged.
+    gh.enable = .{ .exit_code = 1, .stdout = "{\"data\":{\"enablePullRequestAutoMerge\":null},\"errors\":[{\"type\":\"UNPROCESSABLE\",\"message\":\"Pull request Pull request is in clean status\"}]}", .stderr = "gh: Pull request Pull request is in clean status\n" };
+    const raced = try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_MERGE, .{ .workspace_id = "ws-pr", .root = root, .number = 12, .auto = true, .head_sha = head });
+    try std.testing.expectEqualStrings(git_changes_protocol.ERR_AUTO_MERGE_WOULD_MERGE_NOW, testPrErrorCode(raced));
+    gh.enable = .{ .exit_code = 1, .stdout = fixture_enable_not_allowed, .stderr = "gh: Auto merge is not allowed for this repository\n" };
+    const not_allowed = try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_MERGE, .{ .workspace_id = "ws-pr", .root = root, .number = 12, .auto = true, .head_sha = head });
+    try std.testing.expectEqualStrings(git_changes_protocol.ERR_AUTO_MERGE_UNAVAILABLE, testPrErrorCode(not_allowed));
+    try std.testing.expectEqual(@as(usize, 0), gh.countCalls("pr merge"));
+
+    // Seconds after a push: no checks yet, merge state CLEAN, PR updated
+    // now, and this repository ran checks before. Expected, so a plain
+    // merge waits; "Merge anyway" goes through.
+    const just_now = try testGithubTimestamp(arena, nowMs());
+    gh.view = .{ .exit_code = 0, .stdout = try testPrViewAt(arena, "OPEN", false, "MERGEABLE", "CLEAN", false, just_now) };
+    const history_before = gh.countCalls("pullRequests(first:5");
+    const fresh = (try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_STATUS, .{ .workspace_id = "ws-pr", .root = root, .number = 12 })).object.get("result").?.object;
+    try std.testing.expectEqualStrings("none", fresh.get("checks").?.object.get("rollup").?.string);
+    try std.testing.expect(fresh.get("checks_expected").?.bool);
+    try std.testing.expectEqual(history_before + 1, gh.countCalls("pullRequests(first:5"));
+    const too_soon = try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_MERGE, .{ .workspace_id = "ws-pr", .root = root, .number = 12, .head_sha = head });
+    try std.testing.expectEqualStrings(git_changes_protocol.ERR_CHECKS_PENDING, testPrErrorCode(too_soon));
+    try std.testing.expectEqual(@as(usize, 0), gh.countCalls("pr merge"));
+    // Auto-merge right after the push would merge at once (CLEAN): refused.
+    const too_soon_auto = try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_MERGE, .{ .workspace_id = "ws-pr", .root = root, .number = 12, .auto = true, .head_sha = head });
+    try std.testing.expectEqualStrings(git_changes_protocol.ERR_AUTO_MERGE_WOULD_MERGE_NOW, testPrErrorCode(too_soon_auto));
+    const anyway = (try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_MERGE, .{ .workspace_id = "ws-pr", .root = root, .number = 12, .override_checks = true, .head_sha = head })).object.get("result").?.object;
+    try std.testing.expectEqualStrings("merged", anyway.get("outcome").?.string);
+    try std.testing.expectEqual(@as(usize, 1), gh.countCalls("pr merge 12 --repo github.com/acme/app --squash --match-head-commit " ++ head));
+
+    // A repository that never ran checks: none means none, even right away.
+    gh.history = .{ .exit_code = 0, .stdout = "{\"data\":{\"repository\":{\"pullRequest\":{\"commits\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":null}}]}},\"pullRequests\":{\"nodes\":[]},\"defaultBranchRef\":{\"target\":{\"statusCheckRollup\":null}}}}}" };
+    const no_ci = (try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_STATUS, .{ .workspace_id = "ws-pr", .root = root, .number = 12 })).object.get("result").?.object;
+    try std.testing.expect(!no_ci.get("checks_expected").?.bool);
+    // Long after the push: no history call at all, and no wait.
+    gh.history = .{ .exit_code = 1, .stderr = "history must not be asked\n" };
+    gh.view = .{ .exit_code = 0, .stdout = try testPrView(arena, "OPEN", false, "MERGEABLE", "CLEAN", false) };
+    const history_settled = gh.countCalls("pullRequests(first:5");
+    const settled = (try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_STATUS, .{ .workspace_id = "ws-pr", .root = root, .number = 12 })).object.get("result").?.object;
+    try std.testing.expect(!settled.get("checks_expected").?.bool);
+    try std.testing.expectEqual(history_settled, gh.countCalls("pullRequests(first:5"));
+    const plain = (try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_MERGE, .{ .workspace_id = "ws-pr", .root = root, .number = 12, .head_sha = head })).object.get("result").?.object;
+    try std.testing.expectEqualStrings("merged", plain.get("outcome").?.string);
+
+    // Someone else merged it after the guard rails looked: gh exits 0 with
+    // a warning; Verde reports that instead of "Merged".
+    gh.merge = .{ .exit_code = 0, .stderr = "! Pull request acme/app#12 was already merged\n" };
+    const late = try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_MERGE, .{ .workspace_id = "ws-pr", .root = root, .number = 12, .head_sha = head });
+    try std.testing.expectEqualStrings(git_changes_protocol.ERR_PR_CLOSED, testPrErrorCode(late));
+    // GitHub refuses a draft (marked draft after Verde looked): pr_draft.
+    gh.merge = .{ .exit_code = 1, .stderr = "GraphQL: Pull Request is still a draft (mergePullRequest)\n" };
+    const drafted = try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_MERGE, .{ .workspace_id = "ws-pr", .root = root, .number = 12, .head_sha = head });
+    try std.testing.expectEqualStrings(git_changes_protocol.ERR_PR_DRAFT, testPrErrorCode(drafted));
+
+    try std.testing.expectEqual(@as(usize, 0), gh.countCalls("--auto"));
+}
+
+/// `gh api graphql` stdout for `enablePullRequestAutoMerge` on a repository
+/// without auto-merge (captured from the QA sandbox).
+const fixture_enable_not_allowed =
+    \\{"data":{"enablePullRequestAutoMerge":null},"errors":[{"type":"UNPROCESSABLE","path":["enablePullRequestAutoMerge"],"locations":[{"line":1,"column":37}],"message":"Auto merge is not allowed for this repository"}]}
+;
 
 /// Scripted gh for issue intake: list and view answers, every call recorded.
 const TestIssueGh = struct {

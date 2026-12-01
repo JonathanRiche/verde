@@ -55,6 +55,10 @@ pub const Method = enum { squash, merge, rebase };
 pub const View = struct {
     number: u32,
     url: []const u8,
+    /// GraphQL node id, for `enablePullRequestAutoMerge`.
+    id: []const u8 = "",
+    /// `updatedAt` as Unix ms; every push bumps it (see `checksExpected`).
+    updated_at_ms: ?i64 = null,
     title: []const u8 = "",
     state: PrState = .open,
     head: []const u8 = "",
@@ -164,10 +168,23 @@ pub fn summarizeChecks(arena: std.mem.Allocator, checks: []const Check) OutOfMem
 // ---------------------------------------------------------------------------
 // gh arguments (pure)
 
-pub const VIEW_FIELDS = "number,url,title,state,isDraft,mergeable,mergeStateStatus,reviewDecision,headRefName,headRefOid,baseRefName,autoMergeRequest,statusCheckRollup";
+pub const VIEW_FIELDS = "number,url,id,updatedAt,title,state,isDraft,mergeable,mergeStateStatus,reviewDecision,headRefName,headRefOid,baseRefName,autoMergeRequest,statusCheckRollup";
 pub const CHECK_FIELDS = "name,state,bucket,link,workflow";
 /// Merge settings `gh repo view --json` lacks (`autoMergeAllowed`), in one call.
 pub const REPO_QUERY = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){autoMergeAllowed mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed viewerDefaultMergeMethod deleteBranchOnMerge}}";
+/// Has this repository run checks before? The PR's previous commit, the
+/// heads of the most recently updated PRs and the default branch's tip, each
+/// with its check rollup (null when it has none). See `checksExpected`.
+pub const CHECK_HISTORY_QUERY = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){commits(last:2){nodes{commit{statusCheckRollup{state}}}}} pullRequests(first:5,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{commits(last:1){nodes{commit{statusCheckRollup{state}}}}}} defaultBranchRef{target{... on Commit{statusCheckRollup{state}}}}}}";
+
+/// Turns on GitHub's auto-merge, pinned to the head the guard rails checked.
+/// Unlike `gh pr merge --auto` (which merges at once when GitHub could),
+/// this never merges: GitHub refuses it for a PR it could merge right now.
+/// The method is a literal (one per method) so no enum value travels as a
+/// string variable.
+fn enableAutoMergeMutation(comptime method: []const u8) []const u8 {
+    return "mutation($pullRequestId:ID!,$expectedHeadOid:GitObjectID!){enablePullRequestAutoMerge(input:{pullRequestId:$pullRequestId,expectedHeadOid:$expectedHeadOid,mergeMethod:" ++ method ++ "}){pullRequest{autoMergeRequest{enabledAt}}}}";
+}
 
 fn fmt(arena: std.mem.Allocator, comptime format: []const u8, args: anytype) OutOfMemory![]const u8 {
     return std.fmt.allocPrint(arena, format, args);
@@ -211,11 +228,13 @@ pub const MergeArgs = struct {
     repo_slug: []const u8,
     number: []const u8,
     method: Method,
-    auto: bool = false,
     /// GitHub refuses the merge when the head moved past this commit.
     match_head: ?[]const u8 = null,
 };
 
+/// An immediate merge. Never `--auto` (gh merges at once whenever GitHub
+/// could, which turned "merge when checks pass" into "merge now" for checks
+/// that are not required; auto-merge goes through `enableAutoMergeArgs`).
 /// Never `--delete-branch`: gh would also delete the local branch and switch
 /// the checkout. `--repo` keeps gh away from the local repository entirely.
 pub fn mergeArgs(arena: std.mem.Allocator, options: MergeArgs) OutOfMemory![]const []const u8 {
@@ -226,9 +245,41 @@ pub fn mergeArgs(arena: std.mem.Allocator, options: MergeArgs) OutOfMemory![]con
         .merge => "--merge",
         .rebase => "--rebase",
     });
-    if (options.auto) try args.append(arena, "--auto");
     if (options.match_head) |sha| if (sha.len > 0) try args.appendSlice(arena, &.{ "--match-head-commit", sha });
     return args.items;
+}
+
+/// `enablePullRequestAutoMerge` through `gh api graphql`, pinned to
+/// `head_sha` (GitHub's `expectedHeadOid`).
+pub fn enableAutoMergeArgs(arena: std.mem.Allocator, host: []const u8, pull_request_id: []const u8, method: Method, head_sha: []const u8) OutOfMemory![]const []const u8 {
+    const query = switch (method) {
+        .squash => comptime enableAutoMergeMutation("SQUASH"),
+        .merge => comptime enableAutoMergeMutation("MERGE"),
+        .rebase => comptime enableAutoMergeMutation("REBASE"),
+    };
+    const args = try arena.alloc([]const u8, 10);
+    args[0..10].* = .{
+        "api",        "graphql",
+        "--hostname", host,
+        "-f",         try fmt(arena, "query={s}", .{query}),
+        "-f",         try fmt(arena, "pullRequestId={s}", .{pull_request_id}),
+        "-f",         try fmt(arena, "expectedHeadOid={s}", .{head_sha}),
+    };
+    return args;
+}
+
+/// `-F number` sends an Int; owner and name stay strings (`-f`).
+pub fn checkHistoryArgs(arena: std.mem.Allocator, repo: GithubRepo, number: u32) OutOfMemory![]const []const u8 {
+    const args = try arena.alloc([]const u8, 12);
+    args[0..12].* = .{
+        "api",        "graphql",
+        "--hostname", repo.host,
+        "-f",         try fmt(arena, "query={s}", .{CHECK_HISTORY_QUERY}),
+        "-f",         try fmt(arena, "owner={s}", .{repo.owner}),
+        "-f",         try fmt(arena, "name={s}", .{repo.name}),
+        "-F",         try fmt(arena, "number={d}", .{number}),
+    };
+    return args;
 }
 
 pub fn readyArgs(repo_slug: []const u8, number: []const u8) [5][]const u8 {
@@ -268,6 +319,8 @@ pub fn parseView(arena: std.mem.Allocator, stdout: []const u8) ParseError!View {
     const Raw = struct {
         number: u32,
         url: []const u8,
+        id: []const u8 = "",
+        updatedAt: []const u8 = "",
         title: []const u8 = "",
         state: []const u8 = "OPEN",
         isDraft: bool = false,
@@ -295,6 +348,8 @@ pub fn parseView(arena: std.mem.Allocator, stdout: []const u8) ParseError!View {
     return .{
         .number = raw.number,
         .url = raw.url,
+        .id = raw.id,
+        .updated_at_ms = parseTimestampMs(raw.updatedAt),
         .title = raw.title,
         .state = prState(raw.state, raw.isDraft),
         .head = raw.headRefName,
@@ -355,6 +410,78 @@ pub fn parseMergeOptions(arena: std.mem.Allocator, stdout: []const u8) ParseErro
     };
 }
 
+/// GitHub's `2026-12-01T17:58:39Z` as Unix ms (a fractional part is
+/// accepted and dropped), or null for anything else.
+pub fn parseTimestampMs(value: []const u8) ?i64 {
+    if (value.len < 20 or value[4] != '-' or value[7] != '-' or value[10] != 'T' or
+        value[13] != ':' or value[16] != ':' or value[value.len - 1] != 'Z') return null;
+    if (value.len > 20) {
+        if (value[19] != '.' or value.len < 22) return null;
+        for (value[20 .. value.len - 1]) |c| if (!std.ascii.isDigit(c)) return null;
+    }
+    const year = std.fmt.parseInt(u16, value[0..4], 10) catch return null;
+    const month = std.fmt.parseInt(u8, value[5..7], 10) catch return null;
+    const day = std.fmt.parseInt(u8, value[8..10], 10) catch return null;
+    const hour = std.fmt.parseInt(u8, value[11..13], 10) catch return null;
+    const minute = std.fmt.parseInt(u8, value[14..16], 10) catch return null;
+    const second = std.fmt.parseInt(u8, value[17..19], 10) catch return null;
+    if (year < 1970 or month < 1 or month > 12 or day < 1 or hour > 23 or minute > 59 or second > 60) return null;
+    if (day > std.time.epoch.getDaysInMonth(year, @enumFromInt(month))) return null;
+    var days: i64 = 0;
+    var cursor: u16 = 1970;
+    while (cursor < year) : (cursor += 1) days += std.time.epoch.getDaysInYear(cursor);
+    var month_cursor: u8 = 1;
+    while (month_cursor < month) : (month_cursor += 1) days += std.time.epoch.getDaysInMonth(year, @enumFromInt(month_cursor));
+    days += @as(i64, day) - 1;
+    const seconds = days * std.time.epoch.secs_per_day + @as(i64, hour) * 3600 + @as(i64, minute) * 60 + @as(i64, second);
+    return seconds * std.time.ms_per_s;
+}
+
+/// `CHECK_HISTORY_QUERY`'s answer: true when any commit in it has a check
+/// rollup (the repository runs checks), false when none has.
+pub fn parseCheckHistory(arena: std.mem.Allocator, stdout: []const u8) ParseError!bool {
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, std.mem.trim(u8, stdout, " \t\r\n"), .{ .allocate = .alloc_always }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.Unexpected,
+    };
+    if (root != .object) return error.Unexpected;
+    const data = root.object.get("data") orelse return error.Unexpected;
+    if (data != .object) return error.Unexpected;
+    return anyCheckRollup(data, 0);
+}
+
+fn anyCheckRollup(value: std.json.Value, depth: usize) bool {
+    // The query nests 8 levels deep; anything deeper is not ours.
+    if (depth > 16) return false;
+    switch (value) {
+        .object => |object| {
+            var it = object.iterator();
+            while (it.next()) |entry| {
+                if (std.mem.eql(u8, entry.key_ptr.*, "statusCheckRollup")) {
+                    if (entry.value_ptr.* != .null) return true;
+                } else if (anyCheckRollup(entry.value_ptr.*, depth + 1)) return true;
+            }
+        },
+        .array => |array| for (array.items) |item| if (anyCheckRollup(item, depth + 1)) return true,
+        else => {},
+    }
+    return false;
+}
+
+/// GitHub confirmed the auto-merge request (`autoMergeRequest` is set).
+pub fn parseAutoMergeEnabled(arena: std.mem.Allocator, stdout: []const u8) OutOfMemory!bool {
+    const Reply = struct { data: ?struct { enablePullRequestAutoMerge: ?struct { pullRequest: ?struct { autoMergeRequest: ?std.json.Value = null } = null } = null } = null };
+    const reply = std.json.parseFromSliceLeaky(Reply, arena, std.mem.trim(u8, stdout, " \t\r\n"), .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    const data = reply.data orelse return false;
+    const enabled = data.enablePullRequestAutoMerge orelse return false;
+    const pr = enabled.pullRequest orelse return false;
+    const request = pr.autoMergeRequest orelse return false;
+    return request != .null;
+}
+
 /// Job id of an Actions check link (`.../actions/runs/<run>/job/<job>`).
 pub fn jobIdFromLink(link: []const u8) ?[]const u8 {
     const runs = std.mem.indexOf(u8, link, "/actions/runs/") orelse return null;
@@ -381,18 +508,51 @@ fn ghOutput(result: RunResult) []const u8 {
     return if (std.mem.trim(u8, result.stderr, " \t\r\n").len > 0) result.stderr else result.stdout;
 }
 
-/// A failed `gh pr merge`, mapped onto the merge error codes.
+pub const HEAD_CHANGED_MESSAGE = "The pull request got new commits since you looked. Refresh and try again.";
+/// `auto` while checks run or fail that GitHub does not require.
+pub const WOULD_MERGE_NOW_UNREQUIRED_MESSAGE = "GitHub would merge this now: its checks are not required. Use Merge (or Merge anyway) instead.";
+/// `auto` with nothing left to wait for.
+pub const WOULD_MERGE_NOW_READY_MESSAGE = "GitHub would merge this now: nothing is left to wait for. Use Merge instead.";
+/// GitHub's own refusal, when Verde's facts said it would wait (a race).
+pub const WOULD_MERGE_NOW_MESSAGE = "GitHub would merge this now: nothing it requires is left to wait for. Use Merge (or Merge anyway) instead.";
+
+/// One gh result's stderr or stdout (`gh api` writes GraphQL errors to
+/// stdout as JSON and a `gh: …` line to stderr) contains any of `needles`.
+fn outputHasAny(result: RunResult, needles: []const []const u8) bool {
+    for (needles) |needle| {
+        if (containsIgnoreCase(result.stderr, needle) or containsIgnoreCase(result.stdout, needle)) return true;
+    }
+    return false;
+}
+
+/// A failed `gh pr merge` or `enablePullRequestAutoMerge`, mapped onto the
+/// merge error codes. GitHub refusals Verde knows get Verde's own one-line
+/// message (gh follows some of them with an `--auto` hint and shell
+/// commands); anything else keeps gh's first error line (`ghFailure`).
 pub fn mergeFailure(result: RunResult) Failure {
     if (result.timed_out) return pull_request.ghFailure(result);
-    const output = ghOutput(result);
-    if (containsIgnoreCase(output, "Head branch was modified") or containsIgnoreCase(output, "match-head-commit") or containsIgnoreCase(output, "expected head"))
-        return .{ .code = proto.ERR_PR_HEAD_CHANGED, .message = "The pull request got new commits since you looked. Refresh and try again." };
-    if (containsIgnoreCase(output, "auto-merge") or containsIgnoreCase(output, "auto merge") or containsIgnoreCase(output, "enablePullRequestAutoMerge")) {
-        if (containsIgnoreCase(output, "not allowed") or containsIgnoreCase(output, "disabled") or containsIgnoreCase(output, "not enabled"))
-            return .{ .code = proto.ERR_AUTO_MERGE_UNAVAILABLE, .message = "Auto-merge is not turned on for this repository." };
-    }
-    if (containsIgnoreCase(output, "not mergeable") or containsIgnoreCase(output, "merge conflict"))
-        return .{ .code = proto.ERR_NOT_MERGEABLE, .message = pull_request.ghMessage(output) };
+    if (outputHasAny(result, &.{ "Head branch was modified", "match-head-commit", "expected head", "expectedHeadOid" }))
+        return .{ .code = proto.ERR_PR_HEAD_CHANGED, .message = HEAD_CHANGED_MESSAGE };
+    if (outputHasAny(result, &.{"Could not resolve to a PullRequest"}))
+        return .{ .code = proto.ERR_NO_PULL_REQUEST, .message = "GitHub can't find this pull request any more. Refresh and try again." };
+    if (outputHasAny(result, &.{ "still a draft", "in draft status" }))
+        return .{ .code = proto.ERR_PR_DRAFT, .message = "This pull request is a draft on GitHub. Mark it ready for review first." };
+    if (outputHasAny(result, &.{"already merged"}))
+        return .{ .code = proto.ERR_PR_CLOSED, .message = "This pull request was already merged on GitHub." };
+    if (outputHasAny(result, &.{ "auto-merge", "auto merge", "enablePullRequestAutoMerge" }) and
+        outputHasAny(result, &.{ "not allowed", "disabled", "not enabled" }))
+        return .{ .code = proto.ERR_AUTO_MERGE_UNAVAILABLE, .message = "Auto-merge is not turned on for this repository." };
+    // `Pull request Pull request is in clean status (enablePullRequestAutoMerge)`
+    if (outputHasAny(result, &.{ "in clean status", "in unstable status", "in has_hooks status" }))
+        return .{ .code = proto.ERR_AUTO_MERGE_WOULD_MERGE_NOW, .message = WOULD_MERGE_NOW_MESSAGE };
+    if (outputHasAny(result, &.{ "merge commit cannot be cleanly created", "merge conflict", "in dirty status" }))
+        return .{ .code = proto.ERR_NOT_MERGEABLE, .message = "GitHub can't merge it: it has conflicts with its base branch. Resolve them first." };
+    if (outputHasAny(result, &.{ "not up to date with the base branch", "in behind status" }))
+        return .{ .code = proto.ERR_NOT_MERGEABLE, .message = "The branch is behind its base, and the branch rules require it to be up to date. Update the branch first." };
+    if (outputHasAny(result, &.{ "base branch policy prohibits", "in blocked status", "Required status check" }))
+        return .{ .code = proto.ERR_NOT_MERGEABLE, .message = "GitHub's branch rules block this merge (required reviews or checks)." };
+    if (outputHasAny(result, &.{"not mergeable"}))
+        return .{ .code = proto.ERR_NOT_MERGEABLE, .message = "GitHub can't merge this pull request right now. Refresh to see why." };
     return pull_request.ghFailure(result);
 }
 
@@ -409,8 +569,12 @@ pub const MergeFacts = struct {
     rollup: Rollup = .none,
     failed: u32 = 0,
     pending: u32 = 0,
+    /// `rollup` is `none` only because a recent push's checks have not been
+    /// reported yet (`checksExpected`).
+    checks_expected: bool = false,
 
-    pub fn fromView(view: View, checks: proto.PrChecks) MergeFacts {
+    pub fn fromStatus(status: Status) MergeFacts {
+        const view = status.view;
         return .{
             .number = view.number,
             .state = view.state,
@@ -418,12 +582,53 @@ pub const MergeFacts = struct {
             .merge_state = view.merge_state,
             .review_decision = view.review_decision,
             .base = view.base,
-            .rollup = parseRollup(checks.rollup),
-            .failed = checks.failed,
-            .pending = checks.pending,
+            .rollup = parseRollup(status.checks.rollup),
+            .failed = status.checks.failed,
+            .pending = status.checks.pending,
+            .checks_expected = status.checks_expected,
         };
     }
 };
+
+/// The PR changed (`updatedAt`, which every push bumps) within the grace
+/// period of `now_ms`. Either direction counts, for clock skew between this
+/// machine and GitHub; a timestamp further off than that is ignored, so a
+/// wrong clock cannot hold a merge forever.
+pub fn withinChecksGrace(updated_at_ms: ?i64, now_ms: i64) bool {
+    const updated = updated_at_ms orelse return false;
+    const age = now_ms - updated;
+    return age > -proto.PR_CHECKS_GRACE_MS and age < proto.PR_CHECKS_GRACE_MS;
+}
+
+/// GitHub reports no checks (`rollup` none) right after a push, before the
+/// new head's checks are registered (7 to 14 s observed, merge state
+/// `clean`). Treat that as running checks while the PR was updated within
+/// the grace period AND the repository has run checks before; after it, or
+/// in a repository without CI, `none` means none.
+pub fn checksExpected(rollup: Rollup, updated_at_ms: ?i64, now_ms: i64, had_checks_before: bool) bool {
+    return rollup == .none and had_checks_before and withinChecksGrace(updated_at_ms, now_ms);
+}
+
+/// GitHub merges a PR in these states at once (gh's `isImmediatelyMergeable`):
+/// `enablePullRequestAutoMerge` refuses them, `gh pr merge --auto` merges.
+pub fn mergesNow(merge_state: []const u8) bool {
+    for ([_][]const u8{ "clean", "unstable", "has_hooks" }) |state| {
+        if (std.mem.eql(u8, merge_state, state)) return true;
+    }
+    return false;
+}
+
+/// Why turning on auto-merge must not reach GitHub, or null: GitHub could
+/// merge this PR right now, so auto-merge would not wait for anything (it
+/// only waits for REQUIRED checks and reviews). Runs after `mergeGuard`.
+pub fn autoMergeRefusal(facts: MergeFacts) ?Failure {
+    if (!mergesNow(facts.merge_state)) return null;
+    const checks_unsettled = facts.rollup == .pending or facts.rollup == .failing or facts.checks_expected;
+    return .{
+        .code = proto.ERR_AUTO_MERGE_WOULD_MERGE_NOW,
+        .message = if (checks_unsettled) WOULD_MERGE_NOW_UNREQUIRED_MESSAGE else WOULD_MERGE_NOW_READY_MESSAGE,
+    };
+}
 
 pub const MergeIntent = struct {
     auto: bool = false,
@@ -448,10 +653,17 @@ pub fn mergeGuard(arena: std.mem.Allocator, facts: MergeFacts, intent: MergeInte
         return .{ .code = proto.ERR_NOT_MERGEABLE, .message = try fmt(arena, "Pull request #{d} has conflicts with {s}. Resolve them first.", .{ n, base }) };
     if (!intent.override_checks) {
         if (facts.rollup == .failing) return .{ .code = proto.ERR_CHECKS_FAILING, .message = try fmt(arena, "{d} check{s} failing. Fix {s} or choose Merge anyway.", .{ facts.failed, if (facts.failed == 1) " is" else "s are", if (facts.failed == 1) "it" else "them" }) };
-        if (facts.rollup == .pending and !intent.auto) return .{ .code = proto.ERR_CHECKS_PENDING, .message = try fmt(arena, "{d} check{s} still running. Wait, turn on auto-merge, or choose Merge anyway.", .{ facts.pending, if (facts.pending == 1) " is" else "s are" }) };
+        if (facts.rollup == .pending and !intent.auto) {
+            // Auto-merge waits only for required checks: offer it only when
+            // GitHub would actually wait.
+            const advice = if (mergesNow(facts.merge_state)) "GitHub doesn't require them, so auto-merge can't wait for them. Wait, or choose Merge anyway." else "Wait, turn on auto-merge, or choose Merge anyway.";
+            return .{ .code = proto.ERR_CHECKS_PENDING, .message = try fmt(arena, "{d} check{s} still running. {s}", .{ facts.pending, if (facts.pending == 1) " is" else "s are", advice }) };
+        }
+        if (facts.rollup == .none and facts.checks_expected and !intent.auto)
+            return .{ .code = proto.ERR_CHECKS_PENDING, .message = "GitHub hasn't reported the checks for the latest push yet. Wait a minute, or choose Merge anyway." };
     }
     if (intent.auto) return null;
-    const checks_quiet = facts.rollup == .passing or facts.rollup == .none;
+    const checks_quiet = (facts.rollup == .passing or facts.rollup == .none) and !facts.checks_expected;
     if (std.mem.eql(u8, facts.merge_state, "behind") and checks_quiet)
         return .{ .code = proto.ERR_NOT_MERGEABLE, .message = try fmt(arena, "Pull request #{d} is behind {s}, and the branch rules require it to be up to date. Update the branch first.", .{ n, base }) };
     if (std.mem.eql(u8, facts.merge_state, "blocked") and checks_quiet) {
@@ -482,19 +694,79 @@ pub fn pickMethod(options: ?proto.PrMergeOptions, requested: ?[]const u8) Outcom
     } } };
 }
 
-/// `auto` on a PR GitHub would merge right now is a plain merge: GitHub
-/// rejects enabling auto-merge on a PR in clean status.
-pub fn effectiveAuto(facts: MergeFacts, requested: bool) bool {
-    if (!requested) return false;
-    const ready = (facts.rollup == .passing or facts.rollup == .none) and std.mem.eql(u8, facts.merge_state, "clean");
-    return !ready;
-}
-
 // ---------------------------------------------------------------------------
 // Failure summary (pure)
 
-/// Printable UTF-8 of one log or name: ANSI escapes and control bytes other
-/// than tabs dropped, invalid UTF-8 as `?`.
+/// Longest caret-notation OSC (`^[]8;;url^G`) that is stripped; an
+/// unterminated one is left alone as ordinary text.
+const MAX_CARET_OSC_BYTES: usize = 2048;
+
+/// End of the real escape sequence whose ESC is at `start`: CSI
+/// (`ESC [ params final`), OSC (`ESC ] … BEL` or `ESC ] … ESC \`), else a
+/// two-byte escape.
+fn escapeEnd(text: []const u8, start: usize) usize {
+    var i = start + 1;
+    if (i >= text.len) return i;
+    switch (text[i]) {
+        '[' => {
+            i += 1;
+            while (i < text.len and !(text[i] >= 0x40 and text[i] <= 0x7e)) i += 1;
+            return @min(i + 1, text.len);
+        },
+        ']' => {
+            i += 1;
+            while (i < text.len) : (i += 1) {
+                if (text[i] == 0x07) return i + 1;
+                if (text[i] == 0x1b and i + 1 < text.len and text[i + 1] == '\\') return i + 2;
+            }
+            return text.len;
+        },
+        else => return i + 1,
+    }
+}
+
+/// End of the caret-notation escape (`^[` written as two visible bytes, as
+/// `gh run view --log-failed` prints ESC) at `start`, or null when the text
+/// there is not one. Only well-formed sequences match, so text that merely
+/// contains `^[` (a regex like `^[a-z]+` or `^[[:space:]]`) is kept: CSI
+/// needs `^[[`, digit/`;`/`?` parameters and a known final (`m`, `K`, `J` alone;
+/// also cursor moves and modes with parameters); OSC needs `^[]`, a digit
+/// and a terminator (`^G`, BEL or `^[\`) within `MAX_CARET_OSC_BYTES`.
+fn caretEscapeEnd(text: []const u8, start: usize) ?usize {
+    if (!std.mem.startsWith(u8, text[start..], "^[") or start + 2 >= text.len) return null;
+    var i = start + 2;
+    switch (text[i]) {
+        '[' => {
+            i += 1;
+            const params_start = i;
+            // Digits, `;` and `?` only: `:` would read `^[[:space:]]` as one.
+            while (i < text.len and (std.ascii.isDigit(text[i]) or text[i] == ';' or text[i] == '?')) i += 1;
+            if (i >= text.len) return null;
+            const final = text[i];
+            const bare = "mKJ";
+            const with_params = "mKJHABCDEFGfsuhlr";
+            const allowed = if (i == params_start) bare else with_params;
+            if (std.mem.indexOfScalar(u8, allowed, final) == null) return null;
+            return i + 1;
+        },
+        ']' => {
+            i += 1;
+            if (i >= text.len or !std.ascii.isDigit(text[i])) return null;
+            const limit = @min(text.len, start + MAX_CARET_OSC_BYTES);
+            while (i < limit) : (i += 1) {
+                if (text[i] == 0x07 or text[i] == '\n') return if (text[i] == 0x07) i + 1 else null;
+                if (std.mem.startsWith(u8, text[i..], "^G")) return i + 2;
+                if (std.mem.startsWith(u8, text[i..], "^[\\")) return i + 3;
+            }
+            return null;
+        },
+        else => return null,
+    }
+}
+
+/// Printable UTF-8 of one log or name: ANSI escapes (real ESC bytes and
+/// gh's caret notation `^[[36;1m`) and control bytes other than tabs
+/// dropped, invalid UTF-8 as `?`.
 pub fn sanitizeText(arena: std.mem.Allocator, text: []const u8, keep_newlines: bool) OutOfMemory![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.ensureTotalCapacity(arena, text.len);
@@ -502,15 +774,13 @@ pub fn sanitizeText(arena: std.mem.Allocator, text: []const u8, keep_newlines: b
     while (i < text.len) {
         const c = text[i];
         if (c == 0x1b) {
-            // CSI `ESC [ ... final` or a two-byte escape.
-            i += 1;
-            if (i < text.len and text[i] == '[') {
-                i += 1;
-                while (i < text.len and !(text[i] >= 0x40 and text[i] <= 0x7e)) i += 1;
-            }
-            i += 1;
+            i = escapeEnd(text, i);
             continue;
         }
+        if (c == '^') if (caretEscapeEnd(text, i)) |end| {
+            i = end;
+            continue;
+        };
         if (c == '\n') {
             try out.append(arena, if (keep_newlines) '\n' else ' ');
             i += 1;
@@ -816,6 +1086,25 @@ pub fn fetchMergeOptions(runner: Runner, arena: std.mem.Allocator, cwd: []const 
 
 /// Excerpt of a failed Actions job's log; null when it is not an Actions
 /// job, gh fails, or the log is too large for the runner's output cap.
+/// Whether the repository has run checks before (`CHECK_HISTORY_QUERY`).
+/// When GitHub does not answer, true: inside the grace period that holds a
+/// merge back a little longer, never more.
+pub fn fetchCheckHistory(runner: Runner, arena: std.mem.Allocator, cwd: []const u8, repo: GithubRepo, number: u32) OutOfMemory!bool {
+    const args = try checkHistoryArgs(arena, repo, number);
+    const result = runner.run(arena, cwd, args, REPO_TIMEOUT_MS) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.GhMissing => return true,
+    };
+    if (!result.ok()) {
+        log.info("check history unavailable exit={?d} timed_out={}", .{ result.exit_code, result.timed_out });
+        return true;
+    }
+    return parseCheckHistory(arena, result.stdout) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Unexpected => true,
+    };
+}
+
 pub fn fetchFailureExcerpt(runner: Runner, arena: std.mem.Allocator, cwd: []const u8, repo: GithubRepo, check: Check) OutOfMemory!?[]const u8 {
     const job = jobIdFromLink(check.link) orelse return null;
     const slug = try slugOf(arena, repo);
@@ -832,6 +1121,8 @@ pub fn fetchFailureExcerpt(runner: Runner, arena: std.mem.Allocator, cwd: []cons
 }
 
 pub const StatusOptions = struct {
+    /// Wall clock (Unix ms) for the post-push grace period (`checksExpected`).
+    now_ms: i64,
     include_merge_options: bool = false,
     include_failure_logs: bool = false,
 };
@@ -839,6 +1130,8 @@ pub const StatusOptions = struct {
 pub const Status = struct {
     view: View,
     checks: proto.PrChecks,
+    /// No checks yet, but a recent push's checks are expected.
+    checks_expected: bool = false,
     /// Failed and cancelled checks, in gh's order.
     failing: []const Check = &.{},
     merge_options: ?proto.PrMergeOptions = null,
@@ -858,6 +1151,7 @@ pub const Status = struct {
             .review_decision = self.view.review_decision,
             .auto_merge_enabled = self.view.auto_merge,
             .checks = self.checks,
+            .checks_expected = self.checks_expected,
             .merge_options = self.merge_options,
             .failure_summary = self.failure_summary,
         };
@@ -865,7 +1159,9 @@ pub const Status = struct {
 };
 
 /// One PR's state and checks: `gh pr view`, then `gh pr checks` only when
-/// it has any, plus the optional merge settings and failed-job logs.
+/// it has any, plus the optional merge settings and failed-job logs. When
+/// an open PR without checks changed within the grace period, one more call
+/// asks whether the repository runs checks (`checksExpected`).
 pub fn fetchStatus(runner: Runner, arena: std.mem.Allocator, cwd: []const u8, repo: GithubRepo, number: u32, options: StatusOptions) OutOfMemory!Outcome(Status) {
     const view = switch (try fetchView(runner, arena, cwd, repo, number)) {
         .ok => |value| value,
@@ -876,6 +1172,12 @@ pub fn fetchStatus(runner: Runner, arena: std.mem.Allocator, cwd: []const u8, re
         .failed => |failure| return .{ .failed = failure },
     } else &.{};
     var status: Status = .{ .view = view, .checks = try summarizeChecks(arena, checks) };
+    const live = view.state == .open or view.state == .draft;
+    const rollup = parseRollup(status.checks.rollup);
+    if (live and rollup == .none and withinChecksGrace(view.updated_at_ms, options.now_ms)) {
+        const had_checks = try fetchCheckHistory(runner, arena, cwd, repo, number);
+        status.checks_expected = checksExpected(rollup, view.updated_at_ms, options.now_ms, had_checks);
+    }
     if (options.include_merge_options) {
         switch (try fetchMergeOptions(runner, arena, cwd, repo)) {
             .ok => |value| status.merge_options = value,
@@ -909,8 +1211,11 @@ pub fn fetchStatus(runner: Runner, arena: std.mem.Allocator, cwd: []const u8, re
 
 pub const MergeInput = struct {
     number: u32,
+    /// Wall clock (Unix ms) for the post-push grace period.
+    now_ms: i64,
     method: ?[]const u8 = null,
     delete_branch: bool = false,
+    /// Turn on GitHub's auto-merge; never merges at once.
     auto: bool = false,
     override_checks: bool = false,
     head_sha: ?[]const u8 = null,
@@ -924,44 +1229,60 @@ pub const Merged = struct {
     branch_delete_error: ?[]const u8 = null,
 };
 
-/// `pr_merge`: re-reads the PR, applies the guard rails, merges (or turns
-/// on auto-merge) pinned to the head the user saw, then deletes the remote
-/// head branch when asked. Never touches the local checkout.
+/// `pr_merge`: re-reads the PR, applies the guard rails, then either merges
+/// now or turns on GitHub's auto-merge (never both: `auto` cannot merge at
+/// once), pinned to the head the user saw, then deletes the remote head
+/// branch when asked. Never touches the local checkout.
 pub fn merge(runner: Runner, arena: std.mem.Allocator, cwd: []const u8, repo: GithubRepo, input: MergeInput) OutOfMemory!Outcome(Merged) {
-    const status = switch (try fetchStatus(runner, arena, cwd, repo, input.number, .{ .include_merge_options = true })) {
+    const status = switch (try fetchStatus(runner, arena, cwd, repo, input.number, .{ .now_ms = input.now_ms, .include_merge_options = true })) {
         .ok => |value| value,
         .failed => |failure| return .{ .failed = failure },
     };
-    const facts = MergeFacts.fromView(status.view, status.checks);
+    const facts = MergeFacts.fromStatus(status);
     if (try mergeGuard(arena, facts, .{ .auto = input.auto, .override_checks = input.override_checks })) |failure| return .{ .failed = failure };
     if (input.head_sha) |seen| if (seen.len > 0 and status.view.head_sha.len > 0 and !std.mem.eql(u8, seen, status.view.head_sha)) {
-        return .{ .failed = .{ .code = proto.ERR_PR_HEAD_CHANGED, .message = "The pull request got new commits since you looked. Refresh and try again." } };
+        return .{ .failed = .{ .code = proto.ERR_PR_HEAD_CHANGED, .message = HEAD_CHANGED_MESSAGE } };
     };
     const method = switch (pickMethod(status.merge_options, input.method)) {
         .ok => |value| value,
         .failed => |failure| return .{ .failed = failure },
     };
-    if (input.auto) if (status.merge_options) |options| if (!options.auto_merge_allowed) {
-        return .{ .failed = .{ .code = proto.ERR_AUTO_MERGE_UNAVAILABLE, .message = "Auto-merge is not turned on for this repository. Turn it on in the repository settings on GitHub, or merge now." } };
-    };
-    const auto = effectiveAuto(facts, input.auto);
+    const head_sha = if (input.head_sha) |seen| (if (seen.len > 0) seen else status.view.head_sha) else status.view.head_sha;
+    var pr = status.view.pullRequest();
+    pr.draft = false;
+    if (input.auto) {
+        if (status.merge_options) |options| if (!options.auto_merge_allowed) {
+            return .{ .failed = .{ .code = proto.ERR_AUTO_MERGE_UNAVAILABLE, .message = "Auto-merge is not turned on for this repository. Turn it on in the repository settings on GitHub, or merge now." } };
+        };
+        if (autoMergeRefusal(facts)) |failure| return .{ .failed = failure };
+        if (status.view.id.len == 0 or head_sha.len == 0)
+            return .{ .failed = unexpected("GitHub did not report the pull request's id and head commit; auto-merge was not turned on.") };
+        const args = try enableAutoMergeArgs(arena, repo.host, status.view.id, method, head_sha);
+        const result = switch (try run(runner, arena, cwd, args, MERGE_TIMEOUT_MS)) {
+            .ok => |value| value,
+            .failed => |failure| return .{ .failed = failure },
+        };
+        if (!result.ok()) return .{ .failed = mergeFailure(result) };
+        if (!try parseAutoMergeEnabled(arena, result.stdout))
+            return .{ .failed = unexpected("GitHub did not confirm that auto-merge is on. Check the pull request on GitHub.") };
+        return .{ .ok = .{ .pull_request = pr, .method = method, .auto = true } };
+    }
     const slug = try slugOf(arena, repo);
     const args = try mergeArgs(arena, .{
         .repo_slug = slug,
         .number = try numberArg(arena, input.number),
         .method = method,
-        .auto = auto,
-        .match_head = if (input.head_sha) |seen| (if (seen.len > 0) seen else status.view.head_sha) else status.view.head_sha,
+        .match_head = head_sha,
     });
     const result = switch (try run(runner, arena, cwd, args, MERGE_TIMEOUT_MS)) {
         .ok => |value| value,
         .failed => |failure| return .{ .failed = failure },
     };
     if (!result.ok()) return .{ .failed = mergeFailure(result) };
-    var pr = status.view.pullRequest();
-    pr.draft = false;
-    var merged: Merged = .{ .pull_request = pr, .method = method, .auto = auto };
-    if (auto) return .{ .ok = merged };
+    // gh exits 0 with `! Pull request … was already merged` when someone
+    // merged it after the guard rails looked: this merge did nothing.
+    if (outputHasAny(result, &.{"was already merged"})) return .{ .failed = mergeFailure(result) };
+    var merged: Merged = .{ .pull_request = pr, .method = method, .auto = false };
     const options_delete = if (status.merge_options) |options| options.delete_branch_on_merge else false;
     if (input.delete_branch and status.view.head.len > 0) {
         const delete_args = try deleteBranchArgs(arena, repo, status.view.head);
@@ -1033,6 +1354,26 @@ const fixture = struct {
         \\{"data":{"repository":{"autoMergeAllowed":true,"mergeCommitAllowed":true,"squashMergeAllowed":true,"rebaseMergeAllowed":false,"viewerDefaultMergeMethod":"REBASE","deleteBranchOnMerge":true}}}
     ;
     const no_checks = "no checks reported on the 'qa/pr-test' branch\n";
+    /// `gh api graphql` with `enablePullRequestAutoMerge` on the sandbox
+    /// (auto-merge off for the repository): stdout, exit 1.
+    const enable_not_allowed_stdout =
+        \\{"data":{"enablePullRequestAutoMerge":null},"errors":[{"type":"UNPROCESSABLE","path":["enablePullRequestAutoMerge"],"locations":[{"line":1,"column":37}],"message":"Auto merge is not allowed for this repository"}]}
+    ;
+    /// `CHECK_HISTORY_QUERY` for sandbox PR #1 (2026-12-01).
+    const check_history_sandbox =
+        \\{"data":{"repository":{"pullRequest":{"commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]}},"pullRequests":{"nodes":[{"commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]}},{"commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]}},{"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE"}}}]}},{"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}}]},"defaultBranchRef":{"target":{"statusCheckRollup":null}}}}}
+    ;
+    const check_history_none =
+        \\{"data":{"repository":{"pullRequest":{"commits":{"nodes":[{"commit":{"statusCheckRollup":null}},{"commit":{"statusCheckRollup":null}}]}},"pullRequests":{"nodes":[{"commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]}}]},"defaultBranchRef":{"target":{"statusCheckRollup":null}}}}}
+    ;
+    /// gh 2.103.3 `pr merge` on the sandbox's conflicting PR #4.
+    const conflict_stderr = "X Pull request JonathanRiche/verde-pr-sandbox#4 is not mergeable: the merge commit cannot be cleanly created.\n" ++
+        "To have the pull request merged after all the requirements have been met, add the `--auto` flag.\n" ++
+        "Run the following to resolve the merge conflicts locally:\n" ++
+        "  gh pr checkout 4 && git fetch origin main && git merge origin/main\n";
+    /// `gh run view --job 142855240401 --log-failed` on the sandbox's
+    /// `verde-qa` run 46706854638: gh writes ESC as the two characters `^[`.
+    const failed_log_caret = @embedFile("testdata/pull_request/failed_log_caret.txt");
     /// `gh run view --job 126212878432 --log-failed` (cli/cli), lines kept
     /// around the failure plus setup and cleanup noise.
     const failed_log = "build (windows-latest)\tUNKNOWN STEP\t\u{FEFF}2026-11-03T21:20:12.3085509Z Current runner version: '2.338.2'\n" ++
@@ -1072,11 +1413,40 @@ test "gh arguments pin the repository and never touch the local checkout" {
 
     const squash = try mergeArgs(arena, .{ .repo_slug = "github.com/acme/app", .number = "12", .method = .squash, .match_head = "abc" });
     try testing.expectEqualStrings("pr merge 12 --repo github.com/acme/app --squash --match-head-commit abc", try join(arena, squash));
-    const auto = try mergeArgs(arena, .{ .repo_slug = "r", .number = "1", .method = .rebase, .auto = true });
-    try testing.expectEqualStrings("pr merge 1 --repo r --rebase --auto", try join(arena, auto));
-    for ([_][]const []const u8{ squash, auto }) |args| {
-        for (args) |arg| try testing.expect(!std.mem.eql(u8, arg, "--delete-branch") and !std.mem.eql(u8, arg, "-d"));
+    // No `gh pr merge` can carry `--auto` (gh would merge at once whenever
+    // GitHub could), `--delete-branch` or `-d`: `MergeArgs` has no field for
+    // them, and every method, with or without a head, is checked here.
+    inline for (@typeInfo(Method).@"enum".fields) |field| {
+        for ([_]?[]const u8{ null, "", "abc" }) |head| {
+            const args = try mergeArgs(arena, .{ .repo_slug = "r", .number = "1", .method = @field(Method, field.name), .match_head = head });
+            try testing.expectEqualStrings("pr", args[0]);
+            try testing.expectEqualStrings("merge", args[1]);
+            for (args) |arg| {
+                try testing.expect(!std.mem.eql(u8, arg, "--auto"));
+                try testing.expect(!std.mem.eql(u8, arg, "--delete-branch") and !std.mem.eql(u8, arg, "-d"));
+            }
+        }
     }
+    try testing.expect(!@hasField(MergeArgs, "auto"));
+
+    // Auto-merge is the GraphQL mutation, pinned to the head; never a merge.
+    const enable = try enableAutoMergeArgs(arena, "github.com", "PR_kwDOV5CxTc8AAAABRVTwKw", .rebase, "aa7c5af055461115247cb4551d937c93493f80e7");
+    try testing.expectEqualStrings("api graphql --hostname github.com", try join(arena, enable[0..4]));
+    try testing.expect(std.mem.startsWith(u8, enable[5], "query=mutation("));
+    try testing.expect(std.mem.indexOf(u8, enable[5], "enablePullRequestAutoMerge(input:{pullRequestId:$pullRequestId,expectedHeadOid:$expectedHeadOid,mergeMethod:REBASE})") != null);
+    try testing.expect(std.mem.indexOf(u8, enable[5], "mergePullRequest") == null);
+    try testing.expectEqualStrings("pullRequestId=PR_kwDOV5CxTc8AAAABRVTwKw", enable[7]);
+    try testing.expectEqualStrings("expectedHeadOid=aa7c5af055461115247cb4551d937c93493f80e7", enable[9]);
+    try testing.expect(std.mem.indexOf(u8, (try enableAutoMergeArgs(arena, "github.com", "id", .squash, "s"))[5], "mergeMethod:SQUASH") != null);
+    try testing.expect(std.mem.indexOf(u8, (try enableAutoMergeArgs(arena, "github.com", "id", .merge, "s"))[5], "mergeMethod:MERGE") != null);
+
+    const history = try checkHistoryArgs(arena, repo, 12);
+    try testing.expectEqualStrings("api graphql --hostname github.com", try join(arena, history[0..4]));
+    try testing.expectEqualStrings("query=" ++ CHECK_HISTORY_QUERY, history[5]);
+    try testing.expectEqualStrings("owner=acme", history[7]);
+    try testing.expectEqualStrings("name=app", history[9]);
+    try testing.expectEqualStrings("-F", history[10]);
+    try testing.expectEqualStrings("number=12", history[11]);
 
     const delete = try deleteBranchArgs(arena, repo, "feature/dark mode#2");
     try testing.expectEqualStrings("api --hostname github.com --method DELETE repos/acme/app/git/refs/heads/feature/dark%20mode%232", try join(arena, delete));
@@ -1230,16 +1600,136 @@ test "merge guard rails refuse drafts, conflicts and unconfirmed checks" {
     try testing.expectEqualStrings("invalid_params", pickMethod(options, "octopus").failed.code);
     try testing.expectEqual(Method.squash, pickMethod(null, null).ok);
 
-    try testing.expect(!effectiveAuto(clean, true));
+    // Expected checks (a push GitHub has not reported checks for yet) hold
+    // a plain merge like running checks; "Merge anyway" lifts it.
+    facts = clean;
+    facts.rollup = .none;
+    facts.checks_expected = true;
+    const expected = (try mergeGuard(arena, facts, .{})).?;
+    try testing.expectEqualStrings(proto.ERR_CHECKS_PENDING, expected.code);
+    try testing.expectEqualStrings("GitHub hasn't reported the checks for the latest push yet. Wait a minute, or choose Merge anyway.", expected.message);
+    try testing.expect((try mergeGuard(arena, facts, .{ .override_checks = true })) == null);
+    facts.checks_expected = false;
+    try testing.expect((try mergeGuard(arena, facts, .{})) == null);
+    // Checks GitHub doesn't require (merge state unstable): no auto-merge advice.
     facts = clean;
     facts.rollup = .pending;
-    try testing.expect(effectiveAuto(facts, true));
-    try testing.expect(!effectiveAuto(facts, false));
+    facts.pending = 2;
+    facts.merge_state = "unstable";
+    try testing.expectEqualStrings("2 checks are still running. GitHub doesn't require them, so auto-merge can't wait for them. Wait, or choose Merge anyway.", (try mergeGuard(arena, facts, .{})).?.message);
+}
 
-    try testing.expectEqualStrings(proto.ERR_PR_HEAD_CHANGED, mergeFailure(.{ .exit_code = 1, .stderr = "GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)\n" }).code);
-    try testing.expectEqualStrings(proto.ERR_AUTO_MERGE_UNAVAILABLE, mergeFailure(.{ .exit_code = 1, .stderr = "GraphQL: Auto merge is not allowed for this repository (enablePullRequestAutoMerge)\n" }).code);
-    try testing.expectEqualStrings(proto.ERR_NOT_MERGEABLE, mergeFailure(.{ .exit_code = 1, .stderr = "GraphQL: Pull Request is not mergeable (mergePullRequest)\n" }).code);
-    try testing.expectEqualStrings(proto.ERR_GH_UNAUTHENTICATED, mergeFailure(.{ .exit_code = 4, .stderr = "To get started with GitHub CLI, please run:  gh auth login\n" }).code);
+test "auto-merge never asks GitHub to merge a pull request it could merge now" {
+    const base: MergeFacts = .{ .number = 2, .state = .open, .mergeable = .mergeable, .base = "main" };
+    // The sandbox case: a failing check that is not required, merge state
+    // UNSTABLE. `gh pr merge --auto` merged it on the spot.
+    var facts = base;
+    facts.merge_state = "unstable";
+    facts.rollup = .failing;
+    facts.failed = 1;
+    const unrequired = autoMergeRefusal(facts).?;
+    try testing.expectEqualStrings(proto.ERR_AUTO_MERGE_WOULD_MERGE_NOW, unrequired.code);
+    try testing.expectEqualStrings("GitHub would merge this now: its checks are not required. Use Merge (or Merge anyway) instead.", unrequired.message);
+    facts.rollup = .pending;
+    try testing.expectEqualStrings(WOULD_MERGE_NOW_UNREQUIRED_MESSAGE, autoMergeRefusal(facts).?.message);
+    // Right after a push: no checks yet, merge state CLEAN.
+    facts.merge_state = "clean";
+    facts.rollup = .none;
+    facts.checks_expected = true;
+    try testing.expectEqualStrings(WOULD_MERGE_NOW_UNREQUIRED_MESSAGE, autoMergeRefusal(facts).?.message);
+    facts.checks_expected = false;
+    facts.rollup = .passing;
+    try testing.expectEqualStrings(WOULD_MERGE_NOW_READY_MESSAGE, autoMergeRefusal(facts).?.message);
+    facts.merge_state = "has_hooks";
+    try testing.expect(autoMergeRefusal(facts) != null);
+    // GitHub waits: required checks or reviews block, the branch is behind,
+    // or GitHub is still computing (left to GitHub, which refuses if clean).
+    for ([_][]const u8{ "blocked", "behind", "unknown" }) |state| {
+        facts.merge_state = state;
+        facts.rollup = .pending;
+        try testing.expect(autoMergeRefusal(facts) == null);
+    }
+    try testing.expect(mergesNow("clean") and mergesNow("unstable") and mergesNow("has_hooks"));
+    try testing.expect(!mergesNow("blocked") and !mergesNow("dirty") and !mergesNow("draft"));
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expect(try parseAutoMergeEnabled(arena, "{\"data\":{\"enablePullRequestAutoMerge\":{\"pullRequest\":{\"autoMergeRequest\":{\"enabledAt\":\"2026-12-01T18:00:00Z\"}}}}}"));
+    try testing.expect(!try parseAutoMergeEnabled(arena, "{\"data\":{\"enablePullRequestAutoMerge\":{\"pullRequest\":{\"autoMergeRequest\":null}}}}"));
+    // The sandbox's real refusal (`gh api graphql`, exit 1, auto-merge off).
+    try testing.expect(!try parseAutoMergeEnabled(arena, fixture.enable_not_allowed_stdout));
+    try testing.expect(!try parseAutoMergeEnabled(arena, "not json"));
+}
+
+test "the post-push grace period expects checks only briefly and only where checks ran before" {
+    const updated = parseTimestampMs("2026-12-01T17:58:39Z").?;
+    try testing.expectEqual(@as(i64, 1796147919000), updated);
+    // Fractions are accepted and dropped: whole seconds are plenty here.
+    try testing.expectEqual(@as(?i64, 1796147919000), parseTimestampMs("2026-12-01T17:58:39.1234567Z"));
+    try testing.expectEqual(@as(?i64, 0), parseTimestampMs("1970-01-01T00:00:00Z"));
+    try testing.expectEqual(@as(?i64, 951782400000), parseTimestampMs("2000-02-29T00:00:00Z"));
+    for ([_][]const u8{ "", "2026-12-01", "2026-12-01T17:58:39", "2026-13-01T00:00:00Z", "2026-02-30T00:00:00Z", "2026-12-01T17:58:39.Z", "x026-12-01T17:58:39Z" }) |bad| {
+        try testing.expect(parseTimestampMs(bad) == null);
+    }
+
+    const grace = proto.PR_CHECKS_GRACE_MS;
+    // Just pushed, the repository runs checks: expected.
+    try testing.expect(checksExpected(.none, updated, updated + 7_000, true));
+    try testing.expect(checksExpected(.none, updated, updated + grace - 1, true));
+    // The grace period is over: none means none.
+    try testing.expect(!checksExpected(.none, updated, updated + grace, true));
+    try testing.expect(!checksExpected(.none, updated, updated + 3_600_000, true));
+    // No CI here: never held up.
+    try testing.expect(!checksExpected(.none, updated, updated + 1_000, false));
+    // Checks are reported: the rollup speaks for itself.
+    try testing.expect(!checksExpected(.passing, updated, updated + 1_000, true));
+    try testing.expect(!checksExpected(.pending, updated, updated + 1_000, true));
+    // Unknown update time.
+    try testing.expect(!checksExpected(.none, null, updated, true));
+    // This clock is a little behind GitHub's: still expected; far behind
+    // (a wrong clock): ignored rather than held forever.
+    try testing.expect(checksExpected(.none, updated, updated - 5_000, true));
+    try testing.expect(!checksExpected(.none, updated, updated - grace, true));
+    try testing.expect(withinChecksGrace(updated, updated));
+    try testing.expect(!withinChecksGrace(null, updated));
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Real answer from the sandbox: PR #1 predates CI, #2 and #3 ran it.
+    try testing.expect(try parseCheckHistory(arena, fixture.check_history_sandbox));
+    try testing.expect(!try parseCheckHistory(arena, fixture.check_history_none));
+    try testing.expectError(error.Unexpected, parseCheckHistory(arena, "{\"errors\":[{\"message\":\"x\"}]}"));
+    try testing.expectError(error.Unexpected, parseCheckHistory(arena, "nope"));
+}
+
+test "GitHub's own refusals map to Verde's one-line messages, never to gh's advice" {
+    const Case = struct { RunResult, []const u8, []const u8 };
+    const cases = [_]Case{
+        .{ .{ .exit_code = 1, .stderr = "GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)\n" }, proto.ERR_PR_HEAD_CHANGED, HEAD_CHANGED_MESSAGE },
+        .{ .{ .exit_code = 1, .stderr = "GraphQL: Auto merge is not allowed for this repository (enablePullRequestAutoMerge)\n" }, proto.ERR_AUTO_MERGE_UNAVAILABLE, "Auto-merge is not turned on for this repository." },
+        // `gh api graphql` for the mutation: JSON on stdout, `gh: …` on stderr.
+        .{ .{ .exit_code = 1, .stdout = fixture.enable_not_allowed_stdout, .stderr = "gh: Auto merge is not allowed for this repository\n" }, proto.ERR_AUTO_MERGE_UNAVAILABLE, "Auto-merge is not turned on for this repository." },
+        .{ .{ .exit_code = 1, .stdout = "{\"data\":{\"enablePullRequestAutoMerge\":null},\"errors\":[{\"type\":\"UNPROCESSABLE\",\"message\":\"Pull request Pull request is in clean status\"}]}", .stderr = "gh: Pull request Pull request is in clean status\n" }, proto.ERR_AUTO_MERGE_WOULD_MERGE_NOW, WOULD_MERGE_NOW_MESSAGE },
+        .{ .{ .exit_code = 1, .stderr = "gh: Pull request Pull request is in unstable status\n" }, proto.ERR_AUTO_MERGE_WOULD_MERGE_NOW, WOULD_MERGE_NOW_MESSAGE },
+        .{ .{ .exit_code = 1, .stderr = "GraphQL: Could not resolve to a PullRequest with the number of 999. (repository.pullRequest)\n" }, proto.ERR_NO_PULL_REQUEST, "GitHub can't find this pull request any more. Refresh and try again." },
+        .{ .{ .exit_code = 1, .stderr = "GraphQL: Pull Request is still a draft (mergePullRequest)\n" }, proto.ERR_PR_DRAFT, "This pull request is a draft on GitHub. Mark it ready for review first." },
+        .{ .{ .exit_code = 0, .stderr = "! Pull request JonathanRiche/verde-pr-sandbox#2 was already merged\n" }, proto.ERR_PR_CLOSED, "This pull request was already merged on GitHub." },
+        .{ .{ .exit_code = 1, .stderr = fixture.conflict_stderr }, proto.ERR_NOT_MERGEABLE, "GitHub can't merge it: it has conflicts with its base branch. Resolve them first." },
+        .{ .{ .exit_code = 1, .stderr = "X Pull request acme/app#7 is not mergeable: the head branch is not up to date with the base branch.\nTo have the pull request merged after all the requirements have been met, add the `--auto` flag.\nTo use administrator privileges to immediately merge the pull request, add the `--admin` flag.\n" }, proto.ERR_NOT_MERGEABLE, "The branch is behind its base, and the branch rules require it to be up to date. Update the branch first." },
+        .{ .{ .exit_code = 1, .stderr = "X Pull request acme/app#7 is not mergeable: the base branch policy prohibits the merge.\nTo have the pull request merged after all the requirements have been met, add the `--auto` flag.\n" }, proto.ERR_NOT_MERGEABLE, "GitHub's branch rules block this merge (required reviews or checks)." },
+        .{ .{ .exit_code = 1, .stderr = "GraphQL: Pull Request is not mergeable (mergePullRequest)\n" }, proto.ERR_NOT_MERGEABLE, "GitHub can't merge this pull request right now. Refresh to see why." },
+        .{ .{ .exit_code = 4, .stderr = "To get started with GitHub CLI, please run:  gh auth login\n" }, proto.ERR_GH_UNAUTHENTICATED, pull_request.unauthenticated.message },
+        // Unknown: gh's first error line, not the hints or commands after it.
+        .{ .{ .exit_code = 1, .stderr = "X Pull request acme/app#7 could not be merged: something new\nRun the following to resolve it locally:\n  gh pr checkout 7 && git merge origin/main\n" }, proto.ERR_GH_FAILED, "Pull request acme/app#7 could not be merged: something new" },
+    };
+    for (cases) |case| {
+        const failure = mergeFailure(case[0]);
+        try testing.expectEqualStrings(case[1], failure.code);
+        try testing.expectEqualStrings(case[2], failure.message);
+        try testing.expect(std.mem.indexOf(u8, failure.message, "gh pr checkout") == null);
+    }
 }
 
 test "failure summaries quote bounded, sanitized CI output as untrusted" {
@@ -1299,4 +1789,38 @@ test "failure summaries quote bounded, sanitized CI output as untrusted" {
 
     try testing.expectEqualStrings("Merged pull request #4: Add X\nhttps://github.com/acme/app/pull/4", try mergeRowBody(arena, .{ .number = 4, .url = "https://github.com/acme/app/pull/4", .title = "Add X\nmore" }, false));
     try testing.expectEqualStrings("Turned on auto-merge for pull request #4: Add X\nu", try mergeRowBody(arena, .{ .number = 4, .url = "u", .title = "Add X" }, true));
+}
+
+test "caret-notation and OSC escapes are stripped from CI text, legitimate ^[ is kept" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // The real sandbox log: columns, timestamps and `^[[36;1m…^[[0m` gone.
+    const excerpt = (try logExcerpt(arena, fixture.failed_log_caret, proto.MAX_PR_LOG_EXCERPT_BYTES)).?;
+    try testing.expectEqualStrings(
+        "if [ -f QA_FAIL ]; then echo \"error: QA_FAIL present\"; exit 1; fi\n" ++
+            "shell: /usr/bin/bash -e {0}\n" ++
+            "error: QA_FAIL present\n" ++
+            "##[error]Process completed with exit code 1.",
+        excerpt,
+    );
+    try testing.expect(std.mem.indexOf(u8, excerpt, "^[") == null);
+
+    const Case = struct { []const u8, []const u8 };
+    for ([_]Case{
+        .{ "^[[36;1mbuild^[[0m ok", "build ok" },
+        .{ "^[[1m^[[31mFAIL^[[m", "FAIL" },
+        .{ "progress^[[K done^[[2K", "progress done" },
+        .{ "^[[?25lhidden^[[?25h", "hidden" },
+        .{ "see ^[]8;;https://example.com^Glink^[]8;;^G here", "see link here" },
+        .{ "title^[]0;win^[\\ after", "title after" },
+        .{ "real \x1b]8;;https://example.com\x07link\x1b]8;;\x1b\\ osc", "real link osc" },
+        // Text that merely contains `^[` stays as it is.
+        .{ "grep -E '^[a-z]+$' file", "grep -E '^[a-z]+$' file" },
+        .{ "sed 's/^[[:space:]]*//'", "sed 's/^[[:space:]]*//'" },
+        .{ "^[[A-Z]] and ^[[", "^[[A-Z]] and ^[[" },
+        .{ "unterminated ^[]8;;no end", "unterminated ^[]8;;no end" },
+        .{ "caret ^ and ^[ alone", "caret ^ and ^[ alone" },
+    }) |case| try testing.expectEqualStrings(case[1], try sanitizeText(arena, case[0], true));
 }

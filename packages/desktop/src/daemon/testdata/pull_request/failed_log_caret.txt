@@ -1,0 +1,6 @@
+check	Run if [ -f QA_FAIL ]; then echo "error: QA_FAIL present"; exit 1; fi	﻿2026-12-01T17:46:17.0990591Z ##[group]Run if [ -f QA_FAIL ]; then echo "error: QA_FAIL present"; exit 1; fi
+check	Run if [ -f QA_FAIL ]; then echo "error: QA_FAIL present"; exit 1; fi	2026-12-01T17:46:17.0990980Z ^[[36;1mif [ -f QA_FAIL ]; then echo "error: QA_FAIL present"; exit 1; fi^[[0m
+check	Run if [ -f QA_FAIL ]; then echo "error: QA_FAIL present"; exit 1; fi	2026-12-01T17:46:17.1018517Z shell: /usr/bin/bash -e {0}
+check	Run if [ -f QA_FAIL ]; then echo "error: QA_FAIL present"; exit 1; fi	2026-12-01T17:46:17.1018822Z ##[endgroup]
+check	Run if [ -f QA_FAIL ]; then echo "error: QA_FAIL present"; exit 1; fi	2026-12-01T17:46:17.1061525Z error: QA_FAIL present
+check	Run if [ -f QA_FAIL ]; then echo "error: QA_FAIL present"; exit 1; fi	2026-12-01T17:46:17.1070487Z ##[error]Process completed with exit code 1.

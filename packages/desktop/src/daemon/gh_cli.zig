@@ -144,17 +144,70 @@ pub fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
-/// The last meaningful line of gh's output, for `gh_failed` messages.
+/// Longest `ghMessage` result, in bytes.
+pub const GH_MESSAGE_MAX_BYTES: usize = 300;
+
+/// The line of gh's output that says what failed, for `gh_failed` messages.
+/// gh prints the error first and its advice after it (usage, `--auto` and
+/// `--admin` hints, conflict-resolution shell commands), so the first line
+/// that reads as an error wins (`X …`, `error…`, `GraphQL:`, `HTTP …`,
+/// `gh: …`), else the first line that is not advice, a warning or a shell
+/// command, else the first warning. Never a suggested command. gh's `X `,
+/// `! ` and `gh: ` prefixes are dropped.
 pub fn ghMessage(output: []const u8) []const u8 {
-    var lines = std.mem.splitBackwardsScalar(u8, output, '\n');
-    while (lines.next()) |line| {
-        const trimmed = std.mem.trim(u8, line, " \t\r");
-        if (trimmed.len == 0) continue;
-        // gh prints a usage hint after some errors; the error is above it.
-        if (std.mem.startsWith(u8, trimmed, "Usage:") or std.mem.startsWith(u8, trimmed, "Run '")) continue;
-        return trimmed[0..@min(trimmed.len, 300)];
+    var plain: ?[]const u8 = null;
+    var warning: ?[]const u8 = null;
+    var lines = std.mem.splitScalar(u8, output, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0) continue;
+        switch (ghLineKind(line)) {
+            .failure => return messageLine(line),
+            .plain => if (plain == null) {
+                plain = line;
+            },
+            .warning => if (warning == null) {
+                warning = line;
+            },
+            .advice => {},
+        }
     }
+    if (plain orelse warning) |line| return messageLine(line);
     return "gh did not succeed.";
+}
+
+const GhLineKind = enum { failure, plain, warning, advice };
+
+fn ghLineKind(line: []const u8) GhLineKind {
+    const starts = std.ascii.startsWithIgnoreCase;
+    for ([_][]const u8{ "Usage:", "Flags:", "Run '", "Run the following", "To have the pull request", "To use administrator", "Alternatively", "Creating pull request for", "Use \"gh", "For more information", "Learn more" }) |prefix| {
+        if (starts(line, prefix)) return .advice;
+    }
+    if (isShellCommand(line)) return .advice;
+    if (std.mem.startsWith(u8, line, "! ") or starts(line, "Warning:")) return .warning;
+    for ([_][]const u8{ "X ", "error", "GraphQL:", "HTTP ", "gh: " }) |prefix| {
+        if (starts(line, prefix)) return .failure;
+    }
+    // `pull request create failed: GraphQL: …`
+    if (containsIgnoreCase(line, "GraphQL:")) return .failure;
+    return .plain;
+}
+
+/// A command gh suggests running (`gh pr checkout 4 && git fetch …`).
+fn isShellCommand(line: []const u8) bool {
+    for ([_][]const u8{ "gh ", "git ", "$ " }) |prefix| {
+        if (std.mem.startsWith(u8, line, prefix)) return true;
+    }
+    return std.mem.indexOf(u8, line, " && ") != null;
+}
+
+fn messageLine(line: []const u8) []const u8 {
+    var text = line;
+    for ([_][]const u8{ "X ", "! ", "gh: " }) |prefix| {
+        if (std.mem.startsWith(u8, text, prefix)) text = std.mem.trimStart(u8, text[prefix.len..], " ");
+    }
+    if (text.len == 0) text = line;
+    return utf8Prefix(text, GH_MESSAGE_MAX_BYTES);
 }
 
 /// stderr when gh wrote anything there, else stdout.
@@ -282,4 +335,32 @@ test "gh_cli helpers keep utf-8 whole and prefer stderr" {
     try testing.expectEqualStrings("out", failureOutput(.{ .exit_code = 1, .stdout = "out", .stderr = " \n" }));
     try testing.expect(githubHost("GitHub.com") != null);
     try testing.expect(githubHost("gitlab.com") == null);
+}
+
+test "ghMessage picks the error line, never gh's advice or a suggested command" {
+    // gh 2.103.3 `pr merge` on a conflicting PR: the error comes first, then
+    // the `--auto` hint and the commands to resolve the conflict locally.
+    const conflict = "X Pull request JonathanRiche/verde-pr-sandbox#4 is not mergeable: the merge commit cannot be cleanly created.\n" ++
+        "To have the pull request merged after all the requirements have been met, add the `--auto` flag.\n" ++
+        "Run the following to resolve the merge conflicts locally:\n" ++
+        "  gh pr checkout 4 && git fetch origin main && git merge origin/main\n";
+    try testing.expectEqualStrings("Pull request JonathanRiche/verde-pr-sandbox#4 is not mergeable: the merge commit cannot be cleanly created.", ghMessage(conflict));
+    // Real stderr strings, one line each.
+    inline for ([_][]const u8{
+        "GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)",
+        "GraphQL: Auto merge is not allowed for this repository (enablePullRequestAutoMerge)",
+        "GraphQL: Could not resolve to a PullRequest with the number of 999. (repository.pullRequest)",
+        "GraphQL: Pull Request is still a draft (mergePullRequest)",
+    }) |line| try testing.expectEqualStrings(line, ghMessage(line ++ "\n"));
+    // `gh api` prefixes its error; a warning is used only when nothing else is there.
+    try testing.expectEqualStrings("Auto merge is not allowed for this repository", ghMessage("gh: Auto merge is not allowed for this repository\n"));
+    try testing.expectEqualStrings("Pull request JonathanRiche/verde-pr-sandbox#2 was already merged", ghMessage("! Pull request JonathanRiche/verde-pr-sandbox#2 was already merged\n"));
+    try testing.expectEqualStrings("pull request create failed: GraphQL: Base ref must be a branch (createPullRequest)", ghMessage("Warning: 1 uncommitted change\npull request create failed: GraphQL: Base ref must be a branch (createPullRequest)\n"));
+    try testing.expectEqualStrings("unknown flag: --nope", ghMessage("unknown flag: --nope\n\nUsage:  gh pr create [flags]\n"));
+    // Nothing but advice: a generic line, not the command.
+    try testing.expectEqualStrings("gh did not succeed.", ghMessage("  gh pr checkout 4 && git merge origin/main\n"));
+    try testing.expectEqualStrings("gh did not succeed.", ghMessage(" \n"));
+    const long = "error: " ++ "\xc3\xa9" ** 200;
+    try testing.expect(ghMessage(long).len <= GH_MESSAGE_MAX_BYTES);
+    try testing.expect(std.unicode.utf8ValidateSlice(ghMessage(long)));
 }

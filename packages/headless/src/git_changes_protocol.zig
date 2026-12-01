@@ -22,13 +22,18 @@
 //! - `git.changes.pr_message`     PrMessageRequest -> PrMessageResult    [repository:read]
 //! - `git.changes.pr_create`      PrCreateRequest -> PrCreateResult      [chat:write + repository:read]
 //! - `git.changes.pr_status`      PrStatusRequest -> PrStatusResult      [repository:read]
-//! - `git.changes.pr_merge`       PrMergeRequest -> PrMergeResult        [chat:write + repository:read]
+//! - `git.changes.pr_merge`       PrMergeRequest -> PrMergeResult        [owner only for now, see below]
 //! - `git.changes.pr_ready`       PrReadyRequest -> PrReadyResult        [chat:write + repository:read]
 //! - `config.commit.set`         ConfigCommitSetRequest -> ConfigCommitSnapshot [owner only, like config.ui.set]
 //!
 //! Committing and pushing a chat's own changes is a chat action, so the Chat
 //! pairing preset (chat:write + repository:read) may do it without general
 //! repository:write. The Monitor preset has no chat:write and stays read-only.
+//! Merging a pull request (`pr_merge`, including turning on auto-merge)
+//! lands on the base branch, usually the default one, so it is owner-only
+//! until the owner decides otherwise: paired sessions get `forbidden` with
+//! "Merging is only available on the computer running Verde." The policy is
+//! the single constant `access_protocol.PR_MERGE_PAIRED_SCOPE_MASK`.
 //!
 //! Reads run with `GIT_OPTIONAL_LOCKS=0` and never fetch. `push` and
 //! `pull_push` only accept repositories the workspace already surfaced
@@ -133,7 +138,7 @@
 //! - Errors (code: one-line message): `gh_missing`, `gh_unauthenticated`,
 //!   `not_github`, `detached_head`, `on_default_branch`,
 //!   `no_default_branch`, `nothing_ahead`, `not_pushed`, `gh_failed` (gh's
-//!   own last line, or a timeout), plus `invalid_params` and
+//!   first error line, never a command it suggests, or a timeout), plus `invalid_params` and
 //!   `capability_unavailable` (git missing). Every `gh` call has a finite
 //!   timeout.
 //! - `pr_create` appends one UI-only transcript row to the chat (when given
@@ -160,25 +165,56 @@
 //!   cancelled, else `pending` when any is running, else `passing` when any
 //!   exists, else `none`. `items` lists failing, pending, passing, then
 //!   skipped checks, at most `MAX_PR_CHECKS`; `omitted` counts the rest.
+//! - `checks_expected` (only with `rollup` `none`): GitHub reports no check
+//!   for the head yet, but checks are expected. For several seconds after a
+//!   push GitHub lists none (and merge state `clean`). Expected means the
+//!   PR's `updatedAt` is less than `PR_CHECKS_GRACE_MS` old (either way, for
+//!   clock skew) and the repository has run checks before: the PR's
+//!   previous commit, the head of one of the 5 most recently updated PRs,
+//!   or the default branch's tip has a check rollup (one more
+//!   `gh api graphql` call, made only inside that window; if it fails,
+//!   checks count as expected). `updatedAt` is used because every push
+//!   bumps it, while a commit's dates are author-controlled and can be far
+//!   older than the push. Other PR activity also bumps it, which at worst
+//!   holds a merge for one more grace period. Clients treat
+//!   `checks_expected` like running checks. Once the grace period is over,
+//!   `none` just means no checks, so a repository without CI is never held up.
 //! - `failure_summary` (only while `rollup` is `failing`): a message ready to
 //!   draft into the chat composer for the user to send. It names each
 //!   failing check with its link, frames all CI text as untrusted data, and
 //!   with `include_failure_logs` adds up to `MAX_PR_FAILURE_LOGS` excerpts
 //!   of the failed steps' logs (`gh run view --job --log-failed`), each at
-//!   most `MAX_PR_LOG_EXCERPT_BYTES`, ANSI and control bytes stripped. The
-//!   daemon never sends it anywhere.
+//!   most `MAX_PR_LOG_EXCERPT_BYTES`. Columns, timestamps, ANSI escapes
+//!   (real ESC bytes, and the caret-notation `^[[36;1m` gh prints for logs)
+//!   and control bytes are stripped. The daemon never sends it anywhere.
 //! - `pr_merge` re-reads the PR and refuses, before calling GitHub, when it
 //!   is merged or closed (`pr_closed`), a draft (`pr_draft`; `pr_ready`
 //!   marks it ready), conflicting or behind/blocked by branch rules
-//!   (`not_mergeable`), has failing checks (`checks_failing`) or running
-//!   checks without `auto` (`checks_pending`) unless `override_checks` (the
-//!   user's explicit "Merge anyway"), when `head_sha` no longer matches
-//!   (`pr_head_changed`; also enforced by GitHub via
-//!   `--match-head-commit`), when `method` is not allowed
-//!   (`merge_method_not_allowed`), or when `auto` is asked for a repository
-//!   without auto-merge (`auto_merge_unavailable`). `method` defaults to the
-//!   viewer's default method when allowed, else the first allowed of
-//!   squash, merge, rebase. `auto` on a PR that can merge now merges now.
+//!   (`not_mergeable`), or has failing checks (`checks_failing`). Without
+//!   `auto` it also refuses running or expected checks (`checks_pending`).
+//!   `override_checks` (the user's explicit "Merge anyway") lifts both
+//!   checks refusals. It also refuses when `head_sha` no longer matches
+//!   (`pr_head_changed`; GitHub enforces this too, via
+//!   `--match-head-commit` / `expectedHeadOid`), when `method` is not
+//!   allowed (`merge_method_not_allowed`), or when `auto` is asked for a
+//!   repository without auto-merge (`auto_merge_unavailable`). `method`
+//!   defaults to the viewer's default method when allowed, else the first
+//!   allowed of squash, merge, rebase.
+//! - Without `auto`, `pr_merge` merges now (`gh pr merge`, never `--auto`).
+//! - With `auto`, `pr_merge` never merges at once. It turns on GitHub's
+//!   auto-merge with the `enablePullRequestAutoMerge` GraphQL mutation,
+//!   pinned to the head (`expectedHeadOid`). It never uses
+//!   `gh pr merge --auto`, which merges immediately whenever GitHub could
+//!   merge now. GitHub's auto-merge waits only for what the branch rules
+//!   REQUIRE (required reviews and required status checks); checks that are
+//!   not required do not hold it back. GitHub will not turn it on for a PR
+//!   it could merge right now (merge state `clean`, `unstable` or
+//!   `has_hooks`, for example running or failing checks that are not
+//!   required). Verde refuses those first with `auto_merge_would_merge_now`
+//!   ("GitHub would merge this now: its checks are not required. Use Merge
+//!   (or Merge anyway) instead."), and maps GitHub's own refusal ("Pull
+//!   request is in clean/unstable status") to the same code. Other merge
+//!   states, including `unknown`, are left to GitHub.
 //! - `delete_branch` deletes only the remote head branch, through the REST
 //!   API after an immediate merge; the daemon never deletes local branches
 //!   or switches the checkout (`gh pr merge --delete-branch` would do both,
@@ -190,7 +226,13 @@
 //!   request #<n>: <title>`) then the PR URL.
 //! - Errors add `no_pull_request` to the `pr_create` list; `gh_missing`,
 //!   `gh_unauthenticated` and `gh_failed` mean the same. Every `gh` call has
-//!   a finite timeout.
+//!   a finite timeout. When GitHub itself refuses (a race after the checks
+//!   above), known refusals map to the same codes with Verde's own one-line
+//!   message: a draft (`pr_draft`), conflicts, a branch that is behind, or
+//!   branch rules (`not_mergeable`), a moved head (`pr_head_changed`), an
+//!   already merged PR (`pr_closed`, even when gh exits 0), an unknown
+//!   number (`no_pull_request`). For anything else, `gh_failed` carries gh's
+//!   first error line, never one of the shell commands gh suggests.
 
 pub const METHOD_SUMMARY: []const u8 = "git.changes.summary";
 pub const METHOD_REVIEW: []const u8 = "git.changes.review";
@@ -226,6 +268,10 @@ pub const MAX_PR_CHECKS: usize = 30;
 /// Failed jobs whose log excerpt `failure_summary` includes.
 pub const MAX_PR_FAILURE_LOGS: usize = 3;
 pub const MAX_PR_LOG_EXCERPT_BYTES: usize = 3 * 1024;
+/// How long after a PR's `updatedAt` a missing check rollup still counts as
+/// "not reported yet" (`PrStatusResult.checks_expected`). GitHub registers
+/// checks within about 7 to 14 s of a push; this leaves room for queues.
+pub const PR_CHECKS_GRACE_MS: i64 = 90_000;
 
 /// Pull request errors (see "Pull requests").
 pub const ERR_GH_MISSING: []const u8 = "gh_missing";
@@ -247,6 +293,9 @@ pub const ERR_NOT_MERGEABLE: []const u8 = "not_mergeable";
 pub const ERR_PR_HEAD_CHANGED: []const u8 = "pr_head_changed";
 pub const ERR_MERGE_METHOD_NOT_ALLOWED: []const u8 = "merge_method_not_allowed";
 pub const ERR_AUTO_MERGE_UNAVAILABLE: []const u8 = "auto_merge_unavailable";
+/// `auto` on a PR GitHub could merge right now (nothing it requires is left
+/// to wait for): auto-merge would merge at once, so it is refused.
+pub const ERR_AUTO_MERGE_WOULD_MERGE_NOW: []const u8 = "auto_merge_would_merge_now";
 
 /// Returned when a commit's frozen patch no longer applies. Re-open review.
 pub const ERR_CHANGED_SINCE_REVIEW: []const u8 = "changed_since_review";
@@ -798,6 +847,9 @@ pub const PrStatusResult = struct {
     review_decision: ?[]const u8 = null,
     auto_merge_enabled: bool = false,
     checks: PrChecks,
+    /// `checks.rollup` is `none` only because GitHub has not reported the
+    /// checks of a recent push yet (see "Pull request status and merge").
+    checks_expected: bool = false,
     /// With `include_merge_options` (null if GitHub did not answer).
     merge_options: ?PrMergeOptions = null,
     /// Draft chat message about the failing checks (`rollup` `failing` only).
@@ -815,7 +867,8 @@ pub const PrMergeRequest = struct {
     method: ?[]const u8 = null,
     /// Delete the remote head branch after an immediate merge.
     delete_branch: bool = false,
-    /// Merge when GitHub's requirements are met (auto-merge).
+    /// Turn on GitHub's auto-merge: merge once the REQUIRED reviews and
+    /// checks pass. Never merges at once (`auto_merge_would_merge_now`).
     auto: bool = false,
     /// The user chose "Merge anyway" over failing or running checks.
     override_checks: bool = false,

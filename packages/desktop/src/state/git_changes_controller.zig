@@ -955,6 +955,30 @@ pub fn prStatusLine(buf: []u8, status: proto.PrStatusResult) []const u8 {
     return joinDetail(buf, parts[0..count]);
 }
 
+/// The rollup, with checks GitHub has not reported for a fresh push yet
+/// (`checks_expected`) counted as running, so polling stays at the
+/// running-checks pace and merging waits for them.
+pub fn prEffectiveRollup(status: proto.PrStatusResult) Rollup {
+    const rollup = parseRollup(status.checks.rollup);
+    return if (rollup == .none and status.checks_expected) .pending else rollup;
+}
+
+/// `prChecksSummary`, or that the latest push's checks have not started.
+pub fn prStatusChecksSummary(buf: []u8, status: proto.PrStatusResult) []const u8 {
+    if (parseRollup(status.checks.rollup) == .none and status.checks_expected) return copyInto(buf, "Waiting for checks to start");
+    return prChecksSummary(buf, status.checks);
+}
+
+/// GitHub could merge it right now (merge state `clean`, `unstable` or
+/// `has_hooks`): its auto-merge would not wait for anything, so the daemon
+/// refuses `auto` (`auto_merge_would_merge_now`).
+pub fn prMergesNow(status: proto.PrStatusResult) bool {
+    for ([_][]const u8{ "clean", "unstable", "has_hooks" }) |state| {
+        if (std.mem.eql(u8, status.merge_state, state)) return true;
+    }
+    return false;
+}
+
 /// `1 failing · 2 running · 10 passed · 3 skipped`, or why there is none.
 pub fn prChecksSummary(buf: []u8, checks: proto.PrChecks) []const u8 {
     if (parseRollup(checks.rollup) == .none) return copyInto(buf, "No checks reported");
@@ -1015,6 +1039,10 @@ pub fn prMethodLabel(method: []const u8) []const u8 {
     return "Squash";
 }
 
+/// Auto-merge is GitHub's: it waits only for what the branch rules require.
+pub const PR_AUTO_MERGE_NOTE = "GitHub merges it once the checks and reviews its branch rules require pass; other checks don't hold it.";
+pub const PR_AUTO_MERGES_NOW_NOTE = "GitHub would merge this now: its checks are not required. Turn off auto-merge and use Merge (or Merge anyway).";
+
 pub const MergeView = struct {
     /// The confirm button may run now.
     can_merge: bool,
@@ -1038,15 +1066,32 @@ pub fn prMergeView(buf: []u8, status: proto.PrStatusResult, auto: bool, override
         return .{ .can_merge = false, .blocked = true, .note = std.fmt.bufPrint(buf, "#{d} has conflicts with {s}. Resolve them first.", .{ n, base }) catch "This pull request has conflicts." };
     }
     const rollup = parseRollup(status.checks.rollup);
+    const merges_now = prMergesNow(status);
     if (rollup == .failing) {
         const note = std.fmt.bufPrint(buf, "{d} check{s} failing. Merging anyway skips them.", .{ status.checks.failed, if (status.checks.failed == 1) " is" else "s are" }) catch "Checks are failing.";
+        // Auto-merge never merges at once: with GitHub ready to merge, the
+        // daemon refuses it even over failing checks.
+        if (auto and override and merges_now) return .{ .can_merge = false, .blocked = true, .needs_override = true, .note = PR_AUTO_MERGES_NOW_NOTE };
         return .{ .can_merge = override, .needs_override = true, .note = note };
     }
-    if (rollup == .pending and !auto) {
-        const note = std.fmt.bufPrint(buf, "{d} check{s} still running. Turn on auto-merge to wait for them, or merge anyway.", .{ status.checks.pending, if (status.checks.pending == 1) " is" else "s are" }) catch "Checks are still running.";
+    const expected = rollup == .none and status.checks_expected;
+    if ((rollup == .pending or expected) and !auto) {
+        const note = if (expected)
+            "GitHub hasn't reported the checks for the latest push yet. Wait a moment, or merge anyway."
+        else if (merges_now)
+            std.fmt.bufPrint(buf, "{d} check{s} still running. GitHub doesn't require them, so auto-merge won't wait: wait, or merge anyway.", .{ status.checks.pending, if (status.checks.pending == 1) " is" else "s are" }) catch "Checks are still running."
+        else
+            std.fmt.bufPrint(buf, "{d} check{s} still running. Turn on auto-merge to wait for them, or merge anyway.", .{ status.checks.pending, if (status.checks.pending == 1) " is" else "s are" }) catch "Checks are still running.";
         return .{ .can_merge = override, .needs_override = true, .note = note };
     }
-    if (auto) return .{ .can_merge = true, .note = if (rollup == .pending) "GitHub merges it once its checks pass." else null };
+    if (auto) {
+        if (merges_now) return .{
+            .can_merge = false,
+            .blocked = true,
+            .note = if (rollup == .pending or expected) PR_AUTO_MERGES_NOW_NOTE else "GitHub would merge this now: nothing is left to wait for. Turn off auto-merge and merge.",
+        };
+        return .{ .can_merge = true, .note = PR_AUTO_MERGE_NOTE };
+    }
     const quiet = rollup == .passing or rollup == .none;
     if (quiet and std.mem.eql(u8, status.merge_state, "behind")) {
         return .{ .can_merge = false, .blocked = true, .note = std.fmt.bufPrint(buf, "Behind {s}, and the branch rules require it to be up to date.", .{base}) catch "The branch is behind its base." };
@@ -3813,7 +3858,7 @@ fn applyPrStatus(self: anytype, request: *Request, result: *Result) void {
             }
             break;
         };
-        const rollup = parseRollup(value.checks.rollup);
+        const rollup = prEffectiveRollup(value);
         const notice = watch.observe(value.head_sha, rollup);
         watch.failures = 0;
         // An ignored pre-push answer leaves the watch pending.
@@ -3843,7 +3888,7 @@ fn applyPrStatus(self: anytype, request: *Request, result: *Result) void {
                 sheet.setMessage(details);
                 if (self.palette_modal_text_focus == .commit_message) self.modal_text_selection_anchor = null;
             }
-            sheet.pr.next_refresh_ms = if (prSheetRefreshDelay(value.state, parseRollup(value.checks.rollup))) |delay| now + delay else std.math.maxInt(i64);
+            sheet.pr.next_refresh_ms = if (prSheetRefreshDelay(value.state, prEffectiveRollup(value))) |delay| now + delay else std.math.maxInt(i64);
             if (!sheet.pr.merge_step) sheet.pr.method_index = prDefaultMethodIndex(value);
             sheet.pr.method_index = @min(sheet.pr.method_index, prMergeMethods(value).len - 1);
             // The step's choices follow what GitHub says now.
@@ -4663,6 +4708,7 @@ fn testPrStatus(overrides: struct {
     rollup: []const u8 = "passing",
     failed: u32 = 0,
     pending: u32 = 0,
+    expected: bool = false,
     options: ?proto.PrMergeOptions = null,
 }) proto.PrStatusResult {
     return .{
@@ -4677,8 +4723,53 @@ fn testPrStatus(overrides: struct {
         .merge_state = overrides.merge_state,
         .review_decision = overrides.review,
         .checks = .{ .rollup = overrides.rollup, .failed = overrides.failed, .pending = overrides.pending, .passed = 3 },
+        .checks_expected = overrides.expected,
         .merge_options = overrides.options,
     };
+}
+
+test "auto-merge in the merge step only waits where GitHub would wait" {
+    var buf: [200]u8 = undefined;
+    // Required checks running (GitHub blocks): auto-merge waits for them.
+    const blocked = prMergeView(&buf, testPrStatus(.{ .rollup = "pending", .pending = 1, .merge_state = "blocked" }), true, false);
+    try testing.expect(blocked.can_merge and !blocked.blocked);
+    try testing.expectEqualStrings(PR_AUTO_MERGE_NOTE, blocked.note.?);
+    // Checks GitHub doesn't require (unstable): auto-merge would merge now.
+    const unstable = testPrStatus(.{ .rollup = "pending", .pending = 2, .merge_state = "unstable" });
+    const auto = prMergeView(&buf, unstable, true, false);
+    try testing.expect(!auto.can_merge and auto.blocked);
+    try testing.expectEqualStrings(PR_AUTO_MERGES_NOW_NOTE, auto.note.?);
+    const plain = prMergeView(&buf, unstable, false, false);
+    try testing.expect(!plain.can_merge and plain.needs_override);
+    try testing.expectEqualStrings("2 checks are still running. GitHub doesn't require them, so auto-merge won't wait: wait, or merge anyway.", plain.note.?);
+    try testing.expect(prMergeView(&buf, unstable, false, true).can_merge);
+    // Failing but not required: even "Merge anyway" can't make auto-merge wait.
+    const failing = testPrStatus(.{ .rollup = "failing", .failed = 1, .merge_state = "unstable" });
+    try testing.expect(!prMergeView(&buf, failing, true, true).can_merge);
+    try testing.expect(prMergeView(&buf, failing, false, true).can_merge);
+    // Everything passed: nothing to wait for.
+    const clean = prMergeView(&buf, testPrStatus(.{}), true, false);
+    try testing.expect(!clean.can_merge and clean.blocked);
+    try testing.expect(prMergeView(&buf, testPrStatus(.{}), false, false).can_merge);
+}
+
+test "checks GitHub has not reported for a fresh push count as running" {
+    var buf: [200]u8 = undefined;
+    const fresh = testPrStatus(.{ .rollup = "none", .expected = true });
+    try testing.expectEqual(Rollup.pending, prEffectiveRollup(fresh));
+    try testing.expectEqual(Rollup.none, prEffectiveRollup(testPrStatus(.{ .rollup = "none" })));
+    try testing.expectEqual(Rollup.passing, prEffectiveRollup(testPrStatus(.{ .expected = true })));
+    try testing.expectEqualStrings("Waiting for checks to start", prStatusChecksSummary(&buf, fresh));
+    try testing.expectEqualStrings("No checks reported", prStatusChecksSummary(&buf, testPrStatus(.{ .rollup = "none" })));
+    try testing.expectEqual(@as(?i64, PR_SHEET_PENDING_MS), prSheetRefreshDelay("open", prEffectiveRollup(fresh)));
+    const view = prMergeView(&buf, fresh, false, false);
+    try testing.expect(!view.can_merge and view.needs_override);
+    try testing.expectEqualStrings("GitHub hasn't reported the checks for the latest push yet. Wait a moment, or merge anyway.", view.note.?);
+    try testing.expect(prMergeView(&buf, fresh, false, true).can_merge);
+    // Auto-merge right after a push: GitHub sees it clean and would merge.
+    try testing.expect(!prMergeView(&buf, fresh, true, false).can_merge);
+    // No CI at all: none is none.
+    try testing.expect(prMergeView(&buf, testPrStatus(.{ .rollup = "none" }), false, false).can_merge);
 }
 
 test "the merge step mirrors the daemon guard rails" {

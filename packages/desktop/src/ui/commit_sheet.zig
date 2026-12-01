@@ -1317,7 +1317,7 @@ fn drawPrChecks(state: *runtime.AppState, sheet: *Sheet, geo: *const PrStatusGeo
     const status = sheet.pr.statusValue();
     var summary_buf: [128]u8 = undefined;
     var trunc: [320]u8 = undefined;
-    const summary: []const u8 = if (sheet.pr.status_loading and status == null) "Loading\u{2026}" else if (status) |value| git_changes.prChecksSummary(&summary_buf, value.checks) else "";
+    const summary: []const u8 = if (sheet.pr.status_loading and status == null) "Loading\u{2026}" else if (status) |value| git_changes.prStatusChecksSummary(&summary_buf, value) else "";
     const summary_color = if (status) |value| rollupColor(git_changes.parseRollup(value.checks.rollup)) else theme.COLOR_TEXT_SUBTLE;
     const summary_x = head.x + label_w + scaled(10.0);
     const summary_max = @max(geo.refresh.x - summary_x - scaled(84.0), 0.0);
@@ -1414,7 +1414,8 @@ fn drawPrMergeStep(state: *runtime.AppState, sheet: *Sheet, geo: *const PrStatus
     }
     drawPrOption(state, geo.delete_row, "Delete the branch on GitHub after merging", sheet.pr.delete_branch, enabled, modal);
     if (prAutoMergeAllowed(sheet)) {
-        drawPrOption(state, geo.auto_row, "Merge automatically once the checks pass (auto-merge)", sheet.pr.auto_merge, enabled, modal);
+        // GitHub's auto-merge waits only for what the branch rules require.
+        drawPrOption(state, geo.auto_row, "Auto-merge once required checks and reviews pass", sheet.pr.auto_merge, enabled, modal);
     } else {
         const note: []const u8 = if (status.merge_options == null) "Auto-merge: couldn't read this repository's settings." else "Auto-merge is off for this repository (GitHub repository settings).";
         labelText(state, .{ .x = geo.auto_row.x, .y = geo.auto_row.y + (geo.auto_row.h - small * 1.25) * 0.5, .w = geo.auto_row.w, .h = small * 1.25 }, note, theme.COLOR_TEXT_SUBTLE, small, .ui, modal);
