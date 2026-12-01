@@ -4849,11 +4849,16 @@ fn handleMcpMessage(
     } else if (std.mem.eql(u8, method, "server/discover")) {
         try mcpServerDiscover(allocator, out, id_value);
     } else if (std.mem.startsWith(u8, method, "tasks/")) {
-        try mcpTaskMethod(allocator, out, io, id_value, method, params);
+        mcpTaskMethod(allocator, out, io, id_value, method, params) catch |err|
+            try mcpError(allocator, out, id_value, -32000, @errorName(err));
     } else if (std.mem.eql(u8, method, "tools/list")) {
         try mcpToolsList(allocator, out, id_value);
     } else if (std.mem.eql(u8, method, "tools/call")) {
-        try mcpToolsCall(allocator, out, io, id_value, params, default_workspace, default_owner);
+        // A failed tool call is that call's answer. Returning the error would
+        // end the stdio server and every later tool call with it. Tool and
+        // task branches write their response last, so none was written yet.
+        mcpToolsCall(allocator, out, io, id_value, params, default_workspace, default_owner) catch |err|
+            try mcpError(allocator, out, id_value, -32000, @errorName(err));
     } else if (std.mem.eql(u8, method, "notifications/initialized")) {
         return false;
     } else {
@@ -6023,11 +6028,14 @@ fn mcpToolsCall(
         var wait_storage: [16][]const u8 = undefined;
         const wait_for = mcpArgStringArray(arguments, "waiting_for_resources", &wait_storage) catch
             return try mcpError(allocator, out, id_value, -32602, "waiting_for_resources must be an array of at most 16 strings");
-        const reason = mcpArgString(arguments, "reason") orelse return error.InvalidParams;
-        const response = try chatDaemonCallEnvelopeAlloc(allocator, io, "chat.tasks.blocked", .{
-            .task_id = mcpArgString(arguments, "turn_id") orelse return error.InvalidParams,
+        const reason = mcpArgString(arguments, "reason") orelse
+            return try mcpError(allocator, out, id_value, -32602, "report_chat_blocked requires reason");
+        const turn_id = mcpArgString(arguments, "turn_id") orelse
+            return try mcpError(allocator, out, id_value, -32602, "report_chat_blocked requires turn_id");
+        const response = chatDaemonCallEnvelopeAlloc(allocator, io, "chat.tasks.blocked", .{
+            .task_id = turn_id,
             .reason = reason,
-        });
+        }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
         defer allocator.free(response);
         if (wait_for.len == 0) return mcpToolTextResult(allocator, out, id_value, response, tool_name);
         const combined = try reportBlockedWithResourceWaitAlloc(allocator, io, response, reason, wait_for);
@@ -6035,11 +6043,15 @@ fn mcpToolsCall(
         return mcpToolTextResult(allocator, out, id_value, combined, tool_name);
     }
     if (std.mem.eql(u8, tool_name, "list_linked_chats") or std.mem.eql(u8, tool_name, "clear_linked_chats")) {
-        const response = try chatDaemonCallEnvelopeAlloc(allocator, io, if (std.mem.eql(u8, tool_name, "list_linked_chats")) "chat.links.list" else "chat.links.clear", .{
-            .workspace_id = mcpArgString(arguments, "workspace_id") orelse return error.InvalidParams,
-            .parent_thread_id = mcpArgString(arguments, "parent_thread_id") orelse return error.InvalidParams,
+        const workspace_id = mcpArgString(arguments, "workspace_id") orelse
+            return try mcpError(allocator, out, id_value, -32602, "linked chat tools require workspace_id");
+        const parent_thread_id = mcpArgString(arguments, "parent_thread_id") orelse
+            return try mcpError(allocator, out, id_value, -32602, "linked chat tools require parent_thread_id");
+        const response = chatDaemonCallEnvelopeAlloc(allocator, io, if (std.mem.eql(u8, tool_name, "list_linked_chats")) "chat.links.list" else "chat.links.clear", .{
+            .workspace_id = workspace_id,
+            .parent_thread_id = parent_thread_id,
             .link_id = mcpArgString(arguments, "link_id"),
-        });
+        }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
         defer allocator.free(response);
         return try mcpToolTextResult(allocator, out, id_value, response, tool_name);
     }
@@ -6257,15 +6269,16 @@ fn mcpToolsCall(
                         .fast_mode = if (creation_settings.fast_mode != null) validated.fast_mode else null,
                     }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
                     defer allocator.free(daemon_response);
-                    try mcpLinkOpenedChat(allocator, io, daemon_response, mcpArgString(arguments, "parent_thread_id"));
-                    const presented = try presentDaemonChatOpenAlloc(
+                    mcpLinkOpenedChat(allocator, io, daemon_response, mcpArgString(arguments, "parent_thread_id")) catch |err|
+                        return try mcpChatDaemonError(allocator, out, id_value, err);
+                    const presented = presentDaemonChatOpenAlloc(
                         allocator,
                         io,
                         daemon_response,
                         target_pane_id,
                         axis orelse "horizontal",
                         false,
-                    );
+                    ) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
                     defer allocator.free(presented);
                     return try mcpToolTextResult(allocator, out, id_value, presented, tool_name);
                 }
@@ -6282,7 +6295,8 @@ fn mcpToolsCall(
                 .fast_mode = creation_settings.fast_mode,
             }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
             defer allocator.free(daemon_response);
-            try mcpLinkOpenedChat(allocator, io, daemon_response, mcpArgString(arguments, "parent_thread_id"));
+            mcpLinkOpenedChat(allocator, io, daemon_response, mcpArgString(arguments, "parent_thread_id")) catch |err|
+                return try mcpChatDaemonError(allocator, out, id_value, err);
             return try mcpToolTextResult(allocator, out, id_value, daemon_response, tool_name);
         }
         if (std.mem.eql(u8, tool_name, "list_workspaces")) {
@@ -6302,14 +6316,14 @@ fn mcpToolsCall(
                 (mcpArgIsNonNull(arguments, "limit") and mcpArgU32(arguments, "limit") == null) or
                 (mcpArgIsNonNull(arguments, "open") and mcpArgBool(arguments, "open") == null))
                 return try mcpError(allocator, out, id_value, -32602, "invalid limit or open filter");
-            const response = try chatDaemonCallEnvelopeAlloc(allocator, io, headless.store.METHOD_CHAT_THREAD_LIST, headless.store.ThreadListRequest{
+            const response = chatDaemonCallEnvelopeAlloc(allocator, io, headless.store.METHOD_CHAT_THREAD_LIST, headless.store.ThreadListRequest{
                 .workspace_id = mcpArgString(arguments, "workspace_id") orelse "",
                 .query = mcpArgString(arguments, "query") orelse "",
                 .open = mcpArgBool(arguments, "open"),
                 .limit = limit,
                 .cursor = mcpArgString(arguments, "cursor"),
                 .recent_first = true,
-            });
+            }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
             defer allocator.free(response);
             return try mcpToolTextResult(allocator, out, id_value, response, tool_name);
         }
@@ -6337,20 +6351,7 @@ fn mcpToolsCall(
             break :blk sendLiveRequestAlloc(allocator, io, "browser.status", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id }, 1);
         }
         if (std.mem.eql(u8, tool_name, "open_browser")) {
-            const target_url = mcpArgString(arguments, "url");
-            const browser_response = try sendLiveRequestAlloc(allocator, io, "browser.open", .{
-                .workspace = workspace,
-                .thread_id = mcp_browser_call_thread_id,
-                .url = target_url,
-            }, 1);
-            errdefer allocator.free(browser_response);
-            if (target_url) |target| {
-                if (liveResponseOk(allocator, browser_response)) {
-                    const deadline_ms = daemon_client.monotonicNowMs() +| @as(i64, @intCast(MCP_BROWSER_ACTION_TIMEOUT_MS));
-                    try mcpBrowserWaitForNavigation(allocator, io, workspace, target, null, deadline_ms);
-                }
-            }
-            break :blk browser_response;
+            break :blk mcpBrowserLoadAndWaitAlloc(allocator, io, workspace, .open, mcpArgString(arguments, "url"));
         }
         if (std.mem.eql(u8, tool_name, "open_browser_tab")) {
             const url = mcpArgString(arguments, "url") orelse return try mcpError(allocator, out, id_value, -32602, "open_browser_tab requires url");
@@ -6362,37 +6363,13 @@ fn mcpToolsCall(
         }
         if (std.mem.eql(u8, tool_name, "navigate_browser")) {
             const url = mcpArgString(arguments, "url") orelse return try mcpError(allocator, out, id_value, -32602, "navigate_browser requires url");
-            const browser_response = try sendLiveRequestAlloc(allocator, io, "browser.navigate", .{
-                .workspace = workspace,
-                .thread_id = mcp_browser_call_thread_id,
-                .url = url,
-            }, 1);
-            errdefer allocator.free(browser_response);
-            const previous_url = try mcpBrowserResponseUrlAlloc(allocator, browser_response);
-            defer if (previous_url) |value| allocator.free(value);
-            if (liveResponseOk(allocator, browser_response)) {
-                const deadline_ms = daemon_client.monotonicNowMs() +| @as(i64, @intCast(MCP_BROWSER_ACTION_TIMEOUT_MS));
-                try mcpBrowserWaitForNavigation(allocator, io, workspace, url, previous_url, deadline_ms);
-            }
-            break :blk browser_response;
+            break :blk mcpBrowserLoadAndWaitAlloc(allocator, io, workspace, .navigate, url);
         }
         if (std.mem.eql(u8, tool_name, "restart_browser")) {
-            const browser_response = try sendLiveRequestAlloc(allocator, io, "browser.restart", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id }, 1);
-            errdefer allocator.free(browser_response);
-            if (liveResponseOk(allocator, browser_response)) {
-                const deadline_ms = daemon_client.monotonicNowMs() +| @as(i64, @intCast(MCP_BROWSER_ACTION_TIMEOUT_MS));
-                try mcpBrowserWaitForLifecycle(allocator, io, workspace, deadline_ms);
-            }
-            break :blk browser_response;
+            break :blk mcpBrowserLifecycleAndWaitAlloc(allocator, io, workspace, "browser.restart");
         }
         if (std.mem.eql(u8, tool_name, "reset_browser")) {
-            const browser_response = try sendLiveRequestAlloc(allocator, io, "browser.reset", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id }, 1);
-            errdefer allocator.free(browser_response);
-            if (liveResponseOk(allocator, browser_response)) {
-                const deadline_ms = daemon_client.monotonicNowMs() +| @as(i64, @intCast(MCP_BROWSER_ACTION_TIMEOUT_MS));
-                try mcpBrowserWaitForLifecycle(allocator, io, workspace, deadline_ms);
-            }
-            break :blk browser_response;
+            break :blk mcpBrowserLifecycleAndWaitAlloc(allocator, io, workspace, "browser.reset");
         }
         if (std.mem.eql(u8, tool_name, "list_surfaces")) {
             break :blk sendLiveRequestAlloc(allocator, io, "surfaces", .{}, 1);
@@ -8055,11 +8032,74 @@ fn mcpBrowserProbeNavigationReadiness(
             defer allocator.free(response);
             return mcpBrowserNavigationReadinessFromAction(allocator, response, target_url, previous_url);
         }
+        // A web process that died under the probe never answers it.
+        if (try mcpBrowserWebProcessFailureAlloc(allocator, status)) |failure| {
+            allocator.free(failure);
+            return .passthrough;
+        }
         try std.Io.sleep(io, .fromMilliseconds(@min(remaining_ms, MCP_BROWSER_POLL_INTERVAL_MS)), .awake);
     }
     return error.BrowserActionTimeout;
 }
 
+const McpBrowserLoad = enum { open, navigate };
+
+/// Opens or navigates the browser and, when a URL was given, waits for the
+/// page. Returns Live's acknowledgement, or a `browser_crashed` response when
+/// the page's web process died while loading.
+fn mcpBrowserLoadAndWaitAlloc(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    workspace: ?[]const u8,
+    load: McpBrowserLoad,
+    url: ?[]const u8,
+) ![]u8 {
+    const browser_response = try sendLiveRequestAlloc(allocator, io, switch (load) {
+        .open => "browser.open",
+        .navigate => "browser.navigate",
+    }, .{
+        .workspace = workspace,
+        .thread_id = mcp_browser_call_thread_id,
+        .url = url,
+    }, 1);
+    errdefer allocator.free(browser_response);
+    const target = url orelse return browser_response;
+    // A navigate acknowledgement names the page being replaced, which must
+    // not count as the destination; open starts from no page.
+    const previous_url = switch (load) {
+        .open => null,
+        .navigate => try mcpBrowserResponseUrlAlloc(allocator, browser_response),
+    };
+    defer if (previous_url) |value| allocator.free(value);
+    if (!liveResponseOk(allocator, browser_response)) return browser_response;
+    const deadline_ms = daemon_client.monotonicNowMs() +| @as(i64, @intCast(MCP_BROWSER_ACTION_TIMEOUT_MS));
+    const failure = try mcpBrowserWaitForNavigation(allocator, io, workspace, target, previous_url, deadline_ms) orelse
+        return browser_response;
+    allocator.free(browser_response);
+    return failure;
+}
+
+/// Restarts or resets the browser and waits for the replacement page.
+/// Returns Live's acknowledgement, or the failure the browser settled in.
+fn mcpBrowserLifecycleAndWaitAlloc(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    workspace: ?[]const u8,
+    method: []const u8,
+) ![]u8 {
+    const browser_response = try sendLiveRequestAlloc(allocator, io, method, .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id }, 1);
+    errdefer allocator.free(browser_response);
+    if (!liveResponseOk(allocator, browser_response)) return browser_response;
+    const deadline_ms = daemon_client.monotonicNowMs() +| @as(i64, @intCast(MCP_BROWSER_ACTION_TIMEOUT_MS));
+    const failure = try mcpBrowserWaitForLifecycle(allocator, io, workspace, deadline_ms) orelse
+        return browser_response;
+    allocator.free(browser_response);
+    return failure;
+}
+
+/// Waits for a requested navigation to settle. Returns null once the page is
+/// ready or the runtime settles in a state Live reports on the next action,
+/// and a `browser_crashed` response when the page's web process died.
 fn mcpBrowserWaitForNavigation(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -8067,13 +8107,13 @@ fn mcpBrowserWaitForNavigation(
     target_url: []const u8,
     previous_url: ?[]const u8,
     deadline_ms: i64,
-) !void {
+) !?[]u8 {
     var stable_since_ms: ?i64 = null;
     while (true) {
         const status = try sendLiveRequestAlloc(allocator, io, "browser.status", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id }, 1);
         defer allocator.free(status);
         switch (mcpBrowserNavigationReadinessFromStatus(allocator, status, target_url, previous_url)) {
-            .passthrough => return,
+            .passthrough => return try mcpBrowserWebProcessFailureAlloc(allocator, status),
             .wait => stable_since_ms = null,
             .target, .stable_other => {
                 // WPE can briefly report the target document Ready before a
@@ -8097,9 +8137,13 @@ fn mcpBrowserWaitForNavigation(
                         previous_url,
                         deadline_ms,
                     )) {
-                        .target, .stable_other => return,
+                        .target, .stable_other => return null,
                         .wait => stable_since_ms = null,
-                        .passthrough => return,
+                        .passthrough => {
+                            const current = try sendLiveRequestAlloc(allocator, io, "browser.status", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id }, 1);
+                            defer allocator.free(current);
+                            return try mcpBrowserWebProcessFailureAlloc(allocator, current);
+                        },
                     }
                 }
             },
@@ -8112,29 +8156,35 @@ fn mcpBrowserWaitForNavigation(
 
 // Lifecycle acknowledgements only mean the replacement was requested. Wait for
 // a settled runtime and a matching in-document readyState probe, without calling
-// the action evaluator (which itself waits for readiness).
+// the action evaluator (which itself waits for readiness). Returns null once
+// ready, or the failure the browser settled in instead.
 fn mcpBrowserWaitForLifecycle(
     allocator: std.mem.Allocator,
     io: std.Io,
     workspace: ?[]const u8,
     deadline_ms: i64,
-) !void {
+) !?[]u8 {
     var stable_since_ms: ?i64 = null;
     while (confirmationRemainingMs(deadline_ms)) |remaining_ms| {
         const status = try sendLiveRequestAlloc(allocator, io, "browser.status", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id }, 1);
         defer allocator.free(status);
         switch (mcpBrowserReadinessFromStatus(allocator, status)) {
-            .passthrough => return error.BrowserUnavailable,
+            .passthrough => return try mcpBrowserLifecycleFailureAlloc(allocator, status),
             .wait => stable_since_ms = null,
             .ready => {
                 const now_ms = daemon_client.monotonicNowMs();
                 if (stable_since_ms == null) stable_since_ms = now_ms;
                 if (now_ms - stable_since_ms.? >= MCP_BROWSER_NAVIGATION_SETTLE_MS) {
-                    const url = try mcpBrowserResponseUrlAlloc(allocator, status) orelse return error.BrowserUnavailable;
+                    const url = try mcpBrowserResponseUrlAlloc(allocator, status) orelse
+                        return try mcpBrowserLifecycleFailureAlloc(allocator, status);
                     defer allocator.free(url);
                     switch (try mcpBrowserProbeNavigationReadiness(allocator, io, workspace, url, null, deadline_ms)) {
-                        .target => return,
-                        .passthrough => return error.BrowserUnavailable,
+                        .target => return null,
+                        .passthrough => {
+                            const current = try sendLiveRequestAlloc(allocator, io, "browser.status", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id }, 1);
+                            defer allocator.free(current);
+                            return try mcpBrowserLifecycleFailureAlloc(allocator, current);
+                        },
                         .wait, .stable_other => stable_since_ms = null,
                     }
                 }
@@ -8143,6 +8193,76 @@ fn mcpBrowserWaitForLifecycle(
         try std.Io.sleep(io, .fromMilliseconds(@min(remaining_ms, MCP_BROWSER_POLL_INTERVAL_MS)), .awake);
     }
     return error.BrowserActionTimeout;
+}
+
+/// The tool result for a browser that did not come back from a restart or
+/// reset: Live's own error when status failed, `browser_crashed` when the new
+/// page's web process died, else `browser_unavailable` with the settled
+/// status and last error.
+fn mcpBrowserLifecycleFailureAlloc(allocator: std.mem.Allocator, status_response: []const u8) ![]u8 {
+    if (!liveResponseOk(allocator, status_response)) return try allocator.dupe(u8, status_response);
+    if (try mcpBrowserWebProcessFailureAlloc(allocator, status_response)) |failure| return failure;
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, status_response, .{});
+    defer parsed.deinit();
+    const result = parsed.value.object.get("result") orelse .null;
+    const status = if (result == .object) jsonString(result.object.get("status") orelse .null) else null;
+    const last_error = if (result == .object) jsonString(result.object.get("last_error") orelse .null) else null;
+    const message = try std.fmt.allocPrint(allocator, "The browser did not become ready (status {s}{s}{s}). Check browser_status, then navigate or restart the browser.", .{
+        status orelse "unknown",
+        if (last_error != null) ": " else "",
+        last_error orelse "",
+    });
+    defer allocator.free(message);
+    return try std.json.Stringify.valueAlloc(allocator, .{
+        .ok = false,
+        .@"error" = .{ .code = "browser_unavailable", .message = message },
+    }, .{});
+}
+
+test "MCP browser restart and reset report a browser that did not come back" {
+    const allocator = std.testing.allocator;
+    const Case = struct { status: []const u8, code: []const u8, fragment: []const u8 };
+    const cases = [_]Case{
+        .{
+            .status =
+            \\{"ok":true,"result":{"status":"Failed","runtime_initialized":true,"last_error":"Load failed","web_process_failure":"WPE web process crashed. Install gst-plugins-good"}}
+            ,
+            .code = "browser_crashed",
+            .fragment = "gst-plugins-good",
+        },
+        .{
+            .status =
+            \\{"ok":true,"result":{"status":"Failed","runtime_initialized":true,"last_error":"Could not resolve host","web_process_failure":null}}
+            ,
+            .code = "browser_unavailable",
+            .fragment = "status Failed: Could not resolve host",
+        },
+        .{
+            .status =
+            \\{"ok":true,"result":{"status":"Hidden","runtime_initialized":false,"last_error":null}}
+            ,
+            .code = "browser_unavailable",
+            .fragment = "status Hidden)",
+        },
+        .{
+            .status =
+            \\{"ok":false,"error":{"code":"rejected","message":"browser pane is not open"}}
+            ,
+            .code = "rejected",
+            .fragment = "not open",
+        },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(McpBrowserReadiness.passthrough, mcpBrowserReadinessFromStatus(allocator, case.status));
+        const response = try mcpBrowserLifecycleFailureAlloc(allocator, case.status);
+        defer allocator.free(response);
+        try std.testing.expect(!liveResponseOk(allocator, response));
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, response, .{});
+        defer parsed.deinit();
+        const error_object = parsed.value.object.get("error").?.object;
+        try std.testing.expectEqualStrings(case.code, error_object.get("code").?.string);
+        try std.testing.expect(std.mem.indexOf(u8, error_object.get("message").?.string, case.fragment) != null);
+    }
 }
 
 fn mcpBrowserWaitUntilReady(
@@ -8198,6 +8318,7 @@ fn mcpBrowserEvalAndWaitAlloc(
     const initial_status = try sendLiveRequestAlloc(allocator, io, "browser.status", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id }, 1);
     defer allocator.free(initial_status);
     if (try mcpBrowserActionResultAlloc(allocator, initial_status, nonce)) |result| return result;
+    if (try mcpBrowserWebProcessFailureAlloc(allocator, initial_status)) |failure| return failure;
 
     var start_observed = mcpBrowserActionStarted(allocator, initial_status, nonce);
     while (confirmationRemainingMs(action_deadline_ms)) |remaining_ms| {
@@ -8213,11 +8334,48 @@ fn mcpBrowserEvalAndWaitAlloc(
         const status = try sendLiveRequestAlloc(allocator, io, "browser.status", .{ .workspace = workspace, .thread_id = mcp_browser_call_thread_id }, 1);
         defer allocator.free(status);
         if (try mcpBrowserActionResultAlloc(allocator, status, nonce)) |result| return result;
+        if (try mcpBrowserWebProcessFailureAlloc(allocator, status)) |failure| return failure;
         start_observed = start_observed or mcpBrowserActionStarted(allocator, status, nonce);
         const sleep_ms: u32 = @intCast(@min(remaining_ms, @as(i64, MCP_BROWSER_POLL_INTERVAL_MS)));
         try std.Io.sleep(io, .fromMilliseconds(sleep_ms), .awake);
     }
     return error.BrowserActionTimeout;
+}
+
+/// The page's web content process died while an action waited on it: its
+/// result can never arrive, so answer now with the error Live gives new
+/// page actions (`browser_crashed`) instead of timing out.
+fn mcpBrowserWebProcessFailureAlloc(allocator: std.mem.Allocator, status_response: []const u8) !?[]u8 {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, status_response, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const result = parsed.value.object.get("result") orelse return null;
+    if (result != .object) return null;
+    const failure = jsonString(result.object.get("web_process_failure") orelse .null) orelse return null;
+    const message = try std.fmt.allocPrint(allocator, "{s} Navigate, reload, or restart the browser to load the page in a new web process.", .{failure});
+    defer allocator.free(message);
+    return try std.json.Stringify.valueAlloc(allocator, .{
+        .ok = false,
+        .@"error" = .{ .code = "browser_crashed", .message = message },
+    }, .{});
+}
+
+test "MCP browser actions stop waiting once the web process is reported dead" {
+    const allocator = std.testing.allocator;
+    try std.testing.expect(try mcpBrowserWebProcessFailureAlloc(allocator,
+        \\{"ok":true,"result":{"status":"Ready","web_process_failure":null}}
+    ) == null);
+    try std.testing.expect(try mcpBrowserWebProcessFailureAlloc(allocator, "not json") == null);
+    const response = (try mcpBrowserWebProcessFailureAlloc(allocator,
+        \\{"ok":true,"result":{"status":"Failed","web_process_failure":"WPE web process crashed. Install gst-plugins-good"}}
+    )).?;
+    defer allocator.free(response);
+    try std.testing.expect(!liveResponseOk(allocator, response));
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, response, .{});
+    defer parsed.deinit();
+    const error_object = parsed.value.object.get("error").?.object;
+    try std.testing.expectEqualStrings("browser_crashed", error_object.get("code").?.string);
+    try std.testing.expect(std.mem.indexOf(u8, error_object.get("message").?.string, "gst-plugins-good") != null);
 }
 
 fn liveResponseOk(allocator: std.mem.Allocator, response: []const u8) bool {
@@ -8318,7 +8476,6 @@ const McpBrowserTarget = struct {
 
 fn mcpBrowserTarget(arguments: std.json.Value) !McpBrowserTarget {
     if (arguments != .object) return error.InvalidBrowserTarget;
-    if (try mcpBrowserWebProcessFailureAlloc(allocator, initial_status)) |failure| return failure;
     var target: McpBrowserTarget = .{};
     var modes: usize = 0;
     inline for (.{ "selector", "ref", "role", "name", "label" }) |field| {
@@ -8334,7 +8491,6 @@ fn mcpBrowserTarget(arguments: std.json.Value) !McpBrowserTarget {
     if (modes != 1 or (target.name != null and target.role == null)) return error.InvalidBrowserTarget;
     return target;
 }
-        if (try mcpBrowserWebProcessFailureAlloc(allocator, status)) |failure| return failure;
 
 fn mcpBrowserTargetScriptAlloc(allocator: std.mem.Allocator, target: McpBrowserTarget) ![]u8 {
     var writer: std.Io.Writer.Allocating = .init(allocator);
@@ -8342,42 +8498,6 @@ fn mcpBrowserTargetScriptAlloc(allocator: std.mem.Allocator, target: McpBrowserT
     try writer.writer.writeAll("const targeting=" ++ @embedFile("browser_targeting.js") ++ ";const target=");
     var s: std.json.Stringify = .{ .writer = &writer.writer, .options = .{} };
     try s.beginObject();
-/// The page's web content process died while an action waited on it: its
-/// result can never arrive, so answer now with the error Live gives new
-/// page actions (`browser_crashed`) instead of timing out.
-fn mcpBrowserWebProcessFailureAlloc(allocator: std.mem.Allocator, status_response: []const u8) !?[]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, status_response, .{}) catch return null;
-    defer parsed.deinit();
-    if (parsed.value != .object) return null;
-    const result = parsed.value.object.get("result") orelse return null;
-    if (result != .object) return null;
-    const failure = jsonString(result.object.get("web_process_failure") orelse .null) orelse return null;
-    const message = try std.fmt.allocPrint(allocator, "{s} Navigate, reload, or restart the browser to load the page in a new web process.", .{failure});
-    defer allocator.free(message);
-    return try std.json.Stringify.valueAlloc(allocator, .{
-        .ok = false,
-        .@"error" = .{ .code = "browser_crashed", .message = message },
-    }, .{});
-}
-
-test "MCP browser actions stop waiting once the web process is reported dead" {
-    const allocator = std.testing.allocator;
-    try std.testing.expect(try mcpBrowserWebProcessFailureAlloc(allocator,
-        \\{"ok":true,"result":{"status":"Ready","web_process_failure":null}}
-    ) == null);
-    try std.testing.expect(try mcpBrowserWebProcessFailureAlloc(allocator, "not json") == null);
-    const response = (try mcpBrowserWebProcessFailureAlloc(allocator,
-        \\{"ok":true,"result":{"status":"Failed","web_process_failure":"WPE web process crashed. Install gst-plugins-good"}}
-    )).?;
-    defer allocator.free(response);
-    try std.testing.expect(!liveResponseOk(allocator, response));
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, response, .{});
-    defer parsed.deinit();
-    const error_object = parsed.value.object.get("error").?.object;
-    try std.testing.expectEqualStrings("browser_crashed", error_object.get("code").?.string);
-    try std.testing.expect(std.mem.indexOf(u8, error_object.get("message").?.string, "gst-plugins-good") != null);
-}
-
     inline for (.{ "selector", "ref", "role", "name", "label" }) |field| {
         if (@field(target, field)) |value| {
             try s.objectField(field);
@@ -9653,6 +9773,26 @@ test "MCP invalid requests respond while notifications remain silent" {
             "test-owner",
         ));
         try std.testing.expectEqual(@as(usize, 0), writer.written().len);
+    }
+}
+
+test "MCP tool argument failures answer the call instead of ending the server" {
+    const requests = [_][]const u8{
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"report_chat_blocked","arguments":{"turn_id":"turn-1"}}}
+        ,
+        \\{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"report_chat_blocked","arguments":{"reason":"waiting"}}}
+        ,
+        \\{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_linked_chats","arguments":{"workspace_id":"ws"}}}
+        ,
+    };
+    for (requests) |request| {
+        var writer: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer writer.deinit();
+        const captured: output.Output = .{ .io = std.testing.io, .stdout_writer = &writer.writer };
+        try std.testing.expect(try handleMcpMessage(std.testing.allocator, captured, std.testing.io, request, null, "test-owner"));
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, writer.written(), .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(i64, -32602), parsed.value.object.get("error").?.object.get("code").?.integer);
     }
 }
 
