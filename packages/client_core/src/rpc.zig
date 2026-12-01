@@ -38,11 +38,17 @@ pub const Call = struct {
     awaiting_auth: bool = false,
 };
 /// D-10: `workspace_busy` error data, the only remote error data kept besides
-/// `retry_after_ms`. Counts only; never turn or task identities.
+/// `retry_after_ms` and `remote_message`. Counts only; never turn or task identities.
 pub const Busy = struct { pending_turns: u32 = 0, running_tasks: u32 = 0 };
+/// Longest daemon error message kept for display (`remote_message`).
+pub const MAX_REMOTE_MESSAGE: usize = 512;
 pub const Result = struct {
     steer_can_fallback: bool = false,
     busy: ?Busy = null,
+    /// The daemon's one-line error message, kept only for methods whose
+    /// messages are written for users (`git.changes.pr_*`: "GitHub CLI is not
+    /// signed in…"). First line, at most `MAX_REMOTE_MESSAGE` bytes, valid UTF-8.
+    remote_message: ?[]const u8 = null,
     id: u64,
     intent_id: ?[]const u8,
     value: ?V = null,
@@ -222,6 +228,7 @@ fn receive(tx: *host.Transaction, call: Call, event: V) host.ApiError!void {
             return;
         }
         try finish(tx, call, null, rpcError(remote));
+        if (std.mem.startsWith(u8, call.method, "git.changes.pr_")) @constCast(&tx.state.rpc.results[tx.state.rpc.results.len - 1]).remote_message = try displayMessage(tx.allocator(), remote.message);
         if (eq(u8, remote.code, "workspace_busy")) @constCast(&tx.state.rpc.results[tx.state.rpc.results.len - 1]).busy = busyData(remote.data);
         if (eq(u8, call.method, "chat.turn.steer") and eq(u8, remote.code, "invalid_state")) {
             inline for (.{ "provider does not support daemon steering", "turn cannot accept steering now", "provider thread is not ready", "Codex active turn is not ready" }) |message| {
@@ -312,6 +319,15 @@ pub fn failure(kind: connection.FailureKind, code: []const u8, uncertain: bool) 
         .resource => "resource",
         else => "transport",
     }, .code = code, .message = "The runtime request could not be completed.", .failure_kind = @tagName(kind), .retryable = kind.retryable(), .delivery = if (uncertain) "uncertain" else "rejected" };
+}
+/// First line of `message`, trimmed and cut to `MAX_REMOTE_MESSAGE` bytes on a
+/// UTF-8 boundary; null when empty or not UTF-8.
+fn displayMessage(a: std.mem.Allocator, message: []const u8) host.ApiError!?[]const u8 {
+    const line = std.mem.trim(u8, message[0 .. std.mem.indexOfAny(u8, message, "\r\n") orelse message.len], " \t");
+    if (line.len == 0 or !std.unicode.utf8ValidateSlice(line)) return null;
+    var end = @min(line.len, MAX_REMOTE_MESSAGE);
+    while (end > 0 and end < line.len and (line[end] & 0xC0) == 0x80) end -= 1;
+    return try a.dupe(u8, line[0..end]);
 }
 fn rpcError(remote: protocol.Error) host.LocalError {
     var err: host.LocalError = .{ .domain = "rpc", .code = "remote_error", .message = "The runtime rejected the request.", .rpc_code = remote.code };

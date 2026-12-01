@@ -627,6 +627,37 @@ Intents (standard timestamps and unique `intent_id` apply):
 - `git_config_set(commit_message_provider?, commit_message_model?,
   commit_default_action?)` fails `scope_denied`; settings remain owner-only.
 
+Create pull request (`git.changes.pr_*`, see headless `git_changes_protocol.zig`
+"Pull requests"; selector `git_pull_request` → `GitPrView`, one flow per host):
+
+- `git_pr_prepare(workspace_id, thread_id, root?)` checks the chat's pushed
+  branch (60 s). An open PR for it lands as `state: created` with
+  `result.existing`; otherwise `ready` with `prepared` (branch, base,
+  repository, commit subjects) and `suggestion` (title, blank line, body) from
+  the commits, then the core asks `pr_message` (150 s) and replaces the
+  suggestion with the model's text (`suggestion_source: model`,
+  `suggestion_revision` bumps). Clients fill one field with the suggestion and
+  replace it on a new revision unless the user edited it, or when
+  `suggestion_explicit` (a ↻ request) is set.
+- `git_pr_message()` asks for the text again (explicit).
+- `git_pr_create(text, draft=false)`: first line is the title, the rest the
+  body (≤ 256 / 60 KiB bytes). A blank `text` uses the suggestion, waiting for
+  it while it is being written (`pending_draft`). It is a mutation that is never
+  replayed: an uncertain response re-runs `pr_prepare`, which finds the PR if
+  it was opened. Requires chat:write + repository:read (`can_create`).
+- `git_pr_close()` resets the flow (refused while `creating`).
+
+Errors carry the daemon's one-line message verbatim (`error.message`, e.g.
+"GitHub CLI is not signed in. Run `gh auth login`, then try again."); the rpc
+layer keeps `remote_message` only for `git.changes.pr_*`. A host without these
+methods gives `unsupported` and `supported: false`. `GitStatusView` adds
+`pull_request_root` (a pushed GitHub feature branch ahead of its default, from
+`RepoStatus.github`/`ahead_of_default`) and `pull_request_url` (a PR this
+process opened or found for the branch, in memory, at most 16); clients offer
+Create or Open from there. `GitReviewView.pull_request_root` names the root a
+successful commit/push to a GitHub feature branch offers Create for (desktop's
+push toast rule, from status cached before the push).
+
 `repository:read` gates reads/generation. `can_commit` requires **chat:write AND
 repository:read** (Chat and Full presets); Monitor is read-only.
 `can_configure` is always false. Configuration is read from `config.chat`.

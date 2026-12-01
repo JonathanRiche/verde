@@ -74,7 +74,7 @@ private fun ExplorerMessage(text: String, onRetry: (() -> Unit)? = null, modifie
 // ---------------------------------------------------------------- Changes
 
 @Composable
-internal fun ChangesRoute(hosts: HostsModel, browse: BrowseModel, workspaceId: String, onOpenPatch: (root: String, path: String) -> Unit, onBack: () -> Unit) {
+internal fun ChangesRoute(hosts: HostsModel, browse: BrowseModel, workspaceId: String, onOpenPatch: (root: String, path: String, chat: String?) -> Unit, onBack: () -> Unit) {
     val (model, hostId) = rememberExplorer(hosts, browse, workspaceId)
     val browseState by browse.state.collectAsState()
     val workspace = browseState.workspaces?.items?.find { it.workspace_id == workspaceId }
@@ -103,7 +103,8 @@ internal fun ChangesScreen(
     model: ExplorerModel,
     label: String?,
     threads: List<ThreadSummary>,
-    onOpenPatch: (root: String, path: String) -> Unit,
+    /** [chat] is the chat filter, so a Comment on the diff goes to that chat. */
+    onOpenPatch: (root: String, path: String, chat: String?) -> Unit,
     onCommit: ((thread: String) -> Unit)?,
     onBack: () -> Unit,
 ) {
@@ -161,7 +162,7 @@ internal fun ChangesScreen(
                                 Modifier.padding(horizontal = 16.dp, vertical = 6.dp), color = VerdeColors.Muted, style = MaterialTheme.typography.bodySmall)
                         }
                         items(shown, key = { "file:${repo.root.length}:${repo.root}${it.path}" }) { file ->
-                            ChangeRow(file) { onOpenPatch(repo.root, file.path) }
+                            ChangeRow(file) { onOpenPatch(repo.root, file.path, (filter as? ChangesFilter.Chat)?.threadId) }
                         }
                     }
                     if (repos.none { r -> r.files.any { it.matches(filter) } || r.too_many_files }) item { ExplorerMessage("No changes for this filter.") }
@@ -380,16 +381,20 @@ private fun TreeLine(depth: Int, open: Boolean, folder: Boolean, name: String, d
 
 @Composable
 internal fun PatchRoute(hosts: HostsModel, browse: BrowseModel, workspaceId: String, root: String, path: String,
-    onOpenFile: (FileCitation) -> Unit, onOpenThread: (String, String) -> Unit, onBack: () -> Unit) {
+    onOpenFile: (FileCitation) -> Unit, onOpenThread: (String, String) -> Unit, filterThreadId: String? = null, onBack: () -> Unit) {
     val (model, hostId) = rememberExplorer(hosts, browse, workspaceId)
     val workspace = browse.state.collectAsState().value.workspaces?.items?.find { it.workspace_id == workspaceId }
-    val repoName = model.state.collectAsState().value.changes?.repos?.find { it.root == root }?.name
+    val changedRepo = model.state.collectAsState().value.changes?.repos?.find { it.root == root }
+    val repoName = changedRepo?.name
+    // Comment drafts into the chat that made the change (the filtered chat, else a single confident owner).
+    val owners = changedRepo?.files?.find { it.path == path }?.owners.orEmpty()
+    val comment = remember(workspace?.path, filterThreadId, owners) { DiffCommentContext(workspace?.path.orEmpty(), filterThreadId, owners) }
     val absolute = root.trimEnd('/') + "/" + path
     // Diff selections read "<repo>/<path>" unless the repository is the workspace home.
     val roots = remember(root, repoName, workspace?.path) {
         listOf(ExplorerRoot(root, repoName ?: basename(root.trimEnd('/')), root, home = workspace?.path?.trimEnd('/') == root.trimEnd('/')))
     }
-    SelectionScope(model, hostId, absolute, workspace, onOpenThread, roots) {
+    SelectionScope(model, hostId, absolute, workspace, onOpenThread, roots, comment) {
         PatchScreen(model, root, path, onOpenFile, onBack)
     }
 }
@@ -464,14 +469,29 @@ private fun PatchLines(model: DiffFileModel, wrap: Boolean) {
     }
     val list = rememberLazyListState()
     val selection = LocalLineSelection.current
+    val comment = LocalDiffComment.current
+    if (selection != null && comment != null) DisposableEffect(selection, rows) {
+        selection.commentSource = { diffPick(rows, it) }
+        onDispose { selection.commentSource = null }
+    }
+    val hunkRanges = remember(model) { model.hunks.indices.map { hunkCommentRange(model, it) } }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val scroll = if (wrap) Modifier.fillMaxSize() else Modifier.horizontalScroll(rememberScrollState()).width(maxWidth * 3).fillMaxHeight()
         LazyColumn(scroll.lineGestures(selection, list, model.numberWidth * 2 + 4, { it.key as? Int }) { diffLines(rows, it) }, state = list) {
             items(items, key = { if (it is PatchItem.Line) it.position else "h${(it as PatchItem.Header).hunk}" }, contentType = { it::class }) { item ->
                 when (item) {
-                    is PatchItem.Header -> Text(model.hunks[item.hunk].header,
-                        Modifier.fillMaxWidth().background(colors.secondaryContainer.copy(alpha = 0.45f)).padding(horizontal = 8.dp, vertical = 4.dp),
-                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = VerdeMono), color = colors.onSecondaryContainer)
+                    is PatchItem.Header -> Row(Modifier.fillMaxWidth().background(colors.secondaryContainer.copy(alpha = 0.45f)),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text(model.hunks[item.hunk].header, Modifier.weight(1f).padding(horizontal = 8.dp, vertical = 4.dp),
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = VerdeMono), color = colors.onSecondaryContainer)
+                        // Desktop's per-hunk Comment: drafts the hunk's changed lines in the owning chat's composer.
+                        val range = hunkRanges[item.hunk]
+                        if (comment != null && range != null) TextButton(onClick = { comment(range) },
+                            contentPadding = PaddingValues(horizontal = 10.dp),
+                            modifier = Modifier.heightIn(min = 48.dp).named("Comment on hunk ${item.hunk + 1}").testTag("patch-hunk-comment-${item.hunk}")) {
+                            Text("Comment", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
                     is PatchItem.Line -> {
                         val row = model.hunks[item.hunk].rows[item.row]
                         val chunk = remember(row, palette, syntax) { diffChunk(listOf(row), model.numberWidth, palette, syntax) }

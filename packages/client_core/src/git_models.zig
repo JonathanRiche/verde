@@ -66,6 +66,13 @@ pub const RepoStatus = struct {
     /// Commits on the upstream not on HEAD (0 without an upstream).
     behind: u32 = 0,
     has_remote: bool = false,
+    /// The push remote is on GitHub (`git.changes.status` only; false on a
+    /// detached HEAD or without a remote). Appended for constructor
+    /// compatibility with older native callers.
+    github: bool = false,
+    /// Commits on HEAD the remote default branch does not have
+    /// (`git.changes.status` only; null when unknown).
+    ahead_of_default: ?u32 = null,
 };
 
 /// Repositories relevant to the chat: those holding its claims plus its own
@@ -319,4 +326,83 @@ pub const FilePatchResult = struct {
     context_lines: ?u32 = null,
     /// Unified diff; null when clean, binary, or truncated.
     patch: ?[]const u8 = null,
+};
+
+/// `git.changes.pr_prepare`: which repository, exactly as in `StatusRequest`
+/// plus an optional known `root` (the daemon otherwise picks the first
+/// eligible repository).
+pub const PrPrepareRequest = struct {
+    workspace_id: []const u8,
+    local_thread_id: []const u8,
+    root: ?[]const u8 = null,
+    repository_id: ?[]const u8 = null,
+    relative_cwd: ?[]const u8 = null,
+    project_path: ?[]const u8 = null,
+    cwd: ?[]const u8 = null,
+};
+
+pub const PullRequest = struct {
+    number: u32,
+    /// `https://github.com/<owner>/<repo>/pull/<number>`.
+    url: []const u8,
+    title: []const u8 = "",
+    draft: bool = false,
+};
+
+pub const PrPrepareResult = struct {
+    root: []const u8,
+    /// Last path component of `root`.
+    name: []const u8,
+    branch: []const u8,
+    /// Base branch the PR targets (the remote default branch).
+    base: []const u8,
+    /// `owner/repo` on GitHub.
+    repository: []const u8,
+    /// Commits on `branch` that `base` does not have.
+    commits: u32,
+    /// Their subjects, oldest first (at most 50).
+    subjects: []const []const u8 = &.{},
+    /// Fallback text built from the commits.
+    title: []const u8,
+    body: []const u8 = "",
+    /// The PR already open for `branch`; clients show it instead of creating.
+    existing: ?PullRequest = null,
+};
+
+pub const PrMessageRequest = struct {
+    workspace_id: []const u8,
+    /// A `PrPrepareResult.root`.
+    root: []const u8,
+    local_thread_id: ?[]const u8 = null,
+};
+
+pub const PrMessageResult = struct {
+    title: []const u8,
+    body: []const u8,
+    provider: []const u8,
+    model: []const u8,
+};
+
+pub const PrCreateRequest = struct {
+    workspace_id: []const u8,
+    /// A `PrPrepareResult.root`.
+    root: []const u8,
+    /// Chat that receives the transcript row.
+    local_thread_id: ?[]const u8 = null,
+    /// Single line, at most 256 bytes after trimming; required.
+    title: []const u8,
+    /// Markdown; at most 60 KiB.
+    body: []const u8 = "",
+    draft: bool = false,
+};
+
+pub const PrCreateResult = struct {
+    root: []const u8,
+    branch: []const u8,
+    base: []const u8,
+    pull_request: PullRequest,
+    /// The PR was already open; nothing was created.
+    existing: bool = false,
+    /// UI-only transcript row id; null when none was written.
+    transcript_message_id: ?[]const u8 = null,
 };

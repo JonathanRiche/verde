@@ -198,3 +198,235 @@ fn retryTick(f: *Fixture) !void {
     };
     return error.MissingTimer;
 }
+
+// ---- Pull requests: fixture replies only; `pr_create` never reaches a daemon.
+
+fn prView(f: *Fixture) !V {
+    const q = try h.parse(f.a(), try f.host.query("git_pull_request", f.a()));
+    try expect(p.get(q, "error") == .null);
+    return p.get(q, "data");
+}
+fn statusView(f: *Fixture) !V {
+    return p.get(try h.parse(f.a(), try f.host.query("git_status", f.a())), "data");
+}
+fn fail(f: *Fixture, method: []const u8, code: []const u8, message: []const u8) !void {
+    const call = try f.find(method);
+    try f.respond(call, try h.encode(f.a(), .{ .jsonrpc = "2.0", .id = call.id, .@"error" = .{ .code = code, .message = message } }));
+}
+const prepared = g.m.PrPrepareResult{ .root = "/repo", .name = "repo", .branch = "feature/x", .base = "main", .repository = "owner/repo", .commits = 2, .subjects = &.{ "Add a", "Add b" }, .title = "Feature x", .body = "- Add a\n- Add b\n" };
+const feature_status = g.m.RepoStatus{ .root = "/repo", .name = "repo", .branch = "feature/x", .default_branch = "main", .upstream = "origin/feature/x", .has_remote = true, .github = true, .ahead_of_default = 2 };
+fn status(f: *Fixture, repo: g.m.RepoStatus) !void {
+    _ = try f.intent("git_status_refresh", .{ .workspace_id = "ws-1", .thread_id = "thread" });
+    try f.reply("git.changes.status", .{ .workspace_id = "ws-1", .local_thread_id = "thread", .repos = .{repo} });
+}
+
+test "git pull request prepares, takes the model text, creates and is remembered" {
+    var f = try Fixture.init(all_scopes, &.{});
+    defer f.deinit();
+    try status(&f, feature_status);
+    try eql("/repo", p.s(try statusView(&f), "pull_request_root"));
+    try expect(p.get(try statusView(&f), "pull_request_url") == .null);
+
+    const prepare_id = try f.intent("git_pr_prepare", .{ .workspace_id = "ws-1", .thread_id = "thread", .root = "/repo" });
+    const call = try f.find("git.changes.pr_prepare");
+    try expect(!call.mutation and call.timeout_ms == 60_000);
+    const params = try f.params("git.changes.pr_prepare");
+    try eql("thread", p.s(params, "local_thread_id"));
+    try eql("/repo", p.s(params, "root"));
+    try eql("preparing", p.s(try prView(&f), "state"));
+    try f.reply("git.changes.pr_prepare", prepared);
+    try eql("succeeded", (try f.receipt(prepare_id)).state);
+
+    var view = try prView(&f);
+    try eql("ready", p.s(view, "state"));
+    try eql("Feature x\n\n- Add a\n- Add b", p.s(view, "suggestion"));
+    try eql("commits", p.s(view, "suggestion_source"));
+    try eql("writing", p.s(view, "message_state"));
+    try eql("Writing title and description\u{2026}", p.s(view, "source_label"));
+    try expect(p.yes(p.get(view, "can_create")));
+    try eql("feature/x", p.s(p.get(view, "prepared"), "branch"));
+    try expect((try f.find("git.changes.pr_message")).timeout_ms == 150_000);
+    try f.reply("git.changes.pr_message", .{ .title = "Add dark mode", .body = "Adds a toggle.\n", .provider = "codex", .model = "fast" });
+    view = try prView(&f);
+    try eql("Add dark mode\n\nAdds a toggle.", p.s(view, "suggestion"));
+    try eql("model", p.s(view, "suggestion_source"));
+    try eql("codex \u{00B7} fast", p.s(view, "source_label"));
+    try expect(!p.yes(p.get(view, "suggestion_explicit")));
+
+    // The edited field wins; its first line is the title.
+    const create_id = try f.intent("git_pr_create", .{ .text = "  Add dark mode\n\n\nAdds a toggle.\n- tokens\n", .draft = true });
+    const create = try f.find("git.changes.pr_create");
+    try expect(create.mutation and !create.retry_auth and create.timeout_ms == 120_000);
+    const body = try f.params("git.changes.pr_create");
+    try eql("Add dark mode", p.s(body, "title"));
+    try eql("Adds a toggle.\n- tokens", p.s(body, "body"));
+    try eql("/repo", p.s(body, "root"));
+    try eql("thread", p.s(body, "local_thread_id"));
+    try expect(p.yes(p.get(body, "draft")));
+    view = try prView(&f);
+    try eql("creating", p.s(view, "state"));
+    try expect(!p.yes(p.get(view, "can_create")));
+    const close_id = try f.intent("git_pr_close", .{});
+    try eql("busy", (try f.receipt(close_id)).@"error".?.code);
+
+    try f.reply("git.changes.pr_create", .{ .root = "/repo", .branch = "feature/x", .base = "main", .pull_request = .{ .number = 12, .url = "https://github.com/owner/repo/pull/12", .title = "Add dark mode", .draft = true } });
+    try eql("succeeded", (try f.receipt(create_id)).state);
+    view = try prView(&f);
+    try eql("created", p.s(view, "state"));
+    try eql("Opened draft pull request #12", p.s(view, "headline"));
+    try eql("https://github.com/owner/repo/pull/12", p.s(p.get(p.get(view, "result"), "pull_request"), "url"));
+    try expect(!p.yes(p.get(p.get(view, "result"), "existing")));
+    // The header now opens it instead of offering Create.
+    try eql("https://github.com/owner/repo/pull/12", p.s(try statusView(&f), "pull_request_url"));
+    _ = try f.intent("git_pr_close", .{});
+    try eql("idle", p.s(try prView(&f), "state"));
+    try eql("https://github.com/owner/repo/pull/12", p.s(try statusView(&f), "pull_request_url"));
+}
+
+test "git pull request shows an open one, daemon errors verbatim and scope gates" {
+    var f = try Fixture.init(all_scopes, &.{});
+    defer f.deinit();
+    _ = try f.intent("git_pr_prepare", .{ .workspace_id = "ws-1", .thread_id = "thread" });
+    try expect(p.get(try f.params("git.changes.pr_prepare"), "root") == .null);
+    var existing = prepared;
+    existing.existing = .{ .number = 7, .url = "https://github.com/owner/repo/pull/7", .title = "Feature x" };
+    try f.reply("git.changes.pr_prepare", existing);
+    var view = try prView(&f);
+    try eql("created", p.s(view, "state"));
+    try eql("Pull request #7 is already open", p.s(view, "headline"));
+    try expect(p.yes(p.get(p.get(view, "result"), "existing")));
+    try expect(f.pending("git.changes.pr_message") == 0);
+
+    const id = try f.intent("git_pr_prepare", .{ .workspace_id = "ws-1", .thread_id = "thread" });
+    try fail(&f, "git.changes.pr_prepare", "gh_unauthenticated", "GitHub CLI is not signed in. Run `gh auth login`, then try again.\nignored second line");
+    view = try prView(&f);
+    try eql("failed", p.s(view, "state"));
+    try eql("gh_unauthenticated", p.s(p.get(view, "error"), "code"));
+    try eql("GitHub CLI is not signed in. Run `gh auth login`, then try again.", p.s(p.get(view, "error"), "message"));
+    try eql("gh_unauthenticated", (try f.receipt(id)).@"error".?.code);
+    const stale_create = try f.intent("git_pr_create", .{ .text = "Title" });
+    try eql("invalid_state", (try f.receipt(stale_create)).@"error".?.code);
+    try expect(f.pending("git.changes.pr_create") == 0);
+
+    _ = try f.intent("git_pr_prepare", .{ .workspace_id = "ws-1", .thread_id = "thread" });
+    try fail(&f, "git.changes.pr_prepare", "method_not_found", "Method not found");
+    view = try prView(&f);
+    try eql("unsupported", p.s(p.get(view, "error"), "code"));
+    try expect(!p.yes(p.get(view, "supported")));
+
+    // Monitor devices can prepare (repository:read) but never create.
+    var monitor = try Fixture.init(&.{"repository:read"}, &.{});
+    defer monitor.deinit();
+    _ = try monitor.intent("git_pr_prepare", .{ .workspace_id = "ws-1", .thread_id = "thread" });
+    try monitor.reply("git.changes.pr_prepare", prepared);
+    try expect(!p.yes(p.get(try prView(&monitor), "can_create")));
+    const denied = try monitor.intent("git_pr_create", .{ .text = "Title" });
+    try eql("scope_denied", (try monitor.receipt(denied)).@"error".?.code);
+    try expect(monitor.pending("git.changes.pr_create") == 0);
+}
+
+test "git pull request blank create waits for the text, validates, and re-checks an uncertain create" {
+    var f = try Fixture.init(all_scopes, &.{});
+    defer f.deinit();
+    _ = try f.intent("git_pr_prepare", .{ .workspace_id = "ws-1", .thread_id = "thread" });
+    try f.reply("git.changes.pr_prepare", prepared);
+    const too_long = try f.intent("git_pr_create", .{ .text = "x" ** 257 });
+    try eql("invalid_title", (try f.receipt(too_long)).@"error".?.code);
+    try expect(f.pending("git.changes.pr_create") == 0);
+
+    // A blank field while the model writes: the create waits for its text.
+    const id = try f.intent("git_pr_create", .{ .text = " \n", .draft = false });
+    try eql("pending", (try f.receipt(id)).state);
+    try expect(f.pending("git.changes.pr_create") == 0);
+    try expect(!p.yes(p.get(try prView(&f), "can_create")));
+    try f.reply("git.changes.pr_message", .{ .title = "Add dark mode", .body = "", .provider = "claude", .model = "" });
+    try eql("Add dark mode", p.s(try f.params("git.changes.pr_create"), "title"));
+    try eql("", p.s(try f.params("git.changes.pr_create"), "body"));
+    try eql("creating", p.s(try prView(&f), "state"));
+
+    // The response is lost: never replay the create; ask whether it opened.
+    const call = try f.find("git.changes.pr_create");
+    _ = try f.event("http_response", .{ .effect_id = call.effect_id, .generation = try std.fmt.allocPrint(f.a(), "{d}", .{f.host.state.generation}), .status = @as(?u16, null), .headers = .{}, .body_base64 = @as(?[]const u8, null), .@"error" = .{ .kind = "network", .code = "reset" } });
+    try eql("uncertain", (try f.receipt(id)).state);
+    try expect(f.pending("git.changes.pr_create") == 0);
+    try eql("/repo", p.s(try f.params("git.changes.pr_prepare"), "root"));
+    var existing = prepared;
+    existing.existing = .{ .number = 9, .url = "https://github.com/owner/repo/pull/9" };
+    try f.reply("git.changes.pr_prepare", existing);
+    try eql("Pull request #9 is already open", p.s(try prView(&f), "headline"));
+
+    // A failed create keeps the flow ready with the daemon's message.
+    _ = try f.intent("git_pr_prepare", .{ .workspace_id = "ws-1", .thread_id = "thread" });
+    try f.reply("git.changes.pr_prepare", prepared);
+    try fail(&f, "git.changes.pr_message", "gh_failed", "no model");
+    try eql("From commits \u{00B7} couldn't write one", p.s(try prView(&f), "source_label"));
+    try expect(p.get(try prView(&f), "error") == .null);
+    _ = try f.intent("git_pr_create", .{ .text = "" });
+    try eql("Feature x", p.s(try f.params("git.changes.pr_create"), "title"));
+    try fail(&f, "git.changes.pr_create", "not_pushed", "Push feature/x first: 1 commit is not on GitHub yet.");
+    const view = try prView(&f);
+    try eql("ready", p.s(view, "state"));
+    try eql("Push feature/x first: 1 commit is not on GitHub yet.", p.s(p.get(view, "error"), "message"));
+}
+
+test "git push to a GitHub feature branch offers a pull request" {
+    {
+        var f = try Fixture.init(all_scopes, &.{});
+        defer f.deinit();
+        var unpushed = feature_status;
+        unpushed.ahead = 1;
+        try status(&f, unpushed);
+        _ = try f.intent("git_push", .{ .workspace_id = "ws-1", .root = "/repo" });
+        try f.reply("git.changes.push", .{ .root = "/repo", .push = "pushed" });
+        try eql("/repo", p.s(try f.view(), "pull_request_root"));
+    }
+    var main = feature_status;
+    main.branch = "main";
+    main.is_default_branch = true;
+    // A commit pushed to the default branch offers nothing; onto a new branch it does.
+    for ([_]bool{ false, true }) |new_branch| {
+        var f = try Fixture.init(all_scopes, &.{});
+        defer f.deinit();
+        try status(&f, main);
+        try loaded(&f);
+        _ = try f.intent("git_commit", .{ .review_id = "review-1", .message = "Fixture", .selections = selection, .push = true, .new_branch = new_branch });
+        try f.reply("git.changes.commit", .{ .workspace_id = "ws-1", .local_thread_id = "thread", .files = 1, .repos = .{.{ .root = "/repo", .commit = "abc", .short_commit = "abc", .subject = "Fixture", .files = 1, .branch = if (new_branch) "feature/new" else "main", .branch_created = new_branch, .push = "pushed" }} });
+        const offer = p.get(try f.view(), "pull_request_root");
+        if (new_branch) try eql("/repo", offer.string) else try expect(offer == .null);
+    }
+}
+
+test "git pull request eligibility and text helpers match desktop" {
+    try expect(g.prEligible(feature_status));
+    try eql("/repo", g.prCandidate(&.{ .{ .root = "/l", .name = "l", .branch = "main", .is_default_branch = true, .github = true }, feature_status }).?.root);
+    var repo = feature_status;
+    repo.github = false;
+    try expect(!g.prEligible(repo));
+    repo = feature_status;
+    repo.ahead = 1;
+    try expect(!g.prEligible(repo));
+    repo = feature_status;
+    repo.upstream = null;
+    try expect(!g.prEligible(repo));
+    repo = feature_status;
+    repo.ahead_of_default = 0;
+    try expect(!g.prEligible(repo));
+    repo = feature_status;
+    repo.ahead_of_default = null;
+    try expect(!g.prEligible(repo));
+    try expect(g.prOfferAfterPush(feature_status, "feature/x", false));
+    const main: g.m.RepoStatus = .{ .root = "/w", .name = "w", .branch = "main", .default_branch = "main", .is_default_branch = true, .has_remote = true, .github = true };
+    try expect(!g.prOfferAfterPush(main, "main", false));
+    try expect(g.prOfferAfterPush(main, "feature/new", true));
+    try expect(!g.prOfferAfterPush(null, "feature/x", false));
+
+    const text = g.splitPrText("  Add dark mode\n\n\nAdds a toggle.\n- tokens\n");
+    try eql("Add dark mode", text.title);
+    try eql("Adds a toggle.\n- tokens", text.body);
+    try eql("", g.splitPrText(" \n ").title);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try eql("Add dark mode\n\nAdds a toggle.", try g.joinPrText(arena.allocator(), "Add dark mode", "Adds a toggle.\n"));
+    try eql("Fix typo", try g.joinPrText(arena.allocator(), " Fix typo ", "  "));
+    try eql("Opened pull request #12", try g.prOutcomeTitle(arena.allocator(), .{ .number = 12, .url = "u" }, false));
+}

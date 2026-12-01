@@ -26,6 +26,12 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.text.AnnotatedString
+import android.content.Intent
 
 /** Shared host-scoped core boundary; null while no host is selected. */
 internal val LocalGitChangesClient = staticCompositionLocalOf<GitChangesClient?> { null }
@@ -53,12 +59,14 @@ internal fun GitChangesHeader(model: GitChangesModel) {
         Text(access.reason!!, Modifier.padding(horizontal = 16.dp, vertical = 6.dp), color = VerdeColors.Subtle, style = MaterialTheme.typography.bodySmall)
         return
     }
-    if (summary.files == 0 && ahead == 0 && state.rejectedRoots.isEmpty()) return
+    val offer = prOffer(state, model.chat, access)
+    if (summary.files == 0 && ahead == 0 && state.rejectedRoots.isEmpty() && offer == null) return
     val writable = access == GitAccess.Writable
     Column(Modifier.fillMaxWidth().background(VerdeColors.Panel).padding(horizontal = 12.dp, vertical = 4.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(if (summary.files > 0) "+${summary.additions}  −${summary.deletions}" else "Unpushed commits",
-                Modifier.weight(1f), style = MaterialTheme.typography.labelMedium, color = VerdeColors.Muted)
+            Text(if (summary.files > 0) "+${summary.additions}  −${summary.deletions}" else if (ahead > 0 || offer == null) "Unpushed commits"
+                else branches.find { it.root == offer.root }?.branch?.let { "$it · pushed" } ?: "Branch pushed",
+                Modifier.weight(1f), style = MaterialTheme.typography.labelMedium, color = VerdeColors.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
             GitPrimaryAction(model, state, access, summary, branches, ahead)
         }
         if (state.canRetry) TextButton(onClick = model::retry) { Text("Check again") }
@@ -75,7 +83,7 @@ internal fun GitChangesInlineActions(model: GitChangesModel) {
     val branches = state.snapshot.branches[model.chat].orEmpty()
     val ahead = branches.filter { it.hasRemote }.sumOf { it.ahead }
     if (access == GitAccess.Unavailable || access == GitAccess.Remote) return
-    if (summary.files == 0 && ahead == 0 && state.rejectedRoots.isEmpty()) return
+    if (summary.files == 0 && ahead == 0 && state.rejectedRoots.isEmpty() && prOffer(state, model.chat, access) == null) return
     if (summary.files > 0) Text("+${summary.additions}  −${summary.deletions}", Modifier.padding(end = 8.dp),
         style = MaterialTheme.typography.labelMedium, color = VerdeColors.Muted, maxLines = 1)
     GitPrimaryAction(model, state, access, summary, branches, ahead)
@@ -103,12 +111,19 @@ internal fun GitChangesInlineNotes(model: GitChangesModel) {
 private fun GitPrimaryAction(model: GitChangesModel, state: GitChangesState, access: GitAccess, summary: GitSummary, branches: List<GitBranch>, ahead: Int) {
     var menu by remember { mutableStateOf(false) }
     val writable = access == GitAccess.Writable
-    val label = if (!writable) "Changes" else if (summary.files == 0) "↑$ahead Push" else state.snapshot.settings.action.label
+    val uri = LocalUriHandler.current
+    val offer = prOffer(state, model.chat, access)
+    // Pushed and nothing to commit: the pull request is the next step (desktop's header menu row).
+    val prPrimary = writable && summary.files == 0 && ahead == 0 && offer != null
+    fun pullRequest() { val o = offer ?: return; if (o.url != null) uri.openUri(o.url) else model.openPullRequest(o.root) }
+    val label = if (!writable) "Changes" else if (prPrimary) (if (offer?.url != null) "Open PR" else "Create PR")
+        else if (summary.files == 0) "↑$ahead Push" else state.snapshot.settings.action.label
     val color = if (summary.attention > 0) VerdeColors.Warning else VerdeColors.Accent
     Surface(shape = RoundedCornerShape(7.dp), border = BorderStroke(1.dp, color.copy(alpha = .5f)), color = color.copy(alpha = .10f)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = {
                 if (!writable) model.open(GitAction.Commit)
+                else if (prPrimary) pullRequest()
                 else if (summary.files == 0) model.push()
                 else model.open(state.snapshot.settings.action, quick = true)
             }, enabled = !state.busy && !state.loading && state.snapshot.connected, modifier = Modifier.testTag("git-primary")) {
@@ -125,6 +140,8 @@ private fun GitPrimaryAction(model: GitChangesModel, state: GitChangesState, acc
                     DropdownMenuItem(text = { Text("Commit & push") }, enabled = summary.files > 0, onClick = { menu = false; model.open(GitAction.CommitAndPush, true) })
                     DropdownMenuItem(text = { Text("Push") }, enabled = branches.any { it.ahead > 0 && it.hasRemote }, onClick = { menu = false; model.push() })
                     if (state.rejectedRoots.isNotEmpty()) DropdownMenuItem(text = { Text("Pull & push") }, onClick = { menu = false; model.push(true) })
+                    if (offer != null) DropdownMenuItem(text = { Text(if (offer.url != null) "Open pull request" else "Create pull request…") },
+                        onClick = { menu = false; pullRequest() }, modifier = Modifier.testTag("git-menu-pr"))
                 }
             }
         }
@@ -138,11 +155,11 @@ internal fun GitChangesLayer(model: GitChangesModel) {
     val committing by rememberUpdatedState(state.busy)
     LaunchedEffect(state.notice?.id) {
         state.notice?.takeIf { it.phase == GitResultPhase.Success }?.let { notice ->
-            delay(5000)
+            delay(if (notice.prRoot != null) NOTICE_PR_HOLD_MS else NOTICE_HOLD_MS)
             model.dismissNotice(notice.id)
         }
     }
-    if (!state.sheet && !state.confirmingMain && !state.preparing) {
+    if (!state.sheet && !state.confirmingMain && !state.preparing && !state.prSheet) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
             GitResultCard(state.notice, model, Modifier.imePadding().padding(12.dp))
         }
@@ -175,7 +192,127 @@ internal fun GitChangesLayer(model: GitChangesModel) {
             GitCommitSheet(model, state)
         }
     }
+    if (state.prSheet) {
+        val creating = model.pullRequest?.state == "creating"
+        val running by rememberUpdatedState(creating)
+        ModalBottomSheet(dragHandle = { TopModalDragHandle() }, onDismissRequest = model::closePullRequest,
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true, confirmValueChange = { !running }),
+            containerColor = VerdeColors.Panel, modifier = Modifier.testTag(PR_SHEET_TAG)) {
+            LiveOverModal()
+            GitPullRequestSheet(model, state)
+        }
+    }
 }
+
+/** The header's pull request action, for devices that can create one. */
+private fun prOffer(state: GitChangesState, chat: GitChat, access: GitAccess): GitPrOffer? =
+    state.snapshot.prOffers[chat]?.takeIf { access == GitAccess.Writable && state.snapshot.pullRequest?.supported != false }
+
+/**
+ * Create pull request (desktop's commit-dialog variant): prepare → branch → base, repository and
+ * commits → one editable field (first line title, rest body) filled from the commits, then the
+ * model's text unless edited → Create / Create draft → the PR's link with Copy, Share and Open.
+ * An open PR is shown instead; the host's one-line errors are shown verbatim.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun GitPullRequestSheet(model: GitChangesModel, state: GitChangesState) {
+    val view = model.pullRequest
+    val phase = view?.state ?: "preparing"
+    val prepared = view?.prepared
+    val result = view?.result
+    @Suppress("DEPRECATION") val clipboard = LocalClipboardManager.current
+    val uri = LocalUriHandler.current
+    val context = LocalContext.current
+    var copied by remember(result?.pull_request?.url) { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth().imePadding().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Create pull request", style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
+        Text(if (phase == "created") "Select the link to copy it, or open it in your browser."
+            else "Opens a pull request on GitHub with the GitHub CLI. The first line is the title; leave the box blank to use the suggested text.",
+            color = VerdeColors.Muted, style = MaterialTheme.typography.bodySmall)
+        // Summary card: branch → base, repository and commits; the outcome; or progress / the reason.
+        Surface(color = VerdeColors.PanelAlt, border = BorderStroke(1.dp, VerdeColors.Border), shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(12.dp).semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                when {
+                    phase == "preparing" -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Text(view?.error?.message ?: "Checking the branch and GitHub…", color = VerdeColors.Subtle, style = MaterialTheme.typography.bodyMedium)
+                    }
+                    phase == "failed" -> SelectionContainer { Text(view?.error?.message ?: "Couldn't prepare a pull request.", color = VerdeColors.Warning,
+                        style = MaterialTheme.typography.bodyMedium, modifier = Modifier.testTag(PR_ERROR_TAG)) }
+                    phase == "created" && result != null -> {
+                        Text(view?.headline.orEmpty(), style = MaterialTheme.typography.titleSmall)
+                        if (result.pull_request.title.isNotEmpty()) Text(result.pull_request.title, color = VerdeColors.Muted, style = MaterialTheme.typography.bodySmall)
+                        prepared?.let { Text("${it.branch} → ${it.base} · ${it.repository}", color = VerdeColors.Subtle, style = MaterialTheme.typography.bodySmall) }
+                    }
+                    prepared != null -> {
+                        Text("${prepared.branch} → ${prepared.base}", style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("${prepared.repository} · ${prepared.commits} commit${if (prepared.commits == 1L) "" else "s"} ahead",
+                            color = VerdeColors.Muted, style = MaterialTheme.typography.bodySmall)
+                        prSubjectLines(prepared.subjects).forEach { Text(it, color = VerdeColors.Subtle, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    }
+                }
+            }
+        }
+        if (phase == "created" && result != null) {
+            Text("Link", style = MaterialTheme.typography.labelLarge)
+            SelectionContainer {
+                Text(result.pull_request.url, Modifier.fillMaxWidth().background(VerdeColors.Background, RoundedCornerShape(7.dp)).padding(10.dp).testTag(PR_URL_TAG),
+                    fontFamily = VerdeMono, style = MaterialTheme.typography.bodySmall)
+            }
+            if (copied) Text("Copied pull request link.", color = VerdeColors.Muted, style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                TextButton(onClick = model::closePullRequest) { Text("Done") }
+                TextButton(onClick = { clipboard.setText(AnnotatedString(result.pull_request.url)); copied = true }, modifier = Modifier.testTag("pr-copy")) { Text("Copy link") }
+                TextButton(onClick = {
+                    val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, result.pull_request.url)
+                    context.startActivity(Intent.createChooser(send, "Share pull request").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                }, modifier = Modifier.testTag("pr-share")) { Text("Share") }
+                Button(onClick = { uri.openUri(result.pull_request.url) }, shape = RoundedCornerShape(7.dp), modifier = Modifier.testTag("pr-open")) { Text("Open in browser") }
+            }
+            return@Column
+        }
+        if (phase == "ready" || phase == "creating") {
+            val writing = view?.message_state == "writing"
+            val locked = phase == "creating" || view?.pending_draft != null
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Title and description", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+                Text(view?.source_label.orEmpty(), style = MaterialTheme.typography.labelSmall, color = VerdeColors.Subtle, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false))
+                IconButton(onClick = model::prRegenerate, enabled = !locked && !writing, modifier = Modifier.named("Write title and description again")) { Icon(Icons.Filled.Refresh, null) }
+            }
+            OutlinedTextField(state.prDraft.text, onValueChange = model::prEdit, modifier = Modifier.fillMaxWidth().testTag(PR_TEXT_TAG),
+                enabled = !locked, minLines = 4, maxLines = 10, placeholder = { Text("Title on the first line, then a description") })
+        }
+        view?.error?.takeIf { phase == "ready" || phase == "creating" }?.let {
+            SelectionContainer { Text(it.message, Modifier.semantics { liveRegion = LiveRegionMode.Polite }.testTag(PR_ERROR_TAG), color = VerdeColors.Warning, style = MaterialTheme.typography.bodySmall) }
+        }
+        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            val creating = phase == "creating"
+            TextButton(onClick = model::closePullRequest, enabled = !creating) { Text("Cancel") }
+            when (phase) {
+                "failed" -> Button(onClick = model::prRetry, shape = RoundedCornerShape(7.dp)) { Text("Retry") }
+                "ready", "creating" -> {
+                    val pending = view?.pending_draft
+                    val making = view?.creating_draft
+                    TextButton(onClick = { model.prCreate(true) }, enabled = view?.can_create == true, modifier = Modifier.testTag("pr-create-draft")) {
+                        Text(if (making == true) "Creating draft…" else if (pending == true) "Writing…" else "Create draft")
+                    }
+                    Button(onClick = { model.prCreate(false) }, enabled = view?.can_create == true, shape = RoundedCornerShape(7.dp), modifier = Modifier.testTag("pr-create")) {
+                        Text(if (making == false) "Creating…" else if (pending == false) "Writing…" else "Create pull request")
+                    }
+                }
+            }
+        }
+    }
+}
+
+internal const val PR_SHEET_TAG = "pr-sheet"
+internal const val PR_TEXT_TAG = "pr-text"
+internal const val PR_URL_TAG = "pr-url"
+internal const val PR_ERROR_TAG = "pr-error"
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -329,6 +466,7 @@ internal fun GitResultCard(notice: GitNotice?, model: GitChangesModel, modifier:
                 Text(notice.text, style = MaterialTheme.typography.labelLarge)
                 if (notice.detail.isNotBlank()) Text(notice.detail, style = MaterialTheme.typography.bodySmall, color = VerdeColors.Muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (notice.rejectedRoots.isNotEmpty()) TextButton(onClick = { model.push(true) }) { Text("Pull & push") }
+                else notice.prRoot?.let { root -> TextButton(onClick = { model.openPullRequest(root) }, modifier = Modifier.testTag("git-result-pr")) { Text("Create PR") } }
             }
             if (notice.phase != GitResultPhase.Running) IconButton(onClick = { model.dismissNotice(notice.id) }, modifier = Modifier.size(44.dp).named("Dismiss Git result")) { Icon(Icons.Filled.Close, null) }
         }

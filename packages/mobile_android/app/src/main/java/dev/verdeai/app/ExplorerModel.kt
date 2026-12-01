@@ -260,6 +260,34 @@ internal class ExplorerModel(
         } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
     }
 
+    /**
+     * The shared diff-comment draft (client_core `diff_comment`, built against an empty draft) and
+     * the chat it belongs to (the filtered chat, else the file's one confident owner; null when
+     * ambiguous). Null when the core refuses it.
+     */
+    suspend fun comment(request: DiffCommentRequest): DiffCommentDraft? {
+        val c = connection.await() ?: return null
+        val selector = buildJsonObject {
+            put("utility", "diff_comment")
+            put("path", request.path)
+            put("project_path", request.projectPath)
+            request.pick.oldFirst?.let { put("old_first", it) }
+            request.pick.oldLast?.let { put("old_last", it) }
+            request.pick.newFirst?.let { put("new_first", it) }
+            request.pick.newLast?.let { put("new_last", it) }
+            put("snippet", request.pick.snippet)
+            request.filterThreadId?.let { put("filter_thread_id", it) }
+            put("owners", buildJsonArray {
+                request.owners.forEach { o -> add(buildJsonObject { put("local_thread_id", o.local_thread_id); put("unclear", o.unclear) }) }
+            })
+        }.toString()
+        return try {
+            val data = c.query(selector).jsonObject["data"] as? JsonObject ?: return null
+            val text = data["text"]?.jsonPrimitive?.content ?: return null
+            DiffCommentDraft(text, (data["target_thread_id"] as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content)
+        } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+    }
+
     @OptIn(ExperimentalCoroutinesApi::class)
     override fun onCleared() {
         // Detached: stop the core refreshing this workspace once the screen is gone.

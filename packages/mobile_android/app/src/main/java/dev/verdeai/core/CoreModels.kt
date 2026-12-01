@@ -1223,6 +1223,47 @@ data class EventGitConfigSet(
 ) : Event()
 
 @Serializable
+@SerialName("git_pr_prepare")
+data class EventGitPrPrepare(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `workspace_id`: String,
+    val `thread_id`: String,
+    val `root`: String? = null,
+) : Event()
+
+@Serializable
+@SerialName("git_pr_message")
+data class EventGitPrMessage(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+) : Event()
+
+@Serializable
+@SerialName("git_pr_create")
+data class EventGitPrCreate(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `text`: String,
+    val `draft`: Boolean = false,
+) : Event()
+
+@Serializable
+@SerialName("git_pr_close")
+data class EventGitPrClose(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+) : Event()
+
+@Serializable
 @SerialName("workspace_files_list")
 data class EventWorkspaceFilesList(
     val `api_version`: Long = 1,
@@ -2389,6 +2430,8 @@ data class GitRepoStatus(
     val `ahead`: Long = 0,
     val `behind`: Long = 0,
     val `has_remote`: Boolean = false,
+    val `github`: Boolean = false,
+    val `ahead_of_default`: Long? = null,
 )
 
 @Serializable
@@ -2405,6 +2448,8 @@ data class GitStatusView(
     val `can_commit`: Boolean = false,
     val `status`: GitStatusResult? = null,
     val `error`: LocalError? = null,
+    val `pull_request_root`: String? = null,
+    val `pull_request_url`: String? = null,
 )
 
 @Serializable
@@ -2440,6 +2485,7 @@ data class GitReviewView(
     val `pull_push_result`: GitPullPushResult? = null,
     val `config`: GitConfigCommitSnapshot? = null,
     val `error`: LocalError? = null,
+    val `pull_request_root`: String? = null,
 )
 
 @Serializable
@@ -2505,6 +2551,109 @@ data class GitFilePatchResult(
     val `deletions`: Long = 0,
     val `context_lines`: Long? = null,
     val `patch`: String? = null,
+)
+
+@Serializable
+data class GitPrPrepareRequest(
+    val `workspace_id`: String,
+    val `local_thread_id`: String,
+    val `root`: String? = null,
+    val `repository_id`: String? = null,
+    val `relative_cwd`: String? = null,
+    val `project_path`: String? = null,
+    val `cwd`: String? = null,
+)
+
+@Serializable
+data class GitPullRequest(
+    val `number`: Long,
+    val `url`: String,
+    val `title`: String = "",
+    val `draft`: Boolean = false,
+)
+
+@Serializable
+data class GitPrPrepareResult(
+    val `root`: String,
+    val `name`: String,
+    val `branch`: String,
+    val `base`: String,
+    val `repository`: String,
+    val `commits`: Long,
+    val `subjects`: List<String> = emptyList(),
+    val `title`: String,
+    val `body`: String = "",
+    val `existing`: GitPullRequest? = null,
+)
+
+@Serializable
+data class GitPrMessageRequest(
+    val `workspace_id`: String,
+    val `root`: String,
+    val `local_thread_id`: String? = null,
+)
+
+@Serializable
+data class GitPrMessageResult(
+    val `title`: String,
+    val `body`: String,
+    val `provider`: String,
+    val `model`: String,
+)
+
+@Serializable
+data class GitPrCreateRequest(
+    val `workspace_id`: String,
+    val `root`: String,
+    val `local_thread_id`: String? = null,
+    val `title`: String,
+    val `body`: String = "",
+    val `draft`: Boolean = false,
+)
+
+@Serializable
+data class GitPrCreateResult(
+    val `root`: String,
+    val `branch`: String,
+    val `base`: String,
+    val `pull_request`: GitPullRequest,
+    val `existing`: Boolean = false,
+    val `transcript_message_id`: String? = null,
+)
+
+@Serializable
+data class GitPrOutcome(
+    val `pull_request`: GitPullRequest,
+    val `existing`: Boolean = false,
+)
+
+@Serializable
+data class GitPrView(
+    val `state`: String = "idle",
+    val `supported`: Boolean = true,
+    val `workspace_id`: String = "",
+    val `thread_id`: String = "",
+    val `can_create`: Boolean = false,
+    val `prepared`: GitPrPrepareResult? = null,
+    val `suggestion`: String = "",
+    val `suggestion_source`: String = "commits",
+    val `suggestion_revision`: Long = 0,
+    val `suggestion_explicit`: Boolean = false,
+    val `source_label`: String = "",
+    val `message_state`: String = "idle",
+    val `creating_draft`: Boolean? = null,
+    val `pending_draft`: Boolean? = null,
+    val `result`: GitPrOutcome? = null,
+    val `headline`: String = "",
+    val `error`: LocalError? = null,
+)
+
+@Serializable
+data class GitPrQuery(
+    val `api_version`: Long,
+    val `revision`: String,
+    val `data`: GitPrView?,
+    val `error`: LocalError?,
 )
 
 @Serializable

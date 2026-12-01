@@ -168,6 +168,8 @@ internal fun ThreadRoute(hosts: HostsModel, browse: BrowseModel, manage: ManageM
     LaunchedEffect(git, lifecycleState) { if (lifecycleState == Lifecycle.State.RESUMED) git?.focus() }
     // An "Ask agent" selection from the file or diff viewer arrives with this navigation.
     LaunchedEffect(model) { PromptHandoff.take(browseState.hostId, workspaceId, threadId)?.let(model.composer::ask) }
+    // A Changes-view Comment arrives as draft text: appended and focused, never sent.
+    LaunchedEffect(model) { CommentHandoff.take(browseState.hostId, workspaceId, threadId)?.let(model.composer::appendComment) }
     TranscriptScreen(model, title, onBack, onHosts, browse::refresh, onCitation,
         canEditThread = manageState.view?.can_create_threads == true, onThreadAction = onThreadAction,
         gitChanges = git, threads = knownThreads, onOpenThread = onOpenThread, onOpenAgent = onOpenAgent, bottomBar = { m, s -> ChatComposer(m, s) })

@@ -140,6 +140,10 @@ internal fun composerError(error: LocalError?): String? {
     }
 }
 
+/** [comment] appended to [draft] on a new line (client_core `diff_comment.formatDraft`'s rule). */
+internal fun appendDraftText(draft: String, comment: String): String =
+    draft + (if (draft.isEmpty() || draft.endsWith('\n')) "" else "\n") + comment
+
 /**
  * The composer of one chat thread. The core owns the draft (text, attachments, selection) and
  * persists it; this class only keeps the in-progress text field, debounces `draft_set`, and turns
@@ -242,6 +246,24 @@ internal class ComposerModel(
             edit(TextFieldValue(next, TextRange(next.length)))
             focusRequest++
             notice = if (ready == null) "Couldn't reach this chat yet. Your request is in the draft." else "Added to your draft. Send when ready."
+        }
+    }
+
+    /**
+     * Diff-comment hand-off from the Changes view: once the chat and its draft load, appends [text]
+     * (client_core `diff_comment`, built against an empty draft) to the draft on a new line, the
+     * same rule the core's formatter applies, focuses the field and never sends.
+     */
+    fun appendComment(text: String) {
+        scope.launch {
+            val ready = withTimeoutOrNull(ASK_WAIT_MS) { chat.state.first { it.composer != null && it.thread != null } }
+            // Unedited, the field is the core's draft (it may not have been adopted yet).
+            val core = ready?.composer?.draft?.text
+            val next = appendDraftText(if (!editing && core != null) core else field.text, text)
+            edit(TextFieldValue(next, TextRange(next.length)))
+            focusRequest++
+            notice = if (ready == null) "Couldn't reach this chat yet. Your comment is in the draft."
+                else "Commenting on the selected lines. Finish the note and send it."
         }
     }
 

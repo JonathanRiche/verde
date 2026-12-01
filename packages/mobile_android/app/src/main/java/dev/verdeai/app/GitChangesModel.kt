@@ -20,6 +20,16 @@ internal interface GitChangesClient {
         newBranch: Boolean, branchName: String?, onChecking: (Boolean) -> Unit): GitCommitResult
     suspend fun retry() {}
     suspend fun push(chat: GitChat, root: String, pull: Boolean, requestId: String, onChecking: (Boolean) -> Unit = {}): GitPush
+    /** Root the last successful commit/push offers a pull request for (core `GitReviewView.pull_request_root`). */
+    fun pullRequestOffer(): String? = null
+    /**
+     * Create pull request flow (core `git_pr_*` intents). The core owns the state, published as
+     * [GitSnapshot.pullRequest]; rejections land in its `error`, so these never throw.
+     */
+    suspend fun prPrepare(chat: GitChat, root: String?) {}
+    suspend fun prMessage() {}
+    suspend fun prCreate(text: String, draft: Boolean) {}
+    suspend fun prClose() {}
 }
 internal data class GitChat(val workspace: String, val thread: String)
 internal enum class GitAction(val label: String) { Commit("Commit"), CommitAndPush("Commit & push") }
@@ -38,12 +48,18 @@ internal data class GitSettings(val provider: String = "auto", val model: String
 internal data class GitSummary(val files: Int = 0, val additions: Int = 0, val deletions: Int = 0, val attention: Int = 0)
 internal data class GitBranch(val root: String, val name: String, val branch: String? = null,
     val defaultBranch: String? = null, val isDefault: Boolean = false, val ahead: Int = 0,
-    val behind: Int = 0, val hasRemote: Boolean = false, val upstream: String? = null) {
+    val behind: Int = 0, val hasRemote: Boolean = false, val upstream: String? = null,
+    val github: Boolean = false, val aheadOfDefault: Int? = null) {
     val defaultOrMain get() = isDefault || branch in setOf("main", "master") || (defaultBranch != null && branch == defaultBranch)
 }
+/** The header's pull request action for a chat: Open [url] when known, else Create for [root]. */
+internal data class GitPrOffer(val root: String, val url: String? = null)
 internal data class GitSnapshot(val summaries: Map<GitChat, GitSummary> = emptyMap(),
     val branches: Map<GitChat, List<GitBranch>> = emptyMap(), val access: Map<GitChat, GitAccess> = emptyMap(),
-    val settings: GitSettings = GitSettings(), val connected: Boolean = false)
+    val settings: GitSettings = GitSettings(), val connected: Boolean = false,
+    val prOffers: Map<GitChat, GitPrOffer> = emptyMap(),
+    /** The core's Create pull request flow (one per host). */
+    val pullRequest: dev.verdeai.core.GitPrView? = null)
 internal enum class GitOwnership(val label: String) { Mine("This chat"), Shared("Shared"), Unclear("Unclear owner"), Unassigned("Your edits") }
 internal data class GitHunk(val index: Int, val header: String, val text: String)
 internal data class GitFile(val path: String, val status: String = "modified", val ownership: GitOwnership = GitOwnership.Mine,
@@ -81,7 +97,33 @@ internal fun gitErrorText(code: String?) = when (code) {
 }
 internal enum class GitResultPhase { Running, Success, Failure }
 internal data class GitNotice(val text: String, val rejectedRoots: List<String> = emptyList(),
-    val detail: String = "", val phase: GitResultPhase = GitResultPhase.Success, val id: String = UUID.randomUUID().toString())
+    val detail: String = "", val phase: GitResultPhase = GitResultPhase.Success, val id: String = UUID.randomUUID().toString(),
+    /** The push landed on a GitHub feature branch: the card offers Create PR for this root. */
+    val prRoot: String? = null)
+/** Success cards hold this long; one offering Create PR holds longer so the button can be used (desktop). */
+internal const val NOTICE_HOLD_MS = 5_000L
+internal const val NOTICE_PR_HOLD_MS = 15_000L
+
+/** The Create pull request sheet's local field: the text and the suggestion it was last filled with. */
+internal data class GitPrDraft(val text: String = "", val applied: String? = null, val revision: Long = -1)
+
+/**
+ * Takes the core's new suggestion into the field unless the user edited it (the field no longer
+ * equals the suggestion it was filled with); an explicit ↻ replaces edits too.
+ */
+internal fun adoptPrSuggestion(draft: GitPrDraft, view: dev.verdeai.core.GitPrView?): GitPrDraft {
+    if (view == null || view.state != "ready" && view.state != "creating" || view.suggestion_revision == draft.revision) return draft
+    val untouched = draft.applied == null || draft.text == draft.applied || draft.text.isBlank()
+    return if (untouched || view.suggestion_explicit) GitPrDraft(view.suggestion, view.suggestion, view.suggestion_revision)
+        else draft.copy(revision = view.suggestion_revision)
+}
+
+/** Commit subjects for the summary card: the three most recent, the first noting how many are earlier. */
+internal fun prSubjectLines(subjects: List<String>): List<String> {
+    val shown = subjects.takeLast(3)
+    val more = subjects.size - shown.size
+    return shown.mapIndexed { i, subject -> if (i == 0 && more > 0) "… $more earlier · $subject" else "• $subject" }
+}
 internal data class GitChangesState(val snapshot: GitSnapshot = GitSnapshot(), val review: GitReview? = null,
     val mineOnly: Boolean = false, val sheet: Boolean = false, val preparing: Boolean = false, val confirmingMain: Boolean = false,
     val loading: Boolean = false, val generating: Boolean = false, val busy: Boolean = false, val checking: Boolean = false, val canRetry: Boolean = false,
@@ -89,7 +131,8 @@ internal data class GitChangesState(val snapshot: GitSnapshot = GitSnapshot(), v
     val expanded: Set<GitFileKey> = emptySet(), val editing: Boolean = false, val action: GitAction = GitAction.Commit,
     val selected: Map<GitFileKey, Set<Int>?> = emptyMap(), val typedMessage: String = "",
     val generated: GitMessage? = null, val error: String? = null, val messageError: Boolean = false,
-    val notice: GitNotice? = null, val rejectedRoots: Set<String> = emptySet()) {
+    val notice: GitNotice? = null, val rejectedRoots: Set<String> = emptySet(),
+    val prSheet: Boolean = false, val prDraft: GitPrDraft = GitPrDraft()) {
     val message get() = typedMessage.trim().ifEmpty { generated?.message?.trim().orEmpty() }
     val selections get() = review?.repos.orEmpty().mapNotNull { repo ->
         val files = repo.files.mapNotNull { file ->
@@ -122,7 +165,11 @@ internal class GitChangesModel(val chat: GitChat, private val client: GitChanges
     val state = mutable.asStateFlow()
     private var generation = 0
     private var messageGeneration = 0
-    init { viewModelScope.launch { client.snapshot.collect { snapshot -> mutable.update { it.copy(snapshot = snapshot) } } } }
+    init { viewModelScope.launch { client.snapshot.collect { snapshot -> mutable.update { it.copy(snapshot = snapshot,
+        prDraft = if (it.prSheet) adoptPrSuggestion(it.prDraft, pullRequestOf(snapshot)) else it.prDraft) } } } }
+    /** The core's pull request flow when it belongs to this chat. */
+    private fun pullRequestOf(snapshot: GitSnapshot) = snapshot.pullRequest?.takeIf { it.workspace_id == chat.workspace && it.thread_id == chat.thread }
+    val pullRequest get() = pullRequestOf(state.value.snapshot)
     val access get() = client.snapshot.value.access[chat] ?: GitAccess.Unavailable
     private fun writable() = access == GitAccess.Writable && client.snapshot.value.connected
     fun focus() { viewModelScope.launch { try { client.refresh(chat) } catch (e: CancellationException) { throw e } catch (_: Exception) { /* Retain last summary; next focus/event retries. */ } } }
@@ -243,9 +290,10 @@ internal class GitChangesModel(val chat: GitChat, private val client: GitChanges
                 val leftOut = if (excluded > 0) "$excluded ${if (excluded == 1) "file" else "files"} left out (shared/unclear) — use Commit… to review them · " else ""
                 val detail = leftOut + (listOf(sha) + branches + current.message.lineSequence().first()).filter { it.isNotBlank() }.joinToString(" · ")
                 val title = "${if (pushed) "Committed & pushed" else "Committed"} $count ${if (count == 1) "file" else "files"}"
+                val prRoot = if (writable()) client.pullRequestOffer() else null
                 mutable.update { it.copy(busy = false, checking = false, canRetry = false, sheet = false, confirmingMain = false, preparing = false,
                     review = null, notice = GitNotice(title, rejected, detail + if (failed) " · Push did not complete. Your commits are saved." else "",
-                        if (failed) GitResultPhase.Failure else GitResultPhase.Success), rejectedRoots = it.rejectedRoots + rejected) }
+                        if (failed) GitResultPhase.Failure else GitResultPhase.Success, prRoot = prRoot), rejectedRoots = it.rejectedRoots + rejected) }
                 focus()
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
@@ -273,10 +321,12 @@ internal class GitChangesModel(val chat: GitChat, private val client: GitChanges
                 val results = roots.map { it to client.push(chat, it, pull, UUID.randomUUID().toString()) { canRetry -> mutable.update { it.copy(checking = true, canRetry = canRetry) } } }
                 val rejected = results.filter { it.second == GitPush.Rejected }.map { it.first }
                 val success = results.all { it.second == GitPush.Pushed }
+                // One repository pushed to a GitHub feature branch: offer Create PR (desktop's push toast).
+                val prRoot = if (!pull && success && results.size == 1) client.pullRequestOffer() else null
                 mutable.update { it.copy(notice = GitNotice(if (!success) "Push did not complete. Your commits are saved." else if (pull) "Pulled & pushed" else {
                     val count = branches.sumOf { it.ahead }
                     "Pushed $count ${if (count == 1) "commit" else "commits"}" + branches.mapNotNull { it.upstream }.distinct().takeIf { it.isNotEmpty() }?.joinToString(", ", " to ").orEmpty()
-                }, rejected, branches.mapNotNull { it.branch }.distinct().joinToString(" · "), if (success) GitResultPhase.Success else GitResultPhase.Failure),
+                }, rejected, branches.mapNotNull { it.branch }.distinct().joinToString(" · "), if (success) GitResultPhase.Success else GitResultPhase.Failure, prRoot = prRoot),
                     rejectedRoots = (it.rejectedRoots - results.filter { row -> row.second == GitPush.Pushed }.map { row -> row.first }.toSet()) + rejected) }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { mutable.update { it.copy(notice = GitNotice(gitErrorText((e as? GitFailure)?.code), phase = GitResultPhase.Failure)) } }
@@ -293,4 +343,28 @@ internal class GitChangesModel(val chat: GitChat, private val client: GitChanges
         }
     }
     fun dismissNotice(id: String? = null) { mutable.update { if (id == null || it.notice?.id == id) it.copy(notice = null) else it } }
+
+    // ---- Create pull request (core `git_pr_*`; desktop's commit-dialog variant) ----
+
+    /** Opens the sheet and asks the host to prepare [root] (null: the chat's first eligible repository). */
+    fun openPullRequest(root: String?) {
+        if (access == GitAccess.Unavailable || access == GitAccess.Remote || state.value.busy) return
+        mutable.update { it.copy(prSheet = true, prDraft = GitPrDraft(), notice = if (it.notice?.prRoot != null) null else it.notice) }
+        pr { client.prPrepare(chat, root) }
+    }
+    fun prEdit(text: String) { mutable.update { it.copy(prDraft = it.prDraft.copy(text = text)) } }
+    fun prRegenerate() { if (pullRequest?.message_state != "writing") pr { client.prMessage() } }
+    /** Create (or draft): the field's text; a blank field uses the suggestion, waiting for it while it is written. */
+    fun prCreate(draft: Boolean) { if (pullRequest?.can_create == true) pr { client.prCreate(state.value.prDraft.text, draft) } }
+    fun prRetry() { pr { client.prPrepare(chat, pullRequest?.prepared?.root) } }
+    fun closePullRequest() {
+        if (pullRequest?.state == "creating") return
+        mutable.update { it.copy(prSheet = false, prDraft = GitPrDraft()) }
+        pr { client.prClose() }
+    }
+    private fun pr(action: suspend () -> Unit) {
+        viewModelScope.launch {
+            try { action() } catch (e: CancellationException) { throw e } catch (_: Exception) { /* The core's view carries the reason. */ }
+        }
+    }
 }

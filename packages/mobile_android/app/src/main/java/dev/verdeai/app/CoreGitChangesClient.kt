@@ -108,10 +108,13 @@ internal class CoreGitChangesClient(private val core: GitCoreConnection, scope: 
             if (!summary.supported) access.keys.filter { it.workspace == summary.workspace_id }.forEach { access[it] = GitAccess.Unavailable }
         }
         val status = decode<GitStatusQuery>(views["git_status"])?.data
+        val offers = mutable.value.prOffers.toMutableMap()
         status?.status?.let { value ->
             val chat = GitChat(value.workspace_id, value.local_thread_id)
             branches[chat] = value.repos.map { it.presentation() }
             access[chat] = if (!status.supported) GitAccess.Unavailable else gitAccess(scopes)
+            val root = status.pull_request_root
+            if (root == null) offers.remove(chat) else offers[chat] = GitPrOffer(root, status.pull_request_url)
         }
         val review = decode<GitReviewQuery>(views["git_review"])?.data
         review?.review?.let { value ->
@@ -123,7 +126,8 @@ internal class CoreGitChangesClient(private val core: GitCoreConnection, scope: 
         }
         if (status?.supported == false) active?.let { access[it] = if (status.error?.code == "unsupported" && it in catalogChats) GitAccess.Remote else GitAccess.Unavailable }
         val config = review?.config
-        mutable.update { it.copy(summaries = summaries, branches = branches, access = access,
+        val pullRequest = decode<GitPrQuery>(views["git_pull_request"])?.data
+        mutable.update { it.copy(summaries = summaries, branches = branches, access = access, prOffers = offers, pullRequest = pullRequest,
             settings = config?.let { c -> GitSettings(c.commit_message_provider, c.commit_message_model, action(c.commit_default_action)) } ?: it.settings) }
     }
     private suspend fun subscribe(workspace: String) {
@@ -166,15 +170,37 @@ internal class CoreGitChangesClient(private val core: GitCoreConnection, scope: 
         val view = reviewView()
         if (view.review?.review_id != reviewId) throw GitFailure("invalid_response")
         val result = view.result ?: throw GitFailure("invalid_response")
+        offer = view.pull_request_root
         return GitCommitResult(result.repos.map { GitRepoCommit(it.root, it.short_commit, it.files.toInt(), pushResult(it.push), it.branch, it.branch_created) })
     }
     override suspend fun retry() { receipt { n,w,id -> EventGitRetry(now_ms=n, wall_time_ms=w, intent_id=id) } }
+    /** From the review view read when the last commit/push settled. */
+    private var offer: String? = null
+    override fun pullRequestOffer(): String? = offer
+
+    // Pull requests: the core's `git_pull_request` view is the state; a rejection is its `error`.
+    override suspend fun prPrepare(chat: GitChat, root: String?) {
+        pr { n, w, id -> EventGitPrPrepare(now_ms=n, wall_time_ms=w, intent_id=id, workspace_id=chat.workspace, thread_id=chat.thread, root=root) }
+    }
+    override suspend fun prMessage() { pr { n, w, id -> EventGitPrMessage(now_ms=n, wall_time_ms=w, intent_id=id) } }
+    override suspend fun prCreate(text: String, draft: Boolean) {
+        pr { n, w, id -> EventGitPrCreate(now_ms=n, wall_time_ms=w, intent_id=id, text=text, draft=draft) }
+    }
+    override suspend fun prClose() { pr { n, w, id -> EventGitPrClose(now_ms=n, wall_time_ms=w, intent_id=id) } }
+    private suspend fun pr(build: (Long, Long, String) -> Event) {
+        if (!alive.value) return
+        val id = UUID.randomUUID().toString()
+        core.send { n, w -> build(n, w, id) }
+        seed("git_pull_request")
+    }
     override suspend fun push(chat: GitChat, root: String, pull: Boolean, requestId: String, onChecking: (Boolean) -> Unit): GitPush {
         // Core derives and retains the daemon request_id from this stable intent id.
         receipt(id=requestId, recovery=!pull, onChecking=onChecking) { n,w,id -> if (pull) EventGitPullPush(now_ms=n, wall_time_ms=w, intent_id=id, workspace_id=chat.workspace, root=root)
             else EventGitPush(now_ms=n, wall_time_ms=w, intent_id=id, workspace_id=chat.workspace, root=root) }
-        val result = reviewView().pull_push_result ?: throw GitFailure("invalid_response")
+        val view = reviewView()
+        val result = view.pull_push_result ?: throw GitFailure("invalid_response")
         if (result.root != root) throw GitFailure("invalid_response")
+        offer = view.pull_request_root
         return pushResult(result.push)
     }
     private suspend fun reviewView(): GitReviewView = decode<GitReviewQuery>(core.query("git_review"))?.data ?: throw GitFailure("invalid_response")
@@ -210,7 +236,8 @@ internal class CoreGitChangesClient(private val core: GitCoreConnection, scope: 
 private fun action(value: String) = if (value == "commit_and_push") GitAction.CommitAndPush else GitAction.Commit
 private fun pushResult(value: String) = when (value) { "pushed" -> GitPush.Pushed; "rejected" -> GitPush.Rejected; "not_requested" -> GitPush.NotRequested; else -> GitPush.Failed }
 private fun List<GitSelection>.wire() = map { repo -> GitRepoSelection(repo.root, repo.files.map { dev.verdeai.core.GitFileSelection(it.path, it.hunks?.map(Int::toLong)) }) }
-private fun GitRepoStatus.presentation() = GitBranch(root, name, branch, default_branch, is_default_branch, ahead.toInt(), behind.toInt(), has_remote, upstream)
+private fun GitRepoStatus.presentation() = GitBranch(root, name, branch, default_branch, is_default_branch, ahead.toInt(), behind.toInt(), has_remote, upstream,
+    github, ahead_of_default?.toInt())
 private fun GitReviewRepo.presentation() = GitRepo(GitBranch(root, name, branch, default_branch, is_default_branch, ahead.toInt(), behind.toInt(), has_remote, upstream), head,
     files.map { GitFile(it.path, it.status, when(it.ownership) { "mine" -> GitOwnership.Mine; "shared" -> GitOwnership.Shared; "unassigned" -> GitOwnership.Unassigned; else -> GitOwnership.Unclear },
         it.other_threads.map { t -> t.title }, it.additions.toInt(), it.deletions.toInt(), it.binary, it.hunk_selectable, it.preview_truncated,

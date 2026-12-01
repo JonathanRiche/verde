@@ -54,10 +54,12 @@ internal object Routes {
     const val CHANGES = "changes/{ws}"
     const val FILES = "files/{ws}"
     /** One changed file of the Changes list: repository root and repo-relative path, each one encoded segment. */
-    const val PATCH = "patch/{ws}/{root}/{path}"
+    const val PATCH = "patch/{ws}/{root}/{path}?chat={chat}"
     fun changes(ws: String) = "changes/${Uri.encode(ws)}"
     fun files(ws: String) = "files/${Uri.encode(ws)}"
-    fun patch(ws: String, root: String, path: String) = "patch/${Uri.encode(ws)}/${Uri.encode(root)}/${Uri.encode(path)}"
+    /** [chat]: the Changes chat filter, where a Comment on the diff goes first. */
+    fun patch(ws: String, root: String, path: String, chat: String? = null) =
+        "patch/${Uri.encode(ws)}/${Uri.encode(root)}/${Uri.encode(path)}" + (chat?.let { "?chat=${Uri.encode(it)}" }.orEmpty())
     /** A Files-tab file: root id and root-relative path; `abs` is the informational host path (may be empty). */
     const val WORKSPACE_FILE = "wfile/{ws}/{root}/{path}?abs={abs}"
     fun workspaceFile(ws: String, root: String, path: String, absolute: String) =
@@ -547,7 +549,7 @@ private fun Graph(nav: NavHostController, start: String, hosts: HostsModel, brow
         }
         composable(Routes.CHANGES) { entry ->
             val ws = entry.arguments?.getString("ws").orEmpty()
-            ChangesRoute(hosts, browse, ws, onOpenPatch = { root, path -> nav.navigate(Routes.patch(ws, root, path)) }) { nav.popBackStack() }
+            ChangesRoute(hosts, browse, ws, onOpenPatch = { root, path, chat -> nav.navigate(Routes.patch(ws, root, path, chat)) }) { nav.popBackStack() }
         }
         composable(Routes.FILES) { entry ->
             val ws = entry.arguments?.getString("ws").orEmpty()
@@ -561,11 +563,11 @@ private fun Graph(nav: NavHostController, start: String, hosts: HostsModel, brow
             WorkspaceFileRoute(hosts, browse, ws, args?.getString("root").orEmpty(), args?.getString("path").orEmpty(), args?.getString("abs").orEmpty(),
                 onCitation = { openFile(ws, it) }, onOpenThread = openAsked) { nav.popBackStack() }
         }
-        composable(Routes.PATCH) { entry ->
+        composable(Routes.PATCH, arguments = listOf(navArgument("chat") { nullable = true; defaultValue = null })) { entry ->
             val args = entry.arguments
             val ws = args?.getString("ws").orEmpty()
             PatchRoute(hosts, browse, ws, args?.getString("root").orEmpty(), args?.getString("path").orEmpty(),
-                onOpenFile = { openFile(ws, it) }, onOpenThread = openAsked) { nav.popBackStack() }
+                onOpenFile = { openFile(ws, it) }, onOpenThread = openAsked, filterThreadId = args?.getString("chat")?.takeIf { it.isNotEmpty() }) { nav.popBackStack() }
         }
         composable(Routes.NEW_TERMINAL) { entry ->
             val ws = entry.arguments?.getString("ws").orEmpty()

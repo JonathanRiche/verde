@@ -1888,6 +1888,10 @@ enum Event: Codable {
     case `git_commit`(EventGitCommit)
     case `git_pull_push`(EventGitPullPush)
     case `git_config_set`(EventGitConfigSet)
+    case `git_pr_prepare`(EventGitPrPrepare)
+    case `git_pr_message`(EventGitPrMessage)
+    case `git_pr_create`(EventGitPrCreate)
+    case `git_pr_close`(EventGitPrClose)
     case `workspace_files_list`(EventWorkspaceFilesList)
     case `workspace_file_read`(EventWorkspaceFileRead)
     case `workspace_preview_close`(EventWorkspacePreviewClose)
@@ -1983,6 +1987,10 @@ enum Event: Codable {
         case "git_commit": self = .`git_commit`(try EventGitCommit(from: decoder))
         case "git_pull_push": self = .`git_pull_push`(try EventGitPullPush(from: decoder))
         case "git_config_set": self = .`git_config_set`(try EventGitConfigSet(from: decoder))
+        case "git_pr_prepare": self = .`git_pr_prepare`(try EventGitPrPrepare(from: decoder))
+        case "git_pr_message": self = .`git_pr_message`(try EventGitPrMessage(from: decoder))
+        case "git_pr_create": self = .`git_pr_create`(try EventGitPrCreate(from: decoder))
+        case "git_pr_close": self = .`git_pr_close`(try EventGitPrClose(from: decoder))
         case "workspace_files_list": self = .`workspace_files_list`(try EventWorkspaceFilesList(from: decoder))
         case "workspace_file_read": self = .`workspace_file_read`(try EventWorkspaceFileRead(from: decoder))
         case "workspace_preview_close": self = .`workspace_preview_close`(try EventWorkspacePreviewClose(from: decoder))
@@ -2079,6 +2087,10 @@ enum Event: Codable {
         case .`git_commit`(let value): try value.encode(to: encoder)
         case .`git_pull_push`(let value): try value.encode(to: encoder)
         case .`git_config_set`(let value): try value.encode(to: encoder)
+        case .`git_pr_prepare`(let value): try value.encode(to: encoder)
+        case .`git_pr_message`(let value): try value.encode(to: encoder)
+        case .`git_pr_create`(let value): try value.encode(to: encoder)
+        case .`git_pr_close`(let value): try value.encode(to: encoder)
         case .`workspace_files_list`(let value): try value.encode(to: encoder)
         case .`workspace_file_read`(let value): try value.encode(to: encoder)
         case .`workspace_preview_close`(let value): try value.encode(to: encoder)
@@ -5017,6 +5029,166 @@ extension EventGitConfigSet {
         try c.encode(self.`commit_default_action`, forKey: .`commit_default_action`)
         var tag = encoder.container(keyedBy: ModelDiscriminator.self)
         try tag.encode("git_config_set", forKey: .type)
+    }
+}
+
+struct EventGitPrPrepare: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `workspace_id`: String
+    var `thread_id`: String
+    var `root`: String? = nil
+}
+
+extension EventGitPrPrepare {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `workspace_id`
+        case `thread_id`
+        case `root`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
+        self.`thread_id` = try c.decode(String.self, forKey: .`thread_id`)
+        if !c.contains(.`root`) { self.`root` = nil } else {
+        self.`root` = try c.decodeIfPresent(String.self, forKey: .`root`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`thread_id`, forKey: .`thread_id`)
+        try c.encode(self.`root`, forKey: .`root`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("git_pr_prepare", forKey: .type)
+    }
+}
+
+struct EventGitPrMessage: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+}
+
+extension EventGitPrMessage {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("git_pr_message", forKey: .type)
+    }
+}
+
+struct EventGitPrCreate: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `text`: String
+    var `draft`: Bool = false
+}
+
+extension EventGitPrCreate {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `text`
+        case `draft`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`text` = try c.decode(String.self, forKey: .`text`)
+        if !c.contains(.`draft`) { self.`draft` = false } else {
+        self.`draft` = try c.decode(Bool.self, forKey: .`draft`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`text`, forKey: .`text`)
+        try c.encode(self.`draft`, forKey: .`draft`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("git_pr_create", forKey: .type)
+    }
+}
+
+struct EventGitPrClose: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+}
+
+extension EventGitPrClose {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("git_pr_close", forKey: .type)
     }
 }
 
@@ -9590,6 +9762,8 @@ struct GitRepoStatus: Codable {
     var `ahead`: UInt32 = 0
     var `behind`: UInt32 = 0
     var `has_remote`: Bool = false
+    var `github`: Bool = false
+    var `ahead_of_default`: UInt32? = nil
 }
 
 extension GitRepoStatus {
@@ -9603,6 +9777,8 @@ extension GitRepoStatus {
         case `ahead`
         case `behind`
         case `has_remote`
+        case `github`
+        case `ahead_of_default`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -9629,6 +9805,12 @@ extension GitRepoStatus {
         if !c.contains(.`has_remote`) { self.`has_remote` = false } else {
         self.`has_remote` = try c.decode(Bool.self, forKey: .`has_remote`)
         }
+        if !c.contains(.`github`) { self.`github` = false } else {
+        self.`github` = try c.decode(Bool.self, forKey: .`github`)
+        }
+        if !c.contains(.`ahead_of_default`) { self.`ahead_of_default` = nil } else {
+        self.`ahead_of_default` = try c.decodeIfPresent(UInt32.self, forKey: .`ahead_of_default`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -9641,6 +9823,8 @@ extension GitRepoStatus {
         try c.encode(self.`ahead`, forKey: .`ahead`)
         try c.encode(self.`behind`, forKey: .`behind`)
         try c.encode(self.`has_remote`, forKey: .`has_remote`)
+        try c.encode(self.`github`, forKey: .`github`)
+        try c.encode(self.`ahead_of_default`, forKey: .`ahead_of_default`)
     }
 }
 
@@ -9678,6 +9862,8 @@ struct GitStatusView: Codable {
     var `can_commit`: Bool = false
     var `status`: GitStatusResult? = nil
     var `error`: LocalError? = nil
+    var `pull_request_root`: String? = nil
+    var `pull_request_url`: String? = nil
 }
 
 extension GitStatusView {
@@ -9687,6 +9873,8 @@ extension GitStatusView {
         case `can_commit`
         case `status`
         case `error`
+        case `pull_request_root`
+        case `pull_request_url`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -9705,6 +9893,12 @@ extension GitStatusView {
         if !c.contains(.`error`) { self.`error` = nil } else {
         self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
         }
+        if !c.contains(.`pull_request_root`) { self.`pull_request_root` = nil } else {
+        self.`pull_request_root` = try c.decodeIfPresent(String.self, forKey: .`pull_request_root`)
+        }
+        if !c.contains(.`pull_request_url`) { self.`pull_request_url` = nil } else {
+        self.`pull_request_url` = try c.decodeIfPresent(String.self, forKey: .`pull_request_url`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -9713,6 +9907,8 @@ extension GitStatusView {
         try c.encode(self.`can_commit`, forKey: .`can_commit`)
         try c.encode(self.`status`, forKey: .`status`)
         try c.encode(self.`error`, forKey: .`error`)
+        try c.encode(self.`pull_request_root`, forKey: .`pull_request_root`)
+        try c.encode(self.`pull_request_url`, forKey: .`pull_request_url`)
     }
 }
 
@@ -9803,6 +9999,7 @@ struct GitReviewView: Codable {
     var `pull_push_result`: GitPullPushResult? = nil
     var `config`: GitConfigCommitSnapshot? = nil
     var `error`: LocalError? = nil
+    var `pull_request_root`: String? = nil
 }
 
 extension GitReviewView {
@@ -9821,6 +10018,7 @@ extension GitReviewView {
         case `pull_push_result`
         case `config`
         case `error`
+        case `pull_request_root`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -9866,6 +10064,9 @@ extension GitReviewView {
         if !c.contains(.`error`) { self.`error` = nil } else {
         self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
         }
+        if !c.contains(.`pull_request_root`) { self.`pull_request_root` = nil } else {
+        self.`pull_request_root` = try c.decodeIfPresent(String.self, forKey: .`pull_request_root`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -9883,6 +10084,7 @@ extension GitReviewView {
         try c.encode(self.`pull_push_result`, forKey: .`pull_push_result`)
         try c.encode(self.`config`, forKey: .`config`)
         try c.encode(self.`error`, forKey: .`error`)
+        try c.encode(self.`pull_request_root`, forKey: .`pull_request_root`)
     }
 }
 
@@ -10179,6 +10381,466 @@ extension GitFilePatchResult {
         try c.encode(self.`deletions`, forKey: .`deletions`)
         try c.encode(self.`context_lines`, forKey: .`context_lines`)
         try c.encode(self.`patch`, forKey: .`patch`)
+    }
+}
+
+struct GitPrPrepareRequest: Codable {
+    var `workspace_id`: String
+    var `local_thread_id`: String
+    var `root`: String? = nil
+    var `repository_id`: String? = nil
+    var `relative_cwd`: String? = nil
+    var `project_path`: String? = nil
+    var `cwd`: String? = nil
+}
+
+extension GitPrPrepareRequest {
+    private enum CodingKeys: String, CodingKey {
+        case `workspace_id`
+        case `local_thread_id`
+        case `root`
+        case `repository_id`
+        case `relative_cwd`
+        case `project_path`
+        case `cwd`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
+        self.`local_thread_id` = try c.decode(String.self, forKey: .`local_thread_id`)
+        if !c.contains(.`root`) { self.`root` = nil } else {
+        self.`root` = try c.decodeIfPresent(String.self, forKey: .`root`)
+        }
+        if !c.contains(.`repository_id`) { self.`repository_id` = nil } else {
+        self.`repository_id` = try c.decodeIfPresent(String.self, forKey: .`repository_id`)
+        }
+        if !c.contains(.`relative_cwd`) { self.`relative_cwd` = nil } else {
+        self.`relative_cwd` = try c.decodeIfPresent(String.self, forKey: .`relative_cwd`)
+        }
+        if !c.contains(.`project_path`) { self.`project_path` = nil } else {
+        self.`project_path` = try c.decodeIfPresent(String.self, forKey: .`project_path`)
+        }
+        if !c.contains(.`cwd`) { self.`cwd` = nil } else {
+        self.`cwd` = try c.decodeIfPresent(String.self, forKey: .`cwd`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`local_thread_id`, forKey: .`local_thread_id`)
+        try c.encode(self.`root`, forKey: .`root`)
+        try c.encode(self.`repository_id`, forKey: .`repository_id`)
+        try c.encode(self.`relative_cwd`, forKey: .`relative_cwd`)
+        try c.encode(self.`project_path`, forKey: .`project_path`)
+        try c.encode(self.`cwd`, forKey: .`cwd`)
+    }
+}
+
+struct GitPullRequest: Codable {
+    var `number`: UInt32
+    var `url`: String
+    var `title`: String = ""
+    var `draft`: Bool = false
+}
+
+extension GitPullRequest {
+    private enum CodingKeys: String, CodingKey {
+        case `number`
+        case `url`
+        case `title`
+        case `draft`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`number` = try c.decode(UInt32.self, forKey: .`number`)
+        self.`url` = try c.decode(String.self, forKey: .`url`)
+        if !c.contains(.`title`) { self.`title` = "" } else {
+        self.`title` = try c.decode(String.self, forKey: .`title`)
+        }
+        if !c.contains(.`draft`) { self.`draft` = false } else {
+        self.`draft` = try c.decode(Bool.self, forKey: .`draft`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`number`, forKey: .`number`)
+        try c.encode(self.`url`, forKey: .`url`)
+        try c.encode(self.`title`, forKey: .`title`)
+        try c.encode(self.`draft`, forKey: .`draft`)
+    }
+}
+
+struct GitPrPrepareResult: Codable {
+    var `root`: String
+    var `name`: String
+    var `branch`: String
+    var `base`: String
+    var `repository`: String
+    var `commits`: UInt32
+    var `subjects`: [String] = []
+    var `title`: String
+    var `body`: String = ""
+    var `existing`: GitPullRequest? = nil
+}
+
+extension GitPrPrepareResult {
+    private enum CodingKeys: String, CodingKey {
+        case `root`
+        case `name`
+        case `branch`
+        case `base`
+        case `repository`
+        case `commits`
+        case `subjects`
+        case `title`
+        case `body`
+        case `existing`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`root` = try c.decode(String.self, forKey: .`root`)
+        self.`name` = try c.decode(String.self, forKey: .`name`)
+        self.`branch` = try c.decode(String.self, forKey: .`branch`)
+        self.`base` = try c.decode(String.self, forKey: .`base`)
+        self.`repository` = try c.decode(String.self, forKey: .`repository`)
+        self.`commits` = try c.decode(UInt32.self, forKey: .`commits`)
+        if !c.contains(.`subjects`) { self.`subjects` = [] } else {
+        self.`subjects` = try c.decode([String].self, forKey: .`subjects`)
+        }
+        self.`title` = try c.decode(String.self, forKey: .`title`)
+        if !c.contains(.`body`) { self.`body` = "" } else {
+        self.`body` = try c.decode(String.self, forKey: .`body`)
+        }
+        if !c.contains(.`existing`) { self.`existing` = nil } else {
+        self.`existing` = try c.decodeIfPresent(GitPullRequest.self, forKey: .`existing`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`root`, forKey: .`root`)
+        try c.encode(self.`name`, forKey: .`name`)
+        try c.encode(self.`branch`, forKey: .`branch`)
+        try c.encode(self.`base`, forKey: .`base`)
+        try c.encode(self.`repository`, forKey: .`repository`)
+        try c.encode(self.`commits`, forKey: .`commits`)
+        try c.encode(self.`subjects`, forKey: .`subjects`)
+        try c.encode(self.`title`, forKey: .`title`)
+        try c.encode(self.`body`, forKey: .`body`)
+        try c.encode(self.`existing`, forKey: .`existing`)
+    }
+}
+
+struct GitPrMessageRequest: Codable {
+    var `workspace_id`: String
+    var `root`: String
+    var `local_thread_id`: String? = nil
+}
+
+extension GitPrMessageRequest {
+    private enum CodingKeys: String, CodingKey {
+        case `workspace_id`
+        case `root`
+        case `local_thread_id`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
+        self.`root` = try c.decode(String.self, forKey: .`root`)
+        if !c.contains(.`local_thread_id`) { self.`local_thread_id` = nil } else {
+        self.`local_thread_id` = try c.decodeIfPresent(String.self, forKey: .`local_thread_id`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`root`, forKey: .`root`)
+        try c.encode(self.`local_thread_id`, forKey: .`local_thread_id`)
+    }
+}
+
+struct GitPrMessageResult: Codable {
+    var `title`: String
+    var `body`: String
+    var `provider`: String
+    var `model`: String
+}
+
+extension GitPrMessageResult {
+    private enum CodingKeys: String, CodingKey {
+        case `title`
+        case `body`
+        case `provider`
+        case `model`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`title` = try c.decode(String.self, forKey: .`title`)
+        self.`body` = try c.decode(String.self, forKey: .`body`)
+        self.`provider` = try c.decode(String.self, forKey: .`provider`)
+        self.`model` = try c.decode(String.self, forKey: .`model`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`title`, forKey: .`title`)
+        try c.encode(self.`body`, forKey: .`body`)
+        try c.encode(self.`provider`, forKey: .`provider`)
+        try c.encode(self.`model`, forKey: .`model`)
+    }
+}
+
+struct GitPrCreateRequest: Codable {
+    var `workspace_id`: String
+    var `root`: String
+    var `local_thread_id`: String? = nil
+    var `title`: String
+    var `body`: String = ""
+    var `draft`: Bool = false
+}
+
+extension GitPrCreateRequest {
+    private enum CodingKeys: String, CodingKey {
+        case `workspace_id`
+        case `root`
+        case `local_thread_id`
+        case `title`
+        case `body`
+        case `draft`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
+        self.`root` = try c.decode(String.self, forKey: .`root`)
+        if !c.contains(.`local_thread_id`) { self.`local_thread_id` = nil } else {
+        self.`local_thread_id` = try c.decodeIfPresent(String.self, forKey: .`local_thread_id`)
+        }
+        self.`title` = try c.decode(String.self, forKey: .`title`)
+        if !c.contains(.`body`) { self.`body` = "" } else {
+        self.`body` = try c.decode(String.self, forKey: .`body`)
+        }
+        if !c.contains(.`draft`) { self.`draft` = false } else {
+        self.`draft` = try c.decode(Bool.self, forKey: .`draft`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`root`, forKey: .`root`)
+        try c.encode(self.`local_thread_id`, forKey: .`local_thread_id`)
+        try c.encode(self.`title`, forKey: .`title`)
+        try c.encode(self.`body`, forKey: .`body`)
+        try c.encode(self.`draft`, forKey: .`draft`)
+    }
+}
+
+struct GitPrCreateResult: Codable {
+    var `root`: String
+    var `branch`: String
+    var `base`: String
+    var `pull_request`: GitPullRequest
+    var `existing`: Bool = false
+    var `transcript_message_id`: String? = nil
+}
+
+extension GitPrCreateResult {
+    private enum CodingKeys: String, CodingKey {
+        case `root`
+        case `branch`
+        case `base`
+        case `pull_request`
+        case `existing`
+        case `transcript_message_id`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`root` = try c.decode(String.self, forKey: .`root`)
+        self.`branch` = try c.decode(String.self, forKey: .`branch`)
+        self.`base` = try c.decode(String.self, forKey: .`base`)
+        self.`pull_request` = try c.decode(GitPullRequest.self, forKey: .`pull_request`)
+        if !c.contains(.`existing`) { self.`existing` = false } else {
+        self.`existing` = try c.decode(Bool.self, forKey: .`existing`)
+        }
+        if !c.contains(.`transcript_message_id`) { self.`transcript_message_id` = nil } else {
+        self.`transcript_message_id` = try c.decodeIfPresent(String.self, forKey: .`transcript_message_id`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`root`, forKey: .`root`)
+        try c.encode(self.`branch`, forKey: .`branch`)
+        try c.encode(self.`base`, forKey: .`base`)
+        try c.encode(self.`pull_request`, forKey: .`pull_request`)
+        try c.encode(self.`existing`, forKey: .`existing`)
+        try c.encode(self.`transcript_message_id`, forKey: .`transcript_message_id`)
+    }
+}
+
+struct GitPrOutcome: Codable {
+    var `pull_request`: GitPullRequest
+    var `existing`: Bool = false
+}
+
+extension GitPrOutcome {
+    private enum CodingKeys: String, CodingKey {
+        case `pull_request`
+        case `existing`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`pull_request` = try c.decode(GitPullRequest.self, forKey: .`pull_request`)
+        if !c.contains(.`existing`) { self.`existing` = false } else {
+        self.`existing` = try c.decode(Bool.self, forKey: .`existing`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`pull_request`, forKey: .`pull_request`)
+        try c.encode(self.`existing`, forKey: .`existing`)
+    }
+}
+
+struct GitPrView: Codable {
+    var `state`: String = "idle"
+    var `supported`: Bool = true
+    var `workspace_id`: String = ""
+    var `thread_id`: String = ""
+    var `can_create`: Bool = false
+    var `prepared`: GitPrPrepareResult? = nil
+    var `suggestion`: String = ""
+    var `suggestion_source`: String = "commits"
+    var `suggestion_revision`: UInt32 = 0
+    var `suggestion_explicit`: Bool = false
+    var `source_label`: String = ""
+    var `message_state`: String = "idle"
+    var `creating_draft`: Bool? = nil
+    var `pending_draft`: Bool? = nil
+    var `result`: GitPrOutcome? = nil
+    var `headline`: String = ""
+    var `error`: LocalError? = nil
+}
+
+extension GitPrView {
+    private enum CodingKeys: String, CodingKey {
+        case `state`
+        case `supported`
+        case `workspace_id`
+        case `thread_id`
+        case `can_create`
+        case `prepared`
+        case `suggestion`
+        case `suggestion_source`
+        case `suggestion_revision`
+        case `suggestion_explicit`
+        case `source_label`
+        case `message_state`
+        case `creating_draft`
+        case `pending_draft`
+        case `result`
+        case `headline`
+        case `error`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`state`) { self.`state` = "idle" } else {
+        self.`state` = try c.decode(String.self, forKey: .`state`)
+        }
+        if !c.contains(.`supported`) { self.`supported` = true } else {
+        self.`supported` = try c.decode(Bool.self, forKey: .`supported`)
+        }
+        if !c.contains(.`workspace_id`) { self.`workspace_id` = "" } else {
+        self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
+        }
+        if !c.contains(.`thread_id`) { self.`thread_id` = "" } else {
+        self.`thread_id` = try c.decode(String.self, forKey: .`thread_id`)
+        }
+        if !c.contains(.`can_create`) { self.`can_create` = false } else {
+        self.`can_create` = try c.decode(Bool.self, forKey: .`can_create`)
+        }
+        if !c.contains(.`prepared`) { self.`prepared` = nil } else {
+        self.`prepared` = try c.decodeIfPresent(GitPrPrepareResult.self, forKey: .`prepared`)
+        }
+        if !c.contains(.`suggestion`) { self.`suggestion` = "" } else {
+        self.`suggestion` = try c.decode(String.self, forKey: .`suggestion`)
+        }
+        if !c.contains(.`suggestion_source`) { self.`suggestion_source` = "commits" } else {
+        self.`suggestion_source` = try c.decode(String.self, forKey: .`suggestion_source`)
+        }
+        if !c.contains(.`suggestion_revision`) { self.`suggestion_revision` = 0 } else {
+        self.`suggestion_revision` = try c.decode(UInt32.self, forKey: .`suggestion_revision`)
+        }
+        if !c.contains(.`suggestion_explicit`) { self.`suggestion_explicit` = false } else {
+        self.`suggestion_explicit` = try c.decode(Bool.self, forKey: .`suggestion_explicit`)
+        }
+        if !c.contains(.`source_label`) { self.`source_label` = "" } else {
+        self.`source_label` = try c.decode(String.self, forKey: .`source_label`)
+        }
+        if !c.contains(.`message_state`) { self.`message_state` = "idle" } else {
+        self.`message_state` = try c.decode(String.self, forKey: .`message_state`)
+        }
+        if !c.contains(.`creating_draft`) { self.`creating_draft` = nil } else {
+        self.`creating_draft` = try c.decodeIfPresent(Bool.self, forKey: .`creating_draft`)
+        }
+        if !c.contains(.`pending_draft`) { self.`pending_draft` = nil } else {
+        self.`pending_draft` = try c.decodeIfPresent(Bool.self, forKey: .`pending_draft`)
+        }
+        if !c.contains(.`result`) { self.`result` = nil } else {
+        self.`result` = try c.decodeIfPresent(GitPrOutcome.self, forKey: .`result`)
+        }
+        if !c.contains(.`headline`) { self.`headline` = "" } else {
+        self.`headline` = try c.decode(String.self, forKey: .`headline`)
+        }
+        if !c.contains(.`error`) { self.`error` = nil } else {
+        self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`state`, forKey: .`state`)
+        try c.encode(self.`supported`, forKey: .`supported`)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`thread_id`, forKey: .`thread_id`)
+        try c.encode(self.`can_create`, forKey: .`can_create`)
+        try c.encode(self.`prepared`, forKey: .`prepared`)
+        try c.encode(self.`suggestion`, forKey: .`suggestion`)
+        try c.encode(self.`suggestion_source`, forKey: .`suggestion_source`)
+        try c.encode(self.`suggestion_revision`, forKey: .`suggestion_revision`)
+        try c.encode(self.`suggestion_explicit`, forKey: .`suggestion_explicit`)
+        try c.encode(self.`source_label`, forKey: .`source_label`)
+        try c.encode(self.`message_state`, forKey: .`message_state`)
+        try c.encode(self.`creating_draft`, forKey: .`creating_draft`)
+        try c.encode(self.`pending_draft`, forKey: .`pending_draft`)
+        try c.encode(self.`result`, forKey: .`result`)
+        try c.encode(self.`headline`, forKey: .`headline`)
+        try c.encode(self.`error`, forKey: .`error`)
+    }
+}
+
+struct GitPrQuery: Codable {
+    var `api_version`: UInt32
+    var `revision`: String
+    var `data`: GitPrView?
+    var `error`: LocalError?
+}
+
+extension GitPrQuery {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `revision`
+        case `data`
+        case `error`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        self.`revision` = try c.decode(String.self, forKey: .`revision`)
+        self.`data` = try c.decodeIfPresent(GitPrView.self, forKey: .`data`)
+        self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`revision`, forKey: .`revision`)
+        try c.encode(self.`data`, forKey: .`data`)
+        try c.encode(self.`error`, forKey: .`error`)
     }
 }
 

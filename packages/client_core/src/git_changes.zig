@@ -32,6 +32,10 @@ pub const ReviewView = struct {
     pull_push_result: ?m.PullPushResult = null,
     config: ?m.ConfigCommitSnapshot = null,
     @"error": ?h.LocalError = null,
+    /// After a commit's or push's successful push to a GitHub feature branch:
+    /// the repository root to offer "Create pull request" for (desktop's
+    /// push toast). Cleared by the next commit, push or review.
+    pull_request_root: ?[]const u8 = null,
 };
 const Watch = struct { view: Summary, dirty: bool = true, rpc_id: ?u64 = null, due_ms: i64 = 0, eager: bool = false };
 pub const StatusView = struct {
@@ -40,8 +44,68 @@ pub const StatusView = struct {
     can_commit: bool = false,
     status: ?m.StatusResult = null,
     @"error": ?h.LocalError = null,
+    /// Repository where the header offers a pull request: one this app saw
+    /// opened for the current branch (`pull_request_url` set: "Open"), else
+    /// the first pushed GitHub feature branch ahead of its default branch
+    /// ("Create"). Null otherwise. Filled by the `git_status` query.
+    pull_request_root: ?[]const u8 = null,
+    pull_request_url: ?[]const u8 = null,
 };
-const Kind = enum { summary, status, review, message, commit, push, pull_push };
+/// A pull request shown by the flow (created now, or already open).
+pub const PrOutcome = struct {
+    pull_request: m.PullRequest,
+    /// It was already open; nothing was created.
+    existing: bool = false,
+};
+/// Create pull request flow for one chat (`git_pull_request` selector).
+pub const PrView = struct {
+    /// `idle`, `preparing` (`pr_prepare`, or re-checking an uncertain
+    /// create), `ready` (edit and create), `creating`, `created` (the PR is
+    /// in `result`), or `failed` (`error` says why it cannot be opened).
+    state: []const u8 = "idle",
+    /// False once the host answered that it has no pull request RPCs.
+    supported: bool = true,
+    workspace_id: []const u8 = "",
+    thread_id: []const u8 = "",
+    /// Create (or Create draft) may be sent now: `ready`, Chat or Full access,
+    /// and no create waiting for the description.
+    can_create: bool = false,
+    /// Branch, base, repository, commit subjects and the fallback text.
+    prepared: ?m.PrPrepareResult = null,
+    /// Suggested text (title, blank line, body): from the commits, replaced by
+    /// the commit-message model's text when it arrives. Clients prefill their
+    /// field with it and replace the field on a new `suggestion_revision`
+    /// unless the user edited it (or `suggestion_explicit`, a ↻ request).
+    suggestion: []const u8 = "",
+    /// `commits` or `model`.
+    suggestion_source: []const u8 = "commits",
+    suggestion_revision: u32 = 0,
+    suggestion_explicit: bool = false,
+    /// Where the text came from, for the field label: "From commits",
+    /// "<provider> · <model>", or "Writing title and description…".
+    source_label: []const u8 = "",
+    /// `idle`, `writing`, `ready`, or `failed` (the commits' text stays).
+    message_state: []const u8 = "idle",
+    /// A create is running; the value is `draft`.
+    creating_draft: ?bool = null,
+    /// Create was sent with a blank field while the text was being written;
+    /// it goes out with the model's text (or the fallback) when that lands.
+    pending_draft: ?bool = null,
+    result: ?PrOutcome = null,
+    /// "Opened pull request #12", "Opened draft pull request #3" or
+    /// "Pull request #7 is already open".
+    headline: []const u8 = "",
+    /// One line for the user: the daemon's message verbatim when it sent one.
+    @"error": ?h.LocalError = null,
+};
+/// A pull request this app opened or found, per chat and branch, so the
+/// header offers Open instead of Create (in memory; desktop `known_prs`).
+pub const KnownPr = struct { workspace_id: []const u8, thread_id: []const u8, root: []const u8, branch: []const u8, url: []const u8 };
+const MAX_KNOWN_PRS: usize = 16;
+/// Daemon caps (`git.changes.pr_create`), checked before sending.
+pub const MAX_PR_TITLE_BYTES: usize = 256;
+pub const MAX_PR_BODY_BYTES: usize = 60 * 1024;
+const Kind = enum { summary, status, review, message, commit, push, pull_push, pr_prepare, pr_message, pr_create };
 const Retained = struct {
     commit: ?m.CommitRequest = null,
     push: ?m.PushRequest = null,
@@ -51,7 +115,8 @@ const Retained = struct {
     attempts: u8 = 0,
     due_ms: ?i64 = null,
 };
-const Request = struct { id: u64, kind: Kind, intent_id: []const u8, workspace_id: []const u8, epoch: u64 };
+/// `epoch` is the review epoch, or `pr_epoch` for pull request kinds.
+const Request = struct { id: u64, kind: Kind, intent_id: []const u8, workspace_id: []const u8, epoch: u64, explicit: bool = false };
 pub const State = struct {
     watches: []Watch = &.{},
     focused_workspace: []const u8 = "",
@@ -66,6 +131,16 @@ pub const State = struct {
     status_id: ?u64 = null,
     retained: ?Retained = null,
     review_started_ms: i64 = 0,
+    pr: PrView = .{},
+    /// Bumps on every prepare and close so late results are dropped.
+    pr_epoch: u64 = 0,
+    /// `pr_prepare` params, kept to re-check after an uncertain create.
+    pr_route: ?m.PrPrepareRequest = null,
+    /// Intent of a create waiting for the description (`pending_draft`).
+    pr_pending_intent: ?[]const u8 = null,
+    /// Re-checking after an uncertain create: keep the text, do not re-ask the model.
+    pr_rechecking: bool = false,
+    known_prs: []const KnownPr = &.{},
 };
 pub fn owns(tag: []const u8) bool {
     return std.mem.startsWith(u8, tag, "git_");
@@ -82,6 +157,9 @@ pub fn receiptFields(tag: []const u8) ?[]const u8 {
     if (eq(tag, "git_commit")) return "review_id message selections push new_branch branch_name";
     if (eq(tag, "git_pull_push")) return "workspace_id root";
     if (eq(tag, "git_config_set")) return "commit_message_provider commit_message_model commit_default_action";
+    if (eq(tag, "git_pr_prepare")) return "workspace_id thread_id root";
+    if (eq(tag, "git_pr_message") or eq(tag, "git_pr_close")) return "";
+    if (eq(tag, "git_pr_create")) return "text draft";
     return null;
 }
 pub fn validate(a: A, tag: []const u8, v: V) E!void {
@@ -98,7 +176,11 @@ pub fn validate(a: A, tag: []const u8, v: V) E!void {
         _ = try h.decode(m.PullPushRequest, a, v);
     } else if (eq(tag, "git_config_set")) {
         _ = try h.decode(m.ConfigCommitSetRequest, a, v);
-    } else if (!eq(tag, "git_retry")) return error.InvalidArgument;
+    } else if (eq(tag, "git_pr_prepare")) {
+        _ = try h.decode(struct { workspace_id: []const u8, thread_id: []const u8, root: ?[]const u8 = null }, a, v);
+    } else if (eq(tag, "git_pr_create")) {
+        _ = try h.decode(struct { text: []const u8, draft: bool = false }, a, v);
+    } else if (!eq(tag, "git_retry") and !eq(tag, "git_pr_message") and !eq(tag, "git_pr_close")) return error.InvalidArgument;
 }
 fn scoped(s: *const h.State, name: []const u8) bool {
     const credential = s.auth.credential orelse return false;
@@ -136,6 +218,11 @@ fn track(tx: *h.Transaction, id: u64, kind: Kind, intent_id: []const u8, ws: []c
     try add(Request, tx.allocator(), &tx.state.git.requests, .{ .id = id, .kind = kind, .intent_id = intent_id, .workspace_id = ws, .epoch = tx.state.git.epoch });
     receipt(tx, intent_id, "pending", null);
 }
+fn trackPr(tx: *h.Transaction, id: u64, kind: Kind, intent_id: []const u8, explicit: bool) E!void {
+    const s = &tx.state.git;
+    try add(Request, tx.allocator(), &s.requests, .{ .id = id, .kind = kind, .intent_id = intent_id, .workspace_id = s.pr.workspace_id, .epoch = s.pr_epoch, .explicit = explicit });
+    receipt(tx, intent_id, "pending", null);
+}
 fn open(tx: *h.Transaction, intent_id: []const u8) E!void {
     const route = tx.state.git.route orelse return;
     const id = try rpc.request(tx, "git.changes.review", route, .{ .mutation = false, .intent_id = "@git" });
@@ -146,6 +233,7 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, v: V) E!void {
     if (!owns(tag)) return;
     const id = try h.string(v, "intent_id");
     if (eq(tag, "git_config_set")) return reject(tx, id, failure("scope_denied", "Change commit settings on your computer."));
+    if (std.mem.startsWith(u8, tag, "git_pr_")) return prIntent(tx, tag, id, v);
     const mutation = eq(tag, "git_commit") or eq(tag, "git_pull_push") or eq(tag, "git_push") or eq(tag, "git_retry");
     if (!scoped(&tx.state, "repository:read") or (mutation and !scoped(&tx.state, "chat:write"))) return reject(tx, id, failure("scope_denied", "This device can review changes but needs Chat or Full access to commit."));
     if (!online(&tx.state)) return reject(tx, id, failure("offline", "Connect to the host to review or commit changes."));
@@ -214,6 +302,7 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, v: V) E!void {
         const key = try std.fmt.allocPrint(tx.allocator(), "{s}:{s}", .{ tx.state.config.session_nonce, id });
         const r = m.PushRequest{ .workspace_id = ws, .root = root, .request_id = key };
         s.view.pull_push_result = null;
+        s.view.pull_request_root = null;
         s.retained = .{ .push = r, .intent_id = id, .workspace_id = ws, .expires_ms = (tx.state.now_ms orelse 0) + 600_000 };
         s.view.mutation_state = "pending";
         try track(tx, try rpc.request(tx, "git.changes.push", r, .{ .mutation = true, .retry_auth = false, .intent_id = "@git", .timeout_ms = 120_000 }), .push, id, ws);
@@ -231,6 +320,7 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, v: V) E!void {
             rejected = true;
         };
         if (!rejected) return reject(tx, id, failure("invalid_selection", "Pull & push is available after a rejected push."));
+        s.view.pull_request_root = null;
         s.view.mutation_state = "pending";
         try track(tx, try rpc.request(tx, "git.changes.pull_push", r, .{ .mutation = true, .retry_auth = false, .intent_id = "@git", .timeout_ms = 120_000 }), .pull_push, id, r.workspace_id);
         return;
@@ -249,6 +339,7 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, v: V) E!void {
         if (s.retained != null) return reject(tx, id, failure("busy", "Resolve the interrupted operation first."));
         if (std.mem.trim(u8, r.message, " \n\r\t").len == 0 or r.message.len > 65536 or !validSelections(review, r.selections)) return reject(tx, id, failure("invalid_selection", "Choose files and enter a commit message."));
         s.view.result = null;
+        s.view.pull_request_root = null;
         s.retained = .{ .commit = r, .intent_id = id, .workspace_id = review.workspace_id, .expires_ms = s.review_started_ms + 3_600_000 };
         s.view.mutation_state = "pending";
         s.view.@"error" = null;
@@ -356,6 +447,10 @@ pub fn pump(tx: *h.Transaction) E!void {
             }
             continue;
         }
+        if (r.kind == .pr_prepare or r.kind == .pr_message or r.kind == .pr_create) {
+            try prResult(tx, r, result);
+            continue;
+        }
         if (r.epoch != s.epoch) {
             receipt(tx, r.intent_id, "failed", failure("superseded", "A newer review replaced this request."));
             continue;
@@ -423,6 +518,7 @@ pub fn pump(tx: *h.Transaction) E!void {
                     continue;
                 }
                 s.retained = null;
+                s.view.pull_request_root = offerAfterCommit(s, s.view.result.?);
                 s.status_dirty = true;
                 s.view.mutation_state = "succeeded";
                 s.view.state = "stale";
@@ -437,6 +533,7 @@ pub fn pump(tx: *h.Transaction) E!void {
                     try invalidResponse(tx, r);
                     continue;
                 };
+                if (r.kind == .push) s.view.pull_request_root = offerAfterPush(s, r.workspace_id, s.view.pull_push_result.?);
                 s.retained = null;
                 s.status_dirty = true;
                 s.view.mutation_state = "succeeded";
@@ -445,7 +542,7 @@ pub fn pump(tx: *h.Transaction) E!void {
                 markDirty(tx, &s.watches[i]);
                 s.watches[i].eager = true;
             },
-            .summary, .status => unreachable,
+            .summary, .status, .pr_prepare, .pr_message, .pr_create => unreachable,
         }
         receipt(tx, r.intent_id, "succeeded", null);
     }
@@ -491,7 +588,9 @@ pub fn pump(tx: *h.Transaction) E!void {
 /// Refresh signals only; no polling timer. Coalesces changes during in-flight reads.
 pub fn observe(tx: *h.Transaction, event: V) E!void {
     if (tx.state.auth.credential == null) {
-        if (tx.state.git.watches.len > 0 or tx.state.git.route != null or tx.state.git.status_route != null or tx.state.git.retained != null) {
+        if (tx.state.git.watches.len > 0 or tx.state.git.route != null or tx.state.git.status_route != null or tx.state.git.retained != null or
+            tx.state.git.pr_route != null or tx.state.git.known_prs.len > 0 or !eq(tx.state.git.pr.state, "idle"))
+        {
             tx.state.git = .{};
             tx.changed = true;
         }
@@ -541,6 +640,22 @@ pub fn query(a: A, s: *const h.State, selector: []const u8) E!?V {
     if (eq(selector, "git_status")) {
         var view = s.git.status;
         view.can_commit = scoped(s, "repository:read") and scoped(s, "chat:write") and view.supported;
+        if (view.status) |status| if (view.supported and s.git.pr.supported and scoped(s, "repository:read")) {
+            for (status.repos) |repo| if (knownPr(&s.git, status.workspace_id, status.local_thread_id, repo)) |known| {
+                view.pull_request_root = repo.root;
+                view.pull_request_url = known.url;
+                break;
+            };
+            if (view.pull_request_root == null) if (prCandidate(status.repos)) |repo| {
+                view.pull_request_root = repo.root;
+            };
+        };
+        return try h.parse(a, try h.encode(a, view));
+    }
+    if (eq(selector, "git_pull_request")) {
+        var view = s.git.pr;
+        view.can_create = eq(view.state, "ready") and view.pending_draft == null and view.prepared != null and scoped(s, "repository:read") and scoped(s, "chat:write");
+        if (eq(view.message_state, "writing")) view.source_label = "Writing title and description\u{2026}";
         return try h.parse(a, try h.encode(a, view));
     }
     if (eq(selector, "git_review")) {
@@ -564,7 +679,8 @@ fn commitConfig(s: *const h.State) m.ConfigCommitSnapshot {
 }
 pub fn scopes(a: A, before: *const h.State, after: *const h.State) E![]const []const u8 {
     var out: []const []const u8 = &.{};
-    if (!clone.equal(StatusView, before.git.status, after.git.status) or !clone.equal(@TypeOf(before.auth.credential), before.auth.credential, after.auth.credential)) try add([]const u8, a, &out, "git_status");
+    if (!clone.equal(StatusView, before.git.status, after.git.status) or !clone.equal([]const KnownPr, before.git.known_prs, after.git.known_prs) or before.git.pr.supported != after.git.pr.supported or !clone.equal(@TypeOf(before.auth.credential), before.auth.credential, after.auth.credential)) try add([]const u8, a, &out, "git_status");
+    if (!clone.equal(PrView, before.git.pr, after.git.pr) or !clone.equal(@TypeOf(before.auth.credential), before.auth.credential, after.auth.credential)) try add([]const u8, a, &out, "git_pull_request");
     if (!clone.equal(ReviewView, before.git.view, after.git.view) or !clone.equal(m.ConfigCommitSnapshot, commitConfig(before), commitConfig(after)) or !clone.equal(@TypeOf(before.auth.credential), before.auth.credential, after.auth.credential)) try add([]const u8, a, &out, "git_review");
     for (after.git.watches) |w| {
         var changed = true;
@@ -633,4 +749,339 @@ fn retryRetained(tx: *h.Transaction) E!void {
     } else if (r.push) |request| {
         try track(tx, try rpc.request(tx, "git.changes.push", request, .{ .mutation = true, .retry_auth = false, .intent_id = "@git", .timeout_ms = 120_000 }), .push, r.intent_id, r.workspace_id);
     }
+}
+
+// ---- Pull requests (`git.changes.pr_*`) ----------------------------------
+
+/// A pushed GitHub feature branch with commits its default branch lacks:
+/// where "Create pull request" applies. Status facts only; the daemon
+/// re-checks and finds a PR that is already open.
+pub fn prEligible(repo: m.RepoStatus) bool {
+    if (!repo.github or repo.is_default_branch) return false;
+    if (repo.branch == null or repo.upstream == null or repo.ahead > 0) return false;
+    const ahead = repo.ahead_of_default orelse return false;
+    return ahead > 0;
+}
+
+pub fn prCandidate(repos: []const m.RepoStatus) ?m.RepoStatus {
+    for (repos) |repo| if (prEligible(repo)) return repo;
+    return null;
+}
+
+/// After a push landed on `branch`: offer Create PR when the repository is
+/// on GitHub and `branch` is not its default (`branch_created`: a commit
+/// onto a new branch made from the default one). `repo` is the status
+/// cached before the push.
+pub fn prOfferAfterPush(repo: ?m.RepoStatus, branch: ?[]const u8, branch_created: bool) bool {
+    const known = repo orelse return false;
+    if (!known.github) return false;
+    const name = branch orelse return false;
+    if (branch_created) return true;
+    const default = known.default_branch orelse return !known.is_default_branch;
+    return !eq(name, default);
+}
+
+pub const PrText = struct { title: []const u8, body: []const u8 };
+
+/// The field holds one text like a commit message: the first line is the
+/// title, the rest (after blank lines) the body.
+pub fn splitPrText(text: []const u8) PrText {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    const end = std.mem.indexOfScalar(u8, trimmed, '\n') orelse trimmed.len;
+    return .{
+        .title = std.mem.trim(u8, trimmed[0..end], " \t\r"),
+        .body = std.mem.trim(u8, trimmed[end..], " \t\r\n"),
+    };
+}
+
+/// Title, blank line, body (or just the title).
+pub fn joinPrText(a: A, title: []const u8, body: []const u8) E![]const u8 {
+    const clean_title = std.mem.trim(u8, title, " \t\r\n");
+    const clean_body = std.mem.trim(u8, body, " \t\r\n");
+    if (clean_body.len == 0) return a.dupe(u8, clean_title);
+    return std.fmt.allocPrint(a, "{s}\n\n{s}", .{ clean_title, clean_body });
+}
+
+/// Headline of the flow's result (desktop dialog and toast wording).
+pub fn prOutcomeTitle(a: A, pr: m.PullRequest, existing: bool) E![]const u8 {
+    if (existing) return std.fmt.allocPrint(a, "Pull request #{d} is already open", .{pr.number});
+    return std.fmt.allocPrint(a, "Opened {s}pull request #{d}", .{ if (pr.draft) "draft " else "", pr.number });
+}
+
+/// The user-facing error: the daemon's one-line message verbatim when it
+/// sent one (`gh_unauthenticated`: "GitHub CLI is not signed in. …").
+pub fn prError(e: h.LocalError, remote_message: ?[]const u8) h.LocalError {
+    const code = e.rpc_code orelse e.code;
+    if (eq(code, "method_not_found")) return failure("unsupported", "Update verde on the computer to open pull requests.");
+    var out = failure(code, if (remote_message) |message| message else if (e.rpc_code != null) "Could not reach GitHub." else "Could not reach the host. Try again when connected.");
+    out.retryable = e.retryable;
+    return out;
+}
+
+fn knownPr(s: *const State, ws: []const u8, thread: []const u8, repo: m.RepoStatus) ?KnownPr {
+    const branch = repo.branch orelse return null;
+    for (s.known_prs) |known| if (eq(known.workspace_id, ws) and eq(known.thread_id, thread) and eq(known.root, repo.root) and eq(known.branch, branch)) return known;
+    return null;
+}
+
+fn rememberPr(tx: *h.Transaction, entry: KnownPr) E!void {
+    const s = &tx.state.git;
+    var next: std.ArrayList(KnownPr) = .empty;
+    for (s.known_prs) |known| {
+        if (eq(known.workspace_id, entry.workspace_id) and eq(known.thread_id, entry.thread_id) and eq(known.root, entry.root) and eq(known.branch, entry.branch)) continue;
+        try next.append(tx.allocator(), known);
+    }
+    if (next.items.len >= MAX_KNOWN_PRS) _ = next.orderedRemove(0);
+    try next.append(tx.allocator(), entry);
+    s.known_prs = next.items;
+}
+
+fn statusRepo(s: *const State, ws: []const u8, thread: []const u8, root: []const u8) ?m.RepoStatus {
+    const status = s.status.status orelse return null;
+    if (!eq(status.workspace_id, ws) or !eq(status.local_thread_id, thread)) return null;
+    for (status.repos) |repo| if (eq(repo.root, root)) return repo;
+    return null;
+}
+
+/// The root a commit result offers a pull request for (one repository whose
+/// push landed on a GitHub feature branch), from status cached before it.
+fn offerAfterCommit(s: *const State, result: m.CommitResult) ?[]const u8 {
+    if (result.repos.len != 1) return null;
+    const repo = result.repos[0];
+    if (!eq(repo.push, "pushed")) return null;
+    return if (prOfferAfterPush(statusRepo(s, result.workspace_id, result.local_thread_id, repo.root), repo.branch, repo.branch_created)) repo.root else null;
+}
+
+fn offerAfterPush(s: *const State, ws: []const u8, result: m.PullPushResult) ?[]const u8 {
+    if (!eq(result.push, "pushed")) return null;
+    const route = s.status_route orelse return null;
+    const cached = statusRepo(s, ws, route.local_thread_id, result.root);
+    const branch: ?[]const u8 = if (cached) |repo| repo.branch else null;
+    return if (prOfferAfterPush(cached, branch, false)) result.root else null;
+}
+
+fn prReject(tx: *h.Transaction, id: []const u8, e: h.LocalError) void {
+    const s = &tx.state.git;
+    if (eq(s.pr.state, "idle")) s.pr.state = "failed";
+    s.pr.@"error" = e;
+    receipt(tx, id, "failed", e);
+}
+
+fn prIntent(tx: *h.Transaction, tag: []const u8, id: []const u8, v: V) E!void {
+    const s = &tx.state.git;
+    if (eq(tag, "git_pr_close")) {
+        if (eq(s.pr.state, "creating")) return prReject(tx, id, failure("busy", "Wait for the pull request to be created."));
+        const supported = s.pr.supported;
+        s.pr = .{ .supported = supported };
+        s.pr_epoch += 1;
+        s.pr_route = null;
+        s.pr_pending_intent = null;
+        s.pr_rechecking = false;
+        receipt(tx, id, "succeeded", null);
+        return;
+    }
+    const create = eq(tag, "git_pr_create");
+    if (!scoped(&tx.state, "repository:read") or (create and !scoped(&tx.state, "chat:write"))) return prReject(tx, id, failure("scope_denied", "This device can review changes but needs Chat or Full access to open pull requests."));
+    if (!online(&tx.state)) return prReject(tx, id, failure("offline", "Connect to the host to open a pull request."));
+    if (eq(s.pr.state, "creating")) return prReject(tx, id, failure("busy", "Wait for the pull request to be created."));
+    if (eq(tag, "git_pr_prepare")) {
+        const ws = try h.string(v, "workspace_id");
+        const thread = try h.string(v, "thread_id");
+        const supported = s.pr.supported;
+        s.pr_epoch += 1;
+        s.pr = .{ .state = "preparing", .supported = supported, .workspace_id = ws, .thread_id = thread };
+        s.pr_pending_intent = null;
+        s.pr_rechecking = false;
+        const route = routeFor(tx, ws, thread) orelse {
+            s.pr_route = null;
+            s.pr.state = "failed";
+            return prReject(tx, id, failure("unsupported", "Pull requests are not available for remote-runtime chats on this phone yet."));
+        };
+        s.pr_route = .{ .workspace_id = ws, .local_thread_id = thread, .root = optional(v, "root"), .repository_id = route.repository_id, .relative_cwd = route.relative_cwd, .cwd = route.cwd };
+        return startPrepare(tx, id);
+    }
+    if (s.pr.prepared == null or !eq(s.pr.state, "ready")) return prReject(tx, id, failure("invalid_state", "Prepare the pull request first."));
+    if (s.pr.pending_draft != null) return prReject(tx, id, failure("busy", "The pull request is waiting for its description."));
+    if (eq(tag, "git_pr_message")) {
+        if (eq(s.pr.message_state, "writing")) return prReject(tx, id, failure("busy", "The title and description are still being written."));
+        s.pr.@"error" = null;
+        return requestPrMessage(tx, id, true);
+    }
+    const text = try h.string(v, "text");
+    const draft = p.yes(p.get(v, "draft"));
+    s.pr.@"error" = null;
+    if (std.mem.trim(u8, text, " \t\r\n").len > 0) return startCreate(tx, id, text, draft);
+    // A blank field uses the suggestion, waiting for it while it is written.
+    if (eq(s.pr.message_state, "writing")) {
+        s.pr.pending_draft = draft;
+        s.pr_pending_intent = id;
+        receipt(tx, id, "pending", null);
+        return;
+    }
+    return startCreate(tx, id, s.pr.suggestion, draft);
+}
+
+fn startPrepare(tx: *h.Transaction, id: []const u8) E!void {
+    const s = &tx.state.git;
+    const route = s.pr_route orelse return;
+    const rpc_id = try rpc.request(tx, "git.changes.pr_prepare", route, .{ .mutation = false, .intent_id = "@git", .timeout_ms = 60_000 });
+    s.pr.state = "preparing";
+    try trackPr(tx, rpc_id, .pr_prepare, id, false);
+}
+
+fn requestPrMessage(tx: *h.Transaction, id: []const u8, explicit: bool) E!void {
+    const s = &tx.state.git;
+    const prepared = s.pr.prepared orelse return;
+    const rpc_id = try rpc.request(tx, "git.changes.pr_message", m.PrMessageRequest{ .workspace_id = s.pr.workspace_id, .root = prepared.root, .local_thread_id = s.pr.thread_id }, .{ .mutation = false, .intent_id = "@git", .timeout_ms = 150_000 });
+    s.pr.message_state = "writing";
+    try trackPr(tx, rpc_id, .pr_message, id, explicit);
+}
+
+fn startCreate(tx: *h.Transaction, id: []const u8, text: []const u8, draft: bool) E!void {
+    const s = &tx.state.git;
+    s.pr.pending_draft = null;
+    s.pr_pending_intent = null;
+    const prepared = s.pr.prepared orelse return prReject(tx, id, failure("invalid_state", "Prepare the pull request first."));
+    const parts = splitPrText(text);
+    if (parts.title.len == 0) return prReject(tx, id, failure("invalid_title", "Write a title on the first line."));
+    if (parts.title.len > MAX_PR_TITLE_BYTES) return prReject(tx, id, failure("invalid_title", "The title is too long (256 bytes at most)."));
+    if (parts.body.len > MAX_PR_BODY_BYTES) return prReject(tx, id, failure("invalid_body", "The description is too long (60 KiB at most)."));
+    // Creating is not idempotent on the wire: never replay it after a 401 or
+    // an uncertain delivery (an uncertain one re-checks with `pr_prepare`).
+    const rpc_id = try rpc.request(tx, "git.changes.pr_create", m.PrCreateRequest{ .workspace_id = s.pr.workspace_id, .root = prepared.root, .local_thread_id = s.pr.thread_id, .title = parts.title, .body = parts.body, .draft = draft }, .{ .mutation = true, .retry_auth = false, .intent_id = "@git", .timeout_ms = 120_000 });
+    s.pr.state = "creating";
+    s.pr.creating_draft = draft;
+    s.pr.@"error" = null;
+    try trackPr(tx, rpc_id, .pr_create, id, false);
+}
+
+fn setSuggestion(tx: *h.Transaction, title: []const u8, body: []const u8, source: []const u8, label: []const u8, explicit: bool) E!void {
+    const s = &tx.state.git;
+    s.pr.suggestion = try joinPrText(tx.allocator(), title, body);
+    s.pr.suggestion_source = source;
+    s.pr.source_label = label;
+    s.pr.suggestion_explicit = explicit;
+    s.pr.suggestion_revision +%= 1;
+}
+
+fn showPrResult(tx: *h.Transaction, pr: m.PullRequest, existing: bool) E!void {
+    const s = &tx.state.git;
+    s.pr.state = "created";
+    s.pr.result = .{ .pull_request = pr, .existing = existing };
+    s.pr.headline = try prOutcomeTitle(tx.allocator(), pr, existing);
+    s.pr.@"error" = null;
+    s.pr.pending_draft = null;
+    s.pr_pending_intent = null;
+    if (s.pr.prepared) |prepared| try rememberPr(tx, .{ .workspace_id = s.pr.workspace_id, .thread_id = s.pr.thread_id, .root = prepared.root, .branch = prepared.branch, .url = pr.url });
+}
+
+fn prResult(tx: *h.Transaction, r: Request, result: rpc.Result) E!void {
+    const s = &tx.state.git;
+    if (r.epoch != s.pr_epoch) {
+        receipt(tx, r.intent_id, "failed", failure("superseded", "A newer pull request replaced this request."));
+        return;
+    }
+    const err: ?h.LocalError = if (result.@"error") |e| prError(e, result.remote_message) else null;
+    if (err) |e| if (eq(e.code, "unsupported")) {
+        s.pr.supported = false;
+    };
+    const value = result.value orelse .null;
+    switch (r.kind) {
+        .pr_prepare => {
+            const rechecking = s.pr_rechecking;
+            s.pr_rechecking = false;
+            if (err) |e| {
+                s.pr.state = "failed";
+                s.pr.@"error" = e;
+                receipt(tx, r.intent_id, "failed", e);
+                return;
+            }
+            const prepared = h.decode(m.PrPrepareResult, tx.allocator(), value) catch |de| {
+                if (de == error.OutOfMemory) return de;
+                return prInvalid(tx, r, "failed");
+            };
+            s.pr.prepared = prepared;
+            s.pr.@"error" = null;
+            if (s.pr_route) |*route| route.root = prepared.root;
+            if (prepared.existing) |pr| {
+                try showPrResult(tx, pr, true);
+            } else if (rechecking) {
+                // The uncertain create did not open one: keep the user's text.
+                s.pr.state = "ready";
+                s.pr.@"error" = failure("not_created", "The pull request was not opened. Try again.");
+            } else {
+                s.pr.state = "ready";
+                try setSuggestion(tx, prepared.title, prepared.body, "commits", "From commits", false);
+                try requestPrMessage(tx, "", false);
+            }
+            receipt(tx, r.intent_id, "succeeded", null);
+        },
+        .pr_message => {
+            if (err) |e| {
+                s.pr.message_state = "failed";
+                // The text from the commits stays; say why it was not replaced.
+                s.pr.source_label = "From commits \u{00B7} couldn't write one";
+                if (r.explicit) s.pr.@"error" = e;
+                receipt(tx, r.intent_id, "failed", e);
+            } else {
+                const message = h.decode(m.PrMessageResult, tx.allocator(), value) catch |de| {
+                    if (de == error.OutOfMemory) return de;
+                    s.pr.message_state = "failed";
+                    s.pr.source_label = "From commits \u{00B7} couldn't write one";
+                    receipt(tx, r.intent_id, "failed", failure("invalid_response", "Could not read the host response."));
+                    return finishPending(tx);
+                };
+                const label = if (message.model.len > 0) try std.fmt.allocPrint(tx.allocator(), "{s} \u{00B7} {s}", .{ message.provider, message.model }) else message.provider;
+                try setSuggestion(tx, message.title, message.body, "model", label, r.explicit);
+                s.pr.message_state = "ready";
+                receipt(tx, r.intent_id, "succeeded", null);
+            }
+            try finishPending(tx);
+        },
+        .pr_create => {
+            s.pr.creating_draft = null;
+            if (err) |e| {
+                if (eq((result.@"error" orelse e).delivery orelse "", "uncertain")) {
+                    // It may have been opened: ask the daemon, which returns an open PR.
+                    const checking = failure("uncertain", "The pull request may have been opened. Checking\u{2026}");
+                    s.pr.@"error" = checking;
+                    s.pr_rechecking = true;
+                    receipt(tx, r.intent_id, "uncertain", checking);
+                    try startPrepare(tx, "");
+                    return;
+                }
+                s.pr.state = "ready";
+                s.pr.@"error" = e;
+                receipt(tx, r.intent_id, "failed", e);
+                return;
+            }
+            const created = h.decode(m.PrCreateResult, tx.allocator(), value) catch |de| {
+                if (de == error.OutOfMemory) return de;
+                s.pr_rechecking = true;
+                s.pr.@"error" = failure("uncertain", "The pull request may have been opened. Checking\u{2026}");
+                receipt(tx, r.intent_id, "uncertain", s.pr.@"error");
+                return startPrepare(tx, "");
+            };
+            try showPrResult(tx, created.pull_request, created.existing);
+            receipt(tx, r.intent_id, "succeeded", null);
+        },
+        else => unreachable,
+    }
+}
+
+/// A create sent while the text was being written goes out now with the
+/// suggestion (the model's, or the commits' when it failed).
+fn finishPending(tx: *h.Transaction) E!void {
+    const s = &tx.state.git;
+    const draft = s.pr.pending_draft orelse return;
+    const id = s.pr_pending_intent orelse "";
+    try startCreate(tx, id, s.pr.suggestion, draft);
+}
+
+fn prInvalid(tx: *h.Transaction, r: Request, state: []const u8) void {
+    const s = &tx.state.git;
+    const e = failure("invalid_response", "Could not read the host response.");
+    s.pr.state = state;
+    s.pr.@"error" = e;
+    receipt(tx, r.intent_id, "failed", e);
 }

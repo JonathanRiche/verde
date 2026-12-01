@@ -26,11 +26,15 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.verdeai.core.ExplorerRoot
+import dev.verdeai.core.GitWorkspaceOwner
 import dev.verdeai.core.ThreadSummary
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -71,9 +75,69 @@ internal class LineSelection {
     }
     fun clear() { anchor = null; focus = null }
     fun picked(): PickedLines? = range?.let { source?.invoke(it) }
+    /** Bound by a diff viewer that supports Comment: turns positions into quoted diff lines. */
+    var commentSource: ((IntRange) -> DiffPick?)? = null
 }
 
 internal val LocalLineSelection = staticCompositionLocalOf<LineSelection?> { null }
+
+/** Comment on diff positions (1-based rows, headers excluded); null where commenting is unavailable. */
+internal val LocalDiffComment = staticCompositionLocalOf<((IntRange) -> Unit)?> { null }
+
+/**
+ * Picked diff rows for a comment: each side's line range and the rows as unified-diff lines
+ * (`-`/`+`/` ` prefixed), like the desktop Changes selection. The core picks the cited side.
+ */
+internal data class DiffPick(val oldFirst: Long?, val oldLast: Long?, val newFirst: Long?, val newLast: Long?, val snippet: String)
+
+/** What the `diff_comment` utility needs besides the pick. */
+internal data class DiffCommentRequest(
+    val path: String,
+    val projectPath: String,
+    val pick: DiffPick,
+    val filterThreadId: String? = null,
+    val owners: List<GitWorkspaceOwner> = emptyList(),
+)
+
+internal data class DiffCommentDraft(val text: String, val targetThreadId: String?)
+
+/** Where a Changes-view comment goes: the filtered chat and the file's claimants. */
+internal data class DiffCommentContext(val projectPath: String, val filterThreadId: String?, val owners: List<GitWorkspaceOwner>)
+
+internal fun diffPick(rows: List<DiffRow>, range: IntRange): DiffPick? {
+    if (rows.isEmpty()) return null
+    val picked = rows.subList((range.first - 1).coerceIn(0, rows.size), range.last.coerceIn(0, rows.size)).filter { it.kind != "meta" }
+    if (picked.isEmpty()) return null
+    val old = picked.mapNotNull { it.oldLine?.toLong() }
+    val new = picked.mapNotNull { it.newLine?.toLong() }
+    val snippet = picked.joinToString("\n") { (when (it.kind) { "add" -> "+"; "delete" -> "-"; else -> " " }) + it.raw }
+    return DiffPick(old.minOrNull(), old.maxOrNull(), new.minOrNull(), new.maxOrNull(), snippet)
+}
+
+/**
+ * Positions (1-based, across hunks) a hunk's Comment quotes: its changed rows with up to three
+ * context rows around them (the whole hunk of an ordinary patch; just the edits of a full-file
+ * one). Null for a hunk without changes.
+ */
+internal fun hunkCommentRange(model: DiffFileModel, hunk: Int): IntRange? {
+    val rows = model.hunks.getOrNull(hunk)?.rows ?: return null
+    val changed = rows.indices.filter { rows[it].kind == "add" || rows[it].kind == "delete" }
+    if (changed.isEmpty()) return null
+    val start = model.hunks.take(hunk).sumOf { it.rows.size }
+    val first = (changed.first() - HUNK_CONTEXT).coerceAtLeast(0)
+    val last = (changed.last() + HUNK_CONTEXT).coerceAtMost(rows.size - 1)
+    return (start + first + 1)..(start + last + 1)
+}
+
+private const val HUNK_CONTEXT = 3
+
+/**
+ * The chat a comment lands in: [target] (the core's pick) when it is one of the workspace's
+ * chats, else the chat Ask agent would offer first (open, most recent): the phone's stand-in for
+ * desktop's focused chat. Null when the workspace has no chat.
+ */
+internal fun commentChat(target: String?, threads: List<ThreadSummary>): String? =
+    target?.takeIf { id -> threads.any { it.thread_id == id && !it.archived } } ?: askTargets(threads).firstOrNull()?.thread_id
 
 internal val SelectedLineColor = Color(0x3350C878)
 
@@ -171,7 +235,7 @@ internal fun Modifier.lineGestures(
 
 /** The bar shown while lines are selected. */
 @Composable
-internal fun SelectionBar(picked: PickedLines?, onAsk: () -> Unit, onClear: () -> Unit, modifier: Modifier = Modifier) {
+internal fun SelectionBar(picked: PickedLines?, onAsk: () -> Unit, onClear: () -> Unit, modifier: Modifier = Modifier, onComment: (() -> Unit)? = null) {
     @Suppress("DEPRECATION") val clipboard = LocalClipboardManager.current
     Surface(modifier.fillMaxWidth().testTag(SELECTION_BAR_TAG), color = VerdeColors.PanelAlt, tonalElevation = 3.dp) {
         Row(Modifier.navigationBarsPadding().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -179,6 +243,9 @@ internal fun SelectionBar(picked: PickedLines?, onAsk: () -> Unit, onClear: () -
             Text(picked?.let(::linesLabel) ?: "Nothing to ask about", Modifier.weight(1f),
                 style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
             TextButton(onClick = { picked?.let { clipboard.setText(AnnotatedString(it.text)) } }, enabled = picked != null) { Text("Copy") }
+            // Drafts in the owning chat's composer; sends nothing (desktop's Comment chip).
+            onComment?.let { OutlinedButton(onClick = it, enabled = picked != null, contentPadding = PaddingValues(horizontal = 12.dp),
+                modifier = Modifier.padding(end = 6.dp).testTag(SELECTION_COMMENT_TAG)) { Text("Comment") } }
             Button(onClick = onAsk, enabled = picked != null, modifier = Modifier.testTag(SELECTION_ASK_TAG)) { Text("Ask agent") }
         }
     }
@@ -255,10 +322,26 @@ internal object PromptHandoff {
 }
 
 /**
+ * Diff comments waiting for their chat screen to open: appended to the composer draft, never
+ * sent. In memory only; several comments for one chat before it opens are kept in order.
+ */
+internal object CommentHandoff {
+    private val pending = mutableMapOf<String, String>()
+    private fun key(host: String?, workspace: String, thread: String) = "${host.orEmpty()}\u0000$workspace\u0000$thread"
+    @Synchronized fun put(host: String?, workspace: String, thread: String, text: String) {
+        val k = key(host, workspace, thread)
+        pending[k] = pending[k]?.let { appendDraftText(it, text) } ?: text
+    }
+    @Synchronized fun take(host: String?, workspace: String, thread: String): String? = pending.remove(key(host, workspace, thread))
+    @Synchronized fun clear() = pending.clear()
+}
+
+/**
  * Wraps a viewer with line selection: provides [LocalLineSelection], shows the selection bar and
  * the ask sheet, and hands the formatted message to the chosen chat's screen. [path] is the
  * absolute path the selection belongs to (null disables asking). [roots] name the message's path
- * (default: the workspace folders; diffs pass their repository).
+ * (default: the workspace folders; diffs pass their repository). [comment] enables Comment (the
+ * Changes diff only): the shared `diff_comment` draft goes to the owning chat's composer.
  */
 @Composable
 internal fun SelectionScope(
@@ -268,6 +351,7 @@ internal fun SelectionScope(
     workspace: dev.verdeai.core.Workspace?,
     onOpenThread: (workspace: String, thread: String) -> Unit,
     roots: List<ExplorerRoot>? = null,
+    comment: DiffCommentContext? = null,
     content: @Composable () -> Unit,
 ) {
     val selection = remember(path) { LineSelection() }
@@ -276,14 +360,50 @@ internal fun SelectionScope(
     var asking by remember { mutableStateOf<PickedLines?>(null) }
     var sending by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var commenting by remember { mutableStateOf(false) }
+    var commentError by remember { mutableStateOf<String?>(null) }
+    val currentComment by rememberUpdatedState(comment)
+    val currentWorkspace by rememberUpdatedState(workspace)
+    val commenter: ((IntRange) -> Unit)? = if (comment == null || path == null) null else { range ->
+        val pick = selection.commentSource?.invoke(range)
+        if (!commenting && pick != null) {
+            commenting = true
+            commentError = null
+            scope.launch {
+                val context = currentComment
+                val draft = context?.let { explorer.comment(DiffCommentRequest(path, it.projectPath, pick, it.filterThreadId, it.owners)) }
+                val thread = commentChat(draft?.targetThreadId, currentWorkspace?.threads.orEmpty())
+                commenting = false
+                when {
+                    draft == null -> commentError = "Couldn't prepare the comment. Try fewer lines."
+                    thread == null -> commentError = "Open a chat in this workspace to comment on changes."
+                    else -> {
+                        CommentHandoff.put(hostId, explorer.workspaceId, thread, draft.text)
+                        selection.clear()
+                        onOpenThread(explorer.workspaceId, thread)
+                    }
+                }
+            }
+        }
+    }
     // Roots name non-home folders in the message; load them once if nothing cached them yet.
     LaunchedEffect(explorer) { if (roots == null && explorer.state.value.files?.loaded != true) explorer.loadRoots() }
-    CompositionLocalProvider(LocalLineSelection provides if (path == null) null else selection) {
+    CompositionLocalProvider(LocalLineSelection provides if (path == null) null else selection, LocalDiffComment provides commenter) {
         Box(Modifier.fillMaxSize()) {
             Column(Modifier.fillMaxSize()) {
                 Box(Modifier.weight(1f)) { content() }
+                commentError?.let { text ->
+                    Surface(Modifier.fillMaxWidth(), color = VerdeColors.PanelAlt) {
+                        Row(Modifier.padding(horizontal = 12.dp, vertical = 4.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Text(text, Modifier.weight(1f), color = VerdeColors.Warning, style = MaterialTheme.typography.bodySmall)
+                            IconButton(onClick = { commentError = null }, modifier = Modifier.named("Dismiss")) { Icon(Icons.Filled.Close, contentDescription = null) }
+                        }
+                    }
+                }
                 if (path != null && selection.range != null) {
-                    SelectionBar(selection.picked(), onAsk = { error = null; asking = selection.picked() }, onClear = selection::clear)
+                    SelectionBar(selection.picked(), onAsk = { error = null; asking = selection.picked() }, onClear = selection::clear,
+                        onComment = commenter?.let { c -> { if (!commenting) selection.range?.let(c) } })
                 }
             }
         }
@@ -311,6 +431,7 @@ internal fun SelectionScope(
 
 internal const val SELECTION_BAR_TAG = "selection-bar"
 internal const val SELECTION_ASK_TAG = "selection-ask"
+internal const val SELECTION_COMMENT_TAG = "selection-comment"
 internal const val ASK_SHEET_TAG = "ask-sheet"
 internal const val ASK_INSTRUCTION_TAG = "ask-instruction"
 internal const val ASK_SEND_TAG = "ask-send"
