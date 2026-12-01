@@ -1391,6 +1391,19 @@ const PosixPtyBackend = if (builtin.os.tag == .windows) struct {} else struct {
         return true;
     }
 
+    /// End the session the way a closing terminal does. Interactive shells
+    /// ignore SIGTERM but honour SIGHUP; SIGTERM still reaches programs that
+    /// only handle it, and the trailing SIGCONT wakes stopped jobs so they
+    /// can act on the pending signals.
+    fn hangup(self: *Self) bool {
+        if (!self.running) return false;
+        var signaled = self.signalTermination(std.c.SIG.HUP);
+        if (self.signalTermination(std.c.SIG.TERM)) signaled = true;
+        _ = self.signalTermination(std.c.SIG.CONT);
+        _ = self.captureExitStatus();
+        return signaled;
+    }
+
     fn signalTermination(self: *Self, signal: std.c.SIG) bool {
         const foreground_process_group: ?std.posix.pid_t = if (self.foregroundProcessGroup()) |pgrp| @intCast(pgrp) else null;
         var signaled = signalDescendantProcessGroups(
@@ -1486,6 +1499,18 @@ const PosixPtyBackend = if (builtin.os.tag == .windows) struct {} else struct {
 
 const PtyBackend = if (builtin.os.tag == .windows) windows_conpty.Backend else PosixPtyBackend;
 
+/// `hangup` is terminal-close semantics for interactive sessions; `terminate`
+/// is the SIGTERM-only graceful stop used for managed processes.
+const TerminationMode = enum { hangup, terminate };
+/// How long `session.kill` waits (without lockDaemon) for HUP/TERM to end
+/// the session before it escalates to SIGKILL.
+const SESSION_KILL_GRACE_MS: i64 = 500;
+/// How long `session.kill` waits to observe the exit after SIGKILL.
+const SESSION_KILL_CONFIRM_MS: i64 = 500;
+/// Drain-tick SIGKILL backstop for every requested termination, matching the
+/// managed-process stop grace.
+const SESSION_TERMINATION_BACKSTOP_MS: i64 = 2000;
+
 const PtySession = struct {
     const AttachClient = struct {
         attach_id: []u8,
@@ -1523,6 +1548,12 @@ const PtySession = struct {
     registry_finished: bool = false,
     /// The exit was journaled once, so polling does not re-publish it every tick.
     exit_published: bool = false,
+    /// Cancellation reason (a static string) recorded when a requested
+    /// termination is observed as an exit; null for natural exits.
+    termination_reason: ?[]const u8 = null,
+    /// SIGKILL backstop for a requested termination: the drain tick escalates
+    /// once this passes, so a child that ignores HUP/TERM cannot outlive it.
+    force_kill_at_ms: ?i64 = null,
     /// Optional registered daemon client that owns this session for retention
     /// and client-scoped stop. The desktop omits this field.
     owner_client_id: ?[]u8 = null,
@@ -1678,6 +1709,43 @@ const PtySession = struct {
         if (!self.backend.forceTerminate()) return false;
         _ = self.captureExitStatus();
         return true;
+    }
+
+    /// Terminal-close semantics (SIGHUP + SIGTERM + SIGCONT) on POSIX; the
+    /// Windows backend's terminate already ends the whole ConPTY job.
+    fn hangup(self: *PtySession) bool {
+        if (comptime builtin.os.tag == .windows) return self.terminate();
+        if (!self.backend.hangup()) return false;
+        _ = self.captureExitStatus();
+        return true;
+    }
+
+    /// Signal the session to end and arm the SIGKILL backstop enforced by
+    /// `enforceTerminationDeadline`. `reason` must be a static string.
+    fn requestTermination(self: *PtySession, mode: TerminationMode, reason: ?[]const u8, now_ms: i64) bool {
+        if (self.termination_reason == null) self.termination_reason = reason;
+        const signaled = switch (mode) {
+            .hangup => self.hangup(),
+            .terminate => self.terminate(),
+        };
+        if (signaled and self.running and self.force_kill_at_ms == null) {
+            self.force_kill_at_ms = now_ms + SESSION_TERMINATION_BACKSTOP_MS;
+        }
+        return signaled;
+    }
+
+    /// Escalate a requested termination to SIGKILL once its grace expires.
+    /// Caller holds lockDaemon; never waits.
+    fn enforceTerminationDeadline(self: *PtySession, now_ms: i64) void {
+        const deadline = self.force_kill_at_ms orelse return;
+        if (!self.running) {
+            self.force_kill_at_ms = null;
+            return;
+        }
+        if (now_ms < deadline) return;
+        self.force_kill_at_ms = null;
+        log.warn("session ignored termination; forcing id_len={d} pid={d}", .{ self.session_id.len, self.child_pid });
+        _ = self.forceTerminate();
     }
 
     fn foregroundProcessGroup(self: *const PtySession) ?usize {
@@ -2720,6 +2788,7 @@ pub const Daemon = struct {
         const now = nowMs();
         for (self.sessions.items) |session| {
             session.poll(self.allocator) catch {};
+            session.enforceTerminationDeadline(now);
             if (!session.running) {
                 if (!session.exit_published) {
                     session.exit_published = true;
@@ -2728,7 +2797,7 @@ pub const Daemon = struct {
                 if (isManagedSessionId(session.session_id))
                     self.noteManagedSessionExit(session, now)
                 else
-                    self.noteSessionExitInRegistry(session, null, now);
+                    self.noteSessionExitInRegistry(session, session.termination_reason, now);
             }
             session.cleanupStaleAttaches(self.allocator, now);
         }
@@ -2878,7 +2947,9 @@ pub const Daemon = struct {
                 index += 1;
                 continue;
             }
-            _ = session.terminate();
+            // While a backstop is armed it escalates to SIGKILL; do not re-send
+            // HUP/TERM every tick to a child that ignores them.
+            if (session.running and session.force_kill_at_ms == null) _ = session.requestTermination(.hangup, "orphaned", now_ms);
             self.noteSessionExitInRegistry(session, "orphaned", now_ms);
             if (!session.running) {
                 self.removeAt(index);
@@ -3155,6 +3226,7 @@ pub const Daemon = struct {
             !std.mem.startsWith(u8, method, "schedule.") and
             !std.mem.eql(u8, method, "chat.attachment.read") and
             !std.mem.startsWith(u8, method, "voice.") and
+            !std.mem.eql(u8, method, "session.kill") and
             !std.mem.eql(u8, method, "chat.turn.start") and
             !std.mem.eql(u8, method, "chat.turn.steer") and
             !std.mem.eql(u8, method, "chat.followup") and
@@ -7017,7 +7089,7 @@ pub const Daemon = struct {
         _ = self.registry.releaseLeasesForClient(self.allocator, request.client_id, now_ms);
         for (self.sessions.items) |session| {
             if (session.owner_client_id == null or !std.mem.eql(u8, session.owner_client_id.?, request.client_id)) continue;
-            _ = session.terminate();
+            _ = session.requestTermination(.hangup, "daemon.stop", now_ms);
             self.noteSessionExitInRegistry(session, "daemon.stop", now_ms);
         }
         if (request.force) self.stopAllManagedProcessesInline(now_ms);
@@ -7058,7 +7130,9 @@ pub const Daemon = struct {
                     .stopped, .crashed, .restarting => continue,
                 }
                 if (process.session_id) |session_id| {
-                    if (self.find(session_id)) |session| _ = session.terminate();
+                    // The session id is detached below, so stopManagedSessionUnlocked
+                    // cannot escalate; the drain-tick backstop does instead.
+                    if (self.find(session_id)) |session| _ = session.requestTermination(.terminate, null, now_ms);
                 }
                 process.transition(.stop, now_ms) catch continue;
                 if (process.session_id) |session_id| self.allocator.free(session_id);
@@ -7402,17 +7476,52 @@ pub const Daemon = struct {
         });
     }
 
+    /// Hang up the session, wait briefly without lockDaemon, then SIGKILL
+    /// whatever ignored HUP/TERM (an idle interactive shell ignores TERM).
+    /// Bounded by SESSION_KILL_GRACE_MS + SESSION_KILL_CONFIRM_MS; `exited`
+    /// reports whether the process is actually gone. Runs unlocked: it owns
+    /// its short lockDaemon windows and re-finds the session in each.
     fn killResponse(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+        lockDaemon(self);
+        const draining = !self.accepting_mutations;
+        self.mutex.unlock();
+        if (draining) return try errorResponseAlloc(self.allocator, id_value, "invalid_state", "daemon is preparing shutdown and is not accepting mutations");
         if (params != .object) return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "params must be an object");
         const wanted_id = jsonString(params.object.get("id") orelse .null) orelse
             return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "missing id");
-        for (self.sessions.items) |session| {
-            if (!std.mem.eql(u8, session.session_id, wanted_id)) continue;
-            const signaled = session.terminate();
-            self.noteSessionExitInRegistry(session, "session.kill", nowMs());
-            return try okValueResponse(self.allocator, id_value, .{ .accepted = true, .signaled = signaled });
+
+        lockDaemon(self);
+        const hung_up: ?bool = if (self.find(wanted_id)) |session|
+            session.requestTermination(.hangup, "session.kill", nowMs())
+        else
+            null;
+        self.mutex.unlock();
+        const signaled = hung_up orelse return try errorResponseAlloc(self.allocator, id_value, "not_found", wanted_id);
+
+        var forced = false;
+        var exited = self.waitForManagedSessionStopped(wanted_id, SESSION_KILL_GRACE_MS);
+        if (!exited) {
+            lockDaemon(self);
+            if (self.find(wanted_id)) |session| {
+                session.force_kill_at_ms = null;
+                forced = session.forceTerminate();
+            }
+            self.mutex.unlock();
+            if (forced) log.warn("session.kill escalated to SIGKILL id_len={d}", .{wanted_id.len});
+            exited = self.waitForManagedSessionStopped(wanted_id, SESSION_KILL_CONFIRM_MS);
         }
-        return try errorResponseAlloc(self.allocator, id_value, "not_found", wanted_id);
+
+        lockDaemon(self);
+        if (self.find(wanted_id)) |session| {
+            if (!session.running) self.noteSessionExitInRegistry(session, "session.kill", nowMs());
+        }
+        self.mutex.unlock();
+        return try okValueResponse(self.allocator, id_value, .{
+            .accepted = true,
+            .signaled = signaled or forced,
+            .forced = forced,
+            .exited = exited,
+        });
     }
 
     fn cleanupResponse(self: *Daemon, id_value: std.json.Value) ![]u8 {
@@ -7680,7 +7789,7 @@ pub const Daemon = struct {
         lockDaemon(self);
         for (self.sessions.items) |session| {
             if (!std.mem.eql(u8, session.registry_workspace_id orelse session.project_id, workspace_id)) continue;
-            if (session.running and session.terminate()) self.noteSessionExitInRegistry(session, "workspace closed", nowMs());
+            if (session.running and session.requestTermination(.hangup, "workspace closed", nowMs())) self.noteSessionExitInRegistry(session, "workspace closed", nowMs());
         }
         if (self.registry.workspace(workspace_id)) |workspace| {
             for (workspace.managed_processes.items) |*process| {
@@ -14057,6 +14166,9 @@ fn methodRunsUnlocked(method: []const u8) bool {
         std.mem.eql(u8, method, "chat.attachment.read") or
         // Voice session minting waits on a provider HTTPS call with no lock held.
         std.mem.startsWith(u8, method, "voice.") or
+        // session.kill waits for the child to exit (bounded HUP/TERM grace,
+        // then SIGKILL) and must not hold lockDaemon across that wait.
+        std.mem.eql(u8, method, "session.kill") or
         std.mem.eql(u8, method, "chat.turn.start") or
         std.mem.eql(u8, method, "chat.turn.cancel") or
         std.mem.eql(u8, method, "chat.turn.tail") or
@@ -22775,6 +22887,90 @@ test "session exit records exactly one outcome" {
     try std.testing.expectEqual(@as(usize, 1), completed_count);
     try std.testing.expectEqual(@as(usize, 1), failed_count);
     try std.testing.expectEqual(@as(usize, 1), cancelled_count);
+}
+
+fn testSessionRpc(daemon: *Daemon, request: []const u8) ![]u8 {
+    const owned = try daemon.allocator.dupe(u8, request);
+    defer daemon.allocator.free(owned);
+    return handleSessionizerRequestBytes(daemon, owned);
+}
+
+test "session.kill ends PTY children that ignore SIGTERM" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
+
+    var daemon = Daemon.init(allocator);
+    defer daemon.deinit();
+    // Never leak a signal-ignoring child, even when an assertion fails.
+    defer for (daemon.sessions.items) |session| {
+        _ = session.forceTerminate();
+        _ = daemon.waitForManagedSessionStopped(session.session_id, 2000);
+    };
+
+    const Case = struct { id: []const u8, script: []const u8, forced: bool };
+    const cases = [_]Case{
+        // Idle interactive shell shape: TERM ignored, HUP honoured.
+        .{ .id = "kill-ignores-term", .script = "trap '' TERM; echo kill-ready; exec sleep 60", .forced = false },
+        // Ignores HUP too (inherited across exec): only the SIGKILL escalation ends it.
+        .{ .id = "kill-ignores-hup", .script = "trap '' TERM HUP; echo kill-ready; exec sleep 60", .forced = true },
+    };
+    for (cases, 0..) |case, index| {
+        const create_request = try std.json.Stringify.valueAlloc(allocator, .{
+            .jsonrpc = "2.0",
+            .id = index,
+            .method = "session.create",
+            .params = .{
+                .id = case.id,
+                .cwd = tmp_path,
+                .project_path = tmp_path,
+                .pref_path = tmp_path,
+                .command = &[_][]const u8{ "/bin/sh", "-c", case.script },
+            },
+        }, .{});
+        defer allocator.free(create_request);
+        const create_response = try testSessionRpc(&daemon, create_request);
+        defer allocator.free(create_response);
+        try std.testing.expect(std.mem.indexOf(u8, create_response, "\"error\"") == null);
+
+        // The trap must be installed before the kill, or the test proves nothing.
+        const session = daemon.find(case.id).?;
+        const pid: std.posix.pid_t = @intCast(session.child_pid);
+        var ready = false;
+        var waited_ms: i64 = 0;
+        while (!ready and waited_ms < 5000) : (waited_ms += 10) {
+            try session.poll(allocator);
+            ready = std.mem.indexOf(u8, session.output_ring.items, "kill-ready") != null;
+            if (!ready) sleepMs(10);
+        }
+        try std.testing.expect(ready);
+        try std.testing.expect(session.running);
+
+        const kill_request = try std.json.Stringify.valueAlloc(allocator, .{
+            .jsonrpc = "2.0",
+            .id = index + 100,
+            .method = "session.kill",
+            .params = .{ .id = case.id },
+        }, .{});
+        defer allocator.free(kill_request);
+        try std.testing.expectEqual(ServerRequestClass.unlocked_method, try classifyServerRequest(allocator, kill_request));
+        const kill_response = try testSessionRpc(&daemon, kill_request);
+        defer allocator.free(kill_response);
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, kill_response, .{});
+        defer parsed.deinit();
+        const result = parsed.value.object.get("result").?.object;
+        try std.testing.expect(result.get("accepted").?.bool);
+        try std.testing.expect(result.get("signaled").?.bool);
+        try std.testing.expect(result.get("exited").?.bool);
+        try std.testing.expectEqual(case.forced, result.get("forced").?.bool);
+
+        // Reaped by the kill itself: the pid is gone, not merely signaled.
+        try std.testing.expect(!daemon.find(case.id).?.running);
+        try std.testing.expect(std.c.kill(pid, @enumFromInt(0)) != 0);
+    }
 }
 
 test "process.wait is a bounded immediate check" {
