@@ -2793,8 +2793,14 @@ test "MCP dialog waits for an installed MCP-capable provider" {
     try std.testing.expect(!snapshot.hasMcpCapableProviderInstalled());
     inline for (.{ "codex", "opencode", "claude", "cursor", "pi", "fx", "grok", "muse", "custom_acp", "antigravity" }) |name| @field(snapshot, name) = .missing;
     try std.testing.expect(!snapshot.hasMcpCapableProviderInstalled());
-    // Muse has no MCP registration, so installing it alone is not enough.
+    // Custom ACP agents have no Verde MCP registration, so one alone is not enough.
+    snapshot.custom_acp = .ready;
+    try std.testing.expect(!snapshot.hasMcpCapableProviderInstalled());
+    // Muse is registered through Verde's own muse-mcp.json marker and gets the
+    // server on session/start and session/resume (providers/mcp.zig, muse.zig).
     snapshot.muse = .ready;
+    try std.testing.expect(snapshot.hasMcpCapableProviderInstalled());
+    snapshot.muse = .missing;
     try std.testing.expect(!snapshot.hasMcpCapableProviderInstalled());
     snapshot.grok = .signed_out;
     try std.testing.expect(snapshot.hasMcpCapableProviderInstalled());
