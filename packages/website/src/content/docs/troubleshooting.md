@@ -77,10 +77,10 @@ Install them by distribution:
 
 | Distro       | Command                                                                                       |
 | ------------ | --------------------------------------------------------------------------------------------- |
-| Arch         | `sudo pacman -S wpewebkit wpebackend-fdo`                                                    |
-| Debian 13+   | `sudo apt-get update && sudo apt-get install libwpewebkit-2.0-1 libwpebackend-fdo-1.0-1 libjavascriptcoregtk-6.0-1 libegl1 libgles2` |
-| Fedora       | `sudo dnf install wpewebkit wpebackend-fdo`                                                   |
-| openSUSE     | `sudo zypper install libWPEWebKit-2_0-1 libwpebackend-fdo-1_0-1 libjavascriptcoregtk-6_0-1 libEGL1 libGLESv2-2` |
+| Arch         | `sudo pacman -S wpewebkit wpebackend-fdo gst-plugins-good`                                   |
+| Debian 13+   | `sudo apt-get update && sudo apt-get install libwpewebkit-2.0-1 libwpebackend-fdo-1.0-1 libjavascriptcoregtk-6.0-1 libegl1 libgles2 gstreamer1.0-plugins-good` |
+| Fedora       | `sudo dnf install wpewebkit wpebackend-fdo gstreamer1-plugins-good`                           |
+| openSUSE     | `sudo zypper install libWPEWebKit-2_0-1 libwpebackend-fdo-1_0-1 libjavascriptcoregtk-6_0-1 libEGL1 libGLESv2-2 gstreamer-plugins-good` |
 
 You can also let the installer install them by setting
 `VERDE_INSTALL_BROWSER_DEPS=1` before running it:
@@ -88,6 +88,31 @@ You can also let the installer install them by setting
 ```bash
 curl -fsSL https://verdeai.dev/install.sh | VERDE_INSTALL_BROWSER_DEPS=1 sh
 ```
+
+## Linux browser pane fails on pages with audio or video
+
+WPE WebKit plays media through GStreamer and needs the `autoaudiosink` element
+from GStreamer's good plugins. Without it, opening any page with audio or video
+crashes the page's web process. The runtime log shows
+`GStreamer element autoaudiosink not found` followed by
+`WPE web process crashed.` and an install hint, the browser status reports
+**Failed** with the same message, and agent browser tools return a
+`browser_crashed` error instead of waiting.
+
+Check for the element with `gst-inspect-1.0 --exists autoaudiosink` (no output,
+exit status 0 when present), then install the package and reload the page:
+
+| Distro        | Package                      |
+| ------------- | ---------------------------- |
+| Arch          | `gst-plugins-good`           |
+| Debian/Ubuntu | `gstreamer1.0-plugins-good`  |
+| Fedora        | `gstreamer1-plugins-good`    |
+| openSUSE      | `gstreamer-plugins-good`     |
+
+Navigating, reloading, or restarting the browser loads the page in a new web
+process. Some video formats (for example H.264) also need decoders from
+`gst-libav` or `gst-plugins-bad` (package names vary by distribution); without
+them WebKit reports those formats as unsupported instead of playing them.
 
 ## WebView2 on Windows
 

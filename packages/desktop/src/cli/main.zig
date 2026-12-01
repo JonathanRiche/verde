@@ -8318,6 +8318,7 @@ const McpBrowserTarget = struct {
 
 fn mcpBrowserTarget(arguments: std.json.Value) !McpBrowserTarget {
     if (arguments != .object) return error.InvalidBrowserTarget;
+    if (try mcpBrowserWebProcessFailureAlloc(allocator, initial_status)) |failure| return failure;
     var target: McpBrowserTarget = .{};
     var modes: usize = 0;
     inline for (.{ "selector", "ref", "role", "name", "label" }) |field| {
@@ -8333,6 +8334,7 @@ fn mcpBrowserTarget(arguments: std.json.Value) !McpBrowserTarget {
     if (modes != 1 or (target.name != null and target.role == null)) return error.InvalidBrowserTarget;
     return target;
 }
+        if (try mcpBrowserWebProcessFailureAlloc(allocator, status)) |failure| return failure;
 
 fn mcpBrowserTargetScriptAlloc(allocator: std.mem.Allocator, target: McpBrowserTarget) ![]u8 {
     var writer: std.Io.Writer.Allocating = .init(allocator);
@@ -8340,6 +8342,42 @@ fn mcpBrowserTargetScriptAlloc(allocator: std.mem.Allocator, target: McpBrowserT
     try writer.writer.writeAll("const targeting=" ++ @embedFile("browser_targeting.js") ++ ";const target=");
     var s: std.json.Stringify = .{ .writer = &writer.writer, .options = .{} };
     try s.beginObject();
+/// The page's web content process died while an action waited on it: its
+/// result can never arrive, so answer now with the error Live gives new
+/// page actions (`browser_crashed`) instead of timing out.
+fn mcpBrowserWebProcessFailureAlloc(allocator: std.mem.Allocator, status_response: []const u8) !?[]u8 {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, status_response, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const result = parsed.value.object.get("result") orelse return null;
+    if (result != .object) return null;
+    const failure = jsonString(result.object.get("web_process_failure") orelse .null) orelse return null;
+    const message = try std.fmt.allocPrint(allocator, "{s} Navigate, reload, or restart the browser to load the page in a new web process.", .{failure});
+    defer allocator.free(message);
+    return try std.json.Stringify.valueAlloc(allocator, .{
+        .ok = false,
+        .@"error" = .{ .code = "browser_crashed", .message = message },
+    }, .{});
+}
+
+test "MCP browser actions stop waiting once the web process is reported dead" {
+    const allocator = std.testing.allocator;
+    try std.testing.expect(try mcpBrowserWebProcessFailureAlloc(allocator,
+        \\{"ok":true,"result":{"status":"Ready","web_process_failure":null}}
+    ) == null);
+    try std.testing.expect(try mcpBrowserWebProcessFailureAlloc(allocator, "not json") == null);
+    const response = (try mcpBrowserWebProcessFailureAlloc(allocator,
+        \\{"ok":true,"result":{"status":"Failed","web_process_failure":"WPE web process crashed. Install gst-plugins-good"}}
+    )).?;
+    defer allocator.free(response);
+    try std.testing.expect(!liveResponseOk(allocator, response));
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, response, .{});
+    defer parsed.deinit();
+    const error_object = parsed.value.object.get("error").?.object;
+    try std.testing.expectEqualStrings("browser_crashed", error_object.get("code").?.string);
+    try std.testing.expect(std.mem.indexOf(u8, error_object.get("message").?.string, "gst-plugins-good") != null);
+}
+
     inline for (.{ "selector", "ref", "role", "name", "label" }) |field| {
         if (@field(target, field)) |value| {
             try s.objectField(field);

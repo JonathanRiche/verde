@@ -52,8 +52,7 @@ pub fn apply(runtime: anytype, tab: ?*BrowserTabRef, allocator: std.mem.Allocato
             if (!runtime.consumeSuppressedEvalResult()) runtime.setLastEvalResult(result) catch {};
         },
         .failed => |message| {
-            runtime.status = .failed;
-            runtime.setLastError(message) catch {};
+            runtime.noteFailure(message);
             if (tab) |value| {
                 value.loading = false;
                 value.load_failed = true;

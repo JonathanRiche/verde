@@ -80,6 +80,10 @@ DEPENDS=(
   # The helper uses WPE WebKit APIs added in 2.52 and only the WPE Platform
   # backend, so it needs neither libwpe nor wpebackend-fdo.
   "wpewebkit>=2.52"
+  # wpewebkit lists it only as an optdepend, but without its autoaudiosink
+  # every page with audio or video crashes the web process. Extra codecs
+  # (gst-plugins-bad, gst-libav) stay optional: missing ones fail gracefully.
+  "gst-plugins-good"
 )
 
 sed -i -E "s/^pkgver=.*/pkgver=${VERSION}/" "${PKGBUILD}"

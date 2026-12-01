@@ -22,6 +22,7 @@
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
 #endif
+#include <dlfcn.h>
 #include <glib-object.h>
 #include <glib.h>
 #include <jsc/jsc.h>
@@ -1694,10 +1695,43 @@ static void verde_browser_linux_begin_navigation(struct verde_browser_linux *bro
     }
 }
 
-static void verde_browser_linux_on_web_process_terminated(WebKitWebView *web_view, WebKitWebProcessTerminationReason reason, gpointer user_data) {
-    struct verde_browser_linux *browser = user_data;
+typedef gboolean (*verde_browser_linux_gst_init_check_fn)(int *argc, char ***argv, GError **error);
+typedef void *(*verde_browser_linux_gst_element_factory_find_fn)(const char *name);
+typedef void (*verde_browser_linux_gst_object_unref_fn)(void *object);
+
+/* WebKit's media pipeline creates GStreamer's autoaudiosink (gst-plugins-good);
+ * when it is missing, any page with audio or video crashes the web process.
+ * Returns 1 when the element is missing, 0 when present, -1 when unknown.
+ * Looks through the libgstreamer WebKit already links, so the helper gains no
+ * build dependency, and only runs after a crash, so launches pay nothing. */
+static int verde_browser_linux_gst_element_missing(const char *element) {
+    void *gst = dlopen("libgstreamer-1.0.so.0", RTLD_NOW | RTLD_NOLOAD);
+    if (gst == NULL) gst = dlopen("libgstreamer-1.0.so.0", RTLD_NOW | RTLD_LOCAL);
+    if (gst == NULL) return -1;
+    verde_browser_linux_gst_init_check_fn init_check = NULL;
+    verde_browser_linux_gst_element_factory_find_fn factory_find = NULL;
+    verde_browser_linux_gst_object_unref_fn object_unref = NULL;
+    *(void **)&init_check = dlsym(gst, "gst_init_check");
+    *(void **)&factory_find = dlsym(gst, "gst_element_factory_find");
+    *(void **)&object_unref = dlsym(gst, "gst_object_unref");
+    int missing = -1;
+    if (init_check != NULL && factory_find != NULL && object_unref != NULL) {
+        GError *error = NULL;
+        if (init_check(NULL, NULL, &error)) {
+            void *factory = factory_find(element);
+            missing = factory == NULL ? 1 : 0;
+            if (factory != NULL) object_unref(factory);
+        }
+        g_clear_error(&error);
+    }
+    /* No dlclose: GStreamer registers GTypes on init and must never unload. */
+    return missing;
+}
+
+/* Every message starts with "WPE web process "; the desktop keys crash
+ * handling on that prefix (browser/types.zig WEB_PROCESS_TERMINATION_PREFIX). */
+static char *verde_browser_linux_web_process_failure_message(WebKitWebProcessTerminationReason reason, int audio_sink_missing) {
     const char *message = "WPE web process terminated.";
-    (void)web_view;
     switch (reason) {
     case WEBKIT_WEB_PROCESS_CRASHED:
         message = "WPE web process crashed.";
@@ -1711,9 +1745,30 @@ static void verde_browser_linux_on_web_process_terminated(WebKitWebView *web_vie
     default:
         break;
     }
+    if (reason != WEBKIT_WEB_PROCESS_CRASHED || audio_sink_missing != 1) return g_strdup(message);
+    return g_strdup_printf(
+        "%s The GStreamer element autoaudiosink is missing, which crashes pages with audio or video. "
+        "Install gst-plugins-good (Debian/Ubuntu: gstreamer1.0-plugins-good, Fedora: gstreamer1-plugins-good), then reload.",
+        message);
+}
+
+#ifdef VERDE_BROWSER_LINUX_TESTING
+char *verde_browser_linux_test_web_process_failure_message(int crashed, int audio_sink_missing) {
+    return verde_browser_linux_web_process_failure_message(
+        crashed ? WEBKIT_WEB_PROCESS_CRASHED : WEBKIT_WEB_PROCESS_EXCEEDED_MEMORY_LIMIT,
+        audio_sink_missing);
+}
+#endif
+
+static void verde_browser_linux_on_web_process_terminated(WebKitWebView *web_view, WebKitWebProcessTerminationReason reason, gpointer user_data) {
+    struct verde_browser_linux *browser = user_data;
+    (void)web_view;
+    int audio_sink_missing = reason == WEBKIT_WEB_PROCESS_CRASHED ? verde_browser_linux_gst_element_missing("autoaudiosink") : -1;
+    char *message = verde_browser_linux_web_process_failure_message(reason, audio_sink_missing);
     fprintf(stderr, "verde-browser-linux WPE: %s\n", message);
     fflush(stderr);
     verde_browser_linux_queue_event(browser, VERDE_BROWSER_LINUX_EVENT_FAILED, message);
+    g_free(message);
 }
 
 static gboolean verde_browser_linux_on_context_menu(WebKitWebView *web_view, WebKitContextMenu *menu, WebKitHitTestResult *hit_test, gpointer user_data) {

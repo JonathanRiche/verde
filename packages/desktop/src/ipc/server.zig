@@ -388,6 +388,10 @@ fn writeBrowserStatus(s: *std.json.Stringify, state: *app_state.AppState) !void 
     try s.write(state.paletteModalTextFocusName());
     try s.objectField("last_error");
     if (browser.last_error) |message| try s.write(message) else try s.write(null);
+    // Non-null while the page's web content process is dead: in-flight
+    // agent actions stop waiting on it (cli mcpBrowserEvalAndWaitAlloc).
+    try s.objectField("web_process_failure");
+    if (browser.webProcessFailure()) |message| try s.write(message) else try s.write(null);
     try s.objectField("last_js_message");
     if (browser.last_js_message) |message| try s.write(message) else try s.write(null);
     try s.objectField("last_eval_result");
@@ -1860,6 +1864,7 @@ fn browserCommandResponseInScope(allocator: std.mem.Allocator, id_value: std.jso
         }
         const script = stringParam(params, "script") orelse return try errorResponseAlloc(allocator, id_value, "invalid_request", "browser.eval requires script");
         if (script.len == 0) return try errorResponseAlloc(allocator, id_value, "invalid_request", "browser.eval requires script");
+        if (try browserWebProcessFailureResponse(allocator, id_value, state)) |response| return response;
         state.browserState().controller.eval(script) catch |err| {
             return try errorResponseAlloc(allocator, id_value, "browser_eval_failed", @errorName(err));
         };
@@ -1897,6 +1902,7 @@ fn browserCommandResponseInScope(allocator: std.mem.Allocator, id_value: std.jso
     }
 
     if (std.mem.eql(u8, command, "screenshot")) {
+        if (try browserWebProcessFailureResponse(allocator, id_value, state)) |response| return response;
         var capture = state.captureBrowserScreenshot() catch |err| switch (err) {
             error.BrowserNotVisible => return try errorResponseAlloc(allocator, id_value, "rejected", "browser pane is not visible"),
             error.BrowserScreenshotUnavailable => return try errorResponseAlloc(allocator, id_value, "unsupported", "browser backend does not expose a CPU frame for screenshots"),
@@ -1922,6 +1928,7 @@ fn browserCommandResponseInScope(allocator: std.mem.Allocator, id_value: std.jso
     if (std.mem.eql(u8, command, "postJson")) {
         const payload = stringParam(params, "json") orelse return try errorResponseAlloc(allocator, id_value, "invalid_request", "browser.post-json requires json payload");
         if (payload.len == 0) return try errorResponseAlloc(allocator, id_value, "invalid_request", "browser.post-json requires json payload");
+        if (try browserWebProcessFailureResponse(allocator, id_value, state)) |response| return response;
         state.browserState().controller.postJson(payload) catch |err| {
             return try errorResponseAlloc(allocator, id_value, "browser_post_json_failed", @errorName(err));
         };
@@ -1929,6 +1936,36 @@ fn browserCommandResponseInScope(allocator: std.mem.Allocator, id_value: std.jso
     }
 
     return try errorResponseAlloc(allocator, id_value, "method_not_found", command);
+}
+
+/// A dead web content process never answers evals or paints, so page actions
+/// fail now with the crash (and any install hint) instead of timing out.
+fn browserWebProcessFailureResponse(allocator: std.mem.Allocator, id_value: std.json.Value, state: *app_state.AppState) !?[]u8 {
+    const failure = state.browserStateConst().webProcessFailure() orelse return null;
+    const message = try browserWebProcessFailureMessageAlloc(allocator, failure);
+    defer allocator.free(message);
+    return try errorResponseAlloc(allocator, id_value, BROWSER_CRASHED_ERROR_CODE, message);
+}
+
+const BROWSER_CRASHED_ERROR_CODE = "browser_crashed";
+
+fn browserWebProcessFailureMessageAlloc(allocator: std.mem.Allocator, failure: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{s} Navigate, reload, or restart the browser to load the page in a new web process.", .{failure});
+}
+
+test "browser crash errors name the crash and the recovery" {
+    const allocator = std.testing.allocator;
+    const message = try browserWebProcessFailureMessageAlloc(allocator, "WPE web process crashed.");
+    defer allocator.free(message);
+    const response = try errorResponseAlloc(allocator, .{ .integer = 7 }, BROWSER_CRASHED_ERROR_CODE, message);
+    defer allocator.free(response);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, response, .{});
+    defer parsed.deinit();
+    try std.testing.expect(!parsed.value.object.get("ok").?.bool);
+    const error_object = parsed.value.object.get("error").?.object;
+    try std.testing.expectEqualStrings("browser_crashed", error_object.get("code").?.string);
+    try std.testing.expect(std.mem.startsWith(u8, error_object.get("message").?.string, "WPE web process crashed. "));
+    try std.testing.expect(std.mem.indexOf(u8, error_object.get("message").?.string, "restart") != null);
 }
 
 fn paletteCommandResponse(allocator: std.mem.Allocator, id_value: std.json.Value, state: *app_state.AppState, params: std.json.Value, command: []const u8) ![]u8 {

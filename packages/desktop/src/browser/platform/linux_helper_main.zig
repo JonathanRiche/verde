@@ -58,6 +58,7 @@ extern fn verde_browser_linux_test_wheel_uses_smooth_2d() c_int;
 extern fn verde_browser_linux_test_wheel_delta_scale(delta_x: f64, delta_y: f64, wheel_multiplier: f64) f64;
 extern fn verde_browser_linux_test_wheel_axis(delta_x: f64, delta_y: f64) c_uint;
 extern fn verde_browser_linux_test_wheel_value(delta_x: f64, delta_y: f64, wheel_multiplier: f64) i32;
+extern fn verde_browser_linux_test_web_process_failure_message(crashed: c_int, audio_sink_missing: c_int) ?[*:0]u8;
 
 const Mutex = struct {
     inner: std.atomic.Mutex = .unlocked,
@@ -536,6 +537,23 @@ fn encodeModifierMask(command: ipc.Command) c_uint {
 
 test "WPE publishes the newest deferred frame when a shared slot is released" {
     try std.testing.expectEqual(@as(c_int, 1), verde_browser_linux_test_deferred_frame_publishes_on_release());
+}
+
+test "WPE web process failures keep the crash prefix and hint only a known missing audio sink" {
+    const Case = struct { crashed: c_int, missing: c_int, hint: bool };
+    for ([_]Case{
+        .{ .crashed = 1, .missing = 1, .hint = true },
+        .{ .crashed = 1, .missing = 0, .hint = false },
+        .{ .crashed = 1, .missing = -1, .hint = false },
+        .{ .crashed = 0, .missing = 1, .hint = false },
+    }) |case| {
+        const raw = verde_browser_linux_test_web_process_failure_message(case.crashed, case.missing).?;
+        defer verde_browser_linux_free_string(raw);
+        const message = std.mem.span(raw);
+        // The desktop keys crash handling on this prefix (browser/types.zig).
+        try std.testing.expect(std.mem.startsWith(u8, message, "WPE web process "));
+        try std.testing.expectEqual(case.hint, std.mem.indexOf(u8, message, "gst-plugins-good") != null);
+    }
 }
 
 test "WPE wheel input keeps discrete steps separate from smooth deltas" {

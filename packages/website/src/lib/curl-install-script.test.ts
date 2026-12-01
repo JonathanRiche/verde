@@ -62,10 +62,11 @@ async function stubBin(root: string, stubs: Record<string, string>) {
 
 const definitions = installScript.slice(0, installScript.indexOf('os="$(uname -s)"'))
 const allWpeLibs = `printf '\\tlibWPEWebKit-2.0.so.1 (libc6,x86-64) => /usr/lib/libWPEWebKit-2.0.so.1\\n\\tlibsoup-3.0.so.0 (libc6,x86-64) => /usr/lib/libsoup-3.0.so.0\\n'`
+const gstAutoaudiosinkPresent = '[ "$1" = --exists ] && [ "$2" = autoaudiosink ]'
 
 test('continues when every WPE runtime library is already installed', async () => {
   const root = await tempDir()
-  const bin = await stubBin(root, { ldconfig: allWpeLibs })
+  const bin = await stubBin(root, { ldconfig: allWpeLibs, 'gst-inspect-1.0': gstAutoaudiosinkPresent })
   const result = Bun.spawnSync(['sh', '-c', `${definitions}
 linux_install_wpe_runtime_if_requested
 echo continued
@@ -73,6 +74,25 @@ echo continued
   expect(result.stderr.toString()).toBe('')
   expect(result.exitCode).toBe(0)
   expect(result.stdout.toString()).toBe('continued\n')
+})
+
+test('hints at the GStreamer good plugins when autoaudiosink is missing', async () => {
+  const root = await tempDir()
+  const bin = await stubBin(root, {
+    ldconfig: allWpeLibs,
+    'gst-inspect-1.0': '[ "$1" = --exists ] && [ "$2" = autoaudiosink ] && exit 1; exit 0',
+    // Selects the pacman package names; the hint path must never run it.
+    pacman: 'exit 99',
+  })
+  const result = Bun.spawnSync(['sh', '-c', `${definitions}
+linux_install_wpe_runtime_if_requested
+echo continued
+`], { env: { PATH: `${bin}:/usr/bin:/bin`, HOME: root }, timeout: 10_000 })
+  const stdout = result.stdout.toString()
+  expect(result.exitCode).toBe(0)
+  expect(stdout).toContain('Missing browser runtime components: autoaudiosink(GStreamer)')
+  expect(stdout).toContain('sudo pacman -S wpewebkit gst-plugins-good')
+  expect(stdout.trimEnd().endsWith('continued')).toBe(true)
 })
 
 test('falls back to the hint and continues when the package install fails', async () => {
@@ -129,6 +149,7 @@ async function linuxReleaseFixture(root: string) {
   return stubBin(root, {
     uname: '[ "$1" = -m ] && echo x86_64 || echo Linux',
     ldconfig: allWpeLibs,
+    'gst-inspect-1.0': gstAutoaudiosinkPresent,
     curl: `out=""
 while [ $# -gt 0 ]; do
   case "$1" in

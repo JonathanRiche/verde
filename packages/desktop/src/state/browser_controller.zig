@@ -2414,11 +2414,13 @@ pub fn pollBrowser(self: anytype) bool {
                 self.noteCookieImportCompleted(count);
             },
             .failed => |message| {
-                self.browser_controller.runtime.status = .failed;
+                self.browser_controller.runtime.noteFailure(message);
                 self.setActiveBrowserTabLoadState(false, true);
-                self.browser_controller.runtime.setLastError(message) catch {};
                 browser_history_controller.noteBrowserLoadFailed(self);
-                self.setSidebarNotice("Browser runtime reported a failure.");
+                self.setSidebarNotice(if (self.browser_controller.runtime.webProcessFailure() != null)
+                    "Browser page crashed; reload to recover (details in browser status and log)."
+                else
+                    "Browser runtime reported a failure.");
             },
         }
     }
@@ -3593,8 +3595,13 @@ pub fn activateBrowserTabRuntime(self: anytype, url: ?[]const u8, title: ?[]cons
 
 pub fn reloadBrowser(self: anytype) void {
     self.setActiveBrowserTabLoadState(true, false);
+    // Lifecycle events never leave `.failed` on their own; a reload is the
+    // recovery for a crashed web process or failed load, like navigate.
+    const was_failed = self.browser_controller.runtime.status == .failed;
+    if (was_failed) self.browser_controller.runtime.status = .opening;
     self.browser_controller.runtime.controller.reload() catch |err| {
         log.warn("failed to reload browser: {s}", .{@errorName(err)});
+        if (was_failed) self.browser_controller.runtime.status = .failed;
         self.setActiveBrowserTabLoadState(false, true);
         self.browser_controller.runtime.setLastError("Failed to reload browser.") catch {};
         return;

@@ -37,13 +37,31 @@ copy_glob_if_present() {
 
 wpe_runtime_hint() {
   cat >&2 <<'EOF'
-Verde's Linux browser pane uses WPE WebKit.
-Install the WPE WebKit runtime package for your distro if the browser pane does not open:
-  Debian 13+/Ubuntu: sudo apt install libwpewebkit-2.0-1
-  Arch:              sudo pacman -S wpewebkit
-  Fedora:            sudo dnf install wpewebkit
-  openSUSE:          sudo zypper install libWPEWebKit-2_0-1
+Verde's Linux browser pane uses WPE WebKit, which plays media through GStreamer.
+Without GStreamer's good plugins (autoaudiosink), pages with audio or video crash.
+Install these runtime packages for your distro:
+  Debian 13+/Ubuntu: sudo apt install libwpewebkit-2.0-1 gstreamer1.0-plugins-good
+  Arch:              sudo pacman -S wpewebkit gst-plugins-good
+  Fedora:            sudo dnf install wpewebkit gstreamer1-plugins-good
+  openSUSE:          sudo zypper install libWPEWebKit-2_0-1 gstreamer-plugins-good
 EOF
+}
+
+# GStreamer plugins are not in the linker cache: ask gst-inspect when present,
+# else look for the autodetect plugin that provides autoaudiosink.
+has_gst_autoaudiosink() {
+  if command -v gst-inspect-1.0 >/dev/null 2>&1; then
+    gst-inspect-1.0 --exists autoaudiosink >/dev/null 2>&1
+    return
+  fi
+  local dir
+  for dir in \
+    /usr/lib/gstreamer-1.0 /usr/lib64/gstreamer-1.0 /usr/local/lib/gstreamer-1.0 \
+    /usr/lib/x86_64-linux-gnu/gstreamer-1.0 /usr/lib/aarch64-linux-gnu/gstreamer-1.0
+  do
+    [[ -e "$dir/libgstautodetect.so" ]] && return 0
+  done
+  return 1
 }
 
 # Quote a value as one single-quoted POSIX shell word.
@@ -60,7 +78,7 @@ desktop_exec_arg() {
   printf '"%s"' "$escaped"
 }
 
-# Sets wpe_runtime_status to ok, missing, or unchecked.
+# Sets wpe_runtime_status to ok, missing, media (no autoaudiosink), or unchecked.
 wpe_runtime_status="unchecked"
 warn_missing_wpe_runtime() {
   local helper_path="$1"
@@ -77,6 +95,10 @@ warn_missing_wpe_runtime() {
   if [[ -n "$missing" ]]; then
     wpe_runtime_status="missing"
     echo "warning: Verde browser helper is missing runtime libraries: $missing" >&2
+    wpe_runtime_hint
+  elif ! has_gst_autoaudiosink; then
+    wpe_runtime_status="media"
+    echo "warning: GStreamer element autoaudiosink is missing; browser pages with audio or video will crash." >&2
     wpe_runtime_hint
   else
     wpe_runtime_status="ok"
@@ -174,5 +196,6 @@ echo "Desktop entry: $PREFIX/share/applications/verde.desktop"
 case "$wpe_runtime_status" in
   ok) echo "Linux browser runtime: WPE WebKit (found)" ;;
   missing) echo "Linux browser runtime: WPE WebKit is missing; install it to use the browser pane (see warning above)" ;;
+  media) echo "Linux browser runtime: WPE WebKit (found); GStreamer good plugins are missing, so media pages crash (see warning above)" ;;
   *) echo "Linux browser runtime: WPE WebKit (not checked)" ;;
 esac

@@ -16,6 +16,7 @@ pub const RuntimeMode = @import("types.zig").RuntimeMode;
 pub const Session = @import("session.zig").Session;
 pub const SessionId = @import("types.zig").SessionId;
 pub const Status = @import("types.zig").Status;
+pub const isWebProcessTerminationMessage = @import("types.zig").isWebProcessTerminationMessage;
 pub const PaneTexture = @import("texture.zig").PaneTexture;
 
 pub const ADDRESS_CAPACITY: usize = 2048;
@@ -60,6 +61,8 @@ pub const State = struct {
     current_url: ?[]u8 = null,
     current_title: ?[]u8 = null,
     last_error: ?[]u8 = null,
+    /// Crash message of a dead web content process; see `webProcessFailure`.
+    web_process_failure: ?[]u8 = null,
     last_js_message: ?[]u8 = null,
     last_eval_result: ?[]u8 = null,
 
@@ -80,8 +83,30 @@ pub const State = struct {
         if (self.current_url) |url| self.allocator.free(url);
         if (self.current_title) |title| self.allocator.free(title);
         if (self.last_error) |message| self.allocator.free(message);
+        if (self.web_process_failure) |message| self.allocator.free(message);
         if (self.last_js_message) |message| self.allocator.free(message);
         if (self.last_eval_result) |result| self.allocator.free(result);
+    }
+
+    /// Records a runtime `failed` event. A dead web content process stays
+    /// attributed while the runtime remains failed, because the evals still
+    /// queued against it fail afterwards with less specific messages.
+    pub fn noteFailure(self: *State, message: []const u8) void {
+        switch (webProcessFailureAfter(self.status, message)) {
+            .set => self.replaceOptionalOwned(&self.web_process_failure, message) catch {},
+            .keep => {},
+            .clear => self.replaceOptionalOwned(&self.web_process_failure, null) catch {},
+        }
+        self.status = .failed;
+        self.setLastError(message) catch {};
+    }
+
+    /// The crash message while the page's web content process is dead. It
+    /// never answers evals or paints, so agent actions fail fast with this
+    /// instead of timing out; navigate, reload, or restart leaves `.failed`.
+    pub fn webProcessFailure(self: *const State) ?[]const u8 {
+        if (self.status != .failed) return null;
+        return self.web_process_failure;
     }
 
     /// Returns the mutable URL buffer used by the desktop control surface.
@@ -232,6 +257,29 @@ pub const State = struct {
         slot.* = if (value) |slice| try self.allocator.dupe(u8, slice) else null;
     }
 };
+
+pub const WebProcessFailureUpdate = enum { set, keep, clear };
+
+/// How a `failed` event updates the dead-content-process attribution. A crash
+/// sets it. A later failure while already failed keeps it (queued evals fail
+/// against the dead process). A failure that starts from any other status
+/// follows a navigation, reload, or restart, so the crash is history.
+pub fn webProcessFailureAfter(previous: Status, message: []const u8) WebProcessFailureUpdate {
+    if (isWebProcessTerminationMessage(message)) return .set;
+    return if (previous == .failed) .keep else .clear;
+}
+
+test "web process crash attribution survives follow-on failures until the runtime recovers" {
+    try std.testing.expectEqual(WebProcessFailureUpdate.set, webProcessFailureAfter(.ready, "WPE web process crashed."));
+    try std.testing.expectEqual(WebProcessFailureUpdate.set, webProcessFailureAfter(.failed, "WPE web process exceeded its memory limit."));
+    // A pending eval rejected by the dead process must not erase the crash.
+    try std.testing.expectEqual(WebProcessFailureUpdate.keep, webProcessFailureAfter(.failed, "Load failed"));
+    // After navigate/reload/restart moved the runtime to opening, an ordinary
+    // load failure is not a crash.
+    try std.testing.expectEqual(WebProcessFailureUpdate.clear, webProcessFailureAfter(.opening, "Could not resolve host"));
+    try std.testing.expectEqual(WebProcessFailureUpdate.clear, webProcessFailureAfter(.ready, "JavaScript exception"));
+    try std.testing.expect(!isWebProcessTerminationMessage("Failed to publish WPE frame."));
+}
 
 /// Reports whether `url` is the engine's blank placeholder page, which the UI
 /// presents as an empty new tab rather than a navigable address.

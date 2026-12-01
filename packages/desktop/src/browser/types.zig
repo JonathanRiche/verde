@@ -49,6 +49,16 @@ pub const Status = enum {
     failed,
 };
 
+/// Prefix of every Linux helper failure that reports the page's web content
+/// process died (linux_wpe.c `verde_browser_linux_web_process_failure_message`).
+pub const WEB_PROCESS_TERMINATION_PREFIX = "WPE web process ";
+
+/// Whether a `failed` event reports a dead web content process, which never
+/// answers evals or paints until a navigation, reload, or restart.
+pub fn isWebProcessTerminationMessage(message: []const u8) bool {
+    return std.mem.startsWith(u8, message, WEB_PROCESS_TERMINATION_PREFIX);
+}
+
 /// Browser-requested pointer shapes normalized across rendering backends.
 pub const CursorShape = enum {
     default,

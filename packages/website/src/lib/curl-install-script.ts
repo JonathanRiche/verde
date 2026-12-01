@@ -28,15 +28,17 @@ need_cmd() {
   command -v "$1" >/dev/null 2>&1 || fail "missing required command: $1"
 }
 
+# The second package provides GStreamer's autoaudiosink: without it WPE WebKit
+# crashes the page's web process on any audio or video.
 linux_wpe_runtime_packages() {
   if command -v pacman >/dev/null 2>&1; then
-    printf '%s\n' "wpewebkit"
+    printf '%s\n' "wpewebkit gst-plugins-good"
   elif command -v apt-get >/dev/null 2>&1; then
-    printf '%s\n' "libwpewebkit-2.0-1"
+    printf '%s\n' "libwpewebkit-2.0-1 gstreamer1.0-plugins-good"
   elif command -v dnf >/dev/null 2>&1; then
-    printf '%s\n' "wpewebkit"
+    printf '%s\n' "wpewebkit gstreamer1-plugins-good"
   elif command -v zypper >/dev/null 2>&1; then
-    printf '%s\n' "libWPEWebKit-2_0-1"
+    printf '%s\n' "libWPEWebKit-2_0-1 gstreamer-plugins-good"
   fi
 }
 
@@ -100,21 +102,40 @@ linux_missing_wpe_runtime() {
       missing="$missing $library"
     fi
   done
+  if ! linux_has_gst_autoaudiosink; then
+    missing="$missing autoaudiosink(GStreamer)"
+  fi
 
   [ -n "$missing" ] || return 1
   printf '%s\n' "$missing" | sed 's/^ //'
 }
 
+# GStreamer plugins are not in the linker cache: ask gst-inspect when present,
+# else look for the autodetect plugin that provides autoaudiosink.
+linux_has_gst_autoaudiosink() {
+  if command -v gst-inspect-1.0 >/dev/null 2>&1; then
+    gst-inspect-1.0 --exists autoaudiosink >/dev/null 2>&1
+    return
+  fi
+  for dir in \
+    /usr/lib/gstreamer-1.0 /usr/lib64/gstreamer-1.0 /usr/local/lib/gstreamer-1.0 \
+    /usr/lib/x86_64-linux-gnu/gstreamer-1.0 /usr/lib/aarch64-linux-gnu/gstreamer-1.0
+  do
+    [ -e "$dir/libgstautodetect.so" ] && return 0
+  done
+  return 1
+}
+
 linux_wpe_runtime_hint() {
   missing="$1"
-  say "Linux browser support uses the system WPE WebKit runtime."
-  say "Missing browser runtime libraries: $missing"
+  say "Linux browser support uses the system WPE WebKit runtime and GStreamer's good plugins (pages with audio or video crash without autoaudiosink)."
+  say "Missing browser runtime components: $missing"
   if install_cmd="$(linux_wpe_runtime_install_cmd 2>/dev/null)"; then
     say "Install them with:"
     say "  $install_cmd"
     say "Set VERDE_INSTALL_BROWSER_DEPS=1 before running this installer to let it run that command for you."
   else
-    say "Install the WPE WebKit 2.0 runtime package for your Linux distribution."
+    say "Install the WPE WebKit 2.0 runtime and GStreamer good-plugins packages for your Linux distribution."
   fi
 }
 
