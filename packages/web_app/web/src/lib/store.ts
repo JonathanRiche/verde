@@ -38,6 +38,7 @@ import {
   DEFAULT_COMMIT_CONFIG, applyCommitConfigPatch, createGitChanges, parseCommitConfig,
   type CommitConfig, type CommitConfigPatch,
 } from './git_changes'
+import { formatDraft as formatDiffCommentDraft, lineSummary, mentionPath, snippetCounts as diffSnippetCounts, type PickedLines } from './diff_comment'
 import {
   LiveClient,
   chatImageUrl,
@@ -652,30 +653,8 @@ export function mergeThreadCatalogSettings(
 }
 
 /// Formats the new-file line ranges touched by a unified-diff patch, e.g.
-/// "lines 12-18, 40", so a diff comment names the exact edit (desktop
-/// diffCommentLineSummary parity). Lists at most four hunks and rolls the
-/// rest up as "+N more". Returns null when no `@@` hunk headers parse.
-export function diffCommentLineSummary(patch: string): string | null {
-  // Beyond this many ranges the prefix stops reading as a pointer and starts
-  // crowding out the user's actual comment.
-  const MAX_LISTED_HUNKS = 4
-  const pieces: string[] = []
-  let hunk_count = 0
-  for (const line of patch.split('\n')) {
-    if (!line.startsWith('@@')) continue
-    // The first '+' in a valid header starts the new-side "+start,count".
-    const match = /\+(\d+)(?:,(\d+))?/.exec(line)
-    if (!match) continue
-    const start = Number(match[1])
-    const count = match[2] === undefined ? 1 : Number(match[2])
-    hunk_count += 1
-    if (hunk_count > MAX_LISTED_HUNKS) continue
-    pieces.push(count <= 1 ? `${start}` : `${start}-${start + count - 1}`)
-  }
-  if (hunk_count === 0) return null
-  const more = hunk_count > MAX_LISTED_HUNKS ? `, +${hunk_count - MAX_LISTED_HUNKS} more` : ''
-  return `lines ${pieces.join(', ')}${more}`
-}
+/// "lines 12-18, 40" (desktop `diff_comment.lineSummary`; see diff_comment.ts).
+export const diffCommentLineSummary = lineSummary
 
 function rpcFailed(response: RpcEnvelope): boolean {
   return Boolean(response.error) || response.ok === false
@@ -3106,19 +3085,27 @@ export function createAppStore() {
     file: { path: string; additions: number; deletions: number; patch: string },
   ) => {
     // Diff cards carry absolute paths; mentions use workspace-relative ones.
-    let mention = file.path
     const root = workspaces().find((item) => item.workspace_id === pane.workspace_id)?.path ?? ''
-    if (root && mention.startsWith(`${root}/`)) mention = mention.slice(root.length + 1)
-    const ranges = diffCommentLineSummary(file.patch)
-    const draft = draftFor(pane)
-    const separator = draft.length === 0 || draft.endsWith('\n') ? '' : '\n'
-    const lines = ranges ? `, ${ranges}` : ''
-    setDraftFor(
-      pane,
-      `${draft}${separator}About your edit to @${mention} (+${file.additions}/-${file.deletions}${lines}): `,
-    )
+    setDraftFor(pane, formatDiffCommentDraft(draftFor(pane), {
+      path: mentionPath(file.path, root), additions: file.additions, deletions: file.deletions, line_summary: diffCommentLineSummary(file.patch),
+    }))
     focusPane(pane)
     setComposerNonce((value) => value + 1)
+  }
+
+  /// Comment on picked diff lines (Changes panel; desktop
+  /// beginDiffLinesCommentDraft): appends a draft that names the file and
+  /// range and quotes the lines to `pane`'s composer, then focuses it. Text
+  /// already typed for the selection follows the prefix. Never sends.
+  const beginDiffLinesComment = (pane: LivePane, abs_path: string, project_path: string, picked: PickedLines, typed = '') => {
+    const counts = diffSnippetCounts(picked.snippet)
+    const draft = formatDiffCommentDraft(draftFor(pane), {
+      path: mentionPath(abs_path, project_path), ...counts, lines: picked.lines, snippet: picked.snippet,
+    })
+    setDraftFor(pane, `${draft}${typed.trim()}`)
+    focusPane(pane)
+    requestComposerFocus()
+    setNotice('Commenting on the selected lines. Finish the note and send it.')
   }
 
   /// Sends `text` as a message on the pane's chat (a follow-up while it is
@@ -5283,6 +5270,7 @@ export function createAppStore() {
         'thread.handoff': () => handoffThread(workspaceById(paneOwningWorkspaceId(pane!)) ?? current!, pane!),
         'thread.open_tui': () => openThreadInTui(workspaceById(paneOwningWorkspaceId(pane!)) ?? current!, pane!),
         'thread.regenerate_title': () => regenerateTitle(workspaceById(paneOwningWorkspaceId(pane!)) ?? current!, pane!),
+        'thread.pull_request': () => gitChanges.startPullRequest(pane!),
         'workspace.open_codex_tui': () => openAgentTui(current!, 'codex'),
         // Terminal editor in the workspace: the browser can't raise a GUI
         // editor window on the host.
@@ -5482,6 +5470,7 @@ export function createAppStore() {
     draftFor,
     setDraftFor,
     beginDiffComment,
+    beginDiffLinesComment,
     sendPromptTo,
     turnActivity,
     /// Local daemon RPC for workspace-scoped views (Changes, Files).

@@ -30,6 +30,7 @@ export const COMMANDS = [
   native('thread.handoff', 'Handoff chat to another agent', 'chat'),
   native('thread.open_tui', 'Open chat in its agent TUI', 'chat'),
   native('thread.regenerate_title', 'Regenerate chat title', 'chat'),
+  native('thread.pull_request', 'Create pull request', 'chat'),
   native('workspace.open_codex_tui', 'Open Codex TUI', 'workspace'),
   native('workspace.open_editor', 'Open in editor', 'workspace'),
   native('pane.quick_toggle', 'New or toggle quick terminal', 'workspace'),

@@ -1,8 +1,9 @@
 /**
  * Shared unified-diff renderer: stacked or split, word-level emphasis, and
  * (for the Changes panel) collapsed unchanged context. Transcript diff cards
- * and the commit sheet render plain patches; the panel passes `fold` and
- * `select` (clickable line numbers for asking a chat about lines).
+ * and the commit sheet render plain patches; the panel passes `fold`,
+ * `select` (clickable line numbers for asking a chat about lines) and
+ * `hunks` (a Comment button per run of changed lines).
  */
 import { For, Show, createMemo, createSignal } from 'solid-js'
 
@@ -10,6 +11,7 @@ import {
   type DiffFold, type DiffLine, type DiffLineKind, type DiffLineSelection, type DiffSide,
   foldPatchLines, lineNumberOn, parsePatchLines, splitItems, splitRows, stackedSide,
 } from '../lib/diff_lines'
+import { type ChangeBlock, changeBlocks } from '../lib/diff_comment'
 
 export type DiffLayout = 'stacked' | 'split'
 const DIFF_LAYOUT_KEY = 'verde.web.diff_layout'
@@ -147,6 +149,36 @@ export interface DiffFoldControls {
   pending?: number | null
 }
 
+/// Per-hunk action for the folding view (Changes panel "Comment"): one button
+/// per run of changed lines, on the fold row above it (or a bar at the top).
+export interface DiffHunkControls {
+  onComment: (block: ChangeBlock) => void
+}
+
+function HunkComment(props: { block: ChangeBlock; hunks: DiffHunkControls; path: string }) {
+  return (
+    <button
+      type="button"
+      class="diff-hunk-comment"
+      title="Comment on this hunk in its chat's composer"
+      aria-label={`Comment on this hunk of ${props.path} in its chat's composer`}
+      onClick={() => props.hunks.onComment(props.block)}
+    >Comment</button>
+  )
+}
+
+/// A fold row, with the per-hunk Comment of the run below it when there is one.
+function FoldWithHunk(props: { fold: DiffFold; controls: DiffFoldControls; path: string; block?: ChangeBlock; hunks?: DiffHunkControls }) {
+  return (
+    <Show when={props.block && props.hunks} fallback={<FoldRow fold={props.fold} controls={props.controls} path={props.path} />}>
+      <div class="diff-hunk-row">
+        <FoldRow fold={props.fold} controls={props.controls} path={props.path} />
+        <HunkComment block={props.block!} hunks={props.hunks!} path={props.path} />
+      </div>
+    </Show>
+  )
+}
+
 function FoldRow(props: { fold: DiffFold; controls: DiffFoldControls; path: string }) {
   const loading = () => props.controls.pending === props.fold.key
   const count = () => `${props.fold.count.toLocaleString()} unchanged ${props.fold.count === 1 ? 'line' : 'lines'}`
@@ -166,11 +198,19 @@ function FoldRow(props: { fold: DiffFold; controls: DiffFoldControls; path: stri
 
 const MAX_ROWS = 2000
 
-export function DiffPatch(props: { patch: string; path: string; fold?: DiffFoldControls; split?: boolean; select?: DiffSelectControls }) {
+export function DiffPatch(props: { patch: string; path: string; fold?: DiffFoldControls; split?: boolean; select?: DiffSelectControls; hunks?: DiffHunkControls }) {
   const [showAll, setShowAll] = createSignal(false)
   const allLines = createMemo(() => parsePatchLines(props.patch))
   const split = () => props.split ?? (diffLayout() === 'split' && wideScreen())
   const folded = createMemo(() => (props.fold ? foldPatchLines(allLines(), props.fold.revealed) : null))
+  // Change blocks by the fold row above them; `top` is the run with none.
+  const blocks = createMemo(() => {
+    const byFold = new Map<number, ChangeBlock>()
+    let top: ChangeBlock | undefined
+    const items = folded()
+    if (props.hunks && items) for (const block of changeBlocks(items)) { if (block.anchor === null) top = block; else byFold.set(block.anchor, block) }
+    return { byFold, top }
+  })
   const total = () => folded()?.length ?? allLines().length
   const lines = createMemo(() => showAll() ? allLines() : allLines().slice(0, MAX_ROWS))
   const items = createMemo(() => { const all = folded() ?? []; return showAll() ? all : all.slice(0, MAX_ROWS) })
@@ -201,18 +241,20 @@ export function DiffPatch(props: { patch: string; path: string; fold?: DiffFoldC
             when={split()}
             fallback={
               <div class="diff-grid diff-grid-stacked">
+                <Show when={blocks().top}>{(block) => <div class="diff-hunk-row diff-hunk-top"><HunkComment block={block()} hunks={props.hunks!} path={props.path} /></div>}</Show>
                 <For each={items()}>
                   {(item) => item.kind === 'fold'
-                    ? <FoldRow fold={item.fold} controls={controls()} path={props.path} />
+                    ? <FoldWithHunk fold={item.fold} controls={controls()} path={props.path} block={blocks().byFold.get(item.fold.key)} hunks={props.hunks} />
                     : <StackedLine line={item.line} select={props.select} />}
                 </For>
               </div>
             }
           >
             <div class="diff-grid diff-grid-split">
+              <Show when={blocks().top}>{(block) => <div class="diff-hunk-row diff-hunk-top"><HunkComment block={block()} hunks={props.hunks!} path={props.path} /></div>}</Show>
               <For each={splitItems(items())}>
                 {(item) => item.kind === 'fold'
-                  ? <FoldRow fold={item.fold} controls={controls()} path={props.path} />
+                  ? <FoldWithHunk fold={item.fold} controls={controls()} path={props.path} block={blocks().byFold.get(item.fold.key)} hunks={props.hunks} />
                   : (
                     <Show when={!item.row.full} fallback={<FullRow line={item.row.full!} />}>
                       <DiffCell line={item.row.left} side="old" select={props.select} />

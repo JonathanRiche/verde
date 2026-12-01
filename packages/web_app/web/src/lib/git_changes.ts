@@ -1,6 +1,7 @@
 /**
- * Per-chat git change review and user-initiated commits (daemon
- * `git.changes.*`, see headless git_changes_protocol.zig). Summaries live in
+ * Per-chat git change review, user-initiated commits, and opening a GitHub
+ * pull request for a pushed branch (daemon `git.changes.*`, see headless
+ * git_changes_protocol.zig). Summaries live in
  * their own small slice so chip/dot refreshes never rebuild the projection.
  * Nothing here commits without an explicit click.
  */
@@ -53,6 +54,11 @@ export interface RepoStatus {
   ahead: number
   behind: number
   has_remote: boolean
+  /// The push remote is on GitHub (`git.changes.status` only).
+  github?: boolean
+  /// Commits on HEAD the remote default branch lacks (`git.changes.status`
+  /// only; null when unknown).
+  ahead_of_default?: number | null
 }
 export interface StatusResult { workspace_id: string; local_thread_id: string; repos: RepoStatus[] }
 
@@ -129,7 +135,12 @@ export function parseStatusResult(value: unknown): StatusResult | null {
   const root = value as Record<string, unknown> | null
   if (!root || typeof root !== 'object' || typeof root.local_thread_id !== 'string') return null
   const repos = (Array.isArray(root.repos) ? root.repos : []).flatMap((repo: Record<string, unknown>) =>
-    repo && typeof repo.root === 'string' && repo.root ? [parseRepoStatus(repo as Record<string, unknown> & { root: string })] : [])
+    repo && typeof repo.root === 'string' && repo.root ? [{
+      ...parseRepoStatus(repo as Record<string, unknown> & { root: string }),
+      // Pull request facts are only filled by git.changes.status.
+      github: repo.github === true,
+      ahead_of_default: typeof repo.ahead_of_default === 'number' ? num(repo.ahead_of_default) : null,
+    }] : [])
   return { workspace_id: str(root.workspace_id), local_thread_id: root.local_thread_id, repos }
 }
 
@@ -451,7 +462,9 @@ export function selectedTotals(review: ReviewResult | null, ticks: Ticks): { fil
 
 // ---- Header split button ---------------------------------------------------
 
-export type GitAction = 'commit' | 'commit_and_push' | 'push' | 'pull_push'
+export type GitAction = 'commit' | 'commit_and_push' | 'push' | 'pull_push' | 'pull_request' | 'open_pull_request'
+/// The menu's pull request row: hidden, Create pull request…, or Open pull request.
+export type PrMenu = 'hidden' | 'create' | 'open'
 export interface GitMenuItem { action: GitAction; label: string; disabled: boolean }
 export interface GitActionState {
   visible: boolean
@@ -489,6 +502,7 @@ export function gitActionState(input: {
   pending?: ReadonlySet<string>
   /// Roots whose last push was rejected.
   rejected?: ReadonlySet<string>
+  pull_request?: PrMenu
 }): GitActionState {
   const status = input.status ?? null
   const files = input.summary?.files ?? 0
@@ -505,6 +519,8 @@ export function gitActionState(input: {
   ]
   if (anyPush.length) menu.push({ action: 'push', label: ahead > 0 ? `Push ${ahead} ${ahead === 1 ? 'commit' : 'commits'}` : 'Push', disabled: false })
   if (rejected) menu.push({ action: 'pull_push', label: 'Pull & push', disabled: false })
+  if (input.pull_request === 'create') menu.push({ action: 'pull_request', label: 'Create pull request\u2026', disabled: false })
+  if (input.pull_request === 'open') menu.push({ action: 'open_pull_request', label: 'Open pull request', disabled: false })
 
   if (files > 0) {
     const primary: CommitAction = input.defaultAction === 'commit_and_push' && hasRemote ? 'commit_and_push' : 'commit'
@@ -725,6 +741,166 @@ export function isCommitShortcut(event: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 
   return event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing
 }
 
+// ---- Pull requests (git.changes.pr_*) ----------------------------------------
+// Mirrors desktop git_changes_controller.zig / commit_sheet.zig PR mode; keep
+// the wording identical.
+
+export interface PullRequest { number: number; url: string; title: string; draft: boolean }
+export interface PrPrepareResult {
+  root: string
+  name: string
+  branch: string
+  /// Base branch the PR targets (the remote default branch).
+  base: string
+  /// `owner/repo` on GitHub.
+  repository: string
+  commits: number
+  /// Commit subjects, oldest first.
+  subjects: string[]
+  /// Fallback text built from the commits.
+  title: string
+  body: string
+  /// The PR already open for `branch`; shown instead of creating.
+  existing: PullRequest | null
+}
+export interface PrCreateResult { root: string; branch: string; base: string; pull_request: PullRequest; existing: boolean }
+
+export function parsePullRequest(value: unknown): PullRequest | null {
+  const row = value as Record<string, unknown> | null
+  if (!row || typeof row !== 'object' || typeof row.url !== 'string' || !row.url || typeof row.number !== 'number') return null
+  return { number: num(row.number), url: row.url, title: str(row.title), draft: row.draft === true }
+}
+
+export function parsePrPrepare(value: unknown): PrPrepareResult | null {
+  const root = value as Record<string, unknown> | null
+  if (!root || typeof root !== 'object' || typeof root.root !== 'string' || !root.root || typeof root.branch !== 'string') return null
+  return {
+    root: root.root, name: str(root.name) || repoName(root.root), branch: root.branch, base: str(root.base), repository: str(root.repository),
+    commits: num(root.commits),
+    subjects: (Array.isArray(root.subjects) ? root.subjects : []).filter((subject): subject is string => typeof subject === 'string'),
+    title: str(root.title), body: str(root.body), existing: parsePullRequest(root.existing),
+  }
+}
+
+export function parsePrCreate(value: unknown): PrCreateResult | null {
+  const root = value as Record<string, unknown> | null
+  const pull_request = root && typeof root === 'object' ? parsePullRequest(root.pull_request) : null
+  if (!root || !pull_request) return null
+  return { root: str(root.root), branch: str(root.branch), base: str(root.base), pull_request, existing: root.existing === true }
+}
+
+/// A pushed GitHub feature branch with commits its default branch lacks:
+/// where "Create pull request" applies. Status facts only; the daemon
+/// re-checks and finds a PR that is already open.
+export function prEligible(repo: RepoStatus): boolean {
+  if (!repo.github || repo.is_default_branch) return false
+  if (!repo.branch || !repo.upstream || repo.ahead > 0) return false
+  return (repo.ahead_of_default ?? 0) > 0
+}
+
+export function prCandidate(repos: readonly RepoStatus[]): RepoStatus | null {
+  return repos.find(prEligible) ?? null
+}
+
+/// After a push landed on `branch`: offer Create PR when the repository is on
+/// GitHub and `branch` is not its default (`branch_created`: a commit onto a
+/// new branch made from the default one). `repo` is the status cached before
+/// the push.
+export function prOfferAfterPush(repo: RepoStatus | null | undefined, branch: string | null | undefined, branch_created: boolean): boolean {
+  if (!repo?.github || !branch) return false
+  if (branch_created) return true
+  if (!repo.default_branch) return !repo.is_default_branch
+  return branch !== repo.default_branch
+}
+
+const trimPr = (value: string, chars = ' \t\r\n'): string => {
+  let start = 0, end = value.length
+  while (start < end && chars.includes(value[start])) start += 1
+  while (end > start && chars.includes(value[end - 1])) end -= 1
+  return value.slice(start, end)
+}
+
+/// The dialog edits one text like a commit message: the first line is the
+/// title, the rest (after blank lines) the body.
+export function splitPrText(text: string): { title: string; body: string } {
+  const trimmed = trimPr(text)
+  const newline = trimmed.indexOf('\n')
+  const end = newline < 0 ? trimmed.length : newline
+  return { title: trimPr(trimmed.slice(0, end), ' \t\r'), body: trimPr(trimmed.slice(end)) }
+}
+
+/// Title, blank line, body (or just the title).
+export function joinPrText(title: string, body: string): string {
+  const clean_body = trimPr(body)
+  return clean_body ? `${trimPr(title)}\n\n${clean_body}` : trimPr(title)
+}
+
+/// Headline of the dialog's result.
+export function prOutcomeTitle(pr: Pick<PullRequest, 'number' | 'draft'>, existing: boolean): string {
+  return existing ? `Pull request #${pr.number} is already open` : `Opened ${pr.draft ? 'draft ' : ''}pull request #${pr.number}`
+}
+
+/// The daemon's one-line message for each pull request error, verbatim; an
+/// older daemon without `git.changes.pr_*` asks for a restart.
+export function prErrorText(code: string | undefined, message: string | undefined): string {
+  if (code === 'method_not_found' || code === 'unknown_method' || code === 'unsupported') {
+    return 'Restart Verde to open pull requests (the running daemon is older than this app).'
+  }
+  return message || 'Could not reach GitHub.'
+}
+
+export const PR_SUBTITLE = 'Opens a pull request on GitHub with the GitHub CLI. The first line is the title; leave the box blank to use the suggested text.'
+export const PR_RESULT_SUBTITLE = 'Select the link to copy it, or open it in your browser.'
+export const PR_FROM_COMMITS = 'From commits'
+export const PR_MESSAGE_FAILED = 'From commits · couldn\'t write one'
+
+export type PrPhase = 'loading' | 'ready' | 'load_error' | 'result'
+/// `creating` / `pending` hold `draft` while a create runs or waits for text.
+export interface PrButtonState { phase: PrPhase; creating: boolean | null; pending: boolean | null }
+
+export function prPrimaryLabel(state: PrButtonState): string {
+  switch (state.phase) {
+    case 'ready':
+      if (state.creating !== null) return state.creating ? 'Create pull request' : 'Creating…'
+      if (state.pending !== null) return state.pending ? 'Create pull request' : 'Writing…'
+      return 'Create pull request'
+    case 'result': return 'Open in browser'
+    case 'load_error': return 'Retry'
+    default: return ''
+  }
+}
+
+export function prAlternateLabel(state: PrButtonState): string {
+  switch (state.phase) {
+    case 'ready':
+      if (state.creating !== null) return state.creating ? 'Creating draft…' : 'Create draft'
+      if (state.pending !== null) return state.pending ? 'Writing…' : 'Create draft'
+      return 'Create draft'
+    case 'result': return 'Copy link'
+    default: return ''
+  }
+}
+
+/// Card lines for the commits: the newest three, the first prefixed with how
+/// many earlier ones are not shown.
+export function prSubjectLines(subjects: readonly string[], max = 3): string[] {
+  const shown = subjects.slice(Math.max(0, subjects.length - max))
+  const more = subjects.length - shown.length
+  return shown.map((subject, index) => (index === 0 && more > 0 ? `… ${more} earlier · ${subject}` : `• ${subject}`))
+}
+
+/// `owner/repo · 3 commits ahead`.
+export const prRepoLine = (prepared: Pick<PrPrepareResult, 'repository' | 'commits'>): string =>
+  `${prepared.repository} · ${prepared.commits} commit${prepared.commits === 1 ? '' : 's'} ahead`
+
+/// Success toasts that offer Create PR stay up longer so the button can be used.
+export const GIT_TOAST_MS = 5000
+export const GIT_TOAST_PR_MS = 15000
+export function toastHoldMs(toast: Pick<GitToast, 'tone' | 'action'>): number | null {
+  if (!toastAutoDismisses(toast.tone)) return null
+  return toast.action?.pr ? GIT_TOAST_PR_MS : GIT_TOAST_MS
+}
+
 // ---- Reactive slice --------------------------------------------------------
 
 export interface GitRoute { workspace_id: string; local_thread_id: string; repository_id: string; relative_cwd: string | null }
@@ -748,7 +924,8 @@ const requestId = () => `push-${Date.now().toString(36)}-${Math.random().toStrin
 
 export interface GitToast extends Omit<GitToastContent, 'pull_push_root'> {
   id: number
-  action?: { label: string; run: () => void }
+  /// `pr`: the Create PR offer after a push (the toast holds longer).
+  action?: { label: string; run: () => void; pr?: boolean }
 }
 
 /// Success and info toasts dismiss themselves; the rest wait for the user.
@@ -778,8 +955,11 @@ export function createGitChanges<Pane>(deps: {
   /// and alongside its workspace's summary refreshes; there is no polling.
   focusedPane?: () => Pane | null
   /// After a push or pull & push: the daemon rewrites the chat's commit rows
-  /// (` · pushed`, remote link), so the transcript is refetched.
+  /// (` · pushed`, remote link), so the transcript is refetched. Also after a
+  /// pull request is opened (the daemon appends a row).
   afterPush?: (pane: Pane) => void
+  /// Opens a pull request page (http/https only) in a new browser tab.
+  openUrl?: (url: string) => void
 }) {
   const [summaries, setSummaries] = createSignal<Record<string, WorkspaceChangeSummary>>({})
   let disabled = false
@@ -896,7 +1076,7 @@ export function createGitChanges<Pane>(deps: {
     const id = deps.route(pane)?.local_thread_id ?? null
     return gitActionState({
       summary: summaryForThread(id), status: statusForThread(id), defaultAction: deps.defaultAction(),
-      pending: pending(), rejected: rejected(),
+      pending: pending(), rejected: rejected(), pull_request: prMenu(id),
     })
   }
   const actionRunning = (pane: Pane) => {
@@ -907,7 +1087,7 @@ export function createGitChanges<Pane>(deps: {
   // ---- Toast ----
   const [toast, setToast] = createSignal<GitToast | null>(null)
   let toastId = 0
-  type ToastAction = { label: string; run: () => void }
+  type ToastAction = { label: string; run: () => void; pr?: boolean }
   const showToast = (content: GitToastContent, action?: ToastAction) => {
     const { pull_push_root: _root, ...rest } = content
     setToast({ ...rest, id: ++toastId, action })
@@ -1129,7 +1309,7 @@ export function createGitChanges<Pane>(deps: {
         setPending((prev) => new Set(prev).add(repoKey(repo.root, repo.branch as string)))
       }
     }
-    showOutcome(pane, workspace_id, outcome)
+    showOutcome(pane, workspace_id, outcome, prOfferAfterCommit(pane, repos))
     afterAction(pane, workspace_id)
   }
 
@@ -1313,7 +1493,10 @@ export function createGitChanges<Pane>(deps: {
           outcomes.push({ target, push: 'failed', message: err instanceof Error ? err.message : null })
         }
       }
-      showOutcome(pane, route.workspace_id, pushToast(outcomes))
+      const single = outcomes.length === 1 && outcomes[0].push === 'pushed' ? outcomes[0].target : null
+      const cached = single ? statusForThread(route.local_thread_id)?.repos.find((repo) => repo.root === single.root) : null
+      const offer = single && prOfferAfterPush(cached, single.branch, false) ? prOffer(pane, single.root) : undefined
+      showOutcome(pane, route.workspace_id, pushToast(outcomes), offer)
     } finally {
       setRunning(null)
       afterAction(pane, route.workspace_id, true)
@@ -1335,6 +1518,238 @@ export function createGitChanges<Pane>(deps: {
     return commitCardPushable(notice, statusForThread(id), pending())
   }
 
+  // ---- Create pull request dialog (git.changes.pr_*) ----
+  // Desktop parity (commit_sheet.zig PR mode): pr_prepare → the text from the
+  // commits, replaced by pr_message's when it lands (what the user typed
+  // stays; ↻ clears it); one box whose first line is the title; Create or
+  // Create draft; the result shows the PR's URL.
+  interface PrDialog {
+    pane: Pane
+    /// Repository asked for; null lets the daemon pick (or say why not).
+    root: string | null
+    phase: PrPhase
+    prepared: PrPrepareResult | null
+    /// The PR shown in `result`, and whether it was already open.
+    shown: PullRequest | null
+    existing: boolean
+    error: string | null
+    /// Suggested text (placeholder): from the commits, then the model's.
+    generated: string
+    source: string | null
+    message_status: 'idle' | 'writing'
+    creating: boolean | null
+    pending: boolean | null
+  }
+  const [pr, setPr] = createSignal<PrDialog | null>(null)
+  /// What the user typed; empty creates with `generated`.
+  const [prText, setPrText] = createSignal('')
+  /// PRs this client opened or found, by chat, repository and branch, so
+  /// the menu offers Open instead of Create.
+  const [knownPrs, setKnownPrs] = createSignal<ReadonlyMap<string, string>>(new Map())
+  const KNOWN_PR_LIMIT = 16
+  const knownKey = (thread: string, root: string, branch: string) => `${thread}\u0000${root}\u0000${branch}`
+  let prGeneration = 0
+  let prMessageGeneration = 0
+
+  const patchPr = (patch: Partial<PrDialog>) => setPr((prev) => (prev ? { ...prev, ...patch } : prev))
+  const prLocked = () => { const current = pr(); return !!current && (current.creating !== null || current.pending !== null) }
+
+  const rememberPr = (thread: string, root: string, branch: string, url: string) => setKnownPrs((prev) => {
+    const next = new Map(prev)
+    next.delete(knownKey(thread, root, branch))
+    next.set(knownKey(thread, root, branch), url)
+    while (next.size > KNOWN_PR_LIMIT) next.delete(next.keys().next().value as string)
+    return next
+  })
+  const knownPr = (thread: string, repos: readonly RepoStatus[]): string | null => {
+    for (const repo of repos) {
+      const url = repo.branch ? knownPrs().get(knownKey(thread, repo.root, repo.branch)) : undefined
+      if (url) return url
+    }
+    return null
+  }
+  /// The header menu's pull request row for a chat.
+  const prMenu = (thread_id: string | null | undefined): PrMenu => {
+    const status = statusForThread(thread_id)
+    if (!thread_id || !status) return 'hidden'
+    if (knownPr(thread_id, status.repos)) return 'open'
+    return prCandidate(status.repos) ? 'create' : 'hidden'
+  }
+
+  const openUrl = (url: string) => {
+    const safe = commitWebUrl(url)
+    if (!safe) return
+    if (deps.openUrl) deps.openUrl(safe.url)
+    else window.open(safe.url, '_blank', 'noopener,noreferrer')
+  }
+  const openPrUrl = () => { const shown = pr()?.shown; if (shown) openUrl(shown.url) }
+
+  /// Toast button after a push landed on a GitHub feature branch.
+  const prOffer = (pane: Pane, root: string): ToastAction => ({ label: 'Create PR', pr: true, run: () => openPullRequest(pane, root) })
+  /// A commit whose one repository was pushed to a GitHub feature branch.
+  const prOfferAfterCommit = (pane: Pane, repos: RepoCommit[]): ToastAction | undefined => {
+    if (repos.length !== 1 || repos[0].push !== 'pushed') return undefined
+    const repo = repos[0]
+    const cached = statusForThread(deps.route(pane)?.local_thread_id)?.repos.find((row) => row.root === repo.root)
+    return prOfferAfterPush(cached, repo.branch, repo.branch_created === true) ? prOffer(pane, repo.root) : undefined
+  }
+
+  /// Header menu / palette: open the PR already known for the chat's
+  /// branch, else the dialog for its eligible repository (or let the daemon
+  /// pick and say why not).
+  const startPullRequest = (pane: Pane) => {
+    const route = deps.route(pane)
+    const status = statusForThread(route?.local_thread_id)
+    if (route && status) {
+      const known = knownPr(route.local_thread_id, status.repos)
+      if (known) { openUrl(known); return }
+      const repo = prCandidate(status.repos)
+      if (repo) { openPullRequest(pane, repo.root); return }
+    }
+    openPullRequest(pane, null)
+  }
+
+  const openPullRequest = (pane: Pane, root: string | null) => {
+    if (!deps.route(pane)) { showToast(toastContent('info', 'This chat has no saved changes yet.')); return }
+    if (running()) { showToast(toastContent('info', 'Another git action is still running.')); return }
+    if (sheetPane()) closeSheet()
+    prGeneration += 1
+    prMessageGeneration += 1
+    batch(() => {
+      setPr({
+        pane, root, phase: 'loading', prepared: null, shown: null, existing: false, error: null,
+        generated: '', source: null, message_status: 'idle', creating: null, pending: null,
+      })
+      setPrText('')
+      dismissToast()
+    })
+    void loadPrPrepare()
+  }
+
+  const closePullRequest = () => {
+    if (pr()?.creating != null) return // the result is on its way; stay up for it
+    prGeneration += 1
+    prMessageGeneration += 1
+    batch(() => { setPr(null); setPrText('') })
+  }
+
+  const showPrResult = (shown: PullRequest, existing: boolean) => {
+    const current = pr()
+    if (!current) return
+    batch(() => { patchPr({ phase: 'result', shown, existing, error: null, creating: null, pending: null }); setPrText('') })
+    const thread = deps.route(current.pane)?.local_thread_id
+    if (thread && current.prepared) rememberPr(thread, current.prepared.root, current.prepared.branch, shown.url)
+  }
+
+  async function loadPrPrepare() {
+    const current = pr()
+    const route = current ? deps.route(current.pane) : null
+    if (!current || !route) return
+    const gen = ++prGeneration
+    prMessageGeneration += 1
+    patchPr({ phase: 'loading', error: null, message_status: 'idle' })
+    try {
+      const response = await deps.paneCall(current.pane, 'git.changes.pr_prepare', current.root ? { ...route, root: current.root } : route)
+      if (gen !== prGeneration) return
+      const failure = rpcError(response)
+      const prepared = failure ? null : parsePrPrepare(unwrapResult(response))
+      if (!prepared) {
+        patchPr({ phase: 'load_error', error: failure ? prErrorText(failure.code, failure.message) : 'The daemon returned an unexpected response.' })
+        return
+      }
+      patchPr({ prepared })
+      if (prepared.existing) { showPrResult(prepared.existing, true); return }
+      patchPr({ phase: 'ready', generated: joinPrText(prepared.title, prepared.body), source: PR_FROM_COMMITS })
+      void requestPrMessage(false)
+    } catch (err) {
+      if (gen === prGeneration) patchPr({ phase: 'load_error', error: prErrorText(undefined, err instanceof Error ? err.message : undefined) })
+    }
+  }
+
+  /// Asks the model for a title and description; the text from the commits
+  /// stays as the placeholder until (and unless) it lands. ↻ (`explicit`)
+  /// also clears what the user typed.
+  async function requestPrMessage(explicit: boolean) {
+    const current = pr()
+    const route = current ? deps.route(current.pane) : null
+    if (!current || !route || !current.prepared || current.phase !== 'ready' || current.creating !== null) return
+    if (explicit && current.message_status === 'writing') return
+    const gen = prGeneration
+    const request = ++prMessageGeneration
+    patchPr({ message_status: 'writing', ...(explicit ? { error: null } : {}) })
+    let failure: { code?: string; message?: string } | null = null
+    let written: { title: string; body: string; source: string } | null = null
+    try {
+      const response = await deps.paneCall(current.pane, 'git.changes.pr_message', {
+        workspace_id: route.workspace_id, root: current.prepared.root, local_thread_id: route.local_thread_id,
+      })
+      failure = rpcError(response)
+      const result = failure ? null : unwrapResult<{ title?: unknown; body?: unknown; provider?: unknown; model?: unknown }>(response)
+      if (result && typeof result.title === 'string' && result.title.trim()) {
+        const provider = str(result.provider)
+        const model = str(result.model)
+        written = { title: result.title, body: str(result.body), source: `${provider}${model ? ` · ${model}` : ''}` }
+      }
+    } catch (err) {
+      failure = { message: err instanceof Error ? err.message : undefined }
+    }
+    if (gen !== prGeneration || request !== prMessageGeneration) return
+    batch(() => {
+      if (written) {
+        patchPr({ generated: joinPrText(written.title, written.body), source: written.source || null, message_status: 'idle' })
+        if (explicit) setPrText('')
+      } else {
+        // The text from the commits stays; say why it was not replaced.
+        patchPr({ source: PR_MESSAGE_FAILED, message_status: 'idle', ...(explicit ? { error: prErrorText(failure?.code, failure?.message) } : {}) })
+      }
+    })
+    const waiting = pr()?.pending
+    if (waiting != null) void sendPrCreate(waiting)
+  }
+
+  /// Create pull request (or draft). An empty box uses the suggested text,
+  /// waiting for the model's while it is being written.
+  const createPullRequest = (draft: boolean) => {
+    const current = pr()
+    if (!current || current.phase !== 'ready' || prLocked()) return
+    patchPr({ error: null })
+    if (!prText().trim() && current.message_status === 'writing') { patchPr({ pending: draft }); return }
+    void sendPrCreate(draft)
+  }
+
+  async function sendPrCreate(draft: boolean) {
+    const current = pr()
+    const route = current ? deps.route(current.pane) : null
+    patchPr({ pending: null })
+    if (!current || !route || !current.prepared) return
+    const text = splitPrText(effectiveCommitMessage(prText(), current.generated))
+    if (!text.title) { patchPr({ error: 'Write a title on the first line.' }); return }
+    const gen = prGeneration
+    patchPr({ creating: draft, error: null })
+    showProgress('Creating pull request…')
+    try {
+      const response = await deps.paneCall(current.pane, 'git.changes.pr_create', {
+        workspace_id: route.workspace_id, root: current.prepared.root, local_thread_id: route.local_thread_id,
+        title: text.title, body: text.body, draft,
+      })
+      const failure = rpcError(response)
+      const result = failure ? null : parsePrCreate(unwrapResult(response))
+      if (gen !== prGeneration) return
+      dismissToast()
+      if (!result) {
+        patchPr({ creating: null, error: failure ? prErrorText(failure.code, failure.message) : 'The daemon returned an unexpected response.' })
+        return
+      }
+      showPrResult(result.pull_request, result.existing)
+      if (!result.existing) deps.afterPush?.(current.pane)
+      void refreshStatus(current.pane)
+    } catch (err) {
+      if (gen !== prGeneration) return
+      dismissToast()
+      patchPr({ creating: null, error: prErrorText(undefined, err instanceof Error ? err.message : undefined) })
+    }
+  }
+
   /// Header button / menu dispatch. The primary Commit runs the quick path;
   /// the menu's Commit… opens the dialog.
   const runAction = (pane: Pane, action: GitAction, source: 'primary' | 'menu' = 'menu') => {
@@ -1343,6 +1758,7 @@ export function createGitChanges<Pane>(deps: {
       case 'commit_and_push': void commitAndPush(pane); return
       case 'push': void push(pane, source === 'menu'); return
       case 'pull_push': pullPushRejected(pane); return
+      case 'pull_request': case 'open_pull_request': startPullRequest(pane); return
     }
   }
 
@@ -1356,6 +1772,8 @@ export function createGitChanges<Pane>(deps: {
     messageStatus, messageSource, regenerateMessage: () => generateMessage(true),
     busy, error, openSheet, closeSheet, reloadReview: () => loadReview(false), commit,
     toast, dismissToast,
+    pr, prText, setPrText, prLocked, prMenu, startPullRequest, openPullRequest, closePullRequest, reloadPullRequest: () => loadPrPrepare(),
+    regeneratePrMessage: () => requestPrMessage(true), createPullRequest, openPrUrl,
   }
 }
 

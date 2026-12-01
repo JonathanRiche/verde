@@ -639,6 +639,9 @@ export function LinePrompt(props: {
   displayPath: string
   onClose: () => void
   onSent: (chat: string) => void
+  /// Diff selections can also start a draft in the owning chat's composer
+  /// instead of sending (Comment, or Shift+Enter); gets what was typed here.
+  onComment?: (typed: string) => void
 }) {
   const chats = createMemo(() => store.openPanes().filter((pane): pane is LivePane & { thread_id: string } =>
     pane.kind === 'chat' && !!pane.thread_id && !isSubagentThreadId(pane.thread_id) && pane.workspace_id === props.workspaceId))
@@ -699,7 +702,10 @@ export function LinePrompt(props: {
           value={text()}
           onInput={(event) => { setText(event.currentTarget.value); setError('') }}
           onKeyDown={(event) => {
-            if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); void send() }
+            if (event.key !== 'Enter' || event.isComposing) return
+            // Desktop parity: Enter asks, Shift+Enter comments (when offered).
+            if (!event.shiftKey) { event.preventDefault(); void send() }
+            else if (props.onComment && !event.ctrlKey && !event.metaKey && !event.altKey) { event.preventDefault(); props.onComment(text()) }
           }}
         />
         <Show when={error()}>{(message) => <p role="alert" class="mt-1.5 text-[12px] text-[var(--danger)]">{message()}</p>}</Show>
@@ -716,6 +722,19 @@ export function LinePrompt(props: {
             >
               <For each={chats()}>{(pane) => <option value={String(pane.pane_id)}>{store.paneTitle(pane)}</option>}</For>
             </select>
+          </Show>
+          <Show when={props.onComment}>
+            {(comment) => (
+              <button
+                type="button"
+                class="flex h-7 shrink-0 items-center gap-1.5 rounded-[6px] border border-[color-mix(in_srgb,var(--accent)_55%,var(--border-muted))] px-2.5 text-[12px] text-[var(--text)] hover:bg-[var(--accent-hover)]"
+                title="Comment on these lines in the composer of the chat that made the change (Shift+Enter)"
+                onClick={() => comment()(text())}
+              >
+                <Icon name="chat" class="h-3.5 w-3.5" />
+                Comment
+              </button>
+            )}
           </Show>
           <button
             type="button"

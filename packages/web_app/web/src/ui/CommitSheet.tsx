@@ -1,7 +1,8 @@
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup } from 'solid-js'
 
 import {
-  canSelectHunks, commitButtonLabel, commitSubject, fileKey, hunkTicked, isCommitShortcut, normalizeTick, ownershipLabel, toastAutoDismisses, toggleFileTick, toggleHunkTick,
+  PR_RESULT_SUBTITLE, PR_SUBTITLE, canSelectHunks, commitButtonLabel, commitSubject, commitWebUrl, fileKey, hunkTicked, isCommitShortcut, normalizeTick,
+  ownershipLabel, prAlternateLabel, prOutcomeTitle, prPrimaryLabel, prRepoLine, prSubjectLines, toastAutoDismisses, toastHoldMs, toggleFileTick, toggleHunkTick,
   type CommitAction, type GitToastTone, type Ownership, type ReviewFile, type ReviewRepo,
 } from '../lib/git_changes'
 import { store } from '../lib/store'
@@ -11,11 +12,13 @@ import { Icon, Spinner } from './Icons'
 const git = store.gitChanges
 const OWNERSHIP_TAGS: Record<Ownership, string> = { mine: '', shared: 'Shared', unclear: 'Unclear', unassigned: 'Unassigned' }
 
-/// Commit dialog, default-branch confirm, and the result toast; mounted once by App.
+/// Commit dialog, Create pull request dialog, default-branch confirm, and the
+/// result toast; mounted once by App.
 export function GitChangesLayer() {
   return (
     <>
       <CommitSheet />
+      <PullRequestSheet />
       <DefaultBranchConfirm />
       <GitToast />
     </>
@@ -75,6 +78,7 @@ function trapModal(panel: () => HTMLElement | undefined, onEscape: () => void, o
 
 const PRIMARY_BUTTON = 'h-9 rounded-[7px] bg-[var(--accent)] px-4 text-[13px] font-bold text-[#0d1213] hover:bg-[var(--accent-hi)] disabled:cursor-not-allowed disabled:opacity-40'
 const SECONDARY_BUTTON = 'h-9 rounded-[7px] border border-[var(--border-muted)] px-3 text-[13px] text-[var(--text)] hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-40'
+const CLOSE_BUTTON = 'grid h-8 w-8 shrink-0 place-items-center rounded-[7px] text-[var(--text-muted)] hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-40'
 
 function CommitSheet() {
   let panel: HTMLDivElement | undefined
@@ -246,6 +250,185 @@ function CommitSheet() {
   )
 }
 
+/// "Create pull request": the commit dialog's chrome around `git.changes.pr_*`
+/// (desktop commit_sheet.zig PR mode). One box, first line the title; the
+/// result shows the PR's URL as selectable text with Copy link and Open.
+function PullRequestSheet() {
+  let panel: HTMLDivElement | undefined
+  let link: HTMLInputElement | undefined
+  // Keyed on open/closed only so phase changes never remount or move focus.
+  const open = createMemo(() => git.pr() !== null)
+  const state = () => git.pr()
+  const phase = () => state()?.phase ?? 'loading'
+  const creating = () => state()?.creating != null
+  const buttons = () => ({ phase: phase(), creating: state()?.creating ?? null, pending: state()?.pending ?? null })
+  const url = () => commitWebUrl(state()?.shown?.url ?? '')?.url ?? state()?.shown?.url ?? ''
+  const submit = () => { if (phase() === 'ready') git.createPullRequest(false) }
+
+  createEffect(() => {
+    if (!open()) return
+    queueMicrotask(() => panel?.focus())
+    trapModal(() => panel, () => git.closePullRequest(), submit)
+  })
+  // The result lands with its link focused and selected, ready to copy.
+  createEffect(on(phase, (next) => { if (next === 'result') queueMicrotask(() => { link?.focus(); link?.select() }) }, { defer: true }))
+
+  const copyLink = async () => {
+    const value = url()
+    if (!value) return
+    let copied = false
+    try {
+      await navigator.clipboard.writeText(value)
+      copied = true
+    } catch {
+      // Insecure origins have no async clipboard: copy the selected field.
+      link?.focus()
+      link?.select()
+      try { copied = document.execCommand('copy') } catch { copied = false }
+    }
+    store.setNotice(copied ? 'Copied pull request link.' : 'Could not copy the link.')
+  }
+  /// Tab in an empty box copies the suggestion in for editing.
+  const onMessageKey = (event: KeyboardEvent & { currentTarget: HTMLTextAreaElement }) => {
+    const suggestion = state()?.generated
+    if (event.key !== 'Tab' || event.shiftKey || event.currentTarget.value || !suggestion) return
+    event.preventDefault()
+    git.setPrText(suggestion)
+  }
+
+  return (
+    <Show when={open()}>
+      <div class="anim-fade absolute inset-0 z-40 bg-black/55" onClick={() => git.closePullRequest()}>
+        <div
+          class="anim-pop absolute top-12 left-1/2 flex max-h-[calc(100%-4rem)] w-[40rem] max-w-[calc(100vw-2rem)] -translate-x-1/2 flex-col rounded-[12px] border border-[var(--border-muted)] bg-[var(--panel)] outline-none max-md:top-auto max-md:right-3 max-md:bottom-[calc(0.75rem+var(--safe-bottom))] max-md:left-3 max-md:max-h-[calc(100%-1.5rem-var(--safe-top)-var(--safe-bottom))] max-md:w-auto max-md:translate-x-0 max-md:rounded-[14px]"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="pr-sheet-title"
+          aria-describedby="pr-sheet-subtitle"
+          aria-busy={phase() === 'loading' || creating()}
+          tabindex="-1"
+          ref={(node) => { panel = node }}
+          onClick={(event) => event.stopPropagation()}
+        >
+          <div class="flex shrink-0 items-start gap-3 px-5 pt-4 pb-2">
+            <div class="min-w-0 flex-1">
+              <div id="pr-sheet-title" class="text-[16px] font-medium">Create pull request</div>
+              <div id="pr-sheet-subtitle" class="mt-0.5 text-[12.5px] text-[var(--text-muted)]">{phase() === 'result' ? PR_RESULT_SUBTITLE : PR_SUBTITLE}</div>
+            </div>
+            <button type="button" class={CLOSE_BUTTON} aria-label="Close" disabled={creating()} onClick={() => git.closePullRequest()}>✕</button>
+          </div>
+
+          <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 py-2 scrollbar-thin">
+            <div class="min-h-[6.5rem] rounded-[10px] border border-[var(--border-muted)] bg-[color-mix(in_srgb,var(--panel-alt)_55%,transparent)] px-3.5 py-2.5 text-[13px]">
+              <Show when={phase() === 'loading'}>
+                <p role="status" class="py-6 text-center text-[13px] text-[var(--text-subtle)]">Checking the branch and GitHub…</p>
+              </Show>
+              <Show when={phase() === 'load_error'}>
+                <p role="alert" class="py-6 text-center text-[13px] break-words text-[var(--warning)]">{state()?.error ?? 'Couldn\'t prepare a pull request.'}</p>
+              </Show>
+              <Show when={phase() === 'ready' ? state()?.prepared : null}>
+                {(prepared) => (
+                  <>
+                    <div class="mono truncate font-bold text-[var(--text)]" title={`${prepared().branch} → ${prepared().base}`}>{prepared().branch} → {prepared().base}</div>
+                    <div class="mt-1 truncate text-[12.5px] text-[var(--text-muted)]">{prRepoLine(prepared())}</div>
+                    <ul class="mt-1 space-y-0.5 text-[12.5px] text-[var(--text-subtle)]">
+                      <For each={prSubjectLines(prepared().subjects)}>{(line) => <li class="truncate" title={line}>{line}</li>}</For>
+                    </ul>
+                  </>
+                )}
+              </Show>
+              <Show when={phase() === 'result' ? state()?.shown : null}>
+                {(shown) => (
+                  <>
+                    <div class="truncate font-bold text-[var(--text)]">{prOutcomeTitle(shown(), state()?.existing ?? false)}</div>
+                    <Show when={shown().title}><div class="mt-1 truncate text-[12.5px] text-[var(--text-muted)]" title={shown().title}>{shown().title}</div></Show>
+                    <Show when={state()?.prepared}>
+                      {(prepared) => <div class="mono mt-1 truncate text-[12px] text-[var(--text-subtle)]">{prepared().branch} → {prepared().base} · {prepared().repository}</div>}
+                    </Show>
+                  </>
+                )}
+              </Show>
+            </div>
+
+            <Show when={phase() === 'ready'}>
+              <div class="mt-4 pb-1">
+                <div class="flex items-center justify-between gap-2">
+                  <label for="pr-sheet-message" class="text-[13px] font-medium">Title and description</label>
+                  <div class="flex min-w-0 items-center gap-2 text-[11.5px] text-[var(--text-subtle)]">
+                    <span class="truncate" role="status">{state()?.message_status === 'writing' ? 'Writing title and description…' : state()?.source ?? ''}</span>
+                    <button
+                      type="button"
+                      class="grid h-7 w-7 shrink-0 place-items-center rounded-[6px] text-[14px] text-[var(--text-muted)] hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-40"
+                      aria-label="Write the title and description again"
+                      title="Write the title and description again"
+                      disabled={state()?.message_status === 'writing' || git.prLocked()}
+                      onClick={() => void git.regeneratePrMessage()}
+                    >↻</button>
+                  </div>
+                </div>
+                <textarea
+                  id="pr-sheet-message"
+                  class="mono mt-1.5 block h-40 w-full resize-y rounded-[8px] border border-[var(--border-muted)] bg-[var(--chat-black)] px-3 py-2 text-[13px] leading-[1.45] text-[var(--text)] outline-none placeholder:text-[var(--text-subtle)] focus:border-[var(--accent)] disabled:opacity-60 max-md:h-28"
+                  placeholder={state()?.generated || 'Title on the first line, then a description'}
+                  value={git.prText()}
+                  disabled={git.prLocked()}
+                  onInput={(event) => git.setPrText(event.currentTarget.value)}
+                  onKeyDown={onMessageKey}
+                />
+              </div>
+            </Show>
+            <Show when={phase() === 'result'}>
+              <div class="mt-4 pb-1">
+                <label for="pr-sheet-link" class="text-[13px] font-medium">Link</label>
+                <input
+                  id="pr-sheet-link"
+                  ref={(node) => { link = node }}
+                  class="mono mt-1.5 block h-9 w-full rounded-[8px] border border-[var(--border-muted)] bg-[var(--chat-black)] px-3 text-[13px] text-[var(--text)] outline-none focus:border-[var(--accent)]"
+                  readonly
+                  value={url()}
+                  onFocus={(event) => event.currentTarget.select()}
+                />
+              </div>
+            </Show>
+            <Show when={phase() === 'ready' && state()?.error}>
+              <p role="alert" class="mt-2 text-[12.5px] break-words text-[var(--warning)]">{state()?.error}</p>
+            </Show>
+          </div>
+
+          <div class="flex shrink-0 flex-wrap items-center justify-end gap-2 px-5 pt-2 pb-4">
+            <Show when={phase() === 'ready'}>
+              <span class="mr-auto text-[12px] text-[var(--text-subtle)] max-md:hidden">Ctrl+Enter to create</span>
+            </Show>
+            <button type="button" class={SECONDARY_BUTTON} disabled={creating()} onClick={() => git.closePullRequest()}>{phase() === 'result' ? 'Done' : 'Cancel'}</button>
+            <Show when={phase() === 'ready'}>
+              <button type="button" class={SECONDARY_BUTTON} disabled={git.prLocked()} onClick={() => git.createPullRequest(true)}>{prAlternateLabel(buttons())}</button>
+              <button type="button" class={PRIMARY_BUTTON} disabled={git.prLocked()} onClick={submit}>{prPrimaryLabel(buttons())}</button>
+            </Show>
+            <Show when={phase() === 'result'}>
+              <button type="button" class={SECONDARY_BUTTON} onClick={() => void copyLink()}>{prAlternateLabel(buttons())}</button>
+              <Show when={commitWebUrl(url())} fallback={<button type="button" class={PRIMARY_BUTTON} disabled>{prPrimaryLabel(buttons())}</button>}>
+                {(safe) => (
+                  <a
+                    class={`${PRIMARY_BUTTON} inline-flex items-center`}
+                    href={safe().url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    tabindex="0"
+                    data-key-activate
+                  >{prPrimaryLabel(buttons())}</a>
+                )}
+              </Show>
+            </Show>
+            <Show when={phase() === 'load_error'}>
+              <button type="button" class={PRIMARY_BUTTON} onClick={() => void git.reloadPullRequest()}>{prPrimaryLabel(buttons())}</button>
+            </Show>
+          </div>
+        </div>
+      </div>
+    </Show>
+  )
+}
+
 /// "Commit & push to main?" — asked before the quick path lands on the default branch.
 function DefaultBranchConfirm() {
   let panel: HTMLDivElement | undefined
@@ -406,8 +589,6 @@ function FileRow(props: { root: string; file: ReviewFile }) {
   )
 }
 
-const GIT_TOAST_MS = 5000
-
 const TONE_COLOR: Record<GitToastTone, string> = {
   running: 'text-[var(--text-muted)]',
   success: 'text-[var(--diff-add)]',
@@ -438,8 +619,9 @@ function GitToneIcon(props: { tone: GitToastTone; class?: string }) {
 function GitToast() {
   createEffect(() => {
     const toast = git.toast()
-    if (!toast || !toastAutoDismisses(toast.tone)) return
-    const timer = setTimeout(() => { if (git.toast()?.id === toast.id) git.dismissToast() }, GIT_TOAST_MS)
+    const hold = toast ? toastHoldMs(toast) : null
+    if (!toast || hold === null) return
+    const timer = setTimeout(() => { if (git.toast()?.id === toast.id) git.dismissToast() }, hold)
     onCleanup(() => clearTimeout(timer))
   })
   return (

@@ -342,9 +342,17 @@ button { transition-property: background-color, color, border-color, opacity, bo
 .diff-fold { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; padding: 2px 8px; text-align: left; color: var(--text-subtle); background: color-mix(in srgb, var(--accent) 6%, var(--panel-muted)); font-size: 11.5px; }
 .diff-fold:hover:not(:disabled) { color: var(--text); background: var(--accent-wash); }
 .diff-fold:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* Per-hunk Comment (Changes panel): on the fold row above a run of changes, or a bar at the top. */
+.diff-hunk-row { grid-column: 1 / -1; display: flex; align-items: stretch; background: color-mix(in srgb, var(--accent) 6%, var(--panel-muted)); }
+.diff-hunk-row > .diff-fold { flex: 1 1 auto; min-width: 0; }
+.diff-hunk-top { justify-content: flex-end; }
+.diff-hunk-comment { flex-shrink: 0; margin: 2px 6px; padding: 0 8px; border-radius: 4px; color: var(--text-muted); background: var(--panel-alt); font-family: var(--font-ui); font-size: 11px; line-height: 18px; }
+.diff-hunk-comment:hover { color: var(--text); background: var(--accent-wash); }
+.diff-hunk-comment:focus-visible, .line-prompt button:focus-visible, .line-prompt select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .diff-show-all { display: block; padding: 12px; width: 100%; text-align: left; color: var(--accent-hi); background: var(--panel-muted); white-space: normal; }
 @media (max-width: 1023px), (hover: none) {
   .code-copy, .copy-pill, .diff-action { opacity: 1; min-width: 44px; min-height: 44px; }
+  .diff-hunk-comment { min-height: 32px; }
   .code-toolbar { min-height: 48px; }
 }
 .markdown ul, .markdown ol { padding-left: 1.2em; margin: 0.4em 0; }

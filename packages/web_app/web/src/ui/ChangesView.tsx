@@ -2,14 +2,17 @@
  * Changes view of the side panel: every uncommitted file across the
  * workspace's repositories, filtered by the chat that claimed it, with a
  * lazily fetched per-file diff (collapsed context, stacked/split). Pressing
- * diff line numbers selects lines on one side to ask a chat about them.
+ * diff line numbers selects lines on one side to ask a chat about them, or
+ * (Comment, Shift+Enter, or a hunk's Comment button) to draft a note quoting
+ * them in the composer of the chat that made the change.
  */
 import { For, Show, batch, createEffect, createMemo, createSignal, on, onCleanup } from 'solid-js'
 
+import { type PickedLines, commentTargetThreadId, pickedLines, selectionComment } from '../lib/diff_comment'
 import { type DiffFold, type DiffLineSelection, type DiffSide, changeBar, diffSelectionText, parsePatchLines } from '../lib/diff_lines'
 import { SIDE_PANEL_SPLIT_MIN_W, sidePanel } from '../lib/side_panel'
 import { store } from '../lib/store'
-import type { LivePane } from '../lib/types'
+import { type LivePane, isSubagentThreadId } from '../lib/types'
 import { unwrapResult } from '../lib/live'
 import {
   FILTER_ALL, FULL_CONTEXT_LINES, type ChangesFilter, type FilePatch, type WorkspaceChanges, type WorkspaceFile, type WorkspaceRepo,
@@ -198,10 +201,29 @@ export function ChangesView(props: { workspaceId: string; narrow?: boolean }) {
     const focused = store.focusedChat()
     return focused && chats.includes(focused) ? focused : chats[0] ?? null
   }
+  /// The commit target's branch is pushed, ahead of default and on GitHub.
+  const prMenu = () => store.gitChanges.prMenu(commitPane()?.thread_id)
   const commitTitle = () => {
     const pane = commitPane()
     if (pane) return `Review and commit ${store.paneTitle(pane)}'s changes`
     return filter() === FILTER_ALL || filter() === 'unassigned' ? 'Open a chat in this workspace to commit' : 'Open this chat to commit its changes'
+  }
+
+  /// Comment (selection chip, Shift+Enter, per-hunk button): drafts a note in
+  /// the composer of the chat that made the change (desktop
+  /// commentOnWorkspaceChangesSelection): the filtered chat, else the file's
+  /// one confident owner, else the focused chat here. Never sends.
+  const comment = (repo: WorkspaceRepo, file: WorkspaceFile, picked: PickedLines | null, typed = '') => {
+    if (!picked) return
+    const chats = store.openPanes().filter((pane) => pane.kind === 'chat' && pane.thread_id && !isSubagentThreadId(pane.thread_id) && pane.workspace_id === props.workspaceId)
+    if (chats.length === 0) { store.setNotice('Open a chat in this workspace to comment on changes.'); return }
+    const owner = commentTargetThreadId(filter(), file)
+    const focused = store.focusedChat()
+    const target = (owner ? chats.find((pane) => pane.thread_id === owner) : undefined)
+      ?? (focused && chats.includes(focused) ? focused : chats[0])
+    const home = store.workspaces().find((row) => row.workspace_id === props.workspaceId)?.path ?? ''
+    setLineSelection(null)
+    store.beginDiffLinesComment(target, `${repo.root.replace(/\/+$/, '')}/${file.path}`, home, picked, typed)
   }
 
   return (
@@ -234,6 +256,17 @@ export function ChangesView(props: { workspaceId: string; narrow?: boolean }) {
           >
             Commit…
           </button>
+          <Show when={prMenu() !== 'hidden'}>
+            <button
+              type="button"
+              class="h-7 shrink-0 rounded-[6px] border border-[var(--border-muted)] px-2.5 text-[12px] text-[var(--text)] hover:bg-[var(--accent-hover)]"
+              title={prMenu() === 'open' ? 'Open the pull request for this branch' : 'Create a pull request for this pushed branch on GitHub'}
+              aria-label={prMenu() === 'open' ? 'Open pull request' : 'Create pull request…'}
+              onClick={() => { const pane = commitPane(); if (pane) store.gitChanges.startPullRequest(pane) }}
+            >
+              {prMenu() === 'open' ? 'Open PR' : 'Create PR…'}
+            </button>
+          </Show>
         </div>
         <Show when={options().length > 1}>
           <div role="radiogroup" aria-label="Filter changes by chat" class="mt-2 flex gap-1.5 overflow-x-auto pb-0.5 scrollbar-thin">
@@ -292,6 +325,7 @@ export function ChangesView(props: { workspaceId: string; narrow?: boolean }) {
                             selection={lineSelection()?.key === key() ? lineSelection() : null}
                             onLine={(side, line, extend) => selectLine(key(), side, line, extend)}
                             onClearSelection={() => setLineSelection(null)}
+                            onComment={(picked, typed) => comment(repo, file, picked, typed)}
                           />
                         )
                       }}
@@ -340,6 +374,7 @@ function FileRow(props: {
   selection: DiffLineSelection | null
   onLine: (side: DiffSide, line: number, extend: boolean) => void
   onClearSelection: () => void
+  onComment: (picked: PickedLines | null, typed?: string) => void
 }) {
   const badge = () => statusLetter(props.file)
   const chip = () => ownerChip(props.file, props.titleFor)
@@ -386,6 +421,7 @@ function FileRow(props: {
             selection={props.selection}
             onLine={props.onLine}
             onClearSelection={props.onClearSelection}
+            onComment={props.onComment}
           />
         </div>
       </Show>
@@ -406,6 +442,7 @@ function PatchBody(props: {
   selection: DiffLineSelection | null
   onLine: (side: DiffSide, line: number, extend: boolean) => void
   onClearSelection: () => void
+  onComment: (picked: PickedLines | null, typed?: string) => void
 }) {
   const note = (text: string) => <p class="py-2 text-[12px] text-[var(--text-muted)]">{text}</p>
   return (
@@ -431,6 +468,7 @@ function PatchBody(props: {
                   split={props.split}
                   fold={{ revealed: props.revealed, onReveal: props.onReveal, pending: props.pendingFold }}
                   select={{ selection: props.selection, onLine: props.onLine }}
+                  hunks={{ onComment: (block) => props.onComment(pickedLines(block.lines)) }}
                 />
                 <Show when={props.selection}>
                   {(selection) => (
@@ -441,6 +479,7 @@ function PatchBody(props: {
                       displayPath={props.promptPath}
                       onClose={() => props.onClearSelection()}
                       onSent={(chat) => { props.onClearSelection(); store.setNotice(`Sent to ${chat}`) }}
+                      onComment={(typed) => props.onComment(selectionComment(parsePatchLines(patch().patch!), selection()), typed)}
                     />
                   )}
                 </Show>
