@@ -4944,6 +4944,8 @@ test "workspace settings modal owns keyboard and text input while open" {
     state.workspace_folders_config = null;
     state.git_changes = .{};
     state.cookie_import = .{};
+    // Key routing first checks for a pending pairing-approval prompt.
+    state.pairing_approvals = .{};
     state.workspace_settings_notice_storage = @splat(0);
     defer state.closeWorkspaceSettings();
 
