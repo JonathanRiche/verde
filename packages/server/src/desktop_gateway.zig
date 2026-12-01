@@ -192,6 +192,9 @@ pub fn listenerVerdict(data_dir: []const u8, default_data_dir: []const u8, liste
     return .{ .adopt = unit };
 }
 
+/// `Restart=always`: a clean SIGTERM (`pkill verde` also matches
+/// `verde-web`) is not a failure, so `on-failure` would leave paired phones
+/// on a dead Serve backend. `systemctl stop` and uninstall still stop it.
 pub fn unitAlloc(
     allocator: std.mem.Allocator,
     artifacts: service.ArtifactPaths,
@@ -210,7 +213,7 @@ pub fn unitAlloc(
         \\UMask=0077
         \\UnsetEnvironment=VERDE_SESSIONIZER_SOCKET VERDE_WEB_TOKEN
         \\ExecStart={s} --static {s} --host 127.0.0.1 --port {d} --token-file {s} --pref-path {s} --trusted-proxy-origin {s}
-        \\Restart=on-failure
+        \\Restart=always
         \\RestartSec=2s
         \\NoNewPrivileges=true
         \\
@@ -409,6 +412,7 @@ test "desktop gateway unit serves the desktop data dir without a daemon unit" {
     try std.testing.expect(std.mem.indexOf(u8, unit, "--host 127.0.0.1 --port 6783") != null);
     try std.testing.expect(std.mem.indexOf(u8, unit, "verde-daemon") == null);
     try std.testing.expect(std.mem.indexOf(u8, unit, "Requires=") == null);
+    try std.testing.expect(std.mem.indexOf(u8, unit, "\nRestart=always\n") != null);
     const token = try defaultTokenFileAlloc(std.testing.allocator, "/home/u/.local/share/verde/Native/");
     defer std.testing.allocator.free(token);
     try std.testing.expectEqualStrings("/home/u/.local/share/verde/web/token", token);

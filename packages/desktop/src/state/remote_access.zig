@@ -5,8 +5,9 @@
 //! existing gateway service for it in place instead of starting a second. It
 //! remembers the user's choice in `remote-access.json` beside Verde's prefs,
 //! and at startup re-runs the idempotent serve when the installed service no
-//! longer matches this app (version sync). Nothing here runs on the render
-//! thread; the settings poll only copies finished results.
+//! longer matches this app (version sync) or its gateway is not listening.
+//! Nothing here runs on the render thread; the settings poll only copies
+//! finished results.
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
@@ -290,11 +291,15 @@ pub const SyncDecision = enum { not_enabled, server_missing, in_sync, resync };
 /// Re-serve when the installed gateway's release (or its artifact root)
 /// differs from the running app, or when its record is gone. A stale gateway
 /// silently lacks newer RPCs, so any difference counts, not just "older".
-pub fn versionSyncDecision(enabled: bool, server_present: bool, installed: ?Release, app: Release) SyncDecision {
+/// A matching release whose gateway is not listening is also re-served: the
+/// service may have been stopped (an older unit treated SIGTERM as success)
+/// and Tailscale Serve would otherwise keep proxying phones to nothing.
+pub fn versionSyncDecision(enabled: bool, server_present: bool, installed: ?Release, app: Release, gateway_listening: bool) SyncDecision {
     if (!enabled) return .not_enabled;
     if (!server_present) return .server_missing;
     const release = installed orelse return .resync;
     if (!std.mem.eql(u8, release.version, app.version) or !std.mem.eql(u8, release.root, app.root)) return .resync;
+    if (!gateway_listening) return .resync;
     return .in_sync;
 }
 
@@ -522,6 +527,8 @@ pub const Job = struct {
     result_saved: Saved,
     outcome: ?Outcome = null,
     resynced: bool = false,
+    /// Injectable so tests never depend on what listens on this machine.
+    gateway_probe: *const fn (std.Io, u16) bool = gatewayListening,
 
     fn create(pref_path: []const u8, kind: Kind, https_port: u16, saved: Saved, runner: Runner) !*Job {
         const job = try allocator.create(Job);
@@ -568,7 +575,10 @@ pub const Job = struct {
                     const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(MAX_FILE_BYTES)) catch break :blk null;
                     break :blk parseRelease(a, bytes);
                 };
-                switch (versionSyncDecision(self.result_saved.enabled, app.server_present, installed, app.release)) {
+                // Port 0 predates the recorded gateway port: nothing to probe.
+                const gateway_port = self.result_saved.gateway_port;
+                const listening = !self.result_saved.enabled or gateway_port == 0 or self.gateway_probe(io, gateway_port);
+                switch (versionSyncDecision(self.result_saved.enabled, app.server_present, installed, app.release, listening)) {
                     .not_enabled, .in_sync => {},
                     .server_missing => self.outcome = Outcome.blocked(.server_missing, ""),
                     .resync => {
@@ -648,6 +658,16 @@ fn appRelease(io: std.Io, a: std.mem.Allocator) !AppRelease {
     return .{ .release = .{ .version = build_options.version, .root = root }, .server_path = server_path, .server_present = present };
 }
 
+/// True when something accepts on 127.0.0.1:`port` (the loopback gateway
+/// Tailscale Serve proxies to). A refused loopback connect fails at once.
+fn gatewayListening(io: std.Io, port: u16) bool {
+    var address = std.Io.net.IpAddress.parseLiteral("127.0.0.1") catch return true;
+    address.setPort(port);
+    const stream = address.connect(io, .{ .mode = .stream, .timeout = .none }) catch return false;
+    stream.close(io);
+    return true;
+}
+
 fn loadSaved(io: std.Io, a: std.mem.Allocator, pref_path: []const u8) Saved {
     const path = std.fs.path.join(a, &.{ pref_path, PREF_FILE }) catch return .{};
     const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(MAX_FILE_BYTES)) catch return .{};
@@ -718,14 +738,16 @@ test "missing JSON falls back to the server's stderr message" {
     try std.testing.expectEqual(OutcomeKind.blocked, bad.kind);
 }
 
-test "version sync re-serves only when the installed release differs" {
+test "version sync re-serves when the installed release differs or its gateway is down" {
     const app: Release = .{ .version = "1.4.0", .root = "/opt/verde" };
-    try std.testing.expectEqual(SyncDecision.not_enabled, versionSyncDecision(false, true, null, app));
-    try std.testing.expectEqual(SyncDecision.server_missing, versionSyncDecision(true, false, app, app));
-    try std.testing.expectEqual(SyncDecision.in_sync, versionSyncDecision(true, true, app, app));
-    try std.testing.expectEqual(SyncDecision.resync, versionSyncDecision(true, true, .{ .version = "1.3.9", .root = "/opt/verde" }, app));
-    try std.testing.expectEqual(SyncDecision.resync, versionSyncDecision(true, true, .{ .version = "1.4.0", .root = "/home/u/old/verde" }, app));
-    try std.testing.expectEqual(SyncDecision.resync, versionSyncDecision(true, true, null, app));
+    try std.testing.expectEqual(SyncDecision.not_enabled, versionSyncDecision(false, true, null, app, true));
+    try std.testing.expectEqual(SyncDecision.server_missing, versionSyncDecision(true, false, app, app, true));
+    try std.testing.expectEqual(SyncDecision.in_sync, versionSyncDecision(true, true, app, app, true));
+    // Same release, but the gateway is down (stopped or killed): re-serve.
+    try std.testing.expectEqual(SyncDecision.resync, versionSyncDecision(true, true, app, app, false));
+    try std.testing.expectEqual(SyncDecision.resync, versionSyncDecision(true, true, .{ .version = "1.3.9", .root = "/opt/verde" }, app, true));
+    try std.testing.expectEqual(SyncDecision.resync, versionSyncDecision(true, true, .{ .version = "1.4.0", .root = "/home/u/old/verde" }, app, true));
+    try std.testing.expectEqual(SyncDecision.resync, versionSyncDecision(true, true, null, app, true));
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -804,6 +826,30 @@ test "startup resyncs a stale service through the fake server and persists the r
     try current.run(std.testing.io, FakeServer.appWith("1.0.0"));
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
     try std.testing.expect(current.outcome == null and current.result_saved.enabled);
+
+    // The same release with its recorded gateway down is re-served.
+    const down_prefs = try std.fmt.allocPrint(std.testing.allocator, "{{\"schema_version\":1,\"enabled\":true,\"https_port\":8443,\"origin\":\"https://box.ts.net:8443\",\"data_dir\":\"/d\",\"state_dir\":\"{s}\",\"gateway_port\":6783}}", .{root});
+    defer std.testing.allocator.free(down_prefs);
+    try writeFixture(tmp.dir, PREF_FILE, down_prefs);
+    const Probe = struct {
+        fn down(_: std.Io, _: u16) bool {
+            return false;
+        }
+        fn up(_: std.Io, _: u16) bool {
+            return true;
+        }
+    };
+    var alive: Job = .{ .arena = .init(std.testing.allocator), .kind = .startup, .pref_path = root, .https_port = DEFAULT_HTTPS_PORT, .runner = .{ .context = &fake, .run_fn = FakeServer.run }, .result_saved = .{}, .gateway_probe = Probe.up };
+    defer alive.arena.deinit();
+    try alive.run(std.testing.io, FakeServer.appWith("1.0.0"));
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    var dead: Job = .{ .arena = .init(std.testing.allocator), .kind = .startup, .pref_path = root, .https_port = DEFAULT_HTTPS_PORT, .runner = .{ .context = &fake, .run_fn = FakeServer.run }, .result_saved = .{}, .gateway_probe = Probe.down };
+    defer dead.arena.deinit();
+    try dead.run(std.testing.io, FakeServer.appWith("1.0.0"));
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    try std.testing.expectEqualStrings("serve", fake.last_argv[1]);
+    try std.testing.expect(dead.resynced);
+    try writeFixture(tmp.dir, PREF_FILE, prefs);
 
     var state: State = .{};
     state.apply(.startup, current.result_saved, current.outcome, false);

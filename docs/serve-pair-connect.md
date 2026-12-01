@@ -68,7 +68,10 @@ stops before touching Tailscale or services and prints
 A fresh install uses port 6783 and `<data root>/web/token`. Its release record
 is `desktop-gateway.json` in the state directory; the desktop re-runs this
 idempotent serve at startup when that record names a different version or
-artifact root. `service uninstall --desktop` stops and removes only that
+artifact root, or when nothing listens on the recorded gateway port (so a
+stopped or killed gateway comes back with the app). The Linux unit uses
+`Restart=always`, because a clean SIGTERM such as `pkill verde` is not a
+failure to systemd; launchd's `KeepAlive` already does the same on macOS. `service uninstall --desktop` stops and removes only that
 gateway service and Verde's own Serve mapping.
 
 Collision JSON is a stable setup diagnostic. It has `schema_version: 1`,
