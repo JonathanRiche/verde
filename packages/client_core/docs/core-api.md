@@ -148,8 +148,8 @@ and `sync_state` (`empty`, `loading`, `ready`, `stale`). These are orthogonal.
 | Event | Payload and behavior |
 | --- | --- |
 | `start` | `foreground:bool, network_available:bool`; once per handle, read stored profile/credentials and local receipts. No authenticated I/O until reads and trust checks succeed. |
-| `foreground` | Resume auth, handshake/snapshot and active tails; repeated events are harmless. |
-| `background` | Immediately close WS, cancel polling/reconnect timers and HTTP work; mark views stale. Finish already-issued storage writes. No automatic queued send while backgrounded. |
+| `foreground` | Resume auth, handshake/snapshot and active tails; repeated events are harmless. Within a background grace hold (below) the connection simply continues; a resumed socket must then show a fresh frame within 10 s or it reconnects. |
+| `background` | `grace_ms?:int|null`. A ready, paired connection is held for `grace_ms` (default and maximum 30 000): the WS, in-flight HTTP and timers stay up, but nothing new connects, refreshes a token or re-tickets, and the host reports `lifecycle: background`. The hold ends with the full background transition (close WS, cancel polling/reconnect timers and HTTP work, drop the token, mark views stale) when its timer fires, the auth socket closes, transport is invalidated (network change, sign-out removal, shutdown), or on `background` with `grace_ms: 0`. A `foreground` after more than the grace by either clock (wall time counts through device sleep) also ends it, then reconnects. Without a ready connection, or with `grace_ms: 0`, the transition is immediate. Finish already-issued storage writes. No automatic queued send while backgrounded. |
 | `network_changed` | `available:bool, network_id:string`; invalidate transport attempts on a changed network, reconnect with shared jittered backoff only while foregrounded and available. |
 | `http_response` | `effect_id,generation,status:int|null,headers:[{name,value}],body_base64:string|null,error:TransportFailure|null`; exactly one HTTP response or transport failure. Body contains original bytes, even for non-2xx responses. |
 | `ws_open` | `socket_id,generation,protocol:string`; handshake completed, never means core sync is ready. |
@@ -331,7 +331,13 @@ Supporting shapes:
 
 - `Host`: `{host_id,label,https_url,runtime_id?,instance_id?,phase,lifecycle,
   auth_state,sync_state,capabilities:[string],scopes:[string],retry_at_ms?,
-  trust_proposal:{id,origin,spki_sha256,runtime_id?}?,update_required,error?}`.
+  trust_proposal:{id,origin,spki_sha256,runtime_id?}?,update_required,error?,
+  connection,connection_notice}`. `connection` is `ready`, `resuming` (a fresh
+  foreground attempt), `reconnecting` (still not ready 15 s into a foreground
+  outage), `offline` (backgrounded, no network or not paired) or `failed` (needs
+  the user: repair, trust, update or a non-retryable error).
+  `connection_notice` turns true 2 s into a foreground outage, or at once for
+  `failed`; platforms show no connection status before it.
 - `Workspace`: `{workspace_id,label,path,open,panes:[Pane],threads:[ThreadSummary],icon_index:0..15,color_index:0..7,icon_custom,color_custom,recency_ms?,recency_rank}`. Identity slots are the daemon row's `icon_index`/`color_index` overrides when present and in range (`*_custom: true`), otherwise the FNV-1a id hash (`h % 16`, `(h >> 8) % 8`); see docs/workspace-switcher-sidebar.md.
 - `Pane`: `{id,workspace_id,kind:chat|terminal|browser,title,thread_id?,
   terminal_id?,status,attention,attention_kind?,started_at_ms?,can_stop}`.

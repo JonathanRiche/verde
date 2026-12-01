@@ -250,8 +250,8 @@ internal class NotificationActionsModel(
 
 /**
  * Posts "still running" notices for chat panes with a live turn when Verde leaves the
- * foreground (the WS closes then), and clears them on return. Only while push is on, so a
- * completion push can replace them.
+ * foreground (the WS closes when the core's 30 s grace ends), and clears them on return.
+ * Only while push is on, so a completion push can replace them.
  */
 internal suspend fun observeRunningTurns(foreground: StateFlow<Boolean>, hosts: HostsModel, push: PushCenter, hideContent: () -> Boolean) {
     foreground.collect { visible ->

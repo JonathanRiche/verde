@@ -1016,7 +1016,12 @@ fn failed(tx: *h.Transaction, request: Request, failure: h.LocalError, fallback:
     // provider's CLI or bridge still has a readable chat, and the composer
     // keeps its static model list. Never surface it as a failed chat.
     if (request.kind == .model_list) return;
-    t.@"error" = failure;
+    // A read cut off by our own transport invalidation is not a broken chat:
+    // keep the transcript without an error banner and read again once
+    // connected (tails retry below; a cancelled page fails its focus receipt,
+    // which the platform re-sends on the next ready edge).
+    const quiet = rpc.cancelled(failure) and (request.kind == .page or request.kind == .legacy or request.kind == .tail);
+    if (!quiet) t.@"error" = failure;
     operation(tx, request.intent, if (eq(failure.delivery orelse "", "uncertain")) "uncertain" else "failed", failure);
     if (request.kind == .page or request.kind == .legacy) {
         t.loading = false;

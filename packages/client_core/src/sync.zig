@@ -264,6 +264,12 @@ pub fn pump(tx: *host.Transaction) host.ApiError!void {
                 try restartPages(tx);
             } else if (scoped and tx.state.rpc.phase != .ready) {
                 delta.abandon(tx);
+            } else if (rpc.cancelled(err)) {
+                // Our own transport invalidation, not a sync failure: keep the last
+                // view (stale) without an error; the reconnect resumes or reseeds.
+                s.loading = false;
+                tx.state.stale = true;
+                tx.changed = true;
             } else if (scoped) {
                 try delta.fallback(tx, false);
                 if (s.snapshot_id == null) errorState(tx, err);

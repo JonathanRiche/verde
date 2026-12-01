@@ -86,6 +86,20 @@ test "sync recorded daemon snapshot and catalog pages project native models with
     try expect(ws.threads[0].last_activity_at_ms.? == 1700000000000);
 }
 
+test "a snapshot cancelled by transport invalidation keeps the view without a sync error" {
+    var h = try init();
+    defer h.deinit();
+    var tx = try host.Transaction.init(&h);
+    defer tx.deinit();
+    try fixture(&tx);
+    try sync.refresh(&tx);
+    try expect(tx.state.sync.loading and tx.state.sync.snapshot_id != null);
+    try tx.invalidateTransport();
+    try sync.pump(&tx);
+    try expect(tx.state.sync.@"error" == null and !tx.state.sync.loading and tx.state.stale);
+    try expect(tx.state.sync.cursor == 9 and tx.state.sync.has_catalog);
+}
+
 test "legacy invalidations coalesce and do not advance cursor past applied data" {
     var h = try init();
     defer h.deinit();

@@ -507,6 +507,7 @@ data class EventBackground(
     val `api_version`: Long = 1,
     val `now_ms`: Long,
     val `wall_time_ms`: Long,
+    val `grace_ms`: Long? = null,
 ) : Event()
 
 @Serializable
@@ -1783,6 +1784,8 @@ data class HostView(
     val `trust_proposal`: TrustProposal?,
     val `update_required`: Boolean,
     val `error`: LocalError?,
+    val `connection`: String = "ready",
+    val `connection_notice`: Boolean = false,
 )
 
 @Serializable

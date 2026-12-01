@@ -19,7 +19,8 @@ pub const Event = union(enum) {
     forget_host: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, host_id: []const u8 },
     start: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, foreground: bool, network_available: bool },
     foreground: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64 },
-    background: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64 },
+    /// `grace_ms`: how long to hold a ready connection (default and maximum 30 000); 0 ends a hold.
+    background: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, grace_ms: ?u32 = null },
     shutdown: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64 },
     network_changed: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, available: bool, network_id: []const u8 },
     http_response: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, effect_id: []const u8, generation: []const u8, status: ?u16, headers: []const Header, body_base64: ?[]const u8, @"error": ?TransportFailure },
@@ -150,6 +151,10 @@ pub const HostView = struct {
     trust_proposal: ?TrustProposal,
     update_required: bool,
     @"error": ?LocalError,
+    /// `ready|resuming|reconnecting|offline|failed`; see link.zig.
+    connection: []const u8 = "ready",
+    /// Show connection status only when true (a foreground outage past ~2 s, or a failure).
+    connection_notice: bool = false,
 };
 /// `operations` is kept for older callers; watch the `operations` selector instead.
 pub const HostsView = struct { items: []const HostView, operations: []const Operation };

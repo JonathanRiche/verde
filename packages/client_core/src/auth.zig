@@ -298,6 +298,8 @@ pub fn advance(tx: *h.Transaction) E!void {
         }
         return;
     }
+    // A background grace hold keeps the ready session as is: no refresh, ticket or reconnect.
+    if (h.link.holding(&tx.state)) return;
     if (tx.state.lifecycle != .foreground or !tx.state.network_available or !s.profile_loaded or !s.credential_loaded or storagePending(tx) or s.proposal != null or s.retry != null) return;
     if (endpoint(tx) == null or (s.pair == null and s.credential == null)) return;
     if (tx.state.rpc.phase == .failed or tx.state.rpc.phase == .awaiting_trust) {

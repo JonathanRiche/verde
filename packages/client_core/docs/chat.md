@@ -63,6 +63,12 @@ four exact pre-acceptance invalid_state rejections permit steer fallback; RPC
 converts that allowlist to a boolean and does not expose daemon error prose.
 Successful parent completion can dispatch an active local queue in foreground;
 failed/aborted parents leave it paused. Background/reconnect never unpauses it.
+Only a real transport invalidation pauses it: a background held within its
+grace (core-api.md `background`) keeps the transport and leaves it alone.
+A page or tail read cut off by our own transport invalidation (domain
+`transport`, code `cancelled`) is not a thread error: the transcript stays,
+the tail resumes at its cursor once online, and a cancelled first page fails
+only its focus receipt, which the platform re-sends on the next ready edge.
 
 ## Models and interpretation of revision 1
 

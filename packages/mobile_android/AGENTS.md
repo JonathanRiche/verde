@@ -27,8 +27,16 @@ and [core rules](../client_core/AGENTS.md) when changing the native bridge.
 ## Lifecycle contract
 
 - Foreground: refresh token if needed, mint ticket, open WS, catch up from the
-  cursor, resume tails.
-- Background: close WS within a few seconds and stop polling; push takes over.
-  A Live call is the exception: it keeps the WS up from a microphone foreground
-  service (`LiveCallService`) until the call ends or verde is swiped away.
-- Network change: reconnect with the core's jittered backoff.
+  cursor, resume tails. Returning within the core's background grace resumes
+  the held connection with no reconnect.
+- Background: the core holds a ready connection for up to 30 s (no new
+  connections, refreshes or tickets), then closes the WS and stops polling;
+  push takes over. No foreground service for this. A Live call is the
+  exception: it keeps the WS up from a microphone foreground service
+  (`LiveCallService`) until the call ends or verde is swiped away.
+- Network change: reconnect with the core's jittered backoff (it also ends a
+  background hold).
+- Connection UI: show nothing until the host's `connection_notice`; then a slim,
+  non-error "Reconnecting…" line over the content (never a list item or a
+  loading state that replaces it). Red banners only for `connection` `failed`,
+  `reconnecting` (lasting loss) or offline, and for repair/trust/update.

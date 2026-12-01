@@ -123,12 +123,13 @@ internal fun transcriptBanner(state: TranscriptState, nowMs: Long): Banner? {
     val browse = state.browse
     if (state.fatal) return Banner("Connection unavailable — reopen verde.", error=true)
     if (needsPairing(browse)) return Banner("This phone isn't paired with ${browse.row?.saved?.label ?: "this host"}.", BannerAction.Hosts, error=true)
-    browseBanner(browse.copy(home=null, workspaces=null, savedAtMs=null), nowMs)?.let { return it }
+    val host = browseBanner(browse.copy(home=null, workspaces=null, savedAtMs=null), nowMs)
+    if (host != null && !host.slim) return host
     // A failed approval decision also lands in the thread error; the approval card reports it.
     // S19: a failed send is reported on its message row, not as a chat that couldn't load.
     val error = state.thread?.error?.takeIf { state.thread?.page?.loading != true && it != state.thread?.approval?.error && !state.sendFailed }
     if (error != null) return Banner("Couldn't load this chat. ${error.message}".trim(), BannerAction.Retry, error=true)
-    return null
+    return host
 }
 
 internal enum class TranscriptPlaceholder { Loading, Missing, Offline, Empty, Error }
@@ -305,7 +306,8 @@ internal fun TranscriptScreen(
             })
         }
         gitChanges?.let { GitChangesHeader(it) }
-        transcriptBanner(state, now)?.let { banner ->
+        val banner = transcriptBanner(state, now)
+        banner?.takeUnless { it.slim }?.let { banner ->
             BannerCard(banner, onRetry = { if (state.thread?.error != null) model.retry() else onRetryConnection() }, onHosts = onHosts)
         }
         // A-KB: a tap on the transcript (not taken by a control) or a scroll drag puts the keyboard away.
@@ -363,6 +365,7 @@ internal fun TranscriptScreen(
                 else -> Placeholder(placeholder, model)
             }
             }
+            banner?.takeIf { it.slim }?.let { SlimBanner(it.text, Modifier.align(Alignment.TopCenter).padding(top = 8.dp)) }
         }
         // A8-6: Shift+Tab from the composer's first control goes into the transcript at the newest
         // message (not the oldest one on screen); within the composer it moves back as usual.

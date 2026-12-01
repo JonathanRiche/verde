@@ -217,7 +217,9 @@ internal fun hostStatus(row: HostRow): String = when {
     row.view.update_required -> "Update required"
     row.view.auth_state == "unpaired" -> "Not paired"
     row.view.phase == "ready" -> "Connected"
-    row.view.error?.failure_kind == "network" || row.view.phase == "failed" -> "Unreachable — is Tailscale on?"
-    row.view.lifecycle == Lifecycle.background || row.view.phase == "disabled" -> "Offline"
-    else -> "Connecting"
+    // A reconnect keeps the steady label until the core's notice (~2 s into a foreground outage).
+    !row.view.connection_notice -> if (row.view.sync_state in setOf("ready", "stale")) "Connected" else "Connecting"
+    row.view.connection == "failed" || row.view.connection == "reconnecting" -> "Unreachable — is Tailscale on?"
+    row.view.connection == "offline" -> "Offline"
+    else -> "Reconnecting"
 }

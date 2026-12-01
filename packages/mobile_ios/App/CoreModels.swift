@@ -2269,6 +2269,7 @@ struct EventBackground: Codable {
     var `api_version`: UInt32 = 1
     var `now_ms`: Int64
     var `wall_time_ms`: Int64
+    var `grace_ms`: UInt32? = nil
 }
 
 extension EventBackground {
@@ -2276,6 +2277,7 @@ extension EventBackground {
         case `api_version`
         case `now_ms`
         case `wall_time_ms`
+        case `grace_ms`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -2284,12 +2286,16 @@ extension EventBackground {
         }
         self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
         self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        if !c.contains(.`grace_ms`) { self.`grace_ms` = nil } else {
+        self.`grace_ms` = try c.decodeIfPresent(UInt32.self, forKey: .`grace_ms`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(self.`api_version`, forKey: .`api_version`)
         try c.encode(self.`now_ms`, forKey: .`now_ms`)
         try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`grace_ms`, forKey: .`grace_ms`)
         var tag = encoder.container(keyedBy: ModelDiscriminator.self)
         try tag.encode("background", forKey: .type)
     }
@@ -7178,6 +7184,8 @@ struct HostView: Codable {
     var `trust_proposal`: TrustProposal?
     var `update_required`: Bool
     var `error`: LocalError?
+    var `connection`: String = "ready"
+    var `connection_notice`: Bool = false
 }
 
 extension HostView {
@@ -7197,6 +7205,8 @@ extension HostView {
         case `trust_proposal`
         case `update_required`
         case `error`
+        case `connection`
+        case `connection_notice`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -7215,6 +7225,12 @@ extension HostView {
         self.`trust_proposal` = try c.decodeIfPresent(TrustProposal.self, forKey: .`trust_proposal`)
         self.`update_required` = try c.decode(Bool.self, forKey: .`update_required`)
         self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
+        if !c.contains(.`connection`) { self.`connection` = "ready" } else {
+        self.`connection` = try c.decode(String.self, forKey: .`connection`)
+        }
+        if !c.contains(.`connection_notice`) { self.`connection_notice` = false } else {
+        self.`connection_notice` = try c.decode(Bool.self, forKey: .`connection_notice`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -7233,6 +7249,8 @@ extension HostView {
         try c.encode(self.`trust_proposal`, forKey: .`trust_proposal`)
         try c.encode(self.`update_required`, forKey: .`update_required`)
         try c.encode(self.`error`, forKey: .`error`)
+        try c.encode(self.`connection`, forKey: .`connection`)
+        try c.encode(self.`connection_notice`, forKey: .`connection_notice`)
     }
 }
 

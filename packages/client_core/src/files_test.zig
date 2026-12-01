@@ -26,6 +26,9 @@ const Fixture = struct {
         tx.state.auth_state = "paired";
         tx.state.auth.credential = .{ .runtime_id = "0123456789abcdef0123456789abcdef", .device_id = "fixture", .device_credential = "fixture", .scopes = &.{"repository:read"} };
         try rpc.attachBearer(&tx, "fixture-token", "0123456789abcdef0123456789abcdef", "fixture-pin");
+        // A paired foreground host that is not ready is an outage (link.zig arms
+        // its notice timer); these fixtures model a connected session.
+        tx.state.rpc.phase = .ready;
         const output = try tx.commit(&host, std.testing.allocator);
         std.testing.allocator.free(output);
         return .{ .arena = .init(std.testing.allocator), .host = host };

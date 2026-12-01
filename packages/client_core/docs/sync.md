@@ -26,8 +26,9 @@ five scopes. The scoped helper preserves omitted sections for future callers.
 `incomplete_scopes` remains visible in Home. Failures preserve the last usable
 view and mark it stale. A `retry_connection` intent (D-05 pull-to-refresh) also
 requests a fresh snapshot and catalog when the connection is ready, which clears
-a retryable sync error; it is a no-op for sync otherwise. Background/network invalidation cancels transport via
-K-06/K-08; K-07 owns reconnect scheduling.
+a retryable sync error; it is a no-op for sync otherwise. Background (after its
+grace hold) and network invalidation cancel transport via K-06/K-08; K-07 owns
+reconnect scheduling.
 
 `projection.zig` ports the detached branches of web `store.ts`: persisted layout
 binding uses `sort_index`, stable identities deduplicate panes, open committed
@@ -98,7 +99,12 @@ stays on K-09 handling. The gateway cannot leave delta mode, but it keeps
 delivering `core.changes` (and recovery snapshots), which K-09 already treats as
 full invalidations. The next socket tries again.
 
-**Resume.** Transport invalidation keeps the incorporated inputs. A reconnect
+**Resume.** A short background usually needs no resume at all: the host holds a
+ready connection for up to 30 s (see core-api.md `background`), so the socket,
+cursor and opt-in stay as they were. After the hold ends, transport
+invalidation keeps the incorporated inputs. A snapshot or catalog read cut off
+by that invalidation is not a sync error: the view stays (stale) and the next
+connection resumes or reseeds. A reconnect
 to the same `instance_id` with complete, error-free inputs skips the seed and
 opts in at the saved cursor; the gateway replays anything missed while
 offline. A scoped read cancelled by the transport keeps the previous cursor, so

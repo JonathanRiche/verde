@@ -27,7 +27,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
@@ -181,7 +183,9 @@ internal fun openable(pane: Pane) = when (pane.kind) {
 }
 
 internal enum class BannerAction { Retry, Hosts }
-internal data class Banner(val text: String, val action: BannerAction? = null, val error: Boolean = false, val busy: Boolean = false)
+/** `slim`: the quiet "Reconnecting…" line, drawn over the top of the content so nothing shifts. */
+internal data class Banner(val text: String, val action: BannerAction? = null, val error: Boolean = false, val busy: Boolean = false,
+    val slim: Boolean = false)
 
 /** Cached views, or a live projection backed by at least one snapshot. */
 internal fun hasContent(state: BrowseState) = state.hasData &&
@@ -196,25 +200,42 @@ internal fun showSpinner(state: BrowseState): Boolean {
 
 internal fun needsPairing(state: BrowseState) = state.host?.auth_state in setOf("unpaired", "signed_out", "signing_out")
 
+/**
+ * Connection status for the browse screens. A reconnect stays silent until the core raises
+ * `connection_notice` (about 2 s into a foreground outage), so a quick return from another app
+ * shows nothing. Then a slim "Reconnecting…" line appears; red banners are kept for failures
+ * that need the user and for a lasting loss (the core's `reconnecting`, after about 15 s).
+ */
 internal fun browseBanner(state: BrowseState, nowMs: Long): Banner? {
     val host = state.host
     val saved = state.savedAtMs?.let { " Showing saved data from ${agoLabel(it, nowMs)}." } ?: ""
+    val scopes = if (state.home?.incomplete_scopes?.isNotEmpty() == true) Banner("Some host data is still loading.") else null
     return when {
         state.fatal || state.row?.fatal == true -> Banner("Connection unavailable — reopen verde.", error=true)
-        host == null || host.auth_state == "loading" -> if (state.savedAtMs != null) Banner("Loading.$saved", busy=true) else null
+        host == null || host.auth_state == "loading" -> null
         needsPairing(state) -> null
         host.auth_state == "repair_required" -> Banner("Pair again — device authorization needs renewal.", BannerAction.Hosts, error=true)
         host.trust_proposal != null -> Banner("Review this host's identity before connecting.", BannerAction.Hosts, error=true)
         host.update_required -> Banner("Update required — update verde on this phone or host.", error=true)
-        !state.networkAvailable -> Banner("You're offline.$saved", error=true)
-        host.phase == "failed" || host.error?.failure_kind == "network" ->
-            Banner("Can't reach ${state.row?.saved?.label ?: host.label}. Is Tailscale on?$saved", BannerAction.Retry, error=true)
         state.home?.error != null || state.workspaces?.error != null ->
             Banner("Couldn't load the latest data. Pull down to retry.$saved", BannerAction.Retry, error=true)
-        host.phase != "ready" -> Banner("Connecting…$saved", busy=true)
-        state.savedAtMs != null -> Banner("Updating…$saved", busy=true)
-        state.home?.incomplete_scopes?.isNotEmpty() == true -> Banner("Some host data is still loading.")
-        else -> null
+        !host.connection_notice || host.connection == "ready" -> scopes
+        host.connection == "failed" || host.connection == "reconnecting" ->
+            Banner("Can't reach ${state.row?.saved?.label ?: host.label}. Is Tailscale on?$saved", BannerAction.Retry, error=true)
+        !state.networkAvailable || host.connection == "offline" -> Banner("You're offline.$saved", error=true)
+        else -> Banner("Reconnecting…", slim=true)
+    }
+}
+
+internal const val SLIM_BANNER = "slim-banner"
+
+/** The quiet reconnect line: floats over the top of the content (no layout shift), never error-coloured. */
+@Composable
+internal fun SlimBanner(text: String, modifier: Modifier = Modifier) {
+    Surface(modifier.testTag(SLIM_BANNER).semantics { liveRegion = LiveRegionMode.Polite }, shape = RoundedCornerShape(50),
+        color = MaterialTheme.colorScheme.secondaryContainer, shadowElevation = 2.dp) {
+        Text(text, Modifier.padding(horizontal = 12.dp, vertical = 4.dp), style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSecondaryContainer, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -444,6 +465,7 @@ private fun BrowseFrame(
                 navigationIcon = { IconButton(onClick = onBack, modifier = Modifier.named("Back")) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null) } })
         }
         PullToRefreshBox(isRefreshing = state.refreshing, onRefresh = onRefresh, modifier = Modifier.fillMaxSize()) {
+            val shown = browseBanner(state, now)
             // Focus scrolling uses the viewport, not content padding. Exclude the fixed band so a
             // focused last row (and its ring) stays above it; keep the same total scroll clearance.
             // The scroll container is not a keyboard stop; its rows are.
@@ -463,7 +485,7 @@ private fun BrowseFrame(
                         }
                     }
                 }
-                browseBanner(state, now)?.let { banner ->
+                shown?.takeUnless { it.slim }?.let { banner ->
                     item(key = "banner") {
                         Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                             colors = CardDefaults.cardColors(containerColor =
@@ -482,6 +504,7 @@ private fun BrowseFrame(
                 }
                 content()
             }
+            shown?.takeIf { it.slim }?.let { SlimBanner(it.text, Modifier.align(Alignment.TopCenter).padding(top = 8.dp)) }
         }
     }
     if (band) BottomBand(Modifier.align(Alignment.BottomCenter))

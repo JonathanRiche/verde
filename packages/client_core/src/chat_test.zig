@@ -334,6 +334,33 @@ test "chat tail retries after transport failure and only applied sequence advanc
     try expect(f.host.state.revision == before);
 }
 
+test "a tail cancelled by backgrounding is not a thread error and resumes at its cursor" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    try f.seedTurn();
+    try f.tail(.{ .status = "running", .events = .{.{ .seq = 1, .kind = "assistant_delta", .payload_json = "{\"text\":\"one\"}" }} });
+    try f.tick(160);
+    _ = try f.find("chat.turn.tail");
+    // This fixture is not a paired session, so background tears the transport down at once.
+    _ = try f.event("background", .{});
+    const view = try f.query("thread");
+    try expect(p.get(p.get(view, "data"), "error") == .null);
+    try expect(f.host.state.chat.threads[0].@"error" == null);
+    try eql("one", f.host.state.chat.threads[0].overlay[0].body);
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        tx.state.lifecycle = .foreground;
+        try rpc.attachBearer(&tx, "fixture-token", "0123456789abcdef0123456789abcdef", "fixture-pin");
+        tx.state.rpc.phase = .ready;
+        _ = try tx.commit(&f.host, f.a());
+    }
+    f.now += 1000;
+    _ = try f.event("foreground", .{});
+    try expect(p.uint(p.get(try f.params("chat.turn.tail"), "after_seq")).? == 1);
+}
+
 test "chat scopes deny sends locally and draft writes remain ordered" {
     var f = try Fixture.init();
     defer f.deinit();

@@ -16,6 +16,7 @@ pub const companion = @import("companion.zig");
 pub const schedules = @import("schedules.zig");
 pub const voice = @import("voice.zig");
 pub const attachments = @import("attachments.zig");
+pub const link = @import("link.zig");
 const chat_index = @import("chat_index.zig");
 const profile = @import("verde_remote").profile;
 const state_clone = @import("state_clone.zig");
@@ -90,6 +91,7 @@ pub const State = struct {
     voice: voice.State = .{},
     attachments: attachments.State = .{},
     chat_index: chat_index.State = .{},
+    link: link.State = .{},
     lifecycle: Lifecycle = .created,
     revision: u64 = 0,
     generation: u64 = 0,
@@ -159,6 +161,7 @@ pub const Host = struct {
         try push.pump(&tx);
         try chat_index.pump(&tx);
         try attention.pump(&tx);
+        try link.pump(&tx);
         return tx.commit(self, output_allocator);
     }
 
@@ -309,6 +312,7 @@ pub const Transaction = struct {
             }
             try self.remove(i);
         }
+        link.invalidated(self);
     }
 
     pub fn remove(self: *Transaction, index: usize) ApiError!void {
@@ -355,16 +359,8 @@ pub const Transaction = struct {
             self.changed = true;
         } else if (eq(tag, "foreground") or eq(tag, "background")) {
             if (s.lifecycle == .created) return error.InvalidLifecycle;
-            const next: Lifecycle = if (eq(tag, "foreground")) .foreground else .background;
-            if (s.lifecycle != next) {
-                if (next == .background) {
-                    auth.suspendSession(self);
-                    try self.invalidateTransport();
-                    s.stale = true;
-                }
-                s.lifecycle = next;
-                self.changed = true;
-            }
+            // A ready connection is held through a short background (link.zig).
+            if (eq(tag, "foreground")) try link.foreground(self) else try link.background(self, event);
         } else if (eq(tag, "network_changed")) {
             const available = try boolean(event, "available");
             const id = try string(event, "network_id");
@@ -520,7 +516,10 @@ pub const Transaction = struct {
             }
             self.completion_matched = true;
             if (kind == .socket and !eq(tag, "ws_closed")) {
-                if (eq(tag, "ws_message")) try sync.pushFrom(self, p.id, try string(event, "text"));
+                if (eq(tag, "ws_message")) {
+                    if (eq(p.key, "auth_socket")) try link.frame(self);
+                    try sync.pushFrom(self, p.id, try string(event, "text"));
+                }
                 return;
             }
             try self.remove(i);
@@ -532,6 +531,7 @@ pub const Transaction = struct {
                 try self.setTimer(p.purpose, @intCast(p.deadline - self.state.now_ms.?));
                 return;
             }
+            if (try link.complete(self, p)) return;
             if (try sync.delta.complete(self, p, event)) return;
             if (try auth.complete(self, p, event)) return;
             if (try terminal.complete(self, p, event)) return;
@@ -830,7 +830,7 @@ fn hostItem(a: A, s: *const State) ApiError![]u8 {
         .runtime_id = s.rpc.runtime_id orelse if (s.auth.pin) |pin| pin.runtime_id else null,
         .instance_id = s.rpc.instance_id orelse if (s.auth.pin) |pin| pin.instance_id else null,
         .phase = if (s.auth.proposal != null or s.auth.blocked or s.auth.retry != null) s.auth.phase else if (s.rpc.bearer != null) @tagName(s.rpc.phase) else s.auth.phase,
-        .lifecycle = @tagName(s.lifecycle),
+        .lifecycle = if (link.holding(s)) "background" else @tagName(s.lifecycle),
         .auth_state = s.auth_state,
         .sync_state = if (s.sync.loading) "loading" else if (s.stale) "stale" else if (s.sync.snapshot != .null) "ready" else "empty",
         .capabilities = s.rpc.runtime_capabilities,
@@ -839,6 +839,8 @@ fn hostItem(a: A, s: *const State) ApiError![]u8 {
         .trust_proposal = s.auth.proposal,
         .update_required = s.rpc.update_required,
         .@"error" = s.host_error,
+        .connection = link.connection(s),
+        .connection_notice = link.notice(s),
     });
 }
 fn operationsOf(a: A, s: *const State) ApiError![]const Operation {

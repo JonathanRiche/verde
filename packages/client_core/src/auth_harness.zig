@@ -184,6 +184,27 @@ test "auth changed TLS pin requires durable retrust before credential reuse" {
     _ = try find(try f.done(write), "http_request");
 }
 
+test "auth a held background resumes without probe, token or ticket; grace expiry reconnects from the probe" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const batch = try f.token(try f.credential(try f.exchange(true)));
+    _ = try find(try f.response(try find(batch, "http_request"), 200, .{ .access_protocol_version = 1, .ticket = secret, .expires_at_ms = f.now + 30000 }), "ws_open");
+    f.host.state.rpc.phase = .ready;
+    f.host.state.rpc.instance_id = instance_id;
+    try expect(h.eq(f.host.state.auth_state, "paired"));
+    const held = try f.event("background", .{});
+    try no(held, "ws_close");
+    try no(held, "http_cancel");
+    f.now += 5000;
+    const resumed = try f.event("foreground", .{});
+    try no(resumed, "tls_probe");
+    try no(resumed, "http_request");
+    try expect(f.host.state.rpc.bearer != null and f.host.state.auth.token != null);
+    _ = try find(try f.fire(try find(try f.event("background", .{}), "set_timer")), "ws_close");
+    try expect(f.host.state.auth.token == null);
+    _ = try find(try f.event("foreground", .{}), "tls_probe");
+}
+
 fn findUrl(batch: V, suffix: []const u8) !V {
     for (get(batch, "effects").array.items) |effect| {
         if (!h.eq(get(effect, "type").string, "http_request")) continue;

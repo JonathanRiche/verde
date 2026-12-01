@@ -45,8 +45,15 @@ records back unchanged and protect credentials with Keystore/Keychain.
 
 Tokens remain private in `State.auth`; queries contain no token/credential/grant.
 Refresh is single-flight, two minutes before wall-clock expiry. Foreground and
-network changes re-evaluate time and redo TLS/discovery. Backgrounding cancels
-transport/timers but preserves issued writes and their original correlations.
+network changes re-evaluate time and redo TLS/discovery whenever the transport
+was invalidated. A ready session is held through a background for up to 30 s
+(`link.zig`): during the hold auth neither refreshes, re-tickets nor reconnects,
+and a `foreground` inside it keeps the existing token and socket (no TLS probe,
+discovery, token or ticket). When the hold ends (timer, socket close, network
+change, removal, shutdown, `grace_ms: 0`, or a `foreground` later than the
+grace by either clock), backgrounding drops the token and verified TLS state and
+cancels transport/timers, but preserves issued writes and their original
+correlations; the next foreground redoes TLS/discovery as above.
 Token replacement closes the previous socket and requests a fresh ticket.
 No ticket is reused or put in a URL. Authentication stops in `repair_required`
 after one rejected credential/token retry. Ordinary transport failures use the

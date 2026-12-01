@@ -26,10 +26,14 @@ internal object ConnectionDiagnostics {
             }
         }
         scope.launch {
-            browse.state.map { listOf(it.host?.phase == "ready", it.host?.sync_state == "ready",
-                it.refreshing, it.savedAtMs != null, browseBanner(it, System.currentTimeMillis())?.busy == true) }
+            browse.state.map { state ->
+                val banner = browseBanner(state, System.currentTimeMillis())
+                listOf(state.host?.phase == "ready", state.host?.sync_state == "ready", state.refreshing, state.savedAtMs != null,
+                    state.host?.connection ?: "none", state.host?.connection_notice == true,
+                    when { banner == null -> "none"; banner.slim -> "slim"; banner.error -> "error"; else -> "info" })
+            }
                 .distinctUntilChanged().collect {
-                    log("ready=${it[0]} synced=${it[1]} refreshing=${it[2]} cached=${it[3]} busy_banner=${it[4]}")
+                    log("ready=${it[0]} synced=${it[1]} refreshing=${it[2]} cached=${it[3]} connection=${it[4]} notice=${it[5]} banner=${it[6]}")
                 }
         }
     }

@@ -311,6 +311,12 @@ fn finish(tx: *host.Transaction, call: Call, value: ?V, err: ?host.LocalError) h
     tx.changed = true;
 }
 
+/// A read cut off by our own transport invalidation (background, network
+/// change) or a platform cancellation. Not a failure of the request itself.
+pub fn cancelled(err: host.LocalError) bool {
+    return eq(u8, err.domain, "transport") and eq(u8, err.code, "cancelled");
+}
+
 pub fn failure(kind: connection.FailureKind, code: []const u8, uncertain: bool) host.LocalError {
     return .{ .domain = switch (kind) {
         .authentication, .session_authentication => "auth",

@@ -331,8 +331,10 @@ root scoped-rules index gets an entry for each.
 **Lifecycle (both):**
 - Foreground: refresh the token if needed → mint a ticket → open the WS →
   delta catch-up from the cursor → resume tail loops for running turns.
-- Background: close the WS within a few seconds and stop polling. Push takes
-  over.
+- Background: the core holds a ready connection for up to 30 s, so a quick
+  return resumes without reconnecting, then closes the WS and stops polling.
+  Push takes over. Connection status shows only after the core's
+  `connection_notice` (about 2 s into a foreground outage).
 - Network change: reconnect with the core's jittered backoff.
 
 ## 8. Push notifications
