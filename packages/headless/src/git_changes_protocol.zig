@@ -437,7 +437,8 @@ pub const CommitMessageRequest = struct {
 pub const CommitMessageResult = struct {
     message: []const u8,
     /// Suggested `feature/<slug>` branch from the same model call (falls back
-    /// to a slug of the subject). Pass it as `CommitRequest.branch_name`.
+    /// to a slug of the subject); `feature/<number>-<slug>` when the chat is
+    /// linked to exactly one issue. Pass it as `CommitRequest.branch_name`.
     branch: ?[]const u8 = null,
     provider: []const u8,
     model: []const u8,
@@ -681,6 +682,9 @@ pub const PrPrepareResult = struct {
     body: []const u8 = "",
     /// The PR already open for `branch`; clients show it instead of creating.
     existing: ?PullRequest = null,
+    /// Issues the chat is linked to (`chat.issue.link`); `body` already ends
+    /// with a `Closes #N` line for each linked issue it did not close.
+    issues: []const @import("issue_protocol.zig").IssueRef = &.{},
 };
 
 pub const PrMessageRequest = struct {

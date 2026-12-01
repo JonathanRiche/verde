@@ -24,7 +24,9 @@ const workspace_file_search = @import("../daemon/workspace_file_search.zig");
 const git_changes = @import("../daemon/git_changes.zig");
 const pull_request = @import("../daemon/pull_request.zig");
 const pull_request_status = @import("../daemon/pull_request_status.zig");
+const issues = @import("../daemon/issues.zig");
 const git_changes_protocol = headless.git_changes_protocol;
+const issue_protocol = headless.issue_protocol;
 const workspace_folders = @import("../workspace/folders.zig");
 const browser_cookie_import = @import("../daemon/browser_cookie_import.zig");
 const access_store = @import("../daemon/access_store.zig");
@@ -2672,6 +2674,9 @@ pub const Daemon = struct {
     git_changes: GitChangesState,
     /// Scripted GitHub CLI for pull request tests; null runs the real `gh`.
     gh_runner_override: ?pull_request.Runner = null,
+    /// GitHub issue results in memory only, and the cap on concurrent `gh`
+    /// processes for issues (daemon/issues.zig).
+    issue_cache: issues.Cache,
     /// Serializes workspace close with chat-turn admission. Taken before
     /// lockDaemon/store locks, never while holding them.
     workspace_lifecycle_mutex: ParkingMutex = .{},
@@ -2770,12 +2775,14 @@ pub const Daemon = struct {
             .test_retention_override_ms = retentionOverrideMsFromEnv(allocator),
             .journal = .{ .max_entries = journalEntryCapFromEnv(allocator) },
             .git_changes = .init(allocator),
+            .issue_cache = .init(allocator),
         };
     }
 
     pub fn deinit(self: *Daemon) void {
         self.file_search_indexes.deinit(self.allocator);
         self.git_changes.deinit();
+        self.issue_cache.deinit();
         if (self.pref_path.len != 0) self.allocator.free(self.pref_path);
         self.allocator.free(self.runtime_id);
         self.allocator.free(self.instance_id);
@@ -3262,6 +3269,7 @@ pub const Daemon = struct {
             !std.mem.eql(u8, method, headless.attachment_protocol.METHOD_CHAT_ATTACHMENT_CREATE) and
             !std.mem.eql(u8, method, headless.attachment_protocol.METHOD_CHAT_ATTACHMENT_APPEND) and
             !std.mem.eql(u8, method, headless.attachment_protocol.METHOD_CHAT_ATTACHMENT_COMMIT) and
+            !std.mem.eql(u8, method, issue_protocol.METHOD_CHAT_ISSUE_LINK) and
             !self.accepting_mutations and methodMutatesState(method))
         {
             return try errorResponseAlloc(
@@ -3339,6 +3347,9 @@ pub const Daemon = struct {
         if (std.mem.eql(u8, method, git_changes_protocol.METHOD_PR_STATUS)) return try gitChangesPrStatusResponse(self, id_value, params);
         if (std.mem.eql(u8, method, git_changes_protocol.METHOD_PR_MERGE)) return try gitChangesPrMergeResponse(self, id_value, params);
         if (std.mem.eql(u8, method, git_changes_protocol.METHOD_PR_READY)) return try gitChangesPrReadyResponse(self, id_value, params);
+        if (std.mem.eql(u8, method, issue_protocol.METHOD_ISSUE_LIST)) return try issueListResponse(self, id_value, params);
+        if (std.mem.eql(u8, method, issue_protocol.METHOD_ISSUE_VIEW)) return try issueViewResponse(self, id_value, params);
+        if (std.mem.eql(u8, method, issue_protocol.METHOD_CHAT_ISSUE_LINK)) return try chatIssueLinkResponse(self, id_value, params);
         if (std.mem.eql(u8, method, git_changes_protocol.METHOD_CONFIG_COMMIT_SET)) return try configCommitSetResponse(self, id_value, params);
         if (std.mem.eql(u8, method, store_protocol.METHOD_BROWSER_COOKIE_SOURCES_LIST)) return try browserCookieSourcesListResponse(self, id_value);
         if (std.mem.eql(u8, method, store_protocol.METHOD_BROWSER_COOKIE_DOMAINS_LIST)) return try browserCookieDomainsListResponse(self, id_value, params);
@@ -11265,6 +11276,9 @@ fn workspaceAliasResolvingMethod(method: []const u8) bool {
         store_protocol.METHOD_CHAT_MESSAGE_APPEND,
         workspace_files_protocol.METHOD_LIST,
         workspace_files_protocol.METHOD_READ,
+        issue_protocol.METHOD_ISSUE_LIST,
+        issue_protocol.METHOD_ISSUE_VIEW,
+        issue_protocol.METHOD_CHAT_ISSUE_LINK,
     };
     for (methods) |candidate| {
         if (std.mem.eql(u8, method, candidate)) return isStoreMethod(method) or methodRunsUnlocked(method);
@@ -12308,6 +12322,8 @@ fn loadThreadGetResult(
     }
     if (rows.err) |_| return error.StoreUnavailable;
 
+    const thread_issues = try store.threadIssueLinks(allocator, request.workspace_id, request.local_thread_id);
+    errdefer daemon_store.freeIssueRefs(allocator, thread_issues);
     const store_revision = store.storeRevision() catch return error.StoreUnavailable;
     return .{
         .thread = .{
@@ -12331,6 +12347,7 @@ fn loadThreadGetResult(
             .repository_id = repository_id,
             .repository_cwd = repository_cwd,
             .messages = try messages_list.toOwnedSlice(allocator),
+            .issues = thread_issues,
         },
         .store_revision = store_revision,
     };
@@ -12352,6 +12369,7 @@ fn freeThreadGetResult(allocator: std.mem.Allocator, result: store_protocol.Thre
     if (result.thread.repository_cwd) |value| allocator.free(value);
     for (result.thread.messages) |message| freeOwnedMessage(allocator, message);
     allocator.free(result.thread.messages);
+    daemon_store.freeIssueRefs(allocator, result.thread.issues);
 }
 
 fn freeOwnedMessage(allocator: std.mem.Allocator, message: store_protocol.Message) void {
@@ -12697,7 +12715,10 @@ fn loadThreadListResult(
         \\  and (?1 = '' or w.workspace_id = ?1)
         \\  and (?4 < 0 or t.open = ?4)
         \\  and (?5 = '' or instr(lower(t.title), lower(?5)) > 0
-        \\       or instr(lower(coalesce(d.description, '')), lower(?5)) > 0)
+        \\       or instr(lower(coalesce(d.description, '')), lower(?5)) > 0
+        \\       or exists (select 1 from thread_issue_links l
+        \\                  where l.workspace_id = w.workspace_id and l.local_thread_id = t.local_thread_id
+        \\                    and ('#' || l.key = trim(?5) or instr(lower(l.title), lower(?5)) > 0)))
         \\order by
         \\  case when ?6 = 1 then -(case when t.last_activity_at >= 1000000000000
         \\    then t.last_activity_at / 1000 else coalesce(t.last_activity_at, 0) end)
@@ -12770,6 +12791,10 @@ fn loadThreadListResult(
         freeThreadListItem(allocator, items.items[extra_index]);
         items.items.len = extra_index;
     }
+    // Issue links (`chat.issue.link`), read after the row statement closed.
+    for (items.items) |*item| {
+        item.issues = try store.threadIssueLinks(allocator, item.workspace_id, item.local_thread_id);
+    }
     const next_cursor = if (has_more) blk: {
         const next_offset = std.math.add(usize, offset, items.items.len) catch return error.InvalidParams;
         break :blk try encodePageCursor(
@@ -12809,6 +12834,7 @@ fn freeThreadListItem(allocator: std.mem.Allocator, item: store_protocol.ThreadL
     if (item.runtime_id) |value| allocator.free(value);
     if (item.repository_id) |value| allocator.free(value);
     if (item.repository_cwd) |value| allocator.free(value);
+    if (item.issues.len > 0) daemon_store.freeIssueRefs(allocator, item.issues);
 }
 
 fn loadMessageListResult(
@@ -13654,6 +13680,15 @@ fn loadSnapshotContents(
             if (rows.err) |_| return error.StoreUnavailable;
         }
 
+        // Issue links (`chat.issue.link`) ride on each thread.
+        const issue_links = try store.workspaceIssueLinks(arena, workspace_row.workspace.workspace_id);
+        if (issue_links.len > 0) for (thread_rows.items) |*thread_row| {
+            var refs: std.ArrayList(issue_protocol.IssueRef) = .empty;
+            for (issue_links) |link| {
+                if (std.mem.eql(u8, link.local_thread_id, thread_row.thread.local_thread_id)) refs.append(arena, link.ref) catch return error.OutOfMemory;
+            }
+            thread_row.thread.issues = refs.items;
+        };
         var threads: std.ArrayList(store_protocol.Thread) = .empty;
         for (thread_rows.items) |*thread_row| {
             var messages: std.ArrayList(store_protocol.Message) = .empty;
@@ -14332,6 +14367,12 @@ fn methodRunsUnlocked(method: []const u8) bool {
         // provider with no daemon lock; state sits behind git_changes.mutex.
         std.mem.startsWith(u8, method, "git.changes.") or
         std.mem.eql(u8, method, git_changes_protocol.METHOD_CONFIG_COMMIT_SET) or
+        // Issue intake runs git and gh with no daemon lock and takes short
+        // store windows for the link ledger; chat.issue.link checks the
+        // drain flag itself.
+        std.mem.eql(u8, method, issue_protocol.METHOD_ISSUE_LIST) or
+        std.mem.eql(u8, method, issue_protocol.METHOD_ISSUE_VIEW) or
+        std.mem.eql(u8, method, issue_protocol.METHOD_CHAT_ISSUE_LINK) or
         std.mem.eql(u8, method, store_protocol.METHOD_BROWSER_COOKIE_SOURCES_LIST) or
         std.mem.eql(u8, method, store_protocol.METHOD_BROWSER_COOKIE_DOMAINS_LIST) or
         std.mem.eql(u8, method, store_protocol.METHOD_BROWSER_COOKIE_EXPORT) or
@@ -18195,6 +18236,11 @@ fn gitChangesCommitMessageResponse(daemon: *Daemon, id_value: std.json.Value, pa
     const service = gitChangesPinStore(daemon);
     const title = gitChangesThreadTitle(arena, service, review.workspace_id, review.thread_id);
     if (service) |svc| _ = svc.in_flight.fetchSub(1, .monotonic);
+    // A chat working on exactly one issue suggests `feature/<n>-<slug>`.
+    const issue_branch: ?[]const u8 = if (issues.soleIssue(issueThreadLinks(daemon, arena, review.workspace_id, review.thread_id))) |issue|
+        (issues.branchForIssue(arena, issue.number orelse 0, issue.title) catch null)
+    else
+        null;
 
     const prompt = try std.fmt.allocPrint(arena,
         \\Write a git commit message for the diff below.
@@ -18248,7 +18294,7 @@ fn gitChangesCommitMessageResponse(daemon: *Daemon, id_value: std.json.Value, pa
         const generated = (try git_changes.splitGeneratedMessage(arena, result.reply_text)) orelse continue;
         return try okValueResponse(allocator, id_value, git_changes_protocol.CommitMessageResult{
             .message = generated.message,
-            .branch = generated.branch,
+            .branch = issue_branch orelse generated.branch,
             .provider = @tagName(candidate),
             .model = model,
         });
@@ -18887,6 +18933,188 @@ fn gitChangesStatusResponse(daemon: *Daemon, id_value: std.json.Value, params: s
 }
 
 // ---------------------------------------------------------------------------
+// Issue intake (`issue.list`, `issue.view`, `chat.issue.link`). References,
+// gh calls, parsing, rendering and the cache live in daemon/issues.zig; these
+// handlers find the workspace's GitHub remotes, fill linked chats from the
+// store and write the link ledger. git and gh run with no daemon lock held.
+
+fn issueFailureResponse(allocator: std.mem.Allocator, id_value: std.json.Value, failure: issues.Failure) ![]u8 {
+    return try errorResponseAlloc(allocator, id_value, failure.code, failure.message);
+}
+
+/// The workspace's repositories (as `git.changes.workspace` lists them), plus
+/// the chat's own when `local_thread_id` is given, with their GitHub remotes.
+fn issueRepoSet(daemon: *Daemon, git: *git_changes.Git, workspace_id: []const u8, local_thread_id: ?[]const u8) !issues.RepoSet {
+    const arena = git.arena;
+    var roots: std.ArrayList([]const u8) = .empty;
+    if (local_thread_id) |thread_id| if (thread_id.len > 0) {
+        if (try gitChangesPrRoots(daemon, arena, git, .{ .workspace_id = workspace_id, .local_thread_id = thread_id })) |thread_roots| {
+            try roots.appendSlice(arena, thread_roots);
+        }
+    };
+    for (try gitChangesWorkspaceRoots(daemon, arena, git, workspace_id)) |root| {
+        const seen = for (roots.items) |known| {
+            if (std.mem.eql(u8, known, root)) break true;
+        } else false;
+        if (!seen) try roots.append(arena, root);
+    }
+    return issues.loadRepoSet(git, roots.items) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => .{},
+    };
+}
+
+fn issueRunner(daemon: *Daemon, arena: std.mem.Allocator, storage: *?pull_request.Gh) !?issues.Runner {
+    return gitChangesPrRunner(daemon, arena, storage);
+}
+
+/// Committed chats already linked to each summary (no network). Best effort:
+/// without a store the lists stay empty.
+fn issueFillChats(daemon: *Daemon, arena: std.mem.Allocator, workspace_id: []const u8, summaries: []issue_protocol.IssueSummary) !void {
+    if (summaries.len == 0) return;
+    const service = gitChangesPinStore(daemon) orelse return;
+    defer _ = service.in_flight.fetchSub(1, .monotonic);
+    lockStoreService(service);
+    defer service.mutex.unlock();
+    for (summaries) |*summary| {
+        summary.chats = service.store.chatsForIssue(arena, workspace_id, summary.ref) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => &.{},
+        };
+    }
+}
+
+/// The issue links of one chat (empty without a store).
+fn issueThreadLinks(daemon: *Daemon, arena: std.mem.Allocator, workspace_id: []const u8, local_thread_id: []const u8) []const issue_protocol.IssueRef {
+    const service = gitChangesPinStore(daemon) orelse return &.{};
+    defer _ = service.in_flight.fetchSub(1, .monotonic);
+    lockStoreService(service);
+    defer service.mutex.unlock();
+    return service.store.threadIssueLinks(arena, workspace_id, local_thread_id) catch &.{};
+}
+
+fn issueListResponse(daemon: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+    const allocator = daemon.allocator;
+    var parsed = parseDaemonParams(issue_protocol.IssueListRequest, allocator, params) catch
+        return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid issue list request");
+    defer parsed.deinit();
+    const request = parsed.value;
+    const options = issues.listOptions(request) orelse
+        return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid issue list filter, state, limit, labels or query");
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var git = git_changes.Git.init(arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return try gitChangesPrGitUnavailable(allocator, id_value),
+    };
+    defer git.deinit();
+    const set = try issueRepoSet(daemon, &git, request.workspace_id, request.local_thread_id);
+    const entry = set.pick(request.root) orelse {
+        if (request.root != null and set.entries.len > 0) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "unknown repository for this workspace");
+        return try issueFailureResponse(allocator, id_value, issues.not_github);
+    };
+    var gh_storage: ?pull_request.Gh = null;
+    defer if (gh_storage) |*gh| gh.deinit();
+    const runner = (try issueRunner(daemon, arena, &gh_storage)) orelse return try issueFailureResponse(allocator, id_value, issues.gh_missing);
+    const listed = switch (try issues.cachedList(&daemon.issue_cache, runner, arena, entry, options, request.refresh, nowMs())) {
+        .ok => |value| value,
+        .failed => |failure| return try issueFailureResponse(allocator, id_value, failure),
+    };
+    const summaries = try arena.dupe(issue_protocol.IssueSummary, listed.data.issues);
+    try issueFillChats(daemon, arena, request.workspace_id, summaries);
+    const defaults = try set.defaults(arena);
+    const candidates = try arena.alloc(issue_protocol.IssueRepo, defaults.len);
+    for (defaults, candidates) |candidate, *slot| slot.* = try issues.RepoSet.toProtocol(candidate, arena);
+    return try okValueResponse(allocator, id_value, issue_protocol.IssueListResult{
+        .repo = try issues.RepoSet.toProtocol(entry, arena),
+        .candidates = candidates,
+        .issues = summaries,
+        .truncated = listed.data.truncated,
+        .cached_at_ms = listed.cached_at_ms,
+    });
+}
+
+fn issueViewResponse(daemon: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+    const allocator = daemon.allocator;
+    var parsed = parseDaemonParams(issue_protocol.IssueViewRequest, allocator, params) catch
+        return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid issue view request");
+    defer parsed.deinit();
+    const request = parsed.value;
+    const reference = issues.parseIssueReference(request.reference) orelse
+        return try issueFailureResponse(allocator, id_value, issues.invalid_reference);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var git = git_changes.Git.init(arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return try gitChangesPrGitUnavailable(allocator, id_value),
+    };
+    defer git.deinit();
+    const set = try issueRepoSet(daemon, &git, request.workspace_id, request.local_thread_id);
+    if (request.root) |root| if (set.pick(root) == null and set.entries.len > 0) {
+        return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "unknown repository for this workspace");
+    };
+    const target = switch (try issues.resolveReference(arena, set, reference, request.root)) {
+        .ok => |value| value,
+        .failed => |failure| return try issueFailureResponse(allocator, id_value, failure),
+    };
+    var gh_storage: ?pull_request.Gh = null;
+    defer if (gh_storage) |*gh| gh.deinit();
+    const runner = (try issueRunner(daemon, arena, &gh_storage)) orelse return try issueFailureResponse(allocator, id_value, issues.gh_missing);
+    var result = switch (try issues.cachedView(&daemon.issue_cache, runner, arena, target.entry, target.number, request.refresh, nowMs())) {
+        .ok => |value| value,
+        .failed => |failure| return try issueFailureResponse(allocator, id_value, failure),
+    };
+    var one = [_]issue_protocol.IssueSummary{result.summary};
+    try issueFillChats(daemon, arena, request.workspace_id, &one);
+    result.summary = one[0];
+    return try okValueResponse(allocator, id_value, result);
+}
+
+fn chatIssueLinkResponse(daemon: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+    const allocator = daemon.allocator;
+    var parsed = parseDaemonParams(issue_protocol.ChatIssueLinkRequest, allocator, params) catch
+        return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid chat issue link request");
+    defer parsed.deinit();
+    const request = parsed.value;
+    if (!issues.validLinkRef(request.ref)) {
+        return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "the link must be a GitHub issue or pull request");
+    }
+    lockDaemon(daemon);
+    const service = daemon.store_service;
+    if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    const accepting = daemon.accepting_mutations;
+    daemon.mutex.unlock();
+    const svc = service orelse return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_STORE_UNAVAILABLE, "store is unavailable");
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+    if (!accepting) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_STATE, "daemon is preparing shutdown and is not accepting mutations");
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const written = blk: {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        const revision = svc.store.setThreadIssueLink(request.workspace_id, request.local_thread_id, request.ref, request.linked, nowMs()) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidParams => return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "a chat can link at most 8 issues"),
+            else => return try storeErrorResponse(allocator, id_value, err),
+        };
+        const links = svc.store.threadIssueLinks(arena, request.workspace_id, request.local_thread_id) catch |err| return try storeErrorResponse(allocator, id_value, err);
+        const current = svc.store.storeRevision() catch |err| return try storeErrorResponse(allocator, id_value, err);
+        break :blk .{ .changed = revision, .links = links, .store_revision = current };
+    };
+    if (written.changed) |revision| daemon.appendJournalEntry(.chat_thread, request.local_thread_id, request.workspace_id, .{ .store = revision });
+    return try okValueResponse(allocator, id_value, issue_protocol.ChatIssueLinkResult{
+        .links = written.links,
+        .store_revision = written.store_revision,
+    });
+}
+
+// ---------------------------------------------------------------------------
 // Pull requests (`git.changes.pr_*`). Local checks, `gh` calls and text
 // live in daemon/pull_request.zig; these handlers resolve the repository,
 // run the model and write the transcript row. git and gh run with no daemon
@@ -18981,18 +19209,31 @@ fn gitChangesPrPrepareResponse(daemon: *Daemon, id_value: std.json.Value, params
     };
     const subjects = try arena.alloc([]const u8, prepared.commits.len);
     for (prepared.commits, subjects) |commit, *subject| subject.* = commit.subject;
+    const repository = try prepared.repo.display(arena);
+    // `Closes #N` for the chat's linked issues (editable in the sheet).
+    const links = issueThreadLinks(daemon, arena, request.workspace_id, request.local_thread_id);
+    const body = try gitChangesPrBodyWithIssues(arena, prepared.fallback.body, links, repository);
     return try okValueResponse(allocator, id_value, git_changes_protocol.PrPrepareResult{
         .root = branch.root,
         .name = std.fs.path.basename(branch.root),
         .branch = branch.facts.branch.?,
         .base = prepared.base,
-        .repository = try prepared.repo.display(arena),
+        .repository = repository,
         .commits = branch.facts.ahead_of_default,
         .subjects = subjects,
         .title = prepared.fallback.title,
-        .body = prepared.fallback.body,
+        .body = body,
         .existing = prepared.existing,
+        .issues = links,
     });
+}
+
+/// `body` plus missing `Closes #N` lines, unless that would pass GitHub's
+/// body limit (then the body is left as it is).
+fn gitChangesPrBodyWithIssues(arena: std.mem.Allocator, body: []const u8, links: []const issue_protocol.IssueRef, repository: []const u8) ![]const u8 {
+    if (links.len == 0) return body;
+    const with_lines = try issues.ensureClosingLines(arena, body, links, repository);
+    return if (with_lines.len <= pull_request.MAX_BODY_BYTES) with_lines else body;
 }
 
 fn gitChangesPrMessageResponse(daemon: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
@@ -19014,7 +19255,7 @@ fn gitChangesPrMessageResponse(daemon: *Daemon, id_value: std.json.Value, params
     };
     defer git.deinit();
     // Bounded inputs: commits and a truncated diff against the merge base.
-    const Input = struct { branch: []const u8, base: []const u8, commits: []const pull_request.Commit, stat: []const u8, diff: []const u8 };
+    const Input = struct { branch: []const u8, base: []const u8, commits: []const pull_request.Commit, stat: []const u8, diff: []const u8, repository: []const u8 };
     const input: Input = blk: {
         const branch = pull_request.inspect(&git, request.root) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -19033,8 +19274,10 @@ fn gitChangesPrMessageResponse(daemon: *Daemon, id_value: std.json.Value, params
             error.OutOfMemory => return error.OutOfMemory,
             else => return try gitChangesPrGitUnavailable(allocator, id_value),
         };
-        break :blk .{ .branch = head, .base = branch.facts.default_branch.?, .commits = commits, .stat = diff.stat, .diff = diff.diff };
+        const repository = if (branch.repo) |repo| try repo.display(arena) else "";
+        break :blk .{ .branch = head, .base = branch.facts.default_branch.?, .commits = commits, .stat = diff.stat, .diff = diff.diff, .repository = repository };
     };
+    const links: []const issue_protocol.IssueRef = if (request.local_thread_id) |thread_id| issueThreadLinks(daemon, arena, request.workspace_id, thread_id) else &.{};
     const chat_title: []const u8 = if (request.local_thread_id) |thread_id| title: {
         const service = gitChangesPinStore(daemon);
         defer if (service) |svc| {
@@ -19049,11 +19292,12 @@ fn gitChangesPrMessageResponse(daemon: *Daemon, id_value: std.json.Value, params
         .commits = input.commits,
         .stat = input.stat,
         .diff = input.diff,
+        .issue_lines = try issues.promptLines(arena, links),
     });
     switch (try gitChangesRunCommitModel(daemon, arena, request.root, prompt, pull_request.Text, pull_request.splitGeneratedText)) {
         .ok => |reply| return try okValueResponse(allocator, id_value, git_changes_protocol.PrMessageResult{
             .title = reply.value.title,
-            .body = reply.value.body,
+            .body = if (input.repository.len > 0) try gitChangesPrBodyWithIssues(arena, reply.value.body, links, input.repository) else reply.value.body,
             .provider = reply.provider,
             .model = reply.model,
         }),
@@ -26920,4 +27164,180 @@ test "pull request status, merge guard rails and gh failures run end to end agai
     gh.missing = true;
     const missing = try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_MERGE, .{ .workspace_id = "ws-pr", .root = root, .number = 12 });
     try std.testing.expectEqualStrings(git_changes_protocol.ERR_GH_MISSING, testPrErrorCode(missing));
+}
+
+/// Scripted gh for issue intake: list and view answers, every call recorded.
+const TestIssueGh = struct {
+    arena: std.mem.Allocator,
+    missing: bool = false,
+    list: pull_request.RunResult = .{ .exit_code = 0, .stdout = @embedFile("../daemon/testdata/issues/list.json") },
+    view: pull_request.RunResult = .{ .exit_code = 0, .stdout = @embedFile("../daemon/testdata/issues/view_issue.json") },
+    calls: std.ArrayList([]const u8) = .empty,
+
+    fn runner(self: *TestIssueGh) pull_request.Runner {
+        return .{ .context = self, .runFn = run };
+    }
+
+    fn run(context: *anyopaque, arena: std.mem.Allocator, cwd: []const u8, args: []const []const u8, timeout_ms: i64) pull_request.RunError!pull_request.RunResult {
+        _ = arena;
+        _ = cwd;
+        const self: *TestIssueGh = @ptrCast(@alignCast(context));
+        std.debug.assert(timeout_ms > 0);
+        if (self.missing) return error.GhMissing;
+        self.calls.append(self.arena, std.mem.join(self.arena, " ", args) catch return error.OutOfMemory) catch return error.OutOfMemory;
+        if (std.mem.eql(u8, args[0], "issue") and std.mem.eql(u8, args[1], "list")) return self.list;
+        if (std.mem.eql(u8, args[0], "issue") and std.mem.eql(u8, args[1], "view")) return self.view;
+        return .{ .exit_code = 1, .stderr = "unexpected gh call" };
+    }
+};
+
+fn testIssueResult(reply: std.json.Value) !std.json.ObjectMap {
+    if (reply.object.get("error")) |err| {
+        std.debug.print("unexpected error: {s}\n", .{err.object.get("message").?.string});
+        return error.TestUnexpectedError;
+    }
+    return reply.object.get("result").?.object;
+}
+
+test "issue intake end to end: list, view, link, the stored message carries the block, and gh failures" {
+    const allocator = std.testing.allocator;
+    var repo = (try repo_origin.TestOriginRepo.init("git@github.com:cli/cli.git")) orelse return error.SkipZigTest;
+    defer repo.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var daemon = Daemon.init(allocator);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const client_id = try registerTestClientId(&daemon, allocator);
+    defer allocator.free(client_id);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var gh: TestIssueGh = .{ .arena = arena };
+    daemon.gh_runner_override = gh.runner();
+
+    const ws = "ws-issue";
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "workspace.upsert", .{
+        .mutation = .{ .request_key = "issue-ws", .client_id = client_id },
+        .workspace = .{ .workspace_id = ws, .label = "Issues", .path = repo.root },
+    }));
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "workspace.repository.binding.upsert", .{
+        .mutation = .{ .request_key = "issue-bind", .client_id = client_id },
+        .workspace_id = ws,
+        .repository_id = "primary",
+        .binding = .{ .runtime_id = daemon.runtime_id, .root_path = repo.root },
+    }));
+
+    // List: the workspace's GitHub remote, "assigned to me" by default.
+    const listed = try testIssueResult(try testPrRpc(&daemon, arena, issue_protocol.METHOD_ISSUE_LIST, .{ .workspace_id = ws }));
+    try std.testing.expectEqualStrings("cli/cli", listed.get("repo").?.object.get("repository").?.string);
+    try std.testing.expectEqual(@as(usize, 1), listed.get("candidates").?.array.items.len);
+    try std.testing.expectEqual(@as(usize, 2), listed.get("issues").?.array.items.len);
+    try std.testing.expectEqual(@as(usize, 1), gh.calls.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, gh.calls.items[0], "issue list --repo github.com/cli/cli ") != null);
+    try std.testing.expect(std.mem.endsWith(u8, gh.calls.items[0], "--assignee @me"));
+    // Cached: no second gh call.
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, issue_protocol.METHOD_ISSUE_LIST, .{ .workspace_id = ws }));
+    try std.testing.expectEqual(@as(usize, 1), gh.calls.items.len);
+
+    // View by URL.
+    const viewed = try testIssueResult(try testPrRpc(&daemon, arena, issue_protocol.METHOD_ISSUE_VIEW, .{ .workspace_id = ws, .reference = "https://github.com/cli/cli/issues/15188#issuecomment-1" }));
+    const context_text = viewed.get("context_text").?.string;
+    try std.testing.expect(std.mem.startsWith(u8, context_text, "<github_issue v=\"1\" repo=\"cli/cli\" number=\"15188\" kind=\"issue\" url=\"https://github.com/cli/cli/issues/15188\">\n"));
+    try std.testing.expect(std.mem.endsWith(u8, context_text, "\n</github_issue>"));
+    const ref = viewed.get("summary").?.object.get("ref").?;
+    try std.testing.expectEqual(@as(usize, 2), gh.calls.items.len);
+
+    // References outside the workspace's remotes never reach gh.
+    const foreign = try testPrRpc(&daemon, arena, issue_protocol.METHOD_ISSUE_VIEW, .{ .workspace_id = ws, .reference = "torvalds/linux#1" });
+    try std.testing.expectEqualStrings(issue_protocol.ERR_NOT_WORKSPACE_REPOSITORY, testPrErrorCode(foreign));
+    try std.testing.expectEqualStrings(issue_protocol.ERR_INVALID_REFERENCE, testPrErrorCode(try testPrRpc(&daemon, arena, issue_protocol.METHOD_ISSUE_VIEW, .{ .workspace_id = ws, .reference = "#0" })));
+    try std.testing.expectEqual(@as(usize, 2), gh.calls.items.len);
+
+    // The client sends the block with the prompt; the stored user message is
+    // exactly that text. Then it links the issue to the chat.
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.upsert", .{
+        .mutation = .{ .request_key = "issue-thread", .client_id = client_id },
+        .workspace_id = ws,
+        .thread = .{ .local_thread_id = "t-issue", .title = "Fix the search filter" },
+    }));
+    const prompt = try std.fmt.allocPrint(arena, "{s}\n\n{s}", .{ issue_protocol.DEFAULT_ISSUE_PROMPT, context_text });
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.message.append", .{
+        .mutation = .{ .request_key = "issue-message", .client_id = client_id },
+        .workspace_id = ws,
+        .thread_id = "t-issue",
+        .message = .{ .message_id = "issue-user", .role = "user", .author = "You", .body = prompt },
+    }));
+    const revision_before = (try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.get", .{ .workspace_id = ws, .local_thread_id = "t-issue" }))).get("store_revision").?.integer;
+    const linked = try testIssueResult(try testPrRpc(&daemon, arena, issue_protocol.METHOD_CHAT_ISSUE_LINK, .{ .workspace_id = ws, .local_thread_id = "t-issue", .ref = ref }));
+    try std.testing.expectEqual(@as(usize, 1), linked.get("links").?.array.items.len);
+    try std.testing.expect(linked.get("store_revision").?.integer > revision_before);
+    // A planted link to another site is refused.
+    var bad_ref = try std.json.parseFromValueLeaky(issue_protocol.IssueRef, arena, ref, .{});
+    bad_ref.url = "https://evil.example/cli/cli/issues/15188";
+    try std.testing.expectEqualStrings(headless.protocol.ERR_INVALID_PARAMS, testPrErrorCode(try testPrRpc(&daemon, arena, issue_protocol.METHOD_CHAT_ISSUE_LINK, .{ .workspace_id = ws, .local_thread_id = "t-issue", .ref = bad_ref })));
+    try std.testing.expectEqualStrings(headless.protocol.ERR_RESOURCE_NOT_FOUND, testPrErrorCode(try testPrRpc(&daemon, arena, issue_protocol.METHOD_CHAT_ISSUE_LINK, .{ .workspace_id = ws, .local_thread_id = "nope", .ref = ref })));
+
+    const thread = (try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.get", .{ .workspace_id = ws, .local_thread_id = "t-issue" }))).get("thread").?.object;
+    try std.testing.expectEqual(@as(usize, 1), thread.get("issues").?.array.items.len);
+    const body = thread.get("messages").?.array.items[0].object.get("body").?.string;
+    try std.testing.expect(std.mem.startsWith(u8, body, "Resolve this GitHub issue.\n\n<github_issue v=\"1\" repo=\"cli/cli\" number=\"15188\""));
+    try std.testing.expectEqualStrings(prompt, body);
+
+    // History search finds the chat by `#15188`, not by a prefix of it.
+    const found = try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.list", .{ .workspace_id = ws, .query = "#15188" }));
+    try std.testing.expectEqual(@as(usize, 1), found.get("threads").?.array.items.len);
+    try std.testing.expectEqual(@as(usize, 1), found.get("threads").?.array.items[0].object.get("issues").?.array.items.len);
+    try std.testing.expectEqual(@as(usize, 0), (try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.list", .{ .workspace_id = ws, .query = "#1518" }))).get("threads").?.array.items.len);
+    // The snapshot carries the link too.
+    const snapshot = try testIssueResult(try testPrRpc(&daemon, arena, "core.snapshot", .{ .workspace_id = ws }));
+    try std.testing.expect(std.mem.indexOf(u8, try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = snapshot }, .{}), "\"issues\":[{\"tracker\":\"github\"") != null);
+
+    // The picker offers the existing chat for the linked issue.
+    const relisted = try testIssueResult(try testPrRpc(&daemon, arena, issue_protocol.METHOD_ISSUE_LIST, .{ .workspace_id = ws }));
+    var linked_chats: usize = 0;
+    for (relisted.get("issues").?.array.items) |item| {
+        const chats = item.object.get("chats").?.array.items;
+        if (chats.len > 0) {
+            try std.testing.expectEqualStrings("t-issue", chats[0].object.get("local_thread_id").?.string);
+            linked_chats += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), linked_chats);
+
+    // Pull request text: `Closes #15188`, kept once.
+    const links = issueThreadLinks(&daemon, arena, ws, "t-issue");
+    try std.testing.expectEqualStrings("Body\n\nCloses #15188", try gitChangesPrBodyWithIssues(arena, "Body", links, "cli/cli"));
+    try std.testing.expectEqualStrings("Fixes #15188", try gitChangesPrBodyWithIssues(arena, "Fixes #15188", links, "cli/cli"));
+
+    // gh failures, one line each with a stable code (refresh skips the cache).
+    const Failure = struct { pull_request.RunResult, []const u8 };
+    for ([_]Failure{
+        .{ .{ .exit_code = 4, .stderr = "To get started with GitHub CLI, please run:  gh auth login\n" }, issue_protocol.ERR_GH_UNAUTHENTICATED },
+        .{ .{ .exit_code = 1, .stderr = "GraphQL: Could not resolve to an issue or pull request with the number of 9. (repository.issue)\n" }, issue_protocol.ERR_ISSUE_NOT_FOUND },
+        .{ .{ .exit_code = 1, .stderr = "GraphQL: Could not resolve to a Repository with the name 'cli/cli'. (repository)\n" }, issue_protocol.ERR_REPOSITORY_UNAVAILABLE },
+    }) |case| {
+        gh.view = case[0];
+        const failed = try testPrRpc(&daemon, arena, issue_protocol.METHOD_ISSUE_VIEW, .{ .workspace_id = ws, .reference = "9", .refresh = true });
+        try std.testing.expectEqualStrings(case[1], testPrErrorCode(failed));
+        const message = failed.object.get("error").?.object.get("message").?.string;
+        try std.testing.expect(std.mem.indexOfScalar(u8, message, '\n') == null);
+    }
+    gh.missing = true;
+    try std.testing.expectEqualStrings(issue_protocol.ERR_GH_MISSING, testPrErrorCode(try testPrRpc(&daemon, arena, issue_protocol.METHOD_ISSUE_VIEW, .{ .workspace_id = ws, .reference = "9", .refresh = true })));
+    gh.missing = false;
+
+    // A workspace whose only remote is not on GitHub.
+    var git = try git_changes.Git.init(arena);
+    defer git.deinit();
+    _ = try git.run(repo.root, &.{ "remote", "set-url", "origin", "https://gitlab.com/cli/cli.git" }, .{ .read_only = false });
+    const calls_before = gh.calls.items.len;
+    try std.testing.expectEqualStrings(issue_protocol.ERR_NOT_GITHUB, testPrErrorCode(try testPrRpc(&daemon, arena, issue_protocol.METHOD_ISSUE_LIST, .{ .workspace_id = ws, .refresh = true })));
+    try std.testing.expectEqualStrings(issue_protocol.ERR_NOT_GITHUB, testPrErrorCode(try testPrRpc(&daemon, arena, issue_protocol.METHOD_ISSUE_VIEW, .{ .workspace_id = ws, .reference = "1" })));
+    try std.testing.expectEqual(calls_before, gh.calls.items.len);
+    // Bad list requests are refused before any work.
+    try std.testing.expectEqualStrings(headless.protocol.ERR_INVALID_PARAMS, testPrErrorCode(try testPrRpc(&daemon, arena, issue_protocol.METHOD_ISSUE_LIST, .{ .workspace_id = ws, .filter = "everyone" })));
 }

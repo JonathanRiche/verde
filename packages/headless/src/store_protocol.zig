@@ -8,6 +8,7 @@ const protocol = @import("protocol.zig");
 // The composite snapshot references the volatile registry DTOs directly so
 // the envelope has exactly one wire definition (m5_design §2 module-edge choice).
 const registry_protocol = @import("registry_protocol.zig");
+const issue_protocol = @import("issue_protocol.zig");
 
 // Stable storage method names.  These are wire identifiers, not dispatcher
 // implementation names, and must not be changed after publication.
@@ -373,6 +374,9 @@ pub const Thread = struct {
     /// Durable sort-index boundary before this bounded tail.
     message_offset: usize = 0,
     messages: []const Message = &.{},
+    /// Issues the chat works on (`chat.issue.link`; daemon-owned, filled by
+    /// `chat.thread.get` and ignored on writes).
+    issues: []const issue_protocol.IssueRef = &.{},
 };
 
 /// Durable state for one terminal surface.
@@ -757,6 +761,8 @@ pub const ThreadListItem = struct {
     runtime_id: ?[]const u8 = null,
     repository_id: ?[]const u8 = null,
     repository_cwd: ?[]const u8 = null,
+    /// Issues the chat works on (`chat.issue.link`).
+    issues: []const issue_protocol.IssueRef = &.{},
 };
 
 /// One durable thread and the revision from which it was read.
@@ -774,7 +780,8 @@ pub const ThreadListRequest = struct {
     cursor: ?[]const u8 = null,
     /// Null lists open and closed rows; false is the cold-history query.
     open: ?bool = null,
-    /// Case-insensitive title/description substring filter; empty matches all.
+    /// Case-insensitive title/description substring filter; empty matches
+    /// all. Also matches a linked issue's title, and `#<number>` its number.
     query: []const u8 = "",
     /// Order by last activity (newest first) instead of sort_index.
     recent_first: bool = false,

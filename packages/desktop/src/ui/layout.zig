@@ -2659,6 +2659,13 @@ pub fn handlePaletteMouseButton(state: *runtime.AppState, x: f32, y: f32, down: 
             .command_palette_row => command_palette.activateRow(state, hit.index, false),
             .command_palette_action_row => command_palette.runActionRow(state, hit.index),
             .command_palette_row_settings => command_palette.openRowWorkspaceSettings(state, hit.index),
+            .issue_palette_filter,
+            .issue_palette_repo,
+            .issue_palette_refresh,
+            .issue_palette_retry,
+            .issue_palette_settings,
+            .issue_palette_row_actions,
+            => command_palette.activateIssueControl(state, hit.action, hit.index),
             .folder_browser_input => focusModalInput(state, .folder_browser, hit.rect, x, clicks),
             .custom_agent_input => focusModalInput(state, custom_agent_form_ui.focusForInput(hit.index), hit.rect, x, clicks),
             .custom_agent_block => {},
@@ -4280,17 +4287,21 @@ pub fn handleOnboardingMouseButton(state: *runtime.AppState, x: f32, y: f32, but
     // Settings sits above onboarding when open; its selectable status text
     // shares this early routing slot.
     if (settings_modal.handleTextMouseButton(state, x, y, button, down, clicks)) return true;
+    // The issue picker's selectable error line shares this early slot.
+    if (command_palette.handleTextMouseButton(state, x, y, button, down, clicks)) return true;
     return onboarding_modal.handleMouseButton(state, x, y, button, down, clicks);
 }
 
 pub fn handleOnboardingMouseMotion(state: *runtime.AppState, x: f32, y: f32, buttons: palette.event.ButtonState) bool {
     if (settings_modal.handleTextMouseMotion(state, x, y)) return true;
+    if (command_palette.handleTextMouseMotion(state, x, y)) return true;
     return onboarding_modal.handleMouseMotion(state, x, y, buttons);
 }
 
 /// OS cursor over a topmost onboarding dialog (or Settings text); null otherwise.
 pub fn onboardingSystemCursorAt(state: *runtime.AppState, x: f32, y: f32) ?palette.platform.CursorShape {
     if (settings_modal.textSystemCursorAt(state, x, y)) |cursor| return cursor;
+    if (command_palette.textSystemCursorAt(state, x, y)) |cursor| return cursor;
     return onboarding_modal.systemCursorAt(state, x, y);
 }
 

@@ -74,6 +74,25 @@ export interface Thread {
   fast_mode?: string | null
   provider_thread_id?: string | null
   tui_dock_id?: number | null
+  /// GitHub issues / pull requests linked with `chat.issue.link`
+  /// (headless store_protocol `Thread.issues` / `ThreadListItem.issues`).
+  issues?: IssueRef[]
+}
+
+/// Stable identity of a tracker item (headless issue_protocol.zig `IssueRef`).
+export interface IssueRef {
+  tracker?: string
+  /// "github.com" or "<x>.ghe.com".
+  host: string
+  /// "owner/repo".
+  repository: string
+  /// "123".
+  key: string
+  number?: number | null
+  /// "issue" | "pull_request".
+  kind?: string
+  url: string
+  title?: string
 }
 
 export interface HerdrWorkspaceLink {

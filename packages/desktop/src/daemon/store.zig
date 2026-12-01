@@ -19,6 +19,7 @@ const platform_runtime = @import("platform_runtime");
 
 const store_protocol = headless.store;
 const protocol = headless.protocol;
+const issue_protocol = headless.issue_protocol;
 const log = std.log.scoped(.daemon_store);
 
 /// Test-only fault injection for crash/busy/latency ITs (B9). Armed only via
@@ -4410,6 +4411,167 @@ pub const Store = struct {
         ) catch |err| return mapStoreError(err);
     }
 
+    /// Link an issue to one durable thread, or with `linked == false` remove
+    /// the link (`chat.issue.link`). Links are visible state, so a change
+    /// advances store_revision; the new revision is returned, or null when
+    /// nothing changed (already linked, or not linked). At most
+    /// `MAX_LINKS_PER_THREAD` links per thread (InvalidParams past it);
+    /// ResourceNotFound for an unknown thread.
+    pub fn setThreadIssueLink(
+        self: *Self,
+        workspace_id: []const u8,
+        local_thread_id: []const u8,
+        ref: issue_protocol.IssueRef,
+        linked: bool,
+        now_ms: i64,
+    ) StoreError!?u64 {
+        if (!validIssueRef(ref) or local_thread_id.len == 0 or !validWorkspaceId(workspace_id)) return error.InvalidParams;
+        return self.setThreadIssueLinkInternal(workspace_id, local_thread_id, ref, linked, now_ms) catch |err| return mapStoreError(err);
+    }
+
+    fn setThreadIssueLinkInternal(
+        self: *Self,
+        workspace_id: []const u8,
+        local_thread_id: []const u8,
+        ref: issue_protocol.IssueRef,
+        linked: bool,
+        now_ms: i64,
+    ) !?u64 {
+        try self.conn.execNoArgs("begin immediate");
+        var committed = false;
+        defer if (!committed) self.conn.rollback();
+        const thread = (try self.conn.row(
+            "select 1 from threads t join workspaces w on w.id = t.workspace_id where w.workspace_id = ?1 and t.local_thread_id = ?2",
+            .{ workspace_id, local_thread_id },
+        )) orelse return error.ResourceNotFound;
+        thread.deinit();
+        const existing = blk: {
+            const row = (try self.conn.row(
+                "select title, url, kind from thread_issue_links where workspace_id = ?1 and local_thread_id = ?2 " ++
+                    "and tracker = ?3 and lower(host) = lower(?4) and lower(repository) = lower(?5) and key = ?6",
+                .{ workspace_id, local_thread_id, ref.tracker, ref.host, ref.repository, ref.key },
+            )) orelse break :blk null;
+            defer row.deinit();
+            break :blk std.mem.eql(u8, row.text(0), ref.title) and std.mem.eql(u8, row.text(1), ref.url) and std.mem.eql(u8, row.text(2), ref.kind);
+        };
+        if (linked) {
+            if (existing) |same| {
+                if (same) return null;
+            } else {
+                const count_row = (try self.conn.row(
+                    "select count(*) from thread_issue_links where workspace_id = ?1 and local_thread_id = ?2",
+                    .{ workspace_id, local_thread_id },
+                )) orelse return error.StoreCorrupt;
+                const count = count_row.int(0);
+                count_row.deinit();
+                if (count >= issue_protocol.MAX_LINKS_PER_THREAD) return error.InvalidParams;
+            }
+            try self.conn.exec(
+                "delete from thread_issue_links where workspace_id = ?1 and local_thread_id = ?2 " ++
+                    "and tracker = ?3 and lower(host) = lower(?4) and lower(repository) = lower(?5) and key = ?6",
+                .{ workspace_id, local_thread_id, ref.tracker, ref.host, ref.repository, ref.key },
+            );
+            try self.conn.exec(
+                "insert into thread_issue_links (workspace_id, local_thread_id, tracker, host, repository, key, kind, title, url, linked_at_ms) " ++
+                    "values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                .{ workspace_id, local_thread_id, ref.tracker, ref.host, ref.repository, ref.key, ref.kind, ref.title, ref.url, now_ms },
+            );
+        } else {
+            if (existing == null) return null;
+            try self.conn.exec(
+                "delete from thread_issue_links where workspace_id = ?1 and local_thread_id = ?2 " ++
+                    "and tracker = ?3 and lower(host) = lower(?4) and lower(repository) = lower(?5) and key = ?6",
+                .{ workspace_id, local_thread_id, ref.tracker, ref.host, ref.repository, ref.key },
+            );
+        }
+        const revision = std.math.add(u64, try self.readStoreRevision(), 1) catch return error.StoreUnavailable;
+        const revision_sql = std.math.cast(i64, revision) orelse return error.StoreUnavailable;
+        try self.conn.exec("update store_state set store_revision = ?1 where id = 1", .{revision_sql});
+        try self.conn.commit();
+        committed = true;
+        return revision;
+    }
+
+    /// One thread's issue links, oldest first. Owned by `allocator`
+    /// (`freeIssueRefs`).
+    pub fn threadIssueLinks(
+        self: *Self,
+        allocator: std.mem.Allocator,
+        workspace_id: []const u8,
+        local_thread_id: []const u8,
+    ) StoreError![]issue_protocol.IssueRef {
+        var refs: std.ArrayListUnmanaged(issue_protocol.IssueRef) = .empty;
+        errdefer {
+            for (refs.items) |ref| freeIssueRef(allocator, ref);
+            refs.deinit(allocator);
+        }
+        var rows = self.conn.rows(
+            "select tracker, host, repository, key, kind, title, url from thread_issue_links " ++
+                "where workspace_id = ?1 and local_thread_id = ?2 order by linked_at_ms, repository, key",
+            .{ workspace_id, local_thread_id },
+        ) catch |err| return mapStoreError(err);
+        defer rows.deinit();
+        while (rows.next()) |row| {
+            const ref = try dupeIssueRefRow(allocator, row);
+            refs.append(allocator, ref) catch {
+                freeIssueRef(allocator, ref);
+                return error.OutOfMemory;
+            };
+        }
+        if (rows.err) |err| return mapStoreError(err);
+        return refs.toOwnedSlice(allocator) catch error.OutOfMemory;
+    }
+
+    pub const ThreadIssueLink = struct { local_thread_id: []const u8, ref: issue_protocol.IssueRef };
+
+    /// Every issue link of a workspace (snapshot projection). Arena-owned.
+    pub fn workspaceIssueLinks(self: *Self, arena: std.mem.Allocator, workspace_id: []const u8) StoreError![]ThreadIssueLink {
+        var links: std.ArrayListUnmanaged(ThreadIssueLink) = .empty;
+        var rows = self.conn.rows(
+            "select tracker, host, repository, key, kind, title, url, local_thread_id from thread_issue_links " ++
+                "where workspace_id = ?1 order by local_thread_id, linked_at_ms, repository, key",
+            .{workspace_id},
+        ) catch |err| return mapStoreError(err);
+        defer rows.deinit();
+        while (rows.next()) |row| {
+            links.append(arena, .{
+                .local_thread_id = arena.dupe(u8, row.text(7)) catch return error.OutOfMemory,
+                .ref = try dupeIssueRefRow(arena, row),
+            }) catch return error.OutOfMemory;
+        }
+        if (rows.err) |err| return mapStoreError(err);
+        return links.items;
+    }
+
+    /// Committed chats of `workspace_id` linked to the issue, most recently
+    /// linked first. Arena-owned.
+    pub fn chatsForIssue(
+        self: *Self,
+        arena: std.mem.Allocator,
+        workspace_id: []const u8,
+        ref: issue_protocol.IssueRef,
+    ) StoreError![]issue_protocol.LinkedChat {
+        var chats: std.ArrayListUnmanaged(issue_protocol.LinkedChat) = .empty;
+        var rows = self.conn.rows(
+            \\select l.local_thread_id, t.title from thread_issue_links l
+            \\join workspaces w on w.workspace_id = l.workspace_id
+            \\join threads t on t.workspace_id = w.id and t.local_thread_id = l.local_thread_id
+            \\where l.workspace_id = ?1 and l.tracker = ?2 and lower(l.host) = lower(?3)
+            \\  and lower(l.repository) = lower(?4) and l.key = ?5 and t.committed = 1
+            \\order by l.linked_at_ms desc, l.local_thread_id
+            \\limit 8
+        , .{ workspace_id, ref.tracker, ref.host, ref.repository, ref.key }) catch |err| return mapStoreError(err);
+        defer rows.deinit();
+        while (rows.next()) |row| {
+            chats.append(arena, .{
+                .local_thread_id = arena.dupe(u8, row.text(0)) catch return error.OutOfMemory,
+                .title = arena.dupe(u8, row.text(1)) catch return error.OutOfMemory,
+            }) catch return error.OutOfMemory;
+        }
+        if (rows.err) |err| return mapStoreError(err);
+        return chats.items;
+    }
+
     /// True only for the opening user prompt while the durable title still
     /// matches the fallback the worker intends to replace.
     pub fn canGenerateAutomaticTitle(
@@ -6073,6 +6235,51 @@ fn mapStoreError(err: anyerror) StoreError {
     if (err == error.PageCursorStale) return error.PageCursorStale;
     if (err == error.PageCursorMismatch) return error.PageCursorMismatch;
     return mapSqliteError(err);
+}
+
+fn validIssueRef(ref: issue_protocol.IssueRef) bool {
+    const Bounds = struct {
+        fn ok(text: []const u8, max: usize) bool {
+            if (text.len == 0 or text.len > max) return false;
+            for (text) |c| if (c < 0x20 or c == 0x7f) return false;
+            return true;
+        }
+    };
+    if (!Bounds.ok(ref.tracker, 32) or !Bounds.ok(ref.host, 255) or !Bounds.ok(ref.repository, 256) or
+        !Bounds.ok(ref.key, 64) or !Bounds.ok(ref.url, 2048)) return false;
+    if (!std.mem.eql(u8, ref.kind, issue_protocol.KIND_ISSUE) and !std.mem.eql(u8, ref.kind, issue_protocol.KIND_PULL_REQUEST)) return false;
+    if (ref.title.len > 1024 or std.mem.indexOfAny(u8, ref.title, "\r\n") != null) return false;
+    return true;
+}
+
+/// Row `tracker, host, repository, key, kind, title, url` as an owned ref.
+fn dupeIssueRefRow(allocator: std.mem.Allocator, row: zqlite.Row) StoreError!issue_protocol.IssueRef {
+    var ref: issue_protocol.IssueRef = .{ .tracker = "", .host = "", .repository = "", .key = "", .kind = "", .url = "" };
+    errdefer freeIssueRef(allocator, ref);
+    ref.tracker = allocator.dupe(u8, row.text(0)) catch return error.OutOfMemory;
+    ref.host = allocator.dupe(u8, row.text(1)) catch return error.OutOfMemory;
+    ref.repository = allocator.dupe(u8, row.text(2)) catch return error.OutOfMemory;
+    ref.key = allocator.dupe(u8, row.text(3)) catch return error.OutOfMemory;
+    ref.kind = allocator.dupe(u8, row.text(4)) catch return error.OutOfMemory;
+    ref.title = allocator.dupe(u8, row.text(5)) catch return error.OutOfMemory;
+    ref.url = allocator.dupe(u8, row.text(6)) catch return error.OutOfMemory;
+    ref.number = std.fmt.parseInt(u32, ref.key, 10) catch null;
+    return ref;
+}
+
+pub fn freeIssueRef(allocator: std.mem.Allocator, ref: issue_protocol.IssueRef) void {
+    allocator.free(ref.tracker);
+    allocator.free(ref.host);
+    allocator.free(ref.repository);
+    allocator.free(ref.key);
+    allocator.free(ref.kind);
+    allocator.free(ref.title);
+    allocator.free(ref.url);
+}
+
+pub fn freeIssueRefs(allocator: std.mem.Allocator, refs: []const issue_protocol.IssueRef) void {
+    for (refs) |ref| freeIssueRef(allocator, ref);
+    allocator.free(refs);
 }
 
 fn dupeNullableText(allocator: std.mem.Allocator, value: ?[]const u8) !?[]u8 {
@@ -9280,4 +9487,134 @@ test "workspace close replays provider background tasks and preserves other work
     const row = (try store.conn.row("select archived from workspaces where workspace_id = 'other'", .{})).?;
     defer row.deinit();
     try std.testing.expectEqual(@as(i64, 0), row.int(0));
+}
+
+test "issue links: set, remove, cap, unknown threads, revision bumps and chats per issue" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testDbPath(&tmp);
+    defer a.free(path);
+    var store = try Store.init(a, path);
+    defer store.deinit();
+    _ = try store.upsertWorkspace(.{ .mutation = testHeader("issue-ws", null), .workspace = testWorkspace("ws", "WS") });
+    _ = try store.upsertThread(.{ .mutation = testHeader("issue-thread", null), .workspace_id = "ws", .thread = testThread("thread", "Fix dark mode") });
+    var draft = testThread("draft", "Draft");
+    draft.committed = false;
+    _ = try store.upsertThread(.{ .mutation = testHeader("issue-draft", null), .workspace_id = "ws", .thread = draft });
+
+    const ref: issue_protocol.IssueRef = .{ .host = "github.com", .repository = "acme/app", .key = "7", .number = 7, .url = "https://github.com/acme/app/issues/7", .title = "Dark mode" };
+    const before = try store.storeRevision();
+    const linked = (try store.setThreadIssueLink("ws", "thread", ref, true, 10)).?;
+    try std.testing.expectEqual(before + 1, linked);
+    try std.testing.expectEqual(linked, try store.storeRevision());
+    // Linking again (any case of the repository) changes nothing.
+    var upper = ref;
+    upper.repository = "ACME/App";
+    try std.testing.expect(try store.setThreadIssueLink("ws", "thread", upper, true, 11) == null);
+    try std.testing.expectEqual(linked, try store.storeRevision());
+
+    const links = try store.threadIssueLinks(a, "ws", "thread");
+    defer freeIssueRefs(a, links);
+    try std.testing.expectEqual(@as(usize, 1), links.len);
+    try std.testing.expectEqualStrings("Dark mode", links[0].title);
+    try std.testing.expectEqual(@as(?u32, 7), links[0].number);
+    try std.testing.expectEqualStrings("github", links[0].tracker);
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Only committed chats are offered for an issue.
+    _ = try store.setThreadIssueLink("ws", "draft", ref, true, 12);
+    const chats = try store.chatsForIssue(arena, "ws", upper);
+    try std.testing.expectEqual(@as(usize, 1), chats.len);
+    try std.testing.expectEqualStrings("thread", chats[0].local_thread_id);
+    try std.testing.expectEqualStrings("Fix dark mode", chats[0].title);
+    try std.testing.expectEqual(@as(usize, 2), (try store.workspaceIssueLinks(arena, "ws")).len);
+
+    // Unknown threads and malformed refs are refused.
+    try std.testing.expectError(error.ResourceNotFound, store.setThreadIssueLink("ws", "missing", ref, true, 13));
+    try std.testing.expectError(error.ResourceNotFound, store.setThreadIssueLink("other", "thread", ref, true, 13));
+    var bad = ref;
+    bad.kind = "epic";
+    try std.testing.expectError(error.InvalidParams, store.setThreadIssueLink("ws", "thread", bad, true, 13));
+    bad = ref;
+    bad.title = "two\nlines";
+    try std.testing.expectError(error.InvalidParams, store.setThreadIssueLink("ws", "thread", bad, true, 13));
+
+    // At most MAX_LINKS_PER_THREAD links per thread.
+    var key_buf: [8]u8 = undefined;
+    for (1..issue_protocol.MAX_LINKS_PER_THREAD) |i| {
+        var extra = ref;
+        extra.key = try std.fmt.bufPrint(&key_buf, "{d}", .{100 + i});
+        _ = (try store.setThreadIssueLink("ws", "thread", extra, true, 20)).?;
+    }
+    var overflow = ref;
+    overflow.key = "999";
+    try std.testing.expectError(error.InvalidParams, store.setThreadIssueLink("ws", "thread", overflow, true, 21));
+    // Updating an existing link is not a new one.
+    var retitled = ref;
+    retitled.title = "Dark mode (renamed)";
+    try std.testing.expect(try store.setThreadIssueLink("ws", "thread", retitled, true, 22) != null);
+
+    // Removing bumps the revision once.
+    const removed = (try store.setThreadIssueLink("ws", "thread", ref, false, 23)).?;
+    try std.testing.expect(try store.setThreadIssueLink("ws", "thread", ref, false, 24) == null);
+    try std.testing.expectEqual(removed, try store.storeRevision());
+    const after = try store.threadIssueLinks(a, "ws", "thread");
+    defer freeIssueRefs(a, after);
+    try std.testing.expectEqual(issue_protocol.MAX_LINKS_PER_THREAD - 1, after.len);
+
+    // A snapshot replace that rewrites thread rows keeps the side ledger.
+    var workspace = testWorkspace("ws", "WS");
+    workspace.threads = &.{testThread("thread", "Fix dark mode")};
+    _ = try store.applyMutation(.{ .snapshot_replace = testSnapshotRequest("issue-snapshot", try store.storeRevision(), false, .{ .workspaces = &.{workspace} }) });
+    const kept = try store.threadIssueLinks(a, "ws", "thread");
+    defer freeIssueRefs(a, kept);
+    try std.testing.expectEqual(issue_protocol.MAX_LINKS_PER_THREAD - 1, kept.len);
+}
+
+test "v18 stores upgrade to v19 with their data and gain the issue link ledger" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testDbPath(&tmp);
+    defer std.testing.allocator.free(db_path);
+    {
+        const flags = zqlite.OpenFlags.Create | zqlite.OpenFlags.EXResCode;
+        var conn = try zqlite.open(db_path, flags);
+        defer conn.close();
+        try schema.initializeToVersion(conn, 18);
+        try conn.exec("insert into workspaces (workspace_id, sort_index, label, path) values (?1, 0, ?2, ?3)", .{ "v18-ws", "V18", "/v18" });
+        try conn.exec(
+            "insert into threads (workspace_id, sort_index, title, local_thread_id, provider, harness) values ((select id from workspaces where workspace_id = 'v18-ws'), 0, 'Old chat', 'old', 0, 0)",
+            .{},
+        );
+        try conn.exec("insert into thread_descriptions (workspace_id, local_thread_id, description) values ('v18-ws', 'old', 'kept')", .{});
+        try conn.exec("insert into workspace_aliases (alias_workspace_id, workspace_id) values ('alias', 'v18-ws')", .{});
+        const missing = try conn.row("select 1 from sqlite_master where name = 'thread_issue_links'", .{});
+        try std.testing.expect(missing == null);
+    }
+    var store = try Store.init(std.testing.allocator, db_path);
+    defer store.deinit();
+    {
+        const row = (try store.conn.row("pragma user_version", .{})).?;
+        defer row.deinit();
+        // v19 adds the ledger; later versions (v20+) stack on top of it.
+        try std.testing.expect(row.int(0) >= 19);
+        try std.testing.expectEqual(schema.MAX_SUPPORTED_VERSION, row.int(0));
+    }
+    {
+        const row = (try store.conn.row("select t.title, d.description, (select workspace_id from workspace_aliases where alias_workspace_id = 'alias') from threads t join thread_descriptions d on d.local_thread_id = t.local_thread_id where t.local_thread_id = 'old'", .{})).?;
+        defer row.deinit();
+        try std.testing.expectEqualStrings("Old chat", row.text(0));
+        try std.testing.expectEqualStrings("kept", row.text(1));
+        try std.testing.expectEqualStrings("v18-ws", row.text(2));
+    }
+    const ref: issue_protocol.IssueRef = .{ .host = "github.com", .repository = "acme/app", .key = "1", .url = "https://github.com/acme/app/issues/1" };
+    try std.testing.expect(try store.setThreadIssueLink("v18-ws", "old", ref, true, 1) != null);
+    {
+        const row = (try store.conn.row("select count(*) from thread_issue_links where local_thread_id = 'old'", .{})).?;
+        defer row.deinit();
+        try std.testing.expectEqual(@as(i64, 1), row.int(0));
+    }
 }

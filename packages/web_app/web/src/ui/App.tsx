@@ -5,6 +5,8 @@ import { applyReducedMotion } from '../lib/ui_config'
 import { isSubagentThreadId } from '../lib/types'
 import { FileViewer, fileViewerOpen } from './FileViewer'
 import { History, historyOpen } from './History'
+import { IssuePicker } from './IssuePicker'
+import { IssueBadges } from './IssueChips'
 import { Icon } from './Icons'
 import { Palette, Settings, WorkspaceDialog } from './Overlays'
 import { ActionDialog } from './ActionDialog'
@@ -89,7 +91,7 @@ export function App() {
             {focused() ? store.paneTitle(focused()!) : (store.workspace()?.label ?? 'Verde')}
           </div>
           <Show when={focused()?.kind === 'chat' ? focused() : undefined} keyed>
-            {(pane) => <GitChangesChip pane={pane} />}
+            {(pane) => <><IssueBadges pane={pane} /><GitChangesChip pane={pane} /></>}
           </Show>
           <SidePanelSheetButton />
           <CompanionDock variant="icon" />
@@ -125,6 +127,7 @@ export function App() {
       <WorkspaceDialog />
       <ActionDialog />
       <History />
+      <IssuePicker />
       <FileViewer />
       <WorkspaceFileViewer />
       <DesktopViewer />
@@ -142,7 +145,8 @@ const NOTICE_TOAST_MS = 4000
 /// workspace in focus, a sub-agent pane, or an overlay covering the composer.
 function NoticeToast() {
   const overlayOpen = () =>
-    store.paletteOpen() || store.settingsOpen() || store.workspaceDialogOpen() || historyOpen() || fileViewerOpen() || workspaceFileViewerOpen()
+    store.paletteOpen() || store.settingsOpen() || store.workspaceDialogOpen() || historyOpen() || fileViewerOpen() || workspaceFileViewerOpen() ||
+    store.issues.pickerWorkspace() !== null
   const composerShows = () => {
     const pane = store.focusedPane()
     return pane?.kind === 'chat' && !isSubagentThreadId(pane.thread_id)

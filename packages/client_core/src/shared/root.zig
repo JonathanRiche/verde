@@ -11,6 +11,7 @@ pub const slash_commands = @import("slash_commands.zig");
 pub const selection_prompt = @import("selection_prompt.zig");
 pub const diff_comment = @import("diff_comment.zig");
 pub const repo_identity = @import("repo_identity.zig");
+pub const issue_context = @import("issue_context.zig");
 
 test {
     _ = connection;
@@ -24,4 +25,5 @@ test {
     _ = selection_prompt;
     _ = diff_comment;
     _ = repo_identity;
+    _ = issue_context;
 }

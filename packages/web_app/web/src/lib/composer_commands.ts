@@ -16,6 +16,7 @@ export const LOCAL_COMMANDS: readonly SlashCommand[] = [
   { id: 'handoff', name: '/handoff', summary: 'Hand off this chat to another agent.', usage: '/handoff', requires_thread: true, local: true, availability: 'available' },
   { id: 'stack', name: '/stack', summary: 'Manage the workspace stack from verde.toml.', usage: '/stack start|stop|restart|status', requires_thread: false, local: true, availability: 'available' },
   { id: 'process', name: '/process', summary: 'Control one managed process.', usage: '/process start|stop|restart|focus|crashed <name>', requires_thread: false, local: true, availability: 'available' },
+  { id: 'issue', name: '/issue', summary: 'Attach a GitHub issue or pull request to this message.', usage: '/issue <number|owner/repo#n|url>', requires_thread: false, local: true, availability: 'available' },
 ]
 
 export type ParsedSlash =

@@ -2135,6 +2135,8 @@ test {
     _ = @import("daemon/repo_origin.zig");
     _ = @import("daemon/pull_request.zig");
     _ = @import("daemon/pull_request_status.zig");
+    _ = @import("daemon/gh_cli.zig");
+    _ = @import("daemon/issues.zig");
     _ = @import("daemon/provider_usage.zig");
     _ = @import("providers/acp.zig");
     _ = @import("providers/claude.zig");

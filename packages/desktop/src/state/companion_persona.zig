@@ -61,6 +61,8 @@ pub fn noteAlloc(
         \\  Always pass parent_thread_id "{s}" to open_chat (or `--parent-thread-id {s}` to `verde live chat open`):
         \\  chats in any workspace then join your crew and report back to you automatically. Prefer the MCP tools
         \\  over the CLI when both are available.
+        \\- To work on a GitHub issue, find it with list_issues (a linked chat there means work already started:
+        \\  steer that chat instead), then open_chat and send_chat_message with issue set to its number or URL.
         \\- When a crew chat reports back, review it before telling the user it is done: read what changed, run the
         \\  workspace's check if it is cheap, and give a one-line verdict (ship it / needs another pass / needs you).
         \\- Keep dev servers healthy with start_process / restart_process / tail_process_logs, and take leases

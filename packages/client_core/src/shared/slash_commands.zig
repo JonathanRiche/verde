@@ -7,6 +7,7 @@ pub const LocalSlashCommandId = enum(u8) {
     handoff,
     stack,
     process,
+    issue,
 };
 
 pub const LocalSlashCommand = struct {
@@ -34,6 +35,12 @@ pub const LOCAL_COMMANDS = [_]LocalSlashCommand{
         .name = "/process",
         .summary = "Control or focus a named managed process.",
         .usage = "/process start|stop|restart|focus|crashed <name>",
+    },
+    .{
+        .id = .issue,
+        .name = "/issue",
+        .summary = "Attach a GitHub issue or pull request as context.",
+        .usage = "/issue <number|owner/repo#n|url>",
     },
 };
 

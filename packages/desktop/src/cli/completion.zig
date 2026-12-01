@@ -79,6 +79,7 @@ fn writePowerShell(w: *std.Io.Writer) !void {
     try writePowerShellRoute(w, "live process", &spec.process_commands);
     try writePowerShellRoute(w, "live agent", &spec.agent_commands);
     try writePowerShellRoute(w, "live stack", &spec.stack_commands);
+    try writePowerShellRoute(w, "live issue", &spec.issue_commands);
     try w.writeAll(
         \\  }
         \\  $fixedValues = @{
@@ -870,6 +871,8 @@ fn writeFish(w: *std.Io.Writer) !void {
     try writeWords(w, &spec.agent_commands);
     try w.writeAll("'\ncomplete -c verde -n '__verde_complete_after live stack' -a '");
     try writeWords(w, &spec.stack_commands);
+    try w.writeAll("'\ncomplete -c verde -n '__verde_complete_after live issue' -a '");
+    try writeWords(w, &spec.issue_commands);
     try w.writeAll("'\n\ncomplete -c verde -l json -d 'Print JSON output'\n");
     try w.writeAll(
         \\complete -c verde -l id -r -d 'Persistent session id'

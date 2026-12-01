@@ -21,6 +21,9 @@ const native_state = @import("../state.zig");
 const app_config = @import("../app/config.zig");
 const keybinds = @import("../app/keybinds.zig");
 const platform_runtime = @import("platform_runtime");
+const settings_text = @import("settings_text_selection.zig");
+const issue_controller = native_state.issue_controller;
+const command_controller = @import("../state/command_controller.zig");
 const Provider = native_state.Provider;
 const AgentProvider = native_state.AgentTuiProvider;
 const AgentTuiHistoryProvider = native_state.AgentTuiHistoryProvider;
@@ -30,6 +33,9 @@ const log = std.log.scoped(.native_ui_command_palette);
 /// Hard cap on rendered rows per frame; results beyond this are reachable by
 /// narrowing the query, matching how launcher UIs bound their lists.
 const MAX_ROWS: usize = 64;
+/// Row storage: the issue picker lists up to `MAX_LIST_LIMIT` issues plus
+/// its "Load more" row; every other mode stays capped at `MAX_ROWS`.
+const RESULT_CAPACITY: usize = 208;
 /// Scratch candidate pool scored before the top results are taken.
 const MAX_CANDIDATES: usize = 512;
 const ROW_H_CSS: f32 = 42.0;
@@ -91,11 +97,13 @@ const KeybindRef = enum {
     workspace_next_pane,
     navigate_back,
     navigate_forward,
+    start_from_issue,
 };
 
 /// Static command table — add a row here to add a palette entry.
 const STATIC_COMMANDS = [_]Command{
     .{ .id = "thread.new", .title = "New chat", .keywords = "thread conversation start", .section = .threads, .keybind = .new_thread, .run = runNewChat, .enabled = hasProjects },
+    .{ .id = "thread.new_from_issue", .title = "Start from GitHub issue\xE2\x80\xA6", .keywords = "github issue gh ticket bug task work start", .section = .threads, .keybind = .start_from_issue, .run = runStartFromIssue, .enabled = hasProjects, .keeps_open = true },
     .{ .id = "thread.choose_model", .title = "Choose chat model", .keywords = "provider initial picker", .section = .threads, .keybind = .chat_model_picker, .run = runChooseChatModel, .enabled = hasFocusedGuiChat },
     .{ .id = "thread.run_config", .title = "Configure reasoning and run settings", .keywords = "effort speed access permissions", .section = .threads, .keybind = .chat_run_config, .run = runChatRunConfig, .enabled = hasFocusedGuiChat },
     .{ .id = "thread.choose_directory", .title = "Choose chat working directory", .keywords = "cwd folder path scratch home project", .section = .threads, .keybind = .chat_directory_picker, .run = runChooseChatDirectory, .enabled = hasFocusedGuiChat },
@@ -199,6 +207,10 @@ const ResultRef = union(enum) {
     closed_section: usize,
     /// Workspace switcher footer row: open the Add Workspace flow.
     new_workspace,
+    /// Issue picker: index into the picker's fetched issues.
+    issue: usize,
+    /// Issue picker: "Load more" (larger list limit).
+    issue_more,
 };
 
 const Result = struct {
@@ -219,9 +231,11 @@ const HistoryEntry = struct {
 /// Per-frame layout + results, rebuilt by `computeLayout` (called both from
 /// the pre-event hit registration and the render pass, so hits and visuals
 /// agree even when state changed between the two).
-var results: [MAX_ROWS]Result = undefined;
+var results: [RESULT_CAPACITY]Result = undefined;
 var result_count: usize = 0;
-var row_rects: [MAX_ROWS]palette.Rect = undefined;
+/// Rows the current mode may hold (`MAX_ROWS`, or more for issues).
+var result_cap: usize = MAX_ROWS;
+var row_rects: [RESULT_CAPACITY]palette.Rect = undefined;
 var modal_rect: palette.Rect = .{};
 var input_rect: palette.Rect = .{};
 var list_rect: palette.Rect = .{};
@@ -235,10 +249,11 @@ var reveal_selected: bool = false;
 var last_query: [256]u8 = undefined;
 var last_query_len: usize = 0;
 var last_scope: ?usize = null;
+var last_mode: command_controller.PaletteMode = .commands;
 
 /// Action submenu geometry (Tab on a thread row).
 const MAX_ACTIONS: usize = 6;
-const ThreadAction = enum { open_new, replace, open_tui, sync, handoff, archive };
+const ThreadAction = enum { open_new, replace, open_tui, sync, handoff, archive, issue_new_chat, issue_attach, issue_open_github, issue_copy_link };
 const ThreadOpenIntent = enum { new_pane, replace };
 var action_rects: [MAX_ACTIONS]palette.Rect = undefined;
 var action_kinds: [MAX_ACTIONS]ThreadAction = undefined;
@@ -251,11 +266,15 @@ var action_menu_rect: palette.Rect = .{};
 const SWITCHER_ROW_H_CSS: f32 = 34.0;
 const SWITCHER_INPUT_H_CSS: f32 = 32.0;
 const SWITCHER_PAD_CSS: f32 = 6.0;
-var gear_rects: [MAX_ROWS]?palette.Rect = undefined;
+var gear_rects: [RESULT_CAPACITY]?palette.Rect = undefined;
 var hovered_gear: ?usize = null;
 
 fn switcherMode(state: *runtime.AppState) bool {
     return state.command_controller.mode == .workspaces;
+}
+
+fn issueMode(state: *const runtime.AppState) bool {
+    return state.command_controller.mode == .issues;
 }
 
 // ---------------------------------------------------------------------------
@@ -339,6 +358,7 @@ pub fn registerHits(
             }
         }
     }
+    if (issueMode(state)) registerIssueHits(state, queueHit);
     if (state.command_controller.action_menu_open) {
         var ai: usize = 0;
         while (ai < action_count) : (ai += 1) {
@@ -393,6 +413,7 @@ pub fn handleWheel(state: *runtime.AppState, width: f32, height: f32, x: f32, y:
 /// (cursor movement, clipboard, backspace, character input).
 pub fn handleKeyDown(state: *runtime.AppState, event: *const palette.event.KeyEvent) bool {
     if (!state.command_controller.open) return false;
+    if (issueMode(state)) return handleIssueKeyDown(state, event);
     const primary = event.mod.primary();
     switch (event.key) {
         .escape => {
@@ -516,6 +537,11 @@ pub fn activateRow(state: *runtime.AppState, row_index: usize, replace: bool) vo
             state.closeCommandPalette();
             state.openAddWorkspace(false);
         },
+        .issue => |ii| activateIssue(state, ii, .default),
+        .issue_more => {
+            state.issuePickerLoadMore(state.commandPaletteQuery());
+            state.markDirty();
+        },
     }
 }
 
@@ -537,6 +563,7 @@ pub fn runActionRow(state: *runtime.AppState, action_index: usize) void {
     if (action_index >= action_count) return;
     const selected = state.command_controller.selected;
     if (selected >= result_count) return;
+    if (results[selected].ref == .issue) return runIssueAction(state, results[selected].ref.issue, action_index);
     const tr = switch (results[selected].ref) {
         .thread => |t| t,
         else => return,
@@ -577,6 +604,7 @@ pub fn runActionRow(state: *runtime.AppState, action_index: usize) void {
             state.command_controller.selected = 0;
             state.markDirty();
         },
+        .issue_new_chat, .issue_attach, .issue_open_github, .issue_copy_link => {},
     }
 }
 
@@ -585,10 +613,15 @@ pub fn runActionRow(state: *runtime.AppState, action_index: usize) void {
 pub fn render(state: *runtime.AppState, width: f32, height: f32) void {
     if (!state.command_controller.open) {
         switcher_seeded = false;
+        if (issue_text_used) {
+            issue_text_used = false;
+            settings_text.reset();
+        }
         return;
     }
     computeLayout(state, width, height);
     if (switcherMode(state)) return renderSwitcher(state, width, height);
+    if (issueMode(state)) return renderIssuePicker(state, width, height);
 
     // Scrim + modal chrome. The panel fill derives from the dark `background`
     // via a small lighten, NOT COLOR_PANEL_ALT: under omarchy themes panel_alt /
@@ -631,6 +664,7 @@ pub fn render(state: *runtime.AppState, width: f32, height: f32) void {
 /// function of state + window size; cheap enough to run twice per frame.
 fn computeLayout(state: *runtime.AppState, width: f32, height: f32) void {
     if (switcherMode(state)) return computeSwitcherLayout(state, width, height);
+    if (issueMode(state)) return computeIssueLayout(state, width, height);
     switcher_seeded = false;
     const modal_w = theme.clampf(width * 0.46, theme.scaledUi(480.0), theme.scaledUi(720.0));
     const modal_h = theme.clampf(height * 0.62, theme.scaledUi(340.0), theme.scaledUi(640.0));
@@ -858,19 +892,31 @@ fn rebuildResults(state: *runtime.AppState) void {
     const query = state.commandPaletteQuery();
     const query_changed = query.len != last_query_len or
         !std.mem.eql(u8, last_query[0..last_query_len], query) or
-        !scopeEq(last_scope, state.command_controller.scope_project);
+        !scopeEq(last_scope, state.command_controller.scope_project) or
+        last_mode != state.command_controller.mode;
     if (query_changed) {
         const n = @min(query.len, last_query.len);
         @memcpy(last_query[0..n], query[0..n]);
         last_query_len = n;
         last_scope = state.command_controller.scope_project;
+        last_mode = state.command_controller.mode;
         state.command_controller.selected = 0;
         state.command_controller.action_menu_open = false;
         scroll_y = 0.0;
+        if (issueMode(state)) {
+            // Typing returns keyboard focus to the list; focus follows the
+            // new top row, and the server search is debounced.
+            state.command_controller.issue_focus = .list;
+            state.issues.picker.focus_len = 0;
+            state.issuePickerQueryChanged(query);
+        }
     }
 
     result_count = 0;
-    if (switcherMode(state)) {
+    result_cap = if (issueMode(state)) RESULT_CAPACITY else MAX_ROWS;
+    if (issueMode(state)) {
+        buildIssueRows(state, query);
+    } else if (switcherMode(state)) {
         buildWorkspaceSwitcher(state, query);
     } else if (state.command_controller.scope_project) |pi| {
         buildScopedHistory(state, pi, query);
@@ -955,7 +1001,7 @@ fn buildScopedHistory(state: *runtime.AppState, project_index: usize, query: []c
     for (sorted) |ti| {
         if (ti >= project.threads.items.len or entry_count >= entries.len) continue;
         const thread = &project.threads.items[ti];
-        if (query.len > 0 and matchThread(thread, state.paletteThreadDescription(thread.local_thread_id), query) == null) continue;
+        if (query.len > 0 and maxOptional(matchThread(thread, state.paletteThreadDescription(thread.local_thread_id), query), matchLinkedIssues(state.threadIssues(thread.local_thread_id), query)) == null) continue;
         entries[entry_count] = .{
             .ref = .{ .thread = .{ .project = project_index, .thread = ti } },
             .at = thread.last_activity_at,
@@ -1023,7 +1069,7 @@ fn buildRanked(state: *runtime.AppState, query: []const u8) void {
         }
         for (project.threads.items, 0..) |*thread, ti| {
             if (!thread.committed or thread.archived) continue;
-            if (matchThread(thread, state.paletteThreadDescription(thread.local_thread_id), query)) |score| {
+            if (maxOptional(matchThread(thread, state.paletteThreadDescription(thread.local_thread_id), query), matchLinkedIssues(state.threadIssues(thread.local_thread_id), query))) |score| {
                 // Mild recency boost keeps fresh threads above stale equal
                 // matches without letting recency beat match quality.
                 const age_days: i32 = @intCast(@min(@divTrunc(@max(now - thread.last_activity_at, 0), 60 * 60 * 24), 30));
@@ -1084,7 +1130,7 @@ fn appendCandidate(buf: *[MAX_CANDIDATES]Candidate, count: *usize, candidate: Ca
 }
 
 fn appendResult(ref: ResultRef) void {
-    if (result_count >= MAX_ROWS) return;
+    if (result_count >= result_cap) return;
     results[result_count] = .{ .ref = ref };
     result_count += 1;
 }
@@ -1121,7 +1167,22 @@ fn matchThread(thread: anytype, description: []const u8, query: []const u8) ?i32
 }
 
 fn matchHistoryItem(item: anytype, query: []const u8) ?i32 {
-    return scoreTitleAndDescription(item.title, item.description, query);
+    return maxOptional(scoreTitleAndDescription(item.title, item.description, query), matchLinkedIssues(item.issues, query));
+}
+
+/// History search over a chat's linked issues: `#123` matches the number
+/// exactly, other text the issue title (ranked like a description).
+fn matchLinkedIssues(refs: []const issue_controller.IssueRef, query: []const u8) ?i32 {
+    const trimmed = std.mem.trim(u8, query, " \t");
+    var best: ?i32 = null;
+    for (refs) |ref| {
+        if (trimmed.len > 1 and trimmed[0] == '#') {
+            if (std.mem.eql(u8, trimmed[1..], ref.key)) best = maxOptional(best, 1000);
+            continue;
+        }
+        if (fuzzyScore(ref.title, trimmed)) |score| best = maxOptional(best, score - DESCRIPTION_PENALTY);
+    }
+    return best;
 }
 
 fn scoreTitleAndDescription(title: []const u8, description: []const u8, query: []const u8) ?i32 {
@@ -1212,6 +1273,7 @@ fn moveSelection(state: *runtime.AppState, delta: i32) void {
             state.command_controller.selected = @intCast(index);
             state.command_controller.action_menu_open = false;
             reveal_selected = true;
+            if (issueMode(state)) syncIssueFocus(state);
             state.markDirty();
             return;
         }
@@ -1239,7 +1301,7 @@ fn toggleActionMenu(state: *runtime.AppState) void {
     }
     const selected = state.command_controller.selected;
     if (selected >= result_count) return;
-    if (results[selected].ref != .thread) return;
+    if (results[selected].ref != .thread and results[selected].ref != .issue) return;
     state.command_controller.action_menu_open = true;
     state.command_controller.action_selected = 0;
     state.markDirty();
@@ -1256,6 +1318,14 @@ fn computeActionMenuLayout(state: *runtime.AppState) void {
     }
     const tr = switch (results[selected].ref) {
         .thread => |t| t,
+        .issue => {
+            appendAction(.issue_new_chat, "New chat", true);
+            appendAction(.issue_attach, "Attach to current chat", hasFocusedGuiChat(state));
+            appendAction(.issue_open_github, "Open on GitHub", true);
+            appendAction(.issue_copy_link, "Copy link", true);
+            placeActionMenu(selected);
+            return;
+        },
         else => {
             state.command_controller.action_menu_open = false;
             return;
@@ -1275,7 +1345,11 @@ fn computeActionMenuLayout(state: *runtime.AppState) void {
     appendAction(.sync, "Sync thread", can_sync);
     appendAction(.handoff, "Handoff to another agent", !pending);
     appendAction(.archive, "Archive thread", !pending);
+    placeActionMenu(selected);
+}
 
+/// Positions the submenu for `action_count` rows under (or above) a row.
+fn placeActionMenu(selected: usize) void {
     const row_h = theme.scaledUi(32.0);
     const menu_w = theme.scaledUi(220.0);
     const menu_pad = theme.scaledUi(6.0);
@@ -1606,6 +1680,10 @@ fn focusedGuiThreadProvider(state: *runtime.AppState) ?Provider {
     const project = &state.project_controller.projects.items[state.project_controller.selected_index];
     if (thread_index >= project.threads.items.len) return null;
     return project.threads.items[thread_index].provider;
+}
+
+fn runStartFromIssue(state: *runtime.AppState) void {
+    state.openIssuePalette();
 }
 
 fn runNewChat(state: *runtime.AppState) void {
@@ -1995,7 +2073,12 @@ fn renderSearchField(state: *runtime.AppState) void {
         }
     }
 
-    const placeholder = if (switcherMode(state)) "Search workspaces" else "Search threads and commands...";
+    const placeholder = if (switcherMode(state))
+        "Search workspaces"
+    else if (issueMode(state))
+        "Search issues (label:bug and other GitHub qualifiers work)"
+    else
+        "Search threads and commands...";
     const shown = if (value.len > 0) value else placeholder;
     const color = if (value.len > 0) theme.COLOR_WHITE else theme.COLOR_TEXT_SUBTLE;
     const caret_w = @max(@round(theme.scaledUi(1.0)), 1.0);
@@ -2067,6 +2150,8 @@ fn renderRows(state: *runtime.AppState) void {
             .agent_tui => |tui| renderAgentTuiRow(state, i, tui, rect, row_clip),
             .workspace => |pi| renderWorkspaceRow(state, i, pi, rect, row_clip),
             .closed_workspace => |ai| renderClosedWorkspaceRow(state, i, ai, rect, row_clip),
+            .issue => |ii| renderIssueRow(state, i, ii, rect, row_clip),
+            .issue_more => renderIssueMoreRow(state, i, rect, row_clip),
             // Switcher-only rows; never produced in command mode.
             .all_workspaces, .new_workspace, .closed_section => {},
         }
@@ -2542,6 +2627,773 @@ fn renderFooter(state: *runtime.AppState) void {
 }
 
 // ---------------------------------------------------------------------------
+// Issue picker (`.issues` mode): "Start from GitHub issue…"
+// ---------------------------------------------------------------------------
+
+const ISSUE_ROW_H_CSS: f32 = 52.0;
+const ISSUE_CONTROL_H_CSS: f32 = 26.0;
+const ISSUE_STATUS_H_CSS: f32 = 22.0;
+const ISSUE_CONTROL_FONT_CSS: f32 = 12.5;
+/// Square "⋯" actions button on the selected or hovered row.
+const ISSUE_ACTIONS_W_CSS: f32 = 28.0;
+/// Label chips shown per row; the rest are left out.
+const ISSUE_MAX_LABELS: usize = 3;
+/// `settings_text` block of the error line (Settings never uses it).
+const ISSUE_ERROR_TEXT_BLOCK: u32 = 0xE1;
+const ISSUE_ACTIONS_GLYPH = "\u{EA7C}";
+
+const IssueIntent = enum { default, new_chat, attach_current, open_github, copy_link };
+
+var issue_filter_rects: [issue_controller.Filter.all.len]palette.Rect = undefined;
+var issue_repo_rect: ?palette.Rect = null;
+var issue_refresh_rect: ?palette.Rect = null;
+var issue_retry_rect: ?palette.Rect = null;
+var issue_settings_rect: ?palette.Rect = null;
+var issue_status_rect: palette.Rect = .{};
+/// The palette drew selectable error text this session (reset on close).
+var issue_text_used: bool = false;
+
+fn registerIssueHits(
+    state: *runtime.AppState,
+    queueHit: *const fn (*runtime.AppState, palette.Rect, runtime.PaletteModalAction, usize) void,
+) void {
+    for (issue_filter_rects, 0..) |rect, index| queueHit(state, rect, .issue_palette_filter, index);
+    if (issue_repo_rect) |rect| queueHit(state, rect, .issue_palette_repo, 0);
+    if (issue_refresh_rect) |rect| queueHit(state, rect, .issue_palette_refresh, 0);
+    if (issue_retry_rect) |rect| queueHit(state, rect, .issue_palette_retry, 0);
+    if (issue_settings_rect) |rect| queueHit(state, rect, .issue_palette_settings, 0);
+    // Registered after the rows, so the "⋯" button wins over its row.
+    var index: usize = 0;
+    while (index < result_count) : (index += 1) {
+        if (results[index].ref != .issue or !issueRowActionsShown(state, index)) continue;
+        const hit = intersectRects(issueActionsRect(row_rects[index]), list_rect);
+        if (hit.w > 0.0 and hit.h > 0.0) queueHit(state, hit, .issue_palette_row_actions, index);
+    }
+}
+
+fn issueRowActionsShown(state: *const runtime.AppState, index: usize) bool {
+    return state.command_controller.selected == index or (hovered_row != null and hovered_row.? == index);
+}
+
+fn issueActionsRect(row: palette.Rect) palette.Rect {
+    const size = theme.scaledUi(ISSUE_ACTIONS_W_CSS);
+    return .{ .x = row.x + row.w - size - theme.scaledUi(8.0), .y = row.y + (row.h - size) * 0.5, .w = size, .h = size };
+}
+
+/// Pointer activation of a picker control (modal hit from `layout.zig`).
+/// A click moves keyboard focus there without showing the ring.
+pub fn activateIssueControl(state: *runtime.AppState, action: runtime.PaletteModalAction, index: usize) void {
+    const cc = &state.command_controller;
+    cc.issue_focus_visible = false;
+    cc.action_menu_open = false;
+    state.noteInteraction();
+    const query = state.commandPaletteQuery();
+    switch (action) {
+        .issue_palette_filter => {
+            cc.issue_focus = .filters;
+            if (index < issue_controller.Filter.all.len) state.issuePickerSetFilter(issue_controller.Filter.all[index], query);
+        },
+        .issue_palette_repo => {
+            cc.issue_focus = .repos;
+            stepIssueRepo(state, 1);
+        },
+        .issue_palette_refresh => {
+            cc.issue_focus = .refresh;
+            state.issuePickerRefresh(query);
+        },
+        .issue_palette_retry => {
+            cc.issue_focus = .retry;
+            state.issuePickerRefresh(query);
+        },
+        .issue_palette_settings => openIssueSettings(state),
+        .issue_palette_row_actions => {
+            if (index >= result_count or results[index].ref != .issue) return;
+            cc.issue_focus = .list;
+            cc.selected = index;
+            syncIssueFocus(state);
+            toggleActionMenu(state);
+        },
+        else => {},
+    }
+    state.markDirty();
+}
+
+fn openIssueSettings(state: *runtime.AppState) void {
+    state.closeCommandPalette();
+    state.openSettingsToCategory(.connections);
+}
+
+/// Tab stops of the picker that exist right now, in visual order.
+fn issueZones(buf: *[6]command_controller.IssueFocus) []const command_controller.IssueFocus {
+    var count: usize = 0;
+    buf[count] = .list;
+    count += 1;
+    buf[count] = .filters;
+    count += 1;
+    if (issue_repo_rect != null) {
+        buf[count] = .repos;
+        count += 1;
+    }
+    if (issue_refresh_rect != null) {
+        buf[count] = .refresh;
+        count += 1;
+    }
+    if (issue_settings_rect != null) {
+        buf[count] = .settings;
+        count += 1;
+    }
+    if (issue_retry_rect != null) {
+        buf[count] = .retry;
+        count += 1;
+    }
+    return buf[0..count];
+}
+
+fn nextIssueZone(current: command_controller.IssueFocus, backward: bool) command_controller.IssueFocus {
+    var buf: [6]command_controller.IssueFocus = undefined;
+    const zones = issueZones(&buf);
+    var at: usize = 0;
+    for (zones, 0..) |zone, index| {
+        if (zone == current) at = index;
+    }
+    const next = if (backward) (at + zones.len - 1) % zones.len else (at + 1) % zones.len;
+    return zones[next];
+}
+
+fn stepIssueFilter(state: *runtime.AppState, step: i32) void {
+    const all = issue_controller.Filter.all;
+    const current: i32 = @intCast(@intFromEnum(state.issues.picker.filter));
+    const count: i32 = @intCast(all.len);
+    const next: usize = @intCast(@mod(current + step, count));
+    state.issuePickerSetFilter(all[next], state.commandPaletteQuery());
+}
+
+fn stepIssueRepo(state: *runtime.AppState, step: i32) void {
+    const picker = &state.issues.picker;
+    const candidates = picker.candidates();
+    if (candidates.len < 2) return;
+    const current_root = if (picker.repo()) |repo| repo.root else "";
+    var at: usize = 0;
+    for (candidates, 0..) |candidate, index| {
+        if (std.mem.eql(u8, candidate.root, current_root)) at = index;
+    }
+    const count: i32 = @intCast(candidates.len);
+    const next: usize = @intCast(@mod(@as(i32, @intCast(at)) + step, count));
+    var root_buf: [4096]u8 = undefined;
+    const root = copyText(&root_buf, candidates[next].root) orelse return;
+    state.issuePickerSelectRepo(root, state.commandPaletteQuery());
+}
+
+fn activateIssueZone(state: *runtime.AppState) void {
+    const query = state.commandPaletteQuery();
+    switch (state.command_controller.issue_focus) {
+        .list => activateRow(state, state.command_controller.selected, false),
+        // Tab lists activate on arrow keys; Enter/Space re-applies.
+        .filters => state.issuePickerSetFilter(state.issues.picker.filter, query),
+        .repos => stepIssueRepo(state, 1),
+        .refresh, .retry => state.issuePickerRefresh(query),
+        .settings => openIssueSettings(state),
+    }
+    state.markDirty();
+}
+
+/// Picker keys. Typing, caret movement and clipboard in the search field
+/// fall through to the shared modal text path (return false).
+fn handleIssueKeyDown(state: *runtime.AppState, event: *const palette.event.KeyEvent) bool {
+    const cc = &state.command_controller;
+    // Copy / select-all / Escape for a selected error line come first.
+    if (!cc.action_menu_open and settings_text.handleKey(state, event)) return true;
+    switch (event.key) {
+        .escape => {
+            if (cc.action_menu_open) cc.action_menu_open = false else state.closeCommandPalette();
+            state.markDirty();
+            return true;
+        },
+        .tab => {
+            cc.action_menu_open = false;
+            cc.issue_focus = nextIssueZone(cc.issue_focus, event.mod.shift);
+            cc.issue_focus_visible = true;
+            state.markDirty();
+            return true;
+        },
+        .up, .down => {
+            const delta: i32 = if (event.key == .up) -1 else 1;
+            if (cc.action_menu_open) {
+                moveActionSelection(state, delta);
+            } else {
+                cc.issue_focus = .list;
+                moveSelection(state, delta);
+            }
+            return true;
+        },
+        .left, .right => {
+            const step: i32 = if (event.key == .left) -1 else 1;
+            switch (cc.issue_focus) {
+                .list => return false,
+                .filters => stepIssueFilter(state, step),
+                .repos => stepIssueRepo(state, step),
+                .refresh, .retry, .settings => {},
+            }
+            cc.issue_focus_visible = true;
+            state.markDirty();
+            return true;
+        },
+        .space => {
+            if (cc.action_menu_open) {
+                runActionRow(state, cc.action_selected);
+                return true;
+            }
+            if (cc.issue_focus == .list) return false;
+            activateIssueZone(state);
+            return true;
+        },
+        .@"return", .kp_enter => {
+            if (cc.action_menu_open) {
+                runActionRow(state, cc.action_selected);
+            } else if (cc.issue_focus != .list) {
+                activateIssueZone(state);
+            } else if (event.mod.shift) {
+                toggleActionMenu(state);
+            } else {
+                activateRow(state, cc.selected, false);
+            }
+            return true;
+        },
+        .menu => {
+            toggleActionMenu(state);
+            return true;
+        },
+        .f10 => {
+            if (!event.mod.shift) return false;
+            toggleActionMenu(state);
+            return true;
+        },
+        else => return false,
+    }
+}
+
+/// Row activation. `.default` opens the issue's chat when one is linked,
+/// else starts a new chat with the issue attached and an empty draft.
+fn activateIssue(state: *runtime.AppState, index: usize, intent: IssueIntent) void {
+    const picker = &state.issues.picker;
+    const issues = picker.issues();
+    if (index >= issues.len) return;
+    const summary = issues[index];
+    // Closing the palette frees the list: copy what the action needs first.
+    var url_buf: [1024]u8 = undefined;
+    const url = copyText(&url_buf, summary.ref.url) orelse return;
+    var root_buf: [4096]u8 = undefined;
+    const root: ?[]const u8 = if (picker.repo()) |repo| copyText(&root_buf, repo.root) else null;
+    state.noteInteraction();
+    switch (intent) {
+        .default => {
+            if (summary.chats.len > 0) {
+                var workspace_buf: [512]u8 = undefined;
+                var chat_buf: [512]u8 = undefined;
+                const workspace_id = copyText(&workspace_buf, picker.workspace_id) orelse return;
+                const chat_id = copyText(&chat_buf, summary.chats[0].local_thread_id) orelse return;
+                state.closeCommandPalette();
+                state.openLinkedChat(workspace_id, chat_id);
+                return;
+            }
+            startIssueChat(state, url, root);
+        },
+        .new_chat => startIssueChat(state, url, root),
+        .attach_current => {
+            state.closeCommandPalette();
+            if (state.attachIssueToCurrentChat(url, root, false)) state.requestComposerFocus();
+        },
+        .open_github => {
+            state.closeCommandPalette();
+            state.openConfiguredChatWebLink(url);
+        },
+        .copy_link => {
+            state.setSidebarNotice(if (state.setClipboardText(url)) "Copied link." else "Failed to copy link.");
+            state.command_controller.action_menu_open = false;
+        },
+    }
+    state.markDirty();
+}
+
+fn startIssueChat(state: *runtime.AppState, url: []const u8, root: ?[]const u8) void {
+    state.closeCommandPalette();
+    runNewChat(state);
+    if (state.attachIssueToCurrentChat(url, root, false)) state.requestComposerFocus();
+}
+
+fn runIssueAction(state: *runtime.AppState, issue_index: usize, action_index: usize) void {
+    if (!action_enabled[action_index]) return;
+    state.command_controller.action_menu_open = false;
+    const intent: IssueIntent = switch (action_kinds[action_index]) {
+        .issue_new_chat => .new_chat,
+        .issue_attach => .attach_current,
+        .issue_open_github => .open_github,
+        .issue_copy_link => .copy_link,
+        else => return,
+    };
+    activateIssue(state, issue_index, intent);
+}
+
+fn copyText(buf: []u8, value: []const u8) ?[]const u8 {
+    if (value.len > buf.len) return null;
+    @memcpy(buf[0..value.len], value);
+    return buf[0..value.len];
+}
+
+/// Keeps the picker's focus identity (`repository#key`) on the selected row.
+fn syncIssueFocus(state: *runtime.AppState) void {
+    const selected = state.command_controller.selected;
+    if (selected >= result_count) return;
+    const picker = &state.issues.picker;
+    switch (results[selected].ref) {
+        .issue => |index| {
+            const issues = picker.issues();
+            if (index >= issues.len) return;
+            var buf: [160]u8 = undefined;
+            picker.setFocus(issue_controller.issueIdentity(&buf, issues[index].ref));
+        },
+        .issue_more => picker.setFocus("more"),
+        else => {},
+    }
+}
+
+/// Rows: the fetched list as is when it answers the typed query (or there
+/// is none), else fuzzy-filtered locally while the server search waits.
+/// Selection follows the focused issue's identity across refreshes.
+fn buildIssueRows(state: *runtime.AppState, query: []const u8) void {
+    const picker = &state.issues.picker;
+    const issues = picker.issues();
+    const trimmed = std.mem.trim(u8, query, " \t\r\n");
+    const show_all = trimmed.len == 0 or issue_controller.serverAnswersQuery(picker.list_query, trimmed);
+    if (show_all) {
+        for (issues, 0..) |_, index| appendResult(.{ .issue = index });
+        if (picker.truncated()) appendResult(.issue_more);
+    } else {
+        var candidates: [MAX_CANDIDATES]Candidate = undefined;
+        var count: usize = 0;
+        for (issues, 0..) |summary, index| {
+            const score = issueMatchScore(summary, trimmed) orelse continue;
+            appendCandidate(&candidates, &count, .{ .ref = .{ .issue = index }, .score = score });
+        }
+        std.sort.pdq(Candidate, candidates[0..count], {}, candidateLessThan);
+        for (candidates[0..count]) |candidate| appendResult(candidate.ref);
+    }
+    const focus = picker.focus();
+    if (focus.len == 0) return;
+    var index: usize = 0;
+    while (index < result_count) : (index += 1) {
+        const matches = switch (results[index].ref) {
+            .issue => |issue_index| blk: {
+                var buf: [160]u8 = undefined;
+                break :blk std.mem.eql(u8, issue_controller.issueIdentity(&buf, issues[issue_index].ref), focus);
+            },
+            .issue_more => std.mem.eql(u8, focus, "more"),
+            else => false,
+        };
+        if (matches) {
+            state.command_controller.selected = index;
+            return;
+        }
+    }
+}
+
+/// Typo-tolerant match over "#123 Title", then label names (weaker).
+pub fn issueMatchScore(summary: issue_controller.IssueSummary, query: []const u8) ?i32 {
+    var buf: [512]u8 = undefined;
+    const haystack = std.fmt.bufPrint(&buf, "#{s} {s}", .{ summary.ref.key, summary.ref.title }) catch summary.ref.title;
+    var best = fuzzyScore(haystack, query);
+    for (summary.labels) |label| {
+        if (fuzzyScore(label.name, query)) |score| best = maxOptional(best, score - DESCRIPTION_PENALTY);
+    }
+    return best;
+}
+
+/// Picker geometry: search field, filter tab list (+ repository switcher
+/// when the workspace has several GitHub repositories), one status or error
+/// line with its buttons, then the rows.
+fn computeIssueLayout(state: *runtime.AppState, width: f32, height: f32) void {
+    switcher_seeded = false;
+    const picker = &state.issues.picker;
+    const modal_w = theme.clampf(width * 0.5, theme.scaledUi(520.0), theme.scaledUi(760.0));
+    const modal_h = theme.clampf(height * 0.66, theme.scaledUi(360.0), theme.scaledUi(680.0));
+    const modal_y = @max(height * 0.12, theme.scaledUi(24.0));
+    modal_rect = .{ .x = (width - modal_w) * 0.5, .y = modal_y, .w = modal_w, .h = modal_h };
+    const pad = theme.scaledUi(PAD_CSS);
+    input_rect = .{ .x = modal_rect.x + pad, .y = modal_rect.y + pad, .w = modal_rect.w - pad * 2.0, .h = theme.scaledUi(INPUT_H_CSS) };
+
+    const font = theme.scaledUi(ISSUE_CONTROL_FONT_CSS);
+    const control_h = theme.scaledUi(ISSUE_CONTROL_H_CSS);
+    const controls_y = input_rect.y + input_rect.h + theme.scaledUi(10.0);
+    var x = input_rect.x;
+    for (issue_controller.Filter.all, 0..) |filter, index| {
+        const w = text_measure.textWidth(.prose_bold, font, filter.label()) + theme.scaledUi(24.0);
+        issue_filter_rects[index] = .{ .x = x, .y = controls_y, .w = w, .h = control_h };
+        x += w + theme.scaledUi(6.0);
+    }
+    issue_repo_rect = null;
+    if (picker.candidates().len > 1) {
+        var label_buf: [256]u8 = undefined;
+        const label = issueRepoLabel(&label_buf, picker);
+        const w = @min(text_measure.textWidth(.prose_bold, font, label) + theme.scaledUi(24.0), input_rect.x + input_rect.w - x);
+        if (w > theme.scaledUi(60.0)) issue_repo_rect = .{ .x = input_rect.x + input_rect.w - w, .y = controls_y, .w = w, .h = control_h };
+    }
+
+    const status_h = theme.scaledUi(ISSUE_STATUS_H_CSS);
+    const status_y = controls_y + control_h + theme.scaledUi(8.0);
+    issue_status_rect = .{ .x = input_rect.x, .y = status_y, .w = input_rect.w, .h = status_h };
+    issue_refresh_rect = null;
+    issue_retry_rect = null;
+    issue_settings_rect = null;
+    var right = input_rect.x + input_rect.w;
+    if (picker.err_message != null) {
+        const retry_w = issueButtonWidth("Retry");
+        issue_retry_rect = .{ .x = right - retry_w, .y = status_y, .w = retry_w, .h = status_h };
+        right -= retry_w + theme.scaledUi(6.0);
+        if (issue_controller.errorNeedsSettings(picker.err_code)) {
+            const settings_w = issueButtonWidth("Settings \u{203A} Connections");
+            issue_settings_rect = .{ .x = right - settings_w, .y = status_y, .w = settings_w, .h = status_h };
+            right -= settings_w + theme.scaledUi(6.0);
+        }
+    } else if (picker.list != null and !picker.loading) {
+        const refresh_w = issueButtonWidth("Refresh");
+        issue_refresh_rect = .{ .x = right - refresh_w, .y = status_y, .w = refresh_w, .h = status_h };
+        right -= refresh_w + theme.scaledUi(6.0);
+    }
+    issue_status_rect.w = @max(right - issue_status_rect.x, 0.0);
+
+    const list_top = status_y + status_h + theme.scaledUi(8.0);
+    const footer_h = theme.scaledUi(FOOTER_H_CSS);
+    list_rect = .{ .x = modal_rect.x + pad, .y = list_top, .w = modal_rect.w - pad * 2.0, .h = @max(modal_rect.y + modal_rect.h - footer_h - list_top, 0.0) };
+
+    rebuildResults(state);
+    const row_h = theme.scaledUi(ISSUE_ROW_H_CSS);
+    layoutIssueRows(row_h);
+    const content_h = row_h * @as(f32, @floatFromInt(result_count));
+    max_scroll_y = @max(content_h - list_rect.h, 0.0);
+    scroll_y = theme.clampf(scroll_y, 0.0, max_scroll_y);
+    if (reveal_selected) {
+        reveal_selected = false;
+        layoutIssueRows(row_h);
+        ensureSelectedVisible(state);
+    }
+    layoutIssueRows(row_h);
+    // The focused zone may have vanished (Refresh hides while loading).
+    var zone_buf: [6]command_controller.IssueFocus = undefined;
+    const zones = issueZones(&zone_buf);
+    if (std.mem.indexOfScalar(command_controller.IssueFocus, zones, state.command_controller.issue_focus) == null) {
+        state.command_controller.issue_focus = .list;
+    }
+    computeActionMenuLayout(state);
+}
+
+fn layoutIssueRows(row_h: f32) void {
+    var y = list_rect.y - scroll_y;
+    var index: usize = 0;
+    while (index < result_count) : (index += 1) {
+        row_rects[index] = .{ .x = list_rect.x, .y = y, .w = list_rect.w, .h = row_h };
+        y += row_h;
+    }
+}
+
+fn issueButtonWidth(label: []const u8) f32 {
+    return text_measure.textWidth(.prose_bold, theme.scaledUi(ISSUE_CONTROL_FONT_CSS), label) + theme.scaledUi(20.0);
+}
+
+fn issueRepoLabel(buf: []u8, picker: *const issue_controller.Picker) []const u8 {
+    const repo = picker.repo() orelse return "Repository";
+    const candidates = picker.candidates();
+    var at: usize = 0;
+    for (candidates, 0..) |candidate, index| {
+        if (std.mem.eql(u8, candidate.root, repo.root)) at = index;
+    }
+    return std.fmt.bufPrint(buf, "{s}  {d}/{d}", .{ repo.repository, at + 1, candidates.len }) catch repo.repository;
+}
+
+/// Renders the picker overlay. Chrome first, then rows, the action menu,
+/// the keyboard focus ring and the error line's Copy menu on top.
+fn renderIssuePicker(state: *runtime.AppState, width: f32, height: f32) void {
+    settings_text.beginFrame(width, height);
+    issue_text_used = true;
+    queueRect(state, .{ .x = 0.0, .y = 0.0, .w = width, .h = height }, paletteColor(theme.scrim(0.55)));
+    queuePanel(state, modal_rect, paletteColor(theme.raise(theme.background(), 0.04)), paletteColor(theme.COLOR_PANEL_MUTED), theme.scaledUi(16.0));
+    renderSearchField(state);
+    renderIssueControls(state);
+    renderIssueStatus(state);
+    if (result_count == 0) {
+        const picker = &state.issues.picker;
+        const empty: []const u8 = if (picker.loading or (picker.list == null and picker.err_message == null))
+            "Loading issues\u{2026}"
+        else if (picker.err_message != null)
+            ""
+        else if (std.mem.trim(u8, state.commandPaletteQuery(), " \t").len > 0)
+            "No matching issues."
+        else
+            "No issues.";
+        if (empty.len > 0) queueText(state, .{
+            .x = list_rect.x + theme.scaledUi(8.0),
+            .y = list_rect.y + theme.scaledUi(12.0),
+            .w = list_rect.w - theme.scaledUi(16.0),
+            .h = theme.scaledUi(20.0),
+        }, empty, paletteColor(theme.COLOR_TEXT_SUBTLE), theme.scaledUi(13.0), list_rect);
+    } else {
+        renderRows(state);
+    }
+    renderIssueFooter(state);
+    if (state.command_controller.action_menu_open) renderActionMenu(state);
+    if (max_scroll_y > 1.0 and list_rect.h > theme.scaledUi(32.0)) {
+        const track: palette.Rect = .{
+            .x = modal_rect.x + modal_rect.w - theme.scaledUi(8.0),
+            .y = list_rect.y + theme.scaledUi(2.0),
+            .w = theme.scaledUi(3.0),
+            .h = list_rect.h - theme.scaledUi(4.0),
+        };
+        const thumb_h = @max(theme.scaledUi(28.0), track.h * (track.h / (track.h + max_scroll_y)));
+        const thumb_y = track.y + (track.h - thumb_h) * (scroll_y / max_scroll_y);
+        queueRoundedRect(state, .{ .x = track.x, .y = thumb_y, .w = track.w, .h = thumb_h }, paletteColor(theme.scrollbarThumb(listHovered(state))), theme.scaledUi(2.0));
+    }
+    renderIssueFocusRing(state);
+    settings_text.drawMenu(state);
+}
+
+// Region: filter tab list and the repository switcher.
+fn renderIssueControls(state: *runtime.AppState) void {
+    const picker = &state.issues.picker;
+    const font = theme.scaledUi(ISSUE_CONTROL_FONT_CSS);
+    for (issue_controller.Filter.all, 0..) |filter, index| {
+        const rect = issue_filter_rects[index];
+        const selected = picker.filter == filter;
+        const fill = if (selected) opaqueOver(theme.raise(theme.background(), 0.04), theme.withAlpha(theme.COLOR_WHITE, 34)) else theme.raise(theme.background(), 0.04);
+        queuePanel(state, rect, paletteColor(fill), paletteColor(if (selected) theme.COLOR_TEXT_MUTED else theme.COLOR_PANEL_MUTED), rect.h * 0.5);
+        queueCenteredLabel(state, rect, filter.label(), paletteColor(if (selected) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), font);
+    }
+    if (issue_repo_rect) |rect| {
+        var label_buf: [256]u8 = undefined;
+        queuePanel(state, rect, paletteColor(theme.raise(theme.background(), 0.04)), paletteColor(theme.COLOR_PANEL_MUTED), rect.h * 0.5);
+        queueCenteredLabel(state, rect, issueRepoLabel(&label_buf, picker), paletteColor(theme.COLOR_TEXT_MUTED), font);
+    }
+}
+
+// Region: one line of status ("Updated 2 min ago", the fallback note,
+// "Loading…") or a selectable error, with its Refresh / Retry / Settings
+// buttons on the right.
+fn renderIssueStatus(state: *runtime.AppState) void {
+    const picker = &state.issues.picker;
+    const font = theme.scaledUi(ISSUE_CONTROL_FONT_CSS);
+    const text_rect: palette.Rect = .{
+        .x = issue_status_rect.x + theme.scaledUi(2.0),
+        .y = issue_status_rect.y + (issue_status_rect.h - font * 1.3) * 0.5,
+        .w = @max(issue_status_rect.w - theme.scaledUi(8.0), 0.0),
+        .h = font * 1.3,
+    };
+    if (picker.err_message) |message| {
+        // Content text: selectable and copyable (one positioned line drives
+        // the highlight, hit-testing and copy).
+        var buf: [512]u8 = undefined;
+        const line = ellipsizeToWidth(&buf, message, font, text_rect.w);
+        settings_text.recordLine(state, ISSUE_ERROR_TEXT_BLOCK, 0, text_rect, line, font, modal_rect);
+        queueText(state, text_rect, line, paletteColor(theme.COLOR_WHITE), font, modal_rect);
+    } else {
+        var buf: [256]u8 = undefined;
+        var updated_buf: [64]u8 = undefined;
+        const updated = if (picker.loading)
+            "Loading issues\u{2026}"
+        else
+            issue_controller.updatedLabel(&updated_buf, picker.fetched_at_ms, platform_runtime.unixTimestampMs());
+        const line = if (picker.note) |note|
+            (if (updated.len > 0) std.fmt.bufPrint(&buf, "{s} \u{00B7} {s}", .{ note, updated }) catch note else note)
+        else
+            updated;
+        var fitted: [512]u8 = undefined;
+        queueText(state, text_rect, ellipsizeToWidth(&fitted, line, font, text_rect.w), paletteColor(theme.COLOR_TEXT_SUBTLE), font, modal_rect);
+    }
+    if (issue_refresh_rect) |rect| renderIssueButton(state, rect, "Refresh");
+    if (issue_settings_rect) |rect| renderIssueButton(state, rect, "Settings \u{203A} Connections");
+    if (issue_retry_rect) |rect| renderIssueButton(state, rect, "Retry");
+}
+
+fn renderIssueButton(state: *runtime.AppState, rect: palette.Rect, label: []const u8) void {
+    const mx = state.transcript_controller.palette_mouse_x;
+    const my = state.transcript_controller.palette_mouse_y;
+    const hovered = rectContainsPoint(rect, mx, my);
+    const base = theme.raise(theme.background(), 0.04);
+    queuePanel(state, rect, paletteColor(if (hovered) theme.raise(base, 0.06) else base), paletteColor(if (hovered) theme.COLOR_TEXT_MUTED else theme.COLOR_PANEL_MUTED), theme.scaledUi(6.0));
+    queueCenteredLabel(state, rect, label, paletteColor(if (hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), theme.scaledUi(ISSUE_CONTROL_FONT_CSS));
+}
+
+/// Accent ring around the focused Tab stop, only after keyboard input.
+fn renderIssueFocusRing(state: *runtime.AppState) void {
+    const cc = &state.command_controller;
+    if (!cc.issue_focus_visible or cc.action_menu_open) return;
+    const target: palette.Rect = switch (cc.issue_focus) {
+        .list => return,
+        .filters => issue_filter_rects[@intFromEnum(state.issues.picker.filter)],
+        .repos => issue_repo_rect orelse return,
+        .refresh => issue_refresh_rect orelse return,
+        .retry => issue_retry_rect orelse return,
+        .settings => issue_settings_rect orelse return,
+    };
+    const ring_w = @max(1.0, @round(theme.scaledUi(2.0)));
+    const gap = @max(@round(theme.scaledUi(2.0)), ring_w);
+    const left = @round(target.x - gap);
+    const top = @round(target.y - gap);
+    const ring: palette.Rect = .{
+        .x = left,
+        .y = top,
+        .w = @round(target.x + target.w + gap) - left,
+        .h = @round(target.y + target.h + gap) - top,
+    };
+    state.palette_overlay_batch.panel(state.allocator, ring, paletteColor(.{ 0.0, 0.0, 0.0, 0.0 }), paletteColor(theme.accent()), @min(target.h * 0.5 + gap, theme.scaledUi(16.0)), ring_w) catch {};
+}
+
+// Region: issue row — "#123  Title" with label chips on the first line,
+// "assigned @bob · 2d" and a "Chat: …" tag on the second, "⋯" on the
+// selected or hovered row.
+fn renderIssueRow(state: *runtime.AppState, row_index: usize, issue_index: usize, rect: palette.Rect, row_clip: palette.Rect) void {
+    renderRowBackground(state, row_index, rect, row_clip);
+    const issues = state.issues.picker.issues();
+    if (issue_index >= issues.len) return;
+    const summary = issues[issue_index];
+    const emphasis = state.command_controller.selected == row_index;
+    const title_font = theme.scaledUi(13.5);
+    const meta_font = theme.scaledUi(12.0);
+    const inset = theme.scaledUi(12.0);
+    const line1_y = rect.y + theme.scaledUi(7.0);
+    const line2_y = rect.y + theme.scaledUi(28.0);
+    const actions_w = if (issueRowActionsShown(state, row_index)) theme.scaledUi(ISSUE_ACTIONS_W_CSS + 12.0) else 0.0;
+    var right = rect.x + rect.w - inset - actions_w;
+
+    // Label chips, right-aligned on the first line.
+    var shown: usize = 0;
+    var label_index = summary.labels.len;
+    while (label_index > 0 and shown < ISSUE_MAX_LABELS) {
+        label_index -= 1;
+        shown += 1;
+        const name = summary.labels[label_index].name;
+        const chip_w = @min(text_measure.textWidth(.prose_bold, meta_font, name) + theme.scaledUi(14.0), theme.scaledUi(120.0));
+        if (right - chip_w < rect.x + rect.w * 0.45) break;
+        right -= chip_w;
+        const chip: palette.Rect = .{ .x = right, .y = line1_y + theme.scaledUi(1.0), .w = chip_w, .h = meta_font * 1.45 };
+        const tint = labelColor(summary.labels[label_index].color);
+        queuePanelClipped(state, chip, paletteColor(opaqueOver(theme.raise(theme.background(), 0.04), theme.withAlpha(tint, 70))), paletteColor(theme.withAlpha(tint, 200)), chip.h * 0.5, row_clip);
+        var name_buf: [128]u8 = undefined;
+        queueCenteredLabel(state, intersectRects(chip, row_clip), ellipsizeToWidth(&name_buf, name, meta_font, chip_w - theme.scaledUi(10.0)), paletteColor(theme.COLOR_WHITE), meta_font);
+        right -= theme.scaledUi(5.0);
+    }
+
+    var number_buf: [32]u8 = undefined;
+    const number = std.fmt.bufPrint(&number_buf, "#{s}", .{summary.ref.key}) catch "#";
+    const number_w = text_measure.textWidth(.prose_bold, title_font, number) + theme.scaledUi(10.0);
+    queueText(state, .{ .x = rect.x + inset, .y = line1_y, .w = number_w, .h = title_font * 1.3 }, number, paletteColor(theme.COLOR_TEXT_SUBTLE), title_font, row_clip);
+    const title_x = rect.x + inset + number_w;
+    queueFittedText(state, .{ .x = title_x, .y = line1_y, .w = @max(right - title_x - theme.scaledUi(8.0), 0.0), .h = title_font * 1.3 }, summary.ref.title, paletteColor(if (emphasis) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), title_font, row_clip);
+
+    var meta_buf: [256]u8 = undefined;
+    const meta = issue_controller.rowMeta(&meta_buf, summary, unixTimestampSeconds());
+    const meta_w = @min(text_measure.textWidth(.prose_bold, meta_font, meta) + theme.scaledUi(12.0), rect.w * 0.45);
+    queueFittedText(state, .{ .x = title_x, .y = line2_y, .w = meta_w, .h = meta_font * 1.3 }, meta, paletteColor(theme.COLOR_TEXT_SUBTLE), meta_font, row_clip);
+    if (summary.chats.len > 0) {
+        var chat_buf: [256]u8 = undefined;
+        const tag = std.fmt.bufPrint(&chat_buf, "Chat: {s}", .{if (summary.chats[0].title.len > 0) summary.chats[0].title else "linked"}) catch "Chat";
+        const tag_x = title_x + meta_w + theme.scaledUi(4.0);
+        const tag_max = rect.x + rect.w - inset - actions_w - tag_x;
+        if (tag_max > theme.scaledUi(60.0)) {
+            var fitted: [256]u8 = undefined;
+            const text = ellipsizeToWidth(&fitted, tag, meta_font, tag_max - theme.scaledUi(14.0));
+            const tag_w = text_measure.textWidth(.prose_bold, meta_font, text) + theme.scaledUi(14.0);
+            const tag_rect: palette.Rect = .{ .x = tag_x, .y = line2_y, .w = tag_w, .h = meta_font * 1.45 };
+            queuePanelClipped(state, tag_rect, paletteColor(opaqueOver(theme.raise(theme.background(), 0.04), theme.withAlpha(theme.accent(), 40))), paletteColor(theme.withAlpha(theme.accent(), 160)), tag_rect.h * 0.5, row_clip);
+            queueCenteredLabel(state, intersectRects(tag_rect, row_clip), text, paletteColor(theme.COLOR_WHITE), meta_font);
+        }
+    }
+    if (actions_w > 0.0) {
+        const button = issueActionsRect(rect);
+        const mx = state.transcript_controller.palette_mouse_x;
+        const my = state.transcript_controller.palette_mouse_y;
+        if (rectContainsPoint(button, mx, my)) queueRoundedRect(state, intersectRects(button, row_clip), paletteColor(theme.withAlpha(theme.COLOR_WHITE, 22)), theme.scaledUi(6.0));
+        queueSwitcherIcon(state, button.x + (button.w - theme.scaledUi(20.0)) * 0.5, button, ISSUE_ACTIONS_GLYPH, theme.COLOR_TEXT_MUTED, row_clip);
+    }
+}
+
+fn renderIssueMoreRow(state: *runtime.AppState, row_index: usize, rect: palette.Rect, row_clip: palette.Rect) void {
+    renderRowBackground(state, row_index, rect, row_clip);
+    var buf: [64]u8 = undefined;
+    const label = std.fmt.bufPrint(&buf, "Load more (showing {d})", .{state.issues.picker.issues().len}) catch "Load more";
+    queueCenteredLabel(state, intersectRects(rect, row_clip), label, paletteColor(if (state.command_controller.selected == row_index) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), theme.scaledUi(13.0));
+}
+
+fn renderIssueFooter(state: *runtime.AppState) void {
+    const font_size = theme.scaledUi(12.0);
+    const stroke = @max(@round(theme.scaledUi(1.0)), 1.0);
+    const divider_y = @round(modal_rect.y + modal_rect.h - theme.scaledUi(FOOTER_H_CSS));
+    queueRect(state, .{ .x = modal_rect.x + stroke, .y = divider_y, .w = modal_rect.w - stroke * 2.0, .h = stroke }, paletteColor(theme.borderMuted()));
+    queueText(state, .{
+        .x = modal_rect.x + theme.scaledUi(PAD_CSS),
+        .y = divider_y + theme.scaledUi(6.0),
+        .w = modal_rect.w - theme.scaledUi(PAD_CSS) * 2.0,
+        .h = font_size * 1.4,
+    }, "Enter open    Shift+Enter actions    Tab filters    Esc close", paletteColor(theme.COLOR_TEXT_MUTED), font_size, modal_rect);
+}
+
+/// Translucent wash pre-flattened onto its opaque backdrop, so a bordered
+/// panel composites one fill (see companion.zig).
+fn opaqueOver(backdrop: [4]f32, layer: [4]f32) [4]f32 {
+    return theme.mix(backdrop, .{ layer[0], layer[1], layer[2], 1.0 }, layer[3]);
+}
+
+/// GitHub label colour (`d73a4a`), or a neutral tint when missing.
+fn labelColor(hex: []const u8) [4]f32 {
+    if (hex.len != 6) return theme.COLOR_TEXT_SUBTLE;
+    const value = std.fmt.parseInt(u24, hex, 16) catch return theme.COLOR_TEXT_SUBTLE;
+    return .{
+        @as(f32, @floatFromInt((value >> 16) & 0xff)) / 255.0,
+        @as(f32, @floatFromInt((value >> 8) & 0xff)) / 255.0,
+        @as(f32, @floatFromInt(value & 0xff)) / 255.0,
+        1.0,
+    };
+}
+
+fn queuePanel(state: *runtime.AppState, rect: palette.Rect, fill: palette.Color, border: palette.Color, radius: f32) void {
+    const stroke = @max(@round(theme.scaledUi(1.0)), 1.0);
+    state.palette_overlay_batch.panel(state.allocator, rect, fill, border, radius, stroke) catch |err| {
+        log.warn("failed to queue palette panel: {s}", .{@errorName(err)});
+    };
+}
+
+fn queuePanelClipped(state: *runtime.AppState, rect: palette.Rect, fill: palette.Color, border: palette.Color, radius: f32, clip: palette.Rect) void {
+    const stroke = @max(@round(theme.scaledUi(1.0)), 1.0);
+    state.palette_overlay_batch.panelClipped(state.allocator, rect, fill, border, radius, stroke, clip) catch |err| {
+        log.warn("failed to queue palette panel: {s}", .{@errorName(err)});
+    };
+}
+
+fn queueCenteredLabel(state: *runtime.AppState, rect: palette.Rect, label: []const u8, color: palette.Color, font: f32) void {
+    const w = text_measure.textWidth(.prose_bold, font, label);
+    queueText(state, .{
+        .x = rect.x + @max((rect.w - w) * 0.5, 0.0),
+        .y = rect.y + (rect.h - font * 1.3) * 0.5,
+        .w = @min(w + font * 0.4, rect.w),
+        .h = font * 1.3,
+    }, label, color, font, rect);
+}
+
+/// Error-line selection, routed ahead of the shared modal hits.
+pub fn handleTextMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, down: bool, clicks: u8) bool {
+    if (!state.command_controller.open or !issueMode(state)) return false;
+    return settings_text.handleMouseButton(state, x, y, button, down, clicks);
+}
+
+pub fn handleTextMouseMotion(state: *runtime.AppState, x: f32, y: f32) bool {
+    if (!state.command_controller.open or !issueMode(state)) return false;
+    return settings_text.handleMouseMotion(state, x, y);
+}
+
+/// I-beam over the picker's error line; null elsewhere.
+pub fn textSystemCursorAt(state: *const runtime.AppState, x: f32, y: f32) ?palette.platform.CursorShape {
+    if (!state.command_controller.open or !issueMode(state)) return null;
+    return settings_text.systemCursorAt(x, y);
+}
+
+// ---------------------------------------------------------------------------
 // Keybind hints
 // ---------------------------------------------------------------------------
 
@@ -2580,6 +3432,7 @@ fn keybindHintFor(state: *runtime.AppState, ref: ?KeybindRef) []const u8 {
         },
         .navigate_back => config.navigate_back,
         .navigate_forward => config.navigate_forward,
+        .start_from_issue => config.start_from_issue,
     };
     if (bindings.len == 0) return "";
     return formatKeybind(&hint_buf, bindings[0]);
@@ -2749,4 +3602,41 @@ test "thread matching searches descriptions and multi-word bodies" {
     // Body words may be spread across messages, in any order.
     try std.testing.expectEqual(BODY_MATCH_SCORE, matchThread(&thread, "", "history typo").?);
     try std.testing.expect(matchThread(&thread, "", "history browser") == null);
+}
+
+test "issue picker command is registered, bindable and switches the palette in place" {
+    var found = false;
+    for (STATIC_COMMANDS) |command| {
+        if (!std.mem.eql(u8, command.id, "thread.new_from_issue")) continue;
+        found = true;
+        try std.testing.expectEqualStrings("Start from GitHub issue\u{2026}", command.title);
+        try std.testing.expect(command.keeps_open);
+        try std.testing.expectEqual(Section.threads, command.section);
+        try std.testing.expectEqual(@as(?KeybindRef, .start_from_issue), command.keybind);
+        try std.testing.expect(command.run == &runStartFromIssue);
+    }
+    try std.testing.expect(found);
+    try std.testing.expect(@hasField(command_controller.PaletteMode, "issues"));
+}
+
+test "issue links make chats findable by #number and title" {
+    const refs = [_]issue_controller.IssueRef{.{ .host = "github.com", .repository = "acme/app", .key = "123", .url = "u", .title = "Dark mode toggle" }};
+    try std.testing.expect(matchLinkedIssues(&refs, "#123") != null);
+    try std.testing.expect(matchLinkedIssues(&refs, "#12") == null);
+    try std.testing.expect(matchLinkedIssues(&refs, "dark mode") != null);
+    try std.testing.expect(matchLinkedIssues(&.{}, "#123") == null);
+}
+
+test "issue rows match number, title and labels" {
+    const labels = [_]issue_controller.Label{.{ .name = "regression" }};
+    const summary: issue_controller.IssueSummary = .{
+        .ref = .{ .host = "github.com", .repository = "acme/app", .key = "123", .url = "u", .title = "Dark mode toggle ignores system theme" },
+        .state = "open",
+        .labels = &labels,
+    };
+    try std.testing.expect(issueMatchScore(summary, "#123") != null);
+    try std.testing.expect(issueMatchScore(summary, "dark mode") != null);
+    try std.testing.expect(issueMatchScore(summary, "regression") != null);
+    try std.testing.expect(issueMatchScore(summary, "zzqx") == null);
+    try std.testing.expect(issueMatchScore(summary, "dark").? > issueMatchScore(summary, "regression").?);
 }

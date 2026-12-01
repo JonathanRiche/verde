@@ -44,6 +44,7 @@ const MUTATING_METHODS = [_][]const u8{
     "chat.turn.cancel",
     "chat.turn.consume",
     "chat.shell.run",
+    "chat.issue.link",
     attachment_protocol.METHOD_CHAT_ATTACHMENT_CREATE,
     attachment_protocol.METHOD_CHAT_ATTACHMENT_APPEND,
     attachment_protocol.METHOD_CHAT_ATTACHMENT_COMMIT,

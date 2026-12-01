@@ -6,7 +6,7 @@ const zqlite = @import("zqlite");
 /// Latest schema version understood by this build.
 pub const CURRENT_VERSION: i64 = 1;
 /// Maximum schema version understood by read-only clients and the daemon store.
-pub const MAX_SUPPORTED_VERSION: i64 = 18;
+pub const MAX_SUPPORTED_VERSION: i64 = 19;
 /// SQLite busy timeout shared by writer and read-only connections.
 pub const BUSY_TIMEOUT_MS = 5000;
 
@@ -339,6 +339,12 @@ fn migrateToVersionInternal(
                 if (failure_point == .before_version_bump) return error.TestMigrationFailure;
                 try conn.execNoArgs("pragma user_version = 18");
                 version = 18;
+            },
+            18 => {
+                try conn.execNoArgs(THREAD_ISSUE_LINKS_SCHEMA_SQL);
+                if (failure_point == .before_version_bump) return error.TestMigrationFailure;
+                try conn.execNoArgs("pragma user_version = 19");
+                version = 19;
             },
             else => return error.DatabaseSchemaInvalid,
         }
@@ -996,6 +1002,28 @@ pub const WORKSPACE_ALIASES_SCHEMA_SQL =
     \\);
     \\create index if not exists workspace_aliases_workspace_idx
     \\    on workspace_aliases (workspace_id);
+;
+
+/// v19: issues a chat works on (`chat.issue.link`). A side ledger keyed by
+/// durable text IDs like `thread_descriptions`, so snapshot rewrites of
+/// `threads` rows never drop it; links of a deleted thread simply stop
+/// matching. The daemon owns every write.
+pub const THREAD_ISSUE_LINKS_SCHEMA_SQL =
+    \\create table if not exists thread_issue_links (
+    \\    workspace_id text not null,
+    \\    local_thread_id text not null,
+    \\    tracker text not null check (length(tracker) between 1 and 32),
+    \\    host text not null,
+    \\    repository text not null,
+    \\    key text not null,
+    \\    kind text not null default 'issue',
+    \\    title text not null default '',
+    \\    url text not null,
+    \\    linked_at_ms integer not null default 0,
+    \\    primary key (workspace_id, local_thread_id, tracker, host, repository, key)
+    \\);
+    \\create index if not exists thread_issue_links_issue_idx
+    \\    on thread_issue_links (tracker, host, repository, key);
 ;
 
 const OpenThreadPolicy = struct {

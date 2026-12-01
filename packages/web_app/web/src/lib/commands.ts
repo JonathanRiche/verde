@@ -6,6 +6,7 @@ const native = <Id extends string>(id: Id, title: string, target: Target, hint =
 /** One catalog drives both the palette and dispatch. */
 export const COMMANDS = [
   native('thread.new', 'New chat', 'workspace'),
+  native('thread.new_from_issue', 'Start from GitHub issue…', 'workspace'),
   native('thread.rename_current', 'Rename current chat', 'chat'),
   native('thread.choose_model', 'Choose chat model', 'chat'),
   native('thread.run_config', 'Configure reasoning and run settings', 'chat'),

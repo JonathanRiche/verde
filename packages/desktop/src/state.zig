@@ -71,6 +71,7 @@ const browser_controller = @import("state/browser_controller.zig");
 const side_panel_controller = @import("state/side_panel_controller.zig");
 const cookie_import_controller = @import("state/cookie_import_controller.zig");
 const git_changes_controller = @import("state/git_changes_controller.zig");
+pub const issue_controller = @import("state/issue_controller.zig");
 const workspace_changes_controller = @import("state/workspace_changes_controller.zig");
 const diff_comment = @import("state/diff_comment.zig");
 const workspace_controller = @import("state/workspace_controller.zig");
@@ -2385,6 +2386,13 @@ pub const PaletteModalAction = enum {
     command_palette_action_row,
     /// Gear on a workspace-switcher row: opens that workspace's settings.
     command_palette_row_settings,
+    /// Issue picker controls (index: filter, repository, or row).
+    issue_palette_filter,
+    issue_palette_repo,
+    issue_palette_refresh,
+    issue_palette_retry,
+    issue_palette_settings,
+    issue_palette_row_actions,
     folder_browser_block,
     folder_browser_input,
     folder_browser_row,
@@ -2432,6 +2440,8 @@ pub const CardToggleKind = enum(u8) {
     tool_output,
     diff_file,
     subagent_open,
+    /// Issue context card in a user message (issue_controller).
+    issue_card,
 };
 
 /// Per-frame hit-test entry for a collapsible card header (command bubble,
@@ -2987,6 +2997,8 @@ fn paletteComposerPromptEvent(context: ?*anyopaque, event: palette.ComposerPromp
             if (state.handleBangCommandSubmission()) return;
             if (state.handleWorkspaceCommand(state.currentProject().currentDraft())) return;
             if (state.handleProviderSlashCommand(state.currentProject().currentDraft())) return;
+            // Attached issues compose into the sent text (draft, then blocks).
+            if (issue_controller.sendCurrentDraftWithIssues(state, chat_controller, chat_types.DRAFT_CAPACITY)) return;
             state.sendDraft() catch |err| {
                 log.err("failed to send draft: {s}", .{@errorName(err)});
                 state.setSidebarNotice(chat_controller.initialSendStartFailureMessage(err));
@@ -3242,7 +3254,10 @@ fn projectCompanionDraftForOwner(state: anytype, workspace_id: []const u8, local
 fn paletteComposerGetClipboard(context: ?*anyopaque, allocator: std.mem.Allocator) ?[]u8 {
     _ = allocator;
     const state = appStateFromContext(context) orelse return null;
-    return state.readClipboardTextForPaste();
+    const text = state.readClipboardTextForPaste() orelse return null;
+    // The widget's own paste (menu, Shift+Insert) gets the same issue chip.
+    issue_controller.notePastedText(state, text);
+    return text;
 }
 
 fn paletteComposerSetClipboard(context: ?*anyopaque, text: []const u8) bool {
@@ -5162,6 +5177,8 @@ pub const AppState = struct {
     /// Browser "Import cookies…" flow (per-site, agent-safety gated).
     cookie_import: cookie_import_controller.State = .{},
     git_changes: git_changes_controller.State = .{},
+    /// GitHub issue intake: picker list, composer chips, chat links.
+    issues: issue_controller.State = .{},
     /// Side panel Changes view (workspace-wide uncommitted files).
     workspace_changes: workspace_changes_controller.State = .{},
     app_config_file_mtime: i128,
@@ -8159,6 +8176,7 @@ pub const AppState = struct {
             break :blk null;
         };
         if (self.palette_open_threads) |open_threads| {
+            issue_controller.adoptIssueLinksFromThreadList(self, open_threads.items);
             for (open_threads.items) |item| {
                 if (item.description.len == 0) continue;
                 self.palette_open_descriptions_index.put(self.allocator, item.local_thread_id, item.description) catch break;
@@ -9022,6 +9040,7 @@ pub const AppState = struct {
     pub const prepareHandoffTarget = handoff_controller.prepareHandoffTarget;
     pub const openCommandPalette = command_controller.openCommandPalette;
     pub const openWorkspaceSwitcher = command_controller.openWorkspaceSwitcher;
+    pub const openIssuePalette = command_controller.openIssuePalette;
     pub const closeCommandPalette = command_controller.closeCommandPalette;
     pub const commandPaletteQuery = command_controller.commandPaletteQuery;
     pub const commandPaletteQueryBuffer = command_controller.commandPaletteQueryBuffer;
@@ -9070,6 +9089,20 @@ pub const AppState = struct {
     pub const commitSheetPullPush = git_changes_controller.commitSheetPullPush;
     pub const setCommitSettings = git_changes_controller.setCommitSettings;
     pub const pollGitChanges = git_changes_controller.pollGitChanges;
+    pub const pollIssues = issue_controller.pollIssues;
+    pub const attachIssueToCurrentChat = issue_controller.attachIssueToCurrentChat;
+    pub const attachIssueToThread = issue_controller.attachIssueToThread;
+    pub const removeIssueChip = issue_controller.removeIssueChip;
+    pub const threadIssues = issue_controller.threadIssues;
+    pub const unlinkIssue = issue_controller.unlinkIssue;
+    pub const ensureIssueLinksForWorkspace = issue_controller.ensureIssueLinksForWorkspace;
+    pub const openIssuePicker = issue_controller.openIssuePicker;
+    pub const closeIssuePicker = issue_controller.closeIssuePicker;
+    pub const issuePickerSetFilter = issue_controller.issuePickerSetFilter;
+    pub const issuePickerSelectRepo = issue_controller.issuePickerSelectRepo;
+    pub const issuePickerRefresh = issue_controller.issuePickerRefresh;
+    pub const issuePickerLoadMore = issue_controller.issuePickerLoadMore;
+    pub const issuePickerQueryChanged = issue_controller.issuePickerQueryChanged;
     pub const refreshGitChangesStatus = git_changes_controller.refreshGitChangesStatus;
     pub const ensureGitChangesStatus = git_changes_controller.ensureGitChangesStatus;
     pub const gitChangesHeader = git_changes_controller.gitChangesHeader;
@@ -9962,6 +9995,8 @@ pub const AppState = struct {
         runtime_log.trace("palette paste clipboard text len={d}", .{text.len});
         const handled = self.insertTextIntoPaletteComposer(text);
         runtime_log.trace("palette paste insert handled={} draft_len={d}", .{ handled, self.currentDraft().len });
+        // A pasted GitHub issue/PR URL stays as text and also attaches a chip.
+        if (handled) issue_controller.notePastedText(self, text);
         return handled;
     }
 
@@ -12660,6 +12695,7 @@ pub const AppState = struct {
         if (!std.mem.startsWith(u8, text, "/")) return false;
         var parts = std.mem.tokenizeAny(u8, text, " \t\r\n");
         const root = parts.next() orelse return false;
+        if (std.mem.eql(u8, root, "/issue")) return issue_controller.handleIssueCommand(self, text);
         if (std.mem.eql(u8, root, "/handoff")) {
             if (parts.next() != null) {
                 self.setSidebarNotice("Usage: /handoff");
@@ -16150,6 +16186,12 @@ pub const AppState = struct {
                 .command_palette_row,
                 .command_palette_action_row,
                 .command_palette_row_settings,
+                .issue_palette_filter,
+                .issue_palette_repo,
+                .issue_palette_refresh,
+                .issue_palette_retry,
+                .issue_palette_settings,
+                .issue_palette_row_actions,
                 .cookie_import_source_select,
                 .cookie_import_domain_toggle,
                 .cookie_import_select_all,
@@ -16197,6 +16239,7 @@ pub const AppState = struct {
         if (self.palette_modal_hits.items.len > 0) return false;
         if (self.project_controller.projects.items.len == 0) return false;
         if (self.composer_controller.model_picker.wantsPointerAt(point)) return true;
+        if (issue_controller.issueChipWantsPointerAt(self, point.x, point.y)) return true;
         if (self.composer_controller.directory_picker.wantsPointerAt(point)) return true;
         if (self.composer_controller.runtime_picker.wantsPointerAt(point)) return true;
         if (!self.settings_controller.modal_visible) {
@@ -17461,6 +17504,7 @@ pub const AppState = struct {
         self.browser_controller.deinit(self.allocator);
         self.cookie_import.deinit();
         self.git_changes.deinit();
+        self.issues.deinit();
         self.workspace_changes.deinit();
         self.releaseAllImageTextures();
         self.thread_import_threads.deinit(self.allocator);
@@ -17724,6 +17768,9 @@ pub const AppState = struct {
                 log.warn("failed to apply daemon projection refresh: {s}", .{@errorName(err)});
                 return;
             };
+            // Issue links ride on durable snapshots only (thread rows); the
+            // persisted thread model does not carry them, so adopt here.
+            if (refresh.durable != null) issue_controller.adoptIssueLinksFromSnapshot(self, refresh.result.snapshot);
             runtime_log.trace(
                 "projection refresh applied kind={s} store_revision={d} elapsed_ms={d} reuse_gate={s} reused={d} rebuilt={d} threads_reused={d} threads_rebuilt={d}",
                 .{

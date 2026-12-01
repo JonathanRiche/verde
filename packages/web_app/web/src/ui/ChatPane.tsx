@@ -24,6 +24,8 @@ import { parseUsageSummary } from '../lib/usage'
 import { copyText, decorateCodeBlocks } from '../lib/highlight'
 import { DiffLayoutToggle, DiffPatch } from './DiffView'
 import { SidePanelToggle } from './SidePanel'
+import { IssueAwareText, IssueBadges, IssueComposerChips } from './IssueChips'
+import { pastedIssueReference } from '../lib/issues'
 
 // Shared 1s ticker driving working timers and group elapsed labels.
 const [nowMs, setNowMs] = createSignal(Date.now())
@@ -337,6 +339,7 @@ export function ChatPane(props: { pane: LivePane }) {
             </span>
           </Show>
         </Show>
+        <IssueBadges pane={props.pane} />
         <GitChangesChip pane={props.pane} />
         <ZoomButton pane={props.pane} />
         <SidePanelToggle />
@@ -992,7 +995,7 @@ export function TranscriptRow(props: { message: Message; pane: LivePane }) {
           <div class="mb-1 text-[11px] text-[var(--time)]">You</div>
           <MessageAttachments images={props.message.images ?? []} />
           <Show when={props.message.body.length > 0}>
-            <div class="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{props.message.body}</div>
+            <IssueAwareText body={props.message.body} class="whitespace-pre-wrap break-words [overflow-wrap:anywhere]" />
           </Show>
         </div>
       </article>
@@ -1385,6 +1388,7 @@ function Composer(props: { pane: LivePane; focused: boolean }) {
           setBlank(field.value.trim().length === 0)
           persistDraft(); updateSuggestions()
         }} />
+        <IssueComposerChips pane={props.pane} />
         <Show when={attachments().length > 0}>
           <div class="mb-2 flex gap-2 overflow-x-auto pb-1">
             <For each={attachments()}>
@@ -1452,7 +1456,13 @@ function Composer(props: { pane: LivePane; focused: boolean }) {
           onKeyDown={onKeyDown}
           onPaste={(event) => {
             const files = clipboardImageFiles(event.clipboardData)
-            if (files.length === 0) return
+            if (files.length === 0) {
+              // A pasted GitHub issue/PR URL inserts as usual and also
+              // attaches its issue chip.
+              const reference = pastedIssueReference(event.clipboardData?.getData('text/plain') ?? '')
+              if (reference) store.issues.attach(composer_pane, reference, 'paste')
+              return
+            }
             // Image clipboard content is an attachment, matching the picker;
             // suppress the browser's fallback filename/text insertion.
             event.preventDefault()
@@ -1504,7 +1514,7 @@ function Composer(props: { pane: LivePane; focused: boolean }) {
               disabled={
                 store.sending() ||
                 uploading() ||
-                (blank() && attachments().length === 0)
+                (blank() && attachments().length === 0 && store.issues.chips(composer_pane).length === 0)
               }
               onClick={submitDraft}
               aria-label={sendLabel()}

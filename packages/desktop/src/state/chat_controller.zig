@@ -18,6 +18,7 @@ const loop_wakeup = @import("loop_wakeup");
 const platform_process = @import("../platform/process.zig");
 const platform_runtime = @import("platform_runtime");
 const chat_types = @import("chat_types.zig");
+const issue_controller = @import("issue_controller.zig");
 const command_controller = @import("command_controller.zig");
 const herdr_types = @import("herdr_types.zig");
 const project_state = @import("project.zig");
@@ -3556,6 +3557,15 @@ pub fn commitAcceptanceDispatch(self: anytype, dispatch: *AcceptanceDispatch) bo
     const project = &self.project_controller.projects.items[resolved.project_index];
     const thread = &project.threads.items[resolved.thread_index];
     const send_state = thread.send_state;
+    // Issue chips sent with this message link only once the daemon accepted
+    // the turn; every other outcome drops them (a failed link never fails
+    // the send).
+    var issue_turn_accepted = false;
+    defer {
+        if (comptime @hasField(std.meta.Child(@TypeOf(self)), "issues")) {
+            issue_controller.noteIssueTurnSettled(self, dispatch.local_thread_id, issue_turn_accepted);
+        }
+    }
 
     send_state.mutex.lock();
     const turn_matches = if (send_state.daemon_turn_id) |turn_id| std.mem.eql(u8, turn_id, dispatch.turn_id) else false;
@@ -3615,6 +3625,7 @@ pub fn commitAcceptanceDispatch(self: anytype, dispatch: *AcceptanceDispatch) bo
         resolved.thread_index == project.currentThreadIndex();
     switch (dispatch.outcome) {
         .accepted => {
+            issue_turn_accepted = true;
             if (dispatch.runtime_id == null) thread.lockRuntimeRoute();
             // M4-P4: retain the acceptance-staged client id on the user row
             // so the persistence flush carries the identity instead of

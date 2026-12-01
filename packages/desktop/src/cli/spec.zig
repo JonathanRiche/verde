@@ -130,6 +130,7 @@ pub const live_commands = [_][]const u8{
     "process",
     "agent",
     "stack",
+    "issue",
 };
 
 pub const live_capabilities = [_][]const u8{
@@ -242,6 +243,9 @@ pub const live_capabilities = [_][]const u8{
     "stack.start",
     "stack.stop",
     "stack.restart",
+    "issue.list",
+    "issue.view",
+    "chat.send.issue",
 };
 
 /// Stable chat-tool names exposed by the stdio MCP bridge.
@@ -259,6 +263,8 @@ pub const mcp_chat_tools = [_][]const u8{
     "approve_chat_turn",
     "stop_chat_turn",
     "read_chat_thread",
+    "list_issues",
+    "read_issue",
     "list_schedules",
     "create_schedule",
     "update_schedule",
@@ -356,6 +362,8 @@ pub const process_commands = [_][]const u8{ "list", "inspect", "start", "stop", 
 pub const agent_commands = [_][]const u8{"open"};
 pub const stack_commands = [_][]const u8{ "status", "start", "stop", "restart" };
 
+pub const issue_commands = [_][]const u8{ "list", "view" };
+
 pub const all_flags = [_][]const u8{
     "--help",
     "-h",
@@ -432,6 +440,12 @@ pub const all_flags = [_][]const u8{
     "--weekdays",
     "--parent-workspace",
     "--disabled",
+    "--issue",
+    "--filter",
+    "--search",
+    "--state",
+    "--limit",
+    "--refresh",
 };
 
 pub const json_flags = [_][]const u8{"--json"};

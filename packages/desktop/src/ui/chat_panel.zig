@@ -16,6 +16,7 @@ const bang_commands = @import("../workspace/bang_commands.zig");
 const chat_types = @import("../state/chat_types.zig");
 const linked_chats = @import("../state/linked_chats_controller.zig");
 const git_changes = @import("../state/git_changes_controller.zig");
+const issue_context = app_state.issue_controller.issue_context;
 const chat_markdown = @import("chat_markdown.zig");
 const colors = @import("colors.zig");
 const composer_pickers = @import("composer_pickers.zig");
@@ -425,7 +426,62 @@ const WorkspaceHeaderHitCache = struct {
     menu_row_rects: [5]palette.Rect = [_]palette.Rect{.{ .x = 0, .y = 0, .w = 0, .h = 0 }} ** 5,
     menu_row_kind: [5]WorkspaceHeaderOpenMenuRow = [_]WorkspaceHeaderOpenMenuRow{.folder} ** 5,
     menu_row_enabled: [5]bool = [_]bool{false} ** 5,
+    /// Linked-issue badge (`#123`) and its menu, for the chat in
+    /// `issue_thread_buf` of workspace `issue_workspace_buf`.
+    issue_badge_rect: palette.Rect = .{},
+    issue_thread_buf: [128]u8 = undefined,
+    issue_thread_len: usize = 0,
+    issue_workspace_buf: [128]u8 = undefined,
+    issue_workspace_len: usize = 0,
+    issue_menu_panel_rect: palette.Rect = .{},
+    issue_menu_row_count: usize = 0,
+    issue_menu_row_rects: [ISSUE_MENU_ROWS.len]palette.Rect = [_]palette.Rect{.{ .x = 0, .y = 0, .w = 0, .h = 0 }} ** ISSUE_MENU_ROWS.len,
 };
+
+/// The header issue badge's menu rows, in order.
+const IssueMenuRow = enum { open_github, attach_again, unlink };
+const ISSUE_MENU_ROWS = [_]IssueMenuRow{ .open_github, .attach_again, .unlink };
+
+/// The chat header's linked-issue menu; one open at a time.
+var issue_menu_open: bool = false;
+var issue_menu_pane_id: ?app_state.WorkspacePaneId = null;
+
+fn closeIssueMenu() void {
+    issue_menu_open = false;
+    issue_menu_pane_id = null;
+}
+
+fn issueMenuHit() ?*WorkspaceHeaderHitCache {
+    if (!issue_menu_open) return null;
+    var i = workspace_header_hit_count;
+    while (i > 0) {
+        i -= 1;
+        const hit = &workspace_header_hits[i];
+        if (!hit.used or hit.issue_menu_row_count == 0) continue;
+        if (paneIdEqual(hit.pane_id, issue_menu_pane_id)) return hit;
+    }
+    return null;
+}
+
+/// Runs a header issue-menu row for the first issue linked to the chat.
+fn runIssueMenuRow(state: *app_state.AppState, row: IssueMenuRow, hit: *const WorkspaceHeaderHitCache) void {
+    if (hit.issue_thread_len == 0 or hit.issue_workspace_len == 0) return;
+    const thread_id = hit.issue_thread_buf[0..hit.issue_thread_len];
+    const workspace_id = hit.issue_workspace_buf[0..hit.issue_workspace_len];
+    const refs = state.threadIssues(thread_id);
+    if (refs.len == 0) return;
+    const ref = refs[0];
+    switch (row) {
+        .open_github => {
+            state.blurPaletteComposer();
+            state.openConfiguredChatWebLink(ref.url);
+        },
+        .attach_again => {
+            if (state.attachIssueToThread(workspace_id, thread_id, ref.url, null, false)) state.requestComposerFocus();
+        },
+        .unlink => state.unlinkIssue(workspace_id, thread_id, ref),
+    }
+}
 
 const GitMenuRow = enum { commit, commit_and_push, push, pull_push, pull_request, open_pull_request };
 /// Commit…, Commit & push, Push, Pull & push, and one pull request row.
@@ -445,15 +501,16 @@ fn closeGitMenu() void {
 /// menu or the git menu); null until an arrow key moves it.
 var header_menu_keyboard_index: ?usize = null;
 
-/// True while a pane-header dropdown (folder/Open menu or git menu) is open.
+/// True while a pane-header dropdown (folder/Open menu, git or issue menu) is open.
 pub fn headerMenuOpen(state: *const app_state.AppState) bool {
-    return git_menu_open or state.workspace_header_open_menu_open;
+    return git_menu_open or issue_menu_open or state.workspace_header_open_menu_open;
 }
 
 /// Closes the pane-header dropdowns (folder/Open menu and git menu).
 pub fn closeHeaderMenus(state: *app_state.AppState) void {
     const was_open = headerMenuOpen(state);
     closeGitMenu();
+    closeIssueMenu();
     state.workspace_header_open_menu_open = false;
     state.workspace_header_open_menu_pane_id = null;
     header_menu_keyboard_index = null;
@@ -478,6 +535,11 @@ pub fn handleHeaderMenuKeyDown(state: *app_state.AppState, event: *const palette
     if (gitMenuHit()) |hit| {
         for (0..hit.git_menu_row_count) |i| {
             rows[count] = .{ .rect = hit.git_menu_row_rects[i], .enabled = hit.git_menu_row_enabled[i] };
+            count += 1;
+        }
+    } else if (issueMenuHit()) |hit| {
+        for (0..hit.issue_menu_row_count) |i| {
+            rows[count] = .{ .rect = hit.issue_menu_row_rects[i], .enabled = true };
             count += 1;
         }
     } else if (workspaceHeaderMenuHit(state)) |hit| {
@@ -2369,6 +2431,27 @@ pub fn handleWorkspaceHeaderPaletteMouseButton(state: *app_state.AppState, x: f3
         closeGitMenu();
     }
 
+    if (issueMenuHit()) |menu_hit| {
+        if (rectContains(menu_hit.issue_menu_panel_rect, x, y)) {
+            closeIssueMenu();
+            var i: usize = 0;
+            while (i < menu_hit.issue_menu_row_count) : (i += 1) {
+                if (!rectContains(menu_hit.issue_menu_row_rects[i], x, y)) continue;
+                runIssueMenuRow(state, ISSUE_MENU_ROWS[i], menu_hit);
+                state.noteInteraction();
+                break;
+            }
+            state.markDirty();
+            return true;
+        }
+        if (!rectContains(menu_hit.issue_badge_rect, x, y)) {
+            closeIssueMenu();
+            state.markDirty();
+        }
+    } else if (issue_menu_open) {
+        closeIssueMenu();
+    }
+
     if (workspaceHeaderMenuHit(state)) |menu_hit| {
         if (rectContains(menu_hit.menu_panel_rect, x, y)) {
             var i: usize = 0;
@@ -2418,6 +2501,18 @@ pub fn handleWorkspaceHeaderPaletteMouseButton(state: *app_state.AppState, x: f3
 
     if (control_hit.pane_id) |pane_id| _ = state.focusCurrentProjectWorkspacePane(pane_id);
 
+    if (rectContains(control_hit.issue_badge_rect, x, y) and control_hit.issue_thread_len > 0) {
+        const was_open_here = issue_menu_open and paneIdEqual(issue_menu_pane_id, control_hit.pane_id);
+        state.workspace_header_open_menu_open = false;
+        state.workspace_header_open_menu_pane_id = null;
+        closeGitMenu();
+        issue_menu_open = !was_open_here;
+        issue_menu_pane_id = if (issue_menu_open) control_hit.pane_id else null;
+        state.blurPaletteComposer();
+        state.noteInteraction();
+        state.markDirty();
+        return true;
+    }
     if (rectContains(control_hit.git_main_rect, x, y) and control_hit.git_thread_len > 0) {
         state.workspace_header_open_menu_open = false;
         state.workspace_header_open_menu_pane_id = null;
@@ -2431,6 +2526,7 @@ pub fn handleWorkspaceHeaderPaletteMouseButton(state: *app_state.AppState, x: f3
         const was_open_here = git_menu_open and paneIdEqual(git_menu_pane_id, control_hit.pane_id);
         state.workspace_header_open_menu_open = false;
         state.workspace_header_open_menu_pane_id = null;
+        closeIssueMenu();
         git_menu_open = !was_open_here;
         git_menu_pane_id = if (git_menu_open) control_hit.pane_id else null;
         state.blurPaletteComposer();
@@ -2457,6 +2553,7 @@ pub fn handleWorkspaceHeaderPaletteMouseButton(state: *app_state.AppState, x: f3
     }
     if (rectContains(control_hit.chevron_rect, x, y)) {
         closeGitMenu();
+        closeIssueMenu();
         const was_open_here = state.workspace_header_open_menu_open and paneIdEqual(state.workspace_header_open_menu_pane_id, control_hit.pane_id);
         state.workspace_header_open_menu_open = !was_open_here;
         state.workspace_header_open_menu_pane_id = if (state.workspace_header_open_menu_open) control_hit.pane_id else null;
@@ -2483,6 +2580,13 @@ pub fn workspaceHeaderWantsPointerAt(state: *const app_state.AppState, x: f32, y
             if (menu_hit.git_menu_row_enabled[i] and rectContains(menu_hit.git_menu_row_rects[i], x, y)) return true;
         }
         if (rectContains(menu_hit.git_menu_panel_rect, x, y)) return false;
+    }
+    if (issueMenuHit()) |menu_hit| {
+        var i: usize = 0;
+        while (i < menu_hit.issue_menu_row_count) : (i += 1) {
+            if (rectContains(menu_hit.issue_menu_row_rects[i], x, y)) return true;
+        }
+        if (rectContains(menu_hit.issue_menu_panel_rect, x, y)) return false;
     }
     if (workspaceHeaderMenuHit(state)) |menu_hit| {
         var i: usize = 0;
@@ -2828,6 +2932,7 @@ fn transcriptSelectableBodyRect(
     }
     if (parentSteerBody(role, body)) |inner| return transcriptSelectableBodyRect(column, y, height, role, author, inner);
     if (scheduledRun(role, body)) |run| return transcriptSelectableBodyRect(column, y, height, role, author, run.prompt);
+    if (issueCardCount(role, body)) |cards| return transcriptSelectableBodyRect(column, y, height - issueCardStackHeight(cards), role, author, "");
     if (role == .system and isSlashCommandResultMessage(author, body)) {
         const pad = theme.scaledUi(16.0);
         const body_y = y + pad + theme.scaledUi(46.0) + theme.scaledUi(12.0);
@@ -3116,7 +3221,7 @@ fn hitTestTranscriptBodyTarget(
     const body_rect = transcriptSelectableBodyRect(target.column, target.y, target.height, target.role, target.author, target.body_raw) orelse return .{};
     if (!rectContains(body_rect, mouse_x, mouse_y)) return .{};
 
-    const body_text = std.mem.trim(u8, transcriptDisplayBody(target.role, target.body_raw), "\n\r\t ");
+    const body_text = std.mem.trim(u8, transcriptDisplayBodyIn(state, target.role, target.body_raw), "\n\r\t ");
     const cached_entry = peekTranscriptBodyEntry(state, kind, body_text, target.streaming, target.message_index);
     var memo_key: ?TranscriptBodyHitMemo = null;
     if (cached_entry) |entry| {
@@ -3544,7 +3649,7 @@ fn transcriptMarkdownMessageSnapshot(state: *app_state.AppState, message_index: 
         const m = thread.messages.items[message_index];
         if (m.role == .system and shouldHideCursorLifecycleSystemEvent(thread, m.author, m.body)) return null;
         const kind = transcriptSelectableBodyKind(m.role, m.author, m.body, false, false) orelse return null;
-        const body_trim = std.mem.trim(u8, transcriptDisplayBody(m.role, m.body), "\n\r\t ");
+        const body_trim = std.mem.trim(u8, transcriptDisplayBodyIn(state, m.role, m.body), "\n\r\t ");
         const body_rect = transcriptSelectableBodyRect(column, 0.0, 100000.0, m.role, m.author, m.body) orelse return null;
         return .{ .body_trim = body_trim, .body_inner_w = @max(body_rect.w, theme.scaledUi(80.0)), .kind = kind, .streaming = false };
     }
@@ -3558,7 +3663,7 @@ fn transcriptMarkdownMessageSnapshot(state: *app_state.AppState, message_index: 
         const ev = send_state.pending_events.items[pi];
         if (ev.role == .system and shouldSkipPendingTranscriptEvent(thread, ev.author, ev.body)) return null;
         const kind = transcriptSelectableBodyKind(ev.role, ev.author, ev.body, false, false) orelse return null;
-        const body_trim = std.mem.trim(u8, transcriptDisplayBody(ev.role, ev.body), "\n\r\t ");
+        const body_trim = std.mem.trim(u8, transcriptDisplayBodyIn(state, ev.role, ev.body), "\n\r\t ");
         const body_rect = transcriptSelectableBodyRect(column, 0.0, 100000.0, ev.role, ev.author, ev.body) orelse return null;
         return .{ .body_trim = body_trim, .body_inner_w = @max(body_rect.w, theme.scaledUi(80.0)), .kind = kind, .streaming = false };
     }
@@ -3709,7 +3814,8 @@ fn workspaceHeaderControlHit(x: f32, y: f32) ?*WorkspaceHeaderHitCache {
         if (rectContains(hit.open_main_rect, x, y) or
             rectContains(hit.chevron_rect, x, y) or
             rectContains(hit.git_main_rect, x, y) or
-            rectContains(hit.git_chevron_rect, x, y))
+            rectContains(hit.git_chevron_rect, x, y) or
+            rectContains(hit.issue_badge_rect, x, y))
         {
             return hit;
         }
@@ -3827,6 +3933,37 @@ fn renderHeader(state: *app_state.AppState, rect: palette.Rect, right_reserve: f
             header_hit.git_chevron_rect = git_chevron_rect;
         }
     }
+    // Linked-issue badge (`#123`, `#123 +1`) left of the git button: the
+    // chat's GitHub issue(s), with a menu (Open on GitHub, Attach context
+    // again, Unlink). Hidden when the title would drop below its minimum.
+    var issue_badge_rect: palette.Rect = .{};
+    var issue_badge_buf: [64]u8 = undefined;
+    var issue_badge_label: []const u8 = "";
+    if (thread.committed and !subagent) {
+        state.ensureIssueLinksForWorkspace(project.id);
+        const refs = state.threadIssues(thread.local_thread_id);
+        if (refs.len > 0) {
+            var short_buf: [48]u8 = undefined;
+            const short = app_state.issue_controller.shortLabel(&short_buf, refs[0]);
+            issue_badge_label = if (refs.len > 1)
+                std.fmt.bufPrint(&issue_badge_buf, "{s} +{d}", .{ short, refs.len - 1 }) catch short
+            else
+                std.fmt.bufPrint(&issue_badge_buf, "{s}", .{short}) catch "";
+            const badge_w_issue = chromeLabelWidth(git_font, issue_badge_label) + theme.scaledUi(14.0 + 14.0 + 6.0);
+            const issue_x = title_limit_x - button_gap - badge_w_issue;
+            if (issue_x - title_x - title_gap >= theme.scaledUi(96.0)) {
+                issue_badge_rect = snapRect(.{ .x = issue_x, .y = rect.y + @max((rect.h - git_h) * 0.5, theme.scaledUi(4.0)), .w = badge_w_issue, .h = git_h });
+                title_limit_x = issue_x;
+                const id_len = @min(thread.local_thread_id.len, header_hit.issue_thread_buf.len);
+                @memcpy(header_hit.issue_thread_buf[0..id_len], thread.local_thread_id[0..id_len]);
+                header_hit.issue_thread_len = if (id_len == thread.local_thread_id.len) id_len else 0;
+                const ws_len = @min(project.id.len, header_hit.issue_workspace_buf.len);
+                @memcpy(header_hit.issue_workspace_buf[0..ws_len], project.id[0..ws_len]);
+                header_hit.issue_workspace_len = if (ws_len == project.id.len) ws_len else 0;
+                header_hit.issue_badge_rect = issue_badge_rect;
+            }
+        }
+    }
     // Provider update chip (`[logo Update Grok 1.0.77 | ×]`, drawn by the
     // layout's toast pass): left of the git button in the focused pane's
     // header when the title keeps its minimum width; otherwise the update
@@ -3930,6 +4067,17 @@ fn renderHeader(state: *app_state.AppState, rect: palette.Rect, right_reserve: f
         }, NF_COD_CHEVRON_DOWN, paletteColor(if (chevron_hover_git) theme.COLOR_WHITE else theme.COLOR_TEXT_SUBTLE), git_chevron_size, rect);
     }
 
+    if (issue_badge_rect.w > 0.0) {
+        const hover = mouse_ok and rectContains(issue_badge_rect, mx, my);
+        const menu_here = issue_menu_open and paneIdEqual(issue_menu_pane_id, pane_id);
+        const fill = theme.mix(theme.background(), theme.COLOR_WHITE, if (hover or menu_here) 0.13 else 0.07);
+        queuePanel(state, issue_badge_rect, paletteColor(fill), paletteColor(theme.mix(theme.background(), theme.COLOR_WHITE, 0.16)), theme.scaledUi(7.0), @max(@round(theme.scaledUi(1.0)), 1.0));
+        const icon_size = theme.scaledUi(13.0);
+        queueIconText(state, .{ .x = issue_badge_rect.x + theme.scaledUi(9.0), .y = issue_badge_rect.y + (issue_badge_rect.h - icon_size) * 0.5, .w = icon_size, .h = icon_size }, NF_COD_ISSUES, paletteColor(theme.accent()), icon_size, rect);
+        const label_x = issue_badge_rect.x + theme.scaledUi(9.0) + icon_size + theme.scaledUi(6.0);
+        queueChromeLabel(state, .{ .x = label_x, .y = issue_badge_rect.y + (git_h - git_font * 1.4) * 0.5, .w = issue_badge_rect.x + issue_badge_rect.w - label_x, .h = git_font * 1.4 }, issue_badge_label, paletteColor(if (hover) theme.COLOR_WHITE else theme.mix(theme.COLOR_WHITE, theme.COLOR_TEXT_MUTED, 0.25)), git_font, rect);
+    }
+
     const open_main_hover = mouse_ok and rectContains(open_main_rect, mx, my);
     const chevron_hover = mouse_ok and rectContains(chevron_rect, mx, my);
 
@@ -3980,6 +4128,7 @@ fn renderHeader(state: *app_state.AppState, rect: palette.Rect, right_reserve: f
         tooltip.queueAvoiding(state, open_main_rect, state.defaultOpenTooltip(), header_row);
         tooltip.queueAvoiding(state, chevron_rect, "Open with\u{2026}", header_row);
         if (git_chevron_rect.w > 0.0) tooltip.queueAvoiding(state, git_chevron_rect, "Git actions", header_row);
+        if (issue_badge_rect.w > 0.0) tooltip.queueAvoiding(state, issue_badge_rect, "Linked GitHub issue", header_row);
         // The main part's count needs words: whose files it counts.
         if (git_main_rect.w > 0.0 and git_view.busy_label == null) {
             if (git_view.button) |button| {
@@ -4005,6 +4154,9 @@ fn renderHeader(state: *app_state.AppState, rect: palette.Rect, right_reserve: f
 
     if (git_menu_open and paneIdEqual(git_menu_pane_id, pane_id) and git_chevron_rect.w > 0.0) {
         renderGitMenu(state, header_hit, rect, git_chevron_rect, git_view.menu);
+    }
+    if (issue_menu_open and paneIdEqual(issue_menu_pane_id, pane_id) and issue_badge_rect.w > 0.0) {
+        renderIssueMenu(state, header_hit, rect, issue_badge_rect);
     }
 
     if (!state.workspace_header_open_menu_open or !paneIdEqual(state.workspace_header_open_menu_pane_id, pane_id)) return;
@@ -4232,6 +4384,45 @@ fn renderGitMenu(
         const icon_size = theme.scaledUi(15.0);
         const icon_x = rr.x + theme.scaledUi(context_menu.LABEL_INSET_UI);
         queueIconText(state, .{ .x = icon_x, .y = rr.y + (menu_row_h - icon_size) * 0.5, .w = icon_size, .h = icon_size }, icon, paletteColor(row_rgba), icon_size, menu_clip);
+        context_menu.queueLabel(state, rr, label, row_rgba, theme.scaledUi(HEADER_MENU_ICON_SLOT_UI), 0.0, menu_clip);
+        ry += menu_row_h;
+    }
+}
+
+// Region: the header issue badge's menu, in shared context-menu chrome.
+fn renderIssueMenu(state: *app_state.AppState, header_hit: *WorkspaceHeaderHitCache, rect: palette.Rect, anchor: palette.Rect) void {
+    const mx = state.transcript_controller.palette_mouse_x;
+    const my = state.transcript_controller.palette_mouse_y;
+    const mouse_ok = state.transcript_controller.palette_mouse_in_workspace;
+    const menu_w = theme.scaledUi(230.0);
+    const menu_pad = theme.scaledUi(context_menu.PAD_UI);
+    const menu_row_h = headerMenuRowHeight();
+    const menu_h = menu_pad * 2.0 + @as(f32, @floatFromInt(ISSUE_MENU_ROWS.len)) * menu_row_h;
+    const menu_x = @max(rect.x + theme.scaledUi(12.0), anchor.x + anchor.w - menu_w);
+    const menu_y = anchor.y + anchor.h + theme.scaledUi(6.0);
+    header_hit.issue_menu_panel_rect = context_menu.queuePanel(state, .{ .x = menu_x, .y = menu_y, .w = menu_w, .h = menu_h });
+    const menu_clip = header_hit.issue_menu_panel_rect;
+    header_hit.issue_menu_row_count = ISSUE_MENU_ROWS.len;
+    var ry = menu_clip.y + menu_pad;
+    for (ISSUE_MENU_ROWS, 0..) |row, ri| {
+        const rr = palette.Rect{ .x = menu_clip.x + menu_pad, .y = ry, .w = menu_clip.w - menu_pad * 2.0, .h = menu_row_h };
+        header_hit.issue_menu_row_rects[ri] = rr;
+        const row_hover = mouse_ok and rectContains(rr, mx, my);
+        const row_keyboard = header_menu_keyboard_index != null and header_menu_keyboard_index.? == ri;
+        if (row_hover or row_keyboard) context_menu.queueRowHighlight(state, rr);
+        const row_rgba = context_menu.labelColor(true, row_hover or row_keyboard);
+        const icon: []const u8 = switch (row) {
+            .open_github => NF_COD_LINK_EXTERNAL,
+            .attach_again => NF_COD_ISSUES,
+            .unlink => NF_COD_CLOSE,
+        };
+        const label: []const u8 = switch (row) {
+            .open_github => "Open on GitHub",
+            .attach_again => "Attach context again",
+            .unlink => "Unlink",
+        };
+        const icon_size = theme.scaledUi(15.0);
+        queueIconText(state, .{ .x = rr.x + theme.scaledUi(context_menu.LABEL_INSET_UI), .y = rr.y + (menu_row_h - icon_size) * 0.5, .w = icon_size, .h = icon_size }, icon, paletteColor(row_rgba), icon_size, menu_clip);
         context_menu.queueLabel(state, rr, label, row_rgba, theme.scaledUi(HEADER_MENU_ICON_SLOT_UI), 0.0, menu_clip);
         ry += menu_row_h;
     }
@@ -7516,6 +7707,168 @@ fn transcriptDisplayBody(role: app_state.ChatRole, body: []const u8) []const u8 
     return parentSteerBody(role, body) orelse body;
 }
 
+// ---------------------------------------------------------------------------
+// Issue context cards (user messages carrying `<github_issue v="1" …>` or
+// `<github_pull_request v="1" …>` blocks; parser in client_core
+// `shared/issue_context.zig`). The bubble shows the user's own words, then
+// one collapsed card per block ("Issue #123 · Title · open"). A card header
+// toggles its block; expanded blocks join the bubble's selectable body, so
+// render, hit-testing, highlight and copy share the transcript layout.
+// ---------------------------------------------------------------------------
+
+const ISSUE_CARD_H_UI: f32 = 30.0;
+const ISSUE_CARD_GAP_UI: f32 = 6.0;
+const ISSUE_CARD_FONT_UI: f32 = 13.0;
+/// Blocks counted per message; more than this render as plain text.
+const ISSUE_CARD_MAX: usize = 8;
+const ISSUE_CARD_CHEVRON_RIGHT = "\u{EAB6}";
+const ISSUE_CARD_CHEVRON_DOWN = "\u{EAB4}";
+
+/// Number of issue blocks in a user message, or null for other messages.
+fn issueCardCount(role: app_state.ChatRole, body: []const u8) ?usize {
+    if (role != .user) return null;
+    var count: usize = 0;
+    var from: usize = 0;
+    while (issue_context.next(body, from)) |block| : (from = block.end) {
+        count += 1;
+        if (count >= ISSUE_CARD_MAX) break;
+    }
+    return if (count == 0) null else count;
+}
+
+fn issueCardStackHeight(cards: usize) f32 {
+    return @as(f32, @floatFromInt(cards)) * theme.scaledUi(ISSUE_CARD_H_UI + ISSUE_CARD_GAP_UI) + theme.scaledUi(4.0);
+}
+
+/// Stable across reloads (not the message index, which shifts with paging).
+fn issueCardKey(body: []const u8, block_index: usize) u64 {
+    return std.hash.Wyhash.hash(0x1550_E0C4_2D11_7A31, body) ^ (@as(u64, block_index + 1) *% 0x9E37_79B9_7F4A_7C15);
+}
+
+/// The user's text before the first block (what a collapsed message shows
+/// when no state is at hand).
+fn issueLeadingText(body: []const u8) []const u8 {
+    const first = issue_context.next(body, 0) orelse return body;
+    return std.mem.trim(u8, body[0..first.start], " \t\r\n");
+}
+
+/// Display bodies that are not a slice of the message (text after a block,
+/// or expanded blocks), keyed by body hash and expansion mask.
+const IssueDisplayEntry = struct { key: u64 = 0, text: []u8 = &.{} };
+var issue_display_cache: [32]IssueDisplayEntry = @splat(.{});
+var issue_display_next: usize = 0;
+
+/// What an issue message shows and selects: the user's text segments with
+/// each expanded block's content in place, joined by blank lines.
+fn issueDisplayBody(state: *app_state.AppState, body: []const u8) []const u8 {
+    var mask: u64 = 0;
+    var text_segments: usize = 0;
+    var leading_only = true;
+    var segments: issue_context.Segments = .init(body);
+    var block_index: usize = 0;
+    while (segments.nextSegment()) |segment| switch (segment) {
+        .text => {
+            text_segments += 1;
+            if (block_index > 0) leading_only = false;
+        },
+        .block => {
+            if (block_index < 64 and state.isCardExpanded(issueCardKey(body, block_index))) mask |= @as(u64, 1) << @intCast(block_index);
+            block_index += 1;
+        },
+    };
+    if (mask == 0 and leading_only) return issueLeadingText(body);
+    const key = std.hash.Wyhash.hash(mask, body);
+    for (issue_display_cache) |entry| {
+        if (entry.key == key and entry.text.len > 0) return entry.text;
+    }
+    var out: std.ArrayList(u8) = .empty;
+    segments = .init(body);
+    block_index = 0;
+    while (segments.nextSegment()) |segment| {
+        const part: []const u8 = switch (segment) {
+            .text => |text| text,
+            .block => |block| blk: {
+                defer block_index += 1;
+                if (block_index >= 64 or mask & (@as(u64, 1) << @intCast(block_index)) == 0) continue;
+                break :blk std.mem.trim(u8, block.content, "\r\n");
+            },
+        };
+        if (out.items.len > 0) out.appendSlice(std.heap.page_allocator, "\n\n") catch break;
+        out.appendSlice(std.heap.page_allocator, part) catch break;
+    }
+    const owned = out.toOwnedSlice(std.heap.page_allocator) catch return issueLeadingText(body);
+    const slot = &issue_display_cache[issue_display_next];
+    issue_display_next = (issue_display_next + 1) % issue_display_cache.len;
+    if (slot.text.len > 0) std.heap.page_allocator.free(slot.text);
+    slot.* = .{ .key = key, .text = owned };
+    return owned;
+}
+
+/// `transcriptDisplayBody` plus issue cards, whose shown text depends on
+/// which cards are expanded.
+fn transcriptDisplayBodyIn(state: *app_state.AppState, role: app_state.ChatRole, body: []const u8) []const u8 {
+    if (issueCardCount(role, body) != null) return issueDisplayBody(state, body);
+    return transcriptDisplayBody(role, body);
+}
+
+// Region: the card headers at the bottom of an issue message's bubble.
+// Headers are chrome (pointer cursor, card-toggle hits); the expanded text
+// lives in the bubble body above them.
+fn renderIssueCards(state: *app_state.AppState, column: palette.Rect, y: f32, height: f32, body: []const u8, cards: usize, clip: palette.Rect, message_index: usize) void {
+    const bubble_w = column.w * 0.62;
+    const bubble_x = column.x + column.w - bubble_w;
+    const card_h = theme.scaledUi(ISSUE_CARD_H_UI);
+    const step = theme.scaledUi(ISSUE_CARD_H_UI + ISSUE_CARD_GAP_UI);
+    const font = theme.scaledUi(ISSUE_CARD_FONT_UI);
+    const stroke = @max(@round(theme.scaledUi(1.0)), 1.0);
+    const mouse_x = state.transcript_controller.palette_mouse_x;
+    const mouse_y = state.transcript_controller.palette_mouse_y;
+    var card_y = y + height - theme.scaledUi(10.0) - issueCardStackHeight(cards) + theme.scaledUi(4.0);
+    var from: usize = 0;
+    var block_index: usize = 0;
+    while (issue_context.next(body, from)) |block| : (from = block.end) {
+        if (block_index >= cards) break;
+        defer block_index += 1;
+        const rect = snapRect(.{ .x = bubble_x + theme.scaledUi(14.0), .y = card_y, .w = bubble_w - theme.scaledUi(28.0), .h = card_h });
+        card_y += step;
+        if (rect.y > clip.y + clip.h or rect.y + rect.h < clip.y) continue;
+        const key = issueCardKey(body, block_index);
+        const expanded = state.isCardExpanded(key);
+        const hovered = rectContains(rect, mouse_x, mouse_y) and rectContains(clip, mouse_x, mouse_y);
+        // One panel command: a faint wash over the bubble plus its edge.
+        const fill = theme.withAlpha(theme.COLOR_WHITE, if (hovered) 20 else 10);
+        state.palette_overlay_batch.panelClipped(state.allocator, rect, paletteColor(fill), paletteColor(theme.userBubbleBorder()), theme.scaledUi(8.0), stroke, clip) catch {};
+        const chevron_size = theme.scaledUi(14.0);
+        const chevron_rect: palette.Rect = .{ .x = rect.x + theme.scaledUi(8.0), .y = rect.y + (rect.h - chevron_size) * 0.5, .w = chevron_size, .h = chevron_size };
+        const glyph = if (expanded) ISSUE_CARD_CHEVRON_DOWN else ISSUE_CARD_CHEVRON_RIGHT;
+        if (state.palette_frame_text_arena.allocator().dupe(u8, glyph)) |stable| {
+            state.palette_overlay_batch.roleText(state.allocator, chevron_rect, stable, paletteColor(theme.COLOR_TEXT_MUTED), chevron_size, .icon, null, intersectRect(clip, rect)) catch {};
+        } else |_| {}
+        var label_buf: [320]u8 = undefined;
+        const label = issue_context.cardLabel(&label_buf, block);
+        const text_x = chevron_rect.x + chevron_size + theme.scaledUi(8.0);
+        const text_w = @max(rect.x + rect.w - theme.scaledUi(10.0) - text_x, 0.0);
+        var fitted: [320]u8 = undefined;
+        queueText(state, .{ .x = text_x, .y = rect.y + (rect.h - font * 1.3) * 0.5, .w = text_w, .h = font * 1.3 }, truncateRoleLabel(&fitted, label, text_w, font, .prose_bold), paletteColor(if (hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), font, intersectRect(clip, rect));
+        const hit = intersectRect(clip, rect);
+        if (hit.w > 0.0 and hit.h > 0.0) state.recordCardToggleHit(.{ .rect = hit, .key = key, .kind = .issue_card, .message_index = message_index });
+    }
+}
+
+test "issue messages show the user's words and fold each block into a card" {
+    const body = "Fix it\n\n<github_issue v=\"1\" repo=\"a/b\" number=\"7\" kind=\"issue\" url=\"https://github.com/a/b/issues/7\">\nGitHub issue a/b#7 (open). Text.\n\nTitle: Crash on start\n</github_issue>";
+    try std.testing.expectEqual(@as(?usize, 1), issueCardCount(.user, body));
+    try std.testing.expect(issueCardCount(.assistant, body) == null);
+    try std.testing.expect(issueCardCount(.user, "plain words") == null);
+    try std.testing.expectEqualStrings("Fix it", issueLeadingText(body));
+    // Keys differ per block and per message, and stay put across reloads.
+    try std.testing.expect(issueCardKey(body, 0) != issueCardKey(body, 1));
+    try std.testing.expectEqual(issueCardKey(body, 0), issueCardKey(body, 0));
+    try std.testing.expect(issueCardStackHeight(2) > issueCardStackHeight(1));
+    var label_buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("Issue #7 \u{00B7} Crash on start \u{00B7} open", issue_context.cardLabel(&label_buf, issue_context.next(body, 0).?));
+}
+
 /// Agent-sent prompts are stored with an "Agent" author by the daemon;
 /// everything else in the user role was typed by the human.
 fn userRoleLabel(author: []const u8) []const u8 {
@@ -7599,7 +7952,8 @@ fn transcriptCommittedMessageHeight(state: *app_state.AppState, message_index: u
     const has_dynamic_collapse = (message.role == .system and
         (shouldRenderPaletteCommandRow(message.author, message.body) or isDiffSummaryMessage(message.author, message.body) or isUsageSummaryMessage(message.author, message.body) or
             isWorkspaceSetupMessage(message.role, message.author))) or
-        childNotificationBatch(message.role, message.body) != null;
+        childNotificationBatch(message.role, message.body) != null or
+        issueCardCount(message.role, message.body) != null;
     if (!has_dynamic_collapse) {
         if (state.cachedTranscriptMessageHeight(message_index, column_width, message.body, message.role, message.author, false, image_present)) |height| {
             return height;
@@ -7659,6 +8013,10 @@ fn transcriptMessageHeightStream(
     }
     if (parentSteerBody(role, body_raw)) |inner| return transcriptMessageHeightStream(state, message_index, inner, role, column_width, message_author, assistant_plain_layout, streaming);
     if (scheduledRun(role, body_raw)) |run| return transcriptMessageHeightStream(state, message_index, run.prompt, role, column_width, message_author, assistant_plain_layout, streaming);
+    if (issueCardCount(role, body_raw)) |cards| {
+        const shown = if (state) |app| issueDisplayBody(app, body_raw) else issueLeadingText(body_raw);
+        return transcriptMessageHeightStream(state, message_index, shown, role, column_width, message_author, assistant_plain_layout, streaming) + issueCardStackHeight(cards);
+    }
     if (isTranscriptStatusNotice(role, message_author)) return theme.scaledUi(TRANSCRIPT_NOTICE_H_CSS);
     if (role == .system and isSlashCommandResultMessage(message_author, body_raw)) {
         return slashCommandResultHeight(state, message_index, body_raw, column_width);
@@ -10530,6 +10888,12 @@ fn renderTranscriptBubbleFromParts(
     if (parentSteerBody(role, body_raw)) |inner| {
         return renderTranscriptBubbleFromParts(state, column, y, height, role, if (role == .system) "Parent agent \u{00B7} steering" else "Parent agent", inner, muted_body, assistant_plain_layout, clip, message_index, streaming, active);
     }
+    if (issueCardCount(role, body_raw)) |cards| {
+        // The display body has no blocks, so this does not recurse again.
+        renderTranscriptBubbleFromParts(state, column, y, height, role, role_label, issueDisplayBody(state, body_raw), muted_body, assistant_plain_layout, clip, message_index, streaming, active);
+        renderIssueCards(state, column, y, height, body_raw, cards, clip, message_index);
+        return;
+    }
     if (scheduledRun(role, body_raw)) |run| {
         var label_buf: [256]u8 = undefined;
         const label = std.fmt.bufPrint(&label_buf, "Scheduled \u{00B7} {s}", .{run.name}) catch "Scheduled";
@@ -11253,6 +11617,7 @@ fn renderComposer(state: *app_state.AppState, rect: palette.Rect) void {
     renderComposerFileSearchResults(state);
     renderComposerSlashCommands(state);
     renderComposerDraftImage(state);
+    renderComposerIssueChips(state);
     renderComposerFollowupHint(state);
     renderComposerToolbarIcons(state);
     state.syncComposerToolbarOverlayHitRects();
@@ -12055,6 +12420,98 @@ fn renderComposerDraftImageChip(state: *app_state.AppState, image: app_state.Cha
     queueText(state, .{ .x = clear_rect.x + clear_rect.w * 0.34, .y = clear_rect.y + clear_rect.h * 0.10, .w = clear_rect.w * 0.5, .h = clear_rect.h * 0.8 }, "x", paletteColor(theme.COLOR_WHITE), theme.scaledUi(14.0), clear_rect);
 }
 
+const COMPOSER_ISSUE_CHIP_H_UI: f32 = 30.0;
+const COMPOSER_ISSUE_CHIP_FONT_UI: f32 = 12.5;
+const COMPOSER_ISSUE_CHIP_MIN_W_UI: f32 = 90.0;
+
+// Region: issue chips above the composer (stacked over any draft images,
+// whose geometry `renderComposerDraftImage` owns): up to three "#123 Title"
+// chips with a remove (×) button, a working ring while `issue.view` runs,
+// and "N images not attached" when the issue links images. Each chip is a
+// keyboard stop (issue_controller.handleIssueChipKey); hits are recorded
+// for the click route and the pointer cursor.
+fn renderComposerIssueChips(state: *app_state.AppState) void {
+    app_state.issue_controller.beginIssueChipHits(state);
+    if (state.project_controller.projects.items.len == 0) return;
+    const thread_id = state.currentThread().local_thread_id;
+    const count = state.issues.chipCount(thread_id);
+    if (count == 0) return;
+    const composer = state.composer_controller.composer.bounds();
+    if (composer.w <= theme.scaledUi(140.0)) return;
+    const previous_z = state.palette_overlay_batch.setZIndex(COMPOSER_DRAFT_IMAGE_Z);
+    defer state.palette_overlay_batch.restoreZIndex(previous_z);
+
+    const gap = theme.scaledUi(10.0);
+    var bottom = composer.y;
+    if (state.composerInBangCommandMode()) bottom -= theme.scaledUi(BANG_MODE_BANNER_HEIGHT) + theme.scaledUi(8.0);
+    const image_count = state.currentThread().draftImageCount();
+    if (image_count > 0) {
+        const per_row: usize = if (composer.w >= theme.scaledUi(700.0)) 2 else 1;
+        const rows = (image_count + per_row - 1) / per_row;
+        bottom -= @as(f32, @floatFromInt(rows)) * (theme.scaledUi(68.0) + gap);
+    }
+    const chip_h = theme.scaledUi(COMPOSER_ISSUE_CHIP_H_UI);
+    const font = theme.scaledUi(COMPOSER_ISSUE_CHIP_FONT_UI);
+    const pad = theme.scaledUi(10.0);
+    const close_size = theme.scaledUi(18.0);
+    const y = bottom - gap - chip_h;
+    const max_x = composer.x + composer.w - theme.scaledUi(24.0);
+    var x = composer.x + theme.scaledUi(24.0);
+    const mouse_x = state.transcript_controller.palette_mouse_x;
+    const mouse_y = state.transcript_controller.palette_mouse_y;
+    const stroke = @max(@round(theme.scaledUi(1.0)), 1.0);
+    var index: usize = 0;
+    while (index < count) : (index += 1) {
+        const chip = state.issues.chipAt(thread_id, index) orelse break;
+        var label_buf: [256]u8 = undefined;
+        var text_buf: [320]u8 = undefined;
+        const loading = chip.status == .loading;
+        const base_label = chip.label(&label_buf);
+        const images = chip.imageLinks();
+        const text = if (loading)
+            std.fmt.bufPrint(&text_buf, "Loading {s}\u{2026}", .{base_label}) catch base_label
+        else if (images > 0)
+            std.fmt.bufPrint(&text_buf, "{s} \u{00B7} {d} image{s} not attached", .{ base_label, images, if (images == 1) "" else "s" }) catch base_label
+        else
+            base_label;
+        const lead_w: f32 = if (loading) theme.scaledUi(18.0) else 0.0;
+        const natural = text_measure.textWidth(.prose_bold, font, text) + pad * 2.0 + lead_w + close_size + theme.scaledUi(6.0);
+        const w = @min(natural, @min(theme.scaledUi(360.0), max_x - x));
+        if (w < theme.scaledUi(COMPOSER_ISSUE_CHIP_MIN_W_UI)) break;
+        const rect = snapRect(.{ .x = x, .y = y, .w = w, .h = chip_h });
+        const hovered = rectContains(rect, mouse_x, mouse_y);
+        const fill = if (hovered) theme.raise(theme.background(), 0.06) else theme.background();
+        queuePanel(state, rect, paletteColor(fill), paletteColor(if (hovered) theme.COLOR_TEXT_MUTED else theme.COLOR_PANEL_MUTED), rect.h * 0.5, stroke);
+        var text_x = rect.x + pad;
+        if (loading) {
+            sidebar.queueStatusMark(state, .working, text_x + theme.scaledUi(6.0), rect.y + rect.h * 0.5, theme.statusRunning(), 1.0, rect);
+            text_x += lead_w;
+        }
+        const close_rect = snapRect(.{ .x = rect.x + rect.w - close_size - theme.scaledUi(6.0), .y = rect.y + (rect.h - close_size) * 0.5, .w = close_size, .h = close_size });
+        const text_w = @max(close_rect.x - text_x - theme.scaledUi(6.0), 0.0);
+        var fitted_buf: [320]u8 = undefined;
+        queueText(state, .{ .x = text_x, .y = rect.y + (rect.h - font * 1.3) * 0.5, .w = text_w, .h = font * 1.3 }, truncateRoleLabel(&fitted_buf, text, text_w, font, .prose_bold), paletteColor(theme.COLOR_WHITE), font, rect);
+        const close_hovered = rectContains(close_rect, mouse_x, mouse_y);
+        if (close_hovered) queueRounded(state, close_rect, paletteColor(theme.withAlpha(theme.COLOR_WHITE, 28)), close_size * 0.5);
+        queueText(state, centeredLabelRect(close_rect, chromeLabelWidth(font, "\u{00D7}"), font * 1.3), "\u{00D7}", paletteColor(if (close_hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), font, close_rect);
+        const hit_pad = theme.scaledUi(4.0);
+        app_state.issue_controller.recordIssueChipHit(state, .{
+            .id = chip.id,
+            .rect = .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = rect.h },
+            .remove = .{ .x = close_rect.x - hit_pad, .y = close_rect.y - hit_pad, .w = close_rect.w + hit_pad * 2.0, .h = close_rect.h + hit_pad * 2.0 },
+        });
+        if (state.issues.chip_focus) |focused| {
+            if (focused == chip.id and state.issues.chip_focus_visible) {
+                const ring_w = @max(1.0, @round(theme.scaledUi(2.0)));
+                const ring_gap = @max(@round(theme.scaledUi(2.0)), ring_w);
+                const ring = snapRect(.{ .x = rect.x - ring_gap, .y = rect.y - ring_gap, .w = rect.w + ring_gap * 2.0, .h = rect.h + ring_gap * 2.0 });
+                queuePanel(state, ring, paletteColor(.{ 0.0, 0.0, 0.0, 0.0 }), paletteColor(theme.accent()), ring.h * 0.5, ring_w);
+            }
+        }
+        x += w + theme.scaledUi(8.0);
+    }
+}
+
 /// While a reply is streaming, show the provider's queue/steer shortcuts once
 /// the user has typed a non-empty draft.
 /// Text-area height reserved under a growing prompt for the queue/steer hint
@@ -12496,6 +12953,8 @@ const NF_COD_SEARCH = "\u{EA6D}";
 const NF_COD_CLOSE = "\u{EA76}";
 const NF_COD_CHECK = "\u{EAB2}";
 const NF_COD_LINK_EXTERNAL = "\u{EB14}";
+/// codicon `issues`.
+const NF_COD_ISSUES = "\u{EB0C}";
 const NF_COD_TERMINAL = "\u{EA85}"; // shell rows (matches the sidebar's terminal glyph)
 // Tool-row kind glyphs (see `toolRowGlyph`).
 const NF_COD_FILE = "\u{EA7B}";

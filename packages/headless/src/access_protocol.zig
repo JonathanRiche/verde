@@ -428,6 +428,12 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     // the daemon re-checks draft, checks and mergeability before merging.
     .{ .method = "git.changes.pr_merge", .scope_mask = GIT_COMMIT },
     .{ .method = "git.changes.pr_ready", .scope_mask = GIT_COMMIT },
+    // Issue intake reads only the workspace's own GitHub remotes (the daemon
+    // refuses any other repository), like pr_prepare reads PRs; linking an
+    // issue to a chat is chat metadata.
+    .{ .method = "issue.list", .scope_mask = REPOSITORY_READ },
+    .{ .method = "issue.view", .scope_mask = REPOSITORY_READ },
+    .{ .method = "chat.issue.link", .scope_mask = CHAT_WRITE },
     // config.commit.set is owner-only, like config.ui.set and
     // config.favoriteModel.set: shared settings are not paired-device RPCs.
 
@@ -1026,6 +1032,10 @@ test "paired RPC scope policy is exact and fails closed" {
         webSocketBootstrapScopeMask(),
         requiredScopeMaskForRpc("core.snapshot").?,
     );
+    // Issue intake: reads like pr_prepare, links like other chat metadata.
+    try std.testing.expectEqual(scopeBit(.repository_read), requiredScopeMaskForRpc("issue.list").?);
+    try std.testing.expectEqual(scopeBit(.repository_read), requiredScopeMaskForRpc("issue.view").?);
+    try std.testing.expectEqual(scopeBit(.chat_write), requiredScopeMaskForRpc("chat.issue.link").?);
     try std.testing.expect(requiredScopeMaskForRpc("daemon.stop") == null);
     try std.testing.expect(requiredScopeMaskForRpc("future.method") == null);
     try std.testing.expect(requiredScopeMaskForRpc(METHOD_DAEMON_DEVICE_AUTHORIZE) == null);
@@ -1067,14 +1077,14 @@ test "P2 daemon RPC mappings require their exact scopes and desktop methods stay
     // The delta opt-in is authorized exactly like the stream it configures.
     try std.testing.expectEqual(requiredScopeMaskForRpc("core.changes").?, requiredScopeMaskForRpc("core.changes.mode").?);
     for ([_][]const u8{
-        "workspace.rename",  "workspace.identity",
-        "chat.open_subagent",
-        "terminal.open",     "terminal.tail",
-        "terminal.screen",   "terminal.write",
-        "terminal.key",      "workspaces",
-        "panes",             "chat.status",
-        "config.ui.set",     "web.directory.list",
-        "config.commit.set", "config.favoriteModel.set",
+        "workspace.rename",         "workspace.identity",
+        "chat.open_subagent",       "terminal.open",
+        "terminal.tail",            "terminal.screen",
+        "terminal.write",           "terminal.key",
+        "workspaces",               "panes",
+        "chat.status",              "config.ui.set",
+        "web.directory.list",       "config.commit.set",
+        "config.favoriteModel.set",
     }) |method| try std.testing.expect(requiredScopeMaskForRpc(method) == null);
 }
 

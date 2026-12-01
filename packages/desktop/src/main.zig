@@ -518,6 +518,7 @@ fn mainInner(init: std.process.Init) !void {
                 app_state.pollProviderReadiness();
                 app_state.pollCookieImport();
                 app_state.pollGitChanges();
+                app_state.pollIssues();
                 // Files stage 2 defines this; guarded so the hook lands first.
                 if (@hasDecl(AppState, "pollFileViewer")) app_state.pollFileViewer();
                 app_state.pollUpdateCheck();
@@ -2196,6 +2197,10 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                     return true;
                 }
             }
+            if (native_state.issue_controller.handleIssueChipKey(state, key_event)) {
+                syncWindowTextInput(window, state);
+                return true;
+            }
             if (handleFileSearchAccept(state, key_event)) {
                 syncWindowTextInput(window, state);
                 return true;
@@ -2697,6 +2702,12 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 return true;
             }
             if (button_event.button == 1 and chat_panel_ui.handleFileSearchPaletteMouseButton(state, button_event.x, button_event.y, button_event.down)) {
+                syncWindowTextInput(window, state);
+                return true;
+            }
+            // Issue chips float over the transcript's bottom edge, so they
+            // take clicks before it.
+            if (button_event.button == 1 and native_state.issue_controller.handleIssueChipMouseButton(state, button_event.x, button_event.y, button_event.down)) {
                 syncWindowTextInput(window, state);
                 return true;
             }
@@ -3647,6 +3658,7 @@ fn handleKeyboardAction(
         .workspace_show_all => state.showAllWorkspacesInSidebar(),
         .navigate_back => _ = state.navigateHistory(.back),
         .navigate_forward => _ = state.navigateHistory(.forward),
+        .start_from_issue => state.openIssuePalette(),
         .toggle_browser => state.toggleBrowser(),
         .toggle_terminal => state.toggleCurrentProjectTerminal(),
         .chat_up => if (canHandleTranscriptScrollAction(state)) {

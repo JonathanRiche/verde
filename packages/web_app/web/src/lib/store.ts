@@ -40,6 +40,10 @@ import {
 } from './git_changes'
 import { formatDraft as formatDiffCommentDraft, lineSummary, mentionPath, snippetCounts as diffSnippetCounts, type PickedLines } from './diff_comment'
 import {
+  ISSUE_COMMAND_USAGE, attachOutcomeNotice, createIssueApi, createIssueChips, issueCommandReference, issueSendPlan, issueTitleHint,
+  type IssueChip, type IssueChipSource, type IssueListParams, type IssueRef, type IssueSummary,
+} from './issues'
+import {
   LiveClient,
   chatImageUrl,
   deleteChatImage,
@@ -2276,6 +2280,84 @@ export function createAppStore() {
     for (const id of fresh) gitSummarySeen.add(id)
     if (fresh.length) gitChanges.refreshSummaries(fresh)
   })
+
+  // GitHub issue intake (lib/issues.ts, headless issue_protocol.zig). Chip
+  // views and links run where the chat runs, like git.changes; the picker
+  // lists through the local daemon that owns the workspace.
+  const issueApiFor = (pane: LivePane) => createIssueApi((method, params) => paneRpc(pane, method, params))
+  const issueRoute = (pane: LivePane) => ({
+    workspace_id: paneOwningWorkspaceId(pane),
+    // An opening chat is not a daemon thread yet; route it by workspace.
+    ...(pane.thread_id && (routeThread(pane).committed || routeThread(pane).provider_thread_id) ? { local_thread_id: pane.thread_id } : {}),
+  })
+  const issueChipPanes = new Map<string, LivePane>()
+  const issueChips = createIssueChips({
+    view: (key, reference) => {
+      const pane = issueChipPanes.get(key)
+      if (!pane) return Promise.resolve({ ok: false, error: { code: 'resource_not_found', message: 'This chat is no longer open.' } })
+      return issueApiFor(pane).view({ ...issueRoute(pane), reference })
+    },
+  })
+  const issueChipKey = (pane: LivePane) => paneKey(pane.workspace_id, pane.pane_id)
+  const attachIssue = (pane: LivePane, reference: string, source: IssueChipSource): boolean => {
+    if (pane.kind !== 'chat' || !pane.thread_id) return false
+    const key = issueChipKey(pane)
+    issueChipPanes.set(key, pane)
+    const outcome = issueChips.attach(key, reference, source)
+    const message = attachOutcomeNotice(outcome)
+    if (message) setNotice(message)
+    return outcome === 'attached'
+  }
+  const applyIssueLinks = (workspace_id: string, local_thread_id: string, links: IssueRef[] | undefined) => {
+    if (!Array.isArray(links)) return
+    setThreadsByWorkspace((prev) => ({
+      ...prev,
+      [workspace_id]: (prev[workspace_id] ?? []).map((row) => row.local_thread_id === local_thread_id ? { ...row, issues: links } : row),
+    }))
+  }
+  /// After an accepted turn; a failed link only loses the PR pre-fill.
+  const linkSentIssues = (pane: LivePane, workspace_id: string, local_thread_id: string, refs: IssueRef[]) => {
+    for (const ref of refs) {
+      void issueApiFor(pane).link({ workspace_id, local_thread_id, ref }).then((outcome) => {
+        if (outcome.ok) applyIssueLinks(workspace_id, local_thread_id, outcome.value.links)
+        else console.warn('chat.issue.link failed:', outcome.error.code)
+      })
+    }
+  }
+  const unlinkIssue = async (pane: LivePane, ref: IssueRef): Promise<boolean> => {
+    if (!pane.thread_id) return false
+    const workspace_id = paneOwningWorkspaceId(pane)
+    const outcome = await issueApiFor(pane).link({ workspace_id, local_thread_id: pane.thread_id, ref, linked: false })
+    if (!outcome.ok) { setNotice(outcome.error.message); return false }
+    applyIssueLinks(workspace_id, pane.thread_id, outcome.value.links ?? (routeThread(pane).issues ?? []).filter((row) => row.url !== ref.url))
+    return true
+  }
+  const [issuePickerWorkspace, setIssuePickerWorkspace] = createSignal<string | null>(null)
+  /// Picker Enter: open the chat already linked to the issue, otherwise a new
+  /// chat with the issue chip and an empty draft.
+  const startFromIssue = async (workspace_id: string, issue: IssueSummary, forceNew = false): Promise<boolean> => {
+    const linked = forceNew ? undefined : issue.chats?.[0]
+    if (linked) return openChat(workspace_id, linked.local_thread_id)
+    const before = focusedPaneId()
+    await newThread(workspace_id)
+    const pane = focusedPane()
+    if (!pane || pane.kind !== 'chat' || focusedPaneId() === before) return false
+    return attachIssue(pane, issue.ref.url || `${issue.ref.repository}#${issue.ref.key}`, 'picker')
+  }
+  const issuesApi = {
+    chips: (pane: LivePane): IssueChip[] => issueChips.list(issueChipKey(pane)),
+    attach: attachIssue,
+    retry: (pane: LivePane, id: string) => issueChips.retry(issueChipKey(pane), id),
+    remove: (pane: LivePane, id: string) => issueChips.remove(issueChipKey(pane), id),
+    linked: (pane: LivePane): IssueRef[] => pane.kind === 'chat' && pane.thread_id ? routeThread(pane).issues ?? [] : [],
+    unlink: unlinkIssue,
+    list: (workspace_id: string, params: Omit<IssueListParams, 'workspace_id'>) => createIssueApi(interactiveCall).list({ ...params, workspace_id }),
+    startFrom: startFromIssue,
+    pickerWorkspace: issuePickerWorkspace,
+    openPicker: (workspace_id: string) => setIssuePickerWorkspace(workspace_id),
+    closePicker: () => setIssuePickerWorkspace(null),
+  }
+
   const chatRuntimeBlocker = (pane: LivePane) => runtimeBlocker(connectionFor(pane), routeThread(pane).runtime_id, connections())
   /// Per-connection provider status, fetched from that runtime's daemon.
   const remoteReadiness = new Map<string, { api: ReturnType<typeof createProviderReadinessApi>; requested: boolean }>()
@@ -3445,6 +3527,12 @@ export function createAppStore() {
     if (uploadingAttachmentsFor(current) || sending()) return
     const rawDraft = draftFor(current)
     const slash = parseSlashCommand(rawDraft)
+    // `/issue` only attaches a chip, so it works with images attached and
+    // while a turn runs (unlike commands that run something).
+    if (slash.kind === 'local' && slash.name === '/issue') {
+      if (await runLocalComposerCommand(current, slash.name, slash.args) && draftFor(current) === rawDraft) setDraftFor(current, '')
+      return
+    }
     if (slash.kind === 'local' || slash.kind === 'provider' || slash.kind === 'unknown') {
       await submitSlashCommand(current, rawDraft)
       return
@@ -3454,13 +3542,23 @@ export function createAppStore() {
       await runShellDraft(current, ws, bang.text)
       return
     }
+    const issue_chips = issueChips.list(issueChipKey(current))
+    if (issue_chips.length && (activeFollowupTurn(current) || paneWorking(current))) {
+      setNotice('Attached issues go with a new message. Send it when this response finishes.')
+      return
+    }
     if (activeFollowupTurn(current) || paneWorking(current)) {
       await submitFollowup(current)
       return
     }
     const text = (slash.kind === 'literal' ? slash.text : bang.text).trim()
     const images = [...attachmentsFor(current)]
-    if (!text && images.length === 0) return
+    // Issue chips append their context blocks (and a default line when the
+    // draft is blank); the stored user message is exactly what the agent saw.
+    const issue_plan = issueSendPlan(text, issue_chips)
+    if ('error' in issue_plan) { setNotice(issue_plan.error); return }
+    const prompt = issue_plan.text
+    if (!prompt && images.length === 0) return
     setSending(true)
     // Optimistic send: clear the store draft immediately. The textarea is
     // uncontrolled, so ChatPane also blanks the DOM node at click time;
@@ -3470,6 +3568,7 @@ export function createAppStore() {
     const local_message_id = mintId('local-user-')
     setDraftFor(current, '')
     setDraftAttachments((prev) => ({ ...prev, [key]: [] }))
+    const sent_chips = issueChips.take(issueChipKey(current))
     scheduleComposerCacheWrite()
     setTranscripts((prev) => ({
       ...prev,
@@ -3479,7 +3578,7 @@ export function createAppStore() {
           message_id: local_message_id,
           role: 'user',
           author: 'You',
-          body: text,
+          body: prompt,
           images,
           created_at_ms: Date.now(),
         },
@@ -3496,6 +3595,7 @@ export function createAppStore() {
         setDraftAttachments((prev) => ({ ...prev, [key]: images }))
         scheduleComposerCacheWrite()
       }
+      issueChips.restore(issueChipKey(current), sent_chips)
     }
     try {
       await refreshConnections()
@@ -3537,7 +3637,7 @@ export function createAppStore() {
       }
       const execution_thread = thread
       const stored_title = thread?.title ?? current.thread_title ?? 'New Chat'
-      const fallback_prompt = text || (images.length > 0 ? 'Image' : '')
+      const fallback_prompt = text || issueTitleHint(sent_chips) || (images.length > 0 ? 'Image' : '')
       const thread_title = isOpeningThread(thread, stored_title)
         ? makeThreadTitle(fallback_prompt)
         : stored_title
@@ -3549,7 +3649,7 @@ export function createAppStore() {
         workspace_id: ws.workspace_id,
         local_thread_id: current.thread_id,
         ...cwd_params,
-        prompt: text,
+        prompt,
         ...image_params,
         thread_title,
         provider: thread?.provider ?? current.provider ?? 'codex',
@@ -3566,6 +3666,7 @@ export function createAppStore() {
         setNotice(sent.error?.message ?? 'send did not apply')
         return
       }
+      if (issue_plan.refs.length) linkSentIssues(current, ws.workspace_id, current.thread_id, issue_plan.refs)
       if (remote) {
         const committed = await upsertThreadMetadata(ws, current, { ...route_patch, title: thread_title, committed: true })
         if (committed?.error || committed?.ok === false) setNotice('Remote turn started, but saving its local metadata failed.')
@@ -4499,7 +4600,7 @@ export function createAppStore() {
     else setNotice(`${name} has no open terminal pane.`)
   }
 
-  /// Local composer commands (/handoff, /stack, /process).
+  /// Local composer commands (/handoff, /stack, /process, /issue).
   const runLocalComposerCommand = async (pane: LivePane, name: string, args: string): Promise<boolean> => {
     const ws = workspaceById(paneOwningWorkspaceId(pane))
     if (!ws) return false
@@ -4512,6 +4613,12 @@ export function createAppStore() {
     if (name === '/stack' || name === '/process') {
       await runStackCommand(ws, name, parts)
       return true
+    }
+    if (name === '/issue') {
+      const reference = issueCommandReference(args)
+      if (!reference) { setNotice(ISSUE_COMMAND_USAGE); return false }
+      setNotice(null)
+      return attachIssue(pane, reference, 'command')
     }
     return false
   }
@@ -5246,6 +5353,7 @@ export function createAppStore() {
       accepted: () => setPaletteOpen(false),
       handlers: {
         'thread.new': () => newThread(current!.workspace_id),
+        'thread.new_from_issue': () => issuesApi.openPicker(current!.workspace_id),
         'thread.rename_current': () => rename(true),
         'thread.choose_model': () => openPicker('model'),
         'thread.run_config': () => openPicker('run_config'),
@@ -5517,6 +5625,7 @@ export function createAppStore() {
     needsYou,
     runningChatCount,
     openChat,
+    issues: issuesApi,
   }
 }
 

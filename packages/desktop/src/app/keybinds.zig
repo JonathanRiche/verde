@@ -63,6 +63,9 @@ pub const NativeKeyboardAction = enum {
     navigate_back,
     /// Steps forward again after `navigate_back`.
     navigate_forward,
+    /// Opens the command palette's "Start from GitHub issue…" picker
+    /// (unbound by default; `keybinds.start_from_issue`).
+    start_from_issue,
 };
 
 pub const NativeTerminalAction = enum {
@@ -312,6 +315,7 @@ pub const NativeKeyboardConfig = struct {
     workspace_show_all: []Keybind,
     navigate_back: []Keybind,
     navigate_forward: []Keybind,
+    start_from_issue: []Keybind,
     prefix: PrefixConfig,
 
     pub fn load(allocator: std.mem.Allocator) !NativeKeyboardConfig {
@@ -384,6 +388,7 @@ pub const NativeKeyboardConfig = struct {
             .workspace_show_all = try cloneDefaultWorkspaceShowAllKeybinds(allocator),
             .navigate_back = try cloneDefaultNavigateBackKeybinds(allocator),
             .navigate_forward = try cloneDefaultNavigateForwardKeybinds(allocator),
+            .start_from_issue = try allocator.alloc(Keybind, 0),
             .prefix = try cloneDefaultPrefixConfig(allocator),
         };
 
@@ -467,6 +472,7 @@ pub const NativeKeyboardConfig = struct {
         self.allocator.free(self.workspace_show_all);
         self.allocator.free(self.navigate_back);
         self.allocator.free(self.navigate_forward);
+        self.allocator.free(self.start_from_issue);
         self.prefix.deinit(self.allocator);
     }
 
@@ -608,6 +614,9 @@ pub const NativeKeyboardConfig = struct {
         }
         if (matchesAny(self.navigate_forward, event)) {
             return .navigate_forward;
+        }
+        if (matchesAny(self.start_from_issue, event)) {
+            return .start_from_issue;
         }
 
         return null;
@@ -783,6 +792,12 @@ pub const NativeKeyboardConfig = struct {
             if (self.parseOverrideValue(new_thread_value, "new_thread")) |bindings| {
                 self.allocator.free(self.new_thread);
                 self.new_thread = bindings;
+            }
+        }
+        if (keybinds_value.object.get("start_from_issue")) |issue_value| {
+            if (self.parseOverrideValue(issue_value, "start_from_issue")) |bindings| {
+                self.allocator.free(self.start_from_issue);
+                self.start_from_issue = bindings;
             }
         }
         if (keybinds_value.object.get("command_palette")) |palette_value| {
@@ -1487,6 +1502,7 @@ const PREFIX_ACTION_NAMES = [_]PrefixActionName{
     .{ .name = "workspace.add_tab_terminal", .target = .{ .app = .add_workspace_tab_terminal } },
     .{ .name = "new_terminal", .target = .new_terminal },
     .{ .name = "command_palette", .target = .{ .app = .command_palette } },
+    .{ .name = "start_from_issue", .target = .{ .app = .start_from_issue } },
     .{ .name = "settings", .target = .{ .app = .settings } },
     .{ .name = "companion", .target = .{ .app = .companion } },
     .{ .name = "companion_live", .target = .{ .app = .companion_live } },
@@ -1579,6 +1595,7 @@ pub fn prefixTargetLabel(buf: []u8, target: PrefixTarget) []const u8 {
             .workspace_show_all => "All workspaces",
             .navigate_back => "Go back",
             .navigate_forward => "Go forward",
+            .start_from_issue => "Start from issue",
             .add_workspace_tab_terminal => "Terminal tab",
             .command_palette => "Command palette",
             .settings => "Settings",

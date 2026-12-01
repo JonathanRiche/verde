@@ -264,7 +264,15 @@ pub const PaletteMode = enum {
     commands,
     /// Sidebar workspace switcher popover anchored under the rail trigger.
     workspaces,
+    /// "Start from GitHub issue…": the workspace's issues (issue_controller).
+    issues,
 };
+
+/// Keyboard zones of the issue picker. `list` is the search field plus the
+/// rows (arrows move rows, typing edits the query); the rest are Tab stops
+/// in visual order. Filters and repositories are tab lists: one stop, arrows
+/// move between choices.
+pub const IssueFocus = enum { list, filters, repos, refresh, retry, settings };
 
 pub const State = struct {
     open: bool = false,
@@ -278,6 +286,9 @@ pub const State = struct {
     /// Workspace switcher: the "Closed Workspaces" group is expanded. Starts
     /// collapsed on every open; a non-empty query shows matches regardless.
     switcher_closed_expanded: bool = false,
+    /// Issue picker keyboard zone and whether its ring shows (keyboard only).
+    issue_focus: IssueFocus = .list,
+    issue_focus_visible: bool = false,
     keyboard_config: ?*const keybinds.NativeKeyboardConfig = null,
     provider_slash_catalog: ProviderSlashCatalogState = .{},
 
@@ -290,6 +301,8 @@ pub const State = struct {
         self.selected = 0;
         self.action_menu_open = false;
         self.action_selected = 0;
+        self.issue_focus = .list;
+        self.issue_focus_visible = false;
     }
 
     pub fn close(self: *State) void {
@@ -461,8 +474,26 @@ pub fn openWorkspaceSwitcher(self: anytype) void {
     self.markDirty();
 }
 
+/// Switches the palette (open or not) to the issue picker for the selected
+/// workspace and fetches its list.
+pub fn openIssuePalette(self: anytype) void {
+    if (self.project_controller.projects.items.len == 0) return;
+    self.command_controller.begin(null);
+    self.command_controller.mode = .issues;
+    self.modal_text_selection_anchor = null;
+    self.palette_modal_text_focus = .command_palette;
+    self.closeSidebarContextMenu();
+    self.workspace_header_open_menu_open = false;
+    self.workspace_header_open_menu_pane_id = null;
+    self.blurPaletteComposer();
+    self.openIssuePicker();
+    self.noteInteraction();
+    self.markDirty();
+}
+
 pub fn closeCommandPalette(self: anytype) void {
     if (!self.command_controller.open) return;
+    if (self.command_controller.mode == .issues) self.closeIssuePicker();
     self.command_controller.close();
     self.clearPaletteHistory();
     if (self.palette_modal_text_focus == .command_palette) self.palette_modal_text_focus = .none;
