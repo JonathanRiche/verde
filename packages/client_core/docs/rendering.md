@@ -36,6 +36,19 @@ Returned buffers remain valid until `vc_buf_free`, including after host free.
   by querying `diff` with `VERDE_DIFF_V2\n` followed by that record. Plain
   unified patches are `invalid_input`.
 
+- `selection_prompt`: the shared "Ask agent about these lines" message
+  (`verde_remote.selection_prompt`); `data.text`.
+- `diff_comment`: the shared composer draft for "Comment" on diff lines or a
+  file (`verde_remote.diff_comment`, also used by desktop). Fields: `draft`
+  (current composer text, default empty), `path` (absolute), `project_path`
+  (mentions inside it are relative), picked lines `old_first`/`old_last`/
+  `new_first`/`new_last` and `snippet` (`-`/`+`/` ` lines), or whole-file
+  `additions`/`deletions`/`patch`; `filter_thread_id` and `owners`
+  (`[{local_thread_id, unclear}]`). Returns `data.text` (the draft with
+  "About your edit to @path (…)" appended; at most 40 lines / 4 KiB quoted)
+  and `data.target_thread_id` (the filtered chat, else a single confident
+  owner, else null). Clients append the text to the composer; never send it.
+
 All ranges refer to the original UTF-8 source, or to a returned diff line's
 text. Inline ranges describe content; block ranges can include delimiters and
 quote/list prefixes. Convert byte ranges to Kotlin UTF-16 or Swift String

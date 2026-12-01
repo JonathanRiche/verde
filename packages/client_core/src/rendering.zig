@@ -4,6 +4,8 @@ const host = @import("host.zig");
 pub const markdown = @import("render_markdown.zig");
 pub const diff = @import("render_diff.zig");
 pub const selection_prompt = @import("verde_remote").selection_prompt;
+/// Comment drafts on diff lines (`diff_comment` utility), shared with desktop.
+pub const diff_comment = @import("verde_remote").diff_comment;
 const syntax = @import("zig_dif").syntax;
 const A = std.mem.Allocator;
 const V = std.json.Value;
@@ -35,6 +37,17 @@ fn queryInner(a: A, request: V) Error!Result {
         const text = try selection_prompt.format(a, parsed);
         var object: std.json.ObjectMap = .empty;
         try object.put(a, "text", .{ .string = text });
+        return .{ .data = .{ .object = object } };
+    }
+    if (eq(utility, "diff_comment")) {
+        const parsed = std.json.parseFromValueLeaky(diff_comment.QueryRequest, a, request, .{ .ignore_unknown_fields = true }) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.InvalidInput,
+        };
+        const result = try diff_comment.query(a, parsed);
+        var object: std.json.ObjectMap = .empty;
+        try object.put(a, "text", .{ .string = result.text });
+        try object.put(a, "target_thread_id", if (result.target_thread_id) |id| .{ .string = id } else .null);
         return .{ .data = .{ .object = object } };
     }
     if (!eq(utility, "markdown") and !eq(utility, "highlight") and !eq(utility, "diff") and !eq(utility, "diff_index"))
