@@ -1021,6 +1021,8 @@ test "production Companion wheel routing preserves direct ownership" {
     state.project_controller = .{};
     state.companion_controller = companion_controller.init();
     state.companion_controller.show();
+    // The dock status line reads Live voice captions during geometry.
+    state.live_voice = .{};
     state.companion_roster = .{};
     state.companion_composer = native_state.CompanionComposerPrompt.init();
     state.companion_composer.setBounds(.{ .x = 2000.0, .y = 2000.0, .w = 100.0, .h = 100.0 });
