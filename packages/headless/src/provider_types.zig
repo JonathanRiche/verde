@@ -281,6 +281,10 @@ pub const SendPromptRequest = struct {
     thread_id: ?[]const u8 = null,
     thread_title: ?[]const u8 = null,
     prompt: []const u8,
+    /// Verde's id for this turn's prompt (an RFC 4122 uuid). Claude records
+    /// it as the user message's uuid so a rewind can fork just before it;
+    /// other providers ignore it.
+    user_message_uuid: ?[]const u8 = null,
     image: ?ImageAttachment = null,
     images: []const ImageAttachment = &.{},
     cwd: ?[]const u8 = null,

@@ -83,6 +83,7 @@ const file_search_controller = @import("state/file_search_controller.zig");
 const file_viewer_controller = @import("state/file_viewer_controller.zig");
 const herdr_controller = @import("state/herdr_controller.zig");
 const handoff_controller = @import("state/handoff_controller.zig");
+const rewind_controller = @import("state/rewind_controller.zig");
 const settings_controller = @import("state/settings_controller.zig");
 const muse_tui = @import("state/muse_tui.zig");
 const runtime_connections_controller = @import("state/runtime_connections_controller.zig");
@@ -2312,6 +2313,14 @@ pub const PaletteModalAction = enum {
     handoff_menu_option,
     handoff_menu_close,
     handoff_preview_toggle,
+    /// "Rewind to here…" sheet controls; `rewind_file_toggle` index = file.
+    rewind_earlier,
+    rewind_later,
+    rewind_file_toggle,
+    rewind_put_back,
+    rewind_conversation_only,
+    rewind_cancel,
+    rewind_apply,
     project_import_browse,
     project_import_submit,
     project_import_create_dir,
@@ -5165,6 +5174,8 @@ pub const AppState = struct {
     thread_import_hover_index: ?usize,
     thread_import_threads: std.ArrayList(ImportThreadSummary),
     handoff_controller: handoff_controller.State,
+    /// "Rewind to here…" review sheet (state/rewind_controller.zig).
+    rewind_controller: rewind_controller.State = .{},
     /// Command palette (Ctrl+Shift+P overlay). `ui/command_palette.zig` owns result
     /// building and rendering; these are the cross-cutting bits the input
     /// router and keybind dispatch need.
@@ -6262,6 +6273,7 @@ pub const AppState = struct {
             self.cookie_import.open or
             self.git_changes.overlayOpen() or
             self.handoff_controller.sheet_open or
+            self.rewind_controller.phase != .closed or
             self.project_controller.show_creator or
             self.settings_controller.modal_visible or
             self.workspaceSettingsOpen() or
@@ -9022,6 +9034,12 @@ pub const AppState = struct {
     pub const requestTerminalFocus = terminal_controller.requestTerminalFocus;
     pub const requestTerminalDockFocus = terminal_controller.requestTerminalDockFocus;
     pub const restoreTerminalDockFocus = terminal_controller.restoreTerminalDockFocus;
+    pub const openRewindForThreadMessage = rewind_controller.openRewindForThreadMessage;
+    pub const undoRewindForThread = rewind_controller.undoRewindForThread;
+    pub const openRewindForCurrentChat = rewind_controller.openRewindForCurrentChat;
+    pub const canRewindCurrentChat = rewind_controller.canRewindCurrentChat;
+    pub const cancelRewind = rewind_controller.cancelRewind;
+    pub const pollRewind = rewind_controller.pollRewind;
     pub const beginHandoffFromFocusedPane = handoff_controller.beginHandoffFromFocusedPane;
     pub const beginThreadHandoff = handoff_controller.beginThreadHandoff;
     pub const cancelHandoff = handoff_controller.cancelHandoff;
@@ -16132,6 +16150,13 @@ pub const AppState = struct {
                 .handoff_menu_option,
                 .handoff_menu_close,
                 .handoff_preview_toggle,
+                .rewind_earlier,
+                .rewind_later,
+                .rewind_file_toggle,
+                .rewind_put_back,
+                .rewind_conversation_only,
+                .rewind_cancel,
+                .rewind_apply,
                 .project_import_browse,
                 .project_import_submit,
                 .project_import_create_dir,
@@ -17509,6 +17534,7 @@ pub const AppState = struct {
         self.releaseAllImageTextures();
         self.thread_import_threads.deinit(self.allocator);
         if (self.handoff_controller.preview) |preview| self.allocator.free(preview);
+        self.rewind_controller.deinit(self.allocator);
         self.clearOpencodeModelOptions();
         self.clearClaudeModelOptions();
         self.clearCursorModelOptions();

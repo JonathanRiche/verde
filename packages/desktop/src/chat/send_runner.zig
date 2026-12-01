@@ -18,6 +18,8 @@ pub const Request = struct {
     prompt: []const u8,
     image_paths: []const []const u8 = &.{},
     provider_thread_id: ?[]const u8 = null,
+    /// See `SendPromptRequest.user_message_uuid`.
+    user_message_uuid: ?[]const u8 = null,
     thread_title: []const u8 = "",
     model_ref: ?[]const u8 = null,
     reasoning_effort: ?harness.ReasoningEffort = null,
@@ -103,6 +105,7 @@ pub fn run(allocator: std.mem.Allocator, request: Request, sink: Sink) !Result {
         .thread_id = request.provider_thread_id,
         .thread_title = request.thread_title,
         .prompt = contextual_prompt orelse request.prompt,
+        .user_message_uuid = request.user_message_uuid,
         .workspace_roots = if (workspace.folders.len > 0) workspace.roots else &.{},
         .image = if (request.image_paths.len > 0) .{ .path = request.image_paths[0] } else null,
         .images = image_attachments,

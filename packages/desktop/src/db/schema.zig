@@ -6,7 +6,7 @@ const zqlite = @import("zqlite");
 /// Latest schema version understood by this build.
 pub const CURRENT_VERSION: i64 = 1;
 /// Maximum schema version understood by read-only clients and the daemon store.
-pub const MAX_SUPPORTED_VERSION: i64 = 19;
+pub const MAX_SUPPORTED_VERSION: i64 = 20;
 /// SQLite busy timeout shared by writer and read-only connections.
 pub const BUSY_TIMEOUT_MS = 5000;
 
@@ -345,6 +345,13 @@ fn migrateToVersionInternal(
                 if (failure_point == .before_version_bump) return error.TestMigrationFailure;
                 try conn.execNoArgs("pragma user_version = 19");
                 version = 19;
+            },
+            19 => {
+                // v20: turn checkpoints and rewinds (turn_rewind_schema.zig).
+                try @import("turn_rewind_schema.zig").migrate(conn);
+                if (failure_point == .before_version_bump) return error.TestMigrationFailure;
+                try conn.execNoArgs("pragma user_version = 20");
+                version = 20;
             },
             else => return error.DatabaseSchemaInvalid,
         }

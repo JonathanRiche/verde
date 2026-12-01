@@ -92,6 +92,9 @@ const MUTATING_METHODS = [_][]const u8{
     "git.changes.pr_create",
     "git.changes.pr_merge",
     "git.changes.pr_ready",
+    // Rewind writes the working tree and the transcript.
+    "chat.rewind.apply",
+    "chat.rewind.undo",
     // Owner-only access administration. Lists are included because they
     // transactionally prune bounded terminal records before replying.
     access_protocol.METHOD_DAEMON_PAIRING_GRANT_CREATE,

@@ -116,6 +116,7 @@ const STATIC_COMMANDS = [_]Command{
     .{ .id = "thread.pull_request", .title = "Create pull request", .keywords = "git github pr open gh review merge", .section = .threads, .run = runPullRequest, .enabled = canCreatePullRequest },
     .{ .id = "thread.pull_request_open", .title = "Open pull request", .keywords = "git github pr checks ci status merge failing", .section = .threads, .run = runPullRequest, .enabled = hasFocusedKnownPullRequest },
     .{ .id = "thread.handoff_current", .title = "Handoff current chat or TUI", .keywords = "transfer provider model agent continue context", .section = .threads, .run = runHandoffCurrent, .enabled = canHandoffFocusedPane },
+    .{ .id = "thread.rewind_current", .title = "Rewind current chat to an earlier message", .keywords = "undo revert restore files checkpoint edit from here back", .section = .threads, .run = runRewindCurrent, .enabled = canRewindCurrent },
     .{ .id = "thread.open_current_codex_tui", .title = "Open Codex TUI for current thread", .keywords = "open codex tui current thread terminal resume active focused", .section = .threads, .run = runOpenCurrentThreadInTui, .enabled = canOpenFocusedCodexThreadInTui },
     .{ .id = "thread.open_current_tui", .title = "Open current thread in TUI", .keywords = "open agent tui current thread opencode claude cursor terminal resume active focused", .section = .threads, .run = runOpenCurrentThreadInTui, .enabled = canOpenFocusedNonCodexThreadInTui },
     .{ .id = "thread.archive_current", .title = "Archive current thread", .keywords = "delete remove chat", .section = .threads, .run = runArchiveCurrentThread, .enabled = currentThreadNotPending },
@@ -1706,6 +1707,14 @@ fn runChooseChatDirectory(state: *runtime.AppState) void {
 fn runSyncCurrentThread(state: *runtime.AppState) void {
     const thread_index = focusedGuiThreadIndex(state) orelse return;
     state.syncThreadFromProvider(state.project_controller.selected_index, thread_index);
+}
+
+fn canRewindCurrent(state: *runtime.AppState) bool {
+    return state.canRewindCurrentChat();
+}
+
+fn runRewindCurrent(state: *runtime.AppState) void {
+    state.openRewindForCurrentChat();
 }
 
 fn runHandoffCurrent(state: *runtime.AppState) void {

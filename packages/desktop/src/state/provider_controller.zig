@@ -1312,6 +1312,7 @@ pub fn pollProviderReadiness(self: anytype) void {
     syncCustomAcpModelOptions(self);
     provider_setup.poll(self, platform_runtime.unixTimestampMs());
     self.pollProviderThreadOperation();
+    self.pollRewind();
     self.pollProviderSlashCatalog();
     pollMcpSync(self);
     pollFolderAccessOnboarding(self);

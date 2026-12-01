@@ -428,6 +428,10 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     // the daemon re-checks draft, checks and mergeability before merging.
     .{ .method = "git.changes.pr_merge", .scope_mask = GIT_COMMIT },
     .{ .method = "git.changes.pr_ready", .scope_mask = GIT_COMMIT },
+    // Rewind preview reads the chat's files and freezes an in-memory plan,
+    // like a commit review. `chat.rewind.apply` / `chat.rewind.undo` write the
+    // working tree and stay owner-only (desktop) in v1: not listed here.
+    .{ .method = "chat.rewind.preview", .scope_mask = GIT_COMMIT },
     // Issue intake reads only the workspace's own GitHub remotes (the daemon
     // refuses any other repository), like pr_prepare reads PRs; linking an
     // issue to a chat is chat metadata.
@@ -1039,6 +1043,12 @@ test "paired RPC scope policy is exact and fails closed" {
     try std.testing.expect(requiredScopeMaskForRpc("daemon.stop") == null);
     try std.testing.expect(requiredScopeMaskForRpc("future.method") == null);
     try std.testing.expect(requiredScopeMaskForRpc(METHOD_DAEMON_DEVICE_AUTHORIZE) == null);
+}
+
+test "rewind preview needs chat:write + repository:read and apply/undo stay owner-only" {
+    try std.testing.expectEqual(scopeBit(.chat_write) | scopeBit(.repository_read), requiredScopeMaskForRpc("chat.rewind.preview").?);
+    try std.testing.expect(requiredScopeMaskForRpc("chat.rewind.apply") == null);
+    try std.testing.expect(requiredScopeMaskForRpc("chat.rewind.undo") == null);
 }
 
 test "new access scopes are opt-in and preserve stored scope bits" {

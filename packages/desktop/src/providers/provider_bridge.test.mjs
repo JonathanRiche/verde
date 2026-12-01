@@ -553,3 +553,76 @@ test('reset text accepts epoch milliseconds and ISO strings', () => {
   assert.equal(context.formatResetText(Number.NaN), '');
   assert.equal(context.formatResetText(null), '');
 });
+
+test('each turn prompt carries the uuid Verde assigned for rewind', { timeout: 2000 }, async () => {
+  const { context } = bridge();
+  const seen = [];
+  await context.handleClaudeSendPrompt({ async *query({ prompt }) {
+    const input = prompt[Symbol.asyncIterator]();
+    seen.push((await input.next()).value);
+    yield turn;
+  } }, { prompt: 'rewind me later', user_message_uuid: '0b7c6f1e-2d3a-4b5c-8d9e-0f1a2b3c4d5e' });
+  assert.equal(seen[0].uuid, '0b7c6f1e-2d3a-4b5c-8d9e-0f1a2b3c4d5e');
+  assert.equal(seen[0].message.content[0].text, 'rewind me later');
+
+  // A malformed id is never forwarded to Claude.
+  const malformed = [];
+  await bridge().context.handleClaudeSendPrompt({ async *query({ prompt }) {
+    malformed.push((await prompt[Symbol.asyncIterator]().next()).value);
+    yield turn;
+  } }, { prompt: 'x', user_message_uuid: 'not-a-uuid' });
+  assert.equal('uuid' in malformed[0], false);
+});
+
+const target = '11111111-2222-4333-8444-555555555555';
+const sessionMessages = [
+  { type: 'user', uuid: 'aaaaaaaa-0000-4000-8000-000000000001' },
+  { type: 'assistant', uuid: 'aaaaaaaa-0000-4000-8000-000000000002' },
+  { type: 'user', uuid: target },
+  { type: 'assistant', uuid: 'aaaaaaaa-0000-4000-8000-000000000004' },
+];
+
+test('fork_before forks the session at the entry just before the target prompt', async () => {
+  const { context, events } = bridge();
+  const calls = [];
+  const sdk = {
+    async getSessionMessages(id, options) { calls.push(['get', id, options.dir]); return sessionMessages; },
+    async forkSession(id, options) { calls.push(['fork', id, options.upToMessageId, options.dir]); return { sessionId: 'forked-session' }; },
+  };
+  await context.handleClaudeForkBefore(sdk, { thread_id: 'session-1', target_uuid: target, cwd: '/repo' });
+  assert.deepEqual(calls, [
+    ['get', 'session-1', '/repo'],
+    ['fork', 'session-1', 'aaaaaaaa-0000-4000-8000-000000000002', '/repo'],
+  ]);
+  assert.deepEqual(events.at(-1), { type: 'result', status: 'forked', thread_id: 'forked-session' });
+});
+
+test('fork_before starts fresh when the target is the first prompt and never forks', async () => {
+  const { context, events } = bridge();
+  let forked = false;
+  await context.handleClaudeForkBefore({
+    async getSessionMessages() { return [{ type: 'user', uuid: target }]; },
+    async forkSession() { forked = true; return { sessionId: 'x' }; },
+  }, { thread_id: 'session-1', target_uuid: target });
+  assert.equal(forked, false);
+  assert.deepEqual(events.at(-1), { type: 'result', status: 'fresh', thread_id: null });
+});
+
+test('fork_before reports unsupported when the prompt has no uuid in the session', async () => {
+  const { context, events } = bridge();
+  let forked = false;
+  const dirs = [];
+  await context.handleClaudeForkBefore({
+    async getSessionMessages(_id, options) { dirs.push(options.dir); return [{ type: 'user', uuid: 'aaaaaaaa-0000-4000-8000-000000000001' }]; },
+    async forkSession() { forked = true; return { sessionId: 'x' }; },
+  }, { thread_id: 'session-1', target_uuid: target, cwd: '/repo' });
+  // The chat's folder first, then every project.
+  assert.deepEqual(dirs, ['/repo', undefined]);
+  assert.equal(forked, false);
+  assert.equal(events.at(-1).status, 'unsupported');
+
+  // An SDK without fork support is unsupported too.
+  const old = bridge();
+  await old.context.handleClaudeForkBefore({}, { thread_id: 'session-1', target_uuid: target });
+  assert.equal(old.events.at(-1).status, 'unsupported');
+});

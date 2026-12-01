@@ -28,6 +28,8 @@ const companion = @import("companion.zig");
 const chat_panel = @import("chat_panel.zig");
 const side_panel = @import("side_panel.zig");
 const handoff_sheet = @import("handoff_sheet.zig");
+const rewind_sheet = @import("rewind_sheet.zig");
+const rewind_controller = @import("../state/rewind_controller.zig");
 const commit_sheet = @import("commit_sheet.zig");
 const git_changes = @import("../state/git_changes_controller.zig");
 const companion_controller = @import("../state/companion_controller.zig");
@@ -94,6 +96,14 @@ pub fn refreshPaletteModalHits(state: *runtime.AppState, width: f32, height: f32
             handoff_sheet.registerHitsForPane(state, pane_rect);
         }
     }
+    // Rewind sheet: same pane-local rules as the handoff sheet.
+    if (state.rewind_controller.phase != .closed) {
+        if (state.rewind_controller.project_index != state.project_controller.selected_index) {
+            state.cancelRewind();
+        } else if (workspace_panes.recordedPaneRect(state.rewind_controller.pane_id)) |pane_rect| {
+            rewind_sheet.registerHits(state, pane_rect);
+        }
+    }
     onboarding_modal.registerHits(state, width, height, queueModalHit);
     registerImageModalHits(state, width, height);
     registerTranscriptSelectionModalHits(state, width, height);
@@ -124,6 +134,11 @@ pub fn updateCommandPaletteHover(state: *runtime.AppState, x: f32, y: f32) void 
 /// Routes wheel input to the command palette result list when it is open.
 pub fn handleCommandPaletteWheel(state: *runtime.AppState, width: f32, height: f32, x: f32, y: f32, wheel_y: f32) bool {
     if (folder_browser.handleWheel(state, x, y, wheel_y)) return true;
+    if (rewind_sheet.isOpen(state) and !state.command_controller.open) {
+        if (workspace_panes.recordedPaneRect(state.rewind_controller.pane_id)) |pane_rect| {
+            if (rewind_sheet.handleWheel(state, pane_rect, x, y, wheel_y)) return true;
+        }
+    }
     return command_palette.handleWheel(state, width, height, x, y, wheel_y);
 }
 
@@ -2509,6 +2524,7 @@ pub fn handlePaletteMouseButton(state: *runtime.AppState, x: f32, y: f32, down: 
         if (!down) return true;
         if (state.settings_controller.modal_visible) settings_modal.noteClickedHit(hit.action, hit.index);
         if (state.commitSheetOpen()) commit_sheet.noteClickedHit(hit.action, hit.index);
+        if (rewind_sheet.isOpen(state)) rewind_sheet.noteClickedHit(state, hit.action, hit.index);
         switch (hit.action) {
             .mcp_onboarding_not_now,
             .mcp_onboarding_enable,
@@ -2545,6 +2561,13 @@ pub fn handlePaletteMouseButton(state: *runtime.AppState, x: f32, y: f32, down: 
             .handoff_menu_option => handoff_sheet.applyMenuOption(state, hit.index),
             .handoff_menu_close => state.setHandoffMenu(null),
             .handoff_preview_toggle => state.toggleHandoffPreview(),
+            .rewind_earlier => rewind_controller.rewindStepTarget(state, -1),
+            .rewind_later => rewind_controller.rewindStepTarget(state, 1),
+            .rewind_file_toggle => rewind_controller.toggleRewindFile(state, hit.index),
+            .rewind_put_back => rewind_controller.toggleRewindPutBack(state),
+            .rewind_conversation_only => rewind_controller.rewindConversationOnly(state),
+            .rewind_cancel => state.cancelRewind(),
+            .rewind_apply => rewind_controller.applyRewind(state),
             .project_import_browse => unreachable,
             .project_import_submit => {
                 state.importProjectFromInput() catch |err| {
@@ -2926,6 +2949,7 @@ pub fn handlePaletteKeyDown(state: *runtime.AppState, event: *const palette.even
     // the shared modal text path below.
     if (state.command_controller.open and command_palette.handleKeyDown(state, event)) return true;
     if (state.handoff_controller.sheet_open and handoff_sheet.handleKeyDown(state, event)) return true;
+    if (rewind_sheet.isOpen(state) and !state.settings_controller.modal_visible and !state.command_controller.open and rewind_sheet.handleKeyDown(state, event)) return true;
     if (state.settings_controller.modal_visible and settings_modal.handleKeyDown(state, event)) return true;
     if (commitSheetOwnsKeys(state) and handleCommitSheetKeyDown(state, event)) return true;
     // Workspace Settings keyboard ownership: it has no editable field, so
@@ -3098,6 +3122,7 @@ pub fn paletteModalOpen(state: *const runtime.AppState) bool {
         state.thread_import_provider != null or
         state.cookie_import.open or
         state.handoff_controller.sheet_open or
+        state.rewind_controller.phase != .closed or
         state.commitSheetOpen() or
         state.project_controller.show_creator or
         state.settings_controller.modal_visible or
@@ -3175,6 +3200,8 @@ fn dismissTopModal(state: *runtime.AppState) void {
         } else {
             state.cancelHandoff();
         }
+    } else if (state.rewind_controller.phase != .closed) {
+        state.cancelRewind();
     } else if (state.workspaceSettingsOpen()) {
         state.closeWorkspaceSettings();
     } else if (state.settings_controller.modal_visible) {
@@ -4289,12 +4316,15 @@ pub fn handleOnboardingMouseButton(state: *runtime.AppState, x: f32, y: f32, but
     if (settings_modal.handleTextMouseButton(state, x, y, button, down, clicks)) return true;
     // The issue picker's selectable error line shares this early slot.
     if (command_palette.handleTextMouseButton(state, x, y, button, down, clicks)) return true;
+    // The rewind sheet's file paths and summary are selectable text.
+    if (rewind_sheet.handleTextMouseButton(state, x, y, button, down, clicks)) return true;
     return onboarding_modal.handleMouseButton(state, x, y, button, down, clicks);
 }
 
 pub fn handleOnboardingMouseMotion(state: *runtime.AppState, x: f32, y: f32, buttons: palette.event.ButtonState) bool {
     if (settings_modal.handleTextMouseMotion(state, x, y)) return true;
     if (command_palette.handleTextMouseMotion(state, x, y)) return true;
+    if (rewind_sheet.handleTextMouseMotion(state, x, y)) return true;
     return onboarding_modal.handleMouseMotion(state, x, y, buttons);
 }
 
@@ -4302,6 +4332,7 @@ pub fn handleOnboardingMouseMotion(state: *runtime.AppState, x: f32, y: f32, but
 pub fn onboardingSystemCursorAt(state: *runtime.AppState, x: f32, y: f32) ?palette.platform.CursorShape {
     if (settings_modal.textSystemCursorAt(state, x, y)) |cursor| return cursor;
     if (command_palette.textSystemCursorAt(state, x, y)) |cursor| return cursor;
+    if (rewind_sheet.textSystemCursorAt(state, x, y)) |cursor| return cursor;
     return onboarding_modal.systemCursorAt(state, x, y);
 }
 
@@ -4948,6 +4979,7 @@ test "workspace settings modal owns keyboard and text input while open" {
     state.transcript_controller.selection_text = null;
     state.thread_import_provider = null;
     state.handoff_controller.sheet_open = false;
+    state.rewind_controller = .{};
     state.project_controller.show_creator = false;
     state.runtime_connections = .{};
     state.command_controller.open = false;

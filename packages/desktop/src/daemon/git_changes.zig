@@ -19,6 +19,7 @@
 const std = @import("std");
 
 const process_env = @import("../platform/env.zig");
+const checkpoint_store = @import("checkpoint_store.zig");
 
 const log = std.log.scoped(.git_changes);
 
@@ -226,6 +227,23 @@ pub fn headOid(git: *Git, repo: []const u8) Error!?[]const u8 {
     return if (oid.len == 0) null else oid;
 }
 
+/// Paths whose content differs between commits `from` and `to` (renames as
+/// delete + add). A null `from` (unborn branch) lists every path in `to`.
+pub fn changedBetween(git: *Git, repo: []const u8, from: ?[]const u8, to: []const u8) Error![]const []const u8 {
+    const result = if (from) |base|
+        try git.run(repo, &.{ "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", base, to }, .{})
+    else
+        try git.run(repo, &.{ "ls-tree", "-r", "-z", "--name-only", to }, .{});
+    if (!result.ok()) return error.GitUnavailable;
+    var paths: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, result.stdout, 0);
+    while (it.next()) |path| {
+        if (path.len == 0) continue;
+        paths.append(git.arena, path) catch return error.OutOfMemory;
+    }
+    return paths.items;
+}
+
 pub fn currentBranch(git: *Git, repo: []const u8) Error!?[]const u8 {
     const result = try git.run(repo, &.{ "symbolic-ref", "--short", "-q", "HEAD" }, .{});
     if (!result.ok()) return null;
@@ -352,6 +370,76 @@ fn normalizeHash(value: u64) u64 {
     return if (value <= DELETED_HASH + 1) value + 2 else value;
 }
 
+/// Content hash of `bytes` as `hashWorkingFile` computes it for small files.
+pub fn contentHash(bytes: []const u8) u64 {
+    return normalizeHash(std.hash.Wyhash.hash(0, bytes));
+}
+
+/// Turn-checkpoint capture riding on a snapshot: exact copies of dirty files
+/// go into the private object store while they are read for hashing, so a
+/// copy always matches the hash the ledger records. Bounded by new bytes
+/// written and by wall time; past either bound a file is recorded as
+/// unrestorable instead of slowing the turn.
+pub const CaptureOptions = struct {
+    store: ?checkpoint_store.Store = null,
+    /// New object bytes one snapshot may write (deduplicated bytes are free).
+    write_budget: usize = 96 * 1024 * 1024,
+    /// Wall time after which remaining files are not copied.
+    time_budget_ms: i64 = 4_000,
+};
+
+const CaptureState = struct {
+    store: checkpoint_store.Store,
+    write_budget: usize,
+    deadline_ns: i96,
+
+    fn timedOut(self: *const CaptureState, io: std.Io) bool {
+        return std.Io.Clock.awake.now(io).nanoseconds > self.deadline_ns;
+    }
+};
+
+const Captured = struct {
+    hash: u64,
+    image: checkpoint_store.Image,
+};
+
+/// `hashWorkingFile` plus an exact copy in the checkpoint store. Never
+/// follows a symbolic link for the copy: links, submodules and special files
+/// are unrestorable.
+fn captureWorkingFile(ctx: *HashContext, capture: *CaptureState, arena: std.mem.Allocator, repo: []const u8, path: []const u8) Captured {
+    const absolute = std.fs.path.join(arena, &.{ repo, path }) catch return .{ .hash = DELETED_HASH + 1, .image = .unrestorable("out of memory") };
+    const lstat = std.Io.Dir.cwd().statFile(ctx.io, absolute, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return .{ .hash = DELETED_HASH, .image = .absent },
+        else => return .{ .hash = DELETED_HASH + 1, .image = .unrestorable("unreadable") },
+    };
+    switch (lstat.kind) {
+        .file => {},
+        .sym_link => return .{ .hash = hashWorkingFile(ctx, arena, repo, path), .image = .unrestorable("symbolic link") },
+        .directory => return .{ .hash = hashWorkingFile(ctx, arena, repo, path), .image = .unrestorable("submodule") },
+        else => return .{ .hash = hashWorkingFile(ctx, arena, repo, path), .image = .unrestorable("special file") },
+    }
+    const size: usize = @intCast(@min(lstat.size, std.math.maxInt(usize)));
+    if (size > HASH_READ_LIMIT or size > ctx.budget) {
+        const reason = if (size > HASH_READ_LIMIT) "larger than 16 MiB" else "too much changed at once to copy";
+        return .{ .hash = hashWorkingFile(ctx, arena, repo, path), .image = .unrestorable(reason) };
+    }
+    ctx.budget -= size;
+    const bytes = std.Io.Dir.cwd().readFileAlloc(ctx.io, absolute, ctx.scratch, .limited(HASH_READ_LIMIT + 1)) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return .{ .hash = DELETED_HASH, .image = .absent },
+        else => return .{ .hash = DELETED_HASH + 1, .image = .unrestorable("unreadable") },
+    };
+    defer ctx.scratch.free(bytes);
+    const hash = contentHash(bytes);
+    const mode = checkpoint_store.modeFromPermissions(lstat.permissions);
+    const oid = checkpoint_store.blobOid(bytes);
+    if (capture.store.reuse(ctx.io, oid)) return .{ .hash = hash, .image = .blob(oid, mode) };
+    if (bytes.len > capture.write_budget) return .{ .hash = hash, .image = .unrestorable("too much changed at once to copy") };
+    if (capture.timedOut(ctx.io)) return .{ .hash = hash, .image = .unrestorable("copy timed out") };
+    _ = capture.store.put(ctx.scratch, ctx.io, bytes) catch return .{ .hash = hash, .image = .unrestorable("checkpoint store unavailable") };
+    capture.write_budget -= bytes.len;
+    return .{ .hash = hash, .image = .blob(oid, mode) };
+}
+
 // ---------------------------------------------------------------------------
 // Snapshots
 
@@ -361,11 +449,18 @@ pub const RepoSnapshot = struct {
     files: std.StringArrayHashMapUnmanaged(u64) = .empty,
     /// False when the repository was too dirty to track.
     complete: bool = true,
+    /// HEAD commit when captured with a checkpoint store (null: unborn or
+    /// not captured).
+    head: ?[]const u8 = null,
+    /// Dirty path -> exact copy; filled only when captured with a store.
+    images: std.StringArrayHashMapUnmanaged(checkpoint_store.Image) = .empty,
 };
 
 pub const TurnSnapshot = struct {
     arena_state: std.heap.ArenaAllocator,
     repos: []RepoSnapshot,
+    /// Taken with a checkpoint store (HEADs recorded, dirty files copied).
+    checkpointed: bool = false,
 
     pub fn deinit(self: *TurnSnapshot) void {
         self.arena_state.deinit();
@@ -381,6 +476,12 @@ pub const TurnSnapshot = struct {
 /// Snapshot every distinct git repository reachable from `paths` (see
 /// `reachableRepos`). Paths reaching no repository are skipped silently.
 pub fn captureSnapshot(gpa: std.mem.Allocator, paths: []const []const u8) Error!TurnSnapshot {
+    return captureSnapshotWith(gpa, paths, .{});
+}
+
+/// `captureSnapshot`, also copying every dirty file into `options.store`
+/// (when set) and recording each repository's HEAD.
+pub fn captureSnapshotWith(gpa: std.mem.Allocator, paths: []const []const u8, options: CaptureOptions) Error!TurnSnapshot {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     errdefer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -389,6 +490,11 @@ pub fn captureSnapshot(gpa: std.mem.Allocator, paths: []const []const u8) Error!
     var threaded: std.Io.Threaded = .init(gpa, .{});
     defer threaded.deinit();
     var hash_ctx: HashContext = .{ .scratch = gpa, .io = threaded.io() };
+    var capture: ?CaptureState = if (options.store) |store| .{
+        .store = store,
+        .write_budget = options.write_budget,
+        .deadline_ns = std.Io.Clock.awake.now(threaded.io()).nanoseconds + @as(i96, options.time_budget_ms) * std.time.ns_per_ms,
+    } else null;
 
     var repos: std.ArrayList(RepoSnapshot) = .empty;
     for (try reachableRepos(&git, paths)) |top| {
@@ -397,8 +503,18 @@ pub fn captureSnapshot(gpa: std.mem.Allocator, paths: []const []const u8) Error!
             error.OutOfMemory => return error.OutOfMemory,
             else => continue,
         };
+        if (capture != null) repo.head = headOid(&git, top) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
         if (entries) |list| {
             for (list) |entry| {
+                if (capture) |*state| {
+                    const captured = captureWorkingFile(&hash_ctx, state, arena, top, entry.path);
+                    repo.files.put(arena, entry.path, captured.hash) catch return error.OutOfMemory;
+                    repo.images.put(arena, entry.path, captured.image) catch return error.OutOfMemory;
+                    continue;
+                }
                 const hash = hashWorkingFile(&hash_ctx, arena, top, entry.path);
                 repo.files.put(arena, entry.path, hash) catch return error.OutOfMemory;
             }
@@ -407,7 +523,7 @@ pub fn captureSnapshot(gpa: std.mem.Allocator, paths: []const []const u8) Error!
         }
         repos.append(arena, repo) catch return error.OutOfMemory;
     }
-    return .{ .arena_state = arena_state, .repos = repos.items };
+    return .{ .arena_state = arena_state, .repos = repos.items, .checkpointed = capture != null };
 }
 
 // ---------------------------------------------------------------------------
@@ -507,6 +623,55 @@ pub const EndTurn = struct {
     /// merged with those recorded through `recordHints`.
     hints: []const []const u8,
     now_ms: i64,
+    /// Paths the turn changed that are clean at its end (committed during
+    /// the turn, or put back to HEAD). They get an attribution decision but
+    /// no claim: a clean file has nothing to commit.
+    extra: []const RepoPaths = &.{},
+    /// Receives one attribution decision per changed path when set.
+    decisions: ?*Decisions = null,
+};
+
+pub const RepoPaths = struct {
+    root: []const u8,
+    paths: []const []const u8,
+};
+
+/// Who made a turn's change to one file, as decided at the end of the turn.
+pub const Attribution = enum(u8) {
+    /// The turn ran alone in the repository, or only it reported the edit.
+    mine = 0,
+    /// It and an overlapping turn both reported editing the file.
+    shared = 1,
+    /// It overlapped another turn and nobody reported the edit.
+    unclear = 2,
+    /// Only an overlapping turn reported the edit: not this turn's change.
+    theirs = 3,
+};
+
+pub const PathDecision = struct {
+    root: []const u8,
+    path: []const u8,
+    attribution: Attribution,
+};
+
+pub const Decisions = struct {
+    arena: std.mem.Allocator,
+    items: std.ArrayList(PathDecision) = .empty,
+
+    fn add(self: *Decisions, root: []const u8, path: []const u8, attribution: Attribution) Error!void {
+        self.items.append(self.arena, .{
+            .root = self.arena.dupe(u8, root) catch return error.OutOfMemory,
+            .path = self.arena.dupe(u8, path) catch return error.OutOfMemory,
+            .attribution = attribution,
+        }) catch return error.OutOfMemory;
+    }
+
+    pub fn find(self: *const Decisions, root: []const u8, path: []const u8) ?Attribution {
+        for (self.items.items) |item| {
+            if (std.mem.eql(u8, item.root, root) and std.mem.eql(u8, item.path, path)) return item.attribution;
+        }
+        return null;
+    }
 };
 
 pub const Ledger = struct {
@@ -647,6 +812,7 @@ pub const Ledger = struct {
                 const end_hash = entry.value_ptr.*;
                 const start_hash = start_repo.files.get(path);
                 if (start_hash != null and start_hash.? == end_hash) continue;
+                if (info.decisions) |out| try out.add(root, path, self.decide(turn, info, overlapped, root, path));
                 if (!overlapped) {
                     if (try self.upsertClaim(root, path, info.workspace_id, info.thread_id, end_hash, false, info.now_ms)) changed = true;
                     continue;
@@ -664,6 +830,15 @@ pub const Ledger = struct {
                 if (theirs) continue;
                 if (try self.upsertClaim(root, path, info.workspace_id, info.thread_id, end_hash, true, info.now_ms)) changed = true;
             }
+
+            // Changed but clean now: committed inside the turn or put back.
+            if (info.decisions) |out| for (info.extra) |extra| {
+                if (!std.mem.eql(u8, extra.root, root)) continue;
+                for (extra.paths) |path| {
+                    if (end_repo.files.contains(path) or out.find(root, path) != null) continue;
+                    try out.add(root, path, self.decide(turn, info, overlapped, root, path));
+                }
+            };
         }
 
         // Keep this turn's evidence while an overlapping peer still runs.
@@ -685,6 +860,116 @@ pub const Ledger = struct {
         self.pruneRetired();
         if (changed) self.revision += 1;
         return changed;
+    }
+
+    fn decide(self: *const Ledger, turn: ?TrackedTurn, info: EndTurn, overlapped: bool, root: []const u8, path: []const u8) Attribution {
+        if (!overlapped) return .mine;
+        const mine = hintMatches(info.hints, info.cwd, root, path) or
+            (if (turn) |value| value.hinted(root, path) else false);
+        const theirs = if (turn) |value| self.peerHinted(value, root, path) else false;
+        if (mine) return if (theirs) .shared else .mine;
+        return if (theirs) .theirs else .unclear;
+    }
+
+    /// Another chat whose running turn reported editing `root`/`path`, so a
+    /// rewind must not touch the file now. Returns that chat's thread id.
+    pub fn activeEditor(self: *const Ledger, workspace_id: []const u8, thread_id: []const u8, root: []const u8, path: []const u8) ?[]const u8 {
+        for (self.active.items) |turn| {
+            if (std.mem.eql(u8, turn.workspace_id, workspace_id) and std.mem.eql(u8, turn.thread_id, thread_id)) continue;
+            if (turn.touches(root) and turn.hinted(root, path)) return turn.thread_id;
+        }
+        return null;
+    }
+
+    pub const RewindPath = struct {
+        root: []const u8,
+        path: []const u8,
+        /// Content hash of what the rewind wrote (ignored when `drop`).
+        hash: u64,
+        /// Drop this chat's claim (the file is back to how it was before the
+        /// chat touched it); otherwise keep the claim at `hash`.
+        drop: bool,
+    };
+
+    /// Record a rewind's file writes. This chat's claims follow the restored
+    /// content; other chats' claims are untouched. The rewind is registered as
+    /// an ended turn that reported editing the restored files and that every
+    /// running turn in the same repository overlapped, so their `endTurn`
+    /// leaves the rewind's writes unclaimed (`peerHinted`).
+    pub fn applyRewind(self: *Ledger, rewind_id: []const u8, owner: TurnOwner, paths: []const RewindPath, now_ms: i64) Error!void {
+        const a = self.allocator;
+        for (paths) |item| {
+            if (!item.drop) {
+                _ = try self.upsertClaim(item.root, item.path, owner.workspace_id, owner.thread_id, item.hash, false, now_ms);
+                continue;
+            }
+            var i: usize = 0;
+            while (i < self.claims.items.len) : (i += 1) {
+                const claim = &self.claims.items[i];
+                if (!std.mem.eql(u8, claim.repo, item.root) or !std.mem.eql(u8, claim.path, item.path)) continue;
+                if (!std.mem.eql(u8, claim.workspace_id, owner.workspace_id) or !std.mem.eql(u8, claim.thread_id, owner.thread_id)) continue;
+                claim.deinit(a);
+                _ = self.claims.orderedRemove(i);
+                break;
+            }
+        }
+
+        var record: TrackedTurn = .{
+            .turn_id = a.dupe(u8, rewind_id) catch return error.OutOfMemory,
+            .repos = &.{},
+            .overlapped = true,
+            .workspace_id = &.{},
+            .thread_id = &.{},
+            .cwd = &.{},
+            .ended_ms = now_ms,
+        };
+        var kept = false;
+        defer if (!kept) record.deinit(a);
+        record.workspace_id = a.dupe(u8, owner.workspace_id) catch return error.OutOfMemory;
+        record.thread_id = a.dupe(u8, owner.thread_id) catch return error.OutOfMemory;
+        record.cwd = a.dupe(u8, owner.cwd) catch return error.OutOfMemory;
+        var roots: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (roots.items) |root| a.free(root);
+            roots.deinit(a);
+        }
+        for (paths) |item| {
+            const seen = for (roots.items) |root| {
+                if (std.mem.eql(u8, root, item.root)) break true;
+            } else false;
+            if (!seen) {
+                const owned = a.dupe(u8, item.root) catch return error.OutOfMemory;
+                roots.append(a, owned) catch {
+                    a.free(owned);
+                    return error.OutOfMemory;
+                };
+            }
+            const hint = std.fs.path.join(a, &.{ item.root, item.path }) catch return error.OutOfMemory;
+            record.hints.append(a, hint) catch {
+                a.free(hint);
+                return error.OutOfMemory;
+            };
+        }
+        record.repos = roots.toOwnedSlice(a) catch return error.OutOfMemory;
+        roots = .empty;
+        for (self.active.items) |*other| {
+            const shares = for (record.repos) |root| {
+                if (other.touches(root)) break true;
+            } else false;
+            if (!shares) continue;
+            other.overlapped = true;
+            try other.addPeer(a, rewind_id);
+            try record.addPeer(a, other.turn_id);
+        }
+        if (record.peers.items.len != 0) {
+            if (self.retired.items.len >= MAX_RETIRED_TURNS) {
+                var oldest = self.retired.orderedRemove(0);
+                oldest.deinit(a);
+            }
+            self.retired.append(a, record) catch return error.OutOfMemory;
+            kept = true;
+        }
+        self.revision += 1;
     }
 
     fn findActive(self: *Ledger, turn_id: []const u8) ?*TrackedTurn {

@@ -2132,6 +2132,9 @@ test {
     _ = @import("daemon/pairing_requests.zig");
     _ = @import("daemon/process_registry.zig");
     _ = @import("daemon/store.zig");
+    _ = @import("daemon/checkpoint_store.zig");
+    _ = @import("daemon/turn_checkpoints.zig");
+    _ = @import("daemon/turn_rewind.zig");
     _ = @import("daemon/repo_origin.zig");
     _ = @import("daemon/pull_request.zig");
     _ = @import("daemon/pull_request_status.zig");

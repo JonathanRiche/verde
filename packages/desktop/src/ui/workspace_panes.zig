@@ -20,6 +20,7 @@ const colors = @import("colors.zig");
 const context_menu = @import("context_menu.zig");
 const tooltip = @import("tooltip.zig");
 const handoff_sheet = @import("handoff_sheet.zig");
+const rewind_sheet = @import("rewind_sheet.zig");
 const file_viewer = @import("file_viewer.zig");
 const profiler = @import("../runtime/profiler.zig");
 const terminal_panel = @import("terminal_panel.zig");
@@ -3564,6 +3565,8 @@ fn renderLeafWithin(state: *runtime.AppState, pane_id: runtime.WorkspacePaneId, 
     // Inline handoff sheet: docks over the source pane (chat or agent TUI)
     // instead of the former window-blocking modal.
     handoff_sheet.renderForPane(state, pane_id, rect);
+    // "Rewind to here…" review sheet over the chat it rewinds.
+    rewind_sheet.renderForPane(state, pane_id, rect);
     renderInactivePaneFade(state, pane_id, rect);
     if ((kind == .chat or kind == .terminal) and header_h > 0.0) {
         const header_rect = palette.Rect{ .x = rect.x, .y = rect.y, .w = rect.w, .h = header_h };

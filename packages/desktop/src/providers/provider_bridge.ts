@@ -203,18 +203,23 @@ function claudePreemptedBySteer(message, errors, steerCount) {
   return errors.length > 0 && errors.every((item) => item.startsWith("[ede_diagnostic]"));
 }
 
-function claudeUserMessage(prompt, priority) {
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+// Verde names each turn's prompt so a rewind can later fork the session just
+// before it (`forkSession({ upToMessageId })` accepts a uuid supplied here).
+function claudeUserMessage(prompt, priority, uuid) {
   return {
     type: "user",
     session_id: "",
     message: { role: "user", content: [{ type: "text", text: prompt }] },
     parent_tool_use_id: null,
     ...(priority ? { priority } : {}),
+    ...(typeof uuid === "string" && UUID_PATTERN.test(uuid) ? { uuid } : {}),
   };
 }
 
-function createClaudePromptChannel(initialPrompt) {
-  const queued = [claudeUserMessage(initialPrompt)];
+function createClaudePromptChannel(initialPrompt, initialUuid) {
+  const queued = [claudeUserMessage(initialPrompt, undefined, initialUuid)];
   let waiting = null;
   let closed = false;
   // Counts accepted prompts so the caller can tell whether a steer arrived
@@ -1484,6 +1489,50 @@ async function handleClaudeReadThread(sdk, request) {
   });
 }
 
+// Rewind: fork the session so it ends just before the user message Verde
+// sent with `target_uuid`. Fork-style only: the original session is left
+// intact (undo just points Verde back at it). Never touches files.
+async function handleClaudeForkBefore(sdk, request) {
+  if (typeof sdk.getSessionMessages !== "function" || typeof sdk.forkSession !== "function") {
+    write({ type: "result", status: "unsupported", reason: "Claude Agent SDK cannot fork sessions" });
+    return;
+  }
+  const target = request.target_uuid;
+  if (typeof request.thread_id !== "string" || request.thread_id.length === 0 || typeof target !== "string" || !UUID_PATTERN.test(target)) {
+    write({ type: "result", status: "unsupported", reason: "missing session or message id" });
+    return;
+  }
+  // The session may live under another project folder than the chat's cwd
+  // (multi-folder workspaces): fall back to searching every project.
+  let dir = request.cwd ?? undefined;
+  let messages = (await sdk.getSessionMessages(request.thread_id, { dir })) ?? [];
+  let index = messages.findIndex((message) => message?.uuid === target);
+  if (index < 0 && dir !== undefined) {
+    dir = undefined;
+    messages = (await sdk.getSessionMessages(request.thread_id, {})) ?? [];
+    index = messages.findIndex((message) => message?.uuid === target);
+  }
+  if (index < 0) {
+    write({ type: "result", status: "unsupported", reason: "message not found in the Claude session" });
+    return;
+  }
+  if (index === 0) {
+    write({ type: "result", status: "fresh", thread_id: null });
+    return;
+  }
+  const previous = messages[index - 1]?.uuid;
+  if (typeof previous !== "string" || previous.length === 0) {
+    write({ type: "result", status: "unsupported", reason: "previous message has no id" });
+    return;
+  }
+  const fork = await sdk.forkSession(request.thread_id, { dir, upToMessageId: previous });
+  if (typeof fork?.sessionId !== "string" || fork.sessionId.length === 0) {
+    write({ type: "result", status: "unsupported", reason: "fork returned no session" });
+    return;
+  }
+  write({ type: "result", status: "forked", thread_id: fork.sessionId });
+}
+
 async function handleClaudeSlashCommands(sdk, request) {
   const { query, close } = idleClaudeQuery(sdk, buildClaudeOptions(request));
   try {
@@ -1622,7 +1671,7 @@ async function handleClaudeSendPrompt(sdk, request) {
     if (typeof data === "string" && data.length > 0) stderrChunks.push(data);
   };
 
-  const promptChannel = createClaudePromptChannel(buildClaudePrompt(request));
+  const promptChannel = createClaudePromptChannel(buildClaudePrompt(request), request.user_message_uuid);
   activeClaudePromptChannel = promptChannel;
   const finishInput = () => promptChannel.close();
   const query = sdk.query({
@@ -1751,6 +1800,8 @@ async function dispatchClaude(request) {
       return handleClaudeListThreads(sdk, request);
     case "read_thread":
       return handleClaudeReadThread(sdk, request);
+    case "fork_before":
+      return handleClaudeForkBefore(sdk, request);
     case "send_prompt":
       return handleClaudeSendPrompt(sdk, request);
     case "slash_commands":

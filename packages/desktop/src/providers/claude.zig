@@ -394,6 +394,28 @@ pub const Client = struct {
         };
     }
 
+    /// Fork `thread_id` so it ends just before the prompt Verde sent with
+    /// `target_uuid` (rewind). The original session is left intact; no model
+    /// turn runs and no file is touched.
+    pub fn forkBefore(
+        self: *Client,
+        allocator: std.mem.Allocator,
+        thread_id: []const u8,
+        target_uuid: []const u8,
+    ) !ForkBeforeResult {
+        var response = try self.runBridge(.{
+            .provider = "claude",
+            .command = "fork_before",
+            .cwd = self.config.cwd,
+            .thread_id = thread_id,
+            .target_uuid = target_uuid,
+            .claude_executable = self.config.claude_executable,
+        }, null);
+        defer response.deinit(self.allocator);
+        const result = response.result orelse return error.ClaudeRequestFailed;
+        return parseForkBeforeResult(allocator, result);
+    }
+
     pub fn sendPrompt(
         self: *Client,
         allocator: std.mem.Allocator,
@@ -407,6 +429,7 @@ pub const Client = struct {
             .command = "send_prompt",
             .thread_id = request.thread_id,
             .prompt = request.prompt,
+            .user_message_uuid = request.user_message_uuid,
             .images = image_attachments,
             .cwd = request.cwd orelse self.config.cwd,
             .workspace_roots = request.workspace_roots,
@@ -809,11 +832,60 @@ const BridgeResponse = struct {
     }
 };
 
+/// Outcome of a `fork_before` bridge call. Strings are allocator-owned.
+pub const ForkBeforeResult = union(enum) {
+    /// New session that ends just before the target prompt.
+    forked: []u8,
+    /// The target was the session's first prompt: start a fresh session.
+    fresh,
+    /// The session cannot be forked there (reason for logs).
+    unsupported: []u8,
+
+    pub fn deinit(self: ForkBeforeResult, allocator: std.mem.Allocator) void {
+        switch (self) {
+            .forked, .unsupported => |value| allocator.free(value),
+            .fresh => {},
+        }
+    }
+};
+
+pub fn parseForkBeforeResult(allocator: std.mem.Allocator, result: std.json.Value) !ForkBeforeResult {
+    const status = getOptionalObjectString(result, "status") orelse return error.ClaudeRequestFailed;
+    if (std.mem.eql(u8, status, "forked")) {
+        const id = getOptionalObjectString(result, "thread_id") orelse return error.ClaudeRequestFailed;
+        if (id.len == 0) return error.ClaudeRequestFailed;
+        return .{ .forked = try allocator.dupe(u8, id) };
+    }
+    if (std.mem.eql(u8, status, "fresh")) return .fresh;
+    return .{ .unsupported = try allocator.dupe(u8, getOptionalObjectString(result, "reason") orelse status) };
+}
+
+test "claude fork_before results parse into forked, fresh, and unsupported" {
+    const allocator = std.testing.allocator;
+    const cases = .{
+        .{ "{\"type\":\"result\",\"status\":\"forked\",\"thread_id\":\"s2\"}", "forked" },
+        .{ "{\"type\":\"result\",\"status\":\"fresh\",\"thread_id\":null}", "fresh" },
+        .{ "{\"type\":\"result\",\"status\":\"unsupported\",\"reason\":\"message not found\"}", "unsupported" },
+    };
+    inline for (cases) |case| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, case[0], .{});
+        defer parsed.deinit();
+        const result = try parseForkBeforeResult(allocator, parsed.value);
+        defer result.deinit(allocator);
+        try std.testing.expectEqualStrings(case[1], @tagName(result));
+        if (result == .forked) try std.testing.expectEqualStrings("s2", result.forked);
+    }
+    const bad = try std.json.parseFromSlice(std.json.Value, allocator, "{\"status\":\"forked\"}", .{});
+    defer bad.deinit();
+    try std.testing.expectError(error.ClaudeRequestFailed, parseForkBeforeResult(allocator, bad.value));
+}
+
 const BridgeSendPromptRequest = struct {
     provider: []const u8,
     command: []const u8,
     thread_id: ?[]const u8 = null,
     prompt: []const u8,
+    user_message_uuid: ?[]const u8 = null,
     images: []const provider_types.ImageAttachment = &.{},
     cwd: ?[]const u8 = null,
     workspace_roots: []const []const u8 = &.{},

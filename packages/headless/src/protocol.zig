@@ -403,6 +403,7 @@ pub const RUNTIME_CAPABILITY_NAMES = RUNTIME_CAPABILITY_NAMES_BASE ++
         DEVICE_PUSH_CAPABILITY,
         ACCESS_PAIR_IDEMPOTENT_CAPABILITY,
         WORKSPACE_ATTACH_CAPABILITY,
+        CHAT_REWIND_CAPABILITY,
     };
 
 // Mobile capability names. Advertising a name promises the feature works;
@@ -420,6 +421,8 @@ pub const WORKSPACE_DIRECTORY_CAPABILITY: []const u8 = "workspace.directory.v1";
 pub const ACCESS_PAIR_IDEMPOTENT_CAPABILITY: []const u8 = "access.pair.idempotent.v1";
 /// `workspace.attach` and workspace aliases (multi-machine workspaces phase 3).
 pub const WORKSPACE_ATTACH_CAPABILITY: []const u8 = "workspace.attach.v1";
+/// `chat.rewind.preview|apply|undo` (rewind_protocol.zig); store-backed.
+pub const CHAT_REWIND_CAPABILITY: []const u8 = "chat.rewind.v1";
 
 /// Reserved names that must not be advertised yet; tests assert their absence.
 /// To turn one on, the owning task moves its constant from this list into

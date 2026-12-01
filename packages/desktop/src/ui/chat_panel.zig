@@ -31,6 +31,7 @@ const sidebar = @import("sidebar.zig");
 const ui_layout = @import("layout.zig");
 const command_palette = @import("command_palette.zig");
 const theme = @import("theme.zig");
+const rewind_controller = @import("../state/rewind_controller.zig");
 const workspace_identity = @import("workspace_identity.zig");
 
 const log = std.log.scoped(.chat_panel);
@@ -215,6 +216,28 @@ var diff_layout_hit_count: usize = 0;
 var diff_layout_hits: [MAX_DIFF_LAYOUT_HITS]DiffLayoutHit = [_]DiffLayoutHit{.{}} ** MAX_DIFF_LAYOUT_HITS;
 const MAX_BANG_RETRY_HITS = 64;
 const BangRetryHit = struct { rect: palette.Rect = .{}, command: []const u8 = "" };
+/// "Rewind" on the user's own messages and "Undo" on a rewind's note row.
+/// Ids are copied: the transcript can be replaced between frames.
+const MAX_REWIND_HITS = 48;
+pub const RewindHit = struct {
+    rect: palette.Rect = .{},
+    undo: bool = false,
+    message_index: usize = 0,
+    thread_id_buf: [96]u8 = undefined,
+    thread_id_len: usize = 0,
+    note_id_buf: [128]u8 = undefined,
+    note_id_len: usize = 0,
+
+    pub fn threadId(self: *const RewindHit) []const u8 {
+        return self.thread_id_buf[0..self.thread_id_len];
+    }
+
+    pub fn noteId(self: *const RewindHit) []const u8 {
+        return self.note_id_buf[0..self.note_id_len];
+    }
+};
+var rewind_hit_count: usize = 0;
+var rewind_hits: [MAX_REWIND_HITS]RewindHit = [_]RewindHit{.{}} ** MAX_REWIND_HITS;
 var bang_retry_hit_count: usize = 0;
 var bang_retry_hits: [MAX_BANG_RETRY_HITS]BangRetryHit = [_]BangRetryHit{.{}} ** MAX_BANG_RETRY_HITS;
 const MAX_GIT_COMMIT_HITS = 32;
@@ -619,6 +642,7 @@ pub fn resetTranscriptHitCache() void {
     diff_file_comment_hit_count = 0;
     diff_layout_hit_count = 0;
     bang_retry_hit_count = 0;
+    rewind_hit_count = 0;
     transcript_image_hit_count = 0;
     git_commit_hit_count = 0;
     pending_row_hit_count = 0;
@@ -2668,6 +2692,7 @@ const TranscriptAction = union(enum) {
     diff_file_comment: DiffFileCommentHit,
     diff_layout: bool,
     retry_command: []const u8,
+    rewind: *const RewindHit,
     image_open: [:0]const u8,
     git_commit_link: []const u8,
     git_commit_push: []const u8,
@@ -2705,6 +2730,11 @@ fn transcriptActionAt(x: f32, y: f32) ?TranscriptAction {
     while (index < bang_retry_hit_count) : (index += 1) {
         const hit = bang_retry_hits[index];
         if (rectContains(hit.rect, x, y)) return .{ .retry_command = hit.command };
+    }
+    index = 0;
+    while (index < rewind_hit_count) : (index += 1) {
+        const hit = &rewind_hits[index];
+        if (rectContains(hit.rect, x, y)) return .{ .rewind = hit };
     }
     index = 0;
     while (index < transcript_image_hit_count) : (index += 1) {
@@ -3481,6 +3511,10 @@ pub fn handleTranscriptPaletteMouseButton(state: *app_state.AppState, x: f32, y:
                 .diff_file_comment => |comment| state.beginDiffCommentDraft(comment.path, comment.additions, comment.deletions, comment.patch),
                 .diff_layout => |split| state.setDiffLayoutPreference(if (split) .split else .stacked),
                 .retry_command => |command| state.retryBangCommand(command),
+                .rewind => |rewind_hit| if (rewind_hit.undo)
+                    state.undoRewindForThread(rewind_hit.threadId(), rewind_hit.noteId())
+                else
+                    state.openRewindForThreadMessage(pane_id, rewind_hit.threadId(), rewind_hit.message_index),
                 .image_open => |path| state.openImageModal(path),
                 .git_commit_link => |url| {
                     state.blurPaletteComposer();
@@ -8172,7 +8206,54 @@ fn renderTranscriptMessage(state: *app_state.AppState, thread: *const app_state.
     };
     renderTranscriptBubbleFromParts(state, column, y, height, message.role, role_label, message.body, false, false, clip, message_index, false, false);
     renderTranscriptImages(state, column, y, height, message, clip);
+    renderRewindAction(state, thread, column, y, height, message, message_index, clip);
 }
+
+/// Rewind affordances: "Rewind" in the header of the user's own messages
+/// (on hover, while the chat can be rewound) and "Undo" on the note a rewind
+/// leaves, while it is still the chat's last row (until the next send).
+fn renderRewindAction(state: *app_state.AppState, thread: *const app_state.ChatThread, column: palette.Rect, y: f32, height: f32, message: app_state.ChatMessage, message_index: usize, clip: palette.Rect) void {
+    const undo = isRewindNote(message) and message_index + 1 == thread.messages.items.len;
+    if (!undo) {
+        if (!rewind_controller.isRewindTarget(message)) return;
+        if (rewind_controller.rewindBlockedReason(thread) != null) return;
+    }
+    if (rewind_hit_count >= rewind_hits.len) return;
+    const bubble_w = if (message.role == .user) column.w * 0.62 else column.w;
+    const bubble_x = if (message.role == .user) column.x + column.w - bubble_w else column.x;
+    const bubble = palette.Rect{ .x = bubble_x, .y = y, .w = bubble_w, .h = height };
+    const mouse_x = state.transcript_controller.palette_mouse_x;
+    const mouse_y = state.transcript_controller.palette_mouse_y;
+    if (!undo and !rectContains(bubble, mouse_x, mouse_y)) return;
+    const label = if (undo) "Undo rewind" else "\u{21BA} Rewind to here\u{2026}";
+    const font = theme.scaledUi(11.5);
+    const button_w = text_measure.textWidth(.ui, font, label) + theme.scaledUi(16.0);
+    const button = snapRect(.{ .x = bubble.x + bubble.w - theme.scaledUi(10.0) - button_w, .y = bubble.y + theme.scaledUi(6.0), .w = button_w, .h = theme.scaledUi(22.0) });
+    const hovered = rectContains(button, mouse_x, mouse_y);
+    queueRoundedClipped(state, button, paletteColor(if (hovered) theme.withAlpha(theme.COLOR_GREEN, 72) else theme.withAlpha(theme.COLOR_PANEL_MUTED, 86)), theme.scaledUi(5.0), clip);
+    queueText(state, snapRect(.{ .x = button.x + theme.scaledUi(8.0), .y = button.y + (button.h - font * 1.25) * 0.5, .w = button.w - theme.scaledUi(16.0), .h = font * 1.25 }), label, paletteColor(if (hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), font, clip);
+    var hit: RewindHit = .{ .rect = button, .undo = undo, .message_index = message_index };
+    if (thread.local_thread_id.len > hit.thread_id_buf.len) return;
+    @memcpy(hit.thread_id_buf[0..thread.local_thread_id.len], thread.local_thread_id);
+    hit.thread_id_len = thread.local_thread_id.len;
+    if (undo) {
+        const note_id = message.message_id orelse return;
+        if (note_id.len > hit.note_id_buf.len) return;
+        @memcpy(hit.note_id_buf[0..note_id.len], note_id);
+        hit.note_id_len = note_id.len;
+    }
+    rewind_hits[rewind_hit_count] = hit;
+    rewind_hit_count += 1;
+}
+
+fn isRewindNote(message: app_state.ChatMessage) bool {
+    if (message.role != .system or !std.mem.eql(u8, message.author, turn_rewind_note_author)) return false;
+    const id = message.message_id orelse return false;
+    return rewind_controller.rewindIdFromNote(id) != null;
+}
+
+/// Author of the daemon's rewind note row (daemon/turn_rewind.zig NOTE_AUTHOR).
+const turn_rewind_note_author = "Rewind";
 
 /// App-state notices the transcript records between turns ("Conversation
 /// interrupted", "Command cancelled"). They are status, not content, so they

@@ -22,11 +22,15 @@ const shell_command = @import("../daemon/shell_command.zig");
 const bang_commands = @import("../workspace/bang_commands.zig");
 const workspace_file_search = @import("../daemon/workspace_file_search.zig");
 const git_changes = @import("../daemon/git_changes.zig");
+const checkpoint_store = @import("../daemon/checkpoint_store.zig");
+const turn_checkpoints = @import("../daemon/turn_checkpoints.zig");
+const turn_rewind = @import("../daemon/turn_rewind.zig");
 const pull_request = @import("../daemon/pull_request.zig");
 const pull_request_status = @import("../daemon/pull_request_status.zig");
 const issues = @import("../daemon/issues.zig");
 const git_changes_protocol = headless.git_changes_protocol;
 const issue_protocol = headless.issue_protocol;
+const rewind_protocol = headless.rewind_protocol;
 const workspace_folders = @import("../workspace/folders.zig");
 const browser_cookie_import = @import("../daemon/browser_cookie_import.zig");
 const access_store = @import("../daemon/access_store.zig");
@@ -2053,6 +2057,13 @@ const ChatTurn = struct {
     approval_decision: ?ApprovalDecision = null,
     /// Working-tree state when the provider started; worker thread only.
     git_start_snapshot: ?git_changes.TurnSnapshot = null,
+    /// Turn checkpoint waiting to be written after the turn commits; worker
+    /// thread only.
+    pending_checkpoint: ?*PendingCheckpoint = null,
+    /// Why a checkpointed daemon turn has no pending checkpoint.
+    checkpoint_outcome: CheckpointOutcome = .untracked,
+    /// Claude prompt uuid Verde assigned at acceptance (rewind target).
+    provider_turn_ref: ?[]u8 = null,
 
     fn deinit(self: *ChatTurn, allocator: std.mem.Allocator) void {
         if (self.worker_thread) |worker_thread| {
@@ -2096,6 +2107,8 @@ const ChatTurn = struct {
         if (self.pending_approval) |*approval| approval.deinit(allocator);
         if (self.approval_call_id) |value| allocator.free(value);
         if (self.git_start_snapshot) |*snapshot| snapshot.deinit();
+        if (self.pending_checkpoint) |pending| pending.destroy(allocator);
+        if (self.provider_turn_ref) |value| allocator.free(value);
         allocator.destroy(self);
     }
 
@@ -2672,6 +2685,11 @@ pub const Daemon = struct {
     file_search_indexes: workspace_file_search.IndexCache = .{},
     /// Per-chat git change attribution and open commit reviews.
     git_changes: GitChangesState,
+    /// Turn checkpoints and rewind plans (daemon/turn_rewind.zig).
+    rewind: RewindState,
+    /// Chats with a rewind in progress ("workspace\x00thread"); no turn may
+    /// start on them. Guarded by lockDaemon.
+    rewind_locks: std.ArrayList([]u8) = .empty,
     /// Scripted GitHub CLI for pull request tests; null runs the real `gh`.
     gh_runner_override: ?pull_request.Runner = null,
     /// GitHub issue results in memory only, and the cap on concurrent `gh`
@@ -2775,6 +2793,7 @@ pub const Daemon = struct {
             .test_retention_override_ms = retentionOverrideMsFromEnv(allocator),
             .journal = .{ .max_entries = journalEntryCapFromEnv(allocator) },
             .git_changes = .init(allocator),
+            .rewind = .init(allocator),
             .issue_cache = .init(allocator),
         };
     }
@@ -2782,6 +2801,9 @@ pub const Daemon = struct {
     pub fn deinit(self: *Daemon) void {
         self.file_search_indexes.deinit(self.allocator);
         self.git_changes.deinit();
+        self.rewind.deinit();
+        for (self.rewind_locks.items) |key| self.allocator.free(key);
+        self.rewind_locks.deinit(self.allocator);
         self.issue_cache.deinit();
         if (self.pref_path.len != 0) self.allocator.free(self.pref_path);
         self.allocator.free(self.runtime_id);
@@ -3341,6 +3363,9 @@ pub const Daemon = struct {
         if (std.mem.eql(u8, method, git_changes_protocol.METHOD_STATUS)) return try gitChangesStatusResponse(self, id_value, params);
         if (std.mem.eql(u8, method, git_changes_protocol.METHOD_WORKSPACE)) return try gitChangesWorkspaceResponse(self, id_value, params);
         if (std.mem.eql(u8, method, git_changes_protocol.METHOD_FILE_PATCH)) return try gitChangesFilePatchResponse(self, id_value, params);
+        if (std.mem.eql(u8, method, rewind_protocol.METHOD_PREVIEW)) return try rewindPreviewResponse(self, id_value, params);
+        if (std.mem.eql(u8, method, rewind_protocol.METHOD_APPLY)) return try rewindApplyResponse(self, id_value, params);
+        if (std.mem.eql(u8, method, rewind_protocol.METHOD_UNDO)) return try rewindUndoResponse(self, id_value, params);
         if (std.mem.eql(u8, method, git_changes_protocol.METHOD_PR_PREPARE)) return try gitChangesPrPrepareResponse(self, id_value, params);
         if (std.mem.eql(u8, method, git_changes_protocol.METHOD_PR_MESSAGE)) return try gitChangesPrMessageResponse(self, id_value, params);
         if (std.mem.eql(u8, method, git_changes_protocol.METHOD_PR_CREATE)) return try gitChangesPrCreateResponse(self, id_value, params);
@@ -8357,6 +8382,12 @@ pub const Daemon = struct {
             turn.deinit(self.allocator);
             return response;
         }
+        // A rewind of this chat is rewriting its transcript and files.
+        if (rewindLockedLocked(self, turn.workspace_id, turn.local_thread_id)) {
+            self.mutex.unlock();
+            turn.deinit(self.allocator);
+            return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_CONFLICT, "a rewind of this chat is in progress");
+        }
         if (!self.accepting_mutations) {
             self.mutex.unlock();
             turn.deinit(self.allocator);
@@ -11674,6 +11705,9 @@ fn maybeInitStoreService(daemon: *Daemon) !void {
     try service.store.conn.execNoArgs("update chat_deliveries set delivered=1 where delivered=2");
     try service.store.conn.execNoArgs("update chat_links set delivery_enabled=0 where hidden=1");
     try service.store.conn.execNoArgs("update chat_deliveries set delivered=1 where delivered=0 and link_id in (select link_id from chat_links where delivery_enabled=0)");
+    // Turn checkpoints live next to the claims file; an interrupted rewind
+    // rolls back before any client can see the store.
+    rewindOpenStore(daemon, service, effective_dir.path);
 
     lockDaemon(daemon);
     daemon.store_service = service;
@@ -11752,7 +11786,6 @@ fn stageAcceptedChatTurn(daemon: *Daemon, turn: *ChatTurn) !AcceptanceOwnership 
     const runtime_id = if (repository_id != null) try arena.dupe(u8, daemon.runtime_id) else null;
     const provider = try arena.dupe(u8, @tagName(turn.request.provider));
     const harness_kind = @tagName(turn.request.harness_kind);
-    const provider_thread_id = if (turn.request.provider_thread_id) |id| try arena.dupe(u8, id) else null;
     const thread_title = try arena.dupe(u8, turn.request.thread_title);
     const prompt = try arena.dupe(u8, turn.request.prompt);
     const user_message_id = if (turn.user_message_id) |id|
@@ -11763,6 +11796,8 @@ fn stageAcceptedChatTurn(daemon: *Daemon, turn: *ChatTurn) !AcceptanceOwnership 
 
     lockStoreService(svc);
     defer svc.mutex.unlock();
+    // After a rewind the stored provider session wins over the client's.
+    const provider_thread_id = try rewindStageProviderThread(daemon, arena, svc.store.conn, turn, provider);
 
     const acceptance_key = try std.fmt.allocPrint(arena, "turn:{s}:accept", .{turn_id});
     // Durable user-row attachments: full client metadata when the turn
@@ -11839,6 +11874,7 @@ fn stageAcceptedChatTurn(daemon: *Daemon, turn: *ChatTurn) !AcceptanceOwnership 
         error.Conflict => return .conflict_not_owned,
         else => return err,
     };
+    rewindStageAccepted(daemon, svc.store.conn, turn);
 
     if (std.mem.startsWith(u8, turn_id, "child-event:")) try svc.store.conn.exec("update chat_deliveries set delivered=1 where delivered=0 and (parent_turn_id=?1 or 'child-event:' || task_id || ':' || (select parent_thread_id from chat_links where link_id=chat_deliveries.link_id) || ':' || revision = ?1)", .{turn_id});
 
@@ -14367,6 +14403,10 @@ fn methodRunsUnlocked(method: []const u8) bool {
         // provider with no daemon lock; state sits behind git_changes.mutex.
         std.mem.startsWith(u8, method, "git.changes.") or
         std.mem.eql(u8, method, git_changes_protocol.METHOD_CONFIG_COMMIT_SET) or
+        // Rewind reads/writes the working tree and runs git and the provider
+        // bridge with no daemon lock; it takes short lockDaemon windows for
+        // its per-chat lock and store windows for the transcript.
+        std.mem.startsWith(u8, method, "chat.rewind.") or
         // Issue intake runs git and gh with no daemon lock and takes short
         // store windows for the link ledger; chat.issue.link checks the
         // drain flag itself.
@@ -16624,6 +16664,8 @@ fn threadTurnBusy(daemon: *Daemon, workspace_id: []const u8, thread_id: []const 
 
 /// Caller holds lockDaemon.
 fn threadTurnBusyLocked(daemon: *Daemon, workspace_id: []const u8, thread_id: []const u8) bool {
+    // A rewind rewrites the chat; nothing may start on it meanwhile.
+    if (rewindLockedLocked(daemon, workspace_id, thread_id)) return true;
     for (daemon.chat_turns.items) |turn| {
         if (!std.mem.eql(u8, turn.workspace_id, workspace_id) or !std.mem.eql(u8, turn.local_thread_id, thread_id) or turn.consumed) continue;
         lockTurn(turn);
@@ -17677,12 +17719,17 @@ fn gitChangesBeginTurn(daemon: *Daemon, turn: *ChatTurn) void {
     var arena_state = std.heap.ArenaAllocator.init(daemon.allocator);
     defer arena_state.deinit();
     const paths = gitChangesTurnPaths(arena_state.allocator(), turn.request.project_path, turn.request.cwd) catch return;
-    var snapshot = git_changes.captureSnapshot(daemon.allocator, paths) catch |err| {
+    // Checkpoint capture copies dirty files while hashing them; bounded in
+    // bytes and time, and a failure only means "no checkpoint".
+    const store = rewindCheckpointStore(daemon);
+    var snapshot = git_changes.captureSnapshotWith(daemon.allocator, paths, .{ .store = store }) catch |err| {
         log.warn("git change snapshot failed turn_id={s} err={s}", .{ turn.turn_id, @errorName(err) });
+        if (store != null) turn.checkpoint_outcome = .failed;
         return;
     };
     if (snapshot.repos.len == 0) {
         snapshot.deinit();
+        if (store != null) turn.checkpoint_outcome = .no_repos;
         return;
     }
     daemon.git_changes.mutex.lock();
@@ -17703,37 +17750,84 @@ fn gitChangesBeginTurn(daemon: *Daemon, turn: *ChatTurn) void {
 fn gitChangesEndTurn(daemon: *Daemon, turn: *ChatTurn) void {
     var start = turn.git_start_snapshot orelse return;
     turn.git_start_snapshot = null;
-    defer start.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(daemon.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
+    var start_owned = true;
+    defer if (start_owned) start.deinit();
+    // Pending checkpoint state; handed to the turn on success.
+    const pending = daemon.allocator.create(PendingCheckpoint) catch null;
+    defer if (pending) |value| if (turn.pending_checkpoint != value) daemon.allocator.destroy(value);
+    var checkpoint_arena: std.heap.ArenaAllocator = .init(daemon.allocator);
+    var arena_owned = true;
+    defer if (arena_owned) checkpoint_arena.deinit();
+    const arena = checkpoint_arena.allocator();
 
+    // Checkpoint the turn only when its start snapshot copied files too.
+    const store: ?checkpoint_store.Store = if (start.checkpointed) rewindCheckpointStore(daemon) else null;
     var roots: std.ArrayList([]const u8) = .empty;
     for (start.repos) |repo| roots.append(arena, repo.root) catch break;
-    var end = git_changes.captureSnapshot(daemon.allocator, roots.items) catch |err| {
+    var end = git_changes.captureSnapshotWith(daemon.allocator, roots.items, .{ .store = store }) catch |err| {
         log.warn("git change end snapshot failed turn_id={s} err={s}", .{ turn.turn_id, @errorName(err) });
         daemon.git_changes.mutex.lock();
         daemon.git_changes.ledger.abandonTurn(turn.turn_id);
         daemon.git_changes.mutex.unlock();
+        if (store != null) turn.checkpoint_outcome = .failed;
         return;
     };
-    defer end.deinit();
+    var end_owned = true;
+    defer if (end_owned) end.deinit();
+
+    // Files the turn committed itself are clean now; they still changed.
+    var changed_paths: []git_changes.RepoPaths = &.{};
+    var decisions: git_changes.Decisions = .{ .arena = arena };
+    if (store != null) changed_paths = checkpointChangedPaths(arena, &start, &end) catch &.{};
 
     // Edit evidence was recorded on the ledger as the provider streamed.
-    daemon.git_changes.mutex.lock();
-    defer daemon.git_changes.mutex.unlock();
-    const changed = daemon.git_changes.ledger.endTurn(.{
-        .turn_id = turn.turn_id,
-        .workspace_id = turn.workspace_id,
-        .thread_id = turn.local_thread_id,
-        .cwd = turn.request.cwd orelse turn.request.project_path,
-        .hints = &.{},
-        .now_ms = nowMs(),
-    }, &start, &end) catch |err| blk: {
-        log.warn("git change attribution failed turn_id={s} err={s}", .{ turn.turn_id, @errorName(err) });
-        break :blk false;
+    {
+        daemon.git_changes.mutex.lock();
+        defer daemon.git_changes.mutex.unlock();
+        const changed = daemon.git_changes.ledger.endTurn(.{
+            .turn_id = turn.turn_id,
+            .workspace_id = turn.workspace_id,
+            .thread_id = turn.local_thread_id,
+            .cwd = turn.request.cwd orelse turn.request.project_path,
+            .hints = &.{},
+            .now_ms = nowMs(),
+            .extra = changed_paths,
+            .decisions = if (store != null) &decisions else null,
+        }, &start, &end) catch |err| blk: {
+            log.warn("git change attribution failed turn_id={s} err={s}", .{ turn.turn_id, @errorName(err) });
+            break :blk false;
+        };
+        if (changed) gitChangesPersistLocked(daemon);
+    }
+
+    // The copies are written after the turn commits (turnCheckpointFinish).
+    if (store == null) return;
+    const value = pending orelse {
+        turn.checkpoint_outcome = .failed;
+        return;
     };
-    if (changed) gitChangesPersistLocked(daemon);
+    value.* = .{ .arena_state = checkpoint_arena, .start = start, .end = end, .changed = changed_paths, .decisions = decisions };
+    value.decisions.arena = value.arena_state.allocator();
+    start_owned = false;
+    end_owned = false;
+    arena_owned = false;
+    turn.pending_checkpoint = value;
+    rewindMarkPending(daemon, turn, true);
+}
+
+/// Changed paths for a checkpoint, including files the turn committed.
+fn checkpointChangedPaths(arena: std.mem.Allocator, start: *const git_changes.TurnSnapshot, end: *const git_changes.TurnSnapshot) ![]git_changes.RepoPaths {
+    var git = try git_changes.Git.init(arena);
+    defer git.deinit();
+    var committed: std.ArrayList(git_changes.RepoPaths) = .empty;
+    for (end.repos) |end_repo| {
+        const start_repo = start.find(end_repo.root) orelse continue;
+        const end_head = end_repo.head orelse continue;
+        if (start_repo.head) |start_head| if (std.mem.eql(u8, start_head, end_head)) continue;
+        const paths = git_changes.changedBetween(&git, end_repo.root, start_repo.head, end_head) catch continue;
+        try committed.append(arena, .{ .root = end_repo.root, .paths = paths });
+    }
+    return turn_checkpoints.changedPaths(arena, start, end, committed.items);
 }
 
 /// Caller holds `daemon.git_changes.mutex`; the claims file is small.
@@ -17742,6 +17836,505 @@ fn gitChangesPersistLocked(daemon: *Daemon) void {
     const bytes = daemon.git_changes.ledger.encode(daemon.allocator) catch return;
     defer daemon.allocator.free(bytes);
     git_changes.writePersisted(daemon.allocator, path, bytes);
+}
+
+// ---------------------------------------------------------------------------
+// Turn rewind: per-turn file checkpoints and `chat.rewind.*`
+// (daemon/turn_rewind.zig, headless/src/rewind_protocol.zig). Capture rides
+// on the git change snapshots; the copies are saved after the turn commits.
+// Apply and undo hold a per-chat rewind lock (no turn may start meanwhile)
+// and run file IO and provider calls with no daemon or store lock held.
+
+const CheckpointOutcome = enum { untracked, no_repos, failed };
+
+const PendingCheckpoint = struct {
+    arena_state: std.heap.ArenaAllocator,
+    start: git_changes.TurnSnapshot,
+    end: git_changes.TurnSnapshot,
+    changed: []git_changes.RepoPaths,
+    decisions: git_changes.Decisions,
+
+    fn destroy(self: *PendingCheckpoint, allocator: std.mem.Allocator) void {
+        self.start.deinit();
+        self.end.deinit();
+        self.arena_state.deinit();
+        allocator.destroy(self);
+    }
+};
+
+const RewindState = struct {
+    mutex: ParkingMutex = .{},
+    allocator: std.mem.Allocator,
+    plans: turn_rewind.Plans,
+    /// `<data dir>/checkpoints.git` once opened; null disables capture.
+    store_root: ?[]u8 = null,
+    /// One "workspace\x00thread" key per turn whose checkpoint is not saved.
+    pending: std.ArrayList([]u8) = .empty,
+    last_retention_ms: i64 = 0,
+    retention_running: bool = false,
+
+    fn init(allocator: std.mem.Allocator) RewindState {
+        return .{ .allocator = allocator, .plans = .init(allocator) };
+    }
+
+    fn deinit(self: *RewindState) void {
+        self.plans.deinit();
+        if (self.store_root) |root| self.allocator.free(root);
+        for (self.pending.items) |key| self.allocator.free(key);
+        self.pending.deinit(self.allocator);
+    }
+};
+
+const RewindContext = struct {
+    daemon: *Daemon,
+    service: *StoreService,
+};
+
+fn rewindThreadKey(allocator: std.mem.Allocator, workspace_id: []const u8, thread_id: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}\x00{s}", .{ workspace_id, thread_id });
+}
+
+fn rewindKeyMatches(key: []const u8, workspace_id: []const u8, thread_id: []const u8) bool {
+    return key.len == workspace_id.len + 1 + thread_id.len and
+        std.mem.startsWith(u8, key, workspace_id) and key[workspace_id.len] == 0 and
+        std.mem.endsWith(u8, key, thread_id);
+}
+
+/// Caller holds lockDaemon.
+fn rewindLockedLocked(daemon: *Daemon, workspace_id: []const u8, thread_id: []const u8) bool {
+    for (daemon.rewind_locks.items) |key| {
+        if (rewindKeyMatches(key, workspace_id, thread_id)) return true;
+    }
+    return false;
+}
+
+const RewindAcquire = enum { ok, busy, locked };
+
+/// Take the per-chat rewind lock unless the chat is running or rewinding.
+fn rewindAcquireThread(daemon: *Daemon, workspace_id: []const u8, thread_id: []const u8) !RewindAcquire {
+    const key = try rewindThreadKey(daemon.allocator, workspace_id, thread_id);
+    lockDaemon(daemon);
+    defer daemon.mutex.unlock();
+    if (rewindLockedLocked(daemon, workspace_id, thread_id)) {
+        daemon.allocator.free(key);
+        return .locked;
+    }
+    if (threadTurnBusyLocked(daemon, workspace_id, thread_id)) {
+        daemon.allocator.free(key);
+        return .busy;
+    }
+    daemon.rewind_locks.append(daemon.allocator, key) catch {
+        daemon.allocator.free(key);
+        return error.OutOfMemory;
+    };
+    return .ok;
+}
+
+fn rewindReleaseThread(daemon: *Daemon, workspace_id: []const u8, thread_id: []const u8) void {
+    lockDaemon(daemon);
+    defer daemon.mutex.unlock();
+    for (daemon.rewind_locks.items, 0..) |key, index| {
+        if (!rewindKeyMatches(key, workspace_id, thread_id)) continue;
+        daemon.allocator.free(key);
+        _ = daemon.rewind_locks.swapRemove(index);
+        return;
+    }
+}
+
+/// The private checkpoint store, or null while capture is off. The root
+/// string lives until the daemon is destroyed.
+fn rewindCheckpointStore(daemon: *Daemon) ?checkpoint_store.Store {
+    daemon.rewind.mutex.lock();
+    defer daemon.rewind.mutex.unlock();
+    const root = daemon.rewind.store_root orelse return null;
+    return .{ .root = root };
+}
+
+fn rewindMarkPending(daemon: *Daemon, turn: *const ChatTurn, pending: bool) void {
+    daemon.rewind.mutex.lock();
+    defer daemon.rewind.mutex.unlock();
+    if (!pending) {
+        for (daemon.rewind.pending.items, 0..) |key, index| {
+            if (!rewindKeyMatches(key, turn.workspace_id, turn.local_thread_id)) continue;
+            daemon.allocator.free(key);
+            _ = daemon.rewind.pending.swapRemove(index);
+            return;
+        }
+        return;
+    }
+    const key = rewindThreadKey(daemon.allocator, turn.workspace_id, turn.local_thread_id) catch return;
+    daemon.rewind.pending.append(daemon.allocator, key) catch daemon.allocator.free(key);
+}
+
+fn rewindHasPending(daemon: *Daemon, workspace_id: []const u8, thread_id: []const u8) bool {
+    daemon.rewind.mutex.lock();
+    defer daemon.rewind.mutex.unlock();
+    for (daemon.rewind.pending.items) |key| {
+        if (rewindKeyMatches(key, workspace_id, thread_id)) return true;
+    }
+    return false;
+}
+
+fn rewindEnv(ctx: *RewindContext, store: checkpoint_store.Store, io: std.Io) turn_rewind.Env {
+    return .{
+        .gpa = ctx.daemon.allocator,
+        .io = io,
+        .store = store,
+        .ctx = ctx,
+        .lock = rewindEnvLock,
+        .unlock = rewindEnvUnlock,
+        .busy = rewindEnvBusy,
+        .fork = rewindEnvFork,
+        .now_ms = nowMs(),
+    };
+}
+
+fn rewindEnvLock(ctx: *anyopaque) zqlite.Conn {
+    const context: *RewindContext = @ptrCast(@alignCast(ctx));
+    lockStoreService(context.service);
+    return context.service.store.conn;
+}
+
+fn rewindEnvUnlock(ctx: *anyopaque) void {
+    const context: *RewindContext = @ptrCast(@alignCast(ctx));
+    context.service.mutex.unlock();
+}
+
+fn rewindEnvBusy(ctx: *anyopaque, arena: std.mem.Allocator, workspace_id: []const u8, thread_id: []const u8, root: []const u8, path: []const u8) ?[]const u8 {
+    const context: *RewindContext = @ptrCast(@alignCast(ctx));
+    context.daemon.git_changes.mutex.lock();
+    defer context.daemon.git_changes.mutex.unlock();
+    const editor = context.daemon.git_changes.ledger.activeEditor(workspace_id, thread_id, root, path) orelse return null;
+    return arena.dupe(u8, editor) catch "another chat";
+}
+
+/// Fork the provider session before the rewound prompt. Never runs a model
+/// turn; Claude's own file checkpoints are never used.
+fn rewindEnvFork(ctx: *anyopaque, arena: std.mem.Allocator, request: turn_rewind.ForkRequest) turn_rewind.ForkResult {
+    const context: *RewindContext = @ptrCast(@alignCast(ctx));
+    const provider = parseEnum(harness.Provider, request.provider) orelse return .{ .failed = "unknown provider" };
+    var client = send_runner.connectProvider(context.daemon.allocator, provider, request.cwd, false) catch |err|
+        return .{ .failed = @errorName(err) };
+    defer client.deinit();
+    const result = (client.forkBefore(arena, request.thread_id, request.target_ref) catch |err|
+        return .{ .failed = @errorName(err) }) orelse return .{ .failed = "provider cannot fork at a message" };
+    return switch (result) {
+        .forked => |id| .{ .forked = id },
+        .fresh => .fresh,
+        .unsupported => |reason| .{ .failed = reason },
+    };
+}
+
+/// Open the private object store and roll back interrupted rewinds. Runs at
+/// store open, before the service is published. Failures only disable
+/// capture.
+fn rewindOpenStore(daemon: *Daemon, service: *StoreService, dir: []const u8) void {
+    const root = std.fs.path.join(daemon.allocator, &.{ dir, checkpoint_store.DIR_NAME }) catch return;
+    var threaded: std.Io.Threaded = .init(daemon.allocator, .{});
+    defer threaded.deinit();
+    _ = checkpoint_store.Store.open(threaded.io(), root) catch |err| {
+        log.warn("turn checkpoint store unavailable err={s}", .{@errorName(err)});
+        daemon.allocator.free(root);
+        return;
+    };
+    {
+        daemon.rewind.mutex.lock();
+        defer daemon.rewind.mutex.unlock();
+        if (daemon.rewind.store_root) |old| daemon.allocator.free(old);
+        daemon.rewind.store_root = root;
+    }
+    var ctx: RewindContext = .{ .daemon = daemon, .service = service };
+    const env = rewindEnv(&ctx, .{ .root = root }, threaded.io());
+    const recovered = turn_rewind.recover(&env);
+    if (recovered.rolled_back != 0) {
+        log.warn("rolled back {d} interrupted rewind(s); {d} file(s) changed since were left alone", .{ recovered.rolled_back, recovered.kept_files });
+    }
+}
+
+/// After the turn committed: save its checkpoint (git runs only for files
+/// that were clean when the turn started). Any failure leaves "no
+/// checkpoint" for the turn; it never affects the turn itself.
+fn turnCheckpointFinish(daemon: *Daemon, turn: *ChatTurn) void {
+    const pending = turn.pending_checkpoint;
+    turn.pending_checkpoint = null;
+    defer if (pending) |value| {
+        value.destroy(daemon.allocator);
+        rewindMarkPending(daemon, turn, false);
+    };
+    if (pending == null and turn.checkpoint_outcome == .untracked) return;
+    const store = rewindCheckpointStore(daemon) orelse return;
+    const service = gitChangesPinStore(daemon) orelse return;
+    defer _ = service.in_flight.fetchSub(1, .monotonic);
+    if (pending) |value| {
+        const records = turn_checkpoints.build(value.arena_state.allocator(), daemon.allocator, store, &value.start, &value.end, value.changed, &value.decisions, .{}) catch |err| {
+            log.warn("turn checkpoint failed turn_id={s} err={s}", .{ turn.turn_id, @errorName(err) });
+            lockStoreService(service);
+            defer service.mutex.unlock();
+            turn_rewind.markNoCheckpoint(service.store.conn, turn.turn_id);
+            return;
+        };
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        turn_rewind.saveCheckpoint(service.store.conn, turn.turn_id, turn.workspace_id, turn.local_thread_id, records, nowMs()) catch |err| {
+            log.warn("turn checkpoint save failed turn_id={s} err={s}", .{ turn.turn_id, @errorName(err) });
+            turn_rewind.markNoCheckpoint(service.store.conn, turn.turn_id);
+        };
+    } else {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        switch (turn.checkpoint_outcome) {
+            .untracked => {},
+            // Nothing a rewind could put back: no repository was reachable.
+            .no_repos => turn_rewind.saveCheckpoint(service.store.conn, turn.turn_id, turn.workspace_id, turn.local_thread_id, &.{}, nowMs()) catch {},
+            .failed => turn_rewind.markNoCheckpoint(service.store.conn, turn.turn_id),
+        }
+    }
+    rewindMaybeRetention(daemon, service, store);
+}
+
+/// Expire old checkpoints and sweep the object store: on the first saved
+/// checkpoint after start, then at most daily. Runs on the finishing turn's
+/// worker after the chat is idle.
+fn rewindMaybeRetention(daemon: *Daemon, service: *StoreService, store: checkpoint_store.Store) void {
+    const now = nowMs();
+    {
+        daemon.rewind.mutex.lock();
+        defer daemon.rewind.mutex.unlock();
+        if (daemon.rewind.retention_running or (daemon.rewind.last_retention_ms != 0 and now - daemon.rewind.last_retention_ms < turn_rewind.RETENTION_INTERVAL_MS)) return;
+        daemon.rewind.retention_running = true;
+        daemon.rewind.last_retention_ms = now;
+    }
+    defer {
+        daemon.rewind.mutex.lock();
+        daemon.rewind.retention_running = false;
+        daemon.rewind.mutex.unlock();
+    }
+    var threaded: std.Io.Threaded = .init(daemon.allocator, .{});
+    defer threaded.deinit();
+    var ctx: RewindContext = .{ .daemon = daemon, .service = service };
+    const env = rewindEnv(&ctx, store, threaded.io());
+    const result = turn_rewind.enforceRetention(&env, turn_rewind.MAX_STORE_BYTES);
+    log.info("turn checkpoint retention expired_turns={d} removed_objects={d} freed_bytes={d} kept_bytes={d}", .{ result.expired_turns, result.removed_objects, result.freed_bytes, result.kept_bytes });
+}
+
+/// Acceptance staging (store lock held): after a rewind the store, not the
+/// client, decides which provider session the turn resumes, and the chat's
+/// previous rewind can no longer be undone once this turn is accepted.
+fn rewindStageProviderThread(daemon: *Daemon, arena: std.mem.Allocator, conn: zqlite.Conn, turn: *ChatTurn, provider: []const u8) !?[]const u8 {
+    const requested: ?[]const u8 = if (turn.request.provider_thread_id) |id| try arena.dupe(u8, id) else null;
+    const decision = turn_rewind.authoritativeProviderThread(arena, conn, turn.workspace_id, turn.local_thread_id, provider) catch |err| {
+        log.warn("rewind provider session lookup failed turn_id={s} err={s}", .{ turn.turn_id, @errorName(err) });
+        return requested;
+    };
+    const stored = switch (decision) {
+        .keep => return requested,
+        .use => |value| value,
+    };
+    const same = if (stored == null or requested == null) stored == null and requested == null else std.mem.eql(u8, stored.?, requested.?);
+    if (same) return requested;
+    log.info("chat turn resumes the stored provider session after a rewind turn_id={s}", .{turn.turn_id});
+    const owned: ?[]u8 = if (stored) |value| try daemon.allocator.dupe(u8, value) else null;
+    lockTurn(turn);
+    defer turn.mutex.unlock();
+    if (turn.request.provider_thread_id) |old| daemon.allocator.free(old);
+    turn.request.provider_thread_id = owned;
+    return stored;
+}
+
+/// After acceptance: name the Claude prompt so a rewind can fork before it,
+/// and close the previous rewind's undo window.
+fn rewindStageAccepted(daemon: *Daemon, conn: zqlite.Conn, turn: *ChatTurn) void {
+    turn_rewind.closeUndoWindow(conn, turn.workspace_id, turn.local_thread_id, nowMs()) catch |err|
+        log.warn("rewind undo window close failed turn_id={s} err={s}", .{ turn.turn_id, @errorName(err) });
+    if (turn.request.provider != .claude) return;
+    var threaded: std.Io.Threaded = .init(daemon.allocator, .{});
+    defer threaded.deinit();
+    const uuid = turn_rewind.newUuid(threaded.io());
+    const owned = daemon.allocator.dupe(u8, &uuid) catch return;
+    turn_rewind.setProviderTurnRef(conn, turn.turn_id, owned) catch |err| {
+        log.warn("rewind turn ref save failed turn_id={s} err={s}", .{ turn.turn_id, @errorName(err) });
+        daemon.allocator.free(owned);
+        return;
+    };
+    lockTurn(turn);
+    defer turn.mutex.unlock();
+    if (turn.provider_turn_ref) |old| daemon.allocator.free(old);
+    turn.provider_turn_ref = owned;
+}
+
+fn rewindErrorResponse(allocator: std.mem.Allocator, id_value: std.json.Value, err: turn_rewind.Error) ![]u8 {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NotFound => errorResponseAlloc(allocator, id_value, headless.protocol.ERR_RESOURCE_NOT_FOUND, "this message has no turn to rewind to"),
+        error.Conflict => errorResponseAlloc(allocator, id_value, headless.protocol.ERR_CONFLICT, "the chat is running, rewinding, or changed since the preview"),
+        error.PlanExpired => errorResponseAlloc(allocator, id_value, rewind_protocol.ERR_PLAN_EXPIRED, "the rewind preview expired; open it again"),
+        error.ConversationUnsupported => errorResponseAlloc(allocator, id_value, rewind_protocol.ERR_CONVERSATION_UNSUPPORTED, "this chat's conversation cannot be rewound"),
+        error.ConversationForkFailed => errorResponseAlloc(allocator, id_value, rewind_protocol.ERR_CONVERSATION_FORK_FAILED, "Claude could not branch its session at this message; nothing was changed"),
+        error.UndoUnavailable => errorResponseAlloc(allocator, id_value, rewind_protocol.ERR_UNDO_UNAVAILABLE, "this rewind can no longer be undone"),
+        error.InvalidParams => errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid rewind request"),
+        error.StoreUnavailable, error.SimulatedCrash => errorResponseAlloc(allocator, id_value, headless.protocol.ERR_STORE_UNAVAILABLE, "store is unavailable"),
+    };
+}
+
+fn rewindUnavailableResponse(allocator: std.mem.Allocator, id_value: std.json.Value) ![]u8 {
+    return errorResponseAlloc(allocator, id_value, headless.protocol.ERR_CAPABILITY_UNAVAILABLE, "rewind is unavailable on this runtime");
+}
+
+fn rewindPreviewResponse(daemon: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+    var parsed = parseDaemonParams(rewind_protocol.PreviewRequest, daemon.allocator, params) catch
+        return try errorResponseAlloc(daemon.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid rewind preview request");
+    defer parsed.deinit();
+    const request = parsed.value;
+    const store = rewindCheckpointStore(daemon) orelse return try rewindUnavailableResponse(daemon.allocator, id_value);
+    if (rewindHasPending(daemon, request.workspace_id, request.local_thread_id))
+        return try errorResponseAlloc(daemon.allocator, id_value, headless.protocol.ERR_CONFLICT, "still saving this chat's last file changes; try again in a moment");
+    const service = gitChangesPinStore(daemon) orelse return try storeErrorResponse(daemon.allocator, id_value, error.StoreUnavailable);
+    defer _ = service.in_flight.fetchSub(1, .monotonic);
+    var threaded: std.Io.Threaded = .init(daemon.allocator, .{});
+    defer threaded.deinit();
+    var ctx: RewindContext = .{ .daemon = daemon, .service = service };
+    const env = rewindEnv(&ctx, store, threaded.io());
+    const outcome = turn_rewind.preview(&env, request) catch |err| return try rewindErrorResponse(daemon.allocator, id_value, err);
+    const response = okValueResponse(daemon.allocator, id_value, outcome.result) catch |err| {
+        outcome.plan.deinit();
+        daemon.allocator.destroy(outcome.plan);
+        return err;
+    };
+    daemon.rewind.mutex.lock();
+    defer daemon.rewind.mutex.unlock();
+    daemon.rewind.plans.put(outcome.plan, env.now_ms) catch {
+        outcome.plan.deinit();
+        daemon.allocator.destroy(outcome.plan);
+    };
+    return response;
+}
+
+fn rewindThreadTail(daemon: *Daemon, service: *StoreService, workspace_id: []const u8, thread_id: []const u8) !store_protocol.ThreadGetResult {
+    lockStoreService(service);
+    defer service.mutex.unlock();
+    return loadThreadGetResult(daemon.allocator, &service.store, .{ .workspace_id = workspace_id, .local_thread_id = thread_id });
+}
+
+fn rewindApplyResponse(daemon: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+    const allocator = daemon.allocator;
+    var parsed = parseDaemonParams(rewind_protocol.ApplyRequest, allocator, params) catch
+        return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid rewind apply request");
+    defer parsed.deinit();
+    const request = parsed.value;
+    if (request.files.len > rewind_protocol.MAX_APPLY_FILES) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "too many files");
+    for (request.files) |file| {
+        if (!git_changes.validRelativePath(file.path)) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "file paths must be repository-relative");
+    }
+    const store = rewindCheckpointStore(daemon) orelse return try rewindUnavailableResponse(allocator, id_value);
+    switch (try rewindAcquireThread(daemon, request.workspace_id, request.local_thread_id)) {
+        .ok => {},
+        .busy => return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_CONFLICT, "the chat is running; stop it before rewinding"),
+        .locked => return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_CONFLICT, "another rewind of this chat is in progress"),
+    }
+    defer rewindReleaseThread(daemon, request.workspace_id, request.local_thread_id);
+    const plan = blk: {
+        daemon.rewind.mutex.lock();
+        defer daemon.rewind.mutex.unlock();
+        break :blk daemon.rewind.plans.acquire(request.plan_id, nowMs()) orelse
+            return try rewindErrorResponse(allocator, id_value, error.PlanExpired);
+    };
+    var applied = false;
+    defer {
+        daemon.rewind.mutex.lock();
+        daemon.rewind.plans.release(plan);
+        // An applied plan describes a tree that no longer exists.
+        if (applied) daemon.rewind.plans.remove(plan);
+        daemon.rewind.mutex.unlock();
+    }
+    if (!std.mem.eql(u8, plan.workspace_id, request.workspace_id) or !std.mem.eql(u8, plan.local_thread_id, request.local_thread_id))
+        return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "plan belongs to another chat");
+    const service = gitChangesPinStore(daemon) orelse return try storeErrorResponse(allocator, id_value, error.StoreUnavailable);
+    defer _ = service.in_flight.fetchSub(1, .monotonic);
+    var threaded: std.Io.Threaded = .init(allocator, .{});
+    defer threaded.deinit();
+    var ctx: RewindContext = .{ .daemon = daemon, .service = service };
+    const env = rewindEnv(&ctx, store, threaded.io());
+    var outcome = turn_rewind.apply(&env, plan, request) catch |err| return try rewindErrorResponse(allocator, id_value, err);
+    defer outcome.deinit();
+    applied = true;
+    log.info("chat rewound rewind_id={s} restored={d} skipped={d}", .{ outcome.rewind_id, outcome.restored.len, outcome.skipped.len });
+
+    // The rewind's writes belong to this chat, never to another chat's
+    // running turn; this chat's claims follow the restored content.
+    if (outcome.ledger_paths.len != 0) {
+        daemon.git_changes.mutex.lock();
+        defer daemon.git_changes.mutex.unlock();
+        daemon.git_changes.ledger.applyRewind(outcome.rewind_id, .{
+            .workspace_id = request.workspace_id,
+            .thread_id = request.local_thread_id,
+            .cwd = plan.cwd,
+        }, outcome.ledger_paths, env.now_ms) catch |err| log.warn("rewind ledger update failed err={s}", .{@errorName(err)});
+        gitChangesPersistLocked(daemon);
+    }
+    daemon.appendJournalEntry(.chat_thread, request.local_thread_id, request.workspace_id, .{ .store = outcome.store_revision });
+    const tail = rewindThreadTail(daemon, service, request.workspace_id, request.local_thread_id) catch |err|
+        return try storeErrorResponse(allocator, id_value, err);
+    defer freeThreadGetResult(allocator, tail);
+    var thread = tail.thread;
+    thread.messages = boundedTranscriptTail(tail.thread.messages, TRANSCRIPT_PAGE_BYTE_BUDGET);
+    thread.message_offset = if (thread.messages.len == 0) 0 else thread.messages[0].sort_index;
+    return try okValueResponse(allocator, id_value, rewind_protocol.ApplyResult{
+        .rewind_id = outcome.rewind_id,
+        .restored = outcome.restored,
+        .skipped = outcome.skipped,
+        .prompt_text = outcome.prompt_text,
+        .store_revision = outcome.store_revision,
+        .thread = thread,
+    });
+}
+
+fn rewindUndoResponse(daemon: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+    const allocator = daemon.allocator;
+    var parsed = parseDaemonParams(rewind_protocol.UndoRequest, allocator, params) catch
+        return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid rewind undo request");
+    defer parsed.deinit();
+    const request = parsed.value;
+    const store = rewindCheckpointStore(daemon) orelse return try rewindUnavailableResponse(allocator, id_value);
+    switch (try rewindAcquireThread(daemon, request.workspace_id, request.local_thread_id)) {
+        .ok => {},
+        .busy => return try rewindErrorResponse(allocator, id_value, error.UndoUnavailable),
+        .locked => return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_CONFLICT, "another rewind of this chat is in progress"),
+    }
+    defer rewindReleaseThread(daemon, request.workspace_id, request.local_thread_id);
+    const service = gitChangesPinStore(daemon) orelse return try storeErrorResponse(allocator, id_value, error.StoreUnavailable);
+    defer _ = service.in_flight.fetchSub(1, .monotonic);
+    var threaded: std.Io.Threaded = .init(allocator, .{});
+    defer threaded.deinit();
+    var ctx: RewindContext = .{ .daemon = daemon, .service = service };
+    const env = rewindEnv(&ctx, store, threaded.io());
+    var outcome = turn_rewind.undo(&env, request) catch |err| return try rewindErrorResponse(allocator, id_value, err);
+    defer outcome.deinit();
+    log.info("chat rewind undone rewind_id={s} restored={d} kept={d}", .{ request.rewind_id, outcome.restored.len, outcome.kept.len });
+    if (outcome.ledger_paths.len != 0) {
+        daemon.git_changes.mutex.lock();
+        defer daemon.git_changes.mutex.unlock();
+        const undo_id = try std.fmt.allocPrint(allocator, "{s}:undo", .{request.rewind_id});
+        defer allocator.free(undo_id);
+        daemon.git_changes.ledger.applyRewind(undo_id, .{
+            .workspace_id = request.workspace_id,
+            .thread_id = request.local_thread_id,
+        }, outcome.ledger_paths, env.now_ms) catch |err| log.warn("rewind undo ledger update failed err={s}", .{@errorName(err)});
+        gitChangesPersistLocked(daemon);
+    }
+    daemon.appendJournalEntry(.chat_thread, request.local_thread_id, request.workspace_id, .{ .store = outcome.store_revision });
+    const tail = rewindThreadTail(daemon, service, request.workspace_id, request.local_thread_id) catch |err|
+        return try storeErrorResponse(allocator, id_value, err);
+    defer freeThreadGetResult(allocator, tail);
+    var thread = tail.thread;
+    thread.messages = boundedTranscriptTail(tail.thread.messages, TRANSCRIPT_PAGE_BYTE_BUDGET);
+    thread.message_offset = if (thread.messages.len == 0) 0 else thread.messages[0].sort_index;
+    return try okValueResponse(allocator, id_value, rewind_protocol.UndoResult{
+        .rewind_id = request.rewind_id,
+        .restored = outcome.restored,
+        .kept = outcome.kept,
+        .store_revision = outcome.store_revision,
+        .thread = thread,
+    });
 }
 
 /// Record the files a provider event says the turn edited (diffs, file
@@ -21420,6 +22013,7 @@ fn chatTurnThread(daemon: *Daemon, turn: *ChatTurn) void {
         defer if (contextual_prompt) |text| allocator.free(text);
         var provider_request = turn.request;
         if (contextual_prompt) |text| provider_request.prompt = text;
+        provider_request.user_message_uuid = turn.provider_turn_ref;
         const result = send_runner.run(allocator, provider_request, .{
             .context = turn,
             .on_thread_id = chatSinkThreadId,
@@ -21474,6 +22068,8 @@ fn chatTurnThread(daemon: *Daemon, turn: *ChatTurn) void {
     gitChangesEndTurn(daemon, turn);
     maybeGenerateAutomaticChatTurnTitle(daemon, turn);
     finalizeChatTurnWorker(daemon, turn);
+    // The chat is idle now; the checkpoint copies are saved off its path.
+    turnCheckpointFinish(daemon, turn);
 }
 
 /// Common post-worker bookkeeping: durability_pending then store commit outside

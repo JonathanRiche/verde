@@ -26,6 +26,7 @@ pub const ChatMessage = types.ChatMessage;
 pub const ChatThreadSummary = types.ChatThreadSummary;
 pub const ModelInfo = types.ModelInfo;
 pub const ReadThreadResult = types.ReadThreadResult;
+pub const ForkBeforeResult = claude.ForkBeforeResult;
 pub const ReasoningEffort = types.ReasoningEffort;
 pub const ApprovalPolicy = types.ApprovalPolicy;
 pub const SandboxMode = types.SandboxMode;
@@ -144,6 +145,16 @@ pub const ProviderClient = union(Provider) {
             .antigravity => |*client| client.readThread(allocator, thread_id),
             .muse => |*client| client.readThread(allocator, thread_id),
             .custom_acp => |*client| client.readThread(allocator, thread_id),
+        };
+    }
+
+    /// Fork the provider session so it ends just before the prompt
+    /// identified by `target_ref` (rewind). Null: this provider cannot fork
+    /// at a message yet.
+    pub fn forkBefore(self: *ProviderClient, allocator: std.mem.Allocator, thread_id: []const u8, target_ref: []const u8) !?ForkBeforeResult {
+        return switch (self.*) {
+            .claude => |*client| try client.forkBefore(allocator, thread_id, target_ref),
+            else => null,
         };
     }
 
