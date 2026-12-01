@@ -315,6 +315,9 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     .{ .method = "provider.models.list", .scope_mask = RUNTIME_READ },
     .{ .method = "provider.slash.list", .scope_mask = RUNTIME_READ },
     .{ .method = "providers.status", .scope_mask = RUNTIME_READ },
+    // Plan limits of the runtime's provider accounts: read-only and turn-free,
+    // like the provider inventory above.
+    .{ .method = "providers.usage", .scope_mask = RUNTIME_READ },
     .{ .method = "daemon.storeStatus", .scope_mask = RUNTIME_READ },
     // The gateway intercepts registration and answers with its own bounded,
     // non-persistent identity; caller params are never forwarded.
@@ -1053,6 +1056,7 @@ test "P2 daemon RPC mappings require their exact scopes and desktop methods stay
         .{ "process.restart", Scope.process_write },
         .{ "process.stop", Scope.process_write },
         .{ "daemon.client.register", Scope.runtime_read },
+        .{ "providers.usage", Scope.runtime_read },
     };
     inline for (cases) |case| try std.testing.expectEqual(scopeBit(case[1]), requiredScopeMaskForRpc(case[0]).?);
     // The delta opt-in is authorized exactly like the stream it configures.

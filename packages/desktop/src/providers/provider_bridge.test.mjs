@@ -389,3 +389,167 @@ for (const models of [[], null]) {
     assert.deepEqual(events.at(-1).models, []);
   });
 }
+
+// Trimmed from a live `usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true })`
+// read (no turn); unknown keys are kept to prove they are ignored.
+const LIVE_CLAUDE_USAGE = {
+  session: { total_cost_usd: 0, total_api_duration_ms: 0, total_duration_ms: 460, total_lines_added: 0, total_lines_removed: 0, model_usage: {} },
+  subscription_type: 'max',
+  rate_limits_available: true,
+  rate_limits: {
+    five_hour: null,
+    seven_day: { utilization: 3, resets_at: '2026-12-02T17:00:00.195929+00:00', limit_dollars: null },
+    seven_day_opus: null,
+    tangelo: null,
+    extra_usage: { is_enabled: false, monthly_limit: 20000, used_credits: 0, utilization: 0, currency: 'CAD', decimal_places: 2, disabled_reason: 'out_of_credits' },
+    limits: [
+      { kind: 'weekly_all', group: 'weekly', percent: 3, severity: 'normal', resets_at: '2026-12-02T17:00:00.195929+00:00', scope: null, is_active: true },
+      { kind: 'weekly_scoped', group: 'weekly', percent: 2, severity: 'normal', resets_at: '2026-12-02T17:00:00.196077+00:00', scope: { model: { id: null, display_name: 'Fable' }, surface: null }, is_active: false },
+    ],
+    spend: { percent: 0, severity: 'normal', enabled: false },
+    model_scoped: [{ display_name: 'Fable', utilization: 2, resets_at: '2026-12-02T17:00:00.196077+00:00' }],
+  },
+  behaviors: null,
+};
+const SIGNED_IN = { tokenSource: 'claude.ai', apiProvider: 'firstParty' };
+
+function usageBridge() {
+  const events = [];
+  const context = vm.createContext({ setTimeout, clearTimeout, process: { env: {}, stdout: { write: line => events.push(JSON.parse(line)) } } });
+  vm.runInContext(source, context);
+  return { context, events };
+}
+const plain = value => JSON.parse(JSON.stringify(value));
+
+test('live Claude usage normalizes to server rows, plan, and extra usage in major units', () => {
+  const { context } = bridge();
+  const usage = plain(context.normalizeClaudeUsage({ usage: LIVE_CLAUDE_USAGE, account: SIGNED_IN }));
+  // Must match CLAUDE_BRIDGE_FIXTURE in usage.zig, which the daemon decodes.
+  assert.deepEqual(usage, {
+    status: 'ok',
+    plan: 'Max',
+    windows: [
+      { id: 'weekly_all', label: 'Weekly', used_percent: 3, resets_at_ms: 1796230800195, severity: 'normal', active: true },
+      { id: 'weekly_scoped:fable', label: 'Weekly · Fable', used_percent: 2, resets_at_ms: 1796230800196, severity: 'normal', active: false },
+    ],
+    credits: { label: 'Extra usage', enabled: false, used: 0, limit: 200, currency: 'CAD', used_percent: 0, note: 'Out of credits' },
+  });
+});
+
+test('older Claude answers without limits[] use the named windows', () => {
+  const { context } = bridge();
+  const usage = plain(context.normalizeClaudeUsage({ account: SIGNED_IN, usage: { subscription_type: 'pro', rate_limits_available: true, rate_limits: {
+    five_hour: { utilization: 41.5, resets_at: '2026-12-01T03:00:00Z' },
+    seven_day: { utilization: 12, resets_at: null },
+    seven_day_sonnet: { utilization: null, resets_at: '2026-12-03T00:00:00Z' },
+    model_scoped: [{ display_name: 'Fable', utilization: 7, resets_at: 'not a date' }, { display_name: '', utilization: 1 }, null],
+  } } }));
+  assert.equal(usage.plan, 'Pro');
+  assert.deepEqual(usage.windows.map(w => [w.label, w.used_percent, w.resets_at_ms ?? null]), [
+    ['5-hour', 41.5, Date.parse('2026-12-01T03:00:00Z')],
+    ['Weekly', 12, null],
+    ['Weekly · Fable', 7, null],
+  ]);
+  assert.equal(usage.windows[0].window_minutes, 300);
+  assert.equal(usage.credits, null);
+});
+
+test('a session row is called 5-hour only when the named window agrees', () => {
+  const { context } = bridge();
+  const row = { kind: 'session', group: 'session', percent: 60, resets_at: '2026-12-01T03:00:00Z', severity: 'warning', is_active: true };
+  const agree = context.claudeUsageWindows({ five_hour: { utilization: 60, resets_at: '2026-12-01T03:00:20Z' }, limits: [row] });
+  assert.equal(agree[0].label, '5-hour');
+  assert.equal(agree[0].severity, 'warning');
+  const alone = context.claudeUsageWindows({ limits: [row, { kind: 'monthly_spend', group: 'monthly_spend', percent: 5 }, { kind: 'weekly_all' }, 'junk'] });
+  assert.deepEqual(plain(alone.map(w => w.label)), ['Session', 'Monthly spend']);
+});
+
+test('Claude usage states: signed out, API key, missing read, failures, and timeouts', () => {
+  const { context } = bridge();
+  const normalize = read => plain(context.normalizeClaudeUsage(read));
+  const signedOut = { tokenSource: 'none', apiProvider: 'firstParty' };
+  const noPlan = { subscription_type: null, rate_limits_available: false, rate_limits: null };
+  assert.equal(normalize({ usage: noPlan, account: signedOut }).status, 'not_signed_in');
+  assert.equal(normalize({ usage: null, account: signedOut }).status, 'not_signed_in');
+  // Reported limits win over a stale account heuristic.
+  assert.equal(normalize({ usage: LIVE_CLAUDE_USAGE, account: signedOut }).status, 'ok');
+  // Live signed-in subscription accounts carry no tokenSource at all.
+  const live = normalize({ usage: LIVE_CLAUDE_USAGE, account: { email: 'x', subscriptionType: 'Claude Ultra', apiProvider: 'firstParty' } });
+  assert.equal(live.status, 'ok');
+  assert.equal(live.plan, 'Ultra');
+  const apiKey = normalize({ account: { apiKeySource: 'ANTHROPIC_API_KEY' }, usage: { subscription_type: null, rate_limits_available: false, rate_limits: null } });
+  assert.equal(apiKey.status, 'unavailable');
+  assert.equal(apiKey.plan, null);
+  assert.equal(normalize({ missing: true, account: SIGNED_IN }).status, 'error');
+  const failed = normalize({ usage: null, failure: 'socket hang up\n    at stack', account: null });
+  assert.deepEqual(failed, { status: 'error', message: 'Claude usage read failed: socket hang up' });
+  assert.equal(normalize({ usage: { rate_limits_available: true, rate_limits: null }, account: SIGNED_IN }).status, 'error');
+  const empty = normalize({ usage: { rate_limits: { limits: [] } }, account: SIGNED_IN });
+  assert.equal(empty.status, 'ok');
+  assert.equal(empty.message, 'Claude reported no limit windows for this account.');
+  assert.match(normalize({ timedOut: true }).message, /within 12 s/);
+  assert.equal(normalize(undefined).status, 'error');
+});
+
+test('the Usage view read never sends a prompt and reports one result', { timeout: 2000 }, async () => {
+  const { context, events } = usageBridge();
+  let options = null;
+  let promptYielded = false;
+  let closed = false;
+  let readOptions = null;
+  const sdk = { query(params) {
+    options = params.options;
+    (async () => { for await (const _ of params.prompt) promptYielded = true; })();
+    return {
+      accountInfo: async () => SIGNED_IN,
+      usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async opts => { readOptions = opts; return LIVE_CLAUDE_USAGE; },
+      close: () => { closed = true; },
+    };
+  } };
+  await context.handleClaudeUsage(sdk, { claude_executable: 'claude' });
+  await new Promise(setImmediate);
+  assert.equal(promptYielded, false, 'usage reads must not send a prompt');
+  assert.equal(options.persistSession, false, 'usage reads must not write a session');
+  assert.deepEqual(plain(readOptions), { skipBehaviors: true });
+  assert.equal(closed, true);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].type, 'result');
+  assert.equal(events[0].usage.status, 'ok');
+  assert.equal(events[0].usage.windows.length, 2);
+});
+
+test('a throwing or renamed SDK usage read still answers', { timeout: 2000 }, async () => {
+  for (const query of [
+    { accountInfo: async () => { throw new Error('init failed'); }, usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => { throw new Error('boom'); }, close() {} },
+    { accountInfo: async () => SIGNED_IN, usage_v2: async () => LIVE_CLAUDE_USAGE, close() {} },
+  ]) {
+    const { context, events } = usageBridge();
+    await context.handleClaudeUsage({ query: () => query }, {});
+    assert.equal(events.at(-1).type, 'result');
+    assert.equal(events.at(-1).usage.status, 'error');
+  }
+});
+
+test('/usage renders its Limits lines from the same normalized windows', () => {
+  const { context } = bridge();
+  const body = context.formatClaudeUsageSummary(LIVE_CLAUDE_USAGE, null);
+  const limits = body.split('\n').filter(line => line.startsWith('• ') && line.includes('% left'));
+  assert.equal(limits.length, 2);
+  // Clients parse exactly `• <label>: <int>% left (<reset>)`.
+  assert.match(limits[0], /^• Weekly: 97% left( \(resets (in .+|soon)\))?$/);
+  assert.match(limits[1], /^• Weekly · Fable: 98% left( \(resets (in .+|soon)\))?$/);
+  assert.ok(body.includes('• Extra usage: disabled · 0.0% used · 0.00 / 200.00 CAD'));
+  assert.ok(body.includes('• Subscription: max'));
+  const unavailable = context.formatClaudeUsageSummary({ rate_limits_available: false, rate_limits: null }, null);
+  assert.ok(unavailable.includes('• Plan rate limits: unavailable for this Claude account/session type.'));
+});
+
+test('reset text accepts epoch milliseconds and ISO strings', () => {
+  const { context } = bridge();
+  const inMs = Date.now() + (3 * 60 + 12) * 60_000 + 20_000;
+  assert.equal(context.formatResetText(inMs), 'resets in 3h 12m');
+  assert.equal(context.formatResetText(new Date(inMs).toISOString()), 'resets in 3h 12m');
+  assert.equal(context.formatResetText(Date.now() - 1), 'resets soon');
+  assert.equal(context.formatResetText(Number.NaN), '');
+  assert.equal(context.formatResetText(null), '');
+});

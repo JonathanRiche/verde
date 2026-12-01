@@ -388,6 +388,7 @@ pub const RUNTIME_CAPABILITY_NAMES_BASE = [_][]const u8{
     "messages.page.v1",
     "providers.status.v1",
     "repositories.compat.v1",
+    PROVIDERS_USAGE_CAPABILITY,
 };
 
 /// Complete current-daemon feature set when the durable store is attached.
@@ -407,6 +408,8 @@ pub const RUNTIME_CAPABILITY_NAMES = RUNTIME_CAPABILITY_NAMES_BASE ++
 // Mobile capability names. Advertising a name promises the feature works;
 // names remain pending below until their owning task ships.
 
+/// `providers.usage`: per-provider plan limits read without a model turn.
+pub const PROVIDERS_USAGE_CAPABILITY: []const u8 = "providers.usage.v1";
 /// Delta-mode `core.changes` feed. Advertised by the gateway, never the daemon.
 pub const CORE_CHANGES_DELTA_CAPABILITY: []const u8 = "core.changes.delta.v1";
 /// Device push registration and sealed wake-ups (task A-13).

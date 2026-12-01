@@ -78,6 +78,7 @@ pub const Codec = struct {
     pub const decodeSurfaceCommitProofClassify = methodsFor(Codec).decodeSurfaceCommitProofClassify;
     pub const decodeProviderModelsList = methodsFor(Codec).decodeProviderModelsList;
     pub const decodeProviderStatus = methodsFor(Codec).decodeProviderStatus;
+    pub const decodeProvidersUsage = methodsFor(Codec).decodeProvidersUsage;
     pub const decodeProviderAuthStatus = methodsFor(Codec).decodeProviderAuthStatus;
     pub const decodeProviderThreadsList = methodsFor(Codec).decodeProviderThreadsList;
     pub const decodeProviderThreadRead = methodsFor(Codec).decodeProviderThreadRead;
@@ -271,6 +272,11 @@ pub fn methodsFor(comptime Self: type) type {
         /// Decode runtime-scoped installation/authentication status for providers.
         pub fn decodeProviderStatus(self: *Self, parsed: *const protocol.ParsedResponse) !providers_protocol.StatusResult {
             return try decodeResult(self, providers_protocol.StatusResult, parsed);
+        }
+
+        /// Decode per-provider plan usage (`providers.usage`).
+        pub fn decodeProvidersUsage(self: *Self, parsed: *const protocol.ParsedResponse) !providers_protocol.UsageResult {
+            return try decodeResult(self, providers_protocol.UsageResult, parsed);
         }
 
         pub fn decodeProviderAuthStatus(self: *Self, parsed: *const protocol.ParsedResponse) !providers_protocol.AuthStatusResult {

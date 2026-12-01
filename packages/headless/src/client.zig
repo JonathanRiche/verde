@@ -415,6 +415,7 @@ pub const Client = struct {
     pub const decodeSurfaceCommitProofClassify = codec.methodsFor(Client).decodeSurfaceCommitProofClassify;
     pub const decodeProviderModelsList = codec.methodsFor(Client).decodeProviderModelsList;
     pub const decodeProviderStatus = codec.methodsFor(Client).decodeProviderStatus;
+    pub const decodeProvidersUsage = codec.methodsFor(Client).decodeProvidersUsage;
     pub const decodeProviderAuthStatus = codec.methodsFor(Client).decodeProviderAuthStatus;
     pub const decodeProviderThreadsList = codec.methodsFor(Client).decodeProviderThreadsList;
     pub const decodeProviderThreadRead = codec.methodsFor(Client).decodeProviderThreadRead;
@@ -581,6 +582,17 @@ pub const Client = struct {
             providers_protocol.METHOD_PROVIDERS_STATUS,
             providers_protocol.StatusRequest{},
         );
+    }
+
+    /// Plan usage for every installed provider. Older daemons answer
+    /// method_not_found; callers gate on `providers.usage.v1` when they can.
+    pub fn callProvidersUsage(
+        self: *Client,
+        capabilities: protocol.Capabilities,
+        request: providers_protocol.UsageRequest,
+    ) !protocol.ParsedResponse {
+        try requireCapabilityChecked(capabilities, .provider_status);
+        return try self.call(providers_protocol.METHOD_PROVIDERS_USAGE, request);
     }
 
     pub fn callProviderModelsList(

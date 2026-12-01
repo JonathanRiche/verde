@@ -2134,6 +2134,7 @@ test {
     _ = @import("daemon/store.zig");
     _ = @import("daemon/repo_origin.zig");
     _ = @import("daemon/pull_request.zig");
+    _ = @import("daemon/provider_usage.zig");
     _ = @import("providers/acp.zig");
     _ = @import("providers/claude.zig");
     _ = @import("providers/cursor.zig");
@@ -2148,4 +2149,5 @@ test {
     _ = @import("providers/opencode.zig");
     _ = @import("providers/pi.zig");
     _ = @import("providers/mcp.zig");
+    _ = @import("providers/usage.zig");
 }

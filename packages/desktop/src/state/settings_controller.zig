@@ -132,13 +132,14 @@ pub const Category = enum(u8) {
     workspace,
     chat,
     providers,
+    usage,
     terminal,
     browser,
     connections,
     agents,
     app,
 
-    pub const all = [_]Category{ .appearance, .companion, .workspace, .chat, .providers, .terminal, .browser, .connections, .agents, .app };
+    pub const all = [_]Category{ .appearance, .companion, .workspace, .chat, .providers, .usage, .terminal, .browser, .connections, .agents, .app };
 
     pub fn label(self: Category) []const u8 {
         return switch (self) {
@@ -147,6 +148,7 @@ pub const Category = enum(u8) {
             .workspace => "Workspace",
             .chat => "Chat",
             .providers => "Providers",
+            .usage => "Usage",
             .terminal => "Terminal",
             .browser => "Browser",
             .connections => "Connections",
@@ -262,6 +264,8 @@ pub fn hookSuccessNotice(kind: HookKind, installed: bool) []const u8 {
 pub const State = struct {
     phone: @import("phone_pairing.zig").State = .{},
     remote_access: @import("remote_access.zig").State = .{},
+    /// Settings > Usage: plan limits from the local daemon's `providers.usage`.
+    usage: @import("provider_usage.zig").State = .{},
     mcp_onboarding_visible: bool = false,
     /// macOS first-run step asking for Documents / Desktop / Downloads.
     folder_access_onboarding_visible: bool = false,
@@ -561,6 +565,7 @@ pub fn openSettingsToCategory(self: anytype, category: Category) void {
     }
     self.settings_controller.active_category = category;
     if (category == .connections) self.settings_controller.phone.start(self.storage.pref_path, .list, null);
+    if (category == .usage) self.settings_controller.usage.start(self.storage.pref_path, false);
     self.settings_controller.scroll_y = 0.0;
     self.settings_controller.hover_control = null;
     self.settings_controller.hover_category = null;
@@ -593,6 +598,8 @@ pub fn selectSettingsCategory(self: anytype, category: Category) void {
         if (category == .providers) self.startProviderReadinessCheck();
     }
     if (category == .connections) self.settings_controller.phone.start(self.storage.pref_path, .list, null) else self.settings_controller.phone.close();
+    // The daemon caches for a minute, so reopening the page is cheap.
+    if (category == .usage) self.settings_controller.usage.start(self.storage.pref_path, false);
     closeSettingsDropdowns(self);
     self.markDirty();
 }
@@ -1744,6 +1751,12 @@ fn startProviderTerminal(self: anytype, provider: app_config.ChatProvider, shell
     self.markDirty();
 }
 
+/// Settings > Usage refresh: asks the daemon to bypass its short cache.
+pub fn refreshProviderUsage(self: anytype) void {
+    self.settings_controller.usage.start(self.storage.pref_path, true);
+    self.markDirty();
+}
+
 pub fn startUpdateCheck(self: anytype) void {
     self.settings_controller.update.start();
     self.markDirty();
@@ -1758,6 +1771,8 @@ pub fn startAutomaticUpdateCheck(self: anytype) void {
 
 pub fn pollUpdateCheck(self: anytype) void {
     if (self.settings_controller.phone.poll(@import("platform_runtime").unixTimestampMs())) self.markDirty();
+    const usage_visible = self.settings_controller.modal_visible and self.settings_controller.active_category == .usage;
+    if (self.settings_controller.usage.poll(@import("platform_runtime").unixTimestampMs(), usage_visible)) self.markDirty();
     pollRemoteAccess(self);
     const previous = self.settings_controller.update.status;
     self.settings_controller.update.poll();

@@ -170,6 +170,7 @@ const STATIC_COMMANDS = [_]Command{
     .{ .id = "app.navigate_forward", .title = "Go forward", .keywords = "next history navigate recent chat workspace mouse", .section = .app, .keybind = .navigate_forward, .run = runNavigateForward, .enabled = canNavigateForward },
     .{ .id = "app.history", .title = "History: This workspace", .keywords = "saved chats threads search recent", .section = .app, .run = runHistoryThisWorkspace, .enabled = hasProjects, .keeps_open = true },
     .{ .id = "app.settings", .title = "Open settings", .keywords = "preferences config options", .section = .app, .keybind = .settings, .run = runSettings },
+    .{ .id = "app.usage", .title = "Show usage", .keywords = "plan limits quota rate reset credits claude codex providers", .section = .app, .run = runShowUsage },
     .{ .id = "app.sidebar", .title = "Toggle sidebar", .keywords = "rail collapse", .section = .app, .keybind = .toggle_sidebar, .run = runToggleSidebar },
 };
 
@@ -1899,6 +1900,11 @@ fn runHistoryThisWorkspace(state: *runtime.AppState) void {
 
 fn runSettings(state: *runtime.AppState) void {
     state.openSettingsModal();
+}
+
+/// Settings > Usage: every provider's plan limits at once.
+fn runShowUsage(state: *runtime.AppState) void {
+    state.openSettingsToCategory(.usage);
 }
 
 fn runOpenWorkspaceSettings(state: *runtime.AppState) void {

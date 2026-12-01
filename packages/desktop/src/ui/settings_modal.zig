@@ -10,6 +10,7 @@ const phone_pairing = @import("../state/phone_pairing.zig");
 const remote_access = @import("../state/remote_access.zig");
 const settings_text = @import("settings_text_selection.zig");
 const settings_controller = @import("../state/settings_controller.zig");
+const provider_usage = @import("../state/provider_usage.zig");
 const custom_agent_form_state = @import("../state/custom_agent_form.zig");
 const updater = @import("../app/updater.zig");
 const theme = @import("theme.zig");
@@ -113,6 +114,7 @@ pub const Control = enum(u8) {
     navigation_back_reset,
     navigation_forward_record,
     navigation_forward_reset,
+    usage_refresh,
     // One per settings_controller.PROVIDER_OPTIONS row. Each group stays contiguous.
     provider_update_first,
     provider_update_1,
@@ -381,6 +383,7 @@ const SettingsLayout = struct {
     custom_agent_count: usize,
     custom_agents_empty_y: f32,
     custom_agents_add: palette.Rect,
+    usage_card: palette.Rect,
 };
 
 const log = std.log.scoped(.native_ui_settings);
@@ -584,12 +587,15 @@ fn computeLayout(state: *runtime.AppState, width: f32, height: f32) SettingsLayo
     const workspace_page_h = workspace_h + m.card_gap + navigation_h;
     const files_h = m.card_pad * 2.0 + m.title_h + m.row_gap + labeled;
     const app_page_h = updates_h + m.card_gap + notifications_h + m.card_gap + files_h;
+    // Only the Usage page measures its card; elsewhere it would be wasted shaping.
+    const usage_h = if (category == .usage) usageCard(state, .{ .x = 0, .y = 0, .w = content_w, .h = 0 }, ZERO_RECT, false, null) else 0.0;
     const body_h = switch (category) {
         .appearance => appearance_page_h,
         .companion => companion_h,
         .workspace => workspace_page_h,
         .chat => chat_page_h,
         .providers => providers_h + m.card_gap + custom_agents_h,
+        .usage => usage_h,
         .terminal => terminal_h,
         .browser => browser_h,
         .connections => phone_h + m.card_gap + runtimes_h,
@@ -898,6 +904,8 @@ fn computeLayout(state: *runtime.AppState, width: f32, height: f32) SettingsLayo
     y += phone_h + m.card_gap;
     const runtimes_card: palette.Rect = .{ .x = content_x, .y = y, .w = content_w, .h = runtimes_h };
     const runtimes = planRuntimeCard(state, content_x, y, content_w, m);
+    y = if (category == .usage) page_y else offscreen_y;
+    const usage_card: palette.Rect = .{ .x = content_x, .y = y, .w = content_w, .h = usage_h };
     y = if (category == .agents) page_y else offscreen_y;
 
     const integrations_card: palette.Rect = .{ .x = content_x, .y = y, .w = content_w, .h = integrations_h };
@@ -1112,6 +1120,7 @@ fn computeLayout(state: *runtime.AppState, width: f32, height: f32) SettingsLayo
         .custom_agent_count = custom_agent_count,
         .custom_agents_empty_y = custom_agents_empty_y,
         .custom_agents_add = custom_agents_add,
+        .usage_card = usage_card,
     };
 }
 
@@ -1721,6 +1730,7 @@ pub fn registerHits(state: *runtime.AppState, width: f32, height: f32, sink_queu
         _ = phoneCard(state, layout.phone_card, layout.body_clip, false, queue_hit);
         registerRuntimeCardHits(state, layout, queue_hit);
     }
+    if (category == .usage) _ = usageCard(state, layout.usage_card, layout.body_clip, false, queue_hit);
     // The page's focus stops are complete now: drop hits the opaque band
     // under the header hides (`topBandOpaqueHeight`), so a click on the blank
     // band never toggles a control the user cannot see.
@@ -1955,6 +1965,8 @@ pub fn render(state: *runtime.AppState, width: f32, height: f32) void {
     } else if (category == .providers) {
         drawProvidersCard(state, layout, m);
         drawCustomAgentsCard(state, layout, m);
+    } else if (category == .usage) {
+        _ = usageCard(state, layout.usage_card, layout.body_clip, true, null);
     } else if (category == .connections) {
         _ = phoneCard(state, layout.phone_card, layout.body_clip, true, null);
         drawRuntimeCard(state, layout);
@@ -2577,6 +2589,10 @@ pub fn applyControl(state: *runtime.AppState, control_index: usize) void {
         },
         .providers_update_all => {
             state.updateAllSettingsProviders();
+            return;
+        },
+        .usage_refresh => {
+            state.refreshProviderUsage();
             return;
         },
         .provider_update_first, .provider_update_1, .provider_update_2, .provider_update_3, .provider_update_4, .provider_update_5, .provider_update_6, .provider_update_7, .provider_update_last => {
@@ -6902,6 +6918,190 @@ fn phoneCardPass(state: *runtime.AppState, rect: palette.Rect, clip: palette.Rec
     card.y = rect.y + remote_h + m.card_gap + m.card_pad;
     pairedDevicesSection(&card);
     return .{ .remote_h = remote_h, .total_h = card.y + m.card_pad - rect.y };
+}
+
+// Settings > Usage: one card listing every installed provider's plan limits
+// exactly as the daemon's `providers.usage` reported them. Measured, hit-
+// registered, and drawn by the same `ConnPass` walk so they cannot disagree.
+
+const USAGE_HELPER = "Plan limits as each provider reports them, read without running a turn.";
+const USAGE_FOOTNOTE = "Verde shows only the numbers providers report. Bars turn amber at 75% and red at 90% used unless the provider grades a window itself.";
+const USAGE_REFRESH_LABEL = "Refresh";
+const USAGE_REFRESHING_LABEL = "Refreshing\u{2026}";
+/// Selectable-text blocks. Page lines use fixed ids; each provider owns
+/// `stride` ids from the provider base (title, windows, credits, status) and
+/// as many from the reset base (one "resets in" line per window).
+const USAGE_STATUS_BLOCK: u32 = 0x6F00;
+const USAGE_FAILURE_BLOCK: u32 = 0x6F01;
+const USAGE_EMPTY_BLOCK: u32 = 0x6F02;
+const USAGE_FOOTNOTE_BLOCK: u32 = 0x6F03;
+const USAGE_BLOCK_BASE: u32 = 0x7000;
+const USAGE_RESET_BLOCK_BASE: u32 = 0xA000;
+const USAGE_BLOCK_STRIDE: u32 = 32;
+const USAGE_BAR_H_UI: f32 = 6.0;
+
+fn usageCard(state: *runtime.AppState, rect: palette.Rect, clip: palette.Rect, draw: bool, queue_hit: ?QueueHitFn) f32 {
+    if (draw) {
+        const height = usageCardPass(state, rect, clip, false, null);
+        drawCard(state, .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = height }, clip);
+    }
+    return usageCardPass(state, rect, clip, draw, queue_hit);
+}
+
+fn usageCardPass(state: *runtime.AppState, rect: palette.Rect, clip: palette.Rect, draw: bool, queue_hit: ?QueueHitFn) f32 {
+    const m = metrics();
+    const cm = ConnMetrics.init();
+    const font = cm.status_font;
+    const usage = &state.settings_controller.usage;
+    const now_ms = @import("platform_runtime").unixTimestampMs();
+    var pass: ConnPass = .{ .state = state, .x = rect.x + m.card_pad, .y = rect.y + m.card_pad, .w = @max(rect.w - m.card_pad * 2.0, 1.0), .clip = clip, .draw = draw, .queue_hit = queue_hit };
+
+    // Header: title, Refresh on the right (fixed width so it never jumps).
+    // Refresh stays a Tab stop while loading; a click then is a no-op.
+    const button_w = @max(buttonWidth(USAGE_REFRESH_LABEL), buttonWidth(USAGE_REFRESHING_LABEL));
+    const button: palette.Rect = .{ .x = pass.x + pass.w - button_w, .y = pass.y + (m.title_h - cm.button_h) * 0.5, .w = button_w, .h = cm.button_h };
+    if (draw) {
+        queueFittedText(state, .{ .x = pass.x, .y = pass.y, .w = @max(button.x - m.row_gap - pass.x, 0.0), .h = m.title_h }, "Usage", paletteColor(theme.COLOR_WHITE), theme.scaledUi(15.0), clip);
+        drawActionButton(state, button, if (usage.loading()) USAGE_REFRESHING_LABEL else USAGE_REFRESH_LABEL, .secondary, isControlHovered(state, .usage_refresh), clip);
+    }
+    if (queue_hit) |queue| queueControlHit(state, button, clip, .usage_refresh, queue);
+    pass.y = @max(pass.y + m.title_h, button.y + button.h) + theme.scaledUi(4.0);
+    pass.text(USAGE_HELPER, textHint(), font, null);
+
+    var buf: [256]u8 = undefined;
+    const generated = usage.generatedAt();
+    if (generated > 0) {
+        var age_buf: [48]u8 = undefined;
+        const age = provider_usage.updatedText(&age_buf, now_ms, generated);
+        const line = if (usage.loading()) std.fmt.bufPrint(&buf, "{s} \u{00B7} refreshing\u{2026}", .{age}) catch age else age;
+        pass.text(line, textHint(), font, USAGE_STATUS_BLOCK);
+    }
+    if (usage.failure) |failure| {
+        pass.y += theme.scaledUi(4.0);
+        pass.status(if (generated > 0) .warning else .danger, failure, textLabel(), font, USAGE_FAILURE_BLOCK);
+    }
+
+    const rows = usage.providers();
+    if (generated == 0 and usage.failure == null) {
+        pass.y += m.row_gap;
+        pass.status(.neutral, "Reading plan limits\u{2026}", textLabel(), font, USAGE_EMPTY_BLOCK);
+    } else if (generated > 0 and rows.len == 0) {
+        pass.y += m.row_gap;
+        pass.status(.neutral, "No provider CLIs are installed on this machine.", textLabel(), font, USAGE_EMPTY_BLOCK);
+    }
+    for (rows, 0..) |row, index| {
+        const slot = @as(u32, @intCast(@min(index, 255))) * USAGE_BLOCK_STRIDE;
+        usageProviderSection(&pass, row, now_ms, USAGE_BLOCK_BASE + slot, USAGE_RESET_BLOCK_BASE + slot);
+    }
+    if (rows.len > 0) {
+        pass.y += m.row_gap;
+        pass.text(USAGE_FOOTNOTE, textHint(), theme.scaledUi(11.5), USAGE_FOOTNOTE_BLOCK);
+    }
+    return pass.y + m.card_pad - rect.y;
+}
+
+/// Divider, "Name · plan" title, then each window, credits, and the status
+/// or caveat line.
+fn usageProviderSection(pass: *ConnPass, row: provider_usage.ProviderUsage, now_ms: i64, block: u32, reset_block: u32) void {
+    const m = metrics();
+    const cm = ConnMetrics.init();
+    const font = cm.status_font;
+    pass.y += m.row_gap;
+    if (pass.draw) {
+        const rule_h = @max(@round(theme.scaledUi(1.0)), 1.0);
+        queueRoundedRectClipped(pass.state, .{ .x = @round(pass.x), .y = @round(pass.y), .w = @round(pass.w), .h = rule_h }, paletteColor(theme.withAlpha(theme.borderMuted(), 90)), 0.0, pass.clip);
+    }
+    pass.y += m.row_gap;
+
+    var title_buf: [256]u8 = undefined;
+    const title_font = cm.title_font;
+    const plan_part = if (row.plan) |plan| std.fmt.bufPrint(&title_buf, "{s} \u{00B7} {s}{s}", .{ row.label, plan, if (row.stale) " \u{00B7} last reading" else "" }) catch row.label else if (row.stale) std.fmt.bufPrint(&title_buf, "{s} \u{00B7} last reading", .{row.label}) catch row.label else row.label;
+    const title_h = connLineHeight(title_font);
+    if (pass.draw) {
+        const name_w = connTextWidth(title_font, row.label);
+        const line_rect: palette.Rect = .{ .x = pass.x, .y = pass.y, .w = pass.w, .h = title_h };
+        settings_text.recordLine(pass.state, block, 0, line_rect, plan_part, title_font, pass.clip);
+        queueText(pass.state, .{ .x = pass.x, .y = pass.y, .w = @min(name_w + theme.scaledUi(2.0), pass.w), .h = title_h }, row.label, paletteColor(theme.COLOR_WHITE), title_font, pass.clip);
+        if (plan_part.len > row.label.len) {
+            queueText(pass.state, .{ .x = pass.x + name_w, .y = pass.y, .w = @max(pass.w - name_w, 0.0), .h = title_h }, plan_part[row.label.len..], paletteColor(textHint()), title_font, pass.clip);
+        }
+    }
+    pass.y += title_h + theme.scaledUi(6.0);
+
+    for (row.windows, 0..) |window, index| {
+        const offset: u32 = @intCast(@min(index, 16));
+        usageWindowRow(pass, window, now_ms, block + 1 + offset, reset_block + offset);
+    }
+    if (row.credits) |credits| {
+        var credits_buf: [256]u8 = undefined;
+        pass.text(provider_usage.creditsText(&credits_buf, credits), textLabel(), font, block + 20);
+        pass.y += theme.scaledUi(2.0);
+    }
+    const ok = std.mem.eql(u8, row.status, provider_usage.Status.ok);
+    if (ok and !row.stale) {
+        if (row.message) |message| pass.text(message, textHint(), font, block + 21);
+    } else {
+        pass.status(usageStatusTone(row), provider_usage.statusLine(row), textLabel(), font, block + 21);
+    }
+}
+
+/// Label and "N% used" on one line, the bar, then "resets in …" with the
+/// absolute local time as secondary text.
+fn usageWindowRow(pass: *ConnPass, window: provider_usage.UsageWindow, now_ms: i64, block: u32, reset_block: u32) void {
+    const cm = ConnMetrics.init();
+    const font = cm.status_font;
+    const line_h = connLineHeight(font);
+    const tone = provider_usage.windowTone(window);
+    const tone_color = switch (tone) {
+        .normal => theme.accent(),
+        .warning => theme.warning(),
+        .critical => theme.danger(),
+    };
+    var percent_buf: [32]u8 = undefined;
+    const percent = provider_usage.percentText(&percent_buf, window);
+    const percent_w = connTextWidth(font, percent);
+    if (pass.draw) {
+        const label_rect: palette.Rect = .{ .x = pass.x, .y = pass.y, .w = @max(pass.w - percent_w - theme.scaledUi(8.0), 1.0), .h = line_h };
+        settings_text.recordLine(pass.state, block, 0, label_rect, window.label, font, pass.clip);
+        queueText(pass.state, label_rect, window.label, paletteColor(textLabel()), font, pass.clip);
+        const percent_rect: palette.Rect = .{ .x = pass.x + pass.w - percent_w, .y = pass.y, .w = percent_w + theme.scaledUi(2.0), .h = line_h };
+        settings_text.recordLine(pass.state, block, 1, percent_rect, percent, font, pass.clip);
+        queueText(pass.state, percent_rect, percent, paletteColor(if (tone == .normal) textLabel() else tone_color), font, pass.clip);
+    }
+    pass.y += line_h + theme.scaledUi(4.0);
+
+    // Track and fill on whole pixels; the fill never shrinks below its own
+    // rounded ends so tiny percentages still read as a sliver.
+    const bar_h = @round(theme.scaledUi(USAGE_BAR_H_UI));
+    if (pass.draw) {
+        const track: palette.Rect = .{ .x = @round(pass.x), .y = @round(pass.y), .w = @round(pass.w), .h = bar_h };
+        queueRoundedRectClipped(pass.state, track, paletteColor(controlSurface()), bar_h * 0.5, pass.clip);
+        const fraction = provider_usage.fillFraction(window);
+        if (fraction > 0.0) {
+            const fill_w = @round(@max(track.w * fraction, bar_h));
+            queueRoundedRectClipped(pass.state, .{ .x = track.x, .y = track.y, .w = @min(fill_w, track.w), .h = bar_h }, paletteColor(tone_color), bar_h * 0.5, pass.clip);
+        }
+    }
+    pass.y += bar_h + theme.scaledUi(4.0);
+
+    if (window.resets_at_ms) |resets_at| {
+        var countdown_buf: [48]u8 = undefined;
+        var absolute_buf: [48]u8 = undefined;
+        var line_buf: [128]u8 = undefined;
+        const countdown = provider_usage.resetCountdown(&countdown_buf, now_ms, resets_at);
+        const absolute = provider_usage.absoluteTime(&absolute_buf, resets_at);
+        const line = std.fmt.bufPrint(&line_buf, "{s} \u{00B7} {s}", .{ countdown, absolute }) catch countdown;
+        pass.text(line, textHint(), font, reset_block);
+    }
+    pass.y += theme.scaledUi(8.0);
+}
+
+fn usageStatusTone(row: provider_usage.ProviderUsage) ConnTone {
+    const Status = provider_usage.Status;
+    if (std.mem.eql(u8, row.status, Status.ok)) return .warning; // stale numbers
+    if (std.mem.eql(u8, row.status, Status.not_signed_in)) return .warning;
+    if (std.mem.eql(u8, row.status, Status.not_supported) or std.mem.eql(u8, row.status, Status.unavailable)) return .neutral;
+    return .danger;
 }
 
 /// Settings content-text selection, routed ahead of the shared modal hits.

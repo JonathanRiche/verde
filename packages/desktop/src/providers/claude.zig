@@ -16,6 +16,10 @@ const BRIDGE_STEER_RESPONSE_WAIT_MS = 500;
 /// readiness check open past the UI's patience.
 const AUTH_STATUS_DEADLINE_MS: i64 = 5_000;
 const AUTH_STATUS_OUTPUT_LIMIT: usize = 64 * 1024;
+/// The bridge's own usage read gives up after 12 s; this only catches a
+/// bridge that cannot even get that far.
+const USAGE_DEADLINE_MS: i64 = 20_000;
+const USAGE_OUTPUT_LIMIT: usize = 1024 * 1024;
 
 const Mutex = struct {
     inner: std.atomic.Mutex = .unlocked,
@@ -243,6 +247,44 @@ pub const Client = struct {
         defer self.allocator.free(result.stderr);
         // Signed out exits 1 with the same JSON shape; the body decides.
         return authStateFromStatusJson(self.allocator, result.stdout);
+    }
+
+    /// Plan usage from the bridge's turn-free `usage` read: its last `result`
+    /// or `error` line, for `usage.normalizedUsage`. The request travels in
+    /// the environment so no stdin is needed, and the bridge is killed at the
+    /// deadline if the SDK or CLI wedges (the bridge gives up sooner itself).
+    pub fn readUsageAlloc(self: *Client, allocator: std.mem.Allocator) ![]u8 {
+        var env_map = try process_env.buildAugmentedEnvMap(self.allocator);
+        defer env_map.deinit();
+        const executable = try process_env.resolveExecutableInEnvMapAlloc(self.allocator, &env_map, self.config.executable);
+        defer self.allocator.free(executable);
+        const bridge_path = try providerBridgePathAlloc(self.allocator);
+        defer self.allocator.free(bridge_path);
+        const request = try std.json.Stringify.valueAlloc(self.allocator, .{
+            .provider = "claude",
+            .command = "usage",
+            .claude_executable = self.config.claude_executable,
+        }, .{});
+        defer self.allocator.free(request);
+        try env_map.put("VERDE_PROVIDER_REQUEST", request);
+
+        var threaded: std.Io.Threaded = .init(self.allocator, .{});
+        defer threaded.deinit();
+        const result = try std.process.run(self.allocator, threaded.io(), .{
+            .argv = &.{ executable, bridge_path },
+            .cwd = if (self.config.cwd) |path| .{ .path = path } else .inherit,
+            .environ_map = &env_map,
+            .stdout_limit = .limited(USAGE_OUTPUT_LIMIT),
+            .stderr_limit = .limited(USAGE_OUTPUT_LIMIT),
+            .timeout = .{ .duration = .{
+                .raw = .fromMilliseconds(USAGE_DEADLINE_MS),
+                .clock = .awake,
+            } },
+        });
+        defer self.allocator.free(result.stdout);
+        defer self.allocator.free(result.stderr);
+        const line = lastBridgeAnswerLine(self.allocator, result.stdout) orelse return error.ClaudeRequestFailed;
+        return allocator.dupe(u8, line);
     }
 
     pub fn listThreads(self: *Client, allocator: std.mem.Allocator) ![]provider_types.ChatThreadSummary {
@@ -817,6 +859,21 @@ fn claudeExecutableName(configured: []const u8, env_map: *const std.process.Envi
     return configured;
 }
 
+/// Last `result` or `error` line the bridge printed, if any.
+fn lastBridgeAnswerLine(allocator: std.mem.Allocator, stdout: []const u8) ?[]const u8 {
+    var answer: ?[]const u8 = null;
+    var lines = std.mem.splitScalar(u8, stdout, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] != '{') continue;
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch continue;
+        defer parsed.deinit();
+        const kind = getOptionalObjectString(parsed.value, "type") orelse continue;
+        if (std.mem.eql(u8, kind, "result") or std.mem.eql(u8, kind, "error")) answer = line;
+    }
+    return answer;
+}
+
 /// `loggedIn` covers OAuth, API keys, and cloud providers (Bedrock, Vertex).
 fn authStateFromStatusJson(allocator: std.mem.Allocator, stdout: []const u8) ?provider_types.AuthState {
     const body = std.mem.trim(u8, stdout, &std.ascii.whitespace);
@@ -1168,4 +1225,21 @@ test "Claude bridge subagent transcript chunks and deltas reach the stream witho
     try std.testing.expectEqualStrings("agent-1", delta_capture.call_id.?);
     try std.testing.expect(delta_capture.transcript == null);
     try std.testing.expectEqualStrings("par", delta_capture.transcript_delta.?);
+}
+
+test "usage read keeps the bridge's last answer line and ignores noise" {
+    const stdout =
+        \\warning: something on stdout
+        \\{"type":"delta","text":"x"}
+        \\{"type":"result","usage":{"status":"ok","windows":[]}}
+        \\{not json
+        \\
+    ;
+    try std.testing.expectEqualStrings(
+        \\{"type":"result","usage":{"status":"ok","windows":[]}}
+    , lastBridgeAnswerLine(std.testing.allocator, stdout).?);
+    try std.testing.expectEqualStrings(
+        \\{"type":"error","message":"boom"}
+    , lastBridgeAnswerLine(std.testing.allocator, "{\"type\":\"error\",\"message\":\"boom\"}\r\n").?);
+    try std.testing.expect(lastBridgeAnswerLine(std.testing.allocator, "") == null);
 }

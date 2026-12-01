@@ -1036,8 +1036,9 @@ function formatPercentLeftFromUtilization(utilization) {
 }
 
 function formatResetText(value) {
-  if (typeof value !== "string" || value.length === 0) return "";
-  const timestamp = Date.parse(value);
+  if (typeof value === "number" && !Number.isFinite(value)) return "";
+  if (typeof value !== "number" && (typeof value !== "string" || value.length === 0)) return "";
+  const timestamp = typeof value === "number" ? value : Date.parse(value);
   if (!Number.isFinite(timestamp)) return `resets ${value}`;
   const diffMs = timestamp - Date.now();
   if (diffMs <= 0) return "resets soon";
@@ -1050,58 +1051,221 @@ function formatResetText(value) {
   return `resets in ${minutes}m`;
 }
 
-function addClaudeLimitLine(lines, label, window) {
-  if (!window || typeof window !== "object") return false;
-  const left = formatPercentLeftFromUtilization(window.utilization);
-  if (left === null) return false;
-  const reset = formatResetText(window.resets_at);
-  lines.push(`• ${label}: ${left}% left${reset ? ` (${reset})` : ""}`);
-  return true;
-}
-
-function addClaudeModelScopedLimitLines(addLimit, limits) {
-  for (const window of Array.isArray(limits.model_scoped) ? limits.model_scoped : []) {
-    const name = typeof window?.display_name === "string" ? window.display_name.trim() : "";
-    if (name) addLimit(`Claude ${name} weekly`, window);
-  }
-
-  for (const window of Array.isArray(limits.limits) ? limits.limits : []) {
-    const name = typeof window?.scope?.model?.display_name === "string" ? window.scope.model.display_name.trim() : "";
-    if (window?.kind === "weekly_scoped" && name) {
-      addLimit(`Claude ${name} weekly`, { utilization: window.percent, resets_at: window.resets_at });
-    }
-  }
-}
-
 function addClaudeRateLimitLines(lines, usage) {
-  const limits = usage?.rate_limits;
-  if (!limits || typeof limits !== "object") {
-    if (usage?.rate_limits_available === false) lines.push("• Plan rate limits: unavailable for this Claude account/session type.");
-    return;
+  const windows = claudeUsageWindows(usage?.rate_limits);
+  for (const window of windows) {
+    const left = formatPercentLeftFromUtilization(window.used_percent);
+    if (left === null) continue;
+    const reset = formatResetText(window.resets_at_ms);
+    lines.push(`• ${window.label}: ${left}% left${reset ? ` (${reset})` : ""}`);
   }
-  const beforeCount = lines.length;
-  const addedLabels = new Set();
-  const addLimit = (label, window) => {
-    const key = label.toLowerCase();
-    if (addedLabels.has(key)) return;
-    if (addClaudeLimitLine(lines, label, window)) addedLabels.add(key);
-  };
-  addLimit("Claude 5h", limits.five_hour);
-  addLimit("Claude weekly", limits.seven_day);
-  addLimit("Claude Opus weekly", limits.seven_day_opus);
-  addLimit("Claude Sonnet weekly", limits.seven_day_sonnet);
-  addClaudeModelScopedLimitLines(addLimit, limits);
-  if (lines.length === beforeCount && usage?.rate_limits_available === false) {
+  if (windows.length === 0 && usage?.rate_limits_available === false) {
     lines.push("• Plan rate limits: unavailable for this Claude account/session type.");
   }
 }
 
 function addClaudeExtraUsageSummary(lines, usage) {
-  const extra = usage?.rate_limits?.extra_usage;
-  if (!extra || typeof extra !== "object") return;
-  const used = extra.used_credits ?? "unavailable";
-  const currency = extra.currency ? ` ${extra.currency}` : "";
-  lines.push(`• Extra usage: ${extra.is_enabled ? "enabled" : "disabled"} · ${formatPercent(extra.utilization)} used · ${used}${currency}`);
+  const credits = claudeExtraUsage(usage?.rate_limits?.extra_usage);
+  if (!credits) return;
+  const amount = (value) => (value === null ? "unavailable" : value.toFixed(2));
+  const currency = credits.currency ? ` ${credits.currency}` : "";
+  const limit = credits.limit === null ? "" : ` / ${amount(credits.limit)}`;
+  lines.push(`• Extra usage: ${credits.enabled ? "enabled" : "disabled"} · ${formatPercent(credits.used_percent)} used · ${amount(credits.used)}${limit}${currency}`);
+}
+
+// Plan usage for the Usage view and `/usage`. Claude's read is
+// `usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET`, so every field
+// is optional here: a missing, null, or retyped value drops that one window
+// (or answers with a status), never the whole read. Only reported numbers are
+// kept; nothing is estimated.
+
+const CLAUDE_USAGE_TIMEOUT_MS = 12_000;
+const USAGE_TIMED_OUT = Symbol("usage timed out");
+
+function finiteNumber(value) {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function nonEmptyString(value) {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+function isoToMs(value) {
+  const text = nonEmptyString(value);
+  if (!text) return null;
+  const ms = Date.parse(text);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function oneLine(value, max = 200) {
+  const text = String(value ?? "").split(/\r?\n/, 1)[0].trim();
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+function humanizeKey(value) {
+  const text = nonEmptyString(value);
+  if (!text) return null;
+  const words = text.replace(/[_-]+/g, " ").trim();
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+function claudePlanLabel(value) {
+  const plan = nonEmptyString(value);
+  if (!plan) return null;
+  return plan.split(/[_\s-]+/).filter(Boolean).map((word) => word.charAt(0).toUpperCase() + word.slice(1)).join(" ");
+}
+
+// The server's `limits[]` rows are authoritative when present ("render
+// verbatim, classify on kind"); older answers only carry the named windows.
+function claudeUsageWindows(rateLimits) {
+  if (!rateLimits || typeof rateLimits !== "object") return [];
+  const windows = [];
+  const seen = new Set();
+  const add = (window) => {
+    if (window.used_percent === null) return;
+    const key = window.label.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    windows.push(window);
+  };
+
+  if (Array.isArray(rateLimits.limits) && rateLimits.limits.length > 0) {
+    const fiveHourResetMs = isoToMs(rateLimits.five_hour?.resets_at);
+    for (const row of rateLimits.limits) {
+      if (!row || typeof row !== "object") continue;
+      const kind = nonEmptyString(row.kind) ?? "";
+      const scope = nonEmptyString(row.scope?.model?.display_name) ?? nonEmptyString(row.scope?.surface?.display_name);
+      const resetsAtMs = isoToMs(row.resets_at);
+      let base;
+      if (kind === "session") {
+        // "5-hour" only when the named five_hour window agrees; else the server's term.
+        base = fiveHourResetMs !== null && resetsAtMs !== null && Math.abs(fiveHourResetMs - resetsAtMs) < 60_000 ? "5-hour" : "Session";
+      } else if (kind === "weekly_all" || kind === "weekly_scoped") {
+        base = "Weekly";
+      } else {
+        base = humanizeKey(row.group) ?? humanizeKey(kind) ?? "Limit";
+      }
+      add({
+        id: scope ? `${kind || "limit"}:${scope.toLowerCase()}` : (kind || "limit"),
+        label: scope ? `${base} · ${scope}` : base,
+        used_percent: finiteNumber(row.percent),
+        resets_at_ms: resetsAtMs,
+        severity: nonEmptyString(row.severity),
+        active: row.is_active === true,
+      });
+    }
+    return windows;
+  }
+
+  const named = [
+    ["five_hour", "5-hour", 300],
+    ["seven_day", "Weekly", 10080],
+    ["seven_day_opus", "Weekly · Opus", 10080],
+    ["seven_day_sonnet", "Weekly · Sonnet", 10080],
+  ];
+  for (const [key, label, minutes] of named) {
+    const window = rateLimits[key];
+    if (!window || typeof window !== "object") continue;
+    add({ id: key, label, used_percent: finiteNumber(window.utilization), resets_at_ms: isoToMs(window.resets_at), window_minutes: minutes });
+  }
+  for (const window of Array.isArray(rateLimits.model_scoped) ? rateLimits.model_scoped : []) {
+    const name = nonEmptyString(window?.display_name);
+    if (!name) continue;
+    add({ id: `model_scoped:${name.toLowerCase()}`, label: `Weekly · ${name}`, used_percent: finiteNumber(window.utilization), resets_at_ms: isoToMs(window.resets_at) });
+  }
+  return windows;
+}
+
+// Extra usage amounts arrive in minor units of `currency` (cents for USD).
+function claudeExtraUsage(extra) {
+  if (!extra || typeof extra !== "object") return null;
+  const currency = nonEmptyString(extra.currency);
+  const places = Number.isInteger(extra.decimal_places) && extra.decimal_places >= 0 && extra.decimal_places <= 6 ? extra.decimal_places : 2;
+  const scale = currency ? 10 ** places : 1;
+  const amount = (value) => (finiteNumber(value) === null ? null : value / scale);
+  const enabled = typeof extra.is_enabled === "boolean" ? extra.is_enabled : null;
+  return {
+    label: "Extra usage",
+    enabled,
+    used: amount(extra.used_credits),
+    limit: amount(extra.monthly_limit),
+    currency,
+    used_percent: finiteNumber(extra.utilization),
+    note: enabled === false ? humanizeKey(extra.disabled_reason) : null,
+  };
+}
+
+// Signed out, the SDK reports `tokenSource: "none"` on a first-party lane. A
+// signed-in subscription may omit tokenSource entirely, so only an explicit
+// "none" with no other credential or plan counts, and only when the usage
+// read itself has no plan data.
+function claudeAccountSignedOut(info) {
+  if (!info || typeof info !== "object" || info.tokenSource !== "none") return false;
+  if (info.apiProvider && info.apiProvider !== "firstParty") return false;
+  return !nonEmptyString(info.apiKeySource) && !nonEmptyString(info.subscriptionType);
+}
+
+// The account's display name ("Claude Ultra") beats the usage read's id ("max").
+function claudeAccountPlan(info) {
+  const name = nonEmptyString(info?.subscriptionType);
+  return name ? name.replace(/^Claude\s+/i, "") || name : null;
+}
+
+function normalizeClaudeUsage(read) {
+  if (read?.timedOut) return { status: "error", message: `Claude did not answer within ${CLAUDE_USAGE_TIMEOUT_MS / 1000} s.` };
+  const signedOut = claudeAccountSignedOut(read?.account);
+  const notSignedIn = { status: "not_signed_in", message: "Sign in to Claude Code to see plan limits." };
+  if (read?.missing) return signedOut ? notSignedIn : { status: "error", message: "This Claude Agent SDK has no usage read." };
+  const usage = read?.usage;
+  if (!usage || typeof usage !== "object") {
+    if (signedOut) return notSignedIn;
+    return { status: "error", message: read?.failure ? `Claude usage read failed: ${oneLine(read.failure)}` : "Claude returned no usage data." };
+  }
+  const plan = claudeAccountPlan(read?.account) ?? claudePlanLabel(usage.subscription_type);
+  const limits = usage.rate_limits;
+  if (!limits || typeof limits !== "object") {
+    if (signedOut) return notSignedIn;
+    if (usage.rate_limits_available === false) {
+      return { status: "unavailable", plan, message: "Plan limits apply to Claude subscription sign-ins, not API keys or cloud providers." };
+    }
+    return { status: "error", plan, message: "Claude could not load plan limits right now." };
+  }
+  const windows = claudeUsageWindows(limits);
+  const result = { status: "ok", plan, windows, credits: claudeExtraUsage(limits.extra_usage) };
+  if (windows.length === 0) result.message = "Claude reported no limit windows for this account.";
+  return result;
+}
+
+// Reads usage and account info on an already-started query. Never throws.
+async function readClaudeUsage(query, { skipBehaviors }) {
+  const read = query?.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET;
+  const account = typeof query?.accountInfo === "function"
+    ? query.accountInfo().then((info) => info, () => null)
+    : Promise.resolve(null);
+  if (typeof read !== "function") return { usage: null, missing: true, account: await account };
+  let usage = null;
+  let failure = null;
+  try {
+    usage = await read.call(query, skipBehaviors ? { skipBehaviors: true } : undefined);
+  } catch (err) {
+    failure = err?.message ?? String(err);
+  }
+  return { usage, failure, account: await account };
+}
+
+// The Usage view's read: no prompt is ever sent (the idle prompt stream never
+// yields) and no session is persisted.
+async function handleClaudeUsage(sdk, request) {
+  const { query, close } = idleClaudeQuery(sdk, { pathToClaudeCodeExecutable: pathToClaudeCodeExecutable(request), cwd: request.cwd ?? undefined });
+  let timer;
+  const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve(USAGE_TIMED_OUT), CLAUDE_USAGE_TIMEOUT_MS); });
+  try {
+    const read = await Promise.race([readClaudeUsage(query, { skipBehaviors: true }), timeout]);
+    write({ type: "result", usage: normalizeClaudeUsage(read === USAGE_TIMED_OUT ? { timedOut: true } : read) });
+  } finally {
+    clearTimeout(timer);
+    close();
+  }
 }
 
 function addClaudeBehaviorRows(lines, usage) {
@@ -1341,13 +1505,8 @@ async function handleClaudeUsageSlashCommand(sdk, request) {
   let usage = null;
   let contextUsage = null;
   try {
-    if (typeof query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET === "function") {
-      try {
-        usage = await query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET();
-      } catch {
-        usage = null;
-      }
-    }
+    // Same read as the Usage view, plus the local behaviors scan.
+    usage = (await readClaudeUsage(query, { skipBehaviors: false })).usage;
     if (typeof query.getContextUsage === "function") {
       try {
         contextUsage = await query.getContextUsage();
@@ -1584,6 +1743,8 @@ async function dispatchClaude(request) {
   switch (request.command) {
     case "auth":
       return handleClaudeAuth(sdk, request);
+    case "usage":
+      return handleClaudeUsage(sdk, request);
     case "list_models":
       return handleClaudeListModels(sdk, request);
     case "list_threads":

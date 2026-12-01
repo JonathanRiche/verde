@@ -28,6 +28,9 @@ test {
     _ = @import("runtime/ssh_tunnel_supervisor.zig");
     _ = @import("runtime/thread_binding.zig");
     _ = @import("runtime/log.zig");
+    // The web gateway's remote-runtime router (built into verde-web, whose own
+    // test root cannot reach another module's tests).
+    _ = @import("web_runtime.zig");
     _ = @import("terminal/terminal.zig");
     _ = @import("state/browser_controller.zig");
     _ = @import("state/browser_runtime_access.zig");
@@ -48,6 +51,7 @@ test {
     _ = @import("state/provider_controller.zig");
     _ = @import("state/provider_setup.zig");
     _ = @import("state/remote_access.zig");
+    _ = @import("state/provider_usage.zig");
     _ = @import("state/remote_setup_terminal.zig");
     _ = @import("state/remote_auth_probe.zig");
     _ = @import("state/remote_github.zig");

@@ -8966,6 +8966,7 @@ pub const AppState = struct {
     pub const selectSettingsNewChatModel = settings_controller.selectSettingsNewChatModel;
     pub const selectSettingsNewChatReasoning = settings_controller.selectSettingsNewChatReasoning;
     pub const startUpdateCheck = settings_controller.startUpdateCheck;
+    pub const refreshProviderUsage = settings_controller.refreshProviderUsage;
     pub const startAutomaticUpdateCheck = settings_controller.startAutomaticUpdateCheck;
     pub const pollUpdateCheck = settings_controller.pollUpdateCheck;
     pub const installAvailableUpdate = settings_controller.installAvailableUpdate;
@@ -17382,6 +17383,7 @@ pub const AppState = struct {
         self.finishTranscriptHydrationWorker();
         runtime_log.diagnostic("AppState.deinit transcript hydration finished", .{});
         self.settings_controller.phone.deinit();
+        self.settings_controller.usage.deinit();
         self.settings_controller.remote_access.deinit();
         self.settings_controller.update.deinit();
         self.settings_controller.package_update_probe.deinit();

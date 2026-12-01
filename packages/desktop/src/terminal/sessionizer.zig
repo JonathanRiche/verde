@@ -38,6 +38,7 @@ const chat_links = @import("../daemon/chat_links.zig");
 const companions = @import("../daemon/companions.zig");
 const schedules = @import("../daemon/schedules.zig");
 const voice = @import("../daemon/voice.zig");
+const provider_usage = @import("../daemon/provider_usage.zig");
 const attachment_store = @import("../daemon/attachment_store.zig");
 const companion_roster = @import("../state/companion_roster.zig");
 const browser_history = @import("../daemon/browser_history.zig");
@@ -3276,6 +3277,7 @@ pub const Daemon = struct {
         if (std.mem.eql(u8, method, headless.attachment_protocol.METHOD_CHAT_ATTACHMENT_COMMIT)) return try self.chatAttachmentCommitResponse(id_value, params);
         if (std.mem.eql(u8, method, "provider.models.list")) return try self.providerModelsListResponse(id_value, params);
         if (std.mem.eql(u8, method, headless.providers_protocol.METHOD_PROVIDERS_STATUS)) return try self.providerStatusResponse(id_value, params);
+        if (std.mem.eql(u8, method, headless.providers_protocol.METHOD_PROVIDERS_USAGE)) return try self.providersUsageResponse(id_value, params);
         if (std.mem.eql(u8, method, headless.providers_protocol.METHOD_PROVIDER_AUTH_STATUS)) return try self.providerAuthStatusResponse(id_value, params);
         if (std.mem.eql(u8, method, headless.providers_protocol.METHOD_PROVIDER_THREADS_LIST)) return try self.providerThreadsListResponse(id_value, params);
         if (std.mem.eql(u8, method, headless.providers_protocol.METHOD_PROVIDER_THREAD_SYNC)) return try self.providerThreadSyncResponse(id_value, params);
@@ -10001,6 +10003,29 @@ pub const Daemon = struct {
     /// deadline-bounded `--version` probe. Authentication stays unknown until
     /// each adapter has a cancellable probe. Login and install run in a
     /// terminal under the daemon user's HOME.
+    // Turn-free plan usage for every installed provider; see daemon/provider_usage.zig.
+    fn providersUsageResponse(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+        const request: headless.providers_protocol.UsageRequest = switch (params) {
+            .null => .{},
+            .object => blk: {
+                var parsed = parseDaemonParams(headless.providers_protocol.UsageRequest, self.allocator, params) catch
+                    return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid provider usage request");
+                defer parsed.deinit();
+                break :blk parsed.value;
+            },
+            else => return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "params must be an object or null"),
+        };
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        const providers = provider_usage.daemonService().collect(arena_state.allocator(), request.refresh) catch |err|
+            return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_PROVIDER_UNAVAILABLE, @errorName(err));
+        return try okValueResponse(self.allocator, id_value, headless.providers_protocol.UsageResult{
+            .runtime_id = self.runtime_id,
+            .generated_at_ms = nowMs(),
+            .providers = providers,
+        });
+    }
+
     fn providerStatusResponse(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
         if (params != .null and params != .object) {
             return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "params must be an object or null");
@@ -14186,6 +14211,9 @@ fn methodRunsUnlocked(method: []const u8) bool {
         // touches no daemon state, so never hold lockDaemon around filesystem I/O.
         std.mem.eql(u8, method, "provider.models.list") or
         std.mem.eql(u8, method, headless.providers_protocol.METHOD_PROVIDERS_STATUS) or
+        // Usage reads run providers on their own threads with a deadline and
+        // touch no daemon state.
+        std.mem.eql(u8, method, headless.providers_protocol.METHOD_PROVIDERS_USAGE) or
         std.mem.eql(u8, method, headless.providers_protocol.METHOD_PROVIDER_AUTH_STATUS) or
         std.mem.eql(u8, method, headless.providers_protocol.METHOD_PROVIDER_THREADS_LIST) or
         std.mem.eql(u8, method, headless.providers_protocol.METHOD_PROVIDER_THREAD_READ) or

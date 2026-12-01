@@ -359,3 +359,85 @@ pub const StatusResult = struct {
     probed_at_ms: i64,
     providers: []const ProviderStatus,
 };
+
+/// Plan usage and limit windows for every installed provider, read without
+/// running a model turn. Numbers are only ever what the provider reported.
+pub const METHOD_PROVIDERS_USAGE: []const u8 = "providers.usage";
+
+/// `refresh` skips the daemon's short cache; a read already in flight is
+/// joined rather than repeated.
+pub const UsageRequest = struct {
+    refresh: bool = false,
+};
+
+/// Per-provider outcome. A string on the wire so an older client tolerates a
+/// newer state; unknown values should render like `error`.
+pub const UsageStatus = struct {
+    /// Limits read; `windows` may still be empty when the plan reports none.
+    pub const ok = "ok";
+    pub const not_signed_in = "not_signed_in";
+    /// Verde has no turn-free way to read this provider's limits.
+    pub const not_supported = "not_supported";
+    /// Signed in, but this account has no plan limits to show (API key,
+    /// cloud provider, ...); `message` says why.
+    pub const unavailable = "unavailable";
+    pub const @"error" = "error";
+};
+
+/// One rolling or fixed limit window as the provider reported it.
+pub const UsageWindow = struct {
+    /// Stable provider key (`five_hour`, `weekly_all`, `primary`, ...).
+    id: []const u8,
+    /// Display label: "5-hour", "Weekly", "Weekly · Fable".
+    label: []const u8,
+    /// 0-100 share of the window used, as reported. Null when unknown.
+    used_percent: ?f64 = null,
+    /// Unix milliseconds when the window resets.
+    resets_at_ms: ?i64 = null,
+    /// Window length when the provider states it.
+    window_minutes: ?i64 = null,
+    /// Provider's own reading (`normal`, `warning`, `critical`) when it sends
+    /// one; clients grade only when this is null, and label that as theirs.
+    severity: ?[]const u8 = null,
+    /// The provider's headline window, if it picks one.
+    active: bool = false,
+};
+
+/// Extra usage / credits, only when the provider exposes them.
+pub const UsageCredits = struct {
+    label: []const u8,
+    enabled: ?bool = null,
+    /// Amounts in major units of `currency` (credits when `currency` is null).
+    used: ?f64 = null,
+    limit: ?f64 = null,
+    balance: ?f64 = null,
+    currency: ?[]const u8 = null,
+    used_percent: ?f64 = null,
+    unlimited: bool = false,
+    /// One-line provider detail (e.g. why extra usage is off).
+    note: ?[]const u8 = null,
+};
+
+pub const ProviderUsage = struct {
+    /// `provider_types.Provider` tag name.
+    provider: []const u8,
+    label: []const u8,
+    status: []const u8,
+    /// One line for non-ok states, or a caveat on ok ones.
+    message: ?[]const u8 = null,
+    /// Plan or tier as the provider names it ("Max", "Plus").
+    plan: ?[]const u8 = null,
+    windows: []const UsageWindow = &.{},
+    credits: ?UsageCredits = null,
+    /// When this provider's numbers were read (Unix ms); 0 when never.
+    fetched_at_ms: i64 = 0,
+    /// True when a refresh failed or timed out and these are the last good
+    /// numbers.
+    stale: bool = false,
+};
+
+pub const UsageResult = struct {
+    runtime_id: []const u8,
+    generated_at_ms: i64,
+    providers: []const ProviderUsage,
+};

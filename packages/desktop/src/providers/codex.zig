@@ -476,6 +476,31 @@ pub const Client = struct {
         };
     }
 
+    /// Turn-free plan usage payloads as the app-server returned them, owned
+    /// by `allocator`. `account` is null when `account/read` failed; rate
+    /// limits are required.
+    pub const UsagePayloads = struct {
+        rate_limits: []u8,
+        account: ?[]u8,
+    };
+
+    pub fn readUsagePayloadsAlloc(self: *Client, allocator: std.mem.Allocator) !UsagePayloads {
+        try self.ensureConnected();
+        const rate = try self.callRpcForResultAlloc("account/rateLimits/read", @as(?u8, null));
+        defer self.allocator.free(rate);
+        const maybe_account = self.callRpcForResultAlloc("account/read", .{}) catch |err| blk: {
+            runtime_log.diagnostic("codex.readUsagePayloads account unavailable: {s}", .{@errorName(err)});
+            break :blk null;
+        };
+        defer if (maybe_account) |account| self.allocator.free(account);
+        const rate_copy = try allocator.dupe(u8, rate);
+        errdefer allocator.free(rate_copy);
+        return .{
+            .rate_limits = rate_copy,
+            .account = if (maybe_account) |account| try allocator.dupe(u8, account) else null,
+        };
+    }
+
     fn runGoalSlashCommand(
         self: *Client,
         allocator: std.mem.Allocator,
@@ -2796,10 +2821,10 @@ fn appendRateLimitBlock(writer: anytype, limits: std.json.Value, wrote_header: *
     }
 
     if (getObjectField(limits, "primary")) |primary| {
-        try appendWindowLimit(writer, label, "5h", primary);
+        try appendWindowLimit(writer, label, slashWindowLabel(primary, "5h"), primary);
     }
     if (getObjectField(limits, "secondary")) |secondary| {
-        try appendWindowLimit(writer, label, "weekly", secondary);
+        try appendWindowLimit(writer, label, slashWindowLabel(secondary, "weekly"), secondary);
     }
     if (getObjectField(limits, "credits")) |credits| {
         if (getOptionalObjectBool(credits, "unlimited") == true) {
@@ -2822,6 +2847,18 @@ fn appendWindowLimit(writer: anytype, label: []const u8, window_label: []const u
         try writer.print(")", .{});
     }
     try writer.print("\n", .{});
+}
+
+/// Codex names windows by their stated length; `primary` is not always the
+/// 5-hour one (a weekly-only plan reports its weekly window as primary).
+fn slashWindowLabel(window: std.json.Value, fallback: []const u8) []const u8 {
+    const minutes = getOptionalObjectInteger(window, "windowDurationMins") orelse return fallback;
+    return switch (minutes) {
+        5 * 60 => "5h",
+        24 * 60 => "daily",
+        7 * 24 * 60 => "weekly",
+        else => fallback,
+    };
 }
 
 fn isDefaultCodexLimit(limits: std.json.Value) bool {
@@ -5313,4 +5350,16 @@ test "child transcript entries cap oversized tool output" {
     defer parsed.deinit();
     const parsed_output = getOptionalObjectString(parsed.value, "output").?;
     try std.testing.expect(parsed_output.len < output.len);
+}
+
+test "codex /usage labels windows by their stated length, not their slot" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try appendRateLimitsSummary(std.testing.allocator, &out.writer,
+        \\{"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":1,"windowDurationMins":10080},"secondary":{"usedPercent":30}}}}
+    );
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "• Codex weekly: 99% left") != null);
+    // No stated length keeps the historical slot name.
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "• Codex weekly: 70% left") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "5h") == null);
 }
