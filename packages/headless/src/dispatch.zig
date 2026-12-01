@@ -89,6 +89,8 @@ const MUTATING_METHODS = [_][]const u8{
     "git.changes.push",
     "git.changes.pull_push",
     "git.changes.pr_create",
+    "git.changes.pr_merge",
+    "git.changes.pr_ready",
     // Owner-only access administration. Lists are included because they
     // transactionally prune bounded terminal records before replying.
     access_protocol.METHOD_DAEMON_PAIRING_GRANT_CREATE,

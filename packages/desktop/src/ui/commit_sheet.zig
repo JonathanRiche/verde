@@ -1,7 +1,9 @@
 //! "Commit changes" dialog for one chat's git changes, plus the header's
 //! default-branch confirmation ("Commit & push to main?") and the "Create
 //! pull request" variant of the dialog (same chrome, focus model and message
-//! field; the PR URL ends up in the field, read-only, to select and copy).
+//! field). Once a PR exists the dialog shows its state, a checks list (rows
+//! open their details page), the PR and check links read-only in the field
+//! to select and copy, Send failures to chat, and a merge step.
 //!
 //! The dialog shows the branch, a plain list of the files about to be
 //! committed (Edit switches to per-file and per-hunk ticks with an inline
@@ -45,7 +47,25 @@ pub const Control = enum(u8) {
     /// Pull request result: open the PR in the browser / copy its link.
     pr_open,
     pr_copy,
+    /// Pull request status: refresh, draft the failures, merge step, ready.
+    pr_refresh,
+    pr_send_failures,
+    pr_merge_open,
+    pr_merge_back,
+    pr_merge_confirm,
+    pr_ready,
+    /// Merge method choices (one Tab stop; arrows move the selection).
+    pr_method_0,
+    pr_method_1,
+    pr_method_2,
+    pr_delete_branch,
+    pr_auto_merge,
+    pr_override,
 };
+
+/// Check rows of the pull request sheet hit as `commit_sheet_control` with
+/// this base plus the row index (kept clear of `Control` ordinals).
+pub const PR_CHECK_INDEX_BASE: usize = 1 << 12;
 
 // Geometry tokens (CSS px, scaled at use).
 const MODAL_MIN_W_CSS: f32 = 480.0;
@@ -694,6 +714,7 @@ fn prGeometry(sheet: *const Sheet, width: f32, height: f32) PrGeometry {
 
 /// Hits and Tab stops in visual order: the field (and ↻), then the footer.
 fn registerPrHits(state: *runtime.AppState, sheet: *Sheet, width: f32, height: f32, queue_hit: QueueHit) void {
+    if (sheet.phase == .result) return registerPrStatusHits(state, sheet, width, height, queue_hit);
     const geo = prGeometry(sheet, width, height);
     focus_list = .{};
     focus_list_max_scroll = 0.0;
@@ -749,6 +770,7 @@ fn registerPrHits(state: *runtime.AppState, sheet: *Sheet, width: f32, height: f
 
 /// Renders the Create pull request dialog.
 fn renderPr(state: *runtime.AppState, sheet: *Sheet, width: f32, height: f32) void {
+    if (sheet.phase == .result) return renderPrStatus(state, sheet, width, height);
     const geo = prGeometry(sheet, width, height);
     const modal = geo.modal;
     const full: palette.Rect = .{ .x = 0, .y = 0, .w = width, .h = height };
@@ -871,6 +893,555 @@ fn drawPrMessageSection(state: *runtime.AppState, sheet: *Sheet, geo: *const PrG
 }
 
 // ------------------------------------------------------------------
+// Pull request status: checks and merge (sheet kind `.pull_request`, phase
+// `.result`)
+// ------------------------------------------------------------------
+
+const PR_STATUS_SUBTITLE = "Checks and merging for this chat's pull request. Links are in the box below to select and copy.";
+/// Card: headline, PR title, branch line, state line.
+const PR_STATUS_CARD_H_CSS: f32 = 98.0;
+/// Below this window height the subtitle goes and the card keeps only the
+/// headline and state line, so the merge step and footer still fit.
+const PR_COMPACT_BELOW_CSS: f32 = 600.0;
+const PR_STATUS_CARD_COMPACT_H_CSS: f32 = 56.0;
+const PR_SECTION_GAP_CSS: f32 = 12.0;
+const PR_CHECKS_HEAD_H_CSS: f32 = 26.0;
+const PR_CHECK_ROW_H_CSS: f32 = 26.0;
+/// Check rows shown before the list scrolls; short windows show fewer.
+const PR_MAX_CHECK_ROWS: usize = 6;
+const PR_DETAILS_LINES: f32 = 3.0;
+const PR_LABEL_ROW_H_CSS: f32 = 20.0;
+const PR_CHIP_H_CSS: f32 = 30.0;
+const PR_OPTION_ROW_H_CSS: f32 = 28.0;
+const PR_NOTE_H_CSS: f32 = 36.0;
+const PR_MESSAGE_H_CSS: f32 = 34.0;
+const PR_DOT_CSS: f32 = 8.0;
+const PR_LOCAL_NOTE = "Your local branches and checkout stay as they are.";
+
+const PrFooterButton = struct {
+    control: Control,
+    label: []const u8,
+    short: []const u8,
+    rect: palette.Rect = .{},
+    primary: bool = false,
+    enabled: bool = true,
+};
+
+const PrStatusGeometry = struct {
+    /// Short window: no subtitle, two-line card.
+    compact: bool = false,
+    modal: palette.Rect = .{},
+    title_y: f32 = 0.0,
+    subtitle: palette.Rect = .{},
+    card: palette.Rect = .{},
+    // Checks view.
+    checks_head: palette.Rect = .{},
+    refresh: palette.Rect = .{},
+    list: palette.Rect = .{},
+    details_label_y: f32 = 0.0,
+    copy: palette.Rect = .{},
+    details: palette.Rect = .{},
+    // Merge step.
+    method_label_y: f32 = 0.0,
+    chips: [3]palette.Rect = [_]palette.Rect{.{}} ** 3,
+    chip_count: usize = 0,
+    delete_row: palette.Rect = .{},
+    auto_row: palette.Rect = .{},
+    note: ?palette.Rect = null,
+    override_row: ?palette.Rect = null,
+    local_note: palette.Rect = .{},
+    /// Error, outcome notice, or why the last refresh failed.
+    message: ?palette.Rect = null,
+    footer: [5]PrFooterButton = undefined,
+    footer_count: usize = 0,
+
+    fn footerButtons(self: *const PrStatusGeometry) []const PrFooterButton {
+        return self.footer[0..self.footer_count];
+    }
+};
+
+fn prStatusMessage(sheet: *const Sheet) ?struct { text: []const u8, ok: bool } {
+    if (sheet.error_len > 0) return .{ .text = sheet.errorText(), .ok = false };
+    if (sheet.pr.notice_len > 0) return .{ .text = sheet.pr.noticeText(), .ok = true };
+    // A failed refresh while older facts are shown (no facts: in the list).
+    if (sheet.pr.status_error_len > 0 and sheet.pr.status != null) return .{ .text = sheet.pr.statusError(), .ok = false };
+    return null;
+}
+
+fn prMergeViewFor(buf: []u8, sheet: *const Sheet) git_changes.MergeView {
+    const status = sheet.pr.statusValue() orelse return .{ .can_merge = false, .note = "Loading the pull request\u{2026}" };
+    return git_changes.prMergeView(buf, status, sheet.pr.auto_merge, sheet.pr.override_checks);
+}
+
+fn prAutoMergeAllowed(sheet: *const Sheet) bool {
+    const status = sheet.pr.statusValue() orelse return false;
+    const options = status.merge_options orelse return false;
+    return options.auto_merge_allowed;
+}
+
+/// Footer, left to right: Done (or Back), Send failures to chat, Open in
+/// browser, then the primary (Merge…, Mark ready, or the merge itself).
+fn prStatusFooter(state: *runtime.AppState, sheet: *const Sheet, out: *[5]PrFooterButton) usize {
+    const running = sheet.running();
+    if (sheet.pr.merge_step) {
+        var note_buf: [200]u8 = undefined;
+        const view = prMergeViewFor(&note_buf, sheet);
+        out[0] = .{ .control = .pr_merge_back, .label = "Back", .short = "Back", .enabled = !running };
+        const label: []const u8 = if (sheet.pr.merging) "Merging\u{2026}" else if (sheet.pr.auto_merge) "Turn on auto-merge" else "Merge pull request";
+        out[1] = .{ .control = .pr_merge_confirm, .label = label, .short = if (sheet.pr.merging) "Merging\u{2026}" else "Merge", .primary = true, .enabled = view.can_merge and !running and !sheet.pr.status_loading };
+        return 2;
+    }
+    var count: usize = 0;
+    out[count] = .{ .control = .cancel, .label = "Done", .short = "Done", .enabled = !running };
+    count += 1;
+    const status = sheet.pr.statusValue();
+    if (status) |value| if (git_changes.parseRollup(value.checks.rollup) == .failing) {
+        const sending = state.prSheetSending();
+        out[count] = .{
+            .control = .pr_send_failures,
+            .label = if (sending) "Collecting logs\u{2026}" else "Send failures to chat",
+            .short = if (sending) "Collecting\u{2026}" else "Send to chat",
+            .enabled = !sending and !running,
+        };
+        count += 1;
+    };
+    const state_name: []const u8 = if (status) |value| value.state else "";
+    const open = std.mem.eql(u8, state_name, "open");
+    const draft = std.mem.eql(u8, state_name, "draft");
+    out[count] = .{ .control = .pr_open, .label = "Open in browser", .short = "Open", .primary = !open and !draft };
+    count += 1;
+    if (open) {
+        out[count] = .{ .control = .pr_merge_open, .label = "Merge\u{2026}", .short = "Merge\u{2026}", .primary = true, .enabled = !running };
+        count += 1;
+    } else if (draft) {
+        const label: []const u8 = if (sheet.pr.readying) "Marking ready\u{2026}" else "Mark ready";
+        out[count] = .{ .control = .pr_ready, .label = label, .short = label, .primary = true, .enabled = !running };
+        count += 1;
+    }
+    return count;
+}
+
+fn prStatusGeometry(state: *runtime.AppState, sheet: *Sheet, width: f32, height: f32) PrStatusGeometry {
+    var geo: PrStatusGeometry = .{};
+    const edge = scaled(MODAL_EDGE_CSS);
+    const modal_w = modalWidth(width, MODAL_MIN_W_CSS, MODAL_MAX_W_CSS);
+    const pad = scaled(PAD_CSS);
+    const inner_w = modal_w - pad * 2.0;
+    geo.compact = height < scaled(PR_COMPACT_BELOW_CSS);
+    var subtitle_lines: [6]Line = undefined;
+    const subtitle_count = @max(wrapLines(PR_STATUS_SUBTITLE, scaled(SMALL_FONT_CSS), inner_w, &subtitle_lines), 1);
+    const subtitle_h: f32 = if (geo.compact) 0.0 else scaled(SMALL_FONT_CSS) * 1.3 * @as(f32, @floatFromInt(subtitle_count));
+    const title_h = scaled(24.0);
+    const card_h = scaled(if (geo.compact) PR_STATUS_CARD_COMPACT_H_CSS else PR_STATUS_CARD_H_CSS);
+    const gap = scaled(PR_SECTION_GAP_CSS);
+    const footer_h = scaled(20.0) + scaled(BUTTON_H_CSS);
+    const message_h: f32 = if (prStatusMessage(sheet) != null) scaled(8.0) + scaled(PR_MESSAGE_H_CSS) else 0.0;
+    const subtitle_gap: f32 = if (geo.compact) scaled(6.0) else scaled(14.0);
+    const head_h = pad * 2.0 + title_h + subtitle_h + subtitle_gap + card_h + gap;
+    const row_h = scaled(PR_CHECK_ROW_H_CSS);
+    const line_h = messageLineHeight();
+    const field_pad = scaled(MESSAGE_PAD_CSS) * 2.0;
+    const label_row = scaled(PR_LABEL_ROW_H_CSS);
+
+    // Natural body height; on short windows the details box, then the
+    // checks list, give up lines (never below one).
+    var rows: f32 = 1.0;
+    var detail_lines: f32 = PR_DETAILS_LINES;
+    var view_note = false;
+    var view_override = false;
+    var body_h: f32 = 0.0;
+    if (sheet.pr.merge_step) {
+        var note_buf: [200]u8 = undefined;
+        const view = prMergeViewFor(&note_buf, sheet);
+        view_note = view.note != null;
+        view_override = view.needs_override;
+        body_h = label_row + scaled(6.0) + scaled(PR_CHIP_H_CSS) + scaled(8.0) + scaled(PR_OPTION_ROW_H_CSS) * 2.0 +
+            (if (view_note) scaled(PR_NOTE_H_CSS) else 0.0) +
+            (if (view_override) scaled(PR_OPTION_ROW_H_CSS) else 0.0) + label_row;
+    } else {
+        const items: usize = if (sheet.pr.statusValue()) |status| status.checks.items.len else 0;
+        rows = @floatFromInt(@max(@min(items, PR_MAX_CHECK_ROWS), 1));
+        const fixed = scaled(PR_CHECKS_HEAD_H_CSS) + gap + label_row + scaled(6.0) + field_pad;
+        const room = height - edge * 2.0 - head_h - fixed - message_h - footer_h;
+        if (room < rows * row_h + detail_lines * line_h) {
+            detail_lines = @max(@floor((room - rows * row_h) / line_h), 1.0);
+            if (room < rows * row_h + detail_lines * line_h) rows = @max(@floor((room - detail_lines * line_h) / row_h), 1.0);
+        }
+        body_h = fixed + rows * row_h + detail_lines * line_h;
+    }
+    const natural_h = head_h + body_h + message_h + footer_h;
+    const modal_h = @min(natural_h, @max(height - edge * 2.0, scaled(200.0)));
+    geo.modal = .{ .x = (width - modal_w) * 0.5, .y = (height - modal_h) * 0.5, .w = modal_w, .h = modal_h };
+    const inner_x = geo.modal.x + pad;
+    geo.title_y = geo.modal.y + pad;
+    var y = geo.title_y + title_h;
+    geo.subtitle = .{ .x = inner_x, .y = y, .w = inner_w, .h = subtitle_h };
+    y += subtitle_h + subtitle_gap;
+    geo.card = .{ .x = inner_x, .y = y, .w = inner_w, .h = card_h };
+    y += card_h + gap;
+
+    if (sheet.pr.merge_step) {
+        geo.method_label_y = y;
+        y += label_row + scaled(6.0);
+        const methods: []const []const u8 = if (sheet.pr.statusValue()) |status| git_changes.prMergeMethods(status) else &.{};
+        geo.chip_count = @min(methods.len, geo.chips.len);
+        var x = inner_x;
+        for (methods[0..geo.chip_count], 0..) |method, index| {
+            const w = buttonWidth(git_changes.prMethodLabel(method));
+            geo.chips[index] = .{ .x = x, .y = y, .w = w, .h = scaled(PR_CHIP_H_CSS) };
+            x += w + scaled(6.0);
+        }
+        y += scaled(PR_CHIP_H_CSS) + scaled(8.0);
+        geo.delete_row = .{ .x = inner_x, .y = y, .w = inner_w, .h = scaled(PR_OPTION_ROW_H_CSS) };
+        y += scaled(PR_OPTION_ROW_H_CSS);
+        geo.auto_row = .{ .x = inner_x, .y = y, .w = inner_w, .h = scaled(PR_OPTION_ROW_H_CSS) };
+        y += scaled(PR_OPTION_ROW_H_CSS);
+        if (view_note) {
+            geo.note = .{ .x = inner_x, .y = y + scaled(4.0), .w = inner_w, .h = scaled(PR_NOTE_H_CSS) - scaled(4.0) };
+            y += scaled(PR_NOTE_H_CSS);
+        }
+        if (view_override) {
+            geo.override_row = .{ .x = inner_x, .y = y, .w = inner_w, .h = scaled(PR_OPTION_ROW_H_CSS) };
+            y += scaled(PR_OPTION_ROW_H_CSS);
+        }
+        geo.local_note = .{ .x = inner_x, .y = y + scaled(2.0), .w = inner_w, .h = label_row };
+        y += label_row;
+    } else {
+        geo.checks_head = .{ .x = inner_x, .y = y, .w = inner_w, .h = scaled(PR_CHECKS_HEAD_H_CSS) };
+        const regen = scaled(REGEN_CSS);
+        geo.refresh = .{ .x = inner_x + inner_w - regen, .y = y + (geo.checks_head.h - regen) * 0.5, .w = regen, .h = regen };
+        y += geo.checks_head.h;
+        geo.list = .{ .x = inner_x, .y = y, .w = inner_w, .h = rows * row_h };
+        y += geo.list.h + gap;
+        geo.details_label_y = y;
+        const copy_w = buttonWidth("Copy link") - scaled(12.0);
+        geo.copy = .{ .x = inner_x + inner_w - copy_w, .y = y - scaled(3.0), .w = copy_w, .h = label_row + scaled(4.0) };
+        y += label_row + scaled(6.0);
+        geo.details = .{ .x = inner_x, .y = y, .w = inner_w, .h = detail_lines * line_h + field_pad };
+        y += geo.details.h;
+    }
+    if (message_h > 0.0) geo.message = .{ .x = inner_x, .y = y + scaled(8.0), .w = inner_w, .h = scaled(PR_MESSAGE_H_CSS) };
+
+    // Footer, laid out from the right; long labels shorten when they don't fit.
+    geo.footer_count = prStatusFooter(state, sheet, &geo.footer);
+    const button_h = scaled(BUTTON_H_CSS);
+    const footer_y = geo.modal.y + geo.modal.h - pad - button_h;
+    const button_gap = scaled(BUTTON_GAP_CSS);
+    var total: f32 = 0.0;
+    for (geo.footer[0..geo.footer_count]) |button| total += buttonWidth(button.label) + button_gap;
+    const shorten = total - button_gap > inner_w;
+    var right = inner_x + inner_w;
+    var index = geo.footer_count;
+    while (index > 0) {
+        index -= 1;
+        const button = &geo.footer[index];
+        if (shorten) button.label = button.short;
+        const w = buttonWidth(button.label);
+        button.rect = .{ .x = right - w, .y = footer_y, .w = w, .h = button_h };
+        right -= w + button_gap;
+    }
+    return geo;
+}
+
+fn prCheckRowRect(list: palette.Rect, index: usize, scroll: f32) palette.Rect {
+    const row_h = scaled(PR_CHECK_ROW_H_CSS);
+    return .{ .x = list.x, .y = list.y + @as(f32, @floatFromInt(index)) * row_h - scroll, .w = list.w, .h = row_h };
+}
+
+fn clampPrScroll(sheet: *Sheet, list: palette.Rect) f32 {
+    const items: usize = if (sheet.pr.statusValue()) |status| status.checks.items.len else 0;
+    const max_scroll = @max(@as(f32, @floatFromInt(items)) * scaled(PR_CHECK_ROW_H_CSS) - list.h, 0.0);
+    sheet.scroll_y = theme.clampf(sheet.scroll_y, 0.0, max_scroll);
+    return max_scroll;
+}
+
+/// Hits and Tab stops in visual order: refresh, check rows (one list group),
+/// the link box and Copy link, or the merge step's choices; then the footer.
+fn registerPrStatusHits(state: *runtime.AppState, sheet: *Sheet, width: f32, height: f32, queue_hit: QueueHit) void {
+    const geo = prStatusGeometry(state, sheet, width, height);
+    focus_list = geo.list;
+    focus_list_max_scroll = if (sheet.pr.merge_step) 0.0 else clampPrScroll(sheet, geo.list);
+    focus_list_scroll_at_pass = sheet.scroll_y;
+    const running = sheet.running();
+    queue_hit(state, .{ .x = 0, .y = 0, .w = width, .h = height }, if (running) .modal_block else .modal_dismiss, 0);
+    queue_hit(state, geo.modal, .modal_block, 0);
+    const control = Action.commit_sheet_control;
+    if (sheet.pr.merge_step) {
+        if (!running) {
+            // Method choices: one Tab stop on the selected chip.
+            for (geo.chips[0..geo.chip_count], 0..) |chip, index| {
+                const ordinal = @intFromEnum(Control.pr_method_0) + index;
+                queue_hit(state, chip, control, ordinal);
+                if (index == sheet.pr.method_index) recordStop(control, ordinal, chip, .choices);
+            }
+            queue_hit(state, geo.delete_row, control, @intFromEnum(Control.pr_delete_branch));
+            recordStop(control, @intFromEnum(Control.pr_delete_branch), geo.delete_row, .single);
+            if (prAutoMergeAllowed(sheet)) {
+                queue_hit(state, geo.auto_row, control, @intFromEnum(Control.pr_auto_merge));
+                recordStop(control, @intFromEnum(Control.pr_auto_merge), geo.auto_row, .single);
+            }
+            if (geo.override_row) |row| {
+                queue_hit(state, row, control, @intFromEnum(Control.pr_override));
+                recordStop(control, @intFromEnum(Control.pr_override), row, .single);
+            }
+        }
+    } else {
+        queue_hit(state, geo.refresh, control, @intFromEnum(Control.pr_refresh));
+        recordStop(control, @intFromEnum(Control.pr_refresh), geo.refresh, .single);
+        if (sheet.pr.statusValue()) |status| {
+            for (status.checks.items, 0..) |_, index| {
+                // Stops keep the unclipped rect so focus can scroll a row in.
+                const rect = prCheckRowRect(geo.list, index, sheet.scroll_y);
+                recordStop(control, PR_CHECK_INDEX_BASE + index, rect, .list);
+                if (intersect(rect, geo.list)) |shown| queue_hit(state, shown, control, PR_CHECK_INDEX_BASE + index);
+            }
+        }
+        recordStop(.commit_sheet_message_input, 0, geo.details, .single);
+        queue_hit(state, geo.details, .commit_sheet_message_input, 0);
+        state.modal_text_input_rect = geo.details;
+        state.modal_text_input_font_size = scaled(MESSAGE_FONT_CSS);
+        queue_hit(state, geo.copy, control, @intFromEnum(Control.pr_copy));
+        recordStop(control, @intFromEnum(Control.pr_copy), geo.copy, .single);
+    }
+    for (geo.footerButtons()) |button| {
+        if (!button.enabled) continue;
+        queue_hit(state, button.rect, control, @intFromEnum(button.control));
+        recordStop(control, @intFromEnum(button.control), button.rect, .footer);
+    }
+}
+
+/// Renders the pull request's state, checks and merge step.
+fn renderPrStatus(state: *runtime.AppState, sheet: *Sheet, width: f32, height: f32) void {
+    const geo = prStatusGeometry(state, sheet, width, height);
+    const modal = geo.modal;
+    const full: palette.Rect = .{ .x = 0, .y = 0, .w = width, .h = height };
+
+    // Chrome: scrim, card, border (as the commit dialog).
+    roundedRect(state, full, theme.scrim(0.68), 0.0, full);
+    roundedRect(state, modal, theme.COLOR_PANEL, scaled(MODAL_RADIUS_CSS), full);
+    border(state, modal, theme.withAlpha(theme.borderMuted(), 110), scaled(MODAL_RADIUS_CSS), scaled(1.0), full);
+    var title_buf: [64]u8 = undefined;
+    const title: []const u8 = if (sheet.pr.pullRequest()) |pr|
+        (if (sheet.pr.merge_step) std.fmt.bufPrint(&title_buf, "Merge pull request #{d}", .{pr.number}) catch "Merge pull request" else std.fmt.bufPrint(&title_buf, "Pull request #{d}", .{pr.number}) catch "Pull request")
+    else
+        "Pull request";
+    labelText(state, .{ .x = geo.subtitle.x, .y = geo.title_y, .w = geo.subtitle.w, .h = scaled(22.0) }, title, theme.COLOR_WHITE, scaled(TITLE_FONT_CSS), .ui_bold, modal);
+    if (!geo.compact) labelWrapped(state, geo.subtitle, PR_STATUS_SUBTITLE, theme.COLOR_TEXT_MUTED, scaled(SMALL_FONT_CSS), modal);
+
+    const card_radius = scaled(CARD_RADIUS_CSS);
+    roundedRect(state, geo.card, theme.sink(theme.COLOR_PANEL_ALT, 0.03), card_radius, modal);
+    border(state, geo.card, theme.COLOR_PANEL_MUTED, card_radius, scaled(1.0), modal);
+    drawPrStatusCard(state, sheet, geo.card, geo.compact);
+
+    if (sheet.pr.merge_step) drawPrMergeStep(state, sheet, &geo) else drawPrChecks(state, sheet, &geo);
+    if (geo.message) |rect| if (prStatusMessage(sheet)) |message| {
+        labelWrapped(state, rect, message.text, if (message.ok) theme.success() else theme.COLOR_YELLOW, scaled(SMALL_FONT_CSS), modal);
+    };
+    for (geo.footerButtons()) |button| {
+        if (button.primary) drawActionButton(state, button.rect, button.label, button.enabled, modal) else drawSecondaryButton(state, button.rect, button.label, button.enabled, modal);
+    }
+    drawFocusRing(state, full, null);
+}
+
+/// Card: outcome headline (just created) or the PR number, its title, the
+/// branch line and GitHub's state line (compact: headline and state line).
+fn drawPrStatusCard(state: *runtime.AppState, sheet: *const Sheet, card: palette.Rect, compact: bool) void {
+    const pad = scaled(CARD_PAD_X_CSS);
+    const x = card.x + pad;
+    const w = card.w - pad * 2.0;
+    const body = scaled(BODY_FONT_CSS);
+    const small = scaled(SMALL_FONT_CSS);
+    var y = card.y + scaled(10.0);
+    var buf: [320]u8 = undefined;
+    var trunc: [320]u8 = undefined;
+    const pr = sheet.pr.pullRequest() orelse return cardMessage(state, card, "Loading the pull request\u{2026}", theme.COLOR_TEXT_SUBTLE);
+    const headline = if (sheet.pr.value() != null)
+        git_changes.prOutcomeTitle(&buf, pr, sheet.pr.existing)
+    else
+        std.fmt.bufPrint(&buf, "Pull request #{d}", .{pr.number}) catch "Pull request";
+    labelText(state, .{ .x = x, .y = y, .w = w, .h = body * 1.3 }, truncatedLabelRole(&trunc, headline, w, body, .ui_bold), theme.COLOR_WHITE, body, .ui_bold, card);
+    y += scaled(22.0);
+    const status = sheet.pr.statusValue();
+    if (compact) return drawPrStateLine(state, status, x, y, w, card);
+    if (pr.title.len > 0) labelText(state, .{ .x = x, .y = y, .w = w, .h = small * 1.3 }, truncatedLabel(&trunc, pr.title, w, small), theme.COLOR_TEXT_MUTED, small, .ui, card);
+    y += scaled(20.0);
+    const branch_line: []const u8 = if (status) |value|
+        std.fmt.bufPrint(&buf, "{s} \u{2192} {s} \u{00B7} {s}", .{ value.head, value.base, value.repository }) catch value.head
+    else if (sheet.pr.value()) |value|
+        std.fmt.bufPrint(&buf, "{s} \u{2192} {s} \u{00B7} {s}", .{ value.branch, value.base, value.repository }) catch value.branch
+    else
+        "";
+    if (branch_line.len > 0) labelText(state, .{ .x = x, .y = y, .w = w, .h = small * 1.3 }, truncatedLabel(&trunc, branch_line, w, small), theme.COLOR_TEXT_SUBTLE, small, .ui, card);
+    y += scaled(18.0);
+    drawPrStateLine(state, status, x, y, w, card);
+}
+
+fn drawPrStateLine(state: *runtime.AppState, status: ?git_changes.PrStatusResult, x: f32, y: f32, w: f32, card: palette.Rect) void {
+    const value = status orelse return;
+    const small = scaled(SMALL_FONT_CSS);
+    var line_buf: [160]u8 = undefined;
+    var trunc: [320]u8 = undefined;
+    const line = git_changes.prStatusLine(&line_buf, value);
+    const conflict = std.mem.eql(u8, value.mergeable, "conflicting");
+    const color = if (conflict) theme.COLOR_YELLOW else if (std.mem.eql(u8, value.state, "merged")) theme.success() else theme.COLOR_TEXT_MUTED;
+    labelText(state, .{ .x = x, .y = y, .w = w, .h = small * 1.3 }, truncatedLabel(&trunc, line, w, small), color, small, .ui, card);
+}
+
+fn rollupColor(rollup: git_changes.Rollup) [4]f32 {
+    return switch (rollup) {
+        .failing => theme.danger(),
+        .pending => theme.warning(),
+        .passing => theme.success(),
+        .none => theme.COLOR_TEXT_SUBTLE,
+    };
+}
+
+fn checkColor(check_state: []const u8) [4]f32 {
+    if (std.mem.eql(u8, check_state, "fail") or std.mem.eql(u8, check_state, "cancel")) return theme.danger();
+    if (std.mem.eql(u8, check_state, "pass")) return theme.success();
+    if (std.mem.eql(u8, check_state, "pending")) return theme.warning();
+    return theme.COLOR_TEXT_SUBTLE;
+}
+
+/// Checks: header with the rollup and ↻, the rows (click opens the check's
+/// page), then the read-only link box with Copy link.
+fn drawPrChecks(state: *runtime.AppState, sheet: *Sheet, geo: *const PrStatusGeometry) void {
+    const modal = geo.modal;
+    const small = scaled(SMALL_FONT_CSS);
+    const body = scaled(BODY_FONT_CSS);
+    const head = geo.checks_head;
+    const text_y = head.y + (head.h - small * 1.25) * 0.5;
+    const label = "Checks";
+    const label_w = text_measure.textWidth(.ui_bold, small, label);
+    labelText(state, .{ .x = head.x, .y = text_y, .w = label_w + scaled(2.0), .h = small * 1.25 }, label, theme.COLOR_WHITE, small, .ui_bold, modal);
+    const status = sheet.pr.statusValue();
+    var summary_buf: [128]u8 = undefined;
+    var trunc: [320]u8 = undefined;
+    const summary: []const u8 = if (sheet.pr.status_loading and status == null) "Loading\u{2026}" else if (status) |value| git_changes.prChecksSummary(&summary_buf, value.checks) else "";
+    const summary_color = if (status) |value| rollupColor(git_changes.parseRollup(value.checks.rollup)) else theme.COLOR_TEXT_SUBTLE;
+    const summary_x = head.x + label_w + scaled(10.0);
+    const summary_max = @max(geo.refresh.x - summary_x - scaled(84.0), 0.0);
+    labelText(state, .{ .x = summary_x, .y = text_y, .w = summary_max + scaled(2.0), .h = small * 1.25 }, truncatedLabel(&trunc, summary, summary_max, small), summary_color, small, .ui, modal);
+    if (sheet.pr.status_loading and status != null) {
+        const refreshing = "Refreshing\u{2026}";
+        const refreshing_w = text_measure.textWidth(.ui, small, refreshing);
+        labelText(state, .{ .x = geo.refresh.x - refreshing_w - scaled(6.0), .y = text_y, .w = refreshing_w + scaled(2.0), .h = small * 1.25 }, refreshing, theme.COLOR_TEXT_SUBTLE, small, .ui, modal);
+    }
+    const refresh_hovered = pointInRect(state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y, geo.refresh);
+    if (refresh_hovered) roundedRect(state, geo.refresh, controlHoverSurface(), scaled(6.0), modal);
+    const icon_font = scaled(14.0);
+    labelText(state, .{
+        .x = geo.refresh.x + (geo.refresh.w - icon_font) * 0.5,
+        .y = geo.refresh.y + (geo.refresh.h - icon_font * 1.25) * 0.5,
+        .w = icon_font + scaled(2.0),
+        .h = icon_font * 1.25,
+    }, "\u{EB37}", if (sheet.pr.status_loading) theme.COLOR_TEXT_SUBTLE else theme.COLOR_TEXT_MUTED, icon_font, .icon, modal);
+
+    // Rows (or one line saying why there are none).
+    const list = geo.list;
+    roundedRect(state, list, theme.sink(theme.COLOR_PANEL_ALT, 0.03), scaled(8.0), modal);
+    const value = status orelse {
+        const text = if (sheet.pr.status_error_len > 0) sheet.pr.statusError() else "Loading checks\u{2026}";
+        labelText(state, .{ .x = list.x + scaled(10.0), .y = list.y + (scaled(PR_CHECK_ROW_H_CSS) - small * 1.25) * 0.5, .w = list.w - scaled(20.0), .h = small * 1.25 }, truncatedLabel(&trunc, text, list.w - scaled(20.0), small), if (sheet.pr.status_error_len > 0) theme.COLOR_YELLOW else theme.COLOR_TEXT_SUBTLE, small, .ui, list);
+        drawPrDetails(state, sheet, geo);
+        return;
+    };
+    _ = clampPrScroll(sheet, list);
+    if (value.checks.items.len == 0) {
+        const text = if (std.mem.eql(u8, value.checks.rollup, "none")) "No checks reported for this pull request." else "";
+        labelText(state, .{ .x = list.x + scaled(10.0), .y = list.y + (scaled(PR_CHECK_ROW_H_CSS) - small * 1.25) * 0.5, .w = list.w - scaled(20.0), .h = small * 1.25 }, text, theme.COLOR_TEXT_SUBTLE, small, .ui, list);
+    }
+    const mx = state.transcript_controller.palette_mouse_x;
+    const my = state.transcript_controller.palette_mouse_y;
+    for (value.checks.items, 0..) |check, index| {
+        const rect = prCheckRowRect(list, index, sheet.scroll_y);
+        if (rect.y + rect.h < list.y or rect.y > list.y + list.h) continue;
+        if (pointInRect(mx, my, rect) and pointInRect(mx, my, list) and check.link.len > 0) roundedRect(state, rect, controlHoverSurface(), scaled(6.0), list);
+        const dot = scaled(PR_DOT_CSS);
+        roundedRect(state, .{ .x = rect.x + scaled(10.0), .y = rect.y + (rect.h - dot) * 0.5, .w = dot, .h = dot }, checkColor(check.state), dot * 0.5, list);
+        const state_label = git_changes.prCheckStateLabel(check.state);
+        const state_w = text_measure.textWidth(.ui, small, state_label);
+        const right = rect.x + rect.w - scaled(10.0);
+        labelText(state, .{ .x = right - state_w, .y = rect.y + (rect.h - small * 1.25) * 0.5, .w = state_w + scaled(2.0), .h = small * 1.25 }, state_label, checkColor(check.state), small, .ui, list);
+        const name_x = rect.x + scaled(26.0);
+        const name_max = @max(right - state_w - scaled(12.0) - name_x, 0.0);
+        const name = truncatedLabel(&trunc, check.name, name_max, body);
+        const name_w = text_measure.textWidth(.ui, body, name);
+        labelText(state, .{ .x = name_x, .y = rect.y + (rect.h - body * 1.25) * 0.5, .w = name_w + scaled(2.0), .h = body * 1.25 }, name, theme.COLOR_WHITE, body, .ui, list);
+        if (check.workflow.len > 0 and name_w + scaled(8.0) < name_max) {
+            var workflow_buf: [160]u8 = undefined;
+            const workflow = truncatedLabel(&workflow_buf, check.workflow, name_max - name_w - scaled(8.0), small);
+            labelText(state, .{ .x = name_x + name_w + scaled(8.0), .y = rect.y + (rect.h - small * 1.25) * 0.5, .w = name_max - name_w, .h = small * 1.25 }, workflow, theme.COLOR_TEXT_SUBTLE, small, .ui, list);
+        }
+    }
+    drawPrDetails(state, sheet, geo);
+}
+
+fn drawPrDetails(state: *runtime.AppState, sheet: *Sheet, geo: *const PrStatusGeometry) void {
+    const modal = geo.modal;
+    const small = scaled(SMALL_FONT_CSS);
+    const label_h = scaled(PR_LABEL_ROW_H_CSS);
+    const text_y = geo.details_label_y + (label_h - small * 1.25) * 0.5;
+    const label = "Links";
+    const label_w = text_measure.textWidth(.ui_bold, small, label);
+    labelText(state, .{ .x = geo.details.x, .y = text_y, .w = label_w + scaled(2.0), .h = small * 1.25 }, label, theme.COLOR_WHITE, small, .ui_bold, modal);
+    const copy_hovered = pointInRect(state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y, geo.copy);
+    if (copy_hovered) roundedRect(state, geo.copy, controlHoverSurface(), scaled(6.0), modal);
+    centeredLabel(state, geo.copy, "Copy link", theme.COLOR_TEXT_MUTED, small, modal);
+    drawMessageField(state, sheet, geo.details);
+}
+
+/// Merge step: method choices, delete branch, auto-merge, the guard-rail
+/// note with "Merge anyway" when checks fail or run, and the local note.
+fn drawPrMergeStep(state: *runtime.AppState, sheet: *Sheet, geo: *const PrStatusGeometry) void {
+    const modal = geo.modal;
+    const small = scaled(SMALL_FONT_CSS);
+    const label_h = scaled(PR_LABEL_ROW_H_CSS);
+    const label = "Merge method";
+    labelText(state, .{ .x = geo.card.x, .y = geo.method_label_y + (label_h - small * 1.25) * 0.5, .w = geo.card.w, .h = small * 1.25 }, label, theme.COLOR_WHITE, small, .ui_bold, modal);
+    const status = sheet.pr.statusValue() orelse return;
+    const methods = git_changes.prMergeMethods(status);
+    const enabled = !sheet.running();
+    for (geo.chips[0..geo.chip_count], 0..) |chip, index| {
+        const selected = index == sheet.pr.method_index;
+        const text = git_changes.prMethodLabel(methods[index]);
+        if (selected) {
+            roundedRect(state, chip, theme.accent(), scaled(7.0), modal);
+            centeredLabel(state, chip, text, theme.foregroundOn(theme.accent()), scaled(BODY_FONT_CSS), modal);
+        } else {
+            drawSecondaryButton(state, chip, text, enabled, modal);
+        }
+    }
+    drawPrOption(state, geo.delete_row, "Delete the branch on GitHub after merging", sheet.pr.delete_branch, enabled, modal);
+    if (prAutoMergeAllowed(sheet)) {
+        drawPrOption(state, geo.auto_row, "Merge automatically once the checks pass (auto-merge)", sheet.pr.auto_merge, enabled, modal);
+    } else {
+        const note: []const u8 = if (status.merge_options == null) "Auto-merge: couldn't read this repository's settings." else "Auto-merge is off for this repository (GitHub repository settings).";
+        labelText(state, .{ .x = geo.auto_row.x, .y = geo.auto_row.y + (geo.auto_row.h - small * 1.25) * 0.5, .w = geo.auto_row.w, .h = small * 1.25 }, note, theme.COLOR_TEXT_SUBTLE, small, .ui, modal);
+    }
+    var note_buf: [200]u8 = undefined;
+    const view = prMergeViewFor(&note_buf, sheet);
+    if (geo.note) |rect| if (view.note) |text| {
+        const color = if (view.blocked or view.needs_override) theme.COLOR_YELLOW else theme.COLOR_TEXT_MUTED;
+        labelWrapped(state, rect, text, color, small, modal);
+    };
+    if (geo.override_row) |row| drawPrOption(state, row, "Merge anyway", sheet.pr.override_checks, enabled, modal);
+    labelText(state, .{ .x = geo.local_note.x, .y = geo.local_note.y, .w = geo.local_note.w, .h = small * 1.25 }, PR_LOCAL_NOTE, theme.COLOR_TEXT_SUBTLE, small, .ui, modal);
+}
+
+fn drawPrOption(state: *runtime.AppState, row: palette.Rect, label: []const u8, ticked: bool, enabled: bool, clip: palette.Rect) void {
+    const hovered = enabled and pointInRect(state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y, row);
+    if (hovered) roundedRect(state, row, controlHoverSurface(), scaled(6.0), clip);
+    const column: palette.Rect = .{ .x = row.x, .y = row.y, .w = scaled(CHECK_COLUMN_CSS), .h = row.h };
+    drawCheckbox(state, column, if (ticked) .all else .none, clip);
+    const body = scaled(BODY_FONT_CSS);
+    var trunc: [200]u8 = undefined;
+    const x = column.x + column.w + scaled(4.0);
+    const max_w = @max(row.x + row.w - x, 0.0);
+    labelText(state, .{ .x = x, .y = row.y + (row.h - body * 1.25) * 0.5, .w = max_w + scaled(2.0), .h = body * 1.25 }, truncatedLabel(&trunc, label, max_w, body), if (enabled) theme.COLOR_WHITE else theme.COLOR_TEXT_SUBTLE, body, .ui, clip);
+}
+
+// ------------------------------------------------------------------
 // Hits
 // ------------------------------------------------------------------
 
@@ -974,6 +1545,7 @@ pub fn registerHits(state: *runtime.AppState, width: f32, height: f32, queue_hit
 
 /// Applies a `commit_sheet_control` hit.
 pub fn applyControl(state: *runtime.AppState, index: usize) void {
+    if (index >= PR_CHECK_INDEX_BASE) return state.prSheetOpenCheck(index - PR_CHECK_INDEX_BASE);
     if (index >= @typeInfo(Control).@"enum".fields.len) return;
     const control: Control = @enumFromInt(index);
     switch (control) {
@@ -990,6 +1562,16 @@ pub fn applyControl(state: *runtime.AppState, index: usize) void {
         .alternate => state.commitSheetCommitAlternate(),
         .pr_open => state.prSheetOpenUrl(),
         .pr_copy => state.prSheetCopyUrl(),
+        .pr_refresh => state.prSheetRefresh(),
+        .pr_send_failures => state.prSheetSendFailures(),
+        .pr_merge_open => state.prSheetBeginMerge(),
+        .pr_merge_back => state.prSheetCancelMerge(),
+        .pr_merge_confirm => state.prSheetConfirmMerge(),
+        .pr_ready => state.prSheetMarkReady(),
+        .pr_method_0, .pr_method_1, .pr_method_2 => state.prSheetSelectMethod(index - @intFromEnum(Control.pr_method_0)),
+        .pr_delete_branch => state.prSheetToggleMergeOption(.delete_branch),
+        .pr_auto_merge => state.prSheetToggleMergeOption(.auto_merge),
+        .pr_override => state.prSheetToggleMergeOption(.override_checks),
     }
 }
 
@@ -1025,6 +1607,18 @@ pub fn updateHover(state: *runtime.AppState, x: f32, y: f32) void {
 /// Scrolls the file list or the message field under the pointer.
 pub fn handleWheel(state: *runtime.AppState, width: f32, height: f32, x: f32, y: f32, wheel_y: f32) bool {
     const sheet = state.commitSheet() orelse return state.commitSheetOpen();
+    if (sheet.kind == .pull_request and sheet.phase == .result) {
+        const geo = prStatusGeometry(state, sheet, width, height);
+        if (!sheet.pr.merge_step and pointInRect(x, y, geo.list)) {
+            sheet.scroll_y -= wheel_y * scaled(PR_CHECK_ROW_H_CSS);
+            _ = clampPrScroll(sheet, geo.list);
+            state.markDirty();
+        } else if (!sheet.pr.merge_step and pointInRect(x, y, geo.details)) {
+            sheet.message_scroll_y = @max(0.0, sheet.message_scroll_y - wheel_y * messageLineHeight());
+            state.markDirty();
+        }
+        return true;
+    }
     if (sheet.kind == .pull_request) {
         const geo = prGeometry(sheet, width, height);
         if (geo.message_label_y != null and pointInRect(x, y, geo.message)) {
@@ -1063,7 +1657,9 @@ pub fn handleWheel(state: *runtime.AppState, width: f32, height: f32, x: f32, y:
 
 const Action = runtime.PaletteModalAction;
 
-const StopGroup = enum { single, list, footer };
+/// `choices`: grouped options behind one Tab stop (the selected one);
+/// Left/Right move the selection.
+const StopGroup = enum { single, list, footer, choices };
 
 const FocusStop = struct {
     action: Action,
@@ -1088,6 +1684,9 @@ var focus_ring_visible: bool = false;
 /// File list viewport and its scroll range from the last hit pass.
 var focus_list: palette.Rect = .{};
 var focus_list_max_scroll: f32 = 0.0;
+/// `sheet.scroll_y` when the stops were recorded (pull request check rows),
+/// so the ring follows keyboard scrolling before the next hit pass.
+var focus_list_scroll_at_pass: f32 = 0.0;
 
 fn beginFocusPass(owner: FocusOwner) void {
     focus_stop_count = 0;
@@ -1224,6 +1823,26 @@ fn activateStop(state: *runtime.AppState, stop: FocusStop) void {
     state.markDirty();
 }
 
+/// Left/Right in a choice group (merge methods): select the neighbour and
+/// keep focus on the selection, which is the group's only Tab stop.
+fn stepChoice(state: *runtime.AppState, stop: FocusStop, forward: bool) void {
+    focus_ring_visible = true;
+    if (stop.action != .commit_sheet_control) return;
+    const first = @intFromEnum(Control.pr_method_0);
+    const last = @intFromEnum(Control.pr_method_2);
+    if (stop.index < first or stop.index > last) return;
+    const current = stop.index - first;
+    const count = blk: {
+        const sheet = state.commitSheet() orelse return;
+        const status = sheet.pr.statusValue() orelse return;
+        break :blk git_changes.prMergeMethods(status).len;
+    };
+    const next = if (forward) @min(current + 1, count - 1) else current -| 1;
+    state.prSheetSelectMethod(next);
+    keyboard_focus = .{ .action = .commit_sheet_control, .index = first + next };
+    state.markDirty();
+}
+
 /// Left/Right on a file row collapses/expands its diff; Left on a hunk
 /// returns to its file.
 fn handleListHorizontal(state: *runtime.AppState, stop: FocusStop, expand: bool) void {
@@ -1277,6 +1896,7 @@ pub fn handleKeyDown(state: *runtime.AppState, event: *const palette.event.KeyEv
                     handleListHorizontal(state, stop, key == .right);
                     state.markDirty();
                 },
+                .choices => stepChoice(state, stop, key == .right),
                 .single => {},
             }
             return true;
@@ -1320,10 +1940,15 @@ fn drawFocusRing(state: *runtime.AppState, full: palette.Rect, layout: ?*const L
     if (stop.group == .list) {
         // Keys may have scrolled the list since the hit pass; place the ring
         // on the row as drawn this frame.
-        const current = layout orelse return;
         const sheet = state.commitSheet() orelse return;
-        rect = focusedRowRect(current, sheet, stop) orelse return;
-        clip = current.geo.list;
+        if (layout) |current| {
+            rect = focusedRowRect(current, sheet, stop) orelse return;
+            clip = current.geo.list;
+        } else {
+            // Pull request check rows: shift by the scroll since the pass.
+            rect.y += focus_list_scroll_at_pass - sheet.scroll_y;
+            clip = focus_list;
+        }
     }
     const ring_w = @max(1.0, @round(scaled(2.0)));
     const offset: f32 = if (stop.group == .list) -ring_w else ring_w;

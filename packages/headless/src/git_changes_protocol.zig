@@ -21,7 +21,10 @@
 //! - `git.changes.pr_prepare`     PrPrepareRequest -> PrPrepareResult    [repository:read]
 //! - `git.changes.pr_message`     PrMessageRequest -> PrMessageResult    [repository:read]
 //! - `git.changes.pr_create`      PrCreateRequest -> PrCreateResult      [chat:write + repository:read]
-//! - `config.commit.set`          ConfigCommitSetRequest -> ConfigCommitSnapshot [owner only, like config.ui.set]
+//! - `git.changes.pr_status`      PrStatusRequest -> PrStatusResult      [repository:read]
+//! - `git.changes.pr_merge`       PrMergeRequest -> PrMergeResult        [chat:write + repository:read]
+//! - `git.changes.pr_ready`       PrReadyRequest -> PrReadyResult        [chat:write + repository:read]
+//! - `config.commit.set`         ConfigCommitSetRequest -> ConfigCommitSnapshot [owner only, like config.ui.set]
 //!
 //! Committing and pushing a chat's own changes is a chat action, so the Chat
 //! pairing preset (chat:write + repository:read) may do it without general
@@ -112,8 +115,8 @@
 //! ## Pull requests (`git.changes.pr_*`)
 //!
 //! Opens a GitHub pull request for a chat's pushed feature branch with the
-//! GitHub CLI (`gh`) on the daemon host. Watching checks and merging are not
-//! part of this API.
+//! GitHub CLI (`gh`) on the daemon host, then reports its checks and merges
+//! it (see "Pull request status and merge" below).
 //! - Flow: `pr_prepare` (local branch checks, `gh` installed and signed in,
 //!   an already open PR for the branch, commits ahead and a fallback title
 //!   and body from them), then optionally `pr_message` (title and body
@@ -141,6 +144,53 @@
 //! - `RepoStatus.github` and `RepoStatus.ahead_of_default` (filled by
 //!   `git.changes.status` only) let clients decide when to offer the action
 //!   without a network call.
+//!
+//! ## Pull request status and merge (`pr_status`, `pr_merge`, `pr_ready`)
+//!
+//! - `pr_status` reads one PR: `number`, else the newest PR (any state) whose
+//!   head is the repository's current branch. `root` as in `pr_create`, else
+//!   the chat's route (first repository with a GitHub push remote). One
+//!   `gh pr view --json` call, plus `gh pr checks --json` only when the PR
+//!   has checks, so it is cheap enough to poll; `include_merge_options` adds
+//!   one `gh api graphql` call (allowed methods, auto-merge), and
+//!   `include_failure_logs` downloads failed Actions job logs (slow: only on
+//!   an explicit user action, never while polling).
+//! - Checks: gh's `bucket` per check (`pass`, `fail`, `pending`, `skipping`,
+//!   `cancel`); `rollup` is `failing` when any check failed or was
+//!   cancelled, else `pending` when any is running, else `passing` when any
+//!   exists, else `none`. `items` lists failing, pending, passing, then
+//!   skipped checks, at most `MAX_PR_CHECKS`; `omitted` counts the rest.
+//! - `failure_summary` (only while `rollup` is `failing`): a message ready to
+//!   draft into the chat composer for the user to send. It names each
+//!   failing check with its link, frames all CI text as untrusted data, and
+//!   with `include_failure_logs` adds up to `MAX_PR_FAILURE_LOGS` excerpts
+//!   of the failed steps' logs (`gh run view --job --log-failed`), each at
+//!   most `MAX_PR_LOG_EXCERPT_BYTES`, ANSI and control bytes stripped. The
+//!   daemon never sends it anywhere.
+//! - `pr_merge` re-reads the PR and refuses, before calling GitHub, when it
+//!   is merged or closed (`pr_closed`), a draft (`pr_draft`; `pr_ready`
+//!   marks it ready), conflicting or behind/blocked by branch rules
+//!   (`not_mergeable`), has failing checks (`checks_failing`) or running
+//!   checks without `auto` (`checks_pending`) unless `override_checks` (the
+//!   user's explicit "Merge anyway"), when `head_sha` no longer matches
+//!   (`pr_head_changed`; also enforced by GitHub via
+//!   `--match-head-commit`), when `method` is not allowed
+//!   (`merge_method_not_allowed`), or when `auto` is asked for a repository
+//!   without auto-merge (`auto_merge_unavailable`). `method` defaults to the
+//!   viewer's default method when allowed, else the first allowed of
+//!   squash, merge, rebase. `auto` on a PR that can merge now merges now.
+//! - `delete_branch` deletes only the remote head branch, through the REST
+//!   API after an immediate merge; the daemon never deletes local branches
+//!   or switches the checkout (`gh pr merge --delete-branch` would do both,
+//!   so it is not used). With `auto`, the repository's own "delete head
+//!   branches" setting decides.
+//! - `pr_merge` appends one UI-only transcript row like `pr_create`'s:
+//!   `message_id` `git-pr-merge-<unix_ms>-<nonce>`, body
+//!   `Merged pull request #<n>: <title>` (or `Turned on auto-merge for pull
+//!   request #<n>: <title>`) then the PR URL.
+//! - Errors add `no_pull_request` to the `pr_create` list; `gh_missing`,
+//!   `gh_unauthenticated` and `gh_failed` mean the same. Every `gh` call has
+//!   a finite timeout.
 
 pub const METHOD_SUMMARY: []const u8 = "git.changes.summary";
 pub const METHOD_REVIEW: []const u8 = "git.changes.review";
@@ -164,6 +214,18 @@ pub const METHOD_PR_PREPARE: []const u8 = "git.changes.pr_prepare";
 pub const METHOD_PR_MESSAGE: []const u8 = "git.changes.pr_message";
 /// `gh pr create` for the branch, or the PR already open for it.
 pub const METHOD_PR_CREATE: []const u8 = "git.changes.pr_create";
+/// State, checks and merge facts of one pull request; cheap enough to poll.
+pub const METHOD_PR_STATUS: []const u8 = "git.changes.pr_status";
+/// `gh pr merge` behind guard rails (draft, checks, mergeability).
+pub const METHOD_PR_MERGE: []const u8 = "git.changes.pr_merge";
+/// `gh pr ready`: marks a draft ready for review.
+pub const METHOD_PR_READY: []const u8 = "git.changes.pr_ready";
+
+/// `items` cap in `PrChecks`.
+pub const MAX_PR_CHECKS: usize = 30;
+/// Failed jobs whose log excerpt `failure_summary` includes.
+pub const MAX_PR_FAILURE_LOGS: usize = 3;
+pub const MAX_PR_LOG_EXCERPT_BYTES: usize = 3 * 1024;
 
 /// Pull request errors (see "Pull requests").
 pub const ERR_GH_MISSING: []const u8 = "gh_missing";
@@ -175,6 +237,16 @@ pub const ERR_NO_DEFAULT_BRANCH: []const u8 = "no_default_branch";
 pub const ERR_NOTHING_AHEAD: []const u8 = "nothing_ahead";
 pub const ERR_NOT_PUSHED: []const u8 = "not_pushed";
 pub const ERR_GH_FAILED: []const u8 = "gh_failed";
+/// Pull request status and merge errors (see "Pull request status and merge").
+pub const ERR_NO_PULL_REQUEST: []const u8 = "no_pull_request";
+pub const ERR_PR_CLOSED: []const u8 = "pr_closed";
+pub const ERR_PR_DRAFT: []const u8 = "pr_draft";
+pub const ERR_CHECKS_FAILING: []const u8 = "checks_failing";
+pub const ERR_CHECKS_PENDING: []const u8 = "checks_pending";
+pub const ERR_NOT_MERGEABLE: []const u8 = "not_mergeable";
+pub const ERR_PR_HEAD_CHANGED: []const u8 = "pr_head_changed";
+pub const ERR_MERGE_METHOD_NOT_ALLOWED: []const u8 = "merge_method_not_allowed";
+pub const ERR_AUTO_MERGE_UNAVAILABLE: []const u8 = "auto_merge_unavailable";
 
 /// Returned when a commit's frozen patch no longer applies. Re-open review.
 pub const ERR_CHANGED_SINCE_REVIEW: []const u8 = "changed_since_review";
@@ -647,6 +719,131 @@ pub const PrCreateResult = struct {
     existing: bool = false,
     /// UI-only transcript row id; null when none was written.
     transcript_message_id: ?[]const u8 = null,
+};
+
+/// Which pull request: `number` in `root` (a `PrPrepareResult.root` or
+/// `PrStatusResult.root`), else the current branch's newest PR. Without
+/// `root` the chat's route picks the repository, as in `PrPrepareRequest`.
+pub const PrStatusRequest = struct {
+    workspace_id: []const u8,
+    local_thread_id: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+    repository_id: ?[]const u8 = null,
+    relative_cwd: ?[]const u8 = null,
+    project_path: ?[]const u8 = null,
+    cwd: ?[]const u8 = null,
+    number: ?u32 = null,
+    /// Fill `merge_options` (one more gh call).
+    include_merge_options: bool = false,
+    /// Add failed job log excerpts to `failure_summary` (slow; user action only).
+    include_failure_logs: bool = false,
+};
+
+pub const PrCheck = struct {
+    name: []const u8,
+    /// Actions workflow name; empty for commit statuses and external apps.
+    workflow: []const u8 = "",
+    /// `pass`, `fail`, `pending`, `skipping` or `cancel`.
+    state: []const u8,
+    /// Details page (an Actions job, or a status's target URL); may be empty.
+    link: []const u8 = "",
+};
+
+pub const PrChecks = struct {
+    /// `none`, `pending`, `passing` or `failing`.
+    rollup: []const u8,
+    passed: u32 = 0,
+    /// Failed and cancelled checks.
+    failed: u32 = 0,
+    pending: u32 = 0,
+    skipped: u32 = 0,
+    /// Failing, pending, passing, then skipped; at most `MAX_PR_CHECKS`.
+    items: []const PrCheck = &.{},
+    /// Checks left out of `items` by the cap.
+    omitted: u32 = 0,
+};
+
+pub const PrMergeOptions = struct {
+    /// Allowed methods in display order, from `squash`, `merge`, `rebase`.
+    methods: []const []const u8 = &.{},
+    /// What `pr_merge` uses when `method` is null.
+    default_method: []const u8 = "squash",
+    /// The repository allows auto-merge (`pr_merge` with `auto`).
+    auto_merge_allowed: bool = false,
+    /// GitHub deletes head branches after a merge on its own.
+    delete_branch_on_merge: bool = false,
+};
+
+pub const PrStatusResult = struct {
+    root: []const u8,
+    /// `owner/repo` on GitHub.
+    repository: []const u8,
+    pull_request: PullRequest,
+    /// `open`, `draft`, `merged` or `closed`.
+    state: []const u8,
+    head: []const u8,
+    base: []const u8,
+    /// Head commit the checks ran on; echo it as `PrMergeRequest.head_sha`.
+    head_sha: []const u8 = "",
+    /// `mergeable`, `conflicting` or `unknown` (GitHub is still computing).
+    mergeable: []const u8 = "unknown",
+    /// GitHub's mergeStateStatus, lowercased (`clean`, `blocked`, `behind`,
+    /// `dirty`, `draft`, `has_hooks`, `unstable`, `unknown`).
+    merge_state: []const u8 = "unknown",
+    /// `approved`, `changes_requested`, `review_required`, or null.
+    review_decision: ?[]const u8 = null,
+    auto_merge_enabled: bool = false,
+    checks: PrChecks,
+    /// With `include_merge_options` (null if GitHub did not answer).
+    merge_options: ?PrMergeOptions = null,
+    /// Draft chat message about the failing checks (`rollup` `failing` only).
+    failure_summary: ?[]const u8 = null,
+};
+
+pub const PrMergeRequest = struct {
+    workspace_id: []const u8,
+    /// A `PrStatusResult.root`.
+    root: []const u8,
+    number: u32,
+    /// Chat that receives the transcript row.
+    local_thread_id: ?[]const u8 = null,
+    /// `merge`, `squash` or `rebase`; null for `PrMergeOptions.default_method`.
+    method: ?[]const u8 = null,
+    /// Delete the remote head branch after an immediate merge.
+    delete_branch: bool = false,
+    /// Merge when GitHub's requirements are met (auto-merge).
+    auto: bool = false,
+    /// The user chose "Merge anyway" over failing or running checks.
+    override_checks: bool = false,
+    /// The `PrStatusResult.head_sha` the user saw.
+    head_sha: ?[]const u8 = null,
+};
+
+pub const PrMergeResult = struct {
+    root: []const u8,
+    pull_request: PullRequest,
+    method: []const u8,
+    /// `merged` or `auto_merge_enabled`.
+    outcome: []const u8,
+    /// The remote head branch is gone (deleted here or by GitHub).
+    branch_deleted: bool = false,
+    /// Why `delete_branch` did not delete it; the merge itself succeeded.
+    branch_delete_error: ?[]const u8 = null,
+    /// UI-only transcript row id; null when none was written.
+    transcript_message_id: ?[]const u8 = null,
+};
+
+pub const PrReadyRequest = struct {
+    workspace_id: []const u8,
+    /// A `PrStatusResult.root`.
+    root: []const u8,
+    number: u32,
+    local_thread_id: ?[]const u8 = null,
+};
+
+pub const PrReadyResult = struct {
+    root: []const u8,
+    pull_request: PullRequest,
 };
 
 pub const ConfigCommitSetRequest = struct {

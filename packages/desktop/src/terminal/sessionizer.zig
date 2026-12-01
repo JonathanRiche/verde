@@ -23,6 +23,7 @@ const bang_commands = @import("../workspace/bang_commands.zig");
 const workspace_file_search = @import("../daemon/workspace_file_search.zig");
 const git_changes = @import("../daemon/git_changes.zig");
 const pull_request = @import("../daemon/pull_request.zig");
+const pull_request_status = @import("../daemon/pull_request_status.zig");
 const git_changes_protocol = headless.git_changes_protocol;
 const workspace_folders = @import("../workspace/folders.zig");
 const browser_cookie_import = @import("../daemon/browser_cookie_import.zig");
@@ -2664,6 +2665,8 @@ pub const Daemon = struct {
     file_search_indexes: workspace_file_search.IndexCache = .{},
     /// Per-chat git change attribution and open commit reviews.
     git_changes: GitChangesState,
+    /// Scripted GitHub CLI for pull request tests; null runs the real `gh`.
+    gh_runner_override: ?pull_request.Runner = null,
     /// Serializes workspace close with chat-turn admission. Taken before
     /// lockDaemon/store locks, never while holding them.
     workspace_lifecycle_mutex: ParkingMutex = .{},
@@ -3309,6 +3312,9 @@ pub const Daemon = struct {
         if (std.mem.eql(u8, method, git_changes_protocol.METHOD_PR_PREPARE)) return try gitChangesPrPrepareResponse(self, id_value, params);
         if (std.mem.eql(u8, method, git_changes_protocol.METHOD_PR_MESSAGE)) return try gitChangesPrMessageResponse(self, id_value, params);
         if (std.mem.eql(u8, method, git_changes_protocol.METHOD_PR_CREATE)) return try gitChangesPrCreateResponse(self, id_value, params);
+        if (std.mem.eql(u8, method, git_changes_protocol.METHOD_PR_STATUS)) return try gitChangesPrStatusResponse(self, id_value, params);
+        if (std.mem.eql(u8, method, git_changes_protocol.METHOD_PR_MERGE)) return try gitChangesPrMergeResponse(self, id_value, params);
+        if (std.mem.eql(u8, method, git_changes_protocol.METHOD_PR_READY)) return try gitChangesPrReadyResponse(self, id_value, params);
         if (std.mem.eql(u8, method, git_changes_protocol.METHOD_CONFIG_COMMIT_SET)) return try configCommitSetResponse(self, id_value, params);
         if (std.mem.eql(u8, method, store_protocol.METHOD_BROWSER_COOKIE_SOURCES_LIST)) return try browserCookieSourcesListResponse(self, id_value);
         if (std.mem.eql(u8, method, store_protocol.METHOD_BROWSER_COOKIE_DOMAINS_LIST)) return try browserCookieDomainsListResponse(self, id_value, params);
@@ -19020,33 +19026,10 @@ fn gitChangesPrCreateResponse(daemon: *Daemon, id_value: std.json.Value, params:
 
     // UI-only transcript row for a PR this request opened (format:
     // git_changes_protocol.zig, "Pull requests"), when the chat is idle.
-    var transcript_message_id: ?[]const u8 = null;
-    if (!created.existing) if (request.local_thread_id) |thread_id| if (gitChangesPinStore(daemon)) |service| {
-        defer _ = service.in_flight.fetchSub(1, .monotonic);
-        if (gitChangesThreadIdle(service, request.workspace_id, thread_id)) {
-            const body_text = try pull_request.rowBody(arena, created.pull_request, request.title);
-            const message_id = try std.fmt.allocPrint(arena, "git-pr-{d}-{d}", .{ nowMs(), daemon.git_changes.nonce.fetchAdd(1, .monotonic) });
-            const now = nowMs();
-            lockStoreService(service);
-            const written = service.store.appendMessage(.{
-                .mutation = .{ .request_key = message_id, .client_id = "daemon" },
-                .workspace_id = request.workspace_id,
-                .thread_id = thread_id,
-                .message = .{
-                    .message_id = message_id,
-                    .role = "system",
-                    .author = git_changes.ROW_AUTHOR,
-                    .body = body_text,
-                    .created_at_ms = now,
-                    .updated_at_ms = now,
-                },
-            });
-            service.mutex.unlock();
-            if (written) |_| {
-                transcript_message_id = message_id;
-            } else |err| log.warn("pull request transcript row failed err={s}", .{@errorName(err)});
-        }
-    };
+    const transcript_message_id: ?[]const u8 = if (created.existing)
+        null
+    else
+        try gitChangesPrAppendRow(daemon, arena, request.workspace_id, request.local_thread_id, "git-pr", try pull_request.rowBody(arena, created.pull_request, request.title));
     return try okValueResponse(allocator, id_value, git_changes_protocol.PrCreateResult{
         .root = request.root,
         .branch = branch.facts.branch orelse "",
@@ -19055,6 +19038,233 @@ fn gitChangesPrCreateResponse(daemon: *Daemon, id_value: std.json.Value, params:
         .existing = created.existing,
         .transcript_message_id = transcript_message_id,
     });
+}
+
+/// Appends a UI-only `git` transcript row to an idle chat (formats in
+/// git_changes_protocol.zig, "Pull requests"); returns its id, or null when
+/// there is no chat, store, or the chat is busy.
+fn gitChangesPrAppendRow(
+    daemon: *Daemon,
+    arena: std.mem.Allocator,
+    workspace_id: []const u8,
+    local_thread_id: ?[]const u8,
+    id_prefix: []const u8,
+    body_text: []const u8,
+) !?[]const u8 {
+    const thread_id = local_thread_id orelse return null;
+    const service = gitChangesPinStore(daemon) orelse return null;
+    defer _ = service.in_flight.fetchSub(1, .monotonic);
+    if (!gitChangesThreadIdle(service, workspace_id, thread_id)) return null;
+    const message_id = try std.fmt.allocPrint(arena, "{s}-{d}-{d}", .{ id_prefix, nowMs(), daemon.git_changes.nonce.fetchAdd(1, .monotonic) });
+    const now = nowMs();
+    lockStoreService(service);
+    const written = service.store.appendMessage(.{
+        .mutation = .{ .request_key = message_id, .client_id = "daemon" },
+        .workspace_id = workspace_id,
+        .thread_id = thread_id,
+        .message = .{
+            .message_id = message_id,
+            .role = "system",
+            .author = git_changes.ROW_AUTHOR,
+            .body = body_text,
+            .created_at_ms = now,
+            .updated_at_ms = now,
+        },
+    });
+    service.mutex.unlock();
+    _ = written catch |err| {
+        log.warn("pull request transcript row failed err={s}", .{@errorName(err)});
+        return null;
+    };
+    return message_id;
+}
+
+/// The GitHub CLI for the pull request handlers: the test script when one
+/// is installed, else the real `gh` (kept alive in `storage`). Null when gh
+/// cannot be set up (reported as `gh_missing`).
+fn gitChangesPrRunner(daemon: *Daemon, arena: std.mem.Allocator, storage: *?pull_request.Gh) !?pull_request.Runner {
+    if (daemon.gh_runner_override) |runner| return runner;
+    storage.* = pull_request.Gh.init(arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    return storage.*.?.runner();
+}
+
+/// The GitHub repository `root` pushes to, or why there is none.
+fn gitChangesPrGithubRepo(git: *git_changes.Git, root: []const u8) !union(enum) { ok: pull_request.GithubRepo, failed: pull_request.Failure } {
+    const url = git_changes.pushRemoteUrl(git, root) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
+    if (url) |value| if (pull_request.parseGithubRemote(value)) |repo| return .{ .ok = repo };
+    return .{ .failed = .{ .code = git_changes_protocol.ERR_NOT_GITHUB, .message = if (url == null) "This repository has no remote on GitHub." else "This repository's remote is not on GitHub." } };
+}
+
+/// `git.changes.pr_status`: the PR's state and checks. Read-only: one or
+/// two gh calls (plus the optional merge settings and failed-job logs), no
+/// daemon lock held, so clients may poll it.
+fn gitChangesPrStatusResponse(daemon: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+    const allocator = daemon.allocator;
+    var parsed = parseDaemonParams(git_changes_protocol.PrStatusRequest, allocator, params) catch
+        return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid pull request status request");
+    defer parsed.deinit();
+    const request = parsed.value;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var git = git_changes.Git.init(arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return try gitChangesPrGitUnavailable(allocator, id_value),
+    };
+    defer git.deinit();
+    // The request's root, else the chat's repositories (first on GitHub).
+    const roots: []const []const u8 = if (request.root) |root| blk: {
+        if (!try gitChangesPrRootKnown(daemon, arena, request.workspace_id, root)) {
+            return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "unknown repository for this workspace");
+        }
+        const single = try arena.alloc([]const u8, 1);
+        single[0] = root;
+        break :blk single;
+    } else blk: {
+        const thread_id = request.local_thread_id orelse
+            return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "pull request status needs a root or a chat");
+        break :blk (try gitChangesPrRoots(daemon, arena, &git, .{
+            .workspace_id = request.workspace_id,
+            .local_thread_id = thread_id,
+            .repository_id = request.repository_id,
+            .relative_cwd = request.relative_cwd,
+            .project_path = request.project_path,
+            .cwd = request.cwd,
+        })) orelse &.{};
+    };
+    var picked: ?struct { root: []const u8, repo: pull_request.GithubRepo } = null;
+    var first_failure: ?pull_request.Failure = null;
+    for (roots) |root| switch (try gitChangesPrGithubRepo(&git, root)) {
+        .ok => |repo| {
+            picked = .{ .root = root, .repo = repo };
+            break;
+        },
+        .failed => |failure| if (first_failure == null) {
+            first_failure = failure;
+        },
+    };
+    const target = picked orelse return try gitChangesPrFailureResponse(allocator, id_value, first_failure orelse .{
+        .code = git_changes_protocol.ERR_NOT_GITHUB,
+        .message = "This chat has no git repository.",
+    });
+
+    var gh_storage: ?pull_request.Gh = null;
+    defer if (gh_storage) |*gh| gh.deinit();
+    const runner = (try gitChangesPrRunner(daemon, arena, &gh_storage)) orelse
+        return try gitChangesPrFailureResponse(allocator, id_value, pull_request.gh_missing);
+    const number: u32 = request.number orelse number: {
+        const branch_result = git.run(target.root, &.{ "symbolic-ref", "-q", "--short", "HEAD" }, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return try gitChangesPrGitUnavailable(allocator, id_value),
+        };
+        const branch = std.mem.trim(u8, branch_result.stdout, " \t\r\n");
+        if (!branch_result.ok() or branch.len == 0) {
+            return try gitChangesPrFailureResponse(allocator, id_value, try pull_request.problemFailure(arena, .detached_head, .{}));
+        }
+        switch (try pull_request_status.findNumber(runner, arena, target.root, target.repo, branch)) {
+            .ok => |value| break :number value,
+            .failed => |failure| return try gitChangesPrFailureResponse(allocator, id_value, failure),
+        }
+    };
+    const status = switch (try pull_request_status.fetchStatus(runner, arena, target.root, target.repo, number, .{
+        .include_merge_options = request.include_merge_options,
+        .include_failure_logs = request.include_failure_logs,
+    })) {
+        .ok => |value| value,
+        .failed => |failure| return try gitChangesPrFailureResponse(allocator, id_value, failure),
+    };
+    return try okValueResponse(allocator, id_value, try status.result(arena, target.root, target.repo));
+}
+
+/// `git.changes.pr_merge`: guard rails and the merge live in
+/// daemon/pull_request_status.zig; this resolves the repository and writes
+/// the transcript row. The local checkout is never touched.
+fn gitChangesPrMergeResponse(daemon: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+    const allocator = daemon.allocator;
+    var parsed = parseDaemonParams(git_changes_protocol.PrMergeRequest, allocator, params) catch
+        return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid pull request merge request");
+    defer parsed.deinit();
+    const request = parsed.value;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    if (!try gitChangesPrRootKnown(daemon, arena, request.workspace_id, request.root)) {
+        return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "unknown repository for this workspace");
+    }
+    var git = git_changes.Git.init(arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return try gitChangesPrGitUnavailable(allocator, id_value),
+    };
+    defer git.deinit();
+    const repo = switch (try gitChangesPrGithubRepo(&git, request.root)) {
+        .ok => |value| value,
+        .failed => |failure| return try gitChangesPrFailureResponse(allocator, id_value, failure),
+    };
+    var gh_storage: ?pull_request.Gh = null;
+    defer if (gh_storage) |*gh| gh.deinit();
+    const runner = (try gitChangesPrRunner(daemon, arena, &gh_storage)) orelse
+        return try gitChangesPrFailureResponse(allocator, id_value, pull_request.gh_missing);
+    const merged = switch (try pull_request_status.merge(runner, arena, request.root, repo, .{
+        .number = request.number,
+        .method = request.method,
+        .delete_branch = request.delete_branch,
+        .auto = request.auto,
+        .override_checks = request.override_checks,
+        .head_sha = request.head_sha,
+    })) {
+        .ok => |value| value,
+        .failed => |failure| return try gitChangesPrFailureResponse(allocator, id_value, failure),
+    };
+    const transcript_message_id = try gitChangesPrAppendRow(daemon, arena, request.workspace_id, request.local_thread_id, "git-pr-merge", try pull_request_status.mergeRowBody(arena, merged.pull_request, merged.auto));
+    return try okValueResponse(allocator, id_value, git_changes_protocol.PrMergeResult{
+        .root = request.root,
+        .pull_request = merged.pull_request,
+        .method = @tagName(merged.method),
+        .outcome = if (merged.auto) "auto_merge_enabled" else "merged",
+        .branch_deleted = merged.branch_deleted,
+        .branch_delete_error = merged.branch_delete_error,
+        .transcript_message_id = transcript_message_id,
+    });
+}
+
+/// `git.changes.pr_ready`: `gh pr ready` for a draft.
+fn gitChangesPrReadyResponse(daemon: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+    const allocator = daemon.allocator;
+    var parsed = parseDaemonParams(git_changes_protocol.PrReadyRequest, allocator, params) catch
+        return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid pull request ready request");
+    defer parsed.deinit();
+    const request = parsed.value;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    if (!try gitChangesPrRootKnown(daemon, arena, request.workspace_id, request.root)) {
+        return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "unknown repository for this workspace");
+    }
+    var git = git_changes.Git.init(arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return try gitChangesPrGitUnavailable(allocator, id_value),
+    };
+    defer git.deinit();
+    const repo = switch (try gitChangesPrGithubRepo(&git, request.root)) {
+        .ok => |value| value,
+        .failed => |failure| return try gitChangesPrFailureResponse(allocator, id_value, failure),
+    };
+    var gh_storage: ?pull_request.Gh = null;
+    defer if (gh_storage) |*gh| gh.deinit();
+    const runner = (try gitChangesPrRunner(daemon, arena, &gh_storage)) orelse
+        return try gitChangesPrFailureResponse(allocator, id_value, pull_request.gh_missing);
+    const pr = switch (try pull_request_status.markReady(runner, arena, request.root, repo, request.number)) {
+        .ok => |value| value,
+        .failed => |failure| return try gitChangesPrFailureResponse(allocator, id_value, failure),
+    };
+    return try okValueResponse(allocator, id_value, git_changes_protocol.PrReadyResult{ .root = request.root, .pull_request = pr });
 }
 
 fn configCommitSetResponse(daemon: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
@@ -26052,4 +26262,198 @@ test "approval pairing submit list allow deliver once and deny" {
     const other = try daemon.handleRequest(poll_other);
     defer a.free(other);
     try expectPairingResponseContains(other, "unknown_pairing_request");
+}
+
+/// Scripted GitHub CLI for the pull request handlers: answers by subcommand
+/// (whatever the test last set) and records every call.
+const TestScriptedGh = struct {
+    arena: std.mem.Allocator,
+    missing: bool = false,
+    view: pull_request.RunResult = .{ .exit_code = 0 },
+    checks: pull_request.RunResult = .{ .exit_code = 0, .stdout = "[]" },
+    list: pull_request.RunResult = .{ .exit_code = 0, .stdout = "[]" },
+    repo: pull_request.RunResult = .{ .exit_code = 0, .stdout = "{\"data\":{\"repository\":{\"autoMergeAllowed\":false,\"mergeCommitAllowed\":true,\"squashMergeAllowed\":true,\"rebaseMergeAllowed\":true,\"viewerDefaultMergeMethod\":\"SQUASH\",\"deleteBranchOnMerge\":false}}}" },
+    log: pull_request.RunResult = .{ .exit_code = 0, .stdout = "" },
+    merge: pull_request.RunResult = .{ .exit_code = 0, .stdout = "" },
+    ready: pull_request.RunResult = .{ .exit_code = 0, .stdout = "" },
+    delete: pull_request.RunResult = .{ .exit_code = 0, .stdout = "" },
+    calls: std.ArrayList([]const u8) = .empty,
+
+    fn runner(self: *TestScriptedGh) pull_request.Runner {
+        return .{ .context = self, .runFn = run };
+    }
+
+    fn run(context: *anyopaque, arena: std.mem.Allocator, cwd: []const u8, args: []const []const u8, timeout_ms: i64) pull_request.RunError!pull_request.RunResult {
+        _ = arena;
+        _ = cwd;
+        const self: *TestScriptedGh = @ptrCast(@alignCast(context));
+        std.debug.assert(timeout_ms > 0);
+        if (self.missing) return error.GhMissing;
+        self.calls.append(self.arena, std.mem.join(self.arena, " ", args) catch return error.OutOfMemory) catch return error.OutOfMemory;
+        if (std.mem.eql(u8, args[0], "api")) return if (std.mem.eql(u8, args[1], "graphql")) self.repo else self.delete;
+        if (std.mem.eql(u8, args[0], "run")) return self.log;
+        if (std.mem.eql(u8, args[1], "view")) return self.view;
+        if (std.mem.eql(u8, args[1], "checks")) return self.checks;
+        if (std.mem.eql(u8, args[1], "list")) return self.list;
+        if (std.mem.eql(u8, args[1], "merge")) return self.merge;
+        if (std.mem.eql(u8, args[1], "ready")) return self.ready;
+        return .{ .exit_code = 1, .stderr = "unexpected gh call" };
+    }
+
+    fn sawCall(self: *const TestScriptedGh, prefix: []const u8) bool {
+        for (self.calls.items) |call| if (std.mem.startsWith(u8, call, prefix)) return true;
+        return false;
+    }
+};
+
+fn testPrView(arena: std.mem.Allocator, state: []const u8, draft: bool, mergeable: []const u8, merge_state: []const u8, with_checks: bool) ![]const u8 {
+    return std.fmt.allocPrint(arena,
+        \\{{"autoMergeRequest":null,"baseRefName":"main","headRefName":"feature/x","headRefOid":"1111111111111111111111111111111111111111","isDraft":{s},"mergeStateStatus":"{s}","mergeable":"{s}","number":12,"reviewDecision":"","state":"{s}","statusCheckRollup":{s},"title":"Add X","url":"https://github.com/acme/app/pull/12"}}
+    , .{ if (draft) "true" else "false", merge_state, mergeable, state, if (with_checks) "[{\"__typename\":\"CheckRun\",\"name\":\"build\"}]" else "[]" });
+}
+
+/// Sends one RPC through the daemon's request path; returns the parsed reply.
+fn testPrRpc(daemon: *Daemon, arena: std.mem.Allocator, method: []const u8, params: anytype) !std.json.Value {
+    const request = try std.json.Stringify.valueAlloc(arena, .{ .id = 1, .method = method, .params = params }, .{ .emit_null_optional_fields = false });
+    const response = try daemon.handleRequest(request);
+    defer daemon.allocator.free(response);
+    return try std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{ .allocate = .alloc_always });
+}
+
+fn testPrErrorCode(reply: std.json.Value) []const u8 {
+    const err = reply.object.get("error") orelse return "";
+    return err.object.get("code").?.string;
+}
+
+test "pull request status, merge guard rails and gh failures run end to end against a scripted gh" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const root = root_buffer[0..root_len];
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // A feature branch whose push remote is on GitHub; nothing is pushed.
+    var git = git_changes.Git.init(arena) catch return error.SkipZigTest;
+    defer git.deinit();
+    for ([_][]const []const u8{
+        &.{ "init", "-q", "-b", "main" },
+        &.{ "remote", "add", "origin", "git@github.com:acme/app.git" },
+        &.{ "checkout", "-q", "-b", "feature/x" },
+    }) |args| {
+        const result = try git.run(root, args, .{ .read_only = false });
+        if (!result.ok()) return error.SkipZigTest;
+    }
+
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    var gh: TestScriptedGh = .{ .arena = arena };
+    daemon.gh_runner_override = gh.runner();
+    // A root the workspace never surfaced is refused before gh runs.
+    const unknown = try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_STATUS, .{ .workspace_id = "ws-pr", .root = root });
+    try std.testing.expectEqualStrings(headless.protocol.ERR_INVALID_PARAMS, testPrErrorCode(unknown));
+    try std.testing.expectEqual(@as(usize, 0), gh.calls.items.len);
+    {
+        daemon.git_changes.mutex.lock();
+        defer daemon.git_changes.mutex.unlock();
+        gitChangesRememberRootLocked(&daemon, "ws-pr", root);
+    }
+
+    // Checks running: the branch's PR is found, then viewed and checked.
+    gh.list = .{ .exit_code = 0, .stdout = "[{\"number\":12}]" };
+    gh.view = .{ .exit_code = 0, .stdout = try testPrView(arena, "OPEN", false, "MERGEABLE", "BLOCKED", true) };
+    gh.checks = .{ .exit_code = 0, .stdout = "[{\"bucket\":\"pending\",\"link\":\"https://github.com/acme/app/actions/runs/5/job/6\",\"name\":\"build\",\"state\":\"IN_PROGRESS\",\"workflow\":\"CI\"},{\"bucket\":\"pass\",\"link\":\"\",\"name\":\"lint\",\"state\":\"SUCCESS\",\"workflow\":\"CI\"}]" };
+    const pending = (try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_STATUS, .{ .workspace_id = "ws-pr", .root = root })).object.get("result").?.object;
+    try std.testing.expectEqualStrings("open", pending.get("state").?.string);
+    try std.testing.expectEqualStrings("pending", pending.get("checks").?.object.get("rollup").?.string);
+    try std.testing.expectEqual(@as(i64, 12), pending.get("pull_request").?.object.get("number").?.integer);
+    try std.testing.expectEqualStrings("acme/app", pending.get("repository").?.string);
+    try std.testing.expect(pending.get("failure_summary").? == .null);
+    try std.testing.expect(gh.sawCall("pr list --repo github.com/acme/app --head feature/x --state all"));
+
+    // Running checks refuse a plain merge; gh never sees `pr merge`.
+    const too_early = try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_MERGE, .{ .workspace_id = "ws-pr", .root = root, .number = 12 });
+    try std.testing.expectEqualStrings(git_changes_protocol.ERR_CHECKS_PENDING, testPrErrorCode(too_early));
+    // Auto-merge is off for this repository: said so, not attempted.
+    const no_auto = try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_MERGE, .{ .workspace_id = "ws-pr", .root = root, .number = 12, .auto = true });
+    try std.testing.expectEqualStrings(git_changes_protocol.ERR_AUTO_MERGE_UNAVAILABLE, testPrErrorCode(no_auto));
+    try std.testing.expect(!gh.sawCall("pr merge"));
+
+    // Failing: the summary names the check; logs only when asked for.
+    gh.checks = .{ .exit_code = 0, .stdout = "[{\"bucket\":\"fail\",\"link\":\"https://github.com/acme/app/actions/runs/5/job/6\",\"name\":\"build\",\"state\":\"FAILURE\",\"workflow\":\"CI\"},{\"bucket\":\"pass\",\"link\":\"\",\"name\":\"lint\",\"state\":\"SUCCESS\",\"workflow\":\"CI\"}]" };
+    gh.log = .{ .exit_code = 0, .stdout = "build\tTest\t2026-11-03T21:26:16.1737290Z --- FAIL: TestX\nbuild\tTest\t2026-11-03T21:27:00.0546342Z ##[error]Process completed with exit code 1.\n" };
+    const failing = (try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_STATUS, .{ .workspace_id = "ws-pr", .root = root, .number = 12 })).object.get("result").?.object;
+    try std.testing.expectEqualStrings("failing", failing.get("checks").?.object.get("rollup").?.string);
+    const summary = failing.get("failure_summary").?.string;
+    try std.testing.expect(std.mem.indexOf(u8, summary, "- build (CI, failed): https://github.com/acme/app/actions/runs/5/job/6") != null);
+    try std.testing.expect(std.mem.indexOf(u8, summary, "untrusted") != null);
+    try std.testing.expect(!gh.sawCall("run view"));
+    const with_logs = (try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_STATUS, .{ .workspace_id = "ws-pr", .root = root, .number = 12, .include_failure_logs = true })).object.get("result").?.object;
+    try std.testing.expect(std.mem.indexOf(u8, with_logs.get("failure_summary").?.string, "--- FAIL: TestX\n##[error]Process completed with exit code 1.") != null);
+    try std.testing.expect(gh.sawCall("run view --repo github.com/acme/app --job 6 --log-failed"));
+    const refused = try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_MERGE, .{ .workspace_id = "ws-pr", .root = root, .number = 12 });
+    try std.testing.expectEqualStrings(git_changes_protocol.ERR_CHECKS_FAILING, testPrErrorCode(refused));
+    try std.testing.expect(!gh.sawCall("pr merge"));
+
+    // Passing: merge (squash by default) pinned to the head the user saw;
+    // the remote branch is deleted through the API, never with -d.
+    gh.view = .{ .exit_code = 0, .stdout = try testPrView(arena, "OPEN", false, "MERGEABLE", "CLEAN", true) };
+    gh.checks = .{ .exit_code = 0, .stdout = "[{\"bucket\":\"pass\",\"link\":\"\",\"name\":\"build\",\"state\":\"SUCCESS\",\"workflow\":\"CI\"}]" };
+    const passing = (try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_STATUS, .{ .workspace_id = "ws-pr", .root = root, .number = 12, .include_merge_options = true })).object.get("result").?.object;
+    try std.testing.expectEqualStrings("passing", passing.get("checks").?.object.get("rollup").?.string);
+    try std.testing.expectEqualStrings("squash", passing.get("merge_options").?.object.get("default_method").?.string);
+    const moved = try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_MERGE, .{ .workspace_id = "ws-pr", .root = root, .number = 12, .head_sha = "2222222222222222222222222222222222222222" });
+    try std.testing.expectEqualStrings(git_changes_protocol.ERR_PR_HEAD_CHANGED, testPrErrorCode(moved));
+    const merged = (try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_MERGE, .{
+        .workspace_id = "ws-pr",
+        .root = root,
+        .number = 12,
+        .delete_branch = true,
+        .head_sha = "1111111111111111111111111111111111111111",
+    })).object.get("result").?.object;
+    try std.testing.expectEqualStrings("merged", merged.get("outcome").?.string);
+    try std.testing.expectEqualStrings("squash", merged.get("method").?.string);
+    try std.testing.expect(merged.get("branch_deleted").?.bool);
+    try std.testing.expect(gh.sawCall("pr merge 12 --repo github.com/acme/app --squash --match-head-commit 1111111111111111111111111111111111111111"));
+    try std.testing.expect(gh.sawCall("api --hostname github.com --method DELETE repos/acme/app/git/refs/heads/feature/x"));
+    for (gh.calls.items) |call| try std.testing.expect(std.mem.indexOf(u8, call, "--delete-branch") == null);
+    // The local checkout is untouched: still on the feature branch.
+    const head = try git.run(root, &.{ "symbolic-ref", "--short", "HEAD" }, .{});
+    try std.testing.expectEqualStrings("feature/x", std.mem.trim(u8, head.stdout, " \t\r\n"));
+    const disallowed = try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_MERGE, .{ .workspace_id = "ws-pr", .root = root, .number = 12, .method = "octopus" });
+    try std.testing.expectEqualStrings(headless.protocol.ERR_INVALID_PARAMS, testPrErrorCode(disallowed));
+
+    // A draft refuses to merge even with "Merge anyway"; Mark ready works.
+    gh.view = .{ .exit_code = 0, .stdout = try testPrView(arena, "OPEN", true, "MERGEABLE", "DRAFT", false) };
+    const draft = try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_MERGE, .{ .workspace_id = "ws-pr", .root = root, .number = 12, .override_checks = true });
+    try std.testing.expectEqualStrings(git_changes_protocol.ERR_PR_DRAFT, testPrErrorCode(draft));
+    const ready = (try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_READY, .{ .workspace_id = "ws-pr", .root = root, .number = 12 })).object.get("result").?.object;
+    try std.testing.expect(!ready.get("pull_request").?.object.get("draft").?.bool);
+    try std.testing.expect(gh.sawCall("pr ready 12 --repo github.com/acme/app"));
+
+    // Conflicts: not mergeable, whatever the user chooses.
+    gh.view = .{ .exit_code = 0, .stdout = try testPrView(arena, "OPEN", false, "CONFLICTING", "DIRTY", false) };
+    const conflicting = try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_MERGE, .{ .workspace_id = "ws-pr", .root = root, .number = 12, .override_checks = true });
+    try std.testing.expectEqualStrings(git_changes_protocol.ERR_NOT_MERGEABLE, testPrErrorCode(conflicting));
+    // Already merged.
+    gh.view = .{ .exit_code = 0, .stdout = try testPrView(arena, "MERGED", false, "UNKNOWN", "UNKNOWN", false) };
+    const done = (try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_STATUS, .{ .workspace_id = "ws-pr", .root = root, .number = 12 })).object.get("result").?.object;
+    try std.testing.expectEqualStrings("merged", done.get("state").?.string);
+    try std.testing.expectEqualStrings("none", done.get("checks").?.object.get("rollup").?.string);
+    const again = try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_MERGE, .{ .workspace_id = "ws-pr", .root = root, .number = 12 });
+    try std.testing.expectEqualStrings(git_changes_protocol.ERR_PR_CLOSED, testPrErrorCode(again));
+
+    // No PR for the branch, signed out, gh missing: one-line errors.
+    gh.list = .{ .exit_code = 0, .stdout = "[]" };
+    const none = try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_STATUS, .{ .workspace_id = "ws-pr", .root = root });
+    try std.testing.expectEqualStrings(git_changes_protocol.ERR_NO_PULL_REQUEST, testPrErrorCode(none));
+    gh.view = .{ .exit_code = 4, .stderr = "To get started with GitHub CLI, please run:  gh auth login\n" };
+    const signed_out = try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_STATUS, .{ .workspace_id = "ws-pr", .root = root, .number = 12 });
+    try std.testing.expectEqualStrings(git_changes_protocol.ERR_GH_UNAUTHENTICATED, testPrErrorCode(signed_out));
+    gh.missing = true;
+    const missing = try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_MERGE, .{ .workspace_id = "ws-pr", .root = root, .number = 12 });
+    try std.testing.expectEqualStrings(git_changes_protocol.ERR_GH_MISSING, testPrErrorCode(missing));
 }

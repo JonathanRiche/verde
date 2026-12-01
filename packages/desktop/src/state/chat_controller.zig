@@ -8121,7 +8121,37 @@ fn noteChatFailure(self: anytype, project_index: usize, thread_index: usize, thr
     fireChatNotification(self, &self.project_controller.projects.items[project_index], thread, .@"error");
 }
 
+/// A watched pull request's checks settled (git_changes_controller): the
+/// chat gets the attention of a finished turn (sidebar mark, persisted
+/// completion, OS notification with `body`) unless that chat pane has focus.
+pub fn notePullRequestChecks(self: anytype, local_thread_id: []const u8, failed: bool, body: []const u8) void {
+    for (self.project_controller.projects.items, 0..) |*project, project_index| {
+        for (project.threads.items, 0..) |*thread, thread_index| {
+            if (!std.mem.eql(u8, thread.local_thread_id, local_thread_id)) continue;
+            if (self.isChatThreadFocused(project_index, thread_index)) return;
+            const completed_at_ms = unixTimestampMs();
+            thread.completion_pending = true;
+            thread.completed_at_ms = completed_at_ms;
+            self.storage.upsertChatCompletion(.{
+                .workspace_id = project.id,
+                .local_thread_id = thread.local_thread_id,
+                .completed_at_ms = completed_at_ms,
+            }) catch |err| {
+                log.err("failed to persist pull request checks attention: {s}", .{@errorName(err)});
+            };
+            self.markDirty();
+            fireChatNotificationBody(self, project, thread, if (failed) .@"error" else .done, body);
+            return;
+        }
+    }
+}
+
 fn fireChatNotification(self: anytype, project: anytype, thread: *ChatThread, chime: notifier.Chime) void {
+    fireChatNotificationBody(self, project, thread, chime, null);
+}
+
+/// `body_override` replaces the chime's standard text (pull request checks).
+fn fireChatNotificationBody(self: anytype, project: anytype, thread: *ChatThread, chime: notifier.Chime, body_override: ?[]const u8) void {
     if (!self.app_config.notifications_enabled) return;
 
     // The pane-less Companion thread cannot be revealed by focusing a chat
@@ -8138,7 +8168,7 @@ fn fireChatNotification(self: anytype, project: anytype, thread: *ChatThread, ch
 
     const dir = if (project.path.len > 0) std.fs.path.basename(project.path) else "";
     var body_buf: [256]u8 = undefined;
-    const body = switch (chime) {
+    const body = if (body_override) |text| text else switch (chime) {
         .done => completionNoticeBody(companion_name, dir, &body_buf),
         .waiting => if (dir.len > 0)
             std.fmt.bufPrint(&body_buf, "Needs your approval in {s}", .{dir}) catch "Needs your approval"

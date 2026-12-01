@@ -1,9 +1,11 @@
 //! GUI-side controller for per-chat git change review, user-initiated
-//! commits, and opening a GitHub pull request for a pushed branch (daemon
-//! `git.changes.*`, see headless git_changes_protocol.zig).
+//! commits, and a GitHub pull request for a pushed branch: opening it, its
+//! checks, and merging it (daemon `git.changes.*`, see headless
+//! git_changes_protocol.zig).
 //!
 //! Owns the per-workspace change summaries behind the chat header chip and
-//! sidebar dot, and the review sheet state (ticks, message, commit results).
+//! sidebar dot, the review sheet state (ticks, message, commit results), and
+//! the bounded background watch of pull requests this app opened.
 //! Every daemon call runs on a short-lived worker thread; results are drained
 //! on the UI thread by `pollGitChanges`. Nothing here commits without an
 //! explicit click in the review sheet.
@@ -23,6 +25,7 @@ const Mutex = std.atomic.Mutex;
 const page = std.heap.page_allocator;
 
 pub const ReviewResult = proto.ReviewResult;
+pub const PrStatusResult = proto.PrStatusResult;
 pub const ReviewRepo = proto.ReviewRepo;
 pub const ReviewFile = proto.ReviewFile;
 pub const ThreadSummary = proto.ThreadSummary;
@@ -39,6 +42,14 @@ const MESSAGE_TIMEOUT_MS: u32 = 150_000;
 const PR_PREPARE_TIMEOUT_MS: u32 = 60_000;
 /// `pr_create` re-checks, then waits on `gh pr create` (daemon caps it).
 const PR_CREATE_TIMEOUT_MS: u32 = 120_000;
+/// `pr_status`: one or two gh calls, plus the merge settings (daemon caps
+/// each at 20 s).
+const PR_STATUS_TIMEOUT_MS: u32 = 75_000;
+/// `pr_status` with failed-job logs (up to three 30 s downloads).
+const PR_STATUS_LOGS_TIMEOUT_MS: u32 = 180_000;
+/// `pr_merge` re-reads the PR, merges, then deletes the remote branch.
+const PR_MERGE_TIMEOUT_MS: u32 = 150_000;
+const PR_READY_TIMEOUT_MS: u32 = 60_000;
 /// Longest commit message the sheet edits.
 pub const MESSAGE_CAPACITY: usize = 8192;
 
@@ -553,6 +564,10 @@ pub const Toast = struct {
     pr_thread_len: usize = 0,
     pr_root_buf: [1024]u8 = undefined,
     pr_root_len: usize = 0,
+    /// A watched PR's checks settled: the card offers Send to chat (failed)
+    /// or View PR (passed) for `pr_number` in this chat and repository.
+    pr_checks: ?ChecksNotice = null,
+    pr_number: u32 = 0,
     /// Monotonic stamp set when the toast is shown.
     shown_at_ms: i64 = 0,
 
@@ -584,6 +599,13 @@ pub const Toast = struct {
         if (local_thread_id.len > self.pr_thread_buf.len or root.len > self.pr_root_buf.len) return;
         self.pr_thread_len = copyInto(&self.pr_thread_buf, local_thread_id).len;
         self.pr_root_len = copyInto(&self.pr_root_buf, root).len;
+    }
+
+    pub fn offerPrChecks(self: *Toast, local_thread_id: []const u8, root: []const u8, number: u32, notice: ChecksNotice) void {
+        self.offerPullRequest(local_thread_id, root);
+        if (self.pullRequestTarget() == null) return;
+        self.pr_checks = notice;
+        self.pr_number = number;
     }
 
     pub fn pullRequestTarget(self: *const Toast) ?struct { thread: []const u8, root: []const u8 } {
@@ -821,16 +843,239 @@ fn prErrorText(code: ?[]const u8, message: ?[]const u8) []const u8 {
     return if (text.len > 0) text else "Could not reach GitHub.";
 }
 
+// ---- Pull request checks and merge (pure) -----------------------------
+
+pub const Rollup = enum { none, pending, passing, failing };
+
+pub fn parseRollup(value: []const u8) Rollup {
+    return std.meta.stringToEnum(Rollup, value) orelse .none;
+}
+
+/// Polling policy. The open PR sheet refreshes quickly while checks run and
+/// slowly once they settle; it stops for merged or closed PRs. Pull requests
+/// this app opened this session are also watched in the background (for the
+/// checks notification) on a slower interval, with exponential backoff on
+/// errors, at most `MAX_PR_WATCHES` at a time, one request in flight across
+/// all of them, until `PR_WATCH_LIFETIME_MS` after the last (re)arm (open,
+/// sheet view, push), `PR_WATCH_MAX_FAILURES` errors in a row, or the PR is
+/// merged or closed. Chats without a known PR are never polled.
+pub const PR_SHEET_PENDING_MS: i64 = 15_000;
+pub const PR_SHEET_SETTLED_MS: i64 = 60_000;
+pub const PR_WATCH_PENDING_MS: i64 = 60_000;
+pub const PR_WATCH_SETTLED_MS: i64 = 180_000;
+pub const PR_WATCH_BACKOFF_MAX_MS: i64 = 600_000;
+pub const PR_WATCH_MAX_FAILURES: u8 = 5;
+pub const PR_WATCH_LIFETIME_MS: i64 = 2 * 60 * 60 * 1000;
+pub const MAX_PR_WATCHES: usize = 4;
+
+/// Next refresh of the open sheet, or null to stop (merged or closed).
+pub fn prSheetRefreshDelay(state: []const u8, rollup: Rollup) ?i64 {
+    if (std.mem.eql(u8, state, "merged") or std.mem.eql(u8, state, "closed")) return null;
+    return if (rollup == .pending) PR_SHEET_PENDING_MS else PR_SHEET_SETTLED_MS;
+}
+
+/// Next background poll: by the last rollup, doubling per failure.
+pub fn prWatchDelay(rollup: ?Rollup, failures: u8) i64 {
+    if (failures > 0) {
+        const shift: u6 = @intCast(@min(failures - 1, 8));
+        return @min(PR_WATCH_PENDING_MS << shift, PR_WATCH_BACKOFF_MAX_MS);
+    }
+    const known = rollup orelse return PR_WATCH_PENDING_MS;
+    return if (known == .pending) PR_WATCH_PENDING_MS else PR_WATCH_SETTLED_MS;
+}
+
+pub fn prWatchExpired(armed_at_ms: i64, now_ms: i64, failures: u8) bool {
+    return failures >= PR_WATCH_MAX_FAILURES or now_ms - armed_at_ms >= PR_WATCH_LIFETIME_MS;
+}
+
+pub const ChecksNotice = enum { failed, passed };
+
+/// A watched PR's checks settled since the last observation: one notice per
+/// change into failing or all-passing, none for the first observation of a
+/// PR nobody saw running (`previous` null), none for repeats.
+pub fn checksTransition(previous: ?Rollup, current: Rollup) ?ChecksNotice {
+    const before = previous orelse return null;
+    if (before == current) return null;
+    return switch (current) {
+        .failing => .failed,
+        .passing => .passed,
+        .none, .pending => null,
+    };
+}
+
+pub fn prStateLabel(state: []const u8) []const u8 {
+    if (std.mem.eql(u8, state, "draft")) return "Draft";
+    if (std.mem.eql(u8, state, "merged")) return "Merged";
+    if (std.mem.eql(u8, state, "closed")) return "Closed";
+    return "Open";
+}
+
+pub fn prCheckStateLabel(state: []const u8) []const u8 {
+    if (std.mem.eql(u8, state, "pass")) return "passed";
+    if (std.mem.eql(u8, state, "fail")) return "failed";
+    if (std.mem.eql(u8, state, "cancel")) return "cancelled";
+    if (std.mem.eql(u8, state, "skipping")) return "skipped";
+    return "running";
+}
+
+/// `Open · No conflicts · Review required · Auto-merge on`.
+pub fn prStatusLine(buf: []u8, status: proto.PrStatusResult) []const u8 {
+    var parts: [4][]const u8 = undefined;
+    var count: usize = 0;
+    parts[count] = prStateLabel(status.state);
+    count += 1;
+    const live = std.mem.eql(u8, status.state, "open") or std.mem.eql(u8, status.state, "draft");
+    if (live) {
+        parts[count] = if (std.mem.eql(u8, status.mergeable, "conflicting"))
+            "Has conflicts"
+        else if (std.mem.eql(u8, status.mergeable, "mergeable"))
+            "No conflicts"
+        else
+            "Checking for conflicts";
+        count += 1;
+        if (status.review_decision) |review| {
+            const label: ?[]const u8 = if (std.mem.eql(u8, review, "approved"))
+                "Approved"
+            else if (std.mem.eql(u8, review, "changes_requested"))
+                "Changes requested"
+            else if (std.mem.eql(u8, review, "review_required"))
+                "Review required"
+            else
+                null;
+            if (label) |text| {
+                parts[count] = text;
+                count += 1;
+            }
+        }
+        if (status.auto_merge_enabled) {
+            parts[count] = "Auto-merge on";
+            count += 1;
+        }
+    }
+    return joinDetail(buf, parts[0..count]);
+}
+
+/// `1 failing · 2 running · 10 passed · 3 skipped`, or why there is none.
+pub fn prChecksSummary(buf: []u8, checks: proto.PrChecks) []const u8 {
+    if (parseRollup(checks.rollup) == .none) return copyInto(buf, "No checks reported");
+    var bufs: [4][32]u8 = undefined;
+    var parts: [4][]const u8 = undefined;
+    var count: usize = 0;
+    const rows = [_]struct { n: u32, word: []const u8 }{
+        .{ .n = checks.failed, .word = "failing" },
+        .{ .n = checks.pending, .word = "running" },
+        .{ .n = checks.passed, .word = "passed" },
+        .{ .n = checks.skipped, .word = "skipped" },
+    };
+    for (rows) |row| {
+        if (row.n == 0) continue;
+        parts[count] = std.fmt.bufPrint(&bufs[count], "{d} {s}", .{ row.n, row.word }) catch continue;
+        count += 1;
+    }
+    return joinDetail(buf, parts[0..count]);
+}
+
+/// Read-only, selectable text under the checks list: the PR link, then one
+/// line per check with its state and link.
+pub fn prDetailsText(buf: []u8, status: proto.PrStatusResult) []const u8 {
+    var writer = std.Io.Writer.fixed(buf);
+    writer.writeAll(status.pull_request.url) catch return buf[0..writer.end];
+    for (status.checks.items) |check| {
+        writer.print("\n{s}{s}{s} \u{00B7} {s}", .{
+            check.name,
+            if (check.workflow.len > 0) " \u{00B7} " else "",
+            check.workflow,
+            prCheckStateLabel(check.state),
+        }) catch break;
+        if (check.link.len > 0) writer.print(" \u{00B7} {s}", .{check.link}) catch break;
+    }
+    if (status.checks.omitted > 0) writer.print("\n\u{2026} {d} more checks on GitHub", .{status.checks.omitted}) catch {};
+    return buf[0..writer.end];
+}
+
+const ALL_MERGE_METHODS = [_][]const u8{ "squash", "merge", "rebase" };
+
+/// Methods the merge step offers: the repository's, else all three (the
+/// daemon still checks).
+pub fn prMergeMethods(status: proto.PrStatusResult) []const []const u8 {
+    if (status.merge_options) |options| if (options.methods.len > 0) return options.methods;
+    return &ALL_MERGE_METHODS;
+}
+
+pub fn prDefaultMethodIndex(status: proto.PrStatusResult) usize {
+    const methods = prMergeMethods(status);
+    const default = if (status.merge_options) |options| options.default_method else "squash";
+    for (methods, 0..) |method, index| if (std.mem.eql(u8, method, default)) return index;
+    return 0;
+}
+
+pub fn prMethodLabel(method: []const u8) []const u8 {
+    if (std.mem.eql(u8, method, "merge")) return "Merge commit";
+    if (std.mem.eql(u8, method, "rebase")) return "Rebase";
+    return "Squash";
+}
+
+pub const MergeView = struct {
+    /// The confirm button may run now.
+    can_merge: bool,
+    /// Why not, or the risk being accepted.
+    note: ?[]const u8 = null,
+    /// A hard refusal (draft, conflicts, merged, closed, branch rules).
+    blocked: bool = false,
+    /// Checks fail or run: "Merge anyway" is offered and required.
+    needs_override: bool = false,
+};
+
+/// Client-side mirror of the daemon's merge guard rails, for the merge
+/// step's button and note. The daemon re-checks before merging.
+pub fn prMergeView(buf: []u8, status: proto.PrStatusResult, auto: bool, override: bool) MergeView {
+    const n = status.pull_request.number;
+    const base = if (status.base.len > 0) status.base else "the base branch";
+    if (std.mem.eql(u8, status.state, "merged")) return .{ .can_merge = false, .blocked = true, .note = "This pull request is already merged." };
+    if (std.mem.eql(u8, status.state, "closed")) return .{ .can_merge = false, .blocked = true, .note = "This pull request is closed. Reopen it on GitHub to merge it." };
+    if (std.mem.eql(u8, status.state, "draft")) return .{ .can_merge = false, .blocked = true, .note = "Drafts can't be merged. Mark it ready for review first." };
+    if (std.mem.eql(u8, status.mergeable, "conflicting") or std.mem.eql(u8, status.merge_state, "dirty")) {
+        return .{ .can_merge = false, .blocked = true, .note = std.fmt.bufPrint(buf, "#{d} has conflicts with {s}. Resolve them first.", .{ n, base }) catch "This pull request has conflicts." };
+    }
+    const rollup = parseRollup(status.checks.rollup);
+    if (rollup == .failing) {
+        const note = std.fmt.bufPrint(buf, "{d} check{s} failing. Merging anyway skips them.", .{ status.checks.failed, if (status.checks.failed == 1) " is" else "s are" }) catch "Checks are failing.";
+        return .{ .can_merge = override, .needs_override = true, .note = note };
+    }
+    if (rollup == .pending and !auto) {
+        const note = std.fmt.bufPrint(buf, "{d} check{s} still running. Turn on auto-merge to wait for them, or merge anyway.", .{ status.checks.pending, if (status.checks.pending == 1) " is" else "s are" }) catch "Checks are still running.";
+        return .{ .can_merge = override, .needs_override = true, .note = note };
+    }
+    if (auto) return .{ .can_merge = true, .note = if (rollup == .pending) "GitHub merges it once its checks pass." else null };
+    const quiet = rollup == .passing or rollup == .none;
+    if (quiet and std.mem.eql(u8, status.merge_state, "behind")) {
+        return .{ .can_merge = false, .blocked = true, .note = std.fmt.bufPrint(buf, "Behind {s}, and the branch rules require it to be up to date.", .{base}) catch "The branch is behind its base." };
+    }
+    if (quiet and std.mem.eql(u8, status.merge_state, "blocked")) {
+        const review = status.review_decision orelse "";
+        const note: []const u8 = if (std.mem.eql(u8, review, "changes_requested"))
+            "Changes were requested. GitHub blocks merging until they are resolved."
+        else if (std.mem.eql(u8, review, "review_required"))
+            "Needs an approving review before GitHub allows merging."
+        else
+            "GitHub blocks merging (branch protection rules).";
+        return .{ .can_merge = false, .blocked = true, .note = note };
+    }
+    return .{ .can_merge = true };
+}
+
 // ------------------------------------------------------------------
 // Background jobs
 // ------------------------------------------------------------------
 
-const Job = enum { summary, status, review, commit_message, commit, push, pull_push, config_set, pr_prepare, pr_message, pr_create };
+const Job = enum { summary, status, review, commit_message, commit, push, pull_push, config_set, pr_prepare, pr_message, pr_create, pr_status, pr_merge, pr_ready };
 
 /// Independent lanes so a slow commit message never blocks a summary refresh
 /// or a commit. `quick` and `quick_message` serve the header's one-click
 /// Commit & push / Push / Pull & push, independent of the review sheet.
-const LaneId = enum(u3) { summary, sheet, message, config, status, quick, quick_message };
+/// `pr` serves pull request status (sheet refresh, background watch, Send
+/// failures to chat) so polling never holds up the sheet's own actions.
+const LaneId = enum(u3) { summary, sheet, message, config, status, quick, quick_message, pr };
 const LANE_COUNT = @typeInfo(LaneId).@"enum".fields.len;
 
 const Status = enum { idle, pending, completed };
@@ -865,6 +1110,9 @@ const Payload = union(enum) {
     pr_prepare: std.json.Parsed(proto.PrPrepareResult),
     pr_message: std.json.Parsed(proto.PrMessageResult),
     pr_create: std.json.Parsed(proto.PrCreateResult),
+    pr_status: std.json.Parsed(proto.PrStatusResult),
+    pr_merge: std.json.Parsed(proto.PrMergeResult),
+    pr_ready: std.json.Parsed(proto.PrReadyResult),
 
     fn deinit(self: *Payload) void {
         switch (self.*) {
@@ -934,6 +1182,9 @@ fn methodFor(job: Job) []const u8 {
         .pr_prepare => proto.METHOD_PR_PREPARE,
         .pr_message => proto.METHOD_PR_MESSAGE,
         .pr_create => proto.METHOD_PR_CREATE,
+        .pr_status => proto.METHOD_PR_STATUS,
+        .pr_merge => proto.METHOD_PR_MERGE,
+        .pr_ready => proto.METHOD_PR_READY,
     };
 }
 
@@ -993,6 +1244,9 @@ fn runJob(request: *Request, result: *Result) void {
         .pr_prepare => if (parseTyped(proto.PrPrepareResult, value)) |typed| .{ .pr_prepare = typed } else .none,
         .pr_message => if (parseTyped(proto.PrMessageResult, value)) |typed| .{ .pr_message = typed } else .none,
         .pr_create => if (parseTyped(proto.PrCreateResult, value)) |typed| .{ .pr_create = typed } else .none,
+        .pr_status => if (parseTyped(proto.PrStatusResult, value)) |typed| .{ .pr_status = typed } else .none,
+        .pr_merge => if (parseTyped(proto.PrMergeResult, value)) |typed| .{ .pr_merge = typed } else .none,
+        .pr_ready => if (parseTyped(proto.PrReadyResult, value)) |typed| .{ .pr_ready = typed } else .none,
     };
     if (result.payload == .none) setError(result, null, "The daemon returned an unexpected response.");
 }
@@ -1028,8 +1282,9 @@ pub const SheetKind = enum { commit, pull_request };
 
 /// Pull request dialog state (`kind == .pull_request`). Phases: `loading`
 /// while `pr_prepare` runs, `ready` to edit and create, `load_error` for a
-/// reason it cannot be opened, `result` to show the PR (created or already
-/// open) with its URL in the read-only field.
+/// reason it cannot be opened, `result` to show the PR (created, already
+/// open, or opened from the header) with its state, checks and merge step;
+/// the read-only field holds its link and check links to select and copy.
 pub const PrSheet = struct {
     /// `git.changes.pr_prepare` params, kept for Retry.
     prepare_params: []u8 = &.{},
@@ -1044,10 +1299,39 @@ pub const PrSheet = struct {
     /// The text request waits for an earlier message request to land.
     message_queued: bool = false,
 
+    /// The PR `result` shows: repository root and number (0 until known).
+    target_root: []u8 = &.{},
+    target_number: u32 = 0,
+    /// Last `pr_status` for it, and why the latest refresh failed.
+    status: ?std.json.Parsed(proto.PrStatusResult) = null,
+    status_error_buf: [240]u8 = undefined,
+    status_error_len: usize = 0,
+    /// A status request for this sheet is in flight.
+    status_loading: bool = false,
+    /// Refresh at the next poll (Refresh, after a merge, merge step open).
+    refresh_requested: bool = false,
+    /// Monotonic ms of the next automatic refresh.
+    next_refresh_ms: i64 = 0,
+    /// The merge step replaces the checks list (method, options, confirm).
+    merge_step: bool = false,
+    /// Index into `prMergeMethods` of the status.
+    method_index: usize = 0,
+    delete_branch: bool = false,
+    auto_merge: bool = false,
+    /// The user ticked "Merge anyway" over failing or running checks.
+    override_checks: bool = false,
+    merging: bool = false,
+    readying: bool = false,
+    /// Outcome line of the last merge / mark-ready (`error_buf` holds errors).
+    notice_buf: [240]u8 = undefined,
+    notice_len: usize = 0,
+
     fn deinit(self: *PrSheet) void {
         page.free(self.prepare_params);
         if (self.prepared) |*parsed| parsed.deinit();
         if (self.shown) |*parsed| parsed.deinit();
+        if (self.status) |*parsed| parsed.deinit();
+        page.free(self.target_root);
         self.* = .{};
     }
 
@@ -1055,8 +1339,37 @@ pub const PrSheet = struct {
         return if (self.prepared) |parsed| parsed.value else null;
     }
 
+    /// The PR as last reported (status), else as created or opened.
     pub fn pullRequest(self: *const PrSheet) ?proto.PullRequest {
+        if (self.status) |parsed| return parsed.value.pull_request;
         return if (self.shown) |parsed| parsed.value else null;
+    }
+
+    pub fn statusValue(self: *const PrSheet) ?proto.PrStatusResult {
+        return if (self.status) |parsed| parsed.value else null;
+    }
+
+    pub fn statusError(self: *const PrSheet) []const u8 {
+        return self.status_error_buf[0..self.status_error_len];
+    }
+
+    pub fn noticeText(self: *const PrSheet) []const u8 {
+        return self.notice_buf[0..self.notice_len];
+    }
+
+    fn setNotice(self: *PrSheet, text: []const u8) void {
+        self.notice_len = copyInto(&self.notice_buf, text).len;
+    }
+
+    /// The merge method the step has selected.
+    pub fn method(self: *const PrSheet) ?[]const u8 {
+        const status = self.statusValue() orelse return null;
+        const methods = prMergeMethods(status);
+        return methods[@min(self.method_index, methods.len - 1)];
+    }
+
+    pub fn matches(self: *const PrSheet, root: []const u8, number: u32) bool {
+        return self.target_number == number and std.mem.eql(u8, self.target_root, root);
     }
 };
 
@@ -1179,9 +1492,10 @@ pub const Sheet = struct {
         return self.busy != null or self.pending_new_branch != null or self.read_only or self.pr.creating != null or self.pr.pending != null;
     }
 
-    /// A commit or PR create is in flight: the dialog stays up for its result.
+    /// A commit, PR create, merge or mark-ready is in flight: the dialog
+    /// stays up for its result.
     pub fn running(self: *const Sheet) bool {
-        return self.busy != null or self.pr.creating != null;
+        return self.busy != null or self.pr.creating != null or self.pr.merging or self.pr.readying;
     }
 
     /// Replaces the field's text (the PR URL in `result`).
@@ -1412,15 +1726,16 @@ pub const KnownPr = struct {
     root: []u8,
     branch: []u8,
     url: []u8,
+    number: u32,
 
-    fn init(local_thread_id: []const u8, root: []const u8, branch: []const u8, url: []const u8) !KnownPr {
+    fn init(local_thread_id: []const u8, root: []const u8, branch: []const u8, url: []const u8, number: u32) !KnownPr {
         const thread = try page.dupe(u8, local_thread_id);
         errdefer page.free(thread);
         const owned_root = try page.dupe(u8, root);
         errdefer page.free(owned_root);
         const owned_branch = try page.dupe(u8, branch);
         errdefer page.free(owned_branch);
-        return .{ .local_thread_id = thread, .root = owned_root, .branch = owned_branch, .url = try page.dupe(u8, url) };
+        return .{ .local_thread_id = thread, .root = owned_root, .branch = owned_branch, .url = try page.dupe(u8, url), .number = number };
     }
 
     fn deinit(self: *KnownPr) void {
@@ -1428,6 +1743,98 @@ pub const KnownPr = struct {
         page.free(self.root);
         page.free(self.branch);
         page.free(self.url);
+    }
+};
+
+/// A PR whose checks are watched in the background for the notification.
+pub const PrWatch = struct {
+    workspace_id: []u8,
+    local_thread_id: []u8,
+    root: []u8,
+    number: u32,
+    /// Monotonic ms of the last (re)arm: opened, viewed in the sheet, pushed.
+    armed_at_ms: i64,
+    next_poll_ms: i64,
+    /// A PR opened here starts as pending, so its first settled result
+    /// notifies even when no poll saw the checks running.
+    last_rollup: ?Rollup = .pending,
+    failures: u8 = 0,
+    /// Head commit of the last counted result (empty when unknown or longer
+    /// than any git object name).
+    head_buf: [64]u8 = undefined,
+    head_len: u8 = 0,
+    /// A push followed that result: answers still on that head predate it.
+    head_stale: bool = false,
+
+    fn init(workspace_id: []const u8, local_thread_id: []const u8, root: []const u8, number: u32, now_ms: i64) !PrWatch {
+        const workspace = try page.dupe(u8, workspace_id);
+        errdefer page.free(workspace);
+        const thread = try page.dupe(u8, local_thread_id);
+        errdefer page.free(thread);
+        return .{
+            .workspace_id = workspace,
+            .local_thread_id = thread,
+            .root = try page.dupe(u8, root),
+            .number = number,
+            .armed_at_ms = now_ms,
+            .next_poll_ms = now_ms + PR_WATCH_PENDING_MS,
+        };
+    }
+
+    fn deinit(self: *PrWatch) void {
+        page.free(self.workspace_id);
+        page.free(self.local_thread_id);
+        page.free(self.root);
+    }
+
+    fn matches(self: *const PrWatch, root: []const u8, number: u32) bool {
+        return self.number == number and std.mem.eql(u8, self.root, root);
+    }
+
+    /// Folds one `pr_status` answer in and returns the notice it raises.
+    /// Right after a push GitHub can still report the previous head with
+    /// that commit's settled checks; until the head moves such answers are
+    /// ignored, so they cannot announce a result for the pushed commits.
+    fn observe(self: *PrWatch, head_sha: []const u8, rollup: Rollup) ?ChecksNotice {
+        if (self.head_stale and head_sha.len > 0 and std.mem.eql(u8, head_sha, self.head_buf[0..self.head_len])) return null;
+        self.head_stale = false;
+        self.head_len = 0;
+        if (head_sha.len <= self.head_buf.len) {
+            @memcpy(self.head_buf[0..head_sha.len], head_sha);
+            self.head_len = @intCast(head_sha.len);
+        }
+        const notice = checksTransition(self.last_rollup, rollup);
+        self.last_rollup = rollup;
+        return notice;
+    }
+
+    /// New commits went up: checks restart on a head not yet seen.
+    fn notePushed(self: *PrWatch) void {
+        self.last_rollup = .pending;
+        self.head_stale = self.head_len > 0;
+    }
+};
+
+/// Target of "Send failures to chat" while its logs are collected.
+pub const PrSend = struct {
+    workspace_id: []u8,
+    local_thread_id: []u8,
+    root: []u8,
+    number: u32,
+    running: bool = false,
+
+    fn init(workspace_id: []const u8, local_thread_id: []const u8, root: []const u8, number: u32) !PrSend {
+        const workspace = try page.dupe(u8, workspace_id);
+        errdefer page.free(workspace);
+        const thread = try page.dupe(u8, local_thread_id);
+        errdefer page.free(thread);
+        return .{ .workspace_id = workspace, .local_thread_id = thread, .root = try page.dupe(u8, root), .number = number };
+    }
+
+    fn deinit(self: *PrSend) void {
+        page.free(self.workspace_id);
+        page.free(self.local_thread_id);
+        page.free(self.root);
     }
 };
 
@@ -1468,6 +1875,13 @@ pub const State = struct {
     /// Pull requests this app opened or found per chat and branch, so the
     /// header menu offers Open instead of Create.
     known_prs: std.ArrayList(KnownPr) = .empty,
+    /// Background check watches of PRs this app opened (see the polling
+    /// policy above `PR_SHEET_PENDING_MS`).
+    pr_watches: std.ArrayList(PrWatch) = .empty,
+    /// "Send failures to chat" collecting its failed-job logs.
+    pr_send: ?PrSend = null,
+    /// The daemon does not know `git.changes.pr_status`.
+    pr_disabled: bool = false,
     /// Pointer hover target across the sheet and confirmation, so hover
     /// styling repaints only when it changes.
     hover_action: u16 = 0,
@@ -1500,6 +1914,10 @@ pub const State = struct {
         self.clearRejected();
         for (self.known_prs.items) |*entry| entry.deinit();
         self.known_prs.deinit(page);
+        for (self.pr_watches.items) |*entry| entry.deinit();
+        self.pr_watches.deinit(page);
+        if (self.pr_send) |*send| send.deinit();
+        self.pr_send = null;
         if (self.sheet) |sheet| {
             sheet.deinit();
             page.destroy(sheet);
@@ -1518,7 +1936,7 @@ pub const State = struct {
         return null;
     }
 
-    fn rememberPr(self: *State, local_thread_id: []const u8, root: []const u8, branch: []const u8, url: []const u8) void {
+    fn rememberPr(self: *State, local_thread_id: []const u8, root: []const u8, branch: []const u8, url: []const u8, number: u32) void {
         for (self.known_prs.items, 0..) |*entry, index| {
             if (std.mem.eql(u8, entry.local_thread_id, local_thread_id) and std.mem.eql(u8, entry.root, root) and std.mem.eql(u8, entry.branch, branch)) {
                 entry.deinit();
@@ -1530,7 +1948,7 @@ pub const State = struct {
             var oldest = self.known_prs.orderedRemove(0);
             oldest.deinit();
         }
-        const entry = KnownPr.init(local_thread_id, root, branch, url) catch return;
+        const entry = KnownPr.init(local_thread_id, root, branch, url, number) catch return;
         self.known_prs.append(page, entry) catch {
             var dropped = entry;
             dropped.deinit();
@@ -2283,6 +2701,8 @@ pub const ToastView = struct {
     pull_push: bool = false,
     /// Show the Create PR button (push landed on a GitHub feature branch).
     pull_request: bool = false,
+    /// Label of the watched-PR checks button (Send to chat / View PR).
+    pr_checks: ?[]const u8 = null,
     /// Running toasts have no × and ignore clicks.
     dismissible: bool = true,
     alpha: f32 = 1.0,
@@ -2316,6 +2736,7 @@ pub fn gitToastView(self: anytype) ?ToastView {
         if (sheet.pr.creating != null) return .{ .tone = .running, .title = "Creating pull request\u{2026}", .dismissible = false };
         if (sheet.pull_push_busy) return .{ .tone = .running, .title = "Pulling & pushing\u{2026}", .dismissible = false };
     }
+    if (state.pr_send != null and state.sheet == null) return .{ .tone = .running, .title = "Collecting the failed checks\u{2026}", .dismissible = false };
     if (state.toast) |*toast| {
         const phase = toastPhase(toastNowMs() - toast.shown_at_ms, toastHold(toast)) orelse return null;
         return .{
@@ -2323,7 +2744,8 @@ pub fn gitToastView(self: anytype) ?ToastView {
             .title = toast.title(),
             .detail = toast.detail(),
             .pull_push = toast.pullPushThread() != null,
-            .pull_request = toast.pullPushThread() == null and toast.pullRequestTarget() != null,
+            .pull_request = toast.pullPushThread() == null and toast.pullRequestTarget() != null and toast.pr_checks == null,
+            .pr_checks = if (toast.pr_checks) |notice| @as([]const u8, if (notice == .failed) "Send to chat" else "View PR") else null,
             .alpha = phase.alpha,
             .rise = phase.rise,
         };
@@ -2799,6 +3221,7 @@ fn applyQuickPush(self: anytype, request: *Request, result: *Result) void {
                     if (single) value.head orelse "" else "",
                     if (single) value.subject orelse "" else "",
                 );
+                if (single) notePrBranchPushed(self, thread_id, value.root);
                 if (single) {
                     const cached = repoStatusFor(state, thread_id, value.root);
                     const branch: ?[]const u8 = if (cached) |repo| repo.branch else null;
@@ -2907,18 +3330,24 @@ fn offerPrAfterCommit(self: anytype, toast: *Toast, local_thread_id: []const u8,
     if (result.repos.len != 1) return;
     const repo = result.repos[0];
     if (!std.mem.eql(u8, repo.push, "pushed")) return;
+    notePrBranchPushed(self, local_thread_id, repo.root);
     if (prOfferAfterPush(repoStatusFor(&self.git_changes, local_thread_id, repo.root), repo.branch, repo.branch_created)) {
         toast.offerPullRequest(local_thread_id, repo.root);
     }
 }
 
-/// Header menu / palette: open the PR already known for the chat's branch,
-/// else the Create pull request dialog for its eligible repository.
+/// Header menu / palette: the PR already known for the chat's branch (its
+/// state, checks and merge), else the Create pull request dialog for its
+/// eligible repository.
 pub fn startPullRequest(self: anytype, local_thread_id: []const u8) void {
     const state = &self.git_changes;
     if (state.threadStatus(local_thread_id)) |status| {
         if (state.knownPr(local_thread_id, status.repos)) |known| {
-            self.openWebLinkWithTarget(known.url, .system_browser);
+            var root_buf: [1024]u8 = undefined;
+            var url_buf: [512]u8 = undefined;
+            const root = copyInto(&root_buf, known.root);
+            const url = copyInto(&url_buf, known.url);
+            openPullRequestStatusSheet(self, local_thread_id, root, .{ .number = known.number, .url = url });
             return;
         }
         if (prCandidate(status.repos)) |repo| return openPullRequestSheet(self, local_thread_id, repo.root);
@@ -3078,13 +3507,17 @@ fn showPrResult(self: anytype, pr: proto.PullRequest, existing: bool) void {
     sheet.error_len = 0;
     sheet.setMessage(pr.url);
     if (self.palette_modal_text_focus == .commit_message) self.modal_text_selection_anchor = null;
-    if (prepared) |value| state.rememberPr(sheet.local_thread_id, value.root, value.branch, pr.url);
+    if (prepared) |value| {
+        state.rememberPr(sheet.local_thread_id, value.root, value.branch, pr.url, pr.number);
+        setPrTarget(sheet, value.root, pr.number);
+    }
 }
 
 /// The result's Open in browser button.
 pub fn prSheetOpenUrl(self: anytype) void {
     const sheet = self.git_changes.sheet orelse return;
     const pr = sheet.pr.pullRequest() orelse return;
+    if (pr.url.len == 0) return;
     self.openWebLinkWithTarget(pr.url, .system_browser);
 }
 
@@ -3092,6 +3525,7 @@ pub fn prSheetOpenUrl(self: anytype) void {
 pub fn prSheetCopyUrl(self: anytype) void {
     const sheet = self.git_changes.sheet orelse return;
     const pr = sheet.pr.pullRequest() orelse return;
+    if (pr.url.len == 0) return;
     self.setSidebarNotice(if (self.setClipboardText(pr.url)) "Copied pull request link." else "Could not copy the link.");
 }
 
@@ -3160,7 +3594,539 @@ fn applyPrCreate(self: anytype, request: *Request, result: *Result) void {
     if (request.generation != state.generation or sheet.kind != .pull_request) return;
     sheet.pr.creating = null;
     switch (result.payload) {
-        .pr_create => |parsed| showPrResult(self, parsed.value.pull_request, parsed.value.existing),
+        .pr_create => |parsed| {
+            showPrResult(self, parsed.value.pull_request, parsed.value.existing);
+            // Opened here, now: watch its checks for the notification.
+            if (!parsed.value.existing) armPrWatch(self, sheet.workspace_id, sheet.local_thread_id, parsed.value.root, parsed.value.pull_request.number);
+        },
+        else => sheet.setErrorText(prErrorText(result.err_code, result.err_message)),
+    }
+    self.markDirty();
+}
+
+// ---- Pull request status, checks and merge ---------------------------
+
+/// The sheet shows `number` in `root`: status refreshes start now.
+fn setPrTarget(sheet: *Sheet, root: []const u8, number: u32) void {
+    if (sheet.pr.matches(root, number)) return;
+    const owned = page.dupe(u8, root) catch return;
+    page.free(sheet.pr.target_root);
+    sheet.pr.target_root = owned;
+    sheet.pr.target_number = number;
+    if (sheet.pr.status) |*previous| previous.deinit();
+    sheet.pr.status = null;
+    sheet.pr.status_error_len = 0;
+    sheet.pr.refresh_requested = true;
+    sheet.pr.next_refresh_ms = 0;
+}
+
+/// Opens the pull request dialog on a known PR (header menu, palette, the
+/// checks toast): state, checks and merge, refreshed while it is open.
+pub fn openPullRequestStatusSheet(self: anytype, local_thread_id: []const u8, root: []const u8, pr: proto.PullRequest) void {
+    const ref = findThread(self, local_thread_id) orelse return;
+    const project = &self.project_controller.projects.items[ref.project_index];
+    const thread = &project.threads.items[ref.thread_index];
+    const state = &self.git_changes;
+    if (state.quick != null) {
+        self.setSidebarNotice("Another git action is still running.");
+        return;
+    }
+    closeCommitSheetSilently(self);
+    const sheet = page.create(Sheet) catch return;
+    sheet.* = .{ .kind = .pull_request, .phase = .result, .read_only = true };
+    sheet.workspace_id = page.dupe(u8, project.id) catch &.{};
+    sheet.local_thread_id = page.dupe(u8, thread.local_thread_id) catch &.{};
+    sheet.thread_title = page.dupe(u8, thread.title) catch &.{};
+    state.generation +%= 1;
+    state.sheet = sheet;
+    if (std.json.Stringify.valueAlloc(page, pr, .{})) |json| {
+        defer page.free(json);
+        sheet.pr.shown = std.json.parseFromSlice(proto.PullRequest, page, json, .{ .allocate = .alloc_always }) catch null;
+    } else |_| {}
+    sheet.pr.existing = true;
+    sheet.setMessage(pr.url);
+    setPrTarget(sheet, root, pr.number);
+    // Looking at it keeps a running watch alive.
+    if (findPrWatch(state, root, pr.number)) |watch| watch.armed_at_ms = toastNowMs();
+    self.markDirty();
+}
+
+pub fn focusedChatHasKnownPr(self: anytype) bool {
+    const ref = focusedThreadRef(self) orelse return false;
+    const thread_id = self.project_controller.projects.items[ref.project_index].threads.items[ref.thread_index].local_thread_id;
+    const status = self.git_changes.threadStatus(thread_id) orelse return false;
+    return self.git_changes.knownPr(thread_id, status.repos) != null;
+}
+
+fn findPrWatch(state: *State, root: []const u8, number: u32) ?*PrWatch {
+    for (state.pr_watches.items) |*watch| if (watch.matches(root, number)) return watch;
+    return null;
+}
+
+/// Starts (or re-arms) the background checks watch of a PR this app opened.
+fn armPrWatch(self: anytype, workspace_id: []const u8, local_thread_id: []const u8, root: []const u8, number: u32) void {
+    const state = &self.git_changes;
+    const now = toastNowMs();
+    if (findPrWatch(state, root, number)) |watch| {
+        watch.armed_at_ms = now;
+        watch.failures = 0;
+        watch.next_poll_ms = @min(watch.next_poll_ms, now + PR_WATCH_PENDING_MS);
+        return;
+    }
+    if (state.pr_watches.items.len >= MAX_PR_WATCHES) {
+        var oldest = state.pr_watches.orderedRemove(0);
+        oldest.deinit();
+    }
+    const watch = PrWatch.init(workspace_id, local_thread_id, root, number, now) catch return;
+    state.pr_watches.append(page, watch) catch {
+        var dropped = watch;
+        dropped.deinit();
+    };
+}
+
+/// A push from this chat landed on `root`: new commits mean new checks, so
+/// a watched PR there is polled again soon and kept alive.
+fn notePrBranchPushed(self: anytype, local_thread_id: []const u8, root: []const u8) void {
+    const now = toastNowMs();
+    for (self.git_changes.pr_watches.items) |*watch| {
+        if (!std.mem.eql(u8, watch.local_thread_id, local_thread_id) or !std.mem.eql(u8, watch.root, root)) continue;
+        watch.armed_at_ms = now;
+        watch.failures = 0;
+        watch.notePushed();
+        watch.next_poll_ms = now + PR_WATCH_PENDING_MS;
+    }
+}
+
+fn sheetShowsPr(state: *const State, root: []const u8, number: u32) bool {
+    const sheet = state.sheet orelse return false;
+    return sheet.kind == .pull_request and sheet.pr.matches(root, number);
+}
+
+const PrPurpose = enum { sheet, watch, send };
+const PrTarget = struct { purpose: PrPurpose, number: u32, root: []const u8 };
+
+/// `pr_status` request tag naming its target, so a failed call (no
+/// payload) still finds its sheet, watch or send.
+fn prTag(buf: []u8, purpose: PrPurpose, number: u32, root: []const u8) []const u8 {
+    return std.fmt.bufPrint(buf, "{s}\x1f{d}\x1f{s}", .{ @tagName(purpose), number, root }) catch "";
+}
+
+fn parsePrTag(tag: []const u8) ?PrTarget {
+    var parts = std.mem.splitScalar(u8, tag, 0x1f);
+    const purpose = std.meta.stringToEnum(PrPurpose, parts.next() orelse return null) orelse return null;
+    const number = std.fmt.parseInt(u32, parts.next() orelse return null, 10) catch return null;
+    return .{ .purpose = purpose, .number = number, .root = parts.rest() };
+}
+
+/// Starts at most one `pr_status` call per poll: a pending Send failures to
+/// chat, else a due sheet refresh, else the most overdue background watch.
+fn pumpPullRequests(self: anytype) void {
+    const state = &self.git_changes;
+    if (state.disabled or state.pr_disabled) return;
+    if (state.lane(.pr).busy()) return;
+    const now = toastNowMs();
+    var tag_buf: [1280]u8 = undefined;
+    if (state.pr_send) |*send| {
+        if (send.running) return;
+        if (spawn(self, .pr, .pr_status, proto.PrStatusRequest{
+            .workspace_id = send.workspace_id,
+            .local_thread_id = send.local_thread_id,
+            .root = send.root,
+            .number = send.number,
+            .include_failure_logs = true,
+        }, prTag(&tag_buf, .send, send.number, send.root), .{ .timeout_ms = PR_STATUS_LOGS_TIMEOUT_MS })) {
+            send.running = true;
+            self.markDirty();
+        }
+        return;
+    }
+    if (state.sheet) |sheet| {
+        if (sheet.kind == .pull_request and sheet.pr.target_number != 0 and !sheet.pr.merging and
+            (sheet.pr.refresh_requested or now >= sheet.pr.next_refresh_ms))
+        {
+            const options_missing = if (sheet.pr.statusValue()) |status| status.merge_options == null else true;
+            if (spawn(self, .pr, .pr_status, proto.PrStatusRequest{
+                .workspace_id = sheet.workspace_id,
+                .local_thread_id = sheet.local_thread_id,
+                .root = sheet.pr.target_root,
+                .number = sheet.pr.target_number,
+                .include_merge_options = options_missing or sheet.pr.merge_step,
+            }, prTag(&tag_buf, .sheet, sheet.pr.target_number, sheet.pr.target_root), .{ .timeout_ms = PR_STATUS_TIMEOUT_MS })) {
+                sheet.pr.status_loading = true;
+                sheet.pr.refresh_requested = false;
+                // Rescheduled when the answer lands.
+                sheet.pr.next_refresh_ms = std.math.maxInt(i64);
+                self.markDirty();
+            }
+            return;
+        }
+    }
+    var index: usize = 0;
+    while (index < state.pr_watches.items.len) {
+        const watch = &state.pr_watches.items[index];
+        if (prWatchExpired(watch.armed_at_ms, now, watch.failures) or findThread(self, watch.local_thread_id) == null) {
+            var dropped = state.pr_watches.orderedRemove(index);
+            dropped.deinit();
+            continue;
+        }
+        index += 1;
+    }
+    for (state.pr_watches.items) |*watch| {
+        if (watch.next_poll_ms > now) continue;
+        // The open sheet refreshes this PR itself and feeds the watch.
+        if (sheetShowsPr(state, watch.root, watch.number)) {
+            watch.next_poll_ms = now + prWatchDelay(watch.last_rollup, 0);
+            continue;
+        }
+        if (spawn(self, .pr, .pr_status, proto.PrStatusRequest{
+            .workspace_id = watch.workspace_id,
+            .local_thread_id = watch.local_thread_id,
+            .root = watch.root,
+            .number = watch.number,
+        }, prTag(&tag_buf, .watch, watch.number, watch.root), .{ .timeout_ms = PR_STATUS_TIMEOUT_MS })) {
+            watch.next_poll_ms = std.math.maxInt(i64);
+        }
+        return;
+    }
+}
+
+fn applyPrStatus(self: anytype, request: *Request, result: *Result) void {
+    const state = &self.git_changes;
+    const target = parsePrTag(request.tag) orelse return;
+    if (isUnknownMethod(result.err_code)) state.pr_disabled = true;
+    if (target.purpose == .send) return applyPrSend(self, result);
+    const now = toastNowMs();
+    const status: ?proto.PrStatusResult = switch (result.payload) {
+        .pr_status => |parsed| parsed.value,
+        else => null,
+    };
+
+    // Background watch: transitions notify; merged or closed ends it.
+    var watch_index: usize = 0;
+    while (watch_index < state.pr_watches.items.len) : (watch_index += 1) {
+        const watch = &state.pr_watches.items[watch_index];
+        if (!watch.matches(target.root, target.number)) continue;
+        const value = status orelse {
+            if (target.purpose == .watch) {
+                watch.failures +|= 1;
+                watch.next_poll_ms = now + prWatchDelay(watch.last_rollup, watch.failures);
+            }
+            break;
+        };
+        const rollup = parseRollup(value.checks.rollup);
+        const notice = watch.observe(value.head_sha, rollup);
+        watch.failures = 0;
+        // An ignored pre-push answer leaves the watch pending.
+        watch.next_poll_ms = now + prWatchDelay(watch.last_rollup, 0);
+        if (notice) |kind| notifyPrChecks(self, watch.local_thread_id, watch.root, kind, value);
+        if (prSheetRefreshDelay(value.state, rollup) == null) {
+            var dropped = state.pr_watches.orderedRemove(watch_index);
+            dropped.deinit();
+        }
+        break;
+    }
+
+    const sheet = state.sheet orelse return;
+    if (sheet.kind != .pull_request or !sheet.pr.matches(target.root, target.number)) return;
+    sheet.pr.status_loading = false;
+    switch (result.payload) {
+        .pr_status => |parsed| {
+            result.payload = .none;
+            if (sheet.pr.status) |*previous| previous.deinit();
+            sheet.pr.status = parsed;
+            sheet.pr.status_error_len = 0;
+            const value = parsed.value;
+            var details_buf: [MESSAGE_CAPACITY]u8 = undefined;
+            const details = prDetailsText(&details_buf, value);
+            // Rewrite only on change so a selection in progress survives.
+            if (!std.mem.eql(u8, details, sheet.message())) {
+                sheet.setMessage(details);
+                if (self.palette_modal_text_focus == .commit_message) self.modal_text_selection_anchor = null;
+            }
+            sheet.pr.next_refresh_ms = if (prSheetRefreshDelay(value.state, parseRollup(value.checks.rollup))) |delay| now + delay else std.math.maxInt(i64);
+            if (!sheet.pr.merge_step) sheet.pr.method_index = prDefaultMethodIndex(value);
+            sheet.pr.method_index = @min(sheet.pr.method_index, prMergeMethods(value).len - 1);
+            // The step's choices follow what GitHub says now.
+            if (!std.mem.eql(u8, value.state, "open")) sheet.pr.merge_step = false;
+        },
+        else => {
+            sheet.pr.status_error_len = copyInto(&sheet.pr.status_error_buf, prErrorText(result.err_code, result.err_message)).len;
+            sheet.pr.next_refresh_ms = now + PR_SHEET_SETTLED_MS;
+        },
+    }
+    self.markDirty();
+}
+
+/// Chat attention (sidebar mark and OS notification unless that chat pane
+/// has focus) plus an in-app card with the follow-up action.
+fn notifyPrChecks(self: anytype, local_thread_id: []const u8, root: []const u8, notice: ChecksNotice, status: proto.PrStatusResult) void {
+    var title_buf: [96]u8 = undefined;
+    const title = std.fmt.bufPrint(&title_buf, "Checks {s} on pull request #{d}", .{
+        if (notice == .failed) "failed" else "passed",
+        status.pull_request.number,
+    }) catch "Pull request checks finished";
+    self.notePullRequestChecks(local_thread_id, notice == .failed, title);
+    var toast: Toast = .{ .tone = if (notice == .failed) .failure else .success };
+    toast.setTitle(title);
+    var detail_buf: [320]u8 = undefined;
+    var summary_buf: [128]u8 = undefined;
+    toast.setDetail(joinDetail(&detail_buf, &.{ prChecksSummary(&summary_buf, status.checks), status.pull_request.title }));
+    toast.offerPrChecks(local_thread_id, root, status.pull_request.number, notice);
+    showToast(self, toast);
+}
+
+/// The checks card's button: Send to chat (failed) or View PR (passed).
+pub fn gitToastPrChecks(self: anytype) void {
+    const toast = if (self.git_changes.toast) |*value| value else return;
+    const target = toast.pullRequestTarget() orelse return;
+    const notice = toast.pr_checks orelse return;
+    const number = toast.pr_number;
+    var thread_buf: [128]u8 = undefined;
+    var root_buf: [1024]u8 = undefined;
+    const thread_id = copyInto(&thread_buf, target.thread);
+    const root = copyInto(&root_buf, target.root);
+    self.git_changes.toast = null;
+    self.markDirty();
+    const ref = findThread(self, thread_id) orelse return;
+    switch (notice) {
+        .failed => sendPrFailuresToChat(self, self.project_controller.projects.items[ref.project_index].id, thread_id, root, number),
+        .passed => openPullRequestStatusSheet(self, thread_id, root, .{ .number = number, .url = "" }),
+    }
+}
+
+/// Refresh button (and Retry after a failed refresh).
+pub fn prSheetRefresh(self: anytype) void {
+    const sheet = self.git_changes.sheet orelse return;
+    if (sheet.kind != .pull_request or sheet.pr.target_number == 0) return;
+    sheet.pr.refresh_requested = true;
+    self.markDirty();
+}
+
+/// A check row: its details page in the system browser.
+pub fn prSheetOpenCheck(self: anytype, index: usize) void {
+    const sheet = self.git_changes.sheet orelse return;
+    const status = sheet.pr.statusValue() orelse return;
+    if (index >= status.checks.items.len) return;
+    const link = status.checks.items[index].link;
+    if (link.len == 0) {
+        self.setSidebarNotice("This check has no details page.");
+        return;
+    }
+    self.openWebLinkWithTarget(link, .system_browser);
+}
+
+/// "Send failures to chat" from the sheet.
+pub fn prSheetSendFailures(self: anytype) void {
+    const sheet = self.git_changes.sheet orelse return;
+    const status = sheet.pr.statusValue() orelse return;
+    if (parseRollup(status.checks.rollup) != .failing) return;
+    sendPrFailuresToChat(self, sheet.workspace_id, sheet.local_thread_id, sheet.pr.target_root, sheet.pr.target_number);
+}
+
+/// The sheet's Send failures to chat is collecting logs for its PR.
+pub fn prSheetSending(self: anytype) bool {
+    const send = self.git_changes.pr_send orelse return false;
+    const sheet = self.git_changes.sheet orelse return false;
+    return sheet.pr.matches(send.root, send.number);
+}
+
+/// Collects the failing checks (with log excerpts) and drafts them into the
+/// chat's composer for the user to read and send. Never sends anything.
+pub fn sendPrFailuresToChat(self: anytype, workspace_id: []const u8, local_thread_id: []const u8, root: []const u8, number: u32) void {
+    const state = &self.git_changes;
+    if (state.pr_send != null) {
+        self.setSidebarNotice("Still collecting the failed checks.");
+        return;
+    }
+    state.pr_send = PrSend.init(workspace_id, local_thread_id, root, number) catch return;
+    pumpPullRequests(self);
+    self.markDirty();
+}
+
+fn applyPrSend(self: anytype, result: *Result) void {
+    const state = &self.git_changes;
+    var send = state.pr_send orelse return;
+    state.pr_send = null;
+    defer send.deinit();
+    switch (result.payload) {
+        .pr_status => |parsed| {
+            const summary = parsed.value.failure_summary orelse {
+                self.setSidebarNotice("The checks are no longer failing, so there is nothing to send.");
+                self.markDirty();
+                return;
+            };
+            if (sheetShowsPr(state, send.root, send.number)) closeCommitSheet(self);
+            if (draftIntoChat(self, send.local_thread_id, summary)) {
+                self.setSidebarNotice("Drafted the failed checks in the chat. Review the message, then send it.");
+            } else {
+                self.setSidebarNotice("Couldn't find the chat for this pull request.");
+            }
+        },
+        else => self.setSidebarNotice(prErrorText(result.err_code, result.err_message)),
+    }
+    self.markDirty();
+}
+
+/// Focuses the chat and appends `text` to its composer draft (after what is
+/// already there). The user reviews and sends it.
+fn draftIntoChat(self: anytype, local_thread_id: []const u8, text: []const u8) bool {
+    const ref = findThread(self, local_thread_id) orelse return false;
+    self.selectThreadForProject(ref.project_index, ref.thread_index);
+    const thread = &self.project_controller.projects.items[ref.project_index].threads.items[ref.thread_index];
+    const existing = std.mem.trim(u8, thread.currentDraft(), " \t\r\n");
+    const combined = (if (existing.len == 0)
+        page.dupe(u8, text)
+    else
+        std.fmt.allocPrint(page, "{s}\n\n{s}", .{ existing, text })) catch return false;
+    defer page.free(combined);
+    thread.setDraft(combined);
+    self.noteThreadDraftMutation(thread);
+    self.resetComposerInputWidget();
+    self.composer_controller.composer.focused = true;
+    self.composer_controller.focused = true;
+    self.markDirty();
+    return true;
+}
+
+pub const MergeOption = enum { delete_branch, auto_merge, override_checks };
+
+/// Merge… : the step with method, options and the confirm button.
+pub fn prSheetBeginMerge(self: anytype) void {
+    const sheet = self.git_changes.sheet orelse return;
+    const status = sheet.pr.statusValue() orelse return;
+    sheet.pr.merge_step = true;
+    sheet.pr.method_index = prDefaultMethodIndex(status);
+    sheet.pr.delete_branch = if (status.merge_options) |options| options.delete_branch_on_merge else false;
+    sheet.pr.auto_merge = false;
+    sheet.pr.override_checks = false;
+    sheet.pr.notice_len = 0;
+    sheet.error_len = 0;
+    // Fresh facts (and the merge settings) before the user confirms.
+    sheet.pr.refresh_requested = true;
+    self.markDirty();
+}
+
+pub fn prSheetCancelMerge(self: anytype) void {
+    const sheet = self.git_changes.sheet orelse return;
+    if (sheet.pr.merging) return;
+    sheet.pr.merge_step = false;
+    sheet.error_len = 0;
+    self.markDirty();
+}
+
+pub fn prSheetSelectMethod(self: anytype, index: usize) void {
+    const sheet = self.git_changes.sheet orelse return;
+    const status = sheet.pr.statusValue() orelse return;
+    if (sheet.pr.merging or index >= prMergeMethods(status).len) return;
+    sheet.pr.method_index = index;
+    self.markDirty();
+}
+
+pub fn prSheetToggleMergeOption(self: anytype, option: MergeOption) void {
+    const sheet = self.git_changes.sheet orelse return;
+    if (sheet.pr.merging) return;
+    switch (option) {
+        .delete_branch => sheet.pr.delete_branch = !sheet.pr.delete_branch,
+        .auto_merge => {
+            const allowed = if (sheet.pr.statusValue()) |status| (if (status.merge_options) |options| options.auto_merge_allowed else false) else false;
+            if (allowed) sheet.pr.auto_merge = !sheet.pr.auto_merge;
+        },
+        .override_checks => sheet.pr.override_checks = !sheet.pr.override_checks,
+    }
+    sheet.error_len = 0;
+    self.markDirty();
+}
+
+/// The merge step's confirm button. The daemon re-checks everything.
+pub fn prSheetConfirmMerge(self: anytype) void {
+    const state = &self.git_changes;
+    const sheet = state.sheet orelse return;
+    if (sheet.pr.merging or !sheet.pr.merge_step) return;
+    const status = sheet.pr.statusValue() orelse return;
+    var note_buf: [200]u8 = undefined;
+    const view = prMergeView(&note_buf, status, sheet.pr.auto_merge, sheet.pr.override_checks);
+    if (!view.can_merge) return;
+    sheet.error_len = 0;
+    sheet.pr.notice_len = 0;
+    if (!spawn(self, .sheet, .pr_merge, proto.PrMergeRequest{
+        .workspace_id = sheet.workspace_id,
+        .root = sheet.pr.target_root,
+        .number = sheet.pr.target_number,
+        .local_thread_id = sheet.local_thread_id,
+        .method = sheet.pr.method(),
+        .delete_branch = sheet.pr.delete_branch,
+        .auto = sheet.pr.auto_merge,
+        .override_checks = sheet.pr.override_checks and view.needs_override,
+        .head_sha = if (status.head_sha.len > 0) status.head_sha else null,
+    }, "", .{ .timeout_ms = PR_MERGE_TIMEOUT_MS, .generation = state.generation })) {
+        sheet.setErrorText("Another git action is still running. Try again in a moment.");
+        self.markDirty();
+        return;
+    }
+    sheet.pr.merging = true;
+    self.markDirty();
+}
+
+/// Mark ready (a draft): `gh pr ready`.
+pub fn prSheetMarkReady(self: anytype) void {
+    const state = &self.git_changes;
+    const sheet = state.sheet orelse return;
+    if (sheet.pr.readying or sheet.pr.target_number == 0) return;
+    sheet.error_len = 0;
+    sheet.pr.notice_len = 0;
+    if (!spawn(self, .sheet, .pr_ready, proto.PrReadyRequest{
+        .workspace_id = sheet.workspace_id,
+        .root = sheet.pr.target_root,
+        .number = sheet.pr.target_number,
+        .local_thread_id = sheet.local_thread_id,
+    }, "", .{ .timeout_ms = PR_READY_TIMEOUT_MS, .generation = state.generation })) {
+        sheet.setErrorText("Another git action is still running. Try again in a moment.");
+        self.markDirty();
+        return;
+    }
+    sheet.pr.readying = true;
+    self.markDirty();
+}
+
+fn applyPrMerge(self: anytype, request: *Request, result: *Result) void {
+    const state = &self.git_changes;
+    const sheet = state.sheet orelse return;
+    if (request.generation != state.generation or sheet.kind != .pull_request) return;
+    sheet.pr.merging = false;
+    sheet.pr.refresh_requested = true;
+    switch (result.payload) {
+        .pr_merge => |parsed| {
+            const value = parsed.value;
+            sheet.pr.merge_step = false;
+            var buf: [240]u8 = undefined;
+            const text = if (std.mem.eql(u8, value.outcome, "auto_merge_enabled"))
+                std.fmt.bufPrint(&buf, "Auto-merge is on: GitHub merges #{d} when its checks pass.", .{value.pull_request.number}) catch "Auto-merge is on."
+            else if (value.branch_delete_error) |reason|
+                reason
+            else if (value.branch_deleted)
+                std.fmt.bufPrint(&buf, "Merged pull request #{d}; its branch is gone from GitHub. Your local branch is unchanged.", .{value.pull_request.number}) catch "Merged."
+            else
+                std.fmt.bufPrint(&buf, "Merged pull request #{d}.", .{value.pull_request.number}) catch "Merged.";
+            sheet.pr.setNotice(text);
+            // Auto-merge settles later: keep an eye on it for the notification.
+            if (std.mem.eql(u8, value.outcome, "auto_merge_enabled")) armPrWatch(self, sheet.workspace_id, sheet.local_thread_id, sheet.pr.target_root, sheet.pr.target_number);
+        },
+        else => sheet.setErrorText(prErrorText(result.err_code, result.err_message)),
+    }
+    self.markDirty();
+}
+
+fn applyPrReady(self: anytype, request: *Request, result: *Result) void {
+    const state = &self.git_changes;
+    const sheet = state.sheet orelse return;
+    if (request.generation != state.generation or sheet.kind != .pull_request) return;
+    sheet.pr.readying = false;
+    sheet.pr.refresh_requested = true;
+    switch (result.payload) {
+        .pr_ready => |parsed| {
+            var buf: [96]u8 = undefined;
+            sheet.pr.setNotice(std.fmt.bufPrint(&buf, "Pull request #{d} is ready for review.", .{parsed.value.pull_request.number}) catch "Ready for review.");
+        },
         else => sheet.setErrorText(prErrorText(result.err_code, result.err_message)),
     }
     self.markDirty();
@@ -3312,9 +4278,18 @@ pub fn pollGitChanges(self: anytype) void {
             .pull_push => applyPullPushResult(self, done.request, &result),
             .pr_prepare => applyPrPrepare(self, done.request, &result),
             .pr_create => applyPrCreate(self, done.request, &result),
+            .pr_merge => applyPrMerge(self, done.request, &result),
+            .pr_ready => applyPrReady(self, done.request, &result),
             else => {},
         }
     }
+    if (takeCompleted(state.lane(.pr))) |done| {
+        var result = done.result;
+        defer result.deinit();
+        defer done.request.deinit();
+        applyPrStatus(self, done.request, &result);
+    }
+    pumpPullRequests(self);
     if (takeCompleted(state.lane(.quick_message))) |done| {
         var result = done.result;
         defer result.deinit();
@@ -3589,6 +4564,188 @@ test "pull request text splits into title and body and back" {
     try testing.expectEqualStrings("Pull request #7 is already open", prOutcomeTitle(&buf, .{ .number = 7, .url = "u" }, true));
     try testing.expectEqualStrings("GitHub CLI is not signed in.", prErrorText("gh_unauthenticated", "GitHub CLI is not signed in."));
     try testing.expect(std.mem.startsWith(u8, prErrorText("method_not_found", "x"), "Restart Verde"));
+}
+
+test "pull request polling is bounded and slows down once checks settle" {
+    try testing.expectEqual(@as(?i64, PR_SHEET_PENDING_MS), prSheetRefreshDelay("open", .pending));
+    try testing.expectEqual(@as(?i64, PR_SHEET_SETTLED_MS), prSheetRefreshDelay("draft", .failing));
+    try testing.expect(prSheetRefreshDelay("merged", .pending) == null);
+    try testing.expect(prSheetRefreshDelay("closed", .none) == null);
+
+    try testing.expectEqual(PR_WATCH_PENDING_MS, prWatchDelay(.pending, 0));
+    try testing.expectEqual(PR_WATCH_PENDING_MS, prWatchDelay(null, 0));
+    try testing.expectEqual(PR_WATCH_SETTLED_MS, prWatchDelay(.passing, 0));
+    try testing.expectEqual(PR_WATCH_SETTLED_MS, prWatchDelay(.none, 0));
+    // Errors back off exponentially up to the cap.
+    try testing.expectEqual(PR_WATCH_PENDING_MS, prWatchDelay(.passing, 1));
+    try testing.expectEqual(PR_WATCH_PENDING_MS * 2, prWatchDelay(.passing, 2));
+    try testing.expectEqual(PR_WATCH_PENDING_MS * 8, prWatchDelay(.pending, 4));
+    try testing.expectEqual(PR_WATCH_BACKOFF_MAX_MS, prWatchDelay(.pending, 200));
+    // Hard stops: lifetime since the last arm, or repeated failures.
+    try testing.expect(!prWatchExpired(1_000, 1_000 + PR_WATCH_LIFETIME_MS - 1, 0));
+    try testing.expect(prWatchExpired(1_000, 1_000 + PR_WATCH_LIFETIME_MS, 0));
+    try testing.expect(prWatchExpired(1_000, 1_000, PR_WATCH_MAX_FAILURES));
+
+    var buf: [1280]u8 = undefined;
+    const tag = prTag(&buf, .watch, 12, "/w/app\x1fodd");
+    const target = parsePrTag(tag).?;
+    try testing.expectEqual(PrPurpose.watch, target.purpose);
+    try testing.expectEqual(@as(u32, 12), target.number);
+    try testing.expectEqualStrings("/w/app\x1fodd", target.root);
+    try testing.expect(parsePrTag("") == null);
+    try testing.expect(parsePrTag("commit") == null);
+}
+
+test "checks notify once per change into failing or passing" {
+    // A PR opened here starts as pending.
+    try testing.expectEqual(ChecksNotice.failed, checksTransition(.pending, .failing).?);
+    try testing.expectEqual(ChecksNotice.passed, checksTransition(.pending, .passing).?);
+    // Nothing for running, for no checks, for repeats, or for a PR first
+    // seen already settled.
+    try testing.expect(checksTransition(.pending, .pending) == null);
+    try testing.expect(checksTransition(.pending, .none) == null);
+    try testing.expect(checksTransition(.failing, .failing) == null);
+    try testing.expect(checksTransition(.passing, .passing) == null);
+    try testing.expect(checksTransition(null, .failing) == null);
+    // CI that ran entirely between two polls still counts.
+    try testing.expectEqual(ChecksNotice.passed, checksTransition(.none, .passing).?);
+    try testing.expectEqual(ChecksNotice.passed, checksTransition(.failing, .passing).?);
+    try testing.expectEqual(ChecksNotice.failed, checksTransition(.passing, .failing).?);
+
+    // A sequence of polls raises exactly two notices.
+    var last: ?Rollup = .pending;
+    var notices: usize = 0;
+    for ([_]Rollup{ .none, .pending, .pending, .failing, .failing, .pending, .passing, .passing }) |rollup| {
+        if (checksTransition(last, rollup) != null) notices += 1;
+        last = rollup;
+    }
+    try testing.expectEqual(@as(usize, 2), notices);
+
+    // After a push, an answer still on the previous head carries that
+    // commit's checks: no early "passed" until the head moves.
+    var watch = try PrWatch.init("w1", "t1", "/w/app", 12, 0);
+    defer watch.deinit();
+    try testing.expectEqual(ChecksNotice.passed, watch.observe("aaa1", .passing).?);
+    watch.notePushed();
+    try testing.expect(watch.observe("aaa1", .passing) == null);
+    try testing.expectEqual(@as(?Rollup, .pending), watch.last_rollup);
+    try testing.expect(watch.observe("bbb2", .pending) == null);
+    try testing.expectEqual(ChecksNotice.passed, watch.observe("bbb2", .passing).?);
+    // The new head's checks can settle between polls.
+    watch.notePushed();
+    try testing.expect(watch.observe("bbb2", .passing) == null);
+    try testing.expectEqual(ChecksNotice.failed, watch.observe("ccc3", .failing).?);
+    // Without a head (older daemon) answers count as before.
+    watch.notePushed();
+    try testing.expectEqual(ChecksNotice.failed, watch.observe("", .failing).?);
+    // A push before any answer has no previous head to ignore.
+    var fresh = try PrWatch.init("w1", "t1", "/w/app", 13, 0);
+    defer fresh.deinit();
+    fresh.notePushed();
+    try testing.expectEqual(ChecksNotice.passed, fresh.observe("aaa1", .passing).?);
+
+    var toast: Toast = .{ .tone = .failure };
+    toast.offerPrChecks("t1", "/w/app", 12, .failed);
+    try testing.expectEqual(ChecksNotice.failed, toast.pr_checks.?);
+    try testing.expectEqual(@as(u32, 12), toast.pr_number);
+    // Failure cards stay until dismissed; passing ones hold like Create PR.
+    try testing.expect(toastHold(&toast) == null);
+    var passed: Toast = .{ .tone = .success };
+    passed.offerPrChecks("t1", "/w/app", 12, .passed);
+    try testing.expectEqual(@as(?i64, TOAST_PR_HOLD_MS), toastHold(&passed));
+}
+
+fn testPrStatus(overrides: struct {
+    state: []const u8 = "open",
+    mergeable: []const u8 = "mergeable",
+    merge_state: []const u8 = "clean",
+    review: ?[]const u8 = null,
+    rollup: []const u8 = "passing",
+    failed: u32 = 0,
+    pending: u32 = 0,
+    options: ?proto.PrMergeOptions = null,
+}) proto.PrStatusResult {
+    return .{
+        .root = "/w/app",
+        .repository = "acme/app",
+        .pull_request = .{ .number = 12, .url = "https://github.com/acme/app/pull/12", .title = "Add X" },
+        .state = overrides.state,
+        .head = "feature/x",
+        .base = "main",
+        .head_sha = "abc",
+        .mergeable = overrides.mergeable,
+        .merge_state = overrides.merge_state,
+        .review_decision = overrides.review,
+        .checks = .{ .rollup = overrides.rollup, .failed = overrides.failed, .pending = overrides.pending, .passed = 3 },
+        .merge_options = overrides.options,
+    };
+}
+
+test "the merge step mirrors the daemon guard rails" {
+    var buf: [200]u8 = undefined;
+    try testing.expect(prMergeView(&buf, testPrStatus(.{}), false, false).can_merge);
+    const draft = prMergeView(&buf, testPrStatus(.{ .state = "draft" }), false, true);
+    try testing.expect(!draft.can_merge and draft.blocked);
+    try testing.expect(!prMergeView(&buf, testPrStatus(.{ .state = "merged" }), false, true).can_merge);
+    const conflict = prMergeView(&buf, testPrStatus(.{ .mergeable = "conflicting" }), true, true);
+    try testing.expect(!conflict.can_merge and conflict.blocked);
+    try testing.expectEqualStrings("#12 has conflicts with main. Resolve them first.", conflict.note.?);
+
+    // Failing checks need "Merge anyway", even with auto-merge.
+    const failing = testPrStatus(.{ .rollup = "failing", .failed = 2 });
+    const refused = prMergeView(&buf, failing, false, false);
+    try testing.expect(!refused.can_merge and refused.needs_override and !refused.blocked);
+    try testing.expectEqualStrings("2 checks are failing. Merging anyway skips them.", refused.note.?);
+    try testing.expect(!prMergeView(&buf, failing, true, false).can_merge);
+    try testing.expect(prMergeView(&buf, failing, false, true).can_merge);
+
+    // Running checks: auto-merge waits for them, or merge anyway.
+    const pending = testPrStatus(.{ .rollup = "pending", .pending = 1, .merge_state = "blocked" });
+    try testing.expect(!prMergeView(&buf, pending, false, false).can_merge);
+    try testing.expect(prMergeView(&buf, pending, false, true).can_merge);
+    const auto = prMergeView(&buf, pending, true, false);
+    try testing.expect(auto.can_merge and !auto.needs_override);
+
+    // Branch rules block an immediate merge once checks are quiet.
+    const review = prMergeView(&buf, testPrStatus(.{ .merge_state = "blocked", .review = "review_required" }), false, false);
+    try testing.expect(!review.can_merge and review.blocked);
+    try testing.expectEqualStrings("Needs an approving review before GitHub allows merging.", review.note.?);
+    try testing.expect(prMergeView(&buf, testPrStatus(.{ .merge_state = "blocked" }), true, false).can_merge);
+    try testing.expect(!prMergeView(&buf, testPrStatus(.{ .merge_state = "behind" }), false, false).can_merge);
+
+    // Methods: the repository's (default first choice), else all three.
+    const options: proto.PrMergeOptions = .{ .methods = &.{ "merge", "rebase" }, .default_method = "rebase", .auto_merge_allowed = true };
+    const with_options = testPrStatus(.{ .options = options });
+    try testing.expectEqual(@as(usize, 2), prMergeMethods(with_options).len);
+    try testing.expectEqual(@as(usize, 1), prDefaultMethodIndex(with_options));
+    try testing.expectEqual(@as(usize, 3), prMergeMethods(testPrStatus(.{})).len);
+    try testing.expectEqual(@as(usize, 0), prDefaultMethodIndex(testPrStatus(.{})));
+    try testing.expectEqualStrings("Merge commit", prMethodLabel("merge"));
+}
+
+test "pull request status text lists state, checks and links" {
+    var buf: [512]u8 = undefined;
+    try testing.expectEqualStrings("Open \u{00B7} No conflicts \u{00B7} Review required", prStatusLine(&buf, testPrStatus(.{ .review = "review_required" })));
+    try testing.expectEqualStrings("Merged", prStatusLine(&buf, testPrStatus(.{ .state = "merged" })));
+    var status = testPrStatus(.{ .rollup = "failing", .failed = 1, .pending = 2 });
+    try testing.expectEqualStrings("1 failing \u{00B7} 2 running \u{00B7} 3 passed", prChecksSummary(&buf, status.checks));
+    try testing.expectEqualStrings("No checks reported", prChecksSummary(&buf, .{ .rollup = "none" }));
+
+    status.checks.items = &.{
+        .{ .name = "build", .workflow = "CI", .state = "fail", .link = "https://github.com/acme/app/actions/runs/1/job/2" },
+        .{ .name = "lint", .state = "pass" },
+    };
+    status.checks.omitted = 4;
+    try testing.expectEqualStrings(
+        "https://github.com/acme/app/pull/12\nbuild \u{00B7} CI \u{00B7} failed \u{00B7} https://github.com/acme/app/actions/runs/1/job/2\nlint \u{00B7} passed\n\u{2026} 4 more checks on GitHub",
+        prDetailsText(&buf, status),
+    );
+    // A small buffer truncates instead of failing.
+    var tiny: [20]u8 = undefined;
+    const truncated = prDetailsText(&tiny, status);
+    try testing.expect(truncated.len <= tiny.len and std.mem.startsWith(u8, status.pull_request.url, truncated));
+    try testing.expectEqualStrings("running", prCheckStateLabel("pending"));
+    try testing.expectEqualStrings("cancelled", prCheckStateLabel("cancel"));
 }
 
 test "toasts offer Create PR and hold longer while they do" {

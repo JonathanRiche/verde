@@ -632,7 +632,8 @@ fn renderNoticeToast(state: *runtime.AppState, stack: *ToastStack, area: palette
 // git action runs, then a green check (auto-dismisses), amber warning or red
 // error (stay until dismissed). Title, muted detail, × and, for a rejected
 // push, a Pull & push button (or, for a push to a GitHub feature branch, a
-// Create PR button). State and timing live in
+// Create PR button; for a watched PR whose checks settled, Send to chat or
+// View PR). State and timing live in
 // git_changes_controller (`gitToastView`); this draws and records hit rects.
 const GIT_TOAST_TITLE_FONT_UI: f32 = 13.5;
 const GIT_TOAST_DETAIL_FONT_UI: f32 = 12.0;
@@ -662,8 +663,9 @@ var git_toast_card: ?palette.Rect = null;
 var git_toast_close: ?palette.Rect = null;
 var git_toast_action: ?palette.Rect = null;
 var git_toast_dismissible: bool = false;
-/// The action button is Create PR (else Pull & push).
-var git_toast_action_is_pr: bool = false;
+/// What the card's action button runs.
+const GitToastAction = enum { pull_push, pull_request, pr_checks };
+var git_toast_action_kind: GitToastAction = .pull_push;
 
 /// Draws the git card into the bottom slot of the toast stack.
 fn renderGitToast(state: *runtime.AppState, stack: *ToastStack) void {
@@ -682,8 +684,8 @@ fn renderGitToast(state: *runtime.AppState, stack: *ToastStack) void {
     const title_h = title_font * 1.25;
     const detail_line_h = detail_font * 1.25;
     const close_size = if (view.dismissible) theme.scaledUi(GIT_TOAST_CLOSE_UI) else 0.0;
-    const has_action = view.pull_push or view.pull_request;
-    const button_label: []const u8 = if (view.pull_push) "Pull & push" else "Create PR";
+    const has_action = view.pull_push or view.pull_request or view.pr_checks != null;
+    const button_label: []const u8 = if (view.pull_push) "Pull & push" else if (view.pr_checks) |label| label else "Create PR";
     const button_font = theme.scaledUi(12.5);
     const button_w = if (has_action)
         runtime.paletteUiTextPrefixWidth(button_label, button_font, button_label.len) + theme.scaledUi(22.0)
@@ -786,7 +788,7 @@ fn renderGitToast(state: *runtime.AppState, stack: *ToastStack) void {
     }
     git_toast_card = card;
     git_toast_dismissible = view.dismissible;
-    git_toast_action_is_pr = view.pull_request and !view.pull_push;
+    git_toast_action_kind = if (view.pull_push) .pull_push else if (view.pr_checks != null) .pr_checks else .pull_request;
 }
 
 /// Eight dots on a ring, the head brightest; steps on the toast's wake tick
@@ -821,7 +823,11 @@ pub fn handleGitToastMouseButton(state: *runtime.AppState, x: f32, y: f32, down:
     if (!pointInRect(x, y, card)) return false;
     if (!down) return true;
     if (git_toast_action) |rect| if (pointInRect(x, y, rect)) {
-        if (git_toast_action_is_pr) state.gitToastPullRequest() else state.gitToastPullPush();
+        switch (git_toast_action_kind) {
+            .pull_push => state.gitToastPullPush(),
+            .pull_request => state.gitToastPullRequest(),
+            .pr_checks => state.gitToastPrChecks(),
+        }
         return true;
     };
     if (git_toast_dismissible) state.dismissGitToast();
@@ -3124,7 +3130,14 @@ fn dismissTopModal(state: *runtime.AppState) void {
         // A commit or PR create in flight keeps the sheet up so its result
         // stays visible. (Without a sheet this dismisses the default-branch
         // confirmation.)
-        if (state.commitSheet()) |sheet| if (sheet.running()) return;
+        if (state.commitSheet()) |sheet| {
+            if (sheet.running()) return;
+            // The pull request merge step is a layer of its own: back out.
+            if (sheet.kind == .pull_request and sheet.pr.merge_step) {
+                state.prSheetCancelMerge();
+                return;
+            }
+        }
         state.closeCommitSheet();
         blurModalTextInput(state);
         return;
