@@ -44,10 +44,16 @@ final class LineSelection {
     }
     func clear() { anchor = nil; focus = nil }
     func picked() -> PickedLines? { range.flatMap { source?($0) } }
+    /// Bound by a diff viewer that supports Comment: turns positions into quoted diff lines.
+    @ObservationIgnored var commentSource: ((ClosedRange<Int>) -> DiffPick?)?
 }
 
 private struct LineSelectionKey: EnvironmentKey {
     static let defaultValue: LineSelection? = nil
+}
+
+private struct DiffCommentKey: EnvironmentKey {
+    static let defaultValue: ((ClosedRange<Int>) -> Void)? = nil
 }
 
 extension EnvironmentValues {
@@ -56,6 +62,79 @@ extension EnvironmentValues {
         get { self[LineSelectionKey.self] }
         set { self[LineSelectionKey.self] = newValue }
     }
+    /// Comment on diff positions (1-based rows, headers excluded); nil where commenting is unavailable.
+    var diffComment: ((ClosedRange<Int>) -> Void)? {
+        get { self[DiffCommentKey.self] }
+        set { self[DiffCommentKey.self] = newValue }
+    }
+}
+
+/// Picked diff rows for a comment: each side's line range and the rows as unified-diff lines
+/// (`-`/`+`/` ` prefixed), like the desktop Changes selection. The core picks the cited side.
+struct DiffPick: Equatable {
+    let oldFirst: UInt64?
+    let oldLast: UInt64?
+    let newFirst: UInt64?
+    let newLast: UInt64?
+    let snippet: String
+}
+
+/// What the `diff_comment` utility needs besides the pick.
+struct DiffCommentRequest {
+    let path: String
+    let projectPath: String
+    let pick: DiffPick
+    var filterThreadID: String? = nil
+    var owners: [GitWorkspaceOwner] = []
+}
+
+struct DiffCommentDraft: Equatable {
+    let text: String
+    let targetThreadID: String?
+}
+
+/// Where a Changes-view comment goes: the filtered chat and the file's claimants.
+struct DiffCommentContext {
+    let projectPath: String
+    let filterThreadID: String?
+    let owners: [GitWorkspaceOwner]
+}
+
+func diffPick(_ rows: [DiffRow], range: ClosedRange<Int>) -> DiffPick? {
+    guard !rows.isEmpty else { return nil }
+    let lower = min(max(range.lowerBound - 1, 0), rows.count)
+    let upper = min(max(range.upperBound, 0), rows.count)
+    guard lower < upper else { return nil }
+    let picked = rows[lower..<upper].filter { $0.kind != "meta" }
+    guard !picked.isEmpty else { return nil }
+    let old = picked.compactMap(\.oldLine)
+    let new = picked.compactMap(\.newLine)
+    let snippet = picked.map { row in (row.kind == "add" ? "+" : row.kind == "delete" ? "-" : " ") + row.raw }.joined(separator: "\n")
+    return DiffPick(oldFirst: old.min(), oldLast: old.max(), newFirst: new.min(), newLast: new.max(), snippet: snippet)
+}
+
+private let hunkCommentContext = 3
+
+/// Positions (1-based, across hunks) a hunk's Comment quotes: its changed rows with up to three
+/// context rows around them (the whole hunk of an ordinary patch; just the edits of a full-file
+/// one). Nil for a hunk without changes.
+func hunkCommentRange(_ model: DiffFileModel, hunk: Int) -> ClosedRange<Int>? {
+    guard model.hunks.indices.contains(hunk) else { return nil }
+    let rows = model.hunks[hunk].rows
+    let changed = rows.indices.filter { rows[$0].kind == "add" || rows[$0].kind == "delete" }
+    guard let firstChange = changed.first, let lastChange = changed.last else { return nil }
+    let start = model.hunks.prefix(hunk).reduce(0) { $0 + $1.rows.count }
+    let first = max(firstChange - hunkCommentContext, 0)
+    let last = min(lastChange + hunkCommentContext, rows.count - 1)
+    return (start + first + 1)...(start + last + 1)
+}
+
+/// The chat a comment lands in: `target` (the core's pick) when it is one of the workspace's
+/// chats, else the chat Ask agent would offer first (open, most recent): the phone's stand-in for
+/// desktop's focused chat. Nil when the workspace has no chat.
+func commentChat(_ target: String?, threads: [ThreadSummary]) -> String? {
+    if let target, threads.contains(where: { $0.thread_id == target && !$0.archived }) { return target }
+    return askTargets(threads).first?.thread_id
 }
 
 var selectedLineColor: Color { VerdeTheme.accent.opacity(0.2) }
@@ -158,6 +237,22 @@ enum PromptHandoff {
     static func clear() { pending.removeAll() }
 }
 
+/// Diff comments waiting for their chat screen to open: appended to the composer draft, never
+/// sent. In memory only; several comments for one chat before it opens are kept in order.
+@MainActor
+enum CommentHandoff {
+    private static var pending: [String: String] = [:]
+    private static func key(_ host: String?, _ workspace: String, _ thread: String) -> String {
+        (host ?? "") + "\u{0}" + workspace + "\u{0}" + thread
+    }
+    static func put(host: String?, workspace: String, thread: String, text: String) {
+        let k = key(host, workspace, thread)
+        pending[k] = pending[k].map { appendDraftText($0, text) } ?? text
+    }
+    static func take(host: String?, workspace: String, thread: String) -> String? { pending.removeValue(forKey: key(host, workspace, thread)) }
+    static func clear() { pending.removeAll() }
+}
+
 /// Selection gestures on one viewer row: a tap on the line-number gutter starts or extends a
 /// selection; a tap on the text clears a selection it is inside, or extends an active one; a
 /// long press starts one. Plain drags still scroll.
@@ -247,6 +342,8 @@ struct SelectionBar: View {
     let picked: PickedLines?
     let onAsk: () -> Void
     let onClear: () -> Void
+    /// Drafts in the owning chat's composer; sends nothing (desktop's Comment chip). Diffs only.
+    var onComment: (() -> Void)? = nil
 
     var body: some View {
         HStack(spacing: 8) {
@@ -255,6 +352,10 @@ struct SelectionBar: View {
             Text(picked.map(linesLabel) ?? "Nothing to ask about").font(VerdeTheme.ui(13, bold: true)).lineLimit(1)
             Spacer(minLength: 0)
             Button("Copy") { if let picked { UIPasteboard.general.string = picked.text } }.disabled(picked == nil)
+            if let onComment {
+                Button("Comment", action: onComment).buttonStyle(.bordered).disabled(picked == nil)
+                    .accessibilityIdentifier("selection-comment")
+            }
             Button("Ask agent", action: onAsk).buttonStyle(PrimaryButtonStyle(fullWidth: false)).disabled(picked == nil)
                 .accessibilityIdentifier("selection-ask")
         }
@@ -345,12 +446,14 @@ private struct AskRequest: Identifiable {
 /// Wraps a viewer with line selection: provides `lineSelection`, shows the selection bar and the
 /// ask sheet, and hands the formatted message to the chosen chat's screen. `path` is the absolute
 /// path the selection belongs to (nil disables asking). `roots` name the message's path (default:
-/// the workspace folders; diffs pass their repository).
+/// the workspace folders; diffs pass their repository). `comment` enables Comment (the Changes
+/// diff only): the shared `diff_comment` draft goes to the owning chat's composer, unsent.
 struct SelectionScope<Content: View>: View {
     let browse: BrowseModel
     let explorer: ExplorerModel
     let path: String?
     var roots: [ExplorerRoot]? = nil
+    var comment: DiffCommentContext? = nil
     @ViewBuilder let content: () -> Content
     @Environment(\.openRoute) private var openRoute
     @State private var selection = LineSelection()
@@ -359,20 +462,40 @@ struct SelectionScope<Content: View>: View {
     @State private var error: String?
     @State private var opening: BrowseRoute?
     @State private var requestedRoots = false
+    @State private var commenting = false
+    @State private var commentError: String?
 
     var body: some View {
         let workspace = browse.state.workspaces?.items.first { $0.workspace_id == explorer.workspaceID }
+        let commenter: ((ClosedRange<Int>) -> Void)? = comment == nil || path == nil ? nil : { range in commentOn(range) }
         VStack(spacing: 0) {
             content()
                 .environment(\.lineSelection, path == nil ? nil : selection)
+                .environment(\.diffComment, commenter)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if let commentError {
+                HStack(spacing: 8) {
+                    Text(commentError).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.warning)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button { self.commentError = nil } label: { Image(systemName: "xmark").frame(width: 44, height: 44) }
+                        .accessibilityLabel("Dismiss")
+                }
+                .padding(.leading, 12).padding(.trailing, 4)
+                .background(VerdeTheme.alternate)
+                .accessibilityIdentifier("comment-error")
+            }
             if path != nil, selection.range != nil {
                 let picked = selection.picked()
                 SelectionBar(picked: picked, onAsk: {
                     error = nil
                     if let picked { asking = AskRequest(picked: picked) }
-                }, onClear: { selection.clear() })
+                }, onClear: { selection.clear() }, onComment: commenter == nil ? nil : { if !commenting, let range = selection.range { commentOn(range) } })
             }
+        }
+        .onChange(of: commentError) { _, text in
+            // Announced like Android's polite live region.
+            if let text, UIAccessibility.isVoiceOverRunning { UIAccessibility.post(notification: .announcement, argument: text) }
         }
         // Roots name non-home folders in the message; load them once if nothing cached them yet.
         .onAppear {
@@ -407,6 +530,26 @@ struct SelectionScope<Content: View>: View {
             // The chat opens once the sheet is gone, so the push isn't lost to its dismissal.
             opening = .thread(workspace: explorer.workspaceID, thread: thread)
             asking = nil
+        }
+    }
+
+    /// Comment (selection bar or a hunk's button): the shared draft goes to the owning chat's
+    /// composer through `CommentHandoff`, then that chat opens. Nothing is sent.
+    private func commentOn(_ range: ClosedRange<Int>) {
+        guard let path, let context = comment, !commenting, let pick = selection.commentSource?(range) else { return }
+        commenting = true
+        commentError = nil
+        Task {
+            let draft = await explorer.comment(DiffCommentRequest(path: path, projectPath: context.projectPath, pick: pick,
+                                                                  filterThreadID: context.filterThreadID, owners: context.owners))
+            let threads = browse.state.workspaces?.items.first { $0.workspace_id == explorer.workspaceID }?.threads ?? []
+            let thread = commentChat(draft?.targetThreadID, threads: threads)
+            commenting = false
+            guard let draft else { commentError = "Couldn't prepare the comment. Try fewer lines."; return }
+            guard let thread else { commentError = "Open a chat in this workspace to comment on changes."; return }
+            CommentHandoff.put(host: browse.hostID, workspace: explorer.workspaceID, thread: thread, text: draft.text)
+            selection.clear()
+            openRoute(.thread(workspace: explorer.workspaceID, thread: thread))
         }
     }
 }

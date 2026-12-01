@@ -47,7 +47,9 @@ func transcriptBanner(_ state: TranscriptState, _ nowMs: Int64, sendError: Local
     gates.home = nil
     gates.workspaces = nil
     gates.savedAtMs = nil
-    if let banner = browseBanner(gates, nowMs) { return banner }
+    // Host gates first; the slim "Reconnecting…" capsule yields to this thread's own error.
+    let host = browseBanner(gates, nowMs)
+    if let host, !host.slim { return host }
     // A failed approval decision is also mirrored into the thread error; the approval card reports it.
     if let error = state.thread?.error, state.thread?.page.loading != true, !sameError(error, state.thread?.approval?.error),
        !isSendFailure(error, thread: state.thread, sendError: sendError, sendNotice: sendNotice) {
@@ -56,7 +58,7 @@ func transcriptBanner(_ state: TranscriptState, _ nowMs: Int64, sendError: Local
         let lead = loaded ? "Something went wrong in this chat." : "Couldn't load this chat."
         return Banner(text: "\(lead) \(error.message)".trimmingCharacters(in: .whitespaces), action: .retry, error: true)
     }
-    return nil
+    return host
 }
 
 /// The thread's error is a send's (an attachment upload or a message the host refused): the

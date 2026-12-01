@@ -7,6 +7,8 @@ struct GitActionToast: Equatable, Identifiable {
     let title: String
     let detail: String
     var rejectedRoots: [String] = []
+    /// The push landed on a GitHub feature branch: the card offers Create PR for this root.
+    var prRoot: String? = nil
 }
 
 private struct GitModelKey: EnvironmentKey {
@@ -37,6 +39,10 @@ struct GitActionToastCard: View {
                     ForEach(toast.rejectedRoots, id: \.self) { root in
                         Button("Pull & push") { Task { await model.pullPush(root) } }.disabled(model.busy)
                     }
+                    if toast.rejectedRoots.isEmpty, let root = toast.prRoot {
+                        Button("Create PR") { Task { await model.openPullRequest(root) } }.disabled(model.busy)
+                            .accessibilityIdentifier("git-result-pr")
+                    }
                     if model.view?.can_retry == true {
                         Button("Check original operation") { Task { await model.retry() } }.disabled(model.busy)
                     }
@@ -53,7 +59,7 @@ struct GitActionToastCard: View {
             .accessibilityIdentifier("git-result-toast")
             .task(id: toast.id) {
                 guard toast.phase == .success else { return }
-                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                do { try await Task.sleep(for: toast.prRoot != nil ? gitToastPrHold : gitToastHold) } catch { return }
                 model.expireToast(toast.id)
             }
         }

@@ -5,6 +5,49 @@ enum GitCommitAction { case commit, push, branch }
 
 struct GitFileKey: Hashable { let root: String; let path: String }
 
+/// The header's pull request action for a chat: Open `url` when known, else Create for `root`.
+struct GitPrOffer: Equatable {
+    let root: String
+    var url: String? = nil
+}
+
+/// Success toasts hold this long; one offering Create PR holds longer so the button can be used (desktop).
+let gitToastHold: Duration = .seconds(5)
+let gitToastPrHold: Duration = .seconds(15)
+
+/// The Create pull request sheet's local field: the text and the suggestion it was last filled with.
+struct GitPrDraft: Equatable {
+    var text = ""
+    var applied: String? = nil
+    var revision: Int64 = -1
+}
+
+/// Takes the core's new suggestion into the field unless the user edited it (the field no longer
+/// equals the suggestion it was filled with); an explicit ↻ replaces edits too.
+func adoptPrSuggestion(_ draft: GitPrDraft, _ view: GitPrView?) -> GitPrDraft {
+    guard let view, view.state == "ready" || view.state == "creating", Int64(view.suggestion_revision) != draft.revision else { return draft }
+    let untouched = draft.applied == nil || draft.text == draft.applied || draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    if untouched || view.suggestion_explicit {
+        return GitPrDraft(text: view.suggestion, applied: view.suggestion, revision: Int64(view.suggestion_revision))
+    }
+    var kept = draft
+    kept.revision = Int64(view.suggestion_revision)
+    return kept
+}
+
+/// Commit subjects for the summary card: the three most recent, the first noting how many are earlier.
+func prSubjectLines(_ subjects: [String]) -> [String] {
+    let shown = Array(subjects.suffix(3))
+    let more = subjects.count - shown.count
+    return shown.enumerated().map { i, subject in i == 0 && more > 0 ? "… \(more) earlier · \(subject)" : "• \(subject)" }
+}
+
+/// A pull request link the app may open: http(s) only.
+func pullRequestURL(_ value: String?) -> URL? {
+    guard let url = safeLinkUrl(value), ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return nil }
+    return url
+}
+
 /// Presentation only: routing, authorization, retained retries and RPCs belong to the core.
 @MainActor @Observable
 final class GitChangesModel {
@@ -32,8 +75,8 @@ final class GitChangesModel {
     func expireToast(_ id: UUID) {
         if toast?.id == id && toast?.phase == .success { dismissToast() }
     }
-    private func showToast(_ phase: GitActionToast.Phase, _ title: String, _ detail: String = "", rejected: [String] = []) {
-        toast = GitActionToast(phase: phase, title: title, detail: detail, rejectedRoots: rejected)
+    private func showToast(_ phase: GitActionToast.Phase, _ title: String, _ detail: String = "", rejected: [String] = [], prRoot: String? = nil) {
+        toast = GitActionToast(phase: phase, title: title, detail: detail, rejectedRoots: rejected, prRoot: prRoot)
     }
     private func failAction(_ text: String, uncertain: Bool = false) {
         guard toastOperation != nil else { return }
@@ -54,6 +97,10 @@ final class GitChangesModel {
     private var pending: [String: Bool] = [:]
     private var routeReady = false
     private var routeConnected = false
+    /// The core's Create pull request flow (one per host); see `pullRequest`.
+    private(set) var pullRequestView: GitPrView?
+    var prSheet = false
+    var prDraft = GitPrDraft()
 
     init(workspace: String, thread: String,
          send: @escaping (Event) async throws -> Void, query: @escaping (String) async throws -> Data) {
@@ -168,8 +215,68 @@ final class GitChangesModel {
     }
     var defaultPush: Bool { (view?.config?.commit_default_action ?? "commit") == "commit_and_push" }
     var label: String {
+        if prPrimary, let offer = prOffer { return offer.url != nil ? "Open PR" : "Create PR" }
         if commitCount == 0 && ahead > 0 { return "↑\(ahead) Push" }
         return defaultPush ? "Commit & push" : "Commit"
+    }
+
+    // MARK: Create pull request (core `git_pr_*`; desktop's commit-dialog variant)
+
+    /// The core's pull request flow when it belongs to this chat.
+    var pullRequest: GitPrView? {
+        guard let view = pullRequestView, view.workspace_id == workspace, view.thread_id == thread else { return nil }
+        return view
+    }
+    /// The header's Create/Open pull request action (git status `pull_request_root`), for devices
+    /// that can create one.
+    var prOffer: GitPrOffer? {
+        guard canCommit, pullRequestView?.supported != false,
+              status?.status?.workspace_id == workspace, status?.status?.local_thread_id == thread,
+              let root = status?.pull_request_root else { return nil }
+        return GitPrOffer(root: root, url: status?.pull_request_url)
+    }
+    /// Pushed and nothing to commit: the pull request is the next step (desktop's header menu row).
+    var prPrimary: Bool { prOffer != nil && commitCount == 0 && ahead == 0 }
+
+    /// Opens the sheet and asks the host to prepare `root` (nil: the chat's first eligible repository).
+    func openPullRequest(_ root: String?) async {
+        guard canCommit, !busy else { return }
+        prSheet = true
+        prDraft = GitPrDraft()
+        if toast?.prRoot != nil { toast = nil }
+        await sendPr(.git_pr_prepare(EventGitPrPrepare(now_ms: 0, wall_time_ms: 0, intent_id: UUID().uuidString,
+                                                       workspace_id: workspace, thread_id: thread, root: root)))
+    }
+    func prRegenerate() async {
+        guard pullRequest?.message_state != "writing" else { return }
+        await sendPr(.git_pr_message(EventGitPrMessage(now_ms: 0, wall_time_ms: 0, intent_id: UUID().uuidString)))
+    }
+    /// Create (or draft): the field's text; a blank field uses the suggestion, waiting for it while it is written.
+    func prCreate(draft: Bool) async {
+        guard pullRequest?.can_create == true else { return }
+        await sendPr(.git_pr_create(EventGitPrCreate(now_ms: 0, wall_time_ms: 0, intent_id: UUID().uuidString, text: prDraft.text, draft: draft)))
+    }
+    func prRetry() async {
+        await sendPr(.git_pr_prepare(EventGitPrPrepare(now_ms: 0, wall_time_ms: 0, intent_id: UUID().uuidString,
+                                                       workspace_id: workspace, thread_id: thread, root: pullRequest?.prepared?.root)))
+    }
+    /// Cancel or Done; refused while the pull request is being created.
+    func closePullRequest() async {
+        guard pullRequest?.state != "creating" else { return }
+        prSheet = false
+        prDraft = GitPrDraft()
+        await sendPr(.git_pr_close(EventGitPrClose(now_ms: 0, wall_time_ms: 0, intent_id: UUID().uuidString)))
+    }
+    /// The core's view carries any rejection (its `error`), so a failed send changes nothing here.
+    private func sendPr(_ event: Event) async {
+        try? await sendEvent(event)
+        await refreshPullRequest()
+    }
+    func refreshPullRequest() async {
+        guard let data = try? await query("git_pull_request"),
+              let next = try? JSONDecoder().decode(GitPrQuery.self, from: data) else { return }
+        pullRequestView = next.data
+        if prSheet { prDraft = adoptPrSuggestion(prDraft, pullRequest) }
     }
     func start() async {
         await dispatch(.git_summary_refresh(EventGitSummaryRefresh(now_ms: 0, wall_time_ms: 0, intent_id: UUID().uuidString, workspace_id: workspace)))
@@ -181,6 +288,7 @@ final class GitChangesModel {
         await refresh()
     }
     func refresh() async {
+        await refreshPullRequest()
         do {
             let next = try JSONDecoder().decode(GitReviewQuery.self, from: await query("git_review")).data
             status = try JSONDecoder().decode(GitStatusQuery.self, from: await query("git_status")).data
@@ -213,7 +321,9 @@ final class GitChangesModel {
                     let errors = failed.map { $0.push_message ?? ($0.push == "rejected" ? "Push rejected. Pull & push to reconcile remote changes." : "Push failed.") }.joined(separator: " ")
                     showToast(failed.isEmpty ? .success : (failed.contains { $0.push == "rejected" } ? .warning : .failure),
                               title, [omittedFiles > 0 ? "\(omittedFiles) \(omittedFiles == 1 ? "file" : "files") left out (shared/unclear) — use Commit… to review them" : "", details, errors].filter { !$0.isEmpty }.joined(separator: "\n"),
-                              rejected: failed.filter { $0.push == "rejected" }.map(\.root))
+                              rejected: failed.filter { $0.push == "rejected" }.map(\.root),
+                              // The push landed on a GitHub feature branch: offer Create PR.
+                              prRoot: canCommit ? next?.pull_request_root : nil)
                     toastOperation = nil
                 }
             }
@@ -225,7 +335,9 @@ final class GitChangesModel {
                 notice = result.push == "pushed" ? "Pushed to remote" : result.push == "rejected" ? "Push rejected. Pull & push to reconcile remote changes." : "Push failed. Check the remote on your computer."
                 if ["push", "pull_push"].contains(toastOperation ?? "") {
                     if result.push == "pushed" {
-                        showToast(.success, toastOperation == "pull_push" ? "Pulled & pushed" : pushSuccessTitle, pushDetail)
+                        // One repository pushed to a GitHub feature branch: offer Create PR (desktop's push toast).
+                        let prRoot = toastOperation == "push" && canCommit ? next?.pull_request_root : nil
+                        showToast(.success, toastOperation == "pull_push" ? "Pulled & pushed" : pushSuccessTitle, pushDetail, prRoot: prRoot)
                     } else {
                         showToast(result.push == "rejected" ? .warning : .failure, result.push == "rejected" ? "Push rejected" : "Push failed",
                                   result.push_message ?? notice ?? "", rejected: result.push == "rejected" ? [result.root] : [])

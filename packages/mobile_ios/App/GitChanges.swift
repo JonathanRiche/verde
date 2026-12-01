@@ -6,11 +6,12 @@ struct GitChatControls: View {
     let thread: String
     let model: GitChangesModel?
     @Environment(\.adaptive) private var adaptive
+    @Environment(\.openURL) private var openURL
     /// Phones keep the header for the companion and the menu: the git actions move into the
     /// chat's "⋯" menu (`GitMenuItems`) and only the sheets and dialogs stay mounted here.
     private var inline: Bool { adaptive.inlineGit }
     private func hasActions(_ model: GitChangesModel) -> Bool {
-        model.commitCount > 0 || model.ahead > 0 || model.notice != nil
+        model.commitCount > 0 || model.ahead > 0 || model.notice != nil || model.prOffer != nil
     }
     private var controls: some View {
         Group {
@@ -27,13 +28,14 @@ struct GitChatControls: View {
                     HStack(spacing: 0) {
                         Button {
                             Task {
-                                if model.commitCount == 0 && model.ahead > 0 { await model.push() }
+                                if model.prPrimary, let offer = model.prOffer { await openPullRequest(model, offer) }
+                                else if model.commitCount == 0 && model.ahead > 0 { await model.push() }
                                 else { await model.begin(push: model.defaultPush, quick: model.canCommit) }
                             }
                         } label: {
                             HStack(spacing: 4) {
                                 Text(model.canCommit ? model.label : "Changes").lineLimit(1)
-                                if model.change != nil || model.workspaceFiles != nil { Text("\(model.commitCount)").monospacedDigit() }
+                                if !model.prPrimary && (model.change != nil || model.workspaceFiles != nil) { Text("\(model.commitCount)").monospacedDigit() }
                                 if let change = model.change, change.additions + change.deletions > 0 {
                                     Text("+\(change.additions)").monospacedDigit().foregroundStyle(VerdeTheme.accent)
                                     Text("−\(change.deletions)").monospacedDigit().foregroundStyle(VerdeTheme.danger)
@@ -58,7 +60,11 @@ struct GitChatControls: View {
         }
         .onChange(of: browse.session?.store.snapshots["git_review"]) { _, _ in Task { await model?.refresh() } }
         .onChange(of: browse.session?.store.snapshots["git_status"]) { _, _ in Task { await model?.refresh() } }
+        .onChange(of: browse.session?.store.snapshots["git_pull_request"]) { _, _ in Task { await model?.refreshPullRequest() } }
         .onChange(of: workspaceSnapshots) { _, _ in Task { await model?.refresh() } }
+    }
+    private func openPullRequest(_ model: GitChangesModel, _ offer: GitPrOffer) async {
+        if let url = pullRequestURL(offer.url) { openURL(url) } else { await model.openPullRequest(offer.root) }
     }
     /// The workspace's git summary and changes publications, as one value to watch.
     private var workspaceSnapshots: [Data?] {
@@ -89,6 +95,20 @@ private struct GitPresentations: ViewModifier {
                 Button("Commit & push to \(model.mainBranch ?? "main")") { Task { await model.commit(push: true) } }
                 Button("Create branch & continue") { Task { await model.commit(push: true, newBranch: true) } }
             } message: { Text("\(model.count) files · \(model.finalMessage.components(separatedBy: .newlines).first ?? "")") }
+            .modifier(GitPullRequestPresentation(model: model))
+    }
+}
+
+/// The Create pull request sheet, wherever a git model's controls or toast render.
+struct GitPullRequestPresentation: ViewModifier {
+    let model: GitChangesModel?
+    func body(content: Content) -> some View {
+        content
+            .accessibleSheet(isPresented: Binding(get: { model?.prSheet == true }, set: { open in
+                if !open, let model, model.prSheet { Task { await model.closePullRequest() } }
+            })) {
+                if let model { GitPullRequestSheet(model: model) }
+            }
     }
 }
 
@@ -96,6 +116,7 @@ private struct GitPresentations: ViewModifier {
 /// on phones.
 struct GitMenuItems: View {
     let model: GitChangesModel
+    @Environment(\.openURL) private var openURL
     var body: some View {
         if model.canCommit {
             Button(model.commitCount > 0 ? "Commit… (\(model.commitCount))" : "Commit…") { Task { await model.begin(push: false) } }
@@ -106,6 +127,12 @@ struct GitMenuItems: View {
         if model.ahead > 0 { Button("Push") { Task { await model.push() } } }
         ForEach(model.rejectedRoots, id: \.self) { root in
             Button("Pull & push · \(URL(fileURLWithPath: root).lastPathComponent)") { Task { await model.pullPush(root) } }
+        }
+        if let offer = model.prOffer {
+            Button(offer.url != nil ? "Open pull request" : "Create pull request…") {
+                if let url = pullRequestURL(offer.url) { openURL(url) } else { Task { await model.openPullRequest(offer.root) } }
+            }
+            .accessibilityIdentifier("git-menu-pr")
         }
     }
 }
@@ -228,6 +255,164 @@ struct GitCommitSheet: View {
         }.opacity(selected ? 1 : 0.65).disabled(model.busy)
     }
 
+}
+
+/// Create pull request (desktop's commit-dialog variant): prepare → branch → base, repository and
+/// commits → one editable field (first line title, rest body) filled from the commits, then the
+/// model's text unless edited → Create / Create draft → the PR's link with Copy, Share and Open.
+/// An open PR is shown instead; the host's one-line errors are shown verbatim and selectable.
+struct GitPullRequestSheet: View {
+    @Bindable var model: GitChangesModel
+    @Environment(\.openURL) private var openURL
+    @State private var copiedURL: String?
+
+    var body: some View {
+        let view = model.pullRequest
+        let phase = view?.state ?? "preparing"
+        let creating = phase == "creating"
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(phase == "created" ? "Select the link to copy it, or open it in your browser."
+                         : "Opens a pull request on GitHub with the GitHub CLI. The first line is the title; leave the box blank to use the suggested text.")
+                        .font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted)
+                    summary(view, phase: phase)
+                    if phase == "created", let result = view?.result {
+                        created(result.pull_request.url)
+                    } else if phase == "ready" || creating {
+                        field(view, locked: creating || view?.pending_draft != nil)
+                    }
+                    if let error = view?.error, phase == "ready" || creating {
+                        Text(error.message).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.warning)
+                            .textSelection(.enabled)
+                            .accessibilityIdentifier("pr-error")
+                    }
+                }
+                .padding(18)
+            }
+            .background(VerdeTheme.background)
+            .safeAreaInset(edge: .bottom) { if phase != "created" { actions(view, phase: phase) } }
+            .navigationTitle("Create pull request").navigationBarTitleDisplayMode(.inline)
+        }
+        .presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
+        .tint(VerdeTheme.accent).foregroundStyle(VerdeTheme.text).font(VerdeTheme.ui(14))
+        .interactiveDismissDisabled(creating)
+        .onChange(of: view?.state) { _, state in
+            // Announced like Android's polite live region.
+            let current = model.pullRequest
+            let text = state == "created" ? current?.headline : state == "failed" ? current?.error?.message : nil
+            if let text, !text.isEmpty, UIAccessibility.isVoiceOverRunning { UIAccessibility.post(notification: .announcement, argument: text) }
+        }
+    }
+
+    /// Branch → base, repository and commits; the outcome; or progress / the reason.
+    @ViewBuilder private func summary(_ view: GitPrView?, phase: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if phase == "preparing" {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text(view?.error?.message ?? "Checking the branch and GitHub…").font(VerdeTheme.ui(14)).foregroundStyle(VerdeTheme.subtle)
+                }
+            } else if phase == "failed" {
+                Text(view?.error?.message ?? "Couldn't prepare a pull request.").font(VerdeTheme.ui(14)).foregroundStyle(VerdeTheme.warning)
+                    .textSelection(.enabled)
+                    .accessibilityIdentifier("pr-error")
+            } else if phase == "created", let result = view?.result {
+                Text(view?.headline ?? "").font(VerdeTheme.ui(14, bold: true))
+                if !result.pull_request.title.isEmpty {
+                    Text(result.pull_request.title).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted).textSelection(.enabled)
+                }
+                if let prepared = view?.prepared {
+                    Text("\(prepared.branch) → \(prepared.base) · \(prepared.repository)").font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.subtle)
+                }
+            } else if let prepared = view?.prepared {
+                Text("\(prepared.branch) → \(prepared.base)").font(VerdeTheme.ui(14, bold: true)).lineLimit(1).truncationMode(.middle)
+                Text("\(prepared.repository) · \(prepared.commits) commit\(prepared.commits == 1 ? "" : "s") ahead")
+                    .font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted)
+                ForEach(Array(prSubjectLines(prepared.subjects).enumerated()), id: \.offset) { _, line in
+                    Text(line).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.subtle).lineLimit(1)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(VerdeTheme.alternate, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(VerdeTheme.border))
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder private func field(_ view: GitPrView?, locked: Bool) -> some View {
+        let writing = view?.message_state == "writing"
+        HStack(spacing: 8) {
+            Text("Title and description").font(VerdeTheme.ui(13, bold: true))
+            Spacer(minLength: 4)
+            Text(view?.source_label ?? "").font(VerdeTheme.ui(11)).foregroundStyle(VerdeTheme.subtle).lineLimit(1)
+            if writing { ProgressView() }
+            Button { Task { await model.prRegenerate() } } label: {
+                Image(systemName: "arrow.clockwise").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+            }
+            .accessibilityLabel("Write title and description again")
+            .disabled(locked || writing)
+        }
+        TextField("Title on the first line, then a description", text: $model.prDraft.text, axis: .vertical)
+            .lineLimit(4...10).disabled(locked)
+            .padding(12).background(VerdeTheme.panel, in: RoundedRectangle(cornerRadius: 10))
+            .accessibilityIdentifier("pr-text")
+    }
+
+    @ViewBuilder private func created(_ link: String) -> some View {
+        Text("Link").font(VerdeTheme.ui(13, bold: true))
+        Text(link).font(VerdeTheme.mono(12)).textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading).padding(10)
+            .background(VerdeTheme.panel, in: RoundedRectangle(cornerRadius: 7))
+            .accessibilityIdentifier("pr-url")
+        if copiedURL == link {
+            Text("Copied pull request link.").font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted)
+        }
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) { createdButtons(link) }
+            VStack(alignment: .trailing, spacing: 8) { createdButtons(link) }
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .font(VerdeTheme.ui(13, bold: true))
+    }
+
+    @ViewBuilder private func createdButtons(_ link: String) -> some View {
+        Button("Done") { Task { await model.closePullRequest() } }.keyboardShortcut(.cancelAction)
+        Button("Copy link") {
+            UIPasteboard.general.string = link
+            copiedURL = link
+            if UIAccessibility.isVoiceOverRunning { UIAccessibility.post(notification: .announcement, argument: "Copied pull request link.") }
+        }
+        .accessibilityIdentifier("pr-copy")
+        if let url = pullRequestURL(link) {
+            ShareLink(item: url) { Text("Share") }.accessibilityIdentifier("pr-share")
+            Button("Open in browser") { openURL(url) }
+                .buttonStyle(PrimaryButtonStyle(fullWidth: false))
+                .accessibilityIdentifier("pr-open")
+        }
+    }
+
+    private func actions(_ view: GitPrView?, phase: String) -> some View {
+        HStack(spacing: 12) {
+            Button("Cancel") { Task { await model.closePullRequest() } }.disabled(phase == "creating").keyboardShortcut(.cancelAction)
+            Spacer(minLength: 0)
+            if phase == "failed" {
+                Button("Retry") { Task { await model.prRetry() } }.buttonStyle(PrimaryButtonStyle(fullWidth: false))
+            } else if phase == "ready" || phase == "creating" {
+                let pending = view?.pending_draft
+                let making = view?.creating_draft
+                Button(making == true ? "Creating draft…" : pending == true ? "Writing…" : "Create draft") { Task { await model.prCreate(draft: true) } }
+                    .disabled(view?.can_create != true)
+                    .accessibilityIdentifier("pr-create-draft")
+                Button(making == false ? "Creating…" : pending == false ? "Writing…" : "Create pull request") { Task { await model.prCreate(draft: false) } }
+                    .buttonStyle(PrimaryButtonStyle(fullWidth: false))
+                    .disabled(view?.can_create != true)
+                    .accessibilityIdentifier("pr-create")
+            }
+        }
+        .font(VerdeTheme.ui(12, bold: true)).padding().background(VerdeTheme.panel)
+    }
 }
 
 struct GitThreadDot: View {

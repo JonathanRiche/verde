@@ -15,7 +15,8 @@ enum BrowseRoute: Hashable {
     /// informational absolute path, possibly empty).
     case changes(String)
     case files(String)
-    case patch(workspace: String, root: String, path: String)
+    /// `chat`: the Changes chat filter, where a Comment on the diff goes first.
+    case patch(workspace: String, root: String, path: String, chat: String? = nil)
     case workspaceFile(workspace: String, root: String, path: String, absolute: String)
 }
 
@@ -24,7 +25,7 @@ func routeWorkspaceID(_ route: BrowseRoute?) -> String? {
     switch route {
     case .workspace(let id)?, .changes(let id)?, .files(let id)?: return id
     case .thread(let workspace, _)?, .terminal(let workspace, _)?, .newTerminal(let workspace, _)?: return workspace
-    case .patch(let workspace, _, _)?, .workspaceFile(let workspace, _, _, _)?: return workspace
+    case .patch(let workspace, _, _, _)?, .workspaceFile(let workspace, _, _, _)?: return workspace
     case .newChat(let id)?: return id
     default: return nil
     }
@@ -290,6 +291,7 @@ private struct BrowseFrame<Content: View>: View {
     var body: some View {
         let state = model.state
         Clock(ticking: ticking) { now in
+            let shown = browseBanner(state, now)
             List {
                 if large, let row = state.row {
                     let status = hostStatus(row)
@@ -298,7 +300,7 @@ private struct BrowseFrame<Content: View>: View {
                         Text("\(row.saved.label) · \(status)") .font(VerdeTheme.ui(14))
                     }.listRowSeparator(.hidden)
                 }
-                if let banner = browseBanner(state, now) {
+                if let banner = shown, !banner.slim {
                     Section {
                         VStack(alignment: .leading, spacing: 8) {
                             Text(banner.text).accessibilityIdentifier("browseBanner")
@@ -320,6 +322,10 @@ private struct BrowseFrame<Content: View>: View {
             .refreshable { await model.refresh() }
             .modifier(BubbleReserve(enabled: reservesBubble))
             .modifier(ReadableListWidth())
+            // The quiet reconnect capsule floats over the content (no layout shift), never a row.
+            .overlay(alignment: .top) {
+                if let banner = shown, banner.slim { SlimBanner(text: banner.text).padding(.top, 8) }
+            }
         }
         .navigationTitle(title)
         .toolbar {
@@ -347,6 +353,28 @@ private struct BrowseFrame<Content: View>: View {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .background(VerdeTheme.background)
+    }
+}
+
+/// The slim, non-error "Reconnecting…" capsule shown over the top of the browse screens and the
+/// transcript once the core raises `connection_notice`. Announced to VoiceOver when it appears.
+struct SlimBanner: View {
+    let text: String
+    var body: some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
+            .background(Capsule().fill(Color(uiColor: .secondarySystemBackground)))
+            .shadow(color: .black.opacity(0.12), radius: 2, y: 1)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("slimBanner")
+            .onAppear {
+                guard UIAccessibility.isVoiceOverRunning else { return }
+                UIAccessibility.post(notification: .announcement, argument: text)
+            }
     }
 }
 
@@ -533,7 +561,7 @@ struct BrowseStack<Root: View>: View {
                 case .newTerminal(let workspace, _): TerminalScreen(browse: model, workspaceID: workspace, terminalID: nil)
                 case .changes(let workspace): ChangesRoute(browse: model, workspaceID: workspace)
                 case .files(let workspace): FilesRoute(browse: model, workspaceID: workspace)
-                case .patch(let workspace, let root, let path): PatchRoute(browse: model, workspaceID: workspace, root: root, path: path)
+                case .patch(let workspace, let root, let path, let chat): PatchRoute(browse: model, workspaceID: workspace, root: root, path: path, filterThreadID: chat)
                 case .workspaceFile(let workspace, let root, let path, let absolute):
                     WorkspaceFileRoute(browse: model, workspaceID: workspace, root: root, path: path, absolute: absolute)
                 } }

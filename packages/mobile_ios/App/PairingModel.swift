@@ -113,6 +113,23 @@ final class PairingModel {
             : .background(EventBackground(now_ms: 0, wall_time_ms: 0)))
     }
 
+    /// Ends a background grace hold at once (`grace_ms: 0`), bypassing the foreground
+    /// deduplication: sent when iOS is about to suspend the app. A no-op in the core when nothing
+    /// is held. Returns once the queued signals, this one included, have reached the core.
+    func endGrace() async {
+        // Only while backgrounded: after a return to the foreground a `grace_ms: 0` would tear
+        // down the live connection (and the deduplicated foreground could not bring it back).
+        guard lastForeground == false else { return }
+        signals.append(.background(EventBackground(now_ms: 0, wall_time_ms: 0, grace_ms: 0)))
+        await drain()
+        // Another drain may be running; it takes this signal too. Wait briefly for it.
+        var waits = 0
+        while draining, waits < 50 {
+            waits += 1
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
     /// The core invalidates transport on a changed route and reconnects with its jittered backoff.
     func network(_ state: NetworkState) {
         guard lastNetwork != state else { return }

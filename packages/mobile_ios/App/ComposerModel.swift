@@ -103,6 +103,11 @@ func composerImagesThatFit(picked: Int, existing: Int, max: Int = ComposerModel.
     return (take, picked > take)
 }
 
+/// `comment` appended to `draft` on a new line (client_core `diff_comment.formatDraft`'s rule).
+func appendDraftText(_ draft: String, _ comment: String) -> String {
+    draft + (draft.isEmpty || draft.hasSuffix("\n") ? "" : "\n") + comment
+}
+
 /// The core owns persisted drafts and submission state. One ordered lane prevents a late
 /// debounce from overwriting a newer draft or overtaking a send.
 @MainActor @Observable
@@ -125,6 +130,8 @@ final class ComposerModel {
     private var selectionVersion = 0
     private var selectionReceipt: String?
     var notice: String?
+    /// Bumped to put the keyboard in the field (a diff comment's hand-off).
+    private(set) var focusRequest = 0
     private(set) var view: ChatComposerView?
     private(set) var previews: [String: Data] = [:]
     private var generation = 0
@@ -213,6 +220,27 @@ final class ComposerModel {
             edit(next, selection: NSRange(location: (next as NSString).length, length: 0))
             flushNow()
             notice = ready ? "Added to your draft. Send when ready." : "Couldn't reach this chat yet. Your request is in the draft."
+        }
+    }
+
+    /// Diff-comment hand-off from the Changes view: once the chat and its draft load, appends
+    /// `comment` (client_core `diff_comment`, built against an empty draft) to the draft on a new
+    /// line, the same rule the core's formatter applies, focuses the field and never sends.
+    func appendComment(_ comment: String, wait: Duration = ComposerModel.askWait) {
+        Task { [weak self] in
+            let deadline = ContinuousClock.now.advanced(by: wait)
+            while let self, self.view == nil || self.chat.thread == nil, ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            guard let self else { return }
+            let ready = view != nil && chat.thread != nil
+            // Once loaded, the field holds the core's draft (adopted unless the user is editing).
+            let next = appendDraftText(text, comment)
+            edit(next, selection: NSRange(location: (next as NSString).length, length: 0))
+            flushNow()
+            focusRequest += 1
+            notice = ready ? "Commenting on the selected lines. Finish the note and send it."
+                : "Couldn't reach this chat yet. Your comment is in the draft."
         }
     }
 

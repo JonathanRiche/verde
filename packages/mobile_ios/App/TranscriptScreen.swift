@@ -50,7 +50,7 @@ struct TranscriptScreen: View {
         .background {
             if !adaptive.inlineGit { GitChatControls(browse: browse, workspace: workspaceID, thread: threadID, model: git) }
         }
-        .overlay(alignment: .bottom) { if let git, !git.sheet { GitActionToastCard(model: git) } }
+        .overlay(alignment: .bottom) { if let git, !git.sheet, !git.prSheet { GitActionToastCard(model: git) } }
         .task(id: browse.hostID) {
             let next = GitChangesModel(browse: browse, workspace: workspaceID, thread: threadID)
             git = next; await next.start()
@@ -130,6 +130,10 @@ extension TranscriptScreen {
         if let prompt = PromptHandoff.take(host: browse.hostID, workspace: workspaceID, thread: threadID) {
             model.input.ask(prompt)
         }
+        // A Changes-view Comment arrives as draft text: appended and focused, never sent.
+        if let comment = CommentHandoff.take(host: browse.hostID, workspace: workspaceID, thread: threadID) {
+            model.input.appendComment(comment)
+        }
         if let request = ApprovalHandoff.take(host: browse.hostID, workspace: workspaceID, thread: threadID) {
             Task { _ = await model.decideFromNotification(request) }
         }
@@ -176,7 +180,8 @@ struct TranscriptBody: View {
             let state = model.state
             VStack(spacing: 0) {
                 TimelineView(.periodic(from: .now, by: 30)) { context in
-                    if let banner = transcriptBanner(state, nowMs(context.date), sendError: model.input.view?.error, sendNotice: model.input.notice) {
+                    if let banner = transcriptBanner(state, nowMs(context.date), sendError: model.input.view?.error, sendNotice: model.input.notice),
+                       !banner.slim {
                         BannerCard(banner: banner, retry: {
                             if state.thread?.error != nil { model.retry() } else { Task { await browse.refresh() } }
                         }, hosts: onHosts)
@@ -191,6 +196,13 @@ struct TranscriptBody: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                // The quiet reconnect capsule floats over the transcript (its text has no time in it).
+                .overlay(alignment: .top) {
+                    if let banner = transcriptBanner(state, nowMs(Date()), sendError: model.input.view?.error, sendNotice: model.input.notice),
+                       banner.slim {
+                        SlimBanner(text: banner.text).padding(.top, 8)
+                    }
+                }
                 if let agents = state.thread?.orchestration, agents.waiting_count > 0, let onAgents {
                     AgentsWaitingBar(agents: agents, open: onAgents)
                 }

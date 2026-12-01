@@ -282,6 +282,11 @@ final class HostsModel {
         sessions.values.forEach { $0.foreground(active) }
     }
 
+    /// Ends every host's background grace hold now (the app is about to be suspended).
+    func endGrace() async {
+        for session in sessions.values { await session.endGrace() }
+    }
+
     func network(_ state: NetworkState) {
         networkState = state
         sessions.values.forEach { $0.network(state) }
@@ -366,7 +371,9 @@ func hostStatus(_ row: HostRow) -> String {
     if view.update_required { return "Update required" }
     if view.auth_state == "unpaired" { return "Not paired" }
     if view.phase == "ready" { return "Connected" }
-    if view.error?.failure_kind == "network" || view.phase == "failed" { return "Unreachable — is Tailscale on?" }
-    if view.lifecycle == .background || view.phase == "disabled" { return "Offline" }
-    return "Connecting"
+    // A reconnect keeps the steady label until the core's notice (~2 s into a foreground outage).
+    if !view.connection_notice { return view.sync_state == "ready" || view.sync_state == "stale" ? "Connected" : "Connecting" }
+    if view.connection == "failed" || view.connection == "reconnecting" { return "Unreachable — is Tailscale on?" }
+    if view.connection == "offline" { return "Offline" }
+    return "Reconnecting"
 }

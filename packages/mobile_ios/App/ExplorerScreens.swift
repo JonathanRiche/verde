@@ -118,10 +118,12 @@ struct ChangesRoute: View {
         .modifier(ExplorerSync(browse: browse, model: model))
         .onAppear { model.openChanges() }
         .onDisappear { model.closeChanges() }
-        .overlay(alignment: .bottom) { if let git, !git.sheet { GitActionToastCard(model: git) } }
+        .overlay(alignment: .bottom) { if let git, !git.sheet, !git.prSheet { GitActionToastCard(model: git) } }
         .accessibleSheet(isPresented: Binding(get: { git?.sheet == true }, set: { if !$0 { git?.dismissSheet() } })) {
             if let git { GitCommitSheet(model: git) }
         }
+        // A commit/push toast's Create PR opens here.
+        .modifier(GitPullRequestPresentation(model: git))
         .alert("Commit & push to \(git?.mainBranch ?? "main")?", isPresented: Binding(get: { git?.confirmMain == true }, set: { git?.confirmMain = $0 })) {
             Button("Abort", role: .cancel) {}
             Button("Commit & push to \(git?.mainBranch ?? "main")") { Task { await git?.commit(push: true) } }
@@ -130,6 +132,7 @@ struct ChangesRoute: View {
         .onChange(of: browse.session?.store.snapshots["operations"]) { Task { await git?.refresh() } }
         .onChange(of: browse.session?.store.snapshots["git_review"]) { Task { await git?.refresh() } }
         .onChange(of: browse.session?.store.snapshots["git_status"]) { Task { await git?.refresh() } }
+        .onChange(of: browse.session?.store.snapshots["git_pull_request"]) { Task { await git?.refreshPullRequest() } }
         // Changes aren't pushed: refetch once a commit finishes or the sheet closes.
         .onChange(of: git.map { $0.busy || $0.sheet } ?? false) { was, now in if was && !now { model.openChanges() } }
     }
@@ -197,7 +200,8 @@ struct ChangesRoute: View {
                                         .font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted)
                                 }
                                 ForEach(shown, id: \.path) { file in
-                                    Button { openRoute(.patch(workspace: workspaceID, root: repo.root, path: file.path)) } label: { ChangeRow(file: file) }
+                                    // The chat filter rides along so a Comment on the diff goes to that chat.
+                                    Button { openRoute(.patch(workspace: workspaceID, root: repo.root, path: file.path, chat: filter.threadID)) } label: { ChangeRow(file: file) }
                                         .buttonStyle(.plain)
                                         .accessibilityIdentifier("change-" + file.path)
                                 }
@@ -530,24 +534,31 @@ struct PatchRoute: View {
     let workspaceID: String
     let root: String
     let path: String
+    /// The Changes chat filter, where a Comment on the diff goes first.
+    let filterThreadID: String?
     @State private var model: ExplorerModel
 
-    init(browse: BrowseModel, workspaceID: String, root: String, path: String) {
+    init(browse: BrowseModel, workspaceID: String, root: String, path: String, filterThreadID: String? = nil) {
         self.browse = browse
         self.workspaceID = workspaceID
         self.root = root
         self.path = path
+        self.filterThreadID = filterThreadID
         _model = State(initialValue: ExplorerModel(browse: browse, workspaceID: workspaceID))
     }
 
     var body: some View {
         let workspace = browse.state.workspaces?.items.first { $0.workspace_id == workspaceID }
         let base = trimmedRoot(root)
-        let repoName = model.changes?.repos.first { $0.root == root }?.name
+        let changedRepo = model.changes?.repos.first { $0.root == root }
+        let repoName = changedRepo?.name
         // Diff selections read "<repo>/<path>" unless the repository is the workspace home.
         let roots = [ExplorerRoot(id: root, name: repoName ?? basename(base), path: root,
                                   home: workspace.map { trimmedRoot($0.path) == base } ?? false)]
-        SelectionScope(browse: browse, explorer: model, path: base + "/" + path, roots: roots) {
+        // Comment drafts into the chat that made the change (the filtered chat, else a single confident owner).
+        let owners = changedRepo?.files.first { $0.path == path }?.owners ?? []
+        let comment = DiffCommentContext(projectPath: workspace?.path ?? "", filterThreadID: filterThreadID, owners: owners)
+        SelectionScope(browse: browse, explorer: model, path: base + "/" + path, roots: roots, comment: comment) {
             PatchScreen(browse: browse, model: model, root: root, path: path)
         }
         .modifier(ExplorerSync(browse: browse, model: model))
@@ -656,6 +667,7 @@ private struct PatchLines: View {
     let model: DiffFileModel
     let wrap: Bool
     @Environment(\.lineSelection) private var selection
+    @Environment(\.diffComment) private var comment
 
     private enum Item: Hashable {
         case header(Int)
@@ -687,10 +699,20 @@ private struct PatchLines: View {
                 ForEach(entries, id: \.self) { item in
                     switch item {
                     case .header(let h):
-                        Text(model.hunks[h].header).font(.caption2.monospaced()).foregroundStyle(VerdeTheme.muted)
-                            .padding(.horizontal, 8).padding(.vertical, 4)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(hunkBackground)
+                        HStack(spacing: 0) {
+                            Text(model.hunks[h].header).font(.caption2.monospaced()).foregroundStyle(VerdeTheme.muted)
+                                .padding(.horizontal, 8).padding(.vertical, 4)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            // Desktop's per-hunk Comment: drafts the hunk's changed lines in the owning chat's composer.
+                            if let comment, let range = hunkCommentRange(model, hunk: h) {
+                                Button { comment(range) } label: {
+                                    Text("Comment").font(VerdeTheme.ui(13)).padding(.horizontal, 10).frame(minHeight: 44).contentShape(Rectangle())
+                                }
+                                .accessibilityLabel("Comment on hunk \(h + 1)")
+                                .accessibilityIdentifier("patch-hunk-comment-\(h)")
+                            }
+                        }
+                        .background(hunkBackground)
                     case .line(let h, let r, let at):
                         let row = model.hunks[h].rows[r]
                         PatchLineText(row: row, width: model.numberWidth, wrap: wrap)
@@ -714,12 +736,13 @@ private struct PatchLines: View {
         }
         .onAppear { bind() }
         .onChange(of: model) { bind() }
-        .onDisappear { selection?.source = nil }
+        .onDisappear { selection?.source = nil; selection?.commentSource = nil }
     }
 
     private func bind() {
         let rows = model.hunks.flatMap(\.rows)
         selection?.source = { diffLines(rows, range: $0) }
+        selection?.commentSource = comment == nil ? nil : { diffPick(rows, range: $0) }
     }
 }
 

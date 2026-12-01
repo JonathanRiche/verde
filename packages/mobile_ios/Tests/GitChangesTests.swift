@@ -10,7 +10,9 @@ final class GitChangesTests: XCTestCase {
         var status = GitStatusView()
         var summary = GitSummary(workspace_id: "w")
         var receiptError: LocalError?
+        var pullRequest: GitPrView?
         func query(_ selector: String) throws -> Data {
+            if selector == "git_pull_request" { return try JSONEncoder().encode(GitPrQuery(api_version: 1, revision: "1", data: pullRequest, error: nil)) }
             if selector == "operations" {
                 let items = try events.compactMap { event -> CoreOperation? in
                     let object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(event)) as? [String: Any]
@@ -155,5 +157,108 @@ final class GitChangesTests: XCTestCase {
         await model.receive(pending)
         await model.commit()
         XCTAssertFalse(fake.events.contains { if case .git_commit = $0 { return true }; return false })
+    }
+
+    // MARK: Create pull request (mirrors Android's PullRequestTest)
+
+    private func prView(_ state: String = "ready", suggestion: String, revision: UInt32, explicit: Bool = false) -> GitPrView {
+        GitPrView(state: state, workspace_id: "w", thread_id: "t", suggestion: suggestion, suggestion_revision: revision, suggestion_explicit: explicit)
+    }
+
+    func testModelTextReplacesTheFieldUnlessTheUserEditedIt() {
+        var draft = adoptPrSuggestion(GitPrDraft(), prView(suggestion: "Feature x\n\n- a", revision: 1))
+        XCTAssertEqual(draft.text, "Feature x\n\n- a")
+        draft = adoptPrSuggestion(draft, prView(suggestion: "Add dark mode", revision: 2))
+        XCTAssertEqual(draft.text, "Add dark mode")
+        // Edited: the next suggestion does not overwrite it, and is not re-applied later.
+        draft.text = "My title"
+        draft = adoptPrSuggestion(draft, prView(suggestion: "Other", revision: 3))
+        XCTAssertEqual(draft.text, "My title")
+        XCTAssertEqual(draft.revision, 3)
+        XCTAssertEqual(adoptPrSuggestion(draft, prView(suggestion: "Other", revision: 3)), draft)
+        // An explicit regenerate replaces edits.
+        XCTAssertEqual(adoptPrSuggestion(draft, prView(suggestion: "Fresh", revision: 4, explicit: true)).text, "Fresh")
+        // Not while preparing or after the result.
+        XCTAssertEqual(adoptPrSuggestion(draft, prView("created", suggestion: "x", revision: 9)), draft)
+    }
+
+    func testPrSummaryShowsTheThreeNewestSubjects() {
+        XCTAssertEqual(prSubjectLines(["a", "b"]), ["• a", "• b"])
+        XCTAssertEqual(prSubjectLines(["a", "b", "c", "d", "e"]), ["… 2 earlier · c", "• d", "• e"])
+    }
+
+    private func pushedStatus(url: String? = nil) -> GitStatusView {
+        GitStatusView(can_commit: true, status: GitStatusResult(workspace_id: "w", local_thread_id: "t", repos: [
+            GitRepoStatus(root: "/repo", name: "repo", branch: "feature/x", upstream: "origin/feature/x", has_remote: true, github: true, ahead_of_default: 2),
+        ]), pull_request_root: "/repo", pull_request_url: url)
+    }
+
+    func testPrIntentsOfferAndSheetFollowTheCoreView() async throws {
+        let fake = Fake(); let model = fake.model()
+        fake.status = pushedStatus()
+        await model.refresh()
+        XCTAssertEqual(model.prOffer, GitPrOffer(root: "/repo"))
+        XCTAssertTrue(model.prPrimary)
+        XCTAssertEqual(model.label, "Create PR")
+
+        fake.pullRequest = prView(suggestion: "Feature x", revision: 1)
+        fake.pullRequest?.can_create = true
+        await model.openPullRequest("/repo")
+        XCTAssertTrue(model.prSheet)
+        XCTAssertEqual(model.prDraft.text, "Feature x")
+        model.prDraft.text = "Title\n\nBody"
+        await model.prCreate(draft: true)
+        await model.prRegenerate()
+        await model.closePullRequest()
+        XCTAssertFalse(model.prSheet)
+
+        let sent = fake.events
+        guard case .git_pr_prepare(let prepare) = sent[0] else { return XCTFail("prepare first") }
+        XCTAssertEqual(prepare.root, "/repo")
+        XCTAssertEqual(prepare.workspace_id, "w")
+        XCTAssertEqual(prepare.thread_id, "t")
+        guard case .git_pr_create(let create) = sent[1] else { return XCTFail("create second") }
+        XCTAssertEqual(create.text, "Title\n\nBody")
+        XCTAssertTrue(create.draft)
+        guard case .git_pr_message = sent[2] else { return XCTFail("message third") }
+        guard case .git_pr_close = sent[3] else { return XCTFail("close last") }
+
+        // A known pull request is opened, not created; another chat's flow is not this chat's.
+        fake.status = pushedStatus(url: "https://github.com/o/r/pull/3")
+        fake.pullRequest?.thread_id = "other"
+        await model.refresh()
+        XCTAssertEqual(model.prOffer?.url, "https://github.com/o/r/pull/3")
+        XCTAssertEqual(model.label, "Open PR")
+        XCTAssertNil(model.pullRequest)
+        XCTAssertNotNil(pullRequestURL("https://github.com/o/r/pull/3"))
+        XCTAssertNil(pullRequestURL("javascript:alert(1)"))
+    }
+
+    func testCreatingBlocksClosingAndAViewOnlyDeviceGetsNoOffer() async {
+        let fake = Fake(); let model = fake.model()
+        fake.status = pushedStatus()
+        fake.pullRequest = prView("creating", suggestion: "x", revision: 1)
+        await model.refresh()
+        model.prSheet = true
+        await model.closePullRequest()
+        XCTAssertTrue(model.prSheet)
+        XCTAssertFalse(fake.events.contains { if case .git_pr_close = $0 { return true }; return false })
+
+        fake.status.can_commit = false
+        await model.refresh()
+        XCTAssertNil(model.prOffer)
+    }
+
+    func testPushToAGitHubBranchOffersCreatePrOnTheToast() async throws {
+        let fake = Fake(); let model = fake.model()
+        fake.status = pushedStatus()
+        fake.status.status?.repos[0].ahead = 1
+        await model.refresh()
+        XCTAssertFalse(model.prPrimary)
+        fake.view.pull_push_result = GitPullPushResult(root: "/repo", push: "pushed")
+        fake.view.pull_request_root = "/repo"
+        await model.push()
+        XCTAssertEqual(model.toast?.phase, .success)
+        XCTAssertEqual(model.toast?.prRoot, "/repo")
     }
 }

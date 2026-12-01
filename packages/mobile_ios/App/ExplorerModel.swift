@@ -201,6 +201,54 @@ func selectionPromptSelector(_ excerpt: SelectionExcerpt, roots: [ExplorerRoot],
     return String(decoding: data, as: UTF8.self)
 }
 
+/// The `diff_comment` utility query (client_core's shared diff-comment formatter), built against
+/// an empty draft: the composer appends the text to whatever the draft holds.
+func diffCommentSelector(_ request: DiffCommentRequest) -> String? {
+    struct Owner: Encodable { let local_thread_id: String; let unclear: Bool }
+    struct Selector: Encodable {
+        let utility: String
+        let path: String
+        let project_path: String
+        let old_first: UInt64?
+        let old_last: UInt64?
+        let new_first: UInt64?
+        let new_last: UInt64?
+        let snippet: String
+        let filter_thread_id: String?
+        let owners: [Owner]
+
+        // Absent sides are omitted, as Android does, rather than sent as null.
+        func encode(to encoder: Encoder) throws {
+            enum Key: String, CodingKey { case utility, path, project_path, old_first, old_last, new_first, new_last, snippet, filter_thread_id, owners }
+            var c = encoder.container(keyedBy: Key.self)
+            try c.encode(utility, forKey: .utility)
+            try c.encode(path, forKey: .path)
+            try c.encode(project_path, forKey: .project_path)
+            try c.encodeIfPresent(old_first, forKey: .old_first)
+            try c.encodeIfPresent(old_last, forKey: .old_last)
+            try c.encodeIfPresent(new_first, forKey: .new_first)
+            try c.encodeIfPresent(new_last, forKey: .new_last)
+            try c.encode(snippet, forKey: .snippet)
+            try c.encodeIfPresent(filter_thread_id, forKey: .filter_thread_id)
+            try c.encode(owners, forKey: .owners)
+        }
+    }
+    let pick = request.pick
+    let selector = Selector(utility: "diff_comment", path: request.path, project_path: request.projectPath,
+                            old_first: pick.oldFirst, old_last: pick.oldLast, new_first: pick.newFirst, new_last: pick.newLast,
+                            snippet: pick.snippet, filter_thread_id: request.filterThreadID,
+                            owners: request.owners.map { Owner(local_thread_id: $0.local_thread_id, unclear: $0.unclear) })
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.withoutEscapingSlashes]
+    guard let data = try? encoder.encode(selector) else { return nil }
+    return String(decoding: data, as: UTF8.self)
+}
+
+private struct DiffCommentReply: Decodable {
+    struct Body: Decodable { let text: String?; let target_thread_id: String? }
+    let data: Body?
+}
+
 private struct SelectionPromptReply: Decodable {
     struct Body: Decodable { let text: String? }
     let data: Body?
@@ -363,6 +411,17 @@ final class ExplorerModel: DiffRenderSource {
         guard await ensureConnected(), let selector = selectionPromptSelector(excerpt, roots: roots, instruction: instruction),
               let data = try? await queryData(selector) else { return nil }
         return (try? JSONDecoder().decode(SelectionPromptReply.self, from: data))?.data?.text
+    }
+
+    /// The shared diff-comment draft (client_core `diff_comment`, built against an empty draft) and
+    /// the chat it belongs to (the filtered chat, else the file's one confident owner; nil when
+    /// ambiguous). Nil when the core refuses it.
+    func comment(_ request: DiffCommentRequest) async -> DiffCommentDraft? {
+        guard await ensureConnected(), let selector = diffCommentSelector(request),
+              let data = try? await queryData(selector),
+              let body = (try? JSONDecoder().decode(DiffCommentReply.self, from: data))?.data,
+              let text = body.text else { return nil }
+        return DiffCommentDraft(text: text, targetThreadID: body.target_thread_id)
     }
 
     // MARK: K-11 rendering utilities for the diff screen (pure core queries)

@@ -164,6 +164,8 @@ struct Banner: Equatable {
     var action: BannerAction?
     var error = false
     var busy = false
+    /// The quiet "Reconnecting…" capsule, drawn over the top of the content so nothing shifts.
+    var slim = false
 }
 
 // MARK: - C11: the core's one chat state
@@ -340,29 +342,30 @@ func needsPairing(_ state: BrowseState) -> Bool {
     ["unpaired", "signed_out", "signing_out"].contains(state.host?.auth_state ?? "")
 }
 
+/// Connection status for the browse screens. A reconnect stays silent until the core raises
+/// `connection_notice` (about 2 s into a foreground outage), so a quick return from another app
+/// shows nothing. Then a slim "Reconnecting…" capsule appears; red banners are kept for failures
+/// that need the user and for a lasting loss (the core's `reconnecting`, after about 15 s).
 func browseBanner(_ state: BrowseState, _ nowMs: Int64) -> Banner? {
     let saved = state.savedAtMs.map { " Showing saved data from \(agoLabel($0, nowMs))." } ?? ""
+    let scopes = state.home?.incomplete_scopes.isEmpty == false ? Banner(text: "Some host data is still loading.") : nil
     if state.fatal || state.row?.fatal == true { return Banner(text: "Connection unavailable — reopen verde.", error: true) }
-    guard let host = state.host, host.auth_state != "loading" else {
-        return state.savedAtMs != nil ? Banner(text: "Loading.\(saved)", busy: true) : nil
-    }
+    guard let host = state.host, host.auth_state != "loading" else { return nil }
     if needsPairing(state) { return nil }
     if host.auth_state == "repair_required" {
         return Banner(text: "Pair again — device authorization needs renewal.", action: .hosts, error: true)
     }
     if host.trust_proposal != nil { return Banner(text: "Review this host's identity before connecting.", action: .hosts, error: true) }
     if host.update_required { return Banner(text: "Update required — update verde on this device or host.", error: true) }
-    if !state.networkAvailable { return Banner(text: "You're offline.\(saved)", error: true) }
-    if host.phase == "failed" || host.error?.failure_kind == "network" {
-        return Banner(text: "Can't reach \(host.label). Is Tailscale on?\(saved)", action: .retry, error: true)
-    }
     if state.home?.error != nil || state.workspaces?.error != nil {
         return Banner(text: "Couldn't load the latest data. Pull down to retry.\(saved)", action: .retry, error: true)
     }
-    if host.phase != "ready" { return Banner(text: "Connecting…\(saved)", busy: true) }
-    if state.savedAtMs != nil { return Banner(text: "Updating…\(saved)", busy: true) }
-    if state.home?.incomplete_scopes.isEmpty == false { return Banner(text: "Some host data is still loading.") }
-    return nil
+    if !host.connection_notice || host.connection == "ready" { return scopes }
+    if host.connection == "failed" || host.connection == "reconnecting" {
+        return Banner(text: "Can't reach \(host.label). Is Tailscale on?\(saved)", action: .retry, error: true)
+    }
+    if !state.networkAvailable || host.connection == "offline" { return Banner(text: "You're offline.\(saved)", error: true) }
+    return Banner(text: "Reconnecting…", slim: true)
 }
 
 /// One row per folder (S21): the same folder closed several times shows once, open first.

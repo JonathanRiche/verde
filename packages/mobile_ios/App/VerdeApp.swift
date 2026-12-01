@@ -89,6 +89,7 @@ struct RootView: View {
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var monitor = NetworkMonitor()
+    @State private var grace = GraceBackgroundTask()
     @State private var lock = AppLock()
     @State private var appearance = AppearanceSettings.shared
     @State private var settings = false
@@ -359,7 +360,7 @@ struct RootView: View {
         // independent of the covered SwiftUI view's scene environment.
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
             lock.phase(.background)
-            hostsForeground(false)
+            hostsForeground(false, background: true)
             companionVoice.cancel()
             companionVoice.stopSpeaking()
             // A Live call carries on in the background like a phone call (background audio); iOS shows
@@ -368,6 +369,7 @@ struct RootView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in live.end() }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             lock.phase(.active)
+            grace.end()
             hostsForeground(lock.loaded && !lock.locked)
             Task { await push.refresh() }
         }
@@ -381,7 +383,7 @@ struct RootView: View {
         }
         .onChange(of: live.active) { _, active in
             if !active { livePill.expanded = false }
-            hostsForeground(scenePhase == .active && lock.loaded && !lock.locked)
+            hostsForeground(scenePhase == .active && lock.loaded && !lock.locked, background: scenePhase == .background)
         }
         .onChange(of: inbox.pending, initial: true) { _, _ in openNotification() }
         .onChange(of: hosts.loading) { _, _ in openNotification() }
@@ -389,13 +391,20 @@ struct RootView: View {
         .onChange(of: scenePhase, initial: true) { _, phase in
             // `.inactive` (app switcher, system sheets) keeps the current state.
             lock.phase(phase)
-            if phase != .inactive { hostsForeground(phase == .active && lock.loaded && !lock.locked) }
+            if phase == .active { grace.end() }
+            if phase != .inactive { hostsForeground(phase == .active && lock.loaded && !lock.locked, background: phase == .background) }
         }
     }
 
     /// Host connections follow the app's foreground, except that a Live call keeps them up in the
     /// background so the companion's tools and transcript saving keep working, as a call app's would.
-    private func hostsForeground(_ front: Bool) { hosts.foreground(front || live.active) }
+    /// Entering the background (without a call) keeps the app running through the core's 30 s grace
+    /// so a quick return resumes the held connection; the task ends on return or when it runs out.
+    private func hostsForeground(_ front: Bool, background: Bool = false) {
+        let up = front || live.active
+        hosts.foreground(up)
+        if up { grace.end() } else if background { grace.begin(hosts) }
+    }
 
     /// The chats on screen (`host/workspace/thread`) for foreground notification suppression.
     private var visibleThreads: [String] {
@@ -509,5 +518,62 @@ struct RootView: View {
             }
         }
         .presentationAccessibilityRoot(covered: lock.covered)
+    }
+}
+
+/// The background task that covers the core's background grace (`background` holds a ready host
+/// connection for up to 30 s). Without it iOS suspends the app within seconds and the held socket
+/// dies with it. Ends on return to the foreground, after 30 s, or when iOS says time is up; the
+/// last two first send every host `background` with `grace_ms: 0` so the core closes the
+/// connection before the app is suspended. Always ends the task.
+@MainActor
+final class GraceBackgroundTask {
+    private var task: UIBackgroundTaskIdentifier = .invalid
+    private var timeout: Task<Void, Never>?
+    private var generation = 0
+
+    func begin(_ hosts: HostsModel) {
+        guard task == .invalid else { return }
+        generation += 1
+        let current = generation
+        task = UIApplication.shared.beginBackgroundTask(withName: "verde-grace") { [weak self] in
+            // Called on the main thread shortly before iOS suspends the app.
+            MainActor.assumeIsolated { self?.expire(hosts, current) }
+        }
+        guard task != .invalid else {
+            // No background time: close now rather than leave a socket iOS is about to freeze.
+            Task { await hosts.endGrace() }
+            return
+        }
+        timeout = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(30))
+            guard !Task.isCancelled else { return }
+            self?.expire(hosts, current)
+        }
+    }
+
+    /// Back in the foreground: the core resumes the held connection on `foreground`.
+    func end() {
+        generation += 1
+        finish()
+    }
+
+    private func expire(_ hosts: HostsModel, _ expected: Int) {
+        guard expected == generation, task != .invalid else { return }
+        timeout?.cancel()
+        timeout = nil
+        Task { [weak self] in
+            await hosts.endGrace()
+            guard let self, expected == self.generation else { return }
+            self.finish()
+        }
+    }
+
+    private func finish() {
+        timeout?.cancel()
+        timeout = nil
+        guard task != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(task)
+        task = .invalid
     }
 }

@@ -25,10 +25,21 @@ and [core toolchain](../client_core/docs/ios-toolchain.md).
 - Never put credentials, pair codes, tokens, content or clipboard data in logs,
   crash reports, URLs or analytics. TOFU-pin the host TLS key (or issuer), not
   a rotating leaf certificate, with an explicit re-trust flow.
-- Foreground refreshes auth, opens a ticketed socket and catches up; background
-  closes the socket and stops polling, except while a Live call runs (background
-  audio keeps the call and its host connection up; closing verde ends it).
-  Network changes use core backoff.
+- Foreground refreshes auth, opens a ticketed socket and catches up. Returning
+  within the core's background grace resumes the held connection with no
+  reconnect. Background: the core holds a ready connection for up to 30 s (no
+  new connections, refreshes or tickets), then closes the socket and stops
+  polling; push takes over. A `verde-grace` `beginBackgroundTask` keeps the app
+  running for that hold; it ends on return, after 30 s or on expiration, and
+  the last two first send `background` with `grace_ms: 0` so the socket closes
+  before iOS suspends the app. A Live call is the exception (background audio
+  keeps the call and its host connection up; closing verde ends it).
+  Network changes use core backoff (they also end a hold).
+- Connection UI: show nothing until the host's `connection_notice`; then a slim,
+  non-error "Reconnecting…" capsule over the top of the content (never a list
+  row or a loading state that replaces it). Red banners only for `connection`
+  `failed`, `reconnecting` (lasting loss) or offline, and for repair, trust or
+  update.
 - Push uses native APNs, no Firebase SDK and no App Group. Only the core's
   `vc/1/<host>/push` key records go to the shared Keychain access group
   `$(AppIdentifierPrefix)dev.verdeai.app.shared` (`SharedKeychain`); every other

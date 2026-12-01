@@ -517,7 +517,7 @@ struct ChatComposer: View {
                 .accessibilityAction(named: "Reset prompt box size") { resizedHeight = nil }
                 .accessibilityIdentifier("composer-resize")
             ComposerText(text: model.text, selection: model.selection, editable: !model.pending, edit: model.edit, focus: { focused = $0 },
-                         height: { height in if abs(height - contentHeight) > 1 { contentHeight = height } })
+                         height: { height in if abs(height - contentHeight) > 1 { contentHeight = height } }, focusRequest: model.focusRequest)
                 .frame(height: promptHeight)
                 .overlay(alignment: .topLeading) {
                     if model.text.isEmpty {
@@ -1069,6 +1069,8 @@ private struct ComposerText: UIViewRepresentable {
     var identifier = "composer-field"
     /// Space above and below the text inside the field (the companion's one-line field).
     var verticalInset: CGFloat = 0
+    /// A change asks for the keyboard (0: never asked).
+    var focusRequest = 0
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeUIView(context: Context) -> UITextView {
         let view = MeasuredTextView()
@@ -1084,6 +1086,11 @@ private struct ComposerText: UIViewRepresentable {
     func updateUIView(_ view: UITextView, context: Context) {
         context.coordinator.parent = self
         if view.isEditable != editable { view.isEditable = editable }
+        if focusRequest != context.coordinator.focusRequest {
+            context.coordinator.focusRequest = focusRequest
+            // After this update, so the appended text is in place first.
+            DispatchQueue.main.async { if view.window != nil && view.isEditable { view.becomeFirstResponder() } }
+        }
         // Only a change of the model's text (a suggestion, a restored draft, a send) is pushed in.
         // An update rendered before the field reported its latest keystroke still carries the
         // previous text; applying it erased the first character typed right after focusing.
@@ -1096,6 +1103,8 @@ private struct ComposerText: UIViewRepresentable {
         var parent: ComposerText
         /// The model text the field was last updated with.
         var applied = ""
+        /// The last focus request honoured.
+        var focusRequest = 0
         init(_ parent: ComposerText) { self.parent = parent }
         func textViewDidBeginEditing(_ view: UITextView) { parent.focus(true) }
         func textViewDidEndEditing(_ view: UITextView) { parent.focus(false) }
