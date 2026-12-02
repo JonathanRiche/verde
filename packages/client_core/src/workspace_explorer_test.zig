@@ -254,3 +254,141 @@ test "workspace preview distinguishes a pending handshake from network loss" {
         try expect(f.pending("workspace.files.read") == 0);
     }
 }
+
+const write_capabilities: []const []const u8 = &.{ "core.snapshot.v1", "workspace.files.write.v1" };
+const hash_a = "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03";
+const hash_b = "a948904f2f0f479b8f8197694b30184b0d2ed1c1cd2a1ec0fb85d299a192a447";
+
+test "file preview says whether this device can edit the file" {
+    const Case = struct { scopes: []const []const u8, caps: []const []const u8, reply: []const u8, can_edit: bool };
+    const text_ok =
+        \\{"root":"home","path":"a.zig","name":"a.zig","size":6,"kind":"text","encoding":"utf8","content":"hello\n","truncated":false,"sha256":"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"}
+    ;
+    const cases = [_]Case{
+        .{ .scopes = read_scopes, .caps = write_capabilities, .reply = text_ok, .can_edit = true },
+        // No chat:write, or a host without the write capability.
+        .{ .scopes = &.{ "chat:read", "repository:read" }, .caps = write_capabilities, .reply = text_ok, .can_edit = false },
+        .{ .scopes = read_scopes, .caps = &.{"core.snapshot.v1"}, .reply = text_ok, .can_edit = false },
+        // Truncated, hashless or image results are never editable.
+        .{ .scopes = read_scopes, .caps = write_capabilities, .reply =
+        \\{"root":"home","path":"a.zig","size":900000,"kind":"text","encoding":"utf8","content":"hel","truncated":true}
+        , .can_edit = false },
+        .{ .scopes = read_scopes, .caps = write_capabilities, .reply =
+        \\{"root":"home","path":"a.zig","size":6,"kind":"text","encoding":"utf8","content":"hello\n","truncated":false}
+        , .can_edit = false },
+        .{ .scopes = read_scopes, .caps = write_capabilities, .reply =
+        \\{"root":"home","path":"a.zig","size":4,"kind":"image","encoding":"base64","content":"iVBORw==","truncated":false,"sha256":"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"}
+        , .can_edit = false },
+    };
+    for (cases) |c| {
+        var f = try Fixture.init(c.scopes);
+        defer f.deinit();
+        f.host.state.rpc.runtime_capabilities = c.caps;
+        _ = try f.intent("workspace_file_read", .{ .workspace_id = "ws-1", .root = "home", .path = "a.zig" });
+        _ = try f.replyJson("workspace.files.read", c.reply);
+        try expect(p.yes(p.get(try f.query("workspace_file"), "can_edit")) == c.can_edit);
+    }
+}
+
+test "file save sends the base hash and reports the new one" {
+    var f = try Fixture.init(read_scopes);
+    defer f.deinit();
+    f.host.state.rpc.runtime_capabilities = write_capabilities;
+    const id = try f.intent("workspace_file_save", .{ .workspace_id = "ws-1", .root = "home", .path = "src/a.zig", .content = "hello\n", .base_sha256 = hash_b });
+    try eql("pending", (try f.receipt(id)).state);
+    const params = try f.params("workspace.files.write");
+    try eql("ws-1", p.s(params, "workspace_id"));
+    try eql("home", p.s(params, "root"));
+    try eql("src/a.zig", p.s(params, "path"));
+    try eql("hello\n", p.s(params, "content"));
+    try eql(hash_b, p.s(params, "base_sha256"));
+    try expect((try f.find("workspace.files.write")).mutation);
+    var view = try f.query("workspace_file_save");
+    try expect(p.yes(p.get(view, "saving")));
+    const out = try f.replyJson("workspace.files.write",
+        \\{"root":"home","path":"src/a.zig","size":6,"sha256":"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"}
+    );
+    try expect(announced(out, "workspace_file_save"));
+    try eql("succeeded", (try f.receipt(id)).state);
+    view = try f.query("workspace_file_save");
+    try expect(!p.yes(p.get(view, "saving")));
+    try eql(hash_a, p.s(p.get(view, "result"), "sha256"));
+    try expect(p.uint(p.get(p.get(view, "result"), "size")).? == 6);
+
+    // The host refuses a stale base: a typed conflict, nothing retried.
+    const stale = try f.intent("workspace_file_save", .{ .workspace_id = "ws-1", .root = "home", .path = "src/a.zig", .content = "mine\n", .base_sha256 = hash_b });
+    _ = try f.reject("workspace.files.write", "conflict");
+    const op = try f.receipt(stale);
+    try eql("conflict", op.@"error".?.code);
+    try eql("This file changed on the computer.", op.@"error".?.message);
+    try eql("conflict", p.s(p.get(try f.query("workspace_file_save"), "error"), "code"));
+    try expect(f.pending("workspace.files.write") == 0);
+}
+
+test "file save overwrite re-reads the current hash, then saves over it" {
+    var f = try Fixture.init(read_scopes);
+    defer f.deinit();
+    f.host.state.rpc.runtime_capabilities = write_capabilities;
+    const id = try f.intent("workspace_file_save", .{ .workspace_id = "ws-1", .root = "home", .path = "a.md", .content = "mine\n", .overwrite = true });
+    try expect(f.pending("workspace.files.write") == 0);
+    try eql("a.md", p.s(try f.params("workspace.files.read"), "path"));
+    // The hash read never touches the preview on screen.
+    _ = try f.replyJson("workspace.files.read",
+        \\{"root":"home","path":"a.md","size":6,"kind":"markdown","encoding":"utf8","content":"hello\n","truncated":false,"sha256":"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"}
+    );
+    try expect(p.get(try f.query("workspace_file"), "result") == .null);
+    try eql("pending", (try f.receipt(id)).state);
+    const params = try f.params("workspace.files.write");
+    try eql(hash_a, p.s(params, "base_sha256"));
+    try eql("mine\n", p.s(params, "content"));
+    _ = try f.replyJson("workspace.files.write",
+        \\{"root":"home","path":"a.md","size":5,"sha256":"a948904f2f0f479b8f8197694b30184b0d2ed1c1cd2a1ec0fb85d299a192a447"}
+    );
+    try eql("succeeded", (try f.receipt(id)).state);
+
+    // The file became too large (truncated read): nothing is written.
+    const big = try f.intent("workspace_file_save", .{ .workspace_id = "ws-1", .root = "home", .path = "a.md", .content = "mine\n", .overwrite = true });
+    _ = try f.replyJson("workspace.files.read",
+        \\{"root":"home","path":"a.md","size":900000,"kind":"markdown","encoding":"utf8","content":"he","truncated":true}
+    );
+    try eql("not_editable", (try f.receipt(big)).@"error".?.code);
+    try expect(f.pending("workspace.files.write") == 0);
+}
+
+test "file save refuses without chat:write, on old hosts and for bad input" {
+    var f = try Fixture.init(&.{ "chat:read", "repository:read" });
+    defer f.deinit();
+    f.host.state.rpc.runtime_capabilities = write_capabilities;
+    const denied = try f.intent("workspace_file_save", .{ .workspace_id = "ws-1", .root = "home", .path = "a", .content = "x", .base_sha256 = hash_a });
+    try eql("scope_denied", (try f.receipt(denied)).@"error".?.code);
+
+    var g = try Fixture.init(read_scopes);
+    defer g.deinit();
+    const old = try g.intent("workspace_file_save", .{ .workspace_id = "ws-1", .root = "home", .path = "a", .content = "x", .base_sha256 = hash_a });
+    try eql("unsupported", (try g.receipt(old)).@"error".?.code);
+    g.host.state.rpc.runtime_capabilities = write_capabilities;
+    const Bad = struct { root: []const u8 = "home", path: []const u8 = "a", content: []const u8 = "x", base_sha256: ?[]const u8 = hash_a, code: []const u8 };
+    const big = try g.a().alloc(u8, 512 * 1024 + 1);
+    @memset(big, 'a');
+    for ([_]Bad{
+        .{ .path = "../a", .code = "invalid_path" },
+        .{ .root = "/home/u", .code = "invalid_path" },
+        .{ .path = "", .code = "invalid_path" },
+        .{ .content = "a\x00b", .code = "not_text" },
+        .{ .content = big, .code = "too_large" },
+        .{ .base_sha256 = null, .code = "not_editable" },
+        .{ .base_sha256 = "ABC", .code = "not_editable" },
+    }) |c| {
+        const bad = try g.intent("workspace_file_save", .{ .workspace_id = "ws-1", .root = c.root, .path = c.path, .content = c.content, .base_sha256 = c.base_sha256 });
+        try eql(c.code, (try g.receipt(bad)).@"error".?.code);
+    }
+    try expect(g.pending("workspace.files.write") == 0);
+
+    // A daemon that predates the method: unsupported from then on.
+    const first = try g.intent("workspace_file_save", .{ .workspace_id = "ws-1", .root = "home", .path = "a", .content = "x", .base_sha256 = hash_a });
+    _ = try g.reject("workspace.files.write", "method_not_found");
+    try eql("unsupported", (try g.receipt(first)).@"error".?.code);
+    try expect(!p.yes(p.get(try g.query("workspace_file_save"), "supported")));
+    const again = try g.intent("workspace_file_save", .{ .workspace_id = "ws-1", .root = "home", .path = "a", .content = "x", .base_sha256 = hash_a });
+    try eql("unsupported", (try g.receipt(again)).@"error".?.code);
+}

@@ -1898,6 +1898,7 @@ enum Event: Codable {
     case `workspace_changes_open`(EventWorkspaceChangesOpen)
     case `workspace_changes_close`(EventWorkspaceChangesClose)
     case `workspace_file_patch`(EventWorkspaceFilePatch)
+    case `workspace_file_save`(EventWorkspaceFileSave)
     case `file_open`(EventFileOpen)
     case `companion_refresh`(EventCompanionRefresh)
     case `companion_create`(EventCompanionCreate)
@@ -2001,6 +2002,7 @@ enum Event: Codable {
         case "workspace_changes_open": self = .`workspace_changes_open`(try EventWorkspaceChangesOpen(from: decoder))
         case "workspace_changes_close": self = .`workspace_changes_close`(try EventWorkspaceChangesClose(from: decoder))
         case "workspace_file_patch": self = .`workspace_file_patch`(try EventWorkspaceFilePatch(from: decoder))
+        case "workspace_file_save": self = .`workspace_file_save`(try EventWorkspaceFileSave(from: decoder))
         case "file_open": self = .`file_open`(try EventFileOpen(from: decoder))
         case "companion_refresh": self = .`companion_refresh`(try EventCompanionRefresh(from: decoder))
         case "companion_create": self = .`companion_create`(try EventCompanionCreate(from: decoder))
@@ -2105,6 +2107,7 @@ enum Event: Codable {
         case .`workspace_changes_open`(let value): try value.encode(to: encoder)
         case .`workspace_changes_close`(let value): try value.encode(to: encoder)
         case .`workspace_file_patch`(let value): try value.encode(to: encoder)
+        case .`workspace_file_save`(let value): try value.encode(to: encoder)
         case .`file_open`(let value): try value.encode(to: encoder)
         case .`companion_refresh`(let value): try value.encode(to: encoder)
         case .`companion_create`(let value): try value.encode(to: encoder)
@@ -5469,6 +5472,68 @@ extension EventWorkspaceFilePatch {
         try c.encode(self.`context_lines`, forKey: .`context_lines`)
         var tag = encoder.container(keyedBy: ModelDiscriminator.self)
         try tag.encode("workspace_file_patch", forKey: .type)
+    }
+}
+
+struct EventWorkspaceFileSave: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `workspace_id`: String
+    var `root`: String
+    var `path`: String
+    var `content`: String
+    var `base_sha256`: String? = nil
+    var `overwrite`: Bool = false
+}
+
+extension EventWorkspaceFileSave {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `workspace_id`
+        case `root`
+        case `path`
+        case `content`
+        case `base_sha256`
+        case `overwrite`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
+        self.`root` = try c.decode(String.self, forKey: .`root`)
+        self.`path` = try c.decode(String.self, forKey: .`path`)
+        self.`content` = try c.decode(String.self, forKey: .`content`)
+        if !c.contains(.`base_sha256`) { self.`base_sha256` = nil } else {
+        self.`base_sha256` = try c.decodeIfPresent(String.self, forKey: .`base_sha256`)
+        }
+        if !c.contains(.`overwrite`) { self.`overwrite` = false } else {
+        self.`overwrite` = try c.decode(Bool.self, forKey: .`overwrite`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`root`, forKey: .`root`)
+        try c.encode(self.`path`, forKey: .`path`)
+        try c.encode(self.`content`, forKey: .`content`)
+        try c.encode(self.`base_sha256`, forKey: .`base_sha256`)
+        try c.encode(self.`overwrite`, forKey: .`overwrite`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("workspace_file_save", forKey: .type)
     }
 }
 
@@ -11440,6 +11505,7 @@ struct ExplorerReadResult: Codable {
     var `encoding`: String = "none"
     var `content`: String = ""
     var `truncated`: Bool = false
+    var `sha256`: String? = nil
 }
 
 extension ExplorerReadResult {
@@ -11453,6 +11519,7 @@ extension ExplorerReadResult {
         case `encoding`
         case `content`
         case `truncated`
+        case `sha256`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -11477,6 +11544,9 @@ extension ExplorerReadResult {
         if !c.contains(.`truncated`) { self.`truncated` = false } else {
         self.`truncated` = try c.decode(Bool.self, forKey: .`truncated`)
         }
+        if !c.contains(.`sha256`) { self.`sha256` = nil } else {
+        self.`sha256` = try c.decodeIfPresent(String.self, forKey: .`sha256`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -11489,6 +11559,7 @@ extension ExplorerReadResult {
         try c.encode(self.`encoding`, forKey: .`encoding`)
         try c.encode(self.`content`, forKey: .`content`)
         try c.encode(self.`truncated`, forKey: .`truncated`)
+        try c.encode(self.`sha256`, forKey: .`sha256`)
     }
 }
 
@@ -11499,6 +11570,7 @@ struct ExplorerFileView: Codable {
     var `supported`: Bool = true
     var `loading`: Bool = false
     var `result`: ExplorerReadResult? = nil
+    var `can_edit`: Bool = false
     var `error`: LocalError? = nil
 }
 
@@ -11510,6 +11582,7 @@ extension ExplorerFileView {
         case `supported`
         case `loading`
         case `result`
+        case `can_edit`
         case `error`
     }
     init(from decoder: Decoder) throws {
@@ -11532,6 +11605,9 @@ extension ExplorerFileView {
         if !c.contains(.`result`) { self.`result` = nil } else {
         self.`result` = try c.decodeIfPresent(ExplorerReadResult.self, forKey: .`result`)
         }
+        if !c.contains(.`can_edit`) { self.`can_edit` = false } else {
+        self.`can_edit` = try c.decode(Bool.self, forKey: .`can_edit`)
+        }
         if !c.contains(.`error`) { self.`error` = nil } else {
         self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
         }
@@ -11543,6 +11619,97 @@ extension ExplorerFileView {
         try c.encode(self.`path`, forKey: .`path`)
         try c.encode(self.`supported`, forKey: .`supported`)
         try c.encode(self.`loading`, forKey: .`loading`)
+        try c.encode(self.`result`, forKey: .`result`)
+        try c.encode(self.`can_edit`, forKey: .`can_edit`)
+        try c.encode(self.`error`, forKey: .`error`)
+    }
+}
+
+struct ExplorerWriteResult: Codable {
+    var `root`: String
+    var `path`: String
+    var `size`: UInt64 = 0
+    var `sha256`: String = ""
+}
+
+extension ExplorerWriteResult {
+    private enum CodingKeys: String, CodingKey {
+        case `root`
+        case `path`
+        case `size`
+        case `sha256`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`root` = try c.decode(String.self, forKey: .`root`)
+        self.`path` = try c.decode(String.self, forKey: .`path`)
+        if !c.contains(.`size`) { self.`size` = 0 } else {
+        self.`size` = try c.decode(UInt64.self, forKey: .`size`)
+        }
+        if !c.contains(.`sha256`) { self.`sha256` = "" } else {
+        self.`sha256` = try c.decode(String.self, forKey: .`sha256`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`root`, forKey: .`root`)
+        try c.encode(self.`path`, forKey: .`path`)
+        try c.encode(self.`size`, forKey: .`size`)
+        try c.encode(self.`sha256`, forKey: .`sha256`)
+    }
+}
+
+struct ExplorerSaveView: Codable {
+    var `workspace_id`: String = ""
+    var `root`: String = ""
+    var `path`: String = ""
+    var `supported`: Bool = true
+    var `saving`: Bool = false
+    var `result`: ExplorerWriteResult? = nil
+    var `error`: LocalError? = nil
+}
+
+extension ExplorerSaveView {
+    private enum CodingKeys: String, CodingKey {
+        case `workspace_id`
+        case `root`
+        case `path`
+        case `supported`
+        case `saving`
+        case `result`
+        case `error`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`workspace_id`) { self.`workspace_id` = "" } else {
+        self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
+        }
+        if !c.contains(.`root`) { self.`root` = "" } else {
+        self.`root` = try c.decode(String.self, forKey: .`root`)
+        }
+        if !c.contains(.`path`) { self.`path` = "" } else {
+        self.`path` = try c.decode(String.self, forKey: .`path`)
+        }
+        if !c.contains(.`supported`) { self.`supported` = true } else {
+        self.`supported` = try c.decode(Bool.self, forKey: .`supported`)
+        }
+        if !c.contains(.`saving`) { self.`saving` = false } else {
+        self.`saving` = try c.decode(Bool.self, forKey: .`saving`)
+        }
+        if !c.contains(.`result`) { self.`result` = nil } else {
+        self.`result` = try c.decodeIfPresent(ExplorerWriteResult.self, forKey: .`result`)
+        }
+        if !c.contains(.`error`) { self.`error` = nil } else {
+        self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`root`, forKey: .`root`)
+        try c.encode(self.`path`, forKey: .`path`)
+        try c.encode(self.`supported`, forKey: .`supported`)
+        try c.encode(self.`saving`, forKey: .`saving`)
         try c.encode(self.`result`, forKey: .`result`)
         try c.encode(self.`error`, forKey: .`error`)
     }
@@ -11657,6 +11824,36 @@ extension ExplorerFileQuery {
         self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
         self.`revision` = try c.decode(String.self, forKey: .`revision`)
         self.`data` = try c.decodeIfPresent(ExplorerFileView.self, forKey: .`data`)
+        self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`revision`, forKey: .`revision`)
+        try c.encode(self.`data`, forKey: .`data`)
+        try c.encode(self.`error`, forKey: .`error`)
+    }
+}
+
+struct ExplorerSaveQuery: Codable {
+    var `api_version`: UInt32
+    var `revision`: String
+    var `data`: ExplorerSaveView?
+    var `error`: LocalError?
+}
+
+extension ExplorerSaveQuery {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `revision`
+        case `data`
+        case `error`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        self.`revision` = try c.decode(String.self, forKey: .`revision`)
+        self.`data` = try c.decodeIfPresent(ExplorerSaveView.self, forKey: .`data`)
         self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
     }
     func encode(to encoder: Encoder) throws {

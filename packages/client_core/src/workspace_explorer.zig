@@ -1,6 +1,7 @@
-//! Workspace explorer: the read-only file tree and preview
-//! (`workspace.files.list`, `workspace.files.read`) and the workspace-wide
-//! Changes view (`git.changes.workspace`, `git.changes.file_patch`).
+//! Workspace explorer: the file tree, preview and text saves
+//! (`workspace.files.list`, `workspace.files.read`, `workspace.files.write`)
+//! and the workspace-wide Changes view (`git.changes.workspace`,
+//! `git.changes.file_patch`).
 //!
 //! Files are addressed as (root id, root-relative path): `home` is the
 //! workspace home, other roots are verde.toml folder names, and "" is the
@@ -9,6 +10,15 @@
 //! Changes refresh only for the watched workspace, on open, chat-turn changes
 //! and foreground; nothing is polled. The file preview and the patch keep only
 //! the newest request, and `workspace_preview_close` drops their bodies.
+//!
+//! Saving (`workspace_file_save`) sends the whole edited text with the
+//! `sha256` of the read it started from; the host refuses with `conflict` when
+//! the file changed since. `overwrite` re-reads the current hash first and
+//! saves over it. The save is independent of the preview (clients close the
+//! preview right after reading) and only the newest one is kept, in
+//! `workspace_file_save`. It needs `repository:read` + `chat:write` and the
+//! host's `workspace.files.write.v1` capability; `FileView.can_edit` says
+//! whether the file on screen can be edited at all.
 const std = @import("std");
 const h = @import("host.zig");
 const rpc = @import("rpc.zig");
@@ -35,7 +45,12 @@ pub const MAX_CONTEXT_LINES: u32 = 1_000_000;
 /// and base64's 4/3 growth.
 pub const READ_TEXT_BYTES: u64 = 512 * 1024;
 pub const READ_IMAGE_BYTES: u64 = 600 * 1024;
+/// Largest text a save sends: the read cap, so a file that was read whole
+/// can be saved (the daemon's `MAX_WRITE_BYTES`).
+pub const SAVE_TEXT_BYTES: u64 = READ_TEXT_BYTES;
 pub const HOME_ROOT_ID = "home";
+/// Runtime capability of hosts that serve `workspace.files.write`.
+pub const WRITE_CAPABILITY = "workspace.files.write.v1";
 
 pub const Root = struct {
     /// Opaque: `home`, or the verde.toml folder name. Sent back as `root`.
@@ -109,6 +124,9 @@ pub const ReadResult = struct {
     encoding: []const u8 = "none",
     content: []const u8 = "",
     truncated: bool = false,
+    /// Lowercase hex SHA-256 of the whole file (complete text reads only):
+    /// the `base_sha256` a save sends back.
+    sha256: ?[]const u8 = null,
 };
 
 /// `workspace_file`: the latest requested file preview only.
@@ -119,6 +137,34 @@ pub const FileView = struct {
     supported: bool = true,
     loading: bool = false,
     result: ?ReadResult = null,
+    /// The result is complete text this device may save back: text or
+    /// markdown, not truncated, with a `sha256`, on a host that serves
+    /// `workspace.files.write` and a device with `chat:write`.
+    can_edit: bool = false,
+    @"error": ?h.LocalError = null,
+};
+
+/// `workspace.files.write` result.
+pub const WriteResult = struct {
+    root: []const u8,
+    path: []const u8,
+    size: u64 = 0,
+    /// Hash of the saved text: the base for the next save.
+    sha256: []const u8 = "",
+};
+
+/// `workspace_file_save`: the latest save only. Typed failures in `error`:
+/// `conflict` (the file changed on the host), `scope_denied`, `unsupported`
+/// (host too old), `too_large`, `not_text`, `not_editable`, plus the usual
+/// connection codes.
+pub const SaveView = struct {
+    workspace_id: []const u8 = "",
+    root: []const u8 = "",
+    path: []const u8 = "",
+    supported: bool = true,
+    saving: bool = false,
+    /// Set once the host wrote the file.
+    result: ?WriteResult = null,
     @"error": ?h.LocalError = null,
 };
 
@@ -134,7 +180,7 @@ pub const PatchView = struct {
     @"error": ?h.LocalError = null,
 };
 
-const Kind = enum { roots, dir, read, changes, patch };
+const Kind = enum { roots, dir, read, changes, patch, save_read, save };
 const Request = struct { id: u64, kind: Kind, intent_id: []const u8, workspace_id: []const u8, root: []const u8 = "", path: []const u8 = "" };
 const Changes = struct { view: ChangesView, dirty: bool = false, in_flight: bool = false };
 
@@ -145,12 +191,16 @@ pub const State = struct {
     patch_id: ?u64 = null,
     file: FileView = .{},
     file_id: ?u64 = null,
+    save: SaveView = .{},
+    save_id: ?u64 = null,
+    /// The text an `overwrite` save sends once its hash read lands.
+    save_content: []const u8 = "",
     /// The workspace whose Changes view is on screen.
     watched: []const u8 = "",
     requests: []const Request = &.{},
 };
 
-const tags = [_][]const u8{ "workspace_files_list", "workspace_file_read", "workspace_preview_close", "workspace_changes_open", "workspace_changes_close", "workspace_file_patch" };
+const tags = [_][]const u8{ "workspace_files_list", "workspace_file_read", "workspace_preview_close", "workspace_changes_open", "workspace_changes_close", "workspace_file_patch", "workspace_file_save" };
 
 pub fn owns(tag: []const u8) bool {
     for (tags) |t| if (eq(t, tag)) return true;
@@ -161,11 +211,13 @@ pub fn receiptFields(tag: []const u8) ?[]const u8 {
     if (eq(tag, "workspace_files_list") or eq(tag, "workspace_file_read")) return "workspace_id root path";
     if (eq(tag, "workspace_changes_open") or eq(tag, "workspace_changes_close") or eq(tag, "workspace_preview_close")) return "workspace_id";
     if (eq(tag, "workspace_file_patch")) return "workspace_id root path context_lines";
+    if (eq(tag, "workspace_file_save")) return "workspace_id root path content base_sha256 overwrite";
     return null;
 }
 
 const ListIntent = struct { root: ?[]const u8 = null, path: ?[]const u8 = null };
 const ReadIntent = struct { root: []const u8, path: []const u8 };
+const SaveIntent = struct { root: []const u8, path: []const u8, content: []const u8, base_sha256: ?[]const u8 = null, overwrite: bool = false };
 
 pub fn validate(a: A, tag: []const u8, v: V) E!void {
     const ws = try h.string(v, "workspace_id");
@@ -176,6 +228,8 @@ pub fn validate(a: A, tag: []const u8, v: V) E!void {
         _ = try h.decode(ReadIntent, a, v);
     } else if (eq(tag, "workspace_file_patch")) {
         _ = try h.decode(m.FilePatchRequest, a, v);
+    } else if (eq(tag, "workspace_file_save")) {
+        _ = try h.decode(SaveIntent, a, v);
     }
 }
 
@@ -201,6 +255,9 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, v: V) E!void {
         }
         return receipt(tx, id, "succeeded", null);
     }
+    const saving = eq(tag, "workspace_file_save");
+    if (saving and !(scoped(&tx.state, "repository:read") and scoped(&tx.state, "chat:write")))
+        return receipt(tx, id, "failed", failure("scope_denied", "This device can't edit files. Pair it with chat access to edit."));
     if (!scoped(&tx.state, "repository:read")) return receipt(tx, id, "failed", failure("scope_denied", "This device can't browse workspace files."));
     if (!online(&tx.state)) {
         const code: []const u8 = if (!tx.state.network_available) "offline" else if (tx.state.lifecycle != .foreground) "cancelled" else "connecting";
@@ -232,6 +289,27 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, v: V) E!void {
         s.file = .{ .workspace_id = try a.dupe(u8, ws), .root = r.root, .path = r.path, .loading = true };
         s.file_id = try rpc.request(tx, "workspace.files.read", .{ .workspace_id = ws, .root = r.root, .path = r.path, .max_bytes = READ_TEXT_BYTES, .max_image_bytes = READ_IMAGE_BYTES }, read);
         return track(tx, .read, id, ws, r.root, r.path, s.file_id.?);
+    }
+    if (saving) {
+        const r = try h.decode(SaveIntent, a, v);
+        if (!validRoot(r.root) or r.path.len == 0 or !relative(r.path)) return receipt(tx, id, "failed", failure("invalid_path", "This file can't be saved."));
+        if (r.content.len > SAVE_TEXT_BYTES) return receipt(tx, id, "failed", failure("too_large", "This file is too large to edit here."));
+        if (!std.unicode.utf8ValidateSlice(r.content) or std.mem.indexOfScalar(u8, r.content, 0) != null)
+            return receipt(tx, id, "failed", failure("not_text", "Only plain text can be saved."));
+        if (!r.overwrite and (r.base_sha256 == null or !validHash(r.base_sha256.?)))
+            return receipt(tx, id, "failed", failure("not_editable", "Reload the file, then edit it again."));
+        if (!s.save.supported or !hostWrites(&tx.state)) return receipt(tx, id, "failed", failure("unsupported", "Update verde on the computer to edit files."));
+        // A newer save replaces the one in flight; its response is dropped.
+        s.save = .{ .workspace_id = try a.dupe(u8, ws), .root = r.root, .path = r.path, .saving = true };
+        s.save_id = null;
+        s.save_content = "";
+        if (!r.overwrite) return sendSave(tx, id, ws, r.root, r.path, r.content, r.base_sha256.?);
+        // Overwrite: read the file's current hash, then save over it.
+        s.save_content = r.content;
+        const read_id = rpc.request(tx, "workspace.files.read", .{ .workspace_id = ws, .root = r.root, .path = r.path, .max_bytes = READ_TEXT_BYTES, .max_image_bytes = 0 }, read) catch |err|
+            return saveRequestFailed(tx, id, err);
+        s.save_id = read_id;
+        return track(tx, .save_read, id, ws, r.root, r.path, read_id);
     }
     if (eq(tag, "workspace_changes_open")) {
         s.watched = try a.dupe(u8, ws);
@@ -285,6 +363,8 @@ pub fn pump(tx: *h.Transaction) E!void {
             .read => try readFile(tx, r, result),
             .changes => try changed(tx, r, result),
             .patch => try patched(tx, r, result),
+            .save_read => try saveHashRead(tx, r, result),
+            .save => try saved(tx, r, result),
         }
     }
     if (s.watched.len == 0 or !online(&tx.state) or !scoped(&tx.state, "repository:read")) return;
@@ -327,6 +407,7 @@ pub fn query(a: A, s: *const h.State, selector: []const u8) E!?V {
     }
     if (eq(selector, "workspace_patch")) return try h.parse(a, try h.encode(a, e.patch));
     if (eq(selector, "workspace_file")) return try h.parse(a, try h.encode(a, e.file));
+    if (eq(selector, "workspace_file_save")) return try h.parse(a, try h.encode(a, e.save));
     return null;
 }
 
@@ -336,6 +417,7 @@ pub fn scopes(a: A, before: *const h.State, after: *const h.State) E![]const []c
     const n = &after.explorer;
     if (!clone.equal(PatchView, b.patch, n.patch)) try add([]const u8, a, &out, "workspace_patch");
     if (!clone.equal(FileView, b.file, n.file)) try add([]const u8, a, &out, "workspace_file");
+    if (!clone.equal(SaveView, b.save, n.save)) try add([]const u8, a, &out, "workspace_file_save");
     for (n.files) |f| {
         var same = false;
         for (b.files) |old| if (eq(old.workspace_id, f.workspace_id)) {
@@ -365,6 +447,9 @@ fn hasChanges(s: *const State, ws: []const u8) bool {
 }
 
 const read: rpc.Options = .{ .mutation = false, .intent_id = "@explore" };
+/// A save is not replayed after an auth refresh; the hash guard makes a retry
+/// by the user safe (an applied save then answers `conflict`).
+const write: rpc.Options = .{ .mutation = true, .retry_auth = false, .intent_id = "@explore", .timeout_ms = 30_000 };
 
 fn track(tx: *h.Transaction, kind: Kind, intent_id: []const u8, ws: []const u8, root: []const u8, path: []const u8, id: u64) E!void {
     try add(Request, tx.allocator(), &tx.state.explorer.requests, .{ .id = id, .kind = kind, .intent_id = intent_id, .workspace_id = ws, .root = root, .path = path });
@@ -463,8 +548,117 @@ fn readFile(tx: *h.Transaction, r: Request, result: rpc.Result) E!void {
         return receipt(tx, r.intent_id, "failed", s.file.@"error");
     }
     s.file.result = data;
+    s.file.can_edit = editable(&tx.state, data);
     s.file.@"error" = null;
     receipt(tx, r.intent_id, "succeeded", null);
+}
+
+/// Sends `workspace.files.write` for the save on screen.
+fn sendSave(tx: *h.Transaction, intent_id: []const u8, ws: []const u8, root: []const u8, path: []const u8, content: []const u8, base: []const u8) E!void {
+    const s = &tx.state.explorer;
+    const id = rpc.request(tx, "workspace.files.write", .{ .workspace_id = ws, .root = root, .path = path, .content = content, .base_sha256 = base }, write) catch |err|
+        return saveRequestFailed(tx, intent_id, err);
+    s.save_id = id;
+    s.save_content = "";
+    try track(tx, .save, intent_id, ws, root, path, id);
+}
+
+fn saveRequestFailed(tx: *h.Transaction, intent_id: []const u8, err: E) E!void {
+    const s = &tx.state.explorer;
+    s.save.saving = false;
+    s.save_id = null;
+    s.save_content = "";
+    s.save.@"error" = switch (err) {
+        // The request (the text, JSON-escaped) is over the transport cap.
+        error.ResourceLimit => failure("too_large", "This file is too large to save from here."),
+        error.InvalidLifecycle => blk: {
+            var e = failure("connecting", "Wait for the host connection, then try again.");
+            e.retryable = true;
+            break :blk e;
+        },
+        else => return err,
+    };
+    tx.changed = true;
+    receipt(tx, intent_id, "failed", s.save.@"error");
+}
+
+/// An overwrite's hash read landed: save over that version.
+fn saveHashRead(tx: *h.Transaction, r: Request, result: rpc.Result) E!void {
+    const s = &tx.state.explorer;
+    if (s.save_id == null or s.save_id.? != r.id) return receipt(tx, r.intent_id, "failed", failure("superseded", "A newer save replaced this one."));
+    s.save_id = null;
+    const content = s.save_content;
+    s.save_content = "";
+    if (result.@"error") |e| return saveFailed(tx, r.intent_id, named(e));
+    const data = h.decode(ReadResult, tx.allocator(), result.value orelse .null) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        return saveFailed(tx, r.intent_id, failure("invalid_response", "Could not save this file."));
+    };
+    if (!eq(data.root, s.save.root) or !eq(data.path, s.save.path)) return saveFailed(tx, r.intent_id, failure("invalid_response", "Could not save this file."));
+    if (!editableResult(data)) return saveFailed(tx, r.intent_id, failure("not_editable", "This file can't be edited here anymore."));
+    try sendSave(tx, r.intent_id, s.save.workspace_id, s.save.root, s.save.path, content, data.sha256.?);
+}
+
+fn saved(tx: *h.Transaction, r: Request, result: rpc.Result) E!void {
+    const s = &tx.state.explorer;
+    if (s.save_id == null or s.save_id.? != r.id) return receipt(tx, r.intent_id, "failed", failure("superseded", "A newer save replaced this one."));
+    s.save_id = null;
+    if (result.@"error") |e| return saveFailed(tx, r.intent_id, named(e));
+    const data = h.decode(WriteResult, tx.allocator(), result.value orelse .null) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        return saveFailed(tx, r.intent_id, failure("invalid_response", "The host's answer was unreadable. Reload to see what was saved."));
+    };
+    if (!eq(data.root, s.save.root) or !eq(data.path, s.save.path) or !validHash(data.sha256))
+        return saveFailed(tx, r.intent_id, failure("invalid_response", "The host's answer was unreadable. Reload to see what was saved."));
+    s.save.saving = false;
+    s.save.result = data;
+    s.save.@"error" = null;
+    receipt(tx, r.intent_id, "succeeded", null);
+}
+
+fn saveFailed(tx: *h.Transaction, intent_id: []const u8, err: h.LocalError) void {
+    const s = &tx.state.explorer;
+    s.save.saving = false;
+    var e = err;
+    if (eq(e.code, "method_not_found")) {
+        s.save.supported = false;
+        e = failure("unsupported", "Update verde on the computer to edit files.");
+    } else if (eq(e.code, "scope_denied")) {
+        e.message = "This device can't edit files. Pair it with chat access to edit.";
+    } else if (eq(e.code, "too_large")) {
+        e.message = "This file is too large to edit here.";
+    }
+    s.save.@"error" = e;
+    receipt(tx, intent_id, "failed", e);
+}
+
+/// The host serves `workspace.files.write`.
+fn hostWrites(state: *const h.State) bool {
+    for (state.rpc.runtime_capabilities) |name| if (eq(name, WRITE_CAPABILITY)) return true;
+    return false;
+}
+
+/// This device may save `data` back to this host.
+fn editable(state: *const h.State, data: ReadResult) bool {
+    return editableResult(data) and hostWrites(state) and scoped(state, "repository:read") and scoped(state, "chat:write");
+}
+
+/// Complete text the host hashed whole and a save may replace.
+fn editableResult(data: ReadResult) bool {
+    if (!(eq(data.kind, "text") or eq(data.kind, "markdown")) or !eq(data.encoding, "utf8")) return false;
+    if (data.truncated or data.size > SAVE_TEXT_BYTES or data.content.len != data.size) return false;
+    const hash = data.sha256 orelse return false;
+    return validHash(hash);
+}
+
+/// Lowercase hex SHA-256.
+fn validHash(text: []const u8) bool {
+    if (text.len != 64) return false;
+    for (text) |c| switch (c) {
+        '0'...'9', 'a'...'f' => {},
+        else => return false,
+    };
+    return true;
 }
 
 fn changed(tx: *h.Transaction, r: Request, result: rpc.Result) E!void {
@@ -621,6 +815,12 @@ fn named(e: h.LocalError) h.LocalError {
     };
     const message = if (eq(code, "method_not_found"))
         "Update verde on the computer to use this."
+    else if (eq(code, "conflict"))
+        "This file changed on the computer."
+    else if (eq(code, "not_text"))
+        "Only text files can be edited."
+    else if (eq(code, "invalid_state"))
+        "The computer is restarting verde. Try again in a moment."
     else if (eq(code, "path_outside_roots"))
         "This path is outside the workspace folders."
     else if (eq(code, "not_found"))

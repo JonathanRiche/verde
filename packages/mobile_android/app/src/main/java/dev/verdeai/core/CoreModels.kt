@@ -1332,6 +1332,21 @@ data class EventWorkspaceFilePatch(
 ) : Event()
 
 @Serializable
+@SerialName("workspace_file_save")
+data class EventWorkspaceFileSave(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `workspace_id`: String,
+    val `root`: String,
+    val `path`: String,
+    val `content`: String,
+    val `base_sha256`: String? = null,
+    val `overwrite`: Boolean = false,
+) : Event()
+
+@Serializable
 @SerialName("file_open")
 data class EventFileOpen(
     val `api_version`: Long = 1,
@@ -2791,6 +2806,7 @@ data class ExplorerReadResult(
     val `encoding`: String = "none",
     val `content`: String = "",
     val `truncated`: Boolean = false,
+    val `sha256`: String? = null,
 )
 
 @Serializable
@@ -2801,6 +2817,26 @@ data class ExplorerFileView(
     val `supported`: Boolean = true,
     val `loading`: Boolean = false,
     val `result`: ExplorerReadResult? = null,
+    val `can_edit`: Boolean = false,
+    val `error`: LocalError? = null,
+)
+
+@Serializable
+data class ExplorerWriteResult(
+    val `root`: String,
+    val `path`: String,
+    val `size`: ULong = 0uL,
+    val `sha256`: String = "",
+)
+
+@Serializable
+data class ExplorerSaveView(
+    val `workspace_id`: String = "",
+    val `root`: String = "",
+    val `path`: String = "",
+    val `supported`: Boolean = true,
+    val `saving`: Boolean = false,
+    val `result`: ExplorerWriteResult? = null,
     val `error`: LocalError? = null,
 )
 
@@ -2833,6 +2869,14 @@ data class ExplorerFileQuery(
     val `api_version`: Long,
     val `revision`: String,
     val `data`: ExplorerFileView?,
+    val `error`: LocalError?,
+)
+
+@Serializable
+data class ExplorerSaveQuery(
+    val `api_version`: Long,
+    val `revision`: String,
+    val `data`: ExplorerSaveView?,
     val `error`: LocalError?,
 )
 

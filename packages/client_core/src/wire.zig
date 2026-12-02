@@ -91,6 +91,7 @@ pub const Event = union(enum) {
     workspace_changes_open: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, workspace_id: []const u8 },
     workspace_changes_close: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, workspace_id: []const u8 },
     workspace_file_patch: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, workspace_id: []const u8, root: []const u8, path: []const u8, context_lines: ?u32 = null },
+    workspace_file_save: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, workspace_id: []const u8, root: []const u8, path: []const u8, content: []const u8, base_sha256: ?[]const u8 = null, overwrite: bool = false },
     file_open: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, path: []const u8, kind: files.Kind, max_bytes: u32 },
     companion_refresh: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8 },
     companion_create: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, name: []const u8, look: ?[]const u8 = null, shape: ?[]const u8 = null, color: ?[]const u8 = null, autonomy: ?[]const u8 = null, provider: []const u8, model: []const u8, orders: ?[]const u8 = null },
