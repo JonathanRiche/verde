@@ -9786,7 +9786,9 @@ pub const AppState = struct {
         self.setSidebarNotice("Opened file with system default app.");
     }
 
-    fn openTranscriptFileReferenceInNeovimPane(self: *AppState, file_path: []const u8, location: utils.FileLocation) bool {
+    /// Runs Neovim on `file_path` in a new terminal pane of the current
+    /// workspace. False when Neovim is unavailable or the pane failed.
+    pub fn openTranscriptFileReferenceInNeovimPane(self: *AppState, file_path: []const u8, location: utils.FileLocation) bool {
         const command = utils.neovimFileCommandAlloc(self.allocator, file_path, location) catch |err| {
             log.warn("failed to build workspace Neovim file command: {s}", .{@errorName(err)});
             return false;
@@ -11858,6 +11860,7 @@ pub const AppState = struct {
     pub const focusedFilePaneId = file_viewer_controller.focusedFilePaneId;
     pub const filePaneRef = file_viewer_controller.filePaneRef;
     pub const openFileViewerExternally = file_viewer_controller.openFileViewerExternally;
+    pub const editFileViewerInNeovim = file_viewer_controller.editFileViewerInNeovim;
     pub const fileExplorer = file_viewer_controller.fileExplorer;
     pub const fileExplorerSetExpanded = file_viewer_controller.fileExplorerSetExpanded;
     pub const fileExplorerRefresh = file_viewer_controller.fileExplorerRefresh;

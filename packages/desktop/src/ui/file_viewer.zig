@@ -1,4 +1,6 @@
-//! Read-only file viewer workspace pane (`WorkspacePaneRef.file`).
+//! Read-only file viewer workspace pane (`WorkspacePaneRef.file`). Text and
+//! markdown tabs offer Edit (header button, or E while the pane is focused),
+//! which opens the file in Neovim in a terminal pane.
 //!
 //! Content comes from `state/file_viewer_controller.zig` (daemon reads on
 //! worker threads). By content kind the body is:
@@ -72,10 +74,11 @@ const NF_COD_CLOSE = "\u{EA76}";
 const NF_COD_REFRESH = "\u{EB37}";
 const NF_COD_LINK_EXTERNAL = "\u{EB14}";
 const NF_COD_HUBOT = "\u{EB08}";
+const NF_COD_EDIT = "\u{EA73}";
 const ASK_CHIP_H_CSS: f32 = 26.0;
 const ASK_CHIP_FONT_CSS: f32 = 12.5;
 
-const Action = enum { close, reload, open_external, retry, ask_agent };
+const Action = enum { close, reload, open_external, retry, ask_agent, edit };
 
 const ButtonHit = struct {
     action: Action,
@@ -225,8 +228,9 @@ fn renderHeader(state: *runtime.AppState, doc: *Document, geometry: *PaneGeometr
     queueRect(state, .{ .x = header.x, .y = header.y + header.h - 1.0, .w = header.w, .h = 1.0 }, theme.borderMuted(), clip);
 
     // Right edge: close X in the far slot; workspace_panes draws zoom one slot
-    // left of it; open-externally and reload sit left of zoom. Docked panes
-    // have neither close nor zoom, so open-externally takes the far slot.
+    // left of it; open-externally, reload and (text only) edit sit left of
+    // zoom. Docked panes have neither close nor zoom, so open-externally takes
+    // the far slot.
     const control = theme.scaledUi(CONTROL_SIZE_CSS);
     const gap = theme.scaledUi(CONTROL_GAP_CSS);
     const control_y = header.y + (header.h - control) * 0.5;
@@ -243,12 +247,18 @@ fn renderHeader(state: *runtime.AppState, doc: *Document, geometry: *PaneGeometr
     renderIconButton(state, geometry, .open_external, open_rect, NF_COD_LINK_EXTERNAL, clip);
     const reload_rect: palette.Rect = .{ .x = open_rect.x - gap - control, .y = control_y, .w = control, .h = control };
     renderIconButton(state, geometry, .reload, reload_rect, NF_COD_REFRESH, clip);
+    var leftmost = reload_rect.x;
+    if (viewer.fileViewerEditable(doc)) {
+        const edit_rect: palette.Rect = .{ .x = reload_rect.x - gap - control, .y = control_y, .w = control, .h = control };
+        renderIconButton(state, geometry, .edit, edit_rect, NF_COD_EDIT, clip);
+        leftmost = edit_rect.x;
+    }
 
     // Left: file-type glyph, name, then the root-relative folder and meta.
     const pad = theme.scaledUi(HEADER_PAD_CSS);
     const icon_size = theme.scaledUi(HEADER_ICON_CSS);
     const font = theme.scaledUi(HEADER_FONT_CSS);
-    const text_clip = intersect(clip, .{ .x = header.x, .y = header.y, .w = @max(reload_rect.x - gap - header.x, 0.0), .h = header.h });
+    const text_clip = intersect(clip, .{ .x = header.x, .y = header.y, .w = @max(leftmost - gap - header.x, 0.0), .h = header.h });
     const name = doc.name();
     const icon = file_icons.forFile(name);
     const icon_w = text_measure.textWidth(.icon, icon_size, icon.glyph);
@@ -753,6 +763,7 @@ fn activate(state: *runtime.AppState, pane_id: WorkspacePaneId, action: Action) 
         .reload, .retry => state.reloadFileViewerDocument(pane_id),
         .open_external => state.openFileViewerExternally(pane_id),
         .ask_agent => openAskAgent(state, pane_id),
+        .edit => state.editFileViewerInNeovim(pane_id),
     }
     state.markDirty();
 }
@@ -825,6 +836,11 @@ pub fn handlePaneKeyDown(state: *runtime.AppState, pane_id: WorkspacePaneId, eve
             state.markDirty();
         },
         .f5 => state.reloadFileViewerDocument(pane_id),
+        // Keyboard path to the header's Edit button (the pane has no caret).
+        .e => {
+            if (primary or shift or !viewer.fileViewerEditable(doc)) return false;
+            state.editFileViewerInNeovim(pane_id);
+        },
         .@"return", .kp_enter => {
             if (primary or doc.selection == null) return false;
             openAskAgent(state, pane_id);

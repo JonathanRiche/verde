@@ -1203,6 +1203,24 @@ pub fn openFileViewerExternally(self: anytype, pane_id: WorkspacePaneId) void {
 
 const EXTERNAL_OPEN_CLOSE_SUPPRESS_MS: i64 = 2000;
 
+/// The header offers Edit: the tab shows text or markdown read from disk.
+pub fn fileViewerEditable(doc: *const Document) bool {
+    return doc.has_content and (doc.loaded.kind == .text or doc.loaded.kind == .markdown);
+}
+
+/// Opens the tab's file in Neovim in a new workspace terminal pane, at the
+/// first selected line when lines are selected. The viewer itself stays
+/// read-only; its reload button (or returning to the tab) shows the saved file.
+pub fn editFileViewerInNeovim(self: anytype, pane_id: WorkspacePaneId) void {
+    const ref = filePaneRef(self, pane_id) orelse return;
+    var location: utils.FileLocation = .{};
+    if (fileViewerDocument(self, pane_id)) |doc| {
+        if (doc.selection) |selection| location.line = @as(usize, selection.first()) + 1;
+    }
+    if (!self.openTranscriptFileReferenceInNeovimPane(ref.path, location))
+        self.setSidebarNotice("Couldn't open Neovim. Install nvim or set $EDITOR to it to edit files.");
+}
+
 /// Records a draw; returns true when the tab reappeared after being hidden
 /// long enough that its content should be refreshed.
 pub fn noteDocumentRendered(self: anytype, doc: *Document, now_ms: i64) void {
