@@ -2,6 +2,7 @@
 const std = @import("std");
 const md = @import("zig_markdown");
 const rendering = @import("rendering.zig");
+const file_citation = @import("verde_remote").file_citation;
 const A = std.mem.Allocator;
 const Error = rendering.Error;
 const eq = rendering.eq;
@@ -339,61 +340,16 @@ pub fn citation(a: A, destination: []const u8) Error!?Citation {
     path = std.Uri.percentDecodeInPlace(try a.dupe(u8, path));
     if (!std.unicode.utf8ValidateSlice(path)) return null;
     for (path) |c| if (c < 0x20 or c == 0x7f) return null;
-    if (!std.mem.startsWith(u8, path, "/") or std.mem.startsWith(u8, path, "//") or std.mem.startsWith(u8, path, "/api/") or std.mem.startsWith(u8, path, "/assets/")) return null;
-    var line: ?usize = null;
-    var end_line: ?usize = null;
-    var end = path.len;
-    const marker = std.mem.lastIndexOf(u8, path, "#L") orelse std.mem.lastIndexOf(u8, path, ":");
-    if (marker) |pos| {
-        const start = pos + (if (path[pos] == '#') @as(usize, 2) else 1);
-        const suffix = path[start..];
-        const dash = std.mem.indexOfScalar(u8, suffix, '-');
-        const n = lineNumber(suffix[0 .. dash orelse suffix.len]);
-        if (n > 0) {
-            if (dash) |d| {
-                const last = lineNumber(std.mem.trimStart(u8, suffix[d + 1 ..], "L"));
-                if (last >= n) {
-                    line = n;
-                    end_line = last;
-                    end = pos;
-                }
-            } else {
-                line = n;
-                end = pos;
-            }
-        }
-    }
+    if (file_citation.excludedAbsolute(path)) return null;
+    const found = file_citation.splitLineSuffix(path);
     // Absolute paths must look like files; app routes such as /login are inert.
-    if (line == null and std.fs.path.extension(path[0..end]).len == 0) return null;
-    return .{ .path = try a.dupe(u8, path[0..end]), .line = line, .end_line = end_line };
+    if (found.line == null and std.fs.path.extension(found.path).len == 0) return null;
+    return .{ .path = try a.dupe(u8, found.path), .line = found.line, .end_line = found.end_line };
 }
 
-/// Inline code is cited only when it is literally a file path (no URL forms,
-/// percent-escapes or whitespace), so shell snippets stay plain code. Relative
-/// paths need a directory and a file extension (`app/src/x.kt`, not `render.py`
-/// or `origin/master`); clients resolve them against the workspace root.
+/// Inline code is cited only when it is exactly a file path; the rule is shared
+/// with the desktop transcript (`file_citation.inlineCodePath`).
 fn codeCitation(a: A, text: []const u8) Error!?Citation {
-    for (text) |c| if (c <= ' ' or c == 0x7f or c == '%' or c == '?' or c == '#' or c == '\\' or c == '`') return null;
-    if (std.mem.startsWith(u8, text, "/")) return citation(a, text);
-    if (text.len == 0 or text[0] == '-' or text[text.len - 1] == '/') return null;
-    if (std.mem.indexOfScalar(u8, text, '/') == null or std.mem.indexOf(u8, text, "://") != null) return null;
-    if (std.mem.startsWith(u8, text, "~")) return null;
-    for (text) |c| if (!(std.ascii.isAlphanumeric(c) or c >= 0x80 or std.mem.indexOfScalar(u8, "._-/+@:", c) != null)) return null;
-    var it = std.mem.splitScalar(u8, text, '/');
-    while (it.next()) |part| if (part.len == 0 or std.mem.eql(u8, part, "..")) return null;
-    // Reuse the absolute parser for `:line` suffixes under a neutral prefix (so
-    // `api/x.ts` dodges its `/api/` rule), then drop the prefix.
-    const prefix = "/r/";
-    const rooted = try std.fmt.allocPrint(a, prefix ++ "{s}", .{if (std.mem.startsWith(u8, text, "./")) text[2..] else text});
-    const found = try citation(a, rooted) orelse return null;
-    // The absolute rule admits extension-less paths with a line; relative ones need an extension.
-    if (std.fs.path.extension(found.path).len == 0) return null;
-    return .{ .path = found.path[prefix.len..], .line = found.line, .end_line = found.end_line };
-}
-
-/// Positive decimal line number within JS safe-integer range, or 0.
-fn lineNumber(digits: []const u8) usize {
-    for (digits) |c| if (!std.ascii.isDigit(c)) return 0;
-    const n = std.fmt.parseInt(usize, digits, 10) catch return 0;
-    return if (n <= 9007199254740991) n else 0;
+    const found = file_citation.inlineCodePath(text) orelse return null;
+    return .{ .path = try a.dupe(u8, found.path), .line = found.line, .end_line = found.end_line };
 }

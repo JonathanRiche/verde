@@ -7,6 +7,7 @@ const text_measure = @import("text_measure.zig");
 const theme = @import("theme.zig");
 const zig_dif = @import("zig_dif");
 const zig_markdown = @import("zig_markdown");
+const file_citation = @import("verde_remote").file_citation;
 
 fn transcriptTextWidthForRole(font_size: f32, role: palette.FontRole, text: []const u8) f32 {
     if (text.len == 0) return 0.0;
@@ -1174,14 +1175,19 @@ fn appendInlineRunsWithHref(
                 mergeInlineStyle(style, .{ .strike = true }),
                 href,
             ),
-            .code => |code| try appendStyledText(
-                allocator,
-                text_builder,
-                runs,
-                code.text,
-                mergeInlineStyle(style, .{ .code = true }),
-                href,
-            ),
+            .code => |code| {
+                // Agents cite files as `/abs/path.ext` code spans; those open
+                // like a markdown file link (see `inlineCodeFileHref`).
+                const file_href = if (href == null) inlineCodeFileHref(code.text) else null;
+                try appendStyledText(
+                    allocator,
+                    text_builder,
+                    runs,
+                    code.text,
+                    mergeInlineStyle(style, .{ .code = true, .link = file_href != null }),
+                    href orelse file_href,
+                );
+            },
             .link => |link| {
                 const link_style = mergeInlineStyle(style, .{ .link = true });
                 if (link.children.len > 0) {
@@ -1193,6 +1199,19 @@ fn appendInlineRunsWithHref(
             .line_break => |kind| try runs.append(allocator, .{ .line_break = kind }),
         }
     }
+}
+
+/// Href for inline code that is exactly a file path (shared rule with mobile:
+/// `file_citation.inlineCodePath`), or null for ordinary code. The href is a
+/// subslice of `text` in the `path[:line]` form the transcript file opener
+/// parses: a leading `./` and a range end (`:10-20` -> `:10`) are dropped.
+/// Relative paths resolve against the current workspace when clicked.
+fn inlineCodeFileHref(text: []const u8) ?[]const u8 {
+    const found = file_citation.inlineCodePath(text) orelse return null;
+    const start = @intFromPtr(found.path.ptr) - @intFromPtr(text.ptr);
+    const rest = text[start..];
+    if (found.end_line == null) return rest;
+    return rest[0 .. std.mem.lastIndexOfScalar(u8, rest, '-') orelse rest.len];
 }
 
 fn appendStyledText(
@@ -4240,6 +4259,40 @@ test "preserves links and inline code runs" {
             try std.testing.expect(found_link);
         },
         else => unreachable,
+    }
+}
+
+fn expectInlineCodeHref(source: []const u8, code: []const u8, expected_href: ?[]const u8) !void {
+    const allocator = std.testing.allocator;
+    var body = try buildBodyView(allocator, source);
+    defer body.deinit(allocator);
+    const text = switch (body.blockAt(0)) {
+        .text => |text| text,
+        else => return error.TestUnexpectedResult,
+    };
+    for (text.runs) |run| switch (run) {
+        .text => |span| if (std.mem.eql(u8, text.text[span.start..span.end], code)) {
+            try std.testing.expect(span.style.code);
+            try std.testing.expectEqual(expected_href != null, span.style.link);
+            if (expected_href) |href| try std.testing.expectEqualStrings(href, span.href.?) else try std.testing.expect(span.href == null);
+            return;
+        },
+        else => {},
+    };
+    return error.TestUnexpectedResult;
+}
+
+test "inline code file paths become file links" {
+    const screenshot = "/home/u/mockups/companions-ui-mockup-v3.png";
+    try expectInlineCodeHref("Screenshot: `" ++ screenshot ++ "`", screenshot, screenshot);
+    try expectInlineCodeHref("See `/src/main.zig:10-20`.", "/src/main.zig:10-20", "/src/main.zig:10");
+    try expectInlineCodeHref("in `./src/main.zig:42`", "./src/main.zig:42", "src/main.zig:42");
+    try expectInlineCodeHref("in `gliff-android/artifacts/promo/sigil-promo.mp4`", "gliff-android/artifacts/promo/sigil-promo.mp4", "gliff-android/artifacts/promo/sigil-promo.mp4");
+    // A code span inside a markdown link keeps the link's own destination.
+    try expectInlineCodeHref("[`a/b.zig`](/x/y.zig)", "a/b.zig", "/x/y.zig");
+    for ([_][]const u8{ "ls -la", "/usr/bin/env", "/bin/cat /tmp/a.txt", "render.py", "origin/master", "../up.txt", "~/x.txt", "https://x.io/a.js", "/api/file.json" }) |code| {
+        var buf: [64]u8 = undefined;
+        try expectInlineCodeHref(try std.fmt.bufPrint(&buf, "`{s}`", .{code}), code, null);
     }
 }
 

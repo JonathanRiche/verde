@@ -102,6 +102,7 @@ test {
     _ = @import("ui/workspace_identity.zig");
     _ = @import("ui/browser.zig");
     _ = @import("ui/chat_panel.zig");
+    _ = @import("ui/chat_markdown.zig");
     _ = @import("ui/context_menu.zig");
     _ = @import("ui/terminal_panel.zig");
     _ = @import("ui/tooltip.zig");
