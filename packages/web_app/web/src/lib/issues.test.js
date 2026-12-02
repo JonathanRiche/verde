@@ -9,6 +9,7 @@ import {
   nextIssueBlock, parseIssueUrl, parseU32, pastedIssueReference, shouldFallbackToOpen, updatedLabel,
 } from './issues.ts'
 import { LOCAL_COMMANDS, parseSlashCommand } from './composer_commands.ts'
+import { DAEMON_UPDATE_NEEDED } from './daemon_update.ts'
 
 // Shared with client_core shared/issue_context.zig; never edit one side only.
 const fixtures = JSON.parse(readFileSync(new URL('../../../../client_core/src/shared/fixtures/issue_context.json', import.meta.url), 'utf8'))
@@ -215,7 +216,7 @@ test('rpc wrappers send the contract shapes and keep daemon error lines', async 
     ['chat.issue.link', { workspace_id: 'ws', local_thread_id: 't', ref: ref('1'), linked: true }],
   ])
   const old = createIssueApi(async () => ({ ok: false, error: { code: 'method_not_found', message: 'issue.list' } }))
-  expect((await old.list({ workspace_id: 'ws' })).error.message).toContain('Restart Verde')
+  expect((await old.list({ workspace_id: 'ws' })).error.message).toBe(DAEMON_UPDATE_NEEDED)
   const thrown = createIssueApi(async () => { throw new Error('socket closed') })
   expect(await thrown.view({ workspace_id: 'ws', reference: '#1' })).toEqual({ ok: false, error: { code: 'transport', message: 'socket closed' } })
 })

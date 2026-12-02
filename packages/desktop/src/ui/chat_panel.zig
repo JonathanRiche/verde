@@ -32,6 +32,7 @@ const ui_layout = @import("layout.zig");
 const command_palette = @import("command_palette.zig");
 const theme = @import("theme.zig");
 const rewind_controller = @import("../state/rewind_controller.zig");
+const daemon_upgrade = @import("../state/daemon_upgrade_controller.zig");
 const workspace_identity = @import("workspace_identity.zig");
 
 const log = std.log.scoped(.chat_panel);
@@ -310,6 +311,22 @@ var runtime_banner_hits: RuntimeBannerHitCache = .{};
 
 const RuntimeBannerAction = enum { primary, setup, diagnostics };
 
+/// Deferred daemon upgrade banner (see renderDaemonUpgradeBanner).
+const DAEMON_UPGRADE_BANNER_HEIGHT: f32 = 78.0;
+const DaemonBannerAction = enum { restart, later };
+const DaemonBannerHitCache = struct {
+    pane_id: ?app_state.WorkspacePaneId = null,
+    restart_rect: palette.Rect = .{},
+    later_rect: palette.Rect = .{},
+};
+var daemon_banner_hits: DaemonBannerHitCache = .{};
+
+fn daemonBannerActionAt(x: f32, y: f32) ?DaemonBannerAction {
+    if (daemon_banner_hits.restart_rect.w > 0.0 and rectContains(daemon_banner_hits.restart_rect, x, y)) return .restart;
+    if (daemon_banner_hits.later_rect.w > 0.0 and rectContains(daemon_banner_hits.later_rect, x, y)) return .later;
+    return null;
+}
+
 fn runtimeBannerActionAt(x: f32, y: f32) ?RuntimeBannerAction {
     if (runtime_banner_hits.profile_id_len == 0) return null;
     if (rectContains(runtime_banner_hits.primary_rect, x, y)) return .primary;
@@ -325,6 +342,7 @@ fn runtimeBannerActionAt(x: f32, y: f32) ?RuntimeBannerAction {
 /// its current rects later in the same frame.
 pub fn resetRuntimeBannerHits() void {
     runtime_banner_hits = .{};
+    daemon_banner_hits = .{};
 }
 
 /// Publishes the banner's hit rects for the next pointer event. Fails closed:
@@ -847,6 +865,13 @@ pub fn renderWorkspaceAtForPaneWithReserveAndTranscriptLayoutWidth(
         theme.scaledUi(RUNTIME_BLOCK_BANNER_HEIGHT) + theme.scaledUi(10.0)
     else
         0.0;
+    // Verde was updated but the old background service still runs terminals
+    // or turns: explain once, above the live composer, without blocking it.
+    const daemon_notice = if (live_composer) state.daemonUpgradeNotice() else null;
+    const daemon_notice_reserve = if (daemon_notice != null)
+        theme.scaledUi(DAEMON_UPGRADE_BANNER_HEIGHT) + theme.scaledUi(10.0)
+    else
+        0.0;
 
     const browser_visible = state.isBrowserVisible() and pane_id == null;
     const split_chat_browser = browser_visible and rect.w >= theme.scaledUi(900.0);
@@ -914,7 +939,7 @@ pub fn renderWorkspaceAtForPaneWithReserveAndTranscriptLayoutWidth(
         // Keeps the scrollbar track and clip clear of the linked drawer; the
         // content column itself comes from the full lane via chatLaneColumn.
         .w = rect.w - linked_lane_w,
-        .h = @max(composer_y - (header.y + header.h) - attachment_reserve - bang_mode_reserve - background_task_reserve - followup_reserve - approval_reserve - runtime_block_reserve, theme.scaledUi(120.0)),
+        .h = @max(composer_y - (header.y + header.h) - attachment_reserve - bang_mode_reserve - background_task_reserve - followup_reserve - approval_reserve - runtime_block_reserve - daemon_notice_reserve, theme.scaledUi(120.0)),
     };
     const stacked_chat_browser = browser_visible and !split_chat_browser and body.h >= theme.scaledUi(300.0);
 
@@ -1033,6 +1058,17 @@ pub fn renderWorkspaceAtForPaneWithReserveAndTranscriptLayoutWidth(
         renderRuntimeBlockBanner(state, banner_rect, blocker, pane_id);
     } else if (live_composer) {
         runtime_banner_hits = .{};
+    }
+    if (daemon_notice) |notice| {
+        const banner_rect = palette.Rect{
+            .x = composer_rect.x,
+            .y = composer_rect.y - bang_mode_reserve - attachment_reserve - background_task_reserve - followup_reserve - approval_reserve - runtime_block_reserve - theme.scaledUi(DAEMON_UPGRADE_BANNER_HEIGHT) - theme.scaledUi(8.0),
+            .w = composer_rect.w,
+            .h = theme.scaledUi(DAEMON_UPGRADE_BANNER_HEIGHT),
+        };
+        renderDaemonUpgradeBanner(state, banner_rect, notice, pane_id);
+    } else if (live_composer) {
+        daemon_banner_hits = .{};
     }
     if (terminal_height > 0.0) {
         terminal_panel.renderDockAt(state, .{
@@ -2822,14 +2858,25 @@ pub fn handleFollowupPinMouseButton(state: *app_state.AppState, x: f32, y: f32, 
     return true;
 }
 
-/// True when the mouse rests on a pending-approval or runtime-banner action.
+/// True when the mouse rests on a pending-approval or banner action.
 pub fn approvalActionWantsPointerAt(x: f32, y: f32) bool {
-    return approvalActionAt(x, y) != null or runtimeBannerActionAt(x, y) != null;
+    return approvalActionAt(x, y) != null or runtimeBannerActionAt(x, y) != null or daemonBannerActionAt(x, y) != null;
 }
 
 /// Handles the approval card and runtime banner before pane and transcript
 /// routing because both overlay the strip between those two regions.
 pub fn handleApprovalPaletteMouseButton(state: *app_state.AppState, x: f32, y: f32, down: bool) bool {
+    if (daemonBannerActionAt(x, y)) |banner_action| {
+        if (!down) return true;
+        if (daemon_banner_hits.pane_id) |id| _ = state.focusCurrentProjectWorkspacePane(id);
+        switch (banner_action) {
+            .restart => state.restartDaemonNow(),
+            .later => state.dismissDaemonUpgradeNotice(),
+        }
+        daemon_banner_hits = .{};
+        state.noteInteraction();
+        return true;
+    }
     if (runtimeBannerActionAt(x, y)) |banner_action| {
         if (!down) return true;
         if (runtime_banner_hits.pane_id) |id| _ = state.focusCurrentProjectWorkspacePane(id);
@@ -12412,6 +12459,87 @@ fn renderRuntimeBlockBanner(state: *app_state.AppState, rect: palette.Rect, bloc
         .diagnostics_rect = diagnostics_rect,
         .recovery = blocker.recovery,
     }, blocker.profile_id);
+}
+
+/// Deferred daemon upgrade notice (state/daemon_upgrade_controller.zig).
+fn renderDaemonUpgradeBanner(state: *app_state.AppState, rect: palette.Rect, notice: daemon_upgrade.Notice, pane_id: ?app_state.WorkspacePaneId) void {
+    const tone = theme.accent();
+    queuePanel(
+        state,
+        rect,
+        paletteColor(theme.withAlpha(theme.COLOR_PANEL_ALT, 248)),
+        paletteColor(theme.withAlpha(tone, 185)),
+        theme.scaledUi(10.0),
+        @max(theme.scaledUi(1.0), 1.0),
+    );
+    const pad = theme.scaledUi(14.0);
+    const button_h = theme.scaledUi(28.0);
+    const button_gap = theme.scaledUi(8.0);
+    const button_font = theme.scaledUi(13.0);
+    const button_pad = theme.scaledUi(12.0);
+    const min_text_w = theme.scaledUi(96.0);
+    const restart_label = if (notice.restarting) daemon_upgrade.RESTARTING_LABEL else daemon_upgrade.RESTART_LABEL;
+    const restart_w = text_measure.textWidth(.ui, button_font, restart_label) + button_pad * 2.0;
+    const later_w = text_measure.textWidth(.ui, button_font, daemon_upgrade.LATER_LABEL) + button_pad * 2.0;
+    // "Later" is shed first on a narrow pane; Restart is never dropped.
+    const show_later = !notice.restarting and rect.w - pad * 2.0 - restart_w - later_w - button_gap * 2.0 >= min_text_w;
+
+    var cursor_x = rect.x + rect.w - pad;
+    const button_y = rect.y + (rect.h - button_h) * 0.5;
+    var later_rect: palette.Rect = .{};
+    if (show_later) {
+        cursor_x -= later_w;
+        later_rect = .{ .x = cursor_x, .y = button_y, .w = later_w, .h = button_h };
+        cursor_x -= button_gap;
+    }
+    cursor_x -= restart_w;
+    const restart_rect: palette.Rect = .{ .x = cursor_x, .y = button_y, .w = restart_w, .h = button_h };
+    cursor_x -= button_gap;
+
+    const mouse_x = state.transcript_controller.palette_mouse_x;
+    const mouse_y = state.transcript_controller.palette_mouse_y;
+    const buttons: [2]struct { rect: palette.Rect, label: []const u8, primary: bool } = .{
+        .{ .rect = restart_rect, .label = restart_label, .primary = true },
+        .{ .rect = later_rect, .label = daemon_upgrade.LATER_LABEL, .primary = false },
+    };
+    for (buttons) |button| {
+        if (button.rect.w <= 0.0) continue;
+        const hovered = !notice.restarting and rectContains(button.rect, mouse_x, mouse_y);
+        const fill = if (button.primary) theme.accent() else theme.COLOR_PANEL_MUTED;
+        queueRounded(state, button.rect, paletteColor(if (hovered) theme.raise(fill, 0.10) else fill), theme.scaledUi(8.0));
+        if (!button.primary) queueBorder(state, button.rect, paletteColor(if (hovered) theme.COLOR_TEXT_MUTED else theme.borderMuted()), theme.scaledUi(8.0), theme.scaledUi(1.0));
+        queueApprovalButtonLabel(state, button.rect, button.label, paletteColor(if (button.primary or hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED));
+    }
+
+    const text_w = @max(cursor_x - rect.x - pad, 0.0);
+    queueText(state, .{
+        .x = rect.x + pad,
+        .y = rect.y + theme.scaledUi(9.0),
+        .w = text_w,
+        .h = theme.scaledUi(18.0),
+    }, daemon_upgrade.NOTICE_TITLE, paletteColor(tone), theme.scaledUi(12.5), rect);
+    // Three short lines so the cost of Restart now is never clipped away.
+    var warning_buffer: [160]u8 = undefined;
+    const warning = daemon_upgrade.restartWarningText(&warning_buffer, notice.pending.blocking);
+    const lines: [2][]const u8 = if (notice.restarting)
+        .{ "Ending running terminals and turns, then starting the updated background service…", "" }
+    else
+        .{ daemon_upgrade.NOTICE_BODY, warning };
+    for (lines, 0..) |line, index| {
+        if (line.len == 0) continue;
+        queueText(state, .{
+            .x = rect.x + pad,
+            .y = rect.y + theme.scaledUi(30.0 + 18.0 * @as(f32, @floatFromInt(index))),
+            .w = text_w,
+            .h = theme.scaledUi(18.0),
+        }, line, paletteColor(theme.COLOR_TEXT_MUTED), theme.scaledUi(11.5), rect);
+    }
+
+    daemon_banner_hits = if (notice.restarting) .{} else .{
+        .pane_id = pane_id,
+        .restart_rect = restart_rect,
+        .later_rect = later_rect,
+    };
 }
 
 fn renderBangModeBanner(state: *app_state.AppState, rect: palette.Rect) void {

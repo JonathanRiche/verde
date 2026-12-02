@@ -6,7 +6,7 @@
 const std = @import("std");
 
 /// Bump whenever a GUI-required daemon method or response contract changes.
-pub const PROTOCOL_VERSION: u32 = 28;
+pub const PROTOCOL_VERSION: u32 = 29;
 pub const DEFAULT_COLS: u16 = 120;
 pub const DEFAULT_ROWS: u16 = 30;
 

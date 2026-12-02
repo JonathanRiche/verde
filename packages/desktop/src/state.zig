@@ -84,6 +84,8 @@ const file_viewer_controller = @import("state/file_viewer_controller.zig");
 const herdr_controller = @import("state/herdr_controller.zig");
 const handoff_controller = @import("state/handoff_controller.zig");
 const rewind_controller = @import("state/rewind_controller.zig");
+const daemon_upgrade_controller = @import("state/daemon_upgrade_controller.zig");
+const daemon_features = @import("daemon/features.zig");
 const settings_controller = @import("state/settings_controller.zig");
 const muse_tui = @import("state/muse_tui.zig");
 const runtime_connections_controller = @import("state/runtime_connections_controller.zig");
@@ -608,8 +610,49 @@ fn fetchCompositeSnapshotSeed(storage: *const Storage, loop: *ChangeCursorLoopSt
 /// Cursor-loop thread body. Bounded backoff against an absent/stalled daemon
 /// keeps startup non-blocking: the desktop renders its last persisted state
 /// while this thread retries in the background (no local authority claims).
+/// Re-asks a deferred daemon upgrade once it is due (see
+/// `daemon_client.pendingUpgrade`), off the frame thread, so an old daemon is
+/// replaced soon after its terminals and turns end. A refusal costs one
+/// immediate RPC; an accepted drain starts this build's daemon. Never starts
+/// a daemon when none answers (storage owns that).
+fn maintainDaemonUpgrade(storage: *const Storage, force_check: bool) void {
+    // Unit tests never drain or replace a daemon (an inherited endpoint
+    // override could name the developer's own).
+    if (builtin.is_test) return;
+    if (!force_check and !daemon_client.upgradeRecheckDue(storage.pref_path, daemon_client.nowMs())) return;
+    var threaded = std.Io.Threaded.init_single_threaded;
+    const exe_path = std.process.executablePathAlloc(threaded.io(), storage.allocator) catch return;
+    defer storage.allocator.free(exe_path);
+    daemon_client.checkDaemonUpgrade(storage.allocator, storage.pref_path, exe_path) catch |err| {
+        log.warn("daemon upgrade check failed: {s}", .{@errorName(err)});
+        return;
+    };
+    // Still pending: the old daemon keeps serving and its features stand.
+    if (daemon_client.pendingUpgrade(storage.pref_path) == null) refreshDaemonFeatures(storage);
+}
+
+/// Reads the attached daemon's capability list into the gated-feature
+/// snapshot (`daemon/features.zig`). Runs after every composite seed, which
+/// follows startup and any daemon replacement (instance nonce change).
+fn refreshDaemonFeatures(storage: *const Storage) void {
+    var arena = std.heap.ArenaAllocator.init(storage.allocator);
+    defer arena.deinit();
+    var transport: daemon_client.HeadlessTransport = .{ .allocator = arena.allocator(), .pref_path = storage.pref_path };
+    var client = daemon_client.headlessClient(arena.allocator(), &transport);
+    const empty_params: struct {} = .{};
+    var parsed = client.call("core.capabilities", empty_params) catch return;
+    defer parsed.deinit();
+    if (!parsed.response.isOk()) return;
+    const result = client.decodeCapabilities(&parsed) catch return;
+    const availability = daemon_features.Availability.fromRuntimeCapabilities(result.runtime_capabilities);
+    if (daemon_features.publish(availability)) loop_wakeup.notify();
+}
+
 fn changeCursorLoopMain(storage: *const Storage, loop: *ChangeCursorLoopState) void {
     log.info("change-cursor loop started", .{});
+    // Once per launch, off the frame thread: notice an older daemon (and
+    // replace it when idle) even if nothing else has asked for the daemon yet.
+    maintainDaemonUpgrade(storage, true);
     var backoff_ms: u64 = CHANGE_CURSOR_RETRY_MIN_MS;
     // Streak counters keep every previously-silent retry arm observable
     // without letting a long daemon outage spam the log (first failure, then
@@ -618,6 +661,7 @@ fn changeCursorLoopMain(storage: *const Storage, loop: *ChangeCursorLoopState) v
     var poll_failures: u64 = 0;
     var pending_spins: u64 = 0;
     while (!loop.shutdown.load(.acquire)) {
+        maintainDaemonUpgrade(storage, false);
         if (loop.takeRefreshApplication()) |applied| {
             if (applied) {
                 backoff_ms = CHANGE_CURSOR_RETRY_MIN_MS;
@@ -691,6 +735,7 @@ fn changeCursorLoopMain(storage: *const Storage, loop: *ChangeCursorLoopState) v
         } else {
             var seed_reason: []const u8 = "";
             if (fetchCompositeSnapshotSeed(storage, loop, &seed_reason)) {
+                refreshDaemonFeatures(storage);
                 // Wait for the frame's application report before resetting.
                 if (seed_failures != 0) {
                     log.info("change-cursor bootstrap recovered after {d} failed attempts", .{seed_failures});
@@ -5176,6 +5221,8 @@ pub const AppState = struct {
     handoff_controller: handoff_controller.State,
     /// "Rewind to here…" review sheet (state/rewind_controller.zig).
     rewind_controller: rewind_controller.State = .{},
+    /// Deferred session-daemon upgrade notice and its restart action.
+    daemon_upgrade_controller: daemon_upgrade_controller.Controller = .{},
     /// Command palette (Ctrl+Shift+P overlay). `ui/command_palette.zig` owns result
     /// building and rendering; these are the cross-cutting bits the input
     /// router and keybind dispatch need.
@@ -9040,6 +9087,11 @@ pub const AppState = struct {
     pub const canRewindCurrentChat = rewind_controller.canRewindCurrentChat;
     pub const cancelRewind = rewind_controller.cancelRewind;
     pub const pollRewind = rewind_controller.pollRewind;
+    pub const daemonUpgradeNotice = daemon_upgrade_controller.notice;
+    pub const daemonRestartAvailable = daemon_upgrade_controller.restartAvailable;
+    pub const restartDaemonNow = daemon_upgrade_controller.restartNow;
+    pub const dismissDaemonUpgradeNotice = daemon_upgrade_controller.dismissNotice;
+    pub const pollDaemonRestart = daemon_upgrade_controller.poll;
     pub const beginHandoffFromFocusedPane = handoff_controller.beginHandoffFromFocusedPane;
     pub const beginThreadHandoff = handoff_controller.beginThreadHandoff;
     pub const cancelHandoff = handoff_controller.cancelHandoff;
@@ -9115,6 +9167,7 @@ pub const AppState = struct {
     pub const unlinkIssue = issue_controller.unlinkIssue;
     pub const ensureIssueLinksForWorkspace = issue_controller.ensureIssueLinksForWorkspace;
     pub const openIssuePicker = issue_controller.openIssuePicker;
+    pub const issuesUnavailableReason = issue_controller.issuesUnavailableReason;
     pub const closeIssuePicker = issue_controller.closeIssuePicker;
     pub const issuePickerSetFilter = issue_controller.issuePickerSetFilter;
     pub const issuePickerSelectRepo = issue_controller.issuePickerSelectRepo;
@@ -17535,6 +17588,7 @@ pub const AppState = struct {
         self.thread_import_threads.deinit(self.allocator);
         if (self.handoff_controller.preview) |preview| self.allocator.free(preview);
         self.rewind_controller.deinit(self.allocator);
+        self.daemon_upgrade_controller.deinit();
         self.clearOpencodeModelOptions();
         self.clearClaudeModelOptions();
         self.clearCursorModelOptions();

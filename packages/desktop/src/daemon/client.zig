@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const headless = @import("headless");
 const mcp_endpoint = @import("../mcp/endpoint.zig");
 const platform_ipc = @import("../platform/ipc.zig");
@@ -32,6 +33,26 @@ const REPLACEMENT_GONE_GRACE_MS: i64 = 1 * std.time.ms_per_s;
 const REPLACEMENT_POLL_MS: i64 = 50;
 const REPLACEMENT_BIND_WAIT_MS: i64 = 1 * std.time.ms_per_s;
 const LEGACY_TERMINATION_GRACE_MS: i64 = 500;
+
+/// Oldest session protocol this client keeps using while that daemon cannot
+/// drain for an upgrade. Protocol 28 shipped in v0.1.113 through v0.1.130;
+/// every RPC those daemons serve still accepts this client's requests
+/// (request fields added since are optional and ignored there), and this
+/// client decodes their replies with defaults for the newer fields. Features
+/// that need newer RPCs are gated on `core.capabilities` instead. Raise this
+/// when a release stops working against an older daemon.
+pub const MIN_COMPATIBLE_DAEMON_PROTOCOL_VERSION: u32 = 28;
+/// How long a refused upgrade is remembered before the next drain request.
+/// Bounds both the cost of re-asking (one immediate refusal) and how long an
+/// old daemon that just became idle keeps running before it is replaced.
+pub const UPGRADE_RECHECK_INTERVAL_MS: i64 = 15 * std.time.ms_per_s;
+/// Forced restart budget: ending sessions waits for each shell to exit, so
+/// allow several rounds before giving up and reporting what still runs.
+pub const RESTART_DEFAULT_TIMEOUT_MS: i64 = 30 * std.time.ms_per_s;
+const RESTART_POLL_MS: i64 = 100;
+const RESTART_GONE_GRACE_MS: i64 = 10 * std.time.ms_per_s;
+const SESSION_KILL_REQUEST_TIMEOUT_MS: u32 = 15_000;
+const MAX_VERSION_BYTES: usize = 32;
 
 pub fn socketPath(allocator: std.mem.Allocator, pref_path: []const u8) ![]u8 {
     if (try endpointOverrideAlloc(allocator)) |override| return override;
@@ -246,6 +267,25 @@ fn requestWithPeerAlloc(
     };
 }
 
+/// Short owned copy of a daemon's release version string ("0.1.131").
+pub const VersionText = struct {
+    bytes: [MAX_VERSION_BYTES]u8 = undefined,
+    len: u8 = 0,
+
+    pub fn init(text: []const u8) VersionText {
+        var value: VersionText = .{};
+        if (text.len == 0 or text.len > MAX_VERSION_BYTES) return value;
+        @memcpy(value.bytes[0..text.len], text);
+        value.len = @intCast(text.len);
+        return value;
+    }
+
+    pub fn slice(self: *const VersionText) ?[]const u8 {
+        if (self.len == 0) return null;
+        return self.bytes[0..self.len];
+    }
+};
+
 const DaemonStatus = struct {
     protocol_version: u32,
     pid: ?usize = null,
@@ -253,14 +293,34 @@ const DaemonStatus = struct {
     chat_turn_count: ?usize = null,
     running_session_count: ?usize = null,
     keep_alive_turn_count: ?usize = null,
+    /// Release that built the daemon; absent before protocol 29.
+    server_version: VersionText = .{},
+};
+
+/// What an `invalid_state` prepareShutdown refusal reported as still running.
+pub const BlockingWork = struct {
+    running_sessions: usize = 0,
+    keep_alive_turns: usize = 0,
+    managed_processes: usize = 0,
+    leases: usize = 0,
+    registry_jobs: usize = 0,
+    store_writes_in_flight: usize = 0,
+
+    /// User-visible work that only ends when the user (or `force`) ends it.
+    /// Registry jobs and store writes finish on their own within seconds.
+    pub fn isDurable(self: BlockingWork) bool {
+        return self.running_sessions != 0 or self.keep_alive_turns != 0 or
+            self.managed_processes != 0 or self.leases != 0;
+    }
 };
 
 const PrepareShutdownResult = struct {
     accepted: bool,
     safe_to_exit: bool,
-    running_sessions: usize,
-    keep_alive_turns: usize,
+    blocking: BlockingWork = .{},
     method_missing: bool = false,
+    /// The endpoint is already owned by a different daemon process.
+    owner_mismatch: bool = false,
 };
 
 fn parseDaemonStatus(allocator: std.mem.Allocator, response: []const u8) ?DaemonStatus {
@@ -276,6 +336,7 @@ fn parseDaemonStatus(allocator: std.mem.Allocator, response: []const u8) ?Daemon
         .chat_turn_count = jsonUsize(result.object.get("chat_turn_count") orelse .null),
         .running_session_count = jsonUsize(result.object.get("running_session_count") orelse .null),
         .keep_alive_turn_count = jsonUsize(result.object.get("keep_alive_turn_count") orelse .null),
+        .server_version = .init(jsonString(result.object.get("server_version") orelse .null) orelse ""),
     };
 }
 
@@ -289,8 +350,6 @@ fn parsePrepareShutdownResult(allocator: std.mem.Allocator, response: []const u8
         if (std.mem.eql(u8, code, "method_not_found")) return .{
             .accepted = false,
             .safe_to_exit = false,
-            .running_sessions = 0,
-            .keep_alive_turns = 0,
             .method_missing = true,
         };
         if (!std.mem.eql(u8, code, headless.registry.ERR_INVALID_STATE)) return null;
@@ -299,8 +358,14 @@ fn parsePrepareShutdownResult(allocator: std.mem.Allocator, response: []const u8
         return .{
             .accepted = false,
             .safe_to_exit = false,
-            .running_sessions = jsonUsize(data.object.get("running_sessions") orelse .null) orelse 0,
-            .keep_alive_turns = jsonUsize(data.object.get("turns") orelse .null) orelse 0,
+            .blocking = .{
+                .running_sessions = jsonUsize(data.object.get("running_sessions") orelse .null) orelse 0,
+                .keep_alive_turns = jsonUsize(data.object.get("turns") orelse .null) orelse 0,
+                .managed_processes = jsonUsize(data.object.get("managed") orelse .null) orelse 0,
+                .leases = jsonUsize(data.object.get("leases") orelse .null) orelse 0,
+                .registry_jobs = jsonUsize(data.object.get("registry_jobs") orelse .null) orelse 0,
+                .store_writes_in_flight = jsonUsize(data.object.get("store_writes_in_flight") orelse .null) orelse 0,
+            },
         };
     }
     const result = parsed.value.object.get("result") orelse return null;
@@ -308,18 +373,235 @@ fn parsePrepareShutdownResult(allocator: std.mem.Allocator, response: []const u8
     return .{
         .accepted = jsonBool(result.object.get("accepted") orelse .null) orelse false,
         .safe_to_exit = jsonBool(result.object.get("safe_to_exit") orelse .null) orelse false,
-        .running_sessions = jsonUsize(result.object.get("running_sessions") orelse .null) orelse 0,
-        .keep_alive_turns = jsonUsize(result.object.get("keep_alive_turns") orelse .null) orelse 0,
+        .owner_mismatch = jsonBool(result.object.get("owner_mismatch") orelse .null) orelse false,
+        .blocking = .{
+            .running_sessions = jsonUsize(result.object.get("running_sessions") orelse .null) orelse 0,
+            .keep_alive_turns = jsonUsize(result.object.get("keep_alive_turns") orelse .null) orelse 0,
+        },
     };
 }
 
-/// Ensure a protocol-compatible daemon answers at `pref_path`, spawning or
-/// gracefully replacing it as needed. A daemon that is present but saturated
+/// Why a reachable daemon should be replaced by this client's build.
+pub const ReplacementReason = enum {
+    /// Session protocol differs: the RPC surface changed.
+    protocol,
+    /// Same protocol, but the daemon is an older release than this client
+    /// (daemon-side fixes, new capabilities, store migrations).
+    release,
+};
+
+/// Pure upgrade trigger. Protocol mismatch always asks for replacement.
+/// Release identity only counts when both sides are real releases and the
+/// daemon is strictly older: dev builds all report 0.0.0, so they keep the
+/// protocol-only behaviour, and an older client never tears down a newer
+/// daemon of the same protocol (no ping-pong between two installs).
+pub fn replacementReason(
+    client_protocol: u32,
+    client_version: []const u8,
+    daemon_protocol: u32,
+    daemon_version: ?[]const u8,
+) ?ReplacementReason {
+    if (daemon_protocol != client_protocol) return .protocol;
+    const client = releaseVersion(client_version) orelse return null;
+    const daemon = releaseVersion(daemon_version orelse return null) orelse return null;
+    return if (daemon.order(client) == .lt) .release else null;
+}
+
+/// Parsed release version, or null for dev builds (0.0.0) and unparsable text.
+fn releaseVersion(text: []const u8) ?std.SemanticVersion {
+    const version = std.SemanticVersion.parse(text) catch return null;
+    if (version.major == 0 and version.minor == 0 and version.patch == 0) return null;
+    return version;
+}
+
+/// Whether this client can keep working against a daemon of `daemon_protocol`
+/// while that daemon cannot drain (see MIN_COMPATIBLE_DAEMON_PROTOCOL_VERSION).
+pub fn daemonServesClient(daemon_protocol: u32, client_protocol: u32) bool {
+    return daemon_protocol >= MIN_COMPATIBLE_DAEMON_PROTOCOL_VERSION and daemon_protocol <= client_protocol;
+}
+
+/// A replacement the old daemon refused because user work still runs on it.
+/// This client keeps using that daemon and asks again after `next_check_ms`.
+pub const PendingUpgrade = struct {
+    reason: ReplacementReason,
+    daemon_pid: ?usize,
+    daemon_protocol: u32,
+    daemon_version: VersionText = .{},
+    blocking: BlockingWork = .{},
+    since_ms: i64,
+    next_check_ms: i64,
+};
+
+const SpinMutex = struct {
+    inner: std.atomic.Mutex = .unlocked,
+
+    fn lock(self: *SpinMutex) void {
+        while (!self.inner.tryLock()) std.atomic.spinLoopHint();
+    }
+
+    fn unlock(self: *SpinMutex) void {
+        self.inner.unlock();
+    }
+};
+
+/// Process-wide memory of a blocked upgrade, keyed by data directory. Every
+/// client path (storage, terminals, chat submit, CLI) shares it so a refused
+/// drain costs one immediate refusal per interval instead of a 5 s stall per
+/// call, and the GUI can show one notice for it.
+const UpgradeRegistry = struct {
+    mutex: SpinMutex = .{},
+    pref_hash: u64 = 0,
+    pending: ?PendingUpgrade = null,
+    /// A daemon this client spawned that still reports an older release
+    /// (a stale sibling binary). Never release-replace it again: that would
+    /// loop spawning the same old binary.
+    stale_spawn_pid: ?usize = null,
+};
+
+var upgrade_registry: UpgradeRegistry = .{};
+
+fn prefHash(pref_path: []const u8) u64 {
+    return std.hash.Wyhash.hash(0x7665_7264_6575_7067, pref_path);
+}
+
+/// The blocked upgrade for this data directory, if any.
+pub fn pendingUpgrade(pref_path: []const u8) ?PendingUpgrade {
+    upgrade_registry.mutex.lock();
+    defer upgrade_registry.mutex.unlock();
+    if (upgrade_registry.pref_hash != prefHash(pref_path)) return null;
+    return upgrade_registry.pending;
+}
+
+/// True when a blocked upgrade is due for its next drain request. Background
+/// loops poll this so an old daemon is replaced soon after its work ends.
+pub fn upgradeRecheckDue(pref_path: []const u8, now_ms: i64) bool {
+    const pending = pendingUpgrade(pref_path) orelse return false;
+    return now_ms >= pending.next_check_ms;
+}
+
+fn recordBlockedUpgrade(pref_path: []const u8, status: DaemonStatus, reason: ReplacementReason, blocking: BlockingWork, now_ms: i64) void {
+    upgrade_registry.mutex.lock();
+    const hash = prefHash(pref_path);
+    const first = upgrade_registry.pref_hash != hash or upgrade_registry.pending == null or
+        upgrade_registry.pending.?.daemon_pid != status.pid;
+    const since_ms = if (first) now_ms else upgrade_registry.pending.?.since_ms;
+    if (upgrade_registry.pref_hash != hash) upgrade_registry.stale_spawn_pid = null;
+    upgrade_registry.pref_hash = hash;
+    upgrade_registry.pending = .{
+        .reason = reason,
+        .daemon_pid = status.pid,
+        .daemon_protocol = status.protocol_version,
+        .daemon_version = status.server_version,
+        .blocking = blocking,
+        .since_ms = since_ms,
+        .next_check_ms = now_ms + UPGRADE_RECHECK_INTERVAL_MS,
+    };
+    upgrade_registry.mutex.unlock();
+    if (first) log.warn(
+        "session daemon upgrade deferred: old daemon pid={?} protocol={d} version={s} still runs sessions={d} turns={d} processes={d}; using it until they finish (recheck every {d}s)",
+        .{
+            status.pid,                                                status.protocol_version,
+            status.server_version.slice() orelse "unknown",            blocking.running_sessions,
+            blocking.keep_alive_turns,                                 blocking.managed_processes,
+            @divTrunc(UPGRADE_RECHECK_INTERVAL_MS, std.time.ms_per_s),
+        },
+    );
+}
+
+fn clearPendingUpgrade(pref_path: []const u8) void {
+    upgrade_registry.mutex.lock();
+    defer upgrade_registry.mutex.unlock();
+    if (upgrade_registry.pref_hash != prefHash(pref_path)) return;
+    if (upgrade_registry.pending != null) log.info("session daemon upgrade no longer pending", .{});
+    upgrade_registry.pending = null;
+}
+
+/// A blocked upgrade for this exact daemon process that is not yet due.
+fn upgradeRecheckDeferred(pref_path: []const u8, status: DaemonStatus, now_ms: i64) bool {
+    const pending = pendingUpgrade(pref_path) orelse return false;
+    if (pending.daemon_pid != status.pid) return false;
+    return now_ms < pending.next_check_ms;
+}
+
+fn noteStaleSpawn(pref_path: []const u8, pid: ?usize) void {
+    upgrade_registry.mutex.lock();
+    defer upgrade_registry.mutex.unlock();
+    const hash = prefHash(pref_path);
+    if (upgrade_registry.pref_hash != hash) {
+        upgrade_registry.pref_hash = hash;
+        upgrade_registry.pending = null;
+    }
+    upgrade_registry.stale_spawn_pid = pid;
+}
+
+fn isStaleSpawn(pref_path: []const u8, pid: ?usize) bool {
+    upgrade_registry.mutex.lock();
+    defer upgrade_registry.mutex.unlock();
+    if (upgrade_registry.pref_hash != prefHash(pref_path)) return false;
+    const stale = upgrade_registry.stale_spawn_pid orelse return false;
+    return pid != null and pid.? == stale;
+}
+
+/// Test isolation for the process-wide upgrade memory.
+pub fn resetUpgradeStateForTesting() void {
+    upgrade_registry.mutex.lock();
+    defer upgrade_registry.mutex.unlock();
+    upgrade_registry.pref_hash = 0;
+    upgrade_registry.pending = null;
+    upgrade_registry.stale_spawn_pid = null;
+}
+
+/// Test hook: make a remembered blocked upgrade due now.
+pub fn expireUpgradeRecheckForTesting() void {
+    upgrade_registry.mutex.lock();
+    defer upgrade_registry.mutex.unlock();
+    if (upgrade_registry.pending) |*pending| pending.next_check_ms = 0;
+}
+
+pub const SpawnFn = *const fn (allocator: std.mem.Allocator, exe_path: []const u8) anyerror!void;
+
+/// Identity and process hooks for `ensureDaemonWithOptions`. Production uses
+/// the defaults; tests substitute the spawn and the client identity.
+pub const EnsureOptions = struct {
+    spawn: SpawnFn = spawnDaemon,
+    client_protocol: u32 = PROTOCOL_VERSION,
+    client_version: []const u8 = build_options.version,
+};
+
+fn replacementReasonFor(pref_path: []const u8, options: EnsureOptions, status: DaemonStatus) ?ReplacementReason {
+    const reason = replacementReason(
+        options.client_protocol,
+        options.client_version,
+        status.protocol_version,
+        status.server_version.slice(),
+    ) orelse return null;
+    if (reason == .release and isStaleSpawn(pref_path, status.pid)) return null;
+    return reason;
+}
+
+/// Ensure a compatible daemon answers at `pref_path`, spawning or gracefully
+/// replacing it as needed. A daemon that is present but saturated
 /// (structured `invalid_state` + data.reason="busy", or a status request that
 /// connects but is never served) yields `error.SessionDaemonBusy` at once:
 /// spawning a second daemon cannot bind the held endpoint, and killing a
 /// saturated one would drop live sessions, so the caller decides.
+///
+/// An older daemon (protocol or release, see `replacementReason`) is asked to
+/// drain. When it refuses because terminals, turns or managed processes still
+/// run on it, and its protocol still serves this client, this returns success
+/// and the caller keeps using it: the refusal is remembered (`pendingUpgrade`)
+/// and asked again only after UPGRADE_RECHECK_INTERVAL_MS, so callers never
+/// stall on it. Nothing the user started is ended here.
 pub fn ensureDaemon(allocator: std.mem.Allocator, pref_path: []const u8, exe_path: []const u8) !void {
+    return ensureDaemonWithOptions(allocator, pref_path, exe_path, .{});
+}
+
+pub fn ensureDaemonWithOptions(
+    allocator: std.mem.Allocator,
+    pref_path: []const u8,
+    exe_path: []const u8,
+    options: EnsureOptions,
+) !void {
     var threaded = std.Io.Threaded.init_single_threaded;
     const io = threaded.io();
     var replacement_requested = false;
@@ -331,15 +613,28 @@ pub fn ensureDaemon(allocator: std.mem.Allocator, pref_path: []const u8, exe_pat
             return error.SessionDaemonBusy;
         }
         if (parseDaemonStatus(allocator, result.response)) |status| {
-            if (status.protocol_version == PROTOCOL_VERSION) return;
+            const reason = replacementReasonFor(pref_path, options, status) orelse {
+                clearPendingUpgrade(pref_path);
+                return;
+            };
+            if (upgradeRecheckDeferred(pref_path, status, nowMs())) return;
             replacement_requested = true;
-            try replaceIncompatibleDaemon(
+            var blocking: BlockingWork = .{};
+            replaceIncompatibleDaemon(
                 allocator,
                 pref_path,
                 io,
                 status,
                 result.authenticated_server_process_id,
-            );
+                &blocking,
+            ) catch |err| switch (err) {
+                error.DaemonReplacementBlocked => {
+                    if (!daemonServesClient(status.protocol_version, options.client_protocol)) return err;
+                    recordBlockedUpgrade(pref_path, status, reason, blocking, nowMs());
+                    return;
+                },
+                else => return err,
+            };
         }
     } else |err| switch (err) {
         // Connected (the endpoint is held) but the status was never served.
@@ -350,8 +645,35 @@ pub fn ensureDaemon(allocator: std.mem.Allocator, pref_path: []const u8, exe_pat
         else => {},
     }
 
-    if (replacement_requested) try waitForReplacementBindSlot(allocator, pref_path, io);
-    try spawnDaemon(allocator, exe_path);
+    if (replacement_requested) {
+        clearPendingUpgrade(pref_path);
+        try waitForReplacementBindSlot(allocator, pref_path, io);
+    }
+    try options.spawn(allocator, exe_path);
+    return waitForSpawnedDaemon(allocator, pref_path, io, options);
+}
+
+/// Background upgrade check: acts only when a daemon answers and needs
+/// replacing (then behaves like `ensureDaemon`, including the deferred
+/// refusal). Never spawns a daemon when none is running, so it is safe to
+/// call from loops that do not own daemon startup.
+pub fn checkDaemonUpgrade(allocator: std.mem.Allocator, pref_path: []const u8, exe_path: []const u8) !void {
+    return checkDaemonUpgradeWithOptions(allocator, pref_path, exe_path, .{});
+}
+
+pub fn checkDaemonUpgradeWithOptions(allocator: std.mem.Allocator, pref_path: []const u8, exe_path: []const u8, options: EnsureOptions) !void {
+    const response = statusProbeAlloc(allocator, pref_path, REQUEST_TIMEOUT_MS) catch return;
+    defer allocator.free(response);
+    const status = parseDaemonStatus(allocator, response) orelse return;
+    if (replacementReasonFor(pref_path, options, status) == null) {
+        clearPendingUpgrade(pref_path);
+        return;
+    }
+    return ensureDaemonWithOptions(allocator, pref_path, exe_path, options);
+}
+
+/// Polls a freshly spawned daemon until it answers with this client's protocol.
+fn waitForSpawnedDaemon(allocator: std.mem.Allocator, pref_path: []const u8, io: std.Io, options: EnsureOptions) !void {
     var attempts: usize = 0;
     var last_probe_error: anyerror = error.NoDaemonStatus;
     while (attempts < 250) : (attempts += 1) {
@@ -362,7 +684,16 @@ pub fn ensureDaemon(allocator: std.mem.Allocator, pref_path: []const u8, exe_pat
                 return error.SessionDaemonBusy;
             }
             if (parseDaemonStatus(allocator, response)) |status| {
-                if (status.protocol_version == PROTOCOL_VERSION) return;
+                if (status.protocol_version == options.client_protocol) {
+                    if (replacementReasonFor(pref_path, options, status) == .release) {
+                        log.warn(
+                            "spawned session daemon reports older release {s} than this client {s}; keeping it (stale verde-daemon binary beside this executable?)",
+                            .{ status.server_version.slice() orelse "unknown", options.client_version },
+                        );
+                        noteStaleSpawn(pref_path, status.pid);
+                    }
+                    return;
+                }
                 last_probe_error = error.IncompatibleDaemonProtocol;
             } else {
                 last_probe_error = error.InvalidDaemonStatus;
@@ -400,6 +731,10 @@ fn logDaemonBusy(server_process_id: ?u32) void {
     }
 }
 
+/// Event-thread variant: bounded at SUBMIT_PROBE_TIMEOUT_MS unless a daemon
+/// replacement is needed. A remembered blocked upgrade for this daemon never
+/// re-runs the drain here, even when its recheck is due; background callers
+/// (storage, the change-cursor loop) own that so Enter never waits on it.
 pub fn ensureDaemonInteractive(allocator: std.mem.Allocator, pref_path: []const u8, exe_path: []const u8) !void {
     var threaded = std.Io.Threaded.init_single_threaded;
     const io = threaded.io();
@@ -408,7 +743,10 @@ pub fn ensureDaemonInteractive(allocator: std.mem.Allocator, pref_path: []const 
     if (statusProbeAlloc(allocator, pref_path, SUBMIT_PROBE_TIMEOUT_MS)) |response| {
         defer allocator.free(response);
         if (parseDaemonStatus(allocator, response)) |status| {
-            if (status.protocol_version == PROTOCOL_VERSION) return;
+            if (replacementReasonFor(pref_path, .{}, status) == null) return;
+            if (pendingUpgrade(pref_path)) |pending| {
+                if (pending.daemon_pid == status.pid) return;
+            }
             return ensureDaemon(allocator, pref_path, exe_path);
         }
         return;
@@ -450,11 +788,14 @@ fn replaceIncompatibleDaemon(
     io: std.Io,
     status: DaemonStatus,
     authenticated_server_process_id: ?u32,
+    blocking: *BlockingWork,
 ) !void {
     const deadline_ms = nowMs() + REPLACEMENT_WAIT_MS;
     var saw_method = false;
-    var last_running_sessions = status.running_session_count orelse status.session_count orelse 0;
-    var last_keep_alive_turns = status.keep_alive_turn_count orelse status.chat_turn_count orelse 0;
+    blocking.* = .{
+        .running_sessions = status.running_session_count orelse status.session_count orelse 0,
+        .keep_alive_turns = status.keep_alive_turn_count orelse status.chat_turn_count orelse 0,
+    };
 
     while (nowMs() <= deadline_ms) {
         if (requestAlloc(allocator, pref_path, "daemon.prepareShutdown", .{}, 0)) |response| {
@@ -465,12 +806,16 @@ fn replaceIncompatibleDaemon(
                     return;
                 }
                 saw_method = true;
-                last_running_sessions = prepared.running_sessions;
-                last_keep_alive_turns = prepared.keep_alive_turns;
+                blocking.* = prepared.blocking;
                 if (prepared.accepted and prepared.safe_to_exit) {
                     if (waitForDaemonGone(allocator, pref_path, io, nowMs() + REPLACEMENT_GONE_GRACE_MS)) return;
                     return error.DaemonReplacementTimeout;
                 }
+                // Terminals, turns and managed processes end only when the
+                // user ends them; polling the rest of the window would just
+                // stall the caller. Store writes and registry jobs settle in
+                // moments, so those keep polling within the deadline.
+                if (!prepared.accepted and prepared.blocking.isDurable()) break;
             }
         } else |err| {
             if (isEndpointGoneError(err)) return;
@@ -481,9 +826,9 @@ fn replaceIncompatibleDaemon(
         try terminateLegacyDaemon(allocator, pref_path, status, authenticated_server_process_id, io);
         return;
     }
-    log.warn(
-        "session daemon replacement blocked live_sessions={d} keep_alive_turns={d} protocol={d}",
-        .{ last_running_sessions, last_keep_alive_turns, status.protocol_version },
+    log.info(
+        "session daemon replacement blocked live_sessions={d} keep_alive_turns={d} managed={d} protocol={d}",
+        .{ blocking.running_sessions, blocking.keep_alive_turns, blocking.managed_processes, status.protocol_version },
     );
     return error.DaemonReplacementBlocked;
 }
@@ -558,6 +903,186 @@ fn waitForDaemonGone(allocator: std.mem.Allocator, pref_path: []const u8, io: st
         std.Io.sleep(io, .fromMilliseconds(REPLACEMENT_POLL_MS), .awake) catch {};
     }
     return false;
+}
+
+pub const RestartOptions = struct {
+    /// End running terminal sessions, chat turns and managed processes first.
+    force: bool = false,
+    timeout_ms: i64 = RESTART_DEFAULT_TIMEOUT_MS,
+    ensure: EnsureOptions = .{},
+};
+
+pub const RestartReport = struct {
+    /// Null when no daemon was running (the restart only started one).
+    previous_pid: ?usize = null,
+    previous_protocol: ?u32 = null,
+    previous_version: VersionText = .{},
+    /// What still ran at the last refusal. Non-empty with `restarted = false`
+    /// means the restart was refused (no force) or timed out (force).
+    blocking: BlockingWork = .{},
+    ended_sessions: usize = 0,
+    cancelled_turns: usize = 0,
+    stopped_processes: bool = false,
+    restarted: bool = false,
+};
+
+/// Replaces the running daemon with this build's daemon at the first safe
+/// moment, or now with `force`. Without `force` nothing is ended: a daemon
+/// with running terminals, turns or managed processes refuses and the report
+/// says what blocks it. With `force` this ends that work through the daemon's
+/// own RPCs (`session.kill`, `chat.turn.cancel`, `daemon.stop` force) — all
+/// served by protocol 28 daemons too — so shells get their normal hangup,
+/// turns are recorded as stopped, and the drain then persists the store
+/// before the old daemon releases the endpoint. The process is never
+/// signalled.
+pub fn restartDaemon(
+    allocator: std.mem.Allocator,
+    pref_path: []const u8,
+    exe_path: []const u8,
+    options: RestartOptions,
+) !RestartReport {
+    var threaded = std.Io.Threaded.init_single_threaded;
+    const io = threaded.io();
+    var report: RestartReport = .{};
+
+    const status = blk: {
+        const result = requestWithPeerAlloc(allocator, pref_path, "status", .{}, 0, MAX_MESSAGE_BYTES) catch |err| {
+            if (!isEndpointGoneError(err)) return err;
+            try ensureDaemonWithOptions(allocator, pref_path, exe_path, options.ensure);
+            report.restarted = true;
+            return report;
+        };
+        defer allocator.free(result.response);
+        if (isDaemonBusyResponse(allocator, result.response)) return error.SessionDaemonBusy;
+        break :blk parseDaemonStatus(allocator, result.response) orelse return error.InvalidDaemonStatus;
+    };
+    report.previous_pid = status.pid;
+    report.previous_protocol = status.protocol_version;
+    report.previous_version = status.server_version;
+    const pid = status.pid orelse return error.InvalidDaemonStatus;
+
+    const deadline_ms = nowMs() + options.timeout_ms;
+    var gone = false;
+    while (nowMs() <= deadline_ms) {
+        const response = requestAlloc(allocator, pref_path, "daemon.prepareShutdown", .{ .expected_pid = pid }, 0) catch |err| {
+            if (isEndpointGoneError(err)) {
+                gone = true;
+                break;
+            }
+            std.Io.sleep(io, .fromMilliseconds(RESTART_POLL_MS), .awake) catch {};
+            continue;
+        };
+        defer allocator.free(response);
+        const prepared = parsePrepareShutdownResult(allocator, response) orelse {
+            std.Io.sleep(io, .fromMilliseconds(RESTART_POLL_MS), .awake) catch {};
+            continue;
+        };
+        // Another client already replaced the daemon we meant to restart.
+        if (prepared.owner_mismatch) {
+            gone = true;
+            break;
+        }
+        // Pre-v19 daemons cannot drain; ensureDaemon's legacy path owns them.
+        if (prepared.method_missing) return error.DaemonRestartUnsupported;
+        if (prepared.accepted and prepared.safe_to_exit) {
+            if (!waitForDaemonGone(allocator, pref_path, io, nowMs() + RESTART_GONE_GRACE_MS)) return error.DaemonReplacementTimeout;
+            gone = true;
+            break;
+        }
+        report.blocking = prepared.blocking;
+        if (options.force) {
+            endDaemonWork(allocator, pref_path, prepared.blocking, &report);
+        } else if (prepared.blocking.isDurable()) {
+            return report;
+        }
+        std.Io.sleep(io, .fromMilliseconds(RESTART_POLL_MS), .awake) catch {};
+    }
+    if (!gone) return report;
+    report.blocking = .{};
+    clearPendingUpgrade(pref_path);
+    // A racing client may already own the endpoint; ensureDaemon finds it.
+    waitForReplacementBindSlot(allocator, pref_path, io) catch {};
+    try ensureDaemonWithOptions(allocator, pref_path, exe_path, options.ensure);
+    report.restarted = true;
+    return report;
+}
+
+/// One forced-restart round: ends what the last refusal reported.
+fn endDaemonWork(allocator: std.mem.Allocator, pref_path: []const u8, blocking: BlockingWork, report: *RestartReport) void {
+    if (blocking.running_sessions != 0) report.ended_sessions += killRunningSessions(allocator, pref_path);
+    if (blocking.keep_alive_turns != 0) report.cancelled_turns += cancelRunningTurns(allocator, pref_path);
+    if (blocking.managed_processes != 0 and stopManagedProcesses(allocator, pref_path)) report.stopped_processes = true;
+}
+
+fn killRunningSessions(allocator: std.mem.Allocator, pref_path: []const u8) usize {
+    const response = requestAlloc(allocator, pref_path, "session.list", .{}, 0) catch return 0;
+    defer allocator.free(response);
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, response, .{}) catch return 0;
+    defer parsed.deinit();
+    const sessions = resultArray(parsed.value, "sessions") orelse return 0;
+    var ended: usize = 0;
+    for (sessions) |session| {
+        if (session != .object) continue;
+        if (!(jsonBool(session.object.get("running") orelse .null) orelse false)) continue;
+        const id = jsonString(session.object.get("id") orelse .null) orelse continue;
+        // session.kill waits for the shell to exit (escalating to SIGKILL),
+        // so it gets a longer deadline than an ordinary request.
+        const kill = requestAllocWithTimeout(allocator, pref_path, "session.kill", .{ .id = id }, 0, SESSION_KILL_REQUEST_TIMEOUT_MS) catch continue;
+        defer allocator.free(kill);
+        if (responseIsOk(allocator, kill)) ended += 1;
+    }
+    return ended;
+}
+
+fn cancelRunningTurns(allocator: std.mem.Allocator, pref_path: []const u8) usize {
+    const response = requestAlloc(allocator, pref_path, "chat.turn.list", .{}, 0) catch return 0;
+    defer allocator.free(response);
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, response, .{}) catch return 0;
+    defer parsed.deinit();
+    const turns = resultArray(parsed.value, "turns") orelse return 0;
+    var cancelled: usize = 0;
+    for (turns) |turn| {
+        if (turn != .object) continue;
+        const status = jsonString(turn.object.get("status") orelse .null) orelse continue;
+        if (!std.mem.eql(u8, status, "running") and !std.mem.eql(u8, status, "waiting_approval")) continue;
+        const turn_id = jsonString(turn.object.get("turn_id") orelse .null) orelse continue;
+        const cancel = requestAlloc(allocator, pref_path, "chat.turn.cancel", .{ .turn_id = turn_id }, 0) catch continue;
+        defer allocator.free(cancel);
+        if (responseIsOk(allocator, cancel)) cancelled += 1;
+    }
+    return cancelled;
+}
+
+/// `daemon.stop` with `force` stops every managed process; it needs a
+/// registered (short-lived) client to act as.
+fn stopManagedProcesses(allocator: std.mem.Allocator, pref_path: []const u8) bool {
+    const register = requestAlloc(allocator, pref_path, headless.registry.METHOD_DAEMON_CLIENT_REGISTER, .{ .persistent = false }, 0) catch return false;
+    defer allocator.free(register);
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, register, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const result = parsed.value.object.get("result") orelse return false;
+    if (result != .object) return false;
+    const client_id = jsonString(result.object.get("client_id") orelse .null) orelse return false;
+    const stop = requestAlloc(allocator, pref_path, headless.registry.METHOD_DAEMON_STOP, .{ .client_id = client_id, .force = true }, 0) catch return false;
+    defer allocator.free(stop);
+    return responseIsOk(allocator, stop);
+}
+
+fn resultArray(value: std.json.Value, field: []const u8) ?[]const std.json.Value {
+    if (value != .object) return null;
+    const result = value.object.get("result") orelse return null;
+    if (result != .object) return null;
+    const items = result.object.get(field) orelse return null;
+    if (items != .array) return null;
+    return items.array.items;
+}
+
+fn responseIsOk(allocator: std.mem.Allocator, response: []const u8) bool {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, response, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    return parsed.value.object.get("result") != null and parsed.value.object.get("error") == null;
 }
 
 fn daemonProcessIdForReplacement(reported_process_id: ?usize, authenticated_server_process_id: ?u32) ?usize {
@@ -919,4 +1444,401 @@ test "daemon busy replies are recognized only with the structured busy reason" {
     try std.testing.expect(!isDaemonBusyResponse(allocator,
         \\{"jsonrpc":"2.0","id":0,"result":{"protocol_version":1}}
     ));
+}
+
+test "replacement trigger: protocol always, release only when both are releases and the daemon is older" {
+    // Protocol mismatch in either direction asks for replacement.
+    try std.testing.expectEqual(ReplacementReason.protocol, replacementReason(29, "0.1.131", 28, null).?);
+    try std.testing.expectEqual(ReplacementReason.protocol, replacementReason(29, "0.0.0", 28, "0.1.130").?);
+    // Same protocol: an older release daemon is replaced by a newer release client.
+    try std.testing.expectEqual(ReplacementReason.release, replacementReason(29, "0.1.132", 29, "0.1.131").?);
+    // Same release, newer daemon, or unknown daemon release: keep it.
+    try std.testing.expect(replacementReason(29, "0.1.131", 29, "0.1.131") == null);
+    try std.testing.expect(replacementReason(29, "0.1.131", 29, "0.1.132") == null);
+    try std.testing.expect(replacementReason(29, "0.1.131", 29, null) == null);
+    // Dev builds (0.0.0) on either side never trigger a release replacement,
+    // so a dev GUI and a release daemon (or the reverse) cannot fight.
+    try std.testing.expect(replacementReason(29, "0.0.0", 29, "0.1.131") == null);
+    try std.testing.expect(replacementReason(29, "0.1.131", 29, "0.0.0") == null);
+    try std.testing.expect(replacementReason(29, "0.0.0", 29, "0.0.0") == null);
+    try std.testing.expect(replacementReason(29, "0.1.131", 29, "garbage") == null);
+}
+
+test "an old daemon keeps serving this client only from the audited protocol floor up" {
+    try std.testing.expect(daemonServesClient(MIN_COMPATIBLE_DAEMON_PROTOCOL_VERSION, PROTOCOL_VERSION));
+    try std.testing.expect(daemonServesClient(PROTOCOL_VERSION, PROTOCOL_VERSION));
+    try std.testing.expect(!daemonServesClient(MIN_COMPATIBLE_DAEMON_PROTOCOL_VERSION - 1, PROTOCOL_VERSION));
+    // A newer daemon is not "an old daemon we can keep using".
+    try std.testing.expect(!daemonServesClient(PROTOCOL_VERSION + 1, PROTOCOL_VERSION));
+}
+
+test "prepareShutdown refusals distinguish user work from transient store work" {
+    const allocator = std.testing.allocator;
+    const sessions = parsePrepareShutdownResult(allocator,
+        \\{"jsonrpc":"2.0","id":0,"error":{"code":"invalid_state","message":"x","data":{"running_sessions":2,"managed":1,"turns":3,"leases":0,"registry_jobs":0}}}
+    ).?;
+    try std.testing.expect(!sessions.accepted);
+    try std.testing.expectEqual(@as(usize, 2), sessions.blocking.running_sessions);
+    try std.testing.expectEqual(@as(usize, 1), sessions.blocking.managed_processes);
+    try std.testing.expectEqual(@as(usize, 3), sessions.blocking.keep_alive_turns);
+    try std.testing.expect(sessions.blocking.isDurable());
+    const store = parsePrepareShutdownResult(allocator,
+        \\{"jsonrpc":"2.0","id":0,"error":{"code":"invalid_state","message":"x","data":{"store_writes_in_flight":1}}}
+    ).?;
+    try std.testing.expect(!store.blocking.isDurable());
+    const mismatch = parsePrepareShutdownResult(allocator,
+        \\{"jsonrpc":"2.0","id":0,"result":{"accepted":false,"safe_to_exit":false,"owner_mismatch":true,"pid":7}}
+    ).?;
+    try std.testing.expect(mismatch.owner_mismatch);
+    const status = parseDaemonStatus(allocator,
+        \\{"jsonrpc":"2.0","id":0,"result":{"protocol_version":29,"server_version":"0.1.131","pid":9}}
+    ).?;
+    try std.testing.expectEqualStrings("0.1.131", status.server_version.slice().?);
+    const old_status = parseDaemonStatus(allocator,
+        \\{"jsonrpc":"2.0","id":0,"result":{"protocol_version":28,"pid":9}}
+    ).?;
+    try std.testing.expect(old_status.server_version.slice() == null);
+}
+
+/// Loopback stand-in for a session daemon of a chosen identity, served by the
+/// real transport. Never a real process: its pid is above Linux pid_max, so
+/// no code path can signal anything if a test goes wrong.
+const FakeDaemon = struct {
+    allocator: std.mem.Allocator,
+    endpoint: []u8,
+    protocol: u32,
+    version: []const u8,
+    pid: usize,
+    running_sessions: std.atomic.Value(u32) = .init(0),
+    running_turns: std.atomic.Value(u32) = .init(0),
+    stop: std.atomic.Value(bool) = .init(false),
+    prepare_calls: std.atomic.Value(u32) = .init(0),
+    kill_calls: std.atomic.Value(u32) = .init(0),
+    cancel_calls: std.atomic.Value(u32) = .init(0),
+    thread: ?std.Thread = null,
+
+    const UNSIGNALLABLE_PID_BASE: usize = 2_000_000_000;
+
+    fn init(allocator: std.mem.Allocator, pref_path: []const u8, protocol: u32, version: []const u8, pid_offset: usize) !FakeDaemon {
+        return .{
+            .allocator = allocator,
+            .endpoint = try defaultSocketPath(allocator, pref_path),
+            .protocol = protocol,
+            .version = version,
+            .pid = UNSIGNALLABLE_PID_BASE + pid_offset,
+        };
+    }
+
+    fn start(self: *FakeDaemon) !void {
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+        var threaded = std.Io.Threaded.init_single_threaded;
+        const deadline = nowMs() + 2_000;
+        while (nowMs() < deadline) {
+            if (platform_ipc.unixEndpointAcceptsConnections(threaded.io(), self.endpoint)) return;
+            std.Io.sleep(threaded.io(), .fromMilliseconds(5), .awake) catch {};
+        }
+        return error.FakeDaemonDidNotBind;
+    }
+
+    fn run(self: *FakeDaemon) void {
+        platform_ipc.serve(self.allocator, self.endpoint, .{
+            .context = self,
+            .should_stop = shouldStop,
+            .handle_request = handle,
+        }, .{ .max_message_bytes = MAX_MESSAGE_BYTES }) catch {};
+    }
+
+    fn deinit(self: *FakeDaemon) void {
+        self.stop.store(true, .release);
+        if (self.thread) |thread| {
+            platform_ipc.wake(self.allocator, self.endpoint, .{ .timeout_ms = 250 });
+            thread.join();
+        }
+        self.allocator.free(self.endpoint);
+    }
+
+    fn shouldStop(context: *anyopaque) bool {
+        const self: *FakeDaemon = @ptrCast(@alignCast(context));
+        return self.stop.load(.acquire);
+    }
+
+    fn handle(context: *anyopaque, request: []u8) anyerror![]u8 {
+        const self: *FakeDaemon = @ptrCast(@alignCast(context));
+        defer self.allocator.free(request);
+        var parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, request, .{});
+        defer parsed.deinit();
+        const id = parsed.value.object.get("id") orelse .null;
+        const id_number: i64 = if (id == .integer) id.integer else 0;
+        const method = parsed.value.object.get("method").?.string;
+        const params = parsed.value.object.get("params") orelse .null;
+        const sessions = self.running_sessions.load(.acquire);
+        const turns = self.running_turns.load(.acquire);
+        if (std.mem.eql(u8, method, "status")) {
+            if (self.version.len == 0) return std.fmt.allocPrint(self.allocator,
+                \\{{"jsonrpc":"2.0","id":{d},"result":{{"protocol_version":{d},"pid":{d},"running_session_count":{d},"keep_alive_turn_count":{d}}}}}
+            , .{ id_number, self.protocol, self.pid, sessions, turns });
+            return std.fmt.allocPrint(self.allocator,
+                \\{{"jsonrpc":"2.0","id":{d},"result":{{"protocol_version":{d},"server_version":"{s}","pid":{d},"running_session_count":{d},"keep_alive_turn_count":{d}}}}}
+            , .{ id_number, self.protocol, self.version, self.pid, sessions, turns });
+        }
+        if (std.mem.eql(u8, method, "daemon.prepareShutdown")) {
+            _ = self.prepare_calls.fetchAdd(1, .acq_rel);
+            const expected_pid: ?i64 = if (params == .object) blk: {
+                const expected = params.object.get("expected_pid") orelse break :blk null;
+                break :blk if (expected == .integer) expected.integer else -1;
+            } else null;
+            if (expected_pid != null and expected_pid.? != @as(i64, @intCast(self.pid))) return std.fmt.allocPrint(self.allocator,
+                \\{{"jsonrpc":"2.0","id":{d},"result":{{"accepted":false,"safe_to_exit":false,"owner_mismatch":true,"pid":{d}}}}}
+            , .{ id_number, self.pid });
+            if (sessions != 0 or turns != 0) return std.fmt.allocPrint(self.allocator,
+                \\{{"jsonrpc":"2.0","id":{d},"error":{{"code":"invalid_state","message":"busy","data":{{"running_sessions":{d},"managed":0,"turns":{d},"leases":0,"registry_jobs":0}}}}}}
+            , .{ id_number, sessions, turns });
+            self.stop.store(true, .release);
+            return std.fmt.allocPrint(self.allocator,
+                \\{{"jsonrpc":"2.0","id":{d},"result":{{"accepted":true,"safe_to_exit":true,"running_sessions":0,"keep_alive_turns":0}}}}
+            , .{id_number});
+        }
+        if (std.mem.eql(u8, method, "session.list")) return std.fmt.allocPrint(self.allocator,
+            \\{{"jsonrpc":"2.0","id":{d},"result":{{"sessions":[{{"id":"verde:test:shell","running":{s}}}]}}}}
+        , .{ id_number, if (sessions != 0) "true" else "false" });
+        if (std.mem.eql(u8, method, "session.kill")) {
+            _ = self.kill_calls.fetchAdd(1, .acq_rel);
+            self.running_sessions.store(0, .release);
+            return std.fmt.allocPrint(self.allocator,
+                \\{{"jsonrpc":"2.0","id":{d},"result":{{"accepted":true}}}}
+            , .{id_number});
+        }
+        if (std.mem.eql(u8, method, "chat.turn.list")) return std.fmt.allocPrint(self.allocator,
+            \\{{"jsonrpc":"2.0","id":{d},"result":{{"turns":[{{"turn_id":"turn-1","status":"{s}"}}]}}}}
+        , .{ id_number, if (turns != 0) "running" else "completed" });
+        if (std.mem.eql(u8, method, "chat.turn.cancel")) {
+            _ = self.cancel_calls.fetchAdd(1, .acq_rel);
+            self.running_turns.store(0, .release);
+            return std.fmt.allocPrint(self.allocator,
+                \\{{"jsonrpc":"2.0","id":{d},"result":{{"accepted":true}}}}
+            , .{id_number});
+        }
+        return std.fmt.allocPrint(self.allocator,
+            \\{{"jsonrpc":"2.0","id":{d},"error":{{"code":"method_not_found","message":"{s}"}}}}
+        , .{ id_number, method });
+    }
+};
+
+/// The "new" daemon a test's spawn hook brings up (spawn hooks take no context).
+var fake_spawn_target: ?*FakeDaemon = null;
+var fake_spawn_count: std.atomic.Value(u32) = .init(0);
+
+fn fakeSpawn(allocator: std.mem.Allocator, exe_path: []const u8) anyerror!void {
+    _ = allocator;
+    _ = exe_path;
+    _ = fake_spawn_count.fetchAdd(1, .acq_rel);
+    const target = fake_spawn_target orelse return error.NoFakeSpawnTarget;
+    try target.start();
+}
+
+const UpgradeFixture = struct {
+    pref_path: []u8,
+
+    fn init(allocator: std.mem.Allocator) !UpgradeFixture {
+        if (std.c.getenv(SESSIONIZER_SOCKET_ENV_NAME) != null) return error.SkipZigTest;
+        resetUpgradeStateForTesting();
+        fake_spawn_target = null;
+        fake_spawn_count.store(0, .release);
+        // Short private pref dir: the cache-rooted tmpDir exceeds the Unix
+        // socket path limit. Never the user's data directory.
+        var random_bytes: [8]u8 = undefined;
+        std.testing.io.random(&random_bytes);
+        const pref_path = try std.fmt.allocPrint(allocator, "/tmp/verde-upgrade-{x}", .{std.mem.readInt(u64, &random_bytes, .little)});
+        errdefer allocator.free(pref_path);
+        try std.Io.Dir.createDirAbsolute(std.testing.io, pref_path, .default_dir);
+        return .{ .pref_path = pref_path };
+    }
+
+    fn deinit(self: *UpgradeFixture, allocator: std.mem.Allocator) void {
+        std.Io.Dir.cwd().deleteTree(std.testing.io, self.pref_path) catch {};
+        allocator.free(self.pref_path);
+        resetUpgradeStateForTesting();
+        fake_spawn_target = null;
+    }
+};
+
+const test_client: EnsureOptions = .{ .spawn = fakeSpawn, .client_protocol = 29, .client_version = "0.1.131" };
+
+test "an idle old daemon is replaced by this client's daemon" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var fixture = try UpgradeFixture.init(allocator);
+    defer fixture.deinit(allocator);
+    var old = try FakeDaemon.init(allocator, fixture.pref_path, 28, "", 1);
+    defer old.deinit();
+    var new = try FakeDaemon.init(allocator, fixture.pref_path, 29, "0.1.131", 2);
+    defer new.deinit();
+    try old.start();
+    fake_spawn_target = &new;
+
+    try ensureDaemonWithOptions(allocator, fixture.pref_path, "/nonexistent/verde", test_client);
+    try std.testing.expectEqual(@as(u32, 1), old.prepare_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), fake_spawn_count.load(.acquire));
+    try std.testing.expect(pendingUpgrade(fixture.pref_path) == null);
+    // The replacement is current: the next call neither drains nor spawns.
+    try ensureDaemonWithOptions(allocator, fixture.pref_path, "/nonexistent/verde", test_client);
+    try std.testing.expectEqual(@as(u32, 0), new.prepare_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), fake_spawn_count.load(.acquire));
+}
+
+test "a blocked upgrade keeps the old daemon in use without stalls, then upgrades when its work ends" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var fixture = try UpgradeFixture.init(allocator);
+    defer fixture.deinit(allocator);
+    var old = try FakeDaemon.init(allocator, fixture.pref_path, 28, "", 1);
+    defer old.deinit();
+    var new = try FakeDaemon.init(allocator, fixture.pref_path, 29, "0.1.131", 2);
+    defer new.deinit();
+    old.running_sessions.store(1, .release);
+    try old.start();
+    fake_spawn_target = &new;
+
+    // Refused drain: success, no spawn, no 5 s wait, nothing ended.
+    const started = nowMs();
+    try ensureDaemonWithOptions(allocator, fixture.pref_path, "/nonexistent/verde", test_client);
+    try std.testing.expect(nowMs() - started < 1_000);
+    try std.testing.expectEqual(@as(u32, 1), old.prepare_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), old.kill_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), fake_spawn_count.load(.acquire));
+    const pending = pendingUpgrade(fixture.pref_path).?;
+    try std.testing.expectEqual(ReplacementReason.protocol, pending.reason);
+    try std.testing.expectEqual(@as(u32, 28), pending.daemon_protocol);
+    try std.testing.expectEqual(@as(usize, 1), pending.blocking.running_sessions);
+    try std.testing.expect(!upgradeRecheckDue(fixture.pref_path, nowMs()));
+
+    // Every later call inside the interval is a single status round trip.
+    for (0..5) |_| try ensureDaemonWithOptions(allocator, fixture.pref_path, "/nonexistent/verde", test_client);
+    try std.testing.expectEqual(@as(u32, 1), old.prepare_calls.load(.acquire));
+
+    // Due again while the terminal still runs: one more refusal, still usable.
+    expireUpgradeRecheckForTesting();
+    try std.testing.expect(upgradeRecheckDue(fixture.pref_path, nowMs()));
+    try ensureDaemonWithOptions(allocator, fixture.pref_path, "/nonexistent/verde", test_client);
+    try std.testing.expectEqual(@as(u32, 2), old.prepare_calls.load(.acquire));
+    try std.testing.expect(pendingUpgrade(fixture.pref_path) != null);
+
+    // The terminal ended; the next due check drains and replaces.
+    old.running_sessions.store(0, .release);
+    expireUpgradeRecheckForTesting();
+    try ensureDaemonWithOptions(allocator, fixture.pref_path, "/nonexistent/verde", test_client);
+    try std.testing.expectEqual(@as(u32, 1), fake_spawn_count.load(.acquire));
+    try std.testing.expect(pendingUpgrade(fixture.pref_path) == null);
+}
+
+test "a blocked old daemon below the protocol floor still fails loudly" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var fixture = try UpgradeFixture.init(allocator);
+    defer fixture.deinit(allocator);
+    var old = try FakeDaemon.init(allocator, fixture.pref_path, MIN_COMPATIBLE_DAEMON_PROTOCOL_VERSION - 1, "", 1);
+    defer old.deinit();
+    old.running_sessions.store(1, .release);
+    try old.start();
+    const started = nowMs();
+    try std.testing.expectError(
+        error.DaemonReplacementBlocked,
+        ensureDaemonWithOptions(allocator, fixture.pref_path, "/nonexistent/verde", test_client),
+    );
+    try std.testing.expect(nowMs() - started < 1_000);
+    try std.testing.expect(pendingUpgrade(fixture.pref_path) == null);
+}
+
+test "release identity: dev builds, same and newer releases never drain the daemon" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var fixture = try UpgradeFixture.init(allocator);
+    defer fixture.deinit(allocator);
+    var daemon = try FakeDaemon.init(allocator, fixture.pref_path, 29, "0.1.131", 1);
+    defer daemon.deinit();
+    try daemon.start();
+    const clients = [_][]const u8{ "0.0.0", "0.1.131", "0.1.130" };
+    for (clients) |client_version| {
+        for (0..3) |_| try ensureDaemonWithOptions(allocator, fixture.pref_path, "/nonexistent/verde", .{
+            .spawn = fakeSpawn,
+            .client_protocol = 29,
+            .client_version = client_version,
+        });
+    }
+    try std.testing.expectEqual(@as(u32, 0), daemon.prepare_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), fake_spawn_count.load(.acquire));
+}
+
+test "a newer release replaces an older same-protocol daemon, but never loops on a stale sibling binary" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var fixture = try UpgradeFixture.init(allocator);
+    defer fixture.deinit(allocator);
+    var old = try FakeDaemon.init(allocator, fixture.pref_path, 29, "0.1.131", 1);
+    defer old.deinit();
+    // The "replacement" is the same stale release (an un-updated verde-daemon).
+    var stale = try FakeDaemon.init(allocator, fixture.pref_path, 29, "0.1.131", 2);
+    defer stale.deinit();
+    try old.start();
+    fake_spawn_target = &stale;
+    const newer_client: EnsureOptions = .{ .spawn = fakeSpawn, .client_protocol = 29, .client_version = "0.1.132" };
+
+    try ensureDaemonWithOptions(allocator, fixture.pref_path, "/nonexistent/verde", newer_client);
+    try std.testing.expectEqual(@as(u32, 1), old.prepare_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), fake_spawn_count.load(.acquire));
+    for (0..3) |_| try ensureDaemonWithOptions(allocator, fixture.pref_path, "/nonexistent/verde", newer_client);
+    try std.testing.expectEqual(@as(u32, 0), stale.prepare_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), fake_spawn_count.load(.acquire));
+}
+
+test "restart reports blocking work without force and ends it with force" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var fixture = try UpgradeFixture.init(allocator);
+    defer fixture.deinit(allocator);
+    var old = try FakeDaemon.init(allocator, fixture.pref_path, 28, "", 1);
+    defer old.deinit();
+    var new = try FakeDaemon.init(allocator, fixture.pref_path, 29, "0.1.131", 2);
+    defer new.deinit();
+    old.running_sessions.store(1, .release);
+    old.running_turns.store(1, .release);
+    try old.start();
+    fake_spawn_target = &new;
+
+    const refused = try restartDaemon(allocator, fixture.pref_path, "/nonexistent/verde", .{ .ensure = test_client, .timeout_ms = 5_000 });
+    try std.testing.expect(!refused.restarted);
+    try std.testing.expectEqual(@as(usize, 1), refused.blocking.running_sessions);
+    try std.testing.expectEqual(@as(usize, 1), refused.blocking.keep_alive_turns);
+    try std.testing.expectEqual(@as(u32, 0), old.kill_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), fake_spawn_count.load(.acquire));
+
+    const forced = try restartDaemon(allocator, fixture.pref_path, "/nonexistent/verde", .{ .force = true, .ensure = test_client, .timeout_ms = 5_000 });
+    try std.testing.expect(forced.restarted);
+    try std.testing.expectEqual(@as(usize, 1), forced.ended_sessions);
+    try std.testing.expectEqual(@as(usize, 1), forced.cancelled_turns);
+    try std.testing.expectEqual(@as(u32, 28), forced.previous_protocol.?);
+    try std.testing.expectEqual(@as(u32, 1), fake_spawn_count.load(.acquire));
+    try std.testing.expect(pendingUpgrade(fixture.pref_path) == null);
+}
+
+test "the background upgrade check never starts a daemon, and upgrades an idle old one" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var fixture = try UpgradeFixture.init(allocator);
+    defer fixture.deinit(allocator);
+    // Nothing running: no spawn (storage owns startup).
+    try checkDaemonUpgradeWithOptions(allocator, fixture.pref_path, "/nonexistent/verde", test_client);
+    try std.testing.expectEqual(@as(u32, 0), fake_spawn_count.load(.acquire));
+
+    var old = try FakeDaemon.init(allocator, fixture.pref_path, 28, "", 1);
+    defer old.deinit();
+    var new = try FakeDaemon.init(allocator, fixture.pref_path, 29, "0.1.131", 2);
+    defer new.deinit();
+    try old.start();
+    fake_spawn_target = &new;
+    try checkDaemonUpgradeWithOptions(allocator, fixture.pref_path, "/nonexistent/verde", test_client);
+    try std.testing.expectEqual(@as(u32, 1), fake_spawn_count.load(.acquire));
+    // Current daemon: nothing to do.
+    try checkDaemonUpgradeWithOptions(allocator, fixture.pref_path, "/nonexistent/verde", test_client);
+    try std.testing.expectEqual(@as(u32, 0), new.prepare_calls.load(.acquire));
 }

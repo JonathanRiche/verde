@@ -15,6 +15,7 @@ const std = @import("std");
 const loop_wakeup = @import("loop_wakeup");
 const platform_runtime = @import("platform_runtime");
 const daemon_client = @import("../daemon/client.zig");
+const daemon_features = @import("../daemon/features.zig");
 const headless = @import("headless");
 const app_config = @import("../app/config.zig");
 const chat_types = @import("chat_types.zig");
@@ -838,7 +839,7 @@ pub fn prOutcomeTitle(buf: []u8, pr: proto.PullRequest, existing: bool) []const 
 
 /// Errors from an older daemon that predates `git.changes.pr_*`.
 fn prErrorText(code: ?[]const u8, message: ?[]const u8) []const u8 {
-    if (isUnknownMethod(code)) return "Restart Verde to open pull requests (the running daemon is older than this app).";
+    if (isUnknownMethod(code)) return daemon_features.UPDATE_NEEDED_REASON;
     const text = message orelse return "Could not reach GitHub.";
     return if (text.len > 0) text else "Could not reach GitHub.";
 }
@@ -3767,7 +3768,23 @@ fn parsePrTag(tag: []const u8) ?PrTarget {
 /// chat, else a due sheet refresh, else the most overdue background watch.
 fn pumpPullRequests(self: anytype) void {
     const state = &self.git_changes;
+    // After an upgrade the capability list re-enables what an older daemon's
+    // `method_not_found` turned off.
+    const availability = daemon_features.current();
+    if (state.pr_disabled and availability.known and availability.allows(.pr_checks)) state.pr_disabled = false;
     if (state.disabled or state.pr_disabled) return;
+    // An older daemon kept running by a deferred upgrade has no checks or
+    // merge RPCs: say why in the sheet instead of calling them.
+    if (daemon_features.current().unavailableReason(.pr_checks)) |reason| {
+        if (state.sheet) |sheet| {
+            if (sheet.kind == .pull_request and sheet.pr.status_error_len == 0) {
+                sheet.pr.status_loading = false;
+                sheet.pr.status_error_len = copyInto(&sheet.pr.status_error_buf, reason).len;
+                self.markDirty();
+            }
+        }
+        return;
+    }
     if (state.lane(.pr).busy()) return;
     const now = toastNowMs();
     var tag_buf: [1280]u8 = undefined;
@@ -4608,7 +4625,7 @@ test "pull request text splits into title and body and back" {
     try testing.expectEqualStrings("Opened draft pull request #3", prOutcomeTitle(&buf, .{ .number = 3, .url = "u", .draft = true }, false));
     try testing.expectEqualStrings("Pull request #7 is already open", prOutcomeTitle(&buf, .{ .number = 7, .url = "u" }, true));
     try testing.expectEqualStrings("GitHub CLI is not signed in.", prErrorText("gh_unauthenticated", "GitHub CLI is not signed in."));
-    try testing.expect(std.mem.startsWith(u8, prErrorText("method_not_found", "x"), "Restart Verde"));
+    try testing.expectEqualStrings(daemon_features.UPDATE_NEEDED_REASON, prErrorText("method_not_found", "git.changes.pr_status"));
 }
 
 test "pull request polling is bounded and slows down once checks settle" {

@@ -14,6 +14,7 @@ const headless = @import("headless");
 const loop_wakeup = @import("loop_wakeup");
 
 const daemon_client = @import("../daemon/client.zig");
+const daemon_features = @import("../daemon/features.zig");
 const chat_controller = @import("chat_controller.zig");
 const state_sync = @import("sync.zig");
 const workspace_layout = @import("workspace_layout.zig");
@@ -173,6 +174,7 @@ pub fn isRewindTarget(message: anytype) bool {
 
 /// Why the chat cannot be rewound right now (null: it can).
 pub fn rewindBlockedReason(thread: anytype) ?[]const u8 {
+    if (daemon_features.current().unavailableReason(.rewind)) |reason| return reason;
     if (thread.provider != .claude) return "Rewind is available for Claude chats for now.";
     if (!thread.committed) return "Send a message first.";
     if (thread.isSendPendingForUi()) return "Stop the running turn before rewinding.";
@@ -514,6 +516,13 @@ fn remoteError(response: *const headless.protocol.ParsedResponse) ?headless.prot
     return response.response.err;
 }
 
+/// A daemon that predates rewind answers with the method name as its message;
+/// show the update reason instead.
+fn remoteErrorText(remote: headless.protocol.Error) []const u8 {
+    if (daemon_features.isUnknownMethodCode(remote.code)) return daemon_features.UPDATE_NEEDED_REASON;
+    return remote.message;
+}
+
 fn handleJob(self: anytype, job: *Job) void {
     const controller = &self.rewind_controller;
     switch (job.kind) {
@@ -528,7 +537,7 @@ fn handleJob(self: anytype, job: *Job) void {
             }
             const response = &job.response.?;
             if (remoteError(response)) |remote| {
-                controller.setError(remote.message);
+                controller.setError(remoteErrorText(remote));
                 self.markDirty();
                 return;
             }
@@ -559,7 +568,7 @@ fn handleJob(self: anytype, job: *Job) void {
             }
             const response = &job.response.?;
             if (remoteError(response)) |remote| {
-                controller.setError(remote.message);
+                controller.setError(remoteErrorText(remote));
                 self.markDirty();
                 return;
             }
@@ -590,7 +599,7 @@ fn handleJob(self: anytype, job: *Job) void {
             }
             const response = &job.response.?;
             if (remoteError(response)) |remote| {
-                self.setSidebarNotice(remote.message);
+                self.setSidebarNotice(remoteErrorText(remote));
                 return;
             }
             const value = response.response.result orelse return;

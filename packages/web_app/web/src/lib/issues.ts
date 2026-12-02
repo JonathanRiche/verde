@@ -10,6 +10,7 @@
 import { createSignal } from 'solid-js'
 
 import { unwrapResult } from './live'
+import { DAEMON_UPDATE_NEEDED, isUnknownMethod } from './daemon_update'
 import type { IssueRef, RpcEnvelope } from './types'
 
 export type { IssueRef } from './types'
@@ -103,11 +104,11 @@ export const SILENT_PASTE_ERRORS: ReadonlySet<string> = new Set(['not_workspace_
 
 type Call = (method: string, params: unknown) => Promise<RpcEnvelope>
 
-const unsupported = (code: string | undefined) => code === 'method_not_found' || code === 'unsupported' || code === 'unknown_method'
+const unsupported = isUnknownMethod
 
 /// The daemon's one-line message, verbatim; a fallback only when it sent none.
 export function issueErrorText(code: string | undefined, message: string | undefined): string {
-  if (unsupported(code)) return 'Restart Verde to use GitHub issues (the running daemon is older than this app).'
+  if (unsupported(code)) return DAEMON_UPDATE_NEEDED
   const text = (message ?? '').split('\n').map((line) => line.trim()).find(Boolean)
   if (text) return text
   switch (code) {

@@ -478,6 +478,10 @@ pub fn openWorkspaceSwitcher(self: anytype) void {
 /// workspace and fetches its list.
 pub fn openIssuePalette(self: anytype) void {
     if (self.project_controller.projects.items.len == 0) return;
+    if (self.issuesUnavailableReason()) |reason| {
+        self.setSidebarNotice(reason);
+        return;
+    }
     self.command_controller.begin(null);
     self.command_controller.mode = .issues;
     self.modal_text_selection_anchor = null;

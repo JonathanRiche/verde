@@ -66,6 +66,7 @@ fn writePowerShell(w: *std.Io.Writer) !void {
     try writePowerShellRoute(w, "session", &spec.session_commands);
     try writePowerShellRoute(w, "schedule", &spec.schedule_commands);
     try writePowerShellRoute(w, "core", &spec.core_commands);
+    try writePowerShellRoute(w, "daemon", &spec.daemon_commands);
     try writePowerShellRoute(w, "mcp", &spec.mcp_commands);
     try writePowerShellRoute(w, "live", &spec.live_commands);
     try writePowerShellRoute(w, "live workspace", &spec.workspace_commands);
@@ -165,6 +166,8 @@ fn writeBash(w: *std.Io.Writer) !void {
     try writeWords(w, &spec.schedule_add_flags);
     try w.writeAll("\"\n  local core=\"");
     try writeWords(w, &spec.core_commands);
+    try w.writeAll("\"\n  local daemon=\"");
+    try writeWords(w, &spec.daemon_commands);
     try w.writeAll("\"\n  local mcp=\"");
     try writeWords(w, &spec.mcp_commands);
     try w.writeAll("\"\n  local live=\"");
@@ -360,6 +363,12 @@ fn writeBash(w: *std.Io.Writer) !void {
         \\      core)
         \\        COMPREPLY=( $(compgen -W "$json_flags" -- "$cur") )
         \\        ;;
+        \\      daemon)
+        \\        case "$sub" in
+        \\          restart) COMPREPLY=( $(compgen -W "--force --json" -- "$cur") ) ;;
+        \\          *) COMPREPLY=( $(compgen -W "$json_flags" -- "$cur") ) ;;
+        \\        esac
+        \\        ;;
         \\      live)
         \\        case "$sub" in
         \\          panes|threads|terminals) COMPREPLY=( $(compgen -W "$project_json_flags" -- "$cur") ) ;;
@@ -442,6 +451,7 @@ fn writeBash(w: *std.Io.Writer) !void {
         \\    2:session:*) COMPREPLY=( $(compgen -W "$session" -- "$cur") ) ;;
         \\    2:schedule:*) COMPREPLY=( $(compgen -W "$schedule" -- "$cur") ) ;;
         \\    2:core:*) COMPREPLY=( $(compgen -W "$core" -- "$cur") ) ;;
+        \\    2:daemon:*) COMPREPLY=( $(compgen -W "$daemon" -- "$cur") ) ;;
         \\    2:mcp:*) COMPREPLY=( $(compgen -W "$mcp" -- "$cur") ) ;;
         \\    2:live:*) COMPREPLY=( $(compgen -W "$live" -- "$cur") ) ;;
         \\    3:integrations:install:|3:integrations:remove:|3:integrations:disable:) COMPREPLY=( $(compgen -W "$integration_providers" -- "$cur") ) ;;
@@ -500,6 +510,8 @@ fn writeZsh(w: *std.Io.Writer) !void {
     try writeWords(w, &spec.schedule_add_flags);
     try w.writeAll("\"\n  local core=\"");
     try writeWords(w, &spec.core_commands);
+    try w.writeAll("\"\n  local daemon=\"");
+    try writeWords(w, &spec.daemon_commands);
     try w.writeAll("\"\n  local mcp=\"");
     try writeWords(w, &spec.mcp_commands);
     try w.writeAll("\"\n  local live=\"");
@@ -695,6 +707,12 @@ fn writeZsh(w: *std.Io.Writer) !void {
         \\      core)
         \\        compadd -- ${(s: :)json_flags}
         \\        ;;
+        \\      daemon)
+        \\        case "$sub" in
+        \\          restart) compadd -- --force --json ;;
+        \\          *) compadd -- ${(s: :)json_flags} ;;
+        \\        esac
+        \\        ;;
         \\      live)
         \\        case "$sub" in
         \\          panes|threads|terminals) compadd -- ${(s: :)project_json_flags} ;;
@@ -777,6 +795,7 @@ fn writeZsh(w: *std.Io.Writer) !void {
         \\    3:session:*) compadd -- ${(s: :)session} ;;
         \\    3:schedule:*) compadd -- ${(s: :)schedule} ;;
         \\    3:core:*) compadd -- ${(s: :)core} ;;
+        \\    3:daemon:*) compadd -- ${(s: :)daemon} ;;
         \\    3:mcp:*) compadd -- ${(s: :)mcp} ;;
         \\    3:live:*) compadd -- ${(s: :)live} ;;
         \\    4:integrations:install:|4:integrations:remove:|4:integrations:disable:) compadd -- ${(s: :)integration_providers} ;;
@@ -845,6 +864,8 @@ fn writeFish(w: *std.Io.Writer) !void {
     try writeWords(w, &spec.schedule_commands);
     try w.writeAll("'\ncomplete -c verde -n '__verde_complete_after core' -a '");
     try writeWords(w, &spec.core_commands);
+    try w.writeAll("'\ncomplete -c verde -n '__verde_complete_after daemon' -a '");
+    try writeWords(w, &spec.daemon_commands);
     try w.writeAll("'\ncomplete -c verde -n '__verde_complete_after mcp' -a '");
     try writeWords(w, &spec.mcp_commands);
     try w.writeAll("'\ncomplete -c verde -n '__verde_complete_after live' -a '");

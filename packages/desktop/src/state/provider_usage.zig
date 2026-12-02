@@ -6,6 +6,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const headless = @import("headless");
 const daemon = @import("../daemon/client.zig");
+const daemon_features = @import("../daemon/features.zig");
 const loop_wakeup = @import("loop_wakeup");
 
 const providers_protocol = headless.providers_protocol;
@@ -48,6 +49,11 @@ pub const State = struct {
     /// skip its short cache.
     pub fn start(self: *State, pref_path: []const u8, refresh: bool) void {
         if (self.pending != null) return;
+        // An older daemon kept running by a deferred upgrade has no usage RPC.
+        if (daemon_features.current().unavailableReason(.usage)) |reason| {
+            self.failure = reason;
+            return;
+        }
         self.pending = Job.create(pref_path, refresh) catch {
             self.failure = "Could not start the usage request.";
             return;
@@ -124,7 +130,7 @@ pub const Job = struct {
 
     fn worker(self: *Job) void {
         self.failure = self.run() catch |err| switch (err) {
-            error.MethodNotFound => "This Verde daemon predates the Usage view. Relaunch Verde to update it.",
+            error.MethodNotFound => daemon_features.UPDATE_NEEDED_REASON,
             else => "Could not reach the Verde daemon.",
         };
         self.done.store(true, .release);

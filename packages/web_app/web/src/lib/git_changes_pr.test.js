@@ -5,6 +5,7 @@ import {
   GIT_TOAST_MS, GIT_TOAST_PR_MS, createGitChanges, gitActionState, joinPrText, parseStatusResult, prAlternateLabel, prCandidate, prEligible,
   prErrorText, prOfferAfterPush, prOutcomeTitle, prPrimaryLabel, prSubjectLines, splitPrText, toastHoldMs,
 } from './git_changes.ts'
+import { DAEMON_UPDATE_NEEDED } from './daemon_update.ts'
 
 // Pure parts mirror the desktop tests in git_changes_controller.zig
 // ("pull request offers follow pushed GitHub feature branches", "pull
@@ -46,7 +47,7 @@ test('pull request text splits into title and body and back', () => {
   expect(prOutcomeTitle({ number: 3, draft: true }, false)).toBe('Opened draft pull request #3')
   expect(prOutcomeTitle({ number: 7, draft: false }, true)).toBe('Pull request #7 is already open')
   expect(prErrorText('gh_unauthenticated', 'GitHub CLI is not signed in.')).toBe('GitHub CLI is not signed in.')
-  expect(prErrorText('method_not_found', 'x').startsWith('Restart Verde')).toBe(true)
+  expect(prErrorText('method_not_found', 'x')).toBe(DAEMON_UPDATE_NEEDED)
   expect(prErrorText('gh_failed', '')).toBe('Could not reach GitHub.')
 })
 
@@ -271,7 +272,7 @@ test('an older daemon asks for a restart; a blank title is refused locally', asy
   const older = harness(() => ({ ok: false, error: { code: 'method_not_found', message: 'unknown method' } }))
   older.api.openPullRequest({}, null)
   await settle()
-  expect(older.api.pr().error).toBe('Restart Verde to open pull requests (the running daemon is older than this app).')
+  expect(older.api.pr().error).toBe(DAEMON_UPDATE_NEEDED)
   older.dispose()
 })
 

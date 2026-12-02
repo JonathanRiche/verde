@@ -404,6 +404,8 @@ pub const RUNTIME_CAPABILITY_NAMES = RUNTIME_CAPABILITY_NAMES_BASE ++
         ACCESS_PAIR_IDEMPOTENT_CAPABILITY,
         WORKSPACE_ATTACH_CAPABILITY,
         CHAT_REWIND_CAPABILITY,
+        ISSUES_CAPABILITY,
+        PR_CHECKS_CAPABILITY,
     };
 
 // Mobile capability names. Advertising a name promises the feature works;
@@ -423,6 +425,12 @@ pub const ACCESS_PAIR_IDEMPOTENT_CAPABILITY: []const u8 = "access.pair.idempoten
 pub const WORKSPACE_ATTACH_CAPABILITY: []const u8 = "workspace.attach.v1";
 /// `chat.rewind.preview|apply|undo` (rewind_protocol.zig); store-backed.
 pub const CHAT_REWIND_CAPABILITY: []const u8 = "chat.rewind.v1";
+/// `issue.list|view` and `chat.issue.link` (issue_protocol.zig); store-backed
+/// because links live in the store.
+pub const ISSUES_CAPABILITY: []const u8 = "issues.v1";
+/// `git.changes.pr_status|pr_merge|pr_ready`: pull request checks, merge and
+/// ready-for-review (git_changes_protocol.zig).
+pub const PR_CHECKS_CAPABILITY: []const u8 = "git.changes.pr_checks.v1";
 
 /// Reserved names that must not be advertised yet; tests assert their absence.
 /// To turn one on, the owning task moves its constant from this list into

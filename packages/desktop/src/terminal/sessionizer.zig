@@ -12,6 +12,7 @@ const harness = @import("../providers/harness.zig");
 const headless = @import("headless");
 const session_protocol = headless.session_protocol;
 const push = @import("../daemon/push.zig");
+const daemon_client = @import("../daemon/client.zig");
 const app_config = @import("../app/config.zig");
 const custom_acp_agents = @import("../app/custom_acp_agents.zig");
 const chat_threads = @import("../chat/threads.zig");
@@ -119,6 +120,9 @@ pub const WINDOWS_PIPE_PREFIX = "\\\\.\\pipe\\verde-sessionizer-";
 // FX launched from an interactive shell reports to that Verde pane too.
 // Version 27 moves GUI startup persistence behind the daemon snapshot RPC.
 // Version 28 keeps that snapshot bounded by paging transcript bodies.
+// Version 29 adds issue intake, rewind, PR checks/merge/ready and provider
+// usage RPCs, and reports the daemon's release in `status` so later releases
+// replace an older daemon even without a protocol change.
 pub const PROTOCOL_VERSION = session_protocol.PROTOCOL_VERSION;
 pub const DEFAULT_COLS = session_protocol.DEFAULT_COLS;
 pub const DEFAULT_ROWS = session_protocol.DEFAULT_ROWS;
@@ -138,11 +142,6 @@ const TRANSCRIPT_PAGE_BYTE_BUDGET: usize = headless.protocol.RUNTIME_MAX_MESSAGE
 /// Maximum response capacity accepted by the sessionizer protocol.
 pub const MAX_RESPONSE_BYTES: usize = SESSIONIZER_MAX_MESSAGE_BYTES;
 const SESSIONIZER_REQUEST_TIMEOUT_MS: u32 = 5000;
-/// Budget for the interactive daemon reachability probe run on the GUI event
-/// thread right before staging a send (ensureDaemonInteractive). Small enough
-/// that pressing Enter never visibly freezes the UI behind a busy daemon; the
-/// follow-up chat.turn.start RPC still gets the full request timeout.
-const SESSIONIZER_SUBMIT_PROBE_TIMEOUT_MS: u32 = 250;
 /// Q7: hard ceiling for a `core.changes` bounded long-poll (25s). A real
 /// limit, not a tuning knob: it bounds how long a parked waiter can occupy
 /// one of the TRANSPORT_WORKER_COUNT transport workers before answering with
@@ -176,6 +175,11 @@ pub const SESSION_DAEMON_JOURNAL_ENTRY_CAP_ENV_NAME = "VERDE_SESSION_DAEMON_JOUR
 const TEST_SLOW_IO_ENV_NAME = "VERDE_SESSIONIZER_TEST_SLOW_IO_MS";
 /// Test-only orphan retention override; registry-internal TTLs remain fixed.
 const TEST_RETENTION_ENV_NAME = "VERDE_SESSIONIZER_TEST_RETENTION_MS";
+/// Test-only identity override, `<protocol>:<version>` (e.g. `28:0.1.130`):
+/// the daemon reports that session protocol and release in `status` and
+/// `core.status` so upgrade tests can stand up an "old" daemon from the
+/// current binary. It changes only what is reported, never behaviour.
+pub const SESSION_DAEMON_TEST_IDENTITY_ENV_NAME = "VERDE_SESSION_DAEMON_TEST_IDENTITY";
 const FX_LIFECYCLE_SOURCE = "custom:fx";
 const FX_LIFECYCLE_AGENT = "fx";
 const FX_REPORT_AGENT_METHOD = "pane.report_agent";
@@ -298,13 +302,6 @@ const ConnectRequest = union(enum) {
 fn lockStoreService(service: *StoreService) void {
     service.mutex.lock();
 }
-/// Bounded wait while an incompatible daemon drains live state before upgrade.
-const REPLACEMENT_WAIT_MS: i64 = 5 * std.time.ms_per_s;
-/// Extra grace after prepareShutdown accepts, independent of the prepare deadline.
-const REPLACEMENT_GONE_GRACE_MS: i64 = 1 * std.time.ms_per_s;
-const REPLACEMENT_POLL_MS: i64 = 50;
-const REPLACEMENT_BIND_WAIT_MS: i64 = 1 * std.time.ms_per_s;
-const LEGACY_TERMINATION_GRACE_MS: i64 = 500;
 const TERMINAL_WINSIZE_IOCTL: c_int = switch (builtin.os.tag) {
     .macos => @bitCast(@as(u32, 0x80087467)),
     .windows => 0,
@@ -633,374 +630,16 @@ fn validateResponseAndKeepAlloc(allocator: std.mem.Allocator, response: []u8, re
     return response;
 }
 
-const DaemonStatus = struct {
-    protocol_version: u32,
-    pid: ?usize = null,
-    session_count: ?usize = null,
-    chat_turn_count: ?usize = null,
-    running_session_count: ?usize = null,
-    keep_alive_turn_count: ?usize = null,
-    accepting_mutations: ?bool = null,
-    shutdown_requested: ?bool = null,
-};
-
-const PrepareShutdownResult = struct {
-    accepted: bool,
-    safe_to_exit: bool,
-    running_sessions: usize,
-    keep_alive_turns: usize,
-    shutdown_requested: bool,
-    method_missing: bool = false,
-};
-
-fn parseDaemonStatus(allocator: std.mem.Allocator, response: []const u8) ?DaemonStatus {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, response, .{}) catch return null;
-    defer parsed.deinit();
-    if (parsed.value != .object) return null;
-    const result = parsed.value.object.get("result") orelse return null;
-    if (result != .object) return null;
-    const protocol_version = jsonU32(result.object.get("protocol_version") orelse .null) orelse return null;
-    const pid = jsonUsize(result.object.get("pid") orelse .null);
-    return .{
-        .protocol_version = protocol_version,
-        .pid = pid,
-        .session_count = jsonUsize(result.object.get("session_count") orelse .null),
-        .chat_turn_count = jsonUsize(result.object.get("chat_turn_count") orelse .null),
-        .running_session_count = jsonUsize(result.object.get("running_session_count") orelse .null),
-        .keep_alive_turn_count = jsonUsize(result.object.get("keep_alive_turn_count") orelse .null),
-        .accepting_mutations = jsonBool(result.object.get("accepting_mutations") orelse .null),
-        .shutdown_requested = jsonBool(result.object.get("shutdown_requested") orelse .null),
-    };
-}
-
-fn parsePrepareShutdownResult(allocator: std.mem.Allocator, response: []const u8) ?PrepareShutdownResult {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, response, .{}) catch return null;
-    defer parsed.deinit();
-    if (parsed.value != .object) return null;
-    if (parsed.value.object.get("error")) |err_value| {
-        if (err_value == .object) {
-            const code = jsonString(err_value.object.get("code") orelse .null) orelse return null;
-            if (std.mem.eql(u8, code, "method_not_found")) {
-                return .{
-                    .accepted = false,
-                    .safe_to_exit = false,
-                    .running_sessions = 0,
-                    .keep_alive_turns = 0,
-                    .shutdown_requested = false,
-                    .method_missing = true,
-                };
-            }
-            if (std.mem.eql(u8, code, headless.registry.ERR_INVALID_STATE)) {
-                const data = err_value.object.get("data") orelse .null;
-                if (data == .object) {
-                    return .{
-                        .accepted = false,
-                        .safe_to_exit = false,
-                        .running_sessions = jsonUsize(data.object.get("running_sessions") orelse .null) orelse 0,
-                        .keep_alive_turns = jsonUsize(data.object.get("turns") orelse .null) orelse 0,
-                        .shutdown_requested = false,
-                    };
-                }
-            }
-        }
-        return null;
-    }
-    const result = parsed.value.object.get("result") orelse return null;
-    if (result != .object) return null;
-    return .{
-        .accepted = jsonBool(result.object.get("accepted") orelse .null) orelse false,
-        .safe_to_exit = jsonBool(result.object.get("safe_to_exit") orelse .null) orelse false,
-        .running_sessions = jsonUsize(result.object.get("running_sessions") orelse .null) orelse 0,
-        .keep_alive_turns = jsonUsize(result.object.get("keep_alive_turns") orelse .null) orelse 0,
-        .shutdown_requested = jsonBool(result.object.get("shutdown_requested") orelse .null) orelse false,
-    };
-}
-
-/// Ensure a protocol-compatible session daemon is reachable at `pref_path`.
-///
-/// On version mismatch, requests a prepare-for-upgrade drain instead of
-/// hard-killing while live PTYs or unconsumed/running turns exist. Replacement
-/// waits are bounded; callers get a clear error rather than a silent kill.
+/// Ensure a compatible session daemon is reachable at `pref_path`. One
+/// implementation lives in `daemon/client.zig`; this spawns `exe_path` itself
+/// (`__session-daemon`) rather than its `verde-daemon` sibling.
 pub fn ensureDaemon(allocator: std.mem.Allocator, pref_path: []const u8, exe_path: []const u8) !void {
-    var threaded = std.Io.Threaded.init_single_threaded;
-    const io = threaded.io();
-    var replacement_requested = false;
-
-    if (requestWithPeerAlloc(allocator, pref_path, "status", .{}, 0, SESSIONIZER_MAX_MESSAGE_BYTES, null)) |result| {
-        defer allocator.free(result.response);
-        if (parseDaemonStatus(allocator, result.response)) |status| {
-            if (status.protocol_version == PROTOCOL_VERSION) return;
-            replacement_requested = true;
-            try replaceIncompatibleDaemon(
-                allocator,
-                pref_path,
-                io,
-                status,
-                result.authenticated_server_process_id,
-            );
-        }
-    } else |_| {}
-
-    // The old daemon releases its endpoint lock just before the replacement
-    // tries to bind. Probe both lock and pathname briefly so that tiny release
-    // windows do not turn a graceful handoff into a 5-second unavailable retry.
-    if (replacement_requested) try waitForReplacementBindSlot(allocator, pref_path, io);
-    try spawnDaemon(allocator, exe_path);
-    var attempts: usize = 0;
-    var last_probe_error: anyerror = error.NoDaemonStatus;
-    while (attempts < 250) : (attempts += 1) {
-        if (requestAlloc(allocator, pref_path, "status", .{}, 0)) |response| {
-            defer allocator.free(response);
-            if (parseDaemonStatus(allocator, response)) |status| {
-                if (status.protocol_version == PROTOCOL_VERSION) return;
-                last_probe_error = error.IncompatibleDaemonProtocol;
-            } else {
-                last_probe_error = error.InvalidDaemonStatus;
-            }
-        } else |err| {
-            last_probe_error = err;
-        }
-        std.Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
-    }
-    log.warn(
-        "session daemon unavailable after {d} status attempts last_probe_error={s}",
-        .{ attempts, @errorName(last_probe_error) },
-    );
-    return error.SessionDaemonUnavailable;
+    return daemon_client.ensureDaemonWithOptions(allocator, pref_path, exe_path, .{ .spawn = spawnDaemon });
 }
 
-/// How a failed budgeted status probe classifies the daemon endpoint.
-const DaemonProbeOutcome = enum { busy, absent };
-
-/// A deadline expiry means something holds the endpoint but answered too
-/// slowly for the interactive budget (a daemon mid store-commit): alive but
-/// busy. Every other transport error (no socket, connect refused, reset)
-/// means nothing usable is listening.
-fn daemonProbeOutcomeFromError(err: anyerror) DaemonProbeOutcome {
-    return switch (err) {
-        error.ConnectionTimedOut => .busy,
-        else => .absent,
-    };
-}
-
-/// One status round-trip under an explicit per-request deadline. Interactive
-/// callers pass a sub-second budget; everything else keeps the shared client
-/// timeout via requestAlloc.
-fn statusProbeAlloc(allocator: std.mem.Allocator, pref_path: []const u8, timeout_ms: u32) ![]u8 {
-    var transport: RequestTransport = .{
-        .allocator = allocator,
-        .pref_path = pref_path,
-        .max_response_bytes = SESSIONIZER_MAX_MESSAGE_BYTES,
-        .response_buffer = null,
-        .timeout_ms = timeout_ms,
-    };
-    var client = headless.Client.init(allocator, &transport, RequestTransport.send);
-    var call = try client.callAllocWithId(0, "status", .{});
-    const response = call.takeResponse();
-    call.deinit(allocator);
-    return response;
-}
-
-/// Event-thread variant of `ensureDaemon` for the GUI submit path, bounded at
-/// roughly SESSIONIZER_SUBMIT_PROBE_TIMEOUT_MS so pressing Enter never freezes
-/// the UI behind a busy daemon:
-/// - Healthy status within budget: done, same as ensureDaemon's happy path.
-/// - Probe deadline expiry or an unparseable/over-capacity answer: the daemon
-///   is alive but slow. Treat it as reachable — the follow-up chat.turn.start
-///   carries its own request deadline plus idempotent lost-reply recovery, so
-///   acceptance stays unambiguous and the send is not spuriously failed.
-/// - Connect failure: daemon absent. Spawn it and wait only the remaining
-///   interactive budget; if it has not bound yet, return an error so the
-///   caller surfaces a visible retryable failure instead of blocking.
-/// - Protocol mismatch: delegate to ensureDaemon's graceful replacement path.
-///   Upgrades are rare and the drain's bounded waits outweigh the UI budget.
+/// Event-thread variant of `ensureDaemon`; see `daemon_client.ensureDaemonInteractive`.
 pub fn ensureDaemonInteractive(allocator: std.mem.Allocator, pref_path: []const u8, exe_path: []const u8) !void {
-    var threaded = std.Io.Threaded.init_single_threaded;
-    const io = threaded.io();
-    const budget_deadline_ms = nowMs() + SESSIONIZER_SUBMIT_PROBE_TIMEOUT_MS;
-
-    if (statusProbeAlloc(allocator, pref_path, SESSIONIZER_SUBMIT_PROBE_TIMEOUT_MS)) |response| {
-        defer allocator.free(response);
-        if (parseDaemonStatus(allocator, response)) |status| {
-            if (status.protocol_version == PROTOCOL_VERSION) return;
-            return ensureDaemon(allocator, pref_path, exe_path);
-        }
-        // Answered but not a status result (e.g. transport busy heartbeat):
-        // something owns the endpoint, so treat it as reachable-but-busy.
-        return;
-    } else |err| switch (daemonProbeOutcomeFromError(err)) {
-        .busy => return,
-        .absent => {},
-    }
-
-    try spawnDaemon(allocator, exe_path);
-    while (nowMs() <= budget_deadline_ms) {
-        if (statusProbeAlloc(allocator, pref_path, SESSIONIZER_SUBMIT_PROBE_TIMEOUT_MS)) |response| {
-            defer allocator.free(response);
-            if (parseDaemonStatus(allocator, response)) |status| {
-                if (status.protocol_version == PROTOCOL_VERSION) return;
-            }
-        } else |_| {}
-        std.Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
-    }
-    return error.SessionDaemonStarting;
-}
-
-/// Graceful protocol-version replacement (headless_verde.md Lifetime).
-/// v19+ drains via prepareShutdown; pre-v19 falls back to terminate+respawn.
-fn replaceIncompatibleDaemon(
-    allocator: std.mem.Allocator,
-    pref_path: []const u8,
-    io: std.Io,
-    status: DaemonStatus,
-    authenticated_server_process_id: ?u32,
-) !void {
-    const deadline_ms = nowMs() + REPLACEMENT_WAIT_MS;
-    var saw_method = false;
-    var last_running_sessions: usize = status.running_session_count orelse status.session_count orelse 0;
-    var last_keep_alive_turns: usize = status.keep_alive_turn_count orelse status.chat_turn_count orelse 0;
-
-    while (nowMs() <= deadline_ms) {
-        if (requestAlloc(allocator, pref_path, "daemon.prepareShutdown", .{}, 0)) |response| {
-            defer allocator.free(response);
-            if (parsePrepareShutdownResult(allocator, response)) |prepared| {
-                if (prepared.method_missing) {
-                    // Pre-v19: method_not_found. Do not spawn until the old
-                    // listener is gone; status counts every legacy shell.
-                    try terminateLegacyDaemon(allocator, pref_path, status, authenticated_server_process_id, io);
-                    return;
-                }
-                saw_method = true;
-                last_running_sessions = prepared.running_sessions;
-                last_keep_alive_turns = prepared.keep_alive_turns;
-                if (prepared.accepted and prepared.safe_to_exit) {
-                    // Own grace window so a late prepare accept still has time to exit.
-                    const gone_deadline_ms = nowMs() + REPLACEMENT_GONE_GRACE_MS;
-                    if (waitForDaemonGone(allocator, pref_path, io, gone_deadline_ms)) return;
-                    log.warn(
-                        "session daemon prepareShutdown accepted but process remained protocol={d} pid={?}",
-                        .{ status.protocol_version, status.pid },
-                    );
-                    return error.DaemonReplacementTimeout;
-                }
-            }
-        } else |err| {
-            // Only connect-class failures mean the endpoint is gone. Parse
-            // failures / internal_error must not trigger a doomed respawn.
-            if (isEndpointGoneError(err)) return;
-            // Transient or protocol errors: retry until deadline.
-        }
-        std.Io.sleep(io, .fromMilliseconds(REPLACEMENT_POLL_MS), .awake) catch {};
-    }
-
-    if (!saw_method) {
-        // No prepareShutdown surface observed — treat as legacy terminate+respawn.
-        try terminateLegacyDaemon(allocator, pref_path, status, authenticated_server_process_id, io);
-        return;
-    }
-    log.warn(
-        "session daemon replacement blocked live_sessions={d} keep_alive_turns={d} protocol={d}",
-        .{ last_running_sessions, last_keep_alive_turns, status.protocol_version },
-    );
-    return error.DaemonReplacementBlocked;
-}
-
-/// Historical pre-v19 replacement: terminate and authenticate that the old
-/// endpoint disappeared before ensureDaemon attempts a new bind.
-fn terminateLegacyDaemon(
-    allocator: std.mem.Allocator,
-    pref_path: []const u8,
-    status: DaemonStatus,
-    authenticated_server_process_id: ?u32,
-    io: std.Io,
-) !void {
-    if (daemonProcessIdForReplacement(builtin.os.tag, status.pid, authenticated_server_process_id)) |pid| {
-        terminateDaemonProcess(pid);
-    }
-    if (waitForDaemonGone(allocator, pref_path, io, nowMs() + LEGACY_TERMINATION_GRACE_MS)) return;
-
-    if (builtin.os.tag != .windows) {
-        if (daemonProcessIdForReplacement(builtin.os.tag, status.pid, authenticated_server_process_id)) |pid| {
-            if (legacyPidStillOwnsEndpoint(allocator, pref_path, pid)) {
-                forceTerminateDaemonProcess(pid);
-                if (waitForDaemonGone(allocator, pref_path, io, nowMs() + REPLACEMENT_GONE_GRACE_MS)) return;
-            } else {
-                log.warn("skipping legacy daemon SIGKILL pid={d}: endpoint pid verification failed", .{pid});
-            }
-        }
-    }
-    return error.LegacyDaemonTerminationTimeout;
-}
-
-fn waitForReplacementBindSlot(allocator: std.mem.Allocator, pref_path: []const u8, io: std.Io) !void {
-    if (builtin.os.tag == .windows) return;
-    const endpoint = try socketPath(allocator, pref_path);
-    defer allocator.free(endpoint);
-    const deadline_ms = nowMs() + REPLACEMENT_BIND_WAIT_MS;
-    while (nowMs() <= deadline_ms) {
-        var guard = platform_ipc.UnixEndpointGuard.acquire(allocator, io, endpoint) catch |err| switch (err) {
-            error.EndpointInUse => {
-                std.Io.sleep(io, .fromMilliseconds(REPLACEMENT_POLL_MS), .awake) catch {};
-                continue;
-            },
-            else => return err,
-        };
-        const reclaim_result = guard.reclaimStaleEndpoint();
-        guard.deinit();
-        reclaim_result catch |err| switch (err) {
-            error.EndpointInUse => {
-                std.Io.sleep(io, .fromMilliseconds(REPLACEMENT_POLL_MS), .awake) catch {};
-                continue;
-            },
-        };
-        return;
-    }
-    return error.SessionDaemonUnavailable;
-}
-
-fn legacyPidStillOwnsEndpoint(allocator: std.mem.Allocator, pref_path: []const u8, expected_pid: usize) bool {
-    const response = requestAlloc(allocator, pref_path, "status", .{}, 0) catch return false;
-    defer allocator.free(response);
-    const status = parseDaemonStatus(allocator, response) orelse return false;
-    return status.pid == expected_pid;
-}
-
-/// Connect-class errors only. A live daemon that returns parse/internal errors
-/// must not be classified as gone (would doom spawn with EndpointInUse).
-fn isEndpointGoneError(err: anyerror) bool {
-    return switch (err) {
-        error.ConnectionRefused, error.FileNotFound => true,
-        else => false,
-    };
-}
-
-/// Returns true when the endpoint is connect-gone. Non-connect errors keep the
-/// poll alive until the grace deadline because the daemon may still be exiting.
-fn waitForDaemonGone(allocator: std.mem.Allocator, pref_path: []const u8, io: std.Io, deadline_ms: i64) bool {
-    while (nowMs() <= deadline_ms) {
-        if (requestAlloc(allocator, pref_path, "status", .{}, 0)) |response| {
-            allocator.free(response);
-        } else |err| {
-            if (isEndpointGoneError(err)) return true;
-            // Still reachable but unhappy — keep waiting within the grace window.
-        }
-        std.Io.sleep(io, .fromMilliseconds(REPLACEMENT_POLL_MS), .awake) catch {};
-    }
-    return false;
-}
-
-/// Windows replacement must use the PID bound to the authenticated pipe
-/// handle. A JSON PID is only trusted on Unix, where the socket path supplies
-/// the peer boundary and there is no portable peer-PID result here.
-fn daemonProcessIdForReplacement(
-    comptime os_tag: std.Target.Os.Tag,
-    reported_process_id: ?usize,
-    authenticated_server_process_id: ?u32,
-) ?usize {
-    if (os_tag == .windows) {
-        return if (authenticated_server_process_id) |process_id| @as(usize, process_id) else null;
-    }
-    return reported_process_id;
+    return daemon_client.ensureDaemonInteractive(allocator, pref_path, exe_path);
 }
 
 /// Path to the currently running executable, used so provider hooks invoke
@@ -1190,22 +829,6 @@ pub fn daemonExecutablePath(allocator: std.mem.Allocator, exe_path: []const u8) 
         allocator.free(candidate_z);
     }
     return allocator.dupe(u8, exe_path);
-}
-
-fn terminateDaemonProcess(pid: usize) void {
-    if (builtin.os.tag == .windows) {
-        _ = windows_conpty.terminateProcessById(@intCast(pid));
-        return;
-    }
-    std.posix.kill(@intCast(pid), std.posix.SIG.TERM) catch {};
-}
-
-fn forceTerminateDaemonProcess(pid: usize) void {
-    if (builtin.os.tag == .windows) {
-        _ = windows_conpty.terminateProcessById(@intCast(pid));
-        return;
-    }
-    std.posix.kill(@intCast(pid), std.posix.SIG.KILL) catch {};
 }
 
 pub const CreateOptions = struct {
@@ -2701,6 +2324,8 @@ pub const Daemon = struct {
     idle_since_ms: ?i64 = null,
     /// null = persistent (no idle exit). Tests set VERDE_SESSION_DAEMON_IDLE_EXIT_MS.
     idle_exit_ms: ?i64 = null,
+    /// Identity reported to clients; see SESSION_DAEMON_TEST_IDENTITY_ENV_NAME.
+    reported_identity: ReportedIdentity = .{},
     /// False after a successful prepareShutdown while the daemon drains out.
     accepting_mutations: bool = true,
     /// Set only when prepareShutdown accepted a safe upgrade handoff.
@@ -2788,6 +2413,7 @@ pub const Daemon = struct {
             .instance_id = randomEphemeralHexId(allocator),
             .registry = process_registry.ProcessRegistry.init(allocator, instance_nonce) catch @panic("failed to initialize daemon process registry"),
             .idle_exit_ms = idleExitMsFromEnv(allocator),
+            .reported_identity = reportedIdentityFromEnv(allocator),
             .registry_jobs = process_registry.RegistryJobQueue.init(process_registry.REGISTRY_JOB_QUEUE_MAX) catch @panic("failed to initialize registry job queue"),
             .test_slow_io_delay_ms = slowIoDelayMsFromEnv(allocator),
             .test_retention_override_ms = retentionOverrideMsFromEnv(allocator),
@@ -5695,7 +5321,10 @@ pub const Daemon = struct {
     fn statusResponse(self: *Daemon, id_value: std.json.Value) ![]u8 {
         const keep_alive_turns = self.countKeepAliveTurns();
         return try okValueResponse(self.allocator, id_value, .{
-            .protocol_version = PROTOCOL_VERSION,
+            .protocol_version = self.reported_identity.protocol_version,
+            // Release identity (protocol 29+): newer clients replace an older
+            // release even when the protocol did not change.
+            .server_version = self.reported_identity.version(),
             .pid = platform_runtime.processId(),
             .session_count = self.sessions.items.len,
             .chat_turn_count = self.chat_turns.items.len,
@@ -5806,9 +5435,9 @@ pub const Daemon = struct {
         const ctx: headless.Context = .{
             .runtime_id = self.runtime_id,
             .instance_id = self.instance_id,
-            .server_version = build_options.version,
+            .server_version = self.reported_identity.version(),
             .pid = platform_runtime.processId(),
-            .sessionizer_protocol_version = PROTOCOL_VERSION,
+            .sessionizer_protocol_version = self.reported_identity.protocol_version,
             .session_count = self.sessions.items.len,
             .chat_turn_count = self.chat_turns.items.len,
             .store_ready = store_ready,
@@ -14545,6 +14174,55 @@ fn idleExitMsFromEnv(allocator: std.mem.Allocator) ?i64 {
     const parsed = std.fmt.parseInt(i64, trimmed, 10) catch return null;
     if (parsed < 0) return null;
     return parsed;
+}
+
+/// Session protocol and release this daemon reports to clients.
+const ReportedIdentity = struct {
+    protocol_version: u32 = PROTOCOL_VERSION,
+    version_bytes: [32]u8 = undefined,
+    version_len: u8 = 0,
+
+    fn version(self: *const ReportedIdentity) []const u8 {
+        if (self.version_len == 0) return build_options.version;
+        return self.version_bytes[0..self.version_len];
+    }
+
+    /// Parses `<protocol>:<version>`; null for anything malformed.
+    fn parse(text: []const u8) ?ReportedIdentity {
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        const colon = std.mem.indexOfScalar(u8, trimmed, ':') orelse return null;
+        const protocol_version = std.fmt.parseInt(u32, trimmed[0..colon], 10) catch return null;
+        const release = trimmed[colon + 1 ..];
+        if (release.len == 0 or release.len > 32) return null;
+        var identity: ReportedIdentity = .{ .protocol_version = protocol_version };
+        @memcpy(identity.version_bytes[0..release.len], release);
+        identity.version_len = @intCast(release.len);
+        return identity;
+    }
+};
+
+fn reportedIdentityFromEnv(allocator: std.mem.Allocator) ReportedIdentity {
+    const environ: std.process.Environ = if (builtin.os.tag == .windows)
+        .{ .block = .global }
+    else
+        .{ .block = .{ .slice = std.mem.span(std.c.environ) } };
+    const raw = environ.getAlloc(allocator, SESSION_DAEMON_TEST_IDENTITY_ENV_NAME) catch return .{};
+    defer allocator.free(raw);
+    const identity = ReportedIdentity.parse(raw) orelse return .{};
+    log.warn("test identity override active: reporting protocol {d} release {s}", .{ identity.protocol_version, identity.version() });
+    return identity;
+}
+
+test "reported identity override parses protocol and release" {
+    const identity = ReportedIdentity.parse(" 28:0.1.130\n").?;
+    try std.testing.expectEqual(@as(u32, 28), identity.protocol_version);
+    try std.testing.expectEqualStrings("0.1.130", identity.version());
+    try std.testing.expect(ReportedIdentity.parse("28") == null);
+    try std.testing.expect(ReportedIdentity.parse("x:0.1.130") == null);
+    try std.testing.expect(ReportedIdentity.parse("28:") == null);
+    const default: ReportedIdentity = .{};
+    try std.testing.expectEqual(PROTOCOL_VERSION, default.protocol_version);
+    try std.testing.expectEqualStrings(build_options.version, default.version());
 }
 
 fn slowIoDelayMsFromEnv(allocator: std.mem.Allocator) u64 {

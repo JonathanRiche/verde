@@ -8,6 +8,7 @@
 import { batch, createEffect, createMemo, createSignal, on, untrack } from 'solid-js'
 
 import { unwrapResult } from './live'
+import { DAEMON_UPDATE_NEEDED, isUnknownMethod } from './daemon_update'
 import type { RpcEnvelope } from './types'
 
 export type Ownership = 'mine' | 'shared' | 'unclear' | 'unassigned'
@@ -841,11 +842,9 @@ export function prOutcomeTitle(pr: Pick<PullRequest, 'number' | 'draft'>, existi
 }
 
 /// The daemon's one-line message for each pull request error, verbatim; an
-/// older daemon without `git.changes.pr_*` asks for a restart.
+/// older daemon without `git.changes.pr_*` says it needs the updated service.
 export function prErrorText(code: string | undefined, message: string | undefined): string {
-  if (code === 'method_not_found' || code === 'unknown_method' || code === 'unsupported') {
-    return 'Restart Verde to open pull requests (the running daemon is older than this app).'
-  }
+  if (isUnknownMethod(code)) return DAEMON_UPDATE_NEEDED
   return message || 'Could not reach GitHub.'
 }
 

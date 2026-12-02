@@ -96,6 +96,7 @@ test {
     _ = @import("state/workspace_changes_controller.zig");
     _ = @import("state/diff_comment.zig");
     _ = @import("state/issue_controller.zig");
+    _ = @import("state/daemon_upgrade_controller.zig");
     _ = @import("ui/commit_sheet.zig");
     _ = @import("ui/workspace_strip.zig");
     _ = @import("ui/workspace_identity.zig");

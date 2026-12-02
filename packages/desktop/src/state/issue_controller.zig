@@ -17,6 +17,7 @@ const loop_wakeup = @import("loop_wakeup");
 const platform_runtime = @import("platform_runtime");
 const headless = @import("headless");
 const daemon_client = @import("../daemon/client.zig");
+const daemon_features = @import("../daemon/features.zig");
 pub const issue_context = @import("verde_remote").issue_context;
 
 const proto = headless.issue_protocol;
@@ -699,6 +700,7 @@ pub const State = struct {
                 const silent = chip.silent and silentDropCode(result.err_code);
                 _ = self.removeChip(chip_id);
                 if (silent) return .dropped;
+                if (isUnknownMethod(result.err_code)) return .{ .failed = daemon_features.UPDATE_NEEDED_REASON };
                 return .{ .failed = result.err_message orelse "Could not load that issue." };
             },
         }
@@ -878,7 +880,9 @@ pub const State = struct {
                 picker.loading = false;
                 picker.clearError();
                 picker.err_code = if (result.err_code) |value| page.dupe(u8, value) catch null else null;
-                picker.err_message = page.dupe(u8, result.err_message orelse "Could not load issues.") catch null;
+                // A daemon that predates issues answers with the bare method name.
+                const message = if (isUnknownMethod(result.err_code)) daemon_features.UPDATE_NEEDED_REASON else result.err_message orelse "Could not load issues.";
+                picker.err_message = page.dupe(u8, message) catch null;
                 return .failed;
             },
         }
@@ -1133,8 +1137,25 @@ pub fn attachIssueToCurrentChat(self: anytype, reference: []const u8, root: ?[]c
     return attachIssueToThread(self, ids.workspace_id, ids.local_thread_id, reference, root, silent);
 }
 
+/// Null while the attached daemon serves issue intake.
+pub fn issuesUnavailableReason(self: anytype) ?[]const u8 {
+    const availability = daemon_features.current();
+    if (availability.known) {
+        // The capability list is authoritative, including after an upgrade
+        // re-enables what an earlier `method_not_found` turned off.
+        const reason = availability.unavailableReason(.issues);
+        if (reason == null) self.issues.disabled = false;
+        return reason;
+    }
+    return if (self.issues.disabled) daemon_features.UPDATE_NEEDED_REASON else null;
+}
+
 pub fn attachIssueToThread(self: anytype, workspace_id: []const u8, local_thread_id: []const u8, reference: []const u8, root: ?[]const u8, silent: bool) bool {
     const state = &self.issues;
+    if (issuesUnavailableReason(self)) |reason| {
+        if (!silent) self.setSidebarNotice(reason);
+        return false;
+    }
     const trimmed = std.mem.trim(u8, reference, " \t\r\n");
     if (trimmed.len == 0 or trimmed.len > proto.MAX_REFERENCE_BYTES) return false;
     const chip_id = state.addChip(workspace_id, local_thread_id, trimmed, root, silent) catch |err| {
@@ -1492,6 +1513,14 @@ test "issue list answers apply latest-wins and fall back from assigned to open o
     try testing.expectEqual(ListOutcome.failed, state.applyList(failing, "", &failure));
     try testing.expectEqualStrings("Sign in to GitHub.", state.picker.err_message.?);
     try testing.expect(errorNeedsSettings(state.picker.err_code));
+
+    // An older daemon answers with the bare method name; show the reason.
+    const unknown = state.beginList();
+    var old_daemon: Result = .{};
+    defer old_daemon.deinit();
+    old_daemon.setError("method_not_found", "issue.list");
+    try testing.expectEqual(ListOutcome.failed, state.applyList(unknown, "", &old_daemon));
+    try testing.expectEqualStrings(daemon_features.UPDATE_NEEDED_REASON, state.picker.err_message.?);
 
     const search = state.beginList();
     var found: Result = .{ .payload = .{ .list = try testList(2, true) } };

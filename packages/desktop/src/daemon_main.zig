@@ -1721,6 +1721,9 @@ fn commandErrorMessage(err: anyerror) []const u8 {
         error.IncompatibleConnectProtocol => "daemon Connect protocol is incompatible",
         error.InvalidAccessResponse => "daemon returned an invalid access administration response",
         error.CapabilityUnavailable => "daemon does not support this command",
+        // Downgrade after an upgrade migrated the store. Nothing was opened
+        // for writing; the data stays for the newer Verde.
+        error.SchemaTooNew, error.DatabaseSchemaTooNew => "a newer Verde upgraded this data and this older version cannot open it (nothing was changed); install the newer Verde again to use it",
         error.RemoteError => "daemon rejected the request",
         else => @errorName(err),
     };
@@ -2123,6 +2126,7 @@ test {
     _ = @import("terminal/program_status.zig");
     _ = @import("compile_tests/windows_conpty.zig");
     _ = @import("daemon/client.zig");
+    _ = @import("daemon/features.zig");
     _ = @import("daemon/chat_links.zig");
     _ = @import("daemon/companions.zig");
     _ = @import("daemon/schedules.zig");

@@ -143,6 +143,10 @@ fn dispatchArgs(allocator: std.mem.Allocator, io: std.Io, argv: []const []const 
         try handleSchedule(allocator, out, io, parsed.rest);
         return .handled;
     }
+    if (std.mem.eql(u8, parsed.command, "daemon")) {
+        try handleDaemon(allocator, out, argv[0], parsed.rest);
+        return .handled;
+    }
     if (std.mem.eql(u8, parsed.command, "live")) {
         try handleLive(allocator, out, io, parsed.rest);
         return .handled;
@@ -211,6 +215,7 @@ fn printHelp(out: output.Output) !void {
         \\  verde integrations <command>  Inspect optional provider hook support
         \\  verde session <command>       Manage persistent terminal sessions
         \\  verde core <command>          Query the session daemon headless core
+        \\  verde daemon <command>        Show or restart the background service (session daemon)
         \\  verde schedule <command>      Manage scheduled tasks (prompts sent later or on a repeat)
         \\  verde live <command>          Talk to the running app
         \\  verde lease run -- <command>  Run a build/install under a workspace lease: waits in line,
@@ -276,6 +281,11 @@ fn printHelp(out: output.Output) !void {
         \\  capabilities [--json]
         \\  snapshot [--scope <store|workspaces|registry|sessions|turns|config>]... [--json]
         \\  changes [--cursor <seq>] [--wait-ms <ms>] [--topic <topic>]... [--json]
+        \\
+        \\Daemon commands:
+        \\  status [--json]               Running background service and whether it waits to upgrade
+        \\  restart [--force] [--json]    Restart it now if idle; --force first ends running
+        \\                                terminal sessions, chat turns and managed processes
         \\
         \\Live commands:
         \\  status [--json]
@@ -419,6 +429,7 @@ fn printCapabilities(allocator: std.mem.Allocator, out: output.Output, json: boo
             .session = spec.session_commands[0..],
             .schedule = spec.schedule_commands[0..],
             .core = CORE_COMMANDS[0..],
+            .daemon = spec.daemon_commands[0..],
             .live = spec.live_capabilities[0..],
             .completion = spec.shells[0..],
             .encodings = spec.encodings[0..],
@@ -4572,6 +4583,127 @@ fn ensureSessionDaemon(allocator: std.mem.Allocator, io: std.Io, exe_path: []con
     const pref_path = try prefPath(allocator);
     defer allocator.free(pref_path);
     try daemon_client.ensureDaemon(allocator, pref_path, exe_path);
+}
+
+const DaemonStatusJson = struct {
+    running: bool,
+    pid: ?usize = null,
+    protocol_version: ?u32 = null,
+    server_version: ?[]const u8 = null,
+    client_protocol_version: u32 = daemon_client.PROTOCOL_VERSION,
+    client_version: []const u8 = VERSION,
+    running_sessions: ?usize = null,
+    running_turns: ?usize = null,
+    /// True when this Verde would replace the running daemon (older release
+    /// or different protocol); it does so once that daemon's work ends.
+    upgrade_pending: bool = false,
+};
+
+/// `verde daemon status|restart`: the CLI side of deferred daemon upgrades.
+fn handleDaemon(allocator: std.mem.Allocator, out: output.Output, exe_path: []const u8, argv: []const []const u8) !void {
+    const command = args.positional(argv, 0) orelse {
+        try out.stderr("missing daemon command (status, restart)\n", .{});
+        std.process.exit(2);
+    };
+    const json = args.hasFlag(argv, "--json");
+    const pref_path = try prefPath(allocator);
+    defer allocator.free(pref_path);
+
+    if (std.mem.eql(u8, command, "status")) {
+        const status = try daemonStatusJsonAlloc(allocator, pref_path);
+        defer if (status.server_version) |value| allocator.free(value);
+        if (json) return out.jsonValue(allocator, .{ .ok = true, .result = status });
+        if (!status.running) return out.stdout("background service: not running\n", .{});
+        try out.stdout("background service: pid {d}, release {s}, protocol {d}; {d} terminal sessions, {d} running turns\n", .{
+            status.pid orelse 0,
+            status.server_version orelse "unknown (before 0.1.131)",
+            status.protocol_version orelse 0,
+            status.running_sessions orelse 0,
+            status.running_turns orelse 0,
+        });
+        if (status.upgrade_pending) try out.stdout(
+            "this Verde is {s} (protocol {d}): the background service upgrades when its terminals and turns finish, or run `verde daemon restart --force`\n",
+            .{ VERSION, daemon_client.PROTOCOL_VERSION },
+        );
+        return;
+    }
+    if (std.mem.eql(u8, command, "restart")) {
+        const force = args.hasFlag(argv, "--force");
+        const report = daemon_client.restartDaemon(allocator, pref_path, exe_path, .{ .force = force }) catch |err| {
+            if (json) {
+                try out.jsonValue(allocator, .{ .ok = false, .@"error" = .{ .code = "restart_failed", .message = @errorName(err) } });
+            } else {
+                try out.stderr("could not restart the background service: {s}\n", .{@errorName(err)});
+            }
+            std.process.exit(1);
+        };
+        const blocking = report.blocking;
+        if (json) {
+            try out.jsonValue(allocator, .{
+                .ok = report.restarted,
+                .result = .{
+                    .restarted = report.restarted,
+                    .forced = force,
+                    .previous_pid = report.previous_pid,
+                    .previous_protocol_version = report.previous_protocol,
+                    .previous_server_version = report.previous_version.slice(),
+                    .ended_sessions = report.ended_sessions,
+                    .cancelled_turns = report.cancelled_turns,
+                    .stopped_managed_processes = report.stopped_processes,
+                    .still_running = .{
+                        .terminal_sessions = blocking.running_sessions,
+                        .turns = blocking.keep_alive_turns,
+                        .managed_processes = blocking.managed_processes,
+                    },
+                },
+            });
+            if (!report.restarted) std.process.exit(1);
+            return;
+        }
+        if (report.restarted) {
+            if (report.previous_pid == null) return out.stdout("background service started\n", .{});
+            return out.stdout("background service restarted (ended {d} terminal sessions, {d} turns)\n", .{ report.ended_sessions, report.cancelled_turns });
+        }
+        if (force) {
+            try out.stderr("background service did not stop in time; still running: {d} terminal sessions, {d} turns, {d} managed processes\n", .{
+                blocking.running_sessions, blocking.keep_alive_turns, blocking.managed_processes,
+            });
+        } else {
+            try out.stderr(
+                "background service is busy: {d} terminal sessions, {d} running turns, {d} managed processes.\nIt restarts by itself when they finish. To end them now and restart: verde daemon restart --force\n",
+                .{ blocking.running_sessions, blocking.keep_alive_turns, blocking.managed_processes },
+            );
+        }
+        std.process.exit(1);
+    }
+    try out.stderr("unknown daemon command: {s}\n", .{command});
+    std.process.exit(2);
+}
+
+fn daemonStatusJsonAlloc(allocator: std.mem.Allocator, pref_path: []const u8) !DaemonStatusJson {
+    const response = daemon_client.requestAlloc(allocator, pref_path, "status", .{}, 0) catch return .{ .running = false };
+    defer allocator.free(response);
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, response, .{}) catch return .{ .running = false };
+    defer parsed.deinit();
+    const result = if (parsed.value == .object) parsed.value.object.get("result") orelse return .{ .running = false } else return .{ .running = false };
+    if (result != .object) return .{ .running = false };
+    const field = struct {
+        fn int(object: std.json.ObjectMap, name: []const u8) ?usize {
+            const value = object.get(name) orelse return null;
+            return if (value == .integer and value.integer >= 0) @intCast(value.integer) else null;
+        }
+    };
+    const protocol: ?u32 = if (field.int(result.object, "protocol_version")) |value| @intCast(@min(value, std.math.maxInt(u32))) else null;
+    const version: ?[]const u8 = if (result.object.get("server_version")) |value| if (value == .string) value.string else null else null;
+    return .{
+        .running = true,
+        .pid = field.int(result.object, "pid"),
+        .protocol_version = protocol,
+        .server_version = if (version) |text| try allocator.dupe(u8, text) else null,
+        .running_sessions = field.int(result.object, "running_session_count"),
+        .running_turns = field.int(result.object, "keep_alive_turn_count"),
+        .upgrade_pending = if (protocol) |value| daemon_client.replacementReason(daemon_client.PROTOCOL_VERSION, VERSION, value, version) != null else false,
+    };
 }
 
 fn sessionIdForNewCommand(allocator: std.mem.Allocator, argv: []const []const u8) ![]u8 {

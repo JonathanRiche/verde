@@ -15,6 +15,8 @@ const platform_ipc = @import("platform/ipc.zig");
 const platform_paths = @import("platform_paths");
 const platform_runtime = @import("platform_runtime");
 const sessionizer = @import("terminal/sessionizer.zig");
+const daemon_client = @import("daemon/client.zig");
+const db_schema = @import("db/schema.zig");
 const mcp_http = @import("mcp/http_server.zig");
 const transcript_apply = @import("chat/transcript_apply.zig");
 const zqlite = @import("zqlite");
@@ -213,6 +215,14 @@ pub fn main(init: std.process.Init) !void {
 
     const scenario = currentEnviron().getAlloc(allocator, "VERDE_IT_SCENARIO") catch null;
     defer if (scenario) |value| allocator.free(value);
+    if (scenario) |value| if (std.mem.eql(u8, value, "upgrade")) {
+        if (posix_pty_supported) {
+            try runDaemonUpgradeDeferredScenario(allocator, io);
+            try runDaemonForcedRestartMigrationScenario(allocator, io);
+        }
+        std.debug.print("headless-daemon-it: upgrade scenarios ok\n", .{});
+        return;
+    };
     if (scenario) |value| if (std.mem.eql(u8, value, "orchestration")) {
         try runChatOrchestrationScenario(allocator, io);
         return;
@@ -344,6 +354,8 @@ pub fn main(init: std.process.Init) !void {
         try runLifecycleGracefulReplaceWithTransfer(allocator, io);
         // P3: version-skew blocked replacement with live PTY is read-only, no writer fallback.
         try version_skew_blocked_replacement_is_read_only_without_fallback(allocator, io);
+        try runDaemonUpgradeDeferredScenario(allocator, io);
+        try runDaemonForcedRestartMigrationScenario(allocator, io);
         try runLifecycleIdleExitOverride(allocator, io);
     }
     std.debug.print("headless-daemon-it: ok\n", .{});
@@ -475,6 +487,11 @@ const IsolatedDaemonOptions = struct {
     /// When set, maps to `VERDE_SESSION_DAEMON_JOURNAL_ENTRY_CAP` so the M5-P2
     /// overflow scenario can force change-journal eviction with few entries.
     journal_entry_cap: ?[]const u8 = null,
+    /// `<protocol>:<release>` reported by the daemon (an "old" daemon for
+    /// upgrade scenarios); maps to VERDE_SESSION_DAEMON_TEST_IDENTITY.
+    test_identity: ?[]const u8 = null,
+    /// Show the daemon's stderr in the IT output (startup failures).
+    inherit_stderr: bool = false,
 };
 
 fn spawnIsolatedDaemon(
@@ -544,6 +561,12 @@ fn spawnIsolatedDaemonWithOptions(
     if (options.chat_stub) try env_map.put(sessionizer.SESSION_DAEMON_CHAT_STUB_ENV_NAME, "1");
     if (options.chat_commit_fault) |value| try env_map.put(sessionizer.SESSION_DAEMON_CHAT_COMMIT_FAULT_ENV_NAME, value);
     if (options.journal_entry_cap) |value| try env_map.put(sessionizer.SESSION_DAEMON_JOURNAL_ENTRY_CAP_ENV_NAME, value);
+    if (options.test_identity) |value| {
+        try env_map.put(sessionizer.SESSION_DAEMON_TEST_IDENTITY_ENV_NAME, value);
+    } else {
+        // Never let an identity override leak from the parent environment.
+        _ = env_map.swapRemove(sessionizer.SESSION_DAEMON_TEST_IDENTITY_ENV_NAME);
+    }
 
     // Bind the child to the same isolated endpoint the parent uses.
     const endpoint = try isolationEndpoint(allocator, pref_path);
@@ -563,7 +586,7 @@ fn spawnIsolatedDaemonWithOptions(
             &.{ self_exe, "--daemon", pref_path, "--parent-pid", parent_pid_arg },
         .stdin = .ignore,
         .stdout = .ignore,
-        .stderr = .ignore,
+        .stderr = if (options.inherit_stderr) .inherit else .ignore,
         .environ_map = &env_map,
     });
     errdefer child.kill(io);
@@ -10815,6 +10838,245 @@ fn version_skew_blocked_replacement_is_read_only_without_fallback(allocator: std
 
     const kill_response = try sessionizer.requestAlloc(allocator, pref_path, "session.kill", .{ .id = session_id }, 4);
     defer allocator.free(kill_response);
+}
+
+/// Spawn hook for upgrade scenarios: `daemon_client` spawns "this build's"
+/// daemon through it, so the replacement is an isolated IT daemon (current
+/// identity) instead of a `verde-daemon` sibling. Spawn hooks take no
+/// context, hence the file-level state; one scenario uses it at a time.
+const UpgradeSpawn = struct {
+    var io: std.Io = undefined;
+    var allocator: std.mem.Allocator = undefined;
+    var self_exe: []const u8 = "";
+    var pref_path: []const u8 = "";
+    var child: ?std.process.Child = null;
+    var count: usize = 0;
+
+    fn install(it_allocator: std.mem.Allocator, it_io: std.Io, exe: []const u8, pref: []const u8) void {
+        allocator = it_allocator;
+        io = it_io;
+        self_exe = exe;
+        pref_path = pref;
+        child = null;
+        count = 0;
+        daemon_client.resetUpgradeStateForTesting();
+    }
+
+    fn spawn(_: std.mem.Allocator, _: []const u8) anyerror!void {
+        count += 1;
+        child = try spawnIsolatedDaemonWithOptions(allocator, io, self_exe, pref_path, .{ .inherit_stderr = true });
+    }
+
+    fn teardown() void {
+        if (child) |*spawned| spawned.kill(io);
+        child = null;
+        daemon_client.resetUpgradeStateForTesting();
+    }
+};
+
+fn upgradeStatusProtocol(allocator: std.mem.Allocator, pref_path: []const u8) !u32 {
+    const response = try sessionizer.requestAlloc(allocator, pref_path, "status", .{}, 0);
+    defer allocator.free(response);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, response, .{});
+    defer parsed.deinit();
+    const result = parsed.value.object.get("result") orelse return error.UpgradeStatusMissing;
+    const protocol = result.object.get("protocol_version") orelse return error.UpgradeStatusMissing;
+    if (protocol != .integer) return error.UpgradeStatusMissing;
+    return @intCast(protocol.integer);
+}
+
+fn createUpgradeTestSession(allocator: std.mem.Allocator, pref_path: []const u8, session_id: []const u8) !void {
+    const create = try sessionizer.requestAlloc(allocator, pref_path, "session.create", .{
+        .id = session_id,
+        .cwd = pref_path,
+        .command = &[_][]const u8{"/bin/cat"},
+        .cols = sessionizer.DEFAULT_COLS,
+        .rows = sessionizer.DEFAULT_ROWS,
+    }, 1);
+    defer allocator.free(create);
+    if (std.mem.indexOf(u8, create, "\"error\"") != null) return error.UpgradeSessionCreateFailed;
+}
+
+/// A new client meets an old daemon (protocol 28 / v0.1.130 identity) that
+/// runs a live PTY: the drain is refused, the client keeps using the old
+/// daemon for chat sends, state saves, terminal attach and repeated calls
+/// without stalls, and the next due check after the PTY ends upgrades it.
+fn runDaemonUpgradeDeferredScenario(allocator: std.mem.Allocator, io: std.Io) !void {
+    if (comptime !posix_pty_supported) return;
+    const pref_path = try makePrefPath(allocator, "upgrade-deferred");
+    defer allocator.free(pref_path);
+    defer std.Io.Dir.cwd().deleteTree(io, pref_path) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, pref_path);
+    var isolation = try EndpointIsolation.install(allocator, pref_path);
+    defer isolation.deinit(allocator);
+    const self_exe = try std.process.executablePathAlloc(io, allocator);
+    defer allocator.free(self_exe);
+
+    var old = try spawnIsolatedDaemonWithOptions(allocator, io, self_exe, pref_path, .{
+        .test_identity = "28:0.1.130",
+        .chat_stub = true,
+    });
+    var old_alive = true;
+    defer if (old_alive) old.kill(io);
+    UpgradeSpawn.install(allocator, io, self_exe, pref_path);
+    defer UpgradeSpawn.teardown();
+    const ensure_options: daemon_client.EnsureOptions = .{ .spawn = UpgradeSpawn.spawn };
+
+    const session_id = "verde:headless-it:upgrade-deferred";
+    try createUpgradeTestSession(allocator, pref_path, session_id);
+
+    // Blocked replacement: success, no spawn, no 5 s stall, PTY untouched.
+    const started = daemon_client.nowMs();
+    try daemon_client.ensureDaemonWithOptions(allocator, pref_path, self_exe, ensure_options);
+    if (daemon_client.nowMs() - started > 2_000) return error.UpgradeBlockedEnsureStalled;
+    if (UpgradeSpawn.count != 0) return error.UpgradeBlockedSpawned;
+    const pending = daemon_client.pendingUpgrade(pref_path) orelse return error.UpgradeBlockedNotRemembered;
+    if (pending.daemon_protocol != 28 or pending.blocking.running_sessions == 0) return error.UpgradeBlockedWrongNotice;
+    if (try upgradeStatusProtocol(allocator, pref_path) != 28) return error.UpgradeBlockedOldDaemonGone;
+
+    // Repeated calls (CLI commands, storage flushes, Enter) are one round trip.
+    const repeat_started = daemon_client.nowMs();
+    for (0..10) |_| try daemon_client.ensureDaemonWithOptions(allocator, pref_path, self_exe, ensure_options);
+    try daemon_client.ensureDaemonInteractive(allocator, pref_path, self_exe);
+    if (daemon_client.nowMs() - repeat_started > 1_500) return error.UpgradeBlockedRepeatedStall;
+
+    var decode_arena = std.heap.ArenaAllocator.init(allocator);
+    defer decode_arena.deinit();
+    var transport: sessionizer.HeadlessTransport = .{ .allocator = decode_arena.allocator(), .pref_path = pref_path };
+    var client = sessionizer.headlessClient(decode_arena.allocator(), &transport);
+
+    // State save path: a store mutation on the old daemon (writes not paused).
+    var register_parsed = try client.call(headless.registry.METHOD_DAEMON_CLIENT_REGISTER, .{ .persistent = false });
+    defer register_parsed.deinit();
+    const client_id = (try client.decodeClientRegister(&register_parsed)).client_id;
+    const upsert_request: headless.store.WorkspaceUpsertRequest = .{
+        .mutation = .{ .request_key = "upgrade-ws", .client_id = client_id },
+        .workspace = .{ .workspace_id = "upgrade-ws", .label = "Upgrade", .path = pref_path },
+    };
+    var upsert = try client.call(headless.store.METHOD_WORKSPACE_UPSERT, upsert_request);
+    defer upsert.deinit();
+    if (!upsert.response.isOk()) return error.UpgradeBlockedStoreWriteFailed;
+
+    // Chat send path: a turn starts, completes durably and is consumed.
+    try startStubChatTurn(&client, "turn-upgrade-1", "upgrade-ws", "thread-upgrade", pref_path, "hello old daemon", "user-upgrade-1");
+    try waitChatTurnTerminal(io, &client, "turn-upgrade-1", true);
+    try consumeChatTurn(&client, "turn-upgrade-1");
+
+    // Terminal attach path.
+    {
+        const attach = try sessionizer.requestAlloc(allocator, pref_path, "session.attach", .{ .id = session_id, .label = "upgrade-it" }, 2);
+        defer allocator.free(attach);
+        if (std.mem.indexOf(u8, attach, "\"attach_id\"") == null) return error.UpgradeBlockedAttachFailed;
+    }
+    if (UpgradeSpawn.count != 0) return error.UpgradeBlockedSpawned;
+
+    // Due re-check while the PTY still runs: refused again, still usable.
+    daemon_client.expireUpgradeRecheckForTesting();
+    try daemon_client.ensureDaemonWithOptions(allocator, pref_path, self_exe, ensure_options);
+    if (daemon_client.pendingUpgrade(pref_path) == null or UpgradeSpawn.count != 0) return error.UpgradeRecheckWhileBusy;
+
+    // The PTY ends; the next due check drains the old daemon and starts ours.
+    {
+        const kill_response = try sessionizer.requestAlloc(allocator, pref_path, "session.kill", .{ .id = session_id }, 3);
+        defer allocator.free(kill_response);
+    }
+    daemon_client.expireUpgradeRecheckForTesting();
+    try daemon_client.ensureDaemonWithOptions(allocator, pref_path, self_exe, ensure_options);
+    if (UpgradeSpawn.count != 1) return error.UpgradeDidNotReplace;
+    if (daemon_client.pendingUpgrade(pref_path) != null) return error.UpgradeNoticeNotCleared;
+    if (try upgradeStatusProtocol(allocator, pref_path) != sessionizer.PROTOCOL_VERSION) return error.UpgradeReplacementWrongProtocol;
+    old_alive = false;
+    _ = old.wait(io) catch {};
+
+    // The state written on the old daemon is still there for the new one.
+    const db_path = try std.fs.path.join(allocator, &.{ pref_path, "state.sqlite" });
+    defer allocator.free(db_path);
+    const db_path_z = try allocator.dupeZ(u8, db_path);
+    defer allocator.free(db_path_z);
+    var ro = try zqlite.open(db_path_z, zqlite.OpenFlags.ReadOnly | zqlite.OpenFlags.EXResCode);
+    defer ro.close();
+    var row = (try ro.row("select count(*) from workspaces where workspace_id = 'upgrade-ws'", .{})) orelse return error.UpgradeLostState;
+    defer row.deinit();
+    if (row.int(0) != 1) return error.UpgradeLostState;
+}
+
+/// An explicit forced restart ends the old daemon's PTY and starts this
+/// build's daemon on the same store with its data intact; without force it
+/// only reports what blocks it. (The 18 -> 20 schema migration itself is
+/// pinned by the daemon-test store tests: a genuine schema-18 store with a
+/// matching runtime identity can only come from an old binary.)
+fn runDaemonForcedRestartMigrationScenario(allocator: std.mem.Allocator, io: std.Io) !void {
+    if (comptime !posix_pty_supported) return;
+    const pref_path = try makePrefPath(allocator, "upgrade-forced");
+    defer allocator.free(pref_path);
+    defer std.Io.Dir.cwd().deleteTree(io, pref_path) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, pref_path);
+    var isolation = try EndpointIsolation.install(allocator, pref_path);
+    defer isolation.deinit(allocator);
+    const self_exe = try std.process.executablePathAlloc(io, allocator);
+    defer allocator.free(self_exe);
+    var old = try spawnIsolatedDaemonWithOptions(allocator, io, self_exe, pref_path, .{
+        .test_identity = "28:0.1.130",
+        .inherit_stderr = true,
+    });
+    var old_alive = true;
+    defer if (old_alive) old.kill(io);
+    UpgradeSpawn.install(allocator, io, self_exe, pref_path);
+    defer UpgradeSpawn.teardown();
+    const restart_options: daemon_client.RestartOptions = .{ .ensure = .{ .spawn = UpgradeSpawn.spawn }, .timeout_ms = 20_000 };
+
+    // Durable state written through the old daemon.
+    {
+        var decode_arena = std.heap.ArenaAllocator.init(allocator);
+        defer decode_arena.deinit();
+        var transport: sessionizer.HeadlessTransport = .{ .allocator = decode_arena.allocator(), .pref_path = pref_path };
+        var client = sessionizer.headlessClient(decode_arena.allocator(), &transport);
+        var register_parsed = try client.call(headless.registry.METHOD_DAEMON_CLIENT_REGISTER, .{ .persistent = false });
+        defer register_parsed.deinit();
+        const client_id = (try client.decodeClientRegister(&register_parsed)).client_id;
+        const request: headless.store.WorkspaceUpsertRequest = .{
+            .mutation = .{ .request_key = "forced-ws", .client_id = client_id },
+            .workspace = .{ .workspace_id = "forced-ws", .label = "Kept", .path = pref_path },
+        };
+        var upsert = try client.call(headless.store.METHOD_WORKSPACE_UPSERT, request);
+        defer upsert.deinit();
+        if (!upsert.response.isOk()) return error.UpgradeForcedSeedFailed;
+    }
+
+    const session_id = "verde:headless-it:upgrade-forced";
+    try createUpgradeTestSession(allocator, pref_path, session_id);
+
+    const refused = try daemon_client.restartDaemon(allocator, pref_path, self_exe, restart_options);
+    if (refused.restarted or refused.blocking.running_sessions == 0) return error.UpgradeRestartNotRefused;
+    if (UpgradeSpawn.count != 0) return error.UpgradeRestartSpawnedWhileRefused;
+    if (try upgradeStatusProtocol(allocator, pref_path) != 28) return error.UpgradeRestartEndedOldDaemon;
+
+    var forced_options = restart_options;
+    forced_options.force = true;
+    const forced = try daemon_client.restartDaemon(allocator, pref_path, self_exe, forced_options);
+    if (!forced.restarted) return error.UpgradeForcedRestartFailed;
+    if (forced.ended_sessions != 1) return error.UpgradeForcedRestartSessionCount;
+    if (UpgradeSpawn.count != 1) return error.UpgradeForcedRestartSpawnCount;
+    if (try upgradeStatusProtocol(allocator, pref_path) != sessionizer.PROTOCOL_VERSION) return error.UpgradeForcedWrongProtocol;
+    old_alive = false;
+    _ = old.wait(io) catch {};
+
+    const db_path = try std.fs.path.join(allocator, &.{ pref_path, "state.sqlite" });
+    defer allocator.free(db_path);
+    const db_path_z = try allocator.dupeZ(u8, db_path);
+    defer allocator.free(db_path_z);
+    var ro = try zqlite.open(db_path_z, zqlite.OpenFlags.ReadOnly | zqlite.OpenFlags.EXResCode);
+    defer ro.close();
+    {
+        var version = (try ro.row("pragma user_version", .{})) orelse return error.UpgradeMigrationMissingVersion;
+        defer version.deinit();
+        if (version.int(0) != db_schema.MAX_SUPPORTED_VERSION) return error.UpgradeStoreWrongVersion;
+    }
+    {
+        var row = (try ro.row("select label from workspaces where workspace_id = 'forced-ws'", .{})) orelse return error.UpgradeForcedLostData;
+        defer row.deinit();
+        if (!std.mem.eql(u8, row.text(0), "Kept")) return error.UpgradeForcedLostData;
+    }
 }
 
 fn runLifecycleIdleExitOverride(allocator: std.mem.Allocator, io: std.Io) !void {

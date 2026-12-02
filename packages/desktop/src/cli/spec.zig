@@ -19,6 +19,7 @@ pub const top_level_commands = [_][]const u8{
     "session",
     "schedule",
     "core",
+    "daemon",
     "live",
     "mcp",
     "lease",
@@ -101,6 +102,11 @@ pub const schedule_commands = [_][]const u8{
 pub const core_commands = [_][]const u8{
     "status",
     "capabilities",
+};
+
+pub const daemon_commands = [_][]const u8{
+    "status",
+    "restart",
 };
 
 pub const mcp_commands = [_][]const u8{
