@@ -76,6 +76,14 @@ internal data class NotificationAction(
 }
 
 /** Stable notification identities: one per thread (newest event wins), one for generic notices. */
+/**
+ * The chat on screen while verde is resumed, as its [NotificationTags.thread] tag; null otherwise.
+ * The daemon pushes to every registered phone, so a push for this chat is dropped here (iOS parity).
+ */
+internal object VisibleThread {
+    @Volatile var tag: String? = null
+}
+
 internal object NotificationTags {
     const val PUSH_ID = 1
     const val RUNNING_ID = 2
@@ -203,6 +211,8 @@ internal class PushNotifier(private val context: Context) {
         val thread = model.thread_id
         // Any attention event for a thread supersedes its "still running" notice.
         if (host != null && ws != null && thread != null) cancelRunning(host, ws, thread)
+        // Already looking at this chat: the live view shows the result, so no alert.
+        if (VisibleThread.tag != null && NotificationTags.of(model) == VisibleThread.tag) return
         manager.notify(NotificationTags.of(model), NotificationTags.PUSH_ID, build(model, hideContent))
     }
 

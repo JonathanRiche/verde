@@ -215,6 +215,12 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     val openThread = entry?.arguments?.getString("thread")
     LaunchedEffect(route, openThread) { if (route == Routes.THREAD && !onCompanionThread) voice.stopSpeaking() }
     val shellLifecycle by androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
+    val visibleWorkspace = entry?.arguments?.getString("ws")
+    LaunchedEffect(shellLifecycle, route, hostsState.active, visibleWorkspace, openThread) {
+        val host = hostsState.active
+        VisibleThread.tag = if (shellLifecycle.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) && route == Routes.THREAD &&
+            host != null && visibleWorkspace != null && openThread != null) NotificationTags.thread(host, visibleWorkspace, openThread) else null
+    }
     val mic = rememberMicPermission()
     LaunchedEffect(shellLifecycle) {
         // A Live call carries on in the background like a phone call (LiveCallService); talk and read-aloud stop.

@@ -557,6 +557,7 @@ exact question and stop. Report: commit sha, files changed, verification output,
 - **Done when:** tests drive a fake turn through each state and assert the
   outbox rows. `$ZB daemon-test` passes.
 - **Done (8832302d).** All five attention events (completed, failed, aborted, approval pending, `chat.tasks.blocked`) write sealed outbox rows with dedupe key `turn_id:kind`. Snippets are capped at 200 codepoints, within the 2560-byte plaintext limit. Devices whose `last_used_at_ms` is within `ACTIVE_DEVICE_WINDOW_MS` (30 s) are skipped; this is a proxy for WS activity, so a quiet long-lived socket counts as inactive. Exact gateway WS activity is a follow-up. Changes are in `daemon/push.zig` and `sessionizer.zig`. `daemon-test` passes. Delivery still needs C-02's relay URL.
+- **Changed (2026-12-02).** The 30 s skip is gone: it silenced any turn that finished within about a minute of leaving the app (the app holds its socket 30 s after backgrounding). Every registered device now gets the push, and the phone drops one for the chat on screen (iOS `presentationOptions`, Android `VisibleThread`).
 
 #### A-15 · Harden served-file open (TOCTOU, special files, leak, logs)
 - **depends:** A-01 · **touches:** `packages/web_app/src/served_files.zig`,

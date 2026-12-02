@@ -120,6 +120,21 @@ class PushNotificationsTest {
         assertNull(notification.actions)
     }
 
+    @Test fun aPushForTheChatOnScreenIsNotShownButOthersAre() {
+        val manager = shadowOf(context.getSystemService(android.app.NotificationManager::class.java))
+        val notifier = PushNotifier(context)
+        try {
+            VisibleThread.tag = NotificationTags.thread("a", "ws", "th")
+            notifier.show(model(kind = "completed", channel = "completed", actions = listOf("open")), hideContent = false)
+            assertTrue(manager.allNotifications.isEmpty())
+            VisibleThread.tag = NotificationTags.thread("a", "ws", "other")
+            notifier.show(model(kind = "completed", channel = "completed", actions = listOf("open")), hideContent = false)
+            assertEquals(1, manager.allNotifications.size)
+        } finally {
+            VisibleThread.tag = null
+        }
+    }
+
     private class MemoryStore : SecureStore {
         val values = ConcurrentHashMap<String, String>()
         override suspend fun get(key: String): String? = values[key]

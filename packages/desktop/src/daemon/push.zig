@@ -122,21 +122,19 @@ pub fn encodePayload(allocator: std.mem.Allocator, payload: Payload) ![]u8 {
     }
 }
 
-/// Gateway WebSocket activity is not exposed to the daemon. Credential use is
-/// the per-device proxy (HTTP authentication and WS ticket issuance both touch it).
-pub const ACTIVE_DEVICE_WINDOW_MS: i64 = 30 * std.time.ms_per_s;
-
 /// Fan out under the store mutex. Never persist unsealed notification content.
 pub fn enqueueAttention(conn: zqlite.Conn, allocator: std.mem.Allocator, io: std.Io, payload: Payload, now_ms: i64) !void {
     const dedupe = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ payload.turn_id, payload.kind });
     defer allocator.free(dedupe);
+    // Every registered, unrevoked device gets the push. Recent credential use is not a reliable
+    // "looking at the app" signal (the app holds its socket for a while after it is backgrounded),
+    // so the phone decides: it drops a push for the chat already on screen.
     var rows = try conn.rows(
         \\select r.device_id from device_push_registrations r join (
-        \\ select device_id,last_used_at_ms,revoked_at_ms from runtime_devices
-        \\ union all select device_id,last_used_at_ms,revoked_at_ms from runtime_connect_devices
+        \\ select device_id,revoked_at_ms from runtime_devices
+        \\ union all select device_id,revoked_at_ms from runtime_connect_devices
         \\) d using(device_id) where d.revoked_at_ms is null
-        \\ and (d.last_used_at_ms is null or d.last_used_at_ms < ?1)
-    , .{now_ms - ACTIVE_DEVICE_WINDOW_MS});
+    , .{});
     defer rows.deinit();
     while (rows.next()) |row| {
         _ = try enqueue(conn, allocator, io, row.text(0), dedupe, payload, now_ms);
