@@ -368,12 +368,27 @@ pub fn citation(a: A, destination: []const u8) Error!?Citation {
     return .{ .path = try a.dupe(u8, path[0..end]), .line = line, .end_line = end_line };
 }
 
-/// Inline code is cited only when it is literally an absolute file path (no
-/// URL forms, percent-escapes or whitespace), so shell snippets stay plain code.
+/// Inline code is cited only when it is literally a file path (no URL forms,
+/// percent-escapes or whitespace), so shell snippets stay plain code. Relative
+/// paths need a directory and a file extension (`app/src/x.kt`, not `render.py`
+/// or `origin/master`); clients resolve them against the workspace root.
 fn codeCitation(a: A, text: []const u8) Error!?Citation {
-    if (!std.mem.startsWith(u8, text, "/")) return null;
-    for (text) |c| if (c == ' ' or c == '\t' or c == '%' or c == '?') return null;
-    return citation(a, text);
+    for (text) |c| if (c <= ' ' or c == 0x7f or c == '%' or c == '?' or c == '#' or c == '\\' or c == '`') return null;
+    if (std.mem.startsWith(u8, text, "/")) return citation(a, text);
+    if (text.len == 0 or text[0] == '-' or text[text.len - 1] == '/') return null;
+    if (std.mem.indexOfScalar(u8, text, '/') == null or std.mem.indexOf(u8, text, "://") != null) return null;
+    if (std.mem.startsWith(u8, text, "~")) return null;
+    for (text) |c| if (!(std.ascii.isAlphanumeric(c) or c >= 0x80 or std.mem.indexOfScalar(u8, "._-/+@:", c) != null)) return null;
+    var it = std.mem.splitScalar(u8, text, '/');
+    while (it.next()) |part| if (part.len == 0 or std.mem.eql(u8, part, "..")) return null;
+    // Reuse the absolute parser for `:line` suffixes under a neutral prefix (so
+    // `api/x.ts` dodges its `/api/` rule), then drop the prefix.
+    const prefix = "/r/";
+    const rooted = try std.fmt.allocPrint(a, prefix ++ "{s}", .{if (std.mem.startsWith(u8, text, "./")) text[2..] else text});
+    const found = try citation(a, rooted) orelse return null;
+    // The absolute rule admits extension-less paths with a line; relative ones need an extension.
+    if (std.fs.path.extension(found.path).len == 0) return null;
+    return .{ .path = found.path[prefix.len..], .line = found.line, .end_line = found.end_line };
 }
 
 /// Positive decimal line number within JS safe-integer range, or 0.
