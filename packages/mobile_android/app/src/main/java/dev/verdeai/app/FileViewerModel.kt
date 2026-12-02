@@ -7,6 +7,9 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.system.Os
 import android.system.OsConstants
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.ViewModel
@@ -165,6 +168,21 @@ internal data class FileViewState(
     val retryable: Boolean = false,
     /** Set when the host sent only the file's first bytes. */
     val partial: FilePartial? = null,
+    /** Set when this complete text may be edited and saved back (Files tab, `can_edit`). */
+    val editBase: EditBase? = null,
+)
+
+/**
+ * The text editor over a Files-tab file. The draft itself lives in [FileViewerModel.draft];
+ * [original] is the text editing started from (dirty = the draft differs).
+ */
+internal data class FileEdit(
+    val original: String,
+    val saving: Boolean = false,
+    /** A failed save's user-readable message; the draft is kept. */
+    val error: String? = null,
+    /** The host refused the save because the file changed since it was read. */
+    val conflict: Boolean = false,
 )
 
 /** A cut read: [shown] leading bytes of a [total]-byte file (0 when unknown). */
@@ -280,6 +298,8 @@ internal class FileViewerModel(
     /** Alternate source (Files tab: `workspace.files.read`): bytes, a failed state, or null for the `/api/file` fetch. */
     private val reader: (suspend (CoreHost) -> Any?)? = null,
     val previewRoot: String? = null,
+    /** Saves edited text (Files tab: `workspace.files.write`); null means the file is read-only here. */
+    private val saver: (suspend (CoreHost, FileSave) -> SaveOutcome)? = null,
 ) : ViewModel(), HighlightSource {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mutableState = MutableStateFlow(FileViewState(loading = path != null,
@@ -293,6 +313,15 @@ internal class FileViewerModel(
     private val highlightLock = Any()
     private val mutableDownload = MutableStateFlow<DownloadStatus>(DownloadStatus.Idle)
     val download = mutableDownload.asStateFlow()
+    private val mutableEdit = MutableStateFlow<FileEdit?>(null)
+    /** Non-null while the text editor is open. */
+    val edit = mutableEdit.asStateFlow()
+    /** The editor's text. Snapshot state, so the field never lags behind typing. Never logged. */
+    var draft by mutableStateOf("")
+        private set
+    private var saveJob: Job? = null
+    /** Set after `scope_denied` / `unsupported`: this device can't save here, so Edit stays hidden. */
+    private var editBlocked = false
 
     init {
         if (path != null) scope.launch { observe(hostId) }
@@ -308,6 +337,7 @@ internal class FileViewerModel(
             host.hosts.map { q -> q?.data?.items?.firstOrNull()?.auth_state }.distinctUntilChanged().collect { auth ->
                 if (auth in HostsModel.WIPED) {
                     job?.cancel()
+                    dropEdit()
                     replace(FileViewState(loading = false, problem = FileProblem.Unavailable, retryable = true))
                 }
             }
@@ -348,9 +378,92 @@ internal class FileViewerModel(
     /** Clears a reported save result. */
     fun downloadShown() { if (download.value != DownloadStatus.Saving) mutableDownload.value = DownloadStatus.Idle }
 
+    /** Edit is offered for complete Text/Markdown/code the host said this device may save. */
+    fun canEdit(s: FileViewState = state.value) = saver != null && s.editBase != null && !s.loading && s.partial == null &&
+        s.problem == null && editableText(s.content) != null
+
+    fun startEdit() {
+        val s = state.value
+        if (!canEdit(s) || edit.value != null) return
+        val text = editableText(s.content) ?: return
+        draft = text
+        mutableEdit.value = FileEdit(original = text)
+    }
+
+    fun updateDraft(text: String) {
+        val e = edit.value ?: return
+        if (!e.saving) draft = text
+    }
+
+    /** Leaves the editor without saving (the screen confirms first when the draft changed). */
+    fun cancelEdit() = dropEdit()
+
+    /**
+     * Sends the whole draft with the read's hash, or with [overwrite] over whatever the file holds
+     * now. On success the viewer shows exactly the text that was saved and keeps the new hash.
+     */
+    fun saveEdit(overwrite: Boolean = false) {
+        val e = edit.value ?: return
+        val base = state.value.editBase ?: return
+        val host = core ?: return
+        val write = saver ?: return
+        if (e.saving || (!overwrite && draft == e.original)) return
+        val text = draft
+        mutableEdit.value = e.copy(saving = true, error = null, conflict = false)
+        saveJob = scope.launch {
+            val content = (if (base.bom) "\uFEFF" else "") + text
+            when (val outcome = write(host, FileSave(content, if (overwrite) null else base.sha256, overwrite))) {
+                is SaveOutcome.Saved -> {
+                    val shown = try { withContext(Dispatchers.Default) { decode(host, text.encodeToByteArray()) } }
+                        catch (c: CancellationException) { throw c } catch (_: Exception) { null }
+                    replace(state.value.copy(content = shown as? FileContent ?: FileContent.Text(text, lineStarts(text), emptyList()),
+                        editBase = base.copy(sha256 = outcome.sha256)))
+                    saveJob = null
+                    dropEdit()
+                }
+                is SaveOutcome.Failed -> {
+                    if (outcome.code in EDIT_BLOCKING_CODES) {
+                        editBlocked = true
+                        mutableState.update { it.copy(editBase = null) }
+                    }
+                    val conflict = outcome.code == "conflict"
+                    mutableEdit.update { it?.copy(saving = false, conflict = conflict, error = if (conflict) null else outcome.message) }
+                }
+            }
+        }
+    }
+
+    /** Conflict: keep my text and save it over the host's newer version. */
+    fun overwrite() {
+        if (edit.value?.conflict == true) saveEdit(overwrite = true)
+    }
+
+    /** Conflict: discard my edits and show the host's current version. */
+    fun reloadAfterConflict() {
+        val host = core ?: return
+        load(host)
+    }
+
+    /** Conflict dialog dismissed: keep editing (a later Save asks again). */
+    fun dismissConflict() = mutableEdit.update { it?.copy(conflict = false) }
+
+    private fun dropEdit() {
+        saveJob?.cancel()
+        saveJob = null
+        mutableEdit.value = null
+        draft = ""
+    }
+
+    private fun editableText(content: FileContent?) = when (content) {
+        is FileContent.Text -> content.text
+        is FileContent.Markdown -> content.source.text
+        else -> null
+    }
+
     private fun load(host: CoreHost) {
         val target = path ?: return
         job?.cancel()
+        dropEdit()
         replace(FileViewState(loading = true))
         job = scope.launch {
             val next = try { fetch(host, target) }
@@ -389,6 +502,7 @@ internal class FileViewerModel(
     private suspend fun fetch(host: CoreHost, target: String): FileViewState {
         var partial: FilePartial? = null
         var preview: PreviewAccess? = null
+        var editBase: EditBase? = null
         val bytes = when (val body = (if (kind in setOf(ViewerKind.Audio, ViewerKind.Image, ViewerKind.Html)) null else reader?.invoke(host)) ?: fetchBytes(host, target, viewerFetchKind(target), limit)) {
             is FileBody -> {
                 if (kind == ViewerKind.Audio) return FileViewState(loading = false, content = FileContent.Audio(body))
@@ -397,6 +511,7 @@ internal class FileViewerModel(
             }
             is ByteArray -> body
             is PartialBytes -> body.bytes.also { partial = body.partial }
+            is EditableBytes -> body.bytes.also { if (saver != null && !editBlocked) editBase = body.base }
             is FileContent.Unsupported -> return FileViewState(loading = false, content = body)
             else -> return body as FileViewState
         }
@@ -406,7 +521,8 @@ internal class FileViewerModel(
             catch (_: OutOfMemoryError) { return FileViewState(loading = false, problem = FileProblem.TooLarge) }
             catch (_: Exception) { return FileViewState(loading = false, problem = FileProblem.Unreadable) }
         if (content !is FileContent.Html) preview?.close()
-        return if (content is FileContent) FileViewState(loading = false, content = if (content is FileContent.Html) FileContent.Html(content.source, preview) else content, partial = partial)
+        return if (content is FileContent) FileViewState(loading = false, content = if (content is FileContent.Html) FileContent.Html(content.source, preview) else content, partial = partial,
+                editBase = editBase?.takeIf { content is FileContent.Text || content is FileContent.Markdown })
             else FileViewState(loading = false, problem = content as FileProblem)
     }
 

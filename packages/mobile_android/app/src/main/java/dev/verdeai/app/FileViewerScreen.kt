@@ -12,6 +12,7 @@ import kotlinx.coroutines.delay
 import android.provider.DocumentsContract
 import android.webkit.WebView
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -30,6 +32,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -38,6 +42,12 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.addPathNodes
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.PointerIcon
@@ -65,6 +75,9 @@ internal const val FILE_MARKDOWN_TAG = "file-markdown"
 internal const val FILE_IMAGE_TAG = "file-image"
 internal const val FILE_PDF_TAG = "file-pdf"
 internal const val FILE_SVG_TAG = "file-svg"
+internal const val FILE_EDITOR_TAG = "file-editor"
+internal const val FILE_EDIT_ERROR_TAG = "file-edit-error"
+internal const val FILE_EDIT_SAVING_TAG = "file-edit-saving"
 
 /**
  * D-12 entry: resolves a citation or diff path against the workspace root and opens it on the
@@ -117,16 +130,55 @@ internal fun FileViewerScreen(
         else -> null
     }
     val subtitle = target?.let { if (it.end != null && it.end > it.line) "Lines ${it.line}–${it.end}" else "Line ${it.line}" }
-    FileScaffold(title, subtitle, onBack, actions = {
-        if (toggle != null) TextButton(onClick = { formatted = !formatted; if (model.kind == ViewerKind.Html) ViewerPreferences.htmlPreview = formatted }, modifier = Modifier.heightIn(min = 48.dp).pointerHoverIcon(PointerIcon.Hand).named(if (formatted) "Show source" else "Preview")) { Text(toggle) }
-        if (model.path != null && state.problem != FileProblem.GatewayTooLarge) {
-            if (saving) CircularProgressIndicator(Modifier.padding(12.dp).size(24.dp).testTag("file-saving"), strokeWidth = 2.dp)
-            else IconButton(onClick = download, modifier = Modifier.named("Download file")) { Icon(DownloadIcon, contentDescription = null) }
+    // Text editing (Files tab): the editor replaces the view until Save succeeds or the edit is
+    // cancelled. Leaving with a changed draft asks first; nothing typed is ever logged.
+    val edit by model.edit.collectAsState()
+    val editing = edit != null && state.content != null
+    val dirty = editing && model.draft != edit?.original
+    val saveBusy = edit?.saving == true
+    var discard by remember(model) { mutableStateOf<(() -> Unit)?>(null) }
+    LaunchedEffect(editing) { if (!editing) discard = null }
+    val selection = LocalLineSelection.current
+    val cancelEdit: () -> Unit = {
+        if (!saveBusy) {
+            if (dirty) discard = model::cancelEdit else model.cancelEdit()
+        }
+    }
+    val back: () -> Unit = {
+        val leave = { model.cancelEdit(); onBack() }
+        if (dirty) discard = leave else leave()
+    }
+    // Back and Escape close the editor (the topmost layer), not the screen.
+    BackHandler(enabled = editing) { cancelEdit() }
+    val editKeys = Modifier.onPreviewKeyEvent { event ->
+        when {
+            !editing -> false
+            event.key == Key.S && event.isCtrlPressed -> { if (event.type == KeyEventType.KeyDown) model.saveEdit(); true }
+            event.key == Key.Escape -> { if (event.type == KeyEventType.KeyDown) cancelEdit(); true }
+            else -> false
+        }
+    }
+    val buttonModifier = Modifier.heightIn(min = 48.dp).pointerHoverIcon(PointerIcon.Hand)
+    FileScaffold(title, if (editing) "Editing" else subtitle, back, modifier = editKeys, actions = {
+        if (editing) {
+            TextButton(onClick = cancelEdit, enabled = !saveBusy, modifier = buttonModifier.named("Cancel editing")) { Text("Cancel") }
+            if (saveBusy) CircularProgressIndicator(Modifier.padding(12.dp).size(24.dp).testTag(FILE_EDIT_SAVING_TAG).named("Saving"), strokeWidth = 2.dp)
+            else TextButton(onClick = { model.saveEdit() }, enabled = dirty && state.editBase != null,
+                modifier = buttonModifier.named("Save file")) { Text("Save") }
+        } else {
+            if (model.canEdit(state)) TextButton(onClick = { selection?.clear(); model.startEdit() },
+                modifier = buttonModifier.named("Edit file")) { Text("Edit") }
+            if (toggle != null) TextButton(onClick = { formatted = !formatted; if (model.kind == ViewerKind.Html) ViewerPreferences.htmlPreview = formatted }, modifier = Modifier.heightIn(min = 48.dp).pointerHoverIcon(PointerIcon.Hand).named(if (formatted) "Show source" else "Preview")) { Text(toggle) }
+            if (model.path != null && state.problem != FileProblem.GatewayTooLarge) {
+                if (saving) CircularProgressIndicator(Modifier.padding(12.dp).size(24.dp).testTag("file-saving"), strokeWidth = 2.dp)
+                else IconButton(onClick = download, modifier = Modifier.named("Download file")) { Icon(DownloadIcon, contentDescription = null) }
+            }
         }
     }) {
         val content = state.content
         val problem = state.problem
         when {
+            content != null && editing -> edit?.let { TextEditor(model, it) }
             content != null -> Column(Modifier.fillMaxSize()) {
                 state.partial?.let { PartialBanner(it, if (model.path != null) download else null, saving) }
                 Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -152,6 +204,44 @@ internal fun FileViewerScreen(
                 if (model.path != null && problem in DOWNLOADABLE_PROBLEMS) download else null, saving)
             else -> Centered { CircularProgressIndicator(Modifier.testTag("file-loading")) }
         }
+    }
+    if (edit?.conflict == true) AlertDialog(onDismissRequest = model::dismissConflict,
+        title = { Text("This file changed on the computer") },
+        text = { SelectionContainer(modifier = Modifier.pointerHoverIcon(PointerIcon.Text)) {
+            Text("It was changed after you started editing. Reload to see the new version and discard your edits, or overwrite it with your text.")
+        } },
+        confirmButton = { TextButton(onClick = model::overwrite, modifier = buttonModifier.named("Overwrite")) { Text("Overwrite") } },
+        dismissButton = { TextButton(onClick = model::reloadAfterConflict, modifier = buttonModifier.named("Reload")) { Text("Reload") } })
+    discard?.let { leave ->
+        AlertDialog(onDismissRequest = { discard = null },
+            title = { Text("Discard your changes?") },
+            text = { SelectionContainer(modifier = Modifier.pointerHoverIcon(PointerIcon.Text)) { Text("Your edits to $title haven't been saved.") } },
+            confirmButton = { TextButton(onClick = { discard = null; leave() }, modifier = buttonModifier.named("Discard")) { Text("Discard") } },
+            dismissButton = { TextButton(onClick = { discard = null }, modifier = buttonModifier.named("Keep editing")) { Text("Keep editing") } })
+    }
+}
+
+/**
+ * Plain monospace editor (no syntax colours). It takes focus on open so the keyboard comes up and
+ * hardware shortcuts (Ctrl+S, Escape) reach the screen; Tab before it reaches Back, Cancel and Save.
+ */
+@Composable
+private fun TextEditor(model: FileViewerModel, edit: FileEdit) {
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+    val colors = MaterialTheme.colorScheme
+    val mono = MaterialTheme.typography.bodySmall.copy(fontFamily = VerdeMono, color = colors.onSurface)
+    Column(Modifier.fillMaxSize()) {
+        edit.error?.let { message ->
+            SelectionContainer(modifier = Modifier.pointerHoverIcon(PointerIcon.Text)) {
+                Text(message, Modifier.fillMaxWidth().background(colors.errorContainer).padding(horizontal = 12.dp, vertical = 10.dp)
+                    .testTag(FILE_EDIT_ERROR_TAG), style = MaterialTheme.typography.bodyMedium, color = colors.onErrorContainer)
+            }
+        }
+        BasicTextField(value = model.draft, onValueChange = model::updateDraft, readOnly = edit.saving, textStyle = mono,
+            cursorBrush = SolidColor(colors.primary),
+            modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)
+                .focusRequester(focus).pointerHoverIcon(PointerIcon.Text).testTag(FILE_EDITOR_TAG))
     }
 }
 
@@ -199,8 +289,8 @@ private val DownloadIcon: ImageVector by lazy {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun FileScaffold(title: String, subtitle: String?, onBack: () -> Unit,
-                         actions: @Composable RowScope.() -> Unit = {}, body: @Composable () -> Unit) {
-    Column(Modifier.fillMaxSize()) {
+                         actions: @Composable RowScope.() -> Unit = {}, modifier: Modifier = Modifier, body: @Composable () -> Unit) {
+    Column(modifier.fillMaxSize()) {
         VerdeTopBar(
             title = {
                 Column {

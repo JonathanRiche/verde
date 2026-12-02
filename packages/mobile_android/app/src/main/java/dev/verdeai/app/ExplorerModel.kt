@@ -20,6 +20,7 @@ import java.util.UUID
  * Workspace explorer: the read-only file tree and the workspace-wide Changes list. Everything is
  * read through the host core (`workspace_files_list`, `workspace_file_read`,
  * `workspace_changes_open`, `workspace_file_patch`); the phone never reads workspace files itself.
+ * Text edits are saved back the same way (`workspace_file_save`, guarded by the read's hash).
  * Files are addressed by (root id, root-relative path). Paths and contents are never logged.
  */
 internal interface ExplorerConnection {
@@ -123,6 +124,15 @@ internal const val READ_TEXT_BYTES = 512L * 1024
 /** The leading bytes of a file the host cut at its read cap; the viewer says so above the content. */
 internal class PartialBytes(val bytes: ByteArray, val partial: FilePartial)
 
+/** A complete text read this phone may save back (`can_edit`); [base] is the version that was read. */
+internal class EditableBytes(val bytes: ByteArray, val base: EditBase)
+
+/**
+ * The host version an edit starts from: its `sha256` (sent back as `base_sha256`), and whether the
+ * file began with a UTF-8 byte order mark, which the viewer hides and a save puts back.
+ */
+internal data class EditBase(val sha256: String, val bom: Boolean = false)
+
 /**
  * Viewer outcome of a finished `workspace_file` view: the file's bytes ([PartialBytes] when cut), a [FileViewState] problem,
  * or null to fetch through `/api/file` (`external` kinds such as PDFs, and older hosts).
@@ -137,7 +147,16 @@ internal fun readOutcome(view: ExplorerFileView): Any? {
         "text", "markdown", "image" -> when (result.encoding) {
             "base64" -> try { java.util.Base64.getDecoder().decode(result.content) } catch (_: IllegalArgumentException) { readProblem(FileProblem.Unreadable) }
             else -> result.content.encodeToByteArray()
-        }.let { if (it is ByteArray && result.truncated) PartialBytes(it, FilePartial(READ_TEXT_BYTES, result.size.toLong())) else it }
+        }.let {
+            val hash = result.sha256
+            when {
+                it !is ByteArray -> it
+                result.truncated -> PartialBytes(it, FilePartial(READ_TEXT_BYTES, result.size.toLong()))
+                view.can_edit && hash != null && result.kind != "image" && result.encoding != "base64" ->
+                    EditableBytes(it, EditBase(hash, result.content.startsWith('\uFEFF')))
+                else -> it
+            }
+        }
         "binary" -> FileContent.Unsupported(result.size.toLong(), result.mime ?: fileTypeLabel(result.path))
         "too_large" -> readProblem(FileProblem.TooLarge)
         "external" -> if (viewerKind(result.path) == ViewerKind.Text) FileContent.Unsupported(result.size.toLong(), result.mime ?: fileTypeLabel(result.path)) else null
@@ -165,6 +184,45 @@ internal suspend fun readWorkspaceFile(host: CoreHost, workspaceId: String, root
             catch (_: Exception) { }
         }
     }
+}
+
+/** One save of the whole edited text: against [base] (the read's hash), or over whatever is there now. */
+internal data class FileSave(val content: String, val base: String?, val overwrite: Boolean = false)
+
+internal sealed interface SaveOutcome {
+    /** The host wrote the file; [sha256] is the base for the next save. */
+    data class Saved(val sha256: String) : SaveOutcome
+    /** [code] is the core's typed `error.code` (`conflict`, `scope_denied`, ...); [message] is user-readable. */
+    data class Failed(val code: String, val message: String, val retryable: Boolean = false) : SaveOutcome
+}
+
+/** Edit codes after which this device can't save to this host at all. */
+internal val EDIT_BLOCKING_CODES = setOf("scope_denied", "unsupported")
+
+internal const val SAVE_WAIT_MS = 60_000L
+
+/**
+ * Saves edited text through the core (`workspace_file_save`), awaiting its receipt like
+ * [readWorkspaceFile]. The new hash comes from the `workspace_file_save` view. A timed-out save may
+ * still land on the host; saving again with the old base then answers `conflict`, never a blind overwrite.
+ */
+internal suspend fun saveWorkspaceFile(host: CoreHost, workspaceId: String, root: String, path: String, save: FileSave, waitMs: Long = SAVE_WAIT_MS): SaveOutcome {
+    val intent = UUID.randomUUID().toString()
+    val unreadable = SaveOutcome.Failed("invalid_response", "The host's answer was unreadable. Reload to see what was saved.")
+    return try {
+        withTimeoutOrNull(waitMs) {
+            host.send { n, w -> EventWorkspaceFileSave(now_ms = n, wall_time_ms = w, intent_id = intent, workspace_id = workspaceId, root = root,
+                path = path, content = save.content, base_sha256 = save.base, overwrite = save.overwrite) }
+            val op = host.operations.map { q -> q?.data?.items?.find { it.intent_id == intent } }.first { it != null && it.state != "pending" }!!
+            if (op.state != "succeeded") {
+                val error = op.error
+                return@withTimeoutOrNull SaveOutcome.Failed(error?.code ?: "failed", error?.message?.ifBlank { null } ?: "Couldn't save the file.", error?.retryable == true)
+            }
+            val view = CoreJson.decodeFromJsonElement<ExplorerSaveQuery>(host.query("workspace_file_save")).data
+            val hash = view?.takeIf { it.workspace_id == workspaceId && it.root == root && it.path == path }?.result?.sha256
+            if (hash.isNullOrEmpty()) unreadable else SaveOutcome.Saved(hash)
+        } ?: SaveOutcome.Failed("timeout", "The host took too long to answer. Try saving again.", retryable = true)
+    } catch (e: CancellationException) { throw e } catch (_: Exception) { SaveOutcome.Failed("failed", "Couldn't save the file. Try again.", retryable = true) }
 }
 
 internal class ExplorerModel(
