@@ -408,8 +408,11 @@ pub fn replacementReason(
 }
 
 /// Parsed release version, or null for dev builds (0.0.0) and unparsable text.
+/// Release builds embed the tag (`-Dversion=v0.1.131`), so a leading `v` is
+/// accepted, as in the updater's comparison.
 fn releaseVersion(text: []const u8) ?std.SemanticVersion {
-    const version = std.SemanticVersion.parse(text) catch return null;
+    const bare = if (text.len > 1 and (text[0] == 'v' or text[0] == 'V')) text[1..] else text;
+    const version = std.SemanticVersion.parse(bare) catch return null;
     if (version.major == 0 and version.minor == 0 and version.patch == 0) return null;
     return version;
 }
@@ -1462,6 +1465,11 @@ test "replacement trigger: protocol always, release only when both are releases 
     try std.testing.expect(replacementReason(29, "0.1.131", 29, "0.0.0") == null);
     try std.testing.expect(replacementReason(29, "0.0.0", 29, "0.0.0") == null);
     try std.testing.expect(replacementReason(29, "0.1.131", 29, "garbage") == null);
+    // Release builds report the tag with its `v` (`-Dversion=v0.1.131`).
+    try std.testing.expectEqual(ReplacementReason.release, replacementReason(29, "v0.1.132", 29, "v0.1.131").?);
+    try std.testing.expect(replacementReason(29, "v0.1.131", 29, "v0.1.131") == null);
+    try std.testing.expect(replacementReason(29, "v0.1.131", 29, "v0.1.132") == null);
+    try std.testing.expect(replacementReason(29, "v0.0.0", 29, "v0.1.131") == null);
 }
 
 test "an old daemon keeps serving this client only from the audited protocol floor up" {

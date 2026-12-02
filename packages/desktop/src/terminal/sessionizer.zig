@@ -23091,6 +23091,8 @@ fn processComm(pid: usize, buffer: []u8) ?[]const u8 {
 }
 
 fn isOwnProcessComm(comm: []const u8) bool {
+    // processComm is Linux-only; std.c.getpid is not an integer pid on Windows.
+    if (builtin.os.tag != .linux) return false;
     var own_buffer: [64]u8 = undefined;
     const own = processComm(@intCast(std.c.getpid()), &own_buffer) orelse return false;
     return std.mem.eql(u8, comm, own);
