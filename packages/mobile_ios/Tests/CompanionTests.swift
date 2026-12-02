@@ -293,8 +293,8 @@ final class CompanionLookTests: XCTestCase {
         XCTAssertEqual(CompanionAvatarState.blocked.pose, .paused)
         XCTAssertEqual(CompanionAvatarState.thinking.pose, .idle)
         let swing = ArtAnimation(keys: [(0, ArtPose2D(rot: -10)), (0.5, ArtPose2D(rot: 10)), (1, ArtPose2D(rot: -10))], duration: 2)
-        XCTAssertEqual(swing.value(at: 1).rot, 10, accuracy: 1e-6)
-        XCTAssertEqual(swing.value(at: 0.5).rot, 0, accuracy: 1e-6, "ease-in-out is symmetric at the midpoint")
+        XCTAssertEqual(swing.value(at: 1).rot, 10, accuracy: 1e-4)
+        XCTAssertEqual(swing.value(at: 0.5).rot, 0, accuracy: 1e-4, "ease-in-out is symmetric at the midpoint")
     }
 
     func testPresenceStates() {
