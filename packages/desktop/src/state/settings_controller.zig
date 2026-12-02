@@ -173,7 +173,7 @@ pub const Draft = struct {
     reduced_motion: app_config.ReducedMotion = .{},
     workspace_tabs: app_config.WorkspaceTabsMode = .automatic,
     companion_enabled: bool = false,
-    companion_character: app_config.CompanionCharacter = .sprout,
+    companion_match_theme_colors: bool = true,
     theme_source: theme.ThemeSource = .omarchy,
     theme_choice: usize = 0,
     open_action: OpenAction = .folder,
@@ -307,8 +307,6 @@ pub const State = struct {
     browser_scroll_speed_drag_x: f32 = 0.0,
     browser_scroll_speed_drag_w: f32 = 0.0,
     close_hovered: bool = false,
-    companion_character_dropdown_open: bool = false,
-    companion_character_hover_index: ?usize = null,
     theme_dropdown_open: bool = false,
     theme_hover_index: ?usize = null,
     theme_menu_scroll: usize = 0,
@@ -428,16 +426,16 @@ pub fn replaceAppConfig(self: anytype, next_config: app_config.AppConfig) void {
     self.reconcileCompanionAvailability();
 }
 
-fn syncCompanionCharacterDraft(settings: *State, config: *const app_config.AppConfig) void {
-    settings.draft.companion_character = config.companion_character;
+fn syncCompanionAppearanceDraft(settings: *State, config: *const app_config.AppConfig) void {
+    settings.draft.companion_match_theme_colors = config.companion_match_theme_colors;
 }
 
-fn isCompanionCharacterDraftDirty(settings: *const State, config: *const app_config.AppConfig) bool {
-    return settings.draft.companion_character != config.companion_character;
+fn isCompanionAppearanceDraftDirty(settings: *const State, config: *const app_config.AppConfig) bool {
+    return settings.draft.companion_match_theme_colors != config.companion_match_theme_colors;
 }
 
-fn applyCompanionCharacterDraft(settings: *const State, config: *app_config.AppConfig) void {
-    config.companion_character = settings.draft.companion_character;
+fn applyCompanionAppearanceDraft(settings: *const State, config: *app_config.AppConfig) void {
+    config.companion_match_theme_colors = settings.draft.companion_match_theme_colors;
 }
 
 pub fn syncSettingsDraftFromConfig(self: anytype) void {
@@ -477,7 +475,7 @@ pub fn syncSettingsDraftFromConfig(self: anytype) void {
         .check_for_updates_automatically = self.app_config.check_for_updates_automatically,
         .notifications_enabled = self.app_config.notifications_enabled,
     };
-    syncCompanionCharacterDraft(&self.settings_controller, &self.app_config);
+    syncCompanionAppearanceDraft(&self.settings_controller, &self.app_config);
     replaceSettingsChatTitleModel(self, self.app_config.chatTitleModel()) catch {
         if (self.settings_controller.chat_title_model) |model| self.allocator.free(model);
         self.settings_controller.chat_title_model = null;
@@ -504,7 +502,7 @@ pub fn isSettingsDraftDirty(self: anytype) bool {
     if (!draft.reduced_motion.eql(self.app_config.reduced_motion)) return true;
     if (draft.workspace_tabs != self.app_config.workspace_tabs) return true;
     if (draft.companion_enabled != self.app_config.companion_enabled) return true;
-    if (isCompanionCharacterDraftDirty(&self.settings_controller, &self.app_config)) return true;
+    if (isCompanionAppearanceDraftDirty(&self.settings_controller, &self.app_config)) return true;
     if (draft.theme_choice != self.app_config.themeChoiceIndex()) return true;
     if (draft.link_open_target != self.app_config.link_open_target) return true;
     if (draft.chat_link_open_override != self.app_config.chat_link_open_override) return true;
@@ -605,8 +603,6 @@ pub fn selectSettingsCategory(self: anytype, category: Category) void {
 }
 
 fn closeSettingsDropdowns(self: anytype) void {
-    self.settings_controller.companion_character_dropdown_open = false;
-    self.settings_controller.companion_character_hover_index = null;
     self.settings_controller.theme_dropdown_open = false;
     self.settings_controller.theme_hover_index = null;
     self.settings_controller.theme_menu_scroll = 0;
@@ -709,7 +705,7 @@ fn applySettingsDraftToConfig(self: anytype) !void {
     self.app_config.reduced_motion = self.settings_controller.draft.reduced_motion;
     self.app_config.workspace_tabs = self.settings_controller.draft.workspace_tabs;
     self.app_config.companion_enabled = self.settings_controller.draft.companion_enabled;
-    applyCompanionCharacterDraft(&self.settings_controller, &self.app_config);
+    applyCompanionAppearanceDraft(&self.settings_controller, &self.app_config);
     self.app_config.workspace_scroll_mode = self.settings_controller.draft.workspace_scroll_mode;
     self.app_config.workspace_scroll_threshold = std.math.clamp(self.settings_controller.draft.workspace_scroll_threshold, app_config.MIN_WORKSPACE_SCROLL_THRESHOLD, app_config.MAX_WORKSPACE_SCROLL_THRESHOLD);
     self.app_config.link_open_target = self.settings_controller.draft.link_open_target;

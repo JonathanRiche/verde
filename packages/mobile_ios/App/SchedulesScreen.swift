@@ -545,7 +545,7 @@ struct ScheduleForm: View {
     private func loadCatalog() async {
         guard draft.sendTo == .newChat else { return }
         if draft.workspaceID.isEmpty {
-            let home = companion.active?.home_workspace_id ?? ""
+            let home = companion.conversation?.workspace ?? ""
             let fallback: String? = workspaces.contains(where: { $0.workspace_id == home }) ? Optional(home) : mostRecentOpenWorkspace(workspaces)?.workspace_id
             // Changing the workspace restarts this task with the new key.
             if let fallback, !fallback.isEmpty { draft.workspaceID = fallback }

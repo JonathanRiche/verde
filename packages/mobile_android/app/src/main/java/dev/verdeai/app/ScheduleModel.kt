@@ -148,7 +148,7 @@ internal data class ScheduleHome(val name: String, val workspaceId: String, val 
 }
 
 internal fun scheduleHome(entry: CompanionEntry): ScheduleHome =
-    ScheduleHome(entry.name.ifBlank { CompanionCharacter.of(entry.character).label }, entry.home_workspace_id, entry.thread_id)
+    ScheduleHome(entry.displayName, entry.workspace_id, entry.thread_id)
 
 /** "Sends to Sprout's chat", "New chat in api · Claude", "Sends to a chat in api". */
 internal fun targetLabel(entry: ScheduleEntry, home: ScheduleHome?, workspaceLabel: (String) -> String?): String {

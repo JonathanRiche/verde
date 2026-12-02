@@ -343,6 +343,8 @@ pub const ChangeCursorLoopState = struct {
 /// the registry plane conservatively so future additive topics degrade to a
 /// harmless extra pull instead of a silent gap.
 fn changeCursorSignalsForTopic(topic: []const u8) ChangeCursorSignals {
+    // `companion.list` picks these up (see companion_sync.signalChanged).
+    if (companion_sync_mod.isChangeEntry(topic)) return .{};
     if (std.mem.eql(u8, topic, "chat.thread") or
         std.mem.eql(u8, topic, "chat.turn") or
         std.mem.eql(u8, topic, "chat.completion"))
@@ -558,9 +560,18 @@ fn pollCoreChangesOnce(storage: *const Storage, loop: *ChangeCursorLoopState, cu
             if (durable_changed) "durable" else if (volatile_changed) "volatile" else "skip_self_echo",
         },
     );
-    if (!durable_changed and !volatile_changed) {
+    // Companions re-list through their own RPC, never a projection refresh,
+    // and the entry's store watermark may already look projected.
+    var only_companions = true;
+    for (result.entries) |entry| {
+        if (companion_sync_mod.isChangeEntry(entry.topic)) {
+            companion_sync_mod.signalChanged();
+            loop_wakeup.notify();
+        } else only_companions = false;
+    }
+    if (only_companions or (!durable_changed and !volatile_changed)) {
         // Every entry echoes a revision this client already projects (its own
-        // flush receipt). Advance past it without fetching or rebuilding.
+        // flush receipt) or is a companions entry. Advance without rebuilding.
         _ = storage.noteChangesResult(result);
         return .advanced;
     }
@@ -5128,9 +5139,9 @@ pub const AppState = struct {
     prefix_help_selected: usize,
     composer_controller: ComposerControllerState,
     companion_controller: companion_controller,
-    /// Machine-wide Companion roster (names, characters, brains, threads).
+    /// Machine-wide Companion roster, mirrored from the daemon's `companion.list`.
     companion_roster: companion_roster_mod = .{},
-    /// Background sync with the daemon-owned roster.
+    /// Background `companion.*` requests (list and mutations).
     companion_sync: companion_sync_mod = .{},
     /// Background calls to the daemon's scheduled tasks (Companion panel).
     companion_schedules: schedules_sync_mod = .{},
@@ -5396,6 +5407,8 @@ pub const AppState = struct {
 
     pub fn init(allocator: std.mem.Allocator, storage: *const Storage, initial_config: app_config.AppConfig, options: InitOptions) !AppState {
         terminal.configureGhosttySystem();
+        // Companions v2 is a hard reset: the pre-v2 roster file is never read.
+        companion_roster_mod.deleteLegacyFile(allocator, storage.pref_path);
         var browser_controller_state = try browser_controller.State.init(allocator);
         errdefer browser_controller_state.deinit(allocator);
 
@@ -7016,6 +7029,7 @@ pub const AppState = struct {
         if (self.project_controller.projects.items.len == 0) return;
         self.renameProjectAtIndex(self.project_controller.selected_index, self.renameInput()) catch |err| switch (err) {
             error.EmptyProjectName => self.setSidebarNotice("Workspace name cannot be empty."),
+            error.ProtectedWorkspace => self.setSidebarNotice("The Companions workspace can't be renamed."),
             else => self.setSidebarNotice("Rename failed."),
         };
     }
@@ -7024,6 +7038,7 @@ pub const AppState = struct {
         if (index >= self.project_controller.projects.items.len) return error.ProjectNotFound;
         const trimmed = std.mem.trim(u8, label, &std.ascii.whitespace);
         if (trimmed.len == 0) return error.EmptyProjectName;
+        if (isCompanionsWorkspace(&self.project_controller.projects.items[index])) return error.ProtectedWorkspace;
 
         const project = &self.project_controller.projects.items[index];
         const copied = try self.allocator.dupeZ(u8, trimmed);
@@ -7780,6 +7795,9 @@ pub const AppState = struct {
     pub fn moveProject(self: *AppState, from: usize, before: usize) void {
         const len = self.project_controller.projects.items.len;
         if (from >= len) return;
+        // The Companions workspace stays pinned first.
+        if (isCompanionsWorkspace(&self.project_controller.projects.items[from]) and before != 0) return;
+        if (before == 0 and from != 0 and isCompanionsWorkspace(&self.project_controller.projects.items[0])) return self.moveProject(from, 1);
 
         var insert_at = before;
         if (insert_at > from) insert_at -= 1;
@@ -7863,6 +7881,10 @@ pub const AppState = struct {
 
     pub fn closeProjectAtIndexResult(self: *AppState, index: usize) bool {
         if (index >= self.project_controller.projects.items.len) return false;
+        if (isCompanionsWorkspace(&self.project_controller.projects.items[index])) {
+            self.setSidebarNotice("The Companions workspace holds your companions' conversations and can't be closed.");
+            return false;
+        }
         if (self.projectHasPendingSend(index)) {
             self.setSidebarNotice("Finish this workspace's running provider requests before closing it.");
             return false;
@@ -13604,88 +13626,138 @@ pub const AppState = struct {
         "Start the dev servers for this workspace and watch them.",
     };
 
-    /// Keeps the roster in step with the daemon, adopts the legacy
-    /// per-workspace Companion once, and guarantees at least one companion
-    /// exists once the daemon roster has arrived.
+    /// Keeps the roster in step with the daemon (Companions v2) and resolves
+    /// which local workspace holds each companion's thread.
     pub fn ensureCompanionRoster(self: *AppState) void {
         self.pollCompanionSync();
-        const roster = &self.companion_roster;
-        if (!roster.loaded) return;
-        if (roster.needs_legacy_adoption and self.project_controller.projects.items.len > 0) {
-            roster.needs_legacy_adoption = false;
-            self.adoptLegacyCompanions();
-        }
-        if (roster.count == 0) _ = roster.add(self.app_config.companion_character, null, unixTimestampMs());
-        self.pollCompanionSync();
+        self.resolveCompanionHomes();
+        self.pinCompanionsWorkspace();
     }
 
-    /// Applies a daemon roster snapshot. The first one decides migration: a
-    /// never-stored daemon roster imports the desktop's legacy file, or flags
-    /// the legacy per-workspace threads for adoption.
-    fn applyCompanionSnapshot(self: *AppState, revision: i64, json: []const u8) void {
-        const roster = &self.companion_roster;
-        if (!roster.loaded) {
-            roster.loaded = true;
-            roster.revision = revision;
-            if (revision == 0) {
-                if (roster.loadLegacyFile(self.allocator, self.storage.pref_path)) {
-                    roster.dirty = true;
-                } else {
-                    roster.needs_legacy_adoption = true;
-                }
-                return;
+    /// The daemon's Companions workspace (`verde-companions`): pinned first,
+    /// and never renamed or closed. It stays in the projection, so the GUI's
+    /// snapshot writes keep it.
+    pub fn isCompanionsWorkspace(project: *const Project) bool {
+        return std.mem.eql(u8, project.id, companion_roster_mod.HOME_WORKSPACE_ID);
+    }
+
+    fn pinCompanionsWorkspace(self: *AppState) void {
+        for (self.project_controller.projects.items, 0..) |*project, index| {
+            if (!isCompanionsWorkspace(project)) continue;
+            if (index != 0) {
+                self.moveProject(index, 0);
+                self.markDirty();
             }
-        } else if (revision <= roster.revision or roster.dirty) {
             return;
         }
-        var next = companion_roster_mod.init();
-        next.parse(self.allocator, json) catch |err| {
-            log.warn("ignoring unreadable daemon companion roster: {s}", .{@errorName(err)});
+    }
+
+    /// Archives the active companion's thread and starts a fresh one.
+    pub fn startNewCompanionConversation(self: *AppState) void {
+        const companion = self.companion_roster.activeConst() orelse return;
+        if (self.activeCompanionThread()) |thread| {
+            if (thread.isSendPendingForUi()) {
+                self.companion_controller.ui_error = "Wait for the current turn to finish first.";
+                return self.markDirty();
+            }
+        }
+        if (!self.companion_sync.enqueue(.new_conversation, .{ .id = companion.id.slice() })) {
+            self.companion_controller.ui_error = "Too many companion changes at once. Try again in a moment.";
+        }
+        self.afterCompanionRosterChange();
+    }
+
+    /// Collects a finished companion request, reports refusals, then starts
+    /// the next queued mutation or list.
+    fn pollCompanionSync(self: *AppState) void {
+        const roster = &self.companion_roster;
+        switch (self.companion_sync.poll(self.allocator)) {
+            .none => {},
+            .listed => |json| {
+                defer self.allocator.free(json);
+                // Queued edits are already shown optimistically; the list that
+                // follows them replaces this one.
+                if (!(roster.loaded and self.companion_sync.hasPendingMutations())) self.applyCompanionList(json);
+            },
+            .mutated => |mutated| {
+                defer self.allocator.free(mutated.json);
+                if (mutated.mutation == .create) {
+                    var id_buffer: [96]u8 = undefined;
+                    if (companion_roster_mod.companionIdFromResult(self.allocator, mutated.json, &id_buffer)) |id| {
+                        _ = self.companion_sync.enqueue(.set_active, .{ .id = id });
+                    }
+                    if (self.companion_controller.menu == .create) self.companion_controller.closeMenu();
+                    self.companion_controller.sheet.submitting = false;
+                    self.markDirty();
+                }
+            },
+            .rejected => |rejected| self.noteCompanionFailure(rejected.mutation, companionErrorMessage(rejected.code.slice())),
+            .failed => |mutation| if (mutation) |value| self.noteCompanionFailure(value, "Could not reach the daemon. Your change was not saved."),
+        }
+        self.companion_sync.pump(self.storage.pref_path, roster.loaded, unixTimestampMs());
+    }
+
+    fn applyCompanionList(self: *AppState, json: []const u8) void {
+        self.companion_roster.applyList(self.allocator, json) catch |err| {
+            log.warn("ignoring unreadable companion list: {s}", .{@errorName(err)});
             return;
         };
-        next.loaded = true;
-        next.revision = revision;
-        next.id_counter = roster.id_counter;
-        roster.* = next;
+        self.resolveCompanionHomes();
         self.markDirty();
     }
 
-    /// Collects finished roster requests, pushes local edits, and refreshes
-    /// periodically so edits from a phone or the web show up here.
-    fn pollCompanionSync(self: *AppState) void {
+    fn noteCompanionFailure(self: *AppState, mutation: companion_sync_mod.Mutation, message: []const u8) void {
+        const panel = &self.companion_controller;
+        if (mutation == .create and panel.menu == .create) {
+            panel.sheet.submitting = false;
+            panel.sheet.error_text.set(message);
+        } else if (panel.menu == .edit) {
+            panel.sheet.error_text.set(message);
+        } else {
+            panel.ui_error = message;
+        }
+        self.markDirty();
+    }
+
+    fn companionErrorMessage(code: []const u8) []const u8 {
+        const messages = [_]struct { code: []const u8, text: []const u8 }{
+            .{ .code = "invalid_name", .text = "Names need 1 to 32 characters." },
+            .{ .code = "duplicate_name", .text = "Another companion already uses that name." },
+            .{ .code = "too_many_companions", .text = "You already have eight companions." },
+            .{ .code = "invalid_look", .text = "This Verde doesn't know that look yet." },
+            .{ .code = "invalid_shape", .text = "This Verde doesn't know that shape yet." },
+            .{ .code = "invalid_color", .text = "That color isn't valid." },
+            .{ .code = "invalid_scope", .text = "Pick at least one workspace, or choose All workspaces." },
+            .{ .code = "not_found", .text = "That companion no longer exists." },
+            .{ .code = "stale_revision", .text = "Another device changed this companion first. Try again." },
+            .{ .code = "companion_busy", .text = "Wait for the companion's current turn to finish first." },
+            .{ .code = "invalid_params", .text = "The daemon couldn't use that value." },
+        };
+        for (messages) |entry| if (std.mem.eql(u8, entry.code, code)) return entry.text;
+        return "The daemon refused that change.";
+    }
+
+    /// Finds the local workspace holding each companion's daemon-created
+    /// thread (the Companions workspace). Only unresolved companions search.
+    fn resolveCompanionHomes(self: *AppState) void {
         const roster = &self.companion_roster;
-        const now = unixTimestampMs();
-        switch (self.companion_sync.poll(self.allocator)) {
-            .none => {},
-            .fetched => |fetched| {
-                defer self.allocator.free(fetched.json);
-                self.applyCompanionSnapshot(fetched.revision, fetched.json);
-            },
-            .stored => |revision| roster.revision = revision,
-            .conflict => {
-                // Another client won; take its roster rather than clobbering it.
-                roster.dirty = false;
-                self.companion_sync.requestGet(self.storage.pref_path, now);
-            },
-            .failed => {},
-        }
-        if (self.companion_sync.busy()) return;
-        if (roster.loaded and roster.dirty) {
-            const encoded = roster.encodeAlloc(self.allocator) catch return;
-            defer self.allocator.free(encoded);
-            if (self.companion_sync.requestPut(self.storage.pref_path, encoded, roster.revision)) roster.dirty = false;
-            return;
-        }
-        if (!roster.loaded or now - self.companion_sync.last_fetch_started_ms >= companion_sync_mod.REFRESH_MS) {
-            self.companion_sync.requestGet(self.storage.pref_path, now);
+        for (roster.entries[0..roster.count]) |*companion| {
+            if (companion.thread_id.isEmpty() or !companion.home_workspace_id.isEmpty()) continue;
+            search: for (self.project_controller.projects.items) |*project| {
+                for (project.threads.items) |*thread| {
+                    if (!companion.thread_id.eql(thread.local_thread_id)) continue;
+                    companion.home_workspace_id.set(project.id);
+                    break :search;
+                }
+            }
         }
     }
 
-    /// Used only when the user acts before the first background fetch landed.
+    /// Used only when the user acts before the first background list landed.
     fn loadCompanionRosterBlocking(self: *AppState) void {
         if (self.companion_roster.loaded) return;
-        const response = daemon_client.requestAllocWithTimeout(self.allocator, self.storage.pref_path, companion_sync_mod.METHOD_GET, .{}, 1, 3_000) catch |err| {
-            log.warn("companion roster fetch failed: {s}", .{@errorName(err)});
+        const response = daemon_client.requestAllocWithTimeout(self.allocator, self.storage.pref_path, companion_sync_mod.METHOD_LIST, .{}, 1, 3_000) catch |err| {
+            log.warn("companion list failed: {s}", .{@errorName(err)});
             return;
         };
         defer self.allocator.free(response);
@@ -13694,58 +13766,19 @@ pub const AppState = struct {
         if (parsed.value != .object) return;
         const result = parsed.value.object.get("result") orelse return;
         if (result != .object) return;
-        const revision: i64 = switch (result.object.get("revision") orelse .null) {
-            .integer => |value| value,
-            else => 0,
-        };
-        const roster_json = std.json.Stringify.valueAlloc(self.allocator, result.object.get("roster") orelse return, .{}) catch return;
-        defer self.allocator.free(roster_json);
-        self.applyCompanionSnapshot(revision, roster_json);
-        self.ensureCompanionRoster();
-    }
-
-    /// Folds the old one-Companion-per-workspace threads into the machine
-    /// roster: the most recently active one with history becomes the first
-    /// companion's conversation; the rest return to their workspace history.
-    fn adoptLegacyCompanions(self: *AppState) void {
-        const Best = struct { project_index: usize, thread_index: usize, activity: i64 };
-        var best: ?Best = null;
-        for (self.project_controller.projects.items, 0..) |*project, project_index| {
-            const local_id = project.companion_thread_local_id orelse continue;
-            for (project.threads.items, 0..) |*thread, thread_index| {
-                if (!std.mem.eql(u8, thread.local_thread_id, local_id) or !thread.committed) continue;
-                if (best == null or thread.last_activity_at > best.?.activity) {
-                    best = .{ .project_index = project_index, .thread_index = thread_index, .activity = thread.last_activity_at };
-                }
-            }
-        }
-        const roster = &self.companion_roster;
-        if (best) |found| {
-            const target = for (roster.entries[0..roster.count], 0..) |*entry, index| {
-                if (entry.thread_id.isEmpty()) break index;
-            } else blk: {
-                _ = roster.add(self.app_config.companion_character, null, unixTimestampMs()) orelse return;
-                break :blk roster.count - 1;
-            };
-            const project = &self.project_controller.projects.items[found.project_index];
-            roster.bindThread(target, project.id, project.threads.items[found.thread_index].local_thread_id);
-        }
-        var released = false;
-        for (self.project_controller.projects.items, 0..) |*project, project_index| {
-            const local_id = project.companion_thread_local_id orelse continue;
-            if (best) |found| if (found.project_index == project_index) continue;
-            self.allocator.free(local_id);
-            project.companion_thread_local_id = null;
-            project.sidebar_thread_cache_dirty = true;
-            released = true;
-        }
-        if (released) self.markDirty();
+        const json = std.json.Stringify.valueAlloc(self.allocator, result, .{}) catch return;
+        defer self.allocator.free(json);
+        self.applyCompanionList(json);
     }
 
     pub fn activeCompanionThreadLocation(self: *AppState) ?CompanionThreadLocation {
-        const companion = self.companion_roster.activeConst() orelse return null;
-        if (companion.thread_id.isEmpty()) return null;
-        const resolved = self.projectThreadIndexByLocalId(companion.home_workspace_id.slice(), companion.thread_id.slice()) orelse return null;
+        const companion = self.companion_roster.active() orelse return null;
+        if (companion.thread_id.isEmpty() or companion.home_workspace_id.isEmpty()) return null;
+        const resolved = self.projectThreadIndexByLocalId(companion.home_workspace_id.slice(), companion.thread_id.slice()) orelse {
+            // The thread moved or the workspace went away: search again.
+            companion.home_workspace_id.set("");
+            return null;
+        };
         return .{ .project_index = resolved.project_index, .thread_index = resolved.thread_index };
     }
 
@@ -13788,61 +13821,17 @@ pub const AppState = struct {
         return null;
     }
 
-    /// Resolves or creates the active companion's thread. A new thread lands
-    /// in the companion's previous home when that workspace still exists, else
-    /// in the workspace on screen; it never changes panes or selection.
+    /// Resolves the active companion's thread. The daemon creates it with the
+    /// companion (in the Companions workspace); the GUI never makes one.
     pub fn ensureActiveCompanionThread(self: *AppState) !CompanionThreadRef {
         self.loadCompanionRosterBlocking();
         self.ensureCompanionRoster();
         if (!self.companion_roster.loaded) return error.DaemonUnavailable;
-        if (self.activeCompanionThreadLocation()) |location| {
-            return .{
-                .project_index = location.project_index,
-                .thread = &self.project_controller.projects.items[location.project_index].threads.items[location.thread_index],
-            };
-        }
-        if (self.project_controller.projects.items.len == 0) return error.WorkspaceNotFound;
-        const roster_index = self.companion_roster.active_index;
-        const companion = self.companion_roster.active() orelse return error.WorkspaceNotFound;
-        const project_index = self.projectIndexByWorkspaceId(companion.home_workspace_id.slice()) orelse self.project_controller.selected_index;
-        const project = &self.project_controller.projects.items[project_index];
-        {
-            var thread = try ChatThread.init(self.allocator, companion.name.slice());
-            self.project_controller.projects.items[project_index].threads.append(self.allocator, thread) catch |err| {
-                thread.deinit(self.allocator);
-                return err;
-            };
-        }
-        const thread_index = project.threads.items.len - 1;
-        self.applyNewChatDefaults(project_index, thread_index) catch |err| {
-            log.warn("failed to apply companion chat defaults: {s}", .{@errorName(err)});
+        const location = self.activeCompanionThreadLocation() orelse return error.CompanionThreadUnavailable;
+        return .{
+            .project_index = location.project_index,
+            .thread = &self.project_controller.projects.items[location.project_index].threads.items[location.thread_index],
         };
-        const thread = &project.threads.items[thread_index];
-        self.applyCompanionBrainPreference(thread, companion);
-        if (project.companion_thread_local_id == null) {
-            project.companion_thread_local_id = try self.allocator.dupeZ(u8, thread.local_thread_id);
-        }
-        self.companion_roster.bindThread(roster_index, project.id, thread.local_thread_id);
-        self.applyCompanionDesignations();
-        self.pollCompanionSync();
-        self.markDirty();
-        self.flushDirtyBlocking();
-        return .{ .project_index = project_index, .thread = &self.project_controller.projects.items[project_index].threads.items[thread_index] };
-    }
-
-    /// Applies a companion's saved brain to a brand-new thread.
-    fn applyCompanionBrainPreference(self: *AppState, thread: *ChatThread, companion: *const companion_roster_mod.Companion) void {
-        const provider = std.meta.stringToEnum(Provider, companion.provider.slice()) orelse return;
-        if (thread.provider != provider) {
-            self.applyProviderModelDefaults(thread, provider, false) catch |err| {
-                log.warn("failed to apply companion brain: {s}", .{@errorName(err)});
-                return;
-            };
-        }
-        if (companion.model.isEmpty() or !self.providerSupportsModel(provider, companion.model.slice())) return;
-        const model = self.allocator.dupeZ(u8, companion.model.slice()) catch return;
-        defer self.allocator.free(model);
-        self.setThreadModelRef(thread, model);
     }
 
     /// Re-applies which threads are companions so every workspace's thread
@@ -13853,13 +13842,6 @@ pub const AppState = struct {
             var count: usize = 0;
             for (self.companion_roster.items()) |*companion| {
                 if (!companion.home_workspace_id.eql(project.id)) continue;
-                // Remembered conversations stay out of normal thread lists too;
-                // they are reached through the companion's conversation list.
-                for (companion.pastConversations()) |*past| {
-                    if (count == ids.len) break;
-                    ids[count] = past.thread_id.slice();
-                    count += 1;
-                }
                 if (companion.thread_id.isEmpty() or count == ids.len) continue;
                 if (project.companion_thread_local_id) |primary| {
                     if (companion.thread_id.eql(primary)) continue;
@@ -13872,12 +13854,9 @@ pub const AppState = struct {
         self.closeCompanionPanes();
     }
 
-    /// True when any roster companion owns the thread (current or remembered).
+    /// True when any roster companion owns the thread.
     fn companionRosterOwnsThread(self: *const AppState, workspace_id: []const u8, local_thread_id: []const u8) bool {
-        for (self.companion_roster.items()) |*companion| {
-            if (companion.ownsThread(workspace_id, local_thread_id)) return true;
-        }
-        return false;
+        return self.companion_roster.indexForThread(workspace_id, local_thread_id) != null;
     }
 
     /// Companion conversations live in the Companion panel, separate from
@@ -13906,27 +13885,6 @@ pub const AppState = struct {
                 self.sidebar_notice_set_at_ms = notice_at;
             }
         }
-    }
-
-    /// Releases the active companion's conversation back to its workspace
-    /// history (used when a brain switch must start fresh, or on removal).
-    fn releaseCompanionThreadAt(self: *AppState, roster_index: usize) void {
-        if (roster_index >= self.companion_roster.count) return;
-        const companion = &self.companion_roster.entries[roster_index];
-        if (companion.thread_id.isEmpty()) return;
-        if (self.projectIndexByWorkspaceId(companion.home_workspace_id.slice())) |project_index| {
-            const project = &self.project_controller.projects.items[project_index];
-            if (project.companion_thread_local_id) |primary| {
-                if (companion.thread_id.eql(primary)) {
-                    self.allocator.free(primary);
-                    project.companion_thread_local_id = null;
-                }
-            }
-            project.sidebar_thread_cache_dirty = true;
-        }
-        self.companion_roster.clearThread(roster_index);
-        self.applyCompanionDesignations();
-        self.markDirty();
     }
 
     /// Display name for completion notices; null for ordinary chats.
@@ -14267,40 +14225,27 @@ pub const AppState = struct {
         var identity: companion_controller.Identity = .{};
         const roster = &self.companion_roster;
         if (roster.activeConst()) |companion| {
+            identity.present = true;
             identity.name.set(companion.name.slice());
             identity.orders.set(firstLine(companion.orders.slice()));
-            identity.character = companion.character;
+            identity.appearance = companion.appearance();
+            identity.autonomy = companion.autonomy;
             identity.index = roster.active_index;
             identity.count = roster.count;
             var buffer: [256]u8 = undefined;
             identity.brain.set(self.companionBrainLabel(&buffer));
         } else {
-            identity.name.set(companion_roster_mod.characterDisplayName(self.app_config.companion_character));
-            identity.character = self.app_config.companion_character;
+            identity.name.set("Companion");
         }
         panel.identity = identity;
 
         panel.roster_row_count = 0;
         for (roster.items(), 0..) |*companion, index| {
             if (panel.roster_row_count == panel.roster_rows.len) break;
-            var row: companion_controller.RosterRow = .{ .character = companion.character, .active = index == roster.active_index };
+            var row: companion_controller.RosterRow = .{ .appearance = companion.appearance(), .active = index == roster.active_index };
             row.name.set(companion.name.slice());
             panel.roster_rows[panel.roster_row_count] = row;
             panel.roster_row_count += 1;
-        }
-
-        panel.conversation_row_count = 0;
-        if (roster.activeConst()) |companion| {
-            for (companion.pastConversations()) |*past| {
-                if (panel.conversation_row_count == panel.conversation_rows.len) break;
-                var row: companion_controller.ConversationRow = .{};
-                row.title.set(if (past.title.isEmpty()) "Conversation" else past.title.slice());
-                var detail_buffer: [160]u8 = undefined;
-                const detail = if (past.provider.isEmpty()) "" else if (past.model.isEmpty()) past.provider.slice() else std.fmt.bufPrint(&detail_buffer, "{s} · {s}", .{ past.provider.slice(), past.model.slice() }) catch past.provider.slice();
-                row.detail.set(detail);
-                panel.conversation_rows[panel.conversation_row_count] = row;
-                panel.conversation_row_count += 1;
-            }
         }
 
         var providers: [companion_controller.MAX_BRAIN_PROVIDERS]Provider = undefined;
@@ -14568,58 +14513,217 @@ pub const AppState = struct {
         self.markDirty();
     }
 
+    /// Fields `companion.update` changes; null fields are left alone.
+    const CompanionPatch = struct {
+        id: []const u8,
+        name: ?[]const u8 = null,
+        look: ?[]const u8 = null,
+        shape: ?[]const u8 = null,
+        color: ?[]const u8 = null,
+        scope: ?[]const u8 = null,
+        scope_workspace_ids: ?[]const []const u8 = null,
+        autonomy: ?[]const u8 = null,
+        provider: ?[]const u8 = null,
+        model: ?[]const u8 = null,
+        orders: ?[]const u8 = null,
+    };
+
+    fn sendCompanionPatch(self: *AppState, patch: CompanionPatch) void {
+        if (!self.companion_sync.enqueue(.update, patch)) {
+            self.noteCompanionFailure(.update, "Too many companion changes at once. Try again in a moment.");
+            self.companion_sync.requestList();
+        }
+        self.companion_sync.pump(self.storage.pref_path, self.companion_roster.loaded, unixTimestampMs());
+        self.markDirty();
+    }
+
+    fn sendCompanionSetActive(self: *AppState) void {
+        const companion = self.companion_roster.activeConst() orelse return;
+        _ = self.companion_sync.enqueue(.set_active, .{ .id = companion.id.slice() });
+        self.companion_sync.pump(self.storage.pref_path, self.companion_roster.loaded, unixTimestampMs());
+    }
+
     pub fn selectCompanion(self: *AppState, index: usize) void {
         self.companion_controller.rename_mode = false;
         self.companion_controller.orders_mode = false;
-        _ = self.companion_roster.select(index);
+        if (self.companion_roster.select(index)) self.sendCompanionSetActive();
         self.afterCompanionRosterChange();
     }
 
     pub fn cycleCompanion(self: *AppState, forward: bool) void {
         self.companion_controller.rename_mode = false;
         self.companion_controller.orders_mode = false;
-        _ = self.companion_roster.cycle(forward);
+        if (self.companion_roster.cycleTarget(forward)) |index| {
+            if (self.companion_roster.select(index)) self.sendCompanionSetActive();
+        }
         self.afterCompanionRosterChange();
     }
 
-    /// Adds a companion with the first character not yet on the roster, then
-    /// asks for its name right away.
+    /// Opens the create sheet (Cubby, Steady, new-chat default brain).
     pub fn createCompanion(self: *AppState) void {
-        self.ensureCompanionRoster();
         if (self.companion_roster.isFull()) {
+            self.companion_controller.closeMenu();
             self.companion_controller.ui_error = "You already have eight companions.";
+            self.markDirty();
             return;
         }
-        var character = self.app_config.companion_character;
-        for ([_]app_config.CompanionCharacter{ .sprout, .moss, .vireo }) |candidate| {
-            const used = for (self.companion_roster.items()) |*companion| {
-                if (companion.character == candidate) break true;
+        self.companion_controller.rename_mode = false;
+        self.companion_controller.orders_mode = false;
+        self.companion_controller.show();
+        self.fillCompanionSheetWorkspaces();
+        self.companion_controller.openSheet(.create, .{}, .steady);
+        self.blurCompanionComposer();
+        self.markDirty();
+    }
+
+    /// Opens the Edit sheet for the active companion.
+    pub fn editActiveCompanion(self: *AppState) void {
+        const companion = self.companion_roster.activeConst() orelse return;
+        self.companion_controller.rename_mode = false;
+        self.companion_controller.orders_mode = false;
+        self.fillCompanionSheetWorkspaces();
+        self.companion_controller.openSheet(.edit, companion.appearance(), companion.autonomy);
+        self.blurCompanionComposer();
+        self.markDirty();
+    }
+
+    /// Workspaces the "Only selected" checklist offers: every open workspace
+    /// except ones that only hold companion threads (the Companions workspace).
+    fn fillCompanionSheetWorkspaces(self: *AppState) void {
+        const sheet = &self.companion_controller.sheet;
+        sheet.workspace_count = 0;
+        for (self.project_controller.projects.items) |*project| {
+            if (sheet.workspace_count == sheet.workspaces.len) break;
+            if (project.archived or std.mem.eql(u8, project.id, companion_roster_mod.HOME_WORKSPACE_ID)) continue;
+            const hosts_companion = for (self.companion_roster.items()) |*companion| {
+                if (companion.home_workspace_id.eql(project.id)) break true;
             } else false;
-            if (!used) {
-                character = candidate;
-                break;
+            if (hosts_companion) continue;
+            var entry: companion_controller.SheetWorkspace = .{};
+            entry.id.set(project.id);
+            entry.label.set(project.label);
+            sheet.workspaces[sheet.workspace_count] = entry;
+            sheet.workspace_count += 1;
+        }
+    }
+
+    /// Provider the create sheet's brain choice names; null = new-chat default.
+    fn companionSheetBrainProvider(self: *AppState) ?Provider {
+        const choice = self.companion_controller.sheet.brain;
+        if (choice == 0) return null;
+        var providers: [companion_controller.MAX_BRAIN_PROVIDERS]Provider = undefined;
+        const count = self.companionBrainProviders(&providers);
+        return if (choice - 1 < count) providers[choice - 1] else null;
+    }
+
+    /// Sends `companion.create`. Scope is always `all` on create.
+    pub fn submitCompanionCreate(self: *AppState, raw_name: []const u8) void {
+        const sheet = &self.companion_controller.sheet;
+        if (sheet.submitting) return;
+        const name = companion_roster_mod.cleanName(raw_name);
+        if (name.len == 0) {
+            sheet.error_text.set("Give your companion a name.");
+            return self.markDirty();
+        }
+        if (self.companion_roster.nameTaken(name, null)) {
+            sheet.error_text.set("Another companion already uses that name.");
+            return self.markDirty();
+        }
+        var color_buffer: [7]u8 = undefined;
+        const provider = self.companionSheetBrainProvider();
+        const queued = self.companion_sync.enqueue(.create, .{
+            .name = name,
+            .look = @tagName(sheet.appearance.look),
+            .shape = @tagName(sheet.appearance.shape),
+            .color = sheet.appearance.color.format(&color_buffer),
+            .autonomy = @tagName(sheet.autonomy),
+            .provider = if (provider) |value| @tagName(value) else "",
+        });
+        if (!queued) {
+            sheet.error_text.set("Too many companion changes at once. Try again in a moment.");
+            return self.markDirty();
+        }
+        sheet.submitting = true;
+        sheet.error_text.set("");
+        self.companion_sync.pump(self.storage.pref_path, self.companion_roster.loaded, unixTimestampMs());
+        self.markDirty();
+    }
+
+    /// Edit sheet: look, shape, and color apply at once (optimistically).
+    pub fn setActiveCompanionAppearance(self: *AppState, appearance: companion_roster_mod.Appearance) void {
+        const companion = self.companion_roster.active() orelse return;
+        const before = companion.appearance();
+        companion.look = appearance.look;
+        companion.shape = appearance.shape;
+        companion.color = appearance.color;
+        self.companion_controller.sheet.appearance = appearance;
+        var color_buffer: [7]u8 = undefined;
+        self.sendCompanionPatch(.{
+            .id = companion.id.slice(),
+            .look = if (before.look != appearance.look) @tagName(appearance.look) else null,
+            .shape = if (before.shape != appearance.shape) @tagName(appearance.shape) else null,
+            .color = if (!before.color.eql(appearance.color)) appearance.color.format(&color_buffer) else null,
+        });
+    }
+
+    /// Edit sheet "Works across": all workspaces, or only the checked ones.
+    pub fn setActiveCompanionScope(self: *AppState, scope: companion_roster_mod.Scope) void {
+        const companion = self.companion_roster.active() orelse return;
+        if (companion.scope == scope) return;
+        companion.scope = scope;
+        self.sendCompanionScope(companion);
+    }
+
+    pub fn toggleActiveCompanionScopeWorkspace(self: *AppState, sheet_index: usize) void {
+        const sheet = &self.companion_controller.sheet;
+        if (sheet_index >= sheet.workspace_count) return;
+        const companion = self.companion_roster.active() orelse return;
+        const workspace_id = sheet.workspaces[sheet_index].id.slice();
+        const count = companion.scope_workspace_count;
+        if (for (companion.scope_workspace_ids[0..count], 0..) |*id, position| {
+            if (id.eql(workspace_id)) break position;
+        } else null) |position| {
+            var cursor = position;
+            while (cursor + 1 < count) : (cursor += 1) companion.scope_workspace_ids[cursor] = companion.scope_workspace_ids[cursor + 1];
+            companion.scope_workspace_count -= 1;
+        } else if (count < companion.scope_workspace_ids.len) {
+            companion.scope_workspace_ids[count].set(workspace_id);
+            companion.scope_workspace_count += 1;
+        }
+        companion.scope = .selected;
+        self.sendCompanionScope(companion);
+    }
+
+    fn sendCompanionScope(self: *AppState, companion: *const companion_roster_mod.Companion) void {
+        // The daemon refuses `selected` with no workspaces; keep the choice
+        // local until the first box is checked.
+        if (companion.scope == .selected and companion.scope_workspace_count == 0) return self.markDirty();
+        var ids: [companion_roster_mod.MAX_SCOPE_WORKSPACES][]const u8 = undefined;
+        for (companion.scopeWorkspaceIds(), 0..) |*id, index| ids[index] = id.slice();
+        self.sendCompanionPatch(.{
+            .id = companion.id.slice(),
+            .scope = @tagName(companion.scope),
+            .scope_workspace_ids = if (companion.scope == .selected) ids[0..companion.scopeWorkspaceIds().len] else null,
+        });
+    }
+
+    /// Deletes the active companion with its thread and memory. The first
+    /// call arms a "Delete X?" confirmation in the menu.
+    pub fn removeActiveCompanion(self: *AppState) void {
+        const panel = &self.companion_controller;
+        if (!panel.remove_armed) {
+            panel.remove_armed = true;
+            return self.markDirty();
+        }
+        const companion = self.companion_roster.activeConst() orelse return;
+        if (self.activeCompanionThread()) |thread| {
+            if (thread.isSendPendingForUi()) {
+                panel.ui_error = "Wait for the current turn to finish first.";
+                panel.closeMenu();
+                return self.markDirty();
             }
         }
-        _ = self.companion_roster.add(character, null, unixTimestampMs()) orelse return;
-        self.afterCompanionRosterChange();
-        self.beginCompanionRename();
-    }
-
-    /// Removes the active companion. Its conversation stays in its home
-    /// workspace's history; the last companion cannot be removed.
-    pub fn removeActiveCompanion(self: *AppState) void {
-        if (self.companion_roster.count <= 1) {
-            self.companion_controller.ui_error = "Keep at least one companion.";
-            return;
-        }
-        const index = self.companion_roster.active_index;
-        self.releaseCompanionThreadAt(index);
-        _ = self.companion_roster.remove(index);
-        self.afterCompanionRosterChange();
-    }
-
-    pub fn setActiveCompanionCharacter(self: *AppState, character: app_config.CompanionCharacter) void {
-        _ = self.companion_roster.setCharacter(self.companion_roster.active_index, character);
+        _ = self.companion_sync.enqueue(.delete, .{ .id = companion.id.slice() });
         self.afterCompanionRosterChange();
     }
 
@@ -14651,9 +14755,13 @@ pub const AppState = struct {
         self.markDirty();
     }
 
+    /// Replaces standing orders; whitespace-only text clears them.
     pub fn finishCompanionOrders(self: *AppState, text: []const u8) void {
-        self.companion_roster.setOrders(self.companion_roster.active_index, text);
         self.companion_controller.orders_mode = false;
+        if (self.companion_roster.active()) |companion| {
+            companion.orders.set(std.mem.trim(u8, text, " \t\r\n"));
+            self.sendCompanionPatch(.{ .id = companion.id.slice(), .orders = companion.orders.slice() });
+        }
         self.afterCompanionRosterChange();
     }
 
@@ -14676,11 +14784,20 @@ pub const AppState = struct {
     }
 
     pub fn finishCompanionRename(self: *AppState, text: []const u8) void {
-        if (!self.companion_roster.rename(self.companion_roster.active_index, text)) {
+        const name = companion_roster_mod.cleanName(text);
+        if (name.len == 0) {
             self.companion_controller.ui_error = "Names can't be blank.";
             return;
         }
+        if (self.companion_roster.nameTaken(name, self.companion_roster.active_index)) {
+            self.companion_controller.ui_error = "Another companion already uses that name.";
+            return;
+        }
         self.companion_controller.rename_mode = false;
+        if (self.companion_roster.active()) |companion| {
+            companion.name.set(name);
+            self.sendCompanionPatch(.{ .id = companion.id.slice(), .name = companion.name.slice() });
+        }
         self.afterCompanionRosterChange();
     }
 
@@ -14704,7 +14821,6 @@ pub const AppState = struct {
         const options = composerModelOptions(self, provider);
         if (model_index >= options.len) return;
         const value = options[model_index].value;
-        const roster_index = self.companion_roster.active_index;
         if (self.activeCompanionThread()) |thread| {
             if (thread.isSendPendingForUi()) {
                 self.companion_controller.ui_error = "Wait for the current turn to finish before switching brains.";
@@ -14721,7 +14837,11 @@ pub const AppState = struct {
                 return;
             }
         }
-        self.companion_roster.setBrain(roster_index, @tagName(provider), value);
+        if (self.companion_roster.active()) |companion| {
+            companion.provider.set(@tagName(provider));
+            companion.model.set(value orelse "");
+            self.sendCompanionPatch(.{ .id = companion.id.slice(), .provider = companion.provider.slice(), .model = companion.model.slice() });
+        }
         if (self.activeCompanionThread()) |thread| {
             {
                 if (thread.provider != provider) {
@@ -14761,105 +14881,8 @@ pub const AppState = struct {
             }
         }
         self.companion_controller.ui_error = null;
-        // Pick up the roster brain the daemon writes once the switch lands.
-        self.companion_sync.last_fetch_started_ms = 0;
-    }
-
-    /// Starts a fresh conversation with the active companion; the current one
-    /// is remembered in its conversation list.
-    pub fn startNewCompanionConversation(self: *AppState) void {
-        const index = self.companion_roster.active_index;
-        if (self.activeCompanionThread()) |thread| {
-            if (thread.isSendPendingForUi()) {
-                self.companion_controller.ui_error = "Wait for the current turn to finish first.";
-                return;
-            }
-            _ = self.companion_roster.startNewConversation(index, thread.title, unixTimestampMs());
-        } else {
-            _ = self.companion_roster.startNewConversation(index, "Conversation", unixTimestampMs());
-        }
-        self.afterCompanionRosterChange();
-    }
-
-    /// Closes the current conversation: it leaves the companion (archived
-    /// like any chat, so it is recoverable) and the newest remembered
-    /// conversation becomes current, or a fresh one starts next message.
-    pub fn closeCompanionConversation(self: *AppState) void {
-        const index = self.companion_roster.active_index;
-        const companion = self.companion_roster.activeConst() orelse return;
-        if (companion.thread_id.isEmpty()) {
-            // An unstarted conversation has nothing to archive: dismissing it
-            // just returns to the newest remembered conversation.
-            if (companion.pastConversations().len > 0) self.resumeCompanionConversation(0);
-            return;
-        }
-        if (self.activeCompanionThread()) |thread| {
-            if (thread.isSendPendingForUi()) {
-                self.companion_controller.ui_error = "Wait for the current turn to finish first.";
-                return;
-            }
-        }
-        var workspace_buffer: [160]u8 = undefined;
-        var thread_buffer: [160]u8 = undefined;
-        const workspace_id = copyInto(&workspace_buffer, companion.home_workspace_id.slice()) orelse return;
-        const thread_id = copyInto(&thread_buffer, companion.thread_id.slice()) orelse return;
-        if (self.projectIndexByWorkspaceId(workspace_id)) |project_index| {
-            const project = &self.project_controller.projects.items[project_index];
-            if (project.companion_thread_local_id) |primary| {
-                if (std.mem.eql(u8, primary, thread_id)) {
-                    self.allocator.free(primary);
-                    project.companion_thread_local_id = null;
-                }
-            }
-        }
-        _ = self.companion_roster.closeCurrentConversation(index);
-        self.afterCompanionRosterChange();
-        self.archiveReleasedCompanionThread(workspace_id, thread_id);
-    }
-
-    /// Closes a remembered conversation: forgotten by the companion and
-    /// archived like any chat.
-    pub fn closeCompanionPastConversation(self: *AppState, history_index: usize) void {
-        const index = self.companion_roster.active_index;
-        const companion = self.companion_roster.activeConst() orelse return;
-        const pasts = companion.pastConversations();
-        if (history_index >= pasts.len) return;
-        var workspace_buffer: [160]u8 = undefined;
-        var thread_buffer: [160]u8 = undefined;
-        const workspace_id = copyInto(&workspace_buffer, companion.home_workspace_id.slice()) orelse return;
-        const thread_id = copyInto(&thread_buffer, pasts[history_index].thread_id.slice()) orelse return;
-        _ = self.companion_roster.forgetConversation(index, thread_id);
-        self.afterCompanionRosterChange();
-        self.archiveReleasedCompanionThread(workspace_id, thread_id);
-    }
-
-    /// Archives a thread the companion just let go of. Once no companion
-    /// owns it, it would otherwise surface as an ordinary chat.
-    fn archiveReleasedCompanionThread(self: *AppState, workspace_id: []const u8, thread_id: []const u8) void {
-        if (self.companionRosterOwnsThread(workspace_id, thread_id)) return;
-        const resolved = self.projectThreadIndexByLocalId(workspace_id, thread_id) orelse return;
-        self.archiveThreadAtIndex(resolved.project_index, resolved.thread_index);
-        self.markDirty();
-    }
-
-    fn copyInto(buffer: []u8, value: []const u8) ?[]const u8 {
-        if (value.len == 0 or value.len > buffer.len) return null;
-        @memcpy(buffer[0..value.len], value);
-        return buffer[0..value.len];
-    }
-
-    /// Returns to a remembered conversation.
-    pub fn resumeCompanionConversation(self: *AppState, history_index: usize) void {
-        const index = self.companion_roster.active_index;
-        const companion = self.companion_roster.activeConst() orelse return;
-        const pasts = companion.pastConversations();
-        if (history_index >= pasts.len) return;
-        var thread_id_buffer: [160]u8 = undefined;
-        const thread_id = thread_id_buffer[0..pasts[history_index].thread_id.slice().len];
-        @memcpy(thread_id, pasts[history_index].thread_id.slice());
-        const title = if (self.activeCompanionThread()) |thread| thread.title else "Conversation";
-        _ = self.companion_roster.resumeConversation(index, thread_id, title, unixTimestampMs());
-        self.afterCompanionRosterChange();
+        // Pick up the brain the daemon writes once the switch lands.
+        self.companion_sync.requestList();
     }
 
     /// Opens a crew or inbox chat in a pane and gets the companion out of the way.

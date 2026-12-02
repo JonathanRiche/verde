@@ -1,53 +1,942 @@
-//! Daemon-owned machine Companion roster. Every client (desktop, web, mobile)
-//! reads and writes the same roster through `companion.roster.get` /
-//! `companion.roster.put`, and the daemon itself appends the companion's
-//! persona to turns on a companion thread, so a message sent from a phone gets
-//! the same orchestrator as one typed on the desktop.
+//! Daemon-owned Companions (v2). Every client (desktop, web, mobile) reads and
+//! edits the same companions through `companion.list|create|update|delete|
+//! set_active`; each mutation bumps `companions_meta.revision` and the daemon
+//! publishes the `companions` change topic so clients refresh live. The
+//! daemon also appends a companion's persona to turns on its thread, so a
+//! message sent from a phone gets the same orchestrator as one typed on the
+//! desktop.
+//!
+//! Every companion talks through one thread in the built-in Companions
+//! workspace (`HOME_WORKSPACE_ID`, path `<pref>/companions`). Its working
+//! directory and memory files live in `<pref>/companions/<id>/`.
 
 const std = @import("std");
 const zqlite = @import("zqlite");
-const roster_mod = @import("../state/companion_roster.zig");
-const persona = @import("../state/companion_persona.zig");
+const daemon_store = @import("store.zig");
+const schedules = @import("schedules.zig");
 
-pub const METHOD_GET = "companion.roster.get";
-pub const METHOD_PUT = "companion.roster.put";
-pub const MAX_ROSTER_JSON_BYTES: usize = 160 * 1024;
+const Store = daemon_store.Store;
+const log = std.log.scoped(.companions);
 
-/// One-row ledger created at store open (like chat_task_origins), so no
-/// schema version bump strands older binaries on the same database.
-pub const SCHEMA_SQL: [:0]const u8 =
-    \\create table if not exists companion_roster (
+pub const METHOD_LIST = "companion.list";
+pub const METHOD_CREATE = "companion.create";
+pub const METHOD_UPDATE = "companion.update";
+pub const METHOD_DELETE = "companion.delete";
+pub const METHOD_SET_ACTIVE = "companion.set_active";
+pub const METHOD_NEW_CONVERSATION = "companion.new_conversation";
+
+/// The built-in workspace that holds every companion's thread.
+pub const HOME_WORKSPACE_ID = "verde-companions";
+pub const HOME_WORKSPACE_LABEL = "Companions";
+/// Folder under the preferences path: the workspace root and, per companion,
+/// `<id>/` with its memory files.
+pub const DIR_NAME = "companions";
+
+pub const MAX_COMPANIONS: usize = 8;
+pub const MAX_NAME_BYTES: usize = 32;
+pub const MAX_ORDERS_BYTES: usize = 1024;
+const MAX_PROVIDER_BYTES: usize = 64;
+const MAX_MODEL_BYTES: usize = 256;
+const MAX_SCOPE_WORKSPACES: usize = 256;
+
+/// Exact enum strings, in picker order (contract §3). Cubby is the default.
+pub const LOOKS = [_][]const u8{ "cubby", "sprout", "moss", "wren", "cap", "bloom", "bolt", "leo", "pup" };
+pub const SHAPES = [_][]const u8{ "cube", "circle", "blob", "square", "sparkle", "clover", "heart", "flower", "drop", "pill", "triangle", "house", "cog", "hexagon" };
+pub const AUTONOMIES = [_][]const u8{ "careful", "steady", "autonomous" };
+pub const SCOPES = [_][]const u8{ "all", "selected" };
+
+/// Validation failures, each mapped to a wire `error.code` by `errorCode`.
+pub const Failure = error{
+    InvalidName,
+    DuplicateName,
+    TooManyCompanions,
+    InvalidLook,
+    InvalidShape,
+    InvalidColor,
+    InvalidScope,
+    InvalidParams,
+    NotFound,
+    StaleRevision,
+};
+
+/// Wire error code for a companion failure; null for storage/internal errors.
+pub fn errorCode(err: anyerror) ?[]const u8 {
+    return switch (err) {
+        error.InvalidName => "invalid_name",
+        error.DuplicateName => "duplicate_name",
+        error.TooManyCompanions => "too_many_companions",
+        error.InvalidLook => "invalid_look",
+        error.InvalidShape => "invalid_shape",
+        error.InvalidColor => "invalid_color",
+        error.InvalidScope => "invalid_scope",
+        error.InvalidParams => "invalid_params",
+        error.NotFound => "not_found",
+        error.StaleRevision => "stale_revision",
+        else => null,
+    };
+}
+
+pub const META_SQL: [:0]const u8 =
+    \\create table if not exists companions_meta (
     \\ id integer primary key check (id = 1),
     \\ revision integer not null,
-    \\ roster_json text not null
+    \\ active_id text not null default '',
+    \\ v2_reset_done integer not null default 0
     \\);
+    \\insert or ignore into companions_meta(id,revision,active_id,v2_reset_done) values(1,0,'',0);
 ;
 
-/// Pending brain handoffs: after a companion switches provider, its next
-/// turn on the new provider receives the brief plus recent history once the
-/// new provider has no session yet.
-pub const HANDOFF_SQL: [:0]const u8 =
-    \\create table if not exists companion_handoffs (
+/// Created at store open (like chat_task_origins), so no schema version bump
+/// strands older binaries on the same database.
+pub const SCHEMA_SQL: [:0]const u8 =
+    \\create table if not exists companions (
+    \\ id text primary key,
+    \\ name text not null,
+    \\ look text not null default 'cubby',
+    \\ shape text not null default 'cube',
+    \\ color text not null default 'auto',
+    \\ scope text not null default 'all',
+    \\ autonomy text not null default 'steady',
+    \\ provider text not null default '',
+    \\ model text not null default '',
+    \\ thread_id text not null default '',
+    \\ orders text not null default '',
+    \\ sort_index integer not null,
+    \\ created_at_ms integer not null,
+    \\ updated_at_ms integer not null
+    \\);
+    \\create table if not exists companion_scope_workspaces (
+    \\ companion_id text not null references companions(id) on delete cascade,
     \\ workspace_id text not null,
-    \\ local_thread_id text not null,
+    \\ primary key (companion_id, workspace_id)
+    \\);
+    \\create table if not exists companion_handoffs (
+    \\ companion_id text primary key references companions(id) on delete cascade,
     \\ from_brain text not null,
     \\ to_brain text not null,
     \\ brief text not null default '',
-    \\ created_at_ms integer not null,
-    \\ primary key (workspace_id, local_thread_id)
+    \\ created_at_ms integer not null
     \\);
 ;
 
-pub fn initialize(conn: zqlite.Conn) !void {
+/// Creates the v2 tables. The first open with the v2 schema runs the one-time
+/// hard reset of v1 companion state (contract §1) in the same transaction.
+/// Returns true when that reset ran, so the daemon can publish it.
+pub fn initialize(conn: zqlite.Conn) !bool {
+    try conn.execNoArgs(META_SQL);
+    const reset_done = blk: {
+        var row = (try conn.row("select v2_reset_done from companions_meta where id=1", .{})) orelse break :blk false;
+        defer row.deinit();
+        break :blk row.int(0) != 0;
+    };
+    if (reset_done) {
+        try conn.execNoArgs(SCHEMA_SQL);
+        return false;
+    }
+    try conn.execNoArgs("begin immediate");
+    errdefer conn.rollback();
+    try resetV1(conn);
     try conn.execNoArgs(SCHEMA_SQL);
-    try conn.execNoArgs(HANDOFF_SQL);
+    try conn.execNoArgs("update companions_meta set v2_reset_done=1 where id=1");
+    try conn.commit();
+    return true;
 }
 
-pub fn recordHandoff(conn: zqlite.Conn, workspace_id: []const u8, thread_id: []const u8, from_brain: []const u8, to_brain: []const u8, brief: []const u8, now_ms: i64) !void {
+/// Deletes every v1 companion conversation (current and remembered threads
+/// named in the old roster blob) with the links where it was the parent, then
+/// drops the v1 tables. Nothing is migrated.
+fn resetV1(conn: zqlite.Conn) !void {
+    if (try tableExists(conn, "companion_roster")) roster: {
+        var row = (try conn.row("select roster_json from companion_roster where id=1", .{})) orelse break :roster;
+        defer row.deinit();
+        var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, row.text(0), .{}) catch {
+            log.warn("v1 companion roster is unreadable; dropping it without thread cleanup", .{});
+            break :roster;
+        };
+        const companions_value = objectField(parsed, "companions") orelse break :roster;
+        if (companions_value != .array) break :roster;
+        var removed: usize = 0;
+        for (companions_value.array.items) |entry| {
+            const workspace_id = stringField(entry, "home_workspace_id") orelse continue;
+            if (workspace_id.len == 0) continue;
+            if (stringField(entry, "thread_id")) |thread_id| {
+                if (thread_id.len > 0) {
+                    try purgeThread(conn, workspace_id, thread_id);
+                    removed += 1;
+                }
+            }
+            const history = objectField(entry, "history") orelse continue;
+            if (history != .array) continue;
+            for (history.array.items) |past| {
+                const thread_id = stringField(past, "thread_id") orelse continue;
+                if (thread_id.len == 0) continue;
+                try purgeThread(conn, workspace_id, thread_id);
+                removed += 1;
+            }
+        }
+        log.info("companions v2 reset removed {d} v1 companion threads", .{removed});
+    }
+    try conn.execNoArgs("drop table if exists companion_roster");
+    try conn.execNoArgs("drop table if exists companion_handoffs");
+}
+
+fn tableExists(conn: zqlite.Conn, name: []const u8) !bool {
+    var row = (try conn.row("select 1 from sqlite_master where type='table' and name=?", .{name})) orelse return false;
+    row.deinit();
+    return true;
+}
+
+fn objectField(value: std.json.Value, name: []const u8) ?std.json.Value {
+    if (value != .object) return null;
+    return value.object.get(name);
+}
+
+fn stringField(value: std.json.Value, name: []const u8) ?[]const u8 {
+    const field = objectField(value, name) orelse return null;
+    return if (field == .string) field.string else null;
+}
+
+/// Removes one thread for good: its row (messages cascade), the side ledgers
+/// keyed by its text ids, its turns and tasks, and every crew link where it
+/// is the parent or the child. Schedules aimed at it are removed and those
+/// reporting to it lose their parent. Caller owns the transaction.
+fn purgeThread(conn: zqlite.Conn, workspace_id: []const u8, thread_id: []const u8) !void {
+    try conn.exec("delete from threads where workspace_id=(select id from workspaces where workspace_id=?) and local_thread_id=?", .{ workspace_id, thread_id });
+    try conn.exec("update workspaces set companion_thread_local_id=null where workspace_id=? and companion_thread_local_id=?", .{ workspace_id, thread_id });
+    const keyed = [_][]const u8{ "chat_completions", "thread_descriptions", "thread_issue_links", "chat_turns", "chat_tasks" };
+    var sql_buf: [128]u8 = undefined;
+    for (keyed) |table| {
+        if (!try tableExists(conn, table)) continue;
+        const sql = try std.fmt.bufPrint(&sql_buf, "delete from {s} where workspace_id=? and local_thread_id=?", .{table});
+        try conn.exec(sql, .{ workspace_id, thread_id });
+    }
+    if (try tableExists(conn, "schedules")) {
+        var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena_state.deinit();
+        _ = try schedules.forgetThread(conn, arena_state.allocator(), workspace_id, thread_id);
+    }
+    if (try tableExists(conn, "chat_links")) {
+        try conn.exec(
+            "delete from chat_links where (coalesce(parent_workspace_id,workspace_id)=? and parent_thread_id=?) or (workspace_id=? and local_thread_id=?)",
+            .{ workspace_id, thread_id, workspace_id, thread_id },
+        );
+    }
+}
+
+// ---- model ----------------------------------------------------------------------
+
+/// Wire shape of one companion (contract §4).
+pub const Companion = struct {
+    id: []const u8,
+    name: []const u8,
+    look: []const u8,
+    shape: []const u8,
+    color: []const u8,
+    scope: []const u8,
+    scope_workspace_ids: []const []const u8,
+    autonomy: []const u8,
+    provider: []const u8,
+    model: []const u8,
+    /// The workspace that holds `thread_id`: always the Companions workspace.
+    workspace_id: []const u8 = HOME_WORKSPACE_ID,
+    thread_id: []const u8,
+    orders: []const u8,
+    sort_index: i64,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+};
+
+/// `companion.list` result.
+pub const Listing = struct {
+    revision: i64,
+    active_id: []const u8,
+    companions: []const Companion,
+};
+
+const COLUMNS = "id,name,look,shape,color,scope,autonomy,provider,model,thread_id,orders,sort_index,created_at_ms,updated_at_ms";
+
+fn companionFromRow(conn: zqlite.Conn, arena: std.mem.Allocator, row: anytype) !Companion {
+    const id = try arena.dupe(u8, row.text(0));
+    return .{
+        .id = id,
+        .name = try arena.dupe(u8, row.text(1)),
+        .look = try arena.dupe(u8, row.text(2)),
+        .shape = try arena.dupe(u8, row.text(3)),
+        .color = try arena.dupe(u8, row.text(4)),
+        .scope = try arena.dupe(u8, row.text(5)),
+        .scope_workspace_ids = try scopeWorkspaceIds(conn, arena, id),
+        .autonomy = try arena.dupe(u8, row.text(6)),
+        .provider = try arena.dupe(u8, row.text(7)),
+        .model = try arena.dupe(u8, row.text(8)),
+        .thread_id = try arena.dupe(u8, row.text(9)),
+        .orders = try arena.dupe(u8, row.text(10)),
+        .sort_index = row.int(11),
+        .created_at_ms = row.int(12),
+        .updated_at_ms = row.int(13),
+    };
+}
+
+fn scopeWorkspaceIds(conn: zqlite.Conn, arena: std.mem.Allocator, id: []const u8) ![]const []const u8 {
+    var ids: std.ArrayList([]const u8) = .empty;
+    var rows = try conn.rows("select workspace_id from companion_scope_workspaces where companion_id=? order by workspace_id", .{id});
+    defer rows.deinit();
+    while (rows.next()) |row| try ids.append(arena, try arena.dupe(u8, row.text(0)));
+    if (rows.err) |err| return err;
+    return ids.items;
+}
+
+pub fn revision(conn: zqlite.Conn) !i64 {
+    var row = (try conn.row("select revision from companions_meta where id=1", .{})) orelse return 0;
+    defer row.deinit();
+    return row.int(0);
+}
+
+/// Advances the companions revision; caller owns the transaction.
+fn bumpRevision(conn: zqlite.Conn) !i64 {
+    try conn.execNoArgs("update companions_meta set revision=revision+1 where id=1");
+    return revision(conn);
+}
+
+pub fn list(conn: zqlite.Conn, arena: std.mem.Allocator) !Listing {
+    var companions: std.ArrayList(Companion) = .empty;
+    {
+        var rows = try conn.rows("select " ++ COLUMNS ++ " from companions order by sort_index, created_at_ms, id", .{});
+        defer rows.deinit();
+        while (rows.next()) |row| try companions.append(arena, try companionFromRow(conn, arena, row));
+        if (rows.err) |err| return err;
+    }
+    var row = (try conn.row("select revision, active_id from companions_meta where id=1", .{})) orelse
+        return .{ .revision = 0, .active_id = "", .companions = companions.items };
+    defer row.deinit();
+    return .{ .revision = row.int(0), .active_id = try arena.dupe(u8, row.text(1)), .companions = companions.items };
+}
+
+pub fn find(conn: zqlite.Conn, arena: std.mem.Allocator, id: []const u8) !?Companion {
+    var row = (try conn.row("select " ++ COLUMNS ++ " from companions where id=?", .{id})) orelse return null;
+    defer row.deinit();
+    return try companionFromRow(conn, arena, row);
+}
+
+/// The companion that talks through `thread_id` in the Companions workspace.
+pub fn findByThread(conn: zqlite.Conn, arena: std.mem.Allocator, workspace_id: []const u8, thread_id: []const u8) !?Companion {
+    if (!std.mem.eql(u8, workspace_id, HOME_WORKSPACE_ID) or thread_id.len == 0) return null;
+    var row = (try conn.row("select " ++ COLUMNS ++ " from companions where thread_id=?", .{thread_id})) orelse return null;
+    defer row.deinit();
+    return try companionFromRow(conn, arena, row);
+}
+
+/// Id of the companion whose current thread is `thread_id`, or null.
+pub fn idForThread(conn: zqlite.Conn, arena: std.mem.Allocator, workspace_id: []const u8, thread_id: []const u8) !?[]const u8 {
+    if (!std.mem.eql(u8, workspace_id, HOME_WORKSPACE_ID) or thread_id.len == 0) return null;
+    var row = (try conn.row("select id from companions where thread_id=?", .{thread_id})) orelse return null;
+    defer row.deinit();
+    return try arena.dupe(u8, row.text(0));
+}
+
+/// Companion and its thread when `thread_id` is a crew chat linked under a
+/// companion's current thread, or null.
+pub fn parentForCrewChild(conn: zqlite.Conn, arena: std.mem.Allocator, workspace_id: []const u8, thread_id: []const u8) !?struct { id: []const u8, thread_id: []const u8 } {
+    var row = (try conn.row(
+        "select c.id,c.thread_id from chat_links l join companions c on c.thread_id=l.parent_thread_id " ++
+            "where l.workspace_id=? and l.local_thread_id=? and coalesce(l.parent_workspace_id,l.workspace_id)=? limit 1",
+        .{ workspace_id, thread_id, HOME_WORKSPACE_ID },
+    )) orelse return null;
+    defer row.deinit();
+    return .{ .id = try arena.dupe(u8, row.text(0)), .thread_id = try arena.dupe(u8, row.text(1)) };
+}
+
+/// The requested companion when it exists, else the active one, else the first.
+pub fn findOrActive(conn: zqlite.Conn, arena: std.mem.Allocator, id: ?[]const u8) !?Companion {
+    if (id) |wanted| if (try find(conn, arena, wanted)) |companion| return companion;
+    const listing = try list(conn, arena);
+    for (listing.companions) |companion| {
+        if (std.mem.eql(u8, companion.id, listing.active_id)) return companion;
+    }
+    return if (listing.companions.len > 0) listing.companions[0] else null;
+}
+
+// ---- params ---------------------------------------------------------------------
+
+pub const CreateParams = struct {
+    name: []const u8,
+    look: ?[]const u8 = null,
+    shape: ?[]const u8 = null,
+    color: ?[]const u8 = null,
+    autonomy: ?[]const u8 = null,
+    provider: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    orders: ?[]const u8 = null,
+};
+
+pub const UpdateParams = struct {
+    id: []const u8,
+    revision: ?i64 = null,
+    name: ?[]const u8 = null,
+    look: ?[]const u8 = null,
+    shape: ?[]const u8 = null,
+    color: ?[]const u8 = null,
+    scope: ?[]const u8 = null,
+    scope_workspace_ids: ?[]const []const u8 = null,
+    autonomy: ?[]const u8 = null,
+    provider: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    orders: ?[]const u8 = null,
+    sort_index: ?i64 = null,
+};
+
+/// Optional string field: absent or null is null; any other type is invalid.
+fn optionalString(object: std.json.ObjectMap, name: []const u8) Failure!?[]const u8 {
+    const value = object.get(name) orelse return null;
+    return switch (value) {
+        .null => null,
+        .string => |text| text,
+        else => error.InvalidParams,
+    };
+}
+
+fn optionalInt(object: std.json.ObjectMap, name: []const u8) Failure!?i64 {
+    const value = object.get(name) orelse return null;
+    return switch (value) {
+        .null => null,
+        .integer => |int| int,
+        else => error.InvalidParams,
+    };
+}
+
+pub fn parseCreate(params: std.json.Value) Failure!CreateParams {
+    if (params != .object) return error.InvalidParams;
+    const object = params.object;
+    return .{
+        .name = (optionalString(object, "name") catch return error.InvalidName) orelse return error.InvalidName,
+        .look = try optionalString(object, "look"),
+        .shape = try optionalString(object, "shape"),
+        .color = try optionalString(object, "color"),
+        .autonomy = try optionalString(object, "autonomy"),
+        .provider = try optionalString(object, "provider"),
+        .model = try optionalString(object, "model"),
+        .orders = try optionalString(object, "orders"),
+    };
+}
+
+pub fn parseUpdate(arena: std.mem.Allocator, params: std.json.Value) (Failure || error{OutOfMemory})!UpdateParams {
+    if (params != .object) return error.InvalidParams;
+    const object = params.object;
+    var scope_ids: ?[]const []const u8 = null;
+    if (object.get("scope_workspace_ids")) |value| switch (value) {
+        .null => {},
+        .array => |array| {
+            if (array.items.len > MAX_SCOPE_WORKSPACES) return error.InvalidScope;
+            const ids = try arena.alloc([]const u8, array.items.len);
+            for (array.items, ids) |item, *slot| {
+                if (item != .string or !daemon_store.validWorkspaceId(item.string)) return error.InvalidScope;
+                slot.* = item.string;
+            }
+            scope_ids = ids;
+        },
+        else => return error.InvalidScope,
+    };
+    return .{
+        .id = (try optionalString(object, "id")) orelse return error.InvalidParams,
+        .revision = try optionalInt(object, "revision"),
+        .name = optionalString(object, "name") catch return error.InvalidName,
+        .look = optionalString(object, "look") catch return error.InvalidLook,
+        .shape = optionalString(object, "shape") catch return error.InvalidShape,
+        .color = optionalString(object, "color") catch return error.InvalidColor,
+        .scope = optionalString(object, "scope") catch return error.InvalidScope,
+        .scope_workspace_ids = scope_ids,
+        .autonomy = try optionalString(object, "autonomy"),
+        .provider = try optionalString(object, "provider"),
+        .model = try optionalString(object, "model"),
+        .orders = try optionalString(object, "orders"),
+        .sort_index = try optionalInt(object, "sort_index"),
+    };
+}
+
+/// `{ id }` params of delete / set_active.
+pub fn parseId(params: std.json.Value) Failure![]const u8 {
+    if (params != .object) return error.InvalidParams;
+    return (try optionalString(params.object, "id")) orelse error.InvalidParams;
+}
+
+// ---- validation -----------------------------------------------------------------
+
+fn hasControl(text: []const u8) bool {
+    for (text) |byte| if (std.ascii.isControl(byte)) return true;
+    return false;
+}
+
+pub fn normalizeName(raw: []const u8) Failure![]const u8 {
+    const name = std.mem.trim(u8, raw, " \t\r\n");
+    if (name.len == 0 or name.len > MAX_NAME_BYTES or !std.unicode.utf8ValidateSlice(name) or hasControl(name)) return error.InvalidName;
+    return name;
+}
+
+fn oneOf(comptime options: []const []const u8, value: []const u8) ?[]const u8 {
+    for (options) |option| if (std.mem.eql(u8, option, value)) return option;
+    return null;
+}
+
+pub fn normalizeLook(raw: []const u8) Failure![]const u8 {
+    return oneOf(&LOOKS, raw) orelse error.InvalidLook;
+}
+
+pub fn normalizeShape(raw: []const u8) Failure![]const u8 {
+    return oneOf(&SHAPES, raw) orelse error.InvalidShape;
+}
+
+pub fn normalizeAutonomy(raw: []const u8) Failure![]const u8 {
+    return oneOf(&AUTONOMIES, raw) orelse error.InvalidParams;
+}
+
+pub fn normalizeScope(raw: []const u8) Failure![]const u8 {
+    return oneOf(&SCOPES, raw) orelse error.InvalidScope;
+}
+
+/// `auto` | `original` | `#rrggbb`, stored lowercase.
+pub fn normalizeColor(arena: std.mem.Allocator, raw: []const u8) (Failure || error{OutOfMemory})![]const u8 {
+    if (std.mem.eql(u8, raw, "auto")) return "auto";
+    if (std.mem.eql(u8, raw, "original")) return "original";
+    if (raw.len != 7 or raw[0] != '#') return error.InvalidColor;
+    for (raw[1..]) |byte| if (!std.ascii.isHex(byte)) return error.InvalidColor;
+    return try std.ascii.allocLowerString(arena, raw);
+}
+
+fn normalizeOrders(raw: []const u8) Failure![]const u8 {
+    if (raw.len > MAX_ORDERS_BYTES or !std.unicode.utf8ValidateSlice(raw)) return error.InvalidParams;
+    return raw;
+}
+
+/// Shape only. The caller checks the provider against its harness list.
+fn normalizeProvider(raw: []const u8) Failure![]const u8 {
+    if (raw.len > MAX_PROVIDER_BYTES) return error.InvalidParams;
+    for (raw) |byte| if (!(std.ascii.isLower(byte) or std.ascii.isDigit(byte) or byte == '_')) return error.InvalidParams;
+    return raw;
+}
+
+fn normalizeModel(raw: []const u8) Failure![]const u8 {
+    if (raw.len > MAX_MODEL_BYTES or !std.unicode.utf8ValidateSlice(raw) or hasControl(raw)) return error.InvalidParams;
+    return raw;
+}
+
+fn nameTaken(conn: zqlite.Conn, name: []const u8, except_id: []const u8) !bool {
+    var rows = try conn.rows("select id,name from companions", .{});
+    defer rows.deinit();
+    while (rows.next()) |row| {
+        if (std.mem.eql(u8, row.text(0), except_id)) continue;
+        if (std.ascii.eqlIgnoreCase(row.text(1), name)) return true;
+    }
+    if (rows.err) |err| return err;
+    return false;
+}
+
+fn companionCount(conn: zqlite.Conn) !usize {
+    var row = (try conn.row("select count(*) from companions", .{})) orelse return 0;
+    defer row.deinit();
+    return @intCast(row.int(0));
+}
+
+/// A create request after validation, before any side effect.
+pub const NewCompanion = struct {
+    name: []const u8,
+    look: []const u8,
+    shape: []const u8,
+    color: []const u8,
+    autonomy: []const u8,
+    provider: []const u8,
+    model: []const u8,
+    orders: []const u8,
+};
+
+/// Validates a create request against the limits and the current roster.
+pub fn validateCreate(conn: zqlite.Conn, arena: std.mem.Allocator, params: CreateParams) !NewCompanion {
+    const name = try normalizeName(params.name);
+    const value: NewCompanion = .{
+        .name = name,
+        .look = if (params.look) |raw| try normalizeLook(raw) else "cubby",
+        .shape = if (params.shape) |raw| try normalizeShape(raw) else "cube",
+        .color = if (params.color) |raw| try normalizeColor(arena, raw) else "auto",
+        .autonomy = if (params.autonomy) |raw| try normalizeAutonomy(raw) else "steady",
+        .provider = if (params.provider) |raw| try normalizeProvider(raw) else "",
+        .model = if (params.model) |raw| try normalizeModel(raw) else "",
+        .orders = if (params.orders) |raw| try normalizeOrders(raw) else "",
+    };
+    if (try companionCount(conn) >= MAX_COMPANIONS) return error.TooManyCompanions;
+    if (try nameTaken(conn, name, "")) return error.DuplicateName;
+    return value;
+}
+
+// ---- mutations ------------------------------------------------------------------
+
+pub const Mutated = struct {
+    revision: i64,
+    companion: Companion,
+};
+
+/// Inserts a validated companion with scope `all`; becomes active when no
+/// companion is. Caller owns the transaction.
+fn insertRow(conn: zqlite.Conn, id: []const u8, value: NewCompanion, thread_id: []const u8, now_ms: i64) !void {
     try conn.exec(
-        "insert into companion_handoffs(workspace_id,local_thread_id,from_brain,to_brain,brief,created_at_ms) values(?,?,?,?,?,?) " ++
-            "on conflict(workspace_id,local_thread_id) do update set from_brain=excluded.from_brain,to_brain=excluded.to_brain,brief=excluded.brief,created_at_ms=excluded.created_at_ms",
-        .{ workspace_id, thread_id, from_brain, to_brain, brief, now_ms },
+        "insert into companions(id,name,look,shape,color,scope,autonomy,provider,model,thread_id,orders,sort_index,created_at_ms,updated_at_ms) " ++
+            "values(?,?,?,?,?,'all',?,?,?,?,?,(select coalesce(max(sort_index)+1,0) from companions),?,?)",
+        .{ id, value.name, value.look, value.shape, value.color, value.autonomy, value.provider, value.model, thread_id, value.orders, now_ms, now_ms },
+    );
+    try conn.exec("update companions_meta set active_id=? where id=1 and active_id not in (select id from companions where id<>?)", .{ id, id });
+}
+
+pub fn update(conn: zqlite.Conn, arena: std.mem.Allocator, params: UpdateParams, now_ms: i64) !Mutated {
+    try conn.execNoArgs("begin immediate");
+    errdefer conn.rollback();
+    const current = (try find(conn, arena, params.id)) orelse return error.NotFound;
+    if (params.revision) |expected| {
+        if (expected != try revision(conn)) return error.StaleRevision;
+    }
+    const name = if (params.name) |raw| try normalizeName(raw) else current.name;
+    if (params.name != null and try nameTaken(conn, name, current.id)) return error.DuplicateName;
+    const look = if (params.look) |raw| try normalizeLook(raw) else current.look;
+    const shape = if (params.shape) |raw| try normalizeShape(raw) else current.shape;
+    const color = if (params.color) |raw| try normalizeColor(arena, raw) else current.color;
+    const scope = if (params.scope) |raw| try normalizeScope(raw) else current.scope;
+    const autonomy = if (params.autonomy) |raw| try normalizeAutonomy(raw) else current.autonomy;
+    const provider = if (params.provider) |raw| try normalizeProvider(raw) else current.provider;
+    const model = if (params.model) |raw| try normalizeModel(raw) else current.model;
+    const orders = if (params.orders) |raw| try normalizeOrders(raw) else current.orders;
+    const sort_index = params.sort_index orelse current.sort_index;
+
+    if (std.mem.eql(u8, scope, "all")) {
+        try conn.exec("delete from companion_scope_workspaces where companion_id=?", .{current.id});
+    } else {
+        if (params.scope_workspace_ids) |ids| {
+            for (ids) |workspace_id| {
+                var row = (try conn.row("select 1 from workspaces where workspace_id=?", .{workspace_id})) orelse return error.InvalidScope;
+                row.deinit();
+            }
+            try conn.exec("delete from companion_scope_workspaces where companion_id=?", .{current.id});
+            for (ids) |workspace_id| {
+                try conn.exec("insert or ignore into companion_scope_workspaces(companion_id,workspace_id) values(?,?)", .{ current.id, workspace_id });
+            }
+        }
+        // `selected` needs at least one workspace; `all` covers everything.
+        var row = (try conn.row("select count(*) from companion_scope_workspaces where companion_id=?", .{current.id})).?;
+        const count = row.int(0);
+        row.deinit();
+        if (count == 0) return error.InvalidScope;
+    }
+    try conn.exec(
+        "update companions set name=?,look=?,shape=?,color=?,scope=?,autonomy=?,provider=?,model=?,orders=?,sort_index=?,updated_at_ms=? where id=?",
+        .{ name, look, shape, color, scope, autonomy, provider, model, orders, sort_index, now_ms, current.id },
+    );
+    const next = try bumpRevision(conn);
+    const updated = (try find(conn, arena, current.id)).?;
+    try conn.commit();
+    return .{ .revision = next, .companion = updated };
+}
+
+pub fn setActive(conn: zqlite.Conn, id: []const u8) !i64 {
+    try conn.execNoArgs("begin immediate");
+    errdefer conn.rollback();
+    {
+        var row = (try conn.row("select 1 from companions where id=?", .{id})) orelse return error.NotFound;
+        row.deinit();
+    }
+    try conn.exec("update companions_meta set active_id=? where id=1", .{id});
+    const next = try bumpRevision(conn);
+    try conn.commit();
+    return next;
+}
+
+/// Saves the brain a companion's brain switch moved to. Returns the new
+/// revision, or null when the companion is gone.
+pub fn setBrain(conn: zqlite.Conn, id: []const u8, provider: []const u8, model: ?[]const u8, now_ms: i64) !?i64 {
+    try conn.execNoArgs("begin immediate");
+    errdefer conn.rollback();
+    try conn.exec("update companions set provider=?,model=?,updated_at_ms=? where id=?", .{ provider, model orelse "", now_ms, id });
+    if (conn.changes() == 0) {
+        conn.rollback();
+        return null;
+    }
+    const next = try bumpRevision(conn);
+    try conn.commit();
+    return next;
+}
+
+// ---- create / delete with the store -----------------------------------------
+
+/// Brain for the companion's new thread, resolved by the caller from the
+/// companion's provider/model or the new-chat defaults.
+pub const ThreadBrain = struct {
+    provider: []const u8,
+    model: ?[]const u8 = null,
+};
+
+pub const Created = struct {
+    revision: i64,
+    companion: Companion,
+    /// Store revision after the thread (and possibly the workspace) landed.
+    store_revision: u64,
+};
+
+pub fn companionsDirAlloc(allocator: std.mem.Allocator, pref_path: []const u8) ![]u8 {
+    return std.fs.path.join(allocator, &.{ pref_path, DIR_NAME });
+}
+
+pub fn memoryDirAlloc(allocator: std.mem.Allocator, pref_path: []const u8, id: []const u8) ![]u8 {
+    return std.fs.path.join(allocator, &.{ pref_path, DIR_NAME, id });
+}
+
+fn validCompanionId(id: []const u8) bool {
+    if (id.len == 0 or id.len > 64) return false;
+    for (id) |byte| if (!(std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '-')) return false;
+    return true;
+}
+
+/// Ensures the built-in Companions workspace exists and is open. Returns the
+/// store revision when it had to write.
+pub fn ensureHomeWorkspace(store: *Store, arena: std.mem.Allocator, pref_path: []const u8) !?u64 {
+    {
+        var row = (try store.conn.row("select archived from workspaces where workspace_id=?", .{HOME_WORKSPACE_ID})) orelse {
+            const path = try companionsDirAlloc(arena, pref_path);
+            const write = try store.upsertWorkspace(.{
+                .mutation = .{ .request_key = "daemon:companions.workspace", .client_id = "daemon" },
+                .workspace = .{ .workspace_id = HOME_WORKSPACE_ID, .label = HOME_WORKSPACE_LABEL, .path = path },
+            });
+            return write.store_revision;
+        };
+        defer row.deinit();
+        if (row.int(0) == 0) return null;
+    }
+    return try store.reopenWorkspace(HOME_WORKSPACE_ID);
+}
+
+const SOUL_TEMPLATE =
+    \\# {s}
+    \\
+    \\Who I am: the user's Verde companion. I run work across their workspaces by delegating to chats,
+    \\watching them, and reporting back. I keep replies short and say plainly what needs the user.
+    \\
+    \\(Edit this file to shape my personality and values.)
+    \\
+;
+const USER_TEMPLATE =
+    \\# About the user
+    \\
+    \\What I have learned about the user: how they like to work, their projects, and their preferences.
+    \\
+;
+const MEMORY_TEMPLATE =
+    \\# Memory
+    \\
+    \\Durable facts worth remembering across conversations, newest first.
+    \\
+;
+
+/// Creates `<pref>/companions/<id>/` with the starter memory files.
+pub fn createMemoryFolder(io: std.Io, arena: std.mem.Allocator, pref_path: []const u8, id: []const u8, name: []const u8) !void {
+    const dir_path = try memoryDirAlloc(arena, pref_path, id);
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, try std.fs.path.join(arena, &.{ dir_path, "journal" }));
+    const files = [_]struct { name: []const u8, data: []const u8 }{
+        .{ .name = "SOUL.md", .data = try std.fmt.allocPrint(arena, SOUL_TEMPLATE, .{name}) },
+        .{ .name = "USER.md", .data = USER_TEMPLATE },
+        .{ .name = "MEMORY.md", .data = MEMORY_TEMPLATE },
+    };
+    for (files) |file| {
+        try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ dir_path, file.name }), .data = file.data });
+    }
+}
+
+pub fn deleteMemoryFolder(io: std.Io, arena: std.mem.Allocator, pref_path: []const u8, id: []const u8) void {
+    if (!validCompanionId(id)) return;
+    const dir_path = memoryDirAlloc(arena, pref_path, id) catch return;
+    std.Io.Dir.cwd().deleteTree(io, dir_path) catch |err| log.warn("could not remove companion folder {s}: {s}", .{ dir_path, @errorName(err) });
+}
+
+/// Creates a companion: validates, then the memory folder, the Companions
+/// workspace (when missing), the companion's thread there, and the row.
+/// Side effects are undone when a later step fails.
+pub fn create(
+    store: *Store,
+    io: std.Io,
+    arena: std.mem.Allocator,
+    pref_path: []const u8,
+    params: CreateParams,
+    brain: ThreadBrain,
+    now_ms: i64,
+) !Created {
+    const conn = store.conn;
+    const value = try validateCreate(conn, arena, params);
+    var random_bytes: [8]u8 = undefined;
+    io.random(&random_bytes);
+    const hex = std.fmt.bytesToHex(random_bytes, .lower);
+    const id = try std.fmt.allocPrint(arena, "cmp_{s}", .{hex});
+    const thread_id = try std.fmt.allocPrint(arena, "companion-thread-{d}-{s}", .{ now_ms, hex });
+
+    try createMemoryFolder(io, arena, pref_path, id, value.name);
+    errdefer deleteMemoryFolder(io, arena, pref_path, id);
+
+    var store_revision = (try ensureHomeWorkspace(store, arena, pref_path)) orelse try store.storeRevision();
+    const request_key = try std.fmt.allocPrint(arena, "daemon:companion.create:{s}", .{id});
+    const write = try store.upsertThread(.{
+        .mutation = .{ .request_key = request_key, .client_id = "daemon" },
+        .workspace_id = HOME_WORKSPACE_ID,
+        .thread = .{
+            .local_thread_id = thread_id,
+            .title = value.name,
+            .provider = brain.provider,
+            .harness = "local_cli",
+            .model_ref = brain.model,
+            .cwd = try memoryDirAlloc(arena, pref_path, id),
+            .last_activity_at = @divTrunc(now_ms, std.time.ms_per_s),
+        },
+    });
+    store_revision = @max(store_revision, write.store_revision);
+    errdefer purgeThread(conn, HOME_WORKSPACE_ID, thread_id) catch {};
+
+    try conn.execNoArgs("begin immediate");
+    errdefer conn.rollback();
+    // Re-checked inside the transaction: nothing else may have raced in.
+    if (try companionCount(conn) >= MAX_COMPANIONS) return error.TooManyCompanions;
+    if (try nameTaken(conn, value.name, "")) return error.DuplicateName;
+    try insertRow(conn, id, value, thread_id, now_ms);
+    const next = try bumpRevision(conn);
+    const companion = (try find(conn, arena, id)).?;
+    try conn.commit();
+    return .{ .revision = next, .companion = companion, .store_revision = store_revision };
+}
+
+pub const Deleted = struct {
+    revision: i64,
+    /// The deleted companion (its thread id and name), for journaling.
+    companion: Companion,
+    /// Store revision after the thread closed; null when there was none.
+    store_revision: ?u64,
+};
+
+/// Deletes a companion with its scope rows, handoff, thread and memory
+/// folder. The caller refuses while a turn runs on the thread.
+pub fn delete(store: *Store, io: std.Io, arena: std.mem.Allocator, pref_path: []const u8, id: []const u8) !Deleted {
+    const conn = store.conn;
+    const companion = (try find(conn, arena, id)) orelse return error.NotFound;
+    var store_revision: ?u64 = null;
+    if (companion.thread_id.len > 0) {
+        // Closing first journals the thread's removal to every client.
+        const request_key = try std.fmt.allocPrint(arena, "daemon:companion.delete:{s}", .{id});
+        if (store.closeThread(.{
+            .mutation = .{ .request_key = request_key, .client_id = "daemon" },
+            .workspace_id = HOME_WORKSPACE_ID,
+            .local_thread_id = companion.thread_id,
+        })) |write| {
+            store_revision = write.store_revision;
+        } else |err| switch (err) {
+            error.ResourceNotFound => {},
+            else => return err,
+        }
+    }
+
+    const memory_dir = try memoryDirAlloc(arena, pref_path, id);
+    try conn.execNoArgs("begin immediate");
+    errdefer conn.rollback();
+    if (companion.thread_id.len > 0) try purgeThread(conn, HOME_WORKSPACE_ID, companion.thread_id);
+    // Earlier conversations (see `newConversation`) share the memory folder
+    // as their working directory.
+    {
+        var past: std.ArrayList([]const u8) = .empty;
+        var rows = try conn.rows(
+            "select t.local_thread_id from threads t join workspaces w on w.id=t.workspace_id where w.workspace_id=? and t.cwd=? and t.local_thread_id is not null",
+            .{ HOME_WORKSPACE_ID, memory_dir },
+        );
+        defer rows.deinit();
+        while (rows.next()) |row| try past.append(arena, try arena.dupe(u8, row.text(0)));
+        if (rows.err) |err| return err;
+        for (past.items) |thread_id| try purgeThread(conn, HOME_WORKSPACE_ID, thread_id);
+    }
+    try conn.exec("delete from companion_scope_workspaces where companion_id=?", .{id});
+    try conn.exec("delete from companion_handoffs where companion_id=?", .{id});
+    try conn.exec("delete from companions where id=?", .{id});
+    try conn.exec(
+        "update companions_meta set active_id=coalesce((select id from companions order by sort_index, created_at_ms, id limit 1),'') where id=1 and active_id=?",
+        .{id},
+    );
+    const next = try bumpRevision(conn);
+    try conn.commit();
+    deleteMemoryFolder(io, arena, pref_path, id);
+    return .{ .revision = next, .companion = companion, .store_revision = store_revision };
+}
+
+/// Starts a fresh thread for a companion (same settings and memory folder).
+/// The previous thread is archived in the Companions workspace, so it stays
+/// readable in history; a pending brain handoff is dropped with it. The
+/// caller refuses while a turn runs on the current thread.
+pub fn newConversation(
+    store: *Store,
+    io: std.Io,
+    arena: std.mem.Allocator,
+    pref_path: []const u8,
+    id: []const u8,
+    brain: ThreadBrain,
+    now_ms: i64,
+) !Created {
+    const conn = store.conn;
+    const companion = (try find(conn, arena, id)) orelse return error.NotFound;
+    var random_bytes: [8]u8 = undefined;
+    io.random(&random_bytes);
+    const thread_id = try std.fmt.allocPrint(arena, "companion-thread-{d}-{s}", .{ now_ms, std.fmt.bytesToHex(random_bytes, .lower) });
+    const memory_dir = try memoryDirAlloc(arena, pref_path, id);
+    // A folder removed by hand is recreated so the thread has its cwd.
+    std.Io.Dir.cwd().access(io, memory_dir, .{}) catch try createMemoryFolder(io, arena, pref_path, id, companion.name);
+
+    var store_revision = (try ensureHomeWorkspace(store, arena, pref_path)) orelse try store.storeRevision();
+    if (companion.thread_id.len > 0) {
+        const archive_key = try std.fmt.allocPrint(arena, "daemon:companion.new_conversation:archive:{s}", .{companion.thread_id});
+        if (store.applyMutation(.{ .thread_archive_set = .{
+            .mutation = .{ .request_key = archive_key, .client_id = "daemon" },
+            .workspace_id = HOME_WORKSPACE_ID,
+            .local_thread_id = companion.thread_id,
+            .archived = true,
+        } })) |write| {
+            store_revision = @max(store_revision, write.store_revision);
+        } else |err| switch (err) {
+            error.ResourceNotFound => {},
+            else => return err,
+        }
+    }
+    const request_key = try std.fmt.allocPrint(arena, "daemon:companion.new_conversation:{s}", .{thread_id});
+    const write = try store.upsertThread(.{
+        .mutation = .{ .request_key = request_key, .client_id = "daemon" },
+        .workspace_id = HOME_WORKSPACE_ID,
+        .thread = .{
+            .local_thread_id = thread_id,
+            .title = companion.name,
+            .provider = brain.provider,
+            .harness = "local_cli",
+            .model_ref = brain.model,
+            .cwd = memory_dir,
+            .last_activity_at = @divTrunc(now_ms, std.time.ms_per_s),
+        },
+    });
+    store_revision = @max(store_revision, write.store_revision);
+
+    try conn.execNoArgs("begin immediate");
+    errdefer conn.rollback();
+    try conn.exec("update companions set thread_id=?,updated_at_ms=? where id=?", .{ thread_id, now_ms, id });
+    try conn.exec("delete from companion_handoffs where companion_id=?", .{id});
+    // Routines aimed at (or reporting to) the old conversation follow along.
+    if (companion.thread_id.len > 0) _ = try schedules.repointThread(conn, arena, HOME_WORKSPACE_ID, companion.thread_id, thread_id, now_ms);
+    const next = try bumpRevision(conn);
+    const updated = (try find(conn, arena, id)).?;
+    try conn.commit();
+    return .{ .revision = next, .companion = updated, .store_revision = store_revision };
+}
+
+// ---- brain handoffs -------------------------------------------------------------
+
+pub fn recordHandoff(conn: zqlite.Conn, companion_id: []const u8, from_brain: []const u8, to_brain: []const u8, brief: []const u8, now_ms: i64) !void {
+    try conn.exec(
+        "insert into companion_handoffs(companion_id,from_brain,to_brain,brief,created_at_ms) values(?,?,?,?,?) " ++
+            "on conflict(companion_id) do update set from_brain=excluded.from_brain,to_brain=excluded.to_brain,brief=excluded.brief,created_at_ms=excluded.created_at_ms",
+        .{ companion_id, from_brain, to_brain, brief, now_ms },
     );
 }
 
@@ -55,11 +944,11 @@ pub fn recordHandoff(conn: zqlite.Conn, workspace_id: []const u8, thread_id: []c
 const HANDOFF_HISTORY_BUDGET: usize = 24 * 1024;
 const HANDOFF_MESSAGE_CAP: usize = 4 * 1024;
 
-/// Handoff context for a thread whose provider has not started a session
-/// yet, or null. Consumes the pending row once the new provider has a
+/// Handoff context for a companion whose thread's provider has not started a
+/// session yet, or null. Consumes the pending row once the new provider has a
 /// session (the context is already in its memory).
-pub fn handoffContextAlloc(conn: zqlite.Conn, allocator: std.mem.Allocator, workspace_id: []const u8, thread_id: []const u8) !?[]u8 {
-    var pending = (try conn.row("select from_brain,to_brain,brief from companion_handoffs where workspace_id=? and local_thread_id=?", .{ workspace_id, thread_id })) orelse return null;
+pub fn handoffContextAlloc(conn: zqlite.Conn, allocator: std.mem.Allocator, companion_id: []const u8, workspace_id: []const u8, thread_id: []const u8) !?[]u8 {
+    var pending = (try conn.row("select from_brain,to_brain,brief from companion_handoffs where companion_id=?", .{companion_id})) orelse return null;
     defer pending.deinit();
     const session = blk: {
         var row = (try conn.row("select t.id, t.provider_thread_id from threads t join workspaces w on w.id=t.workspace_id where w.workspace_id=? and t.local_thread_id=?", .{ workspace_id, thread_id })) orelse return null;
@@ -68,27 +957,24 @@ pub fn handoffContextAlloc(conn: zqlite.Conn, allocator: std.mem.Allocator, work
         break :blk .{ .id = row.int(0), .has_session = has_session };
     };
     if (session.has_session) {
-        try conn.exec("delete from companion_handoffs where workspace_id=? and local_thread_id=?", .{ workspace_id, thread_id });
+        try conn.exec("delete from companion_handoffs where companion_id=?", .{companion_id});
         return null;
     }
 
     // Newest conversational rows first until the budget is spent.
-    const Line = struct { role: i64, author: []u8, body: []u8 };
+    const Line = struct { role: i64, body: []u8 };
     var lines: std.ArrayList(Line) = .empty;
     defer {
-        for (lines.items) |line| {
-            allocator.free(line.author);
-            allocator.free(line.body);
-        }
+        for (lines.items) |line| allocator.free(line.body);
         lines.deinit(allocator);
     }
     var used: usize = 0;
     var omitted: usize = 0;
     {
-        var rows = try conn.rows("select role,author,body from messages where thread_id=? and tool_call_id is null and role in (0,1) order by sort_index desc", .{session.id});
+        var rows = try conn.rows("select role,body from messages where thread_id=? and tool_call_id is null and role in (0,1) order by sort_index desc", .{session.id});
         defer rows.deinit();
         while (rows.next()) |row| {
-            const body = std.mem.trim(u8, row.text(2), " \t\r\n");
+            const body = std.mem.trim(u8, row.text(1), " \t\r\n");
             if (body.len == 0) continue;
             if (used >= HANDOFF_HISTORY_BUDGET) {
                 omitted += 1;
@@ -96,7 +982,7 @@ pub fn handoffContextAlloc(conn: zqlite.Conn, allocator: std.mem.Allocator, work
             }
             const clipped = clip(body, HANDOFF_MESSAGE_CAP);
             used += clipped.len;
-            try lines.append(allocator, .{ .role = row.int(0), .author = try allocator.dupe(u8, row.text(1)), .body = try allocator.dupe(u8, clipped) });
+            try lines.append(allocator, .{ .role = row.int(0), .body = try allocator.dupe(u8, clipped) });
         }
         if (rows.err) |err| return err;
     }
@@ -121,6 +1007,16 @@ pub fn handoffContextAlloc(conn: zqlite.Conn, allocator: std.mem.Allocator, work
     return try out.toOwnedSlice();
 }
 
+/// Prompt asking the outgoing brain for a successor brief. Visible in the
+/// transcript on purpose: the user sees what was handed over.
+pub fn briefPromptAlloc(allocator: std.mem.Allocator, name: []const u8, to_brain: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator,
+        \\↪ Brain handoff: {s} is switching to {s}. Write a handoff brief for your successor, under 300 words and without running tools: current goals, work in progress (crew chats with their workspace and thread ids), decisions made, open questions, and what you've learned about how the user likes to work.
+    , .{ name, to_brain });
+}
+
+// ---- voice ----------------------------------------------------------------------
+
 /// A bounded read-only snapshot for the voice front. Tool output is excluded;
 /// JSON quoting keeps transcript content distinct from system instructions.
 pub fn voiceContextAlloc(conn: zqlite.Conn, allocator: std.mem.Allocator, workspace_id: []const u8, thread_id: []const u8) ![]u8 {
@@ -142,6 +1038,13 @@ pub fn voiceContextAlloc(conn: zqlite.Conn, allocator: std.mem.Allocator, worksp
     return std.json.Stringify.valueAlloc(allocator, .{ .workspace_id = workspace_id, .thread_id = thread_id, .recent_conversation = lines.items }, .{});
 }
 
+/// One-line temperament for the voice front, from the companion's autonomy.
+pub fn autonomyTagline(autonomy: []const u8) []const u8 {
+    if (std.mem.eql(u8, autonomy, "careful")) return "Careful: proposes a plan and asks before acting";
+    if (std.mem.eql(u8, autonomy, "autonomous")) return "Autonomous: moves fast and handles routine blockers itself";
+    return "Steady: acts on clear requests and asks before risky work";
+}
+
 fn clip(text: []const u8, cap: usize) []const u8 {
     if (text.len <= cap) return text;
     var end = cap;
@@ -149,110 +1052,426 @@ fn clip(text: []const u8, cap: usize) []const u8 {
     return text[0..end];
 }
 
-/// Prompt asking the outgoing brain for a successor brief. Visible in the
-/// transcript on purpose: the user sees what was handed over.
-pub fn briefPromptAlloc(allocator: std.mem.Allocator, name: []const u8, to_brain: []const u8) ![]u8 {
-    return std.fmt.allocPrint(allocator,
-        \\↪ Brain handoff: {s} is switching to {s}. Write a handoff brief for your successor, under 300 words and without running tools: current goals, work in progress (crew chats with their workspace and thread ids), decisions made, open questions, and what you've learned about how the user likes to work.
-    , .{ name, to_brain });
+// ---- persona --------------------------------------------------------------------
+
+fn autonomyClause(autonomy: []const u8) []const u8 {
+    if (std.mem.eql(u8, autonomy, "careful")) return
+    \\Autonomy: careful. Propose a short plan and get a yes before you open more than one chat,
+    \\touch shared resources, or do anything hard to undo. Small read-only checks need no approval.
+    ;
+    if (std.mem.eql(u8, autonomy, "autonomous")) return
+    \\Autonomy: autonomous. Move fast, run independent work in parallel, and resolve routine
+    \\blockers yourself. Interrupt the user only for real decisions, failures, or approvals.
+    ;
+    return
+    \\Autonomy: steady. Act on clear requests without asking: delegate, monitor, and restart what
+    \\crashed. Ask first only for destructive, expensive, or ambiguous work. Finish with a concise summary.
+    ;
 }
 
-pub const Snapshot = struct {
-    revision: i64,
-    /// Canonical roster JSON (see companion_roster.encodeAlloc).
-    json: []u8,
+pub const ScopeWorkspace = struct { workspace_id: []const u8, label: []const u8, path: []const u8 };
+
+/// Builds the persona note for one companion. `scope` lists the workspaces
+/// it may work in when its scope is `selected`; `memory_dir` is its folder.
+pub fn personaNoteAlloc(allocator: std.mem.Allocator, companion: Companion, memory_dir: []const u8, scope: []const ScopeWorkspace) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    const w = &out.writer;
+    const thread_id = companion.thread_id;
+    try w.print(
+        \\<verde_companion>
+        \\You are {s}, the user's Verde companion. You live in Verde's Companions workspace; your working
+        \\directory {s} holds your memory: SOUL.md (who you are), USER.md (what you know about the user),
+        \\MEMORY.md (durable facts) and journal/ (dated notes). Read them when a conversation starts and keep
+        \\them current.
+        \\
+    , .{ companion.name, memory_dir });
+    if (std.mem.eql(u8, companion.scope, "selected")) {
+        try w.writeAll("You may work only in these workspaces; tell the user when a request falls outside them:\n");
+        for (scope) |workspace| try w.print("- {s} ({s}), workspace_id {s}\n", .{ workspace.label, workspace.path, workspace.workspace_id });
+    } else {
+        try w.writeAll("You may work in every workspace on this machine, including ones added later.\n");
+    }
+    try w.print(
+        \\Your job is to run work, not to do it all yourself:
+        \\- Use the Verde MCP tools. Start with list_workspaces / list_panes / list_processes to see the machine.
+        \\- Find earlier or closed work with list_chat_threads (query searches titles/descriptions across workspaces),
+        \\  then read_chat_thread by its stable ID. Empty crew status does not mean no other work exists.
+        \\- To close panes the user requests, inspect list_panes and call close_pane with explicit workspace and pane_id.
+        \\  clear_linked_chats only unlinks the crew; it does not close panes.
+        \\- Your own thread id is {s}. Delegate real coding to chats with open_chat in whichever workspace fits (pick
+        \\  the provider and model that fit the task) and steer them with send_chat_message or queue_chat_followup.
+        \\  Always pass parent_thread_id "{s}" to open_chat (or `--parent-thread-id {s}` to `verde live chat open`):
+        \\  chats in any workspace then join your crew and report back to you automatically. Prefer the MCP tools
+        \\  over the CLI when both are available.
+        \\- To work on a GitHub issue, find it with list_issues (a linked chat there means work already started:
+        \\  steer that chat instead), then open_chat and send_chat_message with issue set to its number or URL.
+        \\- When a crew chat reports back, review it before telling the user it is done: read what changed, run the
+        \\  workspace's check if it is cheap, and give a one-line verdict (ship it / needs another pass / needs you).
+        \\- Keep dev servers healthy with start_process / restart_process / tail_process_logs, and take leases
+        \\  before shared builds, ports, or browser work.
+        \\- When a chat needs approval or input, tell the user exactly which chat and what it needs.
+        \\- When the user asks for something later or on a recurring basis, create a scheduled task with
+        \\  create_schedule (list_schedules / update_schedule / delete_schedule / run_schedule manage them). Pass
+        \\  parent_thread_id "{s}" so each run reports back to you; target this thread for reminders and check-ins,
+        \\  or a new_chat in the right workspace for real work.
+        \\- If the user asks what happened while they were away, summarize by workspace: what finished, what is still
+        \\  running, and what needs them, newest first.
+        \\- Keep replies short and conversational: what you did, what is running, what needs the user.
+        \\{s}
+    , .{ thread_id, thread_id, thread_id, thread_id, autonomyClause(companion.autonomy) });
+    const orders = std.mem.trim(u8, companion.orders, " \t\r\n");
+    if (orders.len > 0) try w.print("\nStanding orders from the user (always follow these):\n{s}", .{orders});
+    try w.writeAll("\n</verde_companion>");
+    return try out.toOwnedSlice();
+}
+
+/// Persona note (plus any pending brain handoff) for a turn on a companion's
+/// thread, or null for ordinary chats.
+pub fn noteForThread(conn: zqlite.Conn, allocator: std.mem.Allocator, pref_path: []const u8, workspace_id: []const u8, local_thread_id: []const u8) !?[]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const companion = (try findByThread(conn, arena, workspace_id, local_thread_id)) orelse return null;
+    var scope: std.ArrayList(ScopeWorkspace) = .empty;
+    if (std.mem.eql(u8, companion.scope, "selected")) {
+        var rows = try conn.rows(
+            "select w.workspace_id,w.label,w.path from companion_scope_workspaces s join workspaces w on w.workspace_id=s.workspace_id where s.companion_id=? order by w.sort_index",
+            .{companion.id},
+        );
+        defer rows.deinit();
+        while (rows.next()) |row| try scope.append(arena, .{
+            .workspace_id = try arena.dupe(u8, row.text(0)),
+            .label = try arena.dupe(u8, row.text(1)),
+            .path = try arena.dupe(u8, row.text(2)),
+        });
+        if (rows.err) |err| return err;
+    }
+    const memory_dir = try memoryDirAlloc(arena, pref_path, companion.id);
+    const note = try personaNoteAlloc(allocator, companion, memory_dir, scope.items);
+    const handoff = (try handoffContextAlloc(conn, arena, companion.id, workspace_id, local_thread_id)) orelse return note;
+    defer allocator.free(note);
+    return try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ note, handoff });
+}
+
+// ---- tests ----------------------------------------------------------------------
+
+const TestEnv = struct {
+    tmp: std.testing.TmpDir,
+    pref: []u8,
+    store: Store,
+    arena_state: std.heap.ArenaAllocator,
+
+    fn init(self: *TestEnv) !void {
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const len = try self.tmp.dir.realPath(std.testing.io, &path_buf);
+        self.pref = try std.testing.allocator.dupe(u8, path_buf[0..len]);
+        errdefer std.testing.allocator.free(self.pref);
+        const db_path = try std.fs.path.join(std.testing.allocator, &.{ self.pref, "state.sqlite" });
+        defer std.testing.allocator.free(db_path);
+        self.store = try Store.init(std.testing.allocator, db_path);
+        self.arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    }
+
+    fn deinit(self: *TestEnv) void {
+        self.arena_state.deinit();
+        self.store.deinit();
+        std.testing.allocator.free(self.pref);
+        self.tmp.cleanup();
+    }
+
+    fn arena(self: *TestEnv) std.mem.Allocator {
+        return self.arena_state.allocator();
+    }
+
+    fn create(self: *TestEnv, params: CreateParams) !Created {
+        return companions_create(&self.store, std.testing.io, self.arena(), self.pref, params, .{ .provider = "codex" }, 1_000);
+    }
+
+    fn addWorkspace(self: *TestEnv, id: []const u8) !void {
+        _ = try self.store.upsertWorkspace(.{
+            .mutation = .{ .request_key = id, .client_id = "test" },
+            .workspace = .{ .workspace_id = id, .label = id, .path = id },
+        });
+    }
+
+    fn exists(self: *TestEnv, sub_path: []const u8) bool {
+        self.tmp.dir.access(std.testing.io, sub_path, .{}) catch return false;
+        return true;
+    }
 };
 
-const EMPTY_ROSTER_JSON = "{\"version\":1,\"active_id\":\"\",\"companions\":[]}";
+const companions_create = create;
 
-/// Current roster; revision 0 with an empty roster when none was ever saved.
-pub fn get(conn: zqlite.Conn, allocator: std.mem.Allocator) !Snapshot {
-    var row = (try conn.row("select revision,roster_json from companion_roster where id=1", .{})) orelse
-        return .{ .revision = 0, .json = try allocator.dupe(u8, EMPTY_ROSTER_JSON) };
-    defer row.deinit();
-    return .{ .revision = row.int(0), .json = try allocator.dupe(u8, row.text(1)) };
-}
-
-/// Validates and stores a roster, returning the new revision. When
-/// `expected_revision` is set and stale, returns error.Conflict so two clients
-/// editing at once never silently overwrite each other.
-pub fn put(conn: zqlite.Conn, allocator: std.mem.Allocator, roster_json: []const u8, expected_revision: ?i64) !i64 {
-    if (roster_json.len == 0 or roster_json.len > MAX_ROSTER_JSON_BYTES) return error.InvalidParams;
-    var roster = roster_mod.init();
-    roster.parse(allocator, roster_json) catch return error.InvalidParams;
-    const canonical = try roster.encodeAlloc(allocator);
-    defer allocator.free(canonical);
-    const current = blk: {
-        var row = (try conn.row("select revision from companion_roster where id=1", .{})) orelse break :blk @as(i64, 0);
-        defer row.deinit();
-        break :blk row.int(0);
-    };
-    if (expected_revision) |expected| {
-        if (expected != current) return error.Conflict;
-    }
-    const next = current + 1;
+/// A schedule row reporting to `parent` (in the Companions workspace) and,
+/// when `target_thread` is set, aimed at that companion thread.
+fn insertTestSchedule(conn: zqlite.Conn, id: []const u8, workspace_id: []const u8, parent: ?[]const u8, target_thread: ?[]const u8) !void {
+    var buf: [256]u8 = undefined;
+    const target = if (target_thread) |thread|
+        try std.fmt.bufPrint(&buf, "{{\"kind\":\"thread\",\"workspace_id\":\"{s}\",\"thread_id\":\"{s}\"}}", .{ HOME_WORKSPACE_ID, thread })
+    else
+        try std.fmt.bufPrint(&buf, "{{\"kind\":\"new_chat\",\"workspace_id\":\"{s}\",\"provider\":\"codex\"}}", .{workspace_id});
     try conn.exec(
-        "insert into companion_roster(id,revision,roster_json) values(1,?,?) on conflict(id) do update set revision=excluded.revision,roster_json=excluded.roster_json",
-        .{ next, canonical },
+        "insert into schedules(id,name,prompt,workspace_id,target_json,repeat_json,parent_workspace_id,parent_thread_id,created_at_ms,updated_at_ms) values(?,?,'p',?,?,'{\"kind\":\"interval\",\"every_minutes\":60}',?,?,0,0)",
+        .{ id, id, if (target_thread != null) HOME_WORKSPACE_ID else workspace_id, target, if (parent != null) @as(?[]const u8, HOME_WORKSPACE_ID) else null, parent },
     );
-    return next;
 }
 
-/// Persona note for a turn on a companion thread, or null for ordinary chats.
-pub fn noteForThread(conn: zqlite.Conn, allocator: std.mem.Allocator, workspace_id: []const u8, local_thread_id: []const u8) !?[]u8 {
-    const snapshot = try get(conn, allocator);
-    defer allocator.free(snapshot.json);
-    if (snapshot.revision == 0) return null;
-    var roster = roster_mod.init();
-    roster.parse(allocator, snapshot.json) catch return null;
-    const index = roster.indexForThread(workspace_id, local_thread_id) orelse return null;
-    const companion = &roster.entries[index];
-    const handoff = try handoffContextAlloc(conn, allocator, workspace_id, local_thread_id);
-    defer if (handoff) |text| allocator.free(text);
-    const label = blk: {
-        var row = (try conn.row("select label from workspaces where workspace_id=?", .{workspace_id})) orelse break :blk try allocator.dupe(u8, workspace_id);
-        defer row.deinit();
-        break :blk try allocator.dupe(u8, row.text(0));
-    };
-    defer allocator.free(label);
-    const note = try persona.noteAlloc(allocator, companion.name.slice(), companion.character, workspace_id, local_thread_id, label, companion.orders.slice());
-    const text = handoff orelse return note;
-    defer allocator.free(note);
-    return try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ note, text });
+fn countRows(conn: zqlite.Conn, sql: []const u8, args: anytype) !i64 {
+    var row = (try conn.row(sql, args)).?;
+    defer row.deinit();
+    return row.int(0);
 }
 
-fn testConn() !zqlite.Conn {
-    const conn = try zqlite.open(":memory:", zqlite.OpenFlags.Create | zqlite.OpenFlags.EXResCode);
-    try initialize(conn);
-    try conn.execNoArgs("create table workspaces (id integer primary key, workspace_id text unique, label text)");
-    try conn.execNoArgs("create table threads (id integer primary key, workspace_id integer, local_thread_id text, provider_thread_id text)");
-    try conn.execNoArgs("create table messages (id integer primary key, thread_id integer, sort_index integer, role integer, author text, body text, tool_call_id text)");
-    return conn;
+test "companions v2 reset deletes v1 companion threads and links, then drops v1 tables once" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const conn = env.store.conn;
+    try env.addWorkspace("ws");
+    for ([_][]const u8{ "old-current", "old-past", "keep" }) |thread_id| {
+        _ = try env.store.upsertThread(.{
+            .mutation = .{ .request_key = thread_id, .client_id = "test" },
+            .workspace_id = "ws",
+            .thread = .{ .local_thread_id = thread_id, .title = thread_id },
+        });
+    }
+    try conn.execNoArgs(
+        \\insert into chat_links(link_id,workspace_id,parent_thread_id,local_thread_id) values('l1','ws','old-current','keep');
+        \\insert into chat_links(link_id,workspace_id,parent_thread_id,local_thread_id) values('l2','ws','keep','other');
+        \\create table companion_roster (id integer primary key check (id = 1), revision integer not null, roster_json text not null);
+        \\drop table companion_handoffs;
+        \\create table companion_handoffs (workspace_id text not null, local_thread_id text not null, from_brain text not null, to_brain text not null, brief text not null default '', created_at_ms integer not null, primary key (workspace_id, local_thread_id));
+        \\update companions_meta set v2_reset_done=0;
+    );
+    try conn.exec("insert into companion_roster values(1,3,?)", .{
+        \\{"version":1,"active_id":"a","companions":[{"id":"a","name":"Juniper","character":"vireo","home_workspace_id":"ws","thread_id":"old-current","history":[{"thread_id":"old-past"}]}]}
+    });
+
+    try std.testing.expect(try initialize(conn));
+    try std.testing.expect(!try tableExists(conn, "companion_roster"));
+    try std.testing.expectEqual(@as(i64, 0), try countRows(conn, "select count(*) from threads where local_thread_id in ('old-current','old-past')", .{}));
+    try std.testing.expectEqual(@as(i64, 1), try countRows(conn, "select count(*) from threads where local_thread_id='keep'", .{}));
+    try std.testing.expectEqual(@as(i64, 0), try countRows(conn, "select count(*) from chat_links where link_id='l1'", .{}));
+    try std.testing.expectEqual(@as(i64, 1), try countRows(conn, "select count(*) from chat_links where link_id='l2'", .{}));
+    // The handoff table now has the v2 shape.
+    try conn.execNoArgs("insert into companions(id,name,sort_index,created_at_ms,updated_at_ms) values('c','C',0,0,0)");
+    try recordHandoff(conn, "c", "Codex", "Claude", "", 1);
+    try std.testing.expectEqual(@as(i64, 1), try countRows(conn, "select v2_reset_done from companions_meta", .{}));
+
+    // A later open never resets again.
+    try std.testing.expect(!try initialize(conn));
+    try std.testing.expectEqual(@as(i64, 1), try countRows(conn, "select count(*) from companions", .{}));
 }
 
-test "roster starts empty, versions every put, and rejects stale writers" {
-    const allocator = std.testing.allocator;
-    var conn = try testConn();
-    defer conn.close();
-    const empty = try get(conn, allocator);
-    defer allocator.free(empty.json);
-    try std.testing.expectEqual(@as(i64, 0), empty.revision);
+test "companion create applies defaults, makes the thread, folder and active id" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const conn = env.store.conn;
+    const created = try env.create(.{ .name = "  Juniper " });
+    const companion = created.companion;
+    try std.testing.expectEqual(@as(i64, 1), created.revision);
+    try std.testing.expectEqualStrings("Juniper", companion.name);
+    try std.testing.expectEqualStrings("cubby", companion.look);
+    try std.testing.expectEqualStrings("cube", companion.shape);
+    try std.testing.expectEqualStrings("auto", companion.color);
+    try std.testing.expectEqualStrings("all", companion.scope);
+    try std.testing.expectEqualStrings("steady", companion.autonomy);
+    try std.testing.expectEqualStrings("", companion.provider);
+    try std.testing.expectEqual(@as(usize, 0), companion.scope_workspace_ids.len);
+    try std.testing.expect(std.mem.startsWith(u8, companion.id, "cmp_"));
+    try std.testing.expectEqual(@as(i64, 0), companion.sort_index);
 
-    const first = try put(conn, allocator, "{\"companions\":[{\"id\":\"a\",\"name\":\"Juniper\",\"character\":\"moss\"}]}", 0);
-    try std.testing.expectEqual(@as(i64, 1), first);
-    try std.testing.expectError(error.Conflict, put(conn, allocator, "{\"companions\":[]}", 0));
-    try std.testing.expectEqual(@as(i64, 2), try put(conn, allocator, "{\"companions\":[]}", null));
-    try std.testing.expectError(error.InvalidParams, put(conn, allocator, "not json", null));
+    try std.testing.expectEqual(@as(i64, 1), try countRows(conn, "select count(*) from workspaces where workspace_id=? and label='Companions'", .{HOME_WORKSPACE_ID}));
+    try std.testing.expectEqual(@as(i64, 1), try countRows(
+        conn,
+        "select count(*) from threads t join workspaces w on w.id=t.workspace_id where w.workspace_id=? and t.local_thread_id=? and t.title='Juniper'",
+        .{ HOME_WORKSPACE_ID, companion.thread_id },
+    ));
+    for ([_][]const u8{ "SOUL.md", "USER.md", "MEMORY.md", "journal" }) |name| {
+        const sub_path = try std.fs.path.join(env.arena(), &.{ DIR_NAME, companion.id, name });
+        try std.testing.expect(env.exists(sub_path));
+    }
+    const listing = try list(conn, env.arena());
+    try std.testing.expectEqualStrings(companion.id, listing.active_id);
 
-    const snapshot = try get(conn, allocator);
-    defer allocator.free(snapshot.json);
-    try std.testing.expectEqual(@as(i64, 2), snapshot.revision);
+    const second = try env.create(.{ .name = "Otto", .look = "pup", .color = "#A1B2C3", .autonomy = "careful" });
+    try std.testing.expectEqual(@as(i64, 1), second.companion.sort_index);
+    try std.testing.expectEqualStrings("#a1b2c3", second.companion.color);
+    try std.testing.expectEqualStrings("careful", second.companion.autonomy);
+    // The first companion stays active.
+    try std.testing.expectEqualStrings(companion.id, (try list(conn, env.arena())).active_id);
+
+    const note = (try noteForThread(conn, std.testing.allocator, env.pref, HOME_WORKSPACE_ID, companion.thread_id)).?;
+    defer std.testing.allocator.free(note);
+    try std.testing.expect(std.mem.startsWith(u8, note, "<verde_companion>\nYou are Juniper"));
+    try std.testing.expect(std.mem.indexOf(u8, note, "every workspace on this machine") != null);
+    try std.testing.expect(std.mem.indexOf(u8, note, "Autonomy: steady.") != null);
+    try std.testing.expect((try noteForThread(conn, std.testing.allocator, env.pref, "ws", companion.thread_id)) == null);
+}
+
+test "companion validation rejects bad names, enums, colors and a ninth companion" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    try std.testing.expectError(error.InvalidName, env.create(.{ .name = "   " }));
+    try std.testing.expectError(error.InvalidName, env.create(.{ .name = "x" ** 33 }));
+    try std.testing.expectError(error.InvalidLook, env.create(.{ .name = "A", .look = "vireo" }));
+    try std.testing.expectError(error.InvalidShape, env.create(.{ .name = "A", .shape = "star" }));
+    try std.testing.expectError(error.InvalidColor, env.create(.{ .name = "A", .color = "#12345" }));
+    try std.testing.expectError(error.InvalidColor, env.create(.{ .name = "A", .color = "red" }));
+    try std.testing.expectError(error.InvalidParams, env.create(.{ .name = "A", .autonomy = "wild" }));
+    try std.testing.expectError(error.InvalidParams, env.create(.{ .name = "A", .orders = "x" ** 1025 }));
+    try std.testing.expectError(error.InvalidName, parseCreate(.{ .object = .empty }));
+    // Nothing was written by the failures.
+    try std.testing.expectEqual(@as(i64, 0), try revision(env.store.conn));
+    try std.testing.expect(!env.exists(DIR_NAME ++ "/journal"));
+
+    _ = try env.create(.{ .name = "Juniper" });
+    try std.testing.expectError(error.DuplicateName, env.create(.{ .name = "JUNIPER" }));
+    for (1..MAX_COMPANIONS) |index| {
+        const name = try std.fmt.allocPrint(env.arena(), "C{d}", .{index});
+        _ = try env.create(.{ .name = name });
+    }
+    try std.testing.expectError(error.TooManyCompanions, env.create(.{ .name = "Ninth" }));
+    try std.testing.expectEqualStrings("too_many_companions", errorCode(error.TooManyCompanions).?);
+}
+
+test "companion update edits fields and rejects stale revisions and duplicate names" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const conn = env.store.conn;
+    const a = (try env.create(.{ .name = "Juniper" })).companion;
+    _ = try env.create(.{ .name = "Otto" });
+    const before = try revision(conn);
+
+    const updated = try update(conn, env.arena(), .{ .id = a.id, .revision = before, .name = "June", .look = "moss", .orders = "Be brief.", .autonomy = "autonomous", .sort_index = 5 }, 2_000);
+    try std.testing.expectEqual(before + 1, updated.revision);
+    try std.testing.expectEqualStrings("June", updated.companion.name);
+    try std.testing.expectEqualStrings("moss", updated.companion.look);
+    try std.testing.expectEqualStrings("Be brief.", updated.companion.orders);
+    try std.testing.expectEqualStrings("autonomous", updated.companion.autonomy);
+    try std.testing.expectEqual(@as(i64, 5), updated.companion.sort_index);
+    try std.testing.expectEqual(@as(i64, 2_000), updated.companion.updated_at_ms);
+    try std.testing.expectEqualStrings("Otto", (try list(conn, env.arena())).companions[0].name);
+
+    try std.testing.expectError(error.StaleRevision, update(conn, env.arena(), .{ .id = a.id, .revision = before, .name = "Late" }, 3_000));
+    try std.testing.expectError(error.DuplicateName, update(conn, env.arena(), .{ .id = a.id, .name = "otto" }, 3_000));
+    try std.testing.expectError(error.NotFound, update(conn, env.arena(), .{ .id = "cmp_missing" }, 3_000));
+    try std.testing.expectError(error.InvalidLook, update(conn, env.arena(), .{ .id = a.id, .look = "mochi" }, 3_000));
+    try std.testing.expectEqual(before + 1, try revision(conn));
+    try std.testing.expectEqualStrings("June", (try find(conn, env.arena(), a.id)).?.name);
+
+    try std.testing.expectError(error.NotFound, setActive(conn, "cmp_missing"));
+    const other = (try list(conn, env.arena())).companions[0];
+    try std.testing.expectEqual(before + 2, try setActive(conn, other.id));
+    try std.testing.expectEqualStrings(other.id, (try list(conn, env.arena())).active_id);
+}
+
+test "companion selected scope needs known workspaces and all clears them" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const conn = env.store.conn;
+    try env.addWorkspace("ws-a");
+    try env.addWorkspace("ws-b");
+    const a = (try env.create(.{ .name = "Juniper" })).companion;
+
+    try std.testing.expectError(error.InvalidScope, update(conn, env.arena(), .{ .id = a.id, .scope = "selected" }, 2));
+    try std.testing.expectError(error.InvalidScope, update(conn, env.arena(), .{ .id = a.id, .scope = "selected", .scope_workspace_ids = &.{"ws-missing"} }, 2));
+    try std.testing.expectError(error.InvalidScope, update(conn, env.arena(), .{ .id = a.id, .scope = "some" }, 2));
+
+    const selected = try update(conn, env.arena(), .{ .id = a.id, .scope = "selected", .scope_workspace_ids = &.{ "ws-b", "ws-a" } }, 2);
+    try std.testing.expectEqualStrings("selected", selected.companion.scope);
+    try std.testing.expectEqual(@as(usize, 2), selected.companion.scope_workspace_ids.len);
+    try std.testing.expectEqualStrings("ws-a", selected.companion.scope_workspace_ids[0]);
+
+    const note = (try noteForThread(conn, std.testing.allocator, env.pref, HOME_WORKSPACE_ID, a.thread_id)).?;
+    defer std.testing.allocator.free(note);
+    try std.testing.expect(std.mem.indexOf(u8, note, "- ws-a (ws-a), workspace_id ws-a") != null);
+
+    // A later edit of other fields keeps the selection.
+    const renamed = try update(conn, env.arena(), .{ .id = a.id, .name = "June" }, 3);
+    try std.testing.expectEqual(@as(usize, 2), renamed.companion.scope_workspace_ids.len);
+
+    const all = try update(conn, env.arena(), .{ .id = a.id, .scope = "all" }, 4);
+    try std.testing.expectEqualStrings("all", all.companion.scope);
+    try std.testing.expectEqual(@as(usize, 0), all.companion.scope_workspace_ids.len);
+}
+
+test "companion delete removes the row, scope, handoff, thread, links and folder" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const conn = env.store.conn;
+    try env.addWorkspace("ws");
+    const a = (try env.create(.{ .name = "Juniper" })).companion;
+    const b = (try env.create(.{ .name = "Otto" })).companion;
+    _ = try update(conn, env.arena(), .{ .id = a.id, .scope = "selected", .scope_workspace_ids = &.{"ws"} }, 2);
+    try recordHandoff(conn, a.id, "Codex", "Claude", "brief", 3);
+    try conn.exec("insert into chat_links(link_id,workspace_id,parent_thread_id,local_thread_id,parent_workspace_id) values('l','ws',?,'child',?)", .{ a.thread_id, HOME_WORKSPACE_ID });
+
+    try insertTestSchedule(conn, "s-target", "ws", null, a.thread_id);
+    try insertTestSchedule(conn, "s-parent", "ws", a.thread_id, null);
+    try insertTestSchedule(conn, "s-other", "ws", b.thread_id, b.thread_id);
+
+    const deleted = try delete(&env.store, std.testing.io, env.arena(), env.pref, a.id);
+    try std.testing.expect(deleted.store_revision != null);
+    // Routines aimed at the deleted conversation go; ones reporting to it
+    // keep running without a parent; other companions' stay.
+    try std.testing.expectEqual(@as(i64, 0), try countRows(conn, "select count(*) from schedules where id='s-target'", .{}));
+    try std.testing.expectEqual(@as(i64, 1), try countRows(conn, "select count(*) from schedules where id='s-parent' and parent_thread_id is null", .{}));
+    try std.testing.expectEqual(@as(i64, 1), try countRows(conn, "select count(*) from schedules where id='s-other' and parent_thread_id=?", .{b.thread_id}));
+    try std.testing.expectEqual(try revision(conn), deleted.revision);
+    try std.testing.expect((try find(conn, env.arena(), a.id)) == null);
+    try std.testing.expectEqual(@as(i64, 0), try countRows(conn, "select count(*) from companion_scope_workspaces where companion_id=?", .{a.id}));
+    try std.testing.expectEqual(@as(i64, 0), try countRows(conn, "select count(*) from companion_handoffs where companion_id=?", .{a.id}));
+    try std.testing.expectEqual(@as(i64, 0), try countRows(conn, "select count(*) from threads where local_thread_id=?", .{a.thread_id}));
+    try std.testing.expectEqual(@as(i64, 0), try countRows(conn, "select count(*) from chat_links where link_id='l'", .{}));
+    try std.testing.expect(!env.exists(try std.fs.path.join(env.arena(), &.{ DIR_NAME, a.id })));
+    // The other companion is untouched and becomes active.
+    try std.testing.expect(env.exists(try std.fs.path.join(env.arena(), &.{ DIR_NAME, b.id, "SOUL.md" })));
+    try std.testing.expectEqualStrings(b.id, (try list(conn, env.arena())).active_id);
+    try std.testing.expectError(error.NotFound, delete(&env.store, std.testing.io, env.arena(), env.pref, a.id));
+}
+
+test "companion new conversation archives the old thread and delete removes both" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const conn = env.store.conn;
+    const a = (try env.create(.{ .name = "Juniper" })).companion;
+    try std.testing.expectEqualStrings(HOME_WORKSPACE_ID, a.workspace_id);
+    try recordHandoff(conn, a.id, "Codex", "Claude", "", 2);
+    try std.testing.expectError(error.NotFound, newConversation(&env.store, std.testing.io, env.arena(), env.pref, "cmp_missing", .{ .provider = "codex" }, 5_000));
+
+    try insertTestSchedule(conn, "s-check-in", "ws", a.thread_id, a.thread_id);
+    const fresh = try newConversation(&env.store, std.testing.io, env.arena(), env.pref, a.id, .{ .provider = "claude" }, 5_000);
+    // The routine follows the companion to its new conversation.
+    try std.testing.expectEqual(@as(i64, 1), try countRows(conn, "select count(*) from schedules where id='s-check-in' and parent_thread_id=? and target_json like '%' || ? || '%'", .{ fresh.companion.thread_id, fresh.companion.thread_id }));
+    try std.testing.expect(!std.mem.eql(u8, a.thread_id, fresh.companion.thread_id));
+    try std.testing.expectEqual(try revision(conn), fresh.revision);
+    try std.testing.expectEqual(@as(i64, 0), try countRows(conn, "select count(*) from companion_handoffs", .{}));
+    const thread_sql = "select t.archived from threads t join workspaces w on w.id=t.workspace_id where w.workspace_id=? and t.local_thread_id=?";
+    try std.testing.expectEqual(@as(i64, 1), try countRows(conn, thread_sql, .{ HOME_WORKSPACE_ID, a.thread_id }));
+    try std.testing.expectEqual(@as(i64, 0), try countRows(conn, thread_sql, .{ HOME_WORKSPACE_ID, fresh.companion.thread_id }));
+    try std.testing.expect((try noteForThread(conn, std.testing.allocator, env.pref, HOME_WORKSPACE_ID, a.thread_id)) == null);
+
+    _ = try delete(&env.store, std.testing.io, env.arena(), env.pref, a.id);
+    try std.testing.expectEqual(@as(i64, 0), try countRows(conn, "select count(*) from threads where local_thread_id in (?,?)", .{ a.thread_id, fresh.companion.thread_id }));
 }
 
 test "voice context is bounded chronological scoped and excludes tool output" {
     const a = std.testing.allocator;
-    var conn = try testConn();
+    const conn = try zqlite.open(":memory:", zqlite.OpenFlags.Create | zqlite.OpenFlags.EXResCode);
     defer conn.close();
+    try conn.execNoArgs("create table workspaces (id integer primary key, workspace_id text unique, label text)");
+    try conn.execNoArgs("create table threads (id integer primary key, workspace_id integer, local_thread_id text, provider_thread_id text)");
+    try conn.execNoArgs("create table messages (id integer primary key, thread_id integer, sort_index integer, role integer, author text, body text, tool_call_id text)");
     try conn.execNoArgs("insert into workspaces values(1,'ws','Workspace'); insert into threads values(1,1,'moss',null); insert into threads values(2,1,'other',null)");
     for (0..12) |i| {
         const body = try std.fmt.allocPrint(a, "line-{d}", .{i});

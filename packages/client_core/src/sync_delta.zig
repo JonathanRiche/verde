@@ -253,6 +253,7 @@ pub fn changes(tx: *h.Transaction, params: V) E!void {
     var scopes_bits: u8 = 0;
     var catalog = false;
     var git_changes = false;
+    var companions = false;
     for (result.entries) |entry| {
         if (entry.change_seq > result.next_cursor) return fallback(tx, false);
         // Replayed entries are already incorporated or already queued.
@@ -270,6 +271,9 @@ pub fn changes(tx: *h.Transaction, params: V) E!void {
             scopes_bits |= REGISTRY;
         } else if (eq(topic, "session")) {
             scopes_bits |= SESSIONS;
+        } else if (eq(topic, "companions")) {
+            // Not part of the sync snapshot: the companion module re-lists itself.
+            companions = true;
         } else if (!eq(topic, "notification")) {
             // Unknown topics refresh everything a legacy change would.
             scopes_bits |= ALL;
@@ -278,6 +282,7 @@ pub fn changes(tx: *h.Transaction, params: V) E!void {
     }
     if (result.next_cursor == previous) return;
     if (git_changes) h.git.turnChanged(tx);
+    if (companions) h.companion.topicChanged(tx);
     d.queued_scopes |= scopes_bits;
     d.queued_catalog = d.queued_catalog or catalog;
     d.queued_cursor = result.next_cursor;

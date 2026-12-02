@@ -49,7 +49,7 @@ struct LiveCallBarContent: View {
         VStack(spacing: 0) {
             VStack(spacing: 0) {
                 if live.active {
-                    LivePill(live: live, character: entry?.character ?? .sprout, name: entry?.name ?? "Companion",
+                    LivePill(live: live, appearance: entry?.appearance ?? CompanionAppearance(), name: entry?.name ?? "Companion",
                              captionsShown: $pill.captionsShown, expand: { open(.fullView) },
                              openSettings: { open(.voiceSettings) })
                 } else if live.failure != nil, live.failureNeedsSetup {

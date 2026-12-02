@@ -28,7 +28,7 @@ struct LiveOrb: View {
 /// companion, the dots or the captions opens the full view in the Companion sheet.
 struct LivePill: View {
     let live: LiveVoice
-    let character: CompanionCharacter
+    let appearance: CompanionAppearance
     let name: String
     @Binding var captionsShown: Bool
     let expand: () -> Void
@@ -41,7 +41,7 @@ struct LivePill: View {
             HStack(spacing: 6) {
                 Button(action: expand) {
                     HStack(spacing: 10) {
-                        CompanionAvatar(character: character, width: 26, decorative: true)
+                        CompanionAvatar(appearance: appearance, width: 26, badges: false, decorative: true)
                             .frame(width: 40, height: 40)
                             .background(VerdeTheme.accent.opacity(0.19), in: Circle())
                             .overlay(Circle().stroke(speaking ? VerdeTheme.accent : VerdeTheme.border))

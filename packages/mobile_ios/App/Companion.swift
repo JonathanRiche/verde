@@ -1,346 +1,349 @@
 import Foundation
 
 /*
- * The machine-wide Companion: wire models, roster rules and crew mapping. Pure and unit tested;
- * `CompanionModel` owns the effects. The daemon stores one roster per machine
- * (`companion.roster.get/put`) and appends the companion's persona and standing orders to every
- * turn in its thread, so the app sends ordinary chat turns. Names, orders and summaries are
- * user content and are never logged.
+ * Companions v2: wire models, enums and crew mapping. Pure and unit tested; `CompanionModel` owns
+ * the effects. The daemon stores companions as rows (`companion.list/create/update/delete/
+ * set_active`, contract §4) and appends a companion's persona and standing orders to every turn in
+ * its thread, so the app sends ordinary chat turns. Names, orders and summaries are user content and
+ * are never logged.
  */
 
-enum CompanionCharacter: String, CaseIterable, Identifiable, Codable {
-    case sprout, moss, vireo
+// MARK: - Enums (contract §3, exact strings, in this order)
+
+// `CompanionLook`, `CompanionShape`, `CompanionScope`, `CompanionAutonomy` and `CompanionKeyRole`
+// are the core's generated enums (CoreModels.swift); these extensions add the app's labels and
+// lenient wire reads.
+
+/// The visual model. Cubby is first and the default; an unknown look from a newer peer draws as Cubby.
+extension CompanionLook: CaseIterable, Identifiable {
+    static var allCases: [CompanionLook] { [.cubby, .sprout, .moss, .wren, .cap, .bloom, .bolt, .leo, .pup] }
     var id: String { rawValue }
-    var displayName: String {
+    init(wire: String) { self = CompanionLook(rawValue: wire) ?? .cubby }
+    var label: String {
         switch self {
+        case .cubby: return "Cubby"
         case .sprout: return "Sprout"
         case .moss: return "Moss"
-        case .vireo: return "Vireo"
+        case .wren: return "Wren"
+        case .cap: return "Cap"
+        case .bloom: return "Bloom"
+        case .bolt: return "Bolt"
+        case .leo: return "Leo"
+        case .pup: return "Pup"
         }
     }
-    /// Matches the desktop roster: characters double as an autonomy preset in the persona.
-    var tagline: String {
+    /// The theme role a pinned `#rrggbb` color replaces: the one the look is mostly painted from.
+    var keyRole: CompanionKeyRole {
         switch self {
-        case .sprout: return "Careful · checks in before big moves"
-        case .moss: return "Steady · does the work, then summarizes"
-        case .vireo: return "Quick · runs ahead, pings only when it matters"
+        case .cubby, .sprout, .moss, .wren: return .accent
+        case .cap: return .danger
+        case .bloom, .bolt, .leo, .pup: return .warning
         }
     }
 }
 
-/// Coding keys for fields this build doesn't know; they are kept and written back on `put`.
-private struct AnyKey: CodingKey {
-    var stringValue: String
-    var intValue: Int? { nil }
-    init(_ value: String) { stringValue = value }
-    init?(stringValue: String) { self.stringValue = stringValue }
-    init?(intValue: Int) { return nil }
+/// Cubby's shapes (Cubby look only).
+typealias CubbyShape = CompanionShape
+
+/// The wire name `house` is labelled Pentagon.
+extension CompanionShape: CaseIterable, Identifiable {
+    static var allCases: [CompanionShape] {
+        [.cube, .circle, .blob, .square, .sparkle, .clover, .heart, .flower, .drop, .pill, .triangle, .house, .cog, .hexagon]
+    }
+    var id: String { rawValue }
+    init(wire: String) { self = CompanionShape(rawValue: wire) ?? .cube }
+    var label: String { self == .house ? "Pentagon" : rawValue.prefix(1).uppercased() + rawValue.dropFirst() }
 }
 
-private func decodeExtras(_ decoder: Decoder, known: Set<String>) throws -> [String: JSONValue] {
-    let container = try decoder.container(keyedBy: AnyKey.self)
-    var extras: [String: JSONValue] = [:]
-    for key in container.allKeys where !known.contains(key.stringValue) {
-        extras[key.stringValue] = try container.decode(JSONValue.self, forKey: key)
-    }
-    return extras
-}
+/// `auto` follows the theme (default), `original` pins Verde Legacy's palette, a hex pins the look's key color.
+enum CompanionColorChoice: Hashable {
+    case auto, original, hex(String)
 
-private func encodeExtras(_ extras: [String: JSONValue], _ encoder: Encoder, known: Set<String>) throws {
-    var container = encoder.container(keyedBy: AnyKey.self)
-    for (key, value) in extras where !known.contains(key) { try container.encode(value, forKey: AnyKey(key)) }
-}
-
-/// A past companion conversation ("Conversations…"), newest first in `RosterEntry.history`.
-struct CompanionHistoryItem: Codable, Equatable, Identifiable {
-    var thread_id: String
-    var title: String
-    var provider: String
-    var model: String
-    var ended_at_ms: Int64
-    var id: String { thread_id }
-
-    init(thread_id: String, title: String, provider: String = "", model: String = "", ended_at_ms: Int64) {
-        self.thread_id = thread_id; self.title = title; self.provider = provider; self.model = model; self.ended_at_ms = ended_at_ms
+    /// Unknown or malformed values render as `auto`; hex is normalized to lowercase `#rrggbb`.
+    init(wire: String) {
+        let value = wire.trimmingCharacters(in: .whitespaces).lowercased()
+        if value == "original" { self = .original; return }
+        if value.count == 7, value.first == "#", value.dropFirst().allSatisfy({ $0.isHexDigit }) { self = .hex(value); return }
+        self = .auto
     }
-    private enum Keys: String, CodingKey { case thread_id, title, provider, model, ended_at_ms }
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: Keys.self)
-        thread_id = try c.decodeIfPresent(String.self, forKey: .thread_id) ?? ""
-        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
-        provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? ""
-        model = try c.decodeIfPresent(String.self, forKey: .model) ?? ""
-        ended_at_ms = try c.decodeIfPresent(Int64.self, forKey: .ended_at_ms) ?? 0
+    var wire: String {
+        switch self {
+        case .auto: return "auto"
+        case .original: return "original"
+        case .hex(let value): return value
+        }
     }
-    func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: Keys.self)
-        try c.encode(thread_id, forKey: .thread_id)
-        try c.encode(title, forKey: .title)
-        try c.encode(provider, forKey: .provider)
-        try c.encode(model, forKey: .model)
-        try c.encode(ended_at_ms, forKey: .ended_at_ms)
+    /// What actually renders: with theme matching off, `auto` uses the original palette.
+    func effective(matchTheme: Bool) -> CompanionColorChoice { self == .auto && !matchTheme ? .original : self }
+    var label: String {
+        switch self {
+        case .auto: return "Auto"
+        case .original: return "Original"
+        case .hex(let value): return value
+        }
     }
 }
 
-struct RosterEntry: Codable, Identifiable, Equatable {
+/// The 12 swatches of the Color tab, in order.
+let companionColorSwatches = ["#f4f4f4", "#8b5a2b", "#ff3b3b", "#ff6a00", "#ff9f0a", "#ffd60a",
+                              "#00c46a", "#00b8a9", "#0a84ff", "#8e5cf7", "#ff3ea5", "#8e8e93"]
+
+/// Spoken names for the swatches (VoiceOver).
+func companionSwatchName(_ hex: String) -> String {
+    switch hex {
+    case "#f4f4f4": return "White"
+    case "#8b5a2b": return "Brown"
+    case "#ff3b3b": return "Red"
+    case "#ff6a00": return "Orange"
+    case "#ff9f0a": return "Amber"
+    case "#ffd60a": return "Yellow"
+    case "#00c46a": return "Green"
+    case "#00b8a9": return "Teal"
+    case "#0a84ff": return "Blue"
+    case "#8e5cf7": return "Purple"
+    case "#ff3ea5": return "Pink"
+    case "#8e8e93": return "Grey"
+    default: return hex
+    }
+}
+
+extension CompanionAutonomy: CaseIterable, Identifiable {
+    static var allCases: [CompanionAutonomy] { [.careful, .steady, .autonomous] }
+    var id: String { rawValue }
+    init(wire: String) { self = CompanionAutonomy(rawValue: wire) ?? .steady }
+    var label: String { rawValue.prefix(1).uppercased() + rawValue.dropFirst() }
+    var detail: String {
+        switch self {
+        case .careful: return "Asks before commands and routines"
+        case .steady: return "Reads and drafts freely; asks before commands"
+        case .autonomous: return "A reviewer approves routine work"
+        }
+    }
+}
+
+/// The six avatar states, and the art pose each draws (contract §3).
+enum CompanionAvatarState: String, CaseIterable {
+    case idle, thinking, working, waiting, blocked, done
+    var pose: CompanionPose {
+        switch self {
+        case .waiting: return .approval
+        case .blocked: return .paused
+        default: return .idle
+        }
+    }
+    var label: String {
+        switch self {
+        case .idle: return "Ready"
+        case .thinking: return "Thinking"
+        case .working: return "Working"
+        case .waiting: return "Needs you"
+        case .blocked: return "Paused"
+        case .done: return "Done"
+        }
+    }
+}
+
+/// The art's three poses.
+enum CompanionPose: Hashable { case idle, approval, paused }
+
+/// What the avatar draws: the look, Cubby's shape and the color choice.
+struct CompanionAppearance: Hashable {
+    var look: CompanionLook = .cubby
+    var shape: CubbyShape = .cube
+    var color: CompanionColorChoice = .auto
+    /// Shape only matters for Cubby; other looks always draw their own body.
+    var drawnShape: CubbyShape { look == .cubby ? shape : .cube }
+}
+
+/// Global companion appearance preferences (contract §5), stored locally.
+enum CompanionLookPrefs {
+    static let matchThemeKey = "companions.match_theme_colors"
+    static let reduceMotionKey = "companions.reduce_motion"
+}
+
+// MARK: - Companion rows
+
+/// Decodes an integer sent as a number or a decimal string (the core's views use strings).
+private func flexibleInt<K: CodingKey>(_ c: KeyedDecodingContainer<K>, _ key: K) -> Int64? {
+    if let value = try? c.decodeIfPresent(Int64.self, forKey: key) { return value }
+    if let value = try? c.decodeIfPresent(String.self, forKey: key) { return Int64(value) }
+    return nil
+}
+
+/// One companion row (contract §4 `Companion`). Enum fields keep their wire string so a value from
+/// a newer peer survives and only renders as the default.
+struct CompanionRow: Decodable, Identifiable, Equatable {
     static let nameLimit = 32
     static let ordersLimit = 1024
-    static let historyLimit = 12
 
     var id: String
     var name: String
-    /// The wire string; unknown characters from a newer host draw as Sprout but round-trip unchanged.
-    var characterRaw: String
-    var home_workspace_id: String
-    /// Empty until the companion's chat thread exists.
-    var thread_id: String
-    var provider: String
-    var model: String
-    var orders: String
-    /// Earlier conversations, newest first (at most `historyLimit`); kept on every save.
-    var history: [CompanionHistoryItem] = []
-    var extras: [String: JSONValue] = [:]
+    var lookRaw = "cubby"
+    var shapeRaw = "cube"
+    var colorRaw = "auto"
+    var scopeRaw = "all"
+    var scope_workspace_ids: [String] = []
+    var autonomyRaw = "steady"
+    var provider = ""
+    var model = ""
+    /// The companion's conversation, created by the daemon with the companion.
+    var thread_id = ""
+    /// The thread's workspace (the Companions workspace) when the host reports it.
+    var workspace_id = ""
+    var orders = ""
+    var sort_index: Int64 = 0
+    var created_at_ms: Int64 = 0
+    var updated_at_ms: Int64 = 0
 
-    var character: CompanionCharacter {
-        get { CompanionCharacter(rawValue: characterRaw) ?? .sprout }
-        set { characterRaw = newValue.rawValue }
-    }
+    var look: CompanionLook { CompanionLook(wire: lookRaw) }
+    var shape: CubbyShape { CubbyShape(wire: shapeRaw) }
+    var color: CompanionColorChoice { CompanionColorChoice(wire: colorRaw) }
+    var autonomy: CompanionAutonomy { CompanionAutonomy(wire: autonomyRaw) }
+    /// Unknown scopes are treated as `all` (the default).
+    var scope: CompanionScope { CompanionScope(rawValue: scopeRaw) ?? .all }
+    var appearance: CompanionAppearance { CompanionAppearance(look: look, shape: shape, color: color) }
 
-    init(id: String, name: String, character: CompanionCharacter, home_workspace_id: String,
-         thread_id: String = "", provider: String = "", model: String = "", orders: String = "") {
+    init(id: String, name: String, appearance: CompanionAppearance = CompanionAppearance(), autonomy: CompanionAutonomy = .steady,
+         thread_id: String = "", provider: String = "", model: String = "", orders: String = "", sort_index: Int64 = 0) {
         self.id = id
         self.name = name
-        characterRaw = character.rawValue
-        self.home_workspace_id = home_workspace_id
+        lookRaw = appearance.look.rawValue
+        shapeRaw = appearance.shape.rawValue
+        colorRaw = appearance.color.wire
+        autonomyRaw = autonomy.rawValue
         self.thread_id = thread_id
         self.provider = provider
         self.model = model
         self.orders = orders
+        self.sort_index = sort_index
     }
 
-    private enum Keys: String, CodingKey, CaseIterable {
-        case id, name, character, home_workspace_id, thread_id, provider, model, orders, history
+    private enum Keys: String, CodingKey {
+        case id, name, look, shape, color, scope, scope_workspace_ids, autonomy, provider, model, thread_id, workspace_id, orders
+        case sort_index, created_at_ms, updated_at_ms
     }
-    private static let known = Set(Keys.allCases.map(\.rawValue))
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
-        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
-        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
-        characterRaw = try c.decodeIfPresent(String.self, forKey: .character) ?? CompanionCharacter.sprout.rawValue
-        home_workspace_id = try c.decodeIfPresent(String.self, forKey: .home_workspace_id) ?? ""
-        thread_id = try c.decodeIfPresent(String.self, forKey: .thread_id) ?? ""
-        provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? ""
-        model = try c.decodeIfPresent(String.self, forKey: .model) ?? ""
-        orders = try c.decodeIfPresent(String.self, forKey: .orders) ?? ""
-        history = (try? c.decodeIfPresent([CompanionHistoryItem].self, forKey: .history)) ?? []
-        extras = try decodeExtras(decoder, known: Self.known)
+        id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? ""
+        name = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? ""
+        lookRaw = (try? c.decodeIfPresent(String.self, forKey: .look)) ?? "cubby"
+        shapeRaw = (try? c.decodeIfPresent(String.self, forKey: .shape)) ?? "cube"
+        colorRaw = (try? c.decodeIfPresent(String.self, forKey: .color)) ?? "auto"
+        scopeRaw = (try? c.decodeIfPresent(String.self, forKey: .scope)) ?? "all"
+        scope_workspace_ids = (try? c.decodeIfPresent([String].self, forKey: .scope_workspace_ids)) ?? []
+        autonomyRaw = (try? c.decodeIfPresent(String.self, forKey: .autonomy)) ?? "steady"
+        provider = (try? c.decodeIfPresent(String.self, forKey: .provider)) ?? ""
+        model = (try? c.decodeIfPresent(String.self, forKey: .model)) ?? ""
+        thread_id = (try? c.decodeIfPresent(String.self, forKey: .thread_id)) ?? ""
+        workspace_id = (try? c.decodeIfPresent(String.self, forKey: .workspace_id)) ?? ""
+        orders = (try? c.decodeIfPresent(String.self, forKey: .orders)) ?? ""
+        sort_index = flexibleInt(c, .sort_index) ?? 0
+        created_at_ms = flexibleInt(c, .created_at_ms) ?? 0
+        updated_at_ms = flexibleInt(c, .updated_at_ms) ?? 0
     }
 
-    func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: Keys.self)
-        try c.encode(id, forKey: .id)
-        try c.encode(name, forKey: .name)
-        try c.encode(characterRaw, forKey: .character)
-        try c.encode(home_workspace_id, forKey: .home_workspace_id)
-        try c.encode(thread_id, forKey: .thread_id)
-        try c.encode(provider, forKey: .provider)
-        try c.encode(model, forKey: .model)
-        try c.encode(orders, forKey: .orders)
-        try c.encode(history, forKey: .history)
-        try encodeExtras(extras, encoder, known: Self.known)
-    }
-
-    /// Unknown fields are compared by key only (`JSONValue` is not Equatable).
-    static func == (a: RosterEntry, b: RosterEntry) -> Bool {
-        a.id == b.id && a.name == b.name && a.characterRaw == b.characterRaw && a.home_workspace_id == b.home_workspace_id &&
-            a.thread_id == b.thread_id && a.provider == b.provider && a.model == b.model && a.orders == b.orders &&
-            a.history == b.history && Set(a.extras.keys) == Set(b.extras.keys)
-    }
+    /// The placeholder face shown before the first companion exists (never sent to the host).
+    static let placeholder = CompanionRow(id: "", name: "Companion")
 }
 
-struct Roster: Codable, Equatable {
+/// `companion.list`: the machine's companions, sorted by `sort_index`.
+struct CompanionList: Equatable {
     static let maxCompanions = 8
 
-    var version: Int = 1
-    var active_id: String = ""
-    var companions: [RosterEntry] = []
-    var extras: [String: JSONValue] = [:]
+    var revision: Int64 = 0
+    var active_id = ""
+    var companions: [CompanionRow] = []
 
-    init(version: Int = 1, active_id: String = "", companions: [RosterEntry] = []) {
-        self.version = version
+    init(revision: Int64 = 0, active_id: String = "", companions: [CompanionRow] = []) {
+        self.revision = revision
         self.active_id = active_id
-        self.companions = companions
-    }
-
-    private enum Keys: String, CodingKey, CaseIterable { case version, active_id, companions }
-    private static let known = Set(Keys.allCases.map(\.rawValue))
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: Keys.self)
-        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
-        active_id = try c.decodeIfPresent(String.self, forKey: .active_id) ?? ""
-        companions = try c.decodeIfPresent([RosterEntry].self, forKey: .companions) ?? []
-        extras = try decodeExtras(decoder, known: Self.known)
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: Keys.self)
-        try c.encode(version, forKey: .version)
-        try c.encode(active_id, forKey: .active_id)
-        try c.encode(companions, forKey: .companions)
-        try encodeExtras(extras, encoder, known: Self.known)
-    }
-
-    static func == (a: Roster, b: Roster) -> Bool {
-        a.version == b.version && a.active_id == b.active_id && a.companions == b.companions && Set(a.extras.keys) == Set(b.extras.keys)
+        self.companions = companions.sorted { ($0.sort_index, $0.created_at_ms) < ($1.sort_index, $1.created_at_ms) }
     }
 
     /// The active companion; a missing or stale `active_id` falls back to the first.
-    var active: RosterEntry? { companions.first { $0.id == active_id } ?? companions.first }
-    var activeIndex: Int? { active.flatMap { entry in companions.firstIndex { $0.id == entry.id } } }
+    var active: CompanionRow? { companions.first { $0.id == active_id } ?? companions.first }
     var isFull: Bool { companions.count >= Self.maxCompanions }
 
-    /// A never-saved (or emptied) roster still shows one companion: Sprout, homed in `workspace`.
-    static func starter(home workspace: String, id: String = Roster.newID()) -> Roster {
-        let sprout = RosterEntry(id: id, name: CompanionCharacter.sprout.displayName, character: .sprout, home_workspace_id: workspace)
-        return Roster(active_id: sprout.id, companions: [sprout])
+    /// Case-insensitive, like the daemon's uniqueness rule.
+    func nameTaken(_ name: String, except id: String? = nil) -> Bool {
+        companions.contains { $0.id != id && $0.name.caseInsensitiveCompare(name) == .orderedSame }
+    }
+}
+
+extension CompanionList: Decodable {
+    private enum Keys: String, CodingKey { case revision, active_id, companions }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        self.init(revision: flexibleInt(c, .revision) ?? 0,
+                  active_id: (try? c.decodeIfPresent(String.self, forKey: .active_id)) ?? "",
+                  companions: (try? c.decodeIfPresent([CompanionRow].self, forKey: .companions)) ?? [])
+    }
+}
+
+/// `companion.create` params. Scope is never sent: a new companion works across all workspaces.
+struct CompanionDraft: Encodable, Equatable {
+    var name: String
+    var look: String = CompanionLook.cubby.rawValue
+    var shape: String = CubbyShape.cube.rawValue
+    var color: String = "auto"
+    var autonomy: String = CompanionAutonomy.steady.rawValue
+    var provider: String = ""
+    var model: String = ""
+    var orders: String = ""
+
+    init(name: String, appearance: CompanionAppearance = CompanionAppearance(), autonomy: CompanionAutonomy = .steady,
+         provider: String = "", model: String = "", orders: String = "") {
+        self.name = cleanCompanionName(name)
+        look = appearance.look.rawValue
+        shape = appearance.look == .cubby ? appearance.shape.rawValue : CubbyShape.cube.rawValue
+        color = appearance.color.wire
+        self.autonomy = autonomy.rawValue
+        self.provider = provider
+        self.model = model
+        self.orders = utf8Prefix(orders, CompanionRow.ordersLimit)
+    }
+}
+
+/// `companion.update` params: only the fields that are set go on the wire.
+struct CompanionPatch: Equatable {
+    var name: String?
+    var look: CompanionLook?
+    var shape: CubbyShape?
+    var color: CompanionColorChoice?
+    var scope: CompanionScope?
+    var scope_workspace_ids: [String]?
+    var autonomy: CompanionAutonomy?
+    var provider: String?
+    var model: String?
+    var orders: String?
+    var sort_index: Int64?
+
+    var isEmpty: Bool { self == CompanionPatch() }
+
+    /// Sets `appearance` (shape only travels for Cubby; another look keeps its stored shape).
+    mutating func setAppearance(_ appearance: CompanionAppearance) {
+        look = appearance.look
+        if appearance.look == .cubby { shape = appearance.shape }
+        color = appearance.color
     }
 
-    static func newID(now: Date = Date()) -> String {
-        "cmp-\(Int64(now.timeIntervalSince1970 * 1000))-\(UUID().uuidString.prefix(8).lowercased())"
-    }
-
-    /// Fills an empty roster with the starter (a stable `starterID` keeps it the same companion
-    /// across refreshes) and repairs `active_id` and missing homes.
-    mutating func normalize(home workspace: String?, starterID: String) {
-        if companions.isEmpty, let workspace {
-            let kept = extras
-            self = Self.starter(home: workspace, id: starterID)
-            extras = kept
-        }
-        if let workspace { for index in companions.indices where companions[index].home_workspace_id.isEmpty { companions[index].home_workspace_id = workspace } }
-        if let active { active_id = active.id }
-    }
-
-    @discardableResult
-    mutating func add(_ character: CompanionCharacter, name: String? = nil, home: String, id: String = Roster.newID()) -> RosterEntry? {
-        guard !isFull else { return nil }
-        let base = cleanCompanionName(name ?? "")
-        var entry = RosterEntry(id: id, name: "", character: character, home_workspace_id: home)
-        entry.name = uniqueName(base.isEmpty ? character.displayName : base, skipping: nil)
-        companions.append(entry)
-        active_id = entry.id
-        return entry
-    }
-
-    /// Never removes the last companion.
-    @discardableResult
-    mutating func remove(_ id: String) -> Bool {
-        guard companions.count > 1, let index = companions.firstIndex(where: { $0.id == id }) else { return false }
-        companions.remove(at: index)
-        if active_id == id { active_id = companions[min(index, companions.count - 1)].id }
-        return true
-    }
-
-    @discardableResult
-    mutating func select(_ id: String) -> Bool {
-        guard companions.contains(where: { $0.id == id }) else { return false }
-        active_id = id
-        return true
-    }
-
-    @discardableResult
-    mutating func rename(_ id: String, to raw: String) -> Bool {
-        let clean = cleanCompanionName(raw)
-        guard !clean.isEmpty, let index = companions.firstIndex(where: { $0.id == id }) else { return false }
-        companions[index].name = uniqueName(clean, skipping: id)
-        return true
-    }
-
-    mutating func edit(_ id: String, _ change: (inout RosterEntry) -> Void) {
-        guard let index = companions.firstIndex(where: { $0.id == id }) else { return }
-        change(&companions[index])
-        companions[index].orders = utf8Prefix(companions[index].orders, RosterEntry.ordersLimit)
-    }
-
-    /// Saves the companion's brain; with `thread`, also moves it to a fresh conversation (a provider
-    /// switch). Returns false when the companion is gone or nothing changed.
-    @discardableResult
-    mutating func setBrain(_ id: String, provider: String, model: String, thread: (workspace: String, thread: String)? = nil) -> Bool {
-        guard let index = companions.firstIndex(where: { $0.id == id }) else { return false }
-        var entry = companions[index]
-        entry.provider = provider
-        entry.model = model
-        if let thread {
-            entry.home_workspace_id = thread.workspace
-            entry.thread_id = thread.thread
-        }
-        guard entry != companions[index] else { return false }
-        companions[index] = entry
-        return true
-    }
-
-    /// "New conversation": the current chat moves to the front of the history (deduplicated,
-    /// capped) and the companion starts fresh; its next message creates a new chat with its brain.
-    @discardableResult
-    mutating func startNewConversation(_ id: String, title: String, at now: Int64) -> Bool {
-        guard let index = companions.firstIndex(where: { $0.id == id }), !companions[index].thread_id.isEmpty else { return false }
-        Self.pushHistory(&companions[index], title: title, at: now)
-        companions[index].thread_id = ""
-        return true
-    }
-
-    /// Goes back to an earlier conversation: it leaves the history, the current one joins it, and
-    /// the companion takes the earlier chat's brain when the entry recorded one.
-    @discardableResult
-    mutating func resumeConversation(_ id: String, threadID: String, currentTitle: String, at now: Int64) -> Bool {
-        guard let index = companions.firstIndex(where: { $0.id == id }),
-              let item = companions[index].history.first(where: { $0.thread_id == threadID }),
-              companions[index].thread_id != threadID else { return false }
-        companions[index].history.removeAll { $0.thread_id == threadID }
-        if !companions[index].thread_id.isEmpty { Self.pushHistory(&companions[index], title: currentTitle, at: now) }
-        companions[index].thread_id = item.thread_id
-        if !item.provider.isEmpty { companions[index].provider = item.provider }
-        if !item.model.isEmpty { companions[index].model = item.model }
-        return true
-    }
-
-    /// "Remove from list": drops a past conversation from the history only (the chat stays).
-    @discardableResult
-    mutating func removeHistory(_ id: String, threadID: String) -> Bool {
-        guard let index = companions.firstIndex(where: { $0.id == id }),
-              companions[index].history.contains(where: { $0.thread_id == threadID }) else { return false }
-        companions[index].history.removeAll { $0.thread_id == threadID }
-        return true
-    }
-
-    private static func pushHistory(_ entry: inout RosterEntry, title: String, at now: Int64) {
-        let item = CompanionHistoryItem(thread_id: entry.thread_id, title: title.isEmpty ? "Conversation" : title,
-                                        provider: entry.provider, model: entry.model, ended_at_ms: now)
-        entry.history.removeAll { $0.thread_id == item.thread_id }
-        entry.history.insert(item, at: 0)
-        if entry.history.count > RosterEntry.historyLimit { entry.history.removeLast(entry.history.count - RosterEntry.historyLimit) }
-    }
-
-    /// Records a newly created thread only if no other client bound one meanwhile.
-    @discardableResult
-    mutating func bindThread(_ id: String, workspace: String, thread: String) -> Bool {
-        guard let index = companions.firstIndex(where: { $0.id == id }), companions[index].thread_id.isEmpty else { return false }
-        companions[index].home_workspace_id = workspace
-        companions[index].thread_id = thread
-        return true
-    }
-
-    private func uniqueName(_ base: String, skipping id: String?) -> String {
-        func taken(_ name: String) -> Bool { companions.contains { $0.id != id && $0.name.caseInsensitiveCompare(name) == .orderedSame } }
-        guard taken(base) else { return base }
-        for suffix in 2..<100 {
-            let tail = " \(suffix)"
-            let candidate = utf8Prefix(base, RosterEntry.nameLimit - tail.utf8.count).trimmingCharacters(in: .whitespaces) + tail
-            if !taken(candidate) { return candidate }
-        }
-        return base
+    /// The JSON params for `id`, with `revision` when the caller wants a stale check.
+    func params(id: String, revision: Int64? = nil) -> [String: JSONValue] {
+        var out: [String: JSONValue] = ["id": .string(id)]
+        if let revision { out["revision"] = .integer(revision) }
+        if let name { out["name"] = .string(cleanCompanionName(name)) }
+        if let look { out["look"] = .string(look.rawValue) }
+        if let shape { out["shape"] = .string(shape.rawValue) }
+        if let color { out["color"] = .string(color.wire) }
+        if let scope { out["scope"] = .string(scope.rawValue) }
+        if let scope_workspace_ids { out["scope_workspace_ids"] = .array(scope_workspace_ids.map { .string($0) }) }
+        if let autonomy { out["autonomy"] = .string(autonomy.rawValue) }
+        if let provider { out["provider"] = .string(provider) }
+        if let model { out["model"] = .string(model) }
+        if let orders { out["orders"] = .string(utf8Prefix(orders, CompanionRow.ordersLimit)) }
+        if let sort_index { out["sort_index"] = .integer(sort_index) }
+        return out
     }
 }
 
@@ -352,7 +355,7 @@ func cleanCompanionName(_ raw: String) -> String {
         if scalar.value < 0x20 || scalar.value == 0x7f { break }
         scalars.append(scalar)
     }
-    return utf8Prefix(String(scalars), RosterEntry.nameLimit).trimmingCharacters(in: .whitespaces)
+    return utf8Prefix(String(scalars), CompanionRow.nameLimit).trimmingCharacters(in: .whitespaces)
 }
 
 /// The longest prefix of whole characters within `limit` UTF-8 bytes.
@@ -369,15 +372,38 @@ func utf8Prefix(_ value: String, _ limit: Int) -> String {
     return out
 }
 
-// MARK: - Wire envelopes
+/// Name suggestions for the create flow's dice. Nothing is hardcoded as a companion's name.
+let companionNameIdeas = ["Juniper", "Otto", "Kai", "Pip", "Nova", "Basil", "Fern", "Milo", "Wren", "Ziggy", "Hazel", "Olive"]
 
-struct RosterSnapshot: Equatable {
-    /// 0 = never saved.
-    var revision: Int
-    var roster: Roster
-    /// The latest brain switch the host reported.
-    var brainSwitch: BrainSwitchState? = nil
+/// A suggestion not already used on this machine.
+func suggestCompanionName(taken list: CompanionList?, avoiding current: String = "",
+                          pick: ([String]) -> String? = { $0.randomElement() }) -> String {
+    let free = companionNameIdeas.filter { $0 != current && !(list?.nameTaken($0) ?? false) }
+    return pick(free.isEmpty ? companionNameIdeas : free) ?? "Juniper"
 }
+
+/// The daemon's companion error codes as one line for people.
+func companionErrorText(_ code: String?) -> String {
+    switch code {
+    case "invalid_name"?: return "Give your companion a name of up to 32 characters."
+    case "duplicate_name"?: return "Another companion already has that name."
+    case "too_many_companions"?: return "You can have up to \(CompanionList.maxCompanions) companions."
+    case "invalid_look"?, "invalid_shape"?, "invalid_color"?, "invalid_scope"?:
+        return "The computer doesn't know that choice yet. Update verde on the computer."
+    case "not_found"?: return "That companion was removed on another device."
+    case "invalid_params"?, "invalid_autonomy"?:
+        return "The computer couldn't accept that change. Check the name, brain and standing orders."
+    case "invalid_orders"?: return "Standing orders can be up to \(CompanionRow.ordersLimit) bytes."
+    case "invalid_provider"?, "invalid_model"?: return "That brain isn't available on the computer right now."
+    case "companion_busy"?: return "Your companion is working right now. Try again when its current turn finishes."
+    case "busy"?: return "Still saving your last change. Try again in a moment."
+    case "offline"?: return "Connect to the computer to change your companions."
+    case "stale_revision"?, "conflict"?: return "Another device changed your companions. Try again."
+    default: return "Couldn't reach your companion. It will retry shortly."
+    }
+}
+
+// MARK: - Brain switch
 
 /// `companion.brain_switch`: a provider switch that keeps the conversation (brief, then switch).
 struct BrainSwitchState: Codable, Equatable {
@@ -403,11 +429,6 @@ struct BrainSwitchState: Codable, Equatable {
     var inProgress: Bool { status == "pending" || status == "briefing" }
 }
 
-private struct RosterGetResponse: Decodable {
-    var revision: Int?
-    var roster: Roster?
-    var brain_switch: BrainSwitchState?
-}
 private struct BrainSwitchRequest: Encodable {
     var companion_id: String
     var provider: String
@@ -415,11 +436,6 @@ private struct BrainSwitchRequest: Encodable {
     var brief: Bool
 }
 private struct BrainSwitchResponse: Decodable { var brain_switch: BrainSwitchState? }
-private struct RosterPutRequest: Encodable {
-    var roster: Roster
-    var expected_revision: Int
-}
-private struct RosterPutResponse: Decodable { var revision: Int }
 private struct LinksListRequest: Encodable {
     var workspace_id: String
     var parent_thread_id: String
@@ -620,29 +636,34 @@ func activityItems(crew: [CrewLink], home: HomeView?, workspaces: WorkspacesView
     return items
 }
 
-/// Every chat a roster companion owns: each companion's current chat and its past conversations.
-/// Sidebar and workspace lists hide them; the bubble and sheet are their way in.
-func companionThreadIDs(_ roster: Roster?) -> Set<String> {
-    var ids = Set<String>()
-    for entry in roster?.companions ?? [] {
-        if !entry.thread_id.isEmpty { ids.insert(entry.thread_id) }
-        for past in entry.history where !past.thread_id.isEmpty { ids.insert(past.thread_id) }
-    }
-    return ids
-}
 
-enum CompanionPose: Equatable { case idle, working, approval, paused }
+/// Every companion's own chat. Sidebar and workspace lists hide them; the bubble and sheet are their way in.
+func companionThreadIDs(_ list: CompanionList?) -> Set<String> {
+    Set((list?.companions ?? []).map(\.thread_id).filter { !$0.isEmpty })
+}
 
 struct CompanionPresence: Equatable {
-    var pose: CompanionPose
+    var state: CompanionAvatarState
+    /// The companion's own chat failed.
     var failure: Bool
+    /// The host is reachable; offline draws the still pose without a badge.
+    var connected: Bool
     var status: String
+    /// The avatar's corner badge: off while offline (paused is not an error).
+    var badges: Bool { connected }
 }
 
-/// Pose and one-line status from real state only: needing the user outranks work, nothing looks
+/// State and one-line status from real state only: needing the user outranks work, nothing looks
 /// busy unless the companion's turn or a crew chat is actually running, and an offline host pauses.
+/// The companion's own turn with nothing delegated reads as thinking; crew running reads as working.
 func companionPresence(needsYou: Int, crewRunning: Int, working: Bool, failed: Bool, connected: Bool) -> CompanionPresence {
-    let pose: CompanionPose = !connected ? .paused : needsYou > 0 ? .approval : (working || crewRunning > 0) ? .working : .idle
+    let state: CompanionAvatarState
+    if !connected { state = .blocked }
+    else if needsYou > 0 { state = .waiting }
+    else if crewRunning > 0 { state = .working }
+    else if working { state = .thinking }
+    else if failed { state = .blocked }
+    else { state = .idle }
     let status: String
     if !connected { status = "Waiting for the host" }
     else if needsYou > 0 { status = needsYou == 1 ? "1 thing needs you" : "\(needsYou) things need you" }
@@ -651,7 +672,7 @@ func companionPresence(needsYou: Int, crewRunning: Int, working: Bool, failed: B
     else if working { status = "Working…" }
     else if crewRunning > 0 { status = crewRunning == 1 ? "1 chat running" : "\(crewRunning) chats running" }
     else { status = "Ready when you are" }
-    return CompanionPresence(pose: pose, failure: failed, status: status)
+    return CompanionPresence(state: state, failure: failed, connected: connected, status: status)
 }
 
 let companionSuggestions = [
@@ -662,9 +683,14 @@ let companionSuggestions = [
 
 // MARK: - RPC
 
+/// Contract §4 methods plus the crew and brain-switch calls that carried over from v1.
 enum CompanionMethod: String {
-    case rosterGet = "companion.roster.get"
-    case rosterPut = "companion.roster.put"
+    case list = "companion.list"
+    case create = "companion.create"
+    case update = "companion.update"
+    case delete = "companion.delete"
+    case setActive = "companion.set_active"
+    case newConversation = "companion.new_conversation"
     case linksList = "chat.links.list"
     case brainSwitch = "companion.brain.switch"
 }
@@ -672,34 +698,83 @@ enum CompanionMethod: String {
 enum CompanionRPCError: Error, Equatable {
     /// This build's host core can't issue the method, or the host doesn't know it.
     case unsupported
-    /// `companion.roster.put` lost a revision race; re-get and re-apply.
+    /// `stale_revision`: someone else changed the companions first; re-list.
     case conflict
     case remote(code: String)
     case invalidResponse
+
+    var code: String? {
+        switch self {
+        case .conflict: return "stale_revision"
+        case .remote(let code): return code
+        default: return nil
+        }
+    }
 }
 
-/// Sends one daemon RPC for the active host and returns its JSON `result`. Errors map the daemon
-/// code (`conflict`, `method_not_found`, ...) onto `CompanionRPCError`.
+/// Sends one companion call for the active host and returns its JSON `result`. Errors map the daemon
+/// code (`stale_revision`, `method_not_found`, ...) onto `CompanionRPCError`.
 protocol CompanionRPC: AnyObject {
     func call(_ method: CompanionMethod, params: Data) async throws -> Data
 }
 
-/// Typed roster/crew calls with conflict-retrying updates.
+private struct MutationResponse: Decodable {
+    var revision: Int64
+    var companion: CompanionRow?
+    var active_id: String?
+    private enum Keys: String, CodingKey { case revision, companion, active_id }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        if let value = try? c.decodeIfPresent(Int64.self, forKey: .revision) { revision = value }
+        else { revision = Int64((try? c.decodeIfPresent(String.self, forKey: .revision)) ?? "") ?? 0 }
+        companion = try? c.decodeIfPresent(CompanionRow.self, forKey: .companion)
+        active_id = try? c.decodeIfPresent(String.self, forKey: .active_id)
+    }
+}
+
+/// Typed companion calls.
 struct CompanionClient {
-    static let maxAttempts = 3
     let rpc: CompanionRPC
 
-    func roster() async throws -> RosterSnapshot {
-        let data = try await rpc.call(.rosterGet, params: Data("{}".utf8))
-        guard let response = try? JSONDecoder().decode(RosterGetResponse.self, from: data) else { throw CompanionRPCError.invalidResponse }
-        return RosterSnapshot(revision: response.revision ?? 0, roster: response.roster ?? Roster(), brainSwitch: response.brain_switch)
+    private func send(_ method: CompanionMethod, _ params: [String: JSONValue]) async throws -> Data {
+        try await rpc.call(method, params: JSONEncoder().encode(JSONValue.object(params)))
     }
 
-    func put(_ roster: Roster, expected: Int) async throws -> Int {
-        let params = try JSONEncoder().encode(RosterPutRequest(roster: roster, expected_revision: expected))
-        let data = try await rpc.call(.rosterPut, params: params)
-        guard let response = try? JSONDecoder().decode(RosterPutResponse.self, from: data) else { throw CompanionRPCError.invalidResponse }
-        return response.revision
+    func list() async throws -> CompanionList {
+        let data = try await rpc.call(.list, params: Data("{}".utf8))
+        guard let list = try? JSONDecoder().decode(CompanionList.self, from: data) else { throw CompanionRPCError.invalidResponse }
+        return list
+    }
+
+    func create(_ draft: CompanionDraft) async throws -> (revision: Int64, companion: CompanionRow?) {
+        let data = try await rpc.call(.create, params: JSONEncoder().encode(draft))
+        guard let reply = try? JSONDecoder().decode(MutationResponse.self, from: data) else { throw CompanionRPCError.invalidResponse }
+        return (reply.revision, reply.companion)
+    }
+
+    func update(_ id: String, _ patch: CompanionPatch, revision: Int64? = nil) async throws -> (revision: Int64, companion: CompanionRow?) {
+        let data = try await send(.update, patch.params(id: id, revision: revision))
+        guard let reply = try? JSONDecoder().decode(MutationResponse.self, from: data) else { throw CompanionRPCError.invalidResponse }
+        return (reply.revision, reply.companion)
+    }
+
+    func delete(_ id: String) async throws -> Int64 {
+        let data = try await send(.delete, ["id": .string(id)])
+        guard let reply = try? JSONDecoder().decode(MutationResponse.self, from: data) else { throw CompanionRPCError.invalidResponse }
+        return reply.revision
+    }
+
+    /// Archives the companion's current thread and starts a fresh one; the answer is the row with its new `thread_id`.
+    func newConversation(_ id: String) async throws -> (revision: Int64, companion: CompanionRow?) {
+        let data = try await send(.newConversation, ["id": .string(id)])
+        guard let reply = try? JSONDecoder().decode(MutationResponse.self, from: data) else { throw CompanionRPCError.invalidResponse }
+        return (reply.revision, reply.companion)
+    }
+
+    func setActive(_ id: String) async throws -> (revision: Int64, activeID: String) {
+        let data = try await send(.setActive, ["id": .string(id)])
+        guard let reply = try? JSONDecoder().decode(MutationResponse.self, from: data) else { throw CompanionRPCError.invalidResponse }
+        return (reply.revision, reply.active_id ?? id)
     }
 
     /// Switches the companion's provider on the same conversation (`brief`: the outgoing brain
@@ -716,28 +791,6 @@ struct CompanionClient {
         let data = try await rpc.call(.linksList, params: params)
         guard let response = try? JSONDecoder().decode(LinksListResponse.self, from: data) else { throw CompanionRPCError.invalidResponse }
         return response.links ?? []
-    }
-
-    /// Applies `change` to `base` and saves it. On `conflict` the newest roster is fetched and the
-    /// same change re-applied, up to `maxAttempts` puts. `change` returns false when there is
-    /// nothing to save (e.g. the companion it edits was removed elsewhere); the fresh roster is
-    /// then returned unchanged.
-    func update(_ base: RosterSnapshot, home: String?, starterID: String,
-                _ change: (inout Roster) -> Bool) async throws -> RosterSnapshot {
-        var current = base
-        for attempt in 1...Self.maxAttempts {
-            var next = current.roster
-            next.normalize(home: home, starterID: starterID)
-            guard change(&next) else { return current }
-            next.normalize(home: home, starterID: starterID)
-            do {
-                let revision = try await put(next, expected: current.revision)
-                return RosterSnapshot(revision: revision, roster: next)
-            } catch CompanionRPCError.conflict where attempt < Self.maxAttempts {
-                current = try await roster()
-            }
-        }
-        throw CompanionRPCError.conflict
     }
 }
 
@@ -869,14 +922,14 @@ func brainSwitchStatusText(_ state: BrainSwitchState?, name: String, providerNam
     }
 }
 
+func newConversationMessage(name: String) -> String {
+    "\(name) starts fresh with its current brain. This conversation is archived on the computer."
+}
+
 func brainSwitchErrorText(_ code: String?, name: String) -> String {
     switch code {
     case "companion_busy"?: return "\(name) is working right now. Switch when the current turn finishes."
     case "provider_unavailable"?: return "That provider isn't available on the computer right now."
     default: return "Couldn't switch \(name)'s brain."
     }
-}
-
-func newConversationMessage(name: String) -> String {
-    "\(name) starts fresh with its current brain. This conversation moves to Conversations… so you can go back to it."
 }

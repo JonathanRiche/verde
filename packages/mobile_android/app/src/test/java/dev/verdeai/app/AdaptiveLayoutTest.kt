@@ -352,7 +352,7 @@ class AdaptiveLayoutTest {
     }
 
     private fun dockState(opened: Boolean = false, talk: BubbleTalk? = null, live: BubbleLive? = null, onToggle: () -> Unit = {}) =
-        CompanionDockState("Moss", CompanionCharacter.Moss, CompanionPose.Idle, 2, false, BubbleChip("Moss: replied") {}, talk, live, opened, onToggle)
+        CompanionDockState("Moss", AvatarSpec("moss"), CompanionState.Idle, 2, false, BubbleChip("Moss: replied") {}, talk, live, opened, onToggle)
 
     @Test fun dockKeepsTheBubblesAffordances() {
         val taps = mutableListOf<String>()

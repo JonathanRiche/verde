@@ -226,12 +226,12 @@ struct CompanionDock: View {
     let settings: () -> Void
 
     var body: some View {
-        if let active = model.active {
+        if let active = model.face {
             let badge = model.badgeCount
             HStack(spacing: 2) {
                 Button(action: toggle) {
                     HStack(spacing: 8) {
-                        CompanionAvatar(character: active.character, pose: model.presence.pose, failure: model.presence.failure, width: 28, decorative: true)
+                        CompanionAvatar(entry: active, state: model.presence.state, width: 28, badges: false, decorative: true)
                             .overlay(alignment: .topTrailing) {
                                 if badge > 0 { badgeView(badge) }
                                 else if model.failedCount > 0 { Circle().fill(VerdeTheme.danger).frame(width: 9, height: 9).offset(x: 3, y: -3) }

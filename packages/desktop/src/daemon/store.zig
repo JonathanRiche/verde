@@ -441,6 +441,9 @@ pub const Store = struct {
     /// unset, so they cannot delay or fail a live transaction.
     acceptance_test_hold: ?AcceptanceTestHold = null,
     acceptance_test_fail_before_revision: bool = false,
+    /// True when this open ran the one-time Companions v2 reset, so the
+    /// daemon publishes a `companions` change once the store is serving.
+    companions_v2_reset: bool = false,
 
     /// Open the exact database path as the sole store writer.
     pub fn init(allocator: std.mem.Allocator, db_path: []const u8) StoreError!Self {
@@ -487,7 +490,7 @@ pub const Store = struct {
         access_store.initialize(conn) catch |err| return mapOpenError(err);
         @import("push.zig").initialize(conn) catch |err| return mapOpenError(err);
         @import("chat_links.zig").initialize(conn) catch |err| return mapOpenError(err);
-        @import("companions.zig").initialize(conn) catch |err| return mapOpenError(err);
+        const companions_v2_reset = @import("companions.zig").initialize(conn) catch |err| return mapOpenError(err);
         @import("schedules.zig").initialize(conn) catch |err| return mapOpenError(err);
         if (runtime_identity) |identity| {
             connect_store.initialize(conn, identity.runtime_id, identity.instance_id) catch |err|
@@ -528,6 +531,7 @@ pub const Store = struct {
             .path = path,
             .conn = conn,
             .fault = fault,
+            .companions_v2_reset = companions_v2_reset,
         };
     }
 

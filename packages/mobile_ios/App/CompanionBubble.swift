@@ -151,7 +151,7 @@ struct CompanionBubbleLayer: View {
             // The lists keep a band clear at the bottom, so the bubble rests there (on either
             // edge) instead of over rows and their chevrons.
             let layout = BubbleLayout(size: geometry.size, bottom: 4)
-            if !hidden, visible, !sheetOpen, let active = model.active {
+            if !hidden, visible, !sheetOpen, let active = model.face {
                 let rest = layout.center(edge: edge, fraction: 1)
                 let point = drag ?? rest
                 bubble(active, layout: layout)
@@ -296,7 +296,7 @@ struct CompanionBubbleLayer: View {
         }
     }
 
-    private func bubble(_ active: RosterEntry, layout: BubbleLayout) -> some View {
+    private func bubble(_ active: CompanionRow, layout: BubbleLayout) -> some View {
         let badge = model.badgeCount
         let d = layout.diameter
         let liveOn = live.active
@@ -318,9 +318,9 @@ struct CompanionBubbleLayer: View {
     }
 
     /// The avatar disc with its Live level ring and working outline.
-    private func bubbleFace(_ active: RosterEntry, diameter d: CGFloat) -> some View {
+    private func bubbleFace(_ active: CompanionRow, diameter d: CGFloat) -> some View {
         let presence = model.presence
-        let running = model.crew.contains { $0.attention == .running } || presence.pose == .working
+        let running = model.crew.contains { $0.attention == .running } || presence.state == .working || presence.state == .thinking
         let liveLevel = max(live.inputLevel, live.outputLevel)
         let still = reduceMotion || AppearanceSettings.shared.reducedMotion
         return ZStack {
@@ -336,7 +336,7 @@ struct CompanionBubbleLayer: View {
             let failed = model.failedCount > 0
             Circle().stroke(failed ? VerdeTheme.danger : running ? VerdeTheme.accent : VerdeTheme.border, lineWidth: failed || running ? 2 : 1)
                 .modifier(Pulse(active: running && !failed, minimum: 0.4))
-            CompanionAvatar(character: active.character, pose: presence.pose, failure: presence.failure, width: d * 0.6, decorative: true)
+            CompanionAvatar(entry: active, state: presence.state, width: d * 0.6, badges: false, decorative: true)
         }
         .frame(width: d, height: d)
     }

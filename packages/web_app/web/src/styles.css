@@ -174,10 +174,137 @@ button { transition-property: background-color, color, border-color, opacity, bo
 @keyframes side-sheet-in { from { transform: translateX(100%); } }
 @keyframes side-sheet-out { to { transform: translateX(100%); } }
 
-/* Companion character: a gentle bob only while real work is running. */
-.companion-avatar[data-pose='working'] .companion-figure { animation: companion-bob 1.6s ease-in-out infinite; }
-@keyframes companion-bob { 50% { transform: translateY(-1.5px); } }
-:root[data-reduce-motion-status-pulse] .companion-figure { animation: none !important; }
+/* Companion avatars (Companions v2). Motion ported from mockups/companion-looks.js:
+   per-look body motion per state plus part animations; blocked is always still. */
+.companion-avatar { display: inline-flex; position: relative; flex: none; align-items: center; justify-content: center; }
+.companion-avatar > svg { width: 100%; height: 100%; overflow: visible; }
+.companion-avatar .cmp-badge { position: absolute; right: -3px; bottom: -2px; width: 36%; height: 36%; min-width: 10px; min-height: 10px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: max(8px, 0.6em); font-weight: 800; border: 2px solid var(--panel); color: #111; line-height: 1; }
+.companion-avatar.cmp-st-waiting::before { content: ""; position: absolute; inset: -5px; border-radius: 50%; border: 2px solid var(--warning); opacity: .7; animation: cmp-ping 1.6s ease-out infinite; pointer-events: none; }
+.companion-avatar .cmp-thought { position: absolute; top: -4px; right: -6px; display: flex; gap: 2px; }
+.companion-avatar .cmp-thought i { width: 4px; height: 4px; border-radius: 50%; background: var(--text-muted); animation: cmp-blink 1.2s infinite; }
+.companion-avatar .cmp-thought i:nth-child(2) { animation-delay: .2s; }
+.companion-avatar .cmp-thought i:nth-child(3) { animation-delay: .4s; }
+@keyframes cmp-ping { 0% { transform: scale(.9); opacity: .8; } 100% { transform: scale(1.25); opacity: 0; } }
+@keyframes cmp-blink { 0%, 100% { opacity: .2; } 50% { opacity: 1; } }
+.companion-avatar svg .wag,.companion-avatar svg .flapL,.companion-avatar svg .flapR{transform-box:view-box}
+.companion-avatar svg .wag{animation:cmp-vwag 1.6s ease-in-out infinite}
+.companion-avatar.cmp-st-working svg .wag,.companion-avatar.cmp-st-done svg .wag{animation-duration:.45s}
+.companion-avatar.cmp-st-blocked svg .wag{animation:none}
+.companion-avatar.cmp-st-working svg .flapL{animation:cmp-vflapL .5s ease-in-out infinite}
+.companion-avatar svg .toolL,.companion-avatar svg .toolR,.companion-avatar svg .sproutLeaves{transform-box:view-box}
+.companion-avatar svg .capBob,.companion-avatar svg .bloomPetals{transform-box:view-box}
+@keyframes cmp-vbob{0%,100%{transform:translateY(0)}50%{transform:translateY(-1.6px)}}
+.companion-avatar.cmp-st-working svg .bloomPetals{animation:cmp-vspin 6s linear infinite}
+@keyframes cmp-vspin{to{transform:rotate(360deg)}}
+.companion-avatar svg .cubbyHover{transform-box:view-box;animation:cmp-vhover 2.6s ease-in-out infinite}
+.companion-avatar.cmp-st-working svg .cubbyHover{animation-duration:1s}
+.companion-avatar.cmp-st-blocked svg .cubbyHover{animation:none}
+@keyframes cmp-vhover{0%,100%{transform:translateY(0)}50%{transform:translateY(-1.2px)}}
+.companion-avatar.cmp-st-working svg .cubbyFlow{opacity:1;animation:cmp-vflow .8s linear infinite}
+@keyframes cmp-vflow{to{stroke-dashoffset:-4.6}}
+.companion-avatar svg .cubbyBlink{transform-box:fill-box;transform-origin:center;animation:cmp-vblink 4.2s ease-in-out infinite}
+@keyframes cmp-vblink{0%,93%,100%{transform:scaleY(1)}96%{transform:scaleY(.12)}}
+.companion-avatar svg .cubbyHandL,.companion-avatar svg .cubbyHandR,.companion-avatar svg .cubbyWave{transform-box:view-box}
+.companion-avatar.cmp-st-working svg .cubbyHandL{animation:cmp-vtap .5s ease-in-out infinite}
+.companion-avatar.cmp-st-working svg .cubbyHandR{animation:cmp-vtap .5s ease-in-out infinite .25s}
+@keyframes cmp-vtap{0%,100%{transform:translateY(0)}50%{transform:translateY(-1.6px)}}
+.companion-avatar.cmp-st-waiting svg .cubbyWave{animation:cmp-vwave 1s ease-in-out infinite}
+@keyframes cmp-vwave{0%,100%{transform:rotate(-12deg)}50%{transform:rotate(12deg)}}
+/* ---- Per-character motion. Each look moves in its own way; blocked is always still. ---- */
+.companion-avatar svg.lk{transform-origin:50% 96%}
+/* Sprout: breathes, tilts, wiggles in its shell, pops up when done */
+.companion-avatar.cmp-st-idle svg.lk-sprout{animation:cmp-k-breathe 3.6s ease-in-out infinite}
+.companion-avatar.cmp-st-thinking svg.lk-sprout{animation:cmp-k-tilt 3s ease-in-out infinite}
+.companion-avatar.cmp-st-working svg.lk-sprout{animation:cmp-k-shimmy .6s ease-in-out infinite}
+.companion-avatar.cmp-st-done svg.lk-sprout{animation:cmp-k-pop 1.6s ease-in-out infinite}
+/* Moss: a heavy giant, slow breaths, slow sway while working (eyes pulse), a slow nod when done */
+.companion-avatar.cmp-st-idle svg.lk-moss{animation:cmp-k-breathe 5.5s ease-in-out infinite}
+.companion-avatar.cmp-st-thinking svg.lk-moss{animation:cmp-k-lean 5s ease-in-out infinite}
+.companion-avatar.cmp-st-working svg.lk-moss{animation:cmp-k-heavy 2.8s ease-in-out infinite}
+.companion-avatar.cmp-st-done svg.lk-moss{animation:cmp-k-nod 2.6s ease-in-out infinite}
+/* Wren: quick bird head-bobs, a cocked head while thinking, little hops while working, double-hop when done */
+.companion-avatar.cmp-st-idle svg.lk-wren{animation:cmp-k-peck 2.8s ease-in-out infinite}
+.companion-avatar.cmp-st-thinking svg.lk-wren{animation:cmp-k-cock 2.6s ease-in-out infinite}
+.companion-avatar.cmp-st-working svg.lk-wren{animation:cmp-k-hop 0.7s ease-in-out infinite}
+.companion-avatar.cmp-st-done svg.lk-wren{animation:cmp-k-hop2 1.6s ease-out infinite}
+/* Cap: wobbles on its stem, squashes and stretches while working */
+.companion-avatar.cmp-st-idle svg.lk-cap{animation:cmp-k-wobble 3.4s ease-in-out infinite}
+.companion-avatar.cmp-st-thinking svg.lk-cap{animation:cmp-k-tilt 3.2s ease-in-out infinite}
+.companion-avatar.cmp-st-working svg.lk-cap{animation:cmp-k-squash .7s ease-in-out infinite}
+.companion-avatar.cmp-st-done svg.lk-cap{animation:cmp-k-squash 1.3s ease-in-out infinite}
+/* Bloom: sways in a breeze, petals turn while working, a happy swell when done */
+.companion-avatar.cmp-st-idle svg.lk-bloom{animation:cmp-k-breeze 4.2s ease-in-out infinite}
+.companion-avatar.cmp-st-thinking svg.lk-bloom{animation:cmp-k-tilt 3.6s ease-in-out infinite}
+.companion-avatar.cmp-st-working svg.lk-bloom{animation:cmp-k-breeze 2.2s ease-in-out infinite}
+.companion-avatar.cmp-st-done svg.lk-bloom{animation:cmp-k-swell 1.8s ease-in-out infinite}
+/* Bolt: idle motor hum, scans while thinking, rolls back and forth on its treads while working, wiggles when done */
+.companion-avatar.cmp-st-idle svg.lk-bolt{animation:cmp-k-hum 3s linear infinite}
+.companion-avatar.cmp-st-thinking svg.lk-bolt{animation:cmp-k-scan 2s steps(4) infinite}
+.companion-avatar.cmp-st-working svg.lk-bolt{animation:cmp-k-roll 1.6s ease-in-out infinite}
+.companion-avatar.cmp-st-done svg.lk-bolt{animation:cmp-k-wiggle .9s ease-in-out infinite}
+/* Pup: breathes with a wagging tail, the classic dog head-tilt, pitter-patter while working, excited jumps when done */
+.companion-avatar.cmp-st-idle svg.lk-pup{animation:cmp-k-breathe 3s ease-in-out infinite}
+.companion-avatar.cmp-st-thinking svg.lk-pup{animation:cmp-k-dogtilt 3s ease-in-out infinite}
+.companion-avatar.cmp-st-working svg.lk-pup{animation:cmp-k-patter .36s ease-in-out infinite}
+.companion-avatar.cmp-st-done svg.lk-pup{animation:cmp-k-jump 1s ease-in-out infinite}
+/* Leo: slow proud breaths, looks around while thinking, tail swishes while working, lifts its chin when done */
+.companion-avatar.cmp-st-idle svg.lk-leo{animation:cmp-k-proud 4.8s ease-in-out infinite}
+.companion-avatar.cmp-st-thinking svg.lk-leo{animation:cmp-k-look 4.4s ease-in-out infinite}
+.companion-avatar.cmp-st-working svg.lk-leo{animation:cmp-k-proud 2.4s ease-in-out infinite}
+.companion-avatar.cmp-st-done svg.lk-leo{animation:cmp-k-chin 2.4s ease-in-out infinite}
+/* Cubby: hovers (its own float), wobbles while thinking, grooves light up while working, a flip-hop when done */
+.companion-avatar.cmp-st-thinking svg.lk-cubby{animation:cmp-k-tilt 2.8s ease-in-out infinite}
+.companion-avatar.cmp-st-done svg.lk-cubby{animation:cmp-k-flip 1.4s ease-in-out infinite}
+@keyframes cmp-k-breathe{0%,100%{transform:scale(1,1)}50%{transform:scale(1.012,1.028)}}
+@keyframes cmp-k-proud{0%,100%{transform:scale(1,1)}50%{transform:scale(1.018,1.034)}}
+@keyframes cmp-k-tilt{0%,100%{transform:rotate(0)}30%,70%{transform:rotate(-6deg)}}
+@keyframes cmp-k-dogtilt{0%,100%{transform:rotate(0)}20%,55%{transform:rotate(-10deg)}65%,90%{transform:rotate(6deg)}}
+@keyframes cmp-k-cock{0%,100%{transform:rotate(0)}15%,45%{transform:rotate(-9deg)}55%,85%{transform:rotate(7deg)}}
+@keyframes cmp-k-peck{0%,30%,100%{transform:rotate(0)}8%{transform:rotate(5deg)}16%{transform:rotate(-2deg)}22%{transform:rotate(3deg)}}
+@keyframes cmp-k-hop{0%,100%{transform:translateY(0)}40%{transform:translateY(-7%)}60%{transform:translateY(-7%)}}
+@keyframes cmp-k-hop2{0%,45%,100%{transform:translateY(0)}12%{transform:translateY(-10%)}24%{transform:translateY(0)}34%{transform:translateY(-6%)}}
+@keyframes cmp-k-shimmy{0%,100%{transform:rotate(-2.5deg)}50%{transform:rotate(2.5deg)}}
+@keyframes cmp-k-pop{0%,60%,100%{transform:translateY(0)}25%{transform:translateY(-5%) scale(1.02,1.04)}}
+@keyframes cmp-k-lean{0%,100%{transform:rotate(0)}50%{transform:rotate(-2deg)}}
+@keyframes cmp-k-heavy{0%,100%{transform:rotate(-1.4deg)}50%{transform:rotate(1.4deg)}}
+@keyframes cmp-k-nod{0%,100%{transform:translateY(0)}30%{transform:translateY(1.6%)}60%{transform:translateY(-1%)}}
+@keyframes cmp-k-wobble{0%,100%{transform:rotate(-2.2deg)}50%{transform:rotate(2.2deg)}}
+@keyframes cmp-k-squash{0%,100%{transform:scale(1,1)}35%{transform:scale(1.07,.9)}65%{transform:scale(.96,1.06)}}
+@keyframes cmp-k-breeze{0%,100%{transform:rotate(-3.5deg)}50%{transform:rotate(3.5deg)}}
+@keyframes cmp-k-swell{0%,100%{transform:scale(1)}40%{transform:scale(1.06)}}
+@keyframes cmp-k-hum{0%,90%,100%{transform:translate(0,0)}92%{transform:translate(.6%,-.6%)}94%{transform:translate(-.6%,0)}96%{transform:translate(.4%,-.4%)}}
+@keyframes cmp-k-scan{0%,100%{transform:rotate(-3deg)}50%{transform:rotate(3deg)}}
+@keyframes cmp-k-roll{0%,100%{transform:translateX(-4%)}50%{transform:translateX(4%)}}
+@keyframes cmp-k-wiggle{0%,100%{transform:rotate(0)}25%{transform:rotate(-5deg)}75%{transform:rotate(5deg)}}
+@keyframes cmp-k-patter{0%,100%{transform:translateY(0)}50%{transform:translateY(-3%)}}
+@keyframes cmp-k-jump{0%,100%{transform:translateY(0) scale(1,1)}15%{transform:translateY(0) scale(1.06,.93)}45%{transform:translateY(-11%) scale(.97,1.05)}75%{transform:translateY(0) scale(1.03,.97)}}
+@keyframes cmp-k-look{0%,100%{transform:rotate(0)}25%{transform:rotate(-2.5deg)}75%{transform:rotate(2.5deg)}}
+@keyframes cmp-k-chin{0%,100%{transform:translateY(0) rotate(0)}50%{transform:translateY(-2%) rotate(-2deg)}}
+@keyframes cmp-k-flip{0%,100%{transform:translateY(0) rotate(0)}35%{transform:translateY(-12%) rotate(-12deg)}65%{transform:translateY(0) rotate(5deg)}80%{transform:rotate(0)}}
+
+.companion-avatar.cmp-st-working svg .mossGlow{animation:cmp-vglow 1.1s ease-in-out infinite}
+@keyframes cmp-vglow{0%,100%{opacity:1}50%{opacity:.55}}
+.companion-avatar.cmp-st-idle svg .sproutLeaves,.companion-avatar.cmp-st-thinking svg .sproutLeaves{animation:cmp-vsway 3.2s ease-in-out infinite}
+.companion-avatar.cmp-st-working svg .sproutLeaves,.companion-avatar.cmp-st-done svg .sproutLeaves{animation:cmp-vsway .7s ease-in-out infinite}
+@keyframes cmp-vsway{0%,100%{transform:rotate(-6deg)}50%{transform:rotate(6deg)}}
+.companion-avatar.cmp-st-working svg .toolL{animation:cmp-vtool .6s ease-in-out infinite}
+.companion-avatar.cmp-st-working svg .toolR{animation:cmp-vtool .6s ease-in-out infinite reverse}
+@keyframes cmp-vtool{0%,100%{transform:rotate(-10deg)}50%{transform:rotate(10deg)}}
+.companion-avatar.cmp-st-working svg .flapR{animation:cmp-vflapR .5s ease-in-out infinite}
+@keyframes cmp-vwag{0%,100%{transform:rotate(-14deg)}50%{transform:rotate(14deg)}}
+@keyframes cmp-vflapL{0%,100%{transform:rotate(0)}50%{transform:rotate(18deg)}}
+@keyframes cmp-vflapR{0%,100%{transform:rotate(0)}50%{transform:rotate(-18deg)}}
+
+/* Companion panel and settings: keyboard focus rings (not on mouse click). */
+.companion-ui :is(button, input, select, textarea, [tabindex]):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.companion-ui .cmp-swatch:focus-visible { outline-offset: 3px; }
+/* Still poses: the per-companion "Reduce companion motion" pref (.cmp-still) or the OS setting. */
+.companion-avatar.cmp-still svg, .companion-avatar.cmp-still svg *, .companion-avatar.cmp-still::before, .companion-avatar.cmp-still .cmp-thought i { animation: none !important; }
+.companion-avatar.cmp-still svg .cubbyFlow { opacity: 0 !important; }
+@media (prefers-reduced-motion: reduce) {
+  .companion-avatar svg, .companion-avatar svg *, .companion-avatar::before, .companion-avatar .cmp-thought i { animation: none !important; }
+  .companion-avatar svg .cubbyFlow { opacity: 0 !important; }
+}
 
 /* Desktop rail collapse/expand. */
 .sidebar-rail { transition: width 200ms var(--ease-out); overflow: hidden; }

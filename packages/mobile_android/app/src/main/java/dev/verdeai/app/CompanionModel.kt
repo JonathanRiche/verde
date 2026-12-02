@@ -11,22 +11,12 @@ import kotlinx.serialization.json.decodeFromJsonElement
 import java.util.UUID
 
 /*
- * Machine-wide Companion. The daemon keeps one roster per machine and appends the companion's
- * orchestrator persona and standing orders to every turn on its thread, so this app only reads and
- * writes the roster (through the core's `companion` selector) and talks through the ordinary chat
- * engine. Names, orders and message text are never logged.
+ * Machine-wide Companions (v2, contract §4). The daemon owns the companions (one row each) and
+ * appends a companion's persona to every turn on its thread, so this app reads them through the
+ * core's `companion` selector (live: the core re-reads on the `companions` topic), edits them with
+ * one intent per RPC (`companion_create/update/delete/set_active`) and talks through the ordinary
+ * chat engine. Names, orders and message text are never logged.
  */
-
-internal enum class CompanionCharacter(val id: String, val label: String, val blurb: String) {
-    Sprout("sprout", "Sprout", "A hatchling with a crown leaf"),
-    Moss("moss", "Moss", "A patient, mossy guardian"),
-    Vireo("vireo", "Vireo", "A quick, watchful songbird");
-
-    companion object { fun of(id: String?): CompanionCharacter = entries.firstOrNull { it.id == id } ?: Sprout }
-}
-
-/** Character pose, from real state only: approval outranks work; offline reads as paused. */
-internal enum class CompanionPose { Idle, Working, Approval, Paused }
 
 internal const val MAX_COMPANIONS = 8
 internal const val MAX_COMPANION_NAME_BYTES = 32
@@ -39,7 +29,25 @@ internal val COMPANION_SUGGESTIONS = listOf(
     "Start the dev servers for this workspace and watch them.",
 )
 
-// ---- Pure roster rules (unit tested) ----
+/** The dice button's names (the mockup's chips first). */
+internal val COMPANION_NAME_IDEAS = listOf("Juniper", "Otto", "Kai", "Pip", "Nova", "Basil", "Fern", "Milo", "Iris", "Hazel", "Rowan", "Sage", "Ziggy", "Clover", "Ash", "Poppy")
+
+/** Autonomy (contract §3), in picker order, with the mockup's one-line descriptions. */
+internal enum class Autonomy(val wire: CompanionAutonomy, val label: String, val detail: String) {
+    Careful(CompanionAutonomy.`careful`, "Careful", "Asks before commands & routines"),
+    Steady(CompanionAutonomy.`steady`, "Steady", "Reads/drafts freely; asks before commands"),
+    Autonomous(CompanionAutonomy.`autonomous`, "Autonomous", "Reviewer approves routine work");
+
+    companion object { fun of(value: CompanionAutonomy?): Autonomy = entries.firstOrNull { it.wire == value } ?: Steady }
+}
+
+/** Core enums → the art's enums (same ids). */
+internal val CompanionEntry.avatarLook: AvatarLook get() = AvatarLook.of(look.name)
+internal val CompanionEntry.avatarShape: AvatarShape get() = AvatarShape.of(shape.name)
+/** The name everyone sees; the look's label only when a name is missing. */
+internal val CompanionEntry.displayName: String get() = name.trim().ifEmpty { avatarLook.label }
+
+// ---- Pure rules (unit tested) ----
 
 /** The longest prefix of [text] within [maxBytes] UTF-8 bytes, never splitting a code point. */
 internal fun clipUtf8(text: String, maxBytes: Int): String {
@@ -61,46 +69,54 @@ internal fun cleanCompanionName(raw: String): String =
 
 internal fun cleanOrders(raw: String): String = clipUtf8(raw.trim(), MAX_COMPANION_ORDERS_BYTES)
 
-internal fun activeCompanion(roster: CompanionRoster?): CompanionEntry? {
-    val list = roster?.companions.orEmpty()
-    return list.firstOrNull { it.id == roster?.active_id } ?: list.firstOrNull()
+/** The active companion: `active_id`, else the first (sorted by `sort_index`). */
+internal fun activeCompanion(companions: List<CompanionEntry>?, activeId: String?): CompanionEntry? {
+    val list = companions.orEmpty()
+    return list.firstOrNull { it.id == activeId } ?: list.firstOrNull()
 }
 
-internal fun newCompanionId(): String = "companion-" + UUID.randomUUID().toString().replace("-", "").take(16)
-
-/** The first companion when a machine has none: Sprout, living in [workspaceId]. */
-internal fun seededRoster(workspaceId: String, id: String = newCompanionId()) =
-    CompanionRoster(version = 1, active_id = id, companions = listOf(CompanionEntry(id = id, name = "Sprout", character = "sprout", home_workspace_id = workspaceId)))
-
-internal fun CompanionRoster.replacing(entry: CompanionEntry): CompanionRoster =
-    copy(companions = companions.map { if (it.id == entry.id) entry else it })
-
-/** Adds and activates [entry]; null at the 8-companion limit or on a duplicate id. */
-internal fun CompanionRoster.adding(entry: CompanionEntry): CompanionRoster? =
-    if (companions.size >= MAX_COMPANIONS || companions.any { it.id == entry.id }) null
-    else copy(active_id = entry.id, companions = companions + entry)
-
-/** Removes [id] but always keeps one companion; the next one becomes active if needed. */
-internal fun CompanionRoster.removing(id: String): CompanionRoster? {
-    if (companions.size <= 1 || companions.none { it.id == id }) return null
-    val rest = companions.filterNot { it.id == id }
-    return copy(companions = rest, active_id = if (rest.any { it.id == active_id }) active_id else rest.first().id)
+/** Why [name] can't be saved (the daemon's `invalid_name`/`duplicate_name`, checked early); null when fine. */
+internal fun companionNameProblem(name: String, companions: List<CompanionEntry>, exceptId: String? = null): String? {
+    val clean = cleanCompanionName(name)
+    if (clean.isEmpty()) return "Give your companion a name."
+    if (companions.any { it.id != exceptId && it.name.trim().equals(clean, ignoreCase = true) }) return "Another companion is already called $clean."
+    return null
 }
-
-internal fun CompanionRoster.activating(id: String): CompanionRoster? =
-    if (companions.any { it.id == id } && activeCompanion(this)?.id != id) copy(active_id = id) else null
 
 /** "Moss", or "Moss 2" when a companion already has that name. */
-internal fun suggestedName(roster: CompanionRoster?, character: CompanionCharacter): String {
-    val taken = roster?.companions.orEmpty().map { it.name.trim().lowercase() }.toSet()
-    if (character.label.lowercase() !in taken) return character.label
-    return (2..MAX_COMPANIONS + 1).map { "${character.label} $it" }.first { it.lowercase() !in taken }
+internal fun suggestedName(companions: List<CompanionEntry>, base: String): String {
+    val taken = companions.map { it.name.trim().lowercase() }.toSet()
+    if (base.lowercase() !in taken) return base
+    return (2..MAX_COMPANIONS + 1).map { "$base $it" }.first { it.lowercase() !in taken }
 }
 
-/** Is this chat a companion's conversation? */
-internal fun companionFor(roster: CompanionRoster?, workspaceId: String?, threadId: String?): CompanionEntry? =
-    if (workspaceId.isNullOrEmpty() || threadId.isNullOrEmpty()) null
-    else roster?.companions?.firstOrNull { it.thread_id == threadId && it.home_workspace_id == workspaceId }
+/** A dice-roll name not already taken (and not [current]); [pick] chooses an index. */
+internal fun rollName(companions: List<CompanionEntry>, current: String, pick: (Int) -> Int = { kotlin.random.Random.nextInt(it) }): String {
+    val taken = companions.map { it.name.trim().lowercase() }.toSet() + current.trim().lowercase()
+    val free = COMPANION_NAME_IDEAS.filter { it.lowercase() !in taken }.ifEmpty { COMPANION_NAME_IDEAS }
+    return free[pick(free.size).coerceIn(0, free.size - 1)]
+}
+
+/** Is this chat a companion's conversation? (Thread ids are unique per host.) */
+internal fun companionFor(companions: List<CompanionEntry>?, threadId: String?): CompanionEntry? =
+    if (threadId.isNullOrEmpty()) null else companions?.firstOrNull { it.thread_id == threadId }
+
+/**
+ * The workspace holding [entry]'s thread (the Companions workspace): the core's `workspace_id`,
+ * else the workspace whose synced threads include it, else one labelled "Companions".
+ */
+internal fun companionWorkspaceId(entry: CompanionEntry, workspaces: List<Workspace>): String {
+    if (entry.workspace_id.isNotEmpty()) return entry.workspace_id
+    if (entry.thread_id.isNotEmpty()) workspaces.firstOrNull { ws -> ws.threads.any { it.thread_id == entry.thread_id } }?.let { return it.workspace_id }
+    return workspaces.firstOrNull { it.label.equals("Companions", ignoreCase = true) }?.workspace_id.orEmpty()
+}
+
+/** "All workspaces" or "3 workspaces" (Works across). */
+internal fun scopeLabel(entry: CompanionEntry): String = when {
+    entry.scope != CompanionScope.`selected` -> "All workspaces"
+    entry.scope_workspace_ids.size == 1 -> "1 workspace"
+    else -> "${entry.scope_workspace_ids.size} workspaces"
+}
 
 // ---- Crew and status ----
 
@@ -119,13 +135,9 @@ internal fun visibleCrew(crew: CompanionCrew?): List<CompanionLink> =
 
 internal data class CompanionPulse(val needsYou: Int, val running: Int)
 
-/**
- * Every companion conversation's thread id: each companion's current one and its past ones.
- * They live behind the companion bubble, so chat lists hide them. History entries carry no
- * workspace, so threads are matched by id alone.
- */
-internal fun companionThreadIds(roster: CompanionRoster?): Set<String> =
-    roster?.companions.orEmpty().flatMap { c -> listOf(c.thread_id) + c.history.map { it.thread_id } }.filter { it.isNotEmpty() }.toSet()
+/** Every companion's conversation thread id; chat lists hide them (they live behind the bubble). */
+internal fun companionThreadIds(companions: List<CompanionEntry>?): Set<String> =
+    companions.orEmpty().map { it.thread_id }.filter { it.isNotEmpty() }.toSet()
 
 /** One row of the sheet's activity panel: a crew link, or another chat running anywhere on the machine. */
 internal data class CompanionActivity(val workspaceId: String, val threadId: String, val title: String, val status: ChildStatus,
@@ -207,11 +219,12 @@ internal fun companionStatusLine(pulse: CompanionPulse): String = when {
     else -> "Ready when you are"
 }
 
-internal fun companionPose(online: Boolean, approval: Boolean, working: Boolean): CompanionPose = when {
-    !online -> CompanionPose.Paused
-    approval -> CompanionPose.Approval
-    working -> CompanionPose.Working
-    else -> CompanionPose.Idle
+/** Avatar state from real signals only: offline reads as blocked, approval outranks work. */
+internal fun avatarStateOf(online: Boolean, approval: Boolean, working: Boolean, failed: Boolean = false): CompanionState = when {
+    !online || failed -> CompanionState.Blocked
+    approval -> CompanionState.Waiting
+    working -> CompanionState.Working
+    else -> CompanionState.Idle
 }
 
 // ---- Brain (pure, unit tested) ----
@@ -237,10 +250,6 @@ internal fun classifyBrainChange(threadId: String, threadProvider: String?, thre
     return if (threadProvider == null || target.provider == threadProvider) BrainChange.InPlace else BrainChange.HandOff
 }
 
-/** The roster entry with the new brain; effort and speed live on the thread, not the roster. */
-internal fun withBrain(entry: CompanionEntry, brain: ChatSelection): CompanionEntry =
-    entry.copy(provider = brain.provider.orEmpty(), model = brain.model.orEmpty())
-
 /** "Claude · Opus 5.5 · High"; parts that are unknown are left out. */
 internal fun brainLabel(provider: String?, model: String?, effort: String?): String =
     listOf(provider, model, effort).mapNotNull { it?.trim()?.takeIf { part -> part.isNotEmpty() } }.joinToString(" \u00b7 ").ifEmpty { "Default brain" }
@@ -254,50 +263,6 @@ internal fun brainSelection(chat: ManageNewChat, model: String?, effort: String?
     if (speed != null && c.speeds.any { it.id == speed && it.enabled }) next = next.copy(speed = speed)
     return next
 }
-
-// ---- Conversations (pure, unit tested) ----
-
-internal const val MAX_CONVERSATION_HISTORY = 12
-
-/** Puts [past] first, dropping an older entry for the same thread, keeping at most 12. */
-internal fun pushHistory(history: List<CompanionPastConversation>, past: CompanionPastConversation): List<CompanionPastConversation> =
-    (listOf(past) + history.filter { it.thread_id != past.thread_id }).take(MAX_CONVERSATION_HISTORY)
-
-/** A history title: the chat's own title, unless it's generic, else the first thing the user said. */
-internal fun conversationTitle(threadTitle: String?, companionName: String, firstUserLine: String?): String {
-    val title = threadTitle?.trim().orEmpty()
-    if (title.isNotEmpty() && title != "New Chat" && title != companionName.trim()) return clipUtf8(title, 96)
-    val said = firstUserLine?.lineSequence()?.map { it.trim() }?.firstOrNull { it.isNotEmpty() }
-    return clipUtf8(said ?: title.ifEmpty { "Conversation" }, 96)
-}
-
-private fun archived(entry: CompanionEntry, title: String, nowMs: Long) =
-    CompanionPastConversation(thread_id = entry.thread_id, title = title, provider = entry.provider, model = entry.model, ended_at_ms = nowMs)
-
-/** New conversation: the current one goes to the front of history and the next one starts fresh. */
-internal fun rosterWithNewConversation(roster: CompanionRoster, companionId: String, title: String, nowMs: Long): CompanionRoster? {
-    val entry = roster.companions.firstOrNull { it.id == companionId } ?: return null
-    if (entry.thread_id.isEmpty()) return null
-    return roster.replacing(entry.copy(thread_id = "", history = pushHistory(entry.history, archived(entry, title, nowMs))))
-}
-
-/** Resume [threadId] from history; the current conversation takes its place there. Its brain comes back too. */
-internal fun rosterResuming(roster: CompanionRoster, companionId: String, threadId: String, currentTitle: String, nowMs: Long): CompanionRoster? {
-    val entry = roster.companions.firstOrNull { it.id == companionId } ?: return null
-    val past = entry.history.firstOrNull { it.thread_id == threadId } ?: return null
-    var history = entry.history.filter { it.thread_id != threadId }
-    if (entry.thread_id.isNotEmpty() && entry.thread_id != threadId) history = pushHistory(history, archived(entry, currentTitle, nowMs))
-    return roster.replacing(entry.copy(thread_id = past.thread_id, provider = past.provider.ifEmpty { entry.provider },
-        model = if (past.provider.isNotEmpty()) past.model else entry.model, history = history))
-}
-
-/** Drops [threadId] from the list only; the chat itself stays in the workspace. */
-internal fun rosterForgetting(roster: CompanionRoster, companionId: String, threadId: String): CompanionRoster? {
-    val entry = roster.companions.firstOrNull { it.id == companionId } ?: return null
-    if (entry.history.none { it.thread_id == threadId }) return null
-    return roster.replacing(entry.copy(history = entry.history.filter { it.thread_id != threadId }))
-}
-
 // ---- Brain switch (pure, unit tested) ----
 
 /** The provider part of a daemon brain label ("Codex · gpt-5" → "Codex"). */
@@ -332,26 +297,26 @@ internal fun companionNotificationTitle(name: String?, title: String): String {
     if (who.isEmpty()) return title
     return if (title.isBlank()) who else "$who: $title"
 }
-
 /**
  * Process-wide index of companion threads per host, memory only, so notifications raised while
- * Verde runs can be titled with the companion's name. Empty after a cold start until a roster loads.
+ * Verde runs can be titled with the companion's name. Empty after a cold start until a list loads.
+ * Thread ids are unique per host, so the workspace isn't part of the key.
  */
 internal object CompanionThreads {
     @Volatile private var names: Map<String, String> = emptyMap()
-    private fun key(host: String, workspace: String, thread: String) = listOf(host, workspace, thread).joinToString("\u001f")
+    private fun key(host: String, thread: String) = host + "\u001f" + thread
 
-    @Synchronized fun update(hostId: String, roster: CompanionRoster?) {
+    @Synchronized fun update(hostId: String, companions: List<CompanionEntry>?) {
         val prefix = hostId + "\u001f"
         val kept = names.filterKeys { !it.startsWith(prefix) }
-        val added = roster?.companions.orEmpty().filter { it.thread_id.isNotEmpty() && it.home_workspace_id.isNotEmpty() }
-            .associate { key(hostId, it.home_workspace_id, it.thread_id) to it.name }
+        val added = companions.orEmpty().filter { it.thread_id.isNotEmpty() }.associate { key(hostId, it.thread_id) to it.displayName }
         names = kept + added
     }
 
+    @Suppress("UNUSED_PARAMETER")
     fun name(hostId: String?, workspaceId: String?, threadId: String?): String? {
-        if (hostId == null || workspaceId == null || threadId == null) return null
-        return names[key(hostId, workspaceId, threadId)]
+        if (hostId == null || threadId == null) return null
+        return names[key(hostId, threadId)]
     }
 }
 
@@ -373,25 +338,58 @@ private class HostCompanionCore(private val host: CoreHost) : CompanionCore {
 }
 
 internal sealed interface CompanionSave {
-    data object Saved : CompanionSave
+    /** [id] is the new companion's id after a create (when the core reported it). */
+    data class Saved(val id: String? = null) : CompanionSave
     data object Unchanged : CompanionSave
     data class Failed(val message: String, val code: String? = null) : CompanionSave
 }
 
-/** Failure text for a settled companion intent. */
+/** Failure text for a settled companion intent (contract §4 error codes). */
 internal fun companionError(error: LocalError?): String = when (error?.code) {
     null -> "Something went wrong. Try again."
     "offline", "unavailable", "cancelled" -> "Connect to the host first."
     "insufficient_scope" -> "This phone isn't allowed to change companions. Pair again with chat access."
-    "unsupported", "method_not_found" -> "Update verde on the computer to use companions."
-    "conflict" -> "Companions changed on another device. Try again."
+    "unsupported", "method_not_found", "unknown_method" -> "Update verde on the computer to use companions."
+    "invalid_name" -> "Give your companion a name (up to 32 bytes)."
+    "duplicate_name" -> "Another companion already has that name."
+    "too_many_companions" -> "You can have up to $MAX_COMPANIONS companions."
+    "invalid_look", "invalid_shape", "invalid_color", "invalid_scope" -> "Update verde on the computer to use this appearance."
+    "not_found" -> "That companion was removed on another device."
+    "stale_revision", "conflict" -> "Companions changed on another device. Try again."
+    "busy" -> "Still saving. Try again in a moment."
+    "companion_busy" -> "Your companion is still working. Wait for the current turn to finish, then try again."
+    "invalid_params" -> "The host couldn't accept that change. Check the name, brain and standing orders (up to 1 KB)."
     else -> error.message.ifBlank { "Something went wrong. Try again." }
 }
 
+/** One `companion_update`: only non-null fields change. */
+internal data class CompanionPatch(
+    val name: String? = null, val look: String? = null, val shape: String? = null, val color: String? = null,
+    val scope: String? = null, val scopeWorkspaceIds: List<String>? = null, val autonomy: String? = null,
+    val provider: String? = null, val model: String? = null, val orders: String? = null, val sortIndex: Long? = null,
+) {
+    /** Only the fields that differ from [entry]; null when nothing changes. */
+    fun against(entry: CompanionEntry): CompanionPatch? {
+        val p = CompanionPatch(
+            name = name?.takeIf { it != entry.name }, look = look?.takeIf { it != entry.look.name },
+            shape = shape?.takeIf { it != entry.shape.name }, color = color?.takeIf { it != entry.color },
+            scope = scope?.takeIf { it != entry.scope.name },
+            scopeWorkspaceIds = scopeWorkspaceIds?.takeIf { it.toSet() != entry.scope_workspace_ids.toSet() || (scope ?: entry.scope.name) != entry.scope.name },
+            autonomy = autonomy?.takeIf { it != entry.autonomy.name }, provider = provider?.takeIf { it != entry.provider },
+            model = model?.takeIf { it != entry.model }, orders = orders?.takeIf { it != entry.orders }, sortIndex = sortIndex?.takeIf { it != entry.sort_index })
+        return p.takeIf { it != CompanionPatch() }
+    }
+}
+
+/** A new companion (`companion_create`); scope is always `all`, so it is never asked for. */
+internal data class CompanionDraft(
+    val name: String, val look: String = "cubby", val shape: String = "cube", val color: String = "auto",
+    val autonomy: String = "steady", val provider: String = "", val model: String = "", val orders: String = "",
+)
+
 /**
- * One host's roster: reads the `companion` selector, refreshes roster and crew, and saves edits.
- * A save is applied to the newest roster at its revision; on `conflict` the core re-reads and the
- * same edit is re-applied, so concurrent editors never overwrite each other.
+ * One host's companions: reads the `companion` selector (kept live by the core) and sends one
+ * intent per change, settling it through `operations`.
  */
 internal class CompanionSession(private val core: CompanionCore, scope: CoroutineScope) {
     private val mutableView = MutableStateFlow<CompanionView?>(null)
@@ -424,6 +422,14 @@ internal class CompanionSession(private val core: CompanionCore, scope: Coroutin
         core.operations.mapNotNull { q -> q?.data?.items?.find { it.intent_id == id }?.takeIf { it.state != "pending" } }.first()
     }
 
+    /** Sends a mutation and waits for it to settle. */
+    private suspend fun mutate(build: (Long, Long, String) -> Event): Pair<String, CompanionSave> = saving.withLock {
+        if (view.value?.loaded != true) return "" to CompanionSave.Failed("Companions haven't loaded yet.", "not_loaded")
+        val id = dispatch(build) ?: return "" to CompanionSave.Failed("Couldn't send that to the core. Try again.", "rejected")
+        val op = settled(id, SAVE_TIMEOUT_MS) ?: return id to CompanionSave.Failed("The host didn't answer. Try again.", "timeout")
+        if (op.state == "succeeded") id to CompanionSave.Saved() else id to CompanionSave.Failed(companionError(op.error), op.error?.code)
+    }
+
     suspend fun refresh() { dispatch { n, w, id -> EventCompanionRefresh(now_ms = n, wall_time_ms = w, intent_id = id) } }
 
     suspend fun refreshCrew(workspaceId: String, threadId: String) {
@@ -431,79 +437,38 @@ internal class CompanionSession(private val core: CompanionCore, scope: Coroutin
         dispatch { n, w, id -> EventCompanionCrewRefresh(now_ms = n, wall_time_ms = w, intent_id = id, workspace_id = workspaceId, thread_id = threadId) }
     }
 
-    /** Applies [edit] to the newest roster and saves it; [edit] returning null means "nothing to do". */
-    suspend fun update(attempts: Int = 3, edit: (CompanionRoster) -> CompanionRoster?): CompanionSave {
-        saving.withLock { repeat(attempts) {
-            val current = view.value?.takeIf { it.loaded } ?: return CompanionSave.Failed("Companions haven't loaded yet.", "not_loaded")
-            val next = edit(current.roster) ?: return CompanionSave.Unchanged
-            if (next == current.roster) return CompanionSave.Unchanged
-            val id = dispatch { n, w, id -> EventCompanionSave(now_ms = n, wall_time_ms = w, intent_id = id, roster = next, expected_revision = current.revision) }
-                ?: return CompanionSave.Failed("Couldn't send that to the core. Try again.", "rejected")
-            val op = settled(id, SAVE_TIMEOUT_MS) ?: return CompanionSave.Failed("The host didn't answer. Try again.", "timeout")
-            if (op.state == "succeeded") return CompanionSave.Saved
-            if (op.error?.code != "conflict") return CompanionSave.Failed(companionError(op.error), op.error?.code)
-            // The core re-reads after a conflict; wait for the newer revision before re-applying.
-            withTimeoutOrNull(REREAD_TIMEOUT_MS) { view.first { it != null && it.loaded && !it.loading && it.revision != current.revision } }
-        } }
-        return CompanionSave.Failed(companionError(LocalError(code = "conflict", message = "")), "conflict")
+    suspend fun create(draft: CompanionDraft): CompanionSave {
+        val (intent, result) = mutate { n, w, id -> EventCompanionCreate(now_ms = n, wall_time_ms = w, intent_id = id, name = cleanCompanionName(draft.name),
+            look = draft.look, shape = draft.shape, color = draft.color, autonomy = draft.autonomy,
+            provider = draft.provider.ifEmpty { null }, model = draft.model.ifEmpty { null }, orders = draft.orders.ifEmpty { null }) }
+        if (result !is CompanionSave.Saved) return result
+        // The core records the new id for this intent (`last_created`).
+        val created = view.value?.last_created?.takeIf { it.intent_id == intent }?.companion_id
+            ?: withTimeoutOrNull(REREAD_TIMEOUT_MS) { view.mapNotNull { v -> v?.last_created?.takeIf { it.intent_id == intent }?.companion_id }.first() }
+        return CompanionSave.Saved(created)
     }
 
-    private fun manageView(value: JsonElement?): ManageView? = value?.let {
-        try { CoreJson.decodeFromJsonElement<ManageQuery>(it).data } catch (_: Exception) { null }
+    suspend fun update(id: String, patch: CompanionPatch): CompanionSave {
+        val entry = view.value?.companions?.firstOrNull { it.id == id } ?: return CompanionSave.Failed(companionError(LocalError(code = "not_found", message = "")), "not_found")
+        val changed = patch.against(entry) ?: return CompanionSave.Unchanged
+        return mutate { n, w, rid -> EventCompanionUpdate(now_ms = n, wall_time_ms = w, intent_id = rid, id = id,
+            name = changed.name?.let(::cleanCompanionName), look = changed.look, shape = changed.shape, color = changed.color,
+            scope = changed.scope, scope_workspace_ids = changed.scopeWorkspaceIds, autonomy = changed.autonomy,
+            provider = changed.provider, model = changed.model, orders = changed.orders?.let(::cleanOrders), sort_index = changed.sortIndex) }.second
     }
 
-    private suspend fun newChat(workspaceId: String): ManageNewChat? = withTimeoutOrNull(MODELS_TIMEOUT_MS) {
-        flow {
-            emit(core.views.value["manage"] ?: try { core.query("manage") } catch (e: CancellationException) { throw e } catch (_: Exception) { null })
-            emitAll(core.views.map { it["manage"] })
-        }.map { manageView(it)?.new_chat }.first { it != null && it.workspace_id == workspaceId && !it.loading }
+    suspend fun delete(id: String): CompanionSave =
+        mutate { n, w, rid -> EventCompanionDelete(now_ms = n, wall_time_ms = w, intent_id = rid, id = id) }.second
+
+    suspend fun setActive(id: String): CompanionSave {
+        val v = view.value
+        if (v != null && activeCompanion(v.companions, v.active_id)?.id == id) return CompanionSave.Unchanged
+        return mutate { n, w, rid -> EventCompanionSetActive(now_ms = n, wall_time_ms = w, intent_id = rid, id = id) }.second
     }
 
-    private suspend fun select(workspaceId: String, selection: ChatSelection): Boolean {
-        val id = dispatch { n, w, id -> EventNewChatSelect(now_ms = n, wall_time_ms = w, intent_id = id, workspace_id = workspaceId,
-            provider = selection.provider, model = selection.model, effort = selection.effort, access = selection.access, speed = selection.speed) } ?: return false
-        return settled(id, MODELS_TIMEOUT_MS)?.state == "succeeded"
-    }
-
-    /**
-     * Creates [companion]'s conversation in [workspaceId] with its preferred brain (falling back to
-     * the workspace defaults) and records the new thread in the roster.
-     */
-    /**
-     * [brain]: a brain switch (Settings → Brain) — its provider/model/effort/speed win over the
-     * roster's, the roster gets the new provider/model, and the new thread replaces [replacing].
-     */
-    suspend fun createThread(companion: CompanionEntry, workspaceId: String, brain: ChatSelection? = null, replacing: String? = null): CompanionSave {
-        val provider = (brain?.provider ?: companion.provider).ifEmpty { null }
-        val picked = (provider != null && select(workspaceId, ChatSelection(provider = provider))) || (brain == null && select(workspaceId, ChatSelection()))
-        if (!picked) return CompanionSave.Failed("Couldn't load the models for ${companion.name}'s conversation.", "invalid_selection")
-        var chat = newChat(workspaceId) ?: return CompanionSave.Failed("The host didn't load its models. Try again.", "timeout")
-        val desired = brainSelection(chat, brain?.model ?: companion.model.ifEmpty { null }, brain?.effort, brain?.speed)
-        if (desired != chat.selection && select(workspaceId, desired)) chat = newChat(workspaceId) ?: chat
-        if (!chat.can_create) return CompanionSave.Failed("This phone can't start chats on this host.", "insufficient_scope")
-        val selection = chat.selection
-        val id = dispatch { n, w, id -> EventThreadCreate(now_ms = n, wall_time_ms = w, intent_id = id, workspace_id = workspaceId,
-            provider = selection.provider ?: "codex", model = selection.model, effort = selection.effort, access = selection.access, speed = selection.speed) }
-            ?: return CompanionSave.Failed("Couldn't send that to the core. Try again.", "rejected")
-        val op = settled(id, CREATE_TIMEOUT_MS) ?: return CompanionSave.Failed("The host didn't answer. Try again.", "timeout")
-        if (op.state != "succeeded") return CompanionSave.Failed(companionError(op.error), op.error?.code)
-        val job = manageView(core.views.value["manage"] ?: core.query("manage"))?.operations?.lastOrNull { it.intent_id == id }
-        val thread = job?.thread_id ?: return CompanionSave.Failed("The host didn't return the new chat.", "invalid_thread")
-        val saved = update { roster ->
-            val current = roster.companions.firstOrNull { it.id == companion.id } ?: return@update null
-            when {
-                brain != null -> if (replacing != null && current.thread_id != replacing) null
-                    else roster.replacing(current.copy(thread_id = thread, home_workspace_id = workspaceId,
-                        provider = selection.provider.orEmpty(), model = selection.model.orEmpty()))
-                current.thread_id.isNotEmpty() -> null
-                else -> roster.replacing(current.copy(thread_id = thread, home_workspace_id = workspaceId))
-            }
-        }
-        // Best effort: list the conversation under the companion's name instead of "New Chat".
-        if (saved == CompanionSave.Saved) dispatch { n, w, rid -> EventThreadRename(now_ms = n, wall_time_ms = w, intent_id = rid,
-            workspace_id = workspaceId, thread_id = thread, title = cleanCompanionName(companion.name).ifEmpty { "Companion" }) }
-        return saved
-    }
+    /** `companion.new_conversation`: the old thread is archived and the companion gets a fresh one. */
+    suspend fun newConversation(id: String): CompanionSave =
+        mutate { n, w, rid -> EventCompanionNewConversation(now_ms = n, wall_time_ms = w, intent_id = rid, id = id) }.second
 
     /** `companion_brain_switch`; null on success (switched or briefing), else the daemon's error code. */
     suspend fun brainSwitch(companionId: String, provider: String, model: String?, brief: Boolean): String? {
@@ -513,16 +478,9 @@ internal class CompanionSession(private val core: CompanionCore, scope: Coroutin
         return if (op.state == "succeeded") null else op.error?.code ?: "failed"
     }
 
-    /** Saves the brain on the roster entry (provider/model); the live thread is changed separately. */
-    suspend fun saveBrain(companionId: String, brain: ChatSelection): CompanionSave = update { roster ->
-        roster.companions.firstOrNull { it.id == companionId }?.let { roster.replacing(withBrain(it, brain)) }
-    }
-
     companion object {
         const val SAVE_TIMEOUT_MS = 30_000L
         const val REREAD_TIMEOUT_MS = 10_000L
-        const val MODELS_TIMEOUT_MS = 20_000L
-        const val CREATE_TIMEOUT_MS = 60_000L
     }
 }
 
@@ -530,25 +488,21 @@ internal class CompanionSession(private val core: CompanionCore, scope: Coroutin
 
 internal data class CompanionUiState(
     val hostId: String? = null,
+    /** The core's view, with each companion's `workspace_id` resolved ([companionWorkspaceId]). */
     val view: CompanionView? = null,
-    /** A thread is being created for the active companion. */
-    val settingUp: Boolean = false,
-    val setupError: String? = null,
     val saving: Boolean = false,
-    /** Latest failed save, shown in the settings sheet; cleared by the next save. */
+    /** Latest failed save, shown where it was made; cleared by the next save. */
     val saveError: String? = null,
     val fatal: Boolean = false,
 ) {
-    val roster get() = view?.takeIf { it.loaded }?.roster
-    val active get() = activeCompanion(roster)
-    /** The bubble appears once the host's roster has loaded (older hosts never show it). */
+    val companions: List<CompanionEntry>? get() = view?.takeIf { it.loaded }?.companions
+    val active get() = activeCompanion(companions, view?.active_id)
+    val canEdit get() = view?.can_edit == true && !saving
+    /** The bubble appears once the host's companions have loaded (older hosts never show it). */
     val available get() = view?.loaded == true && view.supported
 }
 
-/**
- * The selected host's companion: roster, crew, polling while visible, first-run setup (a Sprout and
- * its conversation) and settings edits.
- */
+/** The selected host's companions: list, crew, polling while visible, and edits. */
 internal class CompanionModel(
     private val hosts: HostsModel,
     private val browse: StateFlow<BrowseState>,
@@ -569,9 +523,6 @@ internal class CompanionModel(
     /** The selected host's scheduled tasks (the companion header's count and the Scheduled sheet). */
     val schedules = mutableSchedules.asStateFlow()
     private var planner: ScheduleController? = null
-    /** Companions whose conversation setup ran this session; a retry is explicit. */
-    private val attempted = mutableSetOf<String>()
-    private var seeded = false
 
     init {
         scope.launch { browse.map { it.hostId }.distinctUntilChanged().collectLatest { id -> observe(id) } }
@@ -581,8 +532,6 @@ internal class CompanionModel(
         session = null
         core = null
         planner = null
-        attempted.clear()
-        seeded = false
         mutableState.value = CompanionUiState(hostId = id)
         mutableSchedules.value = ScheduleUiState()
         if (id == null) return@coroutineScope
@@ -592,14 +541,16 @@ internal class CompanionModel(
         session = current
         core = host
         launch {
-            current.view.collect { view ->
+            combine(current.view, browse.map { it.workspaces?.items.orEmpty() }.distinctUntilChanged()) { view, workspaces ->
+                view?.copy(companions = view.companions.map { it.copy(workspace_id = companionWorkspaceId(it, workspaces)) })
+            }.collect { view ->
                 mutableState.update { it.copy(view = view) }
-                if (view?.loaded == true) CompanionThreads.update(id, view.roster)
+                if (view?.loaded == true) CompanionThreads.update(id, view.companions)
             }
         }
         launch { host.failed.collect { failed -> if (failed) mutableState.update { it.copy(fatal = true) } } }
-        // Poll roster and crew only while Verde is in the foreground and the host is ready:
-        // slowly behind the bubble, faster while the companion sheet is open.
+        // The list is live through the core; poll it (and the crew) only while Verde is in the
+        // foreground and the host is ready: slowly behind the bubble, faster with the sheet open.
         launch {
             combine(visible, sheetOpen, browse.map { ready(it) }.distinctUntilChanged()) { shown, open, ready ->
                 if (shown && ready) (if (open) openPollMs else pollMs) else 0L
@@ -629,64 +580,20 @@ internal class CompanionModel(
                 }
             }
         }
-        // First-run setup writes to the host, so it runs only once the user opens the companion.
-        launch {
-            combine(current.view, sheetOpen, browse) { view, open, b -> Triple(view, open, b) }.collect { (view, open, b) ->
-                if (view != null && open) setup(current, view, b)
-            }
-        }
     }
 
     private fun ready(state: BrowseState) = state.host?.phase == "ready" && state.host?.auth_state == "paired" && state.networkAvailable
 
     private suspend fun poll(current: CompanionSession) {
         current.refresh()
-        val active = activeCompanion(current.view.value?.roster?.takeIf { current.view.value?.loaded == true })
-        if (active != null && active.thread_id.isNotEmpty()) current.refreshCrew(active.home_workspace_id, active.thread_id)
+        val active = state.value.active
+        if (active != null && active.thread_id.isNotEmpty()) current.refreshCrew(active.workspace_id, active.thread_id)
     }
 
-    /** First run: seed Sprout in the most recent workspace, then give the active companion a thread. */
-    private fun setup(current: CompanionSession, view: CompanionView, browse: BrowseState) {
-        if (!view.loaded || !view.can_edit || view.saving || mutableState.value.settingUp) return
-        val open = browse.workspaces?.items.orEmpty().filter { it.open }
-        val fallback = mostRecentOpenWorkspace(open)?.workspace_id ?: return
-        if (view.roster.companions.isEmpty()) {
-            if (seeded) return
-            seeded = true
-            scope.launch { current.update { roster -> if (roster.companions.isEmpty()) seededRoster(fallback) else null } }
-            return
-        }
-        val active = activeCompanion(view.roster) ?: return
-        if (active.thread_id.isNotEmpty() || !attempted.add(active.id)) return
-        val home = active.home_workspace_id.takeIf { ws -> open.any { it.workspace_id == ws } } ?: fallback
-        startThread(current, active, home)
-    }
-
-    private fun startThread(current: CompanionSession, companion: CompanionEntry, workspaceId: String) {
-        mutableState.update { it.copy(settingUp = true, setupError = null) }
-        scope.launch {
-            val result = try { current.createThread(companion, workspaceId) }
-                catch (e: CancellationException) { throw e }
-                catch (_: Exception) { CompanionSave.Failed("Couldn't reach the host. Try again.") }
-            mutableState.update { it.copy(settingUp = false, setupError = (result as? CompanionSave.Failed)?.message) }
-        }
-    }
-
-    /** Explicit retry after a failed conversation setup. */
-    fun retrySetup() {
-        val current = session ?: return
-        val active = state.value.active ?: return
-        val open = browse.value.workspaces?.items.orEmpty().filter { it.open }
-        val home = active.home_workspace_id.takeIf { ws -> open.any { it.workspace_id == ws } }
-            ?: mostRecentOpenWorkspace(open)?.workspace_id ?: return
-        attempted.add(active.id)
-        startThread(current, active, home)
-    }
-
-    /** Verde is in the foreground: keep the roster and crew fresh for the bubble. */
+    /** Verde is in the foreground: keep the list and crew fresh for the bubble. */
     fun setVisible(shown: Boolean) { visible.value = shown }
 
-    /** The companion sheet is open: poll faster and run first-time setup. */
+    /** The companion sheet is open: poll faster. */
     fun setSheetOpen(open: Boolean) { sheetOpen.value = open }
 
     /**
@@ -694,6 +601,7 @@ internal class CompanionModel(
      * transcript (it is read, never fetched, so the thread's unread state is untouched).
      */
     fun latestReply(workspaceId: String, threadId: String): String? {
+        if (workspaceId.isEmpty() || threadId.isEmpty()) return null
         val raw = core?.views?.value?.get(chatSelector("thread", workspaceId, threadId)) ?: return null
         val thread = try { CoreJson.decodeFromJsonElement<ThreadQuery>(raw).data } catch (_: Exception) { null } ?: return null
         return thread.rows.lastOrNull { it.role == "assistant" && it.kind == "message" && it.body.isNotBlank() }?.body?.let(::replyPreview)
@@ -704,45 +612,41 @@ internal class CompanionModel(
         scope.launch { poll(current) }
     }
 
-    /** Saves [edit] (applied to the newest roster); [onSaved] runs after a successful save. */
-    fun save(edit: (CompanionRoster) -> CompanionRoster?, onSaved: () -> Unit = {}) {
+    /** Runs one save; [onSaved] gets the result after success (Saved or Unchanged). */
+    private fun save(work: suspend (CompanionSession) -> CompanionSave, onSaved: (CompanionSave) -> Unit = {}) {
         val current = session ?: return
         mutableState.update { it.copy(saving = true, saveError = null) }
         scope.launch {
-            val result = try { current.update(edit = edit) }
+            val result = try { work(current) }
                 catch (e: CancellationException) { throw e }
                 catch (_: Exception) { CompanionSave.Failed("Couldn't reach the host. Try again.") }
             mutableState.update { it.copy(saving = false, saveError = (result as? CompanionSave.Failed)?.message) }
-            if (result !is CompanionSave.Failed) onSaved()
+            if (result !is CompanionSave.Failed) onSaved(result)
         }
     }
 
-    fun update(entry: CompanionEntry, onSaved: () -> Unit = {}) = save({ roster ->
-        roster.companions.firstOrNull { it.id == entry.id }?.let { old ->
-            // Settings edit the name, character and orders only. Thread, brain and history are owned by
-            // setup, the Brain page and Conversations; a stale sheet must not overwrite them.
-            roster.replacing(entry.copy(thread_id = old.thread_id, home_workspace_id = old.home_workspace_id.ifEmpty { entry.home_workspace_id },
-                provider = old.provider, model = old.model, history = old.history))
-        }
-    }, onSaved)
+    /** `companion.create`, then makes it the active companion. [onSaved] gets the new id when known. */
+    fun create(draft: CompanionDraft, onSaved: (String?) -> Unit = {}) = save({ s ->
+        val created = s.create(draft)
+        val id = (created as? CompanionSave.Saved)?.id
+        if (id != null) s.setActive(id)
+        created
+    }) { onSaved((it as? CompanionSave.Saved)?.id) }
 
-    fun switchTo(id: String) = save({ it.activating(id) })
+    fun update(id: String, patch: CompanionPatch, onSaved: () -> Unit = {}) = save({ it.update(id, patch) }) { onSaved() }
 
-    fun add(character: CompanionCharacter, name: String, onSaved: () -> Unit = {}) {
-        val home = state.value.active?.home_workspace_id?.takeIf { it.isNotEmpty() }
-            ?: mostRecentOpenWorkspace(browse.value.workspaces?.items.orEmpty())?.workspace_id ?: ""
-        val entry = CompanionEntry(id = newCompanionId(), name = cleanCompanionName(name).ifEmpty { character.label },
-            character = character.id, home_workspace_id = home)
-        save({ it.adding(entry) }, onSaved)
-    }
+    fun switchTo(id: String) = save({ it.setActive(id) })
 
-    fun remove(id: String, onSaved: () -> Unit = {}) = save({ it.removing(id) }, onSaved)
+    fun remove(id: String, onSaved: () -> Unit = {}) = save({ it.delete(id) }) { onSaved() }
+
+    /** Starts a fresh conversation for [id] (the daemon archives the current thread). */
+    fun newConversation(id: String, onSaved: () -> Unit = {}) = save({ it.newConversation(id) }) { onSaved() }
 
     /**
      * Settings → Brain. [change] comes from [classifyBrainChange]: in place re-selects the live
      * thread's model (and, on an empty thread, its provider) through `composer_select`; a provider
-     * switch on a conversation with history starts a fresh thread. Either way the roster keeps the
-     * provider/model so later threads use them. [onDone] gets null on success, else a message.
+     * switch on a conversation with history is handed off by the daemon. Either way the companion
+     * keeps the provider/model. [onDone] gets null on success, else a message.
      */
     fun applyBrain(entry: CompanionEntry, target: ChatSelection, change: BrainChange, transcript: TranscriptModel?, brief: Boolean = true,
         onDone: (String?) -> Unit) {
@@ -754,9 +658,9 @@ internal class CompanionModel(
                 when (change) {
                     BrainChange.HandOff -> switchCompanionProvider(target.provider.orEmpty(), target.model, brief)
                     else -> {
-                        val live = transcript?.takeIf { entry.thread_id.isNotEmpty() && it.threadId == entry.thread_id && it.workspaceId == entry.home_workspace_id }
+                        val live = transcript?.takeIf { entry.thread_id.isNotEmpty() && it.threadId == entry.thread_id && it.workspaceId == entry.workspace_id }
                         val selected = if (live == null) null else selectOnThread(live, target)
-                        selected ?: (current.saveBrain(entry.id, target) as? CompanionSave.Failed)?.message
+                        selected ?: (current.update(entry.id, CompanionPatch(provider = target.provider.orEmpty(), model = target.model.orEmpty())) as? CompanionSave.Failed)?.message
                     }
                 }
             } catch (e: CancellationException) { throw e } catch (_: Exception) { "Couldn't reach the host. Try again." }
@@ -771,35 +675,15 @@ internal class CompanionModel(
      *
      * Context-preserving: `companion_brain_switch` keeps the same thread. With [brief] the outgoing
      * brain first writes a handoff brief; the daemon then switches the thread, replays the brief and
-     * recent history to the new brain (hidden), and updates the roster. Progress shows through
+     * recent history to the new brain (hidden), and updates the companion. Progress shows through
      * `companion.brain_switch` ([handoffStatus]).
      */
     suspend fun switchCompanionProvider(provider: String, model: String?, brief: Boolean = true): String? {
         if (provider.isEmpty()) return "Choose a provider."
         val current = session ?: return "Connect to the host first."
         val entry = state.value.active ?: return "Companions haven't loaded yet."
-        // The daemon keeps the same thread: the outgoing brain writes a brief, then the new one takes over.
         val error = current.brainSwitch(entry.id, provider, model?.ifEmpty { null }, brief) ?: return null
-        return brainSwitchError(error, entry.name.ifBlank { "Your companion" })
-    }
-
-    /** Starts a fresh conversation; the current one moves to the companion's history. */
-    fun newConversation(title: String, onSaved: () -> Unit = {}) {
-        val active = state.value.active ?: return
-        attempted.remove(active.id)
-        save({ rosterWithNewConversation(it, active.id, title, System.currentTimeMillis()) }, onSaved)
-    }
-
-    /** Resumes an earlier conversation from history. */
-    fun resumeConversation(threadId: String, currentTitle: String, onSaved: () -> Unit = {}) {
-        val active = state.value.active ?: return
-        save({ rosterResuming(it, active.id, threadId, currentTitle, System.currentTimeMillis()) }, onSaved)
-    }
-
-    /** Removes an earlier conversation from the list (the chat stays on the host). */
-    fun forgetConversation(threadId: String) {
-        val active = state.value.active ?: return
-        save({ rosterForgetting(it, active.id, threadId) })
+        return brainSwitchError(error, entry.displayName)
     }
 
     /** `composer_select` on the companion thread; a provider change on an empty thread goes provider first. */
@@ -826,14 +710,6 @@ internal class CompanionModel(
         return if (op?.state == "succeeded") null else composerError(op?.error) ?: "Couldn't change the model."
     }
 
-    /** The companion's chat is gone from the host: forget it so setup starts a new one. */
-    fun resetConversation(id: String, threadId: String) {
-        attempted.remove(id)
-        save({ roster ->
-            roster.companions.firstOrNull { it.id == id && it.thread_id == threadId }?.let { roster.replacing(it.copy(thread_id = "")) }
-        })
-    }
-
     fun clearSaveError() = mutableState.update { it.copy(saveError = null) }
 
     // ---- Scheduled tasks ----
@@ -857,3 +733,5 @@ internal class CompanionModel(
         const val OPEN_POLL_MS = 4_000L
     }
 }
+
+internal val CompanionEntry.avatar: AvatarSpec get() = AvatarSpec(look.name, shape.name, color)

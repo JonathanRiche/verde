@@ -1,4 +1,5 @@
-//! Companion roster/crew fixture harness; loopback-free, no daemon.
+//! Companions v2 fixture harness (list/create/update/delete/set_active, live sync, crew,
+//! transcripts); loopback-free, no daemon.
 const std = @import("std");
 const h = @import("host.zig");
 const rpc = @import("rpc.zig");
@@ -91,29 +92,219 @@ const Fixture = struct {
         for (f.host.state.receipts) |r| if (h.eq(r.operation.intent_id, id)) return r.operation;
         return error.MissingReceipt;
     }
+    fn fail(f: *Fixture, method: []const u8, code: []const u8) !V {
+        const call = try f.find(method);
+        return f.respond(call, try std.fmt.allocPrint(f.a(), "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":\"{s}\",\"message\":\"host text\"}}}}", .{ call.id, code }));
+    }
+    /// Delivers a `companions` change the way the sync feed does.
+    fn topic(f: *Fixture) !void {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        companion.topicChanged(&tx);
+        try companion.pump(&tx);
+        std.testing.allocator.free(try tx.commit(&f.host, std.testing.allocator));
+    }
+    fn companions(f: *Fixture) ![]const V {
+        return p.rows(p.get(try f.view(), "companions"));
+    }
 };
 
-test "save sends the roster at the expected revision and adopts the new revision" {
+const two =
+    \\{"revision":4,"active_id":"cmp_b","companions":[
+    \\ {"id":"cmp_b","name":"Wren","look":"wren","shape":"cube","color":"#AABBCC","scope":"selected","scope_workspace_ids":["ws1"],"autonomy":"careful","provider":"claude","model":"opus","thread_id":"tb","workspace_id":"verde-companions","orders":"be brief","sort_index":2,"created_at_ms":5,"updated_at_ms":6},
+    \\ {"id":"cmp_a","name":"Cubby","look":"dragon","shape":"star","color":"purple","scope":"some","autonomy":"wild","sort_index":1,"future":true},
+    \\ {"name":"no id"}]}
+;
+
+fn loaded(f: *Fixture) !void {
+    const id = try f.intent("companion_refresh", .{});
+    try eql("pending", (try f.receipt(id)).state);
+    _ = try f.reply("companion.list", two);
+    try eql("succeeded", (try f.receipt(id)).state);
+}
+
+test "list sorts by sort_index, lowercases colors and reads unknown values as defaults" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try loaded(&f);
+    const view = try f.view();
+    try expect(p.yes(p.get(view, "loaded")));
+    try expect(p.yes(p.get(view, "can_edit")));
+    try expect(p.num(p.get(view, "revision")).? == 4);
+    try eql("cmp_b", p.s(view, "active_id"));
+    const rows = try f.companions();
+    try expect(rows.len == 2);
+    try eql("cmp_a", p.s(rows[0], "id"));
+    try eql("cubby", p.s(rows[0], "look"));
+    try eql("cube", p.s(rows[0], "shape"));
+    try eql("auto", p.s(rows[0], "color"));
+    try eql("all", p.s(rows[0], "scope"));
+    try eql("steady", p.s(rows[0], "autonomy"));
+    try eql("wren", p.s(rows[1], "look"));
+    try eql("#aabbcc", p.s(rows[1], "color"));
+    try eql("selected", p.s(rows[1], "scope"));
+    try eql("ws1", p.rows(p.get(rows[1], "scope_workspace_ids"))[0].string);
+    try eql("careful", p.s(rows[1], "autonomy"));
+    try eql("be brief", p.s(rows[1], "orders"));
+    try eql("verde-companions", p.s(rows[1], "workspace_id"));
+}
+
+test "create validates locally, sends only given fields and shows the new companion" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try loaded(&f);
+    try eql("invalid_look", (try f.receipt(try f.intent("companion_create", .{ .name = "Fern", .look = "dragon" }))).@"error".?.code);
+    try eql("invalid_shape", (try f.receipt(try f.intent("companion_create", .{ .name = "Fern", .shape = "star" }))).@"error".?.code);
+    try eql("invalid_color", (try f.receipt(try f.intent("companion_create", .{ .name = "Fern", .color = "#abc" }))).@"error".?.code);
+    try eql("invalid_name", (try f.receipt(try f.intent("companion_create", .{ .name = "   " }))).@"error".?.code);
+    try eql("duplicate_name", (try f.receipt(try f.intent("companion_create", .{ .name = "wREN" }))).@"error".?.code);
+    try eql("invalid_autonomy", (try f.receipt(try f.intent("companion_create", .{ .name = "Fern", .autonomy = "wild" }))).@"error".?.code);
+    try expect(f.pending("companion.create") == 0);
+    const id = try f.intent("companion_create", .{ .name = " Fern ", .look = "cubby", .shape = "heart", .color = "#00FF7F" });
+    try eql("pending", (try f.receipt(id)).state);
+    try expect(p.yes(p.get(try f.view(), "saving")));
+    const sent = try f.params("companion.create");
+    try eql("Fern", p.s(sent, "name"));
+    try eql("heart", p.s(sent, "shape"));
+    try eql("#00ff7f", p.s(sent, "color"));
+    try expect(p.get(sent, "autonomy") == .null);
+    try expect(p.get(sent, "scope") == .null);
+    _ = try f.reply("companion.create", "{\"revision\":5,\"companion\":{\"id\":\"cmp_c\",\"name\":\"Fern\",\"look\":\"cubby\",\"shape\":\"heart\",\"color\":\"#00ff7f\",\"scope\":\"all\",\"autonomy\":\"steady\",\"thread_id\":\"tc\",\"sort_index\":3}}");
+    try eql("succeeded", (try f.receipt(id)).state);
+    const view = try f.view();
+    try expect(!p.yes(p.get(view, "saving")));
+    try expect(p.num(p.get(view, "revision")).? == 5);
+    try eql("cmp_c", p.s(p.get(view, "last_created"), "companion_id"));
+    const rows = try f.companions();
+    try expect(rows.len == 3);
+    try eql("cmp_c", p.s(rows[2], "id"));
+}
+
+test "create refuses a ninth companion" {
     var f = try Fixture.init(all_scopes);
     defer f.deinit();
     _ = try f.intent("companion_refresh", .{});
-    _ = try f.reply("companion.roster.get", "{\"revision\":0,\"roster\":{\"version\":1,\"active_id\":\"\",\"companions\":[]}}");
-    const roster = companion.Roster{ .active_id = "a", .companions = &.{.{ .id = "a", .name = "Sprout", .home_workspace_id = "ws" }} };
-    const save = try f.intent("companion_save", .{ .roster = roster, .expected_revision = "0" });
-    try eql("pending", (try f.receipt(save)).state);
-    try expect(p.yes(p.get(try f.view(), "saving")));
-    const sent = try f.params("companion.roster.put");
-    try expect(p.num(p.get(sent, "expected_revision")).? == 0);
-    try eql("Sprout", p.s(p.rows(p.get(p.get(sent, "roster"), "companions"))[0], "name"));
-    // Only one write at a time.
-    const busy = try f.intent("companion_save", .{ .roster = roster, .expected_revision = "0" });
-    try eql("busy", (try f.receipt(busy)).@"error".?.code);
-    _ = try f.reply("companion.roster.put", "{\"revision\":1}");
-    try eql("succeeded", (try f.receipt(save)).state);
+    var list: std.ArrayList(u8) = .empty;
+    try list.appendSlice(f.a(), "{\"revision\":1,\"active_id\":\"\",\"companions\":[");
+    for (0..companion.MAX_COMPANIONS) |i| try list.print(f.a(), "{s}{{\"id\":\"c{d}\",\"name\":\"N{d}\",\"sort_index\":{d}}}", .{ if (i == 0) "" else ",", i, i, i });
+    try list.appendSlice(f.a(), "]}");
+    _ = try f.reply("companion.list", list.items);
+    try eql("too_many_companions", (try f.receipt(try f.intent("companion_create", .{ .name = "Extra" }))).@"error".?.code);
+}
+
+test "update sends the revision; a stale one fails and re-reads the list" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try loaded(&f);
+    try eql("not_found", (try f.receipt(try f.intent("companion_update", .{ .id = "cmp_zz", .name = "X" }))).@"error".?.code);
+    try eql("invalid_scope", (try f.receipt(try f.intent("companion_update", .{ .id = "cmp_a", .scope = "some" }))).@"error".?.code);
+    try eql("duplicate_name", (try f.receipt(try f.intent("companion_update", .{ .id = "cmp_a", .name = "wren" }))).@"error".?.code);
+    // Renaming to its own name in another case is fine.
+    const id = try f.intent("companion_update", .{ .id = "cmp_a", .revision = @as(i64, 4), .name = "CUBBY", .scope = "selected", .scope_workspace_ids = &[_][]const u8{ "ws1", "ws2" }, .sort_index = @as(i64, 9) });
+    try eql("pending", (try f.receipt(id)).state);
+    try eql("cmp_a", p.rows(p.get(try f.view(), "busy_ids"))[0].string);
+    const sent = try f.params("companion.update");
+    try expect(p.num(p.get(sent, "revision")).? == 4);
+    try eql("selected", p.s(sent, "scope"));
+    try expect(p.rows(p.get(sent, "scope_workspace_ids")).len == 2);
+    try expect(p.num(p.get(sent, "sort_index")).? == 9);
+    try expect(p.get(sent, "look") == .null);
+    _ = try f.fail("companion.update", "stale_revision");
+    try eql("stale_revision", (try f.receipt(id)).@"error".?.code);
+    try expect(f.pending("companion.list") == 1);
+    try expect(p.rows(p.get(try f.view(), "busy_ids")).len == 0);
+}
+
+test "delete and set_active apply the daemon's answer" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try loaded(&f);
+    const active = try f.intent("companion_set_active", .{ .id = "cmp_a" });
+    _ = try f.reply("companion.set_active", "{\"revision\":5,\"active_id\":\"cmp_a\"}");
+    try eql("succeeded", (try f.receipt(active)).state);
+    try eql("cmp_a", p.s(try f.view(), "active_id"));
+    const gone = try f.intent("companion_delete", .{ .id = "cmp_a" });
+    _ = try f.reply("companion.delete", "{\"revision\":6}");
+    try eql("succeeded", (try f.receipt(gone)).state);
     const view = try f.view();
-    try expect(!p.yes(p.get(view, "saving")));
-    try eql("1", p.s(view, "revision"));
-    try eql("a", p.s(p.get(view, "roster"), "active_id"));
+    try eql("", p.s(view, "active_id"));
+    try expect(p.num(p.get(view, "revision")).? == 6);
+    try expect((try f.companions()).len == 1);
+    // Deleting one that is already gone is still a success.
+    const again = try f.intent("companion_delete", .{ .id = "cmp_b" });
+    _ = try f.fail("companion.delete", "not_found");
+    try eql("succeeded", (try f.receipt(again)).state);
+    try expect((try f.companions()).len == 0);
+}
+
+test "new conversation swaps in the fresh thread; a busy companion keeps its old one" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try loaded(&f);
+    const busy = try f.intent("companion_new_conversation", .{ .id = "cmp_b" });
+    try eql("pending", (try f.receipt(busy)).state);
+    try eql("cmp_b", p.s(try f.params("companion.new_conversation"), "id"));
+    _ = try f.fail("companion.new_conversation", "companion_busy");
+    try eql("companion_busy", (try f.receipt(busy)).@"error".?.code);
+    try eql("tb", p.s((try f.companions())[1], "thread_id"));
+    _ = try f.reply("companion.list", two);
+    const id = try f.intent("companion_new_conversation", .{ .id = "cmp_b" });
+    _ = try f.reply("companion.new_conversation", "{\"revision\":5,\"companion\":{\"id\":\"cmp_b\",\"name\":\"Wren\",\"look\":\"wren\",\"workspace_id\":\"verde-companions\",\"thread_id\":\"tb2\",\"sort_index\":2}}");
+    try eql("succeeded", (try f.receipt(id)).state);
+    const rows = try f.companions();
+    try expect(rows.len == 2);
+    try eql("tb2", p.s(rows[1], "thread_id"));
+    try eql("verde-companions", p.s(rows[1], "workspace_id"));
+    try expect(p.num(p.get(try f.view(), "revision")).? == 5);
+}
+
+test "selected scope needs at least one workspace" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try loaded(&f);
+    // cmp_a has none yet; cmp_b already has ws1.
+    try eql("invalid_scope", (try f.receipt(try f.intent("companion_update", .{ .id = "cmp_a", .scope = "selected" }))).@"error".?.code);
+    try eql("invalid_scope", (try f.receipt(try f.intent("companion_update", .{ .id = "cmp_b", .scope = "selected", .scope_workspace_ids = &[_][]const u8{} }))).@"error".?.code);
+    try expect(f.pending("companion.update") == 0);
+    _ = try f.intent("companion_update", .{ .id = "cmp_b", .scope = "selected" });
+    try expect(f.pending("companion.update") == 1);
+}
+
+test "a companions change re-reads a loaded list, once, and ignores older answers" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    // Nothing loaded yet: the topic is not a reason to read.
+    try f.topic();
+    try expect(f.pending("companion.list") == 0);
+    try loaded(&f);
+    try f.topic();
+    try expect(f.pending("companion.list") == 1);
+    // A second change while the read is in flight waits for it.
+    try f.topic();
+    try expect(f.pending("companion.list") == 1);
+    _ = try f.reply("companion.list", "{\"revision\":7,\"active_id\":\"\",\"companions\":[{\"id\":\"cmp_n\",\"name\":\"New\",\"look\":\"pup\"}]}");
+    try expect(f.pending("companion.list") == 1);
+    _ = try f.reply("companion.list", "{\"revision\":6,\"active_id\":\"\",\"companions\":[]}");
+    const view = try f.view();
+    try expect(p.num(p.get(view, "revision")).? == 7);
+    try eql("pup", p.s((try f.companions())[0], "look"));
+    try expect(f.pending("companion.list") == 0);
+}
+
+test "validation helpers and the catalog follow the contract" {
+    try expect(companion.isValidLook("cubby") and companion.isValidLook("pup") and !companion.isValidLook("vireo") and !companion.isValidLook(""));
+    try expect(companion.isValidShape("house") and !companion.isValidShape("pentagon"));
+    try expect(companion.isValidColor("auto") and companion.isValidColor("original") and companion.isValidColor("#0a0B0c"));
+    try expect(!companion.isValidColor("#abc") and !companion.isValidColor("0a0b0c0") and !companion.isValidColor("#0a0b0g") and !companion.isValidColor("Auto"));
+    try expect(companion.keyRole(.wren) == .accent and companion.keyRole(.cap) == .danger and companion.keyRole(.leo) == .warning);
+    try expect(companion.catalog.looks[0].id == .cubby and companion.catalog.looks.len == 9);
+    try eql("Pentagon", companion.catalog.shapes[11].label);
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    const q = try h.parse(f.a(), try f.host.query("companion_catalog", f.a()));
+    const data = p.get(q, "data");
+    try eql("cubby", p.s(data, "default_look"));
+    try eql("danger", p.s(p.rows(p.get(data, "looks"))[4], "key_role"));
 }
 
 const Line = companion.TranscriptMessage;

@@ -15,6 +15,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -49,6 +50,28 @@ internal class AppearanceSettings(context: Context) {
     fun select(mode: AppearanceMode) {
         this.mode = mode
         preferences.edit().putString("theme", mode.name).apply()
+    }
+
+    /** `companions.match_theme_colors` (contract §5): when off, companions set to Auto use Original colors. */
+    var companionMatchTheme by mutableStateOf(preferences.getBoolean(COMPANION_MATCH_THEME, true))
+        private set
+    /** `companions.reduce_motion`: still poses; the system's "Remove animations" also forces it. */
+    var companionReduceMotion by mutableStateOf(preferences.getBoolean(COMPANION_REDUCE_MOTION, false))
+        private set
+
+    fun chooseCompanionMatchTheme(on: Boolean) {
+        companionMatchTheme = on
+        preferences.edit().putBoolean(COMPANION_MATCH_THEME, on).apply()
+    }
+
+    fun chooseCompanionReduceMotion(on: Boolean) {
+        companionReduceMotion = on
+        preferences.edit().putBoolean(COMPANION_REDUCE_MOTION, on).apply()
+    }
+
+    companion object {
+        const val COMPANION_MATCH_THEME = "companions.match_theme_colors"
+        const val COMPANION_REDUCE_MOTION = "companions.reduce_motion"
     }
 }
 
@@ -98,6 +121,30 @@ internal fun AppearanceSettingsSection() {
                 }
             }
         }, confirmButton = { TextButton(onClick = { choosing = false }) { Text("Done") } })
+    CompanionAppearancePrefs(settings)
+}
+
+/** Settings › Appearance › Companions: the two global companion prefs (contract §5). */
+@Composable
+internal fun CompanionAppearancePrefs(settings: AppearanceSettings) {
+    Text("Companions", Modifier.padding(top = 16.dp, bottom = 4.dp), style = MaterialTheme.typography.titleSmall)
+    PrefSwitch("Match companion colors to theme",
+        "When on, companions set to Auto recolor with your theme. When off, every companion uses its Original colors unless you set a color for it.",
+        settings.companionMatchTheme, "companion-match-theme", settings::chooseCompanionMatchTheme)
+    PrefSwitch("Reduce companion motion", "Still poses instead of animations. Also follows the system's reduced-motion setting.",
+        settings.companionReduceMotion, "companion-reduce-motion", settings::chooseCompanionReduceMotion)
+}
+
+@Composable
+private fun PrefSwitch(title: String, detail: String, checked: Boolean, tag: String, onChange: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).toggleable(checked, role = Role.Switch, onValueChange = onChange)
+        .nameOnly("$title, $detail").padding(vertical = 8.dp).testTag(tag), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f).padding(end = 16.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(checked = checked, onCheckedChange = null)
+    }
 }
 
 @Composable

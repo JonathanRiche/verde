@@ -1,0 +1,489 @@
+package dev.verdeai.app
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import dev.verdeai.core.*
+
+/*
+ * Companion settings (v2): the companion chips, Create (name, look with Cubby first, brain,
+ * autonomy; scope is always `all`), Edit (name, Appearance sheet, Works across, autonomy, standing
+ * orders, brain) and the device's voice settings.
+ */
+
+internal const val COMPANION_APPEARANCE = "companion-appearance"
+
+internal enum class AppearanceTab(val label: String) { Look("Look"), Shape("Shape"), Color("Color") }
+
+/** The Appearance sheet's tabs: Shape only for Cubby (contract §6). */
+internal fun appearanceTabs(look: String): List<AppearanceTab> =
+    if (AvatarLook.of(look) == AvatarLook.Cubby) AppearanceTab.entries else listOf(AppearanceTab.Look, AppearanceTab.Color)
+
+/** "Cubby · Hexagon · Auto · follows theme" (the preview caption). */
+internal fun appearanceCaption(spec: AvatarSpec, matchTheme: Boolean): String {
+    val look = AvatarLook.of(spec.look)
+    return listOfNotNull(look.label, AvatarShape.of(spec.shape).label.takeIf { look == AvatarLook.Cubby }, avatarColorLabel(spec.color, matchTheme))
+        .joinToString(" · ")
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun CompanionSettingsSheet(companion: CompanionModel, manage: ManageModel, browse: BrowseState, voice: CompanionVoice? = null,
+    live: LiveVoice? = null, transcript: TranscriptModel? = null, startOnBrain: Boolean = false,
+    /** A2-8: opened to repair live voice: scroll to its API keys and highlight them. */
+    focusLive: Boolean = false, onDismiss: () -> Unit) {
+    var brain by remember { mutableStateOf(startOnBrain) }
+    val transcriptState = transcript?.state?.collectAsState()?.value
+    val sheetScroll = rememberScrollState()
+    var liveTop by remember { mutableStateOf<Int?>(null) }
+    var liveHighlight by remember { mutableStateOf(focusLive) }
+    val liveMargin = with(androidx.compose.ui.platform.LocalDensity.current) { 12.dp.roundToPx() }
+    LaunchedEffect(focusLive, liveTop != null) {
+        if (!focusLive || liveTop == null) return@LaunchedEffect
+        kotlinx.coroutines.delay(600)
+        val top = liveTop ?: return@LaunchedEffect
+        sheetScroll.animateScrollTo((top - liveMargin).coerceAtLeast(0))
+        kotlinx.coroutines.delay(2_500)
+        liveHighlight = false
+    }
+    if (brain) {
+        CompanionBrainSheet(companion, manage, browse, transcript) { brain = false; if (startOnBrain) onDismiss() }
+        return
+    }
+    val state by companion.state.collectAsState()
+    val companions = state.companions ?: return
+    val active = state.active
+    var adding by rememberSaveable { mutableStateOf(false) }
+    val creating = adding || active == null
+    var confirmRemove by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { companion.clearSaveError() }
+    ModalBottomSheet(dragHandle = { TopModalDragHandle() }, onDismissRequest = onDismiss, containerColor = VerdeColors.Panel,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        modifier = Modifier.testTag(COMPANION_SETTINGS), contentWindowInsets = { WindowInsets(0) }, scrimColor = Color.Unspecified) {
+        SheetDismissBackdrop(onDismiss)
+        LiveOverModal()
+        Column(Modifier.fillMaxWidth().heightIn(max = sheetMaxContentHeight() - 48.dp).navigationBarsPadding()) {
+            SheetHeader(if (creating) "New companion" else "Companion settings", onDismiss)
+            Column(Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(sheetScroll).padding(bottom = 24.dp)) {
+                if (companions.isNotEmpty()) {
+                    VerdeSection("Companions")
+                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp).selectableGroup(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        companions.forEach { entry ->
+                            val selected = entry.id == active?.id && !adding
+                            FilterChip(selected = selected, onClick = { adding = false; if (entry.id != active?.id) companion.switchTo(entry.id) },
+                                enabled = state.canEdit, label = { Text(entry.displayName, maxLines = 1) },
+                                leadingIcon = { CompanionAvatar(entry.avatar, CompanionState.Idle, size = 24.dp, badges = false) })
+                        }
+                        if (companions.size < MAX_COMPANIONS) FilterChip(selected = adding, onClick = { adding = true },
+                            enabled = state.canEdit, label = { Text("Add") }, modifier = Modifier.testTag("companion-add"),
+                            leadingIcon = { Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp)) })
+                    }
+                }
+                if (creating) CreateCompanion(companion, manage, state, browse, companions) { adding = false }
+                else if (active != null) key(active.id) {
+                    EditCompanion(companion, state, browse, companions, active, companionBrainLabel(active, transcriptState),
+                        onRemove = { confirmRemove = true }, onDone = onDismiss, onBrain = { brain = true })
+                }
+                if (voice != null) {
+                    HorizontalDivider(Modifier.padding(vertical = 8.dp), color = VerdeColors.Border)
+                    VoiceSettings(voice)
+                }
+                if (live != null) {
+                    HorizontalDivider(Modifier.padding(vertical = 8.dp), color = VerdeColors.Border)
+                    Box(Modifier.fillMaxWidth().onGloballyPositioned { liveTop = it.positionInParent().y.toInt() }
+                        .then(if (liveHighlight) Modifier.padding(horizontal = 4.dp)
+                            .border(2.dp, VerdeColors.Accent, RoundedCornerShape(12.dp)) else Modifier)) {
+                        Column { LiveVoiceSettings(live) }
+                    }
+                }
+            }
+        }
+    }
+    if (confirmRemove && active != null) AlertDialog(onDismissRequest = { confirmRemove = false },
+        title = { LiveOverModal(); Text("Delete ${active.displayName}?") },
+        text = { Text("${active.displayName}, its conversation and its memory are deleted from the host. You can't undo this.") },
+        confirmButton = { TextButton(onClick = { confirmRemove = false; companion.remove(active.id) }) { Text("Delete", color = MaterialTheme.colorScheme.error) } },
+        dismissButton = { TextButton(onClick = { confirmRemove = false }) { Text("Cancel") } })
+}
+
+// ---- Create ----
+
+@Composable
+private fun CreateCompanion(companion: CompanionModel, manage: ManageModel, state: CompanionUiState, browse: BrowseState,
+    companions: List<CompanionEntry>, onDone: () -> Unit) {
+    // Cubby is first and preselected.
+    var look by rememberSaveable { mutableStateOf(AvatarLook.Cubby.id) }
+    var shape by rememberSaveable { mutableStateOf(AvatarShape.Cube.id) }
+    var color by rememberSaveable { mutableStateOf("auto") }
+    var name by rememberSaveable { mutableStateOf(suggestedName(companions, AvatarLook.Cubby.label)) }
+    var edited by rememberSaveable { mutableStateOf(false) }
+    var autonomy by rememberSaveable { mutableStateOf(Autonomy.Steady) }
+    var provider by rememberSaveable { mutableStateOf("") }
+    var model by rememberSaveable { mutableStateOf("") }
+    var appearance by rememberSaveable { mutableStateOf(false) }
+    val enabled = state.canEdit
+    val problem = companionNameProblem(name, companions)
+    val spec = AvatarSpec(look, shape, color)
+    val prefs = companionArtPrefs()
+
+    Column(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        CompanionAvatar(spec, CompanionState.Thinking, size = 110.dp, badges = false,
+            description = companionAvatarLabel(cleanCompanionName(name), AvatarLook.of(look), CompanionState.Idle))
+        Text("Look: ${appearanceCaption(spec, prefs.matchThemeColors)}", Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodySmall,
+            color = VerdeColors.Subtle)
+    }
+    VerdeSection("Pick a look")
+    LookRow(spec, enabled) { picked ->
+        look = picked
+        if (!edited) name = suggestedName(companions, AvatarLook.of(picked).label)
+    }
+    TextButton(onClick = { appearance = true }, enabled = enabled, modifier = Modifier.padding(horizontal = 8.dp).testTag("companion-create-appearance")) {
+        Text(if (AvatarLook.of(look) == AvatarLook.Cubby) "Shape and color…" else "Color…")
+    }
+    VerdeSection("Name it")
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+        OutlinedTextField(name, onValueChange = { name = clipUtf8(it.replace('\n', ' '), MAX_COMPANION_NAME_BYTES); edited = true },
+            singleLine = true, enabled = enabled, isError = edited && problem != null,
+            supportingText = { Text(if (edited && problem != null) problem else "The name everyone sees. The look is just the costume.") },
+            modifier = Modifier.weight(1f).testTag("companion-new-name"))
+        TextButton(onClick = { name = rollName(companions, name); edited = true }, enabled = enabled,
+            modifier = Modifier.named("Suggest a name").testTag("companion-roll-name")) { Text("🎲") }
+    }
+    BrainPicker(manage, browse, provider, model, enabled) { p, m -> provider = p; model = m }
+    AutonomyPicker(autonomy, enabled) { autonomy = it }
+    Text("Works across all your workspaces, including new ones. Change it later in Edit.", Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+        style = MaterialTheme.typography.bodySmall, color = VerdeColors.Subtle)
+    state.saveError?.let { Text(it, Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error) }
+    if (!state.canEdit && !state.saving) Text("Connect to the host to create companions.", Modifier.padding(horizontal = 16.dp), color = VerdeColors.Muted)
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.End) {
+        if (companions.isNotEmpty()) TextButton(onClick = onDone) { Text("Cancel") }
+        val clean = cleanCompanionName(name)
+        Button(onClick = {
+            companion.create(CompanionDraft(name = clean, look = look, shape = shape, color = color, autonomy = autonomy.wire.name,
+                provider = provider, model = model)) { onDone() }
+        }, enabled = enabled && problem == null, shape = MaterialTheme.shapes.small, modifier = Modifier.testTag("companion-create")) {
+            Text(if (state.saving) "Creating…" else "Meet ${clean.ifEmpty { "your companion" }}")
+        }
+    }
+    if (appearance) AppearanceSheet(spec, onDismiss = { appearance = false }) { next ->
+        look = next.look; shape = next.shape; color = next.color; appearance = false
+        if (!edited) name = suggestedName(companions, AvatarLook.of(next.look).label)
+    }
+}
+
+/** The new-chat providers and models (same source as the Brain page); empty = the default brain. */
+@Composable
+private fun BrainPicker(manage: ManageModel, browse: BrowseState, provider: String, model: String, enabled: Boolean, onPick: (String, String) -> Unit) {
+    val manageState by manage.state.collectAsState()
+    val ws = mostRecentOpenWorkspace(browse.workspaces?.items.orEmpty())?.workspace_id.orEmpty()
+    LaunchedEffect(ws, provider, manageState.hostId, manageState.view != null) {
+        if (ws.isNotEmpty() && manageState.view != null) manage.select(ws, ChatSelection(provider = provider.ifEmpty { null }))
+    }
+    val chat = manageState.view?.new_chat?.takeIf { it.workspace_id == ws }
+    val providers = listOf(ChatChoice("", "Default brain")) + chat?.providers.orEmpty()
+    val models = chat?.takeIf { provider.isNotEmpty() && it.selection.provider == provider }?.catalogs?.models.orEmpty()
+    Picker("Brain", providers.find { it.id == provider }?.label ?: provider.ifEmpty { "Default brain" }, providers, enabled,
+        providerIcons = provider.isNotEmpty(), selectedId = provider) { onPick(it, "") }
+    if (models.isNotEmpty()) {
+        val choices = listOf(ChatChoice("", "Default model")) + models
+        Picker("Model", choices.find { it.id == model }?.label ?: model.ifEmpty { "Default model" }, choices, enabled, selectedId = model) { onPick(provider, it) }
+    }
+}
+
+@Composable
+private fun AutonomyPicker(selected: Autonomy, enabled: Boolean, onPick: (Autonomy) -> Unit) {
+    VerdeSection("How independent?")
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).selectableGroup()) {
+        Autonomy.entries.forEach { option ->
+            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                .selectable(selected = selected == option, enabled = enabled, role = Role.RadioButton) { onPick(option) }
+                .nameOnly("${option.label}, ${option.detail}", selected = selected == option).padding(vertical = 6.dp)
+                .testTag("companion-autonomy-${option.wire.name}"), verticalAlignment = Alignment.CenterVertically) {
+                RadioButton(selected = selected == option, onClick = null, enabled = enabled)
+                Column(Modifier.padding(start = 12.dp)) {
+                    Text(option.label, style = MaterialTheme.typography.bodyLarge)
+                    Text(option.detail, style = MaterialTheme.typography.bodySmall, color = VerdeColors.Subtle)
+                }
+            }
+        }
+    }
+}
+
+// ---- Edit ----
+
+@Composable
+private fun EditCompanion(companion: CompanionModel, state: CompanionUiState, browse: BrowseState,
+    companions: List<CompanionEntry>, active: CompanionEntry, brain: String, onRemove: () -> Unit, onDone: () -> Unit, onBrain: () -> Unit) {
+    var name by rememberSaveable { mutableStateOf(active.name) }
+    var orders by rememberSaveable { mutableStateOf(active.orders) }
+    var autonomy by rememberSaveable { mutableStateOf(Autonomy.of(active.autonomy)) }
+    var appearance by rememberSaveable { mutableStateOf(false) }
+    var choosingScope by rememberSaveable { mutableStateOf(false) }
+    val enabled = state.canEdit
+    val problem = companionNameProblem(name, companions, exceptId = active.id)
+    val prefs = companionArtPrefs()
+    val workspaces = browse.workspaces?.items.orEmpty().filter { it.workspace_id != active.workspace_id }
+
+    VerdeSection("Name")
+    OutlinedTextField(name, onValueChange = { name = clipUtf8(it.replace('\n', ' '), MAX_COMPANION_NAME_BYTES) },
+        singleLine = true, enabled = enabled, isError = problem != null, supportingText = problem?.let { { Text(it) } },
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).testTag("companion-name"))
+    VerdeSection("Appearance")
+    // The look is applied at once from its own sheet (like the mockup's Done).
+    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).clickable(enabled = enabled, onClickLabel = "Change appearance", role = Role.Button) { appearance = true }
+        .nameOnly("Appearance: ${appearanceCaption(active.avatar, prefs.matchThemeColors)}")
+        .padding(horizontal = 16.dp, vertical = 6.dp).testTag("companion-appearance-row"), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        CompanionAvatar(active.avatar, CompanionState.Idle, size = 44.dp, badges = false)
+        Text(appearanceCaption(active.avatar, prefs.matchThemeColors), Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
+            maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Text("›", style = MaterialTheme.typography.titleMedium, color = VerdeColors.Subtle)
+    }
+    VerdeSection("Works across")
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).selectableGroup()) {
+        val all = active.scope != CompanionScope.`selected`
+        ScopeRow("All workspaces", "New ones too", all, enabled, "companion-scope-all") {
+            companion.update(active.id, CompanionPatch(scope = "all"))
+        }
+        ScopeRow("Only selected…", if (all) null else scopeLabel(active), !all, enabled, "companion-scope-selected") { choosingScope = true }
+    }
+    AutonomyPicker(autonomy, enabled) { autonomy = it }
+    VerdeSection("Standing orders")
+    OutlinedTextField(orders, onValueChange = { orders = clipUtf8(it, MAX_COMPANION_ORDERS_BYTES) }, enabled = enabled,
+        minLines = 3, maxLines = 8, placeholder = { Text("Always run the tests before calling work done.") },
+        supportingText = { Text("Sent with every message to ${cleanCompanionName(name).ifEmpty { "your companion" }}.") },
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp))
+    VerdeSection("Brain")
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(onClickLabel = "Change brain", onClick = onBrain)
+        .nameOnly("Brain: $brain")
+        .padding(horizontal = 16.dp, vertical = 8.dp).testTag("companion-brain-row"), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        ProviderGlyph(active.provider.ifEmpty { null })
+        Text(brain, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text("›", style = MaterialTheme.typography.titleMedium, color = VerdeColors.Subtle)
+    }
+    state.saveError?.let { msg ->
+        // Errors are content: long-press (or select) to copy.
+        SelectionContainer { Text(msg, Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error) }
+    }
+    if (state.view?.can_edit != true) Text("Connect to the host to change companions.", Modifier.padding(horizontal = 16.dp), color = VerdeColors.Muted)
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        TextButton(onClick = onRemove, enabled = enabled) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+        Spacer(Modifier.weight(1f))
+        Button(onClick = {
+            companion.update(active.id, CompanionPatch(name = cleanCompanionName(name), orders = cleanOrders(orders), autonomy = autonomy.wire.name), onSaved = onDone)
+        }, enabled = enabled && problem == null, shape = MaterialTheme.shapes.small) {
+            Text(if (state.saving) "Saving…" else "Save")
+        }
+    }
+    if (appearance) AppearanceSheet(active.avatar, onDismiss = { appearance = false }) { next ->
+        appearance = false
+        companion.update(active.id, CompanionPatch(look = next.look, shape = next.shape, color = next.color))
+    }
+    if (choosingScope) WorkspaceScopeDialog(workspaces, active.scope_workspace_ids.toSet(), onDismiss = { choosingScope = false }) { ids ->
+        choosingScope = false
+        companion.update(active.id, CompanionPatch(scope = "selected", scopeWorkspaceIds = ids))
+    }
+}
+
+@Composable
+private fun ScopeRow(title: String, detail: String?, selected: Boolean, enabled: Boolean, tag: String, onClick: () -> Unit) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(selected = selected, enabled = enabled, role = Role.RadioButton, onClick = onClick)
+        .nameOnly(listOfNotNull(title, detail).joinToString(", "), selected = selected).padding(vertical = 6.dp).testTag(tag),
+        verticalAlignment = Alignment.CenterVertically) {
+        RadioButton(selected = selected, onClick = null, enabled = enabled)
+        Column(Modifier.padding(start = 12.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            detail?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = VerdeColors.Subtle) }
+        }
+    }
+}
+
+/** Only selected…: the workspaces this companion may work in (at least one). */
+@Composable
+private fun WorkspaceScopeDialog(workspaces: List<Workspace>, initial: Set<String>, onDismiss: () -> Unit, onSave: (List<String>) -> Unit) {
+    var picked by remember { mutableStateOf(initial.filter { id -> workspaces.any { it.workspace_id == id } }.toSet()) }
+    AlertDialog(onDismissRequest = onDismiss, title = { LiveOverModal(); Text("Works across") },
+        text = {
+            Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()).testTag("companion-scope-list")) {
+                if (workspaces.isEmpty()) Text("No workspaces yet.")
+                workspaces.forEach { ws ->
+                    val on = ws.workspace_id in picked
+                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                        .toggleable(on, role = Role.Checkbox) { picked = if (it) picked + ws.workspace_id else picked - ws.workspace_id }
+                        .nameOnly(ws.label, state = if (on) "Selected" else "Not selected"), verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = on, onCheckedChange = null)
+                        Text(ws.label, Modifier.padding(start = 12.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { onSave(workspaces.map { it.workspace_id }.filter { it in picked }) }, enabled = picked.isNotEmpty()) { Text("Save") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } })
+}
+
+// ---- Appearance sheet (mockup §2b) ----
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun AppearanceSheet(initial: AvatarSpec, onDismiss: () -> Unit, onDone: (AvatarSpec) -> Unit) {
+    var look by rememberSaveable { mutableStateOf(AvatarLook.of(initial.look).id) }
+    var shape by rememberSaveable { mutableStateOf(AvatarShape.of(initial.shape).id) }
+    var color by rememberSaveable { mutableStateOf(effectiveAvatarColor(initial.color, true)) }
+    var tab by rememberSaveable { mutableStateOf(if (AvatarLook.of(initial.look) == AvatarLook.Cubby) AppearanceTab.Shape else AppearanceTab.Color) }
+    val tabs = appearanceTabs(look)
+    if (tab !in tabs) tab = AppearanceTab.Look
+    val spec = AvatarSpec(look, shape, color)
+    val prefs = companionArtPrefs()
+    ModalBottomSheet(dragHandle = { TopModalDragHandle() }, onDismissRequest = onDismiss, containerColor = VerdeColors.Panel,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), modifier = Modifier.testTag(COMPANION_APPEARANCE)) {
+        LiveOverModal()
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("Appearance", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                Button(onClick = { onDone(spec) }, shape = MaterialTheme.shapes.small, modifier = Modifier.testTag("appearance-done")) { Text("Done") }
+            }
+            // Tabs: a radio group (Tab/arrows move, Enter/Space picks).
+            Row(Modifier.fillMaxWidth().padding(vertical = 8.dp).selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)) {
+                tabs.forEach { t ->
+                    val on = t == tab
+                    Box(Modifier.clip(RoundedCornerShape(14.dp)).background(if (on) VerdeColors.PanelMuted else Color.Transparent)
+                        .selectable(selected = on, role = Role.Tab) { tab = t }.nameOnly("${t.label} tab", selected = on)
+                        .heightIn(min = 40.dp).padding(horizontal = 14.dp, vertical = 8.dp).testTag("appearance-tab-${t.name}"),
+                        contentAlignment = Alignment.Center) {
+                        Text(t.label, color = if (on) VerdeColors.Text else VerdeColors.Muted,
+                            fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal)
+                    }
+                }
+            }
+            Box(Modifier.fillMaxWidth().padding(vertical = 4.dp), contentAlignment = Alignment.Center) {
+                CompanionAvatar(spec, CompanionState.Idle, size = 120.dp, badges = false,
+                    description = "Preview, ${appearanceCaption(spec, prefs.matchThemeColors)}")
+            }
+            Text(appearanceCaption(spec, prefs.matchThemeColors), Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                style = MaterialTheme.typography.bodySmall, color = VerdeColors.Subtle, textAlign = TextAlign.Center)
+            Column(Modifier.fillMaxWidth().background(VerdeColors.Background, RoundedCornerShape(16.dp)).padding(12.dp)) {
+                when (tab) {
+                    AppearanceTab.Look -> ChoiceGrid(AvatarLook.entries, { it.id == look }, { it.label }, "look") { l ->
+                        look = l.id
+                        if (l == AvatarLook.Cubby) tab = AppearanceTab.Shape
+                    }.also { ChoiceCells(it) { l -> CompanionAvatar(spec.copy(look = l.id), CompanionState.Idle, size = 46.dp, badges = false) } }
+                    AppearanceTab.Shape -> ChoiceGrid(AvatarShape.entries, { it.id == shape }, { it.label }, "shape") { shape = it.id }
+                        .also { ChoiceCells(it) { s -> CompanionAvatar(spec.copy(look = AvatarLook.Cubby.id, shape = s.id), CompanionState.Idle, size = 44.dp, badges = false) } }
+                    AppearanceTab.Color -> ColorChoices(color, prefs.matchThemeColors) { color = it }
+                }
+            }
+            if (AvatarLook.of(look) != AvatarLook.Cubby) Text("Shapes are only offered for the Cubby look.", Modifier.padding(top = 8.dp),
+                style = MaterialTheme.typography.bodySmall, color = VerdeColors.Subtle)
+        }
+    }
+}
+
+/** A grid of pickable cells, five per row. */
+private class ChoiceGrid<T>(val items: List<T>, val selected: (T) -> Boolean, val label: (T) -> String, val tag: String, val onPick: (T) -> Unit)
+
+@Composable
+private fun <T> ChoiceCells(grid: ChoiceGrid<T>, art: @Composable (T) -> Unit) {
+    Column(Modifier.fillMaxWidth().selectableGroup(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        grid.items.chunked(5).forEach { row ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                row.forEach { item ->
+                    val on = grid.selected(item)
+                    Column(Modifier.weight(1f).clip(RoundedCornerShape(14.dp))
+                        .border(2.dp, if (on) VerdeColors.Muted else Color.Transparent, RoundedCornerShape(14.dp))
+                        .selectable(selected = on, role = Role.RadioButton) { grid.onPick(item) }
+                        .nameOnly(grid.label(item), selected = on).padding(3.dp).testTag("${grid.tag}-${grid.label(item)}"),
+                        horizontalAlignment = Alignment.CenterHorizontally) {
+                        art(item)
+                        Text(grid.label(item), style = MaterialTheme.typography.labelSmall, color = VerdeColors.Subtle, maxLines = 1)
+                    }
+                }
+                repeat(5 - row.size) { Spacer(Modifier.weight(1f)) }
+            }
+        }
+    }
+}
+
+/** Auto (default) / Original / 12 swatches / Reset to default. */
+@Composable
+private fun ColorChoices(color: String, matchTheme: Boolean, onPick: (String) -> Unit) {
+    Text("Auto follows your theme" + (if (matchTheme) "" else " (theme matching is off in Settings, so Auto uses Original)") +
+        ". Original keeps Verde's colors.", Modifier.padding(bottom = 8.dp), style = MaterialTheme.typography.bodySmall, color = VerdeColors.Subtle)
+    val cells: List<Pair<String, String>> = listOf("auto" to "Auto, follows the theme", "original" to "Original colors") +
+        COMPANION_SWATCHES.map { it to "Color $it" }
+    Column(Modifier.fillMaxWidth().selectableGroup(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        cells.chunked(7).forEach { row ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                row.forEach { (id, label) ->
+                    val on = color == id
+                    val fill: Brush = when (id) {
+                        "auto" -> Brush.sweepGradient(listOf(VerdeColors.Accent, VerdeColors.Warning, VerdeColors.Danger, Color(0xFF5AA9FF), VerdeColors.Accent))
+                        "original" -> Brush.sweepGradient(listOf(Color(0xFF50C878), Color(0xFF50C878), Color(0xFFFBBF24), Color(0xFFFBBF24)))
+                        else -> Brush.linearGradient(listOf(parseHexColor(id) ?: Color.Gray, parseHexColor(id) ?: Color.Gray))
+                    }
+                    Box(Modifier.size(44.dp).selectable(selected = on, role = Role.RadioButton) { onPick(id) }.nameOnly(label, selected = on)
+                        .testTag("color-$id"), contentAlignment = Alignment.Center) {
+                        Box(Modifier.size(34.dp).border(2.dp, if (on) VerdeColors.Muted else Color.Transparent, CircleShape).padding(3.dp)
+                            .background(fill, CircleShape), contentAlignment = Alignment.Center) {
+                            when (id) {
+                                "auto" -> Text("A", fontWeight = FontWeight.Bold, color = Color.White, style = MaterialTheme.typography.labelSmall)
+                                "original" -> Text("O", fontWeight = FontWeight.Bold, color = Color(0xFF111111), style = MaterialTheme.typography.labelSmall)
+                                else -> if (on) Icon(Icons.Filled.Check, contentDescription = null, tint = Color(0xFF111111), modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
+                repeat(7 - row.size) { Spacer(Modifier.size(44.dp)) }
+            }
+        }
+    }
+    TextButton(onClick = { onPick("auto") }, modifier = Modifier.testTag("color-reset")) { Text("Reset to default (Auto)") }
+}
+
+/** Create's look picker: one scrolling row, Cubby first. */
+@Composable
+private fun LookRow(spec: AvatarSpec, enabled: Boolean, onPick: (String) -> Unit) {
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp).selectableGroup(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        AvatarLook.entries.forEach { look ->
+            val on = AvatarLook.of(spec.look) == look
+            Column(Modifier.width(72.dp).background(if (on) VerdeColors.AccentWash else VerdeColors.PanelAlt, RoundedCornerShape(12.dp))
+                .border(1.dp, if (on) VerdeColors.Accent else VerdeColors.Border, RoundedCornerShape(12.dp))
+                .selectable(selected = on, enabled = enabled, role = Role.RadioButton) { onPick(look.id) }
+                .nameOnly(look.label, selected = on).padding(6.dp).testTag("look-${look.id}"), horizontalAlignment = Alignment.CenterHorizontally) {
+                CompanionAvatar(spec.copy(look = look.id), CompanionState.Idle, size = 46.dp, badges = false)
+                Text(look.label, style = MaterialTheme.typography.labelMedium)
+            }
+        }
+    }
+}

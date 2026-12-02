@@ -36,7 +36,7 @@ class LivePillTest {
         val taps = mutableListOf<String>()
         compose.setContent {
             VerdeTheme {
-                LivePill(ui, input = .3f, output = 0f, character = CompanionCharacter.Moss, name = "Moss", captionsShown = captions,
+                LivePill(ui, input = .3f, output = 0f, character = AvatarSpec("moss"), name = "Moss", captionsShown = captions,
                     onExpand = { taps += "expand" }, onSettings = { taps += "settings" },
                     onCaptions = { captions = !captions; taps += "captions" },
                     onMute = { ui = ui.copy(muted = !ui.muted); taps += "mute" }, onEnd = { taps += "end" })
@@ -67,7 +67,7 @@ class LivePillTest {
         val taps = mutableListOf<String>()
         compose.setContent {
             VerdeTheme {
-                LiveCallBar(ui, input = { 0f }, output = { 0f }, character = CompanionCharacter.Moss, name = "Moss", captionsShown = true,
+                LiveCallBar(ui, input = { 0f }, output = { 0f }, character = AvatarSpec("moss"), name = "Moss", captionsShown = true,
                     onExpand = { taps += "expand" }, onSettings = { taps += "settings" }, onCaptions = { taps += "captions" },
                     onMute = { taps += "mute" }, onEnd = { taps += "end" }, onRetry = { taps += "retry" }, onClose = { taps += "close" })
             }
@@ -90,7 +90,7 @@ class LivePillTest {
     }
 
     private fun barHost(taps: MutableList<String>) = LiveBarHost(mutableStateOf<@Composable (Dp) -> Unit>({ top ->
-        LiveCallBar(LiveUi(phase = LivePhase.Live), { 0f }, { 0f }, CompanionCharacter.Moss, "Moss", captionsShown = false,
+        LiveCallBar(LiveUi(phase = LivePhase.Live), { 0f }, { 0f }, AvatarSpec("moss"), "Moss", captionsShown = false,
             onExpand = {}, onSettings = {}, onCaptions = {}, onMute = {}, onEnd = { taps += "end" },
             onRetry = {}, onClose = {}, statusBarHeight = top)
     }))

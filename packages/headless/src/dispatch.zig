@@ -14,7 +14,11 @@ const attachment_protocol = @import("attachment_protocol.zig");
 /// Full store mutation surface (S3). daemon.storeStatus is a read, not a mutator.
 const MUTATING_METHODS = [_][]const u8{
     // Sessionizer-owned mutations.
-    "companion.roster.put",
+    "companion.create",
+    "companion.update",
+    "companion.delete",
+    "companion.set_active",
+    "companion.new_conversation",
     "companion.brain.switch",
     "schedule.create",
     "schedule.update",

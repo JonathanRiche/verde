@@ -37,6 +37,8 @@ pub const virtual_list_component = @import("components/virtual_list.zig");
 // Subsystems (dependency-free: pure Zig + OS interfaces; Vulkan is dlopen'ed at runtime).
 /// Pure-Zig font engine: sfnt/CFF parsing, rasterizer, shaping-lite, fallback, discovery.
 pub const font = @import("font/root.zig");
+/// CPU vector canvas: anti-aliased path fills and strokes for small illustrations.
+pub const vector = @import("vector.zig");
 /// Pure-Zig PNG codec.
 pub const image_codec = @import("image/root.zig");
 /// Window system layer (pure-Zig Wayland client).
@@ -328,6 +330,7 @@ test {
     _ = app;
     if (@import("builtin").os.tag == .windows) _ = @import("app_win32.zig");
     _ = fonts;
+    _ = vector;
     // Subsystem unit tests run from their own roots (test-font, test-gpu, test-wayland,
     // test-image) because some need build options; here we only check the exports resolve.
     _ = font.Collection;

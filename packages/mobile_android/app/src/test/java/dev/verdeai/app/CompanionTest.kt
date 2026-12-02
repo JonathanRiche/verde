@@ -9,46 +9,51 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CompanionTest {
-    // ---- Roster JSON ----
+    // ---- v2 JSON ----
 
-    @Test fun companionQueryDecodesTheCoreViewAndIgnoresUnknownFields() {
+    @Test fun companionQueryDecodesTheV2ViewAndIgnoresUnknownFields() {
         val query = CoreJson.decodeFromString(CompanionQuery.serializer(), """{
             "api_version":1,"revision":"9","error":null,"data":{
-            "loaded":true,"loading":false,"saving":false,"supported":true,"can_edit":true,"revision":"3","error":null,"future":1,
-            "roster":{"version":1,"active_id":"c1","companions":[
-              {"id":"c1","name":"Juniper","character":"moss","home_workspace_id":"ws","thread_id":"t1","provider":"claude","model":"opus","orders":"Run tests."},
-              {"id":"c2","name":"Wren"}]},
-            "crew":{"workspace_id":"ws","thread_id":"t1","loaded":true,"loading":false,"error":null,"links":[
-              {"link_id":"l1","workspace_id":"other","parent_workspace_id":"ws","local_thread_id":"child","title":"Fix CI","provider":"codex",
+            "loaded":true,"loading":false,"saving":false,"supported":true,"can_edit":true,"revision":3,"active_id":"c2","future":1,
+            "companions":[
+              {"id":"c1","name":"Juniper","look":"moss","shape":"cube","color":"#ff3b3b","scope":"selected","scope_workspace_ids":["ws1"],
+               "autonomy":"careful","provider":"claude","model":"opus","thread_id":"t1","workspace_id":"cws","orders":"Run tests.","sort_index":0},
+              {"id":"c2","name":"Otto"}],
+            "busy_ids":[],"last_created":{"intent_id":"i1","companion_id":"c2"},
+            "crew":{"workspace_id":"cws","thread_id":"t1","loaded":true,"loading":false,"error":null,"links":[
+              {"link_id":"l1","workspace_id":"other","parent_workspace_id":"cws","local_thread_id":"child","title":"Fix CI","provider":"codex",
                "status":"waiting_approval","summary":"","updated_at_ms":5,"hidden":false}]}}}""")
         val view = query.data!!
-        assertEquals("3", view.revision)
-        assertEquals("Juniper", activeCompanion(view.roster)?.name)
-        assertEquals(CompanionCharacter.Moss, CompanionCharacter.of(view.roster.companions[0].character))
-        // Missing fields take the wire defaults.
-        assertEquals("sprout", view.roster.companions[1].character)
-        assertEquals("", view.roster.companions[1].thread_id)
+        assertEquals(3L, view.revision)
+        assertEquals("Otto", activeCompanion(view.companions, view.active_id)?.name)
+        val juniper = view.companions[0]
+        assertEquals(AvatarLook.Moss, juniper.avatarLook)
+        assertEquals(AvatarSpec("moss", "cube", "#ff3b3b"), juniper.avatar)
+        assertEquals(Autonomy.Careful, Autonomy.of(juniper.autonomy))
+        assertEquals("1 workspace", scopeLabel(juniper))
+        // Missing fields take the v2 defaults: Cubby, cube, auto, all, steady.
+        val otto = view.companions[1]
+        assertEquals(AvatarSpec("cubby", "cube", "auto"), otto.avatar)
+        assertEquals(CompanionScope.`all`, otto.scope)
+        assertEquals("All workspaces", scopeLabel(otto))
+        assertEquals(Autonomy.Steady, Autonomy.of(otto.autonomy))
+        assertEquals("c2", view.last_created?.companion_id)
         assertEquals(ChildStatus.WaitingApproval, crewStatus(view.crew.links.single()))
     }
 
-    @Test fun saveEventEncodesTheRosterAndDecimalRevision() {
-        val roster = seededRoster("ws", id = "c1")
-        val json = CoreJson.parseToJsonElement(CoreJson.encodeToString<Event>(
-            EventCompanionSave(now_ms = 1, wall_time_ms = 2, intent_id = "i", roster = roster, expected_revision = "0"))).jsonObject
-        assertEquals("companion_save", json["type"]!!.jsonPrimitive.content)
-        assertEquals("0", json["expected_revision"]!!.jsonPrimitive.content)
-        assertTrue(json["expected_revision"]!!.jsonPrimitive.isString)
-        val entry = json["roster"]!!.jsonObject["companions"]!!.jsonArray.single().jsonObject
-        assertEquals("Sprout", entry["name"]!!.jsonPrimitive.content)
-        assertEquals("sprout", entry["character"]!!.jsonPrimitive.content)
-        assertEquals("ws", entry["home_workspace_id"]!!.jsonPrimitive.content)
-        assertEquals("c1", json["roster"]!!.jsonObject["active_id"]!!.jsonPrimitive.content)
+    @Test fun createEventEncodesTheContractFieldsAndNeverAScope() {
+        val json = CoreJson.parseToJsonElement(CoreJson.encodeToString<Event>(EventCompanionCreate(now_ms = 1, wall_time_ms = 2, intent_id = "i",
+            name = "Pip", look = "leo", shape = "cube", color = "auto", autonomy = "steady"))).jsonObject
+        assertEquals("companion_create", json["type"]!!.jsonPrimitive.content)
+        assertEquals("Pip", json["name"]!!.jsonPrimitive.content)
+        assertEquals("leo", json["look"]!!.jsonPrimitive.content)
+        assertNull(json["scope"])
     }
 
-    // ---- Roster rules ----
+    // ---- Pure rules ----
 
     @Test fun namesAreOneLineAndClippedTo32BytesWithoutSplittingCharacters() {
-        assertEquals("Juniper", cleanCompanionName("  Juni\nper ".replace("\n", "")))
+        assertEquals("Juniper", cleanCompanionName("  Juniper "))
         assertEquals("a b", cleanCompanionName("a\nb"))
         val emoji = "🌱".repeat(10) // 4 bytes each
         assertEquals("🌱".repeat(8), cleanCompanionName(emoji))
@@ -56,24 +61,61 @@ class CompanionTest {
         assertEquals(1024, clipUtf8("x".repeat(2000), MAX_COMPANION_ORDERS_BYTES).length)
     }
 
-    @Test fun addRemoveAndSwitchKeepAtLeastOneAndAtMostEight() {
-        var roster = seededRoster("ws", id = "a")
-        assertNull(roster.removing("a"))
-        assertNull(roster.activating("a"))
-        roster = roster.adding(CompanionEntry(id = "b", name = "Moss", character = "moss"))!!
-        assertEquals("b", roster.active_id)
-        assertNull(roster.adding(CompanionEntry(id = "b", name = "Dup")))
-        roster = roster.activating("a")!!
-        assertEquals("a", activeCompanion(roster)?.id)
-        val removed = roster.removing("a")!!
-        assertEquals(listOf("b"), removed.companions.map { it.id })
-        assertEquals("b", removed.active_id)
-        var full = roster
-        (3..MAX_COMPANIONS).forEach { full = full.adding(CompanionEntry(id = "c$it", name = "C$it"))!! }
-        assertEquals(MAX_COMPANIONS, full.companions.size)
-        assertNull(full.adding(CompanionEntry(id = "x", name = "X")))
-        // A stale active id falls back to the first companion.
-        assertEquals("a", activeCompanion(full.copy(active_id = "gone"))?.id)
+    @Test fun namesMustBeNonEmptyAndUniqueIgnoringCase() {
+        val list = listOf(CompanionEntry("a", "Juniper"), CompanionEntry("b", "Otto"))
+        assertNotNull(companionNameProblem("  ", list))
+        assertNotNull(companionNameProblem("juniper", list))
+        assertNull(companionNameProblem("Juniper", list, exceptId = "a"))
+        assertNull(companionNameProblem("Kai", list))
+        assertEquals("Cubby", suggestedName(list, "Cubby"))
+        assertEquals("Otto 2", suggestedName(list, "Otto"))
+        // The dice never repeat a taken name or the current one.
+        repeat(COMPANION_NAME_IDEAS.size) { i ->
+            val rolled = rollName(list, "Kai") { i % it }
+            assertTrue(rolled !in setOf("Juniper", "Otto", "Kai"))
+        }
+    }
+
+    @Test fun activeFallsBackToTheFirstCompanion() {
+        val list = listOf(CompanionEntry("a", "A"), CompanionEntry("b", "B"))
+        assertEquals("b", activeCompanion(list, "b")?.id)
+        assertEquals("a", activeCompanion(list, "gone")?.id)
+        assertNull(activeCompanion(emptyList(), "a"))
+    }
+
+    @Test fun companionWorkspaceComesFromTheCoreThenTheThreadThenTheCompanionsWorkspace() {
+        fun thread(ws: String, id: String) = ThreadSummary(ws, id, "", "codex", null, null, open = true, archived = false,
+            last_activity_at_ms = null, status = "idle", history_bucket = "Today")
+        val workspaces = listOf(Workspace("w1", "verde", "/v", true, emptyList(), listOf(thread("w1", "x"))),
+            Workspace("cmp", "Companions", "/c", true, emptyList(), listOf(thread("cmp", "t"))))
+        assertEquals("given", companionWorkspaceId(CompanionEntry("a", "A", thread_id = "t", workspace_id = "given"), workspaces))
+        assertEquals("w1", companionWorkspaceId(CompanionEntry("a", "A", thread_id = "x"), workspaces))
+        assertEquals("cmp", companionWorkspaceId(CompanionEntry("a", "A", thread_id = "unsynced"), workspaces))
+        assertEquals("", companionWorkspaceId(CompanionEntry("a", "A"), workspaces.take(1)))
+    }
+
+    @Test fun patchesCarryOnlyChangedFields() {
+        val entry = CompanionEntry("a", "Juniper", look = CompanionLook.`moss`, color = "auto", orders = "x")
+        assertNull(CompanionPatch(name = "Juniper", look = "moss", color = "auto", orders = "x").against(entry))
+        assertEquals(CompanionPatch(look = "cubby", shape = "heart"), CompanionPatch(name = "Juniper", look = "cubby", shape = "heart").against(entry))
+        assertEquals(CompanionPatch(scope = "selected", scopeWorkspaceIds = listOf("w")),
+            CompanionPatch(scope = "selected", scopeWorkspaceIds = listOf("w")).against(entry))
+    }
+
+    @Test fun avatarStateComesFromRealSignals() {
+        assertEquals(CompanionState.Blocked, avatarStateOf(online = false, approval = true, working = true))
+        assertEquals(CompanionState.Waiting, avatarStateOf(online = true, approval = true, working = true))
+        assertEquals(CompanionState.Working, avatarStateOf(online = true, approval = false, working = true))
+        assertEquals(CompanionState.Idle, avatarStateOf(online = true, approval = false, working = false))
+        assertEquals(ArtPose.Approval, CompanionState.Waiting.pose)
+        assertEquals(ArtPose.Paused, CompanionState.Blocked.pose)
+        assertEquals(ArtPose.Idle, CompanionState.Thinking.pose)
+    }
+
+    @Test fun errorCodesReadAsUserText() {
+        assertTrue(companionError(LocalError(code = "duplicate_name", message = "")).contains("already"))
+        assertTrue(companionError(LocalError(code = "too_many_companions", message = "")).contains("8"))
+        assertTrue(companionError(LocalError(code = "stale_revision", message = "")).contains("another device"))
     }
 
     // ---- Session over a fake core ----
@@ -90,50 +132,81 @@ class CompanionTest {
             settled += Operation(id, state, code?.let { LocalError(domain = "companion", code = it, message = "fixture") })
             operations.value = OperationsQuery(1, settled.size.toString(), OperationsView(settled.toList()), null)
         }
-        fun companion(revision: String, roster: CompanionRoster, loading: Boolean = false) {
-            val view = CompanionView(loaded = true, loading = loading, can_edit = true, revision = revision, roster = roster, crew = CompanionCrew())
-            views.value = views.value + (COMPANION_SELECTOR to CoreJson.encodeToJsonElement(CompanionQuery.serializer(), CompanionQuery(1, revision, view, null)))
+        fun companions(revision: Long, list: List<CompanionEntry>, active: String = list.firstOrNull()?.id.orEmpty(), created: CompanionCreated? = null) {
+            val view = CompanionView(loaded = true, can_edit = true, revision = revision, active_id = active, companions = list,
+                last_created = created, crew = CompanionCrew())
+            views.value = views.value + (COMPANION_SELECTOR to CoreJson.encodeToJsonElement(CompanionQuery.serializer(), CompanionQuery(1, "$revision", view, null)))
         }
     }
+
+    private val juniper = CompanionEntry("a", "Juniper", look = CompanionLook.`moss`)
 
     private fun fixture(test: suspend CoroutineScope.(Core, CompanionSession) -> Unit) = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val core = Core()
-        core.companion("4", seededRoster("ws", id = "a"))
+        core.companions(4, listOf(juniper))
         val session = CompanionSession(core, scope)
         try { withTimeout(5000) { scope.test(core, session) } } finally { scope.cancel() }
     }
 
-    @Test fun saveReappliesTheEditAfterAConflict() = fixture { core, session ->
-        val other = seededRoster("ws", id = "a").adding(CompanionEntry(id = "b", name = "Wren", character = "vireo"))!!
+    @Test fun createReturnsTheNewIdFromLastCreated() = fixture { core, session ->
         core.handle = { event ->
-            if (event is EventCompanionSave) {
-                if (core.sent.count { it is EventCompanionSave } == 1) {
-                    // Another device saved first: the core fails the write and re-reads.
-                    core.settle(event.intent_id, "failed", "conflict")
-                    core.companion("5", other)
-                } else {
-                    core.companion("6", event.roster)
-                    core.settle(event.intent_id, "succeeded")
-                }
+            if (event is EventCompanionCreate) {
+                core.companions(5, listOf(juniper, CompanionEntry("b", event.name, look = CompanionLook.`cubby`)), active = "a",
+                    created = CompanionCreated(event.intent_id, "b"))
+                core.settle(event.intent_id, "succeeded")
             }
         }
-        val result = session.update { it.adding(CompanionEntry(id = "c", name = "Moss", character = "moss")) }
-        assertEquals(CompanionSave.Saved, result)
-        val saves = core.sent.filterIsInstance<EventCompanionSave>()
-        assertEquals(listOf("4", "5"), saves.map { it.expected_revision })
-        assertEquals(listOf("a", "b", "c"), saves.last().roster.companions.map { it.id })
-        assertEquals("6", session.view.value?.revision)
+        val result = session.create(CompanionDraft(name = "  Pip ", look = "cubby", shape = "heart"))
+        assertEquals(CompanionSave.Saved("b"), result)
+        val sent = core.sent.filterIsInstance<EventCompanionCreate>().single()
+        assertEquals("Pip", sent.name)
+        assertEquals("heart", sent.shape)
+        assertNull(sent.provider) // empty = the new-chat default brain
+        assertEquals(5L, session.view.value?.revision)
     }
 
-    @Test fun nonConflictFailuresAndNoOpEditsDoNotRetry() = fixture { core, session ->
-        core.handle = { event -> if (event is EventCompanionSave) core.settle(event.intent_id, "failed", "insufficient_scope") }
-        val failed = session.update { it.replacing(it.companions[0].copy(name = "Fern")) }
-        assertTrue(failed is CompanionSave.Failed)
-        assertEquals("insufficient_scope", (failed as CompanionSave.Failed).code)
-        assertEquals(1, core.sent.count { it is EventCompanionSave })
-        assertEquals(CompanionSave.Unchanged, session.update { null })
-        assertEquals(CompanionSave.Unchanged, session.update { it })
-        assertEquals(1, core.sent.count { it is EventCompanionSave })
+    @Test fun updateSendsOnlyChangesAndReportsFailures() = fixture { core, session ->
+        core.handle = { event -> if (event is EventCompanionUpdate) core.settle(event.intent_id, "failed", "duplicate_name") }
+        assertEquals(CompanionSave.Unchanged, session.update("a", CompanionPatch(name = "Juniper", look = "moss")))
+        assertTrue(core.sent.none { it is EventCompanionUpdate })
+        val failed = session.update("a", CompanionPatch(name = "Otto", look = "moss", color = "#0a84ff"))
+        assertEquals("duplicate_name", (failed as CompanionSave.Failed).code)
+        val sent = core.sent.filterIsInstance<EventCompanionUpdate>().single()
+        assertEquals("Otto", sent.name)
+        assertNull(sent.look)
+        assertEquals("#0a84ff", sent.color)
+        assertEquals("not_found", (session.update("gone", CompanionPatch(name = "X")) as CompanionSave.Failed).code)
+    }
+
+    @Test fun setActiveSkipsTheActiveCompanionAndDeleteSettles() = fixture { core, session ->
+        core.handle = { event ->
+            when (event) {
+                is EventCompanionDelete -> core.settle(event.intent_id, "succeeded")
+                is EventCompanionSetActive -> core.settle(event.intent_id, "succeeded")
+                else -> Unit
+            }
+        }
+        assertEquals(CompanionSave.Unchanged, session.setActive("a"))
+        assertTrue(core.sent.none { it is EventCompanionSetActive })
+        assertEquals(CompanionSave.Saved(), session.delete("a"))
+        assertEquals("a", core.sent.filterIsInstance<EventCompanionDelete>().single().id)
+    }
+
+    @Test fun newConversationSendsTheIntentAndBusyReadsAsText() = fixture { core, session ->
+        core.handle = { event -> if (event is EventCompanionNewConversation) core.settle(event.intent_id, "failed", "companion_busy") }
+        val failed = session.newConversation("a") as CompanionSave.Failed
+        assertEquals("companion_busy", failed.code)
+        assertTrue(failed.message.contains("still working"))
+        assertEquals("a", core.sent.filterIsInstance<EventCompanionNewConversation>().single().id)
+        assertTrue(companionError(LocalError(code = "invalid_params", message = "")).contains("1 KB"))
+    }
+
+    @Test fun liveUpdatesFromTheCompanionsTopicReachTheView() = fixture { core, session ->
+        assertEquals(listOf("a"), session.view.value?.companions?.map { it.id })
+        // Another device created one: the core re-reads and announces the selector.
+        core.companions(7, listOf(juniper, CompanionEntry("z", "Zed")))
+        assertEquals(listOf("a", "z"), session.view.value?.companions?.map { it.id })
+        assertEquals(7L, session.view.value?.revision)
     }
 }

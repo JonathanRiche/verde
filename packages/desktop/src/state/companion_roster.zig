@@ -1,28 +1,34 @@
-//! Machine-wide Companion roster: the named characters that orchestrate all of
-//! Verde. One roster exists per machine (persisted beside Verde's data), not
-//! per workspace. Each companion owns one durable chat thread that lives in a
-//! "home" workspace only because chat threads need a working directory; the
-//! companion itself is not scoped to that workspace.
+//! Machine-wide Companion roster as the GUI sees it: a copy of the daemon's
+//! `companion.list` result (Companions v2). The daemon owns every companion,
+//! its conversation thread (in the built-in Companions workspace), and its
+//! memory folder; the GUI only renders this snapshot and sends mutations
+//! (`companion.create/update/delete/set_active`, see `companion_sync.zig`).
+//!
+//! Pure data: no GUI, provider, or daemon imports, so the daemon may share
+//! the enums and labels.
 
 const Self = @This();
 
 const std = @import("std");
-const app_config = @import("../app/config.zig");
 
 const log = std.log.scoped(.companion_roster);
 
-pub const FILE_NAME = "companions.json";
+/// File the pre-v2 desktop wrote its roster to. Companions v2 is a hard
+/// reset: the GUI deletes it at startup and never reads it.
+pub const LEGACY_FILE_NAME = "companions.json";
+/// The daemon's built-in Companions workspace (`daemon/companions.zig`
+/// `HOME_WORKSPACE_ID`; the GUI may not import the daemon). It holds every
+/// companion's thread and is never offered as a scope choice.
+pub const HOME_WORKSPACE_ID = "verde-companions";
 pub const MAX_COMPANIONS: usize = 8;
 pub const NAME_CAPACITY: usize = 32;
-const ID_CAPACITY: usize = 48;
-const REF_CAPACITY: usize = 160;
+pub const ORDERS_CAPACITY: usize = 1024;
+/// Workspaces an "Only selected" companion may reach.
+pub const MAX_SCOPE_WORKSPACES: usize = 32;
+const ID_CAPACITY: usize = 64;
+pub const REF_CAPACITY: usize = 160;
 const PROVIDER_CAPACITY: usize = 24;
 const MODEL_CAPACITY: usize = 160;
-pub const ORDERS_CAPACITY: usize = 1024;
-/// Past conversations kept per companion (newest first).
-pub const MAX_HISTORY: usize = 12;
-const TITLE_CAPACITY: usize = 96;
-const MAX_FILE_BYTES: usize = 64 * 1024;
 
 /// Fixed-capacity, value-owned text so roster entries copy freely and never
 /// need allocator ownership.
@@ -53,69 +59,213 @@ pub fn Text(comptime capacity: usize) type {
 }
 
 pub const Name = Text(NAME_CAPACITY);
+pub const Ref = Text(REF_CAPACITY);
 
-pub const PastConversation = struct {
-    thread_id: Text(REF_CAPACITY) = .{},
-    title: Text(TITLE_CAPACITY) = .{},
-    provider: Text(PROVIDER_CAPACITY) = .{},
-    model: Text(MODEL_CAPACITY) = .{},
-    ended_at_ms: i64 = 0,
+// ---- enums (contract §3: exact strings, in this order) ---------------------
+
+/// The visual model. Cubby is first and the default; unknown values from a
+/// newer peer render as Cubby.
+pub const Look = enum {
+    cubby,
+    sprout,
+    moss,
+    wren,
+    cap,
+    bloom,
+    bolt,
+    leo,
+    pup,
+
+    pub const all = std.enums.values(Look);
+
+    pub fn parse(value: []const u8) Look {
+        return std.meta.stringToEnum(Look, value) orelse .cubby;
+    }
+
+    pub fn label(self: Look) []const u8 {
+        return switch (self) {
+            .cubby => "Cubby",
+            .sprout => "Sprout",
+            .moss => "Moss",
+            .wren => "Wren",
+            .cap => "Cap",
+            .bloom => "Bloom",
+            .bolt => "Bolt",
+            .leo => "Leo",
+            .pup => "Pup",
+        };
+    }
+};
+
+/// Cubby's body shape; meaningless for the other looks.
+pub const Shape = enum {
+    cube,
+    circle,
+    blob,
+    square,
+    sparkle,
+    clover,
+    heart,
+    flower,
+    drop,
+    pill,
+    triangle,
+    house,
+    cog,
+    hexagon,
+
+    pub const all = std.enums.values(Shape);
+
+    pub fn parse(value: []const u8) Shape {
+        return std.meta.stringToEnum(Shape, value) orelse .cube;
+    }
+
+    pub fn label(self: Shape) []const u8 {
+        return switch (self) {
+            .cube => "Cube",
+            .circle => "Circle",
+            .blob => "Blob",
+            .square => "Square",
+            .sparkle => "Sparkle",
+            .clover => "Clover",
+            .heart => "Heart",
+            .flower => "Flower",
+            .drop => "Drop",
+            .pill => "Pill",
+            .triangle => "Triangle",
+            .house => "Pentagon",
+            .cog => "Cog",
+            .hexagon => "Hexagon",
+        };
+    }
+};
+
+/// `auto` follows the theme, `original` pins the Verde Legacy palette, and a
+/// hex pins the look's key color.
+pub const Color = union(enum) {
+    auto,
+    original,
+    hex: [3]u8,
+
+    /// The Appearance sheet's swatches, in order.
+    pub const SWATCHES = [_][]const u8{
+        "#f4f4f4", "#8b5a2b", "#ff3b3b", "#ff6a00", "#ff9f0a", "#ffd60a",
+        "#00c46a", "#00b8a9", "#0a84ff", "#8e5cf7", "#ff3ea5", "#8e8e93",
+    };
+
+    /// Unknown or malformed values render as `auto`.
+    pub fn parse(value: []const u8) Color {
+        if (std.mem.eql(u8, value, "auto")) return .auto;
+        if (std.mem.eql(u8, value, "original")) return .original;
+        if (value.len != 7 or value[0] != '#') return .auto;
+        var rgb: [3]u8 = undefined;
+        for (&rgb, 0..) |*channel, index| {
+            channel.* = std.fmt.parseInt(u8, value[1 + index * 2 ..][0..2], 16) catch return .auto;
+        }
+        return .{ .hex = rgb };
+    }
+
+    /// Canonical wire form (`#rrggbb` lowercase).
+    pub fn format(self: Color, buffer: *[7]u8) []const u8 {
+        return switch (self) {
+            .auto => "auto",
+            .original => "original",
+            .hex => |rgb| std.fmt.bufPrint(buffer, "#{x:0>2}{x:0>2}{x:0>2}", .{ rgb[0], rgb[1], rgb[2] }) catch "auto",
+        };
+    }
+
+    pub fn eql(a: Color, b: Color) bool {
+        return std.meta.eql(a, b);
+    }
+
+    pub fn swatch(index: usize) ?Color {
+        if (index >= SWATCHES.len) return null;
+        return parse(SWATCHES[index]);
+    }
+
+    /// `auto` renders as `original` when theme matching is off (contract §5).
+    pub fn effective(self: Color, match_theme_colors: bool) Color {
+        return if (self == .auto and !match_theme_colors) .original else self;
+    }
+};
+
+pub const Scope = enum {
+    all,
+    selected,
+
+    pub fn parse(value: []const u8) Scope {
+        return std.meta.stringToEnum(Scope, value) orelse .all;
+    }
+};
+
+pub const Autonomy = enum {
+    careful,
+    steady,
+    autonomous,
+
+    pub const all = std.enums.values(Autonomy);
+
+    pub fn parse(value: []const u8) Autonomy {
+        return std.meta.stringToEnum(Autonomy, value) orelse .steady;
+    }
+
+    pub fn label(self: Autonomy) []const u8 {
+        return switch (self) {
+            .careful => "Careful",
+            .steady => "Steady",
+            .autonomous => "Autonomous",
+        };
+    }
+
+    /// One-line description for pickers and the voice persona.
+    pub fn tagline(self: Autonomy) []const u8 {
+        return switch (self) {
+            .careful => "Asks before commands and routines",
+            .steady => "Reads and drafts freely; asks before commands",
+            .autonomous => "Runs routine work; interrupts only when it matters",
+        };
+    }
+};
+
+/// Everything that decides how an avatar is drawn.
+pub const Appearance = struct {
+    look: Look = .cubby,
+    shape: Shape = .cube,
+    color: Color = .auto,
 };
 
 pub const Companion = struct {
     id: Text(ID_CAPACITY) = .{},
     name: Name = .{},
-    character: app_config.CompanionCharacter = .sprout,
-    /// Workspace hosting the companion's chat thread (its working directory).
-    home_workspace_id: Text(REF_CAPACITY) = .{},
-    /// Durable local thread id inside the home workspace; empty until the
-    /// first draft or send creates the thread.
-    thread_id: Text(REF_CAPACITY) = .{},
-    /// Preferred brain for threads this companion creates. Empty means "use
-    /// the new-chat defaults". The live thread remains the source of truth for
-    /// an existing conversation.
+    look: Look = .cubby,
+    shape: Shape = .cube,
+    color: Color = .auto,
+    scope: Scope = .all,
+    scope_workspace_ids: [MAX_SCOPE_WORKSPACES]Ref = [_]Ref{.{}} ** MAX_SCOPE_WORKSPACES,
+    scope_workspace_count: usize = 0,
+    autonomy: Autonomy = .steady,
+    /// Preferred brain; empty means "use the new-chat defaults".
     provider: Text(PROVIDER_CAPACITY) = .{},
     model: Text(MODEL_CAPACITY) = .{},
-    /// Standing orders the user wrote for this companion; included in every
-    /// turn's persona ("always run tests before calling work done").
+    /// The companion's conversation, created by the daemon on create.
+    thread_id: Ref = .{},
     orders: Text(ORDERS_CAPACITY) = .{},
-    /// Earlier conversations with this companion, newest first. Threads stay
-    /// in their home workspace; the roster just remembers them.
-    history: [MAX_HISTORY]PastConversation = [_]PastConversation{.{}} ** MAX_HISTORY,
-    history_count: usize = 0,
+    sort_index: i64 = 0,
+    /// The workspace that holds `thread_id` (the Companions workspace): the
+    /// daemon's `workspace_id`, else resolved from the local projection.
+    home_workspace_id: Ref = .{},
 
-    pub fn pastConversations(self: *const Companion) []const PastConversation {
-        return self.history[0..@min(self.history_count, MAX_HISTORY)];
+    pub fn appearance(self: *const Companion) Appearance {
+        return .{ .look = self.look, .shape = self.shape, .color = self.color };
     }
 
-    /// True for the current or any remembered conversation of this companion.
-    pub fn ownsThread(self: *const Companion, workspace_id: []const u8, thread_id: []const u8) bool {
-        if (self.hasThread(workspace_id, thread_id)) return true;
-        if (!self.home_workspace_id.eql(workspace_id)) return false;
-        for (self.pastConversations()) |*past| if (past.thread_id.eql(thread_id)) return true;
+    pub fn scopeWorkspaceIds(self: *const Companion) []const Ref {
+        return self.scope_workspace_ids[0..@min(self.scope_workspace_count, MAX_SCOPE_WORKSPACES)];
+    }
+
+    pub fn scopeIncludes(self: *const Companion, workspace_id: []const u8) bool {
+        for (self.scopeWorkspaceIds()) |*id| if (id.eql(workspace_id)) return true;
         return false;
-    }
-
-    fn pushHistory(self: *Companion, past: PastConversation) void {
-        if (past.thread_id.isEmpty()) return;
-        var index: usize = 0;
-        while (index < self.history_count) {
-            if (self.history[index].thread_id.eql(past.thread_id.slice())) {
-                self.removeHistoryAt(index);
-            } else index += 1;
-        }
-        var cursor = @min(self.history_count, MAX_HISTORY - 1);
-        while (cursor > 0) : (cursor -= 1) self.history[cursor] = self.history[cursor - 1];
-        self.history[0] = past;
-        self.history_count = @min(self.history_count + 1, MAX_HISTORY);
-    }
-
-    fn removeHistoryAt(self: *Companion, index: usize) void {
-        if (index >= self.history_count) return;
-        var cursor = index;
-        while (cursor + 1 < self.history_count) : (cursor += 1) self.history[cursor] = self.history[cursor + 1];
-        self.history_count -= 1;
-        self.history[self.history_count] = .{};
     }
 
     pub fn hasThread(self: *const Companion, workspace_id: []const u8, thread_id: []const u8) bool {
@@ -126,17 +276,11 @@ pub const Companion = struct {
 entries: [MAX_COMPANIONS]Companion = [_]Companion{.{}} ** MAX_COMPANIONS,
 count: usize = 0,
 active_index: usize = 0,
-/// True once the daemon roster arrived. Until then the GUI never invents
-/// companions, so it cannot overwrite a roster another client saved.
+/// True once a `companion.list` result arrived. Until then the GUI never
+/// assumes the roster is empty.
 loaded: bool = false,
-/// True when neither the daemon nor a legacy file had a roster; the caller
-/// may adopt legacy per-workspace Companion threads exactly once.
-needs_legacy_adoption: bool = false,
-/// Local edits not yet stored by the daemon.
-dirty: bool = false,
-/// Daemon revision this roster reflects (0 = never stored).
+/// `companions_meta.revision` of the last applied list.
 revision: i64 = 0,
-id_counter: u32 = 0,
 
 pub fn init() Self {
     return .{};
@@ -161,176 +305,9 @@ pub fn isFull(self: *const Self) bool {
     return self.count >= MAX_COMPANIONS;
 }
 
-/// Adds a companion and makes it active. Names default to the character's
-/// display name and are de-duplicated with a numeric suffix.
-pub fn add(self: *Self, character: app_config.CompanionCharacter, name: ?[]const u8, now_ms: i64) ?*Companion {
-    if (self.isFull()) return null;
-    var entry: Companion = .{ .character = character };
-    var id_buffer: [ID_CAPACITY]u8 = undefined;
-    self.id_counter +%= 1;
-    const id = std.fmt.bufPrint(&id_buffer, "cmp-{d}-{d}", .{ now_ms, self.id_counter }) catch "cmp";
-    entry.id.set(id);
-    const base = cleanName(name orelse characterDisplayName(character));
-    self.setUniqueName(&entry, if (base.len > 0) base else characterDisplayName(character), null);
-    self.entries[self.count] = entry;
-    self.active_index = self.count;
-    self.count += 1;
-    self.dirty = true;
-    return &self.entries[self.active_index];
-}
-
-pub fn remove(self: *Self, index: usize) bool {
-    if (index >= self.count) return false;
-    var cursor = index;
-    while (cursor + 1 < self.count) : (cursor += 1) self.entries[cursor] = self.entries[cursor + 1];
-    self.count -= 1;
-    self.entries[self.count] = .{};
-    if (self.active_index > index or self.active_index >= self.count) self.active_index -|= 1;
-    if (self.count == 0) self.active_index = 0;
-    self.dirty = true;
-    return true;
-}
-
-pub fn select(self: *Self, index: usize) bool {
-    if (index >= self.count or index == self.active_index) return false;
-    self.active_index = index;
-    self.dirty = true;
-    return true;
-}
-
-/// Cycles the active companion; returns false with fewer than two.
-pub fn cycle(self: *Self, forward: bool) bool {
-    if (self.count < 2) return false;
-    self.active_index = if (forward)
-        (self.active_index + 1) % self.count
-    else
-        (self.active_index + self.count - 1) % self.count;
-    self.dirty = true;
-    return true;
-}
-
-/// Renames the companion at `index`; empty or whitespace names are rejected.
-pub fn rename(self: *Self, index: usize, name: []const u8) bool {
-    if (index >= self.count) return false;
-    const cleaned = cleanName(name);
-    if (cleaned.len == 0) return false;
-    self.setUniqueName(&self.entries[index], cleaned, index);
-    self.dirty = true;
-    return true;
-}
-
-pub fn setCharacter(self: *Self, index: usize, character: app_config.CompanionCharacter) bool {
-    if (index >= self.count or self.entries[index].character == character) return false;
-    self.entries[index].character = character;
-    self.dirty = true;
-    return true;
-}
-
-pub fn bindThread(self: *Self, index: usize, workspace_id: []const u8, thread_id: []const u8) void {
-    if (index >= self.count) return;
-    const entry = &self.entries[index];
-    if (entry.home_workspace_id.eql(workspace_id) and entry.thread_id.eql(thread_id)) return;
-    entry.home_workspace_id.set(workspace_id);
-    entry.thread_id.set(thread_id);
-    self.dirty = true;
-}
-
-pub fn clearThread(self: *Self, index: usize) void {
-    if (index >= self.count or self.entries[index].thread_id.isEmpty()) return;
-    self.entries[index].thread_id.set("");
-    self.dirty = true;
-}
-
-/// Archives the current conversation into history and clears the current
-/// thread, so the next draft or send starts a fresh conversation.
-pub fn startNewConversation(self: *Self, index: usize, title: []const u8, now_ms: i64) bool {
-    if (index >= self.count) return false;
-    const entry = &self.entries[index];
-    if (entry.thread_id.isEmpty()) return false;
-    var past: PastConversation = .{ .ended_at_ms = now_ms };
-    past.thread_id.set(entry.thread_id.slice());
-    past.title.set(title);
-    past.provider.set(entry.provider.slice());
-    past.model.set(entry.model.slice());
-    entry.pushHistory(past);
-    entry.thread_id.set("");
-    self.dirty = true;
-    return true;
-}
-
-/// Forgets a remembered conversation the user closed. True when removed.
-pub fn forgetConversation(self: *Self, index: usize, thread_id: []const u8) bool {
-    if (index >= self.count) return false;
-    const entry = &self.entries[index];
-    for (entry.pastConversations(), 0..) |*past, position| {
-        if (!past.thread_id.eql(thread_id)) continue;
-        entry.removeHistoryAt(position);
-        self.dirty = true;
-        return true;
-    }
-    return false;
-}
-
-/// Closes the current conversation without remembering it; the newest
-/// remembered conversation (if any) becomes current, brain included.
-pub fn closeCurrentConversation(self: *Self, index: usize) bool {
-    if (index >= self.count) return false;
-    const entry = &self.entries[index];
-    if (entry.thread_id.isEmpty()) return false;
-    entry.thread_id.set("");
-    if (entry.history_count > 0) {
-        const resumed = entry.history[0];
-        entry.removeHistoryAt(0);
-        entry.thread_id.set(resumed.thread_id.slice());
-        if (!resumed.provider.isEmpty()) {
-            entry.provider.set(resumed.provider.slice());
-            entry.model.set(resumed.model.slice());
-        }
-    }
-    self.dirty = true;
-    return true;
-}
-
-/// Makes a remembered conversation current again; the conversation it
-/// replaces moves into history. Brain follows the resumed conversation.
-pub fn resumeConversation(self: *Self, index: usize, thread_id: []const u8, current_title: []const u8, now_ms: i64) bool {
-    if (index >= self.count) return false;
-    const entry = &self.entries[index];
-    const found = for (entry.pastConversations(), 0..) |*past, position| {
-        if (past.thread_id.eql(thread_id)) break position;
-    } else return false;
-    const resumed = entry.history[found];
-    entry.removeHistoryAt(found);
-    if (!entry.thread_id.isEmpty()) {
-        var past: PastConversation = .{ .ended_at_ms = now_ms };
-        past.thread_id.set(entry.thread_id.slice());
-        past.title.set(current_title);
-        past.provider.set(entry.provider.slice());
-        past.model.set(entry.model.slice());
-        entry.pushHistory(past);
-    }
-    entry.thread_id.set(resumed.thread_id.slice());
-    if (!resumed.provider.isEmpty()) {
-        entry.provider.set(resumed.provider.slice());
-        entry.model.set(resumed.model.slice());
-    }
-    self.dirty = true;
-    return true;
-}
-
-/// Replaces standing orders; whitespace-only text clears them.
-pub fn setOrders(self: *Self, index: usize, orders: []const u8) void {
-    if (index >= self.count) return;
-    self.entries[index].orders.set(std.mem.trim(u8, orders, " \t\r\n"));
-    self.dirty = true;
-}
-
-pub fn setBrain(self: *Self, index: usize, provider: []const u8, model: ?[]const u8) void {
-    if (index >= self.count) return;
-    const entry = &self.entries[index];
-    entry.provider.set(provider);
-    entry.model.set(model orelse "");
-    self.dirty = true;
+pub fn indexForId(self: *const Self, id: []const u8) ?usize {
+    for (self.items(), 0..) |*entry, index| if (entry.id.eql(id)) return index;
+    return null;
 }
 
 /// Index of the companion that owns this thread, if any.
@@ -341,144 +318,127 @@ pub fn indexForThread(self: *const Self, workspace_id: []const u8, thread_id: []
     return null;
 }
 
-// ---- persistence ---------------------------------------------------------
+/// Optimistic local pick; the caller also sends `companion.set_active`.
+pub fn select(self: *Self, index: usize) bool {
+    if (index >= self.count or index == self.active_index) return false;
+    self.active_index = index;
+    return true;
+}
+
+/// Index `forward`/back from the active companion; null with fewer than two.
+pub fn cycleTarget(self: *const Self, forward: bool) ?usize {
+    if (self.count < 2) return null;
+    const current = @min(self.active_index, self.count - 1);
+    return if (forward) (current + 1) % self.count else (current + self.count - 1) % self.count;
+}
+
+/// Case-insensitive, like the daemon's uniqueness check.
+pub fn nameTaken(self: *const Self, name: []const u8, skip_index: ?usize) bool {
+    for (self.items(), 0..) |*entry, index| {
+        if (skip_index != null and skip_index.? == index) continue;
+        if (std.ascii.eqlIgnoreCase(entry.name.slice(), name)) return true;
+    }
+    return false;
+}
+
+// ---- wire ----------------------------------------------------------------
 
 const WireCompanion = struct {
     id: []const u8 = "",
     name: []const u8 = "",
-    character: []const u8 = "sprout",
-    home_workspace_id: []const u8 = "",
-    thread_id: []const u8 = "",
+    look: []const u8 = "cubby",
+    shape: []const u8 = "cube",
+    color: []const u8 = "auto",
+    scope: []const u8 = "all",
+    scope_workspace_ids: []const []const u8 = &.{},
+    autonomy: []const u8 = "steady",
     provider: []const u8 = "",
     model: []const u8 = "",
+    thread_id: []const u8 = "",
+    /// Workspace holding `thread_id` (`HOME_WORKSPACE_ID`).
+    workspace_id: []const u8 = "",
     orders: []const u8 = "",
-    history: []const WirePast = &.{},
+    sort_index: i64 = 0,
 };
 
-const WirePast = struct {
-    thread_id: []const u8 = "",
-    title: []const u8 = "",
-    provider: []const u8 = "",
-    model: []const u8 = "",
-    ended_at_ms: i64 = 0,
-};
-
-const WireRoster = struct {
-    version: u32 = 1,
+const WireList = struct {
+    revision: i64 = 0,
     active_id: []const u8 = "",
     companions: []const WireCompanion = &.{},
 };
 
-pub fn pathAlloc(allocator: std.mem.Allocator, pref_path: []const u8) ![]u8 {
-    return std.fs.path.join(allocator, &.{ pref_path, FILE_NAME });
+/// Replaces the roster with a `companion.list` result object. GUI-only
+/// fields (the resolved home workspace) carry over by id and thread.
+pub fn applyList(self: *Self, allocator: std.mem.Allocator, result_json: []const u8) !void {
+    const parsed = try std.json.parseFromSlice(WireList, allocator, result_json, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    var next: Self = .{ .loaded = true, .revision = parsed.value.revision };
+    for (parsed.value.companions) |*wire| {
+        if (next.count >= MAX_COMPANIONS) break;
+        if (wire.id.len == 0) continue;
+        var entry = companionFromWire(wire);
+        if (wire.workspace_id.len > 0) {
+            entry.home_workspace_id.set(wire.workspace_id);
+        } else if (self.indexForId(wire.id)) |previous| {
+            const old = &self.entries[previous];
+            if (old.thread_id.eql(entry.thread_id.slice())) entry.home_workspace_id = old.home_workspace_id;
+        }
+        if (std.mem.eql(u8, wire.id, parsed.value.active_id)) next.active_index = next.count;
+        next.entries[next.count] = entry;
+        next.count += 1;
+    }
+    self.* = next;
 }
 
-/// Reads the pre-daemon `companions.json` (desktop-only builds wrote it) so
-/// its companions migrate into the daemon roster. Returns false when absent
-/// or unreadable.
-pub fn loadLegacyFile(self: *Self, allocator: std.mem.Allocator, pref_path: []const u8) bool {
-    const path = pathAlloc(allocator, pref_path) catch return false;
+/// The `companion` object of a create/update/new_conversation result, for its id.
+pub fn companionIdFromResult(allocator: std.mem.Allocator, result_json: []const u8, buffer: []u8) ?[]const u8 {
+    const Result = struct { companion: struct { id: []const u8 = "" } = .{} };
+    const parsed = std.json.parseFromSlice(Result, allocator, result_json, .{ .ignore_unknown_fields = true }) catch return null;
+    defer parsed.deinit();
+    const id = parsed.value.companion.id;
+    if (id.len == 0 or id.len > buffer.len) return null;
+    @memcpy(buffer[0..id.len], id);
+    return buffer[0..id.len];
+}
+
+fn companionFromWire(wire: *const WireCompanion) Companion {
+    var entry: Companion = .{
+        .look = Look.parse(wire.look),
+        .shape = Shape.parse(wire.shape),
+        .color = Color.parse(wire.color),
+        .scope = Scope.parse(wire.scope),
+        .autonomy = Autonomy.parse(wire.autonomy),
+        .sort_index = wire.sort_index,
+    };
+    entry.id.set(wire.id);
+    const name = cleanName(wire.name);
+    entry.name.set(if (name.len > 0) name else entry.look.label());
+    for (wire.scope_workspace_ids) |workspace_id| {
+        if (entry.scope_workspace_count >= MAX_SCOPE_WORKSPACES) break;
+        if (workspace_id.len == 0) continue;
+        entry.scope_workspace_ids[entry.scope_workspace_count].set(workspace_id);
+        entry.scope_workspace_count += 1;
+    }
+    entry.provider.set(wire.provider);
+    entry.model.set(wire.model);
+    entry.thread_id.set(wire.thread_id);
+    entry.orders.set(wire.orders);
+    return entry;
+}
+
+/// Deletes the pre-v2 roster file. Idempotent; run once per launch.
+pub fn deleteLegacyFile(allocator: std.mem.Allocator, pref_path: []const u8) void {
+    if (pref_path.len == 0) return;
+    const path = std.fs.path.join(allocator, &.{ pref_path, LEGACY_FILE_NAME }) catch return;
     defer allocator.free(path);
     var threaded = std.Io.Threaded.init_single_threaded;
-    const bytes = std.Io.Dir.cwd().readFileAlloc(threaded.io(), path, allocator, .limited(MAX_FILE_BYTES)) catch return false;
-    defer allocator.free(bytes);
-    self.parse(allocator, bytes) catch |err| {
-        log.warn("ignoring unreadable legacy companion roster: {s}", .{@errorName(err)});
-        return false;
+    std.Io.Dir.cwd().deleteFile(threaded.io(), path) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => log.warn("could not delete the legacy companion roster: {s}", .{@errorName(err)}),
     };
-    return self.count > 0;
-}
-
-pub fn parse(self: *Self, allocator: std.mem.Allocator, bytes: []const u8) !void {
-    const parsed = try std.json.parseFromSlice(WireRoster, allocator, bytes, .{ .ignore_unknown_fields = true });
-    defer parsed.deinit();
-    self.count = 0;
-    self.active_index = 0;
-    for (parsed.value.companions) |wire| {
-        if (self.count >= MAX_COMPANIONS) break;
-        var entry: Companion = .{
-            .character = app_config.CompanionCharacter.parse(wire.character) orelse .sprout,
-        };
-        entry.id.set(wire.id);
-        const name = cleanName(wire.name);
-        entry.name.set(if (name.len > 0) name else characterDisplayName(entry.character));
-        entry.home_workspace_id.set(wire.home_workspace_id);
-        entry.thread_id.set(wire.thread_id);
-        entry.provider.set(wire.provider);
-        entry.model.set(wire.model);
-        entry.orders.set(wire.orders);
-        for (wire.history) |past_wire| {
-            if (entry.history_count >= MAX_HISTORY) break;
-            if (past_wire.thread_id.len == 0) continue;
-            var past: PastConversation = .{ .ended_at_ms = past_wire.ended_at_ms };
-            past.thread_id.set(past_wire.thread_id);
-            past.title.set(past_wire.title);
-            past.provider.set(past_wire.provider);
-            past.model.set(past_wire.model);
-            entry.history[entry.history_count] = past;
-            entry.history_count += 1;
-        }
-        if (entry.id.isEmpty()) {
-            var id_buffer: [ID_CAPACITY]u8 = undefined;
-            entry.id.set(std.fmt.bufPrint(&id_buffer, "cmp-restored-{d}", .{self.count}) catch "cmp");
-        }
-        if (std.mem.eql(u8, entry.id.slice(), parsed.value.active_id)) self.active_index = self.count;
-        self.entries[self.count] = entry;
-        self.count += 1;
-    }
-}
-
-pub fn encodeAlloc(self: *const Self, allocator: std.mem.Allocator) ![]u8 {
-    var wires: [MAX_COMPANIONS]WireCompanion = undefined;
-    var pasts: [MAX_COMPANIONS][MAX_HISTORY]WirePast = undefined;
-    for (self.entries[0..self.count], 0..) |*entry, index| {
-        for (entry.pastConversations(), 0..) |*past, position| {
-            pasts[index][position] = .{
-                .thread_id = past.thread_id.slice(),
-                .title = past.title.slice(),
-                .provider = past.provider.slice(),
-                .model = past.model.slice(),
-                .ended_at_ms = past.ended_at_ms,
-            };
-        }
-        wires[index] = .{
-            .id = entry.id.slice(),
-            .name = entry.name.slice(),
-            .character = @tagName(entry.character),
-            .home_workspace_id = entry.home_workspace_id.slice(),
-            .thread_id = entry.thread_id.slice(),
-            .provider = entry.provider.slice(),
-            .model = entry.model.slice(),
-            .orders = entry.orders.slice(),
-            .history = pasts[index][0..entry.pastConversations().len],
-        };
-    }
-    const wire: WireRoster = .{
-        .active_id = if (self.activeConst()) |entry| entry.id.slice() else "",
-        .companions = wires[0..self.count],
-    };
-    return std.json.Stringify.valueAlloc(allocator, wire, .{ .whitespace = .indent_2 });
 }
 
 // ---- helpers -------------------------------------------------------------
-
-pub fn characterDisplayName(character: app_config.CompanionCharacter) []const u8 {
-    return switch (character) {
-        .sprout => "Sprout",
-        .moss => "Moss",
-        .vireo => "Vireo",
-    };
-}
-
-/// One-line personality blurb per character. Characters double as an
-/// autonomy preset in the persona note.
-pub fn characterTagline(character: app_config.CompanionCharacter) []const u8 {
-    return switch (character) {
-        .sprout => "Careful · checks in before big moves",
-        .moss => "Steady · does the work, then summarizes",
-        .vireo => "Quick · runs ahead, pings only when it matters",
-    };
-}
 
 /// Trims whitespace, drops control characters, and clips to capacity on a
 /// UTF-8 boundary.
@@ -496,97 +456,76 @@ fn utf8Prefix(value: []const u8, capacity: usize) []const u8 {
     return value[0..end];
 }
 
-fn setUniqueName(self: *const Self, entry: *Companion, base: []const u8, skip_index: ?usize) void {
-    entry.name.set(base);
-    var suffix: usize = 2;
-    while (self.nameTaken(entry.name.slice(), skip_index) and suffix < 100) : (suffix += 1) {
-        var buffer: [NAME_CAPACITY + 8]u8 = undefined;
-        const clipped = utf8Prefix(base, NAME_CAPACITY - 3);
-        entry.name.set(std.fmt.bufPrint(&buffer, "{s} {d}", .{ clipped, suffix }) catch base);
-    }
-}
-
-fn nameTaken(self: *const Self, name: []const u8, skip_index: ?usize) bool {
-    for (self.entries[0..self.count], 0..) |*entry, index| {
-        if (skip_index != null and skip_index.? == index) continue;
-        if (std.ascii.eqlIgnoreCase(entry.name.slice(), name)) return true;
-    }
-    return false;
-}
-
-test "roster json round trip preserves companions, brains, and the active pick" {
+test "companion list applies v2 fields, the active pick, and tolerates unknown values" {
     const allocator = std.testing.allocator;
     var roster = Self.init();
-    _ = roster.add(.sprout, "Juniper", 1);
-    _ = roster.add(.vireo, "Wren", 2);
-    roster.bindThread(0, "ws-a", "chat-1");
-    roster.setBrain(1, "claude", "opus");
-    roster.setOrders(1, "  Run the tests before calling anything done.\n");
-    _ = roster.select(0);
-    const encoded = try roster.encodeAlloc(allocator);
-    defer allocator.free(encoded);
-
-    var restored = Self.init();
-    try restored.parse(allocator, encoded);
-    try std.testing.expectEqual(@as(usize, 2), restored.count);
-    try std.testing.expectEqual(@as(usize, 0), restored.active_index);
-    try std.testing.expectEqualStrings("Juniper", restored.entries[0].name.slice());
-    try std.testing.expectEqualStrings("chat-1", restored.entries[0].thread_id.slice());
-    try std.testing.expectEqual(app_config.CompanionCharacter.vireo, restored.entries[1].character);
-    try std.testing.expectEqualStrings("claude", restored.entries[1].provider.slice());
-    try std.testing.expectEqualStrings("opus", restored.entries[1].model.slice());
-    try std.testing.expectEqualStrings("Run the tests before calling anything done.", restored.entries[1].orders.slice());
-}
-
-test "roster parse tolerates unknown characters, blank names, and extra fields" {
-    const allocator = std.testing.allocator;
-    var roster = Self.init();
-    try roster.parse(allocator,
-        \\{"version":1,"future":true,"companions":[{"name":"  ","character":"fern","extra":1}]}
+    try roster.applyList(allocator,
+        \\{"revision":7,"active_id":"cmp_b","future":1,"companions":[
+        \\ {"id":"cmp_a","name":"Juniper","look":"cubby","shape":"heart","color":"#0a84ff","scope":"all","autonomy":"careful","thread_id":"t-1","sort_index":0},
+        \\ {"id":"cmp_b","name":"  ","look":"dragon","shape":"blobby","color":"#zzzzzz","scope":"selected","scope_workspace_ids":["ws-1","ws-2"],"autonomy":"reckless","provider":"claude","model":"opus","extra":true}
+        \\]}
     );
-    try std.testing.expectEqual(@as(usize, 1), roster.count);
-    try std.testing.expectEqual(app_config.CompanionCharacter.sprout, roster.entries[0].character);
-    try std.testing.expectEqualStrings("Sprout", roster.entries[0].name.slice());
-    try std.testing.expect(!roster.entries[0].id.isEmpty());
+    try std.testing.expect(roster.loaded);
+    try std.testing.expectEqual(@as(i64, 7), roster.revision);
+    try std.testing.expectEqual(@as(usize, 2), roster.count);
+    try std.testing.expectEqual(@as(usize, 1), roster.active_index);
+    const first = &roster.entries[0];
+    try std.testing.expectEqual(Look.cubby, first.look);
+    try std.testing.expectEqual(Shape.heart, first.shape);
+    try std.testing.expect(first.color.eql(.{ .hex = .{ 0x0a, 0x84, 0xff } }));
+    try std.testing.expectEqual(Autonomy.careful, first.autonomy);
+    const second = &roster.entries[1];
+    try std.testing.expectEqual(Look.cubby, second.look);
+    try std.testing.expectEqual(Shape.cube, second.shape);
+    try std.testing.expect(second.color.eql(.auto));
+    try std.testing.expectEqual(Autonomy.steady, second.autonomy);
+    try std.testing.expectEqual(Scope.selected, second.scope);
+    try std.testing.expect(second.scopeIncludes("ws-2"));
+    try std.testing.expectEqualStrings("Cubby", second.name.slice());
+    try std.testing.expectEqualStrings("opus", second.model.slice());
 }
 
-test "legacy roster file migrates and a missing file reports absent" {
+test "companion list takes the daemon workspace, else keeps the resolved home while the thread is unchanged" {
     const allocator = std.testing.allocator;
+    var roster = Self.init();
+    try roster.applyList(allocator, "{\"revision\":1,\"companions\":[{\"id\":\"a\",\"name\":\"A\",\"thread_id\":\"t\",\"workspace_id\":\"verde-companions\"}]}");
+    try std.testing.expectEqualStrings(HOME_WORKSPACE_ID, roster.entries[0].home_workspace_id.slice());
+}
+
+test "companion list keeps the resolved home only while the thread is unchanged" {
+    const allocator = std.testing.allocator;
+    var roster = Self.init();
+    try roster.applyList(allocator, "{\"revision\":1,\"companions\":[{\"id\":\"a\",\"name\":\"A\",\"thread_id\":\"t\"}]}");
+    roster.entries[0].home_workspace_id.set("companions-ws");
+    try roster.applyList(allocator, "{\"revision\":2,\"companions\":[{\"id\":\"a\",\"name\":\"B\",\"thread_id\":\"t\"}]}");
+    try std.testing.expectEqualStrings("companions-ws", roster.entries[0].home_workspace_id.slice());
+    try roster.applyList(allocator, "{\"revision\":3,\"companions\":[{\"id\":\"a\",\"name\":\"B\",\"thread_id\":\"u\"}]}");
+    try std.testing.expect(roster.entries[0].home_workspace_id.isEmpty());
+}
+
+test "color parses, formats, and falls back to original when theme matching is off" {
+    var buffer: [7]u8 = undefined;
+    try std.testing.expectEqualStrings("#ff3ea5", Color.parse("#FF3EA5").format(&buffer));
+    try std.testing.expectEqualStrings("auto", Color.parse("teal").format(&buffer));
+    try std.testing.expect(Color.effective(.auto, false).eql(.original));
+    try std.testing.expect(Color.effective(.auto, true).eql(.auto));
+    try std.testing.expectEqual(@as(usize, 12), Color.SWATCHES.len);
+    try std.testing.expectEqual(Look.cubby, Look.all[0]);
+    try std.testing.expectEqualStrings("Pentagon", Shape.house.label());
+}
+
+test "result id extraction and the legacy file is deleted idempotently" {
+    const allocator = std.testing.allocator;
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("cmp_x", companionIdFromResult(allocator, "{\"revision\":3,\"companion\":{\"id\":\"cmp_x\"}}", &buffer).?);
+    try std.testing.expect(companionIdFromResult(allocator, "{}", &buffer) == null);
+
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
-
-    var missing = Self.init();
-    try std.testing.expect(!missing.loadLegacyFile(allocator, dir_path));
-
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = FILE_NAME, .data = "{\"companions\":[{\"id\":\"a\",\"name\":\"Fern\",\"character\":\"moss\"}]}" });
-    var restored = Self.init();
-    try std.testing.expect(restored.loadLegacyFile(allocator, dir_path));
-    try std.testing.expectEqualStrings("Fern", restored.active().?.name.slice());
-}
-
-test "closing conversations forgets them and resumes the newest remembered one" {
-    var roster = Self.init();
-    _ = roster.add(.moss, null, 1).?;
-    const index: usize = 0;
-    roster.entries[index].home_workspace_id.set("ws");
-    roster.entries[index].thread_id.set("t1");
-    roster.entries[index].provider.set("claude");
-    try std.testing.expect(roster.startNewConversation(index, "First", 2));
-    roster.entries[index].thread_id.set("t2");
-    roster.entries[index].provider.set("codex");
-    try std.testing.expect(roster.startNewConversation(index, "Second", 3));
-    roster.entries[index].thread_id.set("t3");
-    // History is newest first: t2, t1.
-    try std.testing.expect(roster.forgetConversation(index, "t1"));
-    try std.testing.expect(!roster.forgetConversation(index, "t1"));
-    try std.testing.expectEqual(@as(usize, 1), roster.entries[index].pastConversations().len);
-    try std.testing.expect(roster.closeCurrentConversation(index));
-    try std.testing.expectEqualStrings("t2", roster.entries[index].thread_id.slice());
-    try std.testing.expectEqualStrings("codex", roster.entries[index].provider.slice());
-    try std.testing.expectEqual(@as(usize, 0), roster.entries[index].pastConversations().len);
-    try std.testing.expect(roster.closeCurrentConversation(index));
-    try std.testing.expect(roster.entries[index].thread_id.isEmpty());
-    try std.testing.expect(!roster.closeCurrentConversation(index));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = LEGACY_FILE_NAME, .data = "{}" });
+    deleteLegacyFile(allocator, dir_path);
+    deleteLegacyFile(allocator, dir_path);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, LEGACY_FILE_NAME, .{}));
 }

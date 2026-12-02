@@ -302,7 +302,7 @@ internal fun LivePanel(live: LiveVoice, name: String, onCollapse: (() -> Unit)? 
  * keeps the captions card at a steady two lines, for the docked call bar.
  */
 @Composable
-internal fun LivePill(ui: LiveUi, input: Float, output: Float, character: CompanionCharacter, name: String, captionsShown: Boolean,
+internal fun LivePill(ui: LiveUi, input: Float, output: Float, character: AvatarSpec, name: String, captionsShown: Boolean,
     onExpand: () -> Unit, onSettings: () -> Unit, onCaptions: () -> Unit, onMute: () -> Unit, onEnd: () -> Unit,
     modifier: Modifier = Modifier, compactCaptions: Boolean = false) {
     val speaking = ui.phase == LivePhase.Live && output > .04f
@@ -316,7 +316,7 @@ internal fun LivePill(ui: LiveUi, input: Float, output: Float, character: Compan
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Box(Modifier.size(40.dp).background(VerdeColors.AccentWash, CircleShape)
                     .border(1.dp, if (speaking) VerdeColors.Accent else VerdeColors.Border, CircleShape), contentAlignment = Alignment.Center) {
-                    CompanionAvatar(character, CompanionPose.Idle, size = 30.dp, description = name)
+                    CompanionAvatar(character, CompanionState.Idle, size = 30.dp, description = name)
                 }
                 // S9: connecting reads as connecting, not as a silent row of dots.
                 if (ui.phase == LivePhase.Connecting || ui.phase == LivePhase.Reconnecting) Row(Modifier.weight(1f).height(40.dp)
@@ -350,7 +350,7 @@ internal fun LivePill(ui: LiveUi, input: Float, output: Float, character: Compan
  * the caller, so only the bar redraws as they change (the mic updates them every 20 ms).
  */
 @Composable
-internal fun LiveCallBar(ui: LiveUi, input: () -> Float, output: () -> Float, character: CompanionCharacter, name: String, captionsShown: Boolean,
+internal fun LiveCallBar(ui: LiveUi, input: () -> Float, output: () -> Float, character: AvatarSpec, name: String, captionsShown: Boolean,
     onExpand: () -> Unit, onSettings: () -> Unit, onCaptions: () -> Unit, onMute: () -> Unit, onEnd: () -> Unit,
     onRetry: () -> Unit, onClose: () -> Unit, modifier: Modifier = Modifier, statusBarHeight: Dp? = null) {
     // Floats: no backdrop, so only the pill and captions cover what's under them. The shell passes

@@ -39,7 +39,7 @@ pub const Provider = struct {
 };
 /// A function the voice model may call; `parameters` is its JSON schema as raw JSON text.
 pub const Tool = struct { name: []const u8 = "", description: []const u8 = "", parameters: []const u8 = "{}" };
-pub const SessionCompanion = struct { id: []const u8 = "", name: []const u8 = "", home_workspace_id: []const u8 = "", thread_id: []const u8 = "" };
+pub const SessionCompanion = struct { id: []const u8 = "", name: []const u8 = "", workspace_id: []const u8 = "", thread_id: []const u8 = "" };
 /// The latest `voice_session_create`. `token` is short-lived and memory-only.
 pub const Session = struct {
     intent_id: []const u8,
@@ -318,7 +318,7 @@ fn created(tx: *h.Transaction, result: rpc.Result) E!void {
         .auth = auth,
         .instructions = p.s(v, "instructions"),
         .tools = tools,
-        .companion = .{ .id = p.s(companion, "id"), .name = p.s(companion, "name"), .home_workspace_id = p.s(companion, "home_workspace_id"), .thread_id = p.s(companion, "thread_id") },
+        .companion = .{ .id = p.s(companion, "id"), .name = p.s(companion, "name"), .workspace_id = p.s(companion, "workspace_id"), .thread_id = p.s(companion, "thread_id") },
     };
     receipt(tx, id, "succeeded", null);
 }

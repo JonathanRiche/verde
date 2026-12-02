@@ -329,9 +329,9 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     .{ .method = "chat.links.list", .scope_mask = CHAT_READ },
     // Image previews: only images a message in the named thread carries.
     .{ .method = "chat.attachment.read", .scope_mask = CHAT_READ },
-    // The machine Companion roster: who the user's companions are, their
-    // brains, standing orders, and which thread each one talks through.
-    .{ .method = "companion.roster.get", .scope_mask = CHAT_READ },
+    // The machine Companions: who the user's companions are, their looks,
+    // brains, scope, standing orders, and which thread each one talks through.
+    .{ .method = "companion.list", .scope_mask = CHAT_READ },
     // Scheduled tasks: prompts the daemon sends into chats later or on a repeat.
     .{ .method = "schedule.list", .scope_mask = CHAT_READ },
     // Real-time voice: list providers (never keys) and mint short-lived
@@ -352,7 +352,11 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     // advertised chat.attachments.v1 capability and this allowlist cannot
     // drift apart silently (see the protocol.zig reachability test).
     .{ .method = "chat.links.create", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.roster.put", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.create", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.update", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.delete", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.set_active", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.new_conversation", .scope_mask = CHAT_WRITE },
     // Moves a companion's conversation to another provider with a handoff.
     .{ .method = "companion.brain.switch", .scope_mask = CHAT_WRITE },
     .{ .method = "schedule.create", .scope_mask = CHAT_WRITE },

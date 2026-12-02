@@ -1,18 +1,19 @@
 import Foundation
 
 /*
- * `CompanionRPC` over the host core. The core owns the daemon calls: `companion_refresh`
- * (companion.roster.get), `companion_save` (companion.roster.put; local validation, one write in
- * flight, re-reads on `conflict`), `companion_crew_refresh` (chat.links.list) and
- * `companion_brain_switch` (companion.brain.switch). Each call sends the intent, follows its receipt
- * in `operations`, then answers from the `companion` view in the shape `CompanionClient` expects.
+ * `CompanionRPC` over the host core. Each call sends one intent, follows its receipt in
+ * `operations`, then answers from the `companion` view in the shape `CompanionClient` expects. The
+ * core keeps that view current from the daemon's `companions` topic, so `CompanionModel` also reads
+ * it directly for live updates. Companion content is never logged.
  *
- * Intents go out as raw tagged events and the view is decoded here with the app's own `Roster`, so
- * fields newer than the generated models (a companion's `history`, `brain_switch`) survive every
- * read and save. Roster content is never logged.
+ * The intents and the view follow the "client_core API" section of the Companions v2 contract:
+ * `companion_refresh/create/update/delete/set_active`, `companion_crew_refresh` and
+ * `companion_brain_switch` over `vc_host_handle`, answered from the `companion` selector. Intent
+ * tags live in `CompanionIntent`, the view's shape in `CompanionViewState`.
  */
 
-/// The `companion` view as this build reads it.
+/// The `companion` view as this build reads it: the companion list (contract §4 `companion.list`)
+/// plus the active companion's crew and the latest brain switch.
 struct CompanionViewState: Decodable {
     struct Crew: Decodable {
         var workspace_id = ""
@@ -34,13 +35,15 @@ struct CompanionViewState: Decodable {
     var loading = false
     var saving = false
     var supported = true
-    var revision = "0"
-    var roster = Roster()
+    var list = CompanionList()
     var crew = Crew()
     var brain_switch: BrainSwitchState?
+    /// The companion a `companion_create` intent made (`intent_id` → `companion_id`).
+    var last_created: (intent: String, id: String)?
     var errorCode: String?
 
-    private enum Keys: String, CodingKey { case loaded, loading, saving, supported, revision, roster, crew, brain_switch, error }
+    private enum Keys: String, CodingKey { case loaded, loading, saving, supported, crew, brain_switch, last_created, error }
+    private struct Created: Decodable { var intent_id: String?; var companion_id: String? }
     private struct ErrorCode: Decodable { var code: String? }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -48,10 +51,13 @@ struct CompanionViewState: Decodable {
         loading = try c.decodeIfPresent(Bool.self, forKey: .loading) ?? false
         saving = try c.decodeIfPresent(Bool.self, forKey: .saving) ?? false
         supported = try c.decodeIfPresent(Bool.self, forKey: .supported) ?? true
-        revision = try c.decodeIfPresent(String.self, forKey: .revision) ?? "0"
-        roster = try c.decodeIfPresent(Roster.self, forKey: .roster) ?? Roster()
-        crew = try c.decodeIfPresent(Crew.self, forKey: .crew) ?? Crew()
+        // `revision`, `active_id` and `companions` sit at the top level of the view.
+        list = (try? CompanionList(from: decoder)) ?? CompanionList()
+        crew = (try? c.decodeIfPresent(Crew.self, forKey: .crew)) ?? Crew()
         brain_switch = try? c.decodeIfPresent(BrainSwitchState.self, forKey: .brain_switch)
+        if let created = try? c.decodeIfPresent(Created.self, forKey: .last_created), let intent = created.intent_id, let id = created.companion_id {
+            last_created = (intent, id)
+        }
         errorCode = (try? c.decodeIfPresent(ErrorCode.self, forKey: .error))?.code
     }
 }
@@ -63,10 +69,6 @@ func decodeCompanionView(_ data: Data?) -> CompanionViewState? {
     return (try? JSONDecoder().decode(CompanionViewQuery.self, from: data))?.data
 }
 
-private struct SaveParams: Decodable {
-    var roster: Roster
-    var expected_revision: Int
-}
 private struct CrewParams: Decodable {
     var workspace_id: String
     var parent_thread_id: String
@@ -77,14 +79,42 @@ private struct BrainParams: Decodable {
     var model: String?
     var brief: Bool?
 }
-private struct RosterReply: Encodable {
-    var revision: Int
-    var roster: Roster
-    var brain_switch: BrainSwitchState?
+private struct ListReply: Encodable {
+    var revision: Int64
+    var active_id: String
+    var companions: [CompanionWire]
 }
-private struct RevisionReply: Encodable { var revision: Int }
+private struct MutationReply: Encodable {
+    var revision: Int64
+    var companion: CompanionWire?
+    var active_id: String?
+}
 private struct LinksReply: Encodable { var links: [CrewLink] }
 private struct BrainReply: Encodable { var brain_switch: BrainSwitchState? }
+
+/// `CompanionRow` back on the wire (contract §4 `Companion` JSON).
+struct CompanionWire: Encodable {
+    let entry: CompanionRow
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: AnyCodingKey.self)
+        try c.encode(entry.id, forKey: AnyCodingKey("id"))
+        try c.encode(entry.name, forKey: AnyCodingKey("name"))
+        try c.encode(entry.lookRaw, forKey: AnyCodingKey("look"))
+        try c.encode(entry.shapeRaw, forKey: AnyCodingKey("shape"))
+        try c.encode(entry.colorRaw, forKey: AnyCodingKey("color"))
+        try c.encode(entry.scopeRaw, forKey: AnyCodingKey("scope"))
+        try c.encode(entry.scope_workspace_ids, forKey: AnyCodingKey("scope_workspace_ids"))
+        try c.encode(entry.autonomyRaw, forKey: AnyCodingKey("autonomy"))
+        try c.encode(entry.provider, forKey: AnyCodingKey("provider"))
+        try c.encode(entry.model, forKey: AnyCodingKey("model"))
+        try c.encode(entry.thread_id, forKey: AnyCodingKey("thread_id"))
+        if !entry.workspace_id.isEmpty { try c.encode(entry.workspace_id, forKey: AnyCodingKey("workspace_id")) }
+        try c.encode(entry.orders, forKey: AnyCodingKey("orders"))
+        try c.encode(entry.sort_index, forKey: AnyCodingKey("sort_index"))
+        try c.encode(entry.created_at_ms, forKey: AnyCodingKey("created_at_ms"))
+        try c.encode(entry.updated_at_ms, forKey: AnyCodingKey("updated_at_ms"))
+    }
+}
 
 extension CrewLink: Encodable {
     func encode(to encoder: Encoder) throws {
@@ -110,71 +140,110 @@ struct AnyCodingKey: CodingKey {
     init?(intValue: Int) { return nil }
 }
 
-/// Raw intents (type + fields); `intent_id` is added by the caller.
+/// The core intents behind each companion call: raw tagged events (type + fields). Create, update,
+/// delete and set-active params arrive as the daemon's JSON object (contract §4) and are forwarded
+/// field for field; the core's events use the same names and types.
 enum CompanionIntent {
-    static func refresh(intentID: String) -> (String, [String: JSONValue]) {
-        ("companion_refresh", ["intent_id": .string(intentID)])
+    static func tag(_ method: CompanionMethod) -> String {
+        switch method {
+        case .list: return "companion_refresh"
+        case .create: return "companion_create"
+        case .update: return "companion_update"
+        case .delete: return "companion_delete"
+        case .setActive: return "companion_set_active"
+        case .newConversation: return "companion_new_conversation"
+        case .linksList: return "companion_crew_refresh"
+        case .brainSwitch: return "companion_brain_switch"
+        }
     }
 
-    static func save(intentID: String, roster: Roster, expectedRevision: Int) throws -> (String, [String: JSONValue]) {
-        let value = try JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(roster))
-        return ("companion_save", ["intent_id": .string(intentID), "roster": value, "expected_revision": .string(String(expectedRevision))])
-    }
-
-    static func crew(intentID: String, workspaceID: String, threadID: String) -> (String, [String: JSONValue]) {
-        ("companion_crew_refresh", ["intent_id": .string(intentID), "workspace_id": .string(workspaceID), "thread_id": .string(threadID)])
-    }
-
-    static func brainSwitch(intentID: String, companionID: String?, provider: String, model: String?, brief: Bool) -> (String, [String: JSONValue]) {
-        var fields: [String: JSONValue] = ["intent_id": .string(intentID), "provider": .string(provider), "brief": .bool(brief)]
-        if let companionID, !companionID.isEmpty { fields["companion_id"] = .string(companionID) }
-        if let model, !model.isEmpty { fields["model"] = .string(model) }
-        return ("companion_brain_switch", fields)
+    /// The intent for `method` with the daemon-shaped `params` (a JSON object).
+    static func make(_ method: CompanionMethod, intentID: String, params: Data) throws -> (String, [String: JSONValue]) {
+        var fields: [String: JSONValue] = ["intent_id": .string(intentID)]
+        switch method {
+        case .list:
+            break
+        case .create, .update, .delete, .setActive, .newConversation:
+            guard case .object(let object)? = try? JSONDecoder().decode(JSONValue.self, from: params) else { throw CompanionRPCError.invalidResponse }
+            for (key, value) in object where key != "intent_id" { fields[key] = value }
+        case .linksList:
+            guard let request = try? JSONDecoder().decode(CrewParams.self, from: params) else { throw CompanionRPCError.invalidResponse }
+            fields["workspace_id"] = .string(request.workspace_id)
+            fields["thread_id"] = .string(request.parent_thread_id)
+        case .brainSwitch:
+            guard let request = try? JSONDecoder().decode(BrainParams.self, from: params) else { throw CompanionRPCError.invalidResponse }
+            fields["provider"] = .string(request.provider)
+            fields["brief"] = .bool(request.brief ?? true)
+            if let id = request.companion_id, !id.isEmpty { fields["companion_id"] = .string(id) }
+            if let model = request.model, !model.isEmpty { fields["model"] = .string(model) }
+        }
+        return (tag(method), fields)
     }
 }
 
-/// Daemon/core codes meaning "this host has no companion roster".
+/// Daemon/core codes meaning "this host has no v2 companions".
 private let unsupportedCodes: Set<String> = ["method_not_found", "unknown_method", "scope_denied", "unsupported"]
 
+/// What a settled call was about, for picking its answer out of the view.
+struct CompanionCallContext {
+    var crew: (workspace: String, thread: String)?
+    var intent: String?
+    /// `companion.update/delete/set_active/new_conversation`.
+    var id: String?
+    /// `companion.create`: the cleaned name, to find the new row.
+    var name: String?
+}
+
 /// Maps one settled companion intent and the `companion` view onto a `CompanionRPC` reply.
-/// `crew` is the requested (workspace, thread); another companion's crew is never returned.
-/// `intent` identifies a brain switch in the view.
 func companionReply(_ method: CompanionMethod, operation: CoreOperation, view: CompanionViewState?,
-                    crew: (workspace: String, thread: String)? = nil, intent: String? = nil) throws -> Data {
+                    context: CompanionCallContext = CompanionCallContext()) throws -> Data {
     if operation.state == "failed" || operation.state == "uncertain" {
         let code = operation.error?.rpc_code ?? operation.error?.code ?? "failed"
         if unsupportedCodes.contains(code) || view?.supported == false { throw CompanionRPCError.unsupported }
-        if code == "conflict" { throw CompanionRPCError.conflict }
+        if code == "stale_revision" || code == "conflict" { throw CompanionRPCError.conflict }
         throw CompanionRPCError.remote(code: code)
     }
     guard let view else { throw CompanionRPCError.invalidResponse }
     if !view.supported { throw CompanionRPCError.unsupported }
-    let revision = Int(view.revision) ?? 0
+    let list = view.list
+    let encoder = JSONEncoder()
     switch method {
-    case .rosterGet:
+    case .list:
         guard view.loaded else { throw CompanionRPCError.remote(code: view.errorCode ?? "not_loaded") }
-        return try JSONEncoder().encode(RosterReply(revision: revision, roster: view.roster, brain_switch: view.brain_switch))
-    case .rosterPut:
-        return try JSONEncoder().encode(RevisionReply(revision: revision))
+        return try encoder.encode(ListReply(revision: list.revision, active_id: list.active_id, companions: list.companions.map { CompanionWire(entry: $0) }))
+    case .create:
+        let createdID = view.last_created.flatMap { $0.intent == context.intent ? $0.id : nil }
+        let made = list.companions.first { $0.id == createdID }
+            ?? list.companions.first { $0.name.caseInsensitiveCompare(context.name ?? "") == .orderedSame }
+        return try encoder.encode(MutationReply(revision: list.revision, companion: made.map { CompanionWire(entry: $0) }))
+    case .update, .newConversation:
+        let row = list.companions.first { $0.id == context.id }
+        return try encoder.encode(MutationReply(revision: list.revision, companion: row.map { CompanionWire(entry: $0) }))
+    case .delete:
+        return try encoder.encode(MutationReply(revision: list.revision))
+    case .setActive:
+        return try encoder.encode(MutationReply(revision: list.revision, active_id: list.active_id))
     case .linksList:
-        let matches = crew.map { view.crew.workspace_id == $0.workspace && view.crew.thread_id == $0.thread } ?? true
-        return try JSONEncoder().encode(LinksReply(links: matches ? view.crew.links : []))
+        let matches = context.crew.map { view.crew.workspace_id == $0.workspace && view.crew.thread_id == $0.thread } ?? true
+        return try encoder.encode(LinksReply(links: matches ? view.crew.links : []))
     case .brainSwitch:
-        let state = view.brain_switch.flatMap { intent == nil || $0.intent_id == intent ? $0 : nil }
+        let state = view.brain_switch.flatMap { context.intent == nil || $0.intent_id == context.intent ? $0 : nil }
         if let state, state.status == "failed" { throw CompanionRPCError.remote(code: state.error_code ?? "failed") }
-        return try JSONEncoder().encode(BrainReply(brain_switch: state))
+        return try encoder.encode(BrainReply(brain_switch: state))
     }
 }
 
 /// Whether the view is still finishing work that a just-settled receipt may have coalesced into.
 func companionBusy(_ method: CompanionMethod, _ view: CompanionViewState) -> Bool {
     switch method {
-    case .rosterGet: return view.loading
-    case .rosterPut: return view.saving
+    case .list: return view.loading
+    case .create, .update, .delete, .setActive, .newConversation: return view.saving
     case .linksList: return view.crew.loading
     case .brainSwitch: return false
     }
 }
+
+private struct IDParam: Decodable { var id: String?; var name: String? }
 
 final class CoreCompanionRPC: CompanionRPC {
     static let timeout: Duration = .seconds(20)
@@ -187,25 +256,18 @@ final class CoreCompanionRPC: CompanionRPC {
         await session.start()
         guard let host = await session.host else { throw CompanionRPCError.remote(code: "offline") }
         let intent = UUID().uuidString
-        var crew: (workspace: String, thread: String)?
-        let event: (String, [String: JSONValue])
-        switch method {
-        case .rosterGet:
-            event = CompanionIntent.refresh(intentID: intent)
-        case .rosterPut:
-            guard let request = try? JSONDecoder().decode(SaveParams.self, from: params) else { throw CompanionRPCError.invalidResponse }
-            event = try CompanionIntent.save(intentID: intent, roster: request.roster, expectedRevision: request.expected_revision)
-        case .linksList:
-            guard let request = try? JSONDecoder().decode(CrewParams.self, from: params) else { throw CompanionRPCError.invalidResponse }
-            crew = (request.workspace_id, request.parent_thread_id)
-            event = CompanionIntent.crew(intentID: intent, workspaceID: request.workspace_id, threadID: request.parent_thread_id)
-        case .brainSwitch:
-            guard let request = try? JSONDecoder().decode(BrainParams.self, from: params) else { throw CompanionRPCError.invalidResponse }
-            event = CompanionIntent.brainSwitch(intentID: intent, companionID: request.companion_id, provider: request.provider,
-                                                model: request.model, brief: request.brief ?? true)
+        var context = CompanionCallContext(intent: intent)
+        if method == .linksList, let request = try? JSONDecoder().decode(CrewParams.self, from: params) {
+            context.crew = (request.workspace_id, request.parent_thread_id)
         }
+        if let ids = try? JSONDecoder().decode(IDParam.self, from: params) {
+            context.id = ids.id
+            context.name = ids.name.map(cleanCompanionName)
+        }
+        let event = try CompanionIntent.make(method, intentID: intent, params: params)
         do { try await host.sendIntent(event.0, event.1) }
-        catch CoreBridgeError.rejected { throw CompanionRPCError.remote(code: "rejected") }
+        // An older core rejects tags it doesn't know: that host has no v2 companions yet.
+        catch CoreBridgeError.rejected { throw method == .list ? CompanionRPCError.unsupported : CompanionRPCError.remote(code: "rejected") }
         catch { throw CompanionRPCError.remote(code: "unavailable") }
 
         let deadline = ContinuousClock.now.advanced(by: Self.timeout)
@@ -220,11 +282,11 @@ final class CoreCompanionRPC: CompanionRPC {
             // A brain switch answers as soon as the view shows it under way (the brief can take a while).
             if method == .brainSwitch, let state = view?.brain_switch, state.intent_id == intent, state.status != "pending" {
                 return try companionReply(method, operation: operation ?? CoreOperation(intent_id: intent, state: "succeeded", error: nil),
-                                          view: view, crew: crew, intent: intent)
+                                          view: view, context: context)
             }
             if let operation, operation.state != "pending" {
                 if operation.state != "succeeded" || view.map({ !companionBusy(method, $0) }) ?? true {
-                    return try companionReply(method, operation: operation, view: view, crew: crew, intent: intent)
+                    return try companionReply(method, operation: operation, view: view, context: context)
                 }
             }
             try await Task.sleep(for: Self.step)

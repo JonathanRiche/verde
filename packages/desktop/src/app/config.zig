@@ -163,19 +163,6 @@ pub const CommitDefaultAction = enum {
     }
 };
 
-pub const CompanionCharacter = enum {
-    sprout,
-    moss,
-    vireo,
-
-    pub fn parse(value: []const u8) ?CompanionCharacter {
-        if (std.ascii.eqlIgnoreCase(value, "sprout")) return .sprout;
-        if (std.ascii.eqlIgnoreCase(value, "moss")) return .moss;
-        if (std.ascii.eqlIgnoreCase(value, "vireo")) return .vireo;
-        return null;
-    }
-};
-
 pub const CustomOpenAction = struct {
     label: []u8,
     action: []u8,
@@ -410,7 +397,9 @@ pub const AppConfig = struct {
     /// Pane kind the tab strip's "+" opens as a new tab.
     workspace_new_tab_pane: WorkspaceSplitDefaultPane = .chat,
     companion_enabled: bool = false,
-    companion_character: CompanionCharacter = .sprout,
+    /// Companions v2 §5: when false, companions set to Auto color render
+    /// with their Original palette instead of following the theme.
+    companion_match_theme_colors: bool = true,
     theme_config: theme.ThemeConfig = .{},
     active_theme: ?[]u8 = null,
     installed_themes: []InstalledTheme = &.{},
@@ -819,7 +808,7 @@ fn writeUiSection(allocator: std.mem.Allocator, object: *std.json.ObjectMap, con
     try ui_object.put(allocator, "workspace_tabs", .{ .string = @tagName(config.workspace_tabs) });
     try ui_object.put(allocator, "workspace_new_tab_pane", .{ .string = @tagName(config.workspace_new_tab_pane) });
     try ui_object.put(allocator, "companion_enabled", .{ .bool = config.companion_enabled });
-    try ui_object.put(allocator, "companion_character", .{ .string = @tagName(config.companion_character) });
+    try ui_object.put(allocator, "companion_match_theme_colors", .{ .bool = config.companion_match_theme_colors });
 }
 
 fn writeThemeSection(allocator: std.mem.Allocator, object: *std.json.ObjectMap, config: *const AppConfig) !void {
@@ -1654,15 +1643,11 @@ fn applyUiOverrides(config: *AppConfig, ui_value: std.json.Value) void {
             log.warn("ui.companion_enabled must be a boolean when provided", .{});
         }
     }
-    if (ui_value.object.get("companion_character")) |character_value| {
-        if (character_value != .string) {
-            config.companion_character = .sprout;
-            log.warn("ui.companion_character must be a string when provided", .{});
-        } else if (CompanionCharacter.parse(character_value.string)) |character| {
-            config.companion_character = character;
+    if (ui_value.object.get("companion_match_theme_colors")) |match_value| {
+        if (match_value == .bool) {
+            config.companion_match_theme_colors = match_value.bool;
         } else {
-            config.companion_character = .sprout;
-            log.warn("ui.companion_character must be sprout, moss, or vireo", .{});
+            log.warn("ui.companion_match_theme_colors must be a boolean when provided", .{});
         }
     }
 }

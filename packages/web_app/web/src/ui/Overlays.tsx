@@ -4,6 +4,7 @@ import type { JSX } from 'solid-js'
 import { fetchRpc, unwrapResult } from '../lib/live'
 import { store } from '../lib/store'
 import { COMMANDS } from '../lib/commands'
+import { companionPrefs } from '../lib/companion_prefs'
 import { notifications } from '../lib/notify'
 import { viewportDiagnostics } from '../lib/pwa'
 import { openHistory } from './History'
@@ -356,6 +357,7 @@ export function Settings() {
               <Row label="Theme source" value={theme()?.source ?? '…'} />
             </SettingsSection>
 
+            <CompanionAppearanceSettings />
             <MotionSettings />
             <WorkspaceSettings />
             <CommitMessageSettings />
@@ -453,6 +455,51 @@ function PairedDevicesSettings() {
         <Show when={devices.revokeError()}><p role="alert" class="mt-2 text-[var(--warning)]">{devices.revokeError()}</p></Show>
       </SettingsSection>
     </Show>
+  )
+}
+
+/// Settings › Appearance › Companions: the two global companion prefs.
+function CompanionAppearanceSettings() {
+  const rows = [
+    {
+      id: 'settings-companion-colors',
+      label: 'Match companion colors to theme',
+      help: 'When on, companions set to Auto recolor with your theme. When off, every companion uses its Original colors unless you set a color for it.',
+      checked: companionPrefs.matchThemeColors,
+      set: companionPrefs.setMatchThemeColors,
+    },
+    {
+      id: 'settings-companion-motion',
+      label: 'Reduce companion motion',
+      help: "Still poses instead of animations. Also follows the system's reduced-motion setting.",
+      checked: companionPrefs.reduceMotion,
+      set: companionPrefs.setReduceMotion,
+    },
+  ]
+  return (
+    <SettingsSection title="Companions" note="Stored in this browser. Per companion: Edit › Appearance.">
+      <div class="companion-ui">
+        <For each={rows}>
+          {(row) => (
+            <div class="flex min-h-[44px] items-start justify-between gap-4 border-b border-[var(--border-muted)] py-2">
+              <div class="min-w-0">
+                <span id={`${row.id}-label`}>{row.label}</span>
+                <p id={`${row.id}-help`} class="mt-0.5 select-text text-[12px] leading-[1.45] text-[var(--text-muted)]">{row.help}</p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={row.checked()}
+                aria-labelledby={`${row.id}-label`}
+                aria-describedby={`${row.id}-help`}
+                class="settings-switch mt-0.5 shrink-0"
+                onClick={() => row.set(!row.checked())}
+              />
+            </div>
+          )}
+        </For>
+      </div>
+    </SettingsSection>
   )
 }
 

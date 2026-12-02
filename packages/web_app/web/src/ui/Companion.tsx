@@ -1,16 +1,24 @@
-import { For, Show, createEffect, createMemo, createRoot, createSignal, on, onCleanup, onMount, untrack } from 'solid-js'
+import {
+  For, Show, createEffect, createMemo, createRoot, createSignal, on, onCleanup, onMount, untrack, type JSX,
+} from 'solid-js'
 
 import {
-  CHARACTER_INFO, COMPANION_CHARACTERS, COMPANION_SUGGESTIONS, MAX_COMPANIONS, NAME_MAX_BYTES,
-  activeCompanion, addCompanion, cleanCompanionName, companionPose, companionStatusLine, crewStatusPill,
-  parseCrewLinks, parseRosterSnapshot, patchCompanion, removeCompanion, saveRoster, selectCompanion,
-  withDefaultCompanion,
-  type Companion, type CompanionCharacter, type CrewLink, type PillTone, type Roster, type RosterSnapshot,
+  AUTONOMY_INFO, COMPANION_AUTONOMY, COMPANION_SUGGESTIONS, MAX_COMPANIONS, NAME_MAX_BYTES,
+  activeCompanion, applyCompanion, applyDelete, cleanCompanionName, companionErrorText, companionState,
+  companionStatusLine, createCompanion, crewStatusPill, deleteCompanion, diffPatch, newConversation, parseCompanionList,
+  parseCrewLinks, scopeSummary, setActiveCompanion, suggestName, updateCompanion,
+  type Companion, type CompanionAutonomy, type CompanionPatch, type CompanionScope, type CompanionsSnapshot,
+  type CrewLink, type PillTone,
 } from '../lib/companion'
+import { companionPrefs } from '../lib/companion_prefs'
+import {
+  COLOR_SWATCHES, COMPANION_LOOKS, CUBBY_SHAPES, DEFAULT_LOOK, DEFAULT_SHAPE, LOOK_LABELS, SHAPE_LABELS,
+  effectiveColor, type CompanionLook, type CubbyShape,
+} from '../lib/companionLooks'
 import { composerEnterShouldSubmit } from '../lib/composer_input'
 import { modelOptionsFor } from '../lib/models'
 import { store } from '../lib/store'
-import type { LivePane, Message, RpcEnvelope } from '../lib/types'
+import type { Message, RpcEnvelope } from '../lib/types'
 import { providerLabel } from '../lib/web_actions'
 import { ApprovalCard, TranscriptRow } from './ChatPane'
 import { CompanionAvatar } from './CompanionAvatar'
@@ -18,9 +26,10 @@ import { Icon, Spinner } from './Icons'
 import { containModalFocus } from './Overlays'
 
 const BRAIN_PROVIDERS = ['codex', 'claude', 'cursor', 'opencode', 'pi', 'fx', 'grok', 'antigravity', 'muse'] as const
-/// Roster polling: often while the panel is open, slowly for the dock.
-const POLL_MS = 5000
-const DOCK_POLL_EVERY = 6
+/// Live updates arrive on the `companions` journal topic; this slow poll only
+/// covers missed notifications (and daemons that do not publish the topic).
+const POLL_MS = 15000
+const DOCK_POLL_EVERY = 4
 const CONVERSATION_WINDOW = 50
 
 /// User edits ride the interactive HTTP path; polling shares the websocket.
@@ -29,38 +38,40 @@ const pollCall = (method: string, params: unknown): Promise<RpcEnvelope> => stor
 const sameJson = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 const errorText = (error: unknown, fallback: string) => (error instanceof Error ? error.message : fallback)
 
-/// Older daemons (or paired scopes without chat:read) cannot serve the roster.
+/// Older daemons (or paired scopes without chat:read) cannot serve companions.
 const UNAVAILABLE_CODES = new Set(['unknown_method', 'method_not_found', 'forbidden', 'insufficient_scope', 'capability_unavailable'])
 
+type PanelView = 'chat' | 'edit' | 'create'
+
 function createCompanionState() {
-  const [snapshot, setSnapshot] = createSignal<RosterSnapshot | null>(null, { equals: sameJson })
+  const [snapshot, setSnapshot] = createSignal<CompanionsSnapshot | null>(null, { equals: sameJson })
   const [unavailable, setUnavailable] = createSignal(false)
   const [loadError, setLoadError] = createSignal<string | null>(null)
   const [panelOpen, setPanelOpen] = createSignal(false)
-  const [view, setView] = createSignal<'chat' | 'settings'>('chat')
+  const [view, setView] = createSignal<PanelView>('chat')
   const [crew, setCrew] = createSignal<CrewLink[]>([], { equals: sameJson })
   const [saving, setSaving] = createSignal(false)
   let refreshing: Promise<void> | null = null
   let queue: Promise<unknown> = Promise.resolve()
 
-  const roster = (): Roster | null => snapshot()?.roster ?? null
-  const active = createMemo<Companion | null>(() => {
-    const current = roster()
-    return current ? activeCompanion(current) : null
-  }, null, { equals: sameJson })
+  const companions = () => snapshot()?.companions ?? []
+  const active = createMemo<Companion | null>(() => activeCompanion(snapshot()), null, { equals: sameJson })
+
+  /// The workspace holding a companion's thread (the Companions workspace).
+  const threadWorkspace = (row: Companion | null | undefined): string => (row?.thread_id ? row.workspace_id : '')
 
   /// Concurrent callers share one in-flight read.
   const refresh = (): Promise<void> => {
-    refreshing ??= readRoster().finally(() => { refreshing = null })
+    refreshing ??= readCompanions().finally(() => { refreshing = null })
     return refreshing
   }
-  const readRoster = async () => {
+  const readCompanions = async () => {
     try {
-      const response = await pollCall('companion.roster.get', {})
-      const next = parseRosterSnapshot(response)
+      const response = await pollCall('companion.list', {})
+      const next = parseCompanionList(response)
       if (!next) {
         if (UNAVAILABLE_CODES.has(response.error?.code ?? '')) setUnavailable(true)
-        setLoadError(response.error?.message ?? 'Could not load companions')
+        setLoadError(companionErrorText(response, 'Could not load companions'))
         return
       }
       setUnavailable(false)
@@ -71,72 +82,79 @@ function createCompanionState() {
     }
   }
 
-  /// Serialized optimistic-concurrency save; `edit` is re-applied after a
-  /// conflict so another client's save is never overwritten.
-  const save = (edit: (roster: Roster) => Roster | null): Promise<boolean> => {
-    const run = queue.then(async () => {
+  /// Serialized mutation; the result is applied locally, then confirmed by a
+  /// fresh `companion.list` (the `companions` topic would bring it anyway).
+  const mutate = <T,>(run: () => Promise<T>, apply?: (current: CompanionsSnapshot, result: T) => CompanionsSnapshot): Promise<T | null> => {
+    const job = queue.then(async () => {
       setSaving(true)
       try {
-        let current = snapshot()
-        if (!current) {
-          await refresh()
-          current = snapshot()
-        }
-        if (!current) throw new Error(loadError() ?? 'Companions are unavailable')
-        setSnapshot(await saveRoster(call, current, edit))
-        return true
+        const result = await run()
+        const current = snapshot()
+        if (current && apply) setSnapshot(apply(current, result))
+        void refresh()
+        return result
       } catch (error) {
         store.setNotice(errorText(error, 'Could not save companions'))
         void refresh()
-        return false
+        return null
       } finally {
         setSaving(false)
       }
     })
-    queue = run.catch(() => {})
-    return run
+    queue = job.catch(() => {})
+    return job
   }
+
+  const select = (id: string) => {
+    if (snapshot()?.active_id === id) return Promise.resolve(null)
+    return mutate(() => setActiveCompanion(call, id), (current, result) => ({ ...current, active_id: result.active_id }))
+  }
+  const update = (id: string, patch: CompanionPatch) =>
+    mutate(() => updateCompanion(call, id, patch), (current, result) => applyCompanion(current, result.revision, result.companion))
+  const startNewConversation = (id: string) =>
+    mutate(() => newConversation(call, id), (current, result) => applyCompanion(current, result.revision, result.companion))
+  const remove = (id: string) =>
+    mutate(() => deleteCompanion(call, id), (current, result) => applyDelete(current, result.revision, id))
 
   const refreshCrew = async () => {
     const companion = active()
-    if (!companion?.thread_id || !companion.home_workspace_id) {
+    const workspace_id = threadWorkspace(companion)
+    if (!companion?.thread_id || !workspace_id) {
       setCrew([])
       return
     }
     try {
-      const response = await pollCall('chat.links.list', {
-        workspace_id: companion.home_workspace_id,
-        parent_thread_id: companion.thread_id,
-      })
+      const response = await pollCall('chat.links.list', { workspace_id, parent_thread_id: companion.thread_id })
       if (!response.error && response.ok !== false) setCrew(parseCrewLinks(response))
     } catch {
       // Keep the last crew until the connection recovers.
     }
   }
 
-  // Roster threads never become canvas panes; the panel renders them.
+  // Companion threads never become canvas panes; the panel renders them.
   createEffect(() => {
-    const companions = roster()?.companions ?? []
-    untrack(() => store.setCompanionThreads(companions.map((row) => ({ workspace_id: row.home_workspace_id, thread_id: row.thread_id }))))
+    const threads = companions().map((row) => ({ workspace_id: threadWorkspace(row), thread_id: row.thread_id }))
+    untrack(() => store.setCompanionThreads(threads))
   })
   // Only the open panel streams the active companion's conversation.
   createEffect(() => {
     const companion = active()
     const open = panelOpen()
-    untrack(() => store.setCompanionTarget(open && companion?.thread_id
-      ? { workspace_id: companion.home_workspace_id, thread_id: companion.thread_id }
+    const workspace_id = threadWorkspace(companion)
+    untrack(() => store.setCompanionTarget(open && companion?.thread_id && workspace_id
+      ? { workspace_id, thread_id: companion.thread_id }
       : null))
   })
   createEffect(on(() => active()?.id, () => { setCrew([]); if (panelOpen()) void refreshCrew() }, { defer: true }))
+  // Live updates: every companion mutation is published on the `companions` topic.
+  createEffect(on(store.companionsRevision, () => { void refresh() }, { defer: true }))
 
-  const defaultHome = () => store.workspace()?.workspace_id ?? store.workspaces()[0]?.workspace_id ?? ''
-
-  const open = async (target: 'chat' | 'settings' = 'chat') => {
+  const open = async (target: PanelView = 'chat') => {
     setView(target)
     setPanelOpen(true)
     if (!snapshot()) await refresh()
-    // First use: an empty machine roster gets a default Sprout.
-    if (snapshot() && roster()?.companions.length === 0) await save((current) => withDefaultCompanion(current, defaultHome()))
+    // First use: no companions yet, so meet one.
+    if (snapshot() && companions().length === 0) setView('create')
     void refreshCrew()
   }
   const close = () => {
@@ -144,40 +162,9 @@ function createCompanionState() {
     setView('chat')
   }
 
-  /// Resolves the active companion's chat, creating and binding its thread on
-  /// first send (home workspace, else the first workspace).
-  const ensureThread = async (): Promise<LivePane | null> => {
-    const companion = active()
-    if (!companion) return null
-    if (companion.thread_id) return store.companionPane()
-    const workspaces = store.workspaces()
-    const home = workspaces.find((row) => row.workspace_id === companion.home_workspace_id) ?? workspaces[0]
-    if (!home) {
-      store.setNotice('Add a workspace so your companion has somewhere to work.')
-      return null
-    }
-    const thread_id = await store.createCompanionThread(home.workspace_id, {
-      title: companion.name,
-      provider: companion.provider || home.provider || 'codex',
-      model: companion.model || null,
-    })
-    if (!thread_id) return null
-    const saved = await save((current) => {
-      const fresh = current.companions.find((row) => row.id === companion.id)
-      // Another client bound a thread first: keep theirs.
-      if (!fresh || fresh.thread_id) return null
-      return patchCompanion(current, companion.id, { home_workspace_id: home.workspace_id, thread_id })
-    })
-    if (!saved) return null
-    const bound = active()
-    if (!bound?.thread_id) return null
-    store.setCompanionTarget({ workspace_id: bound.home_workspace_id, thread_id: bound.thread_id })
-    return store.companionPane()
-  }
-
   return {
-    snapshot, roster, active, unavailable, loadError, panelOpen, view, setView, crew, saving,
-    refresh, refreshCrew, save, open, close, ensureThread, defaultHome,
+    snapshot, companions, active, unavailable, loadError, panelOpen, view, setView, crew, saving,
+    refresh, refreshCrew, mutate, select, update, startNewConversation, remove, open, close, threadWorkspace,
   }
 }
 
@@ -191,12 +178,12 @@ function usePresence() {
     needs,
     running,
     status: () => companionStatusLine({ needs: needs(), running: running() }),
-    pose: () => companionPose({ connected: store.connected(), needs: needs(), working: running() > 0 }),
+    state: () => companionState({ connected: store.connected(), needs: needs(), working: running() > 0 }),
   }
 }
 
-/// Mounted once by App: polls the roster (and crew while open) and renders
-/// the panel.
+/// Mounted once by App: keeps companions fresh (and the crew while open)
+/// and renders the panel.
 export function CompanionHost() {
   onMount(() => {
     let tick = 0
@@ -213,7 +200,7 @@ export function CompanionHost() {
     onCleanup(() => window.clearInterval(timer))
   })
   createEffect(on(store.connected, (connected) => {
-    if (connected && !companion.snapshot()) void companion.refresh()
+    if (connected) void companion.refresh()
   }))
   return (
     <Show when={companion.panelOpen()}>
@@ -229,8 +216,17 @@ export function CompanionDock(props: { variant: 'sidebar' | 'floating' | 'icon' 
   const presence = usePresence()
   const current = () => companion.active()
   const name = () => current()?.name ?? 'Companion'
-  const character = (): CompanionCharacter => current()?.character ?? 'sprout'
-  const label = () => `Open ${name()}: ${presence.status()}`
+  const status = () => (current() ? presence.status() : 'Meet your companion')
+  const label = () => `Open ${name()}: ${status()}`
+  const avatar = (size: string) => (
+    <CompanionAvatar
+      look={current()?.look ?? DEFAULT_LOOK}
+      shape={current()?.shape}
+      color={current()?.color}
+      state={presence.state()}
+      class={size}
+    />
+  )
   const badge = () => (
     <Show when={presence.needs() > 0}>
       <span class="grid h-[18px] min-w-[18px] place-items-center rounded-full bg-[var(--warning)] px-1 text-[10px] font-semibold text-black" aria-hidden="true">
@@ -245,20 +241,20 @@ export function CompanionDock(props: { variant: 'sidebar' | 'floating' | 'icon' 
         fallback={
           <button
             type="button"
-            class="relative grid h-10 w-10 place-items-center rounded-[8px] hover:bg-[var(--accent-hover)]"
+            class="relative grid h-10 w-10 place-items-center rounded-[8px] hover:bg-[var(--accent-hover)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
             aria-label={label()}
             aria-haspopup="dialog"
             aria-expanded={companion.panelOpen()}
             onClick={() => void companion.open()}
           >
-            <CompanionAvatar character={character()} pose={presence.pose()} class="h-7 w-7" />
+            {avatar('h-7 w-7')}
             <span class="absolute -top-0.5 -right-0.5">{badge()}</span>
           </button>
         }
       >
         <button
           type="button"
-          class={`flex min-w-0 items-center gap-2.5 rounded-[10px] border border-[var(--border-muted)] text-left hover:bg-[var(--accent-hover)] ${
+          class={`flex min-w-0 items-center gap-2.5 rounded-[10px] border border-[var(--border-muted)] text-left hover:bg-[var(--accent-hover)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] ${
             props.variant === 'floating'
               ? 'absolute bottom-3 left-14 z-20 hidden max-w-[16rem] bg-[var(--panel)] py-1.5 pr-3 pl-2 shadow-[0_6px_20px_rgba(0,0,0,0.35)] lg:flex'
               : 'w-full bg-[var(--panel-alt)] px-2.5 py-2'
@@ -271,11 +267,11 @@ export function CompanionDock(props: { variant: 'sidebar' | 'floating' | 'icon' 
             void companion.open()
           }}
         >
-          <CompanionAvatar character={character()} pose={presence.pose()} class="h-9 w-9" />
+          {avatar('h-9 w-9')}
           <span class="min-w-0 flex-1">
             <span class="block truncate text-[13px] font-medium text-[var(--text)]">{name()}</span>
             <span class={`block truncate text-[11.5px] ${presence.needs() > 0 ? 'text-[var(--warning)]' : 'text-[var(--text-subtle)]'}`}>
-              {presence.status()}
+              {status()}
             </span>
           </span>
           {badge()}
@@ -309,32 +305,32 @@ function brainLabel(provider: string | null | undefined, model: string | null | 
   return `${providerLabel(provider)} · ${modelName}`
 }
 
+const workspaceLabel = (id: string) => store.workspaces().find((row) => row.workspace_id === id)?.label
+
 function CompanionPanel() {
   let panel: HTMLElement | undefined
   let field: HTMLTextAreaElement | undefined
   containModalFocus(companion.panelOpen, () => panel, () => (companion.view() === 'chat' ? field : undefined))
   const presence = usePresence()
   const current = () => companion.active()
-  const companions = () => companion.roster()?.companions ?? []
+  const companions = () => companion.companions()
   const pane = () => store.companionPane()
   const brain = () => {
     const live = pane()
     return live ? brainLabel(live.provider, live.model) : brainLabel(current()?.provider, current()?.model)
   }
   const ownThread = (workspace_id: string, thread_id: string) =>
-    current()?.home_workspace_id === workspace_id && current()?.thread_id === thread_id
+    companion.threadWorkspace(current()) === workspace_id && current()?.thread_id === thread_id
   const needs = createMemo(() => store.needsYou().filter((row) => !ownThread(row.workspace_id, row.local_thread_id)))
+  const full = () => companions().length >= MAX_COMPANIONS
 
   const openChat = async (workspace_id: string, thread_id: string) => {
     const opened = await store.openChat(workspace_id, thread_id)
     if (opened && store.compact()) companion.close()
   }
-
-  const addNew = async () => {
-    const used = new Set(companions().map((row) => row.character))
-    const character = COMPANION_CHARACTERS.find((row) => !used.has(row)) ?? 'sprout'
-    const saved = await companion.save((roster) => addCompanion(roster, character, { home_workspace_id: companion.defaultHome() }))
-    if (saved) companion.setView('settings')
+  const back = () => {
+    if (companion.view() !== 'chat' && companions().length > 0) companion.setView('chat')
+    else companion.close()
   }
 
   return (
@@ -346,46 +342,58 @@ function CompanionPanel() {
         ref={(node) => { panel = node }}
         role="dialog"
         aria-modal="true"
-        aria-label={`Companion ${current()?.name ?? ''}`.trim()}
+        aria-label={companion.view() === 'create' ? 'New companion' : `Companion ${current()?.name ?? ''}`.trim()}
         tabindex="-1"
-        class="anim-menu flex h-full w-full flex-col border-l border-[var(--border-muted)] bg-[var(--panel)] pt-[var(--safe-top)] pb-[var(--safe-bottom)] shadow-[-8px_0_40px_rgba(0,0,0,0.45)] sm:w-[min(460px,100vw)]"
+        class="companion-ui anim-menu flex h-full w-full flex-col border-l border-[var(--border-muted)] bg-[var(--panel)] pt-[var(--safe-top)] pb-[var(--safe-bottom)] shadow-[-8px_0_40px_rgba(0,0,0,0.45)] sm:w-[min(480px,100vw)]"
         onClick={(event) => event.stopPropagation()}
         onKeyDown={(event) => {
           if (event.key !== 'Escape' || event.isComposing) return
           event.preventDefault()
           event.stopPropagation()
-          if (companion.view() === 'settings') companion.setView('chat')
-          else companion.close()
+          back()
         }}
       >
         <header class="flex shrink-0 items-center gap-3 border-b border-[var(--border-muted)] px-4 py-3">
-          <CompanionAvatar character={current()?.character ?? 'sprout'} pose={presence.pose()} class="h-12 w-12" />
-          <div class="min-w-0 flex-1">
-            <h2 class="truncate text-[16px] font-semibold">{current()?.name ?? 'Companion'}</h2>
-            <p class="truncate text-[12px] text-[var(--text-subtle)]" title="Brain">{brain()}</p>
-          </div>
-          <button
-            type="button"
-            class="grid h-10 w-10 place-items-center rounded-[7px] text-[var(--text-subtle)] hover:bg-[var(--accent-hover)] hover:text-white disabled:opacity-40 lg:h-8 lg:w-8"
-            aria-label="New companion"
-            title={companions().length >= MAX_COMPANIONS ? `Up to ${MAX_COMPANIONS} companions` : 'New companion'}
-            disabled={companion.saving() || companions().length >= MAX_COMPANIONS}
-            onClick={() => void addNew()}
+          <Show
+            when={companion.view() !== 'create' && current()}
+            fallback={<h2 class="min-w-0 flex-1 truncate text-[16px] font-semibold">New companion</h2>}
           >
-            <Icon name="plus" class="h-[18px] w-[18px]" />
-          </button>
+            {(row) => (
+              <>
+                <CompanionAvatar look={row().look} shape={row().shape} color={row().color} state={presence.state()} class="h-12 w-12" />
+                <div class="min-w-0 flex-1">
+                  <h2 class="truncate text-[16px] font-semibold">{row().name}</h2>
+                  <p class="truncate text-[12px] text-[var(--text-subtle)]" title="Brain">{brain()}</p>
+                </div>
+              </>
+            )}
+          </Show>
+          <Show when={companion.view() === 'chat'}>
+            <button
+              type="button"
+              class="grid h-10 w-10 place-items-center rounded-[7px] text-[var(--text-subtle)] hover:bg-[var(--accent-hover)] hover:text-[var(--text)] disabled:cursor-default disabled:opacity-40 lg:h-8 lg:w-8"
+              aria-label="New companion"
+              title={full() ? `Up to ${MAX_COMPANIONS} companions` : 'New companion'}
+              disabled={companion.saving() || full()}
+              onClick={() => companion.setView('create')}
+            >
+              <Icon name="plus" class="h-[18px] w-[18px]" />
+            </button>
+            <Show when={current()}>
+              <button
+                type="button"
+                class="grid h-10 w-10 place-items-center rounded-[7px] text-[var(--text-subtle)] hover:bg-[var(--accent-hover)] hover:text-[var(--text)] lg:h-8 lg:w-8"
+                aria-label={`Edit ${current()?.name ?? 'companion'}`}
+                title="Edit"
+                onClick={() => companion.setView('edit')}
+              >
+                <Icon name="settings" class="h-4 w-4" />
+              </button>
+            </Show>
+          </Show>
           <button
             type="button"
-            class={`grid h-10 w-10 place-items-center rounded-[7px] hover:bg-[var(--accent-hover)] hover:text-white lg:h-8 lg:w-8 ${companion.view() === 'settings' ? 'text-[var(--accent)]' : 'text-[var(--text-subtle)]'}`}
-            aria-label="Companion settings"
-            aria-pressed={companion.view() === 'settings'}
-            onClick={() => companion.setView(companion.view() === 'settings' ? 'chat' : 'settings')}
-          >
-            <Icon name="settings" class="h-4 w-4" />
-          </button>
-          <button
-            type="button"
-            class="grid h-10 w-10 place-items-center rounded-[7px] text-[var(--text-subtle)] hover:bg-[var(--accent-hover)] hover:text-white lg:h-8 lg:w-8"
+            class="grid h-10 w-10 place-items-center rounded-[7px] text-[var(--text-subtle)] hover:bg-[var(--accent-hover)] hover:text-[var(--text)] lg:h-8 lg:w-8"
             aria-label="Close companion"
             onClick={() => companion.close()}
           >
@@ -393,7 +401,7 @@ function CompanionPanel() {
           </button>
         </header>
 
-        <Show when={companions().length > 1}>
+        <Show when={companion.view() === 'chat' && companions().length > 1}>
           <div class="flex shrink-0 gap-1.5 overflow-x-auto border-b border-[var(--border-muted)] px-4 py-2 scrollbar-thin" role="group" aria-label="Switch companion">
             <For each={companions()}>
               {(row) => (
@@ -406,9 +414,9 @@ function CompanionPanel() {
                   }`}
                   aria-pressed={row.id === current()?.id}
                   disabled={companion.saving()}
-                  onClick={() => void companion.save((roster) => selectCompanion(roster, row.id))}
+                  onClick={() => void companion.select(row.id)}
                 >
-                  <CompanionAvatar character={row.character} pose="idle" class="h-5 w-5" />
+                  <CompanionAvatar look={row.look} shape={row.shape} color={row.color} state="idle" class="h-5 w-5" decorations={false} />
                   {row.name}
                 </button>
               )}
@@ -418,17 +426,20 @@ function CompanionPanel() {
 
         <Show when={companion.loadError() && !companion.snapshot()}>
           <div class="flex shrink-0 items-center gap-2 px-4 py-3 text-[13px] text-[var(--warning)]" role="alert">
-            <span class="min-w-0 flex-1">{companion.loadError()}</span>
+            <span class="min-w-0 flex-1 select-text">{companion.loadError()}</span>
             <button type="button" class="rounded-[7px] border border-[var(--border-muted)] px-2.5 py-1 text-[12px] text-[var(--text)] hover:bg-[var(--accent-hover)]" onClick={() => void companion.refresh()}>
               Retry
             </button>
           </div>
         </Show>
 
-        <Show
-          when={companion.view() === 'chat'}
-          fallback={<Show when={current()?.id} keyed>{(_id) => <CompanionSettings companion={current()!} />}</Show>}
-        >
+        <Show when={companion.view() === 'create'}>
+          <CompanionCreate onDone={() => companion.setView('chat')} onCancel={back} />
+        </Show>
+        <Show when={companion.view() === 'edit'}>
+          <Show when={current()?.id} keyed>{(_id) => <CompanionEdit companion={current()!} />}</Show>
+        </Show>
+        <Show when={companion.view() === 'chat'}>
           <Show when={needs().length > 0 || companion.crew().length > 0}>
             <div class="max-h-[38%] shrink-0 overflow-y-auto border-b border-[var(--border-muted)] px-4 py-2 scrollbar-thin">
               <Show when={needs().length > 0}>
@@ -469,7 +480,7 @@ function CompanionPanel() {
                           <span class="min-w-0 flex-1">
                             <span class="block truncate text-[13px]">{link.title}</span>
                             <span class="block truncate text-[11.5px] text-[var(--text-subtle)]">
-                              {store.workspaces().find((row) => row.workspace_id === link.workspace_id)?.label ?? link.workspace_id}
+                              {workspaceLabel(link.workspace_id) ?? link.workspace_id}
                               {link.provider ? ` · ${providerLabel(link.provider)}` : ''}
                               {link.summary ? ` · ${link.summary}` : ''}
                             </span>
@@ -540,14 +551,19 @@ function Conversation(props: { fieldRef: (node: HTMLTextAreaElement) => void }) 
     }
   }
 
+  /// The daemon creates each companion's thread with the companion, so a send
+  /// only waits for that thread to appear in the projection.
   const submit = async (text: string) => {
     const value = text.trim()
     if (!value || busy()) return
     setBusy(true)
     try {
-      const live = await companion.ensureThread()
+      const live = pane()
       if (!live) {
-        if (current()?.thread_id) store.setNotice('Still loading this conversation; try again in a moment.')
+        store.setNotice(current()?.thread_id
+          ? 'Still loading this conversation; try again in a moment.'
+          : 'This companion has no conversation yet; try again in a moment.')
+        void companion.refresh()
         return
       }
       pinned = true
@@ -560,11 +576,6 @@ function Conversation(props: { fieldRef: (node: HTMLTextAreaElement) => void }) 
       setBusy(false)
     }
   }
-
-  const startFresh = () => companion.save((roster) => {
-    const id = current()?.id
-    return id ? patchCompanion(roster, id, { thread_id: '' }) : null
-  })
 
   return (
     <>
@@ -583,8 +594,15 @@ function Conversation(props: { fieldRef: (node: HTMLTextAreaElement) => void }) 
             <button
               type="button"
               class="mt-3 rounded-full bg-[var(--panel-alt)] px-3 py-1.5 text-[12.5px] hover:bg-[var(--accent-hover)]"
-              disabled={companion.saving()}
-              onClick={() => void startFresh()}
+              onClick={() => void companion.refresh()}
+            >
+              Check again
+            </button>
+            <button
+              type="button"
+              class="mt-3 ml-2 rounded-full bg-[var(--panel-alt)] px-3 py-1.5 text-[12.5px] hover:bg-[var(--accent-hover)] disabled:cursor-default disabled:opacity-40"
+              disabled={companion.saving() || !current()}
+              onClick={() => { const id = current()?.id; if (id) void companion.startNewConversation(id) }}
             >
               Start a new conversation
             </button>
@@ -592,17 +610,23 @@ function Conversation(props: { fieldRef: (node: HTMLTextAreaElement) => void }) 
         }>
           <Show when={!empty()} fallback={
             <div class="flex flex-col items-center px-2 py-8 text-center">
-              <CompanionAvatar character={current()?.character ?? 'sprout'} pose="idle" class="h-20 w-20" />
-              <p class="mt-3 text-[17px] font-semibold">Hi, I'm {current()?.name ?? 'Sprout'}.</p>
-              <p class="mt-1 text-[12.5px] text-[var(--text-muted)]">
-                {CHARACTER_INFO[current()?.character ?? 'sprout'].tagline}
+              <CompanionAvatar
+                look={current()?.look ?? DEFAULT_LOOK}
+                shape={current()?.shape}
+                color={current()?.color}
+                state="idle"
+                class="h-20 w-20"
+              />
+              <p class="mt-3 select-text text-[17px] font-semibold">Hi, I'm {current()?.name ?? 'your companion'}.</p>
+              <p class="mt-1 select-text text-[12.5px] text-[var(--text-muted)]">
+                {AUTONOMY_INFO[current()?.autonomy ?? 'steady'].label} · {AUTONOMY_INFO[current()?.autonomy ?? 'steady'].detail}
               </p>
               <div class="mt-5 flex w-full flex-col gap-2">
                 <For each={COMPANION_SUGGESTIONS}>
                   {(suggestion) => (
                     <button
                       type="button"
-                      class="w-full rounded-[10px] border border-[var(--border-muted)] px-3 py-2.5 text-left text-[13px] hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                      class="w-full rounded-[10px] border border-[var(--border-muted)] px-3 py-2.5 text-left text-[13px] hover:bg-[var(--accent-hover)] disabled:cursor-default disabled:opacity-50"
                       disabled={busy() || !current()}
                       onClick={() => void submit(suggestion)}
                     >
@@ -666,7 +690,7 @@ function Conversation(props: { fieldRef: (node: HTMLTextAreaElement) => void }) 
           fallback={
             <button
               type="submit"
-              class="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-[var(--accent)] text-black disabled:opacity-40"
+              class="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-[var(--accent)] text-black disabled:cursor-default disabled:opacity-40"
               aria-label={working() ? 'Queue follow-up' : 'Send'}
               disabled={busy() || !draft().trim() || !current()}
             >
@@ -690,38 +714,523 @@ function Conversation(props: { fieldRef: (node: HTMLTextAreaElement) => void }) 
   )
 }
 
-function CompanionSettings(props: { companion: Companion }) {
-  const fieldClass = 'w-full rounded-[7px] border border-[var(--border-muted)] bg-[var(--chat-black)] px-2.5 py-2 text-[13.5px] text-[var(--text)] outline-none focus:border-[var(--accent)]'
+// ---- Shared form pieces -----------------------------------------------------
+
+const FIELD_CLASS = 'w-full rounded-[7px] border border-[var(--border-muted)] bg-[var(--chat-black)] px-2.5 py-2 text-[13.5px] text-[var(--text)] outline-none focus:border-[var(--accent)]'
+const LABEL_CLASS = 'block text-[12px] font-medium text-[var(--text-muted)]'
+const SECONDARY_BUTTON = 'min-h-[40px] rounded-[7px] border border-[var(--border-muted)] px-3 text-[13px] hover:bg-[var(--accent-hover)] disabled:cursor-default disabled:opacity-40'
+const PRIMARY_BUTTON = 'min-h-[40px] rounded-[7px] bg-[var(--accent)] px-4 text-[13px] font-medium text-black disabled:cursor-default disabled:opacity-40'
+
+/// A single-choice grid with a roving tab stop: Tab enters on the selected
+/// item, arrows (Up/Down by row), Home and End move and select.
+function RadioGrid<T extends string>(props: {
+  label: string
+  items: readonly T[]
+  value: T
+  columns: number
+  onChange: (value: T) => void
+  itemLabel: (item: T) => string
+  itemClass: (selected: boolean) => string
+  children: (item: T, selected: () => boolean) => JSX.Element
+  class?: string
+}) {
+  let root: HTMLDivElement | undefined
+  const move = (event: KeyboardEvent) => {
+    const index = Math.max(0, props.items.indexOf(props.value))
+    const last = props.items.length - 1
+    const next = (() => {
+      switch (event.key) {
+        case 'ArrowRight': return Math.min(last, index + 1)
+        case 'ArrowLeft': return Math.max(0, index - 1)
+        case 'ArrowDown': return Math.min(last, index + props.columns)
+        case 'ArrowUp': return Math.max(0, index - props.columns)
+        case 'Home': return 0
+        case 'End': return last
+        default: return null
+      }
+    })()
+    if (next === null) return
+    event.preventDefault()
+    event.stopPropagation()
+    props.onChange(props.items[next]!)
+    const button = root?.querySelectorAll<HTMLElement>('[role="radio"]')[next]
+    button?.focus()
+    button?.scrollIntoView({ block: 'nearest' })
+  }
+  return (
+    <div
+      ref={(node) => { root = node }}
+      role="radiogroup"
+      aria-label={props.label}
+      class={`grid gap-1.5 ${props.class ?? ''}`}
+      style={{ 'grid-template-columns': `repeat(${props.columns}, minmax(0, 1fr))` }}
+      onKeyDown={move}
+    >
+      <For each={props.items}>
+        {(item) => {
+          const selected = () => item === props.value
+          return (
+            <button
+              type="button"
+              role="radio"
+              aria-checked={selected()}
+              aria-label={props.itemLabel(item)}
+              tabindex={selected() ? 0 : -1}
+              class={props.itemClass(selected())}
+              onClick={() => props.onChange(item)}
+            >
+              {props.children(item, selected)}
+            </button>
+          )
+        }}
+      </For>
+    </div>
+  )
+}
+
+const pickerTile = (selected: boolean) =>
+  `flex flex-col items-center gap-0.5 rounded-[12px] border-2 px-1 pt-1.5 pb-1 text-[10.5px] text-[var(--text-subtle)] ${
+    selected ? 'border-[var(--accent)] bg-[var(--accent-wash)] text-[var(--text)]' : 'border-transparent hover:bg-[var(--accent-hover)]'
+  }`
+
+function LookGrid(props: { value: CompanionLook; shape: CubbyShape; color: string; columns?: number; onChange: (look: CompanionLook) => void }) {
+  return (
+    <RadioGrid
+      label="Look"
+      items={COMPANION_LOOKS}
+      value={props.value}
+      columns={props.columns ?? 5}
+      onChange={props.onChange}
+      itemLabel={(look) => LOOK_LABELS[look]}
+      itemClass={pickerTile}
+    >
+      {(look) => (
+        <>
+          <CompanionAvatar look={look} shape={look === 'cubby' ? props.shape : undefined} color={props.color} state="idle" class="h-11 w-11" still />
+          <span aria-hidden="true">{LOOK_LABELS[look]}</span>
+        </>
+      )}
+    </RadioGrid>
+  )
+}
+
+function BrainFields(props: { provider: string; model: string; onProvider: (value: string) => void; onModel: (value: string) => void; idPrefix: string }) {
+  createEffect(() => { if (props.provider) store.ensureProviderModels(props.provider) })
+  const models = createMemo(() => {
+    const id = props.provider
+    if (!id) return []
+    const options = (store.providerModels(id) ?? modelOptionsFor(id)).map((row) => ({ value: row.value, label: row.label }))
+    if (props.model && !options.some((row) => row.value === props.model)) options.unshift({ value: props.model, label: props.model })
+    return options
+  })
+  return (
+    <div class="grid grid-cols-2 gap-2">
+      <label class={LABEL_CLASS} for={`${props.idPrefix}-provider`}>
+        Brain
+        <select
+          id={`${props.idPrefix}-provider`}
+          class={`${FIELD_CLASS} mt-1 cursor-pointer`}
+          value={props.provider}
+          onChange={(event) => {
+            props.onProvider(event.currentTarget.value)
+            props.onModel('')
+          }}
+        >
+          <option value="">New-chat default</option>
+          <For each={[...BRAIN_PROVIDERS]}>{(row) => <option value={row}>{providerLabel(row)}</option>}</For>
+        </select>
+      </label>
+      <label class={LABEL_CLASS} for={`${props.idPrefix}-model`}>
+        Model
+        <select
+          id={`${props.idPrefix}-model`}
+          class={`${FIELD_CLASS} mt-1 cursor-pointer disabled:cursor-default`}
+          value={props.model}
+          disabled={!props.provider}
+          onChange={(event) => props.onModel(event.currentTarget.value)}
+        >
+          <option value="">Default</option>
+          <For each={models()}>{(row) => <option value={row.value}>{row.label}</option>}</For>
+        </select>
+      </label>
+    </div>
+  )
+}
+
+function AutonomyPicker(props: { value: CompanionAutonomy; onChange: (value: CompanionAutonomy) => void }) {
+  return (
+    <div class="mt-4">
+      <span class={LABEL_CLASS} id="companion-autonomy-label">How independent?</span>
+      <RadioGrid
+        label="How independent?"
+        items={COMPANION_AUTONOMY}
+        value={props.value}
+        columns={3}
+        class="mt-1"
+        onChange={props.onChange}
+        itemLabel={(row) => `${AUTONOMY_INFO[row].label}: ${AUTONOMY_INFO[row].detail}`}
+        itemClass={(selected) => `rounded-[10px] border px-2 py-2 text-left text-[11.5px] leading-snug ${
+          selected ? 'border-[var(--accent)] bg-[var(--accent-wash)] text-[var(--text)]' : 'border-[var(--border-muted)] text-[var(--text-muted)] hover:bg-[var(--accent-hover)]'
+        }`}
+      >
+        {(row) => (
+          <>
+            <b class="block text-[12.5px] text-[var(--text)]">{AUTONOMY_INFO[row].label}</b>
+            {AUTONOMY_INFO[row].detail}
+          </>
+        )}
+      </RadioGrid>
+    </div>
+  )
+}
+
+/// "Auto · follows theme" style summary of a stored color.
+function colorSummary(color: string): string {
+  if (color === 'auto') return companionPrefs.matchThemeColors() ? 'Auto · follows theme' : 'Auto · Original (theme matching off)'
+  if (color === 'original') return 'Original colors'
+  return `Custom ${color}`
+}
+
+function appearanceSummary(look: CompanionLook, shape: CubbyShape, color: string): string {
+  return [LOOK_LABELS[look], look === 'cubby' ? SHAPE_LABELS[shape] : null, colorSummary(color)].filter(Boolean).join(' · ')
+}
+
+// ---- Appearance sheet ---------------------------------------------------------
+
+export interface Appearance {
+  look: CompanionLook
+  shape: CubbyShape
+  color: string
+}
+
+const SWATCH_NAMES: Record<string, string> = {
+  '#f4f4f4': 'White', '#8b5a2b': 'Brown', '#ff3b3b': 'Red', '#ff6a00': 'Orange', '#ff9f0a': 'Amber', '#ffd60a': 'Yellow',
+  '#00c46a': 'Green', '#00b8a9': 'Teal', '#0a84ff': 'Blue', '#8e5cf7': 'Purple', '#ff3ea5': 'Pink', '#8e8e93': 'Gray',
+}
+const COLOR_CHOICES: readonly string[] = ['auto', 'original', ...COLOR_SWATCHES]
+const colorChoiceLabel = (color: string) =>
+  color === 'auto' ? 'Auto, follows your theme (default)' : color === 'original' ? 'Original Verde colors' : `${SWATCH_NAMES[color] ?? 'Custom'} ${color}`
+
+type AppearanceTab = 'look' | 'shape' | 'color'
+
+/// Edit › Appearance: Look / Shape (Cubby only) / Color, with a live preview.
+/// Changes stay local until Done; Escape or Back discards them.
+function AppearanceSheet(props: { name: string; value: Appearance; onDone: (value: Appearance) => void; onCancel: () => void }) {
+  let root: HTMLDivElement | undefined
+  const [look, setLook] = createSignal<CompanionLook>(props.value.look)
+  const [shape, setShape] = createSignal<CubbyShape>(props.value.shape)
+  const [color, setColor] = createSignal(props.value.color)
+  const [tab, setTab] = createSignal<AppearanceTab>(props.value.look === 'cubby' ? 'shape' : 'look')
+  const tabs = createMemo<AppearanceTab[]>(() => (look() === 'cubby' ? ['look', 'shape', 'color'] : ['look', 'color']))
+  // Leaving Cubby hides the Shape tab.
+  createEffect(() => { if (look() !== 'cubby' && tab() === 'shape') setTab('look') })
+  const preview = () => effectiveColor(color(), companionPrefs.matchThemeColors())
+  onMount(() => queueMicrotask(() => root?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus()))
+
+  const tabKeys = (event: KeyboardEvent) => {
+    const list = tabs()
+    const index = list.indexOf(tab())
+    const next = event.key === 'ArrowRight' ? (index + 1) % list.length
+      : event.key === 'ArrowLeft' ? (index - 1 + list.length) % list.length
+        : event.key === 'Home' ? 0 : event.key === 'End' ? list.length - 1 : -1
+    if (next < 0) return
+    event.preventDefault()
+    setTab(list[next]!)
+    root?.querySelector<HTMLElement>(`#companion-appearance-tab-${list[next]}`)?.focus()
+  }
+
+  return (
+    <div
+      ref={(node) => { root = node }}
+      class="min-h-0 flex-1 overflow-y-auto px-4 py-3 scrollbar-thin"
+      role="group"
+      aria-label={`Appearance for ${props.name}`}
+      onKeyDown={(event) => {
+        if (event.key !== 'Escape' || event.isComposing) return
+        event.preventDefault()
+        event.stopPropagation()
+        props.onCancel()
+      }}
+    >
+      <div class="flex items-center justify-between gap-2">
+        <button type="button" class="grid h-9 w-9 place-items-center rounded-[7px] text-[var(--text-muted)] hover:bg-[var(--accent-hover)]" aria-label="Back without changing" onClick={() => props.onCancel()}>
+          <Icon name="chevron" class="h-5 w-5 rotate-180" />
+        </button>
+        <h3 class="text-[15px] font-semibold">Appearance</h3>
+        <button
+          type="button"
+          class="rounded-full bg-[var(--text)] px-3.5 py-1.5 text-[13px] font-bold text-[var(--chat-black)]"
+          onClick={() => props.onDone({ look: look(), shape: look() === 'cubby' ? shape() : DEFAULT_SHAPE, color: color() })}
+        >
+          Done
+        </button>
+      </div>
+
+      <div class="mt-2 flex justify-center gap-1.5" role="tablist" aria-label="Appearance" onKeyDown={tabKeys}>
+        <For each={tabs()}>
+          {(row) => (
+            <button
+              type="button"
+              role="tab"
+              id={`companion-appearance-tab-${row}`}
+              aria-selected={tab() === row}
+              aria-controls="companion-appearance-panel"
+              tabindex={tab() === row ? 0 : -1}
+              class={`rounded-full px-3.5 py-1 text-[13px] ${tab() === row ? 'bg-[var(--panel-muted)] font-semibold text-[var(--text)]' : 'text-[var(--text-muted)] hover:text-[var(--text)]'}`}
+              onClick={() => setTab(row)}
+            >
+              {row[0]!.toUpperCase() + row.slice(1)}
+            </button>
+          )}
+        </For>
+      </div>
+
+      <div class="flex justify-center pt-3 pb-2">
+        <CompanionAvatar look={look()} shape={shape()} color={color()} state="idle" class="h-[120px] w-[120px]" label={`${props.name} preview`} />
+      </div>
+      <p class="mb-3 select-text text-center text-[12px] text-[var(--text-subtle)]">{appearanceSummary(look(), shape(), color())}</p>
+
+      <div id="companion-appearance-panel" role="tabpanel" aria-labelledby={`companion-appearance-tab-${tab()}`} class="rounded-[16px] bg-[var(--chat-black)] p-3">
+        <Show when={tab() === 'look'}>
+          <LookGrid value={look()} shape={shape()} color={preview()} onChange={(next) => setLook(next)} />
+        </Show>
+        <Show when={tab() === 'shape'}>
+          <RadioGrid
+            label="Shape"
+            items={CUBBY_SHAPES}
+            value={shape()}
+            columns={5}
+            onChange={setShape}
+            itemLabel={(row) => SHAPE_LABELS[row]}
+            itemClass={pickerTile}
+          >
+            {(row) => (
+              <>
+                <CompanionAvatar look="cubby" shape={row} color={preview()} state="idle" class="h-11 w-11" still />
+                <span aria-hidden="true">{SHAPE_LABELS[row]}</span>
+              </>
+            )}
+          </RadioGrid>
+        </Show>
+        <Show when={tab() === 'color'}>
+          <p class="mb-2 select-text text-[11.5px] text-[var(--text-subtle)]">
+            Auto follows your theme{companionPrefs.matchThemeColors() ? '' : ' (theme matching is off in Settings, so Auto uses Original)'}. Original keeps Verde's colors.
+          </p>
+          <RadioGrid
+            label="Color"
+            items={COLOR_CHOICES}
+            value={color()}
+            columns={7}
+            class="justify-items-center gap-y-2.5"
+            onChange={setColor}
+            itemLabel={colorChoiceLabel}
+            itemClass={(selected) => `cmp-swatch grid h-8 w-8 place-items-center rounded-full text-[10px] font-extrabold outline-offset-[3px] ${selected ? 'outline-2 outline-[var(--text-muted)]' : ''}`}
+          >
+            {(row) => (
+              <span
+                class="grid h-full w-full place-items-center rounded-full"
+                style={{
+                  background: row === 'auto'
+                    ? 'conic-gradient(var(--accent) 0 25%, var(--warning) 0 50%, var(--danger) 0 75%, var(--blue, #5aa9ff) 0)'
+                    : row === 'original' ? 'conic-gradient(#50c878 0 50%, #fbbf24 0)' : row,
+                  color: row === 'auto' ? '#fff' : '#111',
+                  'text-shadow': row === 'auto' ? '0 1px 2px #000' : undefined,
+                }}
+                title={colorChoiceLabel(row)}
+              >
+                {row === 'auto' ? 'A' : row === 'original' ? 'O' : ''}
+              </span>
+            )}
+          </RadioGrid>
+          <button
+            type="button"
+            class="mt-3 text-[13px] text-[var(--accent)] hover:underline disabled:cursor-default disabled:opacity-50 disabled:no-underline"
+            disabled={color() === 'auto'}
+            onClick={() => setColor('auto')}
+          >
+            Reset to default (Auto)
+          </button>
+        </Show>
+      </div>
+      <Show when={look() !== 'cubby'}>
+        <p class="mt-2 text-[11.5px] text-[var(--text-subtle)]">Shapes are only offered for the Cubby look.</p>
+      </Show>
+    </div>
+  )
+}
+
+/// The avatar preview plus a button that opens the Appearance sheet.
+function AppearanceButton(props: { appearance: Appearance; name: string; onOpen: () => void; ref?: (node: HTMLButtonElement) => void }) {
+  return (
+    <button
+      type="button"
+      ref={(node) => props.ref?.(node)}
+      class="mt-1 flex w-full items-center gap-3 rounded-[10px] border border-[var(--border-muted)] px-3 py-2 text-left hover:bg-[var(--accent-hover)]"
+      aria-label={`Appearance: ${appearanceSummary(props.appearance.look, props.appearance.shape, props.appearance.color)}. Change`}
+      onClick={() => props.onOpen()}
+    >
+      <CompanionAvatar look={props.appearance.look} shape={props.appearance.shape} color={props.appearance.color} state="idle" class="h-12 w-12" />
+      <span class="min-w-0 flex-1">
+        <span class="block text-[13px] text-[var(--text)]">Appearance</span>
+        <span class="block truncate text-[11.5px] text-[var(--text-subtle)]">
+          {appearanceSummary(props.appearance.look, props.appearance.shape, props.appearance.color)}
+        </span>
+      </span>
+      <Icon name="chevron" class="h-4 w-4 text-[var(--text-subtle)]" />
+    </button>
+  )
+}
+
+// ---- Create -------------------------------------------------------------------
+
+function CompanionCreate(props: { onDone: () => void; onCancel: () => void }) {
+  let nameField: HTMLInputElement | undefined
+  let appearanceButton: HTMLButtonElement | undefined
+  const taken = () => companion.companions().map((row) => row.name)
+  let seed = Math.floor(Math.random() * 1000)
+  const [name, setName] = createSignal(suggestName(taken(), seed))
+  const [appearance, setAppearance] = createSignal<Appearance>({ look: DEFAULT_LOOK, shape: DEFAULT_SHAPE, color: 'auto' })
+  const [provider, setProvider] = createSignal('')
+  const [model, setModel] = createSignal('')
+  const [autonomy, setAutonomy] = createSignal<CompanionAutonomy>('steady')
+  const [sheet, setSheet] = createSignal(false)
+  const cleaned = () => cleanCompanionName(name())
+  const duplicate = () => taken().some((row) => row.toLowerCase() === cleaned().toLowerCase())
+  const full = () => companion.companions().length >= MAX_COMPANIONS
+
+  onMount(() => queueMicrotask(() => nameField?.focus()))
+  const closeSheet = () => {
+    setSheet(false)
+    queueMicrotask(() => appearanceButton?.focus())
+  }
+
+  const submit = async () => {
+    if (!cleaned() || duplicate() || full()) return
+    const result = await companion.mutate(
+      () => createCompanion(call, {
+        name: cleaned(), ...appearance(), autonomy: autonomy(), provider: provider(), model: model(),
+      }),
+      (current, created) => applyCompanion(current, created.revision, created.companion),
+    )
+    if (!result) return
+    await companion.select(result.companion.id)
+    props.onDone()
+  }
+
+  return (
+    <Show
+      when={!sheet()}
+      fallback={<AppearanceSheet name={cleaned() || 'New companion'} value={appearance()} onCancel={closeSheet} onDone={(value) => { setAppearance(value); closeSheet() }} />}
+    >
+      <form
+        class="min-h-0 flex-1 overflow-y-auto px-4 py-4 scrollbar-thin"
+        onSubmit={(event) => {
+          event.preventDefault()
+          void submit()
+        }}
+      >
+        <p class="select-text text-[12px] text-[var(--text-subtle)]">Lives in Companions · works across all your workspaces.</p>
+
+        <span class={`${LABEL_CLASS} mt-3`}>Pick a look</span>
+        <div class="mt-1">
+          <LookGrid
+            value={appearance().look}
+            shape={appearance().shape}
+            color={effectiveColor(appearance().color, companionPrefs.matchThemeColors())}
+            onChange={(look) => setAppearance((prev) => ({ ...prev, look }))}
+          />
+        </div>
+        <AppearanceButton appearance={appearance()} name={cleaned()} ref={(node) => { appearanceButton = node }} onOpen={() => setSheet(true)} />
+
+        <label class={`${LABEL_CLASS} mt-4`} for="companion-create-name">Name it</label>
+        <div class="mt-1 flex gap-2">
+          <input
+            id="companion-create-name"
+            ref={(node) => { nameField = node }}
+            class={FIELD_CLASS}
+            value={name()}
+            maxLength={NAME_MAX_BYTES}
+            autocomplete="off"
+            aria-invalid={duplicate() || !cleaned()}
+            aria-describedby="companion-create-name-help"
+            onInput={(event) => setName(event.currentTarget.value)}
+          />
+          <button
+            type="button"
+            class={`${SECONDARY_BUTTON} shrink-0`}
+            aria-label="Suggest a name"
+            title="Suggest a name"
+            onClick={() => { seed += 1; setName(suggestName(taken(), seed)) }}
+          >
+            <span aria-hidden="true">🎲</span>
+          </button>
+        </div>
+        <p id="companion-create-name-help" class={`mt-1 text-[12px] ${duplicate() ? 'text-[var(--warning)]' : 'text-[var(--text-subtle)]'}`}>
+          {duplicate() ? 'Another companion already has that name.' : `The name everyone sees. "${LOOK_LABELS[appearance().look]}" is just the look.`}
+        </p>
+
+        <div class="mt-4">
+          <BrainFields idPrefix="companion-create" provider={provider()} model={model()} onProvider={setProvider} onModel={setModel} />
+        </div>
+        <AutonomyPicker value={autonomy()} onChange={setAutonomy} />
+
+        <div class="mt-5 flex flex-wrap items-center justify-end gap-2">
+          <button type="button" class={SECONDARY_BUTTON} onClick={() => props.onCancel()}>Cancel</button>
+          <button
+            type="submit"
+            class={PRIMARY_BUTTON}
+            disabled={companion.saving() || !cleaned() || duplicate() || full()}
+            title={full() ? `Up to ${MAX_COMPANIONS} companions` : undefined}
+          >
+            Meet {cleaned() || 'your companion'} →
+          </button>
+        </div>
+      </form>
+    </Show>
+  )
+}
+
+// ---- Edit -------------------------------------------------------------------
+
+function CompanionEdit(props: { companion: Companion }) {
+  let appearanceButton: HTMLButtonElement | undefined
   const [name, setName] = createSignal(props.companion.name)
-  const [character, setCharacter] = createSignal<CompanionCharacter>(props.companion.character)
+  const [appearance, setAppearance] = createSignal<Appearance>({
+    look: props.companion.look, shape: props.companion.shape, color: props.companion.color,
+  })
   const [orders, setOrders] = createSignal(props.companion.orders)
   const [provider, setProvider] = createSignal(props.companion.provider)
   const [model, setModel] = createSignal(props.companion.model)
+  const [autonomy, setAutonomy] = createSignal<CompanionAutonomy>(props.companion.autonomy)
+  const [scope, setScope] = createSignal<CompanionScope>(props.companion.scope)
+  const [scopeIds, setScopeIds] = createSignal<string[]>(props.companion.scope_workspace_ids)
+  const [sheet, setSheet] = createSignal(false)
   const [confirmRemove, setConfirmRemove] = createSignal(false)
-  const companions = () => companion.roster()?.companions ?? []
 
-  createEffect(() => { if (provider()) store.ensureProviderModels(provider()) })
-  const models = createMemo(() => {
-    const id = provider()
-    if (!id) return []
-    const options = (store.providerModels(id) ?? modelOptionsFor(id)).map((row) => ({ value: row.value, label: row.label }))
-    if (model() && !options.some((row) => row.value === model())) options.unshift({ value: model(), label: model() })
-    return options
-  })
   const cleanedName = () => cleanCompanionName(name())
-  const dirty = () =>
-    cleanedName() !== props.companion.name || character() !== props.companion.character ||
-    orders().trim() !== props.companion.orders || provider() !== props.companion.provider || model() !== props.companion.model
+  const ownWorkspace = () => companion.threadWorkspace(props.companion)
+  const reachable = createMemo(() => store.workspaces().filter((row) => !row.archived && row.workspace_id !== ownWorkspace()))
+  const patch = createMemo(() => diffPatch(props.companion, {
+    name: name(), ...appearance(), orders: orders(), provider: provider(), model: model(), autonomy: autonomy(),
+    scope: scope(), scope_workspace_ids: scopeIds(),
+  }))
+  const scopeInvalid = () => scope() === 'selected' && scopeIds().length === 0
+  const toggleWorkspace = (id: string, on: boolean) =>
+    setScopeIds((prev) => (on ? [...new Set([...prev, id])] : prev.filter((row) => row !== id)))
+  const closeSheet = () => {
+    setSheet(false)
+    queueMicrotask(() => appearanceButton?.focus())
+  }
 
   const saveChanges = async () => {
+    const changes = patch()
     if (!cleanedName()) {
       store.setNotice('Give your companion a name.')
       return
     }
-    const brainChanged = provider() !== props.companion.provider || model() !== props.companion.model
-    const saved = await companion.save((roster) => patchCompanion(roster, props.companion.id, {
-      name: name(), character: character(), orders: orders(), provider: provider(), model: model(),
-    }))
+    if (!changes || scopeInvalid()) return
+    const brainChanged = changes.provider !== undefined || changes.model !== undefined
+    const saved = await companion.update(props.companion.id, changes)
     // The live thread owns the brain of an existing conversation; carry the
     // change over when it is idle so the next turn uses it.
     const live = store.companionPane()
@@ -732,151 +1241,155 @@ function CompanionSettings(props: { companion: Companion }) {
   }
 
   return (
-    <form
-      class="min-h-0 flex-1 overflow-y-auto px-4 py-4 scrollbar-thin"
-      onSubmit={(event) => {
-        event.preventDefault()
-        void saveChanges()
-      }}
+    <Show
+      when={!sheet()}
+      fallback={<AppearanceSheet name={cleanedName() || props.companion.name} value={appearance()} onCancel={closeSheet} onDone={(value) => { setAppearance(value); closeSheet() }} />}
     >
-      <label class="block text-[12px] font-medium text-[var(--text-muted)]" for="companion-name">Name</label>
-      <input
-        id="companion-name"
-        class={`${fieldClass} mt-1`}
-        value={name()}
-        maxLength={NAME_MAX_BYTES}
-        autocomplete="off"
-        onInput={(event) => setName(event.currentTarget.value)}
-      />
+      <form
+        class="min-h-0 flex-1 overflow-y-auto px-4 py-4 scrollbar-thin"
+        onSubmit={(event) => {
+          event.preventDefault()
+          void saveChanges()
+        }}
+      >
+        <label class={LABEL_CLASS} for="companion-name">Name</label>
+        <input
+          id="companion-name"
+          class={`${FIELD_CLASS} mt-1`}
+          value={name()}
+          maxLength={NAME_MAX_BYTES}
+          autocomplete="off"
+          onInput={(event) => setName(event.currentTarget.value)}
+        />
 
-      <fieldset class="mt-4">
-        <legend class="text-[12px] font-medium text-[var(--text-muted)]">Character</legend>
-        <div class="mt-1 grid grid-cols-3 gap-2" role="radiogroup" aria-label="Character">
-          <For each={COMPANION_CHARACTERS}>
-            {(row) => (
+        <span class={`${LABEL_CLASS} mt-4`}>Appearance</span>
+        <AppearanceButton appearance={appearance()} name={cleanedName()} ref={(node) => { appearanceButton = node }} onOpen={() => setSheet(true)} />
+
+        <fieldset class="mt-4">
+          <legend class={LABEL_CLASS}>Works across</legend>
+          <RadioGrid
+            label="Works across"
+            items={['all', 'selected'] as const}
+            value={scope()}
+            columns={2}
+            class="mt-1"
+            onChange={(value) => setScope(value)}
+            itemLabel={(row) => (row === 'all' ? 'All workspaces, new ones too' : 'Only selected workspaces')}
+            itemClass={(selected) => `flex items-center gap-2 rounded-[8px] border px-2.5 py-2 text-left text-[13px] ${
+              selected ? 'border-[var(--accent)] bg-[var(--accent-wash)] text-[var(--text)]' : 'border-[var(--border-muted)] text-[var(--text-muted)] hover:bg-[var(--accent-hover)]'
+            }`}
+          >
+            {(row, selected) => (
+              <>
+                <span class={`grid h-3.5 w-3.5 shrink-0 place-items-center rounded-full border ${selected() ? 'border-[var(--accent)]' : 'border-[var(--text-subtle)]'}`} aria-hidden="true">
+                  <Show when={selected()}><span class="h-1.5 w-1.5 rounded-full bg-[var(--accent)]" /></Show>
+                </span>
+                <span>
+                  {row === 'all' ? 'All workspaces' : 'Only selected…'}
+                  <Show when={row === 'all'}><span class="block text-[11px] text-[var(--text-subtle)]">new ones too</span></Show>
+                </span>
+              </>
+            )}
+          </RadioGrid>
+          <Show when={scope() === 'selected'}>
+            <ul class="mt-2 flex max-h-48 flex-col gap-0.5 overflow-y-auto rounded-[8px] border border-[var(--border-muted)] p-1.5 scrollbar-thin" aria-label="Workspaces this companion can reach">
+              <For each={reachable()} fallback={<li class="px-2 py-1.5 text-[12.5px] text-[var(--text-muted)]">No workspaces yet.</li>}>
+                {(row) => (
+                  <li>
+                    <label class="flex min-h-[34px] cursor-pointer items-center gap-2 rounded-[6px] px-2 text-[13px] hover:bg-[var(--accent-hover)]">
+                      <input
+                        type="checkbox"
+                        class="h-4 w-4 cursor-pointer accent-[var(--accent)]"
+                        checked={scopeIds().includes(row.workspace_id)}
+                        onChange={(event) => toggleWorkspace(row.workspace_id, event.currentTarget.checked)}
+                      />
+                      <span class="min-w-0 flex-1 truncate">{row.label}</span>
+                    </label>
+                  </li>
+                )}
+              </For>
+            </ul>
+            <p class={`mt-1 text-[12px] ${scopeInvalid() ? 'text-[var(--warning)]' : 'text-[var(--text-subtle)]'}`} role={scopeInvalid() ? 'alert' : undefined}>
+              {scopeInvalid() ? 'Pick at least one workspace, or choose All workspaces.' : scopeSummary({ scope: scope(), scope_workspace_ids: scopeIds() }, workspaceLabel)}
+            </p>
+          </Show>
+        </fieldset>
+
+        <div class="mt-4">
+          <BrainFields idPrefix="companion-edit" provider={provider()} model={model()} onProvider={setProvider} onModel={setModel} />
+        </div>
+        <AutonomyPicker value={autonomy()} onChange={setAutonomy} />
+
+        <label class={`${LABEL_CLASS} mt-4`} for="companion-orders">Standing orders</label>
+        <textarea
+          id="companion-orders"
+          class={`${FIELD_CLASS} mt-1 min-h-[96px] resize-y`}
+          rows={4}
+          placeholder="Always run the tests before calling work done."
+          value={orders()}
+          onInput={(event) => setOrders(event.currentTarget.value)}
+        />
+        <p class="mt-1 text-[12px] text-[var(--text-subtle)]">Included with every message to {cleanedName() || 'your companion'}.</p>
+
+        <div class="mt-5 flex flex-wrap items-center gap-2">
+          <button
+            type="submit"
+            class={PRIMARY_BUTTON}
+            disabled={companion.saving() || !patch() || !cleanedName() || scopeInvalid()}
+          >
+            Save
+          </button>
+          <button type="button" class={SECONDARY_BUTTON} onClick={() => companion.setView('chat')}>
+            Cancel
+          </button>
+          <Show when={props.companion.thread_id}>
+            <button
+              type="button"
+              class={SECONDARY_BUTTON}
+              disabled={companion.saving()}
+              title="Archive this conversation and start a fresh one"
+              onClick={() => void companion.startNewConversation(props.companion.id).then((ok) => { if (ok) companion.setView('chat') })}
+            >
+              New conversation
+            </button>
+          </Show>
+        </div>
+
+        <div class="mt-6 border-t border-[var(--border-muted)] pt-4">
+          <Show
+            when={confirmRemove()}
+            fallback={
               <button
                 type="button"
-                role="radio"
-                aria-checked={character() === row}
-                class={`flex flex-col items-center gap-1 rounded-[10px] border px-2 py-2.5 text-[12.5px] ${
-                  character() === row
-                    ? 'border-[var(--accent)] bg-[var(--accent-wash)]'
-                    : 'border-[var(--border-muted)] hover:bg-[var(--accent-hover)]'
-                }`}
-                title={CHARACTER_INFO[row].tagline}
-                onClick={() => setCharacter(row)}
+                class={`${SECONDARY_BUTTON} text-[var(--danger)] hover:bg-[color-mix(in_srgb,var(--danger)_12%,transparent)]`}
+                disabled={companion.saving()}
+                onClick={() => setConfirmRemove(true)}
               >
-                <CompanionAvatar character={row} pose="idle" class="h-10 w-10" />
-                {CHARACTER_INFO[row].name}
+                Remove {props.companion.name}
               </button>
-            )}
-          </For>
+            }
+          >
+            <div class="flex flex-wrap items-center gap-2" role="alert">
+              <span class="select-text text-[13px]">Remove {props.companion.name}? Its conversation and memory are deleted.</span>
+              <button
+                type="button"
+                class="min-h-[40px] rounded-[7px] bg-[var(--danger)] px-3 text-[13px] font-medium text-black disabled:cursor-default disabled:opacity-40"
+                disabled={companion.saving()}
+                onClick={() => void companion.remove(props.companion.id).then((ok) => {
+                  if (!ok) return
+                  if (companion.companions().length === 0) companion.setView('create')
+                  else companion.setView('chat')
+                })}
+              >
+                Remove
+              </button>
+              <button type="button" class={SECONDARY_BUTTON} onClick={() => setConfirmRemove(false)}>
+                Keep
+              </button>
+            </div>
+          </Show>
         </div>
-        <p class="mt-1.5 text-[12px] text-[var(--text-subtle)]">{CHARACTER_INFO[character()].tagline}</p>
-      </fieldset>
-
-      <label class="mt-4 block text-[12px] font-medium text-[var(--text-muted)]" for="companion-orders">Standing orders</label>
-      <textarea
-        id="companion-orders"
-        class={`${fieldClass} mt-1 min-h-[96px] resize-y`}
-        rows={4}
-        placeholder="Always run the tests before calling work done."
-        value={orders()}
-        onInput={(event) => setOrders(event.currentTarget.value)}
-      />
-      <p class="mt-1 text-[12px] text-[var(--text-subtle)]">Included with every message to {cleanedName() || 'your companion'}.</p>
-
-      <div class="mt-4 grid grid-cols-2 gap-2">
-        <label class="block text-[12px] font-medium text-[var(--text-muted)]">
-          Brain
-          <select
-            class={`${fieldClass} mt-1`}
-            value={provider()}
-            onChange={(event) => {
-              setProvider(event.currentTarget.value)
-              setModel('')
-            }}
-          >
-            <option value="">New-chat default</option>
-            <For each={[...BRAIN_PROVIDERS]}>{(row) => <option value={row}>{providerLabel(row)}</option>}</For>
-          </select>
-        </label>
-        <label class="block text-[12px] font-medium text-[var(--text-muted)]">
-          Model
-          <select
-            class={`${fieldClass} mt-1`}
-            value={model()}
-            disabled={!provider()}
-            onChange={(event) => setModel(event.currentTarget.value)}
-          >
-            <option value="">Default</option>
-            <For each={models()}>{(row) => <option value={row.value}>{row.label}</option>}</For>
-          </select>
-        </label>
-      </div>
-
-      <div class="mt-5 flex flex-wrap items-center gap-2">
-        <button
-          type="submit"
-          class="min-h-[40px] rounded-[7px] bg-[var(--accent)] px-4 text-[13px] font-medium text-black disabled:opacity-40"
-          disabled={companion.saving() || !dirty() || !cleanedName()}
-        >
-          Save
-        </button>
-        <button
-          type="button"
-          class="min-h-[40px] rounded-[7px] border border-[var(--border-muted)] px-3 text-[13px] hover:bg-[var(--accent-hover)]"
-          onClick={() => companion.setView('chat')}
-        >
-          Cancel
-        </button>
-        <Show when={props.companion.thread_id}>
-          <button
-            type="button"
-            class="min-h-[40px] rounded-[7px] border border-[var(--border-muted)] px-3 text-[13px] hover:bg-[var(--accent-hover)] disabled:opacity-40"
-            disabled={companion.saving()}
-            onClick={() => void companion.save((roster) => patchCompanion(roster, props.companion.id, { thread_id: '' })).then((ok) => { if (ok) companion.setView('chat') })}
-          >
-            New conversation
-          </button>
-        </Show>
-      </div>
-
-      <div class="mt-6 border-t border-[var(--border-muted)] pt-4">
-        <Show
-          when={confirmRemove()}
-          fallback={
-            <button
-              type="button"
-              class="min-h-[40px] rounded-[7px] border border-[var(--border-muted)] px-3 text-[13px] text-[var(--danger)] hover:bg-[color-mix(in_srgb,var(--danger)_12%,transparent)] disabled:opacity-40"
-              disabled={companion.saving() || companions().length <= 1}
-              title={companions().length <= 1 ? 'Keep at least one companion' : undefined}
-              onClick={() => setConfirmRemove(true)}
-            >
-              Remove {props.companion.name}
-            </button>
-          }
-        >
-          <div class="flex flex-wrap items-center gap-2" role="alert">
-            <span class="text-[13px]">Remove {props.companion.name}? Its chat stays in history.</span>
-            <button
-              type="button"
-              class="min-h-[40px] rounded-[7px] bg-[var(--danger)] px-3 text-[13px] font-medium text-black disabled:opacity-40"
-              disabled={companion.saving()}
-              onClick={() => void companion.save((roster) => removeCompanion(roster, props.companion.id)).then((ok) => { if (ok) companion.setView('chat') })}
-            >
-              Remove
-            </button>
-            <button
-              type="button"
-              class="min-h-[40px] rounded-[7px] border border-[var(--border-muted)] px-3 text-[13px] hover:bg-[var(--accent-hover)]"
-              onClick={() => setConfirmRemove(false)}
-            >
-              Keep
-            </button>
-          </div>
-        </Show>
-      </div>
-    </form>
+      </form>
+    </Show>
   )
 }

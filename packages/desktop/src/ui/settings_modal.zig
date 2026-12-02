@@ -52,7 +52,8 @@ pub const Control = enum(u8) {
     workspace_tabs_automatic,
     workspace_tabs_always,
     workspace_tabs_disabled,
-    companion_character_dropdown,
+    companion_match_theme,
+    companion_reduce_motion,
     tool_groups_collapsed,
     tool_groups_expanded,
     tool_groups_remember_last,
@@ -178,8 +179,6 @@ const OPEN_CHOICES = [_]OpenChoice{
 
 const THEME_MENU_MAX_ROWS: usize = 6;
 const TITLE_MENU_MAX_ROWS: usize = 6;
-const COMPANION_CHARACTER_OPTIONS = [_]app_config.CompanionCharacter{ .sprout, .moss, .vireo };
-const COMPANION_CHARACTER_LABELS = [_][]const u8{ "Sprout", "Moss", "Vireo" };
 const COMPANION_HINT = "Shows running agents and what needs you.";
 const NF_COD_CHEVRON_DOWN = "\u{EAB4}";
 /// Parks controls of inactive pages/rows above the panel.
@@ -247,8 +246,9 @@ const SettingsLayout = struct {
     save: palette.Rect,
     appearance_card: palette.Rect,
     theme_dropdown: palette.Rect,
-    companion_character_label_y: f32,
-    companion_character_dropdown: palette.Rect,
+    companion_appearance_label_y: f32,
+    companion_match_theme: palette.Rect,
+    companion_reduce_motion: palette.Rect,
     ui_font_dec: palette.Rect,
     ui_font_inc: palette.Rect,
     reduced_motion: palette.Rect,
@@ -519,7 +519,7 @@ fn computeLayout(state: *runtime.AppState, width: f32, height: f32) SettingsLayo
         m.row_gap;
     const companion_h = m.card_pad * 2.0 + m.title_h + m.row_gap +
         m.row_h + m.inner_gap + m.label_h +
-        if (companion_enabled) m.row_gap + labeled else 0.0;
+        if (companion_enabled) m.row_gap + m.label_h + m.inner_gap + m.row_h + m.row_gap + m.row_h else 0.0;
     const transcript_h = m.card_pad * 2.0 + m.title_h + m.row_gap +
         labeled + m.row_gap +
         labeled;
@@ -643,8 +643,8 @@ fn computeLayout(state: *runtime.AppState, width: f32, height: f32) SettingsLayo
         motion_part_y += m.row_h + m.row_gap;
     }
 
-    // Companion page: on/off switch, one-line hint, then the character
-    // picker only while the companion is enabled.
+    // Companion page: on/off switch, one-line hint, then the global
+    // appearance switches (Companions v2 §5) while the companion is enabled.
     y = if (category == .companion) page_y else offscreen_y;
 
     const companion_card: palette.Rect = .{ .x = content_x, .y = y, .w = content_w, .h = companion_h };
@@ -652,11 +652,17 @@ fn computeLayout(state: *runtime.AppState, width: f32, height: f32) SettingsLayo
     const companion_toggle_y = companion_card.y + m.card_pad + m.title_h + m.row_gap;
     const companion_toggle: palette.Rect = .{ .x = companion_x, .y = companion_toggle_y, .w = content_w - m.card_pad * 2.0, .h = m.row_h };
     const companion_hint_y = companion_toggle_y + m.row_h + m.inner_gap;
-    const companion_character_label_y = if (companion_enabled and category == .companion) companion_hint_y + m.label_h + m.row_gap else offscreen_y;
-    const companion_row_y = if (companion_enabled and category == .companion) companion_character_label_y + m.label_h + m.inner_gap else offscreen_y;
-    const companion_character_dropdown: palette.Rect = .{
+    const companion_appearance_label_y = if (companion_enabled and category == .companion) companion_hint_y + m.label_h + m.row_gap else offscreen_y;
+    const companion_row_y = if (companion_enabled and category == .companion) companion_appearance_label_y + m.label_h + m.inner_gap else offscreen_y;
+    const companion_match_theme: palette.Rect = .{
         .x = companion_x,
         .y = companion_row_y,
+        .w = content_w - m.card_pad * 2.0,
+        .h = m.row_h,
+    };
+    const companion_reduce_motion: palette.Rect = .{
+        .x = companion_x,
+        .y = companion_row_y + m.row_h + m.row_gap,
         .w = content_w - m.card_pad * 2.0,
         .h = m.row_h,
     };
@@ -980,8 +986,9 @@ fn computeLayout(state: *runtime.AppState, width: f32, height: f32) SettingsLayo
         .save = save,
         .appearance_card = appearance_card,
         .theme_dropdown = theme_dropdown,
-        .companion_character_label_y = companion_character_label_y,
-        .companion_character_dropdown = companion_character_dropdown,
+        .companion_appearance_label_y = companion_appearance_label_y,
+        .companion_match_theme = companion_match_theme,
+        .companion_reduce_motion = companion_reduce_motion,
         .ui_font_dec = ui_stepper.dec,
         .ui_font_inc = ui_stepper.inc,
         .reduced_motion = reduced_motion,
@@ -1220,30 +1227,6 @@ fn themeOptionRect(state: *const runtime.AppState, layout: SettingsLayout, visib
     };
 }
 
-fn companionCharacterCount() usize {
-    return COMPANION_CHARACTER_OPTIONS.len;
-}
-
-fn companionCharacterLabel(choice_index: usize) []const u8 {
-    if (choice_index >= COMPANION_CHARACTER_LABELS.len) return "Unknown companion";
-    return COMPANION_CHARACTER_LABELS[choice_index];
-}
-
-fn companionCharacterIndex(character: app_config.CompanionCharacter) usize {
-    inline for (COMPANION_CHARACTER_OPTIONS, 0..) |option, index| {
-        if (option == character) return index;
-    }
-    return 0;
-}
-
-fn companionCharacterMenuRect(layout: SettingsLayout) palette.Rect {
-    return dropdownMenuRect(layout.companion_character_dropdown, companionCharacterCount());
-}
-
-fn companionCharacterOptionRect(layout: SettingsLayout, choice_index: usize) palette.Rect {
-    return dropdownOptionRect(companionCharacterMenuRect(layout), choice_index);
-}
-
 fn registerThemeOptionHits(
     state: *runtime.AppState,
     layout: SettingsLayout,
@@ -1254,21 +1237,6 @@ fn registerThemeOptionHits(
     for (0..themeMenuVisibleCount(state)) |visible_index| {
         const rect = intersectRect(themeOptionRect(state, layout, visible_index), layout.body_clip) orelse continue;
         queue_hit(state, rect, .settings_theme_option, state.settings_controller.theme_menu_scroll + visible_index);
-    }
-}
-
-fn registerCompanionCharacterOptionHits(
-    state: *runtime.AppState,
-    layout: SettingsLayout,
-    queue_hit: *const fn (*runtime.AppState, palette.Rect, runtime.PaletteModalAction, usize) void,
-) void {
-    if (!state.settings_controller.companion_character_dropdown_open) return;
-    // Fixed Sprout/Moss/Vireo list — reuse the theme option action channel with
-    // the choice index; applyThemeOption is only invoked when the theme menu
-    // is open, so companion selection routes through applyCompanionCharacterOption.
-    for (0..companionCharacterCount()) |choice_index| {
-        const rect = intersectRect(companionCharacterOptionRect(layout, choice_index), layout.body_clip) orelse continue;
-        queue_hit(state, rect, .settings_theme_option, choice_index);
     }
 }
 
@@ -1606,7 +1574,8 @@ pub fn registerHits(state: *runtime.AppState, width: f32, height: f32, sink_queu
     if (category == .companion) {
         queueControlHit(state, layout.companion_toggle, layout.body_clip, .companion_toggle, queue_hit);
         if (state.settings_controller.draft.companion_enabled) {
-            queueControlHit(state, layout.companion_character_dropdown, layout.body_clip, .companion_character_dropdown, queue_hit);
+            queueControlHit(state, layout.companion_match_theme, layout.body_clip, .companion_match_theme, queue_hit);
+            queueControlHit(state, layout.companion_reduce_motion, layout.body_clip, .companion_reduce_motion, queue_hit);
         }
     }
     if (category == .workspace) {
@@ -1745,7 +1714,6 @@ pub fn registerHits(state: *runtime.AppState, width: f32, height: f32, sink_queu
     // Close ends the Tab cycle: nav, then the page, then the header button.
     recordFocusStop(.settings_close, 0, layout.close, null);
     registerThemeOptionHits(state, layout, queue_hit);
-    registerCompanionCharacterOptionHits(state, layout, queue_hit);
     registerTitleOptionHits(state, layout, queue_hit);
     registerNewChatOptionHits(state, layout, queue_hit);
     registerCommitOptionHits(state, layout, queue_hit);
@@ -1827,11 +1795,14 @@ pub fn render(state: *runtime.AppState, width: f32, height: f32) void {
         if (state.settings_controller.draft.companion_enabled) {
             queueText(state, .{
                 .x = layout.companion_card.x + m.card_pad,
-                .y = layout.companion_character_label_y,
+                .y = layout.companion_appearance_label_y,
                 .w = layout.companion_card.w - m.card_pad * 2.0,
                 .h = m.label_h,
-            }, "Character", paletteColor(textLabel()), theme.scaledUi(12.5), layout.body_clip);
-            drawCompanionCharacterDropdown(state, layout);
+            }, "Appearance", paletteColor(textLabel()), theme.scaledUi(12.5), layout.body_clip);
+            // Auto-colored companions recolor with the theme; off pins Original.
+            drawSwitchRow(state, layout.companion_match_theme, "Match companion colors to theme", state.settings_controller.draft.companion_match_theme_colors, isControlHovered(state, .companion_match_theme), layout.body_clip);
+            // Same preference as Appearance → Motion → Companion.
+            drawSwitchRow(state, layout.companion_reduce_motion, "Reduce companion motion", state.settings_controller.draft.reduced_motion.companion, isControlHovered(state, .companion_reduce_motion), layout.body_clip);
         }
     } else if (category == .workspace) {
         drawCard(state, layout.workspace_card, layout.body_clip);
@@ -2123,7 +2094,6 @@ pub fn render(state: *runtime.AppState, width: f32, height: f32) void {
     drawBodyScrollbar(state, layout);
     drawFocusRing(state);
     drawThemeDropdownMenu(state, layout);
-    drawCompanionCharacterDropdownMenu(state, layout);
     drawChatTitleDropdownMenu(state, layout, true);
     drawChatTitleDropdownMenu(state, layout, false);
     drawNewChatDropdownMenu(state, layout, .provider);
@@ -2155,8 +2125,6 @@ pub fn handleWheel(state: *runtime.AppState, width: f32, height: f32, x: f32, y:
         }
         return true;
     }
-    // Fixed three-row companion menu: consume wheel so the body does not scroll under it.
-    if (state.settings_controller.companion_character_dropdown_open and rectContains(companionCharacterMenuRect(layout), x, y)) return true;
     if (state.settings_controller.open_action_dropdown_open and rectContains(openActionMenuRect(layout), x, y)) return true;
     if (state.settings_controller.title_provider_dropdown_open and rectContains(titleProviderMenuRect(state, layout), x, y)) return true;
     if (state.settings_controller.title_model_dropdown_open and rectContains(titleModelMenuRect(state, layout), x, y)) {
@@ -2214,14 +2182,13 @@ pub fn handleWheel(state: *runtime.AppState, width: f32, height: f32, x: f32, y:
 /// Updates settings-modal hover using hits from `refreshPaletteModalHits`.
 pub fn updateHover(state: *runtime.AppState, x: f32, y: f32) void {
     if (!state.settings_controller.modal_visible) {
-        if (state.settings_controller.hover_control != null or state.settings_controller.hover_runtime_action != null or state.settings_controller.close_hovered or state.settings_controller.hover_category != null or state.settings_controller.open_action_hover_index != null or state.settings_controller.theme_hover_index != null or state.settings_controller.companion_character_hover_index != null or state.settings_controller.title_menu_hover_index != null or state.settings_controller.new_chat_menu_hover_index != null) {
+        if (state.settings_controller.hover_control != null or state.settings_controller.hover_runtime_action != null or state.settings_controller.close_hovered or state.settings_controller.hover_category != null or state.settings_controller.open_action_hover_index != null or state.settings_controller.theme_hover_index != null or state.settings_controller.title_menu_hover_index != null or state.settings_controller.new_chat_menu_hover_index != null) {
             state.settings_controller.hover_control = null;
             state.settings_controller.hover_runtime_action = null;
             state.settings_controller.close_hovered = false;
             state.settings_controller.hover_category = null;
             state.settings_controller.open_action_hover_index = null;
             state.settings_controller.theme_hover_index = null;
-            state.settings_controller.companion_character_hover_index = null;
             state.settings_controller.title_menu_hover_index = null;
             state.settings_controller.new_chat_menu_hover_index = null;
             state.markDirty();
@@ -2232,7 +2199,6 @@ pub fn updateHover(state: *runtime.AppState, x: f32, y: f32) void {
     var new_hover: ?u8 = null;
     var runtime_hover: ?usize = null;
     var theme_hover: ?usize = null;
-    var companion_hover: ?usize = null;
     var title_hover: ?usize = null;
     var new_chat_hover: ?usize = null;
     var commit_hover: ?usize = null;
@@ -2256,11 +2222,7 @@ pub fn updateHover(state: *runtime.AppState, x: f32, y: f32) void {
             break;
         }
         if (hit.action == .settings_theme_option and rectContains(hit.rect, x, y)) {
-            if (state.settings_controller.companion_character_dropdown_open) {
-                companion_hover = hit.index;
-            } else {
-                theme_hover = hit.index;
-            }
+            theme_hover = hit.index;
             break;
         }
         if ((hit.action == .settings_title_provider_option or hit.action == .settings_title_model_option) and rectContains(hit.rect, x, y)) {
@@ -2289,14 +2251,13 @@ pub fn updateHover(state: *runtime.AppState, x: f32, y: f32) void {
         break;
     }
 
-    if (state.settings_controller.hover_control == new_hover and state.settings_controller.hover_runtime_action == runtime_hover and state.settings_controller.close_hovered == close_hovered and state.settings_controller.hover_category == category_hover and state.settings_controller.open_action_hover_index == open_action_hover and state.settings_controller.theme_hover_index == theme_hover and state.settings_controller.companion_character_hover_index == companion_hover and state.settings_controller.title_menu_hover_index == title_hover and state.settings_controller.new_chat_menu_hover_index == new_chat_hover and (state.settings_controller.commit_menu == null or state.settings_controller.commit_menu_hover_index == commit_hover)) return;
+    if (state.settings_controller.hover_control == new_hover and state.settings_controller.hover_runtime_action == runtime_hover and state.settings_controller.close_hovered == close_hovered and state.settings_controller.hover_category == category_hover and state.settings_controller.open_action_hover_index == open_action_hover and state.settings_controller.theme_hover_index == theme_hover and state.settings_controller.title_menu_hover_index == title_hover and state.settings_controller.new_chat_menu_hover_index == new_chat_hover and (state.settings_controller.commit_menu == null or state.settings_controller.commit_menu_hover_index == commit_hover)) return;
     state.settings_controller.hover_control = new_hover;
     state.settings_controller.hover_runtime_action = runtime_hover;
     state.settings_controller.close_hovered = close_hovered;
     state.settings_controller.hover_category = category_hover;
     state.settings_controller.open_action_hover_index = open_action_hover;
     state.settings_controller.theme_hover_index = theme_hover;
-    state.settings_controller.companion_character_hover_index = companion_hover;
     state.settings_controller.title_menu_hover_index = title_hover;
     state.settings_controller.new_chat_menu_hover_index = new_chat_hover;
     if (state.settings_controller.commit_menu != null) state.settings_controller.commit_menu_hover_index = commit_hover;
@@ -2344,10 +2305,6 @@ pub fn applyControl(state: *runtime.AppState, control_index: usize) void {
     if (control != .theme_dropdown) {
         state.settings_controller.theme_dropdown_open = false;
         state.settings_controller.theme_hover_index = null;
-    }
-    if (control != .companion_character_dropdown) {
-        state.settings_controller.companion_character_dropdown_open = false;
-        state.settings_controller.companion_character_hover_index = null;
     }
     if (control != .chat_title_provider_dropdown) state.settings_controller.title_provider_dropdown_open = false;
     if (control != .chat_title_model_dropdown) state.settings_controller.title_model_dropdown_open = false;
@@ -2424,24 +2381,14 @@ pub fn applyControl(state: *runtime.AppState, control_index: usize) void {
         .theme_dropdown => {
             state.settings_controller.theme_dropdown_open = !state.settings_controller.theme_dropdown_open;
             if (state.settings_controller.theme_dropdown_open) {
-                state.settings_controller.companion_character_dropdown_open = false;
-                state.settings_controller.companion_character_hover_index = null;
                 state.settings_controller.theme_hover_index = state.settings_controller.draft.theme_choice;
                 ensureThemeChoiceVisible(state, state.settings_controller.draft.theme_choice);
             } else {
                 state.settings_controller.theme_hover_index = null;
             }
         },
-        .companion_character_dropdown => {
-            state.settings_controller.companion_character_dropdown_open = !state.settings_controller.companion_character_dropdown_open;
-            if (state.settings_controller.companion_character_dropdown_open) {
-                state.settings_controller.theme_dropdown_open = false;
-                state.settings_controller.theme_hover_index = null;
-                state.settings_controller.companion_character_hover_index = companionCharacterIndex(state.settings_controller.draft.companion_character);
-            } else {
-                state.settings_controller.companion_character_hover_index = null;
-            }
-        },
+        .companion_match_theme => state.settings_controller.draft.companion_match_theme_colors = !state.settings_controller.draft.companion_match_theme_colors,
+        .companion_reduce_motion => state.settings_controller.draft.reduced_motion.companion = !state.settings_controller.draft.reduced_motion.companion,
         .tool_groups_collapsed => state.settings_controller.draft.tool_call_group_preference = .collapsed,
         .tool_groups_expanded => state.settings_controller.draft.tool_call_group_preference = .expanded,
         .tool_groups_remember_last => state.settings_controller.draft.tool_call_group_preference = .remember_last,
@@ -2513,10 +2460,6 @@ pub fn applyControl(state: *runtime.AppState, control_index: usize) void {
         },
         .companion_toggle => {
             state.settings_controller.draft.companion_enabled = !state.settings_controller.draft.companion_enabled;
-            if (!state.settings_controller.draft.companion_enabled) {
-                state.settings_controller.companion_character_dropdown_open = false;
-                state.settings_controller.companion_character_hover_index = null;
-            }
         },
         // Acts immediately (filesystem side effect), independent of Save/Cancel.
         .mcp_tools => {
@@ -2616,29 +2559,9 @@ pub fn applyControl(state: *runtime.AppState, control_index: usize) void {
     state.commitSettingsPreference();
 }
 
-/// Selects a built-in or installed theme, or a Default companion choice when that menu owns the hit channel.
+/// Selects a built-in or installed theme.
 pub fn applyThemeOption(state: *runtime.AppState, choice_index: usize) void {
-    if (state.settings_controller.companion_character_dropdown_open) {
-        applyCompanionCharacterOption(state, choice_index);
-        return;
-    }
     state.selectSettingsThemeChoice(choice_index);
-}
-
-/// Selects the companion character and applies it immediately.
-pub fn applyCompanionCharacterOption(state: *runtime.AppState, choice_index: usize) void {
-    if (choice_index >= companionCharacterCount()) return;
-    const character = COMPANION_CHARACTER_OPTIONS[choice_index];
-    if (character == state.settings_controller.draft.companion_character) {
-        state.settings_controller.companion_character_dropdown_open = false;
-        state.settings_controller.companion_character_hover_index = null;
-        state.markDirty();
-        return;
-    }
-    state.settings_controller.draft.companion_character = character;
-    state.settings_controller.companion_character_dropdown_open = false;
-    state.settings_controller.companion_character_hover_index = null;
-    state.commitSettingsPreference();
 }
 
 pub fn applyOpenActionOption(state: *runtime.AppState, option_index: usize) void {
@@ -2702,7 +2625,6 @@ pub fn handleKeyDown(state: *runtime.AppState, event: *const palette.event.KeyEv
 
 fn handleDropdownKeyDown(state: *runtime.AppState, key: palette.event.Keycode) bool {
     if (state.settings_controller.theme_dropdown_open) return handleThemeKeyDown(state, key);
-    if (state.settings_controller.companion_character_dropdown_open) return handleCompanionCharacterKeyDown(state, key);
     if (state.settings_controller.title_provider_dropdown_open) return handleTitleProviderKeyDown(state, key);
     if (state.settings_controller.title_model_dropdown_open) return handleTitleModelKeyDown(state, key);
     if (state.settings_controller.new_chat_provider_dropdown_open) return handleNewChatMenuKeyDown(state, key, .provider);
@@ -2938,7 +2860,6 @@ fn overlayOwnsKeyboard(state: *const runtime.AppState) bool {
 fn dropdownOpen(state: *const runtime.AppState) bool {
     const sc = &state.settings_controller;
     return sc.theme_dropdown_open or
-        sc.companion_character_dropdown_open or
         sc.title_provider_dropdown_open or
         sc.title_model_dropdown_open or
         sc.new_chat_provider_dropdown_open or
@@ -2954,8 +2875,6 @@ pub fn closeDropdowns(state: *runtime.AppState) void {
     const sc = &state.settings_controller;
     sc.theme_dropdown_open = false;
     sc.theme_hover_index = null;
-    sc.companion_character_dropdown_open = false;
-    sc.companion_character_hover_index = null;
     sc.title_provider_dropdown_open = false;
     sc.title_model_dropdown_open = false;
     sc.title_menu_hover_index = null;
@@ -3021,32 +2940,6 @@ fn handleThemeKeyDown(state: *runtime.AppState, key: palette.event.Keycode) bool
     };
     state.settings_controller.theme_hover_index = next;
     ensureThemeChoiceVisible(state, next);
-    state.markDirty();
-    return true;
-}
-
-fn handleCompanionCharacterKeyDown(state: *runtime.AppState, key: palette.event.Keycode) bool {
-    const count = companionCharacterCount();
-    if (count == 0) return false;
-    const current = state.settings_controller.companion_character_hover_index orelse companionCharacterIndex(state.settings_controller.draft.companion_character);
-    const next = switch (key) {
-        .up => current -| 1,
-        .down => @min(current + 1, count - 1),
-        .home => 0,
-        .end => count - 1,
-        .escape => {
-            state.settings_controller.companion_character_dropdown_open = false;
-            state.settings_controller.companion_character_hover_index = null;
-            state.markDirty();
-            return true;
-        },
-        .@"return", .kp_enter => {
-            applyCompanionCharacterOption(state, current);
-            return true;
-        },
-        else => return false,
-    };
-    state.settings_controller.companion_character_hover_index = next;
     state.markDirty();
     return true;
 }
@@ -5398,48 +5291,6 @@ fn drawThemeDropdown(state: *runtime.AppState, layout: SettingsLayout) void {
         .w = chevron_size,
         .h = chevron_size,
     }, if (state.settings_controller.theme_dropdown_open) NF_COD_CHEVRON_UP else NF_COD_CHEVRON_DOWN, paletteColor(textLabel()), chevron_size, layout.body_clip);
-}
-
-// Appearance Default companion selector control.
-fn drawCompanionCharacterDropdown(state: *runtime.AppState, layout: SettingsLayout) void {
-    const rect = layout.companion_character_dropdown;
-    const hovered = isControlHovered(state, .companion_character_dropdown);
-    const background = if (state.settings_controller.companion_character_dropdown_open)
-        theme.withAlpha(theme.accent(), 34)
-    else if (hovered)
-        controlHoverSurface()
-    else
-        controlSurface();
-    queueRoundedRectClipped(state, rect, paletteColor(background), radiusSm(), layout.body_clip);
-    queueBorderClipped(state, rect, paletteColor(if (state.settings_controller.companion_character_dropdown_open) theme.withAlpha(theme.accent(), 150) else theme.withAlpha(theme.COLOR_WHITE, 24)), radiusSm(), theme.scaledUi(1.0), layout.body_clip);
-
-    const selected = companionCharacterIndex(state.settings_controller.draft.companion_character);
-    queueText(state, .{
-        .x = rect.x + theme.scaledUi(10.0),
-        .y = rect.y + (rect.h - theme.scaledUi(15.0)) * 0.5,
-        .w = rect.w - theme.scaledUi(38.0),
-        .h = theme.scaledUi(15.0),
-    }, companionCharacterLabel(selected), paletteColor(theme.COLOR_WHITE), theme.scaledUi(13.0), layout.body_clip);
-    const chevron_size = theme.scaledUi(14.0);
-    queueIconText(state, .{
-        .x = rect.x + rect.w - theme.scaledUi(18.0),
-        .y = rect.y + (rect.h - chevron_size) * 0.5,
-        .w = chevron_size,
-        .h = chevron_size,
-    }, if (state.settings_controller.companion_character_dropdown_open) NF_COD_CHEVRON_UP else NF_COD_CHEVRON_DOWN, paletteColor(textLabel()), chevron_size, layout.body_clip);
-}
-
-// Appearance Default companion selector popup rows.
-fn drawCompanionCharacterDropdownMenu(state: *runtime.AppState, layout: SettingsLayout) void {
-    if (!state.settings_controller.companion_character_dropdown_open) return;
-    const menu = companionCharacterMenuRect(layout);
-    drawDropdownMenuSurface(state, menu, layout.body_clip);
-
-    const selected = companionCharacterIndex(state.settings_controller.draft.companion_character);
-    for (0..companionCharacterCount()) |choice_index| {
-        const row = companionCharacterOptionRect(layout, choice_index);
-        drawDropdownOptionRow(state, row, companionCharacterLabel(choice_index), choice_index == selected, state.settings_controller.companion_character_hover_index == choice_index, layout.body_clip);
-    }
 }
 
 /// Popup surface shared by every settings dropdown: one bordered panel.

@@ -28,7 +28,7 @@ import org.robolectric.annotation.Config
 class CompanionHeaderTest {
     @get:Rule val compose = createComposeRule()
 
-    private fun state(count: Int, running: Boolean = false, failed: Int = 0, onToggle: () -> Unit) = CompanionDockState("Sprout", CompanionCharacter.Sprout, CompanionPose.Idle, count,
+    private fun state(count: Int, running: Boolean = false, failed: Int = 0, onToggle: () -> Unit) = CompanionDockState("Sprout", AvatarSpec("sprout"), CompanionState.Idle, count,
         running = running, chip = BubbleChip(null) {}, talk = null, live = null, opened = false, onToggle = onToggle, failed = failed)
 
     @Test fun topBarShowsTheCompanionWithItsBadgeAndOpensIt() {
@@ -57,9 +57,9 @@ class CompanionHeaderTest {
         shown = state(0, running = true) {}; compose.waitForIdle(); value("Working")
         shown = state(0, failed = 1) {}; compose.waitForIdle(); value("Failed")
         shown = state(1) {}; compose.waitForIdle(); value("Needs you")
-        assertEquals("Listening", bubbleStateValue(CompanionPose.Idle, 0, false, 0, TalkState.Listening()))
-        assertEquals("Transcribing", bubbleStateValue(CompanionPose.Idle, 0, false, 0, TalkState.Finishing("")))
-        assertEquals("Live voice", bubbleStateValue(CompanionPose.Idle, 0, false, 0, live = true))
+        assertEquals("Listening", bubbleStateValue(CompanionState.Idle, 0, false, 0, TalkState.Listening()))
+        assertEquals("Transcribing", bubbleStateValue(CompanionState.Idle, 0, false, 0, TalkState.Finishing("")))
+        assertEquals("Live voice", bubbleStateValue(CompanionState.Idle, 0, false, 0, live = true))
     }
 
     @Test fun idleStatusSlotCreatesNoGhostNode() {
@@ -118,7 +118,7 @@ class CompanionHeaderTest {
                 val density = androidx.compose.ui.platform.LocalDensity.current
                 CompositionLocalProvider(androidx.compose.ui.platform.LocalDensity provides androidx.compose.ui.unit.Density(density.density, 2f)) {
                     androidx.compose.foundation.layout.Box(androidx.compose.ui.Modifier.requiredWidth(360.dp)) {
-                        CompanionHeader(dev.verdeai.core.CompanionEntry("sprout", "Sprout"), null, CompanionPose.Idle,
+                        CompanionHeader(dev.verdeai.core.CompanionEntry("sprout", "Sprout"), null, CompanionState.Idle,
                             "1 chat failed", true, {}, {}, {}, {}, onLive = {}, onScheduled = {})
                     }
                 }

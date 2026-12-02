@@ -84,10 +84,40 @@ export function applyTheme(payload: ThemePayload): void {
   set('--tok-number', mix(warning, text, 0.18))
   set('--tok-keyword', mix(warning, text, 0.05))
   set('--tok-function', mix(accent, text, 0.1))
+  const dark = isDarkBackground(bg)
+  for (const [name, value] of Object.entries(companionPoles({
+    bg, text, accent, dark,
+    muted: colors.panel_muted ?? mix(bg, text, 0.12),
+    border: colors.border ?? mix(accent, bg, 0.44),
+  }))) set(name, value)
   root.style.setProperty('--accent-rgb', hexToRgb(accent).join(', '))
-  setThemeTone({ accent, dark: isDarkBackground(bg) })
+  setThemeTone({ accent, dark })
   document.body.style.background = bg
   applyTerminalTheme(payload)
+}
+
+/// Companion "poles" (mockups/themes.js): the looks paint light areas from
+/// `--cmp-light` and dark areas from `--cmp-dark`. On dark themes those are
+/// the theme's text and background; on light themes they flip, so characters
+/// keep their light/dark structure (cream fur stays cream, eyes stay dark)
+/// while still taking the theme's accent and warm colors.
+export function companionPoles(theme: {
+  bg: string
+  text: string
+  muted: string
+  border: string
+  accent: string
+  dark: boolean
+}): Record<'--cmp-dark' | '--cmp-light' | '--cmp-muted' | '--cmp-border', string> {
+  if (theme.dark) {
+    return { '--cmp-dark': theme.bg, '--cmp-light': theme.text, '--cmp-muted': theme.muted, '--cmp-border': theme.border }
+  }
+  return {
+    '--cmp-dark': mix(theme.text, '#000000', 0.25),
+    '--cmp-light': '#ffffff',
+    '--cmp-muted': mix(theme.text, theme.bg, 0.55),
+    '--cmp-border': mix(theme.accent, theme.text, 0.5),
+  }
 }
 
 export function applyTerminalTheme(payload: ThemePayload): void {

@@ -106,7 +106,7 @@ const session_json =
     \\{"provider":"xai","protocol":"openai_realtime","model":"grok-voice","voice":"Ara","token":"ephemeral-secret","expires_at_ms":1790000000000,
     \\ "websocket_url":"wss://api.x.ai/v1/realtime","auth":"bearer","instructions":"You are Moss.",
     \\ "tools":[{"name":"ask_companion","description":"Hand off","parameters":{"type":"object","properties":{"request":{"type":"string"}},"required":["request"]}},{"name":"companion_status","description":"Status"}],
-    \\ "companion":{"id":"c1","name":"Moss","home_workspace_id":"ws","thread_id":"t1"}}
+    \\ "companion":{"id":"c1","name":"Moss","workspace_id":"verde-companions","thread_id":"t1"}}
 ;
 
 test "configure sends the key only in the RPC body, never in receipts or views" {
@@ -137,6 +137,9 @@ test "backgrounding drops the session token and an old host is unsupported" {
     defer f.deinit();
     _ = try f.intent("voice_session_create", .{});
     _ = try f.reply("voice.session.create", session_json);
+    const companion = p.get(p.get(try f.view(), "session"), "companion");
+    try std.testing.expectEqualStrings("verde-companions", p.s(companion, "workspace_id"));
+    try expect(p.get(companion, "home_workspace_id") == .null);
     _ = try f.event("background", .{});
     try expect(p.get(try f.view(), "session") == .null);
 

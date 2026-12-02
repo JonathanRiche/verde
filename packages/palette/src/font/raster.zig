@@ -204,7 +204,8 @@ pub const Workspace = struct {
 
 /// Deposits the signed coverage of one line segment (pixel coords relative to the bitmap) into
 /// the accumulation buffer. Port of font-rs `draw_line` with clamping for robustness.
-fn drawLine(acc: []f32, stride: usize, w: u32, h: u32, ax: f32, ay: f32, bx: f32, by: f32) void {
+/// `acc` rows are `stride` (>= w + 2) floats; also used by `vector.zig` for path fills.
+pub fn drawLine(acc: []f32, stride: usize, w: u32, h: u32, ax: f32, ay: f32, bx: f32, by: f32) void {
     if (ay == by) return;
     const wf: f32 = @floatFromInt(w);
     const hf: f32 = @floatFromInt(h);

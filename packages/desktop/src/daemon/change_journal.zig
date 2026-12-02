@@ -42,6 +42,10 @@ pub const Topic = enum {
     lease,
     session,
     notification,
+    /// Companion roster/scope changes (daemon/companions.zig). Clients
+    /// re-read `companion.list`; the entry's store revision is only the
+    /// durable watermark at publish time.
+    companions,
 
     pub fn wireName(self: Topic) []const u8 {
         return switch (self) {
@@ -54,6 +58,7 @@ pub const Topic = enum {
             .lease => "lease",
             .session => "session",
             .notification => "notification",
+            .companions => "companions",
         };
     }
 
@@ -91,7 +96,7 @@ pub const RevisionPolicy = enum {
 /// and appends with the wrong family are rejected.
 pub fn revisionPolicy(topic: Topic) RevisionPolicy {
     return switch (topic) {
-        .chat_thread, .chat_completion, .surface => .store_only,
+        .chat_thread, .chat_completion, .surface, .companions => .store_only,
         .process, .lease, .session, .notification => .registry_only,
         .workspace, .chat_turn => .either,
     };

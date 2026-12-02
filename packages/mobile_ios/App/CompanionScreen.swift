@@ -24,7 +24,8 @@ struct CompanionSheet: View {
     /// The brain chip's picker, on its own (I3-10).
     @State private var brainPicker = false
     @State private var confirmNew = false
-    @State private var conversations = false
+    /// Why "New conversation" failed (e.g. the companion is mid-turn).
+    @State private var newConversationError: String?
     /// A prompt typed or picked before the companion's chat existed; sent once it opens.
     @State private var pendingPrompt: String?
     /// The summary strip's open panel; the header's count toggles it too.
@@ -35,9 +36,16 @@ struct CompanionSheet: View {
         Group {
             if let active = model.active {
                 content(active)
+            } else if model.needsFirstCompanion {
+                // After the v2 reset (or on a new machine) there is no companion yet: meet the first one here.
+                VStack(spacing: 0) {
+                    Text("Meet your companion").font(VerdeTheme.ui(17, bold: true)).accessibilityAddTraits(.isHeader)
+                        .frame(maxWidth: .infinity).padding(.top, 14)
+                    CompanionCreateView(model: model, browse: browse, firstRun: true)
+                }
             } else {
                 VStack(spacing: 12) {
-                    if let notice = model.notice { Text(notice).foregroundStyle(VerdeTheme.warning) }
+                    if let notice = model.notice { Text(notice).foregroundStyle(VerdeTheme.warning).textSelection(.enabled) }
                     else { ProgressView("Loading your companion…") }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -49,15 +57,17 @@ struct CompanionSheet: View {
         .font(VerdeTheme.ui())
         .accessibleSheet(isPresented: $settings) { CompanionSettings(model: model, browse: browse, startAtBrain: settingsBrain, focusLiveVoice: settingsLive) }
         .accessibleSheet(isPresented: $brainPicker) { CompanionBrainSheet(model: model, browse: browse) }
-        .accessibleSheet(isPresented: $conversations) {
-            CompanionConversations(model: model, browse: browse, startNew: { conversations = false; confirmNew = true })
-                .presentationDetents([.medium, .large])
-        }
         .alert("Start a new conversation?", isPresented: $confirmNew) {
-            Button("New conversation") { Task { await model.newConversation() } }
+            Button("New conversation") { Task { newConversationError = await model.newConversation() } }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(newConversationMessage(name: model.active?.name ?? "Your companion"))
+        }
+        .alert("Couldn't start a new conversation", isPresented: Binding(get: { newConversationError != nil },
+                                                                          set: { if !$0 { newConversationError = nil } })) {
+            Button("OK", role: .cancel) { newConversationError = nil }
+        } message: {
+            Text(newConversationError ?? "")
         }
         .accessibleSheet(isPresented: $scheduled) {
             ScheduledScreen(model: model.schedules, companion: model, browse: browse, openChat: { workspace, thread in
@@ -72,18 +82,16 @@ struct CompanionSheet: View {
         // The call bar opens the full view or voice settings over this sheet's own sheets.
         .onChange(of: pill.sheetRequest) { _, request in
             guard let request else { return }
-            conversations = false
             scheduled = false
             confirmNew = false
             if request.voiceSettings { settingsBrain = false; settingsLive = true; settings = true } else { settings = false }
         }
     }
 
-    private func content(_ active: RosterEntry) -> some View {
+    private func content(_ active: CompanionRow) -> some View {
         VStack(spacing: 0) {
             CompanionHeader(model: model, live: live, entry: active, panel: $panel, showHome: showHome,
-                            newConversation: { confirmNew = true }, showConversations: { conversations = true },
-                            showScheduled: { scheduled = true }) {
+                            newConversation: { confirmNew = true }, showScheduled: { scheduled = true }) {
                 settingsBrain = false; settingsLive = false; settings = true
             }
             if let handoff = model.brainSwitchText {
@@ -96,7 +104,7 @@ struct CompanionSheet: View {
                 .accessibilityElement(children: .combine)
             }
             if let notice = model.notice {
-                Text(notice).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.warning)
+                Text(notice).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.warning).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.bottom, 4)
             }
             // The app-wide Live pill owns Connecting and Cancel; do not duplicate it here.
@@ -124,7 +132,7 @@ struct CompanionSheet: View {
     }
 
     @ViewBuilder
-    private func conversationArea(_ active: RosterEntry) -> some View {
+    private func conversationArea(_ active: CompanionRow) -> some View {
         Group {
             if let conversation = model.conversation {
                 CompanionConversation(browse: browse, voice: voice, name: active.name, workspaceID: conversation.workspace,
@@ -132,7 +140,7 @@ struct CompanionSheet: View {
                                       openBrain: { brainPicker = true }, brainResolved: { model.resolvedBrainName = $0 })
                     .id(conversation.workspace + "/" + conversation.thread)
             } else {
-                CompanionStarter(busy: model.creatingThread, name: active.name, voice: voice, send: { prompt in
+                CompanionStarter(busy: model.saving, name: active.name, voice: voice, send: { prompt in
                     pendingPrompt = prompt
                     Task { if await model.ensureConversation() == nil { pendingPrompt = nil } }
                 }, sendVoice: { transcript in
@@ -157,11 +165,10 @@ func summaryColor(_ tone: SummaryTone) -> Color {
 private struct CompanionHeader: View {
     let model: CompanionModel
     let live: LiveVoice
-    let entry: RosterEntry
+    let entry: CompanionRow
     @Binding var panel: CompanionPanel?
     let showHome: () -> Void
     let newConversation: () -> Void
-    let showConversations: () -> Void
     let showScheduled: () -> Void
     let openSettings: () -> Void
     @AppStorage(CompanionBubbleStore.hiddenKey) private var bubbleHidden = false
@@ -179,15 +186,15 @@ private struct CompanionHeader: View {
         // One "needs you" count everywhere (C8), the same as the bubble's badge.
         let needs = model.badgeCount
         let running = model.runningCount
-        let working = presence.pose == .working && running == 0
-        let connected = presence.pose != .paused
+        let working = (presence.state == .working || presence.state == .thinking) && running == 0
+        let connected = presence.connected
         let suffix = companionStatusSuffix(needsYou: needs, crewRunning: running, working: working,
                                            failed: presence.failure, connected: connected, failedChats: model.failedCount)
         let target = companionHeaderPanel(needsYou: needs, running: running, working: working,
                                           failed: presence.failure, connected: connected, failedChats: model.failedCount)
-        let companions = model.roster?.companions ?? []
+        let companions = model.companions
         HStack(spacing: 8) {
-            CompanionAvatar(character: entry.character, pose: presence.pose, failure: presence.failure, width: 28, decorative: true)
+            CompanionAvatar(entry: entry, state: presence.state, width: 28, badges: false, decorative: true)
             nameLayout {
                 Text(entry.name).font(VerdeTheme.ui(16, bold: true)).lineLimit(1).minimumScaleFactor(0.7).layoutPriority(1)
                     .accessibilityLabel("\(entry.name), \(suffix.text)")
@@ -248,8 +255,8 @@ private struct CompanionHeader: View {
             .accessibilityIdentifier("companion-live")
             Menu {
                 Button(action: newConversation) { Label("New conversation", systemImage: "square.and.pencil") }
-                    .disabled(model.conversation == nil || model.saving)
-                Button(action: showConversations) { Label("Conversations…", systemImage: "clock.arrow.circlepath") }
+                    .disabled(model.conversation == nil || model.saving || model.conversationBusy)
+                    .accessibilityIdentifier("companion-new-conversation")
                 Button(action: showScheduled) { Label("Scheduled tasks…", systemImage: "clock") }
                 Button(action: showHome) { Label("All activity", systemImage: "list.bullet.rectangle") }
                 if companions.count > 1 {
@@ -595,94 +602,6 @@ private struct CompanionConversation: View {
     }
 }
 
-/// The active companion's conversations: the current one, then earlier ones (newest first).
-/// Tap to go back to one; "Remove from list" only drops it from the list.
-private struct CompanionConversations: View {
-    let model: CompanionModel
-    let browse: BrowseModel
-    /// Starts a new conversation (the empty state's action).
-    var startNew: () -> Void = {}
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        let entry = model.active
-        let now = Int64(Date().timeIntervalSince1970 * 1000)
-        NavigationStack {
-            List {
-                if let entry, !entry.thread_id.isEmpty {
-                    TitledSection("Current") {
-                        row(title: model.conversationTitle, provider: entry.provider, modelID: entry.model, detail: "Now", current: true,
-                            brain: model.brainName)
-                    }
-                }
-                Section {
-                    if entry?.history.isEmpty != false {
-                        // S30: the Schedules empty-state pattern: icon, one line, one action.
-                        VStack(spacing: 10) {
-                            Image(systemName: "bubble.left.and.bubble.right").font(.system(size: 28)).foregroundStyle(VerdeTheme.muted)
-                                .accessibilityHidden(true)
-                            Text("Earlier conversations appear here after you start a new one.")
-                                .font(VerdeTheme.ui(14)).foregroundStyle(VerdeTheme.muted).multilineTextAlignment(.center)
-                            Button("New conversation", action: startNew)
-                                .buttonStyle(PrimaryButtonStyle(fullWidth: false))
-                                .disabled(model.conversation == nil || model.saving)
-                        }
-                        .frame(maxWidth: .infinity).padding(.vertical, 12)
-                    }
-                    ForEach(entry?.history ?? []) { item in
-                        Button {
-                            Task { if await model.resumeConversation(item.thread_id) { dismiss() } }
-                        } label: {
-                            row(title: item.title, provider: item.provider, modelID: item.model,
-                                detail: item.ended_at_ms > 0 ? agoLabel(item.ended_at_ms, now) : "", current: false)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(model.saving)
-                        .accessibilityHint("Goes back to this conversation.")
-                        .swipeActions {
-                            Button(role: .destructive) { Task { await model.removeConversation(item.thread_id) } } label: {
-                                Label("Remove from list", systemImage: "minus.circle")
-                            }
-                        }
-                        .contextMenu {
-                            Button(role: .destructive) { Task { await model.removeConversation(item.thread_id) } } label: {
-                                Label("Remove from list", systemImage: "minus.circle")
-                            }
-                        }
-                    }
-                } header: { SectionTitle("Earlier") } footer: {
-                    Text("Removing only takes a conversation off this list; the chat stays in your history.")
-                }
-            }
-            // S32 / I14-6: sentence-case headers in sheets too (the root setting stops at a sheet).
-            .headerProminence(.increased)
-            .scrollContentBackground(.hidden)
-            .background(VerdeTheme.background)
-            .navigationTitle("Conversations")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { BarButton("Done", bold: true) { dismiss() } } }
-        }
-        .tint(VerdeTheme.accent)
-    }
-
-    private func row(title: String, provider: String, modelID: String, detail: String, current: Bool, brain: String? = nil) -> some View {
-        HStack(spacing: 10) {
-            ProviderGlyph(provider: provider.isEmpty ? nil : provider)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title).font(VerdeTheme.ui(14)).lineLimit(1)
-                Text(brain ?? brainLabel(provider: providerDisplayName(provider), model: modelID, effort: nil))
-                    .font(VerdeTheme.ui(11)).foregroundStyle(VerdeTheme.subtle).lineLimit(1)
-            }
-            Spacer(minLength: 6)
-            if current { Image(systemName: "checkmark").foregroundStyle(VerdeTheme.accent) }
-            else if !detail.isEmpty { Text(detail).font(VerdeTheme.ui(11)).foregroundStyle(VerdeTheme.subtle) }
-        }
-        .frame(minHeight: 44)
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .combine)
-    }
-}
-
 // MARK: - Settings
 
 enum CompanionSettingsPage: Hashable { case brain }
@@ -703,9 +622,17 @@ struct CompanionSettings: View {
     @State private var path: [CompanionSettingsPage]
     @State private var editingID = ""
     @State private var name = ""
-    @State private var character = CompanionCharacter.sprout
+    @State private var appearance = CompanionAppearance()
+    @State private var autonomy = CompanionAutonomy.steady
+    @State private var scope = CompanionScope.all
+    @State private var scopeIDs = Set<String>()
     @State private var orders = ""
+    @State private var error: String?
+    @State private var appearanceSheet = false
+    @State private var creating = false
+    @State private var deleting: CompanionRow?
     @AppStorage(CompanionBubbleStore.hiddenKey) private var bubbleHidden = false
+    @AppStorage(CompanionLookPrefs.matchThemeKey) private var matchTheme = true
 
     init(model: CompanionModel, browse: BrowseModel, startAtBrain: Bool = false, focusLiveVoice: Bool = false) {
         self.model = model
@@ -717,12 +644,28 @@ struct CompanionSettings: View {
         _path = State(initialValue: startAtBrain ? [.brain] : [])
     }
 
-    private var dirty: Bool {
-        guard let active = model.active, active.id == editingID else { return false }
+    /// The pending edits for the companion being edited, as a field-level patch.
+    private var patch: CompanionPatch {
+        guard let active = model.active, active.id == editingID else { return CompanionPatch() }
+        var out = CompanionPatch()
         let cleaned = cleanCompanionName(name)
-        let renamed = !cleaned.isEmpty && cleaned != active.name
-        let changed = character != active.character || orders != active.orders
-        return renamed || changed
+        if !cleaned.isEmpty && cleaned != active.name { out.name = cleaned }
+        if appearance.look != active.look || (appearance.look == .cubby && appearance.shape != active.shape) || appearance.color != active.color {
+            out.setAppearance(appearance)
+        }
+        if autonomy != active.autonomy { out.autonomy = autonomy }
+        if scope != active.scope || (scope == .selected && scopeIDs != Set(active.scope_workspace_ids)) {
+            out.scope = scope
+            out.scope_workspace_ids = scope == .selected ? scopeIDs.sorted() : []
+        }
+        if orders != active.orders { out.orders = orders }
+        return out
+    }
+
+    /// Workspaces a companion can be scoped to (not the Companions workspace itself).
+    private var scopeWorkspaces: [Workspace] {
+        let own = Set(model.companions.compactMap { model.workspace(of: $0) })
+        return (browse.state.workspaces?.items ?? []).filter { !own.contains($0.workspace_id) }
     }
 
     var body: some View {
@@ -733,9 +676,10 @@ struct CompanionSettings: View {
             .navigationTitle("Companion")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { BarButton("Cancel") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { BarButton("Cancel") { dismiss() }.keyboardShortcut(.cancelAction) }
                 ToolbarItem(placement: .confirmationAction) {
-                    BarButton("Done", bold: true) { Task { if await save() { dismiss() } } }.disabled(model.saving)
+                    BarButton("Done", bold: true) { Task { if await save() { dismiss() } } }
+                        .disabled(model.saving || (scope == .selected && scopeIDs.isEmpty))
                 }
             }
             .navigationDestination(for: CompanionSettingsPage.self) { page in
@@ -743,19 +687,36 @@ struct CompanionSettings: View {
                 case .brain: CompanionBrainScreen(model: model, browse: browse)
                 }
             }
-            .onAppear {
-                load()
+            .onAppear { load() }
+            .onChange(of: model.active?.id) { _, _ in load() }
+            .onChange(of: name) { _, value in let clipped = utf8Prefix(value, CompanionRow.nameLimit); if clipped != value { name = clipped } }
+            .onChange(of: orders) { _, value in let clipped = utf8Prefix(value, CompanionRow.ordersLimit); if clipped != value { orders = clipped } }
+            .accessibleSheet(isPresented: $appearanceSheet) {
+                CompanionAppearanceSheet(initial: appearance) { appearance = $0 }
             }
-            .onChange(of: name) { _, value in let clipped = utf8Prefix(value, RosterEntry.nameLimit); if clipped != value { name = clipped } }
-            .onChange(of: orders) { _, value in let clipped = utf8Prefix(value, RosterEntry.ordersLimit); if clipped != value { orders = clipped } }
+            .accessibleSheet(isPresented: $creating) { CompanionCreateSheet(model: model, browse: browse) }
+            .confirmationDialog("Delete \(deleting?.name ?? "this companion")?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+                                titleVisibility: .visible, presenting: deleting) { row in
+                Button("Delete \(row.name)", role: .destructive) { Task { await delete(row) } }
+                Button("Cancel", role: .cancel) { deleting = nil }
+            } message: { _ in
+                Text("Its chat and memory are deleted on the computer too. Chats it started in your workspaces stay.")
+            }
         }
         .tint(VerdeTheme.accent)
     }
 
     private var settingsForm: some View {
         Form {
-                if let notice = model.notice { Text(notice).foregroundStyle(VerdeTheme.warning) }
+            if let message = error ?? model.notice { Text(message).foregroundStyle(VerdeTheme.warning).textSelection(.enabled) }
+            if model.active != nil {
                 identity
+                TitledSection("How independent?") { CompanionAutonomyPicker(autonomy: $autonomy) }
+                Section {
+                    CompanionScopeEditor(scope: $scope, selected: $scopeIDs, workspaces: scopeWorkspaces)
+                } header: { SectionTitle("Works across") } footer: {
+                    Text(scope == .all ? "Every workspace, including ones you add later." : "Pick at least one workspace.")
+                }
                 Section {
                     TextEditor(text: $orders).frame(minHeight: 120).font(VerdeTheme.ui(14))
                         .accessibilityIdentifier("companion-orders")
@@ -763,12 +724,13 @@ struct CompanionSettings: View {
                     Text("Sent with every turn, e.g. \u{201C}Always run the tests before calling work done.\u{201D}")
                 }
                 brain
-                CompanionVoiceSettings()
-                LiveVoiceSettings(browse: browse, highlighted: liveHighlight).id(liveVoiceAnchor)
-                roster
-                Section {
-                    Toggle("Show the floating bubble", isOn: Binding(get: { !bubbleHidden }, set: { bubbleHidden = !$0 }))
-                } footer: { Text("Long-press the bubble to hide it; turn it back on here or in Settings.") }
+            }
+            CompanionVoiceSettings()
+            LiveVoiceSettings(browse: browse, highlighted: liveHighlight).id(liveVoiceAnchor)
+            companionList
+            Section {
+                Toggle("Show the floating bubble", isOn: Binding(get: { !bubbleHidden }, set: { bubbleHidden = !$0 }))
+            } footer: { Text("Long-press the bubble to hide it; turn it back on here or in Settings.") }
         }
         // S32 / I14-6: sentence-case headers in sheets too (the root setting stops at a sheet).
         .headerProminence(.increased)
@@ -788,28 +750,30 @@ struct CompanionSettings: View {
     private var identity: some View {
         TitledSection("Identity") {
             TextField("Name", text: $name).accessibilityIdentifier("companion-name")
-            HStack(spacing: 8) {
-                ForEach(CompanionCharacter.allCases) { option in
-                    Button { character = option } label: {
-                        VStack(spacing: 4) {
-                            CompanionAvatar(character: option, width: 34)
-                            Text(option.displayName).font(VerdeTheme.ui(12, bold: option == character))
-                        }
-                        .frame(maxWidth: .infinity).padding(.vertical, 6)
-                        .background(option == character ? VerdeTheme.user : Color.clear, in: RoundedRectangle(cornerRadius: 10))
-                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(option == character ? VerdeTheme.accent : VerdeTheme.border))
+            Button { appearanceSheet = true } label: {
+                HStack(spacing: 12) {
+                    CompanionAvatar(appearance: appearance, width: 34, badges: false, decorative: true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Appearance").foregroundStyle(VerdeTheme.text)
+                        Text(companionAppearanceCaption(appearance, matchTheme: matchTheme))
+                            .font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted).lineLimit(2)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(option == character ? .isSelected : [])
+                    Spacer(minLength: 6)
+                    Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(VerdeTheme.subtle)
                 }
+                .frame(minHeight: 44).contentShape(Rectangle())
             }
-            Text(character.tagline).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted)
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Appearance, \(companionAppearanceCaption(appearance, matchTheme: matchTheme))")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityIdentifier("companion-appearance")
         }
     }
 
     /// Brain: provider, model, effort and speed on their own page.
     private var brain: some View {
-        return Section {
+        Section {
             NavigationLink(value: CompanionSettingsPage.brain) {
                 LabeledContent("Brain", value: model.brainName)
             }
@@ -819,42 +783,41 @@ struct CompanionSettings: View {
         }
     }
 
-    private var roster: some View {
+    private var companionList: some View {
         Section {
-            let entries = model.roster?.companions ?? []
-            ForEach(entries) { entry in
-                Button { Task { await switchTo(entry.id) } } label: {
+            let rows = model.companions
+            ForEach(rows) { row in
+                Button { Task { await switchTo(row.id) } } label: {
                     HStack(spacing: 10) {
-                        CompanionAvatar(character: entry.character, width: 26)
-                        Text(entry.name)
+                        CompanionAvatar(entry: row, width: 26, badges: false, decorative: true)
+                        Text(row.name)
                         Spacer()
-                        if entry.id == model.active?.id { Image(systemName: "checkmark").foregroundStyle(VerdeTheme.accent) }
+                        if row.id == model.active?.id { Image(systemName: "checkmark").foregroundStyle(VerdeTheme.accent) }
                     }
+                    .frame(minHeight: 44).contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
                 .disabled(model.saving)
-            }
-            .onDelete { offsets in
-                let ids = offsets.map { entries[$0].id }
-                Task {
-                    await model.update { roster in ids.reduce(false) { removed, id in roster.remove(id) || removed } }
-                    load()
+                .accessibilityLabel(row.name)
+                .accessibilityAddTraits(row.id == model.active?.id ? [.isButton, .isSelected] : .isButton)
+                .accessibilityAction(named: "Delete") { deleting = row }
+                .swipeActions {
+                    Button(role: .destructive) { deleting = row } label: { Label("Delete", systemImage: "trash") }
+                }
+                .contextMenu {
+                    Button(role: .destructive) { deleting = row } label: { Label("Delete \(row.name)…", systemImage: "trash") }
                 }
             }
-            .deleteDisabled(entries.count <= 1)
-            if entries.count < Roster.maxCompanions {
-                Menu {
-                    ForEach(CompanionCharacter.allCases) { option in
-                        Button(option.displayName) { Task { await add(option) } }
-                    }
-                } label: {
-                    Label("Add companion", systemImage: "plus")
+            if rows.count < CompanionList.maxCompanions {
+                Button { creating = true } label: {
+                    Label("New companion", systemImage: "plus")
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
                 }
-                .accessibilityLabel("Add companion")
-                .disabled(model.saving || model.defaultHome == nil)
+                .disabled(model.saving)
+                .accessibilityIdentifier("companion-add")
             }
         } header: { SectionTitle("Companions") } footer: {
-            Text("Each companion has its own chat and crew. Swipe to remove one; you always keep at least one.")
+            Text("Each companion has its own chat, memory and crew, and lives in the Companions workspace. Swipe or touch and hold to delete one.")
         }
     }
 
@@ -862,24 +825,20 @@ struct CompanionSettings: View {
         guard let active = model.active else { return }
         editingID = active.id
         name = active.name
-        character = active.character
+        appearance = active.appearance
+        autonomy = active.autonomy
+        scope = active.scope
+        scopeIDs = Set(active.scope_workspace_ids)
         orders = active.orders
+        error = nil
     }
 
-    /// Saves pending identity, orders and brain edits for the companion being edited.
+    /// Saves pending edits for the companion being edited (the brain saves on its own page).
     private func save() async -> Bool {
-        guard dirty else { return true }
-        // The brain is saved by its own page; only identity and orders here.
-        let id = editingID, newName = name, newCharacter = character, newOrders = orders
-        return await model.update { roster in
-            guard roster.companions.contains(where: { $0.id == id }) else { return false }
-            if !cleanCompanionName(newName).isEmpty { roster.rename(id, to: newName) }
-            roster.edit(id) { entry in
-                entry.character = newCharacter
-                entry.orders = newOrders
-            }
-            return true
-        }
+        let change = patch
+        guard !change.isEmpty else { return true }
+        error = await model.update(editingID, change)
+        return error == nil
     }
 
     private func switchTo(_ id: String) async {
@@ -888,9 +847,9 @@ struct CompanionSettings: View {
         load()
     }
 
-    private func add(_ character: CompanionCharacter) async {
-        guard await save(), let home = model.defaultHome else { return }
-        await model.update { $0.add(character, home: home) != nil }
+    private func delete(_ row: CompanionRow) async {
+        deleting = nil
+        error = await model.delete(row.id)
         load()
     }
 }

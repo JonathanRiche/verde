@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const palette = @import("palette");
-const app_config = @import("../app/config.zig");
+const roster_model = @import("companion_roster.zig");
 
 const Self = @This();
 
@@ -59,17 +59,43 @@ pub const HitAction = enum {
     brain_menu,
     menu_dismiss,
     menu_select_companion,
+    /// Opens the create sheet.
     menu_new_companion,
+    /// `companion.new_conversation`: the old thread is archived, a fresh one starts.
     menu_new_conversation,
-    menu_resume_conversation,
-    /// Closes the current conversation (returns to the newest remembered one).
-    menu_close_current_conversation,
-    /// Closes a remembered conversation (index into conversation_rows).
-    menu_close_conversation,
     menu_rename,
     menu_orders,
+    /// Opens the Edit sheet (appearance and reach).
+    menu_edit,
+    /// First click arms "Delete X?", the second deletes (thread and memory).
     menu_remove,
-    menu_character,
+    /// Modal layer under a sheet: swallows clicks, does nothing.
+    sheet_backdrop,
+    /// The sheet surface itself (blocks clicks to what is under it).
+    sheet_body,
+    sheet_name_field,
+    /// Suggests a name not already taken.
+    sheet_name_suggest,
+    /// Edit sheet tab strip (index into `SheetTab`).
+    sheet_tab,
+    /// Index into `Look.all`.
+    sheet_look,
+    /// Index into `Shape.all`.
+    sheet_shape,
+    /// 0 = Auto, 1 = Original, 2.. = `Color.SWATCHES`.
+    sheet_color,
+    sheet_color_reset,
+    /// 0 = All workspaces, 1 = Only selected.
+    sheet_scope,
+    /// Index into `sheet_workspaces`.
+    sheet_scope_workspace,
+    /// 0 = new-chat default, 1.. = `brain_providers` index + 1.
+    sheet_brain,
+    /// Index into `Autonomy.all`.
+    sheet_autonomy,
+    sheet_cancel,
+    /// Create: "Meet {name}". Edit: "Done".
+    sheet_submit,
     brain_provider,
     brain_model,
     brain_reasoning,
@@ -588,7 +614,115 @@ pub const Frame = struct {
 
 pub const Presentation = Frame;
 
-pub const Menu = enum { none, companions, brain, text, live_settings };
+pub const Menu = enum {
+    none,
+    companions,
+    brain,
+    text,
+    live_settings,
+    /// New companion sheet (covers the panel).
+    create,
+    /// Edit sheet for the active companion: Look / Shape / Color / Works across.
+    edit,
+
+    pub fn isSheet(self: Menu) bool {
+        return self == .create or self == .edit;
+    }
+};
+
+pub const SheetTab = enum {
+    look,
+    shape,
+    color,
+    reach,
+
+    pub fn label(self: SheetTab) []const u8 {
+        return switch (self) {
+            .look => "Look",
+            .shape => "Shape",
+            .color => "Color",
+            .reach => "Works across",
+        };
+    }
+};
+
+/// A keyboard stop in an open sheet, recorded in the same pass that
+/// registers its hit. Grouped choices (looks, shapes, colors, tabs, brain,
+/// autonomy, scope) are one stop each (index 0) whose rect is the chosen item.
+pub const SheetStop = struct {
+    action: HitAction,
+    index: usize = 0,
+    /// Unclipped screen rect from the pass that recorded it.
+    rect: palette.Rect,
+    /// False for header/footer controls that never scroll.
+    scrolls: bool = true,
+};
+
+pub const MAX_SHEET_STOPS: usize = 48;
+/// Workspaces the "Only selected" checklist offers.
+pub const MAX_SHEET_WORKSPACES: usize = roster_model.MAX_SCOPE_WORKSPACES;
+
+pub const SheetWorkspace = struct {
+    id: ShortText = .{},
+    label: ShortText = .{},
+};
+
+/// Draft and keyboard state of the create/edit sheet. The name text lives in
+/// the UI's text field; everything else is here so state code can submit it.
+pub const Sheet = struct {
+    tab: SheetTab = .look,
+    appearance: roster_model.Appearance = .{},
+    autonomy: roster_model.Autonomy = .steady,
+    /// 0 = new-chat default, else `brain_providers[brain - 1]`.
+    brain: usize = 0,
+    /// Suggestion cycle position for the dice button.
+    suggestion: usize = 0,
+    /// A create was sent; the sheet closes once the roster shows it.
+    submitting: bool = false,
+    error_text: ShortText = .{},
+    focus: ?SheetStop = null,
+    /// Keyboard focus ring visible (set by keys, cleared by the pointer).
+    focus_visible: bool = false,
+    stops: [MAX_SHEET_STOPS]SheetStop = undefined,
+    stop_count: usize = 0,
+    scroll_y: f32 = 0.0,
+    max_scroll: f32 = 0.0,
+    /// Workspaces offered by "Only selected", filled when the sheet opens.
+    workspaces: [MAX_SHEET_WORKSPACES]SheetWorkspace = [_]SheetWorkspace{.{}} ** MAX_SHEET_WORKSPACES,
+    workspace_count: usize = 0,
+
+    pub fn addStop(self: *Sheet, stop: SheetStop) void {
+        if (self.stop_count >= self.stops.len or stop.rect.w <= 0.0 or stop.rect.h <= 0.0) return;
+        self.stops[self.stop_count] = stop;
+        self.stop_count += 1;
+    }
+
+    pub fn focusIs(self: *const Sheet, action: HitAction, index: usize) bool {
+        const focus = self.focus orelse return false;
+        return focus.action == action and focus.index == index;
+    }
+
+    /// Moves focus one stop forward or back (wrapping); returns the new stop.
+    pub fn moveFocus(self: *Sheet, forward: bool) ?SheetStop {
+        if (self.stop_count == 0) return null;
+        const current: ?usize = if (self.focus) |focus| for (self.stops[0..self.stop_count], 0..) |stop, position| {
+            if (stop.action == focus.action and stop.index == focus.index) break position;
+        } else null else null;
+        const next = if (current) |position|
+            (if (forward) (position + 1) % self.stop_count else (position + self.stop_count - 1) % self.stop_count)
+        else if (forward) 0 else self.stop_count - 1;
+        self.focus = self.stops[next];
+        self.focus_visible = true;
+        return self.focus;
+    }
+
+    /// Scrolls so `rect` (content coordinates) is inside a viewport `view_h` tall.
+    pub fn scrollIntoView(self: *Sheet, rect: palette.Rect, view_h: f32) void {
+        if (rect.y < self.scroll_y) self.scroll_y = rect.y;
+        if (rect.y + rect.h > self.scroll_y + view_h) self.scroll_y = rect.y + rect.h - view_h;
+        self.scroll_y = std.math.clamp(self.scroll_y, 0.0, self.max_scroll);
+    }
+};
 
 /// A caret position in the conversation: an activity item and a byte offset
 /// into the text that item displays.
@@ -739,24 +873,20 @@ pub const Identity = struct {
     name: ShortText = .{},
     /// First line of the standing orders, for the menu subtitle.
     orders: ShortText = .{},
-    character: app_config.CompanionCharacter = .sprout,
+    appearance: roster_model.Appearance = .{},
+    autonomy: roster_model.Autonomy = .steady,
     brain: ShortText = .{},
+    /// False until the daemon roster has a companion (fresh install or reset).
+    present: bool = false,
     index: usize = 0,
     count: usize = 0,
 };
 
 pub const RosterRow = struct {
     name: ShortText = .{},
-    character: app_config.CompanionCharacter = .sprout,
+    appearance: roster_model.Appearance = .{},
     active: bool = false,
 };
-
-pub const ConversationRow = struct {
-    title: ShortText = .{},
-    detail: ShortText = .{},
-};
-
-pub const MAX_CONVERSATION_ROWS: usize = 5;
 
 /// What the panel body shows below the header.
 pub const PanelView = enum { conversation, schedules };
@@ -992,9 +1122,10 @@ tail_glide_last_ms: i64 = 0,
 tail_gliding: bool = false,
 roster_rows: [MAX_ROSTER_ROWS]RosterRow = [_]RosterRow{.{}} ** MAX_ROSTER_ROWS,
 roster_row_count: usize = 0,
-/// Remembered conversations of the active companion, newest first.
-conversation_rows: [MAX_CONVERSATION_ROWS]ConversationRow = [_]ConversationRow{.{}} ** MAX_CONVERSATION_ROWS,
-conversation_row_count: usize = 0,
+/// The open create/edit sheet (`menu` is `.create` or `.edit`).
+sheet: Sheet = .{},
+/// "Delete X?" armed in the companion menu.
+remove_armed: bool = false,
 brain_providers: [MAX_BRAIN_PROVIDERS]BrainProvider = [_]BrainProvider{.{}} ** MAX_BRAIN_PROVIDERS,
 brain_provider_count: usize = 0,
 /// Provider tab the brain menu is browsing (index into `brain_providers`).
@@ -1339,11 +1470,28 @@ pub fn scrollSchedules(self: *Self, delta: f32) void {
 
 pub fn openMenu(self: *Self, menu: Menu) void {
     self.menu = if (self.menu == menu) .none else menu;
+    self.remove_armed = false;
+    self.sheet.focus = null;
+    self.sheet.focus_visible = false;
     if (self.menu == .brain) self.brain_scroll_y = 0.0;
 }
 
 pub fn closeMenu(self: *Self) void {
     self.menu = .none;
+    self.remove_armed = false;
+}
+
+/// Opens a fresh create sheet (Cubby, Steady, default brain) or the edit
+/// sheet seeded from the active companion. Focus starts on the first stop.
+pub fn openSheet(self: *Self, menu: Menu, seed: roster_model.Appearance, autonomy: roster_model.Autonomy) void {
+    std.debug.assert(menu.isSheet());
+    const workspaces = self.sheet.workspaces;
+    const workspace_count = self.sheet.workspace_count;
+    self.sheet = .{ .appearance = seed, .autonomy = autonomy, .tab = .look };
+    self.sheet.workspaces = workspaces;
+    self.sheet.workspace_count = workspace_count;
+    self.menu = menu;
+    self.remove_armed = false;
 }
 
 /// Escape peels one layer: menu, selection, an inline "Delete?", rename,
@@ -1359,7 +1507,7 @@ pub fn handleEscapeKey(self: *Self, down: bool) bool {
     if (self.visibility != .sidecar_open) return false;
     self.escape_key_captured = true;
     if (self.menu != .none) {
-        self.menu = .none;
+        self.closeMenu();
     } else if (self.textRange() != null) {
         self.clearTextSelection();
     } else if (!self.schedule_confirm.isEmpty()) {

@@ -377,6 +377,11 @@ pub fn pushFrom(tx: *host.Transaction, socket: ?[]const u8, text: []const u8) ho
             host.git.turnChanged(tx);
             break;
         };
+        // Live sync: any device's companion mutation re-reads a loaded companion list.
+        for (p.rows(p.get(value, "entries"))) |entry| if (eq(p.s(entry, "topic"), "companions")) {
+            host.companion.topicChanged(tx);
+            break;
+        };
         if (changed or p.yes(p.get(value, "expired")) or p.rows(p.get(value, "entries")).len > 0 or p.get(params, "error") != .null) try refresh(tx);
     }
 }

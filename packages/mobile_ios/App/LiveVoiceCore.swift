@@ -79,7 +79,8 @@ struct LiveVoiceTool: Decodable, Equatable {
 struct LiveVoiceCompanion: Decodable, Equatable {
     var id = ""
     var name = ""
-    var home_workspace_id = ""
+    /// The workspace holding `thread_id` (the Companions workspace).
+    var workspace_id = ""
     var thread_id = ""
 }
 

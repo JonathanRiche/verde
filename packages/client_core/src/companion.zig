@@ -1,9 +1,13 @@
-//! Machine-wide Companion roster and crew for the `companion` selector. The
-//! daemon owns one roster per machine (`companion.roster.get`/`.put`) and
-//! appends the companion persona to turns on its thread, so the platform
-//! only reads/writes the roster here and talks through the ordinary chat
-//! engine. The crew is the active companion thread's orchestration links
-//! (`chat.links.list`). Sans-IO: every step is an owned `/api/rpc` call.
+//! Machine-wide Companions (v2) for the `companion` selector. The daemon owns
+//! the companions (`companion.list/create/update/delete/set_active`, one row
+//! each in its state database) and appends the companion persona to turns on
+//! its thread, so the platform only reads and edits them here and talks through
+//! the ordinary chat engine. Every mutation is validated locally with the
+//! daemon's rules (forms get immediate errors) and maps 1:1 to one RPC. The
+//! daemon publishes the `companions` change topic on every mutation; the sync
+//! feed calls `topicChanged` and a loaded list is re-read (live sync).
+//! The crew is a companion thread's orchestration links (`chat.links.list`).
+//! Sans-IO: every step is an owned `/api/rpc` call.
 const std = @import("std");
 const h = @import("host.zig");
 const rpc = @import("rpc.zig");
@@ -15,41 +19,60 @@ const V = std.json.Value;
 const E = h.ApiError;
 const eq = h.eq;
 
-/// Daemon limits (desktop `companion_roster.zig`); enforced before a put.
+/// Daemon limits (Companions v2 contract §2); enforced before a write.
 pub const MAX_COMPANIONS = 8;
 pub const MAX_NAME_BYTES = 32;
 pub const MAX_ORDERS_BYTES = 1024;
+pub const MAX_SCOPE_WORKSPACES = 256;
 pub const MAX_LINKS = 256;
+/// Concurrent create/update/delete/set_active calls; more fail with `busy`.
+pub const MAX_OPS = 8;
 /// `companion_transcript_save` bounds: messages per event and bytes per body.
 pub const MAX_TRANSCRIPT_MESSAGES = 200;
 pub const MAX_TRANSCRIPT_BODY = 8192;
 const MAX_TRANSCRIPT_REF = 128;
 const MAX_SAVE_JOBS = 8;
 const MAX_REF_BYTES = 160;
+const MAX_PROVIDER_BYTES = 24;
 
-/// One companion. `character` is `sprout`, `moss` or `vireo`; empty strings
-/// mean "not set" (no thread yet, new-chat default brain, no orders).
-/// A companion's earlier conversation (newest first in `history`); the thread stays in the home workspace.
-pub const PastConversation = struct {
-    thread_id: []const u8,
-    title: []const u8 = "",
-    provider: []const u8 = "",
-    model: []const u8 = "",
-    ended_at_ms: i64 = 0,
-};
-pub const MAX_HISTORY = 12;
-const MAX_TITLE_BYTES = 256;
+/// Avatar look, in picker order. Cubby is first and the default.
+pub const Look = enum { cubby, sprout, moss, wren, cap, bloom, bolt, leo, pup };
+/// Cubby's silhouette, in picker order (only meaningful when look = cubby).
+pub const Shape = enum { cube, circle, blob, square, sparkle, clover, heart, flower, drop, pill, triangle, house, cog, hexagon };
+/// `all` includes workspaces created later; `selected` uses `scope_workspace_ids`.
+pub const Scope = enum { all, selected };
+pub const Autonomy = enum { careful, steady, autonomous };
+/// The theme role a `#rrggbb` color pins for a look.
+pub const KeyRole = enum { accent, warning, danger };
 
+pub const DEFAULT_LOOK: Look = .cubby;
+pub const DEFAULT_SHAPE: Shape = .cube;
+pub const DEFAULT_COLOR = "auto";
+pub const DEFAULT_SCOPE: Scope = .all;
+pub const DEFAULT_AUTONOMY: Autonomy = .steady;
+
+/// One companion as the daemon returns it (contract §4). Unknown enum values
+/// from a newer peer read as the defaults; `color` is `auto`, `original` or a
+/// lowercase `#rrggbb` (anything else reads as `auto`). `workspace_id` is the
+/// Companions workspace holding `thread_id` (`verde-companions` on current
+/// daemons; older ones fall back to the synced thread's, else empty).
 pub const Companion = struct {
     id: []const u8,
-    name: []const u8,
-    character: []const u8 = "sprout",
-    home_workspace_id: []const u8 = "",
-    thread_id: []const u8 = "",
+    name: []const u8 = "",
+    look: Look = DEFAULT_LOOK,
+    shape: Shape = DEFAULT_SHAPE,
+    color: []const u8 = DEFAULT_COLOR,
+    scope: Scope = DEFAULT_SCOPE,
+    scope_workspace_ids: []const []const u8 = &.{},
+    autonomy: Autonomy = DEFAULT_AUTONOMY,
     provider: []const u8 = "",
     model: []const u8 = "",
+    thread_id: []const u8 = "",
+    workspace_id: []const u8 = "",
     orders: []const u8 = "",
-    history: []const PastConversation = &.{},
+    sort_index: i64 = 0,
+    created_at_ms: i64 = 0,
+    updated_at_ms: i64 = 0,
 };
 
 /// The latest `companion_brain_switch`: `pending` until the daemon answers, then `briefing`
@@ -62,10 +85,10 @@ pub const BrainSwitch = struct {
     from: []const u8 = "",
     to: []const u8 = "",
 };
-pub const Roster = struct {
-    version: u32 = 1,
-    active_id: []const u8 = "",
-    companions: []const Companion = &.{},
+/// The latest successful `companion_create`, so the platform can open the new companion.
+pub const Created = struct {
+    intent_id: []const u8,
+    companion_id: []const u8,
 };
 /// One delegated chat of the companion thread; `workspace_id` is the child's.
 pub const Link = struct {
@@ -88,19 +111,64 @@ pub const Crew = struct {
     loading: bool = false,
     @"error": ?h.LocalError = null,
 };
-/// `revision` is the daemon roster revision as a decimal string ("0" = never
-/// saved). `supported` turns false when the host predates the roster RPCs.
+/// `revision` is `companions_meta.revision` (0 before a list). `companions` is
+/// sorted by `sort_index`. `busy_ids` are companions with a mutation in flight.
+/// `supported` turns false when the host predates the v2 RPCs.
 pub const View = struct {
     loaded: bool = false,
     loading: bool = false,
     saving: bool = false,
     supported: bool = true,
     can_edit: bool = false,
-    revision: []const u8 = "0",
-    roster: Roster,
+    revision: i64 = 0,
+    active_id: []const u8 = "",
+    companions: []const Companion = &.{},
+    busy_ids: []const []const u8 = &.{},
+    last_created: ?Created = null,
     crew: Crew,
     brain_switch: ?BrainSwitch = null,
     @"error": ?h.LocalError = null,
+};
+
+/// Static picker data for the `companion_catalog` selector, so every client
+/// shows the same order, labels and key-color roles.
+pub const LookInfo = struct { id: Look, label: []const u8, key_role: KeyRole };
+pub const ShapeInfo = struct { id: Shape, label: []const u8 };
+pub const Catalog = struct {
+    looks: []const LookInfo,
+    shapes: []const ShapeInfo,
+    autonomy: []const Autonomy,
+    default_look: Look = DEFAULT_LOOK,
+    default_shape: Shape = DEFAULT_SHAPE,
+    default_color: []const u8 = DEFAULT_COLOR,
+    default_scope: Scope = DEFAULT_SCOPE,
+    default_autonomy: Autonomy = DEFAULT_AUTONOMY,
+    max_companions: u32 = MAX_COMPANIONS,
+    max_name_bytes: u32 = MAX_NAME_BYTES,
+    max_orders_bytes: u32 = MAX_ORDERS_BYTES,
+};
+pub const catalog: Catalog = .{
+    .looks = &.{
+        .{ .id = .cubby, .label = "Cubby", .key_role = keyRole(.cubby) },
+        .{ .id = .sprout, .label = "Sprout", .key_role = keyRole(.sprout) },
+        .{ .id = .moss, .label = "Moss", .key_role = keyRole(.moss) },
+        .{ .id = .wren, .label = "Wren", .key_role = keyRole(.wren) },
+        .{ .id = .cap, .label = "Cap", .key_role = keyRole(.cap) },
+        .{ .id = .bloom, .label = "Bloom", .key_role = keyRole(.bloom) },
+        .{ .id = .bolt, .label = "Bolt", .key_role = keyRole(.bolt) },
+        .{ .id = .leo, .label = "Leo", .key_role = keyRole(.leo) },
+        .{ .id = .pup, .label = "Pup", .key_role = keyRole(.pup) },
+    },
+    .shapes = &.{
+        .{ .id = .cube, .label = "Cube" },         .{ .id = .circle, .label = "Circle" },
+        .{ .id = .blob, .label = "Blob" },         .{ .id = .square, .label = "Square" },
+        .{ .id = .sparkle, .label = "Sparkle" },   .{ .id = .clover, .label = "Clover" },
+        .{ .id = .heart, .label = "Heart" },       .{ .id = .flower, .label = "Flower" },
+        .{ .id = .drop, .label = "Drop" },         .{ .id = .pill, .label = "Pill" },
+        .{ .id = .triangle, .label = "Triangle" }, .{ .id = .house, .label = "Pentagon" },
+        .{ .id = .cog, .label = "Cog" },           .{ .id = .hexagon, .label = "Hexagon" },
+    },
+    .autonomy = &.{ .careful, .steady, .autonomous },
 };
 
 /// One saved line of a live voice session; `key` is stable per line within the session.
@@ -122,15 +190,23 @@ const SaveJob = struct {
     rpc_id: ?u64 = null,
     registering: bool = false,
 };
+const Op = struct {
+    rpc_id: u64,
+    intent_id: []const u8,
+    /// The intent tag.
+    kind: []const u8,
+    companion_id: []const u8 = "",
+};
 
 pub const State = struct {
     saves: []const SaveJob = &.{},
-    view: View = .{ .roster = .{}, .crew = .{} },
-    get_id: ?u64 = null,
-    get_intent: []const u8 = "",
-    put_id: ?u64 = null,
-    put_intent: []const u8 = "",
-    put_roster: ?Roster = null,
+    view: View = .{ .crew = .{} },
+    list_id: ?u64 = null,
+    list_intent: []const u8 = "",
+    /// A `companions` change (or failed write) arrived: re-read the list once
+    /// none is in flight, if the platform has loaded it.
+    dirty: bool = false,
+    ops: []const Op = &.{},
     crew_id: ?u64 = null,
     crew_intent: []const u8 = "",
     brain_id: ?u64 = null,
@@ -139,8 +215,94 @@ pub const State = struct {
     brain_provider: []const u8 = "",
 };
 
-const tags = [_][]const u8{ "companion_refresh", "companion_save", "companion_crew_refresh", "companion_transcript_save", "companion_brain_switch" };
+const tags = [_][]const u8{ "companion_refresh", "companion_create", "companion_update", "companion_delete", "companion_set_active", "companion_new_conversation", "companion_crew_refresh", "companion_transcript_save", "companion_brain_switch" };
 const read: rpc.Options = .{ .mutation = false, .intent_id = "@companion" };
+const write: rpc.Options = .{ .intent_id = "@companion" };
+
+/// `companion_create` fields; enum-like values are strings so a bad one gets
+/// the contract's error code rather than a decode failure.
+pub const Create = struct {
+    name: []const u8,
+    look: ?[]const u8 = null,
+    shape: ?[]const u8 = null,
+    color: ?[]const u8 = null,
+    autonomy: ?[]const u8 = null,
+    provider: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    orders: ?[]const u8 = null,
+};
+/// `companion_update` fields; absent fields are left unchanged. `revision`
+/// makes the write conditional (`stale_revision` when another write landed).
+pub const Update = struct {
+    id: []const u8,
+    revision: ?i64 = null,
+    name: ?[]const u8 = null,
+    look: ?[]const u8 = null,
+    shape: ?[]const u8 = null,
+    color: ?[]const u8 = null,
+    scope: ?[]const u8 = null,
+    scope_workspace_ids: ?[]const []const u8 = null,
+    autonomy: ?[]const u8 = null,
+    provider: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    orders: ?[]const u8 = null,
+    sort_index: ?i64 = null,
+};
+const Id = struct { id: []const u8 };
+const Crewing = struct { workspace_id: []const u8, thread_id: []const u8 };
+const BrainSwitchRequest = struct { companion_id: ?[]const u8 = null, provider: []const u8, model: ?[]const u8 = null, brief: ?bool = null };
+const TranscriptSave = struct { workspace_id: []const u8, thread_id: []const u8, session_id: []const u8, messages: []const TranscriptMessage };
+
+// ---- Validation helpers (shared with the platforms through `companion_catalog`) ----
+
+pub fn isValidLook(value: []const u8) bool {
+    return std.meta.stringToEnum(Look, value) != null;
+}
+pub fn isValidShape(value: []const u8) bool {
+    return std.meta.stringToEnum(Shape, value) != null;
+}
+pub fn isValidScope(value: []const u8) bool {
+    return std.meta.stringToEnum(Scope, value) != null;
+}
+pub fn isValidAutonomy(value: []const u8) bool {
+    return std.meta.stringToEnum(Autonomy, value) != null;
+}
+/// `auto`, `original`, or `#rrggbb` (hex digits in either case; the core sends lowercase).
+pub fn isValidColor(value: []const u8) bool {
+    if (eq(value, "auto") or eq(value, "original")) return true;
+    if (value.len != 7 or value[0] != '#') return false;
+    for (value[1..]) |c| if (!std.ascii.isHex(c)) return false;
+    return true;
+}
+/// The theme role a pinned `#rrggbb` color replaces for `look` (contract §3).
+pub fn keyRole(look: Look) KeyRole {
+    return switch (look) {
+        .cubby, .sprout, .moss, .wren => .accent,
+        .cap => .danger,
+        .bloom, .bolt, .leo, .pup => .warning,
+    };
+}
+/// A daemon value read leniently: unknown values become the default.
+pub fn lookOf(value: []const u8) Look {
+    return std.meta.stringToEnum(Look, value) orelse DEFAULT_LOOK;
+}
+pub fn shapeOf(value: []const u8) Shape {
+    return std.meta.stringToEnum(Shape, value) orelse DEFAULT_SHAPE;
+}
+pub fn scopeOf(value: []const u8) Scope {
+    return std.meta.stringToEnum(Scope, value) orelse DEFAULT_SCOPE;
+}
+pub fn autonomyOf(value: []const u8) Autonomy {
+    return std.meta.stringToEnum(Autonomy, value) orelse DEFAULT_AUTONOMY;
+}
+/// A daemon color read leniently: valid values lowercased, anything else `auto`.
+pub fn colorOf(a: A, value: []const u8) E![]const u8 {
+    if (!isValidColor(value)) return DEFAULT_COLOR;
+    if (value[0] != '#') return value;
+    return std.ascii.allocLowerString(a, value);
+}
+
+// ---- Host hooks ----
 
 pub fn owns(tag: []const u8) bool {
     for (tags) |t| if (eq(t, tag)) return true;
@@ -149,11 +311,10 @@ pub fn owns(tag: []const u8) bool {
 
 pub fn receiptFields(context: []const u8) ?[]const u8 {
     if (eq(context, "companion_refresh")) return "";
-    if (eq(context, "companion_save")) return "roster expected_revision";
+    if (eq(context, "companion_create")) return "name look shape color autonomy provider model orders";
+    if (eq(context, "companion_update")) return "id revision name look shape color scope scope_workspace_ids autonomy provider model orders sort_index";
+    if (eq(context, "companion_delete") or eq(context, "companion_set_active") or eq(context, "companion_new_conversation")) return "id";
     if (eq(context, "companion_crew_refresh")) return "workspace_id thread_id";
-    if (eq(context, "roster")) return "version active_id companions";
-    if (eq(context, "companions")) return "id name character home_workspace_id thread_id provider model orders history";
-    if (eq(context, "history")) return "thread_id title provider model ended_at_ms";
     if (eq(context, "companion_brain_switch")) return "companion_id provider model brief";
     if (eq(context, "companion_transcript_save")) return "workspace_id thread_id session_id messages";
     if (eq(context, "messages")) return "key role author body created_at_ms";
@@ -161,20 +322,20 @@ pub fn receiptFields(context: []const u8) ?[]const u8 {
 }
 
 pub fn validate(a: A, tag: []const u8, event: V) E!void {
-    if (eq(tag, "companion_save")) {
-        _ = try h.decode(struct { roster: Roster, expected_revision: []const u8 }, a, event);
+    if (eq(tag, "companion_create")) {
+        _ = try h.decode(Create, a, event);
+    } else if (eq(tag, "companion_update")) {
+        _ = try h.decode(Update, a, event);
+    } else if (eq(tag, "companion_delete") or eq(tag, "companion_set_active") or eq(tag, "companion_new_conversation")) {
+        _ = try h.decode(Id, a, event);
     } else if (eq(tag, "companion_crew_refresh")) {
-        _ = try h.decode(struct { workspace_id: []const u8, thread_id: []const u8 }, a, event);
+        _ = try h.decode(Crewing, a, event);
     } else if (eq(tag, "companion_transcript_save")) {
         _ = try h.decode(TranscriptSave, a, event);
     } else if (eq(tag, "companion_brain_switch")) {
         _ = try h.decode(BrainSwitchRequest, a, event);
     }
 }
-
-const BrainSwitchRequest = struct { companion_id: ?[]const u8 = null, provider: []const u8, model: ?[]const u8 = null, brief: ?bool = null };
-
-const TranscriptSave = struct { workspace_id: []const u8, thread_id: []const u8, session_id: []const u8, messages: []const TranscriptMessage };
 
 pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!void {
     if (!owns(tag)) return;
@@ -184,46 +345,33 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!void {
     if (eq(tag, "companion_refresh")) {
         if (!scoped(&tx.state, "chat:read")) return receipt(tx, id, "failed", failure("insufficient_scope", "This phone can't read chats on this host."));
         // Coalesce: the read in flight answers this refresh too.
-        if (s.get_id != null) return receipt(tx, id, "succeeded", null);
-        return requestRoster(tx, id);
+        if (s.list_id != null) return receipt(tx, id, "succeeded", null);
+        return requestList(tx, id);
     }
     if (eq(tag, "companion_transcript_save")) return transcriptSave(tx, id, event);
     if (eq(tag, "companion_brain_switch")) return brainSwitch(tx, id, event);
-    if (eq(tag, "companion_crew_refresh")) {
-        if (!scoped(&tx.state, "chat:read")) return receipt(tx, id, "failed", failure("insufficient_scope", "This phone can't read chats on this host."));
-        const r = try h.decode(struct { workspace_id: []const u8, thread_id: []const u8 }, tx.allocator(), event);
-        if (!ref(r.workspace_id) or !ref(r.thread_id)) return receipt(tx, id, "failed", failure("invalid_thread", "This companion has no conversation yet."));
-        const same = eq(s.view.crew.workspace_id, r.workspace_id) and eq(s.view.crew.thread_id, r.thread_id);
-        if (!same) {
-            // A different companion: never show the previous companion's crew.
-            s.view.crew = .{ .workspace_id = r.workspace_id, .thread_id = r.thread_id };
-            s.crew_id = null;
-            if (s.crew_intent.len > 0) receipt(tx, s.crew_intent, "succeeded", null);
-            s.crew_intent = "";
-        } else if (s.crew_id != null) return receipt(tx, id, "succeeded", null);
-        s.view.crew.loading = true;
-        s.crew_intent = id;
-        s.crew_id = try rpc.request(tx, "chat.links.list", .{ .workspace_id = r.workspace_id, .parent_thread_id = r.thread_id }, read);
-        tx.changed = true;
-        return receipt(tx, id, "pending", null);
-    }
-    // companion_save
+    if (eq(tag, "companion_crew_refresh")) return crewRefresh(tx, id, event);
     if (!scoped(&tx.state, "chat:write")) return receipt(tx, id, "failed", failure("insufficient_scope", "This phone can't change companions on this host."));
     if (!s.view.supported) return receipt(tx, id, "failed", failure("unsupported", "Update verde on the computer to use companions."));
-    if (s.put_id != null) return receipt(tx, id, "failed", failure("busy", "Still saving the last change. Try again shortly."));
-    const r = try h.decode(struct { roster: Roster, expected_revision: []const u8 }, tx.allocator(), event);
-    const expected = std.fmt.parseInt(i64, r.expected_revision, 10) catch return receipt(tx, id, "failed", failure("invalid_revision", "Refresh companions and try again."));
-    if (expected < 0) return receipt(tx, id, "failed", failure("invalid_revision", "Refresh companions and try again."));
-    if (invalid(r.roster)) |err| return receipt(tx, id, "failed", err);
-    s.put_intent = id;
-    s.put_roster = r.roster;
-    s.view.saving = true;
-    s.put_id = try rpc.request(tx, "companion.roster.put", .{ .roster = r.roster, .expected_revision = expected }, .{ .intent_id = "@companion" });
-    tx.changed = true;
-    receipt(tx, id, "pending", null);
+    if (s.ops.len >= MAX_OPS) return receipt(tx, id, "failed", failure("busy", "Still saving earlier changes. Try again shortly."));
+    if (eq(tag, "companion_create")) return create(tx, id, event);
+    if (eq(tag, "companion_update")) return update(tx, id, event);
+    // companion_delete / companion_set_active / companion_new_conversation
+    const a = tx.allocator();
+    const r = try h.decode(Id, a, event);
+    if (!ref(r.id)) return receipt(tx, id, "failed", failure("not_found", "This companion no longer exists."));
+    var params: std.json.ObjectMap = .empty;
+    try params.put(a, "id", .{ .string = r.id });
+    const rpc_id = if (eq(tag, "companion_delete"))
+        try rpc.request(tx, "companion.delete", V{ .object = params }, write)
+    else if (eq(tag, "companion_new_conversation"))
+        try rpc.request(tx, "companion.new_conversation", V{ .object = params }, write)
+    else
+        try rpc.request(tx, "companion.set_active", V{ .object = params }, write);
+    try started(tx, id, tag, r.id, rpc_id);
 }
 
-/// Drains `@companion` RPC outcomes.
+/// Drains `@companion` RPC outcomes, then re-lists after a `companions` change.
 pub fn pump(tx: *h.Transaction) E!void {
     const s = &tx.state.companion;
     const a = tx.allocator();
@@ -235,35 +383,60 @@ pub fn pump(tx: *h.Transaction) E!void {
             continue;
         }
         tx.changed = true;
-        if (s.get_id != null and s.get_id.? == result.id) {
-            try rosterRead(tx, result);
-        } else if (s.put_id != null and s.put_id.? == result.id) {
-            try rosterWritten(tx, result);
+        if (s.list_id != null and s.list_id.? == result.id) {
+            try listed(tx, result);
         } else if (s.crew_id != null and s.crew_id.? == result.id) {
             try crewListed(tx, result);
         } else if (s.saves.len > 0 and s.saves[0].rpc_id != null and s.saves[0].rpc_id.? == result.id) {
             try transcriptStep(tx, result);
         } else if (s.brain_id != null and s.brain_id.? == result.id) {
             brainSwitched(tx, result);
-        }
+        } else for (s.ops, 0..) |op, i| if (op.rpc_id == result.id) {
+            const rest = try a.alloc(Op, s.ops.len - 1);
+            @memcpy(rest[0..i], s.ops[0..i]);
+            @memcpy(rest[i..], s.ops[i + 1 ..]);
+            s.ops = rest;
+            try syncBusy(tx);
+            try mutated(tx, op, result);
+            break;
+        };
     }
+    try relistIfDirty(tx);
     settleBrainSwitch(tx);
 }
 
-/// Signing out or forgetting the host drops the roster, crew and queued transcript saves.
+/// Live sync: the daemon published the `companions` topic (any device's
+/// mutation). Called by the sync feed; the next pump re-reads a loaded list.
+pub fn topicChanged(tx: *h.Transaction) void {
+    tx.state.companion.dirty = true;
+}
+
+/// Signing out or forgetting the host drops the companions, crew and queued transcript saves.
 pub fn observe(tx: *h.Transaction) void {
     if (tx.state.auth.credential != null) return;
     const s = &tx.state.companion;
-    if (s.view.loaded or s.view.crew.links.len > 0 or s.get_id != null or s.put_id != null or s.crew_id != null or s.saves.len > 0) {
+    if (s.view.loaded or s.view.crew.links.len > 0 or s.list_id != null or s.ops.len > 0 or s.crew_id != null or s.saves.len > 0 or s.dirty) {
         tx.state.companion = .{};
         tx.changed = true;
     }
 }
 
 pub fn query(a: A, state: *const h.State, selector: []const u8) E!?V {
+    if (eq(selector, "companion_catalog")) return try h.parseLimit(a, try h.encode(a, catalog), h.MAX_HTTP_INPUT);
     if (!eq(selector, "companion")) return null;
     var view = state.companion.view;
     view.can_edit = view.supported and view.loaded and online(state) and scoped(state, "chat:write");
+    // Fill each companion's workspace from the synced thread when the daemon didn't send it.
+    var filled: ?[]Companion = null;
+    for (view.companions, 0..) |c, i| if (c.workspace_id.len == 0 and c.thread_id.len > 0) {
+        for (state.chat.threads) |t| if (eq(t.id, c.thread_id)) {
+            const list = filled orelse try a.dupe(Companion, view.companions);
+            list[i].workspace_id = t.workspace_id;
+            filled = list;
+            break;
+        };
+    };
+    if (filled) |list| view.companions = list;
     return try h.parseLimit(a, try h.encode(a, view), h.MAX_HTTP_INPUT);
 }
 
@@ -273,17 +446,315 @@ pub fn scopes(a: A, before: *const h.State, after: *const h.State, host_changed:
     return &.{};
 }
 
+// ---- Mutations ----
+
+fn create(tx: *h.Transaction, id: []const u8, event: V) E!void {
+    const s = &tx.state.companion;
+    const a = tx.allocator();
+    const r = try h.decode(Create, a, event);
+    if (s.view.loaded and s.view.companions.len >= MAX_COMPANIONS) return receipt(tx, id, "failed", failure("too_many_companions", "Keep at most 8 companions."));
+    const name = std.mem.trim(u8, r.name, " \t");
+    if (invalidName(name)) |err| return receipt(tx, id, "failed", err);
+    if (taken(s.view.companions, name, "")) return receipt(tx, id, "failed", failure("duplicate_name", "Another companion already has that name."));
+    if (try appearance(r.look, r.shape, r.color)) |err| return receipt(tx, id, "failed", err);
+    if (invalidBrain(r.autonomy, r.provider, r.model, r.orders)) |err| return receipt(tx, id, "failed", err);
+    var params: std.json.ObjectMap = .empty;
+    try params.put(a, "name", .{ .string = name });
+    try putAppearance(a, &params, r.look, r.shape, r.color);
+    if (r.autonomy) |v| try params.put(a, "autonomy", .{ .string = v });
+    if (r.provider) |v| try params.put(a, "provider", .{ .string = v });
+    if (r.model) |v| try params.put(a, "model", .{ .string = v });
+    if (r.orders) |v| try params.put(a, "orders", .{ .string = v });
+    try started(tx, id, "companion_create", "", try rpc.request(tx, "companion.create", V{ .object = params }, write));
+}
+
+fn update(tx: *h.Transaction, id: []const u8, event: V) E!void {
+    const s = &tx.state.companion;
+    const a = tx.allocator();
+    const r = try h.decode(Update, a, event);
+    if (!ref(r.id)) return receipt(tx, id, "failed", failure("not_found", "This companion no longer exists."));
+    if (s.view.loaded and find(s.view.companions, r.id) == null) return receipt(tx, id, "failed", failure("not_found", "This companion no longer exists."));
+    if (r.revision) |v| if (v < 0) return receipt(tx, id, "failed", failure("stale_revision", "Companions changed. Refresh and try again."));
+    var params: std.json.ObjectMap = .empty;
+    try params.put(a, "id", .{ .string = r.id });
+    if (r.revision) |v| try params.put(a, "revision", .{ .integer = v });
+    if (r.name) |raw| {
+        const name = std.mem.trim(u8, raw, " \t");
+        if (invalidName(name)) |err| return receipt(tx, id, "failed", err);
+        if (taken(s.view.companions, name, r.id)) return receipt(tx, id, "failed", failure("duplicate_name", "Another companion already has that name."));
+        try params.put(a, "name", .{ .string = name });
+    }
+    if (try appearance(r.look, r.shape, r.color)) |err| return receipt(tx, id, "failed", err);
+    try putAppearance(a, &params, r.look, r.shape, r.color);
+    if (r.scope) |v| {
+        if (!isValidScope(v)) return receipt(tx, id, "failed", failure("invalid_scope", "Choose all workspaces or selected ones."));
+        try params.put(a, "scope", .{ .string = v });
+    }
+    if (r.scope_workspace_ids) |list| {
+        if (list.len > MAX_SCOPE_WORKSPACES) return receipt(tx, id, "failed", failure("invalid_scope", "Select fewer workspaces."));
+        var ids = try std.json.Array.initCapacity(a, list.len);
+        for (list) |w| {
+            if (!ref(w)) return receipt(tx, id, "failed", failure("invalid_scope", "A selected workspace can't be used."));
+            ids.appendAssumeCapacity(.{ .string = w });
+        }
+        try params.put(a, "scope_workspace_ids", .{ .array = ids });
+    }
+    if (r.scope) |v| if (eq(v, "selected")) {
+        // The daemon refuses `selected` with no workspaces; check the ids this write leaves in place.
+        const ids = r.scope_workspace_ids orelse if (find(s.view.companions, r.id)) |c| c.scope_workspace_ids else null;
+        if (ids) |list| if (list.len == 0) return receipt(tx, id, "failed", failure("invalid_scope", "Select at least one workspace."));
+    };
+    if (invalidBrain(r.autonomy, r.provider, r.model, r.orders)) |err| return receipt(tx, id, "failed", err);
+    if (r.autonomy) |v| try params.put(a, "autonomy", .{ .string = v });
+    if (r.provider) |v| try params.put(a, "provider", .{ .string = v });
+    if (r.model) |v| try params.put(a, "model", .{ .string = v });
+    if (r.orders) |v| try params.put(a, "orders", .{ .string = v });
+    if (r.sort_index) |v| try params.put(a, "sort_index", .{ .integer = v });
+    try started(tx, id, "companion_update", r.id, try rpc.request(tx, "companion.update", V{ .object = params }, write));
+}
+
+fn started(tx: *h.Transaction, intent_id: []const u8, tag: []const u8, companion_id: []const u8, rpc_id: u64) E!void {
+    try add(Op, tx.allocator(), &tx.state.companion.ops, .{ .rpc_id = rpc_id, .intent_id = intent_id, .kind = tag, .companion_id = companion_id });
+    try syncBusy(tx);
+    receipt(tx, intent_id, "pending", null);
+}
+
+fn mutated(tx: *h.Transaction, op: Op, result: rpc.Result) E!void {
+    const s = &tx.state.companion;
+    const a = tx.allocator();
+    if (result.@"error") |e| {
+        const err = named(e);
+        if (unsupported(e)) s.view.supported = false;
+        if (eq(err.code, "not_found") and op.companion_id.len > 0) {
+            removeRow(tx, op.companion_id);
+            // Deleting something already gone is what the user wanted.
+            if (eq(op.kind, "companion_delete")) receipt(tx, op.intent_id, "succeeded", null) else receipt(tx, op.intent_id, "failed", err);
+        } else receipt(tx, op.intent_id, "failed", err);
+        // Re-read so the platform can re-apply its edit on the daemon's current state.
+        s.dirty = true;
+        return;
+    }
+    const v = result.value orelse .null;
+    const revision = p.num(p.get(v, "revision"));
+    if (eq(op.kind, "companion_delete")) {
+        removeRow(tx, op.companion_id);
+        if (eq(s.view.active_id, op.companion_id)) s.view.active_id = "";
+    } else if (eq(op.kind, "companion_set_active")) {
+        const active = p.get(v, "active_id");
+        s.view.active_id = if (active == .string) active.string else op.companion_id;
+    } else if (try parseCompanion(a, p.get(v, "companion"), "")) |c| {
+        try upsertRow(tx, c);
+        if (eq(op.kind, "companion_create")) s.view.last_created = .{ .intent_id = op.intent_id, .companion_id = c.id };
+    } else {
+        // Accepted but unreadable: re-read rather than guess.
+        s.dirty = true;
+    }
+    if (revision) |r| if (r > s.view.revision) {
+        s.view.revision = r;
+    };
+    receipt(tx, op.intent_id, "succeeded", null);
+}
+
+fn removeRow(tx: *h.Transaction, companion_id: []const u8) void {
+    const s = &tx.state.companion;
+    if (companion_id.len == 0) return;
+    for (s.view.companions, 0..) |row, i| if (eq(row.id, companion_id)) {
+        const rest = tx.allocator().alloc(Companion, s.view.companions.len - 1) catch return;
+        @memcpy(rest[0..i], s.view.companions[0..i]);
+        @memcpy(rest[i..], s.view.companions[i + 1 ..]);
+        s.view.companions = rest;
+        tx.changed = true;
+        return;
+    };
+}
+
+/// Shows a confirmed write at once, in the daemon's order.
+fn upsertRow(tx: *h.Transaction, c: Companion) E!void {
+    const s = &tx.state.companion;
+    const rows = try tx.allocator().alloc(Companion, s.view.companions.len + 1);
+    var n: usize = 0;
+    for (s.view.companions) |row| if (!eq(row.id, c.id)) {
+        rows[n] = row;
+        n += 1;
+    };
+    rows[n] = c;
+    n += 1;
+    std.mem.sort(Companion, rows[0..n], {}, bySortIndex);
+    s.view.companions = rows[0..n];
+    tx.changed = true;
+}
+
+fn bySortIndex(_: void, x: Companion, y: Companion) bool {
+    if (x.sort_index != y.sort_index) return x.sort_index < y.sort_index;
+    if (x.created_at_ms != y.created_at_ms) return x.created_at_ms < y.created_at_ms;
+    return std.mem.lessThan(u8, x.id, y.id);
+}
+
+fn syncBusy(tx: *h.Transaction) E!void {
+    const s = &tx.state.companion;
+    var ids: []const []const u8 = &.{};
+    for (s.ops) |op| if (op.companion_id.len > 0) try add([]const u8, tx.allocator(), &ids, op.companion_id);
+    s.view.busy_ids = ids;
+    s.view.saving = s.ops.len > 0;
+    tx.changed = true;
+}
+
+// ---- List ----
+
+fn requestList(tx: *h.Transaction, intent_id: []const u8) E!void {
+    const s = &tx.state.companion;
+    s.list_intent = intent_id;
+    s.dirty = false;
+    s.view.loading = true;
+    s.list_id = try rpc.request(tx, "companion.list", .{}, read);
+    tx.changed = true;
+    receipt(tx, intent_id, "pending", null);
+}
+
+/// Re-reads after a `companions` change once no read is in flight. Only a list
+/// the platform has loaded is kept live; an unread one waits for its first refresh.
+fn relistIfDirty(tx: *h.Transaction) E!void {
+    const s = &tx.state.companion;
+    if (!s.dirty or s.list_id != null) return;
+    if (!s.view.loaded) {
+        s.dirty = false;
+        return;
+    }
+    if (!online(&tx.state) or !scoped(&tx.state, "chat:read")) return;
+    try requestList(tx, "");
+}
+
+fn listed(tx: *h.Transaction, result: rpc.Result) E!void {
+    const s = &tx.state.companion;
+    const id = s.list_intent;
+    s.list_id = null;
+    s.list_intent = "";
+    s.view.loading = false;
+    if (result.@"error") |e| {
+        if (unsupported(e)) s.view.supported = false;
+        s.view.@"error" = named(e);
+        return receipt(tx, id, "failed", s.view.@"error");
+    }
+    const a = tx.allocator();
+    const v = result.value orelse .null;
+    const revision = p.num(p.get(v, "revision"));
+    if (revision == null or p.get(v, "companions") != .array) {
+        s.view.@"error" = failure("invalid_companions", "The host returned an unreadable companion list.");
+        return receipt(tx, id, "failed", s.view.@"error");
+    }
+    // A write that landed meanwhile already moved the local revision forward;
+    // its own change topic brings a newer read.
+    if (!s.view.loaded or revision.? >= s.view.revision) {
+        const workspace = p.s(v, "workspace_id");
+        var list: []const Companion = &.{};
+        for (p.rows(p.get(v, "companions"))) |row| {
+            if (list.len >= MAX_COMPANIONS) break;
+            const c = try parseCompanion(a, row, workspace) orelse continue;
+            try add(Companion, a, &list, c);
+        }
+        const sorted = try a.dupe(Companion, list);
+        std.mem.sort(Companion, sorted, {}, bySortIndex);
+        s.view.companions = sorted;
+        s.view.revision = revision.?;
+        s.view.active_id = p.s(v, "active_id");
+    }
+    s.view.loaded = true;
+    s.view.supported = true;
+    s.view.@"error" = null;
+    settleFromList(tx);
+    receipt(tx, id, "succeeded", null);
+}
+
+/// Lenient read of one daemon companion: unknown fields are ignored, unknown
+/// enum values read as defaults, and a row without an id is dropped.
+pub fn parseCompanion(a: A, v: V, workspace_id: []const u8) E!?Companion {
+    if (v != .object) return null;
+    const id = p.s(v, "id");
+    if (id.len == 0) return null;
+    var scope_ids: []const []const u8 = &.{};
+    for (p.rows(p.get(v, "scope_workspace_ids"))) |w| {
+        if (w != .string or w.string.len == 0 or scope_ids.len >= MAX_SCOPE_WORKSPACES) continue;
+        try add([]const u8, a, &scope_ids, w.string);
+    }
+    const own_workspace = p.s(v, "workspace_id");
+    return .{
+        .id = id,
+        .name = p.s(v, "name"),
+        .look = lookOf(p.s(v, "look")),
+        .shape = shapeOf(p.s(v, "shape")),
+        .color = try colorOf(a, p.s(v, "color")),
+        .scope = scopeOf(p.s(v, "scope")),
+        .scope_workspace_ids = scope_ids,
+        .autonomy = autonomyOf(p.s(v, "autonomy")),
+        .provider = p.s(v, "provider"),
+        .model = p.s(v, "model"),
+        .thread_id = p.s(v, "thread_id"),
+        .workspace_id = if (own_workspace.len > 0) own_workspace else workspace_id,
+        .orders = p.s(v, "orders"),
+        .sort_index = p.num(p.get(v, "sort_index")) orelse 0,
+        .created_at_ms = p.num(p.get(v, "created_at_ms")) orelse 0,
+        .updated_at_ms = p.num(p.get(v, "updated_at_ms")) orelse 0,
+    };
+}
+
+// ---- Crew ----
+
+fn crewRefresh(tx: *h.Transaction, id: []const u8, event: V) E!void {
+    const s = &tx.state.companion;
+    if (!scoped(&tx.state, "chat:read")) return receipt(tx, id, "failed", failure("insufficient_scope", "This phone can't read chats on this host."));
+    const r = try h.decode(Crewing, tx.allocator(), event);
+    if (!ref(r.workspace_id) or !ref(r.thread_id)) return receipt(tx, id, "failed", failure("invalid_thread", "This companion has no conversation yet."));
+    const same = eq(s.view.crew.workspace_id, r.workspace_id) and eq(s.view.crew.thread_id, r.thread_id);
+    if (!same) {
+        // A different companion: never show the previous companion's crew.
+        s.view.crew = .{ .workspace_id = r.workspace_id, .thread_id = r.thread_id };
+        s.crew_id = null;
+        if (s.crew_intent.len > 0) receipt(tx, s.crew_intent, "succeeded", null);
+        s.crew_intent = "";
+    } else if (s.crew_id != null) return receipt(tx, id, "succeeded", null);
+    s.view.crew.loading = true;
+    s.crew_intent = id;
+    s.crew_id = try rpc.request(tx, "chat.links.list", .{ .workspace_id = r.workspace_id, .parent_thread_id = r.thread_id }, read);
+    tx.changed = true;
+    receipt(tx, id, "pending", null);
+}
+
+fn crewListed(tx: *h.Transaction, result: rpc.Result) E!void {
+    const s = &tx.state.companion;
+    const id = s.crew_intent;
+    s.crew_id = null;
+    s.crew_intent = "";
+    s.view.crew.loading = false;
+    if (result.@"error") |e| {
+        s.view.crew.@"error" = named(e);
+        return receipt(tx, id, "failed", s.view.crew.@"error");
+    }
+    const a = tx.allocator();
+    var links: []const Link = &.{};
+    for (p.rows(p.get(result.value orelse .null, "links"))) |row| {
+        if (links.len >= MAX_LINKS) break;
+        const link = std.json.parseFromValueLeaky(Link, a, row, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch continue;
+        if (link.local_thread_id.len == 0 or link.workspace_id.len == 0) continue;
+        try add(Link, a, &links, link);
+    }
+    s.view.crew.links = links;
+    s.view.crew.loaded = true;
+    s.view.crew.@"error" = null;
+    receipt(tx, id, "succeeded", null);
+}
+
+// ---- Brain switch ----
+
 /// Asks the daemon to move a companion to another brain on the same conversation.
 fn brainSwitch(tx: *h.Transaction, id: []const u8, event: V) E!void {
     const s = &tx.state.companion;
     const a = tx.allocator();
     if (!scoped(&tx.state, "chat:write")) return receipt(tx, id, "failed", failure("insufficient_scope", "This phone can't change companions on this host."));
     const r = try h.decode(BrainSwitchRequest, a, event);
-    if (r.provider.len == 0 or r.provider.len > 24) return receipt(tx, id, "failed", failure("invalid_provider", "Choose a provider."));
+    if (r.provider.len == 0 or r.provider.len > MAX_PROVIDER_BYTES) return receipt(tx, id, "failed", failure("invalid_provider", "Choose a provider."));
     if (r.model) |model| if (model.len > MAX_REF_BYTES) return receipt(tx, id, "failed", failure("invalid_model", "That model name is too long."));
     if (s.brain_id != null) return receipt(tx, id, "failed", failure("busy", "Still switching brains."));
-    const active = activeOf(s.view.roster);
-    const companion_id = r.companion_id orelse if (active) |c| c.id else "";
+    const companion_id = r.companion_id orelse if (activeOf(s.view)) |c| c.id else "";
     var params: std.json.ObjectMap = .empty;
     if (r.companion_id) |value| try params.put(a, "companion_id", .{ .string = value });
     try params.put(a, "provider", .{ .string = r.provider });
@@ -292,7 +763,7 @@ fn brainSwitch(tx: *h.Transaction, id: []const u8, event: V) E!void {
     s.view.brain_switch = .{ .intent_id = id };
     s.brain_companion = companion_id;
     s.brain_provider = r.provider;
-    s.brain_id = try rpc.request(tx, "companion.brain.switch", V{ .object = params }, .{ .intent_id = "@companion" });
+    s.brain_id = try rpc.request(tx, "companion.brain.switch", V{ .object = params }, write);
     tx.changed = true;
     receipt(tx, id, "pending", null);
 }
@@ -312,24 +783,23 @@ fn brainSwitched(tx: *h.Transaction, result: rpc.Result) void {
     receipt(tx, current.intent_id, "succeeded", null);
 }
 
-/// Clears a finished switch once the open companion thread runs on the new provider.
+/// Clears a finished switch once the companion's thread runs on the new provider.
 fn settleBrainSwitch(tx: *h.Transaction) void {
     const s = &tx.state.companion;
     const current = s.view.brain_switch orelse return;
     if (!(eq(current.status, "briefing") or eq(current.status, "switched"))) return;
-    for (s.view.roster.companions) |c| if (eq(c.id, s.brain_companion) and c.thread_id.len > 0) {
-        for (tx.state.chat.threads) |t| if (eq(t.id, c.thread_id) and eq(t.workspace_id, c.home_workspace_id) and eq(t.metadata.provider, s.brain_provider)) {
-            return clearBrain(tx);
-        };
-    };
+    const c = find(s.view.companions, s.brain_companion) orelse return;
+    if (c.thread_id.len == 0) return;
+    for (tx.state.chat.threads) |t| if (eq(t.id, c.thread_id) and eq(t.metadata.provider, s.brain_provider)) return clearBrain(tx);
 }
 
-/// After a roster read: a finished switch whose companion now has the new provider is done.
-fn settleFromRoster(tx: *h.Transaction) void {
+/// After a list: a finished switch whose companion now has the new provider is done.
+fn settleFromList(tx: *h.Transaction) void {
     const s = &tx.state.companion;
     const current = s.view.brain_switch orelse return;
     if (!(eq(current.status, "briefing") or eq(current.status, "switched"))) return;
-    for (s.view.roster.companions) |c| if (eq(c.id, s.brain_companion) and eq(c.provider, s.brain_provider)) return clearBrain(tx);
+    const c = find(s.view.companions, s.brain_companion) orelse return;
+    if (eq(c.provider, s.brain_provider)) clearBrain(tx);
 }
 
 fn clearBrain(tx: *h.Transaction) void {
@@ -337,10 +807,18 @@ fn clearBrain(tx: *h.Transaction) void {
     tx.changed = true;
 }
 
-fn activeOf(roster: Roster) ?Companion {
-    for (roster.companions) |c| if (eq(c.id, roster.active_id)) return c;
-    return if (roster.companions.len > 0) roster.companions[0] else null;
+fn activeOf(view: View) ?Companion {
+    if (find(view.companions, view.active_id)) |c| return c;
+    return if (view.companions.len > 0) view.companions[0] else null;
 }
+
+fn find(list: []const Companion, id: []const u8) ?Companion {
+    if (id.len == 0) return null;
+    for (list) |c| if (eq(c.id, id)) return c;
+    return null;
+}
+
+// ---- Transcript save ----
 
 /// Validates, bounds and queues a live voice transcript for `chat.message.append`.
 fn transcriptSave(tx: *h.Transaction, id: []const u8, event: V) E!void {
@@ -378,7 +856,7 @@ fn advanceSave(tx: *h.Transaction) E!void {
         }
         const client = tx.state.chat.client_id orelse {
             job.registering = true;
-            job.rpc_id = try rpc.request(tx, "daemon.client.register", .{ .persistent = false }, .{ .intent_id = "@companion" });
+            job.rpc_id = try rpc.request(tx, "daemon.client.register", .{ .persistent = false }, write);
             return;
         };
         const m = job.messages[job.index];
@@ -390,7 +868,7 @@ fn advanceSave(tx: *h.Transaction) E!void {
             .workspace_id = job.workspace_id,
             .thread_id = job.thread_id,
             .message = .{ .message_id = message_id, .role = m.role, .author = m.author, .body = m.body, .created_at_ms = m.created_at_ms, .updated_at_ms = m.created_at_ms },
-        }, .{ .intent_id = "@companion" });
+        }, write);
         return;
     }
 }
@@ -440,165 +918,50 @@ pub fn clip(a: A, body: []const u8, max: usize) E![]const u8 {
     return std.fmt.allocPrint(a, "{s}{s}", .{ body[0..end], ellipsis });
 }
 
-fn requestRoster(tx: *h.Transaction, intent_id: []const u8) E!void {
-    const s = &tx.state.companion;
-    s.get_intent = intent_id;
-    s.view.loading = true;
-    s.get_id = try rpc.request(tx, "companion.roster.get", .{}, read);
-    tx.changed = true;
-    receipt(tx, intent_id, "pending", null);
-}
+// ---- Local rules ----
 
-fn rosterRead(tx: *h.Transaction, result: rpc.Result) E!void {
-    const s = &tx.state.companion;
-    const id = s.get_intent;
-    s.get_id = null;
-    s.get_intent = "";
-    s.view.loading = false;
-    if (result.@"error") |e| {
-        if (unsupported(e)) s.view.supported = false;
-        s.view.@"error" = named(e);
-        return receipt(tx, id, "failed", s.view.@"error");
-    }
-    const v = result.value orelse .null;
-    const revision = p.uint(p.get(v, "revision"));
-    const roster = parseRoster(tx.allocator(), p.get(v, "roster"));
-    if (revision == null or roster == null) {
-        s.view.@"error" = failure("invalid_roster", "The host returned an unreadable companion roster.");
-        return receipt(tx, id, "failed", s.view.@"error");
-    }
-    // A put that landed meanwhile already moved the local revision forward.
-    const current = std.fmt.parseInt(u64, s.view.revision, 10) catch 0;
-    if (!s.view.loaded or revision.? >= current) {
-        s.view.revision = try std.fmt.allocPrint(tx.allocator(), "{d}", .{revision.?});
-        s.view.roster = roster.?;
-    }
-    s.view.loaded = true;
-    s.view.supported = true;
-    s.view.@"error" = null;
-    settleFromRoster(tx);
-    receipt(tx, id, "succeeded", null);
-}
-
-fn rosterWritten(tx: *h.Transaction, result: rpc.Result) E!void {
-    const s = &tx.state.companion;
-    const id = s.put_intent;
-    const roster = s.put_roster;
-    s.put_id = null;
-    s.put_intent = "";
-    s.put_roster = null;
-    s.view.saving = false;
-    if (result.@"error") |e| {
-        const err = named(e);
-        receipt(tx, id, "failed", err);
-        // Someone else saved first: re-read so the platform can re-apply its edit.
-        if (eq(err.code, "conflict") and s.get_id == null and online(&tx.state)) try requestRoster(tx, "");
-        return;
-    }
-    const revision = p.uint(p.get(result.value orelse .null, "revision")) orelse {
-        receipt(tx, id, "failed", failure("invalid_roster", "The host did not confirm the companion change."));
-        if (s.get_id == null and online(&tx.state)) try requestRoster(tx, "");
-        return;
-    };
-    s.view.revision = try std.fmt.allocPrint(tx.allocator(), "{d}", .{revision});
-    s.view.roster = roster orelse s.view.roster;
-    s.view.loaded = true;
-    s.view.@"error" = null;
-    receipt(tx, id, "succeeded", null);
-}
-
-fn crewListed(tx: *h.Transaction, result: rpc.Result) E!void {
-    const s = &tx.state.companion;
-    const id = s.crew_intent;
-    s.crew_id = null;
-    s.crew_intent = "";
-    s.view.crew.loading = false;
-    if (result.@"error") |e| {
-        s.view.crew.@"error" = named(e);
-        return receipt(tx, id, "failed", s.view.crew.@"error");
-    }
-    const a = tx.allocator();
-    var links: []const Link = &.{};
-    for (p.rows(p.get(result.value orelse .null, "links"))) |row| {
-        if (links.len >= MAX_LINKS) break;
-        const link = std.json.parseFromValueLeaky(Link, a, row, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch continue;
-        if (link.local_thread_id.len == 0 or link.workspace_id.len == 0) continue;
-        try add(Link, a, &links, link);
-    }
-    s.view.crew.links = links;
-    s.view.crew.loaded = true;
-    s.view.crew.@"error" = null;
-    receipt(tx, id, "succeeded", null);
-}
-
-/// Lenient read of the daemon's canonical roster: unknown fields are ignored
-/// and entries without an id are dropped rather than failing the whole view.
-pub fn parseRoster(a: A, v: V) ?Roster {
-    if (v != .object) return null;
-    var out: Roster = .{ .active_id = p.s(v, "active_id") };
-    if (p.uint(p.get(v, "version"))) |version| out.version = std.math.cast(u32, version) orelse 1;
-    var list: []const Companion = &.{};
-    for (p.rows(p.get(v, "companions"))) |row| {
-        if (list.len >= MAX_COMPANIONS) break;
-        const id = p.s(row, "id");
-        if (id.len == 0) continue;
-        const character = p.s(row, "character");
-        add(Companion, a, &list, .{
-            .id = id,
-            .name = p.s(row, "name"),
-            .character = if (knownCharacter(character)) character else "sprout",
-            .home_workspace_id = p.s(row, "home_workspace_id"),
-            .thread_id = p.s(row, "thread_id"),
-            .provider = p.s(row, "provider"),
-            .model = p.s(row, "model"),
-            .orders = p.s(row, "orders"),
-            .history = parseHistory(a, p.get(row, "history")) catch return null,
-        }) catch return null;
-    }
-    out.companions = list;
-    return out;
-}
-
-fn parseHistory(a: A, v: V) E![]const PastConversation {
-    var out: []const PastConversation = &.{};
-    for (p.rows(v)) |row| {
-        if (out.len >= MAX_HISTORY) break;
-        const thread = p.s(row, "thread_id");
-        if (thread.len == 0) continue;
-        try add(PastConversation, a, &out, .{ .thread_id = thread, .title = p.s(row, "title"), .provider = p.s(row, "provider"), .model = p.s(row, "model"), .ended_at_ms = p.num(p.get(row, "ended_at_ms")) orelse 0 });
-    }
-    return out;
-}
-
-fn invalid(roster: Roster) ?h.LocalError {
-    if (roster.companions.len > MAX_COMPANIONS) return failure("too_many", "Keep at most 8 companions.");
-    for (roster.companions, 0..) |c, i| {
-        const name = std.mem.trim(u8, c.name, " \t\r\n");
-        if (c.id.len == 0 or c.id.len > 48 or !std.unicode.utf8ValidateSlice(c.id)) return failure("invalid_companion", "This companion can't be saved.");
-        if (name.len == 0 or c.name.len > MAX_NAME_BYTES) return failure("invalid_name", "Use a name between 1 and 32 bytes.");
-        for (c.name) |byte| if (byte < 0x20 or byte == 0x7f) return failure("invalid_name", "Use a name without line breaks.");
-        if (!knownCharacter(c.character)) return failure("invalid_character", "Choose Sprout, Moss or Vireo.");
-        if (c.orders.len > MAX_ORDERS_BYTES) return failure("invalid_orders", "Keep standing orders under 1024 bytes.");
-        if (c.home_workspace_id.len > MAX_REF_BYTES or c.thread_id.len > MAX_REF_BYTES or c.provider.len > 24 or c.model.len > MAX_REF_BYTES)
-            return failure("invalid_companion", "This companion can't be saved.");
-        for (roster.companions[0..i]) |other| if (eq(other.id, c.id)) return failure("invalid_companion", "Two companions share an id.");
-        if (c.history.len > MAX_HISTORY) return failure("invalid_history", "Keep at most 12 earlier conversations.");
-        for (c.history) |past| {
-            if (past.thread_id.len == 0 or past.thread_id.len > MAX_REF_BYTES or past.title.len > MAX_TITLE_BYTES or past.provider.len > 24 or past.model.len > MAX_REF_BYTES)
-                return failure("invalid_history", "An earlier conversation can't be saved.");
-        }
-    }
+/// 1..32 bytes after trimming, valid UTF-8, no control characters.
+pub fn invalidName(name: []const u8) ?h.LocalError {
+    if (name.len == 0 or name.len > MAX_NAME_BYTES or !std.unicode.utf8ValidateSlice(name)) return failure("invalid_name", "Use a name between 1 and 32 bytes.");
+    for (name) |byte| if (byte < 0x20 or byte == 0x7f) return failure("invalid_name", "Use a name without line breaks.");
     return null;
 }
 
-pub fn knownCharacter(character: []const u8) bool {
-    return eq(character, "sprout") or eq(character, "moss") or eq(character, "vireo");
+/// Names are unique case-insensitively (ASCII folding, as the daemon does).
+fn taken(list: []const Companion, name: []const u8, except_id: []const u8) bool {
+    for (list) |c| if (!eq(c.id, except_id) and std.ascii.eqlIgnoreCase(std.mem.trim(u8, c.name, " \t"), name)) return true;
+    return false;
+}
+
+fn appearance(look: ?[]const u8, shape: ?[]const u8, color: ?[]const u8) E!?h.LocalError {
+    if (look) |v| if (!isValidLook(v)) return failure("invalid_look", "Choose one of the companion looks.");
+    if (shape) |v| if (!isValidShape(v)) return failure("invalid_shape", "Choose one of Cubby's shapes.");
+    if (color) |v| if (!isValidColor(v)) return failure("invalid_color", "Use auto, original or a #rrggbb color.");
+    return null;
+}
+
+fn putAppearance(a: A, params: *std.json.ObjectMap, look: ?[]const u8, shape: ?[]const u8, color: ?[]const u8) E!void {
+    if (look) |v| try params.put(a, "look", .{ .string = v });
+    if (shape) |v| try params.put(a, "shape", .{ .string = v });
+    if (color) |v| try params.put(a, "color", .{ .string = try colorOf(a, v) });
+}
+
+fn invalidBrain(autonomy: ?[]const u8, provider: ?[]const u8, model: ?[]const u8, orders: ?[]const u8) ?h.LocalError {
+    if (autonomy) |v| if (!isValidAutonomy(v)) return failure("invalid_autonomy", "Choose careful, steady or autonomous.");
+    if (provider) |v| if (v.len > MAX_PROVIDER_BYTES or !clean(v)) return failure("invalid_provider", "Choose a provider.");
+    if (model) |v| if (v.len > MAX_REF_BYTES or !clean(v)) return failure("invalid_model", "That model name is too long.");
+    if (orders) |v| if (v.len > MAX_ORDERS_BYTES or !std.unicode.utf8ValidateSlice(v)) return failure("invalid_orders", "Keep standing orders under 1024 bytes.");
+    return null;
+}
+
+fn clean(v: []const u8) bool {
+    for (v) |c| if (c < 0x20 or c == 0x7f) return false;
+    return true;
 }
 
 fn ref(id: []const u8) bool {
     if (id.len == 0 or id.len > 256) return false;
-    for (id) |c| if (c < 0x20 or c == 0x7f) return false;
-    return true;
+    return clean(id);
 }
 
 fn unsupported(e: h.LocalError) bool {
@@ -611,12 +974,22 @@ fn unsupported(e: h.LocalError) bool {
 fn named(e: h.LocalError) h.LocalError {
     const code = e.rpc_code orelse e.code;
     var out: h.LocalError = .{ .domain = "companion", .code = code, .message = "The host couldn't update companions.", .retryable = e.retryable, .delivery = e.delivery, .rpc_code = e.rpc_code };
-    if (eq(code, "conflict")) {
+    if (eq(code, "stale_revision") or eq(code, "conflict")) {
         out.message = "Companions changed on another device.";
     } else if (unsupported(e)) {
         out.message = "Update verde on the computer to use companions.";
-    } else if (eq(code, "invalid_params")) {
+    } else if (eq(code, "invalid_name")) {
+        out.message = "Use a name between 1 and 32 bytes.";
+    } else if (eq(code, "duplicate_name")) {
+        out.message = "Another companion already has that name.";
+    } else if (eq(code, "too_many_companions")) {
+        out.message = "Keep at most 8 companions.";
+    } else if (eq(code, "invalid_look") or eq(code, "invalid_shape") or eq(code, "invalid_color") or eq(code, "invalid_scope") or eq(code, "invalid_params")) {
         out.message = "The host rejected this companion.";
+    } else if (eq(code, "not_found")) {
+        out.message = "This companion no longer exists.";
+    } else if (eq(code, "companion_busy")) {
+        out.message = "This companion is working. Try again when its turn ends.";
     } else if (eq(code, "cancelled") or eq(code, "offline") or eq(e.domain, "transport")) {
         out.message = "Connect to the host to refresh companions.";
     }

@@ -110,11 +110,11 @@ internal fun companionSnapshot(state: CompanionUiState, browse: BrowseState): Co
     val panes = browse.home?.items.orEmpty()
     // A5-9: the core's one needs-you set (C8); panes only for the sheet's lists.
     val needs = panes.filter { it.needs_you }
-    val crew = visibleCrew(state.view?.crew?.takeIf { active != null && it.workspace_id == active.home_workspace_id && it.thread_id == active.thread_id })
+    val crew = visibleCrew(state.view?.crew?.takeIf { active != null && it.workspace_id == active.workspace_id && it.thread_id == active.thread_id })
     val thread = active?.takeIf { it.thread_id.isNotEmpty() }?.let { a ->
-        browse.workspaces?.items?.find { it.workspace_id == a.home_workspace_id }?.threads?.find { it.thread_id == a.thread_id }
+        browse.workspaces?.items?.find { it.workspace_id == a.workspace_id }?.threads?.find { it.thread_id == a.thread_id }
     }
-    val hidden = companionThreadIds(state.roster)
+    val hidden = companionThreadIds(state.companions)
     val attention = browse.attention
     val keys = attention?.needs?.map { chatKey(it.workspace_id, it.thread_id) }?.toCollection(LinkedHashSet())
         ?: bubbleNeedKeys(needs, crew, thread)
@@ -168,9 +168,8 @@ internal fun CompanionSheet(
     var settingsForLive by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(liveSettings) { if (liveSettings) { settingsForLive = true; settings = true; onLiveSettingsShown() } }
     var brainOnly by rememberSaveable { mutableStateOf(false) }
-    var confirmNew by rememberSaveable { mutableStateOf(false) }
-    var conversations by rememberSaveable { mutableStateOf(false) }
     var strip by rememberSaveable { mutableStateOf<StripPanel?>(null) }
+    var confirmNew by rememberSaveable { mutableStateOf(false) }
     var scheduled by rememberSaveable { mutableStateOf(false) }
     val schedules by companion.schedules.collectAsState()
     DisposableEffect(companion) {
@@ -191,7 +190,7 @@ internal fun CompanionSheet(
     val liveSupported = live?.voice?.collectAsState()?.value?.supported != false
     val transcriptState = transcript?.state?.collectAsState()?.value
     val working = transcriptState?.turn != null || snapshot.isWorking
-    val pose = companionPose(online, snapshot.asking || transcriptState?.thread?.approval != null, working)
+    val pose = avatarStateOf(online, snapshot.asking || transcriptState?.thread?.approval != null, working)
 
     val inPane = placement != MossPlacement.Sheet
     // In the sidebar's slot the way back to the chat list is one tap: closing Moss restores it.
@@ -200,19 +199,19 @@ internal fun CompanionSheet(
     val panel: @Composable ColumnScope.() -> Unit = panel@{
             if (active == null) {
                 if (inPane) CompanionPaneControls(onChats, onClose)
-                Box(Modifier.weight(1f)) { CompanionPlaceholder(state, workspaces.any { it.open }) }
+                Box(Modifier.weight(1f)) { CompanionPlaceholder(state) { settings = true } }
                 return@panel
             }
             val handoff = handoffStatus(state.view?.brain_switch)
             val shownStrip = shownPanel(strip, snapshot)
             // S32: the pills under the header carry the counts; the header doesn't repeat them.
             val pillsShown = snapshot.needKeys.isNotEmpty() || snapshot.failed > 0 || activitySummary(snapshot.activity.map { it.status }) != null
-            CompanionHeader(active, state.roster, pose, handoff ?: companionHeaderSuffix(snapshot.pulse.needsYou, snapshot.pulse.running).takeIf { !pillsShown },
+            CompanionHeader(active, state.companions, pose, handoff ?: companionHeaderSuffix(snapshot.pulse.needsYou, snapshot.pulse.running).takeIf { !pillsShown },
                 enabled = state.view?.can_edit == true && !state.saving,
                 // The status count toggles the panel it summarizes.
                 onSuffix = if (handoff == null) headerPanel(snapshot)?.let { panel -> { strip = if (shownStrip != null) null else panel } } else null,
                 suffixExpanded = shownStrip != null,
-                onNewConversation = { confirmNew = true }, onConversations = { conversations = true },
+                onNewConversation = { confirmNew = true },
                 onSwitch = companion::switchTo, onSettings = { settings = true }, onActivity = onActivity, onHideBubble = onHideBubble,
                 liveActive = liveUi?.active == true,
                 // A11-3: a voice notice goes in the same frame Live starts, before "Connecting…" shows.
@@ -236,20 +235,15 @@ internal fun CompanionSheet(
                 when {
                     liveFull && live != null -> LivePanel(live, liveName, onCollapse = { onLiveExpanded(false) })
                     transcript != null && transcriptState != null -> {
-                        val knownThreads = workspaces.find { it.workspace_id == active.home_workspace_id }?.threads.orEmpty() +
-                            workspaces.filter { it.workspace_id != active.home_workspace_id }.flatMap { it.threads }
+                        val knownThreads = workspaces.find { it.workspace_id == active.workspace_id }?.threads.orEmpty() +
+                            workspaces.filter { it.workspace_id != active.workspace_id }.flatMap { it.threads }
                         CompanionConversation(transcript, transcriptState, active, knownThreads, voice, onBrain = { brainOnly = true },
-                            onCitation = { onCitation(active.home_workspace_id, it) },
-                            onOpenThread = { onOpenChat(active.home_workspace_id, it) },
-                            onReset = { companion.resetConversation(active.id, thread.orEmpty()) })
+                            onCitation = { onCitation(active.workspace_id, it) },
+                            onOpenThread = { onOpenChat(active.workspace_id, it) })
                     }
-                    state.settingUp -> Centered { CircularProgressIndicator(); Text("Setting up ${active.name}'s conversation…") }
-                    state.setupError != null -> Centered {
-                        Text(state.setupError.orEmpty(), color = MaterialTheme.colorScheme.error)
-                        Button(onClick = companion::retrySetup, shape = MaterialTheme.shapes.small) { Text("Try again") }
-                    }
-                    state.view?.can_edit != true -> Centered { Text("${active.name} will be ready when the host is reachable.") }
-                    else -> Centered { CircularProgressIndicator(); Text("Waking ${active.name}…") }
+                    state.view?.can_edit != true -> Centered { Text("${active.displayName} will be ready when the host is reachable.") }
+                    // The daemon creates the thread with the companion; it shows once it has synced.
+                    else -> Centered { CircularProgressIndicator(); Text("Waking ${active.displayName}…") }
                 }
             }
     }
@@ -282,25 +276,18 @@ internal fun CompanionSheet(
             Column(Modifier.fillMaxWidth().height(minOf(screen * height, sheetMaxContentHeight())), content = panel)
         }
     }
-    if (settings && active != null) CompanionSettingsSheet(companion, manage, browseState, voice, live, transcript,
+    if (settings) CompanionSettingsSheet(companion, manage, browseState, voice, live, transcript,
         focusLive = settingsForLive) { settings = false; settingsForLive = false }
-    // The current conversation's history title: its own title unless generic, else the first thing the user said.
-    val currentTitle = active?.let { a ->
-        val summary = workspaces.find { it.workspace_id == a.home_workspace_id }?.threads?.find { it.thread_id == a.thread_id }
-        conversationTitle(transcriptState?.thread?.thread?.title ?: summary?.title, a.name,
-            transcriptState?.thread?.rows?.firstOrNull { it.role == "user" }?.body)
-    } ?: "Conversation"
     if (confirmNew && active != null) AlertDialog(onDismissRequest = { confirmNew = false },
         title = { LiveOverModal(); Text("Start a new conversation?") },
-        text = { Text("${active.name.ifBlank { "Your companion" }} starts fresh. This one stays in Conversations, so you can go back to it.") },
-        confirmButton = { TextButton(onClick = { confirmNew = false; companion.newConversation(currentTitle) }) { Text("New conversation") } },
+        text = { Text("${active.displayName} starts fresh. The current conversation is archived on the host.") },
+        confirmButton = { TextButton(onClick = { confirmNew = false; companion.newConversation(active.id) }) { Text("New conversation") } },
         dismissButton = { TextButton(onClick = { confirmNew = false }) { Text("Cancel") } })
-    if (conversations && active != null) ConversationsSheet(active, currentTitle, companionBrainLabel(active, transcriptState), companion, onNew = { conversations = false; confirmNew = true }) { conversations = false }
     if (scheduled && active != null) ScheduledSheet(companion, manage, browseState, active,
         onOpenChat = { ws, chat ->
             scheduled = false
             // The companion's own chat is already under this sheet.
-            if (ws != active.home_workspace_id || chat != active.thread_id) onOpenChat(ws, chat)
+            if (ws != active.workspace_id || chat != active.thread_id) onOpenChat(ws, chat)
         }, onDismiss = { scheduled = false })
     if (brainOnly && active != null) CompanionSettingsSheet(companion, manage, browseState, voice, live, transcript, startOnBrain = true) { brainOnly = false }
 }
@@ -346,34 +333,36 @@ private fun ChatsButton(onClick: () -> Unit) = IconButton(onClick = onClick, mod
 private fun CloseButton(onClick: () -> Unit) = IconButton(onClick = onClick, modifier = Modifier.named("Close companion")) { Icon(Icons.Filled.Close, contentDescription = null) }
 
 @Composable
-private fun CompanionPlaceholder(state: CompanionUiState, hasWorkspace: Boolean) {
+private fun CompanionPlaceholder(state: CompanionUiState, onCreate: () -> Unit) {
     Centered {
-        CompanionAvatar(CompanionCharacter.Sprout, CompanionPose.Idle, size = 96.dp)
+        CompanionAvatar(AvatarSpec(), CompanionState.Idle, size = 96.dp, badges = false)
         when {
-            !hasWorkspace -> Text("Add a workspace to meet your companion.")
-            state.view?.can_edit != true -> Text("Your companion will appear when the host is reachable.")
-            else -> { CircularProgressIndicator(); Text("Meeting your companion…") }
+            state.view?.loaded != true || state.view.can_edit != true -> Text("Your companions will appear when the host is reachable.")
+            else -> {
+                Text("Meet your first companion. It works across all your workspaces.")
+                Button(onClick = onCreate, shape = MaterialTheme.shapes.small, modifier = Modifier.testTag("companion-create-first")) { Text("Create a companion") }
+            }
         }
     }
 }
 
 @Composable
-internal fun CompanionHeader(active: CompanionEntry, roster: CompanionRoster?, pose: CompanionPose, suffix: String?, enabled: Boolean,
+internal fun CompanionHeader(active: CompanionEntry, companions: List<CompanionEntry>?, pose: CompanionState, suffix: String?, enabled: Boolean,
     onSwitch: (String) -> Unit, onSettings: () -> Unit, onActivity: () -> Unit, onHideBubble: () -> Unit,
-    liveActive: Boolean = false, onLive: (() -> Unit)? = null, onNewConversation: () -> Unit = {}, onConversations: () -> Unit = {},
+    liveActive: Boolean = false, onLive: (() -> Unit)? = null, onNewConversation: (() -> Unit)? = null,
     onSuffix: (() -> Unit)? = null, suffixExpanded: Boolean = false, onScheduled: (() -> Unit)? = null, scheduledCount: Int? = null,
     onChats: (() -> Unit)? = null, onClose: (() -> Unit)? = null, scheduledButton: Boolean = true) {
-    val character = CompanionCharacter.of(active.character)
-    val name = active.name.ifBlank { character.label }
+    val look = active.avatarLook
+    val name = active.displayName
     val suffixColor = when (pose) {
-        CompanionPose.Approval -> VerdeColors.Warning
-        CompanionPose.Working -> VerdeColors.Accent
+        CompanionState.Waiting -> VerdeColors.Warning
+        CompanionState.Working -> VerdeColors.Accent
         else -> VerdeColors.Muted
     }
     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = if (onChats != null) 0.dp else 12.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(if (onChats != null) 4.dp else 8.dp)) {
         onChats?.let { ChatsButton(it) }
-        CompanionAvatar(character, pose, size = 28.dp, description = if (name == character.label) name else "$name, ${character.label}")
+        CompanionAvatar(active.avatar, pose, size = 28.dp, description = companionAvatarLabel(name, look, pose))
         Column(Modifier.weight(1f).padding(vertical = 4.dp)) {
             Text(name, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (suffix != null) Text(suffix,
@@ -390,15 +379,13 @@ internal fun CompanionHeader(active: CompanionEntry, roster: CompanionRoster?, p
             IconButton(onClick = { menu = true }, modifier = Modifier.named("Companion menu")) { Icon(Icons.Filled.MoreVert, contentDescription = null) }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                 LiveOverMenu()
-                DropdownMenuItem(text = { Text("New conversation") }, enabled = enabled && active.thread_id.isNotEmpty(),
-                    onClick = { menu = false; onNewConversation() })
-                DropdownMenuItem(text = { Text("Conversations\u2026") }, onClick = { menu = false; onConversations() })
+                onNewConversation?.let { start -> DropdownMenuItem(text = { Text("New conversation") }, enabled = enabled && active.thread_id.isNotEmpty(),
+                    onClick = { menu = false; start() }) }
                 onScheduled?.let { open -> DropdownMenuItem(text = { Text("Scheduled tasks\u2026") }, onClick = { menu = false; open() }) }
                 DropdownMenuItem(text = { Text("All activity") }, onClick = { menu = false; onActivity() })
-                roster?.companions.orEmpty().filter { it.id != active.id }.forEach { entry ->
-                    val look = CompanionCharacter.of(entry.character)
-                    DropdownMenuItem(text = { Text("Switch to ${entry.name.ifBlank { look.label }}") }, enabled = enabled,
-                        leadingIcon = { CompanionAvatar(look, CompanionPose.Idle, size = 20.dp) },
+                companions.orEmpty().filter { it.id != active.id }.forEach { entry ->
+                    DropdownMenuItem(text = { Text("Switch to ${entry.displayName}") }, enabled = enabled,
+                        leadingIcon = { CompanionAvatar(entry.avatar, CompanionState.Idle, size = 20.dp, badges = false) },
                         onClick = { menu = false; onSwitch(entry.id) })
                 }
                 DropdownMenuItem(text = { Text("Settings") }, onClick = { menu = false; onSettings() })
@@ -528,7 +515,7 @@ private fun StripItem(row: StripRow) {
 
 @Composable
 private fun CompanionConversation(model: TranscriptModel, state: TranscriptState, active: CompanionEntry, threads: List<ThreadSummary>,
-    voice: CompanionVoice?, onBrain: () -> Unit, onCitation: (FileCitation) -> Unit, onOpenThread: (String) -> Unit, onReset: () -> Unit) {
+    voice: CompanionVoice?, onBrain: () -> Unit, onCitation: (FileCitation) -> Unit, onOpenThread: (String) -> Unit) {
     DisposableEffect(model) {
         model.setVisible(true)
         onDispose { model.setVisible(false) }
@@ -544,10 +531,7 @@ private fun CompanionConversation(model: TranscriptModel, state: TranscriptState
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp))
                 TranscriptPlaceholder.Empty -> Suggestions(active.name) { model.composer.ask(it) }
                 TranscriptPlaceholder.Loading -> Centered { CircularProgressIndicator() }
-                TranscriptPlaceholder.Missing -> Centered {
-                    Text("${active.name}'s conversation is no longer on the host.")
-                    Button(onClick = onReset, shape = MaterialTheme.shapes.small) { Text("Start a new conversation") }
-                }
+                TranscriptPlaceholder.Missing -> Centered { Text("${active.displayName}'s conversation is no longer on the host.") }
                 TranscriptPlaceholder.Offline -> Centered { Text("This conversation will load when the host is reachable.") }
                 TranscriptPlaceholder.Error -> Centered {
                     Text("Couldn't load this conversation.")
@@ -640,7 +624,7 @@ internal const val HOLD_TO_TALK_MS = 400L
 
 /** Device-local voice settings: when to read replies aloud, speed, voice and recognizer. */
 @Composable
-private fun VoiceSettings(voice: CompanionVoice) {
+internal fun VoiceSettings(voice: CompanionVoice) {
     val prefs = voice.prefs
     val context = LocalContext.current
     val policy = effectiveReadAloud(prefs.readAloud, talkBackOn(context))
@@ -704,207 +688,6 @@ private fun Suggestions(name: String, onPick: (String) -> Unit) {
     }
 }
 
-// ---- Settings ----
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-internal fun CompanionSettingsSheet(companion: CompanionModel, manage: ManageModel, browse: BrowseState, voice: CompanionVoice? = null,
-    live: LiveVoice? = null, transcript: TranscriptModel? = null, startOnBrain: Boolean = false,
-    /** A2-8: opened to repair live voice: scroll to its API keys and highlight them. */
-    focusLive: Boolean = false, onDismiss: () -> Unit) {
-    var brain by remember { mutableStateOf(startOnBrain) }
-    val transcriptState = transcript?.state?.collectAsState()?.value
-    val sheetScroll = rememberScrollState()
-    var liveTop by remember { mutableStateOf<Int?>(null) }
-    var liveHighlight by remember { mutableStateOf(focusLive) }
-    val liveMargin = with(androidx.compose.ui.platform.LocalDensity.current) { 12.dp.roundToPx() }
-    LaunchedEffect(focusLive, liveTop != null) {
-        if (!focusLive || liveTop == null) return@LaunchedEffect
-        // Let the sheet open and its sections load, then scroll the live-voice keys to the top (the
-        // newest position: sections above can still grow) and fade the highlight after a moment.
-        kotlinx.coroutines.delay(600)
-        val top = liveTop ?: return@LaunchedEffect
-        sheetScroll.animateScrollTo((top - liveMargin).coerceAtLeast(0))
-        kotlinx.coroutines.delay(2_500)
-        liveHighlight = false
-    }
-    if (brain) {
-        CompanionBrainSheet(companion, manage, browse, transcript) { brain = false; if (startOnBrain) onDismiss() }
-        return
-    }
-    val state by companion.state.collectAsState()
-    val roster = state.roster ?: return
-    val active = activeCompanion(roster) ?: return
-    var adding by rememberSaveable { mutableStateOf(false) }
-    var confirmRemove by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) { companion.clearSaveError() }
-    ModalBottomSheet(dragHandle = { TopModalDragHandle() }, onDismissRequest = onDismiss, containerColor = VerdeColors.Panel,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        modifier = Modifier.testTag(COMPANION_SETTINGS), contentWindowInsets = { WindowInsets(0) }, scrimColor = androidx.compose.ui.graphics.Color.Unspecified) {
-        SheetDismissBackdrop(onDismiss)
-        LiveOverModal()
-        Column(Modifier.fillMaxWidth().heightIn(max = sheetMaxContentHeight() - 48.dp).navigationBarsPadding()) {
-            SheetHeader("Companion settings", onDismiss)
-            Column(Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(sheetScroll).padding(bottom = 24.dp)) {
-                VerdeSection("Companions")
-                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    roster.companions.forEach { entry ->
-                        val selected = entry.id == active.id && !adding
-                        FilterChip(selected = selected, onClick = { adding = false; if (entry.id != active.id) companion.switchTo(entry.id) },
-                            enabled = !state.saving && state.view?.can_edit == true,
-                            label = { Text(entry.name.ifBlank { CompanionCharacter.of(entry.character).label }, maxLines = 1) },
-                            leadingIcon = { CompanionAvatar(CompanionCharacter.of(entry.character), CompanionPose.Idle, size = 24.dp) })
-                    }
-                    if (roster.companions.size < MAX_COMPANIONS) FilterChip(selected = adding, onClick = { adding = true },
-                        enabled = !state.saving && state.view?.can_edit == true, label = { Text("Add") },
-                        leadingIcon = { Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp)) })
-                }
-                if (adding) AddCompanion(companion, state, roster) { adding = false }
-                else key(active.id) { EditCompanion(companion, manage, state, browse, roster, active, companionBrainLabel(active, transcriptState), onRemove = { confirmRemove = true }, onDone = onDismiss,
-                    onBrain = { brain = true }) }
-                if (voice != null) {
-                    HorizontalDivider(Modifier.padding(vertical = 8.dp), color = VerdeColors.Border)
-                    VoiceSettings(voice)
-                }
-                if (live != null) {
-                    HorizontalDivider(Modifier.padding(vertical = 8.dp), color = VerdeColors.Border)
-                    Box(Modifier.fillMaxWidth().onGloballyPositioned { liveTop = it.positionInParent().y.toInt() }
-                        .then(if (liveHighlight) Modifier.padding(horizontal = 4.dp)
-                            .border(2.dp, VerdeColors.Accent, RoundedCornerShape(12.dp)) else Modifier)) {
-                        Column { LiveVoiceSettings(live) }
-                    }
-                }
-            }
-        }
-    }
-    if (confirmRemove) AlertDialog(onDismissRequest = { confirmRemove = false },
-        title = { LiveOverModal(); Text("Remove ${active.name}?") },
-        text = { Text("${active.name}'s conversation stays on the host. You can't undo this here.") },
-        confirmButton = { TextButton(onClick = { confirmRemove = false; companion.remove(active.id) }) { Text("Remove", color = MaterialTheme.colorScheme.error) } },
-        dismissButton = { TextButton(onClick = { confirmRemove = false }) { Text("Cancel") } })
-}
-
-@Composable
-private fun CharacterPicker(selected: CompanionCharacter, enabled: Boolean, onPick: (CompanionCharacter) -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        CompanionCharacter.entries.forEach { character ->
-            val on = character == selected
-            Column(Modifier.weight(1f).background(if (on) VerdeColors.AccentWash else VerdeColors.PanelAlt, RoundedCornerShape(10.dp))
-                .border(1.dp, if (on) VerdeColors.Accent else VerdeColors.Border, RoundedCornerShape(10.dp))
-                .selectable(selected = on, enabled = enabled, role = Role.RadioButton) { onPick(character) }
-                .nameOnly(character.label, selected = on)
-                .padding(8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                CompanionAvatar(character, CompanionPose.Idle, size = 56.dp)
-                Text(character.label, style = MaterialTheme.typography.labelLarge)
-            }
-        }
-    }
-}
-
-@Composable
-private fun AddCompanion(companion: CompanionModel, state: CompanionUiState, roster: CompanionRoster, onDone: () -> Unit) {
-    var character by rememberSaveable { mutableStateOf(CompanionCharacter.Moss) }
-    var name by rememberSaveable { mutableStateOf(suggestedName(roster, CompanionCharacter.Moss)) }
-    var edited by rememberSaveable { mutableStateOf(false) }
-    val enabled = !state.saving && state.view?.can_edit == true
-    VerdeSection("New companion")
-    CharacterPicker(character, enabled) {
-        character = it
-        if (!edited) name = suggestedName(roster, it)
-    }
-    OutlinedTextField(name, onValueChange = { name = clipUtf8(it.replace('\n', ' '), MAX_COMPANION_NAME_BYTES); edited = true },
-        label = { Text("Name") }, singleLine = true, enabled = enabled,
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp))
-    state.saveError?.let { Text(it, Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error) }
-    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.End) {
-        TextButton(onClick = onDone) { Text("Cancel") }
-        Button(onClick = { companion.add(character, name, onSaved = onDone) }, enabled = enabled && cleanCompanionName(name).isNotEmpty(),
-            shape = MaterialTheme.shapes.small) { Text(if (state.saving) "Adding…" else "Add companion") }
-    }
-}
-
-@Composable
-private fun EditCompanion(companion: CompanionModel, manage: ManageModel, state: CompanionUiState, browse: BrowseState,
-    roster: CompanionRoster, active: CompanionEntry, brain: String, onRemove: () -> Unit, onDone: () -> Unit, onBrain: () -> Unit) {
-    var name by rememberSaveable { mutableStateOf(active.name) }
-    var character by rememberSaveable { mutableStateOf(CompanionCharacter.of(active.character)) }
-    var orders by rememberSaveable { mutableStateOf(active.orders) }
-    val enabled = !state.saving && state.view?.can_edit == true
-    val workspace = browse.workspaces?.items?.find { it.workspace_id == active.home_workspace_id }
-
-    VerdeSection("Name")
-    OutlinedTextField(name, onValueChange = { name = clipUtf8(it.replace('\n', ' '), MAX_COMPANION_NAME_BYTES) },
-        singleLine = true, enabled = enabled, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).testTag("companion-name"))
-    VerdeSection("Character")
-    CharacterPicker(character, enabled) { character = it }
-    VerdeSection("Standing orders")
-    OutlinedTextField(orders, onValueChange = { orders = clipUtf8(it, MAX_COMPANION_ORDERS_BYTES) }, enabled = enabled,
-        minLines = 3, maxLines = 8, placeholder = { Text("Always run the tests before calling work done.") },
-        supportingText = { Text("Sent with every message to ${cleanCompanionName(name).ifEmpty { "your companion" }}.") },
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp))
-    VerdeSection("Brain")
-    // Hermes-style: the brain has its own page; here, its summary.
-    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(onClickLabel = "Change brain", onClick = onBrain)
-        .nameOnly("Brain: $brain")
-        .padding(horizontal = 16.dp, vertical = 8.dp).testTag("companion-brain-row"), verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        ProviderGlyph(active.provider.ifEmpty { null })
-        Text(brain, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, maxLines = 1,
-            overflow = TextOverflow.Ellipsis)
-        Text("\u203a", style = MaterialTheme.typography.titleMedium, color = VerdeColors.Subtle)
-    }
-    workspace?.let {
-        Text("Lives in ${it.label}", Modifier.padding(horizontal = 16.dp, vertical = 8.dp), style = MaterialTheme.typography.bodySmall, color = VerdeColors.Subtle)
-    }
-    state.saveError?.let { Text(it, Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error) }
-    if (state.view?.can_edit != true) Text("Connect to the host to change companions.", Modifier.padding(horizontal = 16.dp), color = VerdeColors.Muted)
-    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-        if (roster.companions.size > 1) TextButton(onClick = onRemove, enabled = enabled) {
-            Text("Remove", color = MaterialTheme.colorScheme.error)
-        }
-        Spacer(Modifier.weight(1f))
-        Button(onClick = {
-            companion.update(active.copy(name = cleanCompanionName(name), character = character.id, orders = cleanOrders(orders)), onSaved = onDone)
-        }, enabled = enabled && cleanCompanionName(name).isNotEmpty(), shape = MaterialTheme.shapes.small) {
-            Text(if (state.saving) "Saving…" else "Save")
-        }
-    }
-}
-
-
-/** The companion's conversations: the current one, then earlier ones (tap to resume, long-press to remove from the list). */
-@OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
-@Composable
-private fun ConversationsSheet(active: CompanionEntry, currentTitle: String, currentBrain: String, companion: CompanionModel, onNew: () -> Unit, onDismiss: () -> Unit) {
-    val state by companion.state.collectAsState()
-    val now = rememberNow(false)
-    val enabled = state.view?.can_edit == true && !state.saving
-    ModalBottomSheet(dragHandle = { TopModalDragHandle() }, onDismissRequest = onDismiss, containerColor = VerdeColors.Panel,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), modifier = Modifier.testTag(COMPANION_CONVERSATIONS)) {
-        LiveOverModal()
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
-            Text("Conversations", Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.titleLarge)
-            if (active.thread_id.isNotEmpty()) ConversationRow(currentTitle, currentBrain,
-                "Current", current = true, enabled = false, onOpen = {}, onRemove = null)
-            // S30: the Schedules empty-state pattern: icon, one line, one action.
-            if (active.history.isEmpty()) QuietEmptyState(R.drawable.ic_conversations, "Earlier conversations appear here after you start a new one.",
-                "New conversation", enabled = enabled && active.thread_id.isNotEmpty(), onAction = onNew)
-            active.history.forEach { past ->
-                key(past.thread_id) {
-                    ConversationRow(past.title.ifBlank { "Conversation" }, brainLabel(providerName(past.provider), past.model.ifEmpty { null }, null),
-                        past.ended_at_ms.takeIf { it > 0 }?.let { agoLabel(it, now) }, current = false, enabled = enabled,
-                        onOpen = { companion.resumeConversation(past.thread_id, currentTitle, onSaved = onDismiss) },
-                        onRemove = { companion.forgetConversation(past.thread_id) })
-                }
-            }
-            state.saveError?.let { Text(it, Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error) }
-        }
-    }
-}
-
-internal const val COMPANION_CONVERSATIONS = "companion-conversations"
-
 /** X: a sheet tall enough to reach the top keeps its handle clear of the status bar and cutout. */
 internal val SheetTopInsets: WindowInsets
     @Composable get() = WindowInsets.statusBars.union(WindowInsets.displayCutout).only(WindowInsetsSides.Top)
@@ -931,29 +714,4 @@ internal fun companionBrainLabel(active: CompanionEntry, state: TranscriptState?
     return brainLabel(providerName(active.provider), active.model.ifEmpty { null }, null)
 }
 
-private fun providerName(id: String): String? = id.takeIf { it.isNotEmpty() }?.let { p -> PROVIDERS.find { it.first == p }?.second ?: p }
-
-@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
-@Composable
-private fun ConversationRow(title: String, brain: String, detail: String?, current: Boolean, enabled: Boolean, onOpen: () -> Unit, onRemove: (() -> Unit)?) {
-    var menu by remember { mutableStateOf(false) }
-    Box {
-        Row(Modifier.fillMaxWidth().heightIn(min = 56.dp)
-            .combinedClickable(enabled = enabled || onRemove != null, onClickLabel = "Resume", onLongClickLabel = "More",
-                onClick = { if (enabled) onOpen() }, onLongClick = { if (onRemove != null) menu = true })
-            .nameOnly(listOfNotNull(title, brain, detail).joinToString(", "), selected = current.takeIf { it })
-            .padding(horizontal = 16.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Column(Modifier.weight(1f)) {
-                Text(title, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    color = if (current) VerdeColors.Accent else VerdeColors.Text)
-                Text(listOfNotNull(brain, detail).joinToString(" \u00b7 "), style = MaterialTheme.typography.labelSmall,
-                    color = VerdeColors.Subtle, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-        }
-        if (onRemove != null) DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            LiveOverMenu()
-            DropdownMenuItem(text = { Text("Remove from list") }, onClick = { menu = false; onRemove() })
-        }
-    }
-}
+internal fun providerName(id: String): String? = id.takeIf { it.isNotEmpty() }?.let { p -> PROVIDERS.find { it.first == p }?.second ?: p }

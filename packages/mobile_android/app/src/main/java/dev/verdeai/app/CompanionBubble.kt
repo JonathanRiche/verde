@@ -136,11 +136,11 @@ internal fun bubbleNeedKeys(needs: List<Pane>, crew: List<CompanionLink>, compan
 
 /** The avatar ring: amber for an approval or input, red when only failures need the user. */
 @Composable
-internal fun needsRing(pose: CompanionPose, count: Int, failed: Int = 0): androidx.compose.ui.graphics.Color = when {
+internal fun needsRing(pose: CompanionState, count: Int, failed: Int = 0): androidx.compose.ui.graphics.Color = when {
     // A7-1: an unseen failure alone rings red.
     count == 0 && failed > 0 -> VerdeColors.Danger
     count == 0 -> VerdeColors.Border
-    pose == CompanionPose.Approval -> VerdeColors.Warning
+    pose == CompanionState.Waiting -> VerdeColors.Warning
     else -> VerdeColors.Danger
 }
 
@@ -157,16 +157,16 @@ internal fun bubbleDescription(name: String, count: Int, failed: Int = 0): Strin
 }
 
 /** TalkBack's value follows the same live state as the avatar, ring and badge. */
-internal fun bubbleStateValue(pose: CompanionPose, count: Int, running: Boolean, failed: Int,
+internal fun bubbleStateValue(pose: CompanionState, count: Int, running: Boolean, failed: Int,
     talk: TalkState = TalkState.Idle, speaking: Boolean = false, live: Boolean = false): String = when {
     live -> "Live voice"
     talk is TalkState.Listening -> if (talk.cancelArmed) "Release to cancel" else "Listening"
     talk is TalkState.Finishing -> "Transcribing"
     speaking -> "Speaking"
-    pose == CompanionPose.Paused -> "Offline"
+    pose == CompanionState.Blocked -> "Offline"
     count > 0 -> "Needs you"
     failed > 0 -> "Failed"
-    running || pose == CompanionPose.Working -> "Working"
+    running || pose == CompanionState.Working -> "Working"
     else -> "Ready"
 }
 
@@ -328,8 +328,8 @@ internal fun CompanionBubbleLayer(
     shown: Boolean,
     chip: BubbleChip,
     name: String,
-    character: CompanionCharacter,
-    pose: CompanionPose,
+    character: AvatarSpec,
+    pose: CompanionState,
     count: Int,
     running: Boolean,
     talk: BubbleTalk?,
@@ -356,7 +356,7 @@ internal fun CompanionBubbleLayer(
 internal const val COMPANION_DOCK = "companion-dock"
 
 /** Everything the docked Moss shows; the same hooks the floating bubble has. */
-internal class CompanionDockState(val name: String, val character: CompanionCharacter, val pose: CompanionPose, val count: Int,
+internal class CompanionDockState(val name: String, val character: AvatarSpec, val pose: CompanionState, val count: Int,
     val running: Boolean, val chip: BubbleChip, val talk: BubbleTalk?, val live: BubbleLive?, val opened: Boolean, val onToggle: () -> Unit,
     /** A7-1: chats the core lists as failed and unseen. */
     val failed: Int = 0)
@@ -410,7 +410,7 @@ private fun DockAvatar(state: CompanionDockState) {
     val talking = state.talk != null && state.talk.state !is TalkState.Idle
     Box(Modifier.size(36.dp), contentAlignment = Alignment.Center) {
         if (state.running || talking) RunningRing(reduced)
-        CompanionAvatar(state.character, if (talking) CompanionPose.Working else state.pose, size = 28.dp)
+        CompanionAvatar(state.character, if (talking) CompanionState.Working else state.pose, size = 28.dp, badges = false)
         if (state.count > 0) NeedsBadge(state.count, Modifier.align(Alignment.TopEnd))
     }
 }
@@ -533,7 +533,7 @@ internal fun CompanionHeaderButton(state: CompanionDockState) {
             Box(Modifier.size(36.dp).background(if (talking) VerdeColors.AccentWash else VerdeColors.Panel, CircleShape)
                 .border(1.dp, if (talking) VerdeColors.Accent else needsRing(state.pose, state.count, state.failed), CircleShape),
                 contentAlignment = Alignment.Center) {
-                CompanionAvatar(state.character, if (talking) CompanionPose.Working else state.pose, size = 30.dp)
+                CompanionAvatar(state.character, if (talking) CompanionState.Working else state.pose, size = 30.dp, badges = false)
             }
         }
         if (state.count > 0) NeedsBadge(state.count, Modifier.align(Alignment.TopEnd))
@@ -561,7 +561,7 @@ private enum class BubbleGesture { Tap, Drag, Hold }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun CompanionBubble(prefs: BubblePrefs, name: String, character: CompanionCharacter, pose: CompanionPose, count: Int,
+private fun CompanionBubble(prefs: BubblePrefs, name: String, character: AvatarSpec, pose: CompanionState, count: Int,
     running: Boolean, chip: String?, talk: BubbleTalk?, live: BubbleLive?, failed: Int, focusModifier: Modifier, windowPadding: PaddingValues, onOpen: () -> Unit, onHide: () -> Unit) {
     val context = LocalContext.current
     val reduced = remember(context) { reducedMotion(context) }
@@ -705,7 +705,7 @@ private fun CompanionBubble(prefs: BubblePrefs, name: String, character: Compani
                     // A11-3: amber only while something asks for approval or input; failures alone are red.
                     .border(1.dp, if (talking) VerdeColors.Accent else needsRing(pose, count, failed), CircleShape),
                     contentAlignment = Alignment.Center) {
-                    CompanionAvatar(character, if (talking) CompanionPose.Working else pose, size = 42.dp)
+                    CompanionAvatar(character, if (talking) CompanionState.Working else pose, size = 42.dp, badges = false)
                 }
                 if (count > 0) NeedsBadge(count, Modifier.align(Alignment.TopEnd))
             }

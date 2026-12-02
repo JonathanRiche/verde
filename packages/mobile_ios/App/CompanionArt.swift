@@ -2,380 +2,665 @@ import SwiftUI
 import UIKit
 
 /*
- * Companion characters as theme-derived vector art, ported from the desktop
- * (`packages/desktop/src/ui/companion.zig`: renderSprout / renderMoss / renderVireo). Geometry is in
- * the desktop's 46-unit design box; colors derive from the active theme's background, text,
- * accent, border, muted panel, warning and danger exactly like the desktop palettes. Gradients are
- * sampled at their midpoint, as the desktop does.
+ * Companion looks v2, ported from the canonical mockup art (`mockups/companion-looks.js`, contract
+ * §6). Each look is drawn by `CompanionLooks.swift` into a small display list in its SVG viewBox
+ * units, with the same shapes, colors (CSS `color-mix` in sRGB) and animated parts as the mockup;
+ * this file holds the colors, the theme poles (`mockups/themes.js`), the path parser, the renderer,
+ * the per-look motion table and the `CompanionAvatar` view.
  */
 
-/// Linear sRGB components (0...1) for the desktop's palette math.
-struct ArtColor: Equatable {
+// MARK: - Colors
+
+/// sRGB components (0...1) with straight alpha, mixed like CSS `color-mix(in srgb, …)`.
+struct ArtColor: Hashable {
     var r: Double, g: Double, b: Double, a: Double
 
     init(r: Double, g: Double, b: Double, a: Double = 1) { self.r = r; self.g = g; self.b = b; self.a = a }
-    init(_ color: Color) {
+    init(hex: UInt32) {
+        self.init(r: Double((hex >> 16) & 255) / 255, g: Double((hex >> 8) & 255) / 255, b: Double(hex & 255) / 255)
+    }
+    /// `#rrggbb` (any case); nil otherwise.
+    init?(hexString: String) {
+        guard hexString.count == 7, hexString.first == "#", let value = UInt32(hexString.dropFirst(), radix: 16) else { return nil }
+        self.init(hex: value)
+    }
+    /// A theme color resolved for `scheme` (dynamic System colors differ per appearance).
+    init(_ color: Color, scheme: ColorScheme) {
+        let traits = UITraitCollection(userInterfaceStyle: scheme == .dark ? .dark : .light)
         var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0, alpha: CGFloat = 1
-        UIColor(color).getRed(&red, green: &green, blue: &blue, alpha: &alpha)
+        UIColor(color).resolvedColor(with: traits).getRed(&red, green: &green, blue: &blue, alpha: &alpha)
         self.init(r: Double(red), g: Double(green), b: Double(blue), a: Double(alpha))
     }
 
+    static let white = ArtColor(hex: 0xffffff)
+    static let black = ArtColor(hex: 0x000000)
+
+    /// Relative luma on the encoded values, as `themes.js` computes it.
     var luma: Double { r * 0.2126 + g * 0.7152 + b * 0.0722 }
     var color: Color { Color(.sRGB, red: r, green: g, blue: b, opacity: a) }
 
-    func mix(_ to: ArtColor, _ amount: Double) -> ArtColor {
-        let t = min(max(amount, 0), 1)
-        return ArtColor(r: r + (to.r - r) * t, g: g + (to.g - g) * t, b: b + (to.b - b) * t, a: a + (to.a - a) * t)
+    /// `color-mix(in srgb, self (1-t), other t)`: premultiplied, so a transparent side keeps the other's hue.
+    func mix(_ other: ArtColor, _ t: Double) -> ArtColor {
+        let t = min(max(t, 0), 1)
+        let alpha = a * (1 - t) + other.a * t
+        guard alpha > 0 else { return ArtColor(r: 0, g: 0, b: 0, a: 0) }
+        func channel(_ x: Double, _ y: Double) -> Double { (x * a * (1 - t) + y * other.a * t) / alpha }
+        return ArtColor(r: channel(r, other.r), g: channel(g, other.g), b: channel(b, other.b), a: alpha)
     }
-    func alpha(_ value: Int) -> ArtColor { ArtColor(r: r, g: g, b: b, a: Double(value) / 255) }
-    private func shift(_ amount: Double) -> ArtColor {
-        ArtColor(r: min(max(r + amount, 0), 1), g: min(max(g + amount, 0), 1), b: min(max(b + amount, 0), 1), a: a)
-    }
-    /// `theme.raiseAgainst`: away from the backing (darker on light palettes).
-    func raised(_ amount: Double, backing: ArtColor, foreground: ArtColor) -> ArtColor {
-        backing.luma > foreground.luma ? shift(-amount) : shift(amount)
-    }
-    func distance(_ other: ArtColor) -> Double { abs(luma - other.luma) }
+    /// `color-mix(in srgb, self percent%, transparent)`.
+    func alpha(_ percent: Double) -> ArtColor { ArtColor(r: r, g: g, b: b, a: a * percent / 100) }
 }
 
-/// The theme roles the desktop character palettes read.
-struct CharacterTheme {
-    var background, text, subtle, accent, border, panelMuted, warning, danger: ArtColor
+/// The colors a look paints from: the four poles plus accent, warning and danger (contract §6).
+struct CompanionPalette: Hashable {
+    var dark: ArtColor, light: ArtColor, muted: ArtColor, border: ArtColor
+    var accent: ArtColor, warning: ArtColor, danger: ArtColor
 
-    static var current: CharacterTheme {
-        CharacterTheme(background: ArtColor(VerdeTheme.background), text: ArtColor(VerdeTheme.text), subtle: ArtColor(VerdeTheme.subtle),
-                       accent: ArtColor(VerdeTheme.accent), border: ArtColor(VerdeTheme.border), panelMuted: ArtColor(VerdeTheme.mutedPanel),
-                       warning: ArtColor(VerdeTheme.warning), danger: ArtColor(VerdeTheme.danger))
+    /// `ORIGINAL` in companion-looks.js: Verde Legacy, pinned whatever the theme.
+    static let original = CompanionPalette(dark: ArtColor(hex: 0x0d1213), light: ArtColor(hex: 0xf0f0f5), muted: ArtColor(hex: 0x38393e),
+                                           border: ArtColor(hex: 0x375846), accent: ArtColor(hex: 0x50c878),
+                                           warning: ArtColor(hex: 0xfbbf24), danger: ArtColor(hex: 0xff6464))
+
+    /// The poles from theme roles, as `themes.js` `apply()` derives them: dark themes use
+    /// bg/text/panel-muted/border; light themes flip so cream stays cream and eyes stay dark.
+    static func poles(background: ArtColor, text: ArtColor, panelMuted: ArtColor, border: ArtColor,
+                      accent: ArtColor, warning: ArtColor, danger: ArtColor) -> CompanionPalette {
+        let light = background.luma >= 0.5
+        if !light {
+            return CompanionPalette(dark: background, light: text, muted: panelMuted, border: border, accent: accent, warning: warning, danger: danger)
+        }
+        return CompanionPalette(dark: text.mix(.black, 0.25), light: .white, muted: text.mix(background, 0.55),
+                                border: accent.mix(text, 0.5), accent: accent, warning: warning, danger: danger)
     }
-    var textIsLighter: Bool { text.luma >= background.luma }
-    var poleLight: ArtColor { textIsLighter ? text : background }
-    var poleDark: ArtColor { textIsLighter ? background : text }
-    var charSurface: ArtColor { background.raised(0.035, backing: background, foreground: text) }
+
+    /// The active Verde theme for `scheme`.
+    static func theme(_ scheme: ColorScheme) -> CompanionPalette {
+        // The accent-tinted border role (desktop `border`), not the hairline the chrome uses.
+        let border = AppearanceSettings.shared.color("border", fallback: 0x375846, light: 0xa6d4b8)
+        return poles(background: ArtColor(VerdeTheme.background, scheme: scheme), text: ArtColor(VerdeTheme.text, scheme: scheme),
+                     panelMuted: ArtColor(VerdeTheme.mutedPanel, scheme: scheme), border: ArtColor(border, scheme: scheme),
+                     accent: ArtColor(VerdeTheme.accent, scheme: scheme), warning: ArtColor(VerdeTheme.warning, scheme: scheme),
+                     danger: ArtColor(VerdeTheme.danger, scheme: scheme))
+    }
+
+    /// This palette with `look`'s key role set to `key`.
+    func pinning(_ look: CompanionLook, to key: ArtColor) -> CompanionPalette {
+        var out = self
+        switch look.keyRole {
+        case .accent: out.accent = key
+        case .warning: out.warning = key
+        case .danger: out.danger = key
+        }
+        return out
+    }
 }
 
-extension CompanionCharacter {
-    /// Full-size design box (desktop `fullCharacterSize`).
-    var designSize: CGSize {
+/// The palette one avatar renders with: `auto` follows `theme` (or uses `original` when theme
+/// matching is off), `original` pins Verde Legacy, a hex pins the look's key color on the theme.
+func companionPalette(theme: CompanionPalette, look: CompanionLook, color: CompanionColorChoice, matchTheme: Bool) -> CompanionPalette {
+    switch color.effective(matchTheme: matchTheme) {
+    case .auto: return theme
+    case .original: return .original
+    case .hex(let value):
+        guard let key = ArtColor(hexString: value) else { return theme }
+        return theme.pinning(look, to: key)
+    }
+}
+
+// MARK: - SVG path data
+
+/// Parses SVG path data (M L H V Q C Z, absolute and relative) in viewBox units.
+func svgPath(_ d: String) -> Path {
+    enum Token { case command(Character), number(Double) }
+    var tokens: [Token] = []
+    let chars = Array(d.unicodeScalars)
+    var i = 0
+    while i < chars.count {
+        let c = chars[i]
+        if CharacterSet.letters.contains(c), c != "e", c != "E" { tokens.append(.command(Character(c))); i += 1; continue }
+        if c == " " || c == "," || c == "\n" || c == "\t" { i += 1; continue }
+        var j = i
+        if chars[j] == "-" || chars[j] == "+" { j += 1 }
+        var seenDot = false
+        while j < chars.count, CharacterSet.decimalDigits.contains(chars[j]) || (chars[j] == "." && !seenDot) {
+            if chars[j] == "." { seenDot = true }
+            j += 1
+        }
+        if j < chars.count, chars[j] == "e" || chars[j] == "E" {
+            j += 1
+            if j < chars.count, chars[j] == "-" || chars[j] == "+" { j += 1 }
+            while j < chars.count, CharacterSet.decimalDigits.contains(chars[j]) { j += 1 }
+        }
+        if j == i { i += 1; continue }
+        var text = ""
+        text.unicodeScalars.append(contentsOf: chars[i..<j])
+        tokens.append(.number(Double(text) ?? 0))
+        i = j
+    }
+
+    var path = Path()
+    var current = CGPoint.zero, start = CGPoint.zero
+    var command: Character = "M"
+    var index = 0
+    func number() -> Double? {
+        guard index < tokens.count, case .number(let value) = tokens[index] else { return nil }
+        index += 1
+        return value
+    }
+    func point(_ relative: Bool) -> CGPoint? {
+        guard let x = number(), let y = number() else { return nil }
+        return relative ? CGPoint(x: current.x + x, y: current.y + y) : CGPoint(x: x, y: y)
+    }
+    while index < tokens.count {
+        if case .command(let c) = tokens[index] { command = c; index += 1 }
+        let relative = command.isLowercase
+        switch command.uppercased() {
+        case "M":
+            guard let p = point(relative) else { index += 1; continue }
+            path.move(to: p); current = p; start = p
+            command = relative ? "l" : "L"
+        case "L":
+            guard let p = point(relative) else { index += 1; continue }
+            path.addLine(to: p); current = p
+        case "H":
+            guard let x = number() else { index += 1; continue }
+            current = CGPoint(x: relative ? current.x + x : x, y: current.y); path.addLine(to: current)
+        case "V":
+            guard let y = number() else { index += 1; continue }
+            current = CGPoint(x: current.x, y: relative ? current.y + y : y); path.addLine(to: current)
+        case "Q":
+            guard let c1 = point(relative), let p = point(relative) else { index += 1; continue }
+            path.addQuadCurve(to: p, control: c1); current = p
+        case "C":
+            guard let c1 = point(relative), let c2 = point(relative), let p = point(relative) else { index += 1; continue }
+            path.addCurve(to: p, control1: c1, control2: c2); current = p
+        case "Z":
+            path.closeSubpath(); current = start
+            if index < tokens.count, case .number = tokens[index] { index += 1 }
+        default:
+            index += 1
+        }
+    }
+    return path
+}
+
+// MARK: - Display list
+
+/// Animated parts of a look (the mockup's CSS classes).
+enum ArtPart: Equatable { case wag, flapL, flapR, toolL, toolR, sproutLeaves, cubbyHover, cubbyWave, mossGlow, bloomPetals }
+
+struct ArtShape {
+    var path: Path
+    var fill: ArtColor?
+    var stroke: ArtColor?
+    var width: Double = 1
+    /// Round caps and joins (paths and polygons); ellipses and boxes use the SVG defaults.
+    var round = false
+    /// `cubbyFlow`: a dashed glow that only shows (and runs) while working.
+    var flow = false
+}
+
+indirect enum ArtNode {
+    case shape(ArtShape)
+    /// A transform from its attribute, an optional animated part and that part's transform origin.
+    case group(CGAffineTransform, ArtPart?, CGPoint, [ArtNode])
+}
+
+/// SVG `rotate(deg cx cy)`.
+func artRotate(_ degrees: Double, _ cx: Double, _ cy: Double) -> CGAffineTransform {
+    guard degrees != 0 else { return .identity }
+    return CGAffineTransform(translationX: cx, y: cy).rotated(by: degrees * .pi / 180).translatedBy(x: -cx, y: -cy)
+}
+
+/// Builds a look's display list. Method names follow the mockup's helpers (`ell`, `box`, `path`…).
+final class ArtBuilder {
+    let pal: CompanionPalette
+    private var stack: [[ArtNode]] = [[]]
+    init(_ palette: CompanionPalette) { pal = palette }
+    var nodes: [ArtNode] { stack[0] }
+
+    private func add(_ node: ArtNode) { stack[stack.count - 1].append(node) }
+
+    func group(_ transform: CGAffineTransform = .identity, part: ArtPart? = nil, origin: (Double, Double) = (0, 0), _ body: () -> Void) {
+        stack.append([])
+        body()
+        let children = stack.removeLast()
+        add(.group(transform, part, CGPoint(x: origin.0, y: origin.1), children))
+    }
+
+    func ell(_ cx: Double, _ cy: Double, _ rx: Double, _ ry: Double, _ f: ArtColor?, _ s: ArtColor? = nil) {
+        add(.shape(ArtShape(path: Path(ellipseIn: CGRect(x: cx - rx, y: cy - ry, width: rx * 2, height: ry * 2)), fill: f, stroke: s)))
+    }
+
+    func box(_ x: Double, _ y: Double, _ w: Double, _ h: Double, _ r: Double, _ f: ArtColor?, _ s: ArtColor? = nil) {
+        let radius = min(r, w / 2, h / 2)
+        add(.shape(ArtShape(path: Path(roundedRect: CGRect(x: x, y: y, width: w, height: h), cornerRadius: radius, style: .circular), fill: f, stroke: s)))
+    }
+
+    func path(_ d: String, _ f: ArtColor?, _ s: ArtColor? = nil, _ w: Double = 1) {
+        add(.shape(ArtShape(path: svgPath(d), fill: f, stroke: s, width: w, round: true)))
+    }
+
+    private func polygon(_ pts: [(Double, Double)]) -> Path {
+        var p = Path()
+        guard let first = pts.first else { return p }
+        p.move(to: CGPoint(x: first.0, y: first.1))
+        for q in pts.dropFirst() { p.addLine(to: CGPoint(x: q.0, y: q.1)) }
+        p.closeSubpath()
+        return p
+    }
+
+    func poly(_ pts: [(Double, Double)], _ f: ArtColor?, _ s: ArtColor? = nil) {
+        add(.shape(ArtShape(path: polygon(pts), fill: f, stroke: s, round: true)))
+    }
+
+    /// A polygon stroked in its own fill (rounded corners), the mockup's `RP` and Cubby's faces.
+    func rp(_ pts: [(Double, Double)], _ f: ArtColor, _ w: Double) {
+        add(.shape(ArtShape(path: polygon(pts), fill: f, stroke: f, width: w, round: true)))
+    }
+
+    /// Cubby's `cubbyFlow` trace: invisible unless working.
+    func flow(_ d: String, _ color: ArtColor, _ w: Double) {
+        add(.shape(ArtShape(path: svgPath(d), fill: nil, stroke: color, width: w, round: true, flow: true)))
+    }
+
+    /// Glossy round eye: dark ball with two highlights. Paused gives a sleepy closed curve; approval shifts the gaze.
+    func cuteEye(_ cx: Double, _ cy: Double, _ rx: Double, _ ry: Double, _ dark: ArtColor, _ p: CompanionPose, _ gaze: Double? = nil) {
+        if p == .paused {
+            path("M\(cx - rx) \(cy + 0.5) Q \(cx) \(cy + ry * 0.9) \(cx + rx) \(cy + 0.5)", nil, dark, 1.4)
+            return
+        }
+        let g = p == .approval ? (gaze ?? 1) : 0
+        ell(cx + g * 0.4, cy, rx, ry, dark)
+        ell(cx - rx * 0.32 + g, cy - ry * 0.34, rx * 0.4, ry * 0.36, pal.light)
+        ell(cx + rx * 0.38 + g, cy + ry * 0.38, rx * 0.18, ry * 0.16, pal.light.alpha(80))
+    }
+
+    /// Overlapping circles with one shared outline: an outline pass at r+0.9, then a fill pass.
+    func puffs(_ list: [(Double, Double, Double)], _ fill: ArtColor, _ outline: ArtColor) {
+        for (x, y, r) in list { ell(x, y, r + 0.9, r + 0.9, outline) }
+        for (x, y, r) in list { ell(x, y, r, r, fill) }
+    }
+}
+
+// MARK: - Looks registry
+
+struct ArtViewBox { var x: Double, y: Double, w: Double, h: Double }
+
+extension CompanionLook {
+    /// The mockup's `vb` per look.
+    var viewBox: ArtViewBox {
         switch self {
-        case .sprout: return CGSize(width: 46, height: 48)
-        case .moss: return CGSize(width: 46, height: 46)
-        case .vireo: return CGSize(width: 46, height: 42)
+        case .sprout: return ArtViewBox(x: -1, y: -3, w: 49, h: 53)
+        case .cubby: return ArtViewBox(x: -1, y: 0, w: 48, h: 51)
+        case .moss: return ArtViewBox(x: -3, y: -4, w: 52, h: 54)
+        case .wren: return ArtViewBox(x: -1, y: -1, w: 50, h: 51)
+        case .pup: return ArtViewBox(x: -2, y: -1, w: 52, h: 51)
+        case .cap: return ArtViewBox(x: -2, y: -1, w: 50, h: 51)
+        case .bloom: return ArtViewBox(x: -2, y: -3, w: 50, h: 53)
+        case .bolt: return ArtViewBox(x: -1, y: 0, w: 48, h: 50)
+        case .leo: return ArtViewBox(x: -1, y: -1, w: 49, h: 51)
         }
     }
 }
 
-/// Draws one character at `width` points wide. Art that overhangs the 46-unit box (Vireo's tail,
-/// Sprout's leaf, the failure badge) stays inside the view's padded frame.
+/// Built display lists, keyed by everything that changes the drawing (not time).
+private final class ArtCache: @unchecked Sendable {
+    struct Key: Hashable { var look: CompanionLook; var shape: CubbyShape; var pose: CompanionPose; var palette: CompanionPalette }
+    static let shared = ArtCache()
+    private let lock = NSLock()
+    private var entries: [Key: [ArtNode]] = [:]
+
+    func nodes(_ key: Key) -> [ArtNode] {
+        lock.lock(); defer { lock.unlock() }
+        if let hit = entries[key] { return hit }
+        let builder = ArtBuilder(key.palette)
+        drawCompanionLook(key.look, shape: key.shape, pose: key.pose, into: builder)
+        if entries.count > 96 { entries.removeAll() }
+        entries[key] = builder.nodes
+        return builder.nodes
+    }
+}
+
+/// The display list for one look in one pose and palette.
+func companionArt(_ appearance: CompanionAppearance, pose: CompanionPose, palette: CompanionPalette) -> [ArtNode] {
+    ArtCache.shared.nodes(.init(look: appearance.look, shape: appearance.drawnShape, pose: pose, palette: palette))
+}
+
+// MARK: - Motion
+
+/// CSS timing functions used by the mockup.
+enum ArtEasing {
+    case linear, easeInOut, easeOut, steps(Int)
+
+    func apply(_ x: Double) -> Double {
+        switch self {
+        case .linear: return x
+        case .easeInOut: return cubicBezier(0.42, 0, 0.58, 1, x)
+        case .easeOut: return cubicBezier(0, 0, 0.58, 1, x)
+        case .steps(let n): return min(floor(x * Double(n)) / Double(n), 1)
+        }
+    }
+
+    /// y at x on the CSS cubic-bezier(x1, y1, x2, y2).
+    private func cubicBezier(_ x1: Double, _ y1: Double, _ x2: Double, _ y2: Double, _ x: Double) -> Double {
+        func bx(_ t: Double) -> Double { 3 * (1 - t) * (1 - t) * t * x1 + 3 * (1 - t) * t * t * x2 + t * t * t }
+        func by(_ t: Double) -> Double { 3 * (1 - t) * (1 - t) * t * y1 + 3 * (1 - t) * t * t * y2 + t * t * t }
+        var lo = 0.0, hi = 1.0, t = x
+        for _ in 0..<24 {
+            t = (lo + hi) / 2
+            if bx(t) < x { lo = t } else { hi = t }
+        }
+        return by(t)
+    }
+}
+
+/// One keyframe value: translate (fractions of the box), rotate (degrees) and scale.
+struct ArtPose2D {
+    var tx = 0.0, ty = 0.0, rot = 0.0, sx = 1.0, sy = 1.0
+    static func lerp(_ a: ArtPose2D, _ b: ArtPose2D, _ t: Double) -> ArtPose2D {
+        ArtPose2D(tx: a.tx + (b.tx - a.tx) * t, ty: a.ty + (b.ty - a.ty) * t, rot: a.rot + (b.rot - a.rot) * t,
+                  sx: a.sx + (b.sx - a.sx) * t, sy: a.sy + (b.sy - a.sy) * t)
+    }
+}
+
+/// A looping keyframe animation (`@keyframes` + duration + timing function).
+struct ArtAnimation {
+    var keys: [(Double, ArtPose2D)]
+    var duration: Double
+    var easing: ArtEasing = .easeInOut
+
+    func value(at time: Double) -> ArtPose2D {
+        guard duration > 0, let first = keys.first else { return ArtPose2D() }
+        let p = (time / duration).truncatingRemainder(dividingBy: 1)
+        var previous = first
+        for key in keys.dropFirst() {
+            if p <= key.0 {
+                let span = key.0 - previous.0
+                let local = span > 0 ? (p - previous.0) / span : 1
+                return ArtPose2D.lerp(previous.1, key.1, easing.apply(local))
+            }
+            previous = key
+        }
+        return previous.1
+    }
+}
+
+private func rotKeys(_ pairs: [(Double, Double)]) -> [(Double, ArtPose2D)] { pairs.map { ($0.0, ArtPose2D(rot: $0.1)) } }
+private func tyKeys(_ pairs: [(Double, Double)]) -> [(Double, ArtPose2D)] { pairs.map { ($0.0, ArtPose2D(ty: $0.1)) } }
+
+/// The mockup's whole-figure `@keyframes` (`k-*`).
+private enum Figure {
+    static let breathe: [(Double, ArtPose2D)] = [(0.0, ArtPose2D()), (0.5, ArtPose2D(sx: 1.012, sy: 1.028)), (1.0, ArtPose2D())]
+    static let proud: [(Double, ArtPose2D)] = [(0.0, ArtPose2D()), (0.5, ArtPose2D(sx: 1.018, sy: 1.034)), (1.0, ArtPose2D())]
+    static let tilt: [(Double, ArtPose2D)] = rotKeys([(0, 0), (0.3, -6), (0.7, -6), (1, 0)])
+    static let dogtilt: [(Double, ArtPose2D)] = rotKeys([(0, 0), (0.2, -10), (0.55, -10), (0.65, 6), (0.9, 6), (1, 0)])
+    static let cock: [(Double, ArtPose2D)] = rotKeys([(0, 0), (0.15, -9), (0.45, -9), (0.55, 7), (0.85, 7), (1, 0)])
+    static let peck: [(Double, ArtPose2D)] = rotKeys([(0, 0), (0.08, 5), (0.16, -2), (0.22, 3), (0.3, 0), (1, 0)])
+    static let hop: [(Double, ArtPose2D)] = tyKeys([(0, 0), (0.4, -0.07), (0.6, -0.07), (1, 0)])
+    static let hop2: [(Double, ArtPose2D)] = tyKeys([(0, 0), (0.12, -0.10), (0.24, 0), (0.34, -0.06), (0.45, 0), (1, 0)])
+    static let shimmy: [(Double, ArtPose2D)] = rotKeys([(0, -2.5), (0.5, 2.5), (1, -2.5)])
+    static let pop: [(Double, ArtPose2D)] = [(0.0, ArtPose2D()), (0.25, ArtPose2D(ty: -0.05, sx: 1.02, sy: 1.04)), (0.6, ArtPose2D()), (1.0, ArtPose2D())]
+    static let lean: [(Double, ArtPose2D)] = rotKeys([(0, 0), (0.5, -2), (1, 0)])
+    static let heavy: [(Double, ArtPose2D)] = rotKeys([(0, -1.4), (0.5, 1.4), (1, -1.4)])
+    static let nod: [(Double, ArtPose2D)] = tyKeys([(0, 0), (0.3, 0.016), (0.6, -0.01), (1, 0)])
+    static let wobble: [(Double, ArtPose2D)] = rotKeys([(0, -2.2), (0.5, 2.2), (1, -2.2)])
+    static let squash: [(Double, ArtPose2D)] = [(0.0, ArtPose2D()), (0.35, ArtPose2D(sx: 1.07, sy: 0.9)), (0.65, ArtPose2D(sx: 0.96, sy: 1.06)), (1.0, ArtPose2D())]
+    static let breeze: [(Double, ArtPose2D)] = rotKeys([(0, -3.5), (0.5, 3.5), (1, -3.5)])
+    static let swell: [(Double, ArtPose2D)] = [(0.0, ArtPose2D()), (0.4, ArtPose2D(sx: 1.06, sy: 1.06)), (1.0, ArtPose2D())]
+    static let hum: [(Double, ArtPose2D)] = [(0.0, ArtPose2D()), (0.9, ArtPose2D()), (0.92, ArtPose2D(tx: 0.006, ty: -0.006)), (0.94, ArtPose2D(tx: -0.006)),
+                      (0.96, ArtPose2D(tx: 0.004, ty: -0.004)), (1.0, ArtPose2D())]
+    static let scan: [(Double, ArtPose2D)] = rotKeys([(0, -3), (0.5, 3), (1, -3)])
+    static let roll: [(Double, ArtPose2D)] = [(0.0, ArtPose2D(tx: -0.04)), (0.5, ArtPose2D(tx: 0.04)), (1.0, ArtPose2D(tx: -0.04))]
+    static let wiggle: [(Double, ArtPose2D)] = rotKeys([(0, 0), (0.25, -5), (0.75, 5), (1, 0)])
+    static let patter: [(Double, ArtPose2D)] = tyKeys([(0, 0), (0.5, -0.03), (1, 0)])
+    static let jump: [(Double, ArtPose2D)] = [(0.0, ArtPose2D()), (0.15, ArtPose2D(sx: 1.06, sy: 0.93)), (0.45, ArtPose2D(ty: -0.11, sx: 0.97, sy: 1.05)),
+                       (0.75, ArtPose2D(sx: 1.03, sy: 0.97)), (1.0, ArtPose2D())]
+    static let look: [(Double, ArtPose2D)] = rotKeys([(0, 0), (0.25, -2.5), (0.75, 2.5), (1, 0)])
+    static let chin: [(Double, ArtPose2D)] = [(0.0, ArtPose2D()), (0.5, ArtPose2D(ty: -0.02, rot: -2)), (1.0, ArtPose2D())]
+    static let flip: [(Double, ArtPose2D)] = [(0.0, ArtPose2D()), (0.35, ArtPose2D(ty: -0.12, rot: -12)), (0.65, ArtPose2D(rot: 5)), (0.8, ArtPose2D()), (1.0, ArtPose2D())]
+}
+
+/// Per-look motion per state (the mockup's "Per-character motion" block). Blocked and waiting have
+/// no figure motion; blocked is always still.
+func companionFigureMotion(_ look: CompanionLook, _ state: CompanionAvatarState) -> ArtAnimation? {
+    switch (look, state) {
+    case (.sprout, .idle): return ArtAnimation(keys: Figure.breathe, duration: 3.6)
+    case (.sprout, .thinking): return ArtAnimation(keys: Figure.tilt, duration: 3)
+    case (.sprout, .working): return ArtAnimation(keys: Figure.shimmy, duration: 0.6)
+    case (.sprout, .done): return ArtAnimation(keys: Figure.pop, duration: 1.6)
+    case (.moss, .idle): return ArtAnimation(keys: Figure.breathe, duration: 5.5)
+    case (.moss, .thinking): return ArtAnimation(keys: Figure.lean, duration: 5)
+    case (.moss, .working): return ArtAnimation(keys: Figure.heavy, duration: 2.8)
+    case (.moss, .done): return ArtAnimation(keys: Figure.nod, duration: 2.6)
+    case (.wren, .idle): return ArtAnimation(keys: Figure.peck, duration: 2.8)
+    case (.wren, .thinking): return ArtAnimation(keys: Figure.cock, duration: 2.6)
+    case (.wren, .working): return ArtAnimation(keys: Figure.hop, duration: 0.7)
+    case (.wren, .done): return ArtAnimation(keys: Figure.hop2, duration: 1.6, easing: .easeOut)
+    case (.cap, .idle): return ArtAnimation(keys: Figure.wobble, duration: 3.4)
+    case (.cap, .thinking): return ArtAnimation(keys: Figure.tilt, duration: 3.2)
+    case (.cap, .working): return ArtAnimation(keys: Figure.squash, duration: 0.7)
+    case (.cap, .done): return ArtAnimation(keys: Figure.squash, duration: 1.3)
+    case (.bloom, .idle): return ArtAnimation(keys: Figure.breeze, duration: 4.2)
+    case (.bloom, .thinking): return ArtAnimation(keys: Figure.tilt, duration: 3.6)
+    case (.bloom, .working): return ArtAnimation(keys: Figure.breeze, duration: 2.2)
+    case (.bloom, .done): return ArtAnimation(keys: Figure.swell, duration: 1.8)
+    case (.bolt, .idle): return ArtAnimation(keys: Figure.hum, duration: 3, easing: .linear)
+    case (.bolt, .thinking): return ArtAnimation(keys: Figure.scan, duration: 2, easing: .steps(4))
+    case (.bolt, .working): return ArtAnimation(keys: Figure.roll, duration: 1.6)
+    case (.bolt, .done): return ArtAnimation(keys: Figure.wiggle, duration: 0.9)
+    case (.pup, .idle): return ArtAnimation(keys: Figure.breathe, duration: 3)
+    case (.pup, .thinking): return ArtAnimation(keys: Figure.dogtilt, duration: 3)
+    case (.pup, .working): return ArtAnimation(keys: Figure.patter, duration: 0.36)
+    case (.pup, .done): return ArtAnimation(keys: Figure.jump, duration: 1)
+    case (.leo, .idle): return ArtAnimation(keys: Figure.proud, duration: 4.8)
+    case (.leo, .thinking): return ArtAnimation(keys: Figure.look, duration: 4.4)
+    case (.leo, .working): return ArtAnimation(keys: Figure.proud, duration: 2.4)
+    case (.leo, .done): return ArtAnimation(keys: Figure.chin, duration: 2.4)
+    case (.cubby, .thinking): return ArtAnimation(keys: Figure.tilt, duration: 2.8)
+    case (.cubby, .done): return ArtAnimation(keys: Figure.flip, duration: 1.4)
+    default: return nil
+    }
+}
+
+/// A part's animation in this state (rotation in degrees or translation in view units), or nil when still.
+func companionPartMotion(_ part: ArtPart, _ state: CompanionAvatarState) -> ArtAnimation? {
+    let swing = { (a: Double, duration: Double) in ArtAnimation(keys: rotKeys([(0, -a), (0.5, a), (1, -a)]), duration: duration) }
+    switch part {
+    case .wag:
+        if state == .blocked { return nil }
+        return swing(14, state == .working || state == .done ? 0.45 : 1.6)
+    case .flapL: return state == .working ? ArtAnimation(keys: rotKeys([(0, 0), (0.5, 18), (1, 0)]), duration: 0.5) : nil
+    case .flapR: return state == .working ? ArtAnimation(keys: rotKeys([(0, 0), (0.5, -18), (1, 0)]), duration: 0.5) : nil
+    case .toolL, .toolR: return state == .working ? swing(10, 0.6) : nil
+    case .sproutLeaves:
+        switch state {
+        case .idle, .thinking: return swing(6, 3.2)
+        case .working, .done: return swing(6, 0.7)
+        default: return nil
+        }
+    case .cubbyHover:
+        if state == .blocked { return nil }
+        return ArtAnimation(keys: tyKeys([(0, 0), (0.5, -1.2), (1, 0)]), duration: state == .working ? 1 : 2.6)
+    case .cubbyWave: return state == .waiting ? swing(12, 1) : nil
+    case .bloomPetals: return state == .working ? ArtAnimation(keys: rotKeys([(0, 0), (1, 360)]), duration: 6, easing: .linear) : nil
+    case .mossGlow: return nil // opacity, see `companionGlowOpacity`
+    }
+}
+
+/// `mossGlow`: the headlamps pulse while working.
+func companionGlowOpacity(_ state: CompanionAvatarState, time: Double, still: Bool) -> Double {
+    guard state == .working, !still else { return 1 }
+    let p = (time / 1.1).truncatingRemainder(dividingBy: 1)
+    let half = p < 0.5 ? p * 2 : (1 - p) * 2
+    return 1 - 0.45 * ArtEasing.easeInOut.apply(half)
+}
+
+/// Whether anything moves: reduce motion (the app preference, the OS setting or the host's) and
+/// blocked are still.
+func companionMotionStill(state: CompanionAvatarState, reduceMotion: Bool) -> Bool { reduceMotion || state == .blocked }
+
+// MARK: - Rendering
+
+/// Draws `nodes` (viewBox units, already mapped by `context`) at `time`.
+func renderCompanionArt(_ nodes: [ArtNode], in context: GraphicsContext, state: CompanionAvatarState, time: Double, still: Bool) {
+    for node in nodes {
+        switch node {
+        case .shape(let shape):
+            var phase: CGFloat = 0
+            if shape.flow {
+                guard state == .working else { continue }
+                if !still { phase = CGFloat(-4.6 * (time / 0.8).truncatingRemainder(dividingBy: 1)) }
+            }
+            if let fill = shape.fill { context.fill(shape.path, with: .color(fill.color)) }
+            if let stroke = shape.stroke {
+                let style = StrokeStyle(lineWidth: shape.width, lineCap: shape.round ? .round : .butt,
+                                        lineJoin: shape.round ? .round : .miter, dash: shape.flow ? [1.2, 2.8] : [], dashPhase: phase)
+                context.stroke(shape.path, with: .color(stroke.color), style: style)
+            }
+        case .group(let transform, let part, let origin, let children):
+            var inner = context
+            inner.concatenate(transform)
+            if let part, !still {
+                if part == .mossGlow {
+                    inner.opacity *= companionGlowOpacity(state, time: time, still: still)
+                } else if let motion = companionPartMotion(part, state) {
+                    let v = motion.value(at: time)
+                    if v.rot != 0 { inner.concatenate(artRotate(v.rot, origin.x, origin.y)) }
+                    if v.ty != 0 || v.tx != 0 { inner.translateBy(x: v.tx, y: v.ty) }
+                }
+            }
+            renderCompanionArt(children, in: inner, state: state, time: time, still: still)
+        }
+    }
+}
+
+/// The badge, ping ring and thought dots around the figure (mockup.css `.bdg`, `.st-waiting`, `.thought`).
+private func drawCompanionOverlays(_ context: GraphicsContext, frame: CGRect, state: CompanionAvatarState, palette: CompanionPalette,
+                                   backdrop: Color, time: Double, still: Bool) {
+    let size = frame.width
+    if state == .waiting {
+        let p = still ? 0.4 : (time / 1.6).truncatingRemainder(dividingBy: 1)
+        let eased = ArtEasing.easeOut.apply(p)
+        let scale = 0.9 + 0.35 * eased
+        let radius = (size / 2 + 5) * scale
+        let ring = Path(ellipseIn: CGRect(x: frame.midX - radius, y: frame.midY - radius, width: radius * 2, height: radius * 2))
+        var ctx = context
+        ctx.opacity = 0.7 * (0.8 - 0.8 * eased) / 0.8
+        ctx.stroke(ring, with: .color(palette.warning.color), lineWidth: 2)
+    }
+    if state == .thinking {
+        for index in 0..<3 {
+            let p = ((time - Double(index) * 0.2) / 1.2).truncatingRemainder(dividingBy: 1)
+            let wave = p < 0 ? p + 1 : p
+            let opacity = still ? 1 : 0.2 + 0.8 * (1 - abs(wave * 2 - 1))
+            let x = frame.maxX + 6 - 4 - Double(2 - index) * 6
+            let dot = Path(ellipseIn: CGRect(x: x, y: frame.minY - 4, width: 4, height: 4))
+            context.fill(dot, with: .color(VerdeTheme.muted.opacity(opacity)))
+        }
+    }
+    let badge: (String, ArtColor)?
+    switch state {
+    case .blocked: badge = ("!", palette.danger)
+    case .done: badge = ("✓", palette.accent)
+    case .waiting: badge = ("•", palette.warning)
+    default: badge = nil
+    }
+    if let badge {
+        let (glyph, color) = badge
+        let d = max(size * 0.36, 12)
+        let rect = CGRect(x: frame.maxX + 3 - d, y: frame.maxY + 2 - d, width: d, height: d)
+        context.fill(Path(ellipseIn: rect.insetBy(dx: -2, dy: -2)), with: .color(backdrop))
+        context.fill(Path(ellipseIn: rect), with: .color(color.color))
+        let text = Text(glyph).font(.system(size: max(size * 0.22, 8), weight: .heavy)).foregroundStyle(Color(red: 0x11 / 255, green: 0x11 / 255, blue: 0x11 / 255))
+        context.draw(text, at: CGPoint(x: rect.midX, y: rect.midY))
+    }
+}
+
+// MARK: - Avatar view
+
+/// One companion drawn `width` points square, with its state's motion and badge. Theme poles flip on
+/// light appearances; `color` and the global "match theme" preference pick the palette.
 struct CompanionAvatar: View {
-    let character: CompanionCharacter
-    var pose: CompanionPose = .idle
-    var failure = false
+    let appearance: CompanionAppearance
+    var state: CompanionAvatarState = .idle
     var width: CGFloat = 46
-    /// A named control/header already owns these semantics; don't create a second Ready node.
+    /// Spoken name; defaults to "<Look> look".
+    var label: String?
+    /// The corner badge, ping ring and thought dots (lists and pickers; chrome that has its own counts turns them off).
+    var badges = true
+    /// A named control/header already owns these semantics; don't create a second node.
     var decorative = false
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @AppStorage(CompanionLookPrefs.matchThemeKey) private var matchTheme = true
+    @AppStorage(CompanionLookPrefs.reduceMotionKey) private var reduceMotionPref = false
 
-    /// Overhang in design units: left (tail/badge), top (badge), right (leaf).
-    private static let inset = (left: 10.0, top: 3.0, right: 3.0)
+    init(appearance: CompanionAppearance, state: CompanionAvatarState = .idle, width: CGFloat = 46, label: String? = nil,
+         badges: Bool = true, decorative: Bool = false) {
+        self.appearance = appearance
+        self.state = state
+        self.width = width
+        self.label = label
+        self.badges = badges
+        self.decorative = decorative
+    }
+
+    init(entry: CompanionRow, state: CompanionAvatarState = .idle, width: CGFloat = 46, badges: Bool = true, decorative: Bool = false) {
+        self.init(appearance: entry.appearance, state: state, width: width, label: entry.name, badges: badges, decorative: decorative)
+    }
+
+    /// Room around the box for overhanging art, the ping ring, dots and badge.
+    private static let margin: CGFloat = 0.3
 
     @ViewBuilder var body: some View {
         if decorative { artwork.accessibilityHidden(true) }
         else {
             artwork.accessibilityElement()
-                .accessibilityLabel(character.displayName)
-                .accessibilityValue(poseLabel)
+                .accessibilityLabel(label ?? "\(appearance.look.label) look")
+                .accessibilityValue(state.label)
         }
+    }
+
+    private var still: Bool {
+        companionMotionStill(state: state, reduceMotion: systemReduceMotion || reduceMotionPref || AppearanceSettings.shared.reducedMotion)
     }
 
     private var artwork: some View {
-        let s = width / 46
-        let size = character.designSize
-        let theme = CharacterTheme.current
-        return Canvas { context, _ in
-            let art = ArtContext(context: context, s: Double(s), origin: CGPoint(x: Self.inset.left * Double(s), y: Self.inset.top * Double(s)))
-            switch character {
-            case .sprout: drawSprout(art, theme)
-            case .moss: drawMoss(art, theme)
-            case .vireo: drawVireo(art, theme)
+        let palette = companionPalette(theme: .theme(scheme), look: appearance.look, color: appearance.color, matchTheme: matchTheme)
+        let nodes = companionArt(appearance, pose: state.pose, palette: palette)
+        let full = width * (1 + 2 * Self.margin)
+        let look = appearance.look, state = state, still = still, badges = badges
+        let backdrop = VerdeTheme.background
+        return TimelineView(.animation(minimumInterval: 1 / 30, paused: still)) { timeline in
+            let time = timeline.date.timeIntervalSinceReferenceDate
+            Canvas { context, _ in
+                let inset = width * Self.margin
+                let frame = CGRect(x: inset, y: inset, width: width, height: width)
+                var figure = context
+                // Whole-figure motion about (50%, 96%) of the box, like `svg.lk{transform-origin:50% 96%}`.
+                if !still, let motion = companionFigureMotion(look, state) {
+                    let v = motion.value(at: time)
+                    let ox = frame.midX, oy = frame.minY + width * 0.96
+                    figure.translateBy(x: ox + v.tx * width, y: oy + v.ty * width)
+                    figure.rotate(by: .degrees(v.rot))
+                    figure.scaleBy(x: v.sx, y: v.sy)
+                    figure.translateBy(x: -ox, y: -oy)
+                }
+                // viewBox → box, xMidYMid meet.
+                let vb = look.viewBox
+                let scale = min(width / vb.w, width / vb.h)
+                figure.translateBy(x: frame.minX + (width - vb.w * scale) / 2 - vb.x * scale,
+                                   y: frame.minY + (width - vb.h * scale) / 2 - vb.y * scale)
+                figure.scaleBy(x: scale, y: scale)
+                renderCompanionArt(nodes, in: figure, state: state, time: time, still: still)
+                if badges {
+                    drawCompanionOverlays(context, frame: frame, state: state, palette: palette, backdrop: backdrop, time: time, still: still)
+                }
             }
-            if failure { drawFailureBadge(art, theme) }
+            .frame(width: full, height: full)
         }
-        .frame(width: (size.width + Self.inset.left + Self.inset.right) * s, height: (size.height + Self.inset.top) * s)
-        .id(scheme) // Theme colors are read when drawing; redraw on appearance change.
-    }
-
-    private var poseLabel: String {
-        switch pose {
-        case .idle: return "Ready"
-        case .working: return "Working"
-        case .approval: return "Needs you"
-        case .paused: return "Paused"
-        }
-    }
-
-    // MARK: Sprout
-
-    private func drawSprout(_ art: ArtContext, _ t: CharacterTheme) {
-        let accentHi = t.accent.mix(t.poleLight, 0.28)
-        let well = t.background.raised(0.02, backing: t.background, foreground: t.text)
-        var headTop = t.text.mix(accentHi, 0.45)
-        var headBottom = t.text.mix(t.accent, 0.38)
-        var irisTop = t.text.mix(t.danger, 0.76)
-        var irisBottom = well.mix(t.danger, 0.66)
-        if irisTop.distance(headTop) < 0.18 {
-            headTop = headTop.mix(t.text, 0.15)
-            headBottom = headBottom.mix(t.text, 0.15)
-            if irisTop.distance(headTop) < 0.18 { irisTop = t.danger; irisBottom = t.danger }
-        }
-        var outline = t.border.mix(t.accent, 0.55)
-        if outline.distance(t.charSurface) < 0.10 {
-            outline = t.border
-            if outline.distance(t.charSurface) < 0.10 { outline = t.subtle }
-        }
-        var stem = t.charSurface.mix(t.accent, 0.85)
-        var bladeStart = t.accent
-        var bladeEnd = t.accent.mix(accentHi, 0.75)
-        let torsoTop = t.text.mix(accentHi, 0.38)
-        let torsoBottom = t.text.mix(t.accent, 0.34)
-        let torsoFill = torsoTop.mix(torsoBottom, 0.5)
-        if bladeStart.mix(bladeEnd, 0.5).distance(torsoFill) < 0.06 {
-            let fallback = t.accent.mix(t.poleDark, 0.15)
-            stem = fallback; bladeStart = fallback; bladeEnd = fallback
-        }
-        let headFill = headTop.mix(headBottom, 0.5)
-        let feet = t.text.mix(t.accent, 0.30)
-        let highlight = t.poleLight.alpha(64)
-        let headDepth = t.poleDark.alpha(36)
-        let torsoDepth = t.poleDark.alpha(31)
-        let eyeRing = well.mix(t.danger, 0.40)
-        let catchPrimary = t.danger.mix(t.poleLight, 0.90)
-        let catchSecondary = t.danger.mix(t.poleLight, 0.70).alpha(204)
-        let pausedLid = t.danger.mix(well, 0.70)
-        let buds = t.panelMuted.mix(t.accent, 0.62)
-        let mouth = t.accent.mix(well, 0.65)
-
-        // Crown leaf: a short stem and a blade sweeping right.
-        art.rect(17, 7, 3, 9, stem, 1.5)
-        let droop = pose == .paused ? 4.0 : 0
-        let leaf = [(19.0, 10 + droop), (48.0, 3 + droop), (45.0, 14 + droop), (23.0, 16 + droop)]
-        let leafColor = bladeStart.mix(bladeEnd, 0.5)
-        art.triangle(leaf[0], leaf[1], leaf[2], leafColor)
-        art.triangle(leaf[0], leaf[2], leaf[3], leafColor)
-
-        // Torso and perch feet.
-        let torso = (x: 12.0, y: 35.0, w: 22.0, h: 13.0)
-        art.rect(torso.x, torso.y + 3, torso.w, torso.h, torsoDepth, 6)
-        art.panel(torso.x, torso.y, torso.w, torso.h, torsoFill, outline, 6, 1)
-        art.rect(torso.x + 0.5, torso.y + torso.h - 2, 7, 4, feet, 2)
-        art.rect(torso.x + torso.w - 7.5, torso.y + torso.h - 2, 7, 4, feet, 2)
-
-        // Head.
-        let face = (x: 5.0, y: 12.0, w: 36.0, h: 27.0)
-        art.rect(face.x, face.y + 3, face.w, face.h, headDepth, 13)
-        art.panel(face.x, face.y, face.w, face.h, headFill, outline, 13, 1)
-        art.clippedRect(face.x + 5, face.y + 3, face.w - 10, 2, highlight, 1, clip: (face.x, face.y, face.w, face.h, 13))
-
-        let eyeY = face.y + 7
-        for eyeX in [face.x + 8, face.x + 19.5] {
-            if pose == .paused {
-                art.rect(eyeX, eyeY + 4, 8.5, 2, pausedLid, 1)
-            } else {
-                art.panel(eyeX, eyeY, 8.5, 9, irisTop.mix(irisBottom, 0.5), eyeRing, 4.25, 1)
-                let gaze = pose == .approval ? 2.0 : 0
-                art.rect(eyeX + 2.5 + gaze, eyeY + 3, 3.5, 4, eyeRing, 1.7)
-                art.rect(eyeX + 1.7, eyeY + 1.4, 3, 3, catchPrimary, 1.5)
-                art.rect(eyeX + 5.4, eyeY + 5.9, 1.7, 1.7, catchSecondary, 0.85)
-            }
-        }
-        for offset in [-5.5, 0, 5.5] {
-            art.rect(face.x + face.w * 0.5 + offset - 1.5, face.y + face.h - 2, 3, 3, buds, 1.5)
-        }
-        art.line((face.x + 14.5, face.y + 20.5), (face.x + 18, face.y + 22), 1.2, mouth)
-        art.line((face.x + 18, face.y + 22), (face.x + 21.5, face.y + 20.5), 1.2, mouth)
-    }
-
-    // MARK: Moss
-
-    private func drawMoss(_ art: ArtContext, _ t: CharacterTheme) {
-        let surfaceDeep = t.background.mix(t.poleDark, 0.18)
-        let panel = t.background.mix(t.panelMuted, 0.55)
-        let warmAccent = t.accent.mix(t.warning, 0.30)
-        let bronze = t.panelMuted.mix(warmAccent, 0.16)
-        var outline = t.border.mix(warmAccent, 0.22)
-        if outline.distance(bronze) < 0.10 {
-            outline = t.border
-            if outline.distance(bronze) < 0.10 { outline = t.subtle }
-        }
-        let body = bronze
-        let bodyDepth = t.poleDark.alpha(34)
-        let mossDeep = t.accent.mix(surfaceDeep, 0.28)
-        let mossMid = t.accent.mix(panel, 0.12)
-        let mossLit = t.accent.mix(t.poleLight, 0.28).mix(t.accent, 0.42)
-        let port = t.warning.mix(surfaceDeep, 0.94)
-        let portRing = surfaceDeep.mix(t.warning, 0.28)
-        let pupil = t.warning.mix(t.poleLight, 0.22)
-        let seam = surfaceDeep.mix(t.warning, 0.20)
-        let flower = t.poleLight.mix(t.warning, 0.18)
-        let pausedLid = surfaceDeep.mix(t.warning, 0.35)
-        let tilt = pose == .approval ? 1.2 : 0
-        let drop = pose == .paused ? 1.0 : 0
-
-        // Shoulders and resting hands.
-        let torso = (x: 0.0, y: 26.0, w: 46.0, h: 20.0)
-        art.rect(torso.x, torso.y + 2, torso.w, torso.h, bodyDepth, 10)
-        art.panel(torso.x, torso.y, torso.w, torso.h, body, outline, 10, 1)
-        art.rect(torso.x + 3, torso.y + torso.h - 3, 9, 6, body, 4)
-        art.rect(torso.x + torso.w - 12, torso.y + torso.h - 3, 9, 6, body, 4)
-
-        // Shoulder moss carpet.
-        let cap = (x: 2.0, y: 20.0 + drop)
-        art.rect(cap.x, cap.y, 42, 11, mossMid, 6)
-        art.rect(cap.x + 4, cap.y + 1, 10, 7, mossLit, 4)
-        art.rect(cap.x + 18, cap.y - 1, 12, 8, mossDeep, 5)
-        art.rect(cap.x + 30, cap.y + 2, 9, 7, mossLit, 4)
-        art.rect(cap.x + 5, cap.y + 6, 7, 6, mossMid, 3.5)
-        art.rect(cap.x + 29, cap.y + 6, 9, 8, mossDeep, 4)
-
-        // Sprig and flower.
-        art.rect(8, 12 + drop, 1.5, 8, mossDeep, 0.8)
-        art.rect(4.5, 12 + drop, 5, 3.5, mossLit, 1.8)
-        art.rect(8.5, 13.5 + drop, 4, 3, mossMid, 1.5)
-        art.rect(36, 15 + drop, 4, 4, flower, 2)
-        art.rect(37, 16 + drop, 2, 2, t.warning, 1)
-
-        // Head, neck, crown moss, ports and mouth slot.
-        let hx = 14.0 + tilt, hy = 1.0 + drop
-        art.rect(hx + 6, hy + 17, 5, 8, body, 2)
-        art.rect(hx, hy + 2, 17, 20, bodyDepth, 8.5)
-        art.panel(hx, hy, 17, 20, body, outline, 8.5, 1)
-        art.rect(hx - 3, hy - 2, 19, 8, mossMid, 4)
-        art.rect(hx - 1, hy - 1, 7, 5, mossLit, 2.5)
-        art.rect(hx + 11, hy + 1, 6, 7, mossDeep, 3)
-
-        let eyeY = hy + 6
-        let gaze = pose == .approval ? 1.5 : 0
-        for eyeX in [hx + 3, hx + 9] {
-            if pose == .paused {
-                art.rect(eyeX, eyeY + 2, 5.5, 2, pausedLid, 1)
-            } else {
-                art.panel(eyeX, eyeY, 5.5, 5.5, port, portRing, 2.75, 1)
-                art.rect(eyeX + 1.8 + gaze, eyeY + 1.8, 2, 2, pupil, 1)
-            }
-        }
-        art.rect(hx + 6, hy + 14.5, 5, 2, seam, 1)
-    }
-
-    // MARK: Vireo
-
-    private func drawVireo(_ art: ArtContext, _ t: CharacterTheme) {
-        let panel = t.background.mix(t.panelMuted, 0.42)
-        let olive = t.accent.mix(t.warning, 0.45)
-        let back = olive.mix(panel, 0.42)
-        let breast = t.poleLight.mix(t.accent, 0.12)
-        var outline = t.border.mix(t.accent, 0.35)
-        if outline.distance(back) < 0.10 {
-            outline = t.border
-            if outline.distance(back) < 0.10 { outline = t.subtle }
-        }
-        let wing = olive.mix(panel, 0.40)
-        let wingtip = olive.mix(t.panelMuted, 0.65)
-        let tailColor = olive.mix(panel, 0.48)
-        let headColor = back.mix(panel, 0.18)
-        let crown = t.panelMuted.mix(t.poleDark, 0.26)
-        let brow = t.poleLight.mix(t.accent, 0.20)
-        let eyeline = t.poleDark.mix(t.warning, 0.28)
-        let eyeColor = t.danger.mix(t.poleLight, 0.12)
-        let pupil = t.background.mix(t.poleDark, 0.35)
-        let beak = t.poleDark.mix(t.panelMuted, 0.22)
-        let leg = t.panelMuted.mix(t.poleDark, 0.30)
-        let pausedLid = t.background.mix(t.poleDark, 0.35).mix(t.danger, 0.30)
-        let tilt = pose == .approval ? 1.4 : 0
-        let drop = pose == .paused ? 2.0 : 0
-
-        // Tail, body, legs and wing.
-        art.rect(-9, 23 + drop, 21, 5, tailColor, 2.5)
-        let body = (x: 5.0, y: 17.0, w: 33.0, h: 18.0)
-        art.rect(body.x, body.y + 2, body.w, body.h, outline.alpha(40), 9)
-        art.panel(body.x, body.y, body.w, body.h, back, outline, 9, 1)
-        art.rect(body.x + 10, body.y + 8, 20, 9, breast, 5)
-        art.rect(body.x + 13, body.y + body.h - 1, 1.8, 8, leg, 0.9)
-        art.rect(body.x + body.w - 13.8, body.y + body.h - 1, 1.8, 8, leg, 0.9)
-        art.rect(body.x + 1, body.y + 2.5, 21, 10, wing, 5)
-        art.rect(body.x - 1, body.y + 7.5, 10, 4.5, wingtip, 2.2)
-
-        // Profile head: crown, arched brow, eye-line, eye and beak.
-        let hx = 22.0 + tilt, hy = 1.0 + drop
-        art.panel(hx, hy, 24, 16, headColor, outline, 7, 1)
-        art.rect(hx + 2, hy, 18, 6, crown, 4)
-        art.arc([(hx + 5.5, hy + 5.8), (hx + 10.2, hy + 3.6), (hx + 16, hy + 3.3), (hx + 22.5, hy + 4.9)], 1.55, brow)
-        art.arc([(hx + 6, hy + 7.2), (hx + 10.6, hy + 5.4), (hx + 16.2, hy + 5.2), (hx + 21.8, hy + 6.6)], 1.15, eyeline)
-        let eyeX = hx + 14.5, eyeY = hy + 6.7
-        if pose == .paused {
-            art.rect(eyeX, eyeY, 5.5, 2.5, pausedLid, 1.2)
-        } else {
-            art.panel(eyeX, eyeY, 5.5, 5.5, eyeColor, brow, 2.75, 1)
-            let offset = pose == .approval ? (x: 0.55 + 0.85, y: 1.55 + 0.45) : (x: 0.55, y: 1.55)
-            art.rect(eyeX + offset.x, eyeY + offset.y, 2.2, 2.2, pupil, 1.1)
-        }
-        art.rect(hx + 24 - 3, hy + 7, 10, 3, beak, 1.5)
-    }
-
-    private func drawFailureBadge(_ art: ArtContext, _ t: CharacterTheme) {
-        art.rect(-4, -2, 11, 11, t.charSurface, 5.5)
-        art.rect(-2, 0, 7, 7, t.danger, 3.5)
-    }
-}
-
-/// Desktop draw primitives over a SwiftUI `GraphicsContext`, in design units.
-private struct ArtContext {
-    var context: GraphicsContext
-    let s: Double
-    let origin: CGPoint
-
-    private func box(_ x: Double, _ y: Double, _ w: Double, _ h: Double) -> CGRect {
-        CGRect(x: origin.x + x * s, y: origin.y + y * s, width: max(0, w * s), height: max(0, h * s))
-    }
-    private func point(_ p: (Double, Double)) -> CGPoint { CGPoint(x: origin.x + p.0 * s, y: origin.y + p.1 * s) }
-    private func rounded(_ rect: CGRect, _ radius: Double) -> Path {
-        Path(roundedRect: rect, cornerRadius: min(radius * s, min(rect.width, rect.height) / 2), style: .continuous)
-    }
-
-    func rect(_ x: Double, _ y: Double, _ w: Double, _ h: Double, _ fill: ArtColor, _ radius: Double) {
-        context.fill(rounded(box(x, y, w, h), radius), with: .color(fill.color))
-    }
-
-    /// Stroke as a filled underlay with the fill inset by the stroke width (desktop `appendPanel`).
-    func panel(_ x: Double, _ y: Double, _ w: Double, _ h: Double, _ fill: ArtColor, _ stroke: ArtColor, _ radius: Double, _ width: Double) {
-        rect(x, y, w, h, stroke, radius)
-        rect(x + width, y + width, w - 2 * width, h - 2 * width, fill, max(0, radius - width))
-    }
-
-    func clippedRect(_ x: Double, _ y: Double, _ w: Double, _ h: Double, _ fill: ArtColor, _ radius: Double,
-                     clip: (Double, Double, Double, Double, Double)) {
-        var layer = context
-        layer.clip(to: rounded(box(clip.0, clip.1, clip.2, clip.3), clip.4))
-        layer.fill(rounded(box(x, y, w, h), radius), with: .color(fill.color))
-    }
-
-    func triangle(_ a: (Double, Double), _ b: (Double, Double), _ c: (Double, Double), _ fill: ArtColor) {
-        var path = Path()
-        path.move(to: point(a)); path.addLine(to: point(b)); path.addLine(to: point(c)); path.closeSubpath()
-        context.fill(path, with: .color(fill.color))
-    }
-
-    func line(_ from: (Double, Double), _ to: (Double, Double), _ width: Double, _ fill: ArtColor) {
-        let dx = to.0 - from.0, dy = to.1 - from.1
-        let length = (dx * dx + dy * dy).squareRoot()
-        guard length > 0 else { return }
-        let nx = -dy / length * width * 0.5, ny = dx / length * width * 0.5
-        triangle((from.0 + nx, from.1 + ny), (to.0 + nx, to.1 + ny), (to.0 - nx, to.1 - ny), fill)
-        triangle((from.0 + nx, from.1 + ny), (to.0 - nx, to.1 - ny), (from.0 - nx, from.1 - ny), fill)
-    }
-
-    /// Three-segment ridge with soft round end caps (desktop `queueVireoArc`).
-    func arc(_ points: [(Double, Double)], _ width: Double, _ fill: ArtColor) {
-        for index in 0..<(points.count - 1) { line(points[index], points[index + 1], width, fill) }
-        let cap = width * 0.55
-        for tip in [points[0], points[points.count - 1]] { rect(tip.0 - cap, tip.1 - cap, cap * 2, cap * 2, fill, cap) }
+        .frame(width: width, height: width)
+        .id(scheme) // Theme colors are resolved when drawing; redraw on appearance change.
     }
 }

@@ -1,50 +1,65 @@
-/// Machine-wide Companion roster and crew helpers for the web client.
+/// Machine-wide Companions (v2) for the web client.
 ///
-/// The daemon owns one roster per machine (`companion.roster.get` / `.put`,
-/// packages/desktop/src/daemon/companions.zig) and appends the active
-/// companion's persona to every turn on its thread, so the web client only
-/// edits the roster and sends ordinary chat turns. Everything here is pure or
-/// takes an injected `call`, so it is unit-testable without a daemon.
+/// The daemon owns the companions (`companion.list/create/update/delete/
+/// set_active`, rows in its state.sqlite) and appends a companion's persona to
+/// every turn on its thread, so the web client only edits companions and sends
+/// ordinary chat turns. Every mutation bumps a revision and is published on
+/// the `companions` change-journal topic, which the web receives through
+/// `core.changes`. Everything here is pure or takes an injected `call`, so it
+/// is unit-testable without a daemon.
 
+import {
+  DEFAULT_LOOK, DEFAULT_SHAPE, parseColor, parseLook, parseShape,
+  type CompanionLook, type CompanionState, type CubbyShape,
+} from './companionLooks'
 import { unwrapResult } from './live'
 import type { RpcEnvelope } from './types'
 
-export type CompanionCharacter = 'sprout' | 'moss' | 'vireo'
-export type CompanionPose = 'idle' | 'working' | 'approval' | 'paused'
+export type CompanionAutonomy = 'careful' | 'steady' | 'autonomous'
+export type CompanionScope = 'all' | 'selected'
 
-export const COMPANION_CHARACTERS: readonly CompanionCharacter[] = ['sprout', 'moss', 'vireo']
-/// companion_roster.zig limits; the daemon clips beyond them.
+export const COMPANION_AUTONOMY: readonly CompanionAutonomy[] = ['careful', 'steady', 'autonomous']
+export const DEFAULT_AUTONOMY: CompanionAutonomy = 'steady'
+
+/// Daemon limits (contract section 2).
 export const MAX_COMPANIONS = 8
 export const NAME_MAX_BYTES = 32
 export const ORDERS_MAX_BYTES = 1024
+/// The change-journal topic every companion mutation is published on.
+export const COMPANIONS_TOPIC = 'companions'
 
 export interface Companion {
   id: string
   name: string
-  character: CompanionCharacter
-  home_workspace_id: string
-  thread_id: string
+  look: CompanionLook
+  shape: CubbyShape
+  /// 'auto' | 'original' | '#rrggbb'.
+  color: string
+  scope: CompanionScope
+  scope_workspace_ids: string[]
+  autonomy: CompanionAutonomy
   provider: string
   model: string
+  /// The companion's conversation thread, in the Companions workspace.
+  thread_id: string
+  /// Workspace holding `thread_id` (the Companions workspace).
+  workspace_id: string
   orders: string
+  sort_index: number
+  created_at_ms: number
+  updated_at_ms: number
 }
 
-export interface Roster {
-  version: 1
+export interface CompanionsSnapshot {
+  revision: number
   active_id: string
   companions: Companion[]
 }
 
-export interface RosterSnapshot {
-  /// 0 means the daemon never stored a roster.
-  revision: number
-  roster: Roster
-}
-
-export const CHARACTER_INFO: Record<CompanionCharacter, { name: string; tagline: string }> = {
-  sprout: { name: 'Sprout', tagline: 'Careful · checks in before big moves' },
-  moss: { name: 'Moss', tagline: 'Steady · does the work, then summarizes' },
-  vireo: { name: 'Vireo', tagline: 'Quick · runs ahead, pings only when it matters' },
+export const AUTONOMY_INFO: Record<CompanionAutonomy, { label: string; detail: string }> = {
+  careful: { label: 'Careful', detail: 'Asks before commands and routines' },
+  steady: { label: 'Steady', detail: 'Reads and drafts freely; asks before commands' },
+  autonomous: { label: 'Autonomous', detail: 'A reviewer approves routine work' },
 }
 
 export const COMPANION_SUGGESTIONS = [
@@ -52,6 +67,25 @@ export const COMPANION_SUGGESTIONS = [
   'Check every workspace for chats that need me.',
   'Start the dev servers for this workspace and watch them.',
 ] as const
+
+/// Name ideas for the create flow's "Suggest a name" button.
+export const NAME_SUGGESTIONS = [
+  'Juniper', 'Otto', 'Kai', 'Pip', 'Nova', 'Basil', 'Hazel', 'Milo', 'Fern', 'Rowan', 'Sage', 'Wren', 'Olive', 'Moss', 'Ivy', 'Rook',
+] as const
+
+const ERROR_TEXT: Record<string, string> = {
+  invalid_name: 'Give your companion a name (up to 32 bytes).',
+  duplicate_name: 'Another companion already has that name.',
+  too_many_companions: `You can have up to ${MAX_COMPANIONS} companions.`,
+  invalid_look: 'That look is not available.',
+  invalid_shape: 'That shape is not available.',
+  invalid_color: 'That color is not valid.',
+  invalid_scope: 'Pick at least one workspace, or choose All workspaces.',
+  not_found: 'This companion no longer exists.',
+  stale_revision: 'Companions changed elsewhere; try again.',
+  invalid_params: 'Verde could not accept that change.',
+  companion_busy: 'Your companion is still working. Stop the current turn and try again.',
+}
 
 type Call = (method: string, params: unknown) => Promise<RpcEnvelope>
 
@@ -71,183 +105,245 @@ export function clipUtf8(value: string, max: number): string {
   return out
 }
 
-/// companion_roster.cleanName: trim, drop control characters, clip to capacity.
+/// Trim, drop control characters, clip to the daemon's capacity.
 export function cleanCompanionName(raw: string): string {
   // eslint-disable-next-line no-control-regex
   const stripped = raw.replace(/[\u0000-\u001f\u007f]/g, '').trim()
   return clipUtf8(stripped, NAME_MAX_BYTES).trim()
 }
 
-export function parseCharacter(value: unknown): CompanionCharacter {
-  return COMPANION_CHARACTERS.includes(value as CompanionCharacter) ? (value as CompanionCharacter) : 'sprout'
-}
+export const parseAutonomy = (value: unknown): CompanionAutonomy =>
+  COMPANION_AUTONOMY.includes(value as CompanionAutonomy) ? (value as CompanionAutonomy) : DEFAULT_AUTONOMY
 
 const text = (value: unknown): string => (typeof value === 'string' ? value : '')
+const int = (value: unknown): number => (typeof value === 'number' && Number.isSafeInteger(value) ? value : 0)
 
-function parseCompanion(raw: unknown, index: number): Companion | null {
+/// One `Companion` JSON row; unknown enum values from a newer peer fall back
+/// to the defaults so the client never crashes. Null for rows without an id.
+export function parseCompanion(raw: unknown): Companion | null {
   if (!raw || typeof raw !== 'object') return null
   const row = raw as Record<string, unknown>
-  const character = parseCharacter(row.character)
-  const name = cleanCompanionName(text(row.name))
+  const id = text(row.id)
+  if (!id) return null
+  const look = parseLook(row.look)
+  const ids = Array.isArray(row.scope_workspace_ids)
+    ? row.scope_workspace_ids.filter((value): value is string => typeof value === 'string' && value.length > 0)
+    : []
   return {
-    id: text(row.id) || `cmp-restored-${index}`,
-    name: name || CHARACTER_INFO[character].name,
-    character,
-    home_workspace_id: text(row.home_workspace_id),
-    thread_id: text(row.thread_id),
+    id,
+    name: cleanCompanionName(text(row.name)) || 'Companion',
+    look,
+    shape: look === 'cubby' ? parseShape(row.shape) : DEFAULT_SHAPE,
+    color: parseColor(row.color),
+    scope: row.scope === 'selected' ? 'selected' : 'all',
+    scope_workspace_ids: ids,
+    autonomy: parseAutonomy(row.autonomy),
     provider: text(row.provider),
     model: text(row.model),
+    thread_id: text(row.thread_id),
+    workspace_id: text(row.workspace_id),
     orders: text(row.orders),
+    sort_index: int(row.sort_index),
+    created_at_ms: int(row.created_at_ms),
+    updated_at_ms: int(row.updated_at_ms),
   }
 }
 
-/// Normalizes a roster object the way the daemon parser does.
-export function parseRoster(raw: unknown): Roster {
-  const root = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
-  const rows = Array.isArray(root.companions) ? root.companions : []
+const failed = (response: RpcEnvelope) => Boolean(response.error) || response.ok === false
+
+/// Human text for a companion RPC failure.
+export function companionErrorText(response: RpcEnvelope, fallback: string): string {
+  const code = response.error?.code ?? ''
+  return ERROR_TEXT[code] ?? response.error?.message ?? fallback
+}
+
+/// `companion.list` envelope → snapshot sorted by `sort_index`; null on failure.
+export function parseCompanionList(response: RpcEnvelope): CompanionsSnapshot | null {
+  if (failed(response)) return null
+  const result = unwrapResult<{ revision?: unknown; active_id?: unknown; companions?: unknown }>(response)
+  if (!result || typeof result !== 'object') return null
+  const rows = Array.isArray(result.companions) ? result.companions : []
   const companions: Companion[] = []
   for (const row of rows) {
-    if (companions.length >= MAX_COMPANIONS) break
-    const parsed = parseCompanion(row, companions.length)
-    if (parsed) companions.push(parsed)
+    const parsed = parseCompanion(row)
+    if (parsed && !companions.some((other) => other.id === parsed.id)) companions.push(parsed)
   }
-  const wanted = text(root.active_id)
-  const active_id = companions.some((row) => row.id === wanted) ? wanted : (companions[0]?.id ?? '')
-  return { version: 1, active_id, companions }
+  companions.sort((left, right) => left.sort_index - right.sort_index)
+  return { revision: int(result.revision), active_id: text(result.active_id), companions }
 }
 
-/// `companion.roster.get` envelope → snapshot; null when the call failed.
-export function parseRosterSnapshot(response: RpcEnvelope): RosterSnapshot | null {
-  if (response.error || response.ok === false) return null
-  const result = unwrapResult<{ revision?: unknown; roster?: unknown }>(response)
-  if (!result) return null
-  const revision = typeof result.revision === 'number' && Number.isSafeInteger(result.revision) ? result.revision : 0
-  return { revision, roster: parseRoster(result.roster) }
+/// The active companion: `active_id` when it still exists, else the first.
+export function activeCompanion(snapshot: CompanionsSnapshot | null): Companion | null {
+  if (!snapshot) return null
+  return snapshot.companions.find((row) => row.id === snapshot.active_id) ?? snapshot.companions[0] ?? null
 }
 
-export function isRosterConflict(response: RpcEnvelope): boolean {
-  return response.error?.code === 'conflict'
+/// True when a `core.changes` payload carries a `companions` topic entry.
+export function changesTouchCompanions(params: unknown): boolean {
+  const root = params && typeof params === 'object' ? (params as Record<string, unknown>) : {}
+  const result = root.result && typeof root.result === 'object' ? (root.result as Record<string, unknown>) : root
+  const entries = Array.isArray(result.entries) ? result.entries : []
+  return entries.some((entry) => Boolean(entry) && typeof entry === 'object' && (entry as { topic?: unknown }).topic === COMPANIONS_TOPIC)
 }
 
-export function activeCompanion(roster: Roster): Companion | null {
-  return roster.companions.find((row) => row.id === roster.active_id) ?? roster.companions[0] ?? null
-}
-
-function uniqueName(roster: Roster, base: string, except?: string): string {
-  const taken = new Set(roster.companions.filter((row) => row.id !== except).map((row) => row.name.toLowerCase()))
-  if (!taken.has(base.toLowerCase())) return base
-  for (let n = 2; n < 100; n += 1) {
-    const suffix = ` ${n}`
-    const candidate = `${clipUtf8(base, NAME_MAX_BYTES - suffix.length).trimEnd()}${suffix}`
-    if (!taken.has(candidate.toLowerCase())) return candidate
+export class CompanionError extends Error {
+  readonly code: string
+  constructor(code: string, message: string) {
+    super(message)
+    this.code = code
   }
-  return base
 }
 
-let idCounter = 0
-
-/// Adds a companion and makes it active; null when the roster is full.
-export function addCompanion(
-  roster: Roster,
-  character: CompanionCharacter,
-  options: { name?: string; home_workspace_id?: string; now?: number } = {},
-): Roster | null {
-  if (roster.companions.length >= MAX_COMPANIONS) return null
-  idCounter += 1
-  const id = `cmp-${options.now ?? Date.now()}-${idCounter}`
-  const base = cleanCompanionName(options.name ?? '') || CHARACTER_INFO[character].name
-  const companion: Companion = {
-    id,
-    name: uniqueName(roster, base),
-    character,
-    home_workspace_id: options.home_workspace_id ?? '',
-    thread_id: '',
-    provider: '',
-    model: '',
-    orders: '',
-  }
-  return { ...roster, active_id: id, companions: [...roster.companions, companion] }
+function expectOk<T>(response: RpcEnvelope, fallback: string): T {
+  if (failed(response)) throw new CompanionError(response.error?.code ?? '', companionErrorText(response, fallback))
+  const result = unwrapResult<T>(response)
+  if (!result) throw new CompanionError('', fallback)
+  return result
 }
 
-/// Removes a companion but always keeps at least one.
-export function removeCompanion(roster: Roster, id: string): Roster | null {
-  if (roster.companions.length <= 1) return null
-  const index = roster.companions.findIndex((row) => row.id === id)
-  if (index < 0) return null
-  const companions = roster.companions.filter((row) => row.id !== id)
-  const active_id = roster.active_id === id
-    ? companions[Math.max(0, index - 1)]?.id ?? companions[0]?.id ?? ''
-    : roster.active_id
-  return { ...roster, active_id, companions }
+function expectCompanion(response: RpcEnvelope, fallback: string): { revision: number; companion: Companion } {
+  const result = expectOk<{ revision?: unknown; companion?: unknown }>(response, fallback)
+  const companion = parseCompanion(result.companion)
+  if (!companion) throw new CompanionError('', fallback)
+  return { revision: int(result.revision), companion }
 }
 
-export type CompanionPatch = Partial<Pick<Companion, 'name' | 'character' | 'orders' | 'provider' | 'model' | 'home_workspace_id' | 'thread_id'>>
-
-/// Applies a field edit to one companion; null when it no longer exists or
-/// the edit is invalid (an empty name).
-export function patchCompanion(roster: Roster, id: string, patch: CompanionPatch): Roster | null {
-  const current = roster.companions.find((row) => row.id === id)
-  if (!current) return null
-  const next: Companion = { ...current }
-  if (patch.name !== undefined) {
-    const name = cleanCompanionName(patch.name)
-    if (!name) return null
-    next.name = uniqueName(roster, name, id)
-  }
-  if (patch.character !== undefined) next.character = parseCharacter(patch.character)
-  if (patch.orders !== undefined) next.orders = clipUtf8(patch.orders.trim(), ORDERS_MAX_BYTES)
-  if (patch.provider !== undefined) next.provider = patch.provider
-  if (patch.model !== undefined) next.model = patch.model
-  if (patch.home_workspace_id !== undefined) next.home_workspace_id = patch.home_workspace_id
-  if (patch.thread_id !== undefined) next.thread_id = patch.thread_id
-  return { ...roster, companions: roster.companions.map((row) => (row.id === id ? next : row)) }
-}
-
-export function selectCompanion(roster: Roster, id: string): Roster | null {
-  if (roster.active_id === id || !roster.companions.some((row) => row.id === id)) return null
-  return { ...roster, active_id: id }
-}
-
-/// First use: an empty roster gets a default Sprout.
-export function withDefaultCompanion(roster: Roster, home_workspace_id = ''): Roster | null {
-  if (roster.companions.length > 0) return null
-  return addCompanion(roster, 'sprout', { name: 'Sprout', home_workspace_id })
-}
-
-export async function fetchRoster(call: Call): Promise<RosterSnapshot> {
-  const response = await call('companion.roster.get', {})
-  const snapshot = parseRosterSnapshot(response)
-  if (!snapshot) throw new Error(response.error?.message ?? 'Could not load companions')
+export async function fetchCompanions(call: Call): Promise<CompanionsSnapshot> {
+  const response = await call('companion.list', {})
+  const snapshot = parseCompanionList(response)
+  if (!snapshot) throw new CompanionError(response.error?.code ?? '', companionErrorText(response, 'Could not load companions'))
   return snapshot
 }
 
-const MAX_SAVE_ATTEMPTS = 3
+export interface CreateCompanionInput {
+  name: string
+  look?: CompanionLook
+  shape?: CubbyShape
+  color?: string
+  autonomy?: CompanionAutonomy
+  provider?: string
+  model?: string
+  orders?: string
+}
 
-/// Optimistic-concurrency save. `edit` is re-applied to the freshest roster
-/// after a `conflict`, so another client's save is never overwritten and the
-/// user's edit still lands. Returning null from `edit` means "nothing to do"
-/// (for example the companion was removed elsewhere).
-export async function saveRoster(
-  call: Call,
-  current: RosterSnapshot,
-  edit: (roster: Roster) => Roster | null,
-): Promise<RosterSnapshot> {
-  let snapshot = current
-  for (let attempt = 0; attempt < MAX_SAVE_ATTEMPTS; attempt += 1) {
-    const next = edit(snapshot.roster)
-    if (!next) return snapshot
-    const response = await call('companion.roster.put', { roster: next, expected_revision: snapshot.revision })
-    if (isRosterConflict(response)) {
-      snapshot = await fetchRoster(call)
-      continue
-    }
-    const result = unwrapResult<{ revision?: unknown }>(response)
-    if (response.error || response.ok === false || !result || typeof result.revision !== 'number') {
-      throw new Error(response.error?.message ?? 'Could not save companions')
-    }
-    return { revision: result.revision, roster: parseRoster(next) }
+/// `companion.create` params: a cleaned name, the shape only for Cubby, and
+/// empty optional fields left to the daemon's defaults. Scope is never sent:
+/// a new companion always works across all workspaces.
+export function createParams(input: CreateCompanionInput): Record<string, string> {
+  const look = parseLook(input.look ?? DEFAULT_LOOK)
+  const params: Record<string, string> = { name: cleanCompanionName(input.name), look }
+  if (look === 'cubby') params.shape = parseShape(input.shape)
+  params.color = parseColor(input.color ?? 'auto')
+  params.autonomy = parseAutonomy(input.autonomy)
+  if (input.provider) params.provider = input.provider
+  if (input.provider && input.model) params.model = input.model
+  const orders = clipUtf8((input.orders ?? '').trim(), ORDERS_MAX_BYTES)
+  if (orders) params.orders = orders
+  return params
+}
+
+export async function createCompanion(call: Call, input: CreateCompanionInput) {
+  return expectCompanion(await call('companion.create', createParams(input)), 'Could not create the companion')
+}
+
+export interface CompanionPatch {
+  name?: string
+  look?: CompanionLook
+  shape?: CubbyShape
+  color?: string
+  scope?: CompanionScope
+  scope_workspace_ids?: string[]
+  autonomy?: CompanionAutonomy
+  provider?: string
+  model?: string
+  orders?: string
+  sort_index?: number
+}
+
+/// Only the fields that differ from `current` (normalized the daemon's way);
+/// null when nothing changed.
+export function diffPatch(current: Companion, next: CompanionPatch): CompanionPatch | null {
+  const patch: CompanionPatch = {}
+  if (next.name !== undefined) {
+    const name = cleanCompanionName(next.name)
+    if (name !== current.name) patch.name = name
   }
-  throw new Error('Companions kept changing elsewhere; try again.')
+  if (next.look !== undefined && next.look !== current.look) patch.look = next.look
+  if (next.shape !== undefined && next.shape !== current.shape) patch.shape = next.shape
+  if (next.color !== undefined && parseColor(next.color) !== current.color) patch.color = parseColor(next.color)
+  if (next.scope !== undefined) {
+    const ids = next.scope === 'selected' ? [...new Set(next.scope_workspace_ids ?? [])].sort() : []
+    const before = current.scope === 'selected' ? [...current.scope_workspace_ids].sort() : []
+    if (next.scope !== current.scope || ids.join('\u0000') !== before.join('\u0000')) {
+      patch.scope = next.scope
+      patch.scope_workspace_ids = ids
+    }
+  }
+  if (next.autonomy !== undefined && next.autonomy !== current.autonomy) patch.autonomy = next.autonomy
+  if (next.provider !== undefined && next.provider !== current.provider) patch.provider = next.provider
+  if (next.model !== undefined && next.model !== current.model) patch.model = next.model
+  if (next.orders !== undefined) {
+    const orders = clipUtf8(next.orders.trim(), ORDERS_MAX_BYTES)
+    if (orders !== current.orders) patch.orders = orders
+  }
+  if (next.sort_index !== undefined && next.sort_index !== current.sort_index) patch.sort_index = next.sort_index
+  return Object.keys(patch).length > 0 ? patch : null
+}
+
+export async function updateCompanion(call: Call, id: string, patch: CompanionPatch) {
+  return expectCompanion(await call('companion.update', { id, ...patch }), 'Could not save the companion')
+}
+
+/// Archives the companion's thread and starts a fresh one.
+export async function newConversation(call: Call, id: string) {
+  return expectCompanion(await call('companion.new_conversation', { id }), 'Could not start a new conversation')
+}
+
+export async function deleteCompanion(call: Call, id: string): Promise<{ revision: number }> {
+  const result = expectOk<{ revision?: unknown }>(await call('companion.delete', { id }), 'Could not remove the companion')
+  return { revision: int(result.revision) }
+}
+
+export async function setActiveCompanion(call: Call, id: string): Promise<{ revision: number; active_id: string }> {
+  const result = expectOk<{ revision?: unknown; active_id?: unknown }>(await call('companion.set_active', { id }), 'Could not switch companions')
+  return { revision: int(result.revision), active_id: text(result.active_id) || id }
+}
+
+/// Applies a mutation result locally so the UI updates before the
+/// `companions` topic round-trip. Older revisions never overwrite newer ones.
+export function applyCompanion(snapshot: CompanionsSnapshot, revision: number, companion: Companion): CompanionsSnapshot {
+  if (revision && revision < snapshot.revision) return snapshot
+  const exists = snapshot.companions.some((row) => row.id === companion.id)
+  const companions = exists
+    ? snapshot.companions.map((row) => (row.id === companion.id ? companion : row))
+    : [...snapshot.companions, companion]
+  companions.sort((left, right) => left.sort_index - right.sort_index)
+  return { ...snapshot, revision: Math.max(revision, snapshot.revision), companions }
+}
+
+export function applyDelete(snapshot: CompanionsSnapshot, revision: number, id: string): CompanionsSnapshot {
+  if (revision && revision < snapshot.revision) return snapshot
+  const companions = snapshot.companions.filter((row) => row.id !== id)
+  const active_id = snapshot.active_id === id ? (companions[0]?.id ?? '') : snapshot.active_id
+  return { revision: Math.max(revision, snapshot.revision), active_id, companions }
+}
+
+/// A free suggested name: the first unused idea after `seed`, case-insensitively.
+export function suggestName(taken: readonly string[], seed = 0): string {
+  const used = new Set(taken.map((name) => name.toLowerCase()))
+  for (let step = 0; step < NAME_SUGGESTIONS.length; step += 1) {
+    const candidate = NAME_SUGGESTIONS[(seed + step) % NAME_SUGGESTIONS.length]!
+    if (!used.has(candidate.toLowerCase())) return candidate
+  }
+  return NAME_SUGGESTIONS[seed % NAME_SUGGESTIONS.length]!
+}
+
+/// One-line reach summary, e.g. "All workspaces" or "2 workspaces".
+export function scopeSummary(companion: Pick<Companion, 'scope' | 'scope_workspace_ids'>, labelOf: (id: string) => string | undefined): string {
+  if (companion.scope !== 'selected') return 'All workspaces'
+  const ids = companion.scope_workspace_ids
+  if (ids.length === 1) return `Only ${labelOf(ids[0]!) ?? '1 workspace'}`
+  return `${ids.length} workspaces`
 }
 
 // ---- Crew ---------------------------------------------------------------
@@ -291,12 +387,12 @@ export function crewStatusPill(status: string | null | undefined): CrewPill {
   const known = CREW_PILLS[(status ?? '') as CrewStatus]
   if (known) return known
   const label = (status ?? '').replace(/_/g, ' ').trim()
-  return { label: label ? label[0].toUpperCase() + label.slice(1) : 'Unknown', tone: 'muted', rank: 8, live: false }
+  return { label: label ? label[0]!.toUpperCase() + label.slice(1) : 'Unknown', tone: 'muted', rank: 8, live: false }
 }
 
 /// `chat.links.list` envelope → visible child links, most urgent first.
 export function parseCrewLinks(response: RpcEnvelope): CrewLink[] {
-  if (response.error || response.ok === false) return []
+  if (failed(response)) return []
   const result = unwrapResult<{ links?: unknown }>(response)
   const rows = Array.isArray(result?.links) ? result!.links as unknown[] : []
   const links: CrewLink[] = []
@@ -333,11 +429,11 @@ export function companionStatusLine(state: { needs: number; running: number }): 
   return 'Ready when you are'
 }
 
-/// Pose from real state only: offline daemon pauses, approvals glance,
-/// live turns work.
-export function companionPose(state: { connected: boolean; needs: number; working: boolean }): CompanionPose {
-  if (!state.connected) return 'paused'
-  if (state.needs > 0) return 'approval'
+/// Avatar state from real state only: an offline daemon is blocked,
+/// approvals wait on you, live turns work.
+export function companionState(state: { connected: boolean; needs: number; working: boolean }): CompanionState {
+  if (!state.connected) return 'blocked'
+  if (state.needs > 0) return 'waiting'
   if (state.working) return 'working'
   return 'idle'
 }

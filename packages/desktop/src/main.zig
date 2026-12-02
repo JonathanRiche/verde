@@ -23,6 +23,8 @@ const runtime_log = @import("runtime/log.zig");
 const stb_image = @import("media/stb_image.zig");
 const utils = @import("utils.zig");
 const ui_layout = @import("ui/layout.zig");
+const companion_ui = @import("ui/companion.zig");
+const companion_art = @import("ui/companion_art.zig");
 const onboarding_ui = @import("ui/onboarding_modal.zig");
 const workspace_panes_ui = @import("ui/workspace_panes.zig");
 const workspace_strip_ui = @import("ui/workspace_strip.zig");
@@ -381,6 +383,8 @@ fn mainInner(init: std.process.Init) !void {
         .texture_release_fn = palette_frame_renderer.Renderer.releaseTextureCallback,
     });
     defer state.deinit();
+    // Companion avatar textures go before the state and renderer they live in.
+    defer companion_art.releaseAll(&state);
     // AppState.init returns by value, so attach the heap-owned runtime service
     // only after `state` has its final address. `init.io` is process-owned and
     // remains valid for every service worker through application shutdown.
@@ -1813,7 +1817,8 @@ const PacingActivity = struct {
 fn pacingActivity(state: *AppState) PacingActivity {
     return .{
         .active_continuous = activeContinuousFrames(state),
-        .sidebar_pulse = state.sidebar_pulse_animating,
+        // Animated companion avatars share the pip's ~30fps tier.
+        .sidebar_pulse = state.sidebar_pulse_animating or (state.isCompanionEnabled() and companion_ui.avatarAnimating()),
         .pane_status_animating = workspace_panes_ui.isPaneStatusAnimating(),
         .browser_visible = state.isBrowserVisible(),
         .terminal_burst = state.terminalActivityBurstActive(),
@@ -2012,6 +2017,8 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 }
                 if (key_event.key == .escape) {
                     _ = ui_layout.handleCompanionEscapeKey(state, true);
+                } else if (companion_ui.handleSheetKeyDown(state, key_event)) {
+                    // Companion menu or create/edit sheet focus and controls.
                 } else if (state.companion_composer.focused) {
                     _ = state.routeCompanionComposerKeyDown(key_event);
                 }
@@ -2373,7 +2380,9 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 return true;
             }
             if (state.isCompanionEnabled() and state.companion_controller.menu != .none) {
-                if (state.companion_composer.focused) _ = state.routeCompanionComposerTextInput(text_input);
+                if (companion_ui.handleSheetTextInput(state, text_input)) {
+                    // The create sheet's name field (or a sheet swallowing text).
+                } else if (state.companion_composer.focused) _ = state.routeCompanionComposerTextInput(text_input);
                 syncWindowTextInput(window, state);
                 return true;
             }

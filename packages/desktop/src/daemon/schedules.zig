@@ -29,7 +29,7 @@ pub const TICK_MS: i64 = 15 * std.time.ms_per_s;
 /// A `once` time this far in the past is a mistake, not a catch-up.
 pub const PAST_TOLERANCE_MS: i64 = 60 * std.time.ms_per_s;
 
-/// Side table created at store open (like companion_roster), so no schema
+/// Side table created at store open (like the companions tables), so no schema
 /// version bump strands older binaries on the same database. `pending_*`
 /// hold a claimed run that has not reached its chat yet (target busy), so a
 /// retry reuses the same turn identity and new-chat thread.
@@ -864,6 +864,49 @@ pub fn update(conn: zqlite.Conn, arena: std.mem.Allocator, zone: Zone, id: []con
 pub fn delete(conn: zqlite.Conn, id: []const u8) !bool {
     try conn.exec("delete from schedules where id=?", .{id});
     return conn.changes() > 0;
+}
+
+/// Schedules aimed at a thread that is being deleted (a companion's
+/// conversation): those targeting it are removed, and those reporting to it
+/// keep running without a parent. Returns how many were removed.
+pub fn forgetThread(conn: zqlite.Conn, arena: std.mem.Allocator, workspace_id: []const u8, thread_id: []const u8) !usize {
+    const ids = try idsTargetingThread(conn, arena, workspace_id, thread_id);
+    for (ids) |id| try conn.exec("delete from schedules where id=?", .{id});
+    try conn.exec(
+        "update schedules set parent_workspace_id=null,parent_thread_id=null where coalesce(parent_workspace_id,workspace_id)=? and parent_thread_id=?",
+        .{ workspace_id, thread_id },
+    );
+    return ids.len;
+}
+
+/// Moves schedules from one thread to its successor in the same workspace (a
+/// companion's new conversation): targets and report-back parents follow.
+/// A run already waiting keeps its identity and delivers to the new thread.
+/// Returns how many targets moved.
+pub fn repointThread(conn: zqlite.Conn, arena: std.mem.Allocator, workspace_id: []const u8, old_thread_id: []const u8, new_thread_id: []const u8, now_ms: i64) !usize {
+    const ids = try idsTargetingThread(conn, arena, workspace_id, old_thread_id);
+    const target_json = try encodeAlloc(arena, Target{ .thread = .{ .workspace_id = workspace_id, .thread_id = new_thread_id } }, writeTarget);
+    for (ids) |id| try conn.exec("update schedules set target_json=?,updated_at_ms=? where id=?", .{ target_json, now_ms, id });
+    try conn.exec(
+        "update schedules set parent_thread_id=?,updated_at_ms=? where coalesce(parent_workspace_id,workspace_id)=? and parent_thread_id=?",
+        .{ new_thread_id, now_ms, workspace_id, old_thread_id },
+    );
+    return ids.len;
+}
+
+fn idsTargetingThread(conn: zqlite.Conn, arena: std.mem.Allocator, workspace_id: []const u8, thread_id: []const u8) ![]const []const u8 {
+    var ids: std.ArrayList([]const u8) = .empty;
+    var rows = try conn.rows("select " ++ COLUMNS ++ " from schedules where workspace_id=?", .{workspace_id});
+    defer rows.deinit();
+    while (rows.next()) |row| {
+        const schedule = fromRow(arena, row) catch continue;
+        switch (schedule.target) {
+            .thread => |target| if (std.mem.eql(u8, target.thread_id, thread_id)) try ids.append(arena, schedule.id),
+            .new_chat => {},
+        }
+    }
+    if (rows.err) |err| return err;
+    return ids.items;
 }
 
 /// Claims every enabled schedule that is due: records a pending run keyed by

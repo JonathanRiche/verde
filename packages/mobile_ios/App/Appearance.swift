@@ -205,6 +205,8 @@ struct AppSettings: View {
                     Text(themeHelpText(appearance.mode) + " Animations follow Reduce Motion in iOS Accessibility settings.")
                         .font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted)
                 }
+                // Settings › Appearance › Companions (contract §5).
+                CompanionAppearancePrefsSection()
                 NotificationSettingsSection(registry: push)
                 SecuritySettings(lock: lock)
                 Section {

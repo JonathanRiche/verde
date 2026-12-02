@@ -1957,6 +1957,10 @@ export function createAppStore() {
     })
   }
 
+  /// Bumped on every `companions` journal entry; the Companion state re-reads
+  /// `companion.list` when it changes.
+  const [companionsRevision, setCompanionsRevision] = createSignal(0)
+
   /// Bumped per workspace on every chat.turn journal entry; views that read
   /// the working tree (Changes) refetch once it settles.
   const [turnActivity, setTurnActivity] = createSignal<Record<string, number>>({})
@@ -1972,9 +1976,13 @@ export function createAppStore() {
     // Git change summaries have no journal topic; a chat.turn entry is the
     // cue that a chat may have touched its working tree (debounced).
     const turned = new Set<string>()
+    let companionsChanged = false
     for (const entry of result.entries ?? []) {
       if (entry.topic === 'chat.turn' && entry.workspace_id) { gitChanges.scheduleSummaryRefresh(entry.workspace_id); turned.add(entry.workspace_id) }
+      if (entry.topic === 'companions') companionsChanged = true
     }
+    // Companion rows are read by lib/companion.ts state, not the projection.
+    if (companionsChanged) setCompanionsRevision((value) => value + 1)
     if (turned.size > 0) setTurnActivity((prev) => { const next = { ...prev }; for (const id of turned) next[id] = (next[id] ?? 0) + 1; return next })
     void refreshProjection()
   }
@@ -4769,7 +4777,7 @@ export function createAppStore() {
   }
 
   // ---- Companion ----------------------------------------------------------
-  // The roster itself lives in lib/companion.ts; the store only projects the
+  // Companions themselves live in lib/companion.ts; the store only projects the
   // active companion's thread as an off-canvas pane (so the regular send,
   // tail, transcript, and approval paths drive it) and summarizes machine
   // attention from the snapshot turns it already polls.
@@ -4779,7 +4787,7 @@ export function createAppStore() {
   )
   const companionCatalogRequested = new Set<string>()
 
-  /// Hides every roster thread from the canvas. Call with all companions.
+  /// Hides every companion thread from the canvas. Call with all companions.
   const setCompanionThreads = (threads: ReadonlyArray<{ workspace_id: string; thread_id: string }>) => {
     const next = new Set(threads.filter((row) => row.workspace_id && row.thread_id)
       .map((row) => `${row.workspace_id}\u0000${row.thread_id}`))
@@ -4811,44 +4819,6 @@ export function createAppStore() {
     if (!ws || !thread || thread.archived) return null
     return chatPane(ws, thread, lastTurns())
   }, null, { equals: sameJson })
-
-  /// Creates the companion's durable thread. Companions orchestrate this
-  /// machine, so the thread always routes to the local daemon.
-  const createCompanionThread = async (
-    workspace_id: string,
-    options: { title: string; provider: string; model?: string | null },
-  ): Promise<string | null> => {
-    const current = workspaces().find((row) => row.workspace_id === workspace_id)
-    if (!current) return null
-    const client_id = await ensureClientId()
-    const local_thread_id = mintId('web-thread-')
-    const thread: Thread = {
-      local_thread_id,
-      title: options.title,
-      committed: false,
-      profile_id: 'local',
-      repository_id: 'primary',
-      provider: options.provider,
-      harness: 'local_cli',
-      ...(options.model ? { model_ref: options.model } : {}),
-      access_mode: 'full_access',
-      last_activity_at: Date.now(),
-    }
-    const opened = await requestNewThread(interactiveCall, async () => ({
-      request_key: `web:chat.open:${local_thread_id}`,
-      client_id,
-    }), current, thread)
-    if (opened.error || opened.ok === false) {
-      setNotice(opened.error?.message ?? 'could not start the companion chat')
-      return null
-    }
-    companionThreads.add(`${workspace_id}\u0000${local_thread_id}`)
-    // Retained like any web-opened chat until its first turn commits it.
-    localThreadIds.add(local_thread_id)
-    setThreadsByWorkspace((prev) => ({ ...prev, [workspace_id]: [thread, ...(prev[workspace_id] ?? [])] }))
-    publishPanes(workspaces())
-    return local_thread_id
-  }
 
   /// Newest turn per chat across every workspace on the machine.
   const latestTurnPerChat = createMemo(() => {
@@ -5619,9 +5589,9 @@ export function createAppStore() {
     paneTitle,
     openSubagent,
     companionPane,
+    companionsRevision,
     setCompanionTarget,
     setCompanionThreads,
-    createCompanionThread,
     needsYou,
     runningChatCount,
     openChat,

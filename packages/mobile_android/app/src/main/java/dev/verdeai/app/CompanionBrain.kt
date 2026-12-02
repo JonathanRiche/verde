@@ -30,11 +30,11 @@ internal fun CompanionBrainSheet(companion: CompanionModel, manage: ManageModel,
     onDismiss: () -> Unit) {
     val state by companion.state.collectAsState()
     val entry = state.active ?: return
-    val name = entry.name.ifBlank { CompanionCharacter.of(entry.character).label }
-    val ws = entry.home_workspace_id.ifEmpty { mostRecentOpenWorkspace(browse.workspaces?.items.orEmpty())?.workspace_id.orEmpty() }
-    val live = transcript?.takeIf { entry.thread_id.isNotEmpty() && it.threadId == entry.thread_id && it.workspaceId == entry.home_workspace_id }
+    val name = entry.displayName
+    val ws = entry.workspace_id.ifEmpty { mostRecentOpenWorkspace(browse.workspaces?.items.orEmpty())?.workspace_id.orEmpty() }
+    val live = transcript?.takeIf { entry.thread_id.isNotEmpty() && it.threadId == entry.thread_id && it.workspaceId == entry.workspace_id }
     val liveState = live?.state?.collectAsState()?.value
-    val summary = browse.workspaces?.items?.find { it.workspace_id == entry.home_workspace_id }?.threads?.find { it.thread_id == entry.thread_id }
+    val summary = browse.workspaces?.items?.find { it.workspace_id == entry.workspace_id }?.threads?.find { it.thread_id == entry.thread_id }
     val threadProvider = liveState?.thread?.thread?.provider ?: summary?.provider
     val threadEmpty = when {
         liveState?.thread != null -> liveState.thread.rows.isEmpty() && liveState.turn == null

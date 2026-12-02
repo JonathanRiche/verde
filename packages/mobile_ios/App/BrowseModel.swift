@@ -51,9 +51,9 @@ final class BrowseModel {
     var hostID: String? { hosts.active }
     var session: PairingModel? { hosts.session(hostID) }
 
-    /// Every roster companion's chat (current and past) from the core `companion` view. The
+    /// Every companion's own chat from the core `companion` view. The
     /// sidebar and workspace lists hide them; the companion bubble and sheet open them.
-    var companionThreads: Set<String> { companionThreadIDs(decodeCompanionView(session?.store.snapshots["companion"])?.roster) }
+    var companionThreads: Set<String> { companionThreadIDs(decodeCompanionView(session?.store.snapshots["companion"])?.list) }
 
     var state: BrowseState {
         let row = hostID.flatMap { hosts.row($0) }

@@ -169,7 +169,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     val companionNow = companionSnapshot(companionState, browseState)
     val companionActive = companionNow.active
     val onCompanionThread = route == Routes.THREAD && companionActive != null && companionActive.thread_id.isNotEmpty() &&
-        entry?.arguments?.getString("thread") == companionActive.thread_id && entry?.arguments?.getString("ws") == companionActive.home_workspace_id
+        entry?.arguments?.getString("thread") == companionActive.thread_id && entry?.arguments?.getString("ws") == companionActive.workspace_id
     val drawerOpen = drawer.isOpen || drawer.targetValue == DrawerValue.Open
     val bubbleContext = LocalContext.current
     val bubblePrefs = remember(bubbleContext) { BubblePrefs.of(bubbleContext) }
@@ -183,8 +183,8 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     val voiceContext = bubbleContext.applicationContext
     val voice: CompanionVoice = viewModel(key = "companion-voice", factory = viewModelFactory { initializer { CompanionVoice(voiceContext) } })
     val companionTranscript: TranscriptModel? = companionActive?.takeIf { companionState.available && it.thread_id.isNotEmpty() }?.let { a ->
-        viewModel<TranscriptModel>(key = "companion:${browseState.hostId}:${a.home_workspace_id}:${a.thread_id}",
-            factory = viewModelFactory { initializer { TranscriptModel(hosts, browse.state, a.home_workspace_id, a.thread_id) } })
+        viewModel<TranscriptModel>(key = "companion:${browseState.hostId}:${a.workspace_id}:${a.thread_id}",
+            factory = viewModelFactory { initializer { TranscriptModel(hosts, browse.state, a.workspace_id, a.thread_id) } })
     }
     LaunchedEffect(voice, companionTranscript) { voice.attach(companionTranscript) }
     // Real-time voice (phase 2): provider WebSocket from the phone, token minted by the desktop.
@@ -251,7 +251,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     val talkSpeaking by voice.speaking.collectAsState()
     val talkError by voice.error.collectAsState()
     // Companion conversations stay behind the bubble: chat lists leave them out.
-    val companionThreads = remember(companionState.roster) { companionThreadIds(companionState.roster) }
+    val companionThreads = remember(companionState.companions) { companionThreadIds(companionState.companions) }
     // Live's call bar stays up until the call is ended (or a failed one closed), floating over the
     // top of every screen. Dialogs, sheets (the companion's too) and menus are windows over all that:
     // LiveOverModal and LiveOverMenu keep the bar on top of them.
@@ -266,7 +266,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     }
     var liveSettings by remember { mutableStateOf(false) }
     val callBarUi: @Composable (Dp) -> Unit = { top ->
-        val character = CompanionCharacter.of(companionActive?.character)
+        val character = (companionActive?.avatar ?: AvatarSpec())
         LiveCallBar(permissionLiveUi(liveUi, liveStarting), { liveInput }, { liveLevel }, character, companionActive?.name?.ifBlank { null } ?: character.label, liveCaptions,
             onExpand = { liveExpanded = true; companionSettings = false; companionOpen = true },
             onSettings = { liveSettings = true; companionOpen = true },
@@ -350,9 +350,9 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         if (ws != null && th != null) chatKey(ws, th) else null } else null
     val headerShown = companionUp && !tier.docked && !topLevel && route != null && !onCompanionThread && !hostsState.loading
     val dockShown = companionUp && tier.docked && panes.moss != MossPlacement.SidebarSlot
-    val companionCharacter = CompanionCharacter.of(companionActive?.character)
+    val companionCharacter = (companionActive?.avatar ?: AvatarSpec())
     val companionName = companionActive?.name?.ifBlank { null } ?: companionCharacter.label
-    val companionPoseNow = companionPose(browseState.host?.phase == "ready" && browseState.networkAvailable, companionNow.asking, companionNow.isWorking)
+    val companionPoseNow = avatarStateOf(browseState.host?.phase == "ready" && browseState.networkAvailable, companionNow.asking, companionNow.isWorking)
     val bubbleLive = if (liveView?.supported == false) null else BubbleLive(liveUi.active, { maxOf(liveLevel, liveInput) }, ::toggleLive)
     val bubbleTalk = if (!voice.available || liveUi.active) null else BubbleTalk(talkState, talkLevel, talkSpeaking, talkError,
         start = {
@@ -368,7 +368,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         stopSpeaking = voice::stopSpeaking, clearError = voice::clearError)
     val bubbleChip = rememberBubbleChip(bubbleShown || ((headerShown || dockShown) && !companionOpen), browseState.hostId, companionName, companionNow.needKeys,
         companionNow.companionThread?.takeIf { !activeTurn(it.status) }?.last_activity_at_ms,
-        { companionActive?.let { companion.latestReply(it.home_workspace_id, it.thread_id) } }, bubbleTalk,
+        { companionActive?.let { companion.latestReply(it.workspace_id, it.thread_id) } }, bubbleTalk,
         quietKeys = openChatKey?.let(::setOf).orEmpty())
     val headerState = if (headerShown) CompanionDockState(companionName, companionCharacter, companionPoseNow, companionNow.pulse.needsYou,
         companionNow.isWorking, bubbleChip, bubbleTalk, bubbleLive, opened = companionOpen,

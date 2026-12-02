@@ -267,7 +267,7 @@ internal class LiveVoice(
 
     /** The companion thread transcripts are saved to. */
     private fun saveTarget(): Pair<String, String>? = companion.state.value.active
-        ?.takeIf { it.thread_id.isNotEmpty() && it.home_workspace_id.isNotEmpty() }?.let { it.home_workspace_id to it.thread_id }
+        ?.takeIf { it.thread_id.isNotEmpty() && it.workspace_id.isNotEmpty() }?.let { it.workspace_id to it.thread_id }
 
     /** A companion turn is streaming in that thread: periodic saves wait so lines don't land mid-reply. */
     private fun companionTurnRunning(target: Pair<String, String>): Boolean {
@@ -498,7 +498,7 @@ internal class LiveVoice(
         val id = UUID.randomUUID().toString()
         latestRequestId = id
         val sent = dispatch(id) { n, w, intent -> EventVoiceRequestSubmit(now_ms=n, wall_time_ms=w, intent_id=intent,
-            workspace_id=target.home_workspace_id, thread_id=target.thread_id, prompt=prompt) }
+            workspace_id=target.workspace_id, thread_id=target.thread_id, prompt=prompt) }
             ?: return buildJsonObject { put("accepted", false); put("error", "offline") }
         val host = sent.first
         val op = withTimeoutOrNull(APPROVAL_WAIT_MS) { awaitOperation(host, id) }
@@ -536,7 +536,7 @@ internal class LiveVoice(
         val target = companion.state.value.active ?: return buildJsonObject { put("stopped", false); put("error", "companion_not_ready") }
         val host = core() ?: return buildJsonObject { put("stopped", false); put("error", "offline") }
         val pending = decodeVoice(host.query("voice"))?.requests.orEmpty().filter {
-            it.workspace_id == target.home_workspace_id && it.thread_id == target.thread_id && it.status in setOf("sending", "queued", "running", "waiting_approval", "uncertain")
+            it.workspace_id == target.workspace_id && it.thread_id == target.thread_id && it.status in setOf("sending", "queued", "running", "waiting_approval", "uncertain")
         }.map { it.turn_id }
         val ids = (pending + listOfNotNull(companionTranscript?.state?.value?.turn?.turn_id)).distinct()
         if (revision != replyRevision) return buildJsonObject { put("stopped", false); put("error", "call_ended") }

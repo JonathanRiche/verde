@@ -58,7 +58,7 @@ struct CompanionHeaderButton: View {
     @AppStorage(CompanionBubbleStore.hiddenKey) private var hidden = false
 
     var body: some View {
-        if let entry, !hidden, let active = entry.model.active, !ownChat(entry.model) {
+        if let entry, !hidden, let active = entry.model.face, !ownChat(entry.model) {
             CompanionHeaderFace(entry: entry, active: active)
         }
     }
@@ -71,7 +71,7 @@ struct CompanionHeaderButton: View {
 
 private struct CompanionHeaderFace: View {
     let entry: CompanionHeaderEntry
-    let active: RosterEntry
+    let active: CompanionRow
     @State private var press: PressIntent?
     @State private var pressStart = Date()
     @State private var holdTask: Task<Void, Never>?
@@ -118,7 +118,7 @@ private struct CompanionHeaderFace: View {
         return ZStack {
             Circle().fill(VerdeTheme.panel)
             Circle().stroke(ring, lineWidth: press == .talk || entry.live.active ? 2 : 1)
-            CompanionAvatar(character: active.character, pose: presence.pose, failure: presence.failure, width: d * 0.62, decorative: true)
+            CompanionAvatar(entry: active, state: presence.state, width: d * 0.62, badges: false, decorative: true)
         }
         .frame(width: d, height: d)
     }

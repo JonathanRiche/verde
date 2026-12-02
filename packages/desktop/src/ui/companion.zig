@@ -15,6 +15,10 @@ const runtime = @import("runtime.zig");
 const theme = @import("theme.zig");
 const text_measure = @import("text_measure.zig");
 const context_menu = @import("context_menu.zig");
+const text_edit = @import("text_edit.zig");
+const companion_art = @import("companion_art.zig");
+const companion_art_data = @import("companion_art_data.zig");
+const builtin = @import("builtin");
 const profiler = @import("../runtime/profiler.zig");
 const platform_runtime = @import("platform_runtime");
 
@@ -193,6 +197,7 @@ pub fn refreshHits(state: *runtime.AppState, width: f32, height: f32) void {
         return;
     }
     state.syncCompanionProjection();
+    reconcileSheets(state);
     state.live_voice.tick(state);
     const companion = &state.companion_controller;
     const schedules = state.companion_schedules.tick(companion, state.storage.pref_path, companion.visibility == .sidecar_open, platform_runtime.unixTimestampMs());
@@ -222,6 +227,10 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
         }
     }
     const companion = &state.companion_controller;
+    if (button == 1 and !down and name_dragging) {
+        name_dragging = false;
+        return true;
+    }
     if (button == 1 and !down and companion.text_dragging) {
         companion.endTextDrag();
         state.markDirty();
@@ -246,17 +255,15 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
             .companion_menu => state.companion_controller.openMenu(.companions),
             .brain_menu => state.companion_controller.openMenu(.brain),
             .menu_dismiss => state.companion_controller.closeMenu(),
-            .menu_select_companion => state.selectCompanion(result.index),
-            .menu_new_companion => state.createCompanion(),
-            .menu_rename => state.beginCompanionRename(),
-            .menu_orders => state.beginCompanionOrders(),
+            .menu_select_companion, .menu_new_companion, .menu_new_conversation, .menu_edit, .menu_rename, .menu_orders, .menu_remove => {
+                // A click moves menu focus there without showing the ring.
+                state.companion_controller.sheet.focus_visible = false;
+                runMenuAction(state, action, result.index);
+            },
             .recap => state.sendCompanionRecap(),
-            .menu_remove => state.removeActiveCompanion(),
-            .menu_new_conversation => state.startNewCompanionConversation(),
-            .menu_close_current_conversation => state.closeCompanionConversation(),
-            .menu_close_conversation => state.closeCompanionPastConversation(result.index),
-            .menu_resume_conversation => state.resumeCompanionConversation(result.index),
-            .menu_character => if (characterAt(result.index)) |character| state.setActiveCompanionCharacter(character),
+            .sheet_backdrop, .sheet_body, .sheet_name_field, .sheet_name_suggest, .sheet_tab, .sheet_look, .sheet_shape, .sheet_color, .sheet_color_reset, .sheet_scope, .sheet_scope_workspace, .sheet_brain, .sheet_autonomy, .sheet_cancel, .sheet_submit => {
+                if (down and button == 1) handleSheetPress(state, x, action, result.index, clicks);
+            },
             .brain_provider => state.selectCompanionBrainProvider(result.index),
             .brain_model => state.setCompanionBrain(result.index),
             .brain_reasoning => state.setCompanionReasoning(result.index),
@@ -382,6 +389,20 @@ pub fn handleTextShortcut(state: *runtime.AppState, event: *const palette.event.
 pub fn handleMouseMotion(state: *runtime.AppState, x: f32, y: f32, dragging: bool) bool {
     if (!state.isCompanionEnabled()) return false;
     const companion = &state.companion_controller;
+    if (name_dragging) {
+        name_field.moveTo(nameOffsetAt(x), true);
+        state.markDirty();
+        return true;
+    }
+    if (companion.menu.isSheet() or companion.menu == .companions) {
+        // Repaint hover only when the control under the pointer changes.
+        const hover = companion.hitEntryAt(x, y);
+        if (!std.meta.eql(hover, sheet_hover)) {
+            sheet_hover = hover;
+            state.markDirty();
+        }
+        if (companion.menu.isSheet()) return hover != null;
+    }
     if (companion.text_dragging) {
         const geometry = computeGeometry(state, companion.frame_width, companion.frame_height);
         const schedules = companion.view == .schedules;
@@ -413,6 +434,13 @@ pub fn handleWheel(state: *runtime.AppState, x: f32, y: f32, wheel_y: f32) bool 
     if (wheel_y == 0.0) return true;
     const delta = -wheel_y * companionScaled(32.0);
     const geometry = computeGeometry(state, companion.frame_width, companion.frame_height);
+    if (companion.menu.isSheet()) {
+        if (pointInRect(sheetFrame(geometry).viewport, x, y)) {
+            companion.sheet.scroll_y = std.math.clamp(companion.sheet.scroll_y + delta, 0.0, companion.sheet.max_scroll);
+            refreshAfterAction(state);
+        }
+        return true;
+    }
     if (companion.menu == .brain) {
         const menu = brainMenuLayout(state, geometry);
         if (pointInRect(menu.list, x, y)) {
@@ -468,10 +496,11 @@ pub fn systemCursorAt(state: *runtime.AppState, x: f32, y: f32) ?palette.platfor
     if (!state.isCompanionEnabled()) return null;
     const companion = &state.companion_controller;
     if (companion.dock_press) |press| if (press.dragged) return .grabbing;
-    if (companion.text_dragging) return .text;
+    if (companion.text_dragging or name_dragging) return .text;
     const action = companion.hitAt(x, y) orelse return null;
     return switch (action) {
-        .menu_dismiss, .live_pill => .default,
+        .menu_dismiss, .live_pill, .sheet_backdrop, .sheet_body => .default,
+        .sheet_name_field => .text,
         .body => if (companion.menu == .none and (overConversationText(state, x, y) or overScheduleText(state, x, y))) .text else .default,
         .panel => composerCursorAt(state, x, y),
         else => .pointer,
@@ -587,11 +616,6 @@ fn transformSince(state: *runtime.AppState, mark: TransformMark, alpha: f32, dx:
             clip.y += dy;
         }
     }
-}
-
-fn characterAt(index: usize) ?app_config.CompanionCharacter {
-    const all = [_]app_config.CompanionCharacter{ .sprout, .moss, .vireo };
-    return if (index < all.len) all[index] else null;
 }
 
 // ---- geometry --------------------------------------------------------------
@@ -958,7 +982,10 @@ fn registerHits(state: *runtime.AppState, geometry: Geometry) void {
             // Live started from the keybind keeps its call pill by the bubble.
             if (companion.menu == .live_settings) registerLiveSettingsHits(state, geometry) else registerLivePillHits(state, geometry);
         },
-        .sidecar_open => {
+        .sidecar_open => if (companion.menu.isSheet()) {
+            // A sheet is modal over the panel: only its controls take input.
+            sheetPass(state, geometry, .hits);
+        } else {
             companion.addHit(geometry.panel, .panel);
             companion.addHit(geometry.conversation, .body);
             companion.addHit(geometry.name_button, .companion_menu);
@@ -967,8 +994,8 @@ fn registerHits(state: *runtime.AppState, geometry: Geometry) void {
                 companion.addHit(geometry.prev_button, .switch_prev);
                 companion.addHit(geometry.next_button, .switch_next);
             }
-            // "+" starts a fresh conversation with this companion; adding a
-            // whole new companion lives in the companion menu.
+            // "+" starts a fresh conversation (the daemon archives the old one);
+            // adding a whole new companion lives in the companion menu.
             companion.addHit(geometry.new_button, .menu_new_conversation);
             companion.addHit(geometry.schedules_button, .schedules_view);
             companion.addHit(geometry.expand_button, .toggle_expand);
@@ -1002,6 +1029,7 @@ fn registerHits(state: *runtime.AppState, geometry: Geometry) void {
                 .brain => registerBrainMenuHits(state, geometry),
                 .text => registerTextMenuHits(state, geometry),
                 .live_settings => registerLiveSettingsHits(state, geometry),
+                .create, .edit => {},
             }
         },
     }
@@ -1081,8 +1109,8 @@ fn renderDock(state: *runtime.AppState, geometry: Geometry) void {
     };
     queuePanel(state, dock, color(surface()), color(ring), radius, 1.0 * s);
 
-    const character = activeCompanionCharacter(state);
-    renderCompanionCharacter(state, characterInSlot(geometry.dock_avatar, character), characterVisual(state), character, .full);
+    const appearance = activeAppearance(state);
+    drawAvatar(state, avatarInSlot(geometry.dock_avatar, appearance.look), characterVisual(state), appearance);
 
     if (geometry.dock_text.w > 0.0) {
         const font = DOCK_TEXT_FONT * s;
@@ -1133,6 +1161,11 @@ fn renderPanel(state: *runtime.AppState, geometry: Geometry) void {
     if (geometry.panel.w <= 0.0 or geometry.panel.h <= 0.0) return;
     const s = companionScale();
     const chrome = theme.companionChrome();
+    if (state.companion_controller.menu.isSheet()) {
+        // The sheet replaces the panel's contents (composer included).
+        if (!state.companion_controller.expanded and !geometry.docked and !theme.isLightPalette()) queueRect(state, geometry.window, color(theme.scrim(0.18)));
+        return sheetPass(state, geometry, .draw);
+    }
     if (state.companion_controller.expanded or geometry.docked) {
         // Flush with the workspace like a maximized pane or the right side
         // panel: square, no shadow, only a hairline against the panes.
@@ -1173,6 +1206,7 @@ fn renderPanel(state: *runtime.AppState, geometry: Geometry) void {
         .brain => renderBrainMenu(state, geometry),
         .text => renderTextMenu(state, geometry),
         .live_settings => renderLiveSettings(state, geometry),
+        .create, .edit => {},
     }
     if (state.companion_controller.menu == .none) {
         renderLivePillTooltip(state, geometry);
@@ -1199,7 +1233,7 @@ fn headerTooltipAt(state: *runtime.AppState, geometry: Geometry, x: f32, y: f32)
         if (pointInRect(geometry.next_button, x, y)) return .{ .target = geometry.next_button, .label = "Next companion" };
     }
     if (pointInRect(geometry.name_button, x, y) or pointInRect(geometry.avatar, x, y))
-        return .{ .target = geometry.name_button, .label = "Switch companion, past conversations, rename, standing orders" };
+        return .{ .target = geometry.name_button, .label = framePrint(state, "Switch companion, edit {s}, rename, standing orders", .{name}) };
     return null;
 }
 
@@ -1408,8 +1442,8 @@ fn renderHeader(state: *runtime.AppState, geometry: Geometry) void {
     const header = geometry.header;
     if (header.w < 160.0 * s or header.h < 50.0 * s) return;
     const identity = &state.companion_controller.identity;
-    const character = activeCompanionCharacter(state);
-    renderCompanionCharacter(state, characterInSlot(geometry.avatar, character), characterVisual(state), character, .full);
+    const appearance = activeAppearance(state);
+    drawAvatar(state, avatarInSlot(geometry.avatar, appearance.look), characterVisual(state), appearance);
 
     const name_rect = geometry.name_button;
     const name_w = @max(name_rect.w - 26.0 * s, 0.0);
@@ -2400,16 +2434,16 @@ fn renderEmptyState(state: *runtime.AppState, geometry: Geometry) void {
     const chrome = theme.companionChrome();
     state.companion_controller.updateConversationExtent(0.0);
     const layout = emptyStateLayout(conversation);
-    const character = activeCompanionCharacter(state);
+    const appearance = activeAppearance(state);
     if (rectInside(layout.avatar, conversation)) {
-        renderCompanionCharacter(state, characterInSlot(layout.avatar, character), state.companion_controller.visualState(), character, .full);
+        drawAvatar(state, avatarInSlot(layout.avatar, appearance.look), state.companion_controller.visualState(), appearance);
     }
     const name = state.companion_controller.identity.name.slice();
     const title = framePrint(state, "Hi, I'm {s}.", .{name});
     queueCenteredText(state, .{ .x = conversation.x, .y = layout.title_y, .w = conversation.w, .h = 22.0 * s }, title, color(chrome.text), 16.0 * s, .ui_bold, conversation);
     // Secondary tier in the app's muted text, not accent or the faint
     // subtle tier: tagline and pitch read like the rest of Verde's meta.
-    queueCenteredText(state, .{ .x = conversation.x, .y = layout.tagline_y, .w = conversation.w, .h = 18.0 * s }, companion_roster.characterTagline(character), color(chrome.text_muted), EMPTY_META_FONT * s, .ui, conversation);
+    queueCenteredText(state, .{ .x = conversation.x, .y = layout.tagline_y, .w = conversation.w, .h = 18.0 * s }, state.companion_controller.identity.autonomy.tagline(), color(chrome.text_muted), EMPTY_META_FONT * s, .ui, conversation);
     const pitch_w = @max(conversation.w - CONTENT_INSET * 4.0 * s, 0.0);
     const pitch = wrapText("I run Verde for you: I delegate work to chats in any workspace, watch them, and tell you when something needs you.", pitch_w, .ui, EMPTY_META_FONT * s, 3);
     for (pitch.lines[0..pitch.count], 0..) |line, index| {
@@ -2925,18 +2959,13 @@ const CompanionMenuLayout = struct {
     menu: palette.Rect,
     rows: [companion_roster.MAX_COMPANIONS]palette.Rect,
     row_count: usize,
+    edit: palette.Rect,
     rename: palette.Rect,
     orders: palette.Rect,
-    characters: [3]palette.Rect,
+    new_conversation: palette.Rect,
+    /// Zero-sized when the roster is full.
     new_companion: palette.Rect,
     remove: palette.Rect,
-    new_conversation: palette.Rect,
-    /// "Close this conversation"; zero-sized when there is no current one.
-    close_current: palette.Rect,
-    conversations: [controller.MAX_CONVERSATION_ROWS]palette.Rect,
-    /// The × on each remembered conversation row.
-    conversation_close: [controller.MAX_CONVERSATION_ROWS]palette.Rect,
-    conversation_count: usize,
 };
 
 fn companionMenuLayout(state: *runtime.AppState, geometry: Geometry) CompanionMenuLayout {
@@ -2947,69 +2976,55 @@ fn companionMenuLayout(state: *runtime.AppState, geometry: Geometry) CompanionMe
     var layout: CompanionMenuLayout = undefined;
     layout.row_count = row_count;
     const x = geometry.panel.x + 12.0 * s;
+    const inner_x = x + 6.0 * s;
+    const inner_w = menu_w - 12.0 * s;
     var y = geometry.header.y + geometry.header.h - 4.0 * s + 8.0 * s;
     for (0..row_count) |index| {
-        layout.rows[index] = .{ .x = x + 6.0 * s, .y = y, .w = menu_w - 12.0 * s, .h = MENU_ROW_HEIGHT * s };
+        layout.rows[index] = .{ .x = inner_x, .y = y, .w = inner_w, .h = MENU_ROW_HEIGHT * s };
         y += MENU_ROW_HEIGHT * s;
     }
     y += 8.0 * s;
-    layout.rename = .{ .x = x + 6.0 * s, .y = y, .w = menu_w - 12.0 * s, .h = MENU_ACTION_HEIGHT * s };
+    layout.edit = .{ .x = inner_x, .y = y, .w = inner_w, .h = MENU_ROW_HEIGHT * s };
+    y += MENU_ROW_HEIGHT * s;
+    layout.rename = .{ .x = inner_x, .y = y, .w = inner_w, .h = MENU_ACTION_HEIGHT * s };
     y += MENU_ACTION_HEIGHT * s;
-    layout.orders = .{ .x = x + 6.0 * s, .y = y, .w = menu_w - 12.0 * s, .h = MENU_ROW_HEIGHT * s };
+    layout.orders = .{ .x = inner_x, .y = y, .w = inner_w, .h = MENU_ROW_HEIGHT * s };
     y += MENU_ROW_HEIGHT * s + 4.0 * s;
-    const chip_w = (menu_w - 12.0 * s - 12.0 * s) / 3.0;
-    for (&layout.characters, 0..) |*rect, index| {
-        rect.* = .{ .x = x + 6.0 * s + @as(f32, @floatFromInt(index)) * (chip_w + 6.0 * s), .y = y, .w = chip_w, .h = 52.0 * s };
-    }
-    y += 52.0 * s + 8.0 * s;
-    layout.new_companion = .{ .x = x + 6.0 * s, .y = y, .w = menu_w - 12.0 * s, .h = MENU_ACTION_HEIGHT * s };
+    layout.new_conversation = .{ .x = inner_x, .y = y, .w = inner_w, .h = MENU_ACTION_HEIGHT * s };
     y += MENU_ACTION_HEIGHT * s;
-    if (companion.identity.count > 1) {
-        layout.remove = .{ .x = x + 6.0 * s, .y = y, .w = menu_w - 12.0 * s, .h = MENU_ACTION_HEIGHT * s };
+    if (companion.identity.count < companion_roster.MAX_COMPANIONS) {
+        layout.new_companion = .{ .x = inner_x, .y = y, .w = inner_w, .h = MENU_ACTION_HEIGHT * s };
         y += MENU_ACTION_HEIGHT * s;
     } else {
-        layout.remove = .{};
+        layout.new_companion = .{};
     }
-    y += 6.0 * s;
-    layout.new_conversation = .{ .x = x + 6.0 * s, .y = y, .w = menu_w - 12.0 * s, .h = MENU_ACTION_HEIGHT * s };
+    layout.remove = .{ .x = inner_x, .y = y, .w = inner_w, .h = MENU_ACTION_HEIGHT * s };
     y += MENU_ACTION_HEIGHT * s;
-    // Shown for a started conversation, and for an unstarted one when there is
-    // a remembered conversation to go back to.
-    if (companion.presentation.has_thread or companion.conversation_row_count > 0) {
-        layout.close_current = .{ .x = x + 6.0 * s, .y = y, .w = menu_w - 12.0 * s, .h = MENU_ACTION_HEIGHT * s };
-        y += MENU_ACTION_HEIGHT * s;
-    } else {
-        layout.close_current = .{};
-    }
-    layout.conversation_count = companion.conversation_row_count;
-    const close_size = 24.0 * s;
-    for (0..layout.conversation_count) |index| {
-        const row: palette.Rect = .{ .x = x + 6.0 * s, .y = y, .w = menu_w - 12.0 * s, .h = MENU_ROW_HEIGHT * s };
-        layout.conversations[index] = row;
-        layout.conversation_close[index] = .{ .x = row.x + row.w - close_size - 6.0 * s, .y = row.y + (row.h - close_size) * 0.5, .w = close_size, .h = close_size };
-        y += MENU_ROW_HEIGHT * s;
-    }
     const menu_top = geometry.header.y + geometry.header.h - 4.0 * s;
     layout.menu = .{ .x = x, .y = menu_top, .w = menu_w, .h = y + 6.0 * s - menu_top };
     return layout;
 }
 
+/// Hits plus keyboard stops (rows, then actions) for the companion menu.
 fn registerCompanionMenuHits(state: *runtime.AppState, geometry: Geometry) void {
     const companion = &state.companion_controller;
     const layout = companionMenuLayout(state, geometry);
+    companion.sheet.stop_count = 0;
     companion.addHit(geometry.window, .menu_dismiss);
     companion.addHit(layout.menu, .body);
-    for (layout.rows[0..layout.row_count], 0..) |rect, index| companion.addIndexedHit(rect, .menu_select_companion, index);
-    companion.addHit(layout.rename, .menu_rename);
-    companion.addHit(layout.orders, .menu_orders);
-    for (layout.characters, 0..) |rect, index| companion.addIndexedHit(rect, .menu_character, index);
-    companion.addHit(layout.new_companion, .menu_new_companion);
-    companion.addHit(layout.remove, .menu_remove);
-    companion.addHit(layout.new_conversation, .menu_new_conversation);
-    for (layout.conversations[0..layout.conversation_count], 0..) |rect, index| companion.addIndexedHit(rect, .menu_resume_conversation, index);
-    companion.addHit(layout.close_current, .menu_close_current_conversation);
-    // Registered after the rows so the × wins over resuming the row.
-    for (layout.conversation_close[0..layout.conversation_count], 0..) |rect, index| companion.addIndexedHit(rect, .menu_close_conversation, index);
+    for (layout.rows[0..layout.row_count], 0..) |rect, index| addMenuHit(companion, rect, .menu_select_companion, index);
+    addMenuHit(companion, layout.edit, .menu_edit, 0);
+    addMenuHit(companion, layout.rename, .menu_rename, 0);
+    addMenuHit(companion, layout.orders, .menu_orders, 0);
+    addMenuHit(companion, layout.new_conversation, .menu_new_conversation, 0);
+    addMenuHit(companion, layout.new_companion, .menu_new_companion, 0);
+    addMenuHit(companion, layout.remove, .menu_remove, 0);
+}
+
+fn addMenuHit(companion: *controller, rect: palette.Rect, action: controller.HitAction, index: usize) void {
+    if (rect.w <= 0.0 or rect.h <= 0.0) return;
+    companion.addIndexedHit(rect, action, index);
+    companion.sheet.addStop(.{ .action = action, .index = index, .rect = rect });
 }
 
 fn renderMenuSurface(state: *runtime.AppState, rect: palette.Rect) void {
@@ -3026,7 +3041,20 @@ fn renderMenuAction(state: *runtime.AppState, rect: palette.Rect, label: []const
     queueText(state, .{ .x = rect.x + 10.0 * s, .y = rect.y + (rect.h - 17.0 * s) * 0.5, .w = rect.w - 20.0 * s, .h = 17.0 * s }, label, color(if (danger) chrome.danger else chrome.text), 12.0 * s, rect);
 }
 
-// Companion picker: switch, rename, pick a character, add, or remove.
+/// Pointer hover or keyboard focus fill for a menu row.
+fn renderMenuRowHighlight(state: *runtime.AppState, rect: palette.Rect, action: controller.HitAction, index: usize) void {
+    if (rect.w <= 0.0) return;
+    const s = companionScale();
+    const chrome = theme.companionChrome();
+    const companion = &state.companion_controller;
+    const focused = companion.sheet.focus_visible and companion.sheet.focusIs(action, index);
+    const hovered = pointInRect(rect, state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y);
+    if (focused or hovered) queueRoundedRect(state, rect, color(opaqueOver(chrome.surface_deep, chrome.menu_selected)), 8.0 * s);
+    if (focused) renderFocusRing(state, rect, 8.0 * s);
+}
+
+// Companion picker: switch, edit (appearance and reach), rename, orders,
+// add, or delete.
 fn renderCompanionMenu(state: *runtime.AppState, geometry: Geometry) void {
     const s = companionScale();
     const chrome = theme.companionChrome();
@@ -3036,50 +3064,970 @@ fn renderCompanionMenu(state: *runtime.AppState, geometry: Geometry) void {
     for (companion.roster_rows[0..layout.row_count], 0..) |*row, index| {
         const rect = layout.rows[index];
         if (row.active) queueRoundedRect(state, rect, color(opaqueOver(chrome.surface_deep, chrome.menu_selected)), 8.0 * s);
+        renderMenuRowHighlight(state, rect, .menu_select_companion, index);
         const slot: palette.Rect = .{ .x = rect.x + 6.0 * s, .y = rect.y + 4.0 * s, .w = 30.0 * s, .h = rect.h - 8.0 * s };
-        renderCompanionCharacter(state, characterInSlot(slot, row.character), .{ .pose = .idle, .show_approval = false, .show_failure = false }, row.character, .compact);
+        drawAvatarWith(state, avatarInSlot(slot, row.appearance.look), .{ .pose = .idle, .show_approval = false, .show_failure = false }, row.appearance, .{ .thumbnail = true });
         const text_x = rect.x + 46.0 * s;
         const text_w = @max(rect.w - 46.0 * s - 28.0 * s, 0.0);
         queueBoldText(state, .{ .x = text_x, .y = rect.y + 4.0 * s, .w = text_w, .h = 17.0 * s }, truncatedText(state, .ui_bold, 12.5 * s, text_w, row.name.slice()), color(chrome.text), 12.5 * s, rect);
-        queueText(state, .{ .x = text_x, .y = rect.y + 21.0 * s, .w = text_w, .h = 15.0 * s }, truncatedText(state, .ui, 10.5 * s, text_w, companion_roster.characterDisplayName(row.character)), color(chrome.text_subtle), 10.5 * s, rect);
+        queueText(state, .{ .x = text_x, .y = rect.y + 21.0 * s, .w = text_w, .h = 15.0 * s }, truncatedText(state, .ui, 10.5 * s, text_w, row.appearance.look.label()), color(chrome.text_subtle), 10.5 * s, rect);
         if (row.active) queueText(state, .{ .x = rect.x + rect.w - 22.0 * s, .y = rect.y + 11.0 * s, .w = 14.0 * s, .h = 17.0 * s }, "✓", color(chrome.accent), 12.0 * s, rect);
     }
-    const divider_y = layout.rename.y - 5.0 * s;
-    queueRect(state, .{ .x = layout.menu.x + 10.0 * s, .y = divider_y, .w = layout.menu.w - 20.0 * s, .h = 1.0 * s }, color(hairline()));
-    renderMenuAction(state, layout.rename, framePrint(state, "Rename {s}…", .{companion.identity.name.slice()}), false);
+    const name = companion.identity.name.slice();
+    queueRect(state, .{ .x = layout.menu.x + 10.0 * s, .y = layout.edit.y - 5.0 * s, .w = layout.menu.w - 20.0 * s, .h = 1.0 * s }, color(hairline()));
+    {
+        const rect = layout.edit;
+        renderMenuRowHighlight(state, rect, .menu_edit, 0);
+        const text_w = @max(rect.w - 20.0 * s, 0.0);
+        queueText(state, .{ .x = rect.x + 10.0 * s, .y = rect.y + 4.0 * s, .w = text_w, .h = 17.0 * s }, framePrint(state, "Edit {s}…", .{name}), color(chrome.text), 12.0 * s, rect);
+        queueText(state, .{ .x = rect.x + 10.0 * s, .y = rect.y + 21.0 * s, .w = text_w, .h = 15.0 * s }, "Look, color, and which workspaces it works in", color(chrome.text_muted), 11.5 * s, rect);
+    }
+    renderMenuRowHighlight(state, layout.rename, .menu_rename, 0);
+    renderMenuAction(state, layout.rename, framePrint(state, "Rename {s}…", .{name}), false);
     {
         const rect = layout.orders;
+        renderMenuRowHighlight(state, rect, .menu_orders, 0);
         const text_w = @max(rect.w - 20.0 * s, 0.0);
         queueText(state, .{ .x = rect.x + 10.0 * s, .y = rect.y + 4.0 * s, .w = text_w, .h = 17.0 * s }, "Standing orders…", color(chrome.text), 12.0 * s, rect);
         const orders = companion.identity.orders.slice();
         queueText(state, .{ .x = rect.x + 10.0 * s, .y = rect.y + 21.0 * s, .w = text_w, .h = 15.0 * s }, truncatedText(state, .ui, 11.5 * s, text_w, if (orders.len > 0) orders else "None yet. Rules it follows on every turn."), color(chrome.text_muted), 11.5 * s, rect);
     }
-    for (layout.characters, 0..) |rect, index| {
-        const character = characterAt(index).?;
-        const selected = character == companion.identity.character;
-        queuePanel(state, rect, color(if (selected) opaqueOver(chrome.surface_deep, chrome.menu_selected) else chrome.surface_deep), color(if (selected) chrome.accent else hairline()), 9.0 * s, 1.0 * s);
-        const slot: palette.Rect = .{ .x = rect.x + 4.0 * s, .y = rect.y + 4.0 * s, .w = rect.w - 8.0 * s, .h = 28.0 * s };
-        renderCompanionCharacter(state, characterInSlot(slot, character), .{ .pose = .idle, .show_approval = false, .show_failure = false }, character, .compact);
-        queueCenteredText(state, .{ .x = rect.x, .y = rect.y + 33.0 * s, .w = rect.w, .h = 16.0 * s }, companion_roster.characterDisplayName(character), color(if (selected) chrome.text else chrome.text_subtle), 10.5 * s, .ui_bold, rect);
-    }
-    renderMenuAction(state, layout.new_companion, "+ New companion", false);
-    renderMenuAction(state, layout.remove, framePrint(state, "Remove {s}", .{companion.identity.name.slice()}), true);
-    queueRect(state, .{ .x = layout.menu.x + 10.0 * s, .y = layout.new_conversation.y - 4.0 * s, .w = layout.menu.w - 20.0 * s, .h = 1.0 * s }, color(hairline()));
+    renderMenuRowHighlight(state, layout.new_conversation, .menu_new_conversation, 0);
     renderMenuAction(state, layout.new_conversation, "✎ New conversation", false);
-    if (layout.close_current.w > 0.0) renderMenuAction(state, layout.close_current, "✕ Close this conversation", true);
-    for (companion.conversation_rows[0..layout.conversation_count], 0..) |*row, index| {
-        const rect = layout.conversations[index];
-        const close = layout.conversation_close[index];
-        queueCenteredText(state, close, "×", color(chrome.text_subtle), 14.0 * s, .ui_bold, rect);
-        const text_w = @max(rect.w - 20.0 * s - close.w, 0.0);
-        queueText(state, .{ .x = rect.x + 10.0 * s, .y = rect.y + 4.0 * s, .w = text_w, .h = 17.0 * s }, truncatedText(state, .ui, 12.0 * s, text_w, row.title.slice()), color(chrome.text_muted), 12.0 * s, rect);
-        queueText(state, .{ .x = rect.x + 10.0 * s, .y = rect.y + 21.0 * s, .w = text_w, .h = 15.0 * s }, truncatedText(state, .ui, 11.5 * s, text_w, row.detail.slice()), color(chrome.text_muted), 11.5 * s, rect);
+    renderMenuRowHighlight(state, layout.new_companion, .menu_new_companion, 0);
+    renderMenuAction(state, layout.new_companion, "+ New companion", false);
+    renderMenuRowHighlight(state, layout.remove, .menu_remove, 0);
+    const remove_label = if (companion.remove_armed)
+        framePrint(state, "Delete {s} and its conversation? Click again", .{name})
+    else
+        framePrint(state, "Delete {s}", .{name});
+    renderMenuAction(state, layout.remove, truncatedText(state, .ui, 12.0 * s, layout.remove.w - 20.0 * s, remove_label), true);
+}
+
+// ---- create / edit sheets ---------------------------------------------------
+//
+// Both sheets cover the whole panel: a fixed header, a scrolling body, and a
+// fixed footer. One walker (`sheetBody`, `sheetHeader`, `sheetFooter`) lays
+// every control out once and either registers its hit and keyboard stop or
+// draws it, so click targets, Tab order, and pixels cannot drift apart.
+
+const SHEET_PAD: f32 = 16.0;
+const SHEET_HEADER_H: f32 = 56.0;
+const SHEET_FOOTER_H: f32 = 60.0;
+const SHEET_LABEL_H: f32 = 24.0;
+const SHEET_GAP: f32 = 14.0;
+const SHEET_FIELD_H: f32 = 34.0;
+const SHEET_CHIP_H: f32 = 28.0;
+const SHEET_BUTTON_H: f32 = 32.0;
+const SHEET_ROW_H: f32 = 32.0;
+const SHEET_FONT: f32 = 12.5;
+const SHEET_SMALL_FONT: f32 = 11.0;
+const SHEET_PREVIEW_H: f32 = 88.0;
+const LOOK_COLUMNS: usize = 5;
+const SHAPE_COLUMNS: usize = 5;
+const COLOR_COLUMNS: usize = 7;
+/// Auto, Original, then the swatches.
+const COLOR_CHOICES: usize = 2 + companion_roster.Color.SWATCHES.len;
+const SWATCH_SIZE: f32 = 28.0;
+/// Dice suggestions; the user can type anything.
+const NAME_SUGGESTIONS = [_][]const u8{ "Juniper", "Otto", "Kai", "Pip", "Nova", "Basil", "Fern", "Milo", "Sage", "Hazel", "Indigo", "Rook" };
+const ORIGINAL_SWATCH_FILL = [4]f32{ 0.314, 0.784, 0.471, 1.0 };
+
+/// The create sheet's name field (single line, 32 bytes).
+var name_field: text_edit.Field = .{ .max_bytes = companion_roster.NAME_CAPACITY };
+var name_dragging: bool = false;
+/// Where the name text starts, from the last pass, for caret hit-testing.
+var name_text_rect: palette.Rect = .{};
+/// Hit under the pointer at the last motion, to repaint hover only on change.
+var sheet_hover: ?controller.Hit = null;
+
+const SheetFrame = struct {
+    header: palette.Rect,
+    /// Scrolling body region.
+    viewport: palette.Rect,
+    footer: palette.Rect,
+    /// Content column.
+    x: f32,
+    w: f32,
+};
+
+fn sheetFrame(geometry: Geometry) SheetFrame {
+    const s = companionScale();
+    const panel = geometry.panel;
+    const pad = SHEET_PAD * s;
+    const header: palette.Rect = .{ .x = panel.x, .y = panel.y, .w = panel.w, .h = @min(SHEET_HEADER_H * s, panel.h) };
+    const footer_h = @min(SHEET_FOOTER_H * s, @max(panel.h - header.h, 0.0));
+    const footer: palette.Rect = .{ .x = panel.x, .y = panel.y + panel.h - footer_h, .w = panel.w, .h = footer_h };
+    const viewport: palette.Rect = .{ .x = panel.x, .y = header.y + header.h, .w = panel.w, .h = @max(footer.y - header.y - header.h, 0.0) };
+    return .{ .header = header, .viewport = viewport, .footer = footer, .x = panel.x + pad, .w = @max(panel.w - pad * 2.0, 0.0) };
+}
+
+const SheetMode = enum { hits, draw };
+
+const SheetPass = struct {
+    state: *runtime.AppState,
+    mode: SheetMode,
+    frame: SheetFrame,
+    s: f32,
+    /// Content y of the next row (0 = top of the body, before scrolling).
+    y: f32 = 0.0,
+
+    fn sheet(self: *const SheetPass) *controller.Sheet {
+        return &self.state.companion_controller.sheet;
     }
-    const mouse_x = state.transcript_controller.palette_mouse_x;
-    const mouse_y = state.transcript_controller.palette_mouse_y;
-    for (layout.conversation_close[0..layout.conversation_count]) |close| {
-        if (pointInRect(close, mouse_x, mouse_y)) renderTooltip(state, geometry.window, close, "Close conversation");
+
+    /// Screen rect of a body element at content y.
+    fn body(self: *const SheetPass, x: f32, content_y: f32, w: f32, h: f32) palette.Rect {
+        return .{ .x = x, .y = self.frame.viewport.y + content_y - self.sheet().scroll_y, .w = w, .h = h };
     }
+
+    /// Registers a control's hit (clipped to the body unless `fixed`) and,
+    /// with a `stop` identity, its keyboard stop (unclipped).
+    fn control(self: *SheetPass, rect: palette.Rect, action: controller.HitAction, index: usize, stop: ?usize, fixed: bool) void {
+        if (self.mode != .hits) return;
+        const companion = &self.state.companion_controller;
+        if (fixed) {
+            companion.addIndexedHit(rect, action, index);
+        } else if (intersectRects(rect, self.frame.viewport)) |visible| {
+            companion.addIndexedHit(visible, action, index);
+        }
+        if (stop) |identity| companion.sheet.addStop(.{ .action = action, .index = identity, .rect = rect, .scrolls = !fixed });
+    }
+
+    fn focused(self: *const SheetPass, action: controller.HitAction, identity: usize) bool {
+        const sheet_state = self.sheet();
+        return sheet_state.focus_visible and sheet_state.focusIs(action, identity);
+    }
+
+    fn hovered(self: *const SheetPass, rect: palette.Rect) bool {
+        const x = self.state.transcript_controller.palette_mouse_x;
+        const y = self.state.transcript_controller.palette_mouse_y;
+        return pointInRect(rect, x, y) and pointInRect(self.frame.viewport, x, y);
+    }
+
+    /// Section caption ("Pick a look") in the body.
+    fn label(self: *SheetPass, text: []const u8) void {
+        if (self.mode == .draw) {
+            const chrome = theme.companionChrome();
+            queueBoldText(self.state, self.body(self.frame.x, self.y + 4.0 * self.s, self.frame.w, 16.0 * self.s), text, color(chrome.text_muted), SHEET_SMALL_FONT * self.s, self.frame.viewport);
+        }
+        self.y += SHEET_LABEL_H * self.s;
+    }
+};
+
+/// Pointer or keyboard highlight shared by every sheet control.
+fn sheetControlFill(selected: bool, hovered: bool) [4]f32 {
+    const chrome = theme.companionChrome();
+    if (selected) return opaqueOver(chrome.surface_deep, chrome.menu_selected);
+    if (hovered) return opaqueOver(chrome.surface_deep, chrome.menu_hover);
+    return chrome.surface_deep;
+}
+
+/// Accent ring outside a focused control (keyboard focus only).
+fn renderFocusRing(state: *runtime.AppState, rect: palette.Rect, radius: f32) void {
+    const s = companionScale();
+    const chrome = theme.companionChrome();
+    const width = @max(@round(2.0 * s), 1.0);
+    const gap = @max(@round(3.0 * s), width);
+    const left = @round(rect.x - gap);
+    const top = @round(rect.y - gap);
+    const ring: palette.Rect = .{ .x = left, .y = top, .w = @round(rect.x + rect.w + gap) - left, .h = @round(rect.y + rect.h + gap) - top };
+    queuePanel(state, ring, color(.{ 0.0, 0.0, 0.0, 0.0 }), color(chrome.accent), radius + gap, width);
+}
+
+/// Clips everything queued since `mark` to `clip` (avatars draw unclipped).
+fn clipSince(state: *runtime.AppState, mark: TransformMark, clip: palette.Rect) void {
+    const batch = &state.palette_overlay_batch;
+    const empty: palette.Rect = .{ .x = clip.x, .y = clip.y, .w = 0.0, .h = 0.0 };
+    for (batch.commands.items[mark.commands..]) |*command| {
+        command.clip = if (command.clip) |existing| intersectRects(existing, clip) orelse empty else clip;
+    }
+    for (batch.text_runs.items[mark.runs..]) |*run| {
+        run.clip = if (run.clip) |existing| intersectRects(existing, clip) orelse empty else clip;
+    }
+}
+
+fn sheetPass(state: *runtime.AppState, geometry: Geometry, mode: SheetMode) void {
+    const companion = &state.companion_controller;
+    var pass: SheetPass = .{ .state = state, .mode = mode, .frame = sheetFrame(geometry), .s = companionScale() };
+    if (mode == .hits) {
+        companion.sheet.stop_count = 0;
+        companion.addHit(geometry.window, .sheet_backdrop);
+        companion.addHit(geometry.panel, .sheet_body);
+    } else {
+        // Opaque page over the whole panel; the conversation stays put below.
+        const chrome = theme.companionChrome();
+        if (companion.expanded or geometry.docked) {
+            queueRect(state, geometry.panel, color(surface()));
+        } else {
+            queuePanel(state, geometry.panel, color(surface()), color(chrome.menu_border), 14.0 * pass.s, 1.0 * pass.s);
+        }
+    }
+    sheetHeader(&pass);
+    const mark = transformMark(state);
+    pass.y = 6.0 * pass.s;
+    switch (companion.menu) {
+        .create => createSheetBody(&pass),
+        .edit => editSheetBody(&pass),
+        else => {},
+    }
+    pass.y += SHEET_GAP * pass.s;
+    if (mode == .hits) {
+        companion.sheet.max_scroll = @max(pass.y - pass.frame.viewport.h, 0.0);
+        companion.sheet.scroll_y = std.math.clamp(companion.sheet.scroll_y, 0.0, companion.sheet.max_scroll);
+    } else {
+        clipSince(state, mark, pass.frame.viewport);
+        renderSheetEdgeShadows(&pass);
+    }
+    sheetFooter(&pass);
+}
+
+// Sheet header: title and one line of context.
+fn sheetHeader(pass: *SheetPass) void {
+    if (pass.mode != .draw) return;
+    const state = pass.state;
+    const s = pass.s;
+    const chrome = theme.companionChrome();
+    const header = pass.frame.header;
+    const companion = &state.companion_controller;
+    const title = if (companion.menu == .create) "New companion" else framePrint(state, "Edit {s}", .{companion.identity.name.slice()});
+    const subtitle = if (companion.menu == .create) "Lives in Companions · works across your workspaces" else "Changes save as you make them";
+    queueBoldText(state, .{ .x = pass.frame.x, .y = header.y + 10.0 * s, .w = pass.frame.w, .h = 20.0 * s }, truncatedText(state, .ui_bold, 15.0 * s, pass.frame.w, title), color(chrome.text), 15.0 * s, header);
+    queueText(state, .{ .x = pass.frame.x, .y = header.y + 31.0 * s, .w = pass.frame.w, .h = 16.0 * s }, truncatedText(state, .ui, SHEET_SMALL_FONT * s, pass.frame.w, subtitle), color(chrome.text_subtle), SHEET_SMALL_FONT * s, header);
+    queueRect(state, .{ .x = header.x + 1.0 * s, .y = header.y + header.h - 1.0 * s, .w = @max(header.w - 2.0 * s, 0.0), .h = 1.0 * s }, color(hairline()));
+}
+
+// Hairlines where the body scrolls under the header and footer.
+fn renderSheetEdgeShadows(pass: *SheetPass) void {
+    const sheet = pass.sheet();
+    if (sheet.max_scroll <= 0.0) return;
+    const viewport = pass.frame.viewport;
+    if (sheet.scroll_y < sheet.max_scroll) queueRect(pass.state, .{ .x = viewport.x + 1.0 * pass.s, .y = viewport.y + viewport.h - 1.0 * pass.s, .w = @max(viewport.w - 2.0 * pass.s, 0.0), .h = 1.0 * pass.s }, color(hairline()));
+}
+
+// Sheet footer: the error line and the buttons (Cancel + Meet, or Done).
+fn sheetFooter(pass: *SheetPass) void {
+    const state = pass.state;
+    const s = pass.s;
+    const companion = &state.companion_controller;
+    const footer = pass.frame.footer;
+    const button_y = footer.y + (footer.h - SHEET_BUTTON_H * s) * 0.5;
+    const right = pass.frame.x + pass.frame.w;
+    const creating = companion.menu == .create;
+    const submit_label: []const u8 = if (!creating)
+        "Done"
+    else if (companion.sheet.submitting)
+        "Creating…"
+    else blk: {
+        const typed = companion_roster.cleanName(name_field.value());
+        break :blk if (typed.len > 0) framePrint(state, "Meet {s} →", .{typed}) else "Create";
+    };
+    const max_submit_w = @max(pass.frame.w * 0.55, 80.0 * s);
+    const submit_w = @min(text_measure.textWidth(.ui_bold, SHEET_FONT * s, submit_label) + 28.0 * s, max_submit_w);
+    const submit: palette.Rect = .{ .x = right - submit_w, .y = button_y, .w = submit_w, .h = SHEET_BUTTON_H * s };
+    const cancel_w = text_measure.textWidth(.ui_bold, SHEET_FONT * s, "Cancel") + 28.0 * s;
+    const cancel: palette.Rect = if (creating) .{ .x = submit.x - 8.0 * s - cancel_w, .y = button_y, .w = cancel_w, .h = SHEET_BUTTON_H * s } else .{};
+    pass.control(cancel, .sheet_cancel, 0, 0, true);
+    pass.control(submit, .sheet_submit, 0, 0, true);
+    if (pass.mode != .draw) return;
+    const chrome = theme.companionChrome();
+    queueRect(state, .{ .x = footer.x + 1.0 * s, .y = footer.y, .w = @max(footer.w - 2.0 * s, 0.0), .h = 1.0 * s }, color(hairline()));
+    const error_text = companion.sheet.error_text.slice();
+    if (error_text.len > 0) {
+        const left_w = @max((if (creating) cancel.x else submit.x) - pass.frame.x - 10.0 * s, 0.0);
+        const lines = wrapText(error_text, left_w, .ui, SHEET_SMALL_FONT * s, 2);
+        const line_h = SHEET_SMALL_FONT * s * 1.4;
+        const top = footer.y + (footer.h - line_h * @as(f32, @floatFromInt(lines.count))) * 0.5;
+        for (lines.lines[0..lines.count], 0..) |line, index| {
+            queueText(state, .{ .x = pass.frame.x, .y = top + line_h * @as(f32, @floatFromInt(index)), .w = left_w, .h = line_h }, line, color(chrome.danger), SHEET_SMALL_FONT * s, footer);
+        }
+    }
+    if (creating) renderSheetButton(pass, cancel, "Cancel", false, .sheet_cancel);
+    renderSheetButton(pass, submit, submit_label, !companion.sheet.submitting, .sheet_submit);
+}
+
+fn renderSheetButton(pass: *SheetPass, rect: palette.Rect, label_text: []const u8, primary: bool, action: controller.HitAction) void {
+    if (rect.w <= 0.0) return;
+    const state = pass.state;
+    const s = pass.s;
+    const chrome = theme.companionChrome();
+    const hovered = pointInRect(rect, state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y);
+    const fill = if (primary) (if (hovered) chrome.accent_hi else chrome.accent) else sheetControlFill(false, hovered);
+    queuePanel(state, rect, color(fill), color(if (primary) fill else chrome.border), rect.h * 0.5, 1.0 * s);
+    const text = truncatedText(state, .ui_bold, SHEET_FONT * s, rect.w - 16.0 * s, label_text);
+    queueCenteredText(state, rect, text, color(if (primary) chrome.accent_fg else chrome.text), SHEET_FONT * s, .ui_bold, rect);
+    if (pass.focused(action, 0)) renderFocusRing(state, rect, rect.h * 0.5);
+}
+
+// ---- create sheet body --------------------------------------------------------
+
+fn createSheetBody(pass: *SheetPass) void {
+    pass.label("Name it");
+    sheetNameRow(pass);
+    pass.y += SHEET_GAP * pass.s;
+    pass.label("Pick a look");
+    sheetLookGrid(pass);
+    pass.y += SHEET_GAP * pass.s;
+    pass.label("Brain");
+    sheetBrainChips(pass);
+    pass.y += SHEET_GAP * pass.s;
+    pass.label("How independent?");
+    sheetAutonomy(pass);
+}
+
+// Name field (text_edit.Field) and the Suggest button.
+fn sheetNameRow(pass: *SheetPass) void {
+    const state = pass.state;
+    const s = pass.s;
+    const suggest_w = text_measure.textWidth(.ui_bold, SHEET_SMALL_FONT * s, "Suggest") + 22.0 * s;
+    const field = pass.body(pass.frame.x, pass.y, @max(pass.frame.w - suggest_w - 8.0 * s, 40.0 * s), SHEET_FIELD_H * s);
+    const suggest = pass.body(field.x + field.w + 8.0 * s, pass.y, suggest_w, SHEET_FIELD_H * s);
+    pass.y += SHEET_FIELD_H * s;
+    pass.control(field, .sheet_name_field, 0, 0, false);
+    pass.control(suggest, .sheet_name_suggest, 0, 0, false);
+    const font = SHEET_FONT * s;
+    name_text_rect = .{ .x = field.x + 10.0 * s, .y = field.y, .w = @max(field.w - 20.0 * s, 0.0), .h = field.h };
+    if (pass.mode != .draw) return;
+    const chrome = theme.companionChrome();
+    const sheet = pass.sheet();
+    const active = sheet.focusIs(.sheet_name_field, 0);
+    queuePanel(state, field, color(chrome.surface_deep), color(if (active) chrome.accent else chrome.border), 8.0 * s, 1.0 * s);
+    const text_h = font * 1.4;
+    const text_y = field.y + (field.h - text_h) * 0.5;
+    const clip = intersectRects(name_text_rect, pass.frame.viewport) orelse return;
+    const value = name_field.value();
+    const caret_w = @max(@round(1.0 * s), 1.0);
+    if (value.len == 0) {
+        queueText(state, .{ .x = name_text_rect.x, .y = text_y, .w = name_text_rect.w, .h = text_h }, "Your companion's name", color(chrome.text_subtle), font, clip);
+    } else {
+        if (active) if (name_field.selection()) |range| {
+            const x0 = name_text_rect.x + namePrefixWidth(value, range.start, font);
+            const x1 = name_text_rect.x + namePrefixWidth(value, range.end, font);
+            queueRect(state, .{ .x = x0, .y = text_y, .w = x1 - x0, .h = text_h }, color(chrome.selection));
+        };
+        queueText(state, .{ .x = name_text_rect.x, .y = text_y, .w = namePrefixWidth(value, value.len, font) + 1.0, .h = text_h }, value, color(chrome.text), font, clip);
+    }
+    if (active) queueRect(state, .{ .x = @round(name_text_rect.x + namePrefixWidth(value, name_field.cursor, font)), .y = text_y + 2.0 * s, .w = caret_w, .h = text_h - 4.0 * s }, color(chrome.text));
+    if (pass.focused(.sheet_name_field, 0)) renderFocusRing(state, field, 8.0 * s);
+    renderSheetChip(pass, suggest, "Suggest", false, .sheet_name_suggest, 0);
+}
+
+fn namePrefixWidth(text: []const u8, end: usize, font: f32) f32 {
+    if (end == 0) return 0.0;
+    return text_measure.textPrefixWidth(.ui, text, font, @min(end, text.len));
+}
+
+fn nameMeasurePrefix(font: f32, text: []const u8, end: usize) f32 {
+    return text_measure.textPrefixWidth(.ui, text, font, end);
+}
+
+fn nameOffsetAt(x: f32) usize {
+    return text_edit.offsetAtX(name_field.value(), x - name_text_rect.x, SHEET_FONT * companionScale(), nameMeasurePrefix);
+}
+
+/// Rounded chip (tab, brain, Suggest) with selection, hover, and focus.
+fn renderSheetChip(pass: *SheetPass, rect: palette.Rect, text: []const u8, selected: bool, action: controller.HitAction, identity: usize) void {
+    const state = pass.state;
+    const s = pass.s;
+    const chrome = theme.companionChrome();
+    queuePanel(state, rect, color(sheetControlFill(selected, pass.hovered(rect))), color(if (selected) chrome.accent else chrome.border), @min(rect.h * 0.5, 14.0 * s), 1.0 * s);
+    queueCenteredText(state, rect, truncatedText(state, .ui_bold, SHEET_SMALL_FONT * s, rect.w - 12.0 * s, text), color(if (selected) chrome.text else chrome.text_muted), SHEET_SMALL_FONT * s, .ui_bold, pass.frame.viewport);
+    if (pass.focused(action, identity)) renderFocusRing(state, rect, @min(rect.h * 0.5, 14.0 * s));
+}
+
+/// Chips laid out left to right, wrapping; a tab list with one stop.
+fn sheetChipRow(pass: *SheetPass, labels: []const []const u8, selected: usize, action: controller.HitAction) void {
+    const s = pass.s;
+    var x = pass.frame.x;
+    var row_y = pass.y;
+    for (labels, 0..) |text, index| {
+        const w = @min(text_measure.textWidth(.ui_bold, SHEET_SMALL_FONT * s, text) + 24.0 * s, pass.frame.w);
+        if (x + w > pass.frame.x + pass.frame.w and x > pass.frame.x) {
+            x = pass.frame.x;
+            row_y += SHEET_CHIP_H * s + 6.0 * s;
+        }
+        const rect = pass.body(x, row_y, w, SHEET_CHIP_H * s);
+        // A tab list: one stop on the chosen chip; arrows move the choice.
+        pass.control(rect, action, index, if (index == selected) 0 else null, false);
+        if (pass.mode == .draw) renderSheetChip(pass, rect, text, index == selected, action, if (index == selected) 0 else std.math.maxInt(usize));
+        x += w + 6.0 * s;
+    }
+    pass.y = row_y + SHEET_CHIP_H * s;
+}
+
+fn sheetBrainChips(pass: *SheetPass) void {
+    const companion = &pass.state.companion_controller;
+    var labels: [controller.MAX_BRAIN_PROVIDERS + 1][]const u8 = undefined;
+    labels[0] = "New-chat default";
+    const count = companion.brain_provider_count;
+    for (companion.brain_providers[0..count], 1..) |*provider, index| labels[index] = provider.label.slice();
+    sheetChipRow(pass, labels[0 .. count + 1], @min(companion.sheet.brain, count), .sheet_brain);
+}
+
+// Three equal segments: label plus a one-line description.
+fn sheetAutonomy(pass: *SheetPass) void {
+    const state = pass.state;
+    const s = pass.s;
+    const chrome = theme.companionChrome();
+    const gap = 6.0 * s;
+    const segment_w = (pass.frame.w - gap * 2.0) / 3.0;
+    const segment_h = 56.0 * s;
+    const current = pass.sheet().autonomy;
+    for (companion_roster.Autonomy.all, 0..) |autonomy, index| {
+        const rect = pass.body(pass.frame.x + @as(f32, @floatFromInt(index)) * (segment_w + gap), pass.y, segment_w, segment_h);
+        const selected = autonomy == current;
+        pass.control(rect, .sheet_autonomy, index, if (selected) 0 else null, false);
+        if (pass.mode != .draw) continue;
+        queuePanel(state, rect, color(sheetControlFill(selected, pass.hovered(rect))), color(if (selected) chrome.accent else chrome.border), 9.0 * s, 1.0 * s);
+        queueBoldText(state, .{ .x = rect.x + 8.0 * s, .y = rect.y + 6.0 * s, .w = rect.w - 16.0 * s, .h = 17.0 * s }, autonomy.label(), color(chrome.text), SHEET_FONT * s, rect);
+        const lines = wrapText(autonomy.tagline(), rect.w - 16.0 * s, .ui, 10.0 * s, 2);
+        for (lines.lines[0..lines.count], 0..) |line, line_index| {
+            queueText(state, .{ .x = rect.x + 8.0 * s, .y = rect.y + 24.0 * s + @as(f32, @floatFromInt(line_index)) * 13.0 * s, .w = rect.w - 16.0 * s, .h = 13.0 * s }, line, color(chrome.text_muted), 10.0 * s, rect);
+        }
+        if (pass.focused(.sheet_autonomy, 0) and selected) renderFocusRing(state, rect, 9.0 * s);
+    }
+    pass.y += segment_h;
+}
+
+// ---- shared pickers -----------------------------------------------------------
+
+fn gridCell(pass: *SheetPass, columns: usize, index: usize, cell_h: f32) palette.Rect {
+    const s = pass.s;
+    const gap = 6.0 * s;
+    const cols: f32 = @floatFromInt(columns);
+    const cell_w = (pass.frame.w - gap * (cols - 1.0)) / cols;
+    const column: f32 = @floatFromInt(index % columns);
+    const row: f32 = @floatFromInt(index / columns);
+    return pass.body(pass.frame.x + column * (cell_w + gap), pass.y + row * (cell_h + gap), cell_w, cell_h);
+}
+
+fn gridHeight(pass: *const SheetPass, count: usize, columns: usize, cell_h: f32) f32 {
+    const rows: f32 = @floatFromInt((count + columns - 1) / columns);
+    return rows * cell_h + (rows - 1.0) * 6.0 * pass.s;
+}
+
+/// One look or shape cell: the avatar above its name.
+fn renderAvatarCell(pass: *SheetPass, rect: palette.Rect, appearance: companion_roster.Appearance, text: []const u8, selected: bool, action: controller.HitAction) void {
+    const state = pass.state;
+    const s = pass.s;
+    const chrome = theme.companionChrome();
+    queuePanel(state, rect, color(sheetControlFill(selected, pass.hovered(rect))), color(if (selected) chrome.text_muted else hairline()), 10.0 * s, if (selected) 2.0 * s else 1.0 * s);
+    const label_h = 15.0 * s;
+    const slot: palette.Rect = .{ .x = rect.x + 6.0 * s, .y = rect.y + 5.0 * s, .w = rect.w - 12.0 * s, .h = @max(rect.h - label_h - 10.0 * s, 0.0) };
+    drawAvatarWith(state, avatarInSlot(slot, appearance.look), .{ .pose = .idle, .show_approval = false, .show_failure = false }, appearance, .{ .thumbnail = true, .clip = pass.frame.viewport });
+    queueCenteredText(state, .{ .x = rect.x, .y = rect.y + rect.h - label_h - 3.0 * s, .w = rect.w, .h = label_h }, text, color(if (selected) chrome.text else chrome.text_subtle), 10.0 * s, .ui_bold, rect);
+    if (selected and pass.focused(action, 0)) renderFocusRing(state, rect, 10.0 * s);
+}
+
+fn sheetLookGrid(pass: *SheetPass) void {
+    const current = pass.sheet().appearance;
+    const cell_h = 64.0 * pass.s;
+    for (companion_roster.Look.all, 0..) |look, index| {
+        const rect = gridCell(pass, LOOK_COLUMNS, index, cell_h);
+        const selected = look == current.look;
+        pass.control(rect, .sheet_look, index, if (selected) 0 else null, false);
+        if (pass.mode == .draw) renderAvatarCell(pass, rect, .{ .look = look, .shape = current.shape, .color = current.color }, look.label(), selected, .sheet_look);
+    }
+    pass.y += gridHeight(pass, companion_roster.Look.all.len, LOOK_COLUMNS, cell_h);
+}
+
+fn sheetShapeGrid(pass: *SheetPass) void {
+    const current = pass.sheet().appearance;
+    const cell_h = 60.0 * pass.s;
+    for (companion_roster.Shape.all, 0..) |shape, index| {
+        const rect = gridCell(pass, SHAPE_COLUMNS, index, cell_h);
+        const selected = shape == current.shape;
+        pass.control(rect, .sheet_shape, index, if (selected) 0 else null, false);
+        if (pass.mode == .draw) renderAvatarCell(pass, rect, .{ .look = .cubby, .shape = shape, .color = current.color }, shape.label(), selected, .sheet_shape);
+    }
+    pass.y += gridHeight(pass, companion_roster.Shape.all.len, SHAPE_COLUMNS, cell_h);
+}
+
+/// Index of a color in the picker: 0 Auto, 1 Original, 2.. swatches.
+fn colorChoiceIndex(color_mode: companion_roster.Color) ?usize {
+    return switch (color_mode) {
+        .auto => 0,
+        .original => 1,
+        .hex => for (0..companion_roster.Color.SWATCHES.len) |index| {
+            if (companion_roster.Color.swatch(index).?.eql(color_mode)) break index + 2;
+        } else null,
+    };
+}
+
+fn colorChoice(index: usize) ?companion_roster.Color {
+    return switch (index) {
+        0 => .auto,
+        1 => .original,
+        else => companion_roster.Color.swatch(index - 2),
+    };
+}
+
+fn colorFill(rgb: [3]u8) [4]f32 {
+    return .{ @as(f32, @floatFromInt(rgb[0])) / 255.0, @as(f32, @floatFromInt(rgb[1])) / 255.0, @as(f32, @floatFromInt(rgb[2])) / 255.0, 1.0 };
+}
+
+// Color row: Auto (follows the theme), Original, the swatches, and Reset.
+fn sheetColorPicker(pass: *SheetPass) void {
+    const state = pass.state;
+    const s = pass.s;
+    const chrome = theme.companionChrome();
+    const match_theme = state.app_config.companion_match_theme_colors;
+    const caption = if (match_theme)
+        "Auto follows your theme. Original keeps Verde's own colors."
+    else
+        "Theme matching is off in Settings, so Auto uses Original.";
+    const caption_lines = wrapText(caption, pass.frame.w, .ui, SHEET_SMALL_FONT * s, 2);
+    if (pass.mode == .draw) {
+        for (caption_lines.lines[0..caption_lines.count], 0..) |line, index| {
+            queueText(state, pass.body(pass.frame.x, pass.y + @as(f32, @floatFromInt(index)) * 16.0 * s, pass.frame.w, 16.0 * s), line, color(chrome.text_subtle), SHEET_SMALL_FONT * s, pass.frame.viewport);
+        }
+    }
+    pass.y += @as(f32, @floatFromInt(caption_lines.count)) * 16.0 * s + 8.0 * s;
+    const current = pass.sheet().appearance.color;
+    const selected_index = colorChoiceIndex(current);
+    const cols: f32 = @floatFromInt(COLOR_COLUMNS);
+    const cell_w = pass.frame.w / cols;
+    const size = @min(SWATCH_SIZE * s, cell_w - 8.0 * s);
+    const row_h = size + 12.0 * s;
+    for (0..COLOR_CHOICES) |index| {
+        const column: f32 = @floatFromInt(index % COLOR_COLUMNS);
+        const row: f32 = @floatFromInt(index / COLOR_COLUMNS);
+        const rect = pass.body(pass.frame.x + column * cell_w + (cell_w - size) * 0.5, pass.y + row * row_h + 6.0 * s, size, size);
+        const selected = selected_index != null and selected_index.? == index;
+        const stop: ?usize = if (selected or (selected_index == null and index == 0)) 0 else null;
+        pass.control(rect, .sheet_color, index, stop, false);
+        if (pass.mode != .draw) continue;
+        const fill: [4]f32 = switch (index) {
+            0 => chrome.accent,
+            1 => ORIGINAL_SWATCH_FILL,
+            else => colorFill(colorChoice(index).?.hex),
+        };
+        queuePanel(state, rect, color(fill), color(hairline()), size * 0.5, 1.0 * s);
+        if (index < 2) queueCenteredText(state, rect, if (index == 0) "A" else "O", color(if (index == 0) chrome.accent_fg else .{ 0.07, 0.07, 0.07, 1.0 }), 10.0 * s, .ui_bold, pass.frame.viewport);
+        if (selected) {
+            const ring_gap = 3.0 * s;
+            queuePanel(state, .{ .x = rect.x - ring_gap, .y = rect.y - ring_gap, .w = rect.w + ring_gap * 2.0, .h = rect.h + ring_gap * 2.0 }, color(.{ 0.0, 0.0, 0.0, 0.0 }), color(chrome.text_muted), size * 0.5 + ring_gap, 2.0 * s);
+        }
+        if (stop != null and pass.focused(.sheet_color, 0)) renderFocusRing(state, .{ .x = rect.x - 3.0 * s, .y = rect.y - 3.0 * s, .w = rect.w + 6.0 * s, .h = rect.h + 6.0 * s }, size * 0.5 + 3.0 * s);
+    }
+    pass.y += @as(f32, @floatFromInt((COLOR_CHOICES + COLOR_COLUMNS - 1) / COLOR_COLUMNS)) * row_h + 6.0 * s;
+    const reset_label = "Reset to default (Auto)";
+    const reset = pass.body(pass.frame.x, pass.y, text_measure.textWidth(.ui_bold, SHEET_SMALL_FONT * s, reset_label) + 8.0 * s, 22.0 * s);
+    pass.control(reset, .sheet_color_reset, 0, 0, false);
+    if (pass.mode == .draw) {
+        queueBoldText(state, .{ .x = reset.x + 4.0 * s, .y = reset.y + 3.0 * s, .w = reset.w, .h = 16.0 * s }, reset_label, color(if (pass.hovered(reset)) chrome.accent_hi else chrome.accent), SHEET_SMALL_FONT * s, pass.frame.viewport);
+        if (pass.focused(.sheet_color_reset, 0)) renderFocusRing(state, reset, 4.0 * s);
+    }
+    pass.y += reset.h;
+}
+
+// ---- edit sheet body ----------------------------------------------------------
+
+fn sheetTabVisible(tab: controller.SheetTab, look: companion_roster.Look) bool {
+    return tab != .shape or look == .cubby;
+}
+
+fn editSheetBody(pass: *SheetPass) void {
+    const state = pass.state;
+    const s = pass.s;
+    const chrome = theme.companionChrome();
+    const sheet = pass.sheet();
+    const appearance = sheet.appearance;
+    if (!sheetTabVisible(sheet.tab, appearance.look)) sheet.tab = .look;
+
+    // Live preview and what it is wearing.
+    const preview = pass.body(pass.frame.x, pass.y, pass.frame.w, SHEET_PREVIEW_H * s);
+    pass.y += SHEET_PREVIEW_H * s;
+    const color_text: []const u8 = switch (appearance.color) {
+        .auto => if (state.app_config.companion_match_theme_colors) "Auto · follows theme" else "Auto · Original (theme matching off)",
+        .original => "Original colors",
+        .hex => blk: {
+            var buffer: [7]u8 = undefined;
+            break :blk framePrint(state, "Custom {s}", .{appearance.color.format(&buffer)});
+        },
+    };
+    const caption = if (appearance.look == .cubby)
+        framePrint(state, "{s} · {s} · {s}", .{ appearance.look.label(), appearance.shape.label(), color_text })
+    else
+        framePrint(state, "{s} · {s}", .{ appearance.look.label(), color_text });
+    if (pass.mode == .draw) {
+        drawAvatarWith(state, avatarInSlot(preview, appearance.look), state.companion_controller.visualState(), appearance, .{ .clip = pass.frame.viewport });
+        queueCenteredText(state, pass.body(pass.frame.x, pass.y + 2.0 * s, pass.frame.w, 16.0 * s), caption, color(chrome.text_subtle), SHEET_SMALL_FONT * s, .ui, pass.frame.viewport);
+    }
+    pass.y += 24.0 * s;
+
+    // Tab strip, centered: one stop, arrows switch tabs.
+    var tabs: [4]controller.SheetTab = undefined;
+    var tab_count: usize = 0;
+    for (std.enums.values(controller.SheetTab)) |tab| if (sheetTabVisible(tab, appearance.look)) {
+        tabs[tab_count] = tab;
+        tab_count += 1;
+    };
+    var total_w: f32 = 0.0;
+    for (tabs[0..tab_count]) |tab| total_w += text_measure.textWidth(.ui_bold, SHEET_SMALL_FONT * s, tab.label()) + 24.0 * s + 6.0 * s;
+    var x = pass.frame.x + @max((pass.frame.w - total_w + 6.0 * s) * 0.5, 0.0);
+    for (tabs[0..tab_count]) |tab| {
+        const w = text_measure.textWidth(.ui_bold, SHEET_SMALL_FONT * s, tab.label()) + 24.0 * s;
+        const rect = pass.body(x, pass.y, w, SHEET_CHIP_H * s);
+        const selected = tab == sheet.tab;
+        pass.control(rect, .sheet_tab, @intFromEnum(tab), if (selected) 0 else null, false);
+        if (pass.mode == .draw) renderSheetChip(pass, rect, tab.label(), selected, .sheet_tab, if (selected) 0 else std.math.maxInt(usize));
+        x += w + 6.0 * s;
+    }
+    pass.y += SHEET_CHIP_H * s + SHEET_GAP * s;
+
+    switch (sheet.tab) {
+        .look => {
+            sheetLookGrid(pass);
+            if (appearance.look != .cubby) {
+                pass.y += 8.0 * s;
+                if (pass.mode == .draw) queueText(state, pass.body(pass.frame.x, pass.y, pass.frame.w, 16.0 * s), "Shapes are only offered for the Cubby look.", color(chrome.text_subtle), SHEET_SMALL_FONT * s, pass.frame.viewport);
+                pass.y += 16.0 * s;
+            }
+        },
+        .shape => sheetShapeGrid(pass),
+        .color => sheetColorPicker(pass),
+        .reach => sheetReach(pass),
+    }
+}
+
+// "Works across": All workspaces (default) or Only selected + checklist.
+fn sheetReach(pass: *SheetPass) void {
+    const state = pass.state;
+    const s = pass.s;
+    const chrome = theme.companionChrome();
+    const companion = state.companion_roster.activeConst() orelse return;
+    const options = [_][]const u8{ "All workspaces (new ones too)", "Only selected…" };
+    const current: usize = if (companion.scope == .all) 0 else 1;
+    for (options, 0..) |text, index| {
+        const rect = pass.body(pass.frame.x, pass.y, pass.frame.w, SHEET_ROW_H * s);
+        pass.y += SHEET_ROW_H * s + 4.0 * s;
+        const selected = index == current;
+        pass.control(rect, .sheet_scope, index, if (selected) 0 else null, false);
+        if (pass.mode != .draw) continue;
+        queuePanel(state, rect, color(sheetControlFill(selected, pass.hovered(rect))), color(if (selected) chrome.accent else chrome.border), 8.0 * s, 1.0 * s);
+        const dot = 14.0 * s;
+        const dot_rect: palette.Rect = .{ .x = rect.x + 10.0 * s, .y = rect.y + (rect.h - dot) * 0.5, .w = dot, .h = dot };
+        queuePanel(state, dot_rect, color(chrome.surface_deep), color(if (selected) chrome.accent else chrome.text_subtle), dot * 0.5, 1.5 * s);
+        if (selected) queueRoundedRect(state, .{ .x = dot_rect.x + 3.5 * s, .y = dot_rect.y + 3.5 * s, .w = dot - 7.0 * s, .h = dot - 7.0 * s }, color(chrome.accent), (dot - 7.0 * s) * 0.5);
+        queueText(state, .{ .x = dot_rect.x + dot + 10.0 * s, .y = rect.y + (rect.h - 17.0 * s) * 0.5, .w = rect.w - dot - 30.0 * s, .h = 17.0 * s }, text, color(chrome.text), SHEET_FONT * s, rect);
+        if (selected and pass.focused(.sheet_scope, 0)) renderFocusRing(state, rect, 8.0 * s);
+    }
+    if (companion.scope != .selected) return;
+    const sheet = pass.sheet();
+    pass.y += 6.0 * s;
+    if (sheet.workspace_count == 0) {
+        if (pass.mode == .draw) queueText(state, pass.body(pass.frame.x, pass.y, pass.frame.w, 16.0 * s), "No workspaces yet. Open one from the sidebar.", color(chrome.text_subtle), SHEET_SMALL_FONT * s, pass.frame.viewport);
+        pass.y += 16.0 * s;
+        return;
+    }
+    if (companion.scope_workspace_count == 0 and pass.mode == .draw) {
+        queueText(state, pass.body(pass.frame.x, pass.y, pass.frame.w, 16.0 * s), "Check the workspaces it may work in.", color(chrome.warning), SHEET_SMALL_FONT * s, pass.frame.viewport);
+    }
+    pass.y += 20.0 * s;
+    for (sheet.workspaces[0..sheet.workspace_count], 0..) |*workspace, index| {
+        const rect = pass.body(pass.frame.x, pass.y, pass.frame.w, 30.0 * s);
+        pass.y += 30.0 * s + 2.0 * s;
+        // Checkboxes are independent, so each is its own stop.
+        pass.control(rect, .sheet_scope_workspace, index, index, false);
+        if (pass.mode != .draw) continue;
+        const checked = companion.scopeIncludes(workspace.id.slice());
+        if (pass.hovered(rect)) queueRoundedRect(state, rect, color(opaqueOver(surface(), chrome.menu_hover)), 7.0 * s);
+        const box = 15.0 * s;
+        const box_rect: palette.Rect = .{ .x = rect.x + 8.0 * s, .y = rect.y + (rect.h - box) * 0.5, .w = box, .h = box };
+        queuePanel(state, box_rect, color(if (checked) chrome.accent else chrome.surface_deep), color(if (checked) chrome.accent else chrome.text_subtle), 4.0 * s, 1.5 * s);
+        if (checked) queueCenteredText(state, box_rect, "✓", color(chrome.accent_fg), 10.5 * s, .ui_bold, rect);
+        const text_w = rect.w - box - 28.0 * s;
+        queueText(state, .{ .x = box_rect.x + box + 10.0 * s, .y = rect.y + (rect.h - 17.0 * s) * 0.5, .w = text_w, .h = 17.0 * s }, truncatedText(state, .ui, SHEET_FONT * s, text_w, workspace.label.slice()), color(chrome.text), SHEET_FONT * s, rect);
+        if (pass.focused(.sheet_scope_workspace, index)) renderFocusRing(state, rect, 7.0 * s);
+    }
+}
+
+// ---- sheet input --------------------------------------------------------------
+
+/// Opens the create sheet with an empty name field focused.
+pub fn openCreateSheet(state: *runtime.AppState) void {
+    state.createCompanion();
+    if (state.companion_controller.menu != .create) return;
+    name_field.clear();
+    name_dragging = false;
+    state.companion_controller.sheet.focus = .{ .action = .sheet_name_field, .rect = .{} };
+    state.markDirty();
+}
+
+pub fn openEditSheet(state: *runtime.AppState) void {
+    state.editActiveCompanion();
+    name_dragging = false;
+}
+
+/// Pointer press on a sheet control: moves focus there (no ring) and runs
+/// the control's action.
+fn handleSheetPress(state: *runtime.AppState, x: f32, action: controller.HitAction, index: usize, clicks: u8) void {
+    const sheet = &state.companion_controller.sheet;
+    sheet.focus_visible = false;
+    switch (action) {
+        .sheet_backdrop, .sheet_body => {
+            sheet.focus = null;
+            return;
+        },
+        .sheet_name_field => {
+            sheet.focus = .{ .action = .sheet_name_field, .rect = .{} };
+            const offset = nameOffsetAt(x);
+            if (clicks >= 3) {
+                name_field.selectAll();
+            } else if (clicks == 2) {
+                name_field.selectWordAt(offset);
+            } else {
+                name_field.moveTo(offset, false);
+                name_field.anchor = offset;
+                name_dragging = true;
+            }
+            state.markDirty();
+            return;
+        },
+        else => {},
+    }
+    const grouped = switch (action) {
+        .sheet_tab, .sheet_look, .sheet_shape, .sheet_color, .sheet_scope, .sheet_brain, .sheet_autonomy => true,
+        else => false,
+    };
+    sheet.focus = .{ .action = action, .index = if (grouped) 0 else index, .rect = .{} };
+    activateSheetControl(state, action, index);
+}
+
+/// What a click or Enter/Space does on a sheet control. Grouped choices take
+/// the choice index.
+fn activateSheetControl(state: *runtime.AppState, action: controller.HitAction, index: usize) void {
+    const companion = &state.companion_controller;
+    const sheet = &companion.sheet;
+    const editing = companion.menu == .edit;
+    switch (action) {
+        .sheet_name_suggest => suggestName(state),
+        .sheet_tab => if (index < std.enums.values(controller.SheetTab).len) {
+            sheet.tab = @enumFromInt(index);
+            sheet.scroll_y = 0.0;
+        },
+        .sheet_look => if (index < companion_roster.Look.all.len) {
+            var next = sheet.appearance;
+            next.look = companion_roster.Look.all[index];
+            applySheetAppearance(state, next, editing);
+        },
+        .sheet_shape => if (index < companion_roster.Shape.all.len) {
+            var next = sheet.appearance;
+            next.shape = companion_roster.Shape.all[index];
+            applySheetAppearance(state, next, editing);
+        },
+        .sheet_color => if (colorChoice(index)) |choice| {
+            var next = sheet.appearance;
+            next.color = choice;
+            applySheetAppearance(state, next, editing);
+        },
+        .sheet_color_reset => {
+            var next = sheet.appearance;
+            next.color = .auto;
+            applySheetAppearance(state, next, editing);
+        },
+        .sheet_scope => state.setActiveCompanionScope(if (index == 0) .all else .selected),
+        .sheet_scope_workspace => state.toggleActiveCompanionScopeWorkspace(index),
+        .sheet_brain => sheet.brain = @min(index, companion.brain_provider_count),
+        .sheet_autonomy => if (index < companion_roster.Autonomy.all.len) {
+            sheet.autonomy = companion_roster.Autonomy.all[index];
+        },
+        .sheet_cancel => cancelSheet(state),
+        .sheet_submit => if (editing) companion.closeMenu() else state.submitCompanionCreate(name_field.value()),
+        else => {},
+    }
+    state.markDirty();
+}
+
+fn applySheetAppearance(state: *runtime.AppState, next: companion_roster.Appearance, editing: bool) void {
+    if (editing) {
+        state.setActiveCompanionAppearance(next);
+    } else {
+        state.companion_controller.sheet.appearance = next;
+    }
+}
+
+/// Closes the create sheet. With no companion at all there is nothing else
+/// to show, so the panel closes too.
+fn cancelSheet(state: *runtime.AppState) void {
+    const companion = &state.companion_controller;
+    const creating = companion.menu == .create;
+    companion.closeMenu();
+    if (creating and state.companion_roster.loaded and state.companion_roster.count == 0) {
+        companion.collapse();
+        state.restoreChatFocusAfterCompanion();
+    }
+}
+
+/// Dice: the next suggested name not already taken.
+fn suggestName(state: *runtime.AppState) void {
+    const sheet = &state.companion_controller.sheet;
+    for (0..NAME_SUGGESTIONS.len) |_| {
+        const candidate = NAME_SUGGESTIONS[sheet.suggestion % NAME_SUGGESTIONS.len];
+        sheet.suggestion += 1;
+        if (state.companion_roster.nameTaken(candidate, null)) continue;
+        name_field.setText(state.allocator, candidate) catch return;
+        name_field.selectAll();
+        sheet.error_text.set("");
+        return;
+    }
+}
+
+/// Current choice of a grouped control, for arrow keys.
+fn sheetGroupValue(state: *runtime.AppState, action: controller.HitAction) ?struct { value: usize, count: usize, columns: usize } {
+    const companion = &state.companion_controller;
+    const sheet = &companion.sheet;
+    return switch (action) {
+        .sheet_look => .{ .value = @intFromEnum(sheet.appearance.look), .count = companion_roster.Look.all.len, .columns = LOOK_COLUMNS },
+        .sheet_shape => .{ .value = @intFromEnum(sheet.appearance.shape), .count = companion_roster.Shape.all.len, .columns = SHAPE_COLUMNS },
+        .sheet_color => .{ .value = colorChoiceIndex(sheet.appearance.color) orelse 0, .count = COLOR_CHOICES, .columns = COLOR_COLUMNS },
+        .sheet_scope => .{ .value = if (state.companion_roster.activeConst()) |active| @intFromEnum(active.scope) else 0, .count = 2, .columns = 1 },
+        .sheet_brain => .{ .value = sheet.brain, .count = companion.brain_provider_count + 1, .columns = 0 },
+        .sheet_autonomy => .{ .value = @intFromEnum(sheet.autonomy), .count = companion_roster.Autonomy.all.len, .columns = 0 },
+        .sheet_tab => .{ .value = @intFromEnum(sheet.tab), .count = std.enums.values(controller.SheetTab).len, .columns = 0 },
+        else => null,
+    };
+}
+
+/// Arrow keys inside a grouped control move its choice (and apply it).
+fn moveSheetGroup(state: *runtime.AppState, action: controller.HitAction, key: palette.event.Keycode) bool {
+    const group = sheetGroupValue(state, action) orelse return false;
+    if (group.count == 0) return false;
+    const last = group.count - 1;
+    const vertical_step = if (group.columns > 0) group.columns else 1;
+    var next: usize = switch (key) {
+        .left => group.value -| 1,
+        .right => @min(group.value + 1, last),
+        .up => group.value -| vertical_step,
+        .down => @min(group.value + vertical_step, last),
+        .home => 0,
+        .end => last,
+        else => return false,
+    };
+    if (action == .sheet_tab) {
+        // Skip the Shape tab when the look is not Cubby.
+        const look = state.companion_controller.sheet.appearance.look;
+        while (!sheetTabVisible(@enumFromInt(next), look)) {
+            next = if (next > group.value) @min(next + 1, last) else next -| 1;
+            if (next == 0 or next == last) break;
+        }
+    }
+    if (next != group.value) activateSheetControl(state, action, next);
+    return true;
+}
+
+fn scrollSheetFocusIntoView(state: *runtime.AppState) void {
+    const companion = &state.companion_controller;
+    const focus = companion.sheet.focus orelse return;
+    if (!focus.scrolls or !companion.menu.isSheet()) return;
+    const frame = sheetFrame(computeGeometry(state, companion.frame_width, companion.frame_height));
+    const margin = 8.0 * companionScale();
+    const content_y = focus.rect.y - frame.viewport.y + companion.sheet.scroll_y - margin;
+    companion.sheet.scrollIntoView(.{ .x = focus.rect.x, .y = content_y, .w = focus.rect.w, .h = focus.rect.h + margin * 2.0 }, frame.viewport.h);
+}
+
+/// Re-registers hits and stops after a key changed the layout; the next
+/// frame's `refreshHits` resyncs state.
+fn refreshSheetHits(state: *runtime.AppState) void {
+    const companion = &state.companion_controller;
+    registerHits(state, computeGeometry(state, companion.frame_width, companion.frame_height));
+    state.markDirty();
+}
+
+/// Keys for an open companion menu or sheet: Tab/Shift+Tab move focus,
+/// arrows move within a group (or between menu rows), Enter/Space activate,
+/// and the focused name field edits text. Escape is handled by the caller.
+pub fn handleSheetKeyDown(state: *runtime.AppState, event: *const palette.event.KeyEvent) bool {
+    if (!state.isCompanionEnabled() or !event.down) return false;
+    const companion = &state.companion_controller;
+    const in_menu = companion.menu == .companions;
+    if (!companion.menu.isSheet() and !in_menu) return false;
+    const sheet = &companion.sheet;
+    if (event.key == .tab and !event.mod.primary()) {
+        _ = sheet.moveFocus(!event.mod.shift);
+        scrollSheetFocusIntoView(state);
+        refreshSheetHits(state);
+        return true;
+    }
+    if (in_menu and (event.key == .down or event.key == .up)) {
+        _ = sheet.moveFocus(event.key == .down);
+        refreshSheetHits(state);
+        return true;
+    }
+    const focus = sheet.focus orelse return true;
+    if (focus.action == .sheet_name_field) {
+        const result = name_field.handleKeyWithClipboard(state, event.key, event.mod) catch return true;
+        switch (result) {
+            .submit => activateSheetControl(state, .sheet_submit, 0),
+            .moved, .changed => sheet.error_text.set(""),
+            .cancel, .unhandled => {},
+        }
+        refreshSheetHits(state);
+        return true;
+    }
+    switch (event.key) {
+        .@"return", .kp_enter, .space => {
+            sheet.focus_visible = true;
+            if (in_menu) {
+                runMenuAction(state, focus.action, focus.index);
+            } else if (sheetGroupValue(state, focus.action) == null) {
+                activateSheetControl(state, focus.action, focus.index);
+            }
+        },
+        .left, .right, .up, .down, .home, .end => {
+            sheet.focus_visible = true;
+            _ = moveSheetGroup(state, focus.action, event.key);
+        },
+        else => return true,
+    }
+    refreshSheetHits(state);
+    return true;
+}
+
+/// Typing goes to the focused name field; a sheet swallows all text.
+pub fn handleSheetTextInput(state: *runtime.AppState, text: []const u8) bool {
+    if (!state.isCompanionEnabled()) return false;
+    const companion = &state.companion_controller;
+    if (!companion.menu.isSheet()) return false;
+    if (companion.sheet.focusIs(.sheet_name_field, 0)) {
+        if (name_field.insert(state.allocator, text) catch false) companion.sheet.error_text.set("");
+        state.markDirty();
+    }
+    return true;
+}
+
+/// Companion menu actions, shared by clicks and Enter/Space.
+fn runMenuAction(state: *runtime.AppState, action: controller.HitAction, index: usize) void {
+    switch (action) {
+        .menu_select_companion => state.selectCompanion(index),
+        .menu_new_companion => openCreateSheet(state),
+        .menu_new_conversation => state.startNewCompanionConversation(),
+        .menu_edit => openEditSheet(state),
+        .menu_rename => state.beginCompanionRename(),
+        .menu_orders => state.beginCompanionOrders(),
+        .menu_remove => state.removeActiveCompanion(),
+        else => {},
+    }
+}
+
+/// Opens the create sheet on its own when the daemon roster is empty (fresh
+/// install or the v2 reset), and drops an Edit sheet whose companion left.
+fn reconcileSheets(state: *runtime.AppState) void {
+    const companion = &state.companion_controller;
+    const roster = &state.companion_roster;
+    if (companion.menu == .edit and roster.activeConst() == null) companion.closeMenu();
+    if (companion.visibility == .sidecar_open and roster.loaded and roster.count == 0 and
+        companion.menu != .create and !state.companion_sync.busy() and !state.companion_sync.hasPendingMutations())
+    {
+        openCreateSheet(state);
+    }
+}
+
+/// Tests own the allocator the field grew with.
+fn resetNameField(allocator: std.mem.Allocator) void {
+    name_field.deinit(allocator);
+    name_dragging = false;
 }
 
 const BrainMenuLayout = struct {
@@ -3216,16 +4164,6 @@ fn renderBrainMenu(state: *runtime.AppState, geometry: Geometry) void {
 
 // ---- shared character helpers ------------------------------------------------
 
-/// Fits a character into a slot, preserving its art aspect and bottom-centering it.
-fn characterInSlot(slot: palette.Rect, character: app_config.CompanionCharacter) palette.Rect {
-    const size = fullCharacterSize(character);
-    const scale = @min(slot.w / size.w, slot.h / size.h);
-    if (scale <= 0.0) return .{ .x = slot.x, .y = slot.y };
-    const w = size.w * scale;
-    const h = size.h * scale;
-    return .{ .x = slot.x + (slot.w - w) * 0.5, .y = slot.y + (slot.h - h), .w = w, .h = h };
-}
-
 fn rectInside(inner: palette.Rect, outer: palette.Rect) bool {
     return inner.w > 0.0 and inner.h > 0.0 and inner.x >= outer.x and inner.y >= outer.y and
         inner.x + inner.w <= outer.x + outer.w + 0.5 and inner.y + inner.h <= outer.y + outer.h + 0.5;
@@ -3235,74 +4173,87 @@ fn framePrint(state: *runtime.AppState, comptime format: []const u8, args: anyty
     return std.fmt.allocPrint(state.palette_frame_text_arena.allocator(), format, args) catch "";
 }
 
-const CharacterTheme = struct {
-    background: [4]f32,
-    text: [4]f32,
-    text_subtle: [4]f32,
-    accent: [4]f32,
-    border: [4]f32,
-    panel_muted: [4]f32,
-    warning: [4]f32,
-    danger: [4]f32,
+fn activeAppearance(state: *const runtime.AppState) companion_roster.Appearance {
+    return state.companion_controller.identity.appearance;
+}
+
+// ---- avatar adapter ----------------------------------------------------------
+//
+// Every avatar in the Companion UI (dock, header, empty state, call pill,
+// companion menu, create and edit sheets) is drawn through `drawAvatar` and
+// sized through `avatarSize`; the art itself (9 looks, Cubby shapes, color
+// modes, per-look motion) is `ui/companion_art.zig`.
+
+const AvatarSize = struct { w: f32, h: f32 };
+
+/// Art aspect of a look: its view box.
+fn avatarSize(look: companion_roster.Look) AvatarSize {
+    const box = companion_art_data.view_boxes[@intFromEnum(look)];
+    return .{ .w = box[2], .h = box[3] };
+}
+
+/// Fits a look into a slot, preserving its art aspect and bottom-centering it.
+fn avatarInSlot(slot: palette.Rect, look: companion_roster.Look) palette.Rect {
+    const size = avatarSize(look);
+    const scale = @min(slot.w / size.w, slot.h / size.h);
+    if (scale <= 0.0) return .{ .x = slot.x, .y = slot.y };
+    const w = size.w * scale;
+    const h = size.h * scale;
+    return .{ .x = slot.x + (slot.w - w) * 0.5, .y = slot.y + (slot.h - h), .w = w, .h = h };
+}
+
+/// Monotonic clock shared by every avatar in a frame and the frame pacer.
+fn avatarClockMs() i64 {
+    return @intCast(@divTrunc(profiler.nowNs(), std.time.ns_per_ms));
+}
+
+/// True while an animated avatar is on screen (main loop's ~30fps tier).
+pub fn avatarAnimating() bool {
+    return companion_art.animationActive(avatarClockMs());
+}
+
+fn avatarState(visual: controller.VisualState) companion_art.State {
+    return switch (visual.pose) {
+        .idle => .idle,
+        .working => .working,
+        .approval => .waiting,
+        .paused => .blocked,
+    };
+}
+
+fn artColor(color_mode: companion_roster.Color) companion_art.ColorChoice {
+    return switch (color_mode) {
+        .auto => .auto,
+        .original => .original,
+        .hex => |rgb| .{ .custom = rgb },
+    };
+}
+
+const AvatarOptions = struct {
+    /// Picker thumbnails stay still and badge-free.
+    thumbnail: bool = false,
+    clip: ?palette.Rect = null,
 };
 
-const CharacterPresentation = enum { full, compact };
-
-fn activeCompanionCharacter(state: *const runtime.AppState) app_config.CompanionCharacter {
-    return state.companion_controller.identity.character;
+fn drawAvatar(state: *runtime.AppState, rect: palette.Rect, visual: controller.VisualState, appearance: companion_roster.Appearance) void {
+    drawAvatarWith(state, rect, visual, appearance, .{});
 }
 
-fn fullCharacterSize(character: app_config.CompanionCharacter) struct { w: f32, h: f32 } {
-    return switch (character) {
-        .sprout => .{ .w = 46.0, .h = 48.0 },
-        .moss => .{ .w = 46.0, .h = 46.0 },
-        .vireo => .{ .w = 46.0, .h = 42.0 },
-    };
-}
-
-fn compactCharacterSize(character: app_config.CompanionCharacter) struct { w: f32, h: f32 } {
-    return switch (character) {
-        .sprout => .{ .w = 29.0, .h = 31.0 },
-        .moss => .{ .w = 29.0, .h = 30.0 },
-        .vireo => .{ .w = 29.0, .h = 27.0 },
-    };
-}
-
-fn fullCharacterRect(slot: palette.Rect, character: app_config.CompanionCharacter, scale: f32) palette.Rect {
-    const size = fullCharacterSize(character);
-    const w = @min(size.w * scale, slot.w);
-    const h = @min(size.h * scale, slot.h);
-    return .{
-        .x = slot.x + @max((slot.w - w) * 0.5, 0.0),
-        .y = slot.y + @max(slot.h - h, 0.0),
-        .w = w,
-        .h = h,
-    };
-}
-
-fn compactCharacterRect(header: palette.Rect, character: app_config.CompanionCharacter, scale: f32) palette.Rect {
-    const size = compactCharacterSize(character);
-    return .{
-        .x = header.x + 12.0 * scale,
-        .y = header.y + 6.5 * scale,
-        .w = size.w * scale,
-        .h = size.h * scale,
-    };
-}
-
-fn renderCompanionCharacter(
-    state: *runtime.AppState,
-    rect: palette.Rect,
-    visual: controller.VisualState,
-    character: app_config.CompanionCharacter,
-    presentation: CharacterPresentation,
-) void {
-    _ = presentation;
+fn drawAvatarWith(state: *runtime.AppState, rect: palette.Rect, visual: controller.VisualState, appearance: companion_roster.Appearance, options: AvatarOptions) void {
     if (rect.w <= 0.0 or rect.h <= 0.0) return;
-    switch (character) {
-        .sprout => renderSprout(state, rect, visual),
-        .moss => renderMoss(state, rect, visual),
-        .vireo => renderVireo(state, rect, visual),
+    // Unit tests run without a renderer to upload avatar textures to.
+    if (!builtin.is_test) {
+        const avatar: companion_art.Avatar = .{
+            .look = @enumFromInt(@intFromEnum(appearance.look)),
+            .shape = @enumFromInt(@intFromEnum(appearance.shape)),
+            .color = artColor(appearance.color),
+            .state = if (options.thumbnail) .idle else avatarState(visual),
+            // "Match companion colors to theme" off renders Auto as Original.
+            .match_theme_colors = state.app_config.companion_match_theme_colors,
+        };
+        // "Reduce companion motion" (Settings) gives static poses.
+        const reduce_motion = options.thumbnail or state.app_config.reduced_motion.companion;
+        companion_art.drawAvatarOptions(state, rect, avatar, companion_art.ThemeColors.fromActive(), avatarClockMs(), reduce_motion, .{ .clip = options.clip, .status_badge = !options.thumbnail });
     }
     if (visual.live != .none) renderLiveCue(state, rect, visual);
 }
@@ -3516,10 +4467,10 @@ fn renderLivePill(state: *runtime.AppState, geometry: Geometry) void {
     const speaking = live.phase == .live and live.activity == .speaking;
     const well = layout.avatar;
     queuePanel(state, well, color(opaqueOver(chrome.surface_deep, chrome.ready_fill)), color(if (speaking) chrome.accent else hairline()), well.w * 0.5, 1.0 * s);
-    const character = activeCompanionCharacter(state);
+    const appearance = activeAppearance(state);
     const inset = well.w * 0.14;
     const slot: palette.Rect = .{ .x = well.x + inset, .y = well.y + inset, .w = well.w - inset * 2.0, .h = well.h - inset * 2.0 };
-    renderCompanionCharacter(state, characterInSlot(slot, character), state.companion_controller.visualState(), character, .compact);
+    drawAvatar(state, avatarInSlot(slot, appearance.look), state.companion_controller.visualState(), appearance);
 
     if (live.error_message) |message| if (!live.active()) {
         const text_w = layout.meter.w;
@@ -3765,485 +4716,6 @@ fn truncatedTail(state: *runtime.AppState, font: f32, max_width: f32, text: []co
     return truncatedText(state, .ui, font, max_width, text);
 }
 
-const SproutPalette = struct {
-    pole_light: [4]f32,
-    pole_dark: [4]f32,
-    head_top: [4]f32,
-    head_bottom: [4]f32,
-    torso_top: [4]f32,
-    torso_bottom: [4]f32,
-    feet: [4]f32,
-    highlight: [4]f32,
-    head_depth: [4]f32,
-    torso_depth: [4]f32,
-    outline: [4]f32,
-    iris_top: [4]f32,
-    iris_bottom: [4]f32,
-    eye_ring: [4]f32,
-    catchlight_primary: [4]f32,
-    catchlight_secondary: [4]f32,
-    paused_lid: [4]f32,
-    stem: [4]f32,
-    blade_start: [4]f32,
-    blade_end: [4]f32,
-    buds: [4]f32,
-    mouth: [4]f32,
-    char_surface: [4]f32,
-    warning: [4]f32,
-    warning_foreground: [4]f32,
-    danger: [4]f32,
-};
-
-fn activeCharacterTheme() CharacterTheme {
-    const active = theme.current_colors;
-    return .{
-        .background = active.background,
-        .text = active.text,
-        .text_subtle = active.text_subtle,
-        .accent = active.accent,
-        .border = active.border,
-        .panel_muted = active.panel_muted,
-        .warning = active.warning,
-        .danger = active.diff_remove,
-    };
-}
-
-fn deriveSproutPalette(active: CharacterTheme) SproutPalette {
-    const text_is_lighter = characterLuma(active.text) >= characterLuma(active.background);
-    const pole_light = if (text_is_lighter) active.text else active.background;
-    const pole_dark = if (text_is_lighter) active.background else active.text;
-    const accent_hi = theme.mix(active.accent, pole_light, 0.28);
-    const well = theme.raiseAgainst(active.background, 0.02, active.background, active.text);
-    const char_surface = theme.raiseAgainst(active.background, 0.035, active.background, active.text);
-
-    var head_top = theme.mix(active.text, accent_hi, 0.45);
-    var head_bottom = theme.mix(active.text, active.accent, 0.38);
-    var iris_top = theme.mix(active.text, active.danger, 0.76);
-    var iris_bottom = theme.mix(well, active.danger, 0.66);
-    if (lumaDistance(iris_top, head_top) < 0.18) {
-        head_top = theme.mix(head_top, active.text, 0.15);
-        head_bottom = theme.mix(head_bottom, active.text, 0.15);
-        if (lumaDistance(iris_top, head_top) < 0.18) {
-            iris_top = active.danger;
-            iris_bottom = active.danger;
-        }
-    }
-
-    var outline = theme.mix(active.border, active.accent, 0.55);
-    if (lumaDistance(outline, char_surface) < 0.10) {
-        outline = active.border;
-        if (lumaDistance(outline, char_surface) < 0.10) outline = active.text_subtle;
-    }
-
-    var stem = theme.mix(char_surface, active.accent, 0.85);
-    var blade_start = active.accent;
-    var blade_end = theme.mix(active.accent, accent_hi, 0.75);
-    const torso_top = theme.mix(active.text, accent_hi, 0.38);
-    const torso_bottom = theme.mix(active.text, active.accent, 0.34);
-    const body_fill = theme.mix(torso_top, torso_bottom, 0.5);
-    if (lumaDistance(theme.mix(blade_start, blade_end, 0.5), body_fill) < 0.06) {
-        const growth_fallback = theme.mix(active.accent, pole_dark, 0.15);
-        stem = growth_fallback;
-        blade_start = growth_fallback;
-        blade_end = growth_fallback;
-    }
-
-    return .{
-        .pole_light = pole_light,
-        .pole_dark = pole_dark,
-        .head_top = head_top,
-        .head_bottom = head_bottom,
-        .torso_top = torso_top,
-        .torso_bottom = torso_bottom,
-        .feet = theme.mix(active.text, active.accent, 0.30),
-        .highlight = theme.withAlpha(pole_light, 64),
-        .head_depth = theme.withAlpha(pole_dark, 36),
-        .torso_depth = theme.withAlpha(pole_dark, 31),
-        .outline = outline,
-        .iris_top = iris_top,
-        .iris_bottom = iris_bottom,
-        .eye_ring = theme.mix(well, active.danger, 0.40),
-        .catchlight_primary = theme.mix(active.danger, pole_light, 0.90),
-        .catchlight_secondary = theme.withAlpha(theme.mix(active.danger, pole_light, 0.70), 204),
-        .paused_lid = theme.mix(active.danger, well, 0.70),
-        .stem = stem,
-        .blade_start = blade_start,
-        .blade_end = blade_end,
-        .buds = theme.mix(active.panel_muted, active.accent, 0.62),
-        .mouth = theme.mix(active.accent, well, 0.65),
-        .char_surface = char_surface,
-        .warning = active.warning,
-        .warning_foreground = characterForegroundOn(active.warning, active.text, active.background),
-        .danger = active.danger,
-    };
-}
-
-fn characterLuma(value: [4]f32) f32 {
-    return value[0] * 0.2126 + value[1] * 0.7152 + value[2] * 0.0722;
-}
-
-fn lumaDistance(left: [4]f32, right: [4]f32) f32 {
-    return @abs(characterLuma(left) - characterLuma(right));
-}
-
-fn characterForegroundOn(fill: [4]f32, text: [4]f32, background: [4]f32) [4]f32 {
-    return if (lumaDistance(fill, text) >= lumaDistance(fill, background)) text else background;
-}
-
-// Static Sprout character region; semantic state changes pose and badges only.
-fn renderSprout(state: *runtime.AppState, rect: palette.Rect, visual: controller.VisualState) void {
-    const s = rect.w / 46.0;
-    const sprout = deriveSproutPalette(activeCharacterTheme());
-    // Palette rounded rectangles are flat-color primitives, so sample each
-    // specified two-stop character gradient at its center without changing
-    // the approved geometry or introducing a new renderer contract.
-    const head_fill = theme.mix(sprout.head_top, sprout.head_bottom, 0.5);
-    const torso_fill = theme.mix(sprout.torso_top, sprout.torso_bottom, 0.5);
-
-    // Signature crown leaf: one short stem and a 29×13 blade sweeping right at −14°.
-    queueRoundedRect(state, .{ .x = rect.x + 17.0 * s, .y = rect.y + 7.0 * s, .w = 3.0 * s, .h = 9.0 * s }, color(sprout.stem), 1.5 * s);
-    const leaf_color = color(theme.mix(sprout.blade_start, sprout.blade_end, 0.5));
-    const droop = if (visual.pose == .paused) 4.0 * s else 0.0;
-    const leaf = sproutLeafPoints(rect, droop);
-    queueTriangle(state, leaf[0], leaf[1], leaf[2], leaf_color);
-    queueTriangle(state, leaf[0], leaf[2], leaf[3], leaf_color);
-
-    // Small torso and two 7×4 perch feet beneath the oversized head.
-    const torso: palette.Rect = .{ .x = rect.x + 12.0 * s, .y = rect.y + 35.0 * s, .w = 22.0 * s, .h = 13.0 * s };
-    queueRoundedRect(state, offsetRect(torso, 0.0, 3.0 * s), color(sprout.torso_depth), 6.0 * s);
-    queueCharacterPanel(state, torso, color(torso_fill), color(sprout.outline), 6.0 * s, 1.0 * s);
-    queueRoundedRect(state, .{ .x = torso.x + 0.5 * s, .y = torso.y + torso.h - 2.0 * s, .w = 7.0 * s, .h = 4.0 * s }, color(sprout.feet), 2.0 * s);
-    queueRoundedRect(state, .{ .x = torso.x + torso.w - 7.5 * s, .y = torso.y + torso.h - 2.0 * s, .w = 7.0 * s, .h = 4.0 * s }, color(sprout.feet), 2.0 * s);
-
-    // The 36×27 hatchling head has no backing disc.
-    const face: palette.Rect = .{ .x = rect.x + 5.0 * s, .y = rect.y + 12.0 * s, .w = 36.0 * s, .h = 27.0 * s };
-    queueRoundedRect(state, offsetRect(face, 0.0, 3.0 * s), color(sprout.head_depth), 13.0 * s);
-    queueCharacterPanel(state, face, color(head_fill), color(sprout.outline), 13.0 * s, 1.0 * s);
-    const head_rim: palette.Rect = .{ .x = face.x + 5.0 * s, .y = face.y + 3.0 * s, .w = face.w - 10.0 * s, .h = 2.0 * s };
-    queueRoundedRectClipped(state, head_rim, color(sprout.highlight), 1.0 * s, face);
-
-    const eye_y = face.y + 7.0 * s;
-    inline for (.{ face.x + 8.0 * s, face.x + 19.5 * s }) |eye_x| {
-        if (visual.pose == .paused) {
-            queueRoundedRect(state, .{ .x = eye_x, .y = eye_y + 4.0 * s, .w = 8.5 * s, .h = 2.0 * s }, color(sprout.paused_lid), 1.0 * s);
-        } else {
-            const eye: palette.Rect = .{ .x = eye_x, .y = eye_y, .w = 8.5 * s, .h = 9.0 * s };
-            queueCharacterPanel(state, eye, color(theme.mix(sprout.iris_top, sprout.iris_bottom, 0.5)), color(sprout.eye_ring), 4.25 * s, 1.0 * s);
-            const gaze = if (visual.pose == .approval) 2.0 * s else 0.0;
-            queueRoundedRect(state, .{ .x = eye.x + 2.5 * s + gaze, .y = eye.y + 3.0 * s, .w = 3.5 * s, .h = 4.0 * s }, color(sprout.eye_ring), 1.7 * s);
-            queueRoundedRect(state, .{ .x = eye.x + 1.7 * s, .y = eye.y + 1.4 * s, .w = 3.0 * s, .h = 3.0 * s }, color(sprout.catchlight_primary), 1.5 * s);
-            queueRoundedRect(state, .{ .x = eye.x + 5.4 * s, .y = eye.y + 5.9 * s, .w = 1.7 * s, .h = 1.7 * s }, color(sprout.catchlight_secondary), 0.85 * s);
-        }
-    }
-
-    const bud_color = color(sprout.buds);
-    inline for (.{ -5.5, 0.0, 5.5 }) |offset| queueRoundedRect(state, .{ .x = face.x + face.w * 0.5 + offset * s - 1.5 * s, .y = face.y + face.h - 2.0 * s, .w = 3.0 * s, .h = 3.0 * s }, bud_color, 1.5 * s);
-    const mouth_color = color(sprout.mouth);
-    queueLine(state, .{ .x = face.x + 14.5 * s, .y = face.y + 20.5 * s }, .{ .x = face.x + 18.0 * s, .y = face.y + 22.0 * s }, 1.2 * s, mouth_color);
-    queueLine(state, .{ .x = face.x + 18.0 * s, .y = face.y + 22.0 * s }, .{ .x = face.x + 21.5 * s, .y = face.y + 20.5 * s }, 1.2 * s, mouth_color);
-
-    if (visual.show_failure) {
-        queueRoundedRect(state, .{ .x = rect.x - 4.0 * s, .y = rect.y - 2.0 * s, .w = 11.0 * s, .h = 11.0 * s }, color(sprout.char_surface), 5.5 * s);
-        queueRoundedRect(state, .{ .x = rect.x - 2.0 * s, .y = rect.y, .w = 7.0 * s, .h = 7.0 * s }, color(sprout.danger), 3.5 * s);
-    }
-}
-
-fn sproutLeafPoints(rect: palette.Rect, droop: f32) [4]palette.draw.Vec2 {
-    const s = rect.w / 46.0;
-    return .{
-        .{ .x = rect.x + 19.0 * s, .y = rect.y + 10.0 * s + droop },
-        .{ .x = rect.x + 48.0 * s, .y = rect.y + 3.0 * s + droop },
-        .{ .x = rect.x + 45.0 * s, .y = rect.y + 14.0 * s + droop },
-        .{ .x = rect.x + 23.0 * s, .y = rect.y + 16.0 * s + droop },
-    };
-}
-
-const MossPalette = struct {
-    body: [4]f32,
-    body_depth: [4]f32,
-    outline: [4]f32,
-    moss_deep: [4]f32,
-    moss_mid: [4]f32,
-    moss_lit: [4]f32,
-    port: [4]f32,
-    port_ring: [4]f32,
-    pupil: [4]f32,
-    seam: [4]f32,
-    flower: [4]f32,
-    flower_core: [4]f32,
-    paused_lid: [4]f32,
-    char_surface: [4]f32,
-    warning: [4]f32,
-    warning_foreground: [4]f32,
-    danger: [4]f32,
-};
-
-const VireoPalette = struct {
-    body_back: [4]f32,
-    body_breast: [4]f32,
-    wing: [4]f32,
-    wingtip: [4]f32,
-    tail: [4]f32,
-    head: [4]f32,
-    crown: [4]f32,
-    brow: [4]f32,
-    eyeline: [4]f32,
-    eye: [4]f32,
-    pupil: [4]f32,
-    beak: [4]f32,
-    leg: [4]f32,
-    outline: [4]f32,
-    paused_lid: [4]f32,
-    char_surface: [4]f32,
-    warning: [4]f32,
-    warning_foreground: [4]f32,
-    danger: [4]f32,
-};
-
-fn deriveMossPalette(active: CharacterTheme) MossPalette {
-    const text_is_lighter = characterLuma(active.text) >= characterLuma(active.background);
-    const pole_light = if (text_is_lighter) active.text else active.background;
-    const pole_dark = if (text_is_lighter) active.background else active.text;
-    const surface_deep = theme.mix(active.background, pole_dark, 0.18);
-    const panel = theme.mix(active.background, active.panel_muted, 0.55);
-    const bronze = theme.mix(active.panel_muted, theme.mix(active.accent, active.warning, 0.30), 0.16);
-    var outline = theme.mix(active.border, theme.mix(active.accent, active.warning, 0.30), 0.22);
-    const char_surface = theme.raiseAgainst(active.background, 0.035, active.background, active.text);
-    if (lumaDistance(outline, bronze) < 0.10) {
-        outline = active.border;
-        if (lumaDistance(outline, bronze) < 0.10) outline = active.text_subtle;
-    }
-    const moss_deep = theme.mix(active.accent, surface_deep, 0.28);
-    const moss_mid = theme.mix(active.accent, panel, 0.12);
-    const moss_lit = theme.mix(theme.mix(active.accent, pole_light, 0.28), active.accent, 0.42);
-    return .{
-        .body = bronze,
-        .body_depth = theme.withAlpha(pole_dark, 34),
-        .outline = outline,
-        .moss_deep = moss_deep,
-        .moss_mid = moss_mid,
-        .moss_lit = moss_lit,
-        .port = theme.mix(active.warning, surface_deep, 0.94),
-        .port_ring = theme.mix(surface_deep, active.warning, 0.28),
-        .pupil = theme.mix(active.warning, pole_light, 0.22),
-        .seam = theme.mix(surface_deep, active.warning, 0.20),
-        .flower = theme.mix(pole_light, active.warning, 0.18),
-        .flower_core = active.warning,
-        .paused_lid = theme.mix(surface_deep, active.warning, 0.35),
-        .char_surface = char_surface,
-        .warning = active.warning,
-        .warning_foreground = characterForegroundOn(active.warning, active.text, active.background),
-        .danger = active.danger,
-    };
-}
-
-fn deriveVireoPalette(active: CharacterTheme) VireoPalette {
-    const text_is_lighter = characterLuma(active.text) >= characterLuma(active.background);
-    const pole_light = if (text_is_lighter) active.text else active.background;
-    const pole_dark = if (text_is_lighter) active.background else active.text;
-    const panel = theme.mix(active.background, active.panel_muted, 0.42);
-    const olive = theme.mix(theme.mix(active.accent, active.warning, 0.45), panel, 0.42);
-    const breast = theme.mix(pole_light, active.accent, 0.12);
-    var outline = theme.mix(active.border, active.accent, 0.35);
-    const char_surface = theme.raiseAgainst(active.background, 0.035, active.background, active.text);
-    if (lumaDistance(outline, olive) < 0.10) {
-        outline = active.border;
-        if (lumaDistance(outline, olive) < 0.10) outline = active.text_subtle;
-    }
-    return .{
-        .body_back = olive,
-        .body_breast = breast,
-        .wing = theme.mix(theme.mix(active.accent, active.warning, 0.45), panel, 0.40),
-        .wingtip = theme.mix(theme.mix(active.accent, active.warning, 0.45), active.panel_muted, 0.65),
-        .tail = theme.mix(theme.mix(active.accent, active.warning, 0.45), panel, 0.48),
-        .head = theme.mix(olive, panel, 0.18),
-        .crown = theme.mix(active.panel_muted, pole_dark, 0.26),
-        .brow = theme.mix(pole_light, active.accent, 0.20),
-        .eyeline = theme.mix(pole_dark, active.warning, 0.28),
-        .eye = theme.mix(active.danger, pole_light, 0.12),
-        .pupil = theme.mix(active.background, pole_dark, 0.35),
-        .beak = theme.mix(pole_dark, active.panel_muted, 0.22),
-        .leg = theme.mix(active.panel_muted, pole_dark, 0.30),
-        .outline = outline,
-        .paused_lid = theme.mix(theme.mix(active.background, pole_dark, 0.35), active.danger, 0.30),
-        .char_surface = char_surface,
-        .warning = active.warning,
-        .warning_foreground = characterForegroundOn(active.warning, active.text, active.background),
-        .danger = active.danger,
-    };
-}
-
-// Static Moss guardian bust; pose shifts ports, head tilt, and the shared failure badge.
-fn renderMoss(state: *runtime.AppState, rect: palette.Rect, visual: controller.VisualState) void {
-    const s = rect.w / 46.0;
-    const moss = deriveMossPalette(activeCharacterTheme());
-    const approval_tilt = if (visual.pose == .approval) 1.2 * s else 0.0;
-    const paused_drop = if (visual.pose == .paused) 1.0 * s else 0.0;
-
-    // Broad shoulder mound and resting hands.
-    const torso: palette.Rect = .{ .x = rect.x, .y = rect.y + 26.0 * s, .w = 46.0 * s, .h = 20.0 * s };
-    queueRoundedRect(state, offsetRect(torso, 0.0, 2.0 * s), color(moss.body_depth), 10.0 * s);
-    queueCharacterPanel(state, torso, color(moss.body), color(moss.outline), 10.0 * s, 1.0 * s);
-    queueRoundedRect(state, .{ .x = torso.x + 3.0 * s, .y = torso.y + torso.h - 3.0 * s, .w = 9.0 * s, .h = 6.0 * s }, color(moss.body), 4.0 * s);
-    queueRoundedRect(state, .{ .x = torso.x + torso.w - 12.0 * s, .y = torso.y + torso.h - 3.0 * s, .w = 9.0 * s, .h = 6.0 * s }, color(moss.body), 4.0 * s);
-
-    // Shoulder moss carpet with irregular clumps.
-    const cap: palette.Rect = .{ .x = rect.x + 2.0 * s, .y = rect.y + 20.0 * s + paused_drop, .w = 42.0 * s, .h = 11.0 * s };
-    queueRoundedRect(state, cap, color(moss.moss_mid), 6.0 * s);
-    queueRoundedRect(state, .{ .x = cap.x + 4.0 * s, .y = cap.y + 1.0 * s, .w = 10.0 * s, .h = 7.0 * s }, color(moss.moss_lit), 4.0 * s);
-    queueRoundedRect(state, .{ .x = cap.x + 18.0 * s, .y = cap.y - 1.0 * s, .w = 12.0 * s, .h = 8.0 * s }, color(moss.moss_deep), 5.0 * s);
-    queueRoundedRect(state, .{ .x = cap.x + 30.0 * s, .y = cap.y + 2.0 * s, .w = 9.0 * s, .h = 7.0 * s }, color(moss.moss_lit), 4.0 * s);
-    queueRoundedRect(state, .{ .x = cap.x + 5.0 * s, .y = cap.y + 6.0 * s, .w = 7.0 * s, .h = 6.0 * s }, color(moss.moss_mid), 3.5 * s);
-    queueRoundedRect(state, .{ .x = cap.x + 29.0 * s, .y = cap.y + 6.0 * s, .w = 9.0 * s, .h = 8.0 * s }, color(moss.moss_deep), 4.0 * s);
-
-    // Sprig and tiny flower from the shoulder carpet.
-    queueRoundedRect(state, .{ .x = rect.x + 8.0 * s, .y = rect.y + 12.0 * s + paused_drop, .w = 1.5 * s, .h = 8.0 * s }, color(moss.moss_deep), 0.8 * s);
-    queueRoundedRect(state, .{ .x = rect.x + 4.5 * s, .y = rect.y + 12.0 * s + paused_drop, .w = 5.0 * s, .h = 3.5 * s }, color(moss.moss_lit), 1.8 * s);
-    queueRoundedRect(state, .{ .x = rect.x + 8.5 * s, .y = rect.y + 13.5 * s + paused_drop, .w = 4.0 * s, .h = 3.0 * s }, color(moss.moss_mid), 1.5 * s);
-    queueRoundedRect(state, .{ .x = rect.x + 36.0 * s, .y = rect.y + 15.0 * s + paused_drop, .w = 4.0 * s, .h = 4.0 * s }, color(moss.flower), 2.0 * s);
-    queueRoundedRect(state, .{ .x = rect.x + 37.0 * s, .y = rect.y + 16.0 * s + paused_drop, .w = 2.0 * s, .h = 2.0 * s }, color(moss.flower_core), 1.0 * s);
-
-    // Egg-shaped head with neck, crown moss, ports, and mouth slot.
-    const head_x = rect.x + 14.0 * s + approval_tilt;
-    const head_y = rect.y + 1.0 * s + paused_drop;
-    const neck: palette.Rect = .{ .x = head_x + 6.0 * s, .y = head_y + 17.0 * s, .w = 5.0 * s, .h = 8.0 * s };
-    queueRoundedRect(state, neck, color(moss.body), 2.0 * s);
-    const head: palette.Rect = .{ .x = head_x, .y = head_y, .w = 17.0 * s, .h = 20.0 * s };
-    queueRoundedRect(state, offsetRect(head, 0.0, 2.0 * s), color(moss.body_depth), 8.5 * s);
-    queueCharacterPanel(state, head, color(moss.body), color(moss.outline), 8.5 * s, 1.0 * s);
-    queueRoundedRect(state, .{ .x = head.x - 3.0 * s, .y = head.y - 2.0 * s, .w = 19.0 * s, .h = 8.0 * s }, color(moss.moss_mid), 4.0 * s);
-    queueRoundedRect(state, .{ .x = head.x - 1.0 * s, .y = head.y - 1.0 * s, .w = 7.0 * s, .h = 5.0 * s }, color(moss.moss_lit), 2.5 * s);
-    queueRoundedRect(state, .{ .x = head.x + 11.0 * s, .y = head.y + 1.0 * s, .w = 6.0 * s, .h = 7.0 * s }, color(moss.moss_deep), 3.0 * s);
-
-    const eye_y = head.y + 6.0 * s;
-    const gaze = if (visual.pose == .approval) 1.5 * s else 0.0;
-    inline for (.{ head.x + 3.0 * s, head.x + 9.0 * s }) |eye_x| {
-        if (visual.pose == .paused) {
-            queueRoundedRect(state, .{ .x = eye_x, .y = eye_y + 2.0 * s, .w = 5.5 * s, .h = 2.0 * s }, color(moss.paused_lid), 1.0 * s);
-        } else {
-            const eye: palette.Rect = .{ .x = eye_x, .y = eye_y, .w = 5.5 * s, .h = 5.5 * s };
-            queueCharacterPanel(state, eye, color(moss.port), color(moss.port_ring), 2.75 * s, 1.0 * s);
-            queueRoundedRect(state, .{ .x = eye.x + 1.8 * s + gaze, .y = eye.y + 1.8 * s, .w = 2.0 * s, .h = 2.0 * s }, color(moss.pupil), 1.0 * s);
-        }
-    }
-    queueRoundedRect(state, .{ .x = head.x + 6.0 * s, .y = head.y + 14.5 * s, .w = 5.0 * s, .h = 2.0 * s }, color(moss.seam), 1.0 * s);
-
-    if (visual.show_failure) {
-        queueRoundedRect(state, .{ .x = rect.x - 4.0 * s, .y = rect.y - 2.0 * s, .w = 11.0 * s, .h = 11.0 * s }, color(moss.char_surface), 5.5 * s);
-        queueRoundedRect(state, .{ .x = rect.x - 2.0 * s, .y = rect.y, .w = 7.0 * s, .h = 7.0 * s }, color(moss.danger), 3.5 * s);
-    }
-}
-
-// Curved white supercilium in head-local units: rear low, mid peak, front soft drop —
-// the prototype CSS arc (border-radius brow), not a flat bar.
-fn vireoBrowArcPoints(head: palette.Rect, s: f32) [4]palette.draw.Vec2 {
-    return .{
-        .{ .x = head.x + 5.5 * s, .y = head.y + 5.8 * s },
-        .{ .x = head.x + 10.2 * s, .y = head.y + 3.6 * s },
-        .{ .x = head.x + 16.0 * s, .y = head.y + 3.3 * s },
-        .{ .x = head.x + 22.5 * s, .y = head.y + 4.9 * s },
-    };
-}
-
-// Dark eye-line tracks the same arc a little below the brow ridge.
-fn vireoEyelineArcPoints(head: palette.Rect, s: f32) [4]palette.draw.Vec2 {
-    return .{
-        .{ .x = head.x + 6.0 * s, .y = head.y + 7.2 * s },
-        .{ .x = head.x + 10.6 * s, .y = head.y + 5.4 * s },
-        .{ .x = head.x + 16.2 * s, .y = head.y + 5.2 * s },
-        .{ .x = head.x + 21.8 * s, .y = head.y + 6.6 * s },
-    };
-}
-
-/// Profile faces right. Resting pupil sits viewer-left (toward the user/camera);
-/// approval nudges slightly toward the badge without flipping to a look-away.
-fn vireoPupilOffset(pose: controller.Pose, s: f32) struct { x: f32, y: f32 } {
-    // Eye is 5.5 design units with a 2.2 pupil; geometric center offset is ~1.65.
-    const rest_x = 0.55 * s;
-    const rest_y = 1.55 * s;
-    return switch (pose) {
-        .approval => .{ .x = rest_x + 0.85 * s, .y = rest_y + 0.45 * s },
-        else => .{ .x = rest_x, .y = rest_y },
-    };
-}
-
-fn vireoPupilRect(eye: palette.Rect, pose: controller.Pose, s: f32) palette.Rect {
-    const offset = vireoPupilOffset(pose, s);
-    return .{
-        .x = eye.x + offset.x,
-        .y = eye.y + offset.y,
-        .w = 2.2 * s,
-        .h = 2.2 * s,
-    };
-}
-
-fn queueVireoArc(state: *runtime.AppState, points: [4]palette.draw.Vec2, width: f32, fill: palette.Color) void {
-    queueLine(state, points[0], points[1], width, fill);
-    queueLine(state, points[1], points[2], width, fill);
-    queueLine(state, points[2], points[3], width, fill);
-    // Soft end caps so the stroke reads as a continuous ridge, not three hard joins.
-    const cap = width * 0.55;
-    inline for (.{ points[0], points[3] }) |tip| {
-        queueRoundedRect(state, .{ .x = tip.x - cap, .y = tip.y - cap, .w = cap * 2.0, .h = cap * 2.0 }, fill, cap);
-    }
-}
-
-// Static Vireo side-profile songbird; pose shifts head/tail and the shared failure badge.
-fn renderVireo(state: *runtime.AppState, rect: palette.Rect, visual: controller.VisualState) void {
-    const s = rect.w / 46.0;
-    const vireo = deriveVireoPalette(activeCharacterTheme());
-    const approval_tilt = if (visual.pose == .approval) 1.4 * s else 0.0;
-    const paused_drop = if (visual.pose == .paused) 2.0 * s else 0.0;
-    const tail_droop = if (visual.pose == .paused) 2.0 * s else 0.0;
-
-    // Tail swept back off the perch, then slender body, legs, and wing.
-    const tail: palette.Rect = .{
-        .x = rect.x - 9.0 * s,
-        .y = rect.y + 23.0 * s + tail_droop,
-        .w = 21.0 * s,
-        .h = 5.0 * s,
-    };
-    queueRoundedRect(state, tail, color(vireo.tail), 2.5 * s);
-
-    const body: palette.Rect = .{ .x = rect.x + 5.0 * s, .y = rect.y + 17.0 * s, .w = 33.0 * s, .h = 18.0 * s };
-    queueRoundedRect(state, offsetRect(body, 0.0, 2.0 * s), color(theme.withAlpha(vireo.outline, 40)), 9.0 * s);
-    queueCharacterPanel(state, body, color(vireo.body_back), color(vireo.outline), 9.0 * s, 1.0 * s);
-    queueRoundedRect(state, .{ .x = body.x + 10.0 * s, .y = body.y + 8.0 * s, .w = 20.0 * s, .h = 9.0 * s }, color(vireo.body_breast), 5.0 * s);
-    queueRoundedRect(state, .{ .x = body.x + 13.0 * s, .y = body.y + body.h - 1.0 * s, .w = 1.8 * s, .h = 8.0 * s }, color(vireo.leg), 0.9 * s);
-    queueRoundedRect(state, .{ .x = body.x + body.w - 13.8 * s, .y = body.y + body.h - 1.0 * s, .w = 1.8 * s, .h = 8.0 * s }, color(vireo.leg), 0.9 * s);
-
-    const wing: palette.Rect = .{ .x = body.x + 1.0 * s, .y = body.y + 2.5 * s, .w = 21.0 * s, .h = 10.0 * s };
-    queueRoundedRect(state, wing, color(vireo.wing), 5.0 * s);
-    queueRoundedRect(state, .{ .x = wing.x - 2.0 * s, .y = wing.y + 5.0 * s, .w = 10.0 * s, .h = 4.5 * s }, color(vireo.wingtip), 2.2 * s);
-
-    // Profile head with crown, arched supercilium, red eye, and pointed beak.
-    const head: palette.Rect = .{
-        .x = rect.x + 22.0 * s + approval_tilt,
-        .y = rect.y + 1.0 * s + paused_drop,
-        .w = 24.0 * s,
-        .h = 16.0 * s,
-    };
-    queueCharacterPanel(state, head, color(vireo.head), color(vireo.outline), 7.0 * s, 1.0 * s);
-    queueRoundedRect(state, .{ .x = head.x + 2.0 * s, .y = head.y, .w = 18.0 * s, .h = 6.0 * s }, color(vireo.crown), 4.0 * s);
-    queueVireoArc(state, vireoBrowArcPoints(head, s), 1.55 * s, color(vireo.brow));
-    queueVireoArc(state, vireoEyelineArcPoints(head, s), 1.15 * s, color(vireo.eyeline));
-
-    const eye: palette.Rect = .{ .x = head.x + 14.5 * s, .y = head.y + 6.7 * s, .w = 5.5 * s, .h = if (visual.pose == .paused) 2.5 * s else 5.5 * s };
-    if (visual.pose == .paused) {
-        queueRoundedRect(state, eye, color(vireo.paused_lid), 1.2 * s);
-    } else {
-        queueCharacterPanel(state, eye, color(vireo.eye), color(vireo.brow), 2.75 * s, 1.0 * s);
-        const pupil = vireoPupilRect(eye, visual.pose, s);
-        queueRoundedRect(state, pupil, color(vireo.pupil), 1.1 * s);
-    }
-    queueRoundedRect(state, .{ .x = head.x + head.w - 3.0 * s, .y = head.y + 7.0 * s, .w = 10.0 * s, .h = 3.0 * s }, color(vireo.beak), 1.5 * s);
-
-    if (visual.show_failure) {
-        queueRoundedRect(state, .{ .x = rect.x - 4.0 * s, .y = rect.y - 2.0 * s, .w = 11.0 * s, .h = 11.0 * s }, color(vireo.char_surface), 5.5 * s);
-        queueRoundedRect(state, .{ .x = rect.x - 2.0 * s, .y = rect.y, .w = 7.0 * s, .h = 7.0 * s }, color(vireo.danger), 3.5 * s);
-    }
-}
-
 fn singleLineText(state: *runtime.AppState, text: []const u8) []const u8 {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     var needs_copy = false;
@@ -4407,13 +4879,6 @@ fn queuePanelClipped(state: *runtime.AppState, rect: palette.Rect, fill: palette
     appendPanel(state.allocator, &state.palette_overlay_batch, rect, fill, stroke, radius, width, clip, true) catch |err| log.warn("failed to queue clipped panel: {s}", .{@errorName(err)});
 }
 
-// Sprout is drawn at fractional character units, so its panels stay unsnapped:
-// rounding a sub-pixel-scaled feature would visibly distort the character, and
-// SDF AA renders the fractional edges smoothly.
-fn queueCharacterPanel(state: *runtime.AppState, rect: palette.Rect, fill: palette.Color, stroke: palette.Color, radius: f32, width: f32) void {
-    appendPanel(state.allocator, &state.palette_overlay_batch, rect, fill, stroke, radius, width, null, false) catch |err| log.warn("failed to queue character panel: {s}", .{@errorName(err)});
-}
-
 // Translucent theme washes assumed painter-order compositing over the surface
 // beneath them; panels draw the stroke below the fill, so each layer is
 // pre-flattened to its equivalent opaque color. Visual output is unchanged and
@@ -4522,6 +4987,7 @@ fn testState(allocator: std.mem.Allocator, state: *runtime.AppState) !void {
     state.companion_schedules = .{};
     state.live_voice = .{};
     state.companion_roster = .{};
+    state.companion_sync = .{};
     state.companion_controller.identity.name.set("Juniper");
     state.companion_controller.identity.brain.set("Claude · Opus");
     state.companion_controller.identity.count = 1;
@@ -4533,6 +4999,14 @@ fn testState(allocator: std.mem.Allocator, state: *runtime.AppState) !void {
         project.deinit(allocator);
         return err;
     };
+}
+
+fn countHits(state: *const runtime.AppState, action: controller.HitAction) usize {
+    var count: usize = 0;
+    for (state.companion_controller.hits[0..state.companion_controller.hit_count]) |hit| {
+        if (hit.action == action) count += 1;
+    }
+    return count;
 }
 
 fn deinitTestState(allocator: std.mem.Allocator, state: *runtime.AppState) void {
@@ -4687,8 +5161,8 @@ test "menus register their rows above a dismiss layer" {
     state.companion_controller.roster_row_count = 2;
     state.companion_controller.roster_rows[0] = .{ .active = true };
     state.companion_controller.roster_rows[0].name.set("Juniper");
-    state.companion_controller.roster_rows[1] = .{ .character = .vireo };
-    state.companion_controller.roster_rows[1].name.set("Wren");
+    state.companion_controller.roster_rows[1] = .{ .appearance = .{ .look = .wren } };
+    state.companion_controller.roster_rows[1].name.set("Otto");
     state.companion_controller.identity.count = 2;
     state.companion_controller.openMenu(.companions);
 
@@ -4698,43 +5172,80 @@ test "menus register their rows above a dismiss layer" {
     const row_hit = state.companion_controller.hitEntryAt(layout.rows[1].x + 4.0, layout.rows[1].y + 4.0).?;
     try std.testing.expectEqual(controller.HitAction.menu_select_companion, row_hit.action);
     try std.testing.expectEqual(@as(usize, 1), row_hit.index);
-    const vireo_hit = state.companion_controller.hitEntryAt(layout.characters[2].x + 4.0, layout.characters[2].y + 4.0).?;
-    try std.testing.expectEqual(controller.HitAction.menu_character, vireo_hit.action);
-    try std.testing.expectEqual(app_config.CompanionCharacter.vireo, characterAt(vireo_hit.index).?);
+    try std.testing.expectEqual(controller.HitAction.menu_edit, state.companion_controller.hitAt(layout.edit.x + 4.0, layout.edit.y + 4.0).?);
+    try std.testing.expectEqual(controller.HitAction.menu_new_companion, state.companion_controller.hitAt(layout.new_companion.x + 4.0, layout.new_companion.y + 4.0).?);
     try std.testing.expectEqual(controller.HitAction.menu_remove, state.companion_controller.hitAt(layout.remove.x + 4.0, layout.remove.y + 4.0).?);
     try std.testing.expectEqual(controller.HitAction.menu_dismiss, state.companion_controller.hitAt(5.0, 5.0).?);
+    // Every row and action is a keyboard stop, in visual order.
+    try std.testing.expectEqual(@as(usize, 8), state.companion_controller.sheet.stop_count);
+    try std.testing.expectEqual(controller.HitAction.menu_edit, state.companion_controller.sheet.stops[2].action);
 
     render(&state, 1360.0, 860.0);
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Otto"));
     try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Wren"));
     try std.testing.expect(batchHasText(&state.palette_overlay_batch, "+ New companion"));
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Edit Juniper…"));
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Delete Juniper"));
     try std.testing.expect(batchHasText(&state.palette_overlay_batch, "✎ New conversation"));
 }
 
-test "companion menu lists remembered conversations and routes resume" {
+test "create sheet offers Cubby first and preselected, a name field, brain, and autonomy" {
     const allocator = std.testing.allocator;
     theme.applyTheme(1.0);
     var state: runtime.AppState = undefined;
     try testState(allocator, &state);
     defer deinitTestState(allocator, &state);
+    defer resetNameField(allocator);
     state.companion_controller.show();
     state.companion_controller.settleTransition();
-    state.companion_controller.roster_row_count = 1;
-    state.companion_controller.roster_rows[0] = .{ .active = true };
-    state.companion_controller.roster_rows[0].name.set("Juniper");
-    state.companion_controller.conversation_row_count = 2;
-    state.companion_controller.conversation_rows[0].title.set("ACP review");
-    state.companion_controller.conversation_rows[0].detail.set("claude · haiku");
-    state.companion_controller.conversation_rows[1].title.set("Muse rollout");
-    state.companion_controller.openMenu(.companions);
+    state.companion_controller.frame_width = 1360.0;
+    state.companion_controller.frame_height = 860.0;
+    openCreateSheet(&state);
+    try std.testing.expectEqual(controller.Menu.create, state.companion_controller.menu);
+    try std.testing.expectEqual(companion_roster.Look.cubby, state.companion_controller.sheet.appearance.look);
+    try std.testing.expectEqual(companion_roster.Autonomy.steady, state.companion_controller.sheet.autonomy);
+    try std.testing.expect(state.companion_controller.sheet.focusIs(.sheet_name_field, 0));
+
     const geometry = computeGeometry(&state, 1360.0, 860.0);
     registerHits(&state, geometry);
-    const layout = companionMenuLayout(&state, geometry);
-    const hit = state.companion_controller.hitEntryAt(layout.conversations[1].x + 4.0, layout.conversations[1].y + 4.0).?;
-    try std.testing.expectEqual(controller.HitAction.menu_resume_conversation, hit.action);
-    try std.testing.expectEqual(@as(usize, 1), hit.index);
-    try std.testing.expectEqual(controller.HitAction.menu_new_conversation, state.companion_controller.hitAt(layout.new_conversation.x + 4.0, layout.new_conversation.y + 4.0).?);
+    const sheet = &state.companion_controller.sheet;
+    // Tab order: name, Suggest, looks, brain, autonomy, then Cancel and Create.
+    const expected = [_]controller.HitAction{ .sheet_name_field, .sheet_name_suggest, .sheet_look, .sheet_brain, .sheet_autonomy, .sheet_cancel, .sheet_submit };
+    try std.testing.expectEqual(expected.len, sheet.stop_count);
+    for (expected, sheet.stops[0..sheet.stop_count]) |action, stop| try std.testing.expectEqual(action, stop.action);
+    try std.testing.expectEqual(controller.HitAction.sheet_backdrop, state.companion_controller.hitAt(2.0, 2.0).?);
+    try std.testing.expectEqual(palette.platform.CursorShape.text, systemCursorAt(&state, sheet.stops[0].rect.x + 6.0, sheet.stops[0].rect.y + 6.0).?);
+    try std.testing.expectEqual(palette.platform.CursorShape.pointer, systemCursorAt(&state, sheet.stops[2].rect.x + 6.0, sheet.stops[2].rect.y + 6.0).?);
+
+    // Typing names it; Tab moves to Suggest, arrows on the look grid pick Sprout.
+    try std.testing.expect(handleSheetTextInput(&state, "Juniper"));
+    try std.testing.expectEqualStrings("Juniper", name_field.value());
+    const tab: palette.event.KeyEvent = .{ .key = .tab };
+    try std.testing.expect(handleSheetKeyDown(&state, &tab));
+    try std.testing.expect(handleSheetKeyDown(&state, &tab));
+    try std.testing.expect(sheet.focusIs(.sheet_look, 0));
+    try std.testing.expect(sheet.focus_visible);
+    const right: palette.event.KeyEvent = .{ .key = .right };
+    try std.testing.expect(handleSheetKeyDown(&state, &right));
+    try std.testing.expectEqual(companion_roster.Look.sprout, sheet.appearance.look);
+    const down: palette.event.KeyEvent = .{ .key = .down };
+    try std.testing.expect(handleSheetKeyDown(&state, &down));
+    try std.testing.expectEqual(companion_roster.Look.bolt, sheet.appearance.look);
+
     render(&state, 1360.0, 860.0);
-    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "ACP review"));
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "New companion"));
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Pick a look"));
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Cubby"));
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Meet Juniper →"));
+    try std.testing.expect(!batchHasText(&state.palette_overlay_batch, "Works across"));
+    try expectBatchInsideWindow(&state.palette_overlay_batch, .{ .w = 1360.0, .h = 860.0 });
+
+    // Cancel with companions left just closes the sheet.
+    state.companion_roster.loaded = true;
+    state.companion_roster.count = 1;
+    activateSheetControl(&state, .sheet_cancel, 0);
+    try std.testing.expectEqual(controller.Menu.none, state.companion_controller.menu);
+    try std.testing.expectEqual(controller.Visibility.sidecar_open, state.companion_controller.visibility);
 }
 
 test "measured wrap keeps words whole and bounds line count" {
@@ -4750,11 +5261,11 @@ test "measured wrap keeps words whole and bounds line count" {
     try std.testing.expectEqualStrings("", paragraphs.lines[1]);
 }
 
-test "characters fit their slots without distortion" {
+test "every look fits its slot without distortion" {
     const slot: palette.Rect = .{ .x = 10.0, .y = 20.0, .w = 100.0, .h = 40.0 };
-    inline for (.{ app_config.CompanionCharacter.sprout, .moss, .vireo }) |character| {
-        const rect = characterInSlot(slot, character);
-        const size = fullCharacterSize(character);
+    for (companion_roster.Look.all) |look| {
+        const rect = avatarInSlot(slot, look);
+        const size = avatarSize(look);
         try std.testing.expect(rectInside(rect, slot));
         try std.testing.expectApproxEqAbs(size.w / size.h, rect.w / rect.h, 0.001);
         try std.testing.expectApproxEqAbs(slot.y + slot.h, rect.y + rect.h, 0.001);
@@ -4938,7 +5449,7 @@ test "header plus starts a new conversation and every header control has a toolt
     const cases = .{
         .{ geometry.new_button, "New conversation with Juniper" },
         .{ geometry.close_button, "Minimize" },
-        .{ geometry.name_button, "Switch companion, past conversations, rename, standing orders" },
+        .{ geometry.name_button, "Switch companion, edit Juniper, rename, standing orders" },
     };
     inline for (cases) |case| {
         state.palette_overlay_batch.clear();
@@ -5614,7 +6125,7 @@ test "companion conversation wraps once and re-wraps only when text, width, or s
     try std.testing.expectEqual(misses + 5, companion.wrap_cache_misses);
 }
 
-test "companion menu closes the current or a remembered conversation" {
+test "edit sheet shows Shape only for Cubby, the color row, and the workspace checklist" {
     const allocator = std.testing.allocator;
     theme.applyTheme(1.0);
     var state: runtime.AppState = undefined;
@@ -5622,31 +6133,68 @@ test "companion menu closes the current or a remembered conversation" {
     defer deinitTestState(allocator, &state);
     state.companion_controller.show();
     state.companion_controller.settleTransition();
-    var frame: controller.Frame = .{ .has_thread = true };
-    _ = frame.setOwner("companion-ui", "chat-1");
-    state.companion_controller.setFrame(frame);
-    state.companion_controller.conversation_row_count = 2;
-    state.companion_controller.conversation_rows[0].title.set("ACP review");
-    state.companion_controller.conversation_rows[1].title.set("Muse rollout");
-    state.companion_controller.openMenu(.companions);
+    state.companion_roster.loaded = true;
+    state.companion_roster.count = 1;
+    state.companion_roster.entries[0] = .{ .look = .leo, .scope = .selected };
+    state.companion_roster.entries[0].name.set("Juniper");
+    state.companion_roster.entries[0].scope_workspace_ids[0].set("companion-ui");
+    state.companion_roster.entries[0].scope_workspace_count = 1;
+    state.companion_controller.sheet.workspace_count = 1;
+    state.companion_controller.sheet.workspaces[0].id.set("companion-ui");
+    state.companion_controller.sheet.workspaces[0].label.set("Companion UI");
+    state.companion_controller.openSheet(.edit, state.companion_roster.entries[0].appearance(), .steady);
+    state.companion_controller.sheet.workspace_count = 1;
+    state.companion_controller.sheet.workspaces[0].id.set("companion-ui");
+    state.companion_controller.sheet.workspaces[0].label.set("Companion UI");
     const geometry = computeGeometry(&state, 1360.0, 860.0);
-    registerHits(&state, geometry);
-    const layout = companionMenuLayout(&state, geometry);
-    try std.testing.expect(layout.close_current.w > 0.0);
-    try std.testing.expectEqual(controller.HitAction.menu_close_current_conversation, state.companion_controller.hitAt(layout.close_current.x + 4.0, layout.close_current.y + 4.0).?);
-    const close = layout.conversation_close[1];
-    const hit = state.companion_controller.hitEntryAt(close.x + close.w * 0.5, close.y + close.h * 0.5).?;
-    try std.testing.expectEqual(controller.HitAction.menu_close_conversation, hit.action);
-    try std.testing.expectEqual(@as(usize, 1), hit.index);
-    // The rest of the row still resumes it.
-    try std.testing.expectEqual(controller.HitAction.menu_resume_conversation, state.companion_controller.hitAt(layout.conversations[1].x + 4.0, layout.conversations[1].y + 4.0).?);
-    try std.testing.expect(rectInside(close, layout.conversations[1]));
 
-    // An unstarted conversation can still be dismissed while there is one to return to.
-    state.companion_controller.setFrame(.{});
-    try std.testing.expect(companionMenuLayout(&state, geometry).close_current.w > 0.0);
-    state.companion_controller.conversation_row_count = 0;
-    try std.testing.expectEqual(@as(f32, 0.0), companionMenuLayout(&state, geometry).close_current.w);
+    // Leo: Look, Color, Works across; no Shape tab.
+    registerHits(&state, geometry);
+    try std.testing.expectEqual(@as(usize, 3), countHits(&state, .sheet_tab));
+    render(&state, 1360.0, 860.0);
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Works across"));
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Shapes are only offered for the Cubby look."));
+
+    // Cubby: the Shape tab appears and lists every shape.
+    state.companion_controller.sheet.appearance.look = .cubby;
+    state.companion_controller.sheet.tab = .shape;
+    registerHits(&state, geometry);
+    try std.testing.expectEqual(@as(usize, 4), countHits(&state, .sheet_tab));
+    const shape_hits = countHits(&state, .sheet_shape);
+    try std.testing.expect(shape_hits > 0 and shape_hits <= companion_roster.Shape.all.len);
+    state.palette_overlay_batch.clear();
+    render(&state, 1360.0, 860.0);
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Pentagon"));
+
+    // Color: Auto, Original, 12 swatches, and reset; Auto is labelled as following the theme.
+    state.companion_controller.sheet.tab = .color;
+    state.companion_controller.sheet.scroll_y = 0.0;
+    registerHits(&state, geometry);
+    try std.testing.expectEqual(COLOR_CHOICES, countHits(&state, .sheet_color));
+    try std.testing.expectEqual(@as(usize, 1), countHits(&state, .sheet_color_reset));
+    state.palette_overlay_batch.clear();
+    render(&state, 1360.0, 860.0);
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Auto · follows theme"));
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Reset to default (Auto)"));
+    state.app_config.companion_match_theme_colors = false;
+    state.palette_overlay_batch.clear();
+    render(&state, 1360.0, 860.0);
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Auto · Original (theme matching off)"));
+
+    // Works across: the two choices and one checkbox per workspace, each a stop.
+    state.companion_controller.sheet.tab = .reach;
+    registerHits(&state, geometry);
+    const sheet = &state.companion_controller.sheet;
+    var checkbox_stop = false;
+    for (sheet.stops[0..sheet.stop_count]) |stop| {
+        if (stop.action == .sheet_scope_workspace and stop.index == 0) checkbox_stop = true;
+    }
+    try std.testing.expect(checkbox_stop);
+    state.palette_overlay_batch.clear();
+    render(&state, 1360.0, 860.0);
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "All workspaces (new ones too)"));
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Companion UI"));
+    try expectBatchInsideWindow(&state.palette_overlay_batch, .{ .w = 1360.0, .h = 860.0 });
 }
 
 test "live call pill shows a failed call's reason with a dismiss, and the voice popover stays inside the window" {

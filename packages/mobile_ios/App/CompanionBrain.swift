@@ -15,12 +15,11 @@ struct CompanionBrainScreen: View {
     @State private var confirming = false
     @State private var message: String?
 
-    private var active: RosterEntry? { model.active }
+    private var active: CompanionRow? { model.active }
     private var conversation: (workspace: String, thread: String)? { model.conversation }
     private var home: String? {
         if let conversation { return conversation.workspace }
-        if let home = active?.home_workspace_id, !home.isEmpty { return home }
-        return model.defaultHome
+        return mostRecentOpenWorkspace(browse.state.workspaces?.items ?? [])?.workspace_id
     }
     private var summary: ThreadSummary? {
         guard let conversation else { return nil }
@@ -239,7 +238,6 @@ struct CompanionBrainScreen: View {
     }
 
     private func saveRoster(provider: String, model modelID: String) async {
-        guard let id = active?.id else { return }
-        await model.update { $0.setBrain(id, provider: provider, model: modelID) }
+        await model.saveBrain(provider: provider, model: modelID)
     }
 }

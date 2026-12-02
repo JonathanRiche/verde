@@ -70,10 +70,10 @@ test {
     _ = @import("ui/font_faces.zig");
     _ = @import("ui/fuzzy_match.zig");
     _ = @import("ui/companion.zig");
+    _ = @import("ui/companion_art.zig");
     _ = @import("state/companion_controller.zig");
     _ = @import("state/linked_chats_controller.zig");
     _ = @import("state/companion_roster.zig");
-    _ = @import("state/companion_persona.zig");
     _ = @import("state/companion_sync.zig");
     _ = @import("state/schedules_sync.zig");
     _ = @import("state/live_voice_controller.zig");

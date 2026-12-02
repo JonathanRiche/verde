@@ -1353,14 +1353,72 @@ data class EventCompanionRefresh(
 ) : Event()
 
 @Serializable
-@SerialName("companion_save")
-data class EventCompanionSave(
+@SerialName("companion_create")
+data class EventCompanionCreate(
     val `api_version`: Long = 1,
     val `now_ms`: Long,
     val `wall_time_ms`: Long,
     val `intent_id`: String,
-    val `roster`: CompanionRoster,
-    val `expected_revision`: String,
+    val `name`: String,
+    val `look`: String? = null,
+    val `shape`: String? = null,
+    val `color`: String? = null,
+    val `autonomy`: String? = null,
+    val `provider`: String? = null,
+    val `model`: String? = null,
+    val `orders`: String? = null,
+) : Event()
+
+@Serializable
+@SerialName("companion_update")
+data class EventCompanionUpdate(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `id`: String,
+    val `revision`: Long? = null,
+    val `name`: String? = null,
+    val `look`: String? = null,
+    val `shape`: String? = null,
+    val `color`: String? = null,
+    val `scope`: String? = null,
+    val `scope_workspace_ids`: List<String>? = null,
+    val `autonomy`: String? = null,
+    val `provider`: String? = null,
+    val `model`: String? = null,
+    val `orders`: String? = null,
+    val `sort_index`: Long? = null,
+) : Event()
+
+@Serializable
+@SerialName("companion_delete")
+data class EventCompanionDelete(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `id`: String,
+) : Event()
+
+@Serializable
+@SerialName("companion_set_active")
+data class EventCompanionSetActive(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `id`: String,
+) : Event()
+
+@Serializable
+@SerialName("companion_new_conversation")
+data class EventCompanionNewConversation(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `id`: String,
 ) : Event()
 
 @Serializable
@@ -2779,25 +2837,74 @@ data class ExplorerFileQuery(
 )
 
 @Serializable
-data class CompanionPastConversation(
-    val `thread_id`: String,
-    val `title`: String = "",
-    val `provider`: String = "",
-    val `model`: String = "",
-    val `ended_at_ms`: Long = 0,
-)
+enum class CompanionLook {
+    `cubby`,
+    `sprout`,
+    `moss`,
+    `wren`,
+    `cap`,
+    `bloom`,
+    `bolt`,
+    `leo`,
+    `pup`,
+}
+
+@Serializable
+enum class CompanionShape {
+    `cube`,
+    `circle`,
+    `blob`,
+    `square`,
+    `sparkle`,
+    `clover`,
+    `heart`,
+    `flower`,
+    `drop`,
+    `pill`,
+    `triangle`,
+    `house`,
+    `cog`,
+    `hexagon`,
+}
+
+@Serializable
+enum class CompanionScope {
+    `all`,
+    `selected`,
+}
+
+@Serializable
+enum class CompanionAutonomy {
+    `careful`,
+    `steady`,
+    `autonomous`,
+}
+
+@Serializable
+enum class CompanionKeyRole {
+    `accent`,
+    `warning`,
+    `danger`,
+}
 
 @Serializable
 data class CompanionEntry(
     val `id`: String,
-    val `name`: String,
-    val `character`: String = "sprout",
-    val `home_workspace_id`: String = "",
-    val `thread_id`: String = "",
+    val `name`: String = "",
+    val `look`: CompanionLook = CompanionLook.`cubby`,
+    val `shape`: CompanionShape = CompanionShape.`cube`,
+    val `color`: String = "auto",
+    val `scope`: CompanionScope = CompanionScope.`all`,
+    val `scope_workspace_ids`: List<String> = emptyList(),
+    val `autonomy`: CompanionAutonomy = CompanionAutonomy.`steady`,
     val `provider`: String = "",
     val `model`: String = "",
+    val `thread_id`: String = "",
+    val `workspace_id`: String = "",
     val `orders`: String = "",
-    val `history`: List<CompanionPastConversation> = emptyList(),
+    val `sort_index`: Long = 0,
+    val `created_at_ms`: Long = 0,
+    val `updated_at_ms`: Long = 0,
 )
 
 @Serializable
@@ -2810,10 +2917,9 @@ data class CompanionBrainSwitch(
 )
 
 @Serializable
-data class CompanionRoster(
-    val `version`: Long = 1,
-    val `active_id`: String = "",
-    val `companions`: List<CompanionEntry> = emptyList(),
+data class CompanionCreated(
+    val `intent_id`: String,
+    val `companion_id`: String,
 )
 
 @Serializable
@@ -2847,8 +2953,11 @@ data class CompanionView(
     val `saving`: Boolean = false,
     val `supported`: Boolean = true,
     val `can_edit`: Boolean = false,
-    val `revision`: String = "0",
-    val `roster`: CompanionRoster,
+    val `revision`: Long = 0,
+    val `active_id`: String = "",
+    val `companions`: List<CompanionEntry> = emptyList(),
+    val `busy_ids`: List<String> = emptyList(),
+    val `last_created`: CompanionCreated? = null,
     val `crew`: CompanionCrew,
     val `brain_switch`: CompanionBrainSwitch? = null,
     val `error`: LocalError? = null,
@@ -2869,6 +2978,42 @@ data class CompanionTranscriptMessage(
     val `author`: String = "",
     val `body`: String,
     val `created_at_ms`: Long = 0,
+)
+
+@Serializable
+data class CompanionLookInfo(
+    val `id`: CompanionLook,
+    val `label`: String,
+    val `key_role`: CompanionKeyRole,
+)
+
+@Serializable
+data class CompanionShapeInfo(
+    val `id`: CompanionShape,
+    val `label`: String,
+)
+
+@Serializable
+data class CompanionCatalog(
+    val `looks`: List<CompanionLookInfo>,
+    val `shapes`: List<CompanionShapeInfo>,
+    val `autonomy`: List<CompanionAutonomy>,
+    val `default_look`: CompanionLook = CompanionLook.`cubby`,
+    val `default_shape`: CompanionShape = CompanionShape.`cube`,
+    val `default_color`: String = "auto",
+    val `default_scope`: CompanionScope = CompanionScope.`all`,
+    val `default_autonomy`: CompanionAutonomy = CompanionAutonomy.`steady`,
+    val `max_companions`: Long = 8,
+    val `max_name_bytes`: Long = 32,
+    val `max_orders_bytes`: Long = 1024,
+)
+
+@Serializable
+data class CompanionCatalogQuery(
+    val `api_version`: Long,
+    val `revision`: String,
+    val `data`: CompanionCatalog?,
+    val `error`: LocalError?,
 )
 
 @Serializable
@@ -2973,7 +3118,7 @@ data class VoiceTool(
 data class VoiceSessionCompanion(
     val `id`: String = "",
     val `name`: String = "",
-    val `home_workspace_id`: String = "",
+    val `workspace_id`: String = "",
     val `thread_id`: String = "",
 )
 

@@ -44,11 +44,11 @@ const connect_lifecycle = @import("../daemon/connect_lifecycle.zig");
 const connect_store = @import("../daemon/connect_store.zig");
 const chat_links = @import("../daemon/chat_links.zig");
 const companions = @import("../daemon/companions.zig");
+const companion_log = @import("../daemon/companion_log.zig");
 const schedules = @import("../daemon/schedules.zig");
 const voice = @import("../daemon/voice.zig");
 const provider_usage = @import("../daemon/provider_usage.zig");
 const attachment_store = @import("../daemon/attachment_store.zig");
-const companion_roster = @import("../state/companion_roster.zig");
 const browser_history = @import("../daemon/browser_history.zig");
 const daemon_store = @import("../daemon/store.zig");
 const daemon_runtime_identity = @import("../daemon/runtime_identity.zig");
@@ -2938,7 +2938,7 @@ pub const Daemon = struct {
         if (std.mem.startsWith(u8, method, "browser.history.")) return try browserHistoryResponse(self, id_value, method, params);
         if (std.mem.eql(u8, method, "companion.brain.switch")) return try companionBrainSwitchResponse(self, id_value, params);
         if (std.mem.eql(u8, method, attachment_store.METHOD_READ)) return try chatAttachmentReadResponse(self, id_value, params);
-        if (std.mem.startsWith(u8, method, "companion.roster.")) return try companionRosterResponse(self, id_value, method, params);
+        if (isCompanionMethod(method)) return try companionResponse(self, id_value, method, params);
         if (std.mem.startsWith(u8, method, "schedule.")) return try scheduleResponse(self, id_value, method, params);
         if (std.mem.startsWith(u8, method, "voice.")) return try voiceResponse(self, id_value, method, params);
         if (std.mem.eql(u8, method, "chat.turn.start")) return try self.chatTurnStartResponse(id_value, params);
@@ -7686,6 +7686,13 @@ pub const Daemon = struct {
             link_id = (chat_links.linkId(conn, arena, parent_workspace_id, parent_thread_id, workspace_id, child_id) catch
                 return try storeErrorResponse(self.allocator, id_value, error.StoreUnavailable)) orelse
                 return try storeErrorResponse(self.allocator, id_value, error.Internal);
+            if (created) logCompanionThreadActivity(self, svc, parent_workspace_id, parent_thread_id, .{
+                .ts_ms = nowMs(),
+                .kind = .chat_opened,
+                .summary = title_param orelse "New Chat",
+                .thread_id = child_id,
+                .workspace_id = workspace_id,
+            });
         }
 
         var turn_id: ?[]const u8 = null;
@@ -11333,6 +11340,12 @@ fn maybeInitStoreService(daemon: *Daemon) !void {
     // rolls back before any client can see the store.
     rewindOpenStore(daemon, service, effective_dir.path);
 
+    // Clients that cached v1 companions re-list after the one-time reset.
+    // Read before publishing: afterwards the conn needs the service mutex.
+    if (service.store.companions_v2_reset) {
+        daemon.appendJournalEntry(.companions, "*", null, .{ .store = service.store.storeRevision() catch 0 });
+    }
+
     lockDaemon(daemon);
     daemon.store_service = service;
     daemon.mutex.unlock();
@@ -11791,6 +11804,15 @@ fn commitChatTurnDurable(daemon: *Daemon, turn: *ChatTurn) !void {
         try service.store.conn.exec("update chat_deliveries set delivered=1 where delivered=0 and link_id in (select link_id from chat_links where coalesce(parent_workspace_id,workspace_id)=? and parent_thread_id=?)", .{ workspace_id, local_thread_id });
         try service.store.conn.exec("update chat_links set delivery_enabled=0 where coalesce(parent_workspace_id,workspace_id)=? and parent_thread_id=?", .{ workspace_id, local_thread_id });
     }
+
+    if (chatTurnStatusIsTerminal(status)) logCompanionTurnOutcome(daemon, service, arena, .{
+        .turn_id = turn_id,
+        .workspace_id = workspace_id,
+        .thread_id = local_thread_id,
+        .status = @tagName(status),
+        .failed = status == .failed,
+        .summary = error_message orelse finalAssistantReply(messages, reply_text),
+    });
 
     // 4. Publish revision on the turn after the receipt. The store service
     // mutex is still held here (defer releases at fn exit); store→turn nesting
@@ -15646,65 +15668,195 @@ fn resolveChatExecutionRoute(
 /// the GUI address-bar suggestions. Serves unlocked; SQLite work runs under
 /// the store mutex with `in_flight` pinned so shutdown drains it like
 /// chat.links, and mutations respect the drain flag.
-/// `companion.roster.get` → {revision, roster}; `companion.roster.put`
-/// {roster, expected_revision?} → {revision}. A stale expected revision
-/// answers `conflict` so concurrent editors re-read instead of overwriting.
-fn companionRosterResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u8, params: std.json.Value) ![]u8 {
+/// `companion.list|create|update|delete|set_active` (see daemon/companions.zig).
+/// Every mutation bumps the companions revision and publishes topic
+/// `companions` so clients re-read `companion.list`; the companion's thread
+/// and the Companions workspace publish their own `chat.thread`/`workspace`
+/// entries through the store commit hook.
+fn companionResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u8, params: std.json.Value) ![]u8 {
     const allocator = daemon.allocator;
-    const is_get = std.mem.eql(u8, method, companions.METHOD_GET);
-    const is_put = std.mem.eql(u8, method, companions.METHOD_PUT);
-    if (!is_get and !is_put) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_UNKNOWN_METHOD, "unknown companion method");
+    const Kind = enum { list, create, update, delete, set_active, new_conversation };
+    const kind: Kind = if (std.mem.eql(u8, method, companions.METHOD_LIST))
+        .list
+    else if (std.mem.eql(u8, method, companions.METHOD_CREATE))
+        .create
+    else if (std.mem.eql(u8, method, companions.METHOD_UPDATE))
+        .update
+    else if (std.mem.eql(u8, method, companions.METHOD_DELETE))
+        .delete
+    else if (std.mem.eql(u8, method, companions.METHOD_SET_ACTIVE))
+        .set_active
+    else if (std.mem.eql(u8, method, companions.METHOD_NEW_CONVERSATION))
+        .new_conversation
+    else
+        return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_UNKNOWN_METHOD, "unknown companion method");
     lockDaemon(daemon);
     const service = daemon.store_service;
     if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
     const accepting = daemon.accepting_mutations;
+    const pref_path = allocator.dupe(u8, daemon.pref_path) catch {
+        daemon.mutex.unlock();
+        if (service) |svc| _ = svc.in_flight.fetchSub(1, .monotonic);
+        return error.OutOfMemory;
+    };
     daemon.mutex.unlock();
+    defer allocator.free(pref_path);
     const svc = service orelse return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_STORE_UNAVAILABLE, "store is unavailable");
     defer _ = svc.in_flight.fetchSub(1, .monotonic);
-    if (is_put and !accepting) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_STATE, "daemon is preparing shutdown and is not accepting mutations");
+    if (kind != .list and !accepting) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_STATE, "daemon is preparing shutdown and is not accepting mutations");
 
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var writer: std.Io.Writer.Allocating = .init(allocator);
-    defer writer.deinit();
-    var s: std.json.Stringify = .{ .writer = &writer.writer };
-    if (is_get) {
-        const snapshot = blk: {
-            lockStoreService(svc);
-            defer svc.mutex.unlock();
-            break :blk companions.get(svc.store.conn, arena) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return try storeErrorResponse(allocator, id_value, error.StoreUnavailable),
+    const io = std.Io.Threaded.global_single_threaded.io();
+    switch (kind) {
+        .list => {
+            const listing = blk: {
+                lockStoreService(svc);
+                defer svc.mutex.unlock();
+                break :blk companions.list(svc.store.conn, arena) catch |err| return try companionErrorResponse(allocator, id_value, err);
             };
-        };
-        const roster = std.json.parseFromSliceLeaky(std.json.Value, arena, snapshot.json, .{}) catch
-            return try storeErrorResponse(allocator, id_value, error.Internal);
-        try beginOk(&s, id_value);
-        try s.objectField("result");
-        try s.write(.{ .revision = snapshot.revision, .roster = roster });
-        try s.endObject();
-        return writer.toOwnedSlice();
+            return try okValueResponse(allocator, id_value, listing);
+        },
+        .create => {
+            const request = companions.parseCreate(params) catch |err| return try companionErrorResponse(allocator, id_value, err);
+            if (request.provider) |provider| {
+                if (provider.len > 0 and parseEnum(harness.Provider, provider) == null) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid provider");
+            }
+            const brain = companionThreadBrain(daemon, arena, request.provider orelse "", request.model orelse "");
+            const created = blk: {
+                // Serializes with workspace.close like other daemon-made chats.
+                daemon.workspace_lifecycle_mutex.lock();
+                defer daemon.workspace_lifecycle_mutex.unlock();
+                lockStoreService(svc);
+                defer svc.mutex.unlock();
+                break :blk companions.create(&svc.store, io, arena, pref_path, request, brain, nowMs()) catch |err| return try companionErrorResponse(allocator, id_value, err);
+            };
+            daemon.appendJournalEntry(.companions, created.companion.id, null, .{ .store = created.store_revision });
+            return try okValueResponse(allocator, id_value, .{ .revision = created.revision, .companion = created.companion });
+        },
+        .update => {
+            const request = companions.parseUpdate(arena, params) catch |err| return try companionErrorResponse(allocator, id_value, err);
+            if (request.provider) |provider| {
+                if (provider.len > 0 and parseEnum(harness.Provider, provider) == null) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid provider");
+            }
+            var thread_revision: ?u64 = null;
+            const updated, const store_revision = blk: {
+                lockStoreService(svc);
+                defer svc.mutex.unlock();
+                const result = companions.update(svc.store.conn, arena, request, nowMs()) catch |err| return try companionErrorResponse(allocator, id_value, err);
+                // The thread carries the companion's name as its title.
+                if (request.name != null and result.companion.thread_id.len > 0) {
+                    thread_revision = svc.store.setThreadTitle(companions.HOME_WORKSPACE_ID, result.companion.thread_id, result.companion.name) catch null;
+                }
+                break :blk .{ result, thread_revision orelse (svc.store.storeRevision() catch 0) };
+            };
+            if (thread_revision) |revision| daemon.appendJournalEntry(.chat_thread, updated.companion.thread_id, companions.HOME_WORKSPACE_ID, .{ .store = revision });
+            daemon.appendJournalEntry(.companions, updated.companion.id, null, .{ .store = store_revision });
+            return try okValueResponse(allocator, id_value, .{ .revision = updated.revision, .companion = updated.companion });
+        },
+        .delete => {
+            const id = companions.parseId(params) catch |err| return try companionErrorResponse(allocator, id_value, err);
+            const thread_id = blk: {
+                lockStoreService(svc);
+                defer svc.mutex.unlock();
+                const found = (companions.find(svc.store.conn, arena, id) catch |err| return try companionErrorResponse(allocator, id_value, err)) orelse
+                    return try companionErrorResponse(allocator, id_value, error.NotFound);
+                break :blk found.thread_id;
+            };
+            if (thread_id.len > 0 and threadTurnBusy(daemon, companions.HOME_WORKSPACE_ID, thread_id)) {
+                return try errorResponseAlloc(allocator, id_value, "companion_busy", "stop the companion's current turn before deleting it");
+            }
+            const deleted, const store_revision = blk: {
+                lockStoreService(svc);
+                defer svc.mutex.unlock();
+                const result = companions.delete(&svc.store, io, arena, pref_path, id) catch |err| return try companionErrorResponse(allocator, id_value, err);
+                break :blk .{ result, result.store_revision orelse (svc.store.storeRevision() catch 0) };
+            };
+            daemon.appendJournalEntry(.companions, id, null, .{ .store = store_revision });
+            return try okValueResponse(allocator, id_value, .{ .revision = deleted.revision });
+        },
+        .set_active => {
+            const id = companions.parseId(params) catch |err| return try companionErrorResponse(allocator, id_value, err);
+            const revision, const store_revision = blk: {
+                lockStoreService(svc);
+                defer svc.mutex.unlock();
+                const next = companions.setActive(svc.store.conn, id) catch |err| return try companionErrorResponse(allocator, id_value, err);
+                break :blk .{ next, svc.store.storeRevision() catch 0 };
+            };
+            daemon.appendJournalEntry(.companions, id, null, .{ .store = store_revision });
+            return try okValueResponse(allocator, id_value, .{ .revision = revision, .active_id = id });
+        },
+        .new_conversation => {
+            const id = companions.parseId(params) catch |err| return try companionErrorResponse(allocator, id_value, err);
+            const current = blk: {
+                lockStoreService(svc);
+                defer svc.mutex.unlock();
+                break :blk (companions.find(svc.store.conn, arena, id) catch |err| return try companionErrorResponse(allocator, id_value, err)) orelse
+                    return try companionErrorResponse(allocator, id_value, error.NotFound);
+            };
+            if (current.thread_id.len > 0 and threadTurnBusy(daemon, companions.HOME_WORKSPACE_ID, current.thread_id)) {
+                return try errorResponseAlloc(allocator, id_value, "companion_busy", "wait for the companion's current turn to finish");
+            }
+            const brain = companionThreadBrain(daemon, arena, current.provider, current.model);
+            const created = blk: {
+                daemon.workspace_lifecycle_mutex.lock();
+                defer daemon.workspace_lifecycle_mutex.unlock();
+                lockStoreService(svc);
+                defer svc.mutex.unlock();
+                break :blk companions.newConversation(&svc.store, io, arena, pref_path, id, brain, nowMs()) catch |err| return try companionErrorResponse(allocator, id_value, err);
+            };
+            daemon.appendJournalEntry(.companions, id, null, .{ .store = created.store_revision });
+            return try okValueResponse(allocator, id_value, .{ .revision = created.revision, .companion = created.companion });
+        },
     }
-    if (params != .object) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "companion.roster.put params must be an object");
-    const roster_value = params.object.get("roster") orelse return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "companion.roster.put requires roster");
-    const roster_json = try std.json.Stringify.valueAlloc(arena, roster_value, .{});
-    const expected = jsonI64(params.object.get("expected_revision") orelse .null);
-    const revision = blk: {
-        lockStoreService(svc);
-        defer svc.mutex.unlock();
-        break :blk companions.put(svc.store.conn, arena, roster_json, expected) catch |err| switch (err) {
-            error.InvalidParams => return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid companion roster"),
-            error.Conflict => return try errorResponseAlloc(allocator, id_value, "conflict", "companion roster changed; re-read and retry"),
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return try storeErrorResponse(allocator, id_value, error.StoreUnavailable),
+}
+
+fn isCompanionMethod(method: []const u8) bool {
+    for ([_][]const u8{ companions.METHOD_LIST, companions.METHOD_CREATE, companions.METHOD_UPDATE, companions.METHOD_DELETE, companions.METHOD_SET_ACTIVE, companions.METHOD_NEW_CONVERSATION }) |name| {
+        if (std.mem.eql(u8, method, name)) return true;
+    }
+    return false;
+}
+
+fn companionErrorResponse(allocator: std.mem.Allocator, id_value: std.json.Value, err: anyerror) ![]u8 {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    if (companions.errorCode(err)) |code| {
+        const message = switch (err) {
+            error.InvalidName => "name must be 1 to 32 characters",
+            error.DuplicateName => "another companion already has that name",
+            error.TooManyCompanions => "you already have eight companions",
+            error.InvalidLook => "unknown look",
+            error.InvalidShape => "unknown shape",
+            error.InvalidColor => "color must be auto, original, or #rrggbb",
+            error.InvalidScope => "scope must be all, or selected with known workspaces",
+            error.NotFound => "companion not found",
+            error.StaleRevision => "companions changed; re-read and retry",
+            else => "invalid companion params",
         };
+        return try errorResponseAlloc(allocator, id_value, code, message);
+    }
+    log.warn("companion request failed: {s}", .{@errorName(err)});
+    const store_err: daemon_store.StoreError = switch (err) {
+        error.StoreBusy => error.StoreBusy,
+        error.StoreCorrupt => error.StoreCorrupt,
+        else => error.StoreUnavailable,
     };
-    try beginOk(&s, id_value);
-    try s.objectField("result");
-    try s.write(.{ .revision = revision });
-    try s.endObject();
-    return writer.toOwnedSlice();
+    return try storeErrorResponse(allocator, id_value, store_err);
+}
+
+/// Brain for a new companion thread: the companion's own provider/model, or
+/// the new-chat default when it has none.
+fn companionThreadBrain(daemon: *Daemon, arena: std.mem.Allocator, provider: []const u8, model: []const u8) companions.ThreadBrain {
+    if (provider.len > 0) return .{ .provider = provider, .model = if (model.len > 0) model else null };
+    daemon.config_mutex.lock();
+    defer daemon.config_mutex.unlock();
+    var config = app_config.loadAppConfig(arena) catch return .{ .provider = "codex" };
+    const chosen = config.nextChatProvider();
+    const default_model = config.newChatDefault(chosen).model;
+    const owned_model = if (default_model) |value| arena.dupe(u8, value) catch null else null;
+    config.deinit(arena);
+    return .{ .provider = @tagName(chosen), .model = owned_model };
 }
 
 // ---- scheduled tasks ----------------------------------------------------------
@@ -15926,7 +16078,7 @@ fn fireScheduleRun(daemon: *Daemon, arena: std.mem.Allocator, svc: *StoreService
             std.Io.Threaded.global_single_threaded.io().random(&random_bytes);
             const minted = try std.fmt.allocPrint(arena, "schedule-thread-{d}-{s}", .{ nowMs(), std.fmt.bytesToHex(random_bytes, .lower) });
             if (try openScheduleChat(daemon, arena, svc, schedule, run_id, target.provider, target.model, minted)) |failure| {
-                return finishScheduleRun(svc, schedule, run_id, .{ .status = "failed", .err = failure }, null);
+                return finishScheduleRun(daemon, svc, schedule, run_id, .{ .status = "failed", .err = failure }, null);
             }
             break :blk minted;
         },
@@ -15938,14 +16090,14 @@ fn fireScheduleRun(daemon: *Daemon, arena: std.mem.Allocator, svc: *StoreService
         .refusal = &refusal,
     }) catch |err| {
         log.warn("scheduled task delivery failed id={s}: {s}", .{ schedule.id, @errorName(err) });
-        return finishScheduleRun(svc, schedule, run_id, .{ .status = "failed", .err = @errorName(err), .thread_id = thread_id }, null);
+        return finishScheduleRun(daemon, svc, schedule, run_id, .{ .status = "failed", .err = @errorName(err), .thread_id = thread_id }, null);
     };
     return switch (outcome) {
-        .started, .already_started => finishScheduleRun(svc, schedule, run_id, .{
+        .started, .already_started => finishScheduleRun(daemon, svc, schedule, run_id, .{
             .status = if (schedule.pending_late) "late" else "ok",
             .thread_id = thread_id,
         }, run_id),
-        .steered => |turn_id| finishScheduleRun(svc, schedule, run_id, .{ .status = "queued", .thread_id = thread_id }, turn_id),
+        .steered => |turn_id| finishScheduleRun(daemon, svc, schedule, run_id, .{ .status = "queued", .thread_id = thread_id }, turn_id),
         .deferred => blk: {
             // Busy with a turn that cannot take a follow-up now: keep the run
             // pending; the next tick starts it once the chat is idle.
@@ -15955,7 +16107,7 @@ fn fireScheduleRun(daemon: *Daemon, arena: std.mem.Allocator, svc: *StoreService
                 try schedules.markWaiting(svc.store.conn, schedule.id, run_id, thread_id);
                 break :blk .{ .status = "queued", .thread_id = thread_id };
             }
-            break :blk finishScheduleRun(svc, schedule, run_id, .{
+            break :blk finishScheduleRun(daemon, svc, schedule, run_id, .{
                 .status = "failed",
                 .err = refusal orelse "the target chat could not start a turn; it may be archived or deleted",
                 .thread_id = thread_id,
@@ -15964,10 +16116,41 @@ fn fireScheduleRun(daemon: *Daemon, arena: std.mem.Allocator, svc: *StoreService
     };
 }
 
-fn finishScheduleRun(svc: *StoreService, schedule: schedules.Schedule, run_id: []const u8, result: schedules.RunResult, turn_id: ?[]const u8) !ScheduleFire {
+/// A routine run that reports to (or targets) a companion's thread is
+/// logged as that companion's `routine_run`. Caller holds the store mutex.
+fn logCompanionRoutineRun(daemon: *Daemon, svc: *StoreService, schedule: schedules.Schedule, result: schedules.RunResult) void {
+    var arena_state = std.heap.ArenaAllocator.init(daemon.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const conn = svc.store.conn;
+    const parent_workspace = schedule.parent_workspace_id orelse schedule.target.workspaceId();
+    const id = blk: {
+        if (schedule.parent_thread_id) |parent| {
+            if (companions.idForThread(conn, arena, parent_workspace, parent) catch null) |found| break :blk found;
+        }
+        switch (schedule.target) {
+            .thread => |target| if (companions.idForThread(conn, arena, target.workspace_id, target.thread_id) catch null) |found| break :blk found,
+            .new_chat => {},
+        }
+        return;
+    };
+    const summary = if (result.err) |err| std.fmt.allocPrint(arena, "{s}: {s}", .{ schedule.name, err }) catch schedule.name else schedule.name;
+    writeCompanionActivity(daemon, id, .{
+        .ts_ms = nowMs(),
+        .kind = .routine_run,
+        .summary = summary,
+        .routine_id = schedule.id,
+        .thread_id = result.thread_id,
+        .workspace_id = schedule.target.workspaceId(),
+        .outcome = result.status,
+    });
+}
+
+fn finishScheduleRun(daemon: *Daemon, svc: *StoreService, schedule: schedules.Schedule, run_id: []const u8, result: schedules.RunResult, turn_id: ?[]const u8) !ScheduleFire {
     lockStoreService(svc);
     defer svc.mutex.unlock();
     try schedules.finishRun(svc.store.conn, schedule.id, run_id, result, nowMs());
+    logCompanionRoutineRun(daemon, svc, schedule, result);
     return .{ .status = result.status, .thread_id = result.thread_id, .turn_id = turn_id };
 }
 
@@ -16171,7 +16354,7 @@ fn voiceResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u8, 
     var tagline: []const u8 = "";
     var orders: []const u8 = "";
     var companion_id: []const u8 = "";
-    var home_workspace_id: []const u8 = "";
+    var workspace_id: []const u8 = "";
     var thread_id: []const u8 = "";
     var recent_context: []const u8 = "{}";
     {
@@ -16181,31 +16364,17 @@ fn voiceResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u8, 
         daemon.mutex.unlock();
         if (service) |svc| {
             defer _ = svc.in_flight.fetchSub(1, .monotonic);
-            const snapshot = blk: {
-                lockStoreService(svc);
-                defer svc.mutex.unlock();
-                break :blk companions.get(svc.store.conn, arena) catch null;
-            };
-            if (snapshot) |snap| {
-                var roster = companion_roster.init();
-                if (roster.parse(arena, snap.json)) |_| {
-                    const wanted = jsonString(fields.get("companion_id") orelse .null);
-                    var chosen: ?*const companion_roster.Companion = roster.activeConst();
-                    if (wanted) |id| for (roster.items()) |*entry| {
-                        if (entry.id.eql(id)) chosen = entry;
-                    };
-                    if (chosen) |entry| {
-                        name = try arena.dupe(u8, entry.name.slice());
-                        tagline = companion_roster.characterTagline(entry.character);
-                        orders = try arena.dupe(u8, entry.orders.slice());
-                        companion_id = try arena.dupe(u8, entry.id.slice());
-                        home_workspace_id = try arena.dupe(u8, entry.home_workspace_id.slice());
-                        thread_id = try arena.dupe(u8, entry.thread_id.slice());
-                        lockStoreService(svc);
-                        recent_context = companions.voiceContextAlloc(svc.store.conn, arena, home_workspace_id, thread_id) catch "{}";
-                        svc.mutex.unlock();
-                    }
-                } else |_| {}
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            const wanted = jsonString(fields.get("companion_id") orelse .null);
+            if (companions.findOrActive(svc.store.conn, arena, wanted) catch null) |entry| {
+                name = entry.name;
+                tagline = companions.autonomyTagline(entry.autonomy);
+                orders = entry.orders;
+                companion_id = entry.id;
+                workspace_id = entry.workspace_id;
+                thread_id = entry.thread_id;
+                recent_context = companions.voiceContextAlloc(svc.store.conn, arena, workspace_id, thread_id) catch "{}";
             }
         }
     }
@@ -16240,7 +16409,7 @@ fn voiceResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u8, 
         .auth = session.auth,
         .instructions = instructions,
         .tools = tools,
-        .companion = .{ .id = companion_id, .name = name, .home_workspace_id = home_workspace_id, .thread_id = thread_id },
+        .companion = .{ .id = companion_id, .name = name, .workspace_id = workspace_id, .thread_id = thread_id },
     });
     try s.endObject();
     return writer.toOwnedSlice();
@@ -16410,11 +16579,12 @@ fn brainSwitchWorker(job: *BrainSwitchJob) void {
 fn performBrainSwitch(daemon: *Daemon, svc: *StoreService, arena: std.mem.Allocator, job: *const BrainSwitchJob, brief: []const u8) !void {
     const now = nowMs();
     var revision: u64 = 0;
+    var companions_revision: ?i64 = null;
     {
         lockStoreService(svc);
         defer svc.mutex.unlock();
         revision = try svc.store.setThreadBrain(job.workspace_id, job.thread_id, job.provider, job.model);
-        try companions.recordHandoff(svc.store.conn, job.workspace_id, job.thread_id, job.from_brain, job.to_brain, brief, now);
+        try companions.recordHandoff(svc.store.conn, job.companion_id, job.from_brain, job.to_brain, brief, now);
         const body = try std.fmt.allocPrint(arena, "🧠 Brain switched: {s} → {s}. {s} keeps this conversation; recent history{s} carries over.", .{
             job.from_brain, job.to_brain, job.name, if (brief.len > 0) " and the handoff brief" else "",
         });
@@ -16426,20 +16596,11 @@ fn performBrainSwitch(daemon: *Daemon, svc: *StoreService, arena: std.mem.Alloca
             .message = .{ .message_id = message_id, .role = "system", .author = "Verde", .body = body, .created_at_ms = now, .updated_at_ms = now },
         });
         revision = @max(revision, write.store_revision);
-        // Keep the roster's brain in step so new conversations use it.
-        if (companions.get(svc.store.conn, arena)) |snapshot| {
-            var roster = companion_roster.init();
-            if (roster.parse(arena, snapshot.json)) |_| {
-                for (roster.items(), 0..) |*entry, index| {
-                    if (!entry.id.eql(job.companion_id)) continue;
-                    roster.setBrain(index, job.provider, job.model);
-                    const encoded = try roster.encodeAlloc(arena);
-                    _ = companions.put(svc.store.conn, arena, encoded, null) catch {};
-                }
-            } else |_| {}
-        } else |_| {}
+        // Keep the companion's saved brain in step with its thread.
+        companions_revision = companions.setBrain(svc.store.conn, job.companion_id, job.provider, job.model, now) catch null;
     }
     daemon.appendJournalEntry(.chat_thread, job.thread_id, job.workspace_id, .{ .store = revision });
+    if (companions_revision != null) daemon.appendJournalEntry(.companions, job.companion_id, null, .{ .store = revision });
 }
 
 /// `companion.brain.switch` {companion_id?, provider, model?, brief?}:
@@ -16466,34 +16627,28 @@ fn companionBrainSwitchResponse(daemon: *Daemon, id_value: std.json.Value, param
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var roster = companion_roster.init();
-    {
+    const wanted = jsonString(fields.get("companion_id") orelse .null);
+    const found = blk: {
         lockStoreService(svc);
         defer svc.mutex.unlock();
-        const snapshot = companions.get(svc.store.conn, arena) catch return try storeErrorResponse(allocator, id_value, error.StoreUnavailable);
-        roster.parse(arena, snapshot.json) catch return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_STATE, "companion roster is unreadable");
-    }
-    const wanted = jsonString(fields.get("companion_id") orelse .null);
-    var chosen: ?*const companion_roster.Companion = roster.activeConst();
-    if (wanted) |id| {
-        chosen = null;
-        for (roster.items()) |*entry| if (entry.id.eql(id)) {
-            chosen = entry;
-        };
-    }
-    const companion = chosen orelse return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_RESOURCE_NOT_FOUND, "companion not found");
+        break :blk (if (wanted) |id| companions.find(svc.store.conn, arena, id) else companions.findOrActive(svc.store.conn, arena, null)) catch
+            return try storeErrorResponse(allocator, id_value, error.StoreUnavailable);
+    };
+    const companion = found orelse return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_RESOURCE_NOT_FOUND, "companion not found");
 
     var writer: std.Io.Writer.Allocating = .init(allocator);
     defer writer.deinit();
     var s: std.json.Stringify = .{ .writer = &writer.writer };
 
-    // No conversation yet: the roster brain is all there is to change.
-    if (companion.thread_id.isEmpty()) {
-        lockStoreService(svc);
-        defer svc.mutex.unlock();
-        for (roster.items(), 0..) |*entry, index| if (entry.id.eql(companion.id.slice())) roster.setBrain(index, provider, model);
-        const encoded = try roster.encodeAlloc(arena);
-        _ = companions.put(svc.store.conn, arena, encoded, null) catch return try storeErrorResponse(allocator, id_value, error.StoreUnavailable);
+    // No conversation: the saved brain is all there is to change.
+    if (companion.thread_id.len == 0) {
+        const changed = blk: {
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            const next = companions.setBrain(svc.store.conn, companion.id, provider, model, nowMs()) catch return try storeErrorResponse(allocator, id_value, error.StoreUnavailable);
+            break :blk .{ next, svc.store.storeRevision() catch 0 };
+        };
+        if (changed[0] != null) daemon.appendJournalEntry(.companions, companion.id, null, .{ .store = changed[1] });
         try beginOk(&s, id_value);
         try s.objectField("result");
         try s.write(.{ .status = "switched", .briefing = false });
@@ -16501,8 +16656,8 @@ fn companionBrainSwitchResponse(daemon: *Daemon, id_value: std.json.Value, param
         return writer.toOwnedSlice();
     }
 
-    const workspace_id = companion.home_workspace_id.slice();
-    const thread_id = companion.thread_id.slice();
+    const workspace_id = companions.HOME_WORKSPACE_ID;
+    const thread_id = companion.thread_id;
     if (threadTurnBusy(daemon, workspace_id, thread_id)) return try errorResponseAlloc(allocator, id_value, "companion_busy", "wait for the companion's current turn to finish");
     const current = blk: {
         lockStoreService(svc);
@@ -16529,8 +16684,8 @@ fn companionBrainSwitchResponse(daemon: *Daemon, id_value: std.json.Value, param
         .daemon = daemon,
         .workspace_id = try page.dupe(u8, workspace_id),
         .thread_id = try page.dupe(u8, thread_id),
-        .companion_id = try page.dupe(u8, companion.id.slice()),
-        .name = try page.dupe(u8, companion.name.slice()),
+        .companion_id = try page.dupe(u8, companion.id),
+        .name = try page.dupe(u8, companion.name),
         .provider = try page.dupe(u8, provider),
         .model = if (model) |value| try page.dupe(u8, value) else null,
         .from_brain = try page.dupe(u8, from_brain),
@@ -16577,10 +16732,82 @@ fn companionNoteForTurnAlloc(daemon: *Daemon, allocator: std.mem.Allocator, turn
     defer _ = svc.in_flight.fetchSub(1, .monotonic);
     lockStoreService(svc);
     defer svc.mutex.unlock();
-    return companions.noteForThread(svc.store.conn, allocator, turn.workspace_id, turn.local_thread_id) catch |err| {
+    const note = companions.noteForThread(svc.store.conn, allocator, daemon.pref_path, turn.workspace_id, turn.local_thread_id) catch |err| {
         log.warn("companion persona lookup failed: {s}", .{@errorName(err)});
         return null;
     };
+    if (note != null) {
+        const summary = if (std.mem.startsWith(u8, turn.turn_id, "child-event:"))
+            "Woke for a crew report"
+        else if (std.mem.startsWith(u8, turn.turn_id, "schedule:"))
+            "Woke for a routine run"
+        else if (std.mem.startsWith(u8, turn.turn_id, "brief:"))
+            "Writing a brain handoff brief"
+        else
+            "Woke for a message";
+        logCompanionThreadActivity(daemon, svc, turn.workspace_id, turn.local_thread_id, .{ .ts_ms = nowMs(), .kind = .wake, .summary = summary });
+    }
+    return note;
+}
+
+/// Appends an activity event for the companion that owns `thread_id`, if
+/// any. Caller holds the store service mutex (for the lookup only).
+fn logCompanionThreadActivity(daemon: *Daemon, svc: *StoreService, workspace_id: []const u8, thread_id: []const u8, event: companion_log.Activity) void {
+    var arena_state = std.heap.ArenaAllocator.init(daemon.allocator);
+    defer arena_state.deinit();
+    const id = (companions.idForThread(svc.store.conn, arena_state.allocator(), workspace_id, thread_id) catch null) orelse return;
+    var with_ids = event;
+    with_ids.thread_id = event.thread_id orelse thread_id;
+    with_ids.workspace_id = event.workspace_id orelse workspace_id;
+    writeCompanionActivity(daemon, id, with_ids);
+}
+
+fn writeCompanionActivity(daemon: *Daemon, companion_id: []const u8, event: companion_log.Activity) void {
+    var threaded: std.Io.Threaded = .init(daemon.allocator, .{});
+    defer threaded.deinit();
+    companion_log.appendActivity(threaded.io(), daemon.allocator, daemon.pref_path, companion_id, event);
+}
+
+const CompanionTurnOutcome = struct {
+    turn_id: []const u8,
+    workspace_id: []const u8,
+    thread_id: []const u8,
+    status: []const u8,
+    failed: bool,
+    summary: []const u8,
+};
+
+/// Terminal turns: a failure on a companion's own thread is an `error`; a
+/// finished crew chat linked under a companion is a `crew_result`. Caller
+/// holds the store service mutex.
+fn logCompanionTurnOutcome(daemon: *Daemon, svc: *StoreService, arena: std.mem.Allocator, outcome: CompanionTurnOutcome) void {
+    const conn = svc.store.conn;
+    if (companions.idForThread(conn, arena, outcome.workspace_id, outcome.thread_id) catch null) |id| {
+        if (outcome.failed) writeCompanionActivity(daemon, id, .{
+            .ts_ms = nowMs(),
+            .kind = .@"error",
+            .summary = if (outcome.summary.len > 0) outcome.summary else "Turn failed",
+            .thread_id = outcome.thread_id,
+            .workspace_id = outcome.workspace_id,
+            .outcome = outcome.status,
+        });
+        return;
+    }
+    const parent = (companions.parentForCrewChild(conn, arena, outcome.workspace_id, outcome.thread_id) catch null) orelse return;
+    const title = blk: {
+        var row = (conn.row("select t.title from threads t join workspaces w on w.id=t.workspace_id where w.workspace_id=? and t.local_thread_id=?", .{ outcome.workspace_id, outcome.thread_id }) catch null) orelse break :blk "Crew chat";
+        defer row.deinit();
+        break :blk arena.dupe(u8, row.text(0)) catch "Crew chat";
+    };
+    const summary = std.fmt.allocPrint(arena, "{s} {s}: {s}", .{ title, outcome.status, outcome.summary }) catch title;
+    writeCompanionActivity(daemon, parent.id, .{
+        .ts_ms = nowMs(),
+        .kind = .crew_result,
+        .summary = summary,
+        .thread_id = outcome.thread_id,
+        .workspace_id = outcome.workspace_id,
+        .outcome = outcome.status,
+    });
 }
 
 fn browserHistoryResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u8, params: std.json.Value) ![]u8 {
@@ -21910,6 +22137,34 @@ fn publishTurnAttention(daemon: *Daemon, turn: *ChatTurn, kind: []const u8) !voi
 }
 
 /// Persist a task's non-terminal input state before waking subscribers.
+/// Approvals on a companion's own thread, or on a crew chat under one, go to
+/// that companion's activity log. Takes no turn lock: the ids are immutable.
+fn logCompanionApproval(daemon: *Daemon, turn: *ChatTurn, kind: companion_log.Kind, call_id: []const u8, title: []const u8, outcome: ?[]const u8) void {
+    lockDaemon(daemon);
+    const service = daemon.store_service;
+    if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    daemon.mutex.unlock();
+    const svc = service orelse return;
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+    var arena_state = std.heap.ArenaAllocator.init(daemon.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    const conn = svc.store.conn;
+    const id = (companions.idForThread(conn, arena, turn.workspace_id, turn.local_thread_id) catch null) orelse
+        if (companions.parentForCrewChild(conn, arena, turn.workspace_id, turn.local_thread_id) catch null) |parent| parent.id else return;
+    writeCompanionActivity(daemon, id, .{
+        .ts_ms = nowMs(),
+        .kind = kind,
+        .summary = title,
+        .thread_id = turn.local_thread_id,
+        .workspace_id = turn.workspace_id,
+        .approval_id = call_id,
+        .outcome = outcome,
+    });
+}
+
 fn publishTaskApproval(daemon: *Daemon, turn: *ChatTurn, waiting: bool) !void {
     if (waiting) publishTurnAttention(daemon, turn, "approval_pending") catch |err| log.warn("attention enqueue failed: {s}", .{@errorName(err)});
     if (turn.task_owner == null) return;
@@ -22797,6 +23052,7 @@ fn chatSinkApproval(context: ?*anyopaque, request: harness.ApprovalRequest) harn
     turn.appendStringEvent(allocator, "approval_requested", "call_id", request.call_id);
     turn.mutex.unlock();
     if (turn.daemon) |daemon| publishTaskApproval(daemon, turn, true) catch |err| log.warn("task approval publication failed: {s}", .{@errorName(err)});
+    if (turn.daemon) |daemon| logCompanionApproval(daemon, turn, .approval_requested, request.call_id, request.title, null);
     while (true) {
         sleepMs(20);
         lockTurn(turn);
@@ -22812,6 +23068,7 @@ fn chatSinkApproval(context: ?*anyopaque, request: harness.ApprovalRequest) harn
             }
             turn.mutex.unlock();
             if (turn.daemon) |daemon| publishTaskApproval(daemon, turn, false) catch |err| log.warn("task approval resolution failed: {s}", .{@errorName(err)});
+            if (turn.daemon) |daemon| logCompanionApproval(daemon, turn, .approval_resolved, request.call_id, request.title, if (decision == .approve) "approved" else "denied");
             return if (decision == .approve) .approve else .deny;
         }
         turn.mutex.unlock();
