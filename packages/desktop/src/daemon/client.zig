@@ -11,6 +11,7 @@ const mcp_endpoint = @import("../mcp/endpoint.zig");
 const platform_ipc = @import("../platform/ipc.zig");
 const process_env = @import("../platform/env.zig");
 const platform_runtime = @import("platform_runtime");
+const runtime_log = @import("../runtime/log.zig");
 
 const log = std.log.scoped(.daemon_client);
 
@@ -561,7 +562,8 @@ pub fn expireUpgradeRecheckForTesting() void {
     if (upgrade_registry.pending) |*pending| pending.next_check_ms = 0;
 }
 
-pub const SpawnFn = *const fn (allocator: std.mem.Allocator, exe_path: []const u8) anyerror!void;
+/// Starts a session daemon for `pref_path` (its endpoint and its log).
+pub const SpawnFn = *const fn (allocator: std.mem.Allocator, pref_path: []const u8, exe_path: []const u8) anyerror!void;
 
 /// Identity and process hooks for `ensureDaemonWithOptions`. Production uses
 /// the defaults; tests substitute the spawn and the client identity.
@@ -652,7 +654,7 @@ pub fn ensureDaemonWithOptions(
         clearPendingUpgrade(pref_path);
         try waitForReplacementBindSlot(allocator, pref_path, io);
     }
-    try options.spawn(allocator, exe_path);
+    try options.spawn(allocator, pref_path, exe_path);
     return waitForSpawnedDaemon(allocator, pref_path, io, options);
 }
 
@@ -758,7 +760,7 @@ pub fn ensureDaemonInteractive(allocator: std.mem.Allocator, pref_path: []const 
         else => {},
     }
 
-    try spawnDaemon(allocator, exe_path);
+    try spawnDaemon(allocator, pref_path, exe_path);
     while (nowMs() <= budget_deadline_ms) {
         if (statusProbeAlloc(allocator, pref_path, SUBMIT_PROBE_TIMEOUT_MS)) |response| {
             defer allocator.free(response);
@@ -1095,17 +1097,72 @@ fn daemonProcessIdForReplacement(reported_process_id: ?usize, authenticated_serv
     return reported_process_id;
 }
 
-pub fn spawnDaemon(allocator: std.mem.Allocator, exe_path: []const u8) !void {
+pub fn spawnDaemon(allocator: std.mem.Allocator, pref_path: []const u8, exe_path: []const u8) !void {
     const daemon_exe = try daemonExecutablePath(allocator, exe_path);
     defer allocator.free(daemon_exe);
     if (builtin.os.tag == .windows) return spawnWindowsDaemon(allocator, daemon_exe);
+    return spawnPosixDaemon(allocator, pref_path, daemon_exe);
+}
 
+/// Where a spawned daemon's stdio goes. Whoever starts it (the GUI, a CLI
+/// command, `verde daemon restart`, an upgrade's replacement), the daemon
+/// outlives the launcher: it must never hold the launcher's terminal or
+/// pipes (a CLI command's captured output would not end while the daemon
+/// lives) and always writes to the GUI's log.
+pub const DaemonStdio = struct {
+    /// Appended to (stdout and stderr); null: the log could not be readied,
+    /// so both go to the null device rather than to the launcher.
+    log_path: ?[:0]const u8,
+    /// Read side; never the launcher's input.
+    null_device: [:0]const u8 = "/dev/null",
+};
+
+/// The log path is `runtime_log.stderrLogPathAlloc`; the folder is created
+/// and the log rotated past its cap first, as the GUI does at start.
+pub fn daemonStdioAlloc(allocator: std.mem.Allocator, pref_path: []const u8) DaemonStdio {
+    var threaded: std.Io.Threaded = .init(allocator, .{});
+    defer threaded.deinit();
+    const path = runtime_log.prepareStderrLog(threaded.io(), allocator, pref_path) catch |err| {
+        log.warn("session daemon log unavailable under {s}: {s}; its output is discarded", .{ pref_path, @errorName(err) });
+        return .{ .log_path = null };
+    };
+    defer allocator.free(path);
+    return .{ .log_path = allocator.dupeZ(u8, path) catch null };
+}
+
+/// fork + setsid + exec `daemon_exe __session-daemon` with `DaemonStdio`.
+pub fn spawnPosixDaemon(allocator: std.mem.Allocator, pref_path: []const u8, daemon_exe: []const u8) !void {
+    comptime std.debug.assert(builtin.os.tag != .windows);
     const daemon_exe_z = try allocator.dupeZ(u8, daemon_exe);
     defer allocator.free(daemon_exe_z);
+    const stdio = daemonStdioAlloc(allocator, pref_path);
+    defer if (stdio.log_path) |path| allocator.free(path);
+
+    // Opened before fork (close-on-exec), so the child only dup2s: stdout
+    // and stderr append to the log like the GUI's own stderr (`O_APPEND`
+    // keeps every writer at the end), stdin reads nothing.
+    const null_fd = std.c.open(stdio.null_device.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true });
+    defer if (null_fd >= 0) {
+        _ = std.c.close(null_fd);
+    };
+    const log_fd: c_int = if (stdio.log_path) |path|
+        std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, @as(c_uint, 0o644))
+    else
+        -1;
+    defer if (log_fd >= 0) {
+        _ = std.c.close(log_fd);
+    };
+    const out_fd = if (log_fd >= 0) log_fd else null_fd;
+
     const fork_result = std.c.fork();
     if (fork_result < 0) return error.ForkFailed;
     if (fork_result == 0) {
         _ = std.c.setsid();
+        if (null_fd >= 0) _ = std.c.dup2(null_fd, std.c.STDIN_FILENO);
+        if (out_fd >= 0) {
+            _ = std.c.dup2(out_fd, std.c.STDOUT_FILENO);
+            _ = std.c.dup2(out_fd, std.c.STDERR_FILENO);
+        }
         var child_argv: [3:null]?[*:0]const u8 = .{ daemon_exe_z.ptr, "__session-daemon", null };
         _ = std.c.execve(daemon_exe_z.ptr, &child_argv, std.c.environ);
         std.c._exit(127);
@@ -1636,7 +1693,8 @@ const FakeDaemon = struct {
 var fake_spawn_target: ?*FakeDaemon = null;
 var fake_spawn_count: std.atomic.Value(u32) = .init(0);
 
-fn fakeSpawn(allocator: std.mem.Allocator, exe_path: []const u8) anyerror!void {
+fn fakeSpawn(allocator: std.mem.Allocator, pref_path: []const u8, exe_path: []const u8) anyerror!void {
+    _ = pref_path;
     _ = allocator;
     _ = exe_path;
     _ = fake_spawn_count.fetchAdd(1, .acq_rel);
@@ -1849,4 +1907,57 @@ test "the background upgrade check never starts a daemon, and upgrades an idle o
     // Current daemon: nothing to do.
     try checkDaemonUpgradeWithOptions(allocator, fixture.pref_path, "/nonexistent/verde", test_client);
     try std.testing.expectEqual(@as(u32, 0), new.prepare_calls.load(.acquire));
+}
+
+test "a spawned daemon's stdio is the GUI log under its pref path, else the null device" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const stdio = daemonStdioAlloc(std.testing.allocator, root);
+    defer if (stdio.log_path) |path| std.testing.allocator.free(path);
+    const expected = try std.fs.path.join(std.testing.allocator, &.{ root, "logs", "verde.stderr.log" });
+    defer std.testing.allocator.free(expected);
+    try std.testing.expectEqualStrings(expected, stdio.log_path.?);
+    try std.testing.expectEqualStrings("/dev/null", stdio.null_device);
+    // The folder exists for the open that follows.
+    var logs = try tmp.dir.openDir(std.testing.io, "logs", .{});
+    logs.close(std.testing.io);
+
+    // No usable pref path: nothing is opened under it, output is discarded.
+    const missing = try std.fs.path.join(std.testing.allocator, &.{ root, "missing", "pref" });
+    defer std.testing.allocator.free(missing);
+    const fallback = daemonStdioAlloc(std.testing.allocator, missing);
+    try std.testing.expect(fallback.log_path == null);
+}
+
+test "a spawned daemon appends to the GUI log and never keeps the launcher's stdio" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+    try tmp.dir.createDirPath(io, "logs");
+    try tmp.dir.writeFile(io, .{ .sub_path = "logs/verde.stderr.log", .data = "earlier session\n" });
+    // Stands in for verde-daemon: reports its argument on both streams and
+    // whatever its stdin holds.
+    try tmp.dir.writeFile(io, .{ .sub_path = "fake-daemon", .data = "#!/bin/sh\necho \"out:$1\"\necho \"err:$1\" >&2\nif read line; then echo \"stdin:$line\"; fi\necho done\n" });
+    const script = try std.fs.path.joinZ(std.testing.allocator, &.{ root, "fake-daemon" });
+    defer std.testing.allocator.free(script);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(script.ptr, 0o755));
+
+    try spawnPosixDaemon(std.testing.allocator, root, script);
+    var buffer: [512]u8 = undefined;
+    const deadline = nowMs() + 10_000;
+    const contents = while (true) {
+        const text = try tmp.dir.readFile(io, "logs/verde.stderr.log", &buffer);
+        if (std.mem.indexOf(u8, text, "done\n") != null) break text;
+        if (nowMs() > deadline) return error.TestDaemonOutputMissing;
+        std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+    };
+    try std.testing.expect(std.mem.startsWith(u8, contents, "earlier session\n"));
+    try std.testing.expect(std.mem.indexOf(u8, contents, "out:__session-daemon\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, contents, "err:__session-daemon\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, contents, "stdin:") == null);
 }

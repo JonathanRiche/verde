@@ -52,6 +52,8 @@ pub const Error = error{
     ConversationUnsupported,
     ConversationForkFailed,
     UndoUnavailable,
+    /// `chat.rewind.undo` named a rewind this chat never had.
+    UnknownRewind,
     InvalidParams,
     /// Tests: the simulated daemon death in the middle of an apply.
     SimulatedCrash,
@@ -88,6 +90,9 @@ pub const Env = struct {
     now_ms: i64,
     /// Tests: behave as if the daemon died after writing this many files.
     crash_after_files: ?usize = null,
+    /// Tests: runs after the file phase, just before the transcript commit
+    /// (a client state save racing the apply).
+    before_transcript_commit: ?*const fn (*anyopaque) void = null,
 };
 
 // ---------------------------------------------------------------------------
@@ -760,6 +765,9 @@ pub const ApplyOutcome = struct {
     prompt_text: []const u8,
     store_revision: u64,
     provider_thread_changed: bool,
+    /// Files only, and no file could be put back: nothing was recorded and
+    /// the transcript is unchanged (`rewind_id` is empty).
+    noop: bool = false,
 
     pub fn deinit(self: *ApplyOutcome) void {
         self.arena_state.deinit();
@@ -805,6 +813,10 @@ pub fn apply(env: *const Env, plan: *const Plan, request: protocol.ApplyRequest)
         entries.append(arena, undoEntry(arena, planned.root, planned.path, planned.target, current.image, undo_hash) catch return error.OutOfMemory) catch return error.OutOfMemory;
         targets.append(arena, planned) catch return error.OutOfMemory;
     }
+
+    // A files-only rewind with nothing left to write changes nothing: no
+    // ledger row, no note.
+    if (!request.conversation and entries.items.len == 0) return noopOutcome(env, arena_state, plan, skipped.items);
 
     // 2. Write-ahead record, committed before anything changes.
     const rewind_id = std.fmt.allocPrint(arena, "rewind-{d}-{x}", .{ env.now_ms, randomU64(env.io) }) catch return error.OutOfMemory;
@@ -867,6 +879,13 @@ pub fn apply(env: *const Env, plan: *const Plan, request: protocol.ApplyRequest)
         }
     }
 
+    if (!request.conversation and restored.items.len == 0) {
+        markFailed(env, rewind_id);
+        return noopOutcome(env, arena_state, plan, skipped.items);
+    }
+
+    if (env.before_transcript_commit) |hook| hook(env.ctx);
+
     // 5. Transcript and provider session, one transaction.
     const note = noteText(arena, request.conversation, plan.turn_count, restored.items.len, skipped.items.len) catch return error.OutOfMemory;
     const final_json = std.json.Stringify.valueAlloc(arena, written_entries.items, .{}) catch return error.OutOfMemory;
@@ -887,6 +906,29 @@ pub fn apply(env: *const Env, plan: *const Plan, request: protocol.ApplyRequest)
         .prompt_text = plan.prompt_text,
         .store_revision = revision,
         .provider_thread_changed = request.conversation,
+    };
+}
+
+/// The caller's errdefer still owns `arena_state` if this fails.
+fn noopOutcome(env: *const Env, arena_state: std.heap.ArenaAllocator, plan: *const Plan, skipped: []const protocol.SkippedFile) Error!ApplyOutcome {
+    const revision = blk: {
+        const conn = env.lock(env.ctx);
+        defer env.unlock(env.ctx);
+        var row = (conn.row("select store_revision from store_state where id = 1", .{}) catch return error.StoreUnavailable) orelse
+            return error.StoreUnavailable;
+        defer row.deinit();
+        break :blk @as(u64, @intCast(row.int(0)));
+    };
+    return .{
+        .arena_state = arena_state,
+        .rewind_id = "",
+        .restored = &.{},
+        .skipped = skipped,
+        .ledger_paths = &.{},
+        .prompt_text = plan.prompt_text,
+        .store_revision = revision,
+        .provider_thread_changed = false,
+        .noop = true,
     };
 }
 
@@ -961,6 +1003,8 @@ fn markFailed(env: *const Env, rewind_id: []const u8) void {
 }
 
 const MESSAGE_COLUMNS = "thread_id, sort_index, role, author, body, image_path, image_mime, image_byte_size, extra_images_json, tool_call_id, tool_call_kind, tool_call_status, message_id, created_at_ms, updated_at_ms";
+/// `MESSAGE_COLUMNS` with `sort_index` moved by the bound `?2`.
+const SHIFTED_MESSAGE_COLUMNS = "thread_id, sort_index + ?2, role, author, body, image_path, image_mime, image_byte_size, extra_images_json, tool_call_id, tool_call_kind, tool_call_status, message_id, created_at_ms, updated_at_ms";
 
 fn bumpRevision(conn: zqlite.Conn) !u64 {
     try conn.execNoArgs("update store_state set store_revision = store_revision + 1 where id = 1");
@@ -1042,13 +1086,22 @@ const RewindRow = struct {
     prior_provider_thread_id: ?[]const u8,
     new_provider_thread_id: ?[]const u8,
     note_message_id: ?[]const u8,
+    /// Where the note is now. Undo puts the rewound rows back from here, so
+    /// a client write that renumbered the rows before the cut cannot make
+    /// them collide with, or land away from, the rows around them.
+    note_sort_index: ?i64,
     entries: []const UndoEntry,
+
+    fn anchor(self: RewindRow) i64 {
+        return self.note_sort_index orelse self.target_sort_index;
+    }
 };
 
 fn loadRewind(arena: std.mem.Allocator, conn: zqlite.Conn, workspace_id: []const u8, local_thread_id: []const u8, rewind_id: []const u8) !RewindRow {
     var row = (try conn.row(
         \\select t.id, r.state, r.conversation, r.target_sort_index, r.created_at_ms,
-        \\       r.prior_provider_thread_id, r.new_provider_thread_id, r.note_message_id, r.undo_json
+        \\       r.prior_provider_thread_id, r.new_provider_thread_id, r.note_message_id, r.undo_json,
+        \\       (select m.sort_index from messages m where m.thread_id = t.id and m.message_id = r.note_message_id)
         \\from chat_rewinds r
         \\join workspaces w on w.workspace_id = r.workspace_id
         \\join threads t on t.workspace_id = w.id and t.local_thread_id = r.local_thread_id
@@ -1065,6 +1118,7 @@ fn loadRewind(arena: std.mem.Allocator, conn: zqlite.Conn, workspace_id: []const
         .prior_provider_thread_id = if (row.nullableText(5)) |v| try arena.dupe(u8, v) else null,
         .new_provider_thread_id = if (row.nullableText(6)) |v| try arena.dupe(u8, v) else null,
         .note_message_id = if (row.nullableText(7)) |v| try arena.dupe(u8, v) else null,
+        .note_sort_index = row.nullableInt(9),
         .entries = parsed,
     };
 }
@@ -1078,7 +1132,8 @@ pub fn undo(env: *const Env, request: protocol.UndoRequest) Error!UndoOutcome {
     const rewind = blk: {
         const conn = env.lock(env.ctx);
         defer env.unlock(env.ctx);
-        const rewind = loadRewind(arena, conn, request.workspace_id, request.local_thread_id, request.rewind_id) catch |err| return mapError(err);
+        const rewind = loadRewind(arena, conn, request.workspace_id, request.local_thread_id, request.rewind_id) catch |err|
+            return if (err == error.NotFound) error.UnknownRewind else mapError(err);
         if (!std.mem.eql(u8, rewind.state, "applied")) return error.UndoUnavailable;
         checkUndoable(conn, request, rewind) catch |err| return switch (err) {
             error.UndoUnavailable => error.UndoUnavailable,
@@ -1132,7 +1187,7 @@ fn checkUndoable(conn: zqlite.Conn, request: protocol.UndoRequest, rewind: Rewin
     // with the rows coming back.
     if (try conn.row(
         "select 1 from messages where thread_id = ?1 and sort_index >= ?2 and (message_id is null or message_id != ?3) limit 1",
-        .{ rewind.thread_row_id, rewind.target_sort_index, rewind.note_message_id orelse "" },
+        .{ rewind.thread_row_id, rewind.anchor(), rewind.note_message_id orelse "" },
     )) |row| {
         row.deinit();
         return error.Conflict;
@@ -1147,8 +1202,8 @@ fn commitUndone(conn: zqlite.Conn, rewind_id: []const u8, rewind: RewindRow, now
     }
     if (rewind.conversation) {
         try conn.exec(
-            "insert into messages (" ++ MESSAGE_COLUMNS ++ ") select " ++ MESSAGE_COLUMNS ++ " from rewound_messages where rewind_id = ?1 order by sort_index",
-            .{rewind_id},
+            "insert into messages (" ++ MESSAGE_COLUMNS ++ ") select " ++ SHIFTED_MESSAGE_COLUMNS ++ " from rewound_messages where rewind_id = ?1 order by sort_index",
+            .{ rewind_id, rewind.anchor() - rewind.target_sort_index },
         );
         try conn.exec("delete from rewound_messages where rewind_id = ?1", .{rewind_id});
         try conn.exec("update threads set provider_thread_id = ?2 where id = ?1", .{ rewind.thread_row_id, rewind.prior_provider_thread_id });
@@ -1363,6 +1418,9 @@ const Fixture = struct {
     fork_target: []const u8 = "",
     busy_path: ?[]const u8 = null,
     thread_row: i64 = 0,
+    /// Rows a racing client state save carries (`before_transcript_commit`).
+    racing_save: ?[]const store_protocol.Message = null,
+    racing_error: ?anyerror = null,
 
     fn init() !?*Fixture {
         const self = try testing.allocator.create(Fixture);
@@ -1386,6 +1444,8 @@ const Fixture = struct {
         self.fork_calls = 0;
         self.fork_target = "";
         self.busy_path = null;
+        self.racing_save = null;
+        self.racing_error = null;
         const conn = self.store.conn;
         try conn.exec("insert into workspaces (workspace_id, sort_index, label, path) values ('ws', 0, 'ws', ?1)", .{self.repo.root});
         try conn.exec(
@@ -1907,4 +1967,292 @@ test "turn_rewind schema migration upgrades a v19 store with existing data" {
     try testing.expect(try authoritativeProviderThread(arena_state.allocator(), store.conn, "v19-ws", "old", "claude") == .keep);
     // The migration is idempotent.
     try rewind_schema.migrate(store.conn);
+}
+
+// ---------------------------------------------------------------------------
+// A rewind is authoritative over client state saves (`state.snapshot.replace`)
+
+/// Chat A as the daemon commits it: two committed turns with daemon-minted
+/// reply ids and timestamps on every row.
+fn seedCommittedTurns(f: *Fixture) !void {
+    try seedTwoTurns(f);
+    const conn = f.store.conn;
+    try conn.execNoArgs("update messages set message_id = 'turn:t1:msg:1' where message_id = 'r1'");
+    try conn.execNoArgs("update messages set message_id = 'turn:t2:msg:1' where message_id = 'r2'");
+    try conn.execNoArgs("update messages set created_at_ms = 1000 + sort_index * 10, updated_at_ms = 1001 + sort_index * 10");
+    try conn.execNoArgs("update chat_turns set committed_store_revision = 1");
+}
+
+/// Every row of chat A with its id and timestamps, in order.
+fn rowDump(f: *Fixture, arena: std.mem.Allocator) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var rows = try f.store.conn.rows(
+        "select sort_index, coalesce(message_id, '-'), body, coalesce(created_at_ms, -1), coalesce(updated_at_ms, -1) from messages where thread_id = ?1 order by sort_index",
+        .{f.thread_row},
+    );
+    defer rows.deinit();
+    while (rows.next()) |row| try out.print(arena, "{d}:{s}:{s}:{d}:{d}|", .{ row.int(0), row.text(1), row.text(2), row.int(3), row.int(4) });
+    if (rows.err) |err| return err;
+    return out.items;
+}
+
+fn storedRow(id: []const u8, role: []const u8, body: []const u8, sort_index: i64) store_protocol.Message {
+    return .{
+        .message_id = id,
+        .role = role,
+        .author = if (std.mem.eql(u8, role, "user")) "You" else "Claude",
+        .body = body,
+        .created_at_ms = 1000 + sort_index * 10,
+        .updated_at_ms = 1001 + sort_index * 10,
+    };
+}
+
+/// The transcript a client loaded before the rewind.
+const pre_rewind_rows = [_]store_protocol.Message{
+    storedRow("m1", "user", "first prompt", 0),
+    storedRow("turn:t1:msg:1", "assistant", "first reply", 1),
+    storedRow("m2", "user", "second prompt", 2),
+    storedRow("turn:t2:msg:1", "assistant", "second reply", 3),
+};
+
+/// A client state save built from an old view of chat A, sent under the
+/// current store revision (the guard a stale GUI projection still passes).
+fn staleSave(
+    f: *Fixture,
+    key: []const u8,
+    offset: usize,
+    rows: []const store_protocol.Message,
+    provider_thread_id: ?[]const u8,
+    with_other_chat: bool,
+) !void {
+    const revision = try f.store.storeRevision();
+    const threads = [_]store_protocol.Thread{
+        .{ .local_thread_id = "chat-a", .title = "Chat A", .provider = "claude", .provider_thread_id = provider_thread_id, .message_offset = offset, .messages = rows },
+        .{ .local_thread_id = "chat-b", .title = "Chat B", .provider = "claude" },
+    };
+    const workspaces = [_]store_protocol.Workspace{.{
+        .workspace_id = "ws",
+        .label = "ws",
+        .path = f.repo.root,
+        .threads = if (with_other_chat) threads[0..] else threads[0..1],
+    }};
+    _ = try f.store.applyMutation(.{ .snapshot_replace = .{
+        .mutation = .{ .request_key = key, .expected_store_revision = revision, .client_id = "stale-client" },
+        .snapshot = .{ .store_revision = revision, .workspaces = &workspaces },
+    } });
+}
+
+fn applyConversationRewind(f: *Fixture, env: *Env, plans: *Plans, arena: std.mem.Allocator) !ApplyOutcome {
+    const outcome = try preview(env, .{ .workspace_id = "ws", .local_thread_id = "chat-a", .message_id = "m2" });
+    try plans.put(outcome.plan, env.now_ms);
+    const plan = plans.acquire(outcome.result.plan_id, env.now_ms).?;
+    defer plans.release(plan);
+    return apply(env, plan, .{
+        .workspace_id = "ws",
+        .local_thread_id = "chat-a",
+        .plan_id = outcome.result.plan_id,
+        .conversation = true,
+        .files = try allFiles(f, arena, outcome.result),
+    });
+}
+
+fn racingSaveHook(ctx: *anyopaque) void {
+    const self: *Fixture = @ptrCast(@alignCast(ctx));
+    const rows = self.racing_save orelse return;
+    staleSave(self, "racing-save", 0, rows, "session-1", true) catch |err| {
+        self.racing_error = err;
+    };
+}
+
+test "turn_rewind stale client saves cannot undo a rewind's cut, note or session, and Undo restores exactly" {
+    const f = (try Fixture.init()) orelse return error.SkipZigTest;
+    defer f.deinit();
+    try seedCommittedTurns(f);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const before = try rowDump(f, arena);
+
+    var env = f.env();
+    var plans = Plans.init(testing.allocator);
+    defer plans.deinit();
+    var applied = try applyConversationRewind(f, &env, &plans, arena);
+    defer applied.deinit();
+    const cut = try rowDump(f, arena);
+    try testing.expect(std.mem.startsWith(u8, cut, "0:m1:first prompt:1000:1001|1:turn:t1:msg:1:first reply:1010:1011|2:rewind-"));
+    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, cut, "|"));
+    const note_id = try std.fmt.allocPrint(arena, "{s}:note", .{applied.rewind_id});
+    const note: store_protocol.Message = .{ .message_id = note_id, .role = "system", .author = NOTE_AUTHOR, .body = "Rewound 1 turn \u{00B7} restored 3 files \u{00B7} 1 kept (changed since)", .created_at_ms = 5000, .updated_at_ms = 5000 };
+
+    // The pre-rewind transcript, full, with every other chat.
+    try staleSave(f, "stale-full", 0, &pre_rewind_rows, "session-1", true);
+    try testing.expectEqualStrings(cut, try rowDump(f, arena));
+    try testing.expectEqualStrings("session-2", (try f.providerThread(arena)).?);
+    // The rewound rows without ids or timestamps, this chat only.
+    const anonymous = [_]store_protocol.Message{
+        pre_rewind_rows[0],
+        pre_rewind_rows[1],
+        .{ .role = "user", .author = "You", .body = "second prompt" },
+        .{ .role = "assistant", .author = "Claude", .body = "second reply" },
+    };
+    try staleSave(f, "stale-anonymous", 0, &anonymous, "session-1", false);
+    try testing.expectEqualStrings(cut, try rowDump(f, arena));
+    // A bounded tail that starts at the rewound message.
+    try staleSave(f, "stale-tail", 2, pre_rewind_rows[2..], "session-1", true);
+    try testing.expectEqualStrings(cut, try rowDump(f, arena));
+    // The GUI's own merge of the refresh: the note in the prompt's place,
+    // the later rewound rows kept after it, and a new row past the cut.
+    const merged = [_]store_protocol.Message{
+        pre_rewind_rows[0],
+        pre_rewind_rows[1],
+        note,
+        pre_rewind_rows[3],
+        .{ .message_id = "gui-local-1", .role = "system", .author = "Verde", .body = "added after the rewind" },
+    };
+    try staleSave(f, "stale-merged", 0, &merged, "session-1", true);
+    try testing.expectEqualStrings(cut, try rowDump(f, arena));
+    // A save that does not carry the note keeps it where it is.
+    try staleSave(f, "stale-no-note", 0, pre_rewind_rows[0..2], "session-1", true);
+    try testing.expectEqualStrings(cut, try rowDump(f, arena));
+    try testing.expectEqualStrings("session-2", (try f.providerThread(arena)).?);
+
+    // Undo: exactly the pre-rewind transcript (ids, order, timestamps).
+    var undone = try undo(&env, .{ .workspace_id = "ws", .local_thread_id = "chat-a", .rewind_id = applied.rewind_id });
+    defer undone.deinit();
+    try testing.expectEqualStrings(before, try rowDump(f, arena));
+    try testing.expectEqualStrings("session-1", (try f.providerThread(arena)).?);
+
+    // Stale saves after the undo: the cut view neither re-cuts nor brings
+    // the note back, and the full view duplicates nothing.
+    const cut_view = [_]store_protocol.Message{ pre_rewind_rows[0], pre_rewind_rows[1], note };
+    try staleSave(f, "after-undo-cut", 0, &cut_view, "session-2", true);
+    try testing.expectEqualStrings(before, try rowDump(f, arena));
+    try testing.expectEqualStrings("session-1", (try f.providerThread(arena)).?);
+    try staleSave(f, "after-undo-full", 0, &pre_rewind_rows, "session-1", true);
+    try testing.expectEqualStrings(before, try rowDump(f, arena));
+}
+
+test "turn_rewind a client save racing the apply leaves the planned cut and an undoable rewind" {
+    const f = (try Fixture.init()) orelse return error.SkipZigTest;
+    defer f.deinit();
+    try seedCommittedTurns(f);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const before = try rowDump(f, arena);
+
+    // The racing save drops the first reply and adds a row of its own.
+    const racing = [_]store_protocol.Message{
+        pre_rewind_rows[0],
+        pre_rewind_rows[2],
+        pre_rewind_rows[3],
+        .{ .message_id = "gui-local-2", .role = "system", .author = "Verde", .body = "racing row" },
+    };
+    f.racing_save = &racing;
+    var env = f.env();
+    env.before_transcript_commit = racingSaveHook;
+    var plans = Plans.init(testing.allocator);
+    defer plans.deinit();
+    var applied = try applyConversationRewind(f, &env, &plans, arena);
+    defer applied.deinit();
+    if (f.racing_error) |err| return err;
+    const cut = try rowDump(f, arena);
+    try testing.expect(std.mem.startsWith(u8, cut, "0:m1:first prompt:1000:1001|1:turn:t1:msg:1:first reply:1010:1011|2:rewind-"));
+    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, cut, "|"));
+    var moved = (try f.store.conn.row("select group_concat(message_id, ',') from (select message_id from rewound_messages order by sort_index)", .{})).?;
+    try testing.expectEqualStrings("m2,turn:t2:msg:1", moved.text(0));
+    moved.deinit();
+    try testing.expectEqualStrings("session-2", (try f.providerThread(arena)).?);
+
+    var undone = try undo(&env, .{ .workspace_id = "ws", .local_thread_id = "chat-a", .rewind_id = applied.rewind_id });
+    defer undone.deinit();
+    try testing.expectEqualStrings(before, try rowDump(f, arena));
+}
+
+test "turn_rewind a chat whose rewound rows were already written back stays as it is" {
+    const f = (try Fixture.init()) orelse return error.SkipZigTest;
+    defer f.deinit();
+    try seedCommittedTurns(f);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = f.env();
+    var plans = Plans.init(testing.allocator);
+    defer plans.deinit();
+    var applied = try applyConversationRewind(f, &env, &plans, arena);
+    defer applied.deinit();
+    // What an older daemon let a stale save do: the rewound reply back
+    // after the note, without timestamps; then the next turn closed Undo.
+    try f.store.conn.exec(
+        "insert into messages (thread_id, sort_index, role, author, body, message_id) values (?1, 3, 1, 'Claude', 'second reply', 'turn:t2:msg:1')",
+        .{f.thread_row},
+    );
+    try testing.expectError(error.Conflict, undo(&env, .{ .workspace_id = "ws", .local_thread_id = "chat-a", .rewind_id = applied.rewind_id }));
+    try closeUndoWindow(f.store.conn, "ws", "chat-a", 6000);
+    const damaged = try rowDump(f, arena);
+
+    // Saves carrying the damaged view, or omitting the resurrected row,
+    // change nothing and fail nothing.
+    var note_row = (try f.store.conn.row("select message_id, body from messages where thread_id = ?1 and sort_index = 2", .{f.thread_row})).?;
+    const note: store_protocol.Message = .{ .message_id = try arena.dupe(u8, note_row.text(0)), .role = "system", .author = NOTE_AUTHOR, .body = try arena.dupe(u8, note_row.text(1)), .created_at_ms = 5000, .updated_at_ms = 5000 };
+    note_row.deinit();
+    const resurrected: store_protocol.Message = .{ .message_id = "turn:t2:msg:1", .role = "assistant", .author = "Claude", .body = "second reply" };
+    const view = [_]store_protocol.Message{ pre_rewind_rows[0], pre_rewind_rows[1], note, resurrected };
+    try staleSave(f, "damaged-full", 0, &view, "session-2", true);
+    try testing.expectEqualStrings(damaged, try rowDump(f, arena));
+    try staleSave(f, "damaged-short", 0, view[0..3], "session-2", true);
+    try testing.expectEqualStrings(damaged, try rowDump(f, arena));
+    try testing.expectError(error.UndoUnavailable, undo(&env, .{ .workspace_id = "ws", .local_thread_id = "chat-a", .rewind_id = applied.rewind_id }));
+}
+
+test "turn_rewind a files-only rewind that restores nothing records nothing, and undo names unknown rewinds" {
+    const f = (try Fixture.init()) orelse return error.SkipZigTest;
+    defer f.deinit();
+    try seedTwoTurns(f);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const before = try f.bodies(arena);
+    var env = f.env();
+    var plans = Plans.init(testing.allocator);
+    defer plans.deinit();
+    const first = try preview(&env, .{ .workspace_id = "ws", .local_thread_id = "chat-a", .message_id = "m2" });
+    try plans.put(first.plan, env.now_ms);
+
+    // Only a file that is not restorable: nothing to write at all.
+    var refused = try apply(&env, first.plan, .{
+        .workspace_id = "ws",
+        .local_thread_id = "chat-a",
+        .plan_id = first.result.plan_id,
+        .conversation = false,
+        .files = &.{.{ .root = f.repo.root, .path = "b.txt" }},
+    });
+    defer refused.deinit();
+    try testing.expect(refused.noop);
+    try testing.expectEqualStrings("", refused.rewind_id);
+    try testing.expectEqual(@as(usize, 1), refused.skipped.len);
+    var count = (try f.store.conn.row("select count(*) from chat_rewinds", .{})).?;
+    try testing.expectEqual(@as(i64, 0), count.int(0));
+    count.deinit();
+
+    // Every ticked file changed after the preview: no rewind row, no note,
+    // and the store revision is untouched.
+    const revision = try f.store.storeRevision();
+    try f.repo.write("a.txt", "edited after preview\n");
+    var changed = try apply(&env, first.plan, .{
+        .workspace_id = "ws",
+        .local_thread_id = "chat-a",
+        .plan_id = first.result.plan_id,
+        .conversation = false,
+        .files = &.{.{ .root = f.repo.root, .path = "a.txt" }},
+    });
+    defer changed.deinit();
+    try testing.expect(changed.noop);
+    try testing.expectEqual(revision, changed.store_revision);
+    try testing.expectEqualStrings(before, try f.bodies(arena));
+    count = (try f.store.conn.row("select count(*) from chat_rewinds where state in ('applying', 'applied')", .{})).?;
+    try testing.expectEqual(@as(i64, 0), count.int(0));
+    count.deinit();
+
+    try testing.expectError(error.UnknownRewind, undo(&env, .{ .workspace_id = "ws", .local_thread_id = "chat-a", .rewind_id = "rewind-0-none" }));
 }

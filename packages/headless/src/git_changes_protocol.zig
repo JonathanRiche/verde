@@ -166,19 +166,29 @@
 //!   exists, else `none`. `items` lists failing, pending, passing, then
 //!   skipped checks, at most `MAX_PR_CHECKS`; `omitted` counts the rest.
 //! - `checks_expected` (only with `rollup` `none`): GitHub reports no check
-//!   for the head yet, but checks are expected. For several seconds after a
-//!   push GitHub lists none (and merge state `clean`). Expected means the
-//!   PR's `updatedAt` is less than `PR_CHECKS_GRACE_MS` old (either way, for
-//!   clock skew) and the repository has run checks before: the PR's
-//!   previous commit, the head of one of the 5 most recently updated PRs,
-//!   or the default branch's tip has a check rollup (one more
-//!   `gh api graphql` call, made only inside that window; if it fails,
-//!   checks count as expected). `updatedAt` is used because every push
-//!   bumps it, while a commit's dates are author-controlled and can be far
-//!   older than the push. Other PR activity also bumps it, which at worst
-//!   holds a merge for one more grace period. Clients treat
-//!   `checks_expected` like running checks. Once the grace period is over,
-//!   `none` just means no checks, so a repository without CI is never held up.
+//!   for the head, but checks are expected; `checks_expected_reason` says
+//!   why. For an open PR without checks the daemon makes one more
+//!   `gh api graphql` call asking where checks ran before: on one of this
+//!   PR's last 10 commits (its earlier heads), or elsewhere in the
+//!   repository (the head of one of the 5 most recently updated PRs, or the
+//!   default branch's tip).
+//!   - `recent_push`: for several seconds after a push GitHub lists no
+//!     checks (and merge state `clean`). The PR's `updatedAt` is less than
+//!     `PR_CHECKS_GRACE_MS` old (either way, for clock skew) and checks ran
+//!     before, on this PR or elsewhere (if the call fails, they count as
+//!     having run elsewhere). `updatedAt` is used because every push bumps
+//!     it, while a commit's dates are author-controlled and can be far
+//!     older than the push. Other PR activity also bumps it, which at worst
+//!     holds a merge for one more grace period.
+//!   - `earlier_commits`: after the grace period, earlier commits of this
+//!     PR ran checks but its head has none (seen during a GitHub Actions
+//!     outage: the workflow never started, merge state `clean`). This has
+//!     no time limit; "Merge anyway" (`override_checks`) still merges, so it
+//!     never blocks for good.
+//!   Clients treat `checks_expected` like running checks. When checks ran
+//!   only elsewhere in the repository (or nowhere), `none` just means no
+//!   checks once the grace period is over, so a repository or PR without CI
+//!   is never held up.
 //! - `failure_summary` (only while `rollup` is `failing`): a message ready to
 //!   draft into the chat composer for the user to send. It names each
 //!   failing check with its link, frames all CI text as untrusted data, and
@@ -272,6 +282,9 @@ pub const MAX_PR_LOG_EXCERPT_BYTES: usize = 3 * 1024;
 /// "not reported yet" (`PrStatusResult.checks_expected`). GitHub registers
 /// checks within about 7 to 14 s of a push; this leaves room for queues.
 pub const PR_CHECKS_GRACE_MS: i64 = 90_000;
+/// `PrStatusResult.checks_expected_reason` values.
+pub const PR_CHECKS_EXPECTED_RECENT_PUSH: []const u8 = "recent_push";
+pub const PR_CHECKS_EXPECTED_EARLIER_COMMITS: []const u8 = "earlier_commits";
 
 /// Pull request errors (see "Pull requests").
 pub const ERR_GH_MISSING: []const u8 = "gh_missing";
@@ -847,9 +860,14 @@ pub const PrStatusResult = struct {
     review_decision: ?[]const u8 = null,
     auto_merge_enabled: bool = false,
     checks: PrChecks,
-    /// `checks.rollup` is `none` only because GitHub has not reported the
-    /// checks of a recent push yet (see "Pull request status and merge").
+    /// `checks.rollup` is `none`, but checks are expected (see "Pull request
+    /// status and merge").
     checks_expected: bool = false,
+    /// With `checks_expected`: `PR_CHECKS_EXPECTED_RECENT_PUSH` (GitHub has
+    /// not reported a fresh push's checks yet) or
+    /// `PR_CHECKS_EXPECTED_EARLIER_COMMITS` (this PR's earlier commits ran
+    /// checks, its head has none; no time limit). Null from older daemons.
+    checks_expected_reason: ?[]const u8 = null,
     /// With `include_merge_options` (null if GitHub did not answer).
     merge_options: ?PrMergeOptions = null,
     /// Draft chat message about the failing checks (`rollup` `failing` only).

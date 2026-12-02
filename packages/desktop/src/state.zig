@@ -1464,7 +1464,15 @@ fn prepareProjectionTranscriptContinuity(
     const replacement_end = replacement_start + replacement.messages.items.len;
     const prefix_count = replacement_start - current_start;
     const suffix_start = @min(@max(replacement_end, current_start) - current_start, current.messages.items.len);
-    const suffix = current.messages.items[suffix_start..];
+    // Rows past a lagging replacement are live rows the daemon has not
+    // projected yet. Rows past a replacement that rewrote history (a rewind
+    // cut, possibly by another client) are rows the daemon removed: keeping
+    // them would show them again and the next state save would write them
+    // back. Rewind and Undo require an idle chat, so a pending send always
+    // keeps its live rows.
+    const rewritten = !sendStateIsPendingDaemonTurn(current.send_state) and
+        replacementRewritesCurrentRows(current, replacement);
+    const suffix = if (rewritten) current.messages.items[0..0] else current.messages.items[suffix_start..];
     if (prefix_count == 0 and suffix.len == 0) return;
 
     var prefix_clones: std.ArrayList(ChatMessage) = .empty;
@@ -1504,6 +1512,25 @@ fn prepareProjectionTranscriptContinuity(
     prefix_owned = false;
     suffix_owned = false;
     replacement.rebuildBackgroundTasksFromMessages(allocator);
+}
+
+/// True when a position both transcripts cover holds a different durable
+/// row identity: the daemon rewrote the transcript there instead of merely
+/// lagging behind the GUI's live rows.
+fn replacementRewritesCurrentRows(current: *const ChatThread, replacement: *const ChatThread) bool {
+    const current_start = current.persisted_message_offset;
+    const replacement_start = replacement.persisted_message_offset;
+    for (replacement.messages.items, 0..) |replacement_message, index| {
+        const position = replacement_start + index;
+        if (position < current_start) continue;
+        const current_index = position - current_start;
+        if (current_index >= current.messages.items.len) break;
+        const replacement_id = replacement_message.message_id orelse continue;
+        const current_id = current.messages.items[current_index].message_id orelse continue;
+        if (replacement_id.len == 0 or current_id.len == 0) continue;
+        if (!std.mem.eql(u8, replacement_id, current_id)) return true;
+    }
+    return false;
 }
 
 fn sendStateIsPendingDaemonTurn(state: *SendState) bool {
@@ -20692,6 +20719,129 @@ test "daemon refresh keeps just-attached draft images and committed row image ex
     try std.testing.expectEqualStrings("/tmp/sent-a.png", persisted_message.image.?.path);
     try std.testing.expectEqual(@as(usize, 1), persisted_message.extra_images.len);
     try std.testing.expectEqualStrings("/tmp/sent-b.png", persisted_message.extra_images[0].path);
+}
+
+test "daemon refresh adopts a rewind applied by another client and never saves the rewound rows" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try AppState.init(allocator, &storage, app_config.AppConfig{}, .{
+        .gl_texture_uploads_enabled = false,
+        .browser_textures_enabled = false,
+    });
+    defer {
+        state.lifecycle.dirty = false;
+        state.deinit();
+    }
+
+    const full = [_]headless.store.Message{
+        .{ .message_id = "m1", .role = "user", .author = "You", .body = "first prompt" },
+        .{ .message_id = "turn:t1:msg:1", .role = "assistant", .author = "Claude", .body = "first reply" },
+        .{ .message_id = "m2", .role = "user", .author = "You", .body = "second prompt" },
+        .{ .message_id = "turn:t2:msg:1", .role = "assistant", .author = "Claude", .body = "second reply" },
+        .{ .message_id = "turn:t2:msg:2", .role = "assistant", .author = "Claude", .body = "more" },
+    };
+    const before_threads = [_]headless.store.Thread{.{
+        .local_thread_id = "chat-a",
+        .title = "Chat",
+        .provider = "claude",
+        .provider_thread_id = "session-1",
+        .messages = &full,
+    }};
+    const before = [_]headless.store.Workspace{.{ .workspace_id = "ws", .label = "ws", .path = "/tmp/rewind-elsewhere/", .threads = &before_threads }};
+    state.lifecycle.dirty = false;
+    try state.applyDaemonProjectionRefresh(.{
+        .snapshot = .{ .store_revision = 1, .workspaces = &before },
+        .store_revision = 1,
+        .envelope = .{ .instance_nonce = "rewind-elsewhere", .registry_revision = 1 },
+        .change_cursor = 1,
+    });
+    try std.testing.expectEqual(@as(usize, 5), state.project_controller.projects.items[0].threads.items[0].messages.items.len);
+
+    // Another client rewound to "second prompt": the daemon's tail now ends
+    // with the note where that prompt was, and the session is the fork.
+    const cut = [_]headless.store.Message{
+        full[0],
+        full[1],
+        .{ .message_id = "rewind-9-ab:note", .role = "system", .author = "Rewind", .body = "Rewound 1 turn" },
+    };
+    const after_threads = [_]headless.store.Thread{.{
+        .local_thread_id = "chat-a",
+        .title = "Chat",
+        .provider = "claude",
+        .provider_thread_id = "session-2",
+        .messages = &cut,
+    }};
+    const after = [_]headless.store.Workspace{.{ .workspace_id = "ws", .label = "ws", .path = "/tmp/rewind-elsewhere/", .threads = &after_threads }};
+    state.lifecycle.dirty = false;
+    try state.applyDaemonProjectionRefresh(.{
+        .snapshot = .{ .store_revision = 2, .workspaces = &after },
+        .store_revision = 2,
+        .envelope = .{ .instance_nonce = "rewind-elsewhere", .registry_revision = 2 },
+        .change_cursor = 2,
+    });
+    const thread = &state.project_controller.projects.items[0].threads.items[0];
+    try std.testing.expectEqual(@as(usize, 3), thread.messages.items.len);
+    try std.testing.expectEqualStrings("rewind-9-ab:note", thread.messages.items[2].message_id.?);
+    try std.testing.expectEqualStrings("session-2", thread.provider_thread_id.?);
+
+    // The next state save carries exactly the cut transcript.
+    var saved = try state.buildPersistedState(allocator);
+    defer saved.deinit();
+    const saved_thread = saved.value.projects[0].threads.?[0];
+    try std.testing.expectEqual(@as(usize, 3), saved_thread.message_offset + saved_thread.messages.len);
+    for (saved_thread.messages) |message| {
+        const id = message.message_id orelse continue;
+        try std.testing.expect(!std.mem.eql(u8, id, "m2"));
+        try std.testing.expect(!std.mem.startsWith(u8, id, "turn:t2:"));
+    }
+}
+
+test "projection continuity keeps live rows past a lagging tail but not past a rewritten one" {
+    const allocator = std.testing.allocator;
+    var current = try ChatThread.init(allocator, "live");
+    defer current.deinit(allocator);
+    const ids = [_][]const u8{ "m1", "turn:t1:msg:1", "m2", "turn:t2:msg:1" };
+    for (ids) |id| try current.messages.append(allocator, .{
+        .role = .assistant,
+        .author = try allocator.dupeZ(u8, "Claude"),
+        .body = try allocator.dupeZ(u8, id),
+        .message_id = try allocator.dupe(u8, id),
+    });
+
+    // The daemon's tail lags behind (it holds only the first two rows, one
+    // with newer content under the same identity): the GUI's later rows are
+    // live and stay.
+    var lagging = try ChatThread.init(allocator, "lagging");
+    defer lagging.deinit(allocator);
+    for (ids[0..2], 0..) |id, index| try lagging.messages.append(allocator, .{
+        .role = .assistant,
+        .author = try allocator.dupeZ(u8, "Claude"),
+        .body = try allocator.dupeZ(u8, if (index == 1) "updated reply" else id),
+        .message_id = try allocator.dupe(u8, id),
+    });
+    try prepareProjectionTranscriptContinuity(allocator, &current, &lagging);
+    try std.testing.expectEqual(@as(usize, 4), lagging.messages.items.len);
+    try std.testing.expectEqualStrings("updated reply", lagging.messages.items[1].body);
+
+    // A rewind note took the third row's place: the rows after it are gone.
+    var rewound = try ChatThread.init(allocator, "rewound");
+    defer rewound.deinit(allocator);
+    try rewound.messages.append(allocator, .{
+        .role = .system,
+        .author = try allocator.dupeZ(u8, "Rewind"),
+        .body = try allocator.dupeZ(u8, "Rewound 1 turn"),
+        .message_id = try allocator.dupe(u8, "rewind-1-a:note"),
+    });
+    rewound.persisted_message_offset = 2;
+    try prepareProjectionTranscriptContinuity(allocator, &current, &rewound);
+    try std.testing.expectEqual(@as(usize, 3), rewound.messages.items.len);
+    try std.testing.expectEqual(@as(usize, 0), rewound.persisted_message_offset);
+    try std.testing.expectEqualStrings("rewind-1-a:note", rewound.messages.items[2].message_id.?);
 }
 
 test "close spool load adoption keeps an unsent draft independent of pending completion" {

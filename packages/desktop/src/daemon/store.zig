@@ -2637,6 +2637,8 @@ pub const Store = struct {
         const primary_draft_image = try firstAttachment(thread.draft_image, thread.draft_images);
         const draft_images_json = try encodeExtraImagesJson(self.allocator, thread.draft_images);
         defer if (draft_images_json) |value| self.allocator.free(value);
+        const provider_thread = try self.providerThreadIdForClientWrite(thread_row_id, thread.provider_thread_id);
+        defer if (provider_thread.owned) self.allocator.free(provider_thread.value.?);
         try self.conn.exec(
             "update threads set sort_index = ?1, title = ?2, archived = ?3, committed = ?4, last_activity_at = ?5, provider_thread_id = ?6, model_ref = ?7, reasoning_effort = ?8, reasoning_variant = ?9, fast_mode = ?10, access_mode = ?11, provider = ?12, harness = ?13, tui_dock_id = ?14, draft = ?15, draft_image_path = ?16, draft_image_mime = ?17, draft_image_byte_size = ?18, draft_images_json = ?19, cwd = ?20, profile_id = ?21, runtime_id = ?22, repository_id = ?23, repository_cwd = ?24 where id = ?25 and " ++
                 "(sort_index, title, archived, committed, last_activity_at, provider_thread_id, model_ref, reasoning_effort, reasoning_variant, fast_mode, access_mode, provider, harness, tui_dock_id, draft, draft_image_path, draft_image_mime, draft_image_byte_size, draft_images_json, cwd, profile_id, runtime_id, repository_id, repository_cwd) is not " ++
@@ -2647,7 +2649,7 @@ pub const Store = struct {
                 boolToInt(thread.archived),
                 boolToInt(thread.committed),
                 thread.last_activity_at,
-                thread.provider_thread_id,
+                provider_thread.value,
                 thread.model_ref,
                 reasoning_code,
                 thread.reasoning_variant,
@@ -2715,13 +2717,18 @@ pub const Store = struct {
         self: *Self,
         thread_row_id: i64,
         message_offset: usize,
-        messages: []const store_protocol.Message,
+        snapshot_messages: []const store_protocol.Message,
         store_revision: i64,
     ) !void {
         const offset: i64 = @intCast(message_offset);
         var arena_state: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
+
+        // A conversation rewind is cutting this transcript right now: the
+        // daemon owns every row until it commits (turn_rewind.apply).
+        const guard = try self.loadRewindTranscriptGuard(arena, thread_row_id);
+        if (guard.applying) return;
 
         // Stored position of every identified row the tail replaces, so the
         // rows it does not carry can be put back where they were.
@@ -2736,6 +2743,21 @@ pub const Store = struct {
             if (rows.err) |err| return err;
         }
 
+        // Rows a rewind removed come back only through `chat.rewind.undo`. A
+        // client that built this tail before it saw the rewind still carries
+        // them, so they are dropped unless the store already holds them
+        // (never delete what is stored: that keeps a chat damaged before
+        // this guard existed as it is).
+        const messages = if (guard.active()) blk: {
+            var kept: std.ArrayList(store_protocol.Message) = .empty;
+            for (snapshot_messages, 0..) |message, index| {
+                const stored = message.message_id.len != 0 and stored_positions.contains(message.message_id);
+                if (!stored and guard.rejects(message.message_id, message_offset + index)) continue;
+                try kept.append(arena, message);
+            }
+            break :blk kept.items;
+        } else snapshot_messages;
+
         try self.conn.execNoArgs(
             \\delete from snapshot_message_positions;
             \\delete from snapshot_message_restore_positions;
@@ -2749,6 +2771,10 @@ pub const Store = struct {
             \\    or m.message_id in (
             \\        select user_message_id from chat_turns
             \\        where user_message_id is not null and committed_store_revision is not null
+            \\    )
+            \\    or m.message_id in (
+            \\        select note_message_id from chat_rewinds
+            \\        where note_message_id is not null and state in ('applied', 'expired')
             \\    )
             \\)
         , .{ thread_row_id, offset });
@@ -2839,6 +2865,119 @@ pub const Store = struct {
             \\)
             \\where thread_id = ?1
         , .{thread_row_id});
+    }
+
+    /// What the rewind ledger (`chat_rewinds`, `rewound_messages`,
+    /// `chat_turns.rewound_by`; see daemon/turn_rewind.zig) says a client
+    /// transcript write may not bring back for one thread.
+    const RewindTranscriptGuard = struct {
+        /// A conversation rewind is between its write-ahead row and its
+        /// transcript commit.
+        applying: bool = false,
+        /// Lowest cut of a conversation rewind that can still be undone:
+        /// until Undo or the next turn, nothing new may enter the transcript
+        /// at or after it (Undo puts the rewound rows back there).
+        fence: ?usize = null,
+        /// Rewound rows and the notes of undone rewinds.
+        ids: std.StringHashMapUnmanaged(void) = .empty,
+        /// `turn:<id>:msg:` of every rewound turn (its daemon-minted rows).
+        turn_prefixes: std.ArrayList([]const u8) = .empty,
+
+        fn active(self: RewindTranscriptGuard) bool {
+            return self.fence != null or self.ids.count() != 0 or self.turn_prefixes.items.len != 0;
+        }
+
+        /// `position` is the row's absolute index in the client's tail.
+        fn rejects(self: RewindTranscriptGuard, message_id: []const u8, position: usize) bool {
+            if (self.fence) |fence| if (position >= fence) return true;
+            if (message_id.len == 0) return false;
+            if (self.ids.contains(message_id)) return true;
+            for (self.turn_prefixes.items) |prefix| {
+                if (std.mem.startsWith(u8, message_id, prefix)) return true;
+            }
+            return false;
+        }
+    };
+
+    fn loadRewindTranscriptGuard(self: *Self, arena: std.mem.Allocator, thread_row_id: i64) !RewindTranscriptGuard {
+        var guard: RewindTranscriptGuard = .{};
+        {
+            var rows = try self.conn.rows(
+                \\select r.state, r.conversation, r.target_sort_index, r.note_message_id
+                \\from chat_rewinds r
+                \\join threads t on t.local_thread_id = r.local_thread_id
+                \\join workspaces w on w.id = t.workspace_id and w.workspace_id = r.workspace_id
+                \\where t.id = ?1 and r.state in ('applying', 'applied', 'undone')
+            , .{thread_row_id});
+            defer rows.deinit();
+            while (rows.next()) |row| {
+                const state = row.text(0);
+                if (std.mem.eql(u8, state, "undone")) {
+                    if (row.nullableText(3)) |note| try guard.ids.put(arena, try arena.dupe(u8, note), {});
+                    continue;
+                }
+                if (row.int(1) == 0) continue;
+                if (std.mem.eql(u8, state, "applying")) {
+                    guard.applying = true;
+                    continue;
+                }
+                const cut: usize = @intCast(@max(row.int(2), 0));
+                guard.fence = if (guard.fence) |fence| @min(fence, cut) else cut;
+            }
+            if (rows.err) |err| return err;
+        }
+        {
+            var rows = try self.conn.rows(
+                \\select rm.message_id from rewound_messages rm
+                \\join chat_rewinds r on r.rewind_id = rm.rewind_id
+                \\where rm.thread_id = ?1 and r.state = 'applied' and rm.message_id is not null
+            , .{thread_row_id});
+            defer rows.deinit();
+            while (rows.next()) |row| try guard.ids.put(arena, try arena.dupe(u8, row.text(0)), {});
+            if (rows.err) |err| return err;
+        }
+        {
+            var rows = try self.conn.rows(
+                \\select ct.turn_id, ct.user_message_id from chat_turns ct
+                \\join threads t on t.local_thread_id = ct.local_thread_id
+                \\join workspaces w on w.id = t.workspace_id and w.workspace_id = ct.workspace_id
+                \\where t.id = ?1 and ct.rewound_by is not null
+            , .{thread_row_id});
+            defer rows.deinit();
+            while (rows.next()) |row| {
+                try guard.turn_prefixes.append(arena, try std.fmt.allocPrint(arena, "turn:{s}:msg:", .{row.text(0)}));
+                if (row.nullableText(1)) |user_message_id| try guard.ids.put(arena, try arena.dupe(u8, user_message_id), {});
+            }
+            if (rows.err) |err| return err;
+        }
+        return guard;
+    }
+
+    /// A client that loaded a chat before a rewind still holds the provider
+    /// session the rewind branched away from (after an Undo: the branch). A
+    /// write carrying it keeps the stored session instead, so the thread row
+    /// never disagrees with the rewind ledger. Returns the value to store;
+    /// caller frees it with `self.allocator` when it differs from `incoming`.
+    fn providerThreadIdForClientWrite(
+        self: *Self,
+        thread_row_id: i64,
+        incoming: ?[]const u8,
+    ) !struct { value: ?[]const u8, owned: bool } {
+        const row = (try self.conn.row(
+            \\select t.provider_thread_id from threads t
+            \\join workspaces w on w.id = t.workspace_id
+            \\where t.id = ?1 and t.provider_thread_id is not ?2 and exists (
+            \\    select 1 from chat_rewinds r
+            \\    where r.workspace_id = w.workspace_id and r.local_thread_id = t.local_thread_id
+            \\      and r.conversation = 1 and (
+            \\          (r.state in ('applied', 'expired') and r.prior_provider_thread_id is ?2)
+            \\          or (r.state = 'undone' and r.new_provider_thread_id is ?2)
+            \\      )
+            \\)
+        , .{ thread_row_id, incoming })) orelse return .{ .value = incoming, .owned = false };
+        defer row.deinit();
+        const stored = row.nullableText(0) orelse return .{ .value = null, .owned = false };
+        return .{ .value = try self.allocator.dupe(u8, stored), .owned = true };
     }
 
     /// Identity-preserving full rewrite used only for one-time legacy import.
@@ -4018,6 +4157,8 @@ pub const Store = struct {
             defer freeThreadIds(self.allocator, &before);
             const draft_images_json = try encodeExtraImagesJson(self.allocator, thread.draft_images);
             defer if (draft_images_json) |value| self.allocator.free(value);
+            const provider_thread = try self.providerThreadIdForClientWrite(row.int(0), thread.provider_thread_id);
+            defer if (provider_thread.owned) self.allocator.free(provider_thread.value.?);
             try self.conn.exec(
                 "update threads set title = ?1, archived = ?2, committed = ?3, last_activity_at = ?4, provider_thread_id = ?5, model_ref = ?6, reasoning_effort = ?7, reasoning_variant = ?8, fast_mode = ?9, access_mode = ?10, provider = ?11, harness = ?12, tui_dock_id = ?13, draft = ?14, draft_image_path = ?15, draft_image_mime = ?16, draft_image_byte_size = ?17, draft_images_json = ?18, cwd = ?19, profile_id = ?20, runtime_id = ?21, repository_id = ?22, repository_cwd = ?23 where id = ?24",
                 .{
@@ -4025,7 +4166,7 @@ pub const Store = struct {
                     boolToInt(thread.archived),
                     boolToInt(thread.committed),
                     thread.last_activity_at,
-                    thread.provider_thread_id,
+                    provider_thread.value,
                     thread.model_ref,
                     reasoning_code,
                     thread.reasoning_variant,
@@ -4441,10 +4582,17 @@ pub const Store = struct {
         var committed = false;
         defer if (!committed) self.conn.rollback();
         const thread = (try self.conn.row(
-            "select 1 from threads t join workspaces w on w.id = t.workspace_id where w.workspace_id = ?1 and t.local_thread_id = ?2",
-            .{ workspace_id, local_thread_id },
-        )) orelse return error.ResourceNotFound;
+            \\select exists (select 1 from messages m where m.thread_id = t.id)
+            \\    or exists (select 1 from chat_turns ct where ct.workspace_id = ?1 and ct.local_thread_id = ?2)
+            \\from threads t join workspaces w on w.id = t.workspace_id
+            \\where w.workspace_id = ?1 and t.local_thread_id = ?2
+        , .{ workspace_id, local_thread_id })) orelse return error.ResourceNotFound;
+        const sent = thread.int(0) != 0;
         thread.deinit();
+        // Links name what a chat works on: only once it has a sent message
+        // (an accepted turn or a transcript row). Clients link right after
+        // `chat.turn.start` is accepted. Unlinking always works.
+        if (linked and !sent) return error.Conflict;
         const existing = blk: {
             const row = (try self.conn.row(
                 "select title, url, kind from thread_issue_links where workspace_id = ?1 and local_thread_id = ?2 " ++
@@ -9502,8 +9650,18 @@ test "issue links: set, remove, cap, unknown threads, revision bumps and chats p
     var draft = testThread("draft", "Draft");
     draft.committed = false;
     _ = try store.upsertThread(.{ .mutation = testHeader("issue-draft", null), .workspace_id = "ws", .thread = draft });
+    _ = try store.upsertThread(.{ .mutation = testHeader("issue-unsent", null), .workspace_id = "ws", .thread = testThread("unsent", "Not sent yet") });
 
     const ref: issue_protocol.IssueRef = .{ .host = "github.com", .repository = "acme/app", .key = "7", .number = 7, .url = "https://github.com/acme/app/issues/7", .title = "Dark mode" };
+    // A chat with nothing sent yet cannot link (unlinking is always fine).
+    try std.testing.expectError(error.Conflict, store.setThreadIssueLink("ws", "unsent", ref, true, 9));
+    try std.testing.expect(try store.setThreadIssueLink("ws", "unsent", ref, false, 9) == null);
+    for ([_][]const u8{ "thread", "draft" }) |thread_id| {
+        try store.conn.exec(
+            "insert into messages (thread_id, sort_index, role, author, body, message_id) values ((select t.id from threads t join workspaces w on w.id = t.workspace_id where w.workspace_id = 'ws' and t.local_thread_id = ?1), 0, 0, 'You', 'Fix #7', 'sent-1')",
+            .{thread_id},
+        );
+    }
     const before = try store.storeRevision();
     const linked = (try store.setThreadIssueLink("ws", "thread", ref, true, 10)).?;
     try std.testing.expectEqual(before + 1, linked);
@@ -9589,6 +9747,7 @@ test "v18 stores upgrade to v19 with their data and gain the issue link ledger" 
             "insert into threads (workspace_id, sort_index, title, local_thread_id, provider, harness) values ((select id from workspaces where workspace_id = 'v18-ws'), 0, 'Old chat', 'old', 0, 0)",
             .{},
         );
+        try conn.exec("insert into messages (thread_id, sort_index, role, author, body, message_id) values ((select id from threads where local_thread_id = 'old'), 0, 0, 'You', 'hello', 'm-old')", .{});
         try conn.exec("insert into thread_descriptions (workspace_id, local_thread_id, description) values ('v18-ws', 'old', 'kept')", .{});
         try conn.exec("insert into workspace_aliases (alias_workspace_id, workspace_id) values ('alias', 'v18-ws')", .{});
         const missing = try conn.row("select 1 from sqlite_master where name = 'thread_issue_links'", .{});

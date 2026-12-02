@@ -739,25 +739,16 @@ fn resolveWindowsCliPathWith(allocator: std.mem.Allocator, executable: []const u
     return allocator.dupe(u8, executable);
 }
 
-pub fn spawnDaemon(allocator: std.mem.Allocator, exe_path: []const u8) !void {
+pub fn spawnDaemon(allocator: std.mem.Allocator, pref_path: []const u8, exe_path: []const u8) !void {
     const daemon_exe = try daemonExecutablePath(allocator, exe_path);
     defer allocator.free(daemon_exe);
     if (builtin.os.tag == .windows) {
         log.info("spawning Windows session daemon executable={s}", .{daemon_exe});
         return spawnWindowsDaemon(allocator, daemon_exe);
     }
-
-    const daemon_exe_z = try allocator.dupeZ(u8, daemon_exe);
-    defer allocator.free(daemon_exe_z);
-
-    const fork_result = std.c.fork();
-    if (fork_result < 0) return error.ForkFailed;
-    if (fork_result == 0) {
-        _ = std.c.setsid();
-        var child_argv: [3:null]?[*:0]const u8 = .{ daemon_exe_z.ptr, "__session-daemon", null };
-        _ = std.c.execve(daemon_exe_z.ptr, &child_argv, std.c.environ);
-        std.c._exit(127);
-    }
+    // Same stdio as every other spawn path: the GUI's log, never the
+    // launcher's terminal (daemon/client.zig `DaemonStdio`).
+    return daemon_client.spawnPosixDaemon(allocator, pref_path, daemon_exe);
 }
 
 fn spawnWindowsDaemon(allocator: std.mem.Allocator, daemon_exe: []const u8) !void {
@@ -2315,6 +2306,9 @@ pub const Daemon = struct {
     rewind_locks: std.ArrayList([]u8) = .empty,
     /// Scripted GitHub CLI for pull request tests; null runs the real `gh`.
     gh_runner_override: ?pull_request.Runner = null,
+    /// Tests: the provider's answer to a rewind's session fork; null asks
+    /// the real provider.
+    rewind_fork_override: ?turn_rewind.ForkResult = null,
     /// GitHub issue results in memory only, and the cap on concurrent `gh`
     /// processes for issues (daemon/issues.zig).
     issue_cache: issues.Cache,
@@ -17691,6 +17685,9 @@ fn rewindEnvBusy(ctx: *anyopaque, arena: std.mem.Allocator, workspace_id: []cons
 /// turn; Claude's own file checkpoints are never used.
 fn rewindEnvFork(ctx: *anyopaque, arena: std.mem.Allocator, request: turn_rewind.ForkRequest) turn_rewind.ForkResult {
     const context: *RewindContext = @ptrCast(@alignCast(ctx));
+    if (context.daemon.rewind_fork_override) |result| return result;
+    // Hermetic ITs (the offline stub provider): branch without a provider.
+    if (chatStubEnabledFromEnv(arena)) return .{ .forked = "stub-forked-thread" };
     const provider = parseEnum(harness.Provider, request.provider) orelse return .{ .failed = "unknown provider" };
     var client = send_runner.connectProvider(context.daemon.allocator, provider, request.cwd, false) catch |err|
         return .{ .failed = @errorName(err) };
@@ -17850,6 +17847,7 @@ fn rewindErrorResponse(allocator: std.mem.Allocator, id_value: std.json.Value, e
         error.ConversationUnsupported => errorResponseAlloc(allocator, id_value, rewind_protocol.ERR_CONVERSATION_UNSUPPORTED, "this chat's conversation cannot be rewound"),
         error.ConversationForkFailed => errorResponseAlloc(allocator, id_value, rewind_protocol.ERR_CONVERSATION_FORK_FAILED, "Claude could not branch its session at this message; nothing was changed"),
         error.UndoUnavailable => errorResponseAlloc(allocator, id_value, rewind_protocol.ERR_UNDO_UNAVAILABLE, "this rewind can no longer be undone"),
+        error.UnknownRewind => errorResponseAlloc(allocator, id_value, headless.protocol.ERR_RESOURCE_NOT_FOUND, "this chat has no rewind with that id"),
         error.InvalidParams => errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid rewind request"),
         error.StoreUnavailable, error.SimulatedCrash => errorResponseAlloc(allocator, id_value, headless.protocol.ERR_STORE_UNAVAILABLE, "store is unavailable"),
     };
@@ -17935,6 +17933,23 @@ fn rewindApplyResponse(daemon: *Daemon, id_value: std.json.Value, params: std.js
     const env = rewindEnv(&ctx, store, threaded.io());
     var outcome = turn_rewind.apply(&env, plan, request) catch |err| return try rewindErrorResponse(allocator, id_value, err);
     defer outcome.deinit();
+    if (outcome.noop) {
+        log.info("chat rewind changed nothing skipped={d}", .{outcome.skipped.len});
+        const unchanged = rewindThreadTail(daemon, service, request.workspace_id, request.local_thread_id) catch |err|
+            return try storeErrorResponse(allocator, id_value, err);
+        defer freeThreadGetResult(allocator, unchanged);
+        var unchanged_thread = unchanged.thread;
+        unchanged_thread.messages = boundedTranscriptTail(unchanged.thread.messages, TRANSCRIPT_PAGE_BYTE_BUDGET);
+        unchanged_thread.message_offset = if (unchanged_thread.messages.len == 0) 0 else unchanged_thread.messages[0].sort_index;
+        return try okValueResponse(allocator, id_value, rewind_protocol.ApplyResult{
+            .rewind_id = "",
+            .applied = false,
+            .skipped = outcome.skipped,
+            .prompt_text = outcome.prompt_text,
+            .store_revision = outcome.store_revision,
+            .thread = unchanged_thread,
+        });
+    }
     applied = true;
     log.info("chat rewound rewind_id={s} restored={d} skipped={d}", .{ outcome.rewind_id, outcome.restored.len, outcome.skipped.len });
 
@@ -19373,6 +19388,7 @@ fn chatIssueLinkResponse(daemon: *Daemon, id_value: std.json.Value, params: std.
         const revision = svc.store.setThreadIssueLink(request.workspace_id, request.local_thread_id, request.ref, request.linked, nowMs()) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidParams => return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "a chat can link at most 8 issues"),
+            error.Conflict => return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_STATE, "send a message in this chat before linking issues to it"),
             else => return try storeErrorResponse(allocator, id_value, err),
         };
         const links = svc.store.threadIssueLinks(arena, request.workspace_id, request.local_thread_id) catch |err| return try storeErrorResponse(allocator, id_value, err);
@@ -19402,9 +19418,31 @@ fn gitChangesPrGitUnavailable(allocator: std.mem.Allocator, id_value: std.json.V
 
 /// A root this workspace already surfaced (claims, reviews, status).
 fn gitChangesPrRootKnown(daemon: *Daemon, arena: std.mem.Allocator, workspace_id: []const u8, root: []const u8) !bool {
-    daemon.git_changes.mutex.lock();
-    defer daemon.git_changes.mutex.unlock();
-    return try gitChangesRootKnownLocked(daemon, arena, workspace_id, root);
+    {
+        daemon.git_changes.mutex.lock();
+        defer daemon.git_changes.mutex.unlock();
+        if (try gitChangesRootKnownLocked(daemon, arena, workspace_id, root)) return true;
+    }
+    // Right after a daemon start no chat-routed call has registered any root
+    // yet; a repository the workspace's own listing (`git.changes.workspace`)
+    // contains is known all the same.
+    var git = git_changes.Git.init(arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    defer git.deinit();
+    const listed = gitChangesWorkspaceRoots(daemon, arena, &git, workspace_id) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    for (listed) |candidate| {
+        if (!std.mem.eql(u8, candidate, root)) continue;
+        daemon.git_changes.mutex.lock();
+        defer daemon.git_changes.mutex.unlock();
+        gitChangesRememberRootLocked(daemon, workspace_id, root);
+        return true;
+    }
+    return false;
 }
 
 /// Candidate repositories for `pr_prepare`: the request's `root`, else the
@@ -27587,13 +27625,43 @@ test "pull request auto-merge and the post-push grace period run end to end agai
     gh.history = .{ .exit_code = 0, .stdout = "{\"data\":{\"repository\":{\"pullRequest\":{\"commits\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":null}}]}},\"pullRequests\":{\"nodes\":[]},\"defaultBranchRef\":{\"target\":{\"statusCheckRollup\":null}}}}}" };
     const no_ci = (try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_STATUS, .{ .workspace_id = "ws-pr", .root = root, .number = 12 })).object.get("result").?.object;
     try std.testing.expect(!no_ci.get("checks_expected").?.bool);
-    // Long after the push: no history call at all, and no wait.
-    gh.history = .{ .exit_code = 1, .stderr = "history must not be asked\n" };
+    // Long after the push, checks ran only on other PRs (or GitHub did not
+    // say): none means none, no wait.
+    const repository_only = gh.history;
+    gh.history = .{ .exit_code = 0, .stdout = "{\"data\":{\"repository\":{\"pullRequest\":{\"commits\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":null}}]}},\"pullRequests\":{\"nodes\":[{\"commits\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":{\"state\":\"SUCCESS\"}}}]}}]},\"defaultBranchRef\":null}}}" };
     gh.view = .{ .exit_code = 0, .stdout = try testPrView(arena, "OPEN", false, "MERGEABLE", "CLEAN", false) };
     const history_settled = gh.countCalls("pullRequests(first:5");
     const settled = (try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_STATUS, .{ .workspace_id = "ws-pr", .root = root, .number = 12 })).object.get("result").?.object;
     try std.testing.expect(!settled.get("checks_expected").?.bool);
-    try std.testing.expectEqual(history_settled, gh.countCalls("pullRequests(first:5"));
+    try std.testing.expect(settled.get("checks_expected_reason") == null or settled.get("checks_expected_reason").? == .null);
+    try std.testing.expectEqual(history_settled + 1, gh.countCalls("pullRequests(first:5"));
+    gh.history = .{ .exit_code = 1, .stderr = "GraphQL: something went wrong\n" };
+    const unknown_history = (try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_STATUS, .{ .workspace_id = "ws-pr", .root = root, .number = 12 })).object.get("result").?.object;
+    try std.testing.expect(!unknown_history.get("checks_expected").?.bool);
+
+    // A GitHub Actions outage: this PR's previous head ran (failing)
+    // checks, the new head's workflow never started, and the PR has not
+    // changed for a long time (merge state CLEAN, rollup none). Checks stay
+    // expected with no time limit; a plain merge says what is known and
+    // only "Merge anyway" merges.
+    gh.history = .{ .exit_code = 0, .stdout = "{\"data\":{\"repository\":{\"pullRequest\":{\"commits\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":{\"state\":\"FAILURE\"}}},{\"commit\":{\"statusCheckRollup\":null}}]}},\"pullRequests\":{\"nodes\":[]},\"defaultBranchRef\":null}}}" };
+    const outage = (try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_STATUS, .{ .workspace_id = "ws-pr", .root = root, .number = 12 })).object.get("result").?.object;
+    try std.testing.expectEqualStrings("none", outage.get("checks").?.object.get("rollup").?.string);
+    try std.testing.expect(outage.get("checks_expected").?.bool);
+    try std.testing.expectEqualStrings(git_changes_protocol.PR_CHECKS_EXPECTED_EARLIER_COMMITS, outage.get("checks_expected_reason").?.string);
+    const merges_before_outage = gh.countCalls("pr merge");
+    const held = try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_MERGE, .{ .workspace_id = "ws-pr", .root = root, .number = 12, .head_sha = head });
+    try std.testing.expectEqualStrings(git_changes_protocol.ERR_CHECKS_PENDING, testPrErrorCode(held));
+    try std.testing.expectEqualStrings(
+        "Earlier commits on this pull request ran checks, but GitHub has reported none for the latest one. Wait, or use Merge anyway.",
+        held.object.get("error").?.object.get("message").?.string,
+    );
+    try std.testing.expectEqual(merges_before_outage, gh.countCalls("pr merge"));
+    const outage_anyway = (try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_MERGE, .{ .workspace_id = "ws-pr", .root = root, .number = 12, .override_checks = true, .head_sha = head })).object.get("result").?.object;
+    try std.testing.expectEqualStrings("merged", outage_anyway.get("outcome").?.string);
+    try std.testing.expectEqual(merges_before_outage + 1, gh.countCalls("pr merge"));
+
+    gh.history = repository_only;
     const plain = (try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_MERGE, .{ .workspace_id = "ws-pr", .root = root, .number = 12, .head_sha = head })).object.get("result").?.object;
     try std.testing.expectEqualStrings("merged", plain.get("outcome").?.string);
 
@@ -27647,6 +27715,193 @@ fn testIssueResult(reply: std.json.Value) !std.json.ObjectMap {
         return error.TestUnexpectedError;
     }
     return reply.object.get("result").?.object;
+}
+
+test "pull request calls accept a root the workspace lists right after a daemon start" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var git = git_changes.Git.init(arena) catch return error.SkipZigTest;
+    defer git.deinit();
+    for ([_][]const []const u8{
+        &.{ "init", "-q", "-b", "main" },
+        &.{ "remote", "add", "origin", "git@github.com:acme/app.git" },
+        &.{ "checkout", "-q", "-b", "feature/x" },
+    }) |args| {
+        const result = try git.run(root, args, .{ .read_only = false });
+        if (!result.ok()) return error.SkipZigTest;
+    }
+    const db_dir = try std.fs.path.join(allocator, &.{ root, ".verde-test" });
+    defer allocator.free(db_dir);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, db_dir);
+    const db_path = try std.fs.path.join(allocator, &.{ db_dir, "state.sqlite" });
+    defer allocator.free(db_path);
+    var daemon = Daemon.init(allocator);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const client_id = try registerTestClientId(&daemon, allocator);
+    defer allocator.free(client_id);
+    var gh: TestScriptedGh = .{ .arena = arena };
+    daemon.gh_runner_override = gh.runner();
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "workspace.upsert", .{
+        .mutation = .{ .request_key = "pr-root-ws", .client_id = client_id },
+        .workspace = .{ .workspace_id = "ws-root", .label = "App", .path = root },
+    }));
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "workspace.repository.binding.upsert", .{
+        .mutation = .{ .request_key = "pr-root-bind", .client_id = client_id },
+        .workspace_id = "ws-root",
+        .repository_id = "primary",
+        .binding = .{ .runtime_id = daemon.runtime_id, .root_path = root },
+    }));
+
+    // Nothing chat-routed ran yet: `pr_status` with only `root` reaches gh
+    // because the workspace's own listing has that root.
+    gh.list = .{ .exit_code = 0, .stdout = "[{\"number\":12}]" };
+    gh.view = .{ .exit_code = 0, .stdout = try testPrView(arena, "OPEN", false, "MERGEABLE", "CLEAN", false) };
+    const status = (try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_STATUS, .{ .workspace_id = "ws-root", .root = root })).object.get("result").?.object;
+    try std.testing.expectEqualStrings("open", status.get("state").?.string);
+    const listed = try testIssueResult(try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_WORKSPACE, .{ .workspace_id = "ws-root" }));
+    try std.testing.expectEqualStrings(root, listed.get("repos").?.array.items[0].object.get("root").?.string);
+    // A root the workspace does not list is still refused before gh runs.
+    const calls = gh.calls.items.len;
+    const foreign = try testPrRpc(&daemon, arena, git_changes_protocol.METHOD_PR_STATUS, .{ .workspace_id = "ws-root", .root = "/nowhere/else" });
+    try std.testing.expectEqualStrings(headless.protocol.ERR_INVALID_PARAMS, testPrErrorCode(foreign));
+    try std.testing.expectEqual(calls, gh.calls.items.len);
+}
+
+test "rewind end to end: another client's stale state save cannot bring the rewound turn back, and undo still works" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var daemon = Daemon.init(allocator);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    rewindOpenStore(&daemon, daemon.store_service.?, root);
+    daemon.rewind_fork_override = .{ .forked = "session-2" };
+    const client_id = try registerTestClientId(&daemon, allocator);
+    defer allocator.free(client_id);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const ws = "ws-rewind";
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "workspace.upsert", .{
+        .mutation = .{ .request_key = "rw-ws", .client_id = client_id },
+        .workspace = .{ .workspace_id = ws, .label = "Rewind", .path = root },
+    }));
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.upsert", .{
+        .mutation = .{ .request_key = "rw-thread", .client_id = client_id },
+        .workspace_id = ws,
+        .thread = .{ .local_thread_id = "t-rw", .title = "Rewind me", .provider = "claude", .provider_thread_id = "session-1" },
+    }));
+    // Two committed Claude turns, as the turn commit path stores them.
+    const rows = [_]store_protocol.Message{
+        .{ .message_id = "u1", .role = "user", .author = "You", .body = "first prompt", .created_at_ms = 10, .updated_at_ms = 10 },
+        .{ .message_id = "turn:rt1:msg:1", .role = "assistant", .author = "Claude", .body = "first reply", .created_at_ms = 11, .updated_at_ms = 11 },
+        .{ .message_id = "u2", .role = "user", .author = "You", .body = "second prompt", .created_at_ms = 20, .updated_at_ms = 20 },
+        .{ .message_id = "turn:rt2:msg:1", .role = "assistant", .author = "Claude", .body = "second reply", .created_at_ms = 21, .updated_at_ms = 21 },
+    };
+    for (rows, 0..) |row, index| {
+        _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.message.append", .{
+            .mutation = .{ .request_key = try std.fmt.allocPrint(arena, "rw-msg-{d}", .{index}), .client_id = client_id },
+            .workspace_id = ws,
+            .thread_id = "t-rw",
+            .message = row,
+        }));
+    }
+    {
+        const conn = daemon.store_service.?.store.conn;
+        try conn.execNoArgs(
+            \\insert into chat_turns (turn_id, workspace_id, local_thread_id, status, started_at_ms, provider, user_message_id, provider_turn_ref, committed_store_revision, checkpoint_state)
+            \\values ('rt1', 'ws-rewind', 't-rw', 'completed', 100, 'claude', 'u1', 'uuid-1', 1, 'none'),
+            \\       ('rt2', 'ws-rewind', 't-rw', 'completed', 200, 'claude', 'u2', 'uuid-2', 1, 'none')
+        );
+    }
+    const before = try testRewindTranscript(&daemon, arena, ws, "t-rw");
+    try std.testing.expectEqualStrings("u1:first prompt|turn:rt1:msg:1:first reply|u2:second prompt|turn:rt2:msg:1:second reply|", before);
+
+    // Another client (not the GUI pane) rewinds to the second prompt.
+    const previewed = try testIssueResult(try testPrRpc(&daemon, arena, rewind_protocol.METHOD_PREVIEW, .{ .workspace_id = ws, .local_thread_id = "t-rw", .message_id = "u2" }));
+    try std.testing.expectEqualStrings("native", previewed.get("conversation_mode").?.string);
+    const applied = try testIssueResult(try testPrRpc(&daemon, arena, rewind_protocol.METHOD_APPLY, .{
+        .workspace_id = ws,
+        .local_thread_id = "t-rw",
+        .plan_id = previewed.get("plan_id").?.string,
+        .conversation = true,
+    }));
+    const rewind_id = applied.get("rewind_id").?.string;
+    const cut = try testRewindTranscript(&daemon, arena, ws, "t-rw");
+    try std.testing.expect(std.mem.startsWith(u8, cut, "u1:first prompt|turn:rt1:msg:1:first reply|rewind-"));
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, cut, "|"));
+
+    // The GUI saves the projection it built before it saw the rewind, under
+    // the current revision: rewound rows, the old session, no timestamps.
+    const stale_rows = [_]store_protocol.Message{
+        rows[0],
+        rows[1],
+        .{ .message_id = "u2", .role = "user", .author = "You", .body = "second prompt" },
+        .{ .message_id = "turn:rt2:msg:1", .role = "assistant", .author = "Claude", .body = "second reply" },
+    };
+    try testRewindStaleSave(&daemon, arena, client_id, ws, root, "rw-stale-1", &stale_rows, "session-1");
+    try std.testing.expectEqualStrings(cut, try testRewindTranscript(&daemon, arena, ws, "t-rw"));
+    const thread = (try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.get", .{ .workspace_id = ws, .local_thread_id = "t-rw" }))).get("thread").?.object;
+    try std.testing.expectEqualStrings("session-2", thread.get("provider_thread_id").?.string);
+
+    // An unknown rewind id says so; the real one still undoes exactly.
+    const unknown = try testPrRpc(&daemon, arena, rewind_protocol.METHOD_UNDO, .{ .workspace_id = ws, .local_thread_id = "t-rw", .rewind_id = "rewind-0-nope" });
+    try std.testing.expectEqualStrings(headless.protocol.ERR_RESOURCE_NOT_FOUND, testPrErrorCode(unknown));
+    try std.testing.expectEqualStrings("this chat has no rewind with that id", unknown.object.get("error").?.object.get("message").?.string);
+    _ = try testIssueResult(try testPrRpc(&daemon, arena, rewind_protocol.METHOD_UNDO, .{ .workspace_id = ws, .local_thread_id = "t-rw", .rewind_id = rewind_id }));
+    try std.testing.expectEqualStrings(before, try testRewindTranscript(&daemon, arena, ws, "t-rw"));
+
+    // A save of the cut view arriving after the undo changes nothing.
+    var note_row = (try daemon.store_service.?.store.conn.row("select note_message_id from chat_rewinds where rewind_id = ?1", .{rewind_id})).?;
+    const note_id = try arena.dupe(u8, note_row.text(0));
+    note_row.deinit();
+    const cut_rows = [_]store_protocol.Message{ rows[0], rows[1], .{ .message_id = note_id, .role = "system", .author = "Rewind", .body = "Rewound 1 turn" } };
+    try testRewindStaleSave(&daemon, arena, client_id, ws, root, "rw-stale-2", &cut_rows, "session-2");
+    try std.testing.expectEqualStrings(before, try testRewindTranscript(&daemon, arena, ws, "t-rw"));
+    const restored = (try testIssueResult(try testPrRpc(&daemon, arena, "chat.thread.get", .{ .workspace_id = ws, .local_thread_id = "t-rw" }))).get("thread").?.object;
+    try std.testing.expectEqualStrings("session-1", restored.get("provider_thread_id").?.string);
+}
+
+fn testRewindTranscript(daemon: *Daemon, arena: std.mem.Allocator, workspace_id: []const u8, thread_id: []const u8) ![]const u8 {
+    const thread = (try testIssueResult(try testPrRpc(daemon, arena, "chat.thread.get", .{ .workspace_id = workspace_id, .local_thread_id = thread_id }))).get("thread").?.object;
+    var out: std.ArrayList(u8) = .empty;
+    for (thread.get("messages").?.array.items) |message| {
+        try out.print(arena, "{s}:{s}|", .{ message.object.get("message_id").?.string, message.object.get("body").?.string });
+    }
+    return out.items;
+}
+
+fn testRewindStaleSave(
+    daemon: *Daemon,
+    arena: std.mem.Allocator,
+    client_id: []const u8,
+    workspace_id: []const u8,
+    path: []const u8,
+    key: []const u8,
+    messages: []const store_protocol.Message,
+    provider_thread_id: []const u8,
+) !void {
+    const revision: u64 = @intCast((try testIssueResult(try testPrRpc(daemon, arena, "chat.thread.get", .{ .workspace_id = workspace_id, .local_thread_id = "t-rw" }))).get("store_revision").?.integer);
+    const threads = [_]store_protocol.Thread{.{ .local_thread_id = "t-rw", .title = "Rewind me", .provider = "claude", .provider_thread_id = provider_thread_id, .messages = messages }};
+    const workspaces = [_]store_protocol.Workspace{.{ .workspace_id = workspace_id, .label = "Rewind", .path = path, .threads = &threads }};
+    _ = try testIssueResult(try testPrRpc(daemon, arena, headless.store.METHOD_STATE_SNAPSHOT_REPLACE, store_protocol.SnapshotReplaceRequest{
+        .mutation = .{ .request_key = key, .expected_store_revision = revision, .client_id = client_id },
+        .snapshot = .{ .store_revision = revision, .workspaces = &workspaces },
+    }));
 }
 
 test "issue intake end to end: list, view, link, the stored message carries the block, and gh failures" {
@@ -27714,6 +27969,9 @@ test "issue intake end to end: list, view, link, the stored message carries the 
         .workspace_id = ws,
         .thread = .{ .local_thread_id = "t-issue", .title = "Fix the search filter" },
     }));
+    // Nothing sent yet (the picker creates the chat first): no link.
+    const unsent = try testPrRpc(&daemon, arena, issue_protocol.METHOD_CHAT_ISSUE_LINK, .{ .workspace_id = ws, .local_thread_id = "t-issue", .ref = ref });
+    try std.testing.expectEqualStrings(headless.protocol.ERR_INVALID_STATE, testPrErrorCode(unsent));
     const prompt = try std.fmt.allocPrint(arena, "{s}\n\n{s}", .{ issue_protocol.DEFAULT_ISSUE_PROMPT, context_text });
     _ = try testIssueResult(try testPrRpc(&daemon, arena, "chat.message.append", .{
         .mutation = .{ .request_key = "issue-message", .client_id = client_id },

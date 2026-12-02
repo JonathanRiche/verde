@@ -63,25 +63,34 @@ pub const LogEntry = struct {
     }
 };
 
+/// `<pref_path>/logs/verde.stderr.log`: the GUI's stderr log, which every
+/// session daemon it or the CLI spawns appends to as well.
+pub fn stderrLogPathAlloc(allocator: std.mem.Allocator, pref_path: []const u8) ![]u8 {
+    return std.fs.path.join(allocator, &.{ pref_path, "logs", STDERR_LOG_FILE_NAME });
+}
+
+/// Ready the stderr log for a process about to append to it: create
+/// `logs/` and rotate the log once it is past the cap. Returns its path.
+pub fn prepareStderrLog(io: std.Io, allocator: std.mem.Allocator, pref_path: []const u8) ![]u8 {
+    var pref_dir = try std.Io.Dir.openDirAbsolute(io, pref_path, .{});
+    defer pref_dir.close(io);
+    try pref_dir.createDirPath(io, "logs");
+    const stderr_path = try stderrLogPathAlloc(allocator, pref_path);
+    errdefer allocator.free(stderr_path);
+    rotateStderrLogIfOversized(io, pref_dir, allocator, stderr_path);
+    return stderr_path;
+}
+
 pub fn init(io: std.Io, pref_path: []const u8) !void {
     if (initialized) return;
     runtime_io = io;
 
-    var pref_dir = try std.Io.Dir.openDirAbsolute(io, pref_path, .{});
-    defer pref_dir.close(io);
-    try pref_dir.createDirPath(io, "logs");
-
     const allocator = std.heap.page_allocator;
-    const logs_dir = try std.fs.path.join(allocator, &.{ pref_path, "logs" });
-    defer allocator.free(logs_dir);
-
-    const stderr_path = try std.fs.path.join(allocator, &.{ logs_dir, STDERR_LOG_FILE_NAME });
+    const stderr_path = try prepareStderrLog(io, allocator, pref_path);
     errdefer allocator.free(stderr_path);
 
-    const crash_path = try std.fs.path.join(allocator, &.{ logs_dir, LAST_CRASH_LOG_FILE_NAME });
+    const crash_path = try std.fs.path.join(allocator, &.{ pref_path, "logs", LAST_CRASH_LOG_FILE_NAME });
     errdefer allocator.free(crash_path);
-
-    rotateStderrLogIfOversized(io, pref_dir, allocator, stderr_path);
 
     var log_file = try std.Io.Dir.createFileAbsolute(io, stderr_path, .{
         .read = true,

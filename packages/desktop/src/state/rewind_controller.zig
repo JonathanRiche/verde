@@ -573,6 +573,13 @@ fn handleJob(self: anytype, job: *Job) void {
                 return;
             }
             const value = response.response.result orelse return;
+            if (!applyResultApplied(value)) {
+                // Files only and every ticked file changed since the preview:
+                // the daemon recorded nothing, so there is nothing to undo.
+                controller.setError("Nothing was rewound: the ticked files changed since the preview. Reopen the sheet to check.");
+                self.markDirty();
+                return;
+            }
             const put_back = controller.put_back and job.apply.conversation;
             applyThreadResult(self, job.apply.workspace_id, job.apply.local_thread_id, value);
             const restored = countArray(value, "restored");
@@ -609,6 +616,13 @@ fn handleJob(self: anytype, job: *Job) void {
             self.markDirty();
         },
     }
+}
+
+/// Older daemons omit `applied`; their applies always recorded a rewind.
+fn applyResultApplied(value: std.json.Value) bool {
+    if (value != .object) return true;
+    const flag = value.object.get("applied") orelse return true;
+    return flag != .bool or flag.bool;
 }
 
 fn countArray(value: std.json.Value, field: []const u8) usize {

@@ -282,6 +282,8 @@ pub fn main(init: std.process.Init) !void {
     try runChatMcpToolLayerScenario(allocator, io);
     try runChatOrchestrationScenario(allocator, io);
     try runChatSubagentOpenScenario(allocator, io); // A-18
+    // A rewind by one client survives another client's stale state save.
+    if (posix_pty_supported) try runRewindStaleSaveScenario(allocator, io);
     try runScheduleScenario(allocator, io);
     // M4-P5 fix amendment: failed-first identity adoption converges via retry
     // to a single identity set across flush + daemon restart. POSIX-gated.
@@ -6745,6 +6747,190 @@ fn startStubChatTurn(
     if (!parsed.response.isOk()) return error.ChatTurnStartFailed;
 }
 
+/// Transcript of one chat as `chat.thread.get` returns it ("id:body|" per
+/// row), plus its provider session and the store revision.
+const RewindItTranscript = struct { rows: []const u8, provider_thread_id: []const u8, store_revision: u64 };
+
+fn rewindItTranscript(arena: std.mem.Allocator, client: *headless.Client, workspace_id: []const u8, thread_id: []const u8) !RewindItTranscript {
+    var parsed = try client.call("chat.thread.get", .{ .workspace_id = workspace_id, .local_thread_id = thread_id });
+    defer parsed.deinit();
+    const result = parsed.response.result orelse return error.RewindItThreadGetFailed;
+    const thread = jsonObjectField(result, "thread") orelse return error.RewindItThreadGetShape;
+    const messages = jsonObjectField(thread, "messages") orelse return error.RewindItThreadGetShape;
+    if (messages != .array) return error.RewindItThreadGetShape;
+    var rows: std.ArrayList(u8) = .empty;
+    for (messages.array.items) |message| {
+        try rows.print(arena, "{s}:{s}|", .{ rewindItText(message, "message_id"), rewindItText(message, "body") });
+    }
+    const provider = jsonObjectField(thread, "provider_thread_id") orelse .null;
+    const revision = jsonObjectField(result, "store_revision") orelse return error.RewindItThreadGetShape;
+    if (revision != .integer) return error.RewindItThreadGetShape;
+    return .{
+        .rows = rows.items,
+        .provider_thread_id = if (provider == .string) try arena.dupe(u8, provider.string) else "",
+        .store_revision = @intCast(revision.integer),
+    };
+}
+
+fn rewindItText(object: std.json.Value, name: []const u8) []const u8 {
+    const value = jsonObjectField(object, name) orelse return "";
+    return if (value == .string) value.string else "";
+}
+
+/// Client B saves a projection built before client A's rewind, under the
+/// current store revision (the guard a stale GUI projection still passes).
+fn rewindItStaleSave(
+    client: *headless.Client,
+    client_id: []const u8,
+    key: []const u8,
+    path: []const u8,
+    revision: u64,
+    messages: []const headless.store.Message,
+    provider_thread_id: []const u8,
+) !void {
+    const threads = [_]headless.store.Thread{.{
+        .local_thread_id = "rewind-thread",
+        .title = "Rewind IT",
+        .provider = "claude",
+        .provider_thread_id = provider_thread_id,
+        .messages = messages,
+    }};
+    const workspaces = [_]headless.store.Workspace{.{ .workspace_id = "rewind-ws", .label = "Rewind IT", .path = path, .threads = &threads }};
+    const request: headless.store.SnapshotReplaceRequest = .{
+        .mutation = .{ .request_key = key, .client_id = client_id, .expected_store_revision = revision },
+        .snapshot = .{ .store_revision = revision, .workspaces = &workspaces },
+    };
+    var parsed = try client.call(headless.store.METHOD_STATE_SNAPSHOT_REPLACE, request);
+    defer parsed.deinit();
+    if (!parsed.response.isOk()) return error.RewindItStaleSaveRejected;
+}
+
+/// Client A rewinds a chat over RPC; client B (a GUI that never saw the
+/// rewind) then saves its old projection. The daemon keeps the cut, the
+/// note and the forked session, Undo still restores the turn exactly, and a
+/// stale save after the Undo changes nothing.
+fn runRewindStaleSaveScenario(allocator: std.mem.Allocator, io: std.Io) !void {
+    const pref_path = try makePrefPath(allocator, "rewind-stale-save");
+    defer allocator.free(pref_path);
+    defer std.Io.Dir.cwd().deleteTree(io, pref_path) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, pref_path);
+    const store_dir = try std.fs.path.join(allocator, &.{ pref_path, "store" });
+    defer allocator.free(store_dir);
+    try std.Io.Dir.cwd().createDirPath(io, store_dir);
+    var isolation = try EndpointIsolation.install(allocator, pref_path);
+    defer isolation.deinit(allocator);
+    const self_exe = try std.process.executablePathAlloc(io, allocator);
+    defer allocator.free(self_exe);
+    var child = try spawnIsolatedDaemonWithEnv(allocator, io, self_exe, pref_path, .{
+        .store_dir = store_dir,
+        .chat_stub = true,
+    });
+    defer child.kill(io);
+
+    var decode_arena = std.heap.ArenaAllocator.init(allocator);
+    defer decode_arena.deinit();
+    const arena = decode_arena.allocator();
+    var transport: sessionizer.HeadlessTransport = .{ .allocator = arena, .pref_path = pref_path };
+    var client = sessionizer.headlessClient(arena, &transport);
+
+    // Two committed Claude turns (offline stub provider).
+    for ([_][2][]const u8{ .{ "rewind-turn-1", "rewind-user-1" }, .{ "rewind-turn-2", "rewind-user-2" } }, 0..) |turn, index| {
+        var parsed = try client.call("chat.turn.start", .{
+            .turn_id = turn[0],
+            .workspace_id = "rewind-ws",
+            .local_thread_id = "rewind-thread",
+            .project_path = pref_path,
+            .prompt = if (index == 0) "first prompt" else "second prompt",
+            .thread_title = "Rewind IT",
+            .provider = "claude",
+            .harness = "local_cli",
+            .message_id = turn[1],
+            .test_stub = true,
+        });
+        defer parsed.deinit();
+        if (!parsed.response.isOk()) return error.RewindItTurnStartFailed;
+        try waitChatTurnTerminal(io, &client, turn[0], true);
+    }
+
+    // Client B registers and loads the chat (its projection) before the rewind.
+    var register = try client.call(headless.registry.METHOD_DAEMON_CLIENT_REGISTER, .{ .persistent = false });
+    defer register.deinit();
+    if (!register.response.isOk()) return error.RewindItRegisterFailed;
+    const client_b = try arena.dupe(u8, (try client.decodeClientRegister(&register)).client_id);
+    const before = try rewindItTranscript(arena, &client, "rewind-ws", "rewind-thread");
+    var stale_rows: std.ArrayList(headless.store.Message) = .empty;
+    {
+        var parsed = try client.call("chat.thread.get", .{ .workspace_id = "rewind-ws", .local_thread_id = "rewind-thread" });
+        defer parsed.deinit();
+        const thread = jsonObjectField(parsed.response.result orelse return error.RewindItThreadGetFailed, "thread") orelse return error.RewindItThreadGetShape;
+        for ((jsonObjectField(thread, "messages") orelse return error.RewindItThreadGetShape).array.items) |message| {
+            try stale_rows.append(arena, .{
+                .message_id = try arena.dupe(u8, rewindItText(message, "message_id")),
+                .role = try arena.dupe(u8, rewindItText(message, "role")),
+                .author = try arena.dupe(u8, rewindItText(message, "author")),
+                .body = try arena.dupe(u8, rewindItText(message, "body")),
+            });
+        }
+    }
+    if (std.mem.indexOf(u8, before.rows, "rewind-user-2:second prompt|") == null) return error.RewindItSeedMissing;
+
+    // Client A rewinds to the second prompt.
+    const plan_id = blk: {
+        var parsed = try client.call(headless.rewind_protocol.METHOD_PREVIEW, .{ .workspace_id = "rewind-ws", .local_thread_id = "rewind-thread", .message_id = "rewind-user-2" });
+        defer parsed.deinit();
+        const result = parsed.response.result orelse {
+            if (parsed.response.err) |err| std.debug.print("headless-daemon-it: rewind preview {s}: {s}\n", .{ err.code, err.message });
+            return error.RewindItPreviewFailed;
+        };
+        const mode = jsonObjectField(result, "conversation_mode") orelse return error.RewindItPreviewShape;
+        if (mode != .string or !std.mem.eql(u8, mode.string, "native")) return error.RewindItPreviewNotNative;
+        break :blk try arena.dupe(u8, rewindItText(result, "plan_id"));
+    };
+    const rewind_id = blk: {
+        var parsed = try client.call(headless.rewind_protocol.METHOD_APPLY, .{ .workspace_id = "rewind-ws", .local_thread_id = "rewind-thread", .plan_id = plan_id, .conversation = true });
+        defer parsed.deinit();
+        const result = parsed.response.result orelse {
+            if (parsed.response.err) |err| std.debug.print("headless-daemon-it: rewind apply {s}: {s}\n", .{ err.code, err.message });
+            return error.RewindItApplyFailed;
+        };
+        break :blk try arena.dupe(u8, rewindItText(result, "rewind_id"));
+    };
+    const cut = try rewindItTranscript(arena, &client, "rewind-ws", "rewind-thread");
+    if (std.mem.indexOf(u8, cut.rows, "rewind-user-2:") != null) return error.RewindItNotCut;
+    if (std.mem.indexOf(u8, cut.rows, rewind_id) == null) return error.RewindItNoNote;
+    if (!std.mem.eql(u8, cut.provider_thread_id, "stub-forked-thread")) return error.RewindItNotForked;
+
+    // Client B's stale save under the current revision changes nothing.
+    try rewindItStaleSave(&client, client_b, "rewind-it-stale-1", pref_path, cut.store_revision, stale_rows.items, before.provider_thread_id);
+    const after_stale = try rewindItTranscript(arena, &client, "rewind-ws", "rewind-thread");
+    if (!std.mem.eql(u8, cut.rows, after_stale.rows)) {
+        std.debug.print("headless-daemon-it: rewind cut {s}\n  after stale save {s}\n", .{ cut.rows, after_stale.rows });
+        return error.RewindItStaleSaveResurrected;
+    }
+    if (!std.mem.eql(u8, after_stale.provider_thread_id, "stub-forked-thread")) return error.RewindItStaleSaveSession;
+
+    // Undo still works and restores exactly; a stale save of the cut view
+    // afterwards neither re-cuts nor duplicates.
+    {
+        var parsed = try client.call(headless.rewind_protocol.METHOD_UNDO, .{ .workspace_id = "rewind-ws", .local_thread_id = "rewind-thread", .rewind_id = rewind_id });
+        defer parsed.deinit();
+        if (!parsed.response.isOk()) return error.RewindItUndoRefused;
+    }
+    const undone = try rewindItTranscript(arena, &client, "rewind-ws", "rewind-thread");
+    if (!std.mem.eql(u8, before.rows, undone.rows)) return error.RewindItUndoNotExact;
+    var cut_rows: std.ArrayList(headless.store.Message) = .empty;
+    for (stale_rows.items) |row| {
+        if (std.mem.eql(u8, row.message_id, "rewind-user-2")) break;
+        try cut_rows.append(arena, row);
+    }
+    try cut_rows.append(arena, .{ .message_id = try std.fmt.allocPrint(arena, "{s}:note", .{rewind_id}), .role = "system", .author = "Rewind", .body = "Rewound 1 turn" });
+    try rewindItStaleSave(&client, client_b, "rewind-it-stale-2", pref_path, undone.store_revision, cut_rows.items, "stub-forked-thread");
+    const final = try rewindItTranscript(arena, &client, "rewind-ws", "rewind-thread");
+    if (!std.mem.eql(u8, before.rows, final.rows)) return error.RewindItStaleSaveAfterUndo;
+    if (!std.mem.eql(u8, final.provider_thread_id, before.provider_thread_id)) return error.RewindItStaleSaveAfterUndoSession;
+    std.debug.print("headless-daemon-it: rewind stale-save scenario ok\n", .{});
+}
+
 /// Scenario 1: complete with clients disconnected; RO reopen asserts durable rows.
 fn runChatDisconnectedCommitScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     const pref_path = try makePrefPath(allocator, "m4-chat-commit");
@@ -10862,7 +11048,7 @@ const UpgradeSpawn = struct {
         daemon_client.resetUpgradeStateForTesting();
     }
 
-    fn spawn(_: std.mem.Allocator, _: []const u8) anyerror!void {
+    fn spawn(_: std.mem.Allocator, _: []const u8, _: []const u8) anyerror!void {
         count += 1;
         child = try spawnIsolatedDaemonWithOptions(allocator, io, self_exe, pref_path, .{ .inherit_stderr = true });
     }

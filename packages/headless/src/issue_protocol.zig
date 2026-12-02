@@ -55,15 +55,21 @@
 //! ```
 //!
 //! Pull requests use `github_pull_request` and add `Review comments:`. Any
-//! `</github_issue` or `</github_pull_request` inside GitHub text is written
-//! as `<\/…`, so the block cannot be closed early. Transcript renderers
+//! `</github_…` inside GitHub text is written as `<\/github_…` and any
+//! `<github_…` as `<\github_…`, so the text can neither close the block early
+//! nor open what looks like another block (parsers only accept unescaped tags
+//! at the start of a line). Transcript renderers
 //! collapse each block into a card (see client_core `shared/issue_context.zig`
 //! and the web `lib/issues.ts`, which read the same fixtures).
 //!
 //! ## Links
 //!
 //! `chat.issue.link` records which issues a chat works on (at most
-//! `MAX_LINKS_PER_THREAD`, committed threads only). Links advance
+//! `MAX_LINKS_PER_THREAD`). Linking needs a chat with a sent message (an
+//! accepted turn or a transcript row); before that it fails with
+//! `invalid_state`. The picker may create the chat before its first send,
+//! so clients link right after that send's `chat.turn.start` is accepted.
+//! Unlinking (`linked: false`) always works. Links advance
 //! `store_revision`, show up as `ThreadListItem.issues` / `Thread.issues`, and
 //! make `chat.thread.list` `query` match `#<number>` and the issue title.
 //! `git.changes.pr_prepare` adds `Closes #<number>` lines to the fallback body

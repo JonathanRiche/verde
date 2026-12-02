@@ -28,7 +28,7 @@
 //! since the rewind.
 //!
 //! Errors: `invalid_params`, `resource_not_found` (unknown thread or
-//! message), `conflict` (the chat is running, another rewind is in progress,
+//! message; for `undo`, a rewind id this chat never had), `conflict` (the chat is running, another rewind is in progress,
 //! or the chat changed since the preview), `plan_expired`,
 //! `conversation_unsupported`, `conversation_fork_failed` (nothing was
 //! changed), `undo_unavailable` (the next turn already started or the rewind
@@ -36,6 +36,14 @@
 //!
 //! Journal: apply and undo publish `chat_thread` for the thread; clients
 //! refetch it. The apply/undo result also carries a bounded transcript tail.
+//!
+//! The daemon owns what a rewind changed. A client state save
+//! (`state.snapshot.replace`, `chat.thread.upsert`) built before it saw a
+//! rewind cannot bring rewound rows back (by id, or anything at or after
+//! the cut while Undo is offered), move or drop the note, or write the old
+//! provider session back; while an apply is in progress a save leaves the
+//! transcript alone. After an Undo such a save cannot bring the note back,
+//! remove the restored turns' rows, or write the branch session back.
 
 const std = @import("std");
 const store_protocol = @import("store_protocol.zig");
@@ -170,7 +178,12 @@ pub const SkippedFile = struct {
 };
 
 pub const ApplyResult = struct {
+    /// Empty when `applied` is false.
     rewind_id: []const u8,
+    /// False: a files-only rewind could put back none of the files (all are
+    /// in `skipped`); nothing was recorded, the transcript is unchanged and
+    /// there is nothing to undo.
+    applied: bool = true,
     restored: []const ApplyFile = &.{},
     skipped: []const SkippedFile = &.{},
     /// The rewound message's text, for "Edit from here".

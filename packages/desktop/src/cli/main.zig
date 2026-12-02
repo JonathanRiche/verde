@@ -4669,15 +4669,40 @@ fn handleDaemon(allocator: std.mem.Allocator, out: output.Output, exe_path: []co
                 blocking.running_sessions, blocking.keep_alive_turns, blocking.managed_processes,
             });
         } else {
-            try out.stderr(
-                "background service is busy: {d} terminal sessions, {d} running turns, {d} managed processes.\nIt restarts by itself when they finish. To end them now and restart: verde daemon restart --force\n",
-                .{ blocking.running_sessions, blocking.keep_alive_turns, blocking.managed_processes },
-            );
+            const upgrade_pending = if (report.previous_protocol) |protocol|
+                daemon_client.replacementReason(daemon_client.PROTOCOL_VERSION, VERSION, protocol, report.previous_version.slice()) != null
+            else
+                false;
+            const refusal = try daemonRestartRefusalAlloc(allocator, blocking, upgrade_pending);
+            defer allocator.free(refusal);
+            try out.stderr("{s}", .{refusal});
         }
         std.process.exit(1);
     }
     try out.stderr("unknown daemon command: {s}\n", .{command});
     std.process.exit(2);
+}
+
+/// `verde daemon restart` without `--force`, refused by a busy service.
+/// It only restarts by itself when this Verde is newer (an upgrade is
+/// pending); otherwise nothing will restart it.
+fn daemonRestartRefusalAlloc(allocator: std.mem.Allocator, blocking: daemon_client.BlockingWork, upgrade_pending: bool) ![]u8 {
+    return std.fmt.allocPrint(allocator, "background service is busy: {d} terminal sessions, {d} running turns, {d} managed processes.\n{s}To end them now and restart: verde daemon restart --force\n", .{
+        blocking.running_sessions,
+        blocking.keep_alive_turns,
+        blocking.managed_processes,
+        if (upgrade_pending) "It restarts by itself when they finish. " else "",
+    });
+}
+
+test "daemon restart refusal promises a restart only when an upgrade is pending" {
+    const blocking: daemon_client.BlockingWork = .{ .running_sessions = 2, .keep_alive_turns = 1, .managed_processes = 0 };
+    const pending = try daemonRestartRefusalAlloc(std.testing.allocator, blocking, true);
+    defer std.testing.allocator.free(pending);
+    try std.testing.expectEqualStrings("background service is busy: 2 terminal sessions, 1 running turns, 0 managed processes.\nIt restarts by itself when they finish. To end them now and restart: verde daemon restart --force\n", pending);
+    const same = try daemonRestartRefusalAlloc(std.testing.allocator, blocking, false);
+    defer std.testing.allocator.free(same);
+    try std.testing.expectEqualStrings("background service is busy: 2 terminal sessions, 1 running turns, 0 managed processes.\nTo end them now and restart: verde daemon restart --force\n", same);
 }
 
 fn daemonStatusJsonAlloc(allocator: std.mem.Allocator, pref_path: []const u8) !DaemonStatusJson {

@@ -966,8 +966,18 @@ pub fn prEffectiveRollup(status: proto.PrStatusResult) Rollup {
 
 /// `prChecksSummary`, or that the latest push's checks have not started.
 pub fn prStatusChecksSummary(buf: []u8, status: proto.PrStatusResult) []const u8 {
-    if (parseRollup(status.checks.rollup) == .none and status.checks_expected) return copyInto(buf, "Waiting for checks to start");
+    if (parseRollup(status.checks.rollup) == .none and status.checks_expected) {
+        if (prChecksMissingOnHead(status)) return copyInto(buf, "No checks reported for the latest commit");
+        return copyInto(buf, "Waiting for checks to start");
+    }
     return prChecksSummary(buf, status.checks);
+}
+
+/// Earlier commits of the PR ran checks, its head has none (no time limit,
+/// unlike the few seconds after a push).
+fn prChecksMissingOnHead(status: proto.PrStatusResult) bool {
+    const reason = status.checks_expected_reason orelse return false;
+    return std.mem.eql(u8, reason, proto.PR_CHECKS_EXPECTED_EARLIER_COMMITS);
 }
 
 /// GitHub could merge it right now (merge state `clean`, `unstable` or
@@ -1077,7 +1087,9 @@ pub fn prMergeView(buf: []u8, status: proto.PrStatusResult, auto: bool, override
     }
     const expected = rollup == .none and status.checks_expected;
     if ((rollup == .pending or expected) and !auto) {
-        const note = if (expected)
+        const note = if (expected and prChecksMissingOnHead(status))
+            "Earlier commits on this pull request ran checks, but GitHub has reported none for the latest one. Wait, or merge anyway."
+        else if (expected)
             "GitHub hasn't reported the checks for the latest push yet. Wait a moment, or merge anyway."
         else if (merges_now)
             std.fmt.bufPrint(buf, "{d} check{s} still running. GitHub doesn't require them, so auto-merge won't wait: wait, or merge anyway.", .{ status.checks.pending, if (status.checks.pending == 1) " is" else "s are" }) catch "Checks are still running."
@@ -4726,6 +4738,7 @@ fn testPrStatus(overrides: struct {
     failed: u32 = 0,
     pending: u32 = 0,
     expected: bool = false,
+    reason: ?[]const u8 = null,
     options: ?proto.PrMergeOptions = null,
 }) proto.PrStatusResult {
     return .{
@@ -4741,6 +4754,7 @@ fn testPrStatus(overrides: struct {
         .review_decision = overrides.review,
         .checks = .{ .rollup = overrides.rollup, .failed = overrides.failed, .pending = overrides.pending, .passed = 3 },
         .checks_expected = overrides.expected,
+        .checks_expected_reason = overrides.reason,
         .merge_options = overrides.options,
     };
 }
@@ -4787,6 +4801,16 @@ test "checks GitHub has not reported for a fresh push count as running" {
     try testing.expect(!prMergeView(&buf, fresh, true, false).can_merge);
     // No CI at all: none is none.
     try testing.expect(prMergeView(&buf, testPrStatus(.{ .rollup = "none" }), false, false).can_merge);
+
+    // Earlier commits of the PR ran checks, the head has none (no time
+    // limit): says so, and still only "Merge anyway" merges.
+    const missing = testPrStatus(.{ .rollup = "none", .expected = true, .reason = proto.PR_CHECKS_EXPECTED_EARLIER_COMMITS });
+    try testing.expectEqual(Rollup.pending, prEffectiveRollup(missing));
+    try testing.expectEqualStrings("No checks reported for the latest commit", prStatusChecksSummary(&buf, missing));
+    const held = prMergeView(&buf, missing, false, false);
+    try testing.expect(!held.can_merge and held.needs_override);
+    try testing.expectEqualStrings("Earlier commits on this pull request ran checks, but GitHub has reported none for the latest one. Wait, or merge anyway.", held.note.?);
+    try testing.expect(prMergeView(&buf, missing, false, true).can_merge);
 }
 
 test "the merge step mirrors the daemon guard rails" {

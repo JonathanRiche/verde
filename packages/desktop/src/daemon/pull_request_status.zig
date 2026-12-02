@@ -175,7 +175,7 @@ pub const REPO_QUERY = "query($owner:String!,$name:String!){repository(owner:$ow
 /// Has this repository run checks before? The PR's previous commit, the
 /// heads of the most recently updated PRs and the default branch's tip, each
 /// with its check rollup (null when it has none). See `checksExpected`.
-pub const CHECK_HISTORY_QUERY = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){commits(last:2){nodes{commit{statusCheckRollup{state}}}}} pullRequests(first:5,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{commits(last:1){nodes{commit{statusCheckRollup{state}}}}}} defaultBranchRef{target{... on Commit{statusCheckRollup{state}}}}}}";
+pub const CHECK_HISTORY_QUERY = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){commits(last:10){nodes{commit{statusCheckRollup{state}}}}} pullRequests(first:5,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{commits(last:1){nodes{commit{statusCheckRollup{state}}}}}} defaultBranchRef{target{... on Commit{statusCheckRollup{state}}}}}}";
 
 /// Turns on GitHub's auto-merge, pinned to the head the guard rails checked.
 /// Unlike `gh pr merge --auto` (which merges at once when GitHub could),
@@ -437,9 +437,21 @@ pub fn parseTimestampMs(value: []const u8) ?i64 {
     return seconds * std.time.ms_per_s;
 }
 
-/// `CHECK_HISTORY_QUERY`'s answer: true when any commit in it has a check
-/// rollup (the repository runs checks), false when none has.
-pub fn parseCheckHistory(arena: std.mem.Allocator, stdout: []const u8) ParseError!bool {
+/// Where `CHECK_HISTORY_QUERY` found check rollups.
+pub const CheckHistory = struct {
+    /// One of this pull request's latest commits (an earlier head) has
+    /// one: checks run for this PR, so a head without any is missing them.
+    pull_request: bool = false,
+    /// A recently updated PR's head or the default branch's tip has one:
+    /// the repository runs checks somewhere.
+    repository: bool = false,
+
+    /// GitHub did not answer: a weak signal, so it only lengthens the
+    /// post-push grace period, never beyond it.
+    pub const unknown: CheckHistory = .{ .repository = true };
+};
+
+pub fn parseCheckHistory(arena: std.mem.Allocator, stdout: []const u8) ParseError!CheckHistory {
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, std.mem.trim(u8, stdout, " \t\r\n"), .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.Unexpected,
@@ -447,7 +459,15 @@ pub fn parseCheckHistory(arena: std.mem.Allocator, stdout: []const u8) ParseErro
     if (root != .object) return error.Unexpected;
     const data = root.object.get("data") orelse return error.Unexpected;
     if (data != .object) return error.Unexpected;
-    return anyCheckRollup(data, 0);
+    const repository = data.object.get("repository") orelse return error.Unexpected;
+    if (repository != .object) return .{};
+    var history: CheckHistory = .{};
+    var it = repository.object.iterator();
+    while (it.next()) |entry| {
+        if (!anyCheckRollup(entry.value_ptr.*, 1)) continue;
+        if (std.mem.eql(u8, entry.key_ptr.*, "pullRequest")) history.pull_request = true else history.repository = true;
+    }
+    return history;
 }
 
 fn anyCheckRollup(value: std.json.Value, depth: usize) bool {
@@ -569,9 +589,10 @@ pub const MergeFacts = struct {
     rollup: Rollup = .none,
     failed: u32 = 0,
     pending: u32 = 0,
-    /// `rollup` is `none` only because a recent push's checks have not been
-    /// reported yet (`checksExpected`).
+    /// `rollup` is `none`, but checks are expected (`checksExpected`).
     checks_expected: bool = false,
+    /// Why they are expected (with `checks_expected`).
+    expected_because: ChecksExpectation = .recent_push,
 
     pub fn fromStatus(status: Status) MergeFacts {
         const view = status.view;
@@ -585,7 +606,8 @@ pub const MergeFacts = struct {
             .rollup = parseRollup(status.checks.rollup),
             .failed = status.checks.failed,
             .pending = status.checks.pending,
-            .checks_expected = status.checks_expected,
+            .checks_expected = status.checks_expected != .none,
+            .expected_because = if (status.checks_expected == .none) .recent_push else status.checks_expected,
         };
     }
 };
@@ -600,13 +622,38 @@ pub fn withinChecksGrace(updated_at_ms: ?i64, now_ms: i64) bool {
     return age > -proto.PR_CHECKS_GRACE_MS and age < proto.PR_CHECKS_GRACE_MS;
 }
 
+pub const ChecksExpectation = enum {
+    /// `none` means no checks.
+    none,
+    /// The PR changed within the grace period and checks run here: GitHub
+    /// has probably not registered the new head's checks yet.
+    recent_push,
+    /// Earlier commits of this PR ran checks but its head has none (seen
+    /// in a GitHub Actions outage: the workflow never started). No time
+    /// limit: only "Merge anyway" merges without them.
+    earlier_commits,
+
+    pub fn wireName(self: ChecksExpectation) ?[]const u8 {
+        return switch (self) {
+            .none => null,
+            .recent_push => proto.PR_CHECKS_EXPECTED_RECENT_PUSH,
+            .earlier_commits => proto.PR_CHECKS_EXPECTED_EARLIER_COMMITS,
+        };
+    }
+};
+
 /// GitHub reports no checks (`rollup` none) right after a push, before the
 /// new head's checks are registered (7 to 14 s observed, merge state
 /// `clean`). Treat that as running checks while the PR was updated within
-/// the grace period AND the repository has run checks before; after it, or
-/// in a repository without CI, `none` means none.
-pub fn checksExpected(rollup: Rollup, updated_at_ms: ?i64, now_ms: i64, had_checks_before: bool) bool {
-    return rollup == .none and had_checks_before and withinChecksGrace(updated_at_ms, now_ms);
+/// the grace period and checks run here (this PR's earlier commits, other
+/// PRs or the default branch). After it, `none` still counts as missing
+/// checks when this PR's earlier commits ran checks; with only the weaker
+/// repository signal, or none at all, `none` means none.
+pub fn checksExpected(rollup: Rollup, updated_at_ms: ?i64, now_ms: i64, history: CheckHistory) ChecksExpectation {
+    if (rollup != .none) return .none;
+    if ((history.pull_request or history.repository) and withinChecksGrace(updated_at_ms, now_ms)) return .recent_push;
+    if (history.pull_request) return .earlier_commits;
+    return .none;
 }
 
 /// GitHub merges a PR in these states at once (gh's `isImmediatelyMergeable`):
@@ -629,6 +676,8 @@ pub fn autoMergeRefusal(facts: MergeFacts) ?Failure {
         .message = if (checks_unsettled) WOULD_MERGE_NOW_UNREQUIRED_MESSAGE else WOULD_MERGE_NOW_READY_MESSAGE,
     };
 }
+
+pub const EARLIER_COMMITS_RAN_CHECKS_MESSAGE = "Earlier commits on this pull request ran checks, but GitHub has reported none for the latest one. Wait, or use Merge anyway.";
 
 pub const MergeIntent = struct {
     auto: bool = false,
@@ -659,8 +708,10 @@ pub fn mergeGuard(arena: std.mem.Allocator, facts: MergeFacts, intent: MergeInte
             const advice = if (mergesNow(facts.merge_state)) "GitHub doesn't require them, so auto-merge can't wait for them. Wait, or choose Merge anyway." else "Wait, turn on auto-merge, or choose Merge anyway.";
             return .{ .code = proto.ERR_CHECKS_PENDING, .message = try fmt(arena, "{d} check{s} still running. {s}", .{ facts.pending, if (facts.pending == 1) " is" else "s are", advice }) };
         }
-        if (facts.rollup == .none and facts.checks_expected and !intent.auto)
-            return .{ .code = proto.ERR_CHECKS_PENDING, .message = "GitHub hasn't reported the checks for the latest push yet. Wait a minute, or choose Merge anyway." };
+        if (facts.rollup == .none and facts.checks_expected and !intent.auto) return .{ .code = proto.ERR_CHECKS_PENDING, .message = switch (facts.expected_because) {
+            .earlier_commits => EARLIER_COMMITS_RAN_CHECKS_MESSAGE,
+            else => "GitHub hasn't reported the checks for the latest push yet. Wait a minute, or choose Merge anyway.",
+        } };
     }
     if (intent.auto) return null;
     const checks_quiet = (facts.rollup == .passing or facts.rollup == .none) and !facts.checks_expected;
@@ -1086,22 +1137,22 @@ pub fn fetchMergeOptions(runner: Runner, arena: std.mem.Allocator, cwd: []const 
 
 /// Excerpt of a failed Actions job's log; null when it is not an Actions
 /// job, gh fails, or the log is too large for the runner's output cap.
-/// Whether the repository has run checks before (`CHECK_HISTORY_QUERY`).
-/// When GitHub does not answer, true: inside the grace period that holds a
+/// Where checks ran before (`CHECK_HISTORY_QUERY`). When GitHub does not
+/// answer, `CheckHistory.unknown`: inside the grace period that holds a
 /// merge back a little longer, never more.
-pub fn fetchCheckHistory(runner: Runner, arena: std.mem.Allocator, cwd: []const u8, repo: GithubRepo, number: u32) OutOfMemory!bool {
+pub fn fetchCheckHistory(runner: Runner, arena: std.mem.Allocator, cwd: []const u8, repo: GithubRepo, number: u32) OutOfMemory!CheckHistory {
     const args = try checkHistoryArgs(arena, repo, number);
     const result = runner.run(arena, cwd, args, REPO_TIMEOUT_MS) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.GhMissing => return true,
+        error.GhMissing => return CheckHistory.unknown,
     };
     if (!result.ok()) {
         log.info("check history unavailable exit={?d} timed_out={}", .{ result.exit_code, result.timed_out });
-        return true;
+        return CheckHistory.unknown;
     }
     return parseCheckHistory(arena, result.stdout) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.Unexpected => true,
+        error.Unexpected => CheckHistory.unknown,
     };
 }
 
@@ -1130,8 +1181,8 @@ pub const StatusOptions = struct {
 pub const Status = struct {
     view: View,
     checks: proto.PrChecks,
-    /// No checks yet, but a recent push's checks are expected.
-    checks_expected: bool = false,
+    /// No checks reported, but checks are expected, and why.
+    checks_expected: ChecksExpectation = .none,
     /// Failed and cancelled checks, in gh's order.
     failing: []const Check = &.{},
     merge_options: ?proto.PrMergeOptions = null,
@@ -1151,7 +1202,8 @@ pub const Status = struct {
             .review_decision = self.view.review_decision,
             .auto_merge_enabled = self.view.auto_merge,
             .checks = self.checks,
-            .checks_expected = self.checks_expected,
+            .checks_expected = self.checks_expected != .none,
+            .checks_expected_reason = self.checks_expected.wireName(),
             .merge_options = self.merge_options,
             .failure_summary = self.failure_summary,
         };
@@ -1159,9 +1211,9 @@ pub const Status = struct {
 };
 
 /// One PR's state and checks: `gh pr view`, then `gh pr checks` only when
-/// it has any, plus the optional merge settings and failed-job logs. When
-/// an open PR without checks changed within the grace period, one more call
-/// asks whether the repository runs checks (`checksExpected`).
+/// it has any, plus the optional merge settings and failed-job logs. For an
+/// open PR without checks, one more call asks where checks ran before
+/// (`checksExpected`).
 pub fn fetchStatus(runner: Runner, arena: std.mem.Allocator, cwd: []const u8, repo: GithubRepo, number: u32, options: StatusOptions) OutOfMemory!Outcome(Status) {
     const view = switch (try fetchView(runner, arena, cwd, repo, number)) {
         .ok => |value| value,
@@ -1174,9 +1226,9 @@ pub fn fetchStatus(runner: Runner, arena: std.mem.Allocator, cwd: []const u8, re
     var status: Status = .{ .view = view, .checks = try summarizeChecks(arena, checks) };
     const live = view.state == .open or view.state == .draft;
     const rollup = parseRollup(status.checks.rollup);
-    if (live and rollup == .none and withinChecksGrace(view.updated_at_ms, options.now_ms)) {
-        const had_checks = try fetchCheckHistory(runner, arena, cwd, repo, number);
-        status.checks_expected = checksExpected(rollup, view.updated_at_ms, options.now_ms, had_checks);
+    if (live and rollup == .none) {
+        const history = try fetchCheckHistory(runner, arena, cwd, repo, number);
+        status.checks_expected = checksExpected(rollup, view.updated_at_ms, options.now_ms, history);
     }
     if (options.include_merge_options) {
         switch (try fetchMergeOptions(runner, arena, cwd, repo)) {
@@ -1362,6 +1414,11 @@ const fixture = struct {
     /// `CHECK_HISTORY_QUERY` for sandbox PR #1 (2026-12-01).
     const check_history_sandbox =
         \\{"data":{"repository":{"pullRequest":{"commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]}},"pullRequests":{"nodes":[{"commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]}},{"commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]}},{"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE"}}}]}},{"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}}]},"defaultBranchRef":{"target":{"statusCheckRollup":null}}}}}
+    ;
+    /// A PR whose previous head ran checks (failing) while the new head's
+    /// workflow never started (GitHub Actions partial outage).
+    const check_history_outage =
+        \\{"data":{"repository":{"pullRequest":{"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE"}}},{"commit":{"statusCheckRollup":null}}]}},"pullRequests":{"nodes":[]},"defaultBranchRef":{"target":{"statusCheckRollup":null}}}}}
     ;
     const check_history_none =
         \\{"data":{"repository":{"pullRequest":{"commits":{"nodes":[{"commit":{"statusCheckRollup":null}},{"commit":{"statusCheckRollup":null}}]}},"pullRequests":{"nodes":[{"commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]}}]},"defaultBranchRef":{"target":{"statusCheckRollup":null}}}}}
@@ -1609,6 +1666,13 @@ test "merge guard rails refuse drafts, conflicts and unconfirmed checks" {
     try testing.expectEqualStrings(proto.ERR_CHECKS_PENDING, expected.code);
     try testing.expectEqualStrings("GitHub hasn't reported the checks for the latest push yet. Wait a minute, or choose Merge anyway.", expected.message);
     try testing.expect((try mergeGuard(arena, facts, .{ .override_checks = true })) == null);
+    // Long after the push, earlier commits of this PR ran checks and the
+    // head has none: held with no time limit, saying what is known.
+    facts.expected_because = .earlier_commits;
+    const missing = (try mergeGuard(arena, facts, .{})).?;
+    try testing.expectEqualStrings(proto.ERR_CHECKS_PENDING, missing.code);
+    try testing.expectEqualStrings("Earlier commits on this pull request ran checks, but GitHub has reported none for the latest one. Wait, or use Merge anyway.", missing.message);
+    try testing.expect((try mergeGuard(arena, facts, .{ .override_checks = true })) == null);
     facts.checks_expected = false;
     try testing.expect((try mergeGuard(arena, facts, .{})) == null);
     // Checks GitHub doesn't require (merge state unstable): no auto-merge advice.
@@ -1674,32 +1738,51 @@ test "the post-push grace period expects checks only briefly and only where chec
     }
 
     const grace = proto.PR_CHECKS_GRACE_MS;
-    // Just pushed, the repository runs checks: expected.
-    try testing.expect(checksExpected(.none, updated, updated + 7_000, true));
-    try testing.expect(checksExpected(.none, updated, updated + grace - 1, true));
-    // The grace period is over: none means none.
-    try testing.expect(!checksExpected(.none, updated, updated + grace, true));
-    try testing.expect(!checksExpected(.none, updated, updated + 3_600_000, true));
+    const elsewhere: CheckHistory = .{ .repository = true };
+    const this_pr: CheckHistory = .{ .pull_request = true };
+    const nowhere: CheckHistory = .{};
+    // Just pushed, checks run here (elsewhere, or on this PR): expected.
+    try testing.expectEqual(ChecksExpectation.recent_push, checksExpected(.none, updated, updated + 7_000, elsewhere));
+    try testing.expectEqual(ChecksExpectation.recent_push, checksExpected(.none, updated, updated + grace - 1, elsewhere));
+    try testing.expectEqual(ChecksExpectation.recent_push, checksExpected(.none, updated, updated + 7_000, this_pr));
+    try testing.expectEqual(ChecksExpectation.recent_push, checksExpected(.none, updated, updated + 7_000, CheckHistory.unknown));
+    // The grace period is over and checks ran only elsewhere (or GitHub did
+    // not say): none means none.
+    try testing.expectEqual(ChecksExpectation.none, checksExpected(.none, updated, updated + grace, elsewhere));
+    try testing.expectEqual(ChecksExpectation.none, checksExpected(.none, updated, updated + 3_600_000, elsewhere));
+    try testing.expectEqual(ChecksExpectation.none, checksExpected(.none, updated, updated + grace, CheckHistory.unknown));
+    // This PR's earlier commits ran checks and its head has none (the
+    // Actions outage): still expected, with no time limit.
+    try testing.expectEqual(ChecksExpectation.earlier_commits, checksExpected(.none, updated, updated + grace, this_pr));
+    try testing.expectEqual(ChecksExpectation.earlier_commits, checksExpected(.none, updated, updated + 30 * std.time.ms_per_day, .{ .pull_request = true, .repository = true }));
+    try testing.expectEqual(ChecksExpectation.earlier_commits, checksExpected(.none, null, updated, this_pr));
     // No CI here: never held up.
-    try testing.expect(!checksExpected(.none, updated, updated + 1_000, false));
+    try testing.expectEqual(ChecksExpectation.none, checksExpected(.none, updated, updated + 1_000, nowhere));
     // Checks are reported: the rollup speaks for itself.
-    try testing.expect(!checksExpected(.passing, updated, updated + 1_000, true));
-    try testing.expect(!checksExpected(.pending, updated, updated + 1_000, true));
+    try testing.expectEqual(ChecksExpectation.none, checksExpected(.passing, updated, updated + 1_000, this_pr));
+    try testing.expectEqual(ChecksExpectation.none, checksExpected(.pending, updated, updated + grace, this_pr));
+    try testing.expectEqual(ChecksExpectation.none, checksExpected(.failing, updated, updated + grace, this_pr));
     // Unknown update time.
-    try testing.expect(!checksExpected(.none, null, updated, true));
+    try testing.expectEqual(ChecksExpectation.none, checksExpected(.none, null, updated, elsewhere));
     // This clock is a little behind GitHub's: still expected; far behind
     // (a wrong clock): ignored rather than held forever.
-    try testing.expect(checksExpected(.none, updated, updated - 5_000, true));
-    try testing.expect(!checksExpected(.none, updated, updated - grace, true));
+    try testing.expectEqual(ChecksExpectation.recent_push, checksExpected(.none, updated, updated - 5_000, elsewhere));
+    try testing.expectEqual(ChecksExpectation.none, checksExpected(.none, updated, updated - grace, elsewhere));
     try testing.expect(withinChecksGrace(updated, updated));
     try testing.expect(!withinChecksGrace(null, updated));
+    try testing.expectEqualStrings(proto.PR_CHECKS_EXPECTED_EARLIER_COMMITS, ChecksExpectation.earlier_commits.wireName().?);
+    try testing.expect(ChecksExpectation.none.wireName() == null);
 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     // Real answer from the sandbox: PR #1 predates CI, #2 and #3 ran it.
-    try testing.expect(try parseCheckHistory(arena, fixture.check_history_sandbox));
-    try testing.expect(!try parseCheckHistory(arena, fixture.check_history_none));
+    try testing.expectEqual(CheckHistory{ .repository = true }, try parseCheckHistory(arena, fixture.check_history_sandbox));
+    try testing.expectEqual(CheckHistory{}, try parseCheckHistory(arena, fixture.check_history_none));
+    // The outage: this PR's previous head failed its checks, the new head
+    // has no rollup at all.
+    try testing.expectEqual(CheckHistory{ .pull_request = true }, try parseCheckHistory(arena, fixture.check_history_outage));
+    try testing.expectEqual(CheckHistory{}, try parseCheckHistory(arena, "{\"data\":{\"repository\":null}}"));
     try testing.expectError(error.Unexpected, parseCheckHistory(arena, "{\"errors\":[{\"message\":\"x\"}]}"));
     try testing.expectError(error.Unexpected, parseCheckHistory(arena, "nope"));
 }
