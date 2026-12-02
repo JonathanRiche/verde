@@ -26,6 +26,7 @@ verde notify [options]        # Update the current terminal surface
 verde integrations <command>  # Inspect and install optional provider hooks
 verde theme <command>         # Import, validate, export, or reset themes
 verde session <command>       # Manage persistent terminal sessions
+verde daemon <command>        # Show or restart the background session daemon
 verde mcp                     # Run Verde's stdio MCP bridge
 verde herdr <command>         # Open or inspect local Herdr-backed workspaces
 verde runtime <command>       # Manage non-secret runtime connection profiles
@@ -343,6 +344,21 @@ verde session cleanup [--json]
 
 `attach` is interactive. For automation, prefer `write`, `tail`, and `screen`
 with an explicit session id.
+
+## Background service (session daemon)
+
+After an update, Verde replaces an older session daemon once it has no running
+terminal sessions, chat turns or managed processes. Until then the old daemon
+keeps serving and newer features stay off.
+
+```bash
+verde daemon status [--json]            # Version, protocol, and whether an upgrade is waiting
+verde daemon restart [--json]           # Restart now if nothing is running; otherwise list what is
+verde daemon restart --force [--json]   # End running terminal sessions, turns and managed processes, then restart
+```
+
+`restart` exits `1` when the daemon was not restarted (busy without `--force`,
+or still busy when the 30-second budget ran out).
 
 ## Scheduled tasks
 

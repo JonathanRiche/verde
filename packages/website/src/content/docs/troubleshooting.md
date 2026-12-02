@@ -216,10 +216,26 @@ that outlives the desktop window. Useful properties when debugging:
 
 - Closing or restarting the app does **not** kill running agent turns or
   terminal sessions; the GUI reattaches to them on the next launch.
-- When a newer Verde starts against an older daemon, the daemon drains and
-  upgrades itself automatically. If the CLI reports `method_not_found` for a
-  feature the docs say exists, an old daemon is usually still winding down —
-  retry after a moment, or restart the app.
+- When a newer Verde starts against an older daemon, it asks the old daemon
+  to finish and hand over. An idle daemon (no running terminal sessions, chat
+  turns or managed processes) is replaced right away. A busy one keeps
+  running, and Verde keeps working with it: chats, terminals and saving all
+  continue, but features that need the new daemon (rewind, GitHub issues, pull
+  request checks and merge, Usage) are hidden or say they need the updated
+  background service. While the app is open, Verde checks again about every
+  15 seconds and upgrades the daemon once that work ends. Restarting the app
+  does not end it, because terminal sessions survive the app.
+- To upgrade now, choose **Restart now** in the notice above the chat
+  composer (or **Restart background service now** in the command palette), or
+  run `verde daemon restart --force`. This ends the old daemon's running
+  terminal sessions and chat turns. Without `--force`, `verde daemon restart`
+  only restarts an idle daemon and lists what is still running.
+  `verde daemon status` shows the daemon's version and whether an upgrade is
+  waiting.
+- The store upgrade happens when the new daemon starts. Downgrading is not
+  supported: an older Verde cannot open a store a newer one has upgraded, and
+  its daemon exits with `SchemaTooNew` (nothing is changed or deleted).
+  Install the newer Verde again to get back to your data.
 - `verde session list --json` shows daemon-owned terminal sessions even while
   the desktop app is closed.
 

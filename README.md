@@ -262,7 +262,7 @@ The **Changes** panel shows which chat changed which file. Commit a chat's chang
 
 ### Headless session daemon
 
-Chat turns and terminal sessions live in a **session daemon**, not in the window. The GUI, CLI, MCP bridge, web client and mobile apps all attach to it as clients. If you close the window, agent turns keep running and their results are saved. When a new Verde version starts, the daemon finishes its current work and upgrades itself. Drafts, image attachments and transcripts persist across restarts.
+Chat turns and terminal sessions live in a **session daemon**, not in the window. The GUI, CLI, MCP bridge, web client and mobile apps all attach to it as clients. If you close the window, agent turns keep running and their results are saved. When a newer Verde starts, it replaces an older daemon as soon as that daemon has no running terminal sessions, chat turns or managed processes. Until then Verde keeps working with the old daemon, shows a notice, and leaves out the features that need the new one. **Restart now** in that notice, or `verde daemon restart --force`, ends those terminals and turns and upgrades right away. Drafts, image attachments and transcripts persist across restarts.
 
 ### Companion
 
