@@ -132,7 +132,7 @@ internal fun SecuritySettingsScreen(model: AppLockModel, auth: DeviceAuth, onHos
     val lockOn = settings.enabled
     Column(Modifier.fillMaxSize()) {
         VerdeTopBar(title = { Text("Settings") })
-        // S8: Appearance, Notifications, Security, Companion, Hosts, About (iOS has the same order).
+        // S8: Appearance (with Companions), Notifications, Security, Hosts, About.
         CompositionLocalProvider(LocalSectionInset provides 0.dp) {
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -178,8 +178,7 @@ internal fun SecuritySettingsScreen(model: AppLockModel, auth: DeviceAuth, onHos
                         " On this Android version app lock keeps this on." else "",
                 checked = settings.secure_screen, enabled = state.loaded) { model.setSecureScreen(it) }
             state.saveError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-            HorizontalDivider()
-            CompanionBubbleSetting()
+            // The bubble toggle lives with the other companion prefs under Appearance › Companions.
             LocalGitChangesClient.current?.let { client ->
                 val git by client.snapshot.collectAsState()
                 HorizontalDivider(color = VerdeColors.Border)

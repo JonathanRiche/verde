@@ -203,13 +203,18 @@ internal const val DRAWER_COMPANIONS = "drawer-companions"
 @Composable
 private fun CompanionsDrawerRow(shortcut: CompanionShortcut) {
     Row(Modifier.testTag(DRAWER_COMPANIONS).fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp).heightIn(min = 48.dp).clip(RoundedCornerShape(7.dp))
-        .clickable(role = Role.Button, onClickLabel = if (shortcut.count == 0) "Create a companion" else "Open companions", onClick = shortcut.onOpen)
+        .clickable(role = Role.Button, onClickLabel = if (shortcut.status == CompanionsStatus.Ready && shortcut.count == 0) "Create a companion" else "Open companions", onClick = shortcut.onOpen)
         .nameOnly(companionShortcutLabel(shortcut)).padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         // A still icon: the drawer's first layout stays cheap.
         CompanionAvatar(shortcut.avatar, CompanionState.Idle, size = 22.dp, badges = false, still = true)
-        Text("Companions", style = MaterialTheme.typography.titleSmall, maxLines = 1, modifier = Modifier.weight(1f))
-        when {
+        Column(Modifier.weight(1f)) {
+            Text("Companions", style = MaterialTheme.typography.titleSmall, maxLines = 1)
+            companionsStatusText(shortcut.status)?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall, color = VerdeColors.Subtle, maxLines = 2)
+            }
+        }
+        if (shortcut.status == CompanionsStatus.Ready) when {
             shortcut.needsYou > 0 -> Box(Modifier.background(VerdeColors.Warning, CircleShape).padding(horizontal = 7.dp, vertical = 1.dp)) {
                 Text("${shortcut.needsYou}", style = MaterialTheme.typography.labelSmall, color = VerdeColors.Background)
             }

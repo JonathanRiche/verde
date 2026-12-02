@@ -1130,6 +1130,9 @@ roster_row_count: usize = 0,
 sheet: Sheet = .{},
 /// "Delete X?" armed in the companion menu.
 remove_armed: bool = false,
+/// The empty-roster Create sheet opened itself during this panel open; it
+/// never reopens until the panel closes (so Cancel/Escape stick).
+create_auto_opened: bool = false,
 brain_providers: [MAX_BRAIN_PROVIDERS]BrainProvider = [_]BrainProvider{.{}} ** MAX_BRAIN_PROVIDERS,
 brain_provider_count: usize = 0,
 /// Provider tab the brain menu is browsing (index into `brain_providers`).
@@ -1340,6 +1343,7 @@ pub fn collapse(self: *Self) void {
     self.clearTextSelection();
     self.conversation_focused = false;
     self.menu = .none;
+    self.create_auto_opened = false;
     self.rename_mode = false;
     self.orders_mode = false;
     // Reopening goes straight to typing, so it shows the conversation.
@@ -1542,6 +1546,9 @@ pub fn handlePointerButton(self: *Self, x: f32, y: f32, button: u8, down: bool) 
 
     const hit = self.hitEntryAt(x, y) orelse return .{};
     if (self.pointer_captured_buttons[button]) return .{ .consumed = true };
+    // Outside an open popover: it closes, and the click still reaches what
+    // is under it (never trap the whole window).
+    if (hit.action == .menu_dismiss) return .{ .consumed = false, .action = if (button == 1 or button == 3) .menu_dismiss else null };
     self.pointer_captured_buttons[button] = true;
     return .{
         .consumed = true,

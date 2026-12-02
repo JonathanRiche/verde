@@ -2007,23 +2007,39 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 syncWindowTextInput(window, state);
                 return true;
             }
-            if (state.isCompanionEnabled() and state.companion_controller.menu != .none) {
-                transient_keys.capture(key_event);
+            if (state.isCompanionEnabled() and state.companion_controller.menu != .none) companion_keys: {
                 // True Palette modals remain above an open Companion menu.
-                // Otherwise the menu owns keys before pane/browser input.
                 if (ui_layout.handlePaletteKeyDown(state, key_event)) {
+                    transient_keys.capture(key_event);
                     syncWindowTextInput(window, state);
                     return true;
                 }
+                // A popover menu owns plain keys; a sheet (in the side panel,
+                // not window-modal) only while it has keyboard focus. Chords
+                // fall through so keybinds such as the companion toggle work.
+                const sheet_open = state.companion_controller.menu.isSheet();
+                const owns = if (sheet_open) companion_ui.ownsKeyboard(state) else true;
+                if (!owns) break :companion_keys;
                 if (key_event.key == .escape) {
+                    transient_keys.capture(key_event);
                     _ = ui_layout.handleCompanionEscapeKey(state, true);
-                } else if (companion_ui.handleSheetKeyDown(state, key_event)) {
-                    // Companion menu or create/edit sheet focus and controls.
-                } else if (state.companion_composer.focused) {
-                    _ = state.routeCompanionComposerKeyDown(key_event);
+                    syncWindowTextInput(window, state);
+                    return true;
                 }
-                syncWindowTextInput(window, state);
-                return true;
+                if (companion_ui.handleSheetKeyDown(state, key_event) or
+                    (state.companion_composer.focused and state.routeCompanionComposerKeyDown(key_event)))
+                {
+                    transient_keys.capture(key_event);
+                    syncWindowTextInput(window, state);
+                    return true;
+                }
+                const chord = isPrimaryModifierPressed(key_event.mod) or key_event.mod.alt;
+                if (!sheet_open and !chord) {
+                    // Popover open: plain keys never reach the panes beneath.
+                    transient_keys.capture(key_event);
+                    syncWindowTextInput(window, state);
+                    return true;
+                }
             }
             if (ui_layout.handleCompanionTextShortcut(state, key_event, isPrimaryModifierPressed(key_event.mod))) {
                 syncWindowTextInput(window, state);
@@ -2379,10 +2395,14 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 syncWindowTextInput(window, state);
                 return true;
             }
-            if (state.isCompanionEnabled() and state.companion_controller.menu != .none) {
-                if (companion_ui.handleSheetTextInput(state, text_input)) {
-                    // The create sheet's name field (or a sheet swallowing text).
-                } else if (state.companion_composer.focused) _ = state.routeCompanionComposerTextInput(text_input);
+            if (companion_ui.handleSheetTextInput(state, text_input)) {
+                // The create sheet's focused name field.
+                syncWindowTextInput(window, state);
+                return true;
+            }
+            if (state.isCompanionEnabled() and state.companion_controller.menu != .none and !state.companion_controller.menu.isSheet()) {
+                // A popover menu: text goes to the companion composer or nowhere.
+                if (state.companion_composer.focused) _ = state.routeCompanionComposerTextInput(text_input);
                 syncWindowTextInput(window, state);
                 return true;
             }

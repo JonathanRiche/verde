@@ -237,6 +237,20 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
         return true;
     }
     if (down and !result.consumed) companion.conversation_focused = false;
+    if (down and result.action != null and result.action.? == .menu_dismiss) {
+        // Outside a popover: close it and let the click through.
+        companion.closeMenu();
+        // Hits only: the click goes on to the app this same event.
+        refreshSheetHits(state);
+        return false;
+    }
+    if (down and !result.consumed and companion.menu.isSheet() and companion.sheet.focus != null) {
+        // A click elsewhere in the app takes the keyboard back from the sheet.
+        companion.sheet.focus = null;
+        companion.sheet.focus_visible = false;
+        name_dragging = false;
+        state.markDirty();
+    }
     if (!result.consumed) return false;
     if (down and button == 1) companion.dismissScheduleConfirmUnless(result.action, result.index);
     if (down and companion.visibility == .sidecar_open and companion.menu == .none and
@@ -467,7 +481,10 @@ pub fn handleWheel(state: *runtime.AppState, x: f32, y: f32, wheel_y: f32) bool 
 pub fn handleEscapeKey(state: *runtime.AppState, down: bool) bool {
     if (!state.isCompanionEnabled()) return false;
     const was_open = state.companion_controller.visibility == .sidecar_open;
+    const leaving_create = down and state.companion_controller.menu == .create;
     if (!state.companion_controller.handleEscapeKey(down)) return false;
+    // With no companion there is nothing behind the Create sheet: close the panel.
+    if (leaving_create and state.companion_roster.loaded and state.companion_roster.count == 0) state.companion_controller.collapse();
     if (down and was_open and state.companion_controller.visibility != .sidecar_open) {
         state.blurCompanionComposer();
         state.restoreChatFocusAfterCompanion();
@@ -3285,7 +3302,8 @@ fn sheetPass(state: *runtime.AppState, geometry: Geometry, mode: SheetMode) void
     var pass: SheetPass = .{ .state = state, .mode = mode, .frame = sheetFrame(geometry), .s = companionScale() };
     if (mode == .hits) {
         companion.sheet.stop_count = 0;
-        companion.addHit(geometry.window, .sheet_backdrop);
+        // The sheet lives in the side panel and is not window-modal: only the
+        // panel itself takes clicks (see `handleMouseButton`).
         companion.addHit(geometry.panel, .sheet_body);
     } else {
         // Opaque page over the whole panel; the conversation stays put below.
@@ -3330,12 +3348,29 @@ fn sheetHeader(pass: *SheetPass) void {
     queueRect(state, .{ .x = header.x + 1.0 * s, .y = header.y + header.h - 1.0 * s, .w = @max(header.w - 2.0 * s, 0.0), .h = 1.0 * s }, color(hairline()));
 }
 
-// Hairlines where the body scrolls under the header and footer.
+// Scroll affordance: a thumb on the right edge, plus a hairline and a
+// "More below" hint while content continues under the footer.
 fn renderSheetEdgeShadows(pass: *SheetPass) void {
     const sheet = pass.sheet();
     if (sheet.max_scroll <= 0.0) return;
+    const state = pass.state;
+    const s = pass.s;
+    const chrome = theme.companionChrome();
     const viewport = pass.frame.viewport;
-    if (sheet.scroll_y < sheet.max_scroll) queueRect(pass.state, .{ .x = viewport.x + 1.0 * pass.s, .y = viewport.y + viewport.h - 1.0 * pass.s, .w = @max(viewport.w - 2.0 * pass.s, 0.0), .h = 1.0 * pass.s }, color(hairline()));
+    const track_h = @max(viewport.h - 8.0 * s, 0.0);
+    const content_h = viewport.h + sheet.max_scroll;
+    const thumb_h = @max(track_h * viewport.h / content_h, 24.0 * s);
+    const thumb_y = viewport.y + 4.0 * s + (track_h - thumb_h) * (sheet.scroll_y / sheet.max_scroll);
+    queueRoundedRect(state, .{ .x = viewport.x + viewport.w - 7.0 * s, .y = thumb_y, .w = 4.0 * s, .h = thumb_h }, color(theme.withAlpha(chrome.text_subtle, 150)), 2.0 * s);
+    if (sheet.scroll_y < sheet.max_scroll - 1.0) {
+        queueRect(state, .{ .x = viewport.x + 1.0 * s, .y = viewport.y + viewport.h - 1.0 * s, .w = @max(viewport.w - 2.0 * s, 0.0), .h = 1.0 * s }, color(hairline()));
+        const hint: palette.Rect = .{ .x = viewport.x, .y = viewport.y + viewport.h - 20.0 * s, .w = viewport.w, .h = 18.0 * s };
+        const label = "More below ⌄";
+        const label_w = text_measure.textWidth(.ui_bold, 10.5 * s, label) + 16.0 * s;
+        const pill: palette.Rect = .{ .x = hint.x + (hint.w - label_w) * 0.5, .y = hint.y, .w = label_w, .h = hint.h };
+        queuePanel(state, pill, color(chrome.surface_deep), color(hairline()), hint.h * 0.5, 1.0 * s);
+        queueCenteredText(state, pill, label, color(chrome.text_muted), 10.5 * s, .ui_bold, viewport);
+    }
 }
 
 // Sheet footer: the error line and the buttons (Cancel + Meet, or Done).
@@ -4034,29 +4069,39 @@ pub fn handleSheetKeyDown(state: *runtime.AppState, event: *const palette.event.
     const companion = &state.companion_controller;
     const in_menu = companion.menu == .companions;
     if (!companion.menu.isSheet() and !in_menu) return false;
+    // A sheet only takes keys while it has keyboard focus (a click elsewhere
+    // hands the keyboard back to the app).
+    if (companion.menu.isSheet() and !ownsKeyboard(state)) return false;
     const sheet = &companion.sheet;
-    if (event.key == .tab and !event.mod.primary()) {
+    const chord = event.mod.primary() or event.mod.alt;
+    if (event.key == .tab and !chord) {
         _ = sheet.moveFocus(!event.mod.shift);
         scrollSheetFocusIntoView(state);
         refreshSheetHits(state);
         return true;
     }
-    if (in_menu and (event.key == .down or event.key == .up)) {
+    if (in_menu and !chord and (event.key == .down or event.key == .up)) {
         _ = sheet.moveFocus(event.key == .down);
         refreshSheetHits(state);
         return true;
     }
-    const focus = sheet.focus orelse return true;
+    const focus = sheet.focus orelse return false;
     if (focus.action == .sheet_name_field) {
+        // Chords are keybinds (the companion toggle included) unless they are
+        // the field's own editing shortcuts.
+        if (chord and !nameFieldChord(event)) return false;
         const result = name_field.handleKeyWithClipboard(state, event.key, event.mod) catch return true;
         switch (result) {
             .submit => activateSheetControl(state, .sheet_submit, 0),
             .moved, .changed => sheet.error_text.set(""),
-            .cancel, .unhandled => {},
+            .cancel => {},
+            // Plain keys are typing (their text arrives separately).
+            .unhandled => if (chord) return false,
         }
         refreshSheetHits(state);
         return true;
     }
+    if (chord) return false;
     switch (event.key) {
         .@"return", .kp_enter, .space => {
             sheet.focus_visible = true;
@@ -4070,21 +4115,37 @@ pub fn handleSheetKeyDown(state: *runtime.AppState, event: *const palette.event.
             sheet.focus_visible = true;
             _ = moveSheetGroup(state, focus.action, event.key);
         },
-        else => return true,
+        else => return false,
     }
     refreshSheetHits(state);
     return true;
 }
 
-/// Typing goes to the focused name field; a sheet swallows all text.
+/// Ctrl/Cmd chords the name field handles itself.
+fn nameFieldChord(event: *const palette.event.KeyEvent) bool {
+    if (event.mod.alt or !event.mod.primary()) return false;
+    return switch (event.key) {
+        .a, .c, .x, .v, .left, .right, .backspace, .delete, .home, .end => true,
+        else => false,
+    };
+}
+
+/// True while the companion owns the keyboard: a sheet control (or the name
+/// field) has focus, or the companion composer does.
+pub fn ownsKeyboard(state: *const runtime.AppState) bool {
+    if (!state.isCompanionEnabled()) return false;
+    const companion = &state.companion_controller;
+    if (companion.menu.isSheet() and companion.sheet.focus != null) return true;
+    return state.companion_composer.focused;
+}
+
+/// Typing goes to the focused name field only; otherwise text reaches the app.
 pub fn handleSheetTextInput(state: *runtime.AppState, text: []const u8) bool {
     if (!state.isCompanionEnabled()) return false;
     const companion = &state.companion_controller;
-    if (!companion.menu.isSheet()) return false;
-    if (companion.sheet.focusIs(.sheet_name_field, 0)) {
-        if (name_field.insert(state.allocator, text) catch false) companion.sheet.error_text.set("");
-        state.markDirty();
-    }
+    if (!companion.menu.isSheet() or !companion.sheet.focusIs(.sheet_name_field, 0)) return false;
+    if (name_field.insert(state.allocator, text) catch false) companion.sheet.error_text.set("");
+    state.markDirty();
     return true;
 }
 
@@ -4108,9 +4169,11 @@ fn reconcileSheets(state: *runtime.AppState) void {
     const companion = &state.companion_controller;
     const roster = &state.companion_roster;
     if (companion.menu == .edit and roster.activeConst() == null) companion.closeMenu();
-    if (companion.visibility == .sidecar_open and roster.loaded and roster.count == 0 and
+    // Once per panel open, so Cancel and Escape stick (`collapse` re-arms it).
+    if (companion.visibility == .sidecar_open and !companion.create_auto_opened and roster.loaded and roster.count == 0 and
         companion.menu != .create and !state.companion_sync.busy() and !state.companion_sync.hasPendingMutations())
     {
+        companion.create_auto_opened = true;
         openCreateSheet(state);
     }
 }
@@ -5079,6 +5142,7 @@ fn testState(allocator: std.mem.Allocator, state: *runtime.AppState) !void {
     state.live_voice = .{};
     state.companion_roster = .{};
     state.companion_sync = .{};
+    state.companion_restore_chat_focus = false;
     state.companion_controller.identity.name.set("Juniper");
     state.companion_controller.identity.brain.set("Claude · Opus");
     state.companion_controller.identity.count = 1;
@@ -5306,7 +5370,8 @@ test "create sheet offers Cubby first and preselected, a name field, brain, and 
     const expected = [_]controller.HitAction{ .sheet_name_field, .sheet_name_suggest, .sheet_look, .sheet_shape, .sheet_color, .sheet_color_reset, .sheet_autonomy, .sheet_cancel, .sheet_submit };
     try std.testing.expectEqual(expected.len, sheet.stop_count);
     for (expected, sheet.stops[0..sheet.stop_count]) |action, stop| try std.testing.expectEqual(action, stop.action);
-    try std.testing.expectEqual(controller.HitAction.sheet_backdrop, state.companion_controller.hitAt(2.0, 2.0).?);
+    // Not window-modal: outside the panel nothing is hit.
+    try std.testing.expect(state.companion_controller.hitAt(2.0, 2.0) == null);
     try std.testing.expectEqual(palette.platform.CursorShape.text, systemCursorAt(&state, sheet.stops[0].rect.x + 6.0, sheet.stops[0].rect.y + 6.0).?);
     try std.testing.expectEqual(palette.platform.CursorShape.pointer, systemCursorAt(&state, sheet.stops[2].rect.x + 6.0, sheet.stops[2].rect.y + 6.0).?);
 
@@ -6407,4 +6472,78 @@ test "a mid-turn steer reads as the user's bubble labelled steering, voice lines
     try std.testing.expect(batchHasText(&state.palette_overlay_batch, "You · steering"));
     try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Moss · voice"));
     try std.testing.expect(!batchHasText(&state.palette_overlay_batch, "Steering current turn"));
+}
+
+test "an open sheet never traps clicks, keys, or the toggle outside the panel" {
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var state: runtime.AppState = undefined;
+    try testState(allocator, &state);
+    defer deinitTestState(allocator, &state);
+    defer resetNameField(allocator);
+    state.companion_controller.show();
+    state.companion_controller.settleTransition();
+    state.companion_controller.frame_width = 1360.0;
+    state.companion_controller.frame_height = 860.0;
+    openCreateSheet(&state);
+    registerHits(&state, computeGeometry(&state, 1360.0, 860.0));
+    try std.testing.expect(ownsKeyboard(&state));
+
+    // Ctrl+Shift+Space (and any chord) falls through to keybinds even with
+    // the name field focused.
+    const toggle: palette.event.KeyEvent = .{ .key = .space, .mod = .{ .ctrl = true, .shift = true } };
+    try std.testing.expect(!handleSheetKeyDown(&state, &toggle));
+
+    // A click outside the panel is not consumed and hands the keyboard back.
+    try std.testing.expect(!handleMouseButton(&state, 5.0, 5.0, 1, true, 1));
+    try std.testing.expect(!handleMouseButton(&state, 5.0, 5.0, 1, false, 1));
+    try std.testing.expect(state.companion_controller.sheet.focus == null);
+    try std.testing.expect(!ownsKeyboard(&state));
+    const typed: palette.event.KeyEvent = .{ .key = .character, .codepoint = 'x', .base_codepoint = 'x' };
+    try std.testing.expect(!handleSheetKeyDown(&state, &typed));
+    try std.testing.expect(!handleSheetTextInput(&state, "x"));
+    try std.testing.expectEqualStrings("", name_field.value());
+
+    // The companion toggle then closes the panel, sheet and all.
+    state.companion_controller.collapse();
+    try std.testing.expectEqual(controller.Visibility.collapsed_chip, state.companion_controller.visibility);
+    try std.testing.expectEqual(controller.Menu.none, state.companion_controller.menu);
+}
+
+test "with zero companions Create opens once per panel open and Cancel collapses the panel" {
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var state: runtime.AppState = undefined;
+    try testState(allocator, &state);
+    defer deinitTestState(allocator, &state);
+    defer resetNameField(allocator);
+    state.companion_roster.loaded = true;
+    state.companion_roster.count = 0;
+    state.companion_controller.show();
+    reconcileSheets(&state);
+    try std.testing.expectEqual(controller.Menu.create, state.companion_controller.menu);
+
+    // Closing the sheet without closing the panel does not bring it back.
+    state.companion_controller.closeMenu();
+    reconcileSheets(&state);
+    try std.testing.expectEqual(controller.Menu.none, state.companion_controller.menu);
+
+    // Cancel with no companion collapses the whole panel.
+    state.companion_controller.show();
+    state.companion_controller.create_auto_opened = false;
+    reconcileSheets(&state);
+    activateSheetControl(&state, .sheet_cancel, 0);
+    try std.testing.expectEqual(controller.Visibility.collapsed_chip, state.companion_controller.visibility);
+    try std.testing.expectEqual(controller.Menu.none, state.companion_controller.menu);
+    reconcileSheets(&state);
+    try std.testing.expectEqual(controller.Menu.none, state.companion_controller.menu);
+
+    // A popover's outside click closes it and still reaches the app.
+    state.companion_controller.show();
+    state.companion_controller.settleTransition();
+    state.companion_controller.create_auto_opened = true;
+    state.companion_controller.openMenu(.companions);
+    registerHits(&state, computeGeometry(&state, 1360.0, 860.0));
+    try std.testing.expect(!handleMouseButton(&state, 5.0, 5.0, 1, true, 1));
+    try std.testing.expectEqual(controller.Menu.none, state.companion_controller.menu);
 }

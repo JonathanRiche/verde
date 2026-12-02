@@ -974,7 +974,8 @@ fn ref(id: []const u8) bool {
 
 fn unsupported(e: h.LocalError) bool {
     const code = e.rpc_code orelse e.code;
-    return eq(code, "method_not_found") or eq(code, "unknown_method") or eq(code, "scope_denied");
+    // `forbidden`: an older remote gateway whose allowlist predates these methods.
+    return eq(code, "method_not_found") or eq(code, "unknown_method") or eq(code, "scope_denied") or eq(code, "forbidden");
 }
 
 /// Daemon codes the platform acts on become the local code; messages never

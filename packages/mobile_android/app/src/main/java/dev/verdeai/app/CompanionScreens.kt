@@ -201,7 +201,7 @@ internal fun CompanionSheet(
     val panel: @Composable ColumnScope.() -> Unit = panel@{
             if (active == null) {
                 if (inPane) CompanionPaneControls(onChats, onClose)
-                Box(Modifier.weight(1f)) { CompanionPlaceholder(state) { settings = true } }
+                Box(Modifier.weight(1f)) { CompanionPlaceholder(state, onRetry = companion::refresh) { settings = true } }
                 return@panel
             }
             val handoff = handoffStatus(state.view?.brain_switch)
@@ -336,11 +336,21 @@ private fun ChatsButton(onClick: () -> Unit) = IconButton(onClick = onClick, mod
 private fun CloseButton(onClick: () -> Unit) = IconButton(onClick = onClick, modifier = Modifier.named("Close companion")) { Icon(Icons.Filled.Close, contentDescription = null) }
 
 @Composable
-private fun CompanionPlaceholder(state: CompanionUiState, onCreate: () -> Unit) {
+private fun CompanionPlaceholder(state: CompanionUiState, onRetry: () -> Unit, onCreate: () -> Unit) {
     Centered {
         CompanionAvatar(AvatarSpec(), CompanionState.Idle, size = 96.dp, badges = false)
+        val status = companionsStatus(state.view)
         when {
-            state.view?.loaded != true || state.view.can_edit != true -> Text("Your companions will appear when the host is reachable.")
+            status == CompanionsStatus.Loading -> { CircularProgressIndicator(); Text("Loading companions\u2026") }
+            status != CompanionsStatus.Ready -> {
+                // Content text: selectable, so it can be copied into a bug report.
+                androidx.compose.foundation.text.selection.SelectionContainer {
+                    Text(if (status == CompanionsStatus.Unsupported) "$COMPANIONS_UPDATE_TEXT." else companionError(state.view?.error),
+                        style = MaterialTheme.typography.bodyLarge, modifier = Modifier.testTag("companions-status"))
+                }
+                Button(onClick = onRetry, shape = MaterialTheme.shapes.small, modifier = Modifier.testTag("companions-retry")) { Text("Retry") }
+            }
+            state.view?.can_edit != true -> Text("Your companions will appear when the host is reachable.")
             else -> {
                 Text("Meet your first companion. It works across all your workspaces.")
                 Button(onClick = onCreate, shape = MaterialTheme.shapes.small, modifier = Modifier.testTag("companion-create-first")) { Text("Create a companion") }

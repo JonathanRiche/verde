@@ -119,13 +119,43 @@ internal const val COMPANIONS_WORKSPACE_ID = "verde-companions"
  * The drawer's Companions row and Home's card. [needsYou] counts what needs the user across the
  * companions; [onOpen] opens the companion sheet (Create when there are none).
  */
-internal data class CompanionShortcut(val count: Int, val needsYou: Int, val avatar: AvatarSpec, val onOpen: () -> Unit)
+internal data class CompanionShortcut(val count: Int, val needsYou: Int, val avatar: AvatarSpec, val onOpen: () -> Unit,
+    val status: CompanionsStatus = CompanionsStatus.Ready)
 
-/** The shortcut is shown when the pref is on and the host's companions have loaded (any count, zero too). */
-internal fun companionShortcutVisible(prefOn: Boolean, available: Boolean): Boolean = prefOn && available
+/** Where the host's companion list stands, for the shortcut row and the sheet's placeholder. */
+internal enum class CompanionsStatus { Loading, Ready, Unsupported, Failed }
 
-/** Home's "Create your first companion" card: shortcuts on and no companions yet. */
-internal fun homeCompanionCardVisible(shortcut: CompanionShortcut?): Boolean = shortcut != null && shortcut.count == 0
+/** Refusals that mean the host (or its gateway) predates the v2 companion RPCs. */
+private val UNSUPPORTED_COMPANION_CODES = setOf("unsupported", "method_not_found", "unknown_method", "scope_denied", "forbidden", "method_not_allowed")
+
+internal fun companionsStatus(view: CompanionView?): CompanionsStatus {
+    if (view == null) return CompanionsStatus.Loading
+    if (!view.supported) return CompanionsStatus.Unsupported
+    if (view.loaded) return CompanionsStatus.Ready
+    val error = view.error ?: return CompanionsStatus.Loading
+    val code = error.rpc_code ?: error.code
+    return if (code in UNSUPPORTED_COMPANION_CODES || error.code in UNSUPPORTED_COMPANION_CODES) CompanionsStatus.Unsupported else CompanionsStatus.Failed
+}
+
+internal const val COMPANIONS_UPDATE_TEXT = "Update verde on your computer to use companions"
+
+/** The row's subtitle while the list isn't usable yet; null once it is. */
+internal fun companionsStatusText(status: CompanionsStatus): String? = when (status) {
+    CompanionsStatus.Ready -> null
+    CompanionsStatus.Loading -> "Loading\u2026"
+    CompanionsStatus.Unsupported -> COMPANIONS_UPDATE_TEXT
+    CompanionsStatus.Failed -> "Couldn't load companions. Tap to retry."
+}
+
+/**
+ * The Companions row shows whenever the pref is on and a host is selected, even before (or
+ * without) a loaded list, so the feature is always findable. Home's card needs a loaded, empty list.
+ */
+internal fun companionShortcutVisible(prefOn: Boolean, hostSelected: Boolean): Boolean = prefOn && hostSelected
+
+/** Home's "Create your first companion" card: shortcuts on, the list loaded, and no companions yet. */
+internal fun homeCompanionCardVisible(shortcut: CompanionShortcut?): Boolean =
+    shortcut != null && shortcut.status == CompanionsStatus.Ready && shortcut.count == 0
 
 /** With the Companions row shown, it stands for `verde-companions`: the workspace isn't listed again. */
 internal fun withoutCompanionsWorkspace(items: List<Workspace>, companionsRow: Boolean): List<Workspace> =
@@ -133,6 +163,7 @@ internal fun withoutCompanionsWorkspace(items: List<Workspace>, companionsRow: B
 
 /** "Companions, 2 need you" (TalkBack name of the drawer row). */
 internal fun companionShortcutLabel(shortcut: CompanionShortcut): String = when {
+    shortcut.status != CompanionsStatus.Ready -> "Companions, ${companionsStatusText(shortcut.status)}"
     shortcut.count == 0 -> "Companions, create your first companion"
     shortcut.needsYou > 0 -> "Companions, ${needsLabel(shortcut.needsYou)}"
     else -> "Companions"

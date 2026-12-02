@@ -163,7 +163,11 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     // The user's choice, kept while the window narrows and widens again.
     var sidebarCollapsed by rememberSaveable { mutableStateOf(false) }
     var agentsPanelVisible by remember { mutableStateOf(false) }
-    val panes = shellPanes(tier, sidebarCollapsed || agentsPanelVisible, companionOpen && companionState.available, pairing)
+    // The Companions row (drawer and sidebar) shows whenever its pref is on, even before the list
+    // loads, and opens the companion sheet (which then explains loading or an outdated host).
+    val shortcutsOn = LocalAppearanceSettings.current?.companionShortcuts ?: true
+    val shortcutShown = companionShortcutVisible(shortcutsOn, browseState.hostId != null && !pairing)
+    val panes = shellPanes(tier, sidebarCollapsed || agentsPanelVisible, companionOpen && (companionState.available || shortcutShown), pairing)
     // The modal drawer is unused while docked; a saved open state must not scrim the new layout.
     LaunchedEffect(tier.docked) { if (tier.docked) drawer.snapTo(DrawerValue.Closed) }
     val companionNow = companionSnapshot(companionState, browseState)
@@ -293,16 +297,16 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     }
     // The Companions row (drawer and sidebar) and Home's first-companion card; the pref hides both,
     // the bubble and the sheet's own New companion stay.
-    val shortcutsOn = LocalAppearanceSettings.current?.companionShortcuts ?: true
-    val companionShortcut = if (!companionShortcutVisible(shortcutsOn, companionState.available)) null else CompanionShortcut(
+    val companionShortcut = if (!shortcutShown) null else CompanionShortcut(
         count = companionState.companions.orEmpty().size, needsYou = companionNow.pulse.needsYou,
         avatar = companionActive?.avatar ?: AvatarSpec(),
         onOpen = {
-            // None yet: the sheet opens on Create.
-            companionSettings = companionState.companions.isNullOrEmpty()
+            // None yet: the sheet opens on Create (not before the list loads).
+            companionSettings = companionState.companions?.isEmpty() == true
             companionOpen = true
             scope.launch { drawer.close() }
-        })
+            if (!companionState.available) companion.refresh()
+        }, status = companionsStatus(companionState.view))
     val workspaceDrawer: @Composable (Boolean, Boolean, () -> Unit, (@Composable () -> Unit)?) -> Unit = { persistent, visible, onClose, dock ->
             WorkspaceDrawer(browseState, currentTab, visible = visible, onClose = onClose,
                 onTab = { open(it, tab = true) },

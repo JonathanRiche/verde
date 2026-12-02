@@ -141,6 +141,7 @@ internal fun CompanionAppearancePrefs(settings: AppearanceSettings) {
     PrefSwitch("Show Companions shortcuts",
         "A Companions row at the top of the workspace list, and a card on Home until you create one. The companion bubble stays either way.",
         settings.companionShortcuts, "companion-shortcuts", settings::chooseCompanionShortcuts)
+    CompanionBubbleSetting()
     PrefSwitch("Match companion colors to theme",
         "When on, companions set to Auto recolor with your theme. When off, every companion uses its Original colors unless you set a color for it.",
         settings.companionMatchTheme, "companion-match-theme", settings::chooseCompanionMatchTheme)
