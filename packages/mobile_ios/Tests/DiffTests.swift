@@ -85,6 +85,16 @@ final class DiffTests: XCTestCase {
         XCTAssertEqual(source.misses, [])
     }
 
+    func testHighlightLanguageIsTheLowercaseExtension() {
+        // The core owns the language map; the app sends every extension, lowercased.
+        XCTAssertEqual(diffLanguage("/w/src/provider_usage.zig"), "zig")
+        XCTAssertEqual(diffLanguage("/w/Tool.PY"), "py")
+        XCTAssertEqual(diffLanguage("web/src/greet.ts"), "ts")
+        XCTAssertNil(diffLanguage("/w/Makefile"))
+        XCTAssertNil(diffLanguage("/w/.gitignore"))
+        XCTAssertNil(diffLanguage("/w/notes."))
+    }
+
     func testCopiedHunksAreTheOriginalUnifiedFragments() async throws {
         let greet = try await parsed("web/src/greet.ts")
         XCTAssertEqual(greet.hunks.map(\.header), ["@@ -1,5 +1,6 @@", "@@ -20,3 +21,3 @@"])

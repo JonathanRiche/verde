@@ -363,6 +363,17 @@ pub const Capabilities = struct {
     /// `sessionCapabilities.resume`: restore a session without replaying its
     /// history, which `session/load` streams back on every turn.
     resume_session: bool = false,
+    /// `sessionCapabilities.close`: agent accepts `session/close` to release
+    /// in-memory session resources without deleting persisted history.
+    close_session: bool = false,
+    /// `sessionCapabilities.additionalDirectories`: agent accepts
+    /// `additionalDirectories` in `session/new`, `session/load`, and `session/resume`.
+    additional_directories: bool = false,
+    /// `agentCapabilities.auth.logout`: agent accepts `auth/logout`.
+    logout: bool = false,
+    /// `agentCapabilities._meta.antigravity.systemPrompt.append`: agent accepts
+    /// `_meta.antigravity.systemPrompt.append` on session setup requests.
+    system_prompt_append: bool = false,
     /// `mcpCapabilities.http`: clients may only pass HTTP MCP servers to
     /// agents that advertise it.
     mcp_http: bool = false,
@@ -651,12 +662,12 @@ const McpServer = union(enum) {
 
 pub fn makeSessionNewRequestAlloc(allocator: std.mem.Allocator, id: i64, cwd: []const u8, mcp_executable: ?[]const u8) ![]u8 {
     const server: ?McpServer = if (mcp_executable) |executable| .{ .stdio = executable } else null;
-    return makeSessionSetupRequestAlloc(allocator, id, "session/new", null, cwd, server, null);
+    return makeSessionSetupRequestAlloc(allocator, id, "session/new", null, cwd, &.{}, server, null, null, null);
 }
 
 pub fn makeSessionLoadRequestAlloc(allocator: std.mem.Allocator, id: i64, session_id: []const u8, cwd: []const u8, mcp_executable: ?[]const u8) ![]u8 {
     const server: ?McpServer = if (mcp_executable) |executable| .{ .stdio = executable } else null;
-    return makeSessionSetupRequestAlloc(allocator, id, "session/load", session_id, cwd, server, null);
+    return makeSessionSetupRequestAlloc(allocator, id, "session/load", session_id, cwd, &.{}, server, null, null, null);
 }
 
 pub fn makeSessionNewRequestWithHttpMcpAlloc(
@@ -665,7 +676,7 @@ pub fn makeSessionNewRequestWithHttpMcpAlloc(
     cwd: []const u8,
     server: ?McpHttpServer,
 ) ![]u8 {
-    return makeSessionSetupRequestAlloc(allocator, id, "session/new", null, cwd, if (server) |value| .{ .http = value } else null, null);
+    return makeSessionSetupRequestAlloc(allocator, id, "session/new", null, cwd, &.{}, if (server) |value| .{ .http = value } else null, null, null, null);
 }
 
 pub fn makeSessionLoadRequestWithHttpMcpAlloc(
@@ -675,19 +686,25 @@ pub fn makeSessionLoadRequestWithHttpMcpAlloc(
     cwd: []const u8,
     server: ?McpHttpServer,
 ) ![]u8 {
-    return makeSessionSetupRequestAlloc(allocator, id, "session/load", session_id, cwd, if (server) |value| .{ .http = value } else null, null);
+    return makeSessionSetupRequestAlloc(allocator, id, "session/load", session_id, cwd, &.{}, if (server) |value| .{ .http = value } else null, null, null, null);
 }
 
 /// Writes the value of a session request's `_meta` field (an object).
 pub const SessionMetaWriter = *const fn (*std.json.Stringify) std.json.Stringify.Error!void;
+/// Writes the value of a session request's `_meta` field with caller context.
+pub const SessionMetaContextWriter = *const fn (?*const anyopaque, *std.json.Stringify) std.json.Stringify.Error!void;
 
 pub const SessionSetup = struct {
     cwd: []const u8,
+    /// Extra workspace roots; dropped unless `sessionCapabilities.additionalDirectories` is advertised.
+    additional_directories: []const []const u8 = &.{},
     /// Continue this session; null starts a new one.
     session_id: ?[]const u8 = null,
     /// Dropped unless the agent advertised `mcpCapabilities.http`.
     mcp_http: ?McpHttpServer = null,
     meta: ?SessionMetaWriter = null,
+    meta_context: ?*const anyopaque = null,
+    meta_with_context: ?SessionMetaContextWriter = null,
 };
 
 /// Builds the session request for a prompt turn once the initialize response
@@ -700,13 +717,14 @@ pub fn makeTurnSessionRequestAlloc(
     setup: SessionSetup,
 ) ![]u8 {
     const server: ?McpServer = if (capabilities.mcp_http) (if (setup.mcp_http) |value| McpServer{ .http = value } else null) else null;
+    const extra_dirs = if (capabilities.additional_directories) setup.additional_directories else &.{};
     const method = if (setup.session_id == null)
         "session/new"
     else if (capabilities.resume_session)
         "session/resume"
     else
         "session/load";
-    return makeSessionSetupRequestAlloc(allocator, id, method, setup.session_id, setup.cwd, server, setup.meta);
+    return makeSessionSetupRequestAlloc(allocator, id, method, setup.session_id, setup.cwd, extra_dirs, server, setup.meta, setup.meta_context, setup.meta_with_context);
 }
 
 pub fn makePromptRequestAlloc(
@@ -829,6 +847,34 @@ pub fn makeSetConfigOptionRequestAlloc(
     return writer.toOwnedSlice();
 }
 
+/// Standard ACP `session/close` to release an open session cleanly.
+pub fn makeSessionCloseRequestAlloc(allocator: std.mem.Allocator, id: i64, session_id: []const u8) ![]u8 {
+    var writer: std.Io.Writer.Allocating = .init(allocator);
+    errdefer writer.deinit();
+    var stringify: std.json.Stringify = .{ .writer = &writer.writer, .options = .{} };
+    try stringify.write(.{
+        .jsonrpc = "2.0",
+        .id = id,
+        .method = "session/close",
+        .params = .{ .sessionId = session_id },
+    });
+    return writer.toOwnedSlice();
+}
+
+/// Standard ACP `auth/logout` when the agent advertises `agentCapabilities.auth.logout`.
+pub fn makeLogoutRequestAlloc(allocator: std.mem.Allocator, id: i64) ![]u8 {
+    var writer: std.Io.Writer.Allocating = .init(allocator);
+    errdefer writer.deinit();
+    var stringify: std.json.Stringify = .{ .writer = &writer.writer, .options = .{} };
+    try stringify.write(.{
+        .jsonrpc = "2.0",
+        .id = id,
+        .method = "auth/logout",
+        .params = .{},
+    });
+    return writer.toOwnedSlice();
+}
+
 /// JSON-RPC -32601 reply for an agent request Verde does not implement.
 pub fn makeMethodNotFoundResponseAlloc(allocator: std.mem.Allocator, id: std.json.Value) ![]u8 {
     var writer: std.Io.Writer.Allocating = .init(allocator);
@@ -900,11 +946,18 @@ pub fn parseCapabilities(value: std.json.Value) Capabilities {
     const prompt = getObjectField(agent, "promptCapabilities");
     const sessions = getObjectField(agent, "sessionCapabilities");
     const mcp = getObjectField(agent, "mcpCapabilities");
+    const auth = getObjectField(agent, "auth");
+    const meta_agy = if (getObjectField(agent, "_meta")) |m| getObjectField(m, "antigravity") else null;
+    const sys_prompt = if (meta_agy) |a| getObjectField(a, "systemPrompt") else null;
     return .{
         .image = if (prompt) |p| getOptionalObjectBool(p, "image") orelse false else false,
         .load_session = getOptionalObjectBool(agent, "loadSession") orelse false,
         .list_sessions = if (sessions) |s| sessionCapabilityPresent(s, "list") else false,
         .resume_session = if (sessions) |s| sessionCapabilityPresent(s, "resume") else false,
+        .close_session = if (sessions) |s| sessionCapabilityPresent(s, "close") else false,
+        .additional_directories = if (sessions) |s| sessionCapabilityPresent(s, "additionalDirectories") else false,
+        .logout = if (auth) |a| sessionCapabilityPresent(a, "logout") else false,
+        .system_prompt_append = if (sys_prompt) |sp| getOptionalObjectBool(sp, "append") orelse false else false,
         .mcp_http = if (mcp) |m| getOptionalObjectBool(m, "http") orelse false else false,
     };
 }
@@ -1776,8 +1829,11 @@ fn makeSessionSetupRequestAlloc(
     method: []const u8,
     session_id: ?[]const u8,
     cwd: []const u8,
+    additional_directories: []const []const u8,
     mcp_server: ?McpServer,
     meta: ?SessionMetaWriter,
+    meta_context: ?*const anyopaque,
+    meta_with_context: ?SessionMetaContextWriter,
 ) ![]u8 {
     var writer: std.Io.Writer.Allocating = .init(allocator);
     errdefer writer.deinit();
@@ -1792,6 +1848,22 @@ fn makeSessionSetupRequestAlloc(
     }
     try stringify.objectField("cwd");
     try stringify.write(cwd);
+    if (hasAdditionalDirectories(cwd, additional_directories)) {
+        try stringify.objectField("additionalDirectories");
+        try stringify.beginArray();
+        for (additional_directories, 0..) |dir, index| {
+            if (dir.len == 0 or std.mem.eql(u8, dir, cwd)) continue;
+            var duplicate = false;
+            for (additional_directories[0..index]) |prev| {
+                if (std.mem.eql(u8, prev, dir)) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate) try stringify.write(dir);
+        }
+        try stringify.endArray();
+    }
     try stringify.objectField("mcpServers");
     try stringify.beginArray();
     if (mcp_server) |server| {
@@ -1827,13 +1899,23 @@ fn makeSessionSetupRequestAlloc(
         try stringify.endObject();
     }
     try stringify.endArray();
-    if (meta) |write_meta| {
+    if (meta_with_context) |write_meta| {
+        try stringify.objectField("_meta");
+        try write_meta(meta_context, &stringify);
+    } else if (meta) |write_meta| {
         try stringify.objectField("_meta");
         try write_meta(&stringify);
     }
     try stringify.endObject();
     try stringify.endObject();
     return writer.toOwnedSlice();
+}
+
+fn hasAdditionalDirectories(cwd: []const u8, directories: []const []const u8) bool {
+    for (directories) |dir| {
+        if (dir.len > 0 and !std.mem.eql(u8, dir, cwd)) return true;
+    }
+    return false;
 }
 
 fn writeAcpNameValue(stringify: *std.json.Stringify, name: []const u8, value: []const u8) !void {
@@ -2415,4 +2497,45 @@ test "usage_update and prompt token counts do not emit a Usage transcript row" {
     try std.testing.expectEqual(SendLineAction.continue_reading, try handleSendPromptLine(std.testing.allocator, TEST_HARNESS, usage_update, request, &state, null));
     try std.testing.expectEqual(SendLineAction.prompt_done, try handleSendPromptLine(std.testing.allocator, TEST_HARNESS, done, request, &state, null));
     try std.testing.expectEqual(@as(usize, 0), capture.count);
+}
+
+test "parseCapabilities and session setup gate additionalDirectories, close, and logout" {
+    const allocator = std.testing.allocator;
+    const init_json =
+        \\{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true},"sessionCapabilities":{"resume":{},"close":{},"list":{},"additionalDirectories":{}},"auth":{"logout":{}}}}}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, init_json, .{});
+    defer parsed.deinit();
+    const caps = parseCapabilities(parsed.value);
+    try std.testing.expect(caps.image);
+    try std.testing.expect(caps.resume_session);
+    try std.testing.expect(caps.close_session);
+    try std.testing.expect(caps.additional_directories);
+    try std.testing.expect(caps.logout);
+
+    const roots = [_][]const u8{ "/w", "/w/a", "/w/b", "/w/a", "" };
+    const with_dirs = try makeTurnSessionRequestAlloc(allocator, 2, caps, .{
+        .cwd = "/w",
+        .session_id = "s-1",
+        .additional_directories = &roots,
+    });
+    defer allocator.free(with_dirs);
+    try std.testing.expect(std.mem.indexOf(u8, with_dirs, "\"additionalDirectories\":[\"/w/a\",\"/w/b\"]") != null);
+
+    const without_cap = try makeTurnSessionRequestAlloc(allocator, 2, .{ .resume_session = true }, .{
+        .cwd = "/w",
+        .session_id = "s-1",
+        .additional_directories = &roots,
+    });
+    defer allocator.free(without_cap);
+    try std.testing.expect(std.mem.indexOf(u8, without_cap, "additionalDirectories") == null);
+
+    const close_req = try makeSessionCloseRequestAlloc(allocator, 9, "s-1");
+    defer allocator.free(close_req);
+    try std.testing.expect(std.mem.indexOf(u8, close_req, "\"method\":\"session/close\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, close_req, "\"sessionId\":\"s-1\"") != null);
+
+    const logout_req = try makeLogoutRequestAlloc(allocator, 10);
+    defer allocator.free(logout_req);
+    try std.testing.expect(std.mem.indexOf(u8, logout_req, "\"method\":\"auth/logout\"") != null);
 }

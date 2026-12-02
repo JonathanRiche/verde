@@ -108,7 +108,48 @@ internal fun companionFor(companions: List<CompanionEntry>?, threadId: String?):
 internal fun companionWorkspaceId(entry: CompanionEntry, workspaces: List<Workspace>): String {
     if (entry.workspace_id.isNotEmpty()) return entry.workspace_id
     if (entry.thread_id.isNotEmpty()) workspaces.firstOrNull { ws -> ws.threads.any { it.thread_id == entry.thread_id } }?.let { return it.workspace_id }
+    workspaces.firstOrNull { it.workspace_id == COMPANIONS_WORKSPACE_ID }?.let { return it.workspace_id }
     return workspaces.firstOrNull { it.label.equals("Companions", ignoreCase = true) }?.workspace_id.orEmpty()
+}
+
+/** The daemon's Companions workspace (it holds every companion's thread). */
+internal const val COMPANIONS_WORKSPACE_ID = "verde-companions"
+
+/**
+ * The drawer's Companions row and Home's card. [needsYou] counts what needs the user across the
+ * companions; [onOpen] opens the companion sheet (Create when there are none).
+ */
+internal data class CompanionShortcut(val count: Int, val needsYou: Int, val avatar: AvatarSpec, val onOpen: () -> Unit)
+
+/** The shortcut is shown when the pref is on and the host's companions have loaded (any count, zero too). */
+internal fun companionShortcutVisible(prefOn: Boolean, available: Boolean): Boolean = prefOn && available
+
+/** Home's "Create your first companion" card: shortcuts on and no companions yet. */
+internal fun homeCompanionCardVisible(shortcut: CompanionShortcut?): Boolean = shortcut != null && shortcut.count == 0
+
+/** With the Companions row shown, it stands for `verde-companions`: the workspace isn't listed again. */
+internal fun withoutCompanionsWorkspace(items: List<Workspace>, companionsRow: Boolean): List<Workspace> =
+    if (companionsRow) items.filter { it.workspace_id != COMPANIONS_WORKSPACE_ID } else items
+
+/** "Companions, 2 need you" (TalkBack name of the drawer row). */
+internal fun companionShortcutLabel(shortcut: CompanionShortcut): String = when {
+    shortcut.count == 0 -> "Companions, create your first companion"
+    shortcut.needsYou > 0 -> "Companions, ${needsLabel(shortcut.needsYou)}"
+    else -> "Companions"
+}
+
+/** R1: the harness Create preselects: the new-chat default, else the first available one, else Claude. */
+internal fun defaultHarness(chat: ManageNewChat?): String? {
+    if (chat == null || chat.loading && chat.providers.isEmpty()) return null
+    val enabled = chat.providers.filter { it.enabled }
+    return chat.selection.provider?.takeIf { p -> enabled.any { it.id == p } } ?: enabled.firstOrNull()?.id ?: "claude"
+}
+
+/** R1: [provider]'s default model as the composer picks it; null until that harness's catalog has loaded. */
+internal fun defaultModel(chat: ManageNewChat?, provider: String): String? {
+    if (chat == null || chat.loading || chat.selection.provider != provider) return null
+    val models = chat.catalogs.models
+    return chat.selection.model?.takeIf { m -> models.isEmpty() || models.any { it.id == m } } ?: models.firstOrNull { it.enabled }?.id
 }
 
 /** "All workspaces" or "3 workspaces" (Works across). */
@@ -286,6 +327,7 @@ internal fun brainSwitchDialog(name: String, from: String?, to: String): Pair<St
 internal fun brainSwitchError(code: String?, name: String): String = when (code) {
     "companion_busy" -> "$name is still working. Wait for the current turn to finish, then switch."
     "busy" -> "Still switching brains."
+    "invalid_params" -> "Choose a model for $name's new brain."
     "offline", "unavailable" -> "Connect to the host first."
     "unknown_method", "method_not_found", "unsupported" -> "Update verde on the computer to switch brains."
     else -> "Couldn't switch $name's brain. Try again."
@@ -438,9 +480,11 @@ internal class CompanionSession(private val core: CompanionCore, scope: Coroutin
     }
 
     suspend fun create(draft: CompanionDraft): CompanionSave {
+        // R1: a companion always has an explicit harness and model.
+        if (draft.provider.isBlank() || draft.model.isBlank()) return CompanionSave.Failed("Choose a harness and a model.", "invalid_params")
         val (intent, result) = mutate { n, w, id -> EventCompanionCreate(now_ms = n, wall_time_ms = w, intent_id = id, name = cleanCompanionName(draft.name),
             look = draft.look, shape = draft.shape, color = draft.color, autonomy = draft.autonomy,
-            provider = draft.provider.ifEmpty { null }, model = draft.model.ifEmpty { null }, orders = draft.orders.ifEmpty { null }) }
+            provider = draft.provider, model = draft.model, orders = draft.orders.ifEmpty { null }) }
         if (result !is CompanionSave.Saved) return result
         // The core records the new id for this intent (`last_created`).
         val created = view.value?.last_created?.takeIf { it.intent_id == intent }?.companion_id
@@ -472,6 +516,8 @@ internal class CompanionSession(private val core: CompanionCore, scope: Coroutin
 
     /** `companion_brain_switch`; null on success (switched or briefing), else the daemon's error code. */
     suspend fun brainSwitch(companionId: String, provider: String, model: String?, brief: Boolean): String? {
+        // The daemon requires an explicit model (Revision R1); a switch never clears it.
+        if (provider.isBlank() || model.isNullOrBlank()) return "invalid_params"
         val id = dispatch { n, w, id -> EventCompanionBrainSwitch(now_ms = n, wall_time_ms = w, intent_id = id, companion_id = companionId,
             provider = provider, model = model, brief = brief) } ?: return "rejected"
         val op = settled(id, SAVE_TIMEOUT_MS) ?: return "timeout"
@@ -660,7 +706,7 @@ internal class CompanionModel(
                     else -> {
                         val live = transcript?.takeIf { entry.thread_id.isNotEmpty() && it.threadId == entry.thread_id && it.workspaceId == entry.workspace_id }
                         val selected = if (live == null) null else selectOnThread(live, target)
-                        selected ?: (current.update(entry.id, CompanionPatch(provider = target.provider.orEmpty(), model = target.model.orEmpty())) as? CompanionSave.Failed)?.message
+                        selected ?: (current.update(entry.id, CompanionPatch(provider = target.provider?.ifEmpty { null }, model = target.model?.ifEmpty { null })) as? CompanionSave.Failed)?.message
                     }
                 }
             } catch (e: CancellationException) { throw e } catch (_: Exception) { "Couldn't reach the host. Try again." }
@@ -680,9 +726,11 @@ internal class CompanionModel(
      */
     suspend fun switchCompanionProvider(provider: String, model: String?, brief: Boolean = true): String? {
         if (provider.isEmpty()) return "Choose a provider."
+        // R1: the daemon requires the model (`invalid_params` otherwise).
+        if (model.isNullOrEmpty()) return "Choose a model."
         val current = session ?: return "Connect to the host first."
         val entry = state.value.active ?: return "Companions haven't loaded yet."
-        val error = current.brainSwitch(entry.id, provider, model?.ifEmpty { null }, brief) ?: return null
+        val error = current.brainSwitch(entry.id, provider, model, brief) ?: return null
         return brainSwitchError(error, entry.displayName)
     }
 

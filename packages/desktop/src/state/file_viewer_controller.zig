@@ -129,26 +129,7 @@ pub const TextModel = struct {
 /// Highlighting language for a file name; null draws plain monochrome text.
 pub fn highlightLanguage(name: []const u8) ?zig_dif.Language {
     var buffer: [16]u8 = undefined;
-    const ext = proto.extension(name, &buffer);
-    const map = [_]struct { []const u8, zig_dif.Language }{
-        .{ "zig", .zig },        .{ "zon", .zig },
-        .{ "ts", .typescript },  .{ "mts", .typescript },
-        .{ "cts", .typescript }, .{ "tsx", .tsx },
-        .{ "js", .javascript },  .{ "mjs", .javascript },
-        .{ "cjs", .javascript }, .{ "jsx", .jsx },
-        .{ "json", .json },      .{ "jsonc", .json },
-    };
-    for (map) |entry| if (std.mem.eql(u8, ext, entry[0])) return entry[1];
-    // Other source files get the heuristic tokenizer (strings, numbers,
-    // comments, keywords); prose and data files stay plain.
-    const code = [_][]const u8{
-        "c",    "h",    "cc",   "cpp",   "hpp", "cxx", "m",     "mm",   "rs",   "go",     "py",     "rb",
-        "java", "kt",   "kts",  "swift", "cs",  "sh",  "bash",  "zsh",  "fish", "toml",   "yaml",   "yml",
-        "css",  "scss", "less", "html",  "htm", "xml", "sql",   "lua",  "vue",  "svelte", "nix",    "php",
-        "pl",   "ex",   "exs",  "erl",   "hs",  "ml",  "scala", "dart", "r",    "ps1",    "gradle", "proto",
-    };
-    for (code) |candidate| if (std.mem.eql(u8, ext, candidate)) return .plain;
-    return null;
+    return zig_dif.syntax.languageForExtension(proto.extension(name, &buffer));
 }
 
 /// Splits `text` into lines (a final newline does not add an empty line),

@@ -926,15 +926,17 @@ internal fun CompanionAvatar(
     failure: Boolean = false,
     description: String? = null,
     badges: Boolean = true,
+    /** A still pose even when motion is allowed (small list icons). */
+    still: Boolean = false,
 ) {
     val lookV = AvatarLook.of(look)
     val shapeV = AvatarShape.of(shape)
     val prefs = companionArtPrefs()
     val palette = avatarPalette(VerdeColors, lookV, color, prefs.matchThemeColors)
     val scene = remember(lookV, shapeV, state.pose, palette) { buildCompanionScene(lookV, shapeV, state.pose, palette) }
-    val still = companionMotionReduced()
+    val reduced = companionMotionReduced()
     val clock = remember { mutableLongStateOf(0L) }
-    val animate = !still && state != CompanionState.Blocked
+    val animate = !still && !reduced && state != CompanionState.Blocked
     LaunchedEffect(animate) {
         if (!animate) return@LaunchedEffect
         val start = withInfiniteAnimationFrameMillis { it }
@@ -991,5 +993,5 @@ internal data class AvatarSpec(val look: String = "cubby", val shape: String = "
 
 @Composable
 internal fun CompanionAvatar(spec: AvatarSpec, state: CompanionState, modifier: Modifier = Modifier, size: Dp = 72.dp,
-    failure: Boolean = false, description: String? = null, badges: Boolean = true) =
-    CompanionAvatar(spec.look, state, modifier, size, spec.shape, spec.color, failure, description, badges)
+    failure: Boolean = false, description: String? = null, badges: Boolean = true, still: Boolean = false) =
+    CompanionAvatar(spec.look, state, modifier, size, spec.shape, spec.color, failure, description, badges, still)

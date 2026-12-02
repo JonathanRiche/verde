@@ -52,6 +52,15 @@ internal class AppearanceSettings(context: Context) {
         preferences.edit().putString("theme", mode.name).apply()
     }
 
+    /** `companions.show_companion_entry_points`: the drawer's Companions row and Home's first-companion card. */
+    var companionShortcuts by mutableStateOf(preferences.getBoolean(COMPANION_SHORTCUTS, true))
+        private set
+
+    fun chooseCompanionShortcuts(on: Boolean) {
+        companionShortcuts = on
+        preferences.edit().putBoolean(COMPANION_SHORTCUTS, on).apply()
+    }
+
     /** `companions.match_theme_colors` (contract §5): when off, companions set to Auto use Original colors. */
     var companionMatchTheme by mutableStateOf(preferences.getBoolean(COMPANION_MATCH_THEME, true))
         private set
@@ -70,6 +79,7 @@ internal class AppearanceSettings(context: Context) {
     }
 
     companion object {
+        const val COMPANION_SHORTCUTS = "companions.show_companion_entry_points"
         const val COMPANION_MATCH_THEME = "companions.match_theme_colors"
         const val COMPANION_REDUCE_MOTION = "companions.reduce_motion"
     }
@@ -128,6 +138,9 @@ internal fun AppearanceSettingsSection() {
 @Composable
 internal fun CompanionAppearancePrefs(settings: AppearanceSettings) {
     Text("Companions", Modifier.padding(top = 16.dp, bottom = 4.dp), style = MaterialTheme.typography.titleSmall)
+    PrefSwitch("Show Companions shortcuts",
+        "A Companions row at the top of the workspace list, and a card on Home until you create one. The companion bubble stays either way.",
+        settings.companionShortcuts, "companion-shortcuts", settings::chooseCompanionShortcuts)
     PrefSwitch("Match companion colors to theme",
         "When on, companions set to Auto recolor with your theme. When off, every companion uses its Original colors unless you set a color for it.",
         settings.companionMatchTheme, "companion-match-theme", settings::chooseCompanionMatchTheme)
@@ -137,8 +150,8 @@ internal fun CompanionAppearancePrefs(settings: AppearanceSettings) {
 
 @Composable
 private fun PrefSwitch(title: String, detail: String, checked: Boolean, tag: String, onChange: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).toggleable(checked, role = Role.Switch, onValueChange = onChange)
-        .nameOnly("$title, $detail").padding(vertical = 8.dp).testTag(tag), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.testTag(tag).fillMaxWidth().heightIn(min = 56.dp).toggleable(checked, role = Role.Switch, onValueChange = onChange)
+        .nameOnly("$title, $detail").padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f).padding(end = 16.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(title, style = MaterialTheme.typography.bodyLarge)
             Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)

@@ -72,6 +72,7 @@ import kotlin.math.roundToInt
 internal const val COMPANION_SHEET = "companion-sheet"
 internal const val COMPANION_PANE = "companion-pane"
 internal const val COMPANION_SETTINGS = "companion-settings"
+internal const val COMPANION_NEW = "companion-new"
 
 /** Tells [companion] whether Verde is resumed in the foreground (roster and crew polling). */
 @Composable
@@ -170,6 +171,7 @@ internal fun CompanionSheet(
     var brainOnly by rememberSaveable { mutableStateOf(false) }
     var strip by rememberSaveable { mutableStateOf<StripPanel?>(null) }
     var confirmNew by rememberSaveable { mutableStateOf(false) }
+    var newCompanion by rememberSaveable { mutableStateOf(false) }
     var scheduled by rememberSaveable { mutableStateOf(false) }
     val schedules by companion.schedules.collectAsState()
     DisposableEffect(companion) {
@@ -212,6 +214,7 @@ internal fun CompanionSheet(
                 onSuffix = if (handoff == null) headerPanel(snapshot)?.let { panel -> { strip = if (shownStrip != null) null else panel } } else null,
                 suffixExpanded = shownStrip != null,
                 onNewConversation = { confirmNew = true },
+                onNewCompanion = if ((state.companions?.size ?: 0) < MAX_COMPANIONS) ({ newCompanion = true; settings = true }) else null,
                 onSwitch = companion::switchTo, onSettings = { settings = true }, onActivity = onActivity, onHideBubble = onHideBubble,
                 liveActive = liveUi?.active == true,
                 // A11-3: a voice notice goes in the same frame Live starts, before "Connecting…" shows.
@@ -277,7 +280,7 @@ internal fun CompanionSheet(
         }
     }
     if (settings) CompanionSettingsSheet(companion, manage, browseState, voice, live, transcript,
-        focusLive = settingsForLive) { settings = false; settingsForLive = false }
+        focusLive = settingsForLive, startAdding = newCompanion) { settings = false; settingsForLive = false; newCompanion = false }
     if (confirmNew && active != null) AlertDialog(onDismissRequest = { confirmNew = false },
         title = { LiveOverModal(); Text("Start a new conversation?") },
         text = { Text("${active.displayName} starts fresh. The current conversation is archived on the host.") },
@@ -349,7 +352,7 @@ private fun CompanionPlaceholder(state: CompanionUiState, onCreate: () -> Unit) 
 @Composable
 internal fun CompanionHeader(active: CompanionEntry, companions: List<CompanionEntry>?, pose: CompanionState, suffix: String?, enabled: Boolean,
     onSwitch: (String) -> Unit, onSettings: () -> Unit, onActivity: () -> Unit, onHideBubble: () -> Unit,
-    liveActive: Boolean = false, onLive: (() -> Unit)? = null, onNewConversation: (() -> Unit)? = null,
+    liveActive: Boolean = false, onLive: (() -> Unit)? = null, onNewConversation: (() -> Unit)? = null, onNewCompanion: (() -> Unit)? = null,
     onSuffix: (() -> Unit)? = null, suffixExpanded: Boolean = false, onScheduled: (() -> Unit)? = null, scheduledCount: Int? = null,
     onChats: (() -> Unit)? = null, onClose: (() -> Unit)? = null, scheduledButton: Boolean = true) {
     val look = active.avatarLook
@@ -374,6 +377,7 @@ internal fun CompanionHeader(active: CompanionEntry, companions: List<CompanionE
         // Tight in a pane; the menu below always has it.
         if (scheduledButton) onScheduled?.let { ScheduledButton(scheduledCount, it) }
         onLive?.let { LiveButton(liveActive, it) }
+        onNewCompanion?.let { IconButton(onClick = it, modifier = Modifier.named("New companion").testTag(COMPANION_NEW)) { Icon(Icons.Filled.Add, contentDescription = null) } }
         Box {
             var menu by remember { mutableStateOf(false) }
             IconButton(onClick = { menu = true }, modifier = Modifier.named("Companion menu")) { Icon(Icons.Filled.MoreVert, contentDescription = null) }

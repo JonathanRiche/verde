@@ -89,8 +89,10 @@ pub const HitAction = enum {
     sheet_scope,
     /// Index into `sheet_workspaces`.
     sheet_scope_workspace,
-    /// 0 = new-chat default, 1.. = `brain_providers` index + 1.
+    /// Index into `brain_providers`.
     sheet_brain,
+    /// Index into the chosen harness's model options.
+    sheet_model,
     /// Index into `Autonomy.all`.
     sheet_autonomy,
     sheet_cancel,
@@ -673,8 +675,10 @@ pub const Sheet = struct {
     tab: SheetTab = .look,
     appearance: roster_model.Appearance = .{},
     autonomy: roster_model.Autonomy = .steady,
-    /// 0 = new-chat default, else `brain_providers[brain - 1]`.
+    /// Index into `brain_providers` (a real harness; R1 has no "default").
     brain: usize = 0,
+    /// Index into that harness's composer model options.
+    model: usize = 0,
     /// Suggestion cycle position for the dice button.
     suggestion: usize = 0,
     /// A create was sent; the sheet closes once the roster shows it.

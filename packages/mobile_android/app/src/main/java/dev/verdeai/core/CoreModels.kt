@@ -1364,8 +1364,8 @@ data class EventCompanionCreate(
     val `shape`: String? = null,
     val `color`: String? = null,
     val `autonomy`: String? = null,
-    val `provider`: String? = null,
-    val `model`: String? = null,
+    val `provider`: String,
+    val `model`: String,
     val `orders`: String? = null,
 ) : Event()
 
@@ -1501,7 +1501,7 @@ data class EventCompanionBrainSwitch(
     val `intent_id`: String,
     val `companion_id`: String? = null,
     val `provider`: String,
-    val `model`: String? = null,
+    val `model`: String,
     val `brief`: Boolean? = null,
 ) : Event()
 

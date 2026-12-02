@@ -39,9 +39,9 @@ pub fn providerLabel(provider: Provider) []const u8 {
     };
 }
 
-/// Providers whose limits Verde reads without running a model turn.
+/// Providers whose limits or plan tier Verde reads without running a model turn.
 pub fn supportsTurnFreeRead(provider: Provider) bool {
-    return provider == .claude or provider == .codex;
+    return provider == .claude or provider == .codex or provider == .antigravity;
 }
 
 /// Why no limits are shown for a provider Verde cannot read turn-free.
@@ -66,6 +66,21 @@ pub fn unsupported(provider: Provider) ProviderUsage {
         .label = providerLabel(provider),
         .status = Status.not_supported,
         .message = unsupportedMessage(provider),
+    };
+}
+
+/// Builds Antigravity plan metadata from `_meta.antigravity.tier.name`.
+pub fn antigravityUsage(arena: std.mem.Allocator, tier_name: ?[]const u8, fetched_at_ms: i64) !ProviderUsage {
+    const raw = tier_name orelse return unsupported(.antigravity);
+    const plan = try oneLineAlloc(arena, raw);
+    if (plan.len == 0) return unsupported(.antigravity);
+    return .{
+        .provider = "antigravity",
+        .label = providerLabel(.antigravity),
+        .status = Status.ok,
+        .plan = plan,
+        .message = "Antigravity shows detailed quota limits in its own /usage view.",
+        .fetched_at_ms = fetched_at_ms,
     };
 }
 

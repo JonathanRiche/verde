@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
+import { modelOptionsFor } from './models'
 import {
-  activeCompanion, applyCompanion, applyDelete, changesTouchCompanions, createCompanion, createParams, diffPatch,
+  COMPANION_HARNESSES, defaultHarness, defaultModel, activeCompanion, applyCompanion, applyDelete, changesTouchCompanions, createCompanion, createParams, diffPatch,
   companionErrorText, newConversation, parseCompanion, parseCompanionList, suggestName, updateCompanion,
 } from './companion'
 
@@ -49,14 +50,35 @@ describe('companion.list', () => {
 
 describe('mutations', () => {
   test('create never sends a scope, and sends the shape only for Cubby', async () => {
-    expect(createParams({ name: '  Juniper ', look: 'leo', shape: 'heart' })).toEqual({ name: 'Juniper', look: 'leo', color: 'auto', autonomy: 'steady' })
-    expect(createParams({ name: 'Otto' })).toEqual({ name: 'Otto', look: 'cubby', shape: 'cube', color: 'auto', autonomy: 'steady' })
+    const claudeDefault = modelOptionsFor('claude')[0].value
+    expect(createParams({ name: '  Juniper ', look: 'leo', shape: 'heart', provider: 'claude', model: 'opus' }))
+      .toEqual({ name: 'Juniper', look: 'leo', color: 'auto', autonomy: 'steady', provider: 'claude', model: 'opus' })
+    expect(createParams({ name: 'Otto' }))
+      .toEqual({ name: 'Otto', look: 'cubby', shape: 'cube', color: 'auto', autonomy: 'steady', provider: 'claude', model: claudeDefault })
     const calls = []
     const call = async (method, params) => { calls.push({ method, params }); return ok({ revision: 2, companion: row('n', params) }) }
     const created = await createCompanion(call, { name: 'Kai', look: 'wren', provider: 'codex', model: 'gpt' })
     expect(calls[0].method).toBe('companion.create')
     expect('scope' in calls[0].params).toBe(false)
     expect(created.companion.look).toBe('wren')
+  })
+
+  test('create always sends a real harness and a model (Revision R1)', () => {
+    expect(createParams({ name: 'A', provider: '' }).provider).toBe('claude')
+    expect(createParams({ name: 'A', provider: 'nope', model: 'x' })).toMatchObject({ provider: 'claude', model: modelOptionsFor('claude')[0].value })
+    const codex = createParams({ name: 'A', provider: 'codex' })
+    expect(codex.provider).toBe('codex')
+    expect(codex.model).toBe(modelOptionsFor('codex')[0].value)
+    expect(codex.model.length).toBeGreaterThan(0)
+  })
+
+  test('default harness prefers the new-chat provider, else Claude; default model follows the catalog', () => {
+    expect(defaultHarness('codex')).toBe('codex')
+    expect(defaultHarness(undefined)).toBe('claude')
+    expect(defaultHarness('')).toBe('claude')
+    expect(defaultModel('codex', [{ value: 'live-first' }])).toBe('live-first')
+    expect(defaultModel('codex', [])).toBe(modelOptionsFor('codex')[0].value)
+    for (const harness of COMPANION_HARNESSES) expect(defaultModel(harness).length).toBeGreaterThan(0)
   })
 
   test('daemon error codes surface as readable messages', async () => {

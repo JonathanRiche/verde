@@ -5562,8 +5562,8 @@ struct EventCompanionCreate: Codable {
     var `shape`: String? = nil
     var `color`: String? = nil
     var `autonomy`: String? = nil
-    var `provider`: String? = nil
-    var `model`: String? = nil
+    var `provider`: String
+    var `model`: String
     var `orders`: String? = nil
 }
 
@@ -5603,12 +5603,8 @@ extension EventCompanionCreate {
         if !c.contains(.`autonomy`) { self.`autonomy` = nil } else {
         self.`autonomy` = try c.decodeIfPresent(String.self, forKey: .`autonomy`)
         }
-        if !c.contains(.`provider`) { self.`provider` = nil } else {
-        self.`provider` = try c.decodeIfPresent(String.self, forKey: .`provider`)
-        }
-        if !c.contains(.`model`) { self.`model` = nil } else {
-        self.`model` = try c.decodeIfPresent(String.self, forKey: .`model`)
-        }
+        self.`provider` = try c.decode(String.self, forKey: .`provider`)
+        self.`model` = try c.decode(String.self, forKey: .`model`)
         if !c.contains(.`orders`) { self.`orders` = nil } else {
         self.`orders` = try c.decodeIfPresent(String.self, forKey: .`orders`)
         }
@@ -6151,7 +6147,7 @@ struct EventCompanionBrainSwitch: Codable {
     var `intent_id`: String
     var `companion_id`: String? = nil
     var `provider`: String
-    var `model`: String? = nil
+    var `model`: String
     var `brief`: Bool? = nil
 }
 
@@ -6178,9 +6174,7 @@ extension EventCompanionBrainSwitch {
         self.`companion_id` = try c.decodeIfPresent(String.self, forKey: .`companion_id`)
         }
         self.`provider` = try c.decode(String.self, forKey: .`provider`)
-        if !c.contains(.`model`) { self.`model` = nil } else {
-        self.`model` = try c.decodeIfPresent(String.self, forKey: .`model`)
-        }
+        self.`model` = try c.decode(String.self, forKey: .`model`)
         if !c.contains(.`brief`) { self.`brief` = nil } else {
         self.`brief` = try c.decodeIfPresent(Bool.self, forKey: .`brief`)
         }

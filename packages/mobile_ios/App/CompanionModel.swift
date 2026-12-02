@@ -223,6 +223,8 @@ final class CompanionModel {
     /// Creates a companion (scope `all`) and makes it the active one. Returns an error text.
     func create(_ draft: CompanionDraft) async -> String? {
         if draft.name.isEmpty { return companionErrorText("invalid_name") }
+        // R1: a companion always has an explicit harness and model.
+        if draft.provider.isEmpty || draft.model.isEmpty { return companionErrorText("missing_brain") }
         if list?.nameTaken(draft.name) == true { return companionErrorText("duplicate_name") }
         if list?.isFull == true { return companionErrorText("too_many_companions") }
         var made: CompanionRow?
@@ -322,7 +324,8 @@ final class CompanionModel {
 
     /// Saves the companion's brain without touching its chat (no chat traffic yet).
     func saveBrain(provider: String, model modelID: String) async {
-        guard let id = active?.id else { return }
+        // R1: an update may change the brain but never clear it.
+        guard let id = active?.id, !provider.isEmpty, !modelID.isEmpty else { return }
         if let error = await update(id, CompanionPatch(provider: provider, model: modelID)) { notice = error }
     }
 

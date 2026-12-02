@@ -227,8 +227,9 @@ pub const Create = struct {
     shape: ?[]const u8 = null,
     color: ?[]const u8 = null,
     autonomy: ?[]const u8 = null,
-    provider: ?[]const u8 = null,
-    model: ?[]const u8 = null,
+    /// Required and non-empty (Revision R1): a companion always has its own brain.
+    provider: []const u8,
+    model: []const u8,
     orders: ?[]const u8 = null,
 };
 /// `companion_update` fields; absent fields are left unchanged. `revision`
@@ -250,7 +251,7 @@ pub const Update = struct {
 };
 const Id = struct { id: []const u8 };
 const Crewing = struct { workspace_id: []const u8, thread_id: []const u8 };
-const BrainSwitchRequest = struct { companion_id: ?[]const u8 = null, provider: []const u8, model: ?[]const u8 = null, brief: ?bool = null };
+const BrainSwitchRequest = struct { companion_id: ?[]const u8 = null, provider: []const u8, model: []const u8, brief: ?bool = null };
 const TranscriptSave = struct { workspace_id: []const u8, thread_id: []const u8, session_id: []const u8, messages: []const TranscriptMessage };
 
 // ---- Validation helpers (shared with the platforms through `companion_catalog`) ----
@@ -457,13 +458,14 @@ fn create(tx: *h.Transaction, id: []const u8, event: V) E!void {
     if (invalidName(name)) |err| return receipt(tx, id, "failed", err);
     if (taken(s.view.companions, name, "")) return receipt(tx, id, "failed", failure("duplicate_name", "Another companion already has that name."));
     if (try appearance(r.look, r.shape, r.color)) |err| return receipt(tx, id, "failed", err);
+    if (blank(r.provider) or blank(r.model)) return receipt(tx, id, "failed", failure("invalid_params", "Choose a provider and model."));
     if (invalidBrain(r.autonomy, r.provider, r.model, r.orders)) |err| return receipt(tx, id, "failed", err);
     var params: std.json.ObjectMap = .empty;
     try params.put(a, "name", .{ .string = name });
     try putAppearance(a, &params, r.look, r.shape, r.color);
     if (r.autonomy) |v| try params.put(a, "autonomy", .{ .string = v });
-    if (r.provider) |v| try params.put(a, "provider", .{ .string = v });
-    if (r.model) |v| try params.put(a, "model", .{ .string = v });
+    try params.put(a, "provider", .{ .string = r.provider });
+    try params.put(a, "model", .{ .string = r.model });
     if (r.orders) |v| try params.put(a, "orders", .{ .string = v });
     try started(tx, id, "companion_create", "", try rpc.request(tx, "companion.create", V{ .object = params }, write));
 }
@@ -504,6 +506,8 @@ fn update(tx: *h.Transaction, id: []const u8, event: V) E!void {
         const ids = r.scope_workspace_ids orelse if (find(s.view.companions, r.id)) |c| c.scope_workspace_ids else null;
         if (ids) |list| if (list.len == 0) return receipt(tx, id, "failed", failure("invalid_scope", "Select at least one workspace."));
     };
+    // Provider and model may change but never be cleared (Revision R1).
+    if ((r.provider != null and blank(r.provider.?)) or (r.model != null and blank(r.model.?))) return receipt(tx, id, "failed", failure("invalid_params", "Choose a provider and model."));
     if (invalidBrain(r.autonomy, r.provider, r.model, r.orders)) |err| return receipt(tx, id, "failed", err);
     if (r.autonomy) |v| try params.put(a, "autonomy", .{ .string = v });
     if (r.provider) |v| try params.put(a, "provider", .{ .string = v });
@@ -751,14 +755,14 @@ fn brainSwitch(tx: *h.Transaction, id: []const u8, event: V) E!void {
     const a = tx.allocator();
     if (!scoped(&tx.state, "chat:write")) return receipt(tx, id, "failed", failure("insufficient_scope", "This phone can't change companions on this host."));
     const r = try h.decode(BrainSwitchRequest, a, event);
-    if (r.provider.len == 0 or r.provider.len > MAX_PROVIDER_BYTES) return receipt(tx, id, "failed", failure("invalid_provider", "Choose a provider."));
-    if (r.model) |model| if (model.len > MAX_REF_BYTES) return receipt(tx, id, "failed", failure("invalid_model", "That model name is too long."));
+    if (blank(r.provider) or blank(r.model)) return receipt(tx, id, "failed", failure("invalid_params", "Choose a provider and model."));
+    if (invalidBrain(null, r.provider, r.model, null)) |err| return receipt(tx, id, "failed", err);
     if (s.brain_id != null) return receipt(tx, id, "failed", failure("busy", "Still switching brains."));
     const companion_id = r.companion_id orelse if (activeOf(s.view)) |c| c.id else "";
     var params: std.json.ObjectMap = .empty;
     if (r.companion_id) |value| try params.put(a, "companion_id", .{ .string = value });
     try params.put(a, "provider", .{ .string = r.provider });
-    if (r.model) |model| try params.put(a, "model", .{ .string = model });
+    try params.put(a, "model", .{ .string = r.model });
     if (r.brief) |brief| try params.put(a, "brief", .{ .bool = brief });
     s.view.brain_switch = .{ .intent_id = id };
     s.brain_companion = companion_id;
@@ -954,6 +958,10 @@ fn invalidBrain(autonomy: ?[]const u8, provider: ?[]const u8, model: ?[]const u8
     return null;
 }
 
+fn blank(v: []const u8) bool {
+    return std.mem.trim(u8, v, " \t\r\n").len == 0;
+}
+
 fn clean(v: []const u8) bool {
     for (v) |c| if (c < 0x20 or c == 0x7f) return false;
     return true;
@@ -984,10 +992,12 @@ fn named(e: h.LocalError) h.LocalError {
         out.message = "Another companion already has that name.";
     } else if (eq(code, "too_many_companions")) {
         out.message = "Keep at most 8 companions.";
-    } else if (eq(code, "invalid_look") or eq(code, "invalid_shape") or eq(code, "invalid_color") or eq(code, "invalid_scope") or eq(code, "invalid_params")) {
+    } else if (eq(code, "invalid_look") or eq(code, "invalid_shape") or eq(code, "invalid_color") or eq(code, "invalid_scope")) {
         out.message = "The host rejected this companion.";
     } else if (eq(code, "not_found")) {
         out.message = "This companion no longer exists.";
+    } else if (eq(code, "invalid_params")) {
+        out.message = "The host rejected this companion. Check its provider and model.";
     } else if (eq(code, "companion_busy")) {
         out.message = "This companion is working. Try again when its turn ends.";
     } else if (eq(code, "cancelled") or eq(code, "offline") or eq(e.domain, "transport")) {

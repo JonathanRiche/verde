@@ -4,6 +4,8 @@ import type { JSX } from 'solid-js'
 import { fetchRpc, unwrapResult } from '../lib/live'
 import { store } from '../lib/store'
 import { COMMANDS } from '../lib/commands'
+import { companionPaletteCommands } from '../lib/companion'
+import { companionCount, openCompanionPanel } from '../lib/companion_nav'
 import { companionPrefs } from '../lib/companion_prefs'
 import { notifications } from '../lib/notify'
 import { viewportDiagnostics } from '../lib/pwa'
@@ -96,6 +98,8 @@ export function Palette() {
       keys: command.hint || undefined,
       disabled: command.id === 'workspace.reopen' && closed.length === 0,
     }))
+    const companions: PaletteItem[] = companionPaletteCommands(companionPrefs.paletteCommands(), companionCount())
+      .map((row) => ({ ...row, section: 'app', search: 'companion' }))
     const history: PaletteItem = { id: HISTORY_COMMAND, title: 'History', section: 'threads', disabled: !has_workspace }
     const panes: PaletteItem[] = [
       ...store.activePanes().map((pane) => ({ pane, hint: 'active' })),
@@ -121,7 +125,7 @@ export function Palette() {
       search: `${workspace.path} closed workspace`,
     }))
     const seen = new Set<string>()
-    const matched = [history, ...commands, ...panes, ...workspaces, ...reopen].filter((item) => {
+    const matched = [history, ...commands, ...companions, ...panes, ...workspaces, ...reopen].filter((item) => {
       if (seen.has(item.id)) return false
       seen.add(item.id)
       return item.title.toLowerCase().includes(needle) || Boolean(item.search?.toLowerCase().includes(needle))
@@ -143,6 +147,11 @@ export function Palette() {
       const workspace = store.workspace()
       close()
       if (workspace) openHistory(workspace.workspace_id)
+      return
+    }
+    if (id === 'companion.new' || id === 'companion.open') {
+      close()
+      if (!openCompanionPanel(id === 'companion.new' ? 'create' : 'chat')) store.setNotice('Companions are not available yet.')
       return
     }
     if (id.startsWith('pane:')) {
@@ -467,6 +476,20 @@ function CompanionAppearanceSettings() {
       help: 'When on, companions set to Auto recolor with your theme. When off, every companion uses its Original colors unless you set a color for it.',
       checked: companionPrefs.matchThemeColors,
       set: companionPrefs.setMatchThemeColors,
+    },
+    {
+      id: 'settings-companion-sidebar',
+      label: 'Show Companions in sidebar',
+      help: 'A Companions row pinned at the top of the sidebar. It also stands for the Companions workspace.',
+      checked: companionPrefs.sidebarEntry,
+      set: companionPrefs.setSidebarEntry,
+    },
+    {
+      id: 'settings-companion-palette',
+      label: 'Show companion commands in the command palette',
+      help: '"New companion…" and "Open companions" in the command palette.',
+      checked: companionPrefs.paletteCommands,
+      set: companionPrefs.setPaletteCommands,
     },
     {
       id: 'settings-companion-motion',

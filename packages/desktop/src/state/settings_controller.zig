@@ -174,6 +174,8 @@ pub const Draft = struct {
     workspace_tabs: app_config.WorkspaceTabsMode = .automatic,
     companion_enabled: bool = false,
     companion_match_theme_colors: bool = true,
+    companion_sidebar_entry: bool = true,
+    companion_palette_commands: bool = true,
     theme_source: theme.ThemeSource = .omarchy,
     theme_choice: usize = 0,
     open_action: OpenAction = .folder,
@@ -427,15 +429,21 @@ pub fn replaceAppConfig(self: anytype, next_config: app_config.AppConfig) void {
 }
 
 fn syncCompanionAppearanceDraft(settings: *State, config: *const app_config.AppConfig) void {
-    settings.draft.companion_match_theme_colors = config.companion_match_theme_colors;
+    inline for (COMPANION_APPEARANCE_PREFS) |field| @field(settings.draft, field) = @field(config, field);
 }
 
+/// Companion prefs Settings → Companion edits (draft ↔ config by name).
+const COMPANION_APPEARANCE_PREFS = .{ "companion_match_theme_colors", "companion_sidebar_entry", "companion_palette_commands" };
+
 fn isCompanionAppearanceDraftDirty(settings: *const State, config: *const app_config.AppConfig) bool {
-    return settings.draft.companion_match_theme_colors != config.companion_match_theme_colors;
+    inline for (COMPANION_APPEARANCE_PREFS) |field| {
+        if (@field(settings.draft, field) != @field(config, field)) return true;
+    }
+    return false;
 }
 
 fn applyCompanionAppearanceDraft(settings: *const State, config: *app_config.AppConfig) void {
-    config.companion_match_theme_colors = settings.draft.companion_match_theme_colors;
+    inline for (COMPANION_APPEARANCE_PREFS) |field| @field(config, field) = @field(settings.draft, field);
 }
 
 pub fn syncSettingsDraftFromConfig(self: anytype) void {

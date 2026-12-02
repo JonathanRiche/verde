@@ -162,3 +162,21 @@ test "query errors budgets purity and ABI ownership" {
     try expect(buf.len > 0 and buf.ptr.?[0] == '{');
     try expect(h.state.revision == revision and h.state.pending.len == 0);
 }
+
+test "highlight covers the languages the desktop file viewer colors" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const zig_spans = (try rendering.highlight(a, "const std = @import(\"std\"); // hi", "zig")).spans;
+    try expect(hasKind(zig_spans, "keyword") and hasKind(zig_spans, "string") and hasKind(zig_spans, "comment"));
+    const py_spans = (try rendering.highlight(a, "x = \"s\"  # note\n", "py")).spans;
+    try expect(hasKind(py_spans, "string"));
+    try expect((try rendering.highlight(a, "const x = 1;", "javascript")).spans.len > 0);
+    try expect((try rendering.highlight(a, "# Title", "md")).spans.len == 0);
+    try expect((try rendering.highlight(a, "plain words", "txt")).spans.len == 0);
+}
+
+fn hasKind(spans: []const rendering.Span, kind: []const u8) bool {
+    for (spans) |span| if (rendering.eq(span.kind, kind)) return true;
+    return false;
+}

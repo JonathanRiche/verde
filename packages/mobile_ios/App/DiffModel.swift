@@ -37,18 +37,13 @@ struct DiffRecord: Equatable {
     let patch: String
 }
 
-/// Languages the core ships grammars for (K-11); anything else renders without syntax colours.
+/// The highlight language for `path`: its lowercase extension. The core owns the extension map
+/// (shared with the desktop file viewer) and returns no spans for prose, data and unknown files.
 func diffLanguage(_ path: String) -> String? {
     let name = path.split(separator: "/", omittingEmptySubsequences: false).last.map(String.init) ?? path
-    guard let dot = name.lastIndex(of: ".") else { return nil }
-    switch name[name.index(after: dot)...].lowercased() {
-    case "js", "mjs", "cjs": return "js"
-    case "jsx": return "jsx"
-    case "ts", "mts", "cts": return "ts"
-    case "tsx": return "tsx"
-    case "json": return "json"
-    default: return nil
-    }
+    guard let dot = name.lastIndex(of: "."), dot != name.startIndex else { return nil }
+    let ext = name[name.index(after: dot)...].lowercased()
+    return ext.isEmpty ? nil : ext
 }
 
 /// One unified-view row. `text` is display text (tabs expanded); `raw` is the core's line text,

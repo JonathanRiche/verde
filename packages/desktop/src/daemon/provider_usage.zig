@@ -262,6 +262,21 @@ fn productionRead(arena: std.mem.Allocator, provider: Provider, now_ms: i64) any
             const payloads = try client.codex.readUsagePayloadsAlloc(arena);
             return usage.codexUsage(arena, payloads.rate_limits, payloads.account, now_ms);
         },
+        .antigravity => {
+            var client = try send_runner.connectProvider(client_allocator, .antigravity, "", false);
+            defer client.deinit();
+            const tier = client.antigravity.readTierAlloc(arena) catch |err| switch (err) {
+                error.AntigravitySignedOut => return .{
+                    .provider = "antigravity",
+                    .label = usage.providerLabel(.antigravity),
+                    .status = usage.Status.not_signed_in,
+                    .message = "Sign in to Antigravity to see your plan.",
+                    .fetched_at_ms = now_ms,
+                },
+                else => return err,
+            };
+            return usage.antigravityUsage(arena, tier, now_ms);
+        },
         else => return usage.unsupported(provider),
     }
 }

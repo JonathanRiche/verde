@@ -50,16 +50,15 @@ internal class DiffBody(val body: String) {
 
 internal data class DiffRecord(val text: String, val patch: String)
 
-/** Languages the core ships grammars for (K-11); anything else renders without syntax colours. */
-internal fun diffLanguage(path: String): String? =
-    when (path.substringAfterLast('/').substringAfterLast('.', "").lowercase()) {
-        "js", "mjs", "cjs" -> "js"
-        "jsx" -> "jsx"
-        "ts", "mts", "cts" -> "ts"
-        "tsx" -> "tsx"
-        "json" -> "json"
-        else -> null
-    }
+/**
+ * The highlight language for [path]: its lowercase extension. The core owns the extension map
+ * (shared with the desktop file viewer) and returns no spans for prose, data and unknown files.
+ */
+internal fun diffLanguage(path: String): String? {
+    val name = path.substringAfterLast('/')
+    val dot = name.lastIndexOf('.')
+    return if (dot <= 0) null else name.substring(dot + 1).lowercase().takeIf { it.isNotEmpty() }
+}
 
 /** A styled range of a display row, in UTF-16 indices of [DiffRow.text]. */
 internal data class DiffRange(val start: Int, val end: Int, val kind: String)

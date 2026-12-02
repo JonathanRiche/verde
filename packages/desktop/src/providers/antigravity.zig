@@ -20,9 +20,17 @@ const DEFAULT_EXECUTABLE = "agy";
 const INSTALL_FALLBACK_RELATIVE = ".local/bin/agy";
 /// Verde's sentinel for deferring to agy's own persisted model selection.
 const DEFAULT_MODEL = "default";
-/// `session/set_model` request id, outside the shared handlers' 1/2/3
-/// sequence so its response passes through `acp.handleSendPromptLine`.
+/// `session/set_model` and `session/set_config_option` request ids, outside
+/// the shared handlers' 1/2/3 sequence so their replies can be intercepted.
 const SET_MODEL_REQUEST_ID: i64 = 12;
+const SET_CONFIG_MODEL_REQUEST_ID: i64 = 13;
+const SET_CONFIG_EFFORT_REQUEST_ID: i64 = 14;
+const SESSION_CLOSE_REQUEST_ID: i64 = 15;
+
+const SpawnOptions = struct {
+    auto_approve: bool = false,
+    sandbox: bool = false,
+};
 
 /// Auth probes spawn the full ACP agent; a wedged handshake must end before
 /// the next readiness poll instead of piling up.
@@ -128,7 +136,7 @@ pub const Client = struct {
     // reuses cached credentials and fails initialize with a sign-in error
     // when none exist, which the shared layer maps to AcpSignedOut.
     pub fn authState(self: *Client) !provider_types.AuthState {
-        var proc = self.spawnAcp(self.allocator, false) catch |err| switch (err) {
+        var proc = self.spawnAcp(self.allocator, .{}) catch |err| switch (err) {
             error.FileNotFound => return .unknown,
             else => return err,
         };
@@ -169,6 +177,17 @@ pub const Client = struct {
 
     pub fn listModels(self: *Client, allocator: std.mem.Allocator) ![]provider_types.ModelInfo {
         return self.listModelsAcp(allocator) catch |err| return mapAcpError(err);
+    }
+
+    /// Turn-free read of the account plan/tier name from `_meta.antigravity.tier`
+    /// on the newest existing session (never mints a new session).
+    pub fn readTierAlloc(self: *Client, allocator: std.mem.Allocator) !?[]u8 {
+        return self.readTierAcp(allocator) catch |err| return mapAcpError(err);
+    }
+
+    /// Signs out of Antigravity via standard ACP `auth/logout`.
+    pub fn logout(self: *Client) !void {
+        return self.logoutAcp() catch |err| return mapAcpError(err);
     }
 
     pub fn readThread(
@@ -213,7 +232,7 @@ pub const Client = struct {
     }
 
     fn listThreadsAcp(self: *Client, allocator: std.mem.Allocator) ![]provider_types.ChatThreadSummary {
-        var proc = try self.spawnAcp(allocator, false);
+        var proc = try self.spawnAcp(allocator, .{});
         defer proc.deinit();
 
         var state: acp.ListThreadsState = .{};
@@ -243,7 +262,7 @@ pub const Client = struct {
     // empty conversation on every refresh; session/new is the first-run
     // fallback.
     fn listModelsAcp(self: *Client, allocator: std.mem.Allocator) ![]provider_types.ModelInfo {
-        var proc = try self.spawnAcp(allocator, false);
+        var proc = try self.spawnAcp(allocator, .{});
         defer proc.deinit();
 
         const cwd = try self.cwdAbsoluteAlloc(allocator);
@@ -274,13 +293,113 @@ pub const Client = struct {
                     .cwd = cwd,
                     .session_id = newest,
                 }));
-                try proc.closeStdin();
                 continue;
             }
             if (id == 3) {
                 const models = try parseAvailableModelsAlloc(allocator, parsed.value);
+                if (capabilities.close_session) {
+                    if (acp.parseSessionId(parsed.value)) |session_id| {
+                        closeSessionBestEffort(allocator, &proc, session_id);
+                    }
+                }
+                proc.closeStdin() catch {};
                 proc.stop();
                 return models;
+            }
+        }
+        return error.AcpFailed;
+    }
+
+    fn readTierAcp(self: *Client, allocator: std.mem.Allocator) !?[]u8 {
+        var proc = try self.spawnAcp(allocator, .{});
+        defer proc.deinit();
+        var deadline: acp.ProcessDeadline = .{ .child = &proc.process, .deadline_ms = AUTH_PROBE_DEADLINE_MS };
+        try deadline.start();
+        defer deadline.finish();
+
+        const cwd = try self.cwdAbsoluteAlloc(allocator);
+        defer allocator.free(cwd);
+
+        try proc.writeLine(try acp.makeInitializeRequestAlloc(allocator, 1));
+        try proc.writeLine(try acp.makeSessionListRequestAlloc(allocator, 2, try allocator.dupe(u8, cwd)));
+
+        var capabilities: acp.Capabilities = .{};
+        var read_buffer: [16 * 1024]u8 = undefined;
+        var reader = proc.process.child.stdout.?.reader(proc.threaded.io(), &read_buffer);
+        while (try acp.takeLineAlloc(allocator, &reader)) |raw_line| {
+            defer allocator.free(raw_line);
+            const line = std.mem.trim(u8, raw_line, " \t\r");
+            if (line.len == 0) continue;
+            var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+            defer parsed.deinit();
+            try acp.failIfJsonRpcError(ACP_HARNESS, parsed.value);
+            const id = acp.responseId(parsed.value) orelse continue;
+            if (id == 1) {
+                capabilities = acp.parseCapabilities(parsed.value);
+                continue;
+            }
+            if (id == 2) {
+                const newest = try newestSessionIdAlloc(allocator, parsed.value);
+                defer if (newest) |session_id| allocator.free(session_id);
+                // Do not mint an empty conversation solely to read the account tier.
+                const session_id = newest orelse {
+                    deadline.finish();
+                    proc.closeStdin() catch {};
+                    proc.stop();
+                    return null;
+                };
+                try proc.writeLine(try acp.makeTurnSessionRequestAlloc(allocator, 3, capabilities, .{
+                    .cwd = cwd,
+                    .session_id = session_id,
+                }));
+                continue;
+            }
+            if (id == 3) {
+                const tier = try parseTierNameAlloc(allocator, parsed.value);
+                if (capabilities.close_session) {
+                    if (acp.parseSessionId(parsed.value)) |session_id| {
+                        closeSessionBestEffort(allocator, &proc, session_id);
+                    }
+                }
+                deadline.finish();
+                proc.closeStdin() catch {};
+                proc.stop();
+                return tier;
+            }
+        }
+        return null;
+    }
+
+    fn logoutAcp(self: *Client) !void {
+        var proc = try self.spawnAcp(self.allocator, .{});
+        defer proc.deinit();
+        var deadline: acp.ProcessDeadline = .{ .child = &proc.process, .deadline_ms = AUTH_PROBE_DEADLINE_MS };
+        try deadline.start();
+        defer deadline.finish();
+
+        try proc.writeLine(try acp.makeInitializeRequestAlloc(self.allocator, 1));
+
+        var read_buffer: [16 * 1024]u8 = undefined;
+        var reader = proc.process.child.stdout.?.reader(proc.threaded.io(), &read_buffer);
+        while (try acp.takeLineAlloc(self.allocator, &reader)) |raw_line| {
+            defer self.allocator.free(raw_line);
+            const line = std.mem.trim(u8, raw_line, " \t\r");
+            if (line.len == 0) continue;
+            var parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, line, .{});
+            defer parsed.deinit();
+            try acp.failIfJsonRpcError(ACP_HARNESS, parsed.value);
+            const id = acp.responseId(parsed.value) orelse continue;
+            if (id == 1) {
+                const caps = acp.parseCapabilities(parsed.value);
+                if (!caps.logout) return error.UnsupportedOperation;
+                try proc.writeLine(try acp.makeLogoutRequestAlloc(self.allocator, 2));
+                try proc.closeStdin();
+                continue;
+            }
+            if (id == 2) {
+                deadline.finish();
+                proc.stop();
+                return;
             }
         }
         return error.AcpFailed;
@@ -291,7 +410,7 @@ pub const Client = struct {
         allocator: std.mem.Allocator,
         thread_id: []const u8,
     ) !provider_types.ReadThreadResult {
-        var proc = try self.spawnAcp(allocator, false);
+        var proc = try self.spawnAcp(allocator, .{});
         defer proc.deinit();
 
         const cwd = try self.cwdAbsoluteAlloc(allocator);
@@ -332,7 +451,10 @@ pub const Client = struct {
     ) !provider_types.SendPromptResult {
         // Full Access runs agy's own auto-approve mode so concurrent tool
         // permission requests never queue behind ACP's approval exchange.
-        var proc = try self.spawnAcp(allocator, acp.shouldAutoApprovePermission(request));
+        // Supervised mode enables agy's `--sandbox` when requested.
+        const auto_approve = acp.shouldAutoApprovePermission(request);
+        const sandbox = !auto_approve and (request.sandbox_mode orelse .danger_full_access) == .workspace_write;
+        var proc = try self.spawnAcp(allocator, .{ .auto_approve = auto_approve, .sandbox = sandbox });
         defer proc.deinit();
 
         const cwd = try self.cwdAbsoluteAllocForRequest(allocator, request);
@@ -354,9 +476,11 @@ pub const Client = struct {
         var state: acp.SendPromptState = .{};
         defer state.deinit(allocator);
         const requested_model = requestedModel(request.model orelse self.config.model);
+        var config_plan: ConfigSwitchPlan = .{};
+        defer config_plan.deinit(allocator);
         var switch_model: ?[]u8 = null;
         defer if (switch_model) |model| allocator.free(model);
-        var awaiting_model_switch = false;
+        var pending_switch: PendingSwitch = .none;
 
         try proc.writeLine(try acp.makeInitializeRequestAlloc(allocator, 1));
 
@@ -366,38 +490,90 @@ pub const Client = struct {
             defer allocator.free(raw_line);
             const line = std.mem.trim(u8, raw_line, " \t\r");
             if (line.len == 0) continue;
-            if (state.session_id == null and switch_model == null) {
-                switch_model = try sessionModelSwitchAlloc(allocator, line, requested_model, request.reasoning_effort);
-            }
-            if (awaiting_model_switch) {
-                if (try modelSwitchResponse(allocator, line)) |switched| {
-                    // A rejected switch goes through the shared error handler
-                    // below; never submit a turn on an unintended model.
-                    if (switched) {
-                        awaiting_model_switch = false;
-                        try submitPrompt(allocator, &proc, &state, request);
-                        continue;
-                    }
+            if (state.session_id == null and !config_plan.has_config_options and switch_model == null) {
+                config_plan = try configSwitchPlanFromLineAlloc(allocator, line, 2, requested_model, request.reasoning_effort);
+                if (!config_plan.has_config_options) {
+                    switch_model = try sessionModelSwitchAlloc(allocator, line, requested_model, request.reasoning_effort);
                 }
+            }
+            switch (pending_switch) {
+                .none => {},
+                .legacy_model => {
+                    if (try switchResponseStatus(allocator, line, SET_MODEL_REQUEST_ID)) |switched| {
+                        // A rejected switch goes through the shared error handler
+                        // below; never submit a turn on an unintended model.
+                        if (switched) {
+                            pending_switch = .none;
+                            try submitPrompt(allocator, &proc, &state, request);
+                            continue;
+                        }
+                    }
+                },
+                .config_model => {
+                    if (try switchResponseStatus(allocator, line, SET_CONFIG_MODEL_REQUEST_ID)) |switched| {
+                        if (switched) {
+                            // Re-read thought_level from the model-switch reply so
+                            // effort is checked against the new model's catalog.
+                            var refreshed = try configSwitchPlanFromLineAlloc(allocator, line, SET_CONFIG_MODEL_REQUEST_ID, null, desiredEffort(requested_model, request.reasoning_effort));
+                            defer refreshed.deinit(allocator);
+                            if (refreshed.effort) |effort| {
+                                if (state.session_id) |session_id| {
+                                    try proc.writeLine(try acp.makeSetConfigOptionRequestAlloc(allocator, SET_CONFIG_EFFORT_REQUEST_ID, session_id, "thought_level", effort));
+                                    pending_switch = .config_effort;
+                                    continue;
+                                }
+                            }
+                            pending_switch = .none;
+                            try submitPrompt(allocator, &proc, &state, request);
+                            continue;
+                        }
+                    }
+                },
+                .config_effort => {
+                    if (try switchResponseStatus(allocator, line, SET_CONFIG_EFFORT_REQUEST_ID)) |switched| {
+                        if (switched) {
+                            pending_switch = .none;
+                            try submitPrompt(allocator, &proc, &state, request);
+                            continue;
+                        }
+                    }
+                },
             }
             const action = try acp.handleSendPromptLine(allocator, ACP_HARNESS, line, request, &state, proc.process.child.stdin);
             switch (action) {
                 .continue_reading => {},
-                .initialized => try proc.writeLine(try acp.makeTurnSessionRequestAlloc(allocator, 2, state.capabilities, .{
-                    .cwd = cwd,
-                    .session_id = request.thread_id,
-                    .mcp_http = mcp_http,
-                })),
+                .initialized => {
+                    const sys_append = nonEmptyTrimmed(request.system_prompt_append);
+                    const use_sys_meta = state.capabilities.system_prompt_append and sys_append != null;
+                    try proc.writeLine(try acp.makeTurnSessionRequestAlloc(allocator, 2, state.capabilities, .{
+                        .cwd = cwd,
+                        .additional_directories = request.workspace_roots,
+                        .session_id = request.thread_id,
+                        .mcp_http = mcp_http,
+                        .meta_context = if (use_sys_meta) @ptrCast(&sys_append.?) else null,
+                        .meta_with_context = if (use_sys_meta) writeSystemPromptMeta else null,
+                    }));
+                },
                 .session_ready => {
                     if (state.session_id) |session_id| {
                         active_process_state.register(&proc.process, proc.process.child.stdin, session_id);
                         if (request.on_thread_id) |on_thread_id| on_thread_id(request.stream_context, session_id);
                         if (request.on_turn_id) |on_turn_id| on_turn_id(request.stream_context, session_id);
-                        // The prompt waits for the set_model reply so the
-                        // turn never starts on the previous model.
-                        if (switch_model) |model| {
+                        // Wait for model/effort switches so the turn never starts
+                        // on the previous configuration.
+                        if (config_plan.has_config_options) {
+                            if (config_plan.model) |model| {
+                                try proc.writeLine(try acp.makeSetConfigOptionRequestAlloc(allocator, SET_CONFIG_MODEL_REQUEST_ID, session_id, "model", model));
+                                pending_switch = .config_model;
+                            } else if (config_plan.effort) |effort| {
+                                try proc.writeLine(try acp.makeSetConfigOptionRequestAlloc(allocator, SET_CONFIG_EFFORT_REQUEST_ID, session_id, "thought_level", effort));
+                                pending_switch = .config_effort;
+                            } else {
+                                try submitPrompt(allocator, &proc, &state, request);
+                            }
+                        } else if (switch_model) |model| {
                             try proc.writeLine(try acp.makeSetModelRequestAlloc(allocator, SET_MODEL_REQUEST_ID, session_id, model));
-                            awaiting_model_switch = true;
+                            pending_switch = .legacy_model;
                         } else {
                             try submitPrompt(allocator, &proc, &state, request);
                         }
@@ -416,6 +592,11 @@ pub const Client = struct {
         }
 
         active_process_state.unregister(&proc.process);
+        if (state.capabilities.close_session) {
+            if (state.session_id) |session_id| {
+                closeSessionBestEffort(allocator, &proc, session_id);
+            }
+        }
         try proc.closeStdin();
         proc.stop();
 
@@ -429,7 +610,7 @@ pub const Client = struct {
         };
     }
 
-    fn spawnAcp(self: *Client, allocator: std.mem.Allocator, auto_approve: bool) !acp.Process {
+    fn spawnAcp(self: *Client, allocator: std.mem.Allocator, options: SpawnOptions) !acp.Process {
         var env_map = try process_env.buildAugmentedEnvMap(allocator);
         errdefer env_map.deinit();
         const executable = try resolveAgyExecutableAlloc(allocator, &env_map, self.config.executable);
@@ -437,10 +618,21 @@ pub const Client = struct {
 
         var threaded: std.Io.Threaded = .init(allocator, .{});
         errdefer threaded.deinit();
-        const argv_auto_approve = [_][]const u8{ executable, "acp", "--dangerously-skip-permissions" };
-        const argv_default = [_][]const u8{ executable, "acp" };
+        var argv_buf: [4][]const u8 = undefined;
+        var argv_len: usize = 0;
+        argv_buf[argv_len] = executable;
+        argv_len += 1;
+        argv_buf[argv_len] = "acp";
+        argv_len += 1;
+        if (options.auto_approve) {
+            argv_buf[argv_len] = "--dangerously-skip-permissions";
+            argv_len += 1;
+        } else if (options.sandbox) {
+            argv_buf[argv_len] = "--sandbox";
+            argv_len += 1;
+        }
         var child = try platform_process.spawn(allocator, threaded.io(), .{
-            .argv = if (auto_approve) argv_auto_approve[0..] else argv_default[0..],
+            .argv = argv_buf[0..argv_len],
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .inherit,
@@ -498,19 +690,161 @@ fn submitPrompt(
     request: provider_types.SendPromptRequest,
 ) !void {
     const session_id = state.session_id orelse return error.AcpFailed;
-    try proc.writeLine(try acp.makePromptRequestAlloc(allocator, 3, session_id, request, state.capabilities.image));
+    // Older agy versions without `_meta.antigravity.systemPrompt.append` fall
+    // back to appending workspace context to the prompt so nothing is lost.
+    var fallback_prompt: ?[]u8 = null;
+    defer if (fallback_prompt) |text| allocator.free(text);
+    var effective_request = request;
+    if (!state.capabilities.system_prompt_append) {
+        if (nonEmptyTrimmed(request.system_prompt_append)) |appendix| {
+            fallback_prompt = try std.fmt.allocPrint(allocator, "{s}\n{s}", .{ request.prompt, appendix });
+            effective_request.prompt = fallback_prompt.?;
+        }
+    }
+    try proc.writeLine(try acp.makePromptRequestAlloc(allocator, 3, session_id, effective_request, state.capabilities.image));
     state.prompt_submitted = true;
 }
 
-/// Outcome of the `session/set_model` exchange carried by `line`: true when
-/// agy accepted it, false when it answered with an error, and null when the
-/// line is anything else.
-fn modelSwitchResponse(allocator: std.mem.Allocator, line: []const u8) !?bool {
+fn nonEmptyTrimmed(value: ?[]const u8) ?[]const u8 {
+    const text = value orelse return null;
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    return if (trimmed.len > 0) trimmed else null;
+}
+
+fn writeSystemPromptMeta(context: ?*const anyopaque, stringify: *std.json.Stringify) std.json.Stringify.Error!void {
+    const text_ptr: *const []const u8 = @ptrCast(@alignCast(context.?));
+    try stringify.write(.{
+        .antigravity = .{
+            .systemPrompt = .{
+                .append = text_ptr.*,
+            },
+        },
+    });
+}
+
+const PendingSwitch = enum {
+    none,
+    legacy_model,
+    config_model,
+    config_effort,
+};
+
+const ConfigSwitchPlan = struct {
+    has_config_options: bool = false,
+    model: ?[]u8 = null,
+    effort: ?[]u8 = null,
+
+    fn deinit(self: *ConfigSwitchPlan, allocator: std.mem.Allocator) void {
+        if (self.model) |m| allocator.free(m);
+        if (self.effort) |e| allocator.free(e);
+        self.* = .{};
+    }
+};
+
+fn closeSessionBestEffort(allocator: std.mem.Allocator, proc: *acp.Process, session_id: []const u8) void {
+    const req = acp.makeSessionCloseRequestAlloc(allocator, SESSION_CLOSE_REQUEST_ID, session_id) catch return;
+    proc.writeLine(req) catch {};
+}
+
+fn desiredEffort(requested_model: ?[]const u8, requested_effort: ?provider_types.ReasoningEffort) ?provider_types.ReasoningEffort {
+    if (requested_effort) |effort| return effort;
+    if (requested_model) |model| {
+        if (splitModelId(model).effort) |tier| {
+            inline for (std.meta.fields(provider_types.ReasoningEffort)) |field| {
+                if (std.mem.eql(u8, field.name, tier)) return @enumFromInt(field.value);
+            }
+        }
+    }
+    return null;
+}
+
+/// Inspects `result.configOptions` (`model` + `thought_level`) on `expected_id`
+/// and returns the `session/set_config_option` values needed to match the
+/// requested model/effort. Returns `has_config_options = false` when the
+/// agent did not publish `configOptions` (legacy `session/set_model` fallback).
+fn configSwitchPlanFromLineAlloc(
+    allocator: std.mem.Allocator,
+    line: []const u8,
+    expected_id: i64,
+    requested_model: ?[]const u8,
+    requested_effort: ?provider_types.ReasoningEffort,
+) !ConfigSwitchPlan {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch return .{};
+    defer parsed.deinit();
+    if (acp.serverRequestId(parsed.value) != null) return .{};
+    if ((acp.responseId(parsed.value) orelse return .{}) != expected_id) return .{};
+    const result = acp.getObjectField(parsed.value, "result") orelse return .{};
+    const config_options = acp.getObjectField(result, "configOptions") orelse return .{};
+    if (config_options != .array) return .{};
+
+    var plan: ConfigSwitchPlan = .{ .has_config_options = true };
+    errdefer plan.deinit(allocator);
+
+    const desired_base: ?[]const u8 = if (requested_model) |model| splitModelId(model).base else null;
+    const desired_tier: ?[]const u8 = if (desiredEffort(requested_model, requested_effort)) |effort| @tagName(effort) else null;
+
+    for (config_options.array.items) |entry| {
+        if (entry != .object) continue;
+        const id = acp.getOptionalObjectString(entry, "id") orelse continue;
+        const current = acp.getOptionalObjectString(entry, "currentValue");
+        const options = acp.getObjectField(entry, "options") orelse continue;
+        if (options != .array) continue;
+
+        if (std.mem.eql(u8, id, "model")) {
+            if (desired_base) |base| {
+                if (configOptionHasValue(options.array.items, base)) {
+                    if (current == null or !std.mem.eql(u8, current.?, base)) {
+                        plan.model = try allocator.dupe(u8, base);
+                    }
+                }
+            }
+        } else if (std.mem.eql(u8, id, "thought_level")) {
+            if (desired_tier) |tier| {
+                if (configOptionHasValue(options.array.items, tier)) {
+                    if (current == null or !std.mem.eql(u8, current.?, tier)) {
+                        plan.effort = try allocator.dupe(u8, tier);
+                    }
+                }
+            }
+        }
+    }
+    return plan;
+}
+
+fn configOptionHasValue(options: []const std.json.Value, value: []const u8) bool {
+    for (options) |option| {
+        if (option != .object) continue;
+        const listed = acp.getOptionalObjectString(option, "value") orelse continue;
+        if (std.mem.eql(u8, listed, value)) return true;
+    }
+    return false;
+}
+
+/// Outcome of a `session/set_model` or `session/set_config_option` exchange
+/// carried by `line`: true when accepted, false when answered with an error,
+/// and null when the line is anything else.
+fn switchResponseStatus(allocator: std.mem.Allocator, line: []const u8, expected_id: i64) !?bool {
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch return null;
     defer parsed.deinit();
     if (acp.serverRequestId(parsed.value) != null) return null;
-    if ((acp.responseId(parsed.value) orelse return null) != SET_MODEL_REQUEST_ID) return null;
+    if ((acp.responseId(parsed.value) orelse return null) != expected_id) return null;
     return acp.getObjectField(parsed.value, "error") == null;
+}
+
+fn modelSwitchResponse(allocator: std.mem.Allocator, line: []const u8) !?bool {
+    return switchResponseStatus(allocator, line, SET_MODEL_REQUEST_ID);
+}
+
+/// Extracts `_meta.antigravity.tier.name` from a session response.
+fn parseTierNameAlloc(allocator: std.mem.Allocator, value: std.json.Value) !?[]u8 {
+    const result = acp.getObjectField(value, "result") orelse return null;
+    const meta = acp.getObjectField(result, "_meta") orelse return null;
+    const agy = acp.getObjectField(meta, "antigravity") orelse return null;
+    const tier = acp.getObjectField(agy, "tier") orelse return null;
+    const raw_name = acp.getOptionalObjectString(tier, "name") orelse return null;
+    const trimmed = std.mem.trim(u8, raw_name, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    return try allocator.dupe(u8, trimmed);
 }
 
 fn requestedModel(model: ?[]const u8) ?[]const u8 {
@@ -650,10 +984,12 @@ fn parseAvailableModelsAlloc(allocator: std.mem.Allocator, value: std.json.Value
     }
 
     const result = acp.getObjectField(value, "result") orelse return error.AcpFailed;
-    const model_state = acp.getObjectField(result, "models") orelse return error.AcpFailed;
-    const entries = acp.getObjectField(model_state, "availableModels") orelse return error.AcpFailed;
-    if (entries != .array) return error.AcpFailed;
-    for (entries.array.items) |entry| {
+    const model_state = acp.getObjectField(result, "models");
+    const entries = if (model_state) |ms| acp.getObjectField(ms, "availableModels") else null;
+    if (entries == null or entries.? != .array) {
+        return parseConfigOptionModelsAlloc(allocator, result);
+    }
+    for (entries.?.array.items) |entry| {
         if (entry != .object) continue;
         const id = acp.getOptionalObjectString(entry, "modelId") orelse continue;
         const split = splitModelId(id);
@@ -687,6 +1023,76 @@ fn parseAvailableModelsAlloc(allocator: std.mem.Allocator, value: std.json.Value
         model.reasoning_supported = true;
         model.grok_effort_values = try list.toOwnedSlice(allocator);
     }
+    return models.toOwnedSlice(allocator);
+}
+
+/// Fallback when a session response publishes models via ACP `configOptions`
+/// (`id == "model"` and optional `id == "thought_level"`) without `models.availableModels`.
+fn parseConfigOptionModelsAlloc(allocator: std.mem.Allocator, result: std.json.Value) ![]provider_types.ModelInfo {
+    const config_options = acp.getObjectField(result, "configOptions") orelse return error.AcpFailed;
+    if (config_options != .array) return error.AcpFailed;
+
+    var model_entries: ?[]const std.json.Value = null;
+    var effort_entries: ?[]const std.json.Value = null;
+    for (config_options.array.items) |entry| {
+        if (entry != .object) continue;
+        const id = acp.getOptionalObjectString(entry, "id") orelse continue;
+        const options = acp.getObjectField(entry, "options") orelse continue;
+        if (options != .array) continue;
+        if (std.mem.eql(u8, id, "model")) {
+            model_entries = options.array.items;
+        } else if (std.mem.eql(u8, id, "thought_level")) {
+            effort_entries = options.array.items;
+        }
+    }
+    const raw_models = model_entries orelse return error.AcpFailed;
+    var models: std.ArrayList(provider_types.ModelInfo) = .empty;
+    errdefer {
+        for (models.items) |model| model.deinit(allocator);
+        models.deinit(allocator);
+    }
+    for (raw_models) |entry| {
+        if (entry != .object) continue;
+        const id = acp.getOptionalObjectString(entry, "value") orelse continue;
+        const name = acp.getOptionalObjectString(entry, "name") orelse id;
+        const description = acp.getOptionalObjectString(entry, "description");
+        const owned_description: ?[]const u8 = if (description) |text| try allocator.dupe(u8, text) else null;
+        errdefer if (owned_description) |text| allocator.free(text);
+
+        var effort_values: ?[][:0]const u8 = null;
+        if (effort_entries) |efforts| {
+            var list: std.ArrayList([:0]const u8) = .empty;
+            errdefer {
+                for (list.items) |item| allocator.free(item);
+                list.deinit(allocator);
+            }
+            for (efforts) |opt| {
+                if (opt != .object) continue;
+                const val = acp.getOptionalObjectString(opt, "value") orelse continue;
+                try list.append(allocator, try allocator.dupeZ(u8, val));
+            }
+            if (list.items.len > 0) {
+                effort_values = try list.toOwnedSlice(allocator);
+            } else {
+                list.deinit(allocator);
+            }
+        }
+        errdefer if (effort_values) |values| {
+            for (values) |item| allocator.free(item);
+            allocator.free(values);
+        };
+
+        try models.append(allocator, .{
+            .provider_id = try allocator.dupe(u8, "antigravity"),
+            .provider_name = try allocator.dupe(u8, "Antigravity"),
+            .model_id = try allocator.dupe(u8, id),
+            .model_name = try allocator.dupe(u8, name),
+            .description = owned_description,
+            .reasoning_supported = effort_values != null,
+            .grok_effort_values = effort_values,
+        });
+    }
+    if (models.items.len == 0) return error.AcpFailed;
     return models.toOwnedSlice(allocator);
 }
 
@@ -829,4 +1235,83 @@ test "modelSwitchResponse recognizes only the set_model reply" {
     try std.testing.expectEqual(@as(?bool, null), try modelSwitchResponse(allocator, "{\"jsonrpc\":\"2.0\",\"result\":{},\"id\":3}"));
     try std.testing.expectEqual(@as(?bool, null), try modelSwitchResponse(allocator, "{\"jsonrpc\":\"2.0\",\"method\":\"session/request_permission\",\"id\":12,\"params\":{}}"));
     try std.testing.expectEqual(@as(?bool, null), try modelSwitchResponse(allocator, "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{}}"));
+}
+
+test "configSwitchPlanFromLineAlloc plans model and thought_level switches via configOptions" {
+    const allocator = std.testing.allocator;
+    const line =
+        \\{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-1","configOptions":[
+        \\{"id":"model","type":"select","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"},{"value":"gemini-4-carbon","name":"Gemini 4 Carbon"}]},
+        \\{"id":"thought_level","type":"select","currentValue":"high","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"},{"value":"xhigh","name":"Extra"}]}
+        \\]}}
+    ;
+    var both = try configSwitchPlanFromLineAlloc(allocator, line, 2, "gemini-4-carbon", .low);
+    defer both.deinit(allocator);
+    try std.testing.expect(both.has_config_options);
+    try std.testing.expectEqualStrings("gemini-4-carbon", both.model.?);
+    try std.testing.expectEqualStrings("low", both.effort.?);
+
+    // Already on requested model and effort -> no switches needed.
+    var same = try configSwitchPlanFromLineAlloc(allocator, line, 2, "gemini-4-neon", .high);
+    defer same.deinit(allocator);
+    try std.testing.expect(same.has_config_options);
+    try std.testing.expectEqual(@as(?[]u8, null), same.model);
+    try std.testing.expectEqual(@as(?[]u8, null), same.effort);
+
+    // Legacy folded model ref splits into base model + effort.
+    var folded = try configSwitchPlanFromLineAlloc(allocator, line, 2, "gemini-4-neon-xhigh", null);
+    defer folded.deinit(allocator);
+    try std.testing.expect(folded.has_config_options);
+    try std.testing.expectEqual(@as(?[]u8, null), folded.model);
+    try std.testing.expectEqualStrings("xhigh", folded.effort.?);
+
+    // Legacy response without configOptions falls back to session/set_model.
+    var legacy = try configSwitchPlanFromLineAlloc(allocator, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s-1\"}}", 2, "gemini-4-carbon", .low);
+    defer legacy.deinit(allocator);
+    try std.testing.expect(!legacy.has_config_options);
+}
+
+test "parseAvailableModelsAlloc falls back to configOptions and parseTierNameAlloc reads tier" {
+    const allocator = std.testing.allocator;
+    const payload =
+        \\{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s-1","configOptions":[
+        \\{"id":"model","type":"select","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"},{"value":"gemini-4-carbon","name":"Gemini 4 Carbon"}]},
+        \\{"id":"thought_level","type":"select","currentValue":"high","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]}
+        \\],"_meta":{"antigravity":{"tier":{"name":"Google AI Pro","id":"g1-pro-tier"}}}}}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{});
+    defer parsed.deinit();
+
+    const models = try parseAvailableModelsAlloc(allocator, parsed.value);
+    defer provider_types.freeModelInfos(allocator, models);
+    try std.testing.expectEqual(@as(usize, 2), models.len);
+    try std.testing.expectEqualStrings("gemini-4-neon", models[0].model_id);
+    try std.testing.expectEqualStrings("Gemini 4 Neon", models[0].model_name);
+    try std.testing.expect(models[0].reasoning_supported);
+    try std.testing.expectEqual(@as(usize, 2), models[0].grok_effort_values.?.len);
+
+    const tier = (try parseTierNameAlloc(allocator, parsed.value)).?;
+    defer allocator.free(tier);
+    try std.testing.expectEqualStrings("Google AI Pro", tier);
+}
+
+test "systemPrompt.append capability and _meta serialization" {
+    const allocator = std.testing.allocator;
+    const init_json =
+        \\{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"sessionCapabilities":{"resume":{}},"_meta":{"antigravity":{"tier":true,"systemPrompt":{"append":true}}}}}}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, init_json, .{});
+    defer parsed.deinit();
+    const caps = acp.parseCapabilities(parsed.value);
+    try std.testing.expect(caps.system_prompt_append);
+
+    const appendix: []const u8 = "<verde_workspace>root</verde_workspace>";
+    const req = try acp.makeTurnSessionRequestAlloc(allocator, 2, caps, .{
+        .cwd = "/w",
+        .session_id = "s-1",
+        .meta_context = @ptrCast(&appendix),
+        .meta_with_context = writeSystemPromptMeta,
+    });
+    defer allocator.free(req);
+    try std.testing.expect(std.mem.indexOf(u8, req, "\"_meta\":{\"antigravity\":{\"systemPrompt\":{\"append\":\"<verde_workspace>root</verde_workspace>\"}}}") != null);
 }

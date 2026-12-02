@@ -291,6 +291,18 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             })
         }
     }
+    // The Companions row (drawer and sidebar) and Home's first-companion card; the pref hides both,
+    // the bubble and the sheet's own New companion stay.
+    val shortcutsOn = LocalAppearanceSettings.current?.companionShortcuts ?: true
+    val companionShortcut = if (!companionShortcutVisible(shortcutsOn, companionState.available)) null else CompanionShortcut(
+        count = companionState.companions.orEmpty().size, needsYou = companionNow.pulse.needsYou,
+        avatar = companionActive?.avatar ?: AvatarSpec(),
+        onOpen = {
+            // None yet: the sheet opens on Create.
+            companionSettings = companionState.companions.isNullOrEmpty()
+            companionOpen = true
+            scope.launch { drawer.close() }
+        })
     val workspaceDrawer: @Composable (Boolean, Boolean, () -> Unit, (@Composable () -> Unit)?) -> Unit = { persistent, visible, onClose, dock ->
             WorkspaceDrawer(browseState, currentTab, visible = visible, onClose = onClose,
                 onTab = { open(it, tab = true) },
@@ -312,7 +324,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
                     drawer.close()
                     threadAction = thread to action
                 } },
-                persistent = persistent, dock = dock)
+                persistent = persistent, dock = dock, companions = companionShortcut)
     }
     val companionPanel: @Composable (MossPlacement) -> Unit = { placement ->
         CompanionSheet(hosts, browse, manage, companion,
@@ -455,7 +467,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
                 .then(if (hasShellHeader) Modifier.dismissKeyboardOnTouch(parkTouch) else Modifier).focusRequester(contentFocus)
                 .keyboardRegion(if (hasShellHeader) headerFocus else androidx.compose.ui.focus.FocusRequester.Default)) {
                 CompositionLocalProvider(LocalAgentsPanelVisible provides { agentsPanelVisible = it }, LocalWorkspaceMenu provides (if (tier.docked) null else ({ scope.launch { drawer.open() }; Unit })),
-                    LocalCompanionHeader provides headerState, LocalShellFocus provides shellFocus,
+                    LocalCompanionHeader provides headerState, LocalShellFocus provides shellFocus, LocalCompanionShortcut provides companionShortcut,
                     LocalBubbleReserve provides (if (bubbleShown) BUBBLE_RESERVE else 0.dp)) {
                     Graph(nav, start, hosts, browse, manage) { thread, action -> threadAction = thread to action }
                 }

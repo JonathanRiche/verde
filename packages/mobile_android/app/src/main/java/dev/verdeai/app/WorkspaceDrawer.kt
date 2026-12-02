@@ -2,6 +2,7 @@ package dev.verdeai.app
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.clickable
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.res.painterResource
@@ -107,10 +108,13 @@ internal fun WorkspaceDrawer(state: BrowseState, currentTab: String, visible: Bo
     /** A permanent pane beside the content rather than a modal drawer; [onClose] then collapses it. */
     persistent: Boolean = false,
     /** Permanent pane only: Moss and its voice controls, above the tabs. */
-    dock: (@Composable () -> Unit)? = null) {
+    dock: (@Composable () -> Unit)? = null,
+    /** The Companions row at the top (null when the shortcut is hidden or companions aren't available). */
+    companions: CompanionShortcut? = null) {
     var searching by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
-    val all = state.workspaces?.items.orEmpty()
+    // The Companions row stands for the Companions workspace, so it isn't listed twice.
+    val all = withoutCompanionsWorkspace(state.workspaces?.items.orEmpty(), companions != null)
     val hidden = LocalHiddenThreads.current
     val scoped = all.find { it.workspace_id == scope }
     // Under All Workspaces new work goes to the most recently used workspace.
@@ -131,6 +135,7 @@ internal fun WorkspaceDrawer(state: BrowseState, currentTab: String, visible: Bo
                     else IconButton(onClick = onClose, modifier = Modifier.named("Close workspace drawer")) { Icon(Icons.Filled.Close, null) }
                 })
             val ready = hasContent(state) && !needsPairing(state)
+            companions?.let { CompanionsDrawerRow(it) }
             if (ready) WorkspaceSwitcher(all, scoped, onScope, onWorkspaceSettings, onAddWorkspace, canManageWorkspaces, onReopen)
             Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (searching) OutlinedTextField(query, { query = it }, singleLine = true,
@@ -192,6 +197,26 @@ internal fun WorkspaceDrawer(state: BrowseState, currentTab: String, visible: Bo
 }
 
 internal const val SIDEBAR_NEW_CHAT = "sidebar-new-chat"
+internal const val DRAWER_COMPANIONS = "drawer-companions"
+
+/** The drawer's first row: the companions (and the Companions workspace), with what needs you. */
+@Composable
+private fun CompanionsDrawerRow(shortcut: CompanionShortcut) {
+    Row(Modifier.testTag(DRAWER_COMPANIONS).fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp).heightIn(min = 48.dp).clip(RoundedCornerShape(7.dp))
+        .clickable(role = Role.Button, onClickLabel = if (shortcut.count == 0) "Create a companion" else "Open companions", onClick = shortcut.onOpen)
+        .nameOnly(companionShortcutLabel(shortcut)).padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        // A still icon: the drawer's first layout stays cheap.
+        CompanionAvatar(shortcut.avatar, CompanionState.Idle, size = 22.dp, badges = false, still = true)
+        Text("Companions", style = MaterialTheme.typography.titleSmall, maxLines = 1, modifier = Modifier.weight(1f))
+        when {
+            shortcut.needsYou > 0 -> Box(Modifier.background(VerdeColors.Warning, CircleShape).padding(horizontal = 7.dp, vertical = 1.dp)) {
+                Text("${shortcut.needsYou}", style = MaterialTheme.typography.labelSmall, color = VerdeColors.Background)
+            }
+            shortcut.count == 0 -> Text("+ New", style = MaterialTheme.typography.labelMedium, color = VerdeColors.Accent)
+        }
+    }
+}
 
 /**
  * The drawer's destinations, the same four on both platforms: Home, Workspaces, Hosts, Settings.

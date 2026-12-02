@@ -14,6 +14,7 @@ const theme = @import("theme.zig");
 const fuzzy_match = @import("fuzzy_match.zig");
 const runtime = @import("runtime.zig");
 const sidebar = @import("sidebar.zig");
+const companion_ui = @import("companion.zig");
 const workspace_panes = @import("workspace_panes.zig");
 const workspace_identity = @import("workspace_identity.zig");
 const text_measure = @import("text_measure.zig");
@@ -102,6 +103,8 @@ const KeybindRef = enum {
 
 /// Static command table — add a row here to add a palette entry.
 const STATIC_COMMANDS = [_]Command{
+    .{ .id = "companion.new", .title = "New companion\xE2\x80\xA6", .keywords = "companion create agent orchestrator cubby look", .run = runNewCompanion, .enabled = canCreateCompanion },
+    .{ .id = "companion.open", .title = "Open companions", .keywords = "companion panel orchestrator crew", .run = runOpenCompanions, .enabled = companionCommandsShown },
     .{ .id = "thread.new", .title = "New chat", .keywords = "thread conversation start", .section = .threads, .keybind = .new_thread, .run = runNewChat, .enabled = hasProjects },
     .{ .id = "thread.new_from_issue", .title = "Start from GitHub issue\xE2\x80\xA6", .keywords = "github issue gh ticket bug task work start", .section = .threads, .keybind = .start_from_issue, .run = runStartFromIssue, .enabled = hasProjects, .keeps_open = true },
     .{ .id = "thread.choose_model", .title = "Choose chat model", .keywords = "provider initial picker", .section = .threads, .keybind = .chat_model_picker, .run = runChooseChatModel, .enabled = hasFocusedGuiChat },
@@ -846,6 +849,7 @@ fn buildWorkspaceSwitcher(state: *runtime.AppState, query: []const u8) void {
     var entry_count: usize = 0;
     for (state.project_controller.projects.items, 0..) |*project, pi| {
         if (entry_count >= entries.len) break;
+        if (!listedWorkspace(project)) continue;
         const score = if (has_query) (maxOptional(fuzzyScore(project.label, query), if (fuzzyScore(project.path, query)) |v| v - 50 else null) orelse continue) else 0;
         entries[entry_count] = .{
             .ref = .{ .workspace = pi },
@@ -961,8 +965,8 @@ fn buildSuggestions(state: *runtime.AppState) void {
     }
     if (state.project_controller.projects.items.len > 1) {
         appendResult(.{ .header = "Workspaces" });
-        for (state.project_controller.projects.items, 0..) |_, pi| {
-            if (pi == state.project_controller.selected_index) continue;
+        for (state.project_controller.projects.items, 0..) |*project, pi| {
+            if (pi == state.project_controller.selected_index or !listedWorkspace(project)) continue;
             appendResult(.{ .workspace = pi });
         }
     }
@@ -1065,7 +1069,7 @@ fn buildRanked(state: *runtime.AppState, query: []const u8) void {
     for (state.project_controller.projects.items, 0..) |*project, pi| {
         const label_score = fuzzyScore(project.label, query);
         if (label_score) |score| {
-            if (pi != state.project_controller.selected_index) {
+            if (pi != state.project_controller.selected_index and listedWorkspace(project)) {
                 appendCandidate(&candidates, &candidate_count, .{ .ref = .{ .workspace = pi }, .score = score + 25 });
             }
         }
@@ -1441,6 +1445,28 @@ fn openAgentTuiHistoryEntry(state: *runtime.AppState, tui: AgentTuiRef) void {
 
 fn alwaysEnabled(_: *runtime.AppState) bool {
     return true;
+}
+
+fn companionCommandsShown(state: *runtime.AppState) bool {
+    return state.companionPaletteCommandsVisible();
+}
+
+fn canCreateCompanion(state: *runtime.AppState) bool {
+    return companionCommandsShown(state) and !state.companion_roster.isFull();
+}
+
+fn runNewCompanion(state: *runtime.AppState) void {
+    companion_ui.openNewCompanion(state);
+}
+
+fn runOpenCompanions(state: *runtime.AppState) void {
+    companion_ui.openFromSidebar(state);
+}
+
+/// The daemon's Companions workspace is reached through the Companions
+/// sidebar row and the panel, never listed as a workspace.
+fn listedWorkspace(project: *const native_state.Project) bool {
+    return !runtime.AppState.isCompanionsWorkspace(project);
 }
 
 /// Static workspace commands act on the currently selected workspace at
@@ -3658,4 +3684,25 @@ test "issue rows match number, title and labels" {
     try std.testing.expect(issueMatchScore(summary, "regression") != null);
     try std.testing.expect(issueMatchScore(summary, "zzqx") == null);
     try std.testing.expect(issueMatchScore(summary, "dark").? > issueMatchScore(summary, "regression").?);
+}
+
+test "companion palette commands list only while their setting is on" {
+    var state: runtime.AppState = undefined;
+    state.app_config = .{ .companion_enabled = true };
+    state.companion_roster = .{};
+    var new_index: ?usize = null;
+    var open_index: ?usize = null;
+    for (STATIC_COMMANDS, 0..) |command, index| {
+        if (std.mem.eql(u8, command.id, "companion.new")) new_index = index;
+        if (std.mem.eql(u8, command.id, "companion.open")) open_index = index;
+    }
+    try std.testing.expectEqualStrings("New companion\u{2026}", STATIC_COMMANDS[new_index.?].title);
+    try std.testing.expect(STATIC_COMMANDS[new_index.?].enabled(&state));
+    try std.testing.expect(STATIC_COMMANDS[open_index.?].enabled(&state));
+    state.app_config.companion_palette_commands = false;
+    try std.testing.expect(!STATIC_COMMANDS[new_index.?].enabled(&state));
+    try std.testing.expect(!STATIC_COMMANDS[open_index.?].enabled(&state));
+    // Companion turned off entirely: no commands either.
+    state.app_config = .{ .companion_enabled = false };
+    try std.testing.expect(!STATIC_COMMANDS[open_index.?].enabled(&state));
 }

@@ -46,6 +46,32 @@ pub fn inferLanguage(path: []const u8) Language {
     return .plain;
 }
 
+/// Highlighting language for a lowercase file extension without the dot.
+/// Returns null for prose, data and unknown files, which stay monochrome.
+/// Shared by the desktop file viewer and the mobile core so both highlight
+/// the same files.
+pub fn languageForExtension(extension: []const u8) ?Language {
+    const map = [_]struct { []const u8, Language }{
+        .{ "zig", .zig },        .{ "zon", .zig },
+        .{ "ts", .typescript },  .{ "mts", .typescript },
+        .{ "cts", .typescript }, .{ "tsx", .tsx },
+        .{ "js", .javascript },  .{ "mjs", .javascript },
+        .{ "cjs", .javascript }, .{ "jsx", .jsx },
+        .{ "json", .json },      .{ "jsonc", .json },
+    };
+    for (map) |entry| if (std.mem.eql(u8, extension, entry[0])) return entry[1];
+    // Other source files get the heuristic tokenizer (strings, numbers,
+    // comments, keywords).
+    const code = [_][]const u8{
+        "c",    "h",    "cc",   "cpp",   "hpp", "cxx", "m",     "mm",   "rs",   "go",     "py",     "rb",
+        "java", "kt",   "kts",  "swift", "cs",  "sh",  "bash",  "zsh",  "fish", "toml",   "yaml",   "yml",
+        "css",  "scss", "less", "html",  "htm", "xml", "sql",   "lua",  "vue",  "svelte", "nix",    "php",
+        "pl",   "ex",   "exs",  "erl",   "hs",  "ml",  "scala", "dart", "r",    "ps1",    "gradle", "proto",
+    };
+    for (code) |candidate| if (std.mem.eql(u8, extension, candidate)) return .plain;
+    return null;
+}
+
 pub fn tokenizeLine(
     allocator: std.mem.Allocator,
     language: Language,

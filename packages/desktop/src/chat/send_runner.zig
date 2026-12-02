@@ -54,7 +54,8 @@ pub fn run(allocator: std.mem.Allocator, request: Request, sink: Sink) !Result {
     if (workspace.configured) try workspace_folders.sync(allocator, request.project_path);
     const requested_cwd = request.cwd orelse request.project_path;
     const request_cwd = if (std.mem.eql(u8, requested_cwd, request.project_path)) workspace.cwd else requested_cwd;
-    const contextual_prompt = if (workspace.configured)
+    const use_system_prompt_append = request.provider == .antigravity;
+    const contextual_prompt = if (workspace.configured and !use_system_prompt_append)
         try std.fmt.allocPrint(allocator, "{s}\n{s}", .{ request.prompt, workspace.context })
     else
         null;
@@ -105,6 +106,7 @@ pub fn run(allocator: std.mem.Allocator, request: Request, sink: Sink) !Result {
         .thread_id = request.provider_thread_id,
         .thread_title = request.thread_title,
         .prompt = contextual_prompt orelse request.prompt,
+        .system_prompt_append = if (workspace.configured and use_system_prompt_append) workspace.context else null,
         .user_message_uuid = request.user_message_uuid,
         .workspace_roots = if (workspace.folders.len > 0) workspace.roots else &.{},
         .image = if (request.image_paths.len > 0) .{ .path = request.image_paths[0] } else null,
@@ -212,7 +214,7 @@ fn serviceTierForMode(provider: harness.Provider, fast_mode: FastMode) ?harness.
 }
 
 fn sandboxModeForMode(provider: harness.Provider, mode: AccessMode) ?harness.SandboxMode {
-    if (provider != .codex and provider != .claude and provider != .muse) return null;
+    if (provider != .codex and provider != .claude and provider != .muse and provider != .antigravity) return null;
     return switch (mode) {
         .full_access => .danger_full_access,
         .supervised => .workspace_write,

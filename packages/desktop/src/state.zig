@@ -13648,6 +13648,10 @@ pub const AppState = struct {
                 self.moveProject(index, 0);
                 self.markDirty();
             }
+            // Never land the user in it: the sidebar row opens the panel instead.
+            if (self.project_controller.selected_index == 0 and self.project_controller.projects.items.len > 1) {
+                _ = self.selectProjectAtIndex(1);
+            }
             return;
         }
     }
@@ -14198,8 +14202,8 @@ pub const AppState = struct {
 
     fn companionBrainLabel(self: *AppState, buffer: []u8) []const u8 {
         const thread = self.activeCompanionThread() orelse {
-            const companion = self.companion_roster.activeConst() orelse return "New-chat default";
-            const provider = std.meta.stringToEnum(Provider, companion.provider.slice()) orelse return "New-chat default";
+            const companion = self.companion_roster.activeConst() orelse return "Pick a brain";
+            const provider = std.meta.stringToEnum(Provider, companion.provider.slice()) orelse return "Pick a brain";
             if (companion.model.isEmpty()) return utils.providerLabel(provider);
             return std.fmt.bufPrint(buffer, "{s} · {s}", .{ utils.providerLabel(provider), companion.model.slice() }) catch utils.providerLabel(provider);
         };
@@ -14377,6 +14381,16 @@ pub const AppState = struct {
 
     pub fn isCompanionEnabled(self: *const AppState) bool {
         return self.app_config.companion_enabled;
+    }
+
+    /// The pinned "Companions" sidebar row (Settings → Companion).
+    pub fn companionSidebarEntryVisible(self: *const AppState) bool {
+        return self.isCompanionEnabled() and self.app_config.companion_sidebar_entry;
+    }
+
+    /// "New companion…" / "Open companions" in the command palette.
+    pub fn companionPaletteCommandsVisible(self: *const AppState) bool {
+        return self.isCompanionEnabled() and self.app_config.companion_palette_commands;
     }
 
     /// Removes only disabled Companion presentation ownership. The pane-less
@@ -14572,6 +14586,8 @@ pub const AppState = struct {
         self.companion_controller.show();
         self.fillCompanionSheetWorkspaces();
         self.companion_controller.openSheet(.create, .{}, .steady);
+        self.companion_controller.sheet.brain = self.companionDefaultBrainIndex();
+        self.resetCompanionSheetModel();
         self.blurCompanionComposer();
         self.markDirty();
     }
@@ -14607,13 +14623,67 @@ pub const AppState = struct {
         }
     }
 
-    /// Provider the create sheet's brain choice names; null = new-chat default.
+    /// Harness the create sheet names; null only when none is usable.
     fn companionSheetBrainProvider(self: *AppState) ?Provider {
         const choice = self.companion_controller.sheet.brain;
-        if (choice == 0) return null;
         var providers: [companion_controller.MAX_BRAIN_PROVIDERS]Provider = undefined;
         const count = self.companionBrainProviders(&providers);
-        return if (choice - 1 < count) providers[choice - 1] else null;
+        return if (choice < count) providers[choice] else null;
+    }
+
+    /// Preselected harness (R1): the new-chat default provider when usable,
+    /// else Claude, else the first usable one.
+    fn companionDefaultBrainIndex(self: *AppState) usize {
+        var providers: [companion_controller.MAX_BRAIN_PROVIDERS]Provider = undefined;
+        const count = self.companionBrainProviders(&providers);
+        for (providers[0..count], 0..) |provider, index| {
+            if (configChatProvider(provider) == self.app_config.new_chat_provider) return index;
+        }
+        for (providers[0..count], 0..) |provider, index| if (provider == .claude) return index;
+        return 0;
+    }
+
+    /// The model the chat composer would pick for a new chat on `provider`:
+    /// the configured new-chat model, else the remembered one, else the
+    /// harness default.
+    fn companionDefaultModelRef(self: *AppState, provider: Provider) []const u8 {
+        if (configChatProvider(provider) == self.app_config.new_chat_provider) {
+            if (self.app_config.new_chat_model) |model| if (self.providerSupportsModel(provider, model)) return model;
+        }
+        if (self.app_config.remembered_models[@intFromEnum(configChatProvider(provider))]) |entry| {
+            if (self.providerSupportsModel(provider, entry.model)) return entry.model;
+        }
+        return composerDefaultModelRef(self, provider);
+    }
+
+    /// Model rows for the create sheet's harness (the composer's catalog).
+    pub fn companionSheetModelOptions(self: *AppState) []const ModelOption {
+        const provider = self.companionSheetBrainProvider() orelse return &.{};
+        return composerModelOptions(self, provider);
+    }
+
+    /// Re-defaults the sheet's model after the harness changed.
+    pub fn resetCompanionSheetModel(self: *AppState) void {
+        const sheet = &self.companion_controller.sheet;
+        sheet.model = 0;
+        const provider = self.companionSheetBrainProvider() orelse return;
+        const wanted = self.companionDefaultModelRef(provider);
+        for (composerModelOptions(self, provider), 0..) |option, index| {
+            const value = option.value orelse continue;
+            if (std.mem.eql(u8, value, wanted)) {
+                sheet.model = index;
+                return;
+            }
+        }
+    }
+
+    /// Model ref the sheet would send: the chosen row's value, else the
+    /// harness default (never empty).
+    fn companionSheetModelRef(self: *AppState, provider: Provider) []const u8 {
+        const options = composerModelOptions(self, provider);
+        const index = self.companion_controller.sheet.model;
+        if (index < options.len) if (options[index].value) |value| if (value.len > 0) return value;
+        return self.companionDefaultModelRef(provider);
     }
 
     /// Sends `companion.create`. Scope is always `all` on create.
@@ -14630,14 +14700,24 @@ pub const AppState = struct {
             return self.markDirty();
         }
         var color_buffer: [7]u8 = undefined;
-        const provider = self.companionSheetBrainProvider();
+        // R1: a companion always has an explicit harness and model.
+        const provider = self.companionSheetBrainProvider() orelse {
+            sheet.error_text.set("Connect a provider in Settings → Providers first.");
+            return self.markDirty();
+        };
+        const model = self.companionSheetModelRef(provider);
+        if (model.len == 0) {
+            sheet.error_text.set("Pick a model for your companion.");
+            return self.markDirty();
+        }
         const queued = self.companion_sync.enqueue(.create, .{
             .name = name,
             .look = @tagName(sheet.appearance.look),
             .shape = @tagName(sheet.appearance.shape),
             .color = sheet.appearance.color.format(&color_buffer),
             .autonomy = @tagName(sheet.autonomy),
-            .provider = if (provider) |value| @tagName(value) else "",
+            .provider = @tagName(provider),
+            .model = model,
         });
         if (!queued) {
             sheet.error_text.set("Too many companion changes at once. Try again in a moment.");
@@ -14821,6 +14901,9 @@ pub const AppState = struct {
         const options = composerModelOptions(self, provider);
         if (model_index >= options.len) return;
         const value = options[model_index].value;
+        // R1: the daemon needs an explicit model; a row without a ref means
+        // the harness default.
+        const model_ref: [:0]const u8 = if (value) |ref| (if (ref.len > 0) ref else composerDefaultModelRef(self, provider)) else composerDefaultModelRef(self, provider);
         if (self.activeCompanionThread()) |thread| {
             if (thread.isSendPendingForUi()) {
                 self.companion_controller.ui_error = "Wait for the current turn to finish before switching brains.";
@@ -14832,14 +14915,14 @@ pub const AppState = struct {
                 // Same conversation, new provider: the daemon has the outgoing
                 // brain write a handoff brief, switches the thread, and replays
                 // the brief plus recent history to the new brain.
-                self.requestCompanionBrainSwitch(provider, value);
+                self.requestCompanionBrainSwitch(provider, model_ref);
                 self.afterCompanionRosterChange();
                 return;
             }
         }
         if (self.companion_roster.active()) |companion| {
             companion.provider.set(@tagName(provider));
-            companion.model.set(value orelse "");
+            companion.model.set(model_ref);
             self.sendCompanionPatch(.{ .id = companion.id.slice(), .provider = companion.provider.slice(), .model = companion.model.slice() });
         }
         if (self.activeCompanionThread()) |thread| {

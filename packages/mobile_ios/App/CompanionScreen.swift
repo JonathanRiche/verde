@@ -24,6 +24,8 @@ struct CompanionSheet: View {
     /// The brain chip's picker, on its own (I3-10).
     @State private var brainPicker = false
     @State private var confirmNew = false
+    /// The New companion sheet from the header.
+    @State private var creating = false
     /// Why "New conversation" failed (e.g. the companion is mid-turn).
     @State private var newConversationError: String?
     /// A prompt typed or picked before the companion's chat existed; sent once it opens.
@@ -57,6 +59,7 @@ struct CompanionSheet: View {
         .font(VerdeTheme.ui())
         .accessibleSheet(isPresented: $settings) { CompanionSettings(model: model, browse: browse, startAtBrain: settingsBrain, focusLiveVoice: settingsLive) }
         .accessibleSheet(isPresented: $brainPicker) { CompanionBrainSheet(model: model, browse: browse) }
+        .accessibleSheet(isPresented: $creating) { CompanionCreateSheet(model: model, browse: browse) }
         .alert("Start a new conversation?", isPresented: $confirmNew) {
             Button("New conversation") { Task { newConversationError = await model.newConversation() } }
             Button("Cancel", role: .cancel) {}
@@ -84,6 +87,7 @@ struct CompanionSheet: View {
             guard let request else { return }
             scheduled = false
             confirmNew = false
+            creating = false
             if request.voiceSettings { settingsBrain = false; settingsLive = true; settings = true } else { settings = false }
         }
     }
@@ -91,7 +95,8 @@ struct CompanionSheet: View {
     private func content(_ active: CompanionRow) -> some View {
         VStack(spacing: 0) {
             CompanionHeader(model: model, live: live, entry: active, panel: $panel, showHome: showHome,
-                            newConversation: { confirmNew = true }, showScheduled: { scheduled = true }) {
+                            newConversation: { confirmNew = true }, newCompanion: { creating = true },
+                            showScheduled: { scheduled = true }) {
                 settingsBrain = false; settingsLive = false; settings = true
             }
             if let handoff = model.brainSwitchText {
@@ -169,6 +174,7 @@ private struct CompanionHeader: View {
     @Binding var panel: CompanionPanel?
     let showHome: () -> Void
     let newConversation: () -> Void
+    let newCompanion: () -> Void
     let showScheduled: () -> Void
     let openSettings: () -> Void
     @AppStorage(CompanionBubbleStore.hiddenKey) private var bubbleHidden = false
@@ -257,6 +263,9 @@ private struct CompanionHeader: View {
                 Button(action: newConversation) { Label("New conversation", systemImage: "square.and.pencil") }
                     .disabled(model.conversation == nil || model.saving || model.conversationBusy)
                     .accessibilityIdentifier("companion-new-conversation")
+                Button(action: newCompanion) { Label("New companion…", systemImage: "plus") }
+                    .disabled(model.list?.isFull == true)
+                    .accessibilityIdentifier("companion-new-companion")
                 Button(action: showScheduled) { Label("Scheduled tasks…", systemImage: "clock") }
                 Button(action: showHome) { Label("All activity", systemImage: "list.bullet.rectangle") }
                 if companions.count > 1 {

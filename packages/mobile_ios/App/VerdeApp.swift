@@ -99,6 +99,10 @@ struct RootView: View {
     @State private var companionSheet = false
     @State private var companionDetent: PresentationDetent = .medium
     @State private var companionSettings = false
+    /// The New companion sheet, from the Companions row, Home's card or their "+".
+    @State private var companionCreating = false
+    /// A companion entry point tapped in the phone drawer: shown once the drawer has closed.
+    @State private var companionAfterDrawer: CompanionAfterDrawer?
     /// Companion settings open on the Live voice keys (a Live error's repair).
     @State private var companionSettingsLive = false
     /// The Live call bar's captions and full view, shared with the Companion sheet.
@@ -186,6 +190,7 @@ struct RootView: View {
                     if currentPanes.sidebarYieldsToMoss { companionSheet = false }
                 } else { drawer = true }
             })
+            .environment(\.companionLauncher, companionLauncher)
             .environment(\.adaptive, AdaptiveContext(tier: panes.tier, slotVisible: panes.contentLeading > 0,
                                                      contentWidth: geometry.size.width - panes.contentLeading - panes.contentTrailing))
             .onChange(of: geometry.size.width, initial: true) { _, width in windowWidth = width }
@@ -227,6 +232,17 @@ struct RootView: View {
 
     /// Pushed screens dock the companion in their top bar (wide windows dock it in the sidebar).
     /// I12-11: one companion entry per layout: the sidebar's dock while it shows, else the header avatar.
+    /// The Companions row, Home's create card and their "+": open the sheet (or pane), or New companion.
+    /// From the phone drawer they wait for it to close, as Settings does.
+    private var companionLauncher: CompanionLauncher? {
+        guard companion.available else { return nil }
+        return CompanionLauncher(model: companion, open: {
+            if drawer { companionAfterDrawer = .open; drawer = false } else { companionSheet = true; chatsPeek = false }
+        }, create: {
+            if drawer { companionAfterDrawer = .create; drawer = false } else { companionCreating = true }
+        })
+    }
+
     private func companionEntry(dockShown: Bool) -> CompanionHeaderEntry? {
         guard companion.available, !dockShown else { return nil }
         return CompanionHeaderEntry(model: companion, voice: companionVoice, live: live,
@@ -260,6 +276,7 @@ struct RootView: View {
             drawer = false
         },
         permanent: permanent, dock: permanent && companion.available ? AnyView(companionDock) : nil, width: width)
+        .environment(\.companionLauncher, companionLauncher)
     }
 
     /// Keep the custom drawer in a native modal layer, so UIKit navigation wrappers
@@ -343,8 +360,17 @@ struct RootView: View {
                                 prepare: prepareLiveTarget, present: presentLiveTarget).frame(width: 0, height: 0))
         .accessibleFullScreenCover(isPresented: $drawer, onDismiss: {
             if settingsAfterDrawer { settingsAfterDrawer = false; settings = true }
+            switch companionAfterDrawer {
+            case .open?: companionSheet = true; chatsPeek = false
+            case .create?: companionCreating = true
+            case nil: break
+            }
+            companionAfterDrawer = nil
         }) { phoneDrawer }
         .accessibleSheet(isPresented: $settings) { AppSettings(lock: lock, browse: browse, push: push) }
+        .accessibleSheet(isPresented: $companionCreating) {
+            CompanionCreateSheet(model: companion, browse: browse).preferredColorScheme(appearance.resolvedScheme)
+        }
     }
 
     private var themeRefreshKey: String {
@@ -577,3 +603,6 @@ final class GraceBackgroundTask {
         task = .invalid
     }
 }
+
+/// What a companion entry point tapped in the phone drawer opens once the drawer is gone.
+enum CompanionAfterDrawer: Equatable { case open, create }

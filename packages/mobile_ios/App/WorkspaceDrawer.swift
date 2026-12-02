@@ -93,6 +93,8 @@ struct WorkspaceDrawer: View {
     /// The drawer's own width; the scope popover stays inside it (I11-7).
     var width: CGFloat = AdaptivePanes.sidebarWidth
     @Environment(\.verticalSizeClass) private var verticalSize
+    @Environment(\.companionLauncher) private var launcher
+    @AppStorage(CompanionLookPrefs.showEntryPointsKey) private var showCompanionShortcuts = CompanionLookPrefs.showEntryPointsDefault
     @State private var search = ""
     @State private var switching = false
     @State private var workspaceQuery = ""
@@ -145,6 +147,9 @@ struct WorkspaceDrawer: View {
             Rectangle().fill(VerdeTheme.border).frame(height: 1)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
+                    if let launcher, companionRowShown, search.isEmpty {
+                        CompanionsEntryRow(launcher: launcher).padding(.leading, 12).padding(.top, 6)
+                    }
                     if let scoped, !scoped.open {
                         Text("\(scoped.label) is closed.").font(VerdeTheme.ui(13)).foregroundStyle(VerdeTheme.muted).padding(16)
                     }
@@ -231,7 +236,8 @@ struct WorkspaceDrawer: View {
                             Text("All Workspaces")
                         }
                     }
-                    let matching = switcherWorkspaces(all).filter { fuzzyMatches(workspaceQuery, $0.label) }
+                    let listed = workspacesBesideCompanionRow(switcherWorkspaces(all), rowShown: companionRowShown)
+                    let matching = listed.filter { fuzzyMatches(workspaceQuery, $0.label) }
                     ForEach(matching.filter(\.open), id: \.workspace_id) { ws in
                         switcherRow(ws, scoped: scoped, canManage: canManage)
                     }
@@ -302,6 +308,11 @@ struct WorkspaceDrawer: View {
                 if selected { Image(systemName: "checkmark").font(.caption).foregroundStyle(VerdeTheme.accent) }
             }.padding(.horizontal, 12).frame(minHeight: 44).contentShape(Rectangle())
         }.buttonStyle(.plain).disabled(!enabled).accessibilityAddTraits(selected ? .isSelected : [])
+    }
+    /// The Companions row stands at the top of the list (and for `verde-companions` in the switcher).
+    private var companionRowShown: Bool {
+        companionEntryVisibility(showShortcuts: showCompanionShortcuts, available: launcher != nil,
+                                 companionCount: launcher?.model.list?.companions.count).listRow
     }
     private func matches(_ value: String) -> Bool { search.isEmpty || value.localizedCaseInsensitiveContains(search) }
     // S32: sentence-case section headers everywhere ("Active", "Open").

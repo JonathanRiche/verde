@@ -44,6 +44,11 @@ struct CompanionBrainScreen: View {
         return chat
     }
     private var providers: [ChatChoice] { newChat?.providers ?? [] }
+    /// R1: the concrete model the picked harness starts with (what its composer would pick).
+    private var pickedDefaultModel: String {
+        companionDefaultModel(selection: newChat?.selection.model, models: newChat?.catalogs.models ?? [],
+                              defaultLabel: newChat?.catalogs.default_model_label)
+    }
     private var catalogs: ChatCatalogs? { inPlace ? transcript?.input.view?.catalogs : newChat?.catalogs }
     private var selection: ChatSelection? { inPlace ? transcript?.input.displayedSelection : newChat?.selection }
 
@@ -133,8 +138,8 @@ struct CompanionBrainScreen: View {
         .background(VerdeTheme.background)
         .alert(brainSwitchTitle(name: active?.name ?? "Companion", provider: providerDisplayName(provider, choices: providers)),
                isPresented: $confirming) {
-            Button("Switch") { Task { await switchCompanionProvider(provider: provider, model: newChat?.selection.model ?? "", brief: true) } }
-            Button("Skip the brief") { Task { await switchCompanionProvider(provider: provider, model: newChat?.selection.model ?? "", brief: false) } }
+            Button("Switch") { Task { await switchCompanionProvider(provider: provider, model: pickedDefaultModel, brief: true) } }
+            Button("Skip the brief") { Task { await switchCompanionProvider(provider: provider, model: pickedDefaultModel, brief: false) } }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(brainSwitchMessage(name: active?.name ?? "Your companion",
@@ -186,14 +191,19 @@ struct CompanionBrainScreen: View {
         guard let home, let manage else { return }
         // The catalog for that provider (models, efforts) comes from the New chat selection.
         await manage.select(home, ChatSelection(provider: id))
-        if threadState == .noChat { await saveRoster(provider: id, model: "") }
+        // R1: a new harness re-defaults the model; the brain is never saved without one.
+        if threadState == .noChat { await saveRoster(provider: id, model: pickedDefaultModel) }
     }
 
     private func pick(_ kind: ComposerPicker, _ value: String) async {
         message = nil
         if inPlace, let input = transcript?.input {
             input.select(kind, value)
-            if kind == .model { await saveRoster(provider: currentProvider, model: value) }
+            if kind == .model {
+                let catalogs = input.view?.catalogs
+                await saveRoster(provider: currentProvider, model: companionDefaultModel(selection: value, models: catalogs?.models ?? [],
+                                                                                        defaultLabel: catalogs?.default_model_label))
+            }
             return
         }
         guard let home, let manage else { return }
@@ -207,13 +217,16 @@ struct CompanionBrainScreen: View {
         case .provider: next = ChatSelection(provider: value)
         }
         await manage.select(home, next)
-        if threadState == .noChat, kind == .model { await saveRoster(provider: provider, model: value) }
+        if threadState == .noChat, kind == .model {
+            await saveRoster(provider: provider, model: companionDefaultModel(selection: value, models: newChat?.catalogs.models ?? [],
+                                                                             defaultLabel: newChat?.catalogs.default_model_label))
+        }
     }
 
     private func requestSwitch() {
         switch classifyBrainChange(currentProvider: currentProvider, newProvider: provider, thread: threadState) {
         case .handoff: confirming = true
-        default: Task { await switchCompanionProvider(provider: provider, model: newChat?.selection.model ?? "", brief: true) }
+        default: Task { await switchCompanionProvider(provider: provider, model: pickedDefaultModel, brief: true) }
         }
     }
 

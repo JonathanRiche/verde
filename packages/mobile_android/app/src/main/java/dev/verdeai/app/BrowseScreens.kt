@@ -2,6 +2,7 @@ package dev.verdeai.app
 
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -121,6 +122,9 @@ internal fun listed(thread: ThreadSummary) = !subagent(thread) && (thread.commit
  * reached through the companion bubble instead. Provided by the app shell.
  */
 internal val LocalHiddenThreads = compositionLocalOf { emptySet<String>() }
+
+/** The companion shortcut for Home's first-companion card; null when hidden or unavailable. */
+internal val LocalCompanionShortcut = compositionLocalOf<CompanionShortcut?> { null }
 
 /** A chat pane for one of [hidden]'s threads. */
 internal fun hiddenPane(pane: Pane, hidden: Set<String>) = pane.kind == "chat" && pane.thread_id != null && pane.thread_id in hidden
@@ -589,9 +593,11 @@ internal fun HomeScreen(
     val panes = state.home?.items.orEmpty()
     val now = rememberListNow(panes.any { it.can_stop && it.started_at_ms != null })
     val docked = LocalWindowTier.current.docked
+    val shortcut = LocalCompanionShortcut.current
     Box(Modifier.fillMaxSize()) {
         BrowseFrame("Home", state, now, model::refresh, onHosts) {
             if (!gate(state, onPair)) return@BrowseFrame
+            if (homeCompanionCardVisible(shortcut) && shortcut != null) item(key = "companion-card") { FirstCompanionCard(shortcut.onOpen) }
             // C11: the sections are the core's attention lists, never Android's own rules: Needs you
             // (`needs`, then `failed` labelled "Failed"), Running (`running`), Recent (`recent`, idle
             // and unread, never repeating a chat above).
@@ -650,6 +656,26 @@ internal fun HomeScreen(
             } else if (state.workspaces != null) note("noworkspaces", "No workspaces on this host yet. Add one from the Workspaces menu.")
         }
         // A11-1: New chat is a compose button in the top app bar (VerdeApp), not a floating pill.
+    }
+}
+
+internal const val HOME_COMPANION_CARD = "home-companion-card"
+
+/** Home's empty state for companions: one card, one action. */
+@Composable
+private fun FirstCompanionCard(onCreate: () -> Unit) {
+    Row(Modifier.testTag(HOME_COMPANION_CARD).fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
+        .background(VerdeColors.PanelAlt, androidx.compose.foundation.shape.RoundedCornerShape(14.dp))
+        .clickable(role = androidx.compose.ui.semantics.Role.Button, onClickLabel = "Create a companion", onClick = onCreate)
+        .nameOnly("Create your first companion. A companion works across all your workspaces.")
+        .padding(12.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        CompanionAvatar(AvatarSpec(), CompanionState.Idle, size = 40.dp, badges = false, still = true)
+        Column(Modifier.weight(1f)) {
+            Text("Create your first companion", style = MaterialTheme.typography.titleSmall)
+            Text("It works across all your workspaces.", style = MaterialTheme.typography.bodySmall, color = VerdeColors.Muted)
+        }
+        Text("+ New", style = MaterialTheme.typography.labelLarge, color = VerdeColors.Accent)
     }
 }
 

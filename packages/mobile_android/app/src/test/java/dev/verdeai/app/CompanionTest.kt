@@ -43,7 +43,7 @@ class CompanionTest {
 
     @Test fun createEventEncodesTheContractFieldsAndNeverAScope() {
         val json = CoreJson.parseToJsonElement(CoreJson.encodeToString<Event>(EventCompanionCreate(now_ms = 1, wall_time_ms = 2, intent_id = "i",
-            name = "Pip", look = "leo", shape = "cube", color = "auto", autonomy = "steady"))).jsonObject
+            name = "Pip", look = "leo", shape = "cube", color = "auto", autonomy = "steady", provider = "claude", model = "opus"))).jsonObject
         assertEquals("companion_create", json["type"]!!.jsonPrimitive.content)
         assertEquals("Pip", json["name"]!!.jsonPrimitive.content)
         assertEquals("leo", json["look"]!!.jsonPrimitive.content)
@@ -112,10 +112,29 @@ class CompanionTest {
         assertEquals(ArtPose.Idle, CompanionState.Thinking.pose)
     }
 
+    @Test fun createPreselectsARealHarnessAndItsDefaultModel() {
+        fun chat(provider: String?, model: String?, providers: List<ChatChoice>, models: List<ChatChoice> = emptyList(), loading: Boolean = false) =
+            ManageNewChat(workspace_id = "w", selection = ChatSelection(provider = provider, model = model), providers = providers,
+                catalogs = ChatCatalogs(models = models), loading = loading)
+        val harnesses = listOf(ChatChoice("claude", "Claude"), ChatChoice("codex", "Codex"))
+        assertNull(defaultHarness(null))
+        assertEquals("codex", defaultHarness(chat("codex", null, harnesses)))
+        assertEquals("claude", defaultHarness(chat(null, null, harnesses)))
+        assertEquals("codex", defaultHarness(chat("gone", null, listOf(ChatChoice("claude", "Claude", enabled = false), ChatChoice("codex", "Codex")))))
+        assertEquals("claude", defaultHarness(chat(null, null, emptyList())))
+        val models = listOf(ChatChoice("opus", "Opus"), ChatChoice("sonnet", "Sonnet"))
+        assertEquals("sonnet", defaultModel(chat("claude", "sonnet", harnesses, models), "claude"))
+        assertEquals("opus", defaultModel(chat("claude", null, harnesses, models), "claude"))
+        // Another harness's catalog (not yet re-selected) or a loading one never supplies the model.
+        assertNull(defaultModel(chat("codex", "gpt", harnesses, models), "claude"))
+        assertNull(defaultModel(chat("claude", "opus", harnesses, models, loading = true), "claude"))
+    }
+
     @Test fun errorCodesReadAsUserText() {
         assertTrue(companionError(LocalError(code = "duplicate_name", message = "")).contains("already"))
         assertTrue(companionError(LocalError(code = "too_many_companions", message = "")).contains("8"))
         assertTrue(companionError(LocalError(code = "stale_revision", message = "")).contains("another device"))
+        assertEquals("Choose a model for Pip's new brain.", brainSwitchError("invalid_params", "Pip"))
     }
 
     // ---- Session over a fake core ----
@@ -157,12 +176,15 @@ class CompanionTest {
                 core.settle(event.intent_id, "succeeded")
             }
         }
-        val result = session.create(CompanionDraft(name = "  Pip ", look = "cubby", shape = "heart"))
+        assertEquals("invalid_params", (session.create(CompanionDraft(name = "Pip")) as CompanionSave.Failed).code)
+        assertTrue(core.sent.none { it is EventCompanionCreate })
+        val result = session.create(CompanionDraft(name = "  Pip ", look = "cubby", shape = "heart", provider = "claude", model = "opus"))
         assertEquals(CompanionSave.Saved("b"), result)
         val sent = core.sent.filterIsInstance<EventCompanionCreate>().single()
         assertEquals("Pip", sent.name)
         assertEquals("heart", sent.shape)
-        assertNull(sent.provider) // empty = the new-chat default brain
+        assertEquals("claude", sent.provider) // R1: always explicit
+        assertEquals("opus", sent.model)
         assertEquals(5L, session.view.value?.revision)
     }
 

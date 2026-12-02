@@ -63,7 +63,9 @@ internal fun CompanionBrainSheet(companion: CompanionModel, manage: ManageModel,
     val change = classifyBrainChange(entry.thread_id, threadProvider, threadEmpty, current, draft)
     fun apply() {
         busy = true; message = null
-        companion.applyBrain(entry, draft, change, live, brief = !skipBrief) { error ->
+        // R1: a harness change resolves to that harness's default model, so the model is never cleared.
+        val target = draft.copy(model = draft.model ?: catalog?.takeIf { !it.loading }?.selection?.model)
+        companion.applyBrain(entry, target, change, live, brief = !skipBrief) { error ->
             busy = false
             message = error
             if (error == null) onDismiss()
@@ -121,7 +123,9 @@ internal fun CompanionBrainSheet(companion: CompanionModel, manage: ManageModel,
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.End) {
                 TextButton(onClick = onDismiss) { Text("Cancel") }
                 Button(onClick = { if (change == BrainChange.HandOff) confirm = true else apply() },
-                    enabled = !busy && change != BrainChange.None && state.view?.can_edit == true && draft.provider != null,
+                    // R1: a brain is always a harness and a model (the harness's default once its catalog loads).
+                    enabled = !busy && change != BrainChange.None && state.view?.can_edit == true && draft.provider != null &&
+                        !(draft.model ?: catalog?.takeIf { !it.loading }?.selection?.model).isNullOrEmpty(),
                     shape = MaterialTheme.shapes.small) { Text(if (busy) "Saving…" else "Use this brain") }
             }
         }

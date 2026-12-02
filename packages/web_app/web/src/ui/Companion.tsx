@@ -4,12 +4,13 @@ import {
 
 import {
   AUTONOMY_INFO, COMPANION_AUTONOMY, COMPANION_SUGGESTIONS, MAX_COMPANIONS, NAME_MAX_BYTES,
-  activeCompanion, applyCompanion, applyDelete, cleanCompanionName, companionErrorText, companionState,
+  COMPANION_HARNESSES, activeCompanion, applyCompanion, defaultHarness, defaultModel, applyDelete, cleanCompanionName, companionErrorText, companionState,
   companionStatusLine, createCompanion, crewStatusPill, deleteCompanion, diffPatch, newConversation, parseCompanionList,
   parseCrewLinks, scopeSummary, setActiveCompanion, suggestName, updateCompanion,
   type Companion, type CompanionAutonomy, type CompanionPatch, type CompanionScope, type CompanionsSnapshot,
   type CrewLink, type PillTone,
 } from '../lib/companion'
+import { registerCompanionOpener, setCompanionCount } from '../lib/companion_nav'
 import { companionPrefs } from '../lib/companion_prefs'
 import {
   COLOR_SWATCHES, COMPANION_LOOKS, CUBBY_SHAPES, DEFAULT_LOOK, DEFAULT_SHAPE, LOOK_LABELS, SHAPE_LABELS,
@@ -25,7 +26,6 @@ import { CompanionAvatar } from './CompanionAvatar'
 import { Icon, Spinner } from './Icons'
 import { containModalFocus } from './Overlays'
 
-const BRAIN_PROVIDERS = ['codex', 'claude', 'cursor', 'opencode', 'pi', 'fx', 'grok', 'antigravity', 'muse'] as const
 /// Live updates arrive on the `companions` journal topic; this slow poll only
 /// covers missed notifications (and daemons that do not publish the topic).
 const POLL_MS = 15000
@@ -146,6 +146,7 @@ function createCompanionState() {
       : null))
   })
   createEffect(on(() => active()?.id, () => { setCrew([]); if (panelOpen()) void refreshCrew() }, { defer: true }))
+  createEffect(() => setCompanionCount(companions().length))
   // Live updates: every companion mutation is published on the `companions` topic.
   createEffect(on(store.companionsRevision, () => { void refresh() }, { defer: true }))
 
@@ -153,6 +154,10 @@ function createCompanionState() {
     setView(target)
     setPanelOpen(true)
     if (!snapshot()) await refresh()
+    if (view() === 'create' && companions().length >= MAX_COMPANIONS) {
+      store.setNotice(`You can have up to ${MAX_COMPANIONS} companions.`)
+      setView('chat')
+    }
     // First use: no companions yet, so meet one.
     if (snapshot() && companions().length === 0) setView('create')
     void refreshCrew()
@@ -185,6 +190,7 @@ function usePresence() {
 /// Mounted once by App: keeps companions fresh (and the crew while open)
 /// and renders the panel.
 export function CompanionHost() {
+  onCleanup(registerCompanionOpener((target) => void companion.open(target)))
   onMount(() => {
     let tick = 0
     const timer = window.setInterval(() => {
@@ -281,6 +287,48 @@ export function CompanionDock(props: { variant: 'sidebar' | 'floating' | 'icon' 
   )
 }
 
+/// The "Companions" row pinned at the top of the sidebar. Always present
+/// (even with no companions: the panel then opens on Create); it also stands
+/// in for the `verde-companions` workspace, which gets no row of its own.
+export function CompanionsSidebarEntry() {
+  const presence = usePresence()
+  const current = () => companion.active()
+  const label = () => (current()
+    ? `Companions: ${current()!.name}, ${presence.status()}`
+    : 'Companions: create your first companion')
+  return (
+    <button
+      type="button"
+      class="companion-ui flex h-11 w-full min-w-0 items-center gap-2.5 rounded-[7px] px-1.5 text-left hover:bg-[var(--accent-hover)] lg:h-[34px]"
+      aria-label={label()}
+      aria-haspopup="dialog"
+      aria-expanded={companion.panelOpen()}
+      onClick={() => {
+        store.setDrawerOpen(false)
+        void companion.open()
+      }}
+    >
+      <CompanionAvatar
+        look={current()?.look ?? DEFAULT_LOOK}
+        shape={current()?.shape}
+        color={current()?.color}
+        state={current() ? presence.state() : 'idle'}
+        class="h-[22px] w-[22px]"
+        decorations={false}
+      />
+      <span class="min-w-0 flex-1 truncate text-[15px] text-[var(--text-muted)] lg:text-[14px]">Companions</span>
+      <Show when={current() && presence.needs() > 0}>
+        <span class="grid h-[18px] min-w-[18px] place-items-center rounded-full bg-[var(--warning)] px-1 text-[10px] font-semibold text-black" aria-hidden="true">
+          {presence.needs()}
+        </span>
+      </Show>
+      <Show when={!current()}>
+        <Icon name="plus" class="h-4 w-4 shrink-0 text-[var(--text-subtle)]" />
+      </Show>
+    </button>
+  )
+}
+
 const PILL_CLASS: Record<PillTone, string> = {
   accent: 'bg-[var(--accent-wash)] text-[var(--accent)]',
   warning: 'bg-[color-mix(in_srgb,var(--warning)_18%,transparent)] text-[var(--warning)]',
@@ -298,11 +346,17 @@ function StatusPill(props: { status: string }) {
   )
 }
 
+/// The harness's model catalog: the composer's live list, else the static one.
+const modelCatalog = (provider: string) => store.providerModels(provider) ?? modelOptionsFor(provider)
+/// The harness to preselect: the default new-chat provider, else Claude.
+const preferredHarness = () => defaultHarness(store.workspace()?.provider)
+
 function brainLabel(provider: string | null | undefined, model: string | null | undefined): string {
-  if (!provider) return 'New-chat defaults'
-  const options = store.providerModels(provider) ?? modelOptionsFor(provider)
-  const modelName = model ? options.find((row) => row.value === model)?.label ?? model : 'default model'
-  return `${providerLabel(provider)} · ${modelName}`
+  const harness = defaultHarness(provider)
+  const options = modelCatalog(harness)
+  const value = model || defaultModel(harness, store.providerModels(harness))
+  const modelName = options.find((row) => row.value === value)?.label ?? value
+  return modelName ? `${providerLabel(harness)} · ${modelName}` : providerLabel(harness)
 }
 
 const workspaceLabel = (id: string) => store.workspaces().find((row) => row.workspace_id === id)?.label
@@ -814,12 +868,30 @@ function LookGrid(props: { value: CompanionLook; shape: CubbyShape; color: strin
   )
 }
 
-function BrainFields(props: { provider: string; model: string; onProvider: (value: string) => void; onModel: (value: string) => void; idPrefix: string }) {
-  createEffect(() => { if (props.provider) store.ensureProviderModels(props.provider) })
+/// Harness + model. Only real harnesses; the model list is the composer's
+/// catalog for that harness, preselecting its default model. Changing the
+/// harness re-defaults the model; until the user picks a model (or `keepModel`
+/// holds a saved one), it follows the catalog's default as the live list loads.
+function BrainFields(props: {
+  provider: string
+  model: string
+  onProvider: (value: string) => void
+  onModel: (value: string) => void
+  idPrefix: string
+  keepModel?: boolean
+}) {
+  const [picked, setPicked] = createSignal(Boolean(props.keepModel))
+  createEffect(() => store.ensureProviderModels(props.provider))
+  const catalog = createMemo(() => modelCatalog(props.provider).map((row) => ({ value: row.value, label: row.label })))
+  createEffect(() => {
+    const options = catalog()
+    if (options.length === 0) return
+    if (!props.model || (!picked() && !options.some((row) => row.value === props.model))) {
+      untrack(() => props.onModel(defaultModel(props.provider, options)))
+    }
+  })
   const models = createMemo(() => {
-    const id = props.provider
-    if (!id) return []
-    const options = (store.providerModels(id) ?? modelOptionsFor(id)).map((row) => ({ value: row.value, label: row.label }))
+    const options = [...catalog()]
     if (props.model && !options.some((row) => row.value === props.model)) options.unshift({ value: props.model, label: props.model })
     return options
   })
@@ -832,25 +904,27 @@ function BrainFields(props: { provider: string; model: string; onProvider: (valu
           class={`${FIELD_CLASS} mt-1 cursor-pointer`}
           value={props.provider}
           onChange={(event) => {
-            props.onProvider(event.currentTarget.value)
-            props.onModel('')
+            const next = event.currentTarget.value
+            setPicked(false)
+            props.onProvider(next)
+            props.onModel(defaultModel(next, store.providerModels(next)))
           }}
         >
-          <option value="">New-chat default</option>
-          <For each={[...BRAIN_PROVIDERS]}>{(row) => <option value={row}>{providerLabel(row)}</option>}</For>
+          <For each={[...COMPANION_HARNESSES]}>{(row) => <option value={row}>{providerLabel(row)}</option>}</For>
         </select>
       </label>
       <label class={LABEL_CLASS} for={`${props.idPrefix}-model`}>
         Model
         <select
           id={`${props.idPrefix}-model`}
-          class={`${FIELD_CLASS} mt-1 cursor-pointer disabled:cursor-default`}
+          class={`${FIELD_CLASS} mt-1 cursor-pointer`}
           value={props.model}
-          disabled={!props.provider}
-          onChange={(event) => props.onModel(event.currentTarget.value)}
+          onChange={(event) => {
+            setPicked(true)
+            props.onModel(event.currentTarget.value)
+          }}
         >
-          <option value="">Default</option>
-          <For each={models()}>{(row) => <option value={row.value}>{row.label}</option>}</For>
+          <For each={models()}>{(row) => <option value={row.value} selected={row.value === props.model}>{row.label}</option>}</For>
         </select>
       </label>
     </div>
@@ -909,7 +983,60 @@ const SWATCH_NAMES: Record<string, string> = {
 }
 const COLOR_CHOICES: readonly string[] = ['auto', 'original', ...COLOR_SWATCHES]
 const colorChoiceLabel = (color: string) =>
-  color === 'auto' ? 'Auto, follows your theme (default)' : color === 'original' ? 'Original Verde colors' : `${SWATCH_NAMES[color] ?? 'Custom'} ${color}`
+  color === 'auto' ? 'Auto · follows theme (default)' : color === 'original' ? 'Original Verde colors' : `${SWATCH_NAMES[color] ?? 'Custom'} ${color}`
+
+function ShapeGrid(props: { value: CubbyShape; color: string; onChange: (shape: CubbyShape) => void }) {
+  return (
+    <RadioGrid
+      label="Shape"
+      items={CUBBY_SHAPES}
+      value={props.value}
+      columns={5}
+      onChange={props.onChange}
+      itemLabel={(row) => SHAPE_LABELS[row]}
+      itemClass={pickerTile}
+    >
+      {(row) => (
+        <>
+          <CompanionAvatar look="cubby" shape={row} color={props.color} state="idle" class="h-11 w-11" still />
+          <span aria-hidden="true">{SHAPE_LABELS[row]}</span>
+        </>
+      )}
+    </RadioGrid>
+  )
+}
+
+/// Auto (default), Original, then the 12 swatches.
+function ColorGrid(props: { value: string; onChange: (color: string) => void }) {
+  return (
+    <RadioGrid
+      label="Color"
+      items={COLOR_CHOICES}
+      value={props.value}
+      columns={7}
+      class="justify-items-center gap-y-2.5"
+      onChange={props.onChange}
+      itemLabel={colorChoiceLabel}
+      itemClass={(selected) => `cmp-swatch grid h-8 w-8 place-items-center rounded-full text-[10px] font-extrabold outline-offset-[3px] ${selected ? 'outline-2 outline-[var(--text-muted)]' : ''}`}
+    >
+      {(row) => (
+        <span
+          class="grid h-full w-full place-items-center rounded-full"
+          style={{
+            background: row === 'auto'
+              ? 'conic-gradient(var(--accent) 0 25%, var(--warning) 0 50%, var(--danger) 0 75%, var(--blue, #5aa9ff) 0)'
+              : row === 'original' ? 'conic-gradient(#50c878 0 50%, #fbbf24 0)' : row,
+            color: row === 'auto' ? '#fff' : '#111',
+            'text-shadow': row === 'auto' ? '0 1px 2px #000' : undefined,
+          }}
+          title={colorChoiceLabel(row)}
+        >
+          {row === 'auto' ? 'A' : row === 'original' ? 'O' : ''}
+        </span>
+      )}
+    </RadioGrid>
+  )
+}
 
 type AppearanceTab = 'look' | 'shape' | 'color'
 
@@ -995,53 +1122,13 @@ function AppearanceSheet(props: { name: string; value: Appearance; onDone: (valu
           <LookGrid value={look()} shape={shape()} color={preview()} onChange={(next) => setLook(next)} />
         </Show>
         <Show when={tab() === 'shape'}>
-          <RadioGrid
-            label="Shape"
-            items={CUBBY_SHAPES}
-            value={shape()}
-            columns={5}
-            onChange={setShape}
-            itemLabel={(row) => SHAPE_LABELS[row]}
-            itemClass={pickerTile}
-          >
-            {(row) => (
-              <>
-                <CompanionAvatar look="cubby" shape={row} color={preview()} state="idle" class="h-11 w-11" still />
-                <span aria-hidden="true">{SHAPE_LABELS[row]}</span>
-              </>
-            )}
-          </RadioGrid>
+          <ShapeGrid value={shape()} color={preview()} onChange={setShape} />
         </Show>
         <Show when={tab() === 'color'}>
           <p class="mb-2 select-text text-[11.5px] text-[var(--text-subtle)]">
             Auto follows your theme{companionPrefs.matchThemeColors() ? '' : ' (theme matching is off in Settings, so Auto uses Original)'}. Original keeps Verde's colors.
           </p>
-          <RadioGrid
-            label="Color"
-            items={COLOR_CHOICES}
-            value={color()}
-            columns={7}
-            class="justify-items-center gap-y-2.5"
-            onChange={setColor}
-            itemLabel={colorChoiceLabel}
-            itemClass={(selected) => `cmp-swatch grid h-8 w-8 place-items-center rounded-full text-[10px] font-extrabold outline-offset-[3px] ${selected ? 'outline-2 outline-[var(--text-muted)]' : ''}`}
-          >
-            {(row) => (
-              <span
-                class="grid h-full w-full place-items-center rounded-full"
-                style={{
-                  background: row === 'auto'
-                    ? 'conic-gradient(var(--accent) 0 25%, var(--warning) 0 50%, var(--danger) 0 75%, var(--blue, #5aa9ff) 0)'
-                    : row === 'original' ? 'conic-gradient(#50c878 0 50%, #fbbf24 0)' : row,
-                  color: row === 'auto' ? '#fff' : '#111',
-                  'text-shadow': row === 'auto' ? '0 1px 2px #000' : undefined,
-                }}
-                title={colorChoiceLabel(row)}
-              >
-                {row === 'auto' ? 'A' : row === 'original' ? 'O' : ''}
-              </span>
-            )}
-          </RadioGrid>
+          <ColorGrid value={color()} onChange={setColor} />
           <button
             type="button"
             class="mt-3 text-[13px] text-[var(--accent)] hover:underline disabled:cursor-default disabled:opacity-50 disabled:no-underline"
@@ -1085,24 +1172,19 @@ function AppearanceButton(props: { appearance: Appearance; name: string; onOpen:
 
 function CompanionCreate(props: { onDone: () => void; onCancel: () => void }) {
   let nameField: HTMLInputElement | undefined
-  let appearanceButton: HTMLButtonElement | undefined
   const taken = () => companion.companions().map((row) => row.name)
   let seed = Math.floor(Math.random() * 1000)
   const [name, setName] = createSignal(suggestName(taken(), seed))
   const [appearance, setAppearance] = createSignal<Appearance>({ look: DEFAULT_LOOK, shape: DEFAULT_SHAPE, color: 'auto' })
-  const [provider, setProvider] = createSignal('')
-  const [model, setModel] = createSignal('')
+  const [provider, setProvider] = createSignal(preferredHarness())
+  const [model, setModel] = createSignal(defaultModel(provider(), store.providerModels(provider())))
   const [autonomy, setAutonomy] = createSignal<CompanionAutonomy>('steady')
-  const [sheet, setSheet] = createSignal(false)
   const cleaned = () => cleanCompanionName(name())
   const duplicate = () => taken().some((row) => row.toLowerCase() === cleaned().toLowerCase())
   const full = () => companion.companions().length >= MAX_COMPANIONS
 
   onMount(() => queueMicrotask(() => nameField?.focus()))
-  const closeSheet = () => {
-    setSheet(false)
-    queueMicrotask(() => appearanceButton?.focus())
-  }
+  const preview = () => effectiveColor(appearance().color, companionPrefs.matchThemeColors())
 
   const submit = async () => {
     if (!cleaned() || duplicate() || full()) return
@@ -1118,10 +1200,6 @@ function CompanionCreate(props: { onDone: () => void; onCancel: () => void }) {
   }
 
   return (
-    <Show
-      when={!sheet()}
-      fallback={<AppearanceSheet name={cleaned() || 'New companion'} value={appearance()} onCancel={closeSheet} onDone={(value) => { setAppearance(value); closeSheet() }} />}
-    >
       <form
         class="min-h-0 flex-1 overflow-y-auto px-4 py-4 scrollbar-thin"
         onSubmit={(event) => {
@@ -1131,16 +1209,42 @@ function CompanionCreate(props: { onDone: () => void; onCancel: () => void }) {
       >
         <p class="select-text text-[12px] text-[var(--text-subtle)]">Lives in Companions · works across all your workspaces.</p>
 
+        <div class="mt-2 flex flex-col items-center">
+          <CompanionAvatar
+            look={appearance().look}
+            shape={appearance().shape}
+            color={appearance().color}
+            state="idle"
+            class="h-24 w-24"
+            label={`${cleaned() || 'New companion'} preview`}
+          />
+          <p class="mt-1 select-text text-[12px] text-[var(--text-subtle)]">
+            {appearanceSummary(appearance().look, appearance().shape, appearance().color)}
+          </p>
+        </div>
+
         <span class={`${LABEL_CLASS} mt-3`}>Pick a look</span>
         <div class="mt-1">
           <LookGrid
             value={appearance().look}
             shape={appearance().shape}
-            color={effectiveColor(appearance().color, companionPrefs.matchThemeColors())}
+            color={preview()}
             onChange={(look) => setAppearance((prev) => ({ ...prev, look }))}
           />
         </div>
-        <AppearanceButton appearance={appearance()} name={cleaned()} ref={(node) => { appearanceButton = node }} onOpen={() => setSheet(true)} />
+
+        <Show when={appearance().look === 'cubby'}>
+          <span class={`${LABEL_CLASS} mt-4`}>Shape</span>
+          <div class="mt-1 rounded-[12px] bg-[var(--chat-black)] p-2">
+            <ShapeGrid value={appearance().shape} color={preview()} onChange={(shape) => setAppearance((prev) => ({ ...prev, shape }))} />
+          </div>
+        </Show>
+
+        <span class={`${LABEL_CLASS} mt-4`}>Color</span>
+        <div class="mt-1 rounded-[12px] bg-[var(--chat-black)] p-3">
+          <ColorGrid value={appearance().color} onChange={(color) => setAppearance((prev) => ({ ...prev, color }))} />
+          <p class="mt-2 select-text text-[12px] text-[var(--text-subtle)]">{colorSummary(appearance().color)}</p>
+        </div>
 
         <label class={`${LABEL_CLASS} mt-4`} for="companion-create-name">Name it</label>
         <div class="mt-1 flex gap-2">
@@ -1186,7 +1290,6 @@ function CompanionCreate(props: { onDone: () => void; onCancel: () => void }) {
           </button>
         </div>
       </form>
-    </Show>
   )
 }
 
@@ -1199,8 +1302,8 @@ function CompanionEdit(props: { companion: Companion }) {
     look: props.companion.look, shape: props.companion.shape, color: props.companion.color,
   })
   const [orders, setOrders] = createSignal(props.companion.orders)
-  const [provider, setProvider] = createSignal(props.companion.provider)
-  const [model, setModel] = createSignal(props.companion.model)
+  const [provider, setProvider] = createSignal(props.companion.provider || preferredHarness())
+  const [model, setModel] = createSignal(props.companion.provider ? props.companion.model : '')
   const [autonomy, setAutonomy] = createSignal<CompanionAutonomy>(props.companion.autonomy)
   const [scope, setScope] = createSignal<CompanionScope>(props.companion.scope)
   const [scopeIds, setScopeIds] = createSignal<string[]>(props.companion.scope_workspace_ids)
@@ -1223,6 +1326,8 @@ function CompanionEdit(props: { companion: Companion }) {
   }
 
   const saveChanges = async () => {
+    // A brain is always explicit: never save or switch to an empty model.
+    if (!model()) setModel(defaultModel(provider(), store.providerModels(provider())))
     const changes = patch()
     if (!cleanedName()) {
       store.setNotice('Give your companion a name.')
@@ -1235,7 +1340,7 @@ function CompanionEdit(props: { companion: Companion }) {
     // change over when it is idle so the next turn uses it.
     const live = store.companionPane()
     if (saved && brainChanged && provider() && live && companion.active()?.id === props.companion.id && !store.paneWorking(live)) {
-      await store.updateThreadSettings(live, { provider: provider(), model_ref: model() || null })
+      await store.updateThreadSettings(live, { provider: provider(), model_ref: model() })
     }
     if (saved) companion.setView('chat')
   }
@@ -1316,7 +1421,7 @@ function CompanionEdit(props: { companion: Companion }) {
         </fieldset>
 
         <div class="mt-4">
-          <BrainFields idPrefix="companion-edit" provider={provider()} model={model()} onProvider={setProvider} onModel={setModel} />
+          <BrainFields idPrefix="companion-edit" provider={provider()} model={model()} onProvider={setProvider} onModel={setModel} keepModel={Boolean(props.companion.provider && props.companion.model)} />
         </div>
         <AutonomyPicker value={autonomy()} onChange={setAutonomy} />
 

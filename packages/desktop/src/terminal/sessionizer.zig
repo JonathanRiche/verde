@@ -15723,14 +15723,13 @@ fn companionResponse(daemon: *Daemon, id_value: std.json.Value, method: []const 
             if (request.provider) |provider| {
                 if (provider.len > 0 and parseEnum(harness.Provider, provider) == null) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid provider");
             }
-            const brain = companionThreadBrain(daemon, arena, request.provider orelse "", request.model orelse "");
             const created = blk: {
                 // Serializes with workspace.close like other daemon-made chats.
                 daemon.workspace_lifecycle_mutex.lock();
                 defer daemon.workspace_lifecycle_mutex.unlock();
                 lockStoreService(svc);
                 defer svc.mutex.unlock();
-                break :blk companions.create(&svc.store, io, arena, pref_path, request, brain, nowMs()) catch |err| return try companionErrorResponse(allocator, id_value, err);
+                break :blk companions.create(&svc.store, io, arena, pref_path, request, nowMs()) catch |err| return try companionErrorResponse(allocator, id_value, err);
             };
             daemon.appendJournalEntry(.companions, created.companion.id, null, .{ .store = created.store_revision });
             return try okValueResponse(allocator, id_value, .{ .revision = created.revision, .companion = created.companion });
@@ -15798,13 +15797,12 @@ fn companionResponse(daemon: *Daemon, id_value: std.json.Value, method: []const 
             if (current.thread_id.len > 0 and threadTurnBusy(daemon, companions.HOME_WORKSPACE_ID, current.thread_id)) {
                 return try errorResponseAlloc(allocator, id_value, "companion_busy", "wait for the companion's current turn to finish");
             }
-            const brain = companionThreadBrain(daemon, arena, current.provider, current.model);
             const created = blk: {
                 daemon.workspace_lifecycle_mutex.lock();
                 defer daemon.workspace_lifecycle_mutex.unlock();
                 lockStoreService(svc);
                 defer svc.mutex.unlock();
-                break :blk companions.newConversation(&svc.store, io, arena, pref_path, id, brain, nowMs()) catch |err| return try companionErrorResponse(allocator, id_value, err);
+                break :blk companions.newConversation(&svc.store, io, arena, pref_path, id, nowMs()) catch |err| return try companionErrorResponse(allocator, id_value, err);
             };
             daemon.appendJournalEntry(.companions, id, null, .{ .store = created.store_revision });
             return try okValueResponse(allocator, id_value, .{ .revision = created.revision, .companion = created.companion });
@@ -15843,20 +15841,6 @@ fn companionErrorResponse(allocator: std.mem.Allocator, id_value: std.json.Value
         else => error.StoreUnavailable,
     };
     return try storeErrorResponse(allocator, id_value, store_err);
-}
-
-/// Brain for a new companion thread: the companion's own provider/model, or
-/// the new-chat default when it has none.
-fn companionThreadBrain(daemon: *Daemon, arena: std.mem.Allocator, provider: []const u8, model: []const u8) companions.ThreadBrain {
-    if (provider.len > 0) return .{ .provider = provider, .model = if (model.len > 0) model else null };
-    daemon.config_mutex.lock();
-    defer daemon.config_mutex.unlock();
-    var config = app_config.loadAppConfig(arena) catch return .{ .provider = "codex" };
-    const chosen = config.nextChatProvider();
-    const default_model = config.newChatDefault(chosen).model;
-    const owned_model = if (default_model) |value| arena.dupe(u8, value) catch null else null;
-    config.deinit(arena);
-    return .{ .provider = @tagName(chosen), .model = owned_model };
 }
 
 // ---- scheduled tasks ----------------------------------------------------------
@@ -16597,7 +16581,7 @@ fn performBrainSwitch(daemon: *Daemon, svc: *StoreService, arena: std.mem.Alloca
         });
         revision = @max(revision, write.store_revision);
         // Keep the companion's saved brain in step with its thread.
-        companions_revision = companions.setBrain(svc.store.conn, job.companion_id, job.provider, job.model, now) catch null;
+        companions_revision = companions.setBrain(svc.store.conn, job.companion_id, job.provider, job.model orelse "", now) catch null;
     }
     daemon.appendJournalEntry(.chat_thread, job.thread_id, job.workspace_id, .{ .store = revision });
     if (companions_revision != null) daemon.appendJournalEntry(.companions, job.companion_id, null, .{ .store = revision });
@@ -16613,7 +16597,9 @@ fn companionBrainSwitchResponse(daemon: *Daemon, id_value: std.json.Value, param
     const fields = params.object;
     const provider = jsonString(fields.get("provider") orelse .null) orelse return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "provider is required");
     if (parseEnum(harness.Provider, provider) == null) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid provider");
-    const model = jsonString(fields.get("model") orelse .null);
+    // Contract R1: a companion's brain is always an explicit harness + model.
+    const model = jsonString(fields.get("model") orelse .null) orelse "";
+    if (model.len == 0) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "model is required");
     const want_brief = jsonBool(fields.get("brief") orelse .null) orelse true;
     lockDaemon(daemon);
     const service = daemon.store_service;
@@ -16687,7 +16673,7 @@ fn companionBrainSwitchResponse(daemon: *Daemon, id_value: std.json.Value, param
         .companion_id = try page.dupe(u8, companion.id),
         .name = try page.dupe(u8, companion.name),
         .provider = try page.dupe(u8, provider),
-        .model = if (model) |value| try page.dupe(u8, value) else null,
+        .model = try page.dupe(u8, model),
         .from_brain = try page.dupe(u8, from_brain),
         .to_brain = try page.dupe(u8, to_brain),
         // A brief from an empty conversation has nothing to say.

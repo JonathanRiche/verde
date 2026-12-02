@@ -405,9 +405,13 @@ struct HomeScreen: View {
     let model: BrowseModel
     let actions: BrowseActions
     @Environment(\.adaptive) private var adaptive
+    @Environment(\.companionLauncher) private var launcher
+    @AppStorage(CompanionLookPrefs.showEntryPointsKey) private var showCompanionShortcuts = CompanionLookPrefs.showEntryPointsDefault
     var body: some View {
         let hidden = model.companionThreads
         let panes = visiblePanes(model.state.home?.items ?? [], hidden: hidden)
+        let entry = companionEntryVisibility(showShortcuts: showCompanionShortcuts, available: launcher != nil,
+                                             companionCount: launcher?.model.list?.companions.count)
         BrowseFrame(title: "Home", model: model, actions: actions,
                     ticking: panes.contains { $0.can_stop && $0.started_at_ms != nil }) { state, now in
             // S39: every section is the core's classification (C11); a chat appears in one only.
@@ -416,6 +420,9 @@ struct HomeScreen: View {
             let labels = Dictionary(workspaces.map { ($0.workspace_id, $0.label) }, uniquingKeysWith: { a, _ in a })
             // Terminals running a process stand beside running chats (the classifier covers chats).
             let terminals = panes.filter { $0.kind == "terminal" && $0.can_stop }
+            if entry.homeCard, let launcher {
+                Section { CreateFirstCompanionCard(launcher: launcher) }
+            }
             if !sections.needs.isEmpty {
                 TitledSection("Needs you") { ForEach(sections.needs, id: \.thread_id) { ThreadItem(browse: model, thread: $0, now: now, workspaceLabel: labels[$0.workspace_id]) } }
             }
@@ -434,7 +441,7 @@ struct HomeScreen: View {
                     ForEach(sections.recent, id: \.thread_id) { ThreadItem(browse: model, thread: $0, now: now, workspaceLabel: labels[$0.workspace_id]) }
                 }
             }
-            let open = workspaces.filter(\.open)
+            let open = workspacesBesideCompanionRow(workspaces, rowShown: entry.listRow).filter(\.open)
             if !open.isEmpty {
                 TitledSection("Workspaces") { ForEach(open, id: \.workspace_id) { WorkspaceItem(workspace: $0, hidden: hidden, all: workspaces) } }
             } else if state.workspaces != nil {
@@ -447,10 +454,18 @@ struct HomeScreen: View {
 struct WorkspacesScreen: View {
     let model: BrowseModel
     let actions: BrowseActions
+    @Environment(\.companionLauncher) private var launcher
+    @AppStorage(CompanionLookPrefs.showEntryPointsKey) private var showCompanionShortcuts = CompanionLookPrefs.showEntryPointsDefault
     var body: some View {
         let hidden = model.companionThreads
+        let entry = companionEntryVisibility(showShortcuts: showCompanionShortcuts, available: launcher != nil,
+                                             companionCount: launcher?.model.list?.companions.count)
         BrowseFrame(title: "Workspaces", model: model, actions: actions) { state, _ in
-            let all = dedupedWorkspaces(state.workspaces?.items ?? [])
+            let all = workspacesBesideCompanionRow(dedupedWorkspaces(state.workspaces?.items ?? []), rowShown: entry.listRow)
+            // The Companions row heads the list, with or without companions or workspaces.
+            if entry.listRow, let launcher {
+                Section { CompanionsEntryRow(launcher: launcher) }
+            }
             if all.isEmpty {
                 NavigationLink("Add a workspace", value: BrowseRoute.addWorkspace)
             } else {

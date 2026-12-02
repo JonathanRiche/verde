@@ -14,6 +14,7 @@ const workspace_identity = @import("workspace_identity.zig");
 const text_measure = @import("text_measure.zig");
 const file_icons = @import("file_icons.zig");
 const command_palette = @import("command_palette.zig");
+const companion_ui = @import("companion.zig");
 const keybinds = @import("../app/keybinds.zig");
 const utils = @import("../utils.zig");
 const profiler = @import("../runtime/profiler.zig");
@@ -101,6 +102,9 @@ const SidebarHitKind = enum {
     /// Search trigger pill; opens the command palette unscoped.
     command_palette,
     settings,
+    /// Pinned "Companions" row; opens the companion panel (Create sheet when
+    /// there is no companion yet).
+    companions,
 };
 
 const SidebarHit = struct {
@@ -269,6 +273,7 @@ var sidebar_menu_key_visible: bool = false;
 
 var settings_hovered: bool = false;
 var add_workspace_hovered: bool = false;
+var companions_entry_hovered: bool = false;
 var terminal_action_hovered: ?usize = null;
 var search_trigger_hovered: bool = false;
 var switcher_trigger_hovered: bool = false;
@@ -479,7 +484,7 @@ fn addFocusStop(rect: palette.Rect, clip: palette.Rect, kind: SidebarHitKind, pr
 /// registration order alone is not the visual order.
 fn focusBand(kind: SidebarHitKind) u8 {
     return switch (kind) {
-        .collapse, .workspace_switcher, .add_workspace, .command_palette, .new_thread, .new_terminal => 0,
+        .collapse, .companions, .workspace_switcher, .add_workspace, .command_palette, .new_thread, .new_terminal => 0,
         .open_pane => 1, // ACTIVE cluster rows
         .open_pane_reorder => 2, // OPEN rows
         .settings => 3,
@@ -880,6 +885,7 @@ pub fn handlePaletteMouseMotion(state: *runtime.AppState, x: f32, y: f32) void {
     var new_switcher_hover = false;
     var new_settings_hover = false;
     var new_add_workspace_hover = false;
+    var new_companions_hover = false;
     if (rectContainsPoint(palette_sidebar_rect, x, y)) {
         // Walk hits in reverse so later (visually-topmost) rows win when
         // overlapping during scroll edge cases.
@@ -899,6 +905,7 @@ pub fn handlePaletteMouseMotion(state: *runtime.AppState, x: f32, y: f32) void {
                 .add_workspace => new_add_workspace_hover = true,
                 .command_palette => new_search_hover = true,
                 .settings => new_settings_hover = true,
+                .companions => new_companions_hover = true,
                 else => {},
             }
         }
@@ -909,7 +916,8 @@ pub fn handlePaletteMouseMotion(state: *runtime.AppState, x: f32, y: f32) void {
     const search_changed = search_trigger_hovered != new_search_hover;
     const switcher_changed = switcher_trigger_hovered != new_switcher_hover;
     const settings_changed = settings_hovered != new_settings_hover;
-    const add_workspace_changed = add_workspace_hovered != new_add_workspace_hover;
+    const add_workspace_changed = add_workspace_hovered != new_add_workspace_hover or companions_entry_hovered != new_companions_hover;
+    companions_entry_hovered = new_companions_hover;
     var new_scrollbar_hover = false;
     for (scrollbar_bands[0..scrollbar_band_count]) |band| {
         if (rectContainsPoint(band, x, y)) new_scrollbar_hover = true;
@@ -994,6 +1002,7 @@ fn activatePaletteHit(state: *runtime.AppState, hit: SidebarHit) void {
         .settings => {
             state.openSettingsModal();
         },
+        .companions => companion_ui.openFromSidebar(state),
     }
 }
 
@@ -1861,7 +1870,10 @@ fn renderPaletteExpandedSidebar(state: *runtime.AppState, rect: palette.Rect) vo
     const header_top = rect.y + theme.scaledUi(14.0);
     const header_h = theme.scaledUi(32.0);
     const switcher_h = theme.scaledUi(34.0);
-    const switcher_top = header_top + header_h + theme.scaledUi(8.0);
+    // Pinned Companions row between the header and the switcher.
+    const companions_h = if (state.companionSidebarEntryVisible()) theme.scaledUi(SIDEBAR_COMPANIONS_H_CSS) else 0.0;
+    const companions_top = header_top + header_h + theme.scaledUi(8.0);
+    const switcher_top = companions_top + if (companions_h > 0.0) companions_h + theme.scaledUi(6.0) else 0.0;
     const search_h = theme.scaledUi(30.0);
     const search_top = switcher_top + switcher_h + theme.scaledUi(6.0);
     const list_top = search_top + search_h + theme.scaledUi(12.0);
@@ -2013,6 +2025,7 @@ fn renderPaletteExpandedSidebar(state: *runtime.AppState, rect: palette.Rect) vo
     const btn_w = theme.scaledUi(28.0);
     const toggle_rect: palette.Rect = .{ .x = rect.x + rect.w - pad_x - btn_w, .y = header_top + (header_h - btn_w) * 0.5, .w = btn_w, .h = btn_w };
     renderPaletteSidebarToggle(state, toggle_rect, !state.isSidebarHidden());
+    if (companions_h > 0.0) renderCompanionsEntry(state, .{ .x = x, .y = companions_top, .w = rail_w, .h = companions_h }, rect);
 
     // Switcher trigger with a trailing "+" (new workspace). The button shares
     // the action column below so it sits directly above the terminal button.
@@ -2039,6 +2052,55 @@ fn renderPaletteExpandedSidebar(state: *runtime.AppState, rect: palette.Rect) vo
         addPaletteHit(terminal_rect, .new_terminal, selected_index, 0);
         offerTooltip(state, terminal_rect, "New terminal");
     }
+}
+
+const SIDEBAR_COMPANIONS_H_CSS: f32 = 34.0;
+
+/// Pinned "Companions" row: the active companion's avatar, the label, and a
+/// needs-you count (else how many companions there are). It stands for the
+/// daemon's Companions workspace, which workspace lists leave out.
+fn renderCompanionsEntry(state: *runtime.AppState, rect: palette.Rect, clip: palette.Rect) void {
+    const open = state.companion_controller.visibility == .sidecar_open;
+    const hovered = companions_entry_hovered;
+    if (open) {
+        queuePaletteRoundedRect(state, rect, paletteColor(selectedRowFill()), theme.scaledUi(8.0));
+    } else if (hovered) {
+        queuePaletteRoundedRect(state, rect, paletteColor(hoverFill()), theme.scaledUi(8.0));
+    }
+    const avatar = theme.scaledUi(22.0);
+    const cy = rect.y + rect.h * 0.5;
+    companion_ui.drawSidebarAvatar(state, .{ .x = rect.x + theme.scaledUi(5.0), .y = cy - avatar * 0.5, .w = avatar, .h = avatar }, clip);
+    const summary = companion_ui.sidebarSummary(state);
+    var badge_buf: [16]u8 = undefined;
+    const badge: []const u8 = if (summary.needs_you > 0)
+        std.fmt.bufPrint(&badge_buf, "{d}", .{summary.needs_you}) catch ""
+    else if (summary.companions > 0)
+        std.fmt.bufPrint(&badge_buf, "{d}", .{summary.companions}) catch ""
+    else
+        "";
+    const font = theme.scaledUi(14.0);
+    const badge_font = theme.scaledUi(11.5);
+    var label_right = rect.x + rect.w - theme.scaledUi(8.0);
+    if (badge.len > 0) {
+        const pill_h = theme.scaledUi(18.0);
+        const pill_w = @max(text_measure.textWidth(.ui_bold, badge_font, badge) + theme.scaledUi(12.0), pill_h);
+        const pill: palette.Rect = .{ .x = label_right - pill_w, .y = cy - pill_h * 0.5, .w = pill_w, .h = pill_h };
+        const needs_you = summary.needs_you > 0;
+        if (needs_you) queuePaletteRoundedRect(state, pill, paletteColor(theme.warning()), pill_h * 0.5);
+        const badge_fg = if (needs_you) theme.COLOR_PANEL else theme.COLOR_TEXT_SUBTLE;
+        queuePaletteText(state, .{ .x = pill.x + (pill.w - text_measure.textWidth(.ui_bold, badge_font, badge)) * 0.5, .y = @round(cy - badge_font * 0.65), .w = pill.w, .h = badge_font * 1.3 }, badge, paletteColor(badge_fg), badge_font, clip);
+        label_right = pill.x - theme.scaledUi(6.0);
+    }
+    const label_x = rect.x + theme.scaledUi(5.0) + avatar + theme.scaledUi(10.0);
+    queuePaletteText(state, .{
+        .x = label_x,
+        .y = @round(cy - font * 0.65),
+        .w = @max(label_right - label_x, theme.scaledUi(24.0)),
+        .h = font * 1.3,
+    }, "Companions", paletteColor(if (hovered or open) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), font, clip);
+    addPaletteHit(rect, .companions, 0, 0);
+    const tip = if (summary.needs_you > 0) "Companions · something needs you" else if (summary.companions == 0) "Create your first companion" else "Open companions";
+    offerTooltip(state, rect, tooltipWithShortcut(state, tip, keyboardBindings(state, "companion")));
 }
 
 /// Workspace switcher trigger: scope chip, scope label, Herdr badge, chevron.
@@ -4281,4 +4343,53 @@ test "All Workspaces keyboard order follows the displayed OPEN rows" {
     try std.testing.expectEqual(@as(?usize, 2), focusedOpenUnitIndex(&state, units));
     state.project_controller.selected_index = 1;
     try std.testing.expectEqual(@as(?usize, 0), focusedOpenUnitIndex(&state, units));
+}
+
+test "pinned Companions row shows by default and hides with its setting" {
+    const storage_mod = @import("../state/storage.zig");
+    const app_config = @import("../app/config.zig");
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, app_config.AppConfig{ .companion_enabled = true }, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    const rail: palette.Rect = .{ .x = 0, .y = 0, .w = 260, .h = 700 };
+    const hasCompanionsHit = struct {
+        fn check() ?palette.Rect {
+            for (palette_hits[0..palette_hit_count]) |hit| if (hit.kind == .companions) return hit.rect;
+            return null;
+        }
+    }.check;
+
+    renderPalette(&state, rail);
+    const row = hasCompanionsHit() orelse return error.TestExpectedEqual;
+    // Pinned above the workspace switcher, and a keyboard stop in the top band.
+    for (palette_hits[0..palette_hit_count]) |hit| {
+        if (hit.kind == .workspace_switcher) try std.testing.expect(hit.rect.y >= row.y + row.h);
+    }
+    var stop_found = false;
+    for (focus_stops[0..focus_stop_count]) |stop| if (stop.key.kind == .companions) {
+        stop_found = true;
+    };
+    try std.testing.expect(stop_found);
+    try std.testing.expect(wantsPointerAt(&state, row.x + 4.0, row.y + 4.0));
+
+    state.app_config.companion_sidebar_entry = false;
+    state.palette_overlay_batch.clear();
+    renderPalette(&state, rail);
+    try std.testing.expect(hasCompanionsHit() == null);
+
+    // Companion off entirely: no row either.
+    state.app_config.companion_sidebar_entry = true;
+    state.app_config.companion_enabled = false;
+    state.palette_overlay_batch.clear();
+    renderPalette(&state, rail);
+    try std.testing.expect(hasCompanionsHit() == null);
 }

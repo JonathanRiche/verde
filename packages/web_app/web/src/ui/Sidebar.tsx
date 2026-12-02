@@ -9,7 +9,9 @@ import { ChatRouting } from './ChatRouting'
 import { GitChangesDot } from './GitChanges'
 import { openDesktopViewer } from './DesktopViewer'
 import { openHistory } from './History'
-import { CompanionDock } from './Companion'
+import { CompanionDock, CompanionsSidebarEntry } from './Companion'
+import { withoutCompanionsWorkspace } from '../lib/companion'
+import { companionPrefs } from '../lib/companion_prefs'
 import { sidebarMenuAvailability } from '../lib/commands'
 import { themeTone } from '../lib/theme'
 import { WORKSPACE_COLOR_SLOTS, WORKSPACE_ICONS, workspaceIdentity, workspaceSlotColor } from '../lib/workspace_identity'
@@ -173,6 +175,12 @@ export function Sidebar(props: { drawer?: boolean }) {
               </IconButton>
             </div>
           </div>
+
+          <Show when={companionPrefs.sidebarEntry()}>
+            <div class="mt-2.5">
+              <CompanionsSidebarEntry />
+            </div>
+          </Show>
 
           <div class="mt-2.5 flex items-center gap-1.5">
             {/* No resting chrome, like the desktop rail: the trigger sits
@@ -362,7 +370,7 @@ function WorkspaceSwitcher(props: {
   let list!: HTMLDivElement
 
   const [closedExpanded, setClosedExpanded] = createSignal(false)
-  const items = createMemo((): SwitcherItem[] => switcherItems(store.switcherRows(), query(), closedExpanded()))
+  const items = createMemo((): SwitcherItem[] => switcherItems(withoutCompanionsWorkspace(store.switcherRows()), query(), closedExpanded()))
   createEffect(() => {
     query()
     setHighlight(0)

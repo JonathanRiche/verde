@@ -161,6 +161,13 @@ class FileViewerTest {
         assertEquals(FileKind.html, viewerFetchKind("/a/index.htm"))
         assertEquals(FileKind.preview, viewerFetchKind("/a/b.docx"))
         assertEquals(FileKind.file, viewerFetchKind("/a/b.ts"))
+        // The core owns the language map; the app sends every extension, lowercased.
+        assertEquals("zig", diffLanguage("/w/src/provider_usage.zig"))
+        assertEquals("py", diffLanguage("/w/Tool.PY"))
+        assertEquals("ts", diffLanguage("web/src/greet.ts"))
+        assertNull(diffLanguage("/w/Makefile"))
+        assertNull(diffLanguage("/w/.gitignore"))
+        assertNull(diffLanguage("/w/dir.d/notes."))
         assertEquals(MAX_TEXT_BYTES, viewerLimit(ViewerKind.Markdown))
         assertEquals(MAX_DOCUMENT_BYTES, viewerLimit(ViewerKind.Office))
 

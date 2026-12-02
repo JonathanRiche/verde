@@ -261,7 +261,7 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
                 runMenuAction(state, action, result.index);
             },
             .recap => state.sendCompanionRecap(),
-            .sheet_backdrop, .sheet_body, .sheet_name_field, .sheet_name_suggest, .sheet_tab, .sheet_look, .sheet_shape, .sheet_color, .sheet_color_reset, .sheet_scope, .sheet_scope_workspace, .sheet_brain, .sheet_autonomy, .sheet_cancel, .sheet_submit => {
+            .sheet_backdrop, .sheet_body, .sheet_name_field, .sheet_name_suggest, .sheet_tab, .sheet_look, .sheet_shape, .sheet_color, .sheet_color_reset, .sheet_scope, .sheet_scope_workspace, .sheet_brain, .sheet_model, .sheet_autonomy, .sheet_cancel, .sheet_submit => {
                 if (down and button == 1) handleSheetPress(state, x, action, result.index, clicks);
             },
             .brain_provider => state.selectCompanionBrainProvider(result.index),
@@ -1153,6 +1153,37 @@ fn renderDockTooltip(state: *runtime.AppState, geometry: Geometry) void {
 fn dockNeedsYouCount(state: *runtime.AppState) usize {
     const companion = &state.companion_controller;
     return companion.inboxNeedsYouCount() + @as(usize, if (companion.presentation.has_approval) 1 else 0) + crewNeedsYouCount(companion);
+}
+
+// ---- sidebar entry --------------------------------------------------------------
+
+/// The sidebar's pinned Companions row: the active companion's avatar, small
+/// and still (no status badge), so the rail stays calm.
+pub fn drawSidebarAvatar(state: *runtime.AppState, rect: palette.Rect, clip: palette.Rect) void {
+    const appearance = activeAppearance(state);
+    drawAvatarWith(state, avatarInSlot(rect, appearance.look), .{ .pose = .idle, .show_approval = false, .show_failure = false }, appearance, .{ .thumbnail = true, .clip = clip });
+}
+
+pub const SidebarSummary = struct { needs_you: usize, companions: usize };
+
+/// Badge numbers for the sidebar row: what needs the user, else how many
+/// companions exist.
+pub fn sidebarSummary(state: *runtime.AppState) SidebarSummary {
+    return .{ .needs_you = dockNeedsYouCount(state), .companions = state.companion_roster.count };
+}
+
+/// Opens the panel; with no companion yet `reconcileSheets` adds the create sheet.
+pub fn openFromSidebar(state: *runtime.AppState) void {
+    if (!state.isCompanionEnabled()) return;
+    state.openCompanion();
+    state.markDirty();
+}
+
+/// Palette "New companion…": the panel straight into the create sheet.
+pub fn openNewCompanion(state: *runtime.AppState) void {
+    if (!state.isCompanionEnabled()) return;
+    state.openCompanion();
+    openCreateSheet(state);
 }
 
 // ---- panel ------------------------------------------------------------------
@@ -3129,6 +3160,8 @@ const COLOR_COLUMNS: usize = 7;
 /// Auto, Original, then the swatches.
 const COLOR_CHOICES: usize = 2 + companion_roster.Color.SWATCHES.len;
 const SWATCH_SIZE: f32 = 28.0;
+/// Model chips the create sheet lists for one harness.
+const MAX_SHEET_MODELS: usize = 32;
 /// Dice suggestions; the user can type anything.
 const NAME_SUGGESTIONS = [_][]const u8{ "Juniper", "Otto", "Kai", "Pip", "Nova", "Basil", "Fern", "Milo", "Sage", "Hazel", "Indigo", "Rook" };
 const ORIGINAL_SWATCH_FILL = [4]f32{ 0.314, 0.784, 0.471, 1.0 };
@@ -3362,14 +3395,27 @@ fn renderSheetButton(pass: *SheetPass, rect: palette.Rect, label_text: []const u
 // ---- create sheet body --------------------------------------------------------
 
 fn createSheetBody(pass: *SheetPass) void {
+    sheetPreview(pass);
+    pass.y += SHEET_GAP * pass.s;
     pass.label("Name it");
     sheetNameRow(pass);
     pass.y += SHEET_GAP * pass.s;
     pass.label("Pick a look");
     sheetLookGrid(pass);
+    if (pass.sheet().appearance.look == .cubby) {
+        pass.y += SHEET_GAP * pass.s;
+        pass.label("Shape");
+        sheetShapeGrid(pass);
+    }
     pass.y += SHEET_GAP * pass.s;
-    pass.label("Brain");
+    pass.label("Color");
+    sheetColorPicker(pass);
+    pass.y += SHEET_GAP * pass.s;
+    pass.label("Harness");
     sheetBrainChips(pass);
+    pass.y += SHEET_GAP * pass.s;
+    pass.label("Model");
+    sheetModelChips(pass);
     pass.y += SHEET_GAP * pass.s;
     pass.label("How independent?");
     sheetAutonomy(pass);
@@ -3455,13 +3501,42 @@ fn sheetChipRow(pass: *SheetPass, labels: []const []const u8, selected: usize, a
     pass.y = row_y + SHEET_CHIP_H * s;
 }
 
+/// Real harnesses only (R1); the new-chat default is preselected.
 fn sheetBrainChips(pass: *SheetPass) void {
     const companion = &pass.state.companion_controller;
-    var labels: [controller.MAX_BRAIN_PROVIDERS + 1][]const u8 = undefined;
-    labels[0] = "New-chat default";
+    var labels: [controller.MAX_BRAIN_PROVIDERS][]const u8 = undefined;
     const count = companion.brain_provider_count;
-    for (companion.brain_providers[0..count], 1..) |*provider, index| labels[index] = provider.label.slice();
-    sheetChipRow(pass, labels[0 .. count + 1], @min(companion.sheet.brain, count), .sheet_brain);
+    if (count == 0) {
+        sheetNote(pass, "No harness is connected yet. Sign in from Settings → Providers.");
+        return;
+    }
+    for (companion.brain_providers[0..count], 0..) |*provider, index| labels[index] = provider.label.slice();
+    sheetChipRow(pass, labels[0..count], @min(companion.sheet.brain, count - 1), .sheet_brain);
+}
+
+/// The chosen harness's models (the chat composer's catalog), its default
+/// preselected.
+fn sheetModelChips(pass: *SheetPass) void {
+    // Follows the harness chips: no harness listed, no models either.
+    const options = if (pass.state.companion_controller.brain_provider_count > 0) pass.state.companionSheetModelOptions() else &.{};
+    if (options.len == 0) {
+        sheetNote(pass, "Pick a harness to choose its model.");
+        return;
+    }
+    const shown = @min(options.len, MAX_SHEET_MODELS);
+    var labels: [MAX_SHEET_MODELS][]const u8 = undefined;
+    for (options[0..shown], 0..) |option, index| labels[index] = option.label;
+    sheetChipRow(pass, labels[0..shown], @min(pass.sheet().model, shown - 1), .sheet_model);
+}
+
+/// One muted line in the body.
+fn sheetNote(pass: *SheetPass, text: []const u8) void {
+    const s = pass.s;
+    if (pass.mode == .draw) {
+        const chrome = theme.companionChrome();
+        queueText(pass.state, pass.body(pass.frame.x, pass.y, pass.frame.w, 16.0 * s), truncatedText(pass.state, .ui, SHEET_SMALL_FONT * s, pass.frame.w, text), color(chrome.text_subtle), SHEET_SMALL_FONT * s, pass.frame.viewport);
+    }
+    pass.y += 18.0 * s;
 }
 
 // Three equal segments: label plus a one-line description.
@@ -3627,15 +3702,12 @@ fn sheetTabVisible(tab: controller.SheetTab, look: companion_roster.Look) bool {
     return tab != .shape or look == .cubby;
 }
 
-fn editSheetBody(pass: *SheetPass) void {
+/// Live preview and what it is wearing (look, shape, color).
+fn sheetPreview(pass: *SheetPass) void {
     const state = pass.state;
     const s = pass.s;
     const chrome = theme.companionChrome();
-    const sheet = pass.sheet();
-    const appearance = sheet.appearance;
-    if (!sheetTabVisible(sheet.tab, appearance.look)) sheet.tab = .look;
-
-    // Live preview and what it is wearing.
+    const appearance = pass.sheet().appearance;
     const preview = pass.body(pass.frame.x, pass.y, pass.frame.w, SHEET_PREVIEW_H * s);
     pass.y += SHEET_PREVIEW_H * s;
     const color_text: []const u8 = switch (appearance.color) {
@@ -3655,6 +3727,17 @@ fn editSheetBody(pass: *SheetPass) void {
         queueCenteredText(state, pass.body(pass.frame.x, pass.y + 2.0 * s, pass.frame.w, 16.0 * s), caption, color(chrome.text_subtle), SHEET_SMALL_FONT * s, .ui, pass.frame.viewport);
     }
     pass.y += 24.0 * s;
+}
+
+fn editSheetBody(pass: *SheetPass) void {
+    const state = pass.state;
+    const s = pass.s;
+    const chrome = theme.companionChrome();
+    const sheet = pass.sheet();
+    const appearance = sheet.appearance;
+    if (!sheetTabVisible(sheet.tab, appearance.look)) sheet.tab = .look;
+
+    sheetPreview(pass);
 
     // Tab strip, centered: one stop, arrows switch tabs.
     var tabs: [4]controller.SheetTab = undefined;
@@ -3788,7 +3871,7 @@ fn handleSheetPress(state: *runtime.AppState, x: f32, action: controller.HitActi
         else => {},
     }
     const grouped = switch (action) {
-        .sheet_tab, .sheet_look, .sheet_shape, .sheet_color, .sheet_scope, .sheet_brain, .sheet_autonomy => true,
+        .sheet_tab, .sheet_look, .sheet_shape, .sheet_color, .sheet_scope, .sheet_brain, .sheet_model, .sheet_autonomy => true,
         else => false,
     };
     sheet.focus = .{ .action = action, .index = if (grouped) 0 else index, .rect = .{} };
@@ -3829,7 +3912,14 @@ fn activateSheetControl(state: *runtime.AppState, action: controller.HitAction, 
         },
         .sheet_scope => state.setActiveCompanionScope(if (index == 0) .all else .selected),
         .sheet_scope_workspace => state.toggleActiveCompanionScopeWorkspace(index),
-        .sheet_brain => sheet.brain = @min(index, companion.brain_provider_count),
+        .sheet_brain => if (index < companion.brain_provider_count and index != sheet.brain) {
+            sheet.brain = index;
+            // A new harness re-defaults the model.
+            state.resetCompanionSheetModel();
+        },
+        .sheet_model => if (index < state.companionSheetModelOptions().len) {
+            sheet.model = index;
+        },
         .sheet_autonomy => if (index < companion_roster.Autonomy.all.len) {
             sheet.autonomy = companion_roster.Autonomy.all[index];
         },
@@ -3883,7 +3973,8 @@ fn sheetGroupValue(state: *runtime.AppState, action: controller.HitAction) ?stru
         .sheet_shape => .{ .value = @intFromEnum(sheet.appearance.shape), .count = companion_roster.Shape.all.len, .columns = SHAPE_COLUMNS },
         .sheet_color => .{ .value = colorChoiceIndex(sheet.appearance.color) orelse 0, .count = COLOR_CHOICES, .columns = COLOR_COLUMNS },
         .sheet_scope => .{ .value = if (state.companion_roster.activeConst()) |active| @intFromEnum(active.scope) else 0, .count = 2, .columns = 1 },
-        .sheet_brain => .{ .value = sheet.brain, .count = companion.brain_provider_count + 1, .columns = 0 },
+        .sheet_brain => .{ .value = sheet.brain, .count = companion.brain_provider_count, .columns = 0 },
+        .sheet_model => .{ .value = sheet.model, .count = @min(state.companionSheetModelOptions().len, MAX_SHEET_MODELS), .columns = 0 },
         .sheet_autonomy => .{ .value = @intFromEnum(sheet.autonomy), .count = companion_roster.Autonomy.all.len, .columns = 0 },
         .sheet_tab => .{ .value = @intFromEnum(sheet.tab), .count = std.enums.values(controller.SheetTab).len, .columns = 0 },
         else => null,
@@ -5210,7 +5301,9 @@ test "create sheet offers Cubby first and preselected, a name field, brain, and 
     registerHits(&state, geometry);
     const sheet = &state.companion_controller.sheet;
     // Tab order: name, Suggest, looks, brain, autonomy, then Cancel and Create.
-    const expected = [_]controller.HitAction{ .sheet_name_field, .sheet_name_suggest, .sheet_look, .sheet_brain, .sheet_autonomy, .sheet_cancel, .sheet_submit };
+    // Appearance is inline (Cubby adds Shape), then harness and model (none
+    // connected in this test state), then autonomy and the buttons.
+    const expected = [_]controller.HitAction{ .sheet_name_field, .sheet_name_suggest, .sheet_look, .sheet_shape, .sheet_color, .sheet_color_reset, .sheet_autonomy, .sheet_cancel, .sheet_submit };
     try std.testing.expectEqual(expected.len, sheet.stop_count);
     for (expected, sheet.stops[0..sheet.stop_count]) |action, stop| try std.testing.expectEqual(action, stop.action);
     try std.testing.expectEqual(controller.HitAction.sheet_backdrop, state.companion_controller.hitAt(2.0, 2.0).?);
@@ -5238,6 +5331,8 @@ test "create sheet offers Cubby first and preselected, a name field, brain, and 
     try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Cubby"));
     try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Meet Juniper →"));
     try std.testing.expect(!batchHasText(&state.palette_overlay_batch, "Works across"));
+    try std.testing.expect(!batchHasText(&state.palette_overlay_batch, "New-chat default"));
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Harness"));
     try expectBatchInsideWindow(&state.palette_overlay_batch, .{ .w = 1360.0, .h = 860.0 });
 
     // Cancel with companions left just closes the sheet.

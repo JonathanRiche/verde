@@ -281,6 +281,9 @@ pub const SendPromptRequest = struct {
     thread_id: ?[]const u8 = null,
     thread_title: ?[]const u8 = null,
     prompt: []const u8,
+    /// Optional out-of-band system prompt appendix (e.g. workspace context)
+    /// for providers that support system-prompt append natively.
+    system_prompt_append: ?[]const u8 = null,
     /// Verde's id for this turn's prompt (an RFC 4122 uuid). Claude records
     /// it as the user message's uuid so a rewind can fork just before it;
     /// other providers ignore it.

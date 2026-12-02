@@ -400,6 +400,11 @@ pub const AppConfig = struct {
     /// Companions v2 §5: when false, companions set to Auto color render
     /// with their Original palette instead of following the theme.
     companion_match_theme_colors: bool = true,
+    /// Pinned "Companions" row at the top of the sidebar (also hides the
+    /// `verde-companions` workspace from workspace lists when off).
+    companion_sidebar_entry: bool = true,
+    /// "New companion…" / "Open companions" in the command palette.
+    companion_palette_commands: bool = true,
     theme_config: theme.ThemeConfig = .{},
     active_theme: ?[]u8 = null,
     installed_themes: []InstalledTheme = &.{},
@@ -809,6 +814,8 @@ fn writeUiSection(allocator: std.mem.Allocator, object: *std.json.ObjectMap, con
     try ui_object.put(allocator, "workspace_new_tab_pane", .{ .string = @tagName(config.workspace_new_tab_pane) });
     try ui_object.put(allocator, "companion_enabled", .{ .bool = config.companion_enabled });
     try ui_object.put(allocator, "companion_match_theme_colors", .{ .bool = config.companion_match_theme_colors });
+    try ui_object.put(allocator, "companion_sidebar_entry", .{ .bool = config.companion_sidebar_entry });
+    try ui_object.put(allocator, "companion_palette_commands", .{ .bool = config.companion_palette_commands });
 }
 
 fn writeThemeSection(allocator: std.mem.Allocator, object: *std.json.ObjectMap, config: *const AppConfig) !void {
@@ -1643,11 +1650,13 @@ fn applyUiOverrides(config: *AppConfig, ui_value: std.json.Value) void {
             log.warn("ui.companion_enabled must be a boolean when provided", .{});
         }
     }
-    if (ui_value.object.get("companion_match_theme_colors")) |match_value| {
-        if (match_value == .bool) {
-            config.companion_match_theme_colors = match_value.bool;
-        } else {
-            log.warn("ui.companion_match_theme_colors must be a boolean when provided", .{});
+    inline for (.{ "companion_match_theme_colors", "companion_sidebar_entry", "companion_palette_commands" }) |key| {
+        if (ui_value.object.get(key)) |value| {
+            if (value == .bool) {
+                @field(config, key) = value.bool;
+            } else {
+                log.warn("ui." ++ key ++ " must be a boolean when provided", .{});
+            }
         }
     }
 }
@@ -1928,6 +1937,32 @@ test "app config ignores out-of-range ui.font_size" {
     applyAppOverrides(std.testing.allocator, &config, root.value);
 
     try std.testing.expectEqual(theme.DEFAULT_FONT_SIZE, config.font_size);
+}
+
+test "app config companion prefs default on and round trip" {
+    const defaults: AppConfig = .{};
+    try std.testing.expect(defaults.companion_match_theme_colors);
+    try std.testing.expect(defaults.companion_sidebar_entry);
+    try std.testing.expect(defaults.companion_palette_commands);
+    for ([_]bool{ false, true }) |enabled| {
+        var root = try parseTestRoot("{\"ui\":{}}");
+        defer root.deinit();
+        var config: AppConfig = .{};
+        config.companion_match_theme_colors = enabled;
+        config.companion_sidebar_entry = enabled;
+        config.companion_palette_commands = !enabled;
+        try writeUiSection(root.arena.allocator(), &root.value.object, &config);
+        const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, root.value, .{});
+        defer std.testing.allocator.free(encoded);
+        var saved = try parseTestRoot(encoded);
+        defer saved.deinit();
+        var loaded: AppConfig = .{};
+        defer loaded.deinit(std.testing.allocator);
+        applyAppOverrides(std.testing.allocator, &loaded, saved.value);
+        try std.testing.expectEqual(enabled, loaded.companion_match_theme_colors);
+        try std.testing.expectEqual(enabled, loaded.companion_sidebar_entry);
+        try std.testing.expectEqual(!enabled, loaded.companion_palette_commands);
+    }
 }
 
 test "app config reduced motion round trips explicit values" {

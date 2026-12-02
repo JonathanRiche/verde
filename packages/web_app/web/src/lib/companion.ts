@@ -13,7 +13,27 @@ import {
   type CompanionLook, type CompanionState, type CubbyShape,
 } from './companionLooks'
 import { unwrapResult } from './live'
+import { modelOptionsFor } from './models'
 import type { RpcEnvelope } from './types'
+
+/// Real harnesses a companion can run on (no "new-chat default": a companion
+/// always has an explicit provider and model, contract Revision R1).
+export const COMPANION_HARNESSES = ['claude', 'codex', 'cursor', 'opencode', 'pi', 'fx', 'grok', 'antigravity', 'muse'] as const
+export const FALLBACK_HARNESS = 'claude'
+
+export const isHarness = (value: unknown): value is string =>
+  typeof value === 'string' && (COMPANION_HARNESSES as readonly string[]).includes(value)
+
+/// The preselected harness: the user's default new-chat provider when it is a
+/// real harness, else Claude.
+export const defaultHarness = (preferred: string | null | undefined): string =>
+  (isHarness(preferred) ? preferred : FALLBACK_HARNESS)
+
+/// The model the composer would pick for a harness: the first catalog entry
+/// (`catalog` is the live `provider.models.list` result when loaded).
+export function defaultModel(provider: string, catalog?: ReadonlyArray<{ value: string }> | null): string {
+  return (catalog && catalog.length > 0 ? catalog : modelOptionsFor(provider))[0]?.value ?? ''
+}
 
 export type CompanionAutonomy = 'careful' | 'steady' | 'autonomous'
 export type CompanionScope = 'all' | 'selected'
@@ -25,6 +45,8 @@ export const DEFAULT_AUTONOMY: CompanionAutonomy = 'steady'
 export const MAX_COMPANIONS = 8
 export const NAME_MAX_BYTES = 32
 export const ORDERS_MAX_BYTES = 1024
+/// The built-in workspace holding every companion's thread and memory.
+export const COMPANIONS_WORKSPACE_ID = 'verde-companions'
 /// The change-journal topic every companion mutation is published on.
 export const COMPANIONS_TOPIC = 'companions'
 
@@ -227,16 +249,17 @@ export interface CreateCompanionInput {
 }
 
 /// `companion.create` params: a cleaned name, the shape only for Cubby, and
-/// empty optional fields left to the daemon's defaults. Scope is never sent:
-/// a new companion always works across all workspaces.
+/// an explicit harness and model. Scope is never sent: a new companion always
+/// works across all workspaces.
 export function createParams(input: CreateCompanionInput): Record<string, string> {
   const look = parseLook(input.look ?? DEFAULT_LOOK)
   const params: Record<string, string> = { name: cleanCompanionName(input.name), look }
   if (look === 'cubby') params.shape = parseShape(input.shape)
   params.color = parseColor(input.color ?? 'auto')
   params.autonomy = parseAutonomy(input.autonomy)
-  if (input.provider) params.provider = input.provider
-  if (input.provider && input.model) params.model = input.model
+  // Always explicit: the daemon rejects an empty provider or model.
+  params.provider = defaultHarness(input.provider)
+  params.model = (params.provider === input.provider && input.model) || defaultModel(params.provider)
   const orders = clipUtf8((input.orders ?? '').trim(), ORDERS_MAX_BYTES)
   if (orders) params.orders = orders
   return params
@@ -344,6 +367,27 @@ export function scopeSummary(companion: Pick<Companion, 'scope' | 'scope_workspa
   const ids = companion.scope_workspace_ids
   if (ids.length === 1) return `Only ${labelOf(ids[0]!) ?? '1 workspace'}`
   return `${ids.length} workspaces`
+}
+
+// ---- Entry points -----------------------------------------------------------
+
+/// Workspace rows for the sidebar switcher. The `verde-companions` workspace
+/// never gets its own row: the pinned "Companions" entry represents it, and
+/// hiding that entry hides the workspace too.
+export function withoutCompanionsWorkspace<T extends { workspace: { workspace_id: string } }>(rows: readonly T[]): T[] {
+  return rows.filter((row) => row.workspace.workspace_id !== COMPANIONS_WORKSPACE_ID)
+}
+
+export type CompanionPaletteCommand = 'companion.new' | 'companion.open'
+
+/// Palette rows for companions; none when the pref is off. "New companion…"
+/// is disabled at the companion limit.
+export function companionPaletteCommands(enabled: boolean, count: number): Array<{ id: CompanionPaletteCommand; title: string; disabled: boolean }> {
+  if (!enabled) return []
+  return [
+    { id: 'companion.new', title: 'New companion…', disabled: count >= MAX_COMPANIONS },
+    { id: 'companion.open', title: 'Open companions', disabled: false },
+  ]
 }
 
 // ---- Crew ---------------------------------------------------------------

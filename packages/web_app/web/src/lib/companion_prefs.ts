@@ -3,6 +3,8 @@
 /// `match_theme_colors` (default on): when off, companions whose color is
 /// `auto` render with the Original palette. `reduce_motion` (default off):
 /// still poses; the OS reduced-motion setting forces it too (in CSS).
+/// `sidebar_entry` / `palette_commands` (default on): the "Companions" row
+/// pinned at the top of the sidebar and the palette's companion commands.
 /// The daemon's `config.ui.set` has no companion keys, so these live in this
 /// browser's localStorage.
 
@@ -10,6 +12,16 @@ import { createRoot, createSignal } from 'solid-js'
 
 const MATCH_KEY = 'verde.companions.match_theme_colors'
 const MOTION_KEY = 'verde.companions.reduce_motion'
+const SIDEBAR_KEY = 'verde.companions.companion_sidebar_entry'
+const PALETTE_KEY = 'verde.companions.companion_palette_commands'
+
+/// Defaults for every companion pref, in one place for tests and callers.
+export const COMPANION_PREF_DEFAULTS = {
+  match_theme_colors: true,
+  reduce_motion: false,
+  companion_sidebar_entry: true,
+  companion_palette_commands: true,
+} as const
 
 function read(key: string, fallback: boolean): boolean {
   try {
@@ -25,20 +37,23 @@ function write(key: string, value: boolean): void {
 }
 
 function createPrefs() {
-  const [matchThemeColors, setMatch] = createSignal(read(MATCH_KEY, true))
-  const [reduceMotion, setMotion] = createSignal(read(MOTION_KEY, false))
-  if (typeof window !== 'undefined') {
-    // Another tab changed a pref: follow it.
-    window.addEventListener('storage', (event) => {
-      if (event.key === MATCH_KEY) setMatch(read(MATCH_KEY, true))
-      if (event.key === MOTION_KEY) setMotion(read(MOTION_KEY, false))
-    })
+  const pref = (key: string, fallback: boolean) => {
+    const [value, setValue] = createSignal(read(key, fallback))
+    if (typeof window !== 'undefined') {
+      // Another tab changed the pref: follow it.
+      window.addEventListener('storage', (event) => { if (event.key === key) setValue(read(key, fallback)) })
+    }
+    return [value, (next: boolean) => { setValue(next); write(key, next) }] as const
   }
+  const [matchThemeColors, setMatchThemeColors] = pref(MATCH_KEY, COMPANION_PREF_DEFAULTS.match_theme_colors)
+  const [reduceMotion, setReduceMotion] = pref(MOTION_KEY, COMPANION_PREF_DEFAULTS.reduce_motion)
+  const [sidebarEntry, setSidebarEntry] = pref(SIDEBAR_KEY, COMPANION_PREF_DEFAULTS.companion_sidebar_entry)
+  const [paletteCommands, setPaletteCommands] = pref(PALETTE_KEY, COMPANION_PREF_DEFAULTS.companion_palette_commands)
   return {
-    matchThemeColors,
-    reduceMotion,
-    setMatchThemeColors: (value: boolean) => { setMatch(value); write(MATCH_KEY, value) },
-    setReduceMotion: (value: boolean) => { setMotion(value); write(MOTION_KEY, value) },
+    matchThemeColors, setMatchThemeColors,
+    reduceMotion, setReduceMotion,
+    sidebarEntry, setSidebarEntry,
+    paletteCommands, setPaletteCommands,
   }
 }
 

@@ -159,6 +159,9 @@ struct CompanionAppearance: Hashable {
 enum CompanionLookPrefs {
     static let matchThemeKey = "companions.match_theme_colors"
     static let reduceMotionKey = "companions.reduce_motion"
+    /// "Show Companions shortcuts": the workspace-list row and Home's create card (on by default).
+    static let showEntryPointsKey = "companions.show_companion_entry_points"
+    static let showEntryPointsDefault = true
 }
 
 // MARK: - Companion rows
@@ -395,6 +398,7 @@ func companionErrorText(_ code: String?) -> String {
         return "The computer couldn't accept that change. Check the name, brain and standing orders."
     case "invalid_orders"?: return "Standing orders can be up to \(CompanionRow.ordersLimit) bytes."
     case "invalid_provider"?, "invalid_model"?: return "That brain isn't available on the computer right now."
+    case "missing_brain"?: return "Pick a harness and a model for your companion."
     case "companion_busy"?: return "Your companion is working right now. Try again when its current turn finishes."
     case "busy"?: return "Still saving your last change. Try again in a moment."
     case "offline"?: return "Connect to the computer to change your companions."
@@ -879,6 +883,24 @@ func classifyBrainChange(currentProvider: String, newProvider: String, thread: B
     if thread == .noChat { return .rosterOnly }
     if newProvider.isEmpty || newProvider == currentProvider { return .inPlace }
     return thread == .empty ? .switchNow : .handoff
+}
+
+/// R1: the harness a new companion starts with: the new-chat default when it is offered, else
+/// Claude, else the first harness that can run. "" only while nothing has loaded.
+func companionDefaultProvider(current: String?, providers: [ChatChoice]) -> String {
+    let usable = providers.filter(\.enabled)
+    if let current, !current.isEmpty, usable.contains(where: { $0.id == current }) { return current }
+    return usable.first { $0.id == "claude" }?.id ?? usable.first?.id ?? ""
+}
+
+/// R1: a concrete model for a harness, the one its composer would pick: the catalog's selected
+/// model, or the model a "default" choice resolves to (`defaultLabel`), else the first real model.
+/// Falls back to the first entry so a companion never saves an empty model.
+func companionDefaultModel(selection: String?, models: [ChatChoice], defaultLabel: String? = nil) -> String {
+    let real = models.filter { !isDefaultChoice($0.id) }
+    if let selection, !isDefaultChoice(selection), models.isEmpty || models.contains(where: { $0.id == selection }) { return selection }
+    if let defaultLabel, let named = real.first(where: { $0.label == defaultLabel }) { return named.id }
+    return real.first { $0.enabled }?.id ?? real.first?.id ?? models.first?.id ?? ""
 }
 
 /// "Claude · Opus 5.5 · High"; defaults are left out.

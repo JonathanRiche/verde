@@ -153,20 +153,26 @@ test "create validates locally, sends only given fields and shows the new compan
     var f = try Fixture.init(all_scopes);
     defer f.deinit();
     try loaded(&f);
-    try eql("invalid_look", (try f.receipt(try f.intent("companion_create", .{ .name = "Fern", .look = "dragon" }))).@"error".?.code);
-    try eql("invalid_shape", (try f.receipt(try f.intent("companion_create", .{ .name = "Fern", .shape = "star" }))).@"error".?.code);
-    try eql("invalid_color", (try f.receipt(try f.intent("companion_create", .{ .name = "Fern", .color = "#abc" }))).@"error".?.code);
-    try eql("invalid_name", (try f.receipt(try f.intent("companion_create", .{ .name = "   " }))).@"error".?.code);
-    try eql("duplicate_name", (try f.receipt(try f.intent("companion_create", .{ .name = "wREN" }))).@"error".?.code);
-    try eql("invalid_autonomy", (try f.receipt(try f.intent("companion_create", .{ .name = "Fern", .autonomy = "wild" }))).@"error".?.code);
+    try eql("invalid_look", (try f.receipt(try f.intent("companion_create", .{ .name = "Fern", .provider = "claude", .model = "opus", .look = "dragon" }))).@"error".?.code);
+    try eql("invalid_shape", (try f.receipt(try f.intent("companion_create", .{ .name = "Fern", .provider = "claude", .model = "opus", .shape = "star" }))).@"error".?.code);
+    try eql("invalid_color", (try f.receipt(try f.intent("companion_create", .{ .name = "Fern", .provider = "claude", .model = "opus", .color = "#abc" }))).@"error".?.code);
+    try eql("invalid_name", (try f.receipt(try f.intent("companion_create", .{ .name = "   ", .provider = "claude", .model = "opus" }))).@"error".?.code);
+    try eql("duplicate_name", (try f.receipt(try f.intent("companion_create", .{ .name = "wREN", .provider = "claude", .model = "opus" }))).@"error".?.code);
+    try eql("invalid_autonomy", (try f.receipt(try f.intent("companion_create", .{ .name = "Fern", .provider = "claude", .model = "opus", .autonomy = "wild" }))).@"error".?.code);
+    try eql("invalid_params", (try f.receipt(try f.intent("companion_create", .{ .name = "Fern", .provider = "", .model = "opus" }))).@"error".?.code);
+    try eql("invalid_params", (try f.receipt(try f.intent("companion_create", .{ .name = "Fern", .provider = "claude", .model = "  " }))).@"error".?.code);
+    // A missing provider/model is not a valid event at all.
+    try std.testing.expectError(error.InvalidArgument, f.intent("companion_create", .{ .name = "Fern" }));
     try expect(f.pending("companion.create") == 0);
-    const id = try f.intent("companion_create", .{ .name = " Fern ", .look = "cubby", .shape = "heart", .color = "#00FF7F" });
+    const id = try f.intent("companion_create", .{ .name = " Fern ", .provider = "claude", .model = "opus", .look = "cubby", .shape = "heart", .color = "#00FF7F" });
     try eql("pending", (try f.receipt(id)).state);
     try expect(p.yes(p.get(try f.view(), "saving")));
     const sent = try f.params("companion.create");
     try eql("Fern", p.s(sent, "name"));
     try eql("heart", p.s(sent, "shape"));
     try eql("#00ff7f", p.s(sent, "color"));
+    try eql("claude", p.s(sent, "provider"));
+    try eql("opus", p.s(sent, "model"));
     try expect(p.get(sent, "autonomy") == .null);
     try expect(p.get(sent, "scope") == .null);
     _ = try f.reply("companion.create", "{\"revision\":5,\"companion\":{\"id\":\"cmp_c\",\"name\":\"Fern\",\"look\":\"cubby\",\"shape\":\"heart\",\"color\":\"#00ff7f\",\"scope\":\"all\",\"autonomy\":\"steady\",\"thread_id\":\"tc\",\"sort_index\":3}}");
@@ -189,7 +195,7 @@ test "create refuses a ninth companion" {
     for (0..companion.MAX_COMPANIONS) |i| try list.print(f.a(), "{s}{{\"id\":\"c{d}\",\"name\":\"N{d}\",\"sort_index\":{d}}}", .{ if (i == 0) "" else ",", i, i, i });
     try list.appendSlice(f.a(), "]}");
     _ = try f.reply("companion.list", list.items);
-    try eql("too_many_companions", (try f.receipt(try f.intent("companion_create", .{ .name = "Extra" }))).@"error".?.code);
+    try eql("too_many_companions", (try f.receipt(try f.intent("companion_create", .{ .name = "Extra", .provider = "claude", .model = "opus" }))).@"error".?.code);
 }
 
 test "update sends the revision; a stale one fails and re-reads the list" {
@@ -256,6 +262,25 @@ test "new conversation swaps in the fresh thread; a busy companion keeps its old
     try eql("tb2", p.s(rows[1], "thread_id"));
     try eql("verde-companions", p.s(rows[1], "workspace_id"));
     try expect(p.num(p.get(try f.view(), "revision")).? == 5);
+}
+
+test "provider and model can change but never be cleared; brain switch always carries a model" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try loaded(&f);
+    try eql("invalid_params", (try f.receipt(try f.intent("companion_update", .{ .id = "cmp_b", .model = "" }))).@"error".?.code);
+    try eql("invalid_params", (try f.receipt(try f.intent("companion_update", .{ .id = "cmp_b", .provider = " " }))).@"error".?.code);
+    try expect(f.pending("companion.update") == 0);
+    try eql("invalid_params", (try f.receipt(try f.intent("companion_brain_switch", .{ .companion_id = "cmp_b", .provider = "codex", .model = "" }))).@"error".?.code);
+    try std.testing.expectError(error.InvalidArgument, f.intent("companion_brain_switch", .{ .companion_id = "cmp_b", .provider = "codex" }));
+    try expect(f.pending("companion.brain.switch") == 0);
+    const id = try f.intent("companion_brain_switch", .{ .companion_id = "cmp_b", .provider = "codex", .model = "gpt-5" });
+    const sent = try f.params("companion.brain.switch");
+    try eql("codex", p.s(sent, "provider"));
+    try eql("gpt-5", p.s(sent, "model"));
+    _ = try f.fail("companion.brain.switch", "invalid_params");
+    try eql("invalid_params", (try f.receipt(id)).@"error".?.code);
+    try eql("failed", p.s(p.get(try f.view(), "brain_switch"), "status"));
 }
 
 test "selected scope needs at least one workspace" {

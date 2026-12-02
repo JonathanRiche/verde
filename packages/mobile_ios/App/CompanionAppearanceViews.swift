@@ -81,6 +81,15 @@ struct CubbyShapeGrid: View {
     }
 }
 
+/// The chosen color as one line: "Auto · follows theme", "Original" or the swatch name.
+func companionColorChoiceLabel(_ color: CompanionColorChoice, matchTheme: Bool) -> String {
+    switch color {
+    case .auto: return matchTheme ? "Auto · follows theme" : "Auto · Original (theme matching off)"
+    case .original: return "Original"
+    case .hex(let value): return companionSwatchName(value) == value ? "Custom \(value)" : companionSwatchName(value)
+    }
+}
+
 /// Auto, Original, the 12 swatches and Reset.
 struct CompanionColorPicker: View {
     @Binding var color: CompanionColorChoice
@@ -88,10 +97,12 @@ struct CompanionColorPicker: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
+            Text(companionColorChoiceLabel(color, matchTheme: matchTheme)).font(VerdeTheme.ui(14, bold: true))
+                .accessibilityLabel("Color: " + companionColorChoiceLabel(color, matchTheme: matchTheme))
             Text("Auto follows your theme\(matchTheme ? "" : " (theme matching is off in Settings, so Auto uses Original)"). Original keeps Verde's colors.")
                 .font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.subtle)
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 7), spacing: 8) {
-                swatch(.auto, label: "Auto, follows your theme. Default") {
+                swatch(.auto, label: "Auto · follows theme, default") {
                     Circle().fill(AngularGradient(colors: [VerdeTheme.accent, VerdeTheme.warning, VerdeTheme.danger, Color(hex: 0x5aa9ff), VerdeTheme.accent],
                                                   center: .center))
                         .overlay(Text("A").font(.system(size: 11, weight: .heavy)).foregroundStyle(.white).shadow(radius: 1))
@@ -251,14 +262,37 @@ struct CompanionCreateView: View {
     @State private var appearance = CompanionAppearance()
     @State private var name = ""
     @State private var autonomy = CompanionAutonomy.steady
+    /// R1: always a real harness and a concrete model, never a "default" brain.
     @State private var provider = ""
-    @State private var providers: [ChatChoice] = []
+    @State private var modelID = ""
+    @State private var manage: ManageModel?
+    /// The workspace whose New chat catalog lists harnesses and models.
+    @State private var catalogWorkspace: String?
+    @State private var catalogLoaded = false
     @State private var error: String?
     @State private var working = false
     @Environment(\.dismiss) private var dismiss
     @AppStorage(CompanionLookPrefs.matchThemeKey) private var matchTheme = true
 
     private var cleanName: String { cleanCompanionName(name) }
+
+    /// The New chat view for the catalog workspace.
+    private var newChat: ManageNewChat? {
+        guard let chat = manage?.view?.new_chat, chat.workspace_id == catalogWorkspace else { return nil }
+        return chat
+    }
+    private var providers: [ChatChoice] { (newChat?.providers ?? []).filter(\.enabled) }
+    /// The chosen harness's models, from the same catalog the composer uses.
+    private var models: [ChatChoice] {
+        guard let chat = newChat, chat.selection.provider == provider else { return [] }
+        return chat.catalogs.models
+    }
+    /// The harness's own default model, as its composer would pick it.
+    private var harnessDefaultModel: String {
+        companionDefaultModel(selection: newChat?.selection.model, models: models, defaultLabel: newChat?.catalogs.default_model_label)
+    }
+    /// Re-defaults the model when the catalog for the chosen harness arrives or changes.
+    private var catalogKey: String { provider + "|" + models.map(\.id).joined(separator: ",") }
 
     var body: some View {
         Form {
@@ -267,18 +301,16 @@ struct CompanionCreateView: View {
                     CompanionAvatar(appearance: appearance, state: .thinking, width: 110,
                                     label: cleanName.isEmpty ? "Preview" : cleanName, badges: false)
                         .padding(.vertical, 8)
-                    Text("\(appearance.look.label)\(appearance.look == .cubby ? " · " + appearance.shape.label : "") · works across all your workspaces")
+                    Text(companionAppearanceCaption(appearance, matchTheme: matchTheme) + " · works across all your workspaces")
                         .font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.subtle).multilineTextAlignment(.center)
                 }
                 .frame(maxWidth: .infinity)
             }
-            TitledSection("Pick a look") {
-                CompanionLookGrid(appearance: $appearance)
-                if appearance.look == .cubby {
-                    DisclosureGroup("Shape: \(appearance.shape.label)") { CubbyShapeGrid(appearance: $appearance) }
-                        .accessibilityIdentifier("companion-create-shape")
-                }
+            TitledSection("Pick a look") { CompanionLookGrid(appearance: $appearance) }
+            if appearance.look == .cubby {
+                TitledSection("Shape") { CubbyShapeGrid(appearance: $appearance) }
             }
+            TitledSection("Color") { CompanionColorPicker(color: $appearance.color, matchTheme: matchTheme) }
             Section {
                 HStack {
                     TextField("Name", text: $name).textInputAutocapitalization(.words).submitLabel(.done)
@@ -292,12 +324,7 @@ struct CompanionCreateView: View {
             } header: { SectionTitle("Name it") } footer: {
                 Text("This is the name everyone sees. \(appearance.look.label) is just the costume.")
             }
-            Section {
-                Picker("Brain", selection: $provider) {
-                    Text("Default brain").tag("")
-                    ForEach(providers, id: \.id) { choice in Text(choice.label).tag(choice.id) }
-                }
-            } header: { SectionTitle("Brain") } footer: { Text("Change the model and effort later in Settings › Brain.") }
+            brainSection
             TitledSection("How independent?") { CompanionAutonomyPicker(autonomy: $autonomy) }
             if let error {
                 Text(error).foregroundStyle(VerdeTheme.warning).textSelection(.enabled)
@@ -309,7 +336,7 @@ struct CompanionCreateView: View {
                     if working { ProgressView() } else { Text(cleanName.isEmpty ? "Meet your companion" : "Meet \(cleanName)") }
                 }
                 .buttonStyle(PrimaryButtonStyle())
-                .disabled(working || cleanName.isEmpty)
+                .disabled(working || cleanName.isEmpty || provider.isEmpty || modelID.isEmpty)
                 .keyboardShortcut(.defaultAction)
                 .accessibilityIdentifier("companion-create")
                 .listRowBackground(Color.clear)
@@ -319,26 +346,72 @@ struct CompanionCreateView: View {
         .scrollContentBackground(.hidden)
         .background(VerdeTheme.background)
         .onChange(of: name) { _, value in let clipped = utf8Prefix(value, CompanionRow.nameLimit); if clipped != value { name = clipped } }
+        .onChange(of: catalogKey) { _, _ in
+            if modelID.isEmpty || !models.contains(where: { $0.id == modelID }) { modelID = harnessDefaultModel }
+        }
         .task {
             if name.isEmpty { name = suggestCompanionName(taken: model.list) }
-            await loadProviders()
+            await loadCatalog()
         }
     }
 
-    /// The host's providers, as New chat offers them.
-    private func loadProviders() async {
+    /// Harness, then that harness's models. No "default" entries: R1.
+    @ViewBuilder private var brainSection: some View {
+        Section {
+            if providers.isEmpty {
+                if catalogLoaded && catalogWorkspace == nil {
+                    Text("Add a workspace on the computer to choose your companion's brain.").foregroundStyle(VerdeTheme.muted)
+                } else {
+                    ProgressView("Loading harnesses…")
+                }
+            } else {
+                Picker("Harness", selection: Binding(get: { provider }, set: { id in Task { await pickProvider(id) } })) {
+                    ForEach(providers, id: \.id) { choice in Text(choice.label).tag(choice.id) }
+                }
+                .accessibilityIdentifier("companion-create-harness")
+                let real = models.filter { !isDefaultChoice($0.id) }
+                if real.isEmpty && models.isEmpty {
+                    ProgressView("Loading models…")
+                } else {
+                    Picker("Model", selection: $modelID) {
+                        ForEach(real.isEmpty ? models : real, id: \.id) { choice in
+                            Text(choice.label + (choice.favorite ? " ★" : "")).tag(choice.id)
+                        }
+                    }
+                    .accessibilityIdentifier("companion-create-model")
+                }
+            }
+        } header: { SectionTitle("Brain") } footer: { Text("Effort and speed can be changed later in Settings › Brain.") }
+    }
+
+    /// The host's harnesses as New chat offers them, preselecting the new-chat default (else Claude).
+    private func loadCatalog() async {
+        defer { catalogLoaded = true }
         guard let home = mostRecentOpenWorkspace(browse.state.workspaces?.items ?? [])?.workspace_id else { return }
-        let manage = ManageModel(browse: browse)
-        await manage.start()
-        await manage.select(home)
-        providers = (manage.view?.new_chat.providers ?? []).filter(\.enabled)
+        let next = ManageModel(browse: browse)
+        await next.start()
+        manage = next
+        catalogWorkspace = home
+        await next.select(home)
+        let chosen = companionDefaultProvider(current: newChat?.selection.provider, providers: providers)
+        guard !chosen.isEmpty else { return }
+        await pickProvider(chosen)
+    }
+
+    /// A new harness re-defaults the model to that harness's default.
+    private func pickProvider(_ id: String) async {
+        guard let manage, let home = catalogWorkspace else { return }
+        provider = id
+        modelID = ""
+        if newChat?.selection.provider != id { await manage.select(home, ChatSelection(provider: id)) }
+        if provider == id { modelID = harnessDefaultModel }
     }
 
     private func create() async {
         error = nil
         working = true
         defer { working = false }
-        let draft = CompanionDraft(name: name, appearance: appearance, autonomy: autonomy, provider: provider)
+        let draft = CompanionDraft(name: name, appearance: appearance, autonomy: autonomy, provider: provider, model: modelID)
         if let failure = await model.create(draft) { error = failure; return }
         done()
         if !firstRun { dismiss() }
@@ -364,17 +437,20 @@ struct CompanionCreateSheet: View {
 
 /// The two global companion preferences (Settings › Appearance › Companions).
 struct CompanionAppearancePrefsSection: View {
+    @AppStorage(CompanionLookPrefs.showEntryPointsKey) private var showShortcuts = CompanionLookPrefs.showEntryPointsDefault
     @AppStorage(CompanionLookPrefs.matchThemeKey) private var matchTheme = true
     @AppStorage(CompanionLookPrefs.reduceMotionKey) private var reduceMotion = false
 
     var body: some View {
         Section {
+            Toggle("Show Companions shortcuts", isOn: $showShortcuts)
+                .accessibilityIdentifier("companions-show-shortcuts")
             Toggle("Match companion colors to theme", isOn: $matchTheme)
                 .accessibilityIdentifier("companions-match-theme")
             Toggle("Reduce companion motion", isOn: $reduceMotion)
                 .accessibilityIdentifier("companions-reduce-motion")
         } header: { SectionTitle("Companions") } footer: {
-            Text("When matching is on, companions set to Auto recolor with your theme; when off they use their Original colors unless you set a color. Reduce motion shows still poses, and also follows Reduce Motion in iOS Accessibility settings.")
+            Text("Shortcuts are the Companions row in your workspace list and the create card on Home; the bubble stays either way. When matching is on, companions set to Auto recolor with your theme; when off they use their Original colors unless you set a color. Reduce motion shows still poses, and also follows Reduce Motion in iOS Accessibility settings.")
                 .font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted)
         }
     }

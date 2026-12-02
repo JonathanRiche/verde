@@ -76,8 +76,10 @@ fn encode(a: A, value: anytype) Error![]const u8 {
     return bytes;
 }
 
+/// `language` is a lowercase file extension (`zig`, `py`, `tsx`, ...) or a
+/// language name; anything the desktop file viewer leaves plain returns no spans.
 pub fn highlight(a: A, text: []const u8, language: []const u8) Error!Highlight {
-    const lang: syntax.Language = if (eq(language, "js") or eq(language, "javascript")) .javascript else if (eq(language, "ts") or eq(language, "typescript")) .typescript else if (eq(language, "jsx")) .jsx else if (eq(language, "tsx")) .tsx else if (eq(language, "json")) .json else return .{ .spans = &.{} };
+    const lang: syntax.Language = if (eq(language, "javascript")) .javascript else if (eq(language, "typescript")) .typescript else syntax.languageForExtension(language) orelse return .{ .spans = &.{} };
     // Parse the entire code block so multiline comments and strings keep context.
     const tokens = try syntax.tokenizeLine(a, lang, text);
     var spans: std.ArrayList(Span) = .empty;

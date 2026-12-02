@@ -509,15 +509,17 @@ fn normalizeOrders(raw: []const u8) Failure![]const u8 {
     return raw;
 }
 
-/// Shape only. The caller checks the provider against its harness list.
+/// Required and non-empty (contract R1: a companion always has an explicit
+/// brain). Shape only; the caller checks it against its harness list.
 fn normalizeProvider(raw: []const u8) Failure![]const u8 {
-    if (raw.len > MAX_PROVIDER_BYTES) return error.InvalidParams;
+    if (raw.len == 0 or raw.len > MAX_PROVIDER_BYTES) return error.InvalidParams;
     for (raw) |byte| if (!(std.ascii.isLower(byte) or std.ascii.isDigit(byte) or byte == '_')) return error.InvalidParams;
     return raw;
 }
 
+/// Required and non-empty, like the provider.
 fn normalizeModel(raw: []const u8) Failure![]const u8 {
-    if (raw.len > MAX_MODEL_BYTES or !std.unicode.utf8ValidateSlice(raw) or hasControl(raw)) return error.InvalidParams;
+    if (raw.len == 0 or raw.len > MAX_MODEL_BYTES or !std.unicode.utf8ValidateSlice(raw) or hasControl(raw)) return error.InvalidParams;
     return raw;
 }
 
@@ -559,8 +561,8 @@ pub fn validateCreate(conn: zqlite.Conn, arena: std.mem.Allocator, params: Creat
         .shape = if (params.shape) |raw| try normalizeShape(raw) else "cube",
         .color = if (params.color) |raw| try normalizeColor(arena, raw) else "auto",
         .autonomy = if (params.autonomy) |raw| try normalizeAutonomy(raw) else "steady",
-        .provider = if (params.provider) |raw| try normalizeProvider(raw) else "",
-        .model = if (params.model) |raw| try normalizeModel(raw) else "",
+        .provider = try normalizeProvider(params.provider orelse ""),
+        .model = try normalizeModel(params.model orelse ""),
         .orders = if (params.orders) |raw| try normalizeOrders(raw) else "",
     };
     if (try companionCount(conn) >= MAX_COMPANIONS) return error.TooManyCompanions;
@@ -649,10 +651,12 @@ pub fn setActive(conn: zqlite.Conn, id: []const u8) !i64 {
 
 /// Saves the brain a companion's brain switch moved to. Returns the new
 /// revision, or null when the companion is gone.
-pub fn setBrain(conn: zqlite.Conn, id: []const u8, provider: []const u8, model: ?[]const u8, now_ms: i64) !?i64 {
+pub fn setBrain(conn: zqlite.Conn, id: []const u8, provider: []const u8, model: []const u8, now_ms: i64) !?i64 {
+    _ = try normalizeProvider(provider);
+    _ = try normalizeModel(model);
     try conn.execNoArgs("begin immediate");
     errdefer conn.rollback();
-    try conn.exec("update companions set provider=?,model=?,updated_at_ms=? where id=?", .{ provider, model orelse "", now_ms, id });
+    try conn.exec("update companions set provider=?,model=?,updated_at_ms=? where id=?", .{ provider, model, now_ms, id });
     if (conn.changes() == 0) {
         conn.rollback();
         return null;
@@ -663,13 +667,6 @@ pub fn setBrain(conn: zqlite.Conn, id: []const u8, provider: []const u8, model: 
 }
 
 // ---- create / delete with the store -----------------------------------------
-
-/// Brain for the companion's new thread, resolved by the caller from the
-/// companion's provider/model or the new-chat defaults.
-pub const ThreadBrain = struct {
-    provider: []const u8,
-    model: ?[]const u8 = null,
-};
 
 pub const Created = struct {
     revision: i64,
@@ -762,7 +759,6 @@ pub fn create(
     arena: std.mem.Allocator,
     pref_path: []const u8,
     params: CreateParams,
-    brain: ThreadBrain,
     now_ms: i64,
 ) !Created {
     const conn = store.conn;
@@ -784,9 +780,9 @@ pub fn create(
         .thread = .{
             .local_thread_id = thread_id,
             .title = value.name,
-            .provider = brain.provider,
+            .provider = value.provider,
             .harness = "local_cli",
-            .model_ref = brain.model,
+            .model_ref = value.model,
             .cwd = try memoryDirAlloc(arena, pref_path, id),
             .last_activity_at = @divTrunc(now_ms, std.time.ms_per_s),
         },
@@ -875,7 +871,6 @@ pub fn newConversation(
     arena: std.mem.Allocator,
     pref_path: []const u8,
     id: []const u8,
-    brain: ThreadBrain,
     now_ms: i64,
 ) !Created {
     const conn = store.conn;
@@ -909,9 +904,9 @@ pub fn newConversation(
         .thread = .{
             .local_thread_id = thread_id,
             .title = companion.name,
-            .provider = brain.provider,
+            .provider = companion.provider,
             .harness = "local_cli",
-            .model_ref = brain.model,
+            .model_ref = companion.model,
             .cwd = memory_dir,
             .last_activity_at = @divTrunc(now_ms, std.time.ms_per_s),
         },
@@ -1187,7 +1182,10 @@ const TestEnv = struct {
     }
 
     fn create(self: *TestEnv, params: CreateParams) !Created {
-        return companions_create(&self.store, std.testing.io, self.arena(), self.pref, params, .{ .provider = "codex" }, 1_000);
+        var with_brain = params;
+        if (with_brain.provider == null) with_brain.provider = "codex";
+        if (with_brain.model == null) with_brain.model = "gpt-5";
+        return companions_create(&self.store, std.testing.io, self.arena(), self.pref, with_brain, 1_000);
     }
 
     fn addWorkspace(self: *TestEnv, id: []const u8) !void {
@@ -1280,7 +1278,8 @@ test "companion create applies defaults, makes the thread, folder and active id"
     try std.testing.expectEqualStrings("auto", companion.color);
     try std.testing.expectEqualStrings("all", companion.scope);
     try std.testing.expectEqualStrings("steady", companion.autonomy);
-    try std.testing.expectEqualStrings("", companion.provider);
+    try std.testing.expectEqualStrings("codex", companion.provider);
+    try std.testing.expectEqualStrings("gpt-5", companion.model);
     try std.testing.expectEqual(@as(usize, 0), companion.scope_workspace_ids.len);
     try std.testing.expect(std.mem.startsWith(u8, companion.id, "cmp_"));
     try std.testing.expectEqual(@as(i64, 0), companion.sort_index);
@@ -1326,6 +1325,10 @@ test "companion validation rejects bad names, enums, colors and a ninth companio
     try std.testing.expectError(error.InvalidParams, env.create(.{ .name = "A", .autonomy = "wild" }));
     try std.testing.expectError(error.InvalidParams, env.create(.{ .name = "A", .orders = "x" ** 1025 }));
     try std.testing.expectError(error.InvalidName, parseCreate(.{ .object = .empty }));
+    // R1: an explicit brain is required; no "new-chat default".
+    try std.testing.expectError(error.InvalidParams, env.create(.{ .name = "A", .provider = "" }));
+    try std.testing.expectError(error.InvalidParams, env.create(.{ .name = "A", .model = "" }));
+    try std.testing.expectError(error.InvalidParams, companions_create(&env.store, std.testing.io, env.arena(), env.pref, .{ .name = "A" }, 1_000));
     // Nothing was written by the failures.
     try std.testing.expectEqual(@as(i64, 0), try revision(env.store.conn));
     try std.testing.expect(!env.exists(DIR_NAME ++ "/journal"));
@@ -1363,12 +1366,18 @@ test "companion update edits fields and rejects stale revisions and duplicate na
     try std.testing.expectError(error.DuplicateName, update(conn, env.arena(), .{ .id = a.id, .name = "otto" }, 3_000));
     try std.testing.expectError(error.NotFound, update(conn, env.arena(), .{ .id = "cmp_missing" }, 3_000));
     try std.testing.expectError(error.InvalidLook, update(conn, env.arena(), .{ .id = a.id, .look = "mochi" }, 3_000));
-    try std.testing.expectEqual(before + 1, try revision(conn));
+    try std.testing.expectError(error.InvalidParams, update(conn, env.arena(), .{ .id = a.id, .provider = "" }, 3_000));
+    try std.testing.expectError(error.InvalidParams, update(conn, env.arena(), .{ .id = a.id, .model = "" }, 3_000));
+    const rebrained = try update(conn, env.arena(), .{ .id = a.id, .revision = before + 1, .provider = "claude", .model = "opus" }, 3_000);
+    try std.testing.expectEqualStrings("claude", rebrained.companion.provider);
+    try std.testing.expectEqualStrings("opus", rebrained.companion.model);
+    try std.testing.expectError(error.InvalidParams, setBrain(conn, a.id, "claude", "", 3_000));
+    try std.testing.expectEqual(before + 2, try revision(conn));
     try std.testing.expectEqualStrings("June", (try find(conn, env.arena(), a.id)).?.name);
 
     try std.testing.expectError(error.NotFound, setActive(conn, "cmp_missing"));
     const other = (try list(conn, env.arena())).companions[0];
-    try std.testing.expectEqual(before + 2, try setActive(conn, other.id));
+    try std.testing.expectEqual(before + 3, try setActive(conn, other.id));
     try std.testing.expectEqualStrings(other.id, (try list(conn, env.arena())).active_id);
 }
 
@@ -1447,10 +1456,10 @@ test "companion new conversation archives the old thread and delete removes both
     const a = (try env.create(.{ .name = "Juniper" })).companion;
     try std.testing.expectEqualStrings(HOME_WORKSPACE_ID, a.workspace_id);
     try recordHandoff(conn, a.id, "Codex", "Claude", "", 2);
-    try std.testing.expectError(error.NotFound, newConversation(&env.store, std.testing.io, env.arena(), env.pref, "cmp_missing", .{ .provider = "codex" }, 5_000));
+    try std.testing.expectError(error.NotFound, newConversation(&env.store, std.testing.io, env.arena(), env.pref, "cmp_missing", 5_000));
 
     try insertTestSchedule(conn, "s-check-in", "ws", a.thread_id, a.thread_id);
-    const fresh = try newConversation(&env.store, std.testing.io, env.arena(), env.pref, a.id, .{ .provider = "claude" }, 5_000);
+    const fresh = try newConversation(&env.store, std.testing.io, env.arena(), env.pref, a.id, 5_000);
     // The routine follows the companion to its new conversation.
     try std.testing.expectEqual(@as(i64, 1), try countRows(conn, "select count(*) from schedules where id='s-check-in' and parent_thread_id=? and target_json like '%' || ? || '%'", .{ fresh.companion.thread_id, fresh.companion.thread_id }));
     try std.testing.expect(!std.mem.eql(u8, a.thread_id, fresh.companion.thread_id));
