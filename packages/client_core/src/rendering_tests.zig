@@ -169,6 +169,12 @@ test "highlight covers the languages the desktop file viewer colors" {
     const a = arena.allocator();
     const zig_spans = (try rendering.highlight(a, "const std = @import(\"std\"); // hi", "zig")).spans;
     try expect(hasKind(zig_spans, "keyword") and hasKind(zig_spans, "string") and hasKind(zig_spans, "comment"));
+    // Line-based languages stop a comment at its newline instead of coloring the rest of the file.
+    const file = "//! module doc\nconst std = @import(\"std\");\n";
+    const file_spans = (try rendering.highlight(a, file, "zig")).spans;
+    try expect(file_spans.len > 1 and file_spans[0].end == "//! module doc".len);
+    try expect(hasKind(file_spans, "keyword") and hasKind(file_spans, "string"));
+    for (file_spans) |span| try expect(span.end <= file.len);
     const py_spans = (try rendering.highlight(a, "x = \"s\"  # note\n", "py")).spans;
     try expect(hasKind(py_spans, "string"));
     try expect((try rendering.highlight(a, "const x = 1;", "javascript")).spans.len > 0);

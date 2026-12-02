@@ -80,17 +80,36 @@ fn encode(a: A, value: anytype) Error![]const u8 {
 /// language name; anything the desktop file viewer leaves plain returns no spans.
 pub fn highlight(a: A, text: []const u8, language: []const u8) Error!Highlight {
     const lang: syntax.Language = if (eq(language, "javascript")) .javascript else if (eq(language, "typescript")) .typescript else syntax.languageForExtension(language) orelse return .{ .spans = &.{} };
-    // Parse the entire code block so multiline comments and strings keep context.
-    const tokens = try syntax.tokenizeLine(a, lang, text);
+    var tokenizer: syntax.Tokenizer = .init(lang);
+    defer tokenizer.deinit();
     var spans: std.ArrayList(Span) = .empty;
-    var offset: usize = 0;
+    if (tokenizer.tree_sitter != null) {
+        // Tree-sitter parses the entire block so multiline comments and strings keep context.
+        try appendSpans(a, &spans, text, 0, try tokenizer.tokenizeLine(a, text));
+    } else {
+        // The heuristic tokenizer is line-based: one `//` would otherwise color the rest of
+        // the file as a comment. Long lines (minified code) stay plain, as on desktop.
+        var start: usize = 0;
+        while (start < text.len) {
+            const end = std.mem.indexOfScalarPos(u8, text, start, '\n') orelse text.len;
+            if (end - start <= MAX_HIGHLIGHT_LINE) try appendSpans(a, &spans, text, start, try tokenizer.tokenizeLine(a, text[start..end]));
+            start = end + 1;
+        }
+    }
+    return .{ .spans = try spans.toOwnedSlice(a) };
+}
+
+/// Lines longer than this are not highlighted by the line-based tokenizer.
+const MAX_HIGHLIGHT_LINE: usize = 1000;
+
+fn appendSpans(a: A, spans: *std.ArrayList(Span), text: []const u8, base: usize, tokens: []const syntax.Token) Error!void {
+    var offset = base;
     for (tokens) |token| {
         const end = offset + token.text.len;
         if (token.kind != .plain and boundary(text, offset) and boundary(text, end))
             try spans.append(a, .{ .start = offset, .end = end, .kind = @tagName(token.kind) });
         offset = end;
     }
-    return .{ .spans = try spans.toOwnedSlice(a) };
 }
 
 pub fn boundary(text: []const u8, offset: usize) bool {
