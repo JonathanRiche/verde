@@ -1449,6 +1449,8 @@ pub fn query(a: A, state: *const h.State, selector: []const u8) E!?V {
     // Saved rows and live turn rows meet only here, so transcript subagents join the host's links here.
     var agents = @import("orchestration.zig").view(state, t.workspace_id, t.id);
     agents.subagents = try subagents(a, background.rows);
+    // Saved rows can keep a stale running status after a turn ends; only the live turn waits on them.
+    if (active(t)) try @import("orchestration.zig").countRunningSubagents(a, &agents);
     return try value(a, m.ThreadView{ .orchestration = agents, .thread = try summary(a, t, state.wall_time_ms), .rows = background.rows, .page = .{ .has_older = t.cursor != null, .cursor = t.cursor, .loading = t.loading }, .turn = turn, .approval = t.approval, .usage = usage_, .stale = state.stale, .@"error" = t.@"error", .background_tasks = background.running });
 }
 /// Provider subagents in the transcript, as desktop's Agents panel collects them

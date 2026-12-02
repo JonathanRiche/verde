@@ -839,7 +839,10 @@ test "the thread view lists transcript subagents from saved and live rows, newes
     } });
     const view = try std.json.parseFromValueLeaky(wire.Query(m.ThreadView), f.a(), try f.query("thread"), .{ .ignore_unknown_fields = true });
     const agents = view.data.?.orchestration.?;
-    try expect(agents.links.len == 0 and agents.waiting_count == 0);
+    // The live turn waits on its one running subagent, as desktop's agents bar counts it.
+    try expect(agents.links.len == 0 and agents.waiting_count == 1 and agents.working_count == 1);
+    try eql("Waiting on 1 agent", agents.title);
+    try eql("1 working", agents.summary);
     const list = agents.subagents;
     try expect(list.len == 4);
     // Live rows are newest; the live update of agent-1 replaces its saved row.

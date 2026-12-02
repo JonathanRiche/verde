@@ -131,6 +131,22 @@ pub fn project(a: std.mem.Allocator, result: std.json.Value, ws: []const u8, cat
         try add(m.LinkedAgent, a, &out.links, link);
     }
     std.mem.sort(m.LinkedAgent, @constCast(out.links), {}, newer);
+    try describe(a, &out);
+    return out;
+}
+/// Desktop's agents bar counts the live turn's running provider subagents with the linked chats
+/// (`collectTurnAgentsLocked`), so a chat waiting only on subagents still shows the bar.
+pub fn countRunningSubagents(a: std.mem.Allocator, out: *m.Orchestration) h.ApiError!void {
+    var running: u32 = 0;
+    for (out.subagents) |agent| if (eq(agent.status, "running")) {
+        running += 1;
+    };
+    if (running == 0) return;
+    out.waiting_count += running;
+    out.working_count += running;
+    try describe(a, out);
+}
+fn describe(a: std.mem.Allocator, out: *m.Orchestration) h.ApiError!void {
     out.needs_you = out.approval_count + out.input_count > 0;
     if (out.waiting_count > 0) out.title = try std.fmt.allocPrint(a, "Waiting on {d} agent{s}", .{ out.waiting_count, if (out.waiting_count == 1) "" else "s" });
     var parts: std.ArrayList([]const u8) = .empty;
@@ -138,7 +154,6 @@ pub fn project(a: std.mem.Allocator, result: std.json.Value, ws: []const u8, cat
     if (out.approval_count > 0) try parts.append(a, try std.fmt.allocPrint(a, "{d} needs approval", .{out.approval_count}));
     if (out.input_count > 0) try parts.append(a, try std.fmt.allocPrint(a, "{d} needs input", .{out.input_count}));
     out.summary = try std.mem.join(a, " · ", parts.items);
-    return out;
 }
 fn newer(_: void, l: m.LinkedAgent, r: m.LinkedAgent) bool {
     if (l.updated_at_ms != r.updated_at_ms) return l.updated_at_ms > r.updated_at_ms;

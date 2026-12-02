@@ -48,7 +48,8 @@ pub const LinkedAgent = struct { link_id: []const u8 = "", workspace_id: []const
 /// the stored row's last update, else its creation; null for live turn rows.
 pub const Subagent = struct { row_id: []const u8 = "", tool_call_id: ?[]const u8 = null, title: []const u8 = "Subagent", status: []const u8 = "unknown", status_label: []const u8 = "Unknown", updated_at_ms: ?i64 = null };
 /// `links`: linked child chats from the host (`chat.links.list`). `subagents`: provider subagents
-/// from the transcript, newest first; filled only in the thread view, never counted as waiting.
+/// from the transcript, newest first; filled only in the thread view, where running ones count as
+/// waiting (and working) while the turn is active.
 pub const Orchestration = struct { links: []const LinkedAgent = &.{}, loaded: bool = false, loading: bool = false, @"error": ?h.LocalError = null, waiting_count: u32 = 0, working_count: u32 = 0, approval_count: u32 = 0, input_count: u32 = 0, needs_you: bool = false, title: []const u8 = "", summary: []const u8 = "", subagents: []const Subagent = &.{} };
 pub const ThreadView = struct { thread: p.ThreadSummary, rows: []const Row, page: Page, turn: ?Turn, approval: ?Approval, usage: ?Usage, stale: bool, @"error": ?h.LocalError, background_tasks: []const BackgroundTask = &.{}, orchestration: ?Orchestration = null };
 pub const ComposerView = struct { draft: Draft, selection: Selection, catalogs: Catalogs, mentions: []const Mention, provider_ready: bool, can_send: bool, can_stop: bool, send_operation: ?h.Operation, followup: ?Followup, shell_confirmation: ?ShellConfirmation, @"error": ?h.LocalError };
