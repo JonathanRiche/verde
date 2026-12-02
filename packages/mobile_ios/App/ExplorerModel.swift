@@ -87,7 +87,9 @@ extension ExplorerRoot {
 
 /// What the viewer shows for a Files-tab read: the file's bytes or a problem.
 enum WorkspaceReadOutcome: Equatable {
-    case bytes(Data)
+    /// The whole file; `sha256` is set only when the core says this device may edit and save it
+    /// (`can_edit`), and is the `base_sha256` of the first save.
+    case bytes(Data, sha256: String? = nil)
     /// The leading bytes of a file the host cut at its read cap.
     case partial(Data, FilePartial)
     case problem(FileProblem)
@@ -134,7 +136,9 @@ func readOutcome(_ view: ExplorerFileView, limit: UInt32 = ViewerKind.text.limit
             guard let decoded = Data(base64Encoded: result.content) else { return .problem(.unreadable) }
             data = decoded
         } else { data = Data(result.content.utf8) }
-        return result.truncated ? .partial(data, FilePartial(shown: FilePartial.readTextBytes, total: result.size)) : .bytes(data)
+        if result.truncated { return .partial(data, FilePartial(shown: FilePartial.readTextBytes, total: result.size)) }
+        let editable = view.can_edit && result.kind != "image" && result.encoding != "base64"
+        return .bytes(data, sha256: editable ? result.sha256 : nil)
     case "binary": return .unsupported(result.size, result.mime ?? fileTypeLabel(result.path))
     case "too_large": return .problem(.of("too_large", limit: limit))
     case "external": return ViewerKind.of(result.path) == .text ? .unsupported(result.size, result.mime ?? fileTypeLabel(result.path)) : nil

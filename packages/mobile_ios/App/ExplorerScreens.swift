@@ -787,7 +787,8 @@ private struct PatchLineText: View {
 // MARK: - Files-tab file
 
 /// A file opened from the Files tab: read through `workspace_file_read` by (root id, relative
-/// path); `absolute` (from the root's host path, may be empty) names it for download and asking.
+/// path), and saved back through `workspace_file_save` when the core says it is editable;
+/// `absolute` (from the root's host path, may be empty) names it for download and asking.
 struct WorkspaceFileRoute: View {
     let browse: BrowseModel
     let workspaceID: String
@@ -812,7 +813,8 @@ struct WorkspaceFileRoute: View {
                            try await host.readWorkspaceFile(workspaceID: workspaceID, root: root, path: path, limit: ViewerKind.of(path).limit)
                        },
                        previewRoot: absolute.hasSuffix(path) ? "/" + String(absolute.dropLast(path.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/")) : nil,
-                       embedded: true)
+                       embedded: true,
+                       editTarget: FileEditTarget(workspaceID: workspaceID, root: root, path: path))
         }
         .modifier(ExplorerSync(browse: browse, model: explorer))
     }

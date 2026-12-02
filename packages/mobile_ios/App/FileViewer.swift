@@ -149,6 +149,8 @@ final class FileViewerModel: HighlightSource {
     private(set) var original = false
     /// Set when the host sent only the file's first bytes (shown as a banner; Download fetches the whole file).
     private(set) var partial: FilePartial?
+    /// `sha256` of `text` when the core said this device may edit and save it (Files-tab reads only).
+    private(set) var editBase: String?
     private var host: CoreHost?
     private var highlights = RenderLRU<RenderResult<[RenderSpan]>>(32)
     @ObservationIgnored private var cachedSplit: FileSplit?
@@ -161,7 +163,7 @@ final class FileViewerModel: HighlightSource {
         return lines
     }
     private func language(_ path: String) -> String { (path as NSString).pathExtension.lowercased() }
-    func clear() { previewAccess?.close(); previewAccess = nil; audio = nil; unsupported = nil; syntax = nil; cachedLines = nil; bytes = nil; original = false; partial = nil; svg = nil; text = nil; blocks = nil; image = nil; pdf = nil; host = nil; highlights = RenderLRU(32); cachedSplit = nil }
+    func clear() { previewAccess?.close(); previewAccess = nil; audio = nil; unsupported = nil; syntax = nil; cachedLines = nil; bytes = nil; original = false; partial = nil; editBase = nil; svg = nil; text = nil; blocks = nil; image = nil; pdf = nil; host = nil; highlights = RenderLRU(32); cachedSplit = nil }
     /// `text` split into display lines once, for the line-selectable viewer.
     func split() -> FileSplit? {
         guard let text else { return nil }
@@ -179,9 +181,10 @@ final class FileViewerModel: HighlightSource {
             let kind = ViewerKind.of(path)
             var read: Data?
             var cut: FilePartial?
+            var base: String?
             if let reader, kind != .audio && kind != .image && kind != .html {
                 switch try await reader(host) {
-                case .bytes(let bytes): read = bytes
+                case .bytes(let bytes, let sha256): read = bytes; base = sha256
                 case .partial(let bytes, let partial): read = bytes; cut = partial
                 case .problem(let problem): throw problem
                 case .unsupported(let size, let type): unsupported = "\(FilePartial.label(size)) · \(type)"; return
@@ -201,6 +204,7 @@ final class FileViewerModel: HighlightSource {
             }
             try Task.checkCancellation()
             bytes = data; original = kind != .office && cut == nil; partial = cut
+            if kind == .text || kind == .markdown { editBase = base }
             switch kind {
             case .pdf, .office:
                 guard let document = PDFDocument(data: data), document.pageCount > 0 else { throw FileProblem.unreadable }
@@ -217,19 +221,34 @@ final class FileViewerModel: HighlightSource {
             case .text, .markdown, .html:
                 guard !data.contains(0), let decoded = String(data: data, encoding: .utf8) else { unsupported = "\(FilePartial.label(UInt64(data.count))) · \(fileTypeLabel(path))"; return }
                 text = decoded
-                // S13: plain-text files are highlighted with the shared syntax palette.
-                if kind == .text, !language(path).isEmpty, decoded.utf8.count <= 64 * 1024 {
-                    let spans = await highlight(decoded, language: language(path))
-                    try Task.checkCancellation()
-                    if let value = spans.value, text == decoded { syntax = highlightRanges(decoded, value) }
-                }
-                if kind == .markdown, decoded.utf8.count <= 64 * 1024,
-                   let data = await utility("markdown", decoded), let parsed = try? JSONDecoder().decode(MarkdownQuery.self, from: data).data {
-                    blocks = markdownBlocks(parsed.nodes)
-                }
+                try await decorate(decoded, kind: kind, path: path)
             }
         } catch is CancellationError { clear() }
         catch { clear(); problem = (error as? FileProblem) ?? .failed }
+    }
+    /// Syntax colours (S13: plain-text files use the shared palette) and the markdown preview of `decoded`.
+    private func decorate(_ decoded: String, kind: ViewerKind, path: String) async throws {
+        if kind == .text, !language(path).isEmpty, decoded.utf8.count <= 64 * 1024 {
+            let spans = await highlight(decoded, language: language(path))
+            try Task.checkCancellation()
+            if let value = spans.value, text == decoded { syntax = highlightRanges(decoded, value) }
+        }
+        if kind == .markdown, decoded.utf8.count <= 64 * 1024,
+           let data = await utility("markdown", decoded), let parsed = try? JSONDecoder().decode(MarkdownQuery.self, from: data).data,
+           text == decoded {
+            blocks = markdownBlocks(parsed.nodes)
+        }
+    }
+    /// Shows the text a save just wrote in place; its hash is the base of the next save.
+    func applySaved(_ saved: FileSaved, path: String) async {
+        let kind = ViewerKind.of(path)
+        guard kind == .text || kind == .markdown else { return }
+        text = saved.text
+        bytes = Data(saved.text.utf8); original = true; partial = nil
+        editBase = saved.sha256
+        // The old colours and preview describe the old text.
+        syntax = nil; cachedLines = nil; blocks = nil
+        try? await decorate(saved.text, kind: kind, path: path)
     }
     private func utility(_ utility: String, _ text: String, language: String? = nil) async -> Data? {
         guard let host, text.utf8.count <= 64 * 1024 else { return nil }
@@ -261,6 +280,8 @@ struct FileViewer: View {
     /// Pushed inside a navigation stack (no own stack, no Done button).
     var previewRoot: String? = nil
     var embedded = false
+    /// Files-tab files the core may save back (`workspace_file_save`); nil for citations (no Edit).
+    var editTarget: FileEditTarget? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.lineSelection) private var lineSelection
     @State private var model = FileViewerModel()
@@ -272,6 +293,7 @@ struct FileViewer: View {
     @State private var host: CoreHost?
     @State private var download: Task<Void, Never>?
     @State private var downloadProblem: FileProblem?
+    @State private var editor: FileEditor?
     private var path: String? { resolveFilePath(citation.path, root: browse.state.workspaces?.items.first { $0.workspace_id == workspaceID }?.path) }
     var body: some View {
         Group {
@@ -279,6 +301,7 @@ struct FileViewer: View {
         }
         .tint(VerdeTheme.accent).foregroundStyle(VerdeTheme.text).font(VerdeTheme.ui())
         .task(id: attempt) {
+            if editor == nil, let editTarget { editor = FileEditor(browse: browse, target: editTarget) }
             source = citation.line != nil
             if !htmlChoiceLoaded { htmlPreview = ViewerPreferences.htmlPreview; htmlChoiceLoaded = true }
             guard path != nil || reader != nil, let session = browse.session else { model.problem = .unresolved; return }
@@ -296,9 +319,14 @@ struct FileViewer: View {
         } message: { problem in Text(problem.detail) }
         .environment(\.openURL, OpenURLAction { url in safeLinkUrl(url.absoluteString) != nil ? .systemAction : .discarded })
     }
+    private var editing: Bool { editor?.editing == true }
     private var page: some View {
         Group {
-            if model.loading { ProgressView("Loading file…") }
+            if let editor, editor.editing {
+                FileEditText(text: Binding(get: { editor.draft }, set: { editor.draft = $0 }), editable: !editor.saving,
+                             onSave: { saveEdit(overwrite: false) }, onCancel: { editor.cancel() })
+            }
+            else if model.loading { ProgressView("Loading file…") }
             else if let problem = model.problem {
                 VStack(spacing: 8) {
                     Text(problem.title).font(VerdeTheme.ui(17, bold: true)).multilineTextAlignment(.center)
@@ -332,23 +360,93 @@ struct FileViewer: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity).background(VerdeTheme.background)
         .safeAreaInset(edge: .top, spacing: 0) {
-            if let partial = model.partial, !model.loading, model.problem == nil { partialBanner(partial) }
+            if editing { if let error = editor?.error { saveErrorBanner(error) } }
+            else if let partial = model.partial, !model.loading, model.problem == nil { partialBanner(partial) }
         }
         .navigationTitle((citation.path as NSString).lastPathComponent).navigationBarTitleDisplayMode(.inline)
+        // While editing, Cancel replaces back (and swipe-back), so unsaved changes can't be left
+        // without the "Discard your changes?" prompt.
+        .navigationBarBackButtonHidden(editing)
+        .interactiveDismissDisabled(editing)
         .toolbar {
-            if !embedded { ToolbarItem(placement: .cancellationAction) { BarButton("Done", bold: true) { dismiss() } } }
-            ToolbarItemGroup(placement: .primaryAction) {
-                if ViewerKind.of(citation.path) == .html, model.text != nil {
-                    Button { htmlPreview.toggle(); ViewerPreferences.htmlPreview = htmlPreview } label: { Label(htmlPreview ? "Source" : "Preview", systemImage: htmlPreview ? "chevron.left.forwardslash.chevron.right" : "eye").frame(minWidth: 44, minHeight: 44) }
-                        .accessibilityLabel(htmlPreview ? "Show source" : "Preview")
-                }
-                if model.blocks != nil || (model.svg != nil && model.text != nil) { Button(source ? "Preview" : "Source") { source.toggle() } }
-                if canDownload {
-                    if download != nil { ProgressView() }
-                    else { Button { export() } label: { Image(systemName: "square.and.arrow.up").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle()) }.accessibilityLabel("Share or open file") }
-                }
+            if let editor, editor.editing { editToolbar(editor) }
+            else { viewToolbar }
+        }
+        .alert("This file changed on the computer", isPresented: Binding(get: { editor?.conflict == true }, set: { if !$0 { editor?.conflict = false } })) {
+            Button("Reload", role: .destructive) { editor?.reload(); attempt += 1 }
+            Button("Overwrite") { saveEdit(overwrite: true) }
+            Button("Keep Editing", role: .cancel) {}
+        } message: {
+            Text("Reload shows the computer's version and discards your edits. Overwrite replaces the computer's version with yours.")
+        }
+        .alert("Discard your changes?", isPresented: Binding(get: { editor?.confirmDiscard == true }, set: { if !$0 { editor?.confirmDiscard = false } })) {
+            Button("Discard", role: .destructive) { editor?.discard() }
+            Button("Keep Editing", role: .cancel) {}
+        }
+    }
+    @ToolbarContentBuilder private func editToolbar(_ editor: FileEditor) -> some ToolbarContent {
+        ToolbarItem(placement: .cancellationAction) {
+            BarButton("Cancel") { editor.cancel() }
+                .disabled(editor.saving)
+                .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("Cancel editing")
+                .accessibilityIdentifier("file-edit-cancel")
+        }
+        ToolbarItem(placement: .confirmationAction) {
+            Button { saveEdit(overwrite: false) } label: {
+                if editor.saving { ProgressView().accessibilityLabel("Saving") }
+                else { Text("Save").bold().frame(minWidth: 44, minHeight: 44).contentShape(Rectangle()) }
+            }
+            .disabled(!editor.canSave)
+            .keyboardShortcut("s", modifiers: .command)
+            .accessibilityLabel(editor.saving ? "Saving" : "Save file")
+            .accessibilityIdentifier("file-edit-save")
+        }
+    }
+    @ToolbarContentBuilder private var viewToolbar: some ToolbarContent {
+        if !embedded { ToolbarItem(placement: .cancellationAction) { BarButton("Done", bold: true) { dismiss() } } }
+        ToolbarItemGroup(placement: .primaryAction) {
+            if canEdit, let editor {
+                BarButton("Edit") { beginEdit(editor) }
+                    .keyboardShortcut("e", modifiers: .command)
+                    .accessibilityLabel("Edit file")
+                    .accessibilityIdentifier("file-edit")
+            }
+            if ViewerKind.of(citation.path) == .html, model.text != nil {
+                Button { htmlPreview.toggle(); ViewerPreferences.htmlPreview = htmlPreview } label: { Label(htmlPreview ? "Source" : "Preview", systemImage: htmlPreview ? "chevron.left.forwardslash.chevron.right" : "eye").frame(minWidth: 44, minHeight: 44) }
+                    .accessibilityLabel(htmlPreview ? "Show source" : "Preview")
+            }
+            if model.blocks != nil || (model.svg != nil && model.text != nil) { Button(source ? "Preview" : "Source") { source.toggle() } }
+            if canDownload {
+                if download != nil { ProgressView() }
+                else { Button { export() } label: { Image(systemName: "square.and.arrow.up").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle()) }.accessibilityLabel("Share or open file") }
             }
         }
+    }
+    /// Edit is offered for complete text the core marked editable, outside any load or problem.
+    private var canEdit: Bool {
+        guard let editor, !model.loading, model.problem == nil, model.unsupported == nil else { return false }
+        return editor.canBegin(path: citation.path, text: model.text, base: model.editBase, partial: model.partial != nil)
+    }
+    private func beginEdit(_ editor: FileEditor) {
+        guard canEdit, let text = model.text, let base = model.editBase else { return }
+        editor.begin(text: text, base: base)
+    }
+    /// Save (or Overwrite after a conflict); a success shows the saved text in place.
+    private func saveEdit(overwrite: Bool) {
+        guard let editor, editor.editing, !editor.saving else { return }
+        guard overwrite || editor.canSave else { return }
+        Task {
+            let saved = overwrite ? await editor.overwrite() : await editor.save()
+            if let saved { await model.applySaved(saved, path: citation.path) }
+        }
+    }
+    /// The last failed save, above the draft (the draft is kept).
+    private func saveErrorBanner(_ message: String) -> some View {
+        Text(message).font(VerdeTheme.ui(13)).foregroundStyle(VerdeTheme.danger)
+            .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+            .padding(.horizontal, 12).padding(.vertical, 6).frame(minHeight: 36)
+            .background(VerdeTheme.alternate).accessibilityIdentifier("file-save-error")
     }
     /// One line above a cut file, with the toolbar's share/download for the whole file.
     private func partialBanner(_ partial: FilePartial) -> some View {
