@@ -112,7 +112,7 @@ exact question and stop. Report: commit sha, files changed, verification output,
 | H-02 | Xcode 16.2 + Apple ID on the Mac | human | mac | H-01 | done (team sign-in after H-04) |
 | H-03 | Google Play developer account | human | — | — | human |
 | H-04 | Apple Developer Program | human | — | — | human |
-| H-05 | Firebase project + FCM/APNs keys | human | — | H-03, H-04 | human |
+| H-05 | Firebase project + FCM/APNs keys | human | — | H-03, H-04 | done (2026-12-02; files outside git) |
 | H-06 | Tailscale on both phones | human | phone | — | human |
 | H-07 | Android phone dev setup (adb) | human | phone | — | human |
 | H-08 | Choose pairing permission presets | human | — | — | done (owner: Full default) |
@@ -136,7 +136,7 @@ exact question and stop. Report: commit sha, files changed, verification output,
 | A-18 | Daemon-native subagent open | host | linux | A-02 | done (46e797f9) |
 | W-01 | App Link / universal link files + pair landing page | website | linux | H-03, H-04 | todo |
 | C-01 | Spike: APNs reachability from Workers | cloud | linux | — | done (research; recorded in plan §8, see C-02) |
-| C-02 | Push relay Worker | cloud | linux | C-01, A-12 | human (code done in verde-cloud c16126bd + redirect fix 566e572; APNs reachability from Workers verified 5a3f208; production deploy waits on H-05 keys + owner deploy approval) |
+| C-02 | Push relay Worker | cloud | linux | C-01, A-12 | done (deployed 2026-12-02 to https://verde-push-prod.blinkx.workers.dev; live delivery pending phone verify) |
 | C-03 | Demo runtime for store review | cloud | linux | A-09 | todo |
 | K-01 | Core skeleton + Android toolchain proof | core | linux | — | done (951a5a5a) |
 | K-02 | iOS xcframework toolchain proof | core | mac | K-01, H-01, H-02 | done (e2f73abb) |
@@ -168,7 +168,7 @@ exact question and stop. Report: commit sha, files changed, verification output,
 | D-11 | Native terminal view | android | linux+phone | D-05, K-12 | done (a114ffca; phone verify pending) |
 | D-12 | File viewer | android | linux | D-06, A-01 | done (0df099c8) |
 | D-13 | Theme + reduced motion | android | linux | D-05 | in_progress (claude opus) |
-| D-14 | Push + actionable notifications | android | linux+phone | D-09, K-17, A-14, C-02, H-05 | todo |
+| D-14 | Push + actionable notifications | android | linux+phone | D-09, K-17, A-14, C-02, H-05 | done (9d3dc6a0; phone verify pending) |
 | D-15 | App lock + secure screen | android | linux | D-05 | done (8ff186b1, d9e5f0d7) |
 | D-16 | Maestro flows + UI tests | android | linux+phone | D-08, D-09 | in_progress (claude opus) |
 | D-17 | Release build + Play internal track | android | linux | D-16, H-03 | todo |
@@ -181,7 +181,7 @@ exact question and stop. Report: commit sha, files changed, verification output,
 | I-07 | History, new chat, workspace management | ios | mac | I-04, D-10 | todo |
 | I-08 | Native terminal view | ios | mac+phone | I-04, D-11 | done (f8ab43fc..c1b991c4; device verify pending) |
 | I-09 | File viewer, theme, app lock | ios | mac | I-05, D-12, D-13, D-15 | todo |
-| I-10 | Push + NSE + actionable notifications | ios | mac+phone | I-05, K-17, C-02, H-05 | todo |
+| I-10 | Push + NSE + actionable notifications | ios | mac+phone | I-05, K-17, C-02, H-05 | done (0300813d; device verify pending) |
 | I-11 | XCUITest / Maestro flows | ios | mac | I-06 | todo |
 | I-12 | TestFlight pipeline (GitHub Actions) | ios | ci | I-11, H-04 | todo |
 | R-01 | Store listings, privacy / data-safety forms | release | human | D-17, I-12, C-03 | todo |
@@ -289,6 +289,7 @@ exact question and stop. Report: commit sha, files changed, verification output,
      FCM service account only.
 - **Done when:** the files are stored where C-02/D-14 expect them (paths
   given by those tasks) and none of them is in git.
+- **Done (2026-12-02).** Firebase project `verde-138a3` (Analytics and Gemini off) with Android app `dev.verdeai.app`; FCM uses the Admin SDK service account. APNs key `SJFF5Q4XX5` (Sandbox & Production, team-scoped, team `38GQPVTPNT`). Push Notifications is enabled on the `dev.verdeai.app` App ID. `google-services.json`, the service-account JSON and the `.p8` live in `~/secrets/verde/` (mode 600) and the relay's ignored `.env`; CI gets `GOOGLE_SERVICES_JSON_BASE64` (secret) and `VERDE_PUSH_RELAY_URL` (variable).
 
 #### H-06 · Tailscale on both phones
 - **Done when:** both phones are on the tailnet and can open

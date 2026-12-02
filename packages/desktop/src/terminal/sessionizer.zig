@@ -2338,7 +2338,8 @@ pub const Daemon = struct {
     test_retention_override_ms: ?i64 = null,
     /// Null until post-bind production (or hermetic override) store construction.
     store_service: ?*StoreService = null,
-    push_relay_url: []const u8 = push.DEFAULT_RELAY_URL,
+    /// Empty (no sends) unless the daemon entry point configures it, so tests never reach the relay.
+    push_relay_url: []const u8 = "",
     /// Nonce-scoped change journal (M5-P2). A fresh Daemon IS the instance-start
     /// reset: `instance_nonce` is fixed for this Daemon's lifetime and the
     /// journal starts empty with it, so change_seq restarts at 1 per instance.

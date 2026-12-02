@@ -7,8 +7,9 @@ const headless = @import("headless");
 const access_store = @import("access_store.zig");
 const seal = headless.push_seal;
 
-/// C-02 fills this in when the production relay deploys. Empty keeps rows queued.
-pub const DEFAULT_RELAY_URL: []const u8 = "";
+/// Production push relay (verde-cloud `services/push-relay`, C-02). `push.relay_url` in the
+/// config overrides it; an empty string turns sending off (rows stay queued).
+pub const DEFAULT_RELAY_URL: []const u8 = "https://verde-push-prod.blinkx.workers.dev";
 pub const MAX_PLAINTEXT_BYTES = 2560;
 pub const MAX_ATTEMPTS = 8;
 const MAX_RELAY_BODY_BYTES = 4096;
@@ -271,7 +272,11 @@ test "push relay config accepts only HTTPS base URLs or an unset value" {
     for ([_][]const u8{ "http://127.0.0.1:8080", "https://user@relay.example", "https://relay.example/v1/send", "https://relay.example//", "https://relay.example?x", "https://relay.example#x", "https:///", "https://relay.example/\\x" }) |url| try std.testing.expectError(error.InvalidPushRelayUrl, validateRelayUrl(url));
     var json = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"push\":{\"relay_url\":null}}", .{});
     defer json.deinit();
-    try std.testing.expectEqualStrings("", try relayUrlFromConfig(json.value));
+    try std.testing.expectEqualStrings(DEFAULT_RELAY_URL, try relayUrlFromConfig(json.value));
+    try validateRelayUrl(DEFAULT_RELAY_URL);
+    var off = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"push\":{\"relay_url\":\"\"}}", .{});
+    defer off.deinit();
+    try std.testing.expectEqualStrings("", try relayUrlFromConfig(off.value));
 }
 
 test "push payload truncates snippet then title with escaped UTF-8 inside budget" {
