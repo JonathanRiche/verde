@@ -7,6 +7,7 @@
 const std = @import("std");
 const access_protocol = @import("access_protocol.zig");
 const attachment_protocol = @import("attachment_protocol.zig");
+const workspace_files_protocol = @import("workspace_files_protocol.zig");
 const runtime_identity = @import("runtime_identity.zig");
 
 /// Current headless protocol version advertised by core.status / core.capabilities.
@@ -406,6 +407,7 @@ pub const RUNTIME_CAPABILITY_NAMES = RUNTIME_CAPABILITY_NAMES_BASE ++
         CHAT_REWIND_CAPABILITY,
         ISSUES_CAPABILITY,
         PR_CHECKS_CAPABILITY,
+        workspace_files_protocol.WRITE_CAPABILITY,
     };
 
 // Mobile capability names. Advertising a name promises the feature works;

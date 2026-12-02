@@ -91,6 +91,7 @@ const MUTATING_METHODS = [_][]const u8{
     "config.commit.set",
     // Git commits and pushes change the repository, never automatically.
     "git.changes.commit",
+    "workspace.files.write",
     "git.changes.push",
     "git.changes.pull_push",
     "git.changes.pr_create",

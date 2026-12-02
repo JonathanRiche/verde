@@ -1,5 +1,6 @@
-//! Read-only workspace file browsing: a lazy directory tree and file preview
-//! confined to a workspace's folders. Client-agnostic (desktop, web, mobile).
+//! Workspace file browsing: a lazy directory tree, file preview and plain
+//! text saves confined to a workspace's folders. Client-agnostic (desktop,
+//! web, mobile).
 //!
 //! Roots are the workspace home plus the enabled extra folders from its
 //! `verde.toml` (`[folders.*]`), resolved on the daemon that owns the
@@ -10,9 +11,13 @@
 //! daemon host's absolute folder, informational only (agent prompts, local
 //! "open externally"); requests never accept absolute paths.
 //!
-//! Methods (paired-device scope `repository:read`; read-only, never drained):
-//! - `workspace.files.list` ListRequest -> ListResult
-//! - `workspace.files.read` ReadRequest -> ReadResult
+//! Methods:
+//! - `workspace.files.list` ListRequest -> ListResult (paired scope
+//!   `repository:read`; read-only, never drained)
+//! - `workspace.files.read` ReadRequest -> ReadResult (same)
+//! - `workspace.files.write` WriteRequest -> WriteResult (paired scopes
+//!   `repository:read` + `chat:write`, like a git commit; refused while the
+//!   daemon drains). Advertised as `WRITE_CAPABILITY`.
 //!
 //! `list` without `root` returns only `roots`. With `root` it also returns
 //! the children of `path`: directories first, then files, each group
@@ -28,23 +33,44 @@
 //! Binary, PDF, Office, SVG and archive files return no content; clients
 //! offer to open them externally. Clients with a 1 MiB transport cap (paired
 //! web/mobile) should pass `max_bytes` and `max_image_bytes` that leave room
-//! for JSON escaping and base64 (4/3) overhead.
+//! for JSON escaping and base64 (4/3) overhead. A complete (not truncated)
+//! text or markdown read also carries `sha256`, the lowercase hex SHA-256 of
+//! the whole file: the base version a later `write` must send back.
 //!
-//! Error codes (stable): `invalid_params` (missing/absolute/`..` path),
-//! `resource_not_found` (unknown workspace), `store_unavailable`,
-//! `root_not_found`, `not_found`, `not_directory`, `not_file`,
-//! `path_outside_roots` (symlink escape or unreadable).
+//! `write` replaces the content of an existing text or markdown file, nothing
+//! else: it never creates, deletes or renames files, and refuses symlinks,
+//! images, binary and external kinds. The file on disk must still hash to
+//! `base_sha256`, else `conflict` and nothing is written. New content must be
+//! UTF-8 without NUL bytes and at most `MAX_WRITE_BYTES` (the file on disk
+//! too: a truncated read has no `sha256` to send). The daemon writes a temp
+//! file beside the target with the target's permission bits, syncs it, then
+//! renames it over the target, so readers see the old or the new file, never
+//! a half-written one (a hard link to the old file keeps the old content).
+//!
+//! Error codes (stable): `invalid_params` (missing/absolute/`..` path, or
+//! write content that is not UTF-8 text), `resource_not_found` (unknown
+//! workspace), `store_unavailable`, `root_not_found`, `not_found`,
+//! `not_directory`, `not_file` (also a symlinked file on write),
+//! `path_outside_roots` (symlink escape or unreadable); write only:
+//! `conflict` (changed since the read), `too_large`, `not_text` (binary,
+//! image or external file), `invalid_state` (daemon draining).
 
 const std = @import("std");
 
 pub const METHOD_LIST: []const u8 = "workspace.files.list";
 pub const METHOD_READ: []const u8 = "workspace.files.read";
+pub const METHOD_WRITE: []const u8 = "workspace.files.write";
+/// Runtime capability: the daemon serves `METHOD_WRITE`.
+pub const WRITE_CAPABILITY: []const u8 = "workspace.files.write.v1";
 
 pub const ERR_ROOT_NOT_FOUND: []const u8 = "root_not_found";
 pub const ERR_PATH_OUTSIDE_ROOTS: []const u8 = "path_outside_roots";
 pub const ERR_NOT_FOUND: []const u8 = "not_found";
 pub const ERR_NOT_DIRECTORY: []const u8 = "not_directory";
 pub const ERR_NOT_FILE: []const u8 = "not_file";
+pub const ERR_CONFLICT: []const u8 = "conflict";
+pub const ERR_TOO_LARGE: []const u8 = "too_large";
+pub const ERR_NOT_TEXT: []const u8 = "not_text";
 
 /// Root id of the workspace home; extra folders use their verde.toml name.
 pub const HOME_ROOT_ID: []const u8 = "home";
@@ -58,6 +84,10 @@ pub const MAX_TEXT_BYTES: u64 = 4 * 1024 * 1024;
 /// Default and maximum raw image bytes returned (base64 grows them by 4/3).
 pub const DEFAULT_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_IMAGE_BYTES: u64 = 6 * 1024 * 1024;
+/// Largest file `write` replaces, before and after: matches the paired
+/// clients' text read cap and leaves room under the 1 MiB transport limit
+/// for JSON escaping.
+pub const MAX_WRITE_BYTES: u64 = 512 * 1024;
 /// Leading bytes inspected for NUL when sniffing binary content.
 pub const SNIFF_BYTES: usize = 8192;
 
@@ -138,7 +168,54 @@ pub const ReadResult = struct {
     encoding: Encoding = .none,
     content: []const u8 = "",
     truncated: bool = false,
+    /// Lowercase hex SHA-256 of the whole file; only on complete text and
+    /// markdown reads. The base version for `write`.
+    sha256: ?[]const u8 = null,
 };
+
+pub const WriteRequest = struct {
+    workspace_id: []const u8,
+    root: []const u8,
+    /// Root-relative path of an existing text or markdown file.
+    path: []const u8,
+    /// Complete new UTF-8 content (no NUL), at most `MAX_WRITE_BYTES`.
+    content: []const u8,
+    /// `ReadResult.sha256` from the read this edit started from.
+    base_sha256: []const u8,
+};
+
+pub const WriteResult = struct {
+    root: []const u8,
+    path: []const u8,
+    size: u64,
+    /// Lowercase hex SHA-256 of the new content: the next write's base.
+    sha256: []const u8,
+};
+
+/// Lowercase hex SHA-256 digest length.
+pub const SHA256_HEX_LEN: usize = 64;
+
+/// Lowercase hex SHA-256 of `bytes`.
+pub fn sha256Hex(bytes: []const u8) [SHA256_HEX_LEN]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+/// True for 64 lowercase hex characters.
+pub fn validSha256Hex(text: []const u8) bool {
+    if (text.len != SHA256_HEX_LEN) return false;
+    for (text) |c| switch (c) {
+        '0'...'9', 'a'...'f' => {},
+        else => return false,
+    };
+    return true;
+}
+
+/// True when `bytes` may be saved as text: valid UTF-8 without NUL.
+pub fn writableText(bytes: []const u8) bool {
+    return std.mem.indexOfScalar(u8, bytes, 0) == null and std.unicode.utf8ValidateSlice(bytes);
+}
 
 /// Normalises a client root-relative path: strips `.` components and
 /// redundant slashes. Null for absolute paths, `..`, NUL or backslashes.
@@ -184,9 +261,9 @@ pub fn mimeForPath(path: []const u8) ?[]const u8 {
     var buffer: [16]u8 = undefined;
     const ext = extension(path, &buffer);
     const table = [_]struct { []const u8, []const u8 }{
-        .{ "png", "image/png" },     .{ "jpg", "image/jpeg" },       .{ "jpeg", "image/jpeg" },
-        .{ "gif", "image/gif" },     .{ "webp", "image/webp" },      .{ "bmp", "image/bmp" },
-        .{ "svg", "image/svg+xml" }, .{ "pdf", "application/pdf" }, .{ "md", "text/markdown" },
+        .{ "png", "image/png" },          .{ "jpg", "image/jpeg" },      .{ "jpeg", "image/jpeg" },
+        .{ "gif", "image/gif" },          .{ "webp", "image/webp" },     .{ "bmp", "image/bmp" },
+        .{ "svg", "image/svg+xml" },      .{ "pdf", "application/pdf" }, .{ "md", "text/markdown" },
         .{ "markdown", "text/markdown" },
     };
     for (table) |row| if (std.mem.eql(u8, ext, row[0])) return row[1];
@@ -234,4 +311,15 @@ test "utf8 prefix never splits a codepoint" {
     try std.testing.expectEqualStrings("a", utf8Prefix("a\xe2\x82"));
     try std.testing.expect(looksTextual("hello"));
     try std.testing.expect(!looksTextual("he\x00llo"));
+}
+
+test "sha256 hex and writable text" {
+    const hex = sha256Hex("hello\n");
+    try std.testing.expectEqualStrings("5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03", &hex);
+    try std.testing.expect(validSha256Hex(&hex));
+    try std.testing.expect(!validSha256Hex("5891B5B522D5DF086D0FF0B110FBD9D21BB4FC7163AF34D08286A2E846F6BE03"));
+    try std.testing.expect(!validSha256Hex("abc"));
+    try std.testing.expect(writableText("caf\xc3\xa9\n"));
+    try std.testing.expect(!writableText("a\x00b"));
+    try std.testing.expect(!writableText("a\xc3"));
 }

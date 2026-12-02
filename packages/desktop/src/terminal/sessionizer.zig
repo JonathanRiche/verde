@@ -2885,7 +2885,8 @@ pub const Daemon = struct {
         if (std.mem.eql(u8, method, "workspace.create")) return try workspaceCreateResponse(self, id_value, params);
         if (std.mem.eql(u8, method, directory_browser.METHOD)) return try workspaceDirectoryListResponse(self, id_value, params);
         if (std.mem.eql(u8, method, store_protocol.METHOD_WORKSPACE_ATTACH)) return try workspaceAttachResponse(self, id_value, params);
-        if (std.mem.eql(u8, method, workspace_files_protocol.METHOD_LIST) or std.mem.eql(u8, method, workspace_files_protocol.METHOD_READ)) return try workspaceFilesBrowseResponse(self, id_value, method, params);
+        if (std.mem.eql(u8, method, workspace_files_protocol.METHOD_LIST) or std.mem.eql(u8, method, workspace_files_protocol.METHOD_READ) or
+            std.mem.eql(u8, method, workspace_files_protocol.METHOD_WRITE)) return try workspaceFilesBrowseResponse(self, id_value, method, params);
         if (std.mem.eql(u8, method, "workspace.close")) return try self.workspaceCloseResponse(id_value, params);
         if (std.mem.eql(u8, method, "chat.subagent.open")) return try self.chatSubagentOpenResponse(id_value, params);
         if (isStoreMethod(method)) return try self.handleStoreRequest(id_value, method, params);
@@ -10938,6 +10939,7 @@ fn workspaceAliasResolvingMethod(method: []const u8) bool {
         store_protocol.METHOD_CHAT_MESSAGE_APPEND,
         workspace_files_protocol.METHOD_LIST,
         workspace_files_protocol.METHOD_READ,
+        workspace_files_protocol.METHOD_WRITE,
         issue_protocol.METHOD_ISSUE_LIST,
         issue_protocol.METHOD_ISSUE_VIEW,
         issue_protocol.METHOD_CHAT_ISSUE_LINK,
@@ -13991,6 +13993,8 @@ fn methodRunsUnlocked(method: []const u8) bool {
         // `git check-ignore` work with no lock held.
         std.mem.eql(u8, method, workspace_files_protocol.METHOD_LIST) or
         std.mem.eql(u8, method, workspace_files_protocol.METHOD_READ) or
+        // Saving a file: the same store read, then one temp write + rename.
+        std.mem.eql(u8, method, workspace_files_protocol.METHOD_WRITE) or
         std.mem.startsWith(u8, method, "chat.links.") or std.mem.startsWith(u8, method, "chat.tasks.") or
         // Browser history is per-keystroke SQLite work under the store mutex
         // only; it pins in_flight and checks the drain flag itself.
@@ -17453,13 +17457,16 @@ fn workspaceFilesSearchResponse(daemon: *Daemon, id_value: std.json.Value, param
     });
 }
 
-/// `workspace.files.list` / `workspace.files.read`: the explorer tree and
-/// file preview. Roots come only from the stored workspace path and its
-/// `verde.toml` folders; the store is read under its own short window and all
-/// filesystem/git work runs with no lock held.
+/// `workspace.files.list` / `workspace.files.read` / `workspace.files.write`:
+/// the explorer tree, file preview and text saves. Roots come only from the
+/// stored workspace path and its `verde.toml` folders; the store is read under
+/// its own short window and all filesystem/git work runs with no lock held.
+/// Writes are guarded by the read's content hash and refused while the daemon
+/// prepares shutdown.
 fn workspaceFilesBrowseResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u8, params: std.json.Value) ![]u8 {
     const allocator = daemon.allocator;
     const is_read = std.mem.eql(u8, method, workspace_files_protocol.METHOD_READ);
+    const is_write = std.mem.eql(u8, method, workspace_files_protocol.METHOD_WRITE);
     var arena_state: std.heap.ArenaAllocator = .init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -17470,18 +17477,24 @@ fn workspaceFilesBrowseResponse(daemon: *Daemon, id_value: std.json.Value, metho
         limit: ?u32 = null,
         max_bytes: ?u64 = null,
         max_image_bytes: ?u64 = null,
+        content: ?[]const u8 = null,
+        base_sha256: ?[]const u8 = null,
     };
     const request = std.json.parseFromValueLeaky(Request, arena, params, .{ .ignore_unknown_fields = true }) catch
         return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid workspace files request");
-    if (request.workspace_id.len == 0 or (is_read and (request.root == null or request.path == null)))
+    if (request.workspace_id.len == 0 or ((is_read or is_write) and (request.root == null or request.path == null)))
         return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "workspace files request is missing workspace_id, root or path");
+    if (is_write and (request.content == null or request.base_sha256 == null))
+        return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "workspace files write is missing content or base_sha256");
 
     lockDaemon(daemon);
     const service = daemon.store_service;
     if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    const accepting = daemon.accepting_mutations;
     daemon.mutex.unlock();
     const svc = service orelse return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_STORE_UNAVAILABLE, "store is unavailable");
     defer _ = svc.in_flight.fetchSub(1, .monotonic);
+    if (is_write and !accepting) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_STATE, "daemon is preparing shutdown and is not accepting mutations");
     const home = blk: {
         lockStoreService(svc);
         defer svc.mutex.unlock();
@@ -17500,6 +17513,11 @@ fn workspaceFilesBrowseResponse(daemon: *Daemon, id_value: std.json.Value, metho
     const roots = try workspace_files.rootsFor(arena, io, home);
     if (roots.len == 0) return try errorResponseAlloc(allocator, id_value, workspace_files_protocol.ERR_ROOT_NOT_FOUND, "workspace folder is unavailable");
     const root_id = request.root orelse return try okValueResponse(allocator, id_value, workspace_files_protocol.ListResult{ .roots = roots });
+    if (is_write) {
+        const result = workspace_files.write(arena, io, roots, root_id, request.path.?, request.content.?, request.base_sha256.?) catch |err|
+            return try workspaceFilesErrorResponse(allocator, id_value, err);
+        return try okValueResponse(allocator, id_value, result);
+    }
     if (is_read) {
         const result = workspace_files.read(arena, io, roots, root_id, request.path.?, .{ .max_bytes = request.max_bytes, .max_image_bytes = request.max_image_bytes }) catch |err|
             return try workspaceFilesErrorResponse(allocator, id_value, err);
@@ -17518,6 +17536,11 @@ fn workspaceFilesErrorResponse(allocator: std.mem.Allocator, id_value: std.json.
         error.FileNotFound => errorResponseAlloc(allocator, id_value, workspace_files_protocol.ERR_NOT_FOUND, "file or folder not found"),
         error.NotDir => errorResponseAlloc(allocator, id_value, workspace_files_protocol.ERR_NOT_DIRECTORY, "path is not a folder"),
         error.NotFile => errorResponseAlloc(allocator, id_value, workspace_files_protocol.ERR_NOT_FILE, "path is not a regular file"),
+        error.Conflict => errorResponseAlloc(allocator, id_value, workspace_files_protocol.ERR_CONFLICT, "file changed since it was read"),
+        error.TooLarge => errorResponseAlloc(allocator, id_value, workspace_files_protocol.ERR_TOO_LARGE, "file is too large to edit remotely"),
+        error.NotText => errorResponseAlloc(allocator, id_value, workspace_files_protocol.ERR_NOT_TEXT, "only text files can be edited"),
+        error.InvalidContent => errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "content must be UTF-8 text and base_sha256 a lowercase hex SHA-256"),
+        error.WriteFailed => errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INTERNAL, "could not save the file"),
         else => errorResponseAlloc(allocator, id_value, workspace_files_protocol.ERR_PATH_OUTSIDE_ROOTS, "path is outside the workspace folders or inaccessible"),
     };
 }
@@ -20450,6 +20473,129 @@ test "workspace files list and read stay beneath the stored workspace folder" {
             try std.testing.expectEqualStrings(case.expect.?, result.get("roots").?.array.items[0].object.get("name").?.string);
         }
     }
+}
+
+test "workspace files write saves text under the read's hash and nothing else" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/src/main.zig", .data = "const x = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/blob.dat", .data = "ab\x00cd" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.txt", .data = "secret" });
+    {
+        const big = try allocator.alloc(u8, workspace_files_protocol.MAX_WRITE_BYTES + 1);
+        defer allocator.free(big);
+        @memset(big, 'a');
+        try tmp.dir.writeFile(io, .{ .sub_path = "home/big.txt", .data = big });
+    }
+    const executable = comptime std.Io.File.Permissions.has_executable_bit;
+    if (executable) {
+        const file = try tmp.dir.openFile(io, "home/src/main.zig", .{});
+        defer file.close(io);
+        try file.setPermissions(io, .fromMode(0o750));
+    }
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const temporary_root_len = try tmp.dir.realPath(io, &root_buffer);
+    const home = try std.fs.path.join(allocator, &.{ root_buffer[0..temporary_root_len], "home" });
+    defer allocator.free(home);
+
+    var daemon = Daemon.init(allocator);
+    defer daemon.deinit();
+    const service = try allocator.create(StoreService);
+    const store = daemon_store.Store.initWithRuntimeIdentity(allocator, db_path, .none, .{
+        .runtime_id = daemon.runtime_id,
+        .instance_id = daemon.instance_id,
+    }) catch |err| {
+        allocator.destroy(service);
+        return err;
+    };
+    service.* = .{ .store = store };
+    daemon.store_service = service;
+    defer detachTestStoreService(&daemon);
+    {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        _ = try service.store.upsertWorkspace(.{
+            .mutation = .{ .request_key = "files-write-workspace", .client_id = "files-test" },
+            .workspace = .{ .workspace_id = "files-workspace", .label = "Files", .path = home },
+        });
+    }
+
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const call = struct {
+        fn run(d: *Daemon, a: std.mem.Allocator, method: []const u8, params: anytype) !std.json.ObjectMap {
+            const encoded = try std.json.Stringify.valueAlloc(a, params, .{});
+            const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, encoded, .{});
+            const response = try workspaceFilesBrowseResponse(d, .{ .integer = 1 }, method, parsed);
+            defer d.allocator.free(response);
+            const decoded = try std.json.parseFromSliceLeaky(std.json.Value, a, try a.dupe(u8, response), .{});
+            return decoded.object;
+        }
+        fn errorCode(object: std.json.ObjectMap) []const u8 {
+            const err = object.get("error") orelse return "";
+            return err.object.get("code").?.string;
+        }
+    };
+    const Write = struct { workspace_id: []const u8 = "files-workspace", root: []const u8 = "home", path: []const u8, content: []const u8, base_sha256: []const u8 };
+    const ReadParams = struct { workspace_id: []const u8 = "files-workspace", root: []const u8 = "home", path: []const u8 };
+
+    const read = try call.run(&daemon, arena, workspace_files_protocol.METHOD_READ, ReadParams{ .path = "src/main.zig" });
+    const base = read.get("result").?.object.get("sha256").?.string;
+    try std.testing.expectEqualStrings(&workspace_files_protocol.sha256Hex("const x = 1;\n"), base);
+
+    const saved = try call.run(&daemon, arena, workspace_files_protocol.METHOD_WRITE, Write{ .path = "src/main.zig", .content = "const x = 2;\n", .base_sha256 = base });
+    const result = saved.get("result").?.object;
+    try std.testing.expectEqualStrings("src/main.zig", result.get("path").?.string);
+    try std.testing.expectEqual(@as(i64, 13), result.get("size").?.integer);
+    try std.testing.expectEqualStrings(&workspace_files_protocol.sha256Hex("const x = 2;\n"), result.get("sha256").?.string);
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("const x = 2;\n", try tmp.dir.readFile(io, "home/src/main.zig", &buffer));
+    if (executable) {
+        const stat = try tmp.dir.statFile(io, "home/src/main.zig", .{});
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0o750), stat.permissions.toMode() & 0o7777);
+    }
+
+    // The pre-save hash is stale now: conflict, and the file keeps the save.
+    const stale = try call.run(&daemon, arena, workspace_files_protocol.METHOD_WRITE, Write{ .path = "src/main.zig", .content = "lost\n", .base_sha256 = base });
+    try std.testing.expectEqualStrings(workspace_files_protocol.ERR_CONFLICT, call.errorCode(stale));
+    try std.testing.expectEqualStrings("const x = 2;\n", try tmp.dir.readFile(io, "home/src/main.zig", &buffer));
+
+    const secret = workspace_files_protocol.sha256Hex("secret");
+    const Case = struct { params: Write, code: []const u8 };
+    const cases = [_]Case{
+        .{ .params = .{ .path = "../outside.txt", .content = "x", .base_sha256 = &secret }, .code = headless.protocol.ERR_INVALID_PARAMS },
+        .{ .params = .{ .path = try std.fmt.allocPrint(arena, "{s}/../outside.txt", .{home}), .content = "x", .base_sha256 = &secret }, .code = headless.protocol.ERR_INVALID_PARAMS },
+        .{ .params = .{ .path = "blob.dat", .content = "x", .base_sha256 = &workspace_files_protocol.sha256Hex("ab\x00cd") }, .code = workspace_files_protocol.ERR_NOT_TEXT },
+        .{ .params = .{ .path = "big.txt", .content = "x", .base_sha256 = &secret }, .code = workspace_files_protocol.ERR_TOO_LARGE },
+        .{ .params = .{ .path = "new.txt", .content = "x", .base_sha256 = &secret }, .code = workspace_files_protocol.ERR_NOT_FOUND },
+        .{ .params = .{ .path = "src/main.zig", .content = "a\x00b", .base_sha256 = &secret }, .code = headless.protocol.ERR_INVALID_PARAMS },
+        .{ .params = .{ .root = "other", .path = "src/main.zig", .content = "x", .base_sha256 = &secret }, .code = workspace_files_protocol.ERR_ROOT_NOT_FOUND },
+        .{ .params = .{ .workspace_id = "nope", .path = "src/main.zig", .content = "x", .base_sha256 = &secret }, .code = headless.protocol.ERR_RESOURCE_NOT_FOUND },
+    };
+    for (cases) |case| {
+        const refused = try call.run(&daemon, arena, workspace_files_protocol.METHOD_WRITE, case.params);
+        try std.testing.expectEqualStrings(case.code, call.errorCode(refused));
+    }
+    // A truncated read carries no hash to send back.
+    const ReadCapped = struct { workspace_id: []const u8 = "files-workspace", root: []const u8 = "home", path: []const u8 = "big.txt", max_bytes: u64 = 1024 };
+    const capped = (try call.run(&daemon, arena, workspace_files_protocol.METHOD_READ, ReadCapped{})).get("result").?.object;
+    try std.testing.expect(capped.get("truncated").?.bool);
+    try std.testing.expect(capped.get("sha256").? == .null);
+    const missing = try call.run(&daemon, arena, workspace_files_protocol.METHOD_WRITE, ReadParams{ .path = "src/main.zig" });
+    try std.testing.expectEqualStrings(headless.protocol.ERR_INVALID_PARAMS, call.errorCode(missing));
+
+    lockDaemon(&daemon);
+    daemon.accepting_mutations = false;
+    daemon.mutex.unlock();
+    const draining = try call.run(&daemon, arena, workspace_files_protocol.METHOD_WRITE, Write{ .path = "src/main.zig", .content = "x", .base_sha256 = &workspace_files_protocol.sha256Hex("const x = 2;\n") });
+    try std.testing.expectEqualStrings(headless.protocol.ERR_INVALID_STATE, call.errorCode(draining));
+    try std.testing.expectEqualStrings("const x = 2;\n", try tmp.dir.readFile(io, "home/src/main.zig", &buffer));
 }
 
 test "repository-routed chat rejects client paths attachments storeless use and orphan cwd" {

@@ -1,5 +1,5 @@
-//! Daemon side of `workspace.files.list` / `workspace.files.read` (see
-//! headless workspace_files_protocol.zig). Clients address `(root id,
+//! Daemon side of `workspace.files.list` / `workspace.files.read` /
+//! `workspace.files.write` (see headless workspace_files_protocol.zig). Clients address `(root id,
 //! root-relative path)`; everything is opened beneath the root's descriptor
 //! (openat2 RESOLVE_BENEATH on Linux, a no-follow component walk elsewhere),
 //! so client paths and symlinks never escape. All returned strings belong to
@@ -15,6 +15,7 @@ const workspace_folders = @import("../workspace/folders.zig");
 const proto = headless.workspace_files_protocol;
 
 pub const Error = std.mem.Allocator.Error || error{ InvalidPath, RootNotFound, PathOutsideRoots, FileNotFound, NotDir, NotFile };
+pub const WriteError = Error || error{ Conflict, TooLarge, NotText, InvalidContent, WriteFailed };
 
 /// Workspace home first (id `home`), then enabled `verde.toml` folders (id =
 /// folder name). A broken config still yields the home so the explorer never
@@ -276,9 +277,83 @@ pub fn read(arena: std.mem.Allocator, io: std.Io, roots: []const proto.Root, roo
             result.content = text;
             result.encoding = .utf8;
             if (result.mime == null) result.mime = "text/plain";
+            if (!result.truncated) result.sha256 = try arena.dupe(u8, &proto.sha256Hex(text));
             return result;
         },
     }
+}
+
+/// Replaces an existing text or markdown file beneath a root with `content`
+/// when the file still hashes to `base_sha256`. Writes a temp file beside it
+/// with the same permission bits, syncs, re-checks the base, then renames it
+/// over the target. Never creates, deletes or follows a symlinked target.
+pub fn write(arena: std.mem.Allocator, io: std.Io, roots: []const proto.Root, root_id: []const u8, requested: []const u8, content: []const u8, base_sha256: []const u8) WriteError!proto.WriteResult {
+    if (!proto.validSha256Hex(base_sha256)) return error.InvalidContent;
+    if (content.len > proto.MAX_WRITE_BYTES) return error.TooLarge;
+    if (!proto.writableText(content)) return error.InvalidContent;
+    const located = try locate(arena, io, roots, root_id, requested);
+    defer located.base.close(io);
+    if (located.path.len == 0) return error.NotFile;
+    switch (proto.kindForPath(located.path)) {
+        .text, .markdown => {},
+        else => return error.NotText,
+    }
+    const name = std.fs.path.basename(located.path);
+    const parent_path = std.fs.path.dirname(located.path) orelse ".";
+    const parent: std.Io.Dir = .{ .handle = openBeneath(arena, io, located.base, parent_path, true) catch |err| return switch (err) {
+        error.NotDir => error.FileNotFound,
+        else => err,
+    } };
+    defer parent.close(io);
+    // The rename replaces the directory entry, so a symlinked target would
+    // turn into a regular file; refuse rather than write through it.
+    const entry = parent.statFile(io, name, .{ .follow_symlinks = false }) catch |err| return switch (err) {
+        error.FileNotFound => error.FileNotFound,
+        else => error.PathOutsideRoots,
+    };
+    if (entry.kind != .file) return error.NotFile;
+    const permissions: std.Io.File.Permissions = if (comptime std.Io.File.Permissions.has_executable_bit)
+        .fromMode(entry.permissions.toMode() & 0o7777)
+    else
+        entry.permissions;
+    try expectBase(arena, io, parent, name, base_sha256);
+
+    var random: [8]u8 = undefined;
+    io.random(&random);
+    const temp_name = try std.fmt.allocPrint(arena, ".{s}.verde-{s}.tmp", .{ name, &std.fmt.bytesToHex(random, .lower) });
+    const temp = parent.createFile(io, temp_name, .{ .exclusive = true, .permissions = permissions }) catch return error.WriteFailed;
+    var renamed = false;
+    defer if (!renamed) parent.deleteFile(io, temp_name) catch {};
+    {
+        defer temp.close(io);
+        temp.writeStreamingAll(io, content) catch return error.WriteFailed;
+        // Creation applies the umask; restore the target's exact bits.
+        temp.setPermissions(io, permissions) catch return error.WriteFailed;
+        temp.sync(io) catch return error.WriteFailed;
+    }
+    // Narrow the race with another writer to the rename itself.
+    try expectBase(arena, io, parent, name, base_sha256);
+    parent.rename(temp_name, parent, name, io) catch return error.WriteFailed;
+    renamed = true;
+    return .{ .root = located.root.id, .path = located.path, .size = content.len, .sha256 = try arena.dupe(u8, &proto.sha256Hex(content)) };
+}
+
+/// Fails unless `name` in `parent` is a regular text file of at most
+/// `MAX_WRITE_BYTES` whose content hashes to `base_sha256`.
+fn expectBase(arena: std.mem.Allocator, io: std.Io, parent: std.Io.Dir, name: []const u8, base_sha256: []const u8) WriteError!void {
+    const fd = openBeneath(arena, io, parent, name, false) catch |err| return switch (err) {
+        error.NotDir => error.FileNotFound,
+        else => err,
+    };
+    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    defer file.close(io);
+    const stat = file.stat(io) catch return error.FileNotFound;
+    if (stat.kind != .file) return error.NotFile;
+    if (stat.size > proto.MAX_WRITE_BYTES) return error.TooLarge;
+    const bytes = try readPrefix(arena, io, file, stat.size);
+    defer arena.free(bytes);
+    if (!proto.looksTextual(bytes) or !std.unicode.utf8ValidateSlice(bytes)) return error.NotText;
+    if (!std.mem.eql(u8, &proto.sha256Hex(bytes), base_sha256)) return error.Conflict;
 }
 
 fn readPrefix(arena: std.mem.Allocator, io: std.Io, file: std.Io.File, len: u64) Error![]const u8 {
@@ -412,4 +487,96 @@ test "files read classifies, caps and confines" {
     try std.testing.expectError(error.PathOutsideRoots, read(a, io, f.roots(), "home", "escape.txt", .{}));
     try std.testing.expectError(error.InvalidPath, read(a, io, f.roots(), "home", "../outside/secret.txt", .{}));
     try std.testing.expectError(error.InvalidPath, read(a, io, f.roots(), "home", "/etc/passwd", .{}));
+}
+
+test "files read hashes complete text only" {
+    var f = try TestFixture.init();
+    defer f.deinit();
+    const a = f.arena_state.allocator();
+    const io = std.testing.io;
+    const text = try read(a, io, f.roots(), "home", "b.txt", .{});
+    try std.testing.expectEqualStrings(&proto.sha256Hex("hello\n"), text.sha256.?);
+    const capped = try read(a, io, f.roots(), "home", "b.txt", .{ .max_bytes = 3 });
+    try std.testing.expect(capped.sha256 == null);
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "root/pic.png", .data = "\x89PNG" });
+    try std.testing.expect((try read(a, io, f.roots(), "home", "pic.png", .{})).sha256 == null);
+}
+
+test "files write replaces text atomically and keeps permissions" {
+    var f = try TestFixture.init();
+    defer f.deinit();
+    const a = f.arena_state.allocator();
+    const io = std.testing.io;
+    const before = try read(a, io, f.roots(), "home", "src/main.zig", .{});
+    if (comptime std.Io.File.Permissions.has_executable_bit) {
+        const file = try f.tmp.dir.openFile(io, "root/src/main.zig", .{});
+        defer file.close(io);
+        try file.setPermissions(io, .fromMode(0o751));
+    }
+    const result = try write(a, io, f.roots(), "home", "./src//main.zig", "const x = 2;\n", before.sha256.?);
+    try std.testing.expectEqualStrings("src/main.zig", result.path);
+    try std.testing.expectEqualStrings("home", result.root);
+    try std.testing.expectEqual(@as(u64, 13), result.size);
+    try std.testing.expectEqualStrings(&proto.sha256Hex("const x = 2;\n"), result.sha256);
+    const after = try read(a, io, f.roots(), "home", "src/main.zig", .{});
+    try std.testing.expectEqualStrings("const x = 2;\n", after.content);
+    try std.testing.expectEqualStrings(result.sha256, after.sha256.?);
+    if (comptime std.Io.File.Permissions.has_executable_bit) {
+        const stat = try f.tmp.dir.statFile(io, "root/src/main.zig", .{});
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0o751), stat.permissions.toMode() & 0o7777);
+    }
+    // No temp file is left beside the target.
+    var dir = try f.tmp.dir.openDir(io, "root/src", .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    var count: usize = 0;
+    while (try it.next(io)) |_| count += 1;
+    try std.testing.expectEqual(@as(usize, 2), count);
+
+    // The old hash is now stale: a second write from the same read conflicts.
+    try std.testing.expectError(error.Conflict, write(a, io, f.roots(), "home", "src/main.zig", "lost\n", before.sha256.?));
+    try std.testing.expectEqualStrings("const x = 2;\n", (try read(a, io, f.roots(), "home", "src/main.zig", .{})).content);
+    // Markdown and empty content are fine.
+    const md = try read(a, io, f.roots(), "home", "A.md", .{});
+    _ = try write(a, io, f.roots(), "home", "A.md", "", md.sha256.?);
+}
+
+test "files write refuses escapes, non-text, large and new files" {
+    var f = try TestFixture.init();
+    defer f.deinit();
+    const a = f.arena_state.allocator();
+    const io = std.testing.io;
+    const hash = proto.sha256Hex("hello\n");
+    const secret = proto.sha256Hex("secret");
+    try std.testing.expectError(error.InvalidPath, write(a, io, f.roots(), "home", "../outside/secret.txt", "x", &secret));
+    try std.testing.expectError(error.InvalidPath, write(a, io, f.roots(), "home", f.root, "x", &hash));
+    try std.testing.expectError(error.NotFile, write(a, io, f.roots(), "home", "escape.txt", "x", &secret));
+    try std.testing.expectError(error.PathOutsideRoots, write(a, io, f.roots(), "home", "escape/secret.txt", "x", &secret));
+    // A symlink inside the root is not written through either.
+    try std.testing.expectError(error.NotFile, write(a, io, f.roots(), "home", "b-link.txt", "x", &hash));
+    try std.testing.expectError(error.FileNotFound, write(a, io, f.roots(), "home", "new.txt", "x", &hash));
+    try std.testing.expectError(error.NotFile, write(a, io, f.roots(), "home", "src", "x", &hash));
+    try std.testing.expectError(error.NotFile, write(a, io, f.roots(), "home", "", "x", &hash));
+    try std.testing.expectError(error.RootNotFound, write(a, io, f.roots(), "nope", "b.txt", "x", &hash));
+    try std.testing.expectError(error.InvalidContent, write(a, io, f.roots(), "home", "b.txt", "x", "not-a-hash"));
+    try std.testing.expectError(error.InvalidContent, write(a, io, f.roots(), "home", "b.txt", "a\x00b", &hash));
+    try std.testing.expectError(error.InvalidContent, write(a, io, f.roots(), "home", "b.txt", "a\xff", &hash));
+
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "root/blob.dat", .data = "ab\x00cd" });
+    try std.testing.expectError(error.NotText, write(a, io, f.roots(), "home", "blob.dat", "x", &proto.sha256Hex("ab\x00cd")));
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "root/pic.png", .data = "\x89PNG" });
+    try std.testing.expectError(error.NotText, write(a, io, f.roots(), "home", "pic.png", "x", &proto.sha256Hex("\x89PNG")));
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "root/doc.pdf", .data = "%PDF" });
+    try std.testing.expectError(error.NotText, write(a, io, f.roots(), "home", "doc.pdf", "x", &proto.sha256Hex("%PDF")));
+
+    // A file larger than the cap is only ever read truncated (no sha256), and
+    // the write refuses it even with the right hash; so does oversized content.
+    const big = try a.alloc(u8, proto.MAX_WRITE_BYTES + 1);
+    @memset(big, 'a');
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "root/big.txt", .data = big });
+    const truncated = try read(a, io, f.roots(), "home", "big.txt", .{ .max_bytes = proto.MAX_WRITE_BYTES });
+    try std.testing.expect(truncated.truncated and truncated.sha256 == null);
+    try std.testing.expectError(error.TooLarge, write(a, io, f.roots(), "home", "big.txt", "x", &proto.sha256Hex(big)));
+    try std.testing.expectError(error.TooLarge, write(a, io, f.roots(), "home", "b.txt", big, &hash));
+    try std.testing.expectEqualStrings("hello\n", (try read(a, io, f.roots(), "home", "b.txt", .{})).content);
 }

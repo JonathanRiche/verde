@@ -415,6 +415,9 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     .{ .method = "workspace.files.search", .scope_mask = REPOSITORY_READ },
     .{ .method = "workspace.files.list", .scope_mask = REPOSITORY_READ },
     .{ .method = "workspace.files.read", .scope_mask = REPOSITORY_READ },
+    // Saving an edited text file changes the working tree like a commit does,
+    // so it needs the same chat:write + repository:read pair.
+    .{ .method = "workspace.files.write", .scope_mask = GIT_COMMIT },
     .{ .method = "git.changes.summary", .scope_mask = REPOSITORY_READ },
     .{ .method = "git.changes.status", .scope_mask = REPOSITORY_READ },
     .{ .method = "git.changes.review", .scope_mask = REPOSITORY_READ },
