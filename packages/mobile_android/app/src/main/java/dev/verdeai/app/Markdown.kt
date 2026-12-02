@@ -108,7 +108,14 @@ private fun AnnotatedString.Builder.appendInline(node: MarkdownNode, style: MdSt
         "emphasis" -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { children() }
         "strong" -> withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { children() }
         "strike" -> withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) { children() }
-        "code" -> withStyle(SpanStyle(fontFamily = VerdeMono, color = style.codeForeground, background = style.codeBackground)) { append(node.text ?: "") }
+        "code" -> {
+            val code = SpanStyle(fontFamily = VerdeMono, color = style.codeForeground, background = style.codeBackground)
+            val citation = node.citation
+            if (citation == null) withStyle(code) { append(node.text ?: "") }
+            else withLink(LinkAnnotation.Clickable("citation", TextLinkStyles(code.merge(SpanStyle(color = style.link, textDecoration = TextDecoration.Underline)))) { onCitation(citation) }) {
+                append(node.text ?: "")
+            }
+        }
         "line_break" -> append('\n')
         "link" -> {
             val citation = node.citation

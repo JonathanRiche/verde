@@ -236,7 +236,8 @@ const Builder = struct {
                         @memcpy(restored, self.source[pos..][0..c.text.len]);
                         self.cursor = pos + c.text.len;
                     }
-                    node = .{ .kind = "code", .start = pos, .end = self.cursor, .text = restored };
+                    // Agents usually cite files as `/abs/path.ext`; make those openable too.
+                    node = .{ .kind = "code", .start = pos, .end = self.cursor, .text = restored, .citation = try codeCitation(self.a, restored) };
                     // Skip closing delimiter so repeated text cannot bind to it.
                     while (self.cursor < self.source.len and self.source[self.cursor] == '`') self.cursor += 1;
                 },
@@ -365,6 +366,14 @@ pub fn citation(a: A, destination: []const u8) Error!?Citation {
     // Absolute paths must look like files; app routes such as /login are inert.
     if (line == null and std.fs.path.extension(path[0..end]).len == 0) return null;
     return .{ .path = try a.dupe(u8, path[0..end]), .line = line, .end_line = end_line };
+}
+
+/// Inline code is cited only when it is literally an absolute file path (no
+/// URL forms, percent-escapes or whitespace), so shell snippets stay plain code.
+fn codeCitation(a: A, text: []const u8) Error!?Citation {
+    if (!std.mem.startsWith(u8, text, "/")) return null;
+    for (text) |c| if (c == ' ' or c == '\t' or c == '%' or c == '?') return null;
+    return citation(a, text);
 }
 
 /// Positive decimal line number within JS safe-integer range, or 0.

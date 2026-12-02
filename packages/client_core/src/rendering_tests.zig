@@ -51,6 +51,20 @@ test "web raw HTML and javascript security fixtures stay inert" {
     }
 }
 
+test "inline code absolute file paths become citations" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const page = find((try rendering.markdown.render(a, "Open `/home/u/mockups/ui-mockup.html` now")).nodes, "code").?;
+    try eql("/home/u/mockups/ui-mockup.html", page.text.?);
+    try eql("/home/u/mockups/ui-mockup.html", page.citation.?.path);
+    const ranged = find((try rendering.markdown.render(a, "`/src/main.zig:10-20`")).nodes, "code").?.citation.?;
+    try eql("/src/main.zig", ranged.path);
+    try expect(ranged.line.? == 10 and ranged.end_line.? == 20);
+    for ([_][]const u8{ "`ls -la`", "`/usr/bin/env`", "`/bin/cat /tmp/a.txt`", "`src/rel.zig`", "`/api/file.json`", "`/a%20b.txt`", "`file:///x.txt`" }) |input|
+        try expect(find((try rendering.markdown.render(a, input)).nodes, "code").?.citation == null);
+}
+
 fn framed(a: std.mem.Allocator, path: []const u8, patch: []const u8) ![]const u8 {
     return std.fmt.allocPrint(a, "FILE\t{d}\t1\t1\t{d}\n{s}{s}", .{ path.len, patch.len, path, patch });
 }

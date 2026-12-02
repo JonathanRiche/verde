@@ -154,7 +154,10 @@ private func appendInline(_ node: MarkdownNode, _ style: InlineStyle, into out: 
     case "emphasis": s.intent.insert(.emphasized); children(s)
     case "strong": s.intent.insert(.stronglyEmphasized); children(s)
     case "strike": s.strike = true; children(s)
-    case "code": s.intent.insert(.code); s.code = true; run(node.text ?? "", s)
+    case "code":
+        s.intent.insert(.code); s.code = true
+        if let citation = node.citation, let url = citationURL(citation) { s.link = url }
+        run(node.text ?? "", s)
     case "line_break": run("\n", style)
     case "link":
         if let citation = node.citation, let url = citationURL(citation) {
