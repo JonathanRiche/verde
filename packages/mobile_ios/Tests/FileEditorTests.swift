@@ -261,4 +261,15 @@ final class FileEditorTests: XCTestCase {
         XCTAssertEqual(color(0), resolved(UIColor(VerdeTheme.text)))
         XCTAssertNotNil(storage.attribute(.font, at: 0, effectiveRange: nil))
     }
+
+    func testLargeFilesSplitIntoWholeLinePiecesWithByteOffsets() {
+        let text = "aaaa\nbé\ncccc\nd"
+        // Lines are 5, 4 ("bé\n" is 4 UTF-8 bytes), 5 and 1 bytes; 9-byte pieces keep whole lines.
+        let chunks = highlightChunks(text, maxBytes: 9)
+        XCTAssertEqual(chunks, [HighlightChunk(base: 0, text: "aaaa\nbé\n"), HighlightChunk(base: 9, text: "cccc\nd")])
+        XCTAssertEqual(chunks.map(\.text).joined(), text)
+        // A single line over the budget is its own piece; CRLF lines split after their \n byte.
+        XCTAssertEqual(highlightChunks("x\r\nyyyyyyyyyyyy\r\nz", maxBytes: 4).map(\.text), ["x\r\n", "yyyyyyyyyyyy\r\n", "z"])
+        XCTAssertEqual(highlightChunks(""), [])
+    }
 }

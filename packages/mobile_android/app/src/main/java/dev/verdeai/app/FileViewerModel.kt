@@ -309,7 +309,7 @@ internal class FileViewerModel(
     val limit = viewerLimit(kind)
     private var core: CoreHost? = null
     private var job: Job? = null
-    private val highlights = RenderCache(32).highlight
+    private val highlights = RenderCache(64).highlight
     private val highlightLock = Any()
     private val mutableDownload = MutableStateFlow<DownloadStatus>(DownloadStatus.Idle)
     val download = mutableDownload.asStateFlow()
@@ -399,7 +399,7 @@ internal class FileViewerModel(
     suspend fun highlightDraft(text: String) {
         val language = path?.let(::diffLanguage) ?: return
         if (edit.value == null || draftSpans.text == text) return
-        val spans = highlight(text, language).value ?: return
+        val spans = highlightFile(text, language) ?: return
         if (edit.value != null && draft == text) draftSpans = DraftSpans(text, editSpans(text, spans))
     }
 
@@ -555,7 +555,7 @@ internal class FileViewerModel(
             if (text == null) FileContent.Unsupported(bytes.size.toLong(), path?.let(::fileTypeLabel) ?: "Binary file")
             else {
                 val language = path?.let(::diffLanguage)
-                val spans = if (language != null) highlight(text, language).value.orEmpty() else emptyList()
+                val spans = if (language != null) highlightFile(text, language).orEmpty() else emptyList()
                 val plain = FileContent.Text(text, lineStarts(text), spans)
                 val nodes = if (kind == ViewerKind.Markdown) markdown(host, text) else null
                 if (kind == ViewerKind.Html) FileContent.Html(plain) else if (nodes != null) FileContent.Markdown(plain, nodes) else plain
@@ -568,6 +568,23 @@ internal class FileViewerModel(
         if (selector.length > TranscriptModel.MAX_RENDER_SELECTOR) return null
         return try { CoreJson.decodeFromJsonElement<MarkdownQuery>(host.query(selector)).data?.nodes }
             catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+    }
+
+    /**
+     * Highlights a whole file in [highlightChunks] pieces, so files over the core's per-call budget
+     * are colored too; editing re-highlights only the changed pieces (the rest hit the cache).
+     * Null when no piece could be highlighted.
+     */
+    private suspend fun highlightFile(text: String, language: String): List<RenderSpan>? {
+        if (text.length > MAX_FILE_HIGHLIGHT_CHARS) return null
+        var any = false
+        val out = ArrayList<RenderSpan>()
+        for (chunk in highlightChunks(text)) {
+            val spans = highlight(chunk.text, language).value ?: continue
+            any = true
+            spans.mapTo(out) { RenderSpan(it.start + chunk.base, it.end + chunk.base, it.kind) }
+        }
+        return if (any) out else null
     }
 
     override fun cachedHighlight(code: String, language: String) = synchronized(highlightLock) { highlights[language + "\u0000" + code] }

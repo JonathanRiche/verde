@@ -152,7 +152,7 @@ final class FileViewerModel: HighlightSource {
     /// `sha256` of `text` when the core said this device may edit and save it (Files-tab reads only).
     private(set) var editBase: String?
     private var host: CoreHost?
-    private var highlights = RenderLRU<RenderResult<[RenderSpan]>>(32)
+    private var highlights = RenderLRU<RenderResult<[RenderSpan]>>(64)
     @ObservationIgnored private var cachedSplit: FileSplit?
     /// `split()`'s lines in the syntax palette (nil when not highlighted).
     func styledLines() -> [AttributedString]? {
@@ -163,13 +163,27 @@ final class FileViewerModel: HighlightSource {
         return lines
     }
     private func language(_ path: String) -> String { (path as NSString).pathExtension.lowercased() }
-    /// Syntax ranges for the editor's `draft` of `path`, under the same 64 KiB cap as the viewer.
+    /// Syntax ranges for the editor's `draft` of `path`, highlighted like the viewer.
     func editorSyntax(_ draft: String, path: String) async -> [DiffRange]? {
         let language = language(path)
-        guard !language.isEmpty, draft.utf8.count <= 64 * 1024 else { return nil }
-        return await highlight(draft, language: language).value.map { highlightRanges(draft, $0) }
+        guard !language.isEmpty else { return nil }
+        return await fileSyntax(draft, language: language)
     }
-    func clear() { previewAccess?.close(); previewAccess = nil; audio = nil; unsupported = nil; syntax = nil; cachedLines = nil; bytes = nil; original = false; partial = nil; editBase = nil; svg = nil; text = nil; blocks = nil; image = nil; pdf = nil; host = nil; highlights = RenderLRU(32); cachedSplit = nil }
+    /// Highlights a whole file in `highlightChunks` pieces, so files over the core's per-call budget
+    /// are colored too; editing re-highlights only the changed pieces (the rest hit the cache).
+    /// Nil when no piece could be highlighted.
+    private func fileSyntax(_ text: String, language: String) async -> [DiffRange]? {
+        guard text.utf16.count <= maxHighlightUnits else { return nil }
+        var spans: [RenderSpan] = []
+        var any = false
+        for chunk in highlightChunks(text) {
+            guard let value = await highlight(chunk.text, language: language).value else { continue }
+            any = true
+            spans += value.map { RenderSpan(start: $0.start + chunk.base, end: $0.end + chunk.base, kind: $0.kind) }
+        }
+        return any ? highlightRanges(text, spans) : nil
+    }
+    func clear() { previewAccess?.close(); previewAccess = nil; audio = nil; unsupported = nil; syntax = nil; cachedLines = nil; bytes = nil; original = false; partial = nil; editBase = nil; svg = nil; text = nil; blocks = nil; image = nil; pdf = nil; host = nil; highlights = RenderLRU(64); cachedSplit = nil }
     /// `text` split into display lines once, for the line-selectable viewer.
     func split() -> FileSplit? {
         guard let text else { return nil }
@@ -234,10 +248,10 @@ final class FileViewerModel: HighlightSource {
     }
     /// Syntax colours (S13: plain-text files use the shared palette) and the markdown preview of `decoded`.
     private func decorate(_ decoded: String, kind: ViewerKind, path: String) async throws {
-        if kind == .text, !language(path).isEmpty, decoded.utf8.count <= 64 * 1024 {
-            let spans = await highlight(decoded, language: language(path))
+        if kind == .text, !language(path).isEmpty {
+            let ranges = await fileSyntax(decoded, language: language(path))
             try Task.checkCancellation()
-            if let value = spans.value, text == decoded { syntax = highlightRanges(decoded, value) }
+            if let ranges, text == decoded { syntax = ranges }
         }
         if kind == .markdown, decoded.utf8.count <= 64 * 1024,
            let data = await utility("markdown", decoded), let parsed = try? JSONDecoder().decode(MarkdownQuery.self, from: data).data,

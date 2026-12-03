@@ -46,4 +46,17 @@ class EditorHighlightTest {
         assertEquals(listOf(0 to 5), out.text.spanStyles.map { it.start to it.end })
         assertEquals(7, out.offsetMapping.originalToTransformed(7))
     }
+
+    @Test
+    fun largeFilesSplitIntoWholeLinePiecesWithByteOffsets() {
+        val text = "aaaa\nbé\ncccc\nd"
+        // Lines are 5, 4 ("bé\n" is 4 UTF-8 bytes), 5 and 1 bytes; 9-byte pieces keep whole lines.
+        val chunks = highlightChunks(text, maxBytes = 9)
+        assertEquals(listOf("aaaa\nbé\n", "cccc\nd"), chunks.map { it.text })
+        assertEquals(listOf(0uL, 9uL), chunks.map { it.base })
+        assertEquals(text, chunks.joinToString("") { it.text })
+        // A single line over the budget is its own piece, never split mid-line.
+        assertEquals(listOf("x\n", "yyyyyyyyyyyy\n", "z"), highlightChunks("x\nyyyyyyyyyyyy\nz", maxBytes = 4).map { it.text })
+        assertEquals(emptyList<HighlightChunk>(), highlightChunks(""))
+    }
 }

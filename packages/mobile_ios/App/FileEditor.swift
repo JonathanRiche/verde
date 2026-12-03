@@ -321,3 +321,41 @@ func applyFileSyntax(_ storage: NSTextStorage, _ ranges: [DiffRange]) {
     }
     storage.endEditing()
 }
+
+/// UTF-8 bytes per highlight request: well under the core's 64 KiB text budget even after JSON escaping.
+let highlightChunkBytes = 30 * 1024
+/// Largest text (UTF-16 units) highlighted at all, in `highlightChunkBytes` pieces.
+let maxHighlightUnits = 1024 * 1024
+
+/// A piece of a file sent to the core on its own: `base` is its UTF-8 byte offset in the file.
+struct HighlightChunk: Equatable {
+    let base: UInt64
+    let text: String
+}
+
+/// Splits `text` into whole-line pieces of at most `maxBytes` UTF-8 bytes (a longer single line is
+/// its own piece), so files over the core's budget are highlighted piece by piece. Line-based
+/// languages color exactly as in one call; a tree-sitter language loses only context across a cut.
+func highlightChunks(_ text: String, maxBytes: Int = highlightChunkBytes) -> [HighlightChunk] {
+    var out: [HighlightChunk] = []
+    let utf8 = text.utf8
+    var chunkStart = utf8.startIndex
+    var chunkBytes = 0
+    var base: UInt64 = 0
+    var lineStart = utf8.startIndex
+    // Lines end after their newline byte (bytes, not Characters: "\r\n" is one Character).
+    while lineStart < utf8.endIndex {
+        let lineEnd = utf8[lineStart...].firstIndex(of: 10).map { utf8.index(after: $0) } ?? utf8.endIndex
+        let lineBytes = utf8.distance(from: lineStart, to: lineEnd)
+        if chunkBytes > 0, chunkBytes + lineBytes > maxBytes {
+            out.append(HighlightChunk(base: base, text: String(text[chunkStart..<lineStart])))
+            base += UInt64(chunkBytes)
+            chunkStart = lineStart
+            chunkBytes = 0
+        }
+        chunkBytes += lineBytes
+        lineStart = lineEnd
+    }
+    if chunkBytes > 0 { out.append(HighlightChunk(base: base, text: String(text[chunkStart...]))) }
+    return out
+}
