@@ -114,11 +114,11 @@ func renderDiffFile(_ source: DiffRenderSource, _ record: DiffRecord, path: Stri
 }
 
 /// The core caps utility text at 64 KiB; bigger sides skip syntax colouring.
-private let maxHighlightUnits = 60 * 1024
+private let maxDiffHighlightUnits = 60 * 1024
 
 @MainActor
 private func sideSpans(_ source: DiffRenderSource, _ text: String, _ language: String) async -> [RenderSpan] {
-    if text.isEmpty || text.utf16.count > maxHighlightUnits { return [] }
+    if text.isEmpty || text.utf16.count > maxDiffHighlightUnits { return [] }
     return await source.highlight(text, language: language).value ?? []
 }
 
