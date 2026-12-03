@@ -276,6 +276,11 @@ pub const mcp_chat_tools = [_][]const u8{
     "update_schedule",
     "delete_schedule",
     "run_schedule",
+    "remember",
+    "forget",
+    "journal",
+    "propose_routine",
+    "request_workspace",
 };
 
 pub const pane_commands = [_][]const u8{

@@ -1,6 +1,9 @@
 import { For, Show, createEffect, createMemo, createSignal, createUniqueId, onCleanup, onMount } from 'solid-js'
 import { acceptFileMention, acceptSlashCommand, fileMentionAtCaret, slashTokenAtCaret, type ComposerReplacement, type FileMatch, type SlashCommand } from '../lib/composer_commands'
+import { acceptMention, mentionCandidates, startedBy } from '../lib/companion_r2'
+import { companion } from '../lib/companion_state'
 import { store } from '../lib/store'
+import { CompanionAvatar } from './CompanionAvatar'
 import { parseUsageSummary } from '../lib/usage'
 import type { LivePane } from '../lib/types'
 import { UsageCard } from './UsageCard'
@@ -16,6 +19,8 @@ export interface ComposerSuggestControls {
 /** Suggestions never take ownership of the native textarea or IME selection. */
 export function ComposerSuggest(props: {
   pane: LivePane; draft: string; caret: number; composing: boolean
+  /// Offer companions for `@` (ask a companion about this chat).
+  companions?: boolean
   accept: (replacement: ComposerReplacement) => void
   controls: (controls: ComposerSuggestControls) => void
 }) {
@@ -35,7 +40,23 @@ export function ComposerSuggest(props: {
   const [selected, setSelected] = createSignal(0), [dismissed, setDismissed] = createSignal(false)
   const token = createMemo(() => props.composing ? null : slashTokenAtCaret(props.draft, props.caret) ?? fileMentionAtCaret(props.draft, props.caret))
   const slash = () => Boolean(token() && props.draft[token()!.start] === '/')
-  type Option = { key: string; title: string; detail: string; badge?: string; accept: () => ComposerReplacement | null }
+  type Option = {
+    key: string; title: string; detail: string; badge?: string; accept: () => ComposerReplacement | null
+    group?: 'companions' | 'files'; companionId?: string; disabled?: boolean
+  }
+  /// Companions first for `@`: started-this-chat, in-scope, then greyed ones.
+  const companionOptions = (): Option[] => {
+    const current = token()
+    if (!props.companions || !current || slash() || current.query.includes('/')) return []
+    const workspace_id = store.owningWorkspaceId(props.pane)
+    const started = startedBy(companion.crewIndex(), workspace_id, props.pane.thread_id)?.companion_id ?? null
+    const labelOf = (id: string) => store.workspaces().find((row) => row.workspace_id === id)?.label
+    return mentionCandidates(companion.companions(), current.query, { workspace_id, started_by: started, labelOf }).map((row) => ({
+      key: `companion:${row.companion.id}`, title: row.companion.name, detail: row.note, group: 'companions',
+      companionId: row.companion.id, disabled: row.disabled,
+      accept: () => (row.disabled ? null : acceptMention(props.draft, current, row.companion.name)),
+    }))
+  }
   const matches = (): Option[] => slash()
     ? commands().filter(command => command.name.slice(1).toLowerCase().includes(token()?.query.toLowerCase() ?? '')).map(command => ({
       key: command.name, title: command.name, detail: command.summary,
@@ -44,8 +65,9 @@ export function ComposerSuggest(props: {
     }))
     : files().map(file => {
       const slashAt = file.path.lastIndexOf('/')
-      return { key: file.path, title: file.file_name, detail: slashAt > 0 ? file.path.slice(0, slashAt) : '', accept: () => acceptFileMention(props.draft, props.caret, file.path) }
+      return { key: file.path, title: file.file_name, detail: slashAt > 0 ? file.path.slice(0, slashAt) : '', group: 'files' as const, accept: () => acceptFileMention(props.draft, props.caret, file.path) }
     })
+  const options = (): Option[] => (slash() ? matches() : [...companionOptions(), ...matches()])
   let generation = 0
   createEffect(() => {
     const current = token()
@@ -76,6 +98,7 @@ export function ComposerSuggest(props: {
   })
   const expanded = () => Boolean(token()) && !dismissed()
   const accept = (option: Option) => {
+    if (option.disabled) return
     const replacement = option.accept()
     if (replacement) props.accept(replacement)
     setDismissed(true)
@@ -84,27 +107,42 @@ export function ComposerSuggest(props: {
   const keydown = (event: KeyboardEvent) => {
     if (!expanded() || props.composing || event.isComposing || event.keyCode === 229) return false
     if (event.key === 'Escape') { event.preventDefault(); close(); return true }
-    if (!matches().length) return false
+    if (!options().length) return false
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault()
-      setSelected((index) => (index + (event.key === 'ArrowDown' ? 1 : -1) + matches().length) % matches().length)
+      setSelected((index) => (index + (event.key === 'ArrowDown' ? 1 : -1) + options().length) % options().length)
       document.getElementById(`${id}-${selected()}`)?.scrollIntoView({ block: 'nearest' })
       return true
     }
     if ((event.key === 'Enter' || event.key === 'Tab') && !event.shiftKey) {
-      event.preventDefault(); accept(matches()[selected()]!); return true
+      event.preventDefault(); accept(options()[selected()]!); return true
     }
     return false
   }
-  props.controls({ keydown, close, expanded, activeId: () => expanded() && matches().length ? `${id}-${selected()}` : undefined, listId: id })
-  return <Show when={expanded()}><div class="composer-suggest" style={{ "max-height": `${maxHeight()}px` }} aria-label={slash() ? 'Slash command suggestions' : 'File suggestions'}>
-    <div class="composer-surface-heading"><strong>{slash() ? 'Commands' : 'Files'}</strong><button type="button" onPointerDown={event => event.preventDefault()} onClick={close} aria-label="Dismiss suggestions">×</button></div>
-    <Show when={busy()}><p class="composer-detail" role="status">Loading…</p></Show>
+  props.controls({ keydown, close, expanded, activeId: () => expanded() && options().length ? `${id}-${selected()}` : undefined, listId: id })
+  const hasCompanions = () => options().some((option) => option.group === 'companions')
+  const heading = () => (slash() ? 'Commands' : hasCompanions() ? 'Ask a companion about this chat' : 'Files')
+  return <Show when={expanded()}><div class="composer-suggest" style={{ "max-height": `${maxHeight()}px` }} aria-label={slash() ? 'Slash command suggestions' : 'Mention suggestions'}>
+    <div class="composer-surface-heading"><strong>{heading()}</strong><button type="button" onPointerDown={event => event.preventDefault()} onClick={close} aria-label="Dismiss suggestions">×</button></div>
+    <Show when={busy() && !hasCompanions()}><p class="composer-detail" role="status">Loading…</p></Show>
     <Show when={message()}><p class="composer-detail" role="status">{message()}</p></Show>
-    <Show when={!busy() && !message() && !matches().length}><p class="composer-detail">{slash() ? 'No matching commands.' : 'No matching files.'}</p></Show>
-    <div id={id} role="listbox" aria-label={slash() ? 'Commands' : 'Files'}><For each={matches()}>{(option, index) => <button type="button" role="option" id={`${id}-${index()}`} aria-selected={selected() === index()} class="composer-suggestion" onPointerDown={event => event.preventDefault()} onClick={() => accept(option)}>
-      <strong>{option.title}<Show when={option.badge}><small> · {option.badge}</small></Show></strong><span>{option.detail}</span>
-    </button>}</For></div>
+    <Show when={!busy() && !message() && !options().length}><p class="composer-detail">{slash() ? 'No matching commands.' : 'No matching files.'}</p></Show>
+    <div id={id} role="listbox" aria-label={slash() ? 'Commands' : 'Mentions'}><For each={options()}>{(option, index) => <>
+      <Show when={option.group === 'files' && index() > 0 && options()[index() - 1]?.group === 'companions'}>
+        <p class="composer-detail"><strong>Files</strong></p>
+      </Show>
+      <button type="button" role="option" id={`${id}-${index()}`} aria-selected={selected() === index()} aria-disabled={option.disabled || undefined} class={`composer-suggestion ${option.disabled ? 'opacity-50' : ''}`} onPointerDown={event => event.preventDefault()} onClick={() => accept(option)}>
+        <strong class="flex items-center gap-1.5">
+          <Show when={option.companionId ? companion.companions().find((row) => row.id === option.companionId) : undefined}>
+            {(row) => <CompanionAvatar look={row().look} shape={row().shape} color={row().color} state="idle" class="h-5 w-5" decorations={false} />}
+          </Show>
+          {option.title}<Show when={option.badge}><small> · {option.badge}</small></Show>
+        </strong><span>{option.detail}</span>
+      </button>
+    </>}</For></div>
+    <Show when={hasCompanions()}>
+      <p class="composer-detail">Sends a link to this chat plus your message to the companion's ongoing thread. It replies there.</p>
+    </Show>
   </div></Show>
 }
 

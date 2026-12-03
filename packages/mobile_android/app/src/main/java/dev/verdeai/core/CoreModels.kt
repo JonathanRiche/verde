@@ -1404,6 +1404,9 @@ data class EventCompanionUpdate(
     val `model`: String? = null,
     val `orders`: String? = null,
     val `sort_index`: Long? = null,
+    val `lead`: Boolean? = null,
+    val `budget_limit`: Long? = null,
+    val `routines_freely`: Boolean? = null,
 ) : Event()
 
 @Serializable
@@ -1434,6 +1437,118 @@ data class EventCompanionNewConversation(
     val `wall_time_ms`: Long,
     val `intent_id`: String,
     val `id`: String,
+) : Event()
+
+@Serializable
+@SerialName("companion_activity_refresh")
+data class EventCompanionActivityRefresh(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `id`: String,
+    val `limit`: Long? = null,
+    val `before_ms`: Long? = null,
+) : Event()
+
+@Serializable
+@SerialName("companion_memory_refresh")
+data class EventCompanionMemoryRefresh(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `id`: String,
+) : Event()
+
+@Serializable
+@SerialName("companion_needs_you_refresh")
+data class EventCompanionNeedsYouRefresh(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `id`: String? = null,
+) : Event()
+
+@Serializable
+@SerialName("companion_crew_index_refresh")
+data class EventCompanionCrewIndexRefresh(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+) : Event()
+
+@Serializable
+@SerialName("companion_budget_extend")
+data class EventCompanionBudgetExtend(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `id`: String,
+    val `amount`: Long? = null,
+) : Event()
+
+@Serializable
+@SerialName("companion_memory_write")
+data class EventCompanionMemoryWrite(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `id`: String,
+    val `file`: String,
+    val `body`: String,
+) : Event()
+
+@Serializable
+@SerialName("companion_memory_undo")
+data class EventCompanionMemoryUndo(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `id`: String,
+    val `memory_id`: String,
+) : Event()
+
+@Serializable
+@SerialName("companion_routine_resolve")
+data class EventCompanionRoutineResolve(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `id`: String,
+    val `schedule_id`: String,
+    val `approve`: Boolean,
+) : Event()
+
+@Serializable
+@SerialName("companion_access_resolve")
+data class EventCompanionAccessResolve(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `id`: String,
+    val `request_id`: String,
+    val `action`: String,
+) : Event()
+
+@Serializable
+@SerialName("companion_ask")
+data class EventCompanionAsk(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `id`: String,
+    val `text`: String,
+    val `workspace_id`: String? = null,
+    val `thread_id`: String? = null,
 ) : Event()
 
 @Serializable
@@ -2932,6 +3047,15 @@ enum class CompanionKeyRole {
 }
 
 @Serializable
+data class CompanionBudget(
+    val `used`: Long = 0,
+    val `limit`: Long = 20,
+    val `extra_today`: Long = 0,
+    val `day`: String = "",
+    val `paused`: Boolean = false,
+)
+
+@Serializable
 data class CompanionEntry(
     val `id`: String,
     val `name`: String = "",
@@ -2949,6 +3073,10 @@ data class CompanionEntry(
     val `sort_index`: Long = 0,
     val `created_at_ms`: Long = 0,
     val `updated_at_ms`: Long = 0,
+    val `lead`: Boolean = false,
+    val `budget`: CompanionBudget = CompanionBudget(`used` = 0, `limit` = 20, `extra_today` = 0, `day` = "", `paused` = false),
+    val `needs_you`: Long = 0,
+    val `routines_freely`: Boolean = false,
 )
 
 @Serializable
@@ -3057,6 +3185,149 @@ data class CompanionCatalogQuery(
     val `api_version`: Long,
     val `revision`: String,
     val `data`: CompanionCatalog?,
+    val `error`: LocalError?,
+)
+
+@Serializable
+data class CompanionActivityEvent(
+    val `ts_ms`: Long = 0,
+    val `kind`: String = "",
+    val `summary`: String = "",
+    val `thread_id`: String = "",
+    val `workspace_id`: String = "",
+    val `routine_id`: String = "",
+    val `approval_id`: String = "",
+    val `outcome`: String = "",
+)
+
+@Serializable
+data class CompanionActivityView(
+    val `companion_id`: String = "",
+    val `loaded`: Boolean = false,
+    val `loading`: Boolean = false,
+    val `has_more`: Boolean = false,
+    val `events`: List<CompanionActivityEvent> = emptyList(),
+    val `error`: LocalError? = null,
+)
+
+@Serializable
+data class CompanionActivityQuery(
+    val `api_version`: Long,
+    val `revision`: String,
+    val `data`: CompanionActivityView?,
+    val `error`: LocalError?,
+)
+
+@Serializable
+data class CompanionMemoryTopic(
+    val `name`: String,
+    val `body`: String = "",
+)
+
+@Serializable
+data class CompanionJournalEntry(
+    val `date`: String,
+    val `body`: String = "",
+)
+
+@Serializable
+data class CompanionMemoryView(
+    val `companion_id`: String = "",
+    val `loaded`: Boolean = false,
+    val `loading`: Boolean = false,
+    val `soul`: String = "",
+    val `user`: String = "",
+    val `memory`: String = "",
+    val `topics`: List<CompanionMemoryTopic> = emptyList(),
+    val `journal`: List<CompanionJournalEntry> = emptyList(),
+    val `error`: LocalError? = null,
+)
+
+@Serializable
+data class CompanionMemoryQuery(
+    val `api_version`: Long,
+    val `revision`: String,
+    val `data`: CompanionMemoryView?,
+    val `error`: LocalError?,
+)
+
+@Serializable
+data class CompanionNeedsYouCard(
+    val `kind`: String,
+    val `id`: String = "",
+    val `companion_id`: String = "",
+    val `title`: String = "",
+    val `summary`: String = "",
+    val `workspace_id`: String = "",
+    val `thread_id`: String = "",
+    val `turn_id`: String = "",
+    val `approval_id`: String = "",
+    val `schedule_id`: String = "",
+    val `request_id`: String = "",
+    val `call_id`: String = "",
+    val `schedule`: String = "",
+    val `prompt`: String = "",
+    val `workspace_label`: String = "",
+    val `reason`: String = "",
+    val `used`: Long = 0,
+    val `limit`: Long = 0,
+    val `paused`: Boolean = false,
+    val `created_at_ms`: Long = 0,
+    val `detail_json`: String = "{}",
+)
+
+@Serializable
+data class CompanionNeedsYouView(
+    val `companion_id`: String? = null,
+    val `loaded`: Boolean = false,
+    val `loading`: Boolean = false,
+    val `cards`: List<CompanionNeedsYouCard> = emptyList(),
+    val `error`: LocalError? = null,
+)
+
+@Serializable
+data class CompanionNeedsYouQuery(
+    val `api_version`: Long,
+    val `revision`: String,
+    val `data`: CompanionNeedsYouView?,
+    val `error`: LocalError?,
+)
+
+@Serializable
+data class CompanionCrewEntry(
+    val `companion_id`: String,
+    val `workspace_id`: String,
+    val `thread_id`: String,
+    val `title`: String = "",
+    val `status`: String = "",
+    val `attention`: String = "",
+    val `updated_at_ms`: Long = 0,
+)
+
+@Serializable
+data class CompanionAsked(
+    val `intent_id`: String,
+    val `companion_id`: String,
+    val `workspace_id`: String = "",
+    val `thread_id`: String = "",
+    val `status`: String = "",
+    val `turn_id`: String = "",
+)
+
+@Serializable
+data class CompanionCrewIndexView(
+    val `loaded`: Boolean = false,
+    val `loading`: Boolean = false,
+    val `crew`: List<CompanionCrewEntry> = emptyList(),
+    val `last_asked`: CompanionAsked? = null,
+    val `error`: LocalError? = null,
+)
+
+@Serializable
+data class CompanionCrewIndexQuery(
+    val `api_version`: Long,
+    val `revision`: String,
+    val `data`: CompanionCrewIndexView?,
     val `error`: LocalError?,
 )
 

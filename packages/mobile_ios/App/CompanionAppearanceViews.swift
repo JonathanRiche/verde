@@ -67,6 +67,51 @@ struct CompanionLookGrid: View {
     }
 }
 
+/// The look `by` places along the picker order, wrapping around.
+func companionLookStep(_ look: CompanionLook, by: Int) -> CompanionLook {
+    let all = CompanionLook.allCases
+    guard let index = all.firstIndex(of: look) else { return .cubby }
+    return all[((index + by) % all.count + all.count) % all.count]
+}
+
+/// R2.3: the looks as a swipe carousel under the preview (Cubby first). Swiping the row scrolls; a
+/// tap picks; VoiceOver swipes up/down and the arrow keys step through the looks.
+struct CompanionLookCarousel: View {
+    @Binding var appearance: CompanionAppearance
+
+    private func step(_ by: Int) { appearance.look = companionLookStep(appearance.look, by: by) }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(CompanionLook.allCases) { look in
+                        PickerTile(appearance: CompanionAppearance(look: look, shape: appearance.shape, color: appearance.color),
+                                   title: look.label, selected: appearance.look == look, size: 40) { appearance.look = look }
+                            .frame(width: 64)
+                            .id(look)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+            .onChange(of: appearance.look, initial: true) { _, look in
+                withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(look, anchor: .center) }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Looks")
+        .accessibilityValue(appearance.look.label)
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment: step(1)
+            case .decrement: step(-1)
+            @unknown default: break
+            }
+        }
+        .accessibilityIdentifier("companion-look-carousel")
+    }
+}
+
 /// Cubby's fourteen shapes.
 struct CubbyShapeGrid: View {
     @Binding var appearance: CompanionAppearance
@@ -269,6 +314,9 @@ struct CompanionCreateView: View {
     /// The workspace whose New chat catalog lists harnesses and models.
     @State private var catalogWorkspace: String?
     @State private var catalogLoaded = false
+    /// R2.3 "↔ Works across": set on the new companion right after it is created.
+    @State private var scope = CompanionScope.all
+    @State private var scopeIDs = Set<String>()
     @State private var error: String?
     @State private var working = false
     @Environment(\.dismiss) private var dismiss
@@ -301,16 +349,20 @@ struct CompanionCreateView: View {
                     CompanionAvatar(appearance: appearance, state: .thinking, width: 110,
                                     label: cleanName.isEmpty ? "Preview" : cleanName, badges: false)
                         .padding(.vertical, 8)
+                        // Swipe the preview to try the next or previous look.
+                        .contentShape(Rectangle())
+                        .gesture(DragGesture(minimumDistance: 24).onEnded { value in
+                            if value.translation.width < -24 { appearance.look = companionLookStep(appearance.look, by: 1) }
+                            else if value.translation.width > 24 { appearance.look = companionLookStep(appearance.look, by: -1) }
+                        })
                     Text(companionAppearanceCaption(appearance, matchTheme: matchTheme) + " · works across all your workspaces")
                         .font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.subtle).multilineTextAlignment(.center)
                 }
                 .frame(maxWidth: .infinity)
             }
-            TitledSection("Pick a look") { CompanionLookGrid(appearance: $appearance) }
-            if appearance.look == .cubby {
-                TitledSection("Shape") { CubbyShapeGrid(appearance: $appearance) }
-            }
-            TitledSection("Color") { CompanionColorPicker(color: $appearance.color, matchTheme: matchTheme) }
+            Section {
+                CompanionLookCarousel(appearance: $appearance)
+            } header: { SectionTitle("Pick a look") } footer: { Text("Look: \(appearance.look.label) · swipe for more") }
             Section {
                 HStack {
                     TextField("Name", text: $name).textInputAutocapitalization(.words).submitLabel(.done)
@@ -324,6 +376,29 @@ struct CompanionCreateView: View {
             } header: { SectionTitle("Name it") } footer: {
                 Text("This is the name everyone sees. \(appearance.look.label) is just the costume.")
             }
+            Section {
+                Menu {
+                    Button { scope = .all } label: { scopeOption("All workspaces", on: scope == .all) }
+                    Button { scope = .selected } label: { scopeOption("Only selected…", on: scope == .selected) }
+                } label: {
+                    HStack {
+                        Text("↔ Works across: " + (scope == .all ? "All workspaces" : "\(scopeIDs.count) selected"))
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.down").font(.caption).foregroundStyle(VerdeTheme.subtle)
+                    }
+                    .frame(minHeight: 44).contentShape(Rectangle())
+                }
+                .accessibilityLabel("Works across, " + (scope == .all ? "All workspaces" : "\(scopeIDs.count) selected workspaces"))
+                .accessibilityIdentifier("companion-create-scope")
+                if scope == .selected {
+                    CompanionScopeEditor(scope: $scope, selected: $scopeIDs,
+                                         workspaces: workspacesBesideCompanionRow(browse.state.workspaces?.items ?? [], rowShown: true))
+                }
+            } footer: { Text(scope == .all ? "Every workspace, including ones you add later." : "Pick at least one workspace.") }
+            if appearance.look == .cubby {
+                TitledSection("Shape") { CubbyShapeGrid(appearance: $appearance) }
+            }
+            TitledSection("Color") { CompanionColorPicker(color: $appearance.color, matchTheme: matchTheme) }
             brainSection
             TitledSection("How independent?") { CompanionAutonomyPicker(autonomy: $autonomy) }
             if let error {
@@ -336,7 +411,7 @@ struct CompanionCreateView: View {
                     if working { ProgressView() } else { Text(cleanName.isEmpty ? "Meet your companion" : "Meet \(cleanName)") }
                 }
                 .buttonStyle(PrimaryButtonStyle())
-                .disabled(working || cleanName.isEmpty || provider.isEmpty || modelID.isEmpty)
+                .disabled(working || cleanName.isEmpty || provider.isEmpty || modelID.isEmpty || (scope == .selected && scopeIDs.isEmpty))
                 .keyboardShortcut(.defaultAction)
                 .accessibilityIdentifier("companion-create")
                 .listRowBackground(Color.clear)
@@ -384,6 +459,11 @@ struct CompanionCreateView: View {
         } header: { SectionTitle("Brain") } footer: { Text("Effort and speed can be changed later in Settings › Brain.") }
     }
 
+    private func scopeOption(_ title: String, on: Bool) -> some View {
+        if on { return AnyView(Label(title, systemImage: "checkmark")) }
+        return AnyView(Text(title))
+    }
+
     /// The host's harnesses as New chat offers them, preselecting the new-chat default (else Claude).
     private func loadCatalog() async {
         defer { catalogLoaded = true }
@@ -413,6 +493,13 @@ struct CompanionCreateView: View {
         defer { working = false }
         let draft = CompanionDraft(name: name, appearance: appearance, autonomy: autonomy, provider: provider, model: modelID)
         if let failure = await model.create(draft) { error = failure; return }
+        // Create never sends a scope; "Only selected…" is set on the new companion right away.
+        if scope == .selected, let id = model.active?.id {
+            var patch = CompanionPatch()
+            patch.scope = .selected
+            patch.scope_workspace_ids = scopeIDs.sorted()
+            if let failure = await model.update(id, patch) { error = failure }
+        }
         done()
         if !firstRun { dismiss() }
     }
@@ -450,7 +537,7 @@ struct CompanionAppearancePrefsSection: View {
             Toggle("Reduce companion motion", isOn: $reduceMotion)
                 .accessibilityIdentifier("companions-reduce-motion")
         } header: { SectionTitle("Companions") } footer: {
-            Text("Shortcuts are the Companions row in your workspace list and the create card on Home; the bubble stays either way. When matching is on, companions set to Auto recolor with your theme; when off they use their Original colors unless you set a color. Reduce motion shows still poses, and also follows Reduce Motion in iOS Accessibility settings.")
+            Text("Shortcuts are the Companions tab and the create card on Home; the Companions row in the drawer and the bubble stay either way. When matching is on, companions set to Auto recolor with your theme; when off they use their Original colors unless you set a color. Reduce motion shows still poses, and also follows Reduce Motion in iOS Accessibility settings.")
                 .font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted)
         }
     }

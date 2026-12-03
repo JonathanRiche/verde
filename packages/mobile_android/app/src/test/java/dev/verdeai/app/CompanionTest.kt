@@ -17,8 +17,9 @@ class CompanionTest {
             "loaded":true,"loading":false,"saving":false,"supported":true,"can_edit":true,"revision":3,"active_id":"c2","future":1,
             "companions":[
               {"id":"c1","name":"Juniper","look":"moss","shape":"cube","color":"#ff3b3b","scope":"selected","scope_workspace_ids":["ws1"],
-               "autonomy":"careful","provider":"claude","model":"opus","thread_id":"t1","workspace_id":"cws","orders":"Run tests.","sort_index":0},
-              {"id":"c2","name":"Otto"}],
+               "autonomy":"careful","provider":"claude","model":"opus","thread_id":"t1","workspace_id":"cws","orders":"Run tests.","sort_index":0,
+               "lead":true,"needs_you":2,"budget":{"used":8,"limit":20,"extra_today":0,"day":"2026-12-02"}},
+              {"id":"c2","name":"Otto","budget":{}}],
             "busy_ids":[],"last_created":{"intent_id":"i1","companion_id":"c2"},
             "crew":{"workspace_id":"cws","thread_id":"t1","loaded":true,"loading":false,"error":null,"links":[
               {"link_id":"l1","workspace_id":"other","parent_workspace_id":"cws","local_thread_id":"child","title":"Fix CI","provider":"codex",
@@ -31,6 +32,9 @@ class CompanionTest {
         assertEquals(AvatarSpec("moss", "cube", "#ff3b3b"), juniper.avatar)
         assertEquals(Autonomy.Careful, Autonomy.of(juniper.autonomy))
         assertEquals("1 workspace", scopeLabel(juniper))
+        assertTrue(juniper.lead)
+        assertEquals(2L, juniper.needs_you)
+        assertEquals("8/20 today", budgetText(juniper.budget))
         // Missing fields take the v2 defaults: Cubby, cube, auto, all, steady.
         val otto = view.companions[1]
         assertEquals(AvatarSpec("cubby", "cube", "auto"), otto.avatar)
@@ -62,7 +66,7 @@ class CompanionTest {
     }
 
     @Test fun namesMustBeNonEmptyAndUniqueIgnoringCase() {
-        val list = listOf(CompanionEntry("a", "Juniper"), CompanionEntry("b", "Otto"))
+        val list = listOf(CompanionEntry("a", "Juniper", budget = CompanionBudget()), CompanionEntry("b", "Otto", budget = CompanionBudget()))
         assertNotNull(companionNameProblem("  ", list))
         assertNotNull(companionNameProblem("juniper", list))
         assertNull(companionNameProblem("Juniper", list, exceptId = "a"))
@@ -77,7 +81,7 @@ class CompanionTest {
     }
 
     @Test fun activeFallsBackToTheFirstCompanion() {
-        val list = listOf(CompanionEntry("a", "A"), CompanionEntry("b", "B"))
+        val list = listOf(CompanionEntry("a", "A", budget = CompanionBudget()), CompanionEntry("b", "B", budget = CompanionBudget()))
         assertEquals("b", activeCompanion(list, "b")?.id)
         assertEquals("a", activeCompanion(list, "gone")?.id)
         assertNull(activeCompanion(emptyList(), "a"))
@@ -88,14 +92,14 @@ class CompanionTest {
             last_activity_at_ms = null, status = "idle", history_bucket = "Today")
         val workspaces = listOf(Workspace("w1", "verde", "/v", true, emptyList(), listOf(thread("w1", "x"))),
             Workspace("cmp", "Companions", "/c", true, emptyList(), listOf(thread("cmp", "t"))))
-        assertEquals("given", companionWorkspaceId(CompanionEntry("a", "A", thread_id = "t", workspace_id = "given"), workspaces))
-        assertEquals("w1", companionWorkspaceId(CompanionEntry("a", "A", thread_id = "x"), workspaces))
-        assertEquals("cmp", companionWorkspaceId(CompanionEntry("a", "A", thread_id = "unsynced"), workspaces))
-        assertEquals("", companionWorkspaceId(CompanionEntry("a", "A"), workspaces.take(1)))
+        assertEquals("given", companionWorkspaceId(CompanionEntry("a", "A", thread_id = "t", workspace_id = "given", budget = CompanionBudget()), workspaces))
+        assertEquals("w1", companionWorkspaceId(CompanionEntry("a", "A", thread_id = "x", budget = CompanionBudget()), workspaces))
+        assertEquals("cmp", companionWorkspaceId(CompanionEntry("a", "A", thread_id = "unsynced", budget = CompanionBudget()), workspaces))
+        assertEquals("", companionWorkspaceId(CompanionEntry("a", "A", budget = CompanionBudget()), workspaces.take(1)))
     }
 
     @Test fun patchesCarryOnlyChangedFields() {
-        val entry = CompanionEntry("a", "Juniper", look = CompanionLook.`moss`, color = "auto", orders = "x")
+        val entry = CompanionEntry("a", "Juniper", look = CompanionLook.`moss`, color = "auto", orders = "x", budget = CompanionBudget())
         assertNull(CompanionPatch(name = "Juniper", look = "moss", color = "auto", orders = "x").against(entry))
         assertEquals(CompanionPatch(look = "cubby", shape = "heart"), CompanionPatch(name = "Juniper", look = "cubby", shape = "heart").against(entry))
         assertEquals(CompanionPatch(scope = "selected", scopeWorkspaceIds = listOf("w")),
@@ -158,7 +162,7 @@ class CompanionTest {
         }
     }
 
-    private val juniper = CompanionEntry("a", "Juniper", look = CompanionLook.`moss`)
+    private val juniper = CompanionEntry("a", "Juniper", look = CompanionLook.`moss`, budget = CompanionBudget())
 
     private fun fixture(test: suspend CoroutineScope.(Core, CompanionSession) -> Unit) = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
@@ -171,7 +175,7 @@ class CompanionTest {
     @Test fun createReturnsTheNewIdFromLastCreated() = fixture { core, session ->
         core.handle = { event ->
             if (event is EventCompanionCreate) {
-                core.companions(5, listOf(juniper, CompanionEntry("b", event.name, look = CompanionLook.`cubby`)), active = "a",
+                core.companions(5, listOf(juniper, CompanionEntry("b", event.name, look = CompanionLook.`cubby`, budget = CompanionBudget())), active = "a",
                     created = CompanionCreated(event.intent_id, "b"))
                 core.settle(event.intent_id, "succeeded")
             }
@@ -227,7 +231,7 @@ class CompanionTest {
     @Test fun liveUpdatesFromTheCompanionsTopicReachTheView() = fixture { core, session ->
         assertEquals(listOf("a"), session.view.value?.companions?.map { it.id })
         // Another device created one: the core re-reads and announces the selector.
-        core.companions(7, listOf(juniper, CompanionEntry("z", "Zed")))
+        core.companions(7, listOf(juniper, CompanionEntry("z", "Zed", budget = CompanionBudget())))
         assertEquals(listOf("a", "z"), session.view.value?.companions?.map { it.id })
         assertEquals(7L, session.view.value?.revision)
     }

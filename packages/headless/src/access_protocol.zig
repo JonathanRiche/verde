@@ -332,6 +332,11 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     // The machine Companions: who the user's companions are, their looks,
     // brains, scope, standing orders, and which thread each one talks through.
     .{ .method = "companion.list", .scope_mask = CHAT_READ },
+    // Companions R2: activity log, memory files, crew index, needs-you cards.
+    .{ .method = "companion.activity.list", .scope_mask = CHAT_READ },
+    .{ .method = "companion.memory.read", .scope_mask = CHAT_READ },
+    .{ .method = "companion.crew.list", .scope_mask = CHAT_READ },
+    .{ .method = "companion.needs_you.list", .scope_mask = CHAT_READ },
     // Scheduled tasks: prompts the daemon sends into chats later or on a repeat.
     .{ .method = "schedule.list", .scope_mask = CHAT_READ },
     // Real-time voice: list providers (never keys) and mint short-lived
@@ -357,6 +362,17 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     .{ .method = "companion.delete", .scope_mask = CHAT_WRITE },
     .{ .method = "companion.set_active", .scope_mask = CHAT_WRITE },
     .{ .method = "companion.new_conversation", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.budget.extend", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.memory.write", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.memory.undo", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.memory.remember", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.memory.forget", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.journal.append", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.routine.propose", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.routine.resolve", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.access.request", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.access.resolve", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.ask", .scope_mask = CHAT_WRITE },
     // Moves a companion's conversation to another provider with a handoff.
     .{ .method = "companion.brain.switch", .scope_mask = CHAT_WRITE },
     .{ .method = "schedule.create", .scope_mask = CHAT_WRITE },

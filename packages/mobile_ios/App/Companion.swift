@@ -197,6 +197,15 @@ struct CompanionRow: Decodable, Identifiable, Equatable {
     var sort_index: Int64 = 0
     var created_at_ms: Int64 = 0
     var updated_at_ms: Int64 = 0
+    /// R2: the lead companion (★); at most one. `leadKnown` is false on hosts that don't send it.
+    var lead = false
+    var leadKnown = false
+    /// R2: background turns today against the daily limit ("8/20 today"); nil when the host doesn't send it.
+    var budget: CompanionBudget?
+    /// R2: the companion's needs-you cards (approvals, crew, proposals, requests, budget); nil when not sent.
+    var needs_you: Int?
+    /// R2: "may create routines freely" (proposed routines start enabled).
+    var routines_freely = false
 
     var look: CompanionLook { CompanionLook(wire: lookRaw) }
     var shape: CubbyShape { CubbyShape(wire: shapeRaw) }
@@ -223,7 +232,7 @@ struct CompanionRow: Decodable, Identifiable, Equatable {
 
     private enum Keys: String, CodingKey {
         case id, name, look, shape, color, scope, scope_workspace_ids, autonomy, provider, model, thread_id, workspace_id, orders
-        case sort_index, created_at_ms, updated_at_ms
+        case sort_index, created_at_ms, updated_at_ms, lead, budget, needs_you, routines_freely
     }
 
     init(from decoder: Decoder) throws {
@@ -244,10 +253,50 @@ struct CompanionRow: Decodable, Identifiable, Equatable {
         sort_index = flexibleInt(c, .sort_index) ?? 0
         created_at_ms = flexibleInt(c, .created_at_ms) ?? 0
         updated_at_ms = flexibleInt(c, .updated_at_ms) ?? 0
+        if let value = try? c.decodeIfPresent(Bool.self, forKey: .lead) { lead = value; leadKnown = true }
+        budget = try? c.decodeIfPresent(CompanionBudget.self, forKey: .budget)
+        needs_you = flexibleInt(c, .needs_you).map { Int($0) }
+        routines_freely = (try? c.decodeIfPresent(Bool.self, forKey: .routines_freely)) ?? false
     }
 
     /// The placeholder face shown before the first companion exists (never sent to the host).
     static let placeholder = CompanionRow(id: "", name: "Companion")
+}
+
+/// R2 budget (generated `CompanionBudget`): background turns (routines, wakes) per local day.
+extension CompanionBudget: Equatable {
+    static func == (a: CompanionBudget, b: CompanionBudget) -> Bool {
+        a.used == b.used && a.limit == b.limit && a.extra_today == b.extra_today && a.day == b.day && a.paused == b.paused
+    }
+    /// Today's allowance including any extension.
+    var allowance: Int64 { limit + extra_today }
+    /// "8/20 today".
+    var text: String { "\(used)/\(allowance) today" }
+    /// 0...1 for the meter.
+    var fraction: Double { allowance > 0 ? min(1, Double(used) / Double(allowance)) : 0 }
+    /// At or past 80%: the daemon raises a budget card.
+    var warning: Bool { allowance > 0 && Double(used) >= 0.8 * Double(allowance) }
+}
+
+/// R2 crew index row (generated `CompanionCrewEntry`, `companion.crew.list`): a chat a companion started.
+extension CompanionCrewEntry: Identifiable, Equatable {
+    var id: String { workspace_id + "/" + thread_id }
+    static func == (a: CompanionCrewEntry, b: CompanionCrewEntry) -> Bool {
+        a.companion_id == b.companion_id && a.workspace_id == b.workspace_id && a.thread_id == b.thread_id && a.title == b.title &&
+            a.status == b.status && a.attention == b.attention && a.updated_at_ms == b.updated_at_ms
+    }
+    /// The daemon's `attention` (approval, blocked, failed, running, done, idle), else from `status`.
+    var crewAttention: CrewAttention {
+        switch attention {
+        case "approval": return .approval
+        case "blocked": return .blocked
+        case "failed": return .failed
+        case "running": return .running
+        case "done": return .done
+        case "idle": return .idle
+        default: return CrewAttention(status: status)
+        }
+    }
 }
 
 /// `companion.list`: the machine's companions, sorted by `sort_index`.
@@ -321,6 +370,12 @@ struct CompanionPatch: Equatable {
     var model: String?
     var orders: String?
     var sort_index: Int64?
+    /// R2: make this companion the lead (the daemon clears the others) or remove it.
+    var lead: Bool?
+    /// R2: the daily background-turn limit (1...1000).
+    var budget_limit: Int64?
+    /// R2: "may create routines freely".
+    var routines_freely: Bool?
 
     var isEmpty: Bool { self == CompanionPatch() }
 
@@ -346,6 +401,9 @@ struct CompanionPatch: Equatable {
         if let model { out["model"] = .string(model) }
         if let orders { out["orders"] = .string(utf8Prefix(orders, CompanionRow.ordersLimit)) }
         if let sort_index { out["sort_index"] = .integer(sort_index) }
+        if let lead { out["lead"] = .bool(lead) }
+        if let budget_limit { out["budget_limit"] = .integer(min(1000, max(1, budget_limit))) }
+        if let routines_freely { out["routines_freely"] = .bool(routines_freely) }
         return out
     }
 }
@@ -695,6 +753,17 @@ enum CompanionMethod: String {
     case delete = "companion.delete"
     case setActive = "companion.set_active"
     case newConversation = "companion.new_conversation"
+    /// R2 @mention: a message to the companion's thread from another chat.
+    case ask = "companion.ask"
+    case activityRefresh = "companion.activity.list"
+    case memoryRefresh = "companion.memory.read"
+    case needsYouRefresh = "companion.needs_you.list"
+    case crewIndexRefresh = "companion.crew.list"
+    case budgetExtend = "companion.budget.extend"
+    case memoryWrite = "companion.memory.write"
+    case memoryUndo = "companion.memory.undo"
+    case routineResolve = "companion.routine.resolve"
+    case accessResolve = "companion.access.resolve"
     case linksList = "chat.links.list"
     case brainSwitch = "companion.brain.switch"
 }
@@ -773,6 +842,16 @@ struct CompanionClient {
         let data = try await send(.newConversation, ["id": .string(id)])
         guard let reply = try? JSONDecoder().decode(MutationResponse.self, from: data) else { throw CompanionRPCError.invalidResponse }
         return (reply.revision, reply.companion)
+    }
+
+    /// R2 @mention (`companion_ask`): "(from <workspace>/<chat>) <text>" on the companion's thread.
+    func ask(_ id: String, text: String, workspace: String, thread: String) async throws {
+        _ = try await send(.ask, ["id": .string(id), "text": .string(text), "workspace_id": .string(workspace), "thread_id": .string(thread)])
+    }
+
+    /// One R2 call that only needs its receipt: panel refreshes and card resolutions.
+    func perform(_ method: CompanionMethod, _ params: [String: JSONValue]) async throws {
+        _ = try await send(method, params)
     }
 
     func setActive(_ id: String) async throws -> (revision: Int64, activeID: String) {
@@ -954,4 +1033,22 @@ func brainSwitchErrorText(_ code: String?, name: String) -> String {
     case "provider_unavailable"?: return "That provider isn't available on the computer right now."
     default: return "Couldn't switch \(name)'s brain."
     }
+}
+
+// MARK: - R2 panels
+
+/// A panel selector's `{data: …}` envelope, read leniently.
+struct CompanionPanelQuery<T: Decodable>: Decodable { var data: T? }
+
+/// `companion.access.resolve` actions on a workspace request.
+enum CompanionAccessAction: String { case allowOnce = "allow_once", add, deny }
+
+/// R2 needs-you card kinds.
+enum CompanionCardKind: String { case approval, routineProposal = "routine_proposal", workspaceRequest = "workspace_request", budget, blocked }
+
+extension CompanionNeedsYouCard: Identifiable {
+    /// Unknown kinds from a newer host show as plain "open the chat" cards.
+    var cardKind: CompanionCardKind? { CompanionCardKind(rawValue: kind) }
+    /// A stable key for lists: the daemon's id, else the request it answers.
+    var cardKey: String { [kind, id, turn_id, call_id, schedule_id, request_id].joined(separator: "|") }
 }

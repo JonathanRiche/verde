@@ -2041,6 +2041,18 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                     return true;
                 }
             }
+            if (companion_ui.handleMemoryKeyDown(state, key_event)) {
+                // Companion memory editor (main view, Memory tab).
+                transient_keys.capture(key_event);
+                syncWindowTextInput(window, state);
+                return true;
+            }
+            if (companion_ui.handleMainViewKeyDown(state, key_event)) {
+                // Companion main view: header pills, tabs, cards (F6 enters).
+                transient_keys.capture(key_event);
+                syncWindowTextInput(window, state);
+                return true;
+            }
             if (ui_layout.handleCompanionTextShortcut(state, key_event, isPrimaryModifierPressed(key_event.mod))) {
                 syncWindowTextInput(window, state);
                 return true;
@@ -2392,6 +2404,10 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 return true;
             }
             if (agent_prompt_popover_ui.handleTextInput(state, text_input)) {
+                syncWindowTextInput(window, state);
+                return true;
+            }
+            if (companion_ui.handleMemoryTextInput(state, text_input)) {
                 syncWindowTextInput(window, state);
                 return true;
             }

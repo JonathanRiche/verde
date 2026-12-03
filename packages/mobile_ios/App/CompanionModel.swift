@@ -307,6 +307,176 @@ final class CompanionModel {
         return nil
     }
 
+    // MARK: Every companion (R2 Companions tab)
+
+    // MARK: R2 panels (their own selectors; the core keeps them live once read)
+
+    private func panel<T: Decodable>(_ selector: String, _ type: T.Type) -> T? {
+        guard let id = browse.hostID, let data = browse.hosts.session(id)?.store.snapshots[selector] else { return nil }
+        return (try? JSONDecoder().decode(CompanionPanelQuery<T>.self, from: data))?.data
+    }
+    /// `companion_crew_index`: every companion's crew, plus the last ask from this device.
+    var crewIndexView: CompanionCrewIndexView? { panel("companion_crew_index", CompanionCrewIndexView.self) }
+    /// `companion_activity` for the companion whose panels were last loaded.
+    var activityView: CompanionActivityView? { panel("companion_activity", CompanionActivityView.self) }
+    /// `companion_memory` for the companion whose panels were last loaded.
+    var memoryView: CompanionMemoryView? { panel("companion_memory", CompanionMemoryView.self) }
+    /// `companion_needs_you` cards (one companion's, or everyone's).
+    var needsYouView: CompanionNeedsYouView? { panel("companion_needs_you", CompanionNeedsYouView.self) }
+
+    /// The crew index across companions; empty until it loads.
+    var crewIndex: [CompanionCrewEntry] { crewIndexView?.crew ?? [] }
+
+    /// Needs-you cards for `id` from the loaded panel.
+    func needsYouCards(for id: String) -> [CompanionNeedsYouCard] {
+        (needsYouView?.cards ?? []).filter { $0.companion_id == id || ($0.companion_id.isEmpty && needsYouView?.companion_id == id) }
+    }
+
+    @ObservationIgnored private var crewIndexRequested: String?
+
+    /// Reads the crew index once per host; the core keeps it live from the `companions` topic.
+    func loadCrewIndex(force: Bool = false) async {
+        guard let host = browse.hostID, force || crewIndexRequested != host || crewIndexView?.loaded != true else { return }
+        crewIndexRequested = host
+        _ = await perform(.crewIndexRefresh, [:])
+    }
+
+    /// Reads one companion's Activity, Memory and Needs-you panels.
+    func loadPanels(_ id: String) async {
+        async let activity = perform(.activityRefresh, ["id": .string(id)])
+        async let memory = perform(.memoryRefresh, ["id": .string(id)])
+        async let needs = perform(.needsYouRefresh, ["id": .string(id)])
+        _ = await (activity, memory, needs)
+    }
+
+    /// The next page of activity (older than the oldest shown).
+    func loadMoreActivity(_ id: String) async {
+        guard let oldest = activityView?.events.last?.ts_ms else { return }
+        _ = await perform(.activityRefresh, ["id": .string(id), "before_ms": .integer(oldest)])
+    }
+
+    /// One R2 call; returns its error text. Doesn't block other saves (the core has its own write limit).
+    @discardableResult
+    func perform(_ method: CompanionMethod, _ params: [String: JSONValue]) async -> String? {
+        guard let host = browse.hostID, let rpc = rpc(host) else { return companionErrorText("offline") }
+        do {
+            try await CompanionClient(rpc: rpc).perform(method, params)
+            return nil
+        } catch {
+            if case .unsupported? = error as? CompanionRPCError { return companionErrorText("unsupported") }
+            return companionErrorText((error as? CompanionRPCError)?.code)
+        }
+    }
+
+    /// "Add 10" on a budget card.
+    func extendBudget(_ id: String, amount: Int64 = 10) async -> String? {
+        await perform(.budgetExtend, ["id": .string(id), "amount": .integer(amount)])
+    }
+
+    /// Saves one memory file (`soul`, `user`, `memory` or `topics/<name>`).
+    func writeMemory(_ id: String, file: String, body: String) async -> String? {
+        await perform(.memoryWrite, ["id": .string(id), "file": .string(file), "body": .string(body)])
+    }
+
+    /// Undoes a "Remembered" entry.
+    func undoMemory(_ id: String, memoryID: String) async -> String? {
+        await perform(.memoryUndo, ["id": .string(id), "memory_id": .string(memoryID)])
+    }
+
+    /// Approves or denies a proposed routine.
+    func resolveRoutine(_ id: String, scheduleID: String, approve: Bool) async -> String? {
+        let error = await perform(.routineResolve, ["id": .string(id), "schedule_id": .string(scheduleID), "approve": .bool(approve)])
+        if error == nil { await schedules.refresh() }
+        return error
+    }
+
+    /// Allow once / Add to its workspaces / Deny on a workspace request.
+    func resolveAccess(_ id: String, requestID: String, action: CompanionAccessAction) async -> String? {
+        await perform(.accessResolve, ["id": .string(id), "request_id": .string(requestID), "action": .string(action.rawValue)])
+    }
+
+    /// Approve / Deny on an approval card (`chat.turn.approve` with the card's turn and call).
+    func decide(_ card: CompanionNeedsYouCard, _ decision: ApprovalDecision) async -> String? {
+        guard let hostID = browse.hostID, let session = browse.hosts.session(hostID) else { return companionErrorText("offline") }
+        await session.start()
+        guard let host = await session.host else { return companionErrorText("offline") }
+        let target = ApprovalTarget(workspaceID: card.workspace_id, threadID: card.thread_id, turnID: card.turn_id, callID: card.call_id)
+        switch await decideApproval(host: host, target: target, decision: decision) {
+        case .sent:
+            _ = await perform(.needsYouRefresh, ["id": .string(card.companion_id)])
+            return nil
+        case .rejected: return "That approval is no longer waiting. Open the chat to see where it stands."
+        case .failed: return companionErrorText(nil)
+        }
+    }
+
+    /// R2 "Asked <Name>": the last ask sent from this chat, if any.
+    func lastAsked(workspace: String, thread: String) -> (row: CompanionRow, status: String)? {
+        guard let asked = crewIndexView?.last_asked, asked.workspace_id == workspace, asked.thread_id == thread,
+              let row = companions.first(where: { $0.id == asked.companion_id }) else { return nil }
+        return (row, asked.status)
+    }
+
+    /// Chats `row` started. Without the R2 index only the active companion's crew is known.
+    func crewEntries(for row: CompanionRow) -> [CompanionCrewEntry] {
+        let indexed = crewIndex.filter { $0.companion_id == row.id }
+        if !indexed.isEmpty || row.id != active?.id { return indexed }
+        return crew.map { link in
+            CompanionCrewEntry(companion_id: row.id, workspace_id: link.workspace_id, thread_id: link.local_thread_id,
+                               title: link.displayTitle, status: link.status, updated_at_ms: link.updated_at_ms)
+        }
+    }
+
+    /// Workspace labels by id.
+    var workspaceLabels: [String: String] {
+        Dictionary((browse.state.workspaces?.items ?? []).map { ($0.workspace_id, $0.label) }, uniquingKeysWith: { a, _ in a })
+    }
+
+    private func threadStatus(_ thread: String) -> String? {
+        guard !thread.isEmpty else { return nil }
+        for workspace in browse.state.workspaces?.items ?? [] {
+            if let summary = workspace.threads.first(where: { $0.thread_id == thread }) { return summary.status }
+        }
+        return nil
+    }
+
+    /// What waits on the user from `row`: its own chat and its crew's.
+    func needsYou(for row: CompanionRow) -> [NeedsYouItem] {
+        var threads = Set(crewEntries(for: row).map(\.thread_id))
+        if !row.thread_id.isEmpty { threads.insert(row.thread_id) }
+        return needsYou.filter { threads.contains($0.threadID) }
+    }
+
+    /// A card's state, status line and counts.
+    func cardInfo(for row: CompanionRow) -> CompanionCardInfo {
+        companionCardInfo(row: row, crew: crewEntries(for: row), ownStatus: threadStatus(row.thread_id), needs: needsYou(for: row),
+                          connected: browse.state.networkAvailable && browse.state.host?.phase == "ready", labels: workspaceLabels)
+    }
+
+    /// The companion that started `thread` (its crew), if any, from the crew index.
+    func startedBy(workspace: String, thread: String) -> CompanionRow? {
+        if let entry = crewIndex.first(where: { $0.thread_id == thread && ($0.workspace_id.isEmpty || $0.workspace_id == workspace) }) {
+            return companions.first { $0.id == entry.companion_id }
+        }
+        guard let active, crew.contains(where: { $0.local_thread_id == thread }) else { return nil }
+        return active
+    }
+
+    /// R2: make or remove the lead companion (★).
+    func setLead(_ id: String, _ lead: Bool) async -> String? { await update(id, CompanionPatch(lead: lead)) }
+
+    /// R2 @mention: every companion named "@Name" in `text` gets the message on its own thread,
+    /// with this chat as context. Never from a companion's own chat to itself.
+    func askMentioned(_ text: String, workspace: String, thread: String) async {
+        let targets = companionsMentioned(in: text, companions: companions).filter { $0.thread_id != thread }
+        guard !targets.isEmpty, let host = browse.hostID, let rpc = rpc(host) else { return }
+        let client = CompanionClient(rpc: rpc)
+        for row in targets {
+            do { try await client.ask(row.id, text: text, workspace: workspace, thread: thread) }
+            catch { notice = "Couldn't ask \(row.name). Update verde on the computer to ask companions from chats." }
+        }
+    }
+
     // MARK: Brain switch
 
     /// The brain switch this phone asked for (its failures are shown; others' are not).

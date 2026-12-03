@@ -77,6 +77,16 @@ fn defaultLiteral(comptime value: anytype, comptime suggested: []const u8, compt
     if (@typeInfo(T) == .@"enum") {
         return (if (lang == .kotlin) typeName(T, suggested, lang) else "") ++ ".`" ++ @tagName(value) ++ "`";
     }
+    if (@typeInfo(T) == .@"struct") {
+        // A struct default becomes a constructor call naming every field, so a
+        // missing key decodes to the same value the core would send.
+        const name = typeName(T, suggested, lang);
+        comptime var out: []const u8 = name ++ "(";
+        inline for (@typeInfo(T).@"struct".fields, 0..) |field, i| {
+            out = out ++ (if (i > 0) ", " else "") ++ "`" ++ field.name ++ "`" ++ (if (lang == .kotlin) " = " else ": ") ++ defaultLiteral(@field(value, field.name), name ++ pascal(field.name), lang);
+        }
+        return out ++ ")";
+    }
     return literal(value, lang);
 }
 

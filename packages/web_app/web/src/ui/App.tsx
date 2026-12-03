@@ -1,4 +1,4 @@
-import { Show, createEffect, createSignal, onCleanup, onMount } from 'solid-js'
+import { Show, createEffect, createSignal, on, onCleanup, onMount } from 'solid-js'
 
 import { store } from '../lib/store'
 import { applyReducedMotion } from '../lib/ui_config'
@@ -11,6 +11,9 @@ import { Icon } from './Icons'
 import { Palette, Settings, WorkspaceDialog } from './Overlays'
 import { ActionDialog } from './ActionDialog'
 import { CompanionDock, CompanionHost } from './Companion'
+import { CompanionsHere } from './CompanionChatBits'
+import { CompanionMainArea } from './CompanionMain'
+import { companion } from '../lib/companion_state'
 import { PrefixBar } from './PrefixBar'
 import { PaneActionsButton, Sidebar } from './Sidebar'
 import { WorkspaceCanvas } from './WorkspaceCanvas'
@@ -45,6 +48,10 @@ export function App() {
   onCleanup(() => clearTimeout(drawerExitTimer))
 
   const focused = () => store.focusedPane()
+  // Picking a workspace or pane leaves the full companion view.
+  createEffect(on(() => [store.workspaceId(), store.focusedPaneId()], () => {
+    if (companion.mainView()) companion.closeMain()
+  }, { defer: true }))
 
   return (
     <div class="flex h-full min-h-0 bg-[var(--chat-black)]">
@@ -88,7 +95,7 @@ export function App() {
             <Icon name="menu" />
           </button>
           <div class="min-w-0 flex-1 truncate text-[14px] font-medium">
-            {focused() ? store.paneTitle(focused()!) : (store.workspace()?.label ?? 'Verde')}
+            {companion.mainView() === 'needs' ? 'Needs you' : companion.mainView() ? (companion.active()?.name ?? 'Companions') : focused() ? store.paneTitle(focused()!) : (store.workspace()?.label ?? 'Verde')}
           </div>
           <Show when={focused()?.kind === 'chat' ? focused() : undefined} keyed>
             {(pane) => <><IssueBadges pane={pane} /><GitChangesChip pane={pane} /></>}
@@ -103,7 +110,13 @@ export function App() {
           </Show>
         </div>
 
-        <WorkspaceCanvas />
+        <Show
+          when={!companion.mainView()}
+          fallback={<CompanionMainArea />}
+        >
+          <CompanionsHere workspace_id={store.workspace()?.workspace_id} />
+          <WorkspaceCanvas />
+        </Show>
         <PrefixBar />
         <Show when={store.sidebarHidden()}>
           <button

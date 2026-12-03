@@ -44,6 +44,44 @@ internal sealed interface TranscriptItem {
     data class Background(val rows: List<ChatRow>) : TranscriptItem { override val key get() = "bg:" + rows.first().id }
     /** Pending tool approval — D-09 replaces the default renderer. */
     data class Approval(val approval: ChatApproval) : TranscriptItem { override val key get() = "approval:${approval.turn_id}:${approval.call_id}" }
+    /**
+     * Something a screen adds among the rows (companion crew pills, "Remembered" chips, needs-you
+     * cards). [content] is compared by identity, so build it once per [key] (see [CompanionInlines]).
+     */
+    class Extra(override val key: String, val content: @androidx.compose.runtime.Composable () -> Unit) : TranscriptItem
+}
+
+/** Inserts [extras] by time: each goes after the last row at or before its time ([at] null = the end). */
+internal fun mergeInline(items: List<TranscriptItem>, extras: List<Pair<Long?, TranscriptItem>>): List<TranscriptItem> {
+    if (extras.isEmpty()) return items
+    fun time(item: TranscriptItem): Long? = when (item) {
+        is TranscriptItem.Message -> item.row.created_at_ms
+        is TranscriptItem.Tool -> item.row.created_at_ms
+        is TranscriptItem.ToolGroup -> item.rows.lastOrNull()?.created_at_ms
+        is TranscriptItem.Think -> item.row.created_at_ms
+        is TranscriptItem.Diff -> item.row.created_at_ms
+        is TranscriptItem.Notice -> item.row.created_at_ms
+        is TranscriptItem.Usage -> item.row.created_at_ms
+        is TranscriptItem.ChildNotice -> item.row.created_at_ms
+        is TranscriptItem.Voice -> item.rows.lastOrNull()?.created_at_ms
+        is TranscriptItem.Background -> item.rows.lastOrNull()?.created_at_ms
+        else -> null
+    }
+    // Rows end before the trailing approval / working items.
+    val tail = items.indexOfFirst { it is TranscriptItem.Approval || it is TranscriptItem.Working }.let { if (it < 0) items.size else it }
+    val out = items.toMutableList()
+    // Insert newest first at fixed indices, so earlier insertions never shift later targets.
+    val placed = extras.map { (at, extra) ->
+        val index = if (at == null) tail else {
+            var i = 0
+            for (k in 0 until tail) { val t = time(items[k]); if (t != null && t <= at) i = k + 1 }
+            i
+        }
+        index to extra
+    }
+    placed.withIndex().sortedWith(compareByDescending<IndexedValue<Pair<Int, TranscriptItem>>> { it.value.first }.thenByDescending { it.index })
+        .forEach { (_, p) -> out.add(p.first, p.second) }
+    return out
 }
 
 /** Whether this item shows transcript row [id]: the target of a jump from the running-tasks bar or the Agents panel. */

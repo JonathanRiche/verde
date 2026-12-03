@@ -69,6 +69,29 @@ pub const HitAction = enum {
     menu_edit,
     /// First click arms "Delete X?", the second deletes (thread and memory).
     menu_remove,
+    /// "⋯" → Make lead (★).
+    menu_lead,
+    /// Main view header: the scope pill (opens the scope popover).
+    full_scope,
+    /// Main view header "⋯" (Edit, New conversation, Make lead, Delete).
+    full_more,
+    /// Main view right-panel tab (index into `FullTab`).
+    full_tab,
+    /// Needs-you card button: index = card * 4 + choice.
+    card_action,
+    /// ⚙︎ / Edit: daily budget limit (index 0 = −5, 1 = +5).
+    budget_step,
+    /// ⚙︎ / Edit: "May create routines freely".
+    routines_freely,
+    /// NEXT UP card: Stop (disable the next routine) / Redirect… (open it).
+    next_stop,
+    next_redirect,
+    /// Memory tab file chip (index: 0 SOUL, 1 USER, 2 MEMORY, 3 topics & journal).
+    memory_file,
+    /// Memory editor text (click places the caret; drag selects).
+    memory_text,
+    /// Memory editor Save.
+    memory_save,
     /// Modal layer under a sheet: swallows clicks, does nothing.
     sheet_backdrop,
     /// The sheet surface itself (blocks clicks to what is under it).
@@ -626,9 +649,74 @@ pub const Menu = enum {
     create,
     /// Edit sheet for the active companion: Look / Shape / Color / Works across.
     edit,
+    /// Main view scope popover: All / Only selected + checklist.
+    scope,
+    /// Main view "⋯" menu.
+    more,
 
     pub fn isSheet(self: Menu) bool {
         return self == .create or self == .edit;
+    }
+};
+
+pub const MAX_CREW_INDEX: usize = 48;
+pub const MAX_MAIN_STOPS: usize = 64;
+pub const MAX_CARDS: usize = 16;
+pub const MAX_ACTIVITY_EVENTS: usize = 40;
+pub const MEMORY_TEXT_CAPACITY: usize = 16 * 1024;
+pub const MEMORY_FILE_CAPACITY: usize = 16 * 1024;
+
+/// `companion.crew.list` row: which companion started which chat.
+pub const CrewIndexRow = struct {
+    companion_id: ShortText = .{},
+    workspace_id: ShortText = .{},
+    thread_id: ShortText = .{},
+    title: ShortText = .{},
+    attention: Attention = .idle,
+};
+
+pub const CardKind = enum { approval, routine_proposal, workspace_request, budget, blocked, other };
+
+/// `companion.needs_you.list` card, with the ids its buttons need.
+pub const NeedsCard = struct {
+    kind: CardKind = .other,
+    id: ShortText = .{},
+    companion_id: ShortText = .{},
+    title: ShortText = .{},
+    summary: ShortText = .{},
+    /// schedule_id, request_id, or workspace_id by kind.
+    ref: ShortText = .{},
+    /// thread_id (approval, blocked) or workspace label (workspace_request).
+    ref2: ShortText = .{},
+    /// approval: turn_id and call_id for `chat.turn.approve`.
+    turn_id: ShortText = .{},
+    call_id: ShortText = .{},
+};
+
+pub const ActivityEvent = struct {
+    ts_ms: i64 = 0,
+    kind: ShortText = .{},
+    summary: ShortText = .{},
+};
+
+/// Right-panel tabs of the companion main view (R2.2).
+pub const FullTab = enum {
+    needs_you,
+    activity,
+    crew,
+    routines,
+    memory,
+    settings,
+
+    pub fn label(self: FullTab) []const u8 {
+        return switch (self) {
+            .needs_you => "Needs you",
+            .activity => "Activity",
+            .crew => "Crew",
+            .routines => "Routines",
+            .memory => "Memory",
+            .settings => "⚙︎",
+        };
     }
 };
 
@@ -1128,6 +1216,36 @@ roster_rows: [MAX_ROSTER_ROWS]RosterRow = [_]RosterRow{.{}} ** MAX_ROSTER_ROWS,
 roster_row_count: usize = 0,
 /// The open create/edit sheet (`menu` is `.create` or `.edit`).
 sheet: Sheet = .{},
+/// Main view (and full view) keyboard stops: header pills, tabs, cards,
+/// crew rows, ⚙︎ controls. Rebuilt with the hits each refresh.
+main_stops: [MAX_MAIN_STOPS]SheetStop = undefined,
+main_stop_count: usize = 0,
+main_focus: ?SheetStop = null,
+main_focus_visible: bool = false,
+/// Right-panel tab of the full (expanded) companion view.
+full_tab: FullTab = .needs_you,
+/// R2 data behind the main view (daemon reads; empty on an older daemon).
+crew_index: [MAX_CREW_INDEX]CrewIndexRow = [_]CrewIndexRow{.{}} ** MAX_CREW_INDEX,
+crew_index_count: usize = 0,
+cards: [MAX_CARDS]NeedsCard = [_]NeedsCard{.{}} ** MAX_CARDS,
+card_count: usize = 0,
+activity_events: [MAX_ACTIVITY_EVENTS]ActivityEvent = [_]ActivityEvent{.{}} ** MAX_ACTIVITY_EVENTS,
+activity_event_count: usize = 0,
+activity_loaded: bool = false,
+/// Companion memory as one read-only text (SOUL, USER, MEMORY, topics, journal).
+memory_text: [MEMORY_TEXT_CAPACITY]u8 = undefined,
+memory_len: usize = 0,
+memory_loaded: bool = false,
+memory_scroll_y: f32 = 0.0,
+/// Memory tab: the file being viewed/edited (0 SOUL, 1 USER, 2 MEMORY, 3 topics & journal).
+memory_file: usize = 2,
+/// Editable bodies of SOUL.md, USER.md and MEMORY.md from the last read.
+memory_bodies: [3][MEMORY_FILE_CAPACITY]u8 = undefined,
+memory_body_lens: [3]usize = .{ 0, 0, 0 },
+/// Bumped on every memory read so the editor reloads an unedited file.
+memory_generation: u32 = 0,
+/// Collapsed COMPANIONS section in the sidebar.
+sidebar_collapsed: bool = false,
 /// "Delete X?" armed in the companion menu.
 remove_armed: bool = false,
 /// The empty-roster Create sheet opened itself during this panel open; it

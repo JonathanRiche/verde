@@ -1,6 +1,10 @@
 //! Palette-only chat workspace rendering.
 
 const std = @import("std");
+const companion_ui = @import("companion.zig");
+const companion_chat_bits = @import("companion_chat_bits.zig");
+const companion_transcript = @import("companion_transcript.zig");
+const composer_mentions = @import("../state/composer_mentions.zig");
 const palette = @import("palette");
 const zig_dif = @import("zig_dif");
 
@@ -470,6 +474,10 @@ const WorkspaceHeaderHitCache = struct {
     /// Linked-issue badge (`#123`) and its menu, for the chat in
     /// `issue_thread_buf` of workspace `issue_workspace_buf`.
     issue_badge_rect: palette.Rect = .{},
+    /// "↩ Back to <Name>" on a chat a companion started; opens that
+    /// companion (`companion_back_index` in the roster).
+    companion_back_rect: palette.Rect = .{},
+    companion_back_index: usize = 0,
     issue_thread_buf: [128]u8 = undefined,
     issue_thread_len: usize = 0,
     issue_workspace_buf: [128]u8 = undefined,
@@ -812,6 +820,9 @@ pub fn renderWorkspaceAtForPaneWithReserveAndTranscriptLayoutWidth(
         0.0;
 
     const header = palette.Rect{ .x = rect.x, .y = rect.y, .w = rect.w, .h = header_height };
+    // "Companions here" / "Asked <Name>" strip (R2.2 §5): the first row of
+    // the chat area, under the header.
+    const companion_strip_h: f32 = if (blocked_by_quick or subagent_view) 0.0 else companion_chat_bits.stripHeight(state);
     // The git / update card stack floats over this pane's top right (the
     // transcript runs under it); header tooltips stay off that band. It
     // depends only on last frame's card rects.
@@ -935,11 +946,11 @@ pub fn renderWorkspaceAtForPaneWithReserveAndTranscriptLayoutWidth(
 
     const body = palette.Rect{
         .x = rect.x,
-        .y = header.y + header.h,
+        .y = header.y + header.h + companion_strip_h,
         // Keeps the scrollbar track and clip clear of the linked drawer; the
         // content column itself comes from the full lane via chatLaneColumn.
         .w = rect.w - linked_lane_w,
-        .h = @max(composer_y - (header.y + header.h) - attachment_reserve - bang_mode_reserve - background_task_reserve - followup_reserve - approval_reserve - runtime_block_reserve - daemon_notice_reserve, theme.scaledUi(120.0)),
+        .h = @max(composer_y - (header.y + header.h + companion_strip_h) - attachment_reserve - bang_mode_reserve - background_task_reserve - followup_reserve - approval_reserve - runtime_block_reserve - daemon_notice_reserve, theme.scaledUi(120.0)),
     };
     const stacked_chat_browser = browser_visible and !split_chat_browser and body.h >= theme.scaledUi(300.0);
 
@@ -974,6 +985,11 @@ pub fn renderWorkspaceAtForPaneWithReserveAndTranscriptLayoutWidth(
     // Paint after the transcript so the opaque header strip wins over any scrolled
     // message geometry or GL text that would otherwise overlap the title bar.
     renderHeader(state, header, header_right_reserve, pane_id);
+    if (workspace_header_hit_count > 0) {
+        const header_hit = &workspace_header_hits[workspace_header_hit_count - 1];
+        companion_chat_bits.registerBackPill(state, header_hit.companion_back_rect, header_hit.companion_back_index, live_composer);
+    }
+    if (companion_strip_h > 0.0) companion_chat_bits.renderStrip(state, .{ .x = rect.x, .y = header.y + header.h, .w = rect.w, .h = companion_strip_h }, live_composer);
 
     if (!blocked_by_quick) {
         if (subagent_view) {
@@ -2550,6 +2566,7 @@ pub fn handleWorkspaceHeaderPaletteMouseButton(state: *app_state.AppState, x: f3
         }
     }
 
+    if (companion_chat_bits.handleMouseButton(state, x, y)) return true;
     const control_hit = workspaceHeaderControlHit(x, y) orelse {
         if (state.workspace_header_open_menu_open) {
             state.workspace_header_open_menu_open = false;
@@ -2561,6 +2578,11 @@ pub fn handleWorkspaceHeaderPaletteMouseButton(state: *app_state.AppState, x: f3
 
     if (control_hit.pane_id) |pane_id| _ = state.focusCurrentProjectWorkspacePane(pane_id);
 
+    if (rectContains(control_hit.companion_back_rect, x, y)) {
+        companion_ui.openFullView(state, control_hit.companion_back_index, null);
+        state.noteInteraction();
+        return true;
+    }
     if (rectContains(control_hit.issue_badge_rect, x, y) and control_hit.issue_thread_len > 0) {
         const was_open_here = issue_menu_open and paneIdEqual(issue_menu_pane_id, control_hit.pane_id);
         state.workspace_header_open_menu_open = false;
@@ -2659,7 +2681,7 @@ pub fn workspaceHeaderWantsPointerAt(state: *const app_state.AppState, x: f32, y
         // area only dismisses, so no pointer affordance there.
         if (rectContains(menu_hit.menu_panel_rect, x, y)) return false;
     }
-    return workspaceHeaderControlHit(x, y) != null;
+    return workspaceHeaderControlHit(x, y) != null or companion_chat_bits.wantsPointerAt(x, y);
 }
 
 pub fn handleFileSearchPaletteMouseButton(state: *app_state.AppState, x: f32, y: f32, down: bool) bool {
@@ -3861,6 +3883,8 @@ fn paneIdEqual(a: ?app_state.WorkspacePaneId, b: ?app_state.WorkspacePaneId) boo
 
 pub fn resetWorkspaceHeaderHitCache() void {
     workspace_header_hit_count = 0;
+    companion_chat_bits.resetHits();
+    companion_transcript.beginFrame(.{});
 }
 
 fn appendWorkspaceHeaderHit(pane_id: ?app_state.WorkspacePaneId, rect: palette.Rect) *WorkspaceHeaderHitCache {
@@ -3896,7 +3920,8 @@ fn workspaceHeaderControlHit(x: f32, y: f32) ?*WorkspaceHeaderHitCache {
             rectContains(hit.chevron_rect, x, y) or
             rectContains(hit.git_main_rect, x, y) or
             rectContains(hit.git_chevron_rect, x, y) or
-            rectContains(hit.issue_badge_rect, x, y))
+            rectContains(hit.issue_badge_rect, x, y) or
+            rectContains(hit.companion_back_rect, x, y))
         {
             return hit;
         }
@@ -4045,6 +4070,32 @@ fn renderHeader(state: *app_state.AppState, rect: palette.Rect, right_reserve: f
             }
         }
     }
+    // "started by <Name>" + "↩ Back to <Name>" on a chat a companion
+    // started (R2.2 §5), left of the issue badge when the title keeps room.
+    var companion_back_rect: palette.Rect = .{};
+    var companion_back_label: []const u8 = "";
+    var companion_started_label: []const u8 = "";
+    var companion_started_x: f32 = 0.0;
+    if (thread.committed and !subagent) {
+        if (companion_ui.crewOwnerFor(state, project.id, thread.local_thread_id)) |owner| {
+            const arena = state.palette_frame_text_arena.allocator();
+            companion_back_label = std.fmt.allocPrint(arena, "↩ Back to {s}", .{owner.name}) catch "";
+            companion_started_label = std.fmt.allocPrint(arena, "started by {s}", .{owner.name}) catch "";
+            const back_w = chromeLabelWidth(git_font, companion_back_label) + theme.scaledUi(20.0);
+            const started_w = chromeLabelWidth(git_font, companion_started_label);
+            const back_x = title_limit_x - button_gap - back_w;
+            if (back_x - title_x - title_gap >= theme.scaledUi(96.0)) {
+                companion_back_rect = snapRect(.{ .x = back_x, .y = rect.y + @max((rect.h - git_h) * 0.5, theme.scaledUi(4.0)), .w = back_w, .h = git_h });
+                title_limit_x = back_x;
+                header_hit.companion_back_rect = companion_back_rect;
+                header_hit.companion_back_index = owner.index;
+                if (back_x - button_gap - started_w - title_x - title_gap >= theme.scaledUi(96.0)) {
+                    companion_started_x = back_x - button_gap - started_w;
+                    title_limit_x = companion_started_x;
+                } else companion_started_label = "";
+            }
+        }
+    }
     // Provider update chip (`[logo Update Grok 1.0.77 | ×]`, drawn by the
     // layout's toast pass): left of the git button in the focused pane's
     // header when the title keeps its minimum width; otherwise the update
@@ -4146,6 +4197,16 @@ fn renderHeader(state: *app_state.AppState, rect: palette.Rect, right_reserve: f
             .w = git_chevron_size,
             .h = git_chevron_size,
         }, NF_COD_CHEVRON_DOWN, paletteColor(if (chevron_hover_git) theme.COLOR_WHITE else theme.COLOR_TEXT_SUBTLE), git_chevron_size, rect);
+    }
+
+    if (companion_back_rect.w > 0.0) {
+        const hover = mouse_ok and rectContains(companion_back_rect, mx, my);
+        const fill = theme.mix(theme.background(), theme.accent(), if (hover) 0.22 else 0.12);
+        queuePanel(state, companion_back_rect, paletteColor(fill), paletteColor(theme.mix(theme.background(), theme.accent(), 0.4)), companion_back_rect.h * 0.5, @max(@round(theme.scaledUi(1.0)), 1.0));
+        queueCenteredChromeLabel(state, companion_back_rect, companion_back_label, paletteColor(if (hover) theme.COLOR_WHITE else theme.mix(theme.COLOR_WHITE, theme.COLOR_TEXT_MUTED, 0.2)), git_font, rect);
+        if (companion_started_label.len > 0) {
+            queueChromeLabel(state, .{ .x = companion_started_x, .y = companion_back_rect.y + (git_h - git_font * 1.4) * 0.5, .w = chromeLabelWidth(git_font, companion_started_label) + 1.0, .h = git_font * 1.4 }, companion_started_label, paletteColor(theme.COLOR_TEXT_SUBTLE), git_font, rect);
+        }
     }
 
     if (issue_badge_rect.w > 0.0) {
@@ -5062,6 +5123,7 @@ fn renderTranscriptContent(state: *app_state.AppState, rect: palette.Rect, lane:
     // viewport) never reaches a row hidden under it.
     const hit_marks = StateHitMarks.take(state);
     var content_y = renderCommittedTranscript(state, thread, column, scroll_y, content_clip);
+    if (options.register_hits) renderCompanionTranscriptItems(state, thread, column, scroll_y, content_clip, active_geometry);
 
     content_y = renderPendingSlashCommand(state, column, content_y, content_clip);
     const pinned_status_shown = renderPendingTranscriptStream(state, thread, column, content_y, content_clip, clip, thread.messages.items.len);
@@ -5243,6 +5305,10 @@ fn transcriptLayoutVariantHash(state: *app_state.AppState) u64 {
     // the single write path), so hashing it is equivalent to hashing the map's
     // contents without iterating it every frame.
     hasher.update(std.mem.asBytes(&state.expanded_cards_revision));
+    // Companion thread items (crew cards, Remembered chips, approvals) add
+    // height after their rows; moving them relayouts.
+    const companion_items = companion_transcript.layoutHash(state);
+    hasher.update(std.mem.asBytes(&companion_items));
     return hasher.final();
 }
 
@@ -5326,7 +5392,8 @@ fn tryPatchToggledCardLayout(
     const new_height = (if (commandGroupRendersGrouped(messages, item.message_index, item.group_end))
         toolCallGroupHeight(state, messages, item.message_index, item.group_end, 0, width)
     else
-        transcriptCommittedMessageHeight(state, item.message_index, messages[item.message_index], width)) + orchestrationHeaderOffset(item);
+        transcriptCommittedMessageHeight(state, item.message_index, messages[item.message_index], width)) + orchestrationHeaderOffset(item) +
+        companion_transcript.rowExtrasHeight(state, thread, item.message_index, item.group_end);
     const estimate_before = estimatedPartialTranscriptHeight(thread);
     const delta = applyTranscriptRowHeightPatch(items, found, new_height);
     thread.transcript_layout_committed_height += delta;
@@ -5478,6 +5545,7 @@ fn ensureTranscriptLayout(
         // notification so it can be folded again.
         const orchestration_updates = expandedOrchestrationHeaderUpdates(state, thread.messages.items, message_index);
         if (orchestration_updates > 0) height += orchestrationHeaderHeight();
+        height += companion_transcript.rowExtrasHeight(state, thread, message_index, group_end);
         const committed_height = thread.transcript_layout_committed_height + height + theme.scaledUi(12.0);
         // Store tail-relative, newest-first positions. Extending older history
         // then leaves existing rows untouched and is amortized O(1).
@@ -5732,6 +5800,42 @@ fn logTranscriptStreamSettled(thread: anytype, has_pending_stream: bool, content
     );
 }
 
+/// Companion thread items (crew cards, Remembered chips, crew approvals) in
+/// the space their anchor rows reserved. Off-screen items still register
+/// their buttons so the F6 chain can reach and scroll to them.
+fn renderCompanionTranscriptItems(state: *app_state.AppState, thread: anytype, column: palette.Rect, scroll_y: f32, clip: palette.Rect, live: bool) void {
+    const extras = companion_transcript.extrasFor(state, thread);
+    if (extras.len == 0) return;
+    companion_transcript.setMenuBounds(clip);
+    const items = thread.transcript_layout_items.items;
+    const estimated_height = estimatedPartialTranscriptHeight(thread);
+    var last_item: ?usize = null;
+    for (extras) |extra| {
+        const item_index = layoutItemForMessage(items, extra.anchor) orelse continue;
+        if (last_item == item_index) continue;
+        last_item = item_index;
+        const item = items[item_index];
+        if (item.orchestration_collapsed) continue;
+        const row_bottom = column.y - scroll_y + estimated_height + item.top + item.height;
+        companion_transcript.renderBlock(state, extras, item.message_index, item.group_end, column, row_bottom, clip, live);
+    }
+    companion_chat_bits.drawItemFocusRing(state);
+    companion_transcript.drawMenu(state);
+}
+
+/// Layout row covering `message_index` (rows are stored newest first).
+fn layoutItemForMessage(items: []const chat_types.TranscriptLayoutItem, message_index: usize) ?usize {
+    var low: usize = 0;
+    var high = items.len;
+    while (low < high) {
+        const middle = low + (high - low) / 2;
+        if (items[middle].message_index > message_index) low = middle + 1 else high = middle;
+    }
+    if (low >= items.len) return null;
+    const item = items[low];
+    return if (message_index >= item.message_index and message_index < item.group_end) low else null;
+}
+
 fn renderCommittedTranscript(
     state: *app_state.AppState,
     thread: anytype,
@@ -5755,6 +5859,8 @@ fn renderCommittedTranscript(
         if (item.top > visible_bottom) break;
         var content_y = column.y - scroll_y + estimated_height + item.top;
         var item_height = item.height;
+        // Companion thread items take the bottom of the row (drawn after).
+        if (!item.orchestration_collapsed) item_height -= companion_transcript.rowExtrasHeight(state, thread, item.message_index, item.group_end);
         const message = thread.messages.items[item.message_index];
         if (item.orchestration_updates > 0) {
             renderOrchestrationSummaryRow(state, column, content_y, item, message.body, clip);
@@ -12046,11 +12152,24 @@ fn renderComposerFileSearchResults(state: *app_state.AppState) void {
     if (composer.w <= theme.scaledUi(160.0)) return;
 
     const results = state.fileSearchResults();
+    // Companions (R2.2 §5) list before files under "Ask a companion about
+    // this chat", with a footnote on what asking does. Rows share one index
+    // space: companions first, then files.
+    const companions = state.fileSearchCompanionRows();
+    const total = state.fileSearchRowCount();
     const row_height = theme.scaledUi(42.0);
-    const max_rows: usize = @min(results.len, file_search_hits.row_rects.len);
-    const visible_rows: usize = if (results.len == 0) 1 else @max(@as(usize, 1), @min(max_rows, 6));
+    const companion_row_h = theme.scaledUi(34.0);
+    const max_rows: usize = @min(total, file_search_hits.row_rects.len);
+    const visible_rows: usize = if (total == 0) 1 else @max(@as(usize, 1), @min(max_rows, 6));
     const pad = theme.scaledUi(COMPOSER_POPOVER_PAD_UI);
-    const panel = composerPopoverRect(composer, pad * 2.0 + row_height * @as(f32, @floatFromInt(visible_rows)));
+    const selected_index = state.fileSearchSelectedIndex();
+    const first_index = if (selected_index >= visible_rows) selected_index + 1 - visible_rows else 0;
+    const end_index = @min(first_index + visible_rows, total);
+    const mention_header_h: f32 = if (companions.len > 0) theme.scaledUi(26.0) else 0.0;
+    const mention_footer_h: f32 = if (companions.len > 0) theme.scaledUi(36.0) else 0.0;
+    var rows_h: f32 = if (total == 0) row_height else 0.0;
+    for (first_index..end_index) |index| rows_h += if (index < companions.len) companion_row_h else row_height;
+    const panel = composerPopoverRect(composer, pad * 2.0 + mention_header_h + rows_h + mention_footer_h);
     file_search_hits.panel_rect = panel;
 
     const previous_z = state.palette_overlay_batch.setZIndex(COMPOSER_FILE_SEARCH_Z);
@@ -12058,7 +12177,7 @@ fn renderComposerFileSearchResults(state: *app_state.AppState) void {
 
     queueComposerPopoverChrome(state, panel);
 
-    if (results.len == 0) {
+    if (total == 0) {
         // Empty state reads as a menu row (icon + label, vertically centred)
         // so the one-row popover is clearly attached to the "@" being typed.
         // "@" alone has no query yet; invite typing instead of reporting a miss.
@@ -12087,32 +12206,47 @@ fn renderComposerFileSearchResults(state: *app_state.AppState) void {
     const mouse_ok = state.transcript_controller.palette_mouse_in_workspace;
     const mx = state.transcript_controller.palette_mouse_x;
     const my = state.transcript_controller.palette_mouse_y;
-    const selected_index = state.fileSearchSelectedIndex();
-    const first_index = if (selected_index >= visible_rows) selected_index + 1 - visible_rows else 0;
-    const end_index = @min(first_index + visible_rows, results.len);
+
+    if (companions.len > 0) {
+        const caption_font = theme.scaledUi(11.0);
+        queueChromeLabel(state, .{ .x = panel.x + pad + theme.scaledUi(10.0), .y = panel.y + pad + (mention_header_h - caption_font * 1.4) * 0.5, .w = panel.w - pad * 2.0 - theme.scaledUi(20.0), .h = caption_font * 1.4 }, "ASK A COMPANION ABOUT THIS CHAT", paletteColor(theme.COLOR_TEXT_SUBTLE), caption_font, panel);
+        const note_font = theme.scaledUi(11.5);
+        const first = &state.companion_roster.entries[@min(companions[0].index, state.companion_roster.entries.len - 1)];
+        const name = if (selected_index < companions.len) state.companion_roster.entries[@min(companions[selected_index].index, state.companion_roster.entries.len - 1)].name.slice() else first.name.slice();
+        const note = std.fmt.allocPrint(state.palette_frame_text_arena.allocator(), "Sends a link to this chat plus your message to {s}'s thread. {s} replies there.", .{ name, name }) catch "";
+        queueChromeLabel(state, .{ .x = panel.x + pad + theme.scaledUi(10.0), .y = panel.y + panel.h - pad - mention_footer_h + (mention_footer_h - note_font * 1.4) * 0.5, .w = panel.w - pad * 2.0 - theme.scaledUi(20.0), .h = note_font * 1.4 }, note, paletteColor(theme.COLOR_TEXT_SUBTLE), note_font, panel);
+    }
 
     var visible_index: usize = 0;
     var result_index = first_index;
+    var row_y = panel.y + pad + mention_header_h;
     while (result_index < end_index) : ({
         result_index += 1;
         visible_index += 1;
     }) {
+        const this_h = if (result_index < companions.len) companion_row_h else row_height;
         const row = palette.Rect{
             .x = panel.x + pad,
-            .y = panel.y + pad + @as(f32, @floatFromInt(visible_index)) * row_height,
+            .y = row_y,
             .w = panel.w - pad * 2.0,
-            .h = row_height,
+            .h = this_h,
         };
+        row_y += this_h;
         file_search_hits.row_rects[visible_index] = row;
         file_search_hits.row_indices[visible_index] = result_index;
         file_search_hits.row_count = visible_index + 1;
+
+        if (result_index < companions.len) {
+            renderMentionCompanionRow(state, row, companions[result_index], result_index == selected_index, mouse_ok and rectContains(row, mx, my), panel);
+            continue;
+        }
 
         const hovered = mouse_ok and rectContains(row, mx, my);
         if (command_palette.rowHighlightFill(result_index == selected_index, hovered)) |fill| {
             queueRounded(state, row, paletteColor(fill), theme.scaledUi(7.0));
         }
 
-        const result = results[result_index];
+        const result = results[result_index - companions.len];
         const icon = file_icons.forFile(result.file_name);
         const icon_w = theme.scaledUi(28.0);
         queueIconText(state, .{
@@ -12136,6 +12270,29 @@ fn renderComposerFileSearchResults(state: *app_state.AppState) void {
             .h = theme.scaledUi(16.0),
         }, result.relative_path, paletteColor(theme.COLOR_TEXT_MUTED), theme.scaledUi(12.0), row);
     }
+}
+
+/// One companion row in the @ picker: avatar, name, and a right-aligned
+/// hint ("All workspaces", "started this chat", greyed "not in this
+/// workspace").
+fn renderMentionCompanionRow(state: *app_state.AppState, row: palette.Rect, candidate: composer_mentions.Candidate, selected: bool, hovered: bool, clip: palette.Rect) void {
+    if (candidate.index >= state.companion_roster.count) return;
+    const entry = &state.companion_roster.entries[candidate.index];
+    if (command_palette.rowHighlightFill(selected, hovered and !candidate.disabled)) |fill| {
+        queueRounded(state, row, paletteColor(fill), theme.scaledUi(7.0));
+    }
+    const avatar = theme.scaledUi(22.0);
+    const avatar_rect: palette.Rect = .{ .x = row.x + theme.scaledUi(8.0), .y = row.y + (row.h - avatar) * 0.5, .w = avatar, .h = avatar };
+    companion_ui.drawChipAvatar(state, entry.appearance(), avatar_rect, clip);
+    const dim = candidate.disabled;
+    const font = theme.scaledUi(14.0);
+    const hint_font = theme.scaledUi(12.0);
+    const hint = candidate.hint();
+    const hint_w = chromeLabelWidth(hint_font, hint);
+    const hint_x = row.x + row.w - theme.scaledUi(12.0) - hint_w;
+    const text_x = avatar_rect.x + avatar + theme.scaledUi(10.0);
+    queueChromeLabel(state, .{ .x = text_x, .y = row.y + (row.h - font * 1.4) * 0.5, .w = @max(hint_x - text_x - theme.scaledUi(8.0), 0.0), .h = font * 1.4 }, entry.name.slice(), paletteColor(if (dim) theme.COLOR_TEXT_SUBTLE else theme.COLOR_WHITE), font, row);
+    queueChromeLabel(state, .{ .x = hint_x, .y = row.y + (row.h - hint_font * 1.4) * 0.5, .w = hint_w + 1.0, .h = hint_font * 1.4 }, hint, paletteColor(if (dim) theme.withAlpha(theme.COLOR_TEXT_SUBTLE, 150) else theme.COLOR_TEXT_MUTED), hint_font, row);
 }
 
 fn renderComposerSlashCommands(state: *app_state.AppState) void {

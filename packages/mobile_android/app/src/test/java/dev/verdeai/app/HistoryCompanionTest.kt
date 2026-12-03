@@ -6,7 +6,7 @@ import org.junit.Test
 
 class HistoryCompanionTest {
     @Test fun companionThreadsAreHiddenBeforeGroupingWithoutHidingNamesakes() {
-        val companions = listOf(CompanionEntry("c", "Sprout", thread_id = "current"), CompanionEntry("other", "Fern", thread_id = "fern"))
+        val companions = listOf(CompanionEntry("c", "Sprout", thread_id = "current", budget = CompanionBudget()), CompanionEntry("other", "Fern", thread_id = "fern", budget = CompanionBudget()))
         fun row(id: String, title: String, at: Long) = ThreadSummary("ws", id, title, "codex", null, null,
             open = true, archived = false, last_activity_at_ms = at, status = "idle", history_bucket = "Today")
         val rows = listOf(row("current", "Sprout", 90), row("fern", "Fern", 70), row("regular", "Sprout", 50), row("older", "Regular chat", 40))

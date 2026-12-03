@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from 'solid-js'
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from 'solid-js'
 
 import { composerEnterShouldSubmit } from '../lib/composer_input'
 import { registerChatCommandPickers } from '../lib/commands'
@@ -21,6 +21,9 @@ import { GitChangesChip } from './GitChanges'
 import { type CommitNotice, commitNoticeLink, commitNoticeLocalOnly, parseCommitNotice } from '../lib/git_changes'
 import { UsageCard } from './UsageCard'
 import { parseUsageSummary } from '../lib/usage'
+import { interleaveByTime, parseAsk } from '../lib/companion_r2'
+import { companion } from '../lib/companion_state'
+import { AskedChips, StartedBy } from './CompanionChatBits'
 import { copyText, decorateCodeBlocks } from '../lib/highlight'
 import { DiffLayoutToggle, DiffPatch } from './DiffView'
 import { SidePanelToggle } from './SidePanel'
@@ -72,12 +75,31 @@ function renderMarkdown(body: string): string {
   return html
 }
 
-export function ChatPane(props: { pane: LivePane }) {
+/// A card an embedded view places among transcript rows by time.
+export interface TranscriptExtra {
+  key: string
+  ts_ms: number
+  /// Changes whenever the card must re-render.
+  version: string
+  render: () => JSX.Element
+}
+
+/// `embedded` renders the chat inside another view (the full companion view):
+/// no pane header, no canvas focus changes, a custom composer placeholder,
+/// time-placed `extras` and per-message `annotate` decorations.
+export interface EmbeddedChat {
+  placeholder: string
+  extras?: () => TranscriptExtra[]
+  annotate?: (message: Message) => JSX.Element | null
+}
+
+export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
   let scroller: HTMLDivElement | undefined
   let pinToBottom = true
   let initial_jump = true
   const messages = createMemo(() => store.messagesFor(props.pane))
-  const focused = () => store.focusedPaneId() === props.pane.pane_id
+  const focused = () => Boolean(props.embedded) || store.focusedPaneId() === props.pane.pane_id
+  const focusThisPane = () => { if (!props.embedded) store.focusPane(props.pane) }
 
   // Load only the viewport and its immediate neighbors, independent of focus.
   // Swiping the strip must not require a second tap to attach a transcript.
@@ -156,8 +178,13 @@ export function ChatPane(props: { pane: LivePane }) {
   type RenderItem =
     | { kind: 'row'; message: Message }
     | { kind: 'group'; items: Message[]; groupKind: 'tool' | 'subagent' }
+    | { kind: 'extra'; extra: TranscriptExtra }
   const itemKey = (item: RenderItem) =>
-    item.kind === 'row' ? `r:${item.message.message_id}` : `g:${item.groupKind}:${item.items[0]?.message_id ?? ''}`
+    item.kind === 'row' ? `r:${item.message.message_id}`
+      : item.kind === 'extra' ? `x:${item.extra.key}`
+        : `g:${item.groupKind}:${item.items[0]?.message_id ?? ''}`
+  const itemTime = (item: RenderItem) =>
+    item.kind === 'row' ? item.message.created_at_ms : item.kind === 'group' ? item.items[0]?.created_at_ms : null
   const allItems = createMemo<RenderItem[]>((prev) => {
     const out: RenderItem[] = []
     let run: Message[] = []
@@ -188,6 +215,13 @@ export function ChatPane(props: { pane: LivePane }) {
       out.push({ kind: 'row', message })
     }
     flush()
+    // Embedded views (the companion view) interleave their own cards by time.
+    const extras = props.embedded?.extras?.() ?? []
+    if (extras.length > 0) {
+      const merged = interleaveByTime(out, extras, itemTime)
+        .map((entry): RenderItem => ('item' in entry ? entry.item : { kind: 'extra', extra: entry.extra }))
+      out.splice(0, out.length, ...merged)
+    }
     if (!prev?.length) return out
     const prevByKey = new Map<string, RenderItem>()
     const prevGroupByMessage = new Map<string, Extract<RenderItem, { kind: 'group' }>>()
@@ -209,6 +243,9 @@ export function ChatPane(props: { pane: LivePane }) {
       if (!old || old.kind !== item.kind) return item
       if (old.kind === 'row' && item.kind === 'row') {
         return old.message === item.message ? old : item
+      }
+      if (old.kind === 'extra' && item.kind === 'extra') {
+        return old.extra.version === item.extra.version ? old : item
       }
       if (old.kind === 'group' && item.kind === 'group') {
         const same =
@@ -315,11 +352,12 @@ export function ChatPane(props: { pane: LivePane }) {
 
   return (
     <section ref={section} class={`chat-pane flex min-h-0 flex-1 flex-col ${subagent() ? 'bg-[color-mix(in_srgb,var(--accent)_8%,var(--chat-black))]' : 'bg-[var(--chat-black)]'}`}>
+      <Show when={!props.embedded}>
       <header
         class={`hidden h-10 shrink-0 items-center gap-2 border-b px-3 lg:flex ${
           subagent() ? 'border-[color-mix(in_srgb,var(--accent)_55%,var(--border-muted))]' : 'border-[var(--border-muted)]'
         }`}
-        onMouseDown={() => store.focusPane(props.pane)}
+        onMouseDown={focusThisPane}
       >
         <Show when={subagent()}>
           <span class="shrink-0 rounded-full bg-[color-mix(in_srgb,var(--accent)_18%,transparent)] px-2 py-0.5 text-[11px] font-medium tracking-wide text-[var(--accent)]">
@@ -339,12 +377,15 @@ export function ChatPane(props: { pane: LivePane }) {
             </span>
           </Show>
         </Show>
+        <StartedBy pane={props.pane} />
         <IssueBadges pane={props.pane} />
         <GitChangesChip pane={props.pane} />
         <ZoomButton pane={props.pane} />
         <SidePanelToggle />
         <PaneActionsButton pane={props.pane} />
       </header>
+      <StartedBy pane={props.pane} compact />
+      </Show>
       {/* [overflow-anchor:none]: the browser's own scroll anchoring repositions
           the viewport a frame late when a tall card collapses (visible jitter)
           and would double-compensate the manual anchoring in showEarlier and
@@ -365,7 +406,7 @@ export function ChatPane(props: { pane: LivePane }) {
         onKeyDown={(event) => {
           if (event.target === event.currentTarget && ['ArrowUp', 'PageUp', 'Home'].includes(event.key)) markReadIntent()
         }}
-        onMouseDown={() => store.focusPane(props.pane)}
+        onMouseDown={focusThisPane}
       >
         <div class="mx-auto flex w-full max-w-[900px] flex-col gap-3">
           <Show when={revealed()}>
@@ -391,9 +432,16 @@ export function ChatPane(props: { pane: LivePane }) {
           </Show>
           <For each={items()}>
             {(item) => <div data-transcript-item={itemKey(item)}>
-              {item.kind === 'group'
-                ? <ToolCallGroup items={item.items} workingSince={workingSince()} groupKind={item.groupKind} pane={props.pane} />
-                : <TranscriptRow message={item.message} pane={props.pane} />}
+              {item.kind === 'extra'
+                ? item.extra.render()
+                : item.kind === 'group'
+                  ? <ToolCallGroup items={item.items} workingSince={workingSince()} groupKind={item.groupKind} pane={props.pane} />
+                  : <TranscriptRow message={item.message} pane={props.pane} />}
+              <Show when={props.embedded?.annotate && item.kind !== 'extra'}>
+                <For each={item.kind === 'row' ? [item.message] : item.kind === 'group' ? item.items : []}>
+                  {(message) => props.embedded!.annotate!(message)}
+                </For>
+              </Show>
             </div>}
           </For>
           <Show when={messages().length === 0}>
@@ -414,7 +462,7 @@ export function ChatPane(props: { pane: LivePane }) {
       <ApprovalCard pane={props.pane} />
       <Show when={!subagent()}><ComposerFollowup pane={props.pane} /></Show>
       <Show when={!subagent()} fallback={<SubagentComposerBanner />}>
-        <Composer pane={props.pane} focused={focused()} />
+        <Composer pane={props.pane} focused={focused()} embedded={props.embedded} />
       </Show>
     </section>
   )
@@ -1271,7 +1319,7 @@ function WorkingRow(props: { message: Message; pane: LivePane }) {
   )
 }
 
-function Composer(props: { pane: LivePane; focused: boolean }) {
+function Composer(props: { pane: LivePane; focused: boolean; embedded?: EmbeddedChat }) {
   let field: HTMLTextAreaElement | undefined
   let filePicker: HTMLInputElement | undefined
   const [suggestions, setSuggestions] = createSignal<ComposerSuggestControls>()
@@ -1305,8 +1353,31 @@ function Composer(props: { pane: LivePane; focused: boolean }) {
     setBlank(field.value.trim().length === 0)
   }
 
+  /// `@Name …` in a workspace chat asks that companion (companion.ask)
+  /// instead of sending the message to this chat's agent.
+  const askCompanionFromDraft = (): boolean => {
+    if (props.embedded || !field || !props.pane.thread_id) return false
+    const parsed = parseAsk(field.value, companion.companions())
+    if (!parsed) return false
+    const draft = field.value
+    suggestions()?.close()
+    field.value = ''
+    setBlank(true)
+    store.setDraftFor(composer_pane, '')
+    void companion.ask(parsed.companion.id, parsed.text, {
+      workspace_id: store.owningWorkspaceId(props.pane), thread_id: props.pane.thread_id,
+    }).then((ok) => {
+      if (ok || !field || field.value) return
+      field.value = draft
+      setBlank(false)
+      store.setDraftFor(composer_pane, draft)
+    })
+    return true
+  }
+
   const submitDraft = () => {
     if (uploading() || store.sending()) return
+    if (askCompanionFromDraft()) return
     persistDraft()
     suggestions()?.close()
     if (field) {
@@ -1374,6 +1445,7 @@ function Composer(props: { pane: LivePane; focused: boolean }) {
       </Show>
       <ProviderReadiness pane={props.pane} />
       <ComposerCommandStatus pane={props.pane} />
+      <AskedChips pane={props.pane} />
       {/* Desktop prompt-box parity (state.zig paletteComposerStyle): panel-
           muted 1px border at rest, 1.5px accent border while focused — the
           extra 0.5px focus weight comes from a ring shadow so the border
@@ -1381,7 +1453,7 @@ function Composer(props: { pane: LivePane; focused: boolean }) {
           model label in a split column instead of wrapping a second row and
           making side-by-side composers different heights. */}
       <div class="@container relative mx-auto w-full max-w-[900px] rounded-[14px] border border-[var(--panel-muted)] bg-[var(--panel)] px-4 pt-3 pb-3 transition-colors focus-within:border-[var(--accent)] focus-within:shadow-[0_0_0_0.5px_var(--accent)]">
-        <ComposerSuggest pane={props.pane} draft={suggestDraft()} caret={caret()} composing={composing()} controls={setSuggestions} accept={replacement => {
+        <ComposerSuggest pane={props.pane} companions={!props.embedded} draft={suggestDraft()} caret={caret()} composing={composing()} controls={setSuggestions} accept={replacement => {
           if (!field) return
           field.value = replacement.draft
           field.setSelectionRange(replacement.caret, replacement.caret)
@@ -1440,7 +1512,7 @@ function Composer(props: { pane: LivePane; focused: boolean }) {
           }}
           style={composerHeight() != null ? { height: `${Math.min(composerHeight()!, composerMaxHeight())}px` } : undefined}
           class="min-h-[52px] w-full resize-none lg:resize-y bg-transparent text-[16px] leading-[21px] outline-none placeholder:text-[var(--text-subtle)] lg:min-h-[88px] lg:text-[18px] lg:leading-[22px]"
-          placeholder="Ask anything…"
+          placeholder={props.embedded?.placeholder ?? 'Ask anything…'}
           enterkeyhint="enter"
           aria-label="Message"
           aria-autocomplete="list"
@@ -1469,7 +1541,7 @@ function Composer(props: { pane: LivePane; focused: boolean }) {
             if (uploading() || store.sending()) return
             void store.attachFiles(composer_pane, files)
           }}
-          onFocus={() => store.focusPane(props.pane)}
+          onFocus={() => { if (!props.embedded) store.focusPane(props.pane) }}
         />
         <div class="mt-1 flex min-w-0 flex-wrap items-center gap-1.5 lg:h-8 lg:flex-nowrap">
           <input

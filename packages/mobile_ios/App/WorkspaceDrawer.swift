@@ -169,6 +169,16 @@ struct WorkspaceDrawer: View {
             if permanent && verticalSize == .compact {
                 // A short window (a phone on its side) needs its height for the list.
                 HStack(spacing: 0) {
+                    if let launcher, companionTabShown {
+                        Button { root(.companions) } label: {
+                            CompanionTabIcon(model: launcher.model, size: 18).frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+                                .background(here == .companions ? VerdeTheme.accent.opacity(0.19) : Color.clear, in: RoundedRectangle(cornerRadius: 7))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(companionTabAccessibilityLabel(needsYou: launcher.model.badgeCount))
+                        .accessibilityAddTraits(here == .companions ? .isSelected : [])
+                        .accessibilityIdentifier("drawer-companions")
+                    }
                     footerIcon("Home", icon: "house", selected: here == .home) { root(.home) }
                     footerIcon("Workspaces", icon: "square.stack", selected: here == .workspaces) { root(.workspaces) }
                     footerIcon("Hosts", icon: "desktopcomputer", selected: here == .hosts) { root(.hosts) }
@@ -178,6 +188,7 @@ struct WorkspaceDrawer: View {
                 // S22: the same four destinations as Android, in the same order; the current one
                 // stays marked inside a chat too (S27).
                 HStack(spacing: 4) {
+                    if let launcher, companionTabShown { companionFooterTab(launcher.model, selected: here == .companions) }
                     footerTab("Home", icon: "house", selected: here == .home) { root(.home) }
                     footerTab("Workspaces", icon: "square.stack", selected: here == .workspaces) { root(.workspaces) }
                     footerTab("Hosts", icon: "desktopcomputer", selected: here == .hosts) { root(.hosts) }
@@ -348,6 +359,29 @@ struct WorkspaceDrawer: View {
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
     }
 
+    /// R2.3: Companions first in the bottom bar, the companion's face with its needs-you badge.
+    private func companionFooterTab(_ model: CompanionModel, selected: Bool) -> some View {
+        Button { root(.companions) } label: {
+            VStack(spacing: 2) {
+                CompanionTabIcon(model: model, size: glyphSize).frame(width: glyphSize * 1.33, height: glyphSize * 1.1)
+                Text("Companions").font(VerdeTheme.ui(11, bold: selected)).lineLimit(1).minimumScaleFactor(0.8)
+                    .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+            }
+            .foregroundStyle(selected ? VerdeTheme.accent : VerdeTheme.text)
+            .frame(maxWidth: .infinity, minHeight: 48)
+            .background(selected ? VerdeTheme.accent.opacity(0.19) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(companionTabAccessibilityLabel(needsYou: model.badgeCount))
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityIdentifier("drawer-companions")
+    }
+    private var companionTabShown: Bool {
+        companionEntryVisibility(showShortcuts: showCompanionShortcuts, available: launcher != nil,
+                                 companionCount: launcher?.model.list?.companions.count).tab
+    }
     private func footerIcon(_ title: String, icon: String, selected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon).frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())

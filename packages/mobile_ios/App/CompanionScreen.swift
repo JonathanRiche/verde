@@ -82,6 +82,11 @@ struct CompanionSheet: View {
         }
         // The header's count of enabled tasks; the Scheduled screen keeps it fresh while open.
         .task(id: browse.hostID) { await model.schedules.refresh() }
+        // R2: the crew index and the active companion's panels (live afterwards).
+        .task(id: (browse.hostID ?? "") + "/" + (model.active?.id ?? "")) {
+            await model.loadCrewIndex()
+            if let id = model.active?.id { await model.loadPanels(id) }
+        }
         // The call bar opens the full view or voice settings over this sheet's own sheets.
         .onChange(of: pill.sheetRequest) { _, request in
             guard let request else { return }
@@ -144,6 +149,8 @@ struct CompanionSheet: View {
                                       threadID: conversation.thread, pendingPrompt: $pendingPrompt, onHosts: onHosts,
                                       openBrain: { brainPicker = true }, brainResolved: { model.resolvedBrainName = $0 })
                     .id(conversation.workspace + "/" + conversation.thread)
+                    // R2: crew pills, crew approval cards and Remembered chips among the messages.
+                    .environment(\.companionTranscriptExtras, companionTranscriptExtras(model: model, row: active, open: open))
             } else {
                 CompanionStarter(busy: model.saving, name: active.name, voice: voice, send: { prompt in
                     pendingPrompt = prompt
@@ -444,7 +451,7 @@ private struct SuggestionList: View {
 
 /// Before the companion's chat exists: suggestions and the same single-row composer shape.
 /// Sending creates the chat in the companion's home workspace and hands the prompt over.
-private struct CompanionStarter: View {
+struct CompanionStarter: View {
     let busy: Bool
     let name: String
     let voice: CompanionVoice
@@ -514,7 +521,7 @@ private struct CompanionStarter: View {
 }
 
 /// The companion's chat: the regular transcript (dense) and the single-row composer with the mic.
-private struct CompanionConversation: View {
+struct CompanionConversation: View {
     let browse: BrowseModel
     let voice: CompanionVoice
     let name: String
@@ -636,6 +643,9 @@ struct CompanionSettings: View {
     @State private var scope = CompanionScope.all
     @State private var scopeIDs = Set<String>()
     @State private var orders = ""
+    /// R2: the daily background-turn limit and "may create routines freely".
+    @State private var budgetLimit: Int64 = 20
+    @State private var routinesFreely = false
     @State private var error: String?
     @State private var appearanceSheet = false
     @State private var creating = false
@@ -668,6 +678,8 @@ struct CompanionSettings: View {
             out.scope_workspace_ids = scope == .selected ? scopeIDs.sorted() : []
         }
         if orders != active.orders { out.orders = orders }
+        if let budget = active.budget, budgetLimit != budget.limit { out.budget_limit = budgetLimit }
+        if routinesFreely != active.routines_freely { out.routines_freely = routinesFreely }
         return out
     }
 
@@ -733,6 +745,21 @@ struct CompanionSettings: View {
                     Text("Sent with every turn, e.g. \u{201C}Always run the tests before calling work done.\u{201D}")
                 }
                 brain
+                if let active = model.active, active.budget != nil {
+                    Section {
+                        Stepper(value: $budgetLimit, in: 1...1000, step: 5) {
+                            LabeledContent("Daily limit", value: "\(budgetLimit) turns")
+                        }
+                        .accessibilityIdentifier("companion-budget-limit")
+                        if let budget = active.budget {
+                            LabeledContent("Today", value: budget.text)
+                        }
+                        Toggle("May create routines freely", isOn: $routinesFreely)
+                            .accessibilityIdentifier("companion-routines-freely")
+                    } header: { SectionTitle("Budget and routines") } footer: {
+                        Text("Routine runs and crew wake-ups count against the daily limit; your own messages never do. At the limit routines pause until tomorrow or until you add more. With routines freely on, routines \(name.isEmpty ? "your companion" : name) proposes start without asking.")
+                    }
+                }
             }
             CompanionVoiceSettings()
             LiveVoiceSettings(browse: browse, highlighted: liveHighlight).id(liveVoiceAnchor)
@@ -839,6 +866,8 @@ struct CompanionSettings: View {
         scope = active.scope
         scopeIDs = Set(active.scope_workspace_ids)
         orders = active.orders
+        budgetLimit = active.budget?.limit ?? 20
+        routinesFreely = active.routines_freely
         error = nil
     }
 
@@ -892,7 +921,7 @@ private struct LiveFailureCard: View {
 }
 
 /// The composer's brain chip: the Brain page alone, with Done (I3-10).
-private struct CompanionBrainSheet: View {
+struct CompanionBrainSheet: View {
     let model: CompanionModel
     let browse: BrowseModel
     @Environment(\.dismiss) private var dismiss

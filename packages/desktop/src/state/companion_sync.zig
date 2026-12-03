@@ -20,6 +20,26 @@ pub const METHOD_UPDATE = "companion.update";
 pub const METHOD_DELETE = "companion.delete";
 pub const METHOD_SET_ACTIVE = "companion.set_active";
 pub const METHOD_NEW_CONVERSATION = "companion.new_conversation";
+pub const METHOD_ROUTINE_RESOLVE = "companion.routine.resolve";
+pub const METHOD_ACCESS_RESOLVE = "companion.access.resolve";
+pub const METHOD_BUDGET_EXTEND = "companion.budget.extend";
+
+/// R2 reads behind the main view: crew index, needs-you cards, activity, memory.
+pub const Read = enum {
+    crew,
+    needs_you,
+    activity,
+    memory,
+
+    pub fn method(self: Read) []const u8 {
+        return switch (self) {
+            .crew => "companion.crew.list",
+            .needs_you => "companion.needs_you.list",
+            .activity => "companion.activity.list",
+            .memory => "companion.memory.read",
+        };
+    }
+};
 /// Change-journal topic the daemon publishes every companion mutation under.
 pub const TOPIC = "companions";
 /// Fallback refresh when no journal entry arrives (older daemon, missed
@@ -35,6 +55,12 @@ pub const Mutation = enum {
     delete,
     set_active,
     new_conversation,
+    routine_resolve,
+    access_resolve,
+    budget_extend,
+    /// `chat.turn.approve` for a crew approval card.
+    turn_approve,
+    memory_write,
 
     pub fn method(self: Mutation) []const u8 {
         return switch (self) {
@@ -43,11 +69,16 @@ pub const Mutation = enum {
             .delete => METHOD_DELETE,
             .set_active => METHOD_SET_ACTIVE,
             .new_conversation => METHOD_NEW_CONVERSATION,
+            .routine_resolve => METHOD_ROUTINE_RESOLVE,
+            .access_resolve => METHOD_ACCESS_RESOLVE,
+            .budget_extend => METHOD_BUDGET_EXTEND,
+            .turn_approve => "chat.turn.approve",
+            .memory_write => "companion.memory.write",
         };
     }
 };
 
-const JobKind = union(enum) { list, mutation: Mutation };
+const JobKind = union(enum) { list, mutation: Mutation, read: Read };
 
 /// Daemon `error.code`, clipped; empty when the request never got an answer.
 pub const ErrorCode = struct {
@@ -98,6 +129,10 @@ pub const Outcome = union(enum) {
     rejected: struct { mutation: Mutation, code: ErrorCode },
     /// No answer (daemon down or a transport error).
     failed: ?Mutation,
+    /// An R2 read landed (result object, owned by the caller's allocator).
+    read: struct { read: Read, json: []u8 },
+    /// An R2 read failed (older daemon: `unknown_method`); the view degrades.
+    read_failed: Read,
 };
 
 var change_signal = std.atomic.Value(bool).init(false);
@@ -107,6 +142,11 @@ queue: [MAX_QUEUED]Queued = undefined,
 queue_len: usize = 0,
 /// Set when the roster must be re-read (after a mutation or a change entry).
 list_wanted: bool = true,
+/// R2 reads wanted, with the companion id they are for (activity, memory,
+/// needs-you take one; crew lists every companion).
+reads_wanted: std.EnumSet(Read) = .initEmpty(),
+read_id: [96]u8 = undefined,
+read_id_len: usize = 0,
 last_list_started_ms: i64 = 0,
 
 /// True for a change-journal entry about companions.
@@ -131,7 +171,7 @@ pub fn busy(self: *const Self) bool {
 }
 
 pub fn hasPendingMutations(self: *const Self) bool {
-    return self.queue_len > 0 or (self.job != null and self.job.?.kind == .mutation);
+    return self.queue_len > 0 or (self.job != null and std.meta.activeTag(self.job.?.kind) == .mutation);
 }
 
 /// Queues a mutation with JSON-encodable `params`. False when the queue is
@@ -148,6 +188,16 @@ pub fn requestList(self: *Self) void {
     self.list_wanted = true;
 }
 
+/// Asks for an R2 read on the next idle pump (`companion_id` may be empty for crew).
+pub fn requestRead(self: *Self, read: Read, companion_id: []const u8) void {
+    if (read != .crew) {
+        const len = @min(companion_id.len, self.read_id.len);
+        @memcpy(self.read_id[0..len], companion_id[0..len]);
+        self.read_id_len = len;
+    }
+    self.reads_wanted.insert(read);
+}
+
 /// Starts the next request when idle: queued mutations first, then a list
 /// when one is wanted, signalled, due, or the roster never loaded.
 pub fn pump(self: *Self, pref_path: []const u8, loaded: bool, now_ms: i64) void {
@@ -161,6 +211,22 @@ pub fn pump(self: *Self, pref_path: []const u8, loaded: bool, now_ms: i64) void 
         return;
     }
     if (change_signal.swap(false, .acq_rel)) self.list_wanted = true;
+    if (loaded and !self.list_wanted) {
+        var reads = self.reads_wanted.iterator();
+        if (reads.next()) |read| {
+            self.reads_wanted.remove(read);
+            const id = self.read_id[0..self.read_id_len];
+            var buffer: [160]u8 = undefined;
+            const params = switch (read) {
+                .crew => "{}",
+                .activity => std.fmt.bufPrint(&buffer, "{{\"id\":\"{s}\",\"limit\":40}}", .{id}) catch return,
+                .needs_you, .memory => std.fmt.bufPrint(&buffer, "{{\"id\":\"{s}\"}}", .{id}) catch return,
+            };
+            if (read != .crew and id.len == 0) return;
+            self.job = spawn(.{ .read = read }, pref_path, params);
+            return;
+        }
+    }
     const elapsed = now_ms - self.last_list_started_ms;
     // Before the first list lands, retry on a short timer (daemon starting).
     const start = if (!loaded) elapsed >= RETRY_MS else self.list_wanted or elapsed >= REFRESH_MS;
@@ -176,8 +242,14 @@ pub fn poll(self: *Self, allocator: std.mem.Allocator) Outcome {
     if (!job.done.load(.acquire)) return .none;
     self.job = null;
     defer job.destroy();
+    if (job.kind == .read) {
+        const read = job.kind.read;
+        if (job.failed or job.error_code.len > 0) return .{ .read_failed = read };
+        const json = allocator.dupe(u8, job.result_json orelse return .{ .read_failed = read }) catch return .{ .read_failed = read };
+        return .{ .read = .{ .read = read, .json = json } };
+    }
     const mutation: ?Mutation = switch (job.kind) {
-        .list => null,
+        .list, .read => null,
         .mutation => |value| value,
     };
     if (mutation != null) self.list_wanted = true;
@@ -222,6 +294,7 @@ fn workerMain(job: *Job) void {
     const method = switch (job.kind) {
         .list => METHOD_LIST,
         .mutation => |mutation| mutation.method(),
+        .read => |read| read.method(),
     };
     const params = std.json.parseFromSliceLeaky(std.json.Value, allocator, job.params_json, .{}) catch {
         job.failed = true;

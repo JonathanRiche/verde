@@ -187,7 +187,25 @@ pub const Geometry = struct {
     error_strip: palette.Rect,
     recap: palette.Rect,
     footer: palette.Rect,
+    /// Main view (R2.2): the expanded panel with the full header.
+    full: bool = false,
+    /// Full header controls: scope pill, brain, budget meter, "⋯".
+    scope_button: palette.Rect = .{},
+    brain_button: palette.Rect = .{},
+    budget_meter: palette.Rect = .{},
+    more_button: palette.Rect = .{},
+    /// Right panel (Needs you · Activity · Crew · Routines · Memory · ⚙︎);
+    /// zero-sized when the full view is too narrow for it.
+    right_panel: palette.Rect = .{},
+    tabs: [FULL_TAB_COUNT]palette.Rect = [_]palette.Rect{.{}} ** FULL_TAB_COUNT,
+    tab_body: palette.Rect = .{},
 };
+
+const FULL_TAB_COUNT = std.enums.values(controller.FullTab).len;
+const FULL_HEADER_HEIGHT: f32 = 84.0;
+const RIGHT_PANEL_WIDTH: f32 = 340.0;
+const FULL_TAB_H: f32 = 26.0;
+const FULL_TAB_FONT: f32 = 11.0;
 
 /// Rebuilds Companion-only hits before events are routed.
 pub fn refreshHits(state: *runtime.AppState, width: f32, height: f32) void {
@@ -231,12 +249,22 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
         name_dragging = false;
         return true;
     }
+    if (button == 1 and !down and memory_dragging) {
+        memory_dragging = false;
+        return true;
+    }
+    if (down and !result.consumed) memory_focused = false;
     if (button == 1 and !down and companion.text_dragging) {
         companion.endTextDrag();
         state.markDirty();
         return true;
     }
-    if (down and !result.consumed) companion.conversation_focused = false;
+    if (down and !result.consumed) {
+        companion.conversation_focused = false;
+        // A click elsewhere hands the keyboard back from the main view.
+        companion.main_focus = null;
+        companion.main_focus_visible = false;
+    }
     if (down and result.action != null and result.action.? == .menu_dismiss) {
         // Outside a popover: close it and let the click through.
         companion.closeMenu();
@@ -253,6 +281,15 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
     }
     if (!result.consumed) return false;
     if (down and button == 1) companion.dismissScheduleConfirmUnless(result.action, result.index);
+    if (down and button == 1) {
+        companion.main_focus_visible = false;
+        if (result.action) |action| {
+            const grouped = action == .full_tab;
+            companion.main_focus = for (companion.main_stops[0..companion.main_stop_count]) |stop| {
+                if (stop.action == action and (grouped or stop.index == result.index)) break stop;
+            } else null;
+        }
+    }
     if (down and companion.visibility == .sidecar_open and companion.menu == .none and
         handleConversationPress(state, x, y, button, clicks, result.action)) return true;
     if (result.action) |action| {
@@ -267,9 +304,34 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
             .switch_prev => state.cycleCompanion(false),
             .switch_next => state.cycleCompanion(true),
             .companion_menu => state.companion_controller.openMenu(.companions),
+            .full_scope => {
+                state.prepareCompanionScopeMenu();
+                state.companion_controller.openMenu(.scope);
+            },
+            .full_more => state.companion_controller.openMenu(.more),
+            .full_tab => if (result.index < FULL_TAB_COUNT) {
+                state.companion_controller.full_tab = @enumFromInt(result.index);
+                state.companion_controller.memory_scroll_y = 0.0;
+                state.requestCompanionReads();
+            },
+            .card_action => state.resolveCompanionCard(result.index / 4, @intCast(result.index % 4)),
+            .memory_file, .memory_text, .memory_save => if (down and button == 1) {
+                const main = mainViewGeometry(state) orelse computeGeometry(state, companion.frame_width, companion.frame_height);
+                pressMemory(state, main, action, result.index, x, y, clicks);
+            },
+            .budget_step => state.stepActiveCompanionBudget(result.index == 1),
+            .routines_freely => state.toggleActiveCompanionRoutinesFreely(),
+            .next_stop => if (state.companion_controller.handleScheduleAction(.schedule_toggle, result.index)) |intent| {
+                _ = state.companion_schedules.submit(intent);
+            },
+            .next_redirect => {
+                // Show that routine opened in the Routines tab.
+                state.companion_controller.full_tab = .routines;
+                if (state.companion_controller.handleScheduleAction(.schedule_expand, result.index)) |intent| _ = state.companion_schedules.submit(intent);
+            },
             .brain_menu => state.companion_controller.openMenu(.brain),
             .menu_dismiss => state.companion_controller.closeMenu(),
-            .menu_select_companion, .menu_new_companion, .menu_new_conversation, .menu_edit, .menu_rename, .menu_orders, .menu_remove => {
+            .menu_select_companion, .menu_new_companion, .menu_new_conversation, .menu_edit, .menu_rename, .menu_orders, .menu_remove, .menu_lead => {
                 // A click moves menu focus there without showing the ring.
                 state.companion_controller.sheet.focus_visible = false;
                 runMenuAction(state, action, result.index);
@@ -408,6 +470,12 @@ pub fn handleMouseMotion(state: *runtime.AppState, x: f32, y: f32, dragging: boo
         state.markDirty();
         return true;
     }
+    if (memory_dragging) {
+        const main = mainViewGeometry(state) orelse computeGeometry(state, companion.frame_width, companion.frame_height);
+        memory_field.moveTo(memoryOffsetAt(memoryLayout(main.tab_body).editor, x, y), true);
+        state.markDirty();
+        return true;
+    }
     if (companion.menu.isSheet() or companion.menu == .companions) {
         // Repaint hover only when the control under the pointer changes.
         const hover = companion.hitEntryAt(x, y);
@@ -448,6 +516,12 @@ pub fn handleWheel(state: *runtime.AppState, x: f32, y: f32, wheel_y: f32) bool 
     if (wheel_y == 0.0) return true;
     const delta = -wheel_y * companionScaled(32.0);
     const geometry = computeGeometry(state, companion.frame_width, companion.frame_height);
+    const wheel_geometry = mainViewGeometry(state) orelse geometry;
+    if (companion.menu == .none and wheel_geometry.right_panel.w > 0.0 and companion.full_tab == .memory and pointInRect(wheel_geometry.tab_body, x, y)) {
+        state_memory_scroll = @max(state_memory_scroll + delta, 0.0);
+        state.markDirty();
+        return true;
+    }
     if (companion.menu.isSheet()) {
         if (pointInRect(sheetFrame(geometry).viewport, x, y)) {
             companion.sheet.scroll_y = std.math.clamp(companion.sheet.scroll_y + delta, 0.0, companion.sheet.max_scroll);
@@ -517,7 +591,7 @@ pub fn systemCursorAt(state: *runtime.AppState, x: f32, y: f32) ?palette.platfor
     const action = companion.hitAt(x, y) orelse return null;
     return switch (action) {
         .menu_dismiss, .live_pill, .sheet_backdrop, .sheet_body => .default,
-        .sheet_name_field => .text,
+        .sheet_name_field, .memory_text => .text,
         .body => if (companion.menu == .none and (overConversationText(state, x, y) or overScheduleText(state, x, y))) .text else .default,
         .panel => composerCursorAt(state, x, y),
         else => .pointer,
@@ -579,6 +653,7 @@ pub fn render(state: *runtime.AppState, width: f32, height: f32) void {
     // competes for attention. Its state is untouched and it returns when
     // settings closes.
     const settings_over = state.settings_controller.modal_visible;
+    if (!settings_over) if (mainViewGeometry(state)) |main| renderMainView(state, main);
     const shown = if (settings_over) 0.0 else if (opening) theme.easeOutCubic(progress) else 1.0 - theme.easeOutCubic(1.0 - progress);
     if (shown < 1.0) {
         const start = transformMark(state);
@@ -686,6 +761,8 @@ const DOCK_MIN_PANE_WIDTH: f32 = 480.0;
 /// `panes.w - paneReserve(state, panes)` so the order reads
 /// [panes][companion][right panel] and the panel never covers a transcript.
 pub fn paneReserve(state: *const runtime.AppState, panes: palette.Rect) f32 {
+    const rail = mainRailWidth(state, panes);
+    if (rail > 0.0) return rail;
     if (!dockedColumnActive(state, panes)) return 0.0;
     return dockedColumnWidth();
 }
@@ -700,6 +777,8 @@ fn dockedColumnActive(state: *const runtime.AppState, panes: palette.Rect) bool 
     const companion = &state.companion_controller;
     if (companion.visibility != .sidecar_open or companion.expanded) return false;
     if (state.settings_controller.modal_visible) return false;
+    // The main view's rail owns that column; the sidecar floats over it.
+    if (state.companionMainViewActive()) return false;
     return panes.w - dockedColumnWidth() >= DOCK_MIN_PANE_WIDTH * companionScale();
 }
 
@@ -787,16 +866,19 @@ fn computeGeometryAt(state: *runtime.AppState, width: f32, height: f32, s: f32) 
         .w = dockedColumnWidth(),
         .h = pane_area.h,
     } else .{ .x = panel_x, .y = panel_top, .w = panel_w, .h = @max(panel_bottom - panel_top, 0.0) };
-    const header: palette.Rect = .{ .x = panel.x, .y = panel.y, .w = panel.w, .h = @min(HEADER_HEIGHT * s, panel.h) };
+    const full = companion.expanded and !docked;
+    const header: palette.Rect = .{ .x = panel.x, .y = panel.y, .w = panel.w, .h = @min(@as(f32, if (full) FULL_HEADER_HEIGHT else HEADER_HEIGHT) * s, panel.h) };
+    const right_panel_on = full and panel.w - RIGHT_PANEL_WIDTH * s >= CREW_COLUMN_MIN_CONTENT * s;
     // Crew placement: stacked above the conversation, or, when expanded with
     // room to spare, in a right-hand column beside the body and composer so
     // the conversation keeps its full height, centered in what is left.
     const schedules_view = companion.view == .schedules;
-    const has_crew = !schedules_view and companion.crew_count > 0;
+    // In the main view with its right panel, crew and needs-you live in tabs.
+    const has_crew = !schedules_view and !right_panel_on and companion.crew_count > 0;
     const side_crew = has_crew and companion.expanded and panel.w - CREW_COLUMN_WIDTH * s >= CREW_COLUMN_MIN_CONTENT * s;
-    const column_w: f32 = if (side_crew) CREW_COLUMN_WIDTH * s else 0.0;
+    const column_w: f32 = if (right_panel_on) RIGHT_PANEL_WIDTH * s else if (side_crew) CREW_COLUMN_WIDTH * s else 0.0;
     const content: palette.Rect = .{ .x = panel.x, .y = panel.y, .w = panel.w - column_w, .h = panel.h };
-    const crew_column: palette.Rect = if (side_crew) .{
+    const crew_column: palette.Rect = if (side_crew or right_panel_on) .{
         .x = content.x + content.w,
         .y = header.y + header.h,
         .w = column_w,
@@ -808,23 +890,26 @@ fn computeGeometryAt(state: *runtime.AppState, width: f32, height: f32, s: f32) 
     const button = HEADER_BUTTON * s;
     const button_y = header.y + (header.h - button) * 0.5;
     const close_button: palette.Rect = .{ .x = header.x + header.w - 12.0 * s - button, .y = button_y, .w = button, .h = button };
-    const new_button: palette.Rect = .{ .x = close_button.x - 6.0 * s - button, .y = button_y, .w = button, .h = button };
-    const schedules_button: palette.Rect = .{ .x = new_button.x - 6.0 * s - button, .y = button_y, .w = button, .h = button };
-    const expand_button: palette.Rect = .{ .x = schedules_button.x - 6.0 * s - button, .y = button_y, .w = button, .h = button };
+    // The main view folds "+" and the clock into "⋯" and the Routines tab.
+    const new_button: palette.Rect = if (full) .{ .x = close_button.x, .y = button_y } else .{ .x = close_button.x - 6.0 * s - button, .y = button_y, .w = button, .h = button };
+    const schedules_button: palette.Rect = if (full) .{ .x = close_button.x, .y = button_y } else .{ .x = new_button.x - 6.0 * s - button, .y = button_y, .w = button, .h = button };
+    const expand_button: palette.Rect = .{ .x = (if (full) close_button.x else schedules_button.x) - 6.0 * s - button, .y = button_y, .w = button, .h = button };
     const live_button: palette.Rect = .{ .x = expand_button.x - 6.0 * s - button, .y = button_y, .w = button, .h = button };
+    var full_controls = FullControls{};
+    if (full) full_controls = fullHeaderControls(state, live_button.x - 10.0 * s, button_y, button, s);
     const switcher = companion.identity.count > 1;
     const next_button: palette.Rect = if (switcher) .{ .x = live_button.x - 10.0 * s - button, .y = button_y, .w = button, .h = button } else .{};
     const prev_button: palette.Rect = if (switcher) .{ .x = next_button.x - 2.0 * s - button, .y = button_y, .w = button, .h = button } else .{};
-    const avatar: palette.Rect = .{ .x = header.x + 12.0 * s, .y = header.y + 9.0 * s, .w = 44.0 * s, .h = 46.0 * s };
+    const avatar: palette.Rect = if (full) .{ .x = header.x + 16.0 * s, .y = header.y + 10.0 * s, .w = 62.0 * s, .h = 64.0 * s } else .{ .x = header.x + 12.0 * s, .y = header.y + 9.0 * s, .w = 44.0 * s, .h = 46.0 * s };
     const text_x = avatar.x + avatar.w + 10.0 * s;
-    const text_right = (if (switcher) prev_button.x else live_button.x) - 8.0 * s;
+    const text_right = (if (full) full_controls.left else if (switcher) prev_button.x else live_button.x) - 8.0 * s;
     // One row, vertically centred on the avatar: the name with its menu
     // caret. The model lives in the composer's model chip (like the chat
     // composer), so the header no longer repeats it in a truncated chip.
-    const row_h = 24.0 * s;
-    const row_y = header.y + (header.h - row_h) * 0.5;
+    const row_h = @as(f32, if (full) 28.0 else 24.0) * s;
+    const row_y = if (full) header.y + 14.0 * s else header.y + (header.h - row_h) * 0.5;
     const row_w = @max(text_right - text_x, 0.0);
-    const name_w = @min(text_measure.textWidth(.ui_bold, 15.0 * s, companion.identity.name.slice()) + 22.0 * s, row_w);
+    const name_w = @min(text_measure.textWidth(.ui_bold, @as(f32, if (full) 19.0 else 15.0) * s, companion.identity.name.slice()) + 22.0 * s, row_w);
     const name_button: palette.Rect = .{ .x = text_x - 4.0 * s, .y = row_y, .w = name_w + 4.0 * s, .h = row_h };
 
     // Body stack between header and footer: inbox, crew, conversation, approval.
@@ -845,7 +930,7 @@ fn computeGeometryAt(state: *runtime.AppState, width: f32, height: f32, s: f32) 
     const recap: palette.Rect = .{ .x = inner_x, .y = bottom - recap_h, .w = inner_w, .h = @max(recap_h - 8.0 * s, 0.0) };
     bottom -= recap_h;
 
-    const inbox_rows = if (schedules_view) 0 else @min(companion.inbox_count, MAX_INBOX_ROWS_SHOWN);
+    const inbox_rows = if (schedules_view or right_panel_on) 0 else @min(companion.inbox_count, MAX_INBOX_ROWS_SHOWN);
     const inbox_h: f32 = if (inbox_rows == 0) 0.0 else (SECTION_TITLE_HEIGHT + @as(f32, @floatFromInt(inbox_rows)) * (INBOX_ROW_HEIGHT + ROW_GAP) + 6.0) * s;
     const inbox: palette.Rect = .{ .x = inner_x, .y = top + 8.0 * s, .w = inner_w, .h = @min(inbox_h, @max(bottom - top - 8.0 * s, 0.0)) };
     if (inbox_h > 0.0) top = inbox.y + inbox.h;
@@ -866,7 +951,9 @@ fn computeGeometryAt(state: *runtime.AppState, width: f32, height: f32, s: f32) 
     const body_gap = BODY_TOP_GAP * s;
     const body: palette.Rect = .{ .x = content.x, .y = top + body_gap, .w = content.w, .h = @max(bottom - top - body_gap, 0.0) };
     const conversation: palette.Rect = if (schedules_view) .{ .x = body.x, .y = body.y } else body;
-    const schedules: palette.Rect = if (schedules_view) body else .{ .x = body.x, .y = body.y };
+    const tab_body: palette.Rect = if (right_panel_on) fullTabBody(state, crew_column, s) else .{};
+    // The Routines tab hosts the schedules list (same rows, hits, and detail).
+    const schedules: palette.Rect = if (schedules_view) body else if (right_panel_on and companion.full_tab == .routines) routinesListRect(state, tab_body, s) else .{ .x = body.x, .y = body.y };
 
     return .{
         .window = window,
@@ -895,7 +982,86 @@ fn computeGeometryAt(state: *runtime.AppState, width: f32, height: f32, s: f32) 
         .error_strip = error_strip,
         .recap = recap,
         .footer = footer,
+        .full = full,
+        .scope_button = full_controls.scope,
+        .brain_button = full_controls.brain,
+        .budget_meter = full_controls.budget,
+        .more_button = full_controls.more,
+        .right_panel = if (right_panel_on) crew_column else .{},
+        .tabs = if (right_panel_on) fullTabRects(state, crew_column, s) else [_]palette.Rect{.{}} ** FULL_TAB_COUNT,
+        .tab_body = tab_body,
     };
+}
+
+const FullControls = struct {
+    scope: palette.Rect = .{},
+    brain: palette.Rect = .{},
+    budget: palette.Rect = .{},
+    more: palette.Rect = .{},
+    /// Left edge of the group (where the name area ends).
+    left: f32 = 0.0,
+};
+
+/// Full header, right to left before the window buttons: "⋯", budget
+/// meter, brain button, scope pill.
+fn fullHeaderControls(state: *runtime.AppState, right: f32, y: f32, button: f32, s: f32) FullControls {
+    var controls: FullControls = .{};
+    controls.more = .{ .x = right - button, .y = y, .w = button, .h = button };
+    const budget_w = 74.0 * s;
+    controls.budget = .{ .x = controls.more.x - 8.0 * s - budget_w, .y = y, .w = budget_w, .h = button };
+    const brain_w = @min(text_measure.textWidth(.ui_bold, 12.0 * s, brainLabel(state)) + 38.0 * s, 220.0 * s);
+    controls.brain = .{ .x = controls.budget.x - 8.0 * s - brain_w, .y = y, .w = brain_w, .h = button };
+    const scope_w = text_measure.textWidth(.ui_bold, 12.0 * s, scopeLabel(state)) + 38.0 * s;
+    controls.scope = .{ .x = controls.brain.x - 8.0 * s - scope_w, .y = y, .w = scope_w, .h = button };
+    controls.left = controls.scope.x;
+    return controls;
+}
+
+/// "↔ All workspaces" or "↔ N workspaces".
+fn scopeLabel(state: *runtime.AppState) []const u8 {
+    const active = state.companion_roster.activeConst() orelse return "↔ All workspaces";
+    if (active.scope == .all) return "↔ All workspaces";
+    const count = active.scopeWorkspaceIds().len;
+    return if (count == 1) "↔ 1 workspace" else framePrint(state, "↔ {d} workspaces", .{count});
+}
+
+fn fullTabLabel(state: *runtime.AppState, tab: controller.FullTab) []const u8 {
+    if (tab == .needs_you) {
+        const count = fullNeedsYouCount(state);
+        if (count > 0) return framePrint(state, "Needs you {d}", .{count});
+    }
+    return tab.label();
+}
+
+/// Needs-you cards for the active companion: its own count plus chats anywhere.
+fn fullNeedsYouCount(state: *runtime.AppState) usize {
+    const own: usize = if (state.companion_roster.activeConst()) |active| active.needs_you else 0;
+    return @max(@max(own, state.companion_controller.card_count), dockNeedsYouCount(state));
+}
+
+/// Tab chips across the top of the right panel, wrapping when narrow.
+fn fullTabRects(state: *runtime.AppState, column: palette.Rect, s: f32) [FULL_TAB_COUNT]palette.Rect {
+    var rects: [FULL_TAB_COUNT]palette.Rect = undefined;
+    const pad = 10.0 * s;
+    var x = column.x + pad;
+    var y = column.y + 10.0 * s;
+    for (std.enums.values(controller.FullTab), 0..) |tab, index| {
+        const w = text_measure.textWidth(.ui_bold, FULL_TAB_FONT * s, fullTabLabel(state, tab)) + 16.0 * s;
+        if (x + w > column.x + column.w - pad and x > column.x + pad) {
+            x = column.x + pad;
+            y += FULL_TAB_H * s + 4.0 * s;
+        }
+        rects[index] = .{ .x = x, .y = y, .w = w, .h = FULL_TAB_H * s };
+        x += w + 4.0 * s;
+    }
+    return rects;
+}
+
+fn fullTabBody(state: *runtime.AppState, column: palette.Rect, s: f32) palette.Rect {
+    const tabs = fullTabRects(state, column, s);
+    const top = tabs[FULL_TAB_COUNT - 1].y + FULL_TAB_H * s + 10.0 * s;
+    const pad = CREW_COLUMN_PAD * s;
+    return .{ .x = column.x + pad, .y = top, .w = @max(column.w - pad * 2.0, 0.0), .h = @max(column.y + column.h - top - 10.0 * s, 0.0) };
 }
 
 /// How far (logical units) the bubble may sit from the right/bottom edges.
@@ -993,6 +1159,9 @@ fn approvalButtons(card: palette.Rect) [2]palette.Rect {
 fn registerHits(state: *runtime.AppState, geometry: Geometry) void {
     const companion = &state.companion_controller;
     companion.clearHits();
+    const main_view = mainViewGeometry(state);
+    if (main_view) |main| registerMainViewHits(state, main);
+    defer if (main_view) |main| if (companion.visibility != .sidecar_open) registerMainViewMenuHits(state, main);
     switch (companion.visibility) {
         .collapsed_chip => {
             companion.addHit(geometry.dock, .open);
@@ -1025,7 +1194,8 @@ fn registerHits(state: *runtime.AppState, geometry: Geometry) void {
                 if (row.y + row.h <= geometry.inbox.y + geometry.inbox.h + 1.0) companion.addIndexedHit(row, .inbox_open, index);
             }
             registerCrewHits(state, geometry);
-            if (companion.view == .schedules) registerScheduleHits(state, geometry);
+            if (companion.view == .schedules or routinesTabShown(state, geometry)) registerScheduleHits(state, geometry);
+            if (geometry.full) registerFullViewHits(state, geometry);
             if (companion.view == .conversation and companion.presentation.activity_count == 0) {
                 const layout = emptyStateLayout(geometry.conversation);
                 for (layout.suggestions, 0..) |rect, index| {
@@ -1046,6 +1216,8 @@ fn registerHits(state: *runtime.AppState, geometry: Geometry) void {
                 .brain => registerBrainMenuHits(state, geometry),
                 .text => registerTextMenuHits(state, geometry),
                 .live_settings => registerLiveSettingsHits(state, geometry),
+                .scope => registerScopeMenuHits(state, geometry),
+                .more => registerMoreMenuHits(state, geometry),
                 .create, .edit => {},
             }
         },
@@ -1174,19 +1346,104 @@ fn dockNeedsYouCount(state: *runtime.AppState) usize {
 
 // ---- sidebar entry --------------------------------------------------------------
 
-/// The sidebar's pinned Companions row: the active companion's avatar, small
-/// and still (no status badge), so the rail stays calm.
+/// One COMPANIONS row in the sidebar (R2.2).
+pub const SidebarCompanion = struct {
+    name: []const u8,
+    appearance: companion_roster.Appearance,
+    lead: bool,
+    needs_you: usize,
+    /// Workspaces it has crew in (0 = idle).
+    workspaces: usize,
+    active: bool,
+};
+
+pub fn sidebarCompanionCount(state: *const runtime.AppState) usize {
+    return state.companion_roster.count;
+}
+
+pub fn sidebarCompanion(state: *runtime.AppState, index: usize) SidebarCompanion {
+    const roster = &state.companion_roster;
+    const entry = &roster.entries[@min(index, companion_roster.MAX_COMPANIONS - 1)];
+    const active = index == roster.active_index;
+    var needs: usize = entry.needs_you;
+    if (active) needs = @max(needs, dockNeedsYouCount(state) -| state.companion_controller.inboxNeedsYouCount());
+    return .{
+        .name = entry.name.slice(),
+        .appearance = entry.appearance(),
+        .lead = entry.lead,
+        .needs_you = needs,
+        .workspaces = @max(if (active) crewWorkspaceCount(&state.companion_controller) else 0, indexWorkspaceCount(&state.companion_controller, entry.id.slice())),
+        .active = active,
+    };
+}
+
+/// Distinct workspaces among a companion's rows in the crew index.
+fn indexWorkspaceCount(companion: *const controller, companion_id: []const u8) usize {
+    var count: usize = 0;
+    const rows = companion.crew_index[0..companion.crew_index_count];
+    for (rows, 0..) |*row, index| {
+        if (!std.mem.eql(u8, row.companion_id.slice(), companion_id)) continue;
+        const seen = for (rows[0..index]) |*earlier| {
+            if (std.mem.eql(u8, earlier.companion_id.slice(), companion_id) and std.mem.eql(u8, earlier.workspace_id.slice(), row.workspace_id.slice())) break true;
+        } else false;
+        if (!seen) count += 1;
+    }
+    return count;
+}
+
+/// Distinct workspaces among the active companion's crew rows.
+fn crewWorkspaceCount(companion: *const controller) usize {
+    var count: usize = 0;
+    for (companion.crew[0..companion.crew_count], 0..) |*row, index| {
+        const seen = for (companion.crew[0..index]) |*earlier| {
+            if (std.mem.eql(u8, earlier.workspace_id.slice(), row.workspace_id.slice())) break true;
+        } else false;
+        if (!seen) count += 1;
+    }
+    return count;
+}
+
+/// The sidebar "Needs you" total: every companion's cards plus chats
+/// anywhere that need the user.
+pub fn sidebarNeedsYouTotal(state: *runtime.AppState) usize {
+    var total: usize = state.companion_controller.inboxNeedsYouCount();
+    for (0..state.companion_roster.count) |index| total += sidebarCompanion(state, index).needs_you;
+    return total;
+}
+
+/// A companion's sidebar avatar: the active one shows its live state.
+pub fn drawSidebarAvatarAt(state: *runtime.AppState, index: usize, rect: palette.Rect, clip: palette.Rect) void {
+    const row = sidebarCompanion(state, index);
+    const visual: controller.VisualState = if (row.active) state.companion_controller.visualState() else indexVisual(state, index, row.needs_you);
+    drawAvatarWith(state, avatarInSlot(rect, row.appearance.look), visual, row.appearance, .{ .clip = clip, .badge = false });
+}
+
+/// A non-active companion's pose from the crew index and its needs-you
+/// count: waiting when something needs the user, blocked on a failed crew
+/// chat, working while crew runs, else idle.
+fn indexVisual(state: *runtime.AppState, index: usize, needs_you: usize) controller.VisualState {
+    const companion = &state.companion_controller;
+    const id = state.companion_roster.entries[index].id.slice();
+    var running = false;
+    var failed = false;
+    var waiting = needs_you > 0;
+    for (companion.crew_index[0..companion.crew_index_count]) |*row| {
+        if (!std.mem.eql(u8, row.companion_id.slice(), id)) continue;
+        switch (row.attention) {
+            .running => running = true,
+            .failed => failed = true,
+            .approval, .blocked => waiting = true,
+            .done, .idle => {},
+        }
+    }
+    const pose: controller.Pose = if (waiting) .approval else if (failed) .paused else if (running) .working else .idle;
+    return .{ .pose = pose, .show_approval = waiting, .show_failure = failed };
+}
+
+/// Placeholder avatar (Cubby) for the sidebar before any companion exists.
 pub fn drawSidebarAvatar(state: *runtime.AppState, rect: palette.Rect, clip: palette.Rect) void {
     const appearance = activeAppearance(state);
     drawAvatarWith(state, avatarInSlot(rect, appearance.look), .{ .pose = .idle, .show_approval = false, .show_failure = false }, appearance, .{ .thumbnail = true, .clip = clip });
-}
-
-pub const SidebarSummary = struct { needs_you: usize, companions: usize };
-
-/// Badge numbers for the sidebar row: what needs the user, else how many
-/// companions exist.
-pub fn sidebarSummary(state: *runtime.AppState) SidebarSummary {
-    return .{ .needs_you = dockNeedsYouCount(state), .companions = state.companion_roster.count };
 }
 
 /// Opens the panel; with no companion yet `reconcileSheets` adds the create sheet.
@@ -1194,6 +1451,96 @@ pub fn openFromSidebar(state: *runtime.AppState) void {
     if (!state.isCompanionEnabled()) return;
     state.openCompanion();
     state.markDirty();
+}
+
+/// Sidebar COMPANIONS row: that companion in the main (full) view.
+pub fn openFullView(state: *runtime.AppState, index: ?usize, tab: ?controller.FullTab) void {
+    if (!state.isCompanionEnabled()) return;
+    if (tab) |value| state.companion_controller.full_tab = value;
+    // The main view: the companion's thread in a normal chat pane.
+    if (state.openCompanionMainView(index orelse state.companion_roster.active_index)) return;
+    // Thread not in the projection yet: the expanded panel stands in.
+    if (index) |value| if (value != state.companion_roster.active_index) state.selectCompanion(value);
+    state.openCompanion();
+    state.companion_controller.expanded = true;
+    if (tab) |value| state.companion_controller.full_tab = value;
+    state.markDirty();
+}
+
+/// The companion that started a chat (its crew), for "started by" chips.
+pub const CrewOwner = struct { index: usize, name: []const u8, appearance: companion_roster.Appearance };
+
+/// Uses the active companion's crew rows (daemon chat links); other
+/// companions' crew arrives with `companion.crew.list` (R2.1).
+pub fn crewOwnerFor(state: *runtime.AppState, workspace_id: []const u8, thread_id: []const u8) ?CrewOwner {
+    if (!state.isCompanionEnabled()) return null;
+    const companion = &state.companion_controller;
+    // Every companion's crew, from the daemon's crew index.
+    for (companion.crew_index[0..companion.crew_index_count]) |*row| {
+        if (!std.mem.eql(u8, row.workspace_id.slice(), workspace_id) or !std.mem.eql(u8, row.thread_id.slice(), thread_id)) continue;
+        const index = state.companion_roster.indexForId(row.companion_id.slice()) orelse continue;
+        const entry = &state.companion_roster.entries[index];
+        return .{ .index = index, .name = entry.name.slice(), .appearance = entry.appearance() };
+    }
+    const active = state.companion_roster.activeConst() orelse return null;
+    for (companion.crew[0..companion.crew_count]) |*row| {
+        if (std.mem.eql(u8, row.workspace_id.slice(), workspace_id) and std.mem.eql(u8, row.thread_id.slice(), thread_id)) {
+            return .{ .index = state.companion_roster.active_index, .name = active.name.slice(), .appearance = active.appearance() };
+        }
+    }
+    return null;
+}
+
+/// "Companions here" (R2.2 §5) for one workspace: who has crew in it, and
+/// who is limited to other workspaces.
+pub const HereEntry = struct { index: usize, name: []const u8, appearance: companion_roster.Appearance, chats: usize, blocked: bool, limited_to: []const u8 = "" };
+pub const MAX_HERE: usize = 4;
+pub const Here = struct { entries: [MAX_HERE]HereEntry = undefined, count: usize = 0 };
+
+pub fn companionsHere(state: *runtime.AppState, workspace_id: []const u8) Here {
+    var here: Here = .{};
+    if (!state.isCompanionEnabled() or std.mem.eql(u8, workspace_id, companion_roster.HOME_WORKSPACE_ID)) return here;
+    const roster = &state.companion_roster;
+    const companion = &state.companion_controller;
+    for (roster.items(), 0..) |*entry, index| {
+        if (here.count == MAX_HERE) break;
+        var chats: usize = 0;
+        if (index == roster.active_index) {
+            for (companion.crew[0..companion.crew_count]) |*row| {
+                if (std.mem.eql(u8, row.workspace_id.slice(), workspace_id)) chats += 1;
+            }
+        }
+        var indexed: usize = 0;
+        for (companion.crew_index[0..companion.crew_index_count]) |*row| {
+            if (std.mem.eql(u8, row.companion_id.slice(), entry.id.slice()) and std.mem.eql(u8, row.workspace_id.slice(), workspace_id)) indexed += 1;
+        }
+        chats = @max(chats, indexed);
+        const blocked = entry.scope == .selected and !entry.scopeIncludes(workspace_id);
+        if (chats == 0 and !blocked) continue;
+        here.entries[here.count] = .{ .index = index, .name = entry.name.slice(), .appearance = entry.appearance(), .chats = chats, .blocked = blocked, .limited_to = if (blocked) scopeLabels(state, entry) else "" };
+        here.count += 1;
+    }
+    return here;
+}
+
+/// "verde-website, notes": the workspaces a selected-scope companion may use.
+fn scopeLabels(state: *runtime.AppState, entry: *const companion_roster.Companion) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    const arena = state.palette_frame_text_arena.allocator();
+    for (entry.scopeWorkspaceIds(), 0..) |*id, index| {
+        if (index > 0) out.appendSlice(arena, ", ") catch return "";
+        var label: []const u8 = id.slice();
+        for (state.project_controller.projects.items) |*project| {
+            if (std.mem.eql(u8, project.id, id.slice())) label = project.label;
+        }
+        out.appendSlice(arena, label) catch return "";
+    }
+    return out.items;
+}
+
+/// A small still avatar for chips and strips.
+pub fn drawChipAvatar(state: *runtime.AppState, appearance: companion_roster.Appearance, rect: palette.Rect, clip: palette.Rect) void {
+    drawAvatarWith(state, avatarInSlot(rect, appearance.look), .{ .pose = .idle, .show_approval = false, .show_failure = false }, appearance, .{ .thumbnail = true, .clip = clip });
 }
 
 /// Palette "New companion…": the panel straight into the create sheet.
@@ -1243,6 +1590,8 @@ fn renderPanel(state: *runtime.AppState, geometry: Geometry) void {
         renderInbox(state, geometry);
         renderCrew(state, geometry);
     }
+    if (geometry.right_panel.w > 0.0) renderRightPanel(state, geometry);
+    if (geometry.full) renderMainFocusRing(state);
     renderErrorStrip(state, geometry);
     renderRecap(state, geometry);
     renderApproval(state, geometry);
@@ -1254,6 +1603,8 @@ fn renderPanel(state: *runtime.AppState, geometry: Geometry) void {
         .brain => renderBrainMenu(state, geometry),
         .text => renderTextMenu(state, geometry),
         .live_settings => renderLiveSettings(state, geometry),
+        .scope => renderScopeMenu(state, geometry),
+        .more => renderMoreMenu(state, geometry),
         .create, .edit => {},
     }
     if (state.companion_controller.menu == .none) {
@@ -1271,7 +1622,7 @@ fn headerTooltipAt(state: *runtime.AppState, geometry: Geometry, x: f32, y: f32)
     if (pointInRect(geometry.new_button, x, y)) return .{ .target = geometry.new_button, .label = framePrint(state, "New conversation with {s}", .{name}) };
     if (pointInRect(geometry.close_button, x, y)) return .{ .target = geometry.close_button, .label = "Minimize" };
     if (pointInRect(geometry.expand_button, x, y))
-        return .{ .target = geometry.expand_button, .label = if (companion.expanded) "Collapse to side panel" else "Expand to full chat size" };
+        return .{ .target = geometry.expand_button, .label = if (companion.expanded) "Back to the side panel" else "Open full view" };
     if (pointInRect(geometry.live_button, x, y))
         return .{ .target = geometry.live_button, .label = if (state.live_voice.engine != null) "End Live voice · Ctrl+Alt+Space" else "Talk live with your companion · Ctrl+Alt+Space" };
     if (pointInRect(geometry.schedules_button, x, y))
@@ -1493,6 +1844,7 @@ fn renderHeader(state: *runtime.AppState, geometry: Geometry) void {
     const appearance = activeAppearance(state);
     drawAvatar(state, avatarInSlot(geometry.avatar, appearance.look), characterVisual(state), appearance);
 
+    if (geometry.full) return renderFullHeader(state, geometry);
     const name_rect = geometry.name_button;
     const name_w = @max(name_rect.w - 26.0 * s, 0.0);
     queueBoldText(state, .{ .x = name_rect.x + 4.0 * s, .y = name_rect.y + 2.0 * s, .w = name_w, .h = 20.0 * s }, truncatedText(state, .ui_bold, 15.0 * s, name_w, identity.name.slice()), color(chrome.text), 15.0 * s, header);
@@ -1618,8 +1970,6 @@ fn renderInbox(state: *runtime.AppState, geometry: Geometry) void {
     const companion = &state.companion_controller;
     const shown = @min(companion.inbox_count, MAX_INBOX_ROWS_SHOWN);
     if (shown == 0 or geometry.inbox.h <= 0.0) return;
-    const s = companionScale();
-    const chrome = theme.companionChrome();
     const title = if (companion.inbox_count > shown)
         framePrint(state, "NEEDS YOU · {d} (showing {d})", .{ companion.inbox_count, shown })
     else
@@ -1628,6 +1978,15 @@ fn renderInbox(state: *runtime.AppState, geometry: Geometry) void {
     for (companion.inbox[0..shown], 0..) |*row, index| {
         const rect = rowRect(geometry.inbox, index, INBOX_ROW_HEIGHT);
         if (rect.y + rect.h > geometry.inbox.y + geometry.inbox.h + 1.0) break;
+        renderInboxRow(state, rect, row);
+    }
+}
+
+/// One needs-you card: status dot, "<state>: <chat>", detail, and Open.
+fn renderInboxRow(state: *runtime.AppState, rect: palette.Rect, row: *const controller.ChatRow) void {
+    const s = companionScale();
+    const chrome = theme.companionChrome();
+    {
         const accent = attentionColor(chrome, row.attention);
         queuePanel(state, rect, color(opaqueOver(surface(), theme.withAlpha(accent, 22))), color(opaqueOver(surface(), theme.withAlpha(accent, 90))), 10.0 * s, 1.0 * s);
         queueRoundedRect(state, .{ .x = rect.x + 12.0 * s, .y = rect.y + 13.0 * s, .w = 8.0 * s, .h = 8.0 * s }, color(accent), 4.0 * s);
@@ -1828,19 +2187,24 @@ fn renderRecap(state: *runtime.AppState, geometry: Geometry) void {
 fn renderApproval(state: *runtime.AppState, geometry: Geometry) void {
     const frame = &state.companion_controller.presentation;
     if (!frame.has_approval or geometry.approval.h <= 0.0) return;
+    const buttons = approvalButtons(geometry.approval);
+    renderApprovalCard(state, geometry.approval, buttons[0], buttons[1]);
+}
+
+/// Approval card with Deny / Approve (the conversation's and the Needs-you tab's).
+fn renderApprovalCard(state: *runtime.AppState, card: palette.Rect, deny: palette.Rect, approve: palette.Rect) void {
+    const frame = &state.companion_controller.presentation;
     const s = companionScale();
     const chrome = theme.companionChrome();
-    const card = geometry.approval;
     queuePanel(state, card, color(opaqueOver(surface(), chrome.approval_card)), color(opaqueOver(surface(), chrome.approval_border)), 10.0 * s, 1.0 * s);
     const text_w = @max(card.w - 24.0 * s, 0.0);
     const title = if (frame.approval_title.slice().len > 0) frame.approval_title.slice() else "Approval needed";
     queueBoldText(state, .{ .x = card.x + 12.0 * s, .y = card.y + 9.0 * s, .w = text_w, .h = 17.0 * s }, truncatedText(state, .ui_bold, 12.0 * s, text_w, singleLineText(state, title)), color(chrome.approval_title), 12.0 * s, card);
     queueText(state, .{ .x = card.x + 12.0 * s, .y = card.y + 28.0 * s, .w = text_w, .h = 16.0 * s }, truncatedText(state, .ui, META_FONT * s, text_w, singleLineText(state, frame.approval_body.slice())), color(chrome.approval_body), META_FONT * s, card);
-    const buttons = approvalButtons(card);
-    queuePanel(state, buttons[0], color(surface()), color(chrome.border), 8.0 * s, 1.0 * s);
-    queueCenteredText(state, buttons[0], "Deny", color(chrome.text), 11.5 * s, .ui_bold, buttons[0]);
-    queueRoundedRect(state, buttons[1], color(chrome.warning), 8.0 * s);
-    queueCenteredText(state, buttons[1], "Approve", color(chrome.warning_fg), 11.5 * s, .ui_bold, buttons[1]);
+    queuePanel(state, deny, color(surface()), color(chrome.border), 8.0 * s, 1.0 * s);
+    queueCenteredText(state, deny, "Deny", color(chrome.text), 11.5 * s, .ui_bold, deny);
+    queueRoundedRect(state, approve, color(chrome.warning), 8.0 * s);
+    queueCenteredText(state, approve, "Approve", color(chrome.warning_fg), 11.5 * s, .ui_bold, approve);
 }
 
 fn renderFooter(state: *runtime.AppState, geometry: Geometry) void {
@@ -3152,6 +3516,1182 @@ fn renderCompanionMenu(state: *runtime.AppState, geometry: Geometry) void {
     renderMenuAction(state, layout.remove, truncatedText(state, .ui, 12.0 * s, layout.remove.w - 20.0 * s, remove_label), true);
 }
 
+// ---- companion main view in the workspace (R2.2) ------------------------------
+//
+// With the Companions workspace selected, the companion's thread shows in a
+// normal chat pane (transcript and composer). The panes give up a header
+// band on top (`paneTopReserve`) and the tab rail on the right
+// (`paneReserve`); this section draws both and takes their input.
+
+fn mainRailWidth(state: *const runtime.AppState, panes: palette.Rect) f32 {
+    if (!state.companionMainViewActive() or panes.w <= 0.0) return 0.0;
+    const rail = RIGHT_PANEL_WIDTH * companionScale();
+    return if (panes.w - rail >= DOCK_MIN_PANE_WIDTH * companionScale()) rail else 0.0;
+}
+
+/// Height the panes give up for the companion header in the main view.
+pub fn paneTopReserve(state: *const runtime.AppState, panes: palette.Rect) f32 {
+    if (!state.companionMainViewActive() or panes.h <= 0.0) return 0.0;
+    return @min(FULL_HEADER_HEIGHT * companionScale(), panes.h * 0.5);
+}
+
+/// Main-view geometry in the shape the full-view helpers take; null when
+/// the main view is not showing.
+fn mainViewGeometry(state: *runtime.AppState) ?Geometry {
+    if (!state.companionMainViewActive()) return null;
+    const area = pane_area;
+    if (area.w <= 0.0 or area.h <= 0.0) return null;
+    const s = companionScale();
+    const companion = &state.companion_controller;
+    const rail_w = mainRailWidth(state, area);
+    const header: palette.Rect = .{ .x = area.x, .y = area.y, .w = area.w - rail_w, .h = paneTopReserve(state, area) };
+    const button = HEADER_BUTTON * s;
+    const button_y = header.y + (header.h - button) * 0.5;
+    const controls = fullHeaderControls(state, header.x + header.w - 12.0 * s, button_y, button, s);
+    const avatar: palette.Rect = .{ .x = header.x + 16.0 * s, .y = header.y + 10.0 * s, .w = 62.0 * s, .h = 64.0 * s };
+    const text_x = avatar.x + avatar.w + 10.0 * s;
+    const row_w = @max(controls.left - 8.0 * s - text_x, 0.0);
+    const name_w = @min(text_measure.textWidth(.ui_bold, 19.0 * s, companion.identity.name.slice()) + 22.0 * s, row_w);
+    const name_button: palette.Rect = .{ .x = text_x - 4.0 * s, .y = header.y + 14.0 * s, .w = name_w + 4.0 * s, .h = 28.0 * s };
+    const rail: palette.Rect = if (rail_w > 0.0) .{ .x = area.x + area.w - rail_w, .y = area.y, .w = rail_w, .h = area.h } else .{};
+    const tab_body = if (rail_w > 0.0) fullTabBody(state, rail, s) else palette.Rect{};
+    const empty: palette.Rect = .{ .x = area.x, .y = area.y };
+    return .{
+        .window = .{ .w = companion.frame_width, .h = companion.frame_height },
+        .dock = empty,
+        .dock_bubble = empty,
+        .dock_avatar = empty,
+        .dock_text = empty,
+        .panel = area,
+        .header = header,
+        .avatar = avatar,
+        .name_button = name_button,
+        .prev_button = empty,
+        .next_button = empty,
+        .new_button = empty,
+        .schedules_button = empty,
+        .expand_button = empty,
+        .live_button = empty,
+        .close_button = empty,
+        .inbox = empty,
+        .crew = empty,
+        .crew_column = rail,
+        .conversation = empty,
+        .schedules = if (rail_w > 0.0 and companion.full_tab == .routines) routinesListRect(state, tab_body, s) else empty,
+        .approval = empty,
+        .error_strip = empty,
+        .recap = empty,
+        .footer = .{ .x = area.x, .y = area.y + area.h, .w = header.w },
+        .full = true,
+        .scope_button = controls.scope,
+        .brain_button = controls.brain,
+        .budget_meter = controls.budget,
+        .more_button = controls.more,
+        .right_panel = rail,
+        .tabs = if (rail_w > 0.0) fullTabRects(state, rail, s) else [_]palette.Rect{.{}} ** FULL_TAB_COUNT,
+        .tab_body = tab_body,
+    };
+}
+
+/// Main-view hits under the dock or sidecar (registered first, so those win).
+fn registerMainViewHits(state: *runtime.AppState, geometry: Geometry) void {
+    const companion = &state.companion_controller;
+    companion.addHit(geometry.header, .body);
+    companion.addHit(geometry.right_panel, .body);
+    companion.addHit(geometry.name_button, .companion_menu);
+    companion.addHit(geometry.avatar, .companion_menu);
+    registerFullViewHits(state, geometry);
+    if (routinesTabShown(state, geometry)) registerScheduleHits(state, geometry);
+}
+
+/// Main-view popovers (scope, ⋯, brain, companion switcher) while the
+/// sidecar is closed; they anchor to the main header.
+fn registerMainViewMenuHits(state: *runtime.AppState, geometry: Geometry) void {
+    switch (state.companion_controller.menu) {
+        .scope => registerScopeMenuHits(state, geometry),
+        .more => registerMoreMenuHits(state, geometry),
+        .brain => registerBrainMenuHits(state, geometry),
+        .companions => registerCompanionMenuHits(state, geometry),
+        else => {},
+    }
+}
+
+// Main view chrome: header band over the chat pane and the tab rail.
+fn renderMainView(state: *runtime.AppState, geometry: Geometry) void {
+    const s = companionScale();
+    queueRect(state, geometry.header, color(surface()));
+    if (geometry.right_panel.w > 0.0) queueRect(state, geometry.right_panel, color(surface()));
+    renderHeader(state, geometry);
+    if (geometry.right_panel.w > 0.0) renderRightPanel(state, geometry);
+    renderMainFocusRing(state);
+    _ = s;
+    if (state.companion_controller.visibility == .sidecar_open) return;
+    switch (state.companion_controller.menu) {
+        .scope => renderScopeMenu(state, geometry),
+        .more => renderMoreMenu(state, geometry),
+        .brain => renderBrainMenu(state, geometry),
+        .companions => renderCompanionMenu(state, geometry),
+        else => {},
+    }
+}
+
+// ---- main view (R2.2) -----------------------------------------------------------
+//
+// The expanded panel is the companion's main view: a tall header (big
+// avatar, name with a ★ lead pill, "Working in N workspaces · <Look> look",
+// then the scope pill, brain, budget meter, and "⋯") and, when wide
+// enough, a right panel with Needs you · Activity · Crew · Routines ·
+// Memory · ⚙︎ tabs beside the conversation.
+
+fn routinesTabShown(state: *const runtime.AppState, geometry: Geometry) bool {
+    return geometry.right_panel.w > 0.0 and state.companion_controller.full_tab == .routines;
+}
+
+/// Hits and keyboard stops for the full header controls, the tab strip
+/// (one stop; arrows switch tabs), and the active tab.
+fn registerFullViewHits(state: *runtime.AppState, geometry: Geometry) void {
+    const companion = &state.companion_controller;
+    companion.main_stop_count = 0;
+    addTabHit(companion, geometry.scope_button, .full_scope, 0);
+    addTabHit(companion, geometry.brain_button, .brain_menu, 0);
+    addTabHit(companion, geometry.more_button, .full_more, 0);
+    if (geometry.right_panel.w <= 0.0) return;
+    for (geometry.tabs, 0..) |rect, index| companion.addIndexedHit(rect, .full_tab, index);
+    addMainStop(companion, geometry.tabs[@intFromEnum(companion.full_tab)], .full_tab, 0);
+    const layout = fullTabLayout(state, geometry);
+    switch (companion.full_tab) {
+        .needs_you, .routines => {
+            for (0..layout.card_count) |card| {
+                for (layout.card_buttons[card][0..layout.card_button_count[card]], 0..) |rect, choice| addTabHit(companion, rect, .card_action, card * 4 + choice);
+            }
+            for (layout.rows[0..layout.row_count], 0..) |rect, index| companion.addIndexedHit(rect, .inbox_open, index);
+            if (layout.deny.w > 0.0) {
+                companion.addHit(layout.deny, .deny);
+                companion.addHit(layout.approve, .approve);
+            }
+        },
+        .crew => {
+            for (layout.rows[0..layout.row_count], layout.row_ref[0..layout.row_count]) |rect, ref| addTabHit(companion, rect, .crew_open, ref);
+            addTabHit(companion, layout.next_stop, .next_stop, layout.next_schedule);
+            addTabHit(companion, layout.next_redirect, .next_redirect, layout.next_schedule);
+        },
+        .settings => {
+            addTabHit(companion, layout.button, .menu_edit, 0);
+            addTabHit(companion, layout.budget_dec, .budget_step, 0);
+            addTabHit(companion, layout.budget_inc, .budget_step, 1);
+            addTabHit(companion, layout.freely, .routines_freely, 0);
+        },
+        .memory => registerMemoryHits(state, geometry.tab_body),
+        .activity => {},
+    }
+}
+
+fn addMainStop(companion: *controller, rect: palette.Rect, action: controller.HitAction, index: usize) void {
+    if (companion.main_stop_count >= companion.main_stops.len or rect.w <= 0.0 or rect.h <= 0.0) return;
+    companion.main_stops[companion.main_stop_count] = .{ .action = action, .index = index, .rect = rect };
+    companion.main_stop_count += 1;
+}
+
+fn mainFocusStop(companion: *const controller) ?controller.SheetStop {
+    const focus = companion.main_focus orelse return null;
+    for (companion.main_stops[0..companion.main_stop_count]) |stop| {
+        if (stop.action == focus.action and stop.index == focus.index) return stop;
+    }
+    return null;
+}
+
+/// Main view keys: F6 enters (first stop), Tab / Shift+Tab move, arrows
+/// switch tabs on the tab strip, Enter/Space activate, Escape leaves.
+pub fn handleMainViewKeyDown(state: *runtime.AppState, event: *const palette.event.KeyEvent) bool {
+    if (!state.isCompanionEnabled() or !event.down) return false;
+    const companion = &state.companion_controller;
+    if (companion.menu != .none or companion.main_stop_count == 0) return false;
+    if (event.mod.primary() or event.mod.alt) return false;
+    const main_view = state.companionMainViewActive() or (companion.visibility == .sidecar_open and companion.expanded);
+    if (!main_view) return false;
+    if (companion.main_focus == null) {
+        if (event.key != .f6 or event.mod.shift) return false;
+        companion.main_focus = companion.main_stops[0];
+        companion.main_focus_visible = true;
+        state.blurPaletteComposer();
+        state.markDirty();
+        return true;
+    }
+    const current = for (companion.main_stops[0..companion.main_stop_count], 0..) |stop, position| {
+        if (stop.action == companion.main_focus.?.action and stop.index == companion.main_focus.?.index) break position;
+    } else 0;
+    switch (event.key) {
+        .tab => {
+            const count = companion.main_stop_count;
+            const next = if (event.mod.shift) (current + count - 1) % count else (current + 1) % count;
+            companion.main_focus = companion.main_stops[next];
+        },
+        .escape, .f6 => {
+            companion.main_focus = null;
+            companion.main_focus_visible = false;
+            state.markDirty();
+            return true;
+        },
+        .left, .right => {
+            const focus = companion.main_focus.?;
+            if (focus.action != .full_tab) return true;
+            const tabs = std.enums.values(controller.FullTab).len;
+            const tab = @intFromEnum(companion.full_tab);
+            companion.full_tab = @enumFromInt(if (event.key == .right) (tab + 1) % tabs else (tab + tabs - 1) % tabs);
+            state.requestCompanionReads();
+        },
+        .@"return", .kp_enter, .space => {
+            const focus = companion.main_focus.?;
+            runMainAction(state, focus.action, focus.index);
+        },
+        else => return true,
+    }
+    companion.main_focus_visible = true;
+    refreshAfterKey(state);
+    return true;
+}
+
+fn refreshAfterKey(state: *runtime.AppState) void {
+    const companion = &state.companion_controller;
+    registerHits(state, computeGeometry(state, companion.frame_width, companion.frame_height));
+    state.markDirty();
+}
+
+/// What Enter/Space does on a main-view stop (the same as a click).
+fn runMainAction(state: *runtime.AppState, action: controller.HitAction, index: usize) void {
+    const companion = &state.companion_controller;
+    switch (action) {
+        .full_scope => {
+            state.prepareCompanionScopeMenu();
+            companion.openMenu(.scope);
+        },
+        .full_more => companion.openMenu(.more),
+        .brain_menu => companion.openMenu(.brain),
+        .card_action => state.resolveCompanionCard(index / 4, @intCast(index % 4)),
+        .crew_open => state.openCompanionChatRow(false, index),
+        .menu_edit => openEditSheet(state),
+        .budget_step => state.stepActiveCompanionBudget(index == 1),
+        .routines_freely => state.toggleActiveCompanionRoutinesFreely(),
+        .next_stop => if (companion.handleScheduleAction(.schedule_toggle, index)) |intent| {
+            _ = state.companion_schedules.submit(intent);
+        },
+        .next_redirect => {
+            companion.full_tab = .routines;
+            if (companion.handleScheduleAction(.schedule_expand, index)) |intent| _ = state.companion_schedules.submit(intent);
+        },
+        .memory_file => companion.memory_file = @min(index, MEMORY_FILES.len - 1),
+        .memory_save => saveMemory(state),
+        .memory_text => {
+            memory_focused = true;
+            companion.main_focus = null;
+            companion.main_focus_visible = false;
+        },
+        else => {},
+    }
+}
+
+/// Keyboard focus ring for the main view's focused stop.
+fn renderMainFocusRing(state: *runtime.AppState) void {
+    const companion = &state.companion_controller;
+    if (!companion.main_focus_visible or companion.menu != .none) return;
+    const stop = mainFocusStop(companion) orelse return;
+    renderFocusRing(state, stop.rect, @min(stop.rect.h * 0.5, 8.0 * companionScale()));
+}
+
+/// A right-panel control: its hit and a main-view keyboard stop.
+fn addTabHit(companion: *controller, rect: palette.Rect, action: controller.HitAction, index: usize) void {
+    if (rect.w <= 0.0 or rect.h <= 0.0) return;
+    companion.addIndexedHit(rect, action, index);
+    addMainStop(companion, rect, action, index);
+}
+
+const MAX_TAB_ROWS: usize = controller.MAX_INBOX + controller.MAX_CREW;
+const CARD_H: f32 = 96.0;
+const MAX_CARD_BUTTONS: usize = 3;
+
+/// Button labels for a needs-you card (R2.2): routine proposals Approve /
+/// Deny, workspace requests Allow once / Add to <Name>'s workspaces / Deny,
+/// budget Extend +10, approvals and blocked crew Open.
+fn cardButtons(state: *runtime.AppState, card: *const controller.NeedsCard, out: *[MAX_CARD_BUTTONS][]const u8) []const []const u8 {
+    const name = state.companion_controller.identity.name.slice();
+    const count: usize = switch (card.kind) {
+        .routine_proposal => blk: {
+            out[0] = "Approve";
+            out[1] = "Deny";
+            break :blk 2;
+        },
+        .workspace_request => blk: {
+            out[0] = "Allow once";
+            out[1] = framePrint(state, "Add to {s}'s workspaces", .{name});
+            out[2] = "Deny";
+            break :blk 3;
+        },
+        .budget => blk: {
+            out[0] = "Extend +10 today";
+            break :blk 1;
+        },
+        .approval => blk: {
+            if (card.turn_id.slice().len == 0) {
+                out[0] = "Open";
+                break :blk 1;
+            }
+            out[0] = "Approve";
+            out[1] = "Deny";
+            out[2] = "Open";
+            break :blk 3;
+        },
+        .blocked => blk: {
+            out[0] = "Open";
+            break :blk 1;
+        },
+        .other => 0,
+    };
+    return out[0..count];
+}
+
+/// Positions inside the active tab body; one function for hits and drawing.
+const FullTabLayout = struct {
+    rows: [MAX_TAB_ROWS]palette.Rect = undefined,
+    /// Crew rows: index into `crew`. Needs-you rows: index into `inbox`.
+    row_ref: [MAX_TAB_ROWS]usize = undefined,
+    /// Crew group captions (workspace) placed before a row; null otherwise.
+    caption_before: [MAX_TAB_ROWS]?palette.Rect = undefined,
+    row_count: usize = 0,
+    approval: palette.Rect = .{},
+    approve: palette.Rect = .{},
+    deny: palette.Rect = .{},
+    /// ⚙︎ tab: "Edit <Name>…".
+    button: palette.Rect = .{},
+    /// Needs-you cards (index into `cards`) and their buttons.
+    card_rects: [controller.MAX_CARDS]palette.Rect = undefined,
+    card_buttons: [controller.MAX_CARDS][MAX_CARD_BUTTONS]palette.Rect = undefined,
+    card_button_count: [controller.MAX_CARDS]usize = undefined,
+    card_count: usize = 0,
+    /// ⚙︎: budget − / + and the routines-freely switch.
+    budget_dec: palette.Rect = .{},
+    budget_inc: palette.Rect = .{},
+    freely: palette.Rect = .{},
+    /// Crew: NEXT UP card (the next routine) and its buttons.
+    next_card: palette.Rect = .{},
+    next_stop: palette.Rect = .{},
+    next_redirect: palette.Rect = .{},
+    next_schedule: usize = 0,
+};
+
+/// Lays out needs-you cards from `start_y`, keeping those `keep` accepts.
+fn layoutCards(state: *runtime.AppState, layout: *FullTabLayout, body: palette.Rect, start_y: f32, comptime keep: fn (controller.CardKind) bool) f32 {
+    const s = companionScale();
+    const companion = &state.companion_controller;
+    const bottom = body.y + body.h;
+    const s_btn = 26.0 * s;
+    var y = start_y;
+    layout.card_count = companion.card_count;
+    for (companion.cards[0..companion.card_count], 0..) |*card, index| {
+        layout.card_rects[index] = .{};
+        layout.card_button_count[index] = 0;
+        if (!keep(card.kind)) continue;
+        const rect: palette.Rect = .{ .x = body.x, .y = y, .w = body.w, .h = CARD_H * s };
+        if (rect.y + rect.h > bottom) continue;
+        layout.card_rects[index] = rect;
+        var labels: [MAX_CARD_BUTTONS][]const u8 = undefined;
+        const buttons = cardButtons(state, card, &labels);
+        var bx = rect.x + 10.0 * s;
+        var by = rect.y + rect.h - s_btn - 10.0 * s;
+        for (buttons, 0..) |label, b| {
+            const w = @min(text_measure.textWidth(.ui_bold, 11.0 * s, label) + 18.0 * s, rect.w - 20.0 * s);
+            if (bx + w > rect.x + rect.w - 10.0 * s and bx > rect.x + 10.0 * s) {
+                bx = rect.x + 10.0 * s;
+                by += s_btn + 6.0 * s;
+                layout.card_rects[index].h += s_btn + 6.0 * s;
+            }
+            layout.card_buttons[index][b] = .{ .x = bx, .y = by, .w = w, .h = s_btn };
+            bx += w + 6.0 * s;
+        }
+        layout.card_button_count[index] = buttons.len;
+        y += layout.card_rects[index].h + ROW_GAP * s;
+    }
+    return y;
+}
+
+fn anyCard(_: controller.CardKind) bool {
+    return true;
+}
+
+fn proposalCard(kind: controller.CardKind) bool {
+    return kind == .routine_proposal;
+}
+
+/// Height the Routines tab's proposals take above the schedules list.
+fn routineProposalsHeight(state: *const runtime.AppState, s: f32) f32 {
+    var count: f32 = 0.0;
+    for (state.companion_controller.cards[0..state.companion_controller.card_count]) |card| {
+        if (card.kind == .routine_proposal) count += 1.0;
+    }
+    return if (count == 0.0) 0.0 else count * (CARD_H + ROW_GAP) * s + 4.0 * s;
+}
+
+/// The Routines tab's schedules list, below any routine proposals.
+fn routinesListRect(state: *const runtime.AppState, tab_body: palette.Rect, s: f32) palette.Rect {
+    const top = @min(routineProposalsHeight(state, s), tab_body.h);
+    return .{ .x = tab_body.x, .y = tab_body.y + top, .w = tab_body.w, .h = tab_body.h - top };
+}
+
+/// The enabled schedule that runs next (NEXT UP), if any.
+fn nextRoutine(state: *const runtime.AppState) ?usize {
+    const companion = &state.companion_controller;
+    var best: ?usize = null;
+    for (companion.schedules[0..companion.schedule_count], 0..) |*row, index| {
+        if (!row.enabled) continue;
+        const next = row.next_run_ms orelse continue;
+        if (best == null or next < companion.schedules[best.?].next_run_ms.?) best = index;
+    }
+    return best;
+}
+
+fn fullTabLayout(state: *runtime.AppState, geometry: Geometry) FullTabLayout {
+    const s = companionScale();
+    const companion = &state.companion_controller;
+    const body = geometry.tab_body;
+    var layout: FullTabLayout = .{};
+    var y = body.y;
+    const bottom = body.y + body.h;
+    switch (companion.full_tab) {
+        .needs_you => {
+            y = layoutCards(state, &layout, body, y, anyCard);
+            if (companion.presentation.has_approval) {
+                layout.approval = .{ .x = body.x, .y = y, .w = body.w, .h = APPROVAL_HEIGHT * s };
+                const buttons = approvalButtons(layout.approval);
+                layout.deny = buttons[0];
+                layout.approve = buttons[1];
+                y += layout.approval.h + ROW_GAP * s;
+            }
+            for (0..companion.inbox_count) |index| {
+                const rect: palette.Rect = .{ .x = body.x, .y = y, .w = body.w, .h = INBOX_ROW_HEIGHT * s };
+                if (rect.y + rect.h > bottom) break;
+                layout.rows[layout.row_count] = rect;
+                layout.row_ref[layout.row_count] = index;
+                layout.caption_before[layout.row_count] = null;
+                layout.row_count += 1;
+                y += rect.h + ROW_GAP * s;
+            }
+        },
+        .crew => {
+            // CREW BY WORKSPACE: rows grouped under their workspace.
+            var placed = [_]bool{false} ** controller.MAX_CREW;
+            for (0..companion.crew_count) |first| {
+                if (placed[first]) continue;
+                const workspace = companion.crew[first].workspace_id.slice();
+                var caption: ?palette.Rect = .{ .x = body.x, .y = y, .w = body.w, .h = 20.0 * s };
+                y += 22.0 * s;
+                for (first..companion.crew_count) |index| {
+                    if (placed[index] or !std.mem.eql(u8, companion.crew[index].workspace_id.slice(), workspace)) continue;
+                    placed[index] = true;
+                    const rect: palette.Rect = .{ .x = body.x, .y = y, .w = body.w, .h = CREW_LINE_HEIGHT * s };
+                    if (rect.y + rect.h > bottom or layout.row_count == layout.rows.len) return layout;
+                    layout.rows[layout.row_count] = rect;
+                    layout.row_ref[layout.row_count] = index;
+                    layout.caption_before[layout.row_count] = caption;
+                    caption = null;
+                    layout.row_count += 1;
+                    y += rect.h + CREW_LINE_GAP * s;
+                }
+                y += 6.0 * s;
+            }
+        },
+        .settings => {
+            layout.button = .{ .x = body.x, .y = body.y + 64.0 * s, .w = body.w, .h = 32.0 * s };
+            const row_y = layout.button.y + layout.button.h + 18.0 * s;
+            layout.budget_dec = .{ .x = body.x + body.w - 74.0 * s, .y = row_y, .w = 28.0 * s, .h = 28.0 * s };
+            layout.budget_inc = .{ .x = body.x + body.w - 28.0 * s, .y = row_y, .w = 28.0 * s, .h = 28.0 * s };
+            layout.freely = .{ .x = body.x, .y = row_y + 40.0 * s, .w = body.w, .h = 30.0 * s };
+        },
+        .routines => {
+            _ = layoutCards(state, &layout, body, body.y, proposalCard);
+        },
+        .activity, .memory => {},
+    }
+    if (companion.full_tab == .crew) if (nextRoutine(state)) |schedule| {
+        const card_h = 96.0 * s;
+        const card_y = @max(y + 18.0 * s, body.y + 22.0 * s);
+        if (card_y + card_h <= bottom) {
+            layout.next_card = .{ .x = body.x, .y = card_y, .w = body.w, .h = card_h };
+            layout.next_schedule = schedule;
+            layout.next_stop = .{ .x = body.x + 10.0 * s, .y = card_y + card_h - 36.0 * s, .w = 64.0 * s, .h = 26.0 * s };
+            layout.next_redirect = .{ .x = layout.next_stop.x + layout.next_stop.w + 6.0 * s, .y = layout.next_stop.y, .w = 96.0 * s, .h = 26.0 * s };
+        }
+    };
+    return layout;
+}
+
+/// Workspace label for a crew group caption.
+fn workspaceLabel(state: *runtime.AppState, workspace_id: []const u8) []const u8 {
+    for (state.project_controller.projects.items) |*project| {
+        if (std.mem.eql(u8, project.id, workspace_id)) return project.label;
+    }
+    return workspace_id;
+}
+
+// Full header: big avatar (drawn by `renderHeader`), name + ★, subtitle, and
+// the scope pill, brain button, budget meter, and "⋯".
+fn renderFullHeader(state: *runtime.AppState, geometry: Geometry) void {
+    const s = companionScale();
+    const chrome = theme.companionChrome();
+    const header = geometry.header;
+    const identity = &state.companion_controller.identity;
+    const active = state.companion_roster.activeConst();
+    const name_rect = geometry.name_button;
+    const name_font = 19.0 * s;
+    const name_w = @max(name_rect.w - 26.0 * s, 0.0);
+    const name = truncatedText(state, .ui_bold, name_font, name_w, identity.name.slice());
+    queueBoldText(state, .{ .x = name_rect.x + 4.0 * s, .y = name_rect.y + 2.0 * s, .w = name_w, .h = 24.0 * s }, name, color(chrome.text), name_font, header);
+    var x = name_rect.x + 4.0 * s + @min(text_measure.textWidth(.ui_bold, name_font, name), name_w) + 6.0 * s;
+    queueChevronDown(state, .{ .x = x, .y = name_rect.y + (name_rect.h - 13.0 * s) * 0.5, .w = 13.0 * s, .h = 13.0 * s }, color(chrome.text_muted), header);
+    x += 20.0 * s;
+    if (active != null and active.?.lead) {
+        const pill_w = text_measure.textWidth(.ui_bold, 11.0 * s, "★ lead") + 14.0 * s;
+        const pill: palette.Rect = .{ .x = x, .y = name_rect.y + (name_rect.h - 20.0 * s) * 0.5, .w = pill_w, .h = 20.0 * s };
+        queuePanel(state, pill, color(opaqueOver(surface(), theme.withAlpha(chrome.warning, 40))), color(theme.withAlpha(chrome.warning, 140)), 10.0 * s, 1.0 * s);
+        queueCenteredText(state, pill, "★ lead", color(chrome.warning), 11.0 * s, .ui_bold, header);
+    }
+    const workspaces = crewWorkspaceCount(&state.companion_controller);
+    const look = identity.appearance.look.label();
+    const subtitle = if (workspaces == 0)
+        framePrint(state, "Idle · {s} look", .{look})
+    else if (workspaces == 1)
+        framePrint(state, "Working in 1 workspace · {s} look", .{look})
+    else
+        framePrint(state, "Working in {d} workspaces · {s} look", .{ workspaces, look });
+    const sub_w = @max(geometry.scope_button.x - name_rect.x - 12.0 * s, 0.0);
+    queueText(state, .{ .x = name_rect.x + 4.0 * s, .y = name_rect.y + name_rect.h + 4.0 * s, .w = sub_w, .h = 17.0 * s }, truncatedText(state, .ui, 12.0 * s, sub_w, subtitle), color(chrome.text_muted), 12.0 * s, header);
+
+    renderHeaderPill(state, geometry.scope_button, framePrint(state, "{s} ▾", .{scopeLabel(state)}), state.companion_controller.menu == .scope);
+    renderHeaderPill(state, geometry.brain_button, framePrint(state, "{s} ▾", .{truncatedText(state, .ui_bold, 12.0 * s, geometry.brain_button.w - 34.0 * s, brainLabel(state))}), state.companion_controller.menu == .brain);
+    renderBudgetMeter(state, geometry.budget_meter);
+    renderHeaderButton(state, geometry.more_button, "⋯");
+
+    renderHeaderIconButton(state, geometry.expand_button, NF_MD_ARROW_COLLAPSE);
+    renderLiveButton(state, geometry.live_button);
+    renderHeaderIconButton(state, geometry.close_button, NF_COD_CHROME_MINIMIZE);
+    const divider_inset = snappedStroke(1.0 * s);
+    queueRect(state, .{ .x = header.x + divider_inset, .y = header.y + header.h - 1.0 * s, .w = @max(header.w - divider_inset * 2.0, 0.0), .h = 1.0 * s }, color(hairline()));
+}
+
+fn renderHeaderPill(state: *runtime.AppState, rect: palette.Rect, label: []const u8, open: bool) void {
+    if (rect.w <= 0.0) return;
+    const s = companionScale();
+    const chrome = theme.companionChrome();
+    const hovered = headerButtonHovered(state, rect);
+    queuePanel(state, rect, color(if (open) opaqueOver(surface(), chrome.menu_selected) else headerButtonFill(hovered)), color(if (open) chrome.accent else hairline()), rect.h * 0.5, 1.0 * s);
+    queueCenteredText(state, rect, label, color(if (hovered or open) chrome.text else chrome.text_muted), 12.0 * s, .ui_bold, rect);
+}
+
+/// "8/20" with a bar: background turns used today against the daily limit.
+fn renderBudgetMeter(state: *runtime.AppState, rect: palette.Rect) void {
+    if (rect.w <= 0.0) return;
+    const s = companionScale();
+    const chrome = theme.companionChrome();
+    const active = state.companion_roster.activeConst();
+    const used: u32 = if (active) |entry| entry.budget_used else 0;
+    const limit: u32 = if (active) |entry| (if (entry.budget_limit > 0) entry.budget_limit else 20) else 20;
+    const label = framePrint(state, "{d}/{d}", .{ used, limit });
+    const label_w = text_measure.textWidth(.ui_bold, 11.5 * s, label);
+    queueBoldText(state, .{ .x = rect.x + rect.w - label_w, .y = rect.y + (rect.h - 16.0 * s) * 0.5, .w = label_w + 1.0, .h = 16.0 * s }, label, color(chrome.text_muted), 11.5 * s, rect);
+    const bar: palette.Rect = .{ .x = rect.x, .y = rect.y + (rect.h - 4.0 * s) * 0.5, .w = @max(rect.w - label_w - 8.0 * s, 0.0), .h = 4.0 * s };
+    queueRoundedRect(state, bar, color(hairline()), 2.0 * s);
+    const ratio = std.math.clamp(@as(f32, @floatFromInt(used)) / @as(f32, @floatFromInt(limit)), 0.0, 1.0);
+    if (ratio > 0.0) queueRoundedRect(state, .{ .x = bar.x, .y = bar.y, .w = @max(bar.w * ratio, bar.h), .h = bar.h }, color(if (ratio >= 0.8) chrome.warning else chrome.accent), 2.0 * s);
+}
+
+// Right panel: tab chips, then the active tab.
+fn renderRightPanel(state: *runtime.AppState, geometry: Geometry) void {
+    const s = companionScale();
+    const chrome = theme.companionChrome();
+    const companion = &state.companion_controller;
+    const column = geometry.right_panel;
+    queueRect(state, .{ .x = column.x, .y = column.y, .w = snappedStroke(1.0 * s), .h = column.h }, color(hairline()));
+    for (std.enums.values(controller.FullTab), geometry.tabs) |tab, rect| {
+        const selected = tab == companion.full_tab;
+        const hovered = headerButtonHovered(state, rect);
+        queuePanel(state, rect, color(if (selected) opaqueOver(surface(), chrome.menu_selected) else headerButtonFill(hovered)), color(if (selected) chrome.accent else hairline()), rect.h * 0.5, 1.0 * s);
+        queueCenteredText(state, rect, fullTabLabel(state, tab), color(if (selected or hovered) chrome.text else chrome.text_muted), FULL_TAB_FONT * s, .ui_bold, rect);
+    }
+    const body = geometry.tab_body;
+    const layout = fullTabLayout(state, geometry);
+    const name = companion.identity.name.slice();
+    switch (companion.full_tab) {
+        .needs_you => {
+            for (0..layout.card_count) |index| {
+                if (layout.card_rects[index].w > 0.0) renderNeedsCard(state, layout.card_rects[index], &companion.cards[index], layout.card_buttons[index][0..layout.card_button_count[index]]);
+            }
+            if (layout.approval.w > 0.0) renderApprovalCard(state, layout.approval, layout.deny, layout.approve);
+            for (layout.rows[0..layout.row_count], layout.row_ref[0..layout.row_count]) |rect, ref| renderInboxRow(state, rect, &companion.inbox[ref]);
+            if (layout.card_count == 0 and layout.row_count == 0 and layout.approval.w <= 0.0) renderTabMessage(state, body, framePrint(state, "Nothing needs you right now. Approvals, workspace requests, routine proposals, and budget warnings from {s} land here.", .{name}));
+        },
+        .crew => {
+            for (layout.rows[0..layout.row_count], layout.row_ref[0..layout.row_count], layout.caption_before[0..layout.row_count]) |rect, ref, caption| {
+                if (caption) |label_rect| {
+                    const label = framePrint(state, "{s}", .{workspaceLabel(state, companion.crew[ref].workspace_id.slice())});
+                    queueBoldText(state, label_rect, truncatedText(state, .ui_bold, 10.5 * s, label_rect.w, label), color(chrome.text_subtle), 10.5 * s, body);
+                }
+                renderCrewRow(state, rect, &companion.crew[ref]);
+            }
+            if (companion.crew_count == 0) renderTabMessage(state, body, framePrint(state, "CREW BY WORKSPACE\n\nNo crew yet. Chats {s} opens in your workspaces are listed here, grouped by workspace.", .{name}));
+            if (layout.next_card.w > 0.0) renderNextUp(state, &layout);
+        },
+        .routines => {
+            for (0..layout.card_count) |index| {
+                if (layout.card_rects[index].w > 0.0) renderNeedsCard(state, layout.card_rects[index], &companion.cards[index], layout.card_buttons[index][0..layout.card_button_count[index]]);
+            }
+            renderSchedules(state, geometry);
+        },
+        .activity => renderActivityTab(state, body),
+        .memory => renderMemoryEditor(state, body),
+        .settings => {
+            renderTabMessage(state, .{ .x = body.x, .y = body.y, .w = body.w, .h = 60.0 * s }, "Appearance, which workspaces it works in, autonomy, and brain.");
+            const hovered = headerButtonHovered(state, layout.button);
+            queuePanel(state, layout.button, color(headerButtonFill(hovered)), color(chrome.border), 8.0 * s, 1.0 * s);
+            queueCenteredText(state, layout.button, framePrint(state, "Edit {s}…", .{name}), color(chrome.text), 12.0 * s, .ui_bold, layout.button);
+            renderBudgetAndFreely(state, layout.budget_dec, layout.budget_inc, layout.freely, body);
+        },
+    }
+}
+
+/// "Daily budget  [−] 20 [+]" and the "May create routines freely" switch.
+fn renderBudgetAndFreely(state: *runtime.AppState, dec: palette.Rect, inc: palette.Rect, freely: palette.Rect, clip: palette.Rect) void {
+    const s = companionScale();
+    const chrome = theme.companionChrome();
+    const active = state.companion_roster.activeConst() orelse return;
+    const limit: u32 = if (active.budget_limit > 0) active.budget_limit else 20;
+    queueText(state, .{ .x = clip.x, .y = dec.y + (dec.h - 17.0 * s) * 0.5, .w = @max(dec.x - clip.x - 8.0 * s, 0.0), .h = 17.0 * s }, "Daily budget (background turns)", color(chrome.text), 12.0 * s, clip);
+    for ([_]palette.Rect{ dec, inc }, [_][]const u8{ "−", "+" }) |rect, glyph| {
+        queuePanel(state, rect, color(headerButtonFill(headerButtonHovered(state, rect))), color(chrome.border), 7.0 * s, 1.0 * s);
+        queueCenteredText(state, rect, glyph, color(chrome.text), 13.0 * s, .ui_bold, clip);
+    }
+    queueCenteredText(state, .{ .x = dec.x + dec.w, .y = dec.y, .w = inc.x - dec.x - dec.w, .h = dec.h }, framePrint(state, "{d}", .{limit}), color(chrome.text), 12.0 * s, .ui_bold, clip);
+    const toggle_w = 30.0 * s;
+    const toggle: palette.Rect = .{ .x = freely.x + freely.w - toggle_w, .y = freely.y + (freely.h - 16.0 * s) * 0.5, .w = toggle_w, .h = 16.0 * s };
+    if (headerButtonHovered(state, freely)) queueRoundedRect(state, freely, color(opaqueOver(surface(), chrome.menu_hover)), 7.0 * s);
+    queueText(state, .{ .x = freely.x, .y = freely.y + (freely.h - 17.0 * s) * 0.5, .w = @max(toggle.x - freely.x - 8.0 * s, 0.0), .h = 17.0 * s }, "May create routines freely", color(chrome.text), 12.0 * s, clip);
+    const on = active.routines_freely;
+    queuePanel(state, toggle, color(if (on) chrome.accent else hairline()), color(if (on) chrome.accent else hairline()), toggle.h * 0.5, 1.0 * s);
+    const knob = toggle.h - 4.0 * s;
+    queueRoundedRect(state, .{ .x = if (on) toggle.x + toggle.w - knob - 2.0 * s else toggle.x + 2.0 * s, .y = toggle.y + 2.0 * s, .w = knob, .h = knob }, color(chrome.text), knob * 0.5);
+}
+
+// NEXT UP: the companion's next routine, with Stop and Redirect….
+fn renderNextUp(state: *runtime.AppState, layout: *const FullTabLayout) void {
+    const s = companionScale();
+    const chrome = theme.companionChrome();
+    const companion = &state.companion_controller;
+    const card = layout.next_card;
+    const row = &companion.schedules[layout.next_schedule];
+    queueBoldText(state, .{ .x = card.x, .y = card.y - 18.0 * s, .w = card.w, .h = 15.0 * s }, "NEXT UP", color(chrome.text_subtle), 10.5 * s, card);
+    queuePanel(state, card, color(opaqueOver(surface(), theme.withAlpha(chrome.accent, 18))), color(opaqueOver(surface(), theme.withAlpha(chrome.accent, 80))), 10.0 * s, 1.0 * s);
+    const text_w = card.w - 20.0 * s;
+    queueBoldText(state, .{ .x = card.x + 10.0 * s, .y = card.y + 8.0 * s, .w = text_w, .h = 15.0 * s }, truncatedText(state, .ui_bold, 11.5 * s, text_w, framePrint(state, "Planned by {s} · {s}", .{ companion.identity.name.slice(), row.repeat_text.slice() })), color(chrome.text), 11.5 * s, card);
+    queueText(state, .{ .x = card.x + 10.0 * s, .y = card.y + 27.0 * s, .w = text_w, .h = 15.0 * s }, truncatedText(state, .ui, 11.5 * s, text_w, row.name.slice()), color(chrome.text_muted), 11.5 * s, card);
+    for ([_]palette.Rect{ layout.next_stop, layout.next_redirect }, [_][]const u8{ "Stop", "Redirect…" }) |rect, label| {
+        queuePanel(state, rect, color(headerButtonFill(headerButtonHovered(state, rect))), color(chrome.border), 7.0 * s, 1.0 * s);
+        queueCenteredText(state, rect, label, color(chrome.text), 11.0 * s, .ui_bold, card);
+    }
+}
+
+/// A needs-you card: kind label, title, summary, and its buttons.
+fn renderNeedsCard(state: *runtime.AppState, rect: palette.Rect, card: *const controller.NeedsCard, buttons: []const palette.Rect) void {
+    const s = companionScale();
+    const chrome = theme.companionChrome();
+    const accent = switch (card.kind) {
+        .budget, .routine_proposal, .workspace_request, .approval => chrome.warning,
+        .blocked => chrome.danger,
+        .other => chrome.text_subtle,
+    };
+    queuePanel(state, rect, color(opaqueOver(surface(), theme.withAlpha(accent, 22))), color(opaqueOver(surface(), theme.withAlpha(accent, 90))), 10.0 * s, 1.0 * s);
+    const kind = switch (card.kind) {
+        .approval => "Approval",
+        .routine_proposal => "Routine proposal",
+        .workspace_request => "Workspace request",
+        .budget => "Budget",
+        .blocked => "Blocked",
+        .other => "Needs you",
+    };
+    const text_w = rect.w - 20.0 * s;
+    queueBoldText(state, .{ .x = rect.x + 10.0 * s, .y = rect.y + 8.0 * s, .w = text_w, .h = 15.0 * s }, truncatedText(state, .ui_bold, 11.5 * s, text_w, framePrint(state, "{s} · {s}", .{ kind, card.title.slice() })), color(chrome.text), 11.5 * s, rect);
+    queueText(state, .{ .x = rect.x + 10.0 * s, .y = rect.y + 27.0 * s, .w = text_w, .h = 15.0 * s }, truncatedText(state, .ui, 11.5 * s, text_w, card.summary.slice()), color(chrome.text_muted), 11.5 * s, rect);
+    var labels: [MAX_CARD_BUTTONS][]const u8 = undefined;
+    const names = cardButtons(state, card, &labels);
+    for (buttons, names, 0..) |button, label, index| {
+        const primary = index == 0 and !std.mem.eql(u8, label, "Open");
+        const danger = std.mem.eql(u8, label, "Deny");
+        const hovered = headerButtonHovered(state, button);
+        queuePanel(state, button, color(if (primary) chrome.accent else headerButtonFill(hovered)), color(if (primary) chrome.accent else chrome.border), 7.0 * s, 1.0 * s);
+        queueCenteredText(state, button, truncatedText(state, .ui_bold, 11.0 * s, button.w - 10.0 * s, label), color(if (primary) chrome.accent_fg else if (danger) chrome.danger else chrome.text), 11.0 * s, .ui_bold, button);
+    }
+}
+
+// Activity: newest first, "5m ago · kind" over the summary.
+fn renderActivityTab(state: *runtime.AppState, body: palette.Rect) void {
+    const s = companionScale();
+    const chrome = theme.companionChrome();
+    const companion = &state.companion_controller;
+    if (companion.activity_event_count == 0) {
+        renderTabMessage(state, body, if (companion.activity_loaded) "Nothing yet. Chats it opens, crew results, routine runs, and approvals show up here." else "Loading activity…");
+        return;
+    }
+    const now_ms = platform_runtime.unixTimestampMs();
+    var y = body.y;
+    for (companion.activity_events[0..companion.activity_event_count]) |*event| {
+        if (y + 40.0 * s > body.y + body.h) break;
+        var buffer: [64]u8 = undefined;
+        const when = formatAgo(&buffer, event.ts_ms, now_ms);
+        queueText(state, .{ .x = body.x, .y = y, .w = body.w, .h = 15.0 * s }, framePrint(state, "{s} · {s}", .{ when, event.kind.slice() }), color(chrome.text_subtle), 10.5 * s, body);
+        queueText(state, .{ .x = body.x, .y = y + 16.0 * s, .w = body.w, .h = 17.0 * s }, truncatedText(state, .ui, 12.0 * s, body.w, event.summary.slice()), color(chrome.text), 12.0 * s, body);
+        y += 40.0 * s;
+    }
+}
+
+fn formatAgo(buffer: []u8, ts_ms: i64, now_ms: i64) []const u8 {
+    const minutes = @divFloor(@max(now_ms - ts_ms, 0), std.time.ms_per_min);
+    if (minutes < 1) return "just now";
+    if (minutes < 60) return std.fmt.bufPrint(buffer, "{d}m ago", .{minutes}) catch "";
+    if (minutes < 24 * 60) return std.fmt.bufPrint(buffer, "{d}h ago", .{@divFloor(minutes, 60)}) catch "";
+    return std.fmt.bufPrint(buffer, "{d}d ago", .{@divFloor(minutes, 24 * 60)}) catch "";
+}
+
+// Memory: SOUL, USER, MEMORY, topics, and the journal, read-only, scrolled
+// with the wheel. Editing stays in the companion's folder for now.
+fn renderMemoryTab(state: *runtime.AppState, body: palette.Rect) void {
+    const s = companionScale();
+    const chrome = theme.companionChrome();
+    const companion = &state.companion_controller;
+    if (!companion.memory_loaded) return renderTabMessage(state, body, "Loading memory…");
+    const text = companion.memory_text[0..companion.memory_len];
+    const line_h = 16.0 * s;
+    var y = body.y - companion.memory_scroll_y;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const heading = raw.len > 0 and (std.mem.eql(u8, raw, "SOUL") or std.mem.eql(u8, raw, "USER") or std.mem.eql(u8, raw, "MEMORY") or std.mem.startsWith(u8, raw, "TOPIC · ") or std.mem.startsWith(u8, raw, "JOURNAL · "));
+        const wrapped = wrapText(raw, body.w, if (heading) .ui_bold else .ui, 11.5 * s, 12);
+        if (raw.len == 0) y += line_h * 0.6;
+        for (wrapped.lines[0..wrapped.count]) |line| {
+            if (y + line_h > body.y and y < body.y + body.h) {
+                if (heading) {
+                    queueBoldText(state, .{ .x = body.x, .y = y, .w = body.w, .h = line_h }, line, color(chrome.text_subtle), 10.5 * s, body);
+                } else {
+                    queueText(state, .{ .x = body.x, .y = y, .w = body.w, .h = line_h }, line, color(chrome.text), 11.5 * s, body);
+                }
+            }
+            y += line_h;
+        }
+    }
+    const content_h = y + companion.memory_scroll_y - body.y;
+    companion.memory_scroll_y = std.math.clamp(companion.memory_scroll_y, 0.0, @max(content_h - body.h, 0.0));
+}
+
+fn renderTabMessage(state: *runtime.AppState, body: palette.Rect, text: []const u8) void {
+    const s = companionScale();
+    const chrome = theme.companionChrome();
+    const lines = wrapText(text, body.w, .ui, 12.0 * s, 8);
+    for (lines.lines[0..lines.count], 0..) |line, index| {
+        queueText(state, .{ .x = body.x, .y = body.y + @as(f32, @floatFromInt(index)) * 17.0 * s, .w = body.w, .h = 17.0 * s }, line, color(chrome.text_muted), 12.0 * s, body);
+    }
+}
+
+// Scope popover: All workspaces / Only selected, the checklist, and
+// "Include new workspaces automatically" (= All).
+const ScopeMenuLayout = struct {
+    menu: palette.Rect,
+    all: palette.Rect,
+    selected: palette.Rect,
+    rows: [controller.MAX_SHEET_WORKSPACES]palette.Rect,
+    row_count: usize,
+    include_new: palette.Rect,
+};
+
+fn scopeMenuLayout(state: *runtime.AppState, geometry: Geometry) ScopeMenuLayout {
+    const s = companionScale();
+    const sheet = &state.companion_controller.sheet;
+    const anchor = geometry.scope_button;
+    const w = 280.0 * s;
+    const x = std.math.clamp(anchor.x, geometry.panel.x + 8.0 * s, @max(geometry.panel.x + geometry.panel.w - w - 8.0 * s, geometry.panel.x));
+    var layout: ScopeMenuLayout = undefined;
+    var y = anchor.y + anchor.h + 10.0 * s;
+    const top = y - 4.0 * s;
+    // "WHERE CAN <NAME> WORK?"
+    y += 24.0 * s;
+    layout.all = .{ .x = x + 6.0 * s, .y = y, .w = w - 12.0 * s, .h = 30.0 * s };
+    y += 30.0 * s;
+    layout.selected = .{ .x = x + 6.0 * s, .y = y, .w = w - 12.0 * s, .h = 30.0 * s };
+    y += 34.0 * s;
+    const max_bottom = geometry.panel.y + geometry.panel.h - 60.0 * s;
+    layout.row_count = 0;
+    for (0..sheet.workspace_count) |index| {
+        if (y + 28.0 * s > max_bottom) break;
+        layout.rows[index] = .{ .x = x + 14.0 * s, .y = y, .w = w - 28.0 * s, .h = 28.0 * s };
+        layout.row_count += 1;
+        y += 28.0 * s;
+    }
+    y += 6.0 * s;
+    layout.include_new = .{ .x = x + 6.0 * s, .y = y, .w = w - 12.0 * s, .h = 30.0 * s };
+    y += 30.0 * s;
+    // Footnote: outside its scope it has to ask first.
+    y += 36.0 * s;
+    layout.menu = .{ .x = x, .y = top, .w = w, .h = y + 6.0 * s - top };
+    return layout;
+}
+
+fn registerScopeMenuHits(state: *runtime.AppState, geometry: Geometry) void {
+    const companion = &state.companion_controller;
+    const layout = scopeMenuLayout(state, geometry);
+    companion.sheet.stop_count = 0;
+    companion.addHit(geometry.window, .menu_dismiss);
+    companion.addHit(layout.menu, .body);
+    addMenuHit(companion, layout.all, .sheet_scope, 0);
+    addMenuHit(companion, layout.selected, .sheet_scope, 1);
+    for (layout.rows[0..layout.row_count], 0..) |rect, index| addMenuHit(companion, rect, .sheet_scope_workspace, index);
+    // "Include new workspaces automatically" is the All scope.
+    addMenuHit(companion, layout.include_new, .sheet_scope, 2);
+}
+
+fn renderScopeMenu(state: *runtime.AppState, geometry: Geometry) void {
+    const s = companionScale();
+    const chrome = theme.companionChrome();
+    const layout = scopeMenuLayout(state, geometry);
+    renderMenuSurface(state, layout.menu);
+    const active = state.companion_roster.activeConst() orelse return;
+    const all = active.scope == .all;
+    const name = active.name.slice();
+    var upper_buf: [companion_roster.NAME_CAPACITY]u8 = undefined;
+    const upper = std.ascii.upperString(upper_buf[0..name.len], name);
+    queueBoldText(state, .{ .x = layout.menu.x + 14.0 * s, .y = layout.menu.y + 10.0 * s, .w = layout.menu.w - 28.0 * s, .h = 15.0 * s }, framePrint(state, "WHERE CAN {s} WORK?", .{upper}), color(chrome.text_subtle), 10.5 * s, layout.menu);
+    {
+        const count = framePrint(state, "{d}", .{state.companion_controller.sheet.workspace_count});
+        const count_w = text_measure.textWidth(.ui, 11.5 * s, count);
+        queueText(state, .{ .x = layout.all.x + layout.all.w - count_w - 10.0 * s, .y = layout.all.y + (layout.all.h - 16.0 * s) * 0.5, .w = count_w + 1.0, .h = 16.0 * s }, count, color(chrome.text_subtle), 11.5 * s, layout.all);
+    }
+    {
+        const note_y = layout.include_new.y + layout.include_new.h + 4.0 * s;
+        const note_w = layout.menu.w - 28.0 * s;
+        const lines = wrapText(framePrint(state, "Outside its scope, {s} has to ask first, and the request shows up in Needs you.", .{name}), note_w, .ui, 11.0 * s, 2);
+        for (lines.lines[0..lines.count], 0..) |line, index| {
+            queueText(state, .{ .x = layout.menu.x + 14.0 * s, .y = note_y + @as(f32, @floatFromInt(index)) * 15.0 * s, .w = note_w, .h = 15.0 * s }, line, color(chrome.text_subtle), 11.0 * s, layout.menu);
+        }
+    }
+    const options = [_]struct { rect: palette.Rect, label: []const u8, on: bool, index: usize }{
+        .{ .rect = layout.all, .label = "All workspaces", .on = all, .index = 0 },
+        .{ .rect = layout.selected, .label = "Only selected…", .on = !all, .index = 1 },
+    };
+    for (options) |option| {
+        renderMenuRowHighlight(state, option.rect, .sheet_scope, option.index);
+        const dot = 13.0 * s;
+        const dot_rect: palette.Rect = .{ .x = option.rect.x + 8.0 * s, .y = option.rect.y + (option.rect.h - dot) * 0.5, .w = dot, .h = dot };
+        queuePanel(state, dot_rect, color(chrome.surface_deep), color(if (option.on) chrome.accent else chrome.text_subtle), dot * 0.5, 1.5 * s);
+        if (option.on) queueRoundedRect(state, .{ .x = dot_rect.x + 3.5 * s, .y = dot_rect.y + 3.5 * s, .w = dot - 7.0 * s, .h = dot - 7.0 * s }, color(chrome.accent), (dot - 7.0 * s) * 0.5);
+        queueText(state, .{ .x = dot_rect.x + dot + 8.0 * s, .y = option.rect.y + (option.rect.h - 17.0 * s) * 0.5, .w = option.rect.w - dot - 24.0 * s, .h = 17.0 * s }, option.label, color(chrome.text), 12.5 * s, option.rect);
+    }
+    const sheet = &state.companion_controller.sheet;
+    for (layout.rows[0..layout.row_count], 0..) |rect, index| {
+        renderMenuRowHighlight(state, rect, .sheet_scope_workspace, index);
+        const checked = all or active.scopeIncludes(sheet.workspaces[index].id.slice());
+        const box = 14.0 * s;
+        const box_rect: palette.Rect = .{ .x = rect.x + 6.0 * s, .y = rect.y + (rect.h - box) * 0.5, .w = box, .h = box };
+        queuePanel(state, box_rect, color(if (checked) chrome.accent else chrome.surface_deep), color(if (checked) chrome.accent else chrome.text_subtle), 4.0 * s, 1.5 * s);
+        if (checked) queueCenteredText(state, box_rect, "✓", color(chrome.accent_fg), 10.0 * s, .ui_bold, rect);
+        const text_w = rect.w - box - 20.0 * s;
+        queueText(state, .{ .x = box_rect.x + box + 8.0 * s, .y = rect.y + (rect.h - 17.0 * s) * 0.5, .w = text_w, .h = 17.0 * s }, truncatedText(state, .ui, 12.5 * s, text_w, sheet.workspaces[index].label.slice()), color(if (all) chrome.text_muted else chrome.text), 12.5 * s, rect);
+    }
+    renderMenuRowHighlight(state, layout.include_new, .sheet_scope, 2);
+    const toggle_w = 30.0 * s;
+    const toggle: palette.Rect = .{ .x = layout.include_new.x + layout.include_new.w - toggle_w - 8.0 * s, .y = layout.include_new.y + (layout.include_new.h - 16.0 * s) * 0.5, .w = toggle_w, .h = 16.0 * s };
+    queueText(state, .{ .x = layout.include_new.x + 8.0 * s, .y = layout.include_new.y + (layout.include_new.h - 17.0 * s) * 0.5, .w = toggle.x - layout.include_new.x - 12.0 * s, .h = 17.0 * s }, "Include new workspaces automatically", color(chrome.text), 12.0 * s, layout.include_new);
+    queuePanel(state, toggle, color(if (all) chrome.accent else hairline()), color(if (all) chrome.accent else hairline()), toggle.h * 0.5, 1.0 * s);
+    const knob = toggle.h - 4.0 * s;
+    queueRoundedRect(state, .{ .x = if (all) toggle.x + toggle.w - knob - 2.0 * s else toggle.x + 2.0 * s, .y = toggle.y + 2.0 * s, .w = knob, .h = knob }, color(chrome.text), knob * 0.5);
+}
+
+// "⋯": Edit, New conversation, Make lead, Delete.
+const MoreMenuLayout = struct { menu: palette.Rect, rows: [4]palette.Rect };
+const MORE_ACTIONS = [_]controller.HitAction{ .menu_edit, .menu_new_conversation, .menu_lead, .menu_remove };
+
+fn moreMenuLayout(geometry: Geometry) MoreMenuLayout {
+    const s = companionScale();
+    const w = 220.0 * s;
+    const x = @max(geometry.more_button.x + geometry.more_button.w - w, geometry.panel.x + 8.0 * s);
+    var layout: MoreMenuLayout = undefined;
+    var y = geometry.more_button.y + geometry.more_button.h + 10.0 * s;
+    const top = y - 4.0 * s;
+    for (&layout.rows) |*row| {
+        row.* = .{ .x = x + 6.0 * s, .y = y, .w = w - 12.0 * s, .h = MENU_ACTION_HEIGHT * s };
+        y += MENU_ACTION_HEIGHT * s;
+    }
+    layout.menu = .{ .x = x, .y = top, .w = w, .h = y + 6.0 * s - top };
+    return layout;
+}
+
+fn registerMoreMenuHits(state: *runtime.AppState, geometry: Geometry) void {
+    const companion = &state.companion_controller;
+    const layout = moreMenuLayout(geometry);
+    companion.sheet.stop_count = 0;
+    companion.addHit(geometry.window, .menu_dismiss);
+    companion.addHit(layout.menu, .body);
+    for (layout.rows, MORE_ACTIONS) |rect, action| addMenuHit(companion, rect, action, 0);
+}
+
+fn renderMoreMenu(state: *runtime.AppState, geometry: Geometry) void {
+    const companion = &state.companion_controller;
+    const layout = moreMenuLayout(geometry);
+    renderMenuSurface(state, layout.menu);
+    const name = companion.identity.name.slice();
+    const lead = if (state.companion_roster.activeConst()) |active| active.lead else false;
+    for (layout.rows, MORE_ACTIONS) |rect, action| {
+        renderMenuRowHighlight(state, rect, action, 0);
+        const label = switch (action) {
+            .menu_edit => framePrint(state, "Edit {s}…", .{name}),
+            .menu_new_conversation => "New conversation",
+            .menu_lead => if (lead) "★ Lead companion" else "Make lead ★",
+            else => if (companion.remove_armed) framePrint(state, "Delete {s}? Click again", .{name}) else framePrint(state, "Delete {s}", .{name}),
+        };
+        renderMenuAction(state, rect, label, action == .menu_remove);
+    }
+}
+
+// ---- memory tab editor ----------------------------------------------------------
+//
+// SOUL, USER and MEMORY open in an editable, selectable multi-line field
+// (click places the caret, drag/double/triple click select, Ctrl+C/X/V/A,
+// Enter inserts a newline, Ctrl+S or Save writes). "Topics & journal" is
+// the read-only combined view.
+
+const MEMORY_FILES = [_][]const u8{ "SOUL", "USER", "MEMORY", "Topics & journal" };
+const MEMORY_FONT: f32 = 11.5;
+const MEMORY_LINE_H: f32 = 16.0;
+const MAX_MEMORY_LINES: usize = 1024;
+
+var memory_field: text_edit.Field = .{ .multiline = true, .max_bytes = controller.MEMORY_FILE_CAPACITY };
+var memory_field_file: usize = std.math.maxInt(usize);
+var memory_field_generation: u32 = 0;
+var memory_field_dirty: bool = false;
+var memory_focused: bool = false;
+var memory_dragging: bool = false;
+
+const MemoryLine = struct { start: usize, end: usize, y: f32 };
+const MemoryLayout = struct {
+    chips: [MEMORY_FILES.len]palette.Rect,
+    editor: palette.Rect,
+    save: palette.Rect,
+};
+
+fn memoryLayout(body: palette.Rect) MemoryLayout {
+    const s = companionScale();
+    var layout: MemoryLayout = undefined;
+    var x = body.x;
+    for (MEMORY_FILES, 0..) |label, index| {
+        const w = text_measure.textWidth(.ui_bold, 11.0 * s, label) + 16.0 * s;
+        layout.chips[index] = .{ .x = x, .y = body.y, .w = w, .h = 24.0 * s };
+        x += w + 4.0 * s;
+    }
+    const top = body.y + 32.0 * s;
+    const save_h = 28.0 * s;
+    layout.save = .{ .x = body.x + body.w - 72.0 * s, .y = body.y + body.h - save_h, .w = 72.0 * s, .h = save_h };
+    layout.editor = .{ .x = body.x, .y = top, .w = body.w, .h = @max(layout.save.y - 8.0 * s - top, 0.0) };
+    return layout;
+}
+
+/// Keeps the field in step with the selected file and the last read,
+/// unless the user has unsaved edits.
+fn syncMemoryField(state: *runtime.AppState) void {
+    const companion = &state.companion_controller;
+    const file = companion.memory_file;
+    if (file >= 3) return;
+    const reload = memory_field_file != file or (!memory_field_dirty and memory_field_generation != companion.memory_generation);
+    if (!reload) return;
+    memory_field.setText(state.allocator, companion.memory_bodies[file][0..companion.memory_body_lens[file]]) catch return;
+    memory_field.moveTo(0, false);
+    memory_field_file = file;
+    memory_field_generation = companion.memory_generation;
+    memory_field_dirty = false;
+}
+
+/// Wrapped lines of the field (byte ranges into its text), top-aligned.
+fn memoryLines(editor: palette.Rect, out: []MemoryLine) []MemoryLine {
+    const s = companionScale();
+    const text = memory_field.value();
+    var count: usize = 0;
+    var y = editor.y + 6.0 * s - state_memory_scroll;
+    var start: usize = 0;
+    while (start <= text.len and count < out.len) {
+        const end = std.mem.indexOfScalarPos(u8, text, start, '\n') orelse text.len;
+        const logical = text[start..end];
+        const wrapped = wrapText(logical, @max(editor.w - 16.0 * s, 20.0 * s), .ui, MEMORY_FONT * s, MAX_WRAP_LINES);
+        if (wrapped.count == 0 or logical.len == 0) {
+            out[count] = .{ .start = start, .end = start, .y = y };
+            count += 1;
+            y += MEMORY_LINE_H * s;
+        } else for (wrapped.lines[0..wrapped.count]) |line| {
+            if (count == out.len) break;
+            const offset = start + (sliceOffset(logical, line) orelse 0);
+            out[count] = .{ .start = offset, .end = offset + line.len, .y = y };
+            count += 1;
+            y += MEMORY_LINE_H * s;
+        }
+        if (end == text.len) break;
+        start = end + 1;
+    }
+    return out[0..count];
+}
+
+var state_memory_scroll: f32 = 0.0;
+
+fn memoryOffsetAt(editor: palette.Rect, x: f32, y: f32) usize {
+    var buffer: [MAX_MEMORY_LINES]MemoryLine = undefined;
+    const lines = memoryLines(editor, &buffer);
+    if (lines.len == 0) return 0;
+    const s = companionScale();
+    var line = lines[lines.len - 1];
+    for (lines) |candidate| {
+        if (y < candidate.y + MEMORY_LINE_H * s) {
+            line = candidate;
+            break;
+        }
+    }
+    const text = memory_field.value();
+    return line.start + text_edit.offsetAtX(text[line.start..line.end], x - editor.x - 8.0 * s, MEMORY_FONT * s, memoryMeasure);
+}
+
+fn memoryMeasure(font: f32, text: []const u8, end: usize) f32 {
+    return text_measure.textPrefixWidth(.ui, text, font, end);
+}
+
+fn renderMemoryEditor(state: *runtime.AppState, body: palette.Rect) void {
+    const s = companionScale();
+    const chrome = theme.companionChrome();
+    const companion = &state.companion_controller;
+    const layout = memoryLayout(body);
+    for (MEMORY_FILES, layout.chips, 0..) |label, rect, index| {
+        const selected = index == companion.memory_file;
+        queuePanel(state, rect, color(if (selected) opaqueOver(surface(), chrome.menu_selected) else headerButtonFill(headerButtonHovered(state, rect))), color(if (selected) chrome.accent else hairline()), rect.h * 0.5, 1.0 * s);
+        queueCenteredText(state, rect, label, color(if (selected) chrome.text else chrome.text_muted), 11.0 * s, .ui_bold, body);
+    }
+    if (!companion.memory_loaded) return renderTabMessage(state, layout.editor, "Loading memory…");
+    if (companion.memory_file >= 3) {
+        // Topics and journal: the combined read-only view.
+        const text = companion.memory_text[0..companion.memory_len];
+        const start = std.mem.indexOf(u8, text, "TOPIC · ") orelse std.mem.indexOf(u8, text, "JOURNAL · ") orelse text.len;
+        return renderTabMessage(state, layout.editor, if (start < text.len) text[start..] else "No topics or journal entries yet.");
+    }
+    syncMemoryField(state);
+    queuePanel(state, layout.editor, color(chrome.surface_deep), color(if (memory_focused) chrome.accent else chrome.border), 8.0 * s, 1.0 * s);
+    var buffer: [MAX_MEMORY_LINES]MemoryLine = undefined;
+    const lines = memoryLines(layout.editor, &buffer);
+    const text = memory_field.value();
+    const font = MEMORY_FONT * s;
+    const clip = layout.editor;
+    const selection = memory_field.selection();
+    for (lines) |line| {
+        if (line.y + MEMORY_LINE_H * s < clip.y or line.y > clip.y + clip.h) continue;
+        const x0 = layout.editor.x + 8.0 * s;
+        if (selection) |range| if (range.end > line.start and range.start < line.end or (range.start <= line.start and range.end > line.end)) {
+            const a = @max(range.start, line.start);
+            const b = @min(range.end, line.end);
+            const sx = x0 + text_measure.textPrefixWidth(.ui, text[line.start..line.end], font, a - line.start);
+            const ex = x0 + text_measure.textPrefixWidth(.ui, text[line.start..line.end], font, b - line.start);
+            queueRoundedRectClipped(state, .{ .x = sx, .y = line.y, .w = @max(ex - sx, 3.0 * s), .h = MEMORY_LINE_H * s }, color(chrome.selection), 2.0 * s, clip);
+        };
+        queueText(state, .{ .x = x0, .y = line.y, .w = layout.editor.w - 16.0 * s, .h = MEMORY_LINE_H * s }, text[line.start..line.end], color(chrome.text), font, clip);
+        if (memory_focused and memory_field.cursor >= line.start and memory_field.cursor <= line.end and (memory_field.cursor < line.end or line.end == text.len or (line.end < text.len and text[line.end] == '\n'))) {
+            const cx = x0 + text_measure.textPrefixWidth(.ui, text[line.start..line.end], font, memory_field.cursor - line.start);
+            queueRect(state, .{ .x = @round(cx), .y = line.y + 1.0 * s, .w = @max(@round(1.0 * s), 1.0), .h = MEMORY_LINE_H * s - 2.0 * s }, color(chrome.text));
+        }
+    }
+    const save_hover = headerButtonHovered(state, layout.save);
+    queuePanel(state, layout.save, color(if (memory_field_dirty) chrome.accent else headerButtonFill(save_hover)), color(if (memory_field_dirty) chrome.accent else chrome.border), 7.0 * s, 1.0 * s);
+    queueCenteredText(state, layout.save, "Save", color(if (memory_field_dirty) chrome.accent_fg else chrome.text_muted), 11.5 * s, .ui_bold, body);
+    queueText(state, .{ .x = body.x, .y = layout.save.y + 6.0 * s, .w = layout.save.x - body.x - 8.0 * s, .h = 16.0 * s }, if (memory_field_dirty) "Unsaved changes · Ctrl+S saves" else framePrint(state, "{s}.md", .{MEMORY_FILES[companion.memory_file]}), color(chrome.text_subtle), 11.0 * s, body);
+}
+
+fn registerMemoryHits(state: *runtime.AppState, body: palette.Rect) void {
+    const companion = &state.companion_controller;
+    const layout = memoryLayout(body);
+    for (layout.chips, 0..) |rect, index| addTabHit(companion, rect, .memory_file, index);
+    if (companion.memory_file < 3) {
+        addTabHit(companion, layout.editor, .memory_text, 0);
+        addTabHit(companion, layout.save, .memory_save, 0);
+    }
+}
+
+fn pressMemory(state: *runtime.AppState, geometry: Geometry, action: controller.HitAction, index: usize, x: f32, y: f32, clicks: u8) void {
+    const companion = &state.companion_controller;
+    switch (action) {
+        .memory_file => {
+            companion.memory_file = @min(index, MEMORY_FILES.len - 1);
+            memory_focused = false;
+            state_memory_scroll = 0.0;
+        },
+        .memory_save => saveMemory(state),
+        .memory_text => {
+            memory_focused = true;
+            state.blurPaletteComposer();
+            const offset = memoryOffsetAt(memoryLayout(geometry.tab_body).editor, x, y);
+            if (clicks >= 3) {
+                memory_field.selectLineAt(offset);
+            } else if (clicks == 2) {
+                memory_field.selectWordAt(offset);
+            } else {
+                memory_field.moveTo(offset, false);
+                memory_field.anchor = offset;
+                memory_dragging = true;
+            }
+        },
+        else => {},
+    }
+    state.markDirty();
+}
+
+fn saveMemory(state: *runtime.AppState) void {
+    const file = state.companion_controller.memory_file;
+    if (file >= 3) return;
+    state.writeCompanionMemory(file, memory_field.value());
+    memory_field_dirty = false;
+}
+
+/// Keys for the focused memory editor; Escape leaves it.
+pub fn handleMemoryKeyDown(state: *runtime.AppState, event: *const palette.event.KeyEvent) bool {
+    if (!memory_focused or !event.down) return false;
+    if (state.companion_controller.full_tab != .memory) {
+        memory_focused = false;
+        return false;
+    }
+    if (event.key == .escape) {
+        memory_focused = false;
+        state.markDirty();
+        return true;
+    }
+    if (event.mod.primary() and event.key == .s) {
+        saveMemory(state);
+        return true;
+    }
+    if (event.key == .@"return" or event.key == .kp_enter) {
+        if (memory_field.insert(state.allocator, "\n") catch false) memory_field_dirty = true;
+        state.markDirty();
+        return true;
+    }
+    const chord = event.mod.primary() or event.mod.alt;
+    const result = memory_field.handleKeyWithClipboard(state, event.key, event.mod) catch return true;
+    switch (result) {
+        .changed => memory_field_dirty = true,
+        .moved, .submit, .cancel => {},
+        .unhandled => if (chord) return false,
+    }
+    state.markDirty();
+    return true;
+}
+
+pub fn handleMemoryTextInput(state: *runtime.AppState, text: []const u8) bool {
+    if (!memory_focused or state.companion_controller.full_tab != .memory) return false;
+    if (memory_field.insert(state.allocator, text) catch false) memory_field_dirty = true;
+    state.markDirty();
+    return true;
+}
+
 // ---- create / edit sheets ---------------------------------------------------
 //
 // Both sheets cover the whole panel: a fixed header, a scrolling body, and a
@@ -3809,6 +5349,25 @@ fn editSheetBody(pass: *SheetPass) void {
     }
 }
 
+/// Daily budget stepper and "May create routines freely" (also in ⚙︎).
+fn sheetBudgetRows(pass: *SheetPass) void {
+    const s = pass.s;
+    pass.y += 10.0 * s;
+    const dec = pass.body(pass.frame.x + pass.frame.w - 74.0 * s, pass.y, 28.0 * s, 28.0 * s);
+    const inc = pass.body(pass.frame.x + pass.frame.w - 28.0 * s, pass.y, 28.0 * s, 28.0 * s);
+    const freely = pass.body(pass.frame.x, pass.y + 38.0 * s, pass.frame.w, 30.0 * s);
+    pass.control(dec, .budget_step, 0, 0, false);
+    pass.control(inc, .budget_step, 1, 1, false);
+    pass.control(freely, .routines_freely, 0, 0, false);
+    if (pass.mode == .draw) {
+        renderBudgetAndFreely(pass.state, dec, inc, freely, pass.frame.viewport);
+        for ([_]palette.Rect{ dec, inc, freely }, [_]controller.HitAction{ .budget_step, .budget_step, .routines_freely }, [_]usize{ 0, 1, 0 }) |rect, action, index| {
+            if (pass.focused(action, index)) renderFocusRing(pass.state, rect, 7.0 * s);
+        }
+    }
+    pass.y += 74.0 * s;
+}
+
 // "Works across": All workspaces (default) or Only selected + checklist.
 fn sheetReach(pass: *SheetPass) void {
     const state = pass.state;
@@ -3831,6 +5390,7 @@ fn sheetReach(pass: *SheetPass) void {
         queueText(state, .{ .x = dot_rect.x + dot + 10.0 * s, .y = rect.y + (rect.h - 17.0 * s) * 0.5, .w = rect.w - dot - 30.0 * s, .h = 17.0 * s }, text, color(chrome.text), SHEET_FONT * s, rect);
         if (selected and pass.focused(.sheet_scope, 0)) renderFocusRing(state, rect, 8.0 * s);
     }
+    sheetBudgetRows(pass);
     if (companion.scope != .selected) return;
     const sheet = pass.sheet();
     pass.y += 6.0 * s;
@@ -3945,7 +5505,8 @@ fn activateSheetControl(state: *runtime.AppState, action: controller.HitAction, 
             next.color = .auto;
             applySheetAppearance(state, next, editing);
         },
-        .sheet_scope => state.setActiveCompanionScope(if (index == 0) .all else .selected),
+        // 0 = All, 1 = Only selected, 2 = "Include new workspaces automatically" (All).
+        .sheet_scope => state.setActiveCompanionScope(if (index == 1) .selected else .all),
         .sheet_scope_workspace => state.toggleActiveCompanionScopeWorkspace(index),
         .sheet_brain => if (index < companion.brain_provider_count and index != sheet.brain) {
             sheet.brain = index;
@@ -3959,6 +5520,8 @@ fn activateSheetControl(state: *runtime.AppState, action: controller.HitAction, 
             sheet.autonomy = companion_roster.Autonomy.all[index];
         },
         .sheet_cancel => cancelSheet(state),
+        .budget_step => state.stepActiveCompanionBudget(index == 1),
+        .routines_freely => state.toggleActiveCompanionRoutinesFreely(),
         .sheet_submit => if (editing) companion.closeMenu() else state.submitCompanionCreate(name_field.value()),
         else => {},
     }
@@ -4067,7 +5630,7 @@ fn refreshSheetHits(state: *runtime.AppState) void {
 pub fn handleSheetKeyDown(state: *runtime.AppState, event: *const palette.event.KeyEvent) bool {
     if (!state.isCompanionEnabled() or !event.down) return false;
     const companion = &state.companion_controller;
-    const in_menu = companion.menu == .companions;
+    const in_menu = companion.menu == .companions or companion.menu == .scope or companion.menu == .more;
     if (!companion.menu.isSheet() and !in_menu) return false;
     // A sheet only takes keys while it has keyboard focus (a click elsewhere
     // hands the keyboard back to the app).
@@ -4105,7 +5668,9 @@ pub fn handleSheetKeyDown(state: *runtime.AppState, event: *const palette.event.
     switch (event.key) {
         .@"return", .kp_enter, .space => {
             sheet.focus_visible = true;
-            if (in_menu) {
+            if (in_menu and (focus.action == .sheet_scope or focus.action == .sheet_scope_workspace)) {
+                activateSheetControl(state, focus.action, focus.index);
+            } else if (in_menu) {
                 runMenuAction(state, focus.action, focus.index);
             } else if (sheetGroupValue(state, focus.action) == null) {
                 activateSheetControl(state, focus.action, focus.index);
@@ -4159,6 +5724,7 @@ fn runMenuAction(state: *runtime.AppState, action: controller.HitAction, index: 
         .menu_rename => state.beginCompanionRename(),
         .menu_orders => state.beginCompanionOrders(),
         .menu_remove => state.removeActiveCompanion(),
+        .menu_lead => state.makeActiveCompanionLead(),
         else => {},
     }
 }
@@ -4386,6 +5952,8 @@ fn artColor(color_mode: companion_roster.Color) companion_art.ColorChoice {
 const AvatarOptions = struct {
     /// Picker thumbnails stay still and badge-free.
     thumbnail: bool = false,
+    /// The art's own status badge (off for small rail avatars).
+    badge: bool = true,
     clip: ?palette.Rect = null,
 };
 
@@ -4407,7 +5975,7 @@ fn drawAvatarWith(state: *runtime.AppState, rect: palette.Rect, visual: controll
         };
         // "Reduce companion motion" (Settings) gives static poses.
         const reduce_motion = options.thumbnail or state.app_config.reduced_motion.companion;
-        companion_art.drawAvatarOptions(state, rect, avatar, companion_art.ThemeColors.fromActive(), avatarClockMs(), reduce_motion, .{ .clip = options.clip, .status_badge = !options.thumbnail });
+        companion_art.drawAvatarOptions(state, rect, avatar, companion_art.ThemeColors.fromActive(), avatarClockMs(), reduce_motion, .{ .clip = options.clip, .status_badge = options.badge and !options.thumbnail });
     }
     if (visual.live != .none) renderLiveCue(state, rect, visual);
 }
@@ -6137,7 +7705,7 @@ test "open crew lists needs and running first, folds done rows, and routes clear
     try std.testing.expect(geometry.conversation.y >= geometry.crew.y + geometry.crew.h);
 }
 
-test "expanded panel moves the crew to a side column inside the window across sizes and scales" {
+test "full view puts needs-you, crew, and routines in a right panel inside the window across sizes and scales" {
     const allocator = std.testing.allocator;
     defer theme.applyTheme(1.0);
     inline for (.{
@@ -6161,49 +7729,78 @@ test "expanded panel moves the crew to a side column inside the window across si
         frame.appendActivity(reply);
         state.companion_controller.setFrame(frame);
         setTestCrew(&state);
-        state.companion_controller.toggleCrewDone();
         state.companion_controller.workspace_left = fixture[3];
         state.companion_controller.expanded = true;
 
-        inline for (.{ true, false }) |open| {
-            state.companion_controller.crew_list_open = open;
-            const geometry = computeGeometry(&state, window.w, window.h);
-            const s = fixture[2];
-            const side = geometry.crew_column.w > 0.0;
-            try std.testing.expect(geometry.crew.h > 0.0);
-            try std.testing.expect(rectFitsWindow(geometry.crew, window.w + 0.5, window.h + 0.5));
-            try std.testing.expect(intersectRects(geometry.conversation, geometry.crew) == null);
+        const geometry = computeGeometry(&state, window.w, window.h);
+        const s = fixture[2];
+        try std.testing.expect(geometry.full);
+        try std.testing.expect(geometry.scope_button.w > 0.0 and geometry.scope_button.x >= geometry.panel.x and geometry.scope_button.x + geometry.scope_button.w <= window.w + 0.5);
+        if (geometry.right_panel.w > 0.0) {
+            try std.testing.expectApproxEqAbs(RIGHT_PANEL_WIDTH * s, geometry.right_panel.w, 0.01);
+            try std.testing.expect(rectFitsWindow(geometry.right_panel, window.w + 0.5, window.h + 0.5));
+            try std.testing.expect(geometry.conversation.x + geometry.conversation.w <= geometry.right_panel.x + 0.5);
             const composer = composerRect(geometry.footer);
-            if (side) {
-                try std.testing.expectApproxEqAbs(CREW_COLUMN_WIDTH * s, geometry.crew_column.w, 0.01);
-                try std.testing.expect(rectInside(geometry.crew, geometry.crew_column));
-                try std.testing.expect(rectFitsWindow(geometry.crew_column, window.w + 0.5, window.h + 0.5));
-                // The conversation keeps its full height beside the column...
-                try std.testing.expectApproxEqAbs(geometry.header.y + geometry.header.h + BODY_TOP_GAP * s, geometry.conversation.y, 0.01);
-                try std.testing.expect(geometry.conversation.x + geometry.conversation.w <= geometry.crew_column.x + 0.5);
-                try std.testing.expect(composer.x + composer.w <= geometry.crew_column.x + 0.5);
-                // ...and its reading column stays centered in what is left.
-                const widths = conversationWidths(geometry.conversation);
-                const left = columnX(geometry.conversation) - geometry.conversation.x;
-                const right = geometry.conversation.x + geometry.conversation.w - (columnX(geometry.conversation) + widths.text);
-                try std.testing.expectApproxEqAbs(left, right, 0.5);
-                // Toggling still works from the column header.
-                registerHits(&state, geometry);
-                const header = crewHeaderRect(geometry.crew);
-                try std.testing.expectEqual(controller.HitAction.crew_toggle, state.companion_controller.hitAt(header.x + 4.0, header.y + 4.0).?);
-            } else {
-                try std.testing.expect(geometry.conversation.y >= geometry.crew.y + geometry.crew.h);
-            }
-            state.palette_overlay_batch.clear();
-            render(&state, window.w, window.h);
-            try expectBatchInsideWindow(&state.palette_overlay_batch, window);
-            try std.testing.expect(batchHasText(&state.palette_overlay_batch, "CREW · 5"));
+            try std.testing.expect(composer.x + composer.w <= geometry.right_panel.x + 0.5);
+            try std.testing.expectApproxEqAbs(geometry.header.y + geometry.header.h + BODY_TOP_GAP * s, geometry.conversation.y, 0.01);
+            for (geometry.tabs) |tab| try std.testing.expect(rectInside(tab, geometry.right_panel));
+            // Crew moves into its tab, grouped by workspace.
+            try std.testing.expectEqual(@as(f32, 0.0), geometry.crew.h);
+            state.companion_controller.full_tab = .crew;
+            registerHits(&state, geometry);
+            try std.testing.expect(countHits(&state, .crew_open) > 0);
+            try std.testing.expectEqual(FULL_TAB_COUNT, countHits(&state, .full_tab));
+        } else {
+            // Narrow: crew stacks above the conversation (when it fits at all).
+            if (fixture[1] >= 700.0) try std.testing.expect(geometry.crew.h > 0.0);
+            try std.testing.expect(geometry.conversation.y >= geometry.crew.y + geometry.crew.h);
         }
-        // Wide enough windows use the column; the narrow one stacks.
-        const final = computeGeometry(&state, window.w, window.h);
-        if (fixture[0] >= 1366.0) try std.testing.expect(final.crew_column.w > 0.0);
-        if (fixture[0] == 900.0) try std.testing.expectEqual(@as(f32, 0.0), final.crew_column.w);
+        state.palette_overlay_batch.clear();
+        render(&state, window.w, window.h);
+        try expectBatchInsideWindow(&state.palette_overlay_batch, window);
+        try std.testing.expect(batchHasText(&state.palette_overlay_batch, "↔ All workspaces"));
+        // Wide windows get the right panel; the narrow one stacks.
+        if (fixture[0] >= 1600.0) try std.testing.expect(geometry.right_panel.w > 0.0);
+        if (fixture[0] == 900.0) try std.testing.expectEqual(@as(f32, 0.0), geometry.right_panel.w);
     }
+}
+
+test "full view scope pill and more menu open popovers with keyboard stops" {
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var state: runtime.AppState = undefined;
+    try testState(allocator, &state);
+    defer deinitTestState(allocator, &state);
+    state.companion_roster.loaded = true;
+    state.companion_roster.count = 1;
+    state.companion_roster.entries[0] = .{ .lead = true };
+    state.companion_roster.entries[0].name.set("Juniper");
+    openTestPanel(&state, 2000.0, 900.0);
+    state.companion_controller.expanded = true;
+    var geometry = computeGeometry(&state, 2000.0, 900.0);
+    registerHits(&state, geometry);
+    try std.testing.expectEqual(controller.HitAction.full_scope, state.companion_controller.hitAt(geometry.scope_button.x + 4.0, geometry.scope_button.y + 4.0).?);
+    try std.testing.expectEqual(controller.HitAction.full_more, state.companion_controller.hitAt(geometry.more_button.x + 4.0, geometry.more_button.y + 4.0).?);
+    try std.testing.expectEqual(controller.HitAction.brain_menu, state.companion_controller.hitAt(geometry.brain_button.x + 4.0, geometry.brain_button.y + 4.0).?);
+    render(&state, 2000.0, 900.0);
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "★ lead"));
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Cubby look"));
+
+    state.companion_controller.openMenu(.more);
+    geometry = computeGeometry(&state, 2000.0, 900.0);
+    registerHits(&state, geometry);
+    try std.testing.expectEqual(@as(usize, 4), state.companion_controller.sheet.stop_count);
+    state.palette_overlay_batch.clear();
+    render(&state, 2000.0, 900.0);
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "New conversation"));
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "★ Lead companion"));
+
+    state.companion_controller.openMenu(.scope);
+    registerHits(&state, geometry);
+    state.palette_overlay_batch.clear();
+    render(&state, 2000.0, 900.0);
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Include new workspaces automatically"));
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Only selected…"));
 }
 
 test "companion composer rect lands on whole pixels at fractional scales" {
@@ -6546,4 +8143,120 @@ test "with zero companions Create opens once per panel open and Cancel collapses
     registerHits(&state, computeGeometry(&state, 1360.0, 860.0));
     try std.testing.expect(!handleMouseButton(&state, 5.0, 5.0, 1, true, 1));
     try std.testing.expectEqual(controller.Menu.none, state.companion_controller.menu);
+}
+
+test "full view needs-you cards carry their actions and activity and memory render" {
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var state: runtime.AppState = undefined;
+    try testState(allocator, &state);
+    defer deinitTestState(allocator, &state);
+    openTestPanel(&state, 2000.0, 900.0);
+    state.companion_controller.expanded = true;
+    const companion = &state.companion_controller;
+    companion.card_count = 2;
+    companion.cards[0] = .{ .kind = .workspace_request };
+    companion.cards[0].title.set("Juniper wants a new workspace");
+    companion.cards[0].summary.set("Access verde-mobile?");
+    companion.cards[1] = .{ .kind = .routine_proposal };
+    companion.cards[1].title.set("Weekly notes summary");
+    const geometry = computeGeometry(&state, 2000.0, 900.0);
+    registerHits(&state, geometry);
+    // Allow once / Add / Deny, then Approve / Deny.
+    try std.testing.expectEqual(@as(usize, 5), countHits(&state, .card_action));
+    render(&state, 2000.0, 900.0);
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Allow once"));
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Add to Juniper's workspaces"));
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Needs you 2"));
+
+    companion.full_tab = .activity;
+    companion.activity_event_count = 1;
+    companion.activity_events[0] = .{ .ts_ms = platform_runtime.unixTimestampMs() };
+    companion.activity_events[0].kind.set("chat_opened");
+    companion.activity_events[0].summary.set("Opened Fix CI flake in verde");
+    state.palette_overlay_batch.clear();
+    render(&state, 2000.0, 900.0);
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Opened Fix CI flake in verde"));
+
+    companion.full_tab = .memory;
+    companion.memory_file = 0;
+    const text = "Calm and brief.";
+    @memcpy(companion.memory_bodies[0][0..text.len], text);
+    companion.memory_body_lens[0] = text.len;
+    companion.memory_generation +%= 1;
+    companion.memory_loaded = true;
+    defer {
+        memory_field.deinit(allocator);
+        memory_field_file = std.math.maxInt(usize);
+    }
+    registerHits(&state, computeGeometry(&state, 2000.0, 900.0));
+    try std.testing.expectEqual(@as(usize, 1), countHits(&state, .memory_text));
+    state.palette_overlay_batch.clear();
+    render(&state, 2000.0, 900.0);
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Calm and brief."));
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "SOUL.md"));
+}
+
+test "companion main view reserves a header band and tab rail beside a normal chat pane" {
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var state: runtime.AppState = undefined;
+    try testState(allocator, &state);
+    defer deinitTestState(allocator, &state);
+    var home = try runtime.Project.init(allocator, companion_roster.HOME_WORKSPACE_ID, "Companions", "/tmp/companions", 0);
+    state.project_controller.projects.append(allocator, home) catch |err| {
+        home.deinit(allocator);
+        return err;
+    };
+    state.companion_roster.loaded = true;
+    state.companion_roster.count = 1;
+    state.companion_roster.entries[0].name.set("Juniper");
+    state.companion_controller.frame_width = 1800.0;
+    state.companion_controller.frame_height = 900.0;
+    const previous_area = pane_area;
+    defer pane_area = previous_area;
+    pane_area = .{ .x = 300.0, .y = 0.0, .w = 1500.0, .h = 900.0 };
+
+    // Another workspace selected: no main view, panes keep everything.
+    state.project_controller.selected_index = 0;
+    try std.testing.expect(mainViewGeometry(&state) == null);
+    try std.testing.expectEqual(@as(f32, 0.0), paneTopReserve(&state, pane_area));
+
+    state.project_controller.selected_index = 1;
+    const main = mainViewGeometry(&state).?;
+    try std.testing.expectApproxEqAbs(FULL_HEADER_HEIGHT, paneTopReserve(&state, pane_area), 0.01);
+    try std.testing.expectApproxEqAbs(RIGHT_PANEL_WIDTH, paneReserve(&state, pane_area), 0.01);
+    try std.testing.expect(main.header.x + main.header.w <= main.right_panel.x + 0.5);
+    registerHits(&state, computeGeometry(&state, 1800.0, 900.0));
+    try std.testing.expectEqual(controller.HitAction.full_scope, state.companion_controller.hitAt(main.scope_button.x + 4.0, main.scope_button.y + 4.0).?);
+    try std.testing.expectEqual(FULL_TAB_COUNT, countHits(&state, .full_tab));
+    render(&state, 1800.0, 900.0);
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Juniper"));
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "↔ All workspaces ▾"));
+}
+
+test "main view keyboard: F6 enters, Tab moves between header pills and tabs, Escape leaves" {
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var state: runtime.AppState = undefined;
+    try testState(allocator, &state);
+    defer deinitTestState(allocator, &state);
+    openTestPanel(&state, 2000.0, 900.0);
+    state.companion_controller.expanded = true;
+    state.companion_controller.frame_width = 2000.0;
+    state.companion_controller.frame_height = 900.0;
+    registerHits(&state, computeGeometry(&state, 2000.0, 900.0));
+    const companion = &state.companion_controller;
+    try std.testing.expect(companion.main_stop_count >= 4);
+    const typed: palette.event.KeyEvent = .{ .key = .character, .codepoint = 'x' };
+    try std.testing.expect(!handleMainViewKeyDown(&state, &typed));
+    const f6: palette.event.KeyEvent = .{ .key = .f6 };
+    try std.testing.expect(handleMainViewKeyDown(&state, &f6));
+    try std.testing.expectEqual(controller.HitAction.full_scope, companion.main_focus.?.action);
+    const tab: palette.event.KeyEvent = .{ .key = .tab };
+    try std.testing.expect(handleMainViewKeyDown(&state, &tab));
+    try std.testing.expectEqual(controller.HitAction.brain_menu, companion.main_focus.?.action);
+    const escape: palette.event.KeyEvent = .{ .key = .escape };
+    try std.testing.expect(handleMainViewKeyDown(&state, &escape));
+    try std.testing.expect(companion.main_focus == null);
 }

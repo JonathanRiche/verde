@@ -1,0 +1,173 @@
+import SwiftUI
+
+/*
+ * R2: what a companion's transcript shows between its messages. Crew chats appear as pills at the
+ * time they were opened (not pinned on top), with an approval card under a crew chat that waits on
+ * the user, and a `remember` tool call is followed by a "Remembered: …" chip with Undo. The
+ * transcript asks `after(item, from, until)` for each row; only the companion's own conversation
+ * sets the environment value.
+ */
+
+struct CompanionTranscriptExtras {
+    /// Extra content after `item`, for crew opened in [`from`, `until`) (nil `from`: anything
+    /// earlier too; nil `until`: anything later).
+    let after: (_ item: TranscriptItem, _ from: Int64?, _ until: Int64?) -> AnyView?
+}
+
+private struct CompanionTranscriptExtrasKey: EnvironmentKey { static let defaultValue: CompanionTranscriptExtras? = nil }
+
+extension EnvironmentValues {
+    var companionTranscriptExtras: CompanionTranscriptExtras? {
+        get { self[CompanionTranscriptExtrasKey.self] }
+        set { self[CompanionTranscriptExtrasKey.self] = newValue }
+    }
+}
+
+/// When a transcript item happened, if it carries a time.
+func transcriptItemTime(_ item: TranscriptItem) -> Int64? {
+    switch item {
+    case .message(let row), .tool(let row), .think(let row), .diff(let row), .notice(let row), .usage(let row, _),
+         .childNotification(let row, _):
+        return row.created_at_ms
+    case .toolGroup(let rows, _), .background(let rows): return rows.first?.created_at_ms
+    case .working, .approval: return nil
+    }
+}
+
+/// Per item, the time window its extras cover: from its own time to the next timed item's. The
+/// first timed item also takes anything earlier; untimed items take nothing.
+func transcriptInsertWindows(_ times: [Int64?]) -> [(from: Int64?, until: Int64?)?] {
+    let first = times.firstIndex { $0 != nil }
+    var out: [(from: Int64?, until: Int64?)?] = Array(repeating: nil, count: times.count)
+    var next: Int64?
+    for index in times.indices.reversed() {
+        guard let time = times[index] else { continue }
+        out[index] = (from: index == first ? nil : time, until: next)
+        next = time
+    }
+    return out
+}
+
+/// Whether `time` falls in a window.
+func transcriptWindowContains(_ time: Int64, from: Int64?, until: Int64?) -> Bool {
+    (from.map { time >= $0 } ?? true) && (until.map { time < $0 } ?? true)
+}
+
+/// A `remember` tool call's result: what was remembered and its id for Undo.
+struct RememberedEntry: Equatable, Identifiable {
+    var memoryID: String
+    var text: String
+    var id: String { memoryID }
+}
+
+private func jsonString(_ key: String, in text: String) -> String? {
+    guard let data = text.data(using: .utf8), let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        // Not a JSON object (a wrapped or truncated result): look for `"key": "value"`.
+        guard let range = text.range(of: "\"\(key)\"") else { return nil }
+        let rest = text[range.upperBound...].drop { $0 == " " || $0 == ":" }
+        guard rest.first == "\"" else { return nil }
+        let value = rest.dropFirst().prefix { $0 != "\"" }
+        return value.isEmpty ? nil : String(value)
+    }
+    return object[key] as? String
+}
+
+/// `remember` calls among `rows` whose result carries a `memory_id`.
+func rememberedEntries(_ rows: [ChatRow]) -> [RememberedEntry] {
+    rows.compactMap { row in
+        guard let tool = row.tool else { return nil }
+        let name = [tool.title ?? "", tool.kind, tool.summary ?? ""].joined(separator: " ").lowercased()
+        guard name.contains("remember"), !name.contains("forget"),
+              let output = tool.output, let id = jsonString("memory_id", in: output), !id.isEmpty else { return nil }
+        let text = tool.input.flatMap { jsonString("text", in: $0) } ?? ""
+        return RememberedEntry(memoryID: id, text: text)
+    }
+}
+
+/// The transcript rows an item stands for.
+func transcriptItemRows(_ item: TranscriptItem) -> [ChatRow] {
+    switch item {
+    case .tool(let row): return [row]
+    case .toolGroup(let rows, _): return rows
+    default: return []
+    }
+}
+
+/// "Remembered: …" with Undo (`companion.memory.undo`).
+struct RememberedChip: View {
+    let entry: RememberedEntry
+    let undo: () async -> String?
+    @State private var undone = false
+    @State private var working = false
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Image(systemName: undone ? "arrow.uturn.backward" : "brain").font(.system(size: 11)).foregroundStyle(VerdeTheme.accent)
+                    .accessibilityHidden(true)
+                Text(undone ? "Forgotten" : "Remembered: " + (entry.text.isEmpty ? "a note" : entry.text))
+                    .font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted).lineLimit(2)
+                    .textSelection(.enabled)
+                if !undone {
+                    Button {
+                        Task {
+                            working = true
+                            error = await undo()
+                            working = false
+                            if error == nil { undone = true }
+                        }
+                    } label: {
+                        Text("Undo").font(VerdeTheme.ui(12, bold: true)).frame(minWidth: 44, minHeight: 44)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(VerdeTheme.accent)
+                    .disabled(working)
+                    .accessibilityLabel("Undo remember")
+                }
+            }
+            .padding(.horizontal, 10)
+            .background(VerdeTheme.accent.opacity(0.08), in: Capsule())
+            if let error { Text(error).font(VerdeTheme.ui(11)).foregroundStyle(VerdeTheme.warning) }
+        }
+        .accessibilityIdentifier("companion-remembered")
+    }
+}
+
+/// The extras for `row`'s own conversation: crew pills at their opening time (from the activity
+/// log's `chat_opened` when loaded, else the crew row's time), an approval card under a crew chat
+/// that waits, and Remembered chips.
+@MainActor
+func companionTranscriptExtras(model: CompanionModel, row: CompanionRow, open: @escaping (BrowseRoute) -> Void,
+                               report: @escaping (String?) -> Void = { _ in }) -> CompanionTranscriptExtras {
+    let crew = model.crewEntries(for: row)
+    let labels = model.workspaceLabels
+    var opened: [String: Int64] = [:]
+    if model.activityView?.companion_id == row.id {
+        for event in model.activityView?.events ?? [] where event.kind == "chat_opened" && !event.thread_id.isEmpty {
+            opened[event.thread_id] = min(opened[event.thread_id] ?? event.ts_ms, event.ts_ms)
+        }
+    }
+    let openedAt = opened
+    let approvals = model.needsYouCards(for: row.id).filter { $0.cardKind == .approval && $0.thread_id != row.thread_id }
+    let companionID = row.id
+    return CompanionTranscriptExtras { item, from, until in
+        let remembered = rememberedEntries(transcriptItemRows(item))
+        let started = crew.filter { entry in transcriptWindowContains(openedAt[entry.thread_id] ?? entry.updated_at_ms, from: from, until: until) }
+        guard !remembered.isEmpty || !started.isEmpty else { return nil }
+        return AnyView(VStack(alignment: .leading, spacing: 6) {
+            ForEach(remembered) { entry in
+                RememberedChip(entry: entry) { await model.undoMemory(companionID, memoryID: entry.memoryID) }
+            }
+            ForEach(started) { entry in
+                CrewPill(entry: entry, workspace: labels[entry.workspace_id]) {
+                    open(.thread(workspace: entry.workspace_id, thread: entry.thread_id))
+                }
+                ForEach(approvals.filter { $0.thread_id == entry.thread_id }, id: \.cardKey) { card in
+                    CompanionNeedsYouCardView(card: card, name: row.name, model: model, open: open, report: report)
+                }
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 4))
+    }
+}

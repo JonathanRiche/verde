@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const fff = @import("../workspace/file_search.zig");
+const composer_mentions = @import("composer_mentions.zig");
 
 pub const Token = struct {
     at_start: usize,
@@ -31,7 +32,11 @@ pub const State = struct {
     total_matched: usize = 0,
     total_files: usize = 0,
     visible: bool = false,
+    /// Spans the companion rows (first) and then the file results.
     selected_index: usize = 0,
+    /// Companions offered for the `@` token (R2.2 §5), listed before files.
+    companions: [composer_mentions.MAX_CANDIDATES]composer_mentions.Candidate = undefined,
+    companion_count: usize = 0,
 
     pub fn clearResults(self: *State, allocator: std.mem.Allocator) void {
         for (self.results.items) |item| item.deinit(allocator);
@@ -108,6 +113,11 @@ pub fn updateFileSearch(self: anytype) void {
     self.file_search_controller.token = token;
 
     const query = draft[token.query_start..token.end];
+    // Companions first; recomputed every pass (the roster and crew move).
+    self.file_search_controller.companion_count = if (composer_mentions.currentContext(self)) |context|
+        composer_mentions.buildCandidates(&self.companion_roster, context, query, &self.file_search_controller.companions)
+    else
+        0;
     const query_changed = self.file_search_controller.last_query == null or
         !std.mem.eql(u8, self.file_search_controller.last_query.?, query);
     if (!query_changed) return;
@@ -146,14 +156,26 @@ pub fn fileSearchIsScanning(self: anytype) bool {
     return false;
 }
 
+/// Companion rows offered for the current `@` token (before the files).
+pub fn fileSearchCompanionRows(self: anytype) []const composer_mentions.Candidate {
+    return self.file_search_controller.companions[0..self.file_search_controller.companion_count];
+}
+
+/// Companion rows plus file results.
+pub fn fileSearchRowCount(self: anytype) usize {
+    return self.file_search_controller.companion_count + self.file_search_controller.results.items.len;
+}
+
+/// Selected row across companions then files.
 pub fn fileSearchSelectedIndex(self: anytype) usize {
-    if (self.file_search_controller.results.items.len == 0) return 0;
-    return @min(self.file_search_controller.selected_index, self.file_search_controller.results.items.len - 1);
+    const count = fileSearchRowCount(self);
+    if (count == 0) return 0;
+    return @min(self.file_search_controller.selected_index, count - 1);
 }
 
 pub fn moveFileSearchSelection(self: anytype, delta: i32) bool {
     if (!self.file_search_controller.visible) return false;
-    const count = self.file_search_controller.results.items.len;
+    const count = fileSearchRowCount(self);
     if (count == 0) return false;
 
     const current: i32 = @intCast(self.fileSearchSelectedIndex());
@@ -168,13 +190,31 @@ pub fn acceptPrimaryFileSearchResult(self: anytype) bool {
     return self.selectFileSearchResult(self.fileSearchSelectedIndex());
 }
 
+/// Accepts row `index`: a companion inserts `@Name ` (out-of-scope ones only
+/// dismiss), a file inserts `@path `.
 pub fn selectFileSearchResult(self: anytype, index: usize) bool {
     if (!self.file_search_controller.visible) return false;
     const token = self.file_search_controller.token orelse return false;
-    if (index >= self.file_search_controller.results.items.len) return false;
+    const companion_count = self.file_search_controller.companion_count;
+    if (index < companion_count) {
+        const candidate = self.file_search_controller.companions[index];
+        if (candidate.disabled or candidate.index >= self.companion_roster.count) {
+            self.clearFileSearch();
+            return true;
+        }
+        const name = self.companion_roster.entries[candidate.index].name.slice();
+        const current = self.currentDraft();
+        const next = std.fmt.allocPrint(self.allocator, "{s}@{s} {s}", .{ current[0..token.at_start], name, current[token.end..] }) catch return false;
+        defer self.allocator.free(next);
+        self.setDraft(next);
+        self.clearFileSearch();
+        return true;
+    }
+    const file_index = index - companion_count;
+    if (file_index >= self.file_search_controller.results.items.len) return false;
 
     const draft = self.currentDraft();
-    const choice = self.file_search_controller.results.items[index];
+    const choice = self.file_search_controller.results.items[file_index];
     // The displayed alias is not necessarily a filesystem path: attached
     // folders need no symlinks, and the agent's cwd can be another root.
     const replacement = std.fmt.allocPrint(self.allocator, "@{s} ", .{choice.path}) catch return false;
@@ -222,6 +262,7 @@ pub fn ensureFileSearchFinder(self: anytype, project_path: []const u8) !void {
 pub fn clearFileSearch(self: anytype) void {
     self.file_search_controller.visible = false;
     self.file_search_controller.token = null;
+    self.file_search_controller.companion_count = 0;
     self.file_search_controller.clearQuery(self.allocator);
     self.file_search_controller.clearResults(self.allocator);
 }
@@ -248,6 +289,7 @@ test "file mention selection uses the real path rather than the folder display a
     const Composer = struct {
         allocator: std.mem.Allocator,
         file_search_controller: State = .{},
+        companion_roster: @import("companion_roster.zig") = .{},
         draft: []u8,
 
         pub fn currentDraft(self: *@This()) []const u8 {
@@ -287,4 +329,55 @@ test "file mention selection uses the real path rather than the folder display a
         try std.testing.expect(!composer.file_search_controller.visible);
         try std.testing.expectEqual(@as(usize, 0), composer.file_search_controller.results.items.len);
     }
+}
+
+test "@ picker lists companion rows before files and accepts one as @Name" {
+    const clear_search = clearFileSearch;
+    const Composer = struct {
+        allocator: std.mem.Allocator,
+        file_search_controller: State = .{},
+        companion_roster: @import("companion_roster.zig") = .{},
+        draft: []u8,
+
+        pub fn currentDraft(self: *@This()) []const u8 {
+            return self.draft;
+        }
+
+        pub fn setDraft(self: *@This(), value: []const u8) void {
+            const next = self.allocator.dupe(u8, value) catch @panic("out of memory");
+            self.allocator.free(self.draft);
+            self.draft = next;
+        }
+
+        pub fn clearFileSearch(self: *@This()) void {
+            clear_search(self);
+        }
+    };
+    const allocator = std.testing.allocator;
+    var composer: Composer = .{ .allocator = allocator, .draft = try allocator.dupe(u8, "@O") };
+    defer allocator.free(composer.draft);
+    defer composer.file_search_controller.deinit(allocator);
+    composer.companion_roster.loaded = true;
+    composer.companion_roster.count = 2;
+    composer.companion_roster.entries[0].id.set("cmp_otto");
+    composer.companion_roster.entries[0].name.set("Otto");
+    composer.companion_roster.entries[1].id.set("cmp_kai");
+    composer.companion_roster.entries[1].name.set("Kai");
+    composer.companion_roster.entries[1].scope = .selected;
+    composer.file_search_controller.companion_count = composer_mentions.buildCandidates(&composer.companion_roster, .{ .workspace_id = "ws_verde", .thread_id = "thr" }, "", &composer.file_search_controller.companions);
+    try composer.file_search_controller.results.append(allocator, .{
+        .path = try allocator.dupe(u8, "/p/Otto.md"),
+        .relative_path = try allocator.dupe(u8, "Otto.md"),
+        .file_name = try allocator.dupe(u8, "Otto.md"),
+    });
+    composer.file_search_controller.visible = true;
+    composer.file_search_controller.token = trailingFileSearchToken(composer.draft);
+    try std.testing.expectEqual(@as(usize, 3), fileSearchRowCount(&composer));
+    // Row 1 is Kai, out of scope: accepting only dismisses.
+    try std.testing.expect(fileSearchCompanionRows(&composer)[1].disabled);
+    composer.file_search_controller.selected_index = 9;
+    try std.testing.expectEqual(@as(usize, 2), fileSearchSelectedIndex(&composer));
+    try std.testing.expect(selectFileSearchResult(&composer, 0));
+    try std.testing.expectEqualStrings("@Otto ", composer.draft);
+    try std.testing.expect(!composer.file_search_controller.visible);
 }

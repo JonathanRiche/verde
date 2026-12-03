@@ -9,7 +9,7 @@ import { ChatRouting } from './ChatRouting'
 import { GitChangesDot } from './GitChanges'
 import { openDesktopViewer } from './DesktopViewer'
 import { openHistory } from './History'
-import { CompanionDock, CompanionsSidebarEntry } from './Companion'
+import { CompanionDock, CompanionTag, CompanionsSidebarSection } from './Companion'
 import { withoutCompanionsWorkspace } from '../lib/companion'
 import { companionPrefs } from '../lib/companion_prefs'
 import { sidebarMenuAvailability } from '../lib/commands'
@@ -178,7 +178,7 @@ export function Sidebar(props: { drawer?: boolean }) {
 
           <Show when={companionPrefs.sidebarEntry()}>
             <div class="mt-2.5">
-              <CompanionsSidebarEntry />
+              <CompanionsSidebarSection />
             </div>
           </Show>
 
@@ -676,6 +676,7 @@ function PaneRow(props: {
         <ProviderGlyph provider={props.pane.provider} />
       </Show>
       <span class="min-w-0 flex-1 truncate text-[15px] text-[var(--text-muted)] lg:text-[13px]">{store.paneTitle(props.pane)}</span>
+      <Show when={props.pane.kind === 'chat'}><CompanionTag pane={props.pane} /></Show>
       <GitChangesDot pane={props.pane} />
       <Show when={working()}>
         <StatusPip active />

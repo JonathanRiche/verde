@@ -106,6 +106,12 @@ describe('mutations', () => {
     expect(diffPatch(current, { color: '#0A84FF', scope: 'all' })).toEqual({ color: '#0a84ff', scope: 'all', scope_workspace_ids: [] })
   })
 
+  test('a new lead clears the others locally', () => {
+    const snapshot = { revision: 1, active_id: 'a', companions: [parseCompanion(row('a', { lead: true })), parseCompanion(row('b', { sort_index: 1 }))] }
+    const next = applyCompanion(snapshot, 2, parseCompanion(row('b', { sort_index: 1, lead: true })))
+    expect(next.companions.map((r) => [r.id, r.lead])).toEqual([['a', false], ['b', true]])
+  })
+
   test('local apply ignores stale revisions', () => {
     const snapshot = { revision: 5, active_id: 'a', companions: [parseCompanion(row('a'))] }
     expect(applyCompanion(snapshot, 4, parseCompanion(row('a', { name: 'Old' })))).toBe(snapshot)

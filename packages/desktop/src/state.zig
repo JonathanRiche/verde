@@ -80,6 +80,7 @@ const chat_controller = @import("state/chat_controller.zig");
 const provider_controller = @import("state/provider_controller.zig");
 const project_controller = @import("state/project_controller.zig");
 const file_search_controller = @import("state/file_search_controller.zig");
+const composer_mentions = @import("state/composer_mentions.zig");
 const file_viewer_controller = @import("state/file_viewer_controller.zig");
 const herdr_controller = @import("state/herdr_controller.zig");
 const handoff_controller = @import("state/handoff_controller.zig");
@@ -3077,6 +3078,8 @@ fn paletteComposerPromptEvent(context: ?*anyopaque, event: palette.ComposerPromp
             state.clampSlashCommandPickerSelection();
         },
         .submitted => {
+            // `@Name …` asks that companion (companion.ask), not this chat's agent.
+            if (!state.hasActiveFileSearch() and composer_mentions.submitDraft(state) != .not_ask) return;
             if (state.currentThread().isSendPendingForUi()) {
                 if (state.currentThread().provider == .codex or state.currentThread().provider == .claude) {
                     state.queueDraftDuringSend();
@@ -13651,10 +13654,6 @@ pub const AppState = struct {
                 self.moveProject(index, 0);
                 self.markDirty();
             }
-            // Never land the user in it: the sidebar row opens the panel instead.
-            if (self.project_controller.selected_index == 0 and self.project_controller.projects.items.len > 1) {
-                _ = self.selectProjectAtIndex(1);
-            }
             return;
         }
     }
@@ -13700,6 +13699,11 @@ pub const AppState = struct {
             },
             .rejected => |rejected| self.noteCompanionFailure(rejected.mutation, companionErrorMessage(rejected.code.slice())),
             .failed => |mutation| if (mutation) |value| self.noteCompanionFailure(value, "Could not reach the daemon. Your change was not saved."),
+            .read => |read| {
+                defer self.allocator.free(read.json);
+                self.applyCompanionRead(read.read, read.json);
+            },
+            .read_failed => {},
         }
         self.companion_sync.pump(self.storage.pref_path, roster.loaded, unixTimestampMs());
     }
@@ -13710,6 +13714,183 @@ pub const AppState = struct {
             return;
         };
         self.resolveCompanionHomes();
+        self.requestCompanionReads();
+        self.markDirty();
+    }
+
+    /// R2 reads for the main view: the crew index and the active companion's
+    /// needs-you cards always, its activity or memory while that tab shows.
+    pub fn requestCompanionReads(self: *AppState) void {
+        self.companion_sync.requestRead(.crew, "");
+        const active = self.companion_roster.activeConst() orelse return;
+        const id = active.id.slice();
+        self.companion_sync.requestRead(.needs_you, id);
+        switch (self.companion_controller.full_tab) {
+            .activity => self.companion_sync.requestRead(.activity, id),
+            .memory => self.companion_sync.requestRead(.memory, id),
+            else => {},
+        }
+    }
+
+    fn jsonString(object: std.json.ObjectMap, key: []const u8) []const u8 {
+        const value = object.get(key) orelse return "";
+        return if (value == .string) value.string else "";
+    }
+
+    fn applyCompanionRead(self: *AppState, read: companion_sync_mod.Read, json: []const u8) void {
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, json, .{}) catch return;
+        defer parsed.deinit();
+        if (parsed.value != .object) return;
+        const root = parsed.value.object;
+        const panel = &self.companion_controller;
+        switch (read) {
+            .crew => {
+                panel.crew_index_count = 0;
+                const list = root.get("crew") orelse return;
+                if (list != .array) return;
+                for (list.array.items) |item| {
+                    if (item != .object or panel.crew_index_count == panel.crew_index.len) continue;
+                    var row: companion_controller.CrewIndexRow = .{};
+                    row.companion_id.set(jsonString(item.object, "companion_id"));
+                    row.workspace_id.set(jsonString(item.object, "workspace_id"));
+                    row.thread_id.set(jsonString(item.object, "thread_id"));
+                    row.title.set(jsonString(item.object, "title"));
+                    row.attention = std.meta.stringToEnum(companion_controller.Attention, jsonString(item.object, "attention")) orelse .idle;
+                    panel.crew_index[panel.crew_index_count] = row;
+                    panel.crew_index_count += 1;
+                }
+            },
+            .needs_you => {
+                panel.card_count = 0;
+                const list = root.get("cards") orelse return;
+                if (list != .array) return;
+                for (list.array.items) |item| {
+                    if (item != .object or panel.card_count == panel.cards.len) continue;
+                    const object = item.object;
+                    var card: companion_controller.NeedsCard = .{ .kind = std.meta.stringToEnum(companion_controller.CardKind, jsonString(object, "kind")) orelse .other };
+                    card.id.set(jsonString(object, "id"));
+                    card.companion_id.set(jsonString(object, "companion_id"));
+                    card.title.set(jsonString(object, "title"));
+                    card.summary.set(jsonString(object, "summary"));
+                    switch (card.kind) {
+                        .routine_proposal => card.ref.set(jsonString(object, "schedule_id")),
+                        .workspace_request => {
+                            card.ref.set(jsonString(object, "request_id"));
+                            card.ref2.set(jsonString(object, "workspace_label"));
+                        },
+                        .approval, .blocked => {
+                            card.ref.set(jsonString(object, "workspace_id"));
+                            card.ref2.set(jsonString(object, "thread_id"));
+                            card.turn_id.set(jsonString(object, "turn_id"));
+                            card.call_id.set(jsonString(object, "call_id"));
+                        },
+                        .budget, .other => {},
+                    }
+                    panel.cards[panel.card_count] = card;
+                    panel.card_count += 1;
+                }
+            },
+            .activity => {
+                panel.activity_event_count = 0;
+                panel.activity_loaded = true;
+                const list = root.get("events") orelse return;
+                if (list != .array) return;
+                for (list.array.items) |item| {
+                    if (item != .object or panel.activity_event_count == panel.activity_events.len) continue;
+                    var event: companion_controller.ActivityEvent = .{};
+                    event.ts_ms = switch (item.object.get("ts_ms") orelse .null) {
+                        .integer => |value| value,
+                        else => 0,
+                    };
+                    event.kind.set(jsonString(item.object, "kind"));
+                    event.summary.set(jsonString(item.object, "summary"));
+                    panel.activity_events[panel.activity_event_count] = event;
+                    panel.activity_event_count += 1;
+                }
+            },
+            .memory => {
+                panel.memory_loaded = true;
+                var len: usize = 0;
+                const out = &panel.memory_text;
+                const sections = [_]struct { key: []const u8, title: []const u8 }{
+                    .{ .key = "soul", .title = "SOUL" },
+                    .{ .key = "user", .title = "USER" },
+                    .{ .key = "memory", .title = "MEMORY" },
+                };
+                for (sections, 0..) |section, index| {
+                    len = appendMemorySection(out, len, section.title, jsonString(root, section.key));
+                    const body = jsonString(root, section.key);
+                    const n = @min(body.len, panel.memory_bodies[index].len);
+                    @memcpy(panel.memory_bodies[index][0..n], body[0..n]);
+                    panel.memory_body_lens[index] = n;
+                }
+                panel.memory_generation +%= 1;
+                inline for (.{ .{ "topics", "name", "TOPIC · " }, .{ "journal", "date", "JOURNAL · " } }) |group| {
+                    if (root.get(group[0])) |list| if (list == .array) for (list.array.items) |item| {
+                        if (item != .object) continue;
+                        var title_buf: [96]u8 = undefined;
+                        const title = std.fmt.bufPrint(&title_buf, "{s}{s}", .{ group[2], jsonString(item.object, group[1]) }) catch group[2];
+                        len = appendMemorySection(out, len, title, jsonString(item.object, "body"));
+                    };
+                }
+                panel.memory_len = len;
+            },
+        }
+        self.markDirty();
+    }
+
+    fn appendMemorySection(out: []u8, start: usize, title: []const u8, body: []const u8) usize {
+        var len = start;
+        const trimmed = std.mem.trim(u8, body, " \t\r\n");
+        for ([_][]const u8{ if (len > 0) "\n\n" else "", title, "\n", if (trimmed.len > 0) trimmed else "(empty)" }) |part| {
+            const n = @min(part.len, out.len - len);
+            @memcpy(out[len..][0..n], part[0..n]);
+            len += n;
+        }
+        return len;
+    }
+
+    /// A needs-you card's button: 0 is the primary action (Approve, Allow once,
+    /// Extend, Open), 1 the second (Deny, Add to workspaces), 2 the third (Deny).
+    pub fn resolveCompanionCard(self: *AppState, index: usize, choice: u8) void {
+        const panel = &self.companion_controller;
+        if (index >= panel.card_count) return;
+        const card = panel.cards[index];
+        const companion_id = card.companion_id.slice();
+        switch (card.kind) {
+            .routine_proposal => _ = self.companion_sync.enqueue(.routine_resolve, .{ .id = companion_id, .schedule_id = card.ref.slice(), .approve = choice == 0 }),
+            .workspace_request => _ = self.companion_sync.enqueue(.access_resolve, .{ .id = companion_id, .request_id = card.ref.slice(), .action = switch (choice) {
+                0 => "allow_once",
+                1 => "add",
+                else => "deny",
+            } }),
+            .budget => _ = self.companion_sync.enqueue(.budget_extend, .{ .id = companion_id, .amount = @as(u32, 10) }),
+            // Crew approvals: Approve / Deny through `chat.turn.approve`; Open (2).
+            .approval => if (choice < 2 and card.turn_id.slice().len > 0) {
+                _ = self.companion_sync.enqueue(.turn_approve, .{ .turn_id = card.turn_id.slice(), .call_id = card.call_id.slice(), .decision = if (choice == 0) "approve" else "deny" });
+                self.companion_sync.requestRead(.needs_you, companion_id);
+            } else self.openCompanionCardChat(card),
+            .blocked => self.openCompanionCardChat(card),
+            .other => {},
+        }
+        self.companion_sync.pump(self.storage.pref_path, self.companion_roster.loaded, unixTimestampMs());
+        self.markDirty();
+    }
+
+    fn openCompanionCardChat(self: *AppState, card: companion_controller.NeedsCard) void {
+        const panel = &self.companion_controller;
+        switch (card.kind) {
+            .approval, .blocked => {
+                const resolved = self.projectThreadIndexByLocalId(card.ref.slice(), card.ref2.slice()) orelse {
+                    panel.ui_error = "That chat is no longer available.";
+                    return self.markDirty();
+                };
+                self.selectThreadForProject(resolved.project_index, resolved.thread_index);
+                panel.collapse();
+                self.blurCompanionComposer();
+            },
+            else => {},
+        }
         self.markDirty();
     }
 
@@ -13872,6 +14053,9 @@ pub const AppState = struct {
     fn closeCompanionPanes(self: *AppState) void {
         if (!self.companion_roster.loaded) return;
         for (self.project_controller.projects.items, 0..) |*project, project_index| {
+            // The Companions workspace is the companion main view: its
+            // threads open in normal chat panes (R2.2).
+            if (isCompanionsWorkspace(project)) continue;
             var index = project.workspace_layout.panes.items.len;
             while (index > 0) {
                 index -= 1;
@@ -14386,6 +14570,30 @@ pub const AppState = struct {
         return self.app_config.companion_enabled;
     }
 
+    /// The companion main view (R2.2): the Companions workspace is selected and
+    /// a companion exists. Its thread shows in a normal chat pane, with the
+    /// companion header above and the tab rail beside it.
+    pub fn companionMainViewActive(self: *const AppState) bool {
+        if (!self.isCompanionEnabled() or self.companion_roster.count == 0) return false;
+        const projects = self.project_controller.projects.items;
+        const index = self.project_controller.selected_index;
+        return index < projects.len and isCompanionsWorkspace(&projects[index]);
+    }
+
+    /// Opens a companion's main view: its thread in a chat pane in the
+    /// Companions workspace. False when the thread is not in the projection
+    /// yet (callers fall back to the expanded panel).
+    pub fn openCompanionMainView(self: *AppState, index: usize) bool {
+        if (index != self.companion_roster.active_index) self.selectCompanion(index);
+        self.ensureCompanionRoster();
+        const location = self.activeCompanionThreadLocation() orelse return false;
+        self.selectThreadForProject(location.project_index, location.thread_index);
+        self.companion_controller.collapse();
+        self.blurCompanionComposer();
+        self.markDirty();
+        return true;
+    }
+
     /// The pinned "Companions" sidebar row (Settings → Companion).
     pub fn companionSidebarEntryVisible(self: *const AppState) bool {
         return self.isCompanionEnabled() and self.app_config.companion_sidebar_entry;
@@ -14449,7 +14657,7 @@ pub const AppState = struct {
         else if (rename)
             "Type a new name, then press Enter"
         else
-            std.fmt.bufPrint(&placeholder_buffer, "Ask {s} to run something across Verde…", .{self.companion_controller.identity.name.slice()}) catch "Ask your companion…";
+            std.fmt.bufPrint(&placeholder_buffer, "Message {s}… (@ a workspace, chat or companion)", .{self.companion_controller.identity.name.slice()}) catch "Message your companion…";
         self.companion_composer.setPlaceholder(self.allocator, placeholder) catch {};
     }
 
@@ -14543,7 +14751,53 @@ pub const AppState = struct {
         provider: ?[]const u8 = null,
         model: ?[]const u8 = null,
         orders: ?[]const u8 = null,
+        lead: ?bool = null,
+        budget_limit: ?u32 = null,
+        routines_freely: ?bool = null,
     };
+
+    /// Memory tab Save: writes SOUL.md, USER.md or MEMORY.md, then re-reads.
+    pub fn writeCompanionMemory(self: *AppState, file_index: usize, body: []const u8) void {
+        const companion = self.companion_roster.activeConst() orelse return;
+        const files = [_][]const u8{ "soul", "user", "memory" };
+        if (file_index >= files.len) return;
+        if (!self.companion_sync.enqueue(.memory_write, .{ .id = companion.id.slice(), .file = files[file_index], .body = body })) {
+            self.companion_controller.ui_error = "Too many companion changes at once. Try again in a moment.";
+        }
+        self.companion_sync.requestRead(.memory, companion.id.slice());
+        self.companion_sync.pump(self.storage.pref_path, self.companion_roster.loaded, unixTimestampMs());
+        self.markDirty();
+    }
+
+    /// ⚙︎ / Edit: daily background-turn limit, in steps of 5 (1..1000).
+    pub fn stepActiveCompanionBudget(self: *AppState, up: bool) void {
+        const companion = self.companion_roster.active() orelse return;
+        const current: u32 = if (companion.budget_limit > 0) companion.budget_limit else 20;
+        const next: u32 = if (up) @min(current + 5, 1000) else @max(current -| 5, 1);
+        companion.budget_limit = next;
+        self.sendCompanionPatch(.{ .id = companion.id.slice(), .budget_limit = next });
+    }
+
+    pub fn toggleActiveCompanionRoutinesFreely(self: *AppState) void {
+        const companion = self.companion_roster.active() orelse return;
+        companion.routines_freely = !companion.routines_freely;
+        self.sendCompanionPatch(.{ .id = companion.id.slice(), .routines_freely = companion.routines_freely });
+    }
+
+    /// Main view scope popover: refresh the workspace checklist.
+    pub fn prepareCompanionScopeMenu(self: *AppState) void {
+        self.fillCompanionSheetWorkspaces();
+    }
+
+    /// "⋯" → Make lead: at most one lead; the daemon clears the others.
+    pub fn makeActiveCompanionLead(self: *AppState) void {
+        const roster = &self.companion_roster;
+        const active_index = roster.active_index;
+        if (active_index >= roster.count or roster.entries[active_index].lead) return self.afterCompanionRosterChange();
+        for (roster.entries[0..roster.count], 0..) |*entry, index| entry.lead = index == active_index;
+        self.sendCompanionPatch(.{ .id = roster.entries[active_index].id.slice(), .lead = true });
+        self.afterCompanionRosterChange();
+    }
 
     fn sendCompanionPatch(self: *AppState, patch: CompanionPatch) void {
         if (!self.companion_sync.enqueue(.update, patch)) {
@@ -17399,6 +17653,8 @@ pub const AppState = struct {
     pub const fileSearchResults = file_search_controller.fileSearchResults;
     pub const fileSearchIsScanning = file_search_controller.fileSearchIsScanning;
     pub const fileSearchSelectedIndex = file_search_controller.fileSearchSelectedIndex;
+    pub const fileSearchCompanionRows = file_search_controller.fileSearchCompanionRows;
+    pub const fileSearchRowCount = file_search_controller.fileSearchRowCount;
     pub const moveFileSearchSelection = file_search_controller.moveFileSearchSelection;
     pub const acceptPrimaryFileSearchResult = file_search_controller.acceptPrimaryFileSearchResult;
     pub const selectFileSearchResult = file_search_controller.selectFileSearchResult;

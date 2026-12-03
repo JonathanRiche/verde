@@ -5532,6 +5532,7 @@ export function createAppStore() {
     notice,
     setNotice,
     composerNonce,
+    requestComposerFocus,
     composerFocusExplicit,
     compact,
     uiConfig,

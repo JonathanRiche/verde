@@ -2130,6 +2130,8 @@ test {
     _ = @import("daemon/chat_links.zig");
     _ = @import("daemon/companions.zig");
     _ = @import("daemon/companion_log.zig");
+    _ = @import("daemon/companion_memory.zig");
+    _ = @import("daemon/companion_ops.zig");
     _ = @import("daemon/schedules.zig");
     _ = @import("daemon/voice.zig");
     _ = @import("daemon/attachment_store.zig");

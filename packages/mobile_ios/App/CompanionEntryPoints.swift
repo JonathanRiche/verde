@@ -35,17 +35,20 @@ func companionShortcutsEnabled(_ defaults: UserDefaults = .standard) -> Bool {
 }
 
 struct CompanionEntryVisibility: Equatable {
-    /// The "Companions" row in the workspace list and sidebar.
+    /// The "Companions" row in the workspace list and sidebar (R2: stays when shortcuts are off).
     var listRow: Bool
     /// Home's "Create your first companion" card.
     var homeCard: Bool
+    /// R2.3: the Companions tab, first in the bottom bar.
+    var tab: Bool
 }
 
 /// Which entry points show. `companionCount` is nil until the list has loaded, so the Home card
-/// never flashes before the host has answered.
+/// never flashes before the host has answered. R2.3: "Show Companions shortcuts" hides the tab and
+/// the Home card; the drawer row and the bubble remain.
 func companionEntryVisibility(showShortcuts: Bool, available: Bool, companionCount: Int?) -> CompanionEntryVisibility {
     let shown = showShortcuts && available
-    return CompanionEntryVisibility(listRow: shown, homeCard: shown && companionCount == 0)
+    return CompanionEntryVisibility(listRow: available, homeCard: shown && companionCount == 0, tab: shown)
 }
 
 /// The workspace list beside the Companions row: the row stands for `verde-companions`, so that
@@ -70,6 +73,31 @@ func companionRowAccessibilityLabel(names: [String]?, needsYou: Int) -> String {
     var parts = ["Companions", companionRowSubtitle(names: names)]
     if needsYou > 0 { parts.append(needsYouCount(needsYou)) }
     return parts.joined(separator: ", ")
+}
+
+/// "Companions, 2 need you".
+func companionTabAccessibilityLabel(needsYou: Int) -> String {
+    needsYou > 0 ? "Companions, " + needsYouCount(needsYou) : "Companions"
+}
+
+/// The bottom bar's Companions tab: the active companion's face with the needs-you badge.
+struct CompanionTabIcon: View {
+    let model: CompanionModel
+    var size: CGFloat = 20
+
+    var body: some View {
+        CompanionAvatar(entry: model.face ?? .placeholder, state: model.presence.state, width: size, badges: false, decorative: true)
+            .frame(width: size + 4, height: size + 4)
+            .overlay(alignment: .topTrailing) {
+                let count = model.badgeCount
+                if count > 0 {
+                    Text(count > 99 ? "99+" : "\(count)").font(.system(size: 9, weight: .bold)).foregroundStyle(.white)
+                        .padding(.horizontal, 4).frame(minWidth: 14, minHeight: 14)
+                        .background(VerdeTheme.warning, in: Capsule())
+                        .offset(x: 8, y: -6)
+                }
+            }
+    }
 }
 
 /// The "Companions" row: avatar, names, the needs-you count and a "+" for a new companion.
@@ -133,5 +161,72 @@ struct CreateFirstCompanionCard: View {
         .padding(.vertical, 8)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("home-create-companion")
+    }
+}
+
+/// "Asked Juniper", "Asked Juniper · queued".
+func companionAskedText(name: String, status: String) -> String {
+    switch status {
+    case "queued": return "Asked \(name) · queued"
+    case "deferred": return "Asked \(name) · will reply later"
+    default: return "Asked \(name)"
+    }
+}
+
+/// R2.3 in a normal chat: "started by <Name>" with "↩ Back to <Name>" for a chat a companion opened,
+/// and "Asked <Name>" after an @mention from this chat.
+struct CompanionStartedByBar: View {
+    let workspaceID: String
+    let threadID: String
+    @Environment(\.companionLauncher) private var launcher
+
+    var body: some View {
+        if let launcher {
+            let model = launcher.model
+            VStack(spacing: 0) {
+                if let row = model.startedBy(workspace: workspaceID, thread: threadID) {
+                    HStack(spacing: 8) {
+                        HStack(spacing: 6) {
+                            CompanionAvatar(entry: row, width: 18, badges: false, decorative: true).frame(width: 22, height: 22)
+                            Text("started by \(row.name)").font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted).lineLimit(1)
+                        }
+                        .accessibilityElement(children: .combine)
+                        Spacer(minLength: 4)
+                        back(row, launcher: launcher, label: "↩ Back to \(row.name)")
+                    }
+                    .accessibilityIdentifier("chat-started-by")
+                }
+                if let asked = model.lastAsked(workspace: workspaceID, thread: threadID) {
+                    HStack(spacing: 6) {
+                        CompanionAvatar(entry: asked.row, width: 18, badges: false, decorative: true).frame(width: 22, height: 22)
+                        Text(companionAskedText(name: asked.row.name, status: asked.status)).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted)
+                        Spacer(minLength: 4)
+                        back(asked.row, launcher: launcher, label: "Open \(asked.row.name)")
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("chat-asked-companion")
+                }
+            }
+            .padding(.horizontal, 12)
+            .task { await model.loadCrewIndex() }
+        }
+    }
+
+    private func back(_ row: CompanionRow, launcher: CompanionLauncher, label: String) -> some View {
+        Button {
+            Task {
+                await launcher.model.select(row.id)
+                launcher.open()
+            }
+        } label: {
+            Text(label).font(VerdeTheme.ui(12, bold: true)).lineLimit(1)
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(VerdeTheme.accent.opacity(0.14), in: Capsule())
+                .frame(minHeight: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label.replacingOccurrences(of: "↩ ", with: ""))
+        .accessibilityHint("Opens \(row.name).")
+        .accessibilityIdentifier("chat-back-to-companion")
     }
 }

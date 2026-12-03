@@ -53,6 +53,27 @@ internal fun acceptFileMention(value: TextFieldValue, path: String): TextFieldVa
     return replaceToken(value.text, token, "@$path")
 }
 
+/** R2: `@Juniper` for a companion (names may hold spaces; the mention keeps them as typed). */
+internal fun acceptCompanionMention(value: TextFieldValue, name: String): TextFieldValue? {
+    val token = fileMentionAtCaret(value.text, value.selection.start) ?: return null
+    val clean = cleanCompanionName(name)
+    if (clean.isEmpty()) return null
+    return replaceToken(value.text, token, "@$clean")
+}
+
+/** Companions whose name starts with (or contains a word starting with) [query], case-insensitively. */
+internal fun companionMentionMatches(companions: List<CompanionEntry>, query: String): List<CompanionEntry> {
+    val q = query.trim().lowercase()
+    return companions.filter { c -> q.isEmpty() || c.displayName.lowercase().split(' ').any { it.startsWith(q) } }.take(8)
+}
+
+/** The question for [name] when the draft still mentions `@name`; null otherwise (or nothing else to say). */
+internal fun companionAskText(draft: String, name: String): String? {
+    val mention = "@$name"
+    if (!draft.contains(mention, ignoreCase = true)) return null
+    return draft.replace(mention, "", ignoreCase = true).replace(Regex("\\s+"), " ").trim().takeIf { it.isNotEmpty() }
+}
+
 internal fun acceptSlashCommand(value: TextFieldValue, name: String): TextFieldValue? {
     val token = slashTokenAtCaret(value.text, value.selection.start) ?: return null
     if (!Regex("^/[^/\\s]+$").matches(name)) return null
@@ -312,6 +333,15 @@ internal class ComposerModel(
         acceptFileMention(field, path)?.let { edit(it) }
     }
 
+    /** R2 @mention: set by the shell; sends the text to the named companion instead of this chat. */
+    var companionAsk: ((name: String, text: String, workspaceId: String, threadId: String, onDone: (String?) -> Unit) -> Unit)? = null
+    /** The companion picked from `@` in this draft (sending asks it while the draft still mentions it). */
+    private var askName: String? = null
+
+    fun acceptCompanion(name: String) {
+        acceptCompanionMention(field, name)?.let { edit(it); askName = cleanCompanionName(name) }
+    }
+
     fun acceptSlash(name: String) {
         acceptSlashCommand(field, name)?.let { edit(it) }
     }
@@ -368,7 +398,22 @@ internal class ComposerModel(
     }
 
     /** Send, steer/interrupt/queue, `!` shell confirmation or `/command`, depending on the draft and turn. */
-    fun submit() = submitDraft(voice = false)
+    fun submit() {
+        val name = askName
+        val hook = companionAsk
+        val draft = field.text
+        val text = name?.let { companionAskText(draft, it) }
+        if (name == null || hook == null || text == null) {
+            // The mention is gone (or there's nothing to ask): an ordinary send.
+            if (text == null) askName = null
+            submitDraft(voice = false)
+            return
+        }
+        hook(name, text, workspaceId, threadId) { error ->
+            if (error == null) { askName = null; edit(TextFieldValue("")); notice = "Asked $name. The reply is in $name's conversation." }
+            else notice = error
+        }
+    }
 
     /** S19: sends a message that failed again: back into the prompt, then sent. */
     fun resend(text: String) {

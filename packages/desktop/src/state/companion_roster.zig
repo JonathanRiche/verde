@@ -251,6 +251,16 @@ pub const Companion = struct {
     thread_id: Ref = .{},
     orders: Text(ORDERS_CAPACITY) = .{},
     sort_index: i64 = 0,
+    /// R2: the lead companion (at most one), shown with a ★.
+    lead: bool = false,
+    /// R2: pending needs-you cards for this companion (approvals, routine
+    /// proposals, workspace requests, budget warnings).
+    needs_you: u32 = 0,
+    /// R2 budget: background turns used today and the daily limit (0 = unknown).
+    budget_used: u32 = 0,
+    budget_limit: u32 = 0,
+    /// R2: may create routines without asking (else they are proposals).
+    routines_freely: bool = false,
     /// The workspace that holds `thread_id` (the Companions workspace): the
     /// daemon's `workspace_id`, else resolved from the local projection.
     home_workspace_id: Ref = .{},
@@ -359,6 +369,15 @@ const WireCompanion = struct {
     workspace_id: []const u8 = "",
     orders: []const u8 = "",
     sort_index: i64 = 0,
+    lead: bool = false,
+    routines_freely: bool = false,
+    needs_you: i64 = 0,
+    budget: ?WireBudget = null,
+};
+
+const WireBudget = struct {
+    used: i64 = 0,
+    limit: i64 = 0,
 };
 
 const WireList = struct {
@@ -409,6 +428,11 @@ fn companionFromWire(wire: *const WireCompanion) Companion {
         .scope = Scope.parse(wire.scope),
         .autonomy = Autonomy.parse(wire.autonomy),
         .sort_index = wire.sort_index,
+        .lead = wire.lead,
+        .routines_freely = wire.routines_freely,
+        .needs_you = clampCount(wire.needs_you),
+        .budget_used = if (wire.budget) |budget| clampCount(budget.used) else 0,
+        .budget_limit = if (wire.budget) |budget| clampCount(budget.limit) else 0,
     };
     entry.id.set(wire.id);
     const name = cleanName(wire.name);
@@ -439,6 +463,10 @@ pub fn deleteLegacyFile(allocator: std.mem.Allocator, pref_path: []const u8) voi
 }
 
 // ---- helpers -------------------------------------------------------------
+
+fn clampCount(value: i64) u32 {
+    return @intCast(std.math.clamp(value, 0, std.math.maxInt(u32)));
+}
 
 /// Trims whitespace, drops control characters, and clips to capacity on a
 /// UTF-8 boundary.

@@ -51,6 +51,8 @@ struct VerdeApp: App {
 }
 
 enum RootTab: Hashable {
+    /// R2.3: the Companions tab, first in the bottom bar.
+    case companions
     case home, workspaces, hosts
     /// Settings in the content pane beside a permanent sidebar (I11-6); a sheet otherwise.
     case settings
@@ -103,6 +105,7 @@ struct RootView: View {
     @State private var companionCreating = false
     /// A companion entry point tapped in the phone drawer: shown once the drawer has closed.
     @State private var companionAfterDrawer: CompanionAfterDrawer?
+    @AppStorage(CompanionLookPrefs.showEntryPointsKey) private var showCompanionShortcuts = CompanionLookPrefs.showEntryPointsDefault
     /// Companion settings open on the Live voice keys (a Live error's repair).
     @State private var companionSettingsLive = false
     /// The Live call bar's captions and full view, shared with the Companion sheet.
@@ -120,6 +123,7 @@ struct RootView: View {
             ZStack(alignment: .leading) {
                 Group {
                     if tab == .hosts { HostsScreen(model: hosts) { tab = .home; path = [] } }
+                    else if tab == .companions { companionsTab }
                     else if tab == .settings { AppSettings(lock: lock, browse: browse, push: push, embedded: true) }
                     else {
                         BrowseStack(model: browse, actions: actions, path: $path) {
@@ -202,6 +206,8 @@ struct RootView: View {
                 if !open && live.failure != nil { live.dismissFailure() }
             }
             .onChange(of: browse.hostID) { workspaceScope = nil }
+            // The tab went away (shortcuts off, or a host without companions): back to Home.
+            .onChange(of: companionTabShown) { _, shown in if !shown && tab == .companions { tab = .home } }
             // The companion's own chats stay out of Home, the drawer and History only once the core
             // holds the roster; read it as soon as the host is ready, not only when the bubble polls
             // (a hidden bubble never polls, and the first poll can come seconds after launch).
@@ -262,6 +268,20 @@ struct RootView: View {
     }
 
     /// The overlay drawer on narrow windows, the permanent sidebar on wide ones.
+    /// R2.3: the Companions tab (cards and the full companion screen). Chats open in the browse stack.
+    private var companionsTab: some View {
+        CompanionsTabScreen(model: companion, browse: browse, voice: companionVoice, live: live, open: { route in
+            tab = .home
+            openRoute(route)
+        }, settings: { companionSettings = true }, create: { companionCreating = true }, onHosts: { tab = .hosts })
+    }
+
+    /// The tab shows while the host serves companions and "Show Companions shortcuts" is on.
+    private var companionTabShown: Bool {
+        companionEntryVisibility(showShortcuts: showCompanionShortcuts, available: companion.available,
+                                 companionCount: companion.list?.companions.count).tab
+    }
+
     private func workspaceDrawer(permanent: Bool, width: CGFloat) -> some View {
         WorkspaceDrawer(browse: browse, selected: path.last, tab: tab, scope: $workspaceScope, close: {
             drawer = false

@@ -104,6 +104,11 @@ const Fixture = struct {
         try companion.pump(&tx);
         std.testing.allocator.free(try tx.commit(&f.host, std.testing.allocator));
     }
+    fn panel(f: *Fixture, selector: []const u8) !V {
+        const q = try h.parse(f.a(), try f.host.query(selector, f.a()));
+        try expect(p.get(q, "error") == .null);
+        return p.get(q, "data");
+    }
     fn companions(f: *Fixture) ![]const V {
         return p.rows(p.get(try f.view(), "companions"));
     }
@@ -369,4 +374,221 @@ test "transcript save registers once, appends each line with a stable request ke
     _ = try f.intent("companion_transcript_save", .{ .workspace_id = "ws", .thread_id = "t1", .session_id = "s1", .messages = lines[0..1] });
     try expect(f.pending("daemon.client.register") == 0);
     try eql("live:s1:0", p.s(p.get(try f.params("chat.message.append"), "mutation"), "request_key"));
+}
+
+// ---- Revision R2 ----
+
+const r2 =
+    \\{"revision":9,"active_id":"cmp_a","companions":[
+    \\ {"id":"cmp_a","name":"Juniper","look":"sprout","workspace_id":"verde-companions","thread_id":"ta","provider":"claude","model":"opus","sort_index":1,"lead":true,"needs_you":2,"routines_freely":true,"budget":{"used":20,"limit":20,"extra_today":0,"day":"2026-12-02","paused":true}},
+    \\ {"id":"cmp_b","name":"Moss","look":"moss","workspace_id":"verde-companions","thread_id":"tb","provider":"codex","model":"gpt-5","sort_index":2,"needs_you":-3,"budget":{"used":"x","limit":0}}]}
+;
+
+fn loadedR2(f: *Fixture) !void {
+    _ = try f.intent("companion_refresh", .{});
+    _ = try f.reply("companion.list", r2);
+}
+
+test "R2 rows carry lead, budget and needs_you; making a lead clears the others" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try loadedR2(&f);
+    var rows = try f.companions();
+    try expect(p.yes(p.get(rows[0], "lead")));
+    try expect(p.num(p.get(rows[0], "needs_you")).? == 2);
+    try expect(p.num(p.get(p.get(rows[0], "budget"), "used")).? == 20);
+    try expect(p.yes(p.get(p.get(rows[0], "budget"), "paused")));
+    try expect(p.yes(p.get(rows[0], "routines_freely")));
+    try eql("2026-12-02", p.s(p.get(rows[0], "budget"), "day"));
+    // Unreadable or missing values fall back to safe defaults.
+    try expect(p.num(p.get(rows[1], "needs_you")).? == 0);
+    try expect(p.num(p.get(p.get(rows[1], "budget"), "used")).? == 0);
+    try expect(p.num(p.get(p.get(rows[1], "budget"), "limit")).? == 20);
+    try eql("invalid_params", (try f.receipt(try f.intent("companion_update", .{ .id = "cmp_b", .budget_limit = @as(i64, 0) }))).@"error".?.code);
+    try eql("invalid_params", (try f.receipt(try f.intent("companion_update", .{ .id = "cmp_b", .budget_limit = @as(i64, 1001) }))).@"error".?.code);
+    const id = try f.intent("companion_update", .{ .id = "cmp_b", .lead = true, .budget_limit = @as(i64, 30), .routines_freely = false });
+    const sent = try f.params("companion.update");
+    try expect(p.get(sent, "routines_freely") == .bool and !p.get(sent, "routines_freely").bool);
+    try expect(p.yes(p.get(sent, "lead")));
+    try expect(p.num(p.get(sent, "budget_limit")).? == 30);
+    _ = try f.reply("companion.update", "{\"revision\":10,\"companion\":{\"id\":\"cmp_b\",\"name\":\"Moss\",\"lead\":true,\"sort_index\":2,\"budget\":{\"used\":0,\"limit\":30}}}");
+    try eql("succeeded", (try f.receipt(id)).state);
+    rows = try f.companions();
+    try expect(!p.yes(p.get(rows[0], "lead")));
+    try expect(p.yes(p.get(rows[1], "lead")));
+    try expect(p.num(p.get(p.get(rows[1], "budget"), "limit")).? == 30);
+}
+
+test "budget extend defaults to 10, is bounded, and shows the new budget" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try loadedR2(&f);
+    try eql("invalid_params", (try f.receipt(try f.intent("companion_budget_extend", .{ .id = "cmp_a", .amount = @as(i64, 0) }))).@"error".?.code);
+    try eql("invalid_params", (try f.receipt(try f.intent("companion_budget_extend", .{ .id = "cmp_a", .amount = @as(i64, 1001) }))).@"error".?.code);
+    try eql("not_found", (try f.receipt(try f.intent("companion_budget_extend", .{ .id = "cmp_zz" }))).@"error".?.code);
+    const id = try f.intent("companion_budget_extend", .{ .id = "cmp_a" });
+    try expect(p.num(p.get(try f.params("companion.budget.extend"), "amount")).? == 10);
+    _ = try f.reply("companion.budget.extend", "{\"revision\":10,\"companion\":{\"id\":\"cmp_a\",\"name\":\"Juniper\",\"lead\":true,\"sort_index\":1,\"budget\":{\"used\":20,\"limit\":20,\"extra_today\":10}}}");
+    try eql("succeeded", (try f.receipt(id)).state);
+    try expect(p.num(p.get(p.get((try f.companions())[0], "budget"), "extra_today")).? == 10);
+}
+
+test "activity reads newest first and pages older lines onto the end" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try eql("invalid_params", (try f.receipt(try f.intent("companion_activity_refresh", .{ .id = "cmp_a", .limit = @as(u32, 0) }))).@"error".?.code);
+    const id = try f.intent("companion_activity_refresh", .{ .id = "cmp_a", .limit = @as(u32, 2) });
+    // Coalesced with the read in flight.
+    const again = try f.intent("companion_activity_refresh", .{ .id = "cmp_a", .limit = @as(u32, 2) });
+    try eql("succeeded", (try f.receipt(again)).state);
+    try expect(f.pending("companion.activity.list") == 1);
+    var sent = try f.params("companion.activity.list");
+    try eql("cmp_a", p.s(sent, "id"));
+    try expect(p.num(p.get(sent, "limit")).? == 2);
+    _ = try f.reply("companion.activity.list", "{\"events\":[{\"ts_ms\":30,\"kind\":\"wake\",\"summary\":\"Woke up\"},{\"ts_ms\":20,\"kind\":\"routine_run\",\"summary\":\"Nightly\",\"routine_id\":\"s1\",\"outcome\":\"ok\"}]}");
+    try eql("succeeded", (try f.receipt(id)).state);
+    var view = try f.panel("companion_activity");
+    try expect(p.yes(p.get(view, "has_more")));
+    try expect(p.rows(p.get(view, "events")).len == 2);
+    _ = try f.intent("companion_activity_refresh", .{ .id = "cmp_a", .limit = @as(u32, 2), .before_ms = @as(i64, 20) });
+    sent = try f.params("companion.activity.list");
+    try expect(p.num(p.get(sent, "before_ms")).? == 20);
+    _ = try f.reply("companion.activity.list", "{\"events\":[{\"ts_ms\":10,\"kind\":\"chat_opened\",\"summary\":\"Opened a chat\",\"workspace_id\":\"ws\",\"thread_id\":\"t9\"}]}");
+    view = try f.panel("companion_activity");
+    const events = p.rows(p.get(view, "events"));
+    try expect(events.len == 3);
+    try eql("wake", p.s(events[0], "kind"));
+    try eql("chat_opened", p.s(events[2], "kind"));
+    try eql("t9", p.s(events[2], "thread_id"));
+    try expect(!p.yes(p.get(view, "has_more")));
+    // Another companion never shows the previous one's lines.
+    _ = try f.intent("companion_activity_refresh", .{ .id = "cmp_b" });
+    view = try f.panel("companion_activity");
+    try eql("cmp_b", p.s(view, "companion_id"));
+    try expect(p.rows(p.get(view, "events")).len == 0);
+}
+
+test "memory reads every file, validates writes and re-reads after one" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try loadedR2(&f);
+    _ = try f.intent("companion_memory_refresh", .{ .id = "cmp_a" });
+    _ = try f.reply("companion.memory.read", "{\"soul\":\"curious\",\"user\":\"likes tea\",\"memory\":\"- uses zig\",\"topics\":[{\"name\":\"verde\",\"body\":\"the app\"},{\"body\":\"no name\"}],\"journal\":[{\"date\":\"2026-12-02\",\"body\":\"shipped\"}]}");
+    const view = try f.panel("companion_memory");
+    try expect(p.yes(p.get(view, "loaded")));
+    try eql("curious", p.s(view, "soul"));
+    try eql("likes tea", p.s(view, "user"));
+    try expect(p.rows(p.get(view, "topics")).len == 1);
+    try eql("2026-12-02", p.s(p.rows(p.get(view, "journal"))[0], "date"));
+    try eql("invalid_params", (try f.receipt(try f.intent("companion_memory_write", .{ .id = "cmp_a", .file = "../etc", .body = "x" }))).@"error".?.code);
+    try eql("invalid_params", (try f.receipt(try f.intent("companion_memory_write", .{ .id = "cmp_a", .file = "topics/a/b", .body = "x" }))).@"error".?.code);
+    try eql("invalid_params", (try f.receipt(try f.intent("companion_memory_write", .{ .id = "cmp_a", .file = "topics/Verde", .body = "x" }))).@"error".?.code);
+    const big = try f.a().alloc(u8, @import("companion_panels.zig").MAX_MEMORY_BODY + 1);
+    @memset(big, 'x');
+    try eql("invalid_params", (try f.receipt(try f.intent("companion_memory_write", .{ .id = "cmp_a", .file = "memory", .body = big }))).@"error".?.code);
+    try expect(f.pending("companion.memory.write") == 0);
+    const id = try f.intent("companion_memory_write", .{ .id = "cmp_a", .file = "topics/verde", .body = "the best app" });
+    const sent = try f.params("companion.memory.write");
+    try eql("topics/verde", p.s(sent, "file"));
+    try eql("the best app", p.s(sent, "body"));
+    _ = try f.reply("companion.memory.write", "{\"ok\":true}");
+    try eql("succeeded", (try f.receipt(id)).state);
+    try expect(f.pending("companion.memory.read") == 1);
+    const undo = try f.intent("companion_memory_undo", .{ .id = "cmp_a", .memory_id = "0123456789abcdef" });
+    try eql("0123456789abcdef", p.s(try f.params("companion.memory.undo"), "memory_id"));
+    _ = try f.fail("companion.memory.undo", "not_found");
+    try eql("not_found", (try f.receipt(undo)).@"error".?.code);
+    // A missing memory line never removes the companion.
+    try expect((try f.companions()).len == 2);
+}
+
+test "needs-you cards keep their details; decisions are validated and re-read the cards" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try loadedR2(&f);
+    _ = try f.intent("companion_needs_you_refresh", .{});
+    try expect(p.get(try f.params("companion.needs_you.list"), "id") == .null);
+    _ = try f.reply("companion.needs_you.list",
+        \\{"cards":[{"kind":"routine_proposal","companion_id":"cmp_a","schedule_id":"s7","title":"Nightly tests","schedule":"0 2 * * *","cron":"0 2 * * *"},
+        \\ {"kind":"workspace_request","id":"r1","companion_id":"cmp_a","request_id":"r1","workspace_id":"cloud","workspace_label":"cloud","reason":"needs the API"},
+        \\ {"kind":"","id":"skip"}]}
+    );
+    const cards = p.rows(p.get(try f.panel("companion_needs_you"), "cards"));
+    try expect(cards.len == 2);
+    try eql("s7", p.s(cards[0], "id"));
+    try eql("r1", p.s(cards[1], "id"));
+    try eql("needs the API", p.s(cards[1], "reason"));
+    try eql("0 2 * * *", p.s(cards[0], "schedule"));
+    const detail = try h.parse(f.a(), p.s(cards[0], "detail_json"));
+    try eql("0 2 * * *", p.s(detail, "cron"));
+    try eql("invalid_params", (try f.receipt(try f.intent("companion_access_resolve", .{ .id = "cmp_a", .request_id = "r1", .action = "always" }))).@"error".?.code);
+    const allow = try f.intent("companion_access_resolve", .{ .id = "cmp_a", .request_id = "r1", .action = "add" });
+    try eql("add", p.s(try f.params("companion.access.resolve"), "action"));
+    const approve = try f.intent("companion_routine_resolve", .{ .id = "cmp_a", .schedule_id = "s7", .approve = true });
+    const sent = try f.params("companion.routine.resolve");
+    try eql("s7", p.s(sent, "schedule_id"));
+    try expect(p.yes(p.get(sent, "approve")));
+    try eql("cmp_a", p.rows(p.get(try f.view(), "busy_ids"))[0].string);
+    _ = try f.reply("companion.access.resolve", "{\"revision\":10}");
+    _ = try f.reply("companion.routine.resolve", "{\"revision\":11}");
+    try eql("succeeded", (try f.receipt(allow)).state);
+    try eql("succeeded", (try f.receipt(approve)).state);
+    try expect(f.pending("companion.needs_you.list") == 1);
+    try expect(f.pending("companion.list") == 1);
+    // A per-companion filter replaces the global list.
+    _ = try f.intent("companion_needs_you_refresh", .{ .id = "cmp_b" });
+    try eql("cmp_b", p.s(try f.panel("companion_needs_you"), "companion_id"));
+}
+
+test "ask validates, sends the chat context and records the chip" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try loadedR2(&f);
+    try eql("invalid_params", (try f.receipt(try f.intent("companion_ask", .{ .id = "cmp_a", .text = "  ", .workspace_id = "ws", .thread_id = "t1" }))).@"error".?.code);
+    try eql("invalid_params", (try f.receipt(try f.intent("companion_ask", .{ .id = "cmp_a", .text = "hi", .workspace_id = "", .thread_id = "t1" }))).@"error".?.code);
+    try eql("invalid_params", (try f.receipt(try f.intent("companion_ask", .{ .id = "cmp_a", .text = "hi", .thread_id = "t1" }))).@"error".?.code);
+    const id = try f.intent("companion_ask", .{ .id = "cmp_a", .text = "can you review this?", .workspace_id = "ws", .thread_id = "t1" });
+    const sent = try f.params("companion.ask");
+    try eql("can you review this?", p.s(sent, "text"));
+    try eql("ws", p.s(p.get(sent, "context"), "workspace_id"));
+    try eql("t1", p.s(p.get(sent, "context"), "thread_id"));
+    _ = try f.reply("companion.ask", "{\"companion_id\":\"cmp_a\",\"workspace_id\":\"verde-companions\",\"thread_id\":\"ta\",\"status\":\"queued\"}");
+    try eql("succeeded", (try f.receipt(id)).state);
+    const asked = p.get(try f.panel("companion_crew_index"), "last_asked");
+    try eql("cmp_a", p.s(asked, "companion_id"));
+    try eql("t1", p.s(asked, "thread_id"));
+    try eql("queued", p.s(asked, "status"));
+    // Without a chat, no context is sent.
+    _ = try f.intent("companion_ask", .{ .id = "cmp_a", .text = "status?" });
+    try expect(p.get(try f.params("companion.ask"), "context") == .null);
+}
+
+test "a companions change re-reads every loaded panel and the crew" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try loadedR2(&f);
+    _ = try f.intent("companion_crew_index_refresh", .{});
+    _ = try f.reply("companion.crew.list", "{\"crew\":[{\"companion_id\":\"cmp_a\",\"workspace_id\":\"ws\",\"thread_id\":\"c1\",\"title\":\"Fix CI\",\"status\":\"running\",\"attention\":true,\"updated_at_ms\":5},{\"companion_id\":\"cmp_a\"}]}");
+    const crew = p.rows(p.get(try f.panel("companion_crew_index"), "crew"));
+    try expect(crew.len == 1);
+    try eql("needs_you", p.s(crew[0], "attention"));
+    _ = try f.intent("companion_memory_refresh", .{ .id = "cmp_a" });
+    _ = try f.reply("companion.memory.read", "{\"soul\":\"\"}");
+    _ = try f.intent("companion_crew_refresh", .{ .workspace_id = "verde-companions", .thread_id = "ta" });
+    _ = try f.reply("chat.links.list", "{\"links\":[]}");
+    // Activity and needs-you were never opened: no reads for them.
+    try f.topic();
+    try expect(f.pending("companion.list") == 1);
+    try expect(f.pending("companion.crew.list") == 1);
+    try expect(f.pending("companion.memory.read") == 1);
+    try expect(f.pending("chat.links.list") == 1);
+    try expect(f.pending("companion.activity.list") == 0);
+    try expect(f.pending("companion.needs_you.list") == 0);
+}
+
+test "memory file and access action rules" {
+    const panels = @import("companion_panels.zig");
+    try expect(panels.isValidMemoryFile("soul") and panels.isValidMemoryFile("user") and panels.isValidMemoryFile("memory") and panels.isValidMemoryFile("topics/rust-tips_2"));
+    try expect(!panels.isValidMemoryFile("SOUL") and !panels.isValidMemoryFile("topics/") and !panels.isValidMemoryFile("topics/.hidden") and !panels.isValidMemoryFile("journal/x") and !panels.isValidMemoryFile("topics/Rust") and !panels.isValidMemoryFile("topics/a b"));
+    try expect(panels.isValidAccessAction("allow_once") and panels.isValidAccessAction("add") and panels.isValidAccessAction("deny") and !panels.isValidAccessAction("allow"));
 }

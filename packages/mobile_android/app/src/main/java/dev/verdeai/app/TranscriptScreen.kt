@@ -113,6 +113,7 @@ internal data class TranscriptRenderers(
         is TranscriptItem.ChildNotice -> childNotice(item, ctx)
         is TranscriptItem.Voice -> voice(item, ctx)
         is TranscriptItem.Background -> background(item, ctx)
+        is TranscriptItem.Extra -> item.content()
     }
 
     companion object { val Default = TranscriptRenderers() }
@@ -306,6 +307,8 @@ internal fun TranscriptScreen(
             })
         }
         gitChanges?.let { GitChangesHeader(it) }
+        LocalCompanionOrigin.current(model.workspaceId, model.threadId)?.let { CompanionOriginStrip(it) }
+        LocalCompanionAsked.current(model.workspaceId, model.threadId).takeIf { it.isNotEmpty() }?.let { AskedChips(it) }
         val banner = transcriptBanner(state, now)
         banner?.takeUnless { it.slim }?.let { banner ->
             BannerCard(banner, onRetry = { if (state.thread?.error != null) model.retry() else onRetryConnection() }, onHosts = onHosts)

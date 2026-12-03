@@ -128,6 +128,69 @@ pub fn appendMemory(io: std.Io, allocator: std.mem.Allocator, pref_path: []const
     return id;
 }
 
+/// One stored activity event, as `companion.activity.list` returns it.
+pub const ActivityRecord = struct {
+    ts_ms: i64,
+    kind: []const u8,
+    summary: []const u8,
+    thread_id: ?[]const u8 = null,
+    workspace_id: ?[]const u8 = null,
+    routine_id: ?[]const u8 = null,
+    approval_id: ?[]const u8 = null,
+    outcome: ?[]const u8 = null,
+};
+
+pub const MAX_LIST: usize = 500;
+
+/// Newest-first events older than `before_ms` (exclusive), at most `limit`.
+/// Reads month files newest first and stops once it has enough.
+pub fn listActivity(io: std.Io, arena: std.mem.Allocator, pref_path: []const u8, companion_id: []const u8, limit: usize, before_ms: ?i64) ![]ActivityRecord {
+    if (!validId(companion_id)) return error.InvalidCompanionId;
+    const wanted = @min(limit, MAX_LIST);
+    var out: std.ArrayList(ActivityRecord) = .empty;
+    if (wanted == 0) return out.items;
+    const dir_path = try std.fmt.allocPrint(arena, "{s}/{s}/{s}/activity", .{ pref_path, DIR_NAME, companion_id });
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return out.items,
+        else => return err,
+    };
+    defer dir.close(io);
+    var months: std.ArrayList([]const u8) = .empty;
+    {
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            if (entry.kind != .file or entry.name.len != "YYYY-MM.jsonl".len or !std.mem.endsWith(u8, entry.name, ".jsonl")) continue;
+            try months.append(arena, try arena.dupe(u8, entry.name));
+        }
+    }
+    std.mem.sort([]const u8, months.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, b, a);
+        }
+    }.lessThan);
+    for (months.items) |name| {
+        const bytes = dir.readFileAlloc(io, name, arena, .limited(MAX_FILE_BYTES + 1)) catch continue;
+        var month: std.ArrayList(ActivityRecord) = .empty;
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0) continue;
+            const record = std.json.parseFromSliceLeaky(ActivityRecord, arena, line, .{ .ignore_unknown_fields = true }) catch continue;
+            if (before_ms) |cutoff| if (record.ts_ms >= cutoff) continue;
+            try month.append(arena, record);
+        }
+        std.mem.sort(ActivityRecord, month.items, {}, struct {
+            fn lessThan(_: void, a: ActivityRecord, b: ActivityRecord) bool {
+                return a.ts_ms > b.ts_ms;
+            }
+        }.lessThan);
+        for (month.items) |record| {
+            if (out.items.len == wanted) return out.items;
+            try out.append(arena, record);
+        }
+    }
+    return out.items;
+}
+
 /// Stable content id for a memory entry: the first 8 bytes of SHA-256, hex.
 pub fn fingerprint(text: []const u8) [16]u8 {
     var digest: [32]u8 = undefined;
@@ -313,6 +376,29 @@ test "companion log: activity log stops at the size cap and memory log rotates" 
     defer std.testing.allocator.free(fresh);
     try std.testing.expect(std.mem.indexOf(u8, fresh, "\"text\":\"Uses fish\"") != null);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, fresh, "\n"));
+}
+
+test "companion log: activity list is newest first across months with a cutoff" {
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const january: i64 = 1_767_225_600_000;
+    const february: i64 = january + 31 * std.time.ms_per_day;
+    for ([_]i64{ january + 1, january + 2, february + 1, february + 2 }) |ts| {
+        try appendActivityChecked(io, std.testing.allocator, dir.pref, "cmp_a", .{ .ts_ms = ts, .kind = .wake, .summary = "w", .routine_id = "r" });
+    }
+    const all = try listActivity(io, arena, dir.pref, "cmp_a", 50, null);
+    try std.testing.expectEqual(@as(usize, 4), all.len);
+    try std.testing.expectEqual(february + 2, all[0].ts_ms);
+    try std.testing.expectEqual(january + 1, all[3].ts_ms);
+    try std.testing.expectEqualStrings("r", all[0].routine_id.?);
+    const page = try listActivity(io, arena, dir.pref, "cmp_a", 2, february + 1);
+    try std.testing.expectEqual(@as(usize, 2), page.len);
+    try std.testing.expectEqual(january + 2, page[0].ts_ms);
+    try std.testing.expectEqual(@as(usize, 0), (try listActivity(io, arena, dir.pref, "cmp_none", 50, null)).len);
 }
 
 test "companion log: memory log records chained ops with fingerprints" {

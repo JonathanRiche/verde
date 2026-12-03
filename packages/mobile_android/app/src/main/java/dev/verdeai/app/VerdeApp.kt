@@ -44,6 +44,10 @@ internal object Routes {
     const val HOME = "home"
     const val WORKSPACES = "workspaces"
     const val HOSTS = "hosts"
+    /** R2.3: the Companions tab and one companion's full screen. */
+    const val COMPANIONS = "companions"
+    const val COMPANION = "companion/{id}"
+    fun companion(id: String) = "companion/${Uri.encode(id)}"
     const val WORKSPACE = "workspace/{ws}"
     const val THREAD = "thread/{ws}/{thread}"
     const val TERMINAL = "terminal/{ws}/{terminal}"
@@ -72,7 +76,7 @@ internal object Routes {
         "file/${Uri.encode(ws)}/${citation.line ?: 0UL}/${citation.end_line ?: 0UL}/${Uri.encode(citation.path)}"
 }
 
-private val TABS = listOf(Routes.HOME, Routes.WORKSPACES, Routes.HOSTS)
+private val TABS = listOf(Routes.COMPANIONS, Routes.HOME, Routes.WORKSPACES, Routes.HOSTS)
 
 /**
  * K: the drawer footer destination a screen belongs to, so the footer always marks where you are:
@@ -84,6 +88,7 @@ internal fun footerTab(route: String?): String = when {
     // One rule on both platforms: the current screen's type, never where it was opened from.
     route == Routes.HOME || route == ManageRoutes.HISTORY || route == ManageRoutes.NEW_CHAT || route == ManageRoutes.NEW_CHAT_IN -> Routes.HOME
     route == Routes.HOSTS -> Routes.HOSTS
+    route == Routes.COMPANIONS || route == Routes.COMPANION -> Routes.COMPANIONS
     route == Routes.SECURITY || route.startsWith("settings/") -> Routes.SECURITY
     // Workspaces, a workspace, its chats, terminals, files, changes, patches and file viewers.
     else -> Routes.WORKSPACES
@@ -301,12 +306,46 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         count = companionState.companions.orEmpty().size, needsYou = companionNow.pulse.needsYou,
         avatar = companionActive?.avatar ?: AvatarSpec(),
         onOpen = {
-            // None yet: the sheet opens on Create (not before the list loads).
-            companionSettings = companionState.companions?.isEmpty() == true
-            companionOpen = true
-            scope.launch { drawer.close() }
+            // R2.3: the row opens the Companions tab (its cards, or the create card when there are none).
             if (!companionState.available) companion.refresh()
+            open(Routes.COMPANIONS, tab = true)
         }, status = companionsStatus(companionState.view))
+    // "started by <Name>" / "↩ Back to <Name>": chats the active companion's crew opened.
+    val originCrew = companionState.view?.crew?.links.orEmpty()
+    val originIndex by companion.crewIndex.collectAsState()
+    // One read once the list loads (not at startup); the core keeps it live on `companions` changes.
+    LaunchedEffect(companionState.available, browseState.hostId) { if (companionState.available) companion.refreshCrewIndex() }
+    val companionOrigin: (String, String) -> CompanionOrigin? = { ws, thread ->
+        // The crew index knows every companion's chats; older hosts only the active one's crew.
+        val starter = companionStartedChat(originIndex, ws, thread)?.let { id -> companionState.companions?.firstOrNull { it.id == id } }
+            ?: companionActive?.takeIf { it.thread_id != thread && startedByCompanion(originCrew, ws, thread) }
+        starter?.let { a -> CompanionOrigin(a.displayName, a.avatar) { nav.navigate(Routes.companion(a.id)) } }
+    }
+    val askedMap by companion.asked.collectAsState()
+    val companionAskedChips: (String, String) -> List<CompanionOrigin> = { ws, thread ->
+        askedFrom(askedMap, originIndex?.last_asked, ws, thread).mapNotNull { id -> companionState.companions?.firstOrNull { it.id == id } }
+            .map { c -> CompanionOrigin(c.displayName, c.avatar) { nav.navigate(Routes.companion(c.id)) } }
+    }
+    // Sheets the Companions tab and the companion screen open over the shell.
+    var companionEditing by rememberSaveable { mutableStateOf(false) }
+    var companionCreating by rememberSaveable { mutableStateOf(false) }
+    var companionRoutines by rememberSaveable { mutableStateOf(false) }
+    val companionOnline = browseState.host?.phase == "ready" && browseState.networkAvailable
+    val crewIndex by companion.crewIndex.collectAsState()
+    val needsCards by companion.needsYouCards.collectAsState()
+    val companionsTab: @Composable () -> Unit = {
+        LaunchedEffect(companionState.available) { if (companionState.available) { companion.refreshCrewIndex(); companion.refreshNeedsYou(null) } }
+        CompanionsTabScreen(companionState, companionCards(companionState, companionNow, browseState.workspaces?.items.orEmpty(), companionOnline,
+            crewIndex, needsCards),
+            onOpen = { id -> nav.navigate(Routes.companion(id)) }, onNew = { companionCreating = true }, onSettings = { companionEditing = true },
+            onRetry = companion::refresh)
+    }
+    val companionScreen: @Composable (String) -> Unit = { id ->
+        CompanionScreen(id, companion, browseState, companionNow, companionTranscript, voice, onBack = { nav.popBackStack() },
+            onOpenChat = { ws, chat -> nav.navigate(Routes.thread(ws, chat)) },
+            onCitation = { ws, citation -> nav.navigate(Routes.file(ws, citation)) },
+            onEdit = { companionEditing = true }, onRoutines = { companionRoutines = true })
+    }
     val workspaceDrawer: @Composable (Boolean, Boolean, () -> Unit, (@Composable () -> Unit)?) -> Unit = { persistent, visible, onClose, dock ->
             WorkspaceDrawer(browseState, currentTab, visible = visible, onClose = onClose,
                 onTab = { open(it, tab = true) },
@@ -358,7 +397,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     // every other screen carries the companion in its top app bar instead.
     val topLevel = route in TABS
     val imeUp = WindowInsets.isImeVisible
-    val bubbleShown = companionUp && !tier.docked && topLevel && !companionOpen && !onCompanionThread && !drawerOpen &&
+    val bubbleShown = companionUp && !tier.docked && topLevel && route != Routes.COMPANIONS && !companionOpen && !onCompanionThread && !drawerOpen &&
         !hostsState.loading && !imeUp && threadAction == null
     // The open chat shows its own approval pill, so its need isn't announced again over it.
     val openChatKey = if (route == Routes.THREAD) entry?.arguments?.let { a ->
@@ -444,6 +483,11 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             moss = { companionPanel(panes.moss) }) {
         Scaffold(
             contentWindowInsets = contentWindowInsets(tier, panes),
+            // R2.3: on phones a bottom bar with the Companions tab first (hidden with the shortcuts pref).
+            bottomBar = {
+                if (!pairing && !tier.docked && shortcutShown && route in TABS)
+                    CompanionsBottomBar(currentTab, companionNow.pulse.needsYou, companionActive?.avatar ?: AvatarSpec()) { open(it, tab = true) }
+            },
             topBar = {
                 if (!pairing && route in TABS) Box(Modifier.background(VerdeColors.Panel).statusBarsPadding()
                     .dismissKeyboardOnTouch(parkTouch).focusRequester(headerFocus)
@@ -472,8 +516,10 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
                 .keyboardRegion(if (hasShellHeader) headerFocus else androidx.compose.ui.focus.FocusRequester.Default)) {
                 CompositionLocalProvider(LocalAgentsPanelVisible provides { agentsPanelVisible = it }, LocalWorkspaceMenu provides (if (tier.docked) null else ({ scope.launch { drawer.open() }; Unit })),
                     LocalCompanionHeader provides headerState, LocalShellFocus provides shellFocus, LocalCompanionShortcut provides companionShortcut,
+                    LocalCompanionMentions provides companionState.companions.orEmpty(), LocalCompanionOrigin provides companionOrigin,
+                    LocalCompanionAsk provides (if (companionState.available) companion::ask else null), LocalCompanionAsked provides companionAskedChips,
                     LocalBubbleReserve provides (if (bubbleShown) BUBBLE_RESERVE else 0.dp)) {
-                    Graph(nav, start, hosts, browse, manage) { thread, action -> threadAction = thread to action }
+                    Graph(nav, start, hosts, browse, manage, companionsTab, companionScreen) { thread, action -> threadAction = thread to action }
                 }
                 // The overlay is the last content control, before Scaffold's header in reverse
                 // search. Insets are already consumed, so its screen position stays unchanged.
@@ -492,6 +538,12 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     }
     }
     if (panes.moss == MossPlacement.Sheet) companionPanel(MossPlacement.Sheet)
+    if (companionEditing || companionCreating) CompanionSettingsSheet(companion, manage, browseState, voice, live, companionTranscript,
+        startAdding = companionCreating) { companionEditing = false; companionCreating = false }
+    if (companionRoutines) companionNow.active?.let { a ->
+        ScheduledSheet(companion, manage, browseState, a, onOpenChat = { ws, chat -> companionRoutines = false; open(Routes.thread(ws, chat)) },
+            onDismiss = { companionRoutines = false })
+    }
     }
 }
 
@@ -504,6 +556,7 @@ private fun NavHostController.tab(route: String) = navigate(route) {
 
 @Composable
 private fun Graph(nav: NavHostController, start: String, hosts: HostsModel, browse: BrowseModel, manage: ManageModel,
+    companionsTab: @Composable () -> Unit, companionScreen: @Composable (String) -> Unit,
     onThreadAction: (ThreadSummary, String) -> Unit) {
     val openPane: (Pane) -> Unit = { pane ->
         val thread = pane.thread_id
@@ -530,6 +583,8 @@ private fun Graph(nav: NavHostController, start: String, hosts: HostsModel, brow
             WorkspacesScreen(browse, openWorkspace, showHosts, pair, onNewChat = { nav.navigate(ManageRoutes.newChat(null)) },
                 onHistory = { nav.navigate(ManageRoutes.HISTORY) }) { nav.navigate(ManageRoutes.ADD_WORKSPACE) }
         }
+        composable(Routes.COMPANIONS) { companionsTab() }
+        composable(Routes.COMPANION) { entry -> companionScreen(entry.arguments?.getString("id").orEmpty()) }
         composable(Routes.HOSTS) {
             val security = LocalAppLockControls.current?.let { { nav.navigate(Routes.SECURITY) } }
             HostsScreen(hosts, onUse = { nav.tab(Routes.HOME) }, onSecurity = security)

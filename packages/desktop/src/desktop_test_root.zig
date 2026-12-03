@@ -76,6 +76,11 @@ test {
     _ = @import("state/companion_roster.zig");
     _ = @import("state/companion_sync.zig");
     _ = @import("state/schedules_sync.zig");
+    _ = @import("state/composer_mentions.zig");
+    _ = @import("ui/companion_chat_bits.zig");
+    _ = @import("ui/needs_you_view.zig");
+    _ = @import("ui/companion_transcript.zig");
+    _ = @import("ui/line_selection.zig");
     _ = @import("state/live_voice_controller.zig");
     _ = @import("state/live_voice_settings.zig");
     _ = @import("live_voice/protocol.zig");

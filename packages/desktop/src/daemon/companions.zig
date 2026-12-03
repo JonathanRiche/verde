@@ -72,6 +72,8 @@ pub fn errorCode(err: anyerror) ?[]const u8 {
         error.InvalidParams => "invalid_params",
         error.NotFound => "not_found",
         error.StaleRevision => "stale_revision",
+        error.NotCompanionThread => "not_companion_thread",
+        error.MemoryFull => "invalid_params",
         else => null,
     };
 }
@@ -103,7 +105,10 @@ pub const SCHEMA_SQL: [:0]const u8 =
     \\ orders text not null default '',
     \\ sort_index integer not null,
     \\ created_at_ms integer not null,
-    \\ updated_at_ms integer not null
+    \\ updated_at_ms integer not null,
+    \\ lead integer not null default 0,
+    \\ budget_limit integer not null default 20,
+    \\ routines_freely integer not null default 0
     \\);
     \\create table if not exists companion_scope_workspaces (
     \\ companion_id text not null references companions(id) on delete cascade,
@@ -117,7 +122,52 @@ pub const SCHEMA_SQL: [:0]const u8 =
     \\ brief text not null default '',
     \\ created_at_ms integer not null
     \\);
+    \\create table if not exists companion_budget (
+    \\ companion_id text not null references companions(id) on delete cascade,
+    \\ day text not null,
+    \\ used integer not null default 0,
+    \\ extra integer not null default 0,
+    \\ primary key (companion_id, day)
+    \\);
+    \\create table if not exists companion_access_requests (
+    \\ id text primary key,
+    \\ companion_id text not null references companions(id) on delete cascade,
+    \\ workspace_id text not null,
+    \\ reason text not null default '',
+    \\ status text not null default 'pending',
+    \\ open_params_json text,
+    \\ consumed integer not null default 0,
+    \\ created_at_ms integer not null,
+    \\ resolved_at_ms integer
+    \\);
+    \\create table if not exists companion_routine_proposals (
+    \\ schedule_id text primary key,
+    \\ companion_id text not null references companions(id) on delete cascade,
+    \\ schedule_text text not null,
+    \\ precheck text,
+    \\ created_at_ms integer not null
+    \\);
 ;
+
+/// R2 columns for `companions` tables created by earlier v2 builds.
+fn ensureR2Columns(conn: zqlite.Conn) !void {
+    const columns = [_][2][:0]const u8{
+        .{ "lead", "alter table companions add column lead integer not null default 0" },
+        .{ "budget_limit", "alter table companions add column budget_limit integer not null default 20" },
+        .{ "routines_freely", "alter table companions add column routines_freely integer not null default 0" },
+    };
+    for (columns) |column| {
+        var rows = try conn.rows("pragma table_info(companions)", .{});
+        var exists = false;
+        while (rows.next()) |row| {
+            if (std.mem.eql(u8, row.text(1), column[0])) exists = true;
+        }
+        const err = rows.err;
+        rows.deinit();
+        if (err) |e| return e;
+        if (!exists) try conn.execNoArgs(column[1]);
+    }
+}
 
 /// Creates the v2 tables. The first open with the v2 schema runs the one-time
 /// hard reset of v1 companion state (contract §1) in the same transaction.
@@ -131,6 +181,7 @@ pub fn initialize(conn: zqlite.Conn) !bool {
     };
     if (reset_done) {
         try conn.execNoArgs(SCHEMA_SQL);
+        try ensureR2Columns(conn);
         return false;
     }
     try conn.execNoArgs("begin immediate");
@@ -247,16 +298,36 @@ pub const Companion = struct {
     sort_index: i64,
     created_at_ms: i64,
     updated_at_ms: i64,
+    /// At most one companion is the lead (★).
+    lead: bool = false,
+    /// "May create routines freely": proposals skip the approval card.
+    routines_freely: bool = false,
+    /// Today's background-turn budget; filled by `companion_ops.decorate`.
+    budget: Budget = .{},
+    /// Open needs-you cards; filled by `companion_ops.decorate`.
+    needs_you: i64 = 0,
+};
+
+pub const DEFAULT_BUDGET_LIMIT: i64 = 20;
+pub const MAX_BUDGET_LIMIT: i64 = 1000;
+
+pub const Budget = struct {
+    used: i64 = 0,
+    limit: i64 = DEFAULT_BUDGET_LIMIT,
+    extra_today: i64 = 0,
+    /// Host-local `YYYY-MM-DD`.
+    day: []const u8 = "",
+    paused: bool = false,
 };
 
 /// `companion.list` result.
 pub const Listing = struct {
     revision: i64,
     active_id: []const u8,
-    companions: []const Companion,
+    companions: []Companion,
 };
 
-const COLUMNS = "id,name,look,shape,color,scope,autonomy,provider,model,thread_id,orders,sort_index,created_at_ms,updated_at_ms";
+const COLUMNS = "id,name,look,shape,color,scope,autonomy,provider,model,thread_id,orders,sort_index,created_at_ms,updated_at_ms,lead,budget_limit,routines_freely";
 
 fn companionFromRow(conn: zqlite.Conn, arena: std.mem.Allocator, row: anytype) !Companion {
     const id = try arena.dupe(u8, row.text(0));
@@ -276,6 +347,9 @@ fn companionFromRow(conn: zqlite.Conn, arena: std.mem.Allocator, row: anytype) !
         .sort_index = row.int(11),
         .created_at_ms = row.int(12),
         .updated_at_ms = row.int(13),
+        .lead = row.int(14) != 0,
+        .routines_freely = row.int(16) != 0,
+        .budget = .{ .limit = row.int(15) },
     };
 }
 
@@ -292,6 +366,16 @@ pub fn revision(conn: zqlite.Conn) !i64 {
     var row = (try conn.row("select revision from companions_meta where id=1", .{})) orelse return 0;
     defer row.deinit();
     return row.int(0);
+}
+
+/// Advances the companions revision in its own transaction, for changes
+/// made outside the companions tables (memory files, budget, proposals).
+pub fn touch(conn: zqlite.Conn) !i64 {
+    try conn.execNoArgs("begin immediate");
+    errdefer conn.rollback();
+    const next = try bumpRevision(conn);
+    try conn.commit();
+    return next;
 }
 
 /// Advances the companions revision; caller owns the transaction.
@@ -385,10 +469,13 @@ pub const UpdateParams = struct {
     model: ?[]const u8 = null,
     orders: ?[]const u8 = null,
     sort_index: ?i64 = null,
+    lead: ?bool = null,
+    budget_limit: ?i64 = null,
+    routines_freely: ?bool = null,
 };
 
 /// Optional string field: absent or null is null; any other type is invalid.
-fn optionalString(object: std.json.ObjectMap, name: []const u8) Failure!?[]const u8 {
+pub fn optionalString(object: std.json.ObjectMap, name: []const u8) Failure!?[]const u8 {
     const value = object.get(name) orelse return null;
     return switch (value) {
         .null => null,
@@ -397,7 +484,16 @@ fn optionalString(object: std.json.ObjectMap, name: []const u8) Failure!?[]const
     };
 }
 
-fn optionalInt(object: std.json.ObjectMap, name: []const u8) Failure!?i64 {
+pub fn optionalBool(object: std.json.ObjectMap, name: []const u8) Failure!?bool {
+    const value = object.get(name) orelse return null;
+    return switch (value) {
+        .null => null,
+        .bool => |flag| flag,
+        else => error.InvalidParams,
+    };
+}
+
+pub fn optionalInt(object: std.json.ObjectMap, name: []const u8) Failure!?i64 {
     const value = object.get(name) orelse return null;
     return switch (value) {
         .null => null,
@@ -452,6 +548,9 @@ pub fn parseUpdate(arena: std.mem.Allocator, params: std.json.Value) (Failure ||
         .model = try optionalString(object, "model"),
         .orders = try optionalString(object, "orders"),
         .sort_index = try optionalInt(object, "sort_index"),
+        .lead = try optionalBool(object, "lead"),
+        .budget_limit = try optionalInt(object, "budget_limit"),
+        .routines_freely = try optionalBool(object, "routines_freely"),
     };
 }
 
@@ -606,6 +705,11 @@ pub fn update(conn: zqlite.Conn, arena: std.mem.Allocator, params: UpdateParams,
     const model = if (params.model) |raw| try normalizeModel(raw) else current.model;
     const orders = if (params.orders) |raw| try normalizeOrders(raw) else current.orders;
     const sort_index = params.sort_index orelse current.sort_index;
+    const lead = params.lead orelse current.lead;
+    const budget_limit = params.budget_limit orelse current.budget.limit;
+    if (budget_limit < 1 or budget_limit > MAX_BUDGET_LIMIT) return error.InvalidParams;
+    const routines_freely = params.routines_freely orelse current.routines_freely;
+    if (params.lead == true) try conn.exec("update companions set lead=0 where id<>?", .{current.id});
 
     if (std.mem.eql(u8, scope, "all")) {
         try conn.exec("delete from companion_scope_workspaces where companion_id=?", .{current.id});
@@ -627,8 +731,8 @@ pub fn update(conn: zqlite.Conn, arena: std.mem.Allocator, params: UpdateParams,
         if (count == 0) return error.InvalidScope;
     }
     try conn.exec(
-        "update companions set name=?,look=?,shape=?,color=?,scope=?,autonomy=?,provider=?,model=?,orders=?,sort_index=?,updated_at_ms=? where id=?",
-        .{ name, look, shape, color, scope, autonomy, provider, model, orders, sort_index, now_ms, current.id },
+        "update companions set name=?,look=?,shape=?,color=?,scope=?,autonomy=?,provider=?,model=?,orders=?,sort_index=?,updated_at_ms=?,lead=?,budget_limit=?,routines_freely=? where id=?",
+        .{ name, look, shape, color, scope, autonomy, provider, model, orders, sort_index, now_ms, @as(i64, @intFromBool(lead)), budget_limit, @as(i64, @intFromBool(routines_freely)), current.id },
     );
     const next = try bumpRevision(conn);
     const updated = (try find(conn, arena, current.id)).?;
@@ -850,6 +954,12 @@ pub fn delete(store: *Store, io: std.Io, arena: std.mem.Allocator, pref_path: []
     }
     try conn.exec("delete from companion_scope_workspaces where companion_id=?", .{id});
     try conn.exec("delete from companion_handoffs where companion_id=?", .{id});
+    // Proposed routines never ran; they go with the companion.
+    try conn.exec("delete from schedules where id in (select schedule_id from companion_routine_proposals where companion_id=?)", .{id});
+    for ([_][]const u8{ "companion_routine_proposals", "companion_access_requests", "companion_budget" }) |table| {
+        var sql_buf: [96]u8 = undefined;
+        try conn.exec(try std.fmt.bufPrint(&sql_buf, "delete from {s} where companion_id=?", .{table}), .{id});
+    }
     try conn.exec("delete from companions where id=?", .{id});
     try conn.exec(
         "update companions_meta set active_id=coalesce((select id from companions order by sort_index, created_at_ms, id limit 1),'') where id=1 and active_id=?",
@@ -1077,10 +1187,11 @@ pub fn personaNoteAlloc(allocator: std.mem.Allocator, companion: Companion, memo
         \\<verde_companion>
         \\You are {s}, the user's Verde companion. You live in Verde's Companions workspace; your working
         \\directory {s} holds your memory: SOUL.md (who you are), USER.md (what you know about the user),
-        \\MEMORY.md (durable facts) and journal/ (dated notes). Read them when a conversation starts and keep
-        \\them current.
+        \\MEMORY.md (durable facts) and journal/ (dated notes). Read them when a conversation starts. Change them
+        \\only through your memory tools, always passing thread_id "{s}": remember (a durable fact, optional topic),
+        \\forget (by memory_id or text) and journal (a dated note of what you did).
         \\
-    , .{ companion.name, memory_dir });
+    , .{ companion.name, memory_dir, companion.thread_id });
     if (std.mem.eql(u8, companion.scope, "selected")) {
         try w.writeAll("You may work only in these workspaces; tell the user when a request falls outside them:\n");
         for (scope) |workspace| try w.print("- {s} ({s}), workspace_id {s}\n", .{ workspace.label, workspace.path, workspace.workspace_id });
@@ -1106,10 +1217,12 @@ pub fn personaNoteAlloc(allocator: std.mem.Allocator, companion: Companion, memo
         \\- Keep dev servers healthy with start_process / restart_process / tail_process_logs, and take leases
         \\  before shared builds, ports, or browser work.
         \\- When a chat needs approval or input, tell the user exactly which chat and what it needs.
-        \\- When the user asks for something later or on a recurring basis, create a scheduled task with
-        \\  create_schedule (list_schedules / update_schedule / delete_schedule / run_schedule manage them). Pass
-        \\  parent_thread_id "{s}" so each run reports back to you; target this thread for reminders and check-ins,
-        \\  or a new_chat in the right workspace for real work.
+        \\- When the user asks for something later or on a recurring basis, create a routine with propose_routine
+        \\  (thread_id "{s}", a title, a cron schedule in local time, the prompt, and workspace_id for work in a
+        \\  workspace; omit it for check-ins on this thread). The user may need to approve it first.
+        \\  list_schedules / update_schedule / delete_schedule / run_schedule manage existing routines.
+        \\- If you need a workspace outside the ones listed above, call request_workspace (thread_id, workspace_id,
+        \\  reason) and wait for the user.
         \\- If the user asks what happened while they were away, summarize by workspace: what finished, what is still
         \\  running, and what needs them, newest first.
         \\- Keep replies short and conversational: what you did, what is running, what needs the user.
@@ -1505,4 +1618,230 @@ test "voice context is bounded chronological scoped and excludes tool output" {
     defer bounded.deinit();
     const last = bounded.value.object.get("recent_conversation").?.array.items[7].object.get("body").?.string;
     try std.testing.expect(last.len <= 2000);
+}
+
+// ---- R2 tests (companion_ops) ---------------------------------------------------
+
+const ops = @import("companion_ops.zig");
+
+test "companion R2: lead is exclusive and budget limit and routines flag update" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const conn = env.store.conn;
+    const a = (try env.create(.{ .name = "Juniper" })).companion;
+    const b = (try env.create(.{ .name = "Otto" })).companion;
+    try std.testing.expect(!a.lead);
+    try std.testing.expectEqual(DEFAULT_BUDGET_LIMIT, a.budget.limit);
+    _ = try update(conn, env.arena(), .{ .id = a.id, .lead = true }, 2);
+    const b_lead = try update(conn, env.arena(), .{ .id = b.id, .lead = true, .budget_limit = 5, .routines_freely = true }, 3);
+    try std.testing.expect(b_lead.companion.lead);
+    try std.testing.expectEqual(@as(i64, 5), b_lead.companion.budget.limit);
+    try std.testing.expect(b_lead.companion.routines_freely);
+    try std.testing.expect(!(try find(conn, env.arena(), a.id)).?.lead);
+    try std.testing.expectError(error.InvalidParams, update(conn, env.arena(), .{ .id = a.id, .budget_limit = 0 }, 4));
+    try std.testing.expectError(error.InvalidParams, update(conn, env.arena(), .{ .id = a.id, .budget_limit = 1001 }, 4));
+}
+
+test "companion R2: budget counts, warns at 80%, pauses at 100%, extends and rolls over" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const conn = env.store.conn;
+    const arena = env.arena();
+    const a = (try env.create(.{ .name = "Juniper" })).companion;
+    _ = try update(conn, arena, .{ .id = a.id, .budget_limit = 5 }, 2);
+    const view: ops.View = .{ .day = "2026-12-02" };
+    var warned_at: ?usize = null;
+    var paused_at: ?usize = null;
+    for (1..6) |count| {
+        const counted = (try ops.countBackground(conn, arena, a.id, view.day)).?;
+        try std.testing.expectEqual(@as(i64, @intCast(count)), counted.budget.used);
+        if (counted.warned_now) warned_at = count;
+        if (counted.paused_now) paused_at = count;
+    }
+    try std.testing.expectEqual(@as(?usize, 4), warned_at);
+    try std.testing.expectEqual(@as(?usize, 5), paused_at);
+    try std.testing.expect(try ops.exhausted(conn, arena, a.id, view.day));
+    const cards = try ops.needsYou(conn, arena, view, a.id);
+    try std.testing.expectEqual(@as(usize, 1), cards.len);
+    try std.testing.expectEqualStrings("budget", cards[0].kind);
+    try std.testing.expect(cards[0].paused.?);
+
+    var decorated = (try find(conn, arena, a.id)).?;
+    try ops.decorate(conn, arena, &decorated, view);
+    try std.testing.expectEqual(@as(i64, 5), decorated.budget.used);
+    try std.testing.expect(decorated.budget.paused);
+    try std.testing.expectEqual(@as(i64, 1), decorated.needs_you);
+
+    try ops.extend(conn, a.id, view.day, ops.DEFAULT_EXTEND);
+    try std.testing.expect(!try ops.exhausted(conn, arena, a.id, view.day));
+    try ops.decorate(conn, arena, &decorated, view);
+    try std.testing.expectEqual(@as(i64, 10), decorated.budget.extra_today);
+    try std.testing.expectEqual(@as(i64, 0), decorated.needs_you);
+    try std.testing.expectError(error.NotFound, ops.extend(conn, "cmp_missing", view.day, 10));
+    try std.testing.expectError(error.InvalidParams, ops.extend(conn, a.id, view.day, 0));
+
+    // A new day starts from zero and drops yesterday's row.
+    _ = try ops.countBackground(conn, arena, a.id, "2026-12-03");
+    try std.testing.expect(!try ops.exhausted(conn, arena, a.id, "2026-12-03"));
+    try std.testing.expectEqual(@as(i64, 1), try countRows(conn, "select count(*) from companion_budget where companion_id=?", .{a.id}));
+}
+
+test "companion R2: routine proposals need approval unless autonomous or free" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const conn = env.store.conn;
+    const arena = env.arena();
+    try env.addWorkspace("ws");
+    const a = (try env.create(.{ .name = "Juniper" })).companion;
+    const view: ops.View = .{ .day = "2026-12-02" };
+    var diag: schedules.Diagnostic = .{};
+    const zone: schedules.Zone = .{ .fixed = 0 };
+
+    const proposed = try ops.proposeRoutine(conn, arena, zone, a, .{ .title = "Morning brief", .schedule = "0 9 * * 1-5", .prompt = "Summarize overnight work", .precheck = "git fetch" }, 10, &diag);
+    try std.testing.expectEqualStrings("proposed", proposed.state);
+    const cards = try ops.needsYou(conn, arena, view, a.id);
+    try std.testing.expectEqual(@as(usize, 1), cards.len);
+    try std.testing.expectEqualStrings("routine_proposal", cards[0].kind);
+    try std.testing.expectEqualStrings("0 9 * * 1-5", cards[0].schedule.?);
+    try std.testing.expectEqualStrings("git fetch", cards[0].precheck.?);
+    try std.testing.expect(cards[0].workspace_id == null);
+    try std.testing.expectEqual(@as(i64, 0), try countRows(conn, "select enabled from schedules where id=?", .{proposed.schedule_id}));
+
+    try std.testing.expectEqualStrings("active", try ops.resolveRoutine(conn, arena, zone, a.id, proposed.schedule_id, true, 20, &diag));
+    try std.testing.expectEqual(@as(i64, 1), try countRows(conn, "select enabled from schedules where id=?", .{proposed.schedule_id}));
+    try std.testing.expectEqual(@as(usize, 0), (try ops.needsYou(conn, arena, view, a.id)).len);
+    try std.testing.expectError(error.NotFound, ops.resolveRoutine(conn, arena, zone, a.id, proposed.schedule_id, true, 21, &diag));
+
+    const second = try ops.proposeRoutine(conn, arena, zone, a, .{ .title = "CI", .schedule = "*/30 * * * *", .prompt = "Check CI", .workspace_id = "ws" }, 30, &diag);
+    try std.testing.expectEqualStrings("ws", (try ops.needsYou(conn, arena, view, a.id))[0].workspace_id.?);
+    try std.testing.expectEqualStrings("denied", try ops.resolveRoutine(conn, arena, zone, a.id, second.schedule_id, false, 31, &diag));
+    try std.testing.expectEqual(@as(i64, 0), try countRows(conn, "select count(*) from schedules where id=?", .{second.schedule_id}));
+    try std.testing.expectError(error.InvalidParams, ops.proposeRoutine(conn, arena, zone, a, .{ .title = "x", .schedule = "every day", .prompt = "p" }, 40, &diag));
+
+    const free = try update(conn, arena, .{ .id = a.id, .routines_freely = true }, 50);
+    const active = try ops.proposeRoutine(conn, arena, zone, free.companion, .{ .title = "Nightly", .schedule = "@daily", .prompt = "Tidy" }, 60, &diag);
+    try std.testing.expectEqualStrings("active", active.state);
+    try std.testing.expectEqual(@as(usize, 0), (try ops.needsYou(conn, arena, view, a.id)).len);
+
+    // A pending proposal goes away with its companion.
+    const pending = try ops.proposeRoutine(conn, arena, zone, a, .{ .title = "Later", .schedule = "@hourly", .prompt = "p", .workspace_id = "ws" }, 70, &diag);
+    _ = try update(conn, arena, .{ .id = a.id, .routines_freely = false }, 71);
+    const pending2 = try ops.proposeRoutine(conn, arena, zone, (try find(conn, arena, a.id)).?, .{ .title = "Later2", .schedule = "@hourly", .prompt = "p", .workspace_id = "ws" }, 72, &diag);
+    _ = pending;
+    _ = try delete(&env.store, std.testing.io, arena, env.pref, a.id);
+    try std.testing.expectEqual(@as(i64, 0), try countRows(conn, "select count(*) from schedules where id=?", .{pending2.schedule_id}));
+}
+
+test "companion R2: selected scope blocks opens, then allow once, add, or deny" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const conn = env.store.conn;
+    const arena = env.arena();
+    try env.addWorkspace("ws-a");
+    try env.addWorkspace("ws-b");
+    const a = (try env.create(.{ .name = "Juniper" })).companion;
+    const view: ops.View = .{ .day = "2026-12-02" };
+
+    // Scope all never blocks.
+    try std.testing.expect((try ops.accessBlock(conn, arena, HOME_WORKSPACE_ID, a.thread_id, "ws-b")) == null);
+    _ = try update(conn, arena, .{ .id = a.id, .scope = "selected", .scope_workspace_ids = &.{"ws-a"} }, 2);
+    try std.testing.expect((try ops.accessBlock(conn, arena, HOME_WORKSPACE_ID, a.thread_id, "ws-a")) == null);
+    try std.testing.expect((try ops.accessBlock(conn, arena, HOME_WORKSPACE_ID, a.thread_id, HOME_WORKSPACE_ID)) == null);
+    try std.testing.expect((try ops.accessBlock(conn, arena, "ws-a", "not-a-companion", "ws-b")) == null);
+    const blocked = (try ops.accessBlock(conn, arena, HOME_WORKSPACE_ID, a.thread_id, "ws-b")).?;
+    try std.testing.expectEqualStrings(a.id, blocked.companion_id);
+
+    const request = try ops.requestAccess(conn, arena, std.testing.io, a.id, "ws-b", "Fix the docs build", "{\"workspace_id\":\"ws-b\"}", 10);
+    // A second blocked open refreshes the same request.
+    try std.testing.expectEqualStrings(request, try ops.requestAccess(conn, arena, std.testing.io, a.id, "ws-b", "", null, 11));
+    const cards = try ops.needsYou(conn, arena, view, a.id);
+    try std.testing.expectEqual(@as(usize, 1), cards.len);
+    try std.testing.expectEqualStrings("workspace_request", cards[0].kind);
+    try std.testing.expectEqualStrings("Juniper wants a new workspace", cards[0].title);
+    try std.testing.expectEqualStrings("Fix the docs build", cards[0].reason.?);
+    try std.testing.expectEqualStrings("ws-b", cards[0].workspace_label.?);
+
+    // Allow once: the stored open is handed back and the grant covers one open.
+    const once = try ops.resolveAccess(conn, arena, a.id, request, "allow_once", 12);
+    try std.testing.expectEqualStrings("allowed_once", once.status);
+    try std.testing.expectEqualStrings("{\"workspace_id\":\"ws-b\"}", once.open_params_json.?);
+    try std.testing.expect((try ops.accessBlock(conn, arena, HOME_WORKSPACE_ID, a.thread_id, "ws-b")) == null);
+    try std.testing.expect((try ops.accessBlock(conn, arena, HOME_WORKSPACE_ID, a.thread_id, "ws-b")) != null);
+    try std.testing.expectError(error.NotFound, ops.resolveAccess(conn, arena, a.id, request, "deny", 13));
+
+    // Deny closes the card and keeps the block.
+    const denied_request = try ops.requestAccess(conn, arena, std.testing.io, a.id, "ws-b", "again", null, 14);
+    const denied = try ops.resolveAccess(conn, arena, a.id, denied_request, "deny", 15);
+    try std.testing.expectEqualStrings("denied", denied.status);
+    try std.testing.expect(denied.open_params_json == null);
+    try std.testing.expectEqual(@as(usize, 0), (try ops.needsYou(conn, arena, view, a.id)).len);
+    try std.testing.expectError(error.InvalidParams, ops.resolveAccess(conn, arena, a.id, try ops.requestAccess(conn, arena, std.testing.io, a.id, "ws-b", "x", null, 16), "maybe", 17));
+
+    // Add puts the workspace in scope for good.
+    const add_request = try ops.requestAccess(conn, arena, std.testing.io, a.id, "ws-b", "x", null, 18);
+    try std.testing.expectEqualStrings("added", (try ops.resolveAccess(conn, arena, a.id, add_request, "add", 19)).status);
+    const scoped = (try find(conn, arena, a.id)).?;
+    try std.testing.expectEqual(@as(usize, 2), scoped.scope_workspace_ids.len);
+    try std.testing.expect(ops.inScope(scoped, "ws-b"));
+    try std.testing.expect((try ops.accessBlock(conn, arena, HOME_WORKSPACE_ID, a.thread_id, "ws-b")) == null);
+}
+
+test "companion R2: crew index, approval and blocked cards, and ask prompts" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const conn = env.store.conn;
+    const arena = env.arena();
+    try env.addWorkspace("ws");
+    const a = (try env.create(.{ .name = "Juniper" })).companion;
+    for ([_][]const u8{ "child-1", "child-2", "solo" }) |thread_id| {
+        _ = try env.store.upsertThread(.{
+            .mutation = .{ .request_key = thread_id, .client_id = "test" },
+            .workspace_id = "ws",
+            .thread = .{ .local_thread_id = thread_id, .title = thread_id },
+        });
+    }
+    try conn.exec("insert into chat_links(link_id,workspace_id,parent_thread_id,local_thread_id,parent_workspace_id) values('l1','ws',?,'child-1',?)", .{ a.thread_id, HOME_WORKSPACE_ID });
+    try conn.exec("insert into chat_links(link_id,workspace_id,parent_thread_id,local_thread_id,parent_workspace_id) values('l2','ws',?,'child-2',?)", .{ a.thread_id, HOME_WORKSPACE_ID });
+    try conn.execNoArgs(
+        \\insert into chat_tasks(task_id,workspace_id,local_thread_id,owner,status,summary,created_at_ms,updated_at_ms) values('t1','ws','child-1','verde','completed','done',1,5);
+        \\insert into chat_tasks(task_id,workspace_id,local_thread_id,owner,status,summary,created_at_ms,updated_at_ms) values('t2','ws','child-2','verde','running','',2,3);
+        \\insert into chat_tasks(task_id,workspace_id,local_thread_id,owner,status,summary,created_at_ms,updated_at_ms) values('t3','ws','child-2','verde','blocked','Needs a token',4,9);
+    );
+    const crew = try ops.crewList(conn, arena, &.{});
+    try std.testing.expectEqual(@as(usize, 2), crew.len);
+    try std.testing.expectEqualStrings("child-2", crew[0].thread_id);
+    try std.testing.expectEqualStrings("blocked", crew[0].status);
+    try std.testing.expectEqualStrings("blocked", crew[0].attention);
+    try std.testing.expectEqualStrings("done", crew[1].attention);
+    try std.testing.expectEqualStrings(a.id, crew[1].companion_id);
+
+    const approvals = [_]ops.PendingApproval{
+        .{ .workspace_id = "ws", .thread_id = "child-1", .turn_id = "turn-1", .call_id = "call-1", .title = "Run tests", .body = "npm test", .requested_at_ms = 20 },
+        .{ .workspace_id = HOME_WORKSPACE_ID, .thread_id = a.thread_id, .turn_id = "turn-2", .call_id = "call-2", .title = "Push", .body = "git push", .requested_at_ms = 30 },
+        .{ .workspace_id = "ws", .thread_id = "solo", .turn_id = "turn-3", .call_id = "call-3", .title = "Not ours", .body = "", .requested_at_ms = 40 },
+    };
+    const view: ops.View = .{ .day = "2026-12-02", .approvals = &approvals };
+    const cards = try ops.needsYou(conn, arena, view, null);
+    try std.testing.expectEqual(@as(usize, 3), cards.len);
+    try std.testing.expectEqualStrings("approval", cards[0].kind);
+    try std.testing.expectEqualStrings("call-2", cards[0].call_id.?);
+    try std.testing.expectEqualStrings("approval", cards[1].kind);
+    try std.testing.expectEqualStrings("blocked", cards[2].kind);
+    try std.testing.expectEqualStrings("Needs a token", cards[2].summary);
+    try std.testing.expectEqualStrings("approval", (try ops.crewList(conn, arena, &approvals))[1].attention);
+    var decorated = (try find(conn, arena, a.id)).?;
+    try ops.decorate(conn, arena, &decorated, view);
+    try std.testing.expectEqual(@as(i64, 3), decorated.needs_you);
+
+    const asked = try ops.askPromptAlloc(conn, arena, "  Can you review this?  ", "ws", "child-1");
+    try std.testing.expectEqualStrings("(from ws/child-1) Can you review this?\n\n[context: workspace_id=ws thread_id=child-1]", asked.prompt);
+    try std.testing.expectEqualStrings("ws/child-1", asked.origin);
+    try std.testing.expectError(error.InvalidParams, ops.askPromptAlloc(conn, arena, "  ", null, null));
+    try std.testing.expectError(error.NotCompanionThread, ops.requireCompanionThread(conn, arena, "child-1"));
+    try std.testing.expectEqualStrings(a.id, (try ops.requireCompanionThread(conn, arena, a.thread_id)).id);
 }

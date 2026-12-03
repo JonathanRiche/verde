@@ -528,13 +528,16 @@ private fun StripItem(row: StripRow) {
 }
 
 @Composable
-private fun CompanionConversation(model: TranscriptModel, state: TranscriptState, active: CompanionEntry, threads: List<ThreadSummary>,
-    voice: CompanionVoice?, onBrain: () -> Unit, onCitation: (FileCitation) -> Unit, onOpenThread: (String) -> Unit) {
+internal fun CompanionConversation(model: TranscriptModel, state: TranscriptState, active: CompanionEntry, threads: List<ThreadSummary>,
+    voice: CompanionVoice?, onBrain: () -> Unit, onCitation: (FileCitation) -> Unit, onOpenThread: (String) -> Unit,
+    /** R2: crew pills, Remembered chips and needs-you cards among the rows (the full companion screen). */
+    inline: (List<TranscriptItem>) -> List<TranscriptItem> = { it }) {
     DisposableEffect(model) {
         model.setVisible(true)
         onDispose { model.setVisible(false) }
     }
-    val items = remember(state.thread) { state.thread?.let(::transcriptItems).orEmpty() }
+    val rows = remember(state.thread) { state.thread?.let(::transcriptItems).orEmpty() }
+    val items = inline(rows)
     val now = rememberNow(state.turn?.started_at_ms != null)
     val context = TranscriptContext(model, now, onCitation, state.turn?.started_at_ms, threads, onOpenThread)
     val name = active.name.ifBlank { "your companion" }

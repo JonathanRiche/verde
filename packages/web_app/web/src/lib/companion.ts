@@ -68,8 +68,42 @@ export interface Companion {
   workspace_id: string
   orders: string
   sort_index: number
+  /// At most one lead companion (★).
+  lead: boolean
+  /// Background turns used today against the daily limit (Revision R2.1).
+  budget: CompanionBudget
+  /// Pending needs-you cards for this companion (approvals on its thread and
+  /// crew, routine proposals, workspace requests, budget warnings).
+  needs_you: number
+  /// "May create routines freely" (skip the proposal step).
+  routines_freely: boolean
   created_at_ms: number
   updated_at_ms: number
+}
+
+export interface CompanionBudget {
+  used: number
+  limit: number
+  extra_today: number
+  /// Local day the counters belong to, e.g. "2026-12-02" ('' when unknown).
+  day: string
+  /// Routine runs are skipped until tomorrow or an extend.
+  paused: boolean
+}
+
+export const DEFAULT_BUDGET_LIMIT = 20
+
+export function parseBudget(raw: unknown): CompanionBudget {
+  const row = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
+  const num = (value: unknown, fallback: number) =>
+    typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback
+  return {
+    used: num(row.used, 0),
+    limit: num(row.limit, DEFAULT_BUDGET_LIMIT) || DEFAULT_BUDGET_LIMIT,
+    extra_today: num(row.extra_today, 0),
+    day: typeof row.day === 'string' ? row.day : '',
+    paused: row.paused === true,
+  }
 }
 
 export interface CompanionsSnapshot {
@@ -166,6 +200,10 @@ export function parseCompanion(raw: unknown): Companion | null {
     workspace_id: text(row.workspace_id),
     orders: text(row.orders),
     sort_index: int(row.sort_index),
+    lead: row.lead === true,
+    budget: parseBudget(row.budget),
+    needs_you: Math.max(0, int(row.needs_you)),
+    routines_freely: row.routines_freely === true,
     created_at_ms: int(row.created_at_ms),
     updated_at_ms: int(row.updated_at_ms),
   }
@@ -281,6 +319,9 @@ export interface CompanionPatch {
   model?: string
   orders?: string
   sort_index?: number
+  lead?: boolean
+  budget_limit?: number
+  routines_freely?: boolean
 }
 
 /// Only the fields that differ from `current` (normalized the daemon's way);
@@ -310,6 +351,9 @@ export function diffPatch(current: Companion, next: CompanionPatch): CompanionPa
     if (orders !== current.orders) patch.orders = orders
   }
   if (next.sort_index !== undefined && next.sort_index !== current.sort_index) patch.sort_index = next.sort_index
+  if (next.lead !== undefined && next.lead !== current.lead) patch.lead = next.lead
+  if (next.routines_freely !== undefined && next.routines_freely !== current.routines_freely) patch.routines_freely = next.routines_freely
+  if (next.budget_limit !== undefined && next.budget_limit !== current.budget.limit) patch.budget_limit = next.budget_limit
   return Object.keys(patch).length > 0 ? patch : null
 }
 
@@ -337,9 +381,11 @@ export async function setActiveCompanion(call: Call, id: string): Promise<{ revi
 export function applyCompanion(snapshot: CompanionsSnapshot, revision: number, companion: Companion): CompanionsSnapshot {
   if (revision && revision < snapshot.revision) return snapshot
   const exists = snapshot.companions.some((row) => row.id === companion.id)
-  const companions = exists
+  const companions = (exists
     ? snapshot.companions.map((row) => (row.id === companion.id ? companion : row))
-    : [...snapshot.companions, companion]
+    : [...snapshot.companions, companion])
+    // At most one lead: a new lead clears the others.
+    .map((row) => (companion.lead && row.id !== companion.id && row.lead ? { ...row, lead: false } : row))
   companions.sort((left, right) => left.sort_index - right.sort_index)
   return { ...snapshot, revision: Math.max(revision, snapshot.revision), companions }
 }
@@ -404,6 +450,7 @@ export interface CrewLink {
   status: string
   summary: string
   updated_at_ms: number
+  created_at_ms: number
 }
 
 export type PillTone = 'accent' | 'warning' | 'danger' | 'muted' | 'done'
@@ -456,6 +503,7 @@ export function parseCrewLinks(response: RpcEnvelope): CrewLink[] {
       status: text(row.status) || 'idle',
       summary: text(row.summary),
       updated_at_ms: typeof row.updated_at_ms === 'number' ? row.updated_at_ms : 0,
+      created_at_ms: typeof row.created_at_ms === 'number' ? row.created_at_ms : 0,
     })
   }
   return links.sort((left, right) =>

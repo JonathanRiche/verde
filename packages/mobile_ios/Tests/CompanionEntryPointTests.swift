@@ -30,17 +30,24 @@ final class CompanionEntryPointTests: XCTestCase {
 
     func testRowShowsEvenWithZeroCompanionsAndCardOnlyThen() {
         XCTAssertEqual(companionEntryVisibility(showShortcuts: true, available: true, companionCount: 0),
-                       CompanionEntryVisibility(listRow: true, homeCard: true))
+                       CompanionEntryVisibility(listRow: true, homeCard: true, tab: true))
         XCTAssertEqual(companionEntryVisibility(showShortcuts: true, available: true, companionCount: 2),
-                       CompanionEntryVisibility(listRow: true, homeCard: false))
+                       CompanionEntryVisibility(listRow: true, homeCard: false, tab: true))
         XCTAssertEqual(companionEntryVisibility(showShortcuts: true, available: true, companionCount: nil),
-                       CompanionEntryVisibility(listRow: true, homeCard: false), "no card before the list has loaded")
+                       CompanionEntryVisibility(listRow: true, homeCard: false, tab: true), "no card before the list has loaded")
     }
 
-    func testPrefOffOrNoSupportHidesRowAndCard() {
-        let hidden = CompanionEntryVisibility(listRow: false, homeCard: false)
-        XCTAssertEqual(companionEntryVisibility(showShortcuts: false, available: true, companionCount: 0), hidden)
-        XCTAssertEqual(companionEntryVisibility(showShortcuts: true, available: false, companionCount: 0), hidden)
+    func testPrefOffHidesTabAndCardButKeepsTheDrawerRow() {
+        XCTAssertEqual(companionEntryVisibility(showShortcuts: false, available: true, companionCount: 0),
+                       CompanionEntryVisibility(listRow: true, homeCard: false, tab: false), "R2.3: the drawer row and bubble remain")
+        XCTAssertEqual(companionEntryVisibility(showShortcuts: true, available: false, companionCount: 0),
+                       CompanionEntryVisibility(listRow: false, homeCard: false, tab: false))
+    }
+
+    func testNoBubbleOverTheCompanionsTab() {
+        XCTAssertFalse(floatingBubbleAllowed(tab: .companions, pathDepth: 0))
+        XCTAssertTrue(floatingBubbleAllowed(tab: .home, pathDepth: 0))
+        XCTAssertEqual(drawerFooterDestination(tab: .companions, route: nil), .companions)
     }
 
     func testCompanionsWorkspaceIsListedOnce() {

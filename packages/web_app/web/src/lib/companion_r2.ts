@@ -1,0 +1,553 @@
+/// Companions v2, Revision R2: the data behind the full companion view, the
+/// sidebar's COMPANIONS section, the "Companions here" strip, "started by"
+/// chips and @mentions. Pure helpers plus thin RPC wrappers that take an
+/// injected `call`, so everything is unit-testable without a daemon.
+///
+/// Every R2.1 method is optional: a daemon that answers `unknown_method`
+/// yields `null`, and callers fall back to data the web already has
+/// (`chat.links.list` for crew, the snapshot's approvals for Needs you,
+/// `schedule.list` for routines).
+
+import { crewStatusPill, type Companion, type CrewLink } from './companion'
+import { unwrapResult } from './live'
+import type { RpcEnvelope } from './types'
+
+type Call = (method: string, params: unknown) => Promise<RpcEnvelope>
+
+const UNKNOWN_METHOD = new Set(['unknown_method', 'method_not_found'])
+const text = (value: unknown): string => (typeof value === 'string' ? value : '')
+const num = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) ? value : 0)
+const record = (value: unknown): Record<string, unknown> =>
+  value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {}
+const failed = (response: RpcEnvelope) => Boolean(response.error) || response.ok === false
+
+/// True when the daemon does not know the method (an older daemon).
+export const isUnknownMethod = (response: RpcEnvelope): boolean => UNKNOWN_METHOD.has(response.error?.code ?? '')
+
+/// Result of an optional R2 read: `unsupported` lets the UI say so instead of
+/// showing an empty list as if it were real.
+export type R2Read<T> = { status: 'ok'; value: T } | { status: 'unsupported' } | { status: 'error'; message: string }
+
+async function read<T>(call: Call, method: string, params: unknown, parse: (result: unknown) => T): Promise<R2Read<T>> {
+  try {
+    const response = await call(method, params)
+    if (isUnknownMethod(response)) return { status: 'unsupported' }
+    if (failed(response)) return { status: 'error', message: response.error?.message ?? 'Request failed' }
+    return { status: 'ok', value: parse(unwrapResult<unknown>(response)) }
+  } catch (error) {
+    return { status: 'error', message: error instanceof Error ? error.message : 'Request failed' }
+  }
+}
+
+async function write(call: Call, method: string, params: unknown, fallback: string): Promise<void> {
+  const response = await call(method, params)
+  if (isUnknownMethod(response)) throw new Error('This needs a newer Verde. Update the app and try again.')
+  if (failed(response)) throw new Error(response.error?.message ?? fallback)
+}
+
+// ---- Crew -------------------------------------------------------------------
+
+export type CrewAttention = 'needs_you' | 'working' | 'done' | 'failed' | 'idle'
+
+export interface CrewEntry {
+  companion_id: string
+  workspace_id: string
+  thread_id: string
+  title: string
+  status: string
+  attention: CrewAttention
+  updated_at_ms: number
+  /// When the link was made, if the daemon reports it (0 otherwise).
+  created_at_ms: number
+}
+
+const ATTENTIONS: readonly CrewAttention[] = ['needs_you', 'working', 'done', 'failed', 'idle']
+
+/// Attention from a chat status (chat_links / turn status words).
+export function attentionOf(status: string): CrewAttention {
+  switch (crewStatusPill(status).tone) {
+    case 'warning': return 'needs_you'
+    case 'accent': return 'working'
+    case 'done': return 'done'
+    case 'danger': return 'failed'
+    default: return 'idle'
+  }
+}
+
+/// Status dot color per attention, matching the mockup's d-amber/green/blue.
+export const ATTENTION_DOT: Record<CrewAttention, string> = {
+  needs_you: 'var(--warning)',
+  working: 'var(--accent)',
+  done: 'var(--blue, #5aa9ff)',
+  failed: 'var(--danger)',
+  idle: 'var(--text-subtle)',
+}
+
+export const ATTENTION_LABEL: Record<CrewAttention, string> = {
+  needs_you: 'needs you',
+  working: 'working',
+  done: 'done',
+  failed: 'failed',
+  idle: 'idle',
+}
+
+export const isLive = (attention: CrewAttention) => attention === 'working' || attention === 'needs_you'
+
+/// The daemon's `attention` words (R2 daemon API) → the UI's.
+const DAEMON_ATTENTION: Record<string, CrewAttention> = {
+  approval: 'needs_you', blocked: 'needs_you', failed: 'failed', running: 'working', done: 'done', idle: 'idle',
+}
+
+export function parseCrewEntries(result: unknown): CrewEntry[] {
+  const rows = Array.isArray(record(result).crew) ? (record(result).crew as unknown[]) : []
+  const out: CrewEntry[] = []
+  for (const raw of rows) {
+    const row = record(raw)
+    const companion_id = text(row.companion_id)
+    const workspace_id = text(row.workspace_id)
+    const thread_id = text(row.thread_id)
+    if (!companion_id || !workspace_id || !thread_id) continue
+    const status = text(row.status) || 'idle'
+    const attention = DAEMON_ATTENTION[text(row.attention)] ??
+      (ATTENTIONS.includes(row.attention as CrewAttention) ? row.attention as CrewAttention : attentionOf(status))
+    out.push({
+      companion_id, workspace_id, thread_id, title: text(row.title) || 'Chat', status, attention,
+      updated_at_ms: num(row.updated_at_ms), created_at_ms: num(row.created_at_ms),
+    })
+  }
+  return out
+}
+
+/// Fallback crew rows from one companion's `chat.links.list` children.
+export function crewFromLinks(companion_id: string, links: readonly CrewLink[]): CrewEntry[] {
+  return links.map((link) => ({
+    companion_id,
+    workspace_id: link.workspace_id,
+    thread_id: link.local_thread_id,
+    title: link.title,
+    status: link.status,
+    attention: attentionOf(link.status),
+    updated_at_ms: link.updated_at_ms,
+    created_at_ms: link.created_at_ms,
+  }))
+}
+
+export const fetchCrewIndex = (call: Call) => read(call, 'companion.crew.list', {}, parseCrewEntries)
+
+/// Distinct workspaces a companion has live crew in ("Working in N workspaces").
+export function workspacesWorkingIn(crew: readonly CrewEntry[], companion_id: string): string[] {
+  const ids = new Set<string>()
+  for (const row of crew) if (row.companion_id === companion_id && isLive(row.attention)) ids.add(row.workspace_id)
+  return [...ids]
+}
+
+/// "CREW BY WORKSPACE": one group per workspace, most urgent first inside.
+export function crewByWorkspace(crew: readonly CrewEntry[]): Array<{ workspace_id: string; rows: CrewEntry[] }> {
+  const groups = new Map<string, CrewEntry[]>()
+  for (const row of crew) {
+    const list = groups.get(row.workspace_id) ?? []
+    list.push(row)
+    groups.set(row.workspace_id, list)
+  }
+  const rank = (row: CrewEntry) => ATTENTIONS.indexOf(row.attention)
+  return [...groups.entries()].map(([workspace_id, rows]) => ({
+    workspace_id,
+    rows: rows.sort((a, b) => rank(a) - rank(b) || b.updated_at_ms - a.updated_at_ms),
+  }))
+}
+
+/// The crew row for a chat, i.e. which companion started it.
+export function startedBy(crew: readonly CrewEntry[], workspace_id: string, thread_id: string | null | undefined): CrewEntry | null {
+  if (!thread_id) return null
+  return crew.find((row) => row.workspace_id === workspace_id && row.thread_id === thread_id) ?? null
+}
+
+/// Can this companion work in that workspace?
+export const inScope = (companion: Pick<Companion, 'scope' | 'scope_workspace_ids'>, workspace_id: string) =>
+  companion.scope !== 'selected' || companion.scope_workspace_ids.includes(workspace_id)
+
+/// The "Companions here" strip for one workspace.
+export function companionsHere(companions: readonly Companion[], crew: readonly CrewEntry[], workspace_id: string): {
+  here: Array<{ companion: Companion; chats: number; live: boolean }>
+  limited: Array<{ companion: Companion; workspace_ids: string[] }>
+} {
+  const here: Array<{ companion: Companion; chats: number; live: boolean }> = []
+  const limited: Array<{ companion: Companion; workspace_ids: string[] }> = []
+  for (const companion of companions) {
+    const rows = crew.filter((row) => row.companion_id === companion.id && row.workspace_id === workspace_id)
+    if (rows.length > 0) here.push({ companion, chats: rows.length, live: rows.some((row) => isLive(row.attention)) })
+    else if (!inScope(companion, workspace_id)) limited.push({ companion, workspace_ids: companion.scope_workspace_ids })
+  }
+  return { here, limited }
+}
+
+// ---- @mentions ----------------------------------------------------------------
+
+export interface MentionToken { start: number; end: number; query: string }
+
+/// An `@word` being typed at the caret (start of text or after whitespace).
+export function mentionAtCaret(draft: string, caret: number): MentionToken | null {
+  const before = draft.slice(0, caret)
+  const match = /(^|\s)@([^\s@]*)$/.exec(before)
+  if (!match) return null
+  const start = before.length - match[2]!.length - 1
+  return { start, end: caret, query: match[2]! }
+}
+
+export interface MentionCandidate {
+  companion: Companion
+  note: string
+  disabled: boolean
+}
+
+/// Companions offered for `@query` in a chat: started-this-chat first, then
+/// in-scope ones; companions that cannot work in this workspace are greyed.
+export function mentionCandidates(
+  companions: readonly Companion[],
+  query: string,
+  context: { workspace_id: string; started_by?: string | null; labelOf?: (id: string) => string | undefined },
+): MentionCandidate[] {
+  const needle = query.trim().toLowerCase()
+  const rows = companions
+    .filter((companion) => !needle || companion.name.toLowerCase().includes(needle))
+    .map((companion) => {
+      const allowed = inScope(companion, context.workspace_id)
+      const note = companion.id === context.started_by
+        ? 'started this chat'
+        : !allowed ? 'not in this workspace'
+          : companion.scope === 'all' ? 'All workspaces'
+            : companion.scope_workspace_ids.length === 1
+              ? (context.labelOf?.(companion.scope_workspace_ids[0]!) ?? '1 workspace')
+              : `${companion.scope_workspace_ids.length} workspaces`
+      return { companion, note, disabled: !allowed }
+    })
+  const order = (row: MentionCandidate) => (row.companion.id === context.started_by ? 0 : row.disabled ? 2 : 1)
+  return rows.sort((a, b) => order(a) - order(b) || Number(b.companion.name.toLowerCase().startsWith(needle)) - Number(a.companion.name.toLowerCase().startsWith(needle)))
+}
+
+/// Replaces the `@query` token with `@Name `.
+export function acceptMention(draft: string, token: MentionToken, name: string): { draft: string; caret: number } {
+  const insert = `@${name} `
+  const next = draft.slice(0, token.start) + insert + draft.slice(token.end).replace(/^\s+/, '')
+  return { draft: next, caret: token.start + insert.length }
+}
+
+/// A message that starts with `@Name` is a question for that companion.
+/// Longest name wins, so "@Kai Two" beats "@Kai".
+export function parseAsk(draft: string, companions: readonly Companion[]): { companion: Companion; text: string } | null {
+  const trimmed = draft.trimStart()
+  if (!trimmed.startsWith('@')) return null
+  const body = trimmed.slice(1)
+  const lower = body.toLowerCase()
+  const match = [...companions]
+    .sort((a, b) => b.name.length - a.name.length)
+    .find((companion) => {
+      const name = companion.name.toLowerCase()
+      return lower.startsWith(name) && (body.length === name.length || /[\s,:]/.test(body[name.length]!))
+    })
+  if (!match) return null
+  const rest = body.slice(match.name.length).replace(/^[\s,:]+/, '').trim()
+  return rest ? { companion: match, text: rest } : null
+}
+
+export async function askCompanion(call: Call, id: string, text: string, context: { workspace_id: string; thread_id: string }) {
+  return write(call, 'companion.ask', { id, text, context }, 'Could not ask the companion')
+}
+
+// ---- Needs you --------------------------------------------------------------------
+
+export type NeedsKind = 'approval' | 'routine_proposal' | 'workspace_request' | 'budget' | 'blocked'
+
+export interface NeedsCard {
+  kind: NeedsKind
+  key: string
+  companion_id: string
+  title: string
+  body: string
+  meta: string
+  workspace_id: string
+  thread_id: string
+  approval_id: string
+  request_id: string
+  schedule_id: string
+  /// `approval` cards resolve with `chat.turn.approve { turn_id, call_id }`.
+  turn_id: string
+  call_id: string
+}
+
+const NEEDS_KINDS: readonly NeedsKind[] = ['approval', 'routine_proposal', 'workspace_request', 'budget', 'blocked']
+
+export function parseNeedsCards(result: unknown): NeedsCard[] {
+  const root = record(result)
+  const rows = Array.isArray(root.cards) ? root.cards : Array.isArray(root.needs_you) ? root.needs_you : Array.isArray(root.items) ? root.items : []
+  const out: NeedsCard[] = []
+  for (const [index, raw] of (rows as unknown[]).entries()) {
+    const row = record(raw)
+    const kind = NEEDS_KINDS.includes(row.kind as NeedsKind) ? row.kind as NeedsKind : null
+    if (!kind) continue
+    const request_id = text(row.request_id)
+    const schedule_id = text(row.schedule_id)
+    const approval_id = text(row.approval_id)
+    const budget = kind === 'budget' && typeof row.used === 'number' && typeof row.limit === 'number'
+      ? `${row.used}/${row.limit} background turns today${row.paused === true ? ' · routines paused' : ''}`
+      : ''
+    out.push({
+      kind,
+      key: text(row.id) || request_id || schedule_id || approval_id || `${kind}-${index}`,
+      companion_id: text(row.companion_id),
+      title: text(row.title),
+      body: text(row.summary) || text(row.body) || text(row.prompt) || budget,
+      meta: text(row.reason) || text(row.meta) || text(row.detail) || (kind === 'routine_proposal' ? text(row.schedule) : ''),
+      workspace_id: text(row.workspace_id),
+      thread_id: text(row.thread_id),
+      approval_id,
+      request_id,
+      schedule_id,
+      turn_id: text(row.turn_id),
+      call_id: text(row.call_id),
+    })
+  }
+  return out
+}
+
+export const fetchNeeds = (call: Call, id?: string) =>
+  read(call, 'companion.needs_you.list', id ? { id } : {}, parseNeedsCards)
+
+/// Answers an approval card directly (no pane needed).
+export const answerApproval = (call: Call, turn_id: string, call_id: string, decision: 'approve' | 'deny') =>
+  write(call, 'chat.turn.approve', { turn_id, call_id, decision }, 'Could not answer the approval')
+
+export const resolveAccess = (call: Call, id: string, request_id: string, action: 'allow_once' | 'add' | 'deny') =>
+  write(call, 'companion.access.resolve', { id, request_id, action }, 'Could not answer the request')
+
+export const resolveRoutine = (call: Call, id: string, schedule_id: string, approve: boolean) =>
+  write(call, 'companion.routine.resolve', { id, schedule_id, approve }, 'Could not answer the proposal')
+
+export const extendBudget = (call: Call, id: string, amount = 10) =>
+  write(call, 'companion.budget.extend', { id, amount }, 'Could not extend the budget')
+
+// ---- Activity ---------------------------------------------------------------------
+
+export interface ActivityEvent {
+  ts_ms: number
+  kind: string
+  summary: string
+  thread_id: string
+  workspace_id: string
+  outcome: string
+}
+
+export function parseActivity(result: unknown): ActivityEvent[] {
+  const rows = Array.isArray(record(result).events) ? (record(result).events as unknown[]) : []
+  return rows.map((raw) => {
+    const row = record(raw)
+    return {
+      ts_ms: num(row.ts_ms),
+      kind: text(row.kind),
+      summary: text(row.summary),
+      thread_id: text(row.thread_id),
+      workspace_id: text(row.workspace_id),
+      outcome: text(row.outcome),
+    }
+  }).filter((row) => row.summary || row.kind).sort((a, b) => b.ts_ms - a.ts_ms)
+}
+
+export const fetchActivity = (call: Call, id: string, limit = 100) =>
+  read(call, 'companion.activity.list', { id, limit }, parseActivity)
+
+const ACTIVITY_LABELS: Record<string, string> = {
+  chat_opened: 'Opened a crew chat',
+  crew_result: 'Crew result',
+  routine_run: 'Routine ran',
+  approval_requested: 'Asked for approval',
+  approval_resolved: 'Approval answered',
+  wake: 'Woke up',
+  error: 'Error',
+}
+export const activityLabel = (kind: string) => ACTIVITY_LABELS[kind] ?? (kind ? kind.replace(/_/g, ' ') : 'Event')
+
+// ---- Memory ---------------------------------------------------------------------
+
+export type MemoryFile = 'soul' | 'user' | 'memory' | `topics/${string}`
+
+export interface CompanionMemory {
+  soul: string
+  user: string
+  memory: string
+  topics: Array<{ name: string; body: string }>
+  journal: Array<{ date: string; body: string }>
+}
+
+export function parseMemory(result: unknown): CompanionMemory {
+  const root = record(result)
+  const list = (value: unknown, key: 'name' | 'date') => (Array.isArray(value) ? value : [])
+    .map((raw) => ({ [key]: text(record(raw)[key]), body: text(record(raw).body) }))
+    .filter((row) => row[key])
+  return {
+    soul: text(root.soul),
+    user: text(root.user),
+    memory: text(root.memory),
+    topics: list(root.topics, 'name') as Array<{ name: string; body: string }>,
+    journal: list(root.journal, 'date') as Array<{ date: string; body: string }>,
+  }
+}
+
+export const MEMORY_MAX_BYTES = 64 * 1024
+
+/// Remembered entries in a memory file: `- <text> <!-- mem:<id> -->` lines.
+export function rememberedEntries(body: string): Array<{ memory_id: string; text: string }> {
+  const out: Array<{ memory_id: string; text: string }> = []
+  for (const line of body.split('\n')) {
+    const match = /^\s*-\s+(.*?)\s*<!--\s*mem:([0-9a-f]{6,32})\s*-->\s*$/i.exec(line)
+    if (match) out.push({ memory_id: match[2]!.toLowerCase(), text: match[1]! })
+  }
+  return out
+}
+
+/// Memory text for display, without the `<!-- mem:… -->` markers.
+export const stripMemoryMarkers = (body: string) => body.replace(/\s*<!--\s*mem:[0-9a-f]{6,32}\s*-->/gi, '')
+
+export const fetchMemory = (call: Call, id: string) => read(call, 'companion.memory.read', { id }, parseMemory)
+export const writeMemory = (call: Call, id: string, file: MemoryFile, body: string) =>
+  write(call, 'companion.memory.write', { id, file, body }, 'Could not save memory')
+export const undoMemory = (call: Call, id: string, memory_id: string) =>
+  write(call, 'companion.memory.undo', { id, memory_id }, 'Could not undo')
+
+// ---- Routines (schedule.*) ------------------------------------------------------
+
+export interface Routine {
+  id: string
+  name: string
+  prompt: string
+  enabled: boolean
+  /// 'proposed' while waiting for the user's approval (R2.1 propose_routine).
+  state: string
+  next_run_ms: number
+  last_run_ms: number
+  last_status: string
+  run_count: number
+  repeat: string
+}
+
+function repeatLabel(raw: unknown): string {
+  const row = record(raw)
+  switch (row.kind) {
+    case 'once': return 'Once'
+    case 'interval': {
+      const minutes = num(row.every_minutes)
+      return minutes % 60 === 0 ? `Every ${minutes / 60 === 1 ? 'hour' : `${minutes / 60} hours`}` : `Every ${minutes} min`
+    }
+    case 'daily': return `Daily at ${text(row.time)}`
+    case 'cron': return text(row.expr) || 'Custom'
+    default: return text(row.cron) || ''
+  }
+}
+
+/// A companion's routines from `schedule.list`: those reporting to its thread,
+/// targeting it, or created by it.
+export function companionRoutines(result: unknown, companion: Pick<Companion, 'id' | 'thread_id'>): Routine[] {
+  const rows = Array.isArray(record(result).schedules) ? (record(result).schedules as unknown[]) : []
+  const out: Routine[] = []
+  for (const raw of rows) {
+    const row = record(raw)
+    const target = record(row.target)
+    const mine = (companion.thread_id && (row.parent_thread_id === companion.thread_id || target.thread_id === companion.thread_id)) ||
+      text(row.companion_id) === companion.id || text(row.created_by).includes(companion.id)
+    if (!mine) continue
+    out.push({
+      id: text(row.id),
+      name: text(row.name) || text(row.title) || 'Routine',
+      prompt: text(row.prompt),
+      enabled: row.enabled !== false,
+      state: text(row.state) || (row.proposed === true ? 'proposed' : ''),
+      next_run_ms: num(row.next_run_ms),
+      last_run_ms: num(row.last_run_ms),
+      last_status: text(row.last_status),
+      run_count: num(row.run_count),
+      repeat: repeatLabel(row.repeat) || text(row.schedule),
+    })
+  }
+  return out
+}
+
+export const fetchRoutines = (call: Call, companion: Pick<Companion, 'id' | 'thread_id'>) =>
+  read(call, 'schedule.list', {}, (result) => companionRoutines(result, companion))
+export const setRoutineEnabled = (call: Call, id: string, enabled: boolean) =>
+  write(call, 'schedule.update', { id, enabled }, 'Could not update the routine')
+export const runRoutine = (call: Call, id: string) => write(call, 'schedule.run', { id }, 'Could not run the routine')
+
+/// The NEXT UP card: the soonest enabled, non-proposed routine.
+export function nextUp(routines: readonly Routine[]): Routine | null {
+  return routines
+    .filter((row) => row.enabled && row.state !== 'proposed' && row.next_run_ms > 0)
+    .sort((a, b) => a.next_run_ms - b.next_run_ms)[0] ?? null
+}
+
+// ---- Budget meter -----------------------------------------------------------------
+
+/// "8/20" plus the bar fill (0..1) and its tone.
+export function budgetMeter(budget: { used: number; limit: number; extra_today: number }): { label: string; fill: number; tone: 'ok' | 'warn' | 'full' } {
+  const limit = Math.max(1, budget.limit + budget.extra_today)
+  const fill = Math.min(1, budget.used / limit)
+  return { label: `${budget.used}/${limit}`, fill, tone: fill >= 1 ? 'full' : fill >= 0.8 ? 'warn' : 'ok' }
+}
+
+/// Relative time for activity and routine rows ("3m ago", "in 2h").
+export function relativeTime(ms: number, now = Date.now()): string {
+  if (!ms) return ''
+  const delta = ms - now
+  const abs = Math.abs(delta)
+  const unit = abs < 60_000 ? 'now' : abs < 3_600_000 ? `${Math.round(abs / 60_000)}m` : abs < 86_400_000 ? `${Math.round(abs / 3_600_000)}h` : `${Math.round(abs / 86_400_000)}d`
+  if (unit === 'now') return 'just now'
+  return delta > 0 ? `in ${unit}` : `${unit} ago`
+}
+
+// ---- Inline transcript items (crew cards, "Remembered" chips) ---------------------
+
+/// Places time-stamped extras among transcript items: each extra goes before the
+/// first item that is newer than it. An item without a time (a streaming row)
+/// takes the previous item's time, so it stays with its turn.
+export function interleaveByTime<I, E extends { ts_ms: number }>(
+  items: readonly I[],
+  extras: readonly E[],
+  timeOf: (item: I) => number | null | undefined,
+): Array<{ item: I } | { extra: E }> {
+  const pending = [...extras].sort((a, b) => a.ts_ms - b.ts_ms)
+  const out: Array<{ item: I } | { extra: E }> = []
+  let next = 0
+  let last = Number.NEGATIVE_INFINITY
+  for (const item of items) {
+    const time = timeOf(item)
+    if (typeof time === 'number' && time > 0) last = Math.max(last, time)
+    while (next < pending.length && pending[next]!.ts_ms < last) out.push({ extra: pending[next++]! })
+    out.push({ item })
+  }
+  while (next < pending.length) out.push({ extra: pending[next++]! })
+  return out
+}
+
+/// When a crew chat started: the activity `chat_opened` event, else the link's
+/// creation time, else its last update.
+export function crewStartedAt(entry: CrewEntry, events: readonly ActivityEvent[]): number {
+  const opened = events.find((event) => event.kind === 'chat_opened' && event.thread_id === entry.thread_id &&
+    (!event.workspace_id || event.workspace_id === entry.workspace_id))
+  return opened?.ts_ms || entry.created_at_ms || entry.updated_at_ms
+}
+
+/// A `remember` tool call in the transcript → the remembered text and its id.
+export function rememberedFromMessage(message: { role: string; author: string; body: string; tool_call_status?: string | null }):
+  { memory_id: string; text: string; topic: string } | null {
+  if (message.role !== 'system') return null
+  if (message.tool_call_status === 'failed') return null
+  const header = `${message.author}\n${message.body.slice(0, 200)}`.toLowerCase()
+  if (!/remember/.test(header)) return null
+  const id = /"memory_id"\s*:\s*"([0-9a-f]{6,32})"/i.exec(message.body)
+  if (!id) return null
+  const text = /"text"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(message.body)
+  const topic = /"topic"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(message.body)
+  const decode = (raw: string | undefined) => {
+    if (!raw) return ''
+    try { return JSON.parse(`"${raw}"`) as string } catch { return raw }
+  }
+  return { memory_id: id[1]!.toLowerCase(), text: decode(text?.[1]), topic: decode(topic?.[1]) }
+}

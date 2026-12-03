@@ -32,6 +32,8 @@ struct TranscriptScreen: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            // R2.3: a chat a companion started names it and leads back to it.
+            CompanionStartedByBar(workspaceID: workspaceID, threadID: threadID)
             if let model {
                 HStack(spacing: 0) {
                     TranscriptBody(model: model, browse: browse, onHosts: onHosts, onAgents: { agentsOpen = true })
@@ -333,6 +335,8 @@ private struct TranscriptList: View {
     @State private var showLatest = false
     @Environment(\.compactChat) private var compact
     @Environment(\.adaptive) private var adaptive
+    /// R2: crew pills, approval cards and Remembered chips between a companion's messages.
+    @Environment(\.companionTranscriptExtras) private var extras
 
     /// Changes whenever the bottom of the transcript grows (new row, streaming delta, turn state).
     private func tailKey(_ items: [TranscriptItem]) -> String {
@@ -387,6 +391,7 @@ private struct TranscriptList: View {
 
     @ViewBuilder private func rows(_ items: [TranscriptItem], lazy: Bool) -> some View {
         PageHeader(page: page, loadOlder: { model.loadOlder(force: true) }).id(headerID)
+        let windows: [(from: Int64?, until: Int64?)?] = extras == nil ? [] : transcriptInsertWindows(items.map(transcriptItemTime))
         ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
             TranscriptRow(item: item, model: model, turnStartedAt: turn?.started_at_ms)
                 .frame(maxWidth: (compact ? nil : transcriptRowCap(item, tier: adaptive.tier)) ?? .infinity, alignment: .leading)
@@ -398,6 +403,10 @@ private struct TranscriptList: View {
                     if case .approval = item { cardVisible = true }
                 }
                 .onDisappear { if case .approval = item { cardVisible = false } }
+            if let extras, index < windows.count, let window = windows[index],
+               let extra = extras.after(item, window.from, window.until) {
+                extra.frame(maxWidth: .infinity, alignment: .leading).id("x:" + item.id)
+            }
         }
         // The background bar's room sits above the bottom marker, so "scroll to the bottom" leaves
         // the last row clear of the bar (I14-1).

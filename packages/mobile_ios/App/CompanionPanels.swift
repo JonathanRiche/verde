@@ -1,0 +1,222 @@
+import SwiftUI
+import UIKit
+
+/*
+ * R2 panel pieces (mockup v3 §4 right panel, §6 tabs): needs-you cards with their actions, activity
+ * rows and the memory editor. Card text and memory bodies are user content: selectable, never logged.
+ */
+
+/// The buttons a card offers, in order (pure, for tests and VoiceOver).
+func companionCardActions(_ card: CompanionNeedsYouCard, name: String) -> [String] {
+    switch card.cardKind {
+    case .approval?: return ["Approve", "Deny"] + (card.thread_id.isEmpty ? [] : ["Open"])
+    case .workspaceRequest?: return ["Allow once", "Add to \(name)'s workspaces", "Deny"]
+    case .routineProposal?: return ["Approve", "Deny"]
+    case .budget?: return ["Add 10"]
+    case .blocked?, nil: return card.thread_id.isEmpty ? [] : ["Open"]
+    }
+}
+
+/// The card's heading.
+func companionCardTitle(_ card: CompanionNeedsYouCard, name: String) -> String {
+    switch card.cardKind {
+    case .approval?: return card.title.isEmpty ? "Approval needed" : card.title
+    case .workspaceRequest?: return "\(name) wants a new workspace" + (card.workspace_label.isEmpty ? "" : ": " + card.workspace_label)
+    case .routineProposal?: return "Proposed routine" + (card.title.isEmpty ? "" : ": " + card.title)
+    case .budget?: return "\(name) used \(card.used) of \(card.limit) background turns today" + (card.paused ? " · routines paused" : "")
+    case .blocked?, nil: return card.title.isEmpty ? "Needs your input" : card.title
+    }
+}
+
+/// One needs-you card with its actions.
+struct CompanionNeedsYouCardView: View {
+    let card: CompanionNeedsYouCard
+    let name: String
+    let model: CompanionModel
+    let open: (BrowseRoute) -> Void
+    var report: (String?) -> Void = { _ in }
+    @State private var working = false
+
+    private var companionID: String { card.companion_id.isEmpty ? (model.active?.id ?? "") : card.companion_id }
+
+    private var tint: Color {
+        switch card.cardKind {
+        case .budget?: return card.paused ? VerdeTheme.danger : VerdeTheme.warning
+        case .blocked?: return VerdeTheme.danger
+        default: return VerdeTheme.warning
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(companionCardTitle(card, name: name)).font(VerdeTheme.ui(14, bold: true)).textSelection(.enabled)
+            let detail = [card.summary, card.reason, card.schedule.isEmpty ? "" : "Schedule: " + card.schedule, card.prompt]
+                .filter { !$0.isEmpty }
+            ForEach(Array(detail.enumerated()), id: \.offset) { _, line in
+                Text(line).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted).lineLimit(6).textSelection(.enabled)
+            }
+            if card.cardKind == .budget {
+                ProgressView(value: card.limit > 0 ? min(1, Double(card.used) / Double(card.limit)) : 0).tint(tint)
+                    .accessibilityLabel("Budget used")
+            }
+            HStack(spacing: 8) { actions }
+                .disabled(working)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(VerdeTheme.alternate, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(tint.opacity(0.6)))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("companion-needs-card")
+    }
+
+    @ViewBuilder private var actions: some View {
+        switch card.cardKind {
+        case .approval?:
+            button("Approve", primary: true) { await model.decide(card, .approve) }
+            button("Deny") { await model.decide(card, .deny) }
+            if !card.thread_id.isEmpty { openButton }
+        case .workspaceRequest?:
+            button("Allow once", primary: true) { await model.resolveAccess(companionID, requestID: card.request_id, action: .allowOnce) }
+            button("Add to \(name)'s workspaces") { await model.resolveAccess(companionID, requestID: card.request_id, action: .add) }
+            button("Deny") { await model.resolveAccess(companionID, requestID: card.request_id, action: .deny) }
+        case .routineProposal?:
+            button("Approve", primary: true) { await model.resolveRoutine(companionID, scheduleID: card.schedule_id, approve: true) }
+            button("Deny") { await model.resolveRoutine(companionID, scheduleID: card.schedule_id, approve: false) }
+        case .budget?:
+            button("Add 10", primary: true) { await model.extendBudget(companionID) }
+        case .blocked?, nil:
+            if !card.thread_id.isEmpty { openButton }
+        }
+    }
+
+    private var openButton: some View {
+        Button("Open") { open(.thread(workspace: card.workspace_id, thread: card.thread_id)) }
+            .buttonStyle(TonalButtonStyle(fullWidth: false))
+            .accessibilityHint("Opens the chat.")
+    }
+
+    private func button(_ title: String, primary: Bool = false, _ action: @escaping () async -> String?) -> some View {
+        Button(title) {
+            Task {
+                working = true
+                let error = await action()
+                working = false
+                report(error)
+            }
+        }
+        .modifier(CardButtonStyle(primary: primary))
+    }
+}
+
+private struct CardButtonStyle: ViewModifier {
+    let primary: Bool
+    func body(content: Content) -> some View {
+        if primary { content.buttonStyle(PrimaryButtonStyle(fullWidth: false, horizontalPadding: 12)) }
+        else { content.buttonStyle(TonalButtonStyle(fullWidth: false)) }
+    }
+}
+
+/// One activity event: what happened, when, and its chat when it has one.
+struct CompanionActivityRow: View {
+    let event: CompanionActivityEvent
+    let workspace: String?
+    let open: () -> Void
+
+    private var icon: String {
+        switch event.kind {
+        case "wake": return "sun.max"
+        case "chat_opened": return "bubble.left.and.bubble.right"
+        case "crew_result": return "checkmark.circle"
+        case "routine_run": return "clock"
+        case "approval_requested", "approval_resolved": return "hand.raised"
+        case "error": return "exclamationmark.triangle"
+        default: return "circle"
+        }
+    }
+
+    var body: some View {
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let detail = rowSubtitle([workspace, event.outcome.isEmpty ? nil : event.outcome.replacingOccurrences(of: "_", with: " "),
+                                  event.ts_ms > 0 ? agoLabel(event.ts_ms, now) : nil])
+        let content = HStack(alignment: .top, spacing: 10) {
+            Image(systemName: icon).frame(width: 20).foregroundStyle(event.kind == "error" ? VerdeTheme.danger : VerdeTheme.muted)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(event.summary.isEmpty ? event.kind : event.summary).font(VerdeTheme.ui(13)).lineLimit(3)
+                if let detail { Text(detail).font(VerdeTheme.ui(11)).foregroundStyle(VerdeTheme.subtle) }
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(minHeight: 44)
+        if event.thread_id.isEmpty || event.workspace_id.isEmpty {
+            content.textSelection(.enabled).accessibilityElement(children: .combine)
+        } else {
+            Button(action: open) { content.contentShape(Rectangle()) }
+                .buttonStyle(.plain)
+                .accessibilityElement(children: .combine)
+                .accessibilityHint("Opens the chat.")
+                .contextMenu { Button("Copy") { UIPasteboard.general.string = event.summary } }
+        }
+    }
+}
+
+/// A memory file being edited.
+struct CompanionMemoryFile: Identifiable, Equatable {
+    var file: String
+    var title: String
+    var body: String
+    var id: String { file }
+}
+
+/// Read and edit one memory file (`companion.memory.write`, at most 64 KB).
+struct CompanionMemoryEditor: View {
+    let model: CompanionModel
+    let companionID: String
+    let file: CompanionMemoryFile
+    @State private var text = ""
+    @State private var saving = false
+    @State private var error: String?
+    @Environment(\.dismiss) private var dismiss
+
+    static let limit = 64 * 1024
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                if let error {
+                    Text(error).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.warning).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(12)
+                }
+                TextEditor(text: $text).font(VerdeTheme.mono(13)).padding(.horizontal, 8)
+                    .accessibilityLabel(file.title)
+                    .accessibilityIdentifier("companion-memory-editor")
+                Text("\(text.utf8.count / 1024) of 64 KB").font(VerdeTheme.ui(11)).foregroundStyle(VerdeTheme.subtle)
+                    .frame(maxWidth: .infinity, alignment: .trailing).padding(8)
+            }
+            .background(VerdeTheme.background)
+            .navigationTitle(file.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { BarButton("Cancel") { dismiss() }.keyboardShortcut(.cancelAction) }
+                ToolbarItem(placement: .confirmationAction) {
+                    BarButton("Save", bold: true) { Task { await save() } }
+                        .keyboardShortcut("s", modifiers: .command)
+                        .disabled(saving || text == file.body || text.utf8.count > Self.limit)
+                }
+            }
+            .onAppear { text = file.body }
+        }
+        .tint(VerdeTheme.accent)
+    }
+
+    private func save() async {
+        saving = true
+        defer { saving = false }
+        error = await model.writeMemory(companionID, file: file.file, body: text)
+        if error == nil {
+            _ = await model.perform(.memoryRefresh, ["id": .string(companionID)])
+            dismiss()
+        }
+    }
+}

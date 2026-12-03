@@ -14,6 +14,8 @@ const rpc = @import("rpc.zig");
 const p = @import("projection.zig");
 const clone = @import("state_clone.zig");
 const add = @import("chat_catalogs.zig").append;
+/// R2 side panels (activity, memory, needs-you, crew index) and their actions.
+pub const panels = @import("companion_panels.zig");
 const A = std.mem.Allocator;
 const V = std.json.Value;
 const E = h.ApiError;
@@ -73,7 +75,27 @@ pub const Companion = struct {
     sort_index: i64 = 0,
     created_at_ms: i64 = 0,
     updated_at_ms: i64 = 0,
+    /// R2: at most one lead (★); setting it clears the others.
+    lead: bool = false,
+    /// R2: background turns today against the daily limit (always present).
+    budget: Budget = .{},
+    /// R2: pending approvals, routine proposals, workspace requests and budget warnings.
+    needs_you: i64 = 0,
+    /// R2: "may create routines freely" (proposals skip the needs-you card).
+    routines_freely: bool = false,
 };
+/// Background-turn budget for the local `day` (`YYYY-MM-DD`): routine runs pause at
+/// `used >= limit + extra_today`; the platform warns from 80%.
+pub const Budget = struct {
+    used: i64 = 0,
+    limit: i64 = DEFAULT_BUDGET_LIMIT,
+    extra_today: i64 = 0,
+    day: []const u8 = "",
+    /// Routine runs are skipped until the next day or an extend.
+    paused: bool = false,
+};
+pub const DEFAULT_BUDGET_LIMIT = 20;
+pub const MAX_BUDGET_LIMIT = 1000;
 
 /// The latest `companion_brain_switch`: `pending` until the daemon answers, then `briefing`
 /// (the outgoing brain writes a handoff brief) or `switched`, or `failed` with `error_code`.
@@ -190,7 +212,7 @@ const SaveJob = struct {
     rpc_id: ?u64 = null,
     registering: bool = false,
 };
-const Op = struct {
+pub const Op = struct {
     rpc_id: u64,
     intent_id: []const u8,
     /// The intent tag.
@@ -209,15 +231,18 @@ pub const State = struct {
     ops: []const Op = &.{},
     crew_id: ?u64 = null,
     crew_intent: []const u8 = "",
+    /// A `companions` change arrived: re-read a loaded crew too.
+    crew_dirty: bool = false,
     brain_id: ?u64 = null,
     /// The switch's companion and target provider, to notice when it has taken effect.
     brain_companion: []const u8 = "",
     brain_provider: []const u8 = "",
+    panels: panels.State = .{},
 };
 
 const tags = [_][]const u8{ "companion_refresh", "companion_create", "companion_update", "companion_delete", "companion_set_active", "companion_new_conversation", "companion_crew_refresh", "companion_transcript_save", "companion_brain_switch" };
-const read: rpc.Options = .{ .mutation = false, .intent_id = "@companion" };
-const write: rpc.Options = .{ .intent_id = "@companion" };
+pub const read: rpc.Options = .{ .mutation = false, .intent_id = "@companion" };
+pub const write: rpc.Options = .{ .intent_id = "@companion" };
 
 /// `companion_create` fields; enum-like values are strings so a bad one gets
 /// the contract's error code rather than a decode failure.
@@ -248,6 +273,12 @@ pub const Update = struct {
     model: ?[]const u8 = null,
     orders: ?[]const u8 = null,
     sort_index: ?i64 = null,
+    /// R2: `true` makes it the only lead; `false` clears it.
+    lead: ?bool = null,
+    /// R2: 1..1000 background turns per day.
+    budget_limit: ?i64 = null,
+    /// R2: let the companion create routines without a proposal card.
+    routines_freely: ?bool = null,
 };
 const Id = struct { id: []const u8 };
 const Crewing = struct { workspace_id: []const u8, thread_id: []const u8 };
@@ -307,13 +338,14 @@ pub fn colorOf(a: A, value: []const u8) E![]const u8 {
 
 pub fn owns(tag: []const u8) bool {
     for (tags) |t| if (eq(t, tag)) return true;
-    return false;
+    return panels.owns(tag);
 }
 
 pub fn receiptFields(context: []const u8) ?[]const u8 {
     if (eq(context, "companion_refresh")) return "";
     if (eq(context, "companion_create")) return "name look shape color autonomy provider model orders";
-    if (eq(context, "companion_update")) return "id revision name look shape color scope scope_workspace_ids autonomy provider model orders sort_index";
+    if (eq(context, "companion_update")) return "id revision name look shape color scope scope_workspace_ids autonomy provider model orders sort_index lead budget_limit routines_freely";
+    if (panels.receiptFields(context)) |fields| return fields;
     if (eq(context, "companion_delete") or eq(context, "companion_set_active") or eq(context, "companion_new_conversation")) return "id";
     if (eq(context, "companion_crew_refresh")) return "workspace_id thread_id";
     if (eq(context, "companion_brain_switch")) return "companion_id provider model brief";
@@ -323,6 +355,7 @@ pub fn receiptFields(context: []const u8) ?[]const u8 {
 }
 
 pub fn validate(a: A, tag: []const u8, event: V) E!void {
+    if (panels.owns(tag)) return panels.validate(a, tag, event);
     if (eq(tag, "companion_create")) {
         _ = try h.decode(Create, a, event);
     } else if (eq(tag, "companion_update")) {
@@ -352,6 +385,7 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!void {
     if (eq(tag, "companion_transcript_save")) return transcriptSave(tx, id, event);
     if (eq(tag, "companion_brain_switch")) return brainSwitch(tx, id, event);
     if (eq(tag, "companion_crew_refresh")) return crewRefresh(tx, id, event);
+    if (panels.owns(tag)) return panels.intent(tx, tag, id, event);
     if (!scoped(&tx.state, "chat:write")) return receipt(tx, id, "failed", failure("insufficient_scope", "This phone can't change companions on this host."));
     if (!s.view.supported) return receipt(tx, id, "failed", failure("unsupported", "Update verde on the computer to use companions."));
     if (s.ops.len >= MAX_OPS) return receipt(tx, id, "failed", failure("busy", "Still saving earlier changes. Try again shortly."));
@@ -392,6 +426,8 @@ pub fn pump(tx: *h.Transaction) E!void {
             try transcriptStep(tx, result);
         } else if (s.brain_id != null and s.brain_id.? == result.id) {
             brainSwitched(tx, result);
+        } else if (try panels.readResult(tx, result)) {
+            // A side-panel read.
         } else for (s.ops, 0..) |op, i| if (op.rpc_id == result.id) {
             const rest = try a.alloc(Op, s.ops.len - 1);
             @memcpy(rest[0..i], s.ops[0..i]);
@@ -403,6 +439,7 @@ pub fn pump(tx: *h.Transaction) E!void {
         };
     }
     try relistIfDirty(tx);
+    try panels.relistIfDirty(tx);
     settleBrainSwitch(tx);
 }
 
@@ -410,19 +447,22 @@ pub fn pump(tx: *h.Transaction) E!void {
 /// mutation). Called by the sync feed; the next pump re-reads a loaded list.
 pub fn topicChanged(tx: *h.Transaction) void {
     tx.state.companion.dirty = true;
+    tx.state.companion.crew_dirty = true;
+    panels.topicChanged(tx);
 }
 
 /// Signing out or forgetting the host drops the companions, crew and queued transcript saves.
 pub fn observe(tx: *h.Transaction) void {
     if (tx.state.auth.credential != null) return;
     const s = &tx.state.companion;
-    if (s.view.loaded or s.view.crew.links.len > 0 or s.list_id != null or s.ops.len > 0 or s.crew_id != null or s.saves.len > 0 or s.dirty) {
+    if (s.view.loaded or s.view.crew.links.len > 0 or panels.active(s) or s.list_id != null or s.ops.len > 0 or s.crew_id != null or s.saves.len > 0 or s.dirty) {
         tx.state.companion = .{};
         tx.changed = true;
     }
 }
 
 pub fn query(a: A, state: *const h.State, selector: []const u8) E!?V {
+    if (try panels.query(a, state, selector)) |view| return view;
     if (eq(selector, "companion_catalog")) return try h.parseLimit(a, try h.encode(a, catalog), h.MAX_HTTP_INPUT);
     if (!eq(selector, "companion")) return null;
     var view = state.companion.view;
@@ -442,9 +482,10 @@ pub fn query(a: A, state: *const h.State, selector: []const u8) E!?V {
 }
 
 pub fn scopes(a: A, before: *const h.State, after: *const h.State, host_changed: bool) E![]const []const u8 {
-    _ = a;
-    if (host_changed or !clone.equal(View, before.companion.view, after.companion.view)) return &.{"companion"};
-    return &.{};
+    var out: []const []const u8 = &.{};
+    if (host_changed or !clone.equal(View, before.companion.view, after.companion.view)) try add([]const u8, a, &out, "companion");
+    try panels.scopes(a, before, after, host_changed, &out);
+    return out;
 }
 
 // ---- Mutations ----
@@ -514,10 +555,16 @@ fn update(tx: *h.Transaction, id: []const u8, event: V) E!void {
     if (r.model) |v| try params.put(a, "model", .{ .string = v });
     if (r.orders) |v| try params.put(a, "orders", .{ .string = v });
     if (r.sort_index) |v| try params.put(a, "sort_index", .{ .integer = v });
+    if (r.lead) |v| try params.put(a, "lead", .{ .bool = v });
+    if (r.routines_freely) |v| try params.put(a, "routines_freely", .{ .bool = v });
+    if (r.budget_limit) |v| {
+        if (v < 1 or v > MAX_BUDGET_LIMIT) return receipt(tx, id, "failed", failure("invalid_params", "Use a daily budget between 1 and 1000."));
+        try params.put(a, "budget_limit", .{ .integer = v });
+    }
     try started(tx, id, "companion_update", r.id, try rpc.request(tx, "companion.update", V{ .object = params }, write));
 }
 
-fn started(tx: *h.Transaction, intent_id: []const u8, tag: []const u8, companion_id: []const u8, rpc_id: u64) E!void {
+pub fn started(tx: *h.Transaction, intent_id: []const u8, tag: []const u8, companion_id: []const u8, rpc_id: u64) E!void {
     try add(Op, tx.allocator(), &tx.state.companion.ops, .{ .rpc_id = rpc_id, .intent_id = intent_id, .kind = tag, .companion_id = companion_id });
     try syncBusy(tx);
     receipt(tx, intent_id, "pending", null);
@@ -526,6 +573,7 @@ fn started(tx: *h.Transaction, intent_id: []const u8, tag: []const u8, companion
 fn mutated(tx: *h.Transaction, op: Op, result: rpc.Result) E!void {
     const s = &tx.state.companion;
     const a = tx.allocator();
+    if (panels.owns(op.kind)) return panels.mutated(tx, op, result);
     if (result.@"error") |e| {
         const err = named(e);
         if (unsupported(e)) s.view.supported = false;
@@ -548,6 +596,7 @@ fn mutated(tx: *h.Transaction, op: Op, result: rpc.Result) E!void {
         s.view.active_id = if (active == .string) active.string else op.companion_id;
     } else if (try parseCompanion(a, p.get(v, "companion"), "")) |c| {
         try upsertRow(tx, c);
+        if (c.lead) try clearOtherLeads(tx, c.id);
         if (eq(op.kind, "companion_create")) s.view.last_created = .{ .intent_id = op.intent_id, .companion_id = c.id };
     } else {
         // Accepted but unreadable: re-read rather than guess.
@@ -573,7 +622,7 @@ fn removeRow(tx: *h.Transaction, companion_id: []const u8) void {
 }
 
 /// Shows a confirmed write at once, in the daemon's order.
-fn upsertRow(tx: *h.Transaction, c: Companion) E!void {
+pub fn upsertRow(tx: *h.Transaction, c: Companion) E!void {
     const s = &tx.state.companion;
     const rows = try tx.allocator().alloc(Companion, s.view.companions.len + 1);
     var n: usize = 0;
@@ -619,6 +668,16 @@ fn requestList(tx: *h.Transaction, intent_id: []const u8) E!void {
 /// the platform has loaded is kept live; an unread one waits for its first refresh.
 fn relistIfDirty(tx: *h.Transaction) E!void {
     const s = &tx.state.companion;
+    if (s.crew_dirty and s.crew_id == null) {
+        if (!s.view.crew.loaded) {
+            s.crew_dirty = false;
+        } else if (online(&tx.state) and scoped(&tx.state, "chat:read")) {
+            s.crew_dirty = false;
+            s.view.crew.loading = true;
+            s.crew_id = try rpc.request(tx, "chat.links.list", .{ .workspace_id = s.view.crew.workspace_id, .parent_thread_id = s.view.crew.thread_id }, read);
+            tx.changed = true;
+        }
+    }
     if (!s.dirty or s.list_id != null) return;
     if (!s.view.loaded) {
         s.dirty = false;
@@ -698,7 +757,32 @@ pub fn parseCompanion(a: A, v: V, workspace_id: []const u8) E!?Companion {
         .sort_index = p.num(p.get(v, "sort_index")) orelse 0,
         .created_at_ms = p.num(p.get(v, "created_at_ms")) orelse 0,
         .updated_at_ms = p.num(p.get(v, "updated_at_ms")) orelse 0,
+        .lead = p.yes(p.get(v, "lead")),
+        .budget = parseBudget(p.get(v, "budget")),
+        .needs_you = @max(0, p.num(p.get(v, "needs_you")) orelse 0),
+        .routines_freely = p.yes(p.get(v, "routines_freely")),
     };
+}
+
+fn parseBudget(v: V) Budget {
+    const limit = p.num(p.get(v, "limit")) orelse DEFAULT_BUDGET_LIMIT;
+    return .{
+        .used = @max(0, p.num(p.get(v, "used")) orelse 0),
+        .limit = if (limit > 0) limit else DEFAULT_BUDGET_LIMIT,
+        .extra_today = @max(0, p.num(p.get(v, "extra_today")) orelse 0),
+        .day = p.s(v, "day"),
+        .paused = p.yes(p.get(v, "paused")),
+    };
+}
+
+/// A confirmed lead clears the others locally, as the daemon does.
+fn clearOtherLeads(tx: *h.Transaction, lead_id: []const u8) E!void {
+    const s = &tx.state.companion;
+    const rows = try tx.allocator().dupe(Companion, s.view.companions);
+    for (rows) |*row| if (!eq(row.id, lead_id)) {
+        row.lead = false;
+    };
+    s.view.companions = rows;
 }
 
 // ---- Crew ----
@@ -816,7 +900,7 @@ fn activeOf(view: View) ?Companion {
     return if (view.companions.len > 0) view.companions[0] else null;
 }
 
-fn find(list: []const Companion, id: []const u8) ?Companion {
+pub fn find(list: []const Companion, id: []const u8) ?Companion {
     if (id.len == 0) return null;
     for (list) |c| if (eq(c.id, id)) return c;
     return null;
@@ -958,21 +1042,21 @@ fn invalidBrain(autonomy: ?[]const u8, provider: ?[]const u8, model: ?[]const u8
     return null;
 }
 
-fn blank(v: []const u8) bool {
+pub fn blank(v: []const u8) bool {
     return std.mem.trim(u8, v, " \t\r\n").len == 0;
 }
 
-fn clean(v: []const u8) bool {
+pub fn clean(v: []const u8) bool {
     for (v) |c| if (c < 0x20 or c == 0x7f) return false;
     return true;
 }
 
-fn ref(id: []const u8) bool {
+pub fn ref(id: []const u8) bool {
     if (id.len == 0 or id.len > 256) return false;
     return clean(id);
 }
 
-fn unsupported(e: h.LocalError) bool {
+pub fn unsupported(e: h.LocalError) bool {
     const code = e.rpc_code orelse e.code;
     // `forbidden`: an older remote gateway whose allowlist predates these methods.
     return eq(code, "method_not_found") or eq(code, "unknown_method") or eq(code, "scope_denied") or eq(code, "forbidden");
@@ -980,7 +1064,7 @@ fn unsupported(e: h.LocalError) bool {
 
 /// Daemon codes the platform acts on become the local code; messages never
 /// carry host text.
-fn named(e: h.LocalError) h.LocalError {
+pub fn named(e: h.LocalError) h.LocalError {
     const code = e.rpc_code orelse e.code;
     var out: h.LocalError = .{ .domain = "companion", .code = code, .message = "The host couldn't update companions.", .retryable = e.retryable, .delivery = e.delivery, .rpc_code = e.rpc_code };
     if (eq(code, "stale_revision") or eq(code, "conflict")) {
@@ -1007,11 +1091,11 @@ fn named(e: h.LocalError) h.LocalError {
     return out;
 }
 
-fn failure(code: []const u8, message: []const u8) h.LocalError {
+pub fn failure(code: []const u8, message: []const u8) h.LocalError {
     return .{ .domain = "companion", .code = code, .message = message };
 }
 
-fn receipt(tx: *h.Transaction, id: []const u8, state: []const u8, err: ?h.LocalError) void {
+pub fn receipt(tx: *h.Transaction, id: []const u8, state: []const u8, err: ?h.LocalError) void {
     if (id.len == 0) return;
     for (@constCast(tx.state.receipts)) |*r| if (eq(r.operation.intent_id, id)) {
         r.operation.state = state;
@@ -1020,12 +1104,12 @@ fn receipt(tx: *h.Transaction, id: []const u8, state: []const u8, err: ?h.LocalE
     tx.changed = true;
 }
 
-fn scoped(s: *const h.State, name: []const u8) bool {
+pub fn scoped(s: *const h.State, name: []const u8) bool {
     const credential = s.auth.credential orelse return false;
     for (credential.scopes) |scope| if (eq(scope, name)) return true;
     return false;
 }
 
-fn online(s: *const h.State) bool {
+pub fn online(s: *const h.State) bool {
     return s.lifecycle == .foreground and s.network_available and s.rpc.phase == .ready and s.rpc.bearer != null;
 }

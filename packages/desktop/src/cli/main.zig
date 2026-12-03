@@ -5467,6 +5467,7 @@ fn mcpToolsList(allocator: std.mem.Allocator, out: output.Output, id_value: std.
     try writeMcpTypedTool(&s, "create_schedule", "Create a scheduled task that runs a prompt later or repeatedly, for example a reminder in an hour, a daily 09:00 CI check on weekdays, or a check every 2 hours. Use it whenever the user asks for something later or on a recurring basis instead of waiting yourself. Each run sends the prompt as a user turn, either into an existing chat (target kind thread) or into a fresh chat opened in a workspace (target kind new_chat). Pass your own Verde thread id as parent_thread_id so new chats a run opens report their results back to you. Times are the desktop host's local time. Works with no GUI running.", &SCHEDULE_CREATE_MCP_INPUTS);
     try writeMcpTypedTool(&s, "update_schedule", "Change a scheduled task by id. Only the fields you pass change; changing repeat or enabled recomputes the next run from now. Set enabled false to pause a task without deleting it.", &SCHEDULE_UPDATE_MCP_INPUTS);
     try writeMcpTypedTool(&s, "delete_schedule", "Delete a scheduled task by id. Chats its earlier runs created are kept.", &SCHEDULE_ID_MCP_INPUTS);
+    try writeMcpCompanionTools(&s);
     try writeMcpTypedTool(&s, "run_schedule", "Run a scheduled task now without waiting for its next time. Its regular schedule is unchanged, except that a one-time task is used up. Returns the schedule, the thread_id the prompt went to, and the turn_id when a turn started. A busy target chat gets the prompt as a queued follow-up (status queued), never an error.", &SCHEDULE_ID_MCP_INPUTS);
     try writeMcpTool(&s, "list_surfaces", "List registered live terminal control surfaces. Use list_panes for ordinary Verde terminal panes.");
     try writeMcpTool(&s, "inspect_surface", "Inspect one Verde terminal surface.");
@@ -5939,6 +5940,52 @@ fn writeMcpTypedTool(s: *std.json.Stringify, name: []const u8, description: []co
     try s.endObject();
 }
 
+const COMPANION_THREAD_INPUT: McpToolInput = .{ .name = "thread_id", .type_name = "string", .description = "Your own Verde thread id (the companion's thread). These tools work only on a companion's own thread.", .required = true };
+
+/// Companion-only tools (contract R2). The MCP server cannot see its caller,
+/// so the companion passes its own thread id and the daemon checks it.
+fn writeMcpCompanionTools(s: *std.json.Stringify) !void {
+    try writeMcpTypedTool(s, "remember", "Companions only: remember a durable fact in your MEMORY.md (or a topic file). Keep it to one short line. The user sees a Remembered chip with Undo. Returns memory_id.", &.{
+        COMPANION_THREAD_INPUT,
+        .{ .name = "text", .type_name = "string", .description = "The fact, one line, at most 1024 bytes.", .required = true },
+        .{ .name = "topic", .type_name = "string", .description = "Optional topic file name ([a-z0-9_-], up to 64 chars), e.g. preferences." },
+    });
+    try writeMcpTypedTool(s, "forget", "Companions only: remove a remembered fact by memory_id, or the first entry matching text.", &.{
+        COMPANION_THREAD_INPUT,
+        .{ .name = "memory_id", .type_name = "string", .description = "memory_id from remember." },
+        .{ .name = "text", .type_name = "string", .description = "Text of the entry to forget when the id is unknown." },
+    });
+    try writeMcpTypedTool(s, "journal", "Companions only: append a short dated note to today's journal page (what you did, decided, or learned).", &.{
+        COMPANION_THREAD_INPUT,
+        .{ .name = "text", .type_name = "string", .description = "The note, one line.", .required = true },
+    });
+    try writeMcpTypedTool(s, "propose_routine", "Companions only: create a recurring routine. Unless your autonomy is autonomous or the user lets you create routines freely, it waits for the user's approval (a Needs-you card). Without workspace_id each run prompts your own thread; with it, each run opens a new chat there that reports back to you.", &.{
+        COMPANION_THREAD_INPUT,
+        .{ .name = "title", .type_name = "string", .description = "Short routine name.", .required = true },
+        .{ .name = "schedule", .type_name = "string", .description = "Cron in the host's local time: \"M H * * *\", \"M H * * 1-5\", \"*/N * * * *\" (N >= 5), \"0 */N * * *\", @hourly or @daily.", .required = true },
+        .{ .name = "prompt", .type_name = "string", .description = "What each run should do.", .required = true },
+        .{ .name = "workspace_id", .type_name = "string", .description = "Optional workspace for the work (must be in your scope)." },
+        .{ .name = "precheck", .type_name = "string", .description = "Optional shell check shown to the user with the proposal." },
+    });
+    try writeMcpTypedTool(s, "request_workspace", "Companions only: ask the user to let you work in a workspace outside your selected scope. The user answers on a Needs-you card (allow once, add, or deny).", &.{
+        COMPANION_THREAD_INPUT,
+        .{ .name = "workspace_id", .type_name = "string", .description = "The workspace you need.", .required = true },
+        .{ .name = "reason", .type_name = "string", .description = "Why, in one sentence.", .required = true },
+    });
+}
+
+fn mcpCompanionMethod(tool_name: []const u8) ?[]const u8 {
+    const pairs = [_][2][]const u8{
+        .{ "remember", "companion.memory.remember" },
+        .{ "forget", "companion.memory.forget" },
+        .{ "journal", "companion.journal.append" },
+        .{ "propose_routine", "companion.routine.propose" },
+        .{ "request_workspace", "companion.access.request" },
+    };
+    for (pairs) |pair| if (std.mem.eql(u8, tool_name, pair[0])) return pair[1];
+    return null;
+}
+
 fn mcpScheduleMethod(tool_name: []const u8) ?[]const u8 {
     const pairs = [_][2][]const u8{
         .{ "list_schedules", schedules.METHOD_LIST },
@@ -6247,6 +6294,12 @@ fn mcpToolsCall(
     }
     if (mcpScheduleMethod(tool_name)) |method| {
         const response = mcpScheduleCallAlloc(allocator, io, method, arguments) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
+        defer allocator.free(response);
+        return try mcpToolTextResult(allocator, out, id_value, response, tool_name);
+    }
+    if (mcpCompanionMethod(tool_name)) |method| {
+        // The tool fields are the RPC fields; the daemon validates them.
+        const response = chatDaemonCallEnvelopeAlloc(allocator, io, method, if (arguments == .object) arguments else std.json.Value{ .object = .empty }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
         defer allocator.free(response);
         return try mcpToolTextResult(allocator, out, id_value, response, tool_name);
     }
@@ -9104,7 +9157,8 @@ fn mcpUnavailableCapability(tool_name: []const u8) ?McpUnavailableCapability {
         std.mem.eql(u8, tool_name, "list_linked_chats") or
         std.mem.eql(u8, tool_name, "clear_linked_chats") or
         std.mem.eql(u8, tool_name, "read_chat_thread") or
-        mcpScheduleMethod(tool_name) != null)
+        mcpScheduleMethod(tool_name) != null or
+        mcpCompanionMethod(tool_name) != null)
     {
         return mcpChatUnavailableCapability();
     }

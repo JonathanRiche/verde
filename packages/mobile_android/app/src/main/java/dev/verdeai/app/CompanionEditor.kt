@@ -16,6 +16,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import kotlinx.coroutines.launch
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -152,22 +155,44 @@ private fun CreateCompanion(companion: CompanionModel, manage: ManageModel, stat
     var autonomy by rememberSaveable { mutableStateOf(Autonomy.Steady) }
     var provider by rememberSaveable { mutableStateOf("") }
     var model by rememberSaveable { mutableStateOf("") }
+    /** null = All workspaces; otherwise the selected workspace ids, applied after create. */
+    var scopeIds by remember { mutableStateOf<List<String>?>(null) }
+    var choosingScope by rememberSaveable { mutableStateOf(false) }
     val enabled = state.canEdit
     val problem = companionNameProblem(name, companions)
     val spec = AvatarSpec(look, shape, color)
     val prefs = companionArtPrefs()
 
-    Column(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-        CompanionAvatar(spec, CompanionState.Thinking, size = 110.dp, badges = false,
-            description = companionAvatarLabel(cleanCompanionName(name), AvatarLook.of(look), CompanionState.Idle))
-        Text("Look: ${appearanceCaption(spec, prefs.matchThemeColors)}", Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodySmall,
-            color = VerdeColors.Subtle)
+    // R2.3: a swipe carousel of looks with the live preview on top; the thumbnails below and the
+    // previous/next buttons (keyboard, TalkBack) move the same pager.
+    val looks = AvatarLook.entries
+    val pager = androidx.compose.foundation.pager.rememberPagerState(initialPage = looks.indexOf(AvatarLook.of(look)).coerceAtLeast(0)) { looks.size }
+    val pagerScope = rememberCoroutineScope()
+    LaunchedEffect(pager.currentPage) {
+        val picked = looks[pager.currentPage].id
+        if (picked != look) {
+            look = picked
+            if (!edited) name = suggestedName(companions, AvatarLook.of(picked).label)
+        }
     }
-    VerdeSection("Pick a look")
-    LookRow(spec, enabled) { picked ->
-        look = picked
-        if (!edited) name = suggestedName(companions, AvatarLook.of(picked).label)
+    fun goTo(page: Int) { pagerScope.launch { pager.animateScrollToPage(page.coerceIn(0, looks.size - 1)) } }
+    Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        IconButton(onClick = { goTo(pager.currentPage - 1) }, enabled = pager.currentPage > 0, modifier = Modifier.named("Previous look")) {
+            Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, null)
+        }
+        androidx.compose.foundation.pager.HorizontalPager(pager, Modifier.weight(1f).height(124.dp).testTag("companion-look-carousel")) { page ->
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CompanionAvatar(spec.copy(look = looks[page].id), CompanionState.Thinking, size = 110.dp, badges = false,
+                    description = companionAvatarLabel(cleanCompanionName(name), looks[page], CompanionState.Idle))
+            }
+        }
+        IconButton(onClick = { goTo(pager.currentPage + 1) }, enabled = pager.currentPage < looks.size - 1, modifier = Modifier.named("Next look")) {
+            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null)
+        }
     }
+    Text("Look: ${AvatarLook.of(look).label} \u00b7 swipe for more", Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 4.dp),
+        style = MaterialTheme.typography.bodySmall, color = VerdeColors.Subtle, textAlign = TextAlign.Center)
+    LookRow(spec, enabled) { picked -> goTo(looks.indexOf(AvatarLook.of(picked))) }
     // R1: appearance inline. Shape (Cubby only), then Color; the preview above follows both.
     if (AvatarLook.of(look) == AvatarLook.Cubby) {
         VerdeSection("Shape")
@@ -190,8 +215,20 @@ private fun CreateCompanion(companion: CompanionModel, manage: ManageModel, stat
     }
     BrainPicker(manage, browse, provider, model, enabled) { p, m -> provider = p; model = m }
     AutonomyPicker(autonomy, enabled) { autonomy = it }
-    Text("Works across all your workspaces, including new ones. Change it later in Edit.", Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-        style = MaterialTheme.typography.bodySmall, color = VerdeColors.Subtle)
+    // "↔ Works across: All workspaces ▾": create always starts as `all`; Only selected is applied right after.
+    val reach = browse.workspaces?.items.orEmpty().filter { it.workspace_id != COMPANIONS_WORKSPACE_ID }
+    Row(Modifier.testTag("companion-create-scope").fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 16.dp, vertical = 4.dp)
+        .clip(RoundedCornerShape(10.dp)).border(1.dp, VerdeColors.Border, RoundedCornerShape(10.dp))
+        .clickable(enabled = enabled, role = Role.Button, onClickLabel = "Change where it works") { choosingScope = true }
+        .nameOnly("Works across: ${scopeChoiceText(scopeIds, reach)}").padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text("\u2194 Works across: ${scopeChoiceText(scopeIds, reach)}", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+        Text("\u25be", color = VerdeColors.Subtle)
+    }
+    if (choosingScope) ScopeDialog(scopeIds?.let { ids -> CompanionEntry("", "", scope = CompanionScope.`selected`, scope_workspace_ids = ids, budget = CompanionBudget()) },
+        reach, onDismiss = { choosingScope = false }) { patch ->
+        choosingScope = false
+        scopeIds = if (patch.scope == "selected") patch.scopeWorkspaceIds else null
+    }
     state.saveError?.let { Text(it, Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error) }
     if (!state.canEdit && !state.saving) Text("Connect to the host to create companions.", Modifier.padding(horizontal = 16.dp), color = VerdeColors.Muted)
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.End) {
@@ -199,7 +236,11 @@ private fun CreateCompanion(companion: CompanionModel, manage: ManageModel, stat
         val clean = cleanCompanionName(name)
         Button(onClick = {
             companion.create(CompanionDraft(name = clean, look = look, shape = shape, color = color, autonomy = autonomy.wire.name,
-                provider = provider, model = model)) { onDone() }
+                provider = provider, model = model)) { id ->
+                val ids = scopeIds
+                if (id != null && ids != null) companion.update(id, CompanionPatch(scope = "selected", scopeWorkspaceIds = ids))
+                onDone()
+            }
         }, enabled = enabled && problem == null && provider.isNotEmpty() && model.isNotEmpty(), shape = MaterialTheme.shapes.small,
             modifier = Modifier.testTag("companion-create")) {
             Text(if (state.saving) "Creating…" else "Meet ${clean.ifEmpty { "your companion" }}")
@@ -261,6 +302,8 @@ private fun EditCompanion(companion: CompanionModel, state: CompanionUiState, br
     var name by rememberSaveable { mutableStateOf(active.name) }
     var orders by rememberSaveable { mutableStateOf(active.orders) }
     var autonomy by rememberSaveable { mutableStateOf(Autonomy.of(active.autonomy)) }
+    var budgetLimit by rememberSaveable { mutableStateOf(active.budget.limit) }
+    var routinesFreely by rememberSaveable { mutableStateOf(active.routines_freely) }
     var appearance by rememberSaveable { mutableStateOf(false) }
     var choosingScope by rememberSaveable { mutableStateOf(false) }
     val enabled = state.canEdit
@@ -292,6 +335,18 @@ private fun EditCompanion(companion: CompanionModel, state: CompanionUiState, br
         ScopeRow("Only selected…", if (all) null else scopeLabel(active), !all, enabled, "companion-scope-selected") { choosingScope = true }
     }
     AutonomyPicker(autonomy, enabled) { autonomy = it }
+    VerdeSection("Budget")
+    BudgetLimitRow(budgetLimit, enabled) { budgetLimit = it }
+    Row(Modifier.testTag("companion-routines-freely").fillMaxWidth().heightIn(min = 56.dp)
+        .toggleable(routinesFreely, enabled = enabled, role = Role.Switch) { routinesFreely = it }
+        .nameOnly("May create routines freely, ${cleanCompanionName(name).ifEmpty { "Your companion" }} adds routines without asking first.")
+        .padding(horizontal = 16.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+            Text("May create routines freely", style = MaterialTheme.typography.bodyLarge)
+            Text("Off: each proposed routine waits for your approval in Needs you.", style = MaterialTheme.typography.bodySmall, color = VerdeColors.Subtle)
+        }
+        Switch(checked = routinesFreely, onCheckedChange = null, enabled = enabled)
+    }
     VerdeSection("Standing orders")
     OutlinedTextField(orders, onValueChange = { orders = clipUtf8(it, MAX_COMPANION_ORDERS_BYTES) }, enabled = enabled,
         minLines = 3, maxLines = 8, placeholder = { Text("Always run the tests before calling work done.") },
@@ -315,7 +370,8 @@ private fun EditCompanion(companion: CompanionModel, state: CompanionUiState, br
         TextButton(onClick = onRemove, enabled = enabled) { Text("Delete", color = MaterialTheme.colorScheme.error) }
         Spacer(Modifier.weight(1f))
         Button(onClick = {
-            companion.update(active.id, CompanionPatch(name = cleanCompanionName(name), orders = cleanOrders(orders), autonomy = autonomy.wire.name), onSaved = onDone)
+            companion.update(active.id, CompanionPatch(name = cleanCompanionName(name), orders = cleanOrders(orders), autonomy = autonomy.wire.name,
+                budgetLimit = budgetLimit, routinesFreely = routinesFreely), onSaved = onDone)
         }, enabled = enabled && problem == null, shape = MaterialTheme.shapes.small) {
             Text(if (state.saving) "Saving…" else "Save")
         }
@@ -484,6 +540,13 @@ private fun ColorChoices(color: String, matchTheme: Boolean, reset: Boolean = tr
     if (reset) TextButton(onClick = { onPick("auto") }, modifier = Modifier.testTag("color-reset")) { Text("Reset to default (Auto)") }
 }
 
+/** "All workspaces" or the selected names ("verde, cloud" / "3 workspaces"). */
+internal fun scopeChoiceText(ids: List<String>?, workspaces: List<Workspace>): String {
+    if (ids == null) return "All workspaces"
+    val names = ids.mapNotNull { id -> workspaces.find { it.workspace_id == id }?.label }
+    return if (names.size in 1..2) names.joinToString(", ") else "${ids.size} workspaces"
+}
+
 /** Create's look picker: one scrolling row, Cubby first. */
 @Composable
 private fun LookRow(spec: AvatarSpec, enabled: Boolean, onPick: (String) -> Unit) {
@@ -499,5 +562,24 @@ private fun LookRow(spec: AvatarSpec, enabled: Boolean, onPick: (String) -> Unit
                 Text(look.label, style = MaterialTheme.typography.labelMedium)
             }
         }
+    }
+}
+
+/** The daily background-turn limit (routines and wake-ups; the user's own messages don't count), 1..1000. */
+internal fun budgetStep(limit: Long, up: Boolean): Long = when {
+    up -> (if (limit < 5) limit + 1 else limit + 5).coerceAtMost(1000)
+    else -> (if (limit <= 5) limit - 1 else limit - 5).coerceAtLeast(1)
+}
+
+@Composable
+private fun BudgetLimitRow(limit: Long, enabled: Boolean, onChange: (Long) -> Unit) {
+    Row(Modifier.testTag("companion-budget-limit").fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Background turns per day: $limit", style = MaterialTheme.typography.bodyLarge)
+            Text("Routines and wake-ups count; your messages don't. Routines pause at the limit.", style = MaterialTheme.typography.bodySmall,
+                color = VerdeColors.Subtle)
+        }
+        IconButton(onClick = { onChange(budgetStep(limit, up = false)) }, enabled = enabled && limit > 1, modifier = Modifier.named("Lower the daily limit")) { Text("\u2212") }
+        IconButton(onClick = { onChange(budgetStep(limit, up = true)) }, enabled = enabled && limit < 1000, modifier = Modifier.named("Raise the daily limit")) { Text("+") }
     }
 }

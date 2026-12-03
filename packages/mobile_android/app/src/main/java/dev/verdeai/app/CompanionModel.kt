@@ -183,6 +183,12 @@ internal fun defaultModel(chat: ManageNewChat?, provider: String): String? {
     return chat.selection.model?.takeIf { m -> models.isEmpty() || models.any { it.id == m } } ?: models.firstOrNull { it.enabled }?.id
 }
 
+/** Records that [companionId] was asked from (ws, thread); one chip per companion per chat. */
+internal fun askedAdding(asked: Map<String, List<String>>, workspaceId: String, threadId: String, companionId: String): Map<String, List<String>> {
+    val key = workspaceId + "\u001f" + threadId
+    return asked + (key to (asked[key].orEmpty().filter { it != companionId } + companionId))
+}
+
 /** "All workspaces" or "3 workspaces" (Works across). */
 internal fun scopeLabel(entry: CompanionEntry): String = when {
     entry.scope != CompanionScope.`selected` -> "All workspaces"
@@ -440,6 +446,10 @@ internal data class CompanionPatch(
     val name: String? = null, val look: String? = null, val shape: String? = null, val color: String? = null,
     val scope: String? = null, val scopeWorkspaceIds: List<String>? = null, val autonomy: String? = null,
     val provider: String? = null, val model: String? = null, val orders: String? = null, val sortIndex: Long? = null,
+    /** R2: true makes it the lead (the daemon clears the others). */
+    val lead: Boolean? = null, val budgetLimit: Long? = null,
+    /** R2: "may create routines freely" (proposals skip the approval card). */
+    val routinesFreely: Boolean? = null,
 ) {
     /** Only the fields that differ from [entry]; null when nothing changes. */
     fun against(entry: CompanionEntry): CompanionPatch? {
@@ -449,7 +459,9 @@ internal data class CompanionPatch(
             scope = scope?.takeIf { it != entry.scope.name },
             scopeWorkspaceIds = scopeWorkspaceIds?.takeIf { it.toSet() != entry.scope_workspace_ids.toSet() || (scope ?: entry.scope.name) != entry.scope.name },
             autonomy = autonomy?.takeIf { it != entry.autonomy.name }, provider = provider?.takeIf { it != entry.provider },
-            model = model?.takeIf { it != entry.model }, orders = orders?.takeIf { it != entry.orders }, sortIndex = sortIndex?.takeIf { it != entry.sort_index })
+            model = model?.takeIf { it != entry.model }, orders = orders?.takeIf { it != entry.orders }, sortIndex = sortIndex?.takeIf { it != entry.sort_index },
+            lead = lead?.takeIf { it != entry.lead }, budgetLimit = budgetLimit?.takeIf { it != entry.budget.limit },
+            routinesFreely = routinesFreely?.takeIf { it != entry.routines_freely })
         return p.takeIf { it != CompanionPatch() }
     }
 }
@@ -464,7 +476,7 @@ internal data class CompanionDraft(
  * One host's companions: reads the `companion` selector (kept live by the core) and sends one
  * intent per change, settling it through `operations`.
  */
-internal class CompanionSession(private val core: CompanionCore, scope: CoroutineScope) {
+internal class CompanionSession(private val core: CompanionCore, private val scope: CoroutineScope) {
     private val mutableView = MutableStateFlow<CompanionView?>(null)
     val view = mutableView.asStateFlow()
     private val saving = Mutex()
@@ -529,7 +541,8 @@ internal class CompanionSession(private val core: CompanionCore, scope: Coroutin
         return mutate { n, w, rid -> EventCompanionUpdate(now_ms = n, wall_time_ms = w, intent_id = rid, id = id,
             name = changed.name?.let(::cleanCompanionName), look = changed.look, shape = changed.shape, color = changed.color,
             scope = changed.scope, scope_workspace_ids = changed.scopeWorkspaceIds, autonomy = changed.autonomy,
-            provider = changed.provider, model = changed.model, orders = changed.orders?.let(::cleanOrders), sort_index = changed.sortIndex) }.second
+            provider = changed.provider, model = changed.model, orders = changed.orders?.let(::cleanOrders), sort_index = changed.sortIndex,
+            lead = changed.lead, budget_limit = changed.budgetLimit, routines_freely = changed.routinesFreely) }.second
     }
 
     suspend fun delete(id: String): CompanionSave =
@@ -540,6 +553,42 @@ internal class CompanionSession(private val core: CompanionCore, scope: Coroutin
         if (v != null && activeCompanion(v.companions, v.active_id)?.id == id) return CompanionSave.Unchanged
         return mutate { n, w, rid -> EventCompanionSetActive(now_ms = n, wall_time_ms = w, intent_id = rid, id = id) }.second
     }
+
+    // ---- R2 panels: each its own core selector, re-read by the core on `companions` changes ----
+
+    private fun <T> panel(selector: String, decode: (JsonElement) -> T?): StateFlow<T?> {
+        val flow = MutableStateFlow<T?>(null)
+        scope.launch {
+            core.views.map { it[selector] }.filterNotNull().distinctUntilChanged().collect { value ->
+                try { decode(value) } catch (_: Exception) { null }?.let { flow.value = it }
+            }
+        }
+        return flow.asStateFlow()
+    }
+
+    val activity = panel("companion_activity") { CoreJson.decodeFromJsonElement<CompanionActivityQuery>(it).data }
+    val memory = panel("companion_memory") { CoreJson.decodeFromJsonElement<CompanionMemoryQuery>(it).data }
+    val needsYou = panel("companion_needs_you") { CoreJson.decodeFromJsonElement<CompanionNeedsYouQuery>(it).data }
+    val crewIndex = panel("companion_crew_index") { CoreJson.decodeFromJsonElement<CompanionCrewIndexQuery>(it).data }
+
+    suspend fun refreshActivity(id: String) { dispatch { n, w, rid -> EventCompanionActivityRefresh(now_ms = n, wall_time_ms = w, intent_id = rid, id = id) } }
+    suspend fun refreshMemory(id: String) { dispatch { n, w, rid -> EventCompanionMemoryRefresh(now_ms = n, wall_time_ms = w, intent_id = rid, id = id) } }
+    suspend fun refreshNeedsYou(id: String?) { dispatch { n, w, rid -> EventCompanionNeedsYouRefresh(now_ms = n, wall_time_ms = w, intent_id = rid, id = id) } }
+    suspend fun refreshCrewIndex() { dispatch { n, w, rid -> EventCompanionCrewIndexRefresh(now_ms = n, wall_time_ms = w, intent_id = rid) } }
+
+    suspend fun extendBudget(id: String): CompanionSave =
+        mutate { n, w, rid -> EventCompanionBudgetExtend(now_ms = n, wall_time_ms = w, intent_id = rid, id = id) }.second
+    suspend fun writeMemory(id: String, file: String, body: String): CompanionSave =
+        mutate { n, w, rid -> EventCompanionMemoryWrite(now_ms = n, wall_time_ms = w, intent_id = rid, id = id, file = file, body = body) }.second
+    suspend fun undoMemory(id: String, memoryId: String): CompanionSave =
+        mutate { n, w, rid -> EventCompanionMemoryUndo(now_ms = n, wall_time_ms = w, intent_id = rid, id = id, memory_id = memoryId) }.second
+    suspend fun resolveRoutine(id: String, scheduleId: String, approve: Boolean): CompanionSave =
+        mutate { n, w, rid -> EventCompanionRoutineResolve(now_ms = n, wall_time_ms = w, intent_id = rid, id = id, schedule_id = scheduleId, approve = approve) }.second
+    suspend fun resolveAccess(id: String, requestId: String, action: String): CompanionSave =
+        mutate { n, w, rid -> EventCompanionAccessResolve(now_ms = n, wall_time_ms = w, intent_id = rid, id = id, request_id = requestId, action = action) }.second
+    /** R2 @mention: the text goes to the companion's own thread with a link back to this chat. */
+    suspend fun ask(id: String, text: String, workspaceId: String, threadId: String): CompanionSave =
+        mutate { n, w, rid -> EventCompanionAsk(now_ms = n, wall_time_ms = w, intent_id = rid, id = id, text = text, workspace_id = workspaceId, thread_id = threadId) }.second
 
     /** `companion.new_conversation`: the old thread is archived and the companion gets a fresh one. */
     suspend fun newConversation(id: String): CompanionSave =
@@ -593,6 +642,8 @@ internal class CompanionModel(
     private val visible = MutableStateFlow(false)
     private val sheetOpen = MutableStateFlow(false)
     private var session: CompanionSession? = null
+    /** [session] as a flow, for the R2 panels (declared before `init`, which may set it at once). */
+    private val sessionFlow = MutableStateFlow<CompanionSession?>(null)
     private var core: CoreHost? = null
     /** The Scheduled sheet is open: refresh on open and keep refreshing while it shows. */
     private val schedulesOpen = MutableStateFlow(false)
@@ -607,6 +658,7 @@ internal class CompanionModel(
 
     private suspend fun observe(id: String?) = coroutineScope {
         session = null
+        sessionFlow.value = null
         core = null
         planner = null
         mutableState.value = CompanionUiState(hostId = id)
@@ -616,6 +668,7 @@ internal class CompanionModel(
         if (host == null) { mutableState.update { it.copy(fatal = true) }; return@coroutineScope }
         val current = CompanionSession(HostCompanionCore(host), this)
         session = current
+        sessionFlow.value = current
         core = host
         launch {
             combine(current.view, browse.map { it.workspaces?.items.orEmpty() }.distinctUntilChanged()) { view, workspaces ->
@@ -790,6 +843,45 @@ internal class CompanionModel(
     }
 
     fun clearSaveError() = mutableState.update { it.copy(saveError = null) }
+
+    // ---- R2 panels and actions ----
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun <T> panelOf(pick: (CompanionSession) -> StateFlow<T?>): StateFlow<T?> =
+        sessionFlow.flatMapLatest { s -> s?.let(pick) ?: flowOf(null) }.stateIn(scope, SharingStarted.Eagerly, null)
+    val activity: StateFlow<CompanionActivityView?> = panelOf { it.activity }
+    val memory: StateFlow<CompanionMemoryView?> = panelOf { it.memory }
+    val needsYouCards: StateFlow<CompanionNeedsYouView?> = panelOf { it.needsYou }
+    val crewIndex: StateFlow<CompanionCrewIndexView?> = panelOf { it.crewIndex }
+
+    fun refreshActivity(id: String) { val s = session ?: return; scope.launch { s.refreshActivity(id) } }
+    fun refreshMemory(id: String) { val s = session ?: return; scope.launch { s.refreshMemory(id) } }
+    fun refreshNeedsYou(id: String?) { val s = session ?: return; scope.launch { s.refreshNeedsYou(id) } }
+    fun refreshCrewIndex() { val s = session ?: return; scope.launch { s.refreshCrewIndex() } }
+    fun makeLead(id: String) = save({ it.update(id, CompanionPatch(lead = true)) })
+    fun extendBudget(id: String) = save({ it.extendBudget(id) })
+    fun writeMemory(id: String, file: String, body: String, onSaved: () -> Unit = {}) = save({ it.writeMemory(id, file, body) }) { onSaved() }
+    fun undoMemory(id: String, memoryId: String, onSaved: () -> Unit = {}) = save({ it.undoMemory(id, memoryId) }) { onSaved() }
+    fun removeLead(id: String) = save({ it.update(id, CompanionPatch(lead = false)) })
+    fun resolveRoutine(id: String, scheduleId: String, approve: Boolean) = save({ it.resolveRoutine(id, scheduleId, approve) })
+    fun resolveAccess(id: String, requestId: String, action: String) = save({ it.resolveAccess(id, requestId, action) })
+
+    /** "Asked <Name>" chips per originating chat (`ws\u001fthread`), this session; newest last. */
+    private val mutableAsked = MutableStateFlow<Map<String, List<String>>>(emptyMap())
+    val asked = mutableAsked.asStateFlow()
+
+    /** Asks [name]'s companion from a chat; [onDone] gets null on success, else a message. */
+    fun ask(name: String, text: String, workspaceId: String, threadId: String, onDone: (String?) -> Unit) {
+        val s = session ?: return onDone("Connect to the host first.")
+        val target = state.value.companions.orEmpty().firstOrNull { it.displayName.equals(name.trim(), ignoreCase = true) }
+            ?: return onDone("No companion is called $name.")
+        scope.launch {
+            val result = try { s.ask(target.id, text, workspaceId, threadId) } catch (e: CancellationException) { throw e } catch (_: Exception) {
+                CompanionSave.Failed("Couldn't reach the host. Try again.") }
+            if (result !is CompanionSave.Failed) mutableAsked.update { asked -> askedAdding(asked, workspaceId, threadId, target.id) }
+            onDone((result as? CompanionSave.Failed)?.message)
+        }
+    }
 
     // ---- Scheduled tasks ----
 

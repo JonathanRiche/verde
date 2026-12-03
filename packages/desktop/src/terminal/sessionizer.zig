@@ -45,6 +45,8 @@ const connect_store = @import("../daemon/connect_store.zig");
 const chat_links = @import("../daemon/chat_links.zig");
 const companions = @import("../daemon/companions.zig");
 const companion_log = @import("../daemon/companion_log.zig");
+const companion_ops = @import("../daemon/companion_ops.zig");
+const companion_memory = @import("../daemon/companion_memory.zig");
 const schedules = @import("../daemon/schedules.zig");
 const voice = @import("../daemon/voice.zig");
 const provider_usage = @import("../daemon/provider_usage.zig");
@@ -7654,6 +7656,22 @@ pub const Daemon = struct {
             const parent_workspace_id = (chat_links.resolveParentWorkspace(conn, arena, workspace_id, parent_thread_id) catch
                 return try storeErrorResponse(self.allocator, id_value, error.StoreUnavailable)) orelse
                 return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_RESOURCE_NOT_FOUND, "parent thread not found");
+            // A companion limited to selected workspaces asks the user first
+            // (contract R2 workspace access); the open runs on approval.
+            if (companion_ops.accessBlock(conn, arena, parent_workspace_id, parent_thread_id, workspace_id) catch null) |blocked| {
+                const params_json = try std.json.Stringify.valueAlloc(arena, params, .{});
+                const reason = title_param orelse if (prompt) |text| text[0..@min(text.len, 200)] else "";
+                const request_id = companion_ops.requestAccess(conn, arena, std.Io.Threaded.global_single_threaded.io(), blocked.companion_id, workspace_id, reason, params_json, nowMs()) catch
+                    return try storeErrorResponse(self.allocator, id_value, error.StoreUnavailable);
+                _ = companions.touch(conn) catch {};
+                publishCompanionsChange(self, svc, blocked.companion_id);
+                var data: std.json.ObjectMap = .empty;
+                try data.put(arena, "request_id", .{ .string = request_id });
+                try data.put(arena, "companion_id", .{ .string = blocked.companion_id });
+                try data.put(arena, "workspace_id", .{ .string = workspace_id });
+                const message = try std.fmt.allocPrint(arena, "{s} is limited to its selected workspaces; the user was asked to allow this one (request {s})", .{ blocked.name, request_id });
+                return try errorResponseAllocWithData(self.allocator, id_value, "workspace_access_required", message, .{ .object = data });
+            }
             const child_row = conn.row(thread_sql, .{ workspace_id, child_id }) catch
                 return try storeErrorResponse(self.allocator, id_value, error.StoreUnavailable);
             if (child_row) |row| {
@@ -7694,6 +7712,8 @@ pub const Daemon = struct {
                 .thread_id = child_id,
                 .workspace_id = workspace_id,
             });
+            // The crew index changed.
+            if (companions.idForThread(conn, arena, parent_workspace_id, parent_thread_id) catch null) |owner| publishCompanionsChange(self, svc, owner);
         }
 
         var turn_id: ?[]const u8 = null;
@@ -8004,6 +8024,7 @@ pub const Daemon = struct {
             }
             try chat_links.createTask(svc.store.conn, turn.turn_id, turn.workspace_id, turn.local_thread_id, owner, turn.started_at_ms);
             if (turn.parent_thread_id) |parent| try chat_links.setOrigin(svc.store.conn, turn.turn_id, parent);
+            publishCrewChange(self, svc, turn.workspace_id, turn.local_thread_id);
         }
 
         lockDaemon(self);
@@ -8104,6 +8125,7 @@ pub const Daemon = struct {
             }
             try chat_links.createTask(conn, turn.turn_id, turn.workspace_id, turn.local_thread_id, owner, turn.started_at_ms);
             if (turn.parent_thread_id) |parent| try chat_links.setOrigin(conn, turn.turn_id, parent);
+            publishCrewChange(self, service, turn.workspace_id, turn.local_thread_id);
             break :blk null;
         };
         if (refusal) |refused| {
@@ -15678,6 +15700,7 @@ fn resolveChatExecutionRoute(
 /// and the Companions workspace publish their own `chat.thread`/`workspace`
 /// entries through the store commit hook.
 fn companionResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u8, params: std.json.Value) ![]u8 {
+    if (isCompanionOpsMethod(method)) return try companionOpsResponse(daemon, id_value, method, params);
     const allocator = daemon.allocator;
     const Kind = enum { list, create, update, delete, set_active, new_conversation };
     const kind: Kind = if (std.mem.eql(u8, method, companions.METHOD_LIST))
@@ -15713,12 +15736,16 @@ fn companionResponse(daemon: *Daemon, id_value: std.json.Value, method: []const 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = std.Io.Threaded.global_single_threaded.io();
+    const stamp = companion_ops.localStamp(.local, nowMs());
+    const view: companion_ops.View = .{ .day = &stamp.day, .approvals = companionPendingApprovals(daemon, arena) };
     switch (kind) {
         .list => {
             const listing = blk: {
                 lockStoreService(svc);
                 defer svc.mutex.unlock();
-                break :blk companions.list(svc.store.conn, arena) catch |err| return try companionErrorResponse(allocator, id_value, err);
+                const result = companions.list(svc.store.conn, arena) catch |err| return try companionErrorResponse(allocator, id_value, err);
+                companion_ops.decorateAll(svc.store.conn, arena, result.companions, view) catch |err| return try companionErrorResponse(allocator, id_value, err);
+                break :blk result;
             };
             return try okValueResponse(allocator, id_value, listing);
         },
@@ -15733,7 +15760,9 @@ fn companionResponse(daemon: *Daemon, id_value: std.json.Value, method: []const 
                 defer daemon.workspace_lifecycle_mutex.unlock();
                 lockStoreService(svc);
                 defer svc.mutex.unlock();
-                break :blk companions.create(&svc.store, io, arena, pref_path, request, nowMs()) catch |err| return try companionErrorResponse(allocator, id_value, err);
+                var result = companions.create(&svc.store, io, arena, pref_path, request, nowMs()) catch |err| return try companionErrorResponse(allocator, id_value, err);
+                companion_ops.decorate(svc.store.conn, arena, &result.companion, view) catch {};
+                break :blk result;
             };
             daemon.appendJournalEntry(.companions, created.companion.id, null, .{ .store = created.store_revision });
             return try okValueResponse(allocator, id_value, .{ .revision = created.revision, .companion = created.companion });
@@ -15747,7 +15776,8 @@ fn companionResponse(daemon: *Daemon, id_value: std.json.Value, method: []const 
             const updated, const store_revision = blk: {
                 lockStoreService(svc);
                 defer svc.mutex.unlock();
-                const result = companions.update(svc.store.conn, arena, request, nowMs()) catch |err| return try companionErrorResponse(allocator, id_value, err);
+                var result = companions.update(svc.store.conn, arena, request, nowMs()) catch |err| return try companionErrorResponse(allocator, id_value, err);
+                companion_ops.decorate(svc.store.conn, arena, &result.companion, view) catch {};
                 // The thread carries the companion's name as its title.
                 if (request.name != null and result.companion.thread_id.len > 0) {
                     thread_revision = svc.store.setThreadTitle(companions.HOME_WORKSPACE_ID, result.companion.thread_id, result.companion.name) catch null;
@@ -15806,7 +15836,9 @@ fn companionResponse(daemon: *Daemon, id_value: std.json.Value, method: []const 
                 defer daemon.workspace_lifecycle_mutex.unlock();
                 lockStoreService(svc);
                 defer svc.mutex.unlock();
-                break :blk companions.newConversation(&svc.store, io, arena, pref_path, id, nowMs()) catch |err| return try companionErrorResponse(allocator, id_value, err);
+                var result = companions.newConversation(&svc.store, io, arena, pref_path, id, nowMs()) catch |err| return try companionErrorResponse(allocator, id_value, err);
+                companion_ops.decorate(svc.store.conn, arena, &result.companion, view) catch {};
+                break :blk result;
             };
             daemon.appendJournalEntry(.companions, id, null, .{ .store = created.store_revision });
             return try okValueResponse(allocator, id_value, .{ .revision = created.revision, .companion = created.companion });
@@ -15814,7 +15846,359 @@ fn companionResponse(daemon: *Daemon, id_value: std.json.Value, method: []const 
     }
 }
 
+/// Pending tool approvals of live turns (approvals are not durable), for
+/// needs-you cards and crew attention. Takes the daemon and turn locks, so
+/// call it before taking the store mutex.
+fn companionPendingApprovals(daemon: *Daemon, arena: std.mem.Allocator) []const companion_ops.PendingApproval {
+    var out: std.ArrayList(companion_ops.PendingApproval) = .empty;
+    lockDaemon(daemon);
+    defer daemon.mutex.unlock();
+    for (daemon.chat_turns.items) |turn| {
+        if (turn.consumed) continue;
+        lockTurn(turn);
+        defer turn.mutex.unlock();
+        const approval = turn.pending_approval orelse continue;
+        out.append(arena, .{
+            .workspace_id = arena.dupe(u8, turn.workspace_id) catch continue,
+            .thread_id = arena.dupe(u8, turn.local_thread_id) catch continue,
+            .turn_id = arena.dupe(u8, turn.turn_id) catch continue,
+            .call_id = arena.dupe(u8, approval.call_id) catch continue,
+            .title = arena.dupe(u8, approval.title) catch continue,
+            .body = arena.dupe(u8, approval.body) catch continue,
+            .requested_at_ms = turn.started_at_ms,
+        }) catch continue;
+    }
+    return out.items;
+}
+
+fn okValueResponseOmitNull(allocator: std.mem.Allocator, id_value: std.json.Value, value: anytype) ![]u8 {
+    var writer: std.Io.Writer.Allocating = .init(allocator);
+    errdefer writer.deinit();
+    var s: std.json.Stringify = .{ .writer = &writer.writer, .options = .{ .emit_null_optional_fields = false } };
+    try beginOk(&s, id_value);
+    try s.objectField("result");
+    try s.write(value);
+    try s.endObject();
+    return try writer.toOwnedSlice();
+}
+
+fn isCompanionOpsMethod(method: []const u8) bool {
+    for (companion_ops.READ_METHODS) |name| if (std.mem.eql(u8, method, name)) return true;
+    for (companion_ops.MUTATING_METHODS) |name| if (std.mem.eql(u8, method, name)) return true;
+    return false;
+}
+
+/// A crew chat's task started: the crew index of its companion changed.
+/// Caller holds the store mutex.
+fn publishCrewChange(daemon: *Daemon, svc: *StoreService, workspace_id: []const u8, thread_id: []const u8) void {
+    var arena_state = std.heap.ArenaAllocator.init(daemon.allocator);
+    defer arena_state.deinit();
+    const parent = (companions.parentForCrewChild(svc.store.conn, arena_state.allocator(), workspace_id, thread_id) catch null) orelse return;
+    publishCompanionsChange(daemon, svc, parent.id);
+}
+
+/// Publishes a companions change (revision watermark only).
+fn publishCompanionsChange(daemon: *Daemon, svc: *StoreService, resource_id: []const u8) void {
+    daemon.appendJournalEntry(.companions, resource_id, null, .{ .store = svc.store.storeRevision() catch 0 });
+}
+
+/// The R2 companion methods (contract "R2 daemon API").
+fn companionOpsResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u8, params: std.json.Value) ![]u8 {
+    const allocator = daemon.allocator;
+    var mutating = true;
+    for (companion_ops.READ_METHODS) |name| if (std.mem.eql(u8, method, name)) {
+        mutating = false;
+    };
+    lockDaemon(daemon);
+    const service = daemon.store_service;
+    if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    const accepting = daemon.accepting_mutations;
+    const pref_path = allocator.dupe(u8, daemon.pref_path) catch {
+        daemon.mutex.unlock();
+        if (service) |svc| _ = svc.in_flight.fetchSub(1, .monotonic);
+        return error.OutOfMemory;
+    };
+    daemon.mutex.unlock();
+    defer allocator.free(pref_path);
+    const svc = service orelse return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_STORE_UNAVAILABLE, "store is unavailable");
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+    if (mutating and !accepting) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_STATE, "daemon is preparing shutdown and is not accepting mutations");
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var threaded: std.Io.Threaded = .init(allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const now = nowMs();
+    const stamp = companion_ops.localStamp(.local, now);
+    const view: companion_ops.View = .{ .day = &stamp.day, .approvals = companionPendingApprovals(daemon, arena) };
+    const object: std.json.ObjectMap = if (params == .object) params.object else .empty;
+    const fail = struct {
+        fn invalid(a: std.mem.Allocator, id: std.json.Value, message: []const u8) ![]u8 {
+            return errorResponseAlloc(a, id, headless.protocol.ERR_INVALID_PARAMS, message);
+        }
+    }.invalid;
+    const str = struct {
+        fn get(o: std.json.ObjectMap, name: []const u8) ?[]const u8 {
+            return companions.optionalString(o, name) catch null;
+        }
+    }.get;
+    const conn = svc.store.conn;
+
+    if (std.mem.eql(u8, method, companion_ops.METHOD_CREW_LIST)) {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        const crew = companion_ops.crewList(conn, arena, view.approvals) catch |err| return try companionErrorResponse(allocator, id_value, err);
+        return try okValueResponse(allocator, id_value, .{ .crew = crew });
+    }
+    if (std.mem.eql(u8, method, companion_ops.METHOD_NEEDS_YOU_LIST)) {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        const cards = companion_ops.needsYou(conn, arena, view, str(object, "id")) catch |err| return try companionErrorResponse(allocator, id_value, err);
+        return try okValueResponseOmitNull(allocator, id_value, .{ .cards = cards });
+    }
+
+    // Methods addressed by a companion thread (the companion-only tools).
+    if (std.mem.eql(u8, method, companion_ops.METHOD_MEMORY_REMEMBER) or
+        std.mem.eql(u8, method, companion_ops.METHOD_MEMORY_FORGET) or
+        std.mem.eql(u8, method, companion_ops.METHOD_JOURNAL_APPEND) or
+        std.mem.eql(u8, method, companion_ops.METHOD_ROUTINE_PROPOSE) or
+        std.mem.eql(u8, method, companion_ops.METHOD_ACCESS_REQUEST))
+    {
+        const thread_id = str(object, "thread_id") orelse return try fail(allocator, id_value, "thread_id is required: pass your own Verde thread id");
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        const companion = companion_ops.requireCompanionThread(conn, arena, thread_id) catch |err| return try companionErrorResponse(allocator, id_value, err);
+        if (std.mem.eql(u8, method, companion_ops.METHOD_MEMORY_REMEMBER)) {
+            const text = str(object, "text") orelse return try fail(allocator, id_value, "text is required");
+            const remembered = companion_memory.remember(io, arena, pref_path, companion.id, text, str(object, "topic"), now) catch |err| return try companionErrorResponse(allocator, id_value, err);
+            _ = companions.touch(conn) catch {};
+            publishCompanionsChange(daemon, svc, companion.id);
+            return try okValueResponse(allocator, id_value, .{ .companion_id = companion.id, .memory_id = remembered.memory_id[0..], .file = remembered.file });
+        }
+        if (std.mem.eql(u8, method, companion_ops.METHOD_MEMORY_FORGET)) {
+            const memory_id = str(object, "memory_id");
+            const text = str(object, "text");
+            if (memory_id == null and text == null) return try fail(allocator, id_value, "memory_id or text is required");
+            const forgotten = companion_memory.forget(io, arena, pref_path, companion.id, memory_id, text, now) catch |err| return try companionErrorResponse(allocator, id_value, err);
+            if (forgotten != null) {
+                _ = companions.touch(conn) catch {};
+                publishCompanionsChange(daemon, svc, companion.id);
+            }
+            const forgotten_id: ?[]const u8 = if (forgotten) |value| try arena.dupe(u8, &value) else null;
+            return try okValueResponseOmitNull(allocator, id_value, .{ .companion_id = companion.id, .forgotten = forgotten != null, .memory_id = forgotten_id });
+        }
+        if (std.mem.eql(u8, method, companion_ops.METHOD_JOURNAL_APPEND)) {
+            const text = str(object, "text") orelse return try fail(allocator, id_value, "text is required");
+            companion_memory.journal(io, arena, pref_path, companion.id, text, .{ .date = &stamp.day, .time = &stamp.time }, now) catch |err| return try companionErrorResponse(allocator, id_value, err);
+            publishCompanionsChange(daemon, svc, companion.id);
+            return try okValueResponse(allocator, id_value, .{ .companion_id = companion.id, .date = stamp.day[0..] });
+        }
+        if (std.mem.eql(u8, method, companion_ops.METHOD_ROUTINE_PROPOSE)) {
+            const proposal: companion_ops.ProposeParams = .{
+                .title = str(object, "title") orelse return try fail(allocator, id_value, "title is required"),
+                .schedule = str(object, "schedule") orelse return try fail(allocator, id_value, "schedule is required (cron)"),
+                .prompt = str(object, "prompt") orelse return try fail(allocator, id_value, "prompt is required"),
+                .workspace_id = str(object, "workspace_id"),
+                .precheck = str(object, "precheck"),
+            };
+            if (proposal.workspace_id) |workspace_id| if (!companion_ops.inScope(companion, workspace_id)) {
+                return try errorResponseAlloc(allocator, id_value, "workspace_access_required", "that workspace is outside this companion's scope; call request_workspace first");
+            };
+            if (parseEnum(harness.Provider, companion.provider) == null) return try fail(allocator, id_value, "the companion's provider is not available");
+            var diag: schedules.Diagnostic = .{};
+            const proposed = companion_ops.proposeRoutine(conn, arena, .local, companion, proposal, now, &diag) catch |err| switch (err) {
+                error.InvalidParams => return try fail(allocator, id_value, diag.message),
+                else => return try companionErrorResponse(allocator, id_value, err),
+            };
+            _ = companions.touch(conn) catch {};
+            if (std.mem.eql(u8, proposed.state, "active")) daemon.schedule_wake.store(true, .release);
+            publishCompanionsChange(daemon, svc, companion.id);
+            return try okValueResponse(allocator, id_value, .{ .companion_id = companion.id, .schedule_id = proposed.schedule_id, .state = proposed.state });
+        }
+        // companion.access.request
+        const workspace_id = str(object, "workspace_id") orelse return try fail(allocator, id_value, "workspace_id is required");
+        {
+            var row = (conn.row("select 1 from workspaces where workspace_id=?", .{workspace_id}) catch
+                return try storeErrorResponse(allocator, id_value, error.StoreUnavailable)) orelse return try fail(allocator, id_value, "workspace not found");
+            row.deinit();
+        }
+        if (companion_ops.inScope(companion, workspace_id)) {
+            return try okValueResponse(allocator, id_value, .{ .companion_id = companion.id, .request_id = "", .state = "already_allowed" });
+        }
+        const request_id = companion_ops.requestAccess(conn, arena, io, companion.id, workspace_id, str(object, "reason") orelse "", null, now) catch |err| return try companionErrorResponse(allocator, id_value, err);
+        _ = companions.touch(conn) catch {};
+        publishCompanionsChange(daemon, svc, companion.id);
+        return try okValueResponse(allocator, id_value, .{ .companion_id = companion.id, .request_id = request_id, .state = "pending" });
+    }
+
+    // Methods addressed by companion id.
+    const id = str(object, "id") orelse return try fail(allocator, id_value, "id is required");
+    const companion = blk: {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        break :blk (companions.find(conn, arena, id) catch |err| return try companionErrorResponse(allocator, id_value, err)) orelse
+            return try companionErrorResponse(allocator, id_value, error.NotFound);
+    };
+
+    if (std.mem.eql(u8, method, companion_ops.METHOD_ACTIVITY_LIST)) {
+        const limit = companions.optionalInt(object, "limit") catch return try fail(allocator, id_value, "limit must be an integer");
+        if (limit) |value| if (value < 1 or value > companion_log.MAX_LIST) return try fail(allocator, id_value, "limit must be 1 to 500");
+        const before = companions.optionalInt(object, "before_ms") catch return try fail(allocator, id_value, "before_ms must be an integer");
+        const events = companion_log.listActivity(io, arena, pref_path, companion.id, @intCast(limit orelse 50), before) catch |err| return try companionErrorResponse(allocator, id_value, err);
+        return try okValueResponseOmitNull(allocator, id_value, .{ .events = events });
+    }
+    if (std.mem.eql(u8, method, companion_ops.METHOD_MEMORY_READ)) {
+        const snapshot = companion_memory.read(io, arena, pref_path, companion.id) catch |err| return try companionErrorResponse(allocator, id_value, err);
+        return try okValueResponse(allocator, id_value, snapshot);
+    }
+    if (std.mem.eql(u8, method, companion_ops.METHOD_ASK)) {
+        const text = str(object, "text") orelse return try fail(allocator, id_value, "text is required");
+        var context_workspace: ?[]const u8 = null;
+        var context_thread: ?[]const u8 = null;
+        if (object.get("context")) |context| if (context == .object) {
+            context_workspace = str(context.object, "workspace_id");
+            context_thread = str(context.object, "thread_id");
+        };
+        if (companion.thread_id.len == 0) return try companionErrorResponse(allocator, id_value, error.NotFound);
+        const asked = blk: {
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            break :blk companion_ops.askPromptAlloc(conn, arena, text, context_workspace, context_thread) catch |err| return try companionErrorResponse(allocator, id_value, err);
+        };
+        var random_bytes: [6]u8 = undefined;
+        io.random(&random_bytes);
+        const turn_id = try std.fmt.allocPrint(arena, "ask:{d}-{s}", .{ now, std.fmt.bytesToHex(random_bytes, .lower) });
+        const outcome = deliverThreadPrompt(daemon, arena, svc, companions.HOME_WORKSPACE_ID, companion.thread_id, turn_id, asked.prompt, null) catch |err| {
+            log.warn("companion ask failed: {s}", .{@errorName(err)});
+            return try storeErrorResponse(allocator, id_value, error.StoreUnavailable);
+        };
+        const status: []const u8, const started_turn: ?[]const u8 = switch (outcome) {
+            .started, .already_started => .{ "started", turn_id },
+            .steered => |steered| .{ "queued", steered },
+            .deferred => .{ "deferred", null },
+        };
+        {
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            publishCompanionsChange(daemon, svc, companion.id);
+        }
+        return try okValueResponseOmitNull(allocator, id_value, .{
+            .companion_id = companion.id,
+            .workspace_id = companions.HOME_WORKSPACE_ID,
+            .thread_id = companion.thread_id,
+            .status = status,
+            .turn_id = started_turn,
+        });
+    }
+    if (std.mem.eql(u8, method, companion_ops.METHOD_ACCESS_RESOLVE)) {
+        const request_id = str(object, "request_id") orelse return try fail(allocator, id_value, "request_id is required");
+        const action = str(object, "action") orelse return try fail(allocator, id_value, "action is required: allow_once, add or deny");
+        const resolution, const revision = blk: {
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            const result = companion_ops.resolveAccess(conn, arena, companion.id, request_id, action, now) catch |err| return try companionErrorResponse(allocator, id_value, err);
+            const next = companions.touch(conn) catch 0;
+            publishCompanionsChange(daemon, svc, companion.id);
+            break :blk .{ result, next };
+        };
+        var opened: ?std.json.Value = null;
+        var open_error: ?std.json.Value = null;
+        if (resolution.open_params_json) |raw| run: {
+            const open_params = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch break :run;
+            const response = try daemon.chatSubagentOpenResponse(.{ .integer = 0 }, open_params);
+            defer allocator.free(response);
+            const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{ .allocate = .alloc_always }) catch break :run;
+            if (parsed != .object) break :run;
+            opened = parsed.object.get("result");
+            open_error = parsed.object.get("error");
+        }
+        return try okValueResponseOmitNull(allocator, id_value, .{
+            .revision = revision,
+            .request_id = request_id,
+            .status = resolution.status,
+            .opened = opened,
+            .open_error = open_error,
+        });
+    }
+
+    // Mutations that answer with the updated companion.
+    const revision, const updated = blk: {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        if (std.mem.eql(u8, method, companion_ops.METHOD_BUDGET_EXTEND)) {
+            const amount = (companions.optionalInt(object, "amount") catch return try fail(allocator, id_value, "amount must be an integer")) orelse companion_ops.DEFAULT_EXTEND;
+            companion_ops.extend(conn, companion.id, &stamp.day, amount) catch |err| return try companionErrorResponse(allocator, id_value, err);
+        } else if (std.mem.eql(u8, method, companion_ops.METHOD_MEMORY_WRITE)) {
+            const file = str(object, "file") orelse return try fail(allocator, id_value, "file is required: soul, user, memory or topics/<name>");
+            const body = str(object, "body") orelse return try fail(allocator, id_value, "body is required");
+            const memory_id = companion_memory.write(io, arena, pref_path, companion.id, file, body, now) catch |err| return try companionErrorResponse(allocator, id_value, err);
+            const next = companions.touch(conn) catch |err| return try companionErrorResponse(allocator, id_value, err);
+            publishCompanionsChange(daemon, svc, companion.id);
+            return try okValueResponse(allocator, id_value, .{ .revision = next, .memory_id = memory_id[0..] });
+        } else if (std.mem.eql(u8, method, companion_ops.METHOD_MEMORY_UNDO)) {
+            const memory_id = str(object, "memory_id") orelse return try fail(allocator, id_value, "memory_id is required");
+            const forgotten = companion_memory.forget(io, arena, pref_path, companion.id, memory_id, null, now) catch |err| return try companionErrorResponse(allocator, id_value, err);
+            const next = companions.touch(conn) catch |err| return try companionErrorResponse(allocator, id_value, err);
+            publishCompanionsChange(daemon, svc, companion.id);
+            return try okValueResponse(allocator, id_value, .{ .revision = next, .undone = forgotten != null });
+        } else if (std.mem.eql(u8, method, companion_ops.METHOD_ROUTINE_RESOLVE)) {
+            const schedule_id = str(object, "schedule_id") orelse return try fail(allocator, id_value, "schedule_id is required");
+            const approve = (companions.optionalBool(object, "approve") catch null) orelse return try fail(allocator, id_value, "approve must be a boolean");
+            var diag: schedules.Diagnostic = .{};
+            const state = companion_ops.resolveRoutine(conn, arena, .local, companion.id, schedule_id, approve, now, &diag) catch |err| switch (err) {
+                error.InvalidParams => return try fail(allocator, id_value, diag.message),
+                else => return try companionErrorResponse(allocator, id_value, err),
+            };
+            const next = companions.touch(conn) catch |err| return try companionErrorResponse(allocator, id_value, err);
+            if (approve) daemon.schedule_wake.store(true, .release);
+            publishCompanionsChange(daemon, svc, companion.id);
+            return try okValueResponse(allocator, id_value, .{ .revision = next, .schedule_id = schedule_id, .state = state });
+        } else {
+            return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_UNKNOWN_METHOD, "unknown companion method");
+        }
+        const next = companions.touch(conn) catch |err| return try companionErrorResponse(allocator, id_value, err);
+        var fresh = (companions.find(conn, arena, companion.id) catch |err| return try companionErrorResponse(allocator, id_value, err)).?;
+        companion_ops.decorate(conn, arena, &fresh, view) catch {};
+        publishCompanionsChange(daemon, svc, companion.id);
+        break :blk .{ next, fresh };
+    };
+    return try okValueResponse(allocator, id_value, .{ .revision = revision, .companion = updated });
+}
+
+/// Counts a background turn against the companion's daily budget and
+/// publishes the change. Caller holds the store mutex.
+fn countCompanionBackground(daemon: *Daemon, svc: *StoreService, companion_id: []const u8) void {
+    var arena_state = std.heap.ArenaAllocator.init(daemon.allocator);
+    defer arena_state.deinit();
+    const stamp = companion_ops.localStamp(.local, nowMs());
+    const counted = (companion_ops.countBackground(svc.store.conn, arena_state.allocator(), companion_id, &stamp.day) catch null) orelse return;
+    if (counted.paused_now) writeCompanionActivity(daemon, companion_id, .{
+        .ts_ms = nowMs(),
+        .kind = .@"error",
+        .summary = "Daily budget used up; routines pause until tomorrow or an extension",
+        .outcome = "budget_exhausted",
+    });
+    _ = companions.touch(svc.store.conn) catch {};
+    publishCompanionsChange(daemon, svc, companion_id);
+}
+
+/// The companion a schedule works for: it targets the companion's thread or
+/// reports back to it. Caller holds the store mutex.
+fn companionForSchedule(arena: std.mem.Allocator, conn: zqlite.Conn, schedule: schedules.Schedule) ?[]const u8 {
+    const parent_workspace = schedule.parent_workspace_id orelse schedule.target.workspaceId();
+    if (schedule.parent_thread_id) |parent| {
+        if (companions.idForThread(conn, arena, parent_workspace, parent) catch null) |found| return found;
+    }
+    switch (schedule.target) {
+        .thread => |target| return companions.idForThread(conn, arena, target.workspace_id, target.thread_id) catch null,
+        .new_chat => return null,
+    }
+}
+
 fn isCompanionMethod(method: []const u8) bool {
+    if (isCompanionOpsMethod(method)) return true;
     for ([_][]const u8{ companions.METHOD_LIST, companions.METHOD_CREATE, companions.METHOD_UPDATE, companions.METHOD_DELETE, companions.METHOD_SET_ACTIVE, companions.METHOD_NEW_CONVERSATION }) |name| {
         if (std.mem.eql(u8, method, name)) return true;
     }
@@ -15834,6 +16218,8 @@ fn companionErrorResponse(allocator: std.mem.Allocator, id_value: std.json.Value
             error.InvalidScope => "scope must be all, or selected with known workspaces",
             error.NotFound => "companion not found",
             error.StaleRevision => "companions changed; re-read and retry",
+            error.NotCompanionThread => "companion tools work only on a companion's own thread; pass your thread id",
+            error.MemoryFull => "that memory file is full (64 KB); edit or forget entries first",
             else => "invalid companion params",
         };
         return try errorResponseAlloc(allocator, id_value, code, message);
@@ -16058,6 +16444,24 @@ fn runScheduleTick(daemon: *Daemon, catch_up: bool) !bool {
 /// to the parent chat when one is set. Caller holds `schedule_mutex` only.
 fn fireScheduleRun(daemon: *Daemon, arena: std.mem.Allocator, svc: *StoreService, schedule: schedules.Schedule) !ScheduleFire {
     const run_id = schedule.pending_run_id orelse return .{ .status = schedule.last_status orelse "ok", .thread_id = schedule.last_thread_id };
+    // A companion's routines are background turns: they pause once its daily
+    // budget is used up, and otherwise count against it.
+    budget: {
+        lockStoreService(svc);
+        const owner = companionForSchedule(arena, svc.store.conn, schedule) orelse {
+            svc.mutex.unlock();
+            break :budget;
+        };
+        const stamp = companion_ops.localStamp(.local, nowMs());
+        const paused = companion_ops.exhausted(svc.store.conn, arena, owner, &stamp.day) catch false;
+        if (!paused) {
+            countCompanionBackground(daemon, svc, owner);
+            svc.mutex.unlock();
+            break :budget;
+        }
+        svc.mutex.unlock();
+        return finishScheduleRun(daemon, svc, schedule, run_id, .{ .status = "skipped", .err = "the companion's daily budget is used up" }, null);
+    }
     const workspace_id = schedule.target.workspaceId();
     const thread_id: []const u8 = switch (schedule.target) {
         .thread => |target| target.thread_id,
@@ -16110,18 +16514,7 @@ fn logCompanionRoutineRun(daemon: *Daemon, svc: *StoreService, schedule: schedul
     var arena_state = std.heap.ArenaAllocator.init(daemon.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const conn = svc.store.conn;
-    const parent_workspace = schedule.parent_workspace_id orelse schedule.target.workspaceId();
-    const id = blk: {
-        if (schedule.parent_thread_id) |parent| {
-            if (companions.idForThread(conn, arena, parent_workspace, parent) catch null) |found| break :blk found;
-        }
-        switch (schedule.target) {
-            .thread => |target| if (companions.idForThread(conn, arena, target.workspace_id, target.thread_id) catch null) |found| break :blk found,
-            .new_chat => {},
-        }
-        return;
-    };
+    const id = companionForSchedule(arena, svc.store.conn, schedule) orelse return;
     const summary = if (result.err) |err| std.fmt.allocPrint(arena, "{s}: {s}", .{ schedule.name, err }) catch schedule.name else schedule.name;
     writeCompanionActivity(daemon, id, .{
         .ts_ms = nowMs(),
@@ -16130,7 +16523,7 @@ fn logCompanionRoutineRun(daemon: *Daemon, svc: *StoreService, schedule: schedul
         .routine_id = schedule.id,
         .thread_id = result.thread_id,
         .workspace_id = schedule.target.workspaceId(),
-        .outcome = result.status,
+        .outcome = if (std.mem.eql(u8, result.status, "skipped")) "skipped_budget" else result.status,
     });
 }
 
@@ -16727,8 +17120,17 @@ fn companionNoteForTurnAlloc(daemon: *Daemon, allocator: std.mem.Allocator, turn
         return null;
     };
     if (note != null) {
+        if (std.mem.startsWith(u8, turn.turn_id, "child-event:")) {
+            // Event wakes are background turns; they count against the budget.
+            if (companions.idForThread(svc.store.conn, std.heap.page_allocator, turn.workspace_id, turn.local_thread_id) catch null) |id| {
+                defer std.heap.page_allocator.free(id);
+                countCompanionBackground(daemon, svc, id);
+            }
+        }
         const summary = if (std.mem.startsWith(u8, turn.turn_id, "child-event:"))
             "Woke for a crew report"
+        else if (std.mem.startsWith(u8, turn.turn_id, "ask:"))
+            "Asked from another chat"
         else if (std.mem.startsWith(u8, turn.turn_id, "schedule:"))
             "Woke for a routine run"
         else if (std.mem.startsWith(u8, turn.turn_id, "brief:"))
@@ -16773,6 +17175,7 @@ const CompanionTurnOutcome = struct {
 fn logCompanionTurnOutcome(daemon: *Daemon, svc: *StoreService, arena: std.mem.Allocator, outcome: CompanionTurnOutcome) void {
     const conn = svc.store.conn;
     if (companions.idForThread(conn, arena, outcome.workspace_id, outcome.thread_id) catch null) |id| {
+        publishCompanionsChange(daemon, svc, id);
         if (outcome.failed) writeCompanionActivity(daemon, id, .{
             .ts_ms = nowMs(),
             .kind = .@"error",
@@ -16784,6 +17187,7 @@ fn logCompanionTurnOutcome(daemon: *Daemon, svc: *StoreService, arena: std.mem.A
         return;
     }
     const parent = (companions.parentForCrewChild(conn, arena, outcome.workspace_id, outcome.thread_id) catch null) orelse return;
+    publishCompanionsChange(daemon, svc, parent.id);
     const title = blk: {
         var row = (conn.row("select t.title from threads t join workspaces w on w.id=t.workspace_id where w.workspace_id=? and t.local_thread_id=?", .{ outcome.workspace_id, outcome.thread_id }) catch null) orelse break :blk "Crew chat";
         defer row.deinit();
@@ -22286,6 +22690,8 @@ fn logCompanionApproval(daemon: *Daemon, turn: *ChatTurn, kind: companion_log.Ki
     const conn = svc.store.conn;
     const id = (companions.idForThread(conn, arena, turn.workspace_id, turn.local_thread_id) catch null) orelse
         if (companions.parentForCrewChild(conn, arena, turn.workspace_id, turn.local_thread_id) catch null) |parent| parent.id else return;
+    // Needs-you counts and crew attention changed.
+    publishCompanionsChange(daemon, svc, id);
     writeCompanionActivity(daemon, id, .{
         .ts_ms = nowMs(),
         .kind = kind,

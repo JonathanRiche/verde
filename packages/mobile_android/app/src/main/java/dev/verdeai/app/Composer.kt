@@ -140,6 +140,9 @@ internal fun ChatComposer(model: TranscriptModel, state: TranscriptState,
     /** Compact only: the idle placeholder ("Message Moss…"). */
     placeholderText: String? = null) {
     val composer = model.composer
+    // R2 @mention: sends that name a companion go to it (`companion.ask`), not to this chat.
+    val companionAsk = LocalCompanionAsk.current
+    SideEffect { composer.companionAsk = companionAsk }
     val view = state.composer?.let { current ->
         composer.pendingSelection?.let { current.copy(selection = it) } ?: current
     }
@@ -546,20 +549,34 @@ private fun Suggestions(composer: ComposerModel, view: ChatComposerView?) {
         val paths = view.mentions.distinctBy { it.path }.take(8)
         mentionSuggestions(paths).zip(paths).map { (shown, m) -> Suggestion(shown.first, shown.second) { composer.acceptMention(m.path) } }
     }
-    if (mention != null && rows.isEmpty()) return
+    // R2: `@` also offers the companions (not in a companion's own chat).
+    val companionRows = if (mention == null) emptyList() else companionMentionMatches(LocalCompanionMentions.current, mention.query).map { c ->
+        Suggestion(c.displayName, scopeLabel(c)) { composer.acceptCompanion(c.displayName) }
+    }
+    if (mention != null && rows.isEmpty() && companionRows.isEmpty()) return
     Column(Modifier.fillMaxWidth().heightIn(max = 200.dp).verticalScroll(rememberScrollState()).testTag(COMPOSER_SUGGESTIONS)) {
+        if (companionRows.isNotEmpty()) {
+            VerdeSection("Companions", inset = 4.dp)
+            for (row in companionRows) SuggestionRow(row, mono = false)
+            if (rows.isEmpty()) return@Column
+        }
         VerdeSection(if (slash != null) "Commands" else "Files", inset = 4.dp)
         if (rows.isEmpty()) Text(if (composer.slashLoading) "Loading commands…" else "No matching commands for this provider.",
             Modifier.padding(horizontal = 4.dp, vertical = 8.dp), color = VerdeColors.Subtle, style = MaterialTheme.typography.bodySmall)
-        for (row in rows) Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(7.dp))
-            .clickable(role = Role.Button, onClick = row.accept)
-            .nameOnly(listOfNotNull(row.label, row.detail).joinToString(", "))
-            .padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(row.label, style = MaterialTheme.typography.bodyMedium.copy(fontFamily = if (slash != null) VerdeMono else VerdeSans),
-                color = VerdeColors.Text, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            row.detail?.let { Text(it, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodySmall,
-                color = VerdeColors.Subtle, maxLines = 1, overflow = TextOverflow.MiddleEllipsis) }
-        }
+        for (row in rows) SuggestionRow(row, mono = slash != null)
+    }
+}
+
+@Composable
+private fun SuggestionRow(row: Suggestion, mono: Boolean) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(7.dp))
+        .clickable(role = Role.Button, onClick = row.accept)
+        .nameOnly(listOfNotNull(row.label, row.detail).joinToString(", "))
+        .padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(row.label, style = MaterialTheme.typography.bodyMedium.copy(fontFamily = if (mono) VerdeMono else VerdeSans),
+            color = VerdeColors.Text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        row.detail?.let { Text(it, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodySmall,
+            color = VerdeColors.Subtle, maxLines = 1, overflow = TextOverflow.MiddleEllipsis) }
     }
 }
 

@@ -1,0 +1,1055 @@
+import {
+  For, Match, Show, Switch, createEffect, createMemo, createResource, createSignal, on, onCleanup, type JSX,
+} from 'solid-js'
+
+import { COMPANIONS_WORKSPACE_ID, type Companion } from '../lib/companion'
+import {
+  ATTENTION_DOT, ATTENTION_LABEL, MEMORY_MAX_BYTES, activityLabel, answerApproval, budgetMeter, crewByWorkspace, extendBudget, fetchActivity,
+  crewStartedAt, fetchMemory, fetchNeeds, fetchRoutines, nextUp, relativeTime, rememberedFromMessage, rememberedEntries, stripMemoryMarkers, undoMemory, resolveAccess, resolveRoutine, runRoutine, setRoutineEnabled,
+  workspacesWorkingIn, writeMemory, type ActivityEvent, type CrewEntry, type MemoryFile, type NeedsCard, type R2Read, type Routine,
+} from '../lib/companion_r2'
+import { call, companion } from '../lib/companion_state'
+import { LOOK_LABELS } from '../lib/companionLooks'
+import { store } from '../lib/store'
+import type { LivePane, Message } from '../lib/types'
+import { providerLabel } from '../lib/web_actions'
+import { modelOptionsFor } from '../lib/models'
+import { ChatPane, type TranscriptExtra } from './ChatPane'
+import { BrainFields, CompanionEdit, companionRowState } from './Companion'
+import { CompanionAvatar } from './CompanionAvatar'
+import { Icon } from './Icons'
+
+/// The full companion view (Revision R2.2, mockup section 4): header with
+/// scope, brain, budget and ⋯; the companion's conversation in the normal
+/// chat view with crew cards; and the right panel tabs. Also the global
+/// Needs-you list opened from the sidebar.
+
+const workspaceLabel = (id: string) => store.workspaces().find((row) => row.workspace_id === id)?.label ?? id
+const errorText = (error: unknown, fallback: string) => (error instanceof Error ? error.message : fallback)
+const reachableWorkspaces = () =>
+  store.workspaces().filter((row) => !row.archived && row.workspace_id !== COMPANIONS_WORKSPACE_ID)
+const BUTTON = 'min-h-[32px] rounded-[7px] border border-[var(--border-muted)] px-2.5 text-[12.5px] hover:bg-[var(--accent-hover)] disabled:cursor-default disabled:opacity-40'
+const PRIMARY = 'min-h-[32px] rounded-[7px] bg-[var(--accent)] px-2.5 text-[12.5px] font-medium text-black disabled:cursor-default disabled:opacity-40'
+const DANGER = 'min-h-[32px] rounded-[7px] border border-[color-mix(in_srgb,var(--danger)_55%,var(--border-muted))] px-2.5 text-[12.5px] text-[var(--danger)] hover:bg-[color-mix(in_srgb,var(--danger)_12%,transparent)] disabled:cursor-default disabled:opacity-40'
+
+/// Runs an action with a busy flag and a notice on failure.
+function useAction() {
+  const [busy, setBusy] = createSignal(false)
+  const run = async (action: () => Promise<unknown>, fallback: string) => {
+    if (busy()) return false
+    setBusy(true)
+    try {
+      await action()
+      return true
+    } catch (error) {
+      store.setNotice(errorText(error, fallback))
+      return false
+    } finally {
+      setBusy(false)
+    }
+  }
+  return { busy, run }
+}
+
+/// Whether the viewport is wide enough for the side-by-side rail.
+function useWide() {
+  const query = typeof window !== 'undefined' ? window.matchMedia('(min-width: 1180px)') : null
+  const [wide, setWide] = createSignal(query?.matches ?? true)
+  if (query) {
+    const listener = () => setWide(query.matches)
+    query.addEventListener('change', listener)
+    onCleanup(() => query.removeEventListener('change', listener))
+  }
+  return wide
+}
+
+/// A popover anchored under a trigger: Escape and outside clicks close it,
+/// focus moves in on open and back to the trigger on close.
+function Popover(props: {
+  open: boolean
+  onClose: () => void
+  trigger: () => HTMLElement | undefined
+  label: string
+  class?: string
+  role?: 'dialog' | 'menu'
+  children: JSX.Element
+}) {
+  let panel: HTMLDivElement | undefined
+  createEffect(() => {
+    if (!props.open) return
+    queueMicrotask(() => panel?.querySelector<HTMLElement>('button:not(:disabled), input, select, textarea, [tabindex="0"]')?.focus())
+    const onPointer = (event: PointerEvent) => {
+      const target = event.target as Node
+      if (panel?.contains(target) || props.trigger()?.contains(target)) return
+      props.onClose()
+    }
+    window.addEventListener('pointerdown', onPointer, true)
+    onCleanup(() => window.removeEventListener('pointerdown', onPointer, true))
+  })
+  const close = () => {
+    props.onClose()
+    queueMicrotask(() => props.trigger()?.focus())
+  }
+  return (
+    <Show when={props.open}>
+      <div
+        ref={(node) => { panel = node }}
+        role={props.role ?? 'dialog'}
+        aria-label={props.label}
+        class={`companion-ui anim-pop absolute z-30 mt-1 rounded-[10px] border border-[var(--border-muted)] bg-[var(--panel)] p-1.5 text-[13px] shadow-[0_12px_40px_rgba(0,0,0,0.45)] ${props.class ?? ''}`}
+        onKeyDown={(event) => {
+          if (event.key === 'Escape') {
+            event.preventDefault()
+            event.stopPropagation()
+            close()
+            return
+          }
+          if (props.role === 'menu' && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+            const items = [...(panel?.querySelectorAll<HTMLElement>('[role="menuitem"]:not(:disabled)') ?? [])]
+            const index = items.indexOf(document.activeElement as HTMLElement)
+            const next = items[(index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length]
+            event.preventDefault()
+            next?.focus()
+          }
+        }}
+      >
+        {props.children}
+      </div>
+    </Show>
+  )
+}
+
+// ---- Main area entry ------------------------------------------------------------
+
+/// Rendered by App in place of the workspace canvas while open.
+export function CompanionMainArea() {
+  return (
+    <div class="companion-ui flex min-h-0 flex-1 flex-col bg-[var(--chat-black)]">
+      <Show when={companion.mainView() === 'needs'} fallback={
+        <Show when={companion.active()} keyed fallback={<NoCompanion />}>
+          {(row) => <CompanionView companion={row} />}
+        </Show>
+      }>
+        <NeedsYouView />
+      </Show>
+    </div>
+  )
+}
+
+function NoCompanion() {
+  return (
+    <div class="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+      <CompanionAvatar look="cubby" state="idle" class="h-24 w-24" />
+      <p class="text-[15px]">You have no companions yet.</p>
+      <div class="flex gap-2">
+        <button type="button" class={PRIMARY} onClick={() => void companion.open('create')}>Create a companion</button>
+        <button type="button" class={BUTTON} onClick={() => companion.closeMain()}>Close</button>
+      </div>
+    </div>
+  )
+}
+
+// ---- Companion view ---------------------------------------------------------------
+
+type RailTab = 'chat' | 'needs' | 'activity' | 'crew' | 'routines' | 'memory' | 'settings'
+
+function CompanionView(props: { companion: Companion }) {
+  // `props.companion` is keyed by object; read the live row by id.
+  const row = () => companion.companions().find((item) => item.id === props.companion.id) ?? props.companion
+  const wide = useWide()
+  const [tab, setTab] = createSignal<RailTab>('needs')
+  createEffect(on(wide, (isWide) => { if (!isWide && tab() !== 'chat') setTab('chat'); if (isWide && tab() === 'chat') setTab('needs') }))
+  const crew = createMemo(() => companion.crewIndex().filter((entry) => entry.companion_id === row().id))
+  const [routines, { refetch: refetchRoutines }] = createResource(
+    () => (store.connected() ? { id: row().id, thread_id: row().thread_id, rev: store.companionsRevision() } : null),
+    (key) => fetchRoutines(call, key),
+  )
+  const [needs, { refetch: refetchNeeds }] = createResource(
+    () => (store.connected() ? { id: row().id, rev: store.companionsRevision(), approvals: store.needsYou().length } : null),
+    (key) => fetchNeeds(call, key.id),
+  )
+  const routineList = () => (routines()?.status === 'ok' ? (routines() as { value: Routine[] }).value : [])
+  const needsCards = createMemo(() => companionNeeds(row(), crew(), needs()))
+  // Crew cards sit in the transcript at the time each crew chat started.
+  const [activity] = createResource(
+    () => (store.connected() ? { id: row().id, crew: crew().length, rev: store.companionsRevision() } : null),
+    (key) => fetchActivity(call, key.id, 200),
+  )
+  const crewExtras = (): TranscriptExtra[] => {
+    const events = activity()?.status === 'ok' ? (activity() as { status: 'ok'; value: ActivityEvent[] }).value : []
+    return crew().map((entry) => ({
+      key: `crew:${entry.workspace_id}:${entry.thread_id}`,
+      ts_ms: crewStartedAt(entry, events),
+      version: `${entry.title}|${entry.attention}|${row().look}|${row().shape}|${row().color}`,
+      render: () => <CrewCard entry={entry} owner={row()} />,
+    }))
+  }
+  const pane = () => store.companionPane()
+  const tabs = (): Array<{ id: RailTab; label: string; count?: number }> => [
+    ...(wide() ? [] : [{ id: 'chat' as const, label: 'Chat' }]),
+    { id: 'needs', label: 'Needs you', count: needsCards().length },
+    { id: 'activity', label: 'Activity' },
+    { id: 'crew', label: 'Crew' },
+    { id: 'routines', label: 'Routines' },
+    { id: 'memory', label: 'Memory' },
+    { id: 'settings', label: '⚙︎' },
+  ]
+
+  return (
+    <div class="flex min-h-0 flex-1 flex-col">
+      <CompanionHeader companion={row()} crew={crew()} onEdit={() => setTab('settings')} />
+      <div class="flex min-h-0 flex-1">
+        <Show when={wide() || tab() === 'chat'}>
+          <div class="flex min-h-0 min-w-0 flex-1 flex-col">
+            <Show when={pane()} keyed fallback={<ConversationMissing companion={row()} />}>
+              {(live) => <ChatPane pane={live} embedded={{
+                placeholder: `Message ${row().name}… (@ a workspace, chat or companion)`,
+                extras: crewExtras,
+                annotate: (message) => <RememberedChip message={message} companion={row()} />,
+              }} />}
+            </Show>
+          </div>
+        </Show>
+        <Show when={wide() || tab() !== 'chat'}>
+          <aside class={`flex min-h-0 flex-col border-l border-[var(--border-muted)] bg-[var(--panel)] ${wide() ? 'w-[360px] shrink-0' : 'min-w-0 flex-1'}`}>
+            <RailTabs tabs={tabs()} value={tab()} onChange={setTab} />
+            <div id="companion-rail-panel" role="tabpanel" class="min-h-0 flex-1 overflow-y-auto p-3 scrollbar-thin">
+              <Switch>
+                <Match when={tab() === 'needs'}>
+                  <NeedsList cards={needsCards()} unsupported={needs()?.status === 'unsupported'} onChanged={() => { void refetchNeeds(); void companion.refresh() }} />
+                  <Show when={wide()}>
+                    <CrewByWorkspace crew={crew()} />
+                    <NextUp routine={nextUp(routineList())} companion={row()} onChanged={() => void refetchRoutines()} />
+                  </Show>
+                </Match>
+                <Match when={tab() === 'activity'}><ActivityTab companion={row()} /></Match>
+                <Match when={tab() === 'crew'}>
+                  <CrewByWorkspace crew={crew()} />
+                  <NextUp routine={nextUp(routineList())} companion={row()} onChanged={() => void refetchRoutines()} />
+                </Match>
+                <Match when={tab() === 'routines'}>
+                  <RoutinesTab companion={row()} result={routines()} onChanged={() => void refetchRoutines()} />
+                </Match>
+                <Match when={tab() === 'memory'}><MemoryTab companion={row()} /></Match>
+                <Match when={tab() === 'settings'}><SettingsTab companion={row()} /></Match>
+              </Switch>
+            </div>
+          </aside>
+        </Show>
+      </div>
+    </div>
+  )
+}
+
+function RailTabs(props: { tabs: Array<{ id: RailTab; label: string; count?: number }>; value: RailTab; onChange: (tab: RailTab) => void }) {
+  let root: HTMLDivElement | undefined
+  const keys = (event: KeyboardEvent) => {
+    const ids = props.tabs.map((row) => row.id)
+    const index = ids.indexOf(props.value)
+    const next = event.key === 'ArrowRight' ? (index + 1) % ids.length
+      : event.key === 'ArrowLeft' ? (index - 1 + ids.length) % ids.length
+        : event.key === 'Home' ? 0 : event.key === 'End' ? ids.length - 1 : -1
+    if (next < 0) return
+    event.preventDefault()
+    props.onChange(ids[next]!)
+    root?.querySelector<HTMLElement>(`[data-tab="${ids[next]}"]`)?.focus()
+  }
+  return (
+    <div ref={(node) => { root = node }} role="tablist" aria-label="Companion panels" class="flex shrink-0 gap-0.5 overflow-x-auto border-b border-[var(--border-muted)] px-2 pt-2 scrollbar-thin" onKeyDown={keys}>
+      <For each={props.tabs}>
+        {(row) => (
+          <button
+            type="button"
+            role="tab"
+            data-tab={row.id}
+            aria-selected={props.value === row.id}
+            aria-controls="companion-rail-panel"
+            aria-label={row.id === 'settings' ? 'Settings' : undefined}
+            tabindex={props.value === row.id ? 0 : -1}
+            class={`flex shrink-0 items-center gap-1 rounded-t-[7px] border-b-2 px-2.5 py-1.5 text-[12.5px] ${
+              props.value === row.id ? 'border-[var(--accent)] text-[var(--text)]' : 'border-transparent text-[var(--text-muted)] hover:text-[var(--text)]'
+            }`}
+            onClick={() => props.onChange(row.id)}
+          >
+            {row.label}
+            <Show when={(row.count ?? 0) > 0}>
+              <span class="grid h-4 min-w-4 place-items-center rounded-full bg-[var(--warning)] px-1 text-[10px] font-semibold text-black">{row.count}</span>
+            </Show>
+          </button>
+        )}
+      </For>
+    </div>
+  )
+}
+
+// ---- Header -------------------------------------------------------------------------
+
+function CompanionHeader(props: { companion: Companion; crew: CrewEntry[]; onEdit: () => void }) {
+  const working = () => workspacesWorkingIn(props.crew, props.companion.id).length
+  const meter = () => budgetMeter(props.companion.budget)
+  return (
+    <header class="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-b border-[var(--border-muted)] bg-[var(--panel)] px-4 py-2.5">
+      <CompanionAvatar
+        look={props.companion.look} shape={props.companion.shape} color={props.companion.color}
+        state={companionRowState(props.companion)} class="h-[42px] w-[42px]"
+      />
+      <div class="min-w-0 flex-1">
+        <h1 class="flex items-center gap-2 text-[16px] font-semibold">
+          <span class="truncate">{props.companion.name}</span>
+          <Show when={props.companion.lead}>
+            <span class="shrink-0 rounded-full border border-[var(--border-muted)] px-2 py-px text-[10.5px] font-normal text-[var(--text-muted)]">★ lead</span>
+          </Show>
+        </h1>
+        <p class="truncate select-text text-[11.5px] text-[var(--text-subtle)]">
+          {working() > 0 ? `Working in ${working()} ${working() === 1 ? 'workspace' : 'workspaces'}` : 'Idle'} · {LOOK_LABELS[props.companion.look]} look
+        </p>
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        <ScopeMenu companion={props.companion} />
+        <BrainMenu companion={props.companion} />
+        <span
+          class="flex items-center gap-1.5 text-[12px] text-[var(--text-muted)]"
+          title={`Background turns today: ${meter().label}`}
+          role="meter"
+          aria-label="Background turns used today"
+          aria-valuemin={0}
+          aria-valuemax={props.companion.budget.limit + props.companion.budget.extra_today}
+          aria-valuenow={props.companion.budget.used}
+        >
+          <span class="h-1.5 w-12 overflow-hidden rounded-full bg-[var(--panel-muted)]">
+            <span
+              class="block h-full rounded-full"
+              style={{ width: `${Math.round(meter().fill * 100)}%`, background: meter().tone === 'ok' ? 'var(--accent)' : meter().tone === 'warn' ? 'var(--warning)' : 'var(--danger)' }}
+            />
+          </span>
+          {meter().label}
+        </span>
+        <MoreMenu companion={props.companion} onEdit={props.onEdit} />
+        <button
+          type="button"
+          class="grid h-8 w-8 place-items-center rounded-[7px] text-[var(--text-subtle)] hover:bg-[var(--accent-hover)] hover:text-[var(--text)]"
+          aria-label="Close companion view"
+          title="Close"
+          onClick={() => companion.closeMain()}
+        >
+          <Icon name="close" class="h-4 w-4" />
+        </button>
+      </div>
+    </header>
+  )
+}
+
+const pillClass = (active = false) =>
+  `flex h-8 items-center gap-1 rounded-full border px-3 text-[12.5px] hover:bg-[var(--accent-hover)] ${
+    active ? 'border-[var(--accent)] text-[var(--text)]' : 'border-[var(--border-muted)] text-[var(--text-muted)]'
+  }`
+
+/// "↔ All workspaces ▾": where the companion can work (mockup's scope popover).
+function ScopeMenu(props: { companion: Companion }) {
+  let trigger: HTMLButtonElement | undefined
+  const [open, setOpen] = createSignal(false)
+  const workspaces = reachableWorkspaces
+  const all = () => props.companion.scope === 'all'
+  const selected = () => (all() ? workspaces().map((row) => row.workspace_id) : props.companion.scope_workspace_ids)
+  const label = () => (all() ? 'All workspaces' : `${props.companion.scope_workspace_ids.length} ${props.companion.scope_workspace_ids.length === 1 ? 'workspace' : 'workspaces'}`)
+  const save = (scope: 'all' | 'selected', ids: string[]) => {
+    if (scope === 'selected' && ids.length === 0) {
+      store.setNotice('Pick at least one workspace, or choose All workspaces.')
+      return
+    }
+    void companion.update(props.companion.id, { scope, scope_workspace_ids: scope === 'all' ? [] : ids })
+  }
+  const toggle = (id: string, on: boolean) => {
+    const next = on ? [...new Set([...selected(), id])] : selected().filter((row) => row !== id)
+    save('selected', next)
+  }
+  return (
+    <div class="relative">
+      <button
+        ref={(node) => { trigger = node }}
+        type="button"
+        class={pillClass(true)}
+        aria-haspopup="dialog"
+        aria-expanded={open()}
+        onClick={() => setOpen((value) => !value)}
+      >
+        ↔ {label()} <Icon name="chevronDown" class="h-3.5 w-3.5" />
+      </button>
+      <Popover open={open()} onClose={() => setOpen(false)} trigger={() => trigger} label={`Where can ${props.companion.name} work?`} class="right-0 w-[300px]">
+        <div class="px-2 pt-1 pb-1.5 text-[11px] font-semibold tracking-wide text-[var(--text-subtle)]">WHERE CAN {props.companion.name.toUpperCase()} WORK?</div>
+        <div role="radiogroup" aria-label="Scope">
+          <button type="button" role="radio" aria-checked={all()} class="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left hover:bg-[var(--accent-hover)]" onClick={() => save('all', [])}>
+            <Radio on={all()} /> <span class="flex-1">All workspaces</span><span class="text-[11.5px] text-[var(--text-subtle)]">{workspaces().length}</span>
+          </button>
+          <button type="button" role="radio" aria-checked={!all()} class="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left hover:bg-[var(--accent-hover)]" onClick={() => save('selected', selected())}>
+            <Radio on={!all()} /> <span class="flex-1">Only selected</span>
+          </button>
+        </div>
+        <ul class="flex max-h-48 flex-col gap-0.5 overflow-y-auto py-1 pr-1 pl-7 scrollbar-thin" aria-label="Workspaces">
+          <For each={workspaces()}>
+            {(row) => (
+              <li>
+                <label class="flex cursor-pointer items-center gap-2 rounded-[6px] px-1.5 py-1 text-[12.5px] text-[var(--text-muted)] hover:bg-[var(--accent-hover)]">
+                  <input
+                    type="checkbox"
+                    class="h-3.5 w-3.5 cursor-pointer accent-[var(--accent)]"
+                    checked={selected().includes(row.workspace_id)}
+                    onChange={(event) => toggle(row.workspace_id, event.currentTarget.checked)}
+                  />
+                  <span class="truncate">{row.label}</span>
+                </label>
+              </li>
+            )}
+          </For>
+        </ul>
+        <div class="my-1 h-px bg-[var(--border-muted)]" />
+        <div class="flex items-center gap-2 px-2 py-1.5">
+          <span id={`scope-auto-${props.companion.id}`} class="flex-1">Include new workspaces automatically</span>
+          <button
+            type="button"
+            role="switch"
+            class="settings-switch"
+            aria-checked={all()}
+            aria-labelledby={`scope-auto-${props.companion.id}`}
+            onClick={() => (all() ? save('selected', selected()) : save('all', []))}
+          />
+        </div>
+        <p class="px-2 pb-1.5 select-text text-[11.5px] text-[var(--text-subtle)]">
+          Outside its scope, {props.companion.name} has to ask first, and the request shows up in Needs you.
+        </p>
+      </Popover>
+    </div>
+  )
+}
+
+function Radio(props: { on: boolean }) {
+  return (
+    <span class={`grid h-3.5 w-3.5 shrink-0 place-items-center rounded-full border ${props.on ? 'border-[var(--accent)]' : 'border-[var(--text-subtle)]'}`} aria-hidden="true">
+      <Show when={props.on}><span class="h-1.5 w-1.5 rounded-full bg-[var(--accent)]" /></Show>
+    </span>
+  )
+}
+
+/// "Claude · Opus 5.5 ▾": harness and model.
+function BrainMenu(props: { companion: Companion }) {
+  let trigger: HTMLButtonElement | undefined
+  const [open, setOpen] = createSignal(false)
+  const [provider, setProvider] = createSignal(props.companion.provider)
+  const [model, setModel] = createSignal(props.companion.model)
+  createEffect(on(open, (isOpen) => {
+    if (!isOpen) return
+    setProvider(props.companion.provider || 'claude')
+    setModel(props.companion.model)
+  }))
+  const label = () => {
+    const options = store.providerModels(props.companion.provider) ?? modelOptionsFor(props.companion.provider)
+    const modelName = options.find((row) => row.value === props.companion.model)?.label ?? props.companion.model
+    return [providerLabel(props.companion.provider || 'claude'), modelName].filter(Boolean).join(' · ')
+  }
+  const save = async () => {
+    if (!provider() || !model()) return
+    const ok = await companion.update(props.companion.id, { provider: provider(), model: model() })
+    const live = store.companionPane()
+    if (ok && live && !store.paneWorking(live)) await store.updateThreadSettings(live, { provider: provider(), model_ref: model() })
+    if (ok) {
+      setOpen(false)
+      trigger?.focus()
+    }
+  }
+  return (
+    <div class="relative">
+      <button ref={(node) => { trigger = node }} type="button" class={pillClass()} aria-haspopup="dialog" aria-expanded={open()} onClick={() => setOpen((value) => !value)}>
+        {label()} <Icon name="chevronDown" class="h-3.5 w-3.5" />
+      </button>
+      <Popover open={open()} onClose={() => setOpen(false)} trigger={() => trigger} label="Brain" class="right-0 w-[320px] p-3">
+        <Show when={open()}>
+          <BrainFields idPrefix={`brain-${props.companion.id}`} provider={provider()} model={model()} onProvider={setProvider} onModel={setModel} keepModel={Boolean(props.companion.model)} />
+        </Show>
+        <div class="mt-3 flex justify-end gap-2">
+          <button type="button" class={BUTTON} onClick={() => { setOpen(false); trigger?.focus() }}>Cancel</button>
+          <button type="button" class={PRIMARY} disabled={companion.saving() || (provider() === props.companion.provider && model() === props.companion.model)} onClick={() => void save()}>Save</button>
+        </div>
+      </Popover>
+    </div>
+  )
+}
+
+/// "⋯": Edit, New conversation, Make lead, Delete.
+function MoreMenu(props: { companion: Companion; onEdit: () => void }) {
+  let trigger: HTMLButtonElement | undefined
+  const [open, setOpen] = createSignal(false)
+  const [confirm, setConfirm] = createSignal(false)
+  createEffect(on(open, () => setConfirm(false)))
+  const item = 'flex w-full items-center rounded-[7px] px-2.5 py-1.5 text-left hover:bg-[var(--accent-hover)] disabled:cursor-default disabled:opacity-40'
+  const close = () => { setOpen(false); trigger?.focus() }
+  return (
+    <div class="relative">
+      <button ref={(node) => { trigger = node }} type="button" class={pillClass()} aria-label="More actions" aria-haspopup="menu" aria-expanded={open()} onClick={() => setOpen((value) => !value)}>⋯</button>
+      <Popover open={open()} onClose={() => setOpen(false)} trigger={() => trigger} label="Companion actions" role="menu" class="right-0 w-[220px]">
+        <Show
+          when={!confirm()}
+          fallback={
+            <div class="p-1.5" role="none">
+              <p class="mb-2 select-text text-[12.5px]">Delete {props.companion.name}? Its conversation and memory are deleted.</p>
+              <div class="flex gap-2">
+                <button type="button" role="menuitem" class={DANGER} disabled={companion.saving()} onClick={() => void companion.remove(props.companion.id).then((ok) => { if (ok) { setOpen(false); companion.closeMain() } })}>Delete</button>
+                <button type="button" role="menuitem" class={BUTTON} onClick={() => setConfirm(false)}>Keep</button>
+              </div>
+            </div>
+          }
+        >
+          <button type="button" role="menuitem" class={item} onClick={() => { close(); props.onEdit() }}>Edit</button>
+          <button type="button" role="menuitem" class={item} disabled={companion.saving()} onClick={() => { close(); void companion.startNewConversation(props.companion.id) }}>New conversation</button>
+          <button type="button" role="menuitem" class={item} disabled={companion.saving()} onClick={() => { close(); void companion.update(props.companion.id, { lead: !props.companion.lead }) }}>
+            {props.companion.lead ? 'Remove lead' : 'Make lead'}
+          </button>
+          <div class="my-1 h-px bg-[var(--border-muted)]" role="none" />
+          <button type="button" role="menuitem" class={`${item} text-[var(--danger)]`} onClick={() => setConfirm(true)}>Delete…</button>
+        </Show>
+      </Popover>
+    </div>
+  )
+}
+
+// ---- Body pieces ------------------------------------------------------------------
+
+function ConversationMissing(props: { companion: Companion }) {
+  return (
+    <div class="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center text-[13px] text-[var(--text-muted)]" role="status">
+      <CompanionAvatar look={props.companion.look} shape={props.companion.shape} color={props.companion.color} state="idle" class="h-20 w-20" />
+      <p>{props.companion.thread_id ? 'Loading the conversation…' : `${props.companion.name} has no conversation yet.`}</p>
+      <div class="flex gap-2">
+        <button type="button" class={BUTTON} onClick={() => void companion.refresh()}>Check again</button>
+        <button type="button" class={BUTTON} disabled={companion.saving()} onClick={() => void companion.startNewConversation(props.companion.id)}>Start a new conversation</button>
+      </div>
+    </div>
+  )
+}
+
+/// A crew task card in the transcript: avatar, workspace chip, title and a
+/// status dot (mockup's side pills).
+function CrewCard(props: { entry: CrewEntry; owner: Companion }) {
+  const state = () => {
+    switch (props.entry.attention) {
+      case 'needs_you': return 'waiting' as const
+      case 'working': return 'working' as const
+      case 'done': return 'done' as const
+      case 'failed': return 'blocked' as const
+      default: return 'idle' as const
+    }
+  }
+  return (
+    <button
+      type="button"
+      class="companion-ui flex w-full min-w-0 max-w-[640px] items-center gap-2 rounded-[10px] border border-[var(--border-muted)] bg-[var(--panel)] px-2.5 py-1.5 text-left text-[12.5px] hover:bg-[var(--accent-hover)]"
+      title={`Open ${props.entry.title}`}
+      onClick={() => void store.openChat(props.entry.workspace_id, props.entry.thread_id).then((ok) => { if (ok) companion.closeMain() })}
+    >
+      <CompanionAvatar look={props.owner.look} shape={props.owner.shape} color={props.owner.color} state={state()} class="h-5 w-5" decorations={false} />
+      <span class="shrink-0 rounded-[5px] bg-[var(--panel-alt)] px-1.5 py-px text-[11px] text-[var(--text-muted)]">▤ {workspaceLabel(props.entry.workspace_id)}</span>
+      <b class="min-w-0 flex-1 truncate font-medium">{props.entry.title}</b>
+      <span class="h-2 w-2 shrink-0 rounded-full" style={{ background: ATTENTION_DOT[props.entry.attention] }} aria-hidden="true" />
+      <span class="shrink-0 text-[11.5px] text-[var(--text-subtle)]">{ATTENTION_LABEL[props.entry.attention]}</span>
+    </button>
+  )
+}
+
+/// "🧠 Remembered: <topic> → <text> · Undo" after a `remember` tool call.
+const [undoneMemories, setUndoneMemories] = createSignal<ReadonlySet<string>>(new Set())
+
+function RememberedChip(props: { message: Message; companion: Companion }) {
+  const entry = createMemo(() => rememberedFromMessage(props.message))
+  const action = useAction()
+  const undone = () => Boolean(entry() && undoneMemories().has(entry()!.memory_id))
+  const undo = () => {
+    const current = entry()
+    if (!current) return
+    void action.run(() => undoMemory(call, props.companion.id, current.memory_id), 'Could not undo').then((ok) => {
+      if (ok) setUndoneMemories((prev) => new Set([...prev, current.memory_id]))
+    })
+  }
+  return (
+    <Show when={entry()}>
+      {(row) => (
+        <div class={`companion-ui mt-1.5 flex w-fit max-w-full items-center gap-1.5 rounded-full border border-[var(--border-muted)] bg-[var(--panel)] px-2.5 py-1 text-[12px] ${undone() ? 'opacity-60' : ''}`}>
+          <span aria-hidden="true">🧠</span>
+          <span class="min-w-0 select-text">
+            {undone() ? 'Forgotten: ' : 'Remembered: '}
+            <Show when={row().topic}><b>{row().topic}</b> → </Show>
+            <span class={undone() ? 'line-through' : ''}>{row().text || 'a note'}</span>
+          </span>
+          <Show when={!undone()}>
+            <span aria-hidden="true" class="text-[var(--text-subtle)]">·</span>
+            <button type="button" class="shrink-0 text-[var(--accent)] underline underline-offset-2 disabled:cursor-default disabled:opacity-40" disabled={action.busy()} onClick={undo}>Undo</button>
+          </Show>
+        </div>
+      )}
+    </Show>
+  )
+}
+
+// ---- Needs you -----------------------------------------------------------------
+
+/// Approvals the web already sees in the snapshot, as needs-you cards.
+function approvalCards(filter: (workspace_id: string, thread_id: string) => boolean): NeedsCard[] {
+  return store.needsYou()
+    .filter((row) => filter(row.workspace_id, row.local_thread_id))
+    .map((row) => ({
+      kind: 'approval' as const,
+      key: `approval:${row.workspace_id}:${row.local_thread_id}`,
+      companion_id: '',
+      title: row.title,
+      body: row.approval_title,
+      meta: '',
+      workspace_id: row.workspace_id,
+      thread_id: row.local_thread_id,
+      approval_id: '',
+      request_id: '',
+      schedule_id: '',
+      turn_id: '',
+      call_id: '',
+    }))
+}
+
+/// Cards for one companion: the daemon's list when available, plus live
+/// approvals on its thread and crew (deduplicated by chat).
+function companionNeeds(row: Companion, crew: CrewEntry[], result: R2Read<NeedsCard[]> | undefined): NeedsCard[] {
+  const mine = (workspace_id: string, thread_id: string) =>
+    (thread_id === row.thread_id) || crew.some((entry) => entry.workspace_id === workspace_id && entry.thread_id === thread_id)
+  const daemon = result?.status === 'ok' ? result.value : []
+  const approvals = approvalCards(mine).filter((card) =>
+    !daemon.some((other) => other.kind === 'approval' && other.thread_id === card.thread_id && other.workspace_id === card.workspace_id))
+  return [...daemon, ...approvals]
+}
+
+function NeedsList(props: { cards: NeedsCard[]; unsupported?: boolean; onChanged: () => void; showOwner?: boolean }) {
+  return (
+    <div class="flex flex-col gap-2">
+      <For each={props.cards} fallback={<p class="py-6 text-center text-[12.5px] text-[var(--text-muted)]">Nothing needs you right now.</p>}>
+        {(card) => <NeedsCardView card={card} onChanged={props.onChanged} showOwner={props.showOwner} />}
+      </For>
+      <Show when={props.unsupported}>
+        <p class="text-[11.5px] text-[var(--text-subtle)]">Workspace requests, routine proposals and budget cards need a newer Verde.</p>
+      </Show>
+    </div>
+  )
+}
+
+function NeedsCardView(props: { card: NeedsCard; onChanged: () => void; showOwner?: boolean }) {
+  const action = useAction()
+  const owner = () => companion.companions().find((row) => row.id === props.card.companion_id) ?? (props.card.companion_id ? null : null)
+  const pane = (): LivePane | undefined =>
+    [...store.activePanes(), ...store.openPanes()].find((row) => row.kind === 'chat' && row.workspace_id === props.card.workspace_id && row.thread_id === props.card.thread_id)
+  const done = (ok: boolean) => { if (ok) props.onChanged() }
+  const openChat = () => void store.openChat(props.card.workspace_id, props.card.thread_id).then((ok) => { if (ok) companion.closeMain() })
+  const canAnswer = () => Boolean(pane() || (props.card.turn_id && props.card.call_id))
+  const approve = (decision: 'approve' | 'deny') => {
+    const live = pane()
+    if (live) {
+      void action.run(async () => { if (!await store.resolveApproval(live, decision)) throw new Error('Could not answer the approval') }, 'Could not answer the approval').then(done)
+      return
+    }
+    if (props.card.turn_id && props.card.call_id) {
+      void action.run(() => answerApproval(call, props.card.turn_id, props.card.call_id, decision), 'Could not answer the approval').then(done)
+      return
+    }
+    openChat()
+  }
+  const tone = () => (props.card.kind === 'budget' || props.card.kind === 'blocked' ? 'var(--danger)' : 'var(--warning)')
+  const name = () => owner()?.name ?? 'Your companion'
+  return (
+    <section class="rounded-[10px] border bg-[var(--chat-black)] p-2.5 text-[12.5px]" style={{ 'border-color': `color-mix(in srgb, ${tone()} 55%, var(--border-muted))` }} aria-label={props.card.title || props.card.kind}>
+      <div class="flex items-center gap-1.5 text-[12px] font-medium">
+        <Show when={owner()} fallback={<span class="h-2 w-2 shrink-0 rounded-full" style={{ background: tone() }} aria-hidden="true" />}>
+          {(row) => <CompanionAvatar look={row().look} shape={row().shape} color={row().color} state="idle" class="h-3.5 w-3.5" decorations={false} />}
+        </Show>
+        <Switch>
+          <Match when={props.card.kind === 'approval'}>
+            <span>Approval</span>
+            <Show when={props.card.workspace_id}><span class="rounded-[5px] bg-[var(--panel-alt)] px-1.5 text-[11px] text-[var(--text-muted)]">▤ {workspaceLabel(props.card.workspace_id)}</span></Show>
+            <span class="min-w-0 truncate">{props.card.title}</span>
+          </Match>
+          <Match when={props.card.kind === 'workspace_request'}><span>{name()} wants a new workspace</span></Match>
+          <Match when={props.card.kind === 'routine_proposal'}><span>{name()} proposes a routine</span></Match>
+          <Match when={props.card.kind === 'budget'}><span>{name()} is near its daily budget</span></Match>
+          <Match when={props.card.kind === 'blocked'}><span>{name()} is blocked</span></Match>
+        </Switch>
+      </div>
+      <Show when={props.card.kind === 'workspace_request'} fallback={
+        <Show when={props.card.body}><p class="mt-1 select-text text-[var(--text)]">{props.card.body}</p></Show>
+      }>
+        <p class="mt-1 select-text">Access <b>{workspaceLabel(props.card.workspace_id)}</b>?</p>
+      </Show>
+      <Show when={props.card.meta}><p class="mt-0.5 select-text text-[11.5px] text-[var(--text-subtle)]">{props.card.meta}</p></Show>
+      <div class="mt-2 flex flex-wrap gap-1.5">
+        <Switch>
+          <Match when={props.card.kind === 'approval'}>
+            <button type="button" class={PRIMARY} disabled={action.busy() || !canAnswer()} title={canAnswer() ? undefined : 'Open the chat to answer'} onClick={() => approve('approve')}>Approve</button>
+            <button type="button" class={DANGER} disabled={action.busy() || !canAnswer()} onClick={() => approve('deny')}>Deny</button>
+            <button type="button" class={BUTTON} onClick={openChat}>Open</button>
+          </Match>
+          <Match when={props.card.kind === 'workspace_request'}>
+            <button type="button" class={PRIMARY} disabled={action.busy()} onClick={() => void action.run(() => resolveAccess(call, props.card.companion_id, props.card.request_id, 'allow_once'), 'Could not answer').then(done)}>Allow once</button>
+            <button type="button" class={BUTTON} disabled={action.busy()} onClick={() => void action.run(() => resolveAccess(call, props.card.companion_id, props.card.request_id, 'add'), 'Could not answer').then(done)}>Add to {name()}'s workspaces</button>
+            <button type="button" class={DANGER} disabled={action.busy()} onClick={() => void action.run(() => resolveAccess(call, props.card.companion_id, props.card.request_id, 'deny'), 'Could not answer').then(done)}>Deny</button>
+          </Match>
+          <Match when={props.card.kind === 'routine_proposal'}>
+            <button type="button" class={PRIMARY} disabled={action.busy()} onClick={() => void action.run(() => resolveRoutine(call, props.card.companion_id, props.card.schedule_id, true), 'Could not answer').then(done)}>Approve</button>
+            <button type="button" class={DANGER} disabled={action.busy()} onClick={() => void action.run(() => resolveRoutine(call, props.card.companion_id, props.card.schedule_id, false), 'Could not answer').then(done)}>Deny</button>
+          </Match>
+          <Match when={props.card.kind === 'budget'}>
+            <button type="button" class={PRIMARY} disabled={action.busy()} onClick={() => void action.run(() => extendBudget(call, props.card.companion_id, 10), 'Could not extend').then(done)}>Allow 10 more today</button>
+          </Match>
+          <Match when={props.card.kind === 'blocked' && props.card.thread_id}>
+            <button type="button" class={BUTTON} onClick={openChat}>Open</button>
+          </Match>
+        </Switch>
+      </div>
+    </section>
+  )
+}
+
+/// The sidebar's "Needs you": every companion's cards plus other approvals.
+function NeedsYouView() {
+  const [needs, { refetch }] = createResource(
+    () => (store.connected() ? { rev: store.companionsRevision(), approvals: store.needsYou().length } : null),
+    () => fetchNeeds(call),
+  )
+  const cards = createMemo(() => {
+    const result = needs()
+    const daemon = result?.status === 'ok' ? result.value : []
+    const approvals = approvalCards(() => true).filter((card) =>
+      !daemon.some((other) => other.kind === 'approval' && other.thread_id === card.thread_id && other.workspace_id === card.workspace_id))
+    return [...daemon, ...approvals]
+  })
+  return (
+    <div class="flex min-h-0 flex-1 flex-col">
+      <header class="flex shrink-0 items-center gap-2 border-b border-[var(--border-muted)] bg-[var(--panel)] px-4 py-3">
+        <span class="h-2.5 w-2.5 rounded-full bg-[var(--warning)]" aria-hidden="true" />
+        <h1 class="flex-1 text-[16px] font-semibold">Needs you</h1>
+        <button type="button" class="grid h-8 w-8 place-items-center rounded-[7px] text-[var(--text-subtle)] hover:bg-[var(--accent-hover)] hover:text-[var(--text)]" aria-label="Close" onClick={() => companion.closeMain()}>
+          <Icon name="close" class="h-4 w-4" />
+        </button>
+      </header>
+      <div class="min-h-0 flex-1 overflow-y-auto p-4 scrollbar-thin">
+        <div class="mx-auto max-w-[720px]">
+          <NeedsList cards={cards()} unsupported={needs()?.status === 'unsupported'} onChanged={() => { void refetch(); void companion.refresh() }} showOwner />
+        </div>
+      </div>
+    </div>
+  )
+}
+
+// ---- Crew + next up ------------------------------------------------------------------
+
+function CrewByWorkspace(props: { crew: CrewEntry[] }) {
+  return (
+    <div class="mt-4">
+      <h2 class="mb-1.5 text-[11px] font-semibold tracking-wide text-[var(--text-subtle)]">CREW BY WORKSPACE</h2>
+      <Show when={props.crew.length > 0} fallback={<p class="text-[12.5px] text-[var(--text-muted)]">No crew chats yet.</p>}>
+        <For each={crewByWorkspace(props.crew)}>
+          {(group) => (
+            <For each={group.rows}>
+              {(row) => (
+                <button
+                  type="button"
+                  class="flex w-full min-w-0 items-center gap-2 rounded-[7px] px-1 py-1 text-left text-[12.5px] hover:bg-[var(--accent-hover)]"
+                  onClick={() => void store.openChat(row.workspace_id, row.thread_id).then(() => companion.closeMain())}
+                >
+                  <span class="shrink-0 rounded-[5px] bg-[var(--panel-alt)] px-1.5 py-px text-[11px] text-[var(--text-muted)]">{workspaceLabel(group.workspace_id)}</span>
+                  <span class="min-w-0 flex-1 truncate">{row.title}</span>
+                  <span class="h-2 w-2 shrink-0 rounded-full" style={{ background: ATTENTION_DOT[row.attention] }} title={ATTENTION_LABEL[row.attention]} />
+                </button>
+              )}
+            </For>
+          )}
+        </For>
+      </Show>
+    </div>
+  )
+}
+
+/// NEXT UP: the next routine run, with Stop and Redirect….
+function NextUp(props: { routine: Routine | null; companion: Companion; onChanged: () => void }) {
+  const action = useAction()
+  const redirect = () => {
+    const live = store.companionPane()
+    if (!live || !props.routine) return
+    store.setDraftFor(live, `About "${props.routine.name}": instead, `)
+    store.requestComposerFocus()
+  }
+  return (
+    <Show when={props.routine}>
+      {(routine) => (
+        <div class="mt-4">
+          <h2 class="mb-1.5 text-[11px] font-semibold tracking-wide text-[var(--text-subtle)]">NEXT UP</h2>
+          <section class="rounded-[10px] border border-[color-mix(in_srgb,var(--accent)_45%,var(--border-muted))] bg-[var(--chat-black)] p-2.5 text-[12.5px]">
+            <div class="flex items-center gap-1.5 text-[12px] font-medium">
+              <CompanionAvatar look={props.companion.look} shape={props.companion.shape} color={props.companion.color} state="thinking" class="h-4 w-4" decorations={false} />
+              Planned by {props.companion.name} · {relativeTime(routine().next_run_ms)}
+            </div>
+            <p class="mt-1 select-text">{routine().name}</p>
+            <div class="mt-2 flex gap-1.5">
+              <button type="button" class={BUTTON} disabled={action.busy()} onClick={() => void action.run(() => setRoutineEnabled(call, routine().id, false), 'Could not stop').then((ok) => { if (ok) props.onChanged() })}>Stop</button>
+              <button type="button" class={BUTTON} disabled={!store.companionPane()} onClick={redirect}>Redirect…</button>
+            </div>
+          </section>
+        </div>
+      )}
+    </Show>
+  )
+}
+
+// ---- Activity -------------------------------------------------------------------------
+
+function ActivityTab(props: { companion: Companion }) {
+  const [events] = createResource(() => ({ id: props.companion.id, rev: store.companionsRevision() }), (key) => fetchActivity(call, key.id))
+  return (
+    <Switch fallback={<p class="text-[12.5px] text-[var(--text-muted)]" role="status">Loading activity…</p>}>
+      <Match when={events()?.status === 'unsupported'}><p class="text-[12.5px] text-[var(--text-muted)]">Activity needs a newer Verde.</p></Match>
+      <Match when={events()?.status === 'error'}><p class="text-[12.5px] text-[var(--warning)]" role="alert">Could not load activity.</p></Match>
+      <Match when={events()?.status === 'ok'}>
+        <ol class="flex flex-col gap-1.5" aria-label="Activity">
+          <For each={events()?.status === 'ok' ? (events() as { status: 'ok'; value: ActivityEvent[] }).value : []} fallback={<li class="text-[12.5px] text-[var(--text-muted)]">Nothing yet.</li>}>
+            {(event) => (
+              <li class="rounded-[8px] px-1.5 py-1 text-[12.5px]">
+                <div class="flex items-center gap-2 text-[11px] text-[var(--text-subtle)]">
+                  <span>{activityLabel(event.kind)}</span>
+                  <span class="flex-1" />
+                  <time dateTime={new Date(event.ts_ms).toISOString()} title={new Date(event.ts_ms).toLocaleString()}>{relativeTime(event.ts_ms)}</time>
+                </div>
+                <p class="select-text">{event.summary}</p>
+                <Show when={event.workspace_id && event.thread_id}>
+                  <button type="button" class="text-[11.5px] text-[var(--accent)] hover:underline" onClick={() => void store.openChat(event.workspace_id, event.thread_id).then(() => companion.closeMain())}>
+                    Open in {workspaceLabel(event.workspace_id)}
+                  </button>
+                </Show>
+              </li>
+            )}
+          </For>
+        </ol>
+      </Match>
+    </Switch>
+  )
+}
+
+// ---- Routines --------------------------------------------------------------------------
+
+function RoutinesTab(props: { companion: Companion; result: R2Read<Routine[]> | undefined; onChanged: () => void }) {
+  const action = useAction()
+  const list = () => (props.result?.status === 'ok' ? props.result.value : [])
+  const proposals = () => list().filter((row) => row.state === 'proposed')
+  const active = () => list().filter((row) => row.state !== 'proposed')
+  const changed = (ok: boolean) => { if (ok) props.onChanged() }
+  return (
+    <div class="flex flex-col gap-3">
+      <Show when={props.result?.status === 'error'}><p class="text-[12.5px] text-[var(--warning)]" role="alert">Could not load routines.</p></Show>
+      <Show when={proposals().length > 0}>
+        <h2 class="text-[11px] font-semibold tracking-wide text-[var(--text-subtle)]">PROPOSED</h2>
+        <For each={proposals()}>
+          {(row) => (
+            <section class="rounded-[10px] border border-[color-mix(in_srgb,var(--warning)_55%,var(--border-muted))] p-2.5 text-[12.5px]">
+              <b>{row.name}</b> <span class="text-[var(--text-subtle)]">· {row.repeat}</span>
+              <p class="mt-1 select-text text-[var(--text-muted)]">{row.prompt}</p>
+              <div class="mt-2 flex gap-1.5">
+                <button type="button" class={PRIMARY} disabled={action.busy()} onClick={() => void action.run(() => resolveRoutine(call, props.companion.id, row.id, true), 'Could not approve').then(changed)}>Approve</button>
+                <button type="button" class={DANGER} disabled={action.busy()} onClick={() => void action.run(() => resolveRoutine(call, props.companion.id, row.id, false), 'Could not deny').then(changed)}>Deny</button>
+              </div>
+            </section>
+          )}
+        </For>
+      </Show>
+      <h2 class="text-[11px] font-semibold tracking-wide text-[var(--text-subtle)]">ROUTINES</h2>
+      <For each={active()} fallback={<p class="text-[12.5px] text-[var(--text-muted)]">No routines yet. Ask {props.companion.name} to set one up.</p>}>
+        {(row) => (
+          <section class="rounded-[10px] border border-[var(--border-muted)] p-2.5 text-[12.5px]">
+            <div class="flex items-center gap-2">
+              <b id={`routine-${row.id}`} class="min-w-0 flex-1 truncate">{row.name}</b>
+              <button
+                type="button"
+                role="switch"
+                class="settings-switch"
+                aria-checked={row.enabled}
+                aria-labelledby={`routine-${row.id}`}
+                disabled={action.busy()}
+                onClick={() => void action.run(() => setRoutineEnabled(call, row.id, !row.enabled), 'Could not update').then(changed)}
+              />
+            </div>
+            <p class="mt-0.5 text-[11.5px] text-[var(--text-subtle)]">
+              {row.repeat}{row.enabled && row.next_run_ms ? ` · next ${relativeTime(row.next_run_ms)}` : row.enabled ? '' : ' · off'}
+            </p>
+            <p class="text-[11.5px] text-[var(--text-subtle)]">
+              {row.run_count > 0 ? `${row.run_count} ${row.run_count === 1 ? 'run' : 'runs'}` : 'Never ran'}
+              {row.last_run_ms ? ` · last ${relativeTime(row.last_run_ms)}${row.last_status ? ` (${row.last_status})` : ''}` : ''}
+            </p>
+            <button type="button" class={`${BUTTON} mt-2`} disabled={action.busy()} onClick={() => void action.run(() => runRoutine(call, row.id), 'Could not run').then(changed)}>Run now</button>
+          </section>
+        )}
+      </For>
+    </div>
+  )
+}
+
+// ---- Memory ----------------------------------------------------------------------------
+
+type MemoryPage = { file: MemoryFile | null; label: string; body: string }
+
+function MemoryTab(props: { companion: Companion }) {
+  const [memory, { refetch }] = createResource(() => ({ id: props.companion.id, rev: store.companionsRevision() }), (key) => fetchMemory(call, key.id))
+  const pages = createMemo<MemoryPage[]>(() => {
+    const result = memory()
+    if (result?.status !== 'ok') return []
+    const value = result.value
+    return [
+      { file: 'soul', label: 'SOUL', body: value.soul },
+      { file: 'user', label: 'USER', body: value.user },
+      { file: 'memory', label: 'MEMORY', body: value.memory },
+      ...value.topics.map((topic) => ({ file: `topics/${topic.name}` as MemoryFile, label: `topics/${topic.name}`, body: topic.body })),
+      ...value.journal.map((entry) => ({ file: null, label: `journal/${entry.date}`, body: entry.body })),
+    ]
+  })
+  const [page, setPage] = createSignal('SOUL')
+  const current = () => pages().find((row) => row.label === page()) ?? pages()[0]
+  const [editing, setEditing] = createSignal(false)
+  const [draft, setDraft] = createSignal('')
+  const action = useAction()
+  const tooBig = () => new TextEncoder().encode(draft()).length > MEMORY_MAX_BYTES
+  createEffect(on(page, () => setEditing(false)))
+  const save = async () => {
+    const row = current()
+    if (!row?.file || tooBig()) return
+    const ok = await action.run(() => writeMemory(call, props.companion.id, row.file!, draft()), 'Could not save memory')
+    if (ok) {
+      setEditing(false)
+      void refetch()
+    }
+  }
+  return (
+    <Switch fallback={<p class="text-[12.5px] text-[var(--text-muted)]" role="status">Loading memory…</p>}>
+      <Match when={memory()?.status === 'unsupported'}><p class="text-[12.5px] text-[var(--text-muted)]">Memory needs a newer Verde.</p></Match>
+      <Match when={memory()?.status === 'error'}><p class="text-[12.5px] text-[var(--warning)]" role="alert">Could not load memory.</p></Match>
+      <Match when={memory()?.status === 'ok'}>
+        <label class="block text-[11px] font-semibold tracking-wide text-[var(--text-subtle)]" for={`memory-page-${props.companion.id}`}>FILE</label>
+        <select
+          id={`memory-page-${props.companion.id}`}
+          class="mt-1 w-full cursor-pointer rounded-[7px] border border-[var(--border-muted)] bg-[var(--chat-black)] px-2 py-1.5 text-[13px] outline-none focus:border-[var(--accent)]"
+          value={current()?.label}
+          onChange={(event) => setPage(event.currentTarget.value)}
+        >
+          <For each={pages()}>{(row) => <option value={row.label}>{row.label}</option>}</For>
+        </select>
+        <Show when={current()}>
+          {(row) => (
+            <Show
+              when={editing()}
+              fallback={
+                <>
+                  <pre class="mt-2 max-h-[50vh] min-h-[6rem] cursor-text overflow-auto whitespace-pre-wrap rounded-[8px] bg-[var(--chat-black)] p-2.5 font-[inherit] text-[12.5px] select-text">{stripMemoryMarkers(row().body) || 'Empty.'}</pre>
+                  <Show when={rememberedEntries(row().body).length > 0}>
+                    <h3 class="mt-3 text-[11px] font-semibold tracking-wide text-[var(--text-subtle)]">REMEMBERED</h3>
+                    <ul class="mt-1 flex flex-col gap-1">
+                      <For each={rememberedEntries(row().body)}>
+                        {(entry) => (
+                          <li class="flex items-start gap-2 rounded-[8px] bg-[var(--chat-black)] px-2 py-1.5 text-[12.5px]">
+                            <span aria-hidden="true">🧠</span>
+                            <span class="min-w-0 flex-1 select-text">{entry.text}</span>
+                            <button
+                              type="button"
+                              class="shrink-0 text-[12px] text-[var(--accent)] underline-offset-2 hover:underline disabled:cursor-default disabled:opacity-40"
+                              disabled={action.busy()}
+                              onClick={() => void action.run(() => undoMemory(call, props.companion.id, entry.memory_id), 'Could not undo').then((ok) => {
+                                if (!ok) return
+                                setUndoneMemories((prev) => new Set([...prev, entry.memory_id]))
+                                void refetch()
+                              })}
+                            >
+                              Undo
+                            </button>
+                          </li>
+                        )}
+                      </For>
+                    </ul>
+                  </Show>
+                  <Show when={row().file}>
+                    <button type="button" class={`${BUTTON} mt-2`} onClick={() => { setDraft(row().body); setEditing(true) }}>Edit</button>
+                  </Show>
+                </>
+              }
+            >
+              <textarea
+                class="mt-2 min-h-[12rem] w-full resize-y rounded-[8px] border border-[var(--border-muted)] bg-[var(--chat-black)] p-2.5 text-[12.5px] outline-none focus:border-[var(--accent)]"
+                aria-label={`Edit ${row().label}`}
+                value={draft()}
+                onInput={(event) => setDraft(event.currentTarget.value)}
+              />
+              <Show when={tooBig()}><p class="text-[11.5px] text-[var(--warning)]" role="alert">Too long: memory files are capped at 64 KB.</p></Show>
+              <div class="mt-2 flex gap-1.5">
+                <button type="button" class={PRIMARY} disabled={action.busy() || tooBig()} onClick={() => void save()}>Save</button>
+                <button type="button" class={BUTTON} onClick={() => setEditing(false)}>Cancel</button>
+              </div>
+            </Show>
+          )}
+        </Show>
+      </Match>
+    </Switch>
+  )
+}
+
+// ---- Settings (⚙︎) ------------------------------------------------------------------------
+
+function SettingsTab(props: { companion: Companion }) {
+  const [limit, setLimit] = createSignal(String(props.companion.budget.limit))
+  createEffect(on(() => props.companion.budget.limit, (value) => setLimit(String(value))))
+  const parsedLimit = () => {
+    const value = Number(limit())
+    return Number.isInteger(value) && value >= 1 && value <= 1000 ? value : null
+  }
+  return (
+    <div class="-m-3 flex min-h-0 flex-col">
+      <Show when={props.companion.id} keyed>
+        {(_id) => <CompanionEdit companion={props.companion} onDone={() => {}} />}
+      </Show>
+      <div class="border-t border-[var(--border-muted)] px-4 py-4 text-[13px]">
+        <h2 class="text-[12px] font-medium text-[var(--text-muted)]">Background budget</h2>
+        <div class="mt-1 flex items-center gap-2">
+          <label class="sr-only" for={`budget-${props.companion.id}`}>Background turns per day</label>
+          <input
+            id={`budget-${props.companion.id}`}
+            type="number"
+            min="1"
+            max="1000"
+            class="w-24 rounded-[7px] border border-[var(--border-muted)] bg-[var(--chat-black)] px-2 py-1.5 outline-none focus:border-[var(--accent)]"
+            value={limit()}
+            onInput={(event) => setLimit(event.currentTarget.value)}
+          />
+          <span class="text-[var(--text-muted)]">background turns per day</span>
+          <button
+            type="button"
+            class={BUTTON}
+            disabled={companion.saving() || parsedLimit() === null || parsedLimit() === props.companion.budget.limit}
+            onClick={() => { const value = parsedLimit(); if (value !== null) void companion.update(props.companion.id, { budget_limit: value }) }}
+          >
+            Save
+          </button>
+        </div>
+        <p class="mt-1 text-[12px] text-[var(--text-subtle)]">Routine runs and wake-ups count; your own messages never do. At 80% it tells you; at 100% routines pause until tomorrow.</p>
+        <div class="mt-4 flex items-start justify-between gap-3">
+          <div>
+            <span id={`freely-${props.companion.id}`}>May create routines freely</span>
+            <p class="text-[12px] text-[var(--text-subtle)]">When off, new routines wait for your approval in Needs you.</p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            class="settings-switch shrink-0"
+            aria-checked={props.companion.routines_freely}
+            aria-labelledby={`freely-${props.companion.id}`}
+            disabled={companion.saving()}
+            onClick={() => void companion.update(props.companion.id, { routines_freely: !props.companion.routines_freely })}
+          />
+        </div>
+      </div>
+    </div>
+  )
+}
+

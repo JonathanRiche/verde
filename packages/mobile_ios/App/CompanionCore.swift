@@ -8,7 +8,9 @@ import Foundation
  *
  * The intents and the view follow the "client_core API" section of the Companions v2 contract:
  * `companion_refresh/create/update/delete/set_active`, `companion_crew_refresh` and
- * `companion_brain_switch` over `vc_host_handle`, answered from the `companion` selector. Intent
+ * `companion_brain_switch` over `vc_host_handle`, answered from the `companion` selector. The R2 panels
+ * (`companion_activity`, `companion_memory`, `companion_needs_you`, `companion_crew_index`) are read by
+ * `CompanionModel` from their own selectors after the matching `*_refresh` event. Intent
  * tags live in `CompanionIntent`, the view's shape in `CompanionViewState`.
  */
 
@@ -152,6 +154,16 @@ enum CompanionIntent {
         case .delete: return "companion_delete"
         case .setActive: return "companion_set_active"
         case .newConversation: return "companion_new_conversation"
+        case .ask: return "companion_ask"
+        case .activityRefresh: return "companion_activity_refresh"
+        case .memoryRefresh: return "companion_memory_refresh"
+        case .needsYouRefresh: return "companion_needs_you_refresh"
+        case .crewIndexRefresh: return "companion_crew_index_refresh"
+        case .budgetExtend: return "companion_budget_extend"
+        case .memoryWrite: return "companion_memory_write"
+        case .memoryUndo: return "companion_memory_undo"
+        case .routineResolve: return "companion_routine_resolve"
+        case .accessResolve: return "companion_access_resolve"
         case .linksList: return "companion_crew_refresh"
         case .brainSwitch: return "companion_brain_switch"
         }
@@ -163,7 +175,8 @@ enum CompanionIntent {
         switch method {
         case .list:
             break
-        case .create, .update, .delete, .setActive, .newConversation:
+        case .create, .update, .delete, .setActive, .newConversation, .ask, .activityRefresh, .memoryRefresh, .needsYouRefresh,
+             .crewIndexRefresh, .budgetExtend, .memoryWrite, .memoryUndo, .routineResolve, .accessResolve:
             guard case .object(let object)? = try? JSONDecoder().decode(JSONValue.self, from: params) else { throw CompanionRPCError.invalidResponse }
             for (key, value) in object where key != "intent_id" { fields[key] = value }
         case .linksList:
@@ -219,7 +232,9 @@ func companionReply(_ method: CompanionMethod, operation: CoreOperation, view: C
     case .update, .newConversation:
         let row = list.companions.first { $0.id == context.id }
         return try encoder.encode(MutationReply(revision: list.revision, companion: row.map { CompanionWire(entry: $0) }))
-    case .delete:
+    case .delete, .ask, .activityRefresh, .memoryRefresh, .needsYouRefresh, .crewIndexRefresh, .budgetExtend, .memoryWrite,
+         .memoryUndo, .routineResolve, .accessResolve:
+        // R2 panels answer through their own selectors; the receipt is the answer here.
         return try encoder.encode(MutationReply(revision: list.revision))
     case .setActive:
         return try encoder.encode(MutationReply(revision: list.revision, active_id: list.active_id))
@@ -238,6 +253,8 @@ func companionBusy(_ method: CompanionMethod, _ view: CompanionViewState) -> Boo
     switch method {
     case .list: return view.loading
     case .create, .update, .delete, .setActive, .newConversation: return view.saving
+    case .ask, .activityRefresh, .memoryRefresh, .needsYouRefresh, .crewIndexRefresh, .budgetExtend, .memoryWrite, .memoryUndo,
+         .routineResolve, .accessResolve: return false
     case .linksList: return view.crew.loading
     case .brainSwitch: return false
     }

@@ -1211,6 +1211,10 @@ pub fn renderAtWithTranscriptLayoutWidth(state: *runtime.AppState, workspace_rec
     const companion_reserve = companion.paneReserve(state, panel_split.content);
     var rect = panel_split.content;
     rect.w = @max(rect.w - companion_reserve, 0.0);
+    // The companion main view's header band sits above its chat pane.
+    const companion_top = companion.paneTopReserve(state, panel_split.content);
+    rect.y += companion_top;
+    rect.h = @max(rect.h - companion_top, 0.0);
     const target_workspace_width = @max((if (panel_split.panel) |panel| workspace_target_width - panel.w else workspace_target_width) - companion_reserve, 0.0);
     tickPaneMotion(state, rect);
     last_workspace_rect = rect;

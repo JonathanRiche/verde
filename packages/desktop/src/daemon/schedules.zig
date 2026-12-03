@@ -108,7 +108,7 @@ pub const Schedule = struct {
 pub const Diagnostic = struct {
     message: []const u8 = "invalid schedule",
 
-    fn fail(self: *Diagnostic, message: []const u8) error{InvalidParams} {
+    pub fn fail(self: *Diagnostic, message: []const u8) error{InvalidParams} {
         self.message = message;
         return error.InvalidParams;
     }
