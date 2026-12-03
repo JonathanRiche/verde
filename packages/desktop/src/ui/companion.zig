@@ -203,9 +203,12 @@ pub const Geometry = struct {
 
 const FULL_TAB_COUNT = std.enums.values(controller.FullTab).len;
 const FULL_HEADER_HEIGHT: f32 = 84.0;
-const RIGHT_PANEL_WIDTH: f32 = 340.0;
-const FULL_TAB_H: f32 = 26.0;
-const FULL_TAB_FONT: f32 = 11.0;
+const RIGHT_PANEL_WIDTH: f32 = 360.0;
+/// Underlined tab strip (mockup §4): 13px labels, 36px tall rows.
+const FULL_TAB_H: f32 = 36.0;
+const FULL_TAB_FONT: f32 = 13.0;
+/// Inner padding of the right panel's body and tab strip.
+const RAIL_PAD: f32 = 16.0;
 
 /// Rebuilds Companion-only hits before events are routed.
 pub fn refreshHits(state: *runtime.AppState, width: f32, height: f32) void {
@@ -337,12 +340,13 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
                 runMenuAction(state, action, result.index);
             },
             .recap => state.sendCompanionRecap(),
-            .sheet_backdrop, .sheet_body, .sheet_name_field, .sheet_name_suggest, .sheet_tab, .sheet_look, .sheet_shape, .sheet_color, .sheet_color_reset, .sheet_scope, .sheet_scope_workspace, .sheet_brain, .sheet_model, .sheet_autonomy, .sheet_cancel, .sheet_submit => {
+            .sheet_backdrop, .sheet_body, .sheet_name_field, .sheet_name_suggest, .sheet_tab, .sheet_look, .sheet_shape, .sheet_color, .sheet_color_reset, .sheet_scope, .sheet_scope_workspace, .sheet_brain, .sheet_model, .sheet_effort, .sheet_speed, .sheet_autonomy, .sheet_cancel, .sheet_submit => {
                 if (down and button == 1) handleSheetPress(state, x, action, result.index, clicks);
             },
             .brain_provider => state.selectCompanionBrainProvider(result.index),
             .brain_model => state.setCompanionBrain(result.index),
             .brain_reasoning => state.setCompanionReasoning(result.index),
+            .brain_speed => state.setCompanionFast(result.index == 1),
             .text_copy => {
                 copyConversationSelection(state);
                 state.companion_controller.closeMenu();
@@ -1002,19 +1006,25 @@ const FullControls = struct {
     left: f32 = 0.0,
 };
 
-/// Full header, right to left before the window buttons: "⋯", budget
-/// meter, brain button, scope pill.
+/// Full header controls (R3/R4): only "⋯" by default. Scope and brain live
+/// in that menu; "Show workspace scope in companion header" brings the scope
+/// pill back beside it. There is no budget UI on desktop (R4).
 fn fullHeaderControls(state: *runtime.AppState, right: f32, y: f32, button: f32, s: f32) FullControls {
     var controls: FullControls = .{};
     controls.more = .{ .x = right - button, .y = y, .w = button, .h = button };
-    const budget_w = 74.0 * s;
-    controls.budget = .{ .x = controls.more.x - 8.0 * s - budget_w, .y = y, .w = budget_w, .h = button };
-    const brain_w = @min(text_measure.textWidth(.ui_bold, 12.0 * s, brainLabel(state)) + 38.0 * s, 220.0 * s);
-    controls.brain = .{ .x = controls.budget.x - 8.0 * s - brain_w, .y = y, .w = brain_w, .h = button };
-    const scope_w = text_measure.textWidth(.ui_bold, 12.0 * s, scopeLabel(state)) + 38.0 * s;
-    controls.scope = .{ .x = controls.brain.x - 8.0 * s - scope_w, .y = y, .w = scope_w, .h = button };
-    controls.left = controls.scope.x;
+    controls.left = controls.more.x;
+    if (state.app_config.companion_header_details) {
+        const scope_w = text_measure.textWidth(.ui_bold, 12.0 * s, scopeLabel(state)) + 38.0 * s;
+        controls.scope = .{ .x = controls.more.x - 8.0 * s - scope_w, .y = y, .w = scope_w, .h = button };
+        controls.left = controls.scope.x;
+    }
     return controls;
+}
+
+/// Where scope and brain popovers anchor: their header pill when shown,
+/// else the "⋯" button they were opened from.
+fn scopeAnchor(geometry: Geometry) palette.Rect {
+    return if (geometry.scope_button.w > 0.0) geometry.scope_button else geometry.more_button;
 }
 
 /// "↔ All workspaces" or "↔ N workspaces".
@@ -1026,11 +1036,21 @@ fn scopeLabel(state: *runtime.AppState) []const u8 {
 }
 
 fn fullTabLabel(state: *runtime.AppState, tab: controller.FullTab) []const u8 {
-    if (tab == .needs_you) {
-        const count = fullNeedsYouCount(state);
-        if (count > 0) return framePrint(state, "Needs you {d}", .{count});
-    }
+    _ = state;
     return tab.label();
+}
+
+/// The Needs-you tab's count badge text, or "" without cards.
+fn fullTabBadge(state: *runtime.AppState, tab: controller.FullTab) []const u8 {
+    if (tab != .needs_you) return "";
+    const count = fullNeedsYouCount(state);
+    return if (count > 0) framePrint(state, "{d}", .{count}) else "";
+}
+
+fn tabBadgeWidth(state: *runtime.AppState, tab: controller.FullTab, s: f32) f32 {
+    const badge = fullTabBadge(state, tab);
+    if (badge.len == 0) return 0.0;
+    return @max(text_measure.textWidth(.ui_bold, 10.5 * s, badge) + 10.0 * s, 17.0 * s) + 6.0 * s;
 }
 
 /// Needs-you cards for the active companion: its own count plus chats anywhere.
@@ -1039,29 +1059,34 @@ fn fullNeedsYouCount(state: *runtime.AppState) usize {
     return @max(@max(own, state.companion_controller.card_count), dockNeedsYouCount(state));
 }
 
-/// Tab chips across the top of the right panel, wrapping when narrow.
+/// Underlined tabs across the top of the right panel, wrapping when narrow.
 fn fullTabRects(state: *runtime.AppState, column: palette.Rect, s: f32) [FULL_TAB_COUNT]palette.Rect {
     var rects: [FULL_TAB_COUNT]palette.Rect = undefined;
-    const pad = 10.0 * s;
-    var x = column.x + pad;
-    var y = column.y + 10.0 * s;
+    const pad = RAIL_PAD * s;
+    var x = column.x + pad - 8.0 * s;
+    var y = column.y + 8.0 * s;
     for (std.enums.values(controller.FullTab), 0..) |tab, index| {
-        const w = text_measure.textWidth(.ui_bold, FULL_TAB_FONT * s, fullTabLabel(state, tab)) + 16.0 * s;
-        if (x + w > column.x + column.w - pad and x > column.x + pad) {
-            x = column.x + pad;
-            y += FULL_TAB_H * s + 4.0 * s;
+        const w = text_measure.textWidth(.ui_bold, FULL_TAB_FONT * s, fullTabLabel(state, tab)) + tabBadgeWidth(state, tab, s) + 16.0 * s;
+        if (x + w > column.x + column.w - pad + 8.0 * s and x > column.x + pad) {
+            x = column.x + pad - 8.0 * s;
+            y += FULL_TAB_H * s;
         }
         rects[index] = .{ .x = x, .y = y, .w = w, .h = FULL_TAB_H * s };
-        x += w + 4.0 * s;
+        x += w + 2.0 * s;
     }
     return rects;
 }
 
-fn fullTabBody(state: *runtime.AppState, column: palette.Rect, s: f32) palette.Rect {
+/// Bottom of the tab strip (its hairline).
+fn fullTabStripBottom(state: *runtime.AppState, column: palette.Rect, s: f32) f32 {
     const tabs = fullTabRects(state, column, s);
-    const top = tabs[FULL_TAB_COUNT - 1].y + FULL_TAB_H * s + 10.0 * s;
-    const pad = CREW_COLUMN_PAD * s;
-    return .{ .x = column.x + pad, .y = top, .w = @max(column.w - pad * 2.0, 0.0), .h = @max(column.y + column.h - top - 10.0 * s, 0.0) };
+    return tabs[FULL_TAB_COUNT - 1].y + FULL_TAB_H * s;
+}
+
+fn fullTabBody(state: *runtime.AppState, column: palette.Rect, s: f32) palette.Rect {
+    const top = fullTabStripBottom(state, column, s) + 14.0 * s;
+    const pad = RAIL_PAD * s;
+    return .{ .x = column.x + pad, .y = top, .w = @max(column.w - pad * 2.0, 0.0), .h = @max(column.y + column.h - top - pad, 0.0) };
 }
 
 /// How far (logical units) the bubble may sit from the right/bottom edges.
@@ -3806,7 +3831,7 @@ fn addTabHit(companion: *controller, rect: palette.Rect, action: controller.HitA
 }
 
 const MAX_TAB_ROWS: usize = controller.MAX_INBOX + controller.MAX_CREW;
-const CARD_H: f32 = 96.0;
+const CARD_H: f32 = 104.0;
 const MAX_CARD_BUTTONS: usize = 3;
 
 /// Button labels for a needs-you card (R2.2): routine proposals Approve /
@@ -3843,6 +3868,11 @@ fn cardButtons(state: *runtime.AppState, card: *const controller.NeedsCard, out:
         .blocked => blk: {
             out[0] = "Open";
             break :blk 1;
+        },
+        .self_change => blk: {
+            out[0] = "Approve";
+            out[1] = "Deny";
+            break :blk 2;
         },
         .other => 0,
     };
@@ -3883,24 +3913,24 @@ fn layoutCards(state: *runtime.AppState, layout: *FullTabLayout, body: palette.R
     const s = companionScale();
     const companion = &state.companion_controller;
     const bottom = body.y + body.h;
-    const s_btn = 26.0 * s;
+    const s_btn = 30.0 * s;
     var y = start_y;
     layout.card_count = companion.card_count;
     for (companion.cards[0..companion.card_count], 0..) |*card, index| {
         layout.card_rects[index] = .{};
         layout.card_button_count[index] = 0;
-        if (!keep(card.kind)) continue;
+        if (!keep(card.kind) or card.kind == .budget) continue;
         const rect: palette.Rect = .{ .x = body.x, .y = y, .w = body.w, .h = CARD_H * s };
         if (rect.y + rect.h > bottom) continue;
         layout.card_rects[index] = rect;
         var labels: [MAX_CARD_BUTTONS][]const u8 = undefined;
         const buttons = cardButtons(state, card, &labels);
-        var bx = rect.x + 10.0 * s;
-        var by = rect.y + rect.h - s_btn - 10.0 * s;
+        var bx = rect.x + 16.0 * s;
+        var by = rect.y + rect.h - s_btn - 12.0 * s;
         for (buttons, 0..) |label, b| {
-            const w = @min(text_measure.textWidth(.ui_bold, 11.0 * s, label) + 18.0 * s, rect.w - 20.0 * s);
-            if (bx + w > rect.x + rect.w - 10.0 * s and bx > rect.x + 10.0 * s) {
-                bx = rect.x + 10.0 * s;
+            const w = @min(text_measure.textWidth(.ui_bold, 12.0 * s, label) + 22.0 * s, rect.w - 28.0 * s);
+            if (bx + w > rect.x + rect.w - 12.0 * s and bx > rect.x + 16.0 * s) {
+                bx = rect.x + 16.0 * s;
                 by += s_btn + 6.0 * s;
                 layout.card_rects[index].h += s_btn + 6.0 * s;
             }
@@ -3977,6 +4007,7 @@ fn fullTabLayout(state: *runtime.AppState, geometry: Geometry) FullTabLayout {
         },
         .crew => {
             // CREW BY WORKSPACE: rows grouped under their workspace.
+            if (companion.crew_count > 0) y += 24.0 * s;
             var placed = [_]bool{false} ** controller.MAX_CREW;
             for (0..companion.crew_count) |first| {
                 if (placed[first]) continue;
@@ -4001,9 +4032,7 @@ fn fullTabLayout(state: *runtime.AppState, geometry: Geometry) FullTabLayout {
         .settings => {
             layout.button = .{ .x = body.x, .y = body.y + 64.0 * s, .w = body.w, .h = 32.0 * s };
             const row_y = layout.button.y + layout.button.h + 18.0 * s;
-            layout.budget_dec = .{ .x = body.x + body.w - 74.0 * s, .y = row_y, .w = 28.0 * s, .h = 28.0 * s };
-            layout.budget_inc = .{ .x = body.x + body.w - 28.0 * s, .y = row_y, .w = 28.0 * s, .h = 28.0 * s };
-            layout.freely = .{ .x = body.x, .y = row_y + 40.0 * s, .w = body.w, .h = 30.0 * s };
+            layout.freely = .{ .x = body.x, .y = row_y, .w = body.w, .h = 30.0 * s };
         },
         .routines => {
             _ = layoutCards(state, &layout, body, body.y, proposalCard);
@@ -4055,18 +4084,21 @@ fn renderFullHeader(state: *runtime.AppState, geometry: Geometry) void {
     }
     const workspaces = crewWorkspaceCount(&state.companion_controller);
     const look = identity.appearance.look.label();
-    const subtitle = if (workspaces == 0)
+    const subtitle = if (active != null and active.?.setup_pending)
+        // R5: first-run onboarding is still open.
+        framePrint(state, "Setting up · {s} is getting to know you", .{identity.name.slice()})
+    else if (workspaces == 0)
         framePrint(state, "Idle · {s} look", .{look})
     else if (workspaces == 1)
         framePrint(state, "Working in 1 workspace · {s} look", .{look})
     else
         framePrint(state, "Working in {d} workspaces · {s} look", .{ workspaces, look });
-    const sub_w = @max(geometry.scope_button.x - name_rect.x - 12.0 * s, 0.0);
+    const controls_left = if (geometry.scope_button.w > 0.0) geometry.scope_button.x else geometry.more_button.x;
+    const sub_w = @max(controls_left - name_rect.x - 12.0 * s, 0.0);
     queueText(state, .{ .x = name_rect.x + 4.0 * s, .y = name_rect.y + name_rect.h + 4.0 * s, .w = sub_w, .h = 17.0 * s }, truncatedText(state, .ui, 12.0 * s, sub_w, subtitle), color(chrome.text_muted), 12.0 * s, header);
 
     renderHeaderPill(state, geometry.scope_button, framePrint(state, "{s} ▾", .{scopeLabel(state)}), state.companion_controller.menu == .scope);
     renderHeaderPill(state, geometry.brain_button, framePrint(state, "{s} ▾", .{truncatedText(state, .ui_bold, 12.0 * s, geometry.brain_button.w - 34.0 * s, brainLabel(state))}), state.companion_controller.menu == .brain);
-    renderBudgetMeter(state, geometry.budget_meter);
     renderHeaderButton(state, geometry.more_button, "⋯");
 
     renderHeaderIconButton(state, geometry.expand_button, NF_MD_ARROW_COLLAPSE);
@@ -4109,11 +4141,31 @@ fn renderRightPanel(state: *runtime.AppState, geometry: Geometry) void {
     const companion = &state.companion_controller;
     const column = geometry.right_panel;
     queueRect(state, .{ .x = column.x, .y = column.y, .w = snappedStroke(1.0 * s), .h = column.h }, color(hairline()));
+    // Tab strip: labels with an accent underline on the active tab, a
+    // count badge on Needs you, and a hairline under the strip.
+    const strip_bottom = fullTabStripBottom(state, column, s);
+    queueRect(state, .{ .x = column.x, .y = @round(strip_bottom - snappedStroke(1.0 * s)), .w = column.w, .h = snappedStroke(1.0 * s) }, color(hairline()));
     for (std.enums.values(controller.FullTab), geometry.tabs) |tab, rect| {
         const selected = tab == companion.full_tab;
         const hovered = headerButtonHovered(state, rect);
-        queuePanel(state, rect, color(if (selected) opaqueOver(surface(), chrome.menu_selected) else headerButtonFill(hovered)), color(if (selected) chrome.accent else hairline()), rect.h * 0.5, 1.0 * s);
-        queueCenteredText(state, rect, fullTabLabel(state, tab), color(if (selected or hovered) chrome.text else chrome.text_muted), FULL_TAB_FONT * s, .ui_bold, rect);
+        if (hovered and !selected) queueRoundedRect(state, .{ .x = rect.x, .y = rect.y + 4.0 * s, .w = rect.w, .h = rect.h - 10.0 * s }, color(opaqueOver(surface(), chrome.menu_hover)), 6.0 * s);
+        const label = fullTabLabel(state, tab);
+        const font = FULL_TAB_FONT * s;
+        const label_w = text_measure.textWidth(.ui_bold, font, label);
+        const label_x = rect.x + 8.0 * s;
+        queueBoldText(state, .{ .x = label_x, .y = rect.y + (rect.h - font * 1.35) * 0.5 - 1.0 * s, .w = label_w + 1.0, .h = font * 1.35 }, label, color(if (selected or hovered) chrome.text else chrome.text_muted), font, column);
+        const badge = fullTabBadge(state, tab);
+        if (badge.len > 0) {
+            const badge_h = 17.0 * s;
+            const badge_w = tabBadgeWidth(state, tab, s) - 6.0 * s;
+            const badge_rect: palette.Rect = .{ .x = label_x + label_w + 6.0 * s, .y = rect.y + (rect.h - badge_h) * 0.5 - 1.0 * s, .w = badge_w, .h = badge_h };
+            queueRoundedRect(state, badge_rect, color(chrome.warning), badge_h * 0.5);
+            queueCenteredText(state, badge_rect, badge, color(surface()), 10.5 * s, .ui_bold, column);
+        }
+        if (selected) {
+            const bar_h = @max(@round(2.0 * s), 2.0);
+            queueRect(state, .{ .x = rect.x + 4.0 * s, .y = @round(strip_bottom - bar_h), .w = rect.w - 8.0 * s, .h = bar_h }, color(chrome.accent));
+        }
     }
     const body = geometry.tab_body;
     const layout = fullTabLayout(state, geometry);
@@ -4125,7 +4177,7 @@ fn renderRightPanel(state: *runtime.AppState, geometry: Geometry) void {
             }
             if (layout.approval.w > 0.0) renderApprovalCard(state, layout.approval, layout.deny, layout.approve);
             for (layout.rows[0..layout.row_count], layout.row_ref[0..layout.row_count]) |rect, ref| renderInboxRow(state, rect, &companion.inbox[ref]);
-            if (layout.card_count == 0 and layout.row_count == 0 and layout.approval.w <= 0.0) renderTabMessage(state, body, framePrint(state, "Nothing needs you right now. Approvals, workspace requests, routine proposals, and budget warnings from {s} land here.", .{name}));
+            if (layout.card_count == 0 and layout.row_count == 0 and layout.approval.w <= 0.0) renderTabEmpty(state, body, "All clear", framePrint(state, "Nothing needs you right now. Approvals, workspace requests and routine proposals from {s} land here.", .{name}));
         },
         .crew => {
             for (layout.rows[0..layout.row_count], layout.row_ref[0..layout.row_count], layout.caption_before[0..layout.row_count]) |rect, ref, caption| {
@@ -4135,7 +4187,8 @@ fn renderRightPanel(state: *runtime.AppState, geometry: Geometry) void {
                 }
                 renderCrewRow(state, rect, &companion.crew[ref]);
             }
-            if (companion.crew_count == 0) renderTabMessage(state, body, framePrint(state, "CREW BY WORKSPACE\n\nNo crew yet. Chats {s} opens in your workspaces are listed here, grouped by workspace.", .{name}));
+            if (companion.crew_count > 0) renderSectionHeading(state, .{ .x = body.x, .y = body.y, .w = body.w, .h = 16.0 * s }, "CREW BY WORKSPACE", body);
+            if (companion.crew_count == 0) renderTabEmpty(state, body, "No crew yet", framePrint(state, "Chats {s} opens in your workspaces show up here, grouped by workspace.", .{name}));
             if (layout.next_card.w > 0.0) renderNextUp(state, &layout);
         },
         .routines => {
@@ -4161,13 +4214,8 @@ fn renderBudgetAndFreely(state: *runtime.AppState, dec: palette.Rect, inc: palet
     const s = companionScale();
     const chrome = theme.companionChrome();
     const active = state.companion_roster.activeConst() orelse return;
-    const limit: u32 = if (active.budget_limit > 0) active.budget_limit else 20;
-    queueText(state, .{ .x = clip.x, .y = dec.y + (dec.h - 17.0 * s) * 0.5, .w = @max(dec.x - clip.x - 8.0 * s, 0.0), .h = 17.0 * s }, "Daily budget (background turns)", color(chrome.text), 12.0 * s, clip);
-    for ([_]palette.Rect{ dec, inc }, [_][]const u8{ "−", "+" }) |rect, glyph| {
-        queuePanel(state, rect, color(headerButtonFill(headerButtonHovered(state, rect))), color(chrome.border), 7.0 * s, 1.0 * s);
-        queueCenteredText(state, rect, glyph, color(chrome.text), 13.0 * s, .ui_bold, clip);
-    }
-    queueCenteredText(state, .{ .x = dec.x + dec.w, .y = dec.y, .w = inc.x - dec.x - dec.w, .h = dec.h }, framePrint(state, "{d}", .{limit}), color(chrome.text), 12.0 * s, .ui_bold, clip);
+    _ = dec;
+    _ = inc;
     const toggle_w = 30.0 * s;
     const toggle: palette.Rect = .{ .x = freely.x + freely.w - toggle_w, .y = freely.y + (freely.h - 16.0 * s) * 0.5, .w = toggle_w, .h = 16.0 * s };
     if (headerButtonHovered(state, freely)) queueRoundedRect(state, freely, color(opaqueOver(surface(), chrome.menu_hover)), 7.0 * s);
@@ -4185,8 +4233,8 @@ fn renderNextUp(state: *runtime.AppState, layout: *const FullTabLayout) void {
     const companion = &state.companion_controller;
     const card = layout.next_card;
     const row = &companion.schedules[layout.next_schedule];
-    queueBoldText(state, .{ .x = card.x, .y = card.y - 18.0 * s, .w = card.w, .h = 15.0 * s }, "NEXT UP", color(chrome.text_subtle), 10.5 * s, card);
-    queuePanel(state, card, color(opaqueOver(surface(), theme.withAlpha(chrome.accent, 18))), color(opaqueOver(surface(), theme.withAlpha(chrome.accent, 80))), 10.0 * s, 1.0 * s);
+    renderSectionHeading(state, .{ .x = card.x, .y = card.y - 20.0 * s, .w = card.w, .h = 16.0 * s }, "NEXT UP", .{ .x = card.x, .y = card.y - 22.0 * s, .w = card.w, .h = card.h + 22.0 * s });
+    renderRailCard(state, card, chrome.accent);
     const text_w = card.w - 20.0 * s;
     queueBoldText(state, .{ .x = card.x + 10.0 * s, .y = card.y + 8.0 * s, .w = text_w, .h = 15.0 * s }, truncatedText(state, .ui_bold, 11.5 * s, text_w, framePrint(state, "Planned by {s} · {s}", .{ companion.identity.name.slice(), row.repeat_text.slice() })), color(chrome.text), 11.5 * s, card);
     queueText(state, .{ .x = card.x + 10.0 * s, .y = card.y + 27.0 * s, .w = text_w, .h = 15.0 * s }, truncatedText(state, .ui, 11.5 * s, text_w, row.name.slice()), color(chrome.text_muted), 11.5 * s, card);
@@ -4196,27 +4244,41 @@ fn renderNextUp(state: *runtime.AppState, layout: *const FullTabLayout) void {
     }
 }
 
+/// A right-panel card (mockup §4): bordered surface with a 3px accent edge.
+fn renderRailCard(state: *runtime.AppState, rect: palette.Rect, accent: [4]f32) void {
+    const s = companionScale();
+    const chrome = theme.companionChrome();
+    const radius = 10.0 * s;
+    queuePanel(state, rect, color(opaqueOver(surface(), theme.withAlpha(chrome.text, 8))), color(opaqueOver(surface(), theme.withAlpha(accent, 110))), radius, snappedStroke(1.0 * s));
+    const edge = @max(@round(3.0 * s), 2.0);
+    queueRoundedRectClipped(state, .{ .x = rect.x, .y = rect.y, .w = radius * 2.0, .h = rect.h }, color(accent), radius, .{ .x = rect.x, .y = rect.y, .w = edge, .h = rect.h });
+}
+
 /// A needs-you card: kind label, title, summary, and its buttons.
 fn renderNeedsCard(state: *runtime.AppState, rect: palette.Rect, card: *const controller.NeedsCard, buttons: []const palette.Rect) void {
     const s = companionScale();
     const chrome = theme.companionChrome();
     const accent = switch (card.kind) {
-        .budget, .routine_proposal, .workspace_request, .approval => chrome.warning,
+        .budget, .routine_proposal, .workspace_request, .approval, .self_change => chrome.warning,
         .blocked => chrome.danger,
         .other => chrome.text_subtle,
     };
-    queuePanel(state, rect, color(opaqueOver(surface(), theme.withAlpha(accent, 22))), color(opaqueOver(surface(), theme.withAlpha(accent, 90))), 10.0 * s, 1.0 * s);
+    renderRailCard(state, rect, accent);
     const kind = switch (card.kind) {
         .approval => "Approval",
         .routine_proposal => "Routine proposal",
         .workspace_request => "Workspace request",
         .budget => "Budget",
         .blocked => "Blocked",
+        .self_change => "Wants to change",
         .other => "Needs you",
     };
-    const text_w = rect.w - 20.0 * s;
-    queueBoldText(state, .{ .x = rect.x + 10.0 * s, .y = rect.y + 8.0 * s, .w = text_w, .h = 15.0 * s }, truncatedText(state, .ui_bold, 11.5 * s, text_w, framePrint(state, "{s} · {s}", .{ kind, card.title.slice() })), color(chrome.text), 11.5 * s, rect);
-    queueText(state, .{ .x = rect.x + 10.0 * s, .y = rect.y + 27.0 * s, .w = text_w, .h = 15.0 * s }, truncatedText(state, .ui, 11.5 * s, text_w, card.summary.slice()), color(chrome.text_muted), 11.5 * s, rect);
+    const text_x = rect.x + 16.0 * s;
+    const text_w = rect.w - 28.0 * s;
+    const dot = 7.0 * s;
+    queueRoundedRect(state, .{ .x = text_x, .y = rect.y + 14.0 * s + (16.0 * s - dot) * 0.5, .w = dot, .h = dot }, color(accent), dot * 0.5);
+    queueText(state, .{ .x = text_x + dot + 7.0 * s, .y = rect.y + 13.0 * s, .w = text_w - dot - 7.0 * s, .h = 17.0 * s }, truncatedText(state, .ui, 12.0 * s, text_w - dot - 7.0 * s, framePrint(state, "{s} · {s}", .{ kind, card.title.slice() })), color(chrome.text_muted), 12.0 * s, rect);
+    queueBoldText(state, .{ .x = text_x, .y = rect.y + 34.0 * s, .w = text_w, .h = 19.0 * s }, truncatedText(state, .ui_bold, 13.5 * s, text_w, if (card.summary.slice().len > 0) card.summary.slice() else card.title.slice()), color(chrome.text), 13.5 * s, rect);
     var labels: [MAX_CARD_BUTTONS][]const u8 = undefined;
     const names = cardButtons(state, card, &labels);
     for (buttons, names, 0..) |button, label, index| {
@@ -4224,7 +4286,7 @@ fn renderNeedsCard(state: *runtime.AppState, rect: palette.Rect, card: *const co
         const danger = std.mem.eql(u8, label, "Deny");
         const hovered = headerButtonHovered(state, button);
         queuePanel(state, button, color(if (primary) chrome.accent else headerButtonFill(hovered)), color(if (primary) chrome.accent else chrome.border), 7.0 * s, 1.0 * s);
-        queueCenteredText(state, button, truncatedText(state, .ui_bold, 11.0 * s, button.w - 10.0 * s, label), color(if (primary) chrome.accent_fg else if (danger) chrome.danger else chrome.text), 11.0 * s, .ui_bold, button);
+        queueCenteredText(state, button, truncatedText(state, .ui_bold, 12.0 * s, button.w - 10.0 * s, label), color(if (primary) chrome.accent_fg else if (danger) chrome.danger else chrome.text), 12.0 * s, .ui_bold, button);
     }
 }
 
@@ -4234,7 +4296,7 @@ fn renderActivityTab(state: *runtime.AppState, body: palette.Rect) void {
     const chrome = theme.companionChrome();
     const companion = &state.companion_controller;
     if (companion.activity_event_count == 0) {
-        renderTabMessage(state, body, if (companion.activity_loaded) "Nothing yet. Chats it opens, crew results, routine runs, and approvals show up here." else "Loading activity…");
+        if (companion.activity_loaded) renderTabEmpty(state, body, "Nothing yet", "Chats it opens, crew results, routine runs and approvals show up here.") else renderTabMessage(state, body, "Loading activity…");
         return;
     }
     const now_ms = platform_runtime.unixTimestampMs();
@@ -4287,12 +4349,35 @@ fn renderMemoryTab(state: *runtime.AppState, body: palette.Rect) void {
     companion.memory_scroll_y = std.math.clamp(companion.memory_scroll_y, 0.0, @max(content_h - body.h, 0.0));
 }
 
+/// Small caps section heading ("CREW BY WORKSPACE", "NEXT UP").
+fn renderSectionHeading(state: *runtime.AppState, rect: palette.Rect, text: []const u8, clip: palette.Rect) void {
+    const s = companionScale();
+    queueBoldText(state, rect, text, color(theme.companionChrome().text_subtle), 11.0 * s, clip);
+}
+
+/// A friendly empty state: a title and a muted explanation, centered in
+/// the upper part of the tab.
+fn renderTabEmpty(state: *runtime.AppState, body: palette.Rect, title: []const u8, text: []const u8) void {
+    const s = companionScale();
+    const chrome = theme.companionChrome();
+    const top = body.y + @min(48.0 * s, body.h * 0.15);
+    const avatar = 44.0 * s;
+    drawChipAvatar(state, state.companion_controller.identity.appearance, .{ .x = body.x + (body.w - avatar) * 0.5, .y = top, .w = avatar, .h = avatar }, body);
+    const title_y = top + avatar + 12.0 * s;
+    queueCenteredText(state, .{ .x = body.x, .y = title_y, .w = body.w, .h = 20.0 * s }, title, color(chrome.text), 14.0 * s, .ui_bold, body);
+    const width = @min(body.w, 280.0 * s);
+    const lines = wrapText(text, width, .ui, 13.0 * s, 6);
+    for (lines.lines[0..lines.count], 0..) |line, index| {
+        queueCenteredText(state, .{ .x = body.x + (body.w - width) * 0.5, .y = title_y + 26.0 * s + @as(f32, @floatFromInt(index)) * 19.0 * s, .w = width, .h = 19.0 * s }, line, color(chrome.text_muted), 13.0 * s, .ui, body);
+    }
+}
+
 fn renderTabMessage(state: *runtime.AppState, body: palette.Rect, text: []const u8) void {
     const s = companionScale();
     const chrome = theme.companionChrome();
-    const lines = wrapText(text, body.w, .ui, 12.0 * s, 8);
+    const lines = wrapText(text, body.w, .ui, 13.0 * s, 8);
     for (lines.lines[0..lines.count], 0..) |line, index| {
-        queueText(state, .{ .x = body.x, .y = body.y + @as(f32, @floatFromInt(index)) * 17.0 * s, .w = body.w, .h = 17.0 * s }, line, color(chrome.text_muted), 12.0 * s, body);
+        queueText(state, .{ .x = body.x, .y = body.y + @as(f32, @floatFromInt(index)) * 19.0 * s, .w = body.w, .h = 19.0 * s }, line, color(chrome.text_muted), 13.0 * s, body);
     }
 }
 
@@ -4310,7 +4395,7 @@ const ScopeMenuLayout = struct {
 fn scopeMenuLayout(state: *runtime.AppState, geometry: Geometry) ScopeMenuLayout {
     const s = companionScale();
     const sheet = &state.companion_controller.sheet;
-    const anchor = geometry.scope_button;
+    const anchor = scopeAnchor(geometry);
     const w = 280.0 * s;
     const x = std.math.clamp(anchor.x, geometry.panel.x + 8.0 * s, @max(geometry.panel.x + geometry.panel.w - w - 8.0 * s, geometry.panel.x));
     var layout: ScopeMenuLayout = undefined;
@@ -4409,12 +4494,12 @@ fn renderScopeMenu(state: *runtime.AppState, geometry: Geometry) void {
 }
 
 // "⋯": Edit, New conversation, Make lead, Delete.
-const MoreMenuLayout = struct { menu: palette.Rect, rows: [4]palette.Rect };
-const MORE_ACTIONS = [_]controller.HitAction{ .menu_edit, .menu_new_conversation, .menu_lead, .menu_remove };
+const MORE_ACTIONS = [_]controller.HitAction{ .full_scope, .brain_menu, .menu_edit, .menu_new_conversation, .menu_lead, .menu_remove };
+const MoreMenuLayout = struct { menu: palette.Rect, rows: [MORE_ACTIONS.len]palette.Rect };
 
 fn moreMenuLayout(geometry: Geometry) MoreMenuLayout {
     const s = companionScale();
-    const w = 220.0 * s;
+    const w = 280.0 * s;
     const x = @max(geometry.more_button.x + geometry.more_button.w - w, geometry.panel.x + 8.0 * s);
     var layout: MoreMenuLayout = undefined;
     var y = geometry.more_button.y + geometry.more_button.h + 10.0 * s;
@@ -4445,6 +4530,8 @@ fn renderMoreMenu(state: *runtime.AppState, geometry: Geometry) void {
     for (layout.rows, MORE_ACTIONS) |rect, action| {
         renderMenuRowHighlight(state, rect, action, 0);
         const label = switch (action) {
+            .full_scope => framePrint(state, "Works across: {s}…", .{scopeLabel(state)["↔ ".len..]}),
+            .brain_menu => framePrint(state, "Brain: {s}…", .{brainLabel(state)}),
             .menu_edit => framePrint(state, "Edit {s}…", .{name}),
             .menu_new_conversation => "New conversation",
             .menu_lead => if (lead) "★ Lead companion" else "Make lead ★",
@@ -4991,6 +5078,7 @@ fn createSheetBody(pass: *SheetPass) void {
     pass.y += SHEET_GAP * pass.s;
     pass.label("Model");
     sheetModelChips(pass);
+    sheetEffortSpeed(pass);
     pass.y += SHEET_GAP * pass.s;
     pass.label("How independent?");
     sheetAutonomy(pass);
@@ -5102,6 +5190,27 @@ fn sheetModelChips(pass: *SheetPass) void {
     var labels: [MAX_SHEET_MODELS][]const u8 = undefined;
     for (options[0..shown], 0..) |option, index| labels[index] = option.label;
     sheetChipRow(pass, labels[0..shown], @min(pass.sheet().model, shown - 1), .sheet_model);
+}
+
+/// R3: Effort and Speed after the model, when the harness and model offer
+/// them (the chat composer's levels and Fast toggle, same defaults).
+fn sheetEffortSpeed(pass: *SheetPass) void {
+    const state = pass.state;
+    if (state.companion_controller.brain_provider_count == 0) return;
+    var levels: [runtime.AppState.MAX_COMPANION_REASONING_LEVELS]runtime.AppState.CompanionReasoningLevel = undefined;
+    const count = state.companionSheetEffortLevels(&levels);
+    if (count > 0) {
+        pass.y += SHEET_GAP * pass.s;
+        pass.label("Effort");
+        var labels: [runtime.AppState.MAX_COMPANION_REASONING_LEVELS][]const u8 = undefined;
+        for (levels[0..count], 0..) |level, index| labels[index] = level.label;
+        sheetChipRow(pass, labels[0..count], @min(pass.sheet().effort, count - 1), .sheet_effort);
+    }
+    if (state.companionSheetFastSupported()) {
+        pass.y += SHEET_GAP * pass.s;
+        pass.label("Speed");
+        sheetChipRow(pass, &.{ "Standard", "Fast" }, if (pass.sheet().fast) 1 else 0, .sheet_speed);
+    }
 }
 
 /// One muted line in the body.
@@ -5349,23 +5458,17 @@ fn editSheetBody(pass: *SheetPass) void {
     }
 }
 
-/// Daily budget stepper and "May create routines freely" (also in ⚙︎).
+/// "May create routines freely" (also in ⚙︎); no budget UI on desktop (R4).
 fn sheetBudgetRows(pass: *SheetPass) void {
     const s = pass.s;
     pass.y += 10.0 * s;
-    const dec = pass.body(pass.frame.x + pass.frame.w - 74.0 * s, pass.y, 28.0 * s, 28.0 * s);
-    const inc = pass.body(pass.frame.x + pass.frame.w - 28.0 * s, pass.y, 28.0 * s, 28.0 * s);
-    const freely = pass.body(pass.frame.x, pass.y + 38.0 * s, pass.frame.w, 30.0 * s);
-    pass.control(dec, .budget_step, 0, 0, false);
-    pass.control(inc, .budget_step, 1, 1, false);
+    const freely = pass.body(pass.frame.x, pass.y, pass.frame.w, 30.0 * s);
     pass.control(freely, .routines_freely, 0, 0, false);
     if (pass.mode == .draw) {
-        renderBudgetAndFreely(pass.state, dec, inc, freely, pass.frame.viewport);
-        for ([_]palette.Rect{ dec, inc, freely }, [_]controller.HitAction{ .budget_step, .budget_step, .routines_freely }, [_]usize{ 0, 1, 0 }) |rect, action, index| {
-            if (pass.focused(action, index)) renderFocusRing(pass.state, rect, 7.0 * s);
-        }
+        renderBudgetAndFreely(pass.state, .{}, .{}, freely, pass.frame.viewport);
+        if (pass.focused(.routines_freely, 0)) renderFocusRing(pass.state, freely, 7.0 * s);
     }
-    pass.y += 74.0 * s;
+    pass.y += 36.0 * s;
 }
 
 // "Works across": All workspaces (default) or Only selected + checklist.
@@ -5466,7 +5569,7 @@ fn handleSheetPress(state: *runtime.AppState, x: f32, action: controller.HitActi
         else => {},
     }
     const grouped = switch (action) {
-        .sheet_tab, .sheet_look, .sheet_shape, .sheet_color, .sheet_scope, .sheet_brain, .sheet_model, .sheet_autonomy => true,
+        .sheet_tab, .sheet_look, .sheet_shape, .sheet_color, .sheet_scope, .sheet_brain, .sheet_model, .sheet_effort, .sheet_speed, .sheet_autonomy => true,
         else => false,
     };
     sheet.focus = .{ .action = action, .index = if (grouped) 0 else index, .rect = .{} };
@@ -5513,9 +5616,13 @@ fn activateSheetControl(state: *runtime.AppState, action: controller.HitAction, 
             // A new harness re-defaults the model.
             state.resetCompanionSheetModel();
         },
-        .sheet_model => if (index < state.companionSheetModelOptions().len) {
+        .sheet_model => if (index < state.companionSheetModelOptions().len and index != sheet.model) {
             sheet.model = index;
+            // A new model re-defaults effort and speed.
+            state.resetCompanionSheetEffort();
         },
+        .sheet_effort => sheet.effort = index,
+        .sheet_speed => sheet.fast = index == 1,
         .sheet_autonomy => if (index < companion_roster.Autonomy.all.len) {
             sheet.autonomy = companion_roster.Autonomy.all[index];
         },
@@ -5574,6 +5681,11 @@ fn sheetGroupValue(state: *runtime.AppState, action: controller.HitAction) ?stru
         .sheet_brain => .{ .value = sheet.brain, .count = companion.brain_provider_count, .columns = 0 },
         .sheet_model => .{ .value = sheet.model, .count = @min(state.companionSheetModelOptions().len, MAX_SHEET_MODELS), .columns = 0 },
         .sheet_autonomy => .{ .value = @intFromEnum(sheet.autonomy), .count = companion_roster.Autonomy.all.len, .columns = 0 },
+        .sheet_effort => blk: {
+            var levels: [runtime.AppState.MAX_COMPANION_REASONING_LEVELS]runtime.AppState.CompanionReasoningLevel = undefined;
+            break :blk .{ .value = sheet.effort, .count = state.companionSheetEffortLevels(&levels), .columns = 0 };
+        },
+        .sheet_speed => .{ .value = @intFromBool(sheet.fast), .count = 2, .columns = 0 },
         .sheet_tab => .{ .value = @intFromEnum(sheet.tab), .count = std.enums.values(controller.SheetTab).len, .columns = 0 },
         else => null,
     };
@@ -5725,6 +5837,12 @@ fn runMenuAction(state: *runtime.AppState, action: controller.HitAction, index: 
         .menu_orders => state.beginCompanionOrders(),
         .menu_remove => state.removeActiveCompanion(),
         .menu_lead => state.makeActiveCompanionLead(),
+        // "⋯" → "Works across: …" / "Brain: …" open their popovers.
+        .full_scope => {
+            state.prepareCompanionScopeMenu();
+            state.companion_controller.openMenu(.scope);
+        },
+        .brain_menu => state.companion_controller.openMenu(.brain),
         else => {},
     }
 }
@@ -5760,6 +5878,9 @@ const BrainMenuLayout = struct {
     reasoning_title: palette.Rect,
     reasoning: [runtime.AppState.MAX_COMPANION_REASONING_LEVELS]palette.Rect,
     reasoning_count: usize,
+    /// R3 "SPEED" caption and Standard / Fast chips (empty when not offered).
+    speed_title: palette.Rect = .{},
+    speed: [2]palette.Rect = .{ .{}, .{} },
 };
 
 fn brainMenuLayout(state: *runtime.AppState, geometry: Geometry) BrainMenuLayout {
@@ -5803,14 +5924,29 @@ fn brainMenuLayout(state: *runtime.AppState, geometry: Geometry) BrainMenuLayout
         reasoning_h = 10.0 * s + 20.0 * s + rows * 30.0 * s;
     }
 
-    const available = @max(geometry.footer.y - list_top - 16.0 * s - reasoning_h, 60.0 * s);
+    const speed_shown = state.companionBrowsingCurrentProvider() and state.companionFastSupported();
+    const speed_h: f32 = if (speed_shown) 10.0 * s + 20.0 * s + 30.0 * s else 0.0;
+    const available = @max(geometry.footer.y - list_top - 16.0 * s - reasoning_h - speed_h, 60.0 * s);
     const options = state.companionBrainModelOptions();
     const list_h = @min(@as(f32, @floatFromInt(@max(options.len, 1))) * BRAIN_ROW_HEIGHT * s, available);
     layout.list = .{ .x = x + 6.0 * s, .y = list_top, .w = menu_w - 12.0 * s, .h = list_h };
     const reasoning_top = list_top + list_h + 10.0 * s;
     layout.reasoning_title = if (layout.reasoning_count > 0) .{ .x = x + 14.0 * s, .y = reasoning_top, .w = menu_w - 28.0 * s, .h = 16.0 * s } else .{ .x = x, .y = reasoning_top };
     for (layout.reasoning[0..layout.reasoning_count]) |*chip| chip.y += reasoning_top + 20.0 * s;
-    layout.menu = .{ .x = x, .y = menu_top, .w = menu_w, .h = list_top + list_h + reasoning_h + 8.0 * s - menu_top };
+    layout.speed_title = .{};
+    layout.speed = .{ .{}, .{} };
+    if (speed_shown) {
+        // Below the reasoning block (which ends `reasoning_h - 10` under its top).
+        const speed_top = reasoning_top + reasoning_h;
+        layout.speed_title = .{ .x = x + 14.0 * s, .y = speed_top, .w = menu_w - 28.0 * s, .h = 16.0 * s };
+        var sx = x + 10.0 * s;
+        for (&layout.speed, [_][]const u8{ "Standard", "Fast" }) |*chip, label| {
+            const w = text_measure.textWidth(.ui_bold, 11.0 * s, label) + 20.0 * s;
+            chip.* = .{ .x = sx, .y = speed_top + 20.0 * s, .w = w, .h = 24.0 * s };
+            sx += w + 6.0 * s;
+        }
+    }
+    layout.menu = .{ .x = x, .y = menu_top, .w = menu_w, .h = list_top + list_h + reasoning_h + speed_h + 8.0 * s - menu_top };
     companion.brain_max_scroll = @max(@as(f32, @floatFromInt(options.len)) * BRAIN_ROW_HEIGHT * s - list_h, 0.0);
     companion.brain_scroll_y = std.math.clamp(companion.brain_scroll_y, 0.0, companion.brain_max_scroll);
     return layout;
@@ -5834,6 +5970,7 @@ fn registerBrainMenuHits(state: *runtime.AppState, geometry: Geometry) void {
         companion.addIndexedHit(visible, .brain_model, index);
     }
     for (layout.reasoning[0..layout.reasoning_count], 0..) |rect, index| companion.addIndexedHit(rect, .brain_reasoning, index);
+    for (layout.speed, 0..) |rect, index| if (rect.w > 0.0) companion.addIndexedHit(rect, .brain_speed, index);
 }
 
 // Brain picker: any connected provider and model can drive the companion.
@@ -5878,6 +6015,16 @@ fn renderBrainMenu(state: *runtime.AppState, geometry: Geometry) void {
             queuePanel(state, chip, color(fill), color(if (selected) chrome.accent else chrome.border), chip.h * 0.5, 1.0 * s);
             const label_w = text_measure.textWidth(.ui_bold, 11.0 * s, level.label);
             queueBoldText(state, .{ .x = chip.x + (chip.w - label_w) * 0.5, .y = chip.y + (chip.h - 15.0 * s) * 0.5, .w = label_w + 1.0, .h = 15.0 * s }, level.label, color(if (selected) surface() else chrome.text), 11.0 * s, layout.menu);
+        }
+    }
+    if (layout.speed[0].w > 0.0) {
+        queueBoldText(state, layout.speed_title, "SPEED", color(chrome.text_subtle), 10.0 * s, layout.menu);
+        const fast = state.companionFastOn();
+        for (layout.speed, [_][]const u8{ "Standard", "Fast" }, 0..) |chip, label, index| {
+            const selected = (index == 1) == fast;
+            queuePanel(state, chip, color(if (selected) chrome.accent else chrome.surface_deep), color(if (selected) chrome.accent else chrome.border), chip.h * 0.5, 1.0 * s);
+            const label_w = text_measure.textWidth(.ui_bold, 11.0 * s, label);
+            queueBoldText(state, .{ .x = chip.x + (chip.w - label_w) * 0.5, .y = chip.y + (chip.h - 15.0 * s) * 0.5, .w = label_w + 1.0, .h = 15.0 * s }, label, color(if (selected) surface() else chrome.text), 11.0 * s, layout.menu);
         }
     }
 }
@@ -7720,6 +7867,8 @@ test "full view puts needs-you, crew, and routines in a right panel inside the w
         var state: runtime.AppState = undefined;
         try testState(allocator, &state);
         defer deinitTestState(allocator, &state);
+        // The opt-in scope pill must fit too (R3/R4).
+        state.app_config.companion_header_details = true;
         const window: palette.Rect = .{ .w = fixture[0], .h = fixture[1] };
         openTestPanel(&state, window.w, window.h);
         var frame: controller.Frame = .{ .has_thread = true };
@@ -7765,7 +7914,7 @@ test "full view puts needs-you, crew, and routines in a right panel inside the w
     }
 }
 
-test "full view scope pill and more menu open popovers with keyboard stops" {
+test "full view header: only ⋯ by default, scope and brain in its menu, scope pill opt-in" {
     const allocator = std.testing.allocator;
     theme.applyTheme(1.0);
     var state: runtime.AppState = undefined;
@@ -7779,21 +7928,36 @@ test "full view scope pill and more menu open popovers with keyboard stops" {
     state.companion_controller.expanded = true;
     var geometry = computeGeometry(&state, 2000.0, 900.0);
     registerHits(&state, geometry);
-    try std.testing.expectEqual(controller.HitAction.full_scope, state.companion_controller.hitAt(geometry.scope_button.x + 4.0, geometry.scope_button.y + 4.0).?);
+    // R3/R4: avatar, name and ★ only, plus "⋯"; no scope, brain or budget.
+    try std.testing.expectEqual(@as(f32, 0.0), geometry.scope_button.w);
+    try std.testing.expectEqual(@as(f32, 0.0), geometry.brain_button.w);
+    try std.testing.expectEqual(@as(f32, 0.0), geometry.budget_meter.w);
     try std.testing.expectEqual(controller.HitAction.full_more, state.companion_controller.hitAt(geometry.more_button.x + 4.0, geometry.more_button.y + 4.0).?);
-    try std.testing.expectEqual(controller.HitAction.brain_menu, state.companion_controller.hitAt(geometry.brain_button.x + 4.0, geometry.brain_button.y + 4.0).?);
     render(&state, 2000.0, 900.0);
     try std.testing.expect(batchHasText(&state.palette_overlay_batch, "★ lead"));
     try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Cubby look"));
+    try std.testing.expect(!batchHasText(&state.palette_overlay_batch, "↔ All workspaces ▾"));
 
     state.companion_controller.openMenu(.more);
     geometry = computeGeometry(&state, 2000.0, 900.0);
     registerHits(&state, geometry);
-    try std.testing.expectEqual(@as(usize, 4), state.companion_controller.sheet.stop_count);
+    try std.testing.expectEqual(@as(usize, MORE_ACTIONS.len), state.companion_controller.sheet.stop_count);
     state.palette_overlay_batch.clear();
     render(&state, 2000.0, 900.0);
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Works across: All workspaces…"));
     try std.testing.expect(batchHasText(&state.palette_overlay_batch, "New conversation"));
     try std.testing.expect(batchHasText(&state.palette_overlay_batch, "★ Lead companion"));
+    // "Works across: …" opens the scope popover, anchored to "⋯".
+    runMenuAction(&state, .full_scope, 0);
+    try std.testing.expectEqual(controller.Menu.scope, state.companion_controller.menu);
+    state.companion_controller.closeMenu();
+
+    // "Show workspace scope in companion header" brings the pill back.
+    state.app_config.companion_header_details = true;
+    geometry = computeGeometry(&state, 2000.0, 900.0);
+    registerHits(&state, geometry);
+    try std.testing.expectEqual(controller.HitAction.full_scope, state.companion_controller.hitAt(geometry.scope_button.x + 4.0, geometry.scope_button.y + 4.0).?);
+    try std.testing.expectEqual(@as(f32, 0.0), geometry.brain_button.w);
 
     state.companion_controller.openMenu(.scope);
     registerHits(&state, geometry);
@@ -8167,7 +8331,9 @@ test "full view needs-you cards carry their actions and activity and memory rend
     render(&state, 2000.0, 900.0);
     try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Allow once"));
     try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Add to Juniper's workspaces"));
-    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Needs you 2"));
+    // Underlined tab with a count badge.
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Needs you"));
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "2"));
 
     companion.full_tab = .activity;
     companion.activity_event_count = 1;
@@ -8223,6 +8389,7 @@ test "companion main view reserves a header band and tab rail beside a normal ch
     try std.testing.expectEqual(@as(f32, 0.0), paneTopReserve(&state, pane_area));
 
     state.project_controller.selected_index = 1;
+    state.app_config.companion_header_details = true;
     const main = mainViewGeometry(&state).?;
     try std.testing.expectApproxEqAbs(FULL_HEADER_HEIGHT, paneTopReserve(&state, pane_area), 0.01);
     try std.testing.expectApproxEqAbs(RIGHT_PANEL_WIDTH, paneReserve(&state, pane_area), 0.01);
@@ -8247,15 +8414,16 @@ test "main view keyboard: F6 enters, Tab moves between header pills and tabs, Es
     state.companion_controller.frame_height = 900.0;
     registerHits(&state, computeGeometry(&state, 2000.0, 900.0));
     const companion = &state.companion_controller;
-    try std.testing.expect(companion.main_stop_count >= 4);
+    try std.testing.expect(companion.main_stop_count >= 2);
     const typed: palette.event.KeyEvent = .{ .key = .character, .codepoint = 'x' };
     try std.testing.expect(!handleMainViewKeyDown(&state, &typed));
     const f6: palette.event.KeyEvent = .{ .key = .f6 };
     try std.testing.expect(handleMainViewKeyDown(&state, &f6));
-    try std.testing.expectEqual(controller.HitAction.full_scope, companion.main_focus.?.action);
+    // Header is just "⋯" now (R3); then the tab strip.
+    try std.testing.expectEqual(controller.HitAction.full_more, companion.main_focus.?.action);
     const tab: palette.event.KeyEvent = .{ .key = .tab };
     try std.testing.expect(handleMainViewKeyDown(&state, &tab));
-    try std.testing.expectEqual(controller.HitAction.brain_menu, companion.main_focus.?.action);
+    try std.testing.expectEqual(controller.HitAction.full_tab, companion.main_focus.?.action);
     const escape: palette.event.KeyEvent = .{ .key = .escape };
     try std.testing.expect(handleMainViewKeyDown(&state, &escape));
     try std.testing.expect(companion.main_focus == null);

@@ -236,6 +236,7 @@ fn kindLabel(kind: composer_mentions.CardKind) []const u8 {
         .workspace_request => "Workspace request",
         .budget => "Budget",
         .blocked => "Blocked",
+        .self_change => "Wants to change",
         .other => "Needs you",
     };
 }
@@ -260,14 +261,14 @@ fn renderCard(state: *runtime.AppState, x: f32, y: f32, w: f32, index: usize, ca
         else => card.summary.slice(),
     };
     const meta = switch (card.kind) {
-        .workspace_request => card.reason.slice(),
+        .workspace_request, .self_change => card.reason.slice(),
         .routine_proposal => card.schedule.slice(),
         else => "",
     };
     const h = pad * 2.0 + title_font * 1.4 + theme.scaledUi(4.0) + body_font * 1.4 + (if (meta.len > 0) meta_font * 1.4 + theme.scaledUi(2.0) else 0.0) + theme.scaledUi(10.0) + button_h;
     const rect = snap(.{ .x = x, .y = y, .w = w, .h = h });
     const tone = switch (card.kind) {
-        .approval, .workspace_request, .budget, .routine_proposal => theme.warning(),
+        .approval, .workspace_request, .budget, .routine_proposal, .self_change => theme.warning(),
         .blocked => theme.danger(),
         .other => theme.accent(),
     };
@@ -577,11 +578,11 @@ test "Needs-you list groups cards by companion and its buttons dispatch the card
     render(&state, rect);
     try testing.expect(isOpen());
     // Close, then Juniper's cards (approval: 3 buttons, request: 3), then
-    // Otto's (budget: 1, routine: 2), in roster order.
-    try testing.expectEqual(@as(usize, 1 + 3 + 3 + 1 + 2), view.stop_count);
+    // Otto's routine (2), in roster order. Budget cards never show (R4).
+    try testing.expectEqual(@as(usize, 1 + 3 + 3 + 2), view.stop_count);
     try testing.expect(view.stops[0].action == .close);
     const first = view.stops[1].action.card;
-    try testing.expectEqual(@as(usize, 1), first.index);
+    try testing.expectEqual(@as(usize, 0), first.index);
     try testing.expectEqual(composer_mentions.CardAction.approve, first.action);
     try testing.expectEqual(@as(?palette.platform.CursorShape, .pointer), systemCursorAt(view.stops[1].rect.x + 2.0, view.stops[1].rect.y + 2.0));
 
@@ -591,7 +592,7 @@ test "Needs-you list groups cards by companion and its buttons dispatch the card
     try testing.expectEqualStrings(composer_mentions.METHOD_APPROVE, captured[captured.len - 1].method);
     try testing.expectEqualStrings("{\"turn_id\":\"turn_9\",\"call_id\":\"call_3\",\"decision\":\"approve\"}", captured[captured.len - 1].paramsJson());
     // The resolved card hides at once.
-    try testing.expectEqual(@as(usize, 3), composer_mentions.cards().len);
+    try testing.expectEqual(@as(usize, 2), composer_mentions.cards().len);
 
     // Keyboard: Tab to the workspace request's "Add to …" and press Enter.
     render(&state, rect);
@@ -612,17 +613,7 @@ test "Needs-you list groups cards by companion and its buttons dispatch the card
     try testing.expectEqualStrings(composer_mentions.METHOD_ACCESS_RESOLVE, captured[captured.len - 1].method);
     try testing.expectEqualStrings("{\"id\":\"cmp_j\",\"request_id\":\"req_1\",\"action\":\"add\"}", captured[captured.len - 1].paramsJson());
 
-    // Budget extend and routine deny.
-    render(&state, rect);
-    for (view.stops[0..view.stop_count]) |stop| switch (stop.action) {
-        .card => |card| if (card.action == .extend) {
-            run(&state, stop.action);
-            break;
-        },
-        else => {},
-    };
-    captured = composer_mentions.capturedRequests();
-    try testing.expectEqualStrings(composer_mentions.METHOD_BUDGET_EXTEND, captured[captured.len - 1].method);
+    // Routine deny.
     render(&state, rect);
     for (view.stops[0..view.stop_count]) |stop| switch (stop.action) {
         .card => |card| if (card.action == .deny) {

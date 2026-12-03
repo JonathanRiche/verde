@@ -153,7 +153,7 @@ internal fun HistoryScreen(browse: BrowseModel, manage: ManageModel, onOpenThrea
     val state by browse.state.collectAsState()
     val hidden = LocalHiddenThreads.current
     val history = state.workspaces?.history
-    val workspaces = state.workspaces?.items.orEmpty()
+    val workspaces = userWorkspaces(state.workspaces?.items.orEmpty())
     val labels = workspaceLabels(workspaces)
     var query by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf<String?>(null) }
@@ -294,7 +294,7 @@ internal fun NewChatScreen(
 ) {
     val state by browse.state.collectAsState()
     val manageState by manage.state.collectAsState()
-    val open = state.workspaces?.items.orEmpty().filter { it.open }
+    val open = userWorkspaces(state.workspaces?.items.orEmpty()).filter { it.open }
     var workspaceId by rememberSaveable { mutableStateOf(initialWorkspace) }
     LaunchedEffect(open.map { it.workspace_id }) {
         if (workspaceId == null || open.none { it.workspace_id == workspaceId }) workspaceId = initialWorkspace?.takeIf { id -> open.any { it.workspace_id == id } }

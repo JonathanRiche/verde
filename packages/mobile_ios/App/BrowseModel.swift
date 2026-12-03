@@ -53,7 +53,11 @@ final class BrowseModel {
 
     /// Every companion's own chat from the core `companion` view. The
     /// sidebar and workspace lists hide them; the companion bubble and sheet open them.
-    var companionThreads: Set<String> { companionThreadIDs(decodeCompanionView(session?.store.snapshots["companion"])?.list) }
+    var companionThreads: Set<String> {
+        // R3: every chat in the Companions workspace (archived conversations too), not only the current ones.
+        let own = (session?.store.workspaces?.data?.items ?? []).filter { $0.workspace_id == companionsWorkspaceID }.flatMap(\.threads).map(\.thread_id)
+        return companionThreadIDs(decodeCompanionView(session?.store.snapshots["companion"])?.list).union(own)
+    }
 
     var state: BrowseState {
         let row = hostID.flatMap { hosts.row($0) }
@@ -371,6 +375,7 @@ func browseBanner(_ state: BrowseState, _ nowMs: Int64) -> Banner? {
 /// One row per folder (S21): the same folder closed several times shows once, open first.
 func dedupedWorkspaces(_ list: [Workspace]) -> [Workspace] {
     var seen = Set<String>()
+    let list = listedWorkspaces(list)
     let ordered = list.filter(\.open) + list.filter { !$0.open }
     let kept = Set(ordered.filter { seen.insert($0.path.isEmpty ? $0.workspace_id : $0.path).inserted }.map(\.workspace_id))
     return list.filter { kept.contains($0.workspace_id) }

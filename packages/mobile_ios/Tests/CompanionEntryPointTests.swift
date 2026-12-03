@@ -54,8 +54,11 @@ final class CompanionEntryPointTests: XCTestCase {
         func ws(_ id: String) -> Workspace { Workspace(workspace_id: id, label: id, path: "/" + id, open: true, panes: [], threads: []) }
         let items = [ws("verde-companions"), ws("app")]
         XCTAssertEqual(workspacesBesideCompanionRow(items, rowShown: true).map(\.workspace_id), ["app"])
-        XCTAssertEqual(workspacesBesideCompanionRow(items, rowShown: false).map(\.workspace_id), ["verde-companions", "app"],
-                       "with the row hidden the workspace shows like any other")
+        XCTAssertEqual(workspacesBesideCompanionRow(items, rowShown: false).map(\.workspace_id), ["app"],
+                       "R3: never listed as a workspace, row or not")
+        XCTAssertEqual(listedWorkspaces(items).map(\.workspace_id), ["app"])
+        XCTAssertEqual(dedupedWorkspaces(items).map(\.workspace_id), ["app"])
+        XCTAssertEqual(switcherWorkspaces(items).map(\.workspace_id), ["app"])
     }
 
     func testRowText() {

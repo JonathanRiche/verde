@@ -256,7 +256,7 @@ export async function askCompanion(call: Call, id: string, text: string, context
 
 // ---- Needs you --------------------------------------------------------------------
 
-export type NeedsKind = 'approval' | 'routine_proposal' | 'workspace_request' | 'budget' | 'blocked'
+export type NeedsKind = 'approval' | 'routine_proposal' | 'workspace_request' | 'self_change' | 'blocked'
 
 export interface NeedsCard {
   kind: NeedsKind
@@ -275,7 +275,7 @@ export interface NeedsCard {
   call_id: string
 }
 
-const NEEDS_KINDS: readonly NeedsKind[] = ['approval', 'routine_proposal', 'workspace_request', 'budget', 'blocked']
+const NEEDS_KINDS: readonly NeedsKind[] = ['approval', 'routine_proposal', 'workspace_request', 'self_change', 'blocked']
 
 export function parseNeedsCards(result: unknown): NeedsCard[] {
   const root = record(result)
@@ -288,15 +288,12 @@ export function parseNeedsCards(result: unknown): NeedsCard[] {
     const request_id = text(row.request_id)
     const schedule_id = text(row.schedule_id)
     const approval_id = text(row.approval_id)
-    const budget = kind === 'budget' && typeof row.used === 'number' && typeof row.limit === 'number'
-      ? `${row.used}/${row.limit} background turns today${row.paused === true ? ' · routines paused' : ''}`
-      : ''
     out.push({
       kind,
       key: text(row.id) || request_id || schedule_id || approval_id || `${kind}-${index}`,
       companion_id: text(row.companion_id),
       title: text(row.title),
-      body: text(row.summary) || text(row.body) || text(row.prompt) || budget,
+      body: text(row.summary) || text(row.body) || text(row.prompt),
       meta: text(row.reason) || text(row.meta) || text(row.detail) || (kind === 'routine_proposal' ? text(row.schedule) : ''),
       workspace_id: text(row.workspace_id),
       thread_id: text(row.thread_id),
@@ -322,9 +319,6 @@ export const resolveAccess = (call: Call, id: string, request_id: string, action
 
 export const resolveRoutine = (call: Call, id: string, schedule_id: string, approve: boolean) =>
   write(call, 'companion.routine.resolve', { id, schedule_id, approve }, 'Could not answer the proposal')
-
-export const extendBudget = (call: Call, id: string, amount = 10) =>
-  write(call, 'companion.budget.extend', { id, amount }, 'Could not extend the budget')
 
 // ---- Activity ---------------------------------------------------------------------
 
@@ -483,15 +477,6 @@ export function nextUp(routines: readonly Routine[]): Routine | null {
     .sort((a, b) => a.next_run_ms - b.next_run_ms)[0] ?? null
 }
 
-// ---- Budget meter -----------------------------------------------------------------
-
-/// "8/20" plus the bar fill (0..1) and its tone.
-export function budgetMeter(budget: { used: number; limit: number; extra_today: number }): { label: string; fill: number; tone: 'ok' | 'warn' | 'full' } {
-  const limit = Math.max(1, budget.limit + budget.extra_today)
-  const fill = Math.min(1, budget.used / limit)
-  return { label: `${budget.used}/${limit}`, fill, tone: fill >= 1 ? 'full' : fill >= 0.8 ? 'warn' : 'ok' }
-}
-
 /// Relative time for activity and routine rows ("3m ago", "in 2h").
 export function relativeTime(ms: number, now = Date.now()): string {
   if (!ms) return ''
@@ -551,3 +536,46 @@ export function rememberedFromMessage(message: { role: string; author: string; b
   }
   return { memory_id: id[1]!.toLowerCase(), text: decode(text?.[1]), topic: decode(topic?.[1]) }
 }
+
+// ---- Self tools (Revision R5) ---------------------------------------------------------
+
+export type SelfToolChip =
+  | { kind: 'personality'; label: string }
+  | { kind: 'profile'; label: string }
+  | { kind: 'setup_done'; label: string }
+
+const SELF_TOOLS = ['update_soul', 'update_user', 'update_profile', 'finish_setup'] as const
+
+/// A self-tool call in the transcript → its chip ("✏️ Updated personality",
+/// "✏️ Renamed to X", "✏️ Changed look", "✅ Setup done"). Failed calls get none.
+export function selfToolChip(message: { role: string; author: string; body: string; tool_call_status?: string | null }): SelfToolChip | null {
+  if (message.role !== 'system' || message.tool_call_status === 'failed') return null
+  const header = `${message.author}\n${message.body.slice(0, 240)}`.toLowerCase()
+  const tool = SELF_TOOLS.find((name) => new RegExp(`(^|[^a-z])${name}(?![a-z_])`).test(header))
+  if (!tool) return null
+  if (tool === 'finish_setup') return { kind: 'setup_done', label: '✅ Setup done' }
+  if (tool === 'update_soul' || tool === 'update_user') return { kind: 'personality', label: '✏️ Updated personality' }
+  const field = (key: string) => {
+    const match = new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`).exec(message.body)
+    if (!match) return ''
+    try { return JSON.parse(`"${match[1]}"`) as string } catch { return match[1]! }
+  }
+  const name = field('name')
+  if (name) return { kind: 'profile', label: `✏️ Renamed to ${name}` }
+  if (field('look') || field('shape') || field('color')) return { kind: 'profile', label: '✏️ Changed look' }
+  return { kind: 'profile', label: '✏️ Updated profile' }
+}
+
+export const resolveSelfChange = (call: Call, id: string, request_id: string, approve: boolean) =>
+  write(call, 'companion.self_change.resolve', { id, request_id, approve }, 'Could not answer the request')
+
+// ---- Sidebar "Needs you" row ----------------------------------------------------------
+
+/// The sidebar total: approvals the web sees, or the companions' own counts,
+/// whichever is larger (approvals on companion crew are in both).
+export function needsYouTotal(approvals: number, companions: ReadonlyArray<{ needs_you: number }>): number {
+  return Math.max(approvals, companions.reduce((sum, row) => sum + Math.max(0, row.needs_you), 0))
+}
+
+/// The row only exists while something needs the user (no space or tab stop at 0).
+export const showNeedsYouRow = (total: number) => total > 0

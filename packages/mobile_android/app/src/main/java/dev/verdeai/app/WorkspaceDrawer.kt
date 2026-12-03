@@ -50,11 +50,14 @@ internal fun drawerThreads(workspace: Workspace, hidden: Set<String> = emptySet(
 }
 
 /** Switcher order: the core's recency rank (focus/activity newest first, closed untimed last). */
-internal fun switcherWorkspaces(items: List<Workspace>): List<Workspace> = items.sortedBy { it.recency_rank }
+internal fun switcherWorkspaces(items: List<Workspace>): List<Workspace> = userWorkspaces(items).sortedBy { it.recency_rank }
+
+/** R3: every workspace the user sees; `verde-companions` is the companions' home, shown only as Companions. */
+internal fun userWorkspaces(items: List<Workspace>): List<Workspace> = items.filter { it.workspace_id != COMPANIONS_WORKSPACE_ID }
 
 /** Target for new chats/terminals under All Workspaces. */
 internal fun mostRecentOpenWorkspace(items: List<Workspace>): Workspace? =
-    items.filter { it.open }.minByOrNull { it.recency_rank }
+    userWorkspaces(items).filter { it.open }.minByOrNull { it.recency_rank }
 
 /** Case-insensitive subsequence match, matching the desktop/web switcher. */
 internal fun fuzzyMatches(query: String, value: String): Boolean {
@@ -114,7 +117,8 @@ internal fun WorkspaceDrawer(state: BrowseState, currentTab: String, visible: Bo
     var searching by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     // The Companions row stands for the Companions workspace, so it isn't listed twice.
-    val all = withoutCompanionsWorkspace(state.workspaces?.items.orEmpty(), companions != null)
+    // `verde-companions` is never a workspace here (R3); the Companions row stands for it.
+    val all = userWorkspaces(state.workspaces?.items.orEmpty())
     val hidden = LocalHiddenThreads.current
     val scoped = all.find { it.workspace_id == scope }
     // Under All Workspaces new work goes to the most recently used workspace.

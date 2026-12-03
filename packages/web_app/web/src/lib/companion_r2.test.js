@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { parseCompanion } from './companion'
 import {
-  acceptMention, attentionOf, budgetMeter, companionRoutines, companionsHere, crewByWorkspace, crewFromLinks, fetchActivity,
+  acceptMention, attentionOf, companionRoutines, companionsHere, crewByWorkspace, crewFromLinks, fetchActivity,
   fetchCrewIndex, mentionAtCaret, mentionCandidates, nextUp, parseAsk, parseCrewEntries, parseMemory, parseNeedsCards,
   rememberedEntries, startedBy, stripMemoryMarkers, workspacesWorkingIn,
 } from './companion_r2'
@@ -11,14 +11,13 @@ const ok = (result) => ({ id: 1, ok: true, result })
 const unknown = { id: 1, error: { code: 'unknown_method', message: 'unknown method' } }
 
 describe('companion JSON R2 fields', () => {
-  test('lead, budget and needs_you parse with safe defaults', () => {
-    const row = comp('juniper', { lead: true, budget: { used: 8, limit: 20, extra_today: 0, day: '2026-12-02' }, needs_you: 2 })
+  test('lead and needs_you parse with safe defaults; no budget (R4)', () => {
+    const row = comp('juniper', { lead: true, budget: { used: 8, limit: 20 }, needs_you: 2 })
     expect(row.lead).toBe(true)
-    expect(row.budget).toEqual({ used: 8, limit: 20, extra_today: 0, day: '2026-12-02', paused: false })
     expect(row.needs_you).toBe(2)
+    expect('budget' in row).toBe(false)
     const bare = comp('otto')
     expect(bare.lead).toBe(false)
-    expect(bare.budget.limit).toBe(20)
     expect(bare.needs_you).toBe(0)
   })
 })
@@ -95,7 +94,7 @@ describe('@mentions', () => {
 })
 
 describe('needs, activity, memory, routines, budget', () => {
-  test('needs cards keep known kinds only', () => {
+  test('needs cards keep known kinds only (no budget cards, R4)', () => {
     const cards = parseNeedsCards({ cards: [
       { kind: 'workspace_request', companion_id: 'juniper', request_id: 'r1', workspace_id: 'mobile', reason: 'bump version' },
       { kind: 'routine_proposal', companion_id: 'juniper', schedule_id: 's1', title: 'Nightly', prompt: 'run tests' },
@@ -105,9 +104,9 @@ describe('needs, activity, memory, routines, budget', () => {
     ] })
     expect(cards.map((card) => [card.kind, card.key, card.meta || card.body])).toEqual([
       ['workspace_request', 'r1', 'bump version'], ['routine_proposal', 's1', 'run tests'],
-      ['budget', 'b1', '17/20 background turns today'], ['approval', 'a1', 'Run tests'],
+      ['approval', 'a1', 'Run tests'],
     ])
-    expect(cards[3]).toMatchObject({ turn_id: 'tu', call_id: 'ca' })
+    expect(cards[2]).toMatchObject({ turn_id: 'tu', call_id: 'ca' })
   })
 
   test('activity is newest first; unsupported daemons say so', async () => {
@@ -142,11 +141,6 @@ describe('needs, activity, memory, routines, budget', () => {
     expect(stripMemoryMarkers(body)).not.toContain('mem:')
   })
 
-  test('budget meter tones', () => {
-    expect(budgetMeter({ used: 8, limit: 20, extra_today: 0 })).toEqual({ label: '8/20', fill: 0.4, tone: 'ok' })
-    expect(budgetMeter({ used: 16, limit: 20, extra_today: 0 }).tone).toBe('warn')
-    expect(budgetMeter({ used: 20, limit: 10, extra_today: 10 }).tone).toBe('full')
-  })
 })
 
 describe('inline transcript items', () => {
@@ -177,4 +171,39 @@ describe('inline transcript items', () => {
     expect(rememberedFromMessage({ ...row, author: 'Ran command', body: 'echo "memory_id":"0123456789abcdef"' })).toBeNull()
     expect(rememberedFromMessage({ ...row, role: 'assistant' })).toBeNull()
   })
+})
+
+describe('Revision R5: onboarding and self tools', () => {
+  test('setup_state is pending only when the daemon says so', () => {
+    expect(comp('pip', { setup_state: 'pending' }).setup_state).toBe('pending')
+    expect(comp('pip').setup_state).toBe('done')
+    expect(comp('pip', { setup_state: 'weird' }).setup_state).toBe('done')
+  })
+
+  test('self tool calls become chips', async () => {
+    const { selfToolChip } = await import('./companion_r2')
+    const call = (author, input, status = 'completed') => ({ role: 'system', author, tool_call_status: status, body: `Input:\n${input}\n\nOutput:\n{"ok":true}` })
+    expect(selfToolChip(call('mcp__verde__update_soul', '{"append":"Be concise"}'))).toEqual({ kind: 'personality', label: '✏️ Updated personality' })
+    expect(selfToolChip(call('verde.update_user', '{"body":"x"}')).label).toBe('✏️ Updated personality')
+    expect(selfToolChip(call('verde: update_profile', '{"name":"Juniper"}')).label).toBe('✏️ Renamed to Juniper')
+    expect(selfToolChip(call('update_profile', '{"look":"leo"}')).label).toBe('✏️ Changed look')
+    expect(selfToolChip(call('verde.finish_setup', '{"summary":"ok"}'))).toEqual({ kind: 'setup_done', label: '✅ Setup done' })
+    expect(selfToolChip(call('verde.finish_setup', '{}', 'failed'))).toBeNull()
+    expect(selfToolChip(call('Ran command', 'echo hi'))).toBeNull()
+    expect(selfToolChip({ role: 'assistant', author: 'update_soul', body: '' })).toBeNull()
+  })
+
+  test('self_change needs-you cards parse', () => {
+    const cards = parseNeedsCards({ cards: [{ kind: 'self_change', id: 'c1', companion_id: 'juniper', request_id: 'r9', title: 'Raise autonomy', summary: 'Steady → Autonomous', reason: 'routine work' }] })
+    expect(cards[0]).toMatchObject({ kind: 'self_change', request_id: 'r9', body: 'Steady → Autonomous', meta: 'routine work' })
+  })
+})
+
+test('sidebar Needs you row: shown only with a count', async () => {
+  const { needsYouTotal, showNeedsYouRow } = await import('./companion_r2')
+  expect(needsYouTotal(0, [{ needs_you: 0 }])).toBe(0)
+  expect(showNeedsYouRow(needsYouTotal(0, []))).toBe(false)
+  expect(needsYouTotal(1, [{ needs_you: 2 }, { needs_you: 1 }])).toBe(3)
+  expect(needsYouTotal(4, [{ needs_you: 1 }])).toBe(4)
+  expect(showNeedsYouRow(3)).toBe(true)
 })

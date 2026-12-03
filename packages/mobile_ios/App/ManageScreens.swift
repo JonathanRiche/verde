@@ -49,7 +49,7 @@ struct HistoryScreen: View {
             ManageNotice(model: manage)
             Picker("Workspace", selection: $workspace) {
                 Text("All workspaces").tag("")
-                ForEach(browse.state.workspaces?.items ?? [], id: \.workspace_id) { item in
+                ForEach(listedWorkspaces(browse.state.workspaces?.items ?? []), id: \.workspace_id) { item in
                     Text(workspaceDisplayLabel(item, among: browse.state.workspaces?.items ?? [])).tag(item.workspace_id)
                 }
             }
@@ -135,7 +135,7 @@ struct NewChatScreen: View {
     @State private var workspace = ""
     @Environment(\.openRoute) private var openRoute
     var body: some View {
-        let workspaces = (browse.state.workspaces?.items ?? []).filter(\.open)
+        let workspaces = listedWorkspaces(browse.state.workspaces?.items ?? []).filter(\.open)
         let chat = manage.view?.new_chat
         let selection = chat?.selection ?? ChatSelection()
         Form {

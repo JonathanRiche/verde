@@ -155,6 +155,8 @@ private fun CreateCompanion(companion: CompanionModel, manage: ManageModel, stat
     var autonomy by rememberSaveable { mutableStateOf(Autonomy.Steady) }
     var provider by rememberSaveable { mutableStateOf("") }
     var model by rememberSaveable { mutableStateOf("") }
+    var effort by rememberSaveable { mutableStateOf("") }
+    var speed by rememberSaveable { mutableStateOf("") }
     /** null = All workspaces; otherwise the selected workspace ids, applied after create. */
     var scopeIds by remember { mutableStateOf<List<String>?>(null) }
     var choosingScope by rememberSaveable { mutableStateOf(false) }
@@ -196,14 +198,14 @@ private fun CreateCompanion(companion: CompanionModel, manage: ManageModel, stat
     // R1: appearance inline. Shape (Cubby only), then Color; the preview above follows both.
     if (AvatarLook.of(look) == AvatarLook.Cubby) {
         VerdeSection("Shape")
-        Box(Modifier.padding(horizontal = 12.dp)) {
+        Box(Modifier.padding(horizontal = 16.dp)) {
             ChoiceCells(ChoiceGrid(AvatarShape.entries, { it.id == shape }, { it.label }, "shape") { shape = it.id }) { s ->
                 CompanionAvatar(spec.copy(shape = s.id), CompanionState.Idle, size = 40.dp, badges = false, still = true)
             }
         }
     }
     VerdeSection("Color")
-    Column(Modifier.padding(horizontal = 12.dp)) { ColorChoices(color, prefs.matchThemeColors, reset = false) { color = it } }
+    Column(Modifier.padding(horizontal = 16.dp)) { ColorChoices(color, prefs.matchThemeColors, reset = false) { color = it } }
     VerdeSection("Name it")
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
         OutlinedTextField(name, onValueChange = { name = clipUtf8(it.replace('\n', ' '), MAX_COMPANION_NAME_BYTES); edited = true },
@@ -213,7 +215,7 @@ private fun CreateCompanion(companion: CompanionModel, manage: ManageModel, stat
         TextButton(onClick = { name = rollName(companions, name); edited = true }, enabled = enabled,
             modifier = Modifier.named("Suggest a name").testTag("companion-roll-name")) { Text("🎲") }
     }
-    BrainPicker(manage, browse, provider, model, enabled) { p, m -> provider = p; model = m }
+    BrainPicker(manage, browse, BrainChoice(provider, model, effort, speed), enabled) { c -> provider = c.provider; model = c.model; effort = c.effort; speed = c.speed }
     AutonomyPicker(autonomy, enabled) { autonomy = it }
     // "↔ Works across: All workspaces ▾": create always starts as `all`; Only selected is applied right after.
     val reach = browse.workspaces?.items.orEmpty().filter { it.workspace_id != COMPANIONS_WORKSPACE_ID }
@@ -224,7 +226,7 @@ private fun CreateCompanion(companion: CompanionModel, manage: ManageModel, stat
         Text("\u2194 Works across: ${scopeChoiceText(scopeIds, reach)}", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
         Text("\u25be", color = VerdeColors.Subtle)
     }
-    if (choosingScope) ScopeDialog(scopeIds?.let { ids -> CompanionEntry("", "", scope = CompanionScope.`selected`, scope_workspace_ids = ids, budget = CompanionBudget()) },
+    if (choosingScope) ScopeDialog(scopeIds?.let { ids -> CompanionEntry("", "", scope = CompanionScope.`selected`, scope_workspace_ids = ids) },
         reach, onDismiss = { choosingScope = false }) { patch ->
         choosingScope = false
         scopeIds = if (patch.scope == "selected") patch.scopeWorkspaceIds else null
@@ -236,7 +238,7 @@ private fun CreateCompanion(companion: CompanionModel, manage: ManageModel, stat
         val clean = cleanCompanionName(name)
         Button(onClick = {
             companion.create(CompanionDraft(name = clean, look = look, shape = shape, color = color, autonomy = autonomy.wire.name,
-                provider = provider, model = model)) { id ->
+                provider = provider, model = model, effort = effort, speed = speed)) { id ->
                 val ids = scopeIds
                 if (id != null && ids != null) companion.update(id, CompanionPatch(scope = "selected", scopeWorkspaceIds = ids))
                 onDone()
@@ -248,32 +250,62 @@ private fun CreateCompanion(companion: CompanionModel, manage: ManageModel, stat
     }
 }
 
+/** A brain: harness + model + (R3) reasoning effort + speed; "" = not chosen yet / the harness default. */
+internal data class BrainChoice(val provider: String = "", val model: String = "", val effort: String = "", val speed: String = "")
+
+/** R3: the effort and speed the composer would pick for [provider]/[model]; null until that catalog has loaded. */
+internal fun defaultEffortSpeed(chat: ManageNewChat?, provider: String, model: String): Pair<String, String>? {
+    if (chat == null || chat.loading || chat.selection.provider != provider || (model.isNotEmpty() && chat.selection.model != model)) return null
+    val c = chat.catalogs
+    val effort = chat.selection.effort?.takeIf { e -> c.efforts.any { it.id == e } } ?: ""
+    val speed = chat.selection.speed?.takeIf { s -> c.speeds.size > 1 && c.speeds.any { it.id == s } } ?: ""
+    return effort to speed
+}
+
 /**
- * R1: an explicit harness and model, never a "default" entry. Harnesses and models come from the
- * new-chat catalog (the composer's source); the harness defaults to the new-chat default (else the
- * first available, else Claude) and the model to that harness's default, re-defaulted on change.
+ * R1/R3: an explicit harness and model, never a "default" entry, then Effort and Speed when the
+ * harness and model offer them. Everything comes from the new-chat catalog (the composer's source);
+ * the harness defaults to the new-chat default (else the first available, else Claude), and model,
+ * effort and speed to that harness's defaults, re-defaulted when the harness (or model) changes.
  */
 @Composable
-private fun BrainPicker(manage: ManageModel, browse: BrowseState, provider: String, model: String, enabled: Boolean, onPick: (String, String) -> Unit) {
+private fun BrainPicker(manage: ManageModel, browse: BrowseState, choice: BrainChoice, enabled: Boolean, onPick: (BrainChoice) -> Unit) {
     val manageState by manage.state.collectAsState()
     val ws = mostRecentOpenWorkspace(browse.workspaces?.items.orEmpty())?.workspace_id.orEmpty()
-    LaunchedEffect(ws, provider, manageState.hostId, manageState.view != null) {
-        if (ws.isNotEmpty() && manageState.view != null) manage.select(ws, ChatSelection(provider = provider.ifEmpty { null }))
+    // The catalog follows the chosen harness and model (efforts and speeds depend on the model).
+    LaunchedEffect(ws, choice.provider, choice.model, manageState.hostId, manageState.view != null) {
+        if (ws.isNotEmpty() && manageState.view != null)
+            manage.select(ws, ChatSelection(provider = choice.provider.ifEmpty { null }, model = choice.model.ifEmpty { null }))
     }
     val chat = manageState.view?.new_chat?.takeIf { it.workspace_id == ws }
-    val current by rememberUpdatedState(provider to model)
+    val current by rememberUpdatedState(choice)
+    var defaulted by remember { mutableStateOf<Pair<String, String>?>(null) }
     LaunchedEffect(chat) {
-        val (p, m) = current
-        if (p.isEmpty()) { defaultHarness(chat)?.let { onPick(it, "") }; return@LaunchedEffect }
-        if (m.isEmpty()) defaultModel(chat, p)?.let { onPick(p, it) }
+        val c = current
+        if (c.provider.isEmpty()) { defaultHarness(chat)?.let { onPick(BrainChoice(it)) }; return@LaunchedEffect }
+        if (c.model.isEmpty()) { defaultModel(chat, c.provider)?.let { onPick(c.copy(model = it)) }; return@LaunchedEffect }
+        // Effort and speed default once per harness + model.
+        if (defaulted != c.provider to c.model) defaultEffortSpeed(chat, c.provider, c.model)?.let { (e, s) ->
+            defaulted = c.provider to c.model
+            onPick(c.copy(effort = e, speed = s))
+        }
     }
     val providers = chat?.providers.orEmpty()
-    val models = chat?.takeIf { it.selection.provider == provider && !it.loading }?.catalogs?.models.orEmpty()
+    val catalog = chat?.takeIf { it.selection.provider == choice.provider && !it.loading }?.catalogs
+    val models = catalog?.models.orEmpty()
     VerdeSection("Brain")
-    Picker("Harness", providers.find { it.id == provider }?.label ?: providerName(provider) ?: "Loading\u2026", providers, enabled,
-        providerIcons = provider.isNotEmpty(), selectedId = provider) { if (it != provider) onPick(it, "") }
-    Picker("Model", models.find { it.id == model }?.label ?: model.ifEmpty { "Loading\u2026" }, models, enabled && models.isNotEmpty(),
-        selectedId = model) { onPick(provider, it) }
+    Picker("Harness", providers.find { it.id == choice.provider }?.label ?: providerName(choice.provider) ?: "Loading\u2026", providers, enabled,
+        providerIcons = choice.provider.isNotEmpty(), selectedId = choice.provider) { if (it != choice.provider) onPick(BrainChoice(it)) }
+    Picker("Model", models.find { it.id == choice.model }?.label ?: choice.model.ifEmpty { "Loading\u2026" }, models, enabled && models.isNotEmpty(),
+        selectedId = choice.model) { if (it != choice.model) onPick(choice.copy(model = it, effort = "", speed = "")) }
+    val efforts = catalog?.efforts.orEmpty().takeIf { chat?.selection?.model == choice.model }.orEmpty()
+    if (efforts.isNotEmpty()) Picker("Effort", efforts.find { it.id == choice.effort }?.label ?: "Default", efforts, enabled, selectedId = choice.effort) {
+        onPick(choice.copy(effort = it))
+    }
+    val speeds = catalog?.speeds.orEmpty().takeIf { it.size > 1 && chat?.selection?.model == choice.model }.orEmpty()
+    if (speeds.isNotEmpty()) Picker("Speed", speeds.find { it.id == choice.speed }?.label ?: "Standard", speeds, enabled, selectedId = choice.speed) {
+        onPick(choice.copy(speed = it))
+    }
 }
 
 @Composable
@@ -302,7 +334,6 @@ private fun EditCompanion(companion: CompanionModel, state: CompanionUiState, br
     var name by rememberSaveable { mutableStateOf(active.name) }
     var orders by rememberSaveable { mutableStateOf(active.orders) }
     var autonomy by rememberSaveable { mutableStateOf(Autonomy.of(active.autonomy)) }
-    var budgetLimit by rememberSaveable { mutableStateOf(active.budget.limit) }
     var routinesFreely by rememberSaveable { mutableStateOf(active.routines_freely) }
     var appearance by rememberSaveable { mutableStateOf(false) }
     var choosingScope by rememberSaveable { mutableStateOf(false) }
@@ -335,8 +366,7 @@ private fun EditCompanion(companion: CompanionModel, state: CompanionUiState, br
         ScopeRow("Only selected…", if (all) null else scopeLabel(active), !all, enabled, "companion-scope-selected") { choosingScope = true }
     }
     AutonomyPicker(autonomy, enabled) { autonomy = it }
-    VerdeSection("Budget")
-    BudgetLimitRow(budgetLimit, enabled) { budgetLimit = it }
+    VerdeSection("Routines")
     Row(Modifier.testTag("companion-routines-freely").fillMaxWidth().heightIn(min = 56.dp)
         .toggleable(routinesFreely, enabled = enabled, role = Role.Switch) { routinesFreely = it }
         .nameOnly("May create routines freely, ${cleanCompanionName(name).ifEmpty { "Your companion" }} adds routines without asking first.")
@@ -371,7 +401,7 @@ private fun EditCompanion(companion: CompanionModel, state: CompanionUiState, br
         Spacer(Modifier.weight(1f))
         Button(onClick = {
             companion.update(active.id, CompanionPatch(name = cleanCompanionName(name), orders = cleanOrders(orders), autonomy = autonomy.wire.name,
-                budgetLimit = budgetLimit, routinesFreely = routinesFreely), onSaved = onDone)
+                routinesFreely = routinesFreely), onSaved = onDone)
         }, enabled = enabled && problem == null, shape = MaterialTheme.shapes.small) {
             Text(if (state.saving) "Saving…" else "Save")
         }
@@ -513,7 +543,8 @@ private fun ColorChoices(color: String, matchTheme: Boolean, reset: Boolean = tr
         COMPANION_SWATCHES.map { it to "Color $it" }
     Column(Modifier.fillMaxWidth().selectableGroup(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         cells.chunked(7).forEach { row ->
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+            // Equal cells that share the row's width, so seven always fit between the margins.
+            Row(Modifier.fillMaxWidth()) {
                 row.forEach { (id, label) ->
                     val on = color == id
                     val fill: Brush = when (id) {
@@ -521,7 +552,7 @@ private fun ColorChoices(color: String, matchTheme: Boolean, reset: Boolean = tr
                         "original" -> Brush.sweepGradient(listOf(Color(0xFF50C878), Color(0xFF50C878), Color(0xFFFBBF24), Color(0xFFFBBF24)))
                         else -> Brush.linearGradient(listOf(parseHexColor(id) ?: Color.Gray, parseHexColor(id) ?: Color.Gray))
                     }
-                    Box(Modifier.testTag("color-$id").size(44.dp).selectable(selected = on, role = Role.RadioButton) { onPick(id) }.nameOnly(label, selected = on), contentAlignment = Alignment.Center) {
+                    Box(Modifier.testTag("color-$id").weight(1f).heightIn(min = 44.dp).selectable(selected = on, role = Role.RadioButton) { onPick(id) }.nameOnly(label, selected = on), contentAlignment = Alignment.Center) {
                         Box(Modifier.size(34.dp).border(2.dp, if (on) VerdeColors.Muted else Color.Transparent, CircleShape).padding(3.dp)
                             .background(fill, CircleShape), contentAlignment = Alignment.Center) {
                             when (id) {
@@ -532,7 +563,7 @@ private fun ColorChoices(color: String, matchTheme: Boolean, reset: Boolean = tr
                         }
                     }
                 }
-                repeat(7 - row.size) { Spacer(Modifier.size(44.dp)) }
+                repeat(7 - row.size) { Spacer(Modifier.weight(1f)) }
             }
         }
     }
@@ -550,9 +581,12 @@ internal fun scopeChoiceText(ids: List<String>?, workspaces: List<Workspace>): S
 /** Create's look picker: one scrolling row, Cubby first. */
 @Composable
 private fun LookRow(spec: AvatarSpec, enabled: Boolean, onPick: (String) -> Unit) {
-    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp).selectableGroup(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        AvatarLook.entries.forEach { look ->
+    // Content padding (not outer padding): the first and last tiles rest inside the 16dp side
+    // margins, aligned with the section headings, while the row still scrolls edge to edge.
+    androidx.compose.foundation.lazy.LazyRow(Modifier.fillMaxWidth().selectableGroup().testTag("companion-look-row"),
+        contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        items(AvatarLook.entries.size, key = { AvatarLook.entries[it].id }) { index ->
+            val look = AvatarLook.entries[index]
             val on = AvatarLook.of(spec.look) == look
             Column(Modifier.testTag("look-${look.id}").width(72.dp).background(if (on) VerdeColors.AccentWash else VerdeColors.PanelAlt, RoundedCornerShape(12.dp))
                 .border(1.dp, if (on) VerdeColors.Accent else VerdeColors.Border, RoundedCornerShape(12.dp))
@@ -562,24 +596,5 @@ private fun LookRow(spec: AvatarSpec, enabled: Boolean, onPick: (String) -> Unit
                 Text(look.label, style = MaterialTheme.typography.labelMedium)
             }
         }
-    }
-}
-
-/** The daily background-turn limit (routines and wake-ups; the user's own messages don't count), 1..1000. */
-internal fun budgetStep(limit: Long, up: Boolean): Long = when {
-    up -> (if (limit < 5) limit + 1 else limit + 5).coerceAtMost(1000)
-    else -> (if (limit <= 5) limit - 1 else limit - 5).coerceAtLeast(1)
-}
-
-@Composable
-private fun BudgetLimitRow(limit: Long, enabled: Boolean, onChange: (Long) -> Unit) {
-    Row(Modifier.testTag("companion-budget-limit").fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text("Background turns per day: $limit", style = MaterialTheme.typography.bodyLarge)
-            Text("Routines and wake-ups count; your messages don't. Routines pause at the limit.", style = MaterialTheme.typography.bodySmall,
-                color = VerdeColors.Subtle)
-        }
-        IconButton(onClick = { onChange(budgetStep(limit, up = false)) }, enabled = enabled && limit > 1, modifier = Modifier.named("Lower the daily limit")) { Text("\u2212") }
-        IconButton(onClick = { onChange(budgetStep(limit, up = true)) }, enabled = enabled && limit < 1000, modifier = Modifier.named("Raise the daily limit")) { Text("+") }
     }
 }

@@ -78,6 +78,8 @@ func companionLookStep(_ look: CompanionLook, by: Int) -> CompanionLook {
 /// tap picks; VoiceOver swipes up/down and the arrow keys step through the looks.
 struct CompanionLookCarousel: View {
     @Binding var appearance: CompanionAppearance
+    /// The inset-grouped form's row margin (the section headings and the Shape/Color rows use it).
+    static let sideMargin: CGFloat = 20
 
     private func step(_ by: Int) { appearance.look = companionLookStep(appearance.look, by: by) }
 
@@ -93,6 +95,9 @@ struct CompanionLookCarousel: View {
                     }
                 }
                 .padding(.vertical, 2)
+                // Content padding (inside the scroll view) equal to the sheet's side margin, so the
+                // first and last tiles line up with the section headings instead of sitting flush.
+                .padding(.horizontal, CompanionLookCarousel.sideMargin)
             }
             .onChange(of: appearance.look, initial: true) { _, look in
                 withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(look, anchor: .center) }
@@ -310,6 +315,9 @@ struct CompanionCreateView: View {
     /// R1: always a real harness and a concrete model, never a "default" brain.
     @State private var provider = ""
     @State private var modelID = ""
+    /// R3: reasoning effort and speed when the harness and model offer them ("" = the harness default).
+    @State private var effort = ""
+    @State private var speed = ""
     @State private var manage: ManageModel?
     /// The workspace whose New chat catalog lists harnesses and models.
     @State private var catalogWorkspace: String?
@@ -341,6 +349,13 @@ struct CompanionCreateView: View {
     }
     /// Re-defaults the model when the catalog for the chosen harness arrives or changes.
     private var catalogKey: String { provider + "|" + models.map(\.id).joined(separator: ",") }
+    /// The harness's efforts and speeds for the chosen model (the composer's catalog).
+    private var efforts: [ChatChoice] { models.isEmpty ? [] : (newChat?.catalogs.efforts ?? []) }
+    private var speeds: [ChatChoice] { models.isEmpty ? [] : (newChat?.catalogs.speeds ?? []) }
+    /// Re-defaults effort and speed when that catalog changes (a new harness or model).
+    private var settingsKey: String {
+        [catalogKey, modelID, efforts.map(\.id).joined(separator: ","), speeds.map(\.id).joined(separator: ",")].joined(separator: "|")
+    }
 
     var body: some View {
         Form {
@@ -362,6 +377,8 @@ struct CompanionCreateView: View {
             }
             Section {
                 CompanionLookCarousel(appearance: $appearance)
+                    // Edge to edge so it scrolls under the margins; the content carries the padding.
+                    .listRowInsets(EdgeInsets(top: 8, leading: 0, bottom: 8, trailing: 0))
             } header: { SectionTitle("Pick a look") } footer: { Text("Look: \(appearance.look.label) · swipe for more") }
             Section {
                 HStack {
@@ -396,9 +413,15 @@ struct CompanionCreateView: View {
                 }
             } footer: { Text(scope == .all ? "Every workspace, including ones you add later." : "Pick at least one workspace.") }
             if appearance.look == .cubby {
-                TitledSection("Shape") { CubbyShapeGrid(appearance: $appearance) }
+                TitledSection("Shape") {
+                    CubbyShapeGrid(appearance: $appearance)
+                        .listRowInsets(EdgeInsets(top: 8, leading: CompanionLookCarousel.sideMargin, bottom: 8, trailing: CompanionLookCarousel.sideMargin))
+                }
             }
-            TitledSection("Color") { CompanionColorPicker(color: $appearance.color, matchTheme: matchTheme) }
+            TitledSection("Color") {
+                CompanionColorPicker(color: $appearance.color, matchTheme: matchTheme)
+                    .listRowInsets(EdgeInsets(top: 8, leading: CompanionLookCarousel.sideMargin, bottom: 8, trailing: CompanionLookCarousel.sideMargin))
+            }
             brainSection
             TitledSection("How independent?") { CompanionAutonomyPicker(autonomy: $autonomy) }
             if let error {
@@ -423,6 +446,15 @@ struct CompanionCreateView: View {
         .onChange(of: name) { _, value in let clipped = utf8Prefix(value, CompanionRow.nameLimit); if clipped != value { name = clipped } }
         .onChange(of: catalogKey) { _, _ in
             if modelID.isEmpty || !models.contains(where: { $0.id == modelID }) { modelID = harnessDefaultModel }
+        }
+        .onChange(of: settingsKey) { _, _ in
+            effort = companionDefaultSetting(selection: newChat?.selection.effort, choices: efforts)
+            speed = companionDefaultSetting(selection: newChat?.selection.speed, choices: speeds)
+        }
+        // A model's efforts and speeds come from New chat with that model selected.
+        .onChange(of: modelID) { _, value in
+            guard !value.isEmpty, let manage, let home = catalogWorkspace, newChat?.selection.model != value else { return }
+            Task { await manage.select(home, ChatSelection(provider: provider, model: value)) }
         }
         .task {
             if name.isEmpty { name = suggestCompanionName(taken: model.list) }
@@ -454,9 +486,21 @@ struct CompanionCreateView: View {
                         }
                     }
                     .accessibilityIdentifier("companion-create-model")
+                    if !efforts.isEmpty {
+                        Picker("Effort", selection: $effort) {
+                            ForEach(efforts, id: \.id) { choice in Text(choice.label).tag(isDefaultChoice(choice.id) ? "" : choice.id) }
+                        }
+                        .accessibilityIdentifier("companion-create-effort")
+                    }
+                    if speeds.count > 1 {
+                        Picker("Speed", selection: $speed) {
+                            ForEach(speeds, id: \.id) { choice in Text(composerSpeedLabel(choice.id)).tag(isDefaultChoice(choice.id) ? "" : choice.id) }
+                        }
+                        .accessibilityIdentifier("companion-create-speed")
+                    }
                 }
             }
-        } header: { SectionTitle("Brain") } footer: { Text("Effort and speed can be changed later in Settings › Brain.") }
+        } header: { SectionTitle("Brain") } footer: { Text("Change the brain later from the composer's model chip or Settings › Brain.") }
     }
 
     private func scopeOption(_ title: String, on: Bool) -> some View {
@@ -491,7 +535,8 @@ struct CompanionCreateView: View {
         error = nil
         working = true
         defer { working = false }
-        let draft = CompanionDraft(name: name, appearance: appearance, autonomy: autonomy, provider: provider, model: modelID)
+        let draft = CompanionDraft(name: name, appearance: appearance, autonomy: autonomy, provider: provider, model: modelID,
+                                   effort: effort, speed: speed)
         if let failure = await model.create(draft) { error = failure; return }
         // Create never sends a scope; "Only selected…" is set on the new companion right away.
         if scope == .selected, let id = model.active?.id {
@@ -527,6 +572,7 @@ struct CompanionAppearancePrefsSection: View {
     @AppStorage(CompanionLookPrefs.showEntryPointsKey) private var showShortcuts = CompanionLookPrefs.showEntryPointsDefault
     @AppStorage(CompanionLookPrefs.matchThemeKey) private var matchTheme = true
     @AppStorage(CompanionLookPrefs.reduceMotionKey) private var reduceMotion = false
+    @AppStorage(CompanionLookPrefs.headerScopeKey) private var headerScope = false
 
     var body: some View {
         Section {
@@ -536,8 +582,10 @@ struct CompanionAppearancePrefsSection: View {
                 .accessibilityIdentifier("companions-match-theme")
             Toggle("Reduce companion motion", isOn: $reduceMotion)
                 .accessibilityIdentifier("companions-reduce-motion")
+            Toggle("Show workspace scope in companion header", isOn: $headerScope)
+                .accessibilityIdentifier("companions-header-scope")
         } header: { SectionTitle("Companions") } footer: {
-            Text("Shortcuts are the Companions tab and the create card on Home; the Companions row in the drawer and the bubble stay either way. When matching is on, companions set to Auto recolor with your theme; when off they use their Original colors unless you set a color. Reduce motion shows still poses, and also follows Reduce Motion in iOS Accessibility settings.")
+            Text("Shortcuts are the Companions tab and the create card on Home; the Companions row in the drawer and the bubble stay either way. When matching is on, companions set to Auto recolor with your theme; when off they use their Original colors unless you set a color. Reduce motion shows still poses, and also follows Reduce Motion in iOS Accessibility settings. “Works across” is always in a companion's ⋯ menu; the header setting also shows it as a pill.")
                 .font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted)
         }
     }

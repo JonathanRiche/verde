@@ -109,7 +109,8 @@ struct WorkspaceDrawer: View {
     @ScaledMetric(relativeTo: .footnote) private var glyphSize: CGFloat = 18
 
     var body: some View {
-        let all = browse.state.workspaces?.items ?? []
+        // R3: the Companions workspace is never a workspace here; the Companions row stands for it.
+        let all = listedWorkspaces(browse.state.workspaces?.items ?? [])
         let scoped = all.first { $0.workspace_id == scope }
         // Under All Workspaces new work (and Changes / Files) goes to the open chat's workspace,
         // else the most recently used one (S21).

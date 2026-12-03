@@ -42,7 +42,8 @@ internal fun CompanionBrainSheet(companion: CompanionModel, manage: ManageModel,
         else -> entry.thread_id.isEmpty()
     }
     val current = liveState?.composer?.selection?.let { ChatSelection(it.provider, it.model, it.effort, null, it.speed) }
-        ?: ChatSelection(provider = entry.provider.ifEmpty { threadProvider }, model = entry.model.ifEmpty { null })
+        ?: ChatSelection(provider = entry.provider.ifEmpty { threadProvider }, model = entry.model.ifEmpty { null },
+            effort = entry.effort.ifEmpty { null }, speed = entry.speed.ifEmpty { null })
     var draft by remember(entry.id) { mutableStateOf(current) }
     var touched by remember(entry.id) { mutableStateOf(false) }
     LaunchedEffect(current) { if (!touched) draft = current }
@@ -64,7 +65,8 @@ internal fun CompanionBrainSheet(companion: CompanionModel, manage: ManageModel,
     fun apply() {
         busy = true; message = null
         // R1: a harness change resolves to that harness's default model, so the model is never cleared.
-        val target = draft.copy(model = draft.model ?: catalog?.takeIf { !it.loading }?.selection?.model)
+        val loaded = catalog?.takeIf { !it.loading }?.selection
+        val target = draft.copy(model = draft.model ?: loaded?.model, effort = draft.effort ?: loaded?.effort, speed = draft.speed ?: loaded?.speed)
         companion.applyBrain(entry, target, change, live, brief = !skipBrief) { error ->
             busy = false
             message = error

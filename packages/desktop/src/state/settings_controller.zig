@@ -176,6 +176,7 @@ pub const Draft = struct {
     companion_match_theme_colors: bool = true,
     companion_sidebar_entry: bool = true,
     companion_palette_commands: bool = true,
+    companion_header_details: bool = false,
     theme_source: theme.ThemeSource = .omarchy,
     theme_choice: usize = 0,
     open_action: OpenAction = .folder,
@@ -433,7 +434,7 @@ fn syncCompanionAppearanceDraft(settings: *State, config: *const app_config.AppC
 }
 
 /// Companion prefs Settings → Companion edits (draft ↔ config by name).
-const COMPANION_APPEARANCE_PREFS = .{ "companion_match_theme_colors", "companion_sidebar_entry", "companion_palette_commands" };
+const COMPANION_APPEARANCE_PREFS = .{ "companion_match_theme_colors", "companion_sidebar_entry", "companion_palette_commands", "companion_header_details" };
 
 fn isCompanionAppearanceDraftDirty(settings: *const State, config: *const app_config.AppConfig) bool {
     inline for (COMPANION_APPEARANCE_PREFS) |field| {

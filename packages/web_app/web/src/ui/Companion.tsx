@@ -5,7 +5,7 @@ import {
 import {
   AUTONOMY_INFO, COMPANION_AUTONOMY, COMPANION_HARNESSES, COMPANION_SUGGESTIONS, MAX_COMPANIONS, NAME_MAX_BYTES,
   applyCompanion, cleanCompanionName, companionState, companionStatusLine, createCompanion, crewStatusPill,
-  defaultHarness, defaultModel, diffPatch, scopeSummary, suggestName,
+  brainExtras, defaultHarness, defaultModel, diffPatch, normalizeBrainExtras, scopeSummary, suggestName,
   type Companion, type CompanionAutonomy, type CompanionScope, type PillTone,
 } from '../lib/companion'
 import { registerCompanionOpener } from '../lib/companion_nav'
@@ -19,7 +19,7 @@ import { composerEnterShouldSubmit } from '../lib/composer_input'
 import { modelOptionsFor } from '../lib/models'
 import { store } from '../lib/store'
 import type { LivePane, Message } from '../lib/types'
-import { workspacesWorkingIn } from '../lib/companion_r2'
+import { needsYouTotal, showNeedsYouRow, workspacesWorkingIn } from '../lib/companion_r2'
 import type { CompanionState } from '../lib/companionLooks'
 import { useStartedBy } from './CompanionChatBits'
 import { providerLabel } from '../lib/web_actions'
@@ -160,7 +160,7 @@ const [sectionOpen, setSectionOpen] = createSignal(true)
 /// row of its own. Hidden with the "Show Companions in sidebar" pref.
 export function CompanionsSidebarSection() {
   const companions = () => companion.companions()
-  const needsTotal = () => Math.max(store.needsYou().length, companions().reduce((sum, row) => sum + row.needs_you, 0))
+  const needsTotal = () => needsYouTotal(store.needsYou().length, companions())
   const selected = (id: string) => companion.mainView() === 'companion' && companion.active()?.id === id
   const go = (run: () => void) => {
     store.setDrawerOpen(false)
@@ -168,22 +168,22 @@ export function CompanionsSidebarSection() {
   }
   return (
     <div class="companion-ui">
-      <button
-        type="button"
-        class={`flex h-10 w-full min-w-0 items-center gap-2.5 rounded-[7px] px-2 text-left lg:h-[32px] ${
-          companion.mainView() === 'needs' ? 'bg-[var(--accent-row)]' : 'hover:bg-[var(--accent-hover)]'
-        }`}
-        aria-label={`Needs you: ${needsTotal()}`}
-        onClick={() => go(() => void companion.openMain('needs'))}
-      >
-        <span class={`h-2 w-2 shrink-0 rounded-full ${needsTotal() > 0 ? 'bg-[var(--warning)]' : 'bg-[var(--text-subtle)]'}`} aria-hidden="true" />
-        <span class="min-w-0 flex-1 truncate text-[14px] font-semibold text-[var(--text)] lg:text-[13px]">Needs you</span>
-        <Show when={needsTotal() > 0}>
+      <Show when={showNeedsYouRow(needsTotal())}>
+        <button
+          type="button"
+          class={`mb-1.5 flex h-10 w-full min-w-0 items-center gap-2.5 rounded-[7px] px-2 text-left lg:h-[32px] ${
+            companion.mainView() === 'needs' ? 'bg-[var(--accent-row)]' : 'hover:bg-[var(--accent-hover)]'
+          }`}
+          aria-label={`Needs you: ${needsTotal()}`}
+          onClick={() => go(() => void companion.openMain('needs'))}
+        >
+          <span class="h-2 w-2 shrink-0 rounded-full bg-[var(--warning)]" aria-hidden="true" />
+          <span class="min-w-0 flex-1 truncate text-[14px] font-semibold text-[var(--text)] lg:text-[13px]">Needs you</span>
           <span class="grid h-[18px] min-w-[18px] place-items-center rounded-full bg-[var(--warning)] px-1 text-[10px] font-semibold text-black" aria-hidden="true">{needsTotal()}</span>
-        </Show>
-      </button>
+        </button>
+      </Show>
 
-      <div class="mt-1.5 rounded-[9px] bg-[color-mix(in_srgb,var(--accent)_6%,transparent)] px-1 pb-1">
+      <div class="rounded-[9px] bg-[color-mix(in_srgb,var(--accent)_6%,transparent)] px-1 pb-1">
         <div class="flex h-8 items-center gap-1">
           <button
             type="button"
@@ -242,7 +242,7 @@ export function CompanionsSidebarSection() {
                         </span>
                         <Show
                           when={row.needs_you > 0}
-                          fallback={<span class="shrink-0 text-[11.5px] text-[var(--text-subtle)]">{ws() > 0 ? `${ws()} ws` : 'idle'}</span>}
+                          fallback={<span class={`shrink-0 text-[11.5px] ${row.setup_state === 'pending' ? 'text-[var(--accent)]' : 'text-[var(--text-subtle)]'}`} title={row.setup_state === 'pending' ? `Setting up · ${row.name} is getting to know you` : undefined}>{row.setup_state === 'pending' ? 'setting up' : ws() > 0 ? `${ws()} ws` : 'idle'}</span>}
                         >
                           <span class="grid h-[18px] min-w-[18px] place-items-center rounded-full bg-[var(--warning)] px-1 text-[10px] font-semibold text-black" aria-hidden="true">{row.needs_you}</span>
                         </Show>
@@ -289,6 +289,15 @@ function StatusPill(props: { status: string }) {
       {pill().label}
     </span>
   )
+}
+
+/// A companion brain as the composer's thread settings.
+export function threadBrain(provider: string, model: string, effort: string, speed: string) {
+  const fast = brainExtras(provider, model, store.providerModels(provider)).fast
+  return {
+    provider, model_ref: model, reasoning_effort: effort || null,
+    ...(fast ? { fast_mode: speed === 'fast' ? 'on' : 'off' } : {}),
+  }
 }
 
 /// The harness's model catalog: the composer's live list, else the static one.
@@ -362,7 +371,12 @@ function CompanionPanel() {
                 <CompanionAvatar look={row().look} shape={row().shape} color={row().color} state={presence.state()} class="h-12 w-12" />
                 <div class="min-w-0 flex-1">
                   <h2 class="truncate text-[16px] font-semibold">{row().name}</h2>
-                  <p class="truncate text-[12px] text-[var(--text-subtle)]" title="Brain">{brain()}</p>
+                  <Show
+                    when={row().setup_state === 'pending'}
+                    fallback={<p class="truncate text-[12px] text-[var(--text-subtle)]" title="Brain">{brain()}</p>}
+                  >
+                    <p class="truncate text-[12px] text-[var(--accent)]" role="status">Setting up · {row().name} is getting to know you</p>
+                  </Show>
                 </div>
               </>
             )}
@@ -825,11 +839,21 @@ function LookGrid(props: { value: CompanionLook; shape: CubbyShape; color: strin
 /// catalog for that harness, preselecting its default model. Changing the
 /// harness re-defaults the model; until the user picks a model (or `keepModel`
 /// holds a saved one), it follows the catalog's default as the live list loads.
+/// Harness + model, then Effort and Fast when the harness and model offer
+/// them. Only real harnesses; the model list is the composer's catalog for
+/// that harness, preselecting its default model. Changing the harness
+/// re-defaults the model, effort and speed; until the user picks a model (or
+/// `keepModel` holds a saved one), it follows the catalog default as the live
+/// list loads.
 export function BrainFields(props: {
   provider: string
   model: string
+  effort?: string
+  speed?: string
   onProvider: (value: string) => void
   onModel: (value: string) => void
+  onEffort?: (value: string) => void
+  onSpeed?: (value: string) => void
   idPrefix: string
   keepModel?: boolean
 }) {
@@ -848,6 +872,15 @@ export function BrainFields(props: {
     if (props.model && !options.some((row) => row.value === props.model)) options.unshift({ value: props.model, label: props.model })
     return options
   })
+  const extras = createMemo(() => brainExtras(props.provider, props.model, store.providerModels(props.provider)))
+  // A model without the saved effort / speed drops back to the defaults.
+  createEffect(() => {
+    const next = normalizeBrainExtras(props.effort ?? '', props.speed ?? '', extras())
+    untrack(() => {
+      if (props.onEffort && next.effort !== (props.effort ?? '')) props.onEffort(next.effort)
+      if (props.onSpeed && next.speed !== (props.speed ?? '')) props.onSpeed(next.speed)
+    })
+  })
   return (
     <div class="grid grid-cols-2 gap-2">
       <label class={LABEL_CLASS} for={`${props.idPrefix}-provider`}>
@@ -861,6 +894,8 @@ export function BrainFields(props: {
             setPicked(false)
             props.onProvider(next)
             props.onModel(defaultModel(next, store.providerModels(next)))
+            props.onEffort?.('')
+            props.onSpeed?.('')
           }}
         >
           <For each={[...COMPANION_HARNESSES]}>{(row) => <option value={row}>{providerLabel(row)}</option>}</For>
@@ -880,6 +915,35 @@ export function BrainFields(props: {
           <For each={models()}>{(row) => <option value={row.value} selected={row.value === props.model}>{row.label}</option>}</For>
         </select>
       </label>
+      <Show when={props.onEffort && extras().efforts.length > 0}>
+        <label class={LABEL_CLASS} for={`${props.idPrefix}-effort`}>
+          Effort
+          <select
+            id={`${props.idPrefix}-effort`}
+            class={`${FIELD_CLASS} mt-1 cursor-pointer`}
+            value={props.effort ?? ''}
+            onChange={(event) => props.onEffort?.(event.currentTarget.value)}
+          >
+            <For each={extras().efforts}>{(row) => <option value={row.value} selected={row.value === (props.effort ?? '')}>{row.label}</option>}</For>
+          </select>
+        </label>
+      </Show>
+      <Show when={props.onSpeed && extras().fast}>
+        <div class={`${LABEL_CLASS} flex flex-col`}>
+          <span id={`${props.idPrefix}-fast-label`}>Fast mode</span>
+          <span class="mt-1 flex min-h-[38px] items-center gap-2">
+            <button
+              type="button"
+              role="switch"
+              class="settings-switch"
+              aria-checked={props.speed === 'fast'}
+              aria-labelledby={`${props.idPrefix}-fast-label`}
+              onClick={() => props.onSpeed?.(props.speed === 'fast' ? '' : 'fast')}
+            />
+            <span class="text-[12px] font-normal text-[var(--text-subtle)]">{props.speed === 'fast' ? 'On' : 'Off'}</span>
+          </span>
+        </div>
+      </Show>
     </div>
   )
 }
@@ -1131,6 +1195,8 @@ function CompanionCreate(props: { onDone: () => void; onCancel: () => void }) {
   const [appearance, setAppearance] = createSignal<Appearance>({ look: DEFAULT_LOOK, shape: DEFAULT_SHAPE, color: 'auto' })
   const [provider, setProvider] = createSignal(preferredHarness())
   const [model, setModel] = createSignal(defaultModel(provider(), store.providerModels(provider())))
+  const [effort, setEffort] = createSignal('')
+  const [speed, setSpeed] = createSignal('')
   const [autonomy, setAutonomy] = createSignal<CompanionAutonomy>('steady')
   const cleaned = () => cleanCompanionName(name())
   const duplicate = () => taken().some((row) => row.toLowerCase() === cleaned().toLowerCase())
@@ -1143,7 +1209,7 @@ function CompanionCreate(props: { onDone: () => void; onCancel: () => void }) {
     if (!cleaned() || duplicate() || full()) return
     const result = await companion.mutate(
       () => createCompanion(call, {
-        name: cleaned(), ...appearance(), autonomy: autonomy(), provider: provider(), model: model(),
+        name: cleaned(), ...appearance(), autonomy: autonomy(), provider: provider(), model: model(), effort: effort(), speed: speed(),
       }),
       (current, created) => applyCompanion(current, created.revision, created.companion),
     )
@@ -1227,7 +1293,7 @@ function CompanionCreate(props: { onDone: () => void; onCancel: () => void }) {
         </p>
 
         <div class="mt-4">
-          <BrainFields idPrefix="companion-create" provider={provider()} model={model()} onProvider={setProvider} onModel={setModel} />
+          <BrainFields idPrefix="companion-create" provider={provider()} model={model()} effort={effort()} speed={speed()} onProvider={setProvider} onModel={setModel} onEffort={setEffort} onSpeed={setSpeed} />
         </div>
         <AutonomyPicker value={autonomy()} onChange={setAutonomy} />
 
@@ -1257,6 +1323,8 @@ export function CompanionEdit(props: { companion: Companion; onDone?: () => void
   const [orders, setOrders] = createSignal(props.companion.orders)
   const [provider, setProvider] = createSignal(props.companion.provider || preferredHarness())
   const [model, setModel] = createSignal(props.companion.provider ? props.companion.model : '')
+  const [effort, setEffort] = createSignal(props.companion.effort)
+  const [speed, setSpeed] = createSignal(props.companion.speed)
   const [autonomy, setAutonomy] = createSignal<CompanionAutonomy>(props.companion.autonomy)
   const [scope, setScope] = createSignal<CompanionScope>(props.companion.scope)
   const [scopeIds, setScopeIds] = createSignal<string[]>(props.companion.scope_workspace_ids)
@@ -1268,7 +1336,7 @@ export function CompanionEdit(props: { companion: Companion; onDone?: () => void
   const ownWorkspace = () => companion.threadWorkspace(props.companion)
   const reachable = createMemo(() => store.workspaces().filter((row) => !row.archived && row.workspace_id !== ownWorkspace()))
   const patch = createMemo(() => diffPatch(props.companion, {
-    name: name(), ...appearance(), orders: orders(), provider: provider(), model: model(), autonomy: autonomy(),
+    name: name(), ...appearance(), orders: orders(), provider: provider(), model: model(), effort: effort(), speed: speed(), autonomy: autonomy(),
     scope: scope(), scope_workspace_ids: scopeIds(),
   }))
   const scopeInvalid = () => scope() === 'selected' && scopeIds().length === 0
@@ -1288,13 +1356,13 @@ export function CompanionEdit(props: { companion: Companion; onDone?: () => void
       return
     }
     if (!changes || scopeInvalid()) return
-    const brainChanged = changes.provider !== undefined || changes.model !== undefined
+    const brainChanged = changes.provider !== undefined || changes.model !== undefined || changes.effort !== undefined || changes.speed !== undefined
     const saved = await companion.update(props.companion.id, changes)
     // The live thread owns the brain of an existing conversation; carry the
     // change over when it is idle so the next turn uses it.
     const live = store.companionPane()
     if (saved && brainChanged && provider() && live && companion.active()?.id === props.companion.id && !store.paneWorking(live)) {
-      await store.updateThreadSettings(live, { provider: provider(), model_ref: model() })
+      await store.updateThreadSettings(live, threadBrain(provider(), model(), effort(), speed()))
     }
     if (saved) done()
   }
@@ -1375,7 +1443,7 @@ export function CompanionEdit(props: { companion: Companion; onDone?: () => void
         </fieldset>
 
         <div class="mt-4">
-          <BrainFields idPrefix="companion-edit" provider={provider()} model={model()} onProvider={setProvider} onModel={setModel} keepModel={Boolean(props.companion.provider && props.companion.model)} />
+          <BrainFields idPrefix="companion-edit" provider={provider()} model={model()} effort={effort()} speed={speed()} onProvider={setProvider} onModel={setModel} onEffort={setEffort} onSpeed={setSpeed} keepModel={Boolean(props.companion.provider && props.companion.model)} />
         </div>
         <AutonomyPicker value={autonomy()} onChange={setAutonomy} />
 

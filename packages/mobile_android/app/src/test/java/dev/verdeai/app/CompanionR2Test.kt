@@ -21,9 +21,8 @@ import org.robolectric.annotation.Config
 class CompanionR2Test {
     @get:Rule val compose = createComposeRule()
 
-    private fun entry(id: String, name: String, needs: Long = 0, lead: Boolean = false, used: Long = 0, scope: CompanionScope = CompanionScope.`all`,
-        ids: List<String> = emptyList()) = CompanionEntry(id, name, lead = lead, needs_you = needs, scope = scope, scope_workspace_ids = ids,
-        budget = CompanionBudget(used = used, limit = 20))
+    private fun entry(id: String, name: String, needs: Long = 0, lead: Boolean = false, scope: CompanionScope = CompanionScope.`all`,
+        ids: List<String> = emptyList()) = CompanionEntry(id, name, lead = lead, needs_you = needs, scope = scope, scope_workspace_ids = ids)
     private fun ws(id: String, label: String) = Workspace(id, label, "/$id", true, emptyList(), emptyList())
     private val workspaces = listOf(ws("w1", "verde"), ws("w2", "cloud"), ws("w3", "website"))
 
@@ -37,11 +36,41 @@ class CompanionR2Test {
         assertEquals("↔ 2 workspaces", scopePillText(entry("a", "A", scope = CompanionScope.`selected`, ids = listOf("w1", "w2"))))
     }
 
-    @Test fun budgetReadsAsTodayAndWarnsAt80Percent() {
-        assertEquals("8/20 today", budgetText(CompanionBudget(used = 8, limit = 20)))
-        assertEquals("8/30 today", budgetText(CompanionBudget(used = 8, limit = 20, extra_today = 10)))
-        assertFalse(budgetWarning(CompanionBudget(used = 15, limit = 20)))
-        assertTrue(budgetWarning(CompanionBudget(used = 16, limit = 20)))
+    @Test fun budgetHasNoUiOnAndroid() {
+        // R4: budget cards are neither shown nor counted.
+        assertFalse(visibleCard(CompanionNeedsYouCard("budget")))
+        assertTrue(visibleCard(CompanionNeedsYouCard("approval")))
+        assertEquals(listOf("a"), inlineCards(listOf(CompanionNeedsYouCard("budget", "b"), CompanionNeedsYouCard("routine_proposal", "a")), "own").map { it.id })
+    }
+
+    @Test fun theCompanionsWorkspaceIsNeverAUserWorkspace() {
+        val all = workspaces + ws(COMPANIONS_WORKSPACE_ID, "Companions")
+        assertEquals(listOf("w1", "w2", "w3"), userWorkspaces(all).map { it.workspace_id })
+        assertFalse(switcherWorkspaces(all).any { it.workspace_id == COMPANIONS_WORKSPACE_ID })
+        val recent = all.mapIndexed { i, w -> w.copy(recency_rank = (all.size - i).toLong()) } // verde-companions is the most recent
+        assertEquals("w3", mostRecentOpenWorkspace(recent)?.workspace_id)
+    }
+
+    @Test fun theComposerSelectionBecomesTheCompanionsBrain() {
+        val e = CompanionEntry("a", "A", provider = "codex", model = "gpt", effort = "", speed = "")
+        assertNull(brainPatch(e, ChatSelection(provider = "codex", model = "gpt")))
+        assertEquals(CompanionPatch(effort = "high", speed = "fast"), brainPatch(e, ChatSelection(provider = "codex", model = "gpt", effort = "high", speed = "fast")))
+        assertEquals(CompanionPatch(model = "gpt-mini"), brainPatch(e, ChatSelection(provider = "codex", model = "gpt-mini")))
+        // Never clears provider or model.
+        assertNull(brainPatch(e, ChatSelection(provider = null, model = null)))
+        assertNull(brainPatch(e, ChatSelection(provider = "codex", model = "")))
+    }
+
+    @Test fun createDefaultsEffortAndSpeedFromTheComposerCatalog() {
+        fun chat(provider: String, model: String, effort: String?, speed: String?, loading: Boolean = false) = ManageNewChat(workspace_id = "w",
+            selection = ChatSelection(provider = provider, model = model, effort = effort, speed = speed),
+            catalogs = ChatCatalogs(efforts = listOf(ChatChoice("low", "Low"), ChatChoice("high", "High")),
+                speeds = listOf(ChatChoice("off", "Standard"), ChatChoice("fast", "Fast"))), loading = loading)
+        assertEquals("high" to "fast", defaultEffortSpeed(chat("claude", "opus", "high", "fast"), "claude", "opus"))
+        assertEquals("" to "", defaultEffortSpeed(chat("claude", "opus", "unknown", null), "claude", "opus"))
+        assertNull(defaultEffortSpeed(chat("claude", "opus", "high", null), "codex", "gpt"))
+        assertNull(defaultEffortSpeed(chat("claude", "sonnet", "high", null), "claude", "opus"))
+        assertNull(defaultEffortSpeed(chat("claude", "opus", "high", null, loading = true), "claude", "opus"))
     }
 
     @Test fun cardsUseTheCrewIndexAndNeedsYouCards() {
@@ -132,7 +161,7 @@ class CompanionR2Test {
 
     @Test fun companionsTabShowsCardsWithStatusBudgetAndNew() {
         val view = CompanionView(loaded = true, can_edit = true, active_id = "a", crew = CompanionCrew(),
-            companions = listOf(entry("a", "Juniper", lead = true, used = 8), entry("b", "Otto", needs = 1)))
+            companions = listOf(entry("a", "Juniper", lead = true), entry("b", "Otto", needs = 1)))
         val state = CompanionUiState(view = view)
         var opened: String? = null
         var created = 0
@@ -142,7 +171,8 @@ class CompanionR2Test {
                     onOpen = { opened = it }, onNew = { created++ }, onSettings = {}, onRetry = {})
             }
         }
-        compose.onNodeWithTag("companion-card-a").assertContentDescriptionEquals("Juniper, lead, Idle · All workspaces, 8/20 today").performClick()
+        compose.onNodeWithTag("companion-card-a").assertContentDescriptionEquals("Juniper, lead, Idle \u00b7 All workspaces").performClick()
+        compose.onAllNodesWithText("8/20 today", substring = true).assertCountEquals(0)
         assertEquals("a", opened)
         compose.onNodeWithTag("companion-card-b").assertContentDescriptionContains("1 needs you", substring = true)
         compose.onNodeWithTag(COMPANION_NEW).performClick()
@@ -215,11 +245,9 @@ class CompanionR2Test {
 
     @Test fun editSheetPatchesBudgetRoutinesAndLead() {
         val e = entry("a", "A", lead = true)
-        assertEquals(CompanionPatch(budgetLimit = 25, routinesFreely = true), CompanionPatch(budgetLimit = 25, routinesFreely = true, lead = true).against(e))
+        assertEquals(CompanionPatch(routinesFreely = true), CompanionPatch(routinesFreely = true, lead = true).against(e))
         assertEquals(CompanionPatch(lead = false), CompanionPatch(lead = false).against(e))
-        assertNull(CompanionPatch(budgetLimit = 20, routinesFreely = false).against(e))
-        assertEquals(25L, budgetStep(20, up = true)); assertEquals(15L, budgetStep(20, up = false))
-        assertEquals(1L, budgetStep(2, up = false)); assertEquals(1L, budgetStep(1, up = false)); assertEquals(1000L, budgetStep(998, up = true))
+        assertNull(CompanionPatch(routinesFreely = false).against(e))
     }
 
     @Test fun rememberedChipUndoes() {
@@ -230,5 +258,24 @@ class CompanionR2Test {
         compose.onNodeWithText("Remembered: Prefers tea").assertExists()
         compose.onNodeWithContentDescription("Undo remembering Prefers tea").performClick()
         assertEquals(1, undone)
+    }
+
+    @Test fun setupNoteShowsWhileOnboardingIsPending() {
+        val pending = CoreJson.decodeFromString(CompanionEntry.serializer(), """{"id":"a","name":"Pip","setup_state":"pending"}""")
+        assertEquals("Setting up \u00b7 Pip is getting to know you", setupNote(pending))
+        assertNull(setupNote(entry("b", "Otto")))
+    }
+
+    @Test fun selfToolsBecomeChips() {
+        fun tool(title: String, input: String = "{}", status: String = "completed") = row(title, 9, "assistant", ChatTool(title, "mcp", status, title = title, input = input))
+        assertEquals(SelfChip("verde.update_soul", "\u270f\ufe0f Updated personality", true, 9), selfChipFrom(tool("verde.update_soul")))
+        assertEquals("\u270f\ufe0f Renamed to Juniper", selfChipFrom(tool("update_profile", """{"name":"Juniper"}"""))?.text)
+        assertEquals("\u270f\ufe0f Updated its profile", selfChipFrom(tool("update_profile", """{"look":"leo"}"""))?.text)
+        assertEquals("\u2713 Finished setting up", selfChipFrom(tool("finish_setup"))?.text)
+        assertEquals(false, selfChipFrom(tool("set_autonomy", """{"level":"careful"}"""))?.memory)
+        assertNull(selfChipFrom(tool("update_soul", status = "failed")))
+        assertNull(selfChipFrom(tool("update_soulmate")))
+        assertEquals("Pip asks to raise autonomy to autonomous", needsCardTitle(CompanionNeedsYouCard("self_change", title = "Raise autonomy to autonomous"), "Pip", ""))
+        assertTrue(visibleCard(CompanionNeedsYouCard("self_change")))
     }
 }

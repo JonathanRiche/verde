@@ -648,7 +648,7 @@ internal fun HomeScreen(
                     NamedButton("All chats", onHistory, Modifier.padding(horizontal = 8.dp))
                 }
             }
-            val open = state.workspaces?.items.orEmpty().filter { it.open }
+            val open = userWorkspaces(state.workspaces?.items.orEmpty()).filter { it.open }
             if (open.isNotEmpty()) {
                 header("Workspaces")
                 val parents = workspaceParents(state.workspaces?.items.orEmpty())
@@ -710,7 +710,7 @@ internal fun WorkspacesScreen(model: BrowseModel, onOpenWorkspace: (String) -> U
     val now = rememberNow(false)
     BrowseFrame("Workspaces", state, now, model::refresh, onHosts) {
         if (!gate(state, onPair)) return@BrowseFrame
-        val all = state.workspaces?.items.orEmpty()
+        val all = userWorkspaces(state.workspaces?.items.orEmpty())
         if (all.isEmpty()) {
             note("empty", if (onAddWorkspace != null) "No workspaces on this host yet." else "No workspaces on this host yet. Add one from verde on your computer.")
             if (onAddWorkspace != null) item(key = "add-workspace") {

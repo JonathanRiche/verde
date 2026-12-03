@@ -1,5 +1,5 @@
-//! Companions R2 (contract "R2 daemon API"): daily background budget,
-//! needs-you cards, the crew index, routine proposals, workspace-access
+//! Companions R2 (contract "R2 daemon API"; the daily budget was removed in
+//! R4): needs-you cards, the crew index, routine proposals, workspace-access
 //! requests for scope `selected`, and `companion.ask` prompts. All state is
 //! in `state.sqlite`; the caller holds the store mutex and publishes the
 //! `companions` change topic after every mutation.
@@ -12,7 +12,6 @@ const schedules = @import("schedules.zig");
 const Companion = companions.Companion;
 const HOME = companions.HOME_WORKSPACE_ID;
 
-pub const METHOD_BUDGET_EXTEND = "companion.budget.extend";
 pub const METHOD_ACTIVITY_LIST = "companion.activity.list";
 pub const METHOD_MEMORY_READ = "companion.memory.read";
 pub const METHOD_MEMORY_WRITE = "companion.memory.write";
@@ -31,12 +30,14 @@ pub const METHOD_NEEDS_YOU_LIST = "companion.needs_you.list";
 /// Read-only R2 methods (chat read scope); every other R2 method mutates.
 pub const READ_METHODS = [_][]const u8{ METHOD_ACTIVITY_LIST, METHOD_MEMORY_READ, METHOD_CREW_LIST, METHOD_NEEDS_YOU_LIST };
 pub const MUTATING_METHODS = [_][]const u8{
-    METHOD_BUDGET_EXTEND,  METHOD_MEMORY_WRITE,   METHOD_MEMORY_UNDO,     METHOD_MEMORY_REMEMBER,
-    METHOD_MEMORY_FORGET,  METHOD_JOURNAL_APPEND, METHOD_ROUTINE_PROPOSE, METHOD_ROUTINE_RESOLVE,
-    METHOD_ACCESS_REQUEST, METHOD_ACCESS_RESOLVE, METHOD_ASK,
+    METHOD_MEMORY_WRITE,        METHOD_MEMORY_UNDO,         METHOD_MEMORY_REMEMBER,
+    METHOD_MEMORY_FORGET,       METHOD_JOURNAL_APPEND,      METHOD_ROUTINE_PROPOSE,
+    METHOD_ROUTINE_RESOLVE,     METHOD_ACCESS_REQUEST,      METHOD_ACCESS_RESOLVE,
+    METHOD_ASK,                 METHOD_SELF_UPDATE_SOUL,    METHOD_SELF_UPDATE_USER,
+    METHOD_SELF_UPDATE_PROFILE, METHOD_SELF_SET_AUTONOMY,   METHOD_SELF_SET_SCOPE,
+    METHOD_SELF_FINISH_SETUP,   METHOD_SELF_CHANGE_RESOLVE,
 };
 
-pub const DEFAULT_EXTEND: i64 = 10;
 const MAX_REASON_BYTES: usize = 512;
 const MAX_SUMMARY_BYTES: usize = 280;
 
@@ -76,77 +77,13 @@ pub const View = struct {
     approvals: []const PendingApproval = &.{},
 };
 
-/// Fills `budget` and `needs_you` for one companion.
+/// Fills `needs_you` for one companion.
 pub fn decorate(conn: zqlite.Conn, arena: std.mem.Allocator, companion: *Companion, view: View) !void {
-    companion.budget = try budgetFor(conn, arena, companion.id, view.day, companion.budget.limit);
     companion.needs_you = @intCast((try needsYou(conn, arena, view, companion.id)).len);
 }
 
 pub fn decorateAll(conn: zqlite.Conn, arena: std.mem.Allocator, list: []Companion, view: View) !void {
     for (list) |*companion| try decorate(conn, arena, companion, view);
-}
-
-// ---- budget ---------------------------------------------------------------------
-
-pub fn budgetFor(conn: zqlite.Conn, arena: std.mem.Allocator, id: []const u8, day: []const u8, limit: i64) !companions.Budget {
-    var used: i64 = 0;
-    var extra: i64 = 0;
-    if (try conn.row("select used,extra from companion_budget where companion_id=? and day=?", .{ id, day })) |row| {
-        defer row.deinit();
-        used = row.int(0);
-        extra = row.int(1);
-    }
-    return .{ .used = used, .limit = limit, .extra_today = extra, .day = try arena.dupe(u8, day), .paused = used >= limit + extra };
-}
-
-fn limitFor(conn: zqlite.Conn, id: []const u8) !?i64 {
-    var row = (try conn.row("select budget_limit from companions where id=?", .{id})) orelse return null;
-    defer row.deinit();
-    return row.int(0);
-}
-
-/// True when today's background budget is used up.
-pub fn exhausted(conn: zqlite.Conn, arena: std.mem.Allocator, id: []const u8, day: []const u8) !bool {
-    const limit = (try limitFor(conn, id)) orelse return false;
-    return (try budgetFor(conn, arena, id, day, limit)).paused;
-}
-
-pub const Counted = struct {
-    budget: companions.Budget,
-    /// This count crossed 80% (the warning card just appeared).
-    warned_now: bool,
-    /// This count used the budget up.
-    paused_now: bool,
-};
-
-/// Counts one background turn (a routine run or an event wake) for today.
-pub fn countBackground(conn: zqlite.Conn, arena: std.mem.Allocator, id: []const u8, day: []const u8) !?Counted {
-    const limit = (try limitFor(conn, id)) orelse return null;
-    const before = try budgetFor(conn, arena, id, day, limit);
-    try conn.exec(
-        "insert into companion_budget(companion_id,day,used,extra) values(?,?,1,0) on conflict(companion_id,day) do update set used=used+1",
-        .{ id, day },
-    );
-    try conn.exec("delete from companion_budget where companion_id=? and day<>?", .{ id, day });
-    const after = try budgetFor(conn, arena, id, day, limit);
-    return .{
-        .budget = after,
-        .warned_now = !warning(before) and warning(after),
-        .paused_now = !before.paused and after.paused,
-    };
-}
-
-fn warning(budget: companions.Budget) bool {
-    return budget.used * 5 >= (budget.limit + budget.extra_today) * 4;
-}
-
-pub fn extend(conn: zqlite.Conn, id: []const u8, day: []const u8, amount: i64) !void {
-    if (amount < 1 or amount > companions.MAX_BUDGET_LIMIT) return error.InvalidParams;
-    _ = (try limitFor(conn, id)) orelse return error.NotFound;
-    try conn.exec(
-        "insert into companion_budget(companion_id,day,used,extra) values(?,?,0,?) on conflict(companion_id,day) do update set extra=extra+excluded.extra",
-        .{ id, day, amount },
-    );
 }
 
 // ---- crew -----------------------------------------------------------------------
@@ -244,9 +181,10 @@ pub const Card = struct {
     request_id: ?[]const u8 = null,
     workspace_label: ?[]const u8 = null,
     reason: ?[]const u8 = null,
-    used: ?i64 = null,
-    limit: ?i64 = null,
-    paused: ?bool = null,
+    /// `self_change`: "autonomy" | "routines_freely" | "scope", and the
+    /// requested value ("autonomous", "true", "all").
+    change: ?[]const u8 = null,
+    value: ?[]const u8 = null,
 };
 
 /// Every open card, for one companion or all of them, newest first.
@@ -333,29 +271,30 @@ pub fn needsYou(conn: zqlite.Conn, arena: std.mem.Allocator, view: View, compani
         if (rows.err) |err| return err;
     }
 
-    // Budget warnings at 80% and 100%.
+    // The companion asks to raise its own autonomy or widen its scope.
     {
-        var rows = try conn.rows("select id, name, budget_limit, created_at_ms from companions", .{});
+        var rows = try conn.rows(
+            \\select r.companion_id, r.id, r.change, r.value, r.reason, r.created_at_ms, c.name
+            \\from companion_self_changes r join companions c on c.id=r.companion_id where r.status='pending'
+        , .{});
         defer rows.deinit();
         while (rows.next()) |row| {
             const owner = try arena.dupe(u8, row.text(0));
             if (!wanted(companion_id, owner)) continue;
-            const budget = try budgetFor(conn, arena, owner, view.day, row.int(2));
-            if (!warning(budget)) continue;
-            const limit = budget.limit + budget.extra_today;
+            const change = try arena.dupe(u8, row.text(2));
+            const value = try arena.dupe(u8, row.text(3));
+            const reason = try arena.dupe(u8, row.text(4));
             try cards.append(arena, .{
-                .kind = "budget",
-                .id = try std.fmt.allocPrint(arena, "budget:{s}:{s}", .{ owner, view.day }),
+                .kind = "self_change",
+                .id = try std.fmt.allocPrint(arena, "self:{s}", .{row.text(1)}),
                 .companion_id = owner,
-                .title = if (budget.paused)
-                    try std.fmt.allocPrint(arena, "{s} used today's budget", .{row.text(1)})
-                else
-                    try std.fmt.allocPrint(arena, "{s} is near today's budget", .{row.text(1)}),
-                .summary = try std.fmt.allocPrint(arena, "{d}/{d} background turns today{s}", .{ budget.used, limit, if (budget.paused) "; routines are paused until tomorrow or an extension" else "" }),
-                .created_at_ms = 0,
-                .used = budget.used,
-                .limit = limit,
-                .paused = budget.paused,
+                .title = try selfChangeTitle(arena, row.text(6), change, value),
+                .summary = reason,
+                .created_at_ms = row.int(5),
+                .request_id = try arena.dupe(u8, row.text(1)),
+                .change = change,
+                .value = value,
+                .reason = reason,
             });
         }
         if (rows.err) |err| return err;
@@ -611,6 +550,136 @@ pub fn resolveAccess(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: 
     const consumed: i64 = if (std.mem.eql(u8, status, "allowed_once")) 0 else 1;
     try conn.exec("update companion_access_requests set status=?, consumed=?, resolved_at_ms=? where id=?", .{ status, consumed, now_ms, request_id });
     return .{ .status = status, .workspace_id = workspace_id, .open_params_json = if (std.mem.eql(u8, status, "denied")) null else open };
+}
+
+// ---- self-modification (R5) -----------------------------------------------------
+
+pub const METHOD_SELF_UPDATE_SOUL = "companion.self.update_soul";
+pub const METHOD_SELF_UPDATE_USER = "companion.self.update_user";
+pub const METHOD_SELF_UPDATE_PROFILE = "companion.self.update_profile";
+pub const METHOD_SELF_SET_AUTONOMY = "companion.self.set_autonomy";
+pub const METHOD_SELF_SET_SCOPE = "companion.self.set_scope";
+pub const METHOD_SELF_FINISH_SETUP = "companion.self.finish_setup";
+pub const METHOD_SELF_CHANGE_RESOLVE = "companion.self_change.resolve";
+
+/// Companion-thread tools (addressed by `thread_id`).
+pub const SELF_METHODS = [_][]const u8{
+    METHOD_SELF_UPDATE_SOUL,  METHOD_SELF_UPDATE_USER, METHOD_SELF_UPDATE_PROFILE,
+    METHOD_SELF_SET_AUTONOMY, METHOD_SELF_SET_SCOPE,   METHOD_SELF_FINISH_SETUP,
+};
+
+fn autonomyRank(level: []const u8) u8 {
+    if (std.mem.eql(u8, level, "careful")) return 0;
+    if (std.mem.eql(u8, level, "autonomous")) return 2;
+    return 1;
+}
+
+pub const SelfChange = struct {
+    /// "applied" when everything took effect now, "pending" when at least one
+    /// part waits for the user.
+    state: []const u8,
+    /// Pending needs-you requests (`self_change` or `workspace_request`).
+    request_ids: []const []const u8,
+};
+
+fn createSelfChange(conn: zqlite.Conn, arena: std.mem.Allocator, io: std.Io, companion_id: []const u8, change: []const u8, value: []const u8, reason: []const u8, now_ms: i64) ![]const u8 {
+    // One open request per kind of change: a newer ask replaces the older.
+    try conn.exec("update companion_self_changes set status='superseded', resolved_at_ms=? where companion_id=? and change=? and status='pending'", .{ now_ms, companion_id, change });
+    var random_bytes: [6]u8 = undefined;
+    io.random(&random_bytes);
+    const id = try std.fmt.allocPrint(arena, "chg_{s}", .{std.fmt.bytesToHex(random_bytes, .lower)});
+    try conn.exec(
+        "insert into companion_self_changes(id,companion_id,change,value,reason,created_at_ms) values(?,?,?,?,?,?)",
+        .{ id, companion_id, change, value, clip(std.mem.trim(u8, reason, " \t\r\n"), MAX_REASON_BYTES), now_ms },
+    );
+    return id;
+}
+
+/// `set_autonomy`: lowering (or turning `routines_freely` off) applies now;
+/// raising (or turning it on) becomes a `self_change` card.
+pub fn setAutonomy(conn: zqlite.Conn, arena: std.mem.Allocator, io: std.Io, companion: Companion, level: ?[]const u8, routines_freely: ?bool, reason: []const u8, now_ms: i64) !SelfChange {
+    if (level == null and routines_freely == null) return error.InvalidParams;
+    var requests: std.ArrayList([]const u8) = .empty;
+    if (level) |raw| {
+        const wanted = try companions.normalizeAutonomy(raw);
+        if (autonomyRank(wanted) <= autonomyRank(companion.autonomy)) {
+            try conn.exec("update companions set autonomy=?, updated_at_ms=? where id=?", .{ wanted, now_ms, companion.id });
+        } else {
+            try requests.append(arena, try createSelfChange(conn, arena, io, companion.id, "autonomy", wanted, reason, now_ms));
+        }
+    }
+    if (routines_freely) |enabled| {
+        if (!enabled or companion.routines_freely) {
+            try conn.exec("update companions set routines_freely=?, updated_at_ms=? where id=?", .{ @as(i64, @intFromBool(enabled)), now_ms, companion.id });
+        } else {
+            try requests.append(arena, try createSelfChange(conn, arena, io, companion.id, "routines_freely", "true", reason, now_ms));
+        }
+    }
+    return .{ .state = if (requests.items.len > 0) "pending" else "applied", .request_ids = requests.items };
+}
+
+/// `set_scope`: narrowing applies now; widening asks the user (a workspace
+/// request per added workspace, or a `self_change` card for "all").
+pub fn setScope(conn: zqlite.Conn, arena: std.mem.Allocator, io: std.Io, companion: Companion, scope: []const u8, workspace_ids: []const []const u8, reason: []const u8, now_ms: i64) !SelfChange {
+    const wanted = try companions.normalizeScope(scope);
+    var requests: std.ArrayList([]const u8) = .empty;
+    if (std.mem.eql(u8, wanted, "all")) {
+        if (!std.mem.eql(u8, companion.scope, "all")) {
+            try requests.append(arena, try createSelfChange(conn, arena, io, companion.id, "scope", "all", reason, now_ms));
+        }
+        return .{ .state = if (requests.items.len > 0) "pending" else "applied", .request_ids = requests.items };
+    }
+    if (workspace_ids.len == 0) return error.InvalidScope;
+    for (workspace_ids) |workspace_id| {
+        var row = (try conn.row("select 1 from workspaces where workspace_id=?", .{workspace_id})) orelse return error.InvalidScope;
+        row.deinit();
+    }
+    const was_all = std.mem.eql(u8, companion.scope, "all");
+    var keep: std.ArrayList([]const u8) = .empty;
+    for (workspace_ids) |workspace_id| {
+        if (was_all or inScope(companion, workspace_id)) {
+            try keep.append(arena, workspace_id);
+        } else {
+            try requests.append(arena, try requestAccess(conn, arena, io, companion.id, workspace_id, reason, null, now_ms));
+        }
+    }
+    // Narrow to what is already allowed; with nothing allowed yet, keep the
+    // current scope until the user answers the requests.
+    if (keep.items.len > 0) {
+        try conn.exec("delete from companion_scope_workspaces where companion_id=?", .{companion.id});
+        for (keep.items) |workspace_id| {
+            try conn.exec("insert or ignore into companion_scope_workspaces(companion_id,workspace_id) values(?,?)", .{ companion.id, workspace_id });
+        }
+        try conn.exec("update companions set scope='selected', updated_at_ms=? where id=?", .{ now_ms, companion.id });
+    }
+    return .{ .state = if (requests.items.len > 0) "pending" else "applied", .request_ids = requests.items };
+}
+
+/// Approve applies the requested change; deny closes the card.
+pub fn resolveSelfChange(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: []const u8, request_id: []const u8, approve: bool, now_ms: i64) ![]const u8 {
+    var row = (try conn.row("select change, value from companion_self_changes where id=? and companion_id=? and status='pending'", .{ request_id, companion_id })) orelse return error.NotFound;
+    const change = try arena.dupe(u8, row.text(0));
+    const value = try arena.dupe(u8, row.text(1));
+    row.deinit();
+    if (approve) {
+        if (std.mem.eql(u8, change, "autonomy")) {
+            try conn.exec("update companions set autonomy=?, updated_at_ms=? where id=?", .{ value, now_ms, companion_id });
+        } else if (std.mem.eql(u8, change, "routines_freely")) {
+            try conn.exec("update companions set routines_freely=1, updated_at_ms=? where id=?", .{ now_ms, companion_id });
+        } else if (std.mem.eql(u8, change, "scope")) {
+            try conn.exec("delete from companion_scope_workspaces where companion_id=?", .{companion_id});
+            try conn.exec("update companions set scope='all', updated_at_ms=? where id=?", .{ now_ms, companion_id });
+        }
+    }
+    const status: []const u8 = if (approve) "approved" else "denied";
+    try conn.exec("update companion_self_changes set status=?, resolved_at_ms=? where id=?", .{ status, now_ms, request_id });
+    return status;
+}
+
+fn selfChangeTitle(arena: std.mem.Allocator, name: []const u8, change: []const u8, value: []const u8) ![]const u8 {
+    if (std.mem.eql(u8, change, "autonomy")) return std.fmt.allocPrint(arena, "{s} wants to be {s}", .{ name, value });
+    if (std.mem.eql(u8, change, "routines_freely")) return std.fmt.allocPrint(arena, "{s} wants to create routines freely", .{name});
+    return std.fmt.allocPrint(arena, "{s} wants to work in all workspaces", .{name});
 }
 
 // ---- ask ------------------------------------------------------------------------

@@ -12,8 +12,9 @@ import {
   DEFAULT_LOOK, DEFAULT_SHAPE, parseColor, parseLook, parseShape,
   type CompanionLook, type CompanionState, type CubbyShape,
 } from './companionLooks'
+import { COMPANIONS_WORKSPACE_ID } from './companion_ids'
 import { unwrapResult } from './live'
-import { modelOptionsFor } from './models'
+import { effortLabel, effortOptionsIn, modelOptionsFor, modelSupportsFast, type ModelOption } from './models'
 import type { RpcEnvelope } from './types'
 
 /// Real harnesses a companion can run on (no "new-chat default": a companion
@@ -35,6 +36,41 @@ export function defaultModel(provider: string, catalog?: ReadonlyArray<{ value: 
   return (catalog && catalog.length > 0 ? catalog : modelOptionsFor(provider))[0]?.value ?? ''
 }
 
+/// The composer's Effort and Fast pickers for a harness + model, from the same
+/// catalog (`catalog` is the live list when loaded, else the static one).
+export function brainExtras(provider: string, model: string, catalog?: ModelOption[] | null): {
+  efforts: Array<{ value: string; label: string }>
+  fast: boolean
+} {
+  const options = catalog && catalog.length > 0 ? catalog : modelOptionsFor(provider)
+  const efforts = effortOptionsIn(options, model)
+    .map((row) => ({ value: row.value ?? '', label: row.value ? row.label || effortLabel(row.value) : 'Default' }))
+  if (efforts.length > 0 && !efforts.some((row) => row.value === '')) efforts.unshift({ value: '', label: 'Default' })
+  const option = options.find((row) => row.value === model) ?? options[0]
+  return { efforts, fast: modelSupportsFast(provider, option) }
+}
+
+/// Keeps an effort / speed only when the model still offers it ('' otherwise).
+export function normalizeBrainExtras(effort: string, speed: string, extras: ReturnType<typeof brainExtras>): { effort: string; speed: string } {
+  return {
+    effort: extras.efforts.some((row) => row.value === effort) ? effort : '',
+    speed: extras.fast && speed === 'fast' ? 'fast' : '',
+  }
+}
+
+/// A thread's composer settings as a companion brain patch (only the brain
+/// fields; '' effort is the harness default, `fast_mode` maps to speed).
+export function companionBrainFromPane(pane: {
+  provider?: string | null; model?: string | null; reasoning_effort?: string | null; fast_mode?: boolean | null
+}): { provider?: string; model?: string; effort: string; speed: string } {
+  return {
+    ...(pane.provider ? { provider: pane.provider } : {}),
+    ...(pane.model ? { model: pane.model } : {}),
+    effort: pane.reasoning_effort ?? '',
+    speed: pane.fast_mode === true ? 'fast' : '',
+  }
+}
+
 export type CompanionAutonomy = 'careful' | 'steady' | 'autonomous'
 export type CompanionScope = 'all' | 'selected'
 
@@ -45,9 +81,8 @@ export const DEFAULT_AUTONOMY: CompanionAutonomy = 'steady'
 export const MAX_COMPANIONS = 8
 export const NAME_MAX_BYTES = 32
 export const ORDERS_MAX_BYTES = 1024
-/// The built-in workspace holding every companion's thread and memory.
-export const COMPANIONS_WORKSPACE_ID = 'verde-companions'
 /// The change-journal topic every companion mutation is published on.
+export { COMPANIONS_WORKSPACE_ID }
 export const COMPANIONS_TOPIC = 'companions'
 
 export interface Companion {
@@ -62,6 +97,10 @@ export interface Companion {
   autonomy: CompanionAutonomy
   provider: string
   model: string
+  /// Reasoning effort; '' is the harness default.
+  effort: string
+  /// Speed / fast mode ('fast' or ''); '' is the harness default.
+  speed: string
   /// The companion's conversation thread, in the Companions workspace.
   thread_id: string
   /// Workspace holding `thread_id` (the Companions workspace).
@@ -70,40 +109,16 @@ export interface Companion {
   sort_index: number
   /// At most one lead companion (★).
   lead: boolean
-  /// Background turns used today against the daily limit (Revision R2.1).
-  budget: CompanionBudget
   /// Pending needs-you cards for this companion (approvals on its thread and
-  /// crew, routine proposals, workspace requests, budget warnings).
+  /// crew, routine proposals and workspace requests).
   needs_you: number
   /// "May create routines freely" (skip the proposal step).
   routines_freely: boolean
+  /// First-run onboarding (Revision R5): 'pending' until the companion calls
+  /// `finish_setup` (or the user skips).
+  setup_state: 'pending' | 'done'
   created_at_ms: number
   updated_at_ms: number
-}
-
-export interface CompanionBudget {
-  used: number
-  limit: number
-  extra_today: number
-  /// Local day the counters belong to, e.g. "2026-12-02" ('' when unknown).
-  day: string
-  /// Routine runs are skipped until tomorrow or an extend.
-  paused: boolean
-}
-
-export const DEFAULT_BUDGET_LIMIT = 20
-
-export function parseBudget(raw: unknown): CompanionBudget {
-  const row = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
-  const num = (value: unknown, fallback: number) =>
-    typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback
-  return {
-    used: num(row.used, 0),
-    limit: num(row.limit, DEFAULT_BUDGET_LIMIT) || DEFAULT_BUDGET_LIMIT,
-    extra_today: num(row.extra_today, 0),
-    day: typeof row.day === 'string' ? row.day : '',
-    paused: row.paused === true,
-  }
 }
 
 export interface CompanionsSnapshot {
@@ -196,14 +211,16 @@ export function parseCompanion(raw: unknown): Companion | null {
     autonomy: parseAutonomy(row.autonomy),
     provider: text(row.provider),
     model: text(row.model),
+    effort: text(row.effort),
+    speed: text(row.speed),
     thread_id: text(row.thread_id),
     workspace_id: text(row.workspace_id),
     orders: text(row.orders),
     sort_index: int(row.sort_index),
     lead: row.lead === true,
-    budget: parseBudget(row.budget),
     needs_you: Math.max(0, int(row.needs_you)),
     routines_freely: row.routines_freely === true,
+    setup_state: row.setup_state === 'pending' ? 'pending' : 'done',
     created_at_ms: int(row.created_at_ms),
     updated_at_ms: int(row.updated_at_ms),
   }
@@ -283,6 +300,8 @@ export interface CreateCompanionInput {
   autonomy?: CompanionAutonomy
   provider?: string
   model?: string
+  effort?: string
+  speed?: string
   orders?: string
 }
 
@@ -298,6 +317,9 @@ export function createParams(input: CreateCompanionInput): Record<string, string
   // Always explicit: the daemon rejects an empty provider or model.
   params.provider = defaultHarness(input.provider)
   params.model = (params.provider === input.provider && input.model) || defaultModel(params.provider)
+  // Only explicit choices; '' keeps the harness default.
+  if (params.provider === input.provider && input.effort) params.effort = input.effort
+  if (params.provider === input.provider && input.speed) params.speed = input.speed
   const orders = clipUtf8((input.orders ?? '').trim(), ORDERS_MAX_BYTES)
   if (orders) params.orders = orders
   return params
@@ -317,10 +339,11 @@ export interface CompanionPatch {
   autonomy?: CompanionAutonomy
   provider?: string
   model?: string
+  effort?: string
+  speed?: string
   orders?: string
   sort_index?: number
   lead?: boolean
-  budget_limit?: number
   routines_freely?: boolean
 }
 
@@ -346,6 +369,8 @@ export function diffPatch(current: Companion, next: CompanionPatch): CompanionPa
   if (next.autonomy !== undefined && next.autonomy !== current.autonomy) patch.autonomy = next.autonomy
   if (next.provider !== undefined && next.provider !== current.provider) patch.provider = next.provider
   if (next.model !== undefined && next.model !== current.model) patch.model = next.model
+  if (next.effort !== undefined && next.effort !== current.effort) patch.effort = next.effort
+  if (next.speed !== undefined && next.speed !== current.speed) patch.speed = next.speed
   if (next.orders !== undefined) {
     const orders = clipUtf8(next.orders.trim(), ORDERS_MAX_BYTES)
     if (orders !== current.orders) patch.orders = orders
@@ -353,7 +378,6 @@ export function diffPatch(current: Companion, next: CompanionPatch): CompanionPa
   if (next.sort_index !== undefined && next.sort_index !== current.sort_index) patch.sort_index = next.sort_index
   if (next.lead !== undefined && next.lead !== current.lead) patch.lead = next.lead
   if (next.routines_freely !== undefined && next.routines_freely !== current.routines_freely) patch.routines_freely = next.routines_freely
-  if (next.budget_limit !== undefined && next.budget_limit !== current.budget.limit) patch.budget_limit = next.budget_limit
   return Object.keys(patch).length > 0 ? patch : null
 }
 

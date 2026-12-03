@@ -192,13 +192,20 @@ struct CompanionBrainScreen: View {
         // The catalog for that provider (models, efforts) comes from the New chat selection.
         await manage.select(home, ChatSelection(provider: id))
         // R1: a new harness re-defaults the model; the brain is never saved without one.
-        if threadState == .noChat { await saveRoster(provider: id, model: pickedDefaultModel) }
+        if threadState == .noChat {
+            // R3: the new harness's composer defaults for effort and speed come with it.
+            await model.saveBrain(provider: id, model: pickedDefaultModel, effort: newChat?.selection.effort ?? "",
+                                  speed: newChat?.selection.speed ?? "")
+        }
     }
 
     private func pick(_ kind: ComposerPicker, _ value: String) async {
         message = nil
         if inPlace, let input = transcript?.input {
             input.select(kind, value)
+            // R3: effort and speed are part of the companion's brain too.
+            if kind == .effort { await model.saveBrainSettings(model: nil, effort: value, speed: nil) }
+            if kind == .speed { await model.saveBrainSettings(model: nil, effort: nil, speed: value) }
             if kind == .model {
                 let catalogs = input.view?.catalogs
                 await saveRoster(provider: currentProvider, model: companionDefaultModel(selection: value, models: catalogs?.models ?? [],
@@ -217,6 +224,8 @@ struct CompanionBrainScreen: View {
         case .provider: next = ChatSelection(provider: value)
         }
         await manage.select(home, next)
+        if threadState == .noChat, kind == .effort { await model.saveBrainSettings(model: nil, effort: value, speed: nil) }
+        if threadState == .noChat, kind == .speed { await model.saveBrainSettings(model: nil, effort: nil, speed: value) }
         if threadState == .noChat, kind == .model {
             await saveRoster(provider: provider, model: companionDefaultModel(selection: value, models: newChat?.catalogs.models ?? [],
                                                                              defaultLabel: newChat?.catalogs.default_model_label))

@@ -1,7 +1,7 @@
 //! Companions R2 side panels for the companion screen: activity, memory,
 //! needs-you cards and the all-companion crew index, each its own selector
 //! (`companion_activity`, `companion_memory`, `companion_needs_you`,
-//! `companion_crew_index`), plus the R2 actions (budget extend, memory
+//! `companion_crew_index`), plus the R2 actions (memory
 //! write/undo, routine and workspace-access decisions, ask). Reads coalesce
 //! per key; a `companions` change re-reads every panel the platform has loaded.
 //! Results share the `@companion` RPC tag; `companion.zig` forwards them here.
@@ -28,8 +28,6 @@ pub const MAX_JOURNAL = 14;
 pub const MAX_CARDS = 200;
 pub const MAX_CREW = 512;
 pub const MAX_ASK_BYTES = 16 * 1024;
-pub const DEFAULT_BUDGET_EXTEND = 10;
-pub const MAX_BUDGET_EXTEND = 1000;
 
 /// One activity line (`activity/*.jsonl`), newest first. Empty strings mean "not set".
 pub const ActivityEvent = struct {
@@ -67,7 +65,8 @@ pub const MemoryView = struct {
     @"error": ?h.LocalError = null,
 };
 /// One needs-you card. `kind` is `approval`, `routine_proposal`, `workspace_request`,
-/// `budget`, `blocked` or newer; `id` is the card's own id (else its approval,
+/// `self_change` (R5: the companion asks to raise its own autonomy or routines setting;
+/// resolve with `companion_self_change_resolve`), `blocked` or newer; `id` is the card's own id (else its approval,
 /// request or schedule id). `detail_json` is the daemon's whole card as JSON text,
 /// for fields this model does not name.
 pub const NeedsYouCard = struct {
@@ -90,10 +89,6 @@ pub const NeedsYouCard = struct {
     /// `workspace_request`.
     workspace_label: []const u8 = "",
     reason: []const u8 = "",
-    /// `budget` (`limit` includes today's extension).
-    used: i64 = 0,
-    limit: i64 = 0,
-    paused: bool = false,
     created_at_ms: i64 = 0,
     detail_json: []const u8 = "{}",
 };
@@ -151,15 +146,15 @@ pub const State = struct {
 };
 
 const reads = [_][]const u8{ "companion_activity_refresh", "companion_memory_refresh", "companion_needs_you_refresh", "companion_crew_index_refresh" };
-const writes = [_][]const u8{ "companion_budget_extend", "companion_memory_write", "companion_memory_undo", "companion_routine_resolve", "companion_access_resolve", "companion_ask" };
+const writes = [_][]const u8{ "companion_memory_write", "companion_memory_undo", "companion_routine_resolve", "companion_access_resolve", "companion_self_change_resolve", "companion_ask" };
 
 const ActivityRefresh = struct { id: []const u8, limit: ?u32 = null, before_ms: ?i64 = null };
 const Id = struct { id: []const u8 };
 const NeedsRefresh = struct { id: ?[]const u8 = null };
-const Extend = struct { id: []const u8, amount: ?i64 = null };
 const MemoryWrite = struct { id: []const u8, file: []const u8, body: []const u8 };
 const MemoryUndo = struct { id: []const u8, memory_id: []const u8 };
 const RoutineResolve = struct { id: []const u8, schedule_id: []const u8, approve: bool };
+const SelfChangeResolve = struct { id: []const u8, request_id: []const u8, approve: bool };
 const AccessResolve = struct { id: []const u8, request_id: []const u8, action: []const u8 };
 const Ask = struct { id: []const u8, text: []const u8, workspace_id: ?[]const u8 = null, thread_id: ?[]const u8 = null };
 
@@ -174,11 +169,11 @@ pub fn receiptFields(context: []const u8) ?[]const u8 {
     if (eq(context, "companion_memory_refresh")) return "id";
     if (eq(context, "companion_needs_you_refresh")) return "id";
     if (eq(context, "companion_crew_index_refresh")) return "";
-    if (eq(context, "companion_budget_extend")) return "id amount";
     if (eq(context, "companion_memory_write")) return "id file body";
     if (eq(context, "companion_memory_undo")) return "id memory_id";
     if (eq(context, "companion_routine_resolve")) return "id schedule_id approve";
     if (eq(context, "companion_access_resolve")) return "id request_id action";
+    if (eq(context, "companion_self_change_resolve")) return "id request_id approve";
     if (eq(context, "companion_ask")) return "id text workspace_id thread_id";
     return null;
 }
@@ -190,8 +185,6 @@ pub fn validate(a: A, tag: []const u8, event: V) E!void {
         _ = try h.decode(Id, a, event);
     } else if (eq(tag, "companion_needs_you_refresh")) {
         _ = try h.decode(NeedsRefresh, a, event);
-    } else if (eq(tag, "companion_budget_extend")) {
-        _ = try h.decode(Extend, a, event);
     } else if (eq(tag, "companion_memory_write")) {
         _ = try h.decode(MemoryWrite, a, event);
     } else if (eq(tag, "companion_memory_undo")) {
@@ -200,6 +193,8 @@ pub fn validate(a: A, tag: []const u8, event: V) E!void {
         _ = try h.decode(RoutineResolve, a, event);
     } else if (eq(tag, "companion_access_resolve")) {
         _ = try h.decode(AccessResolve, a, event);
+    } else if (eq(tag, "companion_self_change_resolve")) {
+        _ = try h.decode(SelfChangeResolve, a, event);
     } else if (eq(tag, "companion_ask")) {
         _ = try h.decode(Ask, a, event);
     }
@@ -251,13 +246,7 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, id: []const u8, event: V) E!v
     var params: std.json.ObjectMap = .empty;
     try params.put(a, "id", .{ .string = companion_id });
     var rpc_id: u64 = 0;
-    if (eq(tag, "companion_budget_extend")) {
-        const r = try h.decode(Extend, a, event);
-        const amount = r.amount orelse DEFAULT_BUDGET_EXTEND;
-        if (amount < 1 or amount > MAX_BUDGET_EXTEND) return c.receipt(tx, id, "failed", c.failure("invalid_params", "Extend the budget by 1 to 1000 runs."));
-        try params.put(a, "amount", .{ .integer = amount });
-        rpc_id = try rpc.request(tx, "companion.budget.extend", V{ .object = params }, c.write);
-    } else if (eq(tag, "companion_memory_write")) {
+    if (eq(tag, "companion_memory_write")) {
         const r = try h.decode(MemoryWrite, a, event);
         if (!isValidMemoryFile(r.file)) return c.receipt(tx, id, "failed", c.failure("invalid_params", "Choose SOUL, USER, MEMORY or a topic name."));
         if (r.body.len > MAX_MEMORY_BODY or !std.unicode.utf8ValidateSlice(r.body)) return c.receipt(tx, id, "failed", c.failure("invalid_params", "Keep each memory file under 64 KB."));
@@ -282,6 +271,12 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, id: []const u8, event: V) E!v
         try params.put(a, "request_id", .{ .string = r.request_id });
         try params.put(a, "action", .{ .string = r.action });
         rpc_id = try rpc.request(tx, "companion.access.resolve", V{ .object = params }, c.write);
+    } else if (eq(tag, "companion_self_change_resolve")) {
+        const r = try h.decode(SelfChangeResolve, a, event);
+        if (!c.ref(r.request_id)) return c.receipt(tx, id, "failed", c.failure("invalid_params", "That change request can't be found."));
+        try params.put(a, "request_id", .{ .string = r.request_id });
+        try params.put(a, "approve", .{ .bool = r.approve });
+        rpc_id = try rpc.request(tx, "companion.self_change.resolve", V{ .object = params }, c.write);
     } else {
         // companion_ask
         const r = try h.decode(Ask, a, event);
@@ -336,14 +331,14 @@ pub fn mutated(tx: *h.Transaction, op: c.Op, result: rpc.Result) E!void {
         ps.crew_index.last_asked = done;
     }
     markAfterWrite(ps, op);
-    // Budget, needs-you counts and scope live on the row.
+    // Needs-you counts and scope live on the row.
     if (!eq(op.kind, "companion_memory_write") and !eq(op.kind, "companion_ask")) s.dirty = true;
     c.receipt(tx, op.intent_id, "succeeded", null);
 }
 
 fn markAfterWrite(ps: *State, op: c.Op) void {
     if ((eq(op.kind, "companion_memory_write") or eq(op.kind, "companion_memory_undo")) and eq(ps.memory.companion_id, op.companion_id)) ps.memory_read.dirty = true;
-    if (eq(op.kind, "companion_routine_resolve") or eq(op.kind, "companion_access_resolve") or eq(op.kind, "companion_budget_extend")) ps.needs_read.dirty = true;
+    if (eq(op.kind, "companion_routine_resolve") or eq(op.kind, "companion_access_resolve") or eq(op.kind, "companion_self_change_resolve")) ps.needs_read.dirty = true;
     if (eq(ps.activity.companion_id, op.companion_id) and !eq(op.kind, "companion_ask")) ps.activity_read.dirty = true;
 }
 
@@ -579,9 +574,6 @@ fn needsRead(tx: *h.Transaction, r: rpc.Result) E!void {
             .prompt = p.s(row, "prompt"),
             .workspace_label = p.s(row, "workspace_label"),
             .reason = p.s(row, "reason"),
-            .used = p.num(p.get(row, "used")) orelse 0,
-            .limit = p.num(p.get(row, "limit")) orelse 0,
-            .paused = p.yes(p.get(row, "paused")),
             .created_at_ms = p.num(p.get(row, "created_at_ms")) orelse 0,
             .detail_json = try h.encode(a, row),
         });

@@ -405,6 +405,9 @@ pub const AppConfig = struct {
     companion_sidebar_entry: bool = true,
     /// "New companion…" / "Open companions" in the command palette.
     companion_palette_commands: bool = true,
+    /// R3/R4: the companion main view's header keeps the scope pill visible
+    /// ("Show workspace scope in companion header"); off moves it into "⋯".
+    companion_header_details: bool = false,
     theme_config: theme.ThemeConfig = .{},
     active_theme: ?[]u8 = null,
     installed_themes: []InstalledTheme = &.{},
@@ -816,6 +819,7 @@ fn writeUiSection(allocator: std.mem.Allocator, object: *std.json.ObjectMap, con
     try ui_object.put(allocator, "companion_match_theme_colors", .{ .bool = config.companion_match_theme_colors });
     try ui_object.put(allocator, "companion_sidebar_entry", .{ .bool = config.companion_sidebar_entry });
     try ui_object.put(allocator, "companion_palette_commands", .{ .bool = config.companion_palette_commands });
+    try ui_object.put(allocator, "companion_header_details", .{ .bool = config.companion_header_details });
 }
 
 fn writeThemeSection(allocator: std.mem.Allocator, object: *std.json.ObjectMap, config: *const AppConfig) !void {
@@ -1650,7 +1654,7 @@ fn applyUiOverrides(config: *AppConfig, ui_value: std.json.Value) void {
             log.warn("ui.companion_enabled must be a boolean when provided", .{});
         }
     }
-    inline for (.{ "companion_match_theme_colors", "companion_sidebar_entry", "companion_palette_commands" }) |key| {
+    inline for (.{ "companion_match_theme_colors", "companion_sidebar_entry", "companion_palette_commands", "companion_header_details" }) |key| {
         if (ui_value.object.get(key)) |value| {
             if (value == .bool) {
                 @field(config, key) = value.bool;
@@ -1944,6 +1948,8 @@ test "app config companion prefs default on and round trip" {
     try std.testing.expect(defaults.companion_match_theme_colors);
     try std.testing.expect(defaults.companion_sidebar_entry);
     try std.testing.expect(defaults.companion_palette_commands);
+    // R3/R4: the header scope pill is opt-in.
+    try std.testing.expect(!defaults.companion_header_details);
     for ([_]bool{ false, true }) |enabled| {
         var root = try parseTestRoot("{\"ui\":{}}");
         defer root.deinit();
@@ -1951,6 +1957,7 @@ test "app config companion prefs default on and round trip" {
         config.companion_match_theme_colors = enabled;
         config.companion_sidebar_entry = enabled;
         config.companion_palette_commands = !enabled;
+        config.companion_header_details = enabled;
         try writeUiSection(root.arena.allocator(), &root.value.object, &config);
         const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, root.value, .{});
         defer std.testing.allocator.free(encoded);
@@ -1962,6 +1969,7 @@ test "app config companion prefs default on and round trip" {
         try std.testing.expectEqual(enabled, loaded.companion_match_theme_colors);
         try std.testing.expectEqual(enabled, loaded.companion_sidebar_entry);
         try std.testing.expectEqual(!enabled, loaded.companion_palette_commands);
+        try std.testing.expectEqual(enabled, loaded.companion_header_details);
     }
 }
 

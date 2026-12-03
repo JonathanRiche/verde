@@ -84,6 +84,41 @@ func rememberedEntries(_ rows: [ChatRow]) -> [RememberedEntry] {
     }
 }
 
+/// R5: a self tool call (`update_soul`, `update_user`, `update_profile`, `set_autonomy`, `set_scope`,
+/// `finish_setup`) as a transcript chip. Edits to its files link to the Memory tab.
+struct SelfToolChip: Equatable, Identifiable {
+    var id: String
+    var text: String
+    var memoryLink: Bool
+}
+
+/// The self tool chips among `rows` (only completed calls).
+func selfToolChips(_ rows: [ChatRow]) -> [SelfToolChip] {
+    rows.compactMap { row in
+        guard let tool = row.tool, tool.error?.isEmpty ?? true, tool.status != "failed" else { return nil }
+        let name = [tool.title ?? "", tool.kind, tool.summary ?? ""].joined(separator: " ").lowercased()
+        let input = tool.input ?? ""
+        let chip: (String, Bool)?
+        if name.contains("update_soul") { chip = ("✏️ Updated personality", true) }
+        else if name.contains("update_user") { chip = ("✏️ Updated what it knows about you", true) }
+        else if name.contains("update_profile") {
+            if let renamed = jsonString("name", in: input), !renamed.isEmpty { chip = ("✏️ Renamed to \(renamed)", true) }
+            else if jsonString("look", in: input) != nil || jsonString("shape", in: input) != nil || jsonString("color", in: input) != nil {
+                chip = ("✏️ Changed its look", false)
+            } else { chip = ("✏️ Updated its profile", true) }
+        }
+        else if name.contains("set_autonomy") {
+            let level = jsonString("level", in: input).map { CompanionAutonomy(wire: $0).label } ?? ""
+            chip = (level.isEmpty ? "✏️ Changed autonomy" : "✏️ Autonomy: \(level)", false)
+        }
+        else if name.contains("set_scope") { chip = ("✏️ Changed where it works", false) }
+        else if name.contains("finish_setup") { chip = ("✓ Setup finished", true) }
+        else { chip = nil }
+        guard let chip else { return nil }
+        return SelfToolChip(id: row.id, text: chip.0, memoryLink: chip.1)
+    }
+}
+
 /// The transcript rows an item stands for.
 func transcriptItemRows(_ item: TranscriptItem) -> [ChatRow] {
     switch item {
@@ -139,7 +174,8 @@ struct RememberedChip: View {
 /// that waits, and Remembered chips.
 @MainActor
 func companionTranscriptExtras(model: CompanionModel, row: CompanionRow, open: @escaping (BrowseRoute) -> Void,
-                               report: @escaping (String?) -> Void = { _ in }) -> CompanionTranscriptExtras {
+                               report: @escaping (String?) -> Void = { _ in },
+                               openMemory: (() -> Void)? = nil) -> CompanionTranscriptExtras {
     let crew = model.crewEntries(for: row)
     let labels = model.workspaceLabels
     var opened: [String: Int64] = [:]
@@ -153,9 +189,13 @@ func companionTranscriptExtras(model: CompanionModel, row: CompanionRow, open: @
     let companionID = row.id
     return CompanionTranscriptExtras { item, from, until in
         let remembered = rememberedEntries(transcriptItemRows(item))
+        let selfChips = selfToolChips(transcriptItemRows(item))
         let started = crew.filter { entry in transcriptWindowContains(openedAt[entry.thread_id] ?? entry.updated_at_ms, from: from, until: until) }
-        guard !remembered.isEmpty || !started.isEmpty else { return nil }
+        guard !remembered.isEmpty || !selfChips.isEmpty || !started.isEmpty else { return nil }
         return AnyView(VStack(alignment: .leading, spacing: 6) {
+            ForEach(selfChips) { chip in
+                SelfToolChipView(chip: chip, openMemory: chip.memoryLink ? openMemory : nil)
+            }
             ForEach(remembered) { entry in
                 RememberedChip(entry: entry) { await model.undoMemory(companionID, memoryID: entry.memoryID) }
             }
@@ -169,5 +209,27 @@ func companionTranscriptExtras(model: CompanionModel, row: CompanionRow, open: @
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 4))
+    }
+}
+
+/// One self tool chip; edits to SOUL/USER and renames open the Memory tab when it is reachable.
+struct SelfToolChipView: View {
+    let chip: SelfToolChip
+    let openMemory: (() -> Void)?
+
+    var body: some View {
+        let label = Text(chip.text).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted).lineLimit(1)
+            .padding(.horizontal, 10).padding(.vertical, 5)
+            .background(VerdeTheme.accent.opacity(0.08), in: Capsule())
+        if let openMemory {
+            Button(action: openMemory) { label.frame(minHeight: 44).contentShape(Rectangle()) }
+                .buttonStyle(.plain)
+                .accessibilityLabel(chip.text.replacingOccurrences(of: "✏️ ", with: ""))
+                .accessibilityHint("Opens Memory.")
+                .accessibilityIdentifier("companion-self-chip")
+        } else {
+            label.accessibilityLabel(chip.text.replacingOccurrences(of: "✏️ ", with: ""))
+                .accessibilityIdentifier("companion-self-chip")
+        }
     }
 }

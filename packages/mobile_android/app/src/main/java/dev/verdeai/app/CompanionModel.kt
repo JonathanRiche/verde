@@ -189,6 +189,13 @@ internal fun askedAdding(asked: Map<String, List<String>>, workspaceId: String, 
     return asked + (key to (asked[key].orEmpty().filter { it != companionId } + companionId))
 }
 
+/** What the composer's [selection] changes in [entry]'s brain; null when nothing (never clears provider or model). */
+internal fun brainPatch(entry: CompanionEntry, selection: ChatSelection): CompanionPatch? {
+    val provider = selection.provider?.takeIf { it.isNotEmpty() } ?: return null
+    return CompanionPatch(provider = provider, model = selection.model?.takeIf { it.isNotEmpty() },
+        effort = selection.effort?.takeIf { it.isNotEmpty() }, speed = selection.speed?.takeIf { it.isNotEmpty() }).against(entry)
+}
+
 /** "All workspaces" or "3 workspaces" (Works across). */
 internal fun scopeLabel(entry: CompanionEntry): String = when {
     entry.scope != CompanionScope.`selected` -> "All workspaces"
@@ -447,9 +454,11 @@ internal data class CompanionPatch(
     val scope: String? = null, val scopeWorkspaceIds: List<String>? = null, val autonomy: String? = null,
     val provider: String? = null, val model: String? = null, val orders: String? = null, val sortIndex: Long? = null,
     /** R2: true makes it the lead (the daemon clears the others). */
-    val lead: Boolean? = null, val budgetLimit: Long? = null,
+    val lead: Boolean? = null,
     /** R2: "may create routines freely" (proposals skip the approval card). */
     val routinesFreely: Boolean? = null,
+    /** R3: reasoning effort and speed ("" = the harness default). */
+    val effort: String? = null, val speed: String? = null,
 ) {
     /** Only the fields that differ from [entry]; null when nothing changes. */
     fun against(entry: CompanionEntry): CompanionPatch? {
@@ -460,8 +469,9 @@ internal data class CompanionPatch(
             scopeWorkspaceIds = scopeWorkspaceIds?.takeIf { it.toSet() != entry.scope_workspace_ids.toSet() || (scope ?: entry.scope.name) != entry.scope.name },
             autonomy = autonomy?.takeIf { it != entry.autonomy.name }, provider = provider?.takeIf { it != entry.provider },
             model = model?.takeIf { it != entry.model }, orders = orders?.takeIf { it != entry.orders }, sortIndex = sortIndex?.takeIf { it != entry.sort_index },
-            lead = lead?.takeIf { it != entry.lead }, budgetLimit = budgetLimit?.takeIf { it != entry.budget.limit },
-            routinesFreely = routinesFreely?.takeIf { it != entry.routines_freely })
+            lead = lead?.takeIf { it != entry.lead },
+            routinesFreely = routinesFreely?.takeIf { it != entry.routines_freely },
+            effort = effort?.takeIf { it != entry.effort }, speed = speed?.takeIf { it != entry.speed })
         return p.takeIf { it != CompanionPatch() }
     }
 }
@@ -470,6 +480,8 @@ internal data class CompanionPatch(
 internal data class CompanionDraft(
     val name: String, val look: String = "cubby", val shape: String = "cube", val color: String = "auto",
     val autonomy: String = "steady", val provider: String = "", val model: String = "", val orders: String = "",
+    /** R3: reasoning effort and speed; "" = the harness default. */
+    val effort: String = "", val speed: String = "",
 )
 
 /**
@@ -527,7 +539,8 @@ internal class CompanionSession(private val core: CompanionCore, private val sco
         if (draft.provider.isBlank() || draft.model.isBlank()) return CompanionSave.Failed("Choose a harness and a model.", "invalid_params")
         val (intent, result) = mutate { n, w, id -> EventCompanionCreate(now_ms = n, wall_time_ms = w, intent_id = id, name = cleanCompanionName(draft.name),
             look = draft.look, shape = draft.shape, color = draft.color, autonomy = draft.autonomy,
-            provider = draft.provider, model = draft.model, orders = draft.orders.ifEmpty { null }) }
+            provider = draft.provider, model = draft.model, orders = draft.orders.ifEmpty { null },
+            effort = draft.effort.ifEmpty { null }, speed = draft.speed.ifEmpty { null }) }
         if (result !is CompanionSave.Saved) return result
         // The core records the new id for this intent (`last_created`).
         val created = view.value?.last_created?.takeIf { it.intent_id == intent }?.companion_id
@@ -542,7 +555,8 @@ internal class CompanionSession(private val core: CompanionCore, private val sco
             name = changed.name?.let(::cleanCompanionName), look = changed.look, shape = changed.shape, color = changed.color,
             scope = changed.scope, scope_workspace_ids = changed.scopeWorkspaceIds, autonomy = changed.autonomy,
             provider = changed.provider, model = changed.model, orders = changed.orders?.let(::cleanOrders), sort_index = changed.sortIndex,
-            lead = changed.lead, budget_limit = changed.budgetLimit, routines_freely = changed.routinesFreely) }.second
+            lead = changed.lead, routines_freely = changed.routinesFreely,
+            effort = changed.effort, speed = changed.speed) }.second
     }
 
     suspend fun delete(id: String): CompanionSave =
@@ -576,8 +590,6 @@ internal class CompanionSession(private val core: CompanionCore, private val sco
     suspend fun refreshNeedsYou(id: String?) { dispatch { n, w, rid -> EventCompanionNeedsYouRefresh(now_ms = n, wall_time_ms = w, intent_id = rid, id = id) } }
     suspend fun refreshCrewIndex() { dispatch { n, w, rid -> EventCompanionCrewIndexRefresh(now_ms = n, wall_time_ms = w, intent_id = rid) } }
 
-    suspend fun extendBudget(id: String): CompanionSave =
-        mutate { n, w, rid -> EventCompanionBudgetExtend(now_ms = n, wall_time_ms = w, intent_id = rid, id = id) }.second
     suspend fun writeMemory(id: String, file: String, body: String): CompanionSave =
         mutate { n, w, rid -> EventCompanionMemoryWrite(now_ms = n, wall_time_ms = w, intent_id = rid, id = id, file = file, body = body) }.second
     suspend fun undoMemory(id: String, memoryId: String): CompanionSave =
@@ -586,6 +598,9 @@ internal class CompanionSession(private val core: CompanionCore, private val sco
         mutate { n, w, rid -> EventCompanionRoutineResolve(now_ms = n, wall_time_ms = w, intent_id = rid, id = id, schedule_id = scheduleId, approve = approve) }.second
     suspend fun resolveAccess(id: String, requestId: String, action: String): CompanionSave =
         mutate { n, w, rid -> EventCompanionAccessResolve(now_ms = n, wall_time_ms = w, intent_id = rid, id = id, request_id = requestId, action = action) }.second
+    /** R5: approve or deny the companion's own request to raise its autonomy or routines setting. */
+    suspend fun resolveSelfChange(id: String, requestId: String, approve: Boolean): CompanionSave =
+        mutate { n, w, rid -> EventCompanionSelfChangeResolve(now_ms = n, wall_time_ms = w, intent_id = rid, id = id, request_id = requestId, approve = approve) }.second
     /** R2 @mention: the text goes to the companion's own thread with a link back to this chat. */
     suspend fun ask(id: String, text: String, workspaceId: String, threadId: String): CompanionSave =
         mutate { n, w, rid -> EventCompanionAsk(now_ms = n, wall_time_ms = w, intent_id = rid, id = id, text = text, workspace_id = workspaceId, thread_id = threadId) }.second
@@ -595,11 +610,11 @@ internal class CompanionSession(private val core: CompanionCore, private val sco
         mutate { n, w, rid -> EventCompanionNewConversation(now_ms = n, wall_time_ms = w, intent_id = rid, id = id) }.second
 
     /** `companion_brain_switch`; null on success (switched or briefing), else the daemon's error code. */
-    suspend fun brainSwitch(companionId: String, provider: String, model: String?, brief: Boolean): String? {
+    suspend fun brainSwitch(companionId: String, provider: String, model: String?, brief: Boolean, effort: String? = null, speed: String? = null): String? {
         // The daemon requires an explicit model (Revision R1); a switch never clears it.
         if (provider.isBlank() || model.isNullOrBlank()) return "invalid_params"
         val id = dispatch { n, w, id -> EventCompanionBrainSwitch(now_ms = n, wall_time_ms = w, intent_id = id, companion_id = companionId,
-            provider = provider, model = model, brief = brief) } ?: return "rejected"
+            provider = provider, model = model, brief = brief, effort = effort?.ifEmpty { null }, speed = speed?.ifEmpty { null }) } ?: return "rejected"
         val op = settled(id, SAVE_TIMEOUT_MS) ?: return "timeout"
         return if (op.state == "succeeded") null else op.error?.code ?: "failed"
     }
@@ -786,11 +801,12 @@ internal class CompanionModel(
         scope.launch {
             val error = try {
                 when (change) {
-                    BrainChange.HandOff -> switchCompanionProvider(target.provider.orEmpty(), target.model, brief)
+                    BrainChange.HandOff -> switchCompanionProvider(target.provider.orEmpty(), target.model, brief, target.effort, target.speed)
                     else -> {
                         val live = transcript?.takeIf { entry.thread_id.isNotEmpty() && it.threadId == entry.thread_id && it.workspaceId == entry.workspace_id }
                         val selected = if (live == null) null else selectOnThread(live, target)
-                        selected ?: (current.update(entry.id, CompanionPatch(provider = target.provider?.ifEmpty { null }, model = target.model?.ifEmpty { null })) as? CompanionSave.Failed)?.message
+                        selected ?: (current.update(entry.id, CompanionPatch(provider = target.provider?.ifEmpty { null }, model = target.model?.ifEmpty { null },
+                            effort = target.effort, speed = target.speed)) as? CompanionSave.Failed)?.message
                     }
                 }
             } catch (e: CancellationException) { throw e } catch (_: Exception) { "Couldn't reach the host. Try again." }
@@ -808,13 +824,13 @@ internal class CompanionModel(
      * recent history to the new brain (hidden), and updates the companion. Progress shows through
      * `companion.brain_switch` ([handoffStatus]).
      */
-    suspend fun switchCompanionProvider(provider: String, model: String?, brief: Boolean = true): String? {
+    suspend fun switchCompanionProvider(provider: String, model: String?, brief: Boolean = true, effort: String? = null, speed: String? = null): String? {
         if (provider.isEmpty()) return "Choose a provider."
         // R1: the daemon requires the model (`invalid_params` otherwise).
         if (model.isNullOrEmpty()) return "Choose a model."
         val current = session ?: return "Connect to the host first."
         val entry = state.value.active ?: return "Companions haven't loaded yet."
-        val error = current.brainSwitch(entry.id, provider, model, brief) ?: return null
+        val error = current.brainSwitch(entry.id, provider, model, brief, effort, speed) ?: return null
         return brainSwitchError(error, entry.displayName)
     }
 
@@ -844,6 +860,16 @@ internal class CompanionModel(
 
     fun clearSaveError() = mutableState.update { it.copy(saveError = null) }
 
+    /**
+     * R3: the companion composer's model/effort/speed chip changed the thread's selection; the
+     * companion's brain follows, so new conversations and routines use it too.
+     */
+    fun persistBrain(entry: CompanionEntry, selection: ChatSelection) {
+        val patch = brainPatch(entry, selection) ?: return
+        val s = session ?: return
+        scope.launch { try { s.update(entry.id, patch) } catch (e: CancellationException) { throw e } catch (_: Exception) { } }
+    }
+
     // ---- R2 panels and actions ----
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -859,12 +885,12 @@ internal class CompanionModel(
     fun refreshNeedsYou(id: String?) { val s = session ?: return; scope.launch { s.refreshNeedsYou(id) } }
     fun refreshCrewIndex() { val s = session ?: return; scope.launch { s.refreshCrewIndex() } }
     fun makeLead(id: String) = save({ it.update(id, CompanionPatch(lead = true)) })
-    fun extendBudget(id: String) = save({ it.extendBudget(id) })
     fun writeMemory(id: String, file: String, body: String, onSaved: () -> Unit = {}) = save({ it.writeMemory(id, file, body) }) { onSaved() }
     fun undoMemory(id: String, memoryId: String, onSaved: () -> Unit = {}) = save({ it.undoMemory(id, memoryId) }) { onSaved() }
     fun removeLead(id: String) = save({ it.update(id, CompanionPatch(lead = false)) })
     fun resolveRoutine(id: String, scheduleId: String, approve: Boolean) = save({ it.resolveRoutine(id, scheduleId, approve) })
     fun resolveAccess(id: String, requestId: String, action: String) = save({ it.resolveAccess(id, requestId, action) })
+    fun resolveSelfChange(id: String, requestId: String, approve: Boolean) = save({ it.resolveSelfChange(id, requestId, approve) })
 
     /** "Asked <Name>" chips per originating chat (`ws\u001fthread`), this session; newest last. */
     private val mutableAsked = MutableStateFlow<Map<String, List<String>>>(emptyMap())

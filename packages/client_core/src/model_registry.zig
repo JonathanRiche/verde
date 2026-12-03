@@ -176,7 +176,7 @@ pub const types = .{
     .{ "CompanionScope", companion.Scope },
     .{ "CompanionAutonomy", companion.Autonomy },
     .{ "CompanionKeyRole", companion.KeyRole },
-    .{ "CompanionBudget", companion.Budget },
+    .{ "CompanionSetupState", companion.SetupState },
     .{ "CompanionEntry", companion.Companion },
     .{ "CompanionBrainSwitch", companion.BrainSwitch },
     .{ "CompanionCreated", companion.Created },

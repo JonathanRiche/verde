@@ -281,6 +281,12 @@ pub const mcp_chat_tools = [_][]const u8{
     "journal",
     "propose_routine",
     "request_workspace",
+    "update_soul",
+    "update_user",
+    "update_profile",
+    "set_autonomy",
+    "set_scope",
+    "finish_setup",
 };
 
 pub const pane_commands = [_][]const u8{

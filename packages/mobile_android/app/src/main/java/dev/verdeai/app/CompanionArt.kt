@@ -887,12 +887,12 @@ internal fun DrawScope.drawCompanionScene(scene: ArtScene, state: CompanionState
 // ---- Composable ----
 
 /** Companion appearance prefs (contract §5): device-local, see [AppearanceSettings]. */
-internal data class CompanionArtPrefs(val matchThemeColors: Boolean = true, val reduceMotion: Boolean = false)
+internal data class CompanionArtPrefs(val matchThemeColors: Boolean = true, val reduceMotion: Boolean = false, val headerScope: Boolean = false)
 
 @Composable
 internal fun companionArtPrefs(): CompanionArtPrefs {
     val settings = LocalAppearanceSettings.current
-    return CompanionArtPrefs(settings?.companionMatchTheme ?: true, settings?.companionReduceMotion ?: false)
+    return CompanionArtPrefs(settings?.companionMatchTheme ?: true, settings?.companionReduceMotion ?: false, settings?.companionHeaderScope ?: false)
 }
 
 /** The `reduce_motion` pref, or the system's animator scale at 0 ("Remove animations"). */

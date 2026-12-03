@@ -61,6 +61,8 @@ pub const Mutation = enum {
     /// `chat.turn.approve` for a crew approval card.
     turn_approve,
     memory_write,
+    /// R5 `self_change` card: Approve/Deny.
+    self_change_resolve,
 
     pub fn method(self: Mutation) []const u8 {
         return switch (self) {
@@ -73,6 +75,7 @@ pub const Mutation = enum {
             .access_resolve => METHOD_ACCESS_RESOLVE,
             .budget_extend => METHOD_BUDGET_EXTEND,
             .turn_approve => "chat.turn.approve",
+            .self_change_resolve => "companion.self_change.resolve",
             .memory_write => "companion.memory.write",
         };
     }

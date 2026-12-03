@@ -159,11 +159,11 @@ enum CompanionIntent {
         case .memoryRefresh: return "companion_memory_refresh"
         case .needsYouRefresh: return "companion_needs_you_refresh"
         case .crewIndexRefresh: return "companion_crew_index_refresh"
-        case .budgetExtend: return "companion_budget_extend"
         case .memoryWrite: return "companion_memory_write"
         case .memoryUndo: return "companion_memory_undo"
         case .routineResolve: return "companion_routine_resolve"
         case .accessResolve: return "companion_access_resolve"
+        case .selfChangeResolve: return "companion_self_change_resolve"
         case .linksList: return "companion_crew_refresh"
         case .brainSwitch: return "companion_brain_switch"
         }
@@ -176,7 +176,7 @@ enum CompanionIntent {
         case .list:
             break
         case .create, .update, .delete, .setActive, .newConversation, .ask, .activityRefresh, .memoryRefresh, .needsYouRefresh,
-             .crewIndexRefresh, .budgetExtend, .memoryWrite, .memoryUndo, .routineResolve, .accessResolve:
+             .crewIndexRefresh, .memoryWrite, .memoryUndo, .routineResolve, .accessResolve, .selfChangeResolve:
             guard case .object(let object)? = try? JSONDecoder().decode(JSONValue.self, from: params) else { throw CompanionRPCError.invalidResponse }
             for (key, value) in object where key != "intent_id" { fields[key] = value }
         case .linksList:
@@ -232,8 +232,8 @@ func companionReply(_ method: CompanionMethod, operation: CoreOperation, view: C
     case .update, .newConversation:
         let row = list.companions.first { $0.id == context.id }
         return try encoder.encode(MutationReply(revision: list.revision, companion: row.map { CompanionWire(entry: $0) }))
-    case .delete, .ask, .activityRefresh, .memoryRefresh, .needsYouRefresh, .crewIndexRefresh, .budgetExtend, .memoryWrite,
-         .memoryUndo, .routineResolve, .accessResolve:
+    case .delete, .ask, .activityRefresh, .memoryRefresh, .needsYouRefresh, .crewIndexRefresh, .memoryWrite,
+         .memoryUndo, .routineResolve, .accessResolve, .selfChangeResolve:
         // R2 panels answer through their own selectors; the receipt is the answer here.
         return try encoder.encode(MutationReply(revision: list.revision))
     case .setActive:
@@ -253,8 +253,8 @@ func companionBusy(_ method: CompanionMethod, _ view: CompanionViewState) -> Boo
     switch method {
     case .list: return view.loading
     case .create, .update, .delete, .setActive, .newConversation: return view.saving
-    case .ask, .activityRefresh, .memoryRefresh, .needsYouRefresh, .crewIndexRefresh, .budgetExtend, .memoryWrite, .memoryUndo,
-         .routineResolve, .accessResolve: return false
+    case .ask, .activityRefresh, .memoryRefresh, .needsYouRefresh, .crewIndexRefresh, .memoryWrite, .memoryUndo,
+         .routineResolve, .accessResolve, .selfChangeResolve: return false
     case .linksList: return view.crew.loading
     case .brainSwitch: return false
     }

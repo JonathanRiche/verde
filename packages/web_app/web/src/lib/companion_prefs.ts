@@ -14,6 +14,7 @@ const MATCH_KEY = 'verde.companions.match_theme_colors'
 const MOTION_KEY = 'verde.companions.reduce_motion'
 const SIDEBAR_KEY = 'verde.companions.companion_sidebar_entry'
 const PALETTE_KEY = 'verde.companions.companion_palette_commands'
+const HEADER_KEY = 'verde.companions.companion_header_details'
 
 /// Defaults for every companion pref, in one place for tests and callers.
 export const COMPANION_PREF_DEFAULTS = {
@@ -21,6 +22,8 @@ export const COMPANION_PREF_DEFAULTS = {
   reduce_motion: false,
   companion_sidebar_entry: true,
   companion_palette_commands: true,
+  /// "Show workspace scope in companion header" (Revisions R3/R4).
+  companion_header_details: false,
 } as const
 
 function read(key: string, fallback: boolean): boolean {
@@ -49,11 +52,13 @@ function createPrefs() {
   const [reduceMotion, setReduceMotion] = pref(MOTION_KEY, COMPANION_PREF_DEFAULTS.reduce_motion)
   const [sidebarEntry, setSidebarEntry] = pref(SIDEBAR_KEY, COMPANION_PREF_DEFAULTS.companion_sidebar_entry)
   const [paletteCommands, setPaletteCommands] = pref(PALETTE_KEY, COMPANION_PREF_DEFAULTS.companion_palette_commands)
+  const [headerDetails, setHeaderDetails] = pref(HEADER_KEY, COMPANION_PREF_DEFAULTS.companion_header_details)
   return {
     matchThemeColors, setMatchThemeColors,
     reduceMotion, setReduceMotion,
     sidebarEntry, setSidebarEntry,
     paletteCommands, setPaletteCommands,
+    headerDetails, setHeaderDetails,
   }
 }
 

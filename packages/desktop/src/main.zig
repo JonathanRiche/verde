@@ -1750,7 +1750,7 @@ fn openPrefixTiledWorkspacePane(state: *AppState, kind: HotkeyPaneKind, axis: na
 // The new-thread policy and pane placement are shared with the sidebar pencil
 // action so both entry points honor the same setting.
 fn openHotkeyWorkspaceChatThread(state: *AppState) bool {
-    state.createThreadForProject(state.project_controller.selected_index);
+    state.createThreadForProject(state.sidebarProjectIndex());
     return true;
 }
 

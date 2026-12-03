@@ -11,8 +11,7 @@ func companionCardActions(_ card: CompanionNeedsYouCard, name: String) -> [Strin
     switch card.cardKind {
     case .approval?: return ["Approve", "Deny"] + (card.thread_id.isEmpty ? [] : ["Open"])
     case .workspaceRequest?: return ["Allow once", "Add to \(name)'s workspaces", "Deny"]
-    case .routineProposal?: return ["Approve", "Deny"]
-    case .budget?: return ["Add 10"]
+    case .routineProposal?, .selfChange?: return ["Approve", "Deny"]
     case .blocked?, nil: return card.thread_id.isEmpty ? [] : ["Open"]
     }
 }
@@ -23,7 +22,7 @@ func companionCardTitle(_ card: CompanionNeedsYouCard, name: String) -> String {
     case .approval?: return card.title.isEmpty ? "Approval needed" : card.title
     case .workspaceRequest?: return "\(name) wants a new workspace" + (card.workspace_label.isEmpty ? "" : ": " + card.workspace_label)
     case .routineProposal?: return "Proposed routine" + (card.title.isEmpty ? "" : ": " + card.title)
-    case .budget?: return "\(name) used \(card.used) of \(card.limit) background turns today" + (card.paused ? " · routines paused" : "")
+    case .selfChange?: return card.title.isEmpty ? "\(name) wants more independence" : "\(name) wants to change: " + card.title
     case .blocked?, nil: return card.title.isEmpty ? "Needs your input" : card.title
     }
 }
@@ -41,7 +40,6 @@ struct CompanionNeedsYouCardView: View {
 
     private var tint: Color {
         switch card.cardKind {
-        case .budget?: return card.paused ? VerdeTheme.danger : VerdeTheme.warning
         case .blocked?: return VerdeTheme.danger
         default: return VerdeTheme.warning
         }
@@ -54,10 +52,6 @@ struct CompanionNeedsYouCardView: View {
                 .filter { !$0.isEmpty }
             ForEach(Array(detail.enumerated()), id: \.offset) { _, line in
                 Text(line).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted).lineLimit(6).textSelection(.enabled)
-            }
-            if card.cardKind == .budget {
-                ProgressView(value: card.limit > 0 ? min(1, Double(card.used) / Double(card.limit)) : 0).tint(tint)
-                    .accessibilityLabel("Budget used")
             }
             HStack(spacing: 8) { actions }
                 .disabled(working)
@@ -83,8 +77,9 @@ struct CompanionNeedsYouCardView: View {
         case .routineProposal?:
             button("Approve", primary: true) { await model.resolveRoutine(companionID, scheduleID: card.schedule_id, approve: true) }
             button("Deny") { await model.resolveRoutine(companionID, scheduleID: card.schedule_id, approve: false) }
-        case .budget?:
-            button("Add 10", primary: true) { await model.extendBudget(companionID) }
+        case .selfChange?:
+            button("Approve", primary: true) { await model.resolveSelfChange(companionID, requestID: card.request_id, approve: true) }
+            button("Deny") { await model.resolveSelfChange(companionID, requestID: card.request_id, approve: false) }
         case .blocked?, nil:
             if !card.thread_id.isEmpty { openButton }
         }

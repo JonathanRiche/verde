@@ -247,6 +247,12 @@ pub const Companion = struct {
     /// Preferred brain; empty means "use the new-chat defaults".
     provider: Text(PROVIDER_CAPACITY) = .{},
     model: Text(MODEL_CAPACITY) = .{},
+    /// R3: `minimal`…`max`, or "" for the harness default.
+    effort: Text(32) = .{},
+    /// R3: `standard`, `fast`, or "" for the harness default.
+    speed: Text(16) = .{},
+    /// R5: still in its first-run "getting to know you" setup.
+    setup_pending: bool = false,
     /// The companion's conversation, created by the daemon on create.
     thread_id: Ref = .{},
     orders: Text(ORDERS_CAPACITY) = .{},
@@ -373,6 +379,11 @@ const WireCompanion = struct {
     routines_freely: bool = false,
     needs_you: i64 = 0,
     budget: ?WireBudget = null,
+    /// R3: reasoning effort and speed ("" = harness default).
+    effort: []const u8 = "",
+    speed: []const u8 = "",
+    /// R5: `pending` while the companion's first-run setup talk is open.
+    setup_state: []const u8 = "done",
 };
 
 const WireBudget = struct {
@@ -445,6 +456,9 @@ fn companionFromWire(wire: *const WireCompanion) Companion {
     }
     entry.provider.set(wire.provider);
     entry.model.set(wire.model);
+    entry.effort.set(wire.effort);
+    entry.speed.set(wire.speed);
+    entry.setup_pending = std.mem.eql(u8, wire.setup_state, "pending");
     entry.thread_id.set(wire.thread_id);
     entry.orders.set(wire.orders);
     return entry;

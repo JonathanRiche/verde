@@ -362,7 +362,6 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     .{ .method = "companion.delete", .scope_mask = CHAT_WRITE },
     .{ .method = "companion.set_active", .scope_mask = CHAT_WRITE },
     .{ .method = "companion.new_conversation", .scope_mask = CHAT_WRITE },
-    .{ .method = "companion.budget.extend", .scope_mask = CHAT_WRITE },
     .{ .method = "companion.memory.write", .scope_mask = CHAT_WRITE },
     .{ .method = "companion.memory.undo", .scope_mask = CHAT_WRITE },
     .{ .method = "companion.memory.remember", .scope_mask = CHAT_WRITE },
@@ -373,6 +372,14 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     .{ .method = "companion.access.request", .scope_mask = CHAT_WRITE },
     .{ .method = "companion.access.resolve", .scope_mask = CHAT_WRITE },
     .{ .method = "companion.ask", .scope_mask = CHAT_WRITE },
+    // Companion self-modification (contract R5).
+    .{ .method = "companion.self.update_soul", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.self.update_user", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.self.update_profile", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.self.set_autonomy", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.self.set_scope", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.self.finish_setup", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.self_change.resolve", .scope_mask = CHAT_WRITE },
     // Moves a companion's conversation to another provider with a handoff.
     .{ .method = "companion.brain.switch", .scope_mask = CHAT_WRITE },
     .{ .method = "schedule.create", .scope_mask = CHAT_WRITE },

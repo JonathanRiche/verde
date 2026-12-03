@@ -1910,11 +1910,11 @@ enum Event: Codable {
     case `companion_memory_refresh`(EventCompanionMemoryRefresh)
     case `companion_needs_you_refresh`(EventCompanionNeedsYouRefresh)
     case `companion_crew_index_refresh`(EventCompanionCrewIndexRefresh)
-    case `companion_budget_extend`(EventCompanionBudgetExtend)
     case `companion_memory_write`(EventCompanionMemoryWrite)
     case `companion_memory_undo`(EventCompanionMemoryUndo)
     case `companion_routine_resolve`(EventCompanionRoutineResolve)
     case `companion_access_resolve`(EventCompanionAccessResolve)
+    case `companion_self_change_resolve`(EventCompanionSelfChangeResolve)
     case `companion_ask`(EventCompanionAsk)
     case `voice_providers_refresh`(EventVoiceProvidersRefresh)
     case `voice_provider_configure`(EventVoiceProviderConfigure)
@@ -2024,11 +2024,11 @@ enum Event: Codable {
         case "companion_memory_refresh": self = .`companion_memory_refresh`(try EventCompanionMemoryRefresh(from: decoder))
         case "companion_needs_you_refresh": self = .`companion_needs_you_refresh`(try EventCompanionNeedsYouRefresh(from: decoder))
         case "companion_crew_index_refresh": self = .`companion_crew_index_refresh`(try EventCompanionCrewIndexRefresh(from: decoder))
-        case "companion_budget_extend": self = .`companion_budget_extend`(try EventCompanionBudgetExtend(from: decoder))
         case "companion_memory_write": self = .`companion_memory_write`(try EventCompanionMemoryWrite(from: decoder))
         case "companion_memory_undo": self = .`companion_memory_undo`(try EventCompanionMemoryUndo(from: decoder))
         case "companion_routine_resolve": self = .`companion_routine_resolve`(try EventCompanionRoutineResolve(from: decoder))
         case "companion_access_resolve": self = .`companion_access_resolve`(try EventCompanionAccessResolve(from: decoder))
+        case "companion_self_change_resolve": self = .`companion_self_change_resolve`(try EventCompanionSelfChangeResolve(from: decoder))
         case "companion_ask": self = .`companion_ask`(try EventCompanionAsk(from: decoder))
         case "voice_providers_refresh": self = .`voice_providers_refresh`(try EventVoiceProvidersRefresh(from: decoder))
         case "voice_provider_configure": self = .`voice_provider_configure`(try EventVoiceProviderConfigure(from: decoder))
@@ -2139,11 +2139,11 @@ enum Event: Codable {
         case .`companion_memory_refresh`(let value): try value.encode(to: encoder)
         case .`companion_needs_you_refresh`(let value): try value.encode(to: encoder)
         case .`companion_crew_index_refresh`(let value): try value.encode(to: encoder)
-        case .`companion_budget_extend`(let value): try value.encode(to: encoder)
         case .`companion_memory_write`(let value): try value.encode(to: encoder)
         case .`companion_memory_undo`(let value): try value.encode(to: encoder)
         case .`companion_routine_resolve`(let value): try value.encode(to: encoder)
         case .`companion_access_resolve`(let value): try value.encode(to: encoder)
+        case .`companion_self_change_resolve`(let value): try value.encode(to: encoder)
         case .`companion_ask`(let value): try value.encode(to: encoder)
         case .`voice_providers_refresh`(let value): try value.encode(to: encoder)
         case .`voice_provider_configure`(let value): try value.encode(to: encoder)
@@ -5660,6 +5660,8 @@ struct EventCompanionCreate: Codable {
     var `provider`: String
     var `model`: String
     var `orders`: String? = nil
+    var `effort`: String? = nil
+    var `speed`: String? = nil
 }
 
 extension EventCompanionCreate {
@@ -5676,6 +5678,8 @@ extension EventCompanionCreate {
         case `provider`
         case `model`
         case `orders`
+        case `effort`
+        case `speed`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -5703,6 +5707,12 @@ extension EventCompanionCreate {
         if !c.contains(.`orders`) { self.`orders` = nil } else {
         self.`orders` = try c.decodeIfPresent(String.self, forKey: .`orders`)
         }
+        if !c.contains(.`effort`) { self.`effort` = nil } else {
+        self.`effort` = try c.decodeIfPresent(String.self, forKey: .`effort`)
+        }
+        if !c.contains(.`speed`) { self.`speed` = nil } else {
+        self.`speed` = try c.decodeIfPresent(String.self, forKey: .`speed`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -5718,6 +5728,8 @@ extension EventCompanionCreate {
         try c.encode(self.`provider`, forKey: .`provider`)
         try c.encode(self.`model`, forKey: .`model`)
         try c.encode(self.`orders`, forKey: .`orders`)
+        try c.encode(self.`effort`, forKey: .`effort`)
+        try c.encode(self.`speed`, forKey: .`speed`)
         var tag = encoder.container(keyedBy: ModelDiscriminator.self)
         try tag.encode("companion_create", forKey: .type)
     }
@@ -5742,8 +5754,9 @@ struct EventCompanionUpdate: Codable {
     var `orders`: String? = nil
     var `sort_index`: Int64? = nil
     var `lead`: Bool? = nil
-    var `budget_limit`: Int64? = nil
     var `routines_freely`: Bool? = nil
+    var `effort`: String? = nil
+    var `speed`: String? = nil
 }
 
 extension EventCompanionUpdate {
@@ -5766,8 +5779,9 @@ extension EventCompanionUpdate {
         case `orders`
         case `sort_index`
         case `lead`
-        case `budget_limit`
         case `routines_freely`
+        case `effort`
+        case `speed`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -5817,11 +5831,14 @@ extension EventCompanionUpdate {
         if !c.contains(.`lead`) { self.`lead` = nil } else {
         self.`lead` = try c.decodeIfPresent(Bool.self, forKey: .`lead`)
         }
-        if !c.contains(.`budget_limit`) { self.`budget_limit` = nil } else {
-        self.`budget_limit` = try c.decodeIfPresent(Int64.self, forKey: .`budget_limit`)
-        }
         if !c.contains(.`routines_freely`) { self.`routines_freely` = nil } else {
         self.`routines_freely` = try c.decodeIfPresent(Bool.self, forKey: .`routines_freely`)
+        }
+        if !c.contains(.`effort`) { self.`effort` = nil } else {
+        self.`effort` = try c.decodeIfPresent(String.self, forKey: .`effort`)
+        }
+        if !c.contains(.`speed`) { self.`speed` = nil } else {
+        self.`speed` = try c.decodeIfPresent(String.self, forKey: .`speed`)
         }
     }
     func encode(to encoder: Encoder) throws {
@@ -5844,8 +5861,9 @@ extension EventCompanionUpdate {
         try c.encode(self.`orders`, forKey: .`orders`)
         try c.encode(self.`sort_index`, forKey: .`sort_index`)
         try c.encode(self.`lead`, forKey: .`lead`)
-        try c.encode(self.`budget_limit`, forKey: .`budget_limit`)
         try c.encode(self.`routines_freely`, forKey: .`routines_freely`)
+        try c.encode(self.`effort`, forKey: .`effort`)
+        try c.encode(self.`speed`, forKey: .`speed`)
         var tag = encoder.container(keyedBy: ModelDiscriminator.self)
         try tag.encode("companion_update", forKey: .type)
     }
@@ -6127,50 +6145,6 @@ extension EventCompanionCrewIndexRefresh {
     }
 }
 
-struct EventCompanionBudgetExtend: Codable {
-    var `api_version`: UInt32 = 1
-    var `now_ms`: Int64
-    var `wall_time_ms`: Int64
-    var `intent_id`: String
-    var `id`: String
-    var `amount`: Int64? = nil
-}
-
-extension EventCompanionBudgetExtend {
-    private enum CodingKeys: String, CodingKey {
-        case `api_version`
-        case `now_ms`
-        case `wall_time_ms`
-        case `intent_id`
-        case `id`
-        case `amount`
-    }
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
-        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
-        }
-        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
-        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
-        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
-        self.`id` = try c.decode(String.self, forKey: .`id`)
-        if !c.contains(.`amount`) { self.`amount` = nil } else {
-        self.`amount` = try c.decodeIfPresent(Int64.self, forKey: .`amount`)
-        }
-    }
-    func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(self.`api_version`, forKey: .`api_version`)
-        try c.encode(self.`now_ms`, forKey: .`now_ms`)
-        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
-        try c.encode(self.`intent_id`, forKey: .`intent_id`)
-        try c.encode(self.`id`, forKey: .`id`)
-        try c.encode(self.`amount`, forKey: .`amount`)
-        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
-        try tag.encode("companion_budget_extend", forKey: .type)
-    }
-}
-
 struct EventCompanionMemoryWrite: Codable {
     var `api_version`: UInt32 = 1
     var `now_ms`: Int64
@@ -6348,6 +6322,52 @@ extension EventCompanionAccessResolve {
         try c.encode(self.`action`, forKey: .`action`)
         var tag = encoder.container(keyedBy: ModelDiscriminator.self)
         try tag.encode("companion_access_resolve", forKey: .type)
+    }
+}
+
+struct EventCompanionSelfChangeResolve: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `id`: String
+    var `request_id`: String
+    var `approve`: Bool
+}
+
+extension EventCompanionSelfChangeResolve {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `id`
+        case `request_id`
+        case `approve`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`id` = try c.decode(String.self, forKey: .`id`)
+        self.`request_id` = try c.decode(String.self, forKey: .`request_id`)
+        self.`approve` = try c.decode(Bool.self, forKey: .`approve`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`id`, forKey: .`id`)
+        try c.encode(self.`request_id`, forKey: .`request_id`)
+        try c.encode(self.`approve`, forKey: .`approve`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("companion_self_change_resolve", forKey: .type)
     }
 }
 
@@ -6701,6 +6721,8 @@ struct EventCompanionBrainSwitch: Codable {
     var `companion_id`: String? = nil
     var `provider`: String
     var `model`: String
+    var `effort`: String? = nil
+    var `speed`: String? = nil
     var `brief`: Bool? = nil
 }
 
@@ -6713,6 +6735,8 @@ extension EventCompanionBrainSwitch {
         case `companion_id`
         case `provider`
         case `model`
+        case `effort`
+        case `speed`
         case `brief`
     }
     init(from decoder: Decoder) throws {
@@ -6728,6 +6752,12 @@ extension EventCompanionBrainSwitch {
         }
         self.`provider` = try c.decode(String.self, forKey: .`provider`)
         self.`model` = try c.decode(String.self, forKey: .`model`)
+        if !c.contains(.`effort`) { self.`effort` = nil } else {
+        self.`effort` = try c.decodeIfPresent(String.self, forKey: .`effort`)
+        }
+        if !c.contains(.`speed`) { self.`speed` = nil } else {
+        self.`speed` = try c.decodeIfPresent(String.self, forKey: .`speed`)
+        }
         if !c.contains(.`brief`) { self.`brief` = nil } else {
         self.`brief` = try c.decodeIfPresent(Bool.self, forKey: .`brief`)
         }
@@ -6741,6 +6771,8 @@ extension EventCompanionBrainSwitch {
         try c.encode(self.`companion_id`, forKey: .`companion_id`)
         try c.encode(self.`provider`, forKey: .`provider`)
         try c.encode(self.`model`, forKey: .`model`)
+        try c.encode(self.`effort`, forKey: .`effort`)
+        try c.encode(self.`speed`, forKey: .`speed`)
         try c.encode(self.`brief`, forKey: .`brief`)
         var tag = encoder.container(keyedBy: ModelDiscriminator.self)
         try tag.encode("companion_brain_switch", forKey: .type)
@@ -12399,48 +12431,9 @@ enum CompanionKeyRole: String, Codable {
     case `danger`
 }
 
-struct CompanionBudget: Codable {
-    var `used`: Int64 = 0
-    var `limit`: Int64 = 20
-    var `extra_today`: Int64 = 0
-    var `day`: String = ""
-    var `paused`: Bool = false
-}
-
-extension CompanionBudget {
-    private enum CodingKeys: String, CodingKey {
-        case `used`
-        case `limit`
-        case `extra_today`
-        case `day`
-        case `paused`
-    }
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        if !c.contains(.`used`) { self.`used` = 0 } else {
-        self.`used` = try c.decode(Int64.self, forKey: .`used`)
-        }
-        if !c.contains(.`limit`) { self.`limit` = 20 } else {
-        self.`limit` = try c.decode(Int64.self, forKey: .`limit`)
-        }
-        if !c.contains(.`extra_today`) { self.`extra_today` = 0 } else {
-        self.`extra_today` = try c.decode(Int64.self, forKey: .`extra_today`)
-        }
-        if !c.contains(.`day`) { self.`day` = "" } else {
-        self.`day` = try c.decode(String.self, forKey: .`day`)
-        }
-        if !c.contains(.`paused`) { self.`paused` = false } else {
-        self.`paused` = try c.decode(Bool.self, forKey: .`paused`)
-        }
-    }
-    func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(self.`used`, forKey: .`used`)
-        try c.encode(self.`limit`, forKey: .`limit`)
-        try c.encode(self.`extra_today`, forKey: .`extra_today`)
-        try c.encode(self.`day`, forKey: .`day`)
-        try c.encode(self.`paused`, forKey: .`paused`)
-    }
+enum CompanionSetupState: String, Codable {
+    case `pending`
+    case `done`
 }
 
 struct CompanionEntry: Codable {
@@ -12461,9 +12454,11 @@ struct CompanionEntry: Codable {
     var `created_at_ms`: Int64 = 0
     var `updated_at_ms`: Int64 = 0
     var `lead`: Bool = false
-    var `budget`: CompanionBudget = CompanionBudget(`used`: 0, `limit`: 20, `extra_today`: 0, `day`: "", `paused`: false)
     var `needs_you`: Int64 = 0
     var `routines_freely`: Bool = false
+    var `effort`: String = ""
+    var `speed`: String = ""
+    var `setup_state`: CompanionSetupState = .`done`
 }
 
 extension CompanionEntry {
@@ -12485,9 +12480,11 @@ extension CompanionEntry {
         case `created_at_ms`
         case `updated_at_ms`
         case `lead`
-        case `budget`
         case `needs_you`
         case `routines_freely`
+        case `effort`
+        case `speed`
+        case `setup_state`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -12540,14 +12537,20 @@ extension CompanionEntry {
         if !c.contains(.`lead`) { self.`lead` = false } else {
         self.`lead` = try c.decode(Bool.self, forKey: .`lead`)
         }
-        if !c.contains(.`budget`) { self.`budget` = CompanionBudget(`used`: 0, `limit`: 20, `extra_today`: 0, `day`: "", `paused`: false) } else {
-        self.`budget` = try c.decode(CompanionBudget.self, forKey: .`budget`)
-        }
         if !c.contains(.`needs_you`) { self.`needs_you` = 0 } else {
         self.`needs_you` = try c.decode(Int64.self, forKey: .`needs_you`)
         }
         if !c.contains(.`routines_freely`) { self.`routines_freely` = false } else {
         self.`routines_freely` = try c.decode(Bool.self, forKey: .`routines_freely`)
+        }
+        if !c.contains(.`effort`) { self.`effort` = "" } else {
+        self.`effort` = try c.decode(String.self, forKey: .`effort`)
+        }
+        if !c.contains(.`speed`) { self.`speed` = "" } else {
+        self.`speed` = try c.decode(String.self, forKey: .`speed`)
+        }
+        if !c.contains(.`setup_state`) { self.`setup_state` = .`done` } else {
+        self.`setup_state` = try c.decode(CompanionSetupState.self, forKey: .`setup_state`)
         }
     }
     func encode(to encoder: Encoder) throws {
@@ -12569,9 +12572,11 @@ extension CompanionEntry {
         try c.encode(self.`created_at_ms`, forKey: .`created_at_ms`)
         try c.encode(self.`updated_at_ms`, forKey: .`updated_at_ms`)
         try c.encode(self.`lead`, forKey: .`lead`)
-        try c.encode(self.`budget`, forKey: .`budget`)
         try c.encode(self.`needs_you`, forKey: .`needs_you`)
         try c.encode(self.`routines_freely`, forKey: .`routines_freely`)
+        try c.encode(self.`effort`, forKey: .`effort`)
+        try c.encode(self.`speed`, forKey: .`speed`)
+        try c.encode(self.`setup_state`, forKey: .`setup_state`)
     }
 }
 
@@ -13378,9 +13383,6 @@ struct CompanionNeedsYouCard: Codable {
     var `prompt`: String = ""
     var `workspace_label`: String = ""
     var `reason`: String = ""
-    var `used`: Int64 = 0
-    var `limit`: Int64 = 0
-    var `paused`: Bool = false
     var `created_at_ms`: Int64 = 0
     var `detail_json`: String = "{}"
 }
@@ -13403,9 +13405,6 @@ extension CompanionNeedsYouCard {
         case `prompt`
         case `workspace_label`
         case `reason`
-        case `used`
-        case `limit`
-        case `paused`
         case `created_at_ms`
         case `detail_json`
     }
@@ -13457,15 +13456,6 @@ extension CompanionNeedsYouCard {
         if !c.contains(.`reason`) { self.`reason` = "" } else {
         self.`reason` = try c.decode(String.self, forKey: .`reason`)
         }
-        if !c.contains(.`used`) { self.`used` = 0 } else {
-        self.`used` = try c.decode(Int64.self, forKey: .`used`)
-        }
-        if !c.contains(.`limit`) { self.`limit` = 0 } else {
-        self.`limit` = try c.decode(Int64.self, forKey: .`limit`)
-        }
-        if !c.contains(.`paused`) { self.`paused` = false } else {
-        self.`paused` = try c.decode(Bool.self, forKey: .`paused`)
-        }
         if !c.contains(.`created_at_ms`) { self.`created_at_ms` = 0 } else {
         self.`created_at_ms` = try c.decode(Int64.self, forKey: .`created_at_ms`)
         }
@@ -13491,9 +13481,6 @@ extension CompanionNeedsYouCard {
         try c.encode(self.`prompt`, forKey: .`prompt`)
         try c.encode(self.`workspace_label`, forKey: .`workspace_label`)
         try c.encode(self.`reason`, forKey: .`reason`)
-        try c.encode(self.`used`, forKey: .`used`)
-        try c.encode(self.`limit`, forKey: .`limit`)
-        try c.encode(self.`paused`, forKey: .`paused`)
         try c.encode(self.`created_at_ms`, forKey: .`created_at_ms`)
         try c.encode(self.`detail_json`, forKey: .`detail_json`)
     }

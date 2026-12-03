@@ -31,7 +31,7 @@ const profiler = @import("../runtime/profiler.zig");
 
 pub const MAX_EXTRAS: usize = 64;
 
-pub const Kind = enum { crew, remembered, approval };
+pub const Kind = enum { crew, remembered, approval, self_tool };
 
 pub const Extra = struct {
     /// The item sits after this message's row.
@@ -51,7 +51,7 @@ const MAX_W_CSS: f32 = 680.0;
 pub fn height(kind: Kind) f32 {
     return theme.scaledUi(switch (kind) {
         .crew => CREW_H_CSS,
-        .remembered => REMEMBERED_H_CSS,
+        .remembered, .self_tool => REMEMBERED_H_CSS,
         .approval => APPROVAL_H_CSS,
     });
 }
@@ -92,8 +92,10 @@ pub fn buildExtras(
     for (messages, 0..) |message, index| {
         if (count == out.len) break;
         const failed = if (message.tool_call_status) |status| status == .failed else false;
-        if (composer_mentions.parseRemembered(message.role == .system, message.author, message.body, failed) == null) continue;
-        out[count] = .{ .anchor = index, .kind = .remembered, .time = message.updated_at_ms orelse 0, .ref = index };
+        const remembered = composer_mentions.parseRemembered(message.role == .system, message.author, message.body, failed) != null;
+        const self_tool = !remembered and composer_mentions.parseSelfTool(message.role == .system, message.author, message.body, failed) != null;
+        if (!remembered and !self_tool) continue;
+        out[count] = .{ .anchor = index, .kind = if (remembered) .remembered else .self_tool, .time = message.updated_at_ms orelse 0, .ref = index };
         count += 1;
     }
     for (crew, 0..) |*entry, index| {
@@ -114,8 +116,10 @@ pub fn buildExtras(
     std.mem.sort(Extra, out[0..count], {}, struct {
         fn less(_: void, a: Extra, b: Extra) bool {
             if (a.anchor != b.anchor) return a.anchor < b.anchor;
-            // A remember row's chip comes right after it, before timed cards.
-            if ((a.kind == .remembered) != (b.kind == .remembered)) return a.kind == .remembered;
+            // A tool row's chip comes right after it, before timed cards.
+            const a_row = a.kind == .remembered or a.kind == .self_tool;
+            const b_row = b.kind == .remembered or b.kind == .self_tool;
+            if (a_row != b_row) return a_row;
             return a.time < b.time;
         }
     }.less);
@@ -228,7 +232,41 @@ pub fn renderItem(state: *runtime.AppState, extra: Extra, extra_index: usize, re
         .crew => renderCrew(state, extra, rect, clip, visible, live),
         .remembered => renderRemembered(state, extra, extra_index, rect, clip, visible, live),
         .approval => renderApproval(state, extra, extra_index, rect, clip, visible, live),
+        .self_tool => renderSelfTool(state, extra, extra_index, rect, clip, visible, live),
     }
+}
+
+/// R5 "✏️ Updated personality" / "✏️ Renamed to X" / "✅ Setup done": a
+/// chip that opens the Memory tab (or Edit for a new look).
+fn renderSelfTool(state: *runtime.AppState, extra: Extra, extra_index: usize, rect: palette.Rect, clip: palette.Rect, visible: bool, live: bool) void {
+    if (state.project_controller.projects.items.len == 0) return;
+    const messages = state.currentThread().messages.items;
+    if (extra.ref >= messages.len) return;
+    const message = messages[extra.ref];
+    const call = composer_mentions.parseSelfTool(true, message.author, message.body, false) orelse return;
+    const chip_label = selfToolLabel(state, call);
+    const font = theme.scaledUi(13.0);
+    const chip = snap(.{ .x = rect.x, .y = rect.y, .w = @min(textWidth(font, chip_label) + theme.scaledUi(28.0), rect.w), .h = rect.h });
+    companion_chat_bits.registerHit(.{ .rect = chip, .kind = .self_tool, .index = extra_index, .live = live, .clip = clip });
+    if (!visible) return;
+    const hovered = contains(intersect(chip, clip), state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y);
+    panelClipped(state, chip, theme.mix(theme.background(), theme.accent(), if (hovered) 0.16 else 0.1), theme.mix(theme.background(), theme.accent(), 0.3), chip.h * 0.5, clip);
+    label(state, .{ .x = chip.x + theme.scaledUi(14.0), .y = chip.y + (chip.h - font * 1.4) * 0.5, .w = chip.w - theme.scaledUi(20.0), .h = font * 1.4 }, chip_label, if (hovered) theme.COLOR_WHITE else theme.mix(theme.COLOR_WHITE, theme.COLOR_TEXT_MUTED, 0.2), font, clip);
+}
+
+pub fn selfToolLabel(state: *runtime.AppState, call: composer_mentions.SelfToolCall) []const u8 {
+    const arena = state.palette_frame_text_arena.allocator();
+    const name = state.companion_roster.entries[companionIndex(state)].name.slice();
+    return switch (call.tool) {
+        .soul => "✏️ Updated personality",
+        .user => std.fmt.allocPrint(arena, "✏️ Updated what {s} knows about you", .{name}) catch "✏️ Updated what it knows about you",
+        .rename => blk: {
+            var buf: [96]u8 = undefined;
+            break :blk std.fmt.allocPrint(arena, "✏️ Renamed to {s}", .{composer_mentions.unescapeInto(call.name, &buf)}) catch "✏️ Renamed";
+        },
+        .look => "✏️ Changed look",
+        .finish => "✅ Setup done",
+    };
 }
 
 fn companionIndex(_: *runtime.AppState) usize {
@@ -414,6 +452,20 @@ pub fn activate(state: *runtime.AppState, kind: companion_chat_bits.HitKind, ind
                 else => .open,
             };
             composer_mentions.runCardAction(state, cache.extras[index].ref, action);
+        },
+        .self_tool => {
+            if (index >= cache.count or cache.extras[index].kind != .self_tool or state.project_controller.projects.items.len == 0) return;
+            const messages = state.currentThread().messages.items;
+            const ref = cache.extras[index].ref;
+            if (ref >= messages.len) return;
+            const call = composer_mentions.parseSelfTool(true, messages[ref].author, messages[ref].body, false) orelse return;
+            // A new look opens Edit; everything else is in the Memory tab.
+            if (call.tool == .look) {
+                companion_ui.openEditSheet(state);
+            } else {
+                companion_ui.openFullView(state, companionIndex(state), .memory);
+                state.requestCompanionReads();
+            }
         },
         else => {},
     }
@@ -640,4 +692,69 @@ test "companion transcript items: buttons dispatch, text is selectable, keyboard
     beginFrame(column);
     renderBlock(&state, extrasFor(&state, thread), 0, 1, column, 400.0, clip, true);
     for (companion_chat_bits.chipHits()) |hit| try testing.expect(hit.kind != .undo);
+}
+
+test "self tool rows get their chip right after them" {
+    composer_mentions.reset();
+    defer composer_mentions.reset();
+    const messages = [_]TestMessage{
+        .{ .role = .assistant, .author = "Juniper", .body = "Nice to meet you." },
+        .{ .role = .system, .author = "verde · update_soul", .body = "{\"append\":\"calm and concise\"}" },
+        .{ .role = .system, .author = "verde · finish_setup", .body = "{\"summary\":\"done\"}", .tool_call_status = .failed },
+    };
+    var out: [MAX_EXTRAS]Extra = undefined;
+    const count = buildExtras(&messages, "cmp_j", "thr_j", &.{}, &.{}, &out);
+    // The failed finish_setup call gets no chip.
+    try testing.expectEqual(@as(usize, 1), count);
+    try testing.expectEqual(Kind.self_tool, out[0].kind);
+    try testing.expectEqual(@as(usize, 1), out[0].anchor);
+}
+
+test "companion composer: no project chip, Message <Name> placeholder, brain changes saved to the companion" {
+    const storage_mod = @import("../state/storage.zig");
+    const app_config = @import("../app/config.zig");
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, app_config.AppConfig{ .companion_enabled = true }, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    for (state.project_controller.projects.items) |*project| project.deinit(allocator);
+    state.project_controller.projects.clearRetainingCapacity();
+    try state.project_controller.projects.append(allocator, try runtime.Project.init(allocator, companion_roster.HOME_WORKSPACE_ID, "Companions", "/tmp/companions", 0));
+    state.project_controller.selected_index = 0;
+    const thread = state.currentThreadMutable();
+    const roster = &state.companion_roster;
+    roster.loaded = true;
+    roster.count = 1;
+    roster.entries[0].id.set("cmp_j");
+    roster.entries[0].name.set("Juniper");
+    roster.entries[0].home_workspace_id.set(companion_roster.HOME_WORKSPACE_ID);
+    roster.entries[0].thread_id.set(thread.local_thread_id);
+
+    state.syncPaletteComposerControls();
+    try testing.expectEqual(false, state.composer_controller.composer.showDirectoryToggle());
+    try testing.expectEqualStrings("Message Juniper… (@ a workspace, chat or companion)", state.composer_controller.composer.placeholder_buffer.items);
+
+    // A composer change of effort and Fast on a Codex companion thread.
+    thread.provider = .codex;
+    thread.reasoning_effort = .high;
+    thread.fast_mode = .on;
+    state.persistCompanionThreadBrain(companion_roster.HOME_WORKSPACE_ID, thread);
+    try testing.expectEqualStrings("high", roster.entries[0].effort.slice());
+    try testing.expectEqualStrings("fast", roster.entries[0].speed.slice());
+    // The update went straight out (the sync pumps at once).
+    const params = if (state.companion_sync.job) |job| job.params_json else state.companion_sync.queue[0].params_json;
+    try testing.expect(std.mem.indexOf(u8, params, "\"effort\":\"high\"") != null);
+    try testing.expect(std.mem.indexOf(u8, params, "\"speed\":\"fast\"") != null);
+    // Unchanged: nothing more is sent.
+    const before = state.companion_sync.queue_len;
+    state.persistCompanionThreadBrain(companion_roster.HOME_WORKSPACE_ID, thread);
+    try testing.expectEqual(before, state.companion_sync.queue_len);
 }

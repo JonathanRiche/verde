@@ -353,7 +353,7 @@ struct ScheduleForm: View {
         if case .edit(let entry) = subject { return entry }
         return nil
     }
-    private var workspaces: [Workspace] { (browse.state.workspaces?.items ?? []).filter(\.open) }
+    private var workspaces: [Workspace] { listedWorkspaces(browse.state.workspaces?.items ?? []).filter(\.open) }
     /// The new-chat catalog for the chosen workspace.
     private var catalog: ManageNewChat? {
         guard let chat = manage?.view?.new_chat, chat.workspace_id == draft.workspaceID else { return nil }

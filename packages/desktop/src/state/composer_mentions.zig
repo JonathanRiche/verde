@@ -24,6 +24,7 @@ pub const METHOD_NEEDS_YOU_LIST = "companion.needs_you.list";
 pub const METHOD_CREW_LIST = "companion.crew.list";
 pub const METHOD_ACTIVITY_LIST = "companion.activity.list";
 pub const METHOD_MEMORY_UNDO = "companion.memory.undo";
+pub const METHOD_SELF_CHANGE_RESOLVE = "companion.self_change.resolve";
 
 pub const MAX_CANDIDATES: usize = companion_roster.MAX_COMPANIONS;
 pub const MAX_ASKED: usize = 24;
@@ -303,7 +304,7 @@ pub fn askedFrom(workspace_id: []const u8, thread_id: []const u8, out: [][]const
 
 // ---- Needs-you cards ---------------------------------------------------------------
 
-pub const CardKind = enum { approval, routine_proposal, workspace_request, budget, blocked, other };
+pub const CardKind = enum { approval, routine_proposal, workspace_request, budget, blocked, self_change, other };
 
 /// One `companion.needs_you.list {}` card with every field its actions use.
 pub const Card = struct {
@@ -355,7 +356,8 @@ pub fn cardActions(kind: CardKind) []const CardAction {
         .approval => &.{ .approve, .deny, .open },
         .routine_proposal => &.{ .approve, .deny },
         .workspace_request => &.{ .allow_once, .add, .deny },
-        .budget => &.{.extend},
+        .budget => &.{},
+        .self_change => &.{ .approve, .deny },
         .blocked => &.{.open},
         .other => &.{},
     };
@@ -394,6 +396,11 @@ pub fn cardRequestAlloc(allocator: std.mem.Allocator, card: *const Card, action:
         .budget => .{ .kind = .budget_extend, .method = METHOD_BUDGET_EXTEND, .params_json = try std.json.Stringify.valueAlloc(allocator, .{
             .id = companion_id,
             .amount = @as(u32, 10),
+        }, .{}) },
+        .self_change => .{ .kind = .self_change_resolve, .method = METHOD_SELF_CHANGE_RESOLVE, .params_json = try std.json.Stringify.valueAlloc(allocator, .{
+            .id = companion_id,
+            .request_id = if (card.request_id.len > 0) card.request_id.slice() else card.id.slice(),
+            .approve = action == .approve,
         }, .{}) },
         .blocked, .other => null,
     };
@@ -472,6 +479,8 @@ pub fn applyCardsJson(allocator: std.mem.Allocator, json: []const u8) void {
         if (item != .object or session.card_count == MAX_CARDS) continue;
         const object = item.object;
         var card: Card = .{ .kind = std.meta.stringToEnum(CardKind, jsonString(object, "kind")) orelse .other };
+        // R4: no daily budget UI on desktop.
+        if (card.kind == .budget) continue;
         inline for (.{ "id", "companion_id", "title", "summary", "workspace_id", "thread_id", "turn_id", "call_id", "schedule_id", "request_id", "workspace_label", "reason", "schedule", "prompt" }) |field| {
             @field(card, field).set(jsonString(object, field));
         }
@@ -671,6 +680,36 @@ pub fn parseRemembered(role_is_system: bool, author: []const u8, body: []const u
     return .{ .memory_id = memory_id, .text = jsonStringField(body, "text") orelse "", .topic = jsonStringField(body, "topic") orelse "" };
 }
 
+/// R5 self tools a companion calls on its own thread.
+pub const SelfTool = enum { soul, user, rename, look, finish };
+
+pub const SelfToolCall = struct {
+    tool: SelfTool,
+    /// New name for `rename` (still JSON-escaped).
+    name: []const u8 = "",
+};
+
+/// Recognizes a self tool row (`update_soul`, `update_user`,
+/// `update_profile`, `finish_setup`) the way `parseRemembered` does.
+pub fn parseSelfTool(role_is_system: bool, author: []const u8, body: []const u8, failed: bool) ?SelfToolCall {
+    if (!role_is_system or failed) return null;
+    const head = body[0..@min(body.len, 200)];
+    const names = [_]struct { token: []const u8, tool: SelfTool }{
+        .{ .token = "update_soul", .tool = .soul },
+        .{ .token = "update_user", .tool = .user },
+        .{ .token = "update_profile", .tool = .look },
+        .{ .token = "finish_setup", .tool = .finish },
+    };
+    for (names) |entry| {
+        if (std.ascii.indexOfIgnoreCase(author, entry.token) == null and std.ascii.indexOfIgnoreCase(head, entry.token) == null) continue;
+        if (entry.tool == .look) {
+            if (jsonStringField(body, "name")) |name| if (name.len > 0) return .{ .tool = .rename, .name = name };
+        }
+        return .{ .tool = entry.tool };
+    }
+    return null;
+}
+
 /// The raw (still escaped) string value of the first `"key": "…"` in `body`.
 fn jsonStringField(body: []const u8, key: []const u8) ?[]const u8 {
     var search: usize = 0;
@@ -754,7 +793,7 @@ pub fn undoRemember(state: anytype, companion_id: []const u8, memory_id: []const
 
 // ---- RPC runner ---------------------------------------------------------------------
 
-pub const JobKind = enum { ask, approve, routine_resolve, access_resolve, budget_extend, needs_list, crew_list, activity_list, memory_undo };
+pub const JobKind = enum { ask, approve, routine_resolve, access_resolve, budget_extend, self_change_resolve, needs_list, crew_list, activity_list, memory_undo };
 
 fn methodFor(kind: JobKind) []const u8 {
     return switch (kind) {
@@ -763,6 +802,7 @@ fn methodFor(kind: JobKind) []const u8 {
         .routine_resolve => METHOD_ROUTINE_RESOLVE,
         .access_resolve => METHOD_ACCESS_RESOLVE,
         .budget_extend => METHOD_BUDGET_EXTEND,
+        .self_change_resolve => METHOD_SELF_CHANGE_RESOLVE,
         .needs_list => METHOD_NEEDS_YOU_LIST,
         .crew_list => METHOD_CREW_LIST,
         .activity_list => METHOD_ACTIVITY_LIST,
@@ -994,7 +1034,7 @@ pub fn poll(state: anytype) void {
                 var buf: [160]u8 = undefined;
                 state.setSidebarNotice(std.fmt.bufPrint(&buf, "Could not undo that memory{s}{s}.", .{ if (code.len > 0) ": " else "", code }) catch "Could not undo that memory.");
             },
-            .approve, .routine_resolve, .access_resolve, .budget_extend => {
+            .approve, .routine_resolve, .access_resolve, .budget_extend, .self_change_resolve => {
                 if (!ok) {
                     var buf: [160]u8 = undefined;
                     state.setSidebarNotice(std.fmt.bufPrint(&buf, "That action did not go through{s}{s}.", .{ if (code.len > 0) ": " else "", code }) catch "That action did not go through.");
@@ -1129,11 +1169,13 @@ test "Needs-you card actions map to their daemon requests" {
         \\ {"kind":"routine_proposal","id":"c2","companion_id":"cmp_j","schedule_id":"sch_1","schedule":"0 9 * * 1-5","prompt":"check CI"},
         \\ {"kind":"workspace_request","id":"c3","companion_id":"cmp_j","request_id":"req_1","workspace_id":"ws_m","workspace_label":"verde-mobile","reason":"bump"},
         \\ {"kind":"budget","id":"c4","companion_id":"cmp_o","used":17,"limit":20,"paused":false},
-        \\ {"kind":"blocked","id":"c5","companion_id":"cmp_o","workspace_id":"ws","thread_id":"t2"}
+        \\ {"kind":"blocked","id":"c5","companion_id":"cmp_o","workspace_id":"ws","thread_id":"t2"},
+        \\ {"kind":"self_change","id":"sc_1","companion_id":"cmp_o","title":"Otto wants to become Autonomous","reason":"routines"}
         \\]}
     );
+    // Budget cards are dropped (R4).
     try std.testing.expectEqual(@as(usize, 5), cards().len);
-    try std.testing.expectEqual(@as(u32, 17), cards()[3].used);
+    for (cards()) |card| try std.testing.expect(card.kind != .budget);
     const Expect = struct { card: usize, action: CardAction, method: ?[]const u8, json: []const u8 = "" };
     const cases = [_]Expect{
         .{ .card = 0, .action = .approve, .method = METHOD_APPROVE, .json = "{\"turn_id\":\"turn_9\",\"call_id\":\"call_3\",\"decision\":\"approve\"}" },
@@ -1144,9 +1186,10 @@ test "Needs-you card actions map to their daemon requests" {
         .{ .card = 2, .action = .allow_once, .method = METHOD_ACCESS_RESOLVE, .json = "{\"id\":\"cmp_j\",\"request_id\":\"req_1\",\"action\":\"allow_once\"}" },
         .{ .card = 2, .action = .add, .method = METHOD_ACCESS_RESOLVE, .json = "{\"id\":\"cmp_j\",\"request_id\":\"req_1\",\"action\":\"add\"}" },
         .{ .card = 2, .action = .deny, .method = METHOD_ACCESS_RESOLVE, .json = "{\"id\":\"cmp_j\",\"request_id\":\"req_1\",\"action\":\"deny\"}" },
-        .{ .card = 3, .action = .extend, .method = METHOD_BUDGET_EXTEND, .json = "{\"id\":\"cmp_o\",\"amount\":10}" },
-        .{ .card = 4, .action = .open, .method = null },
-        .{ .card = 4, .action = .approve, .method = null },
+        .{ .card = 3, .action = .open, .method = null },
+        .{ .card = 3, .action = .approve, .method = null },
+        .{ .card = 4, .action = .approve, .method = METHOD_SELF_CHANGE_RESOLVE, .json = "{\"id\":\"cmp_o\",\"request_id\":\"sc_1\",\"approve\":true}" },
+        .{ .card = 4, .action = .deny, .method = METHOD_SELF_CHANGE_RESOLVE, .json = "{\"id\":\"cmp_o\",\"request_id\":\"sc_1\",\"approve\":false}" },
     };
     for (cases) |case| {
         const request = try cardRequestAlloc(allocator, &cards()[case.card], case.action);
@@ -1209,4 +1252,16 @@ test "Undo on a Remembered chip calls companion.memory.undo and marks it forgott
     // A second Undo does not resend.
     undoRemember(&state, "cmp_j", "a1b2c3d4e5f60718");
     try std.testing.expectEqual(@as(usize, 1), capturedRequests().len);
+}
+
+test "self tool rows map to their chips" {
+    try std.testing.expectEqual(SelfTool.soul, (parseSelfTool(true, "verde · update_soul", "{\"append\":\"calm\"}", false) orelse return error.TestExpectedEqual).tool);
+    try std.testing.expectEqual(SelfTool.user, (parseSelfTool(true, "Tool", "update_user\n{\"body\":\"x\"}", false) orelse return error.TestExpectedEqual).tool);
+    const rename = parseSelfTool(true, "verde · update_profile", "{\"name\":\"Juno\"}", false) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(SelfTool.rename, rename.tool);
+    try std.testing.expectEqualStrings("Juno", rename.name);
+    try std.testing.expectEqual(SelfTool.look, (parseSelfTool(true, "verde · update_profile", "{\"look\":\"moss\"}", false) orelse return error.TestExpectedEqual).tool);
+    try std.testing.expectEqual(SelfTool.finish, (parseSelfTool(true, "verde · finish_setup", "{}", false) orelse return error.TestExpectedEqual).tool);
+    try std.testing.expect(parseSelfTool(true, "verde · finish_setup", "{}", true) == null);
+    try std.testing.expect(parseSelfTool(true, "Read", "{}", false) == null);
 }

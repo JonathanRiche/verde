@@ -11,6 +11,7 @@ import {
   type PrefixTarget,
   type WebKeybindConfig,
 } from './keybinds'
+import { COMPANIONS_WORKSPACE_ID, selectableWorkspaceId, userWorkspaces } from './companion_ids'
 import { dynamicModelOptions, type DynamicModelRow, type ModelOption } from './models'
 import { writePane } from './pty'
 import { sidePanel } from './side_panel'
@@ -1528,7 +1529,13 @@ export function createAppStore() {
   const [closedWorkspaces, setClosedWorkspaces] = createSignal<Workspace[]>([])
   const [threadsByWorkspace, setThreadsByWorkspace] = createSignal<Record<string, Thread[]>>({})
   const [panesByWorkspace, setPanesByWorkspace] = createSignal<Record<string, LivePane[]>>({})
-  const [workspaceId, setWorkspaceId] = createSignal<string | null>(null)
+  const [workspaceId, setSelectedWorkspaceId] = createSignal<string | null>(null)
+  /// The built-in Companions workspace is never the selected sidebar
+  /// workspace (Revision R3): companions open in their own view instead.
+  const setWorkspaceId = (id: string | null) => {
+    if (id !== null && !selectableWorkspaceId(id)) return
+    setSelectedWorkspaceId(id)
+  }
   const [focusedPaneId, setFocusedPaneId] = createSignal<number | null>(null)
   const [maximizedPaneId, setMaximizedPaneId] = createSignal<number | null>(null)
   const [transcripts, setTranscripts] = createSignal<TranscriptMap>({})
@@ -1628,10 +1635,11 @@ export function createAppStore() {
   // desktop-persisted layout has no pane for them.
   const localThreadIds = new Set<string>()
 
+  const visibleWorkspaces = createMemo(() => userWorkspaces(workspaces()))
   const workspace = createMemo(() => {
     const id = workspaceId()
-    if (id) return workspaces().find((item) => item.workspace_id === id) ?? null
-    return workspaces()[0] ?? null
+    if (id) return visibleWorkspaces().find((item) => item.workspace_id === id) ?? null
+    return visibleWorkspaces()[0] ?? null
   })
   const openPanes = createMemo(() => {
     const id = workspaceId() ?? workspace()?.workspace_id
@@ -1696,6 +1704,7 @@ export function createAppStore() {
   const activePanes = createMemo(() => {
     const rows: LivePane[] = []
     for (const [wsId, panes] of Object.entries(panesByWorkspace())) {
+      if (wsId === COMPANIONS_WORKSPACE_ID) continue
       for (const pane of panes) {
         if (!paneIsActive(pane)) continue
         rows.push({ ...pane, workspace_id: pane.workspace_id || wsId })
@@ -1708,7 +1717,7 @@ export function createAppStore() {
   const sidebarPanes = createMemo(() => {
     const by_workspace = panesByWorkspace()
     const rows: LivePane[] = []
-    for (const item of workspaces()) {
+    for (const item of visibleWorkspaces()) {
       for (const pane of by_workspace[item.workspace_id] ?? []) {
         rows.push(pane.workspace_id ? pane : { ...pane, workspace_id: item.workspace_id })
       }
@@ -1829,7 +1838,7 @@ export function createAppStore() {
       workspace_id: restored?.workspace_id ?? workspaceId(),
       pane_id: restored?.pane_id ?? focusedPaneId(),
       panes_by_workspace: panes,
-      workspace_ids: list.map((item) => item.workspace_id),
+      workspace_ids: list.map((item) => item.workspace_id).filter((id) => id !== COMPANIONS_WORKSPACE_ID),
     })
     if (next.workspace_id && next.workspace_id !== workspaceId()) setWorkspaceId(next.workspace_id)
     if (next.pane_id !== focusedPaneId()) {
@@ -1924,9 +1933,9 @@ export function createAppStore() {
 
     const selectedIndex = typeof snapshot.selected_workspace_index === 'number' ? snapshot.selected_workspace_index : 0
     const keep = resolveWorkspaceId({
-      workspace_ids: list.map((item) => item.workspace_id),
+      workspace_ids: list.map((item) => item.workspace_id).filter((id) => id !== COMPANIONS_WORKSPACE_ID),
       focused_workspace_id: focusedPane()?.workspace_id ?? null,
-      current_workspace_id: preferId ?? workspaceId(),
+      current_workspace_id: selectableWorkspaceId(preferId) ?? workspaceId(),
       restore_workspace_id: pendingLastChatPane?.workspace_id,
       snapshot_selected_index: selectedIndex,
     })
@@ -4211,7 +4220,7 @@ export function createAppStore() {
   const switcherRows = createMemo(() => {
     const catalogs = threadsByWorkspace()
     const stamps = workspaceSelectedAt()
-    return orderSwitcherRows(workspaces(), closedWorkspaces(), (row) => workspaceRecency(row, catalogs[row.workspace_id], stamps))
+    return orderSwitcherRows(visibleWorkspaces(), userWorkspaces(closedWorkspaces()), (row) => workspaceRecency(row, catalogs[row.workspace_id], stamps))
   })
 
   /// Switcher selection: All only rescopes; a workspace also becomes current
@@ -5495,8 +5504,10 @@ export function createAppStore() {
     source,
     connected,
     initialViewReady,
-    workspaces,
-    closedWorkspaces,
+    /// User workspaces only: the built-in Companions workspace never appears
+    /// in any list, switcher, picker or count (Revision R4).
+    workspaces: visibleWorkspaces,
+    closedWorkspaces: () => userWorkspaces(closedWorkspaces()),
     reopenClosedWorkspace,
     sidebarScope,
     selectSidebarScope,

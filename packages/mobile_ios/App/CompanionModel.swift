@@ -368,11 +368,6 @@ final class CompanionModel {
         }
     }
 
-    /// "Add 10" on a budget card.
-    func extendBudget(_ id: String, amount: Int64 = 10) async -> String? {
-        await perform(.budgetExtend, ["id": .string(id), "amount": .integer(amount)])
-    }
-
     /// Saves one memory file (`soul`, `user`, `memory` or `topics/<name>`).
     func writeMemory(_ id: String, file: String, body: String) async -> String? {
         await perform(.memoryWrite, ["id": .string(id), "file": .string(file), "body": .string(body)])
@@ -393,6 +388,11 @@ final class CompanionModel {
     /// Allow once / Add to its workspaces / Deny on a workspace request.
     func resolveAccess(_ id: String, requestID: String, action: CompanionAccessAction) async -> String? {
         await perform(.accessResolve, ["id": .string(id), "request_id": .string(requestID), "action": .string(action.rawValue)])
+    }
+
+    /// R5: Approve / Deny on a `self_change` card (the companion raising its own autonomy).
+    func resolveSelfChange(_ id: String, requestID: String, approve: Bool) async -> String? {
+        await perform(.selfChangeResolve, ["id": .string(id), "request_id": .string(requestID), "approve": .bool(approve)])
     }
 
     /// Approve / Deny on an approval card (`chat.turn.approve` with the card's turn and call).
@@ -493,10 +493,23 @@ final class CompanionModel {
     }
 
     /// Saves the companion's brain without touching its chat (no chat traffic yet).
-    func saveBrain(provider: String, model modelID: String) async {
+    /// R3: `effort`/`speed` (when given) go with it; a default choice is saved as "" (the harness default).
+    func saveBrain(provider: String, model modelID: String, effort: String? = nil, speed: String? = nil) async {
         // R1: an update may change the brain but never clear it.
         guard let id = active?.id, !provider.isEmpty, !modelID.isEmpty else { return }
-        if let error = await update(id, CompanionPatch(provider: provider, model: modelID)) { notice = error }
+        var patch = CompanionPatch(provider: provider, model: modelID)
+        if let effort { patch.effort = isDefaultChoice(effort) ? "" : effort }
+        if let speed { patch.speed = isDefaultChoice(speed) ? "" : speed }
+        if let error = await update(id, patch) { notice = error }
+    }
+
+    /// R3: the composer's (or Brain page's) model, effort and speed become the companion's brain.
+    /// Only changed fields are sent; a "default" model choice never replaces the saved model.
+    func saveBrainSettings(model modelID: String?, effort: String?, speed: String?) async {
+        guard let active else { return }
+        let patch = companionBrainPatch(active, model: modelID, effort: effort, speed: speed)
+        guard !patch.isEmpty else { return }
+        if let error = await update(active.id, patch) { notice = error }
     }
 
     /// Switches the active companion's provider on the same conversation. Returns an error message.

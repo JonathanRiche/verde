@@ -33,4 +33,13 @@ final class CompanionBrainDefaultTests: XCTestCase {
         XCTAssertEqual(companionColorChoiceLabel(.auto, matchTheme: true), "Auto · follows theme")
         XCTAssertEqual(companionColorChoiceLabel(.hex("#0a84ff"), matchTheme: true), "Blue")
     }
+
+    func testEffortAndSpeedDefaults() {
+        let efforts = [choice("default", "Default"), choice("low"), choice("high")]
+        XCTAssertEqual(companionDefaultSetting(selection: "high", choices: efforts), "high")
+        XCTAssertEqual(companionDefaultSetting(selection: "default", choices: efforts), "")
+        XCTAssertEqual(companionDefaultSetting(selection: "max", choices: efforts), "", "not offered by this model")
+        XCTAssertEqual(companionDefaultSetting(selection: nil, choices: [choice("off"), choice("on")]), "off", "no default entry: the first")
+        XCTAssertEqual(companionDefaultSetting(selection: nil, choices: []), "")
+    }
 }

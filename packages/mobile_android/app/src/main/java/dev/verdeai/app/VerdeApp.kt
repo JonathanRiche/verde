@@ -499,7 +499,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
                         } }, actions = {
                             // A11-1: New chat as a compose button before the host pill on Home and
                             // Workspaces; the docked sidebar has its own "+".
-                            if (!tier.docked && (route == Routes.HOME || route == Routes.WORKSPACES) && browseState.workspaces?.items.orEmpty().any { it.open })
+                            if (!tier.docked && (route == Routes.HOME || route == Routes.WORKSPACES) && userWorkspaces(browseState.workspaces?.items.orEmpty()).any { it.open })
                                 IconButton(onClick = { nav.navigate(ManageRoutes.newChat(null)) }, modifier = Modifier.named("New chat")) {
                                     Icon(Icons.Outlined.Edit, contentDescription = null)
                                 }

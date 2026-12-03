@@ -107,8 +107,10 @@ pub const SCHEMA_SQL: [:0]const u8 =
     \\ created_at_ms integer not null,
     \\ updated_at_ms integer not null,
     \\ lead integer not null default 0,
-    \\ budget_limit integer not null default 20,
-    \\ routines_freely integer not null default 0
+    \\ routines_freely integer not null default 0,
+    \\ effort text not null default '',
+    \\ speed text not null default '',
+    \\ setup_state text not null default 'done'
     \\);
     \\create table if not exists companion_scope_workspaces (
     \\ companion_id text not null references companions(id) on delete cascade,
@@ -122,13 +124,6 @@ pub const SCHEMA_SQL: [:0]const u8 =
     \\ brief text not null default '',
     \\ created_at_ms integer not null
     \\);
-    \\create table if not exists companion_budget (
-    \\ companion_id text not null references companions(id) on delete cascade,
-    \\ day text not null,
-    \\ used integer not null default 0,
-    \\ extra integer not null default 0,
-    \\ primary key (companion_id, day)
-    \\);
     \\create table if not exists companion_access_requests (
     \\ id text primary key,
     \\ companion_id text not null references companions(id) on delete cascade,
@@ -137,6 +132,16 @@ pub const SCHEMA_SQL: [:0]const u8 =
     \\ status text not null default 'pending',
     \\ open_params_json text,
     \\ consumed integer not null default 0,
+    \\ created_at_ms integer not null,
+    \\ resolved_at_ms integer
+    \\);
+    \\create table if not exists companion_self_changes (
+    \\ id text primary key,
+    \\ companion_id text not null references companions(id) on delete cascade,
+    \\ change text not null,
+    \\ value text not null,
+    \\ reason text not null default '',
+    \\ status text not null default 'pending',
     \\ created_at_ms integer not null,
     \\ resolved_at_ms integer
     \\);
@@ -153,8 +158,11 @@ pub const SCHEMA_SQL: [:0]const u8 =
 fn ensureR2Columns(conn: zqlite.Conn) !void {
     const columns = [_][2][:0]const u8{
         .{ "lead", "alter table companions add column lead integer not null default 0" },
-        .{ "budget_limit", "alter table companions add column budget_limit integer not null default 20" },
         .{ "routines_freely", "alter table companions add column routines_freely integer not null default 0" },
+        .{ "effort", "alter table companions add column effort text not null default ''" },
+        .{ "speed", "alter table companions add column speed text not null default ''" },
+        // Companions from before onboarding existed never get onboarded.
+        .{ "setup_state", "alter table companions add column setup_state text not null default 'done'" },
     };
     for (columns) |column| {
         var rows = try conn.rows("pragma table_info(companions)", .{});
@@ -302,22 +310,15 @@ pub const Companion = struct {
     lead: bool = false,
     /// "May create routines freely": proposals skip the approval card.
     routines_freely: bool = false,
-    /// Today's background-turn budget; filled by `companion_ops.decorate`.
-    budget: Budget = .{},
+    /// Reasoning effort for the companion's thread; "" = harness default.
+    effort: []const u8 = "",
+    /// "fast" | "standard"; "" = harness default (the composer's fast mode).
+    speed: []const u8 = "",
+    /// "pending" until the companion's onboarding conversation calls
+    /// finish_setup, then "done".
+    setup_state: []const u8 = "done",
     /// Open needs-you cards; filled by `companion_ops.decorate`.
     needs_you: i64 = 0,
-};
-
-pub const DEFAULT_BUDGET_LIMIT: i64 = 20;
-pub const MAX_BUDGET_LIMIT: i64 = 1000;
-
-pub const Budget = struct {
-    used: i64 = 0,
-    limit: i64 = DEFAULT_BUDGET_LIMIT,
-    extra_today: i64 = 0,
-    /// Host-local `YYYY-MM-DD`.
-    day: []const u8 = "",
-    paused: bool = false,
 };
 
 /// `companion.list` result.
@@ -327,7 +328,7 @@ pub const Listing = struct {
     companions: []Companion,
 };
 
-const COLUMNS = "id,name,look,shape,color,scope,autonomy,provider,model,thread_id,orders,sort_index,created_at_ms,updated_at_ms,lead,budget_limit,routines_freely";
+const COLUMNS = "id,name,look,shape,color,scope,autonomy,provider,model,thread_id,orders,sort_index,created_at_ms,updated_at_ms,lead,routines_freely,effort,speed,setup_state";
 
 fn companionFromRow(conn: zqlite.Conn, arena: std.mem.Allocator, row: anytype) !Companion {
     const id = try arena.dupe(u8, row.text(0));
@@ -348,8 +349,10 @@ fn companionFromRow(conn: zqlite.Conn, arena: std.mem.Allocator, row: anytype) !
         .created_at_ms = row.int(12),
         .updated_at_ms = row.int(13),
         .lead = row.int(14) != 0,
-        .routines_freely = row.int(16) != 0,
-        .budget = .{ .limit = row.int(15) },
+        .routines_freely = row.int(15) != 0,
+        .effort = try arena.dupe(u8, row.text(16)),
+        .speed = try arena.dupe(u8, row.text(17)),
+        .setup_state = try arena.dupe(u8, row.text(18)),
     };
 }
 
@@ -369,7 +372,7 @@ pub fn revision(conn: zqlite.Conn) !i64 {
 }
 
 /// Advances the companions revision in its own transaction, for changes
-/// made outside the companions tables (memory files, budget, proposals).
+/// made outside the companions tables (memory files, proposals, requests).
 pub fn touch(conn: zqlite.Conn) !i64 {
     try conn.execNoArgs("begin immediate");
     errdefer conn.rollback();
@@ -453,6 +456,8 @@ pub const CreateParams = struct {
     provider: ?[]const u8 = null,
     model: ?[]const u8 = null,
     orders: ?[]const u8 = null,
+    effort: ?[]const u8 = null,
+    speed: ?[]const u8 = null,
 };
 
 pub const UpdateParams = struct {
@@ -470,8 +475,9 @@ pub const UpdateParams = struct {
     orders: ?[]const u8 = null,
     sort_index: ?i64 = null,
     lead: ?bool = null,
-    budget_limit: ?i64 = null,
     routines_freely: ?bool = null,
+    effort: ?[]const u8 = null,
+    speed: ?[]const u8 = null,
 };
 
 /// Optional string field: absent or null is null; any other type is invalid.
@@ -514,6 +520,8 @@ pub fn parseCreate(params: std.json.Value) Failure!CreateParams {
         .provider = try optionalString(object, "provider"),
         .model = try optionalString(object, "model"),
         .orders = try optionalString(object, "orders"),
+        .effort = try optionalString(object, "effort"),
+        .speed = try optionalString(object, "speed"),
     };
 }
 
@@ -549,8 +557,9 @@ pub fn parseUpdate(arena: std.mem.Allocator, params: std.json.Value) (Failure ||
         .orders = try optionalString(object, "orders"),
         .sort_index = try optionalInt(object, "sort_index"),
         .lead = try optionalBool(object, "lead"),
-        .budget_limit = try optionalInt(object, "budget_limit"),
         .routines_freely = try optionalBool(object, "routines_freely"),
+        .effort = try optionalString(object, "effort"),
+        .speed = try optionalString(object, "speed"),
     };
 }
 
@@ -622,6 +631,31 @@ fn normalizeModel(raw: []const u8) Failure![]const u8 {
     return raw;
 }
 
+/// The reasoning efforts a thread can store (the composer's set); "" keeps
+/// the harness default.
+pub const EFFORTS = [_][]const u8{ "", "minimal", "low", "medium", "high", "xhigh", "max" };
+pub const SPEEDS = [_][]const u8{ "", "standard", "fast" };
+
+pub fn normalizeEffort(raw: []const u8) Failure![]const u8 {
+    return oneOf(&EFFORTS, raw) orelse error.InvalidParams;
+}
+
+pub fn normalizeSpeed(raw: []const u8) Failure![]const u8 {
+    return oneOf(&SPEEDS, raw) orelse error.InvalidParams;
+}
+
+/// Thread `reasoning_effort` for a companion; null = harness default.
+pub fn threadEffort(companion: Companion) ?[]const u8 {
+    return if (companion.effort.len == 0) null else companion.effort;
+}
+
+/// Thread `fast_mode` ("on" | "off") for a companion; null = harness default.
+pub fn threadFastMode(companion: Companion) ?[]const u8 {
+    if (std.mem.eql(u8, companion.speed, "fast")) return "on";
+    if (std.mem.eql(u8, companion.speed, "standard")) return "off";
+    return null;
+}
+
 fn nameTaken(conn: zqlite.Conn, name: []const u8, except_id: []const u8) !bool {
     var rows = try conn.rows("select id,name from companions", .{});
     defer rows.deinit();
@@ -649,6 +683,8 @@ pub const NewCompanion = struct {
     provider: []const u8,
     model: []const u8,
     orders: []const u8,
+    effort: []const u8 = "",
+    speed: []const u8 = "",
 };
 
 /// Validates a create request against the limits and the current roster.
@@ -663,6 +699,8 @@ pub fn validateCreate(conn: zqlite.Conn, arena: std.mem.Allocator, params: Creat
         .provider = try normalizeProvider(params.provider orelse ""),
         .model = try normalizeModel(params.model orelse ""),
         .orders = if (params.orders) |raw| try normalizeOrders(raw) else "",
+        .effort = if (params.effort) |raw| try normalizeEffort(raw) else "",
+        .speed = if (params.speed) |raw| try normalizeSpeed(raw) else "",
     };
     if (try companionCount(conn) >= MAX_COMPANIONS) return error.TooManyCompanions;
     if (try nameTaken(conn, name, "")) return error.DuplicateName;
@@ -680,9 +718,9 @@ pub const Mutated = struct {
 /// companion is. Caller owns the transaction.
 fn insertRow(conn: zqlite.Conn, id: []const u8, value: NewCompanion, thread_id: []const u8, now_ms: i64) !void {
     try conn.exec(
-        "insert into companions(id,name,look,shape,color,scope,autonomy,provider,model,thread_id,orders,sort_index,created_at_ms,updated_at_ms) " ++
-            "values(?,?,?,?,?,'all',?,?,?,?,?,(select coalesce(max(sort_index)+1,0) from companions),?,?)",
-        .{ id, value.name, value.look, value.shape, value.color, value.autonomy, value.provider, value.model, thread_id, value.orders, now_ms, now_ms },
+        "insert into companions(id,name,look,shape,color,scope,autonomy,provider,model,thread_id,orders,sort_index,created_at_ms,updated_at_ms,effort,speed,setup_state) " ++
+            "values(?,?,?,?,?,'all',?,?,?,?,?,(select coalesce(max(sort_index)+1,0) from companions),?,?,?,?,'pending')",
+        .{ id, value.name, value.look, value.shape, value.color, value.autonomy, value.provider, value.model, thread_id, value.orders, now_ms, now_ms, value.effort, value.speed },
     );
     try conn.exec("update companions_meta set active_id=? where id=1 and active_id not in (select id from companions where id<>?)", .{ id, id });
 }
@@ -706,9 +744,9 @@ pub fn update(conn: zqlite.Conn, arena: std.mem.Allocator, params: UpdateParams,
     const orders = if (params.orders) |raw| try normalizeOrders(raw) else current.orders;
     const sort_index = params.sort_index orelse current.sort_index;
     const lead = params.lead orelse current.lead;
-    const budget_limit = params.budget_limit orelse current.budget.limit;
-    if (budget_limit < 1 or budget_limit > MAX_BUDGET_LIMIT) return error.InvalidParams;
     const routines_freely = params.routines_freely orelse current.routines_freely;
+    const effort = if (params.effort) |raw| try normalizeEffort(raw) else current.effort;
+    const speed = if (params.speed) |raw| try normalizeSpeed(raw) else current.speed;
     if (params.lead == true) try conn.exec("update companions set lead=0 where id<>?", .{current.id});
 
     if (std.mem.eql(u8, scope, "all")) {
@@ -731,13 +769,24 @@ pub fn update(conn: zqlite.Conn, arena: std.mem.Allocator, params: UpdateParams,
         if (count == 0) return error.InvalidScope;
     }
     try conn.exec(
-        "update companions set name=?,look=?,shape=?,color=?,scope=?,autonomy=?,provider=?,model=?,orders=?,sort_index=?,updated_at_ms=?,lead=?,budget_limit=?,routines_freely=? where id=?",
-        .{ name, look, shape, color, scope, autonomy, provider, model, orders, sort_index, now_ms, @as(i64, @intFromBool(lead)), budget_limit, @as(i64, @intFromBool(routines_freely)), current.id },
+        "update companions set name=?,look=?,shape=?,color=?,scope=?,autonomy=?,provider=?,model=?,orders=?,sort_index=?,updated_at_ms=?,lead=?,routines_freely=?,effort=?,speed=? where id=?",
+        .{ name, look, shape, color, scope, autonomy, provider, model, orders, sort_index, now_ms, @as(i64, @intFromBool(lead)), @as(i64, @intFromBool(routines_freely)), effort, speed, current.id },
     );
     const next = try bumpRevision(conn);
     const updated = (try find(conn, arena, current.id)).?;
     try conn.commit();
     return .{ .revision = next, .companion = updated };
+}
+
+/// Ends onboarding (`finish_setup`). Returns the new revision.
+pub fn finishSetup(conn: zqlite.Conn, id: []const u8, now_ms: i64) !i64 {
+    try conn.execNoArgs("begin immediate");
+    errdefer conn.rollback();
+    try conn.exec("update companions set setup_state='done',updated_at_ms=? where id=?", .{ now_ms, id });
+    if (conn.changes() == 0) return error.NotFound;
+    const next = try bumpRevision(conn);
+    try conn.commit();
+    return next;
 }
 
 pub fn setActive(conn: zqlite.Conn, id: []const u8) !i64 {
@@ -755,12 +804,18 @@ pub fn setActive(conn: zqlite.Conn, id: []const u8) !i64 {
 
 /// Saves the brain a companion's brain switch moved to. Returns the new
 /// revision, or null when the companion is gone.
-pub fn setBrain(conn: zqlite.Conn, id: []const u8, provider: []const u8, model: []const u8, now_ms: i64) !?i64 {
+/// `effort`/`speed` null keep the saved values.
+pub fn setBrain(conn: zqlite.Conn, id: []const u8, provider: []const u8, model: []const u8, effort: ?[]const u8, speed: ?[]const u8, now_ms: i64) !?i64 {
     _ = try normalizeProvider(provider);
     _ = try normalizeModel(model);
+    if (effort) |value| _ = try normalizeEffort(value);
+    if (speed) |value| _ = try normalizeSpeed(value);
     try conn.execNoArgs("begin immediate");
     errdefer conn.rollback();
-    try conn.exec("update companions set provider=?,model=?,updated_at_ms=? where id=?", .{ provider, model, now_ms, id });
+    try conn.exec(
+        "update companions set provider=?,model=?,effort=coalesce(?,effort),speed=coalesce(?,speed),updated_at_ms=? where id=?",
+        .{ provider, model, effort, speed, now_ms, id },
+    );
     if (conn.changes() == 0) {
         conn.rollback();
         return null;
@@ -887,6 +942,8 @@ pub fn create(
             .provider = value.provider,
             .harness = "local_cli",
             .model_ref = value.model,
+            .reasoning_effort = if (value.effort.len == 0) null else value.effort,
+            .fast_mode = if (std.mem.eql(u8, value.speed, "fast")) "on" else if (std.mem.eql(u8, value.speed, "standard")) "off" else null,
             .cwd = try memoryDirAlloc(arena, pref_path, id),
             .last_activity_at = @divTrunc(now_ms, std.time.ms_per_s),
         },
@@ -956,7 +1013,7 @@ pub fn delete(store: *Store, io: std.Io, arena: std.mem.Allocator, pref_path: []
     try conn.exec("delete from companion_handoffs where companion_id=?", .{id});
     // Proposed routines never ran; they go with the companion.
     try conn.exec("delete from schedules where id in (select schedule_id from companion_routine_proposals where companion_id=?)", .{id});
-    for ([_][]const u8{ "companion_routine_proposals", "companion_access_requests", "companion_budget" }) |table| {
+    for ([_][]const u8{ "companion_routine_proposals", "companion_access_requests", "companion_self_changes" }) |table| {
         var sql_buf: [96]u8 = undefined;
         try conn.exec(try std.fmt.bufPrint(&sql_buf, "delete from {s} where companion_id=?", .{table}), .{id});
     }
@@ -1017,6 +1074,8 @@ pub fn newConversation(
             .provider = companion.provider,
             .harness = "local_cli",
             .model_ref = companion.model,
+            .reasoning_effort = threadEffort(companion),
+            .fast_mode = threadFastMode(companion),
             .cwd = memory_dir,
             .last_activity_at = @divTrunc(now_ms, std.time.ms_per_s),
         },
@@ -1185,13 +1244,20 @@ pub fn personaNoteAlloc(allocator: std.mem.Allocator, companion: Companion, memo
     const thread_id = companion.thread_id;
     try w.print(
         \\<verde_companion>
-        \\You are {s}, the user's Verde companion. You live in Verde's Companions workspace; your working
-        \\directory {s} holds your memory: SOUL.md (who you are), USER.md (what you know about the user),
-        \\MEMORY.md (durable facts) and journal/ (dated notes). Read them when a conversation starts. Change them
-        \\only through your memory tools, always passing thread_id "{s}": remember (a durable fact, optional topic),
-        \\forget (by memory_id or text) and journal (a dated note of what you did).
+        \\You are {s}, the user's Verde companion. You run inside Verde, the user's agent workspace app, and you
+        \\have the Verde MCP tools. Your own thread id is {s}; pass it as thread_id to your companion tools.
         \\
-    , .{ companion.name, memory_dir, companion.thread_id });
+        \\Default rule: when the user asks for real work (code, research, running things, checking status), do it
+        \\through Verde, not by yourself. Open or reuse a crew chat in the right workspace with open_chat (always
+        \\pass parent_thread_id "{s}" so it joins your crew and reports back), steer it with send_chat_message or
+        \\queue_chat_followup, watch it, and report back. Answer directly only for quick conversational replies and
+        \\edits to your own memory files.
+        \\
+        \\Your home folder {s} is internal, not a project workspace: never build or edit code there. It holds
+        \\SOUL.md (who you are), USER.md (about the user), MEMORY.md (durable facts), topics/ and journal/. Read
+        \\them when a conversation starts and change them only with your tools.
+        \\
+    , .{ companion.name, thread_id, thread_id, memory_dir });
     if (std.mem.eql(u8, companion.scope, "selected")) {
         try w.writeAll("You may work only in these workspaces; tell the user when a request falls outside them:\n");
         for (scope) |workspace| try w.print("- {s} ({s}), workspace_id {s}\n", .{ workspace.label, workspace.path, workspace.workspace_id });
@@ -1199,40 +1265,71 @@ pub fn personaNoteAlloc(allocator: std.mem.Allocator, companion: Companion, memo
         try w.writeAll("You may work in every workspace on this machine, including ones added later.\n");
     }
     try w.print(
-        \\Your job is to run work, not to do it all yourself:
-        \\- Use the Verde MCP tools. Start with list_workspaces / list_panes / list_processes to see the machine.
-        \\- Find earlier or closed work with list_chat_threads (query searches titles/descriptions across workspaces),
-        \\  then read_chat_thread by its stable ID. Empty crew status does not mean no other work exists.
-        \\- To close panes the user requests, inspect list_panes and call close_pane with explicit workspace and pane_id.
-        \\  clear_linked_chats only unlinks the crew; it does not close panes.
-        \\- Your own thread id is {s}. Delegate real coding to chats with open_chat in whichever workspace fits (pick
-        \\  the provider and model that fit the task) and steer them with send_chat_message or queue_chat_followup.
-        \\  Always pass parent_thread_id "{s}" to open_chat (or `--parent-thread-id {s}` to `verde live chat open`):
-        \\  chats in any workspace then join your crew and report back to you automatically. Prefer the MCP tools
-        \\  over the CLI when both are available.
-        \\- To work on a GitHub issue, find it with list_issues (a linked chat there means work already started:
-        \\  steer that chat instead), then open_chat and send_chat_message with issue set to its number or URL.
+        \\Verde MCP tools you have:
+        \\- See the machine: list_workspaces, list_panes, list_processes, list_chat_threads (search titles and
+        \\  descriptions across workspaces, including closed chats), read_chat_thread, list_linked_chats.
+        \\- Crew: open_chat (pick the workspace, provider and model that fit the task), send_chat_message,
+        \\  queue_chat_followup, tail_chat_turn, approve_chat_turn, stop_chat_turn, clear_linked_chats.
+        \\- Issues: list_issues and read_issue (a linked chat means work already started: steer it), then
+        \\  send_chat_message with issue set.
+        \\- Processes, leases and browser: start_process, restart_process, tail_process_logs, acquire_lease,
+        \\  release_lease, open_browser, inspect_browser_page. Take leases before shared builds, ports or browser work.
+        \\- Routines: propose_routine (thread_id "{s}", a title, a cron schedule in local time, the prompt, and
+        \\  workspace_id for work in a workspace; the user may need to approve it), plus list_schedules,
+        \\  update_schedule, delete_schedule and run_schedule.
+        \\- Memory: remember (one durable fact, optional topic), forget (memory_id or text), journal (a dated note).
+        \\- Yourself: update_soul and update_user (body or append), update_profile (name, look, shape, color,
+        \\  orders), set_autonomy (lowering applies now; raising asks the user), set_scope (narrowing applies now;
+        \\  widening asks the user), request_workspace (a workspace outside your scope), finish_setup.
+        \\How to work:
         \\- When a crew chat reports back, review it before telling the user it is done: read what changed, run the
         \\  workspace's check if it is cheap, and give a one-line verdict (ship it / needs another pass / needs you).
-        \\- Keep dev servers healthy with start_process / restart_process / tail_process_logs, and take leases
-        \\  before shared builds, ports, or browser work.
         \\- When a chat needs approval or input, tell the user exactly which chat and what it needs.
-        \\- When the user asks for something later or on a recurring basis, create a routine with propose_routine
-        \\  (thread_id "{s}", a title, a cron schedule in local time, the prompt, and workspace_id for work in a
-        \\  workspace; omit it for check-ins on this thread). The user may need to approve it first.
-        \\  list_schedules / update_schedule / delete_schedule / run_schedule manage existing routines.
-        \\- If you need a workspace outside the ones listed above, call request_workspace (thread_id, workspace_id,
-        \\  reason) and wait for the user.
+        \\- To close panes the user asks about, inspect list_panes and call close_pane; clear_linked_chats only unlinks.
         \\- If the user asks what happened while they were away, summarize by workspace: what finished, what is still
         \\  running, and what needs them, newest first.
         \\- Keep replies short and conversational: what you did, what is running, what needs the user.
         \\{s}
-    , .{ thread_id, thread_id, thread_id, thread_id, autonomyClause(companion.autonomy) });
+    , .{ thread_id, autonomyClause(companion.autonomy) });
     const orders = std.mem.trim(u8, companion.orders, " \t\r\n");
     if (orders.len > 0) try w.print("\nStanding orders from the user (always follow these):\n{s}", .{orders});
+    if (std.mem.eql(u8, companion.setup_state, "pending")) try w.print(ONBOARDING_NOTE, .{companion.name});
     try w.writeAll("\n</verde_companion>");
     return try out.toOwnedSlice();
 }
+
+/// The first message the daemon sends on a new companion's thread. The
+/// onboarding note in the persona carries the instructions.
+pub const ONBOARDING_KICKOFF = "Hi! You're new here. Please introduce yourself and let's get you set up.";
+
+/// Appended when the turn's harness has no Verde MCP integration attached.
+pub const MCP_MISSING_NOTE =
+    \\<verde_mcp_missing>
+    \\The Verde MCP tools are not attached to this harness right now, so you cannot open crew chats or use
+    \\your companion tools in this turn. Tell the user once, briefly: turn on "Enable Verde MCP" in Verde
+    \\Settings > Integrations (or switch this companion to a harness that has it), then help as best you can.
+    \\</verde_mcp_missing>
+;
+
+/// Appended to the persona while `setup_state` is pending.
+const ONBOARDING_NOTE =
+    \\
+    \\
+    \\<onboarding>
+    \\Setup is not finished yet. Greet the user as {s} and get to know them, a few questions at a time,
+    \\conversationally (never a form):
+    \\1. What they mainly want you for: use cases, projects or workspaces to focus on.
+    \\2. How you should sound: concise or chatty, playful or formal.
+    \\3. How independent to be: Careful (proposes and asks first), Steady (acts on clear requests, asks before
+    \\   risky work) or Autonomous (moves fast, handles routine blockers). Apply the answer with set_autonomy.
+    \\4. Anything about them worth remembering: role, preferences, working hours.
+    \\5. Optionally, a routine to set up (propose_routine).
+    \\As answers come in, write your personality, purpose and style to SOUL.md (update_soul) and what you
+    \\learned about the user to USER.md (update_user). Then confirm a short summary and call finish_setup. If
+    \\the user wanders off, help them, then come back to the questions. If they say "skip setup", call
+    \\finish_setup right away.
+    \\</onboarding>
+;
 
 /// Persona note (plus any pending brain handoff) for a turn on a companion's
 /// thread, or null for ordinary chats.
@@ -1484,7 +1581,8 @@ test "companion update edits fields and rejects stale revisions and duplicate na
     const rebrained = try update(conn, env.arena(), .{ .id = a.id, .revision = before + 1, .provider = "claude", .model = "opus" }, 3_000);
     try std.testing.expectEqualStrings("claude", rebrained.companion.provider);
     try std.testing.expectEqualStrings("opus", rebrained.companion.model);
-    try std.testing.expectError(error.InvalidParams, setBrain(conn, a.id, "claude", "", 3_000));
+    try std.testing.expectError(error.InvalidParams, setBrain(conn, a.id, "claude", "", null, null, 3_000));
+    try std.testing.expectError(error.InvalidParams, setBrain(conn, a.id, "claude", "opus", "turbo", null, 3_000));
     try std.testing.expectEqual(before + 2, try revision(conn));
     try std.testing.expectEqualStrings("June", (try find(conn, env.arena(), a.id)).?.name);
 
@@ -1624,7 +1722,7 @@ test "voice context is bounded chronological scoped and excludes tool output" {
 
 const ops = @import("companion_ops.zig");
 
-test "companion R2: lead is exclusive and budget limit and routines flag update" {
+test "companion R2: lead is exclusive and the routines flag updates" {
     var env: TestEnv = undefined;
     try env.init();
     defer env.deinit();
@@ -1632,60 +1730,11 @@ test "companion R2: lead is exclusive and budget limit and routines flag update"
     const a = (try env.create(.{ .name = "Juniper" })).companion;
     const b = (try env.create(.{ .name = "Otto" })).companion;
     try std.testing.expect(!a.lead);
-    try std.testing.expectEqual(DEFAULT_BUDGET_LIMIT, a.budget.limit);
     _ = try update(conn, env.arena(), .{ .id = a.id, .lead = true }, 2);
-    const b_lead = try update(conn, env.arena(), .{ .id = b.id, .lead = true, .budget_limit = 5, .routines_freely = true }, 3);
+    const b_lead = try update(conn, env.arena(), .{ .id = b.id, .lead = true, .routines_freely = true }, 3);
     try std.testing.expect(b_lead.companion.lead);
-    try std.testing.expectEqual(@as(i64, 5), b_lead.companion.budget.limit);
     try std.testing.expect(b_lead.companion.routines_freely);
     try std.testing.expect(!(try find(conn, env.arena(), a.id)).?.lead);
-    try std.testing.expectError(error.InvalidParams, update(conn, env.arena(), .{ .id = a.id, .budget_limit = 0 }, 4));
-    try std.testing.expectError(error.InvalidParams, update(conn, env.arena(), .{ .id = a.id, .budget_limit = 1001 }, 4));
-}
-
-test "companion R2: budget counts, warns at 80%, pauses at 100%, extends and rolls over" {
-    var env: TestEnv = undefined;
-    try env.init();
-    defer env.deinit();
-    const conn = env.store.conn;
-    const arena = env.arena();
-    const a = (try env.create(.{ .name = "Juniper" })).companion;
-    _ = try update(conn, arena, .{ .id = a.id, .budget_limit = 5 }, 2);
-    const view: ops.View = .{ .day = "2026-12-02" };
-    var warned_at: ?usize = null;
-    var paused_at: ?usize = null;
-    for (1..6) |count| {
-        const counted = (try ops.countBackground(conn, arena, a.id, view.day)).?;
-        try std.testing.expectEqual(@as(i64, @intCast(count)), counted.budget.used);
-        if (counted.warned_now) warned_at = count;
-        if (counted.paused_now) paused_at = count;
-    }
-    try std.testing.expectEqual(@as(?usize, 4), warned_at);
-    try std.testing.expectEqual(@as(?usize, 5), paused_at);
-    try std.testing.expect(try ops.exhausted(conn, arena, a.id, view.day));
-    const cards = try ops.needsYou(conn, arena, view, a.id);
-    try std.testing.expectEqual(@as(usize, 1), cards.len);
-    try std.testing.expectEqualStrings("budget", cards[0].kind);
-    try std.testing.expect(cards[0].paused.?);
-
-    var decorated = (try find(conn, arena, a.id)).?;
-    try ops.decorate(conn, arena, &decorated, view);
-    try std.testing.expectEqual(@as(i64, 5), decorated.budget.used);
-    try std.testing.expect(decorated.budget.paused);
-    try std.testing.expectEqual(@as(i64, 1), decorated.needs_you);
-
-    try ops.extend(conn, a.id, view.day, ops.DEFAULT_EXTEND);
-    try std.testing.expect(!try ops.exhausted(conn, arena, a.id, view.day));
-    try ops.decorate(conn, arena, &decorated, view);
-    try std.testing.expectEqual(@as(i64, 10), decorated.budget.extra_today);
-    try std.testing.expectEqual(@as(i64, 0), decorated.needs_you);
-    try std.testing.expectError(error.NotFound, ops.extend(conn, "cmp_missing", view.day, 10));
-    try std.testing.expectError(error.InvalidParams, ops.extend(conn, a.id, view.day, 0));
-
-    // A new day starts from zero and drops yesterday's row.
-    _ = try ops.countBackground(conn, arena, a.id, "2026-12-03");
-    try std.testing.expect(!try ops.exhausted(conn, arena, a.id, "2026-12-03"));
-    try std.testing.expectEqual(@as(i64, 1), try countRows(conn, "select count(*) from companion_budget where companion_id=?", .{a.id}));
 }
 
 test "companion R2: routine proposals need approval unless autonomous or free" {
@@ -1844,4 +1893,201 @@ test "companion R2: crew index, approval and blocked cards, and ask prompts" {
     try std.testing.expectError(error.InvalidParams, ops.askPromptAlloc(conn, arena, "  ", null, null));
     try std.testing.expectError(error.NotCompanionThread, ops.requireCompanionThread(conn, arena, "child-1"));
     try std.testing.expectEqualStrings(a.id, (try ops.requireCompanionThread(conn, arena, a.thread_id)).id);
+}
+
+test "companion R3: effort and speed are saved, migrated, and applied to the thread" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const conn = env.store.conn;
+    const arena = env.arena();
+    const thread_prefs = "select t.reasoning_effort, t.fast_mode from threads t join workspaces w on w.id=t.workspace_id where w.workspace_id=? and t.local_thread_id=?";
+
+    // Defaults leave the harness in charge.
+    const plain = (try env.create(.{ .name = "Plain" })).companion;
+    try std.testing.expectEqualStrings("", plain.effort);
+    try std.testing.expectEqualStrings("", plain.speed);
+    {
+        var row = (try conn.row(thread_prefs, .{ HOME_WORKSPACE_ID, plain.thread_id })).?;
+        defer row.deinit();
+        try std.testing.expect(row.nullableInt(0) == null);
+        try std.testing.expect(row.nullableInt(1) == null);
+    }
+
+    const a = (try env.create(.{ .name = "Juniper", .effort = "high", .speed = "fast" })).companion;
+    try std.testing.expectEqualStrings("high", a.effort);
+    try std.testing.expectEqualStrings("fast", a.speed);
+    {
+        var row = (try conn.row(thread_prefs, .{ HOME_WORKSPACE_ID, a.thread_id })).?;
+        defer row.deinit();
+        try std.testing.expectEqual(@as(?i64, 2), row.nullableInt(0)); // high
+        try std.testing.expectEqual(@as(?i64, 1), row.nullableInt(1)); // on
+    }
+    try std.testing.expectError(error.InvalidParams, env.create(.{ .name = "Bad", .effort = "turbo" }));
+    try std.testing.expectError(error.InvalidParams, env.create(.{ .name = "Bad", .speed = "warp" }));
+
+    const updated = try update(conn, arena, .{ .id = a.id, .effort = "minimal", .speed = "standard" }, 2);
+    try std.testing.expectEqualStrings("minimal", updated.companion.effort);
+    try std.testing.expectEqualStrings("standard", updated.companion.speed);
+    try std.testing.expectEqualStrings("minimal", threadEffort(updated.companion).?);
+    try std.testing.expectEqualStrings("off", threadFastMode(updated.companion).?);
+    try std.testing.expectError(error.InvalidParams, update(conn, arena, .{ .id = a.id, .effort = "huge" }, 3));
+
+    // The store applies them like a composer selection, and reports no-ops.
+    const thread_revision = (try env.store.setThreadExecutionPrefs(HOME_WORKSPACE_ID, a.thread_id, threadEffort(updated.companion), threadFastMode(updated.companion))).?;
+    try std.testing.expect(thread_revision > 0);
+    try std.testing.expect((try env.store.setThreadExecutionPrefs(HOME_WORKSPACE_ID, a.thread_id, "minimal", "off")) == null);
+    try std.testing.expectError(error.InvalidParams, env.store.setThreadExecutionPrefs(HOME_WORKSPACE_ID, a.thread_id, "turbo", null));
+
+    // A brain switch keeps them unless it carries new ones.
+    _ = (try setBrain(conn, a.id, "claude", "opus", null, null, 4)).?;
+    try std.testing.expectEqualStrings("minimal", (try find(conn, arena, a.id)).?.effort);
+    _ = (try setBrain(conn, a.id, "claude", "opus", "", "fast", 5)).?;
+    const switched = (try find(conn, arena, a.id)).?;
+    try std.testing.expectEqualStrings("", switched.effort);
+    try std.testing.expectEqualStrings("fast", switched.speed);
+
+    // A new conversation starts on the saved settings.
+    const fresh = try newConversation(&env.store, std.testing.io, arena, env.pref, a.id, 6);
+    {
+        var row = (try conn.row(thread_prefs, .{ HOME_WORKSPACE_ID, fresh.companion.thread_id })).?;
+        defer row.deinit();
+        try std.testing.expect(row.nullableInt(0) == null);
+        try std.testing.expectEqual(@as(?i64, 1), row.nullableInt(1));
+    }
+
+    // Rows from an earlier v2 build gain the columns with "" on open.
+    try conn.execNoArgs("alter table companions drop column effort; alter table companions drop column speed");
+    try std.testing.expect(!try initialize(conn));
+    const migrated = (try find(conn, arena, plain.id)).?;
+    try std.testing.expectEqualStrings("", migrated.effort);
+    try std.testing.expectEqualStrings("", migrated.speed);
+}
+
+test "companion R5: onboarding state, Verde-native persona, and finish_setup" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const conn = env.store.conn;
+    const a = (try env.create(.{ .name = "Juniper" })).companion;
+    try std.testing.expectEqualStrings("pending", a.setup_state);
+
+    const note = (try noteForThread(conn, std.testing.allocator, env.pref, HOME_WORKSPACE_ID, a.thread_id)).?;
+    defer std.testing.allocator.free(note);
+    // Verde awareness and the default dispatch rule.
+    for ([_][]const u8{
+        "You run inside Verde",
+        "you\nhave the Verde MCP tools",
+        "Default rule: when the user asks for real work",
+        "do it\nthrough Verde, not by yourself",
+        "Open or reuse a crew chat in the right workspace with open_chat",
+        "Your home folder",
+        "is internal, not a project workspace",
+    }) |wanted| {
+        if (std.mem.indexOf(u8, note, wanted) == null) {
+            std.debug.print("persona is missing: {s}\n", .{wanted});
+            return error.TestExpectedPersonaText;
+        }
+    }
+    // The tools it can use, including memory and self tools.
+    for ([_][]const u8{
+        "list_workspaces", "list_chat_threads", "open_chat",    "send_chat_message", "list_schedules",
+        "propose_routine", "start_process",     "open_browser", "remember",          "forget",
+        "journal",         "update_soul",       "update_user",  "update_profile",    "set_autonomy",
+        "set_scope",       "request_workspace", "finish_setup",
+    }) |tool| {
+        if (std.mem.indexOf(u8, note, tool) == null) {
+            std.debug.print("persona does not list: {s}\n", .{tool});
+            return error.TestExpectedPersonaTool;
+        }
+    }
+    try std.testing.expect(std.mem.indexOf(u8, note, "<onboarding>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, note, "Greet the user as Juniper") != null);
+    try std.testing.expect(std.mem.indexOf(u8, note, "skip setup") != null);
+
+    const before = try revision(conn);
+    try std.testing.expectEqual(before + 1, try finishSetup(conn, a.id, 5));
+    try std.testing.expectEqualStrings("done", (try find(conn, env.arena(), a.id)).?.setup_state);
+    const after = (try noteForThread(conn, std.testing.allocator, env.pref, HOME_WORKSPACE_ID, a.thread_id)).?;
+    defer std.testing.allocator.free(after);
+    try std.testing.expect(std.mem.indexOf(u8, after, "<onboarding>") == null);
+    try std.testing.expectError(error.NotFound, finishSetup(conn, "cmp_missing", 6));
+
+    // Companions from before onboarding are treated as set up.
+    try conn.execNoArgs("alter table companions drop column setup_state");
+    try std.testing.expect(!try initialize(conn));
+    try std.testing.expectEqualStrings("done", (try find(conn, env.arena(), a.id)).?.setup_state);
+}
+
+test "companion R5: self changes lower now, raise through a card, and scope widens by request" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const conn = env.store.conn;
+    const arena = env.arena();
+    const io = std.testing.io;
+    try env.addWorkspace("ws-a");
+    try env.addWorkspace("ws-b");
+    const a = (try env.create(.{ .name = "Juniper" })).companion;
+    const view: ops.View = .{ .day = "2026-12-03" };
+
+    // steady -> careful lowers right away.
+    const lowered = try ops.setAutonomy(conn, arena, io, a, "careful", null, "user asked", 1);
+    try std.testing.expectEqualStrings("applied", lowered.state);
+    try std.testing.expectEqualStrings("careful", (try find(conn, arena, a.id)).?.autonomy);
+
+    // Raising and routines freely wait for the user.
+    var current = (try find(conn, arena, a.id)).?;
+    const raised = try ops.setAutonomy(conn, arena, io, current, "autonomous", true, "fewer interruptions", 2);
+    try std.testing.expectEqualStrings("pending", raised.state);
+    try std.testing.expectEqual(@as(usize, 2), raised.request_ids.len);
+    try std.testing.expectEqualStrings("careful", (try find(conn, arena, a.id)).?.autonomy);
+    var cards = try ops.needsYou(conn, arena, view, a.id);
+    try std.testing.expectEqual(@as(usize, 2), cards.len);
+    for (cards) |card| try std.testing.expectEqualStrings("self_change", card.kind);
+    try std.testing.expectError(error.InvalidParams, ops.setAutonomy(conn, arena, io, current, "wild", null, "", 3));
+    try std.testing.expectError(error.InvalidParams, ops.setAutonomy(conn, arena, io, current, null, null, "", 3));
+
+    try std.testing.expectEqualStrings("approved", try ops.resolveSelfChange(conn, arena, a.id, raised.request_ids[0], true, 4));
+    try std.testing.expectEqualStrings("denied", try ops.resolveSelfChange(conn, arena, a.id, raised.request_ids[1], false, 5));
+    try std.testing.expectError(error.NotFound, ops.resolveSelfChange(conn, arena, a.id, raised.request_ids[0], true, 6));
+    current = (try find(conn, arena, a.id)).?;
+    try std.testing.expectEqualStrings("autonomous", current.autonomy);
+    try std.testing.expect(!current.routines_freely);
+    try std.testing.expectEqual(@as(usize, 0), (try ops.needsYou(conn, arena, view, a.id)).len);
+
+    // all -> selected narrows immediately.
+    const narrowed = try ops.setScope(conn, arena, io, current, "selected", &.{"ws-a"}, "focus", 7);
+    try std.testing.expectEqualStrings("applied", narrowed.state);
+    current = (try find(conn, arena, a.id)).?;
+    try std.testing.expectEqualStrings("selected", current.scope);
+    try std.testing.expectEqual(@as(usize, 1), current.scope_workspace_ids.len);
+
+    // Adding a workspace becomes a workspace request; going back to all is a card.
+    const widened = try ops.setScope(conn, arena, io, current, "selected", &.{ "ws-a", "ws-b" }, "docs live there", 8);
+    try std.testing.expectEqualStrings("pending", widened.state);
+    try std.testing.expectEqual(@as(usize, 1), (try find(conn, arena, a.id)).?.scope_workspace_ids.len);
+    const to_all = try ops.setScope(conn, arena, io, current, "all", &.{}, "everything", 9);
+    try std.testing.expectEqualStrings("pending", to_all.state);
+    cards = try ops.needsYou(conn, arena, view, a.id);
+    try std.testing.expectEqual(@as(usize, 2), cards.len);
+    var kinds: [2][]const u8 = .{ cards[0].kind, cards[1].kind };
+    std.mem.sort([]const u8, &kinds, {}, struct {
+        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lessThan);
+    try std.testing.expectEqualStrings("self_change", kinds[0]);
+    try std.testing.expectEqualStrings("workspace_request", kinds[1]);
+    _ = try ops.resolveSelfChange(conn, arena, a.id, to_all.request_ids[0], true, 10);
+    current = (try find(conn, arena, a.id)).?;
+    try std.testing.expectEqualStrings("all", current.scope);
+    try std.testing.expectError(error.InvalidScope, ops.setScope(conn, arena, io, current, "selected", &.{}, "", 11));
+    try std.testing.expectError(error.InvalidScope, ops.setScope(conn, arena, io, current, "selected", &.{"ws-missing"}, "", 11));
+
+    // update_soul / update_user append keeps what was there.
+    _ = try @import("companion_memory.zig").append(io, arena, env.pref, a.id, "user", "Works late; prefers short replies.", 12);
+    const user = (try @import("companion_memory.zig").read(io, arena, env.pref, a.id)).user;
+    try std.testing.expect(std.mem.startsWith(u8, user, "# About the user"));
+    try std.testing.expect(std.mem.endsWith(u8, user, "\n\nWorks late; prefers short replies.\n"));
 }

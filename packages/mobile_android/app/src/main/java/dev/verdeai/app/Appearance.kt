@@ -61,6 +61,15 @@ internal class AppearanceSettings(context: Context) {
         preferences.edit().putBoolean(COMPANION_SHORTCUTS, on).apply()
     }
 
+    /** R3/R4 `companions.show_companion_header_scope`: the "↔ scope" pill in the companion header (default off). */
+    var companionHeaderScope by mutableStateOf(preferences.getBoolean(COMPANION_HEADER_SCOPE, false))
+        private set
+
+    fun chooseCompanionHeaderScope(on: Boolean) {
+        companionHeaderScope = on
+        preferences.edit().putBoolean(COMPANION_HEADER_SCOPE, on).apply()
+    }
+
     /** `companions.match_theme_colors` (contract §5): when off, companions set to Auto use Original colors. */
     var companionMatchTheme by mutableStateOf(preferences.getBoolean(COMPANION_MATCH_THEME, true))
         private set
@@ -80,6 +89,7 @@ internal class AppearanceSettings(context: Context) {
 
     companion object {
         const val COMPANION_SHORTCUTS = "companions.show_companion_entry_points"
+        const val COMPANION_HEADER_SCOPE = "companions.show_companion_header_scope"
         const val COMPANION_MATCH_THEME = "companions.match_theme_colors"
         const val COMPANION_REDUCE_MOTION = "companions.reduce_motion"
     }
@@ -142,6 +152,8 @@ internal fun CompanionAppearancePrefs(settings: AppearanceSettings) {
         "A Companions row at the top of the workspace list, and a card on Home until you create one. The companion bubble stays either way.",
         settings.companionShortcuts, "companion-shortcuts", settings::chooseCompanionShortcuts)
     CompanionBubbleSetting()
+    PrefSwitch("Show workspace scope in companion header", "The \u2194 All workspaces pill under a companion's name. It's always in the \u22ef menu.",
+        settings.companionHeaderScope, "companion-header-scope", settings::chooseCompanionHeaderScope)
     PrefSwitch("Match companion colors to theme",
         "When on, companions set to Auto recolor with your theme. When off, every companion uses its Original colors unless you set a color for it.",
         settings.companionMatchTheme, "companion-match-theme", settings::chooseCompanionMatchTheme)

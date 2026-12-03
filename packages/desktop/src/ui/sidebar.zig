@@ -35,7 +35,7 @@ const log = std.log.scoped(.native_ui_sidebar);
 /// pollSend repaint instead of forcing continuous frames app-wide.
 fn attentionPulse(state: *runtime.AppState, project_index: usize) f32 {
     if (state.app_config.reduced_motion.status_pulse) return 1.0;
-    if (project_index == state.project_controller.selected_index) state.sidebar_pulse_animating = true;
+    if (project_index == state.sidebarProjectIndex()) state.sidebar_pulse_animating = true;
     return 0.35 + 0.65 * theme.activityPulse(profiler.nowNs());
 }
 
@@ -297,7 +297,7 @@ var open_rows_chip_every_row: bool = false;
 /// Workspaces, or when the row belongs to a workspace other than the
 /// selected one. Rows of the selected workspace give the width to titles.
 fn rowShowsWorkspaceChip(state: *const runtime.AppState, project_index: usize) bool {
-    return open_rows_chip_every_row or project_index != state.project_controller.selected_index;
+    return open_rows_chip_every_row or project_index != state.sidebarProjectIndex();
 }
 
 /// Icon-button tooltips offered while rendering the rail and the workspace
@@ -670,7 +670,7 @@ fn enterKeyboardFocus(state: *runtime.AppState) void {
     const stops = focus_stops[0..focus_stop_count];
     var target: ?FocusKey = null;
     if (state.project_controller.projects.items.len > 0) {
-        const selected = state.project_controller.selected_index;
+        const selected = state.sidebarProjectIndex();
         if (state.project_controller.projects.items[selected].workspace_layout.focused_pane_id) |pane_id| {
             for (stops) |stop| {
                 const row = stop.key.kind == .open_pane or stop.key.kind == .open_pane_reorder;
@@ -717,7 +717,7 @@ fn leaveKeyboardFocus(state: *runtime.AppState) void {
         .none => {},
     }
     if (state.project_controller.projects.items.len > 0) {
-        const selected = state.project_controller.selected_index;
+        const selected = state.sidebarProjectIndex();
         if (state.project_controller.projects.items[selected].workspace_layout.focused_pane_id) |pane_id| {
             state.focusWorkspaceOpenPaneFromSidebar(selected, pane_id);
         }
@@ -1869,31 +1869,35 @@ fn renderPaletteExpandedSidebar(state: *runtime.AppState, rect: palette.Rect) vo
     const rail_w = @max(rect.w - pad_x * 2.0, theme.scaledUi(140.0));
     const x = rect.x + pad_x;
     const projects = state.project_controller.projects.items;
-    const selected_index = state.project_controller.selected_index;
+    const selected_index = state.sidebarProjectIndex();
     const has_selected = selected_index < projects.len;
     // Feed switcher recency: the selected workspace is the one in use.
     if (has_selected) workspace_identity.noteUsed(projects[selected_index].id, unixTimestampMs());
     const all_scope = state.sidebar_all_workspaces or !has_selected;
     open_rows_recency_sorted = all_scope;
 
-    // Pinned chrome, top to bottom: header (logo + toggle), workspace
-    // switcher trigger, search pill with new chat / new terminal buttons.
-    // Chrome paints AFTER the list (over a panel strip) so rows scrolled into
-    // the band are covered — no z-index plumbing required.
+    // Pinned chrome, top to bottom: header (logo + toggle), search pill with
+    // new chat / new terminal, "Needs you" + COMPANIONS, then the workspace
+    // switcher between hairlines (it divides companions from the thread
+    // lists), "Companions here", and the lists. Chrome paints AFTER the list
+    // (over a panel strip) so rows scrolled into the band are covered.
     const header_top = rect.y + theme.scaledUi(14.0);
     const header_h = theme.scaledUi(32.0);
-    const switcher_h = theme.scaledUi(34.0);
-    // Pinned Companions row between the header and the switcher.
-    const companions_h = if (state.companionSidebarEntryVisible()) companionsSectionHeight(state) else 0.0;
-    const companions_top = header_top + header_h + theme.scaledUi(8.0);
-    const switcher_top = companions_top + if (companions_h > 0.0) companions_h + theme.scaledUi(6.0) else 0.0;
     const search_h = theme.scaledUi(30.0);
-    const search_top = switcher_top + switcher_h + theme.scaledUi(6.0);
+    const search_top = header_top + header_h + theme.scaledUi(8.0);
+    const companions_h = if (state.companionSidebarEntryVisible()) companionsSectionHeight(state) else 0.0;
+    const companions_top = search_top + search_h + theme.scaledUi(8.0);
+    const switcher_h = theme.scaledUi(34.0);
+    // Clear space and a hairline above and below the switcher.
+    const switcher_pad = theme.scaledUi(SIDEBAR_SWITCHER_PAD_CSS);
+    const divider_above = (if (companions_h > 0.0) companions_top + companions_h else companions_top - theme.scaledUi(8.0)) + switcher_pad * 0.5;
+    const switcher_top = divider_above + switcher_pad * 0.5;
+    const divider_below = switcher_top + switcher_h + switcher_pad * 0.5;
     // "Companions here" strip for the scoped workspace (R2.2 §5).
     const here = if (state.companionSidebarEntryVisible() and has_selected and !all_scope) companion_ui.companionsHere(state, projects[selected_index].id) else companion_ui.Here{};
     const here_h: f32 = if (here.count > 0) theme.scaledUi(20.0) + @as(f32, @floatFromInt(here.count)) * theme.scaledUi(26.0) + theme.scaledUi(6.0) else 0.0;
-    const here_top = search_top + search_h + theme.scaledUi(8.0);
-    const list_top = search_top + search_h + theme.scaledUi(12.0) + here_h;
+    const here_top = divider_below + switcher_pad * 0.5;
+    const list_top = here_top + here_h + theme.scaledUi(4.0);
     // Reserve a band at the bottom of the rail for the sticky footer; the list
     // clip stops here so `sidebar_max_scroll_y` rests above it.
     const footer_reserve = theme.scaledUi(SIDEBAR_FOOTER_RESERVE_CSS);
@@ -2042,24 +2046,17 @@ fn renderPaletteExpandedSidebar(state: *runtime.AppState, rect: palette.Rect) vo
     const btn_w = theme.scaledUi(28.0);
     const toggle_rect: palette.Rect = .{ .x = rect.x + rect.w - pad_x - btn_w, .y = header_top + (header_h - btn_w) * 0.5, .w = btn_w, .h = btn_w };
     renderPaletteSidebarToggle(state, toggle_rect, !state.isSidebarHidden());
-    if (companions_h > 0.0) renderCompanionsSection(state, .{ .x = x, .y = companions_top, .w = rail_w, .h = companions_h }, rect);
 
-    // Switcher trigger with a trailing "+" (new workspace). The button shares
-    // the action column below so it sits directly above the terminal button.
+    // Registration order is the Tab order within the pinned band, so draw
+    // top to bottom: search + actions, companions, switcher, companions here.
     const action_w = theme.scaledUi(30.0);
     const action_gap = theme.scaledUi(2.0);
     const add_gap = theme.scaledUi(6.0);
-    renderWorkspaceSwitcherTrigger(state, .{ .x = x, .y = switcher_top, .w = rail_w - action_w - add_gap, .h = switcher_h }, if (all_scope) null else selected_index);
-    const add_rect: palette.Rect = .{ .x = x + rail_w - action_w, .y = switcher_top + (switcher_h - action_w) * 0.5, .w = action_w, .h = action_w };
-    renderPaletteSidebarActionIcon(state, add_rect, NF_COD_ADD, add_workspace_hovered, rect);
-    addPaletteHit(add_rect, .add_workspace, 0, 0);
-    offerTooltip(state, add_rect, "New workspace");
 
     // Search pill + new chat / new terminal. Under All Workspaces they target
     // the selected (= most recently used) workspace.
     const actions_w = if (has_selected) action_w * 2.0 + action_gap + theme.scaledUi(6.0) else 0.0;
     renderPaletteSearchTrigger(state, .{ .x = x, .y = search_top, .w = rail_w - actions_w, .h = search_h });
-    if (here.count > 0) renderCompanionsHere(state, here, .{ .x = x, .y = here_top, .w = rail_w, .h = here_h }, rect);
     if (has_selected) {
         const new_rect: palette.Rect = .{ .x = x + rail_w - action_w * 2.0 - action_gap, .y = search_top, .w = action_w, .h = search_h };
         const terminal_rect: palette.Rect = .{ .x = x + rail_w - action_w, .y = search_top, .w = action_w, .h = search_h };
@@ -2070,17 +2067,38 @@ fn renderPaletteExpandedSidebar(state: *runtime.AppState, rect: palette.Rect) vo
         addPaletteHit(terminal_rect, .new_terminal, selected_index, 0);
         offerTooltip(state, terminal_rect, "New terminal");
     }
+
+    // "Needs you" + COMPANIONS.
+    if (companions_h > 0.0) renderCompanionsSection(state, .{ .x = x, .y = companions_top, .w = rail_w, .h = companions_h }, rect);
+
+    // Switcher trigger with a trailing "+" (new workspace), between hairlines.
+    const hairline = @max(@round(theme.scaledUi(1.0)), 1.0);
+    for ([_]f32{ divider_above, divider_below }) |divider_y| {
+        queuePaletteRect(state, .{ .x = x, .y = @round(divider_y), .w = rail_w, .h = hairline }, paletteColor(theme.borderMuted()));
+    }
+    renderWorkspaceSwitcherTrigger(state, .{ .x = x, .y = switcher_top, .w = rail_w - action_w - add_gap, .h = switcher_h }, if (all_scope) null else selected_index);
+    const add_rect: palette.Rect = .{ .x = x + rail_w - action_w, .y = switcher_top + (switcher_h - action_w) * 0.5, .w = action_w, .h = action_w };
+    renderPaletteSidebarActionIcon(state, add_rect, NF_COD_ADD, add_workspace_hovered, rect);
+    addPaletteHit(add_rect, .add_workspace, 0, 0);
+    offerTooltip(state, add_rect, "New workspace");
+
+    if (here.count > 0) renderCompanionsHere(state, here, .{ .x = x, .y = here_top, .w = rail_w, .h = here_h }, rect);
 }
+
+/// Clear space around the workspace switcher (split above and below its hairlines).
+const SIDEBAR_SWITCHER_PAD_CSS: f32 = 20.0;
 
 const SIDEBAR_COMPANION_ROW_H_CSS: f32 = 30.0;
 const SIDEBAR_COMPANION_CAPTION_H_CSS: f32 = 24.0;
 
 /// Needs-you row + COMPANIONS caption + one row per companion (or the
 /// "New companion" row when there is none); folded, just the caption.
-fn companionsSectionHeight(state: *const runtime.AppState) f32 {
+fn companionsSectionHeight(state: *runtime.AppState) f32 {
     const row = theme.scaledUi(SIDEBAR_COMPANION_ROW_H_CSS);
     const rows: f32 = if (state.companion_controller.sidebar_collapsed) 0.0 else @floatFromInt(@max(companion_ui.sidebarCompanionCount(state), 1));
-    return row + theme.scaledUi(SIDEBAR_COMPANION_CAPTION_H_CSS) + rows * row;
+    // The "Needs you" row shows only while something needs the user.
+    const needs_row: f32 = if (companion_ui.sidebarNeedsYouTotal(state) > 0) row else 0.0;
+    return needs_row + theme.scaledUi(SIDEBAR_COMPANION_CAPTION_H_CSS) + rows * row;
 }
 
 fn companionsHovered(kind: SidebarHitKind, index: usize) bool {
@@ -2098,10 +2116,11 @@ fn renderCompanionsSection(state: *runtime.AppState, rect: palette.Rect, clip: p
     const meta_font = theme.scaledUi(11.5);
     var y = rect.y;
 
-    // Needs you.
-    {
+    // Needs you: only while something needs the user, with a warning badge.
+    const needs_total = companion_ui.sidebarNeedsYouTotal(state);
+    if (needs_total > 0) {
         const row: palette.Rect = .{ .x = rect.x, .y = y, .w = rect.w, .h = row_h };
-        const total = companion_ui.sidebarNeedsYouTotal(state);
+        const total = needs_total;
         const hovered = companionsHovered(.companions, 0);
         if (hovered) queuePaletteRoundedRect(state, row, paletteColor(hoverFill()), theme.scaledUi(8.0));
         const cy = row.y + row.h * 0.5;
@@ -2162,7 +2181,9 @@ fn renderCompanionsSection(state: *runtime.AppState, rect: palette.Rect, clip: p
             right = renderCompanionBadge(state, row, info.needs_you, true, clip) - theme.scaledUi(6.0);
         } else {
             var meta_buf: [24]u8 = undefined;
-            const meta = if (info.workspaces > 0) std.fmt.bufPrint(&meta_buf, "{d} ws", .{info.workspaces}) catch "" else "idle";
+            // R5: "Setting up" while its first-run onboarding is open.
+            const setting_up = index < state.companion_roster.count and state.companion_roster.entries[index].setup_pending;
+            const meta = if (setting_up) "Setting up" else if (info.workspaces > 0) std.fmt.bufPrint(&meta_buf, "{d} ws", .{info.workspaces}) catch "" else "idle";
             const meta_w = text_measure.textWidth(.ui, meta_font, meta);
             queuePaletteText(state, .{ .x = right - meta_w, .y = @round(cy - meta_font * 0.65), .w = meta_w + 1.0, .h = meta_font * 1.3 }, meta, paletteColor(theme.COLOR_TEXT_SUBTLE), meta_font, clip);
             right -= meta_w + theme.scaledUi(6.0);
@@ -2229,7 +2250,7 @@ fn renderWorkspaceSwitcherTrigger(state: *runtime.AppState, rect: palette.Rect, 
     // No resting chrome: the trigger sits flush on the rail and only shows
     // the accent wash on hover / while the switcher is open.
     if (hovered) queuePaletteRoundedRect(state, snapRect(rect), paletteColor(hoverFill()), radius);
-    addPaletteHit(rect, .workspace_switcher, state.project_controller.selected_index, 0);
+    addPaletteHit(rect, .workspace_switcher, state.sidebarProjectIndex(), 0);
     offerTooltip(state, rect, "Switch workspace");
 
     const projects = state.project_controller.projects.items;
@@ -2287,7 +2308,7 @@ const OpenUnit = struct {
 /// (stable, so ties keep workspace + layout order).
 fn collectOpenUnits(state: *runtime.AppState, all_scope: bool) []OpenUnit {
     const projects = state.project_controller.projects.items;
-    const selected_index = state.project_controller.selected_index;
+    const selected_index = state.sidebarProjectIndex();
     var total: usize = 0;
     for (projects, 0..) |*project, index| {
         if (!all_scope and index != selected_index) continue;
@@ -2336,7 +2357,7 @@ fn focusOpenUnit(state: *runtime.AppState, unit: OpenUnit) bool {
 /// Index of the unit holding the focused pane of the selected workspace.
 fn focusedOpenUnitIndex(state: *runtime.AppState, units: []const OpenUnit) ?usize {
     const projects = state.project_controller.projects.items;
-    const selected = state.project_controller.selected_index;
+    const selected = state.sidebarProjectIndex();
     if (selected >= projects.len) return null;
     const layout = &projects[selected].workspace_layout;
     const focused = layout.focused_pane_id orelse return null;
@@ -2665,14 +2686,14 @@ pub fn focusAttentionClusterRowAtIndex(state: *runtime.AppState, row_index: usiz
     const row_count = collectAttentionClusterRows(state, &rows);
     if (row_index >= row_count) return false;
     sortAttentionClusterRows(rows[0..row_count]);
-    const current_pane_id = if (state.project_controller.selected_index < state.project_controller.projects.items.len)
-        state.project_controller.projects.items[state.project_controller.selected_index].workspace_layout.focused_pane_id
+    const current_pane_id = if (state.sidebarProjectIndex() < state.project_controller.projects.items.len)
+        state.project_controller.projects.items[state.sidebarProjectIndex()].workspace_layout.focused_pane_id
     else
         null;
     var current_row: ?usize = null;
     if (current_pane_id) |pane_id| {
         for (rows[0..row_count], 0..) |candidate, index| {
-            if (candidate.project_index == state.project_controller.selected_index and candidate.pane.id == pane_id) {
+            if (candidate.project_index == state.sidebarProjectIndex() and candidate.pane.id == pane_id) {
                 current_row = index;
                 break;
             }
@@ -2695,13 +2716,13 @@ pub fn focusAdjacentAttentionClusterRow(state: *runtime.AppState, delta: i32) bo
     if (row_count == 0) return false;
     sortAttentionClusterRows(rows[0..row_count]);
 
-    const current_pane_id = if (state.project_controller.selected_index < state.project_controller.projects.items.len)
-        state.project_controller.projects.items[state.project_controller.selected_index].workspace_layout.focused_pane_id
+    const current_pane_id = if (state.sidebarProjectIndex() < state.project_controller.projects.items.len)
+        state.project_controller.projects.items[state.sidebarProjectIndex()].workspace_layout.focused_pane_id
     else
         null;
     const target_index = adjacentAttentionClusterRowIndex(
         rows[0..row_count],
-        state.project_controller.selected_index,
+        state.sidebarProjectIndex(),
         current_pane_id,
         delta,
     );
@@ -2925,7 +2946,7 @@ fn renderOpenPaneUnit(
     const group_id = layout.scrollGroupIdForPane(pane.id) orelse return y_in;
     // Ctrl+N tips address the selected workspace's tabs only; a split tile
     // shares one ordinal and its mini-rows show none.
-    const shortcuts = row_ordinal != null or project_index == state.project_controller.selected_index;
+    const shortcuts = row_ordinal != null or project_index == state.sidebarProjectIndex();
     const tab_index = row_ordinal orelse if (shortcuts) native_state.workspace_tabs.indexOfTab(selected_tabs, group_id) else null;
     const height = openUnitHeight(layout, unit.pane_index);
     if (layout.scrollGroupPaneCount(group_id) > 1) {
@@ -3062,7 +3083,7 @@ fn renderOpenPaneRow(
         null;
     // One selected treatment per pane: a pane that is also an ACTIVE row
     // keeps its selected fill on the ACTIVE row only.
-    const focused = state.project_controller.selected_index == project_index and layout.focused_pane_id == pane.id and
+    const focused = state.sidebarProjectIndex() == project_index and layout.focused_pane_id == pane.id and
         (show_workspace_tag or !paneShownInActive(project_index, pane.id));
     const hovered = state.transcript_controller.palette_mouse_in_workspace and rectContainsPoint(rect, state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y);
     // Selection is the only accent fill; hover is a neutral tint so a
@@ -4497,22 +4518,43 @@ test "pinned Companions row shows by default and hides with its setting" {
     const rail: palette.Rect = .{ .x = 0, .y = 0, .w = 260, .h = 700 };
     const hasCompanionsHit = struct {
         fn check() ?palette.Rect {
-            for (palette_hits[0..palette_hit_count]) |hit| if (hit.kind == .companions) return hit.rect;
+            for (palette_hits[0..palette_hit_count]) |hit| if (hit.kind == .companions_toggle) return hit.rect;
             return null;
         }
     }.check;
 
     renderPalette(&state, rail);
     const row = hasCompanionsHit() orelse return error.TestExpectedEqual;
-    // Pinned above the workspace switcher, and a keyboard stop in the top band.
+    // Top to bottom (R3): search, "Needs you" + COMPANIONS, then the
+    // workspace switcher dividing them from the thread lists.
+    var search_rect: ?palette.Rect = null;
+    var switcher_rect: ?palette.Rect = null;
     for (palette_hits[0..palette_hit_count]) |hit| {
-        if (hit.kind == .workspace_switcher) try std.testing.expect(hit.rect.y >= row.y + row.h);
+        if (hit.kind == .workspace_switcher) switcher_rect = hit.rect;
+        if (hit.kind == .command_palette) search_rect = hit.rect;
     }
+    try std.testing.expect(search_rect.?.y + search_rect.?.h <= row.y);
+    try std.testing.expect(switcher_rect.?.y >= row.y + row.h);
+    // Tab order follows the same order.
+    var order_buf: [focus_stops.len]usize = undefined;
+    const order = focusOrder(focus_stops[0..focus_stop_count], &order_buf);
+    var search_pos: ?usize = null;
+    var companions_pos: ?usize = null;
+    var switcher_pos: ?usize = null;
+    for (order, 0..) |stop_index, position| switch (focus_stops[stop_index].key.kind) {
+        .command_palette => search_pos = position,
+        .companions_toggle => companions_pos = position,
+        .workspace_switcher => switcher_pos = position,
+        else => {},
+    };
+    try std.testing.expect(search_pos.? < companions_pos.? and companions_pos.? < switcher_pos.?);
     var stop_found = false;
-    for (focus_stops[0..focus_stop_count]) |stop| if (stop.key.kind == .companions) {
+    for (focus_stops[0..focus_stop_count]) |stop| if (stop.key.kind == .companions_toggle) {
         stop_found = true;
     };
     try std.testing.expect(stop_found);
+    // Nothing needs the user yet: no "Needs you" row.
+    for (palette_hits[0..palette_hit_count]) |hit| try std.testing.expect(hit.kind != .companions);
     try std.testing.expect(wantsPointerAt(&state, row.x + 4.0, row.y + 4.0));
 
     // COMPANIONS: the "+" caption button, and one row per companion.
@@ -4535,6 +4577,12 @@ test "pinned Companions row shows by default and hides with its setting" {
     };
     try std.testing.expectEqual(@as(usize, 2), rows);
     try std.testing.expectEqual(@as(usize, 1), companion_ui.sidebarNeedsYouTotal(&state));
+    // "Needs you" shows now that something needs the user (hidden at zero).
+    var needs_rows: usize = 0;
+    for (palette_hits[0..palette_hit_count]) |hit| if (hit.kind == .companions) {
+        needs_rows += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 1), needs_rows);
     state.companion_controller.sidebar_collapsed = true;
     state.palette_overlay_batch.clear();
     renderPalette(&state, rail);

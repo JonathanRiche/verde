@@ -116,6 +116,9 @@ pub const HitAction = enum {
     sheet_brain,
     /// Index into the chosen harness's model options.
     sheet_model,
+    /// R3 create sheet: Effort level (index) and Speed (0 standard, 1 fast).
+    sheet_effort,
+    sheet_speed,
     /// Index into `Autonomy.all`.
     sheet_autonomy,
     sheet_cancel,
@@ -124,6 +127,8 @@ pub const HitAction = enum {
     brain_provider,
     brain_model,
     brain_reasoning,
+    /// R3 brain menu: Standard (0) / Fast (1).
+    brain_speed,
     toggle_expand,
     text_copy,
     text_select_all,
@@ -675,7 +680,7 @@ pub const CrewIndexRow = struct {
     attention: Attention = .idle,
 };
 
-pub const CardKind = enum { approval, routine_proposal, workspace_request, budget, blocked, other };
+pub const CardKind = enum { approval, routine_proposal, workspace_request, budget, blocked, self_change, other };
 
 /// `companion.needs_you.list` card, with the ids its buttons need.
 pub const NeedsCard = struct {
@@ -767,6 +772,9 @@ pub const Sheet = struct {
     brain: usize = 0,
     /// Index into that harness's composer model options.
     model: usize = 0,
+    /// R3: index into the model's effort levels, and the Fast toggle.
+    effort: usize = 0,
+    fast: bool = false,
     /// Suggestion cycle position for the dice button.
     suggestion: usize = 0,
     /// A create was sent; the sheet closes once the roster shows it.

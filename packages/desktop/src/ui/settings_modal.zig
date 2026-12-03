@@ -56,6 +56,7 @@ pub const Control = enum(u8) {
     companion_reduce_motion,
     companion_sidebar_entry,
     companion_palette_commands,
+    companion_header_details,
     tool_groups_collapsed,
     tool_groups_expanded,
     tool_groups_remember_last,
@@ -253,6 +254,7 @@ const SettingsLayout = struct {
     companion_reduce_motion: palette.Rect,
     companion_sidebar_entry: palette.Rect,
     companion_palette_commands: palette.Rect,
+    companion_header_details: palette.Rect,
     ui_font_dec: palette.Rect,
     ui_font_inc: palette.Rect,
     reduced_motion: palette.Rect,
@@ -523,7 +525,7 @@ fn computeLayout(state: *runtime.AppState, width: f32, height: f32) SettingsLayo
         m.row_gap;
     const companion_h = m.card_pad * 2.0 + m.title_h + m.row_gap +
         m.row_h + m.inner_gap + m.label_h +
-        if (companion_enabled) m.row_gap + m.label_h + m.inner_gap + 4.0 * m.row_h + 3.0 * m.row_gap else 0.0;
+        if (companion_enabled) m.row_gap + m.label_h + m.inner_gap + 5.0 * m.row_h + 4.0 * m.row_gap else 0.0;
     const transcript_h = m.card_pad * 2.0 + m.title_h + m.row_gap +
         labeled + m.row_gap +
         labeled;
@@ -680,6 +682,12 @@ fn computeLayout(state: *runtime.AppState, width: f32, height: f32) SettingsLayo
     const companion_palette_commands: palette.Rect = .{
         .x = companion_x,
         .y = companion_row_y + 3.0 * (m.row_h + m.row_gap),
+        .w = content_w - m.card_pad * 2.0,
+        .h = m.row_h,
+    };
+    const companion_header_details: palette.Rect = .{
+        .x = companion_x,
+        .y = companion_row_y + 4.0 * (m.row_h + m.row_gap),
         .w = content_w - m.card_pad * 2.0,
         .h = m.row_h,
     };
@@ -1008,6 +1016,7 @@ fn computeLayout(state: *runtime.AppState, width: f32, height: f32) SettingsLayo
         .companion_reduce_motion = companion_reduce_motion,
         .companion_sidebar_entry = companion_sidebar_entry,
         .companion_palette_commands = companion_palette_commands,
+        .companion_header_details = companion_header_details,
         .ui_font_dec = ui_stepper.dec,
         .ui_font_inc = ui_stepper.inc,
         .reduced_motion = reduced_motion,
@@ -1597,6 +1606,7 @@ pub fn registerHits(state: *runtime.AppState, width: f32, height: f32, sink_queu
             queueControlHit(state, layout.companion_reduce_motion, layout.body_clip, .companion_reduce_motion, queue_hit);
             queueControlHit(state, layout.companion_sidebar_entry, layout.body_clip, .companion_sidebar_entry, queue_hit);
             queueControlHit(state, layout.companion_palette_commands, layout.body_clip, .companion_palette_commands, queue_hit);
+            queueControlHit(state, layout.companion_header_details, layout.body_clip, .companion_header_details, queue_hit);
         }
     }
     if (category == .workspace) {
@@ -1826,6 +1836,7 @@ pub fn render(state: *runtime.AppState, width: f32, height: f32) void {
             drawSwitchRow(state, layout.companion_reduce_motion, "Reduce companion motion", state.settings_controller.draft.reduced_motion.companion, isControlHovered(state, .companion_reduce_motion), layout.body_clip);
             drawSwitchRow(state, layout.companion_sidebar_entry, "Show Companions in sidebar", state.settings_controller.draft.companion_sidebar_entry, isControlHovered(state, .companion_sidebar_entry), layout.body_clip);
             drawSwitchRow(state, layout.companion_palette_commands, "Show companion commands in the command palette", state.settings_controller.draft.companion_palette_commands, isControlHovered(state, .companion_palette_commands), layout.body_clip);
+            drawSwitchRow(state, layout.companion_header_details, "Show workspace scope in companion header", state.settings_controller.draft.companion_header_details, isControlHovered(state, .companion_header_details), layout.body_clip);
         }
     } else if (category == .workspace) {
         drawCard(state, layout.workspace_card, layout.body_clip);
@@ -2414,6 +2425,7 @@ pub fn applyControl(state: *runtime.AppState, control_index: usize) void {
         .companion_reduce_motion => state.settings_controller.draft.reduced_motion.companion = !state.settings_controller.draft.reduced_motion.companion,
         .companion_sidebar_entry => state.settings_controller.draft.companion_sidebar_entry = !state.settings_controller.draft.companion_sidebar_entry,
         .companion_palette_commands => state.settings_controller.draft.companion_palette_commands = !state.settings_controller.draft.companion_palette_commands,
+        .companion_header_details => state.settings_controller.draft.companion_header_details = !state.settings_controller.draft.companion_header_details,
         .tool_groups_collapsed => state.settings_controller.draft.tool_call_group_preference = .collapsed,
         .tool_groups_expanded => state.settings_controller.draft.tool_call_group_preference = .expanded,
         .tool_groups_remember_last => state.settings_controller.draft.tool_call_group_preference = .remember_last,

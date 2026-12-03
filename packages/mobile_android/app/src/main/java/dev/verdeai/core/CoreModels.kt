@@ -1382,6 +1382,8 @@ data class EventCompanionCreate(
     val `provider`: String,
     val `model`: String,
     val `orders`: String? = null,
+    val `effort`: String? = null,
+    val `speed`: String? = null,
 ) : Event()
 
 @Serializable
@@ -1405,8 +1407,9 @@ data class EventCompanionUpdate(
     val `orders`: String? = null,
     val `sort_index`: Long? = null,
     val `lead`: Boolean? = null,
-    val `budget_limit`: Long? = null,
     val `routines_freely`: Boolean? = null,
+    val `effort`: String? = null,
+    val `speed`: String? = null,
 ) : Event()
 
 @Serializable
@@ -1481,17 +1484,6 @@ data class EventCompanionCrewIndexRefresh(
 ) : Event()
 
 @Serializable
-@SerialName("companion_budget_extend")
-data class EventCompanionBudgetExtend(
-    val `api_version`: Long = 1,
-    val `now_ms`: Long,
-    val `wall_time_ms`: Long,
-    val `intent_id`: String,
-    val `id`: String,
-    val `amount`: Long? = null,
-) : Event()
-
-@Serializable
 @SerialName("companion_memory_write")
 data class EventCompanionMemoryWrite(
     val `api_version`: Long = 1,
@@ -1536,6 +1528,18 @@ data class EventCompanionAccessResolve(
     val `id`: String,
     val `request_id`: String,
     val `action`: String,
+) : Event()
+
+@Serializable
+@SerialName("companion_self_change_resolve")
+data class EventCompanionSelfChangeResolve(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `id`: String,
+    val `request_id`: String,
+    val `approve`: Boolean,
 ) : Event()
 
 @Serializable
@@ -1632,6 +1636,8 @@ data class EventCompanionBrainSwitch(
     val `companion_id`: String? = null,
     val `provider`: String,
     val `model`: String,
+    val `effort`: String? = null,
+    val `speed`: String? = null,
     val `brief`: Boolean? = null,
 ) : Event()
 
@@ -3047,13 +3053,10 @@ enum class CompanionKeyRole {
 }
 
 @Serializable
-data class CompanionBudget(
-    val `used`: Long = 0,
-    val `limit`: Long = 20,
-    val `extra_today`: Long = 0,
-    val `day`: String = "",
-    val `paused`: Boolean = false,
-)
+enum class CompanionSetupState {
+    `pending`,
+    `done`,
+}
 
 @Serializable
 data class CompanionEntry(
@@ -3074,9 +3077,11 @@ data class CompanionEntry(
     val `created_at_ms`: Long = 0,
     val `updated_at_ms`: Long = 0,
     val `lead`: Boolean = false,
-    val `budget`: CompanionBudget = CompanionBudget(`used` = 0, `limit` = 20, `extra_today` = 0, `day` = "", `paused` = false),
     val `needs_you`: Long = 0,
     val `routines_freely`: Boolean = false,
+    val `effort`: String = "",
+    val `speed`: String = "",
+    val `setup_state`: CompanionSetupState = CompanionSetupState.`done`,
 )
 
 @Serializable
@@ -3269,9 +3274,6 @@ data class CompanionNeedsYouCard(
     val `prompt`: String = "",
     val `workspace_label`: String = "",
     val `reason`: String = "",
-    val `used`: Long = 0,
-    val `limit`: Long = 0,
-    val `paused`: Boolean = false,
     val `created_at_ms`: Long = 0,
     val `detail_json`: String = "{}",
 )

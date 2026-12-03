@@ -13,20 +13,16 @@ final class CompanionsTabTests: XCTestCase {
         CompanionCrewEntry(companion_id: "a", workspace_id: workspace, thread_id: thread, title: title, status: status, updated_at_ms: at)
     }
 
-    func testDecodesLeadBudgetAndNeedsYou() throws {
-        let json = #"{"id":"a","name":"Juniper","lead":true,"budget":{"used":8,"limit":20,"extra_today":0,"day":"2026-12-02","paused":false},"routines_freely":true,"needs_you":2}"#
+    func testDecodesLeadNeedsYouAndRoutines() throws {
+        let json = #"{"id":"a","name":"Juniper","lead":true,"routines_freely":true,"needs_you":2}"#
         let decoded = try JSONDecoder().decode(CompanionRow.self, from: Data(json.utf8))
         XCTAssertTrue(decoded.lead)
         XCTAssertTrue(decoded.leadKnown)
-        XCTAssertEqual(decoded.budget?.text, "8/20 today")
-        XCTAssertEqual(decoded.budget?.fraction ?? 0, 0.4, accuracy: 1e-4)
         XCTAssertEqual(decoded.needs_you, 2)
         XCTAssertTrue(decoded.routines_freely)
         let old = try JSONDecoder().decode(CompanionRow.self, from: Data(#"{"id":"b","name":"Otto"}"#.utf8))
         XCTAssertFalse(old.leadKnown, "hosts without R2 fields hide Make lead")
-        XCTAssertNil(old.budget)
         XCTAssertNil(old.needs_you)
-        XCTAssertEqual(CompanionBudget(used: 21, limit: 20, extra_today: 10).text, "21/30 today")
     }
 
     func testLeadTravelsOnlyWhenSet() {
@@ -112,15 +108,16 @@ final class CompanionsTabTests: XCTestCase {
         XCTAssertEqual(companionTabAccessibilityLabel(needsYou: 0), "Companions")
     }
 
-    func testEditPatchCarriesBudgetAndRoutines() {
+    func testEditPatchCarriesRoutinesAndBrain() {
         var patch = CompanionPatch()
-        patch.budget_limit = 5000
         patch.routines_freely = true
+        patch.effort = "high"
+        patch.speed = ""
         let params = patch.params(id: "a")
-        guard case .integer(1000)? = params["budget_limit"], case .bool(true)? = params["routines_freely"] else {
-            return XCTFail("budget_limit is clamped to 1...1000 and routines_freely travels")
+        guard case .bool(true)? = params["routines_freely"], case .string("high")? = params["effort"], case .string("")? = params["speed"] else {
+            return XCTFail("routines_freely, effort and speed travel")
         }
-        XCTAssertEqual(CompanionIntent.tag(.budgetExtend), "companion_budget_extend")
+        XCTAssertNil(params["budget_limit"], "R4: no budget")
         XCTAssertEqual(CompanionIntent.tag(.crewIndexRefresh), "companion_crew_index_refresh")
         XCTAssertEqual(CompanionIntent.tag(.accessResolve), "companion_access_resolve")
         XCTAssertEqual(CompanionIntent.tag(.memoryUndo), "companion_memory_undo")
@@ -167,9 +164,68 @@ final class CompanionsTabTests: XCTestCase {
         XCTAssertEqual(companionCardActions(CompanionNeedsYouCard(kind: "workspace_request", request_id: "r"), name: "Juniper"),
                        ["Allow once", "Add to Juniper's workspaces", "Deny"])
         XCTAssertEqual(companionCardActions(CompanionNeedsYouCard(kind: "routine_proposal", schedule_id: "s"), name: "Juniper"), ["Approve", "Deny"])
-        XCTAssertEqual(companionCardActions(CompanionNeedsYouCard(kind: "budget", used: 16, limit: 20), name: "Juniper"), ["Add 10"])
-        XCTAssertEqual(companionCardTitle(CompanionNeedsYouCard(kind: "budget", used: 20, limit: 20, paused: true), name: "Juniper"),
-                       "Juniper used 20 of 20 background turns today · routines paused")
+        XCTAssertNil(CompanionNeedsYouCard(kind: "budget").cardKind, "R4: budget cards are gone")
         XCTAssertNil(CompanionNeedsYouCard(kind: "something_new").cardKind)
+    }
+
+    func testComposerBrainPatchOnlySendsChanges() {
+        var row = CompanionRow(id: "a", name: "Juniper", provider: "claude", model: "opus")
+        row.effort = "high"
+        XCTAssertTrue(companionBrainPatch(row, model: "opus", effort: "high", speed: nil).isEmpty)
+        let patch = companionBrainPatch(row, model: "default", effort: "default", speed: "fast")
+        XCTAssertNil(patch.model, "a default model choice never replaces the saved model")
+        XCTAssertEqual(patch.effort, "", "a default effort is the harness default")
+        XCTAssertEqual(patch.speed, "fast")
+        XCTAssertEqual(companionBrainPatch(row, model: "sonnet", effort: nil, speed: nil).model, "sonnet")
+    }
+
+    func testDraftOmitsDefaultEffortAndSpeed() throws {
+        let draft = CompanionDraft(name: "Kai", provider: "claude", model: "opus", effort: "default", speed: "fast")
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(draft)) as? [String: Any])
+        XCTAssertNil(object["effort"])
+        XCTAssertEqual(object["speed"] as? String, "fast")
+    }
+
+    func testHeaderAndTabCounts() {
+        XCTAssertEqual(CompanionLookPrefs.headerScopeKey, "companions.companion_header_details")
+        XCTAssertFalse(UserDefaults(suiteName: "header-\(UUID().uuidString)")?.bool(forKey: CompanionLookPrefs.headerScopeKey) ?? true,
+                       "the scope pill is off by default")
+        let info = CompanionCardInfo(state: .working, status: "", needsYou: 2, working: 3, workspaces: [])
+        XCTAssertEqual(companionTabCount(.needs, info: info), " 2")
+        XCTAssertEqual(companionTabCount(.crew, info: info), " 3")
+        XCTAssertEqual(companionTabCount(.chat, info: info), "")
+    }
+
+    private func toolRow(_ id: String, _ title: String, input: String = "{}", status: String = "completed") -> ChatRow {
+        ChatRow(id: id, role: "assistant", kind: "tool", body: "",
+                tool: ChatTool(id: "c" + id, kind: "mcp", status: status, title: title, input: input, output: "{}"))
+    }
+
+    func testSelfToolChips() {
+        let chips = selfToolChips([
+            toolRow("1", "verde · update_soul", input: #"{"append":"Concise."}"#),
+            toolRow("2", "verde · update_profile", input: #"{"name":"Otto"}"#),
+            toolRow("3", "verde · update_profile", input: #"{"look":"leo"}"#),
+            toolRow("4", "verde · set_autonomy", input: #"{"level":"autonomous","reason":"x"}"#),
+            toolRow("5", "verde · finish_setup", input: #"{"summary":"ok"}"#),
+            toolRow("6", "verde · update_user", status: "failed"),
+            toolRow("7", "ls"),
+        ])
+        XCTAssertEqual(chips.map(\.text), ["✏️ Updated personality", "✏️ Renamed to Otto", "✏️ Changed its look",
+                                            "✏️ Autonomy: Autonomous", "✓ Setup finished"])
+        XCTAssertEqual(chips.map(\.memoryLink), [true, true, false, false, true])
+    }
+
+    func testSetupAndSelfChange() throws {
+        let pending = try JSONDecoder().decode(CompanionRow.self, from: Data(#"{"id":"a","name":"Juniper","setup_state":"pending"}"#.utf8))
+        XCTAssertTrue(pending.setupPending)
+        XCTAssertEqual(companionCardInfo(row: pending, crew: [], ownStatus: nil, needs: [], connected: true, labels: [:]).status,
+                       "Setting up · Juniper is getting to know you")
+        XCTAssertFalse(CompanionRow(id: "b", name: "Otto").setupPending)
+        let card = CompanionNeedsYouCard(kind: "self_change", title: "Autonomy to Autonomous", request_id: "r")
+        XCTAssertEqual(card.cardKind, .selfChange)
+        XCTAssertEqual(companionCardActions(card, name: "Juniper"), ["Approve", "Deny"])
+        XCTAssertEqual(companionCardTitle(card, name: "Juniper"), "Juniper wants to change: Autonomy to Autonomous")
+        XCTAssertEqual(CompanionIntent.tag(.selfChangeResolve), "companion_self_change_resolve")
     }
 }

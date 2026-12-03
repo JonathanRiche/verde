@@ -118,7 +118,7 @@ class CompanionHeaderTest {
                 val density = androidx.compose.ui.platform.LocalDensity.current
                 CompositionLocalProvider(androidx.compose.ui.platform.LocalDensity provides androidx.compose.ui.unit.Density(density.density, 2f)) {
                     androidx.compose.foundation.layout.Box(androidx.compose.ui.Modifier.requiredWidth(360.dp)) {
-                        CompanionHeader(dev.verdeai.core.CompanionEntry("sprout", "Sprout", budget = dev.verdeai.core.CompanionBudget()), null, CompanionState.Idle,
+                        CompanionHeader(dev.verdeai.core.CompanionEntry("sprout", "Sprout"), null, CompanionState.Idle,
                             "1 chat failed", true, {}, {}, {}, {}, onLive = {}, onScheduled = {})
                     }
                 }

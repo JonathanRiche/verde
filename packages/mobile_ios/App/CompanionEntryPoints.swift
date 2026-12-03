@@ -51,11 +51,14 @@ func companionEntryVisibility(showShortcuts: Bool, available: Bool, companionCou
     return CompanionEntryVisibility(listRow: available, homeCard: shown && companionCount == 0, tab: shown)
 }
 
-/// The workspace list beside the Companions row: the row stands for `verde-companions`, so that
-/// workspace is listed once. With the row hidden the workspace shows like any other.
-func workspacesBesideCompanionRow(_ items: [Workspace], rowShown: Bool) -> [Workspace] {
-    rowShown ? items.filter { $0.workspace_id != companionsWorkspaceID } : items
+/// R3: workspaces as people see them. `verde-companions` is never listed as a workspace on iOS;
+/// the Companions row, tab and sheet are its view.
+func listedWorkspaces(_ items: [Workspace]) -> [Workspace] {
+    items.filter { $0.workspace_id != companionsWorkspaceID }
 }
+
+/// The workspace list beside the Companions row (R3: never lists `verde-companions`, row or not).
+func workspacesBesideCompanionRow(_ items: [Workspace], rowShown: Bool) -> [Workspace] { listedWorkspaces(items) }
 
 /// The row's second line: who is there, or the way to start.
 func companionRowSubtitle(names: [String]?) -> String {
@@ -228,5 +231,20 @@ struct CompanionStartedByBar: View {
         .accessibilityLabel(label.replacingOccurrences(of: "↩ ", with: ""))
         .accessibilityHint("Opens \(row.name).")
         .accessibilityIdentifier("chat-back-to-companion")
+    }
+}
+
+/// R5: "Setting up · <Name> is getting to know you" while onboarding is pending.
+struct CompanionSetupNote: View {
+    let name: String
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "sparkles").font(.system(size: 11)).foregroundStyle(VerdeTheme.accent).accessibilityHidden(true)
+            Text(companionSetupNote(name: name)).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted).lineLimit(2)
+            Spacer(minLength: 0)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("companion-setup-note")
     }
 }

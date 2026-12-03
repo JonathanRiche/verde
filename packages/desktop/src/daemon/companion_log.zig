@@ -30,6 +30,8 @@ pub const Kind = enum {
     approval_resolved,
     wake,
     @"error",
+    /// The companion changed its own profile, autonomy, scope or setup.
+    self_update,
 };
 
 pub const Activity = struct {

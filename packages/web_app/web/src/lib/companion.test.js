@@ -72,6 +72,24 @@ describe('mutations', () => {
     expect(codex.model.length).toBeGreaterThan(0)
   })
 
+  test('effort and speed: sent only when chosen; offered per the composer catalog', async () => {
+    const { brainExtras, normalizeBrainExtras, companionBrainFromPane } = await import('./companion')
+    expect(createParams({ name: 'A', provider: 'codex', effort: 'high', speed: 'fast' })).toMatchObject({ provider: 'codex', effort: 'high', speed: 'fast' })
+    expect('effort' in createParams({ name: 'A', provider: 'codex' })).toBe(false)
+    // A choice for another harness never leaks into the default one.
+    expect('effort' in createParams({ name: 'A', provider: '', effort: 'high' })).toBe(false)
+    const codexModel = modelOptionsFor('codex')[0].value
+    const codex = brainExtras('codex', codexModel)
+    expect(codex.fast).toBe(true)
+    expect(codex.efforts[0]).toEqual({ value: '', label: 'Default' })
+    expect(brainExtras('claude', modelOptionsFor('claude')[0].value).fast).toBe(false)
+    expect(normalizeBrainExtras('nope', 'fast', { efforts: [{ value: '', label: 'Default' }], fast: false })).toEqual({ effort: '', speed: '' })
+    expect(companionBrainFromPane({ provider: 'codex', model: 'm', reasoning_effort: 'high', fast_mode: true }))
+      .toEqual({ provider: 'codex', model: 'm', effort: 'high', speed: 'fast' })
+    const current = parseCompanion(row('a', { provider: 'codex', model: 'm', effort: '', speed: '' }))
+    expect(diffPatch(current, { effort: 'high', speed: 'fast' })).toEqual({ effort: 'high', speed: 'fast' })
+  })
+
   test('default harness prefers the new-chat provider, else Claude; default model follows the catalog', () => {
     expect(defaultHarness('codex')).toBe('codex')
     expect(defaultHarness(undefined)).toBe('claude')

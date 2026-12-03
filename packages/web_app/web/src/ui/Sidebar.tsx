@@ -176,13 +176,27 @@ export function Sidebar(props: { drawer?: boolean }) {
             </div>
           </div>
 
+          {/* Top to bottom (and in Tab order): Search, Needs you, COMPANIONS,
+              the workspace switcher between rules, then the thread lists. */}
+          <div class="mt-2.5 flex items-center gap-1">
+            <button
+              type="button"
+              class="flex h-10 min-w-0 flex-1 items-center rounded-[6px] bg-[var(--panel-alt)] px-2 text-[15px] text-[var(--text-subtle)] hover:bg-[var(--accent-hover)] hover:text-white lg:h-[30px] lg:text-[12.5px]"
+              onClick={() => store.setPaletteOpen(true)}
+            >
+              <Icon name="search" class="h-3.5 w-3.5 shrink-0" />
+              <span class="ml-2 truncate">Search</span>
+              <span class="mono ml-auto hidden text-[10px] text-[var(--text-subtle)] lg:inline">Ctrl+Shift+P</span>
+            </button>
+          </div>
+
           <Show when={companionPrefs.sidebarEntry()}>
-            <div class="mt-2.5">
+            <div class="mt-2.5 mb-1">
               <CompanionsSidebarSection />
             </div>
           </Show>
 
-          <div class="mt-2.5 flex items-center gap-1.5">
+          <div class="my-2.5 flex items-center gap-1 border-y border-[var(--border-muted)] py-2.5">
             {/* No resting chrome, like the desktop rail: the trigger sits
                 flush and only shows the accent wash on hover / while open. */}
             <button
@@ -220,18 +234,6 @@ export function Sidebar(props: { drawer?: boolean }) {
             >
               <Icon name="plus" class="h-[18px] w-[18px]" />
             </IconButton>
-          </div>
-
-          <div class="mt-2 flex items-center gap-1">
-            <button
-              type="button"
-              class="flex h-10 min-w-0 flex-1 items-center rounded-[6px] bg-[var(--panel-alt)] px-2 text-[15px] text-[var(--text-subtle)] hover:bg-[var(--accent-hover)] hover:text-white lg:h-[30px] lg:text-[12.5px]"
-              onClick={() => store.setPaletteOpen(true)}
-            >
-              <Icon name="search" class="h-3.5 w-3.5 shrink-0" />
-              <span class="ml-2 truncate">Search</span>
-              <span class="mono ml-auto hidden text-[10px] text-[var(--text-subtle)] lg:inline">Ctrl+Shift+P</span>
-            </button>
             <IconButton label="New chat" onClick={() => newInScope('new-thread')}>
               <Icon name="chat" class="h-[18px] w-[18px]" />
             </IconButton>
@@ -239,6 +241,7 @@ export function Sidebar(props: { drawer?: boolean }) {
               <Icon name="terminal" class="h-[18px] w-[18px]" />
             </IconButton>
           </div>
+
         </div>
 
         <div

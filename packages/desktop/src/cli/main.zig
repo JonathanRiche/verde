@@ -5972,6 +5972,40 @@ fn writeMcpCompanionTools(s: *std.json.Stringify) !void {
         .{ .name = "workspace_id", .type_name = "string", .description = "The workspace you need.", .required = true },
         .{ .name = "reason", .type_name = "string", .description = "Why, in one sentence.", .required = true },
     });
+    try writeMcpTypedTool(s, "update_soul", "Companions only: rewrite (body) or add to (append) your SOUL.md: your personality, purpose and style. 64 KB cap.", &.{
+        COMPANION_THREAD_INPUT,
+        .{ .name = "body", .type_name = "string", .description = "The whole new SOUL.md." },
+        .{ .name = "append", .type_name = "string", .description = "Text to add as a new paragraph instead." },
+    });
+    try writeMcpTypedTool(s, "update_user", "Companions only: rewrite (body) or add to (append) your USER.md: what you know about the user. 64 KB cap.", &.{
+        COMPANION_THREAD_INPUT,
+        .{ .name = "body", .type_name = "string", .description = "The whole new USER.md." },
+        .{ .name = "append", .type_name = "string", .description = "Text to add as a new paragraph instead." },
+    });
+    try writeMcpTypedTool(s, "update_profile", "Companions only: change your own name, look (cubby, sprout, moss, wren, cap, bloom, bolt, leo, pup), Cubby shape, color (auto, original or #rrggbb) or standing orders. Applies immediately; only do it when the user asks or agrees.", &.{
+        COMPANION_THREAD_INPUT,
+        .{ .name = "name", .type_name = "string", .description = "New name, 1 to 32 characters." },
+        .{ .name = "look", .type_name = "string", .description = "New look." },
+        .{ .name = "shape", .type_name = "string", .description = "Cubby shape (cube, circle, blob, square, sparkle, clover, heart, flower, drop, pill, triangle, house, cog, hexagon)." },
+        .{ .name = "color", .type_name = "string", .description = "auto, original or #rrggbb." },
+        .{ .name = "orders", .type_name = "string", .description = "Standing orders, at most 1024 bytes." },
+    });
+    try writeMcpTypedTool(s, "set_autonomy", "Companions only: change how independent you are (careful, steady, autonomous) or whether you may create routines freely. Lowering applies now; raising asks the user on a Needs-you card.", &.{
+        COMPANION_THREAD_INPUT,
+        .{ .name = "level", .type_name = "string", .description = "careful, steady or autonomous." },
+        .{ .name = "routines_freely", .type_name = "boolean", .description = "Whether you may create routines without approval." },
+        .{ .name = "reason", .type_name = "string", .description = "Why, in one sentence.", .required = true },
+    });
+    try writeMcpTypedTool(s, "set_scope", "Companions only: change which workspaces you work in. Narrowing applies now; widening asks the user (a workspace request per added workspace, or a Needs-you card for all workspaces).", &.{
+        COMPANION_THREAD_INPUT,
+        .{ .name = "scope", .type_name = "string", .description = "all or selected.", .required = true },
+        .{ .name = "workspace_ids", .type_name = "array", .items_type_name = "string", .description = "Workspaces for scope selected." },
+        .{ .name = "reason", .type_name = "string", .description = "Why, in one sentence.", .required = true },
+    });
+    try writeMcpTypedTool(s, "finish_setup", "Companions only: end onboarding once you have written SOUL.md and USER.md and confirmed a summary, or right away when the user says to skip setup.", &.{
+        COMPANION_THREAD_INPUT,
+        .{ .name = "summary", .type_name = "string", .description = "One-line summary of what you set up." },
+    });
 }
 
 fn mcpCompanionMethod(tool_name: []const u8) ?[]const u8 {
@@ -5981,6 +6015,12 @@ fn mcpCompanionMethod(tool_name: []const u8) ?[]const u8 {
         .{ "journal", "companion.journal.append" },
         .{ "propose_routine", "companion.routine.propose" },
         .{ "request_workspace", "companion.access.request" },
+        .{ "update_soul", "companion.self.update_soul" },
+        .{ "update_user", "companion.self.update_user" },
+        .{ "update_profile", "companion.self.update_profile" },
+        .{ "set_autonomy", "companion.self.set_autonomy" },
+        .{ "set_scope", "companion.self.set_scope" },
+        .{ "finish_setup", "companion.self.finish_setup" },
     };
     for (pairs) |pair| if (std.mem.eql(u8, tool_name, pair[0])) return pair[1];
     return null;

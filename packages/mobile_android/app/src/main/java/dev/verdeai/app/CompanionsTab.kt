@@ -75,11 +75,45 @@ internal fun companionStatusLine(needsTitle: String?, workingIn: List<String>, s
     else -> "Idle \u00b7 $scopeText"
 }
 
-/** "8/20 today": background turns used of today's limit (including extra). */
-internal fun budgetText(budget: CompanionBudget): String = "${budget.used}/${budget.limit + budget.extra_today} today"
+/** R5: "Setting up · <Name> is getting to know you" while onboarding is pending; null once done. */
+internal fun setupNote(entry: CompanionEntry): String? =
+    if (entry.setup_state.name == "pending") "Setting up \u00b7 ${entry.displayName} is getting to know you" else null
 
-/** At 80% of today's limit the budget card warns; at 100% routines pause. */
-internal fun budgetWarning(budget: CompanionBudget): Boolean = budget.used * 5 >= (budget.limit + budget.extra_today) * 4
+/** R5: a self-tool call shown as a chip; [memory] chips open the Memory tab. */
+internal data class SelfChip(val rowId: String, val text: String, val memory: Boolean, val atMs: Long?)
+
+private fun toolName(tool: ChatTool) = listOfNotNull(tool.title, tool.kind, tool.summary).joinToString(" ").lowercase()
+private fun hasTool(name: String, tool: String) = Regex("(^|[^a-z_])${tool}($|[^a-z_])").containsMatchIn(name)
+
+/** The R5 self tools (`update_soul`, `update_user`, `update_profile`, `finish_setup`, `set_autonomy`, `set_scope`) as chips. */
+internal fun selfChipFrom(row: ChatRow): SelfChip? {
+    val tool = row.tool ?: return null
+    if (tool.status == "failed" || tool.error != null) return null
+    val name = toolName(tool)
+    val input = try { CoreJson.parseToJsonElement(tool.input.orEmpty()) as? kotlinx.serialization.json.JsonObject } catch (_: Exception) { null }
+    fun str(key: String) = (input?.get(key) as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() }
+    val text = when {
+        hasTool(name, "update_soul") -> "\u270f\ufe0f Updated personality" to true
+        hasTool(name, "update_user") -> "\u270f\ufe0f Updated what it knows about you" to true
+        hasTool(name, "update_profile") -> (str("name")?.let { "\u270f\ufe0f Renamed to $it" } ?: "\u270f\ufe0f Updated its profile") to true
+        hasTool(name, "finish_setup") -> "\u2713 Finished setting up" to true
+        hasTool(name, "set_autonomy") -> "\u270f\ufe0f Autonomy: ${str("level") ?: "changed"}" to false
+        hasTool(name, "set_scope") -> "\u270f\ufe0f Works across: ${if (str("scope") == "selected") "selected workspaces" else "all workspaces"}" to false
+        else -> return null
+    }
+    return SelfChip(row.id, text.first, text.second, row.created_at_ms)
+}
+
+internal fun selfChipsIn(items: List<TranscriptItem>): List<SelfChip> = items.flatMap { item ->
+    when (item) {
+        is TranscriptItem.Tool -> listOfNotNull(selfChipFrom(item.row))
+        is TranscriptItem.ToolGroup -> item.rows.mapNotNull(::selfChipFrom)
+        else -> emptyList()
+    }
+}
+
+/** R4: the daily budget has no UI on Android; its needs-you cards are not shown either. */
+internal fun visibleCard(card: CompanionNeedsYouCard): Boolean = card.kind != "budget"
 
 /** One companion's crew from the all-companion index, newest first. */
 internal fun crewOf(index: CompanionCrewIndexView?, companionId: String): List<CompanionCrewEntry> =
@@ -160,8 +194,10 @@ internal fun companionCards(state: CompanionUiState, snapshot: CompanionSnapshot
     return state.companions.orEmpty().map { entry ->
         val isActive = entry.id == active?.id
         val crew = crewRows(index, entry.id, if (isActive) snapshot.crew else null)
-        val needs = maxOf(entry.needs_you.toInt(), if (isActive && index == null) snapshot.pulse.needsYou else 0)
-        val needsTitle = cards?.cards.orEmpty().firstOrNull { it.companion_id == entry.id }?.let { it.title.ifBlank { it.summary } }?.ifBlank { null }
+        // R4: budget cards aren't shown, so they aren't counted when the cards are known.
+        val counted = if (cards?.loaded == true && cards.companion_id == null) cards.cards.count { it.companion_id == entry.id && visibleCard(it) } else entry.needs_you.toInt()
+        val needs = maxOf(counted, if (isActive && index == null) snapshot.pulse.needsYou else 0)
+        val needsTitle = cards?.cards.orEmpty().firstOrNull { it.companion_id == entry.id && visibleCard(it) }?.let { it.title.ifBlank { it.summary } }?.ifBlank { null }
             ?: crew.firstOrNull { it.status.needsYou }?.title
             ?: if (isActive && snapshot.asking) snapshot.needs.firstOrNull()?.title?.ifBlank { null } else null
         val working = crew.filter { it.status.running }.map { label(it.workspaceId) }
@@ -174,7 +210,7 @@ internal fun companionCards(state: CompanionUiState, snapshot: CompanionSnapshot
             else -> CompanionState.Idle
         }
         CompanionCardData(entry, isActive, avatarState,
-            companionStatusLine(if (needs > 0) needsTitle ?: needsLabel(needs) else null, working, companionScopeText(entry, workspaces), done), needs)
+            setupNote(entry) ?: companionStatusLine(if (needs > 0) needsTitle ?: needsLabel(needs) else null, working, companionScopeText(entry, workspaces), done), needs)
     }
 }
 
@@ -212,7 +248,7 @@ private fun CompanionCard(card: CompanionCardData, onClick: () -> Unit) {
     val e = card.entry
     Row(Modifier.testTag("companion-card-${e.id}").fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(VerdeColors.PanelAlt)
         .clickable(role = Role.Button, onClickLabel = "Open ${e.displayName}", onClick = onClick)
-        .nameOnly(listOfNotNull(e.displayName, "lead".takeIf { e.lead }, card.status, budgetText(e.budget),
+        .nameOnly(listOfNotNull(e.displayName, "lead".takeIf { e.lead }, card.status,
             card.needsYou.takeIf { it > 0 }?.let(::needsLabel)).joinToString(", "))
         .padding(12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         CompanionAvatar(e.avatar, card.state, size = 46.dp)
@@ -226,8 +262,6 @@ private fun CompanionCard(card: CompanionCardData, onClick: () -> Unit) {
             }
             Text(card.status, style = MaterialTheme.typography.bodySmall, color = if (card.needsYou > 0) VerdeColors.Warning else VerdeColors.Muted,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text(budgetText(e.budget), style = MaterialTheme.typography.labelSmall,
-                color = if (budgetWarning(e.budget)) VerdeColors.Warning else VerdeColors.Subtle)
         }
     }
 }
@@ -250,8 +284,8 @@ private fun FirstCompanionCreateCard(onCreate: () -> Unit) {
 // ---- Companion screen ----
 
 /**
- * The full companion screen: back, avatar, name (★ for the lead), ⋯; the "↔ scope", "N working"
- * and budget pills; tabs. Opening it makes this companion the active one, so the bubble, crew and
+ * The full companion screen: back, avatar, name (★ for the lead), ⋯ (Works across, Edit, …); tabs.
+ * R3/R4: the "↔ scope" pill shows only with the "Show workspace scope in companion header" pref. Opening it makes this companion the active one, so the bubble, crew and
  * conversation follow it.
  */
 @Composable
@@ -292,8 +326,9 @@ internal fun CompanionScreen(
     val isActive = state.active?.id == id
     val crew = crewRows(index, id, if (isActive) snapshot.crew else null)
     val working = crew.count { it.status.running }
-    val myCards = cards?.takeIf { it.companion_id == id || it.companion_id == null }?.cards.orEmpty().filter { it.companion_id == id || it.companion_id.isEmpty() }
-    val needs = maxOf(entry.needs_you.toInt(), myCards.size)
+    val myCards = cards?.takeIf { it.companion_id == id || it.companion_id == null }?.cards.orEmpty()
+        .filter { (it.companion_id == id || it.companion_id.isEmpty()) && visibleCard(it) }
+    val needs = if (cards?.loaded == true) myCards.size else entry.needs_you.toInt()
     val pose = when {
         !online -> CompanionState.Blocked
         needs > 0 -> CompanionState.Waiting
@@ -305,20 +340,25 @@ internal fun CompanionScreen(
     var scoping by rememberSaveable { mutableStateOf(false) }
     var confirmNew by rememberSaveable { mutableStateOf(false) }
     var confirmDelete by rememberSaveable { mutableStateOf(false) }
-    var extending by rememberSaveable { mutableStateOf(false) }
     fun label(ws: String) = workspaces.find { it.workspace_id == ws }?.label ?: "Workspace"
     Column(Modifier.fillMaxSize().testTag(COMPANION_SCREEN)) {
         Row(Modifier.fillMaxWidth().statusBarsPadding().heightIn(min = 52.dp).padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             IconButton(onClick = onBack, modifier = Modifier.named("Back")) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null, tint = VerdeColors.Accent) }
             CompanionAvatar(entry.avatar, pose, size = 30.dp, description = companionAvatarLabel(entry.displayName, entry.avatarLook, pose))
-            Text(entry.displayName + if (entry.lead) " ★" else "", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Column(Modifier.weight(1f)) {
+                Text(entry.displayName + if (entry.lead) " \u2605" else "", style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                setupNote(entry)?.let { Text(it, Modifier.testTag("companion-setup-note"), style = MaterialTheme.typography.labelSmall, color = VerdeColors.Accent, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis) }
+            }
             Box {
                 IconButton(onClick = { menu = true }, modifier = Modifier.named("More for ${entry.displayName}")) { Icon(Icons.Filled.MoreVert, null) }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     LiveOverMenu()
-                    DropdownMenuItem(text = { Text("Edit…") }, onClick = { menu = false; onEdit() })
+                    DropdownMenuItem(text = { Text("Works across: ${scopeLabel(entry)}\u2026") }, enabled = state.canEdit,
+                        modifier = Modifier.testTag("companion-menu-scope"), onClick = { menu = false; scoping = true })
+                    DropdownMenuItem(text = { Text("Edit\u2026") }, onClick = { menu = false; onEdit() })
                     DropdownMenuItem(text = { Text("New conversation") }, enabled = state.canEdit && entry.thread_id.isNotEmpty(),
                         onClick = { menu = false; confirmNew = true })
                     DropdownMenuItem(text = { Text(if (entry.lead) "Remove lead" else "Make lead") }, enabled = state.canEdit,
@@ -329,11 +369,9 @@ internal fun CompanionScreen(
                 }
             }
         }
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 2.dp),
+        if (companionArtPrefs().headerScope) Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Pill(scopePillText(entry), "companion-scope-pill", onClick = { scoping = true }, enabled = state.canEdit)
-            if (working > 0) Pill("$working working", "companion-working-pill", onClick = { tab = CompanionTab.Crew })
-            Pill(budgetText(entry.budget), "companion-budget-pill", warn = budgetWarning(entry.budget), onClick = { extending = true }, enabled = state.canEdit)
         }
         // Tabs: a scrolling strip, so Memory and Crew stay reachable on narrow phones.
         ScrollableTabRow(selectedTabIndex = tab.ordinal, edgePadding = 8.dp, containerColor = VerdeColors.Background, modifier = Modifier.testTag("companion-tabs")) {
@@ -347,14 +385,15 @@ internal fun CompanionScreen(
             when (tab) {
                 CompanionTab.Chat -> Column(Modifier.fillMaxSize()) {
                     // Crew pills, Remembered chips and cards sit among the messages, at their time.
-                    val inline = rememberCompanionInlines(companion, entry, crew, myCards, ::label, onOpenChat)
+                    val inline = rememberCompanionInlines(companion, entry, crew, myCards, ::label, onOpenChat, onMemory = { tab = CompanionTab.Memory })
                     if (transcript != null && isActive) {
                         val ts by transcript.state.collectAsState()
                         val known = workspaces.flatMap { it.threads }
                         // Inside a companion's own chat `@` offers files, not companions.
                         CompositionLocalProvider(LocalCompanionMentions provides emptyList(), LocalCompanionAsk provides null) {
                             CompanionConversation(transcript, ts, entry, known, voice, onBrain = onEdit, onCitation = { onCitation(entry.workspace_id, it) },
-                                onOpenThread = { onOpenChat(entry.workspace_id, it) }, inline = inline)
+                                onOpenThread = { onOpenChat(entry.workspace_id, it) }, inline = inline,
+                                onSelection = { companion.persistBrain(entry, it) })
                         }
                     } else Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Text(if (entry.thread_id.isEmpty()) "Waking ${entry.displayName}…" else "Loading the conversation…", color = VerdeColors.Muted)
@@ -372,11 +411,6 @@ internal fun CompanionScreen(
         scoping = false
         companion.update(entry.id, patch)
     }
-    if (extending) AlertDialog(onDismissRequest = { extending = false }, title = { LiveOverModal(); Text("Today's budget") },
-        text = { Text("${entry.displayName} has used ${budgetText(entry.budget)} of its background turns (routines and wake-ups; your messages don't count)." +
-            if (entry.budget.used >= entry.budget.limit + entry.budget.extra_today) " Routines are paused until tomorrow." else "") },
-        confirmButton = { TextButton(onClick = { extending = false; companion.extendBudget(entry.id) }, modifier = Modifier.testTag("budget-extend")) { Text("Add 10 for today") } },
-        dismissButton = { TextButton(onClick = { extending = false }) { Text("Close") } })
     if (confirmNew) AlertDialog(onDismissRequest = { confirmNew = false }, title = { LiveOverModal(); Text("Start a new conversation?") },
         text = { Text("${entry.displayName} starts fresh. The current conversation is archived on the host.") },
         confirmButton = { TextButton(onClick = { confirmNew = false; companion.newConversation(entry.id) }) { Text("New conversation") } },
@@ -389,7 +423,8 @@ internal fun CompanionScreen(
 }
 
 @Composable
-private fun Pill(text: String, tag: String, enabled: Boolean = true, warn: Boolean = false, onClick: () -> Unit) {
+private fun Pill(text: String, tag: String, enabled: Boolean = true, onClick: () -> Unit) {
+    val warn = false
     Box(Modifier.testTag(tag).heightIn(min = 36.dp).clip(CircleShape).background(if (warn) VerdeColors.WarningPanel else VerdeColors.PanelAlt, CircleShape)
         .border(1.dp, if (warn) VerdeColors.Warning else VerdeColors.Border, CircleShape).clickable(enabled = enabled, role = Role.Button, onClick = onClick)
         .nameOnly(text).padding(horizontal = 12.dp, vertical = 6.dp), contentAlignment = Alignment.Center) {
@@ -472,7 +507,7 @@ private fun NeedsTab(companion: CompanionModel, entry: CompanionEntry, cards: Li
             NeedsCard(card, entry, label, enabled, onOpenChat,
                 onRoutine = { approve -> companion.resolveRoutine(entry.id, card.schedule_id, approve) },
                 onAccess = { action -> companion.resolveAccess(entry.id, card.request_id, action) },
-                onExtend = { companion.extendBudget(entry.id) })
+                onSelfChange = { approve -> companion.resolveSelfChange(entry.id, card.request_id, approve) })
         }
     }
 }
@@ -482,14 +517,14 @@ internal fun needsCardTitle(card: CompanionNeedsYouCard, name: String, workspace
     "approval" -> "Approve: " + card.title.ifBlank { card.summary.ifBlank { "a command" } }
     "routine_proposal" -> "$name proposes a routine: " + card.title.ifBlank { card.summary }
     "workspace_request" -> "$name wants a new workspace: $workspace"
-    "budget" -> "$name is near today's budget"
+    "self_change" -> "$name asks to " + card.title.ifBlank { card.summary.ifBlank { "change its settings" } }.replaceFirstChar { it.lowercase() }
     "blocked" -> "Blocked: " + card.title.ifBlank { card.summary.ifBlank { "a chat" } }
     else -> card.title.ifBlank { card.summary.ifBlank { card.kind } }
 }
 
 @Composable
 internal fun NeedsCard(card: CompanionNeedsYouCard, entry: CompanionEntry, label: (String) -> String, enabled: Boolean,
-    onOpenChat: (String, String) -> Unit, onRoutine: (Boolean) -> Unit, onAccess: (String) -> Unit, onExtend: () -> Unit) {
+    onOpenChat: (String, String) -> Unit, onRoutine: (Boolean) -> Unit, onAccess: (String) -> Unit, onSelfChange: (Boolean) -> Unit = {}) {
     val name = entry.displayName
     val ws = card.workspace_id.takeIf { it.isNotEmpty() }?.let(label) ?: ""
     Column(Modifier.testTag("needs-card-${card.kind}").fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(VerdeColors.PanelAlt)
@@ -503,6 +538,10 @@ internal fun NeedsCard(card: CompanionNeedsYouCard, entry: CompanionEntry, label
         }
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             when (card.kind) {
+                "self_change" -> {
+                    Button(onClick = { onSelfChange(true) }, enabled = enabled, shape = MaterialTheme.shapes.small) { Text("Approve") }
+                    OutlinedButton(onClick = { onSelfChange(false) }, enabled = enabled, shape = MaterialTheme.shapes.small) { Text("Deny") }
+                }
                 "routine_proposal" -> {
                     Button(onClick = { onRoutine(true) }, enabled = enabled, shape = MaterialTheme.shapes.small) { Text("Approve") }
                     OutlinedButton(onClick = { onRoutine(false) }, enabled = enabled, shape = MaterialTheme.shapes.small) { Text("Deny") }
@@ -512,7 +551,6 @@ internal fun NeedsCard(card: CompanionNeedsYouCard, entry: CompanionEntry, label
                     OutlinedButton(onClick = { onAccess("add") }, enabled = enabled, shape = MaterialTheme.shapes.small) { Text("Add to $name's workspaces") }
                     TextButton(onClick = { onAccess("deny") }, enabled = enabled) { Text("Deny") }
                 }
-                "budget" -> Button(onClick = onExtend, enabled = enabled, shape = MaterialTheme.shapes.small) { Text("Add 10 for today") }
                 else -> if (card.thread_id.isNotEmpty() && card.workspace_id.isNotEmpty())
                     Button(onClick = { onOpenChat(card.workspace_id, card.thread_id) }, shape = MaterialTheme.shapes.small) { Text("Open") }
             }
@@ -756,12 +794,12 @@ internal fun rememberedIn(items: List<TranscriptItem>): List<Remembered> = items
 
 /** Cards that belong inline in the conversation (everything but this thread's own approval, which the transcript shows). */
 internal fun inlineCards(cards: List<CompanionNeedsYouCard>, ownThreadId: String): List<CompanionNeedsYouCard> =
-    cards.filterNot { it.kind == "approval" && it.thread_id == ownThreadId }
+    cards.filter(::visibleCard).filterNot { it.kind == "approval" && it.thread_id == ownThreadId }
 
 /** Builds the companion conversation's inline items for [entry]. */
 @Composable
 internal fun rememberCompanionInlines(companion: CompanionModel, entry: CompanionEntry, crew: List<CrewRow>, cards: List<CompanionNeedsYouCard>,
-    label: (String) -> String, onOpenChat: (String, String) -> Unit): (List<TranscriptItem>) -> List<TranscriptItem> {
+    label: (String) -> String, onOpenChat: (String, String) -> Unit, onMemory: () -> Unit = {}): (List<TranscriptItem>) -> List<TranscriptItem> {
     val activity by companion.activity.collectAsState()
     val state by companion.state.collectAsState()
     val undone = remember(entry.id) { mutableStateListOf<String>() }
@@ -780,12 +818,15 @@ internal fun rememberCompanionInlines(companion: CompanionModel, entry: Companio
                 }
             }
         }
+        selfChipsIn(items).forEach { chip ->
+            extras += chip.atMs to TranscriptItem.Extra("self:" + chip.rowId) { SelfToolChip(chip, if (chip.memory) onMemory else null) }
+        }
         inlineCards(cards, entry.thread_id).forEach { card ->
             extras += card.created_at_ms.takeIf { it > 0 } to TranscriptItem.Extra("card:${card.kind}:${card.id}") {
                 NeedsCard(card, entry, label, state.canEdit, onOpenChat,
                     onRoutine = { approve -> companion.resolveRoutine(entry.id, card.schedule_id, approve) },
                     onAccess = { action -> companion.resolveAccess(entry.id, card.request_id, action) },
-                    onExtend = { companion.extendBudget(entry.id) })
+                onSelfChange = { approve -> companion.resolveSelfChange(entry.id, card.request_id, approve) })
             }
         }
         mergeInline(items, extras)
@@ -829,6 +870,18 @@ internal fun AskedChips(asked: List<CompanionOrigin>) {
                 CompanionAvatar(a.avatar, CompanionState.Idle, size = 18.dp, badges = false, still = true)
                 Text("Asked ${a.name}", style = MaterialTheme.typography.labelMedium, color = VerdeColors.Muted, maxLines = 1)
             }
+        }
+    }
+}
+
+/** "✏️ Updated personality" etc.; memory chips open the Memory tab. */
+@Composable
+internal fun SelfToolChip(chip: SelfChip, onOpen: (() -> Unit)?) {
+    Box(Modifier.padding(vertical = 2.dp)) {
+        Box(Modifier.testTag("self-chip").heightIn(min = 32.dp).clip(CircleShape).background(VerdeColors.PanelAlt)
+            .then(if (onOpen != null) Modifier.clickable(role = Role.Button, onClickLabel = "Open memory", onClick = onOpen) else Modifier)
+            .nameOnly(chip.text).padding(horizontal = 10.dp, vertical = 5.dp), contentAlignment = Alignment.Center) {
+            Text(chip.text, style = MaterialTheme.typography.labelMedium, color = VerdeColors.Muted, maxLines = 1)
         }
     }
 }

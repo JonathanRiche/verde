@@ -1600,7 +1600,8 @@ function Composer(props: { pane: LivePane; focused: boolean; embedded?: Embedded
         </div>
         <Show when={running() && !store.pendingFollowup(props.pane)}><p class="composer-detail composer-followup-hint">{store.pendingFollowupHint(props.pane)}</p></Show>
       </div>
-      <ComposerRouting pane={props.pane} />
+      {/* A companion's composer has no project or folder chip (Revision R3). */}
+      <Show when={!props.embedded}><ComposerRouting pane={props.pane} /></Show>
     </form>
   )
 }

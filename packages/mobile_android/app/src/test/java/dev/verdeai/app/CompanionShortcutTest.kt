@@ -39,6 +39,7 @@ class CompanionShortcutTest {
         assertTrue(settings.companionShortcuts)
         assertTrue(settings.companionMatchTheme)
         assertFalse(settings.companionReduceMotion)
+        assertFalse(settings.companionHeaderScope) // R3/R4: off by default
         settings.chooseCompanionShortcuts(false)
         assertFalse(AppearanceSettings(context).companionShortcuts)
         assertEquals(false, context.getSharedPreferences("appearance", 0).getBoolean(AppearanceSettings.COMPANION_SHORTCUTS, true))
@@ -143,7 +144,7 @@ class CompanionShortcutTest {
                 Column(Modifier.verticalScroll(rememberScrollState())) { AppearanceSettingsSection() }
             }
         }
-        val tags = listOf("companion-shortcuts", "companion-bubble-setting", "companion-match-theme", "companion-reduce-motion")
+        val tags = listOf("companion-shortcuts", "companion-bubble-setting", "companion-header-scope", "companion-match-theme", "companion-reduce-motion")
         val tops = tags.map { compose.onNodeWithTag(it).assertExists().fetchSemanticsNode().boundsInRoot.top }
         assertEquals(tops.sorted(), tops)
         compose.onNodeWithTag("companion-shortcuts").assert(SemanticsMatcher.expectValue(

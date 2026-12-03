@@ -104,6 +104,9 @@ struct CompanionSheet: View {
                             showScheduled: { scheduled = true }) {
                 settingsBrain = false; settingsLive = false; settings = true
             }
+            if active.setupPending {
+                CompanionSetupNote(name: active.name).padding(.horizontal, 16).padding(.bottom, 4)
+            }
             if let handoff = model.brainSwitchText {
                 HStack(spacing: 8) {
                     if model.brainSwitch?.inProgress == true { ProgressView().controlSize(.small) }
@@ -147,7 +150,10 @@ struct CompanionSheet: View {
             if let conversation = model.conversation {
                 CompanionConversation(browse: browse, voice: voice, name: active.name, workspaceID: conversation.workspace,
                                       threadID: conversation.thread, pendingPrompt: $pendingPrompt, onHosts: onHosts,
-                                      openBrain: { brainPicker = true }, brainResolved: { model.resolvedBrainName = $0 })
+                                      openBrain: { brainPicker = true }, brainResolved: { model.resolvedBrainName = $0 },
+                                      selectionChanged: { picked, effort, speed in
+                                          Task { await model.saveBrainSettings(model: picked, effort: effort, speed: speed) }
+                                      })
                     .id(conversation.workspace + "/" + conversation.thread)
                     // R2: crew pills, crew approval cards and Remembered chips among the messages.
                     .environment(\.companionTranscriptExtras, companionTranscriptExtras(model: model, row: active, open: open))
@@ -533,6 +539,8 @@ struct CompanionConversation: View {
     let openBrain: () -> Void
     /// Reports the brain's resolved name so settings and Conversations use the same one.
     var brainResolved: (String?) -> Void = { _ in }
+    /// R3: the composer's model, effort or speed changed; the companion's brain follows.
+    var selectionChanged: (_ model: String?, _ effort: String?, _ speed: String?) -> Void = { _, _, _ in }
     @State private var model: TranscriptModel?
     @AppStorage(CompanionVoiceStore.readAloudKey) private var readAloud = ""
 
@@ -579,6 +587,13 @@ struct CompanionConversation: View {
             voice.notice = nil
         }
         .onChange(of: model.flatMap(brainName), initial: true) { _, name in brainResolved(name) }
+        // R3: a change made in the composer persists to the companion (not the first read).
+        .onChange(of: model.flatMap(selectionKey)) { old, new in
+            // A harness change is a brain switch (Settings › Brain), never a quiet model save.
+            guard let old, let new, old.components(separatedBy: "|").first == new.components(separatedBy: "|").first,
+                  let selection = model?.input.displayedSelection else { return }
+            selectionChanged(selection.model, selection.effort, selection.speed)
+        }
         // The next message (typed or spoken) retires an old mic notice.
         .onChange(of: model?.thread?.rows.last?.id) { _, _ in if !voice.listening { voice.notice = nil } }
     }
@@ -589,8 +604,13 @@ struct CompanionConversation: View {
                         transcript: voice.listening ? voice.partial : nil,
                         level: voice.level,
                         notice: voice.listening ? nil : voice.notice,
-                        trailing: AnyView(CompanionMicButton(voice: voice, name: name) { sendVoice($0, model) }),
-                        openBrain: openBrain, brainName: brainName(model))
+                        trailing: AnyView(CompanionMicButton(voice: voice, name: name) { sendVoice($0, model) }))
+    }
+
+    /// The composer's model, effort and speed, to notice changes.
+    private func selectionKey(_ model: TranscriptModel) -> String? {
+        guard let selection = model.input.displayedSelection else { return nil }
+        return [selection.provider ?? "", selection.model ?? "", selection.effort ?? "", selection.speed ?? ""].joined(separator: "|")
     }
 
     private func brainName(_ model: TranscriptModel) -> String? {
@@ -643,8 +663,7 @@ struct CompanionSettings: View {
     @State private var scope = CompanionScope.all
     @State private var scopeIDs = Set<String>()
     @State private var orders = ""
-    /// R2: the daily background-turn limit and "may create routines freely".
-    @State private var budgetLimit: Int64 = 20
+    /// R2: "may create routines freely".
     @State private var routinesFreely = false
     @State private var error: String?
     @State private var appearanceSheet = false
@@ -678,7 +697,6 @@ struct CompanionSettings: View {
             out.scope_workspace_ids = scope == .selected ? scopeIDs.sorted() : []
         }
         if orders != active.orders { out.orders = orders }
-        if let budget = active.budget, budgetLimit != budget.limit { out.budget_limit = budgetLimit }
         if routinesFreely != active.routines_freely { out.routines_freely = routinesFreely }
         return out
     }
@@ -745,20 +763,11 @@ struct CompanionSettings: View {
                     Text("Sent with every turn, e.g. \u{201C}Always run the tests before calling work done.\u{201D}")
                 }
                 brain
-                if let active = model.active, active.budget != nil {
-                    Section {
-                        Stepper(value: $budgetLimit, in: 1...1000, step: 5) {
-                            LabeledContent("Daily limit", value: "\(budgetLimit) turns")
-                        }
-                        .accessibilityIdentifier("companion-budget-limit")
-                        if let budget = active.budget {
-                            LabeledContent("Today", value: budget.text)
-                        }
-                        Toggle("May create routines freely", isOn: $routinesFreely)
-                            .accessibilityIdentifier("companion-routines-freely")
-                    } header: { SectionTitle("Budget and routines") } footer: {
-                        Text("Routine runs and crew wake-ups count against the daily limit; your own messages never do. At the limit routines pause until tomorrow or until you add more. With routines freely on, routines \(name.isEmpty ? "your companion" : name) proposes start without asking.")
-                    }
+                Section {
+                    Toggle("May create routines freely", isOn: $routinesFreely)
+                        .accessibilityIdentifier("companion-routines-freely")
+                } header: { SectionTitle("Routines") } footer: {
+                    Text("When on, routines \(name.isEmpty ? "your companion" : name) proposes start without asking. When off, they wait for your approval in Needs you.")
                 }
             }
             CompanionVoiceSettings()
@@ -866,7 +875,6 @@ struct CompanionSettings: View {
         scope = active.scope
         scopeIDs = Set(active.scope_workspace_ids)
         orders = active.orders
-        budgetLimit = active.budget?.limit ?? 20
         routinesFreely = active.routines_freely
         error = nil
     }

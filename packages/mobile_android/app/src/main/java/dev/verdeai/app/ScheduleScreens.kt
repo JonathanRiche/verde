@@ -322,7 +322,7 @@ private fun ScheduleFormSheet(request: ScheduleFormRequest, companion: Companion
     val canEdit = state.view?.can_edit == true
     val problem = draftProblem(draft, home, phoneNow, original)
     val workspaces = browse.workspaces?.items.orEmpty()
-    val open = workspaces.filter { it.open }
+    val open = userWorkspaces(workspaces).filter { it.open }
     var pickDate by remember { mutableStateOf(false) }
     var pickTime by remember { mutableStateOf<TimeFor?>(null) }
     LaunchedEffect(Unit) { companion.clearScheduleErrors() }

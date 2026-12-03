@@ -15765,7 +15765,20 @@ fn companionResponse(daemon: *Daemon, id_value: std.json.Value, method: []const 
                 break :blk result;
             };
             daemon.appendJournalEntry(.companions, created.companion.id, null, .{ .store = created.store_revision });
-            return try okValueResponse(allocator, id_value, .{ .revision = created.revision, .companion = created.companion });
+            // Onboarding: the new companion speaks first (contract R5). Creating
+            // it was the user's action, so this is a user-initiated turn.
+            const onboarding_turn_id = try std.fmt.allocPrint(arena, "onboard:{s}", .{created.companion.id});
+            const onboarding_started = if (deliverThreadPrompt(daemon, arena, svc, companions.HOME_WORKSPACE_ID, created.companion.thread_id, onboarding_turn_id, companions.ONBOARDING_KICKOFF, null)) |outcome|
+                outcome == .started or outcome == .already_started
+            else |err| blk: {
+                log.warn("companion onboarding turn did not start: {s}", .{@errorName(err)});
+                break :blk false;
+            };
+            return try okValueResponseOmitNull(allocator, id_value, .{
+                .revision = created.revision,
+                .companion = created.companion,
+                .onboarding_turn_id = if (onboarding_started) onboarding_turn_id else null,
+            });
         },
         .update => {
             const request = companions.parseUpdate(arena, params) catch |err| return try companionErrorResponse(allocator, id_value, err);
@@ -15781,6 +15794,12 @@ fn companionResponse(daemon: *Daemon, id_value: std.json.Value, method: []const 
                 // The thread carries the companion's name as its title.
                 if (request.name != null and result.companion.thread_id.len > 0) {
                     thread_revision = svc.store.setThreadTitle(companions.HOME_WORKSPACE_ID, result.companion.thread_id, result.companion.name) catch null;
+                }
+                // ...and its effort and speed, like a composer selection.
+                if ((request.effort != null or request.speed != null) and result.companion.thread_id.len > 0) {
+                    if (applyCompanionPrefsLocked(svc, result.companion, companions.HOME_WORKSPACE_ID, result.companion.thread_id)) |revision| {
+                        thread_revision = @max(thread_revision orelse 0, revision);
+                    }
                 }
                 break :blk .{ result, thread_revision orelse (svc.store.storeRevision() catch 0) };
             };
@@ -15882,10 +15901,40 @@ fn okValueResponseOmitNull(allocator: std.mem.Allocator, id_value: std.json.Valu
     return try writer.toOwnedSlice();
 }
 
+fn isAnyOf(names: []const []const u8, method: []const u8) bool {
+    for (names) |name| if (std.mem.eql(u8, method, name)) return true;
+    return false;
+}
+
 fn isCompanionOpsMethod(method: []const u8) bool {
     for (companion_ops.READ_METHODS) |name| if (std.mem.eql(u8, method, name)) return true;
     for (companion_ops.MUTATING_METHODS) |name| if (std.mem.eql(u8, method, name)) return true;
     return false;
+}
+
+/// Puts a companion's effort and speed on its thread, as the chat composer's
+/// selection would, when `thread_id` is a companion's current thread. Caller
+/// holds the store mutex. Returns the store revision when it changed.
+fn syncCompanionThreadPrefsLocked(svc: *StoreService, workspace_id: []const u8, thread_id: []const u8) ?u64 {
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const companion = (companions.findByThread(svc.store.conn, arena_state.allocator(), workspace_id, thread_id) catch null) orelse return null;
+    return applyCompanionPrefsLocked(svc, companion, workspace_id, thread_id);
+}
+
+/// Applies `companion`'s effort and speed to any thread it drives (its own
+/// thread, or a chat a routine opened for it). Caller holds the store mutex.
+fn applyCompanionPrefsLocked(svc: *StoreService, companion: companions.Companion, workspace_id: []const u8, thread_id: []const u8) ?u64 {
+    return svc.store.setThreadExecutionPrefs(workspace_id, thread_id, companions.threadEffort(companion), companions.threadFastMode(companion)) catch |err| {
+        log.warn("companion effort/speed not applied to {s}: {s}", .{ thread_id, @errorName(err) });
+        return null;
+    };
+}
+
+/// `syncCompanionThreadPrefsLocked` plus the `chat.thread` journal entry.
+fn syncCompanionThreadPrefs(daemon: *Daemon, svc: *StoreService, workspace_id: []const u8, thread_id: []const u8) void {
+    const revision = syncCompanionThreadPrefsLocked(svc, workspace_id, thread_id) orelse return;
+    daemon.appendJournalEntry(.chat_thread, thread_id, workspace_id, .{ .store = revision });
 }
 
 /// A crew chat's task started: the crew index of its companion changed.
@@ -15964,7 +16013,8 @@ fn companionOpsResponse(daemon: *Daemon, id_value: std.json.Value, method: []con
         std.mem.eql(u8, method, companion_ops.METHOD_MEMORY_FORGET) or
         std.mem.eql(u8, method, companion_ops.METHOD_JOURNAL_APPEND) or
         std.mem.eql(u8, method, companion_ops.METHOD_ROUTINE_PROPOSE) or
-        std.mem.eql(u8, method, companion_ops.METHOD_ACCESS_REQUEST))
+        std.mem.eql(u8, method, companion_ops.METHOD_ACCESS_REQUEST) or
+        isAnyOf(&companion_ops.SELF_METHODS, method))
     {
         const thread_id = str(object, "thread_id") orelse return try fail(allocator, id_value, "thread_id is required: pass your own Verde thread id");
         lockStoreService(svc);
@@ -16017,6 +16067,92 @@ fn companionOpsResponse(daemon: *Daemon, id_value: std.json.Value, method: []con
             publishCompanionsChange(daemon, svc, companion.id);
             return try okValueResponse(allocator, id_value, .{ .companion_id = companion.id, .schedule_id = proposed.schedule_id, .state = proposed.state });
         }
+        if (std.mem.eql(u8, method, companion_ops.METHOD_SELF_UPDATE_SOUL) or std.mem.eql(u8, method, companion_ops.METHOD_SELF_UPDATE_USER)) {
+            const file: []const u8 = if (std.mem.eql(u8, method, companion_ops.METHOD_SELF_UPDATE_SOUL)) "soul" else "user";
+            const body = str(object, "body");
+            const append_text = str(object, "append");
+            if ((body == null) == (append_text == null)) return try fail(allocator, id_value, "pass exactly one of body or append");
+            const memory_id = (if (body) |value|
+                companion_memory.write(io, arena, pref_path, companion.id, file, value, now)
+            else
+                companion_memory.append(io, arena, pref_path, companion.id, file, append_text.?, now)) catch |err| return try companionErrorResponse(allocator, id_value, err);
+            _ = companions.touch(conn) catch {};
+            publishCompanionsChange(daemon, svc, companion.id);
+            writeCompanionActivity(daemon, companion.id, .{ .ts_ms = now, .kind = .self_update, .summary = if (std.mem.eql(u8, file, "soul")) "Updated personality (SOUL.md)" else "Updated notes about you (USER.md)", .thread_id = companion.thread_id });
+            return try okValueResponse(allocator, id_value, .{ .companion_id = companion.id, .memory_id = memory_id[0..], .file = file });
+        }
+        if (std.mem.eql(u8, method, companion_ops.METHOD_SELF_UPDATE_PROFILE)) {
+            const request: companions.UpdateParams = .{
+                .id = companion.id,
+                .name = companions.optionalString(object, "name") catch return try companionErrorResponse(allocator, id_value, error.InvalidName),
+                .look = companions.optionalString(object, "look") catch return try companionErrorResponse(allocator, id_value, error.InvalidLook),
+                .shape = companions.optionalString(object, "shape") catch return try companionErrorResponse(allocator, id_value, error.InvalidShape),
+                .color = companions.optionalString(object, "color") catch return try companionErrorResponse(allocator, id_value, error.InvalidColor),
+                .orders = str(object, "orders"),
+            };
+            if (request.name == null and request.look == null and request.shape == null and request.color == null and request.orders == null) {
+                return try fail(allocator, id_value, "pass at least one of name, look, shape, color or orders");
+            }
+            var result = companions.update(conn, arena, request, now) catch |err| return try companionErrorResponse(allocator, id_value, err);
+            if (request.name != null) {
+                if (svc.store.setThreadTitle(companions.HOME_WORKSPACE_ID, result.companion.thread_id, result.companion.name) catch null) |revision| {
+                    daemon.appendJournalEntry(.chat_thread, result.companion.thread_id, companions.HOME_WORKSPACE_ID, .{ .store = revision });
+                }
+            }
+            companion_ops.decorate(conn, arena, &result.companion, view) catch {};
+            publishCompanionsChange(daemon, svc, companion.id);
+            var summary: std.Io.Writer.Allocating = .init(arena);
+            if (request.name) |_| try summary.writer.print("Renamed to {s}", .{result.companion.name});
+            for ([_]struct { []const u8, bool }{ .{ "look", request.look != null }, .{ "shape", request.shape != null }, .{ "color", request.color != null }, .{ "standing orders", request.orders != null } }) |part| {
+                if (!part[1]) continue;
+                try summary.writer.writeAll(if (summary.written().len == 0) "Updated " else ", ");
+                try summary.writer.writeAll(part[0]);
+            }
+            writeCompanionActivity(daemon, companion.id, .{ .ts_ms = now, .kind = .self_update, .summary = summary.written(), .thread_id = companion.thread_id });
+            return try okValueResponse(allocator, id_value, .{ .revision = result.revision, .companion = result.companion });
+        }
+        if (std.mem.eql(u8, method, companion_ops.METHOD_SELF_SET_AUTONOMY) or std.mem.eql(u8, method, companion_ops.METHOD_SELF_SET_SCOPE)) {
+            const reason = str(object, "reason") orelse "";
+            const is_autonomy = std.mem.eql(u8, method, companion_ops.METHOD_SELF_SET_AUTONOMY);
+            const change = (if (is_autonomy) blk: {
+                const routines_freely = companions.optionalBool(object, "routines_freely") catch return try fail(allocator, id_value, "routines_freely must be a boolean");
+                break :blk companion_ops.setAutonomy(conn, arena, io, companion, str(object, "level"), routines_freely, reason, now);
+            } else blk: {
+                const scope = str(object, "scope") orelse return try fail(allocator, id_value, "scope is required: all or selected");
+                var ids: std.ArrayList([]const u8) = .empty;
+                if (object.get("workspace_ids")) |value| switch (value) {
+                    .null => {},
+                    .array => |array| for (array.items) |item| {
+                        if (item != .string) return try companionErrorResponse(allocator, id_value, error.InvalidScope);
+                        try ids.append(arena, item.string);
+                    },
+                    else => return try companionErrorResponse(allocator, id_value, error.InvalidScope),
+                };
+                break :blk companion_ops.setScope(conn, arena, io, companion, scope, ids.items, reason, now);
+            }) catch |err| return try companionErrorResponse(allocator, id_value, err);
+            _ = companions.touch(conn) catch {};
+            publishCompanionsChange(daemon, svc, companion.id);
+            const what: []const u8 = if (is_autonomy) "autonomy" else "scope";
+            const summary = if (std.mem.eql(u8, change.state, "applied"))
+                try std.fmt.allocPrint(arena, "Changed its {s}", .{what})
+            else
+                try std.fmt.allocPrint(arena, "Asked to change its {s}: {s}", .{ what, reason });
+            writeCompanionActivity(daemon, companion.id, .{ .ts_ms = now, .kind = .self_update, .summary = summary, .thread_id = companion.thread_id, .outcome = change.state });
+            return try okValueResponse(allocator, id_value, .{ .companion_id = companion.id, .state = change.state, .request_ids = change.request_ids });
+        }
+        if (std.mem.eql(u8, method, companion_ops.METHOD_SELF_FINISH_SETUP)) {
+            const revision = companions.finishSetup(conn, companion.id, now) catch |err| return try companionErrorResponse(allocator, id_value, err);
+            publishCompanionsChange(daemon, svc, companion.id);
+            const summary = str(object, "summary") orelse "";
+            writeCompanionActivity(daemon, companion.id, .{
+                .ts_ms = now,
+                .kind = .self_update,
+                .summary = if (summary.len > 0) try std.fmt.allocPrint(arena, "Finished setup: {s}", .{summary}) else "Finished setup",
+                .thread_id = companion.thread_id,
+                .outcome = "done",
+            });
+            return try okValueResponse(allocator, id_value, .{ .revision = revision, .companion_id = companion.id, .setup_state = "done" });
+        }
         // companion.access.request
         const workspace_id = str(object, "workspace_id") orelse return try fail(allocator, id_value, "workspace_id is required");
         {
@@ -16065,7 +16201,9 @@ fn companionOpsResponse(daemon: *Daemon, id_value: std.json.Value, method: []con
         const asked = blk: {
             lockStoreService(svc);
             defer svc.mutex.unlock();
-            break :blk companion_ops.askPromptAlloc(conn, arena, text, context_workspace, context_thread) catch |err| return try companionErrorResponse(allocator, id_value, err);
+            const prompt = companion_ops.askPromptAlloc(conn, arena, text, context_workspace, context_thread) catch |err| return try companionErrorResponse(allocator, id_value, err);
+            syncCompanionThreadPrefs(daemon, svc, companions.HOME_WORKSPACE_ID, companion.thread_id);
+            break :blk prompt;
         };
         var random_bytes: [6]u8 = undefined;
         io.random(&random_bytes);
@@ -16123,14 +16261,19 @@ fn companionOpsResponse(daemon: *Daemon, id_value: std.json.Value, method: []con
         });
     }
 
-    // Mutations that answer with the updated companion.
-    const revision, const updated = blk: {
+    // Memory edits and routine decisions.
+    {
         lockStoreService(svc);
         defer svc.mutex.unlock();
-        if (std.mem.eql(u8, method, companion_ops.METHOD_BUDGET_EXTEND)) {
-            const amount = (companions.optionalInt(object, "amount") catch return try fail(allocator, id_value, "amount must be an integer")) orelse companion_ops.DEFAULT_EXTEND;
-            companion_ops.extend(conn, companion.id, &stamp.day, amount) catch |err| return try companionErrorResponse(allocator, id_value, err);
-        } else if (std.mem.eql(u8, method, companion_ops.METHOD_MEMORY_WRITE)) {
+        if (std.mem.eql(u8, method, companion_ops.METHOD_SELF_CHANGE_RESOLVE)) {
+            const request_id = str(object, "request_id") orelse return try fail(allocator, id_value, "request_id is required");
+            const approve = (companions.optionalBool(object, "approve") catch null) orelse return try fail(allocator, id_value, "approve must be a boolean");
+            const status = companion_ops.resolveSelfChange(conn, arena, companion.id, request_id, approve, now) catch |err| return try companionErrorResponse(allocator, id_value, err);
+            const next = companions.touch(conn) catch |err| return try companionErrorResponse(allocator, id_value, err);
+            publishCompanionsChange(daemon, svc, companion.id);
+            return try okValueResponse(allocator, id_value, .{ .revision = next, .request_id = request_id, .status = status });
+        }
+        if (std.mem.eql(u8, method, companion_ops.METHOD_MEMORY_WRITE)) {
             const file = str(object, "file") orelse return try fail(allocator, id_value, "file is required: soul, user, memory or topics/<name>");
             const body = str(object, "body") orelse return try fail(allocator, id_value, "body is required");
             const memory_id = companion_memory.write(io, arena, pref_path, companion.id, file, body, now) catch |err| return try companionErrorResponse(allocator, id_value, err);
@@ -16155,33 +16298,9 @@ fn companionOpsResponse(daemon: *Daemon, id_value: std.json.Value, method: []con
             if (approve) daemon.schedule_wake.store(true, .release);
             publishCompanionsChange(daemon, svc, companion.id);
             return try okValueResponse(allocator, id_value, .{ .revision = next, .schedule_id = schedule_id, .state = state });
-        } else {
-            return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_UNKNOWN_METHOD, "unknown companion method");
         }
-        const next = companions.touch(conn) catch |err| return try companionErrorResponse(allocator, id_value, err);
-        var fresh = (companions.find(conn, arena, companion.id) catch |err| return try companionErrorResponse(allocator, id_value, err)).?;
-        companion_ops.decorate(conn, arena, &fresh, view) catch {};
-        publishCompanionsChange(daemon, svc, companion.id);
-        break :blk .{ next, fresh };
-    };
-    return try okValueResponse(allocator, id_value, .{ .revision = revision, .companion = updated });
-}
-
-/// Counts a background turn against the companion's daily budget and
-/// publishes the change. Caller holds the store mutex.
-fn countCompanionBackground(daemon: *Daemon, svc: *StoreService, companion_id: []const u8) void {
-    var arena_state = std.heap.ArenaAllocator.init(daemon.allocator);
-    defer arena_state.deinit();
-    const stamp = companion_ops.localStamp(.local, nowMs());
-    const counted = (companion_ops.countBackground(svc.store.conn, arena_state.allocator(), companion_id, &stamp.day) catch null) orelse return;
-    if (counted.paused_now) writeCompanionActivity(daemon, companion_id, .{
-        .ts_ms = nowMs(),
-        .kind = .@"error",
-        .summary = "Daily budget used up; routines pause until tomorrow or an extension",
-        .outcome = "budget_exhausted",
-    });
-    _ = companions.touch(svc.store.conn) catch {};
-    publishCompanionsChange(daemon, svc, companion_id);
+    }
+    return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_UNKNOWN_METHOD, "unknown companion method");
 }
 
 /// The companion a schedule works for: it targets the companion's thread or
@@ -16444,23 +16563,14 @@ fn runScheduleTick(daemon: *Daemon, catch_up: bool) !bool {
 /// to the parent chat when one is set. Caller holds `schedule_mutex` only.
 fn fireScheduleRun(daemon: *Daemon, arena: std.mem.Allocator, svc: *StoreService, schedule: schedules.Schedule) !ScheduleFire {
     const run_id = schedule.pending_run_id orelse return .{ .status = schedule.last_status orelse "ok", .thread_id = schedule.last_thread_id };
-    // A companion's routines are background turns: they pause once its daily
-    // budget is used up, and otherwise count against it.
-    budget: {
-        lockStoreService(svc);
-        const owner = companionForSchedule(arena, svc.store.conn, schedule) orelse {
-            svc.mutex.unlock();
-            break :budget;
-        };
-        const stamp = companion_ops.localStamp(.local, nowMs());
-        const paused = companion_ops.exhausted(svc.store.conn, arena, owner, &stamp.day) catch false;
-        if (!paused) {
-            countCompanionBackground(daemon, svc, owner);
-            svc.mutex.unlock();
-            break :budget;
-        }
-        svc.mutex.unlock();
-        return finishScheduleRun(daemon, svc, schedule, run_id, .{ .status = "skipped", .err = "the companion's daily budget is used up" }, null);
+    // A routine aimed at a companion's thread runs on its effort and speed.
+    switch (schedule.target) {
+        .thread => |target| {
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            syncCompanionThreadPrefs(daemon, svc, target.workspace_id, target.thread_id);
+        },
+        .new_chat => {},
     }
     const workspace_id = schedule.target.workspaceId();
     const thread_id: []const u8 = switch (schedule.target) {
@@ -16471,6 +16581,16 @@ fn fireScheduleRun(daemon: *Daemon, arena: std.mem.Allocator, svc: *StoreService
             const minted = try std.fmt.allocPrint(arena, "schedule-thread-{d}-{s}", .{ nowMs(), std.fmt.bytesToHex(random_bytes, .lower) });
             if (try openScheduleChat(daemon, arena, svc, schedule, run_id, target.provider, target.model, minted)) |failure| {
                 return finishScheduleRun(daemon, svc, schedule, run_id, .{ .status = "failed", .err = failure }, null);
+            }
+            // A chat a companion's routine opens runs on the companion's effort and speed.
+            {
+                lockStoreService(svc);
+                defer svc.mutex.unlock();
+                if (companionForSchedule(arena, svc.store.conn, schedule)) |owner| {
+                    if (companions.find(svc.store.conn, arena, owner) catch null) |companion| {
+                        if (applyCompanionPrefsLocked(svc, companion, target.workspace_id, minted)) |revision| daemon.appendJournalEntry(.chat_thread, minted, target.workspace_id, .{ .store = revision });
+                    }
+                }
             }
             break :blk minted;
         },
@@ -16523,7 +16643,7 @@ fn logCompanionRoutineRun(daemon: *Daemon, svc: *StoreService, schedule: schedul
         .routine_id = schedule.id,
         .thread_id = result.thread_id,
         .workspace_id = schedule.target.workspaceId(),
-        .outcome = if (std.mem.eql(u8, result.status, "skipped")) "skipped_budget" else result.status,
+        .outcome = result.status,
     });
 }
 
@@ -16854,9 +16974,14 @@ const BrainSwitchJob = struct {
     from_brain: []u8,
     to_brain: []u8,
     brief: bool,
+    /// Companion effort/speed to save with the switch; null keeps them.
+    effort: ?[]u8 = null,
+    speed: ?[]u8 = null,
 
     fn destroy(self: *BrainSwitchJob) void {
         const a = std.heap.page_allocator;
+        if (self.effort) |value| a.free(value);
+        if (self.speed) |value| a.free(value);
         a.free(self.workspace_id);
         a.free(self.thread_id);
         a.free(self.companion_id);
@@ -16977,8 +17102,10 @@ fn performBrainSwitch(daemon: *Daemon, svc: *StoreService, arena: std.mem.Alloca
             .message = .{ .message_id = message_id, .role = "system", .author = "Verde", .body = body, .created_at_ms = now, .updated_at_ms = now },
         });
         revision = @max(revision, write.store_revision);
-        // Keep the companion's saved brain in step with its thread.
-        companions_revision = companions.setBrain(svc.store.conn, job.companion_id, job.provider, job.model orelse "", now) catch null;
+        // Keep the companion's saved brain in step with its thread, then put
+        // its effort and speed back on the thread (the switch reset them).
+        companions_revision = companions.setBrain(svc.store.conn, job.companion_id, job.provider, job.model orelse "", job.effort, job.speed, now) catch null;
+        if (syncCompanionThreadPrefsLocked(svc, job.workspace_id, job.thread_id)) |synced| revision = @max(revision, synced);
     }
     daemon.appendJournalEntry(.chat_thread, job.thread_id, job.workspace_id, .{ .store = revision });
     if (companions_revision != null) daemon.appendJournalEntry(.companions, job.companion_id, null, .{ .store = revision });
@@ -16997,6 +17124,11 @@ fn companionBrainSwitchResponse(daemon: *Daemon, id_value: std.json.Value, param
     // Contract R1: a companion's brain is always an explicit harness + model.
     const model = jsonString(fields.get("model") orelse .null) orelse "";
     if (model.len == 0) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "model is required");
+    // Contract R3: effort and speed travel with the brain ("" = harness default).
+    const effort = companions.optionalString(fields, "effort") catch return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "effort must be a string");
+    if (effort) |value| _ = companions.normalizeEffort(value) catch return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid effort");
+    const speed = companions.optionalString(fields, "speed") catch return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "speed must be a string");
+    if (speed) |value| _ = companions.normalizeSpeed(value) catch return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "speed must be fast, standard or empty");
     const want_brief = jsonBool(fields.get("brief") orelse .null) orelse true;
     lockDaemon(daemon);
     const service = daemon.store_service;
@@ -17028,7 +17160,7 @@ fn companionBrainSwitchResponse(daemon: *Daemon, id_value: std.json.Value, param
         const changed = blk: {
             lockStoreService(svc);
             defer svc.mutex.unlock();
-            const next = companions.setBrain(svc.store.conn, companion.id, provider, model, nowMs()) catch return try storeErrorResponse(allocator, id_value, error.StoreUnavailable);
+            const next = companions.setBrain(svc.store.conn, companion.id, provider, model, effort, speed, nowMs()) catch return try storeErrorResponse(allocator, id_value, error.StoreUnavailable);
             break :blk .{ next, svc.store.storeRevision() catch 0 };
         };
         if (changed[0] != null) daemon.appendJournalEntry(.companions, companion.id, null, .{ .store = changed[1] });
@@ -17073,6 +17205,8 @@ fn companionBrainSwitchResponse(daemon: *Daemon, id_value: std.json.Value, param
         .model = try page.dupe(u8, model),
         .from_brain = try page.dupe(u8, from_brain),
         .to_brain = try page.dupe(u8, to_brain),
+        .effort = if (effort) |value| try page.dupe(u8, value) else null,
+        .speed = if (speed) |value| try page.dupe(u8, value) else null,
         // A brief from an empty conversation has nothing to say.
         .brief = want_brief and current.messages > 0,
     };
@@ -17120,13 +17254,6 @@ fn companionNoteForTurnAlloc(daemon: *Daemon, allocator: std.mem.Allocator, turn
         return null;
     };
     if (note != null) {
-        if (std.mem.startsWith(u8, turn.turn_id, "child-event:")) {
-            // Event wakes are background turns; they count against the budget.
-            if (companions.idForThread(svc.store.conn, std.heap.page_allocator, turn.workspace_id, turn.local_thread_id) catch null) |id| {
-                defer std.heap.page_allocator.free(id);
-                countCompanionBackground(daemon, svc, id);
-            }
-        }
         const summary = if (std.mem.startsWith(u8, turn.turn_id, "child-event:"))
             "Woke for a crew report"
         else if (std.mem.startsWith(u8, turn.turn_id, "ask:"))
@@ -17135,11 +17262,44 @@ fn companionNoteForTurnAlloc(daemon: *Daemon, allocator: std.mem.Allocator, turn
             "Woke for a routine run"
         else if (std.mem.startsWith(u8, turn.turn_id, "brief:"))
             "Writing a brain handoff brief"
+        else if (std.mem.startsWith(u8, turn.turn_id, "onboard:"))
+            "Started getting to know you"
         else
             "Woke for a message";
         logCompanionThreadActivity(daemon, svc, turn.workspace_id, turn.local_thread_id, .{ .ts_ms = nowMs(), .kind = .wake, .summary = summary });
+        // A companion works through the Verde MCP tools; say so plainly when
+        // this harness does not have them attached.
+        if (!companionHarnessHasVerdeMcp(allocator, @tagName(turn.request.provider))) {
+            log.warn("companion turn on {s} has no Verde MCP integration attached", .{@tagName(turn.request.provider)});
+            const with_warning = std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ note.?, companions.MCP_MISSING_NOTE }) catch return note;
+            allocator.free(note.?);
+            return with_warning;
+        }
     }
     return note;
+}
+
+/// True when the Verde MCP server is registered for this harness (the
+/// user-scoped integration from Settings). Harnesses without an integration
+/// (custom ACP agents) report false.
+fn companionHarnessHasVerdeMcp(allocator: std.mem.Allocator, provider: []const u8) bool {
+    const integration = companionMcpIntegration(provider) orelse return false;
+    return provider_mcp.isInstalled(allocator, integration);
+}
+
+fn companionMcpIntegration(provider: []const u8) ?provider_mcp.Provider {
+    return std.meta.stringToEnum(provider_mcp.Provider, provider);
+}
+
+test "every harness except custom ACP agents can carry the Verde MCP tools to a companion" {
+    inline for (std.meta.fields(harness.Provider)) |field| {
+        const integration = companionMcpIntegration(field.name);
+        if (std.mem.eql(u8, field.name, "custom_acp")) {
+            try std.testing.expect(integration == null);
+        } else {
+            try std.testing.expect(integration != null);
+        }
+    }
 }
 
 /// Appends an activity event for the companion that owns `thread_id`, if
@@ -22815,6 +22975,8 @@ fn dispatchParentDeliveriesOnce(daemon: *Daemon) !void {
             lockStoreService(svc);
             defer svc.mutex.unlock();
             for (batch.items) |delivery| try svc.store.conn.exec("update chat_deliveries set parent_turn_id=? where task_id=? and link_id=? and revision=? and delivered=0", .{ identity, delivery.task, delivery.link, delivery.revision });
+            // A companion parent wakes on its own effort and speed.
+            syncCompanionThreadPrefs(daemon, svc, first.workspace, first.parent);
             break :blk try chat_links.activeChildCount(svc.store.conn, first.workspace, first.parent, identity);
         };
         const note = try orchestrationReplyNoteAlloc(arena, active_children);

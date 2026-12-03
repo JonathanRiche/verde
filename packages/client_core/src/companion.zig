@@ -77,26 +77,18 @@ pub const Companion = struct {
     updated_at_ms: i64 = 0,
     /// R2: at most one lead (★); setting it clears the others.
     lead: bool = false,
-    /// R2: background turns today against the daily limit (always present).
-    budget: Budget = .{},
-    /// R2: pending approvals, routine proposals, workspace requests and budget warnings.
+    /// R2: pending approvals, routine proposals and workspace requests.
     needs_you: i64 = 0,
     /// R2: "may create routines freely" (proposals skip the needs-you card).
     routines_freely: bool = false,
+    /// R3: reasoning effort and speed (fast mode) for the brain; "" = the harness default.
+    effort: []const u8 = "",
+    speed: []const u8 = "",
+    /// R5: `pending` while first-run onboarding runs ("Setting up · <Name> is getting to know you").
+    setup_state: SetupState = .done,
 };
-/// Background-turn budget for the local `day` (`YYYY-MM-DD`): routine runs pause at
-/// `used >= limit + extra_today`; the platform warns from 80%.
-pub const Budget = struct {
-    used: i64 = 0,
-    limit: i64 = DEFAULT_BUDGET_LIMIT,
-    extra_today: i64 = 0,
-    day: []const u8 = "",
-    /// Routine runs are skipped until the next day or an extend.
-    paused: bool = false,
-};
-pub const DEFAULT_BUDGET_LIMIT = 20;
-pub const MAX_BUDGET_LIMIT = 1000;
-
+/// R5 onboarding state; unknown values read as `done`.
+pub const SetupState = enum { pending, done };
 /// The latest `companion_brain_switch`: `pending` until the daemon answers, then `briefing`
 /// (the outgoing brain writes a handoff brief) or `switched`, or `failed` with `error_code`.
 /// `from`/`to` are the daemon's brain labels ("Claude · opus").
@@ -256,6 +248,9 @@ pub const Create = struct {
     provider: []const u8,
     model: []const u8,
     orders: ?[]const u8 = null,
+    /// R3: "" = the harness default.
+    effort: ?[]const u8 = null,
+    speed: ?[]const u8 = null,
 };
 /// `companion_update` fields; absent fields are left unchanged. `revision`
 /// makes the write conditional (`stale_revision` when another write landed).
@@ -275,14 +270,15 @@ pub const Update = struct {
     sort_index: ?i64 = null,
     /// R2: `true` makes it the only lead; `false` clears it.
     lead: ?bool = null,
-    /// R2: 1..1000 background turns per day.
-    budget_limit: ?i64 = null,
     /// R2: let the companion create routines without a proposal card.
     routines_freely: ?bool = null,
+    /// R3: "" = the harness default.
+    effort: ?[]const u8 = null,
+    speed: ?[]const u8 = null,
 };
 const Id = struct { id: []const u8 };
 const Crewing = struct { workspace_id: []const u8, thread_id: []const u8 };
-const BrainSwitchRequest = struct { companion_id: ?[]const u8 = null, provider: []const u8, model: []const u8, brief: ?bool = null };
+const BrainSwitchRequest = struct { companion_id: ?[]const u8 = null, provider: []const u8, model: []const u8, effort: ?[]const u8 = null, speed: ?[]const u8 = null, brief: ?bool = null };
 const TranscriptSave = struct { workspace_id: []const u8, thread_id: []const u8, session_id: []const u8, messages: []const TranscriptMessage };
 
 // ---- Validation helpers (shared with the platforms through `companion_catalog`) ----
@@ -343,12 +339,12 @@ pub fn owns(tag: []const u8) bool {
 
 pub fn receiptFields(context: []const u8) ?[]const u8 {
     if (eq(context, "companion_refresh")) return "";
-    if (eq(context, "companion_create")) return "name look shape color autonomy provider model orders";
-    if (eq(context, "companion_update")) return "id revision name look shape color scope scope_workspace_ids autonomy provider model orders sort_index lead budget_limit routines_freely";
+    if (eq(context, "companion_create")) return "name look shape color autonomy provider model orders effort speed";
+    if (eq(context, "companion_update")) return "id revision name look shape color scope scope_workspace_ids autonomy provider model orders sort_index lead routines_freely effort speed";
     if (panels.receiptFields(context)) |fields| return fields;
     if (eq(context, "companion_delete") or eq(context, "companion_set_active") or eq(context, "companion_new_conversation")) return "id";
     if (eq(context, "companion_crew_refresh")) return "workspace_id thread_id";
-    if (eq(context, "companion_brain_switch")) return "companion_id provider model brief";
+    if (eq(context, "companion_brain_switch")) return "companion_id provider model effort speed brief";
     if (eq(context, "companion_transcript_save")) return "workspace_id thread_id session_id messages";
     if (eq(context, "messages")) return "key role author body created_at_ms";
     return null;
@@ -507,6 +503,8 @@ fn create(tx: *h.Transaction, id: []const u8, event: V) E!void {
     if (r.autonomy) |v| try params.put(a, "autonomy", .{ .string = v });
     try params.put(a, "provider", .{ .string = r.provider });
     try params.put(a, "model", .{ .string = r.model });
+    if (try invalidSelection(tx, "", r.provider, r.model, r.effort, r.speed)) |err| return receipt(tx, id, "failed", err);
+    try putSelection(a, &params, r.effort, r.speed);
     if (r.orders) |v| try params.put(a, "orders", .{ .string = v });
     try started(tx, id, "companion_create", "", try rpc.request(tx, "companion.create", V{ .object = params }, write));
 }
@@ -553,14 +551,18 @@ fn update(tx: *h.Transaction, id: []const u8, event: V) E!void {
     if (r.autonomy) |v| try params.put(a, "autonomy", .{ .string = v });
     if (r.provider) |v| try params.put(a, "provider", .{ .string = v });
     if (r.model) |v| try params.put(a, "model", .{ .string = v });
+    if (r.effort != null or r.speed != null) {
+        // Checked against the brain this write leaves in place.
+        const row = find(s.view.companions, r.id);
+        const provider = r.provider orelse if (row) |x| x.provider else "";
+        const model = r.model orelse if (row) |x| x.model else "";
+        if (try invalidSelection(tx, if (row) |x| x.thread_id else "", provider, model, r.effort, r.speed)) |err| return receipt(tx, id, "failed", err);
+        try putSelection(a, &params, r.effort, r.speed);
+    }
     if (r.orders) |v| try params.put(a, "orders", .{ .string = v });
     if (r.sort_index) |v| try params.put(a, "sort_index", .{ .integer = v });
     if (r.lead) |v| try params.put(a, "lead", .{ .bool = v });
     if (r.routines_freely) |v| try params.put(a, "routines_freely", .{ .bool = v });
-    if (r.budget_limit) |v| {
-        if (v < 1 or v > MAX_BUDGET_LIMIT) return receipt(tx, id, "failed", failure("invalid_params", "Use a daily budget between 1 and 1000."));
-        try params.put(a, "budget_limit", .{ .integer = v });
-    }
     try started(tx, id, "companion_update", r.id, try rpc.request(tx, "companion.update", V{ .object = params }, write));
 }
 
@@ -758,20 +760,11 @@ pub fn parseCompanion(a: A, v: V, workspace_id: []const u8) E!?Companion {
         .created_at_ms = p.num(p.get(v, "created_at_ms")) orelse 0,
         .updated_at_ms = p.num(p.get(v, "updated_at_ms")) orelse 0,
         .lead = p.yes(p.get(v, "lead")),
-        .budget = parseBudget(p.get(v, "budget")),
         .needs_you = @max(0, p.num(p.get(v, "needs_you")) orelse 0),
         .routines_freely = p.yes(p.get(v, "routines_freely")),
-    };
-}
-
-fn parseBudget(v: V) Budget {
-    const limit = p.num(p.get(v, "limit")) orelse DEFAULT_BUDGET_LIMIT;
-    return .{
-        .used = @max(0, p.num(p.get(v, "used")) orelse 0),
-        .limit = if (limit > 0) limit else DEFAULT_BUDGET_LIMIT,
-        .extra_today = @max(0, p.num(p.get(v, "extra_today")) orelse 0),
-        .day = p.s(v, "day"),
-        .paused = p.yes(p.get(v, "paused")),
+        .effort = p.s(v, "effort"),
+        .speed = p.s(v, "speed"),
+        .setup_state = std.meta.stringToEnum(SetupState, p.s(v, "setup_state")) orelse .done,
     };
 }
 
@@ -843,10 +836,13 @@ fn brainSwitch(tx: *h.Transaction, id: []const u8, event: V) E!void {
     if (invalidBrain(null, r.provider, r.model, null)) |err| return receipt(tx, id, "failed", err);
     if (s.brain_id != null) return receipt(tx, id, "failed", failure("busy", "Still switching brains."));
     const companion_id = r.companion_id orelse if (activeOf(s.view)) |c| c.id else "";
+    const thread_id = if (find(s.view.companions, companion_id)) |c| c.thread_id else "";
+    if (try invalidSelection(tx, thread_id, r.provider, r.model, r.effort, r.speed)) |err| return receipt(tx, id, "failed", err);
     var params: std.json.ObjectMap = .empty;
     if (r.companion_id) |value| try params.put(a, "companion_id", .{ .string = value });
     try params.put(a, "provider", .{ .string = r.provider });
     try params.put(a, "model", .{ .string = r.model });
+    try putSelection(a, &params, r.effort, r.speed);
     if (r.brief) |brief| try params.put(a, "brief", .{ .bool = brief });
     s.view.brain_switch = .{ .intent_id = id };
     s.brain_companion = companion_id;
@@ -1032,6 +1028,42 @@ fn putAppearance(a: A, params: *std.json.ObjectMap, look: ?[]const u8, shape: ?[
     if (look) |v| try params.put(a, "look", .{ .string = v });
     if (shape) |v| try params.put(a, "shape", .{ .string = v });
     if (color) |v| try params.put(a, "color", .{ .string = try colorOf(a, v) });
+}
+
+/// R3 effort/speed, checked like the chat composer's `composer_select`: "" (the harness
+/// default) always passes; otherwise the value must be a short token, and when the core
+/// has the host's model list for that provider (the companion's own thread, else any
+/// loaded thread on it) it must be one the composer would offer for that model.
+fn invalidSelection(tx: *h.Transaction, thread_id: []const u8, provider: []const u8, model: []const u8, effort: ?[]const u8, speed: ?[]const u8) E!?h.LocalError {
+    const bad = failure("invalid_params", "That effort or speed isn't offered for this model.");
+    if (effort) |v| if (v.len > 0 and !token(v)) return bad;
+    if (speed) |v| if (v.len > 0 and !(eq(v, "off") or eq(v, "on"))) return bad;
+    const e = if (effort) |v| (if (v.len > 0) v else null) else null;
+    const sp = if (speed) |v| (if (v.len > 0) v else null) else null;
+    if (e == null and sp == null) return null;
+    var dynamic: V = .null;
+    for (tx.state.chat.threads) |t| {
+        const thread_provider = t.saved.selection.provider orelse t.metadata.provider;
+        if (t.dynamic_models == .null or !eq(thread_provider, provider)) continue;
+        dynamic = t.dynamic_models;
+        if (thread_id.len > 0 and eq(t.id, thread_id)) break;
+    }
+    if (dynamic == .null) return null;
+    const chat_catalogs = @import("chat_catalogs.zig");
+    const catalogs = try chat_catalogs.catalogs(tx.allocator(), .{ .provider = provider, .model = model, .effort = e, .speed = sp }, dynamic, .null);
+    if (!chat_catalogs.contains(catalogs.efforts, e) or !chat_catalogs.contains(catalogs.speeds, sp)) return bad;
+    return null;
+}
+
+fn token(v: []const u8) bool {
+    if (v.len > 32) return false;
+    for (v) |b| if (!(std.ascii.isAlphanumeric(b) or b == '-' or b == '_' or b == '.')) return false;
+    return true;
+}
+
+fn putSelection(a: A, params: *std.json.ObjectMap, effort: ?[]const u8, speed: ?[]const u8) E!void {
+    if (effort) |v| try params.put(a, "effort", .{ .string = v });
+    if (speed) |v| try params.put(a, "speed", .{ .string = v });
 }
 
 fn invalidBrain(autonomy: ?[]const u8, provider: ?[]const u8, model: ?[]const u8, orders: ?[]const u8) ?h.LocalError {

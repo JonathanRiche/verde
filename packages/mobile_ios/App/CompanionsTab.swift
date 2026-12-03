@@ -4,7 +4,7 @@ import SwiftUI
  * R2.3 (mockup v3 §6): the Companions tab. A card per companion (avatar with its state, name, ★,
  * a status line, "8/20 today", a needs-you badge), "+ New companion", and a full companion screen
  * with "↔ All workspaces" / "N working" pills and Chat · Needs you · Activity · Routines · Memory ·
- * Crew. Built on today's companion data; lead, budget, per-companion needs-you, the crew index,
+ * Crew. Built on today's companion data; lead, per-companion needs-you, the crew index,
  * activity and memory light up when the host sends them (R2.1).
  */
 
@@ -49,6 +49,8 @@ func companionCardInfo(row: CompanionRow, crew: [CompanionCrewEntry], ownStatus:
         status = (first.reason == needReason(.needs_approval) ? "Approve: " : first.reason + ": ") + first.title
     } else if needsCount > 0 {
         status = needsYouCount(needsCount)
+    } else if row.setupPending {
+        status = companionSetupNote(name: row.name)
     } else if !names.isEmpty {
         status = "Working in " + names.joined(separator: ", ")
     } else if ownRunning {
@@ -119,6 +121,15 @@ func companionMentionCandidates(_ companions: [CompanionRow], workspace: String,
         else if !inScope { detail = "not in this workspace" }
         else { detail = row.scope == .all ? "All workspaces" : "This workspace" }
         return ComposerCompanionMention(id: row.id, name: row.name, detail: detail, enabled: inScope || row.id == startedBy)
+    }
+}
+
+/// The count after a section's name: needs-you cards, or crew chats running now ("Crew 3").
+func companionTabCount(_ tab: CompanionMainTab, info: CompanionCardInfo) -> String {
+    switch tab {
+    case .needs: return info.needsYou > 0 ? " \(info.needsYou)" : ""
+    case .crew: return info.working > 0 ? " \(info.working)" : ""
+    default: return ""
     }
 }
 
@@ -225,9 +236,6 @@ struct CompanionCard: View {
                     if info.needsYou > 0 { AttentionBadge(text: "\(info.needsYou)") }
                 }
                 Text(info.status).font(VerdeTheme.ui(13)).foregroundStyle(VerdeTheme.muted).lineLimit(2)
-                if let budget = row.budget {
-                    Text(budget.text).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.subtle).monospacedDigit()
-                }
             }
             Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(VerdeTheme.subtle)
                 .accessibilityHidden(true)
@@ -246,7 +254,6 @@ func companionCardAccessibilityLabel(_ row: CompanionRow, info: CompanionCardInf
     var parts = [row.name]
     if row.lead { parts.append("lead") }
     parts.append(info.status)
-    if let budget = row.budget { parts.append(budget.text) }
     if info.needsYou > 0 { parts.append(needsYouCount(info.needsYou)) }
     return parts.joined(separator: ", ")
 }
@@ -272,6 +279,8 @@ struct CompanionMainScreen: View {
     @State private var pendingPrompt: String?
     @State private var error: String?
     @State private var editingMemory: CompanionMemoryFile?
+    /// R4 "Show workspace scope in companion header" (default off).
+    @AppStorage(CompanionLookPrefs.headerScopeKey) private var showScopeInHeader = false
     @Environment(\.dismiss) private var dismiss
 
     private var row: CompanionRow? { model.companions.first { $0.id == companionID } }
@@ -333,6 +342,10 @@ struct CompanionMainScreen: View {
             Button { confirmNew = true } label: { Label("New conversation", systemImage: "square.and.pencil") }
                 .disabled(model.conversation == nil || model.saving || model.conversationBusy)
             Button { brainSheet = true } label: { Label("Brain…", systemImage: "cpu") }
+            Button { scopeSheet = true } label: {
+                Label("Works across: " + companionScopePill(row, labels: model.workspaceLabels).replacingOccurrences(of: "↔ ", with: "") + "…",
+                      systemImage: "arrow.left.and.right")
+            }
             if row.leadKnown {
                 Button { Task { error = await model.setLead(row.id, !row.lead) } } label: {
                     Label(row.lead ? "Remove lead" : "Make lead", systemImage: row.lead ? "star.slash" : "star")
@@ -350,20 +363,18 @@ struct CompanionMainScreen: View {
         let info = model.cardInfo(for: row)
         let labels = model.workspaceLabels
         return VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                pill(companionScopePill(row, labels: labels), color: VerdeTheme.accent) { scopeSheet = true }
-                    .accessibilityHint("Choose which workspaces \(row.name) works across.")
-                    .accessibilityIdentifier("companion-scope-pill")
-                if let working = companionWorkingPill(info.working) {
-                    pill(working, color: VerdeTheme.accent) { tab = .crew }
-                        .accessibilityHint("Shows \(row.name)'s crew.")
+            // R5: first-run onboarding is still going.
+            if row.setupPending { CompanionSetupNote(name: row.name).padding(.horizontal, 14).padding(.top, 6) }
+            // R3/R4: the header is avatar, name and ★; the scope pill only with the header setting on.
+            if showScopeInHeader {
+                HStack(spacing: 8) {
+                    pill(companionScopePill(row, labels: labels), color: VerdeTheme.accent) { scopeSheet = true }
+                        .accessibilityHint("Choose which workspaces \(row.name) works across.")
+                        .accessibilityIdentifier("companion-scope-pill")
+                    Spacer(minLength: 0)
                 }
-                if let budget = row.budget {
-                    Text(budget.text).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.subtle).monospacedDigit()
-                }
-                Spacer(minLength: 0)
+                .padding(.horizontal, 12).padding(.top, 6)
             }
-            .padding(.horizontal, 12).padding(.top, 6)
             if let message = error ?? model.notice {
                 Text(message).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.warning).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.top, 4)
@@ -398,7 +409,7 @@ struct CompanionMainScreen: View {
             HStack(spacing: 4) {
                 ForEach(CompanionMainTab.allCases) { item in
                     let selected = tab == item
-                    let count = item == .needs && info.needsYou > 0 ? " \(info.needsYou)" : ""
+                    let count = companionTabCount(item, info: info)
                     Button { tab = item } label: {
                         Text(item.label + count).font(VerdeTheme.ui(13, bold: selected))
                             .foregroundStyle(selected ? VerdeTheme.text : VerdeTheme.muted)
@@ -408,7 +419,7 @@ struct CompanionMainScreen: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(item == .needs && info.needsYou > 0 ? "Needs you, \(info.needsYou)" : item.label)
+                    .accessibilityLabel(item.label + (count.isEmpty ? "" : "," + count))
                     .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
                 }
             }
@@ -426,9 +437,13 @@ struct CompanionMainScreen: View {
         if let conversation = model.conversation {
             CompanionConversation(browse: browse, voice: voice, name: row.name, workspaceID: conversation.workspace,
                                   threadID: conversation.thread, pendingPrompt: $pendingPrompt, onHosts: onHosts,
-                                  openBrain: { brainSheet = true }, brainResolved: { model.resolvedBrainName = $0 })
+                                  openBrain: { brainSheet = true }, brainResolved: { model.resolvedBrainName = $0 },
+                                  selectionChanged: { picked, effort, speed in
+                                      Task { await model.saveBrainSettings(model: picked, effort: effort, speed: speed) }
+                                  })
                 .id(conversation.workspace + "/" + conversation.thread)
-                .environment(\.companionTranscriptExtras, companionTranscriptExtras(model: model, row: row, open: open, report: { error = $0 }))
+                .environment(\.companionTranscriptExtras, companionTranscriptExtras(model: model, row: row, open: open, report: { error = $0 },
+                                                                                   openMemory: { tab = .memory }))
         } else {
             CompanionStarter(busy: model.saving, name: row.name, voice: voice, send: { prompt in
                 pendingPrompt = prompt
@@ -455,7 +470,7 @@ struct CompanionMainScreen: View {
         .accessibilityHint("Opens this chat.")
     }
 
-    /// Approvals, workspace requests, routine proposals and budget cards, each with its actions.
+    /// Approvals, workspace requests and routine proposals, each with its actions.
     private func needs(_ row: CompanionRow) -> some View {
         let cards = model.needsYouCards(for: row.id)
         let loaded = model.needsYouView?.loaded == true

@@ -134,6 +134,17 @@ pub fn write(io: std.Io, arena: std.mem.Allocator, pref_path: []const u8, id: []
     return try companion_log.appendMemory(io, arena, pref_path, id, .{ .ts_ms = now_ms, .op = .edit, .text = summary, .prev_id = &prev_id });
 }
 
+/// Appends `text` as a new paragraph to one file (the self tools' `append`).
+pub fn append(io: std.Io, arena: std.mem.Allocator, pref_path: []const u8, id: []const u8, file: []const u8, text: []const u8, now_ms: i64) ![16]u8 {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len == 0) return error.InvalidParams;
+    const dir = try companionDir(arena, pref_path, id);
+    const current = try readOptional(io, arena, try std.fs.path.join(arena, &.{ dir, try relativePath(arena, file) }));
+    const base = std.mem.trimEnd(u8, current, " \t\r\n");
+    const body = if (base.len == 0) try std.fmt.allocPrint(arena, "{s}\n", .{trimmed}) else try std.fmt.allocPrint(arena, "{s}\n\n{s}\n", .{ base, trimmed });
+    return write(io, arena, pref_path, id, file, body, now_ms);
+}
+
 /// Appends a remembered entry to MEMORY.md (or `topics/<topic>.md`).
 pub fn remember(io: std.Io, arena: std.mem.Allocator, pref_path: []const u8, id: []const u8, raw_text: []const u8, topic: ?[]const u8, now_ms: i64) !Remembered {
     const text = try entryText(arena, raw_text);

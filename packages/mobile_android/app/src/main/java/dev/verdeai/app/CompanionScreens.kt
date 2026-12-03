@@ -241,6 +241,7 @@ internal fun CompanionSheet(
                         val knownThreads = workspaces.find { it.workspace_id == active.workspace_id }?.threads.orEmpty() +
                             workspaces.filter { it.workspace_id != active.workspace_id }.flatMap { it.threads }
                         CompanionConversation(transcript, transcriptState, active, knownThreads, voice, onBrain = { brainOnly = true },
+                            onSelection = { companion.persistBrain(active, it) },
                             onCitation = { onCitation(active.workspace_id, it) },
                             onOpenThread = { onOpenChat(active.workspace_id, it) })
                     }
@@ -531,7 +532,9 @@ private fun StripItem(row: StripRow) {
 internal fun CompanionConversation(model: TranscriptModel, state: TranscriptState, active: CompanionEntry, threads: List<ThreadSummary>,
     voice: CompanionVoice?, onBrain: () -> Unit, onCitation: (FileCitation) -> Unit, onOpenThread: (String) -> Unit,
     /** R2: crew pills, Remembered chips and needs-you cards among the rows (the full companion screen). */
-    inline: (List<TranscriptItem>) -> List<TranscriptItem> = { it }) {
+    inline: (List<TranscriptItem>) -> List<TranscriptItem> = { it },
+    /** R3: the composer's model/effort/speed changed; the companion's brain follows. */
+    onSelection: ((ChatSelection) -> Unit)? = null) {
     DisposableEffect(model) {
         model.setVisible(true)
         onDispose { model.setVisible(false) }
@@ -557,7 +560,12 @@ internal fun CompanionConversation(model: TranscriptModel, state: TranscriptStat
             }
         }
         val mic: (@Composable () -> Unit)? = if (voice != null && voice.available) ({ MicButton(voice, model, name) }) else null
-        ChatComposer(model, state, compact = true, inlineAction = mic, onBrain = onBrain, placeholderText = "Message $name\u2026")
+        // R3: the same model + effort chip and menu as any chat (effort, speed, access where offered).
+        val selection = state.composer?.selection
+        LaunchedEffect(selection?.provider, selection?.model, selection?.effort, selection?.speed) {
+            if (selection != null) onSelection?.invoke(selection)
+        }
+        ChatComposer(model, state, compact = true, inlineAction = mic, onBrain = null, placeholderText = "Message $name\u2026")
     }
 }
 

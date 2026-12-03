@@ -966,7 +966,7 @@ fn buildSuggestions(state: *runtime.AppState) void {
     if (state.project_controller.projects.items.len > 1) {
         appendResult(.{ .header = "Workspaces" });
         for (state.project_controller.projects.items, 0..) |*project, pi| {
-            if (pi == state.project_controller.selected_index or !listedWorkspace(project)) continue;
+            if (pi == state.sidebarProjectIndex() or !listedWorkspace(project)) continue;
             appendResult(.{ .workspace = pi });
         }
     }
@@ -1069,10 +1069,12 @@ fn buildRanked(state: *runtime.AppState, query: []const u8) void {
     for (state.project_controller.projects.items, 0..) |*project, pi| {
         const label_score = fuzzyScore(project.label, query);
         if (label_score) |score| {
-            if (pi != state.project_controller.selected_index and listedWorkspace(project)) {
+            if (pi != state.sidebarProjectIndex() and listedWorkspace(project)) {
                 appendCandidate(&candidates, &candidate_count, .{ .ref = .{ .workspace = pi }, .score = score + 25 });
             }
         }
+        // Companion conversations open from the COMPANIONS section, not as chats.
+        if (!listedWorkspace(project)) continue;
         for (project.threads.items, 0..) |*thread, ti| {
             if (!thread.committed or thread.archived) continue;
             if (maxOptional(matchThread(thread, state.paletteThreadDescription(thread.local_thread_id), query), matchLinkedIssues(state.threadIssues(thread.local_thread_id), query))) |score| {
@@ -1475,7 +1477,7 @@ fn listedWorkspace(project: *const native_state.Project) bool {
 /// here could retarget a stale prior workspace (especially for live/daemon
 /// `runStaticCommandById` while the palette is closed).
 fn commandTargetProject(state: *runtime.AppState) ?usize {
-    const index = state.project_controller.selected_index;
+    const index = state.sidebarProjectIndex();
     if (index >= state.project_controller.projects.items.len) return null;
     return index;
 }
@@ -1716,7 +1718,7 @@ fn runStartFromIssue(state: *runtime.AppState) void {
 
 fn runNewChat(state: *runtime.AppState) void {
     if (state.project_controller.projects.items.len == 0) return;
-    state.createThreadForProject(@min(state.project_controller.selected_index, state.project_controller.projects.items.len - 1));
+    state.createThreadForProject(@min(state.sidebarProjectIndex(), state.project_controller.projects.items.len - 1));
 }
 
 fn runChooseChatModel(state: *runtime.AppState) void {
@@ -3705,4 +3707,52 @@ test "companion palette commands list only while their setting is on" {
     // Companion turned off entirely: no commands either.
     state.app_config = .{ .companion_enabled = false };
     try std.testing.expect(!STATIC_COMMANDS[open_index.?].enabled(&state));
+}
+
+test "workspace switcher never lists the Companions workspace, even while its chat is open" {
+    const storage_mod = @import("../state/storage.zig");
+    const companion_roster = @import("../state/companion_roster.zig");
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, @import("../app/config.zig").AppConfig{ .companion_enabled = true }, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    for (state.project_controller.projects.items) |*project| project.deinit(allocator);
+    state.project_controller.projects.clearRetainingCapacity();
+    try state.project_controller.projects.append(allocator, try runtime.Project.init(allocator, companion_roster.HOME_WORKSPACE_ID, "Companions", "/tmp/companions", 0));
+    try state.project_controller.projects.append(allocator, try runtime.Project.init(allocator, "ws_verde", "verde", "/tmp/verde", 0));
+    try state.project_controller.projects.append(allocator, try runtime.Project.init(allocator, "ws_cloud", "cloud", "/tmp/cloud", 0));
+    // The companion main view holds the Companions workspace; the user came from cloud.
+    state.project_controller.selected_index = 0;
+    state.companion_view_return_id.set("ws_cloud");
+    try std.testing.expectEqual(@as(usize, 2), state.sidebarProjectIndex());
+    // Without a remembered workspace the first listed one stands in.
+    state.companion_view_return_id = .{};
+    try std.testing.expectEqual(@as(usize, 1), state.sidebarProjectIndex());
+    state.companion_view_return_id.set("ws_cloud");
+
+    result_cap = MAX_ROWS;
+    for ([_][]const u8{ "", "comp" }) |query| {
+        result_count = 0;
+        buildWorkspaceSwitcher(&state, query);
+        for (results[0..result_count]) |row| switch (row.ref) {
+            .workspace => |index| try std.testing.expect(index != 0),
+            else => {},
+        };
+    }
+    result_count = 0;
+    buildWorkspaceSwitcher(&state, "");
+    var listed: usize = 0;
+    for (results[0..result_count]) |row| if (row.ref == .workspace) {
+        listed += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 2), listed);
+    result_count = 0;
 }

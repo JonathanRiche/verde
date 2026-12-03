@@ -492,6 +492,13 @@ function CompanionAppearanceSettings() {
       set: companionPrefs.setPaletteCommands,
     },
     {
+      id: 'settings-companion-header',
+      label: 'Show workspace scope in companion header',
+      help: 'Keeps the "↔ All workspaces" pill in the companion header. Otherwise it lives in the ⋯ menu as "Works across…".',
+      checked: companionPrefs.headerDetails,
+      set: companionPrefs.setHeaderDetails,
+    },
+    {
       id: 'settings-companion-motion',
       label: 'Reduce companion motion',
       help: "Still poses instead of animations. Also follows the system's reduced-motion setting.",

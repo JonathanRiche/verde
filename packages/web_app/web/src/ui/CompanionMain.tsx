@@ -2,25 +2,25 @@ import {
   For, Match, Show, Switch, createEffect, createMemo, createResource, createSignal, on, onCleanup, type JSX,
 } from 'solid-js'
 
-import { COMPANIONS_WORKSPACE_ID, type Companion } from '../lib/companion'
+import { COMPANIONS_WORKSPACE_ID, companionBrainFromPane, diffPatch, type Companion } from '../lib/companion'
 import {
-  ATTENTION_DOT, ATTENTION_LABEL, MEMORY_MAX_BYTES, activityLabel, answerApproval, budgetMeter, crewByWorkspace, extendBudget, fetchActivity,
-  crewStartedAt, fetchMemory, fetchNeeds, fetchRoutines, nextUp, relativeTime, rememberedFromMessage, rememberedEntries, stripMemoryMarkers, undoMemory, resolveAccess, resolveRoutine, runRoutine, setRoutineEnabled,
-  workspacesWorkingIn, writeMemory, type ActivityEvent, type CrewEntry, type MemoryFile, type NeedsCard, type R2Read, type Routine,
+  ATTENTION_DOT, ATTENTION_LABEL, MEMORY_MAX_BYTES, activityLabel, answerApproval, crewByWorkspace, fetchActivity,
+  crewStartedAt, fetchMemory, fetchNeeds, fetchRoutines, nextUp, relativeTime, rememberedFromMessage, resolveSelfChange, selfToolChip, rememberedEntries, stripMemoryMarkers, undoMemory, resolveAccess, resolveRoutine, runRoutine, setRoutineEnabled,
+  writeMemory, type ActivityEvent, type CrewEntry, type MemoryFile, type NeedsCard, type R2Read, type Routine,
 } from '../lib/companion_r2'
 import { call, companion } from '../lib/companion_state'
-import { LOOK_LABELS } from '../lib/companionLooks'
 import { store } from '../lib/store'
 import type { LivePane, Message } from '../lib/types'
 import { providerLabel } from '../lib/web_actions'
-import { modelOptionsFor } from '../lib/models'
+import { effortLabel, modelOptionsFor } from '../lib/models'
+import { companionPrefs } from '../lib/companion_prefs'
 import { ChatPane, type TranscriptExtra } from './ChatPane'
-import { BrainFields, CompanionEdit, companionRowState } from './Companion'
+import { BrainFields, CompanionEdit, companionRowState, threadBrain } from './Companion'
 import { CompanionAvatar } from './CompanionAvatar'
 import { Icon } from './Icons'
 
 /// The full companion view (Revision R2.2, mockup section 4): header with
-/// scope, brain, budget and ⋯; the companion's conversation in the normal
+/// scope and brain in ⋯; the companion's conversation in the normal
 /// chat view with crew cards; and the right panel tabs. Also the global
 /// Needs-you list opened from the sidebar.
 
@@ -185,6 +185,20 @@ function CompanionView(props: { companion: Companion }) {
     }))
   }
   const pane = () => store.companionPane()
+  // The composer's model / effort / fast pickers change the companion's brain
+  // (Revision R3): mirror user changes on its thread back to the companion.
+  createEffect(on(
+    () => {
+      const live = pane()
+      return live ? `${live.thread_id}|${live.provider ?? ''}|${live.model ?? ''}|${live.reasoning_effort ?? ''}|${live.fast_mode === true}` : ''
+    },
+    (now, before) => {
+      const live = pane()
+      if (!now || !before || now === before || !live || before.split('|')[0] !== live.thread_id) return
+      const patch = diffPatch(row(), companionBrainFromPane(live))
+      if (patch && (patch.provider || patch.model || patch.effort !== undefined || patch.speed !== undefined)) void companion.update(row().id, patch)
+    },
+  ))
   const tabs = (): Array<{ id: RailTab; label: string; count?: number }> => [
     ...(wide() ? [] : [{ id: 'chat' as const, label: 'Chat' }]),
     { id: 'needs', label: 'Needs you', count: needsCards().length },
@@ -197,7 +211,7 @@ function CompanionView(props: { companion: Companion }) {
 
   return (
     <div class="flex min-h-0 flex-1 flex-col">
-      <CompanionHeader companion={row()} crew={crew()} onEdit={() => setTab('settings')} />
+      <CompanionHeader companion={row()} onEdit={() => setTab('settings')} />
       <div class="flex min-h-0 flex-1">
         <Show when={wide() || tab() === 'chat'}>
           <div class="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -205,7 +219,12 @@ function CompanionView(props: { companion: Companion }) {
               {(live) => <ChatPane pane={live} embedded={{
                 placeholder: `Message ${row().name}… (@ a workspace, chat or companion)`,
                 extras: crewExtras,
-                annotate: (message) => <RememberedChip message={message} companion={row()} />,
+                annotate: (message) => (
+                  <>
+                    <RememberedChip message={message} companion={row()} />
+                    <SelfToolChipView message={message} onOpenMemory={() => setTab('memory')} />
+                  </>
+                ),
               }} />}
             </Show>
           </div>
@@ -284,9 +303,19 @@ function RailTabs(props: { tabs: Array<{ id: RailTab; label: string; count?: num
 
 // ---- Header -------------------------------------------------------------------------
 
-function CompanionHeader(props: { companion: Companion; crew: CrewEntry[]; onEdit: () => void }) {
-  const working = () => workspacesWorkingIn(props.crew, props.companion.id).length
-  const meter = () => budgetMeter(props.companion.budget)
+type HeaderPopup = 'scope' | 'brain' | 'more' | null
+
+/// Header (Revisions R3/R4): avatar, name and ★ lead. Scope ("Works
+/// across…") and the brain live in ⋯; "Show workspace scope in companion
+/// header" restores the "↔ All workspaces" pill.
+function CompanionHeader(props: { companion: Companion; onEdit: () => void }) {
+  let moreButton: HTMLButtonElement | undefined
+  let scopeButton: HTMLButtonElement | undefined
+  const [popup, setPopup] = createSignal<HeaderPopup>(null)
+  const details = () => companionPrefs.headerDetails()
+  const toggle = (next: Exclude<HeaderPopup, null>) => setPopup((current) => (current === next ? null : next))
+  const close = () => setPopup(null)
+  const returnFocus = () => (details() ? scopeButton : moreButton)
   return (
     <header class="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-b border-[var(--border-muted)] bg-[var(--panel)] px-4 py-2.5">
       <CompanionAvatar
@@ -300,31 +329,27 @@ function CompanionHeader(props: { companion: Companion; crew: CrewEntry[]; onEdi
             <span class="shrink-0 rounded-full border border-[var(--border-muted)] px-2 py-px text-[10.5px] font-normal text-[var(--text-muted)]">★ lead</span>
           </Show>
         </h1>
-        <p class="truncate select-text text-[11.5px] text-[var(--text-subtle)]">
-          {working() > 0 ? `Working in ${working()} ${working() === 1 ? 'workspace' : 'workspaces'}` : 'Idle'} · {LOOK_LABELS[props.companion.look]} look
-        </p>
+        <Show when={props.companion.setup_state === 'pending'}>
+          <SetupNote name={props.companion.name} />
+        </Show>
       </div>
-      <div class="flex flex-wrap items-center gap-2">
-        <ScopeMenu companion={props.companion} />
-        <BrainMenu companion={props.companion} />
-        <span
-          class="flex items-center gap-1.5 text-[12px] text-[var(--text-muted)]"
-          title={`Background turns today: ${meter().label}`}
-          role="meter"
-          aria-label="Background turns used today"
-          aria-valuemin={0}
-          aria-valuemax={props.companion.budget.limit + props.companion.budget.extra_today}
-          aria-valuenow={props.companion.budget.used}
+      <div class="relative flex flex-wrap items-center gap-2">
+        <Show when={details()}>
+          <button ref={(node) => { scopeButton = node }} type="button" class={pillClass(true)} aria-haspopup="dialog" aria-expanded={popup() === 'scope'} onClick={() => toggle('scope')}>
+            ↔ {scopeLabel(props.companion)} <Icon name="chevronDown" class="h-3.5 w-3.5" />
+          </button>
+        </Show>
+        <button
+          ref={(node) => { moreButton = node }}
+          type="button"
+          class={pillClass()}
+          aria-label="More actions"
+          aria-haspopup="menu"
+          aria-expanded={popup() === 'more'}
+          onClick={() => toggle('more')}
         >
-          <span class="h-1.5 w-12 overflow-hidden rounded-full bg-[var(--panel-muted)]">
-            <span
-              class="block h-full rounded-full"
-              style={{ width: `${Math.round(meter().fill * 100)}%`, background: meter().tone === 'ok' ? 'var(--accent)' : meter().tone === 'warn' ? 'var(--warning)' : 'var(--danger)' }}
-            />
-          </span>
-          {meter().label}
-        </span>
-        <MoreMenu companion={props.companion} onEdit={props.onEdit} />
+          ⋯
+        </button>
         <button
           type="button"
           class="grid h-8 w-8 place-items-center rounded-[7px] text-[var(--text-subtle)] hover:bg-[var(--accent-hover)] hover:text-[var(--text)]"
@@ -334,6 +359,9 @@ function CompanionHeader(props: { companion: Companion; crew: CrewEntry[]; onEdi
         >
           <Icon name="close" class="h-4 w-4" />
         </button>
+        <MoreMenu open={popup() === 'more'} onClose={close} trigger={() => moreButton} companion={props.companion} onEdit={props.onEdit} onOpen={(next) => setPopup(next)} />
+        <ScopePopover open={popup() === 'scope'} onClose={close} trigger={returnFocus} companion={props.companion} />
+        <BrainPopover open={popup() === 'brain'} onClose={close} trigger={() => moreButton} companion={props.companion} />
       </div>
     </header>
   )
@@ -344,14 +372,24 @@ const pillClass = (active = false) =>
     active ? 'border-[var(--accent)] text-[var(--text)]' : 'border-[var(--border-muted)] text-[var(--text-muted)]'
   }`
 
-/// "↔ All workspaces ▾": where the companion can work (mockup's scope popover).
-function ScopeMenu(props: { companion: Companion }) {
-  let trigger: HTMLButtonElement | undefined
-  const [open, setOpen] = createSignal(false)
+const scopeLabel = (row: Companion) =>
+  row.scope === 'all' ? 'All workspaces' : `${row.scope_workspace_ids.length} ${row.scope_workspace_ids.length === 1 ? 'workspace' : 'workspaces'}`
+
+function brainSummary(row: Companion): string {
+  const provider = row.provider || 'claude'
+  const options = store.providerModels(provider) ?? modelOptionsFor(provider)
+  const modelName = options.find((option) => option.value === row.model)?.label ?? row.model
+  const effort = row.effort ? effortLabel(row.effort) : ''
+  return [providerLabel(provider), modelName, effort, row.speed === 'fast' ? 'Fast' : ''].filter(Boolean).join(' · ')
+}
+
+type PopoverProps = { open: boolean; onClose: () => void; trigger: () => HTMLElement | undefined; companion: Companion }
+
+/// "Works across": where the companion can work (mockup's scope popover).
+function ScopePopover(props: PopoverProps) {
   const workspaces = reachableWorkspaces
   const all = () => props.companion.scope === 'all'
   const selected = () => (all() ? workspaces().map((row) => row.workspace_id) : props.companion.scope_workspace_ids)
-  const label = () => (all() ? 'All workspaces' : `${props.companion.scope_workspace_ids.length} ${props.companion.scope_workspace_ids.length === 1 ? 'workspace' : 'workspaces'}`)
   const save = (scope: 'all' | 'selected', ids: string[]) => {
     if (scope === 'selected' && ids.length === 0) {
       store.setNotice('Pick at least one workspace, or choose All workspaces.')
@@ -364,61 +402,89 @@ function ScopeMenu(props: { companion: Companion }) {
     save('selected', next)
   }
   return (
-    <div class="relative">
-      <button
-        ref={(node) => { trigger = node }}
-        type="button"
-        class={pillClass(true)}
-        aria-haspopup="dialog"
-        aria-expanded={open()}
-        onClick={() => setOpen((value) => !value)}
-      >
-        ↔ {label()} <Icon name="chevronDown" class="h-3.5 w-3.5" />
-      </button>
-      <Popover open={open()} onClose={() => setOpen(false)} trigger={() => trigger} label={`Where can ${props.companion.name} work?`} class="right-0 w-[300px]">
-        <div class="px-2 pt-1 pb-1.5 text-[11px] font-semibold tracking-wide text-[var(--text-subtle)]">WHERE CAN {props.companion.name.toUpperCase()} WORK?</div>
-        <div role="radiogroup" aria-label="Scope">
-          <button type="button" role="radio" aria-checked={all()} class="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left hover:bg-[var(--accent-hover)]" onClick={() => save('all', [])}>
-            <Radio on={all()} /> <span class="flex-1">All workspaces</span><span class="text-[11.5px] text-[var(--text-subtle)]">{workspaces().length}</span>
-          </button>
-          <button type="button" role="radio" aria-checked={!all()} class="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left hover:bg-[var(--accent-hover)]" onClick={() => save('selected', selected())}>
-            <Radio on={!all()} /> <span class="flex-1">Only selected</span>
-          </button>
-        </div>
-        <ul class="flex max-h-48 flex-col gap-0.5 overflow-y-auto py-1 pr-1 pl-7 scrollbar-thin" aria-label="Workspaces">
-          <For each={workspaces()}>
-            {(row) => (
-              <li>
-                <label class="flex cursor-pointer items-center gap-2 rounded-[6px] px-1.5 py-1 text-[12.5px] text-[var(--text-muted)] hover:bg-[var(--accent-hover)]">
-                  <input
-                    type="checkbox"
-                    class="h-3.5 w-3.5 cursor-pointer accent-[var(--accent)]"
-                    checked={selected().includes(row.workspace_id)}
-                    onChange={(event) => toggle(row.workspace_id, event.currentTarget.checked)}
-                  />
-                  <span class="truncate">{row.label}</span>
-                </label>
-              </li>
-            )}
-          </For>
-        </ul>
-        <div class="my-1 h-px bg-[var(--border-muted)]" />
-        <div class="flex items-center gap-2 px-2 py-1.5">
-          <span id={`scope-auto-${props.companion.id}`} class="flex-1">Include new workspaces automatically</span>
-          <button
-            type="button"
-            role="switch"
-            class="settings-switch"
-            aria-checked={all()}
-            aria-labelledby={`scope-auto-${props.companion.id}`}
-            onClick={() => (all() ? save('selected', selected()) : save('all', []))}
-          />
-        </div>
-        <p class="px-2 pb-1.5 select-text text-[11.5px] text-[var(--text-subtle)]">
-          Outside its scope, {props.companion.name} has to ask first, and the request shows up in Needs you.
-        </p>
-      </Popover>
-    </div>
+    <Popover open={props.open} onClose={props.onClose} trigger={props.trigger} label={`Where can ${props.companion.name} work?`} class="top-full right-0 w-[300px]">
+      <div class="px-2 pt-1 pb-1.5 text-[11px] font-semibold tracking-wide text-[var(--text-subtle)]">WHERE CAN {props.companion.name.toUpperCase()} WORK?</div>
+      <div role="radiogroup" aria-label="Scope">
+        <button type="button" role="radio" aria-checked={all()} class="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left hover:bg-[var(--accent-hover)]" onClick={() => save('all', [])}>
+          <Radio on={all()} /> <span class="flex-1">All workspaces</span><span class="text-[11.5px] text-[var(--text-subtle)]">{workspaces().length}</span>
+        </button>
+        <button type="button" role="radio" aria-checked={!all()} class="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left hover:bg-[var(--accent-hover)]" onClick={() => save('selected', selected())}>
+          <Radio on={!all()} /> <span class="flex-1">Only selected</span>
+        </button>
+      </div>
+      <ul class="flex max-h-48 flex-col gap-0.5 overflow-y-auto py-1 pr-1 pl-7 scrollbar-thin" aria-label="Workspaces">
+        <For each={workspaces()}>
+          {(row) => (
+            <li>
+              <label class="flex cursor-pointer items-center gap-2 rounded-[6px] px-1.5 py-1 text-[12.5px] text-[var(--text-muted)] hover:bg-[var(--accent-hover)]">
+                <input
+                  type="checkbox"
+                  class="h-3.5 w-3.5 cursor-pointer accent-[var(--accent)]"
+                  checked={selected().includes(row.workspace_id)}
+                  onChange={(event) => toggle(row.workspace_id, event.currentTarget.checked)}
+                />
+                <span class="truncate">{row.label}</span>
+              </label>
+            </li>
+          )}
+        </For>
+      </ul>
+      <div class="my-1 h-px bg-[var(--border-muted)]" />
+      <div class="flex items-center gap-2 px-2 py-1.5">
+        <span id={`scope-auto-${props.companion.id}`} class="flex-1">Include new workspaces automatically</span>
+        <button
+          type="button"
+          role="switch"
+          class="settings-switch"
+          aria-checked={all()}
+          aria-labelledby={`scope-auto-${props.companion.id}`}
+          onClick={() => (all() ? save('selected', selected()) : save('all', []))}
+        />
+      </div>
+      <p class="px-2 pb-1.5 select-text text-[11.5px] text-[var(--text-subtle)]">
+        Outside its scope, {props.companion.name} has to ask first, and the request shows up in Needs you.
+      </p>
+    </Popover>
+  )
+}
+
+/// Harness, model, effort and speed.
+function BrainPopover(props: PopoverProps) {
+  const [provider, setProvider] = createSignal(props.companion.provider)
+  const [model, setModel] = createSignal(props.companion.model)
+  const [effort, setEffort] = createSignal(props.companion.effort)
+  const [speed, setSpeed] = createSignal(props.companion.speed)
+  createEffect(on(() => props.open, (isOpen) => {
+    if (!isOpen) return
+    setProvider(props.companion.provider || 'claude')
+    setModel(props.companion.model)
+    setEffort(props.companion.effort)
+    setSpeed(props.companion.speed)
+  }))
+  const unchanged = () => provider() === props.companion.provider && model() === props.companion.model &&
+    effort() === props.companion.effort && speed() === props.companion.speed
+  const save = async () => {
+    if (!provider() || !model()) return
+    const ok = await companion.update(props.companion.id, { provider: provider(), model: model(), effort: effort(), speed: speed() })
+    const live = store.companionPane()
+    if (ok && live && !store.paneWorking(live)) await store.updateThreadSettings(live, threadBrain(provider(), model(), effort(), speed()))
+    if (ok) props.onClose()
+  }
+  return (
+    <Popover open={props.open} onClose={props.onClose} trigger={props.trigger} label="Brain" class="top-full right-0 w-[340px] p-3">
+      <Show when={props.open}>
+        <BrainFields
+          idPrefix={`brain-${props.companion.id}`}
+          provider={provider()} model={model()} effort={effort()} speed={speed()}
+          onProvider={setProvider} onModel={setModel} onEffort={setEffort} onSpeed={setSpeed}
+          keepModel={Boolean(props.companion.model)}
+        />
+      </Show>
+      <div class="mt-3 flex justify-end gap-2">
+        <button type="button" class={BUTTON} onClick={() => props.onClose()}>Cancel</button>
+        <button type="button" class={PRIMARY} disabled={companion.saving() || unchanged()} onClick={() => void save()}>Save</button>
+      </div>
+    </Popover>
   )
 }
 
@@ -430,84 +496,41 @@ function Radio(props: { on: boolean }) {
   )
 }
 
-/// "Claude · Opus 5.5 ▾": harness and model.
-function BrainMenu(props: { companion: Companion }) {
-  let trigger: HTMLButtonElement | undefined
-  const [open, setOpen] = createSignal(false)
-  const [provider, setProvider] = createSignal(props.companion.provider)
-  const [model, setModel] = createSignal(props.companion.model)
-  createEffect(on(open, (isOpen) => {
-    if (!isOpen) return
-    setProvider(props.companion.provider || 'claude')
-    setModel(props.companion.model)
-  }))
-  const label = () => {
-    const options = store.providerModels(props.companion.provider) ?? modelOptionsFor(props.companion.provider)
-    const modelName = options.find((row) => row.value === props.companion.model)?.label ?? props.companion.model
-    return [providerLabel(props.companion.provider || 'claude'), modelName].filter(Boolean).join(' · ')
-  }
-  const save = async () => {
-    if (!provider() || !model()) return
-    const ok = await companion.update(props.companion.id, { provider: provider(), model: model() })
-    const live = store.companionPane()
-    if (ok && live && !store.paneWorking(live)) await store.updateThreadSettings(live, { provider: provider(), model_ref: model() })
-    if (ok) {
-      setOpen(false)
-      trigger?.focus()
-    }
-  }
-  return (
-    <div class="relative">
-      <button ref={(node) => { trigger = node }} type="button" class={pillClass()} aria-haspopup="dialog" aria-expanded={open()} onClick={() => setOpen((value) => !value)}>
-        {label()} <Icon name="chevronDown" class="h-3.5 w-3.5" />
-      </button>
-      <Popover open={open()} onClose={() => setOpen(false)} trigger={() => trigger} label="Brain" class="right-0 w-[320px] p-3">
-        <Show when={open()}>
-          <BrainFields idPrefix={`brain-${props.companion.id}`} provider={provider()} model={model()} onProvider={setProvider} onModel={setModel} keepModel={Boolean(props.companion.model)} />
-        </Show>
-        <div class="mt-3 flex justify-end gap-2">
-          <button type="button" class={BUTTON} onClick={() => { setOpen(false); trigger?.focus() }}>Cancel</button>
-          <button type="button" class={PRIMARY} disabled={companion.saving() || (provider() === props.companion.provider && model() === props.companion.model)} onClick={() => void save()}>Save</button>
-        </div>
-      </Popover>
-    </div>
-  )
-}
-
-/// "⋯": Edit, New conversation, Make lead, Delete.
-function MoreMenu(props: { companion: Companion; onEdit: () => void }) {
-  let trigger: HTMLButtonElement | undefined
-  const [open, setOpen] = createSignal(false)
+/// "⋯": Works across…, Brain…, Edit, New conversation, Make lead, Delete.
+function MoreMenu(props: PopoverProps & { onEdit: () => void; onOpen: (popup: HeaderPopup) => void }) {
   const [confirm, setConfirm] = createSignal(false)
-  createEffect(on(open, () => setConfirm(false)))
-  const item = 'flex w-full items-center rounded-[7px] px-2.5 py-1.5 text-left hover:bg-[var(--accent-hover)] disabled:cursor-default disabled:opacity-40'
-  const close = () => { setOpen(false); trigger?.focus() }
+  createEffect(on(() => props.open, () => setConfirm(false)))
+  const item = 'flex w-full items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left hover:bg-[var(--accent-hover)] disabled:cursor-default disabled:opacity-40'
   return (
-    <div class="relative">
-      <button ref={(node) => { trigger = node }} type="button" class={pillClass()} aria-label="More actions" aria-haspopup="menu" aria-expanded={open()} onClick={() => setOpen((value) => !value)}>⋯</button>
-      <Popover open={open()} onClose={() => setOpen(false)} trigger={() => trigger} label="Companion actions" role="menu" class="right-0 w-[220px]">
-        <Show
-          when={!confirm()}
-          fallback={
-            <div class="p-1.5" role="none">
-              <p class="mb-2 select-text text-[12.5px]">Delete {props.companion.name}? Its conversation and memory are deleted.</p>
-              <div class="flex gap-2">
-                <button type="button" role="menuitem" class={DANGER} disabled={companion.saving()} onClick={() => void companion.remove(props.companion.id).then((ok) => { if (ok) { setOpen(false); companion.closeMain() } })}>Delete</button>
-                <button type="button" role="menuitem" class={BUTTON} onClick={() => setConfirm(false)}>Keep</button>
-              </div>
+    <Popover open={props.open} onClose={props.onClose} trigger={props.trigger} label="Companion actions" role="menu" class="top-full right-0 w-[260px]">
+      <Show
+        when={!confirm()}
+        fallback={
+          <div class="p-1.5" role="none">
+            <p class="mb-2 select-text text-[12.5px]">Delete {props.companion.name}? Its conversation and memory are deleted.</p>
+            <div class="flex gap-2">
+              <button type="button" role="menuitem" class={DANGER} disabled={companion.saving()} onClick={() => void companion.remove(props.companion.id).then((ok) => { if (ok) { props.onClose(); companion.closeMain() } })}>Delete</button>
+              <button type="button" role="menuitem" class={BUTTON} onClick={() => setConfirm(false)}>Keep</button>
             </div>
-          }
-        >
-          <button type="button" role="menuitem" class={item} onClick={() => { close(); props.onEdit() }}>Edit</button>
-          <button type="button" role="menuitem" class={item} disabled={companion.saving()} onClick={() => { close(); void companion.startNewConversation(props.companion.id) }}>New conversation</button>
-          <button type="button" role="menuitem" class={item} disabled={companion.saving()} onClick={() => { close(); void companion.update(props.companion.id, { lead: !props.companion.lead }) }}>
-            {props.companion.lead ? 'Remove lead' : 'Make lead'}
-          </button>
-          <div class="my-1 h-px bg-[var(--border-muted)]" role="none" />
-          <button type="button" role="menuitem" class={`${item} text-[var(--danger)]`} onClick={() => setConfirm(true)}>Delete…</button>
-        </Show>
-      </Popover>
-    </div>
+          </div>
+        }
+      >
+        <button type="button" role="menuitem" class={item} onClick={() => props.onOpen('scope')}>
+          <span class="flex-1">Works across: {scopeLabel(props.companion)}…</span>
+        </button>
+        <button type="button" role="menuitem" class={item} onClick={() => props.onOpen('brain')}>
+          <span class="min-w-0 flex-1 truncate">Brain: {brainSummary(props.companion)}…</span>
+        </button>
+        <div class="my-1 h-px bg-[var(--border-muted)]" role="none" />
+        <button type="button" role="menuitem" class={item} onClick={() => { props.onClose(); props.onEdit() }}>Edit</button>
+        <button type="button" role="menuitem" class={item} disabled={companion.saving()} onClick={() => { props.onClose(); void companion.startNewConversation(props.companion.id) }}>New conversation</button>
+        <button type="button" role="menuitem" class={item} disabled={companion.saving()} onClick={() => { props.onClose(); void companion.update(props.companion.id, { lead: !props.companion.lead }) }}>
+          {props.companion.lead ? 'Remove lead' : 'Make lead'}
+        </button>
+        <div class="my-1 h-px bg-[var(--border-muted)]" role="none" />
+        <button type="button" role="menuitem" class={`${item} text-[var(--danger)]`} onClick={() => setConfirm(true)}>Delete…</button>
+      </Show>
+    </Popover>
   )
 }
 
@@ -556,6 +579,40 @@ function CrewCard(props: { entry: CrewEntry; owner: Companion }) {
 
 /// "🧠 Remembered: <topic> → <text> · Undo" after a `remember` tool call.
 const [undoneMemories, setUndoneMemories] = createSignal<ReadonlySet<string>>(new Set())
+
+/// Chips for the R5 self tools; personality and profile edits open Memory.
+function SelfToolChipView(props: { message: Message; onOpenMemory: () => void }) {
+  const chip = createMemo(() => selfToolChip(props.message))
+  return (
+    <Show when={chip()}>
+      {(row) => (
+        <Show
+          when={row().kind !== 'setup_done'}
+          fallback={<div class="companion-ui mt-1.5 w-fit rounded-full border border-[var(--border-muted)] bg-[var(--panel)] px-2.5 py-1 text-[12px]">{row().label}</div>}
+        >
+          <button
+            type="button"
+            class="companion-ui mt-1.5 flex w-fit items-center gap-1.5 rounded-full border border-[var(--border-muted)] bg-[var(--panel)] px-2.5 py-1 text-[12px] hover:bg-[var(--accent-hover)]"
+            title="Open Memory"
+            onClick={() => props.onOpenMemory()}
+          >
+            {row().label}
+          </button>
+        </Show>
+      )}
+    </Show>
+  )
+}
+
+/// "Setting up · <Name> is getting to know you" while onboarding is pending.
+export function SetupNote(props: { name: string; class?: string }) {
+  return (
+    <p class={`flex items-center gap-1.5 select-text text-[11.5px] text-[var(--accent)] ${props.class ?? ''}`} role="status">
+      <span class="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[var(--accent)]" aria-hidden="true" />
+      <span class="truncate">Setting up · {props.name} is getting to know you</span>
+    </p>
+  )
+}
 
 function RememberedChip(props: { message: Message; companion: Companion }) {
   const entry = createMemo(() => rememberedFromMessage(props.message))
@@ -629,7 +686,7 @@ function NeedsList(props: { cards: NeedsCard[]; unsupported?: boolean; onChanged
         {(card) => <NeedsCardView card={card} onChanged={props.onChanged} showOwner={props.showOwner} />}
       </For>
       <Show when={props.unsupported}>
-        <p class="text-[11.5px] text-[var(--text-subtle)]">Workspace requests, routine proposals and budget cards need a newer Verde.</p>
+        <p class="text-[11.5px] text-[var(--text-subtle)]">Workspace requests and routine proposals need a newer Verde.</p>
       </Show>
     </div>
   )
@@ -655,7 +712,7 @@ function NeedsCardView(props: { card: NeedsCard; onChanged: () => void; showOwne
     }
     openChat()
   }
-  const tone = () => (props.card.kind === 'budget' || props.card.kind === 'blocked' ? 'var(--danger)' : 'var(--warning)')
+  const tone = () => (props.card.kind === 'blocked' ? 'var(--danger)' : 'var(--warning)')
   const name = () => owner()?.name ?? 'Your companion'
   return (
     <section class="rounded-[10px] border bg-[var(--chat-black)] p-2.5 text-[12.5px]" style={{ 'border-color': `color-mix(in srgb, ${tone()} 55%, var(--border-muted))` }} aria-label={props.card.title || props.card.kind}>
@@ -671,7 +728,7 @@ function NeedsCardView(props: { card: NeedsCard; onChanged: () => void; showOwne
           </Match>
           <Match when={props.card.kind === 'workspace_request'}><span>{name()} wants a new workspace</span></Match>
           <Match when={props.card.kind === 'routine_proposal'}><span>{name()} proposes a routine</span></Match>
-          <Match when={props.card.kind === 'budget'}><span>{name()} is near its daily budget</span></Match>
+          <Match when={props.card.kind === 'self_change'}><span>{name()} wants to change its settings</span></Match>
           <Match when={props.card.kind === 'blocked'}><span>{name()} is blocked</span></Match>
         </Switch>
       </div>
@@ -697,8 +754,9 @@ function NeedsCardView(props: { card: NeedsCard; onChanged: () => void; showOwne
             <button type="button" class={PRIMARY} disabled={action.busy()} onClick={() => void action.run(() => resolveRoutine(call, props.card.companion_id, props.card.schedule_id, true), 'Could not answer').then(done)}>Approve</button>
             <button type="button" class={DANGER} disabled={action.busy()} onClick={() => void action.run(() => resolveRoutine(call, props.card.companion_id, props.card.schedule_id, false), 'Could not answer').then(done)}>Deny</button>
           </Match>
-          <Match when={props.card.kind === 'budget'}>
-            <button type="button" class={PRIMARY} disabled={action.busy()} onClick={() => void action.run(() => extendBudget(call, props.card.companion_id, 10), 'Could not extend').then(done)}>Allow 10 more today</button>
+          <Match when={props.card.kind === 'self_change'}>
+            <button type="button" class={PRIMARY} disabled={action.busy()} onClick={() => void action.run(() => resolveSelfChange(call, props.card.companion_id, props.card.request_id || props.card.key, true), 'Could not answer').then(done)}>Approve</button>
+            <button type="button" class={DANGER} disabled={action.busy()} onClick={() => void action.run(() => resolveSelfChange(call, props.card.companion_id, props.card.request_id || props.card.key, false), 'Could not answer').then(done)}>Deny</button>
           </Match>
           <Match when={props.card.kind === 'blocked' && props.card.thread_id}>
             <button type="button" class={BUTTON} onClick={openChat}>Open</button>
@@ -998,42 +1056,13 @@ function MemoryTab(props: { companion: Companion }) {
 // ---- Settings (⚙︎) ------------------------------------------------------------------------
 
 function SettingsTab(props: { companion: Companion }) {
-  const [limit, setLimit] = createSignal(String(props.companion.budget.limit))
-  createEffect(on(() => props.companion.budget.limit, (value) => setLimit(String(value))))
-  const parsedLimit = () => {
-    const value = Number(limit())
-    return Number.isInteger(value) && value >= 1 && value <= 1000 ? value : null
-  }
   return (
     <div class="-m-3 flex min-h-0 flex-col">
       <Show when={props.companion.id} keyed>
         {(_id) => <CompanionEdit companion={props.companion} onDone={() => {}} />}
       </Show>
       <div class="border-t border-[var(--border-muted)] px-4 py-4 text-[13px]">
-        <h2 class="text-[12px] font-medium text-[var(--text-muted)]">Background budget</h2>
-        <div class="mt-1 flex items-center gap-2">
-          <label class="sr-only" for={`budget-${props.companion.id}`}>Background turns per day</label>
-          <input
-            id={`budget-${props.companion.id}`}
-            type="number"
-            min="1"
-            max="1000"
-            class="w-24 rounded-[7px] border border-[var(--border-muted)] bg-[var(--chat-black)] px-2 py-1.5 outline-none focus:border-[var(--accent)]"
-            value={limit()}
-            onInput={(event) => setLimit(event.currentTarget.value)}
-          />
-          <span class="text-[var(--text-muted)]">background turns per day</span>
-          <button
-            type="button"
-            class={BUTTON}
-            disabled={companion.saving() || parsedLimit() === null || parsedLimit() === props.companion.budget.limit}
-            onClick={() => { const value = parsedLimit(); if (value !== null) void companion.update(props.companion.id, { budget_limit: value }) }}
-          >
-            Save
-          </button>
-        </div>
-        <p class="mt-1 text-[12px] text-[var(--text-subtle)]">Routine runs and wake-ups count; your own messages never do. At 80% it tells you; at 100% routines pause until tomorrow.</p>
-        <div class="mt-4 flex items-start justify-between gap-3">
+        <div class="flex items-start justify-between gap-3">
           <div>
             <span id={`freely-${props.companion.id}`}>May create routines freely</span>
             <p class="text-[12px] text-[var(--text-subtle)]">When off, new routines wait for your approval in Needs you.</p>

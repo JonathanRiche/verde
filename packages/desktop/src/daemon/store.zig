@@ -4448,6 +4448,43 @@ pub const Store = struct {
         return next_revision;
     }
 
+    /// Sets a thread's reasoning effort and fast mode, as the chat composer's
+    /// selection does (null clears to the harness default). Used to keep a
+    /// companion's thread on the companion's brain settings. Returns the new
+    /// revision, or null when nothing changed.
+    pub fn setThreadExecutionPrefs(
+        self: *Self,
+        workspace_id: []const u8,
+        local_thread_id: []const u8,
+        reasoning_effort: ?[]const u8,
+        fast_mode: ?[]const u8,
+    ) StoreError!?u64 {
+        const effort_code: ?i64 = if (reasoning_effort) |value| reasoningEffortCode(value) catch return error.InvalidParams else null;
+        const fast_code: ?i64 = if (fast_mode) |value| fastModeCode(value) catch return error.InvalidParams else null;
+        self.conn.execNoArgs("begin immediate") catch |err| return mapStoreError(err);
+        var transaction_open = true;
+        defer if (transaction_open) self.conn.rollback();
+        const owner = self.conn.row(
+            "select t.reasoning_effort, t.fast_mode from threads t join workspaces w on w.id = t.workspace_id where w.workspace_id = ?1 and t.local_thread_id = ?2",
+            .{ workspace_id, local_thread_id },
+        ) catch |err| return mapStoreError(err);
+        const current = owner orelse return error.ResourceNotFound;
+        const unchanged = current.nullableInt(0) == effort_code and current.nullableInt(1) == fast_code;
+        current.deinit();
+        if (unchanged) return null;
+        self.conn.exec(
+            "update threads set reasoning_effort = ?1, fast_mode = ?2 where workspace_id = (select id from workspaces where workspace_id = ?3) and local_thread_id = ?4",
+            .{ effort_code, fast_code, workspace_id, local_thread_id },
+        ) catch |err| return mapStoreError(err);
+        const revision = self.readStoreRevision() catch |err| return mapStoreError(err);
+        const next_revision = std.math.add(u64, revision, 1) catch return error.StoreUnavailable;
+        const next_revision_sql: i64 = std.math.cast(i64, next_revision) orelse return error.StoreUnavailable;
+        self.conn.exec("update store_state set store_revision = ?1 where id = 1", .{next_revision_sql}) catch |err| return mapStoreError(err);
+        self.conn.commit() catch |err| return mapStoreError(err);
+        transaction_open = false;
+        return next_revision;
+    }
+
     /// Moves a thread to another provider/model in place for a companion
     /// brain switch: the transcript stays, the old provider's session id is
     /// cleared so the new provider starts fresh (with a handoff note), and

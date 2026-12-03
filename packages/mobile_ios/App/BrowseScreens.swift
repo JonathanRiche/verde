@@ -416,7 +416,7 @@ struct HomeScreen: View {
                     ticking: panes.contains { $0.can_stop && $0.started_at_ms != nil }) { state, now in
             // S39: every section is the core's classification (C11); a chat appears in one only.
             let sections = homeSections(state, limit: adaptive.tier.wide ? 5 : 8, hidden: hidden)
-            let workspaces = state.workspaces?.items ?? []
+            let workspaces = listedWorkspaces(state.workspaces?.items ?? [])
             let labels = Dictionary(workspaces.map { ($0.workspace_id, $0.label) }, uniquingKeysWith: { a, _ in a })
             // Terminals running a process stand beside running chats (the classifier covers chats).
             let terminals = panes.filter { $0.kind == "terminal" && $0.can_stop }

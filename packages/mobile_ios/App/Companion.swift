@@ -162,6 +162,8 @@ enum CompanionLookPrefs {
     /// "Show Companions shortcuts": the workspace-list row and Home's create card (on by default).
     static let showEntryPointsKey = "companions.show_companion_entry_points"
     static let showEntryPointsDefault = true
+    /// R3/R4 "Show workspace scope in companion header": restores the "↔ All workspaces" pill (default off).
+    static let headerScopeKey = "companions.companion_header_details"
 }
 
 // MARK: - Companion rows
@@ -200,12 +202,16 @@ struct CompanionRow: Decodable, Identifiable, Equatable {
     /// R2: the lead companion (★); at most one. `leadKnown` is false on hosts that don't send it.
     var lead = false
     var leadKnown = false
-    /// R2: background turns today against the daily limit ("8/20 today"); nil when the host doesn't send it.
-    var budget: CompanionBudget?
-    /// R2: the companion's needs-you cards (approvals, crew, proposals, requests, budget); nil when not sent.
+    /// R2: the companion's needs-you cards (approvals, crew, proposals, requests); nil when not sent.
     var needs_you: Int?
     /// R2: "may create routines freely" (proposed routines start enabled).
     var routines_freely = false
+    /// R3: reasoning effort and speed (fast mode); "" is the harness default.
+    var effort = ""
+    var speed = ""
+    /// R5: "pending" while the companion's first-run onboarding runs, then "done" ("" from older hosts).
+    var setup_state = ""
+    var setupPending: Bool { setup_state == "pending" }
 
     var look: CompanionLook { CompanionLook(wire: lookRaw) }
     var shape: CubbyShape { CubbyShape(wire: shapeRaw) }
@@ -232,7 +238,7 @@ struct CompanionRow: Decodable, Identifiable, Equatable {
 
     private enum Keys: String, CodingKey {
         case id, name, look, shape, color, scope, scope_workspace_ids, autonomy, provider, model, thread_id, workspace_id, orders
-        case sort_index, created_at_ms, updated_at_ms, lead, budget, needs_you, routines_freely
+        case sort_index, created_at_ms, updated_at_ms, lead, needs_you, routines_freely, effort, speed, setup_state
     }
 
     init(from decoder: Decoder) throws {
@@ -254,28 +260,15 @@ struct CompanionRow: Decodable, Identifiable, Equatable {
         created_at_ms = flexibleInt(c, .created_at_ms) ?? 0
         updated_at_ms = flexibleInt(c, .updated_at_ms) ?? 0
         if let value = try? c.decodeIfPresent(Bool.self, forKey: .lead) { lead = value; leadKnown = true }
-        budget = try? c.decodeIfPresent(CompanionBudget.self, forKey: .budget)
         needs_you = flexibleInt(c, .needs_you).map { Int($0) }
         routines_freely = (try? c.decodeIfPresent(Bool.self, forKey: .routines_freely)) ?? false
+        effort = (try? c.decodeIfPresent(String.self, forKey: .effort)) ?? ""
+        speed = (try? c.decodeIfPresent(String.self, forKey: .speed)) ?? ""
+        setup_state = (try? c.decodeIfPresent(String.self, forKey: .setup_state)) ?? ""
     }
 
     /// The placeholder face shown before the first companion exists (never sent to the host).
     static let placeholder = CompanionRow(id: "", name: "Companion")
-}
-
-/// R2 budget (generated `CompanionBudget`): background turns (routines, wakes) per local day.
-extension CompanionBudget: Equatable {
-    static func == (a: CompanionBudget, b: CompanionBudget) -> Bool {
-        a.used == b.used && a.limit == b.limit && a.extra_today == b.extra_today && a.day == b.day && a.paused == b.paused
-    }
-    /// Today's allowance including any extension.
-    var allowance: Int64 { limit + extra_today }
-    /// "8/20 today".
-    var text: String { "\(used)/\(allowance) today" }
-    /// 0...1 for the meter.
-    var fraction: Double { allowance > 0 ? min(1, Double(used) / Double(allowance)) : 0 }
-    /// At or past 80%: the daemon raises a budget card.
-    var warning: Bool { allowance > 0 && Double(used) >= 0.8 * Double(allowance) }
 }
 
 /// R2 crew index row (generated `CompanionCrewEntry`, `companion.crew.list`): a chat a companion started.
@@ -342,10 +335,13 @@ struct CompanionDraft: Encodable, Equatable {
     var autonomy: String = CompanionAutonomy.steady.rawValue
     var provider: String = ""
     var model: String = ""
+    /// R3: omitted when nil (the harness default).
+    var effort: String?
+    var speed: String?
     var orders: String = ""
 
     init(name: String, appearance: CompanionAppearance = CompanionAppearance(), autonomy: CompanionAutonomy = .steady,
-         provider: String = "", model: String = "", orders: String = "") {
+         provider: String = "", model: String = "", effort: String? = nil, speed: String? = nil, orders: String = "") {
         self.name = cleanCompanionName(name)
         look = appearance.look.rawValue
         shape = appearance.look == .cubby ? appearance.shape.rawValue : CubbyShape.cube.rawValue
@@ -353,6 +349,8 @@ struct CompanionDraft: Encodable, Equatable {
         self.autonomy = autonomy.rawValue
         self.provider = provider
         self.model = model
+        self.effort = effort.flatMap { $0.isEmpty || isDefaultChoice($0) ? nil : $0 }
+        self.speed = speed.flatMap { $0.isEmpty || isDefaultChoice($0) ? nil : $0 }
         self.orders = utf8Prefix(orders, CompanionRow.ordersLimit)
     }
 }
@@ -368,12 +366,13 @@ struct CompanionPatch: Equatable {
     var autonomy: CompanionAutonomy?
     var provider: String?
     var model: String?
+    /// R3: "" restores the harness default.
+    var effort: String?
+    var speed: String?
     var orders: String?
     var sort_index: Int64?
     /// R2: make this companion the lead (the daemon clears the others) or remove it.
     var lead: Bool?
-    /// R2: the daily background-turn limit (1...1000).
-    var budget_limit: Int64?
     /// R2: "may create routines freely".
     var routines_freely: Bool?
 
@@ -399,10 +398,11 @@ struct CompanionPatch: Equatable {
         if let autonomy { out["autonomy"] = .string(autonomy.rawValue) }
         if let provider { out["provider"] = .string(provider) }
         if let model { out["model"] = .string(model) }
+        if let effort { out["effort"] = .string(effort) }
+        if let speed { out["speed"] = .string(speed) }
         if let orders { out["orders"] = .string(utf8Prefix(orders, CompanionRow.ordersLimit)) }
         if let sort_index { out["sort_index"] = .integer(sort_index) }
         if let lead { out["lead"] = .bool(lead) }
-        if let budget_limit { out["budget_limit"] = .integer(min(1000, max(1, budget_limit))) }
         if let routines_freely { out["routines_freely"] = .bool(routines_freely) }
         return out
     }
@@ -759,11 +759,12 @@ enum CompanionMethod: String {
     case memoryRefresh = "companion.memory.read"
     case needsYouRefresh = "companion.needs_you.list"
     case crewIndexRefresh = "companion.crew.list"
-    case budgetExtend = "companion.budget.extend"
     case memoryWrite = "companion.memory.write"
     case memoryUndo = "companion.memory.undo"
     case routineResolve = "companion.routine.resolve"
     case accessResolve = "companion.access.resolve"
+    /// R5: Approve/Deny on a `self_change` card.
+    case selfChangeResolve = "companion.self_change.resolve"
     case linksList = "chat.links.list"
     case brainSwitch = "companion.brain.switch"
 }
@@ -964,6 +965,30 @@ func classifyBrainChange(currentProvider: String, newProvider: String, thread: B
     return thread == .empty ? .switchNow : .handoff
 }
 
+/// R3: the fields of a composer selection that differ from `row`'s brain. A default model choice
+/// (or none) leaves the model alone; a default effort or speed is "" (the harness default).
+func companionBrainPatch(_ row: CompanionRow, model modelID: String?, effort: String?, speed: String?) -> CompanionPatch {
+    var patch = CompanionPatch()
+    if let modelID, !isDefaultChoice(modelID), modelID != row.model { patch.model = modelID }
+    if let effort {
+        let value = isDefaultChoice(effort) ? "" : effort
+        if value != row.effort { patch.effort = value }
+    }
+    if let speed {
+        let value = isDefaultChoice(speed) ? "" : speed
+        if value != row.speed { patch.speed = value }
+    }
+    return patch
+}
+
+/// R3: an effort or speed choice as the composer would pick it: the catalog's selection when it is
+/// offered, else "" (the harness default) when the catalog has a default entry, else its first choice.
+func companionDefaultSetting(selection: String?, choices: [ChatChoice]) -> String {
+    if let selection, !isDefaultChoice(selection), choices.contains(where: { $0.id == selection }) { return selection }
+    if choices.isEmpty || choices.contains(where: { isDefaultChoice($0.id) }) { return "" }
+    return choices[0].id
+}
+
 /// R1: the harness a new companion starts with: the new-chat default when it is offered, else
 /// Claude, else the first harness that can run. "" only while nothing has loaded.
 func companionDefaultProvider(current: String?, providers: [ChatChoice]) -> String {
@@ -1044,7 +1069,15 @@ struct CompanionPanelQuery<T: Decodable>: Decodable { var data: T? }
 enum CompanionAccessAction: String { case allowOnce = "allow_once", add, deny }
 
 /// R2 needs-you card kinds.
-enum CompanionCardKind: String { case approval, routineProposal = "routine_proposal", workspaceRequest = "workspace_request", budget, blocked }
+/// R2 needs-you card kinds (R4: no budget cards; unknown kinds show as "open the chat").
+enum CompanionCardKind: String {
+    case approval, routineProposal = "routine_proposal", workspaceRequest = "workspace_request", blocked
+    /// R5: the companion asks to raise its own autonomy or to create routines freely.
+    case selfChange = "self_change"
+}
+
+/// R5: "Setting up · Juniper is getting to know you".
+func companionSetupNote(name: String) -> String { "Setting up · \(name) is getting to know you" }
 
 extension CompanionNeedsYouCard: Identifiable {
     /// Unknown kinds from a newer host show as plain "open the chat" cards.

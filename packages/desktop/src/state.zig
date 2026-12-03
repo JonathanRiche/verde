@@ -5144,6 +5144,11 @@ pub const AppState = struct {
     companion_controller: companion_controller,
     /// Machine-wide Companion roster, mirrored from the daemon's `companion.list`.
     companion_roster: companion_roster_mod = .{},
+    /// R3: the user's workspace (id) when the companion main view opened.
+    /// The sidebar, switcher and palette keep showing it while the
+    /// Companions workspace holds the chat machinery for the companion's
+    /// thread; picking any chat or workspace leaves the view.
+    companion_view_return_id: companion_roster_mod.Ref = .{},
     /// Background `companion.*` requests (list and mutations).
     companion_sync: companion_sync_mod = .{},
     /// Background calls to the daemon's scheduled tasks (Companion panel).
@@ -13784,6 +13789,12 @@ pub const AppState = struct {
                             card.turn_id.set(jsonString(object, "turn_id"));
                             card.call_id.set(jsonString(object, "call_id"));
                         },
+                        // R5: `id` is the request id; `request_id` when sent.
+                        .self_change => {
+                            const request_id = jsonString(object, "request_id");
+                            card.ref.set(if (request_id.len > 0) request_id else jsonString(object, "id"));
+                            card.ref2.set(jsonString(object, "reason"));
+                        },
                         .budget, .other => {},
                     }
                     panel.cards[panel.card_count] = card;
@@ -13864,7 +13875,12 @@ pub const AppState = struct {
                 1 => "add",
                 else => "deny",
             } }),
-            .budget => _ = self.companion_sync.enqueue(.budget_extend, .{ .id = companion_id, .amount = @as(u32, 10) }),
+            // R4: no budget UI on desktop.
+            .budget => {},
+            .self_change => {
+                _ = self.companion_sync.enqueue(.self_change_resolve, .{ .id = companion_id, .request_id = card.ref.slice(), .approve = choice == 0 });
+                self.companion_sync.requestRead(.needs_you, companion_id);
+            },
             // Crew approvals: Approve / Deny through `chat.turn.approve`; Open (2).
             .approval => if (choice < 2 and card.turn_id.slice().len > 0) {
                 _ = self.companion_sync.enqueue(.turn_approve, .{ .turn_id = card.turn_id.slice(), .call_id = card.call_id.slice(), .decision = if (choice == 0) "approve" else "deny" });
@@ -14285,6 +14301,13 @@ pub const AppState = struct {
     /// same order and with the same labels as the chat composer's picker.
     pub fn companionReasoningLevels(self: *AppState, out: *[MAX_COMPANION_REASONING_LEVELS]CompanionReasoningLevel) usize {
         const thread = self.activeCompanionThread() orelse return 0;
+        return self.reasoningLevelsFor(thread.provider, thread.model_ref, out);
+    }
+
+    /// Reasoning levels `provider`/`model_ref` offer, as the chat composer
+    /// lists them; zero when there is nothing to choose.
+    pub fn reasoningLevelsFor(self: *AppState, provider: Provider, model_ref: ?[:0]const u8, out: *[MAX_COMPANION_REASONING_LEVELS]CompanionReasoningLevel) usize {
+        const thread: struct { provider: Provider, model_ref: ?[:0]const u8 } = .{ .provider = provider, .model_ref = model_ref };
         var count: usize = 0;
         const Add = struct {
             fn level(buffer: *[MAX_COMPANION_REASONING_LEVELS]CompanionReasoningLevel, n: *usize, value: CompanionReasoningLevel) void {
@@ -14356,6 +14379,108 @@ pub const AppState = struct {
         return thread.reasoning_effort == null and thread.opencode_reasoning_variant == null;
     }
 
+    /// Whether `provider`/`model_ref` offer the composer's Fast toggle.
+    pub fn fastSupportedFor(self: *const AppState, provider: Provider, model_ref: ?[:0]const u8) bool {
+        return switch (provider) {
+            .codex => true,
+            .cursor => if (self.cursorModelOptionForRef(model_ref)) |option| option.cursor_fast_supported else false,
+            .fx => provider_models.fxFastSupported(self.fxModelOptionForRef(model_ref)),
+            else => false,
+        };
+    }
+
+    /// R3 `effort` for a level: its effort token, or "" (harness default;
+    /// model variants are not companion settings).
+    pub fn companionEffortToken(level: CompanionReasoningLevel) []const u8 {
+        if (level.variant != null) return "";
+        return if (level.effort) |effort| @tagName(effort) else "";
+    }
+
+    /// Create sheet: the Effort levels of the chosen harness and model.
+    pub fn companionSheetEffortLevels(self: *AppState, out: *[MAX_COMPANION_REASONING_LEVELS]CompanionReasoningLevel) usize {
+        const provider = self.companionSheetBrainProvider() orelse return 0;
+        const count = self.reasoningLevelsFor(provider, self.companionSheetModelRefZ(provider), out);
+        // Only effort tiers persist on a companion (R3).
+        var kept: usize = 0;
+        for (out[0..count]) |level| {
+            if (level.variant != null) continue;
+            out[kept] = level;
+            kept += 1;
+        }
+        return if (kept <= 1) 0 else kept;
+    }
+
+    /// Create sheet: whether the chosen harness and model offer Fast.
+    pub fn companionSheetFastSupported(self: *AppState) bool {
+        const provider = self.companionSheetBrainProvider() orelse return false;
+        return self.fastSupportedFor(provider, self.companionSheetModelRefZ(provider));
+    }
+
+    /// The sheet's chosen model row as a catalog ref (null: the default row).
+    fn companionSheetModelRefZ(self: *AppState, provider: Provider) ?[:0]const u8 {
+        const options = composerModelOptions(self, provider);
+        const index = self.companion_controller.sheet.model;
+        return if (index < options.len) options[index].value else null;
+    }
+
+    /// Re-defaults the sheet's effort and speed like the composer would for
+    /// a new chat: the remembered choice for that harness, else the default.
+    pub fn resetCompanionSheetEffort(self: *AppState) void {
+        const sheet = &self.companion_controller.sheet;
+        sheet.effort = 0;
+        sheet.fast = false;
+        const provider = self.companionSheetBrainProvider() orelse return;
+        var levels: [MAX_COMPANION_REASONING_LEVELS]CompanionReasoningLevel = undefined;
+        const count = self.companionSheetEffortLevels(&levels);
+        const remembered = self.app_config.remembered_models[@intFromEnum(configChatProvider(provider))];
+        const wanted: ?[]const u8 = if (remembered) |entry| entry.reasoning else null;
+        for (levels[0..count], 0..) |level, index| {
+            const token = companionEffortToken(level);
+            if (if (wanted) |value| std.mem.eql(u8, token, value) else token.len == 0) {
+                sheet.effort = index;
+                break;
+            }
+        }
+        if (remembered) |entry| sheet.fast = entry.fast and self.companionSheetFastSupported();
+    }
+
+    /// Effort token and speed the create sheet would send.
+    fn companionSheetEffortSpeed(self: *AppState) struct { effort: []const u8, speed: []const u8 } {
+        var levels: [MAX_COMPANION_REASONING_LEVELS]CompanionReasoningLevel = undefined;
+        const count = self.companionSheetEffortLevels(&levels);
+        const sheet = &self.companion_controller.sheet;
+        const effort = if (count > 0) companionEffortToken(levels[@min(sheet.effort, count - 1)]) else "";
+        const speed: []const u8 = if (!self.companionSheetFastSupported()) "" else if (sheet.fast) "fast" else "standard";
+        return .{ .effort = effort, .speed = speed };
+    }
+
+    /// R3: a companion's thread changed its brain in the composer or the
+    /// brain menu (model, effort, Fast): save it to the companion so
+    /// daemon-started turns keep it.
+    pub fn persistCompanionThreadBrain(self: *AppState, workspace_id: []const u8, thread: *const ChatThread) void {
+        const index = self.companion_roster.indexForThread(workspace_id, thread.local_thread_id) orelse return;
+        const companion = &self.companion_roster.entries[index];
+        const effort: []const u8 = if (thread.opencode_reasoning_variant != null) "" else if (thread.reasoning_effort) |value| @tagName(value) else "";
+        const speed: []const u8 = if (!self.fastSupportedFor(thread.provider, thread.model_ref)) "" else if (thread.fast_mode == .on) "fast" else "standard";
+        const provider = @tagName(thread.provider);
+        const model: []const u8 = thread.model_ref orelse "";
+        const brain_changed = model.len > 0 and (!companion.provider.eql(provider) or !companion.model.eql(model));
+        if (companion.effort.eql(effort) and companion.speed.eql(speed) and !brain_changed) return;
+        companion.effort.set(effort);
+        companion.speed.set(speed);
+        if (brain_changed) {
+            companion.provider.set(provider);
+            companion.model.set(model);
+        }
+        self.sendCompanionPatch(.{
+            .id = companion.id.slice(),
+            .effort = effort,
+            .speed = speed,
+            .provider = if (brain_changed) provider else null,
+            .model = if (brain_changed) model else null,
+        });
+    }
+
     /// Index of the companion's current reasoning level, if it has levels.
     pub fn companionReasoningSelectedIndex(self: *AppState) ?usize {
         var levels: [MAX_COMPANION_REASONING_LEVELS]CompanionReasoningLevel = undefined;
@@ -14384,6 +14509,29 @@ pub const AppState = struct {
                 thread.opencode_reasoning_variant = null;
             }
         }
+        if (self.companion_roster.activeConst()) |active| self.persistCompanionThreadBrain(active.home_workspace_id.slice(), thread);
+        self.afterCompanionRosterChange();
+    }
+
+    /// Whether the companion's current model offers Fast (brain menu).
+    pub fn companionFastSupported(self: *AppState) bool {
+        const thread = self.activeCompanionThread() orelse return false;
+        return self.fastSupportedFor(thread.provider, thread.model_ref);
+    }
+
+    pub fn companionFastOn(self: *AppState) bool {
+        const thread = self.activeCompanionThread() orelse return false;
+        return thread.fast_mode == .on;
+    }
+
+    /// Brain menu Speed: applies from the next turn and saves to the companion.
+    pub fn setCompanionFast(self: *AppState, enabled: bool) void {
+        if (!self.companionFastSupported()) return;
+        const thread = self.activeCompanionThread() orelse return;
+        const next: FastMode = if (enabled) .on else .off;
+        if (thread.fast_mode == next) return;
+        thread.fast_mode = next;
+        if (self.companion_roster.activeConst()) |active| self.persistCompanionThreadBrain(active.home_workspace_id.slice(), thread);
         self.afterCompanionRosterChange();
     }
 
@@ -14587,11 +14735,31 @@ pub const AppState = struct {
         if (index != self.companion_roster.active_index) self.selectCompanion(index);
         self.ensureCompanionRoster();
         const location = self.activeCompanionThreadLocation() orelse return false;
+        // Remember the user's workspace so the sidebar keeps showing it.
+        const projects = self.project_controller.projects.items;
+        const current = self.project_controller.selected_index;
+        if (current < projects.len and !isCompanionsWorkspace(&projects[current])) self.companion_view_return_id.set(projects[current].id);
         self.selectThreadForProject(location.project_index, location.thread_index);
         self.companion_controller.collapse();
         self.blurCompanionComposer();
         self.markDirty();
         return true;
+    }
+
+    /// The workspace the sidebar, switcher and palette show: the selected one,
+    /// or, while the companion main view holds the Companions workspace, the
+    /// user's workspace it opened from (else the first listed one). Never
+    /// the Companions workspace while another exists (R3).
+    pub fn sidebarProjectIndex(self: *const AppState) usize {
+        const projects = self.project_controller.projects.items;
+        const selected = self.project_controller.selected_index;
+        if (selected >= projects.len or !isCompanionsWorkspace(&projects[selected])) return selected;
+        const wanted = self.companion_view_return_id.slice();
+        if (wanted.len > 0) for (projects, 0..) |*project, index| {
+            if (std.mem.eql(u8, project.id, wanted) and !isCompanionsWorkspace(project)) return index;
+        };
+        for (projects, 0..) |*project, index| if (!isCompanionsWorkspace(project)) return index;
+        return selected;
     }
 
     /// The pinned "Companions" sidebar row (Settings → Companion).
@@ -14754,6 +14922,9 @@ pub const AppState = struct {
         lead: ?bool = null,
         budget_limit: ?u32 = null,
         routines_freely: ?bool = null,
+        /// R3: "" is the harness default.
+        effort: ?[]const u8 = null,
+        speed: ?[]const u8 = null,
     };
 
     /// Memory tab Save: writes SOUL.md, USER.md or MEMORY.md, then re-reads.
@@ -14923,6 +15094,7 @@ pub const AppState = struct {
     pub fn resetCompanionSheetModel(self: *AppState) void {
         const sheet = &self.companion_controller.sheet;
         sheet.model = 0;
+        defer self.resetCompanionSheetEffort();
         const provider = self.companionSheetBrainProvider() orelse return;
         const wanted = self.companionDefaultModelRef(provider);
         for (composerModelOptions(self, provider), 0..) |option, index| {
@@ -14967,7 +15139,10 @@ pub const AppState = struct {
             sheet.error_text.set("Pick a model for your companion.");
             return self.markDirty();
         }
+        const effort_speed = self.companionSheetEffortSpeed();
         const queued = self.companion_sync.enqueue(.create, .{
+            .effort = effort_speed.effort,
+            .speed = effort_speed.speed,
             .name = name,
             .look = @tagName(sheet.appearance.look),
             .shape = @tagName(sheet.appearance.shape),
@@ -15467,7 +15642,9 @@ pub const AppState = struct {
         self.composer_controller.composer.setShowAccessToggle(false);
         // Herdr owns the working directory while a workspace is handed off,
         // so the normal per-thread directory selector is hidden.
-        const show_directory = self.currentProject().herdr_link == null;
+        // A companion's composer has no project or folder (R3).
+        const companion_chat = isCompanionsWorkspace(self.currentProject());
+        const show_directory = self.currentProject().herdr_link == null and !companion_chat;
         self.composer_controller.composer.setShowDirectoryToggle(show_directory);
         // The runtime pill shares the directory strip, but its value is the
         // current thread route. A workspace-level preference may seed future
@@ -15483,14 +15660,21 @@ pub const AppState = struct {
             };
         }
         const hide_placeholder = thread.draftImageCount() > 0;
+        var companion_placeholder_buf: [96]u8 = undefined;
+        const companion_name: ?[]const u8 = if (companion_chat) blk: {
+            const index = self.companion_roster.indexForThread(self.currentProject().id, thread.local_thread_id) orelse break :blk null;
+            break :blk self.companion_roster.entries[index].name.slice();
+        } else null;
         const placeholder = if (thread.isSendAcceptancePending())
             "Confirming send..."
         else if (self.composerInBangCommandMode())
             "Enter a shell command..."
-        else if (!hide_placeholder)
-            "Ask anything, or use / to show available commands"
+        else if (hide_placeholder)
+            " "
+        else if (companion_name) |name|
+            std.fmt.bufPrint(&companion_placeholder_buf, "Message {s}… (@ a workspace, chat or companion)", .{name}) catch "Message your companion…"
         else
-            " ";
+            "Ask anything, or use / to show available commands";
         self.composer_controller.composer.setPlaceholder(self.allocator, placeholder) catch |err| {
             log.warn("failed to sync palette composer placeholder: {s}", .{@errorName(err)});
         };
@@ -15846,13 +16030,14 @@ pub const AppState = struct {
         const project = self.currentProject();
         _ = try self.appendDirectoryPickerEntry(.project, if (project.label.len > 0) project.label else directoryDisplayName(project.path), project.path);
         for (self.project_controller.projects.items) |*other| {
-            if (other.herdr_link != null) continue;
+            if (other.herdr_link != null or isCompanionsWorkspace(other)) continue;
             _ = try self.appendDirectoryPickerEntry(.workspace, if (other.label.len > 0) other.label else directoryDisplayName(other.path), other.path);
         }
         // Recents come from directories threads already switched to, so there
         // is no separate history store to keep in sync.
         var recent_count: usize = 0;
         outer: for (self.project_controller.projects.items) |*candidate| {
+            if (isCompanionsWorkspace(candidate)) continue;
             for (candidate.threads.items) |*thread| {
                 const cwd = thread.cwd orelse continue;
                 if (recent_count >= MAX_RECENT_DIRECTORY_ENTRIES) break :outer;
@@ -17473,6 +17658,10 @@ pub const AppState = struct {
 
     fn rememberCurrentModelOptions(self: *AppState) void {
         const thread = self.currentThread();
+        // A companion's composer: the choice is the companion's brain (R3).
+        if (self.project_controller.projects.items.len > 0 and isCompanionsWorkspace(self.currentProject())) {
+            self.persistCompanionThreadBrain(self.currentProject().id, thread);
+        }
         const reasoning: ?[]const u8 = if (thread.opencode_reasoning_variant) |value| value else if (thread.reasoning_effort) |value| @tagName(value) else null;
         self.app_config.rememberGuiModelSelection(self.allocator, configChatProvider(thread.provider), thread.model_ref orelse composerUnsetModelRef(self, thread.provider), reasoning, thread.fast_mode == .on) catch |err| {
             log.warn("failed to remember model options: {s}", .{@errorName(err)});
