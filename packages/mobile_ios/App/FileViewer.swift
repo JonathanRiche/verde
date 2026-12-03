@@ -163,6 +163,12 @@ final class FileViewerModel: HighlightSource {
         return lines
     }
     private func language(_ path: String) -> String { (path as NSString).pathExtension.lowercased() }
+    /// Syntax ranges for the editor's `draft` of `path`, under the same 64 KiB cap as the viewer.
+    func editorSyntax(_ draft: String, path: String) async -> [DiffRange]? {
+        let language = language(path)
+        guard !language.isEmpty, draft.utf8.count <= 64 * 1024 else { return nil }
+        return await highlight(draft, language: language).value.map { highlightRanges(draft, $0) }
+    }
     func clear() { previewAccess?.close(); previewAccess = nil; audio = nil; unsupported = nil; syntax = nil; cachedLines = nil; bytes = nil; original = false; partial = nil; editBase = nil; svg = nil; text = nil; blocks = nil; image = nil; pdf = nil; host = nil; highlights = RenderLRU(32); cachedSplit = nil }
     /// `text` split into display lines once, for the line-selectable viewer.
     func split() -> FileSplit? {
@@ -324,6 +330,8 @@ struct FileViewer: View {
         Group {
             if let editor, editor.editing {
                 FileEditText(text: Binding(get: { editor.draft }, set: { editor.draft = $0 }), editable: !editor.saving,
+                             syntax: model.text == editor.draft ? model.syntax ?? [] : [],
+                             highlight: { [model, path = citation.path] draft in await model.editorSyntax(draft, path: path) },
                              onSave: { saveEdit(overwrite: false) }, onCancel: { editor.cancel() })
             }
             else if model.loading { ProgressView("Loading file…") }

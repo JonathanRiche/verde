@@ -194,12 +194,20 @@ final class FileEditor {
     }
 }
 
-/// The editable file text: plain monospace, no colours, no autocorrection, capitalisation or
-/// smart punctuation. ⌘S saves and Escape cancels from inside the text view too.
+/// Typing pause before the editor's text is re-highlighted.
+let fileEditHighlightDelay: Duration = .milliseconds(250)
+
+/// The editable file text in the viewer's syntax palette: no autocorrection, capitalisation or
+/// smart punctuation. Colours stay attached to the text while typing (new text is plain) and are
+/// recomputed shortly after typing pauses. ⌘S saves and Escape cancels from inside the text view too.
 struct FileEditText: UIViewRepresentable {
     @Binding var text: String
     /// False while a save is in flight: the text stays selectable but can't change.
     let editable: Bool
+    /// The viewer's syntax ranges for the starting `text` (UTF-16).
+    var syntax: [DiffRange] = []
+    /// Syntax ranges for newer text; nil when it can't be highlighted.
+    var highlight: ((String) async -> [DiffRange]?)? = nil
     let onSave: () -> Void
     let onCancel: () -> Void
 
@@ -208,7 +216,7 @@ struct FileEditText: UIViewRepresentable {
     func makeUIView(context: Context) -> EditorTextView {
         let view = EditorTextView()
         view.delegate = context.coordinator
-        view.font = UIFont(name: "JetBrainsMonoNF-Regular", size: 13) ?? .monospacedSystemFont(ofSize: 13, weight: .regular)
+        view.font = Self.font
         view.backgroundColor = UIColor(VerdeTheme.background)
         view.textColor = UIColor(VerdeTheme.text)
         view.textContainerInset = UIEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
@@ -225,7 +233,8 @@ struct FileEditText: UIViewRepresentable {
         view.keyboardDismissMode = .interactive
         view.accessibilityLabel = "File text"
         view.accessibilityIdentifier = "file-editor"
-        view.text = text
+        view.attributedText = fileAttributedText(text, syntax: syntax, font: Self.font)
+        view.typingAttributes = Self.plain
         view.onSave = onSave
         view.onCancel = onCancel
         // A hardware keyboard types straight into the file once Edit is chosen.
@@ -238,14 +247,42 @@ struct FileEditText: UIViewRepresentable {
         view.onSave = onSave
         view.onCancel = onCancel
         // Only an outside change (not the user's own typing) replaces the text, keeping the caret.
-        if (view.text ?? "") != text { view.text = text }
+        if (view.text ?? "") != text {
+            view.attributedText = fileAttributedText(text, syntax: [], font: Self.font)
+            view.typingAttributes = Self.plain
+            context.coordinator.scheduleHighlight(view)
+        }
     }
 
-    final class Coordinator: NSObject, UITextViewDelegate {
+    static let font = UIFont(name: "JetBrainsMonoNF-Regular", size: 13) ?? .monospacedSystemFont(ofSize: 13, weight: .regular)
+    /// Attributes of uncoloured text; typed characters use them instead of their neighbour's colour.
+    static var plain: [NSAttributedString.Key: Any] { [.font: font, .foregroundColor: UIColor(VerdeTheme.text)] }
+
+    static func dismantleUIView(_ view: EditorTextView, coordinator: Coordinator) { coordinator.pending?.cancel() }
+
+    @MainActor final class Coordinator: NSObject, UITextViewDelegate {
         var parent: FileEditText
         init(_ parent: FileEditText) { self.parent = parent }
         func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool { parent.editable }
-        func textViewDidChange(_ textView: UITextView) { parent.text = textView.text ?? "" }
+        func textViewDidChange(_ textView: UITextView) {
+            parent.text = textView.text ?? ""
+            scheduleHighlight(textView)
+        }
+        func textViewDidChangeSelection(_ textView: UITextView) { textView.typingAttributes = FileEditText.plain }
+
+        var pending: Task<Void, Never>?
+        /// Re-colours the text once typing pauses, without touching the text or the caret.
+        func scheduleHighlight(_ textView: UITextView) {
+            pending?.cancel()
+            guard let highlight = parent.highlight else { return }
+            pending = Task { @MainActor [weak textView] in
+                try? await Task.sleep(for: fileEditHighlightDelay)
+                guard !Task.isCancelled, let snapshot = textView?.text else { return }
+                guard let ranges = await highlight(snapshot), !Task.isCancelled, let textView,
+                      textView.text == snapshot, textView.markedTextRange == nil else { return }
+                applyFileSyntax(textView.textStorage, ranges)
+            }
+        }
     }
 }
 
@@ -269,4 +306,18 @@ final class EditorTextView: UITextView {
 
     @objc private func saveCommand() { onSave?() }
     @objc private func cancelCommand() { onCancel?() }
+}
+
+/// Replaces the colours of `storage` with `ranges` (UTF-16), leaving its text, font and the
+/// selection alone.
+func applyFileSyntax(_ storage: NSTextStorage, _ ranges: [DiffRange]) {
+    let length = storage.length
+    storage.beginEditing()
+    storage.addAttribute(.foregroundColor, value: UIColor(VerdeTheme.text), range: NSRange(location: 0, length: length))
+    for range in ranges where range.start < range.end && range.end <= length {
+        if let color = tokenColor(range.kind) {
+            storage.addAttribute(.foregroundColor, value: UIColor(color), range: NSRange(location: range.start, length: range.end - range.start))
+        }
+    }
+    storage.endEditing()
 }

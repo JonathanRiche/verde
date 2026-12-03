@@ -319,6 +319,9 @@ internal class FileViewerModel(
     /** The editor's text. Snapshot state, so the field never lags behind typing. Never logged. */
     var draft by mutableStateOf("")
         private set
+    /** Syntax colours for the editor; the field shifts them onto newer typing until [highlightDraft] catches up. */
+    var draftSpans by mutableStateOf(DraftSpans.Empty)
+        private set
     private var saveJob: Job? = null
     /** Set after `scope_denied` / `unsupported`: this device can't save here, so Edit stays hidden. */
     private var editBlocked = false
@@ -387,7 +390,17 @@ internal class FileViewerModel(
         if (!canEdit(s) || edit.value != null) return
         val text = editableText(s.content) ?: return
         draft = text
+        // The viewer's colours were computed for this exact text, so editing opens already colored.
+        draftSpans = (s.content as? FileContent.Text)?.let { DraftSpans(text, editSpans(text, it.spans)) } ?: DraftSpans.Empty
         mutableEdit.value = FileEdit(original = text)
+    }
+
+    /** Re-highlights [text] (the draft when it was typed) and keeps the result if it is still current. */
+    suspend fun highlightDraft(text: String) {
+        val language = path?.let(::diffLanguage) ?: return
+        if (edit.value == null || draftSpans.text == text) return
+        val spans = highlight(text, language).value ?: return
+        if (edit.value != null && draft == text) draftSpans = DraftSpans(text, editSpans(text, spans))
     }
 
     fun updateDraft(text: String) {
@@ -452,6 +465,7 @@ internal class FileViewerModel(
         saveJob = null
         mutableEdit.value = null
         draft = ""
+        draftSpans = DraftSpans.Empty
     }
 
     private fun editableText(content: FileContent?) = when (content) {

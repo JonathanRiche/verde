@@ -221,8 +221,12 @@ internal fun FileViewerScreen(
     }
 }
 
+/** Typing pause before the editor's text is re-highlighted. */
+private const val EDIT_HIGHLIGHT_DELAY_MS = 250L
+
 /**
- * Plain monospace editor (no syntax colours). It takes focus on open so the keyboard comes up and
+ * Monospace editor with the viewer's syntax colours: they follow typing at once (edited text goes
+ * plain) and the core re-highlights shortly after typing pauses. It takes focus on open so the keyboard comes up and
  * hardware shortcuts (Ctrl+S, Escape) reach the screen; Tab before it reaches Back, Cancel and Save.
  */
 @Composable
@@ -231,6 +235,13 @@ private fun TextEditor(model: FileViewerModel, edit: FileEdit) {
     LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
     val colors = MaterialTheme.colorScheme
     val mono = MaterialTheme.typography.bodySmall.copy(fontFamily = VerdeMono, color = colors.onSurface)
+    val style = tokenStyle()
+    val draft = model.draft
+    LaunchedEffect(draft) {
+        delay(EDIT_HIGHLIGHT_DELAY_MS)
+        model.highlightDraft(draft)
+    }
+    val colours = remember(model.draftSpans, style) { DraftHighlight(model.draftSpans, style) }
     Column(Modifier.fillMaxSize()) {
         edit.error?.let { message ->
             SelectionContainer(modifier = Modifier.pointerHoverIcon(PointerIcon.Text)) {
@@ -239,6 +250,7 @@ private fun TextEditor(model: FileViewerModel, edit: FileEdit) {
             }
         }
         BasicTextField(value = model.draft, onValueChange = model::updateDraft, readOnly = edit.saving, textStyle = mono,
+            visualTransformation = colours,
             cursorBrush = SolidColor(colors.primary),
             modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)
                 .focusRequester(focus).pointerHoverIcon(PointerIcon.Text).testTag(FILE_EDITOR_TAG))
