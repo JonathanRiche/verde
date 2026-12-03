@@ -249,13 +249,16 @@ final class FileEditorTests: XCTestCase {
         applyFileSyntax(storage, [DiffRange(start: 0, end: 5, kind: "keyword"), DiffRange(start: 13, end: 18, kind: "comment"),
                                   DiffRange(start: 40, end: 50, kind: "string")])
         XCTAssertEqual(storage.string, "const x = 1; // hi")
-        let color = { (i: Int) in storage.attribute(.foregroundColor, at: i, effectiveRange: nil) as? UIColor }
-        XCTAssertEqual(color(0), UIColor(tokenColor("keyword")!))
-        XCTAssertEqual(color(6), UIColor(VerdeTheme.text))
-        XCTAssertEqual(color(14), UIColor(tokenColor("comment")!))
+        // Theme colours are dynamic providers: compare them resolved for one appearance, not by identity.
+        let traits = UITraitCollection(userInterfaceStyle: .dark)
+        let resolved = { (c: UIColor?) in c?.resolvedColor(with: traits) }
+        let color = { (i: Int) in resolved(storage.attribute(.foregroundColor, at: i, effectiveRange: nil) as? UIColor) }
+        XCTAssertEqual(color(0), resolved(UIColor(tokenColor("keyword")!)))
+        XCTAssertEqual(color(6), resolved(UIColor(VerdeTheme.text)))
+        XCTAssertEqual(color(14), resolved(UIColor(tokenColor("comment")!)))
         // A second pass replaces the old colours: the keyword is plain once it isn't one.
         applyFileSyntax(storage, [])
-        XCTAssertEqual(color(0), UIColor(VerdeTheme.text))
+        XCTAssertEqual(color(0), resolved(UIColor(VerdeTheme.text)))
         XCTAssertNotNil(storage.attribute(.font, at: 0, effectiveRange: nil))
     }
 }
