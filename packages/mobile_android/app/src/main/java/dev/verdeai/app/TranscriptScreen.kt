@@ -559,7 +559,10 @@ internal fun TranscriptList(items: List<TranscriptItem>, state: TranscriptState,
                 CompositionLocalProvider(LocalTranscriptIndex provides index) {
                     // A8-6: the newest row takes focus when Shift+Tab comes back from the composer.
                     Box(if (index == 0 && newest != null) Modifier.focusRequester(newest) else Modifier) {
-                        TranscriptItemFrame(item) { renderers.Render(item, ctx) }
+                        TranscriptItemFrame(item) {
+                            // R8: rows react through this chat (`chat_react`).
+                            CompositionLocalProvider(LocalReact provides ctx.model::react) { renderers.Render(item, ctx) }
+                        }
                     }
                 }
             }
@@ -659,9 +662,11 @@ internal fun MessageRow(row: ChatRow, ctx: TranscriptContext) {
                 // by construction: only http(s)/mailto links are tappable and remote images never load.
                 MarkdownText(streamTail(row.copy(body = body)), ctx.model, ctx.onCitation)
             }
+            ReactionChips(row)
         }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
             LiveOverMenu()
+            ReactionPickerRow(row) { menu = false }
             DropdownMenuItem(text = { Text("Copy message") }, onClick = { menu = false; clipboard.setText(AnnotatedString(body)) })
             DropdownMenuItem(text = { Text("Select text") }, onClick = { menu = false; selecting = true })
         }

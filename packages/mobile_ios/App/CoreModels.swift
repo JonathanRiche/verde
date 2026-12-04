@@ -555,6 +555,72 @@ extension ChatSender {
     }
 }
 
+struct ChatReactor: Codable {
+    var `kind`: String
+    var `companion_id`: String? = nil
+    var `name`: String? = nil
+}
+
+extension ChatReactor {
+    private enum CodingKeys: String, CodingKey {
+        case `kind`
+        case `companion_id`
+        case `name`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`kind` = try c.decode(String.self, forKey: .`kind`)
+        if !c.contains(.`companion_id`) { self.`companion_id` = nil } else {
+        self.`companion_id` = try c.decodeIfPresent(String.self, forKey: .`companion_id`)
+        }
+        if !c.contains(.`name`) { self.`name` = nil } else {
+        self.`name` = try c.decodeIfPresent(String.self, forKey: .`name`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`kind`, forKey: .`kind`)
+        try c.encode(self.`companion_id`, forKey: .`companion_id`)
+        try c.encode(self.`name`, forKey: .`name`)
+    }
+}
+
+struct ChatReaction: Codable {
+    var `emoji`: String
+    var `count`: UInt32 = 0
+    var `mine`: Bool = false
+    var `reactors`: [ChatReactor] = []
+}
+
+extension ChatReaction {
+    private enum CodingKeys: String, CodingKey {
+        case `emoji`
+        case `count`
+        case `mine`
+        case `reactors`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`emoji` = try c.decode(String.self, forKey: .`emoji`)
+        if !c.contains(.`count`) { self.`count` = 0 } else {
+        self.`count` = try c.decode(UInt32.self, forKey: .`count`)
+        }
+        if !c.contains(.`mine`) { self.`mine` = false } else {
+        self.`mine` = try c.decode(Bool.self, forKey: .`mine`)
+        }
+        if !c.contains(.`reactors`) { self.`reactors` = [] } else {
+        self.`reactors` = try c.decode([ChatReactor].self, forKey: .`reactors`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`emoji`, forKey: .`emoji`)
+        try c.encode(self.`count`, forKey: .`count`)
+        try c.encode(self.`mine`, forKey: .`mine`)
+        try c.encode(self.`reactors`, forKey: .`reactors`)
+    }
+}
+
 struct ChatRow: Codable {
     var `id`: String
     var `role`: String
@@ -569,6 +635,7 @@ struct ChatRow: Codable {
     var `background`: ChatBackground? = nil
     var `updated_at_ms`: Int64? = nil
     var `sender`: ChatSender? = nil
+    var `reactions`: [ChatReaction] = []
 }
 
 extension ChatRow {
@@ -586,6 +653,7 @@ extension ChatRow {
         case `background`
         case `updated_at_ms`
         case `sender`
+        case `reactions`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -622,6 +690,9 @@ extension ChatRow {
         if !c.contains(.`sender`) { self.`sender` = nil } else {
         self.`sender` = try c.decodeIfPresent(ChatSender.self, forKey: .`sender`)
         }
+        if !c.contains(.`reactions`) { self.`reactions` = [] } else {
+        self.`reactions` = try c.decode([ChatReaction].self, forKey: .`reactions`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -638,6 +709,7 @@ extension ChatRow {
         try c.encode(self.`background`, forKey: .`background`)
         try c.encode(self.`updated_at_ms`, forKey: .`updated_at_ms`)
         try c.encode(self.`sender`, forKey: .`sender`)
+        try c.encode(self.`reactions`, forKey: .`reactions`)
     }
 }
 
@@ -1879,6 +1951,7 @@ enum Event: Codable {
     case `pair`(EventPair)
     case `trust_decision`(EventTrustDecision)
     case `retry_connection`(EventRetryConnection)
+    case `chat_react`(EventChatReact)
     case `chat_watch`(EventChatWatch)
     case `focus`(EventFocus)
     case `history_search`(EventHistorySearch)
@@ -1994,6 +2067,7 @@ enum Event: Codable {
         case "pair": self = .`pair`(try EventPair(from: decoder))
         case "trust_decision": self = .`trust_decision`(try EventTrustDecision(from: decoder))
         case "retry_connection": self = .`retry_connection`(try EventRetryConnection(from: decoder))
+        case "chat_react": self = .`chat_react`(try EventChatReact(from: decoder))
         case "chat_watch": self = .`chat_watch`(try EventChatWatch(from: decoder))
         case "focus": self = .`focus`(try EventFocus(from: decoder))
         case "history_search": self = .`history_search`(try EventHistorySearch(from: decoder))
@@ -2110,6 +2184,7 @@ enum Event: Codable {
         case .`pair`(let value): try value.encode(to: encoder)
         case .`trust_decision`(let value): try value.encode(to: encoder)
         case .`retry_connection`(let value): try value.encode(to: encoder)
+        case .`chat_react`(let value): try value.encode(to: encoder)
         case .`chat_watch`(let value): try value.encode(to: encoder)
         case .`focus`(let value): try value.encode(to: encoder)
         case .`history_search`(let value): try value.encode(to: encoder)
@@ -3038,6 +3113,60 @@ extension EventRetryConnection {
         try c.encode(self.`intent_id`, forKey: .`intent_id`)
         var tag = encoder.container(keyedBy: ModelDiscriminator.self)
         try tag.encode("retry_connection", forKey: .type)
+    }
+}
+
+struct EventChatReact: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `workspace_id`: String
+    var `thread_id`: String
+    var `message_id`: String
+    var `emoji`: String
+    var `on`: Bool
+}
+
+extension EventChatReact {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `workspace_id`
+        case `thread_id`
+        case `message_id`
+        case `emoji`
+        case `on`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
+        self.`thread_id` = try c.decode(String.self, forKey: .`thread_id`)
+        self.`message_id` = try c.decode(String.self, forKey: .`message_id`)
+        self.`emoji` = try c.decode(String.self, forKey: .`emoji`)
+        self.`on` = try c.decode(Bool.self, forKey: .`on`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`thread_id`, forKey: .`thread_id`)
+        try c.encode(self.`message_id`, forKey: .`message_id`)
+        try c.encode(self.`emoji`, forKey: .`emoji`)
+        try c.encode(self.`on`, forKey: .`on`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("chat_react", forKey: .type)
     }
 }
 

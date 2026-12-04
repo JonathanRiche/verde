@@ -813,31 +813,33 @@ internal fun rememberCompanionInlines(companion: CompanionModel, entry: Companio
     val onOpenChat: (String, String) -> Unit = { ws, t -> openNow.value(ws, t) }
     val onMemory: () -> Unit = { memoryNow.value() }
     return remember(entry, crew, cards, mine) { { items ->
-        val extras = ArrayList<Pair<Long?, TranscriptItem>>()
+        val extras = ArrayList<InlineAt>()
         crew.forEach { row ->
-            extras += crewStartedAt(row, mine) to TranscriptItem.Extra("crew:" + row.key) {
+            extras += InlineAt(atMs = crewStartedAt(row, mine), item = TranscriptItem.Extra("crew:" + row.key) {
                 Box(Modifier.padding(vertical = 2.dp)) { CrewPills(listOf(row), label) { onOpenChat(it.workspaceId, it.threadId) } }
-            }
+            })
         }
         rememberedIn(items).forEach { r ->
-            extras += r.atMs to TranscriptItem.Extra("mem:" + r.rowId) {
+            // R8: anchored at its tool call (or the collapsed group holding it), never the bottom.
+            extras += InlineAt(afterRowId = r.rowId, atMs = r.atMs, item = TranscriptItem.Extra("mem:" + r.rowId) {
                 RememberedChip(r, undone = r.memoryId in undone, enabled = canEdit.value) {
                     companion.undoMemory(entry.id, r.memoryId) { undone += r.memoryId }
                 }
-            }
+            })
         }
         selfChipsIn(items).forEach { chip ->
-            extras += chip.atMs to TranscriptItem.Extra("self:" + chip.rowId) { SelfToolChip(chip, if (chip.memory) onMemory else null) }
+            extras += InlineAt(afterRowId = chip.rowId, atMs = chip.atMs,
+                item = TranscriptItem.Extra("self:" + chip.rowId) { SelfToolChip(chip, if (chip.memory) onMemory else null) })
         }
         inlineCards(cards, entry.thread_id).forEach { card ->
-            extras += card.created_at_ms.takeIf { it > 0 } to TranscriptItem.Extra("card:${card.kind}:${card.id}") {
+            extras += InlineAt(atMs = card.created_at_ms.takeIf { it > 0 }, item = TranscriptItem.Extra("card:${card.kind}:${card.id}") {
                 NeedsCard(card, entry, label, canEdit.value, onOpenChat,
                     onRoutine = { approve -> companion.resolveRoutine(entry.id, card.schedule_id, approve) },
                     onAccess = { action -> companion.resolveAccess(entry.id, card.request_id, action) },
                 onSelfChange = { approve -> companion.resolveSelfChange(entry.id, card.request_id, approve) })
-            }
+            })
         }
-        mergeInline(items, extras)
+        mergeInlineAt(items, extras)
     } }
 }
 

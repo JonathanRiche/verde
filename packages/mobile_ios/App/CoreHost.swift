@@ -259,6 +259,8 @@ actor CoreHost {
              .companion_new_conversation, .companion_crew_refresh,
              // Keeping the companion's chat live beside the focused one: a rejection only means no extra tail.
              .chat_watch,
+             // Reactions: e.g. `invalid_reaction`; the core rolls its optimistic update back.
+             .chat_react,
              // Scheduled tasks: e.g. a malformed target or repeat.
              .schedule_refresh, .schedule_create, .schedule_update, .schedule_delete, .schedule_run: return true
         default: return false

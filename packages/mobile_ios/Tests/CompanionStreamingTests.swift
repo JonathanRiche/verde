@@ -34,14 +34,14 @@ final class CompanionStreamingTests: XCTestCase {
         let row = CompanionRow(id: "a", name: "Juniper", thread_id: "t")
         let crew = [CompanionCrewEntry(companion_id: "a", workspace_id: "w", thread_id: "c", title: "Fix CI", status: "running")]
         let key = companionTranscriptExtrasKey(row: row, crew: crew, opened: ["c": 5], cards: [], memoryLink: true)
-        let a = CompanionTranscriptExtras(key: key) { _, _, _ in nil }
-        let b = CompanionTranscriptExtras(key: key) { _, _, _ in nil }
+        let a = CompanionTranscriptExtras(key: key) { _, _, _, _ in nil }
+        let b = CompanionTranscriptExtras(key: key) { _, _, _, _ in nil }
         XCTAssertEqual(a, b, "a re-render with the same inputs is not a change")
         var done = crew
         done[0].status = "completed"
         XCTAssertNotEqual(key, companionTranscriptExtrasKey(row: row, crew: done, opened: ["c": 5], cards: [], memoryLink: true))
         XCTAssertNotEqual(key, companionTranscriptExtrasKey(row: row, crew: crew, opened: ["c": 5], cards: ["approval|x"], memoryLink: true))
-        XCTAssertNotEqual(CompanionTranscriptExtras(key: "") { _, _, _ in nil }, CompanionTranscriptExtras(key: "") { _, _, _ in nil },
+        XCTAssertNotEqual(CompanionTranscriptExtras(key: "") { _, _, _, _ in nil }, CompanionTranscriptExtras(key: "") { _, _, _, _ in nil },
                           "without a key every value counts as new")
     }
 

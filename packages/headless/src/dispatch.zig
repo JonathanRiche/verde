@@ -36,6 +36,7 @@ const MUTATING_METHODS = [_][]const u8{
     "companion.self.set_scope",
     "companion.self.finish_setup",
     "companion.self_change.resolve",
+    "chat.message.react",
     "companion.brain.switch",
     "schedule.create",
     "schedule.update",

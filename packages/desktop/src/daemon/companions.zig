@@ -15,6 +15,7 @@ const zqlite = @import("zqlite");
 const daemon_store = @import("store.zig");
 const schedules = @import("schedules.zig");
 const message_senders = @import("message_senders.zig");
+const message_reactions = @import("message_reactions.zig");
 
 const Store = daemon_store.Store;
 const log = std.log.scoped(.companions);
@@ -189,6 +190,7 @@ pub fn initialize(conn: zqlite.Conn) !bool {
         break :blk row.int(0) != 0;
     };
     try message_senders.initialize(conn);
+    try message_reactions.initialize(conn);
     if (reset_done) {
         try conn.execNoArgs(SCHEMA_SQL);
         try ensureR2Columns(conn);
@@ -274,6 +276,7 @@ fn stringField(value: std.json.Value, name: []const u8) ?[]const u8 {
 /// reporting to it lose their parent. Caller owns the transaction.
 fn purgeThread(conn: zqlite.Conn, workspace_id: []const u8, thread_id: []const u8) !void {
     try message_senders.purgeThread(conn, workspace_id, thread_id);
+    try message_reactions.purgeThread(conn, workspace_id, thread_id);
     try conn.exec("delete from threads where workspace_id=(select id from workspaces where workspace_id=?) and local_thread_id=?", .{ workspace_id, thread_id });
     try conn.exec("update workspaces set companion_thread_local_id=null where workspace_id=? and companion_thread_local_id=?", .{ workspace_id, thread_id });
     const keyed = [_][]const u8{ "chat_completions", "thread_descriptions", "thread_issue_links", "chat_turns", "chat_tasks" };
@@ -1284,6 +1287,10 @@ pub fn personaNoteAlloc(allocator: std.mem.Allocator, companion: Companion, memo
         \\  Pass link: true to send_chat_message or queue_chat_followup when you hand a chat work you will watch: it
         \\  joins your crew and reports back when it finishes or needs input. Pass link: false for a one-off note to a
         \\  chat that is not yours to run; it stays out of your crew (an existing link is kept). Omit it otherwise.
+        \\- Reactions: react (emoji, caller_token; message_id defaults to the user's latest message here) adds or removes
+        \\  an emoji reaction (👍 ❤️ 😂 🎉 👀 ✅ 🙏 🔥 or any single emoji). When a message needs no answer ("thanks",
+        \\  "ok", "got it", a status you only need to note), acknowledge it with just a reaction such as 👍 and send no
+        \\  text reply. Answer in words whenever there is a question, a decision, or something to report.
         \\- Issues: list_issues and read_issue (a linked chat means work already started: steer it), then
         \\  send_chat_message with issue set.
         \\- Processes, leases and browser: start_process, restart_process, tail_process_logs, acquire_lease,

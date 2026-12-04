@@ -157,6 +157,7 @@ struct CompanionSheet: View {
                     .id(conversation.workspace + "/" + conversation.thread)
                     // R2: crew pills, crew approval cards and Remembered chips among the messages.
                     .environment(\.companionTranscriptExtras, companionTranscriptExtras(model: model, row: active, open: open))
+                    .environment(\.companionLiveStatus, CompanionLiveStatus(appearance: active.appearance, name: active.name))
             } else {
                 CompanionStarter(busy: model.saving, name: active.name, voice: voice, send: { prompt in
                     pendingPrompt = prompt

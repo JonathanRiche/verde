@@ -26,7 +26,7 @@ const MAX_ASKED_CHIPS: usize = 3;
 
 /// Strip chips, the header's "↩ Back to <Name>" pill, and the buttons of a
 /// companion thread's inline transcript items (`companion_transcript`).
-pub const HitKind = enum { here, asked, back, crew, undo, approve, deny, open_chat, self_tool };
+pub const HitKind = enum { here, asked, back, crew, undo, approve, deny, open_chat, self_tool, live_status, reaction, react_add };
 
 pub const Hit = struct {
     rect: palette.Rect,
@@ -221,6 +221,7 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32) bool {
 fn activate(state: *runtime.AppState, hit: Hit) void {
     switch (hit.kind) {
         .here, .asked, .back => companion_ui.openFullView(state, hit.index, null),
+        .reaction, .react_add => @import("reaction_picker.zig").activate(state, hit.kind, hit.index, hit.rect),
         else => @import("companion_transcript.zig").activate(state, hit.kind, hit.index),
     }
 }

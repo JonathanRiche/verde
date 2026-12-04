@@ -116,6 +116,10 @@ const META_FONT: f32 = 12.0;
 const NOTE_FONT: f32 = 12.5;
 const TRACE_LINE_HEIGHT: f32 = 18.0;
 const TRACE_ROW_HEIGHT: f32 = 26.0;
+/// R8 compact live status row pinned at the bottom of the conversation.
+const LIVE_STATUS_H: f32 = 34.0;
+/// Pending (in-flight) frame rows start at this sequence (`projectCompanionPending`).
+const PENDING_SEQUENCE: i64 = 1_000_000;
 const NOTE_ROW_HEIGHT: f32 = 24.0;
 /// Smaller UI text (schedule details) keeps the compact panel leading.
 const LINE_HEIGHT_FACTOR: f32 = 1.45;
@@ -347,6 +351,7 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
             .brain_model => state.setCompanionBrain(result.index),
             .brain_reasoning => state.setCompanionReasoning(result.index),
             .brain_speed => state.setCompanionFast(result.index == 1),
+            .live_status => state.companion_controller.live_details_open = !state.companion_controller.live_details_open,
             .text_copy => {
                 copyConversationSelection(state);
                 state.companion_controller.closeMenu();
@@ -1199,6 +1204,8 @@ fn registerHits(state: *runtime.AppState, geometry: Geometry) void {
         } else {
             companion.addHit(geometry.panel, .panel);
             companion.addHit(geometry.conversation, .body);
+            // R8: the compact status toggles the running turn's tool rows.
+            addTabHit(companion, liveStatusRect(state, geometry), .live_status, 0);
             companion.addHit(geometry.name_button, .companion_menu);
             companion.addHit(geometry.avatar, .companion_menu);
             if (companion.identity.count > 1) {
@@ -2453,16 +2460,21 @@ fn conversationItemHeight(state: *runtime.AppState, item: *const controller.Acti
             const label_h: f32 = if (voiceSpeaker(item) != null) VOICE_LABEL_H * s else 0.0;
             break :blk @as(f32, @floatFromInt(wrapped.count)) * bodyLineHeight() + 14.0 * s + label_h;
         },
-        .tool, .process => TRACE_ROW_HEIGHT * s,
+        // R8: while the turn runs its tool rows fold under the live status.
+        .tool, .process => if (item.sequence >= PENDING_SEQUENCE and state.companion_controller.presentation.working and !state.companion_controller.live_details_open) 0.0 else TRACE_ROW_HEIGHT * s,
         .system => if (std.mem.trim(u8, item.body.slice(), " \t\r\n").len == 0) 0.0 else NOTE_ROW_HEIGHT * s,
     };
 }
 
 fn renderConversation(state: *runtime.AppState, geometry: Geometry) void {
-    const conversation = geometry.conversation;
-    if (conversation.w <= 0.0 or conversation.h <= 0.0) return;
     const companion = &state.companion_controller;
     const frame = &companion.presentation;
+    // R8: a running turn pins its compact status under the conversation.
+    const status = liveStatusRect(state, geometry);
+    if (status.w > 0.0) renderLiveStatus(state, status);
+    var conversation = geometry.conversation;
+    conversation.h = @max(conversation.h - status.h, 0.0);
+    if (conversation.w <= 0.0 or conversation.h <= 0.0) return;
     if (frame.activity_count == 0) return renderEmptyState(state, geometry);
     const s = companionScale();
     const pad = 10.0 * s;
@@ -2483,6 +2495,72 @@ fn renderConversation(state: *runtime.AppState, geometry: Geometry) void {
     }
     if (companion.conversation_scroll_y > 1.0) renderFade(state, conversation, true);
     if (companion.conversation_max_scroll - companion.conversation_scroll_y > 1.0 and !companion.tail_gliding) renderFade(state, conversation, false);
+}
+
+/// The compact live status row (R8): at the conversation's bottom while the
+/// companion's turn runs; empty otherwise.
+fn liveStatusRect(state: *const runtime.AppState, geometry: Geometry) palette.Rect {
+    const companion = &state.companion_controller;
+    if (!companion.presentation.working or companion.view != .conversation) return .{};
+    const conversation = geometry.conversation;
+    const h = LIVE_STATUS_H * companionScale();
+    if (conversation.w <= 0.0 or conversation.h < h * 3.0) return .{};
+    return .{ .x = conversation.x + 10.0 * companionScale(), .y = conversation.y + conversation.h - h, .w = conversation.w - 20.0 * companionScale(), .h = h };
+}
+
+pub const LiveLabel = enum {
+    working,
+    thinking,
+    needs_you,
+
+    pub fn text(self: LiveLabel) []const u8 {
+        return switch (self) {
+            .working => "Working…",
+            .thinking => "Thinking…",
+            .needs_you => "Needs you",
+        };
+    }
+};
+
+/// "Needs you" while an approval waits, "Working…" while a tool runs,
+/// else "Thinking…".
+pub fn liveLabel(frame: *const controller.Frame) LiveLabel {
+    if (frame.has_approval) return .needs_you;
+    for (frame.activity[0..frame.activity_count]) |*item| {
+        if (item.sequence < PENDING_SEQUENCE or (item.kind != .tool and item.kind != .process)) continue;
+        const status = item.status orelse continue;
+        if (status == .pending or status == .in_progress) return .working;
+    }
+    return .thinking;
+}
+
+fn pendingToolCount(frame: *const controller.Frame) usize {
+    var count: usize = 0;
+    for (frame.activity[0..frame.activity_count]) |*item| {
+        if (item.sequence >= PENDING_SEQUENCE and (item.kind == .tool or item.kind == .process)) count += 1;
+    }
+    return count;
+}
+
+// Compact live status: the animated avatar, the label, and a details toggle.
+fn renderLiveStatus(state: *runtime.AppState, rect: palette.Rect) void {
+    const s = companionScale();
+    const chrome = theme.companionChrome();
+    const companion = &state.companion_controller;
+    const label = liveLabel(&companion.presentation);
+    const hovered = headerButtonHovered(state, rect);
+    const tone = if (label == .needs_you) chrome.warning else chrome.accent;
+    queuePanel(state, rect, color(opaqueOver(surface(), theme.withAlpha(tone, if (hovered) 30 else 18))), color(opaqueOver(surface(), theme.withAlpha(tone, 90))), rect.h * 0.5, 1.0 * s);
+    const avatar = rect.h - 8.0 * s;
+    drawAvatar(state, .{ .x = rect.x + 6.0 * s, .y = rect.y + 4.0 * s, .w = avatar, .h = avatar }, companion.visualState(), companion.identity.appearance);
+    const text_x = rect.x + 12.0 * s + avatar;
+    queueBoldText(state, .{ .x = text_x, .y = rect.y + (rect.h - 17.0 * s) * 0.5, .w = rect.w * 0.5, .h = 17.0 * s }, label.text(), color(if (label == .needs_you) chrome.warning else chrome.text), 12.5 * s, rect);
+    const tools = pendingToolCount(&companion.presentation);
+    if (tools > 0) {
+        const detail = framePrint(state, "{d} tool{s} · {s}", .{ tools, if (tools == 1) "" else "s", if (companion.live_details_open) "Hide" else "Show" });
+        const w = text_measure.textWidth(.ui, 11.5 * s, detail);
+        queueText(state, .{ .x = rect.x + rect.w - w - 14.0 * s, .y = rect.y + (rect.h - 16.0 * s) * 0.5, .w = w + 1.0, .h = 16.0 * s }, detail, color(chrome.text_muted), 11.5 * s, rect);
+    }
 }
 
 fn renderFade(state: *runtime.AppState, conversation: palette.Rect, top: bool) void {
@@ -3791,6 +3869,7 @@ fn runMainAction(state: *runtime.AppState, action: controller.HitAction, index: 
             companion.openMenu(.scope);
         },
         .full_more => companion.openMenu(.more),
+        .live_status => companion.live_details_open = !companion.live_details_open,
         .brain_menu => companion.openMenu(.brain),
         .card_action => state.resolveCompanionCard(index / 4, @intCast(index % 4)),
         .crew_open => state.openCompanionChatRow(false, index),

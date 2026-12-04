@@ -136,6 +136,21 @@ data class ChatSender(
 )
 
 @Serializable
+data class ChatReactor(
+    val `kind`: String,
+    val `companion_id`: String? = null,
+    val `name`: String? = null,
+)
+
+@Serializable
+data class ChatReaction(
+    val `emoji`: String,
+    val `count`: Long = 0,
+    val `mine`: Boolean = false,
+    val `reactors`: List<ChatReactor> = emptyList(),
+)
+
+@Serializable
 data class ChatRow(
     val `id`: String,
     val `role`: String,
@@ -150,6 +165,7 @@ data class ChatRow(
     val `background`: ChatBackground? = null,
     val `updated_at_ms`: Long? = null,
     val `sender`: ChatSender? = null,
+    val `reactions`: List<ChatReaction> = emptyList(),
 )
 
 @Serializable
@@ -687,6 +703,20 @@ data class EventRetryConnection(
     val `now_ms`: Long,
     val `wall_time_ms`: Long,
     val `intent_id`: String,
+) : Event()
+
+@Serializable
+@SerialName("chat_react")
+data class EventChatReact(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `workspace_id`: String,
+    val `thread_id`: String,
+    val `message_id`: String,
+    val `emoji`: String,
+    val `on`: Boolean,
 ) : Event()
 
 @Serializable

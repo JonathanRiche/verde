@@ -287,6 +287,7 @@ pub const mcp_chat_tools = [_][]const u8{
     "set_autonomy",
     "set_scope",
     "finish_setup",
+    "react",
 };
 
 pub const pane_commands = [_][]const u8{

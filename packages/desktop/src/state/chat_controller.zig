@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const message_senders = @import("message_senders.zig");
+const message_reactions = @import("message_reactions.zig");
 const builtin = @import("builtin");
 const headless = @import("headless");
 const provider_types = headless.provider_types;
@@ -6344,6 +6345,14 @@ pub fn applyDaemonChatEventLocked(self: anytype, send_state: *SendState, kind: [
             }
         };
         try send_state.pending_events.append(std.heap.page_allocator, event);
+    } else if (std.mem.eql(u8, kind, "reaction")) {
+        // R8: a message's reactions changed (any device, or a companion).
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, payload_json, .{});
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.InvalidDaemonResponse;
+        const message_id = jsonValueString(parsed.value.object.get("message_id") orelse .null) orelse return;
+        message_reactions.noteJson(message_id, parsed.value.object.get("reactions"), true);
+        send_state.ui_revision +%= 1;
     } else if (std.mem.eql(u8, kind, "tool_call")) {
         var parsed = try std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, payload_json, .{});
         defer parsed.deinit();
@@ -7107,7 +7116,10 @@ fn appendStoreMessageToThread(
     else
         null;
     errdefer if (message_id) |value| allocator.free(value);
-    if (message_id) |value| message_senders.noteJson(value, object.get("sender"));
+    if (message_id) |value| {
+        message_senders.noteJson(value, object.get("sender"));
+        message_reactions.noteJson(value, object.get("reactions"), false);
+    }
 
     try thread.messages.append(allocator, .{
         .role = std.meta.stringToEnum(provider_models.ChatRole, role_text) orelse .system,

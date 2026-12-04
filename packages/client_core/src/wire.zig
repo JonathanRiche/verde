@@ -36,6 +36,7 @@ pub const Event = union(enum) {
     pair: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, link: []const u8, device_label: []const u8, client_nonce: []const u8 },
     trust_decision: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, proposal_id: []const u8, accept: bool },
     retry_connection: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8 },
+    chat_react: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, workspace_id: []const u8, thread_id: []const u8, message_id: []const u8, emoji: []const u8, on: bool },
     chat_watch: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, workspace_id: []const u8, thread_id: []const u8, on: bool },
     focus: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, workspace_id: ?[]const u8, thread_id: ?[]const u8, terminal_id: ?[]const u8 },
     history_search: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, query: []const u8, workspace_id: ?[]const u8 },

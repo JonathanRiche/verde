@@ -325,15 +325,20 @@ pub const Message = struct {
     /// Who sent a non-human row (companions R6): a companion's proven tool
     /// call. Absent for the user's own rows.
     sender: ?MessageSender = null,
+    /// Emoji reactions (companions R8), grouped by emoji. Omitted when empty.
+    reactions: []const MessageReaction = &.{},
 
     /// Same JSON as the default struct encoding, except that a null `sender`
-    /// is omitted, so message fingerprints from before R6 still match.
+    /// and empty `reactions` are omitted, so message fingerprints from before
+    /// R6 still match.
     pub fn jsonStringify(self: Message, s: anytype) !void {
         try s.beginObject();
         inline for (std.meta.fields(Message)) |field| {
             const value = @field(self, field.name);
             const skip = if (comptime std.mem.eql(u8, field.name, "sender"))
                 value == null
+            else if (comptime std.mem.eql(u8, field.name, "reactions"))
+                value.len == 0
             else if (comptime @typeInfo(field.type) == .optional)
                 value == null and !s.options.emit_null_optional_fields
             else
@@ -360,7 +365,46 @@ test "message JSON omits a null sender and keeps the pre-R6 encoding" {
     const parsed = try std.json.parseFromSlice(Message, allocator, sent, .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings("cmp_1", parsed.value.sender.?.companion_id);
+
+    const reactors = [_]MessageReactor{ .{ .kind = "user" }, .{ .kind = "companion", .companion_id = "cmp_1", .name = "Juniper" } };
+    const reactions = [_]MessageReaction{.{ .emoji = "👍", .count = 2, .mine = true, .reactors = &reactors }};
+    const reacted = try encode(allocator, Message{ .message_id = "m", .role = "user", .author = "You", .body = "hi", .reactions = &reactions });
+    defer allocator.free(reacted);
+    try std.testing.expect(std.mem.endsWith(u8, reacted, ",\"reactions\":[{\"emoji\":\"👍\",\"count\":2,\"mine\":true,\"reactors\":[{\"kind\":\"user\"},{\"kind\":\"companion\",\"companion_id\":\"cmp_1\",\"name\":\"Juniper\"}]}]}"));
+    const back = try std.json.parseFromSlice(Message, allocator, reacted, .{});
+    defer back.deinit();
+    try std.testing.expectEqual(@as(u32, 2), back.value.reactions[0].count);
 }
+
+pub const MessageReaction = struct {
+    emoji: []const u8,
+    count: u32 = 0,
+    /// The user's own reaction is among them.
+    mine: bool = false,
+    reactors: []const MessageReactor = &.{},
+};
+
+pub const MessageReactor = struct {
+    /// "user" | "companion".
+    kind: []const u8,
+    companion_id: ?[]const u8 = null,
+    name: ?[]const u8 = null,
+
+    pub fn jsonStringify(self: MessageReactor, s: anytype) !void {
+        try s.beginObject();
+        try s.objectField("kind");
+        try s.write(self.kind);
+        if (self.companion_id) |value| {
+            try s.objectField("companion_id");
+            try s.write(value);
+        }
+        if (self.name) |value| {
+            try s.objectField("name");
+            try s.write(value);
+        }
+        try s.endObject();
+    }
+};
 
 pub const MessageSender = struct {
     kind: []const u8 = "companion",

@@ -28,6 +28,7 @@ const companion = @import("companion.zig");
 const needs_you_view = @import("needs_you_view.zig");
 const companion_chat_bits = @import("companion_chat_bits.zig");
 const companion_transcript = @import("companion_transcript.zig");
+const reaction_picker = @import("reaction_picker.zig");
 const chat_panel = @import("chat_panel.zig");
 const side_panel = @import("side_panel.zig");
 const handoff_sheet = @import("handoff_sheet.zig");
@@ -148,13 +149,13 @@ pub fn handleCommandPaletteWheel(state: *runtime.AppState, width: f32, height: f
 /// Routes pointer buttons to the visible Companion surface only.
 pub fn handleCompanionMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, down: bool, clicks: u8) bool {
     // The main-area Needs-you list sits under the Companion surface.
-    return companion.handleMouseButton(state, x, y, button, down, clicks) or needs_you_view.handleMouseButton(state, x, y, button, down, clicks) or
+    return companion.handleMouseButton(state, x, y, button, down, clicks) or reaction_picker.handleMouseButton(state, x, y, button, down) or needs_you_view.handleMouseButton(state, x, y, button, down, clicks) or
         companion_transcript.handleMouseButton(state, x, y, button, down, clicks);
 }
 
 /// Copy / select-all shortcuts for the Companion conversation text.
 pub fn handleCompanionTextShortcut(state: *runtime.AppState, event: *const palette.event.KeyEvent, primary: bool) bool {
-    return companion.handleTextShortcut(state, event, primary) or needs_you_view.handleKeyDown(state, event) or
+    return companion.handleTextShortcut(state, event, primary) or reaction_picker.handleKeyDown(state, event) or needs_you_view.handleKeyDown(state, event) or
         companion_transcript.handleKey(state, event) or companion_chat_bits.handleKeyDown(state, event);
 }
 
@@ -192,7 +193,7 @@ pub fn companionHitAt(state: *const runtime.AppState, x: f32, y: f32) ?companion
 
 /// OS cursor for the Companion surface under (x, y), null when not hit.
 pub fn companionSystemCursorAt(state: *runtime.AppState, x: f32, y: f32) ?palette.platform.CursorShape {
-    return companion.systemCursorAt(state, x, y) orelse needs_you_view.systemCursorAt(x, y) orelse companion_transcript.systemCursorAt(state, x, y);
+    return companion.systemCursorAt(state, x, y) orelse reaction_picker.systemCursorAt(x, y) orelse needs_you_view.systemCursorAt(x, y) orelse companion_transcript.systemCursorAt(state, x, y);
 }
 
 /// Updates import-modal thread list hover using hits from `refreshPaletteModalHits`.
@@ -256,6 +257,8 @@ pub fn renderRoot(state: *runtime.AppState, width: f32, height: f32) void {
     sidebar.renderFloatingDragPreview(state);
     // Needs-you list (sidebar "Needs you"): over the panes, under the Companion.
     needs_you_view.render(state, split.content);
+    // R8 reaction picker: over the panes.
+    reaction_picker.render(state);
     const companion_z = state.palette_overlay_batch.setZIndex(COMPANION_Z);
     // The expanded Companion covers the workspace area but not the sidebar.
     state.companion_controller.workspace_left = root_layout.workspace.x;

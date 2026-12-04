@@ -23,7 +23,9 @@ import { UsageCard } from './UsageCard'
 import { parseUsageSummary } from '../lib/usage'
 import { interleaveByTime, parseAsk } from '../lib/companion_r2'
 import { attributeRow } from '../lib/message_sender'
+import { annotationTargets, liveTurnPrefix } from '../lib/transcript_anchor'
 import { CompanionAvatar } from './CompanionAvatar'
+import { Reactable } from './Reactions'
 import { companion } from '../lib/companion_state'
 import { AskedChips, StartedBy } from './CompanionChatBits'
 import { copyText, decorateCodeBlocks } from '../lib/highlight'
@@ -91,6 +93,8 @@ export interface TranscriptExtra {
 /// time-placed `extras` and per-message `annotate` decorations.
 export interface EmbeddedChat {
   placeholder: string
+  /// Compact live status (Revision R8): the companion's avatar for a state.
+  liveAvatar?: (state: 'working' | 'thinking' | 'waiting') => JSX.Element
   extras?: () => TranscriptExtra[]
   annotate?: (message: Message) => JSX.Element | null
 }
@@ -177,6 +181,10 @@ export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
   // underlying message refs are unchanged must be reused verbatim — otherwise
   // every streamed delta remounts (and re-markdown-parses) the whole
   // transcript, which livelocks large threads.
+  const [liveDetails, setLiveDetails] = createSignal(false)
+  /// The running turn's folded tool rows (their chips still show, anchored to
+  /// the live status row, so a notice never waits for the turn to finish).
+  const [liveHidden, setLiveHidden] = createSignal<Message[]>([])
   type RenderItem =
     | { kind: 'row'; message: Message }
     | { kind: 'group'; items: Message[]; groupKind: 'tool' | 'subagent' }
@@ -217,6 +225,22 @@ export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
       out.push({ kind: 'row', message })
     }
     flush()
+    // Compact live status (embedded companion view): the running turn's tool
+    // rows fold behind the status row's "details" until expanded.
+    const live = props.embedded?.liveAvatar ? liveTurnPrefix(messages()) : null
+    if (live) {
+      const hidden: Message[] = []
+      const kept = out.filter((item) => {
+        const rows = item.kind === 'row' ? [item.message] : item.kind === 'group' ? item.items : []
+        const isLiveTool = rows.length > 0 && rows.every((row) => row.message_id.startsWith(live) && isCommandCardRow(row))
+        if (isLiveTool) hidden.push(...rows)
+        return !isLiveTool || liveDetails()
+      })
+      setLiveHidden(hidden)
+      out.splice(0, out.length, ...kept)
+    } else if (props.embedded?.liveAvatar) {
+      setLiveHidden([])
+    }
     // Embedded views (the companion view) interleave their own cards by time.
     const extras = props.embedded?.extras?.() ?? []
     if (extras.length > 0) {
@@ -436,11 +460,25 @@ export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
             {(item) => <div data-transcript-item={itemKey(item)}>
               {item.kind === 'extra'
                 ? item.extra.render()
+                : item.kind === 'row' && props.embedded?.liveAvatar && item.message.message_id.endsWith('-stream')
+                  ? <CompanionLiveRow
+                      message={item.message}
+                      pane={props.pane}
+                      avatar={props.embedded.liveAvatar}
+                      tools={liveHidden().length}
+                      expanded={liveDetails()}
+                      onToggle={() => setLiveDetails((value) => !value)}
+                      onApproval={() => {
+                        const card = section?.querySelector<HTMLElement>('[aria-label^="Approval required"][role="group"]')
+                        card?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+                        card?.querySelector<HTMLElement>('button:not(:disabled)')?.focus()
+                      }}
+                    />
                 : item.kind === 'group'
                   ? <ToolCallGroup items={item.items} workingSince={workingSince()} groupKind={item.groupKind} pane={props.pane} />
                   : <TranscriptRow message={item.message} pane={props.pane} />}
               <Show when={props.embedded?.annotate && item.kind !== 'extra'}>
-                <For each={item.kind === 'row' ? [item.message] : item.kind === 'group' ? item.items : []}>
+                <For each={annotationTargets(item, liveDetails() ? [] : liveHidden())}>
                   {(message) => props.embedded!.annotate!(message)}
                 </For>
               </Show>
@@ -1049,6 +1087,7 @@ export function TranscriptRow(props: { message: Message; pane: LivePane }) {
   if (who().who !== 'other') {
     const sender = () => companion.companions().find((row) => row.id === who().companion_id)
     return (
+      <Reactable message={props.message} pane={props.pane} align="center">
       <article class="flex justify-center">
         <div
           class={`w-full max-w-full rounded-[10px] px-3 py-2 text-[15px] leading-[21px] break-words [overflow-wrap:anywhere] text-[var(--text)] lg:max-w-[36rem] lg:px-4 lg:py-2.5 ${
@@ -1072,14 +1111,17 @@ export function TranscriptRow(props: { message: Message; pane: LivePane }) {
           </Show>
         </div>
       </article>
+      </Reactable>
     )
   }
 
   return (
+    <Reactable message={props.message} pane={props.pane}>
     <article class="min-w-0 rounded-[10px] border border-[var(--border-muted)] bg-[var(--assistant-card)] px-3 py-3 lg:px-4">
           <div class="mb-1.5 text-[12px] text-[var(--text-subtle)]">{props.message.author || 'Assistant'}</div>
           <MarkdownBody html={html()} highlight />
     </article>
+    </Reactable>
   )
 }
 
@@ -1308,6 +1350,58 @@ export function ApprovalCard(props: { pane: LivePane }) {
 
 /// "Working - m:ss" / "Thinking - m:ss" label; an empty stream shows the
 /// waiting placeholder.
+/// Compact live status for a companion's running turn (Revision R8): its
+/// animated avatar and "Working…", "Thinking…" or "Needs you" (which jumps to
+/// the approval card), the streamed reply, and the turn's tool rows behind an
+/// expandable "details".
+function CompanionLiveRow(props: {
+  message: Message
+  pane: LivePane
+  avatar: (state: 'working' | 'thinking' | 'waiting') => JSX.Element
+  tools: number
+  expanded: boolean
+  onToggle: () => void
+  onApproval: () => void
+}) {
+  const needs = () => Boolean(store.pendingApproval(props.pane))
+  const thinking = () => /think/i.test(props.message.author)
+  const state = () => (needs() ? 'waiting' as const : thinking() ? 'thinking' as const : 'working' as const)
+  const html = () => renderSafeMarkdown(props.message.body.slice(-16_000), { fileCitations: true })
+  return (
+    <article class="companion-ui min-w-0 rounded-[10px] border border-[var(--border-muted)] bg-[var(--assistant-card)] px-3 py-2.5 lg:px-4" aria-live="polite">
+      <div class="flex items-center gap-2 text-[12.5px]">
+        <span class="h-6 w-6 shrink-0">{props.avatar(state())}</span>
+        <Show
+          when={needs()}
+          fallback={<span class="text-[var(--text-muted)]">{thinking() ? 'Thinking…' : 'Working…'}</span>}
+        >
+          <button
+            type="button"
+            class="rounded-full bg-[color-mix(in_srgb,var(--warning)_18%,transparent)] px-2 py-0.5 font-medium text-[var(--warning)] hover:bg-[color-mix(in_srgb,var(--warning)_28%,transparent)]"
+            onClick={() => props.onApproval()}
+          >
+            Needs you
+          </button>
+        </Show>
+        <span class="flex-1" />
+        <Show when={props.tools > 0}>
+          <button
+            type="button"
+            class="rounded-[6px] px-1.5 py-0.5 text-[11.5px] text-[var(--text-subtle)] hover:bg-[var(--accent-hover)] hover:text-[var(--text)]"
+            aria-expanded={props.expanded}
+            onClick={() => props.onToggle()}
+          >
+            {props.expanded ? 'Hide details' : `Details · ${props.tools} ${props.tools === 1 ? 'step' : 'steps'}`}
+          </button>
+        </Show>
+      </div>
+      <Show when={props.message.body.length > 0}>
+        <div class="mt-1.5"><MarkdownBody html={html()} highlight={false} /></div>
+      </Show>
+    </article>
+  )
+}
+
 function WorkingRow(props: { message: Message; pane: LivePane }) {
   const label = () => {
     const started = props.message.created_at_ms

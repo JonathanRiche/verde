@@ -238,6 +238,20 @@ pub fn renderTrailing(state: *runtime.AppState, thread: *const chat_types.ChatTh
 
 // ---- rendering -------------------------------------------------------------------
 
+// ---- R8 compact live status (main view) -----------------------------------------
+
+/// Thread (by address) whose running turn shows its tool rows; others fold
+/// them under the compact status row.
+var live_details_thread: usize = 0;
+
+pub fn liveDetailsOpen(thread: *const chat_types.ChatThread) bool {
+    return live_details_thread == @intFromPtr(thread);
+}
+
+pub fn toggleLiveDetails(thread: *const chat_types.ChatThread) void {
+    live_details_thread = if (liveDetailsOpen(thread)) 0 else @intFromPtr(thread);
+}
+
 /// Selection over item text drawn this frame.
 var text: LineSelection = .{};
 
@@ -492,6 +506,7 @@ pub fn activate(state: *runtime.AppState, kind: companion_chat_bits.HitKind, ind
             };
             composer_mentions.runCardAction(state, cache.extras[index].ref, action);
         },
+        .live_status => if (state.project_controller.projects.items.len > 0) toggleLiveDetails(state.currentThread()),
         .self_tool => {
             if (index >= cache.count or cache.extras[index].kind != .self_tool or state.project_controller.projects.items.len == 0) return;
             const messages = state.currentThread().messages.items;
@@ -865,4 +880,32 @@ test "a trailing item appearing or moving leaves the transcript layout hash alon
         \\{"crew":[{"companion_id":"cmp_j","workspace_id":"ws","thread_id":"t1","title":"Fix CI","attention":"done","updated_at_ms":950}]}
     );
     try testing.expectEqual(@as(u64, 0), layoutHash(&state));
+}
+
+test "R8: remembered and self-tool chips stay at their tool row through later turns" {
+    composer_mentions.reset();
+    defer composer_mentions.reset();
+    const messages = [_]TestMessage{
+        .{ .role = .user, .author = "You", .body = "Remember the release branch", .updated_at_ms = 100 },
+        .{ .role = .assistant, .author = "Juniper", .body = "Sure.", .updated_at_ms = 110 },
+        .{ .role = .system, .author = "verde · remember", .body = "{\"text\":\"release/0.4\"}\n{\"memory_id\":\"a1b2c3d4e5f60718\"}", .updated_at_ms = 120 },
+        .{ .role = .system, .author = "verde · update_user", .body = "{\"append\":\"likes short answers\"}", .updated_at_ms = 130 },
+        .{ .role = .assistant, .author = "Juniper", .body = "Saved.", .updated_at_ms = 140 },
+        .{ .role = .user, .author = "You", .body = "Next task", .updated_at_ms = 500 },
+        .{ .role = .assistant, .author = "Juniper", .body = "On it.", .updated_at_ms = 510 },
+    };
+    var out: [MAX_EXTRAS]Extra = undefined;
+    const count = buildExtras(&messages, "cmp_j", "thr_j", &.{}, &.{}, &out);
+    try testing.expectEqual(@as(usize, 2), count);
+    // Each chip at its own tool row, in event order, not at the bottom.
+    try testing.expectEqual(Kind.remembered, out[0].kind);
+    try testing.expectEqual(@as(usize, 2), out[0].anchor);
+    try testing.expectEqual(Kind.self_tool, out[1].kind);
+    try testing.expectEqual(@as(usize, 3), out[1].anchor);
+    for (out[0..count]) |extra| try testing.expect(extra.anchor < trailingStart(messages.len));
+    // The same rows with the later turn still streaming (fewer committed rows) anchor identically.
+    const streaming = buildExtras(messages[0..5], "cmp_j", "thr_j", &.{}, &.{}, &out);
+    try testing.expectEqual(@as(usize, 2), streaming);
+    try testing.expectEqual(@as(usize, 2), out[0].anchor);
+    try testing.expectEqual(@as(usize, 3), out[1].anchor);
 }

@@ -12,6 +12,7 @@ import {
   type WebKeybindConfig,
 } from './keybinds'
 import { parseSender } from './message_sender'
+import { parseReactions, type Reaction } from './reactions'
 import { COMPANIONS_WORKSPACE_ID, selectableWorkspaceId, userWorkspaces } from './companion_ids'
 import { dynamicModelOptions, type DynamicModelRow, type ModelOption } from './models'
 import { writePane } from './pty'
@@ -731,6 +732,7 @@ export function mapTranscriptRows(raw: unknown, fallbackId: string): Message[] {
       tool_call_status: typeof record.tool_call_status === 'string' ? record.tool_call_status : null,
       created_at_ms: typeof record.created_at_ms === 'number' ? record.created_at_ms : null,
       ...(parseSender(record.sender) ? { sender: parseSender(record.sender) } : {}),
+      ...(Array.isArray(record.reactions) && record.reactions.length > 0 ? { reactions: parseReactions(record.reactions) } : {}),
     }
   })
 }
@@ -2746,7 +2748,19 @@ export function createAppStore() {
     tail.diff_row = row
   }
 
+  /// Live reaction state per message id (tail `reaction` events and the user's
+  /// own optimistic toggles); wins over the transcript's copy until reload.
+  const [reactionOverrides, setReactionOverrides] = createSignal<Record<string, Reaction[]>>({})
+  const setReactionOverride = (message_id: string, reactions: Reaction[]) =>
+    setReactionOverrides((prev) => ({ ...prev, [message_id]: reactions }))
+  const reactionsFor = (message: Message): Reaction[] => reactionOverrides()[message.message_id] ?? message.reactions ?? []
+
   const applyTailEvent = (tail: TurnTail, kind: string, payload: Record<string, unknown>) => {
+    if (kind === 'reaction') {
+      const message_id = typeof payload.message_id === 'string' ? payload.message_id : ''
+      if (message_id) setReactionOverride(message_id, parseReactions(payload.reactions))
+      return
+    }
     if (kind === 'steer') {
       flushStreamPart(tail)
       const message_id = typeof payload.message_id === 'string' ? payload.message_id : `${tail.turn_id}-steer-${payload.steer_id}`
@@ -5605,6 +5619,8 @@ export function createAppStore() {
     openSubagent,
     companionPane,
     companionsRevision,
+    reactionsFor,
+    setReactionOverride,
     setCompanionTarget,
     setCompanionThreads,
     needsYou,

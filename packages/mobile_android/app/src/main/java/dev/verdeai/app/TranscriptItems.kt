@@ -51,8 +51,21 @@ internal sealed interface TranscriptItem {
     class Extra(override val key: String, val content: @androidx.compose.runtime.Composable () -> Unit) : TranscriptItem
 }
 
+/**
+ * Where an inline item goes: right after the item showing row [afterRowId] (a tool call, or the
+ * collapsed group containing it), else after the last row at or before [atMs], else at the end.
+ */
+internal data class InlineAt(val item: TranscriptItem, val afterRowId: String? = null, val atMs: Long? = null)
+
 /** Inserts [extras] by time: each goes after the last row at or before its time ([at] null = the end). */
-internal fun mergeInline(items: List<TranscriptItem>, extras: List<Pair<Long?, TranscriptItem>>): List<TranscriptItem> {
+internal fun mergeInline(items: List<TranscriptItem>, extras: List<Pair<Long?, TranscriptItem>>): List<TranscriptItem> =
+    mergeInlineAt(items, extras.map { (at, item) -> InlineAt(item, atMs = at) })
+
+/**
+ * R8: anchored first by the originating row (stable while it streams, groups, or reopens), then by
+ * time. Extras sharing a spot keep their input (chronological) order.
+ */
+internal fun mergeInlineAt(items: List<TranscriptItem>, extras: List<InlineAt>): List<TranscriptItem> {
     if (extras.isEmpty()) return items
     fun time(item: TranscriptItem): Long? = when (item) {
         is TranscriptItem.Message -> item.row.created_at_ms
@@ -71,13 +84,16 @@ internal fun mergeInline(items: List<TranscriptItem>, extras: List<Pair<Long?, T
     val tail = items.indexOfFirst { it is TranscriptItem.Approval || it is TranscriptItem.Working }.let { if (it < 0) items.size else it }
     val out = items.toMutableList()
     // Insert newest first at fixed indices, so earlier insertions never shift later targets.
-    val placed = extras.map { (at, extra) ->
-        val index = if (at == null) tail else {
+    val placed = extras.map { e ->
+        val anchored = e.afterRowId?.let { id -> items.indexOfFirst { it.showsRow(id) || (it is TranscriptItem.Message && it.row.id == id) } }
+            ?.takeIf { it >= 0 }?.let { it + 1 }
+        val at = e.atMs
+        val index = anchored ?: if (at == null) tail else {
             var i = 0
             for (k in 0 until tail) { val t = time(items[k]); if (t != null && t <= at) i = k + 1 }
             i
         }
-        index to extra
+        index to e.item
     }
     placed.withIndex().sortedWith(compareByDescending<IndexedValue<Pair<Int, TranscriptItem>>> { it.value.first }.thenByDescending { it.index })
         .forEach { (_, p) -> out.add(p.first, p.second) }
@@ -89,6 +105,8 @@ internal fun TranscriptItem.showsRow(id: String): Boolean = when (this) {
     is TranscriptItem.Background -> rows.any { it.id == id }
     is TranscriptItem.ToolGroup -> rows.any { it.id == id }
     is TranscriptItem.Tool -> row.id == id
+    // The companion's live status jumps to the pending approval card by its key.
+    is TranscriptItem.Approval -> key == id
     else -> false
 }
 

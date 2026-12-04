@@ -50,6 +50,7 @@ const companion_memory = @import("../daemon/companion_memory.zig");
 const message_senders = @import("../daemon/message_senders.zig");
 const caller_token = @import("../daemon/caller_token.zig");
 const agent_prompt_queue = @import("../daemon/agent_prompt_queue.zig");
+const message_reactions = @import("../daemon/message_reactions.zig");
 const schedules = @import("../daemon/schedules.zig");
 const voice = @import("../daemon/voice.zig");
 const provider_usage = @import("../daemon/provider_usage.zig");
@@ -2960,6 +2961,7 @@ pub const Daemon = struct {
         if (std.mem.eql(u8, method, "companion.brain.switch")) return try companionBrainSwitchResponse(self, id_value, params);
         if (std.mem.eql(u8, method, attachment_store.METHOD_READ)) return try chatAttachmentReadResponse(self, id_value, params);
         if (isCompanionMethod(method)) return try companionResponse(self, id_value, method, params);
+        if (std.mem.eql(u8, method, METHOD_CHAT_MESSAGE_REACT)) return try chatMessageReactResponse(self, id_value, params);
         if (std.mem.startsWith(u8, method, "schedule.")) return try scheduleResponse(self, id_value, method, params);
         if (std.mem.startsWith(u8, method, "voice.")) return try voiceResponse(self, id_value, method, params);
         if (std.mem.eql(u8, method, "chat.turn.start")) return try self.chatTurnStartResponse(id_value, params);
@@ -12084,7 +12086,7 @@ fn loadThreadGetResult(
         \\select sort_index, message_id, role, author, body, image_path, image_mime,
         \\       image_byte_size, extra_images_json, created_at_ms, updated_at_ms,
         \\       tool_call_id, tool_call_kind, tool_call_status,
-    ++ "       " ++ message_senders.SENDER_JSON_COLUMN ++ "\n" ++
+    ++ "       " ++ message_senders.SENDER_JSON_COLUMN ++ ",\n" ++ "       " ++ message_reactions.REACTIONS_JSON_COLUMN ++ "\n" ++
         \\from messages where thread_id = ?1 order by sort_index limit ?2
     ,
         .{ thread_row_id, if (request.message_limit) |limit| @as(i64, limit) else @as(i64, -1) },
@@ -12166,6 +12168,7 @@ fn freeOwnedMessage(allocator: std.mem.Allocator, message: store_protocol.Messag
         allocator.free(sender.companion_id);
         allocator.free(sender.name);
     }
+    message_reactions.freeReactions(allocator, message.reactions);
 }
 
 /// Decode one owned message from the shared transcript-column projection.
@@ -12217,6 +12220,8 @@ fn decodeOwnedMessage(
         .tool_call_status = tool_call_status,
         // Companion sender (R6), when the projection carries the column.
         .sender = if (row.columnCount() > 14) senderFromColumn(allocator, row.nullableText(14)) catch return error.OutOfMemory else null,
+        // Emoji reactions (R8), when the projection carries the column.
+        .reactions = if (row.columnCount() > 15) message_reactions.parseColumnAlloc(allocator, row.nullableText(15)) catch return error.OutOfMemory else &.{},
     };
 }
 
@@ -12699,7 +12704,7 @@ fn loadMessageListResultBudgeted(
             \\select sort_index, message_id, role, author, body, image_path, image_mime,
             \\       image_byte_size, extra_images_json, created_at_ms, updated_at_ms,
             \\       tool_call_id, tool_call_kind, tool_call_status,
-        ++ "       " ++ message_senders.SENDER_JSON_COLUMN ++ "\n" ++
+        ++ "       " ++ message_senders.SENDER_JSON_COLUMN ++ ",\n" ++ "       " ++ message_reactions.REACTIONS_JSON_COLUMN ++ "\n" ++
             \\from messages
             \\where thread_id = ?1 and sort_index < ?2
             \\order by sort_index desc
@@ -12710,7 +12715,7 @@ fn loadMessageListResultBudgeted(
             \\select sort_index, message_id, role, author, body, image_path, image_mime,
             \\       image_byte_size, extra_images_json, created_at_ms, updated_at_ms,
             \\       tool_call_id, tool_call_kind, tool_call_status,
-        ++ "       " ++ message_senders.SENDER_JSON_COLUMN ++ "\n" ++
+        ++ "       " ++ message_senders.SENDER_JSON_COLUMN ++ ",\n" ++ "       " ++ message_reactions.REACTIONS_JSON_COLUMN ++ "\n" ++
             \\from messages
             \\where thread_id = ?1 and sort_index > ?2
             \\order by sort_index asc
@@ -17188,6 +17193,149 @@ fn chatAttachmentReadResponse(daemon: *Daemon, id_value: std.json.Value, params:
     const encoded = try arena.alloc(u8, encoder.calcSize(chunk.data.len));
     _ = encoder.encode(encoded, chunk.data);
     return try okValueResponse(allocator, id_value, .{ .mime = resolved.mime, .total_bytes = chunk.total, .offset = offset, .data = encoded });
+}
+
+// ---- message reactions (contract R8) --------------------------------------------
+
+const METHOD_CHAT_MESSAGE_REACT = "chat.message.react";
+
+/// `chat.message.react {message_id?, emoji, on?, workspace_id?, thread_id?,
+/// caller_token?}` → `{message_id, workspace_id, thread_id, emoji, on,
+/// changed, reactor, reactions}`. Without a caller token the user reacts. A
+/// caller token must verify to a companion's thread: the companion reacts,
+/// and `message_id` may be omitted to mean the latest user message on its
+/// own thread. Idempotent; a change bumps the store revision, publishes
+/// `chat.thread`, and appends a `reaction` event to the thread's live turn.
+fn chatMessageReactResponse(daemon: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+    const allocator = daemon.allocator;
+    const invalid = struct {
+        fn response(a: std.mem.Allocator, id: std.json.Value, message: []const u8) ![]u8 {
+            return errorResponseAlloc(a, id, headless.protocol.ERR_INVALID_PARAMS, message);
+        }
+    }.response;
+    if (params != .object) return try invalid(allocator, id_value, "params must be an object");
+    const object = params.object;
+    const emoji = jsonString(object.get("emoji") orelse .null) orelse return try invalid(allocator, id_value, "emoji is required");
+    if (!message_reactions.validEmoji(emoji)) return try errorResponseAlloc(allocator, id_value, "invalid_emoji", "emoji must be a single emoji");
+    const on = jsonBool(object.get("on") orelse .null) orelse true;
+    const wanted_message = jsonString(object.get("message_id") orelse .null);
+    const wanted_workspace = jsonString(object.get("workspace_id") orelse .null);
+    const wanted_thread = jsonString(object.get("thread_id") orelse .null) orelse jsonString(object.get("local_thread_id") orelse .null);
+    const token = jsonString(object.get("caller_token") orelse .null);
+
+    lockDaemon(daemon);
+    const service = daemon.store_service;
+    if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    const accepting = daemon.accepting_mutations;
+    daemon.mutex.unlock();
+    const svc = service orelse return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_STORE_UNAVAILABLE, "store is unavailable");
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+    if (!accepting) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_STATE, "daemon is preparing shutdown and is not accepting mutations");
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const now = nowMs();
+
+    const Target = struct { message_id: []const u8, workspace_id: []const u8, thread_id: []const u8 };
+    var reactor: message_reactions.Reactor = message_reactions.USER;
+    var target: Target = undefined;
+    var revision: ?u64 = null;
+    var changed = false;
+    var reactions: []const store_protocol.MessageReaction = &.{};
+    defer message_reactions.freeReactions(allocator, reactions);
+    {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        const conn = svc.store.conn;
+        var companion_thread: ?[]const u8 = null;
+        if (token) |raw| {
+            const sender = (companion_ops.senderForCallerToken(conn, arena, raw) catch null) orelse
+                return try errorResponseAlloc(allocator, id_value, "not_companion_thread", "caller_token did not verify to a companion's thread");
+            const companion = (companions.find(conn, arena, sender.companion_id) catch null) orelse
+                return try errorResponseAlloc(allocator, id_value, "not_companion_thread", "caller_token did not verify to a companion's thread");
+            reactor = .{ .kind = "companion", .id = companion.id, .name = companion.name };
+            companion_thread = companion.thread_id;
+        }
+        target = blk: {
+            if (wanted_message == null) {
+                const own_thread = companion_thread orelse return try invalid(allocator, id_value, "message_id is required");
+                var row = (conn.row(
+                    "select m.message_id from messages m join threads t on t.id=m.thread_id join workspaces w on w.id=t.workspace_id " ++
+                        "where w.workspace_id=? and t.local_thread_id=? and m.role=0 and m.message_id is not null and m.message_id<>'' order by m.sort_index desc limit 1",
+                    .{ companions.HOME_WORKSPACE_ID, own_thread },
+                ) catch return try storeErrorResponse(allocator, id_value, error.StoreUnavailable)) orelse
+                    return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_RESOURCE_NOT_FOUND, "no user message to react to");
+                defer row.deinit();
+                break :blk .{ .message_id = try arena.dupe(u8, row.text(0)), .workspace_id = companions.HOME_WORKSPACE_ID, .thread_id = own_thread };
+            }
+            var rows = conn.rows(
+                "select w.workspace_id, t.local_thread_id from messages m join threads t on t.id=m.thread_id join workspaces w on w.id=t.workspace_id " ++
+                    "where m.message_id=? and (? is null or w.workspace_id=?) and (? is null or t.local_thread_id=?) limit 2",
+                .{ wanted_message.?, wanted_workspace, wanted_workspace, wanted_thread, wanted_thread },
+            ) catch return try storeErrorResponse(allocator, id_value, error.StoreUnavailable);
+            defer rows.deinit();
+            var found: ?Target = null;
+            var matches: usize = 0;
+            while (rows.next()) |row| {
+                matches += 1;
+                found = .{ .message_id = wanted_message.?, .workspace_id = try arena.dupe(u8, row.text(0)), .thread_id = try arena.dupe(u8, row.text(1)) };
+            }
+            if (matches > 1) return try invalid(allocator, id_value, "message_id is ambiguous; pass workspace_id and thread_id");
+            break :blk found orelse return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_RESOURCE_NOT_FOUND, "message not found");
+        };
+        changed = message_reactions.set(conn, target.message_id, target.workspace_id, target.thread_id, reactor, emoji, on, now) catch |err| switch (err) {
+            error.InvalidEmoji => return try errorResponseAlloc(allocator, id_value, "invalid_emoji", "emoji must be a single emoji"),
+            else => return try storeErrorResponse(allocator, id_value, error.StoreUnavailable),
+        };
+        if (changed) {
+            conn.execNoArgs("update store_state set store_revision = store_revision + 1 where id = 1") catch {};
+            revision = svc.store.storeRevision() catch null;
+        }
+        reactions = message_reactions.forMessageAlloc(conn, allocator, target.message_id) catch &.{};
+    }
+
+    const reactor_wire: store_protocol.MessageReactor = if (std.mem.eql(u8, reactor.kind, "user"))
+        .{ .kind = "user" }
+    else
+        .{ .kind = reactor.kind, .companion_id = reactor.id, .name = reactor.name };
+    if (changed) {
+        if (revision) |value| daemon.appendJournalEntry(.chat_thread, target.thread_id, target.workspace_id, .{ .store = value });
+        // The full current list for the message (same shape as
+        // chat.message.list), so every client can apply it idempotently.
+        const payload = try std.json.Stringify.valueAlloc(arena, .{
+            .message_id = target.message_id,
+            .reactions = reactions,
+        }, .{});
+        appendReactionTailEvent(daemon, target.workspace_id, target.thread_id, payload);
+    }
+    return try okValueResponse(allocator, id_value, .{
+        .message_id = target.message_id,
+        .workspace_id = target.workspace_id,
+        .thread_id = target.thread_id,
+        .emoji = emoji,
+        .on = on,
+        .changed = changed,
+        .reactor = reactor_wire,
+        .reactions = reactions,
+    });
+}
+
+/// Appends a `reaction` event to the newest live turn of the thread, so tail
+/// clients see it without a refetch. Threads without a live turn rely on the
+/// `chat.thread` change entry.
+fn appendReactionTailEvent(daemon: *Daemon, workspace_id: []const u8, thread_id: []const u8, payload: []const u8) void {
+    lockDaemon(daemon);
+    defer daemon.mutex.unlock();
+    var newest: ?*ChatTurn = null;
+    for (daemon.chat_turns.items) |turn| {
+        if (turn.consumed or !std.mem.eql(u8, turn.workspace_id, workspace_id) or !std.mem.eql(u8, turn.local_thread_id, thread_id)) continue;
+        if (newest == null or turn.started_at_ms >= newest.?.started_at_ms) newest = turn;
+    }
+    const turn = newest orelse return;
+    lockTurn(turn);
+    defer turn.mutex.unlock();
+    turn.appendEvent(daemon.allocator, "reaction", payload);
 }
 
 // ---- companion brain switch ---------------------------------------------------
@@ -29511,4 +29659,137 @@ test "companion sender attribution and per-call link (R6/R7)" {
         try message_senders.purgeThread(service.store.conn, "ws-send", "local-thread");
     }
     try std.testing.expectEqual(@as(i64, 0), try H.count(&daemon, "select count(*) from message_senders where workspace_id='ws-send'", .{}));
+}
+
+test "message reactions: user and companion, idempotent, listed, tailed, validated (R8)" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const root = root_buffer[0..root_len];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const service = daemon.store_service.?;
+    const companion = blk: {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        const created = try companions.create(&service.store, std.testing.io, arena, root, .{ .name = "Juniper", .provider = "claude", .model = "sonnet" }, 1);
+        _ = try service.store.upsertWorkspace(.{
+            .mutation = .{ .request_key = "react-ws", .client_id = "r8" },
+            .workspace = .{ .workspace_id = "react-ws", .label = "React", .path = root },
+        });
+        _ = try service.store.upsertThread(.{
+            .mutation = .{ .request_key = "react-thread", .client_id = "r8" },
+            .workspace_id = "react-ws",
+            .thread = .{ .local_thread_id = "local-thread", .title = "Chat", .provider = "claude", .harness = "local_cli" },
+        });
+        for ([_][3][]const u8{
+            .{ "react-ws", "local-thread", "m-user" },
+            .{ companions.HOME_WORKSPACE_ID, created.companion.thread_id, "m-to-juniper" },
+        }) |entry| {
+            _ = try service.store.appendMessage(.{
+                .mutation = .{ .request_key = entry[2], .client_id = "r8" },
+                .workspace_id = entry[0],
+                .thread_id = entry[1],
+                .message = .{ .message_id = entry[2], .role = "user", .author = "You", .body = "thanks!", .created_at_ms = 1, .updated_at_ms = 1 },
+            });
+        }
+        break :blk created.companion;
+    };
+    const token = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, companion.thread_id);
+    const live = try appendTestChatTurn(&daemon, allocator, "react-live", "react-ws", root, "Chat", "hi", .running, 5);
+
+    const R = struct {
+        fn call(d: *Daemon, raw: []const u8) !std.json.Parsed(std.json.Value) {
+            const params = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, raw, .{});
+            defer params.deinit();
+            const response = try chatMessageReactResponse(d, .{ .integer = 1 }, params.value);
+            defer std.testing.allocator.free(response);
+            return std.json.parseFromSlice(std.json.Value, std.testing.allocator, response, .{ .allocate = .alloc_always });
+        }
+        fn changed(d: *Daemon, raw: []const u8) !bool {
+            const parsed = try call(d, raw);
+            defer parsed.deinit();
+            return parsed.value.object.get("result").?.object.get("changed").?.bool;
+        }
+        fn errorCode(d: *Daemon, raw: []const u8) ![]u8 {
+            const parsed = try call(d, raw);
+            defer parsed.deinit();
+            return std.testing.allocator.dupe(u8, parsed.value.object.get("error").?.object.get("code").?.string);
+        }
+    };
+
+    // The user: add, add again (no-op), remove, remove again, re-add.
+    const add = "{\"message_id\":\"m-user\",\"emoji\":\"👍\"}";
+    try std.testing.expect(try R.changed(&daemon, add));
+    try std.testing.expect(!try R.changed(&daemon, add));
+    try std.testing.expect(try R.changed(&daemon, "{\"message_id\":\"m-user\",\"emoji\":\"👍\",\"on\":false}"));
+    try std.testing.expect(!try R.changed(&daemon, "{\"message_id\":\"m-user\",\"emoji\":\"👍\",\"on\":false}"));
+    try std.testing.expect(try R.changed(&daemon, add));
+    // The live turn on that thread tails each change.
+    try std.testing.expectEqualStrings("reaction", live.events.items[live.events.items.len - 1].kind);
+    try std.testing.expect(std.mem.startsWith(u8, live.events.items[live.events.items.len - 1].payload_json, "{\"message_id\":\"m-user\",\"reactions\":[{\"emoji\":\"👍\",\"count\":1,\"mine\":true,"));
+    try std.testing.expectEqual(@as(usize, 3), live.events.items.len);
+
+    // The companion reacts with its token: to a crew message by id, and by
+    // default to the user's latest message on its own thread.
+    const crew_raw = try std.fmt.allocPrint(arena, "{{\"message_id\":\"m-user\",\"emoji\":\"🎉\",\"caller_token\":\"{s}\"}}", .{token});
+    try std.testing.expect(try R.changed(&daemon, crew_raw));
+    {
+        const own_raw = try std.fmt.allocPrint(arena, "{{\"emoji\":\"👍\",\"caller_token\":\"{s}\"}}", .{token});
+        const parsed = try R.call(&daemon, own_raw);
+        defer parsed.deinit();
+        const result = parsed.value.object.get("result").?.object;
+        try std.testing.expectEqualStrings("m-to-juniper", result.get("message_id").?.string);
+        const reactor = result.get("reactor").?.object;
+        try std.testing.expectEqualStrings("companion", reactor.get("kind").?.string);
+        try std.testing.expectEqualStrings(companion.id, reactor.get("companion_id").?.string);
+    }
+
+    // Forged tokens, invalid emoji, unknown messages are refused.
+    {
+        const code = try R.errorCode(&daemon, "{\"message_id\":\"m-user\",\"emoji\":\"👍\",\"caller_token\":\"vct1.Zm9v.YmFy.00000000000000000000000000000000\"}");
+        defer allocator.free(code);
+        try std.testing.expectEqualStrings("not_companion_thread", code);
+    }
+    for ([_][]const u8{ "{\"message_id\":\"m-user\",\"emoji\":\"ok\"}", "{\"message_id\":\"m-user\",\"emoji\":\"👍👍\"}" }) |raw| {
+        const code = try R.errorCode(&daemon, raw);
+        defer allocator.free(code);
+        try std.testing.expectEqualStrings("invalid_emoji", code);
+    }
+    {
+        const code = try R.errorCode(&daemon, "{\"message_id\":\"nope\",\"emoji\":\"👍\"}");
+        defer allocator.free(code);
+        try std.testing.expectEqualStrings(headless.protocol.ERR_RESOURCE_NOT_FOUND, code);
+    }
+
+    // chat.message.list carries the grouped reactions.
+    {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        const listed = try loadMessageListResult(allocator, &service.store, .{ .workspace_id = "react-ws", .local_thread_id = "local-thread" });
+        defer freeMessageListResult(allocator, listed);
+        const reactions = listed.messages[listed.messages.len - 1].reactions;
+        try std.testing.expectEqual(@as(usize, 2), reactions.len);
+        try std.testing.expectEqualStrings("👍", reactions[0].emoji);
+        try std.testing.expect(reactions[0].mine);
+        try std.testing.expectEqualStrings("🎉", reactions[1].emoji);
+        try std.testing.expect(!reactions[1].mine);
+        try std.testing.expectEqualStrings("Juniper", reactions[1].reactors[0].name.?);
+
+        // Purging the thread removes its reactions.
+        try message_reactions.purgeThread(service.store.conn, "react-ws", "local-thread");
+        var row = (try service.store.conn.row("select count(*) from message_reactions where workspace_id='react-ws'", .{})).?;
+        defer row.deinit();
+        try std.testing.expectEqual(@as(i64, 0), row.int(0));
+    }
 }

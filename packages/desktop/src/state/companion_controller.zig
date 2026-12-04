@@ -129,6 +129,8 @@ pub const HitAction = enum {
     brain_reasoning,
     /// R3 brain menu: Standard (0) / Fast (1).
     brain_speed,
+    /// R8 compact live status row: toggles the running turn's tool details.
+    live_status,
     toggle_expand,
     text_copy,
     text_select_all,
@@ -1277,6 +1279,8 @@ projection_signature: u64 = 0,
 /// Revealed-stream key of the presented frame; reveal steps update the
 /// streaming row in place instead of rebuilding the frame.
 stream_signature: u64 = 0,
+/// R8: the running turn's tool rows show under the compact status row.
+live_details_open: bool = false,
 /// Tail glide while a reply streams (see `easeConversationTail`).
 tail_glide_last_ms: i64 = 0,
 tail_gliding: bool = false,

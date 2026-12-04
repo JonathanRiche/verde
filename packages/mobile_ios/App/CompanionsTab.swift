@@ -444,6 +444,7 @@ struct CompanionMainScreen: View {
                 .id(conversation.workspace + "/" + conversation.thread)
                 .environment(\.companionTranscriptExtras, companionTranscriptExtras(model: model, row: row, open: open, report: { error = $0 },
                                                                                    openMemory: { tab = .memory }))
+                .environment(\.companionLiveStatus, CompanionLiveStatus(appearance: row.appearance, name: row.name))
         } else {
             CompanionStarter(busy: model.saving, name: row.name, voice: voice, send: { prompt in
                 pendingPrompt = prompt

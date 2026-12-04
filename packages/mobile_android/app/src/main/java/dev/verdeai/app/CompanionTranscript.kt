@@ -18,6 +18,8 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.verdeai.core.ChatRow
+import dev.verdeai.core.CompanionEntry
+import androidx.compose.ui.platform.testTag
 
 /*
  * Dense transcript rows for the companion sheet only; the full chat screen keeps its cards.
@@ -125,11 +127,13 @@ private fun CompactMessageRow(row: ChatRow, ctx: TranscriptContext) {
                 .longPressMenu("Copy message") { menu = true }
                 .padding(horizontal = 10.dp, vertical = 8.dp), horizontalAlignment = Alignment.End) {
                 Text(row.body, style = MaterialTheme.typography.bodyMedium)
+                ReactionChips(row)
                 delivery?.let { Text(it, style = MaterialTheme.typography.labelSmall,
                     color = if (row.delivery == "failed") MaterialTheme.colorScheme.error else VerdeColors.Subtle) }
             }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                 LiveOverMenu()
+                ReactionPickerRow(row) { menu = false }
                 DropdownMenuItem(text = { Text("Copy message") }, onClick = { menu = false; clipboard.setText(AnnotatedString(row.body)) })
             }
         }
@@ -142,9 +146,11 @@ private fun CompactMessageRow(row: ChatRow, ctx: TranscriptContext) {
             .padding(horizontal = 10.dp, vertical = 8.dp)) {
             if (row.body.isNotEmpty()) MarkdownText(streamTail(row), ctx.model, ctx.onCitation)
             delivery?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = VerdeColors.Subtle) }
+            ReactionChips(row)
         }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
             LiveOverMenu()
+            ReactionPickerRow(row) { menu = false }
             DropdownMenuItem(text = { Text("Copy message") }, onClick = { menu = false; clipboard.setText(AnnotatedString(row.body)) })
         }
     }
@@ -215,5 +221,57 @@ private fun CompactWorkingRow(item: TranscriptItem.Working, ctx: TranscriptConte
         horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         StatusPip(active = true, size = 8.dp, command = true)
         Text(workingLabel(item, elapsed), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+    }
+}
+
+
+// ---- R8: compact live status while a companion turn runs ----
+
+internal data class LiveTurn(val items: List<TranscriptItem>, val hidden: List<TranscriptItem>)
+
+/**
+ * While a turn runs (a Working item), the current turn's tool rows (after the last message you
+ * sent) leave the list and live under the status row instead. Finished turns are untouched.
+ */
+internal fun liveTurnSplit(items: List<TranscriptItem>): LiveTurn {
+    if (items.none { it is TranscriptItem.Working }) return LiveTurn(items, emptyList())
+    val lastUser = items.indexOfLast { it is TranscriptItem.Message && it.row.role == "user" }
+    val hidden = items.withIndex().filter { (i, it) -> i > lastUser && (it is TranscriptItem.Tool || it is TranscriptItem.ToolGroup) }
+    if (hidden.isEmpty()) return LiveTurn(items, emptyList())
+    val drop = hidden.map { it.index }.toSet()
+    return LiveTurn(items.filterIndexed { i, _ -> i !in drop }, hidden.map { it.value })
+}
+
+/** "Needs you" (approval or input), "Working…" (a tool is running), else "Thinking…". */
+internal fun liveStatusLabel(working: TranscriptItem.Working, hidden: List<TranscriptItem>): String {
+    if (working.waitingApproval && !working.turn.stop_pending) return "Needs you"
+    if (working.turn.stop_pending) return "Stopping\u2026"
+    val rows = hidden.flatMap { when (it) { is TranscriptItem.Tool -> listOf(it.row); is TranscriptItem.ToolGroup -> it.rows; else -> emptyList() } }
+    return if (rows.any { it.tool?.status in setOf("running", "pending", "in_progress") }) "Working\u2026" else "Thinking\u2026"
+}
+
+@Composable
+internal fun CompanionLiveStatus(active: CompanionEntry, label: String, hidden: List<TranscriptItem>, ctx: TranscriptContext, onNeedsYou: (() -> Unit)?) {
+    var open by rememberSaveable { mutableStateOf(false) }
+    val needs = label == "Needs you"
+    val state = when { needs -> CompanionState.Waiting; label.startsWith("Working") -> CompanionState.Working; else -> CompanionState.Thinking }
+    Column(Modifier.fillMaxWidth().testTag("companion-live-status")) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 40.dp).background(if (needs) VerdeColors.WarningPanel else VerdeColors.PanelAlt, RoundedCornerShape(12.dp))
+            .clickable(enabled = (needs && onNeedsYou != null) || hidden.isNotEmpty(), role = androidx.compose.ui.semantics.Role.Button,
+                onClickLabel = if (needs) "Show the approval" else if (open) "Hide details" else "Show details") {
+                if (needs && onNeedsYou != null) onNeedsYou() else open = !open
+            }
+            .nameOnly("${active.displayName}: $label" + if (hidden.isNotEmpty()) ", ${hidden.sumOf { if (it is TranscriptItem.ToolGroup) it.rows.size else 1 }} tool calls" else "")
+            .padding(horizontal = 10.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            // badges off: the label says it; the avatar moves with the state (Working bobs, Thinking tilts).
+            CompanionAvatar(active.avatar, state, size = 24.dp, badges = false)
+            Text(label, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
+                color = if (needs) VerdeColors.Warning else VerdeColors.Accent, maxLines = 1)
+            if (hidden.isNotEmpty() && !needs) Text(if (open) "Hide" else "Details", style = MaterialTheme.typography.labelSmall, color = VerdeColors.Subtle)
+        }
+        if (open && hidden.isNotEmpty()) Column(Modifier.fillMaxWidth().padding(start = 8.dp, top = 2.dp)) {
+            hidden.forEach { item -> CompactTranscriptRenderers.Render(item, ctx) }
+        }
     }
 }

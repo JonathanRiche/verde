@@ -28,6 +28,8 @@ pub const types = .{
     .{ "ChatBackground", chat.Background },
     .{ "ChatBackgroundTask", chat.BackgroundTask },
     .{ "ChatSender", chat.Sender },
+    .{ "ChatReactor", chat.Reactor },
+    .{ "ChatReaction", chat.Reaction },
     .{ "ChatRow", chat.Row },
     .{ "ChatTurn", chat.Turn },
     .{ "ChatApproval", chat.Approval },

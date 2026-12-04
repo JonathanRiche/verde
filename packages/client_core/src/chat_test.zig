@@ -1138,3 +1138,83 @@ test "rows carry the companion sender from stored messages, the tail's user_send
     const json = try h.encode(f.a(), try f.query("thread"));
     try expect(std.mem.indexOf(u8, json, "\"sender\":{\"kind\":\"companion\"") != null);
 }
+
+// ---- R8: reactions ----
+
+fn reactionsOfRow(f: *Fixture, id: []const u8) ![]const V {
+    const data = p.get(try f.query("thread"), "data");
+    for (p.rows(p.get(data, "rows"))) |r| if (h.eq(p.s(r, "id"), id)) return p.rows(p.get(r, "reactions"));
+    return error.MissingRow;
+}
+
+test "stored reactions show, chat_react is optimistic and rolls back on failure" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    _ = try f.intent("thread_open", .{});
+    _ = try f.storage(null, false);
+    var page0 = try h.parse(f.a(), @embedFile("fixtures/chat/page-0.json"));
+    try page0.object.getPtr("messages").?.array.items[0].object.put(f.a(), "reactions", try f.value(.{.{ .emoji = "\u{1F44D}", .count = 1, .mine = false, .reactors = .{.{ .kind = "companion", .companion_id = "cmp_a", .name = "Juniper" }} }}));
+    _ = try f.response("chat.message.list", page0, null);
+    if (@import("chat_catalogs.zig").supportsModelDiscovery(f.host.state.chat.threads[0].metadata.provider)) try f.reply("provider.models.list", .{ .models = .{} });
+    var r = try reactionsOfRow(&f, "old-5");
+    try expect(r.len == 1);
+    try eql("cmp_a", p.s(p.rows(p.get(r[0], "reactors"))[0], "companion_id"));
+    try expect(!p.yes(p.get(r[0], "mine")));
+    // Bad emoji are refused locally.
+    _ = try f.intent("chat_react", .{ .message_id = "old-5", .emoji = "ok", .on = true });
+    try std.testing.expectError(error.MissingRequest, f.find("chat.message.react"));
+    // Add 👍 too: optimistic count 2, mine.
+    _ = try f.intent("chat_react", .{ .message_id = "old-5", .emoji = "\u{1F44D}", .on = true });
+    const sent = try f.params("chat.message.react");
+    try eql("old-5", p.s(sent, "message_id"));
+    try expect(p.yes(p.get(sent, "on")));
+    r = try reactionsOfRow(&f, "old-5");
+    try expect(p.num(p.get(r[0], "count")).? == 2 and p.yes(p.get(r[0], "mine")));
+    _ = try f.response("chat.message.react", .null, .{ .code = "internal_error", .message = "nope" });
+    r = try reactionsOfRow(&f, "old-5");
+    try expect(p.num(p.get(r[0], "count")).? == 1 and !p.yes(p.get(r[0], "mine")));
+    try expect(f.host.state.chat.threads[0].@"error" == null);
+    // A new emoji, confirmed by the host's own set.
+    _ = try f.intent("chat_react", .{ .message_id = "old-6", .emoji = "\u{2764}\u{FE0F}", .on = true });
+    try expect((try reactionsOfRow(&f, "old-6")).len == 1);
+    try f.reply("chat.message.react", .{ .reactions = .{.{ .emoji = "\u{2764}\u{FE0F}", .count = 1, .mine = true, .reactors = .{.{ .kind = "user" }} }} });
+    r = try reactionsOfRow(&f, "old-6");
+    try expect(r.len == 1 and p.yes(p.get(r[0], "mine")));
+    // Removing it is idempotent.
+    _ = try f.intent("chat_react", .{ .message_id = "old-6", .emoji = "\u{2764}\u{FE0F}", .on = false });
+    try expect((try reactionsOfRow(&f, "old-6")).len == 0);
+    _ = try f.intent("chat_react", .{ .message_id = "old-6", .emoji = "\u{2764}\u{FE0F}", .on = false });
+    try expect((try reactionsOfRow(&f, "old-6")).len == 0);
+}
+
+test "reaction tail events update a message live without adding rows" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    const before = f.host.state.chat.threads[0].rows.len;
+    try f.seedTurn();
+    try f.tail(.{ .status = "running", .events = .{
+        .{ .seq = 1, .kind = "reaction", .payload_json = "{\"message_id\":\"old-5\",\"emoji\":\"\u{1F44D}\",\"on\":true,\"reactor\":{\"kind\":\"companion\",\"companion_id\":\"cmp_a\",\"name\":\"Juniper\"}}" },
+        .{ .seq = 2, .kind = "reaction", .payload_json = "{\"message_id\":\"old-5\",\"emoji\":\"\u{1F440}\",\"on\":true,\"reactor\":{\"kind\":\"user\"}}" },
+        .{ .seq = 3, .kind = "reaction", .payload_json = "{\"message_id\":\"old-5\",\"emoji\":\"\u{1F440}\",\"on\":false,\"reactor\":{\"kind\":\"user\"}}" },
+        .{ .seq = 4, .kind = "reaction", .payload_json = "{\"message_id\":\"old-6\",\"reactions\":[{\"emoji\":\"\u{1F525}\",\"count\":2,\"mine\":true,\"reactors\":[{\"kind\":\"user\"},{\"kind\":\"companion\",\"companion_id\":\"cmp_b\"}]}]}" },
+    } });
+    try expect(f.host.state.chat.threads[0].after_seq == 4);
+    try expect(f.host.state.chat.threads[0].overlay.len == 0);
+    try expect(f.host.state.chat.threads[0].rows.len == before);
+    var r = try reactionsOfRow(&f, "old-5");
+    try expect(r.len == 1);
+    try eql("Juniper", p.s(p.rows(p.get(r[0], "reactors"))[0], "name"));
+    try expect(!p.yes(p.get(r[0], "mine")));
+    r = try reactionsOfRow(&f, "old-6");
+    try expect(p.num(p.get(r[0], "count")).? == 2 and p.yes(p.get(r[0], "mine")));
+}
+
+test "reaction emoji rules" {
+    try expect(chat.isReactionEmoji("\u{1F44D}") and chat.isReactionEmoji("\u{2764}\u{FE0F}") and chat.isReactionEmoji("\u{1F525}"));
+    try expect(chat.isReactionEmoji("\u{1F680}")); // any single emoji
+    try expect(chat.isReactionEmoji("\u{1F468}\u{200D}\u{1F4BB}")); // ZWJ sequence
+    try expect(chat.isReactionEmoji("\u{1F44D}\u{1F3FD}")); // skin tone
+    try expect(chat.isReactionEmoji("\u{1F1EB}\u{1F1F7}")); // flag
+    try expect(!chat.isReactionEmoji("") and !chat.isReactionEmoji("ok") and !chat.isReactionEmoji("\u{1F44D}\u{1F44D}") and !chat.isReactionEmoji("\u{1F44D} "));
+}

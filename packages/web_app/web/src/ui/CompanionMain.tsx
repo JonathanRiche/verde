@@ -219,6 +219,7 @@ function CompanionView(props: { companion: Companion }) {
               {(live) => <ChatPane pane={live} embedded={{
                 placeholder: `Message ${row().name}… (@ a workspace, chat or companion)`,
                 extras: crewExtras,
+                liveAvatar: (state) => <CompanionAvatar look={row().look} shape={row().shape} color={row().color} state={state} class="h-6 w-6" decorations={false} />,
                 annotate: (message) => (
                   <>
                     <RememberedChip message={message} companion={row()} />

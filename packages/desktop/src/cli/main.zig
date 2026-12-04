@@ -6018,6 +6018,14 @@ fn writeMcpCompanionTools(s: *std.json.Stringify) !void {
         .{ .name = "workspace_ids", .type_name = "array", .items_type_name = "string", .description = "Workspaces for scope selected." },
         .{ .name = "reason", .type_name = "string", .description = "Why, in one sentence.", .required = true },
     });
+    try writeMcpTypedTool(s, "react", "Companions only: add (or remove) an emoji reaction on a chat message, shown with your avatar. Acknowledge a message that needs no answer with just a reaction such as 👍 and no text reply. message_id defaults to the user's latest message on your own thread.", &.{
+        .{ .name = "caller_token", .type_name = "string", .description = "Your caller token from your instructions (required: reactions are attributed to you).", .required = true },
+        .{ .name = "emoji", .type_name = "string", .description = "One emoji: 👍 ❤️ 😂 🎉 👀 ✅ 🙏 🔥 or any single emoji.", .required = true },
+        .{ .name = "message_id", .type_name = "string", .description = "Message to react to; defaults to the user's latest message on your thread." },
+        .{ .name = "on", .type_name = "boolean", .description = "false removes your reaction; defaults to true." },
+        .{ .name = "workspace_id", .type_name = "string", .description = "Workspace of the message, when message_id is ambiguous." },
+        .{ .name = "thread_id", .type_name = "string", .description = "Thread of the message, when message_id is ambiguous." },
+    });
     try writeMcpTypedTool(s, "finish_setup", "Companions only: end onboarding once you have written SOUL.md and USER.md and confirmed a summary, or right away when the user says to skip setup.", &.{
         COMPANION_THREAD_INPUT,
         .{ .name = "summary", .type_name = "string", .description = "One-line summary of what you set up." },
@@ -6037,6 +6045,7 @@ fn mcpCompanionMethod(tool_name: []const u8) ?[]const u8 {
         .{ "set_autonomy", "companion.self.set_autonomy" },
         .{ "set_scope", "companion.self.set_scope" },
         .{ "finish_setup", "companion.self.finish_setup" },
+        .{ "react", "chat.message.react" },
     };
     for (pairs) |pair| if (std.mem.eql(u8, tool_name, pair[0])) return pair[1];
     return null;
@@ -6355,7 +6364,22 @@ fn mcpToolsCall(
     }
     if (mcpCompanionMethod(tool_name)) |method| {
         // The tool fields are the RPC fields; the daemon validates them.
-        const response = chatDaemonCallEnvelopeAlloc(allocator, io, method, if (arguments == .object) arguments else std.json.Value{ .object = .empty }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
+        var forwarded: std.json.ObjectMap = .empty;
+        defer forwarded.deinit(allocator);
+        if (arguments == .object) {
+            var it = arguments.object.iterator();
+            while (it.next()) |entry| try forwarded.put(allocator, entry.key_ptr.*, entry.value_ptr.*);
+        }
+        // The transport's proven caller (contract R6) when the agent did not
+        // pass one. `react` always needs it: without a token the daemon
+        // would treat the reaction as the user's.
+        if (!forwarded.contains("caller_token")) {
+            if (mcp_transport_caller_token) |token| try forwarded.put(allocator, "caller_token", .{ .string = token });
+        }
+        if (std.mem.eql(u8, tool_name, "react") and !forwarded.contains("caller_token")) {
+            return try mcpError(allocator, out, id_value, -32602, "react requires caller_token (companions only)");
+        }
+        const response = chatDaemonCallEnvelopeAlloc(allocator, io, method, std.json.Value{ .object = forwarded }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
         defer allocator.free(response);
         return try mcpToolTextResult(allocator, out, id_value, response, tool_name);
     }

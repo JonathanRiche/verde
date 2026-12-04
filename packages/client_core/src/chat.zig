@@ -16,7 +16,7 @@ const E = h.ApiError;
 const eq = h.eq;
 const add = c.append;
 const A = std.mem.Allocator;
-const Kind = enum { page, legacy, tail, register, upsert, create, append, commit, start, cancel, approve, steer, shell, slash_list, slash_run, model_list, mentions, history };
+const Kind = enum { page, legacy, tail, register, upsert, create, append, commit, start, cancel, approve, steer, shell, slash_list, slash_run, model_list, mentions, history, react };
 const Request = struct { id: u64, thread: usize, kind: Kind, intent: []const u8 = "", cursor: ?[]const u8 = null, reconcile: bool = false, epoch: u64 = 0 };
 /// `orchestration_note` for a `send`/queued follow-up with `voice: true` (exact text is a
 /// cross-platform contract; the daemon appends it to the provider prompt only).
@@ -24,6 +24,8 @@ pub const VOICE_NOTE = "<voice_turn>The user spoke this message aloud from their
 /// `route`: the manifest route `chat.turn.start` used for a thread without repository metadata.
 const Send = struct { intent: []const u8, revision: u64, text: []const u8, inputs: []const wire.AttachmentInput, settings: store.Thread, turn_id: []const u8, message_id: []const u8, attachments: []const m.Attachment = &.{}, index: usize = 0, offset: usize = 0, chunk: usize = 0, sent_bytes: usize = 0, followup: bool = false, voice: bool = false, route: ?ManifestRoute = null };
 const Saved = struct { version: u32 = 1, revision: u64 = 0, text: []const u8 = "", inputs: []const wire.AttachmentInput = &.{}, selection: m.Selection = .{}, selection_base: ?m.Selection = null, followup: ?m.Followup = null, followup_inputs: []const wire.AttachmentInput = &.{}, followup_settings: ?store.Thread = null, route: []const u8 = "" };
+const ReactionOverride = struct { message_id: []const u8, reactions: []const m.Reaction };
+const ReactionPending = struct { intent: []const u8, message_id: []const u8, before: ?[]const m.Reaction };
 pub const Thread = struct {
     workspace_id: []const u8,
     id: []const u8,
@@ -52,6 +54,11 @@ pub const Thread = struct {
     focused: bool = false,
     /// `chat_watch`: keep tailing this thread while another has focus (at most one).
     watched: bool = false,
+    /// R8: live reaction sets by message id (tail `reaction` events, optimistic `chat_react`),
+    /// laid over the rows until the next transcript page brings them in.
+    reaction_overrides: []const ReactionOverride = &.{},
+    /// In-flight `chat_react` calls and what to restore if one fails.
+    reaction_pending: []const ReactionPending = &.{},
     send: ?Send = null,
     send_intent: ?[]const u8 = null,
     followup_intent: []const u8 = "",
@@ -403,7 +410,7 @@ fn uploadChunk(tx: *h.Transaction, i: usize) E!void {
 /// Chat intents use the host's rolling receipt deduplication before entering here.
 pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
     var owned = false;
-    inline for (.{ "chat_watch", "focus", "thread_open", "thread_load_older", "history_search", "history_load_more", "draft_set", "composer_select", "send", "turn_cancel", "followup_submit", "followup_retry", "followup_pull_back", "followup_cancel", "approval_decide", "shell_prepare", "shell_confirm", "slash_search", "slash_run", "mention_search" }) |name| {
+    inline for (.{ "chat_react", "chat_watch", "focus", "thread_open", "thread_load_older", "history_search", "history_load_more", "draft_set", "composer_select", "send", "turn_cancel", "followup_submit", "followup_retry", "followup_pull_back", "followup_cancel", "approval_decide", "shell_prepare", "shell_confirm", "slash_search", "slash_run", "mention_search" }) |name| {
         if (eq(tag, name)) owned = true;
     }
     if (!owned) return false;
@@ -483,6 +490,26 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
         }
         // The first page gives the streamed rows something to reconcile against.
         try page(tx, i, false, id);
+        return true;
+    }
+    if (eq(tag, "chat_react")) {
+        const message_id = p.s(event, "message_id");
+        const emoji = p.s(event, "emoji");
+        if (message_id.len == 0 or message_id.len > 256 or !isReactionEmoji(emoji)) {
+            reject(tx, id, "invalid_reaction");
+            return true;
+        }
+        if (!online(tx) or !scope(tx, "chat:write")) {
+            reject(tx, id, "unavailable");
+            return true;
+        }
+        const on = p.yes(p.get(event, "on"));
+        const a = tx.allocator();
+        const before = overrideOf(t, message_id);
+        const current = before orelse rowReactions(t, message_id);
+        try setOverride(a, t, message_id, try toggled(a, current, emoji, .{ .kind = "user" }, on));
+        try add(ReactionPending, a, &t.reaction_pending, .{ .intent = id, .message_id = message_id, .before = before });
+        try call(tx, i, .react, "chat.message.react", .{ .workspace_id = t.workspace_id, .thread_id = t.id, .message_id = message_id, .emoji = emoji, .on = on }, true, id);
         return true;
     }
     if (eq(tag, "draft_set")) {
@@ -842,6 +869,149 @@ fn messageRow(a: A, message: store.Message, fallback: []const u8, delivery: []co
 }
 /// R6 `sender` (`{kind, companion_id, name}`) on a stored message, steer event or the tail's
 /// `user_sender`; null when absent (a human row).
+// ---- R8 reactions ----
+
+/// Allowed set plus any single emoji: 1..32 bytes of valid UTF-8, no ASCII letters/digits/
+/// whitespace/control, and the first code point an emoji-range symbol.
+const REACTION_SET = [_][]const u8{ "\u{1F44D}", "\u{2764}\u{FE0F}", "\u{1F602}", "\u{1F389}", "\u{1F440}", "\u{2705}", "\u{1F64F}", "\u{1F525}" };
+pub fn isReactionEmoji(emoji: []const u8) bool {
+    for (REACTION_SET) |allowed| if (eq(emoji, allowed)) return true;
+    if (emoji.len == 0 or emoji.len > 32 or !std.unicode.utf8ValidateSlice(emoji)) return false;
+    for (emoji) |b| if (b < 0x80 and !(b == '#' or b == '*')) return false;
+    var it = std.unicode.Utf8View.initUnchecked(emoji).iterator();
+    const first = it.nextCodepoint() orelse return false;
+    if (!(first >= 0x1F000 or (first >= 0x2190 and first <= 0x2BFF) or first == 0x00A9 or first == 0x00AE or (first >= 0x2000 and first <= 0x206F and first != 0x2028 and first != 0x2029))) return false;
+    // A single emoji: at most one base symbol, joined only by ZWJ, variation selectors,
+    // skin tones, keycaps and tag characters.
+    var bases: usize = 1;
+    var joined = false;
+    while (it.nextCodepoint()) |cp| {
+        if (cp == 0x200D) {
+            joined = true;
+        } else if (cp == 0xFE0F or cp == 0xFE0E or cp == 0x20E3 or (cp >= 0x1F3FB and cp <= 0x1F3FF) or (cp >= 0xE0020 and cp <= 0xE007F)) {
+            continue;
+        } else if (cp >= 0x1F1E6 and cp <= 0x1F1FF and first >= 0x1F1E6 and first <= 0x1F1FF and bases == 1) {
+            bases += 1; // a flag is two regional indicators
+            continue;
+        } else if (joined) {
+            joined = false;
+        } else {
+            bases += 1;
+            if (bases > 1) return false;
+        }
+    }
+    return true;
+}
+
+fn reactionsOf(a: A, v: V) E![]const m.Reaction {
+    var out: []const m.Reaction = &.{};
+    for (p.rows(v)) |row| {
+        const emoji = p.s(row, "emoji");
+        if (emoji.len == 0 or out.len >= 64) continue;
+        var reactors: []const m.Reactor = &.{};
+        for (p.rows(p.get(row, "reactors"))) |who| {
+            const kind = p.s(who, "kind");
+            if (kind.len == 0) continue;
+            const cid = p.s(who, "companion_id");
+            const name = p.s(who, "name");
+            try add(m.Reactor, a, &reactors, .{ .kind = kind, .companion_id = if (cid.len > 0) cid else null, .name = if (name.len > 0) name else null });
+        }
+        const count = p.uint(p.get(row, "count")) orelse reactors.len;
+        if (count == 0) continue;
+        try add(m.Reaction, a, &out, .{ .emoji = emoji, .count = std.math.cast(u32, count) orelse std.math.maxInt(u32), .mine = p.yes(p.get(row, "mine")), .reactors = reactors });
+    }
+    return out;
+}
+
+fn sameReactor(x: m.Reactor, y: m.Reactor) bool {
+    if (!eq(x.kind, y.kind)) return false;
+    return eq(x.companion_id orelse "", y.companion_id orelse "");
+}
+
+/// One reactor adding (`on`) or removing an emoji; idempotent either way.
+fn toggled(a: A, current: []const m.Reaction, emoji: []const u8, who: m.Reactor, on: bool) E![]const m.Reaction {
+    var out: []const m.Reaction = &.{};
+    var found = false;
+    for (current) |r| {
+        if (!eq(r.emoji, emoji)) {
+            try add(m.Reaction, a, &out, r);
+            continue;
+        }
+        found = true;
+        var reactors: []const m.Reactor = &.{};
+        var had = if (eq(who.kind, "user")) r.mine else false;
+        for (r.reactors) |x| {
+            if (sameReactor(x, who)) {
+                had = true;
+                continue;
+            }
+            try add(m.Reactor, a, &reactors, x);
+        }
+        if (on) try add(m.Reactor, a, &reactors, who);
+        var next = r;
+        next.reactors = reactors;
+        if (on and !had) next.count += 1;
+        if (!on and had) next.count -|= 1;
+        if (eq(who.kind, "user")) next.mine = on;
+        if (next.count > 0) try add(m.Reaction, a, &out, next);
+    }
+    if (!found and on) try add(m.Reaction, a, &out, .{ .emoji = emoji, .count = 1, .mine = eq(who.kind, "user"), .reactors = try a.dupe(m.Reactor, &.{who}) });
+    return out;
+}
+
+/// A tail `reaction` event: the message's full `reactions` when sent, else one change
+/// (`emoji`, `on`, `reactor`).
+fn applyReactionEvent(a: A, t: *Thread, v: V) E!void {
+    const message_id = p.s(v, "message_id");
+    if (message_id.len == 0) return;
+    if (p.get(v, "reactions") == .array) return setOverride(a, t, message_id, try reactionsOf(a, p.get(v, "reactions")));
+    const emoji = p.s(v, "emoji");
+    if (emoji.len == 0) return;
+    const reactor = p.get(v, "reactor");
+    const kind = if (p.s(reactor, "kind").len > 0) p.s(reactor, "kind") else "user";
+    const cid = p.s(reactor, "companion_id");
+    const name = p.s(reactor, "name");
+    const who: m.Reactor = .{ .kind = kind, .companion_id = if (cid.len > 0) cid else null, .name = if (name.len > 0) name else null };
+    const on = p.get(v, "on") != .bool or p.get(v, "on").bool;
+    const current = overrideOf(t, message_id) orelse rowReactions(t, message_id);
+    try setOverride(a, t, message_id, try toggled(a, current, emoji, who, on));
+}
+
+fn overrideOf(t: *const Thread, message_id: []const u8) ?[]const m.Reaction {
+    for (t.reaction_overrides) |o| if (eq(o.message_id, message_id)) return o.reactions;
+    return null;
+}
+
+fn rowReactions(t: *const Thread, message_id: []const u8) []const m.Reaction {
+    for (t.overlay) |r| if (eq(r.message_id orelse r.id, message_id)) return r.reactions;
+    for (t.rows) |r| if (eq(r.message_id orelse r.id, message_id)) return r.reactions;
+    return &.{};
+}
+
+fn setOverride(a: A, t: *Thread, message_id: []const u8, reactions: []const m.Reaction) E!void {
+    var out: []const ReactionOverride = &.{};
+    for (t.reaction_overrides) |o| if (!eq(o.message_id, message_id)) try add(ReactionOverride, a, &out, o);
+    try add(ReactionOverride, a, &out, .{ .message_id = message_id, .reactions = reactions });
+    t.reaction_overrides = out;
+}
+
+fn dropOverride(a: A, t: *Thread, message_id: []const u8) void {
+    var out: []const ReactionOverride = &.{};
+    for (t.reaction_overrides) |o| if (!eq(o.message_id, message_id)) add(ReactionOverride, a, &out, o) catch return;
+    t.reaction_overrides = out;
+}
+
+/// Removes and returns the pending react for `intent_id`.
+fn settleReaction(a: A, t: *Thread, intent_id: []const u8) E!?ReactionPending {
+    var found: ?ReactionPending = null;
+    var rest: []const ReactionPending = &.{};
+    for (t.reaction_pending) |pending| {
+        if (found == null and eq(pending.intent, intent_id)) found = pending else try add(ReactionPending, a, &rest, pending);
+    }
+    t.reaction_pending = rest;
+    return found;
+}
+
 const SentBy = struct { message_id: []const u8, sender: m.Sender };
 fn senderOf(v: V) ?m.Sender {
     if (v != .object) return null;
@@ -875,7 +1045,8 @@ fn receivePage(tx: *h.Transaction, request: Request, result: V) E!void {
     for (p.rows(p.get(source, "messages")), 0..) |item, index| {
         const message = std.json.parseFromValueLeaky(store.Message, tx.allocator(), item, .{ .ignore_unknown_fields = true }) catch |e| return h.mapError(e);
         const id = try std.fmt.allocPrint(tx.allocator(), "legacy:{s}:{d}", .{ t.id, message.sort_index + index });
-        const converted = try messageRow(tx.allocator(), message, id, "committed");
+        var converted = try messageRow(tx.allocator(), message, id, "committed");
+        converted.reactions = try reactionsOf(tx.allocator(), p.get(item, "reactions"));
         var duplicate = false;
         for (next) |r| if (eq(r.id, converted.id)) {
             duplicate = true;
@@ -911,6 +1082,13 @@ fn receivePage(tx: *h.Transaction, request: Request, result: V) E!void {
         try add([]const u8, tx.allocator(), &t.seen_cursors, cursor.string);
     }
     t.rows = next;
+    // The page is the host's current reaction state; keep only overrides a pending react still owns.
+    var kept: []const ReactionOverride = &.{};
+    for (t.reaction_overrides) |o| for (t.reaction_pending) |pending| if (eq(pending.message_id, o.message_id)) {
+        try add(ReactionOverride, tx.allocator(), &kept, o);
+        break;
+    };
+    t.reaction_overrides = kept;
     t.cursor = if (cursor == .string) cursor.string else null;
     if (request.reconcile) {
         // Terminal publication is durable-first. Only clear after this read commits.
@@ -965,6 +1143,14 @@ fn receiveTail(tx: *h.Transaction, i: usize, result: V) E!void {
         // Lifecycle marker only: the approval card comes from the turn itself
         // (approvalFromTurn), so never show it as a raw transcript row.
         if (eq(kind, "approval_requested")) {
+            t.after_seq = seq;
+            continue;
+        }
+        // R8: a reaction changes a message's chips, never adds a row.
+        if (eq(kind, "reaction")) {
+            if (h.parse(tx.allocator(), p.s(event, "payload_json"))) |reaction| {
+                try applyReactionEvent(tx.allocator(), t, reaction);
+            } else |e| if (e == error.OutOfMemory) return e;
             t.after_seq = seq;
             continue;
         }
@@ -1058,6 +1244,14 @@ fn receiveTail(tx: *h.Transaction, i: usize, result: V) E!void {
 }
 fn failed(tx: *h.Transaction, request: Request, failure: h.LocalError, fallback: bool) E!void {
     const t = &tx.state.chat.threads[request.thread];
+    if (request.kind == .react) {
+        // Roll the optimistic chip back; a failed reaction is not a broken chat.
+        if (try settleReaction(tx.allocator(), t, request.intent)) |pending| {
+            if (pending.before) |before| try setOverride(tx.allocator(), t, pending.message_id, before) else dropOverride(tx.allocator(), t, pending.message_id);
+        }
+        operation(tx, request.intent, if (eq(failure.delivery orelse "", "uncertain")) "uncertain" else "failed", failure);
+        return;
+    }
     const rpc_code = failure.rpc_code orelse "";
     if (request.kind == .page and request.cursor == null and (eq(rpc_code, "unknown_method") or eq(rpc_code, "method_not_found"))) {
         // Capability fallback is still the same load, not a failed chat. Keep its
@@ -1266,6 +1460,11 @@ fn receiveResult(tx: *h.Transaction, request: Request, result: V) E!void {
             }
         },
         .history => unreachable,
+        .react => {
+            const pending = try settleReaction(tx.allocator(), t, request.intent);
+            // The host's answer, when it sends the message's reactions, replaces the optimistic set.
+            if (pending) |done| if (p.get(result, "reactions") == .array) try setOverride(tx.allocator(), t, done.message_id, try reactionsOf(tx.allocator(), p.get(result, "reactions")));
+        },
     }
     if (request.intent.len > 0) operation(tx, request.intent, if (t.@"error" == null) "succeeded" else "failed", t.@"error");
 }
@@ -1495,6 +1694,13 @@ pub fn query(a: A, state: *const h.State, selector: []const u8) E!?V {
             duplicate = true;
         };
         if (!duplicate) try add(m.Row, a, &rows, overlay);
+    }
+    if (t.reaction_overrides.len > 0) {
+        const copy = try a.dupe(m.Row, rows);
+        for (copy) |*r| if (overrideOf(t, r.message_id orelse r.id)) |reactions| {
+            r.reactions = reactions;
+        };
+        rows = copy;
     }
     var usage_: ?m.Usage = null;
     for (rows) |r| if (eq(r.role, "system")) {

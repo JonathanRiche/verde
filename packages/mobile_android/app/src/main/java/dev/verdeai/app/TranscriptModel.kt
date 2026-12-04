@@ -266,6 +266,15 @@ internal class TranscriptModel(
     /** The core's newest composer projection, read straight from the host (no collector lag). */
     internal fun latestComposer(): ChatComposerView? = decodeComposer(core?.views?.value?.get(composerSelector))
 
+    /** R8: adds ([on]) or removes your [emoji] reaction on [row]'s stored message; optimistic in the core. */
+    fun react(row: ChatRow, emoji: String, on: Boolean) {
+        if (!reactable(row)) return
+        scope.launch {
+            dispatch { id, n, w -> EventChatReact(now_ms = n, wall_time_ms = w, intent_id = id, workspace_id = workspaceId, thread_id = threadId,
+                message_id = row.message_id ?: row.id, emoji = emoji, on = on) }
+        }
+    }
+
     /**
      * Sends one chat intent with a fresh id and returns its operation. A call the core refuses
      * outright (malformed or over a size limit; state unchanged) comes back as a failed operation

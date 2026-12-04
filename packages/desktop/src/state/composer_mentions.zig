@@ -12,6 +12,7 @@ const loop_wakeup = @import("loop_wakeup");
 const daemon_client = @import("../daemon/client.zig");
 const companion_roster = @import("companion_roster.zig");
 const companion_controller = @import("companion_controller.zig");
+const message_reactions = @import("message_reactions.zig");
 
 const log = std.log.scoped(.composer_mentions);
 
@@ -25,6 +26,7 @@ pub const METHOD_CREW_LIST = "companion.crew.list";
 pub const METHOD_ACTIVITY_LIST = "companion.activity.list";
 pub const METHOD_MEMORY_UNDO = "companion.memory.undo";
 pub const METHOD_SELF_CHANGE_RESOLVE = "companion.self_change.resolve";
+pub const METHOD_REACT = "chat.message.react";
 
 pub const MAX_CANDIDATES: usize = companion_roster.MAX_COMPANIONS;
 pub const MAX_ASKED: usize = 24;
@@ -791,9 +793,29 @@ pub fn undoRemember(state: anytype, companion_id: []const u8, memory_id: []const
     state.markDirty();
 }
 
+// ---- R8 reactions -------------------------------------------------------------------
+
+/// Toggles the user's `emoji` on a message: applied at once, then
+/// `chat.message.react {workspace_id, thread_id, message_id, emoji, on}`.
+pub fn react(state: anytype, workspace_id: []const u8, thread_id: []const u8, message_id: []const u8, emoji: []const u8) void {
+    if (message_id.len == 0 or emoji.len == 0) return;
+    const on = message_reactions.toggleMine(message_id, emoji);
+    const page = std.heap.page_allocator;
+    const params = std.json.Stringify.valueAlloc(page, .{ .workspace_id = workspace_id, .thread_id = thread_id, .message_id = message_id, .emoji = emoji, .on = on }, .{}) catch return;
+    defer page.free(params);
+    var tag: Tag = .{};
+    tag.message_id.set(message_id);
+    tag.emoji.set(emoji);
+    if (!dispatch(state.storage.pref_path, .react, params, tag, "")) {
+        _ = message_reactions.toggleMine(message_id, emoji);
+        state.setSidebarNotice("Too many requests at once. Try again in a moment.");
+    }
+    state.markDirty();
+}
+
 // ---- RPC runner ---------------------------------------------------------------------
 
-pub const JobKind = enum { ask, approve, routine_resolve, access_resolve, budget_extend, self_change_resolve, needs_list, crew_list, activity_list, memory_undo };
+pub const JobKind = enum { ask, approve, routine_resolve, access_resolve, budget_extend, self_change_resolve, needs_list, crew_list, activity_list, memory_undo, react };
 
 fn methodFor(kind: JobKind) []const u8 {
     return switch (kind) {
@@ -807,6 +829,7 @@ fn methodFor(kind: JobKind) []const u8 {
         .crew_list => METHOD_CREW_LIST,
         .activity_list => METHOD_ACTIVITY_LIST,
         .memory_undo => METHOD_MEMORY_UNDO,
+        .react => METHOD_REACT,
     };
 }
 
@@ -818,6 +841,9 @@ pub const Tag = struct {
     thread_id: companion_roster.Ref = .{},
     card_id: companion_roster.Text(96) = .{},
     memory_id: companion_roster.Text(32) = .{},
+    /// R8 reaction toggles (reverted when the daemon refuses).
+    message_id: companion_roster.Ref = .{},
+    emoji: companion_roster.Text(64) = .{},
 };
 
 const Job = struct {
@@ -1028,6 +1054,11 @@ pub fn poll(state: anytype) void {
             .activity_list => {
                 session.activity_in_flight = false;
                 if (ok) if (job.result_json) |json| applyActivityJson(state.allocator, job.tag.companion_id.slice(), json);
+            },
+            .react => if (!ok) {
+                // Undo the optimistic toggle.
+                _ = message_reactions.toggleMine(job.tag.message_id.slice(), job.tag.emoji.slice());
+                state.setSidebarNotice("That reaction did not go through.");
             },
             .memory_undo => if (!ok) {
                 unforget(job.tag.memory_id.slice());

@@ -6,6 +6,8 @@ const companion_chat_bits = @import("companion_chat_bits.zig");
 const companion_transcript = @import("companion_transcript.zig");
 const companion_roster = @import("../state/companion_roster.zig");
 const message_senders = @import("../state/message_senders.zig");
+const message_reactions = @import("../state/message_reactions.zig");
+const reaction_picker = @import("reaction_picker.zig");
 const composer_mentions = @import("../state/composer_mentions.zig");
 const palette = @import("palette");
 const zig_dif = @import("zig_dif");
@@ -3887,6 +3889,7 @@ pub fn resetWorkspaceHeaderHitCache() void {
     workspace_header_hit_count = 0;
     companion_chat_bits.resetHits();
     companion_transcript.beginFrame(.{});
+    reaction_picker.resetFrame();
 }
 
 fn appendWorkspaceHeaderHit(pane_id: ?app_state.WorkspacePaneId, rect: palette.Rect) *WorkspaceHeaderHitCache {
@@ -5321,6 +5324,9 @@ fn transcriptLayoutVariantHash(state: *app_state.AppState) u64 {
     // the single write path), so hashing it is equivalent to hashing the map's
     // contents without iterating it every frame.
     hasher.update(std.mem.asBytes(&state.expanded_cards_revision));
+    // R8: rows gain or lose their reaction strip.
+    const reactions_revision = message_reactions.currentRevision();
+    hasher.update(std.mem.asBytes(&reactions_revision));
     // Companion thread items (crew cards, Remembered chips, approvals) add
     // height after their rows; moving them relayouts.
     const companion_items = companion_transcript.layoutHash(state);
@@ -6184,6 +6190,9 @@ fn transcriptPendingStreamHeight(state: *app_state.AppState, thread: *const app_
     const variant_hash = transcriptLayoutVariantHash(state);
     const base = thread.messages.items.len;
     var total: f32 = 0;
+    // R8: a companion's running turn leads with its compact status row.
+    const live = companionLiveStatus(state, thread);
+    if (live != null) total += theme.scaledUi(LIVE_STATUS_H_CSS) + theme.scaledUi(12.0);
     var folded = false;
     var pi: usize = 0;
     while (pi < send_state.pending_events.items.len) {
@@ -6192,6 +6201,11 @@ fn transcriptPendingStreamHeight(state: *app_state.AppState, thread: *const app_
             pi += 1;
             continue;
         }
+        if (live) |status| if (status.folded and isPendingToolEvent(event)) {
+            folded = false;
+            pi += 1;
+            continue;
+        };
         const group_end = if (shouldGroupCommandRow(event.*))
             toolCallGroupEnd(send_state.pending_events.items, pi)
         else
@@ -6217,6 +6231,94 @@ fn transcriptPendingStreamHeight(state: *app_state.AppState, thread: *const app_
         total += turnFinishLinesHeight(turnFinishLineCount(agents[0..agent_count]));
     }
     return total;
+}
+
+const LIVE_STATUS_H_CSS: f32 = 36.0;
+
+/// The strip under a message, and its hover "add reaction" button at the
+/// bubble's top-right corner (always a keyboard stop in the live pane).
+fn renderMessageReactions(state: *app_state.AppState, thread: *const app_state.ChatThread, column: palette.Rect, y: f32, height: f32, reactions_h: f32, message: app_state.ChatMessage, clip: palette.Rect) void {
+    if (state.project_controller.projects.items.len == 0) return;
+    const message_id = message.message_id orelse return;
+    const workspace_id = state.currentProject().id;
+    const thread_id: []const u8 = thread.local_thread_id;
+    const user = message.role == .user;
+    const bubble_w = if (user) column.w * 0.62 else column.w;
+    const bubble_x = if (user) column.x + column.w - bubble_w else column.x;
+    const mx = state.transcript_controller.palette_mouse_x;
+    const my = state.transcript_controller.palette_mouse_y;
+    const hovered = state.transcript_controller.palette_mouse_in_workspace and mx >= bubble_x and mx <= bubble_x + bubble_w and my >= y and my <= y + height + reactions_h and my >= clip.y and my <= clip.y + clip.h;
+    const button = theme.scaledUi(26.0);
+    const add_rect: palette.Rect = .{ .x = bubble_x + bubble_w - button - theme.scaledUi(8.0), .y = y + theme.scaledUi(5.0), .w = button + theme.scaledUi(6.0), .h = button - theme.scaledUi(4.0) };
+    if (reactions_h > 0.0) {
+        reaction_picker.renderStrip(state, .{ .x = bubble_x, .y = y + height, .w = bubble_w, .h = reactions_h }, workspace_id, thread_id, message_id, user, clip, true);
+    } else {
+        reaction_picker.renderAddButton(state, add_rect, workspace_id, thread_id, message_id, hovered, clip, true);
+    }
+    reaction_picker.noteBubble(.{ .x = bubble_x, .y = y, .w = bubble_w, .h = height + reactions_h }, clip);
+}
+
+const CompanionLiveStatus = struct {
+    /// Roster index of the companion whose thread this is.
+    index: usize,
+    /// Tool rows fold under the status row (not expanded).
+    folded: bool,
+};
+
+/// R8: on a companion's own thread a running turn shows a compact status
+/// row (avatar + "Working…" / "Thinking…" / "Needs you") instead of its
+/// noisy tool rows, which expand under it on demand.
+fn companionLiveStatus(state: *app_state.AppState, thread: *const app_state.ChatThread) ?CompanionLiveStatus {
+    const index = companion_transcript.companionForThread(state, thread) orelse return null;
+    return .{ .index = index, .folded = !companion_transcript.liveDetailsOpen(thread) };
+}
+
+fn isPendingToolEvent(event: *const chat_types.PendingTimelineEvent) bool {
+    return event.tool_call_id != null or shouldGroupCommandRow(event.*);
+}
+
+pub const LiveStatusLabel = enum { working, thinking, needs_you };
+
+/// "Needs you" while an approval waits, "Working…" while a tool runs, else
+/// "Thinking…". Caller holds the send-state lock.
+fn liveStatusLabel(send_state: anytype) LiveStatusLabel {
+    if (send_state.pending_approval != null and send_state.approval_decision == null) return .needs_you;
+    for (send_state.pending_events.items) |event| {
+        const status = event.tool_call_status orelse continue;
+        if (status == .pending or status == .in_progress) return .working;
+    }
+    return .thinking;
+}
+
+fn renderCompanionLiveStatus(state: *app_state.AppState, send_state: anytype, status: CompanionLiveStatus, rect: palette.Rect, clip: palette.Rect) void {
+    var tools: usize = 0;
+    for (send_state.pending_events.items) |*event| {
+        if (isPendingToolEvent(event)) tools += 1;
+    }
+    const row = snapRect(rect);
+    companion_chat_bits.registerHit(.{ .rect = row, .kind = .live_status, .index = 0, .live = true, .clip = clip });
+    if (row.y + row.h < clip.y or row.y > clip.y + clip.h) return;
+    const label = liveStatusLabel(send_state);
+    const tone = if (label == .needs_you) theme.warning() else theme.accent();
+    const hovered = rectContains(intersectRect(row, clip), state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y);
+    queueRoundedShellClipped(state, row, paletteColor(theme.mix(theme.background(), tone, if (hovered) 0.14 else 0.08)), paletteColor(theme.mix(theme.background(), tone, 0.4)), row.h * 0.5, clip);
+    const avatar = row.h - theme.scaledUi(8.0);
+    companion_ui.drawSidebarAvatarAt(state, status.index, .{ .x = row.x + theme.scaledUi(6.0), .y = row.y + theme.scaledUi(4.0), .w = avatar, .h = avatar }, clip);
+    const text = switch (label) {
+        .working => "Working\u{2026}",
+        .thinking => "Thinking\u{2026}",
+        .needs_you => "Needs you",
+    };
+    const font = theme.scaledUi(13.5);
+    const text_x = row.x + theme.scaledUi(14.0) + avatar;
+    queueChromeLabel(state, .{ .x = text_x, .y = row.y + (row.h - font * 1.4) * 0.5, .w = row.w * 0.5, .h = font * 1.4 }, text, paletteColor(if (label == .needs_you) theme.warning() else theme.COLOR_WHITE), font, clip);
+    if (tools > 0) {
+        var buf: [64]u8 = undefined;
+        const detail = std.fmt.bufPrint(&buf, "{d} tool{s} \u{00B7} {s}", .{ tools, if (tools == 1) "" else "s", if (status.folded) "Show" else "Hide" }) catch "";
+        const meta_font = theme.scaledUi(12.0);
+        const w = chromeLabelWidth(meta_font, detail);
+        queueChromeLabel(state, .{ .x = row.x + row.w - w - theme.scaledUi(16.0), .y = row.y + (row.h - meta_font * 1.4) * 0.5, .w = w + 1.0, .h = meta_font * 1.4 }, detail, paletteColor(theme.COLOR_TEXT_MUTED), meta_font, clip);
+    }
 }
 
 /// Returns true when the turn's status was pinned into the reserved strip at
@@ -6248,6 +6350,12 @@ fn renderPendingTranscriptStream(state: *app_state.AppState, thread: *const app_
     };
     var folded = false;
     var folded_group_y: f32 = y;
+    const live = companionLiveStatus(state, thread);
+    if (live) |status| {
+        const row_h = theme.scaledUi(LIVE_STATUS_H_CSS);
+        renderCompanionLiveStatus(state, send_state, status, .{ .x = column.x, .y = y, .w = column.w, .h = row_h }, clip);
+        y += row_h + theme.scaledUi(12.0);
+    }
 
     var pi: usize = 0;
     while (pi < pending_count) {
@@ -6256,6 +6364,11 @@ fn renderPendingTranscriptStream(state: *app_state.AppState, thread: *const app_
             pi += 1;
             continue;
         }
+        if (live) |status| if (status.folded and isPendingToolEvent(event)) {
+            folded = false;
+            pi += 1;
+            continue;
+        };
         const group_end = if (shouldGroupCommandRow(event.*))
             toolCallGroupEnd(send_state.pending_events.items, pi)
         else
@@ -8215,9 +8328,12 @@ fn transcriptCommittedMessageHeight(state: *app_state.AppState, message_index: u
             isWorkspaceSetupMessage(message.role, message.author))) or
         childNotificationBatch(message.role, message.body) != null or
         issueCardCount(message.role, message.body) != null;
+    // R8: a reaction strip under the message (outside the height cache; a
+    // reaction change bumps the layout variant instead).
+    const reactions_h = messageReactionStripHeight(message);
     if (!has_dynamic_collapse) {
         if (state.cachedTranscriptMessageHeight(message_index, column_width, message.body, message.role, message.author, false, image_present)) |height| {
-            return height;
+            return height + reactions_h;
         }
     }
 
@@ -8227,7 +8343,7 @@ fn transcriptCommittedMessageHeight(state: *app_state.AppState, message_index: u
     if (!has_dynamic_collapse) {
         state.putTranscriptMessageHeight(message_index, column_width, message.body, message.role, message.author, false, image_present, height);
     }
-    return height;
+    return height + reactions_h;
 }
 
 fn transcriptImageCount(message: app_state.ChatMessage) usize {
@@ -8377,7 +8493,23 @@ fn queueRoundedShellClipped(
     state.palette_overlay_batch.panelClipped(state.allocator, bounds, fill_color, border_color, radius, stroke, clip) catch {};
 }
 
-fn renderTranscriptMessage(state: *app_state.AppState, thread: *const app_state.ChatThread, column: palette.Rect, y: f32, height: f32, message: app_state.ChatMessage, clip: palette.Rect, message_index: usize) void {
+/// R8: chat messages (user and assistant rows with a durable id) can carry
+/// reactions; their strip sits under the bubble.
+fn messageReactable(message: app_state.ChatMessage) bool {
+    return (message.role == .user or message.role == .assistant) and message.message_id != null;
+}
+
+fn messageReactionStripHeight(message: app_state.ChatMessage) f32 {
+    if (!messageReactable(message)) return 0.0;
+    return reaction_picker.stripHeight(message.message_id);
+}
+
+fn renderTranscriptMessage(state: *app_state.AppState, thread: *const app_state.ChatThread, column: palette.Rect, y: f32, full_height: f32, message: app_state.ChatMessage, clip: palette.Rect, message_index: usize) void {
+    // R8: the reaction strip (and the hover "add reaction" button).
+    const reactions_h = messageReactionStripHeight(message);
+    const height = full_height - reactions_h;
+    // Drawn after the bubble (every return path) so the button sits on top.
+    defer if (messageReactable(message)) renderMessageReactions(state, thread, column, y, height, reactions_h, message, clip);
     const batch_start = transcriptBatchStart(state);
     defer multiplyTranscriptBatchOpacity(
         state,
@@ -14237,4 +14369,20 @@ test "R6 row attribution: companion senders, fenced steers are agents, unfenced 
     try std.testing.expect(rowAttribution(&state, &buf, .user, "You", "hello", "turn:t2:user") == null);
     // The bubble shows the unwrapped words.
     try std.testing.expectEqualStrings("stop and rerun", parentSteerBody(.system, fenced).?);
+}
+
+test "R8 compact live status: Needs you, Working while a tool runs, else Thinking" {
+    const FakeEvent = struct { tool_call_status: ?provider_types.ToolCallStatus = null };
+    const FakeState = struct {
+        pending_approval: ?u8 = null,
+        approval_decision: ?u8 = null,
+        pending_events: struct { items: []const FakeEvent } = .{ .items = &.{} },
+    };
+    try std.testing.expectEqual(LiveStatusLabel.thinking, liveStatusLabel(&FakeState{}));
+    const running = [_]FakeEvent{ .{ .tool_call_status = .completed }, .{ .tool_call_status = .in_progress } };
+    try std.testing.expectEqual(LiveStatusLabel.working, liveStatusLabel(&FakeState{ .pending_events = .{ .items = &running } }));
+    const done = [_]FakeEvent{.{ .tool_call_status = .completed }};
+    try std.testing.expectEqual(LiveStatusLabel.thinking, liveStatusLabel(&FakeState{ .pending_events = .{ .items = &done } }));
+    try std.testing.expectEqual(LiveStatusLabel.needs_you, liveStatusLabel(&FakeState{ .pending_approval = 1, .pending_events = .{ .items = &running } }));
+    try std.testing.expectEqual(LiveStatusLabel.working, liveStatusLabel(&FakeState{ .pending_approval = 1, .approval_decision = 1, .pending_events = .{ .items = &running } }));
 }

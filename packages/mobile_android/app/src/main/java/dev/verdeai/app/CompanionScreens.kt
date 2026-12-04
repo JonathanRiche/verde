@@ -555,15 +555,25 @@ internal fun CompanionConversation(model: TranscriptModel, active: CompanionEntr
     // Collected here, not by the screen around it: each streamed delta recomposes only the conversation.
     val state by model.state.collectAsState()
     val rows = remember(state.thread) { state.thread?.let(::transcriptItems).orEmpty() }
-    val items = remember(rows, inline) { inline(rows) }
+    val merged = remember(rows, inline) { inline(rows) }
+    // R8: while a turn runs, its tool rows fold into one compact live status (expandable).
+    val live = remember(merged) { liveTurnSplit(merged) }
     val now = rememberNow(state.turn?.started_at_ms != null)
     val context = TranscriptContext(model, now, onCitation, state.turn?.started_at_ms, threads, onOpenThread)
+    val jump = remember { TranscriptJump() }
+    val items = live.items.map { item ->
+        if (item !is TranscriptItem.Working) item
+        else TranscriptItem.Extra("live-status") {
+            CompanionLiveStatus(active, liveStatusLabel(item, live.hidden), live.hidden, context,
+                onNeedsYou = merged.firstOrNull { it is TranscriptItem.Approval }?.let { approval -> { jump.target = approval.key } })
+        }
+    }
     val name = active.name.ifBlank { "your companion" }
     Column(Modifier.fillMaxSize()) {
         Box(Modifier.weight(1f).fillMaxWidth().clipToBounds().topEdgeFade(VerdeColors.Background, bottom = true)) {
             when (transcriptPlaceholder(state)) {
                 null -> TranscriptList(items, state, context, CompactTranscriptRenderers, spacing = 4.dp,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp))
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp), jump = jump)
                 TranscriptPlaceholder.Empty -> Suggestions(active.name) { model.composer.ask(it) }
                 TranscriptPlaceholder.Loading -> Centered { CircularProgressIndicator() }
                 TranscriptPlaceholder.Missing -> Centered { Text("${active.displayName}'s conversation is no longer on the host.") }

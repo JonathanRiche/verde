@@ -24,8 +24,13 @@ pub const BackgroundTask = struct { row_id: []const u8, task_id: ?[]const u8 = n
 /// Who sent a user-side row when it was not the human (R6): `kind` is `companion` (or newer);
 /// `name` is the name stored when it was sent (prefer the roster's current name for `companion_id`).
 pub const Sender = struct { kind: []const u8, companion_id: []const u8 = "", name: []const u8 = "" };
+/// Who reacted (R8): `kind` is `user` (you, on any device) or `companion` (with its id and name).
+pub const Reactor = struct { kind: []const u8, companion_id: ?[]const u8 = null, name: ?[]const u8 = null };
+/// One emoji's chip under a message; `mine` is true when you reacted with it.
+pub const Reaction = struct { emoji: []const u8, count: u32 = 0, mine: bool = false, reactors: []const Reactor = &.{} };
 /// `sender`: null for the human's own rows and for assistant/tool/system rows.
-pub const Row = struct { id: []const u8, role: []const u8, kind: []const u8 = "message", author: []const u8 = "", body: []const u8, created_at_ms: ?i64 = null, delivery: []const u8 = "committed", attachments: []const Attachment = &.{}, tool: ?Tool = null, message_id: ?[]const u8 = null, background: ?Background = null, updated_at_ms: ?i64 = null, sender: ?Sender = null };
+/// `reactions`: emoji chips (R8), live-updated by `reaction` tail events and `chat_react`.
+pub const Row = struct { id: []const u8, role: []const u8, kind: []const u8 = "message", author: []const u8 = "", body: []const u8, created_at_ms: ?i64 = null, delivery: []const u8 = "committed", attachments: []const Attachment = &.{}, tool: ?Tool = null, message_id: ?[]const u8 = null, background: ?Background = null, updated_at_ms: ?i64 = null, sender: ?Sender = null, reactions: []const Reaction = &.{} };
 pub const Turn = struct { turn_id: []const u8, status: []const u8, after_seq: []const u8 = "0", started_at_ms: ?i64 = null, elapsed_ms: i64 = 0, stop_pending: bool = false };
 pub const Approval = struct { turn_id: []const u8, call_id: []const u8, title: []const u8, body: []const u8, resolution: []const u8 = "idle", @"error": ?h.LocalError = null };
 pub const Followup = struct { id: []const u8, kind: []const u8, state: []const u8 = "pending", delivery: []const u8 = "unsent", turn_id: []const u8, steer_id: []const u8, next_turn_id: []const u8, text: []const u8, attachments: []const Attachment = &.{}, voice: bool = false, paused: bool = false, can_retry: bool = false, can_pull_back: bool = true, @"error": ?h.LocalError = null };

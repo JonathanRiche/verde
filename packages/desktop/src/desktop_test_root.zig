@@ -78,6 +78,8 @@ test {
     _ = @import("state/schedules_sync.zig");
     _ = @import("state/composer_mentions.zig");
     _ = @import("state/message_senders.zig");
+    _ = @import("state/message_reactions.zig");
+    _ = @import("ui/reaction_picker.zig");
     _ = @import("ui/companion_chat_bits.zig");
     _ = @import("ui/needs_you_view.zig");
     _ = @import("ui/companion_transcript.zig");

@@ -1,4 +1,5 @@
 import type { CompanionSender } from './message_sender'
+import type { Reaction } from './reactions'
 export type Source = 'daemon' | 'live' | 'mock'
 
 export type Surface = 'chat' | 'terminals' | 'more'
@@ -25,6 +26,8 @@ export interface Message {
   created_at_ms?: number | null
   /// Set when a companion sent this row (Revision R6); absent means the human.
   sender?: CompanionSender | null
+  /// Reaction chips (Revision R8).
+  reactions?: Reaction[]
 }
 
 export type FollowupKind = 'queue' | 'steer'

@@ -337,6 +337,8 @@ private struct TranscriptList: View {
     @Environment(\.adaptive) private var adaptive
     /// R2: crew pills, approval cards and Remembered chips between a companion's messages.
     @Environment(\.companionTranscriptExtras) private var extras
+    /// R8: in a companion's chat, the running turn shows as one compact status row.
+    @Environment(\.companionLiveStatus) private var liveStatus
 
     /// Changes whenever the bottom of the transcript grows (new row, streaming delta, turn state).
     private func tailKey(_ items: [TranscriptItem]) -> String {
@@ -389,23 +391,39 @@ private struct TranscriptList: View {
         withAnimation(reducedMotion || AppearanceSettings.shared.reducedMotion ? nil : .default) { proxy.scrollTo(bottomID, anchor: .bottom) }
     }
 
-    @ViewBuilder private func rows(_ items: [TranscriptItem], lazy: Bool) -> some View {
+    @ViewBuilder private func rows(_ items: [TranscriptItem], lazy: Bool, proxy: ScrollViewProxy? = nil) -> some View {
         PageHeader(page: page, loadOlder: { model.loadOlder(force: true) }).id(headerID)
         let windows: [(from: Int64?, until: Int64?)?] = extras == nil ? [] : transcriptInsertWindows(items.map(transcriptItemTime))
+        // R8: the running turn's tool rows fold into the live status row (finished turns keep their group).
+        let live: Set<String> = liveStatus == nil ? [] : liveToolItemIDs(items, turnActive: turn.map { activeTurn($0.status) } ?? false)
         ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-            TranscriptRow(item: item, model: model, turnStartedAt: turn?.started_at_ms)
-                .frame(maxWidth: (compact ? nil : transcriptRowCap(item, tier: adaptive.tier)) ?? .infinity, alignment: .leading)
-                .frame(maxWidth: .infinity)
-                .id(item.id)
-                .onAppear {
-                    // An eager stack shows every row at once; it pages from the scroll position instead.
-                    if lazy && index < prefetchItems { model.loadOlder() }
-                    if case .approval = item { cardVisible = true }
+            if case .working(let running, let waiting) = item, let liveStatus {
+                CompanionLiveStatusRow(status: liveStatus, turn: running, waiting: waiting,
+                                       details: items.filter { live.contains($0.id) }, model: model) {
+                    guard let proxy, let approval = items.first(where: { if case .approval = $0 { return true }; return false }) else { return }
+                    withAnimation(reducedMotion || AppearanceSettings.shared.reducedMotion ? nil : .default) {
+                        proxy.scrollTo(approval.id, anchor: .center)
+                    }
                 }
-                .onDisappear { if case .approval = item { cardVisible = false } }
-            if let extras, index < windows.count, let window = windows[index],
-               let extra = extras.after(item, window.from, window.until) {
-                extra.frame(maxWidth: .infinity, alignment: .leading).id("x:" + item.id)
+                .id(item.id)
+            } else if !live.contains(item.id) {
+                TranscriptRow(item: item, model: model, turnStartedAt: turn?.started_at_ms)
+                    .frame(maxWidth: (compact ? nil : transcriptRowCap(item, tier: adaptive.tier)) ?? .infinity, alignment: .leading)
+                    .frame(maxWidth: .infinity)
+                    .id(item.id)
+                    .onAppear {
+                        // An eager stack shows every row at once; it pages from the scroll position instead.
+                        if lazy && index < prefetchItems { model.loadOlder() }
+                        if case .approval = item { cardVisible = true }
+                    }
+                    .onDisappear { if case .approval = item { cardVisible = false } }
+            }
+            // Chips stay where their tool call happened, even when its row is folded into the live status.
+            if let extras {
+                let window = index < windows.count ? windows[index] : nil
+                if let extra = extras.after(item, window?.from, window?.until, window != nil) {
+                    extra.frame(maxWidth: .infinity, alignment: .leading).id("x:" + item.id)
+                }
             }
         }
         // The background bar's room sits above the bottom marker, so "scroll to the bottom" leaves
@@ -428,11 +446,11 @@ private struct TranscriptList: View {
                         // resizing) and could loop for minutes placing them. Ordinary chats are laid
                         // out eagerly, so every height is known; only very long ones stay lazy.
                         if items.count <= eagerTranscriptLimit {
-                            VStack(alignment: .leading, spacing: compact ? 4 : 8) { rows(items, lazy: false) }
+                            VStack(alignment: .leading, spacing: compact ? 4 : 8) { rows(items, lazy: false, proxy: proxy) }
                                 .scrollTargetLayout()
                                 .padding(.horizontal, compact ? 10 : 12).padding(.vertical, compact ? 6 : 8)
                         } else {
-                            LazyVStack(alignment: .leading, spacing: compact ? 4 : 8) { rows(items, lazy: true) }
+                            LazyVStack(alignment: .leading, spacing: compact ? 4 : 8) { rows(items, lazy: true, proxy: proxy) }
                                 .scrollTargetLayout()
                                 .padding(.horizontal, compact ? 10 : 12).padding(.vertical, compact ? 6 : 8)
                         }
@@ -839,6 +857,7 @@ private struct MessageRow: View {
                     MarkdownText(text: mine || agentStyled ? shown : streamTail(row), model: model)
                 }
                 if mine && row.delivery == "failed" { FailedSendBar(row: row, model: model) }
+                ReactionChips(row: row, model: model)
             }
             .padding(.horizontal, 12).padding(.vertical, 10)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -847,7 +866,7 @@ private struct MessageRow: View {
             .overlay {
                 if agentStyled { RoundedRectangle(cornerRadius: 12).stroke(VerdeTheme.accent.opacity(0.5)) }
             }
-            .contextMenu { MessageMenu(text: shown, model: model, selecting: $selecting) }
+            .contextMenu { MessageMenu(text: shown, model: model, selecting: $selecting, row: row) }
         }
         .accessibilityIdentifier("message-row")
         .accessibleSheet(isPresented: $selecting) { SelectTextSheet(text: renderedPlainText(shown, model: model)) }
@@ -887,8 +906,11 @@ private struct MessageMenu: View {
     let text: String
     let model: TranscriptModel
     @Binding var selecting: Bool
+    /// R8: the message to react to (long-press picker).
+    var row: ChatRow? = nil
 
     var body: some View {
+        if let row { ReactionMenu(row: row, model: model) }
         Button { UIPasteboard.general.string = renderedPlainText(text, model: model) } label: { Label("Copy text", systemImage: "doc.on.doc") }
         Button { UIPasteboard.general.string = text } label: { Label("Copy as Markdown", systemImage: "chevron.left.forwardslash.chevron.right") }
         Button { selecting = true } label: { Label("Select text", systemImage: "selection.pin.in.out") }
@@ -987,9 +1009,10 @@ private struct CompactMessageRow: View {
                 if let delivery {
                     Text(delivery).font(VerdeTheme.ui(10)).foregroundStyle(row.delivery == "failed" ? Color.red : Color.secondary)
                 }
+                ReactionChips(row: row, model: model, alignment: mine ? .trailing : .leading)
             }
             .frame(maxWidth: mine ? nil : .infinity, alignment: mine ? .trailing : .leading)
-            .contextMenu { MessageMenu(text: shown, model: model, selecting: $selecting) }
+            .contextMenu { MessageMenu(text: shown, model: model, selecting: $selecting, row: row) }
             .accessibleSheet(isPresented: $selecting) { SelectTextSheet(text: renderedPlainText(shown, model: model)) }
             if !mine { Spacer(minLength: 32) }
         }
@@ -1191,5 +1214,63 @@ private struct WorkingRow: View {
             .padding(.horizontal, 4).padding(.vertical, 4)
         }
         .accessibilityIdentifier("working-row")
+    }
+}
+
+/// R8: the running companion turn as one compact row: the companion's animated avatar and "Working…",
+/// "Thinking…" or "Needs you" (which scrolls to the approval), with the turn's tool calls behind
+/// "Details".
+private struct CompanionLiveStatusRow: View {
+    let status: CompanionLiveStatus
+    let turn: ChatTurn
+    let waiting: Bool
+    /// The running turn's tool items, folded in here while it runs.
+    let details: [TranscriptItem]
+    let model: TranscriptModel
+    let showApproval: () -> Void
+    @State private var expanded = false
+
+    var body: some View {
+        let live = companionLiveLabel(waiting: waiting, toolRunning: transcriptToolRunning(details))
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                CompanionAvatar(appearance: status.appearance, state: live.state, width: 22, badges: false, decorative: true)
+                    .frame(width: 28, height: 28)
+                if waiting {
+                    Button(action: showApproval) {
+                        Text(live.label).font(VerdeTheme.ui(13, bold: true)).foregroundStyle(VerdeTheme.warning)
+                            .frame(minHeight: 44).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(status.name) needs you")
+                    .accessibilityHint("Shows the approval.")
+                } else {
+                    Text(live.label).font(VerdeTheme.ui(13)).foregroundStyle(VerdeTheme.accent)
+                        .accessibilityLabel("\(status.name) is \(live.label.lowercased().replacingOccurrences(of: "…", with: ""))")
+                }
+                Spacer(minLength: 4)
+                if !details.isEmpty {
+                    Button { expanded.toggle() } label: {
+                        HStack(spacing: 3) {
+                            Text(expanded ? "Hide details" : "Details").font(VerdeTheme.ui(12))
+                            Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.system(size: 9, weight: .semibold))
+                        }
+                        .foregroundStyle(VerdeTheme.subtle)
+                        .frame(minHeight: 44).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(expanded ? "Hide tool details" : "Show tool details")
+                    .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+                }
+            }
+            if expanded {
+                ForEach(details) { item in
+                    TranscriptRow(item: item, model: model, turnStartedAt: turn.started_at_ms)
+                }
+            }
+        }
+        .padding(.horizontal, 4)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("companion-live-status")
     }
 }

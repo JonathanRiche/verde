@@ -380,6 +380,8 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     .{ .method = "companion.self.set_scope", .scope_mask = CHAT_WRITE },
     .{ .method = "companion.self.finish_setup", .scope_mask = CHAT_WRITE },
     .{ .method = "companion.self_change.resolve", .scope_mask = CHAT_WRITE },
+    // Emoji reactions on chat messages (contract R8).
+    .{ .method = "chat.message.react", .scope_mask = CHAT_WRITE },
     // Moves a companion's conversation to another provider with a handoff.
     .{ .method = "companion.brain.switch", .scope_mask = CHAT_WRITE },
     .{ .method = "schedule.create", .scope_mask = CHAT_WRITE },

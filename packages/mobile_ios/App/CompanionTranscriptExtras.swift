@@ -12,9 +12,10 @@ struct CompanionTranscriptExtras: Equatable {
     /// Everything the extras depend on besides the rows (companion, crew, opening times, cards).
     /// Equal keys mean equal extras, so a parent re-render with nothing new doesn't count as a change.
     var key: String = ""
-    /// Extra content after `item`, for crew opened in [`from`, `until`) (nil `from`: anything
-    /// earlier too; nil `until`: anything later).
-    let after: (_ item: TranscriptItem, _ from: Int64?, _ until: Int64?) -> AnyView?
+    /// Extra content after `item`: its own chips always (R8: anchored at the tool row or the group
+    /// holding it, whatever its time), plus crew opened in [`from`, `until`) when `timed` (nil `from`:
+    /// anything earlier too; nil `until`: anything later).
+    let after: (_ item: TranscriptItem, _ from: Int64?, _ until: Int64?, _ timed: Bool) -> AnyView?
 
     static func == (a: CompanionTranscriptExtras, b: CompanionTranscriptExtras) -> Bool { !a.key.isEmpty && a.key == b.key }
 }
@@ -248,11 +249,11 @@ func companionTranscriptExtras(model: CompanionModel, row: CompanionRow, open: @
     let companionID = row.id
     let key = companionTranscriptExtrasKey(row: row, crew: crew, opened: openedAt, cards: approvals.map(\.cardKey),
                                            memoryLink: openMemory != nil)
-    return CompanionTranscriptExtras(key: key) { item, from, until in
+    return CompanionTranscriptExtras(key: key) { item, from, until, timed in
         let parsed = CompanionChipCache.shared.chips(transcriptItemRows(item))
         let remembered = parsed.remembered
         let selfChips = parsed.selfTools
-        let started = crew.filter { entry in transcriptWindowContains(openedAt[entry.thread_id] ?? entry.updated_at_ms, from: from, until: until) }
+        let started = timed ? crew.filter { entry in transcriptWindowContains(openedAt[entry.thread_id] ?? entry.updated_at_ms, from: from, until: until) } : []
         guard !remembered.isEmpty || !selfChips.isEmpty || !started.isEmpty else { return nil }
         return AnyView(VStack(alignment: .leading, spacing: 6) {
             ForEach(selfChips) { chip in
