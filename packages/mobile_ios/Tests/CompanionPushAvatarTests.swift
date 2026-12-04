@@ -14,7 +14,7 @@ final class CompanionPushAvatarTests: XCTestCase {
 
     func testParsesTheCompanionObject() throws {
         // The core's `PushNotification.companion`: enums already normalized, `crew` a bool.
-        let parsed = try model(#"{"id":"cmp_1","name":"Juniper","look":"leo","shape":"heart","color":"#ff3b3b","crew":true}"#)
+        let parsed = try model(##"{"id":"cmp_1","name":"Juniper","look":"leo","shape":"heart","color":"#ff3b3b","crew":true}"##)
         let companion = try XCTUnwrap(PushContentBuilder.sender(parsed))
         XCTAssertEqual(companion.name, "Juniper")
         XCTAssertTrue(companion.crew)
