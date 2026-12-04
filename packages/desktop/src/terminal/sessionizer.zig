@@ -11871,7 +11871,7 @@ fn commitChatTurnDurable(daemon: *Daemon, turn: *ChatTurn) !void {
             .turn_id = turn_id,
             .kind = @tagName(status),
             .title = generated_title orelse thread_title,
-            .snippet = error_message orelse reply_text,
+            .snippet = error_message orelse pushPreviewText(arena, messages, reply_text),
         }, nowMs()) catch |err| log.warn("attention enqueue failed: {s}", .{@errorName(err)});
     }
     const generated_title_applied = if (generated_title) |title|
@@ -15997,6 +15997,39 @@ fn isCompanionOpsMethod(method: []const u8) bool {
     for (companion_ops.READ_METHODS) |name| if (std.mem.eql(u8, method, name)) return true;
     for (companion_ops.MUTATING_METHODS) |name| if (std.mem.eql(u8, method, name)) return true;
     return false;
+}
+
+/// Notification body for a finished turn: the last assistant message only
+/// (providers like Codex stream commentary and the final answer into one
+/// reply text with no separator), flattened to plain text.
+fn pushPreviewText(arena: std.mem.Allocator, messages: []const store_protocol.Message, reply_text: []const u8) []const u8 {
+    var source = reply_text;
+    var index = messages.len;
+    while (index > 0) {
+        index -= 1;
+        const message = messages[index];
+        if (!std.mem.eql(u8, message.role, "assistant") or message.tool_call_id != null) continue;
+        if (std.mem.trim(u8, message.body, " \t\r\n").len == 0) continue;
+        source = message.body;
+        break;
+    }
+    return push.plainPreviewAlloc(arena, source) catch source;
+}
+
+test "push preview uses the last assistant message as plain text" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const messages = [_]store_protocol.Message{
+        .{ .role = "user", .author = "You", .body = "Where did we land?" },
+        .{ .role = "assistant", .author = "Codex", .body = "I'll check the final release status, starting with Android." },
+        .{ .role = "assistant", .author = "Codex", .body = "", .tool_call_id = "call-1" },
+        .{ .role = "assistant", .author = "Codex", .body = "**Android is ready to test.** It's on `Play` internal." },
+    };
+    try std.testing.expectEqualStrings("Android is ready to test. It's on Play internal.", pushPreviewText(arena, &messages, "I'll check the final release status, starting with Android.**Android is ready to test.** It's on `Play` internal."));
+    // No assistant rows: the reply text itself, flattened.
+    try std.testing.expectEqualStrings("plain reply", pushPreviewText(arena, &.{}, "plain **reply**"));
 }
 
 /// A verified caller (contract R6): the thread behind the token, and the

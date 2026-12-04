@@ -155,6 +155,81 @@ pub fn enqueueAttention(conn: zqlite.Conn, allocator: std.mem.Allocator, io: std
     if (rows.err) |err| return err;
 }
 
+/// Notification preview text: Markdown flattened to plain prose (no `**`,
+/// backticks, heading/quote/list markers, link targets) with runs of
+/// whitespace collapsed to one space. The caller still caps the length.
+pub fn plainPreviewAlloc(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var in_fence = false;
+    while (lines.next()) |raw_line| {
+        var line = std.mem.trim(u8, raw_line, " \t\r");
+        if (std.mem.startsWith(u8, line, "```") or std.mem.startsWith(u8, line, "~~~")) {
+            in_fence = !in_fence;
+            continue;
+        }
+        // Block markers at the start of a line.
+        while (line.len > 0 and (line[0] == '#' or line[0] == '>')) line = std.mem.trimStart(u8, line[1..], " ");
+        if (line.len >= 2 and (line[0] == '-' or line[0] == '*' or line[0] == '+') and line[1] == ' ') line = line[2..];
+        if (std.mem.indexOfScalar(u8, line, '.')) |dot| {
+            if (dot > 0 and dot <= 3 and dot + 1 < line.len and line[dot + 1] == ' ' and allDigits(line[0..dot])) line = line[dot + 2 ..];
+        }
+        if (line.len == 0) continue;
+        if (out.items.len > 0) try out.append(allocator, ' ');
+        var i: usize = 0;
+        while (i < line.len) {
+            const c = line[i];
+            if (c == '*' or c == '_' or c == '`' or c == '~') {
+                // Emphasis/code markers: drop runs of them (keeps snake_case words intact).
+                const word_inner = c == '_' and i > 0 and i + 1 < line.len and std.ascii.isAlphanumeric(line[i - 1]) and std.ascii.isAlphanumeric(line[i + 1]);
+                if (!word_inner) {
+                    i += 1;
+                    continue;
+                }
+            }
+            if (c == '!' and i + 1 < line.len and line[i + 1] == '[') {
+                i += 1;
+                continue;
+            }
+            if (c == '[') {
+                // [label](target) → label
+                if (std.mem.indexOfScalarPos(u8, line, i, ']')) |close| {
+                    if (close + 1 < line.len and line[close + 1] == '(') {
+                        if (std.mem.indexOfScalarPos(u8, line, close + 1, ')')) |end| {
+                            try out.appendSlice(allocator, line[i + 1 .. close]);
+                            i = end + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            if (c == ' ' or c == '\t') {
+                if (out.items.len > 0 and out.items[out.items.len - 1] != ' ') try out.append(allocator, ' ');
+                i += 1;
+                continue;
+            }
+            try out.append(allocator, c);
+            i += 1;
+        }
+    }
+    _ = &in_fence;
+    while (out.items.len > 0 and out.items[out.items.len - 1] == ' ') _ = out.pop();
+    return out.toOwnedSlice(allocator);
+}
+
+fn allDigits(value: []const u8) bool {
+    for (value) |c| if (!std.ascii.isDigit(c)) return false;
+    return value.len > 0;
+}
+
+test "push preview flattens markdown and collapses whitespace" {
+    const a = std.testing.allocator;
+    const got = try plainPreviewAlloc(a, "**Android is ready to test.** It's on `Play`.\n\n- Item one\n1. Two\n## Heading\nSee [the run](https://x.y/z) and snake_case_name.");
+    defer a.free(got);
+    try std.testing.expectEqualStrings("Android is ready to test. It's on Play. Item one Two Heading See the run and snake_case_name.", got);
+}
+
 /// A character here is one Unicode codepoint; never split a UTF-8 sequence.
 fn snippetPrefix(value: []const u8) []const u8 {
     var end: usize = 0;
