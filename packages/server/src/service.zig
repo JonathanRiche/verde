@@ -292,8 +292,20 @@ pub fn redactedCommand(command: []const u8) []const u8 {
 }
 
 pub fn validateSafeAbsolutePath(path: []const u8) !void {
+    return validateSafeAbsolutePathForOs(builtin.os.tag, path);
+}
+
+pub fn validateSafeAbsolutePathForOs(os_tag: std.Target.Os.Tag, path: []const u8) !void {
     if (!std.fs.path.isAbsolute(path)) return error.PathMustBeAbsolute;
-    if (std.mem.indexOfAny(u8, path, "\r\n\t ") != null) return error.UnsafeSystemdPath;
+    for (path) |byte| {
+        if (byte < 0x20 or byte == 0x7f) {
+            return if (os_tag == .linux) error.UnsafeSystemdPath else error.UnsafeServicePath;
+        }
+        // Systemd units interpolate paths unquoted; launchd plists pass each
+        // argument in its own XML <string> element so spaces (e.g. macOS
+        // "Application Support") are valid.
+        if (os_tag == .linux and byte == ' ') return error.UnsafeSystemdPath;
+    }
 }
 
 fn requireFile(io: std.Io, path: []const u8, executable: bool) !void {
@@ -401,8 +413,13 @@ test "activation and rollback retain exact version roots" {
 }
 
 test "path validation and redaction fail closed" {
-    try std.testing.expectError(error.PathMustBeAbsolute, validateSafeAbsolutePath("relative/bin"));
-    try std.testing.expectError(error.UnsafeSystemdPath, validateSafeAbsolutePath("/opt/verde bad/bin"));
+    try std.testing.expectError(error.PathMustBeAbsolute, validateSafeAbsolutePathForOs(.linux, "relative/bin"));
+    try std.testing.expectError(error.UnsafeSystemdPath, validateSafeAbsolutePathForOs(.linux, "/opt/verde bad/bin"));
+    try std.testing.expectError(error.UnsafeSystemdPath, validateSafeAbsolutePathForOs(.linux, "/opt/verde\nbin"));
+    try std.testing.expectError(error.PathMustBeAbsolute, validateSafeAbsolutePathForOs(.macos, "relative/bin"));
+    try validateSafeAbsolutePathForOs(.macos, "/Users/alice/Library/Application Support/verde/Native");
+    try std.testing.expectError(error.UnsafeServicePath, validateSafeAbsolutePathForOs(.macos, "/Users/alice/Library/Application Support\n/verde"));
+    try std.testing.expectError(error.UnsafeServicePath, validateSafeAbsolutePathForOs(.macos, "/Users/alice/Library/\tverde"));
     try std.testing.expectEqualStrings("[redacted]", redactedCommand("curl --token secret"));
     try std.testing.expectEqualStrings("systemctl --user status", redactedCommand("systemctl --user status"));
 }

@@ -309,6 +309,14 @@ fn portOccupied(io: std.Io, port: u16) bool {
 
 /// Default desktop data dir, matching `verde-web` and the desktop app.
 pub fn defaultDataDirAlloc(allocator: std.mem.Allocator, env: *const std.process.Environ.Map) ![]u8 {
+    return defaultDataDirForOsAlloc(builtin.os.tag, allocator, env);
+}
+
+pub fn defaultDataDirForOsAlloc(os_tag: std.Target.Os.Tag, allocator: std.mem.Allocator, env: *const std.process.Environ.Map) ![]u8 {
+    if (os_tag == .macos) {
+        const home = env.get("HOME") orelse return error.HomeUnavailable;
+        return std.fs.path.join(allocator, &.{ home, "Library", "Application Support", "verde", "Native" });
+    }
     if (env.get("XDG_DATA_HOME")) |xdg| {
         const trimmed = std.mem.trim(u8, xdg, &std.ascii.whitespace);
         if (trimmed.len > 0) return std.fs.path.join(allocator, &.{ trimmed, "verde", "Native" });
@@ -416,4 +424,14 @@ test "desktop gateway unit serves the desktop data dir without a daemon unit" {
     const token = try defaultTokenFileAlloc(std.testing.allocator, "/home/u/.local/share/verde/Native/");
     defer std.testing.allocator.free(token);
     try std.testing.expectEqualStrings("/home/u/.local/share/verde/web/token", token);
+
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("HOME", "/Users/alice");
+    const mac_dir = try defaultDataDirForOsAlloc(.macos, std.testing.allocator, &env);
+    defer std.testing.allocator.free(mac_dir);
+    try std.testing.expectEqualStrings("/Users/alice/Library/Application Support/verde/Native", mac_dir);
+    const mac_token = try defaultTokenFileAlloc(std.testing.allocator, mac_dir);
+    defer std.testing.allocator.free(mac_token);
+    try std.testing.expectEqualStrings("/Users/alice/Library/Application Support/verde/web/token", mac_token);
 }

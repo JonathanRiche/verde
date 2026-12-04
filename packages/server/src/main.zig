@@ -1553,6 +1553,7 @@ fn errorMessage(err: anyerror) []const u8 {
         error.InvalidArguments, error.UnknownCommand => "invalid command or options; run `verde-server help`",
         error.PathMustBeAbsolute => "service and runtime paths must be absolute",
         error.UnsafeSystemdPath => "systemd service paths cannot contain whitespace or control characters",
+        error.UnsafeServicePath => "service paths cannot contain control characters",
         error.InsecureTokenFilePermissions => "gateway token file must be owner-only",
         error.TokenFileSymlink => "gateway token file must not be a symlink",
         error.ServiceNotInstalled => "service is not installed; run `verde-server service install`",
