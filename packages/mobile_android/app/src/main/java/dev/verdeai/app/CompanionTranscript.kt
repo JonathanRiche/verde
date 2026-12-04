@@ -112,7 +112,9 @@ internal fun VoiceNote(row: ChatRow) {
 @Composable
 private fun CompactMessageRow(row: ChatRow, ctx: TranscriptContext) {
     // Attachments and parent-agent steers keep the full renderer (rare in the companion chat).
-    if (row.attachments.isNotEmpty() || parentSteerBody(row.role, row.body) != null) return MessageRow(row, ctx)
+    // R6: steers and companion-sent rows also keep it (they show who they're from).
+    if (row.attachments.isNotEmpty() || parentSteerBody(row.role, row.body) != null || row.sender != null ||
+        row.message_id?.contains(":steer:") == true) return MessageRow(row, ctx)
     @Suppress("DEPRECATION") val clipboard = LocalClipboardManager.current
     var menu by remember { mutableStateOf(false) }
     val delivery = deliveryLabel(row.delivery)

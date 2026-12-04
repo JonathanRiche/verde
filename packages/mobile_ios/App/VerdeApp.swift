@@ -206,6 +206,8 @@ struct RootView: View {
                 if !open && live.failure != nil { live.dismissFailure() }
             }
             .onChange(of: browse.hostID) { workspaceScope = nil }
+            // The active companion's chat keeps streaming beside whatever chat has focus (`chat_watch`).
+            .onChange(of: companionWatchKey, initial: true) { _, _ in Task { await companion.updateWatch() } }
             // The tab went away (shortcuts off, or a host without companions): back to Home.
             .onChange(of: companionTabShown) { _, shown in if !shown && tab == .companions { tab = .home } }
             // The companion's own chats stay out of Home, the drawer and History only once the core
@@ -274,6 +276,12 @@ struct RootView: View {
             tab = .home
             openRoute(route)
         }, settings: { companionSettings = true }, create: { companionCreating = true }, onHosts: { tab = .hosts })
+    }
+
+    /// Changes when the companion chat to keep live changes (kept out of the body for the type checker).
+    private var companionWatchKey: String {
+        guard let target = companion.watchTarget else { return "" }
+        return [target.host, target.workspace, target.thread].joined(separator: "/")
     }
 
     /// The tab shows while the host serves companions and "Show Companions shortcuts" is on.

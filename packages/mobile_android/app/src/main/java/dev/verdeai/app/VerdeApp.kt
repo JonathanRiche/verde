@@ -172,7 +172,8 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     // loads, and opens the companion sheet (which then explains loading or an outdated host).
     val shortcutsOn = LocalAppearanceSettings.current?.companionShortcuts ?: true
     val shortcutShown = companionShortcutVisible(shortcutsOn, browseState.hostId != null && !pairing)
-    val panes = shellPanes(tier, sidebarCollapsed || agentsPanelVisible, companionOpen && (companionState.available || shortcutShown), pairing)
+    val panes = shellPanes(tier, sidebarCollapsed || agentsPanelVisible, companionOpen && (companionState.available || shortcutShown), pairing,
+        LocalWindowWidthDp.current)
     // The modal drawer is unused while docked; a saved open state must not scrim the new layout.
     LaunchedEffect(tier.docked) { if (tier.docked) drawer.snapTo(DrawerValue.Closed) }
     val companionNow = companionSnapshot(companionState, browseState)
@@ -321,6 +322,10 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             ?: companionActive?.takeIf { it.thread_id != thread && startedByCompanion(originCrew, ws, thread) }
         starter?.let { a -> CompanionOrigin(a.displayName, a.avatar) { nav.navigate(Routes.companion(a.id)) } }
     }
+    val companionDirectory = remember(companionState.companions) {
+        val list = companionState.companions.orEmpty()
+        CompanionDirectory(byId = { id -> list.firstOrNull { it.id == id } }, byThread = { t -> list.firstOrNull { it.thread_id == t } })
+    }
     val askedMap by companion.asked.collectAsState()
     val companionAskedChips: (String, String) -> List<CompanionOrigin> = { ws, thread ->
         askedFrom(askedMap, originIndex?.last_asked, ws, thread).mapNotNull { id -> companionState.companions?.firstOrNull { it.id == id } }
@@ -341,6 +346,8 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             onRetry = companion::refresh)
     }
     val companionScreen: @Composable (String) -> Unit = { id ->
+        // One companion at a time: the full screen replaces the Moss pane or sheet (not a second copy beside it).
+        LaunchedEffect(id) { companionOpen = false }
         CompanionScreen(id, companion, browseState, companionNow, companionTranscript, voice, onBack = { nav.popBackStack() },
             onOpenChat = { ws, chat -> nav.navigate(Routes.thread(ws, chat)) },
             onCitation = { ws, citation -> nav.navigate(Routes.file(ws, citation)) },
@@ -390,7 +397,8 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             onDismiss = { companionOpen = false; companionSettings = false; live.dismissError() })
     }
     val workspaceNames = remember(browseState.workspaces?.items) { workspaceLabels(browseState.workspaces?.items.orEmpty()) }
-    CompositionLocalProvider(LocalHiddenThreads provides companionThreads, LocalWorkspaceLabels provides workspaceNames) {
+    CompositionLocalProvider(LocalHiddenThreads provides companionThreads, LocalWorkspaceLabels provides workspaceNames,
+        LocalCompanionDirectory provides companionDirectory) {
     // Moss on a docked window: in the sidebar, or its rail, rather than floating over the content.
     val companionUp = companionState.available && !bubblePrefs.hidden && !pairing
     // S1: the floating bubble only on the top-level lists, never over the keyboard or a dialog;

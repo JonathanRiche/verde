@@ -1649,6 +1649,16 @@ fn makeSessionReadRequestAlloc(allocator: std.mem.Allocator, id: i64, session_id
 fn writeMcpConfig(json: *std.json.Stringify, connection: ?mcp.HttpConnection) !void {
     const endpoint = connection orelse return;
     try json.objectField("config");
+    if (mcp.turnCallerToken()) |token| {
+        // A companion turn proves who calls the Verde tools (contract R6).
+        try json.write(.{ .mcpServers = .{ .verde = .{
+            .transport = "streamableHttp",
+            .url = endpoint.url,
+            .headers = .{ .Authorization = endpoint.authorization, .@"X-Verde-MCP-Client" = "muse", .@"X-Verde-MCP-Managed" = "1", .@"X-Verde-Caller" = token },
+            .mode = "required",
+        } } });
+        return;
+    }
     try json.write(.{ .mcpServers = .{ .verde = .{
         .transport = "streamableHttp",
         .url = endpoint.url,

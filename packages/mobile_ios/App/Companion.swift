@@ -18,7 +18,6 @@ import Foundation
 extension CompanionLook: CaseIterable, Identifiable {
     static var allCases: [CompanionLook] { [.cubby, .sprout, .moss, .wren, .cap, .bloom, .bolt, .leo, .pup] }
     var id: String { rawValue }
-    init(wire: String) { self = CompanionLook(rawValue: wire) ?? .cubby }
     var label: String {
         switch self {
         case .cubby: return "Cubby"
@@ -32,18 +31,7 @@ extension CompanionLook: CaseIterable, Identifiable {
         case .pup: return "Pup"
         }
     }
-    /// The theme role a pinned `#rrggbb` color replaces: the one the look is mostly painted from.
-    var keyRole: CompanionKeyRole {
-        switch self {
-        case .cubby, .sprout, .moss, .wren: return .accent
-        case .cap: return .danger
-        case .bloom, .bolt, .leo, .pup: return .warning
-        }
-    }
 }
-
-/// Cubby's shapes (Cubby look only).
-typealias CubbyShape = CompanionShape
 
 /// The wire name `house` is labelled Pentagon.
 extension CompanionShape: CaseIterable, Identifiable {
@@ -51,37 +39,7 @@ extension CompanionShape: CaseIterable, Identifiable {
         [.cube, .circle, .blob, .square, .sparkle, .clover, .heart, .flower, .drop, .pill, .triangle, .house, .cog, .hexagon]
     }
     var id: String { rawValue }
-    init(wire: String) { self = CompanionShape(rawValue: wire) ?? .cube }
     var label: String { self == .house ? "Pentagon" : rawValue.prefix(1).uppercased() + rawValue.dropFirst() }
-}
-
-/// `auto` follows the theme (default), `original` pins Verde Legacy's palette, a hex pins the look's key color.
-enum CompanionColorChoice: Hashable {
-    case auto, original, hex(String)
-
-    /// Unknown or malformed values render as `auto`; hex is normalized to lowercase `#rrggbb`.
-    init(wire: String) {
-        let value = wire.trimmingCharacters(in: .whitespaces).lowercased()
-        if value == "original" { self = .original; return }
-        if value.count == 7, value.first == "#", value.dropFirst().allSatisfy({ $0.isHexDigit }) { self = .hex(value); return }
-        self = .auto
-    }
-    var wire: String {
-        switch self {
-        case .auto: return "auto"
-        case .original: return "original"
-        case .hex(let value): return value
-        }
-    }
-    /// What actually renders: with theme matching off, `auto` uses the original palette.
-    func effective(matchTheme: Bool) -> CompanionColorChoice { self == .auto && !matchTheme ? .original : self }
-    var label: String {
-        switch self {
-        case .auto: return "Auto"
-        case .original: return "Original"
-        case .hex(let value): return value
-        }
-    }
 }
 
 /// The 12 swatches of the Color tab, in order.
@@ -119,40 +77,6 @@ extension CompanionAutonomy: CaseIterable, Identifiable {
         case .autonomous: return "A reviewer approves routine work"
         }
     }
-}
-
-/// The six avatar states, and the art pose each draws (contract §3).
-enum CompanionAvatarState: String, CaseIterable {
-    case idle, thinking, working, waiting, blocked, done
-    var pose: CompanionPose {
-        switch self {
-        case .waiting: return .approval
-        case .blocked: return .paused
-        default: return .idle
-        }
-    }
-    var label: String {
-        switch self {
-        case .idle: return "Ready"
-        case .thinking: return "Thinking"
-        case .working: return "Working"
-        case .waiting: return "Needs you"
-        case .blocked: return "Paused"
-        case .done: return "Done"
-        }
-    }
-}
-
-/// The art's three poses.
-enum CompanionPose: Hashable { case idle, approval, paused }
-
-/// What the avatar draws: the look, Cubby's shape and the color choice.
-struct CompanionAppearance: Hashable {
-    var look: CompanionLook = .cubby
-    var shape: CubbyShape = .cube
-    var color: CompanionColorChoice = .auto
-    /// Shape only matters for Cubby; other looks always draw their own body.
-    var drawnShape: CubbyShape { look == .cubby ? shape : .cube }
 }
 
 /// Global companion appearance preferences (contract §5), stored locally.

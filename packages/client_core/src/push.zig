@@ -7,6 +7,7 @@
 const std = @import("std");
 const h = @import("host.zig");
 const seal = @import("headless").push_seal;
+const companion_model = @import("companion.zig");
 const rpc = h.rpc;
 const A = std.mem.Allocator;
 const V = std.json.Value;
@@ -64,6 +65,21 @@ pub const Notification = struct {
     /// Host-scoped `host_id:turn_id:kind`; also the in-app `notify` id.
     dedupe_key: ?[]const u8,
     duplicate: bool,
+    /// The companion the notification is about (its own thread, or a crew chat under it
+    /// when `crew`); null for ordinary chats. When present, `title` already names the
+    /// companion: show it as is.
+    companion: ?Companion = null,
+};
+
+/// Companion avatar data from the daemon's push payload (contract "Push addendum").
+/// Unknown look/shape/color values read as the defaults (`cubby`/`cube`/`auto`).
+pub const Companion = struct {
+    id: []const u8,
+    name: []const u8 = "",
+    look: companion_model.Look = companion_model.DEFAULT_LOOK,
+    shape: companion_model.Shape = companion_model.DEFAULT_SHAPE,
+    color: []const u8 = companion_model.DEFAULT_COLOR,
+    crew: bool = false,
 };
 
 /// Plaintext sealed by the daemon (A-14 `push.Payload`).
@@ -210,6 +226,7 @@ fn notification(a: A, host_id: []const u8, runtime_id: []const u8, plaintext: []
         .actions = try actions.toOwnedSlice(a),
         .dedupe_key = dedupe,
         .duplicate = duplicate,
+        .companion = try companionOf(a, plaintext),
     };
 }
 
@@ -239,6 +256,34 @@ fn percent(a: A, out: *std.ArrayList(u8), text: []const u8) E!void {
 }
 
 /// Collapse control characters and bound display text by code points.
+/// The payload's optional `companion` object; null when absent or without a usable id.
+fn companionOf(a: A, plaintext: []const u8) E!?Companion {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, a, plaintext, .{ .allocate = .alloc_always }) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return null;
+    };
+    if (value != .object) return null;
+    const v = value.object.get("companion") orelse return null;
+    if (v != .object) return null;
+    const id = str(v, "id");
+    if (id.len == 0 or id.len > MAX_ID) return null;
+    for (id) |c| if (c < 0x20 or c == 0x7f) return null;
+    const crew = v.object.get("crew");
+    return .{
+        .id = id,
+        .name = try clean(a, str(v, "name"), MAX_TITLE, false),
+        .look = companion_model.lookOf(str(v, "look")),
+        .shape = companion_model.shapeOf(str(v, "shape")),
+        .color = try companion_model.colorOf(a, str(v, "color")),
+        .crew = crew != null and crew.? == .bool and crew.?.bool,
+    };
+}
+
+fn str(v: std.json.Value, key: []const u8) []const u8 {
+    const field = v.object.get(key) orelse return "";
+    return if (field == .string) field.string else "";
+}
+
 fn clean(a: A, text: []const u8, max: usize, keep_newlines: bool) E![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var view = std.unicode.Utf8View.init(text) catch return error.InvalidArgument;

@@ -50,6 +50,8 @@ pub const Thread = struct {
     /// Wall ms of the newest turn activity this device saw (a send, tail progress, an end).
     activity_ms: ?i64 = null,
     focused: bool = false,
+    /// `chat_watch`: keep tailing this thread while another has focus (at most one).
+    watched: bool = false,
     send: ?Send = null,
     send_intent: ?[]const u8 = null,
     followup_intent: []const u8 = "",
@@ -401,7 +403,7 @@ fn uploadChunk(tx: *h.Transaction, i: usize) E!void {
 /// Chat intents use the host's rolling receipt deduplication before entering here.
 pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
     var owned = false;
-    inline for (.{ "focus", "thread_open", "thread_load_older", "history_search", "history_load_more", "draft_set", "composer_select", "send", "turn_cancel", "followup_submit", "followup_retry", "followup_pull_back", "followup_cancel", "approval_decide", "shell_prepare", "shell_confirm", "slash_search", "slash_run", "mention_search" }) |name| {
+    inline for (.{ "chat_watch", "focus", "thread_open", "thread_load_older", "history_search", "history_load_more", "draft_set", "composer_select", "send", "turn_cancel", "followup_submit", "followup_retry", "followup_pull_back", "followup_cancel", "approval_decide", "shell_prepare", "shell_confirm", "slash_search", "slash_run", "mention_search" }) |name| {
         if (eq(tag, name)) owned = true;
     }
     if (!owned) return false;
@@ -445,6 +447,14 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
         reject(tx, id, "stale_confirmation");
         return true;
     }
+    if (eq(tag, "chat_watch") and !p.yes(p.get(event, "on"))) {
+        // Stopping never needs the host; an unknown thread is already unwatched.
+        for (tx.state.chat.threads) |*t| if (eq(t.workspace_id, p.s(event, "workspace_id")) and eq(t.id, p.s(event, "thread_id"))) {
+            t.watched = false;
+        };
+        operation(tx, id, "succeeded", null);
+        return true;
+    }
     if (eq(tag, "focus")) for (tx.state.chat.threads) |*t| {
         t.focused = false;
     };
@@ -457,6 +467,24 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
         return true;
     };
     const t = &tx.state.chat.threads[i];
+    if (eq(tag, "chat_watch")) {
+        // One watched thread at a time, alongside whichever has focus; focus changes keep it.
+        for (tx.state.chat.threads, 0..) |*other, n| other.watched = n == i;
+        t.retry_at = 0;
+        if (!online(tx) or !scope(tx, "chat:read") or t.loading or t.rows.len > 0) {
+            operation(tx, id, "succeeded", null);
+            return true;
+        }
+        if (!t.loaded and t.storage_id == null) {
+            const storage_key = try key(tx, t);
+            const effect = try tx.emit("secure_store_get", .{ .key = storage_key });
+            try tx.track(.store_get, effect, storage_key);
+            t.storage_id = effect;
+        }
+        // The first page gives the streamed rows something to reconcile against.
+        try page(tx, i, false, id);
+        return true;
+    }
     if (eq(tag, "draft_set")) {
         const inputs = try tx.allocator().dupe(wire.AttachmentInput, try h.decode([]const wire.AttachmentInput, tx.allocator(), p.get(event, "attachments")));
         var draft_bytes: usize = 0;
@@ -810,7 +838,20 @@ fn messageRow(a: A, message: store.Message, fallback: []const u8, delivery: []co
     if (message.image) |image| if (images.len == 0) {
         try add(m.Attachment, a, &images, .{ .local_id = image.path, .name = baseName(image.path), .mime = image.mime, .byte_size = try decimal(a, image.byte_size), .reference = image.path, .status = "committed", .index = 0 });
     };
-    return .{ .message_id = if (message.message_id.len > 0) message.message_id else null, .id = if (message.message_id.len > 0) message.message_id else fallback, .role = message.role, .author = message.author, .body = message.body, .delivery = delivery, .created_at_ms = message.created_at_ms, .updated_at_ms = message.updated_at_ms, .attachments = images, .kind = if (message.tool_call_id != null) "tool" else "message", .tool = if (message.tool_call_id) |id| try toolView(a, id, message) else null };
+    return .{ .message_id = if (message.message_id.len > 0) message.message_id else null, .id = if (message.message_id.len > 0) message.message_id else fallback, .role = message.role, .author = message.author, .body = message.body, .delivery = delivery, .created_at_ms = message.created_at_ms, .updated_at_ms = message.updated_at_ms, .attachments = images, .kind = if (message.tool_call_id != null) "tool" else "message", .tool = if (message.tool_call_id) |id| try toolView(a, id, message) else null, .sender = if (message.sender) |s| senderFrom(s.kind, s.companion_id, s.name) else null };
+}
+/// R6 `sender` (`{kind, companion_id, name}`) on a stored message, steer event or the tail's
+/// `user_sender`; null when absent (a human row).
+const SentBy = struct { message_id: []const u8, sender: m.Sender };
+fn senderOf(v: V) ?m.Sender {
+    if (v != .object) return null;
+    return senderFrom(p.s(v, "kind"), p.s(v, "companion_id"), p.s(v, "name"));
+}
+/// As the daemon's `store.MessageSender`: `kind` defaults to `companion`; a sender naming
+/// no companion (no id and no name) is treated as absent.
+fn senderFrom(kind: []const u8, companion_id: []const u8, name: []const u8) ?m.Sender {
+    if (companion_id.len == 0 and name.len == 0) return null;
+    return .{ .kind = if (kind.len > 0) kind else "companion", .companion_id = companion_id, .name = name };
 }
 /// The file name of a host path (POSIX or Windows separators); the full path stays in `reference`.
 fn baseName(path: []const u8) []const u8 {
@@ -957,13 +998,28 @@ fn receiveTail(tx: *h.Transaction, i: usize, result: V) E!void {
     for (t.overlay) |r| if (eq(r.role, "user")) {
         try add(m.Row, tx.allocator(), &overlay, r);
     };
+    const user_sender = senderOf(p.get(result, "user_sender"));
     if (overlay.len == 0 and p.get(result, "user_prompt") == .string) {
-        try add(m.Row, tx.allocator(), &overlay, .{ .id = p.s(result, "user_message_id"), .role = "user", .body = p.s(result, "user_prompt"), .delivery = "streaming" });
-    }
+        try add(m.Row, tx.allocator(), &overlay, .{ .id = p.s(result, "user_message_id"), .role = "user", .body = p.s(result, "user_prompt"), .delivery = "streaming", .sender = user_sender });
+    } else if (user_sender != null) for (@constCast(overlay)) |*r| if (eq(r.id, p.s(result, "user_message_id"))) {
+        r.sender = user_sender;
+    };
     const output = apply.apply(tx.allocator(), t.events, .{ .streaming = !terminal(status), .status = if (eq(status, "failed")) .failed else if (eq(status, "aborted") or eq(status, "interrupted")) .aborted else .completed, .provider = t.saved.selection.provider orelse t.metadata.provider, .reply_text = p.s(result, "result_reply_text"), .failure_message = if (p.get(result, "error_message") == .string) p.s(result, "error_message") else null }) catch |e| return h.mapError(e);
+    // Steer (and message) events carry their sender; the applied rows keep the event's message_id.
+    var senders: []const SentBy = &.{};
+    for (t.events) |event| if (eq(event.kind, "steer") or eq(event.kind, "message")) {
+        const decoded = h.parse(tx.allocator(), event.payload_json) catch continue;
+        const sender = senderOf(p.get(decoded, "sender")) orelse continue;
+        const message_id = p.s(decoded, "message_id");
+        if (message_id.len > 0) try add(SentBy, tx.allocator(), &senders, .{ .message_id = message_id, .sender = sender });
+    };
     for (output, 0..) |message, index| {
         const id = try std.fmt.allocPrint(tx.allocator(), "turn:{s}:msg:{d}", .{ t.turn.?.turn_id, index + 1 });
-        try add(m.Row, tx.allocator(), &overlay, try messageRow(tx.allocator(), message, id, "streaming"));
+        var row = try messageRow(tx.allocator(), message, id, "streaming");
+        for (senders) |s| if (eq(s.message_id, message.message_id)) {
+            row.sender = s.sender;
+        };
+        try add(m.Row, tx.allocator(), &overlay, row);
     }
     t.overlay = overlay;
     t.@"error" = null;
@@ -1383,7 +1439,10 @@ pub fn pump(tx: *h.Transaction) E!void {
             }
         }
         if (t.retry_at > (tx.state.now_ms orelse 0)) continue;
-        if (t.reconcile and !t.loading) try page(tx, i, false, "") else if (active(t) and (t.focused or t.saved.followup != null or t.send_intent != null) and !t.reconcile) try tail(tx, i);
+        const wanted = t.focused or t.saved.followup != null or t.send_intent != null or
+            // A watched thread's tail is the extra one; never let it crowd out the RPC queue.
+            (t.watched and tx.state.rpc.calls.len + tx.state.rpc.results.len + 8 < h.MAX_PENDING);
+        if (t.reconcile and !t.loading) try page(tx, i, false, "") else if (active(t) and wanted and !t.reconcile) try tail(tx, i);
     }
 }
 /// Receipts chat will still update (queued follow-up, send, unacked storage or
@@ -1470,7 +1529,11 @@ fn subagents(a: A, rows: []const m.Row) E![]const m.Subagent {
             .index = index,
         };
         if (entry.identity) |id| for (out.items) |*existing| if (existing.identity != null and eq(existing.identity.?, id)) {
+            // A resumed agent's newer card can lack the launch input; keep the
+            // title its earlier card already resolved.
+            const title = if (eq(entry.item.title, untitled_subagent)) existing.item.title else entry.item.title;
             existing.* = entry;
+            existing.item.title = title;
             continue :next;
         };
         try out.append(a, entry);
@@ -1503,6 +1566,7 @@ fn subagentStatus(tool_status: []const u8) []const u8 {
     if (eq(tool_status, "cancelled")) return "aborted";
     return "unknown";
 }
+const untitled_subagent = "Subagent";
 /// Desktop `parseSubagentConversation` title: the input's description, else a tool title that is
 /// not just the tool's name, else the prompt's (or body's) first line.
 fn subagentTitle(a: A, body: []const u8) E![]const u8 {
@@ -1519,13 +1583,21 @@ fn subagentTitle(a: A, body: []const u8) E![]const u8 {
         title = p.s(parsed, "description");
     }
     if (title.len == 0 and tool.len > 0 and !@import("headless").provider_types.isSubagentToolName(tool)) title = tool;
-    if (title.len == 0) title = firstLine(if (prompt.len > 0) prompt else body);
+    // The streamed child transcript is never a title: a card holding only
+    // `Transcript:` (an agent resumed from an earlier turn) would get its header.
+    if (title.len == 0) title = firstLine(if (prompt.len > 0) prompt else withoutTranscript(body));
     title = firstLine(title);
-    if (title.len == 0) return "Subagent";
+    if (title.len == 0) return untitled_subagent;
     // One line for a list row; cut on a UTF-8 boundary.
     var end = @min(title.len, 200);
     while (end < title.len and end > 0 and (title[end] & 0xC0) == 0x80) end -= 1;
     return title[0..end];
+}
+/// Desktop `toolBodyWithoutTranscript`: the body before its trailing `Transcript:` section.
+fn withoutTranscript(body: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, body, "Transcript:\n")) return "";
+    const end = std.mem.indexOf(u8, body, "\n\nTranscript:\n") orelse return body;
+    return body[0..end];
 }
 fn firstLine(text: []const u8) []const u8 {
     var lines = std.mem.splitScalar(u8, text, '\n');

@@ -257,6 +257,8 @@ actor CoreHost {
              // Companions and crew: e.g. a duplicate name or an out-of-budget refresh.
              .companion_refresh, .companion_create, .companion_update, .companion_delete, .companion_set_active,
              .companion_new_conversation, .companion_crew_refresh,
+             // Keeping the companion's chat live beside the focused one: a rejection only means no extra tail.
+             .chat_watch,
              // Scheduled tasks: e.g. a malformed target or repeat.
              .schedule_refresh, .schedule_create, .schedule_update, .schedule_delete, .schedule_run: return true
         default: return false

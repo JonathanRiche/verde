@@ -235,7 +235,17 @@ internal fun TranscriptScreen(
     var agentsOpen by remember(model) { mutableStateOf(false) }
     var agentsKeyboardEntered by remember(model) { mutableStateOf(false) }
     val agentsInputMode = androidx.compose.ui.platform.LocalInputModeManager.current
-    val wideAgents = tier.wide
+    // The side panel only beside a chat that keeps its minimum width; otherwise it is a sheet. A panel
+    // the window can no longer fit (e.g. the companion opened beside this chat) closes, and comes back
+    // when the room does.
+    var paneWidthDp by remember { mutableStateOf<Float?>(null) }
+    val roomy = paneWidthDp?.let(::agentsPanelFits) ?: true
+    var agentsSqueezed by remember(model) { mutableStateOf(false) }
+    LaunchedEffect(roomy, tier.wide) {
+        if (!roomy && agentsOpen && tier.wide) { agentsOpen = false; agentsSqueezed = true }
+        else if (roomy && agentsSqueezed) { agentsSqueezed = false; agentsOpen = true }
+    }
+    val wideAgents = tier.wide && roomy
     val setAgentsPanelVisible = LocalAgentsPanelVisible.current
     DisposableEffect(agentsOpen, wideAgents) {
         setAgentsPanelVisible(agentsOpen && wideAgents)
@@ -257,7 +267,8 @@ internal fun TranscriptScreen(
     }
     val tabletop = rememberTabletopHinge()
     val columnBounds = remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
-    Box(Modifier.fillMaxSize().onPreviewKeyEvent { event ->
+    val transcriptDensity = LocalDensity.current
+    Box(Modifier.fillMaxSize().onSizeChanged { paneWidthDp = with(transcriptDensity) { it.width.toDp().value } }.onPreviewKeyEvent { event ->
         if (!agentsOpen || !wideAgents || event.type != androidx.compose.ui.input.key.KeyEventType.KeyDown) false
         else when (event.key) {
             androidx.compose.ui.input.key.Key.Escape -> { agentsOpen = false; true }
@@ -270,7 +281,7 @@ internal fun TranscriptScreen(
             else -> false
         }
     }) {
-    Column(Modifier.fillMaxSize().padding(end = if (agentsOpen && wideAgents) 300.dp else 0.dp).then(if (tabletop != null) Modifier.onGloballyPositioned { columnBounds.value = it.boundsInWindow() } else Modifier)) {
+    Column(Modifier.fillMaxSize().padding(end = if (agentsOpen && wideAgents) AGENTS_PANEL_WIDTH_DP.dp else 0.dp).then(if (tabletop != null) Modifier.onGloballyPositioned { columnBounds.value = it.boundsInWindow() } else Modifier)) {
         Box(Modifier.focusRequester(headerEntry).keyboardRegion(composerFocus)) {
         VerdeTopBar(
             title = {
@@ -405,7 +416,7 @@ internal fun TranscriptScreen(
         val provider = state.thread?.thread?.provider
         if (wideAgents) {
             androidx.activity.compose.BackHandler { agentsOpen = false }
-            Surface(Modifier.align(Alignment.CenterEnd).width(300.dp).fillMaxHeight(), color = VerdeColors.Panel) {
+            Surface(Modifier.align(Alignment.CenterEnd).width(AGENTS_PANEL_WIDTH_DP.dp).fillMaxHeight(), color = VerdeColors.Panel) {
                 AgentsPanel(state.thread?.orchestration, { agentsOpen = false }, openAgent, workspaceLabels, entryFocus = agentsFocus,
                     provider = provider, showSubagent = showSubagent)
             }
@@ -604,18 +615,21 @@ internal fun MessageRow(row: ChatRow, ctx: TranscriptContext) {
     val rowFocus = remember { androidx.compose.ui.focus.FocusRequester() }
     var refocus by remember { mutableIntStateOf(0) }
     val dismissKeyboard = LocalDismissKeyboard.current
-    val mine = row.role == "user"
-    // Steers from an orchestrating parent agent show only its words, labelled as the parent.
+    // Steers from an orchestrating parent agent show only its words, labelled with who sent them (R6).
     val steer = remember(row.role, row.body) { parentSteerBody(row.role, row.body) }
+    val directory = LocalCompanionDirectory.current
+    val author = remember(row, directory) { messageAuthor(row, directory.byId, directory.byThread) }
+    val mine = author is MessageAuthor.Human
+    val agent = author is MessageAuthor.Companion || author is MessageAuthor.Agent
     val body = steer ?: row.body
     val colors = MaterialTheme.colorScheme
     // A7-4: Tab goes from the card to its own controls (Copy code, links) before the next row, and
     // the card's focus stop has a name.
-    val who = when { steer != null -> "Parent agent"; mine -> "You"; else -> row.author.ifEmpty { "Assistant" } }
+    val who = authorLabel(author, row.author.ifEmpty { "Assistant" })
     Box(Modifier.fillMaxWidth().then(rememberGroupTab(expanded = true)), contentAlignment = if (mine) Alignment.CenterEnd else Alignment.CenterStart) {
         Column(
             Modifier.fillMaxWidth()
-                .background(when { steer != null -> VerdeColors.Panel; mine -> VerdeColors.UserBubble; else -> VerdeColors.Assistant }, RoundedCornerShape(10.dp))
+                .background(when { agent -> VerdeColors.Panel; mine -> VerdeColors.UserBubble; else -> VerdeColors.Assistant }, RoundedCornerShape(10.dp))
                 .border(1.dp, if (mine) VerdeColors.UserBubble else VerdeColors.Border, RoundedCornerShape(10.dp))
                 // S29: a message is focusable and long-pressable, not an unnamed tap target (the
                 // transcript already puts the keyboard away on a tap).
@@ -627,9 +641,12 @@ internal fun MessageRow(row: ChatRow, ctx: TranscriptContext) {
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (!mine) ProviderGlyph(row.author, Modifier.size(16.dp))
-                Text(when { steer != null -> "Parent agent"; mine -> "You"; else -> row.author.ifEmpty { "Assistant" } },
-                    style = MaterialTheme.typography.labelMedium, color = if (steer != null) colors.primary else colors.onSurfaceVariant)
+                when (author) {
+                    is MessageAuthor.Companion -> author.avatar?.let { CompanionAvatar(it, CompanionState.Idle, size = 18.dp, badges = false, still = true) }
+                    is MessageAuthor.Human -> Unit
+                    else -> ProviderGlyph(row.author, Modifier.size(16.dp))
+                }
+                Text(who, style = MaterialTheme.typography.labelMedium, color = if (agent) colors.primary else colors.onSurfaceVariant)
                 deliveryLabel(row.delivery)?.let {
                     Text(it, style = MaterialTheme.typography.labelSmall, color = if (row.delivery == "failed") colors.error else colors.outline)
                 }
@@ -822,11 +839,13 @@ internal fun WorkingRow(item: TranscriptItem.Working, ctx: TranscriptContext) {
         // S13: waiting on the user is amber (dot and text); working is the accent.
         val tint = if (item.waitingApproval && !item.turn.stop_pending) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary
         StatusPip(tint, active = true, size = 8.dp, command = true)
-        Text(workingLabel(item, elapsed), style = MaterialTheme.typography.labelMedium, color = tint)
+        Text(workingLabel(item, elapsed), style = MaterialTheme.typography.labelMedium, color = tint, maxLines = 1,
+            overflow = TextOverflow.Ellipsis, modifier = Modifier.testTag(WORKING_ROW_TEXT))
     }
 }
 
 internal const val STOP_BAR = "stop-bar"
+internal const val WORKING_ROW_TEXT = "working-row-text"
 
 /** Default bottom slot until D-08's composer: a Stop button bound to the core's active turn. */
 @Composable

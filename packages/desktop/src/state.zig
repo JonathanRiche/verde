@@ -13478,7 +13478,14 @@ pub const AppState = struct {
             // Streaming deltas are this turn's answer-in-progress, so the
             // Result region updates live rather than after completion.
             frame.answer.set(revealed);
-            appendCompanionActivity(frame, "streaming", "Sprout", revealed, .streaming, base_sequence + @as(i64, @intCast(send_state.pending_events.items.len)));
+            // The row keeps the newest text past its capacity, so a long reply
+            // keeps growing (reveal steps update it in place, see
+            // `syncCompanionFrameForThread`).
+            var item: companion_controller.ActivityItem = .{ .kind = .streaming, .sequence = base_sequence + @as(i64, @intCast(send_state.pending_events.items.len)) };
+            item.identity.set("streaming");
+            item.author.set("Sprout");
+            item.body.setTail(revealed);
+            frame.appendActivity(item);
         }
     }
 
@@ -14148,12 +14155,26 @@ pub const AppState = struct {
             self.requestThreadTranscriptSuffix(@constCast(project), @constCast(thread));
         }
         const send_state = thread.send_state;
-        if (!send_state.mutex.tryLock()) return;
+        if (!send_state.mutex.tryLock()) {
+            // A worker holds the turn; catch up on the next frame.
+            self.markDirty();
+            return;
+        }
         defer send_state.mutex.unlock();
         // Runs on every input event and frame: an unchanged thread keeps the
-        // frame it already has instead of rebuilding and copying it.
+        // frame it already has instead of rebuilding and copying it. A reveal
+        // step changes only the streamed text, so it updates the streaming
+        // row in place (and only while the panel shows it).
         const signature = self.companionFrameSignature(project, thread, send_state);
-        if (signature == self.companion_controller.projection_signature) return;
+        const stream_key = companionStreamKey(send_state);
+        if (signature == self.companion_controller.projection_signature) {
+            if (stream_key == self.companion_controller.stream_signature) return;
+            if (self.companion_controller.visibility != .sidecar_open) return;
+            if (self.companion_controller.updateStreamingText(send_state.streamRevealedText())) {
+                self.companion_controller.stream_signature = stream_key;
+                return;
+            }
+        }
 
         var frame: companion_controller.Frame = .{ .has_thread = true };
         _ = frame.setOwner(project.id, thread.local_thread_id);
@@ -14178,6 +14199,15 @@ pub const AppState = struct {
         frame.sortOperations();
         self.companion_controller.setFrame(frame);
         self.companion_controller.projection_signature = signature;
+        self.companion_controller.stream_signature = stream_key;
+    }
+
+    /// What a reveal step changes: the revealed span of the streamed text.
+    fn companionStreamKey(send_state: *const SendState) u64 {
+        var hasher = std.hash.Wyhash.init(0x7374_7265);
+        for ([_]u64{ send_state.reveal_len, send_state.reveal_hold, send_state.partial_text.items.len, @intFromPtr(send_state.partial_text.items.ptr) }) |value| hasher.update(std.mem.asBytes(&value));
+        const key = hasher.final();
+        return if (key == 0) 1 else key;
     }
 
     /// Fingerprint of everything `syncCompanionFrameForThread` reads. Rows are
@@ -14214,10 +14244,9 @@ pub const AppState = struct {
             if (index + 4 >= messages.len) fold.hasher.update(message.body);
         }
         fold.int(@intFromEnum(send_state.status));
-        fold.int(send_state.ui_revision);
-        fold.int(send_state.reveal_len);
-        fold.int(send_state.reveal_hold);
-        fold.int(send_state.partial_text.items.len);
+        // The streamed text itself is `companionStreamKey` (reveal steps
+        // update in place); only whether there is any is structural.
+        fold.int(@intFromBool(send_state.streamRevealedText().len > 0));
         fold.int(send_state.pending_events.items.len);
         for (send_state.pending_events.items) |event| {
             fold.slice(event.body);

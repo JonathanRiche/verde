@@ -490,3 +490,39 @@ test "one chat classifier: needs you > running > failed > unread > idle, each ch
     try eql("blocked", p.s(needs[1], "kind"));
     try eql("needs_you", try chatState(&f, "workspaces", "t2"));
 }
+
+test "push open passes the companion avatar through and degrades unknown values" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const device = try seal.KeyPair.generateDeterministic(hex("5555555555555555555555555555555555555555555555555555555555555555"));
+    const keys = [_]push.OpenKey{.{ .host_id = "home", .record_base64 = try record(a, device, runtime_id) }};
+    const Case = struct { companion: ?[]const u8, expect_id: ?[]const u8 = null, look: []const u8 = "cubby", shape: []const u8 = "cube", color: []const u8 = "auto", crew: bool = false };
+    const cases = [_]Case{
+        .{ .companion = "{\"id\":\"cmp_a\",\"name\":\"Juniper\",\"look\":\"wren\",\"shape\":\"heart\",\"color\":\"#AABBCC\",\"crew\":true}", .expect_id = "cmp_a", .look = "wren", .shape = "heart", .color = "#aabbcc", .crew = true },
+        .{ .companion = "{\"id\":\"cmp_b\",\"name\":\"Moss\",\"look\":\"dragon\",\"shape\":7,\"color\":\"purple\",\"crew\":\"yes\"}", .expect_id = "cmp_b" },
+        .{ .companion = "{\"name\":\"No id\"}" },
+        .{ .companion = "\"cmp_c\"" },
+        .{ .companion = null },
+    };
+    for (cases) |case| {
+        const payload = if (case.companion) |c|
+            try std.fmt.allocPrint(a, "{{\"runtime_id\":\"{s}\",\"workspace_id\":\"verde-companions\",\"thread_id\":\"t1\",\"turn_id\":\"turn-9\",\"kind\":\"completed\",\"title\":\"Juniper · Fix CI\",\"snippet\":\"done\",\"companion\":{s}}}", .{ runtime_id, c })
+        else
+            try daemonPayload(a, "completed", runtime_id, "done");
+        const model = try push.open(a, try request(a, try seal.seal(a, std.testing.io, device.public_key, payload), &keys, &.{}));
+        try expect(model.opened);
+        if (case.expect_id) |id| {
+            const c = model.companion.?;
+            try eql(id, c.id);
+            try eql(case.look, @tagName(c.look));
+            try eql(case.shape, @tagName(c.shape));
+            try eql(case.color, c.color);
+            try expect(c.crew == case.crew);
+            // The daemon's title is shown as is.
+            try eql("Juniper · Fix CI", model.title);
+        } else try expect(model.companion == null);
+    }
+    // The generic (unopened) model never carries one.
+    try expect(push.generic("no_key").companion == null);
+}

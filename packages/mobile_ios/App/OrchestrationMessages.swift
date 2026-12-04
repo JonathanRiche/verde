@@ -122,16 +122,64 @@ private func unwrapChildReply(_ body: ArraySlice<UInt8>) -> String {
     return inner.replacingOccurrences(of: "<\\/child_reply>", with: "</child_reply>")
 }
 
-/// A parent agent's steer as delivered into the child chat (a user-role turn); only the
-/// parent's words are shown, labelled "Parent agent".
+/// An agent's steer as delivered into a chat: only its words are shown (R6: whatever the stored
+/// role; steers are stored as "system"), never the `<verde_parent_message>` fence or the
+/// "(Steering from…)" trailer after it.
 func parentSteerBody(role: String, body: String) -> String? {
-    guard role == "user", body.utf8.starts(with: steerOpen) else { return nil }
+    guard body.utf8.starts(with: steerOpen) else { return nil }
     let all = Array(body.utf8)
     guard let headerEnd = find(all[...], steerHeaderEnd, from: steerOpen.count) else { return nil }
     let innerStart = headerEnd + steerHeaderEnd.count
     guard let innerEnd = findLast(all[...], steerClose) else { return nil }
     if innerEnd < innerStart { return "" }
     return text(all[innerStart..<innerEnd])
+}
+
+/// The `from_thread` of a fenced steer: the steering agent's own thread.
+func steerFromThread(_ body: String) -> String? {
+    guard body.utf8.starts(with: steerOpen) else { return nil }
+    let all = Array(body.utf8)
+    guard let headerEnd = find(all[...], steerHeaderEnd, from: steerOpen.count) else { return nil }
+    let id = text(all[steerOpen.count..<headerEnd])
+    return id.isEmpty ? nil : id
+}
+
+/// Who a row speaks for (R6). A fenced steer always comes from an agent: its companion `sender`,
+/// else the companion whose thread is its `from_thread`, else an unnamed agent. Unfenced user rows
+/// are the human's ("You"), unless a companion `sender` sent them.
+enum RowSpeaker: Equatable {
+    case you
+    case companion(id: String, name: String)
+    case agent
+    case assistant
+}
+
+struct RowAttribution: Equatable {
+    var speaker: RowSpeaker
+    /// A steer (fenced, or stored under a `:steer:` message id).
+    var steered: Bool
+    /// The text to show and copy.
+    var shown: String
+}
+
+/// `companions` are (id, name, thread id) from the roster, for the current name and `from_thread`.
+func rowAttribution(role: String, body: String, rowID: String, messageID: String?, senderKind: String?, senderID: String?,
+                    senderName: String?, companions: [(id: String, name: String, thread: String)]) -> RowAttribution {
+    let fenced = parentSteerBody(role: role, body: body)
+    let steered = fenced != nil || rowID.contains(":steer:") || (messageID ?? "").contains(":steer:")
+    let shown = fenced ?? body
+    if senderKind == "companion", let id = senderID {
+        // The roster's current name, falling back to the stored one.
+        let name = companions.first { $0.id == id }?.name ?? senderName ?? ""
+        return RowAttribution(speaker: .companion(id: id, name: name.isEmpty ? "Companion" : name), steered: steered, shown: shown)
+    }
+    if fenced != nil {
+        if let from = steerFromThread(body), let match = companions.first(where: { $0.thread == from }) {
+            return RowAttribution(speaker: .companion(id: match.id, name: match.name), steered: true, shown: shown)
+        }
+        return RowAttribution(speaker: .agent, steered: true, shown: shown)
+    }
+    return RowAttribution(speaker: role == "user" || steered ? .you : .assistant, steered: steered, shown: shown)
 }
 
 /// The text a transcript row displays (and copies): the unwrapped reply (batched replies joined

@@ -525,6 +525,36 @@ extension ChatBackgroundTask {
     }
 }
 
+struct ChatSender: Codable {
+    var `kind`: String
+    var `companion_id`: String = ""
+    var `name`: String = ""
+}
+
+extension ChatSender {
+    private enum CodingKeys: String, CodingKey {
+        case `kind`
+        case `companion_id`
+        case `name`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`kind` = try c.decode(String.self, forKey: .`kind`)
+        if !c.contains(.`companion_id`) { self.`companion_id` = "" } else {
+        self.`companion_id` = try c.decode(String.self, forKey: .`companion_id`)
+        }
+        if !c.contains(.`name`) { self.`name` = "" } else {
+        self.`name` = try c.decode(String.self, forKey: .`name`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`kind`, forKey: .`kind`)
+        try c.encode(self.`companion_id`, forKey: .`companion_id`)
+        try c.encode(self.`name`, forKey: .`name`)
+    }
+}
+
 struct ChatRow: Codable {
     var `id`: String
     var `role`: String
@@ -538,6 +568,7 @@ struct ChatRow: Codable {
     var `message_id`: String? = nil
     var `background`: ChatBackground? = nil
     var `updated_at_ms`: Int64? = nil
+    var `sender`: ChatSender? = nil
 }
 
 extension ChatRow {
@@ -554,6 +585,7 @@ extension ChatRow {
         case `message_id`
         case `background`
         case `updated_at_ms`
+        case `sender`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -587,6 +619,9 @@ extension ChatRow {
         if !c.contains(.`updated_at_ms`) { self.`updated_at_ms` = nil } else {
         self.`updated_at_ms` = try c.decodeIfPresent(Int64.self, forKey: .`updated_at_ms`)
         }
+        if !c.contains(.`sender`) { self.`sender` = nil } else {
+        self.`sender` = try c.decodeIfPresent(ChatSender.self, forKey: .`sender`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -602,6 +637,7 @@ extension ChatRow {
         try c.encode(self.`message_id`, forKey: .`message_id`)
         try c.encode(self.`background`, forKey: .`background`)
         try c.encode(self.`updated_at_ms`, forKey: .`updated_at_ms`)
+        try c.encode(self.`sender`, forKey: .`sender`)
     }
 }
 
@@ -1843,6 +1879,7 @@ enum Event: Codable {
     case `pair`(EventPair)
     case `trust_decision`(EventTrustDecision)
     case `retry_connection`(EventRetryConnection)
+    case `chat_watch`(EventChatWatch)
     case `focus`(EventFocus)
     case `history_search`(EventHistorySearch)
     case `history_load_more`(EventHistoryLoadMore)
@@ -1957,6 +1994,7 @@ enum Event: Codable {
         case "pair": self = .`pair`(try EventPair(from: decoder))
         case "trust_decision": self = .`trust_decision`(try EventTrustDecision(from: decoder))
         case "retry_connection": self = .`retry_connection`(try EventRetryConnection(from: decoder))
+        case "chat_watch": self = .`chat_watch`(try EventChatWatch(from: decoder))
         case "focus": self = .`focus`(try EventFocus(from: decoder))
         case "history_search": self = .`history_search`(try EventHistorySearch(from: decoder))
         case "history_load_more": self = .`history_load_more`(try EventHistoryLoadMore(from: decoder))
@@ -2072,6 +2110,7 @@ enum Event: Codable {
         case .`pair`(let value): try value.encode(to: encoder)
         case .`trust_decision`(let value): try value.encode(to: encoder)
         case .`retry_connection`(let value): try value.encode(to: encoder)
+        case .`chat_watch`(let value): try value.encode(to: encoder)
         case .`focus`(let value): try value.encode(to: encoder)
         case .`history_search`(let value): try value.encode(to: encoder)
         case .`history_load_more`(let value): try value.encode(to: encoder)
@@ -2999,6 +3038,52 @@ extension EventRetryConnection {
         try c.encode(self.`intent_id`, forKey: .`intent_id`)
         var tag = encoder.container(keyedBy: ModelDiscriminator.self)
         try tag.encode("retry_connection", forKey: .type)
+    }
+}
+
+struct EventChatWatch: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `workspace_id`: String
+    var `thread_id`: String
+    var `on`: Bool
+}
+
+extension EventChatWatch {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `workspace_id`
+        case `thread_id`
+        case `on`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
+        self.`thread_id` = try c.decode(String.self, forKey: .`thread_id`)
+        self.`on` = try c.decode(Bool.self, forKey: .`on`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`thread_id`, forKey: .`thread_id`)
+        try c.encode(self.`on`, forKey: .`on`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("chat_watch", forKey: .type)
     }
 }
 
@@ -9207,6 +9292,54 @@ extension PushOpenRequest {
     }
 }
 
+struct PushCompanion: Codable {
+    var `id`: String
+    var `name`: String = ""
+    var `look`: CompanionLook = .`cubby`
+    var `shape`: CompanionShape = .`cube`
+    var `color`: String = "auto"
+    var `crew`: Bool = false
+}
+
+extension PushCompanion {
+    private enum CodingKeys: String, CodingKey {
+        case `id`
+        case `name`
+        case `look`
+        case `shape`
+        case `color`
+        case `crew`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`id` = try c.decode(String.self, forKey: .`id`)
+        if !c.contains(.`name`) { self.`name` = "" } else {
+        self.`name` = try c.decode(String.self, forKey: .`name`)
+        }
+        if !c.contains(.`look`) { self.`look` = .`cubby` } else {
+        self.`look` = try c.decode(CompanionLook.self, forKey: .`look`)
+        }
+        if !c.contains(.`shape`) { self.`shape` = .`cube` } else {
+        self.`shape` = try c.decode(CompanionShape.self, forKey: .`shape`)
+        }
+        if !c.contains(.`color`) { self.`color` = "auto" } else {
+        self.`color` = try c.decode(String.self, forKey: .`color`)
+        }
+        if !c.contains(.`crew`) { self.`crew` = false } else {
+        self.`crew` = try c.decode(Bool.self, forKey: .`crew`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`id`, forKey: .`id`)
+        try c.encode(self.`name`, forKey: .`name`)
+        try c.encode(self.`look`, forKey: .`look`)
+        try c.encode(self.`shape`, forKey: .`shape`)
+        try c.encode(self.`color`, forKey: .`color`)
+        try c.encode(self.`crew`, forKey: .`crew`)
+    }
+}
+
 struct PushNotification: Codable {
     var `api_version`: UInt32
     var `opened`: Bool
@@ -9225,6 +9358,7 @@ struct PushNotification: Codable {
     var `actions`: [String]
     var `dedupe_key`: String?
     var `duplicate`: Bool
+    var `companion`: PushCompanion? = nil
 }
 
 extension PushNotification {
@@ -9246,6 +9380,7 @@ extension PushNotification {
         case `actions`
         case `dedupe_key`
         case `duplicate`
+        case `companion`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -9266,6 +9401,9 @@ extension PushNotification {
         self.`actions` = try c.decode([String].self, forKey: .`actions`)
         self.`dedupe_key` = try c.decodeIfPresent(String.self, forKey: .`dedupe_key`)
         self.`duplicate` = try c.decode(Bool.self, forKey: .`duplicate`)
+        if !c.contains(.`companion`) { self.`companion` = nil } else {
+        self.`companion` = try c.decodeIfPresent(PushCompanion.self, forKey: .`companion`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -9286,6 +9424,7 @@ extension PushNotification {
         try c.encode(self.`actions`, forKey: .`actions`)
         try c.encode(self.`dedupe_key`, forKey: .`dedupe_key`)
         try c.encode(self.`duplicate`, forKey: .`duplicate`)
+        try c.encode(self.`companion`, forKey: .`companion`)
     }
 }
 

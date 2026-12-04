@@ -37,6 +37,51 @@ pub const HttpConnection = struct {
     }
 };
 
+/// The calling companion turn's caller token (contract R6), set by the
+/// daemon on the turn's worker thread before the provider starts. Providers
+/// that build per-session MCP configs (ACP, Muse) forward it as the
+/// `X-Verde-Caller` header or the stdio `VERDE_CALLER_TOKEN` variable.
+/// Never put it in a config shared by other threads' turns.
+threadlocal var turn_caller_token_buffer: [512]u8 = undefined;
+threadlocal var turn_caller_token_len: usize = 0;
+
+pub const CALLER_HEADER = "X-Verde-Caller";
+pub const CALLER_ENV = "VERDE_CALLER_TOKEN";
+
+pub fn setTurnCallerToken(token: ?[]const u8) void {
+    const value = token orelse {
+        turn_caller_token_len = 0;
+        return;
+    };
+    if (value.len > turn_caller_token_buffer.len) {
+        turn_caller_token_len = 0;
+        return;
+    }
+    @memcpy(turn_caller_token_buffer[0..value.len], value);
+    turn_caller_token_len = value.len;
+}
+
+pub fn turnCallerToken() ?[]const u8 {
+    return if (turn_caller_token_len == 0) null else turn_caller_token_buffer[0..turn_caller_token_len];
+}
+
+test "turn caller token is per thread and cleared on null" {
+    try std.testing.expect(turnCallerToken() == null);
+    setTurnCallerToken("vct1.a.b.c");
+    try std.testing.expectEqualStrings("vct1.a.b.c", turnCallerToken().?);
+    const Other = struct {
+        fn run(seen: *bool) void {
+            seen.* = turnCallerToken() != null;
+        }
+    };
+    var seen = true;
+    const thread = try std.Thread.spawn(.{}, Other.run, .{&seen});
+    thread.join();
+    try std.testing.expect(!seen);
+    setTurnCallerToken(null);
+    try std.testing.expect(turnCallerToken() == null);
+}
+
 /// Loads the daemon's authenticated loopback endpoint for provider-specific
 /// runtime injection. The registration marker remains the opt-in authority.
 pub fn loadEndpoint(allocator: std.mem.Allocator) !?Endpoint {

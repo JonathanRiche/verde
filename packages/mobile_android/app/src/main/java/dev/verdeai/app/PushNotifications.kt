@@ -165,7 +165,10 @@ internal class PushNotifier(private val context: Context) {
         val tag = NotificationTags.of(model)
         val id = NotificationTags.PUSH_ID
         // A companion's chat is titled with its name ("Juniper: …") when this process knows the roster.
+        // A companion push carries its final title ("Juniper" or "Juniper · Fix CI"): used as-is.
+        val fromCompanion = PushCompanions.of(model)
         val title = if (hideContent || !model.opened) "verde"
+            else if (fromCompanion != null) model.title.ifBlank { fromCompanion.title }
             else companionNotificationTitle(CompanionThreads.name(model.host_id, model.workspace_id, model.thread_id), model.title)
         val body = when {
             model.update_required -> "Update verde to read this notification."
@@ -200,6 +203,9 @@ internal class PushNotifier(private val context: Context) {
                 NotificationIntents.pending(context, intent(NotificationVerb.Reply), mutable = true))
                 .addRemoteInput(input).setAllowGeneratedReplies(false).setAuthenticationRequired(true).build())
         }
+        // A companion's push reads like a message from it (avatar, conversation shortcut); else unchanged.
+        if (!hideContent && model.opened && !model.update_required && fromCompanion != null)
+            applyCompanionStyle(context, builder, model, fromCompanion, body, intent(NotificationVerb.Open), title = title)
         return builder.build()
     }
 
@@ -285,7 +291,8 @@ internal object JniPushOpener : PushOpener {
         val status = IntArray(1)
         val bytes = try { Native.pushOpen(CoreJson.encodeToString(request).encodeToByteArray(), status) } catch (_: Throwable) { null }
         if (bytes == null || status[0] != 0) return null
-        return try { CoreJson.decodeFromString<PushNotification>(bytes.decodeToString()) } catch (_: Exception) { null }
+        val raw = bytes.decodeToString()
+        return try { CoreJson.decodeFromString<PushNotification>(raw).also { recordPushCompanion(it, raw) } } catch (_: Exception) { null }
     }
 }
 

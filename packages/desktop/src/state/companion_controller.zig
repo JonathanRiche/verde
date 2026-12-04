@@ -271,7 +271,64 @@ pub const BodyText = struct {
     pub fn slice(self: *const BodyText) []const u8 {
         return std.mem.sliceTo(self.storage[0..], 0);
     }
+
+    /// Lines a tail keeps at most, so the newest text stays inside the
+    /// panel's assistant line cap when wrapped.
+    pub const TAIL_MAX_LINES: usize = 48;
+
+    /// Keeps the end of `value` (a growing streamed reply), so the row keeps
+    /// changing past the capacity: "…" then the newest text, starting at a
+    /// line or UTF-8 boundary. Short values are stored whole.
+    pub fn setTail(self: *BodyText, value: []const u8) void {
+        const cap = self.storage.len - 1;
+        var newlines: usize = 0;
+        var line_start: usize = 0;
+        var index = value.len;
+        while (index > 0) {
+            index -= 1;
+            if (value[index] != '\n') continue;
+            newlines += 1;
+            if (newlines == TAIL_MAX_LINES) {
+                line_start = index + 1;
+                break;
+            }
+        }
+        if (value.len <= cap and line_start == 0) return self.set(value);
+        const marker = "…\n";
+        const room = cap - marker.len;
+        var start = @max(line_start, value.len -| room);
+        if (start > line_start) {
+            // Prefer a whole line when one starts early in the window.
+            if (std.mem.indexOfScalarPos(u8, value, start, '\n')) |newline| {
+                if (newline - start < room / 4) start = newline + 1;
+            }
+        }
+        while (start < value.len and (value[start] & 0xC0) == 0x80) start += 1;
+        const tail = value[start..];
+        @memcpy(self.storage[0..marker.len], marker);
+        @memcpy(self.storage[marker.len..][0..tail.len], tail);
+        self.storage[marker.len + tail.len] = 0;
+    }
 };
+
+test "a streaming row past 2048 bytes keeps its newest text and keeps growing" {
+    var body: BodyText = .{};
+    var reply: [6000]u8 = undefined;
+    for (&reply, 0..) |*byte, index| byte.* = if (index % 80 == 79) '\n' else 'a' + @as(u8, @intCast(index % 26));
+    body.setTail(reply[0..1000]);
+    try std.testing.expectEqualStrings(reply[0..1000], body.slice());
+    body.setTail(reply[0..4500]);
+    const first = body.slice();
+    try std.testing.expect(std.mem.startsWith(u8, first, "…\n"));
+    try std.testing.expect(std.mem.endsWith(u8, reply[0..4500], first["…\n".len..]));
+    try std.testing.expect(first.len <= BODY_TEXT_CAPACITY - 1);
+    // More text arrives: the row changes and still ends at the newest byte.
+    body.setTail(reply[0..6000]);
+    try std.testing.expect(std.mem.endsWith(u8, reply[0..6000], body.slice()["…\n".len..]));
+    try std.testing.expect(!std.mem.eql(u8, first, body.slice()));
+    // Wrapped lines stay inside the panel's cap.
+    try std.testing.expect(std.mem.count(u8, body.slice(), "\n") <= BodyText.TAIL_MAX_LINES);
+}
 
 /// Value-owned routing text. Unlike presentation text, assignment is all or
 /// nothing so a rendered frame can never route through a truncated key.
@@ -1217,6 +1274,9 @@ wrap_cache_clock: u64 = 0,
 /// Signature of the last projected companion frame; an unchanged thread
 /// skips the rebuild. 0 forces the next projection.
 projection_signature: u64 = 0,
+/// Revealed-stream key of the presented frame; reveal steps update the
+/// streaming row in place instead of rebuilding the frame.
+stream_signature: u64 = 0,
 /// Tail glide while a reply streams (see `easeConversationTail`).
 tail_glide_last_ms: i64 = 0,
 tail_gliding: bool = false,
@@ -1719,6 +1779,21 @@ pub fn visualState(self: *const Self) VisualState {
         .show_approval = self.needs_approval,
         .show_failure = self.has_failure,
     };
+}
+
+/// A reveal step: updates the streaming row (and the live answer) in place.
+/// False when the frame has no streaming row yet (the caller rebuilds).
+pub fn updateStreamingText(self: *Self, revealed: []const u8) bool {
+    if (revealed.len == 0) return false;
+    const frame = &self.presentation;
+    for (frame.activity[0..frame.activity_count]) |*item| {
+        if (item.kind != .streaming) continue;
+        item.body.setTail(revealed);
+        frame.partial_text.set(revealed);
+        frame.answer.set(revealed);
+        return true;
+    }
+    return false;
 }
 
 pub fn setFrame(self: *Self, frame: Frame) void {

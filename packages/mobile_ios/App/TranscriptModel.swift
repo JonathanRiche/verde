@@ -177,6 +177,8 @@ final class TranscriptModel: DiffRenderSource {
     @ObservationIgnored private var focused = false
     @ObservationIgnored private var focusIntent: String?
     @ObservationIgnored private var focusEpoch = -1
+    /// The ready epoch of the last focus taken back from another screen (one take-back per epoch).
+    @ObservationIgnored private var reclaimEpoch = -1
     @ObservationIgnored private var readyEpoch = 0
     @ObservationIgnored private var lastReady = false
     @ObservationIgnored private var lastGate: Gate?
@@ -195,11 +197,17 @@ final class TranscriptModel: DiffRenderSource {
     @ObservationIgnored private let diffCache = RenderLRU<RenderResult<DiffView>>(32)
     @ObservationIgnored private let indexCache = RenderLRU<RenderResult<DiffIndexView>>(16)
 
+    /// This thread is the companion chat the core keeps tailing (`chat_watch`): it streams without
+    /// focus, so it never takes focus back from another screen.
+    private var watchedHere: Bool { ChatWatchClaim.watched == workspaceID + "/" + threadID }
+
     private struct Gate: Equatable {
         var visible: Bool
         var ready: Bool
         var settling: Bool
         var failure: String?
+        /// Another screen's model holds the core's single focus while this one still thinks it has it.
+        var claimLost = false
     }
 
     init(browse: BrowseModel, workspaceID: String, threadID: String, unfocusDelay: TimeInterval = TranscriptModel.unfocusDelay,
@@ -399,7 +407,8 @@ final class TranscriptModel: DiffRenderSource {
 
         let b = browse.state
         let gate = Gate(visible: visible, ready: ready(b.host), settling: settling(b.host, network: b.networkAvailable),
-                        failure: failure(store.operations))
+                        failure: failure(store.operations),
+                        claimLost: focused && FocusClaim.owner != ObjectIdentifier(self) && !watchedHere)
         guard gate != lastGate else { return }
         lastGate = gate
         unfocusTask?.cancel()
@@ -412,6 +421,16 @@ final class TranscriptModel: DiffRenderSource {
             // a fresh ready edge so this can never loop.
             if !focused && !gate.settling { sendFocus(host) }
             else if focused && gate.failure != nil && readyEpoch > focusEpoch { sendFocus(host) }
+            else if shouldReclaimFocus(visible: gate.visible, focused: focused, claimLost: gate.claimLost,
+                                       released: FocusClaim.owner == nil, settling: gate.settling,
+                                       readyEpoch: readyEpoch, reclaimEpoch: reclaimEpoch) {
+                // Another screen took the core's focus (so this thread stopped tailing) while this one
+                // is still on screen. The companion's chat streams through `chat_watch` instead and never
+                // gets here; for any other chat take focus back: freely once the other screen let go,
+                // otherwise once per ready epoch so two visible screens never ping-pong.
+                reclaimEpoch = readyEpoch
+                sendFocus(host)
+            }
         } else if focused {
             let delay = UInt64(unfocusDelay * 1_000_000_000)
             let owner = ObjectIdentifier(self)
@@ -545,4 +564,12 @@ final class TranscriptModel: DiffRenderSource {
         guard selector.utf8.count <= limit, let data = try? await host.query(selector) else { return nil }
         return await decodeDetached(data, transform)
     }
+}
+
+/// Whether a visible transcript whose focus another screen took should take it back: never while
+/// settling; at once when the other screen released it; otherwise once per ready epoch.
+func shouldReclaimFocus(visible: Bool, focused: Bool, claimLost: Bool, released: Bool, settling: Bool,
+                        readyEpoch: Int, reclaimEpoch: Int) -> Bool {
+    guard visible, focused, claimLost, !settling else { return false }
+    return released || readyEpoch > reclaimEpoch
 }

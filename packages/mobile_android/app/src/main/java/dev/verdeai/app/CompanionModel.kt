@@ -196,6 +196,16 @@ internal fun brainPatch(entry: CompanionEntry, selection: ChatSelection): Compan
         effort = selection.effort?.takeIf { it.isNotEmpty() }, speed = selection.speed?.takeIf { it.isNotEmpty() }).against(entry)
 }
 
+/**
+ * The `chat_watch` to send when the watched companion thread goes from [previous] to [target]:
+ * watch the new one (the core replaces the old), unwatch when there's none, nothing when unchanged.
+ */
+internal fun watchChange(previous: Pair<String, String>?, target: Pair<String, String>?): Pair<Pair<String, String>, Boolean>? = when {
+    target == previous -> null
+    target != null -> target to true
+    else -> previous!! to false
+}
+
 /** "All workspaces" or "3 workspaces" (Works across). */
 internal fun scopeLabel(entry: CompanionEntry): String = when {
     entry.scope != CompanionScope.`selected` -> "All workspaces"
@@ -381,6 +391,8 @@ internal fun brainSwitchError(code: String?, name: String): String = when (code)
 internal fun companionNotificationTitle(name: String?, title: String): String {
     val who = name?.trim().orEmpty()
     if (who.isEmpty()) return title
+    // Already the companion's own title ("Juniper", "Juniper · Fix CI"): never "Juniper: Juniper".
+    if (title.trim().equals(who, ignoreCase = true) || title.trim().startsWith("$who \u00b7 ", ignoreCase = true)) return title.trim()
     return if (title.isBlank()) who else "$who: $title"
 }
 /**
@@ -659,6 +671,8 @@ internal class CompanionModel(
     private var session: CompanionSession? = null
     /** [session] as a flow, for the R2 panels (declared before `init`, which may set it at once). */
     private val sessionFlow = MutableStateFlow<CompanionSession?>(null)
+    /** The thread `chat_watch` keeps tailing (the active companion's). */
+    private var watching: Pair<String, String>? = null
     private var core: CoreHost? = null
     /** The Scheduled sheet is open: refresh on open and keep refreshing while it shows. */
     private val schedulesOpen = MutableStateFlow(false)
@@ -673,6 +687,7 @@ internal class CompanionModel(
 
     private suspend fun observe(id: String?) = coroutineScope {
         session = null
+        watching = null
         sessionFlow.value = null
         core = null
         planner = null
@@ -694,6 +709,13 @@ internal class CompanionModel(
             }
         }
         launch { host.failed.collect { failed -> if (failed) mutableState.update { it.copy(fatal = true) } } }
+        // `chat_watch`: the core keeps the active companion's thread tailing beside whatever chat has
+        // focus, so its replies (asks, routines, crew wakes) stream live; re-sent when it changes
+        // (another companion, a new conversation) and cleared when there is none.
+        launch {
+            mutableState.map { s -> s.active?.takeIf { it.thread_id.isNotEmpty() && it.workspace_id.isNotEmpty() }?.let { it.workspace_id to it.thread_id } }
+                .distinctUntilChanged().collect { target -> watch(host, target) }
+        }
         // The list is live through the core; poll it (and the crew) only while Verde is in the
         // foreground and the host is ready: slowly behind the bubble, faster with the sheet open.
         launch {
@@ -725,6 +747,15 @@ internal class CompanionModel(
                 }
             }
         }
+    }
+
+    private suspend fun watch(host: CoreHost, target: Pair<String, String>?) {
+        val (chat, on) = watchChange(watching, target) ?: return
+        watching = target
+        try {
+            host.send { n, w -> EventChatWatch(now_ms = n, wall_time_ms = w, intent_id = UUID.randomUUID().toString(),
+                workspace_id = chat.first, thread_id = chat.second, on = on) }
+        } catch (e: CancellationException) { throw e } catch (_: Exception) { }
     }
 
     private fun ready(state: BrowseState) = state.host?.phase == "ready" && state.host?.auth_state == "paired" && state.networkAvailable

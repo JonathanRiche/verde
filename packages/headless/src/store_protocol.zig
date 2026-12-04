@@ -322,6 +322,50 @@ pub const Message = struct {
     tool_call_status: ?[]const u8 = null,
     created_at_ms: ?i64 = null,
     updated_at_ms: ?i64 = null,
+    /// Who sent a non-human row (companions R6): a companion's proven tool
+    /// call. Absent for the user's own rows.
+    sender: ?MessageSender = null,
+
+    /// Same JSON as the default struct encoding, except that a null `sender`
+    /// is omitted, so message fingerprints from before R6 still match.
+    pub fn jsonStringify(self: Message, s: anytype) !void {
+        try s.beginObject();
+        inline for (std.meta.fields(Message)) |field| {
+            const value = @field(self, field.name);
+            const skip = if (comptime std.mem.eql(u8, field.name, "sender"))
+                value == null
+            else if (comptime @typeInfo(field.type) == .optional)
+                value == null and !s.options.emit_null_optional_fields
+            else
+                false;
+            if (!skip) {
+                try s.objectField(field.name);
+                try s.write(value);
+            }
+        }
+        try s.endObject();
+    }
+};
+
+test "message JSON omits a null sender and keeps the pre-R6 encoding" {
+    const allocator = std.testing.allocator;
+    const plain = try encode(allocator, Message{ .message_id = "m", .role = "user", .author = "You", .body = "hi" });
+    defer allocator.free(plain);
+    try std.testing.expectEqualStrings(
+        \\{"sort_index":0,"message_id":"m","role":"user","author":"You","body":"hi","images":[],"image":null,"tool_call_id":null,"tool_call_kind":null,"tool_call_status":null,"created_at_ms":null,"updated_at_ms":null}
+    , plain);
+    const sent = try encode(allocator, Message{ .message_id = "m", .role = "user", .author = "Juniper", .body = "hi", .sender = .{ .companion_id = "cmp_1", .name = "Juniper" } });
+    defer allocator.free(sent);
+    try std.testing.expect(std.mem.endsWith(u8, sent, ",\"sender\":{\"kind\":\"companion\",\"companion_id\":\"cmp_1\",\"name\":\"Juniper\"}}"));
+    const parsed = try std.json.parseFromSlice(Message, allocator, sent, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("cmp_1", parsed.value.sender.?.companion_id);
+}
+
+pub const MessageSender = struct {
+    kind: []const u8 = "companion",
+    companion_id: []const u8 = "",
+    name: []const u8 = "",
 };
 
 /// Thread activity is Unix seconds. Older CLI clients wrote milliseconds;

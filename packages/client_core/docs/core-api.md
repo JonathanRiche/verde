@@ -234,6 +234,7 @@ Optional values below may be null. These are new local names, not RPC names.
 | `retry_connection` | Retry a recoverable connection; cannot override identity/TLS rejection. |
 | `focus` | `workspace_id,thread_id,terminal_id` nullable; controls active reads, PTY pump and foreground attention suppression. |
 | `thread_open` / `thread_load_older` | `workspace_id,thread_id`; load first/next transcript page, one outstanding older-page request per thread. |
+| `chat_watch` | `workspace_id,thread_id,on`; `on:true` keeps this one thread tailing (every active turn, including daemon-started ones) alongside the focused thread, paging it in first if needed. Watching another thread replaces it. It survives focus changes and backgrounding (tails resume at their cursor), and is cleared by `on:false` (always succeeds) or sign-out. |
 | `history_search` / `history_load_more` | `query,workspace_id` / no extra fields; results live in `workspaces.history`, new query invalidates previous cursor. |
 | `draft_set` | `workspace_id,thread_id,text,attachments:[AttachmentInput]`; replace and persist local draft. |
 | `composer_select` | `workspace_id,thread_id,provider,model,effort,access,speed`; validate against available catalogs. |
@@ -331,7 +332,7 @@ Fields marked `?` mean nullable, not unspecified data.
 | `operations` | `{items:[Operation]}`: every retained receipt (up to 1280, oldest first; [host-skeleton.md](host-skeleton.md)). |
 | `home` | `{items:[Pane],loading,stale,incomplete_scopes:[string],error:Error?}`; attention/running order follows web projection, stable ID tie-break. |
 | `workspaces` | `{items:[Workspace],loading,stale,error:Error?,history:{query,items:[ThreadSummary],next_cursor:string?,loading,error:Error?}}` |
-| `thread:<id>` | `{thread:ThreadSummary,rows:[Row],page:{has_older,cursor:string?,loading},turn:Turn?,approval:Approval?,usage:Usage?,stale,error:Error?}` |
+| `thread:<id>` | `{thread:ThreadSummary,rows:[Row],page:{has_older,cursor:string?,loading},turn:Turn?,approval:Approval?,usage:Usage?,stale,error:Error?}`. A `Row` has an optional `sender:{kind,companion_id,name}` (R6): a companion sent it (stored message, the tail's `user_sender`, or a steer/message event's `sender`). It is null for human rows. |
 | `composer:<thread>` | `{draft:{revision,text,attachments:[Attachment],persisted},selection:{provider,model,effort,access,speed},catalogs:{models:[Choice],efforts:[Choice],access:[Choice],speeds:[Choice],slash:[Choice]},mentions:[{path,label}],provider_ready,can_send,can_stop,send_operation:Operation?,followup:Followup?,shell_confirmation:{id,command,cwd}?,error:Error?}` |
 | `attention` | `{items:[AttentionItem],count,loading}`; K-17 per-thread attention, newest first ([push.md](push.md)). |
 | `manage` | `{operations:[Job],directory:{path,parent?,entries:[{name,path}],suggestions:[string],supported,loading,error?},new_chat:{workspace_id?,selection,providers:[Choice],catalogs,loading,can_create,error?},can_manage_workspaces,can_create_threads}`; D-10. The `Job` shape is `{intent_id,kind,state:pending|succeeded|failed|uncertain,workspace_id?,thread_id?,busy:{pending_turns,running_tasks}?,error?}`. It keeps the latest 16 thread/workspace mutations (not directory or selection intents). Daemon codes the UI acts on (`workspace_busy`, `workspace_archived`, `conflict`, `not_found`, `path_outside_roots`, …) become `error.code`. |
@@ -565,6 +566,11 @@ takes the envelope plus the stored push records and returns a
 `PushNotification`. Any decrypt failure returns a generic model, never an
 error status. Registration, the attention state machine and the record
 formats are in [push.md](push.md).
+
+An opened notification about a companion's thread, or a crew chat under one,
+carries `companion: {id,name,look,shape,color,crew}` (null otherwise). Unknown
+look, shape or color values read as `cubby`/`cube`/`auto`, and `title` already
+names the companion, so show it unchanged.
 
 ## 11. Errors and recovery
 

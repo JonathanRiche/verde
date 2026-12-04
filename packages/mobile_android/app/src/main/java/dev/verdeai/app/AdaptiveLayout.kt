@@ -44,6 +44,25 @@ internal val MOSS_PANE_WIDTH = 320.dp
 internal val MOSS_SLOT_WIDTH = 340.dp
 internal val TRANSCRIPT_TEXT_MAX_WIDTH = 720.dp
 
+/**
+ * Minimum usable widths. A pane that can't get its minimum is dropped or becomes an overlay;
+ * a chat is never squeezed below [CHAT_MIN_WIDTH_DP] (its status and composer would wrap per letter).
+ */
+internal const val CHAT_MIN_WIDTH_DP = 360f
+internal const val MOSS_MIN_WIDTH_DP = 320f
+internal const val AGENTS_PANEL_WIDTH_DP = 300f
+
+/** The chat's Agents side panel fits beside a chat of at least the minimum width; else it is a sheet. */
+internal fun agentsPanelFits(paneWidthDp: Float): Boolean = paneWidthDp >= CHAT_MIN_WIDTH_DP + AGENTS_PANEL_WIDTH_DP
+
+/** The content (chat) width the shell leaves for [panes] in a [widthDp] window (without a hinge). */
+internal fun contentWidthDp(panes: ShellPanes, widthDp: Float): Float {
+    var w = widthDp
+    w -= when (panes.sidebar) { SidebarMode.Full -> SIDEBAR_WIDTH.value; SidebarMode.Rail -> SIDEBAR_RAIL_WIDTH.value; SidebarMode.Hidden -> 0f }
+    w -= when (panes.moss) { MossPlacement.SidebarSlot -> MOSS_SLOT_WIDTH.value; MossPlacement.ThirdPane -> MOSS_PANE_WIDTH.value; else -> 0f }
+    return w
+}
+
 internal const val SHELL_SIDEBAR = "shell-sidebar"
 internal const val SHELL_RAIL = "shell-rail"
 internal const val SHELL_MOSS = "shell-moss"
@@ -73,12 +92,16 @@ internal fun windowTier(widthDp: Float): WindowTier = when {
 /** The window's tier; Compact where no shell provides one (screen tests). */
 internal val LocalWindowTier = staticCompositionLocalOf { WindowTier.Compact }
 
+/** The window's width in dp (the shell's pane budget); unbounded where no shell provides one. */
+internal val LocalWindowWidthDp = staticCompositionLocalOf { Float.MAX_VALUE }
+
 /** Measures the real width (split-screen and freeform too) and provides its tier. */
 @Composable
 internal fun AdaptiveWindow(content: @Composable () -> Unit) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val hinge = rememberHalfOpenHinge()
-        CompositionLocalProvider(LocalWindowTier provides windowTier(maxWidth.value), LocalHalfOpenHinge provides hinge, content = content)
+        CompositionLocalProvider(LocalWindowTier provides windowTier(maxWidth.value), LocalWindowWidthDp provides maxWidth.value,
+            LocalHalfOpenHinge provides hinge, content = content)
     }
 }
 
@@ -89,20 +112,32 @@ internal enum class MossPlacement { None, Sheet, SidebarSlot, ThirdPane }
 
 internal data class ShellPanes(val sidebar: SidebarMode, val moss: MossPlacement)
 
-/** Which panes a window shows. [mossOpen] only ever comes from the user opening Moss. */
-internal fun shellPanes(tier: WindowTier, collapsed: Boolean, mossOpen: Boolean, pairing: Boolean): ShellPanes {
-    val moss = when {
+/**
+ * Which panes a window shows. [mossOpen] only ever comes from the user opening Moss. With the
+ * window's [widthDp], Moss never leaves the chat below [CHAT_MIN_WIDTH_DP]: a third pane that
+ * doesn't fit takes the sidebar's slot instead, and a slot that doesn't fit becomes the sheet.
+ */
+internal fun shellPanes(tier: WindowTier, collapsed: Boolean, mossOpen: Boolean, pairing: Boolean, widthDp: Float = Float.MAX_VALUE): ShellPanes {
+    fun sidebarFor(moss: MossPlacement) = when {
+        !tier.docked || pairing || moss == MossPlacement.SidebarSlot -> SidebarMode.Hidden
+        collapsed -> SidebarMode.Rail
+        else -> SidebarMode.Full
+    }
+    val preferred = when {
         !mossOpen -> MossPlacement.None
         tier == WindowTier.ThreePane -> MossPlacement.ThirdPane
         tier == WindowTier.TwoPane -> MossPlacement.SidebarSlot
         else -> MossPlacement.Sheet
     }
-    val sidebar = when {
-        !tier.docked || pairing || moss == MossPlacement.SidebarSlot -> SidebarMode.Hidden
-        collapsed -> SidebarMode.Rail
-        else -> SidebarMode.Full
+    val fallbacks = listOf(preferred) + when (preferred) {
+        MossPlacement.ThirdPane -> listOf(MossPlacement.SidebarSlot, MossPlacement.Sheet)
+        MossPlacement.SidebarSlot -> listOf(MossPlacement.Sheet)
+        else -> emptyList()
     }
-    return ShellPanes(sidebar, moss)
+    val moss = fallbacks.firstOrNull { m ->
+        m == MossPlacement.None || m == MossPlacement.Sheet || contentWidthDp(ShellPanes(sidebarFor(m), m), widthDp) >= CHAT_MIN_WIDTH_DP
+    } ?: MossPlacement.Sheet
+    return ShellPanes(sidebarFor(moss), moss)
 }
 
 /**

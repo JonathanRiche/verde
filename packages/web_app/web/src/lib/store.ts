@@ -11,6 +11,7 @@ import {
   type PrefixTarget,
   type WebKeybindConfig,
 } from './keybinds'
+import { parseSender } from './message_sender'
 import { COMPANIONS_WORKSPACE_ID, selectableWorkspaceId, userWorkspaces } from './companion_ids'
 import { dynamicModelOptions, type DynamicModelRow, type ModelOption } from './models'
 import { writePane } from './pty'
@@ -729,6 +730,7 @@ export function mapTranscriptRows(raw: unknown, fallbackId: string): Message[] {
       tool_call_kind: typeof record.tool_call_kind === 'string' ? record.tool_call_kind : null,
       tool_call_status: typeof record.tool_call_status === 'string' ? record.tool_call_status : null,
       created_at_ms: typeof record.created_at_ms === 'number' ? record.created_at_ms : null,
+      ...(parseSender(record.sender) ? { sender: parseSender(record.sender) } : {}),
     }
   })
 }
@@ -2751,6 +2753,7 @@ export function createAppStore() {
       if (!tail.parts.some((row) => row.message_id === message_id)) tail.parts.push({
         message_id, role: 'user', author: 'You', body: typeof payload.body === 'string' ? payload.body : '',
         images: Array.isArray(payload.images) ? payload.images as Attachment[] : [],
+        ...(parseSender(payload.sender) ? { sender: parseSender(payload.sender) } : {}),
       })
       return
     }

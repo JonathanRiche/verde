@@ -409,4 +409,69 @@ class AdaptiveLayoutTest {
         compose.onNodeWithContentDescription("Moss, 2 things need you").performClick()
         assertEquals(listOf("expand", "new", "moss"), taps)
     }
+
+    // ---- Three-pane overflow (companion + chat + agents on a foldable) ----
+
+    /** Galaxy Fold, unfolded: about 882dp wide, the two-pane tier. */
+    private val foldWidth = 882f
+
+    @Test fun foldWithTheCompanionOpenKeepsTheChatAtItsMinimumAndDropsTheAgentsPanel() {
+        val tier = windowTier(foldWidth)
+        assertEquals(WindowTier.TwoPane, tier)
+        // The chat with its Agents panel and no companion: the sidebar collapses to the rail and both fit.
+        val before = shellPanes(tier, collapsed = true, mossOpen = false, pairing = false, widthDp = foldWidth)
+        assertTrue(agentsPanelFits(contentWidthDp(before, foldWidth)))
+        // The companion opens: it takes the sidebar's slot; the chat keeps >= 360dp, but the Agents panel no longer fits beside it.
+        val open = shellPanes(tier, collapsed = true, mossOpen = true, pairing = false, widthDp = foldWidth)
+        assertEquals(MossPlacement.SidebarSlot, open.moss)
+        val chat = contentWidthDp(open, foldWidth)
+        assertTrue(chat >= CHAT_MIN_WIDTH_DP)
+        assertFalse(agentsPanelFits(chat))
+        assertTrue(MOSS_SLOT_WIDTH.value >= MOSS_MIN_WIDTH_DP)
+    }
+
+    @Test fun aCompanionThatWouldSqueezeTheChatMovesToASlotOrASheet() {
+        // A third pane needs sidebar + companion + 360dp of chat; otherwise the companion takes the sidebar's slot.
+        assertEquals(MossPlacement.ThirdPane, shellPanes(WindowTier.ThreePane, false, true, false, widthDp = 1000f).moss)
+        assertEquals(MossPlacement.SidebarSlot, shellPanes(WindowTier.ThreePane, false, true, false, widthDp = 900f).moss)
+        // A slot that would leave less than 360dp becomes the sheet.
+        assertEquals(MossPlacement.Sheet, shellPanes(WindowTier.TwoPane, false, true, false, widthDp = 650f).moss)
+        // Closed stays closed at any width.
+        assertEquals(MossPlacement.None, shellPanes(WindowTier.ThreePane, false, false, false, widthDp = 500f).moss)
+    }
+
+    @Test fun bookPostureLeavesNoRoomForTheAgentsSidePanel() {
+        // Half-open in book posture: the content pane is the half after the hinge.
+        val segments = hingeSegments(0f, foldWidth, foldWidth / 2 - 4f, foldWidth / 2 + 4f, 8f)!!
+        assertTrue(segments.after >= CHAT_MIN_WIDTH_DP)
+        assertFalse(agentsPanelFits(segments.after))
+    }
+
+    @Test fun theChatNeverGoesBelowItsMinimumWidthOnAnyDockedWindow() {
+        var w = TWO_PANE_WINDOW_DP
+        while (w <= 1800f) {
+            val tier = windowTier(w)
+            for (collapsed in listOf(false, true)) for (moss in listOf(false, true)) {
+                val panes = shellPanes(tier, collapsed, moss, pairing = false, widthDp = w)
+                assertTrue("w=$w collapsed=$collapsed moss=$moss $panes", contentWidthDp(panes, w) >= CHAT_MIN_WIDTH_DP)
+            }
+            w += 10f
+        }
+    }
+
+    @Test fun narrowAgentsBarStaysOnSingleLines() {
+        compose.setContent {
+            VerdeTheme {
+                Box(Modifier.requiredWidth(160.dp)) {
+                    AgentsWaitingBar(dev.verdeai.core.ChatOrchestration(waiting_count = 1, working_count = 1, title = "Waiting on 1 agent",
+                        summary = "1 working")) {}
+                }
+            }
+        }
+        for (tag in listOf(AGENTS_BAR_TITLE, AGENTS_BAR_ACTION)) {
+            val results = mutableListOf<TextLayoutResult>()
+            compose.onNodeWithTag(tag, useUnmergedTree = true).fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action?.invoke(results)
+            assertEquals(tag, 1, results.single().lineCount)
+        }
+    }
 }

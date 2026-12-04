@@ -313,8 +313,11 @@ internal fun ChatComposer(model: TranscriptModel, state: TranscriptState,
                     // Weighted so the settings shrink in a narrow pane instead of squeezing send, measured last.
                     Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        // R6: the companion composer shows attach as its own button, not inside the model menu.
+                        val attachOutside = compact && onBrain == null
+                        if (attachOutside) AttachButton(enabled = attach, onPhotos = onPhotos, onCamera = onCamera, onFiles = onFiles)
                         if (view != null) CompactSettings(view, state, provider, attach, onPicker = { picker = it },
-                            onPhotos = onPhotos, onCamera = onCamera, onFiles = onFiles, onBrain = onBrain)
+                            onPhotos = onPhotos, onCamera = onCamera, onFiles = onFiles, onBrain = onBrain, attachInMenu = !attachOutside)
                     }
                     inlineAction?.invoke()
                     if (running) StopControl(state.stopping, state.canStop, model::stop, Modifier.testTag(COMPOSER_STOP))
@@ -407,7 +410,8 @@ internal const val COMPOSER_SETTINGS = "composer-settings"
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun CompactSettings(view: ChatComposerView, state: TranscriptState, provider: String?, attach: Boolean,
-    onPicker: (ComposerPicker) -> Unit, onPhotos: () -> Unit, onCamera: () -> Unit, onFiles: () -> Unit, onBrain: (() -> Unit)? = null) {
+    onPicker: (ComposerPicker) -> Unit, onPhotos: () -> Unit, onCamera: () -> Unit, onFiles: () -> Unit, onBrain: (() -> Unit)? = null,
+    attachInMenu: Boolean = true) {
     val c = view.catalogs
     val s = view.selection
     val fresh = state.thread?.rows?.isEmpty() == true && state.turn == null
@@ -460,11 +464,13 @@ private fun CompactSettings(view: ChatComposerView, state: TranscriptState, prov
                 if (c.access.isNotEmpty()) add("Access: ${accessChipLabel(c.access, s.access)}" to ComposerPicker.Access)
             }
             pickers.forEach { (text, picker) -> DropdownMenuItem(text = { Text(text) }, onClick = { menu = false; onPicker(picker) }) }
-            HorizontalDivider()
-            DropdownMenuItem(text = { Text("Attach photos") }, enabled = attach, onClick = { menu = false; onPhotos() },
-                modifier = Modifier.testTag(COMPOSER_ATTACH))
-            DropdownMenuItem(text = { Text("Take a photo") }, enabled = attach, onClick = { menu = false; onCamera() })
-            DropdownMenuItem(text = { Text("Attach files") }, enabled = attach, onClick = { menu = false; onFiles() })
+            if (attachInMenu) {
+                HorizontalDivider()
+                DropdownMenuItem(text = { Text("Attach photos") }, enabled = attach, onClick = { menu = false; onPhotos() },
+                    modifier = Modifier.testTag(COMPOSER_ATTACH))
+                DropdownMenuItem(text = { Text("Take a photo") }, enabled = attach, onClick = { menu = false; onCamera() })
+                DropdownMenuItem(text = { Text("Attach files") }, enabled = attach, onClick = { menu = false; onFiles() })
+            }
         }
     }
 }

@@ -4,6 +4,8 @@ const std = @import("std");
 const companion_ui = @import("companion.zig");
 const companion_chat_bits = @import("companion_chat_bits.zig");
 const companion_transcript = @import("companion_transcript.zig");
+const companion_roster = @import("../state/companion_roster.zig");
+const message_senders = @import("../state/message_senders.zig");
 const composer_mentions = @import("../state/composer_mentions.zig");
 const palette = @import("palette");
 const zig_dif = @import("zig_dif");
@@ -5123,7 +5125,20 @@ fn renderTranscriptContent(state: *app_state.AppState, rect: palette.Rect, lane:
     // viewport) never reaches a row hidden under it.
     const hit_marks = StateHitMarks.take(state);
     var content_y = renderCommittedTranscript(state, thread, column, scroll_y, content_clip);
-    if (options.register_hits) renderCompanionTranscriptItems(state, thread, column, scroll_y, content_clip, active_geometry);
+    if (options.register_hits) {
+        companion_transcript.refreshData(state, thread);
+        renderCompanionTranscriptItems(state, thread, column, scroll_y, content_clip, active_geometry);
+    }
+    // Companion items after the newest row (crew opened since, the latest
+    // remember) follow the committed rows like the pending rows below.
+    content_y = if (options.register_hits)
+        companion_transcript.renderTrailing(state, thread, column, content_y, content_clip, active_geometry)
+    else
+        content_y + companion_transcript.trailingHeight(state, thread);
+    if (options.register_hits) {
+        companion_chat_bits.drawItemFocusRing(state);
+        companion_transcript.drawMenu(state);
+    }
 
     content_y = renderPendingSlashCommand(state, column, content_y, content_clip);
     const pinned_status_shown = renderPendingTranscriptStream(state, thread, column, content_y, content_clip, clip, thread.messages.items.len);
@@ -5225,6 +5240,7 @@ fn transcriptContentHeight(
     ensureTranscriptLayout(state, width, visible_height, requested_height, pane_id, saved_scroll);
     const committed_height = estimatedPartialTranscriptHeight(thread);
     var total = theme.scaledUi(4.0) + committed_height;
+    total += companion_transcript.trailingHeight(state, thread);
     total += transcriptPendingSlashCommandHeight(state, width);
     total += transcriptPendingStreamHeight(state, thread, width);
     return total;
@@ -5816,11 +5832,12 @@ fn renderCompanionTranscriptItems(state: *app_state.AppState, thread: anytype, c
         last_item = item_index;
         const item = items[item_index];
         if (item.orchestration_collapsed) continue;
+        // Trailing items render after the rows (`renderTrailing`).
+        const end = @min(item.group_end, companion_transcript.trailingStart(thread.messages.items.len));
+        if (end <= item.message_index) continue;
         const row_bottom = column.y - scroll_y + estimated_height + item.top + item.height;
-        companion_transcript.renderBlock(state, extras, item.message_index, item.group_end, column, row_bottom, clip, live);
+        companion_transcript.renderBlock(state, extras, item.message_index, end, column, row_bottom, clip, live);
     }
-    companion_chat_bits.drawItemFocusRing(state);
-    companion_transcript.drawMenu(state);
 }
 
 /// Layout row covering `message_index` (rows are stored newest first).
@@ -6313,11 +6330,15 @@ fn renderPendingTranscriptStream(state: *app_state.AppState, thread: *const app_
                 renderTranscriptStatusNotice(state, column, y, item_h, event.author, event.body, clip);
             }
         } else {
-            const role_label: []const u8 = switch (event.role) {
+            var attribution_buf: [160]u8 = undefined;
+            const attribution = rowAttribution(state, &attribution_buf, event.role, event.author, event.body, event.message_id);
+            const role_label: []const u8 = if (attribution) |value| value.label else switch (event.role) {
                 .user => userRoleLabel(event.author),
                 .assistant => if (event.author.len > 0) event.author else "Assistant",
                 .system => if (event.author.len > 0) event.author else "System",
             };
+            bubble_avatar = if (attribution) |value| value.appearance else null;
+            defer bubble_avatar = null;
             if (y + item_h >= column.y and y <= column.y + column.h) {
                 appendPendingRowHit(.{
                     .send_state = send_state,
@@ -8077,6 +8098,59 @@ fn parentSteerBody(role: app_state.ChatRole, body: []const u8) ?[]const u8 {
     return body[inner_start..inner_end];
 }
 
+const STEERING_SUFFIX = " \u{00B7} steering";
+const HUMAN_STEER_LABEL = "You \u{00B7} steering";
+
+/// Avatar the next bubble draws before its label (a companion sender, R6);
+/// set by the row renderers, consumed by `renderTranscriptBubbleFromParts`.
+var bubble_avatar: ?companion_roster.Appearance = null;
+
+const RowAttribution = struct {
+    label: []const u8,
+    /// The companion's avatar when it is in the roster (null: name only).
+    appearance: ?companion_roster.Appearance = null,
+};
+
+/// R6 attribution: a row with a companion `sender` reads as that companion
+/// (current roster name, else the stored one) with its avatar; a fenced
+/// steer always comes from an agent (its sender, else a companion whose
+/// thread is `from_thread`, else "Parent agent"); only unfenced human
+/// steers read "You". Null keeps the default label.
+fn rowAttribution(state: *app_state.AppState, buf: []u8, role: app_state.ChatRole, author: []const u8, body: []const u8, message_id: ?[]const u8) ?RowAttribution {
+    const fenced = parentSteerBody(role, body) != null;
+    const steer_id = if (message_id) |id| std.mem.indexOf(u8, id, ":steer:") != null else false;
+    const steering = fenced or steer_id or isSteeringAuthor(role, author);
+    const roster = &state.companion_roster;
+    var index: ?usize = null;
+    var stored: companion_roster.Name = .{};
+    if (message_senders.get(message_id)) |sender| {
+        index = roster.indexForId(sender.companion_id.slice());
+        stored = sender.name;
+    } else if (fenced) {
+        if (parentSteerFromThread(body)) |thread_id| {
+            for (roster.items(), 0..) |*entry, candidate| {
+                if (entry.thread_id.eql(thread_id)) index = candidate;
+            }
+        }
+    }
+    const name = if (index) |value| roster.entries[value].name.slice() else stored.slice();
+    if (name.len > 0) {
+        const label = std.fmt.bufPrint(buf, "{s}{s}", .{ name, if (steering) STEERING_SUFFIX else "" }) catch name;
+        return .{ .label = label, .appearance = if (index) |value| roster.entries[value].appearance() else null };
+    }
+    if (fenced) return .{ .label = if (role == .system or steer_id) "Parent agent" ++ STEERING_SUFFIX else "Parent agent" };
+    if (steering) return .{ .label = HUMAN_STEER_LABEL };
+    return null;
+}
+
+/// `from_thread` of a fenced parent steer.
+fn parentSteerFromThread(body: []const u8) ?[]const u8 {
+    const open = "<verde_parent_message from_thread=\"";
+    if (!std.mem.startsWith(u8, body, open)) return null;
+    const end = std.mem.indexOfScalarPos(u8, body, open.len, '"') orelse return null;
+    return body[open.len..end];
+}
+
 const ScheduledRun = struct {
     name: []const u8,
     prompt: []const u8,
@@ -8352,11 +8426,15 @@ fn renderTranscriptMessage(state: *app_state.AppState, thread: *const app_state.
             return;
         }
     }
-    const role_label = switch (message.role) {
+    var attribution_buf: [160]u8 = undefined;
+    const attribution = rowAttribution(state, &attribution_buf, message.role, message.author, message.body, message.message_id);
+    const role_label = if (attribution) |value| value.label else switch (message.role) {
         .user => userRoleLabel(message.author),
         .assistant => if (message.author.len > 0) message.author else "Assistant",
         .system => if (message.author.len > 0) message.author else "System",
     };
+    bubble_avatar = if (attribution) |value| value.appearance else null;
+    defer bubble_avatar = null;
     renderTranscriptBubbleFromParts(state, column, y, height, message.role, role_label, message.body, false, false, clip, message_index, false, false);
     renderTranscriptImages(state, column, y, height, message, clip);
     renderRewindAction(state, thread, column, y, height, message, message_index, clip);
@@ -11120,7 +11198,10 @@ fn renderTranscriptBubbleFromParts(
         return;
     }
     if (parentSteerBody(role, body_raw)) |inner| {
-        return renderTranscriptBubbleFromParts(state, column, y, height, role, if (role == .system) "Parent agent \u{00B7} steering" else "Parent agent", inner, muted_body, assistant_plain_layout, clip, message_index, streaming, active);
+        // Fenced steers always come from an agent (R6); callers attribute
+        // them ("Juniper · steering", "Parent agent · steering").
+        const label = if (std.mem.endsWith(u8, role_label, STEERING_SUFFIX)) role_label else if (role == .system) "Parent agent \u{00B7} steering" else "Parent agent";
+        return renderTranscriptBubbleFromParts(state, column, y, height, role, label, inner, muted_body, assistant_plain_layout, clip, message_index, streaming, active);
     }
     if (issueCardCount(role, body_raw)) |cards| {
         // The display body has no blocks, so this does not recurse again.
@@ -11144,7 +11225,8 @@ fn renderTranscriptBubbleFromParts(
     // warning tint, which maps to red in many themes); other system notes are
     // neutral info cards.
     const human_user = role == .user and std.mem.eql(u8, role_label, "You");
-    const steering = isSteeringAuthor(role, role_label);
+    // A human's own steer (R6: "You · steering") takes the user surface.
+    const steering = isSteeringAuthor(role, role_label) or std.mem.eql(u8, role_label, HUMAN_STEER_LABEL);
     const user_surface = human_user or steering;
     const bg = if (user_surface)
         theme.userBubbleFill()
@@ -11164,9 +11246,16 @@ fn renderTranscriptBubbleFromParts(
     queueRoundedShellClipped(state, bubble, paletteColor(bg), paletteColor(border_color), rr, clip);
     var label_buf: [256]u8 = undefined;
     const label_max_w = bubble.w - theme.scaledUi(28.0) - (if (active) theme.scaledUi(18.0) else 0.0);
-    const display_label = truncateRoleLabel(&label_buf, if (steering) "Steering" else role_label, label_max_w, theme.scaledUi(13.0), .prose_bold);
+    const display_label = truncateRoleLabel(&label_buf, if (steering) HUMAN_STEER_LABEL else role_label, label_max_w, theme.scaledUi(13.0), .prose_bold);
 
     var label_x = bubble.x + theme.scaledUi(14.0);
+    // R6: a companion-sent row leads its label with the companion's avatar.
+    if (bubble_avatar) |appearance| {
+        const avatar = theme.scaledUi(18.0);
+        companion_ui.drawChipAvatar(state, appearance, .{ .x = label_x, .y = bubble.y + theme.scaledUi(10.0), .w = avatar, .h = avatar }, clip);
+        label_x += avatar + theme.scaledUi(6.0);
+        bubble_avatar = null;
+    }
     if (active) {
         // The live turn's mark is the shared running ring (sidebar set).
         const mark_w = theme.scaledUi(12.0);
@@ -14106,4 +14195,46 @@ test "empty-state body wraps at word boundaries within the measured width" {
     try std.testing.expectEqualStrings(body, joined.items);
     // A wide column keeps it on one line.
     try std.testing.expectEqual(@as(usize, 1), wrapUiWords(body, 10_000.0, font_size, &lines));
+}
+
+test "R6 row attribution: companion senders, fenced steers are agents, unfenced steers are You" {
+    message_senders.reset();
+    defer message_senders.reset();
+    var state: app_state.AppState = undefined;
+    state.companion_roster = .{ .loaded = true, .count = 1 };
+    state.companion_roster.entries[0].id.set("cmp_j");
+    state.companion_roster.entries[0].name.set("Juniper");
+    state.companion_roster.entries[0].thread_id.set("thr_juniper");
+    var buf: [160]u8 = undefined;
+
+    // A prompt a companion sent: its current name and avatar, not "Agent…".
+    message_senders.put("turn:t1:user", .{ .companion_id = blk: {
+        var id: companion_roster.Text(64) = .{};
+        id.set("cmp_j");
+        break :blk id;
+    }, .name = blk: {
+        var name: companion_roster.Name = .{};
+        name.set("Old name");
+        break :blk name;
+    } });
+    const sent = rowAttribution(&state, &buf, .user, "Agent", "check the build", "turn:t1:user") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("Juniper", sent.label);
+    try std.testing.expect(sent.appearance != null);
+
+    // Fenced steer with a sender: that companion, steering.
+    const fenced = "<verde_parent_message from_thread=\"thr_other\">\nstop and rerun\n</verde_parent_message>";
+    message_senders.put("turn:t1:steer:1", message_senders.get("turn:t1:user").?);
+    try std.testing.expectEqualStrings("Juniper \u{00B7} steering", (rowAttribution(&state, &buf, .system, "Steering", fenced, "turn:t1:steer:1") orelse return error.TestExpectedEqual).label);
+    // Fenced without a sender, from a companion's thread: still that companion.
+    const from_companion = "<verde_parent_message from_thread=\"thr_juniper\">\nhi\n</verde_parent_message>";
+    try std.testing.expectEqualStrings("Juniper \u{00B7} steering", (rowAttribution(&state, &buf, .system, "Steering", from_companion, "turn:t1:steer:2") orelse return error.TestExpectedEqual).label);
+    // Fenced from an unknown agent: never "You".
+    const unknown = (rowAttribution(&state, &buf, .system, "Steering", fenced, "turn:t1:steer:3") orelse return error.TestExpectedEqual).label;
+    try std.testing.expectEqualStrings("Parent agent \u{00B7} steering", unknown);
+    // Unfenced human steer: "You".
+    try std.testing.expectEqualStrings(HUMAN_STEER_LABEL, (rowAttribution(&state, &buf, .system, "Steering", "go faster", "turn:t1:steer:4") orelse return error.TestExpectedEqual).label);
+    // A plain human prompt keeps the default label.
+    try std.testing.expect(rowAttribution(&state, &buf, .user, "You", "hello", "turn:t2:user") == null);
+    // The bubble shows the unwrapped words.
+    try std.testing.expectEqualStrings("stop and rerun", parentSteerBody(.system, fenced).?);
 }

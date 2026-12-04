@@ -775,34 +775,58 @@ private struct MessageRow: View {
     let row: ChatRow
     let model: TranscriptModel
     @Environment(\.compactChat) private var compact
+    /// R6: the roster, for a companion sender's avatar and current name.
+    @Environment(\.companionLauncher) private var companionLauncher
     @State private var selecting = false
 
+    private var attribution: RowAttribution {
+        let roster = (companionLauncher?.model.companions ?? []).map { (id: $0.id, name: $0.name, thread: $0.thread_id) }
+        return rowAttribution(role: row.role, body: row.body, rowID: row.id, messageID: row.message_id, senderKind: row.sender?.kind,
+                              senderID: row.sender?.companion_id, senderName: row.sender?.name, companions: roster)
+    }
+
     var body: some View {
-        let mine = row.role == "user"
-        // A parent agent's steer shows only its words, labelled apart from the human's turns.
-        let steer = parentSteerBody(role: row.role, body: row.body)
-        let shown = steer ?? row.body
-        if steer == nil && isVoiceSpeaker(row.author) {
+        let who = attribution
+        // Yours: the human's turns (and steers). A companion's or an agent's words sit apart from them.
+        let mine = who.speaker == .you
+        let plain = (who.speaker == .you && !who.steered) || who.speaker == .assistant
+        if plain && isVoiceSpeaker(row.author) {
             VoiceMessageRow(row: row, mine: mine, compact: compact)
-        } else if compact && steer == nil {
-            CompactMessageRow(row: row, model: model, mine: mine, shown: shown)
+        } else if compact && plain {
+            CompactMessageRow(row: row, model: model, mine: mine, shown: who.shown)
         } else {
-            regular(mine: mine, steer: steer, shown: shown)
+            regular(mine: mine, who: who)
         }
     }
 
-    private func regular(mine: Bool, steer: String?, shown: String) -> some View {
-        HStack {
+    @ViewBuilder private func speakerLabel(_ who: RowAttribution, mine: Bool) -> some View {
+        switch who.speaker {
+        case .companion(let id, let name):
+            HStack(spacing: 5) {
+                if let entry = companionLauncher?.model.companions.first(where: { $0.id == id }) {
+                    CompanionAvatar(entry: entry, width: 16, badges: false, decorative: true).frame(width: 20, height: 20)
+                }
+                Text(name).font(.caption.weight(.medium)).foregroundStyle(VerdeTheme.accent)
+            }
+        case .agent:
+            Label("Agent", systemImage: "arrow.turn.down.right").font(.caption.weight(.medium)).foregroundStyle(VerdeTheme.accent)
+        case .you, .assistant:
+            Text(mine ? "You" : (row.author.isEmpty ? "Assistant" : row.author)).font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+        }
+        if who.steered {
+            Text("· steered").font(VerdeTheme.ui(11)).foregroundStyle(VerdeTheme.subtle)
+        }
+    }
+
+    private func regular(mine: Bool, who: RowAttribution) -> some View {
+        let shown = who.shown
+        let agentStyled = who.speaker != .you && who.speaker != .assistant
+        return HStack {
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
-                    if steer != nil {
-                        Label("Parent agent", systemImage: "arrow.turn.down.right").font(.caption.weight(.medium))
-                            .foregroundStyle(VerdeTheme.accent)
-                    } else {
-                        Text(mine ? "You" : (row.author.isEmpty ? "Assistant" : row.author)).font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
-                    }
+                    speakerLabel(who, mine: mine)
                     if let label = deliveryLabel(row.delivery), !(mine && row.delivery == "failed") {
                         Text(label) .font(VerdeTheme.ui(10)).foregroundStyle(row.delivery == "failed" ? VerdeTheme.danger : Color.secondary)
                     }
@@ -812,7 +836,7 @@ private struct MessageRow: View {
                 }
                 if !shown.isEmpty {
                     // Prompts and replies both go through the core's markdown AST (desktop parity).
-                    MarkdownText(text: mine ? shown : streamTail(row), model: model)
+                    MarkdownText(text: mine || agentStyled ? shown : streamTail(row), model: model)
                 }
                 if mine && row.delivery == "failed" { FailedSendBar(row: row, model: model) }
             }
@@ -821,7 +845,7 @@ private struct MessageRow: View {
             .background(mine ? VerdeTheme.user : VerdeTheme.assistant,
                         in: RoundedRectangle(cornerRadius: 12))
             .overlay {
-                if steer != nil { RoundedRectangle(cornerRadius: 12).stroke(VerdeTheme.accent.opacity(0.5)) }
+                if agentStyled { RoundedRectangle(cornerRadius: 12).stroke(VerdeTheme.accent.opacity(0.5)) }
             }
             .contextMenu { MessageMenu(text: shown, model: model, selecting: $selecting) }
         }

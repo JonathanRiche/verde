@@ -22,6 +22,8 @@ import { type CommitNotice, commitNoticeLink, commitNoticeLocalOnly, parseCommit
 import { UsageCard } from './UsageCard'
 import { parseUsageSummary } from '../lib/usage'
 import { interleaveByTime, parseAsk } from '../lib/companion_r2'
+import { attributeRow } from '../lib/message_sender'
+import { CompanionAvatar } from './CompanionAvatar'
 import { companion } from '../lib/companion_state'
 import { AskedChips, StartedBy } from './CompanionChatBits'
 import { copyText, decorateCodeBlocks } from '../lib/highlight'
@@ -1033,17 +1035,40 @@ export function TranscriptRow(props: { message: Message; pane: LivePane }) {
     )
   }
 
-  const mine = props.message.role === 'user'
+  // Who sent it (Revision R6): a companion by roster id (falling back to the
+  // stored name), else the human. Steers show only their inner words.
+  const who = createMemo(() => attributeRow(props.message, {
+    nameOf: (id) => companion.companions().find((row) => row.id === id)?.name,
+    byThread: (thread_id) => {
+      const row = companion.companions().find((item) => item.thread_id === thread_id)
+      return row ? { id: row.id, name: row.name } : undefined
+    },
+  }))
   const html = () => renderMarkdown(props.message.body)
 
-  if (mine) {
+  if (who().who !== 'other') {
+    const sender = () => companion.companions().find((row) => row.id === who().companion_id)
     return (
       <article class="flex justify-center">
-        <div class="w-full max-w-full rounded-[10px] bg-[var(--user-bubble)] px-3 py-2 text-[15px] leading-[21px] break-words [overflow-wrap:anywhere] text-[var(--text)] lg:max-w-[36rem] lg:px-4 lg:py-2.5">
-          <div class="mb-1 text-[11px] text-[var(--time)]">You</div>
+        <div
+          class={`w-full max-w-full rounded-[10px] px-3 py-2 text-[15px] leading-[21px] break-words [overflow-wrap:anywhere] text-[var(--text)] lg:max-w-[36rem] lg:px-4 lg:py-2.5 ${
+            who().who === 'you' ? 'bg-[var(--user-bubble)]' : who().who === 'agent'
+              ? 'border border-[var(--border-muted)] bg-[var(--assistant-card)]'
+              : 'border border-[var(--border-muted)] bg-[var(--panel-alt)]'
+          }`}
+        >
+          <div class="mb-1 flex items-center gap-1.5 text-[11px] text-[var(--time)]">
+            <Show when={who().who === 'companion' && sender()}>
+              {(row) => <CompanionAvatar look={row().look} shape={row().shape} color={row().color} state="idle" class="h-4 w-4" decorations={false} />}
+            </Show>
+            <span>{who().name}</span>
+            <Show when={who().steered}>
+              <span class="rounded-full bg-[color-mix(in_srgb,var(--accent)_16%,transparent)] px-1.5 text-[10px] text-[var(--accent)]">steered</span>
+            </Show>
+          </div>
           <MessageAttachments images={props.message.images ?? []} />
-          <Show when={props.message.body.length > 0}>
-            <IssueAwareText body={props.message.body} class="whitespace-pre-wrap break-words [overflow-wrap:anywhere]" />
+          <Show when={who().body.length > 0}>
+            <IssueAwareText body={who().body} class="whitespace-pre-wrap break-words [overflow-wrap:anywhere]" />
           </Show>
         </div>
       </article>

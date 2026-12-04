@@ -107,6 +107,19 @@ pub const Payload = struct {
     kind: []const u8,
     title: []const u8,
     snippet: []const u8 = "",
+    /// Set when the notification is about a companion's own thread or one of
+    /// its crew chats; phones draw the avatar from these fields.
+    companion: ?CompanionRef = null,
+};
+
+pub const CompanionRef = struct {
+    id: []const u8,
+    name: []const u8,
+    look: []const u8,
+    shape: []const u8,
+    color: []const u8,
+    /// The thread is a crew chat under the companion, not its own thread.
+    crew: bool = false,
 };
 
 /// Trim whole UTF-8 codepoints, accounting for JSON escaping before sealing.
@@ -114,7 +127,7 @@ pub fn encodePayload(allocator: std.mem.Allocator, payload: Payload) ![]u8 {
     var bounded = payload;
     bounded.snippet = snippetPrefix(bounded.snippet);
     while (true) {
-        const bytes = try std.json.Stringify.valueAlloc(allocator, bounded, .{});
+        const bytes = try std.json.Stringify.valueAlloc(allocator, bounded, .{ .emit_null_optional_fields = false });
         if (bytes.len <= MAX_PLAINTEXT_BYTES) return bytes;
         const excess = bytes.len - MAX_PLAINTEXT_BYTES;
         allocator.free(bytes);
@@ -275,6 +288,28 @@ test "push relay config accepts only HTTPS base URLs or an unset value" {
     var off = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"push\":{\"relay_url\":\"\"}}", .{});
     defer off.deinit();
     try std.testing.expectEqualStrings("", try relayUrlFromConfig(off.value));
+}
+
+test "push payload carries a compact companion object and stays inside the budget" {
+    const a = std.testing.allocator;
+    const companion: CompanionRef = .{ .id = "cmp_1", .name = "Juniper", .look = "cubby", .shape = "heart", .color = "#a1b2c3", .crew = true };
+    const bytes = try encodePayload(a, .{ .runtime_id = "runtime", .kind = "done", .title = "Juniper · Fix CI", .snippet = "x" ** 4000, .companion = companion });
+    defer a.free(bytes);
+    try std.testing.expect(bytes.len <= MAX_PLAINTEXT_BYTES);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+    defer parsed.deinit();
+    const object = parsed.value.object.get("companion").?.object;
+    try std.testing.expectEqualStrings("cmp_1", object.get("id").?.string);
+    try std.testing.expectEqualStrings("Juniper", object.get("name").?.string);
+    try std.testing.expectEqualStrings("cubby", object.get("look").?.string);
+    try std.testing.expectEqualStrings("heart", object.get("shape").?.string);
+    try std.testing.expectEqualStrings("#a1b2c3", object.get("color").?.string);
+    try std.testing.expect(object.get("crew").?.bool);
+    try std.testing.expectEqualStrings("Juniper · Fix CI", parsed.value.object.get("title").?.string);
+    // Ordinary chats carry no companion key at all.
+    const plain = try encodePayload(a, .{ .runtime_id = "runtime", .kind = "done", .title = "Fix CI" });
+    defer a.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "companion") == null);
 }
 
 test "push payload truncates snippet then title with escaped UTF-8 inside budget" {

@@ -67,11 +67,16 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import dev.verdeai.core.*
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlin.math.roundToInt
 
 internal const val COMPANION_SHEET = "companion-sheet"
 internal const val COMPANION_PANE = "companion-pane"
 internal const val COMPANION_SETTINGS = "companion-settings"
+
+/** The sheet header's view of the companion's turn: running, waiting on approval, loaded. */
+internal data class TurnFlags(val running: Boolean = false, val approval: Boolean = false, val loaded: Boolean = false)
 internal const val COMPANION_NEW = "companion-new"
 
 /** Tells [companion] whether Verde is resumed in the foreground (roster and crew polling). */
@@ -190,9 +195,15 @@ internal fun CompanionSheet(
     val composerNotice = transcript?.composer?.notice
     LaunchedEffect(liveOn, composerNotice) { if (liveOn && composerNotice != null) { voice?.clearError(); transcript?.composer?.clearNotice() } }
     val liveSupported = live?.voice?.collectAsState()?.value?.supported != false
-    val transcriptState = transcript?.state?.collectAsState()?.value
-    val working = transcriptState?.turn != null || snapshot.isWorking
-    val pose = avatarStateOf(online, snapshot.asking || transcriptState?.thread?.approval != null, working)
+    // Only what the header needs (turn running, approval pending), not the whole transcript: a
+    // streaming reply must not recompose the sheet on every delta.
+    val turnFlags = remember(transcript) {
+        transcript?.state?.map { s -> TurnFlags(s.turn != null, s.thread?.approval != null, s.thread != null) }?.distinctUntilChanged()
+            ?: kotlinx.coroutines.flow.flowOf(TurnFlags())
+    }.collectAsState(TurnFlags())
+    val flags = turnFlags.value
+    val working = flags.running || snapshot.isWorking
+    val pose = avatarStateOf(online, snapshot.asking || flags.approval, working)
 
     val inPane = placement != MossPlacement.Sheet
     // In the sidebar's slot the way back to the chat list is one tap: closing Moss restores it.
@@ -237,10 +248,12 @@ internal fun CompanionSheet(
                 val liveFull = live != null && liveUi?.active == true && liveExpanded
                 when {
                     liveFull && live != null -> LivePanel(live, liveName, onCollapse = { onLiveExpanded(false) })
-                    transcript != null && transcriptState != null -> {
-                        val knownThreads = workspaces.find { it.workspace_id == active.workspace_id }?.threads.orEmpty() +
-                            workspaces.filter { it.workspace_id != active.workspace_id }.flatMap { it.threads }
-                        CompanionConversation(transcript, transcriptState, active, knownThreads, voice, onBrain = { brainOnly = true },
+                    transcript != null && flags.loaded -> {
+                        val knownThreads = remember(workspaces, active.workspace_id) {
+                            workspaces.find { it.workspace_id == active.workspace_id }?.threads.orEmpty() +
+                                workspaces.filter { it.workspace_id != active.workspace_id }.flatMap { it.threads }
+                        }
+                        CompanionConversation(transcript, active, knownThreads, voice, onBrain = { brainOnly = true },
                             onSelection = { companion.persistBrain(active, it) },
                             onCitation = { onCitation(active.workspace_id, it) },
                             onOpenThread = { onOpenChat(active.workspace_id, it) })
@@ -529,7 +542,7 @@ private fun StripItem(row: StripRow) {
 }
 
 @Composable
-internal fun CompanionConversation(model: TranscriptModel, state: TranscriptState, active: CompanionEntry, threads: List<ThreadSummary>,
+internal fun CompanionConversation(model: TranscriptModel, active: CompanionEntry, threads: List<ThreadSummary>,
     voice: CompanionVoice?, onBrain: () -> Unit, onCitation: (FileCitation) -> Unit, onOpenThread: (String) -> Unit,
     /** R2: crew pills, Remembered chips and needs-you cards among the rows (the full companion screen). */
     inline: (List<TranscriptItem>) -> List<TranscriptItem> = { it },
@@ -539,8 +552,10 @@ internal fun CompanionConversation(model: TranscriptModel, state: TranscriptStat
         model.setVisible(true)
         onDispose { model.setVisible(false) }
     }
+    // Collected here, not by the screen around it: each streamed delta recomposes only the conversation.
+    val state by model.state.collectAsState()
     val rows = remember(state.thread) { state.thread?.let(::transcriptItems).orEmpty() }
-    val items = inline(rows)
+    val items = remember(rows, inline) { inline(rows) }
     val now = rememberNow(state.turn?.started_at_ms != null)
     val context = TranscriptContext(model, now, onCitation, state.turn?.started_at_ms, threads, onOpenThread)
     val name = active.name.ifBlank { "your companion" }

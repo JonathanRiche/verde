@@ -1,8 +1,11 @@
+import Foundation
 import UserNotifications
 
 /// Decrypts the relay's sealed payload with the core (`vc_push_open`) using the per-host push
 /// keys from the shared Keychain group, and replaces the generic placeholder alert. Any failure
-/// leaves the placeholder ("A Verde chat needs attention") exactly as delivered. Nothing is logged.
+/// leaves the placeholder ("A Verde chat needs attention") exactly as delivered. A push from a
+/// companion becomes a Communication Notification with the companion's avatar as the sender
+/// picture; if that fails the decrypted notification is delivered as is. Nothing is logged.
 final class NotificationService: UNNotificationServiceExtension {
     private var handler: ((UNNotificationContent) -> Void)?
     private var original: UNNotificationContent?
@@ -13,18 +16,42 @@ final class NotificationService: UNNotificationServiceExtension {
     ) {
         handler = contentHandler
         original = request.content
-        let content = PushContentBuilder.content(for: request.content) { SharedKeychain.pushRecords() }
-        deliver(content)
+        let opened = PushContentBuilder.decrypted(for: request.content) { SharedKeychain.pushRecords() }
+        guard let companion = PushContentBuilder.sender(opened.model) else {
+            deliver(opened.content)
+            return
+        }
+        let content = opened.content
+        // If time runs out while the avatar is drawn, the decrypted notification goes out.
+        lock.lock()
+        original = content
+        lock.unlock()
+        let conversation = content.threadIdentifier.isEmpty ? "companion:" + companion.id : content.threadIdentifier
+        // ImageRenderer draws on the main actor; the art is small (192 px) and cached per look.
+        Task { @MainActor in
+            let avatar = CompanionPushAvatar.png(companion.appearance)
+            let message = CompanionPushAvatar.communicationContent(content, companion: companion, avatar: avatar, conversation: conversation)
+            self.deliver(message ?? content)
+        }
     }
 
     override func serviceExtensionTimeWillExpire() {
-        if let original { deliver(original) }
+        lock.lock()
+        let fallback = original
+        lock.unlock()
+        if let fallback { deliver(fallback) }
     }
 
+    /// The avatar is drawn on the main actor while the expiry callback may arrive on another
+    /// thread: whichever comes first delivers, exactly once.
+    private let lock = NSLock()
+
     private func deliver(_ content: UNNotificationContent) {
-        guard let handler else { return }
+        lock.lock()
+        let handler = self.handler
         self.handler = nil
         original = nil
-        handler(content)
+        lock.unlock()
+        handler?(content)
     }
 }

@@ -21,7 +21,11 @@ pub const BackgroundTask = struct { row_id: []const u8, task_id: ?[]const u8 = n
 /// `message_id` is the stored message's ID (null for optimistic rows or legacy rows without one).
 /// `updated_at_ms` is the stored message's last update (null for live turn rows).
 /// `kind` "background_task" rows carry `background`; their `body` is the command alone.
-pub const Row = struct { id: []const u8, role: []const u8, kind: []const u8 = "message", author: []const u8 = "", body: []const u8, created_at_ms: ?i64 = null, delivery: []const u8 = "committed", attachments: []const Attachment = &.{}, tool: ?Tool = null, message_id: ?[]const u8 = null, background: ?Background = null, updated_at_ms: ?i64 = null };
+/// Who sent a user-side row when it was not the human (R6): `kind` is `companion` (or newer);
+/// `name` is the name stored when it was sent (prefer the roster's current name for `companion_id`).
+pub const Sender = struct { kind: []const u8, companion_id: []const u8 = "", name: []const u8 = "" };
+/// `sender`: null for the human's own rows and for assistant/tool/system rows.
+pub const Row = struct { id: []const u8, role: []const u8, kind: []const u8 = "message", author: []const u8 = "", body: []const u8, created_at_ms: ?i64 = null, delivery: []const u8 = "committed", attachments: []const Attachment = &.{}, tool: ?Tool = null, message_id: ?[]const u8 = null, background: ?Background = null, updated_at_ms: ?i64 = null, sender: ?Sender = null };
 pub const Turn = struct { turn_id: []const u8, status: []const u8, after_seq: []const u8 = "0", started_at_ms: ?i64 = null, elapsed_ms: i64 = 0, stop_pending: bool = false };
 pub const Approval = struct { turn_id: []const u8, call_id: []const u8, title: []const u8, body: []const u8, resolution: []const u8 = "idle", @"error": ?h.LocalError = null };
 pub const Followup = struct { id: []const u8, kind: []const u8, state: []const u8 = "pending", delivery: []const u8 = "unsent", turn_id: []const u8, steer_id: []const u8, next_turn_id: []const u8, text: []const u8, attachments: []const Attachment = &.{}, voice: bool = false, paused: bool = false, can_retry: bool = false, can_pull_back: bool = true, @"error": ?h.LocalError = null };

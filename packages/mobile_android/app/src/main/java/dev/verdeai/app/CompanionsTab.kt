@@ -387,11 +387,10 @@ internal fun CompanionScreen(
                     // Crew pills, Remembered chips and cards sit among the messages, at their time.
                     val inline = rememberCompanionInlines(companion, entry, crew, myCards, ::label, onOpenChat, onMemory = { tab = CompanionTab.Memory })
                     if (transcript != null && isActive) {
-                        val ts by transcript.state.collectAsState()
-                        val known = workspaces.flatMap { it.threads }
+                        val known = remember(workspaces) { workspaces.flatMap { it.threads } }
                         // Inside a companion's own chat `@` offers files, not companions.
                         CompositionLocalProvider(LocalCompanionMentions provides emptyList(), LocalCompanionAsk provides null) {
-                            CompanionConversation(transcript, ts, entry, known, voice, onBrain = onEdit, onCitation = { onCitation(entry.workspace_id, it) },
+                            CompanionConversation(transcript, entry, known, voice, onBrain = onEdit, onCitation = { onCitation(entry.workspace_id, it) },
                                 onOpenThread = { onOpenChat(entry.workspace_id, it) }, inline = inline,
                                 onSelection = { companion.persistBrain(entry, it) })
                         }
@@ -804,7 +803,16 @@ internal fun rememberCompanionInlines(companion: CompanionModel, entry: Companio
     val state by companion.state.collectAsState()
     val undone = remember(entry.id) { mutableStateListOf<String>() }
     val mine = activity?.takeIf { it.companion_id == entry.id }
-    return { items ->
+    // Stable across streamed deltas: the builder (and so the merged items) changes only when what it
+    // shows does. Values that change often are read inside the chips, which recompose on their own.
+    val canEdit = rememberUpdatedState(state.canEdit)
+    val labelNow = rememberUpdatedState(label)
+    val openNow = rememberUpdatedState(onOpenChat)
+    val memoryNow = rememberUpdatedState(onMemory)
+    val label: (String) -> String = { labelNow.value(it) }
+    val onOpenChat: (String, String) -> Unit = { ws, t -> openNow.value(ws, t) }
+    val onMemory: () -> Unit = { memoryNow.value() }
+    return remember(entry, crew, cards, mine) { { items ->
         val extras = ArrayList<Pair<Long?, TranscriptItem>>()
         crew.forEach { row ->
             extras += crewStartedAt(row, mine) to TranscriptItem.Extra("crew:" + row.key) {
@@ -813,7 +821,7 @@ internal fun rememberCompanionInlines(companion: CompanionModel, entry: Companio
         }
         rememberedIn(items).forEach { r ->
             extras += r.atMs to TranscriptItem.Extra("mem:" + r.rowId) {
-                RememberedChip(r, undone = r.memoryId in undone, enabled = state.canEdit) {
+                RememberedChip(r, undone = r.memoryId in undone, enabled = canEdit.value) {
                     companion.undoMemory(entry.id, r.memoryId) { undone += r.memoryId }
                 }
             }
@@ -823,14 +831,14 @@ internal fun rememberCompanionInlines(companion: CompanionModel, entry: Companio
         }
         inlineCards(cards, entry.thread_id).forEach { card ->
             extras += card.created_at_ms.takeIf { it > 0 } to TranscriptItem.Extra("card:${card.kind}:${card.id}") {
-                NeedsCard(card, entry, label, state.canEdit, onOpenChat,
+                NeedsCard(card, entry, label, canEdit.value, onOpenChat,
                     onRoutine = { approve -> companion.resolveRoutine(entry.id, card.schedule_id, approve) },
                     onAccess = { action -> companion.resolveAccess(entry.id, card.request_id, action) },
                 onSelfChange = { approve -> companion.resolveSelfChange(entry.id, card.request_id, approve) })
             }
         }
         mergeInline(items, extras)
-    }
+    } }
 }
 
 /** "Remembered: <text>" with Undo (`companion.memory.undo`). */

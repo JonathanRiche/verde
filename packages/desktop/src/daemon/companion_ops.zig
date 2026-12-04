@@ -8,6 +8,7 @@ const std = @import("std");
 const zqlite = @import("zqlite");
 const companions = @import("companions.zig");
 const schedules = @import("schedules.zig");
+const push = @import("push.zig");
 
 const Companion = companions.Companion;
 const HOME = companions.HOME_WORKSPACE_ID;
@@ -680,6 +681,57 @@ fn selfChangeTitle(arena: std.mem.Allocator, name: []const u8, change: []const u
     if (std.mem.eql(u8, change, "autonomy")) return std.fmt.allocPrint(arena, "{s} wants to be {s}", .{ name, value });
     if (std.mem.eql(u8, change, "routines_freely")) return std.fmt.allocPrint(arena, "{s} wants to create routines freely", .{name});
     return std.fmt.allocPrint(arena, "{s} wants to work in all workspaces", .{name});
+}
+
+// ---- proven callers (R6) -------------------------------------------------------
+
+/// The companion behind a verified caller token, as a message sender; null
+/// when the token is missing, forged, or names a thread that is not a
+/// companion's current thread. A bare `parent_thread_id` is never proof.
+pub fn senderForCallerToken(conn: zqlite.Conn, arena: std.mem.Allocator, token: ?[]const u8) !?@import("message_senders.zig").Sender {
+    const raw = token orelse return null;
+    if (raw.len == 0) return null;
+    const caller = (try @import("caller_token.zig").verifyAlloc(arena, raw)) orelse return null;
+    const companion = (try companions.findByThread(conn, arena, caller.workspace_id, caller.thread_id)) orelse return null;
+    return .{ .companion_id = companion.id, .name = companion.name };
+}
+
+// ---- push notifications -------------------------------------------------------
+
+/// Gives a push about a companion's thread (or a crew chat under one) its
+/// companion avatar fields and title: "<Name>" for its own thread, "<Name> ·
+/// <chat title>" for crew chats, never repeating the name. Caller holds the
+/// store mutex. Other notifications are left unchanged.
+pub fn decoratePush(conn: zqlite.Conn, arena: std.mem.Allocator, payload: *push.Payload) !void {
+    if (try companions.findByThread(conn, arena, payload.workspace_id, payload.thread_id)) |companion| {
+        payload.companion = pushRef(companion, false);
+        payload.title = companion.name;
+        return;
+    }
+    const parent = (try companions.parentForCrewChild(conn, arena, payload.workspace_id, payload.thread_id)) orelse return;
+    const companion = (try companions.find(conn, arena, parent.id)) orelse return;
+    payload.companion = pushRef(companion, true);
+    payload.title = try crewPushTitle(arena, companion.name, payload.title);
+}
+
+fn pushRef(companion: Companion, crew: bool) push.CompanionRef {
+    return .{ .id = companion.id, .name = companion.name, .look = companion.look, .shape = companion.shape, .color = companion.color, .crew = crew };
+}
+
+/// "<Name> · <title>", or just "<Name>" when the title is empty or already
+/// is (or starts with) the name.
+pub fn crewPushTitle(arena: std.mem.Allocator, name: []const u8, title: []const u8) ![]const u8 {
+    const trimmed = std.mem.trim(u8, title, " \t");
+    if (trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, name)) return name;
+    if (trimmed.len > name.len and std.ascii.startsWithIgnoreCase(trimmed, name)) {
+        const rest = std.mem.trimStart(u8, trimmed[name.len..], " ");
+        for ([_][]const u8{ "·", ":", "-", "—" }) |separator| {
+            if (std.mem.startsWith(u8, rest, separator)) {
+                return std.fmt.allocPrint(arena, "{s} · {s}", .{ name, std.mem.trim(u8, rest[separator.len..], " ") });
+            }
+        }
+    }
+    return std.fmt.allocPrint(arena, "{s} · {s}", .{ name, trimmed });
 }
 
 // ---- ask ------------------------------------------------------------------------

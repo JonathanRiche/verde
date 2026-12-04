@@ -1881,6 +1881,7 @@ fn makeSessionSetupRequestAlloc(
                 try stringify.objectField("env");
                 try stringify.beginArray();
                 try writeAcpNameValue(&stringify, "VERDE_MCP_MANAGED", "1");
+                if (@import("mcp.zig").turnCallerToken()) |token| try writeAcpNameValue(&stringify, @import("mcp.zig").CALLER_ENV, token);
                 try stringify.endArray();
             },
             .http => |http| {
@@ -1893,6 +1894,7 @@ fn makeSessionSetupRequestAlloc(
                 try writeAcpNameValue(&stringify, "Authorization", http.authorization);
                 try writeAcpNameValue(&stringify, "X-Verde-MCP-Client", http.client_name);
                 try writeAcpNameValue(&stringify, "X-Verde-MCP-Managed", "1");
+                if (@import("mcp.zig").turnCallerToken()) |token| try writeAcpNameValue(&stringify, @import("mcp.zig").CALLER_HEADER, token);
                 try stringify.endArray();
             },
         }

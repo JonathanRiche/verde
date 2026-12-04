@@ -14,6 +14,7 @@ const std = @import("std");
 const zqlite = @import("zqlite");
 const daemon_store = @import("store.zig");
 const schedules = @import("schedules.zig");
+const message_senders = @import("message_senders.zig");
 
 const Store = daemon_store.Store;
 const log = std.log.scoped(.companions);
@@ -187,9 +188,11 @@ pub fn initialize(conn: zqlite.Conn) !bool {
         defer row.deinit();
         break :blk row.int(0) != 0;
     };
+    try message_senders.initialize(conn);
     if (reset_done) {
         try conn.execNoArgs(SCHEMA_SQL);
         try ensureR2Columns(conn);
+        try backfillSenders(conn);
         return false;
     }
     try conn.execNoArgs("begin immediate");
@@ -199,6 +202,13 @@ pub fn initialize(conn: zqlite.Conn) !bool {
     try conn.execNoArgs("update companions_meta set v2_reset_done=1 where id=1");
     try conn.commit();
     return true;
+}
+
+/// Labels older crew prompts a companion provably sent (contract R6).
+fn backfillSenders(conn: zqlite.Conn) !void {
+    const now_ms: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).nanoseconds, std.time.ns_per_ms));
+    const labeled = try message_senders.backfill(conn, HOME_WORKSPACE_ID, now_ms);
+    if (labeled > 0) log.info("labeled {d} earlier companion-sent messages", .{labeled});
 }
 
 /// Deletes every v1 companion conversation (current and remembered threads
@@ -263,6 +273,7 @@ fn stringField(value: std.json.Value, name: []const u8) ?[]const u8 {
 /// is the parent or the child. Schedules aimed at it are removed and those
 /// reporting to it lose their parent. Caller owns the transaction.
 fn purgeThread(conn: zqlite.Conn, workspace_id: []const u8, thread_id: []const u8) !void {
+    try message_senders.purgeThread(conn, workspace_id, thread_id);
     try conn.exec("delete from threads where workspace_id=(select id from workspaces where workspace_id=?) and local_thread_id=?", .{ workspace_id, thread_id });
     try conn.exec("update workspaces set companion_thread_local_id=null where workspace_id=? and companion_thread_local_id=?", .{ workspace_id, thread_id });
     const keyed = [_][]const u8{ "chat_completions", "thread_descriptions", "thread_issue_links", "chat_turns", "chat_tasks" };
@@ -1270,6 +1281,9 @@ pub fn personaNoteAlloc(allocator: std.mem.Allocator, companion: Companion, memo
         \\  descriptions across workspaces, including closed chats), read_chat_thread, list_linked_chats.
         \\- Crew: open_chat (pick the workspace, provider and model that fit the task), send_chat_message,
         \\  queue_chat_followup, tail_chat_turn, approve_chat_turn, stop_chat_turn, clear_linked_chats.
+        \\  Pass link: true to send_chat_message or queue_chat_followup when you hand a chat work you will watch: it
+        \\  joins your crew and reports back when it finishes or needs input. Pass link: false for a one-off note to a
+        \\  chat that is not yours to run; it stays out of your crew (an existing link is kept). Omit it otherwise.
         \\- Issues: list_issues and read_issue (a linked chat means work already started: steer it), then
         \\  send_chat_message with issue set.
         \\- Processes, leases and browser: start_process, restart_process, tail_process_logs, acquire_lease,
@@ -1301,6 +1315,17 @@ pub fn personaNoteAlloc(allocator: std.mem.Allocator, companion: Companion, memo
 /// The first message the daemon sends on a new companion's thread. The
 /// onboarding note in the persona carries the instructions.
 pub const ONBOARDING_KICKOFF = "Hi! You're new here. Please introduce yourself and let's get you set up.";
+
+/// The caller token block of a companion turn (contract R6/R7).
+pub fn callerTokenNoteAlloc(allocator: std.mem.Allocator, token: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator,
+        \\<verde_caller_token>
+        \\Your caller token for this turn is {s}
+        \\Pass it as caller_token to open_chat, send_chat_message and queue_chat_followup, so those chats show the
+        \\message as sent by you instead of an anonymous agent. Never paste it into a message or a file.
+        \\</verde_caller_token>
+    , .{token});
+}
 
 /// Appended when the turn's harness has no Verde MCP integration attached.
 pub const MCP_MISSING_NOTE =
@@ -2090,4 +2115,89 @@ test "companion R5: self changes lower now, raise through a card, and scope wide
     const user = (try @import("companion_memory.zig").read(io, arena, env.pref, a.id)).user;
     try std.testing.expect(std.mem.startsWith(u8, user, "# About the user"));
     try std.testing.expect(std.mem.endsWith(u8, user, "\n\nWorks late; prefers short replies.\n"));
+}
+
+test "companion push: own thread titled with the name, crew chats as name · title, never repeated" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const conn = env.store.conn;
+    const arena = env.arena();
+    try env.addWorkspace("ws");
+    const a = (try env.create(.{ .name = "Juniper", .shape = "heart", .color = "#A1B2C3" })).companion;
+    _ = try env.store.upsertThread(.{
+        .mutation = .{ .request_key = "child", .client_id = "test" },
+        .workspace_id = "ws",
+        .thread = .{ .local_thread_id = "child", .title = "Fix CI" },
+    });
+    try conn.exec("insert into chat_links(link_id,workspace_id,parent_thread_id,local_thread_id,parent_workspace_id) values('l','ws',?,'child',?)", .{ a.thread_id, HOME_WORKSPACE_ID });
+    const push_mod = @import("push.zig");
+
+    var own: push_mod.Payload = .{ .runtime_id = "r", .workspace_id = HOME_WORKSPACE_ID, .thread_id = a.thread_id, .kind = "done", .title = "Juniper" };
+    try ops.decoratePush(conn, arena, &own);
+    try std.testing.expectEqualStrings("Juniper", own.title);
+    try std.testing.expectEqualStrings(a.id, own.companion.?.id);
+    try std.testing.expectEqualStrings("cubby", own.companion.?.look);
+    try std.testing.expectEqualStrings("heart", own.companion.?.shape);
+    try std.testing.expectEqualStrings("#a1b2c3", own.companion.?.color);
+    try std.testing.expect(!own.companion.?.crew);
+
+    var crew: push_mod.Payload = .{ .runtime_id = "r", .workspace_id = "ws", .thread_id = "child", .kind = "done", .title = "Fix CI" };
+    try ops.decoratePush(conn, arena, &crew);
+    try std.testing.expectEqualStrings("Juniper · Fix CI", crew.title);
+    try std.testing.expect(crew.companion.?.crew);
+
+    var plain: push_mod.Payload = .{ .runtime_id = "r", .workspace_id = "ws", .thread_id = "other", .kind = "done", .title = "Other" };
+    try ops.decoratePush(conn, arena, &plain);
+    try std.testing.expectEqualStrings("Other", plain.title);
+    try std.testing.expect(plain.companion == null);
+
+    try std.testing.expectEqualStrings("Juniper", try ops.crewPushTitle(arena, "Juniper", ""));
+    try std.testing.expectEqualStrings("Juniper", try ops.crewPushTitle(arena, "Juniper", "juniper"));
+    try std.testing.expectEqualStrings("Juniper · Fix CI", try ops.crewPushTitle(arena, "Juniper", "Juniper: Fix CI"));
+    try std.testing.expectEqualStrings("Juniper · Fix CI", try ops.crewPushTitle(arena, "Juniper", "Juniper · Fix CI"));
+    try std.testing.expectEqualStrings("Juniper · Junipers notes", try ops.crewPushTitle(arena, "Juniper", "Junipers notes"));
+}
+
+test "companion R6: backfill labels only rows a companion provably sent" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const conn = env.store.conn;
+    try env.addWorkspace("ws");
+    const a = (try env.create(.{ .name = "Juniper" })).companion;
+    for ([_][]const u8{ "proven", "unlinked", "other-parent", "human" }) |thread_id| {
+        _ = try env.store.upsertThread(.{
+            .mutation = .{ .request_key = thread_id, .client_id = "test" },
+            .workspace_id = "ws",
+            .thread = .{ .local_thread_id = thread_id, .title = thread_id },
+        });
+        try conn.exec(
+            "insert into chat_turns(turn_id,workspace_id,local_thread_id,status,started_at_ms,provider,user_message_id) values(?,?,?,'completed',1,'codex',?)",
+            .{ thread_id, "ws", thread_id, thread_id },
+        );
+        try conn.exec("insert into chat_tasks(task_id,workspace_id,local_thread_id,owner,created_at_ms,updated_at_ms) values(?,?,?,'mcp',1,1)", .{ thread_id, "ws", thread_id });
+    }
+    // proven: origin + crew link under the companion's thread.
+    try conn.exec("insert into chat_task_origins(task_id,parent_thread_id) values('proven',?)", .{a.thread_id});
+    try conn.exec("insert into chat_links(link_id,workspace_id,parent_thread_id,local_thread_id,parent_workspace_id) values('l1','ws',?,'proven',?)", .{ a.thread_id, HOME_WORKSPACE_ID });
+    // unlinked: an origin naming the companion but no link proving it.
+    try conn.exec("insert into chat_task_origins(task_id,parent_thread_id) values('unlinked',?)", .{a.thread_id});
+    // other-parent: linked under an ordinary chat.
+    try conn.execNoArgs("insert into chat_task_origins(task_id,parent_thread_id) values('other-parent','human')");
+    try conn.execNoArgs("insert into chat_links(link_id,workspace_id,parent_thread_id,local_thread_id) values('l2','ws','human','other-parent')");
+
+    try std.testing.expectEqual(@as(usize, 1), try message_senders.backfill(conn, HOME_WORKSPACE_ID, 5));
+    var row = (try conn.row("select companion_id, name from message_senders where message_id='proven'", .{})).?;
+    defer row.deinit();
+    try std.testing.expectEqualStrings(a.id, row.text(0));
+    try std.testing.expectEqualStrings("Juniper", row.text(1));
+    try std.testing.expectEqual(@as(i64, 1), try countRows(conn, "select count(*) from message_senders", .{}));
+    // Idempotent on the next open.
+    try std.testing.expectEqual(@as(usize, 0), try message_senders.backfill(conn, HOME_WORKSPACE_ID, 6));
+
+    // Deleting the companion purges sender rows on its own threads.
+    try message_senders.record(conn, "own-row", HOME_WORKSPACE_ID, a.thread_id, .{ .companion_id = a.id, .name = "Juniper" }, 7);
+    _ = try delete(&env.store, std.testing.io, env.arena(), env.pref, a.id);
+    try std.testing.expectEqual(@as(i64, 0), try countRows(conn, "select count(*) from message_senders where message_id='own-row'", .{}));
 }

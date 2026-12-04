@@ -226,7 +226,8 @@ internal fun transcriptItems(view: ChatThreadView): List<TranscriptItem> {
             isDiffRow(row) -> TranscriptItem.Diff(row)
             isThinkRow(row) -> TranscriptItem.Think(row)
             index == lastUsage -> TranscriptItem.Usage(row, view.usage!!)
-            row.role == "system" -> TranscriptItem.Notice(row)
+            // R6: a steer stored as "system" is still a message (from an agent), not a notice.
+            row.role == "system" && parentSteerBody(row.role, row.body) == null -> TranscriptItem.Notice(row)
             else -> TranscriptItem.Message(row)
         })
     }

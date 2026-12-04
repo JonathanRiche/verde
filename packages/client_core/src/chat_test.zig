@@ -871,6 +871,34 @@ test "the thread view lists transcript subagents from saved and live rows, newes
     try expect(list[3].updated_at_ms.? == 1000);
 }
 
+test "a subagent resumed in a later turn keeps its title instead of the transcript header" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    _ = try f.intent("thread_open", .{});
+    _ = try f.storage(null, false);
+    // The launching turn saved the card with its input; a later turn reopens the same
+    // call with only streamed transcript (no title, no input), as Claude's bridge does.
+    try f.recorded("chat.message.list",
+        \\{"messages":[
+        \\{"sort_index":1,"message_id":"saved-agent","role":"system","author":"Subagent","body":"Input:\n{\"description\":\"Audit deps\"}","images":[],"image":null,"tool_call_id":"agent-1","tool_call_kind":"subagent","tool_call_status":"in_progress","created_at_ms":1000,"updated_at_ms":1000}
+        \\],"next_cursor":null,"store_revision":2}
+    );
+    try f.seedTurn();
+    try f.tail(.{ .status = "running", .events = .{
+        .{ .seq = 1, .kind = "tool_call", .payload_json = "{\"call_id\":\"agent-1\",\"title\":\"\",\"kind\":\"subagent\",\"status\":\"in_progress\"}" },
+        .{ .seq = 2, .kind = "tool_call", .payload_json = "{\"call_id\":\"agent-1\",\"title\":\"\",\"kind\":\"subagent\",\"transcript\":\"{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"Back at it.\\\"}\\n\"}" },
+        .{ .seq = 3, .kind = "tool_call", .payload_json = "{\"call_id\":\"agent-2\",\"title\":\"\",\"kind\":\"subagent\",\"status\":\"in_progress\",\"transcript\":\"{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"hi\\\"}\\n\"}" },
+    } });
+    const view = try std.json.parseFromValueLeaky(wire.Query(m.ThreadView), f.a(), try f.query("thread"), .{ .ignore_unknown_fields = true });
+    const list = view.data.?.orchestration.?.subagents;
+    try expect(list.len == 2);
+    try eql("agent-2", list[0].tool_call_id.?);
+    // No earlier card to borrow from: the generic name, never the section header.
+    try eql("Subagent", list[0].title);
+    try eql("agent-1", list[1].tool_call_id.?);
+    try eql("Audit deps", list[1].title);
+}
+
 test "orchestration projects hidden cross-workspace agents and stable activity ordering" {
     var f = try Fixture.init();
     defer f.deinit();
@@ -945,4 +973,168 @@ test "Muse Ember fallback preserves Wonder default and existing model choices" {
     const efforts = [_][]const u8{ "", "minimal", "low", "medium", "high", "xhigh", "max" };
     try expect(out.efforts.len == efforts.len);
     for (out.efforts, efforts) |effort, expected_effort| try eql(expected_effort, effort.id);
+}
+
+// ---- chat_watch: a second thread that keeps streaming while focus is elsewhere ----
+
+fn focusAway(f: *Fixture) !void {
+    _ = try f.event("focus", .{ .intent_id = try std.fmt.allocPrint(f.a(), "away-{d}", .{f.serial}), .workspace_id = "elsewhere", .thread_id = @as(?[]const u8, null), .terminal_id = @as(?[]const u8, null) });
+    f.serial += 1;
+}
+
+/// A turn the daemon started (companion ask, routine): it reaches the core through the sync snapshot.
+fn daemonTurn(f: *Fixture, turn_id: []const u8) !void {
+    var tx = try h.Transaction.init(&f.host);
+    defer tx.deinit();
+    tx.state.sync.snapshot = try h.parse(tx.allocator(), try h.encode(f.a(), .{ .turns = .{.{ .workspace_id = ws, .local_thread_id = thread, .turn_id = turn_id, .status = "running", .started_at_ms = 1790363200000 }} }));
+    try chat.pump(&tx);
+    _ = try tx.commit(&f.host, f.a());
+}
+
+test "an unwatched thread without focus does not tail a daemon-started turn" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    try focusAway(&f);
+    try daemonTurn(&f, "ask-turn");
+    try std.testing.expectError(error.MissingRequest, f.find("chat.turn.tail"));
+}
+
+test "a watched thread streams a daemon-started turn progressively while another screen has focus" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    _ = try f.intent("chat_watch", .{ .on = true });
+    try focusAway(&f);
+    try expect(!f.host.state.chat.threads[0].focused and f.host.state.chat.threads[0].watched);
+    try daemonTurn(&f, "ask-turn");
+    try eql("ask-turn", p.s(try f.params("chat.turn.tail"), "turn_id"));
+    try f.tail(.{ .status = "running", .events = .{.{ .seq = 1, .kind = "assistant_delta", .payload_json = "{\"text\":\"Hel\"}" }} });
+    try eql("Hel", f.host.state.chat.threads[0].overlay[0].body);
+    try f.tick(160);
+    try expect(p.uint(p.get(try f.params("chat.turn.tail"), "after_seq")).? == 1);
+    try f.tail(.{ .status = "running", .events = .{.{ .seq = 2, .kind = "assistant_delta", .payload_json = "{\"text\":\"lo there\"}" }} });
+    try eql("Hello there", f.host.state.chat.threads[0].overlay[0].body);
+    // Still watched after more focus changes.
+    try focusAway(&f);
+    try expect(f.host.state.chat.threads[0].watched);
+}
+
+test "a watched thread finalizes to the durable transcript once, then unwatching stops the next tail" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    _ = try f.intent("chat_watch", .{ .on = true });
+    try focusAway(&f);
+    try f.seedTurn();
+    const tails = try h.parse(f.a(), @embedFile("fixtures/chat/tails.json"));
+    for (tails.array.items, 0..) |tail_, i| {
+        if (i > 0) try f.tick(160);
+        _ = try f.response("chat.turn.tail", tail_, null);
+    }
+    const streamed_id = try f.a().dupe(u8, f.host.state.chat.threads[0].overlay[1].id);
+    try f.recorded("chat.message.list", @embedFile("fixtures/chat/committed.json"));
+    try expect(f.host.state.chat.threads[0].overlay.len == 0);
+    var copies: usize = 0;
+    for (f.host.state.chat.threads[0].rows) |r| if (h.eq(r.id, streamed_id)) {
+        try eql("stub-ok", r.body);
+        copies += 1;
+    };
+    try expect(copies == 1);
+    _ = try f.intent("chat_watch", .{ .on = false });
+    try expect(!f.host.state.chat.threads[0].watched);
+    try daemonTurn(&f, "later-turn");
+    try std.testing.expectError(error.MissingRequest, f.find("chat.turn.tail"));
+}
+
+test "a watched tail cancelled by backgrounding resumes at its cursor" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    _ = try f.intent("chat_watch", .{ .on = true });
+    try focusAway(&f);
+    try daemonTurn(&f, "ask-turn");
+    try f.tail(.{ .status = "running", .events = .{.{ .seq = 1, .kind = "assistant_delta", .payload_json = "{\"text\":\"one\"}" }} });
+    try f.tick(160);
+    _ = try f.find("chat.turn.tail");
+    _ = try f.event("background", .{});
+    try expect(f.host.state.chat.threads[0].@"error" == null);
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        tx.state.lifecycle = .foreground;
+        try rpc.attachBearer(&tx, "fixture-token", "0123456789abcdef0123456789abcdef", "fixture-pin");
+        tx.state.rpc.phase = .ready;
+        _ = try tx.commit(&f.host, f.a());
+    }
+    f.now += 1000;
+    _ = try f.event("foreground", .{});
+    try expect(f.host.state.chat.threads[0].watched);
+    try expect(p.uint(p.get(try f.params("chat.turn.tail"), "after_seq")).? == 1);
+}
+
+test "watching a thread that is not loaded yet pages it in; on:false clears it" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const v = try f.intent("chat_watch", .{ .on = true });
+    _ = v;
+    try expect(f.host.state.chat.threads[0].watched and !f.host.state.chat.threads[0].focused);
+    _ = try f.storage(null, false);
+    try f.recorded("chat.message.list", @embedFile("fixtures/chat/page-0.json"));
+    try expect(f.host.state.chat.threads[0].rows.len == 40);
+    _ = try f.intent("chat_watch", .{ .on = false });
+    try expect(!f.host.state.chat.threads[0].watched);
+}
+
+// ---- R6: companion sender attribution ----
+
+test "rows carry the companion sender from stored messages, the tail's user_sender and steer events" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    _ = try f.intent("thread_open", .{});
+    _ = try f.storage(null, false);
+    var page0 = try h.parse(f.a(), @embedFile("fixtures/chat/page-0.json"));
+    const first = &page0.object.getPtr("messages").?.array.items[0];
+    try first.object.put(f.a(), "sender", try f.value(.{ .kind = "companion", .companion_id = "cmp_a", .name = "Juniper" }));
+    // A sender naming no companion is a human row.
+    try page0.object.getPtr("messages").?.array.items[1].object.put(f.a(), "sender", try f.value(.{ .kind = "companion" }));
+    _ = try f.response("chat.message.list", page0, null);
+    if (@import("chat_catalogs.zig").supportsModelDiscovery(f.host.state.chat.threads[0].metadata.provider)) try f.reply("provider.models.list", .{ .models = .{} });
+    var t = &f.host.state.chat.threads[0];
+    var found = false;
+    for (t.rows) |r| {
+        if (h.eq(r.id, "old-5")) {
+            try eql("companion", r.sender.?.kind);
+            try eql("cmp_a", r.sender.?.companion_id);
+            try eql("Juniper", r.sender.?.name);
+            found = true;
+        } else try expect(r.sender == null);
+    }
+    try expect(found);
+    // The live user row of a companion-sent turn, then a companion steer inside it.
+    try f.seedTurn();
+    try f.tail(.{ .status = "running", .user_message_id = "turn-user", .user_prompt = "Please check CI", .user_sender = .{ .kind = "companion", .companion_id = "cmp_a", .name = "Juniper" }, .events = .{
+        .{ .seq = 1, .kind = "assistant_delta", .payload_json = "{\"text\":\"On it\"}" },
+        .{ .seq = 2, .kind = "steer", .payload_json = "{\"message_id\":\"turn:fixture-turn:steer:s1\",\"title\":\"Steer\",\"body\":\"also lint\",\"steer_id\":\"s1\",\"sender\":{\"kind\":\"companion\",\"companion_id\":\"cmp_a\",\"name\":\"Juniper\"}}" },
+        .{ .seq = 3, .kind = "steer", .payload_json = "{\"message_id\":\"turn:fixture-turn:steer:s2\",\"title\":\"Steer\",\"body\":\"from me\",\"steer_id\":\"s2\"}" },
+    } });
+    t = &f.host.state.chat.threads[0];
+    var user = false;
+    var companion_steer = false;
+    var human_steer = false;
+    for (t.overlay) |r| {
+        if (h.eq(r.id, "turn-user")) {
+            try eql("cmp_a", r.sender.?.companion_id);
+            user = true;
+        } else if (h.eq(r.message_id orelse "", "turn:fixture-turn:steer:s1")) {
+            try eql("Juniper", r.sender.?.name);
+            companion_steer = true;
+        } else if (h.eq(r.message_id orelse "", "turn:fixture-turn:steer:s2")) {
+            try expect(r.sender == null);
+            human_steer = true;
+        } else try expect(r.sender == null);
+    }
+    try expect(user and companion_steer and human_steer);
+    const json = try h.encode(f.a(), try f.query("thread"));
+    try expect(std.mem.indexOf(u8, json, "\"sender\":{\"kind\":\"companion\"") != null);
 }

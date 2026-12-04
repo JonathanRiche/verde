@@ -129,6 +129,13 @@ data class ChatBackgroundTask(
 )
 
 @Serializable
+data class ChatSender(
+    val `kind`: String,
+    val `companion_id`: String = "",
+    val `name`: String = "",
+)
+
+@Serializable
 data class ChatRow(
     val `id`: String,
     val `role`: String,
@@ -142,6 +149,7 @@ data class ChatRow(
     val `message_id`: String? = null,
     val `background`: ChatBackground? = null,
     val `updated_at_ms`: Long? = null,
+    val `sender`: ChatSender? = null,
 )
 
 @Serializable
@@ -679,6 +687,18 @@ data class EventRetryConnection(
     val `now_ms`: Long,
     val `wall_time_ms`: Long,
     val `intent_id`: String,
+) : Event()
+
+@Serializable
+@SerialName("chat_watch")
+data class EventChatWatch(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `workspace_id`: String,
+    val `thread_id`: String,
+    val `on`: Boolean,
 ) : Event()
 
 @Serializable
@@ -2254,6 +2274,16 @@ data class PushOpenRequest(
 )
 
 @Serializable
+data class PushCompanion(
+    val `id`: String,
+    val `name`: String = "",
+    val `look`: CompanionLook = CompanionLook.`cubby`,
+    val `shape`: CompanionShape = CompanionShape.`cube`,
+    val `color`: String = "auto",
+    val `crew`: Boolean = false,
+)
+
+@Serializable
 data class PushNotification(
     val `api_version`: Long,
     val `opened`: Boolean,
@@ -2272,6 +2302,7 @@ data class PushNotification(
     val `actions`: List<String>,
     val `dedupe_key`: String?,
     val `duplicate`: Boolean,
+    val `companion`: PushCompanion? = null,
 )
 
 @Serializable

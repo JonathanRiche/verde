@@ -4907,6 +4907,7 @@ pub fn handleMcp(allocator: std.mem.Allocator, out: output.Output, io: std.Io) !
     var fallback_owner_buffer: [64]u8 = undefined;
     const fallback_owner = try std.fmt.bufPrint(&fallback_owner_buffer, "mcp:stdio:{d}", .{platform_runtime.processId()});
     const default_owner = getenvSlice("VERDE_MCP_OWNER") orelse getenvSlice("VERDE_SESSION_ID") orelse fallback_owner;
+    mcp_transport_caller_token = getenvSlice("VERDE_CALLER_TOKEN");
 
     const stdin_file = std.Io.File.stdin();
     var read_buffer: [256 * 1024]u8 = undefined;
@@ -4936,12 +4937,23 @@ pub fn handleMcp(allocator: std.mem.Allocator, out: output.Output, io: std.Io) !
 }
 
 /// In-process adapter used by the daemon-owned Streamable HTTP listener.
+/// The transport's caller token for the tool call being handled (contract
+/// R6): the `X-Verde-Caller` header on HTTP, `VERDE_CALLER_TOKEN` on stdio.
+/// The daemon verifies it; an explicit `caller_token` argument wins.
+threadlocal var mcp_transport_caller_token: ?[]const u8 = null;
+
+fn mcpCallerToken(arguments: std.json.Value) ?[]const u8 {
+    return mcpArgString(arguments, "caller_token") orelse mcp_transport_caller_token;
+}
+
 pub fn handleMcpHttpRequest(
     allocator: std.mem.Allocator,
     io: std.Io,
     request: []const u8,
     context: mcp_http.RequestContext,
 ) !?[]u8 {
+    mcp_transport_caller_token = context.caller_token;
+    defer mcp_transport_caller_token = null;
     if (context.internal_task_watch) {
         var parsed = try std.json.parseFromSlice(std.json.Value, allocator, request, .{});
         defer parsed.deinit();
@@ -5773,6 +5785,8 @@ const CHAT_SEND_MCP_INPUTS = [_]McpToolInput{
     .{ .name = "project_path", .type_name = "string", .description = "Optional provider working directory; defaults to VERDE_WORKSPACE_PATH. Required when that environment variable is absent." },
     .{ .name = "turn_id", .type_name = "string", .description = "Optional stable turn id for idempotent retry; minted when omitted." },
     .{ .name = "title", .type_name = "string", .description = "Optional short title for this task (single line, at most 200 bytes). Set it when reusing a child chat for a new task so the chat list and orchestration drawer show the current task instead of the first one." },
+    .{ .name = "link", .type_name = "boolean", .description = "true: link this chat under you (it joins your crew and reports back when it finishes or needs input). false: never link (an existing link is kept). Omit for the default (link when parent_thread_id is given)." },
+    .{ .name = "caller_token", .type_name = "string", .description = "Companions: your caller token from your instructions, so the message is shown as sent by you. Others omit it." },
 };
 
 const ISSUE_LIST_MCP_INPUTS = [_]McpToolInput{
@@ -5796,6 +5810,8 @@ const CHAT_FOLLOWUP_MCP_INPUTS = [_]McpToolInput{
     .{ .name = "image_paths", .type_name = "array", .items_type_name = "string", .description = "Optional local images." },
     .{ .name = "steer_id", .type_name = "string", .description = "Stable retry id; minted when omitted." },
     .{ .name = "parent_thread_id", .type_name = "string", .description = "Your Verde local thread id, so the child knows which agent is steering it." },
+    .{ .name = "link", .type_name = "boolean", .description = "true: link the steered chat under you (it joins your crew and reports back when this turn finishes or needs input). false or omitted: no new link." },
+    .{ .name = "caller_token", .type_name = "string", .description = "Companions: your caller token from your instructions, so the message is shown as sent by you. Others omit it." },
 };
 
 const CHAT_TAIL_MCP_INPUTS = [_]McpToolInput{
@@ -6401,6 +6417,8 @@ fn mcpToolsCall(
             .task_owner = default_owner,
             .parent_thread_id = mcpArgString(arguments, "parent_thread_id"),
             .title = mcpArgString(arguments, "title"),
+            .caller_token = mcpCallerToken(arguments),
+            .link = mcpArgBool(arguments, "link"),
         }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
         defer allocator.free(response);
         if (mcpTasksSupported(params)) {
@@ -6432,6 +6450,8 @@ fn mcpToolsCall(
             .prompt = steer_prompt,
             .image_paths = image_paths,
             .steer_id = mcpArgString(arguments, "steer_id"),
+            .caller_token = mcpCallerToken(arguments),
+            .link = mcpArgBool(arguments, "link"),
         }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
         defer allocator.free(response);
         return try mcpToolTextResult(allocator, out, id_value, response, tool_name);
@@ -7239,6 +7259,9 @@ const ChatDaemonFollowupArgs = struct {
     image_paths: []const []const u8 = &.{},
     /// Stable id for idempotent retry; minted when null.
     steer_id: ?[]const u8 = null,
+    /// Contract R6/R7: proven caller and per-call link choice.
+    caller_token: ?[]const u8 = null,
+    link: ?bool = null,
 };
 
 fn chatPaneThreadIndexFromLayout(allocator: std.mem.Allocator, layout_json: []const u8, pane_id: u32) !?usize {
@@ -7367,6 +7390,8 @@ fn chatDaemonFollowupEnvelopeAlloc(allocator: std.mem.Allocator, io: std.Io, fol
         .prompt = followup.prompt,
         .image_paths = followup.image_paths,
         .steer_id = steer_id,
+        .caller_token = followup.caller_token,
+        .link = followup.link,
     });
     defer followup_response.deinit();
     if (!followup_response.response.isOk()) return try daemonResponseEnvelopeAlloc(allocator, &followup_response);
@@ -7524,6 +7549,9 @@ fn issueLabelOptions(argv: []const []const u8, storage: *[headless.issue_protoco
 const ChatDaemonSendArgs = struct {
     task_owner: ?[]const u8 = null,
     parent_thread_id: ?[]const u8 = null,
+    /// Contract R6/R7: proven caller and per-call link choice.
+    caller_token: ?[]const u8 = null,
+    link: ?bool = null,
     workspace_id: []const u8,
     local_thread_id: []const u8,
     prompt: []const u8,
@@ -7597,6 +7625,8 @@ fn chatDaemonSendEnvelopeAlloc(allocator: std.mem.Allocator, io: std.Io, send: C
         .turn_id = turn_id,
         .task_owner = send.task_owner,
         .parent_thread_id = send.parent_thread_id,
+        .caller_token = send.caller_token,
+        .link = send.link,
         .workspace_id = send.workspace_id,
         .local_thread_id = send.local_thread_id,
         .project_path = send.project_path,

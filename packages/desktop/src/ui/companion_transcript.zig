@@ -159,12 +159,18 @@ pub fn companionForThread(state: *runtime.AppState, thread: *const chat_types.Ch
     return state.companion_roster.indexForThread(project.id, thread.local_thread_id);
 }
 
-/// Items for the current thread when it is a companion's thread; refreshes
-/// their data in the background. Empty otherwise.
+/// Keeps the items' data (crew index, activity, cards) fresh in the
+/// background; once per frame from the transcript pass, never per row.
+pub fn refreshData(state: *runtime.AppState, thread: *const chat_types.ChatThread) void {
+    const index = companionForThread(state, thread) orelse return;
+    composer_mentions.refreshCompanionThreadData(state, state.companion_roster.entries[index].id.slice(), @intCast(@divTrunc(profiler.nowNs(), std.time.ns_per_ms)));
+}
+
+/// Items for the current thread when it is a companion's thread (cached per
+/// thread, message count and data revision). Empty otherwise.
 pub fn extrasFor(state: *runtime.AppState, thread: *const chat_types.ChatThread) []const Extra {
     const index = companionForThread(state, thread) orelse return &.{};
     const companion = &state.companion_roster.entries[index];
-    composer_mentions.refreshCompanionThreadData(state, companion.id.slice(), @intCast(@divTrunc(profiler.nowNs(), std.time.ns_per_ms)));
     const key_thread = @intFromPtr(thread);
     const revision = composer_mentions.extrasRevision();
     if (cache.thread != key_thread or cache.messages_len != thread.messages.items.len or cache.revision != revision or cache.companion_index != index) {
@@ -173,12 +179,18 @@ pub fn extrasFor(state: *runtime.AppState, thread: *const chat_types.ChatThread)
         cache.revision = revision;
         cache.companion_index = index;
         cache.count = buildExtras(thread.messages.items, companion.id.slice(), companion.thread_id.slice(), composer_mentions.crewEntries(), composer_mentions.cards(), &cache.extras);
+        // Only items inside the committed rows shape their layout; trailing
+        // ones (after the newest row) are laid out below it, see `trailingStart`.
         var hasher = std.hash.Wyhash.init(0x51C0_77E5);
+        const trailing = trailingStart(thread.messages.items.len);
+        var in_rows: usize = 0;
         for (cache.extras[0..cache.count]) |extra| {
+            if (extra.anchor >= trailing) continue;
+            in_rows += 1;
             hasher.update(std.mem.asBytes(&extra.anchor));
             hasher.update(std.mem.asBytes(&extra.kind));
         }
-        cache.layout_hash = hasher.final();
+        cache.layout_hash = if (in_rows == 0) 0 else hasher.final();
     }
     return cache.extras[0..cache.count];
 }
@@ -189,12 +201,39 @@ pub fn layoutHash(state: *runtime.AppState) u64 {
     if (state.project_controller.projects.items.len == 0) return 0;
     const thread = state.currentThread();
     if (extrasFor(state, thread).len == 0) return 0;
+    // Zero while every item trails the rows: no row relayout.
     return cache.layout_hash;
 }
 
-/// Extra height after the layout row covering `[start, end)`.
+/// Items anchored at or after this message index are "trailing": they sit
+/// after the newest committed row (crew opened since, the latest remember)
+/// and move as rows commit, so they stay out of the rows' layout.
+pub fn trailingStart(messages_len: usize) usize {
+    return messages_len -| 1;
+}
+
+/// Extra height after the layout row covering `[start, end)`; trailing
+/// items are excluded (see `trailingHeight`).
 pub fn rowExtrasHeight(state: *runtime.AppState, thread: *const chat_types.ChatThread, start: usize, end: usize) f32 {
-    return blockHeight(extrasFor(state, thread), start, end);
+    return blockHeight(extrasFor(state, thread), start, @min(end, trailingStart(thread.messages.items.len)));
+}
+
+/// Height of the trailing items, laid out after the committed rows like the
+/// pending slash command row; changing it never rebuilds the row layout.
+pub fn trailingHeight(state: *runtime.AppState, thread: *const chat_types.ChatThread) f32 {
+    if (thread.messages.items.len == 0) return 0.0;
+    return blockHeight(extrasFor(state, thread), trailingStart(thread.messages.items.len), std.math.maxInt(usize));
+}
+
+/// Draws the trailing items from `content_y`; returns the y below them.
+pub fn renderTrailing(state: *runtime.AppState, thread: *const chat_types.ChatThread, column: palette.Rect, content_y: f32, clip: palette.Rect, live: bool) f32 {
+    const extras = extrasFor(state, thread);
+    if (extras.len == 0 or thread.messages.items.len == 0) return content_y;
+    const start = trailingStart(thread.messages.items.len);
+    const h = blockHeight(extras, start, std.math.maxInt(usize));
+    if (h <= 0.0) return content_y;
+    renderBlock(state, extras, start, std.math.maxInt(usize), column, content_y + h, clip, live);
+    return content_y + h;
 }
 
 // ---- rendering -------------------------------------------------------------------
@@ -757,4 +796,73 @@ test "companion composer: no project chip, Message <Name> placeholder, brain cha
     const before = state.companion_sync.queue_len;
     state.persistCompanionThreadBrain(companion_roster.HOME_WORKSPACE_ID, thread);
     try testing.expectEqual(before, state.companion_sync.queue_len);
+}
+
+test "trailing items stay out of the row layout hash; earlier ones shape it" {
+    composer_mentions.reset();
+    defer composer_mentions.reset();
+    const messages = [_]TestMessage{
+        .{ .role = .user, .author = "You", .body = "Go", .updated_at_ms = 100 },
+        .{ .role = .assistant, .author = "Juniper", .body = "On it.", .updated_at_ms = 200 },
+    };
+    // A crew chat opened after the newest row: trailing.
+    composer_mentions.applyCrewJson(testing.allocator,
+        \\{"crew":[{"companion_id":"cmp_j","workspace_id":"ws","thread_id":"t1","title":"Fix CI","created_at_ms":900,"updated_at_ms":900}]}
+    );
+    var out: [MAX_EXTRAS]Extra = undefined;
+    const count = buildExtras(&messages, "cmp_j", "thr_j", composer_mentions.crewEntries(), composer_mentions.cards(), &out);
+    try testing.expectEqual(@as(usize, 1), count);
+    try testing.expectEqual(@as(usize, 1), out[0].anchor);
+    try testing.expect(out[0].anchor >= trailingStart(messages.len));
+    // It adds no height to the newest row; it is the trailing block.
+    try testing.expectEqual(@as(f32, 0.0), blockHeight(out[0..count], 0, @min(messages.len, trailingStart(messages.len))));
+    try testing.expect(blockHeight(out[0..count], trailingStart(messages.len), std.math.maxInt(usize)) > 0.0);
+}
+
+test "a trailing item appearing or moving leaves the transcript layout hash alone" {
+    const storage_mod = @import("../state/storage.zig");
+    const app_config = @import("../app/config.zig");
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, app_config.AppConfig{ .companion_enabled = true }, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    composer_mentions.reset();
+    defer composer_mentions.reset();
+    for (state.project_controller.projects.items) |*project| project.deinit(allocator);
+    state.project_controller.projects.clearRetainingCapacity();
+    try state.project_controller.projects.append(allocator, try runtime.Project.init(allocator, companion_roster.HOME_WORKSPACE_ID, "Companions", "/tmp/companions", 0));
+    state.project_controller.selected_index = 0;
+    const thread = state.currentThreadMutable();
+    try state.appendProjectedMessageToThread(thread, .user, "You", "Go", null, &.{});
+    try state.appendProjectedMessageToThread(thread, .assistant, "Juniper", "On it.", null, &.{});
+    const roster = &state.companion_roster;
+    roster.loaded = true;
+    roster.count = 1;
+    roster.entries[0].id.set("cmp_j");
+    roster.entries[0].name.set("Juniper");
+    roster.entries[0].home_workspace_id.set(companion_roster.HOME_WORKSPACE_ID);
+    roster.entries[0].thread_id.set(thread.local_thread_id);
+
+    try testing.expectEqual(@as(u64, 0), layoutHash(&state));
+    // A crew chat opens after the newest row: it trails, so no relayout.
+    composer_mentions.applyCrewJson(allocator,
+        \\{"crew":[{"companion_id":"cmp_j","workspace_id":"ws","thread_id":"t1","title":"Fix CI","attention":"running","updated_at_ms":900}]}
+    );
+    try testing.expectEqual(@as(usize, 1), extrasFor(&state, thread).len);
+    try testing.expectEqual(@as(u64, 0), layoutHash(&state));
+    try testing.expect(trailingHeight(&state, thread) > 0.0);
+    try testing.expectEqual(@as(f32, 0.0), rowExtrasHeight(&state, thread, 0, thread.messages.items.len));
+    // Its status changes (and it stays after the newest row): still no relayout.
+    composer_mentions.applyCrewJson(allocator,
+        \\{"crew":[{"companion_id":"cmp_j","workspace_id":"ws","thread_id":"t1","title":"Fix CI","attention":"done","updated_at_ms":950}]}
+    );
+    try testing.expectEqual(@as(u64, 0), layoutHash(&state));
 }

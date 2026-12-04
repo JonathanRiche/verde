@@ -8,10 +8,59 @@ import SwiftUI
  * sets the environment value.
  */
 
-struct CompanionTranscriptExtras {
+struct CompanionTranscriptExtras: Equatable {
+    /// Everything the extras depend on besides the rows (companion, crew, opening times, cards).
+    /// Equal keys mean equal extras, so a parent re-render with nothing new doesn't count as a change.
+    var key: String = ""
     /// Extra content after `item`, for crew opened in [`from`, `until`) (nil `from`: anything
     /// earlier too; nil `until`: anything later).
     let after: (_ item: TranscriptItem, _ from: Int64?, _ until: Int64?) -> AnyView?
+
+    static func == (a: CompanionTranscriptExtras, b: CompanionTranscriptExtras) -> Bool { !a.key.isEmpty && a.key == b.key }
+}
+
+/// Chips parsed from tool rows (Remembered and self tools), once per row version instead of on
+/// every render of every row. A row's version is its id, tool status and input/output sizes.
+final class CompanionChipCache: @unchecked Sendable {
+    struct Chips: Equatable {
+        var remembered: [RememberedEntry] = []
+        var selfTools: [SelfToolChip] = []
+        var isEmpty: Bool { remembered.isEmpty && selfTools.isEmpty }
+    }
+    static let shared = CompanionChipCache()
+    static let limit = 4000
+    private let lock = NSLock()
+    private var entries: [String: Chips] = [:]
+    private(set) var parses = 0
+
+    /// The version key of a tool row; nil for rows without a tool (they never carry chips).
+    static func key(_ row: ChatRow) -> String? {
+        guard let tool = row.tool else { return nil }
+        return [row.id, tool.status, String(tool.input?.utf8.count ?? 0), String(tool.output?.utf8.count ?? 0),
+                tool.error == nil ? "" : "e"].joined(separator: "|")
+    }
+
+    func chips(_ rows: [ChatRow]) -> Chips {
+        var out = Chips()
+        for row in rows {
+            guard let key = Self.key(row) else { continue }
+            lock.lock()
+            let cached = entries[key]
+            lock.unlock()
+            let chips: Chips
+            if let cached { chips = cached } else {
+                chips = Chips(remembered: rememberedEntries([row]), selfTools: selfToolChips([row]))
+                lock.lock()
+                if entries.count >= Self.limit { entries.removeAll(keepingCapacity: true) }
+                entries[key] = chips
+                parses += 1
+                lock.unlock()
+            }
+            out.remembered += chips.remembered
+            out.selfTools += chips.selfTools
+        }
+        return out
+    }
 }
 
 private struct CompanionTranscriptExtrasKey: EnvironmentKey { static let defaultValue: CompanionTranscriptExtras? = nil }
@@ -169,6 +218,16 @@ struct RememberedChip: View {
     }
 }
 
+/// What the extras for `row` depend on, as one string (see `CompanionTranscriptExtras.key`).
+func companionTranscriptExtrasKey(row: CompanionRow, crew: [CompanionCrewEntry], opened: [String: Int64], cards: [String],
+                                  memoryLink: Bool) -> String {
+    var parts = [row.id, row.name, row.thread_id, memoryLink ? "m" : ""]
+    parts += crew.map { "\($0.id):\($0.title):\($0.status):\($0.attention):\($0.updated_at_ms)" }
+    parts += opened.sorted { $0.key < $1.key }.map { "\($0.key)@\($0.value)" }
+    parts += cards
+    return parts.joined(separator: "\u{1f}")
+}
+
 /// The extras for `row`'s own conversation: crew pills at their opening time (from the activity
 /// log's `chat_opened` when loaded, else the crew row's time), an approval card under a crew chat
 /// that waits, and Remembered chips.
@@ -187,9 +246,12 @@ func companionTranscriptExtras(model: CompanionModel, row: CompanionRow, open: @
     let openedAt = opened
     let approvals = model.needsYouCards(for: row.id).filter { $0.cardKind == .approval && $0.thread_id != row.thread_id }
     let companionID = row.id
-    return CompanionTranscriptExtras { item, from, until in
-        let remembered = rememberedEntries(transcriptItemRows(item))
-        let selfChips = selfToolChips(transcriptItemRows(item))
+    let key = companionTranscriptExtrasKey(row: row, crew: crew, opened: openedAt, cards: approvals.map(\.cardKey),
+                                           memoryLink: openMemory != nil)
+    return CompanionTranscriptExtras(key: key) { item, from, until in
+        let parsed = CompanionChipCache.shared.chips(transcriptItemRows(item))
+        let remembered = parsed.remembered
+        let selfChips = parsed.selfTools
         let started = crew.filter { entry in transcriptWindowContains(openedAt[entry.thread_id] ?? entry.updated_at_ms, from: from, until: until) }
         guard !remembered.isEmpty || !selfChips.isEmpty || !started.isEmpty else { return nil }
         return AnyView(VStack(alignment: .leading, spacing: 6) {

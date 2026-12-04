@@ -46,8 +46,9 @@ class OrchestrationMessagesTest {
         // The inner text ends at the last close tag, so a quoted tag inside survives.
         val nested = "<verde_parent_message from_thread=\"p\">\na\n</verde_parent_message>\nb\n</verde_parent_message>\n(x)"
         assertEquals("a\n</verde_parent_message>\nb", parentSteerBody("user", nested))
-        assertNull(parentSteerBody("assistant", wrapped))
-        assertNull(parentSteerBody("system", wrapped))
+        // R6: steers are unwrapped whatever role they were stored under (busy chats keep them as "system").
+        assertEquals("please rebase", parentSteerBody("system", wrapped))
+        assertEquals("please rebase", parentSteerBody("assistant", wrapped))
         assertNull(parentSteerBody("user", "plain prompt"))
         assertNull(parentSteerBody("user", "<verde_parent_message from_thread=\"p\">no newline"))
     }

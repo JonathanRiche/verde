@@ -1,6 +1,7 @@
 //! Cross-thread send accounting and approval state transitions.
 
 const std = @import("std");
+const message_senders = @import("message_senders.zig");
 const builtin = @import("builtin");
 const headless = @import("headless");
 const provider_types = headless.provider_types;
@@ -2324,7 +2325,7 @@ fn restorePendingSteerToDraft(allocator: std.mem.Allocator, thread: *ChatThread)
 }
 
 /// Queues the current composer draft as a new turn after the active reply.
-/// Codex and Claude use this for Enter while Tab remains the distinct steer action.
+/// Tab uses this so steering harnesses still have an explicit queue shortcut.
 pub fn queueDraftDuringSend(self: anytype) void {
     self.storeDraftDuringSend(.queue);
 }
@@ -6210,6 +6211,8 @@ pub fn applyDaemonChatTurnTailValue(self: anytype, thread: *ChatThread, root: st
     // user_message_id so desktop-originated sends (row already staged with
     // the same id) and repeated polls stay idempotent.
     if (jsonValueString(result.object.get("user_message_id") orelse .null)) |user_message_id| {
+        // R6: a companion-sent prompt carries its sender.
+        message_senders.noteJson(user_message_id, result.object.get("user_sender"));
         if (jsonValueString(result.object.get("user_prompt") orelse .null)) |user_prompt| {
             if (!threadHasMessageId(thread, user_message_id)) {
                 // Agent-sent prompts carry their sender; only human prompts read "You".
@@ -6321,6 +6324,8 @@ pub fn applyDaemonChatEventLocked(self: anytype, send_state: *SendState, kind: [
         else
             null;
         errdefer if (payload_message_id) |value| std.heap.page_allocator.free(value);
+        // R6: a companion's steer or message names its sender.
+        if (payload_message_id) |value| message_senders.noteJson(value, object.get("sender"));
         var event: PendingTimelineEvent = .{
             .role = .system,
             .author = owned_author,
@@ -7102,6 +7107,7 @@ fn appendStoreMessageToThread(
     else
         null;
     errdefer if (message_id) |value| allocator.free(value);
+    if (message_id) |value| message_senders.noteJson(value, object.get("sender"));
 
     try thread.messages.append(allocator, .{
         .role = std.meta.stringToEnum(provider_models.ChatRole, role_text) orelse .system,

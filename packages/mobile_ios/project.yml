@@ -48,6 +48,12 @@ targets:
         keychain-access-groups:
           - $(AppIdentifierPrefix)dev.verdeai.app
           - $(AppIdentifierPrefix)dev.verdeai.app.shared
+        # FLAG COMMUNICATION_NOTIFICATIONS (off): companion pushes show the companion's avatar as the
+        # sender (Communication Notifications). Uncomment the next line only after the App ID
+        # dev.verdeai.app has the "Communication Notifications" capability in the Apple Developer
+        # portal and the "Verde App Store" profile has been regenerated, or Release signing fails.
+        # Without it the extension still decrypts; notifications just keep the app icon.
+        # com.apple.developer.usernotifications.communication: true
     info:
       path: Generated/App-Info.plist
       properties:
@@ -66,6 +72,8 @@ targets:
         NSMicrophoneUsageDescription: Talk to your verde companion. The microphone is only on while you're talking to it.
         # A Live call keeps going while verde is in the background, like a phone call.
         UIBackgroundModes: [audio]
+        # Companion pushes are donated as incoming messages (Communication Notifications).
+        NSUserActivityTypes: [INSendMessageIntent]
         NSSpeechRecognitionUsageDescription: Turn what you say to your verde companion into a message. Speech is recognized on this iPhone unless you allow server recognition in Companion settings.
         CFBundleURLTypes:
           - CFBundleURLName: dev.verdeai.app.pair
@@ -90,7 +98,8 @@ targets:
   NotificationServiceExtension:
     type: app-extension
     platform: iOS
-    # Shared/: push decrypt + key lookup only; the linker strips the rest of the core.
+    # Shared/: push decrypt + key lookup, and the companion art for sender avatars (VERDE_NSE
+    # supplies the look enums the app gets from CoreModels.swift). The linker strips the rest of the core.
     sources: [NotificationServiceExtension, Shared]
     dependencies:
       - framework: ../client_core/zig-out/lib/VerdeClient.xcframework
@@ -98,6 +107,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.verdeai.app.NotificationServiceExtension
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) VERDE_NSE
         APPLICATION_EXTENSION_API_ONLY: YES
         SKIP_INSTALL: YES
         DEAD_CODE_STRIPPING: YES
@@ -123,6 +133,9 @@ targets:
         NSExtension:
           NSExtensionPointIdentifier: com.apple.usernotifications.service
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).NotificationService
+          # The extension turns companion pushes into INSendMessageIntent messages.
+          NSExtensionAttributes:
+            IntentsSupported: [INSendMessageIntent]
   Tests:
     type: bundle.unit-test
     platform: iOS

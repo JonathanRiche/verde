@@ -23,6 +23,9 @@ pub const RequestContext = struct {
     client_name: []const u8,
     owner: []const u8,
     transport: enum { streamable_http } = .streamable_http,
+    /// `X-Verde-Caller` (contract R6): the calling turn's caller token, which
+    /// the daemon verifies. Unverified until then.
+    caller_token: ?[]const u8 = null,
 };
 
 /// A null response means the JSON-RPC message was a notification.
@@ -271,6 +274,8 @@ const RequestHeaders = struct {
     name_len: usize = 0,
     client: [64]u8 = undefined,
     client_len: usize = 0,
+    caller: [512]u8 = undefined,
+    caller_len: usize = 0,
 
     fn authorizationValue(self: *const RequestHeaders) []const u8 {
         return self.authorization[0..self.authorization_len];
@@ -383,6 +388,7 @@ fn handleRequest(state: *State, io: std.Io, request: *std.http.Server.Request) !
         .protocol_version = protocol_version,
         .client_name = client_name,
         .owner = owner,
+        .caller_token = if (headers.caller_len == 0) null else headers.caller[0..headers.caller_len],
     }) catch |err| {
         recordHttpFailure(state, io, &headers, method, tool_name, -32603, @errorName(err), started_ns);
         return respondJsonRpcError(request, .internal_server_error, id_value, -32603, @errorName(err));
@@ -544,6 +550,9 @@ fn collectHeaders(request: *const std.http.Server.Request, out: *RequestHeaders)
             out.name_len = copyHeader(&out.name, header.value);
         } else if (std.ascii.eqlIgnoreCase(header.name, "x-verde-mcp-client")) {
             out.client_len = copyHeader(&out.client, header.value);
+        } else if (std.ascii.eqlIgnoreCase(header.name, "x-verde-caller")) {
+            // Longer values are not tokens this daemon minted; drop them.
+            out.caller_len = if (header.value.len <= out.caller.len) copyHeader(&out.caller, header.value) else 0;
         }
     }
 }

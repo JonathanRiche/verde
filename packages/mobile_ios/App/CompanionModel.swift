@@ -160,9 +160,13 @@ final class CompanionModel {
     private func failed(_ error: Error, host: String) {
         guard browse.hostID == host else { return }
         switch error as? CompanionRPCError {
-        case .unsupported?: unsupportedHost = host
-        case let error?: notice = companionErrorText(error.code)
-        case nil: notice = companionErrorText(nil)
+        case .unsupported?: if unsupportedHost != host { unsupportedHost = host }
+        case let error?:
+            let text = companionErrorText(error.code)
+            if notice != text { notice = text }
+        case nil:
+            let text = companionErrorText(nil)
+            if notice != text { notice = text }
         }
     }
 
@@ -183,14 +187,17 @@ final class CompanionModel {
         do {
             let next = try await client.list()
             guard browse.hostID == host else { return }
-            // A mutation that landed while this read was in flight is newer; keep it.
-            if !saving, next.revision >= (snapshot?.revision ?? 0) { snapshot = next }
-            notice = nil
+            // A mutation that landed while this read was in flight is newer; keep it. Every poll
+            // writes only what changed (never through `inout`, which always writes back): an
+            // @Observable write re-renders the open conversation even when the value is equal,
+            // which made companion chats stream choppily.
+            if !saving, next.revision >= (snapshot?.revision ?? 0), snapshot != next { snapshot = next }
+            if notice != nil { notice = nil }
             if let conversation {
                 let links = try await client.crew(workspace: conversation.workspace, thread: conversation.thread)
-                if browse.hostID == host { crewLinks = links }
+                if browse.hostID == host, crewLinks != links { crewLinks = links }
             } else {
-                crewLinks = []
+                if !crewLinks.isEmpty { crewLinks = [] }
             }
         } catch { failed(error, host: host) }
     }
@@ -532,9 +539,60 @@ final class CompanionModel {
         }
     }
 
+    // MARK: Live tail of the active companion's chat (`chat_watch`)
+
+    /// The thread the core is asked to keep tailing beside the focused chat.
+    @ObservationIgnored private(set) var watched: CompanionWatchTarget?
+
+    /// What should be watched now: the active companion's chat while this host serves companions.
+    var watchTarget: CompanionWatchTarget? {
+        guard available, let host = browse.hostID, let conversation else { return nil }
+        return CompanionWatchTarget(host: host, workspace: conversation.workspace, thread: conversation.thread)
+    }
+
+    /// Sends `chat_watch` for the active companion's chat whenever it changes (another companion, a new
+    /// conversation, another host), and `on:false` when there is none. Cheap when nothing changed.
+    func updateWatch() async {
+        let next = watchTarget
+        let steps = companionWatchSteps(current: watched, next: next)
+        guard !steps.isEmpty else { return }
+        watched = next
+        ChatWatchClaim.watched = next.map { $0.workspace + "/" + $0.thread }
+        for step in steps {
+            guard let session = browse.hosts.session(step.target.host) else { continue }
+            guard let host = await session.host else { continue }
+            try? await host.send(.chat_watch(EventChatWatch(now_ms: 0, wall_time_ms: 0, intent_id: UUID().uuidString,
+                                                            workspace_id: step.target.workspace, thread_id: step.target.thread,
+                                                            on: step.on)))
+        }
+    }
+
     /// `host/workspace/thread` of the companion chat while it is on screen (notification suppression).
     func visibleKey() -> String? {
         guard let host = browse.hostID, let conversation else { return nil }
         return [host, conversation.workspace, conversation.thread].joined(separator: "/")
     }
+}
+
+/// A chat the core is asked to keep tailing (`chat_watch`).
+struct CompanionWatchTarget: Equatable {
+    var host: String
+    var workspace: String
+    var thread: String
+}
+
+/// The `chat_watch` events that move the watch from `current` to `next`. Watching another thread on
+/// the same host replaces the old one in the core; another host's core is told to stop separately.
+func companionWatchSteps(current: CompanionWatchTarget?, next: CompanionWatchTarget?) -> [(target: CompanionWatchTarget, on: Bool)] {
+    guard current != next else { return [] }
+    var steps: [(target: CompanionWatchTarget, on: Bool)] = []
+    if let current, next == nil || next?.host != current.host { steps.append((current, false)) }
+    if let next { steps.append((next, true)) }
+    return steps
+}
+
+/// The thread being watched as `workspace/thread`: its transcript keeps streaming without the
+/// core's focus, so it never needs to take focus back from another screen.
+enum ChatWatchClaim {
+    static var watched: String?
 }

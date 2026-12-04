@@ -422,7 +422,8 @@ func transcriptItems(_ view: ChatThreadView) -> [TranscriptItem] {
         if isDiffRow(row) { out.append(.diff(row)) }
         else if isThinkRow(row) { out.append(.think(row)) }
         else if index == lastUsage, let usage = view.usage { out.append(.usage(row, usage)) }
-        else if row.role == "system" { out.append(.notice(row)) }
+        // R6: steers are stored as system rows; they read as the steering agent's (or your) message.
+        else if row.role == "system" && !isSteerRow(row) { out.append(.notice(row)) }
         else { out.append(.message(row)) }
     }
     flush()
@@ -458,4 +459,9 @@ func streamTail(_ row: ChatRow, max: Int = 16_000) -> String {
     let tail = scalars[start...]
     if let newline = tail.firstIndex(of: "\n") { return String(scalars[scalars.index(after: newline)...]) }
     return String(tail)
+}
+
+/// R6: a steer, fenced (from an agent) or stored under a `turn:<t>:steer:<id>` message id.
+func isSteerRow(_ row: ChatRow) -> Bool {
+    parentSteerBody(role: row.role, body: row.body) != nil || row.id.contains(":steer:") || (row.message_id ?? "").contains(":steer:")
 }

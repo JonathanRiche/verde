@@ -47,6 +47,9 @@ const companions = @import("../daemon/companions.zig");
 const companion_log = @import("../daemon/companion_log.zig");
 const companion_ops = @import("../daemon/companion_ops.zig");
 const companion_memory = @import("../daemon/companion_memory.zig");
+const message_senders = @import("../daemon/message_senders.zig");
+const caller_token = @import("../daemon/caller_token.zig");
+const agent_prompt_queue = @import("../daemon/agent_prompt_queue.zig");
 const schedules = @import("../daemon/schedules.zig");
 const voice = @import("../daemon/voice.zig");
 const provider_usage = @import("../daemon/provider_usage.zig");
@@ -1538,8 +1541,11 @@ const SteerAudit = struct {
     image_paths: []const []u8,
     state: State = .in_flight,
     event_seq: ?u64 = null,
+    /// Companion that provably sent this steer (contract R6); owned.
+    sender: ?message_senders.Sender = null,
 
     fn deinit(self: *SteerAudit, allocator: std.mem.Allocator) void {
+        if (self.sender) |sender| message_senders.free(allocator, sender);
         allocator.free(self.steer_id);
         allocator.free(self.prompt);
         for (self.image_paths) |path| allocator.free(path);
@@ -1589,6 +1595,11 @@ const ChatTurn = struct {
     /// acceptance may later assign "verde" to linked threads, so this is
     /// captured separately.
     agent_sent: bool = false,
+    /// Companion that provably sent this turn's prompt (contract R6); owned.
+    user_sender: ?message_senders.Sender = null,
+    /// Per-call `link` (contract R7): true links under the proven caller,
+    /// false never creates a link, null keeps the default.
+    link: ?bool = null,
     workspace_id: []u8,
     local_thread_id: []u8,
     /// Runtime-local repository route resolved before provider launch. A null
@@ -1696,6 +1707,7 @@ const ChatTurn = struct {
         if (self.task_owner) |v| allocator.free(v);
         if (self.parent_thread_id) |v| allocator.free(v);
         if (self.orchestration_note) |v| allocator.free(v);
+        if (self.user_sender) |sender| message_senders.free(allocator, sender);
         allocator.free(self.turn_id);
         allocator.free(self.workspace_id);
         allocator.free(self.local_thread_id);
@@ -1838,6 +1850,10 @@ fn publishSteerAudit(allocator: std.mem.Allocator, turn: *ChatTurn, audit: *Stee
     try s.write("Steering current turn");
     try s.objectField("body");
     try s.write(audit.prompt);
+    if (audit.sender) |sender| {
+        try s.objectField("sender");
+        try s.write(sender);
+    }
     try s.objectField("images");
     try s.beginArray();
     for (audit.image_paths) |path| {
@@ -2317,6 +2333,8 @@ pub const Daemon = struct {
     /// Serializes workspace close with chat-turn admission. Taken before
     /// lockDaemon/store locks, never while holding them.
     workspace_lifecycle_mutex: ParkingMutex = .{},
+    /// Contract R6: the durable agent prompt queue is replayed once.
+    agent_prompt_queue_restored: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     idle_since_ms: ?i64 = null,
     /// null = persistent (no idle exit). Tests set VERDE_SESSION_DAEMON_IDLE_EXIT_MS.
     idle_exit_ms: ?i64 = null,
@@ -7345,7 +7363,7 @@ pub const Daemon = struct {
                     // Top-level chats have no orchestration task row; their
                     // blocker reaches the user through attention alone.
                     if (reported.delegated) try chat_links.updateTask(svc.store.conn, task, "blocked", reason, null, null, nowMs());
-                    push.enqueueAttention(svc.store.conn, attention_arena.allocator(), threaded.io(), reported.payload, nowMs()) catch |err| log.warn("attention enqueue failed: {s}", .{@errorName(err)});
+                    enqueueAttentionPush(svc.store.conn, attention_arena.allocator(), threaded.io(), reported.payload, nowMs()) catch |err| log.warn("attention enqueue failed: {s}", .{@errorName(err)});
                 }
                 self.signalTurnEventWaiters();
                 if (reported.delegated) dispatchParentDeliveries(self);
@@ -7743,6 +7761,11 @@ pub const Daemon = struct {
                 .opencode_reasoning_variant = reasoning_variant,
                 .fast_mode = fast_mode orelse false,
                 .require_provider_ready = jsonBool(object.get("require_provider_ready") orelse .null) orelse false,
+                // The opening prompt comes from the parent agent, not the
+                // human (contract R6): a task owner marks it agent-sent, and
+                // a proven caller token attributes it to the companion.
+                .task_owner = optionalObjectString(object, "task_owner") catch null orelse "subagent",
+                .caller_token = optionalObjectString(object, "caller_token") catch null,
             }, .{ .emit_null_optional_fields = false });
             const turn_params = try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{});
             const turn_response = try self.chatTurnStartResponse(.{ .integer = 1 }, turn_params);
@@ -7933,6 +7956,7 @@ pub const Daemon = struct {
         }
         const turn = try createChatTurnFromParams(self.allocator, params, route_ptr, claimed_ptr);
         errdefer turn.deinit(self.allocator);
+        try applyCallerToTurn(self, turn, params);
         // Web and mobile clients may omit model_ref for fresh chats. Apply the
         // desktop's new-chat defaults so the stored thread (and every client's
         // picker) names the model that actually runs. A model they do choose
@@ -8005,7 +8029,11 @@ pub const Daemon = struct {
         }
         // Every check an idle start makes has passed; the turn is valid.
         const queued_delivery = jsonBool(params.object.get("queued_delivery") orelse .null) orelse false;
-        if (try self.queueAgentTurnIfThreadBusy(id_value, turn, queued_delivery)) |response| return response;
+        if (try self.queueAgentTurnIfThreadBusy(id_value, turn, queued_delivery)) |response| {
+            // Contract R6: queued agent prompts survive a daemon restart.
+            rememberQueuedAgentPrompt(self, turn_id, params);
+            return response;
+        }
         if (turn.task_owner) |owner| {
             lockDaemon(self);
             const task_service = self.store_service;
@@ -8015,13 +8043,13 @@ pub const Daemon = struct {
             defer _ = svc.in_flight.fetchSub(1, .monotonic);
             lockStoreService(svc);
             defer svc.mutex.unlock();
-            if (turn.parent_thread_id) |parent| {
+            if (turn.parent_thread_id) |parent| if (turn.link != false) {
                 // The parent may live in another workspace (the machine
                 // Companion); resolve its home so the child reports there.
                 const parent_workspace = (try chat_links.resolveParentWorkspace(svc.store.conn, self.allocator, turn.workspace_id, parent)) orelse return error.InvalidParams;
                 defer self.allocator.free(parent_workspace);
                 try chat_links.linkAcross(svc.store.conn, self.allocator, parent_workspace, parent, turn.workspace_id, turn.local_thread_id);
-            }
+            };
             try chat_links.createTask(svc.store.conn, turn.turn_id, turn.workspace_id, turn.local_thread_id, owner, turn.started_at_ms);
             if (turn.parent_thread_id) |parent| try chat_links.setOrigin(svc.store.conn, turn.turn_id, parent);
             publishCrewChange(self, svc, turn.workspace_id, turn.local_thread_id);
@@ -8117,12 +8145,12 @@ pub const Daemon = struct {
             )) orelse break :blk .{ .code = headless.protocol.ERR_RESOURCE_NOT_FOUND, .message = "chat thread not found" };
             defer thread_row.deinit();
             if (thread_row.int(0) != 0) break :blk .{ .code = headless.protocol.ERR_INVALID_STATE, .message = "chat thread is archived; unarchive it before sending" };
-            if (turn.parent_thread_id) |parent| {
+            if (turn.parent_thread_id) |parent| if (turn.link != false) {
                 const parent_workspace = (try chat_links.resolveParentWorkspace(conn, self.allocator, turn.workspace_id, parent)) orelse
                     break :blk .{ .code = headless.protocol.ERR_INVALID_PARAMS, .message = "parent thread not found" };
                 defer self.allocator.free(parent_workspace);
                 try chat_links.linkAcross(conn, self.allocator, parent_workspace, parent, turn.workspace_id, turn.local_thread_id);
-            }
+            };
             try chat_links.createTask(conn, turn.turn_id, turn.workspace_id, turn.local_thread_id, owner, turn.started_at_ms);
             if (turn.parent_thread_id) |parent| try chat_links.setOrigin(conn, turn.turn_id, parent);
             publishCrewChange(self, service, turn.workspace_id, turn.local_thread_id);
@@ -8292,6 +8320,14 @@ pub const Daemon = struct {
         if (std.mem.trim(u8, prompt, &std.ascii.whitespace).len == 0 and image_paths.len == 0) {
             return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "steer prompt is empty");
         }
+        // Contract R6/R7: who sent the steer, and whether to link its thread
+        // under the proven caller. Resolved before any turn lock is taken.
+        var steer_caller_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer steer_caller_arena.deinit();
+        const steer_caller = try resolveCaller(self, steer_caller_arena.allocator(), params);
+        const steer_link = jsonBool(params.object.get("link") orelse .null);
+        var steer_sender_owned: ?message_senders.Sender = if (steer_caller.sender) |sender| try dupeSender(self.allocator, sender) else null;
+        defer if (steer_sender_owned) |sender| message_senders.free(self.allocator, sender);
 
         lockDaemon(self);
         if (!self.accepting_mutations) {
@@ -8412,6 +8448,8 @@ pub const Daemon = struct {
             self.mutex.unlock();
             return err;
         };
+        steer_audit.sender = steer_sender_owned;
+        steer_sender_owned = null;
         turn.steers.append(self.allocator, steer_audit) catch |err| {
             steer_audit.deinit(self.allocator);
             self.allocator.free(owned_project_path);
@@ -8492,11 +8530,32 @@ pub const Daemon = struct {
             turn.mutex.unlock();
             return try errorResponseAlloc(self.allocator, id_value, "invalid_state", "provider could not accept steering for this turn");
         }
-        defer turn.mutex.unlock();
         const audit = &turn.steers.items[audit_index];
         audit.state = .provider_accepted;
-        _ = try publishSteerAudit(self.allocator, turn, audit);
-        return try steerAcceptedResponse(self.allocator, id_value, turn.turn_id, audit, false);
+        _ = publishSteerAudit(self.allocator, turn, audit) catch |err| {
+            turn.mutex.unlock();
+            return err;
+        };
+        const accepted = steerAcceptedResponse(self.allocator, id_value, turn.turn_id, audit, false) catch |err| {
+            turn.mutex.unlock();
+            return err;
+        };
+        const workspace_for_link = self.allocator.dupe(u8, turn.workspace_id) catch |err| {
+            turn.mutex.unlock();
+            self.allocator.free(accepted);
+            return err;
+        };
+        defer self.allocator.free(workspace_for_link);
+        const thread_for_link = self.allocator.dupe(u8, turn.local_thread_id) catch |err| {
+            turn.mutex.unlock();
+            self.allocator.free(accepted);
+            return err;
+        };
+        defer self.allocator.free(thread_for_link);
+        turn.mutex.unlock();
+        // Store work after the turn lock (store before turn is the global order).
+        afterSteerAccepted(self, turn, steer_caller, steer_link, workspace_for_link, thread_for_link, turn_id, steer_id);
+        return accepted;
     }
 
     /// Resolve the running daemon turn by stable thread identity, then reuse
@@ -8551,6 +8610,10 @@ pub const Daemon = struct {
         }
         if (params.object.get("image_paths")) |image_paths| {
             try steer_params.put(self.allocator, "image_paths", image_paths);
+        }
+        // Contract R6/R7: the proven caller and the per-call link choice.
+        for ([_][]const u8{ "caller_token", "link" }) |name| {
+            if (params.object.get(name)) |value| try steer_params.put(self.allocator, name, value);
         }
         return try self.chatTurnSteerResponse(id_value, .{ .object = steer_params });
     }
@@ -11485,7 +11548,7 @@ fn stageAcceptedChatTurn(daemon: *Daemon, turn: *ChatTurn) !AcceptanceOwnership 
     }
     // Prompts another agent sent through MCP carry the sender, so the
     // transcript does not present them as typed by the human.
-    const user_author: []const u8 = if (turn.agent_sent) blk: {
+    const user_author: []const u8 = if (turn.user_sender) |sender| sender.name else if (turn.agent_sent) blk: {
         const parent = turn.parent_thread_id orelse break :blk "Agent";
         var row = (svc.store.conn.row("select t.title from threads t join workspaces w on w.id=t.workspace_id where w.workspace_id=? and t.local_thread_id=?", .{ workspace_id, parent }) catch null) orelse break :blk "Agent";
         defer row.deinit();
@@ -11536,6 +11599,11 @@ fn stageAcceptedChatTurn(daemon: *Daemon, turn: *ChatTurn) !AcceptanceOwnership 
         else => return err,
     };
     rewindStageAccepted(daemon, svc.store.conn, turn);
+    agent_prompt_queue.forget(svc.store.conn, turn_id) catch {};
+    if (turn.user_sender) |sender| {
+        message_senders.record(svc.store.conn, user_message_id, workspace_id, local_thread_id, sender, started_at_ms) catch |err|
+            log.warn("message sender not recorded turn_id={s}: {s}", .{ turn_id, @errorName(err) });
+    }
 
     if (std.mem.startsWith(u8, turn_id, "child-event:")) try svc.store.conn.exec("update chat_deliveries set delivered=1 where delivered=0 and (parent_turn_id=?1 or 'child-event:' || task_id || ':' || (select parent_thread_id from chat_links where link_id=chat_deliveries.link_id) || ':' || revision = ?1)", .{turn_id});
 
@@ -11796,7 +11864,7 @@ fn commitChatTurnDurable(daemon: *Daemon, turn: *ChatTurn) !void {
     if (chatTurnStatusIsTerminal(status) and !interim_orchestration_reply) {
         var threaded: std.Io.Threaded = .init(daemon.allocator, .{});
         defer threaded.deinit();
-        push.enqueueAttention(service.store.conn, arena, threaded.io(), .{
+        enqueueAttentionPush(service.store.conn, arena, threaded.io(), .{
             .runtime_id = daemon.runtime_id,
             .workspace_id = workspace_id,
             .thread_id = local_thread_id,
@@ -12015,7 +12083,8 @@ fn loadThreadGetResult(
     var rows = store.conn.rows(
         \\select sort_index, message_id, role, author, body, image_path, image_mime,
         \\       image_byte_size, extra_images_json, created_at_ms, updated_at_ms,
-        \\       tool_call_id, tool_call_kind, tool_call_status
+        \\       tool_call_id, tool_call_kind, tool_call_status,
+    ++ "       " ++ message_senders.SENDER_JSON_COLUMN ++ "\n" ++
         \\from messages where thread_id = ?1 order by sort_index limit ?2
     ,
         .{ thread_row_id, if (request.message_limit) |limit| @as(i64, limit) else @as(i64, -1) },
@@ -12092,6 +12161,11 @@ fn freeOwnedMessage(allocator: std.mem.Allocator, message: store_protocol.Messag
     if (message.tool_call_id) |value| allocator.free(value);
     if (message.tool_call_kind) |value| allocator.free(value);
     if (message.tool_call_status) |value| allocator.free(value);
+    if (message.sender) |sender| {
+        allocator.free(sender.kind);
+        allocator.free(sender.companion_id);
+        allocator.free(sender.name);
+    }
 }
 
 /// Decode one owned message from the shared transcript-column projection.
@@ -12141,7 +12215,14 @@ fn decodeOwnedMessage(
         .tool_call_id = tool_call_id,
         .tool_call_kind = tool_call_kind,
         .tool_call_status = tool_call_status,
+        // Companion sender (R6), when the projection carries the column.
+        .sender = if (row.columnCount() > 14) senderFromColumn(allocator, row.nullableText(14)) catch return error.OutOfMemory else null,
     };
+}
+
+fn senderFromColumn(allocator: std.mem.Allocator, json: ?[]const u8) !?store_protocol.MessageSender {
+    const sender = (try message_senders.parseColumnAlloc(allocator, json)) orelse return null;
+    return .{ .kind = sender.kind, .companion_id = sender.companion_id, .name = sender.name };
 }
 
 /// Decode one owned chat.thread.get attachment list. Unlike snapshot reads,
@@ -12617,7 +12698,8 @@ fn loadMessageListResultBudgeted(
         store.conn.rows(
             \\select sort_index, message_id, role, author, body, image_path, image_mime,
             \\       image_byte_size, extra_images_json, created_at_ms, updated_at_ms,
-            \\       tool_call_id, tool_call_kind, tool_call_status
+            \\       tool_call_id, tool_call_kind, tool_call_status,
+        ++ "       " ++ message_senders.SENDER_JSON_COLUMN ++ "\n" ++
             \\from messages
             \\where thread_id = ?1 and sort_index < ?2
             \\order by sort_index desc
@@ -12627,7 +12709,8 @@ fn loadMessageListResultBudgeted(
         store.conn.rows(
             \\select sort_index, message_id, role, author, body, image_path, image_mime,
             \\       image_byte_size, extra_images_json, created_at_ms, updated_at_ms,
-            \\       tool_call_id, tool_call_kind, tool_call_status
+            \\       tool_call_id, tool_call_kind, tool_call_status,
+        ++ "       " ++ message_senders.SENDER_JSON_COLUMN ++ "\n" ++
             \\from messages
             \\where thread_id = ?1 and sort_index > ?2
             \\order by sort_index asc
@@ -15193,6 +15276,10 @@ fn writeChatTurnTail(
     // viewing a web-started turn) mirror the user row from these two fields.
     try s.objectField("user_message_id");
     if (turn.user_message_id) |value| try s.write(value) else try s.write(null);
+    if (turn.user_sender) |sender| {
+        try s.objectField("user_sender");
+        try s.write(sender);
+    }
     // The prompt is only needed once per attach, so it rides the first page
     // (after_seq == 0) instead of being re-sent on every poll of the turn.
     try s.objectField("user_prompt");
@@ -15910,6 +15997,115 @@ fn isCompanionOpsMethod(method: []const u8) bool {
     for (companion_ops.READ_METHODS) |name| if (std.mem.eql(u8, method, name)) return true;
     for (companion_ops.MUTATING_METHODS) |name| if (std.mem.eql(u8, method, name)) return true;
     return false;
+}
+
+/// A verified caller (contract R6): the thread behind the token, and the
+/// companion sender when that thread is a companion's.
+const ResolvedCaller = struct {
+    workspace_id: ?[]const u8 = null,
+    thread_id: ?[]const u8 = null,
+    sender: ?message_senders.Sender = null,
+};
+
+/// Verifies `params.caller_token`. Strings live in `arena`.
+fn resolveCaller(daemon: *Daemon, arena: std.mem.Allocator, params: std.json.Value) !ResolvedCaller {
+    if (params != .object) return .{};
+    const token = jsonString(params.object.get("caller_token") orelse .null) orelse return .{};
+    const caller = (try caller_token.verifyAlloc(arena, token)) orelse return .{};
+    lockDaemon(daemon);
+    const service = daemon.store_service;
+    if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    daemon.mutex.unlock();
+    const svc = service orelse return .{ .workspace_id = caller.workspace_id, .thread_id = caller.thread_id };
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    return .{
+        .workspace_id = caller.workspace_id,
+        .thread_id = caller.thread_id,
+        .sender = companion_ops.senderForCallerToken(svc.store.conn, arena, token) catch null,
+    };
+}
+
+fn dupeSender(allocator: std.mem.Allocator, sender: message_senders.Sender) !message_senders.Sender {
+    const kind = try allocator.dupe(u8, sender.kind);
+    errdefer allocator.free(kind);
+    const companion_id = try allocator.dupe(u8, sender.companion_id);
+    errdefer allocator.free(companion_id);
+    return .{ .kind = kind, .companion_id = companion_id, .name = try allocator.dupe(u8, sender.name) };
+}
+
+/// chat.turn.start: attaches the proven sender and the R7 `link` choice to
+/// a new turn. `link: true` with a proven caller makes the caller the parent.
+fn applyCallerToTurn(daemon: *Daemon, turn: *ChatTurn, params: std.json.Value) !void {
+    if (params != .object) return;
+    turn.link = jsonBool(params.object.get("link") orelse .null);
+    var arena_state = std.heap.ArenaAllocator.init(daemon.allocator);
+    defer arena_state.deinit();
+    const caller = try resolveCaller(daemon, arena_state.allocator(), params);
+    if (caller.sender) |sender| {
+        turn.user_sender = try dupeSender(daemon.allocator, sender);
+    }
+    if (turn.link == true) {
+        if (caller.thread_id) |caller_thread| {
+            if (turn.parent_thread_id) |old| daemon.allocator.free(old);
+            turn.parent_thread_id = try daemon.allocator.dupe(u8, caller_thread);
+            // Linked work reports back, so the turn needs a task owner.
+            if (turn.task_owner == null) turn.task_owner = try daemon.allocator.dupe(u8, "verde");
+        }
+    }
+}
+
+/// After a steer was accepted: record its sender row, and for `link: true`
+/// link the steered thread under the proven caller and make the running
+/// turn report back to it (task + origin). `link: false` never links.
+fn afterSteerAccepted(
+    daemon: *Daemon,
+    turn: *ChatTurn,
+    caller: ResolvedCaller,
+    link: ?bool,
+    workspace_id: []const u8,
+    thread_id: []const u8,
+    turn_id: []const u8,
+    steer_id: []const u8,
+) void {
+    if (caller.sender == null and link != true) return;
+    lockDaemon(daemon);
+    const service = daemon.store_service;
+    if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    daemon.mutex.unlock();
+    const svc = service orelse return;
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+    var arena_state = std.heap.ArenaAllocator.init(daemon.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var needs_owner = false;
+    {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        const conn = svc.store.conn;
+        if (caller.sender) |sender| {
+            const message_id = steerMessageIdAlloc(arena, turn_id, steer_id) catch return;
+            message_senders.record(conn, message_id, workspace_id, thread_id, sender, nowMs()) catch |err|
+                log.warn("steer sender not recorded turn_id={s}: {s}", .{ turn_id, @errorName(err) });
+        }
+        if (link == true) if (caller.thread_id) |parent| {
+            const parent_workspace = caller.workspace_id orelse workspace_id;
+            chat_links.linkAcross(conn, daemon.allocator, parent_workspace, parent, workspace_id, thread_id) catch |err| {
+                log.warn("steer link not created turn_id={s}: {s}", .{ turn_id, @errorName(err) });
+                return;
+            };
+            chat_links.createTask(conn, turn_id, workspace_id, thread_id, "verde", nowMs()) catch {};
+            chat_links.setOrigin(conn, turn_id, parent) catch {};
+            publishCrewChange(daemon, svc, workspace_id, thread_id);
+            needs_owner = true;
+        };
+    }
+    if (needs_owner) {
+        lockTurn(turn);
+        defer turn.mutex.unlock();
+        if (turn.task_owner == null) turn.task_owner = daemon.allocator.dupe(u8, "verde") catch null;
+    }
 }
 
 /// Puts a companion's effort and speed on its thread, as the chat composer's
@@ -17249,7 +17445,7 @@ fn companionNoteForTurnAlloc(daemon: *Daemon, allocator: std.mem.Allocator, turn
     defer _ = svc.in_flight.fetchSub(1, .monotonic);
     lockStoreService(svc);
     defer svc.mutex.unlock();
-    const note = companions.noteForThread(svc.store.conn, allocator, daemon.pref_path, turn.workspace_id, turn.local_thread_id) catch |err| {
+    var note = companions.noteForThread(svc.store.conn, allocator, daemon.pref_path, turn.workspace_id, turn.local_thread_id) catch |err| {
         log.warn("companion persona lookup failed: {s}", .{@errorName(err)});
         return null;
     };
@@ -17267,6 +17463,20 @@ fn companionNoteForTurnAlloc(daemon: *Daemon, allocator: std.mem.Allocator, turn
         else
             "Woke for a message";
         logCompanionThreadActivity(daemon, svc, turn.workspace_id, turn.local_thread_id, .{ .ts_ms = nowMs(), .kind = .wake, .summary = summary });
+        // Proven caller identity (contract R6): providers that build
+        // per-session MCP configs forward this thread's token as a header,
+        // and the persona hands it to the companion for its tool calls.
+        if (caller_token.mintAlloc(allocator, turn.workspace_id, turn.local_thread_id)) |token| {
+            defer allocator.free(token);
+            provider_mcp.setTurnCallerToken(token);
+            if (companions.callerTokenNoteAlloc(allocator, token)) |token_note| {
+                defer allocator.free(token_note);
+                if (std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ note.?, token_note })) |combined| {
+                    allocator.free(note.?);
+                    note = combined;
+                } else |_| {}
+            } else |_| {}
+        } else |err| log.warn("companion caller token not minted: {s}", .{@errorName(err)});
         // A companion works through the Verde MCP tools; say so plainly when
         // this harness does not have them attached.
         if (!companionHarnessHasVerdeMcp(allocator, @tagName(turn.request.provider))) {
@@ -22829,7 +23039,15 @@ fn publishTurnAttention(daemon: *Daemon, turn: *ChatTurn, kind: []const u8) !voi
     defer threaded.deinit();
     lockStoreService(svc);
     defer svc.mutex.unlock();
-    try push.enqueueAttention(svc.store.conn, arena_state.allocator(), threaded.io(), payload, nowMs());
+    try enqueueAttentionPush(svc.store.conn, arena_state.allocator(), threaded.io(), payload, nowMs());
+}
+
+/// Attention push with the companion avatar fields and title rules (a
+/// companion's thread, or a crew chat under one). Caller holds the store mutex.
+fn enqueueAttentionPush(conn: zqlite.Conn, arena: std.mem.Allocator, io: std.Io, payload: push.Payload, now_ms: i64) !void {
+    var decorated = payload;
+    companion_ops.decoratePush(conn, arena, &decorated) catch |err| log.warn("companion push decoration failed: {s}", .{@errorName(err)});
+    try push.enqueueAttention(conn, arena, io, decorated, now_ms);
 }
 
 /// Persist a task's non-terminal input state before waking subscribers.
@@ -23077,6 +23295,11 @@ fn failQueuedAgentPrompt(daemon: *Daemon, svc: *StoreService, turn_id: []const u
     const turn = takeQueuedAgentPrompt(daemon, turn_id) orelse return;
     log.warn("queued agent prompt failed turn_id={s}: {s}", .{ turn_id, reason });
     {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        agent_prompt_queue.forget(svc.store.conn, turn_id) catch {};
+    }
+    {
         lockTurn(turn);
         defer turn.mutex.unlock();
         turn.status = .failed;
@@ -23112,7 +23335,50 @@ fn failQueuedAgentPrompt(daemon: *Daemon, svc: *StoreService, turn_id: []const u
 /// Transient start failures retry with backoff (scheduler thread); a definite
 /// refusal or spent retries fail the prompt visibly. Runs only inside
 /// dispatchParentDeliveries; explicit cancellation can also remove a queued entry.
+/// Persists a prompt that `queueAgentTurnIfThreadBusy` just queued.
+fn rememberQueuedAgentPrompt(daemon: *Daemon, turn_id: []const u8, params: std.json.Value) void {
+    lockDaemon(daemon);
+    const queued = queuedAgentPromptIndexLocked(daemon, turn_id) != null;
+    const service = daemon.store_service;
+    if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    daemon.mutex.unlock();
+    const svc = service orelse return;
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+    if (!queued) return;
+    const raw = std.json.Stringify.valueAlloc(daemon.allocator, params, .{}) catch return;
+    defer daemon.allocator.free(raw);
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    agent_prompt_queue.remember(svc.store.conn, turn_id, raw, nowMs()) catch |err|
+        log.warn("queued agent prompt not persisted turn_id={s}: {s}", .{ turn_id, @errorName(err) });
+}
+
+/// Once per daemon: re-submits durable queued prompts left by a previous
+/// daemon (contract R6). Each goes through chat.turn.start again, so it
+/// queues behind a busy thread or starts now.
+fn restoreQueuedAgentPrompts(daemon: *Daemon, svc: *StoreService) void {
+    if (daemon.agent_prompt_queue_restored.swap(true, .acq_rel)) return;
+    var arena_state = std.heap.ArenaAllocator.init(daemon.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const pending = blk: {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        break :blk agent_prompt_queue.takePending(svc.store.conn, arena, nowMs()) catch return;
+    };
+    for (pending) |entry| {
+        const params = std.json.parseFromSliceLeaky(std.json.Value, arena, entry.params_json, .{}) catch continue;
+        const response = daemon.chatTurnStartResponse(.{ .integer = 0 }, params) catch |err| {
+            log.warn("queued agent prompt not restored turn_id={s}: {s}", .{ entry.turn_id, @errorName(err) });
+            continue;
+        };
+        daemon.allocator.free(response);
+        log.info("restored queued agent prompt turn_id={s}", .{entry.turn_id});
+    }
+}
+
 fn dispatchQueuedAgentPrompts(daemon: *Daemon, arena: std.mem.Allocator, svc: *StoreService) !void {
+    restoreQueuedAgentPrompts(daemon, svc);
     const ThreadKey = struct { workspace_id: []const u8, local_thread_id: []const u8 };
     const Next = struct { turn_id: []const u8, key: ThreadKey, prompt: []const u8, task_owner: []const u8, parent_thread_id: ?[]const u8, orchestration_note: ?[]const u8 };
     var visited: std.ArrayList(ThreadKey) = .empty;
@@ -23175,6 +23441,11 @@ fn dispatchQueuedAgentPrompts(daemon: *Daemon, arena: std.mem.Allocator, svc: *S
             .started, .already_started, .steered => {
                 try visited.append(arena, next.key);
                 if (takeQueuedAgentPrompt(daemon, next.turn_id)) |turn| turn.deinit(daemon.allocator);
+                {
+                    lockStoreService(svc);
+                    defer svc.mutex.unlock();
+                    agent_prompt_queue.forget(svc.store.conn, next.turn_id) catch {};
+                }
             },
             .deferred => if (threadTurnBusy(daemon, next.key.workspace_id, next.key.local_thread_id)) {
                 setQueuedAgentPromptRetry(daemon, next.turn_id, 0);
@@ -29005,4 +29276,206 @@ test "issue intake end to end: list, view, link, the stored message carries the 
     try std.testing.expectEqual(calls_before, gh.calls.items.len);
     // Bad list requests are refused before any work.
     try std.testing.expectEqualStrings(headless.protocol.ERR_INVALID_PARAMS, testPrErrorCode(try testPrRpc(&daemon, arena, issue_protocol.METHOD_ISSUE_LIST, .{ .workspace_id = ws, .filter = "everyone" })));
+}
+
+test "companion sender attribution and per-call link (R6/R7)" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const root = root_buffer[0..root_len];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const service = daemon.store_service.?;
+    const companion = blk: {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        const created = try companions.create(&service.store, std.testing.io, arena, root, .{ .name = "Juniper", .provider = "claude", .model = "sonnet" }, 1);
+        // One workspace per scenario, each with a busy turn on `local-thread`
+        // so prompts queue (no provider runs) and steers hit a stub turn.
+        for ([_][]const u8{ "ws-send", "ws-forged", "ws-nolink", "ws-keep", "ws-default", "ws-steer" }) |workspace_id| {
+            _ = try service.store.upsertWorkspace(.{
+                .mutation = .{ .request_key = workspace_id, .client_id = "r6" },
+                .workspace = .{ .workspace_id = workspace_id, .label = workspace_id, .path = root },
+            });
+            for ([_][]const u8{ "local-thread", "plain-parent" }) |thread_id| {
+                const key = try std.fmt.allocPrint(arena, "{s}/{s}", .{ workspace_id, thread_id });
+                _ = try service.store.upsertThread(.{
+                    .mutation = .{ .request_key = key, .client_id = "r6" },
+                    .workspace_id = workspace_id,
+                    .thread = .{ .local_thread_id = thread_id, .title = "Fix CI", .provider = "claude", .harness = "local_cli" },
+                });
+            }
+        }
+        // ws-keep is already in Juniper's crew.
+        try chat_links.linkAcross(service.store.conn, allocator, companions.HOME_WORKSPACE_ID, created.companion.thread_id, "ws-keep", "local-thread");
+        break :blk created.companion;
+    };
+    const token = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, companion.thread_id);
+    for ([_][]const u8{ "ws-send", "ws-forged", "ws-nolink", "ws-keep", "ws-default" }) |workspace_id| {
+        const busy_id = try std.fmt.allocPrint(arena, "busy-{s}", .{workspace_id});
+        _ = try appendTestChatTurn(&daemon, allocator, busy_id, workspace_id, root, "Fix CI", "working", .running, 10);
+    }
+
+    const H = struct {
+        fn start(d: *Daemon, path: []const u8, turn_id: []const u8, workspace_id: []const u8, parent: ?[]const u8, tok: ?[]const u8, link: ?bool) !void {
+            const raw = try std.json.Stringify.valueAlloc(std.testing.allocator, .{
+                .turn_id = turn_id,
+                .task_owner = "mcp:http:codex",
+                .parent_thread_id = parent,
+                .caller_token = tok,
+                .link = link,
+                .workspace_id = workspace_id,
+                .local_thread_id = "local-thread",
+                .project_path = path,
+                .thread_title = "Fix CI",
+                .prompt = "please rerun the tests",
+                .provider = "claude",
+                .model_ref = "claude:sonnet",
+            }, .{ .emit_null_optional_fields = false });
+            defer std.testing.allocator.free(raw);
+            const params = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, raw, .{});
+            defer params.deinit();
+            const response = try d.chatTurnStartResponse(.{ .integer = 1 }, params.value);
+            defer std.testing.allocator.free(response);
+            try std.testing.expect(std.mem.indexOf(u8, response, "\"queued\":true") != null);
+        }
+        /// Accepts the queued prompt as if the thread went idle.
+        fn accept(d: *Daemon, turn_id: []const u8) !void {
+            const turn = takeQueuedAgentPrompt(d, turn_id).?;
+            defer turn.deinit(d.allocator);
+            try std.testing.expectEqual(AcceptanceOwnership.owned, try stageAcceptedChatTurn(d, turn));
+        }
+        fn count(d: *Daemon, sql: []const u8, args: anytype) !i64 {
+            const svc = d.store_service.?;
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            var row = (try svc.store.conn.row(sql, args)).?;
+            defer row.deinit();
+            return row.int(0);
+        }
+        fn author(d: *Daemon, message_id: []const u8) ![]u8 {
+            const svc = d.store_service.?;
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            var row = (try svc.store.conn.row("select author from messages where message_id=?", .{message_id})).?;
+            defer row.deinit();
+            return std.testing.allocator.dupe(u8, row.text(0));
+        }
+    };
+    const link_sql = "select count(*) from chat_links where workspace_id=? and local_thread_id='local-thread' and hidden=0 and parent_thread_id=?";
+
+    // 1. A companion's send (link: true): queued durably, linked into its
+    // crew, and stored with its sender.
+    try H.start(&daemon, root, "t-send", "ws-send", companion.thread_id, token, true);
+    try std.testing.expectEqual(@as(i64, 1), try H.count(&daemon, "select count(*) from agent_prompt_queue where turn_id='t-send'", .{}));
+    try std.testing.expectEqual(@as(i64, 1), try H.count(&daemon, link_sql, .{ "ws-send", companion.thread_id }));
+    {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        const crew = try companion_ops.crewList(service.store.conn, arena, &.{});
+        var found = false;
+        for (crew) |entry| if (std.mem.eql(u8, entry.workspace_id, "ws-send")) {
+            found = true;
+        };
+        try std.testing.expect(found);
+    }
+    try H.accept(&daemon, "t-send");
+    try std.testing.expectEqual(@as(i64, 0), try H.count(&daemon, "select count(*) from agent_prompt_queue where turn_id='t-send'", .{}));
+    {
+        const author = try H.author(&daemon, "turn:t-send:user");
+        defer allocator.free(author);
+        try std.testing.expectEqualStrings("Juniper", author);
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        const listed = try loadMessageListResult(allocator, &service.store, .{ .workspace_id = "ws-send", .local_thread_id = "local-thread", .direction = "backward" });
+        defer freeMessageListResult(allocator, listed);
+        const sender = listed.messages[listed.messages.len - 1].sender.?;
+        try std.testing.expectEqualStrings("companion", sender.kind);
+        try std.testing.expectEqualStrings(companion.id, sender.companion_id);
+        try std.testing.expectEqualStrings("Juniper", sender.name);
+    }
+
+    // 2. Claiming the companion's parent_thread_id without a valid token
+    // stays an anonymous agent: no sender row, author "Agent".
+    try H.start(&daemon, root, "t-forged", "ws-forged", companion.thread_id, "vct1.Zm9v.YmFy.00000000000000000000000000000000", null);
+    try H.accept(&daemon, "t-forged");
+    {
+        const author = try H.author(&daemon, "turn:t-forged:user");
+        defer allocator.free(author);
+        try std.testing.expectEqualStrings("Agent", author);
+    }
+    try std.testing.expectEqual(@as(i64, 0), try H.count(&daemon, "select count(*) from message_senders where message_id='turn:t-forged:user'", .{}));
+
+    // 3. link: false on an unlinked thread: no link, attribution kept.
+    try H.start(&daemon, root, "t-nolink", "ws-nolink", companion.thread_id, token, false);
+    try std.testing.expectEqual(@as(i64, 0), try H.count(&daemon, "select count(*) from chat_links where workspace_id='ws-nolink'", .{}));
+    try H.accept(&daemon, "t-nolink");
+    try std.testing.expectEqual(@as(i64, 1), try H.count(&daemon, "select count(*) from message_senders where message_id='turn:t-nolink:user' and name='Juniper'", .{}));
+
+    // 4. link: false on a thread already in the crew keeps the link.
+    try H.start(&daemon, root, "t-keep", "ws-keep", companion.thread_id, token, false);
+    try std.testing.expectEqual(@as(i64, 1), try H.count(&daemon, link_sql, .{ "ws-keep", companion.thread_id }));
+
+    // 5. Non-companion callers keep today's default: parent_thread_id links.
+    try H.start(&daemon, root, "t-default", "ws-default", "plain-parent", null, null);
+    try std.testing.expectEqual(@as(i64, 1), try H.count(&daemon, link_sql, .{ "ws-default", "plain-parent" }));
+
+    // 6. The repro: the companion steers a running turn in a thread that is
+    // not in its crew. With link: true the thread joins the crew, the turn
+    // reports back (task + origin), and the steer carries the sender.
+    const steered = try appendTestChatTurn(&daemon, allocator, "t-steered", "ws-steer", root, "Fix CI", "working", .running, 20);
+    steered.request.provider = .codex;
+    steered.use_stub = true;
+    steered.active_turn_id = try allocator.dupe(u8, "provider-turn");
+    {
+        const raw = try std.json.Stringify.valueAlloc(allocator, .{
+            .workspace_id = "ws-steer",
+            .local_thread_id = "local-thread",
+            .steer_id = "s1",
+            .prompt = "also check lint",
+            .caller_token = token,
+            .link = true,
+        }, .{});
+        defer allocator.free(raw);
+        const params = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+        defer params.deinit();
+        const response = try daemon.chatFollowupResponse(.{ .integer = 1 }, params.value);
+        defer allocator.free(response);
+        try std.testing.expect(std.mem.indexOf(u8, response, "\"accepted\":true") != null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, steered.events.items[steered.events.items.len - 1].payload_json, "\"sender\":{\"kind\":\"companion\"") != null);
+    try std.testing.expectEqual(@as(i64, 1), try H.count(&daemon, "select count(*) from message_senders where message_id='turn:t-steered:steer:s1' and companion_id=?", .{companion.id}));
+    try std.testing.expectEqual(@as(i64, 1), try H.count(&daemon, link_sql, .{ "ws-steer", companion.thread_id }));
+    try std.testing.expectEqual(@as(i64, 1), try H.count(&daemon, "select count(*) from chat_task_origins where task_id='t-steered' and parent_thread_id=?", .{companion.thread_id}));
+    try std.testing.expect(steered.task_owner != null);
+    // Input-needed and completion now reach the companion through the
+    // existing parent-child delivery hooks.
+    {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        try chat_links.updateTask(service.store.conn, "t-steered", "blocked", "needs a token", null, null, 30);
+        try chat_links.updateTask(service.store.conn, "t-steered", "completed", "done", null, null, 40);
+    }
+    try std.testing.expectEqual(@as(i64, 2), try H.count(&daemon,
+        \\select count(*) from chat_deliveries d join chat_links l on l.link_id=d.link_id
+        \\where d.task_id='t-steered' and l.parent_thread_id=?
+    , .{companion.thread_id}));
+
+    // 7. Purging the companion's crew thread removes its sender rows.
+    {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        try message_senders.purgeThread(service.store.conn, "ws-send", "local-thread");
+    }
+    try std.testing.expectEqual(@as(i64, 0), try H.count(&daemon, "select count(*) from message_senders where workspace_id='ws-send'", .{}));
 }

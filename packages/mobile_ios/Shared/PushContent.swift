@@ -34,6 +34,8 @@ struct PushModel: Decodable, Equatable {
     var deep_link: String
     var actions: [String]
     var dedupe_key: String?
+    /// The companion that sent it (core `PushNotification.companion`); its avatar becomes the sender picture.
+    var companion: PushSender?
 }
 
 enum PushDecrypt {
@@ -117,10 +119,21 @@ enum PushContentBuilder {
 
     /// The extension's whole job: decrypted content, or the original placeholder unchanged.
     static func content(for original: UNNotificationContent, records: () -> [(host: String, record: Data)]) -> UNNotificationContent {
+        decrypted(for: original, records: records).content
+    }
+
+    /// Decrypted content and its model (nil when the placeholder stays).
+    static func decrypted(for original: UNNotificationContent, records: () -> [(host: String, record: Data)]) -> (content: UNNotificationContent, model: PushModel?) {
         guard original.userInfo[PushUserInfo.ciphertext] is String,
               let model = model(userInfo: original.userInfo, records: records()),
-              let content = original.mutableCopy() as? UNMutableNotificationContent else { return original }
+              let content = original.mutableCopy() as? UNMutableNotificationContent else { return (original, nil) }
         apply(model, to: content)
-        return content
+        return (content, model)
+    }
+
+    /// The companion to show as the sender, when the push carries a usable one.
+    static func sender(_ model: PushModel?) -> PushSender? {
+        guard let companion = model?.companion, companion.usable else { return nil }
+        return companion
     }
 }

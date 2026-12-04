@@ -12,6 +12,7 @@ import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
@@ -22,6 +23,9 @@ import dev.verdeai.core.ChatOrchestration
 import dev.verdeai.core.ChatLinkedAgent
 import dev.verdeai.core.ChatSubagent
 
+internal const val AGENTS_BAR_TITLE = "agents-bar-title"
+internal const val AGENTS_BAR_ACTION = "agents-bar-action"
+
 @Composable
 internal fun AgentsWaitingBar(agents: ChatOrchestration, open: () -> Unit) {
     if (agents.waiting_count == 0L) return
@@ -29,11 +33,14 @@ internal fun AgentsWaitingBar(agents: ChatOrchestration, open: () -> Unit) {
         color = VerdeColors.Panel, shape = MaterialTheme.shapes.small) {
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(12.dp)
             .semantics { liveRegion = LiveRegionMode.Polite }) {
-            Column(Modifier.weight(1f)) {
-                Text(agents.title, color = if (agents.needs_you) VerdeColors.Warning else VerdeColors.Accent)
-                Text(agents.summary, style = MaterialTheme.typography.bodySmall)
+            // Single lines with ellipsis: a narrow chat must never wrap these one letter per line.
+            Column(Modifier.weight(1f).widthIn(min = 48.dp)) {
+                Text(agents.title, color = if (agents.needs_you) VerdeColors.Warning else VerdeColors.Accent, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis, modifier = Modifier.testTag(AGENTS_BAR_TITLE))
+                Text(agents.summary, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            Text(if (agents.needs_you) "Review agents" else "View agents", color = VerdeColors.Accent)
+            Text(if (agents.needs_you) "Review agents" else "View agents", color = VerdeColors.Accent, maxLines = 1, softWrap = false,
+                modifier = Modifier.padding(start = 8.dp).testTag(AGENTS_BAR_ACTION))
         }
     }
 }

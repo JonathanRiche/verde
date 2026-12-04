@@ -2132,6 +2132,9 @@ test {
     _ = @import("daemon/companion_log.zig");
     _ = @import("daemon/companion_memory.zig");
     _ = @import("daemon/companion_ops.zig");
+    _ = @import("daemon/caller_token.zig");
+    _ = @import("daemon/message_senders.zig");
+    _ = @import("daemon/agent_prompt_queue.zig");
     _ = @import("daemon/schedules.zig");
     _ = @import("daemon/voice.zig");
     _ = @import("daemon/attachment_store.zig");
