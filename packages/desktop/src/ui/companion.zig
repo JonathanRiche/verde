@@ -18,6 +18,7 @@ const context_menu = @import("context_menu.zig");
 const text_edit = @import("text_edit.zig");
 const companion_art = @import("companion_art.zig");
 const companion_art_data = @import("companion_art_data.zig");
+const rules_panel = @import("companion_rules_panel.zig");
 const builtin = @import("builtin");
 const profiler = @import("../runtime/profiler.zig");
 const platform_runtime = @import("platform_runtime");
@@ -228,6 +229,7 @@ pub fn refreshHits(state: *runtime.AppState, width: f32, height: f32) void {
     const schedules = state.companion_schedules.tick(companion, state.storage.pref_path, companion.visibility == .sidecar_open, platform_runtime.unixTimestampMs());
     if (schedules.ran) state.setSidebarNotice("Scheduled task started.");
     if (schedules.changed) state.markDirty();
+    rules_panel.tick(state);
     companion.frame_width = width;
     companion.frame_height = height;
     const geometry = computeGeometry(state, width, height);
@@ -260,7 +262,9 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
         memory_dragging = false;
         return true;
     }
+    if (button == 1 and !down and rules_panel.endFieldDrag()) return true;
     if (down and !result.consumed) memory_focused = false;
+    if (down and !result.consumed) rules_panel.blurField();
     if (button == 1 and !down and companion.text_dragging) {
         companion.endTextDrag();
         state.markDirty();
@@ -325,6 +329,10 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
             .memory_file, .memory_text, .memory_save => if (down and button == 1) {
                 const main = mainViewGeometry(state) orelse computeGeometry(state, companion.frame_width, companion.frame_height);
                 pressMemory(state, main, action, result.index, x, y, clicks);
+            },
+            .rule_control, .rule_field, .rule_scope, .rule_pick => if (down and button == 1) {
+                const main = mainViewGeometry(state) orelse computeGeometry(state, companion.frame_width, companion.frame_height);
+                rules_panel.press(state, main.tab_body, action, result.index, x, y, clicks);
             },
             .budget_step => state.stepActiveCompanionBudget(result.index == 1),
             .routines_freely => state.toggleActiveCompanionRoutinesFreely(),
@@ -485,6 +493,10 @@ pub fn handleMouseMotion(state: *runtime.AppState, x: f32, y: f32, dragging: boo
         state.markDirty();
         return true;
     }
+    {
+        const main = mainViewGeometry(state) orelse computeGeometry(state, companion.frame_width, companion.frame_height);
+        if (rules_panel.dragField(state, main.tab_body, x, y)) return true;
+    }
     if (companion.menu.isSheet() or companion.menu == .companions) {
         // Repaint hover only when the control under the pointer changes.
         const hover = companion.hitEntryAt(x, y);
@@ -529,6 +541,11 @@ pub fn handleWheel(state: *runtime.AppState, x: f32, y: f32, wheel_y: f32) bool 
     if (companion.menu == .none and wheel_geometry.right_panel.w > 0.0 and companion.full_tab == .memory and pointInRect(wheel_geometry.tab_body, x, y)) {
         state_memory_scroll = @max(state_memory_scroll + delta, 0.0);
         state.markDirty();
+        return true;
+    }
+    if (companion.menu == .none and wheel_geometry.right_panel.w > 0.0 and companion.full_tab == .rules and pointInRect(wheel_geometry.tab_body, x, y)) {
+        rules_panel.scrollBy(delta);
+        refreshAfterAction(state);
         return true;
     }
     if (companion.menu.isSheet()) {
@@ -600,7 +617,7 @@ pub fn systemCursorAt(state: *runtime.AppState, x: f32, y: f32) ?palette.platfor
     const action = companion.hitAt(x, y) orelse return null;
     return switch (action) {
         .menu_dismiss, .live_pill, .sheet_backdrop, .sheet_body => .default,
-        .sheet_name_field, .memory_text => .text,
+        .sheet_name_field, .memory_text, .rule_field => .text,
         .body => if (companion.menu == .none and (overConversationText(state, x, y) or overScheduleText(state, x, y))) .text else .default,
         .panel => composerCursorAt(state, x, y),
         else => .pointer,
@@ -650,6 +667,7 @@ pub fn hitAt(state: *const runtime.AppState, x: f32, y: f32) ?controller.HitActi
 /// ("Companion" under Settings → Reduce motion) snaps instead.
 pub fn render(state: *runtime.AppState, width: f32, height: f32) void {
     if (!state.isCompanionEnabled()) return;
+    rules_panel.beginFrame();
     const companion = &state.companion_controller;
     const opening = companion.visibility == .sidecar_open;
     const duration: i64 = if (state.app_config.reduced_motion.companion) 0 else if (opening) OPEN_MS else CLOSE_MS;
@@ -1071,6 +1089,11 @@ fn fullTabRects(state: *runtime.AppState, column: palette.Rect, s: f32) [FULL_TA
     var x = column.x + pad - 8.0 * s;
     var y = column.y + 8.0 * s;
     for (std.enums.values(controller.FullTab), 0..) |tab, index| {
+        if (!fullTabShown(tab)) {
+            // R9: Rules hides when the daemon has no rules or commitments.
+            rects[index] = .{ .x = x, .y = y, .w = 0.0, .h = FULL_TAB_H * s };
+            continue;
+        }
         const w = text_measure.textWidth(.ui_bold, FULL_TAB_FONT * s, fullTabLabel(state, tab)) + tabBadgeWidth(state, tab, s) + 16.0 * s;
         if (x + w > column.x + column.w - pad + 8.0 * s and x > column.x + pad) {
             x = column.x + pad - 8.0 * s;
@@ -1080,6 +1103,10 @@ fn fullTabRects(state: *runtime.AppState, column: palette.Rect, s: f32) [FULL_TA
         x += w + 2.0 * s;
     }
     return rects;
+}
+
+fn fullTabShown(tab: controller.FullTab) bool {
+    return tab != .rules or !rules_panel.tabHidden();
 }
 
 /// Bottom of the tab strip (its hairline).
@@ -3785,6 +3812,7 @@ fn registerFullViewHits(state: *runtime.AppState, geometry: Geometry) void {
             addTabHit(companion, layout.freely, .routines_freely, 0);
         },
         .memory => registerMemoryHits(state, geometry.tab_body),
+        .rules => rules_panel.registerHits(state, geometry.tab_body),
         .activity => {},
     }
 }
@@ -3828,20 +3856,50 @@ pub fn handleMainViewKeyDown(state: *runtime.AppState, event: *const palette.eve
             const count = companion.main_stop_count;
             const next = if (event.mod.shift) (current + count - 1) % count else (current + 1) % count;
             companion.main_focus = companion.main_stops[next];
+            if (companion.full_tab == .rules and rules_panel.isControl(companion.main_stops[next].action)) {
+                const main = mainViewGeometry(state) orelse computeGeometry(state, companion.frame_width, companion.frame_height);
+                rules_panel.revealFocus(companion.main_stops[next].rect, main.tab_body);
+            }
         },
-        .escape, .f6 => {
+        .escape => if (rules_panel.isControl(companion.main_focus.?.action) and rules_panel.cancelEditorFromKeyboard(state)) {
+            // R9: Escape closes the rule editor first; focus returns to the tab strip.
+            companion.main_focus = for (companion.main_stops[0..companion.main_stop_count]) |stop| {
+                if (stop.action == .full_tab) break stop;
+            } else null;
+        } else {
             companion.main_focus = null;
             companion.main_focus_visible = false;
             state.markDirty();
             return true;
         },
+        .f6 => {
+            companion.main_focus = null;
+            companion.main_focus_visible = false;
+            state.markDirty();
+            return true;
+        },
+        // R9: the chat picker's rows are one stop; Up/Down choose.
+        .up, .down => {
+            if (companion.main_focus.?.action != .rule_pick) return true;
+            rules_panel.movePick(state, event.key == .down);
+        },
         .left, .right => {
             const focus = companion.main_focus.?;
-            if (focus.action != .full_tab) return true;
-            const tabs = std.enums.values(controller.FullTab).len;
-            const tab = @intFromEnum(companion.full_tab);
-            companion.full_tab = @enumFromInt(if (event.key == .right) (tab + 1) % tabs else (tab + tabs - 1) % tabs);
-            state.requestCompanionReads();
+            if (focus.action == .rule_scope) {
+                rules_panel.moveScope(state, event.key == .right);
+            } else if (focus.action == .rule_pick) {
+                rules_panel.movePick(state, event.key == .right);
+            } else {
+                if (focus.action != .full_tab) return true;
+                const tabs = std.enums.values(controller.FullTab).len;
+                var tab: usize = @intFromEnum(companion.full_tab);
+                for (0..tabs) |_| {
+                    tab = if (event.key == .right) (tab + 1) % tabs else (tab + tabs - 1) % tabs;
+                    if (fullTabShown(@enumFromInt(tab))) break;
+                }
+                companion.full_tab = @enumFromInt(tab);
+                state.requestCompanionReads();
+            }
         },
         .@"return", .kp_enter, .space => {
             const focus = companion.main_focus.?;
@@ -3885,6 +3943,11 @@ fn runMainAction(state: *runtime.AppState, action: controller.HitAction, index: 
         },
         .memory_file => companion.memory_file = @min(index, MEMORY_FILES.len - 1),
         .memory_save => saveMemory(state),
+        // Scope chips are one stop; arrows pick, Enter/Space do nothing more.
+        .rule_scope => {},
+        .rule_control, .rule_field => rules_panel.activate(state, action, index),
+        // The picker's rows are one stop: Enter/Space pick the highlighted chat.
+        .rule_pick => rules_panel.pickHighlighted(state),
         .memory_text => {
             memory_focused = true;
             companion.main_focus = null;
@@ -4116,7 +4179,7 @@ fn fullTabLayout(state: *runtime.AppState, geometry: Geometry) FullTabLayout {
         .routines => {
             _ = layoutCards(state, &layout, body, body.y, proposalCard);
         },
-        .activity, .memory => {},
+        .activity, .memory, .rules => {},
     }
     if (companion.full_tab == .crew) if (nextRoutine(state)) |schedule| {
         const card_h = 96.0 * s;
@@ -4225,6 +4288,7 @@ fn renderRightPanel(state: *runtime.AppState, geometry: Geometry) void {
     const strip_bottom = fullTabStripBottom(state, column, s);
     queueRect(state, .{ .x = column.x, .y = @round(strip_bottom - snappedStroke(1.0 * s)), .w = column.w, .h = snappedStroke(1.0 * s) }, color(hairline()));
     for (std.enums.values(controller.FullTab), geometry.tabs) |tab, rect| {
+        if (rect.w <= 0.0) continue;
         const selected = tab == companion.full_tab;
         const hovered = headerButtonHovered(state, rect);
         if (hovered and !selected) queueRoundedRect(state, .{ .x = rect.x, .y = rect.y + 4.0 * s, .w = rect.w, .h = rect.h - 10.0 * s }, color(opaqueOver(surface(), chrome.menu_hover)), 6.0 * s);
@@ -4278,6 +4342,7 @@ fn renderRightPanel(state: *runtime.AppState, geometry: Geometry) void {
         },
         .activity => renderActivityTab(state, body),
         .memory => renderMemoryEditor(state, body),
+        .rules => rules_panel.render(state, body),
         .settings => {
             renderTabMessage(state, .{ .x = body.x, .y = body.y, .w = body.w, .h = 60.0 * s }, "Appearance, which workspaces it works in, autonomy, and brain.");
             const hovered = headerButtonHovered(state, layout.button);
@@ -4819,8 +4884,15 @@ fn saveMemory(state: *runtime.AppState) void {
     memory_field_dirty = false;
 }
 
+/// R9: keeps platform text input on while the rule editor's field is focused.
+pub fn rulesWantTextInput(state: *const runtime.AppState) bool {
+    return state.isCompanionEnabled() and rules_panel.wantsTextInput(state);
+}
+
 /// Keys for the focused memory editor; Escape leaves it.
 pub fn handleMemoryKeyDown(state: *runtime.AppState, event: *const palette.event.KeyEvent) bool {
+    // R9: the Rules tab's text field shares this route.
+    if (rules_panel.handleKeyDown(state, event)) return true;
     if (!memory_focused or !event.down) return false;
     if (state.companion_controller.full_tab != .memory) {
         memory_focused = false;
@@ -4852,6 +4924,7 @@ pub fn handleMemoryKeyDown(state: *runtime.AppState, event: *const palette.event
 }
 
 pub fn handleMemoryTextInput(state: *runtime.AppState, text: []const u8) bool {
+    if (rules_panel.handleTextInput(state, text)) return true;
     if (!memory_focused or state.companion_controller.full_tab != .memory) return false;
     if (memory_field.insert(state.allocator, text) catch false) memory_field_dirty = true;
     state.markDirty();
@@ -8506,4 +8579,139 @@ test "main view keyboard: F6 enters, Tab moves between header pills and tabs, Es
     const escape: palette.event.KeyEvent = .{ .key = .escape };
     try std.testing.expect(handleMainViewKeyDown(&state, &escape));
     try std.testing.expect(companion.main_focus == null);
+}
+
+test "R9 rules tab: rules and commitments render as hits and stops, the editor saves, unsupported hides the tab" {
+    const rules_store = @import("../state/companion_rules.zig");
+    const storage_mod = @import("../state/storage.zig");
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var state: runtime.AppState = undefined;
+    try testState(allocator, &state);
+    defer deinitTestState(allocator, &state);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    state.storage = &storage;
+    rules_store.reset();
+    defer rules_store.reset();
+    defer rules_panel.reset(allocator);
+    rules_store.captureRequests(true);
+    _ = rules_store.tick("", "cmp_j", true, 0);
+    rules_store.applyRulesJson(
+        \\{"rules":[{"id":"rule_1","scope":"workspace","workspace_id":"companion-ui","text":"Manual checks only, no watch or crew link","manual_only":true,"no_link":true,"source":{"thread_id":"t_gone"},"created_by":"companion","created_at_ms":1},
+        \\{"id":"rule_2","scope":"global","text":"Keep replies short","created_by":"user"}]}
+    );
+    rules_store.applyCommitmentsJson(
+        \\{"commitments":[{"id":"cmt_1","text":"Send the Android release update","status":"open","workspace_id":"companion-ui","created_at_ms":1},
+        \\{"id":"cmt_2","text":"Old promise","status":"done","resolved_at_ms":2}]}
+    );
+    openTestPanel(&state, 2000.0, 900.0);
+    const companion = &state.companion_controller;
+    companion.expanded = true;
+    companion.full_tab = .rules;
+    registerHits(&state, computeGeometry(&state, 2000.0, 900.0));
+    // "+ Add rule", Edit + Delete per rule, Done + Drop, "1 resolved"; the
+    // source chat is not loaded, so it is plain text, not a link.
+    try std.testing.expectEqual(@as(usize, 8), countHits(&state, .rule_control));
+    var rule_stops: usize = 0;
+    for (companion.main_stops[0..companion.main_stop_count]) |stop| {
+        if (stop.action == .rule_control) rule_stops += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 8), rule_stops);
+    render(&state, 2000.0, 900.0);
+    const batch = &state.palette_overlay_batch;
+    for ([_][]const u8{ "RULES", "Companion UI", "Manual checks only", "Manual only", "No Crew link", "Everywhere", "Keep replies short", "from your message", "added by you", "COMMITMENTS", "Send the Android release update", "1 resolved", "Delete" }) |needle| {
+        if (!batchHasText(batch, needle)) {
+            std.debug.print("missing text: {s}\n", .{needle});
+            return error.TestExpectedEqual;
+        }
+    }
+    try std.testing.expect(!batchHasText(batch, "Old promise"));
+
+    // Add rule: the field takes typing; Enter saves through companion.rule.upsert.
+    rules_panel.activate(&state, .rule_control, rules_panel.code(.add, 0));
+    try std.testing.expect(rulesWantTextInput(&state));
+    try std.testing.expect(handleMemoryTextInput(&state, "Ask before pushing"));
+    const enter: palette.event.KeyEvent = .{ .key = .@"return" };
+    try std.testing.expect(handleMemoryKeyDown(&state, &enter));
+    try std.testing.expect(!rulesWantTextInput(&state));
+    // Delete arms first, then deletes; Done resolves the commitment.
+    rules_panel.activate(&state, .rule_control, rules_panel.code(.delete, 1));
+    rules_panel.activate(&state, .rule_control, rules_panel.code(.delete, 1));
+    rules_panel.activate(&state, .rule_control, rules_panel.code(.done, 0));
+    const sent = rules_store.capturedRequests();
+    try std.testing.expectEqual(@as(usize, 3), sent.len);
+    try std.testing.expectEqual(rules_store.JobKind.rule_upsert, sent[0].kind);
+    try std.testing.expect(std.mem.indexOf(u8, sent[0].paramsJson(), "\"text\":\"Ask before pushing\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent[0].paramsJson(), "\"scope\":\"global\"") != null);
+    try std.testing.expectEqual(rules_store.JobKind.rule_delete, sent[1].kind);
+    try std.testing.expect(std.mem.indexOf(u8, sent[1].paramsJson(), "rule_2") != null);
+    try std.testing.expectEqual(rules_store.JobKind.commitment_update, sent[2].kind);
+
+    // Edit opens the editor in place with the scope as one keyboard stop.
+    rules_panel.activate(&state, .rule_control, rules_panel.code(.edit, 0));
+    registerHits(&state, computeGeometry(&state, 2000.0, 900.0));
+    try std.testing.expectEqual(@as(usize, 1), countHits(&state, .rule_field));
+    var scope_stops: usize = 0;
+    for (companion.main_stops[0..companion.main_stop_count]) |stop| {
+        if (stop.action == .rule_scope) scope_stops += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), scope_stops);
+    try std.testing.expect(countHits(&state, .rule_scope) >= 2);
+    const escape: palette.event.KeyEvent = .{ .key = .escape };
+    try std.testing.expect(handleMemoryKeyDown(&state, &escape));
+    registerHits(&state, computeGeometry(&state, 2000.0, 900.0));
+    try std.testing.expectEqual(@as(usize, 0), countHits(&state, .rule_field));
+
+    // A chat-scoped rule: "A chat…" (the last scope) shows the picker, crew
+    // chats first; the search filters, Enter picks, Save sends both ids.
+    _ = companion.crew[0].workspace_id.set("companion-ui");
+    _ = companion.crew[0].thread_id.set("t_crew");
+    companion.crew[0].title.set("Release checks");
+    companion.crew_count = 1;
+    rules_panel.activate(&state, .rule_control, rules_panel.code(.add, 0));
+    try std.testing.expect(handleMemoryTextInput(&state, "No watch on releases"));
+    rules_panel.moveScope(&state, false);
+    registerHits(&state, computeGeometry(&state, 2000.0, 900.0));
+    try std.testing.expectEqual(@as(usize, 2), countHits(&state, .rule_field));
+    try std.testing.expect(countHits(&state, .rule_pick) >= 1);
+    var pick_stops: usize = 0;
+    for (companion.main_stops[0..companion.main_stop_count]) |stop| {
+        if (stop.action == .rule_pick) pick_stops += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), pick_stops);
+    // Saving before a chat is chosen is refused.
+    rules_panel.activate(&state, .rule_control, rules_panel.code(.save, 0));
+    try std.testing.expectEqual(@as(usize, 3), rules_store.capturedRequests().len);
+    rules_panel.activate(&state, .rule_field, 1);
+    try std.testing.expect(rulesWantTextInput(&state));
+    try std.testing.expect(handleMemoryTextInput(&state, "release"));
+    var found: [rules_panel.MAX_PICKS]rules_panel.Pick = undefined;
+    try std.testing.expectEqual(@as(usize, 1), rules_panel.picks(&state, &found));
+    try std.testing.expect(found[0].crew);
+    try std.testing.expect(handleMemoryKeyDown(&state, &enter));
+    rules_panel.activate(&state, .rule_control, rules_panel.code(.save, 0));
+    const chat_sent = rules_store.capturedRequests();
+    try std.testing.expectEqual(@as(usize, 4), chat_sent.len);
+    for ([_][]const u8{ "\"scope\":\"thread\"", "\"workspace_id\":\"companion-ui\"", "\"thread_id\":\"t_crew\"", "No watch on releases" }) |needle| {
+        try std.testing.expect(std.mem.indexOf(u8, chat_sent[3].paramsJson(), needle) != null);
+    }
+
+    // A removed rule keeps its name: from the row's result (newer daemons),
+    // else from the rules seen earlier (rule_2 left the list above).
+    const named = rules_store.parseToolRow(true, "verde · remove_rule", "{\"id\":\"rule_9\"}\n{\"deleted\":true,\"removed\":{\"id\":\"rule_9\",\"scope\":\"workspace\",\"workspace_id\":\"ws_gone\",\"text\":\"Ask first\",\"scope_label\":\"Old project\"}}", false).?;
+    try std.testing.expectEqualStrings("📌 Rule removed · Old project — Ask first", rules_panel.chipLabel(&state, named, 13.0, 4000.0));
+    const remembered = rules_store.parseToolRow(true, "verde · remove_rule", "{\"id\":\"rule_2\"}\n{\"deleted\":true}", false).?;
+    try std.testing.expectEqualStrings("📌 Rule removed · Everywhere — Keep replies short", rules_panel.chipLabel(&state, remembered, 13.0, 4000.0));
+
+    // A daemon without the methods: the tab disappears and the view moves off it.
+    rules_store.setSupportForTest(.unsupported, .unsupported);
+    try std.testing.expectEqual(@as(f32, 0.0), fullTabRects(&state, computeGeometry(&state, 2000.0, 900.0).right_panel, 1.0)[@intFromEnum(controller.FullTab.rules)].w);
+    companion.full_tab = .needs_you;
+    registerHits(&state, computeGeometry(&state, 2000.0, 900.0));
+    try std.testing.expectEqual(FULL_TAB_COUNT - 1, countHits(&state, .full_tab));
 }

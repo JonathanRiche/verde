@@ -28,6 +28,7 @@ const companion = @import("companion.zig");
 const needs_you_view = @import("needs_you_view.zig");
 const companion_chat_bits = @import("companion_chat_bits.zig");
 const companion_transcript = @import("companion_transcript.zig");
+const companion_rules_panel = @import("companion_rules_panel.zig");
 const reaction_picker = @import("reaction_picker.zig");
 const chat_panel = @import("chat_panel.zig");
 const side_panel = @import("side_panel.zig");
@@ -148,20 +149,21 @@ pub fn handleCommandPaletteWheel(state: *runtime.AppState, width: f32, height: f
 
 /// Routes pointer buttons to the visible Companion surface only.
 pub fn handleCompanionMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, down: bool, clicks: u8) bool {
-    // The main-area Needs-you list sits under the Companion surface.
-    return companion.handleMouseButton(state, x, y, button, down, clicks) or reaction_picker.handleMouseButton(state, x, y, button, down) or needs_you_view.handleMouseButton(state, x, y, button, down, clicks) or
+    // The main-area Needs-you list sits under the Companion surface. The
+    // Rules tab's selectable text sits on the panel's body hit, so it goes first.
+    return companion_rules_panel.handleMouseButton(state, x, y, button, down, clicks) or companion.handleMouseButton(state, x, y, button, down, clicks) or reaction_picker.handleMouseButton(state, x, y, button, down) or needs_you_view.handleMouseButton(state, x, y, button, down, clicks) or
         companion_transcript.handleMouseButton(state, x, y, button, down, clicks);
 }
 
 /// Copy / select-all shortcuts for the Companion conversation text.
 pub fn handleCompanionTextShortcut(state: *runtime.AppState, event: *const palette.event.KeyEvent, primary: bool) bool {
-    return companion.handleTextShortcut(state, event, primary) or reaction_picker.handleKeyDown(state, event) or needs_you_view.handleKeyDown(state, event) or
+    return companion_rules_panel.handleKey(state, event) or companion.handleTextShortcut(state, event, primary) or reaction_picker.handleKeyDown(state, event) or needs_you_view.handleKeyDown(state, event) or
         companion_transcript.handleKey(state, event) or companion_chat_bits.handleKeyDown(state, event);
 }
 
 /// Routes pointer motion to the visible Companion surface only.
 pub fn handleCompanionMouseMotion(state: *runtime.AppState, x: f32, y: f32, dragging: bool) bool {
-    return companion.handleMouseMotion(state, x, y, dragging) or needs_you_view.handleMouseMotion(state, x, y, dragging) or
+    return companion_rules_panel.handleMouseMotion(state, x, y) or companion.handleMouseMotion(state, x, y, dragging) or needs_you_view.handleMouseMotion(state, x, y, dragging) or
         companion_transcript.handleMouseMotion(state, x, y, dragging);
 }
 
@@ -193,7 +195,7 @@ pub fn companionHitAt(state: *const runtime.AppState, x: f32, y: f32) ?companion
 
 /// OS cursor for the Companion surface under (x, y), null when not hit.
 pub fn companionSystemCursorAt(state: *runtime.AppState, x: f32, y: f32) ?palette.platform.CursorShape {
-    return companion.systemCursorAt(state, x, y) orelse reaction_picker.systemCursorAt(x, y) orelse needs_you_view.systemCursorAt(x, y) orelse companion_transcript.systemCursorAt(state, x, y);
+    return companion_rules_panel.systemCursorAt(state, x, y) orelse companion.systemCursorAt(state, x, y) orelse reaction_picker.systemCursorAt(x, y) orelse needs_you_view.systemCursorAt(x, y) orelse companion_transcript.systemCursorAt(state, x, y);
 }
 
 /// Updates import-modal thread list hover using hits from `refreshPaletteModalHits`.

@@ -2129,13 +2129,16 @@ test {
     _ = @import("daemon/features.zig");
     _ = @import("daemon/chat_links.zig");
     _ = @import("daemon/companions.zig");
+    _ = @import("daemon/companion_prompt.zig");
     _ = @import("daemon/companion_log.zig");
     _ = @import("daemon/companion_memory.zig");
     _ = @import("daemon/companion_ops.zig");
+    _ = @import("daemon/push.zig");
     _ = @import("daemon/caller_token.zig");
     _ = @import("daemon/message_senders.zig");
     _ = @import("daemon/agent_prompt_queue.zig");
     _ = @import("daemon/message_reactions.zig");
+    _ = @import("daemon/companion_rules.zig");
     _ = @import("daemon/schedules.zig");
     _ = @import("daemon/voice.zig");
     _ = @import("daemon/attachment_store.zig");

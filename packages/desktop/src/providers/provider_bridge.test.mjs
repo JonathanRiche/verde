@@ -626,3 +626,13 @@ test('fork_before reports unsupported when the prompt has no uuid in the session
   await old.context.handleClaudeForkBefore({}, { thread_id: 'session-1', target_uuid: target });
   assert.equal(old.events.at(-1).status, 'unsupported');
 });
+
+test('a Claude auto-compaction is reported as a Context compacted stream event', { timeout: 2000 }, async () => {
+  const { context, events } = bridge();
+  await context.handleClaudeSendPrompt({ async *query({ prompt }) {
+    await prompt[Symbol.asyncIterator]().next();
+    yield { type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'auto', pre_tokens: 150000 } };
+    yield turn;
+  } }, { prompt: 'test' });
+  assert.ok(events.some(event => event.type === 'stream_event' && event.title === 'Context compacted'));
+});

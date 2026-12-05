@@ -1606,6 +1606,72 @@ data class EventCompanionAsk(
 ) : Event()
 
 @Serializable
+@SerialName("companion_rules_load")
+data class EventCompanionRulesLoad(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `companion_id`: String,
+) : Event()
+
+@Serializable
+@SerialName("companion_rule_upsert")
+data class EventCompanionRuleUpsert(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `companion_id`: String,
+    val `id`: String? = null,
+    val `scope`: String,
+    val `workspace_id`: String? = null,
+    val `thread_id`: String? = null,
+    val `text`: String,
+    val `manual_only`: Boolean? = null,
+    val `no_watch`: Boolean? = null,
+    val `no_link`: Boolean? = null,
+    val `source_workspace_id`: String? = null,
+    val `source_thread_id`: String? = null,
+    val `source_message_id`: String? = null,
+) : Event()
+
+@Serializable
+@SerialName("companion_rule_delete")
+data class EventCompanionRuleDelete(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `companion_id`: String,
+    val `id`: String,
+) : Event()
+
+@Serializable
+@SerialName("companion_commitments_load")
+data class EventCompanionCommitmentsLoad(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `companion_id`: String,
+    val `include_resolved`: Boolean? = null,
+) : Event()
+
+@Serializable
+@SerialName("companion_commitment_update")
+data class EventCompanionCommitmentUpdate(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `companion_id`: String,
+    val `id`: String,
+    val `status`: String? = null,
+    val `text`: String? = null,
+) : Event()
+
+@Serializable
 @SerialName("voice_providers_refresh")
 data class EventVoiceProvidersRefresh(
     val `api_version`: Long = 1,
@@ -3391,6 +3457,100 @@ data class CompanionCrewIndexQuery(
     val `api_version`: Long,
     val `revision`: String,
     val `data`: CompanionCrewIndexView?,
+    val `error`: LocalError?,
+)
+
+@Serializable
+enum class CompanionRuleScope {
+    `global`,
+    `workspace`,
+    `thread`,
+}
+
+@Serializable
+data class CompanionRuleSource(
+    val `workspace_id`: String = "",
+    val `thread_id`: String = "",
+    val `message_id`: String = "",
+)
+
+@Serializable
+data class CompanionRule(
+    val `id`: String,
+    val `companion_id`: String = "",
+    val `scope`: CompanionRuleScope = CompanionRuleScope.`global`,
+    val `workspace_id`: String = "",
+    val `thread_id`: String = "",
+    val `text`: String = "",
+    val `manual_only`: Boolean = false,
+    val `no_watch`: Boolean = false,
+    val `no_link`: Boolean = false,
+    val `source`: CompanionRuleSource = CompanionRuleSource(`workspace_id` = "", `thread_id` = "", `message_id` = ""),
+    val `created_by`: String = "",
+    val `created_at_ms`: Long = 0,
+    val `updated_at_ms`: Long = 0,
+    val `scope_label`: String = "",
+    val `pending`: Boolean = false,
+)
+
+@Serializable
+data class CompanionRulesView(
+    val `companion_id`: String = "",
+    val `loaded`: Boolean = false,
+    val `loading`: Boolean = false,
+    val `supported`: Boolean = true,
+    val `rules`: List<CompanionRule> = emptyList(),
+    val `busy_ids`: List<String> = emptyList(),
+    val `error`: LocalError? = null,
+)
+
+@Serializable
+data class CompanionRulesQuery(
+    val `api_version`: Long,
+    val `revision`: String,
+    val `data`: CompanionRulesView?,
+    val `error`: LocalError?,
+)
+
+@Serializable
+enum class CompanionCommitmentStatus {
+    `open`,
+    `done`,
+    `dropped`,
+}
+
+@Serializable
+data class CompanionCommitment(
+    val `id`: String,
+    val `companion_id`: String = "",
+    val `text`: String = "",
+    val `workspace_id`: String = "",
+    val `thread_id`: String = "",
+    val `status`: CompanionCommitmentStatus = CompanionCommitmentStatus.`open`,
+    val `source_message_id`: String = "",
+    val `created_at_ms`: Long = 0,
+    val `updated_at_ms`: Long = 0,
+    val `resolved_at_ms`: Long = 0,
+    val `pending`: Boolean = false,
+)
+
+@Serializable
+data class CompanionCommitmentsView(
+    val `companion_id`: String = "",
+    val `loaded`: Boolean = false,
+    val `loading`: Boolean = false,
+    val `supported`: Boolean = true,
+    val `include_resolved`: Boolean = false,
+    val `commitments`: List<CompanionCommitment> = emptyList(),
+    val `busy_ids`: List<String> = emptyList(),
+    val `error`: LocalError? = null,
+)
+
+@Serializable
+data class CompanionCommitmentsQuery(
+    val `api_version`: Long,
+    val `revision`: String,
+    val `data`: CompanionCommitmentsView?,
     val `error`: LocalError?,
 )
 

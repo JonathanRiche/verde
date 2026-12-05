@@ -37,6 +37,12 @@ const MUTATING_METHODS = [_][]const u8{
     "companion.self.finish_setup",
     "companion.self_change.resolve",
     "chat.message.react",
+    // Companion standing rules, commitments, recovery snapshot (R9).
+    "companion.rule.upsert",
+    "companion.rule.delete",
+    "companion.commitment.create",
+    "companion.commitment.update",
+    "companion.snapshot.set",
     "companion.brain.switch",
     "schedule.create",
     "schedule.update",

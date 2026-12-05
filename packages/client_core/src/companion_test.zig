@@ -650,3 +650,168 @@ test "setup_state reads pending or done, and a self_change card resolves through
     try expect(f.pending("companion.needs_you.list") == 1);
     try expect(f.pending("companion.list") == 1);
 }
+
+// ---- Revision R9 ----
+
+const rule_list =
+    \\{"rules":[
+    \\ {"id":"rule_0000000000000002","companion_id":"cmp_a","scope":"thread","workspace_id":"ws1","thread_id":"t1","text":"no crew link here","no_link":true,"source":{"workspace_id":"verde-companions","thread_id":"ta","message_id":"m9"},"created_by":"companion","created_at_ms":20,"updated_at_ms":20},
+    \\ {"id":"rule_0000000000000001","companion_id":"cmp_a","scope":"workspace","workspace_id":"ws1","thread_id":"ignored","text":"manual checks only","manual_only":true,"no_watch":true,"scope_label":"Richetech","created_by":"user","created_at_ms":10,"updated_at_ms":12},
+    \\ {"text":"no id"}]}
+;
+
+fn rulesOf(f: *Fixture) ![]const V {
+    return p.rows(p.get(try f.panel("companion_rules"), "rules"));
+}
+
+test "R9 rules load, sort by creation, read the source and re-read on a companions change" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try loadedR2(&f);
+    const id = try f.intent("companion_rules_load", .{ .companion_id = "cmp_a" });
+    try eql("cmp_a", p.s(try f.params("companion.rule.list"), "companion_id"));
+    // A second load coalesces with the read in flight.
+    _ = try f.intent("companion_rules_load", .{ .companion_id = "cmp_a" });
+    try expect(f.pending("companion.rule.list") == 1);
+    _ = try f.reply("companion.rule.list", rule_list);
+    try eql("succeeded", (try f.receipt(id)).state);
+    const view = try f.panel("companion_rules");
+    try expect(p.yes(p.get(view, "loaded")) and p.yes(p.get(view, "supported")));
+    const rows = try rulesOf(&f);
+    try expect(rows.len == 2);
+    try eql("rule_0000000000000001", p.s(rows[0], "id"));
+    try eql("workspace", p.s(rows[0], "scope"));
+    try eql("", p.s(rows[0], "thread_id"));
+    try expect(p.yes(p.get(rows[0], "manual_only")));
+    try eql("Richetech", p.s(rows[0], "scope_label"));
+    try eql("m9", p.s(p.get(rows[1], "source"), "message_id"));
+    try eql("companion", p.s(rows[1], "created_by"));
+    // Commitments were never opened: a change re-reads only the rules.
+    try f.topic();
+    try expect(f.pending("companion.rule.list") == 1);
+    try expect(f.pending("companion.commitment.list") == 0);
+}
+
+test "R9 rule add is optimistic, confirmed by the reply, and validated locally" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try loadedR2(&f);
+    _ = try f.intent("companion_rules_load", .{ .companion_id = "cmp_a" });
+    _ = try f.reply("companion.rule.list", rule_list);
+    // Local checks: scope, ids per scope, text.
+    try eql("invalid_scope", (try f.receipt(try f.intent("companion_rule_upsert", .{ .companion_id = "cmp_a", .scope = "project", .text = "x" }))).@"error".?.code);
+    try eql("invalid_scope", (try f.receipt(try f.intent("companion_rule_upsert", .{ .companion_id = "cmp_a", .scope = "workspace", .text = "x" }))).@"error".?.code);
+    try eql("invalid_scope", (try f.receipt(try f.intent("companion_rule_upsert", .{ .companion_id = "cmp_a", .scope = "thread", .workspace_id = "ws1", .text = "x" }))).@"error".?.code);
+    try eql("invalid_params", (try f.receipt(try f.intent("companion_rule_upsert", .{ .companion_id = "cmp_a", .scope = "global", .text = "  " }))).@"error".?.code);
+    try eql("invalid_params", (try f.receipt(try f.intent("companion_rule_upsert", .{ .companion_id = "cmp_a", .scope = "global", .text = "two\nlines" }))).@"error".?.code);
+    try eql("invalid_params", (try f.receipt(try f.intent("companion_rule_upsert", .{ .companion_id = "cmp_a", .scope = "global", .text = "x" ** 501 }))).@"error".?.code);
+    try eql("not_found", (try f.receipt(try f.intent("companion_rule_upsert", .{ .companion_id = "cmp_a", .id = "rule_missing", .scope = "global", .text = "x" }))).@"error".?.code);
+    try eql("not_found", (try f.receipt(try f.intent("companion_rule_upsert", .{ .companion_id = "cmp_zz", .scope = "global", .text = "x" }))).@"error".?.code);
+    try expect(f.pending("companion.rule.upsert") == 0);
+
+    const id = try f.intent("companion_rule_upsert", .{ .companion_id = "cmp_a", .scope = "global", .text = " be brief ", .no_link = true, .source_message_id = "m1" });
+    const sent = try f.params("companion.rule.upsert");
+    try eql("be brief", p.s(sent, "text"));
+    try expect(p.get(sent, "workspace_id") == .null and p.get(sent, "id") == .null);
+    try expect(p.yes(p.get(sent, "no_link")) and p.get(sent, "manual_only") == .null);
+    try eql("m1", p.s(sent, "source_message_id"));
+    var rows = try rulesOf(&f);
+    try expect(rows.len == 3);
+    try expect(p.yes(p.get(rows[2], "pending")));
+    try expect(std.mem.startsWith(u8, p.s(rows[2], "id"), "pending:"));
+    try eql(p.s(rows[2], "id"), p.str(p.rows(p.get(try f.panel("companion_rules"), "busy_ids"))[0]));
+    _ = try f.reply("companion.rule.upsert", "{\"rule\":{\"id\":\"rule_0000000000000003\",\"companion_id\":\"cmp_a\",\"scope\":\"global\",\"text\":\"be brief\",\"no_link\":true,\"created_by\":\"user\",\"created_at_ms\":30,\"updated_at_ms\":30}}");
+    try eql("succeeded", (try f.receipt(id)).state);
+    rows = try rulesOf(&f);
+    try expect(rows.len == 3);
+    try eql("rule_0000000000000003", p.s(rows[2], "id"));
+    try expect(!p.yes(p.get(rows[2], "pending")));
+    try expect(p.rows(p.get(try f.panel("companion_rules"), "busy_ids")).len == 0);
+}
+
+test "R9 rule edit and delete roll back when the daemon refuses" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try loadedR2(&f);
+    _ = try f.intent("companion_rules_load", .{ .companion_id = "cmp_a" });
+    _ = try f.reply("companion.rule.list", rule_list);
+    const edit = try f.intent("companion_rule_upsert", .{ .companion_id = "cmp_a", .id = "rule_0000000000000001", .scope = "global", .text = "anywhere now", .manual_only = false });
+    var rows = try rulesOf(&f);
+    try eql("anywhere now", p.s(rows[0], "text"));
+    try eql("global", p.s(rows[0], "scope"));
+    try eql("", p.s(rows[0], "workspace_id"));
+    _ = try f.fail("companion.rule.upsert", "invalid_params");
+    try eql("failed", (try f.receipt(edit)).state);
+    rows = try rulesOf(&f);
+    try eql("manual checks only", p.s(rows[0], "text"));
+    try eql("ws1", p.s(rows[0], "workspace_id"));
+    try expect(p.yes(p.get(rows[0], "manual_only")));
+
+    const del = try f.intent("companion_rule_delete", .{ .companion_id = "cmp_a", .id = "rule_0000000000000002" });
+    try expect((try rulesOf(&f)).len == 1);
+    _ = try f.fail("companion.rule.delete", "internal");
+    try eql("failed", (try f.receipt(del)).state);
+    rows = try rulesOf(&f);
+    try expect(rows.len == 2);
+    try eql("rule_0000000000000002", p.s(rows[1], "id"));
+    // Deleting a rule that is already gone succeeds.
+    const gone = try f.intent("companion_rule_delete", .{ .companion_id = "cmp_a", .id = "rule_0000000000000002" });
+    _ = try f.fail("companion.rule.delete", "not_found");
+    try eql("succeeded", (try f.receipt(gone)).state);
+    try expect((try rulesOf(&f)).len == 1);
+}
+
+test "R9 an older daemon or gateway hides rules and commitments (method_not_found, forbidden)" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try loadedR2(&f);
+    const id = try f.intent("companion_rules_load", .{ .companion_id = "cmp_a" });
+    _ = try f.fail("companion.rule.list", "method_not_found");
+    const op = try f.receipt(id);
+    try eql("unsupported", op.@"error".?.code);
+    try expect(!p.yes(p.get(try f.panel("companion_rules"), "supported")));
+    // The companion list itself stays supported.
+    try expect(p.yes(p.get(try f.view(), "supported")));
+    try eql("unsupported", (try f.receipt(try f.intent("companion_rule_upsert", .{ .companion_id = "cmp_a", .scope = "global", .text = "x" }))).@"error".?.code);
+    try expect(f.pending("companion.rule.upsert") == 0);
+    _ = try f.intent("companion_commitments_load", .{ .companion_id = "cmp_a", .include_resolved = true });
+    _ = try f.fail("companion.commitment.list", "forbidden");
+    try expect(!p.yes(p.get(try f.panel("companion_commitments"), "supported")));
+}
+
+test "R9 commitments load with resolved items and Done/Drop update optimistically" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try loadedR2(&f);
+    _ = try f.intent("companion_commitments_load", .{ .companion_id = "cmp_a", .include_resolved = true });
+    try expect(p.yes(p.get(try f.params("companion.commitment.list"), "include_resolved")));
+    _ = try f.reply("companion.commitment.list", "{\"commitments\":[{\"id\":\"cmt_1\",\"companion_id\":\"cmp_a\",\"text\":\"send the user the Android release update\",\"status\":\"open\",\"workspace_id\":\"ws1\",\"created_at_ms\":5},{\"id\":\"cmt_0\",\"text\":\"old\",\"status\":\"done\",\"resolved_at_ms\":4},{\"id\":\"cmt_2\",\"status\":\"later\"}]}");
+    var items = p.rows(p.get(try f.panel("companion_commitments"), "commitments"));
+    try expect(items.len == 3);
+    try eql("done", p.s(items[1], "status"));
+    try eql("open", p.s(items[2], "status"));
+    try eql("invalid_params", (try f.receipt(try f.intent("companion_commitment_update", .{ .companion_id = "cmp_a", .id = "cmt_1", .status = "finished" }))).@"error".?.code);
+    try eql("invalid_params", (try f.receipt(try f.intent("companion_commitment_update", .{ .companion_id = "cmp_a", .id = "cmt_1" }))).@"error".?.code);
+    try eql("not_found", (try f.receipt(try f.intent("companion_commitment_update", .{ .companion_id = "cmp_a", .id = "cmt_9", .status = "done" }))).@"error".?.code);
+
+    const done = try f.intent("companion_commitment_update", .{ .companion_id = "cmp_a", .id = "cmt_1", .status = "done" });
+    try eql("done", p.s(try f.params("companion.commitment.update"), "status"));
+    items = p.rows(p.get(try f.panel("companion_commitments"), "commitments"));
+    try eql("done", p.s(items[0], "status"));
+    try expect(p.yes(p.get(items[0], "pending")));
+    _ = try f.fail("companion.commitment.update", "internal");
+    try eql("failed", (try f.receipt(done)).state);
+    items = p.rows(p.get(try f.panel("companion_commitments"), "commitments"));
+    try eql("open", p.s(items[0], "status"));
+    try expect(!p.yes(p.get(items[0], "pending")));
+
+    const drop = try f.intent("companion_commitment_update", .{ .companion_id = "cmp_a", .id = "cmt_1", .status = "dropped" });
+    _ = try f.reply("companion.commitment.update", "{\"commitment\":{\"id\":\"cmt_1\",\"text\":\"send the user the Android release update\",\"status\":\"dropped\",\"resolved_at_ms\":99}}");
+    try eql("succeeded", (try f.receipt(drop)).state);
+    items = p.rows(p.get(try f.panel("companion_commitments"), "commitments"));
+    try eql("dropped", p.s(items[0], "status"));
+    try expect(p.num(p.get(items[0], "resolved_at_ms")).? == 99);
+    // A companions change re-reads with the same include_resolved.
+    try f.topic();
+    try expect(p.yes(p.get(try f.params("companion.commitment.list"), "include_resolved")));
+}

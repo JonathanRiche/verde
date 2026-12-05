@@ -69,6 +69,35 @@ final class PushContentTests: XCTestCase {
                                           kind: "approval_pending", action: .approve))
     }
 
+    /// R9.4: a push shown as a companion opens the companion's chat, even for a crew child's completion.
+    func testCompanionPushRoutesToTheCompanionNotTheCrewChild() throws {
+        let device = Curve25519.KeyAgreement.PrivateKey()
+        let plaintext = try JSONSerialization.data(withJSONObject: ["runtime_id": "rt-1", "workspace_id": "ws-1",
+            "thread_id": "astra-child", "turn_id": "turn-1", "kind": "completed", "title": "Juniper · Astra review", "snippet": "Done",
+            "target": "companion", "companion": ["id": "cmp_juniper", "name": "Juniper", "crew": true,
+                                                 "workspace_id": "verde-companions", "thread_id": "th_juniper"]] as [String: Any])
+        let envelope = try Sealer.seal(plaintext, to: device.publicKey)
+        let content = PushContentBuilder.content(for: placeholder(envelope)) { [(host: "alpha", record: try! Sealer.record(device, runtime: "rt-1"))] }
+        let route = try XCTUnwrap(content.userInfo["verde"] as? [String: String])
+        XCTAssertEqual(route["companion_id"], "cmp_juniper")
+        let open = try XCTUnwrap(PushTarget.parse(content.userInfo, action: UNNotificationDefaultActionIdentifier))
+        XCTAssertEqual(open.opensCompanion, "cmp_juniper")
+        XCTAssertEqual(open.threadID, "astra-child", "the child stays as secondary info")
+        // Approve/Deny/Reply still need the notified chat's screen.
+        XCTAssertNil(PushTarget.parse(content.userInfo, action: PushCategory.replyAction, text: "ok")?.opensCompanion)
+
+        // A companion's own turn: same rule.
+        let own: [AnyHashable: Any] = ["verde": ["host_id": "alpha", "workspace_id": "verde-companions", "thread_id": "th_juniper",
+                                                 "kind": "completed", "companion_id": "cmp_juniper"]]
+        XCTAssertEqual(PushTarget.parse(own, action: UNNotificationDefaultActionIdentifier)?.opensCompanion, "cmp_juniper")
+        // An ordinary chat keeps its thread target.
+        let plain = try Sealer.seal(try Sealer.payload(kind: "completed"), to: device.publicKey)
+        let plainContent = PushContentBuilder.content(for: placeholder(plain)) { [(host: "alpha", record: try! Sealer.record(device, runtime: "rt-1"))] }
+        let plainTarget = try XCTUnwrap(PushTarget.parse(plainContent.userInfo, action: UNNotificationDefaultActionIdentifier))
+        XCTAssertNil(plainTarget.opensCompanion)
+        XCTAssertEqual(plainTarget.threadKey, "alpha/ws-1/th-1")
+    }
+
     func testDecryptFailureLeavesThePlaceholderAsIs() throws {
         let device = Curve25519.KeyAgreement.PrivateKey()
         let stranger = Curve25519.KeyAgreement.PrivateKey()

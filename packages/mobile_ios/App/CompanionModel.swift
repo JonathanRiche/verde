@@ -318,7 +318,7 @@ final class CompanionModel {
 
     // MARK: R2 panels (their own selectors; the core keeps them live once read)
 
-    private func panel<T: Decodable>(_ selector: String, _ type: T.Type) -> T? {
+    func panel<T: Decodable>(_ selector: String, _ type: T.Type) -> T? {
         guard let id = browse.hostID, let data = browse.hosts.session(id)?.store.snapshots[selector] else { return nil }
         return (try? JSONDecoder().decode(CompanionPanelQuery<T>.self, from: data))?.data
     }
@@ -365,13 +365,19 @@ final class CompanionModel {
     /// One R2 call; returns its error text. Doesn't block other saves (the core has its own write limit).
     @discardableResult
     func perform(_ method: CompanionMethod, _ params: [String: JSONValue]) async -> String? {
-        guard let host = browse.hostID, let rpc = rpc(host) else { return companionErrorText("offline") }
+        await performCode(method, params).map { companionErrorText($0) }
+    }
+
+    /// One call; returns its failure code (`offline`, `unsupported`, the daemon's code, else `failed`), nil on success.
+    @discardableResult
+    func performCode(_ method: CompanionMethod, _ params: [String: JSONValue]) async -> String? {
+        guard let host = browse.hostID, let rpc = rpc(host) else { return "offline" }
         do {
             try await CompanionClient(rpc: rpc).perform(method, params)
             return nil
         } catch {
-            if case .unsupported? = error as? CompanionRPCError { return companionErrorText("unsupported") }
-            return companionErrorText((error as? CompanionRPCError)?.code)
+            if case .unsupported? = error as? CompanionRPCError { return "unsupported" }
+            return (error as? CompanionRPCError)?.code ?? "failed"
         }
     }
 

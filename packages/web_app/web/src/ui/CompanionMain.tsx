@@ -18,6 +18,7 @@ import { ChatPane, type TranscriptExtra } from './ChatPane'
 import { BrainFields, CompanionEdit, companionRowState, threadBrain } from './Companion'
 import { CompanionAvatar } from './CompanionAvatar'
 import { Icon } from './Icons'
+import { RuleChipView, RulesTab, revealRule, useCompanionRules } from './CompanionRules'
 
 /// The full companion view (Revision R2.2, mockup section 4): header with
 /// scope and brain in ⋯; the companion's conversation in the normal
@@ -151,7 +152,7 @@ function NoCompanion() {
 
 // ---- Companion view ---------------------------------------------------------------
 
-type RailTab = 'chat' | 'needs' | 'activity' | 'crew' | 'routines' | 'memory' | 'settings'
+type RailTab = 'chat' | 'needs' | 'activity' | 'crew' | 'routines' | 'memory' | 'rules' | 'settings'
 
 function CompanionView(props: { companion: Companion }) {
   // `props.companion` is keyed by object; read the live row by id.
@@ -185,6 +186,14 @@ function CompanionView(props: { companion: Companion }) {
     }))
   }
   const pane = () => store.companionPane()
+  // Standing rules and commitments (Revision R9): hidden when unsupported.
+  const rules = useCompanionRules(row)
+  createEffect(() => { if (tab() === 'rules' && !rules.available()) setTab(wide() ? 'needs' : 'chat') })
+  const openRules = (rule_id?: string) => {
+    if (!rules.available()) return
+    setTab('rules')
+    revealRule(rule_id)
+  }
   // The composer's model / effort / fast pickers change the companion's brain
   // (Revision R3): mirror user changes on its thread back to the companion.
   createEffect(on(
@@ -206,6 +215,7 @@ function CompanionView(props: { companion: Companion }) {
     { id: 'crew', label: 'Crew' },
     { id: 'routines', label: 'Routines' },
     { id: 'memory', label: 'Memory' },
+    ...(rules.available() ? [{ id: 'rules' as const, label: 'Rules' }] : []),
     { id: 'settings', label: '⚙︎' },
   ]
 
@@ -224,6 +234,7 @@ function CompanionView(props: { companion: Companion }) {
                   <>
                     <RememberedChip message={message} companion={row()} />
                     <SelfToolChipView message={message} onOpenMemory={() => setTab('memory')} />
+                    <RuleChipView message={message} data={rules} onOpen={openRules} />
                   </>
                 ),
               }} />}
@@ -251,6 +262,7 @@ function CompanionView(props: { companion: Companion }) {
                   <RoutinesTab companion={row()} result={routines()} onChanged={() => void refetchRoutines()} />
                 </Match>
                 <Match when={tab() === 'memory'}><MemoryTab companion={row()} /></Match>
+                <Match when={tab() === 'rules'}><RulesTab companion={row()} data={rules} onShowChat={() => { if (!wide()) setTab('chat') }} /></Match>
                 <Match when={tab() === 'settings'}><SettingsTab companion={row()} /></Match>
               </Switch>
             </div>

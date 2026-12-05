@@ -110,6 +110,10 @@ pub const Payload = struct {
     /// Set when the notification is about a companion's own thread or one of
     /// its crew chats; phones draw the avatar from these fields.
     companion: ?CompanionRef = null,
+    /// "companion" whenever `companion` is set: a tap opens that companion's
+    /// chat (Companions tab), never the thread above, which for a crew push is
+    /// the crew child (secondary info). Null for ordinary notifications.
+    target: ?[]const u8 = null,
 };
 
 pub const CompanionRef = struct {
@@ -120,6 +124,9 @@ pub const CompanionRef = struct {
     color: []const u8,
     /// The thread is a crew chat under the companion, not its own thread.
     crew: bool = false,
+    /// The companion's own chat (the tap target), in the Companions workspace.
+    workspace_id: []const u8 = "",
+    thread_id: []const u8 = "",
 };
 
 /// Trim whole UTF-8 codepoints, accounting for JSON escaping before sealing.
@@ -385,6 +392,28 @@ test "push payload carries a compact companion object and stays inside the budge
     const plain = try encodePayload(a, .{ .runtime_id = "runtime", .kind = "done", .title = "Fix CI" });
     defer a.free(plain);
     try std.testing.expect(std.mem.indexOf(u8, plain, "companion") == null);
+}
+
+test "push payload: a companion push targets the companion chat, keeping the crew child as secondary ids" {
+    const a = std.testing.allocator;
+    // A crew child's completion reported to its companion (R9.4).
+    const companion: CompanionRef = .{ .id = "cmp_1", .name = "Juniper", .look = "cubby", .shape = "heart", .color = "#a1b2c3", .crew = true, .workspace_id = "verde-companions", .thread_id = "th_juniper" };
+    const bytes = try encodePayload(a, .{ .runtime_id = "runtime", .workspace_id = "ws", .thread_id = "child", .turn_id = "t", .kind = "completed", .title = "Juniper · Astra review", .companion = companion, .target = "companion" });
+    defer a.free(bytes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqualStrings("companion", root.get("target").?.string);
+    try std.testing.expectEqualStrings("ws", root.get("workspace_id").?.string);
+    try std.testing.expectEqualStrings("child", root.get("thread_id").?.string);
+    const object = root.get("companion").?.object;
+    try std.testing.expectEqualStrings("cmp_1", object.get("id").?.string);
+    try std.testing.expectEqualStrings("verde-companions", object.get("workspace_id").?.string);
+    try std.testing.expectEqualStrings("th_juniper", object.get("thread_id").?.string);
+    // Ordinary chats have no target: phones keep the workspace/thread route.
+    const plain = try encodePayload(a, .{ .runtime_id = "runtime", .workspace_id = "ws", .thread_id = "other", .kind = "done", .title = "Fix CI" });
+    defer a.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "\"target\"") == null);
 }
 
 test "push payload truncates snippet then title with escaped UTF-8 inside budget" {

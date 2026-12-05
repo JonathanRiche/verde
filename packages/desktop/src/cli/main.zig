@@ -3326,9 +3326,14 @@ fn handleLiveChat(allocator: std.mem.Allocator, out: output.Output, io: std.Io, 
             .fast_mode = if (creation_settings.fast_mode != null) validated.fast_mode else null,
         });
         defer allocator.free(durable);
-        mcpLinkOpenedChat(allocator, io, durable, parent_thread_id) catch |err| {
+        if (mcpLinkOpenedChat(allocator, io, durable, parent_thread_id, null)) |rule_applied| {
+            if (rule_applied) |value| {
+                defer allocator.free(value);
+                try out.stderr("note: chat opened unlinked by a companion rule: {s}\n", .{value});
+            }
+        } else |err| {
             try out.stderr("warning: chat opened but could not link it to parent {s}: {s}\n", .{ parent_thread_id.?, @errorName(err) });
-        };
+        }
         const response = try presentDaemonChatOpenAlloc(allocator, io, durable, target_pane_id, open_params.axis, open_params.focus);
         defer allocator.free(response);
         if (json) {
@@ -5125,18 +5130,40 @@ fn mcpTaskMethod(allocator: std.mem.Allocator, out: output.Output, io: std.Io, i
     return mcpError(allocator, out, id, -32601, "unknown task method");
 }
 
-fn mcpLinkOpenedChat(allocator: std.mem.Allocator, io: std.Io, response: []const u8, parent: ?[]const u8) !void {
-    const parent_id = parent orelse return;
+/// Links an opened chat under `parent`. Returns the owned `rule_applied`
+/// JSON when a companion's standing rule kept it unlinked (contract R9.1).
+fn mcpLinkOpenedChat(allocator: std.mem.Allocator, io: std.Io, response: []const u8, parent: ?[]const u8, caller_token: ?[]const u8) !?[]u8 {
+    const parent_id = parent orelse return null;
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, response, .{});
     defer parsed.deinit();
-    const result = parsed.value.object.get("result") orelse return;
-    const workspace = jsonString(result.object.get("workspace_id") orelse .null) orelse return;
-    const child = jsonString(result.object.get("local_thread_id") orelse .null) orelse return;
-    const linked = try chatDaemonCallEnvelopeAlloc(allocator, io, "chat.links.create", .{ .workspace_id = workspace, .parent_thread_id = parent_id, .local_thread_id = child });
+    const result = parsed.value.object.get("result") orelse return null;
+    const workspace = jsonString(result.object.get("workspace_id") orelse .null) orelse return null;
+    const child = jsonString(result.object.get("local_thread_id") orelse .null) orelse return null;
+    const linked = try chatDaemonCallEnvelopeAlloc(allocator, io, "chat.links.create", .{ .workspace_id = workspace, .parent_thread_id = parent_id, .local_thread_id = child, .caller_token = caller_token });
     defer allocator.free(linked);
     var decoded = try std.json.parseFromSlice(std.json.Value, allocator, linked, .{});
     defer decoded.deinit();
     if (!(jsonBool(decoded.value.object.get("ok") orelse .null) orelse false)) return error.InvalidParentThread;
+    const link_result = decoded.value.object.get("result") orelse return null;
+    if (link_result != .object) return null;
+    const applied = link_result.object.get("rule_applied") orelse return null;
+    if (applied != .object) return null;
+    return try std.json.Stringify.valueAlloc(allocator, applied, .{});
+}
+
+/// `response` with `result.rule_applied` set from `applied` (owned copy).
+fn mcpWithRuleAppliedAlloc(allocator: std.mem.Allocator, response: []const u8, applied: ?[]const u8) ![]u8 {
+    const applied_json = applied orelse return allocator.dupe(u8, response);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{}) catch return allocator.dupe(u8, response);
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, applied_json, .{}) catch return allocator.dupe(u8, response);
+    if (parsed != .object) return allocator.dupe(u8, response);
+    const result = parsed.object.getPtr("result") orelse return allocator.dupe(u8, response);
+    if (result.* != .object) return allocator.dupe(u8, response);
+    try result.object.put(arena, "rule_applied", value);
+    return std.json.Stringify.valueAlloc(allocator, parsed, .{});
 }
 
 fn mcpRequestUsesModernProtocol(allocator: std.mem.Allocator, request: []const u8) bool {
@@ -5733,6 +5760,7 @@ const McpToolInput = struct {
 
 const OPEN_CHAT_MCP_INPUTS = [_]McpToolInput{
     .{ .name = "parent_thread_id", .type_name = "string", .description = "Your Verde local thread id; show the new child in your linked chats panel." },
+    .{ .name = "caller_token", .type_name = "string", .description = "Companions: your caller token from your instructions, so your standing rules apply. Others omit it." },
     .{ .name = "workspace_id", .type_name = "string", .description = "Required workspace id, index, or path. Pass a stable id to avoid desktop-selection dependence.", .required = true },
     .{ .name = "provider", .type_name = "string", .description = "GUI provider: opencode, codex, claude, or cursor.", .required = true },
     .{ .name = "model", .type_name = "string", .description = "Optional model id; defaults to the provider's current default." },
@@ -5817,6 +5845,7 @@ const CHAT_FOLLOWUP_MCP_INPUTS = [_]McpToolInput{
 const CHAT_TAIL_MCP_INPUTS = [_]McpToolInput{
     .{ .name = "turn_id", .type_name = "string", .description = "Turn id returned by send_chat_message.", .required = true },
     .{ .name = "after_seq", .type_name = "integer", .description = "Optional event cursor; only events with seq greater than this are returned. Defaults to 0." },
+    .{ .name = "caller_token", .type_name = "string", .description = "Companions: your caller token from your instructions. Others omit it." },
 };
 
 const CHAT_APPROVE_MCP_INPUTS = [_]McpToolInput{
@@ -6030,6 +6059,66 @@ fn writeMcpCompanionTools(s: *std.json.Stringify) !void {
         COMPANION_THREAD_INPUT,
         .{ .name = "summary", .type_name = "string", .description = "One-line summary of what you set up." },
     });
+    try writeMcpCompanionR9Tools(s);
+}
+
+const COMPANION_CALLER_INPUT: McpToolInput = .{ .name = "caller_token", .type_name = "string", .description = "Your caller token from your instructions (required: proves the record is yours).", .required = true };
+const RULE_FLAG_INPUTS = [_]McpToolInput{
+    .{ .name = "manual_only", .type_name = "boolean", .description = "Manual checks only: no routines, no watching, no crew links in this scope." },
+    .{ .name = "no_watch", .type_name = "boolean", .description = "Do not watch (tail) turns in this scope." },
+    .{ .name = "no_link", .type_name = "boolean", .description = "Do not link chats in this scope into your crew." },
+};
+
+/// Standing rules, commitments and checkpoints (contract R9). Each needs the
+/// companion's caller token; the transport's token fills it in when omitted.
+fn writeMcpCompanionR9Tools(s: *std.json.Stringify) !void {
+    try writeMcpTypedTool(s, "add_rule", "Companions only: record a standing rule the user gave you for everywhere, a workspace or a chat (for example \"for Richetech: manual checks only, no watch or crew link\"). Verde enforces the flags: blocked actions fail with rule_blocked, forbidden links are skipped with rule_applied. Confirm it to the user in one line. Returns the rule with its id.", &([_]McpToolInput{
+        COMPANION_CALLER_INPUT,
+        .{ .name = "text", .type_name = "string", .description = "The rule in the user's words, one line, at most 500 bytes.", .required = true },
+        .{ .name = "scope", .type_name = "string", .enum_values = &.{ "global", "workspace", "thread" }, .description = "global (everywhere), workspace, or thread (one chat).", .required = true },
+        .{ .name = "workspace_id", .type_name = "string", .description = "Workspace id, for scope workspace or thread." },
+        .{ .name = "thread_id", .type_name = "string", .description = "Chat (local thread) id, for scope thread." },
+    } ++ RULE_FLAG_INPUTS ++ [_]McpToolInput{
+        .{ .name = "source_message_id", .type_name = "string", .description = "The user's message that stated it; defaults to their latest message on your thread." },
+    }));
+    try writeMcpTypedTool(s, "update_rule", "Companions only: change one of your standing rules by id (text, scope or flags). Only the fields you pass change.", &([_]McpToolInput{
+        COMPANION_CALLER_INPUT,
+        .{ .name = "id", .type_name = "string", .description = "Rule id (rule_...).", .required = true },
+        .{ .name = "text", .type_name = "string", .description = "New text, at most 500 bytes." },
+        .{ .name = "scope", .type_name = "string", .enum_values = &.{ "global", "workspace", "thread" }, .description = "New scope." },
+        .{ .name = "workspace_id", .type_name = "string", .description = "Workspace id, for scope workspace or thread." },
+        .{ .name = "thread_id", .type_name = "string", .description = "Chat id, for scope thread." },
+    } ++ RULE_FLAG_INPUTS));
+    try writeMcpTypedTool(s, "remove_rule", "Companions only: remove one of your standing rules by id when the user drops it.", &.{
+        COMPANION_CALLER_INPUT,
+        .{ .name = "id", .type_name = "string", .description = "Rule id (rule_...).", .required = true },
+    });
+    try writeMcpTypedTool(s, "commit", "Companions only: record a promise of a later update to the user (for example \"tell the user when the Android release is out\"), so it survives model switches and compaction. Resolve it with resolve_commitment when delivered.", &.{
+        COMPANION_CALLER_INPUT,
+        .{ .name = "text", .type_name = "string", .description = "What you promised, one line, at most 500 bytes.", .required = true },
+        .{ .name = "workspace_id", .type_name = "string", .description = "Optional workspace it is about." },
+        .{ .name = "thread_id", .type_name = "string", .description = "Optional chat it is about (with workspace_id)." },
+    });
+    try writeMcpTypedTool(s, "resolve_commitment", "Companions only: close a commitment once you delivered it (done) or it no longer applies (dropped).", &.{
+        COMPANION_CALLER_INPUT,
+        .{ .name = "id", .type_name = "string", .description = "Commitment id (cmt_...).", .required = true },
+        .{ .name = "status", .type_name = "string", .enum_values = &.{ "done", "dropped" }, .description = "done or dropped.", .required = true },
+    });
+    try writeMcpTypedTool(s, "checkpoint", "Companions only: save your recovery snapshot after verifying something material (a build passed, a release finished): the task and the verified state. It replaces the previous one and is shown back to you after a model switch or context compaction.", &.{
+        COMPANION_CALLER_INPUT,
+        .{ .name = "task", .type_name = "string", .description = "What you are working on, at most 400 bytes.", .required = true },
+        .{ .name = "verified_state", .type_name = "string", .description = "What you verified and how, at most 1200 bytes.", .required = true },
+        .{ .name = "commitment_id", .type_name = "string", .description = "Optional commitment this work is for." },
+        .{ .name = "workspace_id", .type_name = "string", .description = "Optional workspace it is about." },
+        .{ .name = "thread_id", .type_name = "string", .description = "Optional chat it is about." },
+    });
+}
+
+fn mcpCompanionR9Tool(tool_name: []const u8) bool {
+    for ([_][]const u8{ "add_rule", "update_rule", "remove_rule", "commit", "resolve_commitment", "checkpoint" }) |name| {
+        if (std.mem.eql(u8, tool_name, name)) return true;
+    }
+    return false;
 }
 
 fn mcpCompanionMethod(tool_name: []const u8) ?[]const u8 {
@@ -6046,6 +6135,12 @@ fn mcpCompanionMethod(tool_name: []const u8) ?[]const u8 {
         .{ "set_scope", "companion.self.set_scope" },
         .{ "finish_setup", "companion.self.finish_setup" },
         .{ "react", "chat.message.react" },
+        .{ "add_rule", "companion.rule.upsert" },
+        .{ "update_rule", "companion.rule.upsert" },
+        .{ "remove_rule", "companion.rule.delete" },
+        .{ "commit", "companion.commitment.create" },
+        .{ "resolve_commitment", "companion.commitment.update" },
+        .{ "checkpoint", "companion.snapshot.set" },
     };
     for (pairs) |pair| if (std.mem.eql(u8, tool_name, pair[0])) return pair[1];
     return null;
@@ -6086,6 +6181,7 @@ fn mcpScheduleCallAlloc(allocator: std.mem.Allocator, io: std.Io, method: []cons
             .parent_thread_id = arg(arguments, "parent_thread_id"),
             .parent_workspace_id = arg(arguments, "parent_workspace_id"),
             .created_by = if (created_by == .null) std.json.Value{ .string = "mcp" } else created_by,
+            .caller_token = mcpCallerToken(arguments),
         });
     }
     if (std.mem.eql(u8, method, schedules.METHOD_UPDATE)) {
@@ -6096,7 +6192,11 @@ fn mcpScheduleCallAlloc(allocator: std.mem.Allocator, io: std.Io, method: []cons
             .target = arg(arguments, "target"),
             .repeat = arg(arguments, "repeat"),
             .enabled = arg(arguments, "enabled"),
+            .caller_token = mcpCallerToken(arguments),
         });
+    }
+    if (std.mem.eql(u8, method, schedules.METHOD_RUN)) {
+        return chatDaemonCallEnvelopeAlloc(allocator, io, method, .{ .id = arg(arguments, "id"), .caller_token = mcpCallerToken(arguments) });
     }
     return chatDaemonCallEnvelopeAlloc(allocator, io, method, .{ .id = arg(arguments, "id") });
 }
@@ -6379,6 +6479,21 @@ fn mcpToolsCall(
         if (std.mem.eql(u8, tool_name, "react") and !forwarded.contains("caller_token")) {
             return try mcpError(allocator, out, id_value, -32602, "react requires caller_token (companions only)");
         }
+        // R9 tools act only for a proven companion, never as the user.
+        if (mcpCompanionR9Tool(tool_name)) {
+            if (!forwarded.contains("caller_token")) return try mcpError(allocator, out, id_value, -32602, "this tool requires caller_token (companions only)");
+            _ = forwarded.swapRemove("companion_id");
+            if (std.mem.eql(u8, tool_name, "add_rule")) _ = forwarded.swapRemove("id");
+            if (std.mem.eql(u8, tool_name, "update_rule") and mcpArgString(arguments, "id") == null) {
+                return try mcpError(allocator, out, id_value, -32602, "update_rule requires id");
+            }
+            if (std.mem.eql(u8, tool_name, "resolve_commitment")) {
+                const status = mcpArgString(arguments, "status") orelse "";
+                if (!std.mem.eql(u8, status, "done") and !std.mem.eql(u8, status, "dropped")) {
+                    return try mcpError(allocator, out, id_value, -32602, "resolve_commitment status must be done or dropped");
+                }
+            }
+        }
         const response = chatDaemonCallEnvelopeAlloc(allocator, io, method, std.json.Value{ .object = forwarded }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
         defer allocator.free(response);
         return try mcpToolTextResult(allocator, out, id_value, response, tool_name);
@@ -6490,6 +6605,8 @@ fn mcpToolsCall(
         const response = chatDaemonCallEnvelopeAlloc(allocator, io, "chat.turn.tail", .{
             .turn_id = turn_id,
             .after_seq = after_seq orelse 0,
+            // Companions' standing rules may forbid watching (R9.1).
+            .caller_token = mcpCallerToken(arguments),
         }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
         defer allocator.free(response);
         return try mcpToolTextResult(allocator, out, id_value, response, tool_name);
@@ -6635,8 +6752,9 @@ fn mcpToolsCall(
                         .fast_mode = if (creation_settings.fast_mode != null) validated.fast_mode else null,
                     }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
                     defer allocator.free(daemon_response);
-                    mcpLinkOpenedChat(allocator, io, daemon_response, mcpArgString(arguments, "parent_thread_id")) catch |err|
+                    const rule_applied = mcpLinkOpenedChat(allocator, io, daemon_response, mcpArgString(arguments, "parent_thread_id"), mcpCallerToken(arguments)) catch |err|
                         return try mcpChatDaemonError(allocator, out, id_value, err);
+                    defer if (rule_applied) |value| allocator.free(value);
                     const presented = presentDaemonChatOpenAlloc(
                         allocator,
                         io,
@@ -6646,7 +6764,9 @@ fn mcpToolsCall(
                         false,
                     ) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
                     defer allocator.free(presented);
-                    return try mcpToolTextResult(allocator, out, id_value, presented, tool_name);
+                    const reported = try mcpWithRuleAppliedAlloc(allocator, presented, rule_applied);
+                    defer allocator.free(reported);
+                    return try mcpToolTextResult(allocator, out, id_value, reported, tool_name);
                 }
             }
             // No GUI: return through mcpToolTextResult directly so a daemon
@@ -6661,9 +6781,12 @@ fn mcpToolsCall(
                 .fast_mode = creation_settings.fast_mode,
             }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
             defer allocator.free(daemon_response);
-            mcpLinkOpenedChat(allocator, io, daemon_response, mcpArgString(arguments, "parent_thread_id")) catch |err|
+            const rule_applied = mcpLinkOpenedChat(allocator, io, daemon_response, mcpArgString(arguments, "parent_thread_id"), mcpCallerToken(arguments)) catch |err|
                 return try mcpChatDaemonError(allocator, out, id_value, err);
-            return try mcpToolTextResult(allocator, out, id_value, daemon_response, tool_name);
+            defer if (rule_applied) |value| allocator.free(value);
+            const reported = try mcpWithRuleAppliedAlloc(allocator, daemon_response, rule_applied);
+            defer allocator.free(reported);
+            return try mcpToolTextResult(allocator, out, id_value, reported, tool_name);
         }
         if (std.mem.eql(u8, tool_name, "list_workspaces")) {
             const request: headless.store.WorkspaceListRequest = .{};
@@ -10583,6 +10706,55 @@ test "schedule add flags build create params and reject strays" {
 
 test {
     _ = lease_run;
+}
+
+test "MCP companion R9 tools: listed, caller-token only, argument checks" {
+    const a = std.testing.allocator;
+    {
+        var writer: std.Io.Writer.Allocating = .init(a);
+        defer writer.deinit();
+        try mcpToolsList(a, .{ .io = std.testing.io, .stdout_writer = &writer.writer }, .{ .integer = 1 });
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, writer.written(), .{});
+        defer parsed.deinit();
+        var seen: usize = 0;
+        for (parsed.value.object.get("result").?.object.get("tools").?.array.items) |tool| {
+            const name = tool.object.get("name").?.string;
+            if (!mcpCompanionR9Tool(name)) continue;
+            seen += 1;
+            try std.testing.expect(mcpCompanionMethod(name) != null);
+            const required = tool.object.get("inputSchema").?.object.get("required").?.array.items;
+            try std.testing.expectEqualStrings("caller_token", required[0].string);
+            const listed = for (spec.mcp_chat_tools) |entry| {
+                if (std.mem.eql(u8, entry, name)) break true;
+            } else false;
+            try std.testing.expect(listed);
+        }
+        try std.testing.expectEqual(@as(usize, 6), seen);
+    }
+    // Refused before any daemon call: no token, update without id, bad status.
+    const requests = [_][]const u8{
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"add_rule","arguments":{"text":"x","scope":"global"}}}
+        ,
+        \\{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"update_rule","arguments":{"caller_token":"t","text":"x"}}}
+        ,
+        \\{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"resolve_commitment","arguments":{"caller_token":"t","id":"cmt_0000000000000000","status":"open"}}}
+        ,
+        \\{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"checkpoint","arguments":{"task":"x","verified_state":"y"}}}
+        ,
+    };
+    for (requests) |request| {
+        var writer: std.Io.Writer.Allocating = .init(a);
+        defer writer.deinit();
+        const captured: output.Output = .{ .io = std.testing.io, .stdout_writer = &writer.writer };
+        try std.testing.expect(try handleMcpMessage(a, captured, std.testing.io, request, null, "test-owner"));
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, writer.written(), .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(i64, -32602), parsed.value.object.get("error").?.object.get("code").?.integer);
+    }
+    // open_chat surfaces a rule that kept the chat unlinked.
+    const merged = try mcpWithRuleAppliedAlloc(a, "{\"ok\":true,\"result\":{\"local_thread_id\":\"c\"}}", "{\"rule_id\":\"rule_1\",\"effect\":\"not_linked\"}");
+    defer a.free(merged);
+    try std.testing.expectEqualStrings("{\"ok\":true,\"result\":{\"local_thread_id\":\"c\",\"rule_applied\":{\"rule_id\":\"rule_1\",\"effect\":\"not_linked\"}}}", merged);
 }
 
 test "MCP exposes durable chat search and explicitly addressed pane closure" {

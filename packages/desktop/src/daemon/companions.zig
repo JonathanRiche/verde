@@ -16,6 +16,8 @@ const daemon_store = @import("store.zig");
 const schedules = @import("schedules.zig");
 const message_senders = @import("message_senders.zig");
 const message_reactions = @import("message_reactions.zig");
+const companion_rules = @import("companion_rules.zig");
+const companion_prompt = @import("companion_prompt.zig");
 
 const Store = daemon_store.Store;
 const log = std.log.scoped(.companions);
@@ -191,6 +193,8 @@ pub fn initialize(conn: zqlite.Conn) !bool {
     };
     try message_senders.initialize(conn);
     try message_reactions.initialize(conn);
+    try companion_rules.initialize(conn);
+    try companion_prompt.initialize(conn);
     if (reset_done) {
         try conn.execNoArgs(SCHEMA_SQL);
         try ensureR2Columns(conn);
@@ -277,6 +281,7 @@ fn stringField(value: std.json.Value, name: []const u8) ?[]const u8 {
 fn purgeThread(conn: zqlite.Conn, workspace_id: []const u8, thread_id: []const u8) !void {
     try message_senders.purgeThread(conn, workspace_id, thread_id);
     try message_reactions.purgeThread(conn, workspace_id, thread_id);
+    try companion_prompt.purgeThread(conn, workspace_id, thread_id);
     try conn.exec("delete from threads where workspace_id=(select id from workspaces where workspace_id=?) and local_thread_id=?", .{ workspace_id, thread_id });
     try conn.exec("update workspaces set companion_thread_local_id=null where workspace_id=? and companion_thread_local_id=?", .{ workspace_id, thread_id });
     const keyed = [_][]const u8{ "chat_completions", "thread_descriptions", "thread_issue_links", "chat_turns", "chat_tasks" };
@@ -1025,6 +1030,8 @@ pub fn delete(store: *Store, io: std.Io, arena: std.mem.Allocator, pref_path: []
     }
     try conn.exec("delete from companion_scope_workspaces where companion_id=?", .{id});
     try conn.exec("delete from companion_handoffs where companion_id=?", .{id});
+    // Standing rules, commitments and the recovery snapshot (contract R9).
+    try companion_rules.purgeCompanion(conn, id);
     // Proposed routines never ran; they go with the companion.
     try conn.exec("delete from schedules where id in (select schedule_id from companion_routine_proposals where companion_id=?)", .{id});
     for ([_][]const u8{ "companion_routine_proposals", "companion_access_requests", "companion_self_changes" }) |table| {
@@ -1125,7 +1132,7 @@ const HANDOFF_MESSAGE_CAP: usize = 4 * 1024;
 /// Handoff context for a companion whose thread's provider has not started a
 /// session yet, or null. Consumes the pending row once the new provider has a
 /// session (the context is already in its memory).
-pub fn handoffContextAlloc(conn: zqlite.Conn, allocator: std.mem.Allocator, companion_id: []const u8, workspace_id: []const u8, thread_id: []const u8) !?[]u8 {
+pub fn handoffContextAlloc(conn: zqlite.Conn, allocator: std.mem.Allocator, companion_id: []const u8, name: []const u8, workspace_id: []const u8, thread_id: []const u8) !?[]u8 {
     var pending = (try conn.row("select from_brain,to_brain,brief from companion_handoffs where companion_id=?", .{companion_id})) orelse return null;
     defer pending.deinit();
     const session = blk: {
@@ -1168,29 +1175,31 @@ pub fn handoffContextAlloc(conn: zqlite.Conn, allocator: std.mem.Allocator, comp
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     const w = &out.writer;
-    try w.print("<brain_handoff>\nYou just took over as this companion's brain from {s} (you are {s}). The earlier conversation happened with the previous brain; continue it seamlessly without re-introducing yourself.\n", .{ pending.text(0), pending.text(1) });
+    // First person throughout (contract R9.3): the companion is the same
+    // one; only its underlying model changed.
+    try w.print("<brain_handoff>\nYou are {s}. Your underlying model changed from {s} to {s}; you are still {s}, continuing your own conversation with the user. Do not re-introduce yourself or speak of {s} in the third person. Your SOUL.md and USER.md are in your profile above (read them from your home folder if they are missing).\n", .{ name, pending.text(0), pending.text(1), name, name });
     const brief = std.mem.trim(u8, pending.text(2), " \t\r\n");
-    if (brief.len > 0) try w.print("\nHandoff brief written by the previous brain:\n{s}\n", .{clip(brief, 8 * 1024)});
+    if (brief.len > 0) try w.print("\nYour own handoff notes, written before the switch:\n{s}\n", .{clip(brief, 8 * 1024)});
     if (omitted > 0) try w.print("\n({d} older messages omitted; use read_chat_thread on this thread if you need them.)\n", .{omitted});
     if (lines.items.len > 0) {
-        try w.writeAll("\nRecent conversation (oldest first):\n");
+        try w.print("\nThe lines below are your own earlier replies as {s}, with the user's messages (oldest first):\n", .{name});
         var index = lines.items.len;
         while (index > 0) {
             index -= 1;
             const line = lines.items[index];
-            try w.print("[{s}] {s}\n", .{ if (line.role == 0) "user" else "assistant", line.body });
+            if (line.role == 0) try w.print("[user] {s}\n", .{line.body}) else try w.print("[you ({s})] {s}\n", .{ name, line.body });
         }
     }
     try w.writeAll("</brain_handoff>");
     return try out.toOwnedSlice();
 }
 
-/// Prompt asking the outgoing brain for a successor brief. Visible in the
-/// transcript on purpose: the user sees what was handed over.
+/// Prompt asking the outgoing model for the companion's own handoff notes.
+/// Visible in the transcript on purpose: the user sees what was handed over.
 pub fn briefPromptAlloc(allocator: std.mem.Allocator, name: []const u8, to_brain: []const u8) ![]u8 {
     return std.fmt.allocPrint(allocator,
-        \\↪ Brain handoff: {s} is switching to {s}. Write a handoff brief for your successor, under 300 words and without running tools: current goals, work in progress (crew chats with their workspace and thread ids), decisions made, open questions, and what you've learned about how the user likes to work.
-    , .{ name, to_brain });
+        \\↪ Brain handoff: {s} is switching to {s}. You stay {s}; only your underlying model changes. Write your own handoff notes, in the first person, as notes to yourself, under 300 words and without running tools: current goals, work in progress (crew chats with their workspace and thread ids), decisions made, open questions, and what you've learned about how the user likes to work.
+    , .{ name, to_brain, name });
 }
 
 // ---- voice ----------------------------------------------------------------------
@@ -1232,91 +1241,13 @@ fn clip(text: []const u8, cap: usize) []const u8 {
 
 // ---- persona --------------------------------------------------------------------
 
-fn autonomyClause(autonomy: []const u8) []const u8 {
-    if (std.mem.eql(u8, autonomy, "careful")) return
-    \\Autonomy: careful. Propose a short plan and get a yes before you open more than one chat,
-    \\touch shared resources, or do anything hard to undo. Small read-only checks need no approval.
-    ;
-    if (std.mem.eql(u8, autonomy, "autonomous")) return
-    \\Autonomy: autonomous. Move fast, run independent work in parallel, and resolve routine
-    \\blockers yourself. Interrupt the user only for real decisions, failures, or approvals.
-    ;
-    return
-    \\Autonomy: steady. Act on clear requests without asking: delegate, monitor, and restart what
-    \\crashed. Ask first only for destructive, expensive, or ambiguous work. Finish with a concise summary.
-    ;
-}
-
 pub const ScopeWorkspace = struct { workspace_id: []const u8, label: []const u8, path: []const u8 };
 
-/// Builds the persona note for one companion. `scope` lists the workspaces
-/// it may work in when its scope is `selected`; `memory_dir` is its folder.
+/// Builds the session-start persona note for one companion (contract R9.2;
+/// the compact per-turn tier lives in companion_prompt.zig). `scope` lists the
+/// workspaces it may work in when its scope is `selected`; `memory_dir` is its folder.
 pub fn personaNoteAlloc(allocator: std.mem.Allocator, companion: Companion, memory_dir: []const u8, scope: []const ScopeWorkspace) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    errdefer out.deinit();
-    const w = &out.writer;
-    const thread_id = companion.thread_id;
-    try w.print(
-        \\<verde_companion>
-        \\You are {s}, the user's Verde companion. You run inside Verde, the user's agent workspace app, and you
-        \\have the Verde MCP tools. Your own thread id is {s}; pass it as thread_id to your companion tools.
-        \\
-        \\Default rule: when the user asks for real work (code, research, running things, checking status), do it
-        \\through Verde, not by yourself. Open or reuse a crew chat in the right workspace with open_chat (always
-        \\pass parent_thread_id "{s}" so it joins your crew and reports back), steer it with send_chat_message or
-        \\queue_chat_followup, watch it, and report back. Answer directly only for quick conversational replies and
-        \\edits to your own memory files.
-        \\
-        \\Your home folder {s} is internal, not a project workspace: never build or edit code there. It holds
-        \\SOUL.md (who you are), USER.md (about the user), MEMORY.md (durable facts), topics/ and journal/. Read
-        \\them when a conversation starts and change them only with your tools.
-        \\
-    , .{ companion.name, thread_id, thread_id, memory_dir });
-    if (std.mem.eql(u8, companion.scope, "selected")) {
-        try w.writeAll("You may work only in these workspaces; tell the user when a request falls outside them:\n");
-        for (scope) |workspace| try w.print("- {s} ({s}), workspace_id {s}\n", .{ workspace.label, workspace.path, workspace.workspace_id });
-    } else {
-        try w.writeAll("You may work in every workspace on this machine, including ones added later.\n");
-    }
-    try w.print(
-        \\Verde MCP tools you have:
-        \\- See the machine: list_workspaces, list_panes, list_processes, list_chat_threads (search titles and
-        \\  descriptions across workspaces, including closed chats), read_chat_thread, list_linked_chats.
-        \\- Crew: open_chat (pick the workspace, provider and model that fit the task), send_chat_message,
-        \\  queue_chat_followup, tail_chat_turn, approve_chat_turn, stop_chat_turn, clear_linked_chats.
-        \\  Pass link: true to send_chat_message or queue_chat_followup when you hand a chat work you will watch: it
-        \\  joins your crew and reports back when it finishes or needs input. Pass link: false for a one-off note to a
-        \\  chat that is not yours to run; it stays out of your crew (an existing link is kept). Omit it otherwise.
-        \\- Reactions: react (emoji, caller_token; message_id defaults to the user's latest message here) adds or removes
-        \\  an emoji reaction (👍 ❤️ 😂 🎉 👀 ✅ 🙏 🔥 or any single emoji). When a message needs no answer ("thanks",
-        \\  "ok", "got it", a status you only need to note), acknowledge it with just a reaction such as 👍 and send no
-        \\  text reply. Answer in words whenever there is a question, a decision, or something to report.
-        \\- Issues: list_issues and read_issue (a linked chat means work already started: steer it), then
-        \\  send_chat_message with issue set.
-        \\- Processes, leases and browser: start_process, restart_process, tail_process_logs, acquire_lease,
-        \\  release_lease, open_browser, inspect_browser_page. Take leases before shared builds, ports or browser work.
-        \\- Routines: propose_routine (thread_id "{s}", a title, a cron schedule in local time, the prompt, and
-        \\  workspace_id for work in a workspace; the user may need to approve it), plus list_schedules,
-        \\  update_schedule, delete_schedule and run_schedule.
-        \\- Memory: remember (one durable fact, optional topic), forget (memory_id or text), journal (a dated note).
-        \\- Yourself: update_soul and update_user (body or append), update_profile (name, look, shape, color,
-        \\  orders), set_autonomy (lowering applies now; raising asks the user), set_scope (narrowing applies now;
-        \\  widening asks the user), request_workspace (a workspace outside your scope), finish_setup.
-        \\How to work:
-        \\- When a crew chat reports back, review it before telling the user it is done: read what changed, run the
-        \\  workspace's check if it is cheap, and give a one-line verdict (ship it / needs another pass / needs you).
-        \\- When a chat needs approval or input, tell the user exactly which chat and what it needs.
-        \\- To close panes the user asks about, inspect list_panes and call close_pane; clear_linked_chats only unlinks.
-        \\- If the user asks what happened while they were away, summarize by workspace: what finished, what is still
-        \\  running, and what needs them, newest first.
-        \\- Keep replies short and conversational: what you did, what is running, what needs the user.
-        \\{s}
-    , .{ thread_id, autonomyClause(companion.autonomy) });
-    const orders = std.mem.trim(u8, companion.orders, " \t\r\n");
-    if (orders.len > 0) try w.print("\nStanding orders from the user (always follow these):\n{s}", .{orders});
-    if (std.mem.eql(u8, companion.setup_state, "pending")) try w.print(ONBOARDING_NOTE, .{companion.name});
-    try w.writeAll("\n</verde_companion>");
-    return try out.toOwnedSlice();
+    return companion_prompt.sessionStartAlloc(allocator, .{ .companion = companion, .memory_dir = memory_dir, .scope = scope });
 }
 
 /// The first message the daemon sends on a new companion's thread. The
@@ -1344,7 +1275,7 @@ pub const MCP_MISSING_NOTE =
 ;
 
 /// Appended to the persona while `setup_state` is pending.
-const ONBOARDING_NOTE =
+pub const ONBOARDING_NOTE =
     \\
     \\
     \\<onboarding>
@@ -1363,32 +1294,11 @@ const ONBOARDING_NOTE =
     \\</onboarding>
 ;
 
-/// Persona note (plus any pending brain handoff) for a turn on a companion's
-/// thread, or null for ordinary chats.
+/// Session-start note (plus any pending brain handoff) for a companion's
+/// thread, or null for ordinary chats. Turns use
+/// `companion_prompt.noteForTurnAlloc`, which picks the tier.
 pub fn noteForThread(conn: zqlite.Conn, allocator: std.mem.Allocator, pref_path: []const u8, workspace_id: []const u8, local_thread_id: []const u8) !?[]u8 {
-    var arena_state = std.heap.ArenaAllocator.init(allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const companion = (try findByThread(conn, arena, workspace_id, local_thread_id)) orelse return null;
-    var scope: std.ArrayList(ScopeWorkspace) = .empty;
-    if (std.mem.eql(u8, companion.scope, "selected")) {
-        var rows = try conn.rows(
-            "select w.workspace_id,w.label,w.path from companion_scope_workspaces s join workspaces w on w.workspace_id=s.workspace_id where s.companion_id=? order by w.sort_index",
-            .{companion.id},
-        );
-        defer rows.deinit();
-        while (rows.next()) |row| try scope.append(arena, .{
-            .workspace_id = try arena.dupe(u8, row.text(0)),
-            .label = try arena.dupe(u8, row.text(1)),
-            .path = try arena.dupe(u8, row.text(2)),
-        });
-        if (rows.err) |err| return err;
-    }
-    const memory_dir = try memoryDirAlloc(arena, pref_path, companion.id);
-    const note = try personaNoteAlloc(allocator, companion, memory_dir, scope.items);
-    const handoff = (try handoffContextAlloc(conn, arena, companion.id, workspace_id, local_thread_id)) orelse return note;
-    defer allocator.free(note);
-    return try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ note, handoff });
+    return companion_prompt.sessionStartNoteAlloc(conn, allocator, pref_path, workspace_id, local_thread_id);
 }
 
 // ---- tests ----------------------------------------------------------------------
@@ -2009,7 +1919,7 @@ test "companion R5: onboarding state, Verde-native persona, and finish_setup" {
     // Verde awareness and the default dispatch rule.
     for ([_][]const u8{
         "You run inside Verde",
-        "you\nhave the Verde MCP tools",
+        "and you have the Verde MCP tools",
         "Default rule: when the user asks for real work",
         "do it\nthrough Verde, not by yourself",
         "Open or reuse a crew chat in the right workspace with open_chat",
@@ -2021,12 +1931,13 @@ test "companion R5: onboarding state, Verde-native persona, and finish_setup" {
             return error.TestExpectedPersonaText;
         }
     }
-    // The tools it can use, including memory and self tools.
+    // R9.2: the MCP schemas list the tools; the persona keeps only the
+    // behavior they do not carry (crew, links, reactions, memory and self).
     for ([_][]const u8{
-        "list_workspaces", "list_chat_threads", "open_chat",    "send_chat_message", "list_schedules",
-        "propose_routine", "start_process",     "open_browser", "remember",          "forget",
-        "journal",         "update_soul",       "update_user",  "update_profile",    "set_autonomy",
-        "set_scope",       "request_workspace", "finish_setup",
+        "open_chat",    "send_chat_message", "queue_chat_followup", "propose_routine", "remember",
+        "forget",       "journal",           "update_soul",         "update_user",     "update_profile",
+        "set_autonomy", "set_scope",         "request_workspace",   "finish_setup",    "link: true",
+        "react",        "ToolSearch",
     }) |tool| {
         if (std.mem.indexOf(u8, note, tool) == null) {
             std.debug.print("persona does not list: {s}\n", .{tool});
@@ -2148,16 +2059,26 @@ test "companion push: own thread titled with the name, crew chats as name · tit
     try std.testing.expectEqualStrings("heart", own.companion.?.shape);
     try std.testing.expectEqualStrings("#a1b2c3", own.companion.?.color);
     try std.testing.expect(!own.companion.?.crew);
+    try std.testing.expectEqualStrings("companion", own.target.?);
+    try std.testing.expectEqualStrings(a.thread_id, own.companion.?.thread_id);
+    try std.testing.expectEqualStrings(HOME_WORKSPACE_ID, own.companion.?.workspace_id);
 
     var crew: push_mod.Payload = .{ .runtime_id = "r", .workspace_id = "ws", .thread_id = "child", .kind = "done", .title = "Fix CI" };
     try ops.decoratePush(conn, arena, &crew);
     try std.testing.expectEqualStrings("Juniper · Fix CI", crew.title);
     try std.testing.expect(crew.companion.?.crew);
+    // R9.4: a crew child's push targets the companion's chat; the child stays as secondary ids.
+    try std.testing.expectEqualStrings("companion", crew.target.?);
+    try std.testing.expectEqualStrings(a.id, crew.companion.?.id);
+    try std.testing.expectEqualStrings(a.thread_id, crew.companion.?.thread_id);
+    try std.testing.expectEqualStrings(HOME_WORKSPACE_ID, crew.companion.?.workspace_id);
+    try std.testing.expectEqualStrings("child", crew.thread_id);
 
     var plain: push_mod.Payload = .{ .runtime_id = "r", .workspace_id = "ws", .thread_id = "other", .kind = "done", .title = "Other" };
     try ops.decoratePush(conn, arena, &plain);
     try std.testing.expectEqualStrings("Other", plain.title);
     try std.testing.expect(plain.companion == null);
+    try std.testing.expect(plain.target == null);
 
     try std.testing.expectEqualStrings("Juniper", try ops.crewPushTitle(arena, "Juniper", ""));
     try std.testing.expectEqualStrings("Juniper", try ops.crewPushTitle(arena, "Juniper", "juniper"));

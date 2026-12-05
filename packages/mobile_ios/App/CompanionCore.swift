@@ -166,6 +166,11 @@ enum CompanionIntent {
         case .selfChangeResolve: return "companion_self_change_resolve"
         case .linksList: return "companion_crew_refresh"
         case .brainSwitch: return "companion_brain_switch"
+        case .ruleList: return "companion_rules_load"
+        case .ruleUpsert: return "companion_rule_upsert"
+        case .ruleDelete: return "companion_rule_delete"
+        case .commitmentList: return "companion_commitments_load"
+        case .commitmentUpdate: return "companion_commitment_update"
         }
     }
 
@@ -176,7 +181,8 @@ enum CompanionIntent {
         case .list:
             break
         case .create, .update, .delete, .setActive, .newConversation, .ask, .activityRefresh, .memoryRefresh, .needsYouRefresh,
-             .crewIndexRefresh, .memoryWrite, .memoryUndo, .routineResolve, .accessResolve, .selfChangeResolve:
+             .crewIndexRefresh, .memoryWrite, .memoryUndo, .routineResolve, .accessResolve, .selfChangeResolve,
+             .ruleList, .ruleUpsert, .ruleDelete, .commitmentList, .commitmentUpdate:
             guard case .object(let object)? = try? JSONDecoder().decode(JSONValue.self, from: params) else { throw CompanionRPCError.invalidResponse }
             for (key, value) in object where key != "intent_id" { fields[key] = value }
         case .linksList:
@@ -233,8 +239,9 @@ func companionReply(_ method: CompanionMethod, operation: CoreOperation, view: C
         let row = list.companions.first { $0.id == context.id }
         return try encoder.encode(MutationReply(revision: list.revision, companion: row.map { CompanionWire(entry: $0) }))
     case .delete, .ask, .activityRefresh, .memoryRefresh, .needsYouRefresh, .crewIndexRefresh, .memoryWrite,
-         .memoryUndo, .routineResolve, .accessResolve, .selfChangeResolve:
-        // R2 panels answer through their own selectors; the receipt is the answer here.
+         .memoryUndo, .routineResolve, .accessResolve, .selfChangeResolve, .ruleList, .ruleUpsert, .ruleDelete,
+         .commitmentList, .commitmentUpdate:
+        // R2 panels and R9 rules/commitments answer through their own selectors; the receipt is the answer here.
         return try encoder.encode(MutationReply(revision: list.revision))
     case .setActive:
         return try encoder.encode(MutationReply(revision: list.revision, active_id: list.active_id))
@@ -254,7 +261,8 @@ func companionBusy(_ method: CompanionMethod, _ view: CompanionViewState) -> Boo
     case .list: return view.loading
     case .create, .update, .delete, .setActive, .newConversation: return view.saving
     case .ask, .activityRefresh, .memoryRefresh, .needsYouRefresh, .crewIndexRefresh, .memoryWrite, .memoryUndo,
-         .routineResolve, .accessResolve, .selfChangeResolve: return false
+         .routineResolve, .accessResolve, .selfChangeResolve, .ruleList, .ruleUpsert, .ruleDelete, .commitmentList,
+         .commitmentUpdate: return false
     case .linksList: return view.crew.loading
     case .brainSwitch: return false
     }

@@ -337,6 +337,10 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     .{ .method = "companion.memory.read", .scope_mask = CHAT_READ },
     .{ .method = "companion.crew.list", .scope_mask = CHAT_READ },
     .{ .method = "companion.needs_you.list", .scope_mask = CHAT_READ },
+    // Standing rules, commitments and the recovery snapshot (contract R9).
+    .{ .method = "companion.rule.list", .scope_mask = CHAT_READ },
+    .{ .method = "companion.commitment.list", .scope_mask = CHAT_READ },
+    .{ .method = "companion.snapshot.get", .scope_mask = CHAT_READ },
     // Scheduled tasks: prompts the daemon sends into chats later or on a repeat.
     .{ .method = "schedule.list", .scope_mask = CHAT_READ },
     // Real-time voice: list providers (never keys) and mint short-lived
@@ -382,6 +386,12 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     .{ .method = "companion.self_change.resolve", .scope_mask = CHAT_WRITE },
     // Emoji reactions on chat messages (contract R8).
     .{ .method = "chat.message.react", .scope_mask = CHAT_WRITE },
+    // Standing rules, commitments and the recovery snapshot (contract R9).
+    .{ .method = "companion.rule.upsert", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.rule.delete", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.commitment.create", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.commitment.update", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.snapshot.set", .scope_mask = CHAT_WRITE },
     // Moves a companion's conversation to another provider with a handoff.
     .{ .method = "companion.brain.switch", .scope_mask = CHAT_WRITE },
     .{ .method = "schedule.create", .scope_mask = CHAT_WRITE },

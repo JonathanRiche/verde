@@ -288,6 +288,12 @@ pub const mcp_chat_tools = [_][]const u8{
     "set_scope",
     "finish_setup",
     "react",
+    "add_rule",
+    "update_rule",
+    "remove_rule",
+    "commit",
+    "resolve_commitment",
+    "checkpoint",
 };
 
 pub const pane_commands = [_][]const u8{

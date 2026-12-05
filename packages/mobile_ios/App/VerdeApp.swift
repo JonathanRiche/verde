@@ -74,6 +74,8 @@ struct RootView: View {
     @State private var inbox = PushInbox.shared
     /// A notification's chat, opened once the host switch has cleared the old routes.
     @State private var routeAfterSwitch: BrowseRoute?
+    /// R9.4: a tapped companion notification's companion, opened by the Companions tab.
+    @State private var companionRequest: String?
     @Environment(\.scenePhase) private var scenePhase
     @State private var tab: RootTab = .home
     @State private var path: [BrowseRoute] = []
@@ -275,7 +277,8 @@ struct RootView: View {
         CompanionsTabScreen(model: companion, browse: browse, voice: companionVoice, live: live, open: { route in
             tab = .home
             openRoute(route)
-        }, settings: { companionSettings = true }, create: { companionCreating = true }, onHosts: { tab = .hosts })
+        }, settings: { companionSettings = true }, create: { companionCreating = true }, onHosts: { tab = .hosts },
+        request: $companionRequest)
     }
 
     /// Changes when the companion chat to keep live changes (kept out of the body for the type checker).
@@ -522,6 +525,18 @@ struct RootView: View {
     /// approval or reply to the chat screen.
     private func openNotification() {
         guard !hosts.loading, inbox.pending != nil, let target = inbox.take(), hosts.row(target.hostID) != nil else { return }
+        // R9.4: shown as a companion (its own turn, or a crew chat reporting to it), so the tap
+        // opens that companion's chat in the Companions tab, never the crew child thread.
+        if let companionID = target.opensCompanion {
+            settings = false
+            drawer = false
+            if !currentPanes.tier.docked { companionSheet = false }
+            companionSettings = false
+            tab = .companions
+            companionRequest = companionID
+            if hosts.active != target.hostID { routeAfterSwitch = nil; _ = hosts.select(target.hostID) }
+            return
+        }
         var route: BrowseRoute?
         if let workspace = target.workspaceID, let thread = target.threadID {
             route = .thread(workspace: workspace, thread: thread)

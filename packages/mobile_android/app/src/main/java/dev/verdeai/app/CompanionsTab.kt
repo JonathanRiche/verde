@@ -127,7 +127,7 @@ internal fun companionStartedChat(index: CompanionCrewIndexView?, workspaceId: S
     index?.crew.orEmpty().firstOrNull { it.thread_id == threadId && it.workspace_id == workspaceId }?.companion_id
 
 /** The tabs of the companion screen, in the mockup's order; Memory and Crew may scroll into view. */
-internal enum class CompanionTab(val label: String) { Chat("Chat"), Needs("Needs you"), Activity("Activity"), Routines("Routines"), Memory("Memory"), Crew("Crew") }
+internal enum class CompanionTab(val label: String) { Chat("Chat"), Needs("Needs you"), Activity("Activity"), Routines("Routines"), Memory("Memory"), Rules("Rules"), Crew("Crew") }
 
 /** Crew rows grouped by workspace label, in first-seen order ("Crew by workspace"). */
 internal fun crewByWorkspace(crew: List<CrewRow>, label: (String) -> String): List<Pair<String, List<CrewRow>>> =
@@ -336,6 +336,16 @@ internal fun CompanionScreen(
         else -> CompanionState.Idle
     }
     var tab by rememberSaveable(id) { mutableStateOf(CompanionTab.Chat) }
+    // R9: an older host refuses both rules and commitments; the Rules tab then disappears.
+    val rulesView by companion.rules.collectAsState()
+    val commitmentsView by companion.commitments.collectAsState()
+    val noRules = rulesHidden(rulesView?.takeIf { it.companion_id == id }, commitmentsView?.takeIf { it.companion_id == id })
+    val tabs = CompanionTab.entries.filter { it != CompanionTab.Rules || !noRules }
+    LaunchedEffect(id) {
+        companion.loadRules(id)
+        companion.loadCommitments(id)
+    }
+    if (tab !in tabs) tab = CompanionTab.Chat
     var menu by remember { mutableStateOf(false) }
     var scoping by rememberSaveable { mutableStateOf(false) }
     var confirmNew by rememberSaveable { mutableStateOf(false) }
@@ -374,8 +384,8 @@ internal fun CompanionScreen(
             Pill(scopePillText(entry), "companion-scope-pill", onClick = { scoping = true }, enabled = state.canEdit)
         }
         // Tabs: a scrolling strip, so Memory and Crew stay reachable on narrow phones.
-        ScrollableTabRow(selectedTabIndex = tab.ordinal, edgePadding = 8.dp, containerColor = VerdeColors.Background, modifier = Modifier.testTag("companion-tabs")) {
-            CompanionTab.entries.forEach { t ->
+        ScrollableTabRow(selectedTabIndex = tabs.indexOf(tab).coerceAtLeast(0), edgePadding = 8.dp, containerColor = VerdeColors.Background, modifier = Modifier.testTag("companion-tabs")) {
+            tabs.forEach { t ->
                 val count = if (t == CompanionTab.Needs) needs else 0
                 Tab(selected = tab == t, onClick = { tab = t }, modifier = Modifier.testTag("companion-tab-${t.name}"),
                     text = { Text(if (count > 0) "${t.label} $count" else t.label, maxLines = 1) })
@@ -385,7 +395,8 @@ internal fun CompanionScreen(
             when (tab) {
                 CompanionTab.Chat -> Column(Modifier.fillMaxSize()) {
                     // Crew pills, Remembered chips and cards sit among the messages, at their time.
-                    val inline = rememberCompanionInlines(companion, entry, crew, myCards, ::label, onOpenChat, onMemory = { tab = CompanionTab.Memory })
+                    val inline = rememberCompanionInlines(companion, entry, crew, myCards, ::label, onOpenChat, onMemory = { tab = CompanionTab.Memory },
+                        onRules = { tab = CompanionTab.Rules }, ruleLabels = RuleLabels.of(workspaces))
                     if (transcript != null && isActive) {
                         val known = remember(workspaces) { workspaces.flatMap { it.threads } }
                         // Inside a companion's own chat `@` offers files, not companions.
@@ -402,6 +413,7 @@ internal fun CompanionScreen(
                 CompanionTab.Activity -> ActivityTab(companion, entry, if (isActive) snapshot.activity else emptyList(), ::label, onOpenChat)
                 CompanionTab.Routines -> RoutinesTab(companion, entry, onRoutines)
                 CompanionTab.Memory -> MemoryTab(companion, entry)
+                CompanionTab.Rules -> RulesTab(companion, entry, workspaces, onOpenChat)
                 CompanionTab.Crew -> CrewTab(crew, ::label, onOpenChat)
             }
         }
@@ -798,7 +810,8 @@ internal fun inlineCards(cards: List<CompanionNeedsYouCard>, ownThreadId: String
 /** Builds the companion conversation's inline items for [entry]. */
 @Composable
 internal fun rememberCompanionInlines(companion: CompanionModel, entry: CompanionEntry, crew: List<CrewRow>, cards: List<CompanionNeedsYouCard>,
-    label: (String) -> String, onOpenChat: (String, String) -> Unit, onMemory: () -> Unit = {}): (List<TranscriptItem>) -> List<TranscriptItem> {
+    label: (String) -> String, onOpenChat: (String, String) -> Unit, onMemory: () -> Unit = {}, onRules: () -> Unit = {},
+    ruleLabels: RuleLabels = RuleLabels({ null }, { _, _ -> null })): (List<TranscriptItem>) -> List<TranscriptItem> {
     val activity by companion.activity.collectAsState()
     val state by companion.state.collectAsState()
     val undone = remember(entry.id) { mutableStateListOf<String>() }
@@ -812,6 +825,10 @@ internal fun rememberCompanionInlines(companion: CompanionModel, entry: Companio
     val label: (String) -> String = { labelNow.value(it) }
     val onOpenChat: (String, String) -> Unit = { ws, t -> openNow.value(ws, t) }
     val onMemory: () -> Unit = { memoryNow.value() }
+    val rulesNow = rememberUpdatedState(onRules)
+    val onRules: () -> Unit = { rulesNow.value() }
+    val labelsNow = rememberUpdatedState(ruleLabels)
+    val ruleLabels = remember { RuleLabels({ labelsNow.value.workspace(it) }, { ws, t -> labelsNow.value.chat(ws, t) }) }
     return remember(entry, crew, cards, mine) { { items ->
         val extras = ArrayList<InlineAt>()
         crew.forEach { row ->
@@ -830,6 +847,11 @@ internal fun rememberCompanionInlines(companion: CompanionModel, entry: Companio
         selfChipsIn(items).forEach { chip ->
             extras += InlineAt(afterRowId = chip.rowId, atMs = chip.atMs,
                 item = TranscriptItem.Extra("self:" + chip.rowId) { SelfToolChip(chip, if (chip.memory) onMemory else null) })
+        }
+        // R9: rule and commitment notices, anchored like the R8 self chips.
+        ruleChipsIn(items, ruleLabels).forEach { chip ->
+            extras += InlineAt(afterRowId = chip.rowId, atMs = chip.atMs,
+                item = TranscriptItem.Extra("rule:" + chip.rowId) { RuleNoticeChip(chip, onRules) })
         }
         inlineCards(cards, entry.thread_id).forEach { card ->
             extras += InlineAt(atMs = card.created_at_ms.takeIf { it > 0 }, item = TranscriptItem.Extra("card:${card.kind}:${card.id}") {

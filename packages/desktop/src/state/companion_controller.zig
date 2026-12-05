@@ -92,6 +92,14 @@ pub const HitAction = enum {
     memory_text,
     /// Memory editor Save.
     memory_save,
+    /// R9 Rules tab control (index encodes control and item, see `companion_rules_panel`).
+    rule_control,
+    /// R9 rule editor text field.
+    rule_field,
+    /// R9 rule editor scope chip (index into its choices).
+    rule_scope,
+    /// R9 rule editor chat picker row (index into the filtered chats).
+    rule_pick,
     /// Modal layer under a sheet: swallows clicks, does nothing.
     sheet_backdrop,
     /// The sheet surface itself (blocks clicks to what is under it).
@@ -724,7 +732,7 @@ pub const Menu = enum {
 };
 
 pub const MAX_CREW_INDEX: usize = 48;
-pub const MAX_MAIN_STOPS: usize = 64;
+pub const MAX_MAIN_STOPS: usize = 256;
 pub const MAX_CARDS: usize = 16;
 pub const MAX_ACTIVITY_EVENTS: usize = 40;
 pub const MEMORY_TEXT_CAPACITY: usize = 16 * 1024;
@@ -770,6 +778,8 @@ pub const FullTab = enum {
     crew,
     routines,
     memory,
+    /// R9: standing rules and commitments.
+    rules,
     settings,
 
     pub fn label(self: FullTab) []const u8 {
@@ -779,6 +789,7 @@ pub const FullTab = enum {
             .crew => "Crew",
             .routines => "Routines",
             .memory => "Memory",
+            .rules => "Rules",
             .settings => "⚙︎",
         };
     }
@@ -1357,7 +1368,7 @@ schedules_scroll_y: f32 = 0.0,
 schedules_max_scroll: f32 = 0.0,
 frame_width: f32 = 0.0,
 frame_height: f32 = 0.0,
-hits: [160]Hit = undefined,
+hits: [400]Hit = undefined,
 hit_count: usize = 0,
 conversation_scroll_y: f32 = 0.0,
 conversation_max_scroll: f32 = 0.0,

@@ -617,6 +617,28 @@ internal class CompanionSession(private val core: CompanionCore, private val sco
     suspend fun ask(id: String, text: String, workspaceId: String, threadId: String): CompanionSave =
         mutate { n, w, rid -> EventCompanionAsk(now_ms = n, wall_time_ms = w, intent_id = rid, id = id, text = text, workspace_id = workspaceId, thread_id = threadId) }.second
 
+    // ---- R9 rules and commitments (optimistic in the core; a refusal rolls back and fails the intent) ----
+
+    val rules = panel("companion_rules") { CoreJson.decodeFromJsonElement<CompanionRulesQuery>(it).data }
+    val commitments = panel("companion_commitments") { CoreJson.decodeFromJsonElement<CompanionCommitmentsQuery>(it).data }
+
+    suspend fun loadRules(companionId: String) { dispatch { n, w, rid -> EventCompanionRulesLoad(now_ms = n, wall_time_ms = w, intent_id = rid, companion_id = companionId) } }
+    suspend fun loadCommitments(companionId: String, includeResolved: Boolean) {
+        dispatch { n, w, rid -> EventCompanionCommitmentsLoad(now_ms = n, wall_time_ms = w, intent_id = rid, companion_id = companionId, include_resolved = includeResolved) }
+    }
+    suspend fun upsertRule(companionId: String, draft: RuleDraft): CompanionSave = mutate { n, w, rid ->
+        EventCompanionRuleUpsert(now_ms = n, wall_time_ms = w, intent_id = rid, companion_id = companionId, id = draft.id,
+            scope = draft.scope.name, workspace_id = draft.workspaceId.takeIf { draft.scope != CompanionRuleScope.`global` },
+            thread_id = draft.threadId.takeIf { draft.scope == CompanionRuleScope.`thread` }, text = cleanRuleText(draft.text),
+            manual_only = draft.manualOnly, no_watch = draft.noWatch, no_link = draft.noLink)
+    }.second.ruleFailure()
+    suspend fun deleteRule(companionId: String, ruleId: String): CompanionSave =
+        mutate { n, w, rid -> EventCompanionRuleDelete(now_ms = n, wall_time_ms = w, intent_id = rid, companion_id = companionId, id = ruleId) }.second.ruleFailure()
+    suspend fun updateCommitment(companionId: String, id: String, status: CompanionCommitmentStatus): CompanionSave =
+        mutate { n, w, rid -> EventCompanionCommitmentUpdate(now_ms = n, wall_time_ms = w, intent_id = rid, companion_id = companionId, id = id, status = status.name) }.second.ruleFailure()
+
+    private fun CompanionSave.ruleFailure(): CompanionSave = if (this is CompanionSave.Failed) copy(message = ruleError(code, message)) else this
+
     /** `companion.new_conversation`: the old thread is archived and the companion gets a fresh one. */
     suspend fun newConversation(id: String): CompanionSave =
         mutate { n, w, rid -> EventCompanionNewConversation(now_ms = n, wall_time_ms = w, intent_id = rid, id = id) }.second
@@ -922,6 +944,28 @@ internal class CompanionModel(
     fun resolveRoutine(id: String, scheduleId: String, approve: Boolean) = save({ it.resolveRoutine(id, scheduleId, approve) })
     fun resolveAccess(id: String, requestId: String, action: String) = save({ it.resolveAccess(id, requestId, action) })
     fun resolveSelfChange(id: String, requestId: String, approve: Boolean) = save({ it.resolveSelfChange(id, requestId, approve) })
+
+    // ---- R9 rules and commitments ----
+
+    val rules: StateFlow<CompanionRulesView?> = panelOf { it.rules }
+    val commitments: StateFlow<CompanionCommitmentsView?> = panelOf { it.commitments }
+
+    fun loadRules(id: String) { val s = session ?: return; scope.launch { s.loadRules(id) } }
+    /** Resolved items too, for the collapsed "Resolved" list. */
+    fun loadCommitments(id: String) { val s = session ?: return; scope.launch { s.loadCommitments(id, includeResolved = true) } }
+
+    /** Rule and commitment writes; the row changes at once (the core is optimistic), [onDone] gets null or a message. */
+    private fun ruleWrite(work: suspend (CompanionSession) -> CompanionSave, onDone: (String?) -> Unit) {
+        val s = session ?: return onDone("Connect to the host first.")
+        scope.launch {
+            val result = try { work(s) } catch (e: CancellationException) { throw e } catch (_: Exception) { CompanionSave.Failed("Couldn't reach the host. Try again.") }
+            onDone((result as? CompanionSave.Failed)?.message)
+        }
+    }
+    fun saveRule(companionId: String, draft: RuleDraft, onDone: (String?) -> Unit = {}) = ruleWrite({ it.upsertRule(companionId, draft) }, onDone)
+    fun deleteRule(companionId: String, ruleId: String, onDone: (String?) -> Unit = {}) = ruleWrite({ it.deleteRule(companionId, ruleId) }, onDone)
+    fun resolveCommitment(companionId: String, id: String, status: CompanionCommitmentStatus, onDone: (String?) -> Unit = {}) =
+        ruleWrite({ it.updateCommitment(companionId, id, status) }, onDone)
 
     /** "Asked <Name>" chips per originating chat (`ws\u001fthread`), this session; newest last. */
     private val mutableAsked = MutableStateFlow<Map<String, List<String>>>(emptyMap())

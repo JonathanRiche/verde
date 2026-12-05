@@ -419,6 +419,7 @@ export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
       <div
         class="min-h-0 flex-1 overflow-y-auto px-3 py-3 scrollbar-thin lg:px-5 lg:py-5 [overflow-anchor:none]"
         data-chat-scroller
+        data-chat-thread={props.pane.thread_id}
         ref={(node) => { scroller = node }}
         onScroll={onScroll}
         tabIndex={0}
@@ -446,6 +447,7 @@ export function ChatPane(props: { pane: LivePane; embedded?: EmbeddedChat }) {
           <Show when={hiddenCount() > 0 || transcript().hasOlder}>
             <button
               type="button"
+              data-show-earlier
               class="mx-auto rounded-full bg-[var(--panel-alt)] px-3 py-1.5 text-[12px] text-[var(--text-muted)] hover:text-[var(--text)]"
               disabled={transcript().loadingOlder}
               onClick={() => void showEarlier()}

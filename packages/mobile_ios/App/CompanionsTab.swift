@@ -135,8 +135,10 @@ func companionTabCount(_ tab: CompanionMainTab, info: CompanionCardInfo) -> Stri
 
 /// The companion screen's sections, in the mockup's order.
 enum CompanionMainTab: String, CaseIterable, Identifiable {
-    case chat, needs, activity, routines, memory, crew
+    case chat, needs, activity, routines, memory, rules, crew
     var id: String { rawValue }
+    /// The sections this build shows (R9 Rules once client_core serves rules).
+    static var shown: [CompanionMainTab] { allCases.filter { $0 != .rules || companionRulesSupported } }
     var label: String {
         switch self {
         case .chat: return "Chat"
@@ -144,6 +146,7 @@ enum CompanionMainTab: String, CaseIterable, Identifiable {
         case .activity: return "Activity"
         case .routines: return "Routines"
         case .memory: return "Memory"
+        case .rules: return "Rules"
         case .crew: return "Crew"
         }
     }
@@ -162,6 +165,8 @@ struct CompanionsTabScreen: View {
     let settings: () -> Void
     let create: () -> Void
     let onHosts: () -> Void
+    /// R9.4: a companion to open (a tapped companion notification); cleared once shown.
+    var request: Binding<String?> = .constant(nil)
     @State private var path: [String] = []
 
     var body: some View {
@@ -216,6 +221,12 @@ struct CompanionsTabScreen: View {
             }
             .task { await model.loadCrewIndex() }
             .task { await model.poll() }
+        }
+        .onChange(of: request.wrappedValue, initial: true) { _, id in
+            guard let id else { return }
+            request.wrappedValue = nil
+            path = [id]
+            Task { await model.select(id) }
         }
     }
 }
@@ -387,6 +398,7 @@ struct CompanionMainScreen: View {
             case .activity: activity(row)
             case .routines: routines(row)
             case .memory: memory(row)
+            case .rules: CompanionRulesPanel(model: model, row: row, open: open)
             case .crew: crew(row)
             }
         }
@@ -403,11 +415,11 @@ struct CompanionMainScreen: View {
         .buttonStyle(.plain)
     }
 
-    /// Chat · Needs you · Activity · Routines · Memory · Crew; scrolls sideways when narrow.
+    /// Chat · Needs you · Activity · Routines · Memory · Rules · Crew; scrolls sideways when narrow.
     private func tabStrip(_ row: CompanionRow, info: CompanionCardInfo) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 4) {
-                ForEach(CompanionMainTab.allCases) { item in
+                ForEach(CompanionMainTab.shown) { item in
                     let selected = tab == item
                     let count = companionTabCount(item, info: info)
                     Button { tab = item } label: {
@@ -443,7 +455,8 @@ struct CompanionMainScreen: View {
                                   })
                 .id(conversation.workspace + "/" + conversation.thread)
                 .environment(\.companionTranscriptExtras, companionTranscriptExtras(model: model, row: row, open: open, report: { error = $0 },
-                                                                                   openMemory: { tab = .memory }))
+                                                                                   openMemory: { tab = .memory },
+                                                                                   openRules: companionRulesSupported ? { tab = .rules } : nil))
                 .environment(\.companionLiveStatus, CompanionLiveStatus(appearance: row.appearance, name: row.name))
         } else {
             CompanionStarter(busy: model.saving, name: row.name, voice: voice, send: { prompt in

@@ -14,8 +14,28 @@ import java.util.UUID
  * `turn_cancel`); this file only sequences them and waits for the core's projections.
  */
 
-/** A thread to show once its host is selected (notification tap or action). */
-internal data class ThreadLink(val hostId: String, val workspaceId: String, val threadId: String)
+/**
+ * A thread to show once its host is selected (notification tap or action). [companionId]: the push
+ * was shown as that companion, so the companion's chat opens instead (R9.4).
+ */
+internal data class ThreadLink(val hostId: String, val workspaceId: String, val threadId: String, val companionId: String? = null)
+
+/**
+ * Where a notification link navigates: a companion's push (its own turn, or a crew child reporting
+ * to it) opens that companion's chat in the Companions tab; any other opens its thread.
+ */
+internal fun notificationRoute(link: ThreadLink): String =
+    link.companionId?.let(Routes::companion) ?: Routes.thread(link.workspaceId, link.threadId)
+
+/**
+ * The screen a tapped notification or action shows. Approve/Reply/Stop still act on the notified
+ * thread through the core; only the screen differs for a companion's push.
+ */
+internal fun notificationLink(hostId: String, action: NotificationAction): ThreadLink? {
+    val ws = action.workspaceId ?: return null
+    val thread = action.threadId ?: return null
+    return ThreadLink(hostId, ws, thread, action.companionId)
+}
 
 internal fun hostReady(view: HostView?) = view != null && view.phase == "ready" && view.auth_state == "paired" &&
     view.sync_state in setOf("ready", "stale")
@@ -119,7 +139,7 @@ internal class NotificationActionRunner(
         }
         val ws = action.workspaceId
         val thread = action.threadId
-        if (ws != null && thread != null) links.value = ThreadLink(hostId, ws, thread)
+        notificationLink(hostId, action)?.let { links.value = it }
         if (action.verb == NotificationVerb.Open || ws == null || thread == null) return ActionOutcome.Opened
         if (!unlocked()) return ActionOutcome.Locked
         val core = withTimeoutOrNull(timeoutMs) { hosts.core(hostId) } ?: return ActionOutcome.Unreachable

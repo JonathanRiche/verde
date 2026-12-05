@@ -7,7 +7,9 @@
 //!   tool row; Undo calls `companion.memory.undo` and the chip turns into a
 //!   struck-through "Forgotten";
 //! - approval cards for the companion's crew approvals at their time, with
-//!   Approve / Deny (`chat.turn.approve`) and Open.
+//!   Approve / Deny (`chat.turn.approve`) and Open;
+//! - R9 "📌 Rule saved · <scope> — <text>" right after each `add_rule` /
+//!   `update_rule` / `remove_rule` tool row; the chip opens the Rules tab.
 //!
 //! Each item is anchored after one message (its row's layout height grows by
 //! the items' block, see `rowExtrasHeight`), so the transcript's own
@@ -23,6 +25,8 @@ const theme = @import("theme.zig");
 const text_measure = @import("text_measure.zig");
 const companion_ui = @import("companion.zig");
 const companion_chat_bits = @import("companion_chat_bits.zig");
+const companion_rules_panel = @import("companion_rules_panel.zig");
+const companion_rules = @import("../state/companion_rules.zig");
 const LineSelection = @import("line_selection.zig");
 const composer_mentions = @import("../state/composer_mentions.zig");
 const companion_roster = @import("../state/companion_roster.zig");
@@ -31,7 +35,7 @@ const profiler = @import("../runtime/profiler.zig");
 
 pub const MAX_EXTRAS: usize = 64;
 
-pub const Kind = enum { crew, remembered, approval, self_tool };
+pub const Kind = enum { crew, remembered, approval, self_tool, rule };
 
 pub const Extra = struct {
     /// The item sits after this message's row.
@@ -51,7 +55,7 @@ const MAX_W_CSS: f32 = 680.0;
 pub fn height(kind: Kind) f32 {
     return theme.scaledUi(switch (kind) {
         .crew => CREW_H_CSS,
-        .remembered, .self_tool => REMEMBERED_H_CSS,
+        .remembered, .self_tool, .rule => REMEMBERED_H_CSS,
         .approval => APPROVAL_H_CSS,
     });
 }
@@ -92,6 +96,12 @@ pub fn buildExtras(
     for (messages, 0..) |message, index| {
         if (count == out.len) break;
         const failed = if (message.tool_call_status) |status| status == .failed else false;
+        // R9 rule tools first: their text may mention other tool names.
+        if (companion_rules.parseToolRow(message.role == .system, message.author, message.body, failed) != null) {
+            out[count] = .{ .anchor = index, .kind = .rule, .time = message.updated_at_ms orelse 0, .ref = index };
+            count += 1;
+            continue;
+        }
         const remembered = composer_mentions.parseRemembered(message.role == .system, message.author, message.body, failed) != null;
         const self_tool = !remembered and composer_mentions.parseSelfTool(message.role == .system, message.author, message.body, failed) != null;
         if (!remembered and !self_tool) continue;
@@ -117,8 +127,8 @@ pub fn buildExtras(
         fn less(_: void, a: Extra, b: Extra) bool {
             if (a.anchor != b.anchor) return a.anchor < b.anchor;
             // A tool row's chip comes right after it, before timed cards.
-            const a_row = a.kind == .remembered or a.kind == .self_tool;
-            const b_row = b.kind == .remembered or b.kind == .self_tool;
+            const a_row = a.kind == .remembered or a.kind == .self_tool or a.kind == .rule;
+            const b_row = b.kind == .remembered or b.kind == .self_tool or b.kind == .rule;
             if (a_row != b_row) return a_row;
             return a.time < b.time;
         }
@@ -236,6 +246,121 @@ pub fn renderTrailing(state: *runtime.AppState, thread: *const chat_types.ChatTh
     return content_y + h;
 }
 
+// ---- R9: open a rule's source message ----------------------------------------------
+
+/// Give up paging/laying out toward a message after this long.
+const REVEAL_TIMEOUT_MS: i64 = 15_000;
+/// The revealed message stays outlined this long (until the next frame after).
+const REVEAL_HIGHLIGHT_MS: i64 = 2_500;
+
+const Reveal = struct {
+    pending: bool = false,
+    workspace_id: companion_roster.Ref = .{},
+    thread_id: companion_roster.Ref = .{},
+    message_id: companion_roster.Ref = .{},
+    requested_ms: i64 = 0,
+    /// Thread (by address) and message index shown, outlined until `until_ms`.
+    shown_thread: usize = 0,
+    shown_index: usize = 0,
+    until_ms: i64 = 0,
+};
+
+var reveal: Reveal = .{};
+
+fn nowMs() i64 {
+    return @intCast(@divTrunc(profiler.nowNs(), std.time.ns_per_ms));
+}
+
+/// Asks the transcript to scroll to and outline one message once its chat
+/// shows (a rule's source link). Older pages load until it is found; if it
+/// never is, the chat stays open and a notice says so.
+pub fn requestReveal(workspace_id: []const u8, thread_id: []const u8, message_id: []const u8) void {
+    reveal = .{ .pending = true, .requested_ms = nowMs() };
+    reveal.workspace_id.set(workspace_id);
+    reveal.thread_id.set(thread_id);
+    reveal.message_id.set(message_id);
+}
+
+pub fn revealPending() bool {
+    return reveal.pending;
+}
+
+/// Called by the active transcript each frame with its layout: the scroll
+/// offset that centres the requested message, once it is loaded and laid
+/// out; null otherwise (nothing pending, another chat, or still paging in).
+pub fn revealScrollY(state: *runtime.AppState, thread: *const chat_types.ChatThread, estimated_height: f32, view_h: f32) ?f32 {
+    if (!reveal.pending) return null;
+    const timed_out = nowMs() - reveal.requested_ms > REVEAL_TIMEOUT_MS;
+    const project = state.currentProject();
+    if (!reveal.workspace_id.eql(project.id) or !reveal.thread_id.eql(thread.local_thread_id)) {
+        // The chat never came up (or the user went elsewhere): drop it quietly.
+        if (timed_out) reveal.pending = false;
+        return null;
+    }
+    const index = for (thread.messages.items, 0..) |message, position| {
+        if (message.message_id) |id| if (reveal.message_id.eql(id)) break position;
+    } else {
+        if (thread.persisted_message_offset > 0 and !timed_out) {
+            // Not loaded yet: page older history in until it shows up.
+            state.requestOlderCurrentThreadMessages();
+            state.markDirty();
+            return null;
+        }
+        reveal.pending = false;
+        state.setSidebarNotice("Opened the chat. That message is no longer in it.");
+        return null;
+    };
+    const item = revealLayoutItem(thread.transcript_layout_items.items, index) orelse {
+        if (timed_out) {
+            reveal.pending = false;
+            state.setSidebarNotice("Opened the chat. Scroll up to find that message.");
+            return null;
+        }
+        // Loaded but not laid out: ask for the whole history's layout.
+        const mutable = state.currentThreadMutable();
+        mutable.transcript_layout_requested_height = @max(mutable.transcript_layout_requested_height, estimated_height);
+        state.markDirty();
+        return null;
+    };
+    reveal.pending = false;
+    reveal.shown_thread = @intFromPtr(thread);
+    reveal.shown_index = index;
+    reveal.until_ms = nowMs() + REVEAL_HIGHLIGHT_MS;
+    const top = estimated_height + item.top;
+    // Centre short rows; tall ones start a little below the top edge.
+    const margin = theme.scaledUi(24.0);
+    return @max(if (item.height + margin * 2.0 < view_h) top - (view_h - item.height) * 0.5 else top - margin, 0.0);
+}
+
+/// Layout row covering `message_index` (rows are stored newest first).
+fn revealLayoutItem(items: []const chat_types.TranscriptLayoutItem, message_index: usize) ?chat_types.TranscriptLayoutItem {
+    for (items) |item| {
+        if (message_index >= item.message_index and message_index < item.group_end) return item;
+    }
+    return null;
+}
+
+/// Outlines the revealed message for a moment after `revealScrollY` scrolled to it.
+pub fn drawRevealHighlight(state: *runtime.AppState, thread: *const chat_types.ChatThread, column: palette.Rect, scroll_y: f32, estimated_height: f32, clip: palette.Rect) void {
+    if (reveal.until_ms == 0 or reveal.shown_thread != @intFromPtr(thread)) return;
+    if (nowMs() > reveal.until_ms) {
+        reveal.until_ms = 0;
+        return;
+    }
+    const item = revealLayoutItem(thread.transcript_layout_items.items, reveal.shown_index) orelse return;
+    const pad = theme.scaledUi(6.0);
+    const rect = snap(.{ .x = column.x - pad, .y = column.y - scroll_y + estimated_height + item.top - pad, .w = column.w + pad * 2.0, .h = item.height + pad * 2.0 });
+    const fill = theme.withAlpha(theme.accent(), 22);
+    const stroke = theme.withAlpha(theme.accent(), 200);
+    const width = @max(@round(theme.scaledUi(1.0)), 1.0) * 2.0;
+    // Ring as four edges so it stays crisp when clipped.
+    roundedClipped(state, rect, fill, theme.scaledUi(10.0), clip);
+    rectClipped(state, .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = width }, stroke, clip);
+    rectClipped(state, .{ .x = rect.x, .y = rect.y + rect.h - width, .w = rect.w, .h = width }, stroke, clip);
+    rectClipped(state, .{ .x = rect.x, .y = rect.y, .w = width, .h = rect.h }, stroke, clip);
+    rectClipped(state, .{ .x = rect.x + rect.w - width, .y = rect.y, .w = width, .h = rect.h }, stroke, clip);
+}
+
 // ---- rendering -------------------------------------------------------------------
 
 // ---- R8 compact live status (main view) -----------------------------------------
@@ -286,7 +411,25 @@ pub fn renderItem(state: *runtime.AppState, extra: Extra, extra_index: usize, re
         .remembered => renderRemembered(state, extra, extra_index, rect, clip, visible, live),
         .approval => renderApproval(state, extra, extra_index, rect, clip, visible, live),
         .self_tool => renderSelfTool(state, extra, extra_index, rect, clip, visible, live),
+        .rule => renderRule(state, extra, extra_index, rect, clip, visible, live),
     }
+}
+
+/// R9 "📌 Rule saved · <scope> — <text>": a chip that opens the Rules tab.
+fn renderRule(state: *runtime.AppState, extra: Extra, extra_index: usize, rect: palette.Rect, clip: palette.Rect, visible: bool, live: bool) void {
+    if (state.project_controller.projects.items.len == 0) return;
+    const messages = state.currentThread().messages.items;
+    if (extra.ref >= messages.len) return;
+    const message = messages[extra.ref];
+    const call = companion_rules.parseToolRow(true, message.author, message.body, false) orelse return;
+    const font = theme.scaledUi(13.0);
+    const chip_label = companion_rules_panel.chipLabel(state, call, font, rect.w - theme.scaledUi(28.0));
+    const chip = snap(.{ .x = rect.x, .y = rect.y, .w = @min(textWidth(font, chip_label) + theme.scaledUi(28.0), rect.w), .h = rect.h });
+    companion_chat_bits.registerHit(.{ .rect = chip, .kind = .rule, .index = extra_index, .live = live, .clip = clip });
+    if (!visible) return;
+    const hovered = contains(intersect(chip, clip), state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y);
+    panelClipped(state, chip, theme.mix(theme.background(), theme.accent(), if (hovered) 0.16 else 0.1), theme.mix(theme.background(), theme.accent(), 0.3), chip.h * 0.5, clip);
+    label(state, .{ .x = chip.x + theme.scaledUi(14.0), .y = chip.y + (chip.h - font * 1.4) * 0.5, .w = chip.w - theme.scaledUi(20.0), .h = font * 1.4 }, chip_label, if (hovered) theme.COLOR_WHITE else theme.mix(theme.COLOR_WHITE, theme.COLOR_TEXT_MUTED, 0.2), font, clip);
 }
 
 /// R5 "✏️ Updated personality" / "✏️ Renamed to X" / "✅ Setup done": a
@@ -507,6 +650,10 @@ pub fn activate(state: *runtime.AppState, kind: companion_chat_bits.HitKind, ind
             composer_mentions.runCardAction(state, cache.extras[index].ref, action);
         },
         .live_status => if (state.project_controller.projects.items.len > 0) toggleLiveDetails(state.currentThread()),
+        .rule => {
+            companion_ui.openFullView(state, companionIndex(state), .rules);
+            companion_rules_panel.showRules(state);
+        },
         .self_tool => {
             if (index >= cache.count or cache.extras[index].kind != .self_tool or state.project_controller.projects.items.len == 0) return;
             const messages = state.currentThread().messages.items;
@@ -908,4 +1055,28 @@ test "R8: remembered and self-tool chips stay at their tool row through later tu
     try testing.expectEqual(@as(usize, 2), streaming);
     try testing.expectEqual(@as(usize, 2), out[0].anchor);
     try testing.expectEqual(@as(usize, 3), out[1].anchor);
+}
+
+test "companion transcript R9 rule chips anchor at their tool rows, before timed cards" {
+    composer_mentions.reset();
+    defer composer_mentions.reset();
+    const messages = [_]TestMessage{
+        .{ .role = .user, .author = "You", .body = "For Richetech: manual checks only, no watch or crew link", .updated_at_ms = 100 },
+        .{ .role = .system, .author = "verde · add_rule", .body = "{\"scope\":\"workspace\",\"workspace_id\":\"ws_rt\",\"text\":\"manual checks only (update_soul later)\"}", .updated_at_ms = 200 },
+        .{ .role = .system, .author = "verde · remove_rule", .body = "{\"id\":\"rule_1\"}", .tool_call_status = .failed, .updated_at_ms = 250 },
+        .{ .role = .assistant, .author = "Juniper", .body = "Saved: manual checks only.", .updated_at_ms = 300 },
+    };
+    composer_mentions.applyCardsJson(testing.allocator,
+        \\{"cards":[{"kind":"approval","id":"c1","companion_id":"cmp_j","thread_id":"t1","workspace_id":"ws","turn_id":"tu","call_id":"ca","created_at_ms":220}]}
+    );
+    var out: [MAX_EXTRAS]Extra = undefined;
+    const count = buildExtras(&messages, "cmp_j", "thr_j", composer_mentions.crewEntries(), composer_mentions.cards(), &out);
+    try testing.expectEqual(@as(usize, 2), count);
+    // The rule chip follows its own row (not a self-tool chip), the failed removal has none.
+    try testing.expectEqual(Kind.rule, out[0].kind);
+    try testing.expectEqual(@as(usize, 1), out[0].anchor);
+    try testing.expectEqual(@as(usize, 1), out[0].ref);
+    try testing.expectEqual(Kind.approval, out[1].kind);
+    try testing.expectEqual(@as(usize, 1), out[1].anchor);
+    try testing.expectEqual(height(.remembered), height(.rule));
 }

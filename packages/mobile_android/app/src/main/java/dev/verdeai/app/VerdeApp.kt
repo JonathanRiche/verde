@@ -16,6 +16,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.outlined.Edit
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -145,8 +146,11 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         LaunchedEffect(link, hostsState.active) {
             val target = link ?: return@LaunchedEffect
             if (target.hostId != hostsState.active) return@LaunchedEffect
+            // Cold start: the link can arrive before the NavHost (composed later, in Scaffold's
+            // subcomposition) has set its graph; navigating then throws.
+            nav.currentBackStackEntryFlow.first()
             push.consumeLink(target)
-            nav.navigate(Routes.thread(target.workspaceId, target.threadId)) { launchSingleTop = true }
+            nav.navigate(notificationRoute(target)) { launchSingleTop = true }
             drawer.close()
         }
         PushOptInPrompt(hostsState)

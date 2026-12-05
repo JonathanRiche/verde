@@ -5095,6 +5095,14 @@ fn renderTranscriptContent(state: *app_state.AppState, rect: palette.Rect, lane:
         const materialized_top = @max(0.0, estimated_height - thread.transcript_layout_committed_height);
         scroll_y = @max(scroll_y, materialized_top);
     }
+    // R9: a rule's source link asked to show one message (companion_transcript.requestReveal).
+    if (active_geometry) if (companion_transcript.revealScrollY(state, thread, estimatedPartialTranscriptHeight(thread), column.h)) |target| {
+        scroll_y = snapTranscriptScrollY(target, max_scroll);
+        rememberTranscriptScroll(state, pane_id, scroll_y);
+        state.transcript_controller.auto_follow_pending = false;
+        state.transcript_controller.auto_follow_suspended = true;
+        state.transcript_controller.scroll_to_bottom_frames = 0;
+    };
     if (active_geometry and thread.transcript_layout_visible_ready and state.transcript_controller.scroll_to_bottom_frames > 0) {
         state.transcript_controller.scroll_to_bottom_frames -= 1;
     }
@@ -5128,6 +5136,7 @@ fn renderTranscriptContent(state: *app_state.AppState, rect: palette.Rect, lane:
     // viewport) never reaches a row hidden under it.
     const hit_marks = StateHitMarks.take(state);
     var content_y = renderCommittedTranscript(state, thread, column, scroll_y, content_clip);
+    if (active_geometry) companion_transcript.drawRevealHighlight(state, thread, column, scroll_y, estimatedPartialTranscriptHeight(thread), content_clip);
     if (options.register_hits) {
         companion_transcript.refreshData(state, thread);
         renderCompanionTranscriptItems(state, thread, column, scroll_y, content_clip, active_geometry);

@@ -691,6 +691,12 @@ enum CompanionMethod: String {
     case selfChangeResolve = "companion.self_change.resolve"
     case linksList = "chat.links.list"
     case brainSwitch = "companion.brain.switch"
+    /// R9.1 standing rules and R9.3 commitments.
+    case ruleList = "companion.rule.list"
+    case ruleUpsert = "companion.rule.upsert"
+    case ruleDelete = "companion.rule.delete"
+    case commitmentList = "companion.commitment.list"
+    case commitmentUpdate = "companion.commitment.update"
 }
 
 enum CompanionRPCError: Error, Equatable {

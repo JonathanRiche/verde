@@ -1718,6 +1718,12 @@ async function handleClaudeSendPrompt(sdk, request) {
         write({ type: "thread_id", thread_id: sessionId });
         continue;
       }
+      if (message?.type === "system" && message?.subtype === "compact_boundary") {
+        // Same title as Codex's contextCompaction row: the daemon re-sends a
+        // companion's session-start notes on the next turn (contract R9.3).
+        write({ type: "stream_event", title: "Context compacted", body: "Claude summarized earlier conversation context to make room for the rest of this turn." });
+        continue;
+      }
       if (message?.type === "system" && message?.subtype === "background_tasks_changed") {
         // SDK membership snapshots also cover agents backgrounded after launch.
         backgroundState.liveBackgroundTasks = message.tasks ?? [];

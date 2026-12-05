@@ -139,6 +139,8 @@ pub const Outcome = union(enum) {
 };
 
 var change_signal = std.atomic.Value(bool).init(false);
+/// Counts `companions` change entries; other readers (R9 rules) compare it.
+var change_generation = std.atomic.Value(u64).init(0);
 
 job: ?*Job = null,
 queue: [MAX_QUEUED]Queued = undefined,
@@ -160,6 +162,12 @@ pub fn isChangeEntry(topic: []const u8) bool {
 /// Called from the change-cursor thread; the frame thread lists on its next poll.
 pub fn signalChanged() void {
     change_signal.store(true, .release);
+    _ = change_generation.fetchAdd(1, .acq_rel);
+}
+
+/// Bumped by every `companions` change entry (see `signalChanged`).
+pub fn changeGeneration() u64 {
+    return change_generation.load(.acquire);
 }
 
 pub fn deinit(self: *Self) void {

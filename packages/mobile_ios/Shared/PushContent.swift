@@ -83,6 +83,8 @@ enum PushUserInfo {
     static let kind = "kind"
     static let deepLink = "deep_link"
     static let dedupe = "dedupe_key"
+    /// R9.4: the companion the push is shown as; a tap opens its chat, not `thread_id`.
+    static let companion = "companion_id"
 }
 
 enum PushContentBuilder {
@@ -110,6 +112,7 @@ enum PushContentBuilder {
         route[PushUserInfo.thread] = model.thread_id
         route[PushUserInfo.turn] = model.turn_id
         route[PushUserInfo.dedupe] = model.dedupe_key
+        if let companion = model.companion, companion.usable { route[PushUserInfo.companion] = companion.id }
         info[PushUserInfo.root] = route
         content.userInfo = info
         if let host = model.host_id, let workspace = model.workspace_id, let thread = model.thread_id {

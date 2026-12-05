@@ -44,6 +44,7 @@ const connect_lifecycle = @import("../daemon/connect_lifecycle.zig");
 const connect_store = @import("../daemon/connect_store.zig");
 const chat_links = @import("../daemon/chat_links.zig");
 const companions = @import("../daemon/companions.zig");
+const companion_prompt_tiers = @import("../daemon/companion_prompt.zig");
 const companion_log = @import("../daemon/companion_log.zig");
 const companion_ops = @import("../daemon/companion_ops.zig");
 const companion_memory = @import("../daemon/companion_memory.zig");
@@ -51,6 +52,7 @@ const message_senders = @import("../daemon/message_senders.zig");
 const caller_token = @import("../daemon/caller_token.zig");
 const agent_prompt_queue = @import("../daemon/agent_prompt_queue.zig");
 const message_reactions = @import("../daemon/message_reactions.zig");
+const companion_rules = @import("../daemon/companion_rules.zig");
 const schedules = @import("../daemon/schedules.zig");
 const voice = @import("../daemon/voice.zig");
 const provider_usage = @import("../daemon/provider_usage.zig");
@@ -7447,8 +7449,17 @@ pub const Daemon = struct {
                         const parent_workspace = (try chat_links.resolveParentWorkspace(svc.store.conn, self.allocator, jsonString(params.object.get("parent_workspace_id") orelse .null) orelse workspace, parent)) orelse
                             (try chat_links.resolveParentWorkspace(svc.store.conn, self.allocator, workspace, parent)) orelse return error.InvalidParams;
                         defer self.allocator.free(parent_workspace);
-                        try chat_links.linkAcross(svc.store.conn, self.allocator, parent_workspace, parent, workspace, child);
-                        try s.write(.{ .linked = true });
+                        // A companion's standing rule may forbid this link
+                        // (contract R9.1): report it instead of linking.
+                        var rule_arena = std.heap.ArenaAllocator.init(self.allocator);
+                        defer rule_arena.deinit();
+                        const rule_token = jsonString(params.object.get("caller_token") orelse .null);
+                        if (companion_rules.linkBlock(svc.store.conn, rule_arena.allocator(), rule_token, parent_workspace, parent, workspace, child) catch null) |applied| {
+                            try s.write(.{ .linked = false, .rule_applied = applied });
+                        } else {
+                            try chat_links.linkAcross(svc.store.conn, self.allocator, parent_workspace, parent, workspace, child);
+                            try s.write(.{ .linked = true });
+                        }
                     } else return error.InvalidParams;
                 } else if (std.mem.eql(u8, method, "chat.tasks.get")) {
                     const task = jsonString(params.object.get("task_id") orelse .null) orelse return error.InvalidParams;
@@ -7655,7 +7666,9 @@ pub const Daemon = struct {
 
         var created = false;
         var workspace_path: []const u8 = undefined;
-        var link_id: []const u8 = undefined;
+        var link_id: ?[]const u8 = null;
+        // Set when a companion's standing rule keeps the child unlinked (R9.1).
+        var rule_applied: ?companion_rules.Applied = null;
         var store_revision: u64 = 0;
         {
             // Serializes with workspace.close so a child cannot land in a
@@ -7717,14 +7730,17 @@ pub const Daemon = struct {
                 store_revision = write.store_revision;
                 created = true;
             }
-            chat_links.linkAcross(conn, self.allocator, parent_workspace_id, parent_thread_id, workspace_id, child_id) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.InvalidParams => return try invalid(self.allocator, id_value, "child cannot be linked under this parent"),
-                else => return try storeErrorResponse(self.allocator, id_value, error.StoreUnavailable),
-            };
-            link_id = (chat_links.linkId(conn, arena, parent_workspace_id, parent_thread_id, workspace_id, child_id) catch
-                return try storeErrorResponse(self.allocator, id_value, error.StoreUnavailable)) orelse
-                return try storeErrorResponse(self.allocator, id_value, error.Internal);
+            rule_applied = companion_rules.linkBlock(conn, arena, optionalObjectString(object, "caller_token") catch null, parent_workspace_id, parent_thread_id, workspace_id, child_id) catch null;
+            if (rule_applied == null) {
+                chat_links.linkAcross(conn, self.allocator, parent_workspace_id, parent_thread_id, workspace_id, child_id) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidParams => return try invalid(self.allocator, id_value, "child cannot be linked under this parent"),
+                    else => return try storeErrorResponse(self.allocator, id_value, error.StoreUnavailable),
+                };
+                link_id = (chat_links.linkId(conn, arena, parent_workspace_id, parent_thread_id, workspace_id, child_id) catch
+                    return try storeErrorResponse(self.allocator, id_value, error.StoreUnavailable)) orelse
+                    return try storeErrorResponse(self.allocator, id_value, error.Internal);
+            }
             if (created) logCompanionThreadActivity(self, svc, parent_workspace_id, parent_thread_id, .{
                 .ts_ms = nowMs(),
                 .kind = .chat_opened,
@@ -7768,6 +7784,7 @@ pub const Daemon = struct {
                 // a proven caller token attributes it to the companion.
                 .task_owner = optionalObjectString(object, "task_owner") catch null orelse "subagent",
                 .caller_token = optionalObjectString(object, "caller_token") catch null,
+                .link = if (rule_applied != null) @as(?bool, false) else null,
             }, .{ .emit_null_optional_fields = false });
             const turn_params = try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{});
             const turn_response = try self.chatTurnStartResponse(.{ .integer = 1 }, turn_params);
@@ -7794,7 +7811,19 @@ pub const Daemon = struct {
             .turn_id = turn_id,
             .turn_created = turn_created,
             .turn_error = turn_error,
+            .rule_applied = rule_applied,
         });
+    }
+
+    /// R9.1: a send a companion's standing rule keeps from linking runs
+    /// unlinked and its result carries `rule_applied`.
+    fn chatTurnStartResponse(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        const applied = turnLinkRule(self, arena_state.allocator(), params, false) orelse
+            return self.chatTurnStartResponseUnruled(id_value, params);
+        const response = try self.chatTurnStartResponseUnruled(id_value, try paramsWithoutLink(arena_state.allocator(), params));
+        return withRuleApplied(self.allocator, response, applied);
     }
 
     /// Accept a new turn. Runs unlocked on the serve path (see
@@ -7802,7 +7831,7 @@ pub const Daemon = struct {
     /// SQLite under the store service mutex without ever nesting under
     /// lockDaemon. Takes lockDaemon only for the short in-memory critical
     /// sections (find/append + durability_pending arm).
-    fn chatTurnStartResponse(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+    fn chatTurnStartResponseUnruled(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
         // Drain gate first (outranks invalid_params) so the mutator drain table
         // test and prepare-shutdown refuse path stay consistent for empty bodies.
         lockDaemon(self);
@@ -8199,6 +8228,15 @@ pub const Daemon = struct {
         return try writer.toOwnedSlice();
     }
 
+    /// R9.1: a companion (proven by `caller_token`) may not watch a turn its
+    /// `no_watch` / `manual_only` rules cover: error `rule_blocked`.
+    fn chatTurnTailResponse(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        if (turnWatchRule(self, arena_state.allocator(), params)) |hit| return ruleBlockedResponse(self.allocator, id_value, hit);
+        return self.chatTurnTailResponseUnruled(id_value, params);
+    }
+
     /// Live tail with optional long-poll: `wait_ms > 0` parks the transport
     /// worker (twin of core.changes, clamped to MAX_CHANGES_WAIT_MS) until
     /// the turn gains events past `after_seq`, publishes a terminal status,
@@ -8207,7 +8245,7 @@ pub const Daemon = struct {
     /// response. The turn is re-resolved by id after every wake because a
     /// consumed turn frees its memory. Optional `max_bytes` pages event replay;
     /// terminal status and result fields are withheld until the final page.
-    fn chatTurnTailResponse(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+    fn chatTurnTailResponseUnruled(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
         if (params != .object) return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "params must be an object");
         const turn_id = jsonString(params.object.get("turn_id") orelse .null) orelse return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "missing turn_id");
         const after_seq = jsonUsize(params.object.get("after_seq") orelse .null) orelse 0;
@@ -8300,11 +8338,22 @@ pub const Daemon = struct {
         return try okValueResponse(self.allocator, id_value, .{ .accepted = true });
     }
 
+    /// R9.1: a steer (or follow-up) with `link: true` that a companion's
+    /// standing rule forbids is delivered unlinked with `rule_applied`.
+    fn chatTurnSteerResponse(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        const applied = turnLinkRule(self, arena_state.allocator(), params, true) orelse
+            return self.chatTurnSteerResponseUnruled(id_value, params);
+        const response = try self.chatTurnSteerResponseUnruled(id_value, try paramsWithoutLink(arena_state.allocator(), params));
+        return withRuleApplied(self.allocator, response, applied);
+    }
+
     /// Inject a Codex/Claude/Pi follow-up into the exact provider process owned by
     /// this daemon. `steer_id` is the idempotency boundary: after provider
     /// acknowledgement, retries return the original sequenced audit event and
     /// never call the provider again.
-    fn chatTurnSteerResponse(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+    fn chatTurnSteerResponseUnruled(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
         // Match turn.start: draining takes precedence over malformed params.
         // This handler runs unlocked; retain the acceptance check below too.
         lockDaemon(self);
@@ -15793,6 +15842,7 @@ fn resolveChatExecutionRoute(
 /// entries through the store commit hook.
 fn companionResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u8, params: std.json.Value) ![]u8 {
     if (isCompanionOpsMethod(method)) return try companionOpsResponse(daemon, id_value, method, params);
+    if (isCompanionRulesMethod(method)) return try companionRulesResponse(daemon, id_value, method, params);
     const allocator = daemon.allocator;
     const Kind = enum { list, create, update, delete, set_active, new_conversation };
     const kind: Kind = if (std.mem.eql(u8, method, companions.METHOD_LIST))
@@ -16291,6 +16341,10 @@ fn companionOpsResponse(daemon: *Daemon, id_value: std.json.Value, method: []con
                 return try errorResponseAlloc(allocator, id_value, "workspace_access_required", "that workspace is outside this companion's scope; call request_workspace first");
             };
             if (parseEnum(harness.Provider, companion.provider) == null) return try fail(allocator, id_value, "the companion's provider is not available");
+            // R9.1: `manual_only` rules forbid routines on their scope.
+            if (companion_rules.check(conn, arena, companion.id, proposal.workspace_id orelse companions.HOME_WORKSPACE_ID, if (proposal.workspace_id == null) companion.thread_id else null, .schedule) catch null) |hit| {
+                return try ruleBlockedResponse(allocator, id_value, hit);
+            }
             var diag: schedules.Diagnostic = .{};
             const proposed = companion_ops.proposeRoutine(conn, arena, .local, companion, proposal, now, &diag) catch |err| switch (err) {
                 error.InvalidParams => return try fail(allocator, id_value, diag.message),
@@ -16552,6 +16606,7 @@ fn companionForSchedule(arena: std.mem.Allocator, conn: zqlite.Conn, schedule: s
 
 fn isCompanionMethod(method: []const u8) bool {
     if (isCompanionOpsMethod(method)) return true;
+    if (isCompanionRulesMethod(method)) return true;
     for ([_][]const u8{ companions.METHOD_LIST, companions.METHOD_CREATE, companions.METHOD_UPDATE, companions.METHOD_DELETE, companions.METHOD_SET_ACTIVE, companions.METHOD_NEW_CONVERSATION }) |name| {
         if (std.mem.eql(u8, method, name)) return true;
     }
@@ -16584,6 +16639,298 @@ fn companionErrorResponse(allocator: std.mem.Allocator, id_value: std.json.Value
         else => error.StoreUnavailable,
     };
     return try storeErrorResponse(allocator, id_value, store_err);
+}
+
+// ---- companion rules, commitments, snapshot (contract R9) -----------------------
+
+fn isCompanionRulesMethod(method: []const u8) bool {
+    return isAnyOf(&companion_rules.READ_METHODS, method) or isAnyOf(&companion_rules.MUTATING_METHODS, method);
+}
+
+fn companionRulesErrorResponse(allocator: std.mem.Allocator, id_value: std.json.Value, err: anyerror) ![]u8 {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    const message: []const u8 = switch (err) {
+        error.InvalidParams => "invalid params: check scope and its ids, and text (1 to 500 bytes, no control characters; task up to 400 and verified_state up to 1200 bytes)",
+        error.NotFound => "not found",
+        error.NotCompanionThread => "caller_token did not verify to a companion's thread",
+        error.TooManyRules => "a companion has at most 50 rules; remove one first",
+        error.TooManyCommitments => "a companion has at most 30 open commitments; resolve one first",
+        else => return try companionErrorResponse(allocator, id_value, err),
+    };
+    return try errorResponseAlloc(allocator, id_value, companion_rules.errorCode(err).?, message);
+}
+
+/// `companion.rule.*`, `companion.commitment.*`, `companion.snapshot.*`.
+/// Each request names its companion by `companion_id` (a user client) or
+/// proves it with `caller_token` (the companion's own MCP tools). Mutations
+/// bump the companions revision and publish `companions`.
+fn companionRulesResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u8, params: std.json.Value) ![]u8 {
+    const allocator = daemon.allocator;
+    const mutating = isAnyOf(&companion_rules.MUTATING_METHODS, method);
+    lockDaemon(daemon);
+    const service = daemon.store_service;
+    if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    const accepting = daemon.accepting_mutations;
+    daemon.mutex.unlock();
+    const svc = service orelse return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_STORE_UNAVAILABLE, "store is unavailable");
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+    if (mutating and !accepting) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_STATE, "daemon is preparing shutdown and is not accepting mutations");
+    if (params != .object) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "params must be an object");
+    const object = params.object;
+    const str = struct {
+        fn get(o: std.json.ObjectMap, name: []const u8) ?[]const u8 {
+            const value = companions.optionalString(o, name) catch return null;
+            return if (value) |text| (if (text.len == 0) null else text) else null;
+        }
+    }.get;
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const now = nowMs();
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    const conn = svc.store.conn;
+    const actor = companion_rules.resolveActor(conn, arena, object) catch |err| return try companionRulesErrorResponse(allocator, id_value, err);
+    const companion = actor.companion;
+    // A companion's own records default their source to the user's latest
+    // message on its thread.
+    const default_source: ?[]const u8 = if (actor.by_companion and str(object, "source_message_id") == null)
+        companion_rules.latestUserMessageId(conn, arena, companion.thread_id) catch null
+    else
+        null;
+
+    if (std.mem.eql(u8, method, companion_rules.METHOD_RULE_LIST)) {
+        const rules = companion_rules.listRules(conn, arena, companion.id) catch |err| return try companionRulesErrorResponse(allocator, id_value, err);
+        return try okValueResponse(allocator, id_value, .{ .rules = rules });
+    }
+    if (std.mem.eql(u8, method, companion_rules.METHOD_COMMITMENT_LIST)) {
+        const include_resolved = (companions.optionalBool(object, "include_resolved") catch null) orelse false;
+        const items = companion_rules.listCommitments(conn, arena, companion.id, include_resolved, 0) catch |err| return try companionRulesErrorResponse(allocator, id_value, err);
+        return try okValueResponseOmitNull(allocator, id_value, .{ .commitments = items });
+    }
+    if (std.mem.eql(u8, method, companion_rules.METHOD_SNAPSHOT_GET)) {
+        const snapshot = companion_rules.getSnapshot(conn, arena, companion.id) catch |err| return try companionRulesErrorResponse(allocator, id_value, err);
+        return try okValueResponse(allocator, id_value, .{ .snapshot = snapshot });
+    }
+
+    if (std.mem.eql(u8, method, companion_rules.METHOD_RULE_UPSERT)) {
+        var input = companion_rules.parseRuleInput(object) catch |err| return try companionRulesErrorResponse(allocator, id_value, err);
+        if (actor.by_companion) {
+            // `update_rule` edits; it never mints a rule under a made-up id.
+            if (input.id) |id| if ((companion_rules.findRule(conn, arena, companion.id, id) catch null) == null)
+                return try companionRulesErrorResponse(allocator, id_value, error.NotFound);
+            if (input.id == null and input.source_message_id == null and input.source_thread_id == null) {
+                if (default_source) |message_id| {
+                    input.source_workspace_id = companions.HOME_WORKSPACE_ID;
+                    input.source_thread_id = companion.thread_id;
+                    input.source_message_id = message_id;
+                }
+            }
+        }
+        const upserted = companion_rules.upsertRule(conn, arena, companion.id, input, if (actor.by_companion) "companion" else "user", now) catch |err| return try companionRulesErrorResponse(allocator, id_value, err);
+        _ = companions.touch(conn) catch {};
+        publishCompanionsChange(daemon, svc, companion.id);
+        return try okValueResponse(allocator, id_value, .{ .rule = upserted.rule, .created = upserted.created });
+    }
+    if (std.mem.eql(u8, method, companion_rules.METHOD_RULE_DELETE)) {
+        const id = str(object, "id") orelse str(object, "rule_id") orelse return try companionRulesErrorResponse(allocator, id_value, error.InvalidParams);
+        // The result names the removed rule, so a "📌 Rule removed" notice can
+        // still say which one it was after the list no longer has it.
+        if (companion_rules.takeRule(conn, arena, companion.id, id) catch |err| return try companionRulesErrorResponse(allocator, id_value, err)) |removed| {
+            _ = companions.touch(conn) catch {};
+            publishCompanionsChange(daemon, svc, companion.id);
+            return try okValueResponseOmitNull(allocator, id_value, .{ .deleted = true, .removed = removed });
+        }
+        const deleted = companion_rules.deleteRule(conn, companion.id, id) catch |err| return try companionRulesErrorResponse(allocator, id_value, err);
+        if (deleted) {
+            _ = companions.touch(conn) catch {};
+            publishCompanionsChange(daemon, svc, companion.id);
+        }
+        return try okValueResponse(allocator, id_value, .{ .deleted = deleted });
+    }
+    if (std.mem.eql(u8, method, companion_rules.METHOD_COMMITMENT_CREATE)) {
+        const created = companion_rules.createCommitment(conn, arena, companion.id, .{
+            .text = str(object, "text") orelse return try companionRulesErrorResponse(allocator, id_value, error.InvalidParams),
+            .workspace_id = str(object, "workspace_id"),
+            .thread_id = str(object, "thread_id"),
+            .source_message_id = str(object, "source_message_id") orelse default_source,
+        }, now) catch |err| return try companionRulesErrorResponse(allocator, id_value, err);
+        if (created.created) {
+            _ = companions.touch(conn) catch {};
+            publishCompanionsChange(daemon, svc, companion.id);
+        }
+        return try okValueResponseOmitNull(allocator, id_value, .{ .commitment = created.commitment, .created = created.created });
+    }
+    if (std.mem.eql(u8, method, companion_rules.METHOD_COMMITMENT_UPDATE)) {
+        const id = str(object, "id") orelse str(object, "commitment_id") orelse return try companionRulesErrorResponse(allocator, id_value, error.InvalidParams);
+        const commitment = companion_rules.updateCommitment(conn, arena, companion.id, id, str(object, "status"), str(object, "text"), now) catch |err| return try companionRulesErrorResponse(allocator, id_value, err);
+        _ = companions.touch(conn) catch {};
+        publishCompanionsChange(daemon, svc, companion.id);
+        return try okValueResponseOmitNull(allocator, id_value, .{ .commitment = commitment });
+    }
+    if (std.mem.eql(u8, method, companion_rules.METHOD_SNAPSHOT_SET)) {
+        const snapshot = companion_rules.setSnapshot(conn, arena, companion.id, .{
+            .task = str(object, "task") orelse return try companionRulesErrorResponse(allocator, id_value, error.InvalidParams),
+            .verified_state = str(object, "verified_state") orelse return try companionRulesErrorResponse(allocator, id_value, error.InvalidParams),
+            .commitment_id = str(object, "commitment_id"),
+            .workspace_id = str(object, "workspace_id"),
+            .thread_id = str(object, "thread_id"),
+            .source_turn_id = str(object, "source_turn_id"),
+        }, now) catch |err| return try companionRulesErrorResponse(allocator, id_value, err);
+        _ = companions.touch(conn) catch {};
+        publishCompanionsChange(daemon, svc, companion.id);
+        return try okValueResponseOmitNull(allocator, id_value, .{ .snapshot = snapshot });
+    }
+    return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_UNKNOWN_METHOD, "unknown companion method");
+}
+
+/// Runs `body(conn, arena, ctx)` under the store mutex with `in_flight`
+/// pinned; null when the store is unavailable or the check fails (a rule
+/// check never turns into a hard failure of the action).
+fn ruleCheck(daemon: *Daemon, arena: std.mem.Allocator, ctx: anytype, comptime body: anytype) @typeInfo(@TypeOf(body)).@"fn".return_type.? {
+    lockDaemon(daemon);
+    const service = daemon.store_service;
+    if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    daemon.mutex.unlock();
+    const svc = service orelse return null;
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    return body(svc.store.conn, arena, ctx);
+}
+
+/// The rule that keeps a send/steer from linking its thread (R9.1), or
+/// null. `steer`: only an explicit `link: true` links; a send also links by
+/// default under `parent_thread_id`.
+fn turnLinkRule(daemon: *Daemon, arena: std.mem.Allocator, params: std.json.Value, steer: bool) ?companion_rules.Applied {
+    if (params != .object) return null;
+    const object = params.object;
+    const link = jsonBool(object.get("link") orelse .null);
+    const parent = jsonString(object.get("parent_thread_id") orelse .null);
+    const token = jsonString(object.get("caller_token") orelse .null);
+    if (link == false) return null;
+    if (steer and link != true) return null;
+    if (link == null and parent == null) return null;
+    var workspace_id = jsonString(object.get("workspace_id") orelse .null);
+    var thread_id = jsonString(object.get("local_thread_id") orelse .null);
+    if (workspace_id == null) {
+        const turn_id = jsonString(object.get("turn_id") orelse .null) orelse return null;
+        lockDaemon(daemon);
+        defer daemon.mutex.unlock();
+        const turn = daemon.findChatTurn(turn_id) orelse return null;
+        workspace_id = arena.dupe(u8, turn.workspace_id) catch return null;
+        thread_id = arena.dupe(u8, turn.local_thread_id) catch return null;
+    }
+    const Ctx = struct { token: ?[]const u8, parent: ?[]const u8, workspace_id: []const u8, thread_id: ?[]const u8 };
+    return ruleCheck(daemon, arena, Ctx{ .token = token, .parent = parent, .workspace_id = workspace_id.?, .thread_id = thread_id }, struct {
+        fn run(conn: zqlite.Conn, a: std.mem.Allocator, c: Ctx) ?companion_rules.Applied {
+            return companion_rules.linkBlock(conn, a, c.token, null, c.parent, c.workspace_id, c.thread_id) catch null;
+        }
+    }.run);
+}
+
+/// Same params with `link: false` (the action still runs, unlinked).
+fn paramsWithoutLink(arena: std.mem.Allocator, params: std.json.Value) !std.json.Value {
+    var copy: std.json.ObjectMap = .empty;
+    var it = params.object.iterator();
+    while (it.next()) |entry| try copy.put(arena, entry.key_ptr.*, entry.value_ptr.*);
+    try copy.put(arena, "link", .{ .bool = false });
+    return .{ .object = copy };
+}
+
+/// Adds `rule_applied` to a successful JSON-RPC response (takes ownership).
+fn withRuleApplied(allocator: std.mem.Allocator, response: []u8, applied: companion_rules.Applied) ![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{}) catch return response;
+    if (parsed != .object) return response;
+    const result = parsed.object.getPtr("result") orelse return response;
+    if (result.* != .object) return response;
+    var applied_object: std.json.ObjectMap = .empty;
+    try applied_object.put(arena, "rule_id", .{ .string = applied.rule_id });
+    try applied_object.put(arena, "text", .{ .string = applied.text });
+    try applied_object.put(arena, "effect", .{ .string = applied.effect });
+    try result.object.put(arena, "rule_applied", .{ .object = applied_object });
+    const out = try std.json.Stringify.valueAlloc(allocator, parsed, .{});
+    allocator.free(response);
+    return out;
+}
+
+fn ruleBlockedResponse(allocator: std.mem.Allocator, id_value: std.json.Value, hit: companion_rules.Hit) ![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var data: std.json.ObjectMap = .empty;
+    try data.put(arena, "rule_id", .{ .string = hit.rule_id });
+    try data.put(arena, "text", .{ .string = hit.text });
+    return errorResponseAllocWithData(allocator, id_value, companion_rules.BLOCKED_CODE, try companion_rules.blockedMessageAlloc(arena, hit), .{ .object = data });
+}
+
+/// A companion's `tail_chat_turn` on a turn its rules say not to watch.
+fn turnWatchRule(daemon: *Daemon, arena: std.mem.Allocator, params: std.json.Value) ?companion_rules.Hit {
+    if (params != .object) return null;
+    const token = jsonString(params.object.get("caller_token") orelse .null) orelse return null;
+    const turn_id = jsonString(params.object.get("turn_id") orelse .null) orelse return null;
+    var target: ?struct { workspace_id: []const u8, thread_id: []const u8 } = null;
+    {
+        lockDaemon(daemon);
+        defer daemon.mutex.unlock();
+        if (daemon.findChatTurn(turn_id)) |turn| target = .{
+            .workspace_id = arena.dupe(u8, turn.workspace_id) catch return null,
+            .thread_id = arena.dupe(u8, turn.local_thread_id) catch return null,
+        };
+    }
+    const Ctx = struct { token: []const u8, turn_id: []const u8, workspace_id: ?[]const u8, thread_id: ?[]const u8 };
+    const ctx: Ctx = .{ .token = token, .turn_id = turn_id, .workspace_id = if (target) |t| t.workspace_id else null, .thread_id = if (target) |t| t.thread_id else null };
+    return ruleCheck(daemon, arena, ctx, struct {
+        fn run(conn: zqlite.Conn, a: std.mem.Allocator, c: Ctx) ?companion_rules.Hit {
+            var workspace_id = c.workspace_id;
+            var thread_id = c.thread_id;
+            if (workspace_id == null) {
+                // A finished turn: its stored row names the thread.
+                var row = (conn.row("select workspace_id, local_thread_id from chat_turns where turn_id=?", .{c.turn_id}) catch return null) orelse return null;
+                defer row.deinit();
+                workspace_id = a.dupe(u8, row.text(0)) catch return null;
+                thread_id = a.dupe(u8, row.text(1)) catch return null;
+            }
+            return companion_rules.watchBlock(conn, a, c.token, workspace_id.?, thread_id) catch null;
+        }
+    }.run);
+}
+
+/// A companion's schedule create/update/run its `manual_only` rules forbid.
+/// The acting companion is the caller token's, or (create) the parent's.
+fn scheduleRule(daemon: *Daemon, arena: std.mem.Allocator, method: []const u8, params: std.json.Value) ?companion_rules.Hit {
+    if (params != .object) return null;
+    const object = params.object;
+    const token = jsonString(object.get("caller_token") orelse .null);
+    const Ctx = struct { method: []const u8, params: std.json.Value, token: ?[]const u8 };
+    return ruleCheck(daemon, arena, Ctx{ .method = method, .params = params, .token = token }, struct {
+        fn run(conn: zqlite.Conn, a: std.mem.Allocator, c: Ctx) ?companion_rules.Hit {
+            var diag: schedules.Diagnostic = .{};
+            if (std.mem.eql(u8, c.method, schedules.METHOD_CREATE)) {
+                const input = schedules.parseCreate(c.params, &diag) catch return null;
+                return companion_rules.scheduleBlock(conn, a, c.token, input.parent_workspace_id, input.parent_thread_id, input.target.workspaceId(), targetThread(input.target)) catch null;
+            }
+            if (c.token == null) return null;
+            const id = schedules.parseId(c.params, &diag) catch return null;
+            const existing = (schedules.get(conn, a, id) catch return null) orelse return null;
+            var target = existing.target;
+            if (std.mem.eql(u8, c.method, schedules.METHOD_UPDATE)) {
+                const patch = schedules.parsePatch(c.params, &diag) catch return null;
+                if (patch.target) |next| target = next;
+            }
+            return companion_rules.scheduleBlock(conn, a, c.token, null, null, target.workspaceId(), targetThread(target)) catch null;
+        }
+        fn targetThread(target: schedules.Target) ?[]const u8 {
+            return switch (target) {
+                .thread => |value| value.thread_id,
+                .new_chat => null,
+            };
+        }
+    }.run);
 }
 
 // ---- scheduled tasks ----------------------------------------------------------
@@ -16644,6 +16991,10 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
         return writer.toOwnedSlice();
     }
 
+    // R9.1: a companion's `manual_only` rules forbid routines on their scope.
+    if (kind == .create or kind == .update or kind == .run) {
+        if (scheduleRule(daemon, arena, method, params)) |hit| return try ruleBlockedResponse(allocator, id_value, hit);
+    }
     daemon.schedule_mutex.lock();
     defer daemon.schedule_mutex.unlock();
     switch (kind) {
@@ -17626,10 +17977,17 @@ fn companionNoteForTurnAlloc(daemon: *Daemon, allocator: std.mem.Allocator, turn
     defer _ = svc.in_flight.fetchSub(1, .monotonic);
     lockStoreService(svc);
     defer svc.mutex.unlock();
-    var note = companions.noteForThread(svc.store.conn, allocator, daemon.pref_path, turn.workspace_id, turn.local_thread_id) catch |err| {
+    // R9.2: the session-start block on a fresh provider session, else the
+    // compact block (companion_prompt picks and records the tier).
+    const tiered = companion_prompt_tiers.noteForTurnAlloc(svc.store.conn, allocator, daemon.pref_path, turn.workspace_id, turn.local_thread_id, .{
+        .session_id = turn.request.provider_thread_id orelse "",
+        .provider = @tagName(turn.request.provider),
+        .now_ms = nowMs(),
+    }) catch |err| {
         log.warn("companion persona lookup failed: {s}", .{@errorName(err)});
         return null;
     };
+    var note: ?[]u8 = if (tiered) |value| value.text else null;
     if (note != null) {
         const summary = if (std.mem.startsWith(u8, turn.turn_id, "child-event:"))
             "Woke for a crew report"
@@ -17668,6 +18026,23 @@ fn companionNoteForTurnAlloc(daemon: *Daemon, allocator: std.mem.Allocator, turn
         }
     }
     return note;
+}
+
+/// Marks a companion thread compacted (no-op for ordinary chats).
+fn companionMarkCompacted(daemon: *Daemon, turn: *ChatTurn) void {
+    lockDaemon(daemon);
+    const service = daemon.store_service;
+    if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    daemon.mutex.unlock();
+    const svc = service orelse return;
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    const marked = companion_prompt_tiers.markCompacted(svc.store.conn, turn.workspace_id, turn.local_thread_id, nowMs()) catch |err| {
+        log.warn("companion compaction mark failed: {s}", .{@errorName(err)});
+        return;
+    };
+    if (marked) log.info("companion thread {s} compacted; next turn gets the session-start block", .{turn.local_thread_id});
 }
 
 /// True when the Verde MCP server is registered for this harness (the
@@ -24067,6 +24442,9 @@ fn chatSinkEvent(context: ?*anyopaque, event: harness.StreamEvent) void {
         },
         else => {},
     };
+    // R9.3: a provider-reported compaction gives a companion's next turn the
+    // session-start block again.
+    if (turn.daemon) |daemon| if (event == .message and std.mem.eql(u8, event.message.title, companion_prompt_tiers.COMPACTION_EVENT_TITLE)) companionMarkCompacted(daemon, turn);
     const allocator = turn.allocator;
     // Attribution hints outlive the visible answer: providers may keep
     // editing while they drain after an early commit.
@@ -29659,6 +30037,197 @@ test "companion sender attribution and per-call link (R6/R7)" {
         try message_senders.purgeThread(service.store.conn, "ws-send", "local-thread");
     }
     try std.testing.expectEqual(@as(i64, 0), try H.count(&daemon, "select count(*) from message_senders where workspace_id='ws-send'", .{}));
+}
+
+test "companion standing rules: Richetech manual-only blocks links, watching and routines (R9)" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const root = root_buffer[0..root_len];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const service = daemon.store_service.?;
+    const companion = blk: {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        const created = try companions.create(&service.store, std.testing.io, arena, root, .{ .name = "Juniper", .provider = "claude", .model = "sonnet" }, 1);
+        for ([_][2][]const u8{ .{ "ws-richetech", "Richetech" }, .{ "ws-other", "Other" } }) |workspace| {
+            _ = try service.store.upsertWorkspace(.{
+                .mutation = .{ .request_key = workspace[0], .client_id = "r9" },
+                .workspace = .{ .workspace_id = workspace[0], .label = workspace[1], .path = root },
+            });
+            _ = try service.store.upsertThread(.{
+                .mutation = .{ .request_key = try std.fmt.allocPrint(arena, "{s}/t", .{workspace[0]}), .client_id = "r9" },
+                .workspace_id = workspace[0],
+                .thread = .{ .local_thread_id = "local-thread", .title = "Release", .provider = "claude", .harness = "local_cli" },
+            });
+        }
+        _ = try service.store.appendMessage(.{
+            .mutation = .{ .request_key = "m-rule", .client_id = "r9" },
+            .workspace_id = companions.HOME_WORKSPACE_ID,
+            .thread_id = created.companion.thread_id,
+            .message = .{ .message_id = "m-rule", .role = "user", .author = "You", .body = "for Richetech: manual checks only, no watch or crew link", .created_at_ms = 1, .updated_at_ms = 1 },
+        });
+        break :blk created.companion;
+    };
+    const token = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, companion.thread_id);
+    const H = struct {
+        fn ok(reply: std.json.Value) !std.json.ObjectMap {
+            if (reply.object.get("error")) |err| {
+                std.debug.print("unexpected error: {s}\n", .{err.object.get("message").?.string});
+                return error.TestUnexpectedError;
+            }
+            return reply.object.get("result").?.object;
+        }
+        fn links(d: *Daemon, workspace_id: []const u8) !i64 {
+            const svc = d.store_service.?;
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            var row = (try svc.store.conn.row("select count(*) from chat_links where workspace_id=?", .{workspace_id})).?;
+            defer row.deinit();
+            return row.int(0);
+        }
+    };
+
+    // add_rule: the companion records it; the source defaults to the user's
+    // latest message on its thread. A retry returns the same rule.
+    const add_params = .{ .caller_token = token, .scope = "workspace", .workspace_id = "ws-richetech", .text = "manual checks only, no watch or crew link", .manual_only = true };
+    const added = (try H.ok(try testPrRpc(&daemon, arena, companion_rules.METHOD_RULE_UPSERT, add_params))).get("rule").?.object;
+    const rule_id = added.get("id").?.string;
+    try std.testing.expectEqualStrings("companion", added.get("created_by").?.string);
+    try std.testing.expectEqualStrings("m-rule", added.get("source").?.object.get("message_id").?.string);
+    try std.testing.expectEqualStrings("Richetech", added.get("scope_label").?.string);
+    const retried = try H.ok(try testPrRpc(&daemon, arena, companion_rules.METHOD_RULE_UPSERT, add_params));
+    try std.testing.expect(!retried.get("created").?.bool);
+    try std.testing.expectEqualStrings(rule_id, retried.get("rule").?.object.get("id").?.string);
+    const listed = try H.ok(try testPrRpc(&daemon, arena, companion_rules.METHOD_RULE_LIST, .{ .companion_id = companion.id }));
+    try std.testing.expectEqual(@as(usize, 1), listed.get("rules").?.array.items.len);
+    // update_rule never mints a rule; a forged token is refused.
+    try std.testing.expectEqualStrings("not_found", testPrErrorCode(try testPrRpc(&daemon, arena, companion_rules.METHOD_RULE_UPSERT, .{ .caller_token = token, .id = "rule_0000000000000000", .text = "x" })));
+    try std.testing.expectEqualStrings("not_companion_thread", testPrErrorCode(try testPrRpc(&daemon, arena, companion_rules.METHOD_RULE_LIST, .{ .caller_token = "vct1.Zm9v.YmFy.00000000000000000000000000000000" })));
+
+    // open_chat with a parent on Richetech: opened, not linked, rule_applied.
+    const opened = try H.ok(try testPrRpc(&daemon, arena, "chat.subagent.open", .{ .workspace_id = "ws-richetech", .parent_thread_id = companion.thread_id, .provider = "claude", .caller_token = token, .local_thread_id = "rt-child" }));
+    try std.testing.expect(opened.get("link_id").? == .null);
+    const applied = opened.get("rule_applied").?.object;
+    try std.testing.expectEqualStrings(rule_id, applied.get("rule_id").?.string);
+    try std.testing.expectEqualStrings("not_linked", applied.get("effect").?.string);
+    try std.testing.expectEqual(@as(i64, 0), try H.links(&daemon, "ws-richetech"));
+    // MCP open_chat links through chat.links.create: same rule, even with a
+    // bare parent (restricting needs no proof).
+    const link_reply = try H.ok(try testPrRpc(&daemon, arena, "chat.links.create", .{ .workspace_id = "ws-richetech", .parent_thread_id = companion.thread_id, .local_thread_id = "rt-child" }));
+    try std.testing.expect(!link_reply.get("linked").?.bool);
+    try std.testing.expectEqualStrings(rule_id, link_reply.get("rule_applied").?.object.get("rule_id").?.string);
+    try std.testing.expectEqual(@as(i64, 0), try H.links(&daemon, "ws-richetech"));
+    // Other workspaces are unaffected.
+    const other = try H.ok(try testPrRpc(&daemon, arena, "chat.subagent.open", .{ .workspace_id = "ws-other", .parent_thread_id = companion.thread_id, .provider = "claude", .caller_token = token, .local_thread_id = "other-child" }));
+    try std.testing.expect(other.get("link_id").? == .string);
+    try std.testing.expect(other.get("rule_applied").? == .null);
+    try std.testing.expectEqual(@as(i64, 1), try H.links(&daemon, "ws-other"));
+
+    // send_chat_message with link: true on Richetech runs unlinked.
+    _ = try appendTestChatTurn(&daemon, allocator, "rt-busy", "ws-richetech", root, "Release", "working", .running, 10);
+    {
+        const raw = try std.json.Stringify.valueAlloc(arena, .{
+            .turn_id = "rt-send",
+            .task_owner = "mcp:http:claude",
+            .caller_token = token,
+            .link = true,
+            .workspace_id = "ws-richetech",
+            .local_thread_id = "local-thread",
+            .project_path = root,
+            .thread_title = "Release",
+            .prompt = "check the release",
+            .provider = "claude",
+            .model_ref = "claude:sonnet",
+        }, .{});
+        const params = try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{});
+        const response = try daemon.chatTurnStartResponse(.{ .integer = 1 }, params);
+        defer allocator.free(response);
+        const result = (try std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{ .allocate = .alloc_always })).object.get("result").?.object;
+        // The thread is busy, so the agent prompt queues (no provider runs).
+        try std.testing.expect(result.get("queued").?.bool);
+        try std.testing.expectEqualStrings(rule_id, result.get("rule_applied").?.object.get("rule_id").?.string);
+        try std.testing.expectEqual(@as(i64, 0), try H.links(&daemon, "ws-richetech"));
+    }
+
+    // tail_chat_turn on Richetech is blocked for the companion only.
+    _ = try appendTestChatTurn(&daemon, allocator, "rt-done", "ws-richetech", root, "Release", "done", .completed, 20);
+    _ = try appendTestChatTurn(&daemon, allocator, "other-done", "ws-other", root, "Release", "done", .completed, 20);
+    const Tail = struct {
+        fn call(d: *Daemon, a: std.mem.Allocator, turn_id: []const u8, tok: ?[]const u8) !std.json.Value {
+            const raw = try std.json.Stringify.valueAlloc(a, .{ .turn_id = turn_id, .after_seq = 0, .caller_token = tok }, .{ .emit_null_optional_fields = false });
+            const params = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+            const response = try d.chatTurnTailResponse(.{ .integer = 1 }, params);
+            defer d.allocator.free(response);
+            return std.json.parseFromSliceLeaky(std.json.Value, a, response, .{ .allocate = .alloc_always });
+        }
+    };
+    const blocked = try Tail.call(&daemon, arena, "rt-done", token);
+    try std.testing.expectEqualStrings("rule_blocked", testPrErrorCode(blocked));
+    const message = blocked.object.get("error").?.object.get("message").?.string;
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "Blocked by rule {s}: manual checks only, no watch or crew link", .{rule_id}), message);
+    _ = try H.ok(try Tail.call(&daemon, arena, "rt-done", null));
+    _ = try H.ok(try Tail.call(&daemon, arena, "other-done", token));
+
+    // propose_routine and create_schedule on Richetech are blocked; other
+    // workspaces are not.
+    const routine = .{ .thread_id = companion.thread_id, .title = "Check CI", .schedule = "0 9 * * *", .prompt = "check CI", .workspace_id = "ws-richetech" };
+    try std.testing.expectEqualStrings("rule_blocked", testPrErrorCode(try testPrRpc(&daemon, arena, "companion.routine.propose", routine)));
+    _ = try H.ok(try testPrRpc(&daemon, arena, "companion.routine.propose", .{ .thread_id = companion.thread_id, .title = "Check CI", .schedule = "0 9 * * *", .prompt = "check CI", .workspace_id = "ws-other" }));
+    const schedule_params = .{
+        .prompt = "check CI",
+        .target = .{ .kind = "new_chat", .workspace_id = "ws-richetech", .provider = "claude" },
+        .repeat = .{ .kind = "interval", .every_minutes = 60 },
+        .parent_workspace_id = companions.HOME_WORKSPACE_ID,
+        .parent_thread_id = companion.thread_id,
+    };
+    try std.testing.expectEqualStrings("rule_blocked", testPrErrorCode(try testPrRpc(&daemon, arena, schedules.METHOD_CREATE, schedule_params)));
+    // The user's own schedules (no companion behind them) are untouched.
+    _ = try H.ok(try testPrRpc(&daemon, arena, schedules.METHOD_CREATE, .{
+        .prompt = "check CI",
+        .target = .{ .kind = "new_chat", .workspace_id = "ws-richetech", .provider = "claude" },
+        .repeat = .{ .kind = "interval", .every_minutes = 60 },
+    }));
+
+    // Commitments and the checkpoint through the companion's tools.
+    const committed = (try H.ok(try testPrRpc(&daemon, arena, companion_rules.METHOD_COMMITMENT_CREATE, .{ .caller_token = token, .text = "send the user the Android release update" }))).get("commitment").?.object;
+    try std.testing.expectEqualStrings("m-rule", committed.get("source_message_id").?.string);
+    const snapshot = (try H.ok(try testPrRpc(&daemon, arena, companion_rules.METHOD_SNAPSHOT_SET, .{ .caller_token = token, .task = "Richetech v0.10.0", .verified_state = "Android build passed", .commitment_id = committed.get("id").?.string }))).get("snapshot").?.object;
+    try std.testing.expectEqualStrings("Richetech v0.10.0", snapshot.get("task").?.string);
+    try std.testing.expectEqualStrings("invalid_params", testPrErrorCode(try testPrRpc(&daemon, arena, companion_rules.METHOD_SNAPSHOT_SET, .{ .caller_token = token, .task = "x" ** 401, .verified_state = "ok" })));
+    const resolved = (try H.ok(try testPrRpc(&daemon, arena, companion_rules.METHOD_COMMITMENT_UPDATE, .{ .caller_token = token, .id = committed.get("id").?.string, .status = "done" }))).get("commitment").?.object;
+    try std.testing.expectEqualStrings("done", resolved.get("status").?.string);
+    try std.testing.expectEqual(@as(usize, 0), (try H.ok(try testPrRpc(&daemon, arena, companion_rules.METHOD_COMMITMENT_LIST, .{ .companion_id = companion.id }))).get("commitments").?.array.items.len);
+
+    // remove_rule names the removed rule in its result (id, scope, text,
+    // scope_label); a second removal has nothing to name.
+    const brief = (try H.ok(try testPrRpc(&daemon, arena, companion_rules.METHOD_RULE_UPSERT, .{ .companion_id = companion.id, .scope = "global", .text = "keep replies short" }))).get("rule").?.object;
+    const removed_brief = try H.ok(try testPrRpc(&daemon, arena, companion_rules.METHOD_RULE_DELETE, .{ .caller_token = token, .id = brief.get("id").?.string }));
+    try std.testing.expect(removed_brief.get("deleted").?.bool);
+    const removed = removed_brief.get("removed").?.object;
+    try std.testing.expectEqualStrings(brief.get("id").?.string, removed.get("id").?.string);
+    try std.testing.expectEqualStrings("global", removed.get("scope").?.string);
+    try std.testing.expectEqualStrings("keep replies short", removed.get("text").?.string);
+    try std.testing.expectEqualStrings("Everywhere", removed.get("scope_label").?.string);
+    const removed_again = try H.ok(try testPrRpc(&daemon, arena, companion_rules.METHOD_RULE_DELETE, .{ .caller_token = token, .id = brief.get("id").?.string }));
+    try std.testing.expect(!removed_again.get("deleted").?.bool);
+    try std.testing.expect(removed_again.get("removed") == null);
+
+    // remove_rule lifts the restriction.
+    try std.testing.expect((try H.ok(try testPrRpc(&daemon, arena, companion_rules.METHOD_RULE_DELETE, .{ .caller_token = token, .id = rule_id }))).get("deleted").?.bool);
+    _ = try H.ok(try testPrRpc(&daemon, arena, "chat.links.create", .{ .workspace_id = "ws-richetech", .parent_thread_id = companion.thread_id, .local_thread_id = "rt-child" }));
+    try std.testing.expectEqual(@as(i64, 1), try H.links(&daemon, "ws-richetech"));
 }
 
 test "message reactions: user and companion, idempotent, listed, tailed, validated (R8)" {

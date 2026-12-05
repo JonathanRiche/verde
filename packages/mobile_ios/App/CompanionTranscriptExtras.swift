@@ -26,7 +26,9 @@ final class CompanionChipCache: @unchecked Sendable {
     struct Chips: Equatable {
         var remembered: [RememberedEntry] = []
         var selfTools: [SelfToolChip] = []
-        var isEmpty: Bool { remembered.isEmpty && selfTools.isEmpty }
+        /// R9.1 `add_rule` / `update_rule` / `remove_rule`.
+        var rules: [RuleToolChip] = []
+        var isEmpty: Bool { remembered.isEmpty && selfTools.isEmpty && rules.isEmpty }
     }
     static let shared = CompanionChipCache()
     static let limit = 4000
@@ -50,7 +52,7 @@ final class CompanionChipCache: @unchecked Sendable {
             lock.unlock()
             let chips: Chips
             if let cached { chips = cached } else {
-                chips = Chips(remembered: rememberedEntries([row]), selfTools: selfToolChips([row]))
+                chips = Chips(remembered: rememberedEntries([row]), selfTools: selfToolChips([row]), rules: ruleToolChips([row]))
                 lock.lock()
                 if entries.count >= Self.limit { entries.removeAll(keepingCapacity: true) }
                 entries[key] = chips
@@ -59,6 +61,7 @@ final class CompanionChipCache: @unchecked Sendable {
             }
             out.remembered += chips.remembered
             out.selfTools += chips.selfTools
+            out.rules += chips.rules
         }
         return out
     }
@@ -221,8 +224,8 @@ struct RememberedChip: View {
 
 /// What the extras for `row` depend on, as one string (see `CompanionTranscriptExtras.key`).
 func companionTranscriptExtrasKey(row: CompanionRow, crew: [CompanionCrewEntry], opened: [String: Int64], cards: [String],
-                                  memoryLink: Bool) -> String {
-    var parts = [row.id, row.name, row.thread_id, memoryLink ? "m" : ""]
+                                  memoryLink: Bool, rulesLink: Bool = false) -> String {
+    var parts = [row.id, row.name, row.thread_id, memoryLink ? "m" : "", rulesLink ? "r" : ""]
     parts += crew.map { "\($0.id):\($0.title):\($0.status):\($0.attention):\($0.updated_at_ms)" }
     parts += opened.sorted { $0.key < $1.key }.map { "\($0.key)@\($0.value)" }
     parts += cards
@@ -235,9 +238,11 @@ func companionTranscriptExtrasKey(row: CompanionRow, crew: [CompanionCrewEntry],
 @MainActor
 func companionTranscriptExtras(model: CompanionModel, row: CompanionRow, open: @escaping (BrowseRoute) -> Void,
                                report: @escaping (String?) -> Void = { _ in },
-                               openMemory: (() -> Void)? = nil) -> CompanionTranscriptExtras {
+                               openMemory: (() -> Void)? = nil, openRules: (() -> Void)? = nil) -> CompanionTranscriptExtras {
     let crew = model.crewEntries(for: row)
     let labels = model.workspaceLabels
+    // R9.1 rule chips name their scope by id; labels resolve when they render.
+    let workspaces = model.browse.state.workspaces?.items ?? []
     var opened: [String: Int64] = [:]
     if model.activityView?.companion_id == row.id {
         for event in model.activityView?.events ?? [] where event.kind == "chat_opened" && !event.thread_id.isEmpty {
@@ -248,16 +253,20 @@ func companionTranscriptExtras(model: CompanionModel, row: CompanionRow, open: @
     let approvals = model.needsYouCards(for: row.id).filter { $0.cardKind == .approval && $0.thread_id != row.thread_id }
     let companionID = row.id
     let key = companionTranscriptExtrasKey(row: row, crew: crew, opened: openedAt, cards: approvals.map(\.cardKey),
-                                           memoryLink: openMemory != nil)
+                                           memoryLink: openMemory != nil, rulesLink: openRules != nil)
     return CompanionTranscriptExtras(key: key) { item, from, until, timed in
         let parsed = CompanionChipCache.shared.chips(transcriptItemRows(item))
         let remembered = parsed.remembered
         let selfChips = parsed.selfTools
+        let ruleChips = parsed.rules
         let started = timed ? crew.filter { entry in transcriptWindowContains(openedAt[entry.thread_id] ?? entry.updated_at_ms, from: from, until: until) } : []
-        guard !remembered.isEmpty || !selfChips.isEmpty || !started.isEmpty else { return nil }
+        guard !remembered.isEmpty || !selfChips.isEmpty || !ruleChips.isEmpty || !started.isEmpty else { return nil }
         return AnyView(VStack(alignment: .leading, spacing: 6) {
             ForEach(selfChips) { chip in
                 SelfToolChipView(chip: chip, openMemory: chip.memoryLink ? openMemory : nil)
+            }
+            ForEach(ruleChips) { chip in
+                RuleToolChipView(chip: chip, scopeLabel: ruleChipScopeLabel(chip, workspaces: workspaces), openRules: openRules)
             }
             ForEach(remembered) { entry in
                 RememberedChip(entry: entry) { await model.undoMemory(companionID, memoryID: entry.memoryID) }

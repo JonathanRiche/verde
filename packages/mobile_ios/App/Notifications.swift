@@ -24,6 +24,12 @@ struct PushTarget: Equatable, Sendable {
     var turnID: String?
     var kind: String
     var action: Action
+    /// R9.4: the companion the notification is shown as (its own turn, or a crew chat reporting
+    /// to it). Opening it shows that companion's chat; the thread ids stay for Approve/Deny/Reply.
+    var companionID: String? = nil
+
+    /// Where an Open goes: the companion's chat when shown as one, else the thread.
+    var opensCompanion: String? { action == .open ? companionID : nil }
 
     /// `host/workspace/thread`, also the notification's `threadIdentifier`.
     var threadKey: String? {
@@ -42,6 +48,7 @@ struct PushTarget: Equatable, Sendable {
         guard let host = id(PushUserInfo.host), let kind = id(PushUserInfo.kind) else { return nil }
         var target = PushTarget(hostID: host, workspaceID: id(PushUserInfo.workspace), threadID: id(PushUserInfo.thread),
                                 turnID: id(PushUserInfo.turn), kind: kind, action: .open)
+        target.companionID = id(PushUserInfo.companion)
         if target.workspaceID == nil || target.threadID == nil { target.workspaceID = nil; target.threadID = nil }
         guard target.threadKey != nil else { return target }
         switch identifier {

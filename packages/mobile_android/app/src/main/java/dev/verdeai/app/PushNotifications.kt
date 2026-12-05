@@ -71,6 +71,12 @@ internal data class NotificationAction(
     val notificationId: Int,
     /** RemoteInput text for [NotificationVerb.Reply]; memory only. */
     val reply: String? = null,
+    /**
+     * R9.4: the companion the notification is shown as (its own turn, or a crew child reporting
+     * to it). Its tap shows that companion's chat, not [threadId]; Approve/Reply/Stop still act
+     * on [threadId].
+     */
+    val companionId: String? = null,
 ) {
     val hasThread get() = hostId != null && workspaceId != null && threadId != null
 }
@@ -108,10 +114,11 @@ internal object NotificationIntents {
     private const val TURN = "turn_id"
     private const val TAG = "tag"
     private const val ID = "notification_id"
+    private const val COMPANION = "companion_id"
 
     /** Targets the non-exported [NotificationActionActivity], so no other app can forge an action. */
     fun intent(context: Context, verb: NotificationVerb, host: String?, workspace: String?, thread: String?,
-               turn: String?, tag: String, id: Int): Intent =
+               turn: String?, tag: String, id: Int, companion: String? = null): Intent =
         Intent(context, NotificationActionActivity::class.java).setAction(ACTION).putExtras(Bundle().apply {
             putString(VERB, verb.wire)
             host?.let { putString(HOST, it) }
@@ -120,6 +127,7 @@ internal object NotificationIntents {
             turn?.let { putString(TURN, it) }
             putString(TAG, tag)
             putInt(ID, id)
+            companion?.let { putString(COMPANION, it) }
         })
 
     fun pending(context: Context, intent: Intent, mutable: Boolean = false): PendingIntent {
@@ -138,7 +146,8 @@ internal object NotificationIntents {
         if (verb == NotificationVerb.Reply && reply == null) return null
         return NotificationAction(verb, intent.getStringExtra(HOST), intent.getStringExtra(WORKSPACE), intent.getStringExtra(THREAD),
             intent.getStringExtra(TURN), intent.getStringExtra(TAG) ?: NotificationTags.GENERIC,
-            intent.getIntExtra(ID, NotificationTags.PUSH_ID), reply)
+            intent.getIntExtra(ID, NotificationTags.PUSH_ID), reply,
+            intent.getStringExtra(COMPANION)?.takeIf { it.isNotBlank() })
     }
 
     private const val MAX_REPLY = 16 * 1024
@@ -175,8 +184,9 @@ internal class PushNotifier(private val context: Context) {
             hideContent && model.opened -> pushLabel(model.kind)
             else -> model.body
         }
+        // R9.4: shown as the companion, so a tap opens the companion's chat (crew pushes included).
         fun intent(verb: NotificationVerb) = NotificationIntents.intent(context, verb, model.host_id, model.workspace_id,
-            model.thread_id, model.turn_id, tag, id)
+            model.thread_id, model.turn_id, tag, id, fromCompanion?.id)
         val builder = NotificationCompat.Builder(context, PushChannels.of(model.channel))
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(title)

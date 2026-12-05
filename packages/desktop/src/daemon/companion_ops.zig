@@ -705,17 +705,19 @@ pub fn senderForCallerToken(conn: zqlite.Conn, arena: std.mem.Allocator, token: 
 pub fn decoratePush(conn: zqlite.Conn, arena: std.mem.Allocator, payload: *push.Payload) !void {
     if (try companions.findByThread(conn, arena, payload.workspace_id, payload.thread_id)) |companion| {
         payload.companion = pushRef(companion, false);
+        payload.target = "companion";
         payload.title = companion.name;
         return;
     }
     const parent = (try companions.parentForCrewChild(conn, arena, payload.workspace_id, payload.thread_id)) orelse return;
     const companion = (try companions.find(conn, arena, parent.id)) orelse return;
     payload.companion = pushRef(companion, true);
+    payload.target = "companion";
     payload.title = try crewPushTitle(arena, companion.name, payload.title);
 }
 
 fn pushRef(companion: Companion, crew: bool) push.CompanionRef {
-    return .{ .id = companion.id, .name = companion.name, .look = companion.look, .shape = companion.shape, .color = companion.color, .crew = crew };
+    return .{ .id = companion.id, .name = companion.name, .look = companion.look, .shape = companion.shape, .color = companion.color, .crew = crew, .workspace_id = companion.workspace_id, .thread_id = companion.thread_id };
 }
 
 /// "<Name> · <title>", or just "<Name>" when the title is empty or already
