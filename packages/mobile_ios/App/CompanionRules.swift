@@ -351,9 +351,10 @@ private func jsonObject(_ text: String?) -> [String: Any]? {
     guard let text, let data = text.data(using: .utf8),
           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
     // An MCP result wraps its JSON text in `content: [{type: "text", text}]`.
-    if let content = object["content"] as? [[String: Any]],
-       let inner = content.lazy.compactMap({ $0["text"] as? String }).compactMap({ jsonObject($0) }).first {
-        return inner
+    if let content = object["content"] as? [[String: Any]] {
+        for part in content {
+            if let text = part["text"] as? String, let inner: [String: Any] = jsonObject(text) { return inner }
+        }
     }
     return object
 }
