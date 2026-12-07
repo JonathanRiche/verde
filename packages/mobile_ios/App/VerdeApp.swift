@@ -338,7 +338,17 @@ struct RootView: View {
 
     private var companionDock: some View {
         CompanionDock(model: companion, voice: companionVoice, live: live, open: companionSheet, toggle: {
-            // Moss never covers the list now (its own pane or a trailing inspector), so the row closes it too.
+            // The row opens the shown (active) companion's full-screen chat, as Companions > name does,
+            // through the same request a companion notification uses (no stacked screens).
+            if let id = companion.active?.id {
+                companionSheet = false
+                companionSettings = false
+                drawer = false
+                tab = .companions
+                companionRequest = id
+                return
+            }
+            // No companion yet: Moss explains loading or offers to create one.
             if companionSheet && AdaptiveTier(width: windowWidth).docked { companionSheet = false }
             else { companionSheet = true; chatsPeek = false }
         }, reveal: {

@@ -16,7 +16,7 @@ const E = h.ApiError;
 const eq = h.eq;
 const add = c.append;
 const A = std.mem.Allocator;
-const Kind = enum { page, legacy, tail, register, upsert, create, append, commit, start, cancel, approve, steer, shell, slash_list, slash_run, model_list, mentions, history, react };
+const Kind = enum { page, legacy, tail, followup_tail, followup_page, followup_legacy, register, upsert, create, append, commit, start, cancel, approve, steer, shell, slash_list, slash_run, model_list, mentions, history, react };
 const Request = struct { id: u64, thread: usize, kind: Kind, intent: []const u8 = "", cursor: ?[]const u8 = null, reconcile: bool = false, epoch: u64 = 0 };
 /// `orchestration_note` for a `send`/queued follow-up with `voice: true` (exact text is a
 /// cross-platform contract; the daemon appends it to the provider prompt only).
@@ -26,6 +26,19 @@ const Send = struct { intent: []const u8, revision: u64, text: []const u8, input
 const Saved = struct { version: u32 = 1, revision: u64 = 0, text: []const u8 = "", inputs: []const wire.AttachmentInput = &.{}, selection: m.Selection = .{}, selection_base: ?m.Selection = null, followup: ?m.Followup = null, followup_inputs: []const wire.AttachmentInput = &.{}, followup_settings: ?store.Thread = null, route: []const u8 = "" };
 const ReactionOverride = struct { message_id: []const u8, reactions: []const m.Reaction };
 const ReactionPending = struct { intent: []const u8, message_id: []const u8, before: ?[]const m.Reaction };
+/// In-flight read-only evidence check for an unconfirmed follow-up (`followup_retry`).
+const FollowupCheck = struct {
+    followup_id: []const u8,
+    turn_id: []const u8,
+    steer_id: []const u8,
+    is_steer: bool = true,
+    after_seq: u64 = 0,
+    pages: u16 = 0,
+    saw_terminal_event: bool = false,
+    incomplete: bool = false,
+    user_message_id: ?[]const u8 = null,
+    committed_store_revision: ?u64 = null,
+};
 pub const Thread = struct {
     workspace_id: []const u8,
     id: []const u8,
@@ -63,6 +76,8 @@ pub const Thread = struct {
     send_intent: ?[]const u8 = null,
     followup_intent: []const u8 = "",
     followup_dispatch: bool = false,
+    followup_clear_draft: bool = false,
+    followup_check: ?FollowupCheck = null,
     dynamic_models: V = .null,
     slash: V = .null,
     mentions: []const m.Mention = &.{},
@@ -71,6 +86,8 @@ pub const Thread = struct {
     confirmation: ?m.ShellConfirmation = null,
     confirmation_route: []const u8 = "",
     retry_at: i64 = 0,
+    /// Monotonic ms the newest `chat.turn.tail` was sent; paces the next one (`paceTail`).
+    tail_sent_ms: i64 = 0,
     @"error": ?h.LocalError = null,
 };
 pub const State = struct { orchestration: []const @import("orchestration.zig").Parent = &.{}, threads: []Thread = &.{}, requests: []const Request = &.{}, client_id: ?[]const u8 = null, generation: u64 = 0, instance_id: ?[]const u8 = null, history: wire.HistoryView = .{ .query = "", .items = &.{}, .next_cursor = null, .loading = false, .@"error" = null }, history_epoch: u64 = 0, history_restarts: u8 = 0, history_workspace: []const u8 = "", history_cursors: []const []const u8 = &.{} };
@@ -262,6 +279,41 @@ fn tail(tx: *h.Transaction, i: usize) E!void {
     const t = &tx.state.chat.threads[i];
     if (t.turn == null or exists(tx, i, .tail)) return;
     try call(tx, i, .tail, "chat.turn.tail", .{ .turn_id = t.turn.?.turn_id, .after_seq = t.after_seq, .wait_ms = @min(@as(u32, 25000), tx.state.rpc.limits.max_parked_wait_ms), .max_bytes = tx.state.rpc.limits.max_response_bytes }, false, "");
+    tx.state.chat.threads[i].tail_sent_ms = tx.state.now_ms orelse 0;
+}
+/// A live tail long-polls: the daemon parks it until the next event. So after a page that
+/// brought events, ask again as soon as `TAIL_PACE_MS` has passed since the previous request;
+/// over any real link that is at once, and text arrives one round trip at a time (a fixed
+/// pause after every page showed the reply in ~200 ms bursts). On a LAN the pace still batches
+/// a few deltas per page rather than a request (and a core transaction) per token. A page with nothing new (an expired park, or a daemon that does not park) keeps
+/// the idle pause, so an idle turn never spins. `pump` sends the tail once due.
+const TAIL_PACE_MS: i64 = 50;
+const TAIL_IDLE_MS: i64 = 160;
+/// Every core event deep-copies the loaded transcripts (about 1 ms per MB on a desktop, several
+/// on a phone), so long chats space their pages out: 1 ms of pace per 25 KB loaded (40 ms/MB)
+/// keeps that copy to a small, size-independent share of a phone core while text streams.
+const TAIL_PACE_BYTES_PER_MS: usize = 25_000;
+fn paceTail(tx: *h.Transaction, i: usize, progressed: bool) void {
+    var loaded: usize = 0;
+    for (tx.state.chat.threads) |thread| for (thread.rows) |r| {
+        loaded += r.body.len;
+        if (r.tool) |tool| loaded += (if (tool.input) |v| v.len else 0) + (if (tool.output) |v| v.len else 0);
+    };
+    const pace = @max(TAIL_PACE_MS, @as(i64, @intCast(loaded / TAIL_PACE_BYTES_PER_MS)));
+    const t = &tx.state.chat.threads[i];
+    t.retry_at = if (progressed) t.tail_sent_ms + pace else (tx.state.now_ms orelse 0) + TAIL_IDLE_MS;
+}
+/// Threads share one `chat_retry` timer: keep it armed for the earliest thread still waiting,
+/// so one thread's short pace never replaces (and strands) another thread's later retry.
+fn armRetry(tx: *h.Transaction) E!void {
+    const now = tx.state.now_ms orelse 0;
+    var due: i64 = std.math.maxInt(i64);
+    for (tx.state.chat.threads) |t| if (t.retry_at > now and t.retry_at < due) {
+        due = t.retry_at;
+    };
+    if (due == std.math.maxInt(i64)) return;
+    for (tx.state.pending) |pending| if (pending.kind == .timer and eq(pending.purpose, "chat_retry") and pending.deadline <= due) return;
+    try tx.setTimer("chat_retry", @intCast(@min(due - now, std.math.maxInt(u32))));
 }
 fn metadata(t: *const Thread) store.Thread {
     var out = t.metadata;
@@ -410,7 +462,7 @@ fn uploadChunk(tx: *h.Transaction, i: usize) E!void {
 /// Chat intents use the host's rolling receipt deduplication before entering here.
 pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
     var owned = false;
-    inline for (.{ "chat_react", "chat_watch", "focus", "thread_open", "thread_load_older", "history_search", "history_load_more", "draft_set", "composer_select", "send", "turn_cancel", "followup_submit", "followup_retry", "followup_pull_back", "followup_cancel", "approval_decide", "shell_prepare", "shell_confirm", "slash_search", "slash_run", "mention_search" }) |name| {
+    inline for (.{ "chat_react", "chat_watch", "focus", "thread_open", "thread_load_older", "history_search", "history_load_more", "draft_set", "composer_select", "send", "turn_cancel", "followup_submit", "followup_retry", "followup_send_again", "followup_dismiss", "followup_pull_back", "followup_cancel", "approval_decide", "shell_prepare", "shell_confirm", "slash_search", "slash_run", "mention_search" }) |name| {
         if (eq(tag, name)) owned = true;
     }
     if (!owned) return false;
@@ -568,6 +620,52 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
         try persist(tx, i);
         return true;
     }
+    if (eq(tag, "followup_dismiss") or eq(tag, "followup_pull_back") or eq(tag, "followup_cancel")) {
+        const f = if (t.saved.followup) |*f| f else {
+            reject(tx, id, "followup_unavailable");
+            return true;
+        };
+        if (!eq(f.id, p.s(event, "followup_id"))) {
+            reject(tx, id, "stale_followup");
+            return true;
+        }
+        if (eq(tag, "followup_dismiss")) {
+            if (eq(f.delivery, "sending")) {
+                reject(tx, id, "followup_unavailable");
+                return true;
+            }
+            if (p.yes(p.get(event, "restore_to_draft"))) {
+                t.saved.text = if (t.saved.text.len == 0) f.text else try std.fmt.allocPrint(tx.allocator(), "{s}\n\n{s}", .{ t.saved.text, f.text });
+                for (t.saved.followup_inputs) |input| try add(wire.AttachmentInput, tx.allocator(), &t.saved.inputs, input);
+                t.saved.revision += 1;
+            }
+        } else {
+            if (!eq(f.delivery, "unsent")) {
+                reject(tx, id, "delivery_unconfirmed");
+                return true;
+            }
+            if (hasInFlightSend(&tx.state, i, t)) {
+                reject(tx, id, "followup_unavailable");
+                return true;
+            }
+            if (eq(tag, "followup_pull_back")) {
+                t.saved.text = if (t.saved.text.len == 0) f.text else try std.fmt.allocPrint(tx.allocator(), "{s}\n\n{s}", .{ t.saved.text, f.text });
+                for (t.saved.followup_inputs) |input| try add(wire.AttachmentInput, tx.allocator(), &t.saved.inputs, input);
+                t.saved.revision += 1;
+            }
+        }
+        t.saved.followup = null;
+        t.saved.followup_inputs = &.{};
+        t.saved.followup_settings = null;
+        t.followup_dispatch = false;
+        t.followup_clear_draft = false;
+        t.followup_check = null;
+        try add([]const u8, tx.allocator(), &t.storage_intents, id);
+        operation(tx, id, "pending", null);
+        try persist(tx, i);
+        tx.changed = true;
+        return true;
+    }
     if (!online(tx) or !scope(tx, "chat:read")) {
         reject(tx, id, "unavailable");
         return true;
@@ -605,6 +703,22 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
         t.search_epoch += 1;
         try call(tx, i, .mentions, "workspace.files.search", .{ .workspace_id = t.workspace_id, .repository_id = t.metadata.repository_id orelse "primary", .relative_cwd = t.metadata.repository_cwd, .query = p.s(event, "query"), .limit = @min(@as(u32, 20), tx.state.rpc.limits.max_page_items) }, false, id);
         return true;
+    }
+    if (eq(tag, "followup_retry")) {
+        if (t.saved.followup) |*f| if (eq(f.id, p.s(event, "followup_id")) and eq(f.delivery, "uncertain")) {
+            if (t.followup_check != null or exists(tx, i, .followup_tail) or exists(tx, i, .followup_page) or exists(tx, i, .followup_legacy)) {
+                reject(tx, id, "followup_unavailable");
+                return true;
+            }
+            const is_steer = eq(f.kind, "steer") and eq(f.state, "pending");
+            const target_turn_id = if (is_steer) f.turn_id else f.next_turn_id;
+            t.followup_intent = id;
+            t.followup_check = .{ .followup_id = f.id, .turn_id = target_turn_id, .steer_id = f.steer_id, .is_steer = is_steer };
+            // Recovery reads evidence only, including after daemon restart; never mutates or resends.
+            try call(tx, i, .followup_tail, "chat.turn.tail", .{ .turn_id = target_turn_id, .after_seq = @as(u64, 0), .wait_ms = @as(u32, 0), .max_bytes = tx.state.rpc.limits.max_response_bytes }, false, id);
+            tx.changed = true;
+            return true;
+        };
     }
     if (!scope(tx, "chat:write")) {
         reject(tx, id, "insufficient_scope");
@@ -652,6 +766,8 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
             t.saved.route = try route(tx.allocator(), t);
             t.followup_intent = id;
             t.followup_dispatch = eq(t.saved.followup.?.kind, "steer");
+            t.followup_clear_draft = true;
+            t.followup_check = null;
             // Receipt owns the draft; actual clearing waits for its durable acknowledgement.
             try persist(tx, i);
             operation(tx, id, "pending", null);
@@ -715,43 +831,40 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
             return true;
         }
         if (eq(tag, "followup_retry")) {
-            if (eq(f.delivery, "sending") or eq(f.delivery, "accepted") or !eq(t.saved.route, try route(tx.allocator(), t))) {
+            if (eq(f.delivery, "sending") or eq(f.delivery, "accepted") or eq(f.state, "not_delivered") or hasInFlightSend(&tx.state, i, t) or !eq(t.saved.route, try route(tx.allocator(), t))) {
                 reject(tx, id, "followup_unavailable");
                 return true;
             }
             t.followup_intent = id;
-            if (eq(f.delivery, "uncertain")) {
-                // Recovery reads evidence only, including after daemon restart.
-                t.after_seq = 0;
-                t.events = &.{};
-                t.overlay = &.{};
-                t.turn = .{ .turn_id = if (eq(f.kind, "steer") and eq(f.state, "pending")) f.turn_id else f.next_turn_id, .status = "running" };
-                try tail(tx, i);
-                operation(tx, id, "pending", null);
-            } else {
-                f.paused = false;
-                t.followup_dispatch = true;
-                try persist(tx, i);
-                operation(tx, id, "pending", null);
-            }
-        } else {
-            if (!eq(f.delivery, "unsent")) {
-                reject(tx, id, "delivery_unconfirmed");
+            t.followup_clear_draft = false;
+            f.paused = false;
+            t.followup_dispatch = true;
+            try persist(tx, i);
+            operation(tx, id, "pending", null);
+        } else if (eq(tag, "followup_send_again")) {
+            if (!eq(f.delivery, "unsent") or !eq(f.state, "not_delivered") or hasInFlightSend(&tx.state, i, t) or t.followup_check != null) {
+                reject(tx, id, "followup_unavailable");
                 return true;
             }
-            if (eq(tag, "followup_pull_back")) {
-                t.saved.text = if (t.saved.text.len == 0) f.text else try std.fmt.allocPrint(tx.allocator(), "{s}\n\n{s}", .{ t.saved.text, f.text });
-                for (t.saved.followup_inputs) |input| try add(wire.AttachmentInput, tx.allocator(), &t.saved.inputs, input);
-                t.saved.revision += 1;
+            const fid = try nextFollowupId(tx, f.id, f.steer_id);
+            const next_turn_id = try std.fmt.allocPrint(tx.allocator(), "{s}:next", .{fid});
+            t.followup_intent = id;
+            t.followup_clear_draft = false;
+            t.followup_check = null;
+            t.saved.followup_settings = metadata(t);
+            t.saved.route = try route(tx.allocator(), t);
+            if (active(t)) {
+                // Behaves as a fresh queued follow-up on the currently active turn.
+                t.saved.followup = .{ .id = fid, .kind = "queue", .state = "pending", .delivery = "unsent", .turn_id = t.turn.?.turn_id, .steer_id = fid, .next_turn_id = next_turn_id, .text = f.text, .attachments = f.attachments, .voice = f.voice, .paused = false, .can_pull_back = true, .can_retry = true, .can_dismiss = true, .can_send_again = false };
+                t.followup_dispatch = false;
+            } else {
+                // Behaves as a fresh normal send with a new follow-up id, steer id, and turn id.
+                t.saved.followup = .{ .id = fid, .kind = "queue", .state = "pending", .delivery = "sending", .turn_id = f.turn_id, .steer_id = fid, .next_turn_id = next_turn_id, .text = f.text, .attachments = f.attachments, .voice = f.voice, .paused = false, .can_pull_back = false, .can_retry = false, .can_dismiss = false, .can_send_again = false };
+                t.followup_dispatch = true;
             }
-            t.saved.followup = null;
-            t.saved.followup_inputs = &.{};
-            t.saved.followup_settings = null;
-            t.followup_dispatch = false;
-            try add([]const u8, tx.allocator(), &t.storage_intents, id);
-            operation(tx, id, "pending", null);
             try persist(tx, i);
-        }
+            operation(tx, id, "pending", null);
+        } else return false;
     } else return false;
     tx.changed = true;
     return true;
@@ -803,8 +916,11 @@ pub fn complete(tx: *h.Transaction, pending: h.Pending, event: V) E!bool {
                 if (t.saved.followup) |*f| {
                     f.paused = true;
                     if (eq(f.delivery, "sending")) f.delivery = "uncertain";
+                    f.checking = false;
                     f.can_pull_back = eq(f.delivery, "unsent");
-                    f.can_retry = !eq(f.delivery, "accepted");
+                    f.can_dismiss = !eq(f.delivery, "sending") and !eq(f.delivery, "accepted");
+                    f.can_send_again = eq(f.delivery, "unsent") and eq(f.state, "not_delivered");
+                    f.can_retry = eq(f.delivery, "uncertain") or (eq(f.delivery, "unsent") and !eq(f.state, "not_delivered"));
                 }
             }
             try reconcileSelection(tx, i, t.metadata);
@@ -820,12 +936,13 @@ pub fn complete(tx: *h.Transaction, pending: h.Pending, event: V) E!bool {
             if (written.followup) |f| {
                 if (t.saved.followup != null and eq(t.saved.followup.?.id, f.id)) {
                     if (t.followup_intent.len > 0 and eq(f.delivery, "unsent")) {
-                        if (t.saved.revision == written.revision and eq(t.saved.text, f.text)) {
+                        if (t.followup_clear_draft and t.saved.revision == written.revision and eq(t.saved.text, f.text)) {
                             t.saved.text = "";
                             t.saved.inputs = &.{};
                             t.saved.revision += 1;
                             t.dirty = true;
                         }
+                        t.followup_clear_draft = false;
                         operation(tx, t.followup_intent, "succeeded", null);
                     }
                     // Only a durable sending receipt authorizes the mutation.
@@ -1097,6 +1214,12 @@ fn receivePage(tx: *h.Transaction, request: Request, result: V) E!void {
         t.reconcile = false;
     }
     if (t.retry_at != std.math.maxInt(i64)) t.@"error" = null;
+    if (t.saved.followup) |f| if (eq(f.delivery, "uncertain") and eq(f.kind, "steer")) {
+        for (t.rows) |row| if (isSteerRowFor(row, f.steer_id)) {
+            try confirmSteerAccepted(tx, request.thread, t.followup_intent);
+            break;
+        };
+    };
 }
 fn approvalFromTurn(t: *Thread, value_: V) void {
     const approval = p.get(value_, "pending_approval");
@@ -1237,10 +1360,7 @@ fn receiveTail(tx: *h.Transaction, i: usize, result: V) E!void {
                 try persist(tx, i);
             }
         };
-    } else if (p.yes(p.get(result, "has_more_events"))) try tail(tx, i) else {
-        t.retry_at = (tx.state.now_ms orelse 0) + 160;
-        try tx.setTimer("chat_retry", 160);
-    }
+    } else if (p.yes(p.get(result, "has_more_events"))) try tail(tx, i) else paceTail(tx, i, t.after_seq != applied_from);
 }
 fn failed(tx: *h.Transaction, request: Request, failure: h.LocalError, fallback: bool) E!void {
     const t = &tx.state.chat.threads[request.thread];
@@ -1260,6 +1380,16 @@ fn failed(tx: *h.Transaction, request: Request, failure: h.LocalError, fallback:
         t.loading = true;
         try call(tx, request.thread, .legacy, "chat.thread.get", .{ .workspace_id = t.workspace_id, .local_thread_id = t.id }, false, request.intent);
         @constCast(&tx.state.chat.requests[tx.state.chat.requests.len - 1]).reconcile = request.reconcile;
+        return;
+    }
+    if (request.kind == .followup_page and (eq(rpc_code, "unknown_method") or eq(rpc_code, "method_not_found"))) {
+        try call(tx, request.thread, .followup_legacy, "chat.thread.get", .{ .workspace_id = t.workspace_id, .local_thread_id = t.id }, false, request.intent);
+        return;
+    }
+    if (request.kind == .followup_tail or request.kind == .followup_page or request.kind == .followup_legacy) {
+        // Read-only delivery check failed: keep the card uncertain and never overwrite transcript errors.
+        t.followup_check = null;
+        operation(tx, request.intent, if (eq(failure.delivery orelse "", "uncertain")) "uncertain" else "failed", failure);
         return;
     }
     // Model discovery is a best-effort catalog refresh: a host without that
@@ -1322,6 +1452,8 @@ fn failed(tx: *h.Transaction, request: Request, failure: h.LocalError, fallback:
             }
             f.@"error" = failure;
             f.can_pull_back = eq(f.delivery, "unsent");
+            f.can_dismiss = true;
+            f.can_send_again = false;
             f.can_retry = true;
             try persist(tx, request.thread);
         }
@@ -1330,6 +1462,8 @@ fn failed(tx: *h.Transaction, request: Request, failure: h.LocalError, fallback:
             f.delivery = if (eq(failure.delivery orelse "", "uncertain")) "uncertain" else "unsent";
             f.paused = true;
             f.can_pull_back = eq(f.delivery, "unsent");
+            f.can_dismiss = true;
+            f.can_send_again = false;
             f.can_retry = true;
             f.@"error" = failure;
             try persist(tx, request.thread);
@@ -1348,6 +1482,14 @@ fn receiveResult(tx: *h.Transaction, request: Request, result: V) E!void {
             try receivePage(tx, request, result);
         },
         .tail => try receiveTail(tx, i, result),
+        .followup_tail => {
+            try receiveFollowupTail(tx, i, request, result);
+            return;
+        },
+        .followup_page, .followup_legacy => {
+            try receiveFollowupPage(tx, i, request, result);
+            return;
+        },
         .register => {
             const id = p.s(result, "client_id");
             if (id.len == 0) return failed(tx, request, err("invalid_client"), false);
@@ -1480,8 +1622,14 @@ pub fn pump(tx: *h.Transaction) E!void {
             if (t.saved.followup) |*f| {
                 f.paused = true;
                 if (eq(f.delivery, "sending")) f.delivery = "uncertain";
+                f.checking = false;
+                f.can_pull_back = eq(f.delivery, "unsent");
+                f.can_dismiss = !eq(f.delivery, "sending") and !eq(f.delivery, "accepted");
+                f.can_send_again = eq(f.delivery, "unsent") and eq(f.state, "not_delivered");
+                f.can_retry = eq(f.delivery, "uncertain") or (eq(f.delivery, "unsent") and !eq(f.state, "not_delivered"));
             }
             t.followup_dispatch = false;
+            t.followup_check = null;
         }
     }
     const count = tx.state.rpc.results.len;
@@ -1630,10 +1778,12 @@ pub fn pump(tx: *h.Transaction) E!void {
             const f = &t.saved.followup.?;
             const eligible = (eq(f.kind, "steer") and eq(f.state, "pending") and active(t)) or
                 (!active(t) and t.turn != null and (eq(t.turn.?.status, "completed") or (eq(f.kind, "interrupt") and terminal(t.turn.?.status))));
-            if (eligible and !f.paused and eq(f.delivery, "unsent") and eq(t.saved.route, try route(tx.allocator(), t))) {
+            if (eligible and !f.paused and eq(f.delivery, "unsent") and !eq(f.state, "not_delivered") and eq(t.saved.route, try route(tx.allocator(), t))) {
                 f.delivery = "sending";
                 f.can_pull_back = false;
                 f.can_retry = false;
+                f.can_send_again = false;
+                f.can_dismiss = false;
                 try persist(tx, i);
             }
         }
@@ -1643,6 +1793,7 @@ pub fn pump(tx: *h.Transaction) E!void {
             (t.watched and tx.state.rpc.calls.len + tx.state.rpc.results.len + 8 < h.MAX_PENDING);
         if (t.reconcile and !t.loading) try page(tx, i, false, "") else if (active(t) and wanted and !t.reconcile) try tail(tx, i);
     }
+    try armRetry(tx);
 }
 /// Receipts chat will still update (queued follow-up, send, unacked storage or
 /// open requests) must survive host receipt eviction even while shown settled.
@@ -1659,7 +1810,9 @@ pub fn holdsIntent(state: *const State, id: []const u8) bool {
 /// Pure query using the revision-1 workspace-qualified identity.
 pub fn query(a: A, state: *const h.State, selector: []const u8) E!?V {
     const composer = std.mem.startsWith(u8, selector, "composer:");
-    const suffix = if (composer) selector[9..] else if (std.mem.startsWith(u8, selector, "thread:")) selector[7..] else return null;
+    // `thread_live:` is `thread:` for a client that already holds the transcript: see `liveView`.
+    const live = std.mem.startsWith(u8, selector, "thread_live:");
+    const suffix = if (composer) selector[9..] else if (live) selector[12..] else if (std.mem.startsWith(u8, selector, "thread:")) selector[7..] else return null;
     const decoded = std.Uri.percentDecodeInPlace(try a.dupe(u8, suffix));
     const identity = h.parse(a, decoded) catch |e| {
         if (e == error.OutOfMemory) return e;
@@ -1667,8 +1820,12 @@ pub fn query(a: A, state: *const h.State, selector: []const u8) E!?V {
     };
     if (identity != .array or identity.array.items.len != 2 or identity.array.items[0] != .string or identity.array.items[1] != .string) return null;
     var selected: ?*const Thread = null;
-    for (state.chat.threads) |*t| {
-        if (eq(identity.array.items[0].string, t.workspace_id) and eq(identity.array.items[1].string, t.id)) selected = t;
+    var selected_index: usize = 0;
+    for (state.chat.threads, 0..) |*t, idx| {
+        if (eq(identity.array.items[0].string, t.workspace_id) and eq(identity.array.items[1].string, t.id)) {
+            selected = t;
+            selected_index = idx;
+        }
     }
     const t = selected orelse return null;
     if (composer) {
@@ -1678,8 +1835,13 @@ pub fn query(a: A, state: *const h.State, selector: []const u8) E!?V {
         };
         var followup = t.saved.followup;
         if (followup) |*f| {
-            f.can_pull_back = eq(f.delivery, "unsent");
-            f.can_retry = !eq(f.delivery, "sending") and !eq(f.delivery, "accepted");
+            const in_flight = hasInFlightSend(state, selected_index, t);
+            const checking = t.followup_check != null and eq(t.followup_check.?.followup_id, f.id);
+            f.checking = checking;
+            f.can_pull_back = eq(f.delivery, "unsent") and !in_flight;
+            f.can_dismiss = !eq(f.delivery, "sending") and !eq(f.delivery, "accepted");
+            f.can_send_again = eq(f.delivery, "unsent") and eq(f.state, "not_delivered") and !in_flight and !checking;
+            f.can_retry = if (eq(f.delivery, "uncertain")) !checking else (eq(f.delivery, "unsent") and !eq(f.state, "not_delivered") and !in_flight);
         }
         var can_write = false;
         if (state.auth.credential) |credential| for (credential.scopes) |s| if (eq(s, "chat:write")) {
@@ -1716,7 +1878,52 @@ pub fn query(a: A, state: *const h.State, selector: []const u8) E!?V {
     agents.subagents = try subagents(a, background.rows);
     // Saved rows can keep a stale running status after a turn ends; only the live turn waits on them.
     if (active(t)) try @import("orchestration.zig").countRunningSubagents(a, &agents);
-    return try value(a, m.ThreadView{ .orchestration = agents, .thread = try summary(a, t, state.wall_time_ms), .rows = background.rows, .page = .{ .has_older = t.cursor != null, .cursor = t.cursor, .loading = t.loading }, .turn = turn, .approval = t.approval, .usage = usage_, .stale = state.stale, .@"error" = t.@"error", .background_tasks = background.running });
+    const from = if (live) liveFrom(t, background.rows) else 0;
+    var view = try value(a, m.ThreadView{ .orchestration = agents, .thread = try summary(a, t, state.wall_time_ms), .rows = background.rows[from..], .page = .{ .has_older = t.cursor != null, .cursor = t.cursor, .loading = t.loading }, .turn = turn, .approval = t.approval, .usage = usage_, .stale = state.stale, .@"error" = t.@"error", .background_tasks = background.running });
+    if (live) try liveView(a, &view, background.rows, from);
+    return view;
+}
+/// A live reply changes only the rows at the transcript's end, yet `thread:` re-encodes every
+/// loaded row (megabytes on a long chat) for each streamed page. `thread_live:` is the same
+/// view with only `rows[live_from..]`, plus `prefix_digest`, a hash of `rows[0..live_from]`.
+/// A client holding an earlier `thread:` view whose `thread_live:` reported the same
+/// `live_from` and digest rebuilds the full view exactly as its own `rows[0..live_from]`
+/// followed by these rows; any other answer means the earlier rows changed: read `thread:`.
+fn liveView(a: A, view: *V, rows: []const m.Row, from: usize) E!void {
+    var hasher = std.hash.Wyhash.init(0);
+    hashRows(&hasher, rows[0..from]);
+    try view.object.put(a, "live_from", .{ .integer = @intCast(from) });
+    try view.object.put(a, "prefix_digest", .{ .string = try std.fmt.allocPrint(a, "{x:0>16}", .{hasher.final()}) });
+}
+/// Every field of a row value, strings fed whole (byte-wise hashing costs ~10 ms on 5 MB).
+fn hashRows(hasher: *std.hash.Wyhash, item: anytype) void {
+    const T = @TypeOf(item);
+    switch (@typeInfo(T)) {
+        .pointer => |info| {
+            hasher.update(std.mem.asBytes(&item.len));
+            if (info.child == u8) hasher.update(item) else for (item) |v| hashRows(hasher, v);
+        },
+        .optional => if (item) |v| {
+            hasher.update(&.{1});
+            hashRows(hasher, v);
+        } else hasher.update(&.{0}),
+        .@"struct" => |info| inline for (info.fields) |field| hashRows(hasher, @field(item, field.name)),
+        .int, .bool => hasher.update(std.mem.asBytes(&item)),
+        else => @compileError("unsupported row field: " ++ @typeName(T)),
+    }
+}
+/// Start of the trailing rows that come from the live turn's overlay. Any split is exact (the
+/// digest covers everything before it); this one keeps the live view small.
+fn liveFrom(t: *const Thread, rows: []const m.Row) usize {
+    var from = rows.len;
+    while (from > 0) : (from -= 1) {
+        const id = rows[from - 1].id;
+        const overlay = for (t.overlay) |r| {
+            if (eq(r.id, id)) break true;
+        } else false;
+        if (!overlay) break;
+    }
+    return from;
 }
 /// Provider subagents in the transcript, as desktop's Agents panel collects them
 /// (`linkedChatsLayoutFor`): one per tool call (or OpenCode child session) where the latest row
@@ -1883,6 +2090,268 @@ fn steerDelivered(f: m.Followup) bool {
 fn validFollowup(f: m.Followup) bool {
     return f.id.len > 0 and f.turn_id.len > 0 and f.steer_id.len > 0 and f.next_turn_id.len > 0 and
         (eq(f.kind, "queue") or eq(f.kind, "steer") or eq(f.kind, "interrupt")) and
-        (eq(f.state, "pending") or eq(f.state, "sent_inline") or eq(f.state, "fallback_next_turn")) and
+        (eq(f.state, "pending") or eq(f.state, "sent_inline") or eq(f.state, "fallback_next_turn") or eq(f.state, "not_delivered")) and
         (eq(f.delivery, "unsent") or eq(f.delivery, "sending") or eq(f.delivery, "uncertain") or eq(f.delivery, "accepted"));
+}
+
+fn hasInFlightSend(state: *const h.State, i: usize, t: *const Thread) bool {
+    if (t.send != null or t.followup_dispatch) return true;
+    if (t.saved.followup) |f| if (eq(f.delivery, "sending")) return true;
+    for (state.chat.requests) |r| if (r.thread == i and (r.kind == .steer or r.kind == .start or r.kind == .upsert or r.kind == .register or r.kind == .create or r.kind == .append or r.kind == .commit)) return true;
+    return false;
+}
+
+fn nextFollowupId(tx: *h.Transaction, previous_id: []const u8, previous_steer_id: []const u8) E![]const u8 {
+    while (true) {
+        if (tx.state.next_id == std.math.maxInt(u64)) return error.ResourceLimit;
+        tx.state.next_id += 1;
+        const candidate = try std.fmt.allocPrint(tx.allocator(), "mobile-followup:{s}:{d}", .{ tx.state.config.session_nonce, tx.state.next_id });
+        if (!eq(candidate, previous_id) and !eq(candidate, previous_steer_id)) return candidate;
+    }
+}
+
+fn confirmSteerAccepted(tx: *h.Transaction, i: usize, intent_id: []const u8) E!void {
+    const t = &tx.state.chat.threads[i];
+    if (t.saved.followup) |*f| {
+        f.state = "sent_inline";
+        f.delivery = "accepted";
+        f.checking = false;
+        f.can_pull_back = false;
+        f.can_retry = false;
+        f.can_send_again = false;
+        f.can_dismiss = false;
+        f.@"error" = null;
+        t.followup_check = null;
+        if (intent_id.len > 0) operation(tx, intent_id, "succeeded", null);
+        try persist(tx, i);
+    }
+}
+
+fn isSteerRowFor(row: m.Row, steer_id: []const u8) bool {
+    if (steer_id.len == 0) return false;
+    if (!eq(row.role, "system") or !eq(row.author, "Steering current turn")) return false;
+    const mid = row.message_id orelse return false;
+    return std.mem.indexOf(u8, mid, steer_id) != null;
+}
+
+/// True when the contiguous committed transcript suffix `rows` covers the entire span of `turn_id`
+/// (its start boundary is present and not truncated off the oldest edge).
+fn rowsCoverTurn(a: A, rows: []const m.Row, turn_id: []const u8, user_message_id: ?[]const u8) E!bool {
+    if (rows.len == 0) return false;
+    const turn_prefix = try std.fmt.allocPrint(a, "turn:{s}:", .{turn_id});
+    const turn_user_id = try std.fmt.allocPrint(a, "turn:{s}:user", .{turn_id});
+    const mobile_user_id = try std.fmt.allocPrint(a, "{s}:user", .{turn_id});
+    const first_id = rows[0].message_id orelse rows[0].id;
+    const first_is_turn_output = std.mem.startsWith(u8, first_id, turn_prefix) and !eq(first_id, turn_user_id);
+    for (rows, 0..) |row, idx| {
+        const mid = row.message_id orelse row.id;
+        if (user_message_id) |uid| if (uid.len > 0 and eq(mid, uid)) return true;
+        if (eq(mid, turn_user_id) or eq(mid, mobile_user_id)) return true;
+        if (idx > 0 and !first_is_turn_output and std.mem.startsWith(u8, mid, turn_prefix)) return true;
+    }
+    return false;
+}
+
+/// Read-only evidence check for an unconfirmed follow-up. Never resends or mutates the host.
+fn receiveFollowupTail(tx: *h.Transaction, i: usize, request: Request, result: V) E!void {
+    const t = &tx.state.chat.threads[i];
+    const check = if (t.followup_check) |*ck| ck else {
+        if (request.intent.len > 0) operation(tx, request.intent, "succeeded", null);
+        return;
+    };
+    const f = if (t.saved.followup) |*fl| fl else {
+        t.followup_check = null;
+        if (request.intent.len > 0) operation(tx, request.intent, "succeeded", null);
+        return;
+    };
+    if (!eq(f.id, check.followup_id) or !eq(f.delivery, "uncertain")) {
+        t.followup_check = null;
+        if (request.intent.len > 0) operation(tx, request.intent, "succeeded", null);
+        return;
+    }
+    const status = p.s(result, "status");
+    if ((!activeStatus(status) and !terminal(status)) or p.get(result, "events") != .array) {
+        t.followup_check = null;
+        if (request.intent.len > 0) operation(tx, request.intent, "uncertain", err("invalid_tail"));
+        return;
+    }
+    if (!check.is_steer) {
+        // Next-turn follow-up exists on the host: confirm accepted.
+        f.delivery = "accepted";
+        f.checking = false;
+        f.can_pull_back = false;
+        f.can_retry = false;
+        f.can_send_again = false;
+        f.can_dismiss = false;
+        f.@"error" = null;
+        t.followup_check = null;
+        if (terminal(status)) {
+            t.saved.followup = null;
+            t.saved.followup_inputs = &.{};
+            t.saved.followup_settings = null;
+            t.reconcile = true;
+            if (!t.loading) try page(tx, i, false, "");
+        }
+        try persist(tx, i);
+        if (request.intent.len > 0) operation(tx, request.intent, "succeeded", null);
+        return;
+    }
+    if (p.s(result, "user_message_id").len > 0) check.user_message_id = p.s(result, "user_message_id");
+    if (p.uint(p.get(result, "committed_store_revision"))) |rev| check.committed_store_revision = rev;
+    if (p.uint(p.get(result, "events_compacted_before_seq"))) |before| if (before > 0) {
+        check.incomplete = true;
+    };
+    const before_seq = check.after_seq;
+    for (p.rows(p.get(result, "events"))) |event| {
+        const seq = p.uint(p.get(event, "seq")) orelse {
+            check.incomplete = true;
+            break;
+        };
+        if (seq <= check.after_seq) continue;
+        if (seq != check.after_seq + 1) {
+            check.incomplete = true;
+        } else {
+            check.after_seq = seq;
+        }
+        const kind = p.s(event, "kind");
+        if (eq(kind, "steer")) {
+            const decoded = h.parse(tx.allocator(), p.s(event, "payload_json")) catch |e| {
+                if (e == error.OutOfMemory) return e;
+                check.incomplete = true;
+                continue;
+            };
+            if (eq(f.steer_id, p.s(decoded, "steer_id"))) {
+                try confirmSteerAccepted(tx, i, request.intent);
+                return;
+            }
+        } else if (eq(kind, "completed") or eq(kind, "failed") or eq(kind, "aborted") or eq(kind, "interrupted")) {
+            if (!check.incomplete) check.saw_terminal_event = true;
+        }
+    }
+    if (p.yes(p.get(result, "has_more_events"))) {
+        if (!check.incomplete and check.after_seq > before_seq and check.pages < 100) {
+            check.pages += 1;
+            try call(tx, i, .followup_tail, "chat.turn.tail", .{ .turn_id = check.turn_id, .after_seq = check.after_seq, .wait_ms = @as(u32, 0), .max_bytes = tx.state.rpc.limits.max_response_bytes }, false, request.intent);
+            return;
+        }
+        t.followup_check = null;
+        if (request.intent.len > 0) operation(tx, request.intent, "succeeded", null);
+        return;
+    }
+    if (!terminal(status)) {
+        // Running or waiting turns stay uncertain.
+        t.followup_check = null;
+        if (request.intent.len > 0) operation(tx, request.intent, "succeeded", null);
+        return;
+    }
+    if (p.yes(p.get(result, "durability_pending"))) check.incomplete = true;
+    if (p.uint(p.get(result, "next_seq"))) |ns| if (ns > 0 and check.after_seq + 1 < ns) {
+        check.incomplete = true;
+    };
+    if (p.uint(p.get(result, "page_last_seq"))) |pls| if (pls > check.after_seq) {
+        check.incomplete = true;
+    };
+    if (check.incomplete or !check.saw_terminal_event) {
+        // Incomplete or compacted tail (or durable fallback with no events): never infer non-delivery.
+        t.followup_check = null;
+        if (request.intent.len > 0) operation(tx, request.intent, "succeeded", null);
+        return;
+    }
+    // Tail reached its terminal event from seq 0 without gaps or truncation; confirm absence in the committed transcript.
+    const limit = @min(@as(u32, 40), tx.state.rpc.limits.max_page_items);
+    try call(tx, i, .followup_page, "chat.message.list", .{ .workspace_id = t.workspace_id, .local_thread_id = t.id, .direction = "backward", .limit = limit, .cursor = @as(?[]const u8, null) }, false, request.intent);
+}
+
+fn receiveFollowupPage(tx: *h.Transaction, i: usize, request: Request, result: V) E!void {
+    const t = &tx.state.chat.threads[i];
+    const check = t.followup_check orelse {
+        if (request.intent.len > 0) operation(tx, request.intent, "succeeded", null);
+        return;
+    };
+    const f = if (t.saved.followup) |*fl| fl else {
+        t.followup_check = null;
+        if (request.intent.len > 0) operation(tx, request.intent, "succeeded", null);
+        return;
+    };
+    if (!eq(f.id, check.followup_id) or !eq(f.delivery, "uncertain")) {
+        t.followup_check = null;
+        if (request.intent.len > 0) operation(tx, request.intent, "succeeded", null);
+        return;
+    }
+    const source = if (request.kind == .followup_legacy) p.get(result, "thread") else result;
+    if (p.get(source, "messages") != .array) {
+        t.followup_check = null;
+        if (request.intent.len > 0) operation(tx, request.intent, "uncertain", err("invalid_transcript"));
+        return;
+    }
+    if (check.committed_store_revision) |committed_rev| {
+        if (p.uint(p.get(result, "store_revision"))) |page_rev| if (page_rev < committed_rev) {
+            t.followup_check = null;
+            if (request.intent.len > 0) operation(tx, request.intent, "succeeded", null);
+            return;
+        };
+    }
+    var page_rows: []const m.Row = &.{};
+    for (p.rows(p.get(source, "messages")), 0..) |item, index| {
+        const message = std.json.parseFromValueLeaky(store.Message, tx.allocator(), item, .{ .ignore_unknown_fields = true }) catch |e| return h.mapError(e);
+        const fallback_id = try std.fmt.allocPrint(tx.allocator(), "legacy:{s}:{d}", .{ t.id, message.sort_index + index });
+        const converted = try messageRow(tx.allocator(), message, fallback_id, "committed");
+        try add(m.Row, tx.allocator(), &page_rows, converted);
+    }
+    for (page_rows) |row| if (isSteerRowFor(row, f.steer_id)) {
+        try confirmSteerAccepted(tx, i, request.intent);
+        return;
+    };
+    for (t.rows) |row| if (isSteerRowFor(row, f.steer_id)) {
+        try confirmSteerAccepted(tx, i, request.intent);
+        return;
+    };
+    const has_older = request.kind != .followup_legacy and p.get(result, "next_cursor") != .null;
+    var covered = !has_older;
+    if (!covered) {
+        covered = try rowsCoverTurn(tx.allocator(), page_rows, check.turn_id, check.user_message_id);
+    }
+    if (!covered and t.rows.len > 0 and page_rows.len > 0) {
+        // If previously loaded pages are contiguous with this fresh page (share a committed row),
+        // their combined suffix also covers earlier turns loaded by the user.
+        var overlaps = false;
+        for (page_rows) |fresh| {
+            for (t.rows) |old| if (eq(old.id, fresh.id)) {
+                overlaps = true;
+                break;
+            };
+            if (overlaps) break;
+        }
+        if (overlaps) {
+            if (t.cursor == null) {
+                covered = true;
+            } else {
+                var combined: []const m.Row = &.{};
+                for (t.rows) |old| {
+                    var dup = false;
+                    for (page_rows) |fresh| if (eq(old.id, fresh.id)) {
+                        dup = true;
+                        break;
+                    };
+                    if (!dup) try add(m.Row, tx.allocator(), &combined, old);
+                }
+                for (page_rows) |fresh| try add(m.Row, tx.allocator(), &combined, fresh);
+                covered = try rowsCoverTurn(tx.allocator(), combined, check.turn_id, check.user_message_id);
+            }
+        }
+    }
+    t.followup_check = null;
+    if (covered) {
+        f.delivery = "unsent";
+        f.state = "not_delivered";
+        f.paused = true;
+        f.checking = false;
+        f.can_pull_back = true;
+        f.can_retry = false;
+        f.can_send_again = true;
+        f.can_dismiss = true;
+        f.@"error" = null;
+        try persist(tx, i);
+    }
+    if (request.intent.len > 0) operation(tx, request.intent, "succeeded", null);
 }

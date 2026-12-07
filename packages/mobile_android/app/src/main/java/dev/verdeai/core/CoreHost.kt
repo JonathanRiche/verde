@@ -9,7 +9,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.util.Base64
@@ -221,6 +224,43 @@ class CoreHost private constructor(
         } catch (_: Exception) { }
     }
 
+    /** Core thread only: per `thread:` selector, the rows a `thread_live:` answer may build on. */
+    private class LiveBase(val rows: List<JsonElement>, val from: Int, val digest: String)
+    private val liveBases = HashMap<String, LiveBase>()
+
+    /**
+     * A chat's `thread:` view without re-reading every loaded row on each streamed page: the core's
+     * `thread_live:` returns only the rows from `live_from` and a digest of the rows before it.
+     * When both match what the previous full read reported, those earlier rows are reused as is;
+     * otherwise this reads the full view. Either way the result equals a fresh `thread:` read.
+     */
+    private fun threadView(selector: String): JsonElement {
+        val liveSelector = "thread_live:" + selector.removePrefix(THREAD)
+        liveBases[selector]?.let { base ->
+            val live = read(liveSelector)
+            val data = liveData(live)
+            if (data != null && data.from == base.from && data.digest == base.digest) {
+                val view = JsonObject(data.view - "live_from" - "prefix_digest" + ("rows" to JsonArray(base.rows + data.rows)))
+                return JsonObject(live.jsonObject + ("data" to view))
+            }
+        }
+        val full = read(selector)
+        val data = liveData(read(liveSelector))
+        val rows = ((full as? JsonObject)?.get("data") as? JsonObject)?.get("rows") as? JsonArray
+        if (data != null && rows != null && data.from <= rows.size) liveBases[selector] = LiveBase(rows.subList(0, data.from), data.from, data.digest)
+        else liveBases.remove(selector)
+        return full
+    }
+
+    private class LiveData(val view: JsonObject, val rows: JsonArray, val from: Int, val digest: String)
+    private fun liveData(live: JsonElement): LiveData? {
+        val view = (live as? JsonObject)?.get("data") as? JsonObject ?: return null
+        val rows = view["rows"] as? JsonArray ?: return null
+        val from = (view["live_from"] as? JsonPrimitive)?.content?.toIntOrNull() ?: return null
+        val digest = (view["prefix_digest"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
+        return LiveData(view, rows, from, digest)
+    }
+
     private fun read(selector: String): JsonElement {
         val trace = traceMetadata != null
         val started = System.nanoTime()
@@ -230,6 +270,7 @@ class CoreHost private constructor(
         if (trace) {
             val kind = when {
                 selector.startsWith("thread:") -> "thread"
+                selector.startsWith("thread_live:") -> "thread_live"
                 selector.startsWith("composer:") -> "composer"
                 selector in setOf("hosts", "operations", "home", "workspaces", "attention", "manage") -> selector
                 else -> "utility"
@@ -277,7 +318,7 @@ class CoreHost private constructor(
                 val updated = mutableViews.value.toMutableMap()
                 effect.scopes.forEach {
                     queries++
-                    val snapshot = read(it)
+                    val snapshot = if (it.startsWith(THREAD)) threadView(it) else read(it)
                     updated[it] = snapshot
                     when (it) {
                         "hosts" -> {
@@ -285,6 +326,7 @@ class CoreHost private constructor(
                             if (hosts.data?.items?.any { host -> host.auth_state == "signing_out" || host.auth_state == "signed_out" } == true) {
                                 // A core-driven wipe also retires any platform-cached projections.
                                 updated.clear()
+                                liveBases.clear()
                                 updated[it] = snapshot
                                 executor.files.clear()
                                 mutableHome.value = null
@@ -364,6 +406,7 @@ class CoreHost private constructor(
     }
 
     companion object {
+        private const val THREAD = "thread:"
         suspend fun create(config: Config, executor: EffectExecutor, core: CoreBridge = JniCoreBridge,
             terminals: TerminalBridge = JniTerminalBridge, traceMetadata: ((String) -> Unit)? = null): CoreHost {
             val dispatcher = Executors.newSingleThreadExecutor { r -> Thread(r, "verde-core") }.asCoroutineDispatcher()

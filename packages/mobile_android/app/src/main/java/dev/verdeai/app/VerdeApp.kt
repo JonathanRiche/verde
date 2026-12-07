@@ -77,6 +77,9 @@ internal object Routes {
         "file/${Uri.encode(ws)}/${citation.line ?: 0UL}/${citation.end_line ?: 0UL}/${Uri.encode(citation.path)}"
 }
 
+/** One companion's full screen, over wherever you are (Back returns there); repeat opens don't stack. */
+internal fun androidx.navigation.NavController.openCompanion(id: String) = navigate(Routes.companion(id)) { launchSingleTop = true }
+
 private val TABS = listOf(Routes.COMPANIONS, Routes.HOME, Routes.WORKSPACES, Routes.HOSTS)
 
 /**
@@ -346,7 +349,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         LaunchedEffect(companionState.available) { if (companionState.available) { companion.refreshCrewIndex(); companion.refreshNeedsYou(null) } }
         CompanionsTabScreen(companionState, companionCards(companionState, companionNow, browseState.workspaces?.items.orEmpty(), companionOnline,
             crewIndex, needsCards),
-            onOpen = { id -> nav.navigate(Routes.companion(id)) }, onNew = { companionCreating = true }, onSettings = { companionEditing = true },
+            onOpen = { id -> nav.openCompanion(id) }, onNew = { companionCreating = true }, onSettings = { companionEditing = true },
             onRetry = companion::refresh)
     }
     val companionScreen: @Composable (String) -> Unit = { id ->
@@ -440,9 +443,16 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     val headerState = if (headerShown) CompanionDockState(companionName, companionCharacter, companionPoseNow, companionNow.pulse.needsYou,
         companionNow.isWorking, bubbleChip, bubbleTalk, bubbleLive, opened = companionOpen,
         onToggle = { companionSettings = false; companionOpen = !companionOpen }, failed = companionNow.failed) else null
+    // The sidebar row opens the shown (active) companion's full-screen chat, as Companions > name does.
+    val onActiveCompanionScreen = route == Routes.COMPANION && companionActive != null && entry?.arguments?.getString("id") == companionActive.id
     val dockState = if (dockShown) CompanionDockState(companionName, companionCharacter, companionPoseNow, companionNow.pulse.needsYou,
-        companionNow.isWorking, bubbleChip, bubbleTalk, bubbleLive, opened = companionOpen,
-        onToggle = { companionSettings = false; companionOpen = !companionOpen }, failed = companionNow.failed) else null
+        companionNow.isWorking, bubbleChip, bubbleTalk, bubbleLive, opened = companionOpen || onActiveCompanionScreen,
+        onToggle = { companionSettings = false; companionOpen = !companionOpen }, failed = companionNow.failed,
+        onOpenChat = companionActive?.let { a -> {
+            nav.openCompanion(a.id)
+            scope.launch { drawer.close() }
+            Unit
+        } }) else null
     // A6-2: when no control has focus (a tap on the transcript, a closed dialog), the shell itself
     // holds it, so a stray Space or Enter does nothing instead of giving the first control (Back,
     // the drawer button) focus and pressing it. Tab still moves on to the first control.

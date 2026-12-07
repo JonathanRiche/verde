@@ -203,6 +203,9 @@ data class ChatFollowup(
     val `paused`: Boolean = false,
     val `can_retry`: Boolean = false,
     val `can_pull_back`: Boolean = true,
+    val `can_dismiss`: Boolean = false,
+    val `can_send_again`: Boolean = false,
+    val `checking`: Boolean = false,
     val `error`: LocalError? = null,
 )
 
@@ -894,6 +897,31 @@ data class EventFollowupRetry(
     val `workspace_id`: String,
     val `thread_id`: String,
     val `followup_id`: String,
+) : Event()
+
+@Serializable
+@SerialName("followup_send_again")
+data class EventFollowupSendAgain(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `workspace_id`: String,
+    val `thread_id`: String,
+    val `followup_id`: String,
+) : Event()
+
+@Serializable
+@SerialName("followup_dismiss")
+data class EventFollowupDismiss(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `workspace_id`: String,
+    val `thread_id`: String,
+    val `followup_id`: String,
+    val `restore_to_draft`: Boolean = false,
 ) : Event()
 
 @Serializable

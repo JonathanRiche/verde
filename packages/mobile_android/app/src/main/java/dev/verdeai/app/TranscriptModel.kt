@@ -27,6 +27,24 @@ internal fun chatSelector(prefix: String, workspaceId: String, threadId: String)
 }
 private const val HEX = "0123456789ABCDEF"
 
+private fun decodeThread(value: JsonElement?): ChatThreadView? = value?.let {
+    try { CoreJson.decodeFromJsonElement<ThreadQuery>(it).data } catch (_: Exception) { null }
+}
+private fun decodeComposer(value: JsonElement?): ChatComposerView? = value?.let {
+    try { CoreJson.decodeFromJsonElement<ComposerQuery>(it).data } catch (_: Exception) { null }
+}
+
+/**
+ * A chat's `thread:` / `composer:` projections as the core re-announces them, decoded off the
+ * core thread and conflated: a slow decode skips to the newest view rather than queueing. Live
+ * reply text reaches the screen through here once per applied tail page.
+ */
+internal fun threadViews(views: Flow<Map<String, JsonElement>>, threadSelector: String, composerSelector: String): Flow<Pair<ChatThreadView?, ChatComposerView?>> =
+    views.map { it[threadSelector] to it[composerSelector] }.distinctUntilChanged()
+        .map { (thread, composer) -> decodeThread(thread) to decodeComposer(composer) }
+        .flowOn(Dispatchers.Default)
+        .conflate()
+
 /**
  * Which on-screen surface currently owns the core's single `focus` slot. A screen only clears
  * focus it still owns, so a late unfocus from a screen being left never clobbers the next one.
@@ -102,10 +120,7 @@ internal class TranscriptModel(
         core = host
         connected.value = host
         launch {
-            host.views.map { it[threadSelector] to it[composerSelector] }.distinctUntilChanged()
-                .map { (thread, composer) -> decodeThread(thread) to decodeComposer(composer) }
-                .flowOn(Dispatchers.Default)
-                .conflate()
+            threadViews(host.views, threadSelector, composerSelector)
                 .collect { (thread, composer) ->
                     mutableState.update { it.copy(thread=thread, composer=composer) }
                 }
@@ -160,13 +175,6 @@ internal class TranscriptModel(
         val id = focusIntent ?: return null
         val op = query?.data?.items?.find { it.intent_id == id } ?: return null
         return if (op.state == "failed") op.error?.code ?: "failed" else null
-    }
-
-    private fun decodeThread(value: JsonElement?): ChatThreadView? = value?.let {
-        try { CoreJson.decodeFromJsonElement<ThreadQuery>(it).data } catch (_: Exception) { null }
-    }
-    private fun decodeComposer(value: JsonElement?): ChatComposerView? = value?.let {
-        try { CoreJson.decodeFromJsonElement<ComposerQuery>(it).data } catch (_: Exception) { null }
     }
 
     private suspend fun sendFocus(host: CoreHost) {

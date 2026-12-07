@@ -2,6 +2,9 @@ import SwiftUI
 import PhotosUI
 import UniformTypeIdentifiers
 import AVFoundation
+#if canImport(UIKit)
+import UIKit
+#endif
 
 func composerChoiceLabel(_ choices: [ChatChoice], value: String?) -> String {
     choices.first { $0.id == (value ?? "") }?.label
@@ -475,15 +478,7 @@ struct ChatComposer: View {
     /// Follow-up, notice, slash/mention suggestions and attachments (both layouts).
     @ViewBuilder private var extras: some View {
             if let followup = model.view?.followup, visibleFollowup(followup) {
-                VStack(alignment: .leading) {
-                    Text("\(followup.kind.capitalized) · \(followup.state)").font(.caption.bold())
-                    Text(followup.text).lineLimit(3) .font(VerdeTheme.ui(12))
-                    HStack {
-                        if followup.can_retry { Button("Retry") { model.followup("retry", followup) } }
-                        if followup.can_pull_back { Button("Pull back") { model.followup("pull", followup) } }
-                        Button("Remove") { model.followup("cancel", followup) }
-                    }.disabled(model.busy)
-                }.accessibilityIdentifier("composer-followup")
+                FollowupBanner(followup: followup, model: model, sendPending: model.view?.send_operation?.state == "pending")
             }
             if let progress = model.attachProgress {
                 HStack(spacing: 6) {
@@ -1473,4 +1468,119 @@ func composerVerticalPlan(available: CGFloat, controls: CGFloat, hint: CGFloat, 
         return ComposerVerticalPlan(field: field, suggestions: min(198, max(0, room - field)))
     }
     return ComposerVerticalPlan(field: min(room, max(minimumField, available * 0.4)), suggestions: 0)
+}
+
+private struct FollowupBanner: View {
+    let followup: ChatFollowup
+    @ObservedObject var model: ComposerModel
+    let sendPending: Bool
+    @State private var confirmDismiss = false
+
+    private var statusLabel: String {
+        if followup.state == "not_delivered" && followup.delivery == "unsent" { return "Not delivered" }
+        switch followup.delivery {
+        case "uncertain": return "Unconfirmed"
+        case "sending": return "Sending"
+        case "accepted": return "Delivered"
+        default: return "Not sent"
+        }
+    }
+
+    private var title: String {
+        if followup.state == "sent_inline" { return "Steer delivered" }
+        if followup.state == "not_delivered" {
+            return followup.kind == "steer" ? "Steer not delivered" : "Follow-up not delivered"
+        }
+        if followup.state == "fallback_next_turn" || followup.kind == "queue" { return "Queued follow-up" }
+        return "Steer follow-up"
+    }
+
+    private var hint: String {
+        if followup.delivery == "uncertain" {
+            return followup.checking
+                ? "Checking recorded delivery…"
+                : "Delivery is unconfirmed. Check delivery to inspect the reply, or dismiss this card locally."
+        }
+        if followup.delivery == "sending" { return "Sending follow-up…" }
+        if followup.state == "not_delivered" && followup.delivery == "unsent" {
+            return "Not delivered to the agent. Send again, edit in draft, or dismiss."
+        }
+        if followup.paused && followup.delivery == "unsent" { return "Paused after a reconnect. Retry to send it." }
+        if followup.kind == "interrupt" { return "Stopping the current reply to continue with this…" }
+        return followup.state == "fallback_next_turn"
+            ? "Steering unavailable. Queued for the next turn."
+            : "Queued. Sends after the current reply."
+    }
+
+    var body: some View {
+        let sendBusy = model.busy || sendPending
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title).font(.caption.bold())
+                Spacer()
+                Text(statusLabel).font(.caption2).foregroundStyle(VerdeTheme.muted)
+            }
+            if !followup.text.isEmpty {
+                Text(followup.text).lineLimit(4).font(VerdeTheme.ui(12)).textSelection(.enabled)
+            }
+            Text(hint).font(.caption2).foregroundStyle(VerdeTheme.muted)
+            if followup.delivery == "uncertain" {
+                Text("This message may or may not have reached the agent. Check delivery reads recorded history only and never resends.")
+                    .font(.caption2).foregroundStyle(VerdeTheme.muted)
+            }
+            HStack(spacing: 12) {
+                if followup.delivery == "uncertain" {
+                    if followup.can_retry || followup.checking {
+                        Button(followup.checking ? "Checking…" : "Check delivery") { model.followup("retry", followup) }
+                            .disabled(model.busy || followup.checking || !followup.can_retry)
+                    }
+                    if !followup.text.isEmpty {
+                        Button("Copy text") {
+                            #if canImport(UIKit)
+                            UIPasteboard.general.string = followup.text
+                            #endif
+                        }
+                    }
+                    if followup.can_dismiss {
+                        Button("Dismiss") { confirmDismiss = true }.disabled(model.busy)
+                    }
+                } else if followup.delivery == "unsent" && followup.state == "not_delivered" {
+                    if followup.can_send_again {
+                        Button("Send again") { model.followup("send_again", followup) }.disabled(sendBusy)
+                    }
+                    if followup.can_pull_back {
+                        Button("Edit") { model.followup("pull", followup) }.disabled(sendBusy)
+                    }
+                    if !followup.text.isEmpty {
+                        Button("Copy text") {
+                            #if canImport(UIKit)
+                            UIPasteboard.general.string = followup.text
+                            #endif
+                        }
+                    }
+                    if followup.can_dismiss {
+                        Button("Dismiss") { model.followup("dismiss", followup) }.disabled(model.busy)
+                    }
+                } else if followup.delivery == "unsent" {
+                    if followup.can_pull_back {
+                        Button("Pull back") { model.followup("pull", followup) }.disabled(sendBusy)
+                        Button("Remove") { model.followup("cancel", followup) }.disabled(sendBusy)
+                    }
+                    if followup.can_retry {
+                        Button("Retry") { model.followup("retry", followup) }.disabled(sendBusy)
+                    }
+                }
+            }.font(.caption)
+        }
+        .accessibilityIdentifier("composer-followup")
+        .alert("Dismiss unconfirmed follow-up?", isPresented: $confirmDismiss) {
+            if !followup.text.isEmpty || !followup.attachments.isEmpty {
+                Button("Put in draft") { model.followup("dismiss_draft", followup) }
+            }
+            Button("Dismiss", role: .destructive) { model.followup("dismiss", followup) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This message may or may not have reached the agent. Dismissing only removes it from this phone and doesn't resend anything.")
+        }
+    }
 }

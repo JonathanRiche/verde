@@ -1218,3 +1218,791 @@ test "reaction emoji rules" {
     try expect(chat.isReactionEmoji("\u{1F1EB}\u{1F1F7}")); // flag
     try expect(!chat.isReactionEmoji("") and !chat.isReactionEmoji("ok") and !chat.isReactionEmoji("\u{1F44D}\u{1F44D}") and !chat.isReactionEmoji("\u{1F44D} "));
 }
+
+// ---- Live reply smoothness: synthetic delta streams through the real tail loop ----
+
+/// Set to print the stream bench numbers (simulated ms; `large` is measured wall time).
+const print_stream_bench = false;
+
+/// One synthetic assistant stream: `count` deltas of 5–40 bytes at 20–60 per second.
+const Stream = struct {
+    at: []i64,
+    text: [][]const u8,
+    full: []const u8,
+    fn init(a: std.mem.Allocator, seed: u64, count: usize, start: i64) !Stream {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const r = prng.random();
+        const at = try a.alloc(i64, count);
+        const text = try a.alloc([]const u8, count);
+        var full: std.ArrayList(u8) = .empty;
+        var now = start;
+        for (0..count) |i| {
+            now += r.intRangeAtMost(i64, 17, 50);
+            at[i] = now;
+            const piece = try a.alloc(u8, r.intRangeAtMost(usize, 5, 40));
+            for (piece) |*c| c.* = "abcdefghij klmnopqrstu vwxyz,."[r.uintLessThan(usize, 30)];
+            text[i] = piece;
+            try full.appendSlice(a, piece);
+        }
+        return .{ .at = at, .text = text, .full = full.items };
+    }
+};
+
+const StreamStats = struct {
+    first_visible_ms: i64 = 0,
+    gaps: std.ArrayList(i64) = .empty,
+    lags: std.ArrayList(i64) = .empty,
+    pages: usize = 0,
+    /// `thread:` announcements: each is a whole-transcript re-read on the phone.
+    reads: usize = 0,
+    /// `home` (with workspaces, attention, manage) announcements while no chat has focus.
+    shared: usize = 0,
+    final: []const u8 = "",
+    fn pct(a: std.mem.Allocator, values: []const i64, q: usize) !i64 {
+        const sorted = try a.dupe(i64, values);
+        std.mem.sort(i64, sorted, {}, std.sort.asc(i64));
+        return sorted[@min(sorted.len - 1, (sorted.len * q) / 100)];
+    }
+    fn print(s: *StreamStats, a: std.mem.Allocator, label: []const u8) !void {
+        if (!print_stream_bench) return;
+        std.debug.print("stream-bench {s}: first_visible_ms={d} pages={d} thread_reads={d} home_reads={d} gap_ms p50={d} p95={d} max={d} delta_lag_ms p50={d} p95={d} max={d}\n", .{
+            label,                         s.first_visible_ms,           s.pages,                       s.reads,                      s.shared,
+            try pct(a, s.gaps.items, 50),  try pct(a, s.gaps.items, 95), try pct(a, s.gaps.items, 100), try pct(a, s.lags.items, 50), try pct(a, s.lags.items, 95),
+            try pct(a, s.lags.items, 100),
+        });
+    }
+};
+
+fn scopeReads(batch: V, prefix: []const u8) usize {
+    var n: usize = 0;
+    for (p.rows(p.get(batch, "effects"))) |effect| if (h.eq(p.s(effect, "type"), "state_changed")) {
+        for (p.rows(p.get(effect, "scopes"))) |scope| n += @intFromBool(scope == .string and std.mem.startsWith(u8, scope.string, prefix));
+    };
+    return n;
+}
+fn tally(stats: *StreamStats, batch: V) void {
+    stats.reads += scopeReads(batch, "thread:");
+    stats.shared += scopeReads(batch, "home");
+}
+
+/// Plays [stream] to the core through simulated long-poll `chat.turn.tail` round trips
+/// (`one_way_ms` each way; the daemon parks until the next delta). With `drop_at`, the tail in
+/// flight when that delta is due fails as a network reset and the daemon replays from 3 seqs
+/// before the core's cursor, as a resumed tail can. Returns when the turn completes.
+fn playStream(f: *Fixture, s: Stream, one_way_ms: i64, drop_at: ?usize) !StreamStats {
+    var stats: StreamStats = .{};
+    var last_effect: []const u8 = "";
+    var sent_at: i64 = f.now;
+    var shown: usize = 0;
+    var last_shown_at: i64 = 0;
+    var dropped = false;
+    const done_at = s.at[s.at.len - 1] + 5;
+    while (true) {
+        const t = &f.host.state.chat.threads[0];
+        const call = f.find("chat.turn.tail") catch {
+            // No tail in flight: the core is pacing its next one.
+            try expect(t.retry_at != std.math.maxInt(i64));
+            f.now = @max(f.now, t.retry_at);
+            const timer = for (f.host.state.pending) |pending| {
+                if (pending.kind == .timer and h.eq(pending.purpose, "chat_retry")) break pending;
+            } else return error.MissingTimer;
+            tally(&stats, try f.event("timer_fired", .{ .timer_id = timer.id, .generation = try std.fmt.allocPrint(f.a(), "{d}", .{timer.generation}) }));
+            continue;
+        };
+        if (!h.eq(call.effect_id, last_effect)) {
+            last_effect = try f.a().dupe(u8, call.effect_id);
+            sent_at = f.now;
+        }
+        const after: usize = @intCast(p.uint(p.get(try f.params("chat.turn.tail"), "after_seq")).?);
+        const arrive = sent_at + one_way_ms;
+        // The daemon answers at once when it has news, else parks until the next delta.
+        const answer = if (after < s.at.len) @max(arrive, s.at[after]) else @max(arrive, done_at);
+        if (drop_at) |k| if (!dropped and after <= k and answer >= s.at[k]) {
+            dropped = true;
+            f.now = @max(f.now, answer);
+            const effect = call.effect_id;
+            _ = try f.event("http_response", .{ .effect_id = effect, .generation = try std.fmt.allocPrint(f.a(), "{d}", .{f.host.state.generation}), .status = @as(?u16, null), .headers = .{}, .body_base64 = @as(?[]const u8, null), .@"error" = .{ .kind = "network", .code = "reset" } });
+            continue;
+        };
+        var events: std.ArrayList(V) = .empty;
+        const from = if (dropped and after >= 3) after - 3 else after;
+        var i = from;
+        while (i < s.at.len and s.at[i] <= answer) : (i += 1) {
+            try events.append(f.a(), try f.value(.{ .seq = i + 1, .kind = "assistant_delta", .payload_json = try h.encode(f.a(), .{ .text = s.text[i] }) }));
+        }
+        const finished = i == s.at.len and answer >= done_at;
+        if (finished) try events.append(f.a(), try f.value(.{ .seq = s.at.len + 1, .kind = "completed", .payload_json = "{}" }));
+        f.now = @max(f.now, answer + one_way_ms);
+        tally(&stats, try f.response("chat.turn.tail", try f.value(.{ .status = if (finished) "completed" else "running", .events = events.items, .has_more_events = false, .result_reply_text = if (finished) s.full else null }), null));
+        stats.pages += 1;
+        const overlay = f.host.state.chat.threads[0].overlay;
+        var body: []const u8 = "";
+        for (overlay) |r| if (h.eq(r.role, "assistant")) {
+            body = r.body;
+        };
+        if (body.len > shown) {
+            // Every delta now on screen became visible at this commit.
+            var consumed: usize = 0;
+            for (s.text, 0..) |piece, d| {
+                if (consumed >= shown and consumed + piece.len <= body.len) try stats.lags.append(f.a(), f.now - s.at[d]);
+                consumed += piece.len;
+            }
+            if (shown == 0) stats.first_visible_ms = f.now - s.at[0] else try stats.gaps.append(f.a(), f.now - last_shown_at);
+            shown = body.len;
+            last_shown_at = f.now;
+        }
+        if (finished) {
+            stats.final = try f.a().dupe(u8, body);
+            return stats;
+        }
+    }
+}
+
+test "live reply streams smoothly: short reply over a 40 ms round trip" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    try f.seedTurn();
+    const s = try Stream.init(f.a(), 7, 120, f.now + 300);
+    var stats = try playStream(&f, s, 20, null);
+    try stats.print(f.a(), "short rtt=40");
+    try eql(s.full, stats.final);
+    // Text lands within ~one pace + round trip of each delta, and each page is one re-read.
+    try expect(try StreamStats.pct(f.a(), stats.gaps.items, 95) <= 100);
+    try expect(try StreamStats.pct(f.a(), stats.lags.items, 95) <= 120);
+    try expect(stats.reads <= stats.pages + 4);
+}
+
+test "live reply streams smoothly: LAN round trip" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    try f.seedTurn();
+    const s = try Stream.init(f.a(), 11, 120, f.now + 300);
+    var stats = try playStream(&f, s, 2, null);
+    try stats.print(f.a(), "short rtt=4");
+    try eql(s.full, stats.final);
+    // A fast link is still paced: several deltas per page, not one request per token.
+    try expect(stats.pages * 2 < s.at.len * 3 / 2 and try StreamStats.pct(f.a(), stats.gaps.items, 50) >= 40);
+    try expect(stats.reads <= stats.pages + 4);
+}
+
+test "live reply survives a mid-stream tail reset and replayed events without loss or duplication" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    try f.seedTurn();
+    const s = try Stream.init(f.a(), 23, 120, f.now + 300);
+    var stats = try playStream(&f, s, 20, 60);
+    try stats.print(f.a(), "reconnect rtt=40");
+    try eql(s.full, stats.final);
+    try expect(f.host.state.chat.threads[0].after_seq == s.at.len + 1);
+}
+
+test "a watched companion thread streams without re-sending the shared projections every page" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    _ = try f.intent("chat_watch", .{ .on = true });
+    try focusAway(&f);
+    // No chat has focus (Home with the companion bubble): the reply still streams.
+    _ = try f.event("focus", .{ .intent_id = "unfocus", .workspace_id = @as(?[]const u8, null), .thread_id = @as(?[]const u8, null), .terminal_id = @as(?[]const u8, null) });
+    try daemonTurn(&f, "ask-turn");
+    const s = try Stream.init(f.a(), 31, 120, f.now + 300);
+    var stats = try playStream(&f, s, 20, null);
+    try stats.print(f.a(), "watched rtt=40");
+    try eql(s.full, stats.final);
+    // Home's age buckets still tick, about once a second rather than once per page.
+    const seconds: usize = @intCast(@divFloor(s.at[s.at.len - 1] - s.at[0], 1000) + 2);
+    try expect(stats.shared <= seconds + 2 and stats.pages > 3 * seconds);
+}
+
+test "an idle live tail never spins: an empty answer waits the idle pause before asking again" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    try f.seedTurn();
+    try f.tail(.{ .status = "running", .events = .{.{ .seq = 1, .kind = "assistant_delta", .payload_json = "{\"text\":\"Hi\"}" }} });
+    try f.tick(50);
+    // The park expired with nothing new.
+    try f.tail(.{ .status = "running", .events = .{} });
+    try std.testing.expectError(error.MissingRequest, f.find("chat.turn.tail"));
+    try expect(f.host.state.chat.threads[0].retry_at == f.now + 160);
+    // A second empty answer in a row still waits; the timer is armed once for that deadline.
+    var timers: usize = 0;
+    for (f.host.state.pending) |pending| if (pending.kind == .timer and h.eq(pending.purpose, "chat_retry")) {
+        timers += 1;
+        try expect(pending.deadline == f.now + 160);
+    };
+    try expect(timers == 1);
+    try f.tick(160);
+    _ = try f.find("chat.turn.tail");
+}
+
+test "one thread's short tail pace does not strand another thread's later retry" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    try f.seedTurn();
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        var other = tx.state.chat.threads[0];
+        other.id = "other-thread";
+        other.focused = false;
+        other.retry_at = f.now + 1000;
+        tx.state.chat.threads = try std.mem.concat(tx.allocator(), chat.Thread, &.{ tx.state.chat.threads, &.{other} });
+        _ = try tx.commit(&f.host, f.a());
+    }
+    try f.tail(.{ .status = "running", .events = .{.{ .seq = 1, .kind = "assistant_delta", .payload_json = "{\"text\":\"Hi\"}" }} });
+    try f.tick(50);
+    _ = try f.find("chat.turn.tail");
+    // The shared timer moved on to the other thread's retry rather than being dropped.
+    var armed = false;
+    for (f.host.state.pending) |pending| if (pending.kind == .timer and h.eq(pending.purpose, "chat_retry")) {
+        armed = pending.deadline == f.host.state.chat.threads[1].retry_at;
+    };
+    try expect(armed);
+}
+
+fn elapsedMs(from: std.Io.Timestamp) f64 {
+    return @as(f64, @floatFromInt(from.durationTo(std.Io.Clock.awake.now(std.testing.io)).toNanoseconds())) / 1e6;
+}
+
+/// Per-page core cost of a live reply on a big loaded transcript: `count` saved rows of
+/// `row_bytes` each plus one 2.6 MB and one 1 MB tool row (as real threads reach).
+const LargeCost = struct { handle_ms: f64, idle_ms: f64, query_ms: f64, query_bytes: usize, live_ms: f64, live_bytes: usize, view_bytes: usize, pace_ms: i64 };
+fn largeCost(f: *Fixture, count: usize, row_bytes: usize, tools: bool) !LargeCost {
+    try f.open();
+    var view_bytes: usize = 0;
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        const a = tx.allocator();
+        const rows = try a.alloc(m.Row, count + @as(usize, if (tools) 2 else 0));
+        const prose = try a.alloc(u8, row_bytes);
+        for (prose, 0..) |*c, i| c.* = "Lorem ipsum dolor sit amet, consectetur.\n"[i % 41];
+        for (rows[0..count], 0..) |*r, i| r.* = .{ .id = try std.fmt.allocPrint(a, "big-{d}", .{i}), .role = if (i % 2 == 0) "user" else "assistant", .body = try a.dupe(u8, prose) };
+        if (tools) for ([_]usize{ 2600 * 1024, 1024 * 1024 }, 0..) |size, j| {
+            const out = try a.alloc(u8, size);
+            for (out, 0..) |*c, i| c.* = if (i % 80 == 79) '\n' else 'x';
+            // As a saved tool row: the output is in the body and parsed out again into `tool`.
+            rows[count + j] = .{ .id = try std.fmt.allocPrint(a, "big-tool-{d}", .{j}), .role = "system", .author = "Bash", .kind = "tool", .body = out, .tool = .{ .id = try std.fmt.allocPrint(a, "call-{d}", .{j}), .kind = "execute", .status = "completed", .output = try a.dupe(u8, out) } };
+        };
+        for (rows) |r| view_bytes += r.body.len + if (r.tool) |tool| (if (tool.output) |o| o.len else 0) else 0;
+        tx.state.chat.threads[0].rows = rows;
+        _ = try tx.commit(&f.host, f.a());
+    }
+    try f.seedTurn();
+    try f.tail(.{ .status = "running", .events = .{.{ .seq = 1, .kind = "assistant_delta", .payload_json = "{\"text\":\"word \"}" }}, .has_more_events = false });
+    var handle: f64 = 0;
+    var idle: f64 = 0;
+    const pages: usize = 20;
+    for (0..pages) |i| {
+        // The pacing timer alone (no state change): the clone-per-event floor.
+        var started = std.Io.Clock.awake.now(std.testing.io);
+        try f.tick(@max(0, f.host.state.chat.threads[0].retry_at - f.now));
+        idle += elapsedMs(started);
+        started = std.Io.Clock.awake.now(std.testing.io);
+        try f.tail(.{ .status = "running", .events = .{.{ .seq = i + 2, .kind = "assistant_delta", .payload_json = "{\"text\":\"word \"}" }}, .has_more_events = false });
+        handle += elapsedMs(started);
+    }
+    var started = std.Io.Clock.awake.now(std.testing.io);
+    const view = try f.host.query(try chat.selectorFor(f.a(), "thread", ws, thread), f.a());
+    const query_ms = elapsedMs(started);
+    started = std.Io.Clock.awake.now(std.testing.io);
+    const live = try f.host.query(try chat.selectorFor(f.a(), "thread_live", ws, thread), f.a());
+    const live_ms = elapsedMs(started);
+    const t = f.host.state.chat.threads[0];
+    var words: usize = 0;
+    for (f.host.state.chat.threads[0].overlay) |r| if (h.eq(r.role, "assistant")) {
+        words += std.mem.count(u8, r.body, "word ");
+    };
+    try expect(words == pages + 1);
+    const n: f64 = @floatFromInt(pages);
+    return .{ .handle_ms = handle / n, .idle_ms = idle / n, .query_ms = query_ms, .query_bytes = view.len, .live_ms = live_ms, .live_bytes = live.len, .view_bytes = view_bytes, .pace_ms = t.retry_at - t.tail_sent_ms };
+}
+
+test "live reply cost on large transcripts stays bounded: small live view, paced by size" {
+    // A short chat, then ~9 MB and ~11 MB of loaded rows (a `thread:` view is capped near 12 MB).
+    inline for (.{ .{ 40, 1400, false }, .{ 1000, 1400, true }, .{ 1000, 3800, true } }) |shape| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        const c = try largeCost(&f, shape[0], shape[1], shape[2]);
+        if (print_stream_bench) std.debug.print("stream-bench cost rows={d} body_bytes={d}: page_handle_ms={d:.2} timer_handle_ms={d:.2} thread_query_ms={d:.2} thread_query_bytes={d} live_query_ms={d:.2} live_query_bytes={d} pace_ms={d}\n", .{ f.host.state.chat.threads[0].rows.len, c.view_bytes, c.handle_ms, c.idle_ms, c.query_ms, c.query_bytes, c.live_ms, c.live_bytes, c.pace_ms });
+        // The streamed page re-sends the live rows only, and pages space out with size.
+        try expect(c.live_bytes < 64 * 1024);
+        try expect(c.pace_ms == @max(50, @as(i64, @intCast(c.view_bytes / 25_000))));
+    }
+}
+
+/// What a platform does with `thread_live:`: its earlier full rows up to `live_from`, then the
+/// live rows; null when the digest or split moved (read `thread:` again).
+fn mergeLive(f: *Fixture, base: V, base_live: V, live: V) !?V {
+    const a = f.a();
+    const from: usize = @intCast(p.uint(p.get(p.get(live, "data"), "live_from")).?);
+    if (from != p.uint(p.get(p.get(base_live, "data"), "live_from")).? or
+        !h.eq(p.s(p.get(live, "data"), "prefix_digest"), p.s(p.get(base_live, "data"), "prefix_digest"))) return null;
+    var data = try h.parse(a, try h.encode(a, p.get(live, "data")));
+    _ = data.object.orderedRemove("live_from");
+    _ = data.object.orderedRemove("prefix_digest");
+    var rows = std.json.Array.init(a);
+    try rows.appendSlice(p.rows(p.get(p.get(base, "data"), "rows"))[0..from]);
+    try rows.appendSlice(p.rows(p.get(data, "rows")));
+    try data.object.put(a, "rows", .{ .array = rows });
+    var out = try h.parse(a, try h.encode(a, live));
+    try out.object.put(a, "data", data);
+    return out;
+}
+
+test "thread_live rebuilds the exact thread view while streaming, and refuses once saved rows change" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    try f.seedTurn();
+    const base = try f.query("thread");
+    const base_live = try f.query("thread_live");
+    try f.tail(.{ .status = "running", .user_prompt = "Go", .user_message_id = "u1", .events = .{.{ .seq = 1, .kind = "assistant_delta", .payload_json = "{\"text\":\"Hel\"}" }} });
+    for (0..3) |i| {
+        if (i > 0) {
+            try f.tick(50);
+            try f.tail(.{ .status = "running", .user_prompt = "Go", .user_message_id = "u1", .events = .{.{ .seq = i + 1, .kind = "assistant_delta", .payload_json = "{\"text\":\"lo\"}" }} });
+        }
+        const live = try f.query("thread_live");
+        // Only the turn's rows travel.
+        try expect(p.rows(p.get(p.get(live, "data"), "rows")).len == 2);
+        const merged = (try mergeLive(&f, base, base_live, live)).?;
+        try eql(try h.encode(f.a(), try f.query("thread")), try h.encode(f.a(), merged));
+    }
+    // A saved row changing (here a reaction) moves the digest: the client must re-read.
+    _ = try f.intent("chat_react", .{ .message_id = "old-5", .emoji = "\u{1F44D}", .on = true });
+    try expect(try mergeLive(&f, base, base_live, try f.query("thread_live")) == null);
+}
+
+fn makeUncertainSteer(f: *Fixture, text: []const u8) !m.Followup {
+    try f.open();
+    try f.seedTurn();
+    try f.draft(text);
+    const rev = try std.fmt.allocPrint(f.a(), "{d}", .{f.host.state.chat.threads[0].saved.revision});
+    _ = try f.intent("followup_submit", .{ .draft_revision = rev, .kind = "steer" });
+    while (f.host.state.chat.threads[0].storage_id != null) _ = try f.storage(null, false);
+    const call = try f.find("chat.turn.steer");
+    _ = try f.event("http_response", .{ .effect_id = call.effect_id, .generation = try std.fmt.allocPrint(f.a(), "{d}", .{f.host.state.generation}), .status = @as(?u16, null), .headers = .{}, .body_base64 = @as(?[]const u8, null), .@"error" = .{ .kind = "timeout", .code = "timeout" } });
+    while (f.host.state.chat.threads[0].storage_id != null) _ = try f.storage(null, false);
+    return try std.json.parseFromSliceLeaky(m.Followup, f.a(), try h.encode(f.a(), f.host.state.chat.threads[0].saved.followup.?), .{});
+}
+
+fn countRpc(f: *Fixture, method: []const u8) usize {
+    var n: usize = 0;
+    for (f.host.state.rpc.calls) |call| if (h.eq(call.method, method)) {
+        n += 1;
+    };
+    return n;
+}
+
+test "uncertain steer check on a running turn stays uncertain and never resends" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const followup = try makeUncertainSteer(&f, "still running?");
+    try eql("uncertain", followup.delivery);
+    try eql("pending", followup.state);
+
+    // Check delivery reads tail from seq 0 with wait_ms=0; running turn leaves it uncertain.
+    _ = try f.intent("followup_retry", .{ .followup_id = followup.id });
+    try expect(countRpc(&f, "chat.turn.steer") == 0);
+    // Single-flight: a second check while one is in flight is rejected.
+    _ = try f.intent("followup_retry", .{ .followup_id = followup.id });
+    // Respond to the check tail (note the live tail from seedTurn may also be queued; find after_seq=0 wait_ms=0).
+    var check_call: ?rpc.Call = null;
+    for (f.host.state.rpc.calls) |call| if (h.eq(call.method, "chat.turn.tail")) {
+        const bytes = try @import("auth.zig").decode64Limit(f.a(), call.body_base64, h.MAX_HTTP_INPUT);
+        const req = try h.parse(f.a(), bytes);
+        if ((p.uint(p.get(p.get(req, "params"), "wait_ms")) orelse 1) == 0) check_call = call;
+    };
+    try expect(check_call != null);
+    const body = try h.encode(f.a(), .{ .jsonrpc = "2.0", .id = check_call.?.id, .result = .{ .status = "running", .events = .{.{ .seq = 1, .kind = "assistant_delta", .payload_json = "{\"text\":\"working\"}" }}, .has_more_events = false } });
+    _ = try f.event("http_response", .{ .effect_id = check_call.?.effect_id, .generation = "0", .status = 200, .headers = .{}, .body_base64 = try rpc.encodeBase64(f.a(), body), .@"error" = @as(?u8, null) });
+
+    const after = f.host.state.chat.threads[0].saved.followup.?;
+    try eql("uncertain", after.delivery);
+    try eql("pending", after.state);
+    const view = try std.json.parseFromValueLeaky(wire.Query(m.ComposerView), f.a(), try f.query("composer"), .{ .ignore_unknown_fields = true });
+    const shown = view.data.?.followup.?;
+    try expect(shown.can_retry and shown.can_dismiss and !shown.can_send_again and !shown.can_pull_back and !shown.checking);
+}
+
+test "uncertain steer on a terminal turn with complete tail and covering transcript becomes not_delivered" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const followup = try makeUncertainSteer(&f, "did this land?");
+    // Clear active live tail so we test check delivery cleanly.
+    f.host.state.rpc.calls = &.{};
+    f.host.state.chat.requests = &.{};
+    f.host.state.chat.threads[0].turn = null;
+
+    _ = try f.intent("followup_retry", .{ .followup_id = followup.id });
+    try expect(countRpc(&f, "chat.turn.steer") == 0);
+    // Two-page complete tail from seq 0 reaching terminal event without steer.
+    try f.reply("chat.turn.tail", .{
+        .status = "running",
+        .user_message_id = "fixture-user",
+        .events = .{.{ .seq = 1, .kind = "assistant_delta", .payload_json = "{\"text\":\"part 1\"}" }},
+        .has_more_events = true,
+        .events_compacted_before_seq = @as(?u64, null),
+    });
+    try expect(p.uint(p.get(try f.params("chat.turn.tail"), "after_seq")).? == 1);
+    try f.reply("chat.turn.tail", .{
+        .status = "completed",
+        .user_message_id = "fixture-user",
+        .events = .{ .{ .seq = 2, .kind = "assistant_delta", .payload_json = "{\"text\":\" part 2\"}" }, .{ .seq = 3, .kind = "completed", .payload_json = "{}" } },
+        .next_seq = 4,
+        .page_last_seq = 3,
+        .has_more_events = false,
+        .committed_store_revision = 49,
+        .events_compacted_before_seq = @as(?u64, null),
+    });
+    // Still uncertain until the committed transcript page confirms absence.
+    try eql("uncertain", f.host.state.chat.threads[0].saved.followup.?.delivery);
+    // Committed transcript page covers fixture-turn (fixture-user + turn:fixture-turn:msg:1) with no steer row.
+    try f.recorded("chat.message.list", @embedFile("fixtures/chat/committed.json"));
+    while (f.host.state.chat.threads[0].storage_id != null) _ = try f.storage(null, false);
+
+    const proven = f.host.state.chat.threads[0].saved.followup.?;
+    try eql("unsent", proven.delivery);
+    try eql("not_delivered", proven.state);
+    try expect(proven.paused);
+    const view = try std.json.parseFromValueLeaky(wire.Query(m.ComposerView), f.a(), try f.query("composer"), .{ .ignore_unknown_fields = true });
+    const shown = view.data.?.followup.?;
+    try expect(shown.can_send_again and shown.can_pull_back and shown.can_dismiss and !shown.can_retry);
+    try expect(countRpc(&f, "chat.turn.steer") == 0);
+    try expect(countRpc(&f, "chat.turn.start") == 0);
+}
+
+test "uncertain steer on a terminal turn whose tail contains the steer becomes accepted" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const followup = try makeUncertainSteer(&f, "steer landed");
+    f.host.state.rpc.calls = &.{};
+    f.host.state.chat.requests = &.{};
+    f.host.state.chat.threads[0].turn = null;
+
+    _ = try f.intent("followup_retry", .{ .followup_id = followup.id });
+    const steer_payload = try h.encode(f.a(), .{ .steer_id = followup.steer_id, .message_id = try std.fmt.allocPrint(f.a(), "turn:fixture-turn:steer:{s}", .{followup.steer_id}), .title = "Steering current turn", .body = "steer landed" });
+    try f.reply("chat.turn.tail", .{
+        .status = "completed",
+        .events = .{
+            .{ .seq = 1, .kind = "steer", .payload_json = steer_payload },
+            .{ .seq = 2, .kind = "completed", .payload_json = "{}" },
+        },
+        .next_seq = 3,
+        .page_last_seq = 2,
+        .has_more_events = false,
+    });
+    while (f.host.state.chat.threads[0].storage_id != null) _ = try f.storage(null, false);
+
+    const accepted = f.host.state.chat.threads[0].saved.followup.?;
+    try eql("accepted", accepted.delivery);
+    try eql("sent_inline", accepted.state);
+    try expect(!accepted.can_retry and !accepted.can_pull_back and !accepted.can_send_again and !accepted.can_dismiss);
+}
+
+test "uncertain steer stays uncertain on truncated, compacted, gapped, durable-empty, or partial-page evidence" {
+    // 1. Compacted tail.
+    {
+        var f = try Fixture.init();
+        defer f.deinit();
+        const followup = try makeUncertainSteer(&f, "compacted");
+        f.host.state.rpc.calls = &.{};
+        f.host.state.chat.requests = &.{};
+        f.host.state.chat.threads[0].turn = null;
+        _ = try f.intent("followup_retry", .{ .followup_id = followup.id });
+        try f.reply("chat.turn.tail", .{
+            .status = "completed",
+            .events = .{.{ .seq = 3, .kind = "completed", .payload_json = "{}" }},
+            .events_compacted_before_seq = 2,
+            .has_more_events = false,
+        });
+        try eql("uncertain", f.host.state.chat.threads[0].saved.followup.?.delivery);
+    }
+    // 2. Sequence gap.
+    {
+        var f = try Fixture.init();
+        defer f.deinit();
+        const followup = try makeUncertainSteer(&f, "gap");
+        f.host.state.rpc.calls = &.{};
+        f.host.state.chat.requests = &.{};
+        f.host.state.chat.threads[0].turn = null;
+        _ = try f.intent("followup_retry", .{ .followup_id = followup.id });
+        try f.reply("chat.turn.tail", .{
+            .status = "completed",
+            .events = .{ .{ .seq = 1, .kind = "assistant_delta", .payload_json = "{\"text\":\"a\"}" }, .{ .seq = 3, .kind = "completed", .payload_json = "{}" } },
+            .has_more_events = false,
+        });
+        try eql("uncertain", f.host.state.chat.threads[0].saved.followup.?.delivery);
+    }
+    // 3. Durable fallback (terminal status with empty events, no terminal event).
+    {
+        var f = try Fixture.init();
+        defer f.deinit();
+        const followup = try makeUncertainSteer(&f, "durable-empty");
+        f.host.state.rpc.calls = &.{};
+        f.host.state.chat.requests = &.{};
+        f.host.state.chat.threads[0].turn = null;
+        _ = try f.intent("followup_retry", .{ .followup_id = followup.id });
+        try f.reply("chat.turn.tail", .{
+            .status = "completed",
+            .events = .{},
+            .next_seq = 0,
+            .page_last_seq = 0,
+            .has_more_events = false,
+        });
+        try eql("uncertain", f.host.state.chat.threads[0].saved.followup.?.delivery);
+    }
+    // 4. Complete tail, but paged transcript only contains later turns and does NOT cover target turn.
+    {
+        var f = try Fixture.init();
+        defer f.deinit();
+        const followup = try makeUncertainSteer(&f, "paged-out");
+        f.host.state.rpc.calls = &.{};
+        f.host.state.chat.requests = &.{};
+        f.host.state.chat.threads[0].turn = null;
+        f.host.state.chat.threads[0].rows = &.{};
+        f.host.state.chat.threads[0].cursor = "b:80";
+        _ = try f.intent("followup_retry", .{ .followup_id = followup.id });
+        try f.reply("chat.turn.tail", .{
+            .status = "completed",
+            .user_message_id = "fixture-user",
+            .events = .{ .{ .seq = 1, .kind = "assistant_delta", .payload_json = "{\"text\":\"ok\"}" }, .{ .seq = 2, .kind = "completed", .payload_json = "{}" } },
+            .next_seq = 3,
+            .page_last_seq = 2,
+            .has_more_events = false,
+        });
+        try f.reply("chat.message.list", .{
+            .messages = .{.{ .sort_index = 90, .message_id = "turn:later-turn:msg:1", .role = "assistant", .author = "Codex", .body = "later report", .images = .{}, .image = @as(?u8, null), .tool_call_id = @as(?u8, null), .tool_call_kind = @as(?u8, null), .tool_call_status = @as(?u8, null), .created_at_ms = @as(?i64, null), .updated_at_ms = @as(?i64, null) }},
+            .next_cursor = "b:80",
+            .store_revision = 95,
+        });
+        try eql("uncertain", f.host.state.chat.threads[0].saved.followup.?.delivery);
+    }
+}
+
+test "dismiss clears uncertain follow-up locally, persists across restart, supports draft restore, and sends no RPCs" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const followup = try makeUncertainSteer(&f, "save my words");
+    f.host.state.rpc.calls = &.{};
+    f.host.state.chat.requests = &.{};
+    // Works even when offline.
+    f.host.state.network_available = false;
+
+    const out = try f.intent("followup_dismiss", .{ .followup_id = followup.id, .restore_to_draft = true });
+    try expect(f.host.state.rpc.calls.len == 0);
+    try expect(f.host.state.chat.threads[0].saved.followup == null);
+    try eql("save my words", f.host.state.chat.threads[0].saved.text);
+    // Capture the persisted record and verify it survives restart with no follow-up.
+    var persisted: ?[]const u8 = null;
+    for (p.rows(p.get(out, "effects"))) |effect| if (h.eq(p.s(effect, "type"), "secure_store_put")) {
+        persisted = try @import("auth.zig").decode64Limit(f.a(), p.s(effect, "value_base64"), h.MAX_INPUT);
+    };
+    try expect(persisted != null);
+    _ = try f.storage(null, false);
+    try expect(f.host.state.rpc.calls.len == 0);
+
+    var restored = try Fixture.init();
+    defer restored.deinit();
+    _ = try restored.intent("thread_open", .{});
+    _ = try restored.storage(persisted, false);
+    try expect(restored.host.state.chat.threads[0].saved.followup == null);
+    try eql("save my words", restored.host.state.chat.threads[0].saved.text);
+}
+
+test "send again is single-flight with a fresh follow-up id and steer id and sends once" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const original = try makeUncertainSteer(&f, "try again cleanly");
+    f.host.state.rpc.calls = &.{};
+    f.host.state.chat.requests = &.{};
+    f.host.state.chat.threads[0].turn = null;
+
+    // Prove non-delivery first.
+    _ = try f.intent("followup_retry", .{ .followup_id = original.id });
+    try f.reply("chat.turn.tail", .{
+        .status = "completed",
+        .user_message_id = "fixture-user",
+        .events = .{ .{ .seq = 1, .kind = "assistant_delta", .payload_json = "{\"text\":\"done\"}" }, .{ .seq = 2, .kind = "completed", .payload_json = "{}" } },
+        .next_seq = 3,
+        .page_last_seq = 2,
+        .has_more_events = false,
+    });
+    try f.recorded("chat.message.list", @embedFile("fixtures/chat/committed.json"));
+    while (f.host.state.chat.threads[0].storage_id != null) _ = try f.storage(null, false);
+    try eql("not_delivered", f.host.state.chat.threads[0].saved.followup.?.state);
+
+    // followup_retry must never silently replay a not_delivered follow-up.
+    _ = try f.intent("followup_retry", .{ .followup_id = original.id });
+    try expect(f.host.state.rpc.calls.len == 0);
+    try eql("not_delivered", f.host.state.chat.threads[0].saved.followup.?.state);
+
+    // Send again mints new ids and starts a single fresh send.
+    _ = try f.intent("followup_send_again", .{ .followup_id = original.id });
+    const sending = try std.json.parseFromSliceLeaky(m.Followup, f.a(), try h.encode(f.a(), f.host.state.chat.threads[0].saved.followup.?), .{});
+    try expect(!h.eq(original.id, sending.id));
+    try expect(!h.eq(original.steer_id, sending.steer_id));
+    try expect(!h.eq(original.next_turn_id, sending.next_turn_id));
+    try eql("sending", sending.delivery);
+
+    // Duplicate taps (with either old or new id) while in flight are rejected.
+    _ = try f.intent("followup_send_again", .{ .followup_id = original.id });
+    _ = try f.intent("followup_send_again", .{ .followup_id = sending.id });
+    while (f.host.state.chat.threads[0].storage_id != null) _ = try f.storage(null, false);
+    try f.reply("daemon.client.register", .{ .client_id = "fixture-client" });
+    try f.reply("chat.thread.upsert", .{ .store_revision = 100 });
+    try expect(countRpc(&f, "chat.turn.start") == 1);
+    try expect(countRpc(&f, "chat.turn.steer") == 0);
+    const start = try f.params("chat.turn.start");
+    try eql("try again cleanly", p.s(start, "prompt"));
+    try eql(sending.next_turn_id, p.s(start, "turn_id"));
+    try f.reply("chat.turn.start", .{ .turn_id = sending.next_turn_id });
+    while (f.host.state.chat.threads[0].storage_id != null) _ = try f.storage(null, false);
+    try expect(f.host.state.chat.threads[0].saved.followup == null);
+}
+
+test "pre-existing persisted uncertain follow-up loaded after later turns can be dismissed with zero RPCs and checked" {
+    // Shape stored by earlier versions (no can_dismiss, can_send_again, or checking fields; stale route).
+    const legacy_record =
+        \\{"version":1,"revision":5,"text":"","inputs":[],"selection":{"provider":"codex","model":null,"effort":null,"access":null,"speed":null},"selection_base":{"provider":"codex","model":null,"effort":null,"access":null,"speed":null},"followup":{"id":"mobile-followup:legacy:18888","kind":"steer","state":"pending","delivery":"uncertain","turn_id":"mobile:legacy:18888","steer_id":"mobile-followup:legacy:18888","next_turn_id":"mobile-followup:legacy:18888:next","text":"How are we doing on my new asks?","attachments":[],"voice":false,"paused":true,"can_retry":true,"can_pull_back":false,"error":{"domain":"transport","code":"timeout","message":"Timed out","retryable":true}},"followup_inputs":[],"followup_settings":{"local_thread_id":"chat-fixture-thread","title":"Fixture","provider":"codex","harness":"local_cli","cwd":"/repo","messages":[],"message_offset":0,"draft":"","draft_images":[],"draft_image":null,"committed":true},"route":"[\"/old-route\",null,null,null,\"codex\"]"}
+    ;
+    // 1. Dismiss with zero RPC sends.
+    {
+        var f = try Fixture.init();
+        defer f.deinit();
+        _ = try f.intent("thread_open", .{});
+        _ = try f.storage(legacy_record, false);
+        // Simulate later completed turns already on the thread.
+        try f.reply("chat.message.list", .{
+            .messages = .{
+                .{ .sort_index = 1, .message_id = "mobile:legacy:18888:user", .role = "user", .author = "You", .body = "earlier prompt", .images = .{}, .image = @as(?u8, null), .tool_call_id = @as(?u8, null), .tool_call_kind = @as(?u8, null), .tool_call_status = @as(?u8, null), .created_at_ms = @as(?i64, null), .updated_at_ms = @as(?i64, null) },
+                .{ .sort_index = 2, .message_id = "turn:mobile:legacy:18888:msg:1", .role = "assistant", .author = "Codex", .body = "earlier reply", .images = .{}, .image = @as(?u8, null), .tool_call_id = @as(?u8, null), .tool_call_kind = @as(?u8, null), .tool_call_status = @as(?u8, null), .created_at_ms = @as(?i64, null), .updated_at_ms = @as(?i64, null) },
+                .{ .sort_index = 3, .message_id = "turn:later-turn:msg:1", .role = "assistant", .author = "Codex", .body = "v1.0.9 report", .images = .{}, .image = @as(?u8, null), .tool_call_id = @as(?u8, null), .tool_call_kind = @as(?u8, null), .tool_call_status = @as(?u8, null), .created_at_ms = @as(?i64, null), .updated_at_ms = @as(?i64, null) },
+            },
+            .next_cursor = @as(?[]const u8, null),
+            .store_revision = 10,
+        });
+        f.host.state.rpc.calls = &.{};
+        const view = try std.json.parseFromValueLeaky(wire.Query(m.ComposerView), f.a(), try f.query("composer"), .{ .ignore_unknown_fields = true });
+        try eql("uncertain", view.data.?.followup.?.delivery);
+        try expect(view.data.?.followup.?.can_dismiss and view.data.?.followup.?.can_retry and !view.data.?.followup.?.can_send_again);
+
+        _ = try f.intent("followup_dismiss", .{ .followup_id = "mobile-followup:legacy:18888", .restore_to_draft = false });
+        try expect(f.host.state.rpc.calls.len == 0);
+        try expect(f.host.state.chat.threads[0].saved.followup == null);
+        _ = try f.storage(null, false);
+        try expect(f.host.state.rpc.calls.len == 0);
+    }
+    // 2. Check delivery still works on that pre-existing card even with a stale saved route.
+    {
+        var f = try Fixture.init();
+        defer f.deinit();
+        _ = try f.intent("thread_open", .{});
+        _ = try f.storage(legacy_record, false);
+        try f.reply("chat.message.list", .{
+            .messages = .{
+                .{ .sort_index = 1, .message_id = "mobile:legacy:18888:user", .role = "user", .author = "You", .body = "earlier prompt", .images = .{}, .image = @as(?u8, null), .tool_call_id = @as(?u8, null), .tool_call_kind = @as(?u8, null), .tool_call_status = @as(?u8, null), .created_at_ms = @as(?i64, null), .updated_at_ms = @as(?i64, null) },
+                .{ .sort_index = 2, .message_id = "turn:later-turn:msg:1", .role = "assistant", .author = "Codex", .body = "v1.0.9 report", .images = .{}, .image = @as(?u8, null), .tool_call_id = @as(?u8, null), .tool_call_kind = @as(?u8, null), .tool_call_status = @as(?u8, null), .created_at_ms = @as(?i64, null), .updated_at_ms = @as(?i64, null) },
+            },
+            .next_cursor = @as(?[]const u8, null),
+            .store_revision = 10,
+        });
+        f.host.state.rpc.calls = &.{};
+
+        _ = try f.intent("followup_retry", .{ .followup_id = "mobile-followup:legacy:18888" });
+        try eql("mobile:legacy:18888", p.s(try f.params("chat.turn.tail"), "turn_id"));
+        try expect(countRpc(&f, "chat.turn.steer") == 0);
+        try f.reply("chat.turn.tail", .{
+            .status = "completed",
+            .user_message_id = "mobile:legacy:18888:user",
+            .events = .{ .{ .seq = 1, .kind = "assistant_delta", .payload_json = "{\"text\":\"earlier reply\"}" }, .{ .seq = 2, .kind = "completed", .payload_json = "{}" } },
+            .next_seq = 3,
+            .page_last_seq = 2,
+            .has_more_events = false,
+        });
+        try f.reply("chat.message.list", .{
+            .messages = .{
+                .{ .sort_index = 1, .message_id = "mobile:legacy:18888:user", .role = "user", .author = "You", .body = "earlier prompt", .images = .{}, .image = @as(?u8, null), .tool_call_id = @as(?u8, null), .tool_call_kind = @as(?u8, null), .tool_call_status = @as(?u8, null), .created_at_ms = @as(?i64, null), .updated_at_ms = @as(?i64, null) },
+                .{ .sort_index = 2, .message_id = "turn:later-turn:msg:1", .role = "assistant", .author = "Codex", .body = "v1.0.9 report", .images = .{}, .image = @as(?u8, null), .tool_call_id = @as(?u8, null), .tool_call_kind = @as(?u8, null), .tool_call_status = @as(?u8, null), .created_at_ms = @as(?i64, null), .updated_at_ms = @as(?i64, null) },
+            },
+            .next_cursor = @as(?[]const u8, null),
+            .store_revision = 10,
+        });
+        while (f.host.state.chat.threads[0].storage_id != null) _ = try f.storage(null, false);
+        try eql("unsent", f.host.state.chat.threads[0].saved.followup.?.delivery);
+        try eql("not_delivered", f.host.state.chat.threads[0].saved.followup.?.state);
+    }
+}
+
+test "send again while a turn is active queues freshly with new ids and preserves draft; committed steer row marks accepted" {
+    // 1. Committed transcript steer row marks uncertain steer accepted.
+    {
+        var f = try Fixture.init();
+        defer f.deinit();
+        const followup = try makeUncertainSteer(&f, "found in store");
+        f.host.state.rpc.calls = &.{};
+        f.host.state.chat.requests = &.{};
+        f.host.state.chat.threads[0].turn = null;
+        _ = try f.intent("followup_retry", .{ .followup_id = followup.id });
+        try f.reply("chat.turn.tail", .{
+            .status = "completed",
+            .user_message_id = "fixture-user",
+            .events = .{ .{ .seq = 1, .kind = "assistant_delta", .payload_json = "{\"text\":\"done\"}" }, .{ .seq = 2, .kind = "completed", .payload_json = "{}" } },
+            .next_seq = 3,
+            .page_last_seq = 2,
+            .has_more_events = false,
+        });
+        try f.reply("chat.message.list", .{
+            .messages = .{
+                .{ .sort_index = 1, .message_id = "fixture-user", .role = "user", .author = "You", .body = "prompt", .images = .{}, .image = @as(?u8, null), .tool_call_id = @as(?u8, null), .tool_call_kind = @as(?u8, null), .tool_call_status = @as(?u8, null), .created_at_ms = @as(?i64, null), .updated_at_ms = @as(?i64, null) },
+                .{ .sort_index = 2, .message_id = try std.fmt.allocPrint(f.a(), "turn:fixture-turn:steer:{s}", .{followup.steer_id}), .role = "system", .author = "Steering current turn", .body = "found in store", .images = .{}, .image = @as(?u8, null), .tool_call_id = @as(?u8, null), .tool_call_kind = @as(?u8, null), .tool_call_status = @as(?u8, null), .created_at_ms = @as(?i64, null), .updated_at_ms = @as(?i64, null) },
+            },
+            .next_cursor = @as(?[]const u8, null),
+            .store_revision = 50,
+        });
+        while (f.host.state.chat.threads[0].storage_id != null) _ = try f.storage(null, false);
+        try eql("accepted", f.host.state.chat.threads[0].saved.followup.?.delivery);
+        try eql("sent_inline", f.host.state.chat.threads[0].saved.followup.?.state);
+    }
+    // 2. Send again while a newer turn is active queues freshly with new ids and keeps unrelated draft text.
+    {
+        var f = try Fixture.init();
+        defer f.deinit();
+        const original = try makeUncertainSteer(&f, "queue me fresh");
+        f.host.state.rpc.calls = &.{};
+        f.host.state.chat.requests = &.{};
+        f.host.state.chat.threads[0].turn = null;
+        _ = try f.intent("followup_retry", .{ .followup_id = original.id });
+        try f.reply("chat.turn.tail", .{
+            .status = "completed",
+            .user_message_id = "fixture-user",
+            .events = .{ .{ .seq = 1, .kind = "assistant_delta", .payload_json = "{\"text\":\"done\"}" }, .{ .seq = 2, .kind = "completed", .payload_json = "{}" } },
+            .next_seq = 3,
+            .page_last_seq = 2,
+            .has_more_events = false,
+        });
+        try f.recorded("chat.message.list", @embedFile("fixtures/chat/committed.json"));
+        while (f.host.state.chat.threads[0].storage_id != null) _ = try f.storage(null, false);
+        // Draft holds unrelated text (even coincidentally identical) while a newer turn runs.
+        try f.draft("queue me fresh");
+        f.host.state.chat.threads[0].turn = .{ .turn_id = "newer-running-turn", .status = "running" };
+        _ = try f.intent("followup_send_again", .{ .followup_id = original.id });
+        while (f.host.state.chat.threads[0].storage_id != null) _ = try f.storage(null, false);
+        const queued = f.host.state.chat.threads[0].saved.followup.?;
+        try expect(!h.eq(original.id, queued.id));
+        try expect(!h.eq(original.steer_id, queued.steer_id));
+        try eql("queue", queued.kind);
+        try eql("pending", queued.state);
+        try eql("unsent", queued.delivery);
+        try eql("newer-running-turn", queued.turn_id);
+        try eql("queue me fresh", f.host.state.chat.threads[0].saved.text);
+        try expect(countRpc(&f, "chat.turn.steer") == 0);
+        try expect(countRpc(&f, "chat.turn.start") == 0);
+    }
+}

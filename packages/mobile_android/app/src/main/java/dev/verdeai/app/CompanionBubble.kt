@@ -358,7 +358,9 @@ internal const val COMPANION_DOCK = "companion-dock"
 internal class CompanionDockState(val name: String, val character: AvatarSpec, val pose: CompanionState, val count: Int,
     val running: Boolean, val chip: BubbleChip, val talk: BubbleTalk?, val live: BubbleLive?, val opened: Boolean, val onToggle: () -> Unit,
     /** A7-1: chats the core lists as failed and unseen. */
-    val failed: Int = 0)
+    val failed: Int = 0,
+    /** The sidebar row's tap: the companion's full-screen chat (Companions > name). Null keeps [onToggle]. */
+    val onOpenChat: (() -> Unit)? = null)
 
 /** Moss in the permanent sidebar instead of floating over content: tap to open, plus talk and Live. */
 @Composable
@@ -373,7 +375,7 @@ internal fun CompanionDock(state: CompanionDockState) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Row(Modifier.weight(1f).heightIn(min = 48.dp).clip(RoundedCornerShape(7.dp))
                 .background(if (state.opened) VerdeColors.AccentWash else VerdeColors.Panel)
-                .clickable(role = Role.Button, onClickLabel = if (state.opened) "Close ${state.name}" else "Open ${state.name}", onClick = { dockToggle(state) })
+                .clickable(role = Role.Button, onClickLabel = dockRowLabel(state), onClick = { dockOpen(state) })
                 .nameOnly(bubbleDescription(state.name, state.count, state.failed), state = bubbleStateValue(state))
                 .padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 DockAvatar(state)
@@ -394,6 +396,20 @@ internal fun CompanionRailDock(state: CompanionDockState) {
         .clickable(role = Role.Button, onClickLabel = if (state.opened) "Close ${state.name}" else "Open ${state.name}", onClick = { dockToggle(state) })
         .nameOnly(bubbleDescription(state.name, state.count, state.failed), state = bubbleStateValue(state))
         .testTag(COMPANION_DOCK), contentAlignment = Alignment.Center) { DockAvatar(state) }
+}
+
+/** The sidebar row's action: open the full-screen chat when the shell gives one, else toggle Moss. */
+internal fun dockRowLabel(state: CompanionDockState) = when {
+    state.onOpenChat != null -> "Open ${state.name} chat"
+    state.opened -> "Close ${state.name}"
+    else -> "Open ${state.name}"
+}
+
+private fun dockOpen(state: CompanionDockState) {
+    val open = state.onOpenChat ?: return dockToggle(state)
+    state.chip.clear()
+    state.talk?.stopSpeaking()
+    open()
 }
 
 private fun dockToggle(state: CompanionDockState) {

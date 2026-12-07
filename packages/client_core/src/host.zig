@@ -775,7 +775,9 @@ fn sharedViewsChanged(before: *const State, after: *const State, host_changed: b
     // Browse age buckets refresh while browsing, and again when chat loses focus.
     var focused = false;
     for (after.chat.threads) |t| focused = focused or t.focused;
-    if (!focused and before.wall_time_ms != after.wall_time_ms) return true;
+    // Once per second, not per event: a watched (companion) thread's live tail would otherwise
+    // re-send every shared projection with each streamed page.
+    if (!focused and @divFloor(before.wall_time_ms, 1000) != @divFloor(after.wall_time_ms, 1000)) return true;
     for (before.chat.threads) |t| if (t.focused and !focused) return true;
     if (before.terminal.rows.len != after.terminal.rows.len) return true;
     for (before.terminal.rows, after.terminal.rows) |old, new| if (old.view.attached != new.view.attached) return true;
@@ -870,7 +872,7 @@ fn append(comptime T: type, a: A, slice: *[]const T, item: T) ApiError!void {
     next[slice.len] = item;
     slice.* = next;
 }
-const intents = [_][]const u8{ "git_status_refresh", "git_push", "git_retry", "git_summary_refresh", "git_review_open", "git_message_generate", "git_commit", "git_pull_push", "git_config_set", "git_pr_prepare", "git_pr_message", "git_pr_create", "git_pr_close", "sign_out", "forget_host", "pair", "trust_decision", "retry_connection", "chat_react", "chat_watch", "focus", "thread_open", "thread_load_older", "history_search", "history_load_more", "draft_set", "composer_select", "send", "turn_cancel", "followup_submit", "followup_retry", "followup_pull_back", "followup_cancel", "approval_decide", "shell_prepare", "shell_confirm", "slash_search", "slash_run", "mention_search", "terminal_create", "terminal_attach", "terminal_detach", "terminal_input", "terminal_resize", "terminal_kill", "push_register", "thread_rename", "thread_close", "thread_sync", "thread_create", "new_chat_select", "workspace_create", "workspace_rename", "workspace_identity", "workspace_archive", "workspace_close", "directory_list", "file_open", "workspace_files_list", "workspace_file_read", "workspace_preview_close", "workspace_changes_open", "workspace_changes_close", "workspace_file_patch", "workspace_file_save", "companion_refresh", "companion_create", "companion_update", "companion_delete", "companion_set_active", "companion_new_conversation", "companion_activity_refresh", "companion_memory_refresh", "companion_needs_you_refresh", "companion_crew_index_refresh", "companion_memory_write", "companion_memory_undo", "companion_routine_resolve", "companion_access_resolve", "companion_self_change_resolve", "companion_ask", "companion_rules_load", "companion_rule_upsert", "companion_rule_delete", "companion_commitments_load", "companion_commitment_update", "companion_crew_refresh", "companion_transcript_save", "companion_brain_switch", "schedule_refresh", "schedule_create", "schedule_update", "schedule_delete", "schedule_run", "voice_providers_refresh", "voice_provider_configure", "voice_session_create", "voice_request_submit", "voice_request_cancel", "attachment_fetch", "attachment_release" };
+const intents = [_][]const u8{ "git_status_refresh", "git_push", "git_retry", "git_summary_refresh", "git_review_open", "git_message_generate", "git_commit", "git_pull_push", "git_config_set", "git_pr_prepare", "git_pr_message", "git_pr_create", "git_pr_close", "sign_out", "forget_host", "pair", "trust_decision", "retry_connection", "chat_react", "chat_watch", "focus", "thread_open", "thread_load_older", "history_search", "history_load_more", "draft_set", "composer_select", "send", "turn_cancel", "followup_submit", "followup_retry", "followup_send_again", "followup_dismiss", "followup_pull_back", "followup_cancel", "approval_decide", "shell_prepare", "shell_confirm", "slash_search", "slash_run", "mention_search", "terminal_create", "terminal_attach", "terminal_detach", "terminal_input", "terminal_resize", "terminal_kill", "push_register", "thread_rename", "thread_close", "thread_sync", "thread_create", "new_chat_select", "workspace_create", "workspace_rename", "workspace_identity", "workspace_archive", "workspace_close", "directory_list", "file_open", "workspace_files_list", "workspace_file_read", "workspace_preview_close", "workspace_changes_open", "workspace_changes_close", "workspace_file_patch", "workspace_file_save", "companion_refresh", "companion_create", "companion_update", "companion_delete", "companion_set_active", "companion_new_conversation", "companion_activity_refresh", "companion_memory_refresh", "companion_needs_you_refresh", "companion_crew_index_refresh", "companion_memory_write", "companion_memory_undo", "companion_routine_resolve", "companion_access_resolve", "companion_self_change_resolve", "companion_ask", "companion_rules_load", "companion_rule_upsert", "companion_rule_delete", "companion_commitments_load", "companion_commitment_update", "companion_crew_refresh", "companion_transcript_save", "companion_brain_switch", "schedule_refresh", "schedule_create", "schedule_update", "schedule_delete", "schedule_run", "voice_providers_refresh", "voice_provider_configure", "voice_session_create", "voice_request_submit", "voice_request_cancel", "attachment_fetch", "attachment_release" };
 fn isIntent(tag: []const u8) bool {
     for (intents) |intent| if (eq(tag, intent)) return true;
     return false;
@@ -941,7 +943,10 @@ fn validateIntent(a: A, tag: []const u8, event: V) ApiError!void {
         if (eq(tag, "approval_decide")) {
             _ = try decode(struct { call_id: []const u8, decision: enum { approve, deny } }, a, event);
         }
-        if (eq(tag, "followup_retry") or eq(tag, "followup_pull_back") or eq(tag, "followup_cancel")) _ = try string(event, "followup_id");
+        if (eq(tag, "followup_retry") or eq(tag, "followup_send_again") or eq(tag, "followup_dismiss") or eq(tag, "followup_pull_back") or eq(tag, "followup_cancel")) _ = try string(event, "followup_id");
+        if (eq(tag, "followup_dismiss")) {
+            _ = try decode(struct { restore_to_draft: bool = false }, a, event);
+        }
         if (eq(tag, "shell_prepare") or eq(tag, "slash_run")) _ = try string(event, "command");
         if (eq(tag, "slash_run")) _ = try string(event, "args");
         if (eq(tag, "slash_search") or eq(tag, "mention_search")) _ = try string(event, "query");
@@ -1013,6 +1018,8 @@ fn receiptField(context: []const u8, key: []const u8, top: bool) bool {
         if (eq(context, "vt_modes")) break :blk "application_cursor bracketed_paste";
         if (eq(context, "input")) break :blk "kind text key ctrl alt shift";
         if (eq(context, "followup_retry")) break :blk "workspace_id thread_id followup_id";
+        if (eq(context, "followup_send_again")) break :blk "workspace_id thread_id followup_id";
+        if (eq(context, "followup_dismiss")) break :blk "workspace_id thread_id followup_id restore_to_draft";
         if (eq(context, "followup_pull_back")) break :blk "workspace_id thread_id followup_id";
         if (eq(context, "followup_cancel")) break :blk "workspace_id thread_id followup_id";
         if (eq(context, "terminal_attach")) break :blk "terminal_id";

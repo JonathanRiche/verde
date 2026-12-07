@@ -473,6 +473,9 @@ final class ComposerModel {
             _ = await dispatch { id in
                 switch verb {
                 case "retry": return .followup_retry(EventFollowupRetry(now_ms: 0, wall_time_ms: 0, intent_id: id, workspace_id: chat.workspaceID, thread_id: chat.threadID, followup_id: followup.id))
+                case "send_again": return .followup_send_again(EventFollowupSendAgain(now_ms: 0, wall_time_ms: 0, intent_id: id, workspace_id: chat.workspaceID, thread_id: chat.threadID, followup_id: followup.id))
+                case "dismiss": return .followup_dismiss(EventFollowupDismiss(now_ms: 0, wall_time_ms: 0, intent_id: id, workspace_id: chat.workspaceID, thread_id: chat.threadID, followup_id: followup.id, restore_to_draft: false))
+                case "dismiss_draft": return .followup_dismiss(EventFollowupDismiss(now_ms: 0, wall_time_ms: 0, intent_id: id, workspace_id: chat.workspaceID, thread_id: chat.threadID, followup_id: followup.id, restore_to_draft: true))
                 case "pull": return .followup_pull_back(EventFollowupPullBack(now_ms: 0, wall_time_ms: 0, intent_id: id, workspace_id: chat.workspaceID, thread_id: chat.threadID, followup_id: followup.id))
                 default: return .followup_cancel(EventFollowupCancel(now_ms: 0, wall_time_ms: 0, intent_id: id, workspace_id: chat.workspaceID, thread_id: chat.threadID, followup_id: followup.id))
                 }

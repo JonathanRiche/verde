@@ -50,6 +50,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
@@ -93,11 +96,18 @@ internal const val COMPOSER_PICKER = "composer-picker"
 
 private val DELIVERY_LABELS = mapOf("unsent" to "Not sent", "sending" to "Sending", "uncertain" to "Unconfirmed", "accepted" to "Delivered")
 
-/** Web `followupHint`, plus the core's paused state (restored follow-ups never auto-send). */
+internal fun followupStatusLabel(f: ChatFollowup): String = when {
+    f.state == "not_delivered" && f.delivery == "unsent" -> "Not delivered"
+    else -> DELIVERY_LABELS[f.delivery] ?: f.delivery
+}
+
+/** Web `followupHint`, plus the core's paused, checking, and proven-not-delivered states. */
 internal fun followupHint(pending: ChatFollowup?, kind: EventFollowupSubmitKind): String = when {
-    pending?.delivery == "uncertain" -> "Delivery is unconfirmed. Retry to check recorded delivery."
+    pending?.delivery == "uncertain" && pending.checking -> "Checking recorded delivery\u2026"
+    pending?.delivery == "uncertain" -> "Delivery is unconfirmed. Check delivery to inspect the reply, or dismiss this card locally."
     pending?.delivery == "sending" -> "Sending follow-up…"
     pending?.state == "sent_inline" -> "Steer applied to the current reply."
+    pending != null && pending.state == "not_delivered" && pending.delivery == "unsent" -> "Not delivered to the agent. Send again, edit in draft, or dismiss."
     pending != null && pending.paused && pending.delivery == "unsent" -> "Paused after a reconnect. Retry to send it."
     pending != null && pending.kind == "interrupt" -> "Stopping the current reply to continue with this\u2026"
     pending != null -> if (pending.state == "fallback_next_turn") "Steering unavailable. Queued for the next turn." else "Queued. Sends after the current reply."
@@ -106,8 +116,67 @@ internal fun followupHint(pending: ChatFollowup?, kind: EventFollowupSubmitKind)
 
 internal fun followupTitle(f: ChatFollowup) = when {
     f.state == "sent_inline" -> "Steer delivered"
+    f.state == "not_delivered" -> if (f.kind == "steer") "Steer not delivered" else "Follow-up not delivered"
     f.state == "fallback_next_turn" || f.kind == "queue" -> "Queued follow-up"
     else -> "Steer follow-up"
+}
+
+internal enum class FollowupCardAction {
+    CheckDelivery,
+    SendAgain,
+    Retry,
+    Edit,
+    PullBack,
+    CopyText,
+    Dismiss,
+    Remove,
+}
+
+internal data class FollowupCardModel(
+    val title: String,
+    val statusLabel: String,
+    val hint: String,
+    val warning: String?,
+    val actions: List<FollowupCardAction>,
+    val confirmDismiss: Boolean,
+)
+
+internal fun followupCardModel(f: ChatFollowup, kind: EventFollowupSubmitKind): FollowupCardModel {
+    val actions = buildList {
+        when {
+            f.delivery == "uncertain" -> {
+                if (f.can_retry || f.checking) add(FollowupCardAction.CheckDelivery)
+                if (f.text.isNotEmpty()) add(FollowupCardAction.CopyText)
+                if (f.can_dismiss) add(FollowupCardAction.Dismiss)
+            }
+            f.delivery == "unsent" && f.state == "not_delivered" -> {
+                if (f.can_send_again) add(FollowupCardAction.SendAgain)
+                if (f.can_pull_back) add(FollowupCardAction.Edit)
+                if (f.text.isNotEmpty()) add(FollowupCardAction.CopyText)
+                if (f.can_dismiss) add(FollowupCardAction.Dismiss)
+            }
+            f.delivery == "unsent" -> {
+                if (f.can_pull_back) {
+                    add(FollowupCardAction.PullBack)
+                    add(FollowupCardAction.Remove)
+                }
+                if (f.can_retry) add(FollowupCardAction.Retry)
+            }
+        }
+    }
+    val warning = when {
+        f.delivery == "uncertain" -> "This message may or may not have reached the agent. Check delivery reads recorded history only and never resends."
+        f.delivery == "accepted" -> "This follow-up was already accepted and cannot be recalled."
+        else -> null
+    }
+    return FollowupCardModel(
+        title = followupTitle(f),
+        statusLabel = followupStatusLabel(f),
+        hint = followupHint(f, kind),
+        warning = warning,
+        actions = actions,
+        confirmDismiss = f.delivery == "uncertain",
+    )
 }
 
 /** The send button's verb for this draft and turn. */
@@ -253,7 +322,22 @@ internal fun ChatComposer(model: TranscriptModel, state: TranscriptState,
             .onFocusChanged { composerFocused = it.hasFocus }.focusGroup()) {
         Column(Modifier.fillMaxWidth().padding(horizontal = if (dense) 8.dp else 12.dp, vertical = if (dense) 2.dp else 6.dp),
             verticalArrangement = Arrangement.spacedBy(if (dense) 0.dp else 6.dp)) {
-            view?.followup?.let { FollowupCard(it, composer, kind) }
+            view?.followup?.let { f ->
+                @Suppress("DEPRECATION") val clipboard = LocalClipboardManager.current
+                FollowupCard(
+                    f = f,
+                    kind = kind,
+                    busy = composer.busy,
+                    sendPending = sendPending,
+                    onCheckDelivery = { composer.retryFollowup(f) },
+                    onSendAgain = { composer.sendAgainFollowup(f) },
+                    onRetry = { composer.retryFollowup(f) },
+                    onPullBack = { composer.pullBackFollowup(f) },
+                    onCancel = { composer.cancelFollowup(f) },
+                    onDismiss = { restore -> composer.dismissFollowup(f, restoreToDraft = restore) },
+                    onCopy = { copied -> clipboard.setText(AnnotatedString(copied)); composer.showNotice("Copied follow-up text.") },
+                )
+            }
             val notice = composer.notice ?: composerError(view?.error)
             if (notice != null) {
                 Text(notice, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall,
@@ -494,34 +578,106 @@ private fun AttachButton(enabled: Boolean, onPhotos: () -> Unit, onCamera: () ->
 /** An accepted inline steer: core keeps it as a receipt, and it no longer blocks the next follow-up. */
 internal fun followupDelivered(f: ChatFollowup): Boolean = f.state == "sent_inline" && f.delivery == "accepted"
 
+internal const val COMPOSER_FOLLOWUP_DISMISS_DIALOG = "composer-followup-dismiss-dialog"
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun FollowupCard(f: ChatFollowup, composer: ComposerModel, kind: EventFollowupSubmitKind) {
+internal fun FollowupCard(
+    f: ChatFollowup,
+    kind: EventFollowupSubmitKind,
+    busy: Boolean,
+    sendPending: Boolean,
+    onCheckDelivery: () -> Unit,
+    onSendAgain: () -> Unit,
+    onRetry: () -> Unit,
+    onPullBack: () -> Unit,
+    onCancel: () -> Unit,
+    onDismiss: (restoreToDraft: Boolean) -> Unit,
+    onCopy: (String) -> Unit,
+) {
     // Core retains the receipt until the turn ends; it is no longer pending UI.
     if (followupDelivered(f)) return
+    val model = followupCardModel(f, kind)
+    var confirmDismiss by remember(f.id) { mutableStateOf(false) }
+    val sendBusy = busy || sendPending
     Card(Modifier.fillMaxWidth().testTag(COMPOSER_FOLLOWUP).semantics { contentDescription = "Follow-up" },
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
         Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(followupTitle(f), fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                Text(DELIVERY_LABELS[f.delivery] ?: f.delivery, style = MaterialTheme.typography.labelMedium)
+                Text(model.title, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                Text(model.statusLabel, style = MaterialTheme.typography.labelMedium)
             }
-            if (f.text.isNotEmpty()) Text(f.text, maxLines = 4, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
-            if (f.attachments.isNotEmpty()) Text(draftAttachmentCount(f.attachments.map { it.mime }, "image"), style = MaterialTheme.typography.labelMedium)
-            Text(followupHint(f, kind), style = MaterialTheme.typography.bodySmall, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-            if (f.delivery == "uncertain" || f.delivery == "accepted") {
-                Text("This follow-up cannot be recalled while delivery is unconfirmed or already accepted.", style = MaterialTheme.typography.bodySmall)
-            }
-            composerError(f.error)?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (f.delivery == "unsent" && f.can_pull_back) {
-                    TextButton(onClick = { composer.pullBackFollowup(f) }, enabled = !composer.busy) { Text("Pull back to edit") }
-                    TextButton(onClick = { composer.cancelFollowup(f) }, enabled = !composer.busy) { Text("Remove") }
+            if (f.text.isNotEmpty()) {
+                SelectionContainer {
+                    Text(f.text, maxLines = 4, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
                 }
-                if (f.can_retry && (f.delivery == "unsent" || f.delivery == "uncertain")) {
-                    TextButton(onClick = { composer.retryFollowup(f) }, enabled = !composer.busy) { Text("Retry") }
+            }
+            if (f.attachments.isNotEmpty()) Text(draftAttachmentCount(f.attachments.map { it.mime }, "image"), style = MaterialTheme.typography.labelMedium)
+            Text(model.hint, style = MaterialTheme.typography.bodySmall, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            model.warning?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+            composerError(f.error)?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+            if (model.actions.isNotEmpty()) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(0.dp)) {
+                    for (action in model.actions) {
+                        when (action) {
+                            FollowupCardAction.CheckDelivery -> TextButton(
+                                onClick = onCheckDelivery,
+                                enabled = !busy && !f.checking && f.can_retry,
+                            ) { Text(if (f.checking) "Checking\u2026" else "Check delivery") }
+                            FollowupCardAction.SendAgain -> TextButton(
+                                onClick = onSendAgain,
+                                enabled = !sendBusy && f.can_send_again,
+                            ) { Text("Send again") }
+                            FollowupCardAction.Retry -> TextButton(
+                                onClick = onRetry,
+                                enabled = !sendBusy,
+                            ) { Text("Retry") }
+                            FollowupCardAction.Edit -> TextButton(
+                                onClick = onPullBack,
+                                enabled = !sendBusy,
+                            ) { Text("Edit") }
+                            FollowupCardAction.PullBack -> TextButton(
+                                onClick = onPullBack,
+                                enabled = !sendBusy,
+                            ) { Text("Pull back to edit") }
+                            FollowupCardAction.CopyText -> TextButton(
+                                onClick = { onCopy(f.text) },
+                            ) { Text("Copy text") }
+                            FollowupCardAction.Dismiss -> TextButton(
+                                onClick = { if (model.confirmDismiss) confirmDismiss = true else onDismiss(false) },
+                                enabled = !busy,
+                            ) { Text("Dismiss") }
+                            FollowupCardAction.Remove -> TextButton(
+                                onClick = onCancel,
+                                enabled = !sendBusy,
+                            ) { Text("Remove") }
+                        }
+                    }
                 }
             }
         }
+    }
+    if (confirmDismiss) {
+        val hasRecoverableContent = f.text.isNotEmpty() || f.attachments.isNotEmpty()
+        AlertDialog(
+            onDismissRequest = { confirmDismiss = false },
+            modifier = Modifier.testTag(COMPOSER_FOLLOWUP_DISMISS_DIALOG),
+            title = { LiveOverModal(); Text("Dismiss unconfirmed follow-up?") },
+            text = {
+                Text("This message may or may not have reached the agent. Dismissing only removes it from this phone and doesn't resend anything.")
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (hasRecoverableContent) {
+                        TextButton(onClick = { confirmDismiss = false; onDismiss(true) }) { Text("Put in draft") }
+                    }
+                    TextButton(onClick = { confirmDismiss = false; onDismiss(false) }) { Text("Dismiss") }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDismiss = false }) { Text("Cancel") }
+            },
+        )
     }
 }
 

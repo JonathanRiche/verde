@@ -815,6 +815,9 @@ struct ChatFollowup: Codable {
     var `paused`: Bool = false
     var `can_retry`: Bool = false
     var `can_pull_back`: Bool = true
+    var `can_dismiss`: Bool = false
+    var `can_send_again`: Bool = false
+    var `checking`: Bool = false
     var `error`: LocalError? = nil
 }
 
@@ -833,6 +836,9 @@ extension ChatFollowup {
         case `paused`
         case `can_retry`
         case `can_pull_back`
+        case `can_dismiss`
+        case `can_send_again`
+        case `checking`
         case `error`
     }
     init(from decoder: Decoder) throws {
@@ -864,6 +870,15 @@ extension ChatFollowup {
         if !c.contains(.`can_pull_back`) { self.`can_pull_back` = true } else {
         self.`can_pull_back` = try c.decode(Bool.self, forKey: .`can_pull_back`)
         }
+        if !c.contains(.`can_dismiss`) { self.`can_dismiss` = false } else {
+        self.`can_dismiss` = try c.decode(Bool.self, forKey: .`can_dismiss`)
+        }
+        if !c.contains(.`can_send_again`) { self.`can_send_again` = false } else {
+        self.`can_send_again` = try c.decode(Bool.self, forKey: .`can_send_again`)
+        }
+        if !c.contains(.`checking`) { self.`checking` = false } else {
+        self.`checking` = try c.decode(Bool.self, forKey: .`checking`)
+        }
         if !c.contains(.`error`) { self.`error` = nil } else {
         self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
         }
@@ -883,6 +898,9 @@ extension ChatFollowup {
         try c.encode(self.`paused`, forKey: .`paused`)
         try c.encode(self.`can_retry`, forKey: .`can_retry`)
         try c.encode(self.`can_pull_back`, forKey: .`can_pull_back`)
+        try c.encode(self.`can_dismiss`, forKey: .`can_dismiss`)
+        try c.encode(self.`can_send_again`, forKey: .`can_send_again`)
+        try c.encode(self.`checking`, forKey: .`checking`)
         try c.encode(self.`error`, forKey: .`error`)
     }
 }
@@ -1966,6 +1984,8 @@ enum Event: Codable {
     case `turn_cancel`(EventTurnCancel)
     case `followup_submit`(EventFollowupSubmit)
     case `followup_retry`(EventFollowupRetry)
+    case `followup_send_again`(EventFollowupSendAgain)
+    case `followup_dismiss`(EventFollowupDismiss)
     case `followup_pull_back`(EventFollowupPullBack)
     case `followup_cancel`(EventFollowupCancel)
     case `approval_decide`(EventApprovalDecide)
@@ -2087,6 +2107,8 @@ enum Event: Codable {
         case "turn_cancel": self = .`turn_cancel`(try EventTurnCancel(from: decoder))
         case "followup_submit": self = .`followup_submit`(try EventFollowupSubmit(from: decoder))
         case "followup_retry": self = .`followup_retry`(try EventFollowupRetry(from: decoder))
+        case "followup_send_again": self = .`followup_send_again`(try EventFollowupSendAgain(from: decoder))
+        case "followup_dismiss": self = .`followup_dismiss`(try EventFollowupDismiss(from: decoder))
         case "followup_pull_back": self = .`followup_pull_back`(try EventFollowupPullBack(from: decoder))
         case "followup_cancel": self = .`followup_cancel`(try EventFollowupCancel(from: decoder))
         case "approval_decide": self = .`approval_decide`(try EventApprovalDecide(from: decoder))
@@ -2209,6 +2231,8 @@ enum Event: Codable {
         case .`turn_cancel`(let value): try value.encode(to: encoder)
         case .`followup_submit`(let value): try value.encode(to: encoder)
         case .`followup_retry`(let value): try value.encode(to: encoder)
+        case .`followup_send_again`(let value): try value.encode(to: encoder)
+        case .`followup_dismiss`(let value): try value.encode(to: encoder)
         case .`followup_pull_back`(let value): try value.encode(to: encoder)
         case .`followup_cancel`(let value): try value.encode(to: encoder)
         case .`approval_decide`(let value): try value.encode(to: encoder)
@@ -3844,6 +3868,104 @@ extension EventFollowupRetry {
         try c.encode(self.`followup_id`, forKey: .`followup_id`)
         var tag = encoder.container(keyedBy: ModelDiscriminator.self)
         try tag.encode("followup_retry", forKey: .type)
+    }
+}
+
+struct EventFollowupSendAgain: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `workspace_id`: String
+    var `thread_id`: String
+    var `followup_id`: String
+}
+
+extension EventFollowupSendAgain {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `workspace_id`
+        case `thread_id`
+        case `followup_id`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
+        self.`thread_id` = try c.decode(String.self, forKey: .`thread_id`)
+        self.`followup_id` = try c.decode(String.self, forKey: .`followup_id`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`thread_id`, forKey: .`thread_id`)
+        try c.encode(self.`followup_id`, forKey: .`followup_id`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("followup_send_again", forKey: .type)
+    }
+}
+
+struct EventFollowupDismiss: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `workspace_id`: String
+    var `thread_id`: String
+    var `followup_id`: String
+    var `restore_to_draft`: Bool = false
+}
+
+extension EventFollowupDismiss {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `workspace_id`
+        case `thread_id`
+        case `followup_id`
+        case `restore_to_draft`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
+        self.`thread_id` = try c.decode(String.self, forKey: .`thread_id`)
+        self.`followup_id` = try c.decode(String.self, forKey: .`followup_id`)
+        if !c.contains(.`restore_to_draft`) { self.`restore_to_draft` = false } else {
+        self.`restore_to_draft` = try c.decode(Bool.self, forKey: .`restore_to_draft`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`thread_id`, forKey: .`thread_id`)
+        try c.encode(self.`followup_id`, forKey: .`followup_id`)
+        try c.encode(self.`restore_to_draft`, forKey: .`restore_to_draft`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("followup_dismiss", forKey: .type)
     }
 }
 

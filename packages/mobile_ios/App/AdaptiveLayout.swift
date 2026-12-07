@@ -219,7 +219,7 @@ struct CompanionDock: View {
     let live: LiveVoice
     /// Moss is open; the row reads as selected.
     let open: Bool
-    /// The row itself: opens Moss, or closes it where it has its own pane.
+    /// The row itself: opens the active companion's full-screen chat (Moss before there is one).
     let toggle: () -> Void
     /// Shows Moss for a finished voice message, which its conversation then sends.
     let reveal: () -> Void
@@ -250,6 +250,7 @@ struct CompanionDock: View {
                 .accessibilityLabel(bubbleAccessibilityLabel(name: active.name, count: badge, failed: model.failedCount))
                 .accessibilityValue(live.active ? "Live conversation" : voice.listening ? "Listening" : voice.speaking ? "Speaking" : model.accessibilityStatus)
                 .accessibilityAddTraits(open ? .isSelected : [])
+                .accessibilityHint(model.active?.id == active.id ? "Open \(active.name) chat" : "")
                 .accessibilityAction(named: "Settings", settings)
                 .accessibilityIdentifier("companion-dock")
                 talkButton(active.name)

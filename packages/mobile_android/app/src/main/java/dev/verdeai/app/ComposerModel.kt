@@ -625,6 +625,18 @@ internal class ComposerModel(
         fail(chat.dispatch { id, n, w -> EventFollowupCancel(now_ms=n, wall_time_ms=w, intent_id=id, workspace_id=workspaceId, thread_id=threadId, followup_id=f.id) })
     }
 
+    /** Sends a proven-undelivered follow-up as a fresh send or queue; single-flight with any active send. */
+    fun sendAgainFollowup(f: ChatFollowup) = action {
+        if (chat.latestComposer()?.send_operation?.state == "pending") return@action
+        fail(chat.dispatch { id, n, w -> EventFollowupSendAgain(now_ms=n, wall_time_ms=w, intent_id=id, workspace_id=workspaceId, thread_id=threadId, followup_id=f.id) })
+    }
+
+    /** Removes a follow-up card locally without sending any RPC; optionally restores its text into the draft. */
+    fun dismissFollowup(f: ChatFollowup, restoreToDraft: Boolean = false) = action {
+        if (restoreToDraft && !flush()) return@action
+        fail(chat.dispatch { id, n, w -> EventFollowupDismiss(now_ms=n, wall_time_ms=w, intent_id=id, workspace_id=workspaceId, thread_id=threadId, followup_id=f.id, restore_to_draft=restoreToDraft) })
+    }
+
     companion object {
         /** Each `draft_set` spends a core receipt, so typing is batched generously. */
         const val DRAFT_DELAY_MS = 600L
