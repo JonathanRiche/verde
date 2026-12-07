@@ -34,14 +34,25 @@ internal class AndroidAppSignals(context: Context) : AppSignals {
         // ProcessLifecycleOwner delays ON_STOP ~700 ms so rotation does not drop the socket;
         // the core then closes the WS immediately on `background`.
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
-            override fun onStart(owner: LifecycleOwner) { mutableForeground.value = true }
+            override fun onStart(owner: LifecycleOwner) {
+                // Re-read the active route on foreground so missed background callbacks never
+                // leave hosts stuck offline until force-close.
+                mutableNetwork.value = current()
+                mutableForeground.value = true
+            }
             override fun onStop(owner: LifecycleOwner) { mutableForeground.value = false }
         })
         connectivity.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                mutableNetwork.value = current()
+            }
             override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
                 mutableNetwork.value = state(network, capabilities)
             }
-            override fun onLost(network: Network) { mutableNetwork.value = NetworkState(false, "") }
+            override fun onLost(network: Network) {
+                val active = connectivity.activeNetwork
+                mutableNetwork.value = if (active == null || active == network) NetworkState(false, "") else current()
+            }
         })
     }
 

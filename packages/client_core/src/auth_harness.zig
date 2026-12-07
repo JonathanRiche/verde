@@ -304,3 +304,90 @@ test "sign out offline and lost revoke remain unconfirmed until explicit forget"
         try finishRemoval(&f, try find(try removal(&f, "forget_host", "forget"), "secure_store_delete"));
     }
 }
+
+test "paired host recovers from transient tls/cancelled failure on retry, foreground, and network change without force-close" {
+    // 1) Transient TLS failure while paired: stops hammering immediately, then recovers on retry_connection.
+    var f = try Fixture.init();
+    defer f.deinit();
+    _ = try f.token(try f.credential(try f.exchange(true)));
+    _ = try f.event("background", .{});
+    const probe1 = try find(try f.event("foreground", .{}), "tls_probe");
+    const blocked_batch = try f.event("tls_peer", .{
+        .effect_id = get(probe1, "effect_id").string,
+        .generation = get(probe1, "generation").string,
+        .origin = "https://host.example",
+        .spki_sha256 = "",
+        .system_trusted = false,
+        .@"error" = .{ .kind = "tls", .code = "certificate" },
+    });
+    try no(blocked_batch, "tls_probe");
+    try no(blocked_batch, "http_request");
+    try expect(f.host.state.auth.blocked and h.eq(f.host.state.auth.phase, "failed"));
+    // Explicit retry_connection re-probes from tls_probe (never sending credentials until verified).
+    const probe2 = try find(try f.event("retry_connection", .{ .intent_id = "retry-tls" }), "tls_probe");
+    try expect(!f.host.state.auth.blocked);
+    const discover = try find(try f.event("tls_peer", .{
+        .effect_id = get(probe2, "effect_id").string,
+        .generation = get(probe2, "generation").string,
+        .origin = "https://host.example",
+        .spki_sha256 = pin,
+        .system_trusted = true,
+        .@"error" = @as(?u8, null),
+    }), "http_request");
+    const token_req = try find(try f.response(discover, 200, .{
+        .access_protocol_version = 1,
+        .runtime_id = runtime_id,
+        .instance_id = instance_id,
+        .https_url = "https://host.example",
+        .wss_url = "wss://host.example/ws",
+        .capabilities = .{"access.pair.v1"},
+    }), "http_request");
+    _ = try f.token(token_req);
+    try expect(f.host.state.auth.token != null and !f.host.state.auth.blocked);
+
+    // 2) Same recoverable failure also clears on background -> foreground AND on network route change.
+    _ = try f.event("background", .{});
+    const probe3 = try find(try f.event("foreground", .{}), "tls_probe");
+    _ = try f.event("tls_peer", .{
+        .effect_id = get(probe3, "effect_id").string,
+        .generation = get(probe3, "generation").string,
+        .origin = "https://host.example",
+        .spki_sha256 = "",
+        .system_trusted = false,
+        .@"error" = .{ .kind = "tls", .code = "certificate" },
+    });
+    try expect(f.host.state.auth.blocked);
+    _ = try f.event("background", .{});
+    _ = try find(try f.event("foreground", .{}), "tls_probe");
+    try expect(!f.host.state.auth.blocked);
+
+    // Network route switch also unblocks a recoverable failure while staying in foreground.
+    const probe4 = try find(try f.event("network_changed", .{ .available = true, .network_id = "net-2" }), "tls_probe");
+    _ = try f.event("tls_peer", .{
+        .effect_id = get(probe4, "effect_id").string,
+        .generation = get(probe4, "generation").string,
+        .origin = "https://host.example",
+        .spki_sha256 = "",
+        .system_trusted = false,
+        .@"error" = .{ .kind = "tls", .code = "certificate" },
+    });
+    try expect(f.host.state.auth.blocked);
+    _ = try find(try f.event("network_changed", .{ .available = true, .network_id = "net-3" }), "tls_probe");
+    try expect(!f.host.state.auth.blocked);
+
+    // 3) Cancelled core.status handshake schedules retry instead of permanently blocking.
+    var g = try Fixture.init();
+    defer g.deinit();
+    const tok_batch = try g.token(try g.credential(try g.exchange(true)));
+    const status_req = try findUrl(tok_batch, "/api/rpc");
+    const cancelled_batch = try g.event("http_response", .{
+        .effect_id = get(status_req, "effect_id").string,
+        .generation = get(status_req, "generation").string,
+        .status = @as(?u16, null),
+        .headers = .{},
+        .body_base64 = @as(?[]const u8, null),
+        .@"error" = .{ .kind = "cancelled", .code = "cancelled" },
+    });
+    _ = try find(cancelled_batch, "set_timer");
+    try expect(!g.host.state.auth.blocked and h.eq(g.host.state.auth.phase, "reconnecting"));
+}

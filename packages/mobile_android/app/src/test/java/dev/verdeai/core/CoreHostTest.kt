@@ -422,6 +422,100 @@ class CoreHostTest {
         }
     }
 
+    @Test fun classifyTransportFailureSeparatesSocketDropsFromCertificateErrors() {
+        val conscryptReset = javax.net.ssl.SSLException(
+            "Read error: ssl=0x7f0000: I/O error during system call, Connection reset by peer"
+        )
+        assertEquals(
+            TransportFailure(TransportFailureKind.network, TransportFailureCode.reset),
+            EffectExecutor.classifyTransportFailure(conscryptReset),
+        )
+        assertEquals(
+            TransportFailure(TransportFailureKind.network, TransportFailureCode.reset),
+            EffectExecutor.classifyTransportFailure(javax.net.ssl.SSLHandshakeException("Connection closed by peer")),
+        )
+        assertEquals(
+            TransportFailure(TransportFailureKind.network, TransportFailureCode.reset),
+            EffectExecutor.classifyTransportFailure(
+                javax.net.ssl.SSLHandshakeException("Handshake aborted").apply { initCause(java.io.EOFException()) }
+            ),
+        )
+        assertEquals(
+            TransportFailure(TransportFailureKind.network, TransportFailureCode.reset),
+            EffectExecutor.classifyTransportFailure(
+                javax.net.ssl.SSLException("Write error").apply {
+                    initCause(java.net.SocketException("Software caused connection abort"))
+                }
+            ),
+        )
+        assertEquals(
+            TransportFailure(TransportFailureKind.timeout, TransportFailureCode.timeout),
+            EffectExecutor.classifyTransportFailure(
+                javax.net.ssl.SSLException("Read timed out").apply { initCause(java.net.SocketTimeoutException("timeout")) }
+            ),
+        )
+
+        // Genuine certificate / trust / pin / hostname errors remain TLS failures.
+        assertEquals(
+            TransportFailure(TransportFailureKind.tls, TransportFailureCode.certificate),
+            EffectExecutor.classifyTransportFailure(
+                javax.net.ssl.SSLHandshakeException("Trust anchor for certification path not found").apply {
+                    initCause(java.security.cert.CertPathValidatorException("untrusted"))
+                }
+            ),
+        )
+        assertEquals(
+            TransportFailure(TransportFailureKind.tls, TransportFailureCode.certificate),
+            EffectExecutor.classifyTransportFailure(
+                javax.net.ssl.SSLHandshakeException("Expired").apply {
+                    initCause(java.security.cert.CertificateException("expired"))
+                }
+            ),
+        )
+        assertEquals(
+            TransportFailure(TransportFailureKind.tls, TransportFailureCode.pin_mismatch),
+            EffectExecutor.classifyTransportFailure(
+                javax.net.ssl.SSLPeerUnverifiedException("Certificate pinning failure!\n  Peer certificate chain:")
+            ),
+        )
+        assertEquals(
+            TransportFailure(TransportFailureKind.tls, TransportFailureCode.hostname),
+            EffectExecutor.classifyTransportFailure(javax.net.ssl.SSLPeerUnverifiedException("Hostname host.example not verified")),
+        )
+    }
+
+    @Test fun probeEvictsWarmPooledSocketBeforeReconnect() = runBlocking {
+        TlsFixture().use { fixture ->
+            val core = FakeCore()
+            val host = CoreHost.create(config, executor(client=fixture.client), core)
+            try {
+                fixture.server.enqueue(MockResponse().setBody("first"))
+                core.effects = listOf(fixture.http("r1"))
+                start(host)
+                assertEquals(200, core.next<EventHttpResponse>().status)
+                assertEquals(0, fixture.server.takeRequest(2, TimeUnit.SECONDS)!!.sequenceNumber)
+
+                // Warm request reuses pooled TLS socket.
+                fixture.server.enqueue(MockResponse().setBody("second"))
+                core.effects = listOf(fixture.http("r2"))
+                host.send { n,w -> EventForeground(now_ms=n, wall_time_ms=w) }
+                assertEquals(200, core.next<EventHttpResponse>().status)
+                assertEquals(1, fixture.server.takeRequest(2, TimeUnit.SECONDS)!!.sequenceNumber)
+
+                // A fresh TLS probe evicts the idle pooled socket so subsequent HTTP uses a clean connection.
+                core.effects = listOf(EffectTlsProbe("probe", "1", fixture.origin))
+                host.send { n,w -> EventForeground(now_ms=n, wall_time_ms=w) }
+                assertEquals(fixture.pin, core.next<EventTlsPeer>().spki_sha256)
+
+                fixture.server.enqueue(MockResponse().setBody("fresh"))
+                core.effects = listOf(fixture.http("r3"))
+                host.send { n,w -> EventForeground(now_ms=n, wall_time_ms=w) }
+                assertEquals(200, core.next<EventHttpResponse>().status)
+                assertEquals(0, fixture.server.takeRequest(2, TimeUnit.SECONDS)!!.sequenceNumber)
+            } finally { host.close() }
+        }
+    }
+
     @Test fun encryptedStoreRoundTripAndTampering() = runBlocking {
         val master = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
         val serializer = CredentialSerializer { master }

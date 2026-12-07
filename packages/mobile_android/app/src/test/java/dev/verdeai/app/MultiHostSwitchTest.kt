@@ -373,6 +373,117 @@ class MultiHostSwitchTest {
         compose.onAllNodes(hasText("SLS Chat v1"), useUnmergedTree = true)[0].assertExists()
     }
 
+    @Test fun transientConnectionFailureRecoversOnHostSwitchAndForegroundWithoutForceClose() {
+        launch { core ->
+            core.syncDelayMs = 15
+            core.refreshDelayMs = 40
+            core.setDataset(hostDataset(core.saved.id, version = 1))
+        }
+        await { browse.state.value.hostId == "lightning" && browse.state.value.hasSynced && cores["sls"]?.synced == true }
+
+        // Confirm initial SLS access works.
+        compose.runOnUiThread { hosts.select("sls") }
+        await { browse.state.value.hostId == "sls" && visibleChatTitles(browse.state.value) == listOf("SLS Chat v1") }
+
+        // 1) Switch to Lightning while SLS suffers a transient connection failure ("Connection failed").
+        compose.runOnUiThread { hosts.select("lightning") }
+        await { browse.state.value.hostId == "lightning" }
+        val sls = cores["sls"]!!
+        sls.enterFailed(
+            error = LocalError(domain = "auth", code = "tls_rejected", message = "Connection failed", retryable = false),
+            nextDataset = hostDataset("sls", version = 2),
+        )
+        pushCoreState("sls")
+
+        // Switching back to SLS while the app stays open recovers automatically and loads SLS chats.
+        compose.runOnUiThread { hosts.select("sls") }
+        await { browse.state.value.hostId == "sls" && visibleChatTitles(browse.state.value) == listOf("SLS Chat v2") }
+        assertEquals("ready", browse.state.value.host?.connection)
+        assertNull(browse.state.value.host?.error)
+        compose.waitForIdle()
+        compose.onAllNodes(hasText("SLS Chat v2"), useUnmergedTree = true).assertCountEquals(2)
+
+        // 2) While already viewing SLS, a transient failure surfaces "Connection failed",
+        //    and background -> foreground recovers automatically without force-closing the app.
+        sls.enterFailed(
+            error = LocalError(domain = "auth", code = "cancelled", message = "Connection failed", retryable = false),
+            nextDataset = hostDataset("sls", version = 3),
+        )
+        pushCoreState("sls")
+        await { browse.state.value.hostId == "sls" && browse.state.value.host?.connection == "failed" }
+        val failedBanner = browseBanner(browse.state.value, NOW)
+        assertNotNull(failedBanner)
+        assertEquals(BannerAction.Retry, failedBanner!!.action)
+        assertTrue(failedBanner.text.contains("Can't reach SLS", ignoreCase = true))
+
+        signals.foreground.value = false
+        await { browse.state.value.host?.lifecycle == Lifecycle.background }
+        signals.foreground.value = true
+        await { browse.state.value.hostId == "sls" && visibleChatTitles(browse.state.value) == listOf("SLS Chat v3") }
+        assertEquals("ready", browse.state.value.host?.connection)
+        assertNull(browse.state.value.host?.error)
+    }
+
+    @Test fun genuineOfflineAndUnreachableRemainAccurateAndTerminalAuthStaysBlocked() {
+        launch { core ->
+            core.syncDelayMs = 15
+            core.refreshDelayMs = 40
+            core.setDataset(hostDataset(core.saved.id, version = 1))
+        }
+        await { browse.state.value.hostId == "lightning" && browse.state.value.hasSynced && cores["sls"]?.synced == true }
+
+        // 1) Genuinely unreachable host stays failed (never falsely ready), then recovers once reachable.
+        val sls = cores["sls"]!!
+        sls.enterFailed(
+            error = LocalError(domain = "auth", code = "tls_rejected", message = "Connection failed", retryable = false),
+            nextDataset = hostDataset("sls", version = 2),
+            unreachable = true,
+        )
+        pushCoreState("sls")
+        compose.runOnUiThread { hosts.select("sls") }
+        await { browse.state.value.hostId == "sls" && sls.events.any { it is EventRetryConnection } }
+        await { browse.state.value.host?.connection == "failed" && browse.state.value.host?.phase == "failed" }
+        val unreachableBanner = browseBanner(browse.state.value, NOW)
+        assertNotNull(unreachableBanner)
+        assertEquals(BannerAction.Retry, unreachableBanner!!.action)
+        assertTrue(unreachableBanner.text.contains("Can't reach SLS", ignoreCase = true))
+
+        // Host becomes reachable again -> foreground recovery loads fresh SLS chats.
+        sls.unreachable = false
+        signals.foreground.value = false
+        await { browse.state.value.host?.lifecycle == Lifecycle.background }
+        signals.foreground.value = true
+        await { browse.state.value.hostId == "sls" && visibleChatTitles(browse.state.value) == listOf("SLS Chat v2") }
+        assertEquals("ready", browse.state.value.host?.connection)
+
+        // 2) Genuine device offline reports offline accurately until connectivity returns.
+        signals.network.value = NetworkState(false, "")
+        await { !browse.state.value.networkAvailable && browse.state.value.host?.connection == "offline" }
+        assertTrue(browseBanner(browse.state.value, NOW)?.text?.contains("offline", ignoreCase = true) == true)
+        signals.network.value = NetworkState(true, "net-2")
+        await { browse.state.value.networkAvailable && browse.state.value.host?.connection == "ready" }
+
+        // 3) Terminal repair_required must NOT auto-retry on host switch or foreground resume.
+        compose.runOnUiThread { hosts.select("lightning") }
+        await { browse.state.value.hostId == "lightning" }
+        val retriesBefore = sls.events.count { it is EventRetryConnection }
+        sls.enterFailed(
+            error = LocalError(domain = "auth", code = "repair_required", message = "Pair again", retryable = false),
+            authState = "repair_required",
+        )
+        pushCoreState("sls")
+        compose.runOnUiThread { hosts.select("sls") }
+        await { browse.state.value.hostId == "sls" && browse.state.value.host?.auth_state == "repair_required" }
+        assertTrue(
+            "Terminal repair_required must not trigger automatic retry_connection",
+            awaitFalseFor(150) { sls.events.count { it is EventRetryConnection } > retriesBefore },
+        )
+        val repairBanner = browseBanner(browse.state.value, NOW)
+        assertNotNull(repairBanner)
+        assertEquals(BannerAction.Hosts, repairBanner!!.action)
+        assertTrue(repairBanner.text.contains("Pair again", ignoreCase = true))
+    }
+
     @Test fun oversizedHostCacheCompactsAndPreservesOpenChats() = runBlocking {
         assertTrue(saveOversizedHost("busy-host"))
         val loaded = cache.load("busy-host")
@@ -495,6 +606,7 @@ class MultiHostSwitchTest {
         @Volatile private var syncError: LocalError? = null
         @Volatile private var loading = false
         @Volatile private var inBackoff = false
+        @Volatile var unreachable = false
         private var network = true
         private var sequence = 0
 
@@ -506,6 +618,28 @@ class MultiHostSwitchTest {
             syncError = err
             loading = false
             row = row.copy(phase = "ready", sync_state = "stale", connection = "ready")
+        }
+
+        fun enterFailed(
+            error: LocalError,
+            authState: String = "paired",
+            nextDataset: HostDataset? = null,
+            unreachable: Boolean = false,
+        ) {
+            if (nextDataset != null) pendingDataset = nextDataset
+            this.unreachable = unreachable
+            inBackoff = false
+            loading = false
+            syncError = null
+            row = row.copy(
+                auth_state = authState,
+                phase = "failed",
+                sync_state = if (synced) "stale" else "empty",
+                connection = "failed",
+                connection_notice = true,
+                retry_at_ms = null,
+                error = error,
+            )
         }
 
         fun enterBackoff(backoffMs: Long, nextDataset: HostDataset) {
@@ -539,10 +673,18 @@ class MultiHostSwitchTest {
             }
             when (decoded) {
                 is EventForeground -> {
+                    val wasBackground = row.lifecycle != Lifecycle.foreground
+                    val failedRecoverable = row.phase == "failed" && row.auth_state == "paired" &&
+                        row.error?.code != "repair_required"
                     row = row.copy(lifecycle = Lifecycle.foreground)
-                    if (!synced && !inBackoff && syncError == null) connect()
+                    if (wasBackground && failedRecoverable && network) {
+                        loading = true
+                        syncError = null
+                        row = row.copy(phase = "connecting", sync_state = if (synced) "stale" else "loading", connection = "resuming", retry_at_ms = null, error = null)
+                        timer("refresh", refreshDelayMs)
+                    } else if (!synced && !inBackoff && syncError == null && row.phase != "failed") connect()
                 }
-                is EventBackground -> row = row.copy(lifecycle = Lifecycle.background, phase = "disabled", connection = "offline")
+                is EventBackground -> row = row.copy(lifecycle = Lifecycle.background, phase = if (row.phase == "failed") "failed" else "disabled", connection = if (row.phase == "failed") "failed" else "offline")
                 is EventNetworkChanged -> {
                     network = decoded.available
                     if (network) connect()
@@ -557,12 +699,23 @@ class MultiHostSwitchTest {
                         row = row.copy(phase = "ready", sync_state = "ready", connection = "ready", connection_notice = false, error = null)
                     }
                     "refresh" -> if (loading) {
-                        pendingDataset?.let { dataset = it; pendingDataset = null }
-                        synced = true
                         loading = false
-                        syncError = null
                         inBackoff = false
-                        row = row.copy(phase = "ready", sync_state = "ready", connection = "ready", connection_notice = false, retry_at_ms = null, error = null)
+                        if (unreachable) {
+                            row = row.copy(
+                                phase = "failed",
+                                sync_state = if (synced) "stale" else "empty",
+                                connection = "failed",
+                                connection_notice = true,
+                                retry_at_ms = null,
+                                error = LocalError(domain = "auth", code = "tls_rejected", message = "Connection failed", retryable = false),
+                            )
+                        } else {
+                            pendingDataset?.let { dataset = it; pendingDataset = null }
+                            synced = true
+                            syncError = null
+                            row = row.copy(phase = "ready", sync_state = "ready", connection = "ready", connection_notice = false, retry_at_ms = null, error = null)
+                        }
                     }
                 }
                 is EventRetryConnection -> {
@@ -570,7 +723,7 @@ class MultiHostSwitchTest {
                         inBackoff = false
                         loading = true
                         syncError = null
-                        row = row.copy(phase = "ready", sync_state = "loading", retry_at_ms = null, error = null)
+                        row = row.copy(phase = "connecting", sync_state = "loading", connection = "resuming", retry_at_ms = null, error = null)
                         timer("refresh", refreshDelayMs)
                     }
                 }

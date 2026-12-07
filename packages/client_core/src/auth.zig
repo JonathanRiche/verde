@@ -45,6 +45,8 @@ pub const State = struct {
     retry_at_ms: ?i64 = null,
     trust_intent: ?[]const u8 = null,
     storage_retry: ?h.Pending = null,
+    blocked_network_id: []const u8 = "",
+    blocked_network_available: bool = false,
 };
 
 pub fn encode64(a: std.mem.Allocator, bytes: []const u8) E![]const u8 {
@@ -122,10 +124,64 @@ fn fail(tx: *h.Transaction, code: []const u8, retryable: bool) void {
     tx.state.auth.phase = "failed";
     tx.state.auth.blocked = !retryable;
     if (!retryable) {
+        tx.state.auth.blocked_network_id = tx.state.network_id;
+        tx.state.auth.blocked_network_available = tx.state.network_available;
         tx.state.auth.stop_pending = true;
         if (tx.state.auth.pair) |pair| operation(tx, pair.intent_id, "failed", tx.state.host_error);
         tx.state.auth.pair = null;
     }
+    tx.changed = true;
+}
+
+/// True when an already-paired host stopped on a transient/environmental failure
+/// (such as a TLS drop, proxy error, cancelled handshake, or corrupt frame) rather
+/// than an explicit user, credential, identity, storage, or version block.
+/// Recovery always restarts from `tls_probe` with no bearer token, matching cold launch.
+pub fn canRecoverPaired(s: *const h.State) bool {
+    const a = &s.auth;
+    if (!eq(s.auth_state, "paired") or a.credential == null or a.credential_invalid) return false;
+    if (!a.profile_loaded or !a.credential_loaded or a.pin == null) return false;
+    if (a.removal.wiping or a.pair != null or a.proposal != null or a.storage_retry != null) return false;
+    if (s.rpc.update_required or s.rpc.phase == .awaiting_trust) return false;
+    if (s.host_error) |err| {
+        if (eq(err.code, "repair_required") or eq(err.code, "trust_denied") or
+            eq(err.code, "exchange_uncertain") or eq(err.code, "stored_profile_invalid") or
+            eq(err.code, "stored_credential_invalid") or eq(err.code, "update_required") or
+            eq(err.code, "runtime_changed") or eq(err.code, "identity_rejected"))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn cancelRetry(tx: *h.Transaction) E!void {
+    tx.state.auth.retry = null;
+    tx.state.auth.retry_at_ms = null;
+    tx.state.auth.retry_attempt = 0;
+    var i: usize = 0;
+    while (i < tx.state.pending.len) {
+        if (tx.state.pending[i].kind == .timer and eq(tx.state.pending[i].purpose, "auth_retry")) {
+            _ = try tx.emit("cancel_timer", .{ .timer_id = tx.state.pending[i].id });
+            try tx.remove(i);
+        } else i += 1;
+    }
+}
+
+/// Drops any failed/stale session and clears recoverable blocks so the next
+/// `advance` re-probes cleanly from `tls_probe`, equivalent to a cold launch.
+pub fn resetForReconnect(tx: *h.Transaction) E!void {
+    try cancelRetry(tx);
+    suspendSession(tx);
+    try tx.invalidateTransport();
+    tx.state.auth.blocked = false;
+    tx.state.auth.stop_pending = false;
+    tx.state.auth.blocked_network_id = "";
+    tx.state.auth.blocked_network_available = false;
+    tx.state.host_error = null;
+    tx.state.link.outage_since_ms = null;
+    tx.state.link.notice = false;
+    tx.state.link.lasting = false;
     tx.changed = true;
 }
 fn has(tx: *h.Transaction, key: []const u8) bool {
@@ -196,15 +252,17 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
             } else if (std.mem.endsWith(u8, pending.key, "/profile")) {
                 try store(tx, "profile", s.candidate.?);
             } else try store(tx, "credential", s.credential.?);
-        } else if (s.blocked or (!s.profile_loaded and !s.credential_loaded)) return false;
-        s.retry = null;
-        s.retry_at_ms = null;
-        var i: usize = 0;
-        while (i < tx.state.pending.len) {
-            if (tx.state.pending[i].kind == .timer and eq(tx.state.pending[i].purpose, "auth_retry")) {
-                _ = try tx.emit("cancel_timer", .{ .timer_id = tx.state.pending[i].id });
-                try tx.remove(i);
-            } else i += 1;
+        } else if (s.blocked) {
+            if (!canRecoverPaired(&tx.state)) return false;
+            try resetForReconnect(tx);
+        } else if (!s.profile_loaded and !s.credential_loaded) {
+            return false;
+        } else {
+            try cancelRetry(tx);
+            if (tx.state.rpc.phase == .failed and canRecoverPaired(&tx.state)) {
+                suspendSession(tx);
+                try tx.invalidateTransport();
+            }
         }
         tx.state.host_error = null;
         operation(tx, id, "succeeded", null);
@@ -292,19 +350,27 @@ pub fn advance(tx: *h.Transaction) E!void {
         return;
     }
     if (s.blocked) {
-        h.rpc.clearBearer(tx);
-        if (!s.stop_pending) return;
-        s.stop_pending = false;
-        for (tx.state.pending) |pending| {
-            if (pending.kind == .http or pending.kind == .socket or pending.kind == .timer or pending.kind == .tls) {
-                const phase = s.phase;
-                suspendSession(tx);
-                try tx.invalidateTransport();
-                s.phase = phase;
-                break;
+        // A network route change (e.g. Tailscale/Wi-Fi/cellular recovery) clears
+        // recoverable paired-host blocks so warm resume behaves like cold launch.
+        if (tx.state.lifecycle == .foreground and tx.state.network_available and canRecoverPaired(&tx.state) and
+            (!s.blocked_network_available or !eq(s.blocked_network_id, tx.state.network_id)))
+        {
+            try resetForReconnect(tx);
+        } else {
+            h.rpc.clearBearer(tx);
+            if (!s.stop_pending) return;
+            s.stop_pending = false;
+            for (tx.state.pending) |pending| {
+                if (pending.kind == .http or pending.kind == .socket or pending.kind == .timer or pending.kind == .tls) {
+                    const phase = s.phase;
+                    suspendSession(tx);
+                    try tx.invalidateTransport();
+                    s.phase = phase;
+                    break;
+                }
             }
+            return;
         }
-        return;
     }
     // A background grace hold keeps the ready session as is: no refresh, ticket or reconnect.
     if (h.link.holding(&tx.state)) return;
@@ -314,7 +380,14 @@ pub fn advance(tx: *h.Transaction) E!void {
         if (tx.state.host_error) |failure| {
             suspendSession(tx);
             try tx.invalidateTransport();
-            if (failure.retryable) try retry(tx, "auth_rpc") else fail(tx, failure.code, false);
+            if (failure.retryable or (eq(failure.code, "cancelled") and canRecoverPaired(&tx.state))) {
+                try retry(tx, "auth_rpc");
+            } else fail(tx, failure.code, false);
+            return;
+        } else if (tx.state.rpc.phase == .failed and canRecoverPaired(&tx.state)) {
+            suspendSession(tx);
+            try tx.invalidateTransport();
+            try retry(tx, "auth_rpc");
             return;
         }
     }

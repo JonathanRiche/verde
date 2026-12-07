@@ -195,6 +195,10 @@ class EffectExecutor(
             .build().also { clients.add(it) }
     }
 
+    @Synchronized private fun evictPool() {
+        trustedPool?.evictAll()
+    }
+
     @Synchronized private fun release(client: OkHttpClient) {
         clients.remove(client)
         if (closed.get() || client.connectionPool !== trustedPool) client.connectionPool.evictAll()
@@ -229,6 +233,7 @@ class EffectExecutor(
                 override fun onFailure(call: Call, error: IOException) {
                     recordTiming()
                     calls.remove(e.effect_id); release(active)
+                    evictPool()
                     httpDone(e, null, emptyList(), null, if (call.isCanceled()) failure(TransportFailureKind.cancelled, TransportFailureCode.cancelled) else transport(error))
                 }
                 override fun onResponse(call: Call, response: Response) {
@@ -245,7 +250,10 @@ class EffectExecutor(
                             }
                             httpDone(e, it.code, it.headers.map { h -> Header(h.first, h.second) }, Base64.getEncoder().encodeToString(output.toByteArray()), null)
                         }
-                    } catch (error: Exception) { httpDone(e, null, emptyList(), null, transport(error)) }
+                    } catch (error: Exception) {
+                        if (error !is ResponseLimit) evictPool()
+                        httpDone(e, null, emptyList(), null, transport(error))
+                    }
                     finally { recordTiming(); calls.remove(e.effect_id); release(active) }
                 }
             })
@@ -276,6 +284,7 @@ class EffectExecutor(
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, error: IOException) {
                     calls.remove(e.effect_id); release(active)
+                    evictPool()
                     done(null, if (call.isCanceled()) failure(TransportFailureKind.cancelled, TransportFailureCode.cancelled) else transport(error))
                 }
                 override fun onResponse(call: Call, response: Response) {
@@ -444,6 +453,8 @@ class EffectExecutor(
 
     private val probes = ConcurrentHashMap.newKeySet<Socket>()
     private fun probe(e: EffectTlsProbe) { scope.launch {
+        // A fresh TLS probe starts a clean reconnect; evict any half-open pooled sockets.
+        evictPool()
         var pin = ""
         var trusted = false
         var error: TransportFailure? = null
@@ -485,14 +496,63 @@ class EffectExecutor(
     private class FileWriteFailure : IOException()
     private class ResponseLimit : IOException()
     private fun failure(kind: TransportFailureKind, code: TransportFailureCode) = TransportFailure(kind, code)
-    private fun transport(error: Throwable): TransportFailure = when (error) {
-        is FileWriteFailure -> failure(TransportFailureKind.resource, TransportFailureCode.unavailable)
-        is ResponseLimit -> failure(TransportFailureKind.resource, TransportFailureCode.resource)
-        is SSLPeerUnverifiedException -> failure(TransportFailureKind.tls,
-            if (error.message?.startsWith("Certificate pinning failure!") == true) TransportFailureCode.pin_mismatch else TransportFailureCode.hostname)
-        is SSLException -> failure(TransportFailureKind.tls, TransportFailureCode.certificate)
-        is SocketTimeoutException -> failure(TransportFailureKind.timeout, TransportFailureCode.timeout)
-        is IllegalArgumentException -> failure(TransportFailureKind.tls, TransportFailureCode.pin_mismatch)
-        else -> failure(TransportFailureKind.network, TransportFailureCode.unknown)
+    private fun transport(error: Throwable): TransportFailure = classifyTransportFailure(error)
+
+    companion object {
+        /**
+         * Classifies platform/OkHttp/Conscrypt exceptions without ever leaking peer text.
+         * On Android, Conscrypt raises [SSLException] / [SSLHandshakeException] for transient
+         * TCP resets, peer closes, and read timeouts over TLS sockets as well as genuine
+         * certificate failures. Only real trust/pin/hostname/certificate errors map to `tls`;
+         * socket drops map to retryable `network` / `timeout` so a transient Tailscale or radio
+         * blip never permanently blocks the host until force-close.
+         */
+        internal fun classifyTransportFailure(error: Throwable): TransportFailure = when (error) {
+            is FileWriteFailure -> TransportFailure(TransportFailureKind.resource, TransportFailureCode.unavailable)
+            is ResponseLimit -> TransportFailure(TransportFailureKind.resource, TransportFailureCode.resource)
+            is SSLPeerUnverifiedException -> TransportFailure(
+                TransportFailureKind.tls,
+                if (error.message?.startsWith("Certificate pinning failure!") == true) TransportFailureCode.pin_mismatch
+                else TransportFailureCode.hostname,
+            )
+            is SSLException -> classifySslFailure(error)
+            is SocketTimeoutException -> TransportFailure(TransportFailureKind.timeout, TransportFailureCode.timeout)
+            is IllegalArgumentException -> TransportFailure(TransportFailureKind.tls, TransportFailureCode.pin_mismatch)
+            else -> TransportFailure(TransportFailureKind.network, TransportFailureCode.unknown)
+        }
+
+        private fun classifySslFailure(error: SSLException): TransportFailure {
+            val chain = generateSequence<Throwable>(error) { it.cause }.take(16).toList()
+            if (chain.any {
+                    it is java.security.cert.CertificateException ||
+                        it is java.security.cert.CertPathValidatorException ||
+                        it is java.security.cert.CertPathBuilderException
+                }) {
+                return TransportFailure(TransportFailureKind.tls, TransportFailureCode.certificate)
+            }
+            if (chain.any { it is SocketTimeoutException }) {
+                return TransportFailure(TransportFailureKind.timeout, TransportFailureCode.timeout)
+            }
+            if (chain.any {
+                    it is java.io.EOFException ||
+                        it is java.net.SocketException ||
+                        it is java.io.InterruptedIOException
+                }) {
+                return TransportFailure(TransportFailureKind.network, TransportFailureCode.reset)
+            }
+            val msg = error.message.orEmpty()
+            val transientDrop = msg.contains("Connection closed by peer", ignoreCase = true) ||
+                msg.contains("Connection reset", ignoreCase = true) ||
+                msg.contains("Software caused connection abort", ignoreCase = true) ||
+                msg.contains("Broken pipe", ignoreCase = true) ||
+                msg.contains("Network is unreachable", ignoreCase = true) ||
+                msg.contains("I/O error during system call", ignoreCase = true) ||
+                msg.contains("unexpected end of stream", ignoreCase = true)
+            if (transientDrop) return TransportFailure(TransportFailureKind.network, TransportFailureCode.reset)
+            if (error is SSLHandshakeException || error is SSLProtocolException) {
+                return TransportFailure(TransportFailureKind.tls, TransportFailureCode.certificate)
+            }
+            return TransportFailure(TransportFailureKind.network, TransportFailureCode.reset)
+        }
     }
 }

@@ -183,11 +183,14 @@ internal class BrowseModel(
         var synced = mutableState.value.hasSynced
         var autoWoke = false
         var wasOnline = mutableState.value.networkAvailable
+        var wasForeground = signals?.foreground?.value ?: true
         val onlineFlow = signals?.network?.map { it.available }?.distinctUntilChanged() ?: flowOf(true)
-        combine(core.shared, onlineFlow) { snap, online -> snap to online }.collect { (snap, online) ->
+        val foregroundFlow = signals?.foreground ?: flowOf(true)
+        combine(core.shared, onlineFlow, foregroundFlow) { snap, online, fg -> Triple(snap, online, fg) }.collect { (snap, online, fg) ->
             if (!active()) return@collect
-            if (online && !wasOnline) autoWoke = false
+            if ((online && !wasOnline) || (fg && !wasForeground)) autoWoke = false
             wasOnline = online
+            wasForeground = fg
 
             val view = snap.hosts?.data?.items?.firstOrNull()
             val home = snap.home?.data
@@ -214,12 +217,13 @@ internal class BrowseModel(
             val canWake = online && view != null && auth == "paired" &&
                 view.lifecycle == Lifecycle.foreground && view.trust_proposal == null && !view.update_required
             if (canWake && !autoWoke) {
-                val inBackoff = view.phase == "reconnecting" || view.retry_at_ms != null ||
-                    (view.phase == "failed" && view.error?.retryable == true)
+                val inBackoff = view.phase == "reconnecting" || view.retry_at_ms != null
+                val recoverableFailure = (view.phase == "failed" || view.connection == "failed") &&
+                    (view.error == null || view.error.code !in TERMINAL_HOST_ERRORS)
                 val hasSyncError = home?.error != null || workspaces?.error != null
                 val idleUnsynced = view.phase == "ready" && view.sync_state in setOf("empty", "stale")
                 val returningRefresh = isSwitch && view.phase == "ready" && view.sync_state == "ready"
-                if (inBackoff || hasSyncError || idleUnsynced || returningRefresh) {
+                if (inBackoff || recoverableFailure || hasSyncError || idleUnsynced || returningRefresh) {
                     autoWoke = true
                     launch {
                         try {
@@ -336,5 +340,12 @@ internal class BrowseModel(
 
     override fun onCleared() { scope.cancel() }
 
-    companion object { const val REFRESH_TIMEOUT_MS = 15_000L }
+    companion object {
+        const val REFRESH_TIMEOUT_MS = 15_000L
+        private val TERMINAL_HOST_ERRORS = setOf(
+            "repair_required", "trust_denied", "exchange_uncertain",
+            "stored_profile_invalid", "stored_credential_invalid",
+            "update_required", "runtime_changed", "identity_rejected",
+        )
+    }
 }
