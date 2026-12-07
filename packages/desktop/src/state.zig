@@ -85,6 +85,7 @@ const file_viewer_controller = @import("state/file_viewer_controller.zig");
 const herdr_controller = @import("state/herdr_controller.zig");
 const handoff_controller = @import("state/handoff_controller.zig");
 const rewind_controller = @import("state/rewind_controller.zig");
+const bug_report_controller = @import("state/bug_report_controller.zig");
 const daemon_upgrade_controller = @import("state/daemon_upgrade_controller.zig");
 const daemon_features = @import("daemon/features.zig");
 const settings_controller = @import("state/settings_controller.zig");
@@ -2405,6 +2406,9 @@ pub const PaletteModalAction = enum {
     rewind_conversation_only,
     rewind_cancel,
     rewind_apply,
+    /// "Report a bug" sheet: index = `bug_report_controller.Control`.
+    bug_report_control,
+    bug_report_describe_input,
     project_import_browse,
     project_import_submit,
     project_import_create_dir,
@@ -2574,6 +2578,7 @@ pub const BackgroundTaskActionHit = struct {
 };
 
 pub const PaletteModalTextFocus = enum {
+    bug_report_description,
     cookie_import_search,
     commit_message,
     none,
@@ -5267,6 +5272,8 @@ pub const AppState = struct {
     handoff_controller: handoff_controller.State,
     /// "Rewind to here…" review sheet (state/rewind_controller.zig).
     rewind_controller: rewind_controller.State = .{},
+    /// "Report a bug" sheet (state/bug_report_controller.zig).
+    bug_report: bug_report_controller.State = .{},
     /// Deferred session-daemon upgrade notice and its restart action.
     daemon_upgrade_controller: daemon_upgrade_controller.Controller = .{},
     /// Command palette (Ctrl+Shift+P overlay). `ui/command_palette.zig` owns result
@@ -6369,6 +6376,7 @@ pub const AppState = struct {
             self.git_changes.overlayOpen() or
             self.handoff_controller.sheet_open or
             self.rewind_controller.phase != .closed or
+            self.bug_report.open() or
             self.project_controller.show_creator or
             self.settings_controller.modal_visible or
             self.workspaceSettingsOpen() or
@@ -9144,6 +9152,9 @@ pub const AppState = struct {
     pub const canRewindCurrentChat = rewind_controller.canRewindCurrentChat;
     pub const cancelRewind = rewind_controller.cancelRewind;
     pub const pollRewind = rewind_controller.pollRewind;
+    pub const openBugReport = bug_report_controller.openBugReport;
+    pub const closeBugReport = bug_report_controller.closeBugReport;
+    pub const pollBugReport = bug_report_controller.pollBugReport;
     pub const daemonUpgradeNotice = daemon_upgrade_controller.notice;
     pub const daemonRestartAvailable = daemon_upgrade_controller.restartAvailable;
     pub const restartDaemonNow = daemon_upgrade_controller.restartNow;
@@ -16807,6 +16818,7 @@ pub const AppState = struct {
                 .handoff_menu_option,
                 .handoff_menu_close,
                 .handoff_preview_toggle,
+                .bug_report_control,
                 .rewind_earlier,
                 .rewind_later,
                 .rewind_file_toggle,
@@ -16914,6 +16926,7 @@ pub const AppState = struct {
                 .command_palette_input,
                 .cookie_import_search_input,
                 .commit_sheet_message_input,
+                .bug_report_describe_input,
                 => false,
             };
             if (interactive and hit.rect.contains(point)) return true;
@@ -18198,6 +18211,7 @@ pub const AppState = struct {
         self.thread_import_threads.deinit(self.allocator);
         if (self.handoff_controller.preview) |preview| self.allocator.free(preview);
         self.rewind_controller.deinit(self.allocator);
+        self.bug_report.deinit(self.allocator);
         self.daemon_upgrade_controller.deinit();
         self.clearOpencodeModelOptions();
         self.clearClaudeModelOptions();

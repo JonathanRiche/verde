@@ -9,6 +9,16 @@ test {
     _ = @import("main.zig");
     _ = @import("utils.zig");
     _ = @import("cli/main.zig");
+    _ = @import("cli/bug_report.zig");
+    _ = @import("bug_report/redact.zig");
+    _ = @import("bug_report/evidence.zig");
+    _ = @import("bug_report/brief.zig");
+    _ = @import("bug_report/issue.zig");
+    _ = @import("bug_report/store.zig");
+    _ = @import("bug_report/submit.zig");
+    _ = @import("bug_report/workflow.zig");
+    _ = @import("state/bug_report_controller.zig");
+    _ = @import("ui/bug_report_sheet.zig");
     _ = @import("browser/screenshot.zig");
     // The GUI side of the Linux helper protocol (shm slots, frame socket).
     if (@import("builtin").os.tag == .linux) _ = @import("browser/platform/linux_wpe.zig");

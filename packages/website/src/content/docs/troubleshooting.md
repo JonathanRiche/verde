@@ -242,5 +242,9 @@ that outlives the desktop window. Useful properties when debugging:
 ## Getting help
 
 - [GitHub issues](https://github.com/JonathanRiche/verde/issues) for bugs and feature requests.
+- To report a bug with the relevant log lines attached, run **Report a bug…** from the command
+  palette, or `verde bug-report` in a terminal (it works when the app will not start). Both redact
+  the logs, show you the draft, and file it only when you submit. See the
+  [CLI reference](/docs/cli#bug-reports).
 - [CLI reference](/docs/cli) and [Configuration & state](/docs/config) for the full programmatic surface.
 - [Provider setup](/docs/providers) for provider-specific setup and authentication.

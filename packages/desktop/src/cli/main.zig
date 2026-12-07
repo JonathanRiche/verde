@@ -9,6 +9,7 @@ const completion = @import("completion.zig");
 const output = @import("output.zig");
 const runtime_profiles_cli = @import("runtime_profiles.zig");
 const lease_run = @import("lease_run.zig");
+const bug_report = @import("bug_report.zig");
 const workspace_process_poll = @import("workspace_process_poll.zig");
 const herdr = @import("../workspace/herdr.zig");
 const platform_ipc = @import("../platform/ipc.zig");
@@ -147,6 +148,10 @@ fn dispatchArgs(allocator: std.mem.Allocator, io: std.Io, argv: []const []const 
         try handleDaemon(allocator, out, argv[0], parsed.rest);
         return .handled;
     }
+    if (std.mem.eql(u8, parsed.command, "bug-report")) {
+        try bug_report.handle(allocator, out, io, parsed.rest);
+        return .handled;
+    }
     if (std.mem.eql(u8, parsed.command, "live")) {
         try handleLive(allocator, out, io, parsed.rest);
         return .handled;
@@ -217,6 +222,8 @@ fn printHelp(out: output.Output) !void {
         \\  verde core <command>          Query the session daemon headless core
         \\  verde daemon <command>        Show or restart the background service (session daemon)
         \\  verde schedule <command>      Manage scheduled tasks (prompts sent later or on a repeat)
+        \\  verde bug-report [command]    Draft a bug report from recent Verde logs, review it, and
+        \\                                submit it to Verde's GitHub issues (works with the app closed)
         \\  verde live <command>          Talk to the running app
         \\  verde lease run -- <command>  Run a build/install under a workspace lease: waits in line,
         \\                                reuses an identical run on unchanged sources, releases on exit
@@ -430,6 +437,7 @@ fn printCapabilities(allocator: std.mem.Allocator, out: output.Output, json: boo
             .schedule = spec.schedule_commands[0..],
             .core = CORE_COMMANDS[0..],
             .daemon = spec.daemon_commands[0..],
+            .bug_report = spec.bug_report_commands[0..],
             .live = spec.live_capabilities[0..],
             .completion = spec.shells[0..],
             .encodings = spec.encodings[0..],
@@ -459,6 +467,7 @@ fn printCapabilities(allocator: std.mem.Allocator, out: output.Output, json: boo
         \\  session: list, inspect, new, attach, write, tail, screen, kill, cleanup
         \\  schedule: list, add, enable, disable, remove, run
         \\  core: status, capabilities, snapshot, changes
+        \\  bug-report: draft, show, list, submit
         \\  live: status, workspaces, panes, pane control, chat control, terminal text/key/process/agent control
         \\  completion: bash, zsh, fish, powershell
         \\  encodings: json, jsonl

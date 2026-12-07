@@ -2995,6 +2995,7 @@ pub const Daemon = struct {
         if (std.mem.eql(u8, method, headless.providers_protocol.METHOD_PROVIDER_HOOKS_SET)) return try self.providerHooksSetResponse(id_value, params);
         if (std.mem.eql(u8, method, headless.providers_protocol.METHOD_PROVIDER_MCP_SET)) return try self.providerMcpSetResponse(id_value, params);
         if (std.mem.eql(u8, method, headless.providers_protocol.METHOD_PROVIDER_TITLE_GENERATE)) return try self.providerTitleGenerateResponse(id_value, params);
+        if (std.mem.eql(u8, method, headless.providers_protocol.METHOD_PROVIDER_TRIAGE_RUN)) return try self.providerTriageRunResponse(id_value, params);
         if (isFxLifecycleMethod(method)) return try self.fxLifecycleResponse(id_value, method, params);
         if (std.mem.eql(u8, method, store_protocol.METHOD_CONFIG_FAVORITE_MODEL_SET)) return try self.configFavoriteModelSetResponse(id_value, params);
         if (std.mem.eql(u8, method, store_protocol.METHOD_CONFIG_UI_SET)) return try self.configUiSetResponse(id_value, params);
@@ -9894,6 +9895,68 @@ pub const Daemon = struct {
         });
     }
 
+    /// `provider.triage.run`: answers one self-contained prompt with the
+    /// user's default new-chat provider and model, for `verde bug-report`.
+    /// No chat, thread or workspace is created. The brief forbids tool use;
+    /// this side enforces it by denying every approval and stopping at a
+    /// deadline. Runs unlocked (see methodRunsUnlocked).
+    fn providerTriageRunResponse(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+        var parsed = parseDaemonParams(headless.providers_protocol.TriageRunRequest, self.allocator, params) catch
+            return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid provider triage request");
+        defer parsed.deinit();
+        const request = parsed.value;
+        if (request.prompt.len == 0 or request.prompt.len > headless.providers_protocol.TRIAGE_PROMPT_MAX_BYTES or !std.fs.path.isAbsolute(request.cwd)) {
+            return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid provider triage request");
+        }
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var config = blk: {
+            self.config_mutex.lock();
+            defer self.config_mutex.unlock();
+            break :blk app_config.loadAppConfig(self.allocator) catch |err|
+                return try providerTriageFailureResponse(self.allocator, id_value, @errorName(err));
+        };
+        defer config.deinit(self.allocator);
+        const provider = std.meta.stringToEnum(harness.Provider, @tagName(config.nextChatProvider())) orelse
+            return try providerTriageFailureResponse(self.allocator, id_value, "The default provider is not available.");
+        if (!nativeProviderInstalled(nativeProviderFromHarness(provider))) {
+            const message = try std.fmt.allocPrint(arena, "The default provider ({s}) is not installed.", .{@tagName(provider)});
+            return try providerTriageFailureResponse(self.allocator, id_value, message);
+        }
+        var send_request: send_runner.Request = .{
+            .provider = provider,
+            .harness_kind = .local_cli,
+            .project_path = request.cwd,
+            .cwd = request.cwd,
+            .prompt = request.prompt,
+            .access_mode = .supervised,
+        };
+        try applyNewChatDefaults(arena, &send_request, &config);
+
+        var guard: ProviderTriageGuard = .{ .deadline_ms = monotonicNowMs() + PROVIDER_TRIAGE_TIMEOUT_MS };
+        const send_result = send_runner.run(self.allocator, send_request, .{
+            .context = &guard,
+            .on_should_stop = ProviderTriageGuard.shouldStop,
+            .on_approval_request = ProviderTriageGuard.denyApproval,
+        }) catch |err| {
+            log.warn("bug report triage failed provider={s} err={s}", .{ @tagName(provider), @errorName(err) });
+            const message = try std.fmt.allocPrint(arena, "The default provider ({s}) could not answer: {s}", .{ @tagName(provider), @errorName(err) });
+            return try providerTriageFailureResponse(self.allocator, id_value, message);
+        };
+        defer self.allocator.free(send_result.provider_thread_id);
+        defer self.allocator.free(send_result.reply_text);
+        if (std.mem.trim(u8, send_result.reply_text, &std.ascii.whitespace).len == 0) {
+            return try providerTriageFailureResponse(self.allocator, id_value, if (guard.timed_out) "The provider did not answer in time." else "The provider returned an empty reply.");
+        }
+        return try okValueResponse(self.allocator, id_value, headless.providers_protocol.TriageRunResult{
+            .reply_text = send_result.reply_text,
+            .provider = @tagName(provider),
+            .model = send_request.model_ref,
+        });
+    }
+
     /// Runtime-scoped provider inventory. Installation is a PATH check plus a
     /// deadline-bounded `--version` probe. Authentication stays unknown until
     /// each adapter has a cancellable probe. Login and install run in a
@@ -14205,6 +14268,8 @@ fn methodRunsUnlocked(method: []const u8) bool {
         std.mem.eql(u8, method, headless.providers_protocol.METHOD_PROVIDER_HOOKS_SET) or
         std.mem.eql(u8, method, headless.providers_protocol.METHOD_PROVIDER_MCP_SET) or
         std.mem.eql(u8, method, headless.providers_protocol.METHOD_PROVIDER_TITLE_GENERATE) or
+        // Bug-report triage waits on one provider turn with no lock held.
+        std.mem.eql(u8, method, headless.providers_protocol.METHOD_PROVIDER_TRIAGE_RUN) or
         // Composer file search resolves its route under short lockDaemon/store
         // windows, then lists files (git subprocess/walk) with no lock held.
         std.mem.eql(u8, method, store_protocol.METHOD_WORKSPACE_FILES_SEARCH) or
@@ -22966,6 +23031,45 @@ fn providerThreadControlResponse(
     return okValueResponse(allocator, id_value, headless.providers_protocol.ThreadControlResult{
         .status = status,
     });
+}
+
+/// Longest a bug-report triage turn may run before it is stopped.
+const PROVIDER_TRIAGE_TIMEOUT_MS: i64 = 150_000;
+
+/// Sink state for `provider.triage.run`: read-only by refusal, and bounded.
+const ProviderTriageGuard = struct {
+    deadline_ms: i64,
+    timed_out: bool = false,
+
+    fn shouldStop(context: ?*anyopaque) bool {
+        const self: *ProviderTriageGuard = @ptrCast(@alignCast(context.?));
+        if (monotonicNowMs() < self.deadline_ms) return false;
+        self.timed_out = true;
+        return true;
+    }
+
+    fn denyApproval(_: ?*anyopaque, _: harness.ApprovalRequest) harness.ApprovalDecision {
+        return .deny;
+    }
+};
+
+fn providerTriageFailureResponse(allocator: std.mem.Allocator, id_value: std.json.Value, message: []const u8) ![]u8 {
+    return okValueResponse(allocator, id_value, headless.providers_protocol.TriageRunResult{ .error_message = message });
+}
+
+test "provider triage guard refuses approvals, stops at its deadline and reports failures in the result" {
+    var guard: ProviderTriageGuard = .{ .deadline_ms = monotonicNowMs() + 60_000 };
+    try std.testing.expect(!ProviderTriageGuard.shouldStop(&guard));
+    try std.testing.expect(!guard.timed_out);
+    try std.testing.expectEqual(harness.ApprovalDecision.deny, ProviderTriageGuard.denyApproval(&guard, undefined));
+    guard.deadline_ms = monotonicNowMs() - 1;
+    try std.testing.expect(ProviderTriageGuard.shouldStop(&guard));
+    try std.testing.expect(guard.timed_out);
+
+    const response = try providerTriageFailureResponse(std.testing.allocator, .{ .integer = 7 }, "The default provider (codex) is not installed.");
+    defer std.testing.allocator.free(response);
+    try std.testing.expect(std.mem.indexOf(u8, response, "\"error_message\":\"The default provider (codex) is not installed.\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, response, "\"reply_text\":null") != null);
 }
 
 fn providerTitleFailureResponse(

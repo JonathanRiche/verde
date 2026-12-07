@@ -20,6 +20,7 @@ pub const top_level_commands = [_][]const u8{
     "schedule",
     "core",
     "daemon",
+    "bug-report",
     "live",
     "mcp",
     "lease",
@@ -108,6 +109,9 @@ pub const daemon_commands = [_][]const u8{
     "status",
     "restart",
 };
+
+pub const bug_report_commands = [_][]const u8{ "draft", "show", "list", "submit" };
+pub const bug_report_flags = [_][]const u8{ "--describe", "--since", "--no-triage", "--submit", "--yes", "--title", "--body-file", "--json" };
 
 pub const mcp_commands = [_][]const u8{
     "serve",
@@ -470,6 +474,12 @@ pub const all_flags = [_][]const u8{
     "--state",
     "--limit",
     "--refresh",
+    "--describe",
+    "--since",
+    "--no-triage",
+    "--submit",
+    "--yes",
+    "--body-file",
 };
 
 pub const json_flags = [_][]const u8{"--json"};

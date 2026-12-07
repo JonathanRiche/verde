@@ -185,6 +185,7 @@ const STATIC_COMMANDS = [_]Command{
     .{ .id = "app.settings", .title = "Open settings", .keywords = "preferences config options", .section = .app, .keybind = .settings, .run = runSettings },
     .{ .id = "app.restart_background_service", .title = "Restart background service now (ends running terminals and turns)", .keywords = "daemon update upgrade new features restart session service", .section = .app, .run = runRestartBackgroundService, .enabled = backgroundServiceRestartAvailable },
     .{ .id = "app.usage", .title = "Show usage", .keywords = "plan limits quota rate reset credits claude codex providers", .section = .app, .run = runShowUsage },
+    .{ .id = "app.report_bug", .title = "Report a bug\u{2026}", .keywords = "issue feedback problem crash logs triage github support diagnose", .section = .app, .run = runReportBug },
     .{ .id = "app.sidebar", .title = "Toggle sidebar", .keywords = "rail collapse", .section = .app, .keybind = .toggle_sidebar, .run = runToggleSidebar },
 };
 
@@ -2040,6 +2041,10 @@ fn runRestartBackgroundService(state: *runtime.AppState) void {
 /// Settings > Usage: every provider's plan limits at once.
 fn runShowUsage(state: *runtime.AppState) void {
     state.openSettingsToCategory(.usage);
+}
+
+fn runReportBug(state: *runtime.AppState) void {
+    state.openBugReport();
 }
 
 fn runOpenWorkspaceSettings(state: *runtime.AppState) void {

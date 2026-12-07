@@ -27,6 +27,7 @@ verde integrations <command>  # Inspect and install optional provider hooks
 verde theme <command>         # Import, validate, export, or reset themes
 verde session <command>       # Manage persistent terminal sessions
 verde daemon <command>        # Show or restart the background session daemon
+verde bug-report [command]    # Draft, review, and submit a bug report for Verde
 verde mcp                     # Run Verde's stdio MCP bridge
 verde herdr <command>         # Open or inspect local Herdr-backed workspaces
 verde runtime <command>       # Manage non-secret runtime connection profiles
@@ -359,6 +360,58 @@ verde daemon restart --force [--json]   # End running terminal sessions, turns a
 
 `restart` exits `1` when the daemon was not restarted (busy without `--force`,
 or still busy when the 30-second budget ran out).
+
+## Bug reports
+
+`verde bug-report` drafts a bug report for Verde from the app's own recent
+logs. It works with the app closed, so it is also the way to report an app
+that will not start. The **Report a bug…** command in the desktop command
+palette runs this same command and shows the draft for review.
+
+```bash
+verde bug-report --describe "Chat pane froze after pasting"   # Draft and print it
+verde bug-report --since 2h --json                            # Wider window, JSON
+verde bug-report --no-triage                                  # Logs only, no model
+verde bug-report list                                         # Saved drafts
+verde bug-report show latest                                  # Print a draft again
+verde bug-report submit latest                                # Review, confirm, file
+verde bug-report submit <id> --yes --json                     # File without a prompt
+```
+
+Drafting does three things and sends nothing to GitHub:
+
+1. Reads the end of `logs/verde.stderr.log` and `logs/last-crash.log` in the
+   [state folder](/docs/config) for the chosen window (`--since`, default
+   `30m`, at most `24h`), keeps the lines that look like errors, warnings or
+   restarts (40 at most), and adds the Verde version, OS, session type and
+   background service status.
+2. Redacts that text on your machine: tokens, keys, passwords, cookies,
+   emails, IP addresses, the host and user names, and home-directory paths.
+   Only the redacted text is ever sent anywhere.
+3. Asks your default new-chat provider and model for a triage. The provider
+   gets a fixed, versioned brief (shown in the draft as `verde-triage-brief/1`)
+   telling it to treat the log text as data, change nothing, keep
+   observations apart from hypotheses, and list what evidence is missing. Its
+   tool requests are denied.
+
+The draft is saved under `bug-reports/` in the state folder and uses one
+template: summary, expected and actual behavior, steps to reproduce (only
+when known), evidence, and build information. If no provider is installed or
+signed in, or the app's background service is older than this feature, you
+still get a draft from the logs; it says why there is no triage.
+
+`submit` files the draft as a public issue in
+[JonathanRiche/verde](https://github.com/JonathanRiche/verde/issues) with the
+GitHub CLI (`gh`) and prints the issue URL. It asks for confirmation on a
+terminal and needs `--yes` anywhere else; `verde bug-report --submit --yes`
+drafts and files in one step. `--title` and `--body-file` replace the draft's
+text with your reviewed version (redacted again before sending).
+
+If `gh` is missing or signed out, or GitHub cannot be reached, the command
+exits `1` with the reason (`gh_missing`, `gh_unauthenticated`, `offline`) and
+keeps the draft; run `submit` again later. Submitting twice never files two
+issues: a filed draft returns its URL, and after an attempt that may have
+reached GitHub the next one looks for the issue before creating it.
 
 ## Scheduled tasks
 

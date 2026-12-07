@@ -115,6 +115,20 @@ verde schedule add --prompt "Check CI and summarize failures" --workspace <id> \
 verde schedule enable|disable|remove|run <schedule-id> --json
 ```
 
+## Bug reports for Verde itself
+
+```bash
+verde bug-report --describe "what went wrong" [--since 30m] [--no-triage] --json
+verde bug-report list --json
+verde bug-report show <id|latest> --json
+verde bug-report submit <id|latest> --yes --json
+```
+
+Drafting reads Verde's recent logs, redacts them, asks the user's default
+provider for a triage and saves a draft; it never contacts GitHub. `submit`
+files a public issue in Verde's tracker, so run it only when the user asked
+for the report to be filed. A filed draft returns its existing URL.
+
 ## Surface status (from hooks and scripts)
 
 ```bash

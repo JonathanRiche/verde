@@ -1313,6 +1313,7 @@ pub fn pollProviderReadiness(self: anytype) void {
     provider_setup.poll(self, platform_runtime.unixTimestampMs());
     self.pollProviderThreadOperation();
     self.pollRewind();
+    self.pollBugReport();
     self.pollProviderSlashCatalog();
     pollMcpSync(self);
     pollFolderAccessOnboarding(self);

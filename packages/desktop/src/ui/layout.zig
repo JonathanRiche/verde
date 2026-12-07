@@ -34,6 +34,8 @@ const chat_panel = @import("chat_panel.zig");
 const side_panel = @import("side_panel.zig");
 const handoff_sheet = @import("handoff_sheet.zig");
 const rewind_sheet = @import("rewind_sheet.zig");
+const bug_report_sheet = @import("bug_report_sheet.zig");
+const bug_report_controller = @import("../state/bug_report_controller.zig");
 const rewind_controller = @import("../state/rewind_controller.zig");
 const commit_sheet = @import("commit_sheet.zig");
 const git_changes = @import("../state/git_changes_controller.zig");
@@ -117,6 +119,7 @@ pub fn refreshPaletteModalHits(state: *runtime.AppState, width: f32, height: f32
     registerThreadImportModalHits(state, width, height);
     registerCookieImportModalHits(state, width, height);
     commit_sheet.registerHits(state, width, height, queueModalHit);
+    bug_report_sheet.registerHits(state, width, height);
     settings_modal.registerHits(state, width, height, queueModalHit);
     registerWorkspaceSettingsModalHits(state, width, height);
     registerRuntimeWizardModalHits(state, width, height);
@@ -139,6 +142,7 @@ pub fn updateCommandPaletteHover(state: *runtime.AppState, x: f32, y: f32) void 
 /// Routes wheel input to the command palette result list when it is open.
 pub fn handleCommandPaletteWheel(state: *runtime.AppState, width: f32, height: f32, x: f32, y: f32, wheel_y: f32) bool {
     if (folder_browser.handleWheel(state, x, y, wheel_y)) return true;
+    if (bug_report_sheet.handleWheel(state, width, height, x, y, wheel_y)) return true;
     if (rewind_sheet.isOpen(state) and !state.command_controller.open) {
         if (workspace_panes.recordedPaneRect(state.rewind_controller.pane_id)) |pane_rect| {
             if (rewind_sheet.handleWheel(state, pane_rect, x, y, wheel_y)) return true;
@@ -289,6 +293,7 @@ pub fn renderRoot(state: *runtime.AppState, width: f32, height: f32) void {
     renderThreadImportModal(state, width, height);
     renderCookieImportModal(state, width, height);
     commit_sheet.render(state, width, height);
+    renderBugReportSheet(state, width, height);
     onboarding_modal.render(state, width, height);
     settings_modal.render(state, width, height);
     renderWorkspaceSettingsModal(state, width, height);
@@ -2252,6 +2257,7 @@ fn modalSelectionRange(state: *runtime.AppState, value: []const u8) ?ModalSelect
 fn focusedCursorReadOnly(state: *runtime.AppState) usize {
     return switch (state.palette_modal_text_focus) {
         .project_rename => state.project_rename_cursor,
+        .bug_report_description => state.bug_report.description_cursor,
         .thread_import => state.thread_import_cursor,
         .cookie_import_search => state.cookie_import.search_cursor,
         .commit_message => if (state.commitSheet()) |sheet| sheet.message_cursor else 0,
@@ -2354,6 +2360,7 @@ fn modalWordBoundsAt(value: []const u8, offset: usize) ModalSelectionRange {
 fn focusedValue(state: *runtime.AppState) []const u8 {
     return switch (state.palette_modal_text_focus) {
         .project_rename => state.renameInput(),
+        .bug_report_description => state.bug_report.description(),
         .thread_import => state.threadImportThreadId(),
         .cookie_import_search => state.cookie_import.searchQuery(),
         .commit_message => if (state.commitSheet()) |sheet| sheet.message() else &[_]u8{},
@@ -2539,6 +2546,7 @@ pub fn handlePaletteMouseButton(state: *runtime.AppState, x: f32, y: f32, down: 
         if (state.settings_controller.modal_visible) settings_modal.noteClickedHit(hit.action, hit.index);
         if (state.commitSheetOpen()) commit_sheet.noteClickedHit(hit.action, hit.index);
         if (rewind_sheet.isOpen(state)) rewind_sheet.noteClickedHit(state, hit.action, hit.index);
+        if (bug_report_sheet.isOpen(state)) bug_report_sheet.noteClickedHit(state, hit.action, hit.index);
         switch (hit.action) {
             .mcp_onboarding_not_now,
             .mcp_onboarding_enable,
@@ -2582,6 +2590,11 @@ pub fn handlePaletteMouseButton(state: *runtime.AppState, x: f32, y: f32, down: 
             .rewind_conversation_only => rewind_controller.rewindConversationOnly(state),
             .rewind_cancel => state.cancelRewind(),
             .rewind_apply => rewind_controller.applyRewind(state),
+            .bug_report_control => {
+                blurModalTextInput(state);
+                bug_report_sheet.applyControl(state, hit.index);
+            },
+            .bug_report_describe_input => focusModalInput(state, .bug_report_description, hit.rect, x, clicks),
             .project_import_browse => unreachable,
             .project_import_submit => {
                 state.importProjectFromInput() catch |err| {
@@ -2803,7 +2816,8 @@ pub fn handlePaletteTextInput(state: *runtime.AppState, text: []const u8) bool {
             state.runtimeTrustProposal() != null or
             state.workspaceSettingsOpen() or
             state.settings_controller.modal_visible or
-            state.commitSheetOpen();
+            state.commitSheetOpen() or
+            state.bug_report.open();
     }
     if (state.palette_modal_text_focus == .runtime_credential) {
         return insertRuntimeCredentialText(state, text);
@@ -2816,6 +2830,17 @@ pub fn handlePaletteTextInput(state: *runtime.AppState, text: []const u8) bool {
         .commit_message => if (state.commitSheet()) |sheet| (!sheet.locked() and insertIntoZBuffer(sheet.messageBuffer(), &sheet.message_cursor, text)) else false,
         .project_import_name => insertIntoZBuffer(state.importProjectNameBuffer(), &state.project_import_name_cursor, text),
         .project_import => insertIntoZBuffer(state.importPathBuffer(), &state.project_import_cursor, text),
+        .bug_report_description => blk: {
+            // Single-line field: a pasted line break becomes a space.
+            var sanitized: [600]u8 = undefined;
+            var len: usize = 0;
+            for (text) |byte| {
+                if (len >= sanitized.len) break;
+                sanitized[len] = if (byte < 0x20 or byte == 0x7f) ' ' else byte;
+                len += 1;
+            }
+            break :blk insertIntoZBuffer(state.bug_report.descriptionBuffer(), &state.bug_report.description_cursor, sanitized[0..len]);
+        },
         .runtime_credential => unreachable,
         .runtime_wizard_label, .runtime_wizard_host, .runtime_wizard_user, .runtime_wizard_device_label, .runtime_wizard_control_plane_url => blk: {
             // Single-line fields: strip control characters so a pasted
@@ -2966,6 +2991,7 @@ pub fn handlePaletteKeyDown(state: *runtime.AppState, event: *const palette.even
     if (rewind_sheet.isOpen(state) and !state.settings_controller.modal_visible and !state.command_controller.open and rewind_sheet.handleKeyDown(state, event)) return true;
     if (state.settings_controller.modal_visible and settings_modal.handleKeyDown(state, event)) return true;
     if (commitSheetOwnsKeys(state) and handleCommitSheetKeyDown(state, event)) return true;
+    if (bug_report_sheet.ownsInput(state) and bug_report_sheet.handleKeyDown(state, event)) return true;
     // Workspace Settings keyboard ownership: it has no editable field, so
     // with no higher-priority modal above it Escape closes through the shared
     // dismiss path and every other key is consumed — Enter, Backspace, and
@@ -3137,6 +3163,7 @@ pub fn paletteModalOpen(state: *const runtime.AppState) bool {
         state.cookie_import.open or
         state.handoff_controller.sheet_open or
         state.rewind_controller.phase != .closed or
+        state.bug_report.open() or
         state.commitSheetOpen() or
         state.project_controller.show_creator or
         state.settings_controller.modal_visible or
@@ -3170,6 +3197,12 @@ fn dismissTopModal(state: *runtime.AppState) void {
     }
     if (state.command_controller.open) {
         state.closeCommandPalette();
+        return;
+    }
+    if (state.bug_report.open() and !state.settings_controller.modal_visible) {
+        // A submission in flight keeps the sheet up (closeBugReport refuses).
+        state.closeBugReport();
+        if (!state.bug_report.open()) blurModalTextInput(state);
         return;
     }
     if (state.commitSheetOpen() and !state.settings_controller.modal_visible) {
@@ -3351,6 +3384,7 @@ fn deleteModalText(state: *runtime.AppState, backwards: bool) bool {
 fn focusedCursor(state: *runtime.AppState) ?*usize {
     return switch (state.palette_modal_text_focus) {
         .project_rename => &state.project_rename_cursor,
+        .bug_report_description => &state.bug_report.description_cursor,
         .thread_import => &state.thread_import_cursor,
         .cookie_import_search => &state.cookie_import.search_cursor,
         .commit_message => if (state.commitSheet()) |sheet| &sheet.message_cursor else null,
@@ -3378,6 +3412,7 @@ fn focusedCursor(state: *runtime.AppState) ?*usize {
 fn focusedBuffer(state: *runtime.AppState) ?[:0]u8 {
     return switch (state.palette_modal_text_focus) {
         .project_rename => state.renameBuffer(),
+        .bug_report_description => state.bug_report.descriptionBuffer(),
         .thread_import => state.threadImportThreadIdBuffer(),
         .cookie_import_search => state.cookie_import.searchBuffer(),
         // Locked (a commit or PR in flight) or read-only (the PR URL): select
@@ -3407,6 +3442,7 @@ fn focusedBuffer(state: *runtime.AppState) ?[:0]u8 {
 fn focusedTextLen(state: *runtime.AppState) usize {
     return switch (state.palette_modal_text_focus) {
         .project_rename => state.renameInput().len,
+        .bug_report_description => state.bug_report.description().len,
         .thread_import => state.threadImportThreadId().len,
         .cookie_import_search => state.cookie_import.searchQuery().len,
         .commit_message => if (state.commitSheet()) |sheet| sheet.message().len else 0,
@@ -4332,6 +4368,8 @@ pub fn handleOnboardingMouseButton(state: *runtime.AppState, x: f32, y: f32, but
     if (command_palette.handleTextMouseButton(state, x, y, button, down, clicks)) return true;
     // The rewind sheet's file paths and summary are selectable text.
     if (rewind_sheet.handleTextMouseButton(state, x, y, button, down, clicks)) return true;
+    // The bug report sheet's notes, draft, errors and link are selectable.
+    if (bug_report_sheet.handleTextMouseButton(state, x, y, button, down, clicks)) return true;
     return onboarding_modal.handleMouseButton(state, x, y, button, down, clicks);
 }
 
@@ -4339,6 +4377,7 @@ pub fn handleOnboardingMouseMotion(state: *runtime.AppState, x: f32, y: f32, but
     if (settings_modal.handleTextMouseMotion(state, x, y)) return true;
     if (command_palette.handleTextMouseMotion(state, x, y)) return true;
     if (rewind_sheet.handleTextMouseMotion(state, x, y)) return true;
+    if (bug_report_sheet.handleTextMouseMotion(state, x, y)) return true;
     return onboarding_modal.handleMouseMotion(state, x, y, buttons);
 }
 
@@ -4347,6 +4386,7 @@ pub fn onboardingSystemCursorAt(state: *runtime.AppState, x: f32, y: f32) ?palet
     if (settings_modal.textSystemCursorAt(state, x, y)) |cursor| return cursor;
     if (command_palette.textSystemCursorAt(state, x, y)) |cursor| return cursor;
     if (rewind_sheet.textSystemCursorAt(state, x, y)) |cursor| return cursor;
+    if (bug_report_sheet.systemCursorAt(state, x, y)) |cursor| return cursor;
     return onboarding_modal.systemCursorAt(state, x, y);
 }
 
@@ -4531,6 +4571,15 @@ fn renderImageModal(state: *runtime.AppState, width: f32, height: f32) void {
             .h = theme.scaledUi(22.0),
         }, "Preview unavailable", paletteColor(theme.COLOR_TEXT_MUTED), theme.scaledUi(16.0), unavailable_rect);
     }
+}
+
+/// "Report a bug" sheet, with its description field drawn by the shared
+/// modal text field so editing, selection and clipboard behave like every
+/// other modal input.
+fn renderBugReportSheet(state: *runtime.AppState, width: f32, height: f32) void {
+    bug_report_sheet.render(state, width, height);
+    const field = bug_report_sheet.describeField(state, width, height) orelse return;
+    drawTextField(state, field, state.bug_report.description(), bug_report_sheet.DESCRIBE_HINT, state.palette_modal_text_focus == .bug_report_description, state.bug_report.description_cursor);
 }
 
 /// Shows the modal used to rename the active workspace or chat.
@@ -4994,6 +5043,7 @@ test "workspace settings modal owns keyboard and text input while open" {
     state.thread_import_provider = null;
     state.handoff_controller.sheet_open = false;
     state.rewind_controller = .{};
+    state.bug_report = .{};
     state.project_controller.show_creator = false;
     state.runtime_connections = .{};
     state.command_controller.open = false;
@@ -5035,6 +5085,96 @@ test "workspace settings modal owns keyboard and text input while open" {
     event.key = .q;
     try std.testing.expect(!handlePaletteKeyDown(&state, &event));
     try std.testing.expect(!handlePaletteTextInput(&state, "x"));
+}
+
+test "bug report sheet owns input, edits its description and keeps a submission in flight open" {
+    const allocator = std.testing.allocator;
+    var state: runtime.AppState = undefined;
+    // Fields read by modal key/text/pointer routing.
+    state.folder_browser = .{};
+    state.custom_agent_form = .{};
+    state.settings_controller.provider_setup = .{};
+    state.provider_controller = .{};
+    state.allocator = allocator;
+    state.lifecycle = .{};
+    state.palette_modal_text_focus = .none;
+    state.modal_text_selection_anchor = null;
+    state.modal_text_drag_active = false;
+    state.runtime_credential_profile_id = null;
+    state.runtime_pin_proposal = null;
+    state.modal_image_path = null;
+    state.settings_controller.mcp_onboarding_visible = false;
+    state.settings_controller.folder_access_onboarding_visible = false;
+    state.settings_controller.provider_onboarding_visible = false;
+    state.settings_controller.modal_visible = false;
+    state.rename_project_index = null;
+    state.transcript_controller.selection_text = null;
+    state.thread_import_provider = null;
+    state.handoff_controller.sheet_open = false;
+    state.rewind_controller = .{};
+    state.bug_report = .{};
+    state.project_controller.show_creator = false;
+    state.runtime_connections = .{};
+    state.command_controller.open = false;
+    state.workspace_settings_project_id = null;
+    state.workspace_folders_config = null;
+    state.git_changes = .{};
+    state.cookie_import = .{};
+    state.pairing_approvals = .{};
+    state.palette_modal_hits = .empty;
+    defer state.palette_modal_hits.deinit(allocator);
+
+    try std.testing.expect(!paletteModalOpen(&state));
+    state.openBugReport();
+    try std.testing.expect(paletteModalOpen(&state));
+    try std.testing.expect(bug_report_sheet.ownsInput(&state));
+    try std.testing.expectEqual(runtime.PaletteModalTextFocus.bug_report_description, state.palette_modal_text_focus);
+
+    // Typing and the shared editing keys reach the description field.
+    try std.testing.expect(handlePaletteTextInput(&state, "it froze"));
+    var event: palette.event.KeyEvent = .{ .key = .backspace, .down = true };
+    try std.testing.expect(handlePaletteKeyDown(&state, &event));
+    try std.testing.expectEqualStrings("it froz", state.bug_report.description());
+
+    // Tab leaves the field for the first button; keys then go nowhere else.
+    event.key = .tab;
+    try std.testing.expect(handlePaletteKeyDown(&state, &event));
+    try std.testing.expectEqual(runtime.PaletteModalTextFocus.none, state.palette_modal_text_focus);
+    try std.testing.expect(state.bug_report.focus == .cancel and state.bug_report.keyboard_focus);
+    event.key = .q;
+    try std.testing.expect(handlePaletteKeyDown(&state, &event));
+    try std.testing.expectEqualStrings("it froz", state.bug_report.description());
+
+    // Every control that can be clicked is a hit, and Submit is not among
+    // them before a draft exists.
+    bug_report_sheet.registerHits(&state, 1280.0, 800.0);
+    var cancel_rect: ?palette.Rect = null;
+    for (state.palette_modal_hits.items) |hit| {
+        if (hit.action != .bug_report_control) continue;
+        try std.testing.expect(hit.index != @intFromEnum(bug_report_controller.Control.submit));
+        if (hit.index == @intFromEnum(bug_report_controller.Control.cancel)) cancel_rect = hit.rect;
+    }
+    const cancel = cancel_rect.?;
+    try std.testing.expect(handlePaletteMouseButton(&state, cancel.x + cancel.w * 0.5, cancel.y + cancel.h * 0.5, true, 1));
+    try std.testing.expect(!state.bug_report.open());
+    // An unsent description survives for the next attempt.
+    try std.testing.expectEqualStrings("it froz", state.bug_report.description());
+
+    // Escape closes a reviewed draft but never a submission in flight.
+    state.bug_report.phase = .review;
+    event.key = .escape;
+    try std.testing.expect(handlePaletteKeyDown(&state, &event));
+    try std.testing.expect(!state.bug_report.open());
+    state.bug_report.phase = .submitting;
+    try std.testing.expect(handlePaletteKeyDown(&state, &event));
+    try std.testing.expectEqual(bug_report_controller.Phase.submitting, state.bug_report.phase);
+    // Nothing on the keyboard reaches Submit while it is disabled.
+    state.bug_report.focus = .submit;
+    event.key = .@"return";
+    try std.testing.expect(handlePaletteKeyDown(&state, &event));
+    try std.testing.expectEqual(bug_report_controller.Phase.submitting, state.bug_report.phase);
+    try std.testing.expectEqual(@as(usize, 0), state.bug_report.jobs.items.len);
+    state.bug_report.phase = .closed;
 }
 
 test "workspace settings layout clamps the option list at short heights" {

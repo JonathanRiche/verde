@@ -22,6 +22,7 @@ pub const METHOD_PROVIDER_INTEGRATIONS_INSPECT: []const u8 = "provider.integrati
 pub const METHOD_PROVIDER_HOOKS_SET: []const u8 = "provider.hooks.set";
 pub const METHOD_PROVIDER_MCP_SET: []const u8 = "provider.mcp.set";
 pub const METHOD_PROVIDER_TITLE_GENERATE: []const u8 = "provider.title.generate";
+pub const METHOD_PROVIDER_TRIAGE_RUN: []const u8 = "provider.triage.run";
 pub const METHOD_PROVIDERS_STATUS: []const u8 = "providers.status";
 
 pub const IntegrationProvider = enum {
@@ -197,6 +198,26 @@ pub const TitleGenerateResult = struct {
     title: ?[]const u8 = null,
     /// One-line search description, when the model produced one.
     description: ?[]const u8 = null,
+    error_message: ?[]const u8 = null,
+};
+
+/// Largest prompt `provider.triage.run` accepts.
+pub const TRIAGE_PROMPT_MAX_BYTES: usize = 64 * 1024;
+
+/// One turn-less prompt for `verde bug-report`, answered by the user's
+/// default new-chat provider and model. The caller sends an already
+/// redacted, self-contained brief; the daemon denies every tool approval.
+pub const TriageRunRequest = struct {
+    prompt: []const u8,
+    /// Absolute folder the provider runs in; the caller passes an empty one.
+    cwd: []const u8,
+};
+
+pub const TriageRunResult = struct {
+    reply_text: ?[]const u8 = null,
+    provider: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    /// Set instead of `reply_text` when no provider could answer.
     error_message: ?[]const u8 = null,
 };
 

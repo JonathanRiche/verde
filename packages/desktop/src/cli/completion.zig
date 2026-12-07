@@ -65,6 +65,7 @@ fn writePowerShell(w: *std.Io.Writer) !void {
     try writePowerShellRoute(w, "integrations disable", &spec.integration_providers);
     try writePowerShellRoute(w, "session", &spec.session_commands);
     try writePowerShellRoute(w, "schedule", &spec.schedule_commands);
+    try writePowerShellRoute(w, "bug-report", &spec.bug_report_commands);
     try writePowerShellRoute(w, "core", &spec.core_commands);
     try writePowerShellRoute(w, "daemon", &spec.daemon_commands);
     try writePowerShellRoute(w, "mcp", &spec.mcp_commands);
