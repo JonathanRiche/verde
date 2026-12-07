@@ -16,6 +16,8 @@ const MAX_RELAY_BODY_BYTES = 4096;
 // Include JSON quotes/escaping: the worst-case envelope plus the 64-byte
 // collapse id and these field separators must still fit one 4 KiB body.
 const MAX_TOKEN_JSON_BYTES = MAX_RELAY_BODY_BYTES - seal.envelopeLen(MAX_PLAINTEXT_BYTES) - 64 - "{\"send_token\":,\"ciphertext\":\"\",\"collapse_id\":\"\"}".len;
+// A chat alert can survive a short outage. After a day its event remains in chat history.
+const MAX_PENDING_AGE_MS = std.time.ms_per_day;
 const RETENTION_MS = 7 * std.time.ms_per_day;
 
 pub fn validateRelayUrl(value: []const u8) !void {
@@ -260,6 +262,7 @@ fn trimBytes(value: []const u8, amount: usize) []const u8 {
 /// Caller may use an arena; no plaintext ever enters SQLite.
 pub fn enqueue(conn: zqlite.Conn, allocator: std.mem.Allocator, io: std.Io, device_id: []const u8, dedupe_key: []const u8, payload: Payload, now_ms: i64) !bool {
     if (dedupe_key.len == 0 or dedupe_key.len > 256 or payload.kind.len == 0 or payload.kind.len > 64) return error.InvalidParams;
+    try expirePending(conn, now_ms);
     try conn.exec("delete from device_push_outbox where done=1 and created_at < ?1", .{now_ms - RETENTION_MS});
     if (try conn.row("select id from device_push_outbox where device_id=?1 and kind=?2 and dedupe_key=?3", .{ device_id, payload.kind, dedupe_key })) |r| {
         var row = r;
@@ -284,6 +287,16 @@ pub fn enqueue(conn: zqlite.Conn, allocator: std.mem.Allocator, io: std.Io, devi
     return true;
 }
 
+// Retain expired event keys for the same deduplication window as delivered alerts.
+fn expirePending(conn: zqlite.Conn, now_ms: i64) !void {
+    try conn.exec("update device_push_outbox set done=1,sealed_payload='' where done=0 and created_at<=?1", .{now_ms - MAX_PENDING_AGE_MS});
+    if (conn.changes() > 0) try trimCompleted(conn);
+}
+
+fn trimCompleted(conn: zqlite.Conn) !void {
+    try conn.execNoArgs("delete from device_push_outbox where done=1 and id not in (select id from device_push_outbox where done=1 order by id desc limit 4096)");
+}
+
 pub const Delivery = struct {
     id: i64,
     send_token: []const u8,
@@ -293,14 +306,22 @@ pub const Delivery = struct {
 
 /// Strings belong to the supplied arena. Called by the sole sender, under the store mutex.
 pub fn next(conn: zqlite.Conn, arena: std.mem.Allocator, now_ms: i64) !?Delivery {
-    var row = (try conn.row("select o.id,r.send_token,o.sealed_payload,o.kind,o.dedupe_key from device_push_outbox o join device_push_registrations r using(device_id) where o.done=0 and o.next_attempt_at<=?1 order by o.id limit 1", .{now_ms})) orelse return null;
-    defer row.deinit();
-    var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hash.update(row.text(3));
-    hash.update(&.{0});
-    hash.update(row.text(4));
-    const digest = hash.finalResult();
-    return .{ .id = row.int(0), .send_token = try arena.dupe(u8, row.text(1)), .ciphertext = try arena.dupe(u8, row.text(2)), .collapse_id = std.fmt.bytesToHex(&digest, .lower) };
+    while (try conn.row("select o.id,r.send_token,o.sealed_payload,o.kind,o.dedupe_key,o.created_at from device_push_outbox o join device_push_registrations r using(device_id) where o.done=0 and o.next_attempt_at<=?1 order by o.id limit 1", .{now_ms})) |record| {
+        var row = record;
+        if (row.int(5) <= now_ms - MAX_PENDING_AGE_MS) {
+            row.deinit();
+            try expirePending(conn, now_ms);
+            continue;
+        }
+        defer row.deinit();
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update(row.text(3));
+        hash.update(&.{0});
+        hash.update(row.text(4));
+        const digest = hash.finalResult();
+        return .{ .id = row.int(0), .send_token = try arena.dupe(u8, row.text(1)), .ciphertext = try arena.dupe(u8, row.text(2)), .collapse_id = std.fmt.bytesToHex(&digest, .lower) };
+    }
+    return null;
 }
 
 /// Null status is a transport failure. A stale response cannot delete a new registration.
@@ -309,7 +330,7 @@ pub fn complete(conn: zqlite.Conn, id: i64, status: ?u16, now_ms: i64) !void {
         try conn.exec("delete from device_push_registrations where device_id=(select device_id from device_push_outbox where id=?1)", .{id});
     } else if (status != null and status.? >= 200 and status.? < 300) {
         try conn.exec("update device_push_outbox set done=1, sealed_payload='' where id=?1", .{id});
-        try conn.execNoArgs("delete from device_push_outbox where done=1 and id not in (select id from device_push_outbox where done=1 order by id desc limit 4096)");
+        try trimCompleted(conn);
     } else {
         var row = (try conn.row("select attempts from device_push_outbox where id=?1", .{id})) orelse return;
         const attempts = row.int(0) + 1;
@@ -533,6 +554,10 @@ test "push outbox delivers through loopback retries dedupes survives reopen and 
     try std.testing.expect(try enqueue(store.conn, a, std.testing.io, &device.device_id, "turn-1", payload, 3000));
     try std.testing.expect(!(try enqueue(store.conn, a, std.testing.io, &device.device_id, "turn-1", payload, 3000)));
     try register(store.conn, a, std.testing.io, &device.device_id, "android", "fixture-token", public_key);
+    // A recovered queue can contain both an expired retry and a still-fresh alert.
+    const old_time = 3000 - MAX_PENDING_AGE_MS;
+    _ = try enqueue(store.conn, a, std.testing.io, &device.device_id, "expired", payload, old_time);
+    try store.conn.exec("update device_push_outbox set attempts=1,next_attempt_at=?1 where dedupe_key='expired'", .{3000});
     store.deinit();
     store_open = false;
     store = try Store.init(a, path);
@@ -549,6 +574,11 @@ test "push outbox delivers through loopback retries dedupes survives reopen and 
     try std.testing.expect(std.mem.indexOf(u8, plaintext, "Test only") != null);
     try complete(store.conn, first.id, try testDelivery(first, .service_unavailable), 3000);
     try std.testing.expect(try next(store.conn, arena.allocator(), 3999) == null);
+    var expired = (try store.conn.row("select done,length(sealed_payload) from device_push_outbox where dedupe_key='expired'", .{})).?;
+    try std.testing.expectEqual(@as(i64, 1), expired.int(0));
+    try std.testing.expectEqual(@as(i64, 0), expired.int(1));
+    expired.deinit();
+    try std.testing.expect(!(try enqueue(store.conn, a, std.testing.io, &device.device_id, "expired", payload, 3999)));
     const retry = (try next(store.conn, arena.allocator(), 4000)).?;
     try std.testing.expectEqual(first.id, retry.id);
     try complete(store.conn, retry.id, try testDelivery(retry, .ok), 4000);
