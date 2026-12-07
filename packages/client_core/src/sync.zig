@@ -338,6 +338,17 @@ pub fn pushFrom(tx: *host.Transaction, socket: ?[]const u8, text: []const u8) ho
             }
         }
         try delta.hello(tx, socket);
+        // If the socket reconnected while RPC stayed ready, but an earlier seed
+        // failed or never completed (so delta could not negotiate), refresh now
+        // instead of waiting for manual pull-to-refresh.
+        const s = &tx.state.sync;
+        if (tx.state.rpc.phase == .ready and tx.state.lifecycle == .foreground and tx.state.network_available and
+            !s.loading and s.snapshot_id == null and s.page_id == null and
+            !s.delta.reading and !s.delta.enabled and s.delta.control_id == null and
+            (s.snapshot == .null or !s.has_catalog or s.@"error" != null))
+        {
+            try refresh(tx);
+        }
     } else if (eq(method, "core.snapshot")) {
         // Delta recovery snapshots and pre-opt-in pushes are covered by the
         // cursor replay; the core refreshes over HTTP instead.

@@ -198,6 +198,14 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
             } else try store(tx, "credential", s.credential.?);
         } else if (s.blocked or (!s.profile_loaded and !s.credential_loaded)) return false;
         s.retry = null;
+        s.retry_at_ms = null;
+        var i: usize = 0;
+        while (i < tx.state.pending.len) {
+            if (tx.state.pending[i].kind == .timer and eq(tx.state.pending[i].purpose, "auth_retry")) {
+                _ = try tx.emit("cancel_timer", .{ .timer_id = tx.state.pending[i].id });
+                try tx.remove(i);
+            } else i += 1;
+        }
         tx.state.host_error = null;
         operation(tx, id, "succeeded", null);
     } else return false;

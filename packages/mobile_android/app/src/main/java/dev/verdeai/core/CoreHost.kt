@@ -85,6 +85,15 @@ class CoreHost private constructor(
     val attention = mutableAttention.asStateFlow()
     private val mutableWorkspaces = MutableStateFlow<WorkspacesQuery?>(null)
     val workspaces = mutableWorkspaces.asStateFlow()
+    data class SharedSnapshot(
+        val hosts: HostsQuery? = null,
+        val home: HomeQuery? = null,
+        val workspaces: WorkspacesQuery? = null,
+        val attention: AttentionQuery? = null,
+    )
+    private val mutableShared = MutableStateFlow(SharedSnapshot())
+    /** Atomic bundle of host/home/workspaces/attention from each committed core batch. */
+    val shared: StateFlow<SharedSnapshot> = mutableShared.asStateFlow()
     private val mutableFailure = MutableStateFlow<Boolean>(false)
     val failed: StateFlow<Boolean> = mutableFailure.asStateFlow()
     // Touched only on the core thread. Output for an unregistered terminal reports `unavailable`.
@@ -217,9 +226,18 @@ class CoreHost private constructor(
             val home = read("home")
             val workspaces = read("workspaces")
             val attention = read("attention")
-            mutableHome.value = CoreJson.decodeFromJsonElement<HomeQuery>(home)
-            mutableWorkspaces.value = CoreJson.decodeFromJsonElement<WorkspacesQuery>(workspaces)
-            mutableAttention.value = CoreJson.decodeFromJsonElement<AttentionQuery>(attention)
+            val decodedHome = CoreJson.decodeFromJsonElement<HomeQuery>(home)
+            val decodedWorkspaces = CoreJson.decodeFromJsonElement<WorkspacesQuery>(workspaces)
+            val decodedAttention = CoreJson.decodeFromJsonElement<AttentionQuery>(attention)
+            mutableHome.value = decodedHome
+            mutableWorkspaces.value = decodedWorkspaces
+            mutableAttention.value = decodedAttention
+            mutableShared.value = SharedSnapshot(
+                hosts = mutableHosts.value,
+                home = decodedHome,
+                workspaces = decodedWorkspaces,
+                attention = decodedAttention,
+            )
             mutableViews.value = mutableViews.value + mapOf("home" to home, "workspaces" to workspaces, "attention" to attention)
         } catch (_: Exception) { }
     }
@@ -316,6 +334,19 @@ class CoreHost private constructor(
         for (effect in batch.effects) {
             if (effect is EffectStateChanged) {
                 val updated = mutableViews.value.toMutableMap()
+                var nextHosts = mutableHosts.value
+                var nextOperations = mutableOperations.value
+                var nextHome = mutableHome.value
+                var nextAttention = mutableAttention.value
+                var nextWorkspaces = mutableWorkspaces.value
+                var hostsChanged = false
+                var operationsChanged = false
+                var homeChanged = false
+                var attentionChanged = false
+                var workspacesChanged = false
+                var wiped = false
+                // Decode every changed scope before publishing so subscribers never observe
+                // `hosts.sync_state == "ready"` paired with stale/empty home or workspaces.
                 effect.scopes.forEach {
                     queries++
                     val snapshot = if (it.startsWith(THREAD)) threadView(it) else read(it)
@@ -325,21 +356,35 @@ class CoreHost private constructor(
                             val hosts = CoreJson.decodeFromJsonElement<HostsQuery>(snapshot)
                             if (hosts.data?.items?.any { host -> host.auth_state == "signing_out" || host.auth_state == "signed_out" } == true) {
                                 // A core-driven wipe also retires any platform-cached projections.
+                                wiped = true
                                 updated.clear()
                                 liveBases.clear()
                                 updated[it] = snapshot
                                 executor.files.clear()
-                                mutableHome.value = null
-                                mutableAttention.value = null
-                                mutableWorkspaces.value = null
+                                nextHome = null; homeChanged = true
+                                nextAttention = null; attentionChanged = true
+                                nextWorkspaces = null; workspacesChanged = true
                             }
-                            mutableHosts.value = hosts
+                            nextHosts = hosts; hostsChanged = true
                         }
-                        "operations" -> mutableOperations.value = CoreJson.decodeFromJsonElement<OperationsQuery>(snapshot)
-                        "home" -> mutableHome.value = CoreJson.decodeFromJsonElement<HomeQuery>(snapshot)
-                        "attention" -> mutableAttention.value = try { CoreJson.decodeFromJsonElement<AttentionQuery>(snapshot) } catch (_: Exception) { mutableAttention.value }
-                        "workspaces" -> mutableWorkspaces.value = CoreJson.decodeFromJsonElement<WorkspacesQuery>(snapshot)
+                        "operations" -> { nextOperations = CoreJson.decodeFromJsonElement<OperationsQuery>(snapshot); operationsChanged = true }
+                        "home" -> if (!wiped) { nextHome = CoreJson.decodeFromJsonElement<HomeQuery>(snapshot); homeChanged = true }
+                        "attention" -> if (!wiped) { nextAttention = try { CoreJson.decodeFromJsonElement<AttentionQuery>(snapshot) } catch (_: Exception) { nextAttention }; attentionChanged = true }
+                        "workspaces" -> if (!wiped) { nextWorkspaces = CoreJson.decodeFromJsonElement<WorkspacesQuery>(snapshot); workspacesChanged = true }
                     }
+                }
+                if (operationsChanged) mutableOperations.value = nextOperations
+                if (homeChanged) mutableHome.value = nextHome
+                if (attentionChanged) mutableAttention.value = nextAttention
+                if (workspacesChanged) mutableWorkspaces.value = nextWorkspaces
+                if (hostsChanged) mutableHosts.value = nextHosts
+                if (hostsChanged || homeChanged || attentionChanged || workspacesChanged) {
+                    mutableShared.value = SharedSnapshot(
+                        hosts = nextHosts,
+                        home = nextHome,
+                        workspaces = nextWorkspaces,
+                        attention = nextAttention,
+                    )
                 }
                 mutableViews.value = updated.toMap()
             } else if (effect is EffectTerminalOutput) terminalOutput(effect)

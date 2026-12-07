@@ -592,3 +592,35 @@ test "sync workspace projection may exceed the network input budget" {
     const history_view = try h.query("workspaces", a);
     try expect(history_view.len > host.MAX_INPUT);
 }
+
+test "ws core.hello refreshes automatically when rpc stayed ready after an earlier sync error" {
+    var h = try init();
+    defer h.deinit();
+    var tx = try host.Transaction.init(&h);
+    defer tx.deinit();
+    try deltaReady(&tx, true);
+    try storeValue(&tx, null);
+    try expect(tx.state.sync.snapshot_id != null);
+    // Simulate a transient sync failure while RPC stays ready (no retry timer).
+    const call = tx.state.rpc.calls[0];
+    const a = tx.allocator();
+    const fail_event = try std.json.Stringify.valueAlloc(a, .{
+        .api_version = 1,
+        .type = "http_response",
+        .now_ms = now(&tx),
+        .wall_time_ms = WALL,
+        .effect_id = call.effect_id,
+        .generation = try gen(&tx),
+        .status = @as(?u16, 503),
+        .headers = .{},
+        .body_base64 = @as(?[]const u8, null),
+        .@"error" = @as(?u8, null),
+    }, .{});
+    try tx.apply(try host.parse(a, fail_event));
+    try sync.pump(&tx);
+    try expect(tx.state.sync.@"error" != null and !tx.state.sync.loading and tx.state.sync.snapshot_id == null);
+    // Reconnecting the WebSocket delivers core.hello; sync must recover automatically without manual refresh.
+    const socket = try openSocket(&tx);
+    try wsMessage(&tx, socket, d_hello);
+    try expect(tx.state.sync.loading and tx.state.sync.snapshot_id != null and tx.state.sync.@"error" == null);
+}

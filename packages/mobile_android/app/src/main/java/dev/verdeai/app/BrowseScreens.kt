@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -473,8 +474,10 @@ private fun BrowseFrame(
             // Focus scrolling uses the viewport, not content padding. Exclude the fixed band so a
             // focused last row (and its ring) stays above it; keep the same total scroll clearance.
             // The scroll container is not a keyboard stop; its rows are.
+            val listState = key(state.hostId) { rememberLazyListState() }
             LazyColumn(Modifier.fillMaxSize().padding(bottom = if (band) BOTTOM_BAND + 8.dp else 0.dp)
                 .focusProperties { canFocus = false }.testTag(BROWSE_LIST),
+                state = listState,
                 contentPadding = PaddingValues(bottom = if (band) 0.dp else 16.dp)) {
                 if (onBack == null) item(key = "title") {
                     Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp)) {

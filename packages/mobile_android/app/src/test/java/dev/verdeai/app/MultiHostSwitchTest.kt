@@ -1,0 +1,603 @@
+package dev.verdeai.app
+
+import android.os.Looper
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import dev.verdeai.core.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+
+/**
+ * Isolated two-host ("Lightning" / "SLS") switching tests and latency measurements covering
+ * warm/cold caches, rapid A-B-A switches, backoff/errored hosts (manual refresh vs automatic),
+ * slow/offline/reconnect transitions, empty hosts, oversized caches, and cross-host isolation.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], qualifiers = "w750dp-h900dp")
+class MultiHostSwitchTest {
+    @get:Rule val compose = createComposeRule()
+    private val models = ViewModelStore()
+    private lateinit var hosts: HostsModel
+    private lateinit var browse: BrowseModel
+    private val store = DelayedStore()
+    private val cacheStore = DelayedStore()
+    private val cache = ViewCache(cacheStore)
+    private val signals = FakeSignals()
+    private val cores = ConcurrentHashMap<String, TwoHostCore>()
+
+    private fun await(timeoutMs: Long = 5_000, condition: () -> Boolean) = compose.waitUntil(timeoutMs) {
+        shadowOf(Looper.getMainLooper()).idle()
+        condition()
+    }
+
+    private fun awaitFalseFor(durationMs: Long, condition: () -> Boolean): Boolean {
+        val deadline = System.nanoTime() + durationMs * 1_000_000L
+        while (System.nanoTime() < deadline) {
+            shadowOf(Looper.getMainLooper()).idle()
+            if (condition()) return false
+            Thread.sleep(10)
+        }
+        shadowOf(Looper.getMainLooper()).idle()
+        return !condition()
+    }
+
+    private fun pushCoreState(hostId: String) = runBlocking {
+        hosts.core(hostId)?.send { n, w -> EventForeground(now_ms = n, wall_time_ms = w) }
+    }
+
+    private fun launch(
+        initialActive: String = "lightning",
+        configure: (TwoHostCore) -> Unit = {},
+    ) {
+        store.values[HostsModel.CATALOG_KEY] = CoreJson.encodeToString(
+            HostCatalog(listOf(SavedHost("lightning", "Lightning"), SavedHost("sls", "SLS")), initialActive)
+        )
+        compose.runOnUiThread {
+            val provider = ViewModelProvider(models, object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T = when (modelClass) {
+                    HostsModel::class.java -> HostsModel(store, signals, cache) { saved ->
+                        val fake = TwoHostCore(saved).also {
+                            configure(it)
+                            cores[saved.id] = it
+                        }
+                        CoreHost.create(
+                            dev.verdeai.core.Config(1, saved.id, saved.label, null, null, 1, "", 0uL),
+                            EffectExecutor(store, saved.id),
+                            fake,
+                        )
+                    }
+                    else -> BrowseModel(hosts, cache, signals, wallClock = { NOW }, saveIntervalMs = 50)
+                } as T
+            })
+            hosts = provider[HostsModel::class.java]
+            browse = provider[BrowseModel::class.java]
+        }
+        compose.setContent {
+            VerdeTheme {
+                val browseState by browse.state.collectAsState()
+                Row(Modifier.fillMaxSize()) {
+                    Box(Modifier.width(300.dp).fillMaxHeight()) {
+                        WorkspaceDrawer(
+                            browseState, Routes.HOME, visible = true, onClose = {}, onTab = {},
+                            onThread = { _, _ -> }, onHistory = {}, scope = null, onScope = {},
+                            onNewChat = {}, persistent = true,
+                        )
+                    }
+                    Box(Modifier.weight(1f).fillMaxHeight()) {
+                        HomeScreen(browse, onOpenPane = {}, onOpenThread = {}, onOpenWorkspace = {},
+                            onHosts = {}, onPair = {})
+                    }
+                }
+            }
+        }
+    }
+
+    @After fun cleanup() {
+        compose.runOnUiThread { models.clear() }
+        if (::hosts.isInitialized) await { cores.values.all { it.freed } }
+    }
+
+    @Test fun measureMultiHostSwitchingAfterFix() {
+        // Same apples-to-apples scenario as the baseline measurement.
+        cacheStore.putDelayMs = 80
+        cacheStore.getDelayMs = 120
+        launch { core ->
+            core.syncDelayMs = 20
+            core.refreshDelayMs = 180
+            core.setDataset(hostDataset(core.saved.id, version = 1))
+        }
+        await { browse.state.value.hostId == "lightning" && browse.state.value.hasSynced && cores["sls"]?.synced == true }
+        await { runBlocking { cache.load("lightning") } != null }
+
+        runBlocking {
+            val slsV1 = hostDataset("sls", version = 1)
+            cache.save("sls", CachedViews(saved_at_ms = NOW - 60_000, home = slsV1.home, workspaces = slsV1.workspaces))
+        }
+        cores["sls"]!!.setDataset(hostDataset("sls", version = 2))
+
+        val statesToSls = CopyOnWriteArrayList<BrowseState>()
+        val recorder = CoroutineScope(Dispatchers.Main.immediate).launch {
+            browse.state.collect { statesToSls.add(it) }
+        }
+        val tSwitchStart = System.nanoTime()
+        compose.runOnUiThread { hosts.select("sls") }
+        await { browse.state.value.hostId == "sls" && visibleChatTitles(browse.state.value).any { it.contains("SLS") } }
+        val tWarmVisibleMs = (System.nanoTime() - tSwitchStart) / 1_000_000
+        val sawBlankFlash = statesToSls.any { it.hostId == "sls" && !hasContent(it) }
+        await { browse.state.value.hostId == "sls" && visibleChatTitles(browse.state.value).any { it.contains("v2") } }
+        val tAutoV2Ms = (System.nanoTime() - tSwitchStart) / 1_000_000
+        recorder.cancel()
+
+        // Errored destination host: automatic switch recovers without manual refresh.
+        val sls = cores["sls"]!!
+        compose.runOnUiThread { hosts.select("lightning") }
+        await { browse.state.value.hostId == "lightning" }
+        sls.forceSyncError(LocalError(domain = "rpc", code = "catalog_changed", message = "Changed", retryable = true))
+        pushCoreState("sls")
+        sls.setDataset(hostDataset("sls", version = 3))
+
+        val tAutoErrStart = System.nanoTime()
+        compose.runOnUiThread { hosts.select("sls") }
+        await { browse.state.value.hostId == "sls" && visibleChatTitles(browse.state.value).any { it.contains("v3") } }
+        val tAutoErrMs = (System.nanoTime() - tAutoErrStart) / 1_000_000
+
+        // Manual refresh latency for comparison.
+        sls.setDataset(hostDataset("sls", version = 4))
+        val tManualStart = System.nanoTime()
+        compose.runOnUiThread { browse.refresh() }
+        await { visibleChatTitles(browse.state.value).any { it.contains("v4") } }
+        val tManualMs = (System.nanoTime() - tManualStart) / 1_000_000
+
+        // Reconnect backoff destination host: automatic switch wakes immediately (skips 2000ms backoff).
+        compose.runOnUiThread { hosts.select("lightning") }
+        await { browse.state.value.hostId == "lightning" }
+        sls.enterBackoff(backoffMs = 2_000, nextDataset = hostDataset("sls", version = 5))
+        pushCoreState("sls")
+        val tBackoffStart = System.nanoTime()
+        compose.runOnUiThread { hosts.select("sls") }
+        await { browse.state.value.hostId == "sls" && visibleChatTitles(browse.state.value).any { it.contains("v5") } }
+        val tBackoffMs = (System.nanoTime() - tBackoffStart) / 1_000_000
+
+        // Rapid A -> B -> A with 80ms catalog store latency.
+        compose.runOnUiThread { hosts.select("lightning") }
+        await { browse.state.value.hostId == "lightning" && !hosts.state.value.busy }
+        store.putDelayMs = 80
+        compose.runOnUiThread {
+            hosts.select("sls")
+            hosts.select("lightning")
+        }
+        await { !hosts.state.value.busy }
+        val rapidFinalHost = hosts.state.value.active
+        store.putDelayMs = 0
+
+        val bigSaved = runBlocking { saveOversizedHost("oversized-host") }
+
+        println(
+            "METRIC_SUMMARY_AFTER " +
+                "warmVisibleMs=$tWarmVisibleMs " +
+                "sawBlankFlash=$sawBlankFlash " +
+                "autoV2Ms=$tAutoV2Ms " +
+                "autoErrMs=$tAutoErrMs " +
+                "manualErrMs=$tManualMs " +
+                "backoffAutoMs=$tBackoffMs " +
+                "rapidFinalHost=$rapidFinalHost " +
+                "oversizedCacheSaved=$bigSaved"
+        )
+
+        assertFalse("Returning host must not flash blank", sawBlankFlash)
+        assertTrue("Warm switch should render promptly without waiting on slow disk cache ($tWarmVisibleMs ms)", tWarmVisibleMs < 100)
+        assertTrue("Auto recovery from sync error should complete promptly ($tAutoErrMs ms)", tAutoErrMs < 1_000)
+        assertTrue("Auto recovery from backoff should skip the 2000ms timer ($tBackoffMs ms)", tBackoffMs < 1_000)
+        assertEquals("lightning", rapidFinalHost)
+        assertTrue("Oversized host should compact into ViewCache", bigSaved)
+    }
+
+    @Test fun returningHostShowsCachedChatsAndHomeRecentWhileRefreshingAutomatically() {
+        val slsCached = hostDataset("sls", version = 1)
+        runBlocking {
+            cache.save("sls", CachedViews(saved_at_ms = NOW - 120_000, home = slsCached.home, workspaces = slsCached.workspaces))
+        }
+        launch { core ->
+            core.syncDelayMs = if (core.saved.id == "lightning") 10 else 600
+            core.refreshDelayMs = 150
+            core.setDataset(hostDataset(core.saved.id, version = if (core.saved.id == "sls") 2 else 1))
+        }
+        await { browse.state.value.hostId == "lightning" && browse.state.value.hasSynced }
+
+        compose.runOnUiThread { hosts.select("sls") }
+        // Cached SLS chat appears before live v2 finishes, and Home Recent isn't wiped by empty AttentionView.
+        await { browse.state.value.hostId == "sls" && visibleChatTitles(browse.state.value) == listOf("SLS Chat v1") }
+        assertNull("Cached view must not publish an empty unsynced attention overlay", browse.state.value.attention)
+        compose.waitForIdle()
+        compose.onAllNodes(hasText("SLS Chat v1"), useUnmergedTree = true).assertCountEquals(2) // Home Recent + Fold sidebar
+
+        // Live sync completes automatically and updates to v2 without manual refresh.
+        await { browse.state.value.hostId == "sls" && visibleChatTitles(browse.state.value) == listOf("SLS Chat v2") }
+        assertTrue(browse.state.value.hasSynced)
+        assertNull(browse.state.value.savedAtMs)
+        compose.waitForIdle()
+        compose.onAllNodes(hasText("SLS Chat v2"), useUnmergedTree = true).assertCountEquals(2)
+        compose.onAllNodes(hasText("Lightning Chat v1"), useUnmergedTree = true).assertCountEquals(0)
+    }
+
+    @Test fun firstVisitShowsLoadingAndFetchesAutomaticallyWithoutLeakingPreviousHost() {
+        launch { core ->
+            core.syncDelayMs = if (core.saved.id == "lightning") 10 else 400
+            core.refreshDelayMs = 100
+            core.setDataset(hostDataset(core.saved.id, version = 1))
+        }
+        await { browse.state.value.hostId == "lightning" && browse.state.value.hasSynced }
+        compose.waitForIdle()
+        compose.onAllNodes(hasText("Lightning Chat v1"), useUnmergedTree = true)[0].assertExists()
+
+        val observedOnSls = CopyOnWriteArrayList<BrowseState>()
+        val recorder = CoroutineScope(Dispatchers.Main.immediate).launch {
+            browse.state.collect { if (it.hostId == "sls") observedOnSls.add(it) }
+        }
+        compose.runOnUiThread { hosts.select("sls") }
+        await { browse.state.value.hostId == "sls" }
+        compose.waitForIdle()
+        // First visit with cold cache shows loading on both Home and Fold sidebar, never Lightning's chats.
+        compose.onNodeWithTag("drawer-loading").assertExists()
+        compose.onAllNodes(hasText("Lightning Chat v1"), useUnmergedTree = true).assertCountEquals(0)
+
+        // Fetches automatically without manual refresh.
+        await { browse.state.value.hostId == "sls" && visibleChatTitles(browse.state.value) == listOf("SLS Chat v1") }
+        recorder.cancel()
+        assertTrue(
+            "Lightning chats must never appear in SLS BrowseState",
+            observedOnSls.none { st -> visibleChatTitles(st).any { it.contains("Lightning") } },
+        )
+    }
+
+    @Test fun rapidABASwitchBlocksDelayedResponseFromLeakingAcrossHosts() {
+        launch { core ->
+            core.syncDelayMs = if (core.saved.id == "lightning") 10 else 250
+            core.refreshDelayMs = if (core.saved.id == "lightning") 40 else 250
+            core.setDataset(hostDataset(core.saved.id, version = 1))
+        }
+        await { browse.state.value.hostId == "lightning" && browse.state.value.hasSynced }
+
+        store.putDelayMs = 60
+        compose.runOnUiThread {
+            hosts.select("sls")
+            hosts.select("lightning")
+        }
+        await { !hosts.state.value.busy && browse.state.value.hostId == "lightning" }
+        store.putDelayMs = 0
+
+        // Wait past SLS's delayed sync completion (250ms) and assert SLS never leaks into Lightning.
+        assertTrue(
+            "Delayed SLS response must not leak into Lightning",
+            awaitFalseFor(400) {
+                browse.state.value.hostId != "lightning" ||
+                    visibleChatTitles(browse.state.value).any { it.contains("SLS") }
+            },
+        )
+        assertEquals("lightning", hosts.state.value.active)
+        assertEquals(listOf("Lightning Chat v1"), visibleChatTitles(browse.state.value))
+    }
+
+    @Test fun offlineAndEmptyStatesRemainAccurateAcrossSwitches() {
+        val slsCached = hostDataset("sls", version = 1)
+        runBlocking {
+            cache.save("sls", CachedViews(saved_at_ms = NOW - 180_000, home = slsCached.home, workspaces = slsCached.workspaces))
+        }
+        launch { core ->
+            core.syncDelayMs = 10
+            core.refreshDelayMs = 50
+            if (core.saved.id == "lightning") core.setDataset(hostDataset("lightning", version = 1, empty = true))
+            else core.setDataset(hostDataset("sls", version = 2))
+        }
+        // Connected empty host (0 workspaces) renders accurate empty state rather than infinite spinner.
+        await { browse.state.value.hostId == "lightning" && browse.state.value.hasSynced }
+        compose.waitForIdle()
+        compose.onNodeWithText("No workspaces on this host yet. Add one from the Workspaces menu.").assertExists()
+
+        // Go offline: returning host with cache shows its cached chats + offline banner.
+        signals.network.value = NetworkState(false, "")
+        await { !browse.state.value.networkAvailable }
+        compose.runOnUiThread { hosts.select("sls") }
+        await { browse.state.value.hostId == "sls" && hasContent(browse.state.value) }
+        compose.waitForIdle()
+        val offlineBanner = browseBanner(browse.state.value, NOW)
+        assertNotNull(offlineBanner)
+        assertTrue(offlineBanner!!.text.contains("offline", ignoreCase = true))
+    }
+
+    @Test fun offlineColdFirstVisitShowsOfflineEmptyStateAndRecoversOnReconnect() {
+        signals.network.value = NetworkState(false, "")
+        launch { core ->
+            core.syncDelayMs = 20
+            core.refreshDelayMs = 40
+            core.setDataset(hostDataset(core.saved.id, version = 1))
+        }
+        await { browse.state.value.hostId == "lightning" && !browse.state.value.networkAvailable }
+        compose.runOnUiThread { hosts.select("sls") }
+        await { browse.state.value.hostId == "sls" && browse.state.value.host?.connection == "offline" }
+        compose.waitForIdle()
+        assertFalse("Offline cold host must not spin", showSpinner(browse.state.value))
+        assertFalse(hasContent(browse.state.value))
+        compose.onNodeWithTag("drawer-offline").assertExists()
+
+        // Network returns: cold SLS reconnects and fetches automatically without manual refresh.
+        signals.network.value = NetworkState(true, "net-2")
+        await { browse.state.value.hostId == "sls" && visibleChatTitles(browse.state.value) == listOf("SLS Chat v1") }
+    }
+
+    @Test fun drawerSearchDoesNotLeakAcrossHostSwitch() {
+        launch { core ->
+            core.syncDelayMs = 10
+            core.refreshDelayMs = 40
+            core.setDataset(hostDataset(core.saved.id, version = 1))
+        }
+        await { browse.state.value.hostId == "lightning" && browse.state.value.hasSynced && cores["sls"]?.synced == true }
+        compose.waitForIdle()
+
+        // Filter Lightning's sidebar with a query that would hide SLS chats if leaked.
+        compose.onNodeWithContentDescription("Search chats").performClick()
+        compose.onNodeWithTag("drawer-search").performTextInput("Lightning")
+        compose.waitForIdle()
+        compose.onAllNodes(hasText("Lightning Chat v1"), useUnmergedTree = true)[0].assertExists()
+
+        // Switch to SLS: search resets and SLS chats are immediately visible.
+        compose.runOnUiThread { hosts.select("sls") }
+        await { browse.state.value.hostId == "sls" && browse.state.value.hasSynced }
+        compose.waitForIdle()
+        compose.onNodeWithTag("drawer-search").assertDoesNotExist()
+        compose.onAllNodes(hasText("SLS Chat v1"), useUnmergedTree = true)[0].assertExists()
+    }
+
+    @Test fun oversizedHostCacheCompactsAndPreservesOpenChats() = runBlocking {
+        assertTrue(saveOversizedHost("busy-host"))
+        val loaded = cache.load("busy-host")
+        assertNotNull(loaded)
+        assertTrue("Open workspaces and panes must be preserved after compaction",
+            loaded!!.workspaces.items.any { it.open && it.panes.isNotEmpty() && it.threads.isNotEmpty() })
+        assertTrue(CoreJson.encodeToString(loaded).length <= ViewCache.MAX_BYTES)
+    }
+
+    private suspend fun saveOversizedHost(hostId: String): Boolean {
+        val bigWorkspaces = List(40) { w ->
+            val wid = "w-$w"
+            val threads = List(50) { t ->
+                ThreadSummary(
+                    workspace_id = wid, thread_id = "t-$w-$t",
+                    title = "Long chat title number $t in workspace $w with extra description text",
+                    provider = "claude", model = "claude-opus-4-6", cwd = "/home/user/projects/workspace-$w",
+                    open = t < 5, archived = t >= 10, last_activity_at_ms = NOW - (w * 100L + t) * 1000L,
+                    status = "idle", history_bucket = "Today",
+                )
+            }
+            val panes = threads.take(5).map {
+                Pane(id = "$wid:chat:${it.thread_id}", workspace_id = wid, kind = "chat", title = it.title, thread_id = it.thread_id)
+            }
+            Workspace(wid, "Workspace $w", "/home/user/projects/workspace-$w", open = w < 10, panes = panes, threads = threads)
+        }
+        val views = CachedViews(
+            saved_at_ms = NOW,
+            home = HomeView(emptyList(), false, false, emptyList(), null),
+            workspaces = WorkspacesView(
+                items = bigWorkspaces, loading = false, stale = false, error = null,
+                history = HistoryView("", bigWorkspaces.flatMap { it.threads }.take(200), null, false, null),
+            ),
+        )
+        return cache.save(hostId, views)
+    }
+
+    private fun visibleChatTitles(state: BrowseState): List<String> {
+        val all = userWorkspaces(state.workspaces?.items.orEmpty())
+        val (active, open) = drawerItems(all, scope = null)
+        return (active + open).map { it.title }
+    }
+
+    private data class HostDataset(
+        val home: HomeView,
+        val workspaces: WorkspacesView,
+        val attention: AttentionView,
+    )
+
+    private fun hostDataset(hostId: String, version: Int, empty: Boolean = false): HostDataset {
+        if (empty) {
+            return HostDataset(
+                home = HomeView(emptyList(), false, false, emptyList(), null),
+                workspaces = WorkspacesView(emptyList(), false, false, null, HistoryView("", emptyList(), null, false, null)),
+                attention = AttentionView(emptyList(), 0, false),
+            )
+        }
+        val tag = if (hostId == "lightning") "Lightning" else "SLS"
+        val wsId = "$hostId-ws"
+        val threadId = "$hostId-thread-1"
+        val title = "$tag Chat v$version"
+        val pane = Pane(
+            id = "$wsId:chat:$threadId", workspace_id = wsId, kind = "chat", title = title,
+            thread_id = threadId, status = "idle", state = "idle",
+        )
+        val thread = ThreadSummary(
+            workspace_id = wsId, thread_id = threadId, title = title, provider = "claude",
+            model = "claude", cwd = "/$hostId", open = true, archived = false,
+            last_activity_at_ms = NOW - 10_000 + version * 1_000L, status = "idle",
+            history_bucket = "Today", state = "idle",
+        )
+        val ws = Workspace(wsId, "$tag Workspace", "/$hostId", open = true, panes = listOf(pane), threads = listOf(thread))
+        return HostDataset(
+            home = HomeView(emptyList(), false, false, emptyList(), null),
+            workspaces = WorkspacesView(listOf(ws), false, false, null, HistoryView("", listOf(thread), null, false, null)),
+            attention = AttentionView(
+                items = emptyList(), count = 0, loading = false,
+                recent = listOf(AttentionChat(wsId, threadId, title, "", AttentionChatState.idle, "idle", thread.last_activity_at_ms)),
+            ),
+        )
+    }
+
+    private class FakeSignals : AppSignals {
+        override val foreground = MutableStateFlow(true)
+        override val network = MutableStateFlow(NetworkState(true, "net-1"))
+    }
+
+    private class DelayedStore : SecureStore {
+        val values = ConcurrentHashMap<String, String>()
+        @Volatile var getDelayMs: Long = 0
+        @Volatile var putDelayMs: Long = 0
+        override suspend fun get(key: String): String? {
+            if (getDelayMs > 0) withContext(Dispatchers.IO) { delay(getDelayMs) }
+            return values[key]
+        }
+        override suspend fun put(key: String, value: String) {
+            if (putDelayMs > 0) withContext(Dispatchers.IO) { delay(putDelayMs) }
+            values[key] = value
+        }
+        override suspend fun delete(key: String) { values.remove(key) }
+    }
+
+    private class TwoHostCore(val saved: SavedHost) : CoreBridge {
+        val events = CopyOnWriteArrayList<Event>()
+        @Volatile var freed = false
+        @Volatile var syncDelayMs: Long? = 10
+        @Volatile var refreshDelayMs: Long = 100
+        @Volatile var synced = false
+        @Volatile private var dataset: HostDataset = HostDataset(
+            HomeView(emptyList(), false, false, emptyList(), null),
+            WorkspacesView(emptyList(), false, false, null, HistoryView("", emptyList(), null, false, null)),
+            AttentionView(emptyList(), 0, false),
+        )
+        @Volatile private var pendingDataset: HostDataset? = null
+        @Volatile private var row = HostView(
+            saved.id, saved.label, null, null, null, "idle", Lifecycle.background,
+            "paired", "empty", emptyList(), emptyList(), null, null, false, null,
+            connection = "resuming", connection_notice = false,
+        )
+        @Volatile private var syncError: LocalError? = null
+        @Volatile private var loading = false
+        @Volatile private var inBackoff = false
+        private var network = true
+        private var sequence = 0
+
+        fun setDataset(value: HostDataset) {
+            if (synced) pendingDataset = value else dataset = value
+        }
+
+        fun forceSyncError(err: LocalError) {
+            syncError = err
+            loading = false
+            row = row.copy(phase = "ready", sync_state = "stale", connection = "ready")
+        }
+
+        fun enterBackoff(backoffMs: Long, nextDataset: HostDataset) {
+            pendingDataset = nextDataset
+            inBackoff = true
+            loading = false
+            row = row.copy(
+                phase = "reconnecting",
+                sync_state = "stale",
+                connection = "resuming",
+                retry_at_ms = NOW + backoffMs,
+            )
+        }
+
+        override fun create(config: ByteArray) = 1L
+
+        override fun handle(host: Long, event: ByteArray): ByteArray {
+            val decoded = CoreJson.decodeFromString<Event>(event.decodeToString())
+            events.add(decoded)
+            val effects = mutableListOf<Effect>()
+            fun timer(id: String, delay: Long) {
+                effects.add(EffectSetTimer("t${sequence++}", "1", id, delay, "test"))
+            }
+            fun connect() {
+                val delay = syncDelayMs
+                if (row.auth_state != "paired" || row.lifecycle != Lifecycle.foreground || !network || delay == null) return
+                loading = true
+                syncError = null
+                row = row.copy(phase = "connecting", sync_state = if (synced) "stale" else "loading", connection = "resuming")
+                timer("sync", delay)
+            }
+            when (decoded) {
+                is EventForeground -> {
+                    row = row.copy(lifecycle = Lifecycle.foreground)
+                    if (!synced && !inBackoff && syncError == null) connect()
+                }
+                is EventBackground -> row = row.copy(lifecycle = Lifecycle.background, phase = "disabled", connection = "offline")
+                is EventNetworkChanged -> {
+                    network = decoded.available
+                    if (network) connect()
+                    else row = row.copy(phase = "disabled", sync_state = if (synced) "stale" else "empty", connection = "offline", connection_notice = true)
+                }
+                is EventTimerFired -> when (decoded.timer_id) {
+                    "sync" -> if (row.phase == "connecting") {
+                        pendingDataset?.let { dataset = it; pendingDataset = null }
+                        synced = true
+                        loading = false
+                        syncError = null
+                        row = row.copy(phase = "ready", sync_state = "ready", connection = "ready", connection_notice = false, error = null)
+                    }
+                    "refresh" -> if (loading) {
+                        pendingDataset?.let { dataset = it; pendingDataset = null }
+                        synced = true
+                        loading = false
+                        syncError = null
+                        inBackoff = false
+                        row = row.copy(phase = "ready", sync_state = "ready", connection = "ready", connection_notice = false, retry_at_ms = null, error = null)
+                    }
+                }
+                is EventRetryConnection -> {
+                    if (row.auth_state == "paired" && network && row.lifecycle == Lifecycle.foreground) {
+                        inBackoff = false
+                        loading = true
+                        syncError = null
+                        row = row.copy(phase = "ready", sync_state = "loading", retry_at_ms = null, error = null)
+                        timer("refresh", refreshDelayMs)
+                    }
+                }
+                else -> Unit
+            }
+            effects.add(EffectStateChanged("s${sequence++}", "1", "${sequence}", listOf("hosts", "home", "workspaces", "attention")))
+            return CoreJson.encodeToString(EffectBatch(1, "$sequence", effects)).encodeToByteArray()
+        }
+
+        override fun query(host: Long, selector: String): ByteArray = when (selector) {
+            "home" -> CoreJson.encodeToString(
+                if (synced) HomeQuery(1, "$sequence", dataset.home.copy(loading = loading, stale = row.sync_state == "stale", error = syncError), null)
+                else HomeQuery(1, "$sequence", HomeView(emptyList(), loading, false, emptyList(), syncError), null)
+            )
+            "workspaces" -> CoreJson.encodeToString(
+                if (synced) WorkspacesQuery(1, "$sequence", dataset.workspaces.copy(loading = loading, stale = row.sync_state == "stale", error = syncError), null)
+                else WorkspacesQuery(1, "$sequence", WorkspacesView(emptyList(), loading, false, syncError, HistoryView("", emptyList(), null, loading, syncError)), null)
+            )
+            "attention" -> CoreJson.encodeToString(
+                if (synced) AttentionQuery(1, "$sequence", dataset.attention.copy(loading = loading), null)
+                else AttentionQuery(1, "$sequence", AttentionView(emptyList(), 0, loading), null)
+            )
+            else -> CoreJson.encodeToString(HostsQuery(1, "$sequence", HostsView(listOf(row), emptyList()), null))
+        }.encodeToByteArray()
+
+        override fun free(host: Long) { freed = true }
+    }
+
+    companion object { const val NOW = 1_700_000_100_000L }
+}

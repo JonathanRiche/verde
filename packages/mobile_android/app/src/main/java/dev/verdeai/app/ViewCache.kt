@@ -2,8 +2,10 @@ package dev.verdeai.app
 
 import dev.verdeai.core.*
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -19,7 +21,10 @@ internal data class CachedViews(val version: Int = 1, val saved_at_ms: Long, val
 internal class ViewCache(private val store: SecureStore) {
     private val lock = Mutex()
     suspend fun load(hostId: String): CachedViews? = try {
-        store.get(key(hostId))?.let { CoreJson.decodeFromString<CachedViews>(it) }?.takeIf { it.version == 1 }
+        val raw = store.get(key(hostId)) ?: return null
+        withContext(Dispatchers.Default) {
+            CoreJson.decodeFromString<CachedViews>(raw).takeIf { it.version == 1 }
+        }
     } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
 
     /**
@@ -28,13 +33,45 @@ internal class ViewCache(private val store: SecureStore) {
      * observes the wipe in [allowed] or lands before the clear that removes it.
      */
     suspend fun save(hostId: String, views: CachedViews, allowed: () -> Boolean = { true }): Boolean = try {
-        val encoded = CoreJson.encodeToString(bounded(views))
-        if (encoded.length > MAX_BYTES) false
-        else lock.withLock { if (!allowed()) false else { store.put(key(hostId), encoded); true } }
+        val encoded = withContext(Dispatchers.Default) { encodeFitting(views) } ?: return false
+        lock.withLock { if (!allowed()) false else { store.put(key(hostId), encoded); true } }
     } catch (e: CancellationException) { throw e } catch (_: Exception) { false }
 
     suspend fun clear(hostId: String) {
         try { lock.withLock { store.delete(key(hostId)) } } catch (e: CancellationException) { throw e } catch (_: Exception) { }
+    }
+
+    private fun encodeFitting(views: CachedViews): String? {
+        val initial = CoreJson.encodeToString(bounded(views))
+        if (initial.length <= MAX_BYTES) return initial
+        // Large hosts (many workspaces/threads) still need a warm-start sidebar cache:
+        // drop redundant history/repositories first, then trim closed and older threads.
+        val emptyHistory = views.workspaces.history.copy(items = emptyList(), next_cursor = null)
+        val openFirst = views.workspaces.items.sortedWith(compareByDescending<Workspace> { it.open }.thenBy { it.recency_rank })
+        for ((maxWorkspaces, maxThreads) in COMPACT_STEPS) {
+            val compacted = views.copy(
+                home = views.home.copy(items = views.home.items.take(MAX_ITEMS)),
+                workspaces = views.workspaces.copy(
+                    items = openFirst.take(maxWorkspaces).map { ws ->
+                        val openIds = ws.panes.mapNotNull { it.thread_id }.toSet()
+                        val keptThreads = if (!ws.open) emptyList() else {
+                            val openThreads = ws.threads.filter { !it.archived && it.thread_id in openIds }
+                            val others = ws.threads.filter { !it.archived && it.thread_id !in openIds }
+                            (openThreads + others).take(maxThreads)
+                        }
+                        ws.copy(
+                            panes = if (ws.open) ws.panes.take(maxThreads) else emptyList(),
+                            threads = keptThreads,
+                            repositories = emptyList(),
+                        )
+                    },
+                    history = emptyHistory,
+                ),
+            )
+            val candidate = CoreJson.encodeToString(compacted)
+            if (candidate.length <= MAX_BYTES) return candidate
+        }
+        return null
     }
 
     private fun bounded(views: CachedViews) = views.copy(
@@ -46,6 +83,7 @@ internal class ViewCache(private val store: SecureStore) {
     companion object {
         const val MAX_BYTES = 512 * 1024
         const val MAX_ITEMS = 200
+        private val COMPACT_STEPS = listOf(200 to 60, 100 to 30, 50 to 15, 25 to 8, 12 to 4)
         fun key(hostId: String) = "android/1/views/$hostId"
     }
 }

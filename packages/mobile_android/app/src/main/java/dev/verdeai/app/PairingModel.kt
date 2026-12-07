@@ -143,6 +143,9 @@ internal class PairingModel(private val createHost: suspend () -> CoreHost) : Vi
         }
     }
     internal suspend fun coreHost(): CoreHost = host.await()
+    @OptIn(ExperimentalCoroutinesApi::class)
+    internal fun currentCoreOrNull(): CoreHost? =
+        if (host.isCompleted && !host.isCancelled) runCatching { host.getCompleted() }.getOrNull() else null
 
     override fun onCleared() = dispose()
     internal fun dispose() {

@@ -114,8 +114,8 @@ internal fun WorkspaceDrawer(state: BrowseState, currentTab: String, visible: Bo
     dock: (@Composable () -> Unit)? = null,
     /** The Companions row at the top (null when the shortcut is hidden or companions aren't available). */
     companions: CompanionShortcut? = null) {
-    var searching by rememberSaveable { mutableStateOf(false) }
-    var query by rememberSaveable { mutableStateOf("") }
+    var searching by rememberSaveable(state.hostId) { mutableStateOf(false) }
+    var query by rememberSaveable(state.hostId) { mutableStateOf("") }
     // The Companions row stands for the Companions workspace, so it isn't listed twice.
     // `verde-companions` is never a workspace here (R3); the Companions row stands for it.
     val all = userWorkspaces(state.workspaces?.items.orEmpty())
@@ -166,8 +166,8 @@ internal fun WorkspaceDrawer(state: BrowseState, currentTab: String, visible: Bo
                 ExplorerLinks({ onChanges(target.workspace_id) }, { onFiles(target.workspace_id) }, target.label.takeIf { scoped == null },
                     Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
             }
-            // A different scope starts at Active, rather than retaining the previous Open-row anchor.
-            val listState = key(scope) { rememberLazyListState() }
+            // A different host or scope starts at Active, rather than retaining the previous anchor.
+            val listState = key(state.hostId, scope) { rememberLazyListState() }
             LazyColumn(Modifier.weight(1f), state = listState, contentPadding = PaddingValues(bottom = 12.dp)) {
                 if (ready) {
                     if (scoped != null && !scoped.open) item { Text("${scoped.label} is closed.", Modifier.padding(16.dp), color = VerdeColors.Muted) }
@@ -188,6 +188,17 @@ internal fun WorkspaceDrawer(state: BrowseState, currentTab: String, visible: Bo
                     section("Active", active, chip = scope == null)
                     section("Open", open, chip = scope == null)
                     if (filter.isNotEmpty()) item(key = "history") { DrawerRow("Search all chat history for \"$filter\"", false, onClick = onHistory) }
+                } else if (state.hostId != null && !needsPairing(state)) {
+                    if (showSpinner(state)) item(key = "drawer-loading") {
+                        Row(Modifier.fillMaxWidth().padding(16.dp).testTag("drawer-loading"),
+                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Text("Loading chats…", style = MaterialTheme.typography.bodySmall, color = VerdeColors.Muted)
+                        }
+                    } else if (!state.networkAvailable || state.host?.connection == "offline") item(key = "drawer-offline") {
+                        Text("Offline — no saved chats yet.", Modifier.padding(16.dp).testTag("drawer-offline"),
+                            style = MaterialTheme.typography.bodySmall, color = VerdeColors.Muted)
+                    }
                 }
             }
             HorizontalDivider(color = VerdeColors.Border)

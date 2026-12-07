@@ -35,6 +35,8 @@ internal class HostsModel(private val store: SecureStore,
     private var network: NetworkState? = null
     private val opened = MutableStateFlow<Set<String>>(emptySet())
     private var pendingLink: String? = null
+    private var pendingSelection: Pair<String, () -> Unit>? = null
+    private var selecting = false
     private var closed = false
     init {
         // Read the current signals first so each new core gets start → network → foreground.
@@ -53,6 +55,8 @@ internal class HostsModel(private val store: SecureStore,
         opened.first { id in it || catalog.hosts.none { host -> host.id == id } }
         return sessions[id]?.coreHost()
     }
+    /** Non-suspending handle lookup for already-opened hosts during host switching. */
+    fun currentCoreOrNull(id: String): CoreHost? = sessions[id]?.currentCoreOrNull()
 
     fun load() {
         if (state.value.busy || closed) return
@@ -113,11 +117,44 @@ internal class HostsModel(private val store: SecureStore,
             finally { mutableState.update { it.copy(busy=false) } }
         }
     }
-    fun select(id: String, onSelected: () -> Unit = {}) = catalogAction {
-        if (catalog.hosts.none { it.id == id }) return@catalogAction
-        persist(catalog.copy(active=id))
-        mutableState.update { it.copy(active=id, pairing=null) }
-        onSelected()
+    fun select(id: String, onSelected: () -> Unit = {}) {
+        if (state.value.loading || closed) return
+        if (catalog.hosts.none { it.id == id }) return
+        if (selecting) {
+            // Latest selection wins so rapid A -> B -> A switches are never dropped.
+            pendingSelection = id to onSelected
+            return
+        }
+        if (state.value.busy) return
+        if (catalog.active == id && state.value.active == id && state.value.pairing == null) {
+            onSelected()
+            return
+        }
+        selecting = true
+        mutableState.update { it.copy(busy = true, error = null) }
+        scope.launch {
+            var next: Pair<String, () -> Unit>? = id to onSelected
+            try {
+                while (next != null) {
+                    val (targetId, callback) = next
+                    if (catalog.hosts.any { it.id == targetId }) {
+                        if (catalog.active != targetId) persist(catalog.copy(active = targetId))
+                        if (pendingSelection == null) {
+                            mutableState.update { it.copy(active = targetId, pairing = null) }
+                            callback()
+                        }
+                    }
+                    next = pendingSelection
+                    pendingSelection = null
+                }
+            } catch (_: Exception) {
+                pendingSelection = null
+                mutableState.update { it.copy(error = "Could not save hosts. Unlock your phone and retry.") }
+            } finally {
+                selecting = false
+                mutableState.update { it.copy(busy = false) }
+            }
+        }
     }
     /** A phone-local nickname; keep the core, credentials and stable host identity intact. */
     fun rename(id: String, label: String, onRenamed: () -> Unit = {}) = catalogAction {
