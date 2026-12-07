@@ -16,6 +16,7 @@ const platform_paths = @import("platform_paths");
 const platform_runtime = @import("platform_runtime");
 const sessionizer = @import("terminal/sessionizer.zig");
 const daemon_client = @import("daemon/client.zig");
+const caller_token = @import("daemon/caller_token.zig");
 const db_schema = @import("db/schema.zig");
 const mcp_http = @import("mcp/http_server.zig");
 const transcript_apply = @import("chat/transcript_apply.zig");
@@ -236,6 +237,10 @@ pub fn main(init: std.process.Init) !void {
         try runConnectUnlinkLogoutScenario(allocator, io);
         return;
     };
+    if (scenario) |value| if (std.mem.eql(u8, value, "reactions")) {
+        try runCompanionMcpReactionScenario(allocator, io);
+        return;
+    };
     if (posix_pty_supported) try runConnectUnlinkLogoutScenario(allocator, io);
 
     // Transport tier first so a Windows subset exits cleanly without PTY work.
@@ -285,6 +290,7 @@ pub fn main(init: std.process.Init) !void {
     // A rewind by one client survives another client's stale state save.
     if (posix_pty_supported) try runRewindStaleSaveScenario(allocator, io);
     try runScheduleScenario(allocator, io);
+    if (posix_pty_supported) try runCompanionMcpReactionScenario(allocator, io);
     // M4-P5 fix amendment: failed-first identity adoption converges via retry
     // to a single identity set across flush + daemon restart. POSIX-gated.
     try runChatAdoptionRetryDurabilityScenario(allocator, io);
@@ -11984,4 +11990,402 @@ fn runConnectUnlinkLogoutScenario(allocator: std.mem.Allocator, io: std.Io) !voi
         _ = try client.decodeConnectStatus(&alive);
     }
     std.debug.print("Connect native TLS unlink/logout isolated regression passed\n", .{});
+}
+
+/// Regression scenario for the `chat.message.react` daemon self-deadlock:
+/// runs an isolated production daemon (real Unix socket + production request
+/// classification) alongside a real `--mcp` child, calls the companion `react`
+/// MCP tool for add and remove, then verifies continued daemon responsiveness,
+/// a full chat-stub turn commit, and clean shutdown drain.
+fn runCompanionMcpReactionScenario(allocator: std.mem.Allocator, io: std.Io) !void {
+    if (comptime !posix_pty_supported) {
+        std.debug.print("headless-daemon-it: skip runCompanionMcpReactionScenario (POSIX-only bounded pipe reads)\n", .{});
+        return;
+    }
+
+    const pref_path = try makePrefPath(allocator, "mcp-reactions");
+    defer allocator.free(pref_path);
+    defer std.Io.Dir.cwd().deleteTree(io, pref_path) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, pref_path);
+
+    const store_dir = try std.fs.path.join(allocator, &.{ pref_path, "store" });
+    defer allocator.free(store_dir);
+    try std.Io.Dir.cwd().createDirPath(io, store_dir);
+
+    var isolation = try EndpointIsolation.install(allocator, pref_path);
+    defer isolation.deinit(allocator);
+
+    const prev_store_dir = try itGetEnvAlloc(allocator, sessionizer.SESSION_DAEMON_STORE_DIR_ENV_NAME);
+    defer {
+        if (prev_store_dir) |val| {
+            if (allocator.dupeZ(u8, val)) |z| {
+                defer allocator.free(z);
+                itSetEnv(sessionizer.SESSION_DAEMON_STORE_DIR_ENV_NAME, z.ptr) catch {};
+            } else |_| {}
+            allocator.free(val);
+        } else {
+            itUnsetEnv(sessionizer.SESSION_DAEMON_STORE_DIR_ENV_NAME);
+        }
+    }
+    const prev_chat_stub = try itGetEnvAlloc(allocator, sessionizer.SESSION_DAEMON_CHAT_STUB_ENV_NAME);
+    defer {
+        if (prev_chat_stub) |val| {
+            if (allocator.dupeZ(u8, val)) |z| {
+                defer allocator.free(z);
+                itSetEnv(sessionizer.SESSION_DAEMON_CHAT_STUB_ENV_NAME, z.ptr) catch {};
+            } else |_| {}
+            allocator.free(val);
+        } else {
+            itUnsetEnv(sessionizer.SESSION_DAEMON_CHAT_STUB_ENV_NAME);
+        }
+    }
+    {
+        const store_dir_z = try allocator.dupeZ(u8, store_dir);
+        defer allocator.free(store_dir_z);
+        try itSetEnv(sessionizer.SESSION_DAEMON_STORE_DIR_ENV_NAME, store_dir_z.ptr);
+        try itSetEnv(sessionizer.SESSION_DAEMON_CHAT_STUB_ENV_NAME, "1");
+    }
+
+    const IsolatedDaemonThread = struct {
+        allocator: std.mem.Allocator,
+        pref_path: []const u8,
+        ready: std.atomic.Value(bool) = .init(false),
+        failed: std.atomic.Value(bool) = .init(false),
+
+        fn main(self: *@This()) void {
+            sessionizer.runDaemonWithReadyCallback(self.allocator, self.pref_path, .{
+                .context = self,
+                .notify = onReady,
+            }) catch |err| {
+                std.debug.print("headless-daemon-it: isolated reaction daemon failed: {s}\n", .{@errorName(err)});
+                self.failed.store(true, .release);
+            };
+        }
+
+        fn onReady(raw: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.ready.store(true, .release);
+        }
+    };
+
+    var daemon_state: IsolatedDaemonThread = .{
+        .allocator = allocator,
+        .pref_path = pref_path,
+    };
+    var daemon_thread: ?std.Thread = try std.Thread.spawn(.{}, IsolatedDaemonThread.main, .{&daemon_state});
+    defer {
+        if (daemon_thread) |thread| {
+            // Best-effort drain on error unwind so the daemon thread always joins.
+            var cleanup_arena = std.heap.ArenaAllocator.init(allocator);
+            defer cleanup_arena.deinit();
+            var cleanup_transport: sessionizer.HeadlessTransport = .{
+                .allocator = cleanup_arena.allocator(),
+                .pref_path = pref_path,
+            };
+            var cleanup_client = sessionizer.headlessClient(cleanup_arena.allocator(), &cleanup_transport);
+            if (cleanup_client.call("daemon.prepareShutdown", .{})) |val| {
+                var resp = val;
+                resp.deinit();
+            } else |_| {}
+            platform_ipc.wake(allocator, isolation.endpoint, .{
+                .max_message_bytes = 8 * 1024 * 1024,
+                .max_response_bytes = 8 * 1024 * 1024,
+                .timeout_ms = 5_000,
+            });
+            thread.join();
+            daemon_thread = null;
+        }
+    }
+
+    const ready_deadline = sessionizer.nowMs() + 15_000;
+    while (!daemon_state.ready.load(.acquire)) {
+        if (daemon_state.failed.load(.acquire)) return error.ReactionDaemonStartFailed;
+        if (sessionizer.nowMs() > ready_deadline) return error.ReactionDaemonStartTimeout;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var transport: sessionizer.HeadlessTransport = .{
+        .allocator = arena,
+        .pref_path = pref_path,
+    };
+    var client = sessionizer.headlessClient(arena, &transport);
+
+    var reg = try client.call(headless.registry.METHOD_DAEMON_CLIENT_REGISTER, .{ .persistent = false });
+    defer reg.deinit();
+    if (!reg.response.isOk()) return error.ReactionItRegisterFailed;
+    const client_id = (try client.decodeClientRegister(&reg)).client_id;
+
+    var ws_res = try client.call(headless.store.METHOD_WORKSPACE_UPSERT, headless.store.WorkspaceUpsertRequest{
+        .mutation = .{ .request_key = "react-it-ws", .client_id = client_id },
+        .workspace = .{
+            .workspace_id = "ws-react",
+            .label = "ws-react",
+            .path = pref_path,
+        },
+    });
+    defer ws_res.deinit();
+    if (!ws_res.response.isOk()) return error.ReactionItWorkspaceUpsertFailed;
+
+    var thread_res = try client.call(headless.store.METHOD_CHAT_THREAD_UPSERT, headless.store.ThreadUpsertRequest{
+        .mutation = .{ .request_key = "react-it-thread", .client_id = client_id },
+        .workspace_id = "ws-react",
+        .thread = .{
+            .local_thread_id = "react-chat",
+            .title = "Reaction IT Chat",
+            .provider = "codex",
+            .harness = "local_cli",
+        },
+    });
+    defer thread_res.deinit();
+    if (!thread_res.response.isOk()) return error.ReactionItThreadUpsertFailed;
+
+    var cmp_res = try client.call("companion.create", .{
+        .name = "Juniper",
+        .provider = "codex",
+        .model = "gpt-5",
+    });
+    defer cmp_res.deinit();
+    if (!cmp_res.response.isOk()) return error.ReactionItCompanionCreateFailed;
+    const cmp_obj = jsonObjectField(cmp_res.response.result.?, "companion") orelse return error.ReactionItCompanionShape;
+    const cmp_id = try arena.dupe(u8, jsonObjectField(cmp_obj, "id").?.string);
+    const cmp_thread = try arena.dupe(u8, jsonObjectField(cmp_obj, "thread_id").?.string);
+
+    // Wait for Juniper's chat-stub onboarding turn to commit so the thread is idle.
+    const onboard_turn_id = try std.fmt.allocPrint(arena, "onboard:{s}", .{cmp_id});
+    {
+        const deadline = sessionizer.nowMs() + 15_000;
+        while (true) {
+            var tail = try client.call("chat.turn.tail", .{ .turn_id = onboard_turn_id, .after_seq = @as(u64, 0) });
+            defer tail.deinit();
+            if (tail.response.isOk()) {
+                const res = tail.response.result.?;
+                const status_val = jsonObjectField(res, "status");
+                const dur_pending = jsonObjectField(res, "durability_pending");
+                if (status_val != null and status_val.? == .string and !std.mem.eql(u8, status_val.?.string, "running") and
+                    (dur_pending == null or (dur_pending.? == .bool and !dur_pending.?.bool)))
+                {
+                    break;
+                }
+            }
+            if (sessionizer.nowMs() > deadline) return error.ReactionItOnboardTimeout;
+            try io.sleep(.fromMilliseconds(20), .awake);
+        }
+    }
+
+    var msg_res = try client.call(headless.store.METHOD_CHAT_MESSAGE_APPEND, headless.store.MessageAppendRequest{
+        .mutation = .{ .request_key = "react-it-user-msg", .client_id = client_id },
+        .workspace_id = "verde-companions",
+        .thread_id = cmp_thread,
+        .message = .{
+            .message_id = "m-react-user",
+            .role = "user",
+            .author = "You",
+            .body = "thanks for checking!",
+            .created_at_ms = 1,
+            .updated_at_ms = 1,
+        },
+    });
+    defer msg_res.deinit();
+    if (!msg_res.response.isOk()) return error.ReactionItMessageAppendFailed;
+
+    const cmp_token = try caller_token.mintAlloc(arena, "verde-companions", cmp_thread);
+
+    const self_exe = try std.process.executablePathAlloc(io, allocator);
+    defer allocator.free(self_exe);
+    var mcp = try spawnMcpChild(allocator, io, self_exe, pref_path);
+    var kill_mcp_on_unwind = true;
+    defer if (kill_mcp_on_unwind) mcp.kill(io);
+    var reader: McpChildReader = .{};
+    defer reader.deinit(allocator);
+    var next_id: u32 = 1;
+
+    // MCP initialize handshake.
+    {
+        const init_req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{}},\"clientInfo\":{{\"name\":\"verde-it\",\"version\":\"1\"}}}}}}",
+            .{next_id},
+        );
+        defer allocator.free(init_req);
+        next_id += 1;
+        var resp = try mcpChildCallParsed(allocator, io, &mcp, &reader, init_req, MCP_CHILD_READ_TIMEOUT_MS);
+        defer resp.deinit();
+        if (jsonObjectField(resp.value, "result") == null) return error.ReactionItMcpInitFailed;
+    }
+
+    // 1. Companion MCP `react` add (defaulting to latest user message on own thread).
+    {
+        const req = try mcpToolCallRequestAlloc(allocator, next_id, "react", .{
+            .caller_token = cmp_token,
+            .emoji = "👍",
+        });
+        defer allocator.free(req);
+        next_id += 1;
+        var resp = try mcpChildCallParsed(allocator, io, &mcp, &reader, req, MCP_CHILD_READ_TIMEOUT_MS);
+        defer resp.deinit();
+        const tool_text = try mcpToolTextFromResponseAlloc(allocator, resp.value);
+        defer allocator.free(tool_text.text);
+        if (tool_text.is_error) return error.ReactionItMcpAddFailed;
+        var payload = try std.json.parseFromSlice(std.json.Value, allocator, tool_text.text, .{});
+        defer payload.deinit();
+        const inner = jsonObjectField(payload.value, "result") orelse return error.ReactionItAddShape;
+        if (!(jsonObjectField(inner, "changed").?.bool)) return error.ReactionItAddNotChanged;
+        if (!std.mem.eql(u8, jsonObjectField(inner, "message_id").?.string, "m-react-user")) return error.ReactionItAddWrongMessage;
+        if (!std.mem.eql(u8, jsonObjectField(inner, "emoji").?.string, "👍")) return error.ReactionItAddWrongEmoji;
+        if (!(jsonObjectField(inner, "on").?.bool)) return error.ReactionItAddWrongOn;
+        const reactor = jsonObjectField(inner, "reactor").?;
+        if (!std.mem.eql(u8, jsonObjectField(reactor, "kind").?.string, "companion")) return error.ReactionItAddWrongReactor;
+        if (!std.mem.eql(u8, jsonObjectField(reactor, "companion_id").?.string, cmp_id)) return error.ReactionItAddWrongCompanion;
+    }
+
+    // Confirm reaction is persisted via chat.message.list.
+    {
+        var listed = try client.call(headless.store.METHOD_CHAT_MESSAGE_LIST, headless.store.MessageListRequest{
+            .workspace_id = "verde-companions",
+            .local_thread_id = cmp_thread,
+        });
+        defer listed.deinit();
+        if (!listed.response.isOk()) return error.ReactionItListAfterAddFailed;
+        const messages = jsonObjectField(listed.response.result.?, "messages").?.array.items;
+        var found_reaction = false;
+        for (messages) |msg| {
+            const mid = jsonObjectField(msg, "message_id") orelse continue;
+            if (mid == .string and std.mem.eql(u8, mid.string, "m-react-user")) {
+                const reactions = jsonObjectField(msg, "reactions") orelse return error.ReactionItMissingReactionsField;
+                if (reactions.array.items.len == 1 and
+                    std.mem.eql(u8, jsonObjectField(reactions.array.items[0], "emoji").?.string, "👍"))
+                {
+                    found_reaction = true;
+                }
+            }
+        }
+        if (!found_reaction) return error.ReactionItPersistedAddMissing;
+    }
+
+    // 2. Companion MCP `react` remove (`on: false`).
+    {
+        const req = try mcpToolCallRequestAlloc(allocator, next_id, "react", .{
+            .caller_token = cmp_token,
+            .emoji = "👍",
+            .on = false,
+        });
+        defer allocator.free(req);
+        next_id += 1;
+        var resp = try mcpChildCallParsed(allocator, io, &mcp, &reader, req, MCP_CHILD_READ_TIMEOUT_MS);
+        defer resp.deinit();
+        const tool_text = try mcpToolTextFromResponseAlloc(allocator, resp.value);
+        defer allocator.free(tool_text.text);
+        if (tool_text.is_error) return error.ReactionItMcpRemoveFailed;
+        var payload = try std.json.parseFromSlice(std.json.Value, allocator, tool_text.text, .{});
+        defer payload.deinit();
+        const inner = jsonObjectField(payload.value, "result") orelse return error.ReactionItRemoveShape;
+        if (!(jsonObjectField(inner, "changed").?.bool)) return error.ReactionItRemoveNotChanged;
+        if (jsonObjectField(inner, "on").?.bool) return error.ReactionItRemoveWrongOn;
+        if (jsonObjectField(inner, "reactions").?.array.items.len != 0) return error.ReactionItRemoveNotEmpty;
+    }
+
+    // Confirm reaction removal persisted via chat.message.list.
+    {
+        var listed = try client.call(headless.store.METHOD_CHAT_MESSAGE_LIST, headless.store.MessageListRequest{
+            .workspace_id = "verde-companions",
+            .local_thread_id = cmp_thread,
+        });
+        defer listed.deinit();
+        if (!listed.response.isOk()) return error.ReactionItListAfterRemoveFailed;
+        const messages = jsonObjectField(listed.response.result.?, "messages").?.array.items;
+        for (messages) |msg| {
+            const mid = jsonObjectField(msg, "message_id") orelse continue;
+            if (mid == .string and std.mem.eql(u8, mid.string, "m-react-user")) {
+                if (jsonObjectField(msg, "reactions")) |reactions| {
+                    if (reactions.array.items.len != 0) return error.ReactionItPersistedRemoveStillPresent;
+                }
+            }
+        }
+    }
+
+    // 3. Continued daemon responsiveness (`status`) + real turn commit after reactions.
+    {
+        var status = try client.call("status", .{});
+        defer status.deinit();
+        if (!status.response.isOk()) return error.ReactionItStatusFailed;
+        if (!(jsonObjectField(status.response.result.?, "accepting_mutations").?.bool)) return error.ReactionItStatusNotAccepting;
+    }
+
+    const post_react_turn_id = blk: {
+        const req = try mcpToolCallRequestAlloc(allocator, next_id, "send_chat_message", .{
+            .workspace_id = "ws-react",
+            .local_thread_id = "react-chat",
+            .prompt = "verify post-reaction turn commit",
+            .project_path = pref_path,
+        });
+        defer allocator.free(req);
+        next_id += 1;
+        var resp = try mcpChildCallParsed(allocator, io, &mcp, &reader, req, MCP_CHILD_READ_TIMEOUT_MS);
+        defer resp.deinit();
+        const tool_text = mcpToolTextFromResponseAlloc(allocator, resp.value) catch |err| {
+            const raw = std.json.Stringify.valueAlloc(allocator, resp.value, .{}) catch "<unprintable>";
+            defer if (!std.mem.eql(u8, raw, "<unprintable>")) allocator.free(raw);
+            std.debug.print("headless-daemon-it: post-reaction send_chat_message raw response: {s}\n", .{raw});
+            return err;
+        };
+        defer allocator.free(tool_text.text);
+        if (tool_text.is_error) return error.ReactionItPostTurnSendFailed;
+        var payload = try std.json.parseFromSlice(std.json.Value, allocator, tool_text.text, .{});
+        defer payload.deinit();
+        const inner = jsonObjectField(payload.value, "result") orelse return error.ReactionItPostTurnShape;
+        const tid = jsonObjectField(inner, "turn_id") orelse return error.ReactionItPostTurnMissingId;
+        break :blk try arena.dupe(u8, tid.string);
+    };
+    try mcpTailTurnToTerminal(allocator, io, &mcp, &reader, &next_id, post_react_turn_id, "completed", true);
+
+    // Confirm the committed reply is durably stored in SQLite.
+    {
+        var listed = try client.call(headless.store.METHOD_CHAT_MESSAGE_LIST, headless.store.MessageListRequest{
+            .workspace_id = "ws-react",
+            .local_thread_id = "react-chat",
+        });
+        defer listed.deinit();
+        if (!listed.response.isOk()) return error.ReactionItPostTurnListFailed;
+        const messages = jsonObjectField(listed.response.result.?, "messages").?.array.items;
+        var saw_assistant = false;
+        for (messages) |msg| {
+            const role = jsonObjectField(msg, "role") orelse continue;
+            if (role == .string and std.mem.eql(u8, role.string, "assistant")) saw_assistant = true;
+        }
+        if (!saw_assistant) return error.ReactionItPostTurnNotCommitted;
+    }
+
+    // Close MCP child cleanly.
+    if (mcp.stdin) |stdin_file| {
+        stdin_file.close(io);
+        mcp.stdin = null;
+    }
+    const mcp_term = try mcp.wait(io);
+    kill_mcp_on_unwind = false;
+    switch (mcp_term) {
+        .exited => |code| if (code != 0) return error.ReactionItMcpChildNonZeroExit,
+        else => return error.ReactionItMcpChildAbnormalExit,
+    }
+
+    // 4. Clean shutdown drain semantics.
+    {
+        var prep = try client.call("daemon.prepareShutdown", .{});
+        defer prep.deinit();
+        if (!prep.response.isOk()) return error.ReactionItPrepareShutdownFailed;
+        if (!(jsonObjectField(prep.response.result.?, "accepted").?.bool)) return error.ReactionItPrepareShutdownRefused;
+    }
+    platform_ipc.wake(allocator, isolation.endpoint, .{
+        .max_message_bytes = 8 * 1024 * 1024,
+        .max_response_bytes = 8 * 1024 * 1024,
+        .timeout_ms = 5_000,
+    });
+    if (daemon_thread) |thread| {
+        thread.join();
+        daemon_thread = null;
+    }
+
+    std.debug.print("headless-daemon-it: companion MCP reaction scenario ok\n", .{});
 }

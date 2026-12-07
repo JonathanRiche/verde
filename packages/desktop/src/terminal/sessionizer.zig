@@ -2937,6 +2937,7 @@ pub const Daemon = struct {
             !std.mem.eql(u8, method, headless.attachment_protocol.METHOD_CHAT_ATTACHMENT_APPEND) and
             !std.mem.eql(u8, method, headless.attachment_protocol.METHOD_CHAT_ATTACHMENT_COMMIT) and
             !std.mem.eql(u8, method, issue_protocol.METHOD_CHAT_ISSUE_LINK) and
+            !std.mem.eql(u8, method, METHOD_CHAT_MESSAGE_REACT) and
             !self.accepting_mutations and methodMutatesState(method))
         {
             return try errorResponseAlloc(
@@ -14303,7 +14304,10 @@ fn methodRunsUnlocked(method: []const u8) bool {
         isFxLifecycleMethod(method) or
         // Shared config writes have their own leaf lock and filesystem I/O.
         std.mem.eql(u8, method, store_protocol.METHOD_CONFIG_FAVORITE_MODEL_SET) or
-        std.mem.eql(u8, method, store_protocol.METHOD_CONFIG_UI_SET);
+        std.mem.eql(u8, method, store_protocol.METHOD_CONFIG_UI_SET) or
+        // Message reactions take short lockDaemon/store windows and check
+        // accepting_mutations/draining themselves.
+        std.mem.eql(u8, method, METHOD_CHAT_MESSAGE_REACT);
 }
 
 fn isPushMethod(method: []const u8) bool {
@@ -17640,13 +17644,17 @@ fn chatMessageReactResponse(daemon: *Daemon, id_value: std.json.Value, params: s
     const token = jsonString(object.get("caller_token") orelse .null);
 
     lockDaemon(daemon);
-    const service = daemon.store_service;
-    if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
     const accepting = daemon.accepting_mutations;
+    const service = daemon.store_service;
+    const draining = if (service) |svc| svc.draining else false;
+    if (accepting and !draining) {
+        if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    }
     daemon.mutex.unlock();
-    const svc = service orelse return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_STORE_UNAVAILABLE, "store is unavailable");
-    defer _ = svc.in_flight.fetchSub(1, .monotonic);
     if (!accepting) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_STATE, "daemon is preparing shutdown and is not accepting mutations");
+    const svc = service orelse return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_STORE_UNAVAILABLE, "store is unavailable");
+    if (draining) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_STATE, "daemon store is draining");
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
 
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
@@ -30332,6 +30340,121 @@ test "companion standing rules: Richetech manual-only blocks links, watching and
     try std.testing.expect((try H.ok(try testPrRpc(&daemon, arena, companion_rules.METHOD_RULE_DELETE, .{ .caller_token = token, .id = rule_id }))).get("deleted").?.bool);
     _ = try H.ok(try testPrRpc(&daemon, arena, "chat.links.create", .{ .workspace_id = "ws-richetech", .parent_thread_id = companion.thread_id, .local_thread_id = "rt-child" }));
     try std.testing.expectEqual(@as(i64, 1), try H.links(&daemon, "ws-richetech"));
+}
+
+test "message reactions: production dispatch unlocked, add/remove, responsiveness, drain semantics" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectEqual(
+        ServerRequestClass.unlocked_method,
+        try classifyServerRequest(allocator, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"chat.message.react\",\"params\":{\"emoji\":\"👍\"}}"),
+    );
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const root = root_buffer[0..root_len];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const service = daemon.store_service.?;
+    const companion = blk: {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        const created = try companions.create(&service.store, std.testing.io, arena, root, .{ .name = "Juniper", .provider = "codex", .model = "gpt-5" }, 1);
+        _ = try service.store.appendMessage(.{
+            .mutation = .{ .request_key = "react-dispatch-msg", .client_id = "r8-dispatch" },
+            .workspace_id = companions.HOME_WORKSPACE_ID,
+            .thread_id = created.companion.thread_id,
+            .message = .{ .message_id = "m-dispatch", .role = "user", .author = "You", .body = "ship it", .created_at_ms = 1, .updated_at_ms = 1 },
+        });
+        break :blk created.companion;
+    };
+    const token = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, companion.thread_id);
+
+    const D = struct {
+        fn send(d: *Daemon, raw: []const u8) !std.json.Parsed(std.json.Value) {
+            const owned = try std.testing.allocator.dupe(u8, raw);
+            defer std.testing.allocator.free(owned);
+            const response = try handleSessionizerRequestBytes(d, owned);
+            defer std.testing.allocator.free(response);
+            return std.json.parseFromSlice(std.json.Value, std.testing.allocator, response, .{ .allocate = .alloc_always });
+        }
+    };
+
+    // Add and remove through handleSessionizerRequestBytes (production lock
+    // classification path; would self-deadlock if classified as .normal).
+    const add_req = try std.fmt.allocPrint(
+        arena,
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"chat.message.react\",\"params\":{{\"emoji\":\"👍\",\"caller_token\":\"{s}\"}}}}",
+        .{token},
+    );
+    {
+        const parsed = try D.send(&daemon, add_req);
+        defer parsed.deinit();
+        const result = parsed.value.object.get("result").?.object;
+        try std.testing.expect(result.get("changed").?.bool);
+        try std.testing.expectEqualStrings("m-dispatch", result.get("message_id").?.string);
+        try std.testing.expectEqual(@as(usize, 1), result.get("reactions").?.array.items.len);
+    }
+
+    const remove_req = try std.fmt.allocPrint(
+        arena,
+        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"chat.message.react\",\"params\":{{\"emoji\":\"👍\",\"on\":false,\"caller_token\":\"{s}\"}}}}",
+        .{token},
+    );
+    {
+        const parsed = try D.send(&daemon, remove_req);
+        defer parsed.deinit();
+        const result = parsed.value.object.get("result").?.object;
+        try std.testing.expect(result.get("changed").?.bool);
+        try std.testing.expect(!result.get("on").?.bool);
+        try std.testing.expectEqual(@as(usize, 0), result.get("reactions").?.array.items.len);
+    }
+
+    // Subsequent .normal status request succeeds immediately (daemon.mutex clean).
+    {
+        const status_parsed = try D.send(&daemon, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"status\",\"params\":{}}");
+        defer status_parsed.deinit();
+        try std.testing.expect(status_parsed.value.object.get("result").?.object.get("accepting_mutations").?.bool);
+    }
+    try std.testing.expectEqual(@as(usize, 0), service.in_flight.load(.monotonic));
+
+    // Store draining rejects reactions without bumping in_flight.
+    {
+        lockDaemon(&daemon);
+        service.draining = true;
+        daemon.mutex.unlock();
+        defer {
+            lockDaemon(&daemon);
+            service.draining = false;
+            daemon.mutex.unlock();
+        }
+        const drained = try D.send(&daemon, add_req);
+        defer drained.deinit();
+        try std.testing.expectEqualStrings(headless.protocol.ERR_INVALID_STATE, drained.value.object.get("error").?.object.get("code").?.string);
+        try std.testing.expectEqual(@as(usize, 0), service.in_flight.load(.monotonic));
+    }
+
+    // daemon.prepareShutdown succeeds and rejects subsequent reactions cleanly.
+    {
+        const prep = try D.send(&daemon, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"daemon.prepareShutdown\",\"params\":{}}");
+        defer prep.deinit();
+        try std.testing.expect(prep.value.object.get("result").?.object.get("accepted").?.bool);
+    }
+    {
+        const after_prep = try D.send(&daemon, add_req);
+        defer after_prep.deinit();
+        try std.testing.expectEqualStrings(headless.protocol.ERR_INVALID_STATE, after_prep.value.object.get("error").?.object.get("code").?.string);
+        try std.testing.expectEqual(@as(usize, 0), service.in_flight.load(.monotonic));
+    }
 }
 
 test "message reactions: user and companion, idempotent, listed, tailed, validated (R8)" {
