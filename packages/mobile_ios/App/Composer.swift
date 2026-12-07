@@ -1472,7 +1472,7 @@ func composerVerticalPlan(available: CGFloat, controls: CGFloat, hint: CGFloat, 
 
 private struct FollowupBanner: View {
     let followup: ChatFollowup
-    @ObservedObject var model: ComposerModel
+    let model: ComposerModel
     let sendPending: Bool
     @State private var confirmDismiss = false
 
