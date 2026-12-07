@@ -13,6 +13,9 @@ const provider_mcp = @import("mcp.zig");
 const process_env = @import("../platform/env.zig");
 const provider_types = @import("types.zig");
 const runtime_log = @import("../runtime/log.zig");
+const platform_runtime = @import("platform_runtime");
+
+const log = std.log.scoped(.antigravity);
 
 const DEFAULT_EXECUTABLE = "agy";
 // The official installer (`curl -fsSL https://antigravity.google/cli/install.sh | bash`)
@@ -54,7 +57,166 @@ const ACP_HARNESS: acp.Harness = .{
     .agent_error_message = antigravityAgentErrorMessage,
 };
 
+/// Guards `active_sessions`. Its own single child slot is unused here: one
+/// slot let a second concurrent agy turn overwrite the first, so Stop for
+/// the first chat was silently dropped (its turn stayed
+/// "Stopping" until the process ended on its own).
 var active_process_state: acp.ActiveProcessState = .{};
+
+const MAX_ACTIVE_SESSIONS: usize = 32;
+const MAX_SESSION_ID_BYTES: usize = 128;
+
+/// How long a stopped turn may take to end on its own after `session/cancel`.
+/// agy normally answers at once, but a turn parked in a tool call (a command
+/// waiting on a lease, a hung build) may never acknowledge; without a bound
+/// the chat stays "Stopping" and queued follow-ups never start.
+const CANCEL_ACK_GRACE_MS: u64 = 8_000;
+/// Further wait after the polite terminate before the tree is force-killed.
+const CANCEL_FORCE_GRACE_MS: u64 = 3_000;
+/// Mutable only so tests can shorten the waits.
+var cancel_ack_grace_ms: u64 = CANCEL_ACK_GRACE_MS;
+var cancel_force_grace_ms: u64 = CANCEL_FORCE_GRACE_MS;
+var next_session_generation: u64 = 1;
+
+/// One running `agy acp` turn. Every concurrent Antigravity chat has its own
+/// entry so interrupt reaches the session it was asked for.
+const ActiveSession = struct {
+    child: *platform_process.OwnedChild,
+    stdin: ?std.Io.File = null,
+    session_id_buffer: [MAX_SESSION_ID_BYTES]u8 = undefined,
+    session_id_len: usize = 0,
+    /// Identifies this registration, so a late watchdog never acts on a
+    /// newer turn that reuses the slot or the process pointer.
+    generation: u64 = 0,
+    cancel_watchdog_armed: bool = false,
+
+    fn sessionId(self: *const ActiveSession) []const u8 {
+        return self.session_id_buffer[0..self.session_id_len];
+    }
+};
+
+var active_sessions: [MAX_ACTIVE_SESSIONS]?ActiveSession = @splat(null);
+
+fn sessionForIdLocked(session_id: []const u8) ?*ActiveSession {
+    for (&active_sessions) |*slot| {
+        if (slot.*) |*session| {
+            if (std.mem.eql(u8, session.sessionId(), session_id)) return session;
+        }
+    }
+    return null;
+}
+
+fn sessionForChildLocked(child: *platform_process.OwnedChild) ?*ActiveSession {
+    for (&active_sessions) |*slot| {
+        if (slot.*) |*session| {
+            if (session.child == child) return session;
+        }
+    }
+    return null;
+}
+
+/// Registers (or replaces) the running turn for `session_id`. Returns false
+/// when it cannot be tracked; such a turn simply cannot be interrupted,
+/// as before a session is ready.
+fn registerSession(
+    child: *platform_process.OwnedChild,
+    stdin: ?std.Io.File,
+    session_id: []const u8,
+) bool {
+    if (session_id.len == 0 or session_id.len > MAX_SESSION_ID_BYTES) return false;
+    active_process_state.lock();
+    defer active_process_state.unlock();
+    clearRegistrationLocked(child);
+    // A resumed session id replaces its stale entry instead of shadowing it.
+    for (&active_sessions) |*slot| {
+        if (slot.*) |*session| {
+            if (std.mem.eql(u8, session.sessionId(), session_id)) slot.* = null;
+        }
+    }
+    for (&active_sessions) |*slot| {
+        if (slot.* != null) continue;
+        var entry: ActiveSession = .{ .child = child, .stdin = stdin };
+        @memcpy(entry.session_id_buffer[0..session_id.len], session_id);
+        entry.session_id_len = session_id.len;
+        entry.generation = next_session_generation;
+        next_session_generation += 1;
+        slot.* = entry;
+        return true;
+    }
+    return false;
+}
+
+fn sessionForGenerationLocked(generation: u64) ?*ActiveSession {
+    for (&active_sessions) |*slot| {
+        if (slot.*) |*session| {
+            if (session.generation == generation) return session;
+        }
+    }
+    return null;
+}
+
+/// Stops the turn registered for `session_id`: asks agy to cancel and arms a
+/// watchdog that ends the process tree if the turn has not finished within
+/// the grace period. Only that session's own process tree is ever touched.
+fn interruptSession(session_id: []const u8) !void {
+    active_process_state.lock();
+    defer active_process_state.unlock();
+
+    const session = sessionForIdLocked(session_id) orelse return;
+    const child = session.child;
+    const stdin = session.stdin orelse {
+        child.terminateTree();
+        return;
+    };
+    const line = try acp.makeCancelNotificationAlloc(std.heap.page_allocator, session.sessionId());
+    defer std.heap.page_allocator.free(line);
+    acp.writeJsonLineToFile(std.heap.page_allocator, stdin, line) catch {
+        child.terminateTree();
+        return;
+    };
+    if (session.cancel_watchdog_armed) return;
+    session.cancel_watchdog_armed = true;
+    const thread = std.Thread.spawn(.{}, cancelAckWatchdog, .{session.generation}) catch {
+        // No watchdog means no bound on the wait: end the turn now instead.
+        child.terminateTree();
+        return;
+    };
+    thread.detach();
+}
+
+/// Runs detached after a cancel was written. The registry entry is removed
+/// (under the same lock) before its process is released, so finding the
+/// generation here proves the turn is still running and the child is valid.
+fn cancelAckWatchdog(generation: u64) void {
+    platform_runtime.sleepMillis(cancel_ack_grace_ms);
+    {
+        active_process_state.lock();
+        defer active_process_state.unlock();
+        const session = sessionForGenerationLocked(generation) orelse return;
+        log.warn("antigravity turn did not stop within {d} ms of cancel; terminating its process tree", .{cancel_ack_grace_ms});
+        session.child.terminateTree();
+    }
+    platform_runtime.sleepMillis(cancel_force_grace_ms);
+    active_process_state.lock();
+    defer active_process_state.unlock();
+    const session = sessionForGenerationLocked(generation) orelse return;
+    log.warn("antigravity turn ignored terminate; force-killing its process tree", .{});
+    session.child.forceTerminateTree();
+}
+
+fn clearRegistration(child: *platform_process.OwnedChild) void {
+    active_process_state.lock();
+    defer active_process_state.unlock();
+    clearRegistrationLocked(child);
+}
+
+fn clearRegistrationLocked(child: *platform_process.OwnedChild) void {
+    for (&active_sessions) |*slot| {
+        if (slot.*) |*session| {
+            if (session.child == child) slot.* = null;
+        }
+    }
+}
 
 fn antigravityAgentErrorMessage(text: []const u8) ?[]const u8 {
     if (std.mem.indexOf(u8, text, "valid license of this product") != null or
@@ -208,21 +370,7 @@ pub const Client = struct {
 
     pub fn interruptThread(self: *Client, request: provider_types.InterruptThreadRequest) !void {
         _ = self;
-        active_process_state.lock();
-        defer active_process_state.unlock();
-
-        const child = active_process_state.child orelse return;
-        const session_id = active_process_state.session_id orelse return;
-        if (!std.mem.eql(u8, session_id, request.thread_id)) return;
-        if (active_process_state.stdin) |stdin| {
-            const line = try acp.makeCancelNotificationAlloc(std.heap.page_allocator, session_id);
-            defer std.heap.page_allocator.free(line);
-            acp.writeJsonLineToFile(std.heap.page_allocator, stdin, line) catch {
-                child.terminateTree();
-            };
-        } else {
-            child.terminateTree();
-        }
+        try interruptSession(request.thread_id);
     }
 
     pub fn steerThread(self: *Client, request: provider_types.SteerThreadRequest) !void {
@@ -456,6 +604,9 @@ pub const Client = struct {
         const sandbox = !auto_approve and (request.sandbox_mode orelse .danger_full_access) == .workspace_write;
         var proc = try self.spawnAcp(allocator, .{ .auto_approve = auto_approve, .sandbox = sandbox });
         defer proc.deinit();
+        // Drop this turn's registry entry on every exit path, before the
+        // process it points at is released.
+        defer clearRegistration(&proc.process);
 
         const cwd = try self.cwdAbsoluteAllocForRequest(allocator, request);
         defer allocator.free(cwd);
@@ -556,7 +707,9 @@ pub const Client = struct {
                 },
                 .session_ready => {
                     if (state.session_id) |session_id| {
-                        active_process_state.register(&proc.process, proc.process.child.stdin, session_id);
+                        if (!registerSession(&proc.process, proc.process.child.stdin, session_id)) {
+                            log.warn("antigravity turn is not interruptible: session registry full or id too long", .{});
+                        }
                         if (request.on_thread_id) |on_thread_id| on_thread_id(request.stream_context, session_id);
                         if (request.on_turn_id) |on_turn_id| on_turn_id(request.stream_context, session_id);
                         // Wait for model/effort switches so the turn never starts
@@ -591,7 +744,7 @@ pub const Client = struct {
             }
         }
 
-        active_process_state.unregister(&proc.process);
+        clearRegistration(&proc.process);
         if (state.capabilities.close_session) {
             if (state.session_id) |session_id| {
                 closeSessionBestEffort(allocator, &proc, session_id);
@@ -667,7 +820,9 @@ pub const Client = struct {
 pub fn shutdownOwnedServer() void {
     active_process_state.lock();
     defer active_process_state.unlock();
-    if (active_process_state.child) |child| child.terminateTree();
+    for (&active_sessions) |*slot| {
+        if (slot.*) |*session| session.child.terminateTree();
+    }
 }
 
 /// Maps provider-neutral ACP errors to Antigravity error names so user-facing
@@ -1314,4 +1469,116 @@ test "systemPrompt.append capability and _meta serialization" {
     });
     defer allocator.free(req);
     try std.testing.expect(std.mem.indexOf(u8, req, "\"_meta\":{\"antigravity\":{\"systemPrompt\":{\"append\":\"<verde_workspace>root</verde_workspace>\"}}}") != null);
+}
+
+test "concurrent antigravity sessions keep separate interrupt targets" {
+    var first: platform_process.OwnedChild = undefined;
+    var second: platform_process.OwnedChild = undefined;
+    try std.testing.expect(registerSession(&first, null, "session-first"));
+    // A second chat starting later must not displace the first one.
+    try std.testing.expect(registerSession(&second, null, "session-second"));
+    defer clearRegistration(&first);
+    defer clearRegistration(&second);
+
+    active_process_state.lock();
+    try std.testing.expect(sessionForIdLocked("session-first").?.child == &first);
+    try std.testing.expect(sessionForIdLocked("session-second").?.child == &second);
+    try std.testing.expect(sessionForIdLocked("session-unknown") == null);
+    active_process_state.unlock();
+
+    // Finishing the first turn leaves the second registered.
+    clearRegistration(&first);
+    active_process_state.lock();
+    try std.testing.expect(sessionForIdLocked("session-first") == null);
+    try std.testing.expect(sessionForIdLocked("session-second").?.child == &second);
+    active_process_state.unlock();
+
+    // Resuming a session id under a new process replaces the stale entry.
+    try std.testing.expect(registerSession(&first, null, "session-second"));
+    active_process_state.lock();
+    try std.testing.expect(sessionForIdLocked("session-second").?.child == &first);
+    try std.testing.expect(sessionForChildLocked(&second) == null);
+    active_process_state.unlock();
+
+    try std.testing.expect(!registerSession(&first, null, ""));
+    try std.testing.expect(!registerSession(&first, null, "x" ** (MAX_SESSION_ID_BYTES + 1)));
+}
+
+test "stopping an antigravity turn that never acknowledges cancel ends only that turn" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Two concurrent turns. Each stands in for an agy process parked in a
+    // tool call: it holds stdin open and never answers `session/cancel`.
+    var stuck = try platform_process.spawn(allocator, io, .{ .argv = &.{ "sleep", "600" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
+    defer stuck.kill(io);
+    var bystander = try platform_process.spawn(allocator, io, .{ .argv = &.{ "sleep", "600" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
+    defer bystander.kill(io);
+
+    try std.testing.expect(registerSession(&stuck, stuck.child.stdin, "stuck-session"));
+    defer clearRegistration(&stuck);
+    // Registered later: with a single slot this displaced the first turn and
+    // its Stop was dropped.
+    try std.testing.expect(registerSession(&bystander, bystander.child.stdin, "bystander-session"));
+    defer clearRegistration(&bystander);
+
+    cancel_ack_grace_ms = 150;
+    cancel_force_grace_ms = 150;
+    defer cancel_ack_grace_ms = CANCEL_ACK_GRACE_MS;
+    defer cancel_force_grace_ms = CANCEL_FORCE_GRACE_MS;
+
+    try interruptSession("stuck-session");
+    // A repeated Stop (retry from another client) must not arm a second watchdog.
+    try interruptSession("stuck-session");
+    // Stop for a session that is not running is a no-op.
+    try interruptSession("no-such-session");
+
+    var stopped = false;
+    var waited_ms: u64 = 0;
+    while (waited_ms < 10_000) : (waited_ms += 25) {
+        if (try stuck.poll(io)) |_| {
+            stopped = true;
+            break;
+        }
+        platform_runtime.sleepMillis(25);
+    }
+    try std.testing.expect(stopped);
+    // The turn thread drops its entry once its process is gone.
+    clearRegistration(&stuck);
+
+    // Outlive the force-kill window, then prove the other turn was untouched
+    // and still registered.
+    platform_runtime.sleepMillis(400);
+    try std.testing.expect((try bystander.poll(io)) == null);
+    active_process_state.lock();
+    try std.testing.expect(sessionForIdLocked("stuck-session") == null);
+    const other = sessionForIdLocked("bystander-session").?;
+    try std.testing.expect(other.child == &bystander);
+    try std.testing.expect(!other.cancel_watchdog_armed);
+    active_process_state.unlock();
+}
+
+test "a turn that stops in time is left alone by the cancel watchdog" {
+    var first: platform_process.OwnedChild = undefined;
+    var second: platform_process.OwnedChild = undefined;
+    try std.testing.expect(registerSession(&first, null, "watchdog-first"));
+    active_process_state.lock();
+    const stale = sessionForIdLocked("watchdog-first").?.generation;
+    active_process_state.unlock();
+    // The turn ends and the same process pointer is reused by a new turn.
+    clearRegistration(&first);
+    try std.testing.expect(registerSession(&first, null, "watchdog-first"));
+    try std.testing.expect(registerSession(&second, null, "watchdog-second"));
+    defer clearRegistration(&first);
+    defer clearRegistration(&second);
+
+    active_process_state.lock();
+    defer active_process_state.unlock();
+    // The old generation resolves to nothing, so a late watchdog cannot kill
+    // the newer turn.
+    try std.testing.expect(sessionForGenerationLocked(stale) == null);
+    try std.testing.expect(sessionForIdLocked("watchdog-first").?.generation != stale);
+    try std.testing.expect(sessionForIdLocked("watchdog-first").?.generation != sessionForIdLocked("watchdog-second").?.generation);
 }
