@@ -8525,6 +8525,22 @@ pub const Daemon = struct {
             } else |err| {
                 log.warn("chat turn model default config load failed err={s}", .{@errorName(err)});
             }
+        // Automatic child wakeups share the admission gate with explicit
+        // prompts: their earlier idle observation may have gone stale.
+        const automatic_child_delivery = std.mem.startsWith(u8, turn.turn_id, "child-event:") or
+            std.mem.startsWith(u8, turn.turn_id, "remote-child-event:");
+        if (automatic_child_delivery) {
+            lockDaemon(self);
+            defer self.mutex.unlock();
+            const head = queuedAgentPromptHeadLocked(self, turn.workspace_id, turn.local_thread_id);
+            if (threadTurnBusyLocked(self, turn.workspace_id, turn.local_thread_id) or
+                (if (head) |queued| queued.retry_at_ms <= nowMs() and !queued.yield_to_automatic else false))
+            {
+                const response = try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_CONFLICT, "automatic wakeup must wait for its idle slot");
+                turn.deinit(self.allocator);
+                return response;
+            }
+        }
         }
         // Wire the wake path before the turn is reachable by any worker.
         turn.daemon = self;
@@ -8578,7 +8594,9 @@ pub const Daemon = struct {
         const queued_delivery = jsonBool(params.object.get("queued_delivery") orelse .null) orelse false;
         if (try self.queueAgentTurnIfThreadBusy(id_value, turn, queued_delivery)) |response| {
             // Contract R6: queued agent prompts survive a daemon restart.
-            rememberQueuedAgentPrompt(self, turn_id, params);
+            // Only the original request belongs in the durable queue,
+            // never a refused internal dispatch retry.
+            if (!queued_delivery) rememberQueuedAgentPrompt(self, turn_id, params);
             return response;
         }
         if (turn.task_owner) |owner| {
@@ -8594,6 +8612,9 @@ pub const Daemon = struct {
                 // The parent may live in another workspace (the machine
                 // Companion); resolve its home so the child reports there.
                 const parent_workspace = (try chat_links.resolveParentWorkspace(svc.store.conn, self.allocator, turn.workspace_id, parent)) orelse return error.InvalidParams;
+        if (automatic_child_delivery) {
+            if (queuedAgentPromptHeadLocked(self, turn.workspace_id, turn.local_thread_id)) |head| head.yield_to_automatic = false;
+        }
                 defer self.allocator.free(parent_workspace);
                 try chat_links.linkAcross(svc.store.conn, self.allocator, parent_workspace, parent, turn.workspace_id, turn.local_thread_id);
             };
@@ -8662,8 +8683,23 @@ pub const Daemon = struct {
     /// scheduler thread picks up the due entry.
     fn queueAgentTurnIfThreadBusy(self: *Daemon, id_value: std.json.Value, turn: *ChatTurn, queued_delivery: bool) !?[]u8 {
         const owner = turn.task_owner orelse return null;
-        // The queued start itself, and attachment sends (never from MCP).
-        if (queued_delivery or turn.owned_image_paths.len != 0 or turn.owned_images.len != 0) return null;
+        // Dispatch resolves settings outside the admission gate. A user turn
+        // may have started meanwhile; only an idle thread's FIFO head can
+        // bypass requeueing. The wire flag alone never grants priority.
+        if (queued_delivery) {
+            lockDaemon(self);
+            defer self.mutex.unlock();
+            const head: ?[]const u8 = for (self.queued_agent_prompts.items) |queued| {
+                if (queued.forThread(turn.workspace_id, turn.local_thread_id)) break queued.turn.turn_id;
+            } else null;
+            if (!threadTurnBusyLocked(self, turn.workspace_id, turn.local_thread_id) and
+                (if (head) |id| std.mem.eql(u8, id, turn.turn_id) else false)) return null;
+            const response = try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_CONFLICT, "queued turn must wait for its idle thread and earlier prompts");
+            turn.deinit(self.allocator);
+            return response;
+        }
+        // Attachment sends never originate from MCP.
+        if (turn.owned_image_paths.len != 0 or turn.owned_images.len != 0) return null;
         var duplicate = false;
         const service = blk: {
             lockDaemon(self);
@@ -28252,6 +28288,9 @@ fn queuedAgentPromptForThreadLocked(daemon: *Daemon, workspace_id: []const u8, l
 }
 
 /// Caller holds lockDaemon.
+    /// After one explicit launch, let an eligible automatic wakeup take the
+    /// next idle slot. Busy-turn steering never consumes an idle slot.
+    yield_to_automatic: bool = false,
 fn queuedAgentPromptIndexLocked(daemon: *Daemon, turn_id: []const u8) ?usize {
     for (daemon.queued_agent_prompts.items, 0..) |queued, index| if (std.mem.eql(u8, queued.turn.turn_id, turn_id)) return index;
     return null;
@@ -28278,6 +28317,14 @@ fn setQueuedAgentPromptRetry(daemon: *Daemon, turn_id: []const u8, retry_at_ms: 
     defer daemon.mutex.unlock();
     const index = queuedAgentPromptIndexLocked(daemon, turn_id) orelse return;
     daemon.queued_agent_prompts.items[index].retry_at_ms = retry_at_ms;
+}
+
+/// Caller holds lockDaemon. Only the thread's head carries its next preference.
+fn queuedAgentPromptHeadLocked(daemon: *Daemon, workspace_id: []const u8, local_thread_id: []const u8) ?*QueuedAgentPrompt {
+    for (daemon.queued_agent_prompts.items) |*queued| {
+        if (queued.forThread(workspace_id, local_thread_id)) return queued;
+    }
+    return null;
 }
 
 /// Counts a transient failure and schedules the retry. True once the
@@ -28476,6 +28523,11 @@ fn dispatchQueuedAgentPrompts(daemon: *Daemon, arena: std.mem.Allocator, svc: *S
 const max_batched_child_deliveries: usize = 8;
 
 /// Stored notification envelope for one child result. Clients parse this
+                {
+                    lockDaemon(daemon);
+                    defer daemon.mutex.unlock();
+                    if (queuedAgentPromptHeadLocked(daemon, next.key.workspace_id, next.key.local_thread_id)) |head| head.yield_to_automatic = true;
+                }
 /// exact shape (batches join envelopes with a blank line); keep it stable.
 fn childNotificationEnvelopeAlloc(arena: std.mem.Allocator, child: []const u8, task: []const u8, status: []const u8, summary: []const u8) ![]u8 {
     // Fence the child's reply so its text cannot pose as the footer or
@@ -28684,8 +28736,8 @@ fn deliverThreadPromptWithOptions(
     return if (running_id) |turn_id| .{ .steered = turn_id } else .started;
 }
 
-/// A start refusal that retrying cannot fix. Store pressure and a daemon
-/// preparing shutdown pass; everything else (invalid params or
+/// A start refusal that retrying cannot fix. Store pressure, queued admission
+/// races, and a daemon preparing shutdown pass; everything else (invalid params or
 /// route, missing provider, archived workspace, consumed id) does not.
 fn threadPromptRefusalIsPermanent(code: []const u8, message: []const u8) bool {
     if (std.mem.eql(u8, code, headless.protocol.ERR_STORE_BUSY) or
@@ -28711,6 +28763,16 @@ fn runStubChatTurn(allocator: std.mem.Allocator, turn: *ChatTurn) void {
     if (std.mem.indexOf(u8, prompt, "orchestration approval") != null) {
         const decision = chatSinkApproval(turn, .{ .call_id = "orch-approval", .title = "Approval needed", .body = "Allow the isolated test operation?" });
         approval_denied = decision == .deny;
+        if (options.task_owner == null) {
+            lockDaemon(daemon);
+            defer daemon.mutex.unlock();
+            // Alternate eligible idle admissions across sources. Automatic
+            // wakeups still steer busy providers immediately; user steering
+            // never enters this path. A backing-off head is not eligible.
+            if (queuedAgentPromptHeadLocked(daemon, workspace_id, local_thread_id)) |head| {
+                if (head.retry_at_ms <= nowMs() and !head.yield_to_automatic) return .deferred;
+            }
+        }
     }
     const want_fail = std.mem.indexOf(u8, prompt, "fail") != null;
     const want_slow = std.mem.indexOf(u8, prompt, "slow") != null;
@@ -28800,6 +28862,8 @@ fn chatSinkThreadTitle(context: ?*anyopaque, raw_title: []const u8) void {
     turn.mutex.unlock();
     defer allocator.free(expected_title);
 
+    if (std.mem.eql(u8, code, headless.protocol.ERR_CONFLICT) and
+        std.mem.eql(u8, message, "queued turn must wait for its idle thread and earlier prompts")) return false;
     if (daemon) |owner| {
         lockDaemon(owner);
         const service = owner.store_service;
@@ -30123,6 +30187,157 @@ test "session exit records exactly one outcome" {
     var failed_count: usize = 0;
     var cancelled_count: usize = 0;
     for (outcomes) |outcome| {
+test "chat admission FIFO prevents starvation in both directions with immediate user steering" {
+    const allocator = std.testing.allocator;
+    const c_env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    if (c_env.setenv(SESSION_DAEMON_CHAT_STUB_ENV_NAME, "1", 1) != 0) return error.SetEnvFailed;
+    defer _ = c_env.unsetenv(SESSION_DAEMON_CHAT_STUB_ENV_NAME);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const root = root_buffer[0..root_len];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    // Stop completion callbacks from launching more work, including on an
+    // assertion failure, and join workers before detaching their store.
+    daemon.delivering.store(true, .release);
+    defer {
+        for (daemon.chat_turns.items) |turn| {
+            if (turn.worker_thread) |thread| {
+                thread.join();
+                turn.worker_thread = null;
+            }
+        }
+    }
+    const svc = daemon.store_service.?;
+    _ = try svc.store.upsertWorkspace(.{
+        .mutation = .{ .request_key = "fair-workspace", .client_id = "fair-test" },
+        .workspace = .{ .workspace_id = "fair-chat", .label = "Fair", .path = root },
+    });
+    for ([_][]const u8{ "local-thread", "child-thread" }) |id| {
+        _ = try svc.store.upsertThread(.{
+            .mutation = .{ .request_key = id, .client_id = "fair-test" },
+            .workspace_id = "fair-chat",
+            .thread = .{ .local_thread_id = id, .title = "Fair", .provider = "claude", .harness = "local_cli", .model_ref = "claude:sonnet" },
+        });
+    }
+    try chat_links.link(svc.store.conn, allocator, "fair-chat", "local-thread", "child-thread");
+    const initial = try appendTestChatTurn(&daemon, allocator, "initial", "fair-chat", root, "Fair", "original", .running, 1);
+    initial.use_stub = true;
+    const H = struct {
+        fn start(d: *Daemon, a: std.mem.Allocator, path: []const u8, id: []const u8, delivery: bool) !std.json.Value {
+            const raw = try std.json.Stringify.valueAlloc(a, .{
+                .id = 1,
+                .method = "chat.turn.start",
+                .params = .{
+                    .turn_id = id,
+                    .task_owner = "mcp",
+                    .workspace_id = "fair-chat",
+                    .local_thread_id = "local-thread",
+                    .project_path = path,
+                    .thread_title = "Fair",
+                    .prompt = "explicit prompt",
+                    .provider = "claude",
+                    .model_ref = "claude:sonnet",
+                    .queued_delivery = delivery,
+                },
+            }, .{});
+            const response = try handleSessionizerRequestBytes(d, raw);
+            defer d.allocator.free(response);
+            return std.json.parseFromSliceLeaky(std.json.Value, a, response, .{ .allocate = .alloc_always });
+        }
+    };
+    for ([_][]const u8{ "older-0", "older-1" }) |id| {
+        const result = try H.start(&daemon, arena, root, id, false);
+        try std.testing.expect(result.object.get("result").?.object.get("queued").?.bool);
+    }
+    // Dispatch's idle observation can go stale before it reaches admission.
+    const busy_retry = try H.start(&daemon, arena, root, "older-0", true);
+    try std.testing.expectEqualStrings("conflict", busy_retry.object.get("error").?.object.get("code").?.string);
+    try std.testing.expect(!threadPromptRefusalIsPermanent("conflict", busy_retry.object.get("error").?.object.get("message").?.string));
+    // A user's steering RPC remains responsive despite the queued backlog.
+    const steer_request = try arena.dupe(u8,
+        \\{"id":2,"method":"chat.followup","params":{"workspace_id":"fair-chat","local_thread_id":"local-thread","steer_id":"user-direction","prompt":"change direction"}}
+    );
+    const steer = try handleSessionizerRequestBytes(&daemon, steer_request);
+    defer allocator.free(steer);
+    const steered = try std.json.parseFromSliceLeaky(std.json.Value, arena, steer, .{});
+    try std.testing.expect(steered.object.get("result").?.object.get("accepted").?.bool);
+    initial.status = .completed;
+    initial.worker_done = true;
+    // A late wire caller cannot impersonate the FIFO dispatch bypass.
+    const overtaker = try H.start(&daemon, arena, root, "late-bypass", true);
+    try std.testing.expectEqualStrings("conflict", overtaker.object.get("error").?.object.get("code").?.string);
+    const automatic_bypass = try H.start(&daemon, arena, root, "child-event:bypass:local-thread:1", false);
+    try std.testing.expectEqualStrings("conflict", automatic_bypass.object.get("error").?.object.get("code").?.string);
+    // Use an unsteerable provider after checking human steering. Both sources
+    // must get their own turns; steering cannot hide inverse starvation.
+    try svc.store.conn.exec("update threads set provider='opencode',model_ref='opencode:test-model' where local_thread_id='local-thread'", .{});
+    var explicit_count: usize = 0;
+    var automatic_count: usize = 0;
+    var expect_automatic = false;
+    // Both queues receive more work on every pass. Explicit order must hold,
+    // and neither continuously eligible source may take two idle slots in a row.
+    for (0..6) |index| {
+        const later = try std.fmt.allocPrint(arena, "later-{d}", .{index});
+        const queued = try H.start(&daemon, arena, root, later, false);
+        try std.testing.expect(queued.object.get("result").?.object.get("queued").?.bool);
+        const child_task = try std.fmt.allocPrint(arena, "child-{d}", .{index});
+        try chat_links.createTask(svc.store.conn, child_task, "fair-chat", "child-thread", "mcp", nowMs());
+        try chat_links.updateTask(svc.store.conn, child_task, "completed", child_task, null, null, nowMs());
+        const before = daemon.chat_turns.items.len;
+        try dispatchParentDeliveriesOnce(&daemon);
+        try std.testing.expect(daemon.chat_turns.items.len > before);
+        // Join every launch before asserting: even if the explicit worker
+        // completes during dispatch, an automatic wakeup may also have started.
+        // The assertion concerns admission order, independent of worker timing.
+        for (daemon.chat_turns.items[before..]) |launched| {
+            if (launched.worker_thread) |thread| {
+                thread.join();
+                launched.worker_thread = null;
+            }
+        }
+        for (daemon.chat_turns.items[before..]) |started| {
+            try std.testing.expectEqual(ChatTurnStatus.completed, started.status);
+            const automatic = std.mem.startsWith(u8, started.turn_id, "child-event:");
+            try std.testing.expectEqual(expect_automatic, automatic);
+            expect_automatic = !expect_automatic;
+            if (automatic) {
+                automatic_count += 1;
+            } else {
+                const expected = if (explicit_count < 2)
+                    try std.fmt.allocPrint(arena, "older-{d}", .{explicit_count})
+                else
+                    try std.fmt.allocPrint(arena, "later-{d}", .{explicit_count - 2});
+                try std.testing.expectEqualStrings(expected, started.turn_id);
+                explicit_count += 1;
+            }
+        }
+        try std.testing.expect(daemon.queued_agent_prompts.items.len >= 2);
+        if (index >= 2) try std.testing.expect(explicit_count >= 2);
+        if (index >= 1) {
+            var delivered = (try svc.store.conn.row("select delivered from chat_deliveries where task_id='child-0'", .{})).?;
+            defer delivered.deinit();
+            // The oldest automatic result gets through within two passes,
+            // despite an explicit queue that has never become empty.
+            try std.testing.expectEqual(@as(i64, 1), delivered.int(0));
+        }
+    }
+    try std.testing.expect(explicit_count >= 3);
+    try std.testing.expect(automatic_count >= 3);
+}
+
         const status = outcome.object.get("status").?.string;
         if (std.mem.eql(u8, status, "completed")) completed_count += 1;
         if (std.mem.eql(u8, status, "failed")) failed_count += 1;
