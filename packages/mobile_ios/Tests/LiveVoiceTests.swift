@@ -107,3 +107,101 @@ final class CompanionLiveButtonParityTests: XCTestCase {
         await harness.close()
     }
 }
+
+@MainActor
+final class LiveStatusEntryTests: XCTestCase {
+    func testNormalVoiceToolReadsChangingCrewWithoutForegroundPolling() async throws {
+        let rpc = FakeCompanionRPC()
+        let previous = CompanionModel.makeRPC
+        CompanionModel.makeRPC = { _, _ in rpc }
+        defer { CompanionModel.makeRPC = previous }
+        let harness = ChatHarness()
+        try await harness.launch()
+        let companion = CompanionModel(browse: harness.browse)
+        rpc.replies[.list] = [.ok(#"{"revision":1,"active_id":"juniper","companions":[{"id":"juniper","name":"Juniper","workspace_id":"home","thread_id":"parent"}]}"#)]
+        let old = #"{"links":[{"link_id":"l","workspace_id":"ws","local_thread_id":"t","status":"failed","turn_id":"old"},{"workspace_id":"ws","local_thread_id":"old1","status":"failed"},{"workspace_id":"ws","local_thread_id":"old2","status":"failed"},{"workspace_id":"ws","local_thread_id":"old3","status":"failed"},{"workspace_id":"ws","local_thread_id":"t","status":"failed","host":{"runtime_id":"remote","label":"Other host"}}]}"#
+        let newer = old.replacingOccurrences(of: #""status":"failed","turn_id":"old""#, with: #""status":"running","turn_id":"new""#)
+        rpc.replies[.linksList] = [.ok(old), .ok(old), .ok(newer), .fail(.remote(code: "offline")), .ok("{}"), .ok(#"{"links":[]}"#)]
+        await companion.refresh() // Leave the UI cache failed throughout the voice session.
+        let live = LiveVoice(companion: companion, speech: CompanionVoice())
+        func status() async throws -> [String: Any] {
+            let output = await live.runTool(LiveToolName.companionStatus, "{}", generation: 0)
+            return try XCTUnwrap(jsonObject(output) as? [String: Any])
+        }
+        let first = try await status()
+        XCTAssertEqual((first["crew"] as? [[String: Any]])?.first?["status"] as? String, "Failed")
+        let next = try await status()
+        let crew = try XCTUnwrap(next["crew"] as? [[String: Any]])
+        XCTAssertEqual(crew.first?["status"] as? String, "Running")
+        XCTAssertEqual(crew.first?["turn_id"] as? String, "new")
+        XCTAssertTrue(crew.dropFirst().allSatisfy { $0["status"] as? String == "Failed" })
+        XCTAssertEqual(crew.last?["runtime_id"] as? String, "remote")
+        XCTAssertEqual(next["home_workspace_id"] as? String, "home")
+        XCTAssertEqual(next["parent_thread_id"] as? String, "parent")
+        XCTAssertEqual(companion.crew.first?.status, "failed", "Tool result must not reuse foreground cache")
+        let unavailable = try await status()
+        XCTAssertEqual(unavailable["error"] as? String, "status_unavailable")
+        XCTAssertNil(unavailable["crew"])
+        let incomplete = try await status()
+        XCTAssertEqual(incomplete["error"] as? String, "status_unavailable")
+        XCTAssertNil(incomplete["crew"])
+        let empty = try await status()
+        XCTAssertEqual(empty["freshness"] as? String, "fresh")
+        XCTAssertEqual((empty["crew"] as? [[String: Any]])?.count, 0)
+        let wrongHost = await companion.liveStatus(companionID: "juniper", hostID: "other-host")
+        XCTAssertEqual((jsonObject(wrongHost) as? [String: Any])?["error"] as? String, "scope_changed")
+        let wrongThread = await companion.liveStatus(companionID: "juniper", target: LiveVoiceCompanion(id: "juniper", name: "Juniper", workspace_id: "home", thread_id: "different"))
+        XCTAssertEqual((jsonObject(wrongThread) as? [String: Any])?["error"] as? String, "scope_changed")
+        XCTAssertEqual(rpc.count(.linksList), 6)
+        XCTAssertTrue(rpc.calls.filter { $0.method == .linksList }.allSatisfy {
+            $0.params["workspace_id"] as? String == "home" && $0.params["parent_thread_id"] as? String == "parent"
+        })
+        await harness.close()
+    }
+}
+
+@MainActor
+final class LiveHandoffCallsTests: XCTestCase {
+    func testFindingsWaitForAcknowledgementIncludingResponseStartGap() {
+        let gate = LiveResponseGate()
+        gate.started()
+        gate.requested()
+        gate.finished()
+        XCTAssertFalse(gate.isIdle)
+        gate.started()
+        XCTAssertFalse(gate.isIdle)
+        gate.finished()
+        XCTAssertTrue(gate.isIdle)
+        gate.requested()
+        XCTAssertFalse(gate.isIdle)
+        gate.cancelRequested()
+        XCTAssertTrue(gate.isIdle)
+        gate.reset()
+        XCTAssertTrue(gate.isIdle)
+        let proto = RealtimeProtocol(protocolName: "openai_realtime", provider: "openai")
+        XCTAssertEqual(proto.parse(#"{"type":"response.created"}"#), [.responseStarted])
+    }
+
+    func testDelayedDuplicateAndReconnectReplayShareOneHandoffButNewFollowupRuns() async throws {
+        let calls = LiveHandoffCalls()
+        var starts = 0
+        var gate: CheckedContinuation<String, Never>?
+        let first = Task { await calls.result(id: "call-1") { starts += 1; return await withCheckedContinuation { gate = $0 } } }
+        try await waitUntil("pending voice handoff") { starts == 1 && gate != nil }
+        let duplicate = Task { await calls.result(id: "call-1") { starts += 1; return "wrong duplicate" } }
+        await Task.yield()
+        gate?.resume(returning: #"{"accepted":true,"request_id":"request-1"}"#)
+        let accepted = await first.value
+        let repeated = await duplicate.value
+        XCTAssertEqual(accepted, repeated)
+        let replay = await calls.result(id: "call-1") { starts += 1; return "wrong replay" }
+        XCTAssertEqual(replay, accepted)
+        XCTAssertEqual(starts, 1)
+        let proto = RealtimeProtocol(protocolName: "openai_realtime", provider: "openai")
+        XCTAssertTrue(proto.toolResult(id: "call-1", name: LiveToolName.askCompanion, output: accepted).first?.contains("function_call_output") == true)
+        XCTAssertTrue(proto.inject(companionUpdateText("The companion redesign shipped. Broader redesign is deferred.")).first?.contains("Broader redesign is deferred") == true)
+        _ = await calls.result(id: "new-user-followup") { starts += 1; return "new request" }
+        XCTAssertEqual(starts, 2)
+        calls.clear()
+    }
+}

@@ -223,6 +223,26 @@ final class CompanionModel {
         } catch { failed(error, host: host) }
     }
 
+    /// A voice call outlives foreground polling. Read its exact companion's crew for every tool call.
+    func liveStatus(companionID: String?, hostID: String? = nil, target: LiveVoiceCompanion? = nil) async -> String {
+        resetIfHostChanged()
+        guard let host = browse.hostID, browse.state.host?.phase == "ready", let rpc = rpc(host),
+              let row = list?.companions.first(where: { $0.id == (companionID ?? active?.id) }),
+              let home = workspace(of: row), !home.isEmpty, !row.thread_id.isEmpty else { return toolError("status_unavailable") }
+        if let hostID, hostID != host { return toolError("scope_changed") }
+        if let target, target.id != row.id || target.workspace_id != home || target.thread_id != row.thread_id { return toolError("scope_changed") }
+        do {
+            let links = try await CompanionClient(rpc: rpc).crew(workspace: home, thread: row.thread_id, fresh: true)
+            guard browse.hostID == host,
+                  list?.companions.contains(where: { $0.id == row.id && $0.workspace_id == row.workspace_id && $0.thread_id == row.thread_id }) == true
+            else { return toolError("scope_changed") }
+            let labels = Dictionary((browse.state.workspaces?.items ?? []).map { ($0.workspace_id, $0.label) }, uniquingKeysWith: { a, _ in a })
+            return companionStatusJSON(name: row.name, status: presence.status, needsYou: needsYou,
+                                       crew: links.filter { !$0.hidden }, workspaceLabels: labels, hostID: host,
+                                       companionID: row.id, home: home, parent: row.thread_id)
+        } catch { return toolError("status_unavailable") }
+    }
+
     /// Refreshes every `interval` until cancelled (sheet state changed or the scene went inactive).
     func poll(every interval: Duration = CompanionModel.pollInterval) async {
         while !Task.isCancelled {

@@ -15,8 +15,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.unit.Dp
-import androidx.core.graphics.Insets
-import androidx.core.view.WindowInsetsCompat
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -75,7 +73,7 @@ class LivePillTest {
         compose.onNodeWithTag(LIVE_CALL_BAR).assertExists()
         compose.onNodeWithTag(LIVE_PILL).assertExists()
         compose.onNodeWithText("Moss: On it.").assertExists()
-        // The docked captions card keeps two rows whatever was said, so the screens under the bar hold still.
+        // The captions card keeps two rows whatever was said, so the floating overlay has a steady height.
         val oneLine = compose.onNodeWithTag(LIVE_CALL_BAR).fetchSemanticsNode().size.height
         ui = ui.copy(captions = listOf(LiveCaption(true, "hello"), LiveCaption(false, "Hi there.")))
         compose.onNodeWithText("You: hello").assertExists()
@@ -159,15 +157,4 @@ class LivePillTest {
         compose.onNodeWithTag(LIVE_CALL_BAR).assertExists()
     }
 
-    @Test fun barInsetsDropOnlyTheTop() {
-        val insets = WindowInsetsCompat.Builder()
-            .setInsets(WindowInsetsCompat.Type.statusBars(), Insets.of(0, 60, 0, 0))
-            .setInsets(WindowInsetsCompat.Type.navigationBars(), Insets.of(0, 0, 0, 40))
-            .setInsets(WindowInsetsCompat.Type.ime(), Insets.of(0, 0, 0, 300)).build()
-        val out = withoutTopInsets(insets)
-        assertEquals(0, out.getInsets(WindowInsetsCompat.Type.statusBars()).top)
-        assertEquals(0, out.getInsets(WindowInsetsCompat.Type.systemBars()).top)
-        assertEquals(40, out.getInsets(WindowInsetsCompat.Type.systemBars()).bottom)
-        assertEquals(300, out.getInsets(WindowInsetsCompat.Type.ime()).bottom)
-    }
 }

@@ -22,7 +22,9 @@ struct CompanionViewState: Decodable {
         var thread_id = ""
         var links: [CrewLink] = []
         var loading = false
-        private enum Keys: String, CodingKey { case workspace_id, thread_id, links, loading }
+        var loaded = false
+        var error: LocalError?
+        private enum Keys: String, CodingKey { case workspace_id, thread_id, links, loading, loaded, error }
         init() {}
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: Keys.self)
@@ -30,6 +32,8 @@ struct CompanionViewState: Decodable {
             thread_id = try c.decodeIfPresent(String.self, forKey: .thread_id) ?? ""
             links = try c.decodeIfPresent([CrewLink].self, forKey: .links) ?? []
             loading = try c.decodeIfPresent(Bool.self, forKey: .loading) ?? false
+            loaded = try c.decodeIfPresent(Bool.self, forKey: .loaded) ?? false
+            error = try c.decodeIfPresent(LocalError.self, forKey: .error)
         }
     }
 
@@ -87,6 +91,7 @@ func decodeCompanionView(_ data: Data?) -> CompanionViewState? {
 private struct CrewParams: Decodable {
     var workspace_id: String
     var parent_thread_id: String
+    var fresh: Bool?
 }
 private struct BrainParams: Decodable {
     var companion_id: String?
@@ -134,6 +139,8 @@ struct CompanionWire: Encodable {
 extension CrewLink: Encodable {
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: AnyCodingKey.self)
+        try c.encodeIfPresent(host, forKey: AnyCodingKey("host"))
+        try c.encodeIfPresent(turn_id, forKey: AnyCodingKey("turn_id"))
         try c.encode(link_id, forKey: AnyCodingKey("link_id"))
         try c.encode(workspace_id, forKey: AnyCodingKey("workspace_id"))
         try c.encode(parent_workspace_id, forKey: AnyCodingKey("parent_workspace_id"))
@@ -204,6 +211,7 @@ enum CompanionIntent {
             guard let request = try? JSONDecoder().decode(CrewParams.self, from: params) else { throw CompanionRPCError.invalidResponse }
             fields["workspace_id"] = .string(request.workspace_id)
             fields["thread_id"] = .string(request.parent_thread_id)
+            fields["fresh"] = .bool(request.fresh ?? false)
         case .brainSwitch:
             guard let request = try? JSONDecoder().decode(BrainParams.self, from: params) else { throw CompanionRPCError.invalidResponse }
             fields["provider"] = .string(request.provider)
@@ -262,7 +270,8 @@ func companionReply(_ method: CompanionMethod, operation: CoreOperation, view: C
         return try encoder.encode(MutationReply(revision: list.revision, active_id: list.active_id))
     case .linksList:
         let matches = context.crew.map { view.crew.workspace_id == $0.workspace && view.crew.thread_id == $0.thread } ?? true
-        return try encoder.encode(LinksReply(links: matches ? view.crew.links : []))
+        guard matches, view.crew.loaded, !view.crew.loading, view.crew.error == nil else { throw CompanionRPCError.remote(code: "status_unavailable") }
+        return try encoder.encode(LinksReply(links: view.crew.links))
     case .brainSwitch:
         let state = view.brain_switch.flatMap { context.intent == nil || $0.intent_id == context.intent ? $0 : nil }
         if let state, state.status == "failed" { throw CompanionRPCError.remote(code: state.error_code ?? "failed") }

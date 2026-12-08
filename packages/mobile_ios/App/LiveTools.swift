@@ -57,15 +57,27 @@ func matchApproval(_ query: String, _ pending: [NeedsYouItem]) -> ApprovalMatch 
 }
 
 /// `companion_status`: what needs the user and what the crew is doing.
-func companionStatusJSON(name: String, status: String, needsYou: [NeedsYouItem], crew: [CrewLink], workspaceLabels: [String: String]) -> String {
-    let needs: [[String: Any]] = needsYou.map { item -> [String: Any] in
-        ["chat": item.title, "workspace": item.workspaceLabel ?? "", "reason": item.reason]
+func companionStatusJSON(name: String, status: String, needsYou: [NeedsYouItem], crew: [CrewLink], workspaceLabels: [String: String],
+                         hostID: String = "", companionID: String = "", home: String = "", parent: String = "") -> String {
+    let needs: [[String: Any]] = needsYou.filter { item in
+        !crew.contains { $0.host == nil && $0.workspace_id == item.workspaceID && $0.local_thread_id == item.threadID }
+    }.map { item -> [String: Any] in
+        ["chat": item.title, "workspace": item.workspaceLabel ?? "", "reason": item.reason,
+         "workspace_id": item.workspaceID, "thread_id": item.threadID]
     }
     let members: [[String: Any]] = crew.map { link -> [String: Any] in
-        ["chat": link.displayTitle, "workspace": workspaceLabels[link.workspace_id] ?? "", "status": link.attention.label,
-         "summary": link.detail ?? ""]
+        var row: [String: Any] = ["chat": link.displayTitle, "workspace": workspaceLabels[link.workspace_id] ?? "", "status": ["idle", "running", "waiting_approval", "blocked", "failed", "aborted", "interrupted", "completed"].contains(link.status) ? link.attention.label : link.status,
+         "status_code": link.status, "status_freshness": link.host == nil ? "current_linked_turn" : "last_known_remote",
+         "summary": link.detail ?? "", "link_id": link.link_id, "workspace_id": link.workspace_id,
+         "thread_id": link.local_thread_id, "updated_at_ms": link.updated_at_ms]
+        if let turn = link.turn_id { row["turn_id"] = turn }
+        if let remote = link.host { row["runtime_id"] = remote.runtime_id; row["host"] = remote.label }
+        return row
     }
-    return jsonString(["companion": name, "status": status, "needs_you": needs, "crew": members, "scope": "linked crew and attention only; not all open or finished chats"])
+    return jsonString(["companion": name, "status": status, "needs_you": needs, "crew": members,
+                       "host_id": hostID, "companion_id": companionID, "home_workspace_id": home, "parent_thread_id": parent,
+                       "freshness": "fresh", "status_freshness": "cached_presence; use crew for current linked chats", "needs_you_freshness": "cached_attention; crew status is authoritative for linked chats",
+                       "scope": "linked crew and attention only; not all open or finished chats"])
 }
 
 /// The companion's finished reply for the live model: plain text, bounded context for a short spoken summary.

@@ -195,12 +195,81 @@ final class LiveAudioSessionTests: XCTestCase {
 }
 
 @MainActor final class LiveCallBarWindowTests: XCTestCase {
+    func testPhoneAndTabletContentKeepsItsGeometryThroughCallAndCaptionChanges() async throws {
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
+            throw XCTSkip("No window scene in the test host.")
+        }
+        let harness = ChatHarness()
+        try await harness.launch()
+        let companion = CompanionModel(browse: harness.browse)
+        let live = LiveVoice(companion: companion, speech: CompanionVoice())
+        let pill = LivePillState()
+        for size in [CGSize(width: 390, height: 844), CGSize(width: 840, height: 1180)] {
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(origin: .zero, size: size)
+            let root = UIViewController()
+            root.additionalSafeAreaInsets = UIEdgeInsets(top: 7, left: 0, bottom: 11, right: 0)
+            window.rootViewController = root
+            let header = UILabel(), tabs = UILabel(), composer = UITextField(), transcript = UIScrollView()
+            header.text = "Juniper"; tabs.text = "Chat · Needs you · More"; composer.text = "Keep my draft"
+            transcript.contentSize = CGSize(width: size.width, height: 3000)
+            let stack = UIStackView(arrangedSubviews: [header, tabs, transcript, composer])
+            stack.axis = .vertical
+            stack.translatesAutoresizingMaskIntoConstraints = false
+            root.view.addSubview(stack)
+            NSLayoutConstraint.activate([
+                stack.topAnchor.constraint(equalTo: root.view.safeAreaLayoutGuide.topAnchor),
+                stack.bottomAnchor.constraint(equalTo: root.view.safeAreaLayoutGuide.bottomAnchor),
+                stack.leadingAnchor.constraint(equalTo: root.view.safeAreaLayoutGuide.leadingAnchor),
+                stack.trailingAnchor.constraint(equalTo: root.view.safeAreaLayoutGuide.trailingAnchor),
+                header.heightAnchor.constraint(equalToConstant: 56), tabs.heightAnchor.constraint(equalToConstant: 48),
+                composer.heightAnchor.constraint(equalToConstant: 64)
+            ])
+            let anchor = LiveCallBar.Anchor()
+            root.view.addSubview(anchor)
+            anchor.content = LiveCallBarContent(live: live, companion: companion, pill: pill, open: { _ in }, onFrame: { _ in })
+            anchor.covered = false
+            window.makeKeyAndVisible()
+            root.view.layoutIfNeeded()
+            transcript.contentOffset = CGPoint(x: 0, y: 180)
+            let views: [UIView] = [header, tabs, transcript, composer]
+            let frames = views.map { $0.convert($0.bounds, to: window) }
+            let originalInsets = root.additionalSafeAreaInsets
+            let offset = transcript.contentOffset
+            // These are the measured pill-only / captions-on / captions-off frames sent by the real overlay.
+            anchor.call = true
+            anchor.refresh()
+            for height in [CGFloat(56), 132, 56] {
+                pill.captionsShown = height > 56
+                anchor.refresh()
+                anchor.barMoved(CGRect(x: max(0, (size.width - 420) / 2), y: window.safeAreaInsets.top, width: min(420, size.width), height: height))
+                root.view.layoutIfNeeded()
+                XCTAssertEqual(root.additionalSafeAreaInsets, originalInsets)
+                XCTAssertEqual(views.map { $0.convert($0.bounds, to: window) }, frames)
+                XCTAssertEqual(transcript.contentOffset, offset)
+                XCTAssertEqual(composer.text, "Keep my draft")
+                XCTAssertTrue(window.isKeyWindow, "Overlay must not take keyboard focus")
+            }
+            anchor.call = false
+            anchor.refresh()
+            root.view.layoutIfNeeded()
+            XCTAssertEqual(root.additionalSafeAreaInsets, originalInsets)
+            XCTAssertEqual(views.map { $0.convert($0.bounds, to: window) }, frames)
+            XCTAssertEqual(transcript.contentOffset, offset)
+            anchor.tearDown()
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        await harness.close()
+    }
+
     func testOnlyTheBarTakesTouchesAndTheWindowNeverBecomesKey() {
         let window = LiveCallBarWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
         XCTAssertFalse(window.canBecomeKey)
         XCTAssertFalse(window.accessibilityViewIsModal)
         XCTAssertNil(window.hitTest(CGPoint(x: 100, y: 400), with: nil), "nothing to hit before the bar is measured")
-        window.touchRect = CGRect(x: 0, y: 59, width: 390, height: 56)
+        window.touchRect = CGRect(x: 40, y: 59, width: 310, height: 56)
+        XCTAssertNil(window.hitTest(CGPoint(x: 10, y: 80), with: nil), "touches beside the pill reach the app")
         XCTAssertNil(window.hitTest(CGPoint(x: 100, y: 400), with: nil), "touches below the bar reach the app")
         XCTAssertNil(window.hitTest(CGPoint(x: 100, y: 20), with: nil), "and so do touches above it")
     }

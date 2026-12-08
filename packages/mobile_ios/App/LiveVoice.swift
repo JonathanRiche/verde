@@ -71,6 +71,8 @@ final class LiveVoice {
     /// The failure is fixed in Companion settings (no voice key, or a rejected one), not by retrying.
     private(set) var failureNeedsSetup = false
 
+    @ObservationIgnored private var statusHostID: String?
+    @ObservationIgnored private var statusTarget: LiveVoiceCompanion?
     @ObservationIgnored let companion: CompanionModel
     @ObservationIgnored let speech: CompanionVoice
     @ObservationIgnored private let uplink = LiveUplink()
@@ -88,6 +90,10 @@ final class LiveVoice {
     @ObservationIgnored private var receiver: Task<Void, Never>?
     @ObservationIgnored private var watchdog: Task<Void, Never>?
     @ObservationIgnored private var watchers: [Task<Void, Never>] = []
+    @ObservationIgnored private let handoffCalls = LiveHandoffCalls()
+    @ObservationIgnored private let responseGate = LiveResponseGate()
+    @ObservationIgnored private var acceptedRequests = Set<String>()
+    @ObservationIgnored private var answeredCalls = Set<String>()
     @ObservationIgnored private var transcript: TranscriptModel?
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var replyRevision = 0
@@ -143,6 +149,8 @@ final class LiveVoice {
         defer { starting = false }
         let targetCompanionID = companionID ?? companion.active?.id
         activeCompanionID = targetCompanionID
+        statusHostID = companion.browse.hostID
+        statusTarget = nil
         // Suspended first: push-to-talk and reading aloud stop without deactivating the session on
         // the main thread, since Live takes it over.
         speech.suspended = true
@@ -169,6 +177,7 @@ final class LiveVoice {
         do {
             let session = try await LiveVoiceClient(browse: companion.browse).createSession(companionID: targetCompanionID ?? companion.active?.id)
             guard current == generation else { return }
+            statusTarget = session.companion
             try connect(session, generation: current)
         } catch LiveVoiceError.failed(let code) {
             if current == generation {
@@ -239,12 +248,15 @@ final class LiveVoice {
         callEpoch += 1
         replyRevision += 1
         activeCompanionID = nil
+        statusHostID = nil
+        statusTarget = nil
         latestRequestID = nil
         supersededRequests.removeAll()
         generation += 1
         receiver?.cancel(); receiver = nil
         watchdog?.cancel(); watchdog = nil
         watchers.forEach { $0.cancel() }; watchers = []
+        handoffCalls.clear(); acceptedRequests = []
         socket?.cancel(with: .goingAway, reason: nil); socket = nil
         uplink.detach()
         audio = nil
@@ -290,6 +302,8 @@ final class LiveVoice {
     }
 
     private func connect(_ session: LiveVoiceSession, generation current: Int) throws {
+        answeredCalls = []
+        responseGate.reset()
         guard let url = URL(string: session.websocket_url) else { throw LiveVoiceError.failed("voice_provider_unavailable") }
         let proto = RealtimeProtocol(protocolName: session.protocolName, provider: session.provider)
         var request = URLRequest(url: url)
@@ -368,6 +382,15 @@ final class LiveVoice {
         socket?.send(.string(message)) { _ in }
     }
 
+    /// Results and findings are ordered, and failed writes leave the relay pending for reconnect.
+    private func sendMessages(_ messages: [String], generation current: Int) async -> Bool {
+        guard let socket, current == generation else { return false }
+        do {
+            for message in messages { try await socket.send(.string(message)) }
+            return current == generation
+        } catch { return false }
+    }
+
     private func receive(_ socket: URLSessionWebSocketTask, generation current: Int) async {
         while !Task.isCancelled {
             let message: URLSessionWebSocketTask.Message
@@ -394,10 +417,14 @@ final class LiveVoice {
             uplink.markReady()
             sessionReady = true
             goLiveIfReady()
+        case .responseStarted:
+            responseGate.started()
         case .audio(let data):
+            responseGate.started()
             outputLevel = audio?.play(data) ?? 0
             lastActivity = Date()
         case .assistantText(let delta):
+            responseGate.started()
             assistantCaption = String((assistantCaption + delta).suffix(Self.captionLimit))
             record?.assistant(delta, at: now)
             lastActivity = Date()
@@ -420,14 +447,31 @@ final class LiveVoice {
             }
             lastActivity = Date()
         case .toolCall(let id, let name, let arguments):
+            guard id.isEmpty || !answeredCalls.contains(id) else { return }
+            responseGate.started()
             let task = Task { [weak self] in
-                guard let self else { return }
-                let output = await self.runTool(name, arguments, generation: current)
+                guard let self, id.isEmpty || !self.answeredCalls.contains(id) else { return }
+                let output: String
+                if name == LiveToolName.askCompanion {
+                    output = await self.handoffCalls.result(id: id) { await self.runTool(name, arguments, generation: current) }
+                } else { output = await self.runTool(name, arguments, generation: current) }
                 guard current == self.generation, let proto = self.proto else { return }
-                proto.toolResult(id: id, name: name, output: output).forEach(self.send)
+                guard id.isEmpty || !self.answeredCalls.contains(id) else { return }
+                if !id.isEmpty { self.answeredCalls.insert(id) }
+                self.responseGate.requested()
+                guard await self.sendMessages(proto.toolResult(id: id, name: name, output: output), generation: current) else {
+                    if current == self.generation {
+                        self.answeredCalls.remove(id)
+                        self.responseGate.cancelRequested()
+                    }
+                    return
+                }
+                if let result = jsonObject(output) as? [String: Any], result["accepted"] as? Bool == true,
+                   let request = result["request_id"] as? String { self.acceptedRequests.insert(request) }
             }
             watchers.append(task)
         case .turnComplete:
+            responseGate.finished()
             outputLevel = 0
             record?.endResponse(newTurn: proto?.kind == .geminiLive)
         case .goAway:
@@ -445,7 +489,7 @@ final class LiveVoice {
 
     // MARK: Tools
 
-    private func runTool(_ name: String, _ raw: String, generation current: Int) async -> String {
+    func runTool(_ name: String, _ raw: String, generation current: Int) async -> String {
         let args = toolArguments(raw)
         switch name {
         case LiveToolName.askCompanion:
@@ -490,9 +534,7 @@ final class LiveVoice {
             if !unconfirmed.isEmpty { return jsonString(["stopped": NSNull(), "error": "delivery_uncertain", "unconfirmed_turns": unconfirmed]) }
             return jsonString(["stopped": true])
         case LiveToolName.companionStatus:
-            let labels = Dictionary((companion.browse.state.workspaces?.items ?? []).map { ($0.workspace_id, $0.label) }, uniquingKeysWith: { a, _ in a })
-            return companionStatusJSON(name: companion.active?.name ?? "Companion", status: companion.presence.status,
-                                       needsYou: companion.needsYou, crew: companion.crew, workspaceLabels: labels)
+            return await companion.liveStatus(companionID: activeCompanionID, hostID: statusHostID, target: statusTarget)
         case LiveToolName.decideApproval:
             guard let approve = boolArgument(args["approve"]) else { return toolError("missing_approve") }
             switch matchApproval(stringArgument(args["chat"]) ?? "", companion.needsYou) {
@@ -528,11 +570,15 @@ final class LiveVoice {
         let start = ContinuousClock.now
         while !Task.isCancelled, epoch == callEpoch, revision == replyRevision, !supersededRequests.contains(id), ContinuousClock.now - start < .seconds(30 * 60) {
             if let result = await client.request(id), result.turn_id == turn, result.finished,
-               epoch == callEpoch, revision == replyRevision, !supersededRequests.contains(id), let proto, phase == .live {
-                let body = result.reply.isEmpty ? "Request ended with status \(result.status)." : result.reply
-                proto.inject("Request \(id), turn \(turn), task: \(String(task.prefix(2000)))\n" + companionUpdateText(body)).forEach(send)
-                note("← \(companion.active?.name ?? "Companion") replied")
-                return
+               epoch == callEpoch, revision == replyRevision, !supersededRequests.contains(id), acceptedRequests.contains(id), responseGate.isIdle, let proto, phase == .live {
+                let body = result.reply.isEmpty ? (result.error_code == "reply_unavailable" ? "The reply could not be recovered. Do not repeat this task automatically." : "Request ended with status \(result.status).") : result.reply
+                let connection = generation
+                responseGate.requested()
+                if await sendMessages(proto.inject("Request \(id), turn \(turn), task: \(String(task.prefix(2000)))\n" + companionUpdateText(body)), generation: connection) {
+                    note("← \(companion.active?.name ?? "Companion") replied")
+                    return
+                }
+                if connection == generation { responseGate.cancelRequested() }
             }
             try? await Task.sleep(for: .milliseconds(250))
         }

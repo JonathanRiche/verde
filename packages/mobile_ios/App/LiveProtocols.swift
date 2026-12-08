@@ -8,6 +8,7 @@ import Foundation
 
 enum RealtimeEvent: Equatable {
     case ready
+    case responseStarted
     case audio(Data)
     case assistantText(String)
     /// The user's finished utterance (whole transcript) for transcription `item`.
@@ -171,6 +172,7 @@ struct RealtimeProtocol: Equatable {
         case "response.function_call_arguments.done":
             guard let id = m["call_id"] as? String, let name = m["name"] as? String else { return [] }
             return [.toolCall(id: id, name: name, arguments: m["arguments"] as? String ?? "{}")]
+        case "response.created": return [.responseStarted]
         case "response.done": return [.turnComplete]
         case "error":
             let error = m["error"] as? [String: Any]

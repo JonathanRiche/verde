@@ -425,6 +425,7 @@ private struct BrainSwitchResponse: Decodable { var brain_switch: BrainSwitchSta
 private struct LinksListRequest: Encodable {
     var workspace_id: String
     var parent_thread_id: String
+    var fresh: Bool = false
 }
 private struct LinksListResponse: Decodable { var links: [CrewLink]? }
 
@@ -467,7 +468,14 @@ enum CrewAttention: Equatable {
 }
 
 /// One chat the companion delegated to (`chat.links.list` row).
+struct CrewLinkHost: Codable, Equatable {
+    var runtime_id: String
+    var label: String
+}
+
 struct CrewLink: Decodable, Equatable, Identifiable {
+    var host: CrewLinkHost? = nil
+    var turn_id: String? = nil
     var link_id: String
     /// The child's workspace; may differ from the companion's home.
     var workspace_id: String
@@ -504,10 +512,12 @@ struct CrewLink: Decodable, Equatable, Identifiable {
     }
 
     private enum Keys: String, CodingKey {
-        case link_id, workspace_id, parent_workspace_id, local_thread_id, title, provider, status, summary, updated_at_ms, hidden
+        case link_id, workspace_id, parent_workspace_id, local_thread_id, title, provider, status, summary, updated_at_ms, hidden, host, turn_id
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
+        host = try c.decodeIfPresent(CrewLinkHost.self, forKey: .host)
+        turn_id = try c.decodeIfPresent(String.self, forKey: .turn_id)
         link_id = try c.decodeIfPresent(String.self, forKey: .link_id) ?? ""
         workspace_id = try c.decodeIfPresent(String.self, forKey: .workspace_id) ?? ""
         parent_workspace_id = try c.decodeIfPresent(String.self, forKey: .parent_workspace_id) ?? ""
@@ -804,11 +814,11 @@ struct CompanionClient {
         return (try? JSONDecoder().decode(BrainSwitchResponse.self, from: data))?.brain_switch
     }
 
-    func crew(workspace: String, thread: String) async throws -> [CrewLink] {
-        let params = try JSONEncoder().encode(LinksListRequest(workspace_id: workspace, parent_thread_id: thread))
+    func crew(workspace: String, thread: String, fresh: Bool = false) async throws -> [CrewLink] {
+        let params = try JSONEncoder().encode(LinksListRequest(workspace_id: workspace, parent_thread_id: thread, fresh: fresh))
         let data = try await rpc.call(.linksList, params: params)
-        guard let response = try? JSONDecoder().decode(LinksListResponse.self, from: data) else { throw CompanionRPCError.invalidResponse }
-        return response.links ?? []
+        guard let response = try? JSONDecoder().decode(LinksListResponse.self, from: data), let links = response.links else { throw CompanionRPCError.invalidResponse }
+        return links
     }
 }
 

@@ -139,6 +139,9 @@ internal class LiveVoice(
     private val audio = LiveAudioLane(Dispatchers.IO.limitedParallelism(1), acquire = { route.acquire() }, release = { route.release() })
     private var job: Job? = null
     private val replyJobs = mutableListOf<Job>()
+    private val handoffCalls = LiveHandoffCalls()
+    private val responseGate = LiveResponseGate()
+    private val acceptedRequests = MutableStateFlow<Set<String>>(emptySet())
     private var replyRevision = 0L
     private var latestRequestId: String? = null
     private val supersededRequests = mutableSetOf<String>()
@@ -208,16 +211,21 @@ internal class LiveVoice(
     }
 
     private var activeCompanionId: String? = null
+    private var statusHostId: String? = null
+    private var statusTarget: VoiceSessionCompanion? = null
 
     fun toggle(companionId: String? = null) = if (ui.value.active) stop() else start(companionId)
 
     fun start(companionId: String? = null) {
         if (ui.value.active) return
         activeCompanionId = companionId ?: companion.state.value.active?.id
+        statusHostId = browse.value.hostId
+        statusTarget = null
         // A new call also retires relays after a natural disconnect or failure.
         replyRevision++
         replyJobs.forEach { it.cancel() }; replyJobs.clear()
         latestRequestId = null; supersededRequests.clear()
+        handoffCalls.clear(); acceptedRequests.value = emptySet()
         mutableUi.value = LiveUi(phase = LivePhase.Connecting)
         connectingSince = System.currentTimeMillis()
         val entry = activeCompanionId?.let { target -> companion.state.value.companions?.firstOrNull { it.id == target } }
@@ -359,12 +367,15 @@ internal class LiveVoice(
         }
         if (session == null) { fail("voice_provider_unavailable"); return null }
         if (session.status != "ready") { fail(session.error_code); return null }
+        if (statusTarget == null) statusTarget = session.companion
         return session
     }
 
     /** One WebSocket conversation; returns how it ended. */
     private suspend fun converse(session: VoiceSession, proto: LiveProtocol, started: Long): Ending {
+        responseGate.reset()
         val channel = Channel<Signal>(Channel.UNLIMITED)
+        val answeredCalls = mutableSetOf<String>()
         signals = channel
         protocol = proto
         val speaker = LiveSpeaker(proto.outputRate) { mutableOutput.value = it }
@@ -420,9 +431,10 @@ internal class LiveVoice(
                 }
                 is Signal.Text -> for (event in proto.parse(signal.text)) when (event) {
                     LiveEvent.Ready -> goLive()
-                    is LiveEvent.Audio -> { speaker.play(event.pcm); lastActivity = System.currentTimeMillis() }
+                    is LiveEvent.Audio -> { responseGate.started(); speaker.play(event.pcm); lastActivity = System.currentTimeMillis() }
                     // Transcript events: merged per utterance/response in the record; captions show the same lines.
-                    is LiveEvent.AssistantText, LiveEvent.TurnDone, LiveEvent.ResponseStarted -> transcribe(event)
+                    is LiveEvent.AssistantText, LiveEvent.ResponseStarted -> { responseGate.started(); transcribe(event) }
+                    LiveEvent.TurnDone -> { responseGate.finished(); transcribe(event) }
                     is LiveEvent.UserText, is LiveEvent.UserPartial -> {
                         lastActivity = System.currentTimeMillis()
                         transcribe(event)
@@ -433,10 +445,18 @@ internal class LiveVoice(
                         transcribe(event)
                     }
                     is LiveEvent.ToolCall -> viewModelScope.launch {
-                        if (socket !== ws) return@launch
-                        val output = try { runTool(event.name, event.arguments) } catch (e: CancellationException) { throw e }
+                        if (socket !== ws || (event.callId.isNotEmpty() && event.callId in answeredCalls)) return@launch
+                        responseGate.started()
+                        val output = try { if (event.name == "ask_companion") handoffCalls.result(viewModelScope, event.callId) { runTool(event.name, event.arguments) } else runTool(event.name, event.arguments) } catch (e: CancellationException) { throw e }
                             catch (_: Exception) { buildJsonObject { put("error", "failed") } }
-                        if (socket === ws) proto.toolResult(event.callId, event.name, output).forEach { ws.send(it) }
+                        if (socket !== ws || (event.callId.isNotEmpty() && event.callId in answeredCalls)) return@launch
+                        responseGate.requested()
+                        if (proto.toolResult(event.callId, event.name, output).map { ws.send(it) }.all { it }) {
+                            if (event.callId.isNotEmpty()) answeredCalls += event.callId
+                            if (output["accepted"]?.jsonPrimitive?.booleanOrNull == true) {
+                                output["request_id"]?.jsonPrimitive?.contentOrNull?.let { acceptedRequests.value += it }
+                            }
+                        } else responseGate.cancelRequested()
                     }
                     LiveEvent.GoAway -> return Ending.Reconnect
                     is LiveEvent.Failure -> { fail(event.code); return Ending.Failed }
@@ -473,17 +493,53 @@ internal class LiveVoice(
     }
 
     /** Sends a text update into the live conversation (e.g. the companion's finished reply). */
-    private fun inject(text: String) {
-        val ws = socket ?: return
-        val proto = protocol ?: return
-        proto.inject(text).forEach { ws.send(it) }
+    private fun inject(text: String): Boolean {
+        val ws = socket ?: return false
+        val proto = protocol ?: return false
+        responseGate.requested()
+        val sent = proto.inject(text).map { ws.send(it) }.all { it }
+        if (!sent) responseGate.cancelRequested()
+        return sent
+    }
+
+    private suspend fun currentStatus(): JsonObject {
+        val state = browse.value
+        val hostId = state.hostId ?: return buildJsonObject { put("error", "not_ready") }
+        val entry = companion.state.value.companions?.firstOrNull { it.id == activeCompanionId }
+            ?: companion.state.value.active?.takeIf { activeCompanionId == null }
+            ?: return buildJsonObject { put("error", "not_ready") }
+        if (statusHostId != null && statusHostId != hostId || statusTarget?.let {
+            it.id != entry.id || it.workspace_id != entry.workspace_id || it.thread_id != entry.thread_id
+        } == true) return buildJsonObject { put("error", "scope_changed") }
+        return liveStatusTool(hostId, entry.id, entry.workspace_id, entry.thread_id,
+            readCrew = {
+                check(state.host?.phase == "ready" && state.networkAvailable && state.savedAtMs == null)
+                val id = UUID.randomUUID().toString()
+                withTimeout(20_000) {
+                    val host = hosts.core(hostId) ?: error("offline")
+                    host.send { n, w -> EventCompanionCrewRefresh(now_ms = n, wall_time_ms = w,
+                        intent_id = id, workspace_id = entry.workspace_id, thread_id = entry.thread_id, fresh = true) }
+                    check(awaitOperation(host, id).state == "succeeded")
+                    // A UI refresh may already be in flight: its coalesced receipt isn't the data.
+                    val crew = host.views.mapNotNull { views ->
+                        views[COMPANION_SELECTOR]?.let { CoreJson.decodeFromJsonElement<CompanionQuery>(it).data?.crew }
+                            ?.takeIf { !it.loading }
+                    }.first()
+                    check(crew.loaded && crew.error == null && crew.workspace_id == entry.workspace_id && crew.thread_id == entry.thread_id)
+                    crew.links
+                }
+            },
+            stillCurrent = { browse.value.hostId == hostId && companion.state.value.companions?.any {
+                it.id == entry.id && it.workspace_id == entry.workspace_id && it.thread_id == entry.thread_id
+            } == true },
+            needs = { browse.value.home?.items.orEmpty().filter { it.needs_you } }, workspaceLabel = workspaceLabel)
     }
 
     private suspend fun runTool(name: String, arguments: JsonObject): JsonObject = when (name) {
         "ask_companion" -> ask((arguments["request"] as? JsonPrimitive)?.contentOrNull.orEmpty(), (arguments["supersedes_previous"] as? JsonPrimitive)?.booleanOrNull == true,
             (arguments["supersedes_request_id"] as? JsonPrimitive)?.contentOrNull)
         "stop_companion" -> stopCompanion()
-        "companion_status" -> snapshot()?.let { companionStatusJson(it.crew, it.needs, workspaceLabel) } ?: buildJsonObject { put("error", "not_ready") }
+        "companion_status" -> currentStatus()
         "decide_approval" -> decide((arguments["chat"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
             (arguments["approve"] as? JsonPrimitive)?.booleanOrNull)
         else -> buildJsonObject { put("error", "unknown_tool") }
@@ -524,14 +580,24 @@ internal class LiveVoice(
                 host.views.mapNotNull { decodeVoice(it["voice"])?.requests?.find { r -> r.intent_id == id && r.turn_id == accepted.turn_id } }
                     .first { it.status in setOf("completed", "failed", "aborted", "interrupted", "uncertain") }
             } ?: return@launch
-            // A completed reply must survive the short provider reconnect.
-            val live = withTimeoutOrNull(SESSION_WAIT_MS) {
-                ui.first { it.phase != LivePhase.Reconnecting && it.phase != LivePhase.Connecting }
+            // Publish acceptance before findings, even if the companion finishes immediately.
+            withTimeoutOrNull(ASK_WAIT_MS) { acceptedRequests.first { id in it } } ?: return@launch
+            val body = finished.reply.ifBlank { if (finished.error_code == "reply_unavailable") "The reply could not be recovered. Do not repeat this task automatically." else "Request ended with status ${finished.status}." }
+            val update = "Request $id, turn ${finished.turn_id}, task: ${request.take(2000)}\n" + companionUpdate(body)
+            withTimeoutOrNull(ASK_WAIT_MS) {
+                while (revision == replyRevision && id !in supersededRequests) {
+                    val ready = ui.first { it.phase != LivePhase.Reconnecting && it.phase != LivePhase.Connecting }
+                    if (ready.phase != LivePhase.Live) return@withTimeoutOrNull
+                    responseGate.idle.first { it }
+                    if (revision != replyRevision || id in supersededRequests) return@withTimeoutOrNull
+                    if (ui.value.phase != LivePhase.Live || !responseGate.idle.value) continue
+                    if (inject(update)) {
+                        transcript?.system("← ${target.name} replied", System.currentTimeMillis())
+                        return@withTimeoutOrNull
+                    }
+                    delay(250)
+                }
             }
-            if (revision != replyRevision || id in supersededRequests || live?.phase != LivePhase.Live) return@launch
-            transcript?.system("← ${target.name} replied", System.currentTimeMillis())
-            val body = finished.reply.ifBlank { "Request ended with status ${finished.status}." }
-            inject("Request $id, turn ${finished.turn_id}, task: ${request.take(2000)}\n" + companionUpdate(body))
         }
         return buildJsonObject { put("accepted", true); put("request_id", id); put("turn_id", accepted.turn_id); put("status", accepted.status) }
     }

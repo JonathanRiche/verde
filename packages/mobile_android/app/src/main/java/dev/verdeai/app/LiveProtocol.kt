@@ -321,15 +321,27 @@ internal fun companionStatusJson(crew: List<CompanionLink>, needs: List<Pane>, w
     putJsonArray("crew") {
         crew.forEach { link ->
             addJsonObject {
+                put("link_id", link.link_id)
+                put("workspace_id", link.workspace_id)
+                put("thread_id", link.local_thread_id)
+                link.turn_id?.let { put("turn_id", it) }
+                link.host?.let { put("runtime_id", it.runtime_id); put("host", it.label) }
+                put("updated_at_ms", link.updated_at_ms)
                 put("title", childTitle(link.local_thread_id, link.title))
-                put("status", crewStatus(link).label)
+                put("status", ChildStatus.parse(link.status)?.label ?: link.status.ifBlank { "Unknown" })
+                put("status_code", link.status)
+                put("status_freshness", if (link.host == null) "current_linked_turn" else "last_known_remote")
                 workspaceLabel(link.workspace_id)?.let { put("workspace", it) }
             }
         }
     }
     putJsonArray("needs_you") {
-        needs.forEach { pane ->
+        needs.filter { pane -> crew.none { link ->
+            link.host == null && link.workspace_id == pane.workspace_id && link.local_thread_id == pane.thread_id
+        } }.forEach { pane ->
             addJsonObject {
+                put("workspace_id", pane.workspace_id)
+                pane.thread_id?.let { put("thread_id", it) }
                 put("title", pane.title.ifBlank { "Chat" })
                 put("workspace", workspaceLabel(pane.workspace_id) ?: pane.workspace_id)
                 put("reason", attentionLabel(pane.attention_kind) ?: statusLabel(pane.status))

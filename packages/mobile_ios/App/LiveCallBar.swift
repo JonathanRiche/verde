@@ -39,7 +39,7 @@ struct LiveCallBarContent: View {
     let companion: CompanionModel
     @Bindable var pill: LivePillState
     let open: (LiveBarTarget) -> Void
-    /// The bar's frame in its window, for touches and the space reserved for it.
+    /// The bar's frame in its window, for touch routing only.
     let onFrame: (CGRect) -> Void
 
     var body: some View {
@@ -181,7 +181,7 @@ private struct LiveFailureBar: View {
  * Shows the call bar in its own window over everything in the app (sheets, alerts, menus) and
  * under the lock shield (`.alert + 1`); it hides while the shield covers the app. The window is
  * never key, so the keyboard and focus stay in the app, and only the bar itself takes touches.
- * While a call runs, the app's content and any presented sheet it would cover start below it.
+ * The app and presented sheets retain their original safe areas and layout.
  */
 struct LiveCallBar: UIViewRepresentable {
     let live: LiveVoice
@@ -212,9 +212,6 @@ struct LiveCallBar: UIViewRepresentable {
     static func dismantleUIView(_ view: Anchor, coordinator: ()) { view.tearDown() }
 
     final class Anchor: UIView {
-        /// Space between the bar and the content under it.
-        static let gap: CGFloat = 6
-
         var content: LiveCallBarContent?
         var call = false
         var covered = true
@@ -222,14 +219,12 @@ struct LiveCallBar: UIViewRepresentable {
         var present: ((LiveBarTarget, LiveBarBase) -> Void)?
         private var bar: LiveCallBarWindow?
         private var controller: UIHostingController<LiveCallBarContent>?
-        private let insets = LiveBarInsets()
         private var settle: Task<Void, Never>?
 
         override func didMoveToWindow() { super.didMoveToWindow(); refresh() }
 
         func refresh() {
             guard let content, let host = window, let scene = host.windowScene else { return }
-            insets.host = host
             if call {
                 if let controller {
                     controller.rootView = content
@@ -247,18 +242,15 @@ struct LiveCallBar: UIViewRepresentable {
                 }
                 // Never makeKey: the app window keeps the keyboard and focus.
                 bar?.isHidden = covered
-                insets.enabled = true
             } else {
                 controller?.rootView = content
                 bar?.isHidden = true
                 bar?.touchRect = .null
-                insets.enabled = false
             }
         }
 
         func barMoved(_ frame: CGRect) {
             bar?.touchRect = frame
-            insets.barBottom = frame.height > 0 ? frame.maxY + Self.gap : 0
         }
 
         /// Opens the full view or voice settings: closes what the app tracks over it, waits for
@@ -284,7 +276,6 @@ struct LiveCallBar: UIViewRepresentable {
 
         func tearDown() {
             settle?.cancel()
-            insets.enabled = false
             bar?.isHidden = true
             bar = nil
             controller = nil
@@ -302,87 +293,5 @@ final class LiveCallBarWindow: UIWindow {
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         guard touchRect.contains(point) else { return nil }
         return super.hitTest(point, with: event)
-    }
-}
-
-/*
- * Reserves the call bar's height so it covers nothing: the app window's root controller and each
- * presented controller the bar overlaps get extra top safe area. Only this class's own share is
- * added and removed. Presentations and sheet detents change without a public callback, so it
- * re-checks a few times a second while a call runs. Changes land outside SwiftUI's view updates.
- */
-@MainActor
-final class LiveBarInsets {
-    private struct Reserved {
-        weak var controller: UIViewController?
-        var top: CGFloat
-    }
-
-    weak var host: UIWindow?
-    /// A call is showing the bar (also while the lock shield hides it, so nothing jumps).
-    var enabled = false {
-        didSet {
-            guard enabled != oldValue else { return }
-            poll?.cancel()
-            poll = nil
-            if enabled {
-                poll = Task { [weak self] in
-                    while !Task.isCancelled {
-                        guard let self else { return }
-                        self.apply()
-                        try? await Task.sleep(for: .milliseconds(200))
-                    }
-                }
-            } else {
-                // Strong: a dismantled bar still hands the space back.
-                Task { if !self.enabled { self.restore() } }
-            }
-        }
-    }
-    /// The bar's bottom plus the gap, in window coordinates; 0 before it has been measured.
-    var barBottom: CGFloat = 0 { didSet { if barBottom != oldValue { apply() } } }
-    private var applied: [ObjectIdentifier: Reserved] = [:]
-    private var poll: Task<Void, Never>?
-
-    private func apply() {
-        guard enabled, barBottom > 0, let host, let root = host.rootViewController else { return }
-        let safeTop = host.safeAreaInsets.top
-        var seen = Set<ObjectIdentifier>()
-        var next: UIViewController? = root
-        while let controller = next {
-            let id = ObjectIdentifier(controller)
-            var need: CGFloat = 0
-            if controller === root {
-                // Its view fills the window; presenting a sheet may scale it back, which shouldn't count.
-                need = max(0, barBottom - safeTop)
-            } else if controller.presentedViewController != nil, let kept = applied[id], kept.controller === controller {
-                // A sheet with another stacked on it is pushed back; keep what it had.
-                need = kept.top
-            } else if !(controller is UIAlertController), let view = controller.viewIfLoaded, view.window === host {
-                // Alerts sit centered and don't move their content for the safe area.
-                let top = view.convert(view.bounds, to: nil).minY
-                need = max(0, barBottom - max(top, safeTop))
-            }
-            reserve(controller, need)
-            seen.insert(id)
-            next = controller.presentedViewController
-        }
-        for (id, entry) in applied where !seen.contains(id) {
-            entry.controller?.additionalSafeAreaInsets.top -= entry.top
-            applied[id] = nil
-        }
-    }
-
-    private func restore() {
-        for entry in applied.values { entry.controller?.additionalSafeAreaInsets.top -= entry.top }
-        applied = [:]
-    }
-
-    private func reserve(_ controller: UIViewController, _ top: CGFloat) {
-        let id = ObjectIdentifier(controller)
-        let old = applied[id].flatMap { $0.controller === controller ? $0.top : nil } ?? 0
-        guard abs(top - old) >= 0.5 else { return }
-        controller.additionalSafeAreaInsets.top += top - old
-        applied[id] = top > 0 ? Reserved(controller: controller, top: top) : nil
     }
 }
