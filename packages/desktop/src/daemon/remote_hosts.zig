@@ -35,6 +35,9 @@ pub const DEFAULT_RPC_TIMEOUT_MS: u64 = 30 * 1000;
 pub const BUSY_RETRY_BUDGET_MS: u64 = 15 * 1000;
 /// Bounded initial connection wait on first lazy access when a host is connecting.
 pub const INITIAL_CONNECT_WAIT_MS: u64 = 2 * 500;
+/// Minimum interval between automatic auth re-probes from `readyServiceLocked`
+/// for a paired profile in non-revoked `.failed` / `.authentication` state.
+pub const AUTH_REPROBE_COOLDOWN_MS: u64 = 2_000;
 /// Minimum interval between idle background watcher polls per host.
 pub const WATCHER_MIN_POLL_INTERVAL_MS: u64 = 2_000;
 /// Unreachable threshold before a remote crew row shows `unreachable`.
@@ -404,6 +407,18 @@ pub fn validateHostReady(arena: std.mem.Allocator, host: ResolvedHost) !?Structu
                 "Host \"{s}\" uses an unsupported transport or protocol version.",
                 .{host.label},
             )
+        else if (std.mem.eql(u8, reason, "authentication_retry_required"))
+            try std.fmt.allocPrint(
+                arena,
+                "Host \"{s}\" needs to refresh its session authentication and is not ready yet. Retry shortly.",
+                .{host.label},
+            )
+        else if (std.mem.eql(u8, reason, "failed"))
+            try std.fmt.allocPrint(
+                arena,
+                "Host \"{s}\" failed to connect and is not ready yet. Check the host connection and retry.",
+                .{host.label},
+            )
         else
             try std.fmt.allocPrint(
                 arena,
@@ -413,7 +428,9 @@ pub fn validateHostReady(arena: std.mem.Allocator, host: ResolvedHost) !?Structu
         return .{
             .code = .host_not_ready,
             .message = message,
-            .retryable = std.mem.eql(u8, reason, "connecting"),
+            .retryable = std.mem.eql(u8, reason, "connecting") or
+                std.mem.eql(u8, reason, "authentication_retry_required") or
+                std.mem.eql(u8, reason, "failed"),
             .reason = reason,
         };
     }
@@ -488,6 +505,7 @@ const CachedHostMeta = struct {
     revoked: bool = false,
     watcher_next_poll_ms: u64 = 0,
     watcher_failures: u8 = 0,
+    last_auth_reprobe_ms: u64 = 0,
 
     fn deinit(self: *CachedHostMeta, allocator: std.mem.Allocator) void {
         for (self.capabilities.items) |item| allocator.free(item);
@@ -545,6 +563,8 @@ pub const Config = struct {
     busy_retry_budget_ms: u64 = BUSY_RETRY_BUDGET_MS,
     /// Optional initial connect wait override (ms).
     initial_connect_wait_ms: u64 = INITIAL_CONNECT_WAIT_MS,
+    /// Optional cooldown between automatic auth re-probes in `readyServiceLocked` (ms).
+    auth_reprobe_cooldown_ms: u64 = AUTH_REPROBE_COOLDOWN_MS,
     /// Optional RPC timeout override (ms).
     rpc_timeout_ms: u64 = DEFAULT_RPC_TIMEOUT_MS,
 };
@@ -924,16 +944,19 @@ pub const Router = struct {
                 lane.abandoned = null;
             }
         }
+        const auth_reprobed = self.recoverAuthFailuresLocked(service);
         // Give connecting/reconnecting profiles a brief bounded wall-clock window
         // so list_hosts or a tool call observes freshly connected hosts promptly.
-        if ((just_initialized or anyProfileConnecting(service, self.allocator)) and self.config.initial_connect_wait_ms > 0) {
-            const wait_deadline = self.realNowMs() + self.config.initial_connect_wait_ms;
+        if ((just_initialized or auth_reprobed or anyProfileConnecting(service, self.allocator)) and self.config.initial_connect_wait_ms > 0) {
+            const wait_ms = if (auth_reprobed) @max(self.config.initial_connect_wait_ms, 1_500) else self.config.initial_connect_wait_ms;
+            const wait_deadline = self.realNowMs() + wait_ms;
             while (self.realNowMs() < wait_deadline) {
                 if (!anyProfileConnecting(service, self.allocator)) break;
                 try std.Io.sleep(io, .fromMilliseconds(15), .awake);
                 try service.poll(self.nowMs());
             }
         }
+        self.observeSettledSnapshotsLocked(service);
         return service;
     }
 
@@ -952,12 +975,82 @@ pub const Router = struct {
         }
     }
 
+    fn isProfileConnecting(snap: Service.Snapshot) bool {
+        if (snap.phase == .connecting or snap.phase == .handshaking) return true;
+        if (snap.phase == .ready and !snap.execution_ready and snap.failure == null and !snap.identity_pin_required) return true;
+        return false;
+    }
+
+    /// True when a paired-device profile fell into a non-revoked `.failed` /
+    /// `.authentication` state (for example after consecutive stale-bearer 401s
+    /// from a co-resident desktop process on an older 1-slot gateway) while
+    /// still holding a loaded device credential that can be re-probed safely.
+    fn isRecoverableAuthFailure(snap: Service.Snapshot) bool {
+        if (snap.access != .paired_device) return false;
+        if (snap.phase != .failed) return false;
+        if (snap.failure != .authentication) return false;
+        if (!snap.manual_retry_available) return false;
+        if (!snap.device_credential_held or snap.credential_hydration != .loaded) return false;
+        if (snap.failure_reason) |reason| {
+            if (reason != .authentication_required) return false;
+        }
+        return true;
+    }
+
+    fn recoverAuthFailuresLocked(self: *Router, service: *Service) bool {
+        const snaps = service.snapshotsAlloc(self.allocator) catch return false;
+        defer self.allocator.free(snaps);
+        const now = self.nowMs();
+        var reprobed = false;
+        for (snaps) |snap| {
+            if (snap.failure_reason != null and snap.failure_reason.? == .device_credential_revoked) {
+                self.markHostRevoked(snap.profile_id);
+                continue;
+            }
+            if (!isRecoverableAuthFailure(snap)) continue;
+            if (self.isHostRevoked(snap.profile_id)) continue;
+            if (!self.claimAuthReprobeWindow(snap.profile_id, now)) continue;
+            service.retry(snap.profile_id, now) catch continue;
+            reprobed = true;
+        }
+        return reprobed;
+    }
+
+    fn claimAuthReprobeWindow(self: *Router, profile_id: []const u8, now: u64) bool {
+        const io = self.threaded.io();
+        self.cache_mutex.lockUncancelable(io);
+        defer self.cache_mutex.unlock(io);
+        const entry = self.ensureMetaEntryLocked(profile_id) catch return false;
+        if (entry.revoked) return false;
+        if (entry.last_auth_reprobe_ms != 0 and now -| entry.last_auth_reprobe_ms < self.config.auth_reprobe_cooldown_ms) {
+            return false;
+        }
+        entry.last_auth_reprobe_ms = now;
+        return true;
+    }
+
+    fn observeSettledSnapshotsLocked(self: *Router, service: *const Service) void {
+        const snaps = service.snapshotsAlloc(self.allocator) catch return;
+        defer self.allocator.free(snaps);
+        const io = self.threaded.io();
+        for (snaps) |snap| {
+            if (snap.failure_reason != null and snap.failure_reason.? == .device_credential_revoked) {
+                self.markHostRevoked(snap.profile_id);
+            } else if (snap.execution_ready and snap.failure == null) {
+                self.cache_mutex.lockUncancelable(io);
+                if (self.meta_by_profile.getPtr(snap.profile_id)) |meta| {
+                    meta.last_auth_reprobe_ms = 0;
+                }
+                self.cache_mutex.unlock(io);
+            }
+        }
+    }
+
     fn anyProfileConnecting(service: *const Service, allocator: std.mem.Allocator) bool {
         const snaps = service.snapshotsAlloc(allocator) catch return false;
         defer allocator.free(snaps);
         for (snaps) |snap| {
-            if (snap.phase == .connecting or snap.phase == .handshaking) return true;
-            if (snap.phase == .ready and !snap.execution_ready and snap.failure == null and !snap.identity_pin_required) return true;
+            if (isProfileConnecting(snap)) return true;
         }
         return false;
     }
@@ -1063,6 +1156,10 @@ pub const Router = struct {
         const offline = !revoked and !identity_changed and
             (snap.failure == .network or snap.failure == .tunnel_spawn or snap.failure == .tunnel_readiness or snap.failure == .tunnel_wait or snap.failure == .tunnel_exited or (snap.failure_reason != null and (snap.failure_reason.? == .transport_offline or snap.failure_reason.? == .server_unavailable)));
 
+        const is_connecting = isProfileConnecting(snap) or snap.phase == .reconnecting;
+        const auth_retry_required = !revoked and !identity_changed and !offline and
+            snap.phase == .failed and (snap.failure == .authentication or snap.failure == .rate_limited);
+
         const not_ready_reason: ?[]const u8 = if (revoked)
             "access_revoked"
         else if (identity_changed)
@@ -1075,8 +1172,10 @@ pub const Router = struct {
             "unsupported"
         else if (offline)
             "offline"
-        else if (!snap.execution_ready or !snap.verified_runtime_matches_pin)
-            "connecting"
+        else if (auth_retry_required)
+            "authentication_retry_required"
+        else if (is_connecting or !snap.execution_ready or !snap.verified_runtime_matches_pin)
+            if (snap.phase == .failed) "failed" else "connecting"
         else
             null;
 
@@ -1283,7 +1382,9 @@ pub const Router = struct {
         const io = self.threaded.io();
         const busy_deadline = self.realNowMs() + self.config.busy_retry_budget_ms;
         var stale_bearer_retries: u8 = 0;
-        var reprobed_auth_failure = false;
+        var auth_reprobe_count: u8 = 0;
+        var connecting_waits: u8 = 0;
+        var not_ready_retries: u8 = 0;
 
         call_loop: while (true) {
             if (lane.abandoned) |ticket| {
@@ -1305,13 +1406,13 @@ pub const Router = struct {
                 self.markHostRevoked(profile_id);
                 return error.HostAccessRevoked;
             }
-            if (snap.failure == .authentication and !reprobed_auth_failure and snap.manual_retry_available) {
+            if (isRecoverableAuthFailure(snap) and auth_reprobe_count < 2 and self.realNowMs() < busy_deadline) {
                 // Non-revoked auth failure (e.g. sibling-process bearer eviction
                 // on a 1-slot gateway): re-probe with the held device credential
                 // to distinguish transient bearer churn from real revocation.
-                reprobed_auth_failure = true;
+                auth_reprobe_count += 1;
                 service.retry(profile_id, self.nowMs()) catch {};
-                const probe_deadline = self.realNowMs() + @max(self.config.initial_connect_wait_ms, 1_500);
+                const probe_deadline = @min(busy_deadline, self.realNowMs() + @max(self.config.initial_connect_wait_ms, 1_500));
                 while (self.realNowMs() < probe_deadline) {
                     service.poll(self.nowMs()) catch {};
                     const post = service.snapshot(profile_id) orelse break;
@@ -1320,7 +1421,26 @@ pub const Router = struct {
                         return error.HostAccessRevoked;
                     }
                     if (post.execution_ready and post.failure == null) break;
-                    if (post.phase != .ready and post.phase != .connecting and post.phase != .handshaking) break;
+                    if (!isProfileConnecting(post)) break;
+                    std.Io.sleep(io, .fromMilliseconds(15), .awake) catch {};
+                }
+                continue;
+            }
+            if (isProfileConnecting(snap) and connecting_waits < 3 and self.config.initial_connect_wait_ms > 0 and self.realNowMs() < busy_deadline) {
+                // Wait boundedly when the runtime is actively connecting, handshaking,
+                // or completing an in-flight silent bearer re-mint (`phase=.ready`,
+                // `!execution_ready`, `failure=null`) rather than failing immediately.
+                connecting_waits += 1;
+                const connect_deadline = @min(busy_deadline, self.realNowMs() + @max(self.config.initial_connect_wait_ms, 1_500));
+                while (self.realNowMs() < connect_deadline) {
+                    service.poll(self.nowMs()) catch {};
+                    const post = service.snapshot(profile_id) orelse break;
+                    if (post.failure_reason != null and post.failure_reason.? == .device_credential_revoked) {
+                        self.markHostRevoked(profile_id);
+                        return error.HostAccessRevoked;
+                    }
+                    if (post.execution_ready and post.failure == null) break;
+                    if (!isProfileConnecting(post)) break;
                     std.Io.sleep(io, .fromMilliseconds(15), .awake) catch {};
                 }
                 continue;
@@ -1353,7 +1473,15 @@ pub const Router = struct {
                     continue;
                 },
                 error.UnknownRuntimeProfile => return error.UnknownHost,
-                error.RuntimeNotExecutionReady => return error.HostNotReady,
+                error.RuntimeNotExecutionReady => {
+                    if (not_ready_retries < 3 and self.config.initial_connect_wait_ms > 0 and self.realNowMs() < busy_deadline) {
+                        not_ready_retries += 1;
+                        std.Io.sleep(io, .fromMilliseconds(15), .awake) catch {};
+                        service.poll(self.nowMs()) catch {};
+                        continue;
+                    }
+                    return error.HostNotReady;
+                },
                 else => return error.HostOffline,
             };
             _ = self.dispatched_rpc_count.fetchAdd(1, .acq_rel);
@@ -1386,16 +1514,18 @@ pub const Router = struct {
                                     // `device_credential_revoked` from `/api/access/token`.
                                     if (stale_bearer_retries < 3 and self.realNowMs() < busy_deadline) {
                                         stale_bearer_retries += 1;
+                                        var retried_this_attempt = false;
                                         if (service.snapshot(profile_id)) |cur| {
                                             if (cur.failure_reason != null and cur.failure_reason.? == .device_credential_revoked) {
                                                 self.markHostRevoked(profile_id);
                                                 return error.HostAccessRevoked;
                                             }
-                                            if (cur.phase == .failed and cur.manual_retry_available) {
+                                            if (isRecoverableAuthFailure(cur)) {
+                                                retried_this_attempt = true;
                                                 service.retry(profile_id, self.nowMs()) catch {};
                                             }
                                         }
-                                        const remint_deadline = self.realNowMs() + @max(self.config.initial_connect_wait_ms, 1_500);
+                                        const remint_deadline = @min(busy_deadline, self.realNowMs() + @max(self.config.initial_connect_wait_ms, 1_500));
                                         while (self.realNowMs() < remint_deadline) {
                                             service.poll(self.nowMs()) catch {};
                                             const post = service.snapshot(profile_id) orelse break;
@@ -1404,13 +1534,15 @@ pub const Router = struct {
                                                 return error.HostAccessRevoked;
                                             }
                                             if (post.execution_ready and post.failure == null) break;
-                                            if (post.phase == .failed and post.manual_retry_available) {
+                                            if (!retried_this_attempt and isRecoverableAuthFailure(post)) {
                                                 // Second consecutive bearer 401 exhausted `recoverStaleBearer`;
                                                 // explicitly re-probe device auth to prove whether revoked.
+                                                retried_this_attempt = true;
                                                 service.retry(profile_id, self.nowMs()) catch break;
+                                                std.Io.sleep(io, .fromMilliseconds(15), .awake) catch {};
                                                 continue;
                                             }
-                                            if (post.phase != .ready and post.phase != .connecting and post.phase != .handshaking) break;
+                                            if (!isProfileConnecting(post)) break;
                                             std.Io.sleep(io, .fromMilliseconds(15), .awake) catch {};
                                         }
                                         if (service.snapshot(profile_id)) |post| {
@@ -1750,4 +1882,95 @@ test "remote hosts: validateHostReady reports actionable structured errors and n
     const e4 = (try validateHostReady(arena, id_changed)).?;
     try std.testing.expectEqual(ErrorCode.host_identity_changed, e4.code);
     try std.testing.expect(!e4.retryable);
+
+    const auth_retry = ResolvedHost{
+        .profile_id = "p5",
+        .runtime_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        .instance_id = null,
+        .label = "richetech",
+        .phase = "failed",
+        .ready = false,
+        .not_ready_reason = "authentication_retry_required",
+    };
+    const e5 = (try validateHostReady(arena, auth_retry)).?;
+    try std.testing.expectEqual(ErrorCode.host_not_ready, e5.code);
+    try std.testing.expectEqualStrings("authentication_retry_required", e5.reason.?);
+    try std.testing.expect(e5.retryable);
+}
+
+test "remote hosts: buildResolvedHost distinguishes failed auth retry from connecting" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var router = Router.init(std.testing.allocator, .{
+        .enabled_override = true,
+        .dependencies = .{ .durable_credentials = false },
+    });
+    defer router.deinit();
+
+    const failed_auth_snap = Service.Snapshot{
+        .profile_id = "prof-auth-fail",
+        .label = "richetech",
+        .transport = .direct_https,
+        .access = .paired_device,
+        .phase = .failed,
+        .failure = .authentication,
+        .retry_at_ms = null,
+        .failure_reason = .authentication_required,
+        .manual_retry_available = true,
+        .local_port = null,
+        .tunnel_lifecycle = .stopped,
+        .tunnel_pid = null,
+        .runtime = null,
+        .identity_pin_required = false,
+        .rpc_in_flight = false,
+        .last_heartbeat_ms = null,
+        .verified_runtime_matches_pin = true,
+        .execution_ready = false,
+        .device_credential_held = true,
+        .credential_hydration = .loaded,
+    };
+    try std.testing.expect(Router.isRecoverableAuthFailure(failed_auth_snap));
+    try std.testing.expect(!Router.isProfileConnecting(failed_auth_snap));
+    const resolved_failed = try router.buildResolvedHost(arena, failed_auth_snap);
+    try std.testing.expect(!resolved_failed.ready);
+    try std.testing.expect(!resolved_failed.access_revoked);
+    try std.testing.expectEqualStrings("failed", resolved_failed.phase);
+    try std.testing.expectEqualStrings("authentication_retry_required", resolved_failed.not_ready_reason.?);
+
+    var revoked_snap = failed_auth_snap;
+    revoked_snap.failure_reason = .device_credential_revoked;
+    try std.testing.expect(!Router.isRecoverableAuthFailure(revoked_snap));
+
+    var session_auth_snap = failed_auth_snap;
+    session_auth_snap.access = .connect;
+    session_auth_snap.failure_reason = .session_authentication_required;
+    try std.testing.expect(!Router.isRecoverableAuthFailure(session_auth_snap));
+
+    const reminting_snap = Service.Snapshot{
+        .profile_id = "prof-remint",
+        .label = "richetech",
+        .transport = .direct_https,
+        .access = .paired_device,
+        .phase = .ready,
+        .failure = null,
+        .retry_at_ms = null,
+        .failure_reason = null,
+        .local_port = null,
+        .tunnel_lifecycle = .stopped,
+        .tunnel_pid = null,
+        .runtime = null,
+        .identity_pin_required = false,
+        .rpc_in_flight = false,
+        .last_heartbeat_ms = null,
+        .verified_runtime_matches_pin = true,
+        .execution_ready = false,
+        .device_credential_held = true,
+        .credential_hydration = .loaded,
+    };
+    try std.testing.expect(Router.isProfileConnecting(reminting_snap));
+    const resolved_remint = try router.buildResolvedHost(arena, reminting_snap);
+    try std.testing.expect(!resolved_remint.ready);
+    try std.testing.expectEqualStrings("connecting", resolved_remint.not_ready_reason.?);
 }

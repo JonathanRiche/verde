@@ -185,6 +185,9 @@ const GatewayBridge = struct {
     drop_next_turn_start_response: std.atomic.Value(bool) = .init(false),
     strip_new_capabilities: std.atomic.Value(bool) = .init(false),
     evict_bearer_once_on_rpc: std.atomic.Value(bool) = .init(false),
+    evict_bearer_rpc_remaining: std.atomic.Value(u32) = .init(0),
+    access_delay_ms: std.atomic.Value(u32) = .init(0),
+    rpc_delay_ms: std.atomic.Value(u32) = .init(0),
     return_403_on_scope_denial: std.atomic.Value(bool) = .init(false),
     override_runtime_id: ?[]const u8 = null,
     override_instance_id: ?[]const u8 = null,
@@ -352,6 +355,8 @@ const GatewayBridge = struct {
     ) pair_client.Error![]u8 {
         const self: *GatewayBridge = @ptrCast(@alignCast(raw_ctx.?));
         if (self.offline.load(.acquire)) return error.NetworkUnavailable;
+        const delay_ms = self.access_delay_ms.load(.acquire);
+        if (delay_ms > 0) self.io.sleep(.fromMilliseconds(delay_ms), .awake) catch {};
         if (std.mem.eql(u8, path, access_protocol.HTTP_PAIR_EXCHANGE_PATH)) {
             var arena_state = std.heap.ArenaAllocator.init(allocator);
             defer arena_state.deinit();
@@ -472,6 +477,8 @@ const GatewayBridge = struct {
     ) connection.TransportError![]u8 {
         const self: *GatewayBridge = @ptrCast(@alignCast(raw_ctx.?));
         if (self.offline.load(.acquire)) return error.NetworkUnavailable;
+        const delay_ms = self.rpc_delay_ms.load(.acquire);
+        if (delay_ms > 0) self.io.sleep(.fromMilliseconds(delay_ms), .awake) catch {};
 
         var arena_state = std.heap.ArenaAllocator.init(allocator);
         defer arena_state.deinit();
@@ -482,6 +489,13 @@ const GatewayBridge = struct {
         // bearer slot on an older 1-slot gateway right before a foreground RPC.
         if (self.evict_bearer_once_on_rpc.swap(false, .acq_rel)) {
             return error.AuthenticationRequired;
+        }
+        while (true) {
+            const rem = self.evict_bearer_rpc_remaining.load(.acquire);
+            if (rem == 0) break;
+            if (self.evict_bearer_rpc_remaining.cmpxchgWeak(rem, rem - 1, .acq_rel, .acquire) == null) {
+                return error.AuthenticationRequired;
+            }
         }
         const now_mono = gateway_auth.nowMillis(self.io);
         const claims = (self.pair_creds.validateAccessToken(self.io, bearer, now_mono) catch return error.AuthenticationRequired) orelse return error.AuthenticationRequired;
@@ -1955,6 +1969,157 @@ pub fn run(
                 .local_thread_id = "thread-b-read",
             }, cmp_token);
             if (p5_read.is_error) return error.P5BearerEvictionFalseRevocation;
+
+            // P6: Post-restart `open_chat` -> 15s heartbeat + multi-eviction bearer churn ->
+            // `send_chat_message` + `list_hosts` + `list_workspaces` + `list_chat_threads` regression.
+            // Reproduces a sibling local process evicting verde-daemon's bearer across the 15s
+            // heartbeat boundary (triggering mid-remint `!execution_ready` AND exhausting the 1-shot
+            // `recoverStaleBearer` into `phase=failed, failure=authentication, reason=authentication_required`).
+            // Neither `send_chat_message` nor subsequent read-only listings may wedge in `host_not_ready` / `connecting`!
+            {
+                const p6_open = try callMcpTool(arena, io, "open_chat", .{
+                    .host = "richetech",
+                    .workspace_id = "ws-b",
+                    .provider = "codex",
+                    .title = "P6 Regression Thread",
+                }, cmp_token);
+                if (p6_open.is_error) return error.P6OpenChatFailed;
+                const p6_thread_id = jsonStr(jsonObjField(p6_open.payload, "local_thread_id")) orelse return error.P6MissingThreadId;
+
+                // P6a: Advance clock past HEARTBEAT_INTERVAL_MS (15s) with realistic Tailscale-like
+                // RPC/mint latency (30ms/60ms) and inject a bearer eviction right before
+                // `send_chat_message`. `listPairedHostsAlloc` starts an async heartbeat that returns
+                // 401 while `rawCallServiceLocked` hits `RuntimeRpcBusy`, triggering `recoverStaleBearer`
+                // (`phase=.ready, execution_ready=false, failure=null`) mid-call!
+                bridge.rpc_delay_ms.store(30, .release);
+                bridge.access_delay_ms.store(60, .release);
+                defer {
+                    bridge.rpc_delay_ms.store(0, .release);
+                    bridge.access_delay_ms.store(0, .release);
+                    bridge.evict_bearer_rpc_remaining.store(0, .release);
+                }
+                clock.advance(16_000);
+                bridge.evict_bearer_rpc_remaining.store(1, .release);
+                const p6_turn_1 = "remote-it-p6-send-1";
+                const p6_send_1 = try callMcpTool(arena, io, "send_chat_message", .{
+                    .host = "richetech",
+                    .workspace_id = "ws-b",
+                    .local_thread_id = p6_thread_id,
+                    .parent_thread_id = cmp_thread,
+                    .turn_id = p6_turn_1,
+                    .prompt = "p6 post-open send across heartbeat eviction",
+                }, cmp_token);
+                if (p6_send_1.is_error) {
+                    std.debug.print("P6a send_chat_message failed: code={s} body={s}\n", .{
+                        errorCodeOf(p6_send_1) orelse "none",
+                        p6_send_1.raw_text,
+                    });
+                    return error.P6SendAfterOpenFailed;
+                }
+                try waitTurnTerminalOnClient(io, &client_b, p6_turn_1);
+
+                // P6b: Drive the runtime entry all the way into terminal `phase=failed,
+                // failure=authentication, reason=authentication_required` (exhausting the 1-shot
+                // `recoverStaleBearer` via sustained bearer 401s), confirm `list_hosts` does NOT
+                // mislabel that failed lane as `"connecting"`, then clear the fault and verify
+                // `list_workspaces`, `list_chat_threads`, `list_hosts`, and `send_chat_message`
+                // ALL auto-recover cleanly without wedging in `host_not_ready` / `connecting`!
+                bridge.rpc_delay_ms.store(0, .release);
+                bridge.access_delay_ms.store(0, .release);
+                bridge.evict_bearer_rpc_remaining.store(20, .release);
+                var saw_failed_phase = false;
+                var failed_reason_str: []const u8 = "";
+                var wedge_attempts: usize = 0;
+                while (wedge_attempts < 8) : (wedge_attempts += 1) {
+                    clock.advance(16_000);
+                    const lh = try callMcpTool(arena, io, "list_hosts", EMPTY_OBJ, cmp_token);
+                    if (!lh.is_error) {
+                        if (jsonObjField(lh.payload, "hosts")) |hosts_val| {
+                            if (hosts_val == .array) {
+                                for (hosts_val.array.items) |h| {
+                                    if (std.mem.eql(u8, jsonStr(jsonObjField(h, "label")) orelse "", "richetech")) {
+                                        const ph = jsonStr(jsonObjField(h, "phase")) orelse "";
+                                        const ready = jsonBool(jsonObjField(h, "ready")) orelse false;
+                                        if (std.mem.eql(u8, ph, "failed") and !ready) {
+                                            saw_failed_phase = true;
+                                            failed_reason_str = jsonStr(jsonObjField(h, "failure")) orelse "";
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (saw_failed_phase) break;
+                    try io.sleep(.fromMilliseconds(30), .awake);
+                }
+                if (!saw_failed_phase) return error.P6DidNotEnterFailedPhase;
+                if (std.mem.eql(u8, failed_reason_str, "connecting")) {
+                    std.debug.print("P6b failed lane falsely reported failure=connecting\n", .{});
+                    return error.P6FailedLaneMislabeledConnecting;
+                }
+                if (!std.mem.eql(u8, failed_reason_str, "authentication_retry_required")) {
+                    std.debug.print("P6b unexpected failure label on failed auth lane: {s}\n", .{failed_reason_str});
+                    return error.P6UnexpectedAuthFailureReason;
+                }
+
+                // Fault clears (sibling finished heartbeating); advance past auth re-probe cooldown.
+                bridge.evict_bearer_rpc_remaining.store(0, .release);
+                clock.advance(5_000);
+
+                // First call directly to `list_workspaces` (before `list_hosts`) MUST auto-recover!
+                const p6_ws = try callMcpTool(arena, io, "list_workspaces", .{ .host = "richetech" }, cmp_token);
+                if (p6_ws.is_error) {
+                    std.debug.print("P6b list_workspaces after wedge failed: code={s} body={s}\n", .{
+                        errorCodeOf(p6_ws) orelse "none",
+                        p6_ws.raw_text,
+                    });
+                    return error.P6ListWorkspacesAfterWedgeFailed;
+                }
+                const p6_hosts = try callMcpTool(arena, io, "list_hosts", EMPTY_OBJ, cmp_token);
+                if (p6_hosts.is_error) return error.P6ListHostsAfterWedgeFailed;
+                var recovered_ready = false;
+                if (jsonObjField(p6_hosts.payload, "hosts")) |hosts_val| {
+                    if (hosts_val == .array) {
+                        for (hosts_val.array.items) |h| {
+                            if (std.mem.eql(u8, jsonStr(jsonObjField(h, "label")) orelse "", "richetech")) {
+                                if (std.mem.eql(u8, jsonStr(jsonObjField(h, "phase")) orelse "", "ready") and (jsonBool(jsonObjField(h, "ready")) orelse false)) {
+                                    recovered_ready = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!recovered_ready) return error.P6HostNotReadyAfterRecovery;
+                const p6_threads = try callMcpTool(arena, io, "list_chat_threads", .{
+                    .host = "richetech",
+                    .workspace_id = "ws-b",
+                }, cmp_token);
+                if (p6_threads.is_error) {
+                    std.debug.print("P6b list_chat_threads after wedge failed: code={s} body={s}\n", .{
+                        errorCodeOf(p6_threads) orelse "none",
+                        p6_threads.raw_text,
+                    });
+                    return error.P6ListThreadsAfterWedgeFailed;
+                }
+                const p6_turn_2 = "remote-it-p6-send-2";
+                const p6_send_2 = try callMcpTool(arena, io, "send_chat_message", .{
+                    .host = "richetech",
+                    .workspace_id = "ws-b",
+                    .local_thread_id = p6_thread_id,
+                    .parent_thread_id = cmp_thread,
+                    .turn_id = p6_turn_2,
+                    .prompt = "p6 follow-up send after wedge recovery",
+                }, cmp_token);
+                if (p6_send_2.is_error) {
+                    std.debug.print("P6b send_chat_message after wedge failed: code={s} body={s}\n", .{
+                        errorCodeOf(p6_send_2) orelse "none",
+                        p6_send_2.raw_text,
+                    });
+                    return error.P6SendAfterWedgeFailed;
+                }
+                try waitTurnTerminalOnClient(io, &client_b, p6_turn_2);
+                std.debug.print("remote_hosts_it: PASS P6 (open_chat + heartbeat/multi-eviction send_chat_message & wedged auth auto-recovery)\n", .{});
+            }
 
             // P4a: Intentional revocation of A's peer device on B sticks!
             const rev_peer = try client_b.call(access_protocol.METHOD_DAEMON_DEVICE_REVOKE, access_protocol.DeviceRevokeRequest{

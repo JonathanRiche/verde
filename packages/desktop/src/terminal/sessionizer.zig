@@ -17208,7 +17208,7 @@ fn mapRemoteCallError(
         error.HostNotReady => .{
             .code = .host_not_ready,
             .message = try std.fmt.allocPrint(arena, "Host \"{s}\" is not ready yet.", .{host_label}),
-            .retryable = false,
+            .retryable = true,
             .reason = "connecting",
         },
         error.UnknownHost => .{
