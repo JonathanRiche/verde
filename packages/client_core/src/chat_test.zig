@@ -361,6 +361,91 @@ test "a tail cancelled by backgrounding is not a thread error and resumes at its
     try expect(p.uint(p.get(try f.params("chat.turn.tail"), "after_seq")).? == 1);
 }
 
+/// The newest page as the host lists it after a turn committed while the phone was away.
+fn awayPage(f: *Fixture) !void {
+    try f.reply("chat.message.list", .{ .messages = .{
+        .{ .sort_index = 44, .message_id = "old-44", .role = "system", .author = "Fixture", .body = "History 44" },
+        .{ .sort_index = 45, .message_id = "away-user", .role = "user", .author = "You", .body = "Ping from the desktop" },
+        .{ .sort_index = 46, .message_id = "away-reply", .role = "assistant", .author = "Companion", .body = "Reply while away" },
+    }, .next_cursor = "b:5", .store_revision = 9 });
+}
+fn countBody(f: *Fixture, body: []const u8) !usize {
+    var n: usize = 0;
+    for (p.rows(p.get(p.get(try f.query("thread"), "data"), "rows"))) |row| {
+        if (std.mem.eql(u8, body, p.s(row, "body"))) n += 1;
+    }
+    return n;
+}
+
+test "a focused chat re-reads its newest page after reconnecting from background, once" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    try f.draft("keep me");
+    // A whole turn starts and commits while the phone is away: no running turn is ever synced.
+    _ = try f.event("background", .{});
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        tx.state.lifecycle = .foreground;
+        try rpc.attachBearer(&tx, "fixture-token", "0123456789abcdef0123456789abcdef", "fixture-pin");
+        tx.state.rpc.phase = .ready;
+        _ = try tx.commit(&f.host, f.a());
+    }
+    f.now += 1000;
+    _ = try f.event("foreground", .{});
+    try expect(p.get(try f.params("chat.message.list"), "cursor") == .null);
+    try awayPage(&f);
+    try expect(try countBody(&f, "Reply while away") == 1);
+    // Earlier rows stay, and the row both pages carry shows once.
+    try expect(try countBody(&f, "History 5") == 1);
+    try expect(try countBody(&f, "History 44") == 1);
+    try eql("keep me", p.s(p.get(p.get(try f.query("composer"), "data"), "draft"), "text"));
+    // Settled: nothing re-reads until the next resume.
+    try std.testing.expectError(error.MissingRequest, f.find("chat.message.list"));
+}
+
+test "a focused chat re-reads its newest page when returning inside the background hold" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        tx.state.auth_state = "paired";
+        _ = try tx.commit(&f.host, f.a());
+    }
+    const generation = f.host.state.generation;
+    _ = try f.event("background", .{});
+    try expect(@import("link.zig").holding(&f.host.state));
+    f.now += 5000;
+    _ = try f.event("foreground", .{});
+    // Same connection, no reconnect: the warm return still catches up.
+    try expect(f.host.state.generation == generation);
+    try expect(p.get(try f.params("chat.message.list"), "cursor") == .null);
+    try awayPage(&f);
+    try expect(try countBody(&f, "Reply while away") == 1);
+}
+
+test "a chat the user left is not re-read on resume" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    _ = try f.event("focus", .{ .intent_id = "leave", .workspace_id = @as(?[]const u8, null), .thread_id = @as(?[]const u8, null), .terminal_id = @as(?[]const u8, null) });
+    _ = try f.event("background", .{});
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        tx.state.lifecycle = .foreground;
+        try rpc.attachBearer(&tx, "fixture-token", "0123456789abcdef0123456789abcdef", "fixture-pin");
+        tx.state.rpc.phase = .ready;
+        _ = try tx.commit(&f.host, f.a());
+    }
+    f.now += 1000;
+    _ = try f.event("foreground", .{});
+    try std.testing.expectError(error.MissingRequest, f.find("chat.message.list"));
+}
+
 test "chat scopes deny sends locally and draft writes remain ordered" {
     var f = try Fixture.init();
     defer f.deinit();
