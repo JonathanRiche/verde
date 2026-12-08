@@ -68,28 +68,75 @@ pub fn height(kind: Kind) f32 {
 // ---- building ---------------------------------------------------------------------
 
 /// Message index whose row a timed item follows: the last message updated
-/// at or before `time` (rows without a time take their predecessor's), the
-/// first row for anything older, the last for anything newer or untimed.
+/// at or before `time` (untimed non-user rows inside that same turn take
+/// their predecessor's time, but untimed user prompts never pull older items
+/// across a new turn boundary), the first row for anything older, the last
+/// for anything newer or untimed.
 pub fn anchorForTime(messages: anytype, time: i64) usize {
     if (messages.len == 0) return 0;
     if (time <= 0) return messages.len - 1;
     var anchor: ?usize = null;
     var any_time = false;
+    var can_extend_untimed = false;
     for (messages, 0..) |message, index| {
         const at = message.updated_at_ms orelse {
-            if (anchor != null and anchor.? + 1 == index) anchor = index;
+            if (message.role == .user) {
+                // A fresh user prompt starts a new turn; never drag older
+                // timed cards past it while its timestamp is pending.
+                can_extend_untimed = false;
+            } else if (can_extend_untimed and anchor != null and anchor.? + 1 == index) {
+                anchor = index;
+            }
             continue;
         };
         any_time = true;
-        if (at <= time) anchor = index else break;
+        if (at <= time) {
+            anchor = index;
+            can_extend_untimed = true;
+        } else {
+            break;
+        }
     }
     if (!any_time) return messages.len - 1;
     return anchor orelse 0;
 }
 
+fn openChatAnchor(messages: anytype, thread_id: []const u8) ?usize {
+    if (thread_id.len == 0) return null;
+    for (messages, 0..) |message, index| {
+        const failed = if (message.tool_call_status) |status| status == .failed else false;
+        if (composer_mentions.openChatMatchesThread(message.role == .system, message.author, message.body, failed, thread_id)) {
+            return index;
+        }
+    }
+    return null;
+}
+
+fn firstTimedMessageMs(messages: anytype) ?i64 {
+    for (messages) |message| {
+        if (message.updated_at_ms) |at| return at;
+    }
+    return null;
+}
+
 /// Every inline item for a companion's thread, ordered by anchor then time.
 pub fn buildExtras(
     messages: anytype,
+    companion_id: []const u8,
+    companion_thread_id: []const u8,
+    crew: []const composer_mentions.CrewEntry,
+    cards: []const composer_mentions.Card,
+    out: *[MAX_EXTRAS]Extra,
+) usize {
+    return buildExtrasWithOffset(messages, 0, companion_id, companion_thread_id, crew, cards, out);
+}
+
+/// Like `buildExtras`, also accounting for unloaded older history pages
+/// (`persisted_message_offset > 0`) so crew cards created in older unloaded
+/// turns stay on their own page instead of jumping onto a newer turn.
+pub fn buildExtrasWithOffset(
+    messages: anytype,
+    persisted_message_offset: usize,
     companion_id: []const u8,
     companion_thread_id: []const u8,
     crew: []const composer_mentions.CrewEntry,
@@ -113,6 +160,7 @@ pub fn buildExtras(
         out[count] = .{ .anchor = index, .kind = if (remembered) .remembered else .self_tool, .time = message.updated_at_ms orelse 0, .ref = index };
         count += 1;
     }
+    const first_timed_ms = firstTimedMessageMs(messages);
     for (crew, 0..) |*entry, index| {
         if (count == out.len) break;
         if (!entry.companion_id.eql(companion_id)) continue;
@@ -120,7 +168,19 @@ pub fn buildExtras(
         // the conversation tail when their original timestamps are unknown.
         if (entry.attention == .done or entry.attention == .idle) continue;
         const time = composer_mentions.crewStartedAt(entry);
-        out[count] = .{ .anchor = anchorForTime(messages, time), .kind = .crew, .time = time, .ref = index };
+        const anchor = if (openChatAnchor(messages, entry.thread_id.slice())) |tool_anchor|
+            tool_anchor
+        else blk: {
+            // Older unloaded history owns crew chats created before this page;
+            // keep them in Needs you / Crew until the user pages back to them.
+            if (persisted_message_offset > 0 and time > 0) {
+                if (first_timed_ms) |first_ms| {
+                    if (time < first_ms) continue;
+                }
+            }
+            break :blk anchorForTime(messages, time);
+        };
+        out[count] = .{ .anchor = anchor, .kind = .crew, .time = time, .ref = index };
         count += 1;
     }
     for (cards, 0..) |*card, index| {
@@ -159,6 +219,8 @@ pub fn blockHeight(extras: []const Extra, start: usize, end: usize) f32 {
 const Cache = struct {
     thread: usize = 0,
     messages_len: usize = 0,
+    messages_sig: u64 = 0,
+    persisted_offset: usize = 0,
     revision: u64 = std.math.maxInt(u64),
     companion_index: usize = 0,
     extras: [MAX_EXTRAS]Extra = undefined,
@@ -168,6 +230,19 @@ const Cache = struct {
 };
 
 var cache: Cache = .{};
+
+fn messagesSignature(messages: []const chat_types.ChatMessage) u64 {
+    var hasher = std.hash.Wyhash.init(0x7A1E_51A9);
+    for (messages) |message| {
+        const role_tag: u8 = @intFromEnum(message.role);
+        const status_tag: u8 = if (message.tool_call_status) |status| @intFromEnum(status) + 1 else 0;
+        const has_time: u8 = @intFromBool(message.updated_at_ms != null);
+        const ts: i64 = message.updated_at_ms orelse 0;
+        hasher.update(&.{ role_tag, status_tag, has_time });
+        hasher.update(std.mem.asBytes(&ts));
+    }
+    return hasher.final();
+}
 
 /// The companion whose own thread `thread` is, if any.
 pub fn companionForThread(state: *runtime.AppState, thread: *const chat_types.ChatThread) ?usize {
@@ -185,18 +260,35 @@ pub fn refreshData(state: *runtime.AppState, thread: *const chat_types.ChatThrea
 }
 
 /// Items for the current thread when it is a companion's thread (cached per
-/// thread, message count and data revision). Empty otherwise.
+/// thread, message content/timestamps, paging offset and data revision).
 pub fn extrasFor(state: *runtime.AppState, thread: *const chat_types.ChatThread) []const Extra {
     const index = companionForThread(state, thread) orelse return &.{};
     const companion = &state.companion_roster.entries[index];
     const key_thread = @intFromPtr(thread);
     const revision = composer_mentions.extrasRevision();
-    if (cache.thread != key_thread or cache.messages_len != thread.messages.items.len or cache.revision != revision or cache.companion_index != index) {
+    const messages_sig = messagesSignature(thread.messages.items);
+    if (cache.thread != key_thread or
+        cache.messages_len != thread.messages.items.len or
+        cache.messages_sig != messages_sig or
+        cache.persisted_offset != thread.persisted_message_offset or
+        cache.revision != revision or
+        cache.companion_index != index)
+    {
         cache.thread = key_thread;
         cache.messages_len = thread.messages.items.len;
+        cache.messages_sig = messages_sig;
+        cache.persisted_offset = thread.persisted_message_offset;
         cache.revision = revision;
         cache.companion_index = index;
-        cache.count = buildExtras(thread.messages.items, companion.id.slice(), companion.thread_id.slice(), composer_mentions.crewEntries(), composer_mentions.cards(), &cache.extras);
+        cache.count = buildExtrasWithOffset(
+            thread.messages.items,
+            thread.persisted_message_offset,
+            companion.id.slice(),
+            companion.thread_id.slice(),
+            composer_mentions.crewEntries(),
+            composer_mentions.cards(),
+            &cache.extras,
+        );
         // Only items inside the committed rows shape their layout; trailing
         // ones (after the newest row) are laid out below it, see `trailingStart`.
         var hasher = std.hash.Wyhash.init(0x51C0_77E5);
@@ -1444,4 +1536,158 @@ test "companion change detail: an older daemon (method_not_found) shows the lega
     // Escape again leaves the chips for the composer.
     try testing.expect(companion_chat_bits.handleKeyDown(&state, &escape));
     try testing.expect(companion_chat_bits.keyboardFocus() == null);
+}
+
+test "old blocked crew cards stay on their historical turns across fresh prompts, send failures, live updates, and daemon restart" {
+    composer_mentions.reset();
+    defer composer_mentions.reset();
+    const t_turn1_user: i64 = 1_796_700_000_000;
+    const t_turn1_reply: i64 = 1_796_700_002_000;
+    const t_turn2_user: i64 = 1_796_710_000_000;
+    const t_turn2_reply: i64 = 1_796_710_002_000;
+    const t_restart: i64 = 1_796_763_500_000;
+    const t_fresh_1: i64 = 1_796_763_600_000;
+    const t_fail: i64 = 1_796_763_605_000;
+    const t_fresh_2: i64 = 1_796_763_610_000;
+    const t_new_crew: i64 = 1_796_763_620_000;
+
+    // Reproduce the exact post-restart sequence: two historical turns, then
+    // fresh user prompt + CodexRpcFailed + second fresh user prompt while
+    // those fresh rows are still untimed in-memory (pre-reload).
+    const untimed_tail = [_]TestMessage{
+        .{ .role = .user, .author = "You", .body = "Fix mobile companion and Android", .updated_at_ms = t_turn1_user },
+        .{ .role = .system, .author = "verde · open_chat", .body = "{\"title\":\"RELEASE BLOCKER\"}\n{\"local_thread_id\":\"cli-thread-1796700001000-aaaaaaaa\"}", .updated_at_ms = t_turn1_user + 1000 },
+        .{ .role = .assistant, .author = "Juniper", .body = "Started mobile and Android crew chats.", .updated_at_ms = t_turn1_reply },
+        .{ .role = .user, .author = "You", .body = "Checkpoint and run desktop UX plan", .updated_at_ms = t_turn2_user },
+        .{ .role = .assistant, .author = "Juniper", .body = "Started desktop UX crew chat.", .updated_at_ms = t_turn2_reply },
+        .{ .role = .user, .author = "You", .body = "Looks like its restarted", .updated_at_ms = null },
+        .{ .role = .system, .author = "System", .body = "CodexRpcFailed", .updated_at_ms = null },
+        .{ .role = .user, .author = "You", .body = "looks likes its been restarted", .updated_at_ms = null },
+    };
+    // Three old blocked crew chats whose updated_at_ms jumped to daemon restart:
+    //  - c1 has an open_chat row in the transcript and created_at_ms from the new daemon,
+    //  - c2 omits created_at_ms (older daemon) and relies on its minted thread id timestamp,
+    //  - c3 has created_at_ms after turn 2's reply (so it used to slide past untimed prompts).
+    composer_mentions.applyCrewJson(testing.allocator,
+        \\{"crew":[
+        \\ {"companion_id":"cmp_j","workspace_id":"ws","thread_id":"cli-thread-1796700001000-aaaaaaaa","title":"RELEASE BLOCKER: mobile companion stuck","attention":"blocked","created_at_ms":1796700001000,"updated_at_ms":1796763500000},
+        \\ {"companion_id":"cmp_j","workspace_id":"ws","thread_id":"cli-thread-1796700001500-bbbbbbbb","title":"Android: full-size companion","attention":"blocked","updated_at_ms":1796763500000},
+        \\ {"companion_id":"cmp_j","workspace_id":"ws","thread_id":"legacy-crew-3","title":"Checkpoint finished Verde work","attention":"blocked","created_at_ms":1796710002500,"updated_at_ms":1796763500000}
+        \\]}
+    );
+    composer_mentions.applyCardsJson(testing.allocator,
+        \\{"cards":[
+        \\ {"kind":"blocked","id":"b1","companion_id":"cmp_j","workspace_id":"ws","thread_id":"cli-thread-1796700001000-aaaaaaaa","title":"RELEASE BLOCKER","summary":"usage limit","created_at_ms":1796763500000},
+        \\ {"kind":"blocked","id":"b2","companion_id":"cmp_j","workspace_id":"ws","thread_id":"cli-thread-1796700001500-bbbbbbbb","title":"Android","summary":"usage limit","created_at_ms":1796763500000},
+        \\ {"kind":"blocked","id":"b3","companion_id":"cmp_j","workspace_id":"ws","thread_id":"legacy-crew-3","title":"Checkpoint","summary":"usage limit","created_at_ms":1796763500000}
+        \\]}
+    );
+
+    var out: [MAX_EXTRAS]Extra = undefined;
+    const count = buildExtras(&untimed_tail, "cmp_j", "thr_j", composer_mentions.crewEntries(), composer_mentions.cards(), &out);
+    try testing.expectEqual(@as(usize, 3), count);
+    // All 3 old blocked crew cards remain at their historical turns (indices 1, 1, 4),
+    // never dragged across the fresh user prompts into trailingStart (index 7).
+    try testing.expectEqual(@as(usize, 1), out[0].anchor);
+    try testing.expectEqual(@as(usize, 1), out[1].anchor);
+    try testing.expectEqual(@as(usize, 4), out[2].anchor);
+    for (out[0..count]) |extra| {
+        try testing.expect(extra.anchor < 5);
+        try testing.expect(extra.anchor < trailingStart(untimed_tail.len));
+    }
+    try testing.expectEqual(@as(f32, 0.0), blockHeight(out[0..count], trailingStart(untimed_tail.len), std.math.maxInt(usize)));
+    // Needs you still carries all 3 blocked cards for direct action.
+    try testing.expectEqual(@as(usize, 3), composer_mentions.cards().len);
+
+    // After reload (fresh prompts + CodexRpcFailed have timestamps) AND a live
+    // status update plus a genuine NEW crew chat opened during the fresh prompt:
+    const reloaded = [_]TestMessage{
+        untimed_tail[0],
+        untimed_tail[1],
+        untimed_tail[2],
+        untimed_tail[3],
+        untimed_tail[4],
+        .{ .role = .user, .author = "You", .body = "Looks like its restarted", .updated_at_ms = t_fresh_1 },
+        .{ .role = .system, .author = "System", .body = "CodexRpcFailed", .updated_at_ms = t_fail },
+        .{ .role = .user, .author = "You", .body = "looks likes its been restarted", .updated_at_ms = t_fresh_2 },
+    };
+    _ = t_restart;
+    composer_mentions.applyCrewJson(testing.allocator,
+        \\{"crew":[
+        \\ {"companion_id":"cmp_j","workspace_id":"ws","thread_id":"cli-thread-1796700001000-aaaaaaaa","title":"RELEASE BLOCKER: mobile companion stuck","attention":"blocked","created_at_ms":1796700001000,"updated_at_ms":1796763625000},
+        \\ {"companion_id":"cmp_j","workspace_id":"ws","thread_id":"cli-thread-1796700001500-bbbbbbbb","title":"Android: full-size companion","attention":"blocked","updated_at_ms":1796763625000},
+        \\ {"companion_id":"cmp_j","workspace_id":"ws","thread_id":"legacy-crew-3","title":"Checkpoint finished Verde work","attention":"blocked","created_at_ms":1796710002500,"updated_at_ms":1796763625000},
+        \\ {"companion_id":"cmp_j","workspace_id":"ws","thread_id":"cli-thread-1796763620000-cccccccc","title":"Resume interrupted crew","attention":"running","created_at_ms":1796763620000,"updated_at_ms":1796763620000}
+        \\]}
+    );
+    _ = t_new_crew;
+    const with_new = buildExtras(&reloaded, "cmp_j", "thr_j", composer_mentions.crewEntries(), composer_mentions.cards(), &out);
+    try testing.expectEqual(@as(usize, 4), with_new);
+    try testing.expectEqual(@as(usize, 1), out[0].anchor);
+    try testing.expectEqual(@as(usize, 1), out[1].anchor);
+    try testing.expectEqual(@as(usize, 4), out[2].anchor);
+    // Only the genuine new crew chat anchors at the fresh user prompt (trailing).
+    try testing.expectEqual(trailingStart(reloaded.len), out[3].anchor);
+    try testing.expectEqual(@as(usize, 3), out[3].ref);
+    try testing.expect(blockHeight(out[0..with_new], trailingStart(reloaded.len), std.math.maxInt(usize)) > 0.0);
+}
+
+test "companion transcript cache invalidates on in-place timestamp reload and respects unloaded history pages" {
+    const storage_mod = @import("../state/storage.zig");
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try r10State(allocator, &storage);
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    composer_mentions.reset();
+    defer composer_mentions.reset();
+    for (state.project_controller.projects.items) |*project| project.deinit(allocator);
+    state.project_controller.projects.clearRetainingCapacity();
+    try state.project_controller.projects.append(allocator, try runtime.Project.init(allocator, companion_roster.HOME_WORKSPACE_ID, "Companions", "/tmp/companions", 0));
+    state.project_controller.selected_index = 0;
+    const thread = state.currentThreadMutable();
+    const roster = &state.companion_roster;
+    roster.loaded = true;
+    roster.count = 1;
+    roster.entries[0].id.set("cmp_j");
+    roster.entries[0].name.set("Juniper");
+    roster.entries[0].home_workspace_id.set(companion_roster.HOME_WORKSPACE_ID);
+    roster.entries[0].thread_id.set(thread.local_thread_id);
+
+    // Local appendMessageToThread stamps fresh user/system messages automatically.
+    try state.appendProjectedMessageToThread(thread, .user, "You", "Old prompt", null, &.{});
+    thread.messages.items[0].updated_at_ms = 1_796_700_000_000;
+    try state.appendProjectedMessageToThread(thread, .assistant, "Juniper", "Old reply", null, &.{});
+    thread.messages.items[1].updated_at_ms = 1_796_700_001_000;
+    try state.appendMessageToThread(thread, .user, "You", "looks likes its been restarted", null, &.{});
+    try testing.expect(thread.messages.items[2].updated_at_ms != null);
+
+    composer_mentions.applyCrewJson(allocator,
+        \\{"crew":[{"companion_id":"cmp_j","workspace_id":"ws","thread_id":"cli-thread-1796700000500-aaaaaaaa","title":"Old blocked","attention":"blocked","created_at_ms":1796700000500,"updated_at_ms":1796763500000}]}
+    );
+    // Anchored at turn 0, NOT trailing after the fresh user prompt.
+    var extras = extrasFor(&state, thread);
+    try testing.expectEqual(@as(usize, 1), extras.len);
+    try testing.expectEqual(@as(usize, 0), extras[0].anchor);
+    try testing.expectEqual(@as(f32, 0.0), trailingHeight(&state, thread));
+
+    // In-place timestamp update (same messages.len) invalidates the cache.
+    thread.messages.items[0].updated_at_ms = 1_796_750_000_000;
+    thread.messages.items[1].updated_at_ms = 1_796_750_001_000;
+    thread.persisted_message_offset = 10;
+    extras = extrasFor(&state, thread);
+    // Older unloaded history owns the crew card from 1796700000500; hidden on this newer page.
+    try testing.expectEqual(@as(usize, 0), extras.len);
+    // Once the user pages all history in, the card appears again at its historical anchor.
+    thread.persisted_message_offset = 0;
+    extras = extrasFor(&state, thread);
+    try testing.expectEqual(@as(usize, 1), extras.len);
+    try testing.expectEqual(@as(usize, 0), extras[0].anchor);
 }

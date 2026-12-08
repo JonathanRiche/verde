@@ -99,6 +99,7 @@ pub const CrewEntry = struct {
     title: []const u8,
     status: []const u8,
     attention: []const u8,
+    created_at_ms: i64 = 0,
     updated_at_ms: i64,
     /// Present only for remote crew chats (absent for local rows).
     runtime_id: ?[]const u8 = null,
@@ -123,6 +124,10 @@ pub const CrewEntry = struct {
         try s.write(self.status);
         try s.objectField("attention");
         try s.write(self.attention);
+        if (self.created_at_ms > 0) {
+            try s.objectField("created_at_ms");
+            try s.write(self.created_at_ms);
+        }
         try s.objectField("updated_at_ms");
         try s.write(self.updated_at_ms);
         if (self.runtime_id) |rid| {
@@ -159,7 +164,11 @@ pub fn crewList(conn: zqlite.Conn, arena: std.mem.Allocator, approvals: []const 
         \\select c.id, l.workspace_id, l.local_thread_id, coalesce(t.title,''),
         \\ (select k.status from chat_tasks k where k.workspace_id=l.workspace_id and k.local_thread_id=l.local_thread_id order by k.created_at_ms desc, k.rowid desc limit 1),
         \\ (select k.summary from chat_tasks k where k.workspace_id=l.workspace_id and k.local_thread_id=l.local_thread_id order by k.created_at_ms desc, k.rowid desc limit 1),
-        \\ (select k.updated_at_ms from chat_tasks k where k.workspace_id=l.workspace_id and k.local_thread_id=l.local_thread_id order by k.created_at_ms desc, k.rowid desc limit 1)
+        \\ (select k.updated_at_ms from chat_tasks k where k.workspace_id=l.workspace_id and k.local_thread_id=l.local_thread_id order by k.created_at_ms desc, k.rowid desc limit 1),
+        \\ coalesce(
+        \\  (select min(k.created_at_ms) from chat_tasks k where k.workspace_id=l.workspace_id and k.local_thread_id=l.local_thread_id and k.created_at_ms>0),
+        \\  (select min(coalesce(m.created_at_ms, m.updated_at_ms)) from messages m where m.thread_id=t.id and coalesce(m.created_at_ms, m.updated_at_ms)>0),
+        \\  0)
         \\from chat_links l
         \\join companions c on c.thread_id=l.parent_thread_id and coalesce(l.parent_workspace_id,l.workspace_id)=?
         \\left join workspaces w on w.workspace_id=l.workspace_id
@@ -179,6 +188,7 @@ pub fn crewList(conn: zqlite.Conn, arena: std.mem.Allocator, approvals: []const 
             .title = try arena.dupe(u8, row.text(3)),
             .status = status,
             .attention = attentionFor(status),
+            .created_at_ms = row.nullableInt(7) orelse 0,
             .updated_at_ms = row.nullableInt(6) orelse 0,
             .summary = if (row.nullableText(5)) |value| try arena.dupe(u8, value) else "",
         });
@@ -194,7 +204,11 @@ pub fn crewList(conn: zqlite.Conn, arena: std.mem.Allocator, approvals: []const 
             \\ (select k.updated_at_ms from remote_tasks k where k.runtime_id=l.runtime_id and k.workspace_id=l.workspace_id and k.local_thread_id=l.local_thread_id and k.parent_thread_id=l.parent_thread_id order by k.created_at_ms desc, k.rowid desc limit 1),
             \\ (select k.turn_id from remote_tasks k where k.runtime_id=l.runtime_id and k.workspace_id=l.workspace_id and k.local_thread_id=l.local_thread_id and k.parent_thread_id=l.parent_thread_id order by k.created_at_ms desc, k.rowid desc limit 1),
             \\ (select k.approval_json from remote_tasks k where k.runtime_id=l.runtime_id and k.workspace_id=l.workspace_id and k.local_thread_id=l.local_thread_id and k.parent_thread_id=l.parent_thread_id order by k.created_at_ms desc, k.rowid desc limit 1),
-            \\ l.updated_at_ms
+            \\ l.updated_at_ms,
+            \\ coalesce(
+            \\  nullif(l.created_at_ms, 0),
+            \\  (select min(k.created_at_ms) from remote_tasks k where k.runtime_id=l.runtime_id and k.workspace_id=l.workspace_id and k.local_thread_id=l.local_thread_id and k.parent_thread_id=l.parent_thread_id and k.created_at_ms>0),
+            \\  0)
             \\from remote_links l
             \\join companions c on c.thread_id=l.parent_thread_id and l.parent_workspace_id=?
             \\where l.hidden=0
@@ -209,6 +223,7 @@ pub fn crewList(conn: zqlite.Conn, arena: std.mem.Allocator, approvals: []const 
                 .title = try arena.dupe(u8, row.text(3)),
                 .status = status,
                 .attention = attentionFor(status),
+                .created_at_ms = row.nullableInt(12) orelse 0,
                 .updated_at_ms = row.nullableInt(8) orelse row.int(11),
                 .runtime_id = try arena.dupe(u8, row.text(4)),
                 .host_label = try arena.dupe(u8, row.text(5)),

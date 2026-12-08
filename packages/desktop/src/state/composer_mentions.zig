@@ -580,14 +580,36 @@ pub fn extrasRevision() u64 {
 }
 
 /// When the crew chat started: its `chat_opened` activity time, else the
-/// link's creation time, else its last update.
+/// link's creation time, else the timestamp minted into its thread id, else
+/// its last update.
 pub fn crewStartedAt(entry: *const CrewEntry) i64 {
     for (session.opened[0..session.opened_count]) |*opened| {
         if (!opened.thread_id.eql(entry.thread_id.slice())) continue;
         if (opened.workspace_id.len > 0 and !opened.workspace_id.eql(entry.workspace_id.slice())) continue;
         return opened.ts_ms;
     }
-    return if (entry.created_at_ms > 0) entry.created_at_ms else entry.updated_at_ms;
+    if (entry.created_at_ms > 0) return entry.created_at_ms;
+    const from_id = threadIdTimestampMs(entry.thread_id.slice());
+    if (from_id > 0) return from_id;
+    return entry.updated_at_ms;
+}
+
+/// Creation time encoded in Verde's minted thread ids (`cli-thread-<ms>-<hex>`,
+/// `daemon-thread-<ms>-<hex>`, `remote-thread-<ms>-<hex>`, etc.), or 0.
+pub fn threadIdTimestampMs(thread_id: []const u8) i64 {
+    const start: usize = if (std.mem.startsWith(u8, thread_id, "thread-"))
+        "thread-".len
+    else if (std.mem.indexOf(u8, thread_id, "-thread-")) |pos|
+        pos + "-thread-".len
+    else
+        return 0;
+    const rest = thread_id[start..];
+    const dash = std.mem.indexOfScalar(u8, rest, '-') orelse return 0;
+    const digits = rest[0..dash];
+    if (digits.len != 13) return 0;
+    const parsed = std.fmt.parseInt(i64, digits, 10) catch return 0;
+    if (parsed < 1_000_000_000_000 or parsed > 9_999_999_999_999) return 0;
+    return parsed;
 }
 
 /// Keeps the crew index (with times), this companion's `chat_opened`
@@ -764,6 +786,39 @@ pub fn parseSelfTool(role_is_system: bool, author: []const u8, body: []const u8,
         return .{ .tool = entry.tool };
     }
     return null;
+}
+
+/// Recognizes a non-failed `open_chat` tool row that created/linked `thread_id`.
+pub fn openChatMatchesThread(role_is_system: bool, author: []const u8, body: []const u8, failed: bool, thread_id: []const u8) bool {
+    if (!role_is_system or failed or thread_id.len == 0) return false;
+    const head = body[0..@min(body.len, 200)];
+    if (std.ascii.indexOfIgnoreCase(author, "open_chat") == null and std.ascii.indexOfIgnoreCase(head, "open_chat") == null) return false;
+    return jsonHasStringField(body, "local_thread_id", thread_id) or jsonHasStringField(body, "thread_id", thread_id);
+}
+
+/// True when any `"key": "…"` field in `body` equals `expected`.
+fn jsonHasStringField(body: []const u8, key: []const u8, expected: []const u8) bool {
+    var search: usize = 0;
+    while (search < body.len) {
+        const found = std.mem.indexOfPos(u8, body, search, key) orelse return false;
+        search = found + key.len;
+        if (found == 0 or body[found - 1] != '"' or search >= body.len or body[search] != '"') continue;
+        var index = search + 1;
+        while (index < body.len and (body[index] == ' ' or body[index] == '\t')) index += 1;
+        if (index >= body.len or body[index] != ':') continue;
+        index += 1;
+        while (index < body.len and (body[index] == ' ' or body[index] == '\t')) index += 1;
+        if (index >= body.len or body[index] != '"') continue;
+        const start = index + 1;
+        var end = start;
+        while (end < body.len and body[end] != '"') : (end += 1) {
+            if (body[end] == '\\') end += 1;
+        }
+        if (end > body.len) return false;
+        if (std.mem.eql(u8, body[start..@min(end, body.len)], expected)) return true;
+        search = @min(end + 1, body.len);
+    }
+    return false;
 }
 
 /// The raw (still escaped) string value of the first `"key": "…"` in `body`.
@@ -1319,6 +1374,17 @@ test "crew start time prefers chat_opened, then created, then updated" {
     try std.testing.expectEqual(@as(i64, 100), crewStartedAt(&crewEntries()[0]));
     try std.testing.expectEqual(@as(i64, 300), crewStartedAt(&crewEntries()[1]));
     try std.testing.expectEqual(companion_controller.Attention.approval, crewEntries()[0].attention);
+    // Older daemons without created_at_ms fall back to the minted thread id timestamp
+    // before updated_at_ms so daemon restart recovery never pulls old crew cards forward.
+    applyCrewJson(allocator,
+        \\{"crew":[{"companion_id":"cmp_j","workspace_id":"ws","thread_id":"cli-thread-1796700000123-abcdef01","title":"Old blocked","attention":"blocked","updated_at_ms":1796763500000}]}
+    );
+    try std.testing.expectEqual(@as(i64, 1_796_700_000_123), threadIdTimestampMs("cli-thread-1796700000123-abcdef01"));
+    try std.testing.expectEqual(@as(i64, 0), threadIdTimestampMs("t1"));
+    try std.testing.expectEqual(@as(i64, 1_796_700_000_123), crewStartedAt(&crewEntries()[0]));
+    try std.testing.expect(openChatMatchesThread(true, "verde · open_chat", "{\"parent_thread_id\":\"cmp_thr\"}\n{\"local_thread_id\":\"cli-thread-1796700000123-abcdef01\"}", false, "cli-thread-1796700000123-abcdef01"));
+    try std.testing.expect(!openChatMatchesThread(true, "verde · open_chat", "{\"local_thread_id\":\"cli-thread-1796700000123-abcdef01\"}", true, "cli-thread-1796700000123-abcdef01"));
+    try std.testing.expect(!openChatMatchesThread(true, "verde · send_chat_message", "{\"local_thread_id\":\"cli-thread-1796700000123-abcdef01\"}", false, "cli-thread-1796700000123-abcdef01"));
 }
 
 test "Undo on a Remembered chip calls companion.memory.undo and marks it forgotten" {

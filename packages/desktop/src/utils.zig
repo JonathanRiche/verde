@@ -1790,6 +1790,7 @@ pub fn flushPendingAssistantTextLocked(send_state: *chat_types.SendState, alloca
         .role = .assistant,
         .author = owned_author,
         .body = owned_body,
+        .updated_at_ms = platform_runtime.unixTimestampMs(),
     }) catch {
         allocator.free(owned_author);
         allocator.free(owned_body);

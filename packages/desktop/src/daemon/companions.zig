@@ -1871,8 +1871,15 @@ test "companion R2: crew index, approval and blocked cards, and ask prompts" {
     try std.testing.expectEqualStrings("child-2", crew[0].thread_id);
     try std.testing.expectEqualStrings("blocked", crew[0].status);
     try std.testing.expectEqualStrings("blocked", crew[0].attention);
+    try std.testing.expectEqual(@as(i64, 2), crew[0].created_at_ms);
+    try std.testing.expectEqual(@as(i64, 9), crew[0].updated_at_ms);
     try std.testing.expectEqualStrings("done", crew[1].attention);
+    try std.testing.expectEqual(@as(i64, 1), crew[1].created_at_ms);
     try std.testing.expectEqualStrings(a.id, crew[1].companion_id);
+    // Wire JSON exposes durable created_at_ms alongside updated_at_ms.
+    const crew_json = try std.json.Stringify.valueAlloc(arena, crew[0], .{});
+    try std.testing.expect(std.mem.indexOf(u8, crew_json, "\"created_at_ms\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, crew_json, "\"updated_at_ms\":9") != null);
 
     const approvals = [_]ops.PendingApproval{
         .{ .workspace_id = "ws", .thread_id = "child-1", .turn_id = "turn-1", .call_id = "call-1", .title = "Run tests", .body = "npm test", .requested_at_ms = 20 },
@@ -1898,6 +1905,15 @@ test "companion R2: crew index, approval and blocked cards, and ask prompts" {
     try std.testing.expectError(error.InvalidParams, ops.askPromptAlloc(conn, arena, "  ", null, null));
     try std.testing.expectError(error.NotCompanionThread, ops.requireCompanionThread(conn, arena, "child-1"));
     try std.testing.expectEqualStrings(a.id, (try ops.requireCompanionThread(conn, arena, a.thread_id)).id);
+
+    // Daemon restart recovery bumps updated_at_ms on blocked tasks without
+    // result_json, while created_at_ms stays anchored at the original start.
+    try conn.execNoArgs("insert into chat_turns(turn_id,workspace_id,local_thread_id,status,started_at_ms,provider) values('t3','ws','child-2','completed',4,'claude')");
+    try @import("chat_links.zig").recoverTasks(conn, std.testing.allocator, 5000);
+    const recovered_crew = try ops.crewList(conn, arena, &.{});
+    try std.testing.expectEqualStrings("blocked", recovered_crew[0].status);
+    try std.testing.expectEqual(@as(i64, 2), recovered_crew[0].created_at_ms);
+    try std.testing.expectEqual(@as(i64, 5000), recovered_crew[0].updated_at_ms);
 }
 
 test "companion R3: effort and speed are saved, migrated, and applied to the thread" {

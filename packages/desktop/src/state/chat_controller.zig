@@ -6339,6 +6339,7 @@ pub fn applyDaemonChatEventLocked(self: anytype, send_state: *SendState, kind: [
             .role = .system,
             .author = owned_author,
             .body = owned_body,
+            .updated_at_ms = unixTimestampMs(),
             .message_id = payload_message_id,
         };
         errdefer event.deinit(std.heap.page_allocator);
@@ -7148,7 +7149,15 @@ fn appendStoreMessageToThread(
         else
             null,
         .message_id = message_id,
-        .updated_at_ms = if (object.get("updated_at_ms")) |value| (if (value == .integer) value.integer else null) else null,
+        .updated_at_ms = blk: {
+            if (object.get("updated_at_ms")) |value| {
+                if (value == .integer) break :blk value.integer;
+            }
+            if (object.get("created_at_ms")) |value| {
+                if (value == .integer) break :blk value.integer;
+            }
+            break :blk null;
+        },
     });
 }
 
@@ -9630,6 +9639,7 @@ pub fn applySendFailure(
         // M5-P4 Amendment 1 (reducer alignment): keep the failure path
         // committing the same rows the daemon reducer journals — the codex
         // background snapshot marker included (hidden at display time).
+        const now_ms = unixTimestampMs();
         try thread.messages.append(self.allocator, .{
             .role = event.role,
             .author = try self.dupeZ(event.author),
@@ -9638,6 +9648,7 @@ pub fn applySendFailure(
             .tool_call_id = if (event.tool_call_id) |call_id| try self.allocator.dupe(u8, call_id) else null,
             .tool_call_kind = event.tool_call_kind,
             .tool_call_status = event.tool_call_status,
+            .updated_at_ms = event.updated_at_ms orelse now_ms,
             .message_id = if (event.message_id) |id| self.allocator.dupe(u8, id) catch null else null,
         });
         if (event.role == .system) {
@@ -9654,6 +9665,7 @@ pub fn applySendFailure(
         .author = try self.dupeZ("System"),
         .body = try self.dupeZ(failure_message),
         .image = null,
+        .updated_at_ms = unixTimestampMs(),
     });
     thread.touch();
     if (persist_projection) self.markDirty();

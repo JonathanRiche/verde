@@ -6827,6 +6827,9 @@ pub const AppState = struct {
         extra_images: []const ChatImageAttachment,
     ) !void {
         try self.appendProjectedMessageToThread(thread, role, author, body, image, extra_images);
+        if (thread.messages.items.len > 0 and thread.messages.items[thread.messages.items.len - 1].updated_at_ms == null) {
+            thread.messages.items[thread.messages.items.len - 1].updated_at_ms = platform_runtime.unixTimestampMs();
+        }
         self.markDirty();
     }
 
