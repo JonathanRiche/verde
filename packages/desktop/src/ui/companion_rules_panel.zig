@@ -230,7 +230,7 @@ fn build(state: *runtime.AppState, body: palette.Rect) []const Element {
         if (!store.rulesLoaded()) {
             y = note(state, x, y, w, "Loading rules…", .muted);
         } else if (list.len == 0 and !editor_open) {
-            y = note(state, x, y, w, frameText(state, "No rules yet. When you give {s} a lasting rule for a project or chat (\"manual checks only for Richetech\"), it lands here. You can add one too.", .{name}), .muted);
+            y = note(state, x, y, w, frameText(state, "No rules yet. When you give {s} a lasting rule for a project or chat (\"manual checks only for billing\"), it lands here. You can add one too.", .{name}), .muted);
         }
         for (list, 0..) |*rule, index| {
             if (editor_open and editor_id.eql(rule.id.slice())) {

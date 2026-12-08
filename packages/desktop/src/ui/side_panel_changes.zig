@@ -238,10 +238,6 @@ pub fn render(state: *AppState, rect: palette.Rect, focused: bool) void {
         max_scroll = 0.0;
         return;
     };
-    if (model.errorText()) |text| {
-        // Keep the old listing on screen with a slim error line on top.
-        renderErrorStrip(state, list_rect, text);
-    }
     const totals = changes.totals(result, model.filter());
     if (totals.files == 0) {
         const message: []const u8 = if (result.repos.len == 0)
@@ -251,10 +247,15 @@ pub fn render(state: *AppState, rect: palette.Rect, focused: bool) void {
         else
             "No uncommitted changes for this filter.";
         renderEmpty(state, list_rect, message, false);
+        if (model.errorText()) |text| renderErrorStrip(state, list_rect, text);
         max_scroll = 0.0;
         return;
     }
     renderList(state, list_rect, result, pad);
+    if (model.errorText()) |text| {
+        // Draw after the listing so the slim error strip is never painted over.
+        renderErrorStrip(state, list_rect, text);
+    }
 }
 
 fn renderTitleRow(state: *AppState, rect: palette.Rect, y: f32, data: ?changes.WorkspaceResult, clip: palette.Rect) f32 {

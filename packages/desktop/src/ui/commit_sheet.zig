@@ -1551,8 +1551,18 @@ pub fn applyControl(state: *runtime.AppState, index: usize) void {
     const control: Control = @enumFromInt(index);
     switch (control) {
         .cancel => state.closeCommitSheet(),
-        .primary => state.commitSheetCommit(false),
-        .new_branch => state.commitSheetCommit(true),
+        .primary => {
+            if (state.commitSheet()) |sheet| {
+                if (sheet.phase == .ready and (sheet.locked() or sheet.selectedFileCount() == 0)) return;
+            }
+            state.commitSheetCommit(false);
+        },
+        .new_branch => {
+            if (state.commitSheet()) |sheet| {
+                if (sheet.phase == .ready and (sheet.locked() or sheet.selectedFileCount() == 0)) return;
+            }
+            state.commitSheetCommit(true);
+        },
         .regenerate => state.generateCommitMessage(true),
         .pull_push => state.commitSheetPullPush(),
         .reload => state.reloadCommitSheet(),
@@ -1560,7 +1570,12 @@ pub fn applyControl(state: *runtime.AppState, index: usize) void {
         .confirm_abort => state.gitQuickAbort(),
         .confirm_direct => state.gitQuickContinue(false),
         .confirm_branch => state.gitQuickContinue(true),
-        .alternate => state.commitSheetCommitAlternate(),
+        .alternate => {
+            if (state.commitSheet()) |sheet| {
+                if (sheet.phase == .ready and (sheet.locked() or sheet.selectedFileCount() == 0)) return;
+            }
+            state.commitSheetCommitAlternate();
+        },
         .pr_open => state.prSheetOpenUrl(),
         .pr_copy => state.prSheetCopyUrl(),
         .pr_refresh => state.prSheetRefresh(),

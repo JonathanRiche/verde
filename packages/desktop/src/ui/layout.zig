@@ -2936,6 +2936,38 @@ pub fn handlePaletteKeyDown(state: *runtime.AppState, event: *const palette.even
     const has_modal_open = paletteModalOpen(state);
     if (!has_modal_open) return false;
     if (handlePairingApprovalKeyDown(state, event)) return true;
+    // Runtime Trust keyboard focus: Tab/Left/Right focuses Cancel vs Trust with
+    // a visible ring; Enter/Space runs only the focused button (never auto-trusts).
+    if (state.runtimeTrustProposal() != null) {
+        switch (event.key) {
+            .escape => {
+                runtime_trust_focus = .none;
+                state.cancelRuntimeTrust();
+            },
+            .tab, .left, .right => {
+                runtime_trust_focus = switch (runtime_trust_focus) {
+                    .none => if (event.key == .left or (event.key == .tab and event.mod.shift)) .confirm else .cancel,
+                    .cancel => .confirm,
+                    .confirm => .cancel,
+                };
+            },
+            .@"return", .kp_enter, .space => switch (runtime_trust_focus) {
+                .cancel => {
+                    runtime_trust_focus = .none;
+                    state.cancelRuntimeTrust();
+                },
+                .confirm => {
+                    runtime_trust_focus = .none;
+                    state.confirmRuntimeTrust();
+                },
+                .none => {},
+            },
+            else => {},
+        }
+        state.markDirty();
+        return true;
+    }
+    runtime_trust_focus = .none;
     // The custom agent form sits above the settings modal that opened it.
     if (state.custom_agent_form.open) {
         if (custom_agent_form_ui.handleKeyDown(state, event)) return true;
@@ -2990,7 +3022,15 @@ pub fn handlePaletteKeyDown(state: *runtime.AppState, event: *const palette.even
     if (state.command_controller.open and command_palette.handleKeyDown(state, event)) return true;
     if (state.handoff_controller.sheet_open and handoff_sheet.handleKeyDown(state, event)) return true;
     if (rewind_sheet.isOpen(state) and !state.settings_controller.modal_visible and !state.command_controller.open and rewind_sheet.handleKeyDown(state, event)) return true;
-    if (state.settings_controller.modal_visible and settings_modal.handleKeyDown(state, event)) return true;
+    if (state.settings_controller.modal_visible and
+        !state.runtimeCredentialModalOpen() and
+        state.runtimeTrustProposal() == null and
+        !state.workspaceSettingsOpen() and
+        !state.runtime_connections.wizard_open and
+        !state.command_controller.open and
+        !state.folder_browser.open and
+        !state.custom_agent_form.open and
+        settings_modal.handleKeyDown(state, event)) return true;
     if (commitSheetOwnsKeys(state) and handleCommitSheetKeyDown(state, event)) return true;
     if (bug_report_sheet.ownsInput(state) and bug_report_sheet.handleKeyDown(state, event)) return true;
     // Workspace Settings keyboard ownership: it has no editable field, so
@@ -3008,8 +3048,17 @@ pub fn handlePaletteKeyDown(state: *runtime.AppState, event: *const palette.even
         return true;
     }
     // Onboarding dialogs: Tab focus, selection copy, and their setup
-    // terminal; they consume every key while on top.
-    if (onboarding_modal.handleKeyDown(state, event)) return true;
+    // terminal; they consume every key while on top (never while Settings or a
+    // higher modal is open above them).
+    if (!state.settings_controller.modal_visible and
+        !state.workspaceSettingsOpen() and
+        !state.runtime_connections.wizard_open and
+        !state.command_controller.open and
+        !state.folder_browser.open and
+        !state.custom_agent_form.open and
+        !state.runtimeCredentialModalOpen() and
+        state.runtimeTrustProposal() == null and
+        onboarding_modal.handleKeyDown(state, event)) return true;
     const primary = event.mod.primary();
     const shift = event.mod.shift;
     switch (event.key) {
@@ -3175,38 +3224,69 @@ pub fn paletteModalOpen(state: *const runtime.AppState) bool {
         state.custom_agent_form.open;
 }
 
+/// Closes the visually topmost modal (exact reverse of `renderRoot` z-order).
 fn dismissTopModal(state: *runtime.AppState) void {
-    if (state.runtimeCredentialModalOpen()) {
-        state.cancelRuntimeCredentialModal();
+    if (pairingApprovalOpen(state)) {
+        state.decidePairingApproval(false);
         return;
     }
     if (state.runtimeTrustProposal() != null) {
+        runtime_trust_focus = .none;
         state.cancelRuntimeTrust();
         return;
     }
-    if (state.folder_browser.open) {
-        state.finishFolderBrowser(null);
+    if (state.runtimeCredentialModalOpen()) {
+        state.cancelRuntimeCredentialModal();
         return;
     }
     if (state.custom_agent_form.open) {
         custom_agent_form_state.close(state);
         return;
     }
-    if (state.runtime_connections.wizard_open) {
-        state.cancelRuntimeConnectionWizard();
+    if (state.folder_browser.open) {
+        state.finishFolderBrowser(null);
         return;
     }
     if (state.command_controller.open) {
         state.closeCommandPalette();
         return;
     }
-    if (state.bug_report.open() and !state.settings_controller.modal_visible) {
+    if (state.runtime_connections.wizard_open) {
+        state.cancelRuntimeConnectionWizard();
+        return;
+    }
+    if (state.workspaceSettingsOpen()) {
+        state.closeWorkspaceSettings();
+        blurModalTextInput(state);
+        return;
+    }
+    if (state.settings_controller.modal_visible) {
+        state.cancelSettingsModal();
+        blurModalTextInput(state);
+        return;
+    }
+    if (state.settings_controller.provider_onboarding_visible) {
+        state.dismissProviderOnboarding();
+        blurModalTextInput(state);
+        return;
+    }
+    if (state.settings_controller.mcp_onboarding_visible) {
+        state.completeMcpOnboarding(false);
+        blurModalTextInput(state);
+        return;
+    }
+    if (state.settings_controller.folder_access_onboarding_visible) {
+        state.completeFolderAccessOnboarding();
+        blurModalTextInput(state);
+        return;
+    }
+    if (state.bug_report.open()) {
         // A submission in flight keeps the sheet up (closeBugReport refuses).
         state.closeBugReport();
         if (!state.bug_report.open()) blurModalTextInput(state);
         return;
     }
-    if (state.commitSheetOpen() and !state.settings_controller.modal_visible) {
+    if (state.commitSheetOpen()) {
         // A commit or PR create in flight keeps the sheet up so its result
         // stays visible. (Without a sheet this dismisses the default-branch
         // confirmation.)
@@ -3222,26 +3302,18 @@ fn dismissTopModal(state: *runtime.AppState) void {
         blurModalTextInput(state);
         return;
     }
-    // Settings draws above the onboarding dialogs, so it closes first.
-    const onboarding_on_top = !state.settings_controller.modal_visible;
-    if (onboarding_on_top and state.settings_controller.provider_onboarding_visible) {
-        state.dismissProviderOnboarding();
-    } else if (onboarding_on_top and state.settings_controller.mcp_onboarding_visible) {
-        state.completeMcpOnboarding(false);
-    } else if (onboarding_on_top and state.settings_controller.folder_access_onboarding_visible) {
-        state.completeFolderAccessOnboarding();
-    } else if (state.modal_image_path != null) {
-        state.closeImageModal();
-    } else if (state.transcriptSelectionBuffer() != null) {
-        state.closeTranscriptSelectionModal();
-    } else if (state.project_controller.show_creator) {
-        state.cancelProjectImport();
-    } else if (state.rename_project_index != null) {
-        state.cancelProjectRename();
+    if (state.cookie_import.open) {
+        state.cancelCookieImport();
     } else if (state.thread_import_provider != null) {
         state.cancelThreadImport();
-    } else if (state.cookie_import.open) {
-        state.cancelCookieImport();
+    } else if (state.rename_project_index != null) {
+        state.cancelProjectRename();
+    } else if (state.project_controller.show_creator) {
+        state.cancelProjectImport();
+    } else if (state.transcriptSelectionBuffer() != null) {
+        state.closeTranscriptSelectionModal();
+    } else if (state.modal_image_path != null) {
+        state.closeImageModal();
     } else if (state.handoff_controller.sheet_open) {
         if (state.handoff_controller.menu != null) {
             state.setHandoffMenu(null);
@@ -3250,10 +3322,6 @@ fn dismissTopModal(state: *runtime.AppState) void {
         }
     } else if (state.rewind_controller.phase != .closed) {
         state.cancelRewind();
-    } else if (state.workspaceSettingsOpen()) {
-        state.closeWorkspaceSettings();
-    } else if (state.settings_controller.modal_visible) {
-        state.cancelSettingsModal();
     }
     blurModalTextInput(state);
 }
@@ -4267,6 +4335,9 @@ fn renderRuntimeCredentialModal(state: *runtime.AppState, width: f32, height: f3
     drawActionButton(state, .{ .x = modal.x + pad + button_w + gap, .y = button_y, .w = button_w, .h = button_h }, "Connect", theme.accent());
 }
 
+const RuntimeTrustFocus = enum { none, cancel, confirm };
+var runtime_trust_focus: RuntimeTrustFocus = .none;
+
 // Renders the explicit first-contact daemon identity confirmation modal.
 fn renderRuntimeTrustModal(state: *runtime.AppState, width: f32, height: f32) void {
     const proposal = state.runtimeTrustProposal() orelse return;
@@ -4297,8 +4368,21 @@ fn renderRuntimeTrustModal(state: *runtime.AppState, width: f32, height: f32) vo
     const button_h = theme.scaledUi(36.0);
     const button_w = (content_w - gap) * 0.5;
     const button_y = modal.y + modal.h - pad - button_h;
-    drawActionButton(state, .{ .x = modal.x + pad, .y = button_y, .w = button_w, .h = button_h }, "Cancel and disconnect", theme.COLOR_PANEL_ALT);
-    drawActionButton(state, .{ .x = modal.x + pad + button_w + gap, .y = button_y, .w = button_w, .h = button_h }, "Trust this daemon", theme.accent());
+    const cancel_rect: palette.Rect = .{ .x = modal.x + pad, .y = button_y, .w = button_w, .h = button_h };
+    const confirm_rect: palette.Rect = .{ .x = modal.x + pad + button_w + gap, .y = button_y, .w = button_w, .h = button_h };
+    drawActionButton(state, cancel_rect, "Cancel and disconnect", theme.COLOR_PANEL_ALT);
+    drawActionButton(state, confirm_rect, "Trust this daemon", theme.accent());
+    if (runtime_trust_focus != .none) {
+        const target = if (runtime_trust_focus == .cancel) cancel_rect else confirm_rect;
+        const ring_w = @max(@round(theme.scaledUi(2.0)), 1.0);
+        const outset = @max(@round(theme.scaledUi(3.0)), ring_w);
+        state.palette_overlay_batch.rectBorder(state.allocator, .{
+            .x = @round(target.x - outset),
+            .y = @round(target.y - outset),
+            .w = @round(target.w + outset * 2.0),
+            .h = @round(target.h + outset * 2.0),
+        }, paletteColor(theme.accent()), theme.scaledUi(8.0) + outset, ring_w) catch {};
+    }
 }
 
 fn registerImageModalHits(state: *runtime.AppState, width: f32, height: f32) void {

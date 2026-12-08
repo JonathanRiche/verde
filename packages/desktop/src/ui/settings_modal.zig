@@ -2850,9 +2850,31 @@ fn handleFocusKeyDown(state: *runtime.AppState, key: palette.event.Keycode) bool
                 if (firstBodyStop(true)) |body| setFocus(state, body);
                 return true;
             }
-            if (stop.clip != null and key == .left) {
-                if (stopIndexFor(.settings_category, activeCategoryIndex(state))) |nav| setFocus(state, nav);
-                return true;
+            if (stop.clip != null) {
+                // Step horizontally across same-row controls (segmented pills,
+                // theme cards, action rows) before leaving the body to the nav rail.
+                var best: ?usize = null;
+                var best_dx: f32 = std.math.inf(f32);
+                const row_tol = @max(stop.rect.h * 0.65, theme.scaledUi(16.0));
+                const stop_cy = stop.rect.y + stop.rect.h * 0.5;
+                for (focus_stops[0..focus_stop_count], 0..) |candidate, ci| {
+                    if (ci == index or candidate.clip == null) continue;
+                    const cand_cy = candidate.rect.y + candidate.rect.h * 0.5;
+                    if (@abs(cand_cy - stop_cy) > row_tol) continue;
+                    const dx = if (key == .right) candidate.rect.x - stop.rect.x else stop.rect.x - candidate.rect.x;
+                    if (dx > 1.0 and dx < best_dx) {
+                        best_dx = dx;
+                        best = ci;
+                    }
+                }
+                if (best) |target| {
+                    setFocus(state, target);
+                    return true;
+                }
+                if (key == .left) {
+                    if (stopIndexFor(.settings_category, activeCategoryIndex(state))) |nav| setFocus(state, nav);
+                    return true;
+                }
             }
             return false;
         },

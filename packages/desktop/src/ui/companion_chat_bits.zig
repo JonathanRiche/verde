@@ -21,7 +21,7 @@ const composer_mentions = @import("../state/composer_mentions.zig");
 /// Strip height in CSS px (mockup `.here`: 8px padding around 20px chips).
 const STRIP_H_CSS: f32 = 36.0;
 const CHIP_H_CSS: f32 = 24.0;
-const MAX_HITS: usize = 32;
+const MAX_HITS: usize = 256;
 const MAX_ASKED_CHIPS: usize = 3;
 
 /// Strip chips, the header's "↩ Back to <Name>" pill, and the buttons of a

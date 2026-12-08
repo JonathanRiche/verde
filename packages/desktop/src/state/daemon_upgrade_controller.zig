@@ -15,6 +15,7 @@ const log = std.log.scoped(.daemon_upgrade);
 pub const NOTICE_TITLE = "Verde was updated. Some new features need the background service to restart.";
 pub const NOTICE_BODY = "It restarts by itself when your terminals and running turns finish.";
 pub const RESTART_LABEL = "Restart now";
+pub const CONFIRM_RESTART_LABEL = "Confirm restart";
 pub const RESTARTING_LABEL = "Restarting…";
 pub const LATER_LABEL = "Later";
 
@@ -48,6 +49,10 @@ pub const Controller = struct {
     /// "Later" hides the notice for this daemon process until Verde restarts
     /// or a different old daemon is found; gated features keep their reason.
     dismissed_pid: ?usize = null,
+    /// Also tracks dismissal when the pending upgrade record has `daemon_pid == null`.
+    dismissed_unknown_pid: bool = false,
+    /// Two-step confirmation when restarting would end running terminals/turns.
+    confirm_restart: bool = false,
     job: ?*RestartJob = null,
 
     pub fn deinit(self: *Controller) void {
@@ -60,15 +65,18 @@ pub const Controller = struct {
 pub const Notice = struct {
     pending: daemon_client.PendingUpgrade,
     restarting: bool,
+    confirming: bool = false,
 };
 
 /// Pure visibility rule: shown while an upgrade is pending and not dismissed
 /// for that daemon, and always while a restart the user asked for runs.
-pub fn noticeVisible(pending: ?daemon_client.PendingUpgrade, dismissed_pid: ?usize, restarting: bool) bool {
+pub fn noticeVisible(pending: ?daemon_client.PendingUpgrade, dismissed_pid: ?usize, dismissed_unknown_pid: bool, restarting: bool) bool {
     const value = pending orelse return restarting;
     if (restarting) return true;
-    if (dismissed_pid) |pid| {
-        if (value.daemon_pid != null and value.daemon_pid.? == pid) return false;
+    if (value.daemon_pid) |pid| {
+        if (dismissed_pid != null and dismissed_pid.? == pid) return false;
+    } else if (dismissed_unknown_pid) {
+        return false;
     }
     return true;
 }
@@ -76,10 +84,11 @@ pub fn noticeVisible(pending: ?daemon_client.PendingUpgrade, dismissed_pid: ?usi
 pub fn notice(self: anytype) ?Notice {
     const restarting = self.daemon_upgrade_controller.job != null;
     const pending = daemon_client.pendingUpgrade(self.storage.pref_path);
-    if (!noticeVisible(pending, self.daemon_upgrade_controller.dismissed_pid, restarting)) return null;
+    if (!noticeVisible(pending, self.daemon_upgrade_controller.dismissed_pid, self.daemon_upgrade_controller.dismissed_unknown_pid, restarting)) return null;
     return .{
         .pending = pending orelse .{ .reason = .protocol, .daemon_pid = null, .daemon_protocol = 0, .since_ms = 0, .next_check_ms = 0 },
         .restarting = restarting,
+        .confirming = self.daemon_upgrade_controller.confirm_restart and !restarting,
     };
 }
 
@@ -90,14 +99,34 @@ pub fn restartAvailable(self: anytype) bool {
 }
 
 pub fn dismissNotice(self: anytype) void {
-    const pending = daemon_client.pendingUpgrade(self.storage.pref_path) orelse return;
-    self.daemon_upgrade_controller.dismissed_pid = pending.daemon_pid;
+    const pending = daemon_client.pendingUpgrade(self.storage.pref_path) orelse {
+        self.daemon_upgrade_controller.confirm_restart = false;
+        self.markDirty();
+        return;
+    };
+    self.daemon_upgrade_controller.confirm_restart = false;
+    if (pending.daemon_pid) |pid| {
+        self.daemon_upgrade_controller.dismissed_pid = pid;
+        self.daemon_upgrade_controller.dismissed_unknown_pid = false;
+    } else {
+        self.daemon_upgrade_controller.dismissed_unknown_pid = true;
+    }
     self.markDirty();
 }
 
-/// Starts the forced restart. Ends the old daemon's terminals and turns.
+/// Starts the forced restart. When terminals, turns, or processes are running,
+/// the first click arms a confirmation step so a single misclick never kills work.
 pub fn restartNow(self: anytype) void {
     if (self.daemon_upgrade_controller.job != null) return;
+    if (daemon_client.pendingUpgrade(self.storage.pref_path)) |pending| {
+        const has_blocking = pending.blocking.running_sessions > 0 or pending.blocking.keep_alive_turns > 0 or pending.blocking.managed_processes > 0;
+        if (has_blocking and !self.daemon_upgrade_controller.confirm_restart) {
+            self.daemon_upgrade_controller.confirm_restart = true;
+            self.markDirty();
+            return;
+        }
+    }
+    self.daemon_upgrade_controller.confirm_restart = false;
     const allocator = std.heap.smp_allocator;
     var threaded: std.Io.Threaded = .init(allocator, .{});
     defer threaded.deinit();
@@ -140,6 +169,8 @@ pub fn poll(self: anytype) bool {
     var buffer: [256]u8 = undefined;
     self.setSidebarNotice(restartOutcomeText(&buffer, job.report, job.failure));
     self.daemon_upgrade_controller.dismissed_pid = null;
+    self.daemon_upgrade_controller.dismissed_unknown_pid = false;
+    self.daemon_upgrade_controller.confirm_restart = false;
     self.markDirty();
     return true;
 }
@@ -193,13 +224,18 @@ test "notice shows while pending, hides for a dismissed daemon, returns for a ne
         .since_ms = 1,
         .next_check_ms = 2,
     };
-    try std.testing.expect(!noticeVisible(null, null, false));
-    try std.testing.expect(noticeVisible(pending, null, false));
-    try std.testing.expect(!noticeVisible(pending, 41, false));
-    try std.testing.expect(noticeVisible(pending, 40, false));
+    try std.testing.expect(!noticeVisible(null, null, false, false));
+    try std.testing.expect(noticeVisible(pending, null, false, false));
+    try std.testing.expect(!noticeVisible(pending, 41, false, false));
+    try std.testing.expect(noticeVisible(pending, 40, false, false));
+    // Dismissal also works when daemon_pid is null, and clears once a real pid arrives.
+    const unknown_pid: daemon_client.PendingUpgrade = .{ .reason = .protocol, .daemon_pid = null, .daemon_protocol = 28, .since_ms = 1, .next_check_ms = 2 };
+    try std.testing.expect(noticeVisible(unknown_pid, null, false, false));
+    try std.testing.expect(!noticeVisible(unknown_pid, null, true, false));
+    try std.testing.expect(noticeVisible(pending, null, true, false));
     // A requested restart stays visible until it finishes.
-    try std.testing.expect(noticeVisible(pending, 41, true));
-    try std.testing.expect(noticeVisible(null, null, true));
+    try std.testing.expect(noticeVisible(pending, 41, false, true));
+    try std.testing.expect(noticeVisible(null, null, false, true));
 }
 
 test "restart warning names exactly what ends" {

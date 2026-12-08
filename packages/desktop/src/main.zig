@@ -869,6 +869,12 @@ fn syncMouseCursor(state: *AppState, cache: *CursorState) void {
         applySystemCursor(cache, cursor);
         return;
     }
+    // Any other open modal answers top-to-bottom so lower modals and
+    // background panes never bleed cursors through stacked scrims.
+    if (state.modalSystemCursorAt()) |cursor| {
+        applySystemCursor(cache, cursor);
+        return;
+    }
     if (!modalHitAtMouse(state) and toastMayOwnPointer(state)) {
         if (ui_layout.providerUpdateToastSystemCursorAt(mouse_x, mouse_y)) |cursor| {
             applySystemCursor(cache, cursor);
@@ -921,11 +927,14 @@ fn syncMouseCursor(state: *AppState, cache: *CursorState) void {
         cache.native_browser_owned = true;
         return;
     }
-    // The settings column is docked beside the sidebar; occluded terminal
-    // panes must not win the cursor while it is open.
-    if (!state.settings_controller.modal_visible) {
+    // Occluded terminal panes must not win the cursor while any modal is open.
+    if (!modalHitAtMouse(state) and !state.settings_controller.modal_visible) {
         if (terminal_panel_ui.mouseShapeAtPoint(state, state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y)) |shape| {
-            applySystemCursor(cache, if (shape == .pointer) .pointer else .default);
+            applySystemCursor(cache, switch (shape) {
+                .pointer => .pointer,
+                .text => .text,
+                else => .default,
+            });
             return;
         }
     }

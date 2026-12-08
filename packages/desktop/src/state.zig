@@ -16832,6 +16832,43 @@ pub const AppState = struct {
 
     /// True when the mouse rests on a clickable Palette control so the main
     /// loop can show a pointer (hand) cursor.
+    /// Top-to-bottom modal cursor resolver: returns `.text` over modal text
+    /// inputs, `.pointer` over interactive modal controls, and `.default` over
+    /// modal scrims/chrome — stopping on the topmost containing hit so lower
+    /// modals never bleed `.pointer` through an upper modal's backdrop.
+    pub fn modalSystemCursorAt(self: *const AppState) ?palette.platform.CursorShape {
+        if (self.palette_modal_hits.items.len == 0) return null;
+        const point: palette.draw.Vec2 = .{ .x = self.transcript_controller.palette_mouse_x, .y = self.transcript_controller.palette_mouse_y };
+        var i = self.palette_modal_hits.items.len;
+        while (i > 0) {
+            i -= 1;
+            const hit = self.palette_modal_hits.items[i];
+            if (!hit.rect.contains(point)) continue;
+            return switch (hit.action) {
+                .folder_browser_input,
+                .custom_agent_input,
+                .project_rename_input,
+                .thread_import_input,
+                .project_import_name_input,
+                .project_import_input,
+                .runtime_credential_input,
+                .runtime_wizard_input,
+                .command_palette_input,
+                .cookie_import_search_input,
+                .commit_sheet_message_input,
+                .bug_report_describe_input,
+                => .text,
+                .folder_browser_block,
+                .custom_agent_block,
+                .modal_dismiss,
+                .modal_block,
+                => .default,
+                else => .pointer,
+            };
+        }
+        return null;
+    }
+
     pub fn pointerCursorWanted(self: *const AppState) bool {
         const point: palette.draw.Vec2 = .{ .x = self.transcript_controller.palette_mouse_x, .y = self.transcript_controller.palette_mouse_y };
         for (self.palette_modal_hits.items) |hit| {

@@ -47,6 +47,8 @@ const Range = struct { start_line: usize, start: usize, end_line: usize, end: us
 
 lines: [MAX_LINES]Line = undefined,
 line_count: usize = 0,
+prev_blocks: [MAX_LINES]u32 = undefined,
+prev_block_count: usize = 0,
 anchor: ?Point = null,
 focus: ?Point = null,
 dragging: bool = false,
@@ -57,6 +59,8 @@ bounds: palette.Rect = .{},
 
 /// Starts a draw pass; last frame's lines are dropped, the selection stays.
 pub fn beginFrame(self: *Self, bounds: palette.Rect) void {
+    self.prev_block_count = self.line_count;
+    for (self.lines[0..self.line_count], 0..) |*line, index| self.prev_blocks[index] = line.block;
     self.line_count = 0;
     self.bounds = bounds;
 }
@@ -68,6 +72,7 @@ pub fn reset(self: *Self) void {
     self.surface_clicked = false;
     self.menu = null;
     self.line_count = 0;
+    self.prev_block_count = 0;
 }
 
 /// A running drag or the open menu owns the pointer wherever it is.
@@ -323,15 +328,41 @@ fn copySelection(self: *const Self, state: *runtime.AppState) void {
     state.markDirty();
 }
 
+fn prevIndexFor(self: *const Self, block: u32) ?usize {
+    for (self.prev_blocks[0..self.prev_block_count], 0..) |entry_block, index| if (entry_block == block) return index;
+    return null;
+}
+
 fn drawHighlight(self: *const Self, state: *runtime.AppState, index: usize) void {
-    const selected = self.range() orelse return;
-    if (index < selected.start_line or index > selected.end_line) return;
     const line = &self.lines[index];
-    const from = if (index == selected.start_line) selected.start else 0;
-    const to = if (index == selected.end_line) selected.end else line.len;
+    var from: usize = 0;
+    var to: usize = 0;
+    var extends_past = false;
+    if (self.range()) |selected| {
+        if (index < selected.start_line or index > selected.end_line) return;
+        from = if (index == selected.start_line) selected.start else 0;
+        to = if (index == selected.end_line) selected.end else line.len;
+        extends_past = index < selected.end_line;
+    } else {
+        const a_point = self.anchor orelse return;
+        const f_point = self.focus orelse return;
+        const a_pos = self.prevIndexFor(a_point.block) orelse return;
+        const f_pos = self.prevIndexFor(f_point.block) orelse return;
+        const cur_pos = self.prevIndexFor(line.block) orelse return;
+        if (a_pos == f_pos and a_point.offset == f_point.offset) return;
+        const forward = a_pos < f_pos or (a_pos == f_pos and a_point.offset < f_point.offset);
+        const start_pos = if (forward) a_pos else f_pos;
+        const end_pos = if (forward) f_pos else a_pos;
+        const start_off = if (forward) a_point.offset else f_point.offset;
+        const end_off = if (forward) f_point.offset else a_point.offset;
+        if (cur_pos < start_pos or cur_pos > end_pos) return;
+        from = @min(if (cur_pos == start_pos) start_off else 0, line.len);
+        to = @min(if (cur_pos == end_pos) end_off else line.len, line.len);
+        extends_past = cur_pos < end_pos;
+    }
     const x0 = line.x + text_measure.textPrefixWidth(ROLE, line.value(), line.font, from);
     var x1 = line.x + text_measure.textPrefixWidth(ROLE, line.value(), line.font, to);
-    if (index < selected.end_line) x1 += line.font * 0.35;
+    if (extends_past) x1 += line.font * 0.35;
     if (x1 <= x0) return;
     const tint = theme.withAlpha(theme.selection(), 90);
     state.palette_overlay_batch.roundedRectClipped(state.allocator, .{ .x = x0, .y = line.y, .w = x1 - x0, .h = line.h }, .{ .r = tint[0], .g = tint[1], .b = tint[2], .a = tint[3] }, theme.scaledUi(2.0), line.clip) catch {};

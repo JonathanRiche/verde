@@ -28,6 +28,7 @@ const Line = struct {
     h: f32,
     font: f32,
     clip: palette.Rect,
+    container_clip: palette.Rect,
     len: usize,
     bytes: [MAX_LINE_BYTES]u8,
 
@@ -47,6 +48,10 @@ const Range = struct { start_line: usize, start: usize, end_line: usize, end: us
 
 var lines: [MAX_LINES]Line = undefined;
 var line_count: usize = 0;
+/// Previous frame's line id order, so multi-line highlights know the full
+/// anchor..focus span while drawing line 0..N-1 before later lines are recorded.
+var prev_ids: [MAX_LINES]u32 = undefined;
+var prev_id_count: usize = 0;
 var anchor: ?Point = null;
 var focus: ?Point = null;
 var dragging: bool = false;
@@ -55,8 +60,10 @@ var menu: ?palette.draw.Vec2 = null;
 var frame_w: f32 = 0.0;
 var frame_h: f32 = 0.0;
 
-/// Starts a draw pass; lines from the previous frame are dropped.
+/// Starts a draw pass; last frame's id order is kept for multi-line highlights.
 pub fn beginFrame(width: f32, height: f32) void {
+    prev_id_count = line_count;
+    for (lines[0..line_count], 0..) |*line, index| prev_ids[index] = line.id;
     line_count = 0;
     frame_w = width;
     frame_h = height;
@@ -69,6 +76,8 @@ pub fn reset() void {
     dragging = false;
     surface_clicked = false;
     menu = null;
+    line_count = 0;
+    prev_id_count = 0;
 }
 
 /// Records one drawn line and paints its selection highlight. Call right
@@ -84,6 +93,7 @@ pub fn recordLine(state: *runtime.AppState, block: u32, index: usize, rect: pale
         .h = rect.h,
         .font = font,
         .clip = intersect(rect, clip),
+        .container_clip = clip,
         .len = utf8Floor(value, MAX_LINE_BYTES),
         .bytes = undefined,
     };
@@ -285,7 +295,7 @@ fn pointNear(x: f32, y: f32) ?Point {
 
 fn visibleBand() ?palette.Rect {
     if (line_count == 0) return null;
-    return lines[0].clip;
+    return lines[0].container_clip;
 }
 
 fn isWordByte(byte: u8) bool {
@@ -359,16 +369,49 @@ fn copySelection(state: *runtime.AppState) void {
     state.markDirty();
 }
 
-fn drawHighlight(state: *runtime.AppState, index: usize) void {
-    const selected = range() orelse return;
-    if (index < selected.start_line or index > selected.end_line) return;
+fn prevIndexFor(id: u32) ?usize {
+    for (prev_ids[0..prev_id_count], 0..) |entry_id, index| if (entry_id == id) return index;
+    return null;
+}
+
+const LineHighlightSpan = struct { from: usize, to: usize, extends_past: bool };
+
+fn highlightSpanForLine(index: usize) ?LineHighlightSpan {
     const line = &lines[index];
-    const from = if (index == selected.start_line) selected.start else 0;
-    const to = if (index == selected.end_line) selected.end else line.len;
-    const x0 = line.x + text_measure.textPrefixWidth(ROLE, line.text(), line.font, from);
-    var x1 = line.x + text_measure.textPrefixWidth(ROLE, line.text(), line.font, to);
+    if (range()) |selected| {
+        if (index < selected.start_line or index > selected.end_line) return null;
+        return .{
+            .from = if (index == selected.start_line) selected.start else 0,
+            .to = if (index == selected.end_line) selected.end else line.len,
+            .extends_past = index < selected.end_line,
+        };
+    }
+    // Mid-frame: later lines aren't recorded yet, so resolve anchor..focus order
+    // against last frame's recorded line order so line 0..N-1 all highlight.
+    const a_point = anchor orelse return null;
+    const f_point = focus orelse return null;
+    const a_pos = prevIndexFor(a_point.id) orelse return null;
+    const f_pos = prevIndexFor(f_point.id) orelse return null;
+    const cur_pos = prevIndexFor(line.id) orelse return null;
+    if (a_pos == f_pos and a_point.offset == f_point.offset) return null;
+    const forward = a_pos < f_pos or (a_pos == f_pos and a_point.offset < f_point.offset);
+    const start_pos = if (forward) a_pos else f_pos;
+    const end_pos = if (forward) f_pos else a_pos;
+    const start_off = if (forward) a_point.offset else f_point.offset;
+    const end_off = if (forward) f_point.offset else a_point.offset;
+    if (cur_pos < start_pos or cur_pos > end_pos) return null;
+    const from = @min(if (cur_pos == start_pos) start_off else 0, line.len);
+    const to = @min(if (cur_pos == end_pos) end_off else line.len, line.len);
+    return .{ .from = from, .to = to, .extends_past = cur_pos < end_pos };
+}
+
+fn drawHighlight(state: *runtime.AppState, index: usize) void {
+    const span = highlightSpanForLine(index) orelse return;
+    const line = &lines[index];
+    const x0 = line.x + text_measure.textPrefixWidth(ROLE, line.text(), line.font, span.from);
+    var x1 = line.x + text_measure.textPrefixWidth(ROLE, line.text(), line.font, span.to);
     // A selection running past this line also covers its line break.
-    if (index < selected.end_line) x1 += line.font * 0.35;
+    if (span.extends_past) x1 += line.font * 0.35;
     if (x1 <= x0) return;
     const color = theme.withAlpha(theme.selection(), 90);
     state.palette_overlay_batch.roundedRectClipped(state.allocator, .{ .x = x0, .y = line.y, .w = x1 - x0, .h = line.h }, .{ .r = color[0], .g = color[1], .b = color[2], .a = color[3] }, theme.scaledUi(2.0), line.clip) catch {};
@@ -403,7 +446,7 @@ fn contains(rect: palette.Rect, x: f32, y: f32) bool {
 
 fn recordForTest(block: u32, index: usize, y: f32, value: []const u8) void {
     const entry = &lines[line_count];
-    entry.* = .{ .id = (block << 8) | @as(u32, @intCast(index)), .block = block, .x = 0.0, .y = y, .h = 16.0, .font = 13.0, .clip = .{ .x = 0.0, .y = y, .w = 1000.0, .h = 16.0 }, .len = value.len, .bytes = undefined };
+    entry.* = .{ .id = (block << 8) | @as(u32, @intCast(index)), .block = block, .x = 0.0, .y = y, .h = 16.0, .font = 13.0, .clip = .{ .x = 0.0, .y = y, .w = 1000.0, .h = 16.0 }, .container_clip = .{ .x = 0.0, .y = 0.0, .w = 1000.0, .h = 400.0 }, .len = value.len, .bytes = undefined };
     @memcpy(entry.bytes[0..value.len], value);
     line_count += 1;
 }
@@ -428,4 +471,20 @@ test "settings selection copies wrapped lines with spaces and blocks with newlin
     anchor = .{ .id = lines[0].id, .offset = 3 };
     focus = anchor;
     try std.testing.expect(!hasSelection());
+
+    // Multi-line highlight resolves every line on the next frame before later lines are recorded,
+    // and visibleBand returns the container clip instead of line 0's 16px strip.
+    anchor = .{ .id = lines[0].id, .offset = 0 };
+    focus = .{ .id = lines[2].id, .offset = 9 };
+    beginFrame(800.0, 600.0);
+    recordForTest(1, 0, 0.0, "Reachable at");
+    try std.testing.expect(highlightSpanForLine(0) != null);
+    try std.testing.expect(highlightSpanForLine(0).?.extends_past);
+    try std.testing.expectEqual(@as(f32, 400.0), visibleBand().?.h);
+    recordForTest(1, 1, 16.0, "https://box.ts.net");
+    try std.testing.expect(highlightSpanForLine(1) != null);
+    try std.testing.expect(highlightSpanForLine(1).?.extends_past);
+    recordForTest(2, 0, 32.0, "Tailscale isn't signed in.");
+    try std.testing.expectEqual(@as(usize, 9), highlightSpanForLine(2).?.to);
+    try std.testing.expect(!highlightSpanForLine(2).?.extends_past);
 }

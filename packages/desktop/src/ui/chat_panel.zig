@@ -844,10 +844,14 @@ pub fn renderWorkspaceAtForPaneWithReserveAndTranscriptLayoutWidth(
 
     const attachment_count = state.currentThread().draftImageCount();
     const attachment_rows = if (attachment_count == 0) 0 else (attachment_count + 1) / 2;
-    const attachment_reserve = if (attachment_rows > 0)
-        theme.scaledUi(12.0) + @as(f32, @floatFromInt(attachment_rows)) * theme.scaledUi(74.0)
+    const issue_chip_reserve: f32 = if (state.issues.chipCount(state.currentThread().local_thread_id) > 0)
+        theme.scaledUi(COMPOSER_ISSUE_CHIP_H_UI) + theme.scaledUi(10.0)
     else
         0.0;
+    const attachment_reserve = (if (attachment_rows > 0)
+        theme.scaledUi(12.0) + @as(f32, @floatFromInt(attachment_rows)) * theme.scaledUi(74.0)
+    else
+        0.0) + issue_chip_reserve;
     const bang_mode = live_composer and state.composerInBangCommandMode();
     const bang_mode_reserve = if (bang_mode)
         theme.scaledUi(BANG_MODE_BANNER_HEIGHT) + theme.scaledUi(8.0)
@@ -4684,7 +4688,7 @@ fn renderEmptyProjects(state: *app_state.AppState, rect: palette.Rect) void {
     var y = rect.y + theme.scaledUi(86.0);
     queueText(state, .{ .x = x, .y = y, .w = rect.w - theme.scaledUi(88.0), .h = theme.scaledUi(38.0) }, "No workspaces yet", paletteColor(theme.COLOR_WHITE), theme.scaledUi(28.0), rect);
     y += theme.scaledUi(42.0);
-    queueText(state, .{ .x = x, .y = y, .w = rect.w - theme.scaledUi(88.0), .h = theme.scaledUi(28.0) }, "Use the workspace rail to add a folder and start chatting.", paletteColor(theme.COLOR_TEXT_MUTED), theme.scaledUi(16.0), rect);
+    queueText(state, .{ .x = x, .y = y, .w = rect.w - theme.scaledUi(88.0), .h = theme.scaledUi(28.0) }, "Use the sidebar to add a workspace and start chatting.", paletteColor(theme.COLOR_TEXT_MUTED), theme.scaledUi(16.0), rect);
 }
 
 /// While the current thread is streaming, keep `auto_follow_pending` on when the viewport is at
@@ -12960,7 +12964,12 @@ fn renderDaemonUpgradeBanner(state: *app_state.AppState, rect: palette.Rect, not
     const button_font = theme.scaledUi(13.0);
     const button_pad = theme.scaledUi(12.0);
     const min_text_w = theme.scaledUi(96.0);
-    const restart_label = if (notice.restarting) daemon_upgrade.RESTARTING_LABEL else daemon_upgrade.RESTART_LABEL;
+    const restart_label = if (notice.restarting)
+        daemon_upgrade.RESTARTING_LABEL
+    else if (notice.confirming)
+        daemon_upgrade.CONFIRM_RESTART_LABEL
+    else
+        daemon_upgrade.RESTART_LABEL;
     const restart_w = text_measure.textWidth(.ui, button_font, restart_label) + button_pad * 2.0;
     const later_w = text_measure.textWidth(.ui, button_font, daemon_upgrade.LATER_LABEL) + button_pad * 2.0;
     // "Later" is shed first on a narrow pane; Restart is never dropped.
@@ -12987,10 +12996,11 @@ fn renderDaemonUpgradeBanner(state: *app_state.AppState, rect: palette.Rect, not
     for (buttons) |button| {
         if (button.rect.w <= 0.0) continue;
         const hovered = !notice.restarting and rectContains(button.rect, mouse_x, mouse_y);
-        const fill = if (button.primary) theme.accent() else theme.COLOR_PANEL_MUTED;
+        const fill = if (button.primary) (if (notice.confirming) theme.warning() else theme.accent()) else theme.COLOR_PANEL_MUTED;
         queueRounded(state, button.rect, paletteColor(if (hovered) theme.raise(fill, 0.10) else fill), theme.scaledUi(8.0));
         if (!button.primary) queueBorder(state, button.rect, paletteColor(if (hovered) theme.COLOR_TEXT_MUTED else theme.borderMuted()), theme.scaledUi(8.0), theme.scaledUi(1.0));
-        queueApprovalButtonLabel(state, button.rect, button.label, paletteColor(if (button.primary or hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED));
+        const label_color = if (button.primary) theme.foregroundOn(fill) else if (hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED;
+        queueApprovalButtonLabel(state, button.rect, button.label, paletteColor(label_color));
     }
 
     const text_w = @max(cursor_x - rect.x - pad, 0.0);

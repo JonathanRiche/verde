@@ -522,24 +522,34 @@ pub fn handleKey(state: *runtime.AppState, event: *const palette.event.KeyEvent)
         close(state);
         return true;
     }
-    const focus = open.focus orelse return false;
     switch (event.key) {
-        .tab, .left, .right => {
-            const backwards = event.key == .left or (event.key == .tab and event.mod.shift);
-            open.focus = nextButton(layout, focus, backwards);
-            state.markDirty();
-        },
         .up, .down, .pageup, .pagedown => {
             const step = if (event.key == .pageup or event.key == .pagedown) layout.body.h * 0.9 else lineHeight() * 2.0;
             const sign: f32 = if (event.key == .up or event.key == .pageup) -1.0 else 1.0;
             open.scroll = std.math.clamp(open.scroll + step * sign, 0.0, @max(layout.content_h - layout.body.h, 0.0));
             state.markDirty();
+            return true;
         },
-        .@"return", .kp_enter, .space => if (!event.repeat) activateButton(state, focus),
-        .lshift, .rshift, .lctrl, .rctrl, .lalt, .ralt, .lgui, .rgui => {},
-        else => return false,
+        .tab, .left, .right => {
+            const backwards = event.key == .left or (event.key == .tab and event.mod.shift);
+            if (open.focus) |focus| {
+                open.focus = nextButton(layout, focus, backwards);
+            } else {
+                open.focus = nextButton(layout, if (backwards) .copy else .close, backwards);
+            }
+            state.markDirty();
+            return true;
+        },
+        .@"return", .kp_enter, .space => {
+            if (open.focus) |focus| {
+                if (!event.repeat) activateButton(state, focus);
+                return true;
+            }
+            return true;
+        },
+        .lshift, .rshift, .lctrl, .rctrl, .lalt, .ralt, .lgui, .rgui => return true,
+        else => return !event.mod.primary() and !event.mod.alt,
     }
-    return true;
 }
 
 fn nextButton(layout: Layout, current: Button, backwards: bool) Button {
