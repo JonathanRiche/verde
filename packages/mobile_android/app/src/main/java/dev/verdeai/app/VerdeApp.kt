@@ -54,7 +54,7 @@ internal object Routes {
     fun companion(id: String) = "companion/${Uri.encode(id)}"
     fun companion(hostId: String, id: String) = "companion/${Uri.encode(hostId)}/${Uri.encode(id)}"
     const val WORKSPACE = "workspace/{ws}"
-    const val THREAD = "thread/{ws}/{thread}"
+    const val THREAD = "thread/{ws}/{thread}?host={host}"
     const val TERMINAL = "terminal/{ws}/{terminal}"
     const val NEW_TERMINAL = "terminal-new/{ws}"
     /** D-12 viewer; the path is one encoded segment and 0 means "no line". */
@@ -74,7 +74,8 @@ internal object Routes {
     fun workspaceFile(ws: String, root: String, path: String, absolute: String) =
         "wfile/${Uri.encode(ws)}/${Uri.encode(root)}/${Uri.encode(path)}?abs=${Uri.encode(absolute)}"
     fun workspace(ws: String) = "workspace/${Uri.encode(ws)}"
-    fun thread(ws: String, thread: String) = "thread/${Uri.encode(ws)}/${Uri.encode(thread)}"
+    fun thread(ws: String, thread: String, host: String? = null) =
+        "thread/${Uri.encode(ws)}/${Uri.encode(thread)}" + (host?.takeIf { it.isNotEmpty() }?.let { "?host=${Uri.encode(it)}" }.orEmpty())
     fun terminal(ws: String, terminal: String) = "terminal/${Uri.encode(ws)}/${Uri.encode(terminal)}"
     fun newTerminal(ws: String) = "terminal-new/${Uri.encode(ws)}"
     fun file(ws: String, citation: FileCitation) =
@@ -143,8 +144,13 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     var addingDevice by rememberSaveable { mutableStateOf(false) }
     // The device every open route belongs to. A switch made elsewhere never leaves another device's route open.
     var contentHost by rememberSaveable { mutableStateOf(hostsState.active) }
+    // When opening a companion on another host over an open thread, remember the thread's host so
+    // tapping the sidebar avatar opens the companion on its home without rerouting or popping the thread.
+    var pendingReturnHost by rememberSaveable { mutableStateOf<String?>(null) }
+    var switchingToCompanionHost by remember { mutableStateOf<String?>(null) }
     fun open(route: String, host: String? = hosts.state.value.active) {
         contentHost = host
+        pendingReturnHost = null
         // The list is the root: a jump from it replaces what was open, so Back returns to the list.
         nav.navigate(route) {
             popUpTo(nav.graph.findStartDestination().id) { saveState = false }
@@ -159,9 +165,25 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         val active = hostsState.active
         val curRoute = nav.currentDestination?.route
         val curCompanionHost = if (curRoute == Routes.COMPANION_ON_HOST) nav.currentBackStackEntry?.arguments?.getString("host") else null
-        if (contentHost != active && curRoute !in setOf(Routes.HOME, Routes.HOSTS, Routes.SECURITY, Routes.COMPANIONS) && curCompanionHost != active)
+        val curThreadHost = if (curRoute == Routes.THREAD) nav.currentBackStackEntry?.arguments?.getString("host")?.takeIf { it.isNotEmpty() } else null
+        val openingCompanion = switchingToCompanionHost != null && switchingToCompanionHost == active
+        val restoringThread = curThreadHost != null && curThreadHost == active
+        if (!openingCompanion && !restoringThread && contentHost != active &&
+            curRoute !in setOf(Routes.HOME, Routes.HOSTS, Routes.SECURITY, Routes.COMPANIONS) && curCompanionHost != active) {
             nav.popBackStack(Routes.HOME, inclusive = false)
+        }
+        if (openingCompanion) switchingToCompanionHost = null
         contentHost = active
+    }
+    // Returning Back to a host-tagged thread restores its owning host without ever rerouting it.
+    LaunchedEffect(route) {
+        if (route == Routes.THREAD && switchingToCompanionHost == null) {
+            val expected = entry?.arguments?.getString("host")?.takeIf { it.isNotEmpty() }
+            if (expected != null && hosts.state.value.active != expected) {
+                contentHost = expected
+                hosts.select(expected)
+            }
+        }
     }
     // Saved as ids, so an open Rename/Close dialog survives a fold.
     var threadActionKey by rememberSaveable { mutableStateOf<List<String>?>(null) }
@@ -182,6 +204,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     val unifiedRoster = remember(devices, hostsState.active, companionState) {
         buildUnifiedCompanionRoster(devices, hostsState.active, companionState)
     }
+    var retainedCompanion by remember { mutableStateOf<RetainedSidebarCompanion?>(null) }
     LocalPushControls.current?.let { push ->
         val link by push.links.collectAsState()
         LaunchedEffect(link, hostsState.active, companionState.hostId, companionState.view?.loaded, companionState.view?.supported, companionState.view?.error, unifiedRoster) {
@@ -253,13 +276,26 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     DisposableEffect(companionTranscript) {
         onDispose { companionTranscript?.composer?.flushDetached() }
     }
+    val sidebarDisplay = remember(unifiedRoster, devices, retainedCompanion, hostsState.active, companionActive) {
+        resolveSidebarCompanionSelection(unifiedRoster, devices, retainedCompanion, hostsState.active, companionActive)
+    }
+    LaunchedEffect(sidebarDisplay.retained) { retainedCompanion = sidebarDisplay.retained }
     fun openCompanionTarget(hostId: String, companionId: String) {
         companionTranscript?.composer?.flushNow()
+        unifiedRoster.find(hostId, companionId)?.let {
+            retainedCompanion = RetainedSidebarCompanion(it.hostId, it.entry.id, it)
+        }
         val now = hosts.state.value
         if (now.active == hostId && now.pairing == null) {
             contentHost = hostId
             nav.openCompanion(hostId, companionId)
         } else {
+            val curRoute = nav.currentDestination?.route
+            if (curRoute != null && curRoute !in setOf(Routes.HOME, Routes.COMPANIONS, Routes.COMPANION, Routes.COMPANION_ON_HOST)) {
+                val threadHost = nav.currentBackStackEntry?.arguments?.getString("host")?.takeIf { it.isNotEmpty() }
+                pendingReturnHost = threadHost ?: contentHost ?: now.active
+            }
+            switchingToCompanionHost = hostId
             hosts.select(hostId) {
                 contentHost = hostId
                 nav.openCompanion(hostId, companionId)
@@ -268,13 +304,14 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     }
     /**
      * Sidebar companion entry rule:
-     * - Exactly 1 accessible companion across hosts -> open it directly on its home daemon.
-     * - 2+ companions anywhere (including same host) -> open one unified selectable list.
-     * - 0 companions (or initial loading) -> open existing empty/create (or loading) flow.
+     * - Retain last selected `(homeHostId, companionId)` across thread switches & refreshes.
+     * - Picker ONLY when > 1 companions exist globally.
+     * - Exactly 1 accessible companion (or sole retained): open directly on its home without rerouting open thread.
+     * - Empty/create ONLY when global roster is confirmed empty.
      */
     fun openSidebarCompanion() {
         companionTranscript?.composer?.flushNow()
-        when (val action = unifiedRoster.action) {
+        when (val action = sidebarDisplay.action) {
             is SidebarCompanionAction.DirectOpen -> {
                 if (!(onCompanionScreen && routeCompanionHost == action.hostId && routeCompanionId == action.companionId)) {
                     openCompanionTarget(action.hostId, action.companionId)
@@ -434,6 +471,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     // Sheets the companion screen opens over the shell.
     var companionEditing by rememberSaveable { mutableStateOf(false) }
     var companionCreating by rememberSaveable { mutableStateOf(false) }
+    var companionCreateInitialHost by rememberSaveable { mutableStateOf<String?>(null) }
     var companionRoutines by rememberSaveable { mutableStateOf(false) }
     val companionOnline = browseState.host?.phase == "ready" && browseState.networkAvailable
     val crewIndex by companion.crewIndex.collectAsState()
@@ -453,17 +491,8 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
                 if (host != null) openCompanionTarget(host, id) else nav.openCompanion(id)
             },
             onNew = {
-                val eligible = pairedList.filter { d -> !isCompanionHostRevoked(d) && d.companions?.supported != false }
-                val chosenHost = filter.wsHost ?: filter.device ?: eligible.singleOrNull()?.hostId
-                if (chosenHost != null) {
-                    if (hosts.state.value.active == chosenHost) companionCreating = true
-                    else hosts.select(chosenHost) { companionCreating = true }
-                } else {
-                    devicePick = "New companion on which device?" to { h ->
-                        if (hosts.state.value.active == h) companionCreating = true
-                        else hosts.select(h) { companionCreating = true }
-                    }
-                }
+                companionCreateInitialHost = filter.wsHost ?: filter.device ?: hostsState.active
+                companionCreating = true
             },
             onSettings = { companionEditing = true },
             onRetry = {
@@ -493,11 +522,20 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             snapshot = companionNow,
             transcript = companionTranscript,
             voice = voice,
-            onBack = { nav.popBackStack() },
-            onOpenChat = { ws, chat -> nav.navigate(Routes.thread(ws, chat)) },
+            onBack = {
+                val returnHost = pendingReturnHost ?: nav.previousBackStackEntry?.arguments?.getString("host")?.takeIf { it.isNotEmpty() }
+                pendingReturnHost = null
+                if (returnHost != null && returnHost != hosts.state.value.active) {
+                    contentHost = returnHost
+                    hosts.select(returnHost) { nav.popBackStack() }
+                } else {
+                    nav.popBackStack()
+                }
+            },
+            onOpenChat = { ws, chat -> nav.navigate(Routes.thread(ws, chat, targetHost)) },
             onCitation = { ws, citation -> nav.navigate(Routes.file(ws, citation)) },
             onEdit = { companionEditing = true },
-            onNewCompanion = { companionCreating = true },
+            onNewCompanion = { companionCreateInitialHost = targetHost; companionCreating = true },
             onRoutines = { companionRoutines = true },
             live = live,
             liveStarting = liveStarting,
@@ -535,15 +573,17 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     // The avatar: in the list's header, and in the top bar of whatever a phone shows instead of the list.
     val headerShown = avatarUp && !tier.docked && !topLevel && route != null && !onCompanionThread && !onCompanionScreen && !hostsState.loading
     val listAvatarShown = avatarUp && !hostsState.loading
-    val soleRosterEntry = unifiedRoster.entries.singleOrNull()
-    val leadRosterEntry = soleRosterEntry ?: unifiedRoster.entries.firstOrNull { it.entry.lead } ?: unifiedRoster.entries.firstOrNull()
-    val companionCharacter = (soleRosterEntry?.entry?.avatar ?: companionActive?.avatar ?: leadRosterEntry?.entry?.avatar ?: AvatarSpec())
-    val companionName = soleRosterEntry?.entry?.displayName ?: companionActive?.name?.ifBlank { null } ?: leadRosterEntry?.entry?.displayName ?: companionCharacter.label
+    val selectedSidebarEntry = sidebarDisplay.selected
+    val companionCharacter = selectedSidebarEntry?.entry?.avatar ?: AvatarSpec()
+    val companionName = selectedSidebarEntry?.entry?.displayName ?: companionCharacter.label
     val sidebarNeedsCount = if (unifiedRoster.entries.isNotEmpty()) {
         maxOf(unifiedRoster.totalNeedsYou, if (unifiedRoster.entries.any { it.hostId == browseState.hostId }) companionNow.pulse.needsYou else 0)
+    } else if (selectedSidebarEntry != null) {
+        selectedSidebarEntry.needsYou
     } else companionNow.pulse.needsYou
-    val sidebarOnline = soleRosterEntry?.available ?: (unifiedRoster.entries.any { it.available } || (browseState.host?.phase == "ready" && browseState.networkAvailable))
-    val companionPoseNow = avatarStateOf(sidebarOnline, sidebarNeedsCount > 0 || companionNow.asking, companionNow.isWorking)
+    val sidebarOnline = selectedSidebarEntry?.available ?: (unifiedRoster.entries.any { it.available } || (browseState.host?.phase == "ready" && browseState.networkAvailable))
+    val sidebarWorking = selectedSidebarEntry?.let { it.hostId == browseState.hostId && companionNow.isWorking } ?: companionNow.isWorking
+    val companionPoseNow = avatarStateOf(sidebarOnline, sidebarNeedsCount > 0 || (selectedSidebarEntry?.hostId == browseState.hostId && companionNow.asking), sidebarWorking)
     val bubbleLive = if (liveView?.supported == false) null else BubbleLive(liveUi.active, { maxOf(liveLevel, liveInput) }, { toggleLive() })
     val bubbleTalk = if (!voice.available || liveUi.active) null else BubbleTalk(talkState, talkLevel, talkSpeaking, talkError,
         start = {
@@ -561,7 +601,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         companionNow.companionThread?.takeIf { !activeTurn(it.status) }?.last_activity_at_ms,
         { companionActive?.let { companion.latestReply(it.workspace_id, it.thread_id) } }, bubbleTalk,
         quietKeys = openChatKey?.let(::setOf).orEmpty())
-    val sidebarEntryOpened = when (val act = unifiedRoster.action) {
+    val sidebarEntryOpened = when (val act = sidebarDisplay.action) {
         is SidebarCompanionAction.DirectOpen -> onCompanionScreen && routeCompanionHost == act.hostId && routeCompanionId == act.companionId
         else -> route == Routes.COMPANIONS
     }
@@ -570,17 +610,17 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         character = companionCharacter,
         pose = companionPoseNow,
         count = sidebarNeedsCount,
-        running = companionNow.isWorking,
+        running = sidebarWorking,
         chip = bubbleChip,
-        talk = if (unifiedRoster.entries.size <= 1) bubbleTalk else null,
-        live = if (unifiedRoster.entries.size <= 1) bubbleLive else null,
+        talk = if (!sidebarDisplay.showPicker) bubbleTalk else null,
+        live = if (!sidebarDisplay.showPicker) bubbleLive else null,
         opened = sidebarEntryOpened,
         onToggle = ::openSidebarCompanion,
-        failed = companionNow.failed,
-        rosterCount = unifiedRoster.entries.size,
+        failed = if (selectedSidebarEntry == null || selectedSidebarEntry.hostId == browseState.hostId) companionNow.failed else 0,
+        rosterCount = if (sidebarDisplay.showPicker) unifiedRoster.entries.size else if (selectedSidebarEntry != null) 1 else 0,
     )
-    val headerState = if (headerShown) avatarState() else null
-    val listAvatar = if (listAvatarShown) avatarState() else null
+    val headerState = if (headerShown && sidebarDisplay.showAvatar) avatarState() else null
+    val listAvatar = if (listAvatarShown && sidebarDisplay.showAvatar) avatarState() else null
     // ---- The list's actions, each routed to the device that owns it ----
     val paired = pairedDevices(devices.devices)
     /** Runs [action] on the device the filter names, the only device, or the one the user picks. */
@@ -592,7 +632,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         ?: mostRecentOpenWorkspace(devices.devices.find { it.hostId == host }?.workspaces?.items.orEmpty())?.workspace_id
     val settings = LocalAppLockControls.current?.let { { open(Routes.SECURITY) } }
     val listActions = ChatListActions(
-        onOpenChat = { row -> openOn(row.hostId, Routes.thread(row.workspaceId, row.threadId)) },
+        onOpenChat = { row -> openOn(row.hostId, Routes.thread(row.workspaceId, row.threadId, row.hostId)) },
         onRetry = devicesModel::retry,
         onNewChat = {
             val ws = filter.wsId
@@ -716,13 +756,14 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     if (liveSettings) CompanionSettingsSheet(companion, manage, browseState, voice, live, companionTranscript, focusLive = true) { liveSettings = false }
     if (companionEditing || companionCreating) CompanionSettingsSheet(companion, manage, browseState, voice, live, companionTranscript,
         startAdding = companionCreating,
-        onCreated = { createdId ->
-            companionEditing = false; companionCreating = false
+        devices = devices,
+        initialCreateHostId = companionCreateInitialHost ?: hostsState.active,
+        onCreatedOnHost = { createdHost, createdId ->
+            companionEditing = false; companionCreating = false; companionCreateInitialHost = null
             if (!createdId.isNullOrEmpty()) {
-                val createdHost = hosts.state.value.active
-                if (createdHost != null) openCompanionTarget(createdHost, createdId) else nav.openCompanion(createdId)
+                if (createdHost.isNotEmpty()) openCompanionTarget(createdHost, createdId) else nav.openCompanion(createdId)
             }
-        }) { companionEditing = false; companionCreating = false }
+        }) { companionEditing = false; companionCreating = false; companionCreateInitialHost = null }
     if (companionRoutines) companionNow.active?.let { a ->
         ScheduledSheet(companion, manage, browseState, a, onOpenChat = { ws, chat -> companionRoutines = false; open(Routes.thread(ws, chat)) },
             onDismiss = { companionRoutines = false })
@@ -803,11 +844,17 @@ private fun Graph(nav: NavHostController, hosts: HostsModel, browse: BrowseModel
                 }) { nav.popBackStack() }
         }
         manageRoutes(nav, browse, manage, openThread, openWorkspace)
-        composable(Routes.THREAD) { entry ->
+        composable(Routes.THREAD, arguments = listOf(navArgument("host") { defaultValue = "" })) { entry ->
             val args = entry.arguments
             val ws = args?.getString("ws").orEmpty()
-            ThreadRoute(hosts, browse, manage, ws, args?.getString("thread").orEmpty(), showHosts, onCitation = { openFile(ws, it) }, onThreadAction = onThreadAction,
-                onOpenThread = { nav.navigate(Routes.thread(ws, it)) }, onOpenAgent = { childWs, child -> nav.navigate(Routes.thread(childWs, child)) }) { nav.popBackStack() }
+            val expectedHost = args?.getString("host").orEmpty()
+            val browseNow by browse.state.collectAsState()
+            if (expectedHost.isNotEmpty() && browseNow.hostId != expectedHost) {
+                Box(Modifier.fillMaxSize())
+            } else {
+                ThreadRoute(hosts, browse, manage, ws, args?.getString("thread").orEmpty(), showHosts, onCitation = { openFile(ws, it) }, onThreadAction = onThreadAction,
+                    onOpenThread = { nav.navigate(Routes.thread(ws, it, expectedHost)) }, onOpenAgent = { childWs, child -> nav.navigate(Routes.thread(childWs, child, expectedHost)) }) { nav.popBackStack() }
+            }
         }
         composable(Routes.TERMINAL) { entry ->
             val args = entry.arguments

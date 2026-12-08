@@ -217,4 +217,88 @@ final class UnifiedCompanionRosterTests: XCTestCase {
         XCTAssertEqual(reopenedB.input.text, "Draft on SLS")
         await harness.close()
     }
+
+    func testSidebarRetainsSelectedCompanionAcrossOtherHostThreadAndRefresh() {
+        let lightning = hostInput(id: "lightning", label: "Lightning", companions: [companionRow(id: "cmp_j", name: "Juniper", lead: true)])
+        let richetech = hostInput(id: "richetech", label: "Richetech", companions: [])
+        let roster1 = buildUnifiedCompanionRoster(hosts: [lightning, richetech], activeHostID: "lightning")
+        let disp1 = resolveSidebarCompanionSelection(
+            roster: roster1,
+            hosts: [lightning, richetech],
+            hostsLoaded: true,
+            retained: nil,
+            activeHostID: "lightning"
+        )
+        XCTAssertEqual(disp1.selected?.hostID, "lightning")
+        XCTAssertEqual(disp1.selected?.row.id, "cmp_j")
+        XCTAssertFalse(disp1.showPicker)
+        XCTAssertFalse(disp1.confirmedEmpty)
+        XCTAssertEqual(disp1.action, .directOpen(hostID: "lightning", companionID: "cmp_j"))
+
+        // Opening a thread on Richetech (0 companions) keeps Juniper retained without yellow placeholder.
+        let roster2 = buildUnifiedCompanionRoster(hosts: [lightning, richetech], activeHostID: "richetech")
+        let disp2 = resolveSidebarCompanionSelection(
+            roster: roster2,
+            hosts: [lightning, richetech],
+            hostsLoaded: true,
+            retained: disp1.retained,
+            activeHostID: "richetech"
+        )
+        XCTAssertEqual(disp2.selected?.hostID, "lightning")
+        XCTAssertEqual(disp2.selected?.row.id, "cmp_j")
+        XCTAssertFalse(disp2.confirmedEmpty)
+        XCTAssertFalse(disp2.showPicker)
+        XCTAssertEqual(disp2.action, .directOpen(hostID: "lightning", companionID: "cmp_j"))
+
+        // Transient refresh on Lightning while on Richetech still retains Juniper (never flashes empty).
+        let refreshingLightning = hostInput(id: "lightning", label: "Lightning", companions: nil, loaded: false)
+        let roster3 = buildUnifiedCompanionRoster(hosts: [refreshingLightning, richetech], activeHostID: "richetech")
+        let disp3 = resolveSidebarCompanionSelection(
+            roster: roster3,
+            hosts: [refreshingLightning, richetech],
+            hostsLoaded: true,
+            retained: disp2.retained,
+            activeHostID: "richetech"
+        )
+        XCTAssertEqual(disp3.selected?.hostID, "lightning")
+        XCTAssertEqual(disp3.selected?.row.id, "cmp_j")
+        XCTAssertFalse(disp3.confirmedEmpty)
+        XCTAssertTrue(disp3.showAvatar)
+
+        // Confirmed empty ONLY when Lightning also confirms 0 companions.
+        let emptyLightning = hostInput(id: "lightning", label: "Lightning", companions: [])
+        let roster4 = buildUnifiedCompanionRoster(hosts: [emptyLightning, richetech], activeHostID: "richetech")
+        let disp4 = resolveSidebarCompanionSelection(
+            roster: roster4,
+            hosts: [emptyLightning, richetech],
+            hostsLoaded: true,
+            retained: disp3.retained,
+            activeHostID: "richetech"
+        )
+        XCTAssertNil(disp4.selected)
+        XCTAssertTrue(disp4.confirmedEmpty)
+        XCTAssertFalse(disp4.showPicker)
+        XCTAssertEqual(disp4.action, .openEmptyOrCreate)
+    }
+
+    func testCreateCompanionHomesFilterDeduplicateAndStayPinnedOnDisconnect() {
+        let lightning = hostInput(id: "lightning", label: "Lightning", companions: [companionRow(id: "cmp_j", name: "Juniper")], runtimeID: "rt-l")
+        let dupOffline = hostInput(id: "lightning-lan", label: "Lightning LAN", companions: [companionRow(id: "cmp_j", name: "Juniper")],
+                                   runtimeID: "rt-l", phase: "reconnecting", connectionNotice: true, connection: "offline", status: .offline)
+        let richetech = hostInput(id: "richetech", label: "Richetech", companions: [], runtimeID: "rt-r")
+        let readOnly = hostInput(id: "ro", label: "ReadOnly", companions: [], runtimeID: "rt-ro", scopes: ["chat:read"])
+        let homes = buildCreateCompanionHomes(hosts: [lightning, dupOffline, richetech, readOnly], activeHostID: "lightning")
+        XCTAssertEqual(homes.map(\.hostID), ["lightning", "richetech"])
+        XCTAssertTrue(homes.allSatisfy(\.canCreate))
+
+        // Pin selection to Richetech; disconnecting Richetech keeps Richetech pinned & unavailable (never falls back to Lightning).
+        let offlineRichetech = hostInput(id: "richetech", label: "Richetech", companions: [],
+                                         runtimeID: "rt-r", phase: "failed", connectionNotice: true, connection: "offline", status: .offline)
+        let homesAfter = buildCreateCompanionHomes(hosts: [lightning, offlineRichetech], activeHostID: "lightning")
+        let pinned = resolveSelectedCreateHome(homes: homesAfter, selectedHostID: "richetech", selectedHostLabel: "Richetech", fallbackHostID: "lightning")
+        XCTAssertEqual(pinned?.hostID, "richetech")
+        XCTAssertEqual(pinned?.label, "Richetech")
+        XCTAssertEqual(pinned?.canCreate, false)
+        XCTAssertNotNil(pinned?.unavailableReason)
+    }
 }

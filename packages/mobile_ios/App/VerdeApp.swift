@@ -104,8 +104,9 @@ struct RootView: View {
     @State private var addingDevice = false
     private var companionSurface: CompanionSurfaceState { navigation.companionSurface }
     @State private var companionSettings = false
-    /// The New companion sheet.
+    /// The New companion sheet and its preferred initial Home machine.
     @State private var companionCreating = false
+    @State private var companionCreateInitialHost: String?
     /// Companion settings open on the Live voice keys (a Live error's repair).
     @State private var companionSettingsLive = false
     /// The Live call bar's captions and full view, shared with the companion sheet.
@@ -202,6 +203,10 @@ struct RootView: View {
                     CompanionModel.triggerHostRefresh(session)
                 }
             }
+            // Keep retained sidebar companion synced across thread switches and refreshes.
+            .onChange(of: sidebarCompanionDisplay.retained, initial: true) { _, next in
+                companionSurface.retainedSidebarCompanion = next
+            }
             // A removed device resets the filter to All and drops its routes (no stale screens).
             .onChange(of: hostIDs) { _, ids in hostsChanged(ids) }
             // A scoped workspace its device no longer lists resets the scope.
@@ -236,9 +241,9 @@ struct RootView: View {
         return (browse.hostID ?? "") + "|" + parts.joined(separator: ",")
     }
 
-    /// Unified live companion roster across all authorized connected Verde daemons.
-    private var unifiedRoster: UnifiedCompanionRoster {
-        let inputs: [UnifiedCompanionHostInput] = hosts.rows.map { row in
+    /// Per-host inputs for unified companion roster and sidebar retention.
+    private var unifiedHostInputs: [UnifiedCompanionHostInput] {
+        hosts.rows.map { row in
             let pinned = browse.pinned(row.saved.id)
             let session = hosts.session(row.saved.id)
             let compView = decodeCompanionView(session?.store.snapshots["companion"])
@@ -253,7 +258,24 @@ struct RootView: View {
                 status: deviceStatus(pinned.state)
             )
         }
-        return buildUnifiedCompanionRoster(hosts: inputs, activeHostID: hosts.active, activeList: companion.list)
+    }
+
+    /// Unified live companion roster across all authorized connected Verde daemons.
+    private var unifiedRoster: UnifiedCompanionRoster {
+        buildUnifiedCompanionRoster(hosts: unifiedHostInputs, activeHostID: hosts.active, activeList: companion.list)
+    }
+
+    /// Resolved sidebar companion display retaining the last selected `(homeHostID, companionID)`
+    /// across thread switches and transient refreshes; empty only when global roster is confirmed empty.
+    private var sidebarCompanionDisplay: SidebarCompanionDisplay {
+        resolveSidebarCompanionSelection(
+            roster: unifiedRoster,
+            hosts: unifiedHostInputs,
+            hostsLoaded: !hosts.loading,
+            retained: companionSurface.retainedSidebarCompanion,
+            activeHostID: hosts.active,
+            activeHostCompanion: companion.active
+        )
     }
 
     private var hostIDs: [String] { hosts.catalog.hosts.map(\.id) }
@@ -302,25 +324,31 @@ struct RootView: View {
     /// The list header's avatar (and, under 700 points, the pushed screens' bars).
     private var companionEntry: CompanionHeaderEntry? {
         let roster = unifiedRoster
-        guard companion.available || roster.anySupported || !roster.entries.isEmpty else { return nil }
+        let display = sidebarCompanionDisplay
+        guard companion.available || roster.anySupported || !roster.entries.isEmpty || display.selected != nil else { return nil }
         return CompanionHeaderEntry(model: companion, voice: companionVoice, live: live,
-                                    open: { openSidebarCompanion() }, settings: { companionSettings = true }, roster: roster)
+                                    open: { openSidebarCompanion() }, settings: { companionSettings = true },
+                                    roster: roster, sidebarDisplay: display)
     }
 
     /// Sidebar companion entry rule:
-    /// - Exactly 1 accessible companion across hosts -> open it directly on its home daemon.
-    /// - 2+ companions anywhere (including same host) -> open one unified selectable list.
-    /// - 0 companions (or initial loading) -> open existing empty/create (or loading) flow.
+    /// - Retain last selected `(homeHostID, companionID)` across thread switches & refreshes.
+    /// - Picker ONLY when > 1 companions exist globally.
+    /// - Exactly 1 accessible companion: open directly on its home daemon without rerouting any open thread.
+    /// - Empty/create ONLY when global roster is confirmed empty.
     private func openSidebarCompanion() {
         companionSurface.flushActiveDraft()
-        let roster = unifiedRoster
-        switch roster.action {
+        let display = sidebarCompanionDisplay
+        switch display.action {
         case .directOpen(let hostID, let companionID):
             openCompanionDirect(hostID: hostID, companionID: companionID)
         case .openList:
             guard let anchor = hosts.active ?? hosts.rows.first?.saved.id else { return }
             navigation.openCompanionsList(host: anchor)
-        case .openEmptyOrCreate, .openLoading:
+        case .openEmptyOrCreate:
+            companionCreateInitialHost = hosts.active ?? hosts.rows.first?.saved.id
+            companionCreating = true
+        case .openLoading:
             guard let host = hosts.active ?? hosts.rows.first?.saved.id else { return }
             companionSurface.selectedTarget = nil
             navigation.openCompanion(host: host)
@@ -330,6 +358,9 @@ struct RootView: View {
     /// Opens a known companion directly on its authoritative home daemon.
     private func openCompanionDirect(hostID: String, companionID: String, fromList: Bool = false) {
         companionSurface.flushActiveDraft()
+        if let found = unifiedRoster.find(hostID: hostID, companionID: companionID) {
+            companionSurface.retainedSidebarCompanion = RetainedSidebarCompanion(hostID: found.hostID, companionID: found.row.id, entry: found)
+        }
         if hosts.active != hostID { _ = hosts.select(hostID) }
         Task { await companion.select(companionID) }
         if fromList {
@@ -370,7 +401,7 @@ struct RootView: View {
                 openCompanionDirect(hostID: hostID, companionID: companionID, fromList: true)
             },
             onCreateOnHost: { hostID in
-                if hosts.active != hostID { _ = hosts.select(hostID) }
+                companionCreateInitialHost = hostID.isEmpty ? hosts.active : hostID
                 companionCreating = true
             },
             onSettings: { companionSettings = true },
@@ -396,6 +427,10 @@ struct RootView: View {
             path.append(route)
         }, targetHostID: hostID, targetCompanionID: companionID, roster: unifiedRoster, openUnifiedCompanions: {
             navigation.openCompanionsList(host: hostID)
+        }, onCreatedCompanion: { createdHostID, createdID in
+            if let createdID, !createdID.isEmpty {
+                openCompanionDirect(hostID: createdHostID, companionID: createdID)
+            }
         })
     }
 
@@ -428,7 +463,17 @@ struct RootView: View {
             HostsScreen(model: hosts, onDone: { devicesSheet = false }).preferredColorScheme(appearance.resolvedScheme)
         }
         .accessibleSheet(isPresented: $companionCreating) {
-            CompanionCreateSheet(model: companion, browse: browse).preferredColorScheme(appearance.resolvedScheme)
+            CompanionCreateSheet(
+                model: companion,
+                browse: browse,
+                initialHostID: companionCreateInitialHost ?? hosts.active,
+                onCreatedHost: { createdHostID, createdID in
+                    companionCreateInitialHost = nil
+                    if let createdID, !createdID.isEmpty {
+                        openCompanionDirect(hostID: createdHostID, companionID: createdID)
+                    }
+                }
+            ).preferredColorScheme(appearance.resolvedScheme)
         }
         .modifier(AddHostAlert(model: hosts, isPresented: $addingDevice))
     }

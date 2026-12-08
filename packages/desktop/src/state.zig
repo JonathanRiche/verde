@@ -13772,6 +13772,19 @@ pub const AppState = struct {
         self.companion_sync.pump(self.storage.pref_path, roster.loaded, unixTimestampMs());
         if (self.runtime_service) |service| {
             if (self.remote_companion_sync.poll(self.allocator, service, &self.companion_roster, unixTimestampMs())) {
+                if (self.remote_companion_sync.takeCreateOutcome()) |outcome| {
+                    self.companion_controller.sheet.submitting = false;
+                    if (outcome.succeeded) {
+                        if (self.companion_controller.menu == .create) self.companion_controller.closeMenu();
+                        if (!outcome.created_id.isEmpty()) {
+                            if (self.companion_roster.indexForIdentity(outcome.host_id.slice(), outcome.created_id.slice())) |idx| {
+                                self.selectCompanion(idx);
+                            }
+                        }
+                    } else {
+                        self.companion_controller.sheet.error_text.set(outcome.error_message.slice());
+                    }
+                }
                 self.markDirty();
             }
         }
@@ -15180,11 +15193,11 @@ pub const AppState = struct {
         self.afterCompanionRosterChange();
     }
 
-    /// Opens the create sheet (Cubby, Steady, new-chat default brain).
+    /// Opens the create sheet (Cubby, Steady, new-chat default brain) with Home machine near top.
     pub fn createCompanion(self: *AppState) void {
-        if (self.companion_roster.isFull()) {
+        if (!self.companion_roster.anyHomeCanCreate()) {
             self.companion_controller.closeMenu();
-            self.companion_controller.ui_error = "You already have eight companions.";
+            self.companion_controller.ui_error = "No connected home machine can create another companion.";
             self.markDirty();
             return;
         }
@@ -15193,10 +15206,82 @@ pub const AppState = struct {
         self.companion_controller.show();
         self.fillCompanionSheetWorkspaces();
         self.companion_controller.openSheet(.create, .{}, .steady);
-        self.companion_controller.sheet.brain = self.companionDefaultBrainIndex();
-        self.resetCompanionSheetModel();
+        // Anchor initial Home machine to active companion's host if eligible, else first eligible home.
+        var initial_host: []const u8 = "";
+        var initial_label: []const u8 = "";
+        if (self.companion_roster.activeConst()) |cur| {
+            const candidate = self.companion_roster.resolveCreateHome(cur.hostIdSlice(), cur.hostLabelSlice());
+            if (candidate.can_create) {
+                initial_host = cur.hostIdSlice();
+                initial_label = candidate.label.slice();
+            }
+        }
+        const resolved = self.companion_roster.resolveCreateHome(initial_host, initial_label);
+        self.selectCompanionCreateHome(resolved.host_id.slice(), resolved.label.slice());
         self.blurCompanionComposer();
         self.markDirty();
+    }
+
+    /// Eligible Home machine choices for the New companion sheet, keeping any pinned unavailable
+    /// host at the front so refresh/disconnect never silently jumps to another machine.
+    pub fn companionCreateHomeChoices(self: *const AppState, out: *[companion_roster_mod.MAX_REMOTE_HOSTS + 2]companion_roster_mod.CreateHome) usize {
+        var raw: [companion_roster_mod.MAX_REMOTE_HOSTS + 1]companion_roster_mod.CreateHome = undefined;
+        const raw_count = self.companion_roster.eligibleCreateHomes(&raw);
+        const sheet = &self.companion_controller.sheet;
+        const pinned = self.resolveCompanionCreateHome();
+        var count: usize = 0;
+        var pinned_present = false;
+        for (raw[0..raw_count]) |h| {
+            if (h.host_id.eql(pinned.host_id.slice())) pinned_present = true;
+        }
+        if (!pinned_present and !sheet.home_host_id.isEmpty()) {
+            out[count] = pinned;
+            count += 1;
+        }
+        for (raw[0..raw_count]) |h| {
+            if (count >= out.len) break;
+            out[count] = h;
+            count += 1;
+        }
+        return count;
+    }
+
+    /// Resolves the currently selected Home machine in New companion without silently falling back.
+    pub fn resolveCompanionCreateHome(self: *const AppState) companion_roster_mod.CreateHome {
+        const sheet = &self.companion_controller.sheet;
+        return self.companion_roster.resolveCreateHome(sheet.home_host_id.slice(), sheet.home_host_label.slice());
+    }
+
+    /// Selects a Home machine in the New companion sheet, preserving all form fields while rebinding
+    /// provider/model choices to that daemon.
+    pub fn selectCompanionCreateHome(self: *AppState, host_id: []const u8, label: []const u8) void {
+        const sheet = &self.companion_controller.sheet;
+        sheet.home_host_id.set(host_id);
+        if (label.len > 0) sheet.home_host_label.set(label);
+        sheet.error_text.set("");
+        if (std.mem.eql(u8, host_id, companion_roster_mod.LOCAL_HOST_ID)) {
+            sheet.brain = self.companionDefaultBrainIndex();
+            self.resetCompanionSheetModel();
+        } else {
+            sheet.brain = 0;
+            sheet.model = 0;
+            sheet.effort = 0;
+            sheet.fast = false;
+            if (self.runtime_service) |service| {
+                self.remote_companion_sync.fetchCreateCatalog(service, host_id);
+            } else if (!self.remote_companion_sync.create_catalog.host_id.eql(host_id)) {
+                self.remote_companion_sync.create_catalog.resetFor(host_id);
+                self.remote_companion_sync.create_catalog.loading = false;
+            }
+        }
+        self.markDirty();
+    }
+
+    /// True when the currently selected Home machine is available and can accept companion.create.
+    pub fn canSubmitCompanionCreate(self: *const AppState) bool {
+        if (self.companion_controller.sheet.submitting) return false;
+        const home = self.resolveCompanionCreateHome();
+        return home.can_create;
     }
 
     /// Opens the Edit sheet for the active companion.
@@ -15294,21 +15379,63 @@ pub const AppState = struct {
         return self.companionDefaultModelRef(provider);
     }
 
-    /// Sends `companion.create`. Scope is always `all` on create.
+    /// Sends `companion.create` strictly to the selected Home machine (never silently creating elsewhere).
     pub fn submitCompanionCreate(self: *AppState, raw_name: []const u8) void {
         const sheet = &self.companion_controller.sheet;
         if (sheet.submitting) return;
+        const home = self.resolveCompanionCreateHome();
+        if (!home.can_create) {
+            const msg = if (!home.unavailable_reason.isEmpty()) home.unavailable_reason.slice() else "The selected home machine is unavailable.";
+            sheet.error_text.set(msg);
+            return self.markDirty();
+        }
         const name = companion_roster_mod.cleanName(raw_name);
         if (name.len == 0) {
             sheet.error_text.set("Give your companion a name.");
             return self.markDirty();
         }
-        if (self.companion_roster.nameTaken(name, null)) {
-            sheet.error_text.set("Another companion already uses that name.");
+        if (self.companion_roster.nameTakenOnHost(home.host_id.slice(), name)) {
+            sheet.error_text.set("Another companion on that machine already uses that name.");
             return self.markDirty();
         }
         var color_buffer: [7]u8 = undefined;
-        // R1: a companion always has an explicit harness and model.
+        if (home.is_remote) {
+            const cat = &self.remote_companion_sync.create_catalog;
+            if (!cat.host_id.eql(home.host_id.slice()) or cat.provider_count == 0) {
+                sheet.error_text.set("No harness is available on the selected home machine yet.");
+                return self.markDirty();
+            }
+            const p_idx = @min(sheet.brain, cat.provider_count - 1);
+            const provider_id = cat.providers[p_idx].id.slice();
+            var models: [remote_companion_sync_mod.MAX_REMOTE_MODELS]remote_companion_sync_mod.RemoteModelOption = undefined;
+            const model_count = cat.modelsForProvider(provider_id, &models);
+            if (model_count == 0) {
+                sheet.error_text.set("Pick a model available on the selected home machine.");
+                return self.markDirty();
+            }
+            const model_id = models[@min(sheet.model, model_count - 1)].id.slice();
+            const service = self.runtime_service orelse {
+                sheet.error_text.set("The selected home machine is not connected.");
+                return self.markDirty();
+            };
+            const started = self.remote_companion_sync.beginCreateCompanion(service, home.host_id.slice(), .{
+                .name = name,
+                .look = @tagName(sheet.appearance.look),
+                .shape = @tagName(sheet.appearance.shape),
+                .color = sheet.appearance.color.format(&color_buffer),
+                .autonomy = @tagName(sheet.autonomy),
+                .provider = provider_id,
+                .model = model_id,
+            });
+            if (!started) {
+                sheet.error_text.set("Could not reach the selected home machine. Your form was preserved.");
+                return self.markDirty();
+            }
+            sheet.submitting = true;
+            sheet.error_text.set("");
+            return self.markDirty();
+        }
+        // Local daemon create path.
         const provider = self.companionSheetBrainProvider() orelse {
             sheet.error_text.set("Connect a provider in Settings → Providers first.");
             return self.markDirty();

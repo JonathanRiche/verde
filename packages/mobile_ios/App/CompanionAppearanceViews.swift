@@ -308,7 +308,13 @@ struct CompanionCreateView: View {
     let browse: BrowseModel
     /// Shown inside the sheet as the first-run state (no Cancel).
     var firstRun = false
+    /// Preferred initial Home machine id (falls back to active or first eligible home).
+    var initialHostID: String? = nil
+    /// Called with `(homeHostID, createdCompanionID)` right after creation succeeds.
+    var onCreatedHost: ((_ hostID: String, _ companionID: String?) -> Void)? = nil
     var done: () -> Void = {}
+    @State private var selectedHostID: String?
+    @State private var selectedHostLabel: String?
     @State private var appearance = CompanionAppearance()
     @State private var name = ""
     @State private var autonomy = CompanionAutonomy.steady
@@ -331,6 +337,50 @@ struct CompanionCreateView: View {
     @AppStorage(CompanionLookPrefs.matchThemeKey) private var matchTheme = true
 
     private var cleanName: String { cleanCompanionName(name) }
+
+    /// Actual paired daemons with stable identity and create permission.
+    private var createHomes: [CreateCompanionHome] {
+        let inputs: [UnifiedCompanionHostInput] = browse.hosts.rows.map { row in
+            let pinned = browse.pinned(row.saved.id)
+            let session = browse.hosts.session(row.saved.id)
+            let compView = decodeCompanionView(session?.store.snapshots["companion"])
+            return UnifiedCompanionHostInput(
+                hostID: row.saved.id,
+                label: row.saved.label,
+                host: row.view,
+                fatal: row.fatal,
+                networkAvailable: pinned.state.networkAvailable,
+                view: compView,
+                workspaces: pinned.state.workspaces?.items ?? [],
+                status: deviceStatus(pinned.state)
+            )
+        }
+        return buildCreateCompanionHomes(hosts: inputs, activeHostID: browse.hosts.active, activeList: model.list)
+    }
+
+    private var resolvedHome: CreateCompanionHome? {
+        resolveSelectedCreateHome(
+            homes: createHomes,
+            selectedHostID: selectedHostID,
+            selectedHostLabel: selectedHostLabel,
+            fallbackHostID: initialHostID ?? browse.hostID
+        )
+    }
+
+    private var displayedHomes: [CreateCompanionHome] {
+        let homes = createHomes
+        if let resolvedHome, !homes.contains(where: { $0.hostID == resolvedHome.hostID }) {
+            return [resolvedHome] + homes
+        }
+        return homes
+    }
+
+    private var targetList: CompanionList? { resolvedHome?.list ?? model.list }
+    private var targetWorkspaces: [Workspace] {
+        if let resolvedHome { return resolvedHome.workspaces }
+        return browse.state.workspaces?.items ?? []
+    }
+    private var canCreateOnSelectedHome: Bool { resolvedHome?.canCreate ?? true }
 
     /// The New chat view for the catalog workspace.
     private var newChat: ManageNewChat? {
@@ -359,6 +409,47 @@ struct CompanionCreateView: View {
 
     var body: some View {
         Form {
+            if let home = resolvedHome {
+                Section {
+                    if displayedHomes.count <= 1 {
+                        HStack {
+                            Text(home.label).font(VerdeTheme.ui(15, bold: true))
+                            Spacer(minLength: 8)
+                            if !home.canCreate {
+                                Text("Unavailable").font(VerdeTheme.ui(12, bold: true)).foregroundStyle(VerdeTheme.warning)
+                            }
+                        }
+                        .accessibilityIdentifier("companion-create-home-single")
+                    } else {
+                        Picker("Home machine", selection: Binding(
+                            get: { home.hostID },
+                            set: { picked in
+                                guard picked != selectedHostID else { return }
+                                selectedHostID = picked
+                                selectedHostLabel = displayedHomes.first(where: { $0.hostID == picked })?.label ?? picked
+                                provider = ""
+                                modelID = ""
+                                effort = ""
+                                speed = ""
+                                scopeIDs = []
+                                error = nil
+                            }
+                        )) {
+                            ForEach(displayedHomes) { item in
+                                Text(item.canCreate ? item.label : "\(item.label) (offline)").tag(item.hostID)
+                            }
+                        }
+                        .accessibilityIdentifier("companion-create-home-picker")
+                    }
+                    if let reason = home.unavailableReason {
+                        Text(reason)
+                            .font(VerdeTheme.ui(12))
+                            .foregroundStyle(VerdeTheme.warning)
+                            .textSelection(.enabled)
+                            .accessibilityIdentifier("companion-create-home-unavailable")
+                    }
+                } header: { SectionTitle("Home machine") }
+            }
             Section {
                 VStack(spacing: 8) {
                     CompanionAvatar(appearance: appearance, state: .thinking, width: 110,
@@ -384,7 +475,7 @@ struct CompanionCreateView: View {
                 HStack {
                     TextField("Name", text: $name).textInputAutocapitalization(.words).submitLabel(.done)
                         .accessibilityIdentifier("companion-create-name")
-                    Button { name = suggestCompanionName(taken: model.list, avoiding: name) } label: {
+                    Button { name = suggestCompanionName(taken: targetList, avoiding: name) } label: {
                         Image(systemName: "dice").frame(width: 44, height: 44)
                     }
                     .buttonStyle(.plain)
@@ -409,7 +500,7 @@ struct CompanionCreateView: View {
                 .accessibilityIdentifier("companion-create-scope")
                 if scope == .selected {
                     CompanionScopeEditor(scope: $scope, selected: $scopeIDs,
-                                         workspaces: workspacesBesideCompanionRow(browse.state.workspaces?.items ?? [], rowShown: true))
+                                         workspaces: workspacesBesideCompanionRow(targetWorkspaces, rowShown: true))
                 }
             } footer: { Text(scope == .all ? "Every workspace, including ones you add later." : "Pick at least one workspace.") }
             if appearance.look == .cubby {
@@ -434,7 +525,7 @@ struct CompanionCreateView: View {
                     if working { ProgressView() } else { Text(cleanName.isEmpty ? "Meet your companion" : "Meet \(cleanName)") }
                 }
                 .buttonStyle(PrimaryButtonStyle())
-                .disabled(working || cleanName.isEmpty || provider.isEmpty || modelID.isEmpty || (scope == .selected && scopeIDs.isEmpty))
+                .disabled(working || !canCreateOnSelectedHome || cleanName.isEmpty || provider.isEmpty || modelID.isEmpty || (scope == .selected && scopeIDs.isEmpty))
                 .keyboardShortcut(.defaultAction)
                 .accessibilityIdentifier("companion-create")
                 .listRowBackground(Color.clear)
@@ -456,9 +547,15 @@ struct CompanionCreateView: View {
             guard !value.isEmpty, let manage, let home = catalogWorkspace, newChat?.selection.model != value else { return }
             Task { await manage.select(home, ChatSelection(provider: provider, model: value)) }
         }
-        .task {
-            if name.isEmpty { name = suggestCompanionName(taken: model.list) }
-            await loadCatalog()
+        .task(id: resolvedHome?.hostID ?? browse.hostID ?? "") {
+            if selectedHostID == nil, let home = resolvedHome {
+                selectedHostID = home.hostID
+                selectedHostLabel = home.label
+            } else if let home = resolvedHome, home.hostID == selectedHostID, !home.label.isEmpty {
+                selectedHostLabel = home.label
+            }
+            if name.isEmpty { name = suggestCompanionName(taken: targetList) }
+            await loadCatalog(forHost: resolvedHome?.hostID ?? browse.hostID)
         }
     }
 
@@ -508,11 +605,16 @@ struct CompanionCreateView: View {
         return AnyView(Text(title))
     }
 
-    /// The host's harnesses as New chat offers them, preselecting the new-chat default (else Claude).
-    private func loadCatalog() async {
+    /// The selected Home machine's harnesses as New chat offers them, preselecting its default (else Claude).
+    private func loadCatalog(forHost hostID: String?) async {
+        catalogLoaded = false
+        catalogWorkspace = nil
+        manage = nil
         defer { catalogLoaded = true }
-        guard let home = mostRecentOpenWorkspace(browse.state.workspaces?.items ?? [])?.workspace_id else { return }
-        let next = ManageModel(browse: browse)
+        let targetBrowse = hostID.map { browse.pinned($0) } ?? browse
+        let workspaces = targetBrowse.state.workspaces?.items ?? targetWorkspaces
+        guard let home = mostRecentOpenWorkspace(workspaces)?.workspace_id else { return }
+        let next = ManageModel(browse: targetBrowse)
         await next.start()
         manage = next
         catalogWorkspace = home
@@ -533,10 +635,24 @@ struct CompanionCreateView: View {
 
     private func create() async {
         error = nil
+        if let home = resolvedHome, !home.canCreate {
+            error = home.unavailableReason ?? "The selected home machine is unavailable."
+            return
+        }
         working = true
         defer { working = false }
         let draft = CompanionDraft(name: name, appearance: appearance, autonomy: autonomy, provider: provider, model: modelID,
                                    effort: effort, speed: speed)
+        if let targetHost = resolvedHome?.hostID {
+            let outcome = await model.create(draft, onHost: targetHost, scope: scope, scopeWorkspaceIDs: scopeIDs.sorted())
+            if let failure = outcome.error { error = failure; return }
+            if let onCreatedHost {
+                onCreatedHost(targetHost, outcome.id)
+            }
+            done()
+            if !firstRun { dismiss() }
+            return
+        }
         if let failure = await model.create(draft) { error = failure; return }
         // Create never sends a scope; "Only selected…" is set on the new companion right away.
         if scope == .selected, let id = model.active?.id {
@@ -554,11 +670,13 @@ struct CompanionCreateView: View {
 struct CompanionCreateSheet: View {
     let model: CompanionModel
     let browse: BrowseModel
+    var initialHostID: String? = nil
+    var onCreatedHost: ((_ hostID: String, _ companionID: String?) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
-            CompanionCreateView(model: model, browse: browse)
+            CompanionCreateView(model: model, browse: browse, initialHostID: initialHostID, onCreatedHost: onCreatedHost)
                 .navigationTitle("New companion")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement: .cancellationAction) { BarButton("Cancel") { dismiss() }.keyboardShortcut(.cancelAction) } }

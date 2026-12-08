@@ -114,6 +114,81 @@ pub const RemoteMessage = struct {
 };
 
 pub const MAX_REMOTE_MESSAGES: usize = 64;
+pub const MAX_REMOTE_PROVIDERS: usize = 8;
+pub const MAX_REMOTE_MODELS: usize = 32;
+
+pub const RemoteProviderOption = struct {
+    id: roster_mod.Text(32) = .{},
+    label: roster_mod.Text(48) = .{},
+    ready: bool = true,
+};
+
+pub const RemoteModelOption = struct {
+    provider: roster_mod.Text(32) = .{},
+    id: roster_mod.Text(96) = .{},
+    label: roster_mod.Text(96) = .{},
+};
+
+/// Provider/model choices bound strictly to the currently selected remote Home machine.
+pub const RemoteCreateCatalog = struct {
+    host_id: roster_mod.Text(64) = .{},
+    providers: [MAX_REMOTE_PROVIDERS]RemoteProviderOption = [_]RemoteProviderOption{.{}} ** MAX_REMOTE_PROVIDERS,
+    provider_count: usize = 0,
+    models: [MAX_REMOTE_MODELS]RemoteModelOption = [_]RemoteModelOption{.{}} ** MAX_REMOTE_MODELS,
+    model_count: usize = 0,
+    loading: bool = false,
+    loaded: bool = false,
+    error_message: roster_mod.Text(160) = .{},
+    in_flight_providers: ?runtime_service_mod.RpcTicket = null,
+    in_flight_models: ?runtime_service_mod.RpcTicket = null,
+
+    pub fn resetFor(self: *RemoteCreateCatalog, host_id: []const u8) void {
+        self.* = .{};
+        self.host_id.set(host_id);
+        self.loading = host_id.len > 0;
+    }
+
+    pub fn providerSlice(self: *const RemoteCreateCatalog) []const RemoteProviderOption {
+        return self.providers[0..self.provider_count];
+    }
+
+    pub fn modelsForProvider(self: *const RemoteCreateCatalog, provider_id: []const u8, out: *[MAX_REMOTE_MODELS]RemoteModelOption) usize {
+        var count: usize = 0;
+        for (self.models[0..self.model_count]) |m| {
+            if (m.provider.isEmpty() or m.provider.eql(provider_id)) {
+                out[count] = m;
+                count += 1;
+            }
+        }
+        return count;
+    }
+};
+
+pub const RemoteCreateOutcome = struct {
+    finished: bool = false,
+    succeeded: bool = false,
+    host_id: roster_mod.Text(64) = .{},
+    created_id: roster_mod.Text(64) = .{},
+    error_message: roster_mod.Text(160) = .{},
+};
+
+pub const RemoteCreateRequest = struct {
+    name: []const u8,
+    look: []const u8,
+    shape: []const u8,
+    color: []const u8,
+    autonomy: []const u8,
+    provider: []const u8,
+    model: []const u8,
+    effort: []const u8 = "",
+    speed: []const u8 = "",
+};
+
+const RemoteCreateJob = struct {
+    host_id: roster_mod.Text(64) = .{},
+    in_flight: ?runtime_service_mod.RpcTicket = null,
+    outcome: RemoteCreateOutcome = .{},
+};
 
 pub const RemoteChatView = struct {
     host_id: roster_mod.Text(64) = .{},
@@ -148,6 +223,8 @@ trackers: [MAX_REMOTE_PROFILES]ProfileTracker = [_]ProfileTracker{.{}} ** MAX_RE
 tracker_count: usize = 0,
 drafts: DraftStore = .{},
 active_remote_chat: RemoteChatView = .{},
+create_catalog: RemoteCreateCatalog = .{},
+create_job: RemoteCreateJob = .{},
 
 pub fn deinit(self: *Self) void {
     self.* = .{};
@@ -229,8 +306,10 @@ pub fn poll(
         }
     }
 
-    // 2. Collect active remote companion chat reads/sends/mutations.
+    // 2. Collect active remote companion chat reads/sends/mutations and create catalog/create RPCs.
     if (self.pollActiveRemoteChat(allocator, service, now_ms)) changed = true;
+    if (self.pollRemoteCreateCatalog(allocator, service)) changed = true;
+    if (self.pollRemoteCreateJob(allocator, service, roster)) changed = true;
 
     // 3. Reconcile snapshots from RuntimeService.
     const snapshots = service.snapshotsAlloc(allocator) catch return changed;
@@ -408,6 +487,234 @@ pub fn deleteRemoteCompanion(
     }) catch return false;
     self.active_remote_chat.in_flight_action = ticket;
     return true;
+}
+
+/// Fetches provider & model choices strictly from the selected remote Home daemon.
+pub fn fetchCreateCatalog(
+    self: *Self,
+    service: *runtime_service_mod,
+    profile_id: []const u8,
+) void {
+    self.create_catalog.resetFor(profile_id);
+    if (profile_id.len == 0) return;
+    if (service.beginRpc(profile_id, "providers.status", .{})) |ticket| {
+        self.create_catalog.in_flight_providers = ticket;
+    } else |_| {}
+    if (service.beginRpc(profile_id, "provider.models.list", .{})) |ticket| {
+        self.create_catalog.in_flight_models = ticket;
+    } else |_| {}
+    if (self.create_catalog.in_flight_providers == null and self.create_catalog.in_flight_models == null) {
+        self.create_catalog.loading = false;
+        self.create_catalog.error_message.set("Unable to reach selected home machine for provider options.");
+    }
+}
+
+/// Starts `companion.create` strictly on `profile_id` (never falls back to the local daemon).
+pub fn beginCreateCompanion(
+    self: *Self,
+    service: *runtime_service_mod,
+    profile_id: []const u8,
+    req: RemoteCreateRequest,
+) bool {
+    self.create_job = .{};
+    self.create_job.host_id.set(profile_id);
+    const ticket = service.beginRpc(profile_id, "companion.create", .{
+        .name = req.name,
+        .look = req.look,
+        .shape = req.shape,
+        .color = req.color,
+        .autonomy = req.autonomy,
+        .provider = req.provider,
+        .model = req.model,
+        .effort = req.effort,
+        .speed = req.speed,
+    }) catch {
+        return false;
+    };
+    self.create_job.in_flight = ticket;
+    return true;
+}
+
+/// Consumes a completed remote `companion.create` outcome once.
+pub fn takeCreateOutcome(self: *Self) ?RemoteCreateOutcome {
+    if (!self.create_job.outcome.finished) return null;
+    const out = self.create_job.outcome;
+    self.create_job.outcome = .{};
+    return out;
+}
+
+fn pollRemoteCreateCatalog(
+    self: *Self,
+    allocator: std.mem.Allocator,
+    service: *runtime_service_mod,
+) bool {
+    var changed = false;
+    if (self.create_catalog.in_flight_providers) |ticket| {
+        if (service.takeRpcResult(ticket) catch null) |res_const| {
+            var res = res_const;
+            defer res.deinit();
+            self.create_catalog.in_flight_providers = null;
+            switch (res) {
+                .response => |resp| self.applyProvidersStatusJson(allocator, resp.json),
+                .failed, .canceled => self.create_catalog.error_message.set("Failed to load providers from selected home machine."),
+            }
+            changed = true;
+        }
+    }
+    if (self.create_catalog.in_flight_models) |ticket| {
+        if (service.takeRpcResult(ticket) catch null) |res_const| {
+            var res = res_const;
+            defer res.deinit();
+            self.create_catalog.in_flight_models = null;
+            switch (res) {
+                .response => |resp| self.applyProviderModelsJson(allocator, resp.json),
+                .failed, .canceled => {},
+            }
+            changed = true;
+        }
+    }
+    if (changed and self.create_catalog.in_flight_providers == null and self.create_catalog.in_flight_models == null) {
+        self.create_catalog.loading = false;
+        self.create_catalog.loaded = true;
+    }
+    return changed;
+}
+
+fn pollRemoteCreateJob(
+    self: *Self,
+    allocator: std.mem.Allocator,
+    service: *runtime_service_mod,
+    roster: *roster_mod,
+) bool {
+    const ticket = self.create_job.in_flight orelse return false;
+    const res_const = (service.takeRpcResult(ticket) catch null) orelse return false;
+    var res = res_const;
+    defer res.deinit();
+    self.create_job.in_flight = null;
+    var out: RemoteCreateOutcome = .{ .finished = true };
+    out.host_id = self.create_job.host_id;
+    switch (res) {
+        .response => |resp| {
+            const parsed = std.json.parseFromSlice(std.json.Value, allocator, resp.json, .{}) catch {
+                out.error_message.set("Selected home machine returned an unreadable create response.");
+                self.create_job.outcome = out;
+                return true;
+            };
+            defer parsed.deinit();
+            if (parsed.value == .object) {
+                if (parsed.value.object.get("error")) |err_val| {
+                    if (err_val == .object) {
+                        if (err_val.object.get("message")) |m| if (m == .string and m.string.len > 0) {
+                            out.error_message.set(m.string);
+                        };
+                    }
+                    if (out.error_message.isEmpty()) out.error_message.set("Selected home machine refused to create companion.");
+                    self.create_job.outcome = out;
+                    return true;
+                }
+                if (parsed.value.object.get("result")) |val| {
+                    if (val == .object) {
+                        const result_json = std.json.Stringify.valueAlloc(allocator, val, .{}) catch {
+                            out.error_message.set("Could not decode created companion.");
+                            self.create_job.outcome = out;
+                            return true;
+                        };
+                        defer allocator.free(result_json);
+                        if (roster.applyRemoteCreatedCompanion(allocator, self.create_job.host_id.slice(), result_json)) |created_id| {
+                            out.succeeded = true;
+                            out.created_id.set(created_id);
+                        } else {
+                            out.succeeded = true;
+                        }
+                        if (self.findTracker(self.create_job.host_id.slice())) |t| t.last_list_ms = 0;
+                        self.create_job.outcome = out;
+                        return true;
+                    }
+                }
+            }
+            out.error_message.set("Selected home machine returned an empty create response.");
+        },
+        .failed => {
+            out.error_message.set("Selected home machine is unreachable.");
+        },
+        .canceled => {
+            out.error_message.set("Connection to selected home machine was lost.");
+        },
+    }
+    self.create_job.outcome = out;
+    return true;
+}
+
+pub fn applyProvidersStatusJson(self: *Self, allocator: std.mem.Allocator, raw_json: []const u8) void {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw_json, .{}) catch return;
+    defer parsed.deinit();
+    if (parsed.value != .object) return;
+    const root = parsed.value.object.get("result") orelse parsed.value;
+    if (root != .object) return;
+    const items = root.object.get("providers") orelse return;
+    if (items != .array) return;
+    self.create_catalog.provider_count = 0;
+    for (items.array.items) |item| {
+        if (self.create_catalog.provider_count >= MAX_REMOTE_PROVIDERS) break;
+        if (item != .object) continue;
+        const id_val = item.object.get("id") orelse item.object.get("provider") orelse continue;
+        if (id_val != .string or id_val.string.len == 0) continue;
+        var ready = true;
+        if (item.object.get("available")) |a| if (a == .bool) {
+            ready = a.bool;
+        };
+        if (item.object.get("ready")) |r| if (r == .bool) {
+            ready = r.bool;
+        };
+        if (!ready) continue;
+        var opt: RemoteProviderOption = .{ .ready = true };
+        opt.id.set(id_val.string);
+        if (item.object.get("label")) |l| if (l == .string and l.string.len > 0) opt.label.set(l.string);
+        if (opt.label.isEmpty()) opt.label.set(id_val.string);
+        self.create_catalog.providers[self.create_catalog.provider_count] = opt;
+        self.create_catalog.provider_count += 1;
+    }
+}
+
+pub fn applyProviderModelsJson(self: *Self, allocator: std.mem.Allocator, raw_json: []const u8) void {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw_json, .{}) catch return;
+    defer parsed.deinit();
+    if (parsed.value != .object) return;
+    const root = parsed.value.object.get("result") orelse parsed.value;
+    if (root != .object) return;
+    const items = root.object.get("models") orelse return;
+    if (items != .array) return;
+    self.create_catalog.model_count = 0;
+    for (items.array.items) |item| {
+        if (self.create_catalog.model_count >= MAX_REMOTE_MODELS) break;
+        if (item != .object) continue;
+        const id_val = item.object.get("id") orelse item.object.get("model") orelse continue;
+        if (id_val != .string or id_val.string.len == 0) continue;
+        var opt: RemoteModelOption = .{};
+        opt.id.set(id_val.string);
+        if (item.object.get("provider")) |p| if (p == .string) opt.provider.set(p.string);
+        if (item.object.get("label")) |l| if (l == .string and l.string.len > 0) opt.label.set(l.string);
+        if (opt.label.isEmpty()) opt.label.set(id_val.string);
+        self.create_catalog.models[self.create_catalog.model_count] = opt;
+        self.create_catalog.model_count += 1;
+        // Also ensure provider is listed if providers.status wasn't populated yet.
+        if (!opt.provider.isEmpty() and self.create_catalog.provider_count < MAX_REMOTE_PROVIDERS) {
+            var known = false;
+            for (self.create_catalog.providers[0..self.create_catalog.provider_count]) |*p| {
+                if (p.id.eql(opt.provider.slice())) {
+                    known = true;
+                    break;
+                }
+            }
+            if (!known) {
+                var p_opt: RemoteProviderOption = .{ .ready = true };
+                p_opt.id = opt.provider;
+                p_opt.label.set(opt.provider.slice());
+                self.create_catalog.providers[self.create_catalog.provider_count] = p_opt;
+                self.create_catalog.provider_count += 1;
+            }
+        }
+    }
 }
 
 fn pollActiveRemoteChat(

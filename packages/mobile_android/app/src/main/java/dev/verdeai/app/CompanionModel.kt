@@ -854,6 +854,63 @@ internal class CompanionModel(
         created
     }) { onSaved((it as? CompanionSave.Saved)?.id) }
 
+    /**
+     * Creates a companion strictly on [hostId] (never silently falling back to another host).
+     * Applies optional [scopeIds] on that same home daemon and returns `(hostId, createdId)`.
+     */
+    fun createOnHost(hostId: String, draft: CompanionDraft, scopeIds: List<String>? = null, onSaved: (String, String?) -> Unit = { _, _ -> }) {
+        if (hostId.isBlank()) {
+            mutableState.update { it.copy(saveError = "Choose a home machine first.") }
+            return
+        }
+        val activeSession = session
+        if (hostId == state.value.hostId && activeSession != null) {
+            save({ s ->
+                val created = s.create(draft)
+                val id = (created as? CompanionSave.Saved)?.id
+                if (id != null) {
+                    s.setActive(id)
+                    if (scopeIds != null) s.update(id, CompanionPatch(scope = "selected", scopeWorkspaceIds = scopeIds))
+                }
+                created
+            }) { onSaved(hostId, (it as? CompanionSave.Saved)?.id) }
+            return
+        }
+        mutableState.update { it.copy(saving = true, saveError = null) }
+        scope.launch {
+            val targetCore = try { hosts.core(hostId) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+            if (targetCore == null) {
+                mutableState.update { it.copy(saving = false, saveError = "The selected home machine is unavailable.") }
+                return@launch
+            }
+            val tempScope = CoroutineScope(SupervisorJob(scope.coroutineContext[Job]) + Dispatchers.Main.immediate)
+            try {
+                val targetSession = CompanionSession(HostCompanionCore(targetCore), tempScope)
+                val loaded = withTimeoutOrNull(CompanionSession.REREAD_TIMEOUT_MS) {
+                    targetSession.view.first { it?.loaded == true }
+                }
+                if (loaded == null || !loaded.supported) {
+                    mutableState.update { it.copy(saving = false, saveError = "The selected home machine is not ready yet.") }
+                    return@launch
+                }
+                val created = targetSession.create(draft)
+                val id = (created as? CompanionSave.Saved)?.id
+                if (created is CompanionSave.Saved && id != null) {
+                    targetSession.setActive(id)
+                    if (scopeIds != null) targetSession.update(id, CompanionPatch(scope = "selected", scopeWorkspaceIds = scopeIds))
+                }
+                mutableState.update { it.copy(saving = false, saveError = (created as? CompanionSave.Failed)?.message) }
+                if (created !is CompanionSave.Failed) onSaved(hostId, id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                mutableState.update { it.copy(saving = false, saveError = "Couldn't reach the selected home machine. Try again.") }
+            } finally {
+                tempScope.cancel()
+            }
+        }
+    }
+
     fun update(id: String, patch: CompanionPatch, onSaved: () -> Unit = {}) = save({ it.update(id, patch) }) { onSaved() }
 
     fun switchTo(id: String) = save({ it.setActive(id) })

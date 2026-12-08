@@ -352,7 +352,7 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
                 runMenuAction(state, action, result.index);
             },
             .recap => state.sendCompanionRecap(),
-            .sheet_backdrop, .sheet_body, .sheet_name_field, .sheet_name_suggest, .sheet_tab, .sheet_look, .sheet_shape, .sheet_color, .sheet_color_reset, .sheet_scope, .sheet_scope_workspace, .sheet_brain, .sheet_model, .sheet_effort, .sheet_speed, .sheet_autonomy, .sheet_cancel, .sheet_submit => {
+            .sheet_backdrop, .sheet_body, .sheet_home, .sheet_name_field, .sheet_name_suggest, .sheet_tab, .sheet_look, .sheet_shape, .sheet_color, .sheet_color_reset, .sheet_scope, .sheet_scope_workspace, .sheet_brain, .sheet_model, .sheet_effort, .sheet_speed, .sheet_autonomy, .sheet_cancel, .sheet_submit => {
                 if (down and button == 1) handleSheetPress(state, x, action, result.index, clicks);
             },
             .brain_provider => state.selectCompanionBrainProvider(result.index),
@@ -5357,7 +5357,7 @@ fn sheetFooter(pass: *SheetPass) void {
         }
     }
     if (creating) renderSheetButton(pass, cancel, "Cancel", false, .sheet_cancel);
-    renderSheetButton(pass, submit, submit_label, !companion.sheet.submitting, .sheet_submit);
+    renderSheetButton(pass, submit, submit_label, if (creating) state.canSubmitCompanionCreate() else !companion.sheet.submitting, .sheet_submit);
 }
 
 fn renderSheetButton(pass: *SheetPass, rect: palette.Rect, label_text: []const u8, primary: bool, action: controller.HitAction) void {
@@ -5377,7 +5377,9 @@ fn renderSheetButton(pass: *SheetPass, rect: palette.Rect, label_text: []const u
 
 fn createSheetBody(pass: *SheetPass) void {
     sheetPreview(pass);
-    pass.y += SHEET_GAP * pass.s;
+    pass.y += 6.0 * pass.s;
+    sheetHomeMachine(pass);
+    pass.y += 8.0 * pass.s;
     pass.label("Name it");
     sheetNameRow(pass);
     pass.y += SHEET_GAP * pass.s;
@@ -5401,6 +5403,61 @@ fn createSheetBody(pass: *SheetPass) void {
     pass.y += SHEET_GAP * pass.s;
     pass.label("How independent?");
     sheetAutonomy(pass);
+}
+
+/// Home machine selector near the top of the create sheet:
+/// - Single eligible home: compact one-row display ("Home machine · <name>").
+/// - Multiple homes: "Home machine" label + keyboard-operable chip row (Tab + arrows + focus ring).
+/// - Never silently jumps to another host if the selected home refreshes or disconnects.
+fn sheetHomeMachine(pass: *SheetPass) void {
+    const state = pass.state;
+    const s = pass.s;
+    const chrome = theme.companionChrome();
+    var homes: [companion_roster.MAX_REMOTE_HOSTS + 2]companion_roster.CreateHome = undefined;
+    const count = state.companionCreateHomeChoices(&homes);
+    if (count == 0) {
+        pass.label("Home machine");
+        sheetNote(pass, "No connected home machine available.");
+        return;
+    }
+    const resolved = state.resolveCompanionCreateHome();
+    var selected_index: usize = 0;
+    for (homes[0..count], 0..) |*h, idx| {
+        if (h.host_id.eql(resolved.host_id.slice())) {
+            selected_index = idx;
+            break;
+        }
+    }
+    if (count == 1) {
+        const rect = pass.body(pass.frame.x, pass.y, pass.frame.w, 26.0 * s);
+        if (pass.mode == .draw) {
+            queuePanel(state, rect, color(chrome.surface_deep), color(if (resolved.can_create) chrome.border else chrome.danger), 7.0 * s, 1.0 * s);
+            const text = if (resolved.can_create)
+                framePrint(state, "Home machine: {s}", .{resolved.label.slice()})
+            else
+                framePrint(state, "Home machine: {s} · Unavailable", .{resolved.label.slice()});
+            queueBoldText(state, .{ .x = rect.x + 10.0 * s, .y = rect.y + (rect.h - 14.0 * s) * 0.5, .w = rect.w - 20.0 * s, .h = 14.0 * s }, truncatedText(state, .ui_bold, SHEET_SMALL_FONT * s, rect.w - 20.0 * s, text), color(if (resolved.can_create) chrome.text else chrome.danger), SHEET_SMALL_FONT * s, pass.frame.viewport);
+        }
+        pass.y += rect.h;
+    } else {
+        pass.label("Home machine");
+        var labels: [companion_roster.MAX_REMOTE_HOSTS + 2][]const u8 = undefined;
+        for (homes[0..count], 0..) |*h, idx| {
+            labels[idx] = if (h.can_create)
+                framePrint(state, "{s}", .{h.label.slice()})
+            else
+                framePrint(state, "{s} (offline)", .{h.label.slice()});
+        }
+        sheetChipRow(pass, labels[0..count], selected_index, .sheet_home);
+    }
+    if (!resolved.can_create and !resolved.unavailable_reason.isEmpty()) {
+        pass.y += 4.0 * s;
+        if (pass.mode == .draw) {
+            const reason_text = framePrint(state, "{s}", .{resolved.unavailable_reason.slice()});
+            queueText(state, pass.body(pass.frame.x, pass.y, pass.frame.w, 16.0 * s), truncatedText(state, .ui, SHEET_SMALL_FONT * s, pass.frame.w, reason_text), color(chrome.danger), SHEET_SMALL_FONT * s, pass.frame.viewport);
+        }
+        pass.y += 18.0 * s;
+    }
 }
 
 // Name field (text_edit.Field) and the Suggest button.
@@ -5483,9 +5540,31 @@ fn sheetChipRow(pass: *SheetPass, labels: []const []const u8, selected: usize, a
     pass.y = row_y + SHEET_CHIP_H * s;
 }
 
-/// Real harnesses only (R1); the new-chat default is preselected.
+/// Real harnesses only (R1), bound to the selected Home machine.
 fn sheetBrainChips(pass: *SheetPass) void {
-    const companion = &pass.state.companion_controller;
+    const state = pass.state;
+    const companion = &state.companion_controller;
+    const home = state.resolveCompanionCreateHome();
+    if (home.is_remote) {
+        const cat = &state.remote_companion_sync.create_catalog;
+        if (!home.can_create) {
+            sheetNote(pass, "Reconnect the selected home machine to load its harnesses.");
+            return;
+        }
+        if (cat.loading and cat.provider_count == 0) {
+            sheetNote(pass, "Loading harnesses from selected home machine…");
+            return;
+        }
+        if (!cat.host_id.eql(home.host_id.slice()) or cat.provider_count == 0) {
+            const msg = if (!cat.error_message.isEmpty()) cat.error_message.slice() else "No harness is available on the selected home machine.";
+            sheetNote(pass, msg);
+            return;
+        }
+        var labels: [@import("../state/remote_companion_sync.zig").MAX_REMOTE_PROVIDERS][]const u8 = undefined;
+        for (cat.providers[0..cat.provider_count], 0..) |*p, idx| labels[idx] = p.label.slice();
+        sheetChipRow(pass, labels[0..cat.provider_count], @min(companion.sheet.brain, cat.provider_count - 1), .sheet_brain);
+        return;
+    }
     var labels: [controller.MAX_BRAIN_PROVIDERS][]const u8 = undefined;
     const count = companion.brain_provider_count;
     if (count == 0) {
@@ -5496,11 +5575,32 @@ fn sheetBrainChips(pass: *SheetPass) void {
     sheetChipRow(pass, labels[0..count], @min(companion.sheet.brain, count - 1), .sheet_brain);
 }
 
-/// The chosen harness's models (the chat composer's catalog), its default
-/// preselected.
+/// The chosen harness's models on the selected Home machine.
 fn sheetModelChips(pass: *SheetPass) void {
+    const state = pass.state;
+    const home = state.resolveCompanionCreateHome();
+    if (home.is_remote) {
+        const cat = &state.remote_companion_sync.create_catalog;
+        if (!home.can_create or !cat.host_id.eql(home.host_id.slice()) or cat.provider_count == 0) {
+            sheetNote(pass, "Pick a harness to choose its model.");
+            return;
+        }
+        const p_idx = @min(pass.sheet().brain, cat.provider_count - 1);
+        const remote_sync = @import("../state/remote_companion_sync.zig");
+        var models: [remote_sync.MAX_REMOTE_MODELS]remote_sync.RemoteModelOption = undefined;
+        const count = cat.modelsForProvider(cat.providers[p_idx].id.slice(), &models);
+        if (count == 0) {
+            sheetNote(pass, if (cat.loading) "Loading models from selected home machine…" else "No models available for this harness.");
+            return;
+        }
+        const shown = @min(count, MAX_SHEET_MODELS);
+        var labels: [MAX_SHEET_MODELS][]const u8 = undefined;
+        for (models[0..shown], 0..) |*m, idx| labels[idx] = framePrint(state, "{s}", .{m.label.slice()});
+        sheetChipRow(pass, labels[0..shown], @min(pass.sheet().model, shown - 1), .sheet_model);
+        return;
+    }
     // Follows the harness chips: no harness listed, no models either.
-    const options = if (pass.state.companion_controller.brain_provider_count > 0) pass.state.companionSheetModelOptions() else &.{};
+    const options = if (state.companion_controller.brain_provider_count > 0) state.companionSheetModelOptions() else &.{};
     if (options.len == 0) {
         sheetNote(pass, "Pick a harness to choose its model.");
         return;
@@ -5515,6 +5615,7 @@ fn sheetModelChips(pass: *SheetPass) void {
 /// them (the chat composer's levels and Fast toggle, same defaults).
 fn sheetEffortSpeed(pass: *SheetPass) void {
     const state = pass.state;
+    if (state.resolveCompanionCreateHome().is_remote) return;
     if (state.companion_controller.brain_provider_count == 0) return;
     var levels: [runtime.AppState.MAX_COMPANION_REASONING_LEVELS]runtime.AppState.CompanionReasoningLevel = undefined;
     const count = state.companionSheetEffortLevels(&levels);
@@ -5888,7 +5989,7 @@ fn handleSheetPress(state: *runtime.AppState, x: f32, action: controller.HitActi
         else => {},
     }
     const grouped = switch (action) {
-        .sheet_tab, .sheet_look, .sheet_shape, .sheet_color, .sheet_scope, .sheet_brain, .sheet_model, .sheet_effort, .sheet_speed, .sheet_autonomy => true,
+        .sheet_home, .sheet_tab, .sheet_look, .sheet_shape, .sheet_color, .sheet_scope, .sheet_brain, .sheet_model, .sheet_effort, .sheet_speed, .sheet_autonomy => true,
         else => false,
     };
     sheet.focus = .{ .action = action, .index = if (grouped) 0 else index, .rect = .{} };
@@ -5902,6 +6003,13 @@ fn activateSheetControl(state: *runtime.AppState, action: controller.HitAction, 
     const sheet = &companion.sheet;
     const editing = companion.menu == .edit;
     switch (action) {
+        .sheet_home => {
+            var homes: [companion_roster.MAX_REMOTE_HOSTS + 2]companion_roster.CreateHome = undefined;
+            const count = state.companionCreateHomeChoices(&homes);
+            if (index < count) {
+                state.selectCompanionCreateHome(homes[index].host_id.slice(), homes[index].label.slice());
+            }
+        },
         .sheet_name_suggest => suggestName(state),
         .sheet_tab => if (index < std.enums.values(controller.SheetTab).len) {
             sheet.tab = @enumFromInt(index);
@@ -5930,15 +6038,36 @@ fn activateSheetControl(state: *runtime.AppState, action: controller.HitAction, 
         // 0 = All, 1 = Only selected, 2 = "Include new workspaces automatically" (All).
         .sheet_scope => state.setActiveCompanionScope(if (index == 1) .selected else .all),
         .sheet_scope_workspace => state.toggleActiveCompanionScopeWorkspace(index),
-        .sheet_brain => if (index < companion.brain_provider_count and index != sheet.brain) {
-            sheet.brain = index;
-            // A new harness re-defaults the model.
-            state.resetCompanionSheetModel();
+        .sheet_brain => {
+            const home = state.resolveCompanionCreateHome();
+            if (home.is_remote) {
+                const cat = &state.remote_companion_sync.create_catalog;
+                if (index < cat.provider_count and index != sheet.brain) {
+                    sheet.brain = index;
+                    sheet.model = 0;
+                }
+            } else if (index < companion.brain_provider_count and index != sheet.brain) {
+                sheet.brain = index;
+                // A new harness re-defaults the model.
+                state.resetCompanionSheetModel();
+            }
         },
-        .sheet_model => if (index < state.companionSheetModelOptions().len and index != sheet.model) {
-            sheet.model = index;
-            // A new model re-defaults effort and speed.
-            state.resetCompanionSheetEffort();
+        .sheet_model => {
+            const home = state.resolveCompanionCreateHome();
+            if (home.is_remote) {
+                const cat = &state.remote_companion_sync.create_catalog;
+                if (cat.provider_count > 0) {
+                    const p_idx = @min(sheet.brain, cat.provider_count - 1);
+                    const remote_sync = @import("../state/remote_companion_sync.zig");
+                    var models: [remote_sync.MAX_REMOTE_MODELS]remote_sync.RemoteModelOption = undefined;
+                    const count = cat.modelsForProvider(cat.providers[p_idx].id.slice(), &models);
+                    if (index < count and index != sheet.model) sheet.model = index;
+                }
+            } else if (index < state.companionSheetModelOptions().len and index != sheet.model) {
+                sheet.model = index;
+                // A new model re-defaults effort and speed.
+                state.resetCompanionSheetEffort();
+            }
         },
         .sheet_effort => sheet.effort = index,
         .sheet_speed => sheet.fast = index == 1,
@@ -5993,12 +6122,40 @@ fn sheetGroupValue(state: *runtime.AppState, action: controller.HitAction) ?stru
     const companion = &state.companion_controller;
     const sheet = &companion.sheet;
     return switch (action) {
+        .sheet_home => blk: {
+            var homes: [companion_roster.MAX_REMOTE_HOSTS + 2]companion_roster.CreateHome = undefined;
+            const count = state.companionCreateHomeChoices(&homes);
+            const resolved = state.resolveCompanionCreateHome();
+            var value: usize = 0;
+            for (homes[0..count], 0..) |*h, idx| {
+                if (h.host_id.eql(resolved.host_id.slice())) {
+                    value = idx;
+                    break;
+                }
+            }
+            break :blk .{ .value = value, .count = count, .columns = 0 };
+        },
         .sheet_look => .{ .value = @intFromEnum(sheet.appearance.look), .count = companion_roster.Look.all.len, .columns = LOOK_COLUMNS },
         .sheet_shape => .{ .value = @intFromEnum(sheet.appearance.shape), .count = companion_roster.Shape.all.len, .columns = SHAPE_COLUMNS },
         .sheet_color => .{ .value = colorChoiceIndex(sheet.appearance.color) orelse 0, .count = COLOR_CHOICES, .columns = COLOR_COLUMNS },
         .sheet_scope => .{ .value = if (state.companion_roster.activeConst()) |active| @intFromEnum(active.scope) else 0, .count = 2, .columns = 1 },
-        .sheet_brain => .{ .value = sheet.brain, .count = companion.brain_provider_count, .columns = 0 },
-        .sheet_model => .{ .value = sheet.model, .count = @min(state.companionSheetModelOptions().len, MAX_SHEET_MODELS), .columns = 0 },
+        .sheet_brain => blk: {
+            const home = state.resolveCompanionCreateHome();
+            const count = if (home.is_remote) state.remote_companion_sync.create_catalog.provider_count else companion.brain_provider_count;
+            break :blk .{ .value = sheet.brain, .count = count, .columns = 0 };
+        },
+        .sheet_model => blk: {
+            const home = state.resolveCompanionCreateHome();
+            if (home.is_remote) {
+                const cat = &state.remote_companion_sync.create_catalog;
+                if (cat.provider_count == 0) break :blk .{ .value = 0, .count = 0, .columns = 0 };
+                const remote_sync = @import("../state/remote_companion_sync.zig");
+                var models: [remote_sync.MAX_REMOTE_MODELS]remote_sync.RemoteModelOption = undefined;
+                const count = cat.modelsForProvider(cat.providers[@min(sheet.brain, cat.provider_count - 1)].id.slice(), &models);
+                break :blk .{ .value = sheet.model, .count = @min(count, MAX_SHEET_MODELS), .columns = 0 };
+            }
+            break :blk .{ .value = sheet.model, .count = @min(state.companionSheetModelOptions().len, MAX_SHEET_MODELS), .columns = 0 };
+        },
         .sheet_autonomy => .{ .value = @intFromEnum(sheet.autonomy), .count = companion_roster.Autonomy.all.len, .columns = 0 },
         .sheet_effort => blk: {
             var levels: [runtime.AppState.MAX_COMPANION_REASONING_LEVELS]runtime.AppState.CompanionReasoningLevel = undefined;
@@ -7176,6 +7333,8 @@ fn testState(allocator: std.mem.Allocator, state: *runtime.AppState) !void {
     state.live_voice = .{};
     state.companion_roster = .{};
     state.companion_sync = .{};
+    state.runtime_service = null;
+    state.remote_companion_sync = .{};
     state.companion_restore_chat_focus = false;
     state.companion_controller.identity.name.set("Juniper");
     state.companion_controller.identity.brain.set("Claude · Opus");
@@ -8889,4 +9048,109 @@ test "R9 rules tab: rules and commitments render as hits and stops, the editor s
     companion.full_tab = .needs_you;
     registerHits(&state, computeGeometry(&state, 2000.0, 900.0));
     try std.testing.expectEqual(FULL_TAB_COUNT - 1, countHits(&state, .full_tab));
+}
+
+test "create sheet Home machine selector covers single-host, two isolated hosts, disconnect preservation, and keyboard nav" {
+    const allocator = std.testing.allocator;
+    theme.applyTheme(1.0);
+    var state: runtime.AppState = undefined;
+    try testState(allocator, &state);
+    defer deinitTestState(allocator, &state);
+    defer resetNameField(allocator);
+
+    state.companion_controller.show();
+    state.companion_controller.settleTransition();
+    state.companion_controller.frame_width = 1360.0;
+    state.companion_controller.frame_height = 860.0;
+
+    // 1. Single-host path: shows single eligible Home machine by name without a multi-host selector stop.
+    state.companion_roster.setLocalIdentity("rt-lightning", "Lightning");
+    openCreateSheet(&state);
+    const geometry = computeGeometry(&state, 1360.0, 860.0);
+    registerHits(&state, geometry);
+    state.palette_overlay_batch.clear();
+    render(&state, 1360.0, 860.0);
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Home machine: Lightning"));
+    try std.testing.expectEqual(@as(usize, 0), countHits(&state, .sheet_home));
+
+    // 2. Add a second isolated daemon ("Richetech") with 0 companions and distinct provider/model catalog.
+    try state.companion_roster.applyRemoteHostList(
+        allocator,
+        "prof-richetech",
+        "rt-richetech",
+        "Richetech",
+        true,
+        \\{"revision":1,"active_id":"","companions":[]}
+        ,
+    );
+    state.remote_companion_sync.create_catalog.resetFor("prof-richetech");
+    state.remote_companion_sync.applyProvidersStatusJson(allocator,
+        \\{"result":{"providers":[{"id":"claude","label":"Claude","ready":true}]}}
+    );
+    state.remote_companion_sync.applyProviderModelsJson(allocator,
+        \\{"result":{"models":[{"provider":"claude","id":"claude-sonnet-4-5","label":"Claude Sonnet 4.5"}]}}
+    );
+    state.remote_companion_sync.create_catalog.loading = false;
+    state.remote_companion_sync.create_catalog.loaded = true;
+
+    // Re-open create sheet with both homes present: .sheet_home is the first keyboard Tab stop!
+    openCreateSheet(&state);
+    registerHits(&state, geometry);
+    const sheet = &state.companion_controller.sheet;
+    try std.testing.expect(sheet.stop_count >= 2);
+    try std.testing.expectEqual(controller.HitAction.sheet_home, sheet.stops[0].action);
+    try std.testing.expectEqual(controller.HitAction.sheet_name_field, sheet.stops[1].action);
+    try std.testing.expectEqual(palette.platform.CursorShape.pointer, systemCursorAt(&state, sheet.stops[0].rect.x + 6.0, sheet.stops[0].rect.y + 6.0).?);
+
+    // Keyboard navigation: Shift+Tab from Name moves to .sheet_home with visible focus ring; Right arrow switches to Richetech!
+    const shift_tab: palette.event.KeyEvent = .{ .key = .tab, .mod = .{ .shift = true } };
+    try std.testing.expect(handleSheetKeyDown(&state, &shift_tab));
+    try std.testing.expect(sheet.focus_visible);
+    try std.testing.expect(sheet.focusIs(.sheet_home, 0));
+    const right_key: palette.event.KeyEvent = .{ .key = .right };
+    try std.testing.expect(handleSheetKeyDown(&state, &right_key));
+    try std.testing.expectEqualStrings("prof-richetech", state.resolveCompanionCreateHome().host_id.slice());
+    try std.testing.expectEqualStrings("Richetech", state.resolveCompanionCreateHome().label.slice());
+
+    // Render top + scrolled body to verify Richetech home chip and bound Claude Sonnet 4.5 model appear.
+    state.palette_overlay_batch.clear();
+    render(&state, 1360.0, 860.0);
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Richetech"));
+    registerHits(&state, geometry);
+    sheet.scroll_y = sheet.max_scroll;
+    state.palette_overlay_batch.clear();
+    render(&state, 1360.0, 860.0);
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Claude Sonnet 4.5"));
+    sheet.scroll_y = 0.0;
+
+    // Type a companion name, then simulate connection loss on Richetech while Lightning stays online.
+    try name_field.setText(allocator, "Cedar");
+    state.companion_roster.setRemoteHostAvailability("prof-richetech", false);
+    const pinned_after_drop = state.resolveCompanionCreateHome();
+    try std.testing.expectEqualStrings("prof-richetech", pinned_after_drop.host_id.slice());
+    try std.testing.expect(!pinned_after_drop.can_create);
+    try std.testing.expect(!state.canSubmitCompanionCreate());
+    try std.testing.expectEqualStrings("Cedar", name_field.value());
+
+    // Attempting submit while disconnected preserves form, reports unavailability, and NEVER silently creates on Lightning!
+    const local_count_before = state.companion_roster.local_count;
+    state.submitCompanionCreate(name_field.value());
+    try std.testing.expect(!sheet.submitting);
+    try std.testing.expect(sheet.error_text.slice().len > 0);
+    try std.testing.expectEqualStrings("Cedar", name_field.value());
+    try std.testing.expectEqual(local_count_before, state.companion_roster.local_count);
+
+    // Reconnect Richetech and apply returned companion.create result -> opens Cedar on Richetech with Richetech roster label.
+    state.companion_roster.setRemoteHostAvailability("prof-richetech", true);
+    const created_id = state.companion_roster.applyRemoteCreatedCompanion(
+        allocator,
+        "prof-richetech",
+        \\{"companion":{"id":"cmp_cedar","name":"Cedar","look":"moss","shape":"cube","color":"auto","scope":"all","autonomy":"steady","provider":"claude","model":"claude-sonnet-4-5","thread_id":"th_cedar","sort_index":0}}
+        ,
+    );
+    try std.testing.expect(created_id != null);
+    const active = state.companion_roster.activeConst().?;
+    try std.testing.expectEqualStrings("Cedar", active.name.slice());
+    try std.testing.expectEqualStrings("prof-richetech", active.hostIdSlice());
+    try std.testing.expectEqualStrings("Richetech", active.hostLabelSlice());
 }

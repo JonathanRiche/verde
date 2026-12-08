@@ -170,7 +170,14 @@ internal class AllDevicesModel(
             CompanionThreads.update(id, emptyList())
             return
         }
-        update(id) { it.copy(companions = view) }
+        update(id) { prev ->
+            // Keep the last loaded companion list across transient background refreshes so the
+            // sidebar avatar never flashes empty/yellow while a host re-reads its roster.
+            val merged = if (!view.loaded && view.supported && prev.companions?.loaded == true) {
+                prev.companions.copy(loading = view.loading)
+            } else view
+            prev.copy(companions = merged)
+        }
         if (view.loaded) CompanionThreads.update(id, view.companions)
     }
 

@@ -85,6 +85,7 @@ class CompanionDockNavigationTest {
         activeCompanionId: String = ASTRA,
         requireFocusBeforeThread: Boolean = false,
         companionsByHost: Map<String, List<CompanionEntry>>? = null,
+        catalogByHost: Map<String, Triple<String, String, String>> = emptyMap(),
     ) {
         val store = Store()
         store.values[HostsModel.CATALOG_KEY] = CoreJson.encodeToString(HostCatalog(savedHosts, activeHost))
@@ -100,11 +101,15 @@ class CompanionDockNavigationTest {
                                 else CompanionEntry(ASTRA, "Astra", thread_id = ASTRA_THREAD, workspace_id = COMPANIONS_WS),
                             )
                         } else emptyList()
+                        val cat = catalogByHost[saved.id]
                         val fake = FakeCore(
                             saved,
                             activeCompanionId = initial.firstOrNull { it.id == activeCompanionId }?.id ?: initial.firstOrNull()?.id.orEmpty(),
                             requireFocusBeforeThread = requireFocusBeforeThread,
                             initialCompanions = initial,
+                            defaultProvider = cat?.first ?: "codex",
+                            defaultModel = cat?.second ?: "gpt-5",
+                            defaultModelLabel = cat?.third ?: "GPT-5",
                         ).also(cores::add)
                         CoreHost.create(Config(1, saved.id, saved.label, null, null, 1, "", 0uL), EffectExecutor(store, saved.id), fake)
                     }
@@ -867,6 +872,148 @@ class CompanionDockNavigationTest {
         assertFalse(exists(COMPANIONS_TAB_SCREEN))
     }
 
+    @Test fun sidebarAvatarRetainsJuniperAcrossRichetechThreadSwitchAndOpensOnHomeWithoutRerouting() {
+        launch(
+            savedHosts = listOf(SavedHost("lightning", "Lightning"), SavedHost("richetech", "Richetech")),
+            activeHost = "lightning",
+            companionsByHost = mapOf(
+                "lightning" to listOf(CompanionEntry(JUNIPER, "Juniper", look = CompanionLook.moss, thread_id = JUNIPER_THREAD, workspace_id = COMPANIONS_WS)),
+                "richetech" to emptyList(),
+            ),
+        )
+        val lightning = cores.first { it.saved.id == "lightning" }
+        val richetech = cores.first { it.saved.id == "richetech" }
+        await { compose.onAllNodes(hasContentDescription("Juniper", substring = true) and avatar).fetchSemanticsNodes().isNotEmpty() }
+
+        // Open a regular thread on Richetech (which has 0 companions).
+        val richetechRowTag = "list-row-richetech/fixture-ws/layout-thread"
+        await { exists(richetechRowTag) }
+        compose.onNodeWithTag(richetechRowTag).performClick()
+        await { hosts.state.value.active == "richetech" && exists(COMPOSER_FIELD) }
+
+        // Sidebar avatar MUST retain Juniper (never turn into yellow Cubby placeholder, no picker with 1 companion).
+        compose.onNode(hasContentDescription("Juniper", substring = true) and avatar).assertExists()
+        assertTrue(compose.onAllNodes(hasContentDescription("Cubby", substring = true) and avatar).fetchSemanticsNodes().isEmpty())
+
+        // Tapping Juniper opens Juniper directly on Lightning without popping or rerouting Richetech's thread.
+        compose.onNode(avatar).performClick()
+        assertFullSizeCompanion("Juniper")
+        await { compose.onAllNodes(hasTestTag("companion-home-host") and hasText("Lightning")).fetchSemanticsNodes().isNotEmpty() }
+        assertTrue(lightning.events.any { it is EventFocus && it.thread_id == JUNIPER_THREAD })
+        assertFalse(richetech.events.any { it is EventFocus && it.thread_id == JUNIPER_THREAD })
+
+        // Back returns to the Richetech thread on Richetech, and sidebar avatar still retains Juniper.
+        backPress()
+        await { !exists(COMPANION_SCREEN) && hosts.state.value.active == "richetech" && exists(COMPOSER_FIELD) }
+        compose.onNode(hasContentDescription("Juniper", substring = true) and avatar).assertExists()
+    }
+
+    @Test fun newCompanionHomeMachineSelectsRichetechBindsModelsCreatesAndOpensOnRichetech() {
+        launch(
+            savedHosts = listOf(SavedHost("lightning", "Lightning"), SavedHost("richetech", "Richetech")),
+            activeHost = "lightning",
+            companionsByHost = mapOf(
+                "lightning" to listOf(CompanionEntry(JUNIPER, "Juniper", thread_id = JUNIPER_THREAD, workspace_id = COMPANIONS_WS)),
+                "richetech" to emptyList(),
+            ),
+            catalogByHost = mapOf(
+                "lightning" to Triple("codex", "gpt-5", "GPT-5"),
+                "richetech" to Triple("claude", "claude-sonnet-4-5", "Claude Sonnet 4.5"),
+            ),
+        )
+        val lightning = cores.first { it.saved.id == "lightning" }
+        val richetech = cores.first { it.saved.id == "richetech" }
+
+        // Open Juniper -> ⋯ -> New companion.
+        compose.onNode(avatar).performClick()
+        assertFullSizeCompanion("Juniper")
+        compose.onNodeWithContentDescription("More for Juniper").performClick()
+        compose.onNodeWithTag("companion-menu-new").performClick()
+        await { exists(COMPANION_SETTINGS) && exists("companion-create-home-picker") }
+
+        // Home machine picker shows both Lightning and Richetech near top; select Richetech.
+        compose.onNodeWithTag("companion-create-home-lightning").assertExists()
+        compose.onNodeWithTag("companion-create-home-richetech").assertExists()
+            .performSemanticsAction(SemanticsActions.OnClick) { it() }
+
+        // Brain picker rebinds to Richetech's Claude / Claude Sonnet 4.5 catalog.
+        await {
+            compose.onAllNodes(hasTestTag("picker:Model") and hasContentDescription("Claude Sonnet 4.5", substring = true))
+                .fetchSemanticsNodes().isNotEmpty()
+        }
+
+        compose.onNodeWithTag("companion-new-name").performScrollTo().assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.SetText) { it(androidx.compose.ui.text.AnnotatedString("Cedar")) }
+        await { compose.onAllNodes(hasTestTag("companion-create") and isEnabled() and hasText("Meet Cedar")).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("companion-create").performScrollTo().assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.OnClick) { it() }
+
+        // Create runs strictly on Richetech (never Lightning) and opens Cedar on Richetech with Richetech home label.
+        await { richetech.events.any { it is EventCompanionCreate && it.name == "Cedar" && it.provider == "claude" && it.model == "claude-sonnet-4-5" } }
+        assertFalse(lightning.events.any { it is EventCompanionCreate })
+        await { !exists(COMPANION_SETTINGS) }
+        assertFullSizeCompanion("Cedar")
+        await { compose.onAllNodes(hasTestTag("companion-home-host") and hasText("Richetech")).fetchSemanticsNodes().isNotEmpty() }
+    }
+
+    @Test fun newCompanionHomeMachineDisconnectPreservesFormAndNeverCreatesElsewhere() {
+        launch(
+            savedHosts = listOf(SavedHost("lightning", "Lightning"), SavedHost("richetech", "Richetech")),
+            activeHost = "lightning",
+            companionsByHost = mapOf(
+                "lightning" to listOf(CompanionEntry(JUNIPER, "Juniper", thread_id = JUNIPER_THREAD, workspace_id = COMPANIONS_WS)),
+                "richetech" to emptyList(),
+            ),
+            catalogByHost = mapOf(
+                "lightning" to Triple("codex", "gpt-5", "GPT-5"),
+                "richetech" to Triple("claude", "claude-sonnet-4-5", "Claude Sonnet 4.5"),
+            ),
+        )
+        val lightning = cores.first { it.saved.id == "lightning" }
+        val richetech = cores.first { it.saved.id == "richetech" }
+
+        compose.onNode(avatar).performClick()
+        assertFullSizeCompanion("Juniper")
+        compose.onNodeWithContentDescription("More for Juniper").performClick()
+        compose.onNodeWithTag("companion-menu-new").performClick()
+        await { exists("companion-create-home-richetech") }
+        compose.onNodeWithTag("companion-create-home-richetech")
+            .performSemanticsAction(SemanticsActions.OnClick) { it() }
+        await {
+            compose.onAllNodes(hasTestTag("picker:Model") and hasContentDescription("Claude Sonnet 4.5", substring = true))
+                .fetchSemanticsNodes().isNotEmpty()
+        }
+
+        compose.onNodeWithTag("companion-new-name").performScrollTo().assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.SetText) { it(androidx.compose.ui.text.AnnotatedString("Cedar")) }
+
+        // Drop Richetech offline while Lightning remains online: selected destination stays pinned on Richetech,
+        // form text is preserved, unavailability is shown, Create is disabled, and Lightning is never used.
+        richetech.offline = true
+        signals.network.value = NetworkState(true, "net-richetech-drop")
+        await { exists("companion-create-home-unavailable") }
+        compose.onNodeWithTag("companion-create-home-richetech").assertIsSelected()
+        compose.onNodeWithTag("companion-new-name").performScrollTo().assertTextContains("Cedar")
+        compose.onNodeWithTag("companion-create").performScrollTo().assertIsNotEnabled()
+        assertFalse(lightning.events.any { it is EventCompanionCreate })
+        assertFalse(richetech.events.any { it is EventCompanionCreate })
+    }
+
+    @Test fun newCompanionSingleHostShowsHomeByNameWithoutMultiHostPicker() {
+        launch(
+            savedHosts = listOf(SavedHost("lightning", "Lightning")),
+            activeHost = "lightning",
+            activeCompanionId = JUNIPER,
+        )
+        compose.onNode(avatar).performClick()
+        assertFullSizeCompanion("Juniper")
+        compose.onNodeWithContentDescription("More for Juniper").performClick()
+        compose.onNodeWithTag("companion-menu-new").performClick()
+        await { exists("companion-create-home-single") }
+        compose.onNodeWithTag("companion-create-home-single").assertTextContains("Lightning")
+        assertFalse(exists("companion-create-home-picker"))
+    }
+
     /** A paired host that syncs through a timer and serves its configured companions. */
     private class FakeCore(
         val saved: SavedHost,
@@ -876,6 +1023,9 @@ class CompanionDockNavigationTest {
             CompanionEntry(JUNIPER, "Juniper", thread_id = JUNIPER_THREAD, workspace_id = COMPANIONS_WS),
             CompanionEntry(ASTRA, "Astra", thread_id = ASTRA_THREAD, workspace_id = COMPANIONS_WS),
         ),
+        private val defaultProvider: String = "codex",
+        private val defaultModel: String = "gpt-5",
+        private val defaultModelLabel: String = "GPT-5",
     ) : CoreBridge {
         val events = CopyOnWriteArrayList<Event>()
         @Volatile var freed = false
@@ -977,9 +1127,9 @@ class CompanionDockNavigationTest {
                 directory = ManageDirectory(),
                 new_chat = ManageNewChat(
                     workspace_id = WORKSPACES.data?.items?.firstOrNull()?.workspace_id,
-                    selection = ChatSelection(provider = "codex", model = "gpt-5"),
-                    providers = listOf(ChatChoice("codex", "Codex", enabled = true)),
-                    catalogs = ChatCatalogs(models = listOf(ChatChoice("gpt-5", "GPT-5", enabled = true))),
+                    selection = ChatSelection(provider = defaultProvider, model = defaultModel),
+                    providers = listOf(ChatChoice(defaultProvider, defaultProvider.replaceFirstChar { it.uppercase() }, enabled = true)),
+                    catalogs = ChatCatalogs(models = listOf(ChatChoice(defaultModel, defaultModelLabel, enabled = true))),
                     loading = false,
                     can_create = true,
                 ),

@@ -31,6 +31,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -66,6 +67,12 @@ internal fun CompanionSettingsSheet(companion: CompanionModel, manage: ManageMod
     focusLive: Boolean = false,
     /** Opened from "New companion": start on Create. */
     startAdding: Boolean = false,
+    /** All paired devices so New companion offers a Home machine selector bound to the chosen daemon. */
+    devices: DevicesState? = null,
+    /** Preferred initial Home machine id when opening New companion. */
+    initialCreateHostId: String? = null,
+    /** Called with `(homeHostId, createdCompanionId)` right after creation succeeds. */
+    onCreatedOnHost: ((String, String?) -> Unit)? = null,
     /** Called with the new companion's id (when known) right after creation succeeds. */
     onCreated: ((String?) -> Unit)? = null,
     onDismiss: () -> Unit) {
@@ -88,10 +95,42 @@ internal fun CompanionSettingsSheet(companion: CompanionModel, manage: ManageMod
         return
     }
     val state by companion.state.collectAsState()
-    val companions = state.companions ?: return
+    val companions = state.companions.orEmpty()
+    if (!startAdding && state.companions == null && devices == null) return
     val active = state.active
     var adding by rememberSaveable { mutableStateOf(startAdding) }
     val creating = adding || active == null
+    val createHomes = remember(devices, browse, state) {
+        if (devices != null && devices.devices.isNotEmpty()) {
+            buildCreateCompanionHomes(devices, browse.hostId, state)
+        } else {
+            val hostId = browse.hostId
+            if (hostId != null) {
+                val label = browse.host?.label?.ifBlank { null } ?: browse.row?.saved?.label?.ifBlank { null } ?: hostId
+                val online = browse.networkAvailable && browse.host?.phase == "ready"
+                val view = state.view
+                val reason = when {
+                    !online -> "$label is offline. Reconnect to create a companion here."
+                    view?.loaded != true -> "Connecting to $label\u2026"
+                    !view.can_edit -> "$label does not allow creating companions right now."
+                    companions.size >= MAX_COMPANIONS -> "$label already has $MAX_COMPANIONS companions."
+                    else -> null
+                }
+                listOf(
+                    CreateCompanionHome(
+                        hostId = hostId,
+                        canonicalHostId = browse.host?.runtime_id?.takeIf { it.isNotBlank() } ?: hostId,
+                        label = label,
+                        available = online && reason == null,
+                        unavailableReason = reason,
+                        companionCount = companions.size,
+                        companions = companions,
+                        workspaces = browse.workspaces?.items.orEmpty(),
+                    ),
+                )
+            } else emptyList()
+        }
+    }
     var confirmRemove by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { companion.clearSaveError() }
     ModalBottomSheet(dragHandle = { TopModalDragHandle() }, onDismissRequest = onDismiss, containerColor = VerdeColors.Panel,
@@ -119,10 +158,13 @@ internal fun CompanionSettingsSheet(companion: CompanionModel, manage: ManageMod
                 }
                 if (creating) CreateCompanion(
                     companion, manage, state, browse, companions,
+                    homes = createHomes,
+                    initialHostId = initialCreateHostId ?: browse.hostId,
                     onCancel = { if (startAdding) onDismiss() else adding = false },
-                    onCreated = { id ->
+                    onCreated = { hostId, id ->
                         adding = false
-                        if (onCreated != null) onCreated(id)
+                        if (onCreatedOnHost != null) onCreatedOnHost(hostId, id)
+                        else if (onCreated != null) onCreated(id)
                     },
                 )
                 else if (active != null) key(active.id) {
@@ -155,12 +197,29 @@ internal fun CompanionSettingsSheet(companion: CompanionModel, manage: ManageMod
 
 @Composable
 private fun CreateCompanion(companion: CompanionModel, manage: ManageModel, state: CompanionUiState, browse: BrowseState,
-    companions: List<CompanionEntry>, onCancel: () -> Unit, onCreated: (String?) -> Unit) {
+    companions: List<CompanionEntry>, homes: List<CreateCompanionHome> = emptyList(), initialHostId: String? = browse.hostId,
+    onCancel: () -> Unit, onCreated: (String, String?) -> Unit) {
+    // Keep the chosen Home machine destination anchored by stable hostId across refreshes/disconnects.
+    var selectedHostId by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedHostLabel by rememberSaveable { mutableStateOf<String?>(null) }
+    val resolvedHome = remember(homes, selectedHostId, selectedHostLabel, initialHostId) {
+        resolveSelectedCreateHome(homes, selectedHostId, selectedHostLabel, initialHostId)
+    }
+    LaunchedEffect(resolvedHome?.hostId, resolvedHome?.label) {
+        if (selectedHostId == null && resolvedHome != null) {
+            selectedHostId = resolvedHome.hostId
+            selectedHostLabel = resolvedHome.label
+        } else if (resolvedHome != null && resolvedHome.hostId == selectedHostId && resolvedHome.label.isNotBlank()) {
+            selectedHostLabel = resolvedHome.label
+        }
+    }
+    val targetCompanions = resolvedHome?.companions ?: companions
+    val targetWorkspaces = resolvedHome?.workspaces ?: browse.workspaces?.items.orEmpty()
     // Cubby is first and preselected.
     var look by rememberSaveable { mutableStateOf(AvatarLook.Cubby.id) }
     var shape by rememberSaveable { mutableStateOf(AvatarShape.Cube.id) }
     var color by rememberSaveable { mutableStateOf("auto") }
-    var name by rememberSaveable { mutableStateOf(suggestedName(companions, AvatarLook.Cubby.label)) }
+    var name by rememberSaveable { mutableStateOf(suggestedName(targetCompanions, AvatarLook.Cubby.label)) }
     var edited by rememberSaveable { mutableStateOf(false) }
     var autonomy by rememberSaveable { mutableStateOf(Autonomy.Steady) }
     var provider by rememberSaveable { mutableStateOf("") }
@@ -170,10 +229,74 @@ private fun CreateCompanion(companion: CompanionModel, manage: ManageModel, stat
     /** null = All workspaces; otherwise the selected workspace ids, applied after create. */
     var scopeIds by remember { mutableStateOf<List<String>?>(null) }
     var choosingScope by rememberSaveable { mutableStateOf(false) }
-    val enabled = state.canEdit
-    val problem = companionNameProblem(name, companions)
+    val homeAvailable = resolvedHome?.canCreate ?: state.canEdit
+    val enabled = homeAvailable && !state.saving
+    val problem = companionNameProblem(name, targetCompanions)
     val spec = AvatarSpec(look, shape, color)
     val prefs = companionArtPrefs()
+
+    // Home machine selector near the top of every New companion flow.
+    if (resolvedHome != null || homes.isNotEmpty()) {
+        VerdeSection("Home machine")
+        val displayedHomes = remember(homes, resolvedHome) {
+            if (resolvedHome != null && homes.none { it.hostId == resolvedHome.hostId }) listOf(resolvedHome) + homes else homes
+        }
+        if (displayedHomes.size <= 1) {
+            val single = displayedHomes.firstOrNull() ?: resolvedHome!!
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(VerdeColors.PanelAlt)
+                    .border(1.dp, if (single.canCreate) VerdeColors.Border else VerdeColors.Warning, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                    .semantics(mergeDescendants = true) {}
+                    .testTag("companion-create-home-single"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(single.label, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                if (!single.canCreate) {
+                    Text("Unavailable", style = MaterialTheme.typography.labelSmall, color = VerdeColors.Warning)
+                }
+            }
+        } else {
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp).selectableGroup()
+                    .testTag("companion-create-home-picker"),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                displayedHomes.forEach { home ->
+                    val selected = home.hostId == resolvedHome?.hostId
+                    FilterChip(
+                        selected = selected,
+                        onClick = {
+                            if (home.hostId != selectedHostId) {
+                                selectedHostId = home.hostId
+                                selectedHostLabel = home.label
+                                // Rebind provider/model/workspaces to the newly chosen home while preserving form identity fields.
+                                provider = ""; model = ""; effort = ""; speed = ""
+                                scopeIds = null
+                                companion.clearSaveError()
+                            }
+                        },
+                        enabled = !state.saving,
+                        label = {
+                            Text(if (home.canCreate) home.label else "${home.label} (offline)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        },
+                        modifier = Modifier.testTag("companion-create-home-${home.hostId}"),
+                    )
+                }
+            }
+        }
+        resolvedHome?.unavailableReason?.let { reason ->
+            Text(
+                reason,
+                Modifier.padding(horizontal = 16.dp, vertical = 4.dp).testTag("companion-create-home-unavailable"),
+                style = MaterialTheme.typography.bodySmall,
+                color = VerdeColors.Warning,
+            )
+        }
+    }
 
     // R2.3: a swipe carousel of looks with the live preview on top; the thumbnails below and the
     // previous/next buttons (keyboard, TalkBack) move the same pager.
@@ -184,7 +307,7 @@ private fun CreateCompanion(companion: CompanionModel, manage: ManageModel, stat
         val picked = looks[pager.currentPage].id
         if (picked != look) {
             look = picked
-            if (!edited) name = suggestedName(companions, AvatarLook.of(picked).label)
+            if (!edited) name = suggestedName(targetCompanions, AvatarLook.of(picked).label)
         }
     }
     fun goTo(page: Int) { pagerScope.launch { pager.animateScrollToPage(page.coerceIn(0, looks.size - 1)) } }
@@ -204,7 +327,7 @@ private fun CreateCompanion(companion: CompanionModel, manage: ManageModel, stat
     }
     Text("Look: ${AvatarLook.of(look).label} \u00b7 swipe for more", Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 4.dp),
         style = MaterialTheme.typography.bodySmall, color = VerdeColors.Subtle, textAlign = TextAlign.Center)
-    LookRow(spec, enabled) { picked -> goTo(looks.indexOf(AvatarLook.of(picked))) }
+    LookRow(spec, !state.saving) { picked -> goTo(looks.indexOf(AvatarLook.of(picked))) }
     // R1: appearance inline. Shape (Cubby only), then Color; the preview above follows both.
     if (AvatarLook.of(look) == AvatarLook.Cubby) {
         VerdeSection("Shape")
@@ -219,16 +342,23 @@ private fun CreateCompanion(companion: CompanionModel, manage: ManageModel, stat
     VerdeSection("Name it")
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
         OutlinedTextField(name, onValueChange = { name = clipUtf8(it.replace('\n', ' '), MAX_COMPANION_NAME_BYTES); edited = true },
-            singleLine = true, enabled = enabled, isError = edited && problem != null,
+            singleLine = true, enabled = !state.saving, isError = edited && problem != null,
             supportingText = { Text(if (edited && problem != null) problem else "The name everyone sees. The look is just the costume.") },
             modifier = Modifier.weight(1f).testTag("companion-new-name"))
-        TextButton(onClick = { name = rollName(companions, name); edited = true }, enabled = enabled,
+        TextButton(onClick = { name = rollName(targetCompanions, name); edited = true }, enabled = !state.saving,
             modifier = Modifier.named("Suggest a name").testTag("companion-roll-name")) { Text("🎲") }
     }
-    BrainPicker(manage, browse, BrainChoice(provider, model, effort, speed), enabled) { c -> provider = c.provider; model = c.model; effort = c.effort; speed = c.speed }
-    AutonomyPicker(autonomy, enabled) { autonomy = it }
+    BrainPicker(
+        manage = manage,
+        browse = browse,
+        choice = BrainChoice(provider, model, effort, speed),
+        enabled = enabled,
+        targetHostId = resolvedHome?.hostId,
+        targetWorkspaces = targetWorkspaces,
+    ) { c -> provider = c.provider; model = c.model; effort = c.effort; speed = c.speed }
+    AutonomyPicker(autonomy, !state.saving) { autonomy = it }
     // "↔ Works across: All workspaces ▾": create always starts as `all`; Only selected is applied right after.
-    val reach = browse.workspaces?.items.orEmpty().filter { it.workspace_id != COMPANIONS_WORKSPACE_ID }
+    val reach = targetWorkspaces.filter { it.workspace_id != COMPANIONS_WORKSPACE_ID }
     Row(Modifier.testTag("companion-create-scope").fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 16.dp, vertical = 4.dp)
         .clip(RoundedCornerShape(10.dp)).border(1.dp, VerdeColors.Border, RoundedCornerShape(10.dp))
         .clickable(enabled = enabled, role = Role.Button, onClickLabel = "Change where it works") { choosingScope = true }
@@ -242,16 +372,25 @@ private fun CreateCompanion(companion: CompanionModel, manage: ManageModel, stat
         scopeIds = if (patch.scope == "selected") patch.scopeWorkspaceIds else null
     }
     state.saveError?.let { Text(it, Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error) }
-    if (!state.canEdit && !state.saving) Text("Connect to the host to create companions.", Modifier.padding(horizontal = 16.dp), color = VerdeColors.Muted)
+    if (resolvedHome == null && !state.canEdit && !state.saving) Text("Connect to the host to create companions.", Modifier.padding(horizontal = 16.dp), color = VerdeColors.Muted)
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.End) {
-        if (companions.isNotEmpty()) TextButton(onClick = onCancel, modifier = Modifier.testTag("companion-create-cancel")) { Text("Cancel") }
+        if (companions.isNotEmpty() || homes.size > 1) TextButton(onClick = onCancel, modifier = Modifier.testTag("companion-create-cancel")) { Text("Cancel") }
         val clean = cleanCompanionName(name)
         Button(onClick = {
-            companion.create(CompanionDraft(name = clean, look = look, shape = shape, color = color, autonomy = autonomy.wire.name,
-                provider = provider, model = model, effort = effort, speed = speed)) { id ->
-                val ids = scopeIds
-                if (id != null && ids != null) companion.update(id, CompanionPatch(scope = "selected", scopeWorkspaceIds = ids))
-                onCreated(id)
+            val draft = CompanionDraft(name = clean, look = look, shape = shape, color = color, autonomy = autonomy.wire.name,
+                provider = provider, model = model, effort = effort, speed = speed)
+            val targetHost = resolvedHome?.hostId
+            if (targetHost != null) {
+                if (!resolvedHome.canCreate) return@Button
+                companion.createOnHost(targetHost, draft, scopeIds) { createdHost, id ->
+                    onCreated(createdHost, id)
+                }
+            } else {
+                companion.create(draft) { id ->
+                    val ids = scopeIds
+                    if (id != null && ids != null) companion.update(id, CompanionPatch(scope = "selected", scopeWorkspaceIds = ids))
+                    onCreated(browse.hostId.orEmpty(), id)
+                }
             }
         }, enabled = enabled && problem == null && provider.isNotEmpty() && model.isNotEmpty(), shape = MaterialTheme.shapes.small,
             modifier = Modifier.testTag("companion-create")) {
@@ -279,18 +418,31 @@ internal fun defaultEffortSpeed(chat: ManageNewChat?, provider: String, model: S
  * effort and speed to that harness's defaults, re-defaulted when the harness (or model) changes.
  */
 @Composable
-private fun BrainPicker(manage: ManageModel, browse: BrowseState, choice: BrainChoice, enabled: Boolean, onPick: (BrainChoice) -> Unit) {
+private fun BrainPicker(manage: ManageModel, browse: BrowseState, choice: BrainChoice, enabled: Boolean,
+    targetHostId: String? = null, targetWorkspaces: List<Workspace>? = null, onPick: (BrainChoice) -> Unit) {
     val manageState by manage.state.collectAsState()
-    val ws = mostRecentOpenWorkspace(browse.workspaces?.items.orEmpty())?.workspace_id.orEmpty()
-    // The catalog follows the chosen harness and model (efforts and speeds depend on the model).
-    LaunchedEffect(ws, choice.provider, choice.model, manageState.hostId, manageState.view != null) {
-        if (ws.isNotEmpty() && manageState.view != null)
-            manage.select(ws, ChatSelection(provider = choice.provider.ifEmpty { null }, model = choice.model.ifEmpty { null }))
+    val useRemoteHost = targetHostId != null && targetHostId != manageState.hostId
+    val hostManageView by produceState<ManageView?>(initialValue = null, key1 = targetHostId, key2 = useRemoteHost) {
+        if (useRemoteHost && targetHostId != null) {
+            manage.observeHost(targetHostId).collect { value = it }
+        } else {
+            value = null
+        }
     }
-    val chat = manageState.view?.new_chat?.takeIf { it.workspace_id == ws }
+    val effectiveView = if (useRemoteHost) hostManageView else manageState.view
+    val ws = mostRecentOpenWorkspace(targetWorkspaces ?: browse.workspaces?.items.orEmpty())?.workspace_id.orEmpty()
+    // The catalog follows the chosen harness and model on the selected home machine.
+    LaunchedEffect(ws, choice.provider, choice.model, targetHostId, manageState.hostId, effectiveView != null) {
+        if (ws.isNotEmpty() && effectiveView != null) {
+            val sel = ChatSelection(provider = choice.provider.ifEmpty { null }, model = choice.model.ifEmpty { null })
+            if (useRemoteHost && targetHostId != null) manage.selectOnHost(targetHostId, ws, sel)
+            else manage.select(ws, sel)
+        }
+    }
+    val chat = effectiveView?.new_chat?.takeIf { it.workspace_id == ws }
     val current by rememberUpdatedState(choice)
-    var defaulted by remember { mutableStateOf<Pair<String, String>?>(null) }
-    LaunchedEffect(chat, choice.provider, choice.model) {
+    var defaulted by remember(targetHostId) { mutableStateOf<Pair<String, String>?>(null) }
+    LaunchedEffect(chat, choice.provider, choice.model, targetHostId) {
         val c = current
         if (c.provider.isEmpty()) { defaultHarness(chat)?.let { onPick(BrainChoice(it)) }; return@LaunchedEffect }
         if (c.model.isEmpty()) { defaultModel(chat, c.provider)?.let { onPick(c.copy(model = it)) }; return@LaunchedEffect }

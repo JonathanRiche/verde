@@ -303,7 +303,6 @@ struct UnifiedCompanionsListScreen: View {
     let onRefresh: () async -> Void
     @Environment(\.sidebarToggle) private var sidebarToggle
     @Environment(\.companionNavBarHidden) private var navBarHidden
-    @State private var pickCreateHost = false
 
     private var eligibleCreateHosts: [HostRow] {
         browse.hosts.rows.filter { row in
@@ -390,22 +389,12 @@ struct UnifiedCompanionsListScreen: View {
                 }
             }
         }
-        .confirmationDialog("New companion on which device?", isPresented: $pickCreateHost, titleVisibility: .visible) {
-            ForEach(eligibleCreateHosts, id: \.saved.id) { host in
-                Button(host.saved.label) { onCreateOnHost(host.saved.id) }
-            }
-            Button("Cancel", role: .cancel) {}
-        }
         .accessibilityIdentifier("unified-companions-list")
     }
 
     private func startCreate() {
-        let hosts = eligibleCreateHosts
-        if hosts.count > 1 {
-            pickCreateHost = true
-        } else if let target = hosts.first?.saved.id ?? browse.hostID {
-            onCreateOnHost(target)
-        }
+        let target = browse.hostID ?? eligibleCreateHosts.first?.saved.id ?? ""
+        onCreateOnHost(target)
     }
 
     private func cardInfo(for entry: UnifiedCompanionEntry) -> CompanionCardInfo {

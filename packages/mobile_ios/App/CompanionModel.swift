@@ -292,6 +292,51 @@ final class CompanionModel {
         return error
     }
 
+    /// Creates a companion strictly on `hostID` (never silently falling back to another host).
+    /// Applies optional selected-workspace scope on that same daemon and returns `(createdID, error)`.
+    func create(_ draft: CompanionDraft, onHost hostID: String, scope: CompanionScope = .all,
+                scopeWorkspaceIDs: [String] = []) async -> (id: String?, error: String?) {
+        if draft.name.isEmpty { return (nil, companionErrorText("invalid_name")) }
+        if draft.provider.isEmpty || draft.model.isEmpty { return (nil, companionErrorText("missing_brain")) }
+        guard let session = browse.hosts.session(hostID),
+              let targetRPC = (hostID == browse.hostID ? rpc(hostID) : Self.makeRPC(hostID, session)) else {
+            return (nil, "The selected home machine is unavailable.")
+        }
+        let targetList = (hostID == browse.hostID ? list : decodeCompanionView(session.store.snapshots["companion"])?.list)
+        if targetList?.nameTaken(draft.name) == true { return (nil, companionErrorText("duplicate_name")) }
+        if targetList?.isFull == true { return (nil, companionErrorText("too_many_companions")) }
+        guard !saving else { return (nil, companionErrorText(nil)) }
+        saving = true
+        defer { saving = false }
+        let client = CompanionClient(rpc: targetRPC)
+        do {
+            let reply = try await client.create(draft)
+            let createdID = reply.companion?.id
+            if hostID == browse.hostID {
+                adopt(revision: reply.revision) { list in
+                    if let row = reply.companion, !list.companions.contains(where: { $0.id == row.id }) { list.companions.append(row) }
+                }
+            }
+            if let createdID {
+                let active = try await client.setActive(createdID)
+                if hostID == browse.hostID {
+                    adopt(revision: active.revision) { $0.active_id = active.activeID }
+                }
+                if scope == .selected, !scopeWorkspaceIDs.isEmpty {
+                    var patch = CompanionPatch()
+                    patch.scope = .selected
+                    patch.scope_workspace_ids = scopeWorkspaceIDs
+                    _ = try await client.update(createdID, patch)
+                }
+            }
+            if hostID == browse.hostID { crewLinks = [] }
+            CompanionModel.triggerHostRefresh(session)
+            return (createdID, nil)
+        } catch {
+            return (nil, companionErrorText((error as? CompanionRPCError)?.code))
+        }
+    }
+
     /// Saves changed fields of one companion. Returns an error text.
     func update(_ id: String, _ patch: CompanionPatch) async -> String? {
         guard !patch.isEmpty else { return nil }

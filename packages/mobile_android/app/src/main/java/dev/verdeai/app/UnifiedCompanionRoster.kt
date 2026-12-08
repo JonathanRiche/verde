@@ -206,3 +206,202 @@ internal fun buildUnifiedCompanionRoster(
         revokedHosts = revoked,
     )
 }
+
+/** Last selected sidebar companion anchored by stable `(hostId, companionId)` identity. */
+internal data class RetainedSidebarCompanion(
+    val hostId: String,
+    val companionId: String,
+    val entry: UnifiedCompanionEntry,
+)
+
+/**
+ * Resolved sidebar companion entry presentation and tap action.
+ *
+ * Rules:
+ * - Retain the last selected `(homeHostId, companionId)` across thread switches and refreshes.
+ * - Never fall back to the yellow no-companion placeholder while a retained/known companion exists
+ *   or while authorized hosts are still loading/refreshing.
+ * - Show empty/create state ONLY when the global roster is confirmed empty.
+ * - Open the picker ONLY when > 1 companions exist globally.
+ */
+internal data class SidebarCompanionDisplay(
+    val selected: UnifiedCompanionEntry?,
+    val retained: RetainedSidebarCompanion?,
+    val action: SidebarCompanionAction,
+    val confirmedEmpty: Boolean,
+    val showPicker: Boolean,
+    val showAvatar: Boolean,
+)
+
+internal fun resolveSidebarCompanionSelection(
+    roster: UnifiedCompanionRoster,
+    devices: DevicesState,
+    retained: RetainedSidebarCompanion?,
+    activeHostId: String?,
+    activeHostCompanion: CompanionEntry? = null,
+): SidebarCompanionDisplay {
+    val validRetained: RetainedSidebarCompanion? = retained?.let { prev ->
+        val live = roster.find(prev.hostId, prev.companionId)
+        if (live != null) {
+            RetainedSidebarCompanion(live.hostId, live.entry.id, live)
+        } else {
+            val revoked = prev.hostId in roster.revokedHosts
+            val hostProj = devices.devices.find { it.hostId == prev.hostId }
+            val removedHost = devices.loaded && hostProj == null
+            val confirmedGone = hostProj?.companions?.let { v ->
+                v.loaded && v.companions.none { it.id == prev.companionId }
+            } == true
+            if (revoked || removedHost || confirmedGone) null else prev
+        }
+    }
+
+    val selected: UnifiedCompanionEntry? = when {
+        roster.entries.size == 1 -> roster.entries[0]
+        validRetained != null -> validRetained.entry
+        roster.entries.isNotEmpty() -> {
+            roster.entries.firstOrNull { it.hostId == activeHostId && activeHostCompanion != null && it.entry.id == activeHostCompanion.id }
+                ?: roster.entries.firstOrNull { it.entry.lead }
+                ?: roster.entries.first()
+        }
+        else -> null
+    }
+
+    val nextRetained = selected?.let { RetainedSidebarCompanion(it.hostId, it.entry.id, it) } ?: validRetained
+    val anyAuthorizedHostLoaded = devices.devices.any { d ->
+        !isCompanionHostRevoked(d) && d.companions?.loaded == true && d.companions.supported
+    }
+    val confirmedEmpty = selected == null &&
+        roster.entries.isEmpty() &&
+        !roster.anyLoading &&
+        roster.offlineHosts.isEmpty() &&
+        devices.loaded &&
+        (anyAuthorizedHostLoaded || devices.devices.none { !isCompanionHostRevoked(it) })
+
+    val showPicker = roster.entries.size > 1
+    val action = when {
+        showPicker -> SidebarCompanionAction.OpenList
+        selected != null -> if (selected.available) {
+            SidebarCompanionAction.DirectOpen(selected.hostId, selected.entry.id)
+        } else {
+            SidebarCompanionAction.OpenList
+        }
+        confirmedEmpty -> SidebarCompanionAction.OpenEmptyOrCreate
+        else -> SidebarCompanionAction.OpenLoading
+    }
+    return SidebarCompanionDisplay(
+        selected = selected,
+        retained = nextRetained,
+        action = action,
+        confirmedEmpty = confirmedEmpty,
+        showPicker = showPicker,
+        showAvatar = selected != null || confirmedEmpty,
+    )
+}
+
+/** One eligible or pinned Home machine destination for the New companion flow. */
+internal data class CreateCompanionHome(
+    val hostId: String,
+    val canonicalHostId: String,
+    val label: String,
+    val available: Boolean,
+    val unavailableReason: String? = null,
+    val companionCount: Int = 0,
+    val companions: List<CompanionEntry> = emptyList(),
+    val workspaces: List<Workspace> = emptyList(),
+) {
+    val canCreate: Boolean get() = available && unavailableReason == null
+}
+
+/**
+ * Sources actual paired daemon hosts with stable identity and permission to create a companion,
+ * deduplicating repeated routes to the same canonical `runtime_id`.
+ */
+internal fun buildCreateCompanionHomes(
+    state: DevicesState,
+    activeHostId: String?,
+    activeHostCompanion: CompanionUiState? = null,
+): List<CreateCompanionHome> {
+    fun effectiveView(d: DeviceProjection): CompanionView? =
+        d.companions ?: activeHostCompanion?.takeIf { it.hostId == d.hostId }?.view
+
+    fun hasCreatePermission(d: DeviceProjection): Boolean {
+        val view = d.view ?: return true
+        if (view.phase == "ready" && view.scopes.isNotEmpty() && "chat:write" !in view.scopes) return false
+        return true
+    }
+
+    fun routeRank(d: DeviceProjection): Int {
+        var score = 0
+        if (isHostOnlineForCompanions(d, state.networkAvailable)) score += 8
+        val v = effectiveView(d)
+        if (v?.loaded == true) score += 4
+        if (v?.supported == true) score += 2
+        if (d.hostId == activeHostId) score += 1
+        return score
+    }
+
+    val chosenByCanonical = LinkedHashMap<String, DeviceProjection>()
+    for (device in state.devices) {
+        if (device.row != null && !isPairedDevice(device.row)) continue
+        if (isCompanionHostRevoked(device)) continue
+        if (!hasCreatePermission(device)) continue
+        val view = effectiveView(device)
+        if (view != null && !view.supported) continue
+        val canonical = canonicalHostIdOf(device)
+        val prev = chosenByCanonical[canonical]
+        if (prev == null || routeRank(device) > routeRank(prev)) {
+            chosenByCanonical[canonical] = device
+        }
+    }
+
+    return chosenByCanonical.map { (canonical, device) ->
+        val online = isHostOnlineForCompanions(device, state.networkAvailable)
+        val view = effectiveView(device)
+        val label = device.label.ifBlank { device.view?.label?.ifBlank { null } ?: device.hostId }
+        val companions = view?.takeIf { it.loaded }?.companions.orEmpty()
+        val reason = when {
+            !online -> "$label is offline. Reconnect to create a companion here."
+            view == null || !view.loaded -> "Connecting to $label\u2026"
+            !view.can_edit -> "$label does not allow creating companions right now."
+            companions.size >= MAX_COMPANIONS -> "$label already has $MAX_COMPANIONS companions."
+            else -> null
+        }
+        CreateCompanionHome(
+            hostId = device.hostId,
+            canonicalHostId = canonical,
+            label = label,
+            available = online && reason == null,
+            unavailableReason = reason,
+            companionCount = companions.size,
+            companions = companions,
+            workspaces = device.workspaces?.items.orEmpty(),
+        )
+    }
+}
+
+/**
+ * Resolves the currently selected Home machine in New companion without silently jumping to
+ * another host if the chosen destination refreshes, disconnects, or loses permission.
+ */
+internal fun resolveSelectedCreateHome(
+    homes: List<CreateCompanionHome>,
+    selectedHostId: String?,
+    selectedHostLabel: String? = null,
+    fallbackHostId: String? = null,
+): CreateCompanionHome? {
+    if (!selectedHostId.isNullOrEmpty()) {
+        homes.firstOrNull { it.hostId == selectedHostId }?.let { return it }
+        val label = selectedHostLabel?.takeIf { it.isNotBlank() } ?: selectedHostId
+        return CreateCompanionHome(
+            hostId = selectedHostId,
+            canonicalHostId = selectedHostId,
+            label = label,
+            available = false,
+            unavailableReason = "$label is unavailable. Reconnect or choose another home machine.",
+        )
+    }
+    if (!fallbackHostId.isNullOrEmpty()) {
+        homes.firstOrNull { it.hostId == fallbackHostId && it.canCreate }?.let { return it }
+    }
+    return homes.firstOrNull { it.canCreate } ?: homes.firstOrNull()
+}

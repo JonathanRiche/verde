@@ -122,6 +122,32 @@ internal class ManageModel(
             model=selection.model, effort=selection.effort, access=selection.access, speed=selection.speed)
     }
 
+    /** Observes the `manage` view for a specific paired host without switching the shell's active host. */
+    fun observeHost(hostId: String): Flow<ManageView?> = flow {
+        val host = try { hosts.core(hostId) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+        if (host == null) { emit(null); return@flow }
+        val seeded = decode(try { host.query(SELECTOR) } catch (e: CancellationException) { throw e } catch (_: Exception) { null })
+        emit(seeded)
+        host.views.map { it[SELECTOR] }.distinctUntilChanged().collect { value ->
+            val view = decode(value ?: try { host.query(SELECTOR) } catch (e: CancellationException) { throw e } catch (_: Exception) { null })
+            if (view != null) emit(view)
+        }
+    }
+
+    /** Selects the new-chat workspace and harness/model catalog on a specific paired host. */
+    fun selectOnHost(hostId: String, workspaceId: String, selection: ChatSelection = ChatSelection()) {
+        val intentId = UUID.randomUUID().toString()
+        scope.launch {
+            val host = try { hosts.core(hostId) } catch (e: CancellationException) { throw e } catch (_: Exception) { null } ?: return@launch
+            try {
+                host.send { n, w ->
+                    EventNewChatSelect(now_ms = n, wall_time_ms = w, intent_id = intentId, workspace_id = workspaceId,
+                        provider = selection.provider, model = selection.model, effort = selection.effort, access = selection.access, speed = selection.speed)
+                }
+            } catch (e: CancellationException) { throw e } catch (_: Exception) { }
+        }
+    }
+
     fun createThread(workspaceId: String, selection: ChatSelection) = send { n, w, id ->
         EventThreadCreate(now_ms=n, wall_time_ms=w, intent_id=id, workspace_id=workspaceId, provider=selection.provider ?: "codex",
             model=selection.model, effort=selection.effort, access=selection.access, speed=selection.speed)

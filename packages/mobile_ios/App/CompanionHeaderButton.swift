@@ -17,6 +17,7 @@ struct CompanionHeaderEntry {
     let open: () -> Void
     let settings: () -> Void
     var roster: UnifiedCompanionRoster = .empty
+    var sidebarDisplay: SidebarCompanionDisplay? = nil
 }
 
 private struct CompanionEntryKey: EnvironmentKey { static let defaultValue: CompanionHeaderEntry? = nil }
@@ -64,6 +65,10 @@ struct CompanionHeaderButton: View {
     }
 
     private func displayFace(_ entry: CompanionHeaderEntry) -> CompanionRow? {
+        if let display = entry.sidebarDisplay {
+            if let selected = display.selected { return selected.row }
+            return display.confirmedEmpty ? entry.model.face : nil
+        }
         if let sole = entry.roster.entries.count == 1 ? entry.roster.entries.first : nil {
             return sole.row
         }
@@ -91,14 +96,15 @@ private struct CompanionHeaderFace: View {
     private static let diameter: CGFloat = 40
 
     var body: some View {
-        let rosterCount = entry.roster.totalCount
+        let showPicker = entry.sidebarDisplay?.showPicker ?? (entry.roster.totalCount >= 2)
+        let rosterCount = showPicker ? entry.roster.totalCount : (entry.sidebarDisplay?.selected != nil ? 1 : entry.roster.totalCount)
         let badge = rosterCount > 0 ? max(entry.roster.totalNeedsYou, entry.model.badgeCount) : entry.model.badgeCount
         let failed = entry.model.failedCount
-        let label = rosterCount >= 2
+        let label = showPicker
             ? (badge > 0 ? "Companions, \(rosterCount) companions, \(badge) needs you" : "Companions, \(rosterCount) companions")
             : bubbleAccessibilityLabel(name: active.name, count: badge, failed: failed)
         let hint = entry.live.active ? "Ends the live conversation."
-            : (rosterCount >= 2 ? "Shows all \(rosterCount) companions." : "Opens your companion. Touch and hold to talk, or use the Talk live action.")
+            : (showPicker ? "Shows all \(rosterCount) companions." : "Opens your companion. Touch and hold to talk, or use the Talk live action.")
         face
             .overlay(alignment: .topTrailing) { badgeView(badge, failed: failed, rosterCount: rosterCount) }
             .frame(width: 44, height: 44)

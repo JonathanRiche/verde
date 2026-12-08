@@ -29,7 +29,7 @@ pub const NAME_CAPACITY: usize = 32;
 pub const ORDERS_CAPACITY: usize = 1024;
 /// Workspaces an "Only selected" companion may reach.
 pub const MAX_SCOPE_WORKSPACES: usize = 32;
-const ID_CAPACITY: usize = 64;
+pub const ID_CAPACITY: usize = 64;
 pub const REF_CAPACITY: usize = 160;
 const PROVIDER_CAPACITY: usize = 24;
 const MODEL_CAPACITY: usize = 160;
@@ -457,6 +457,194 @@ pub fn activeConst(self: *const Self) ?*const Companion {
 
 pub fn isFull(self: *const Self) bool {
     return self.local_count >= MAX_COMPANIONS;
+}
+
+/// True if any host (local or connected remote) has room to create another companion.
+pub fn anyHomeCanCreate(self: *const Self) bool {
+    var homes: [MAX_REMOTE_HOSTS + 1]CreateHome = undefined;
+    const n = self.eligibleCreateHomes(&homes);
+    for (homes[0..n]) |*h| {
+        if (h.can_create) return true;
+    }
+    return false;
+}
+
+pub fn nameTakenOnHost(self: *const Self, host_id: []const u8, name: []const u8) bool {
+    const cleaned = cleanName(name);
+    if (cleaned.len == 0) return false;
+    for (self.items()) |*entry| {
+        if (!std.mem.eql(u8, entry.hostIdSlice(), host_id)) continue;
+        if (std.ascii.eqlIgnoreCase(entry.name.slice(), cleaned)) return true;
+    }
+    return false;
+}
+
+/// One eligible or pinned Home machine destination for the desktop New companion flow.
+pub const CreateHome = struct {
+    host_id: Text(ID_CAPACITY) = .{},
+    canonical_host_id: Text(ID_CAPACITY) = .{},
+    label: Text(NAME_CAPACITY) = .{},
+    is_remote: bool = false,
+    online: bool = true,
+    loaded: bool = true,
+    can_create: bool = true,
+    companion_count: usize = 0,
+    unavailable_reason: Text(160) = .{},
+};
+
+/// Sources local + non-revoked paired remote daemons with stable identity, deduplicating
+/// repeated routes to the same canonical `runtime_id`.
+pub fn eligibleCreateHomes(self: *const Self, out: *[MAX_REMOTE_HOSTS + 1]CreateHome) usize {
+    var n: usize = 0;
+    const local_canonical = if (!self.local_runtime_id.isEmpty()) self.local_runtime_id.slice() else LOCAL_HOST_ID;
+    const local_label = if (!self.local_label.isEmpty()) self.local_label.slice() else DEFAULT_LOCAL_LABEL;
+
+    var local_home: CreateHome = .{
+        .is_remote = false,
+        .online = true,
+        .loaded = self.loaded,
+        .companion_count = self.local_count,
+        .can_create = self.local_count < MAX_COMPANIONS,
+    };
+    local_home.host_id.set(LOCAL_HOST_ID);
+    local_home.canonical_host_id.set(local_canonical);
+    local_home.label.set(local_label);
+    if (self.local_count >= MAX_COMPANIONS) {
+        local_home.unavailable_reason.set("Already has 8 companions.");
+    }
+    out[n] = local_home;
+    n += 1;
+
+    var best_slot: [MAX_REMOTE_HOSTS]?usize = [_]?usize{null} ** MAX_REMOTE_HOSTS;
+    var canonicals: [MAX_REMOTE_HOSTS][]const u8 = undefined;
+    var canon_count: usize = 0;
+
+    for (self.remote_hosts[0..self.remote_host_count], 0..) |*slot, idx| {
+        if (slot.revoked or slot.host_id.isEmpty()) continue;
+        const canon = slot.canonicalId();
+        if (std.mem.eql(u8, canon, local_canonical)) continue;
+        var found: ?usize = null;
+        for (canonicals[0..canon_count], 0..) |existing, c_idx| {
+            if (std.mem.eql(u8, existing, canon)) {
+                found = c_idx;
+                break;
+            }
+        }
+        if (found) |c_idx| {
+            const prev_idx = best_slot[c_idx].?;
+            if (remoteRouteRank(slot) > remoteRouteRank(&self.remote_hosts[prev_idx])) {
+                best_slot[c_idx] = idx;
+            }
+        } else if (canon_count < MAX_REMOTE_HOSTS) {
+            canonicals[canon_count] = canon;
+            best_slot[canon_count] = idx;
+            canon_count += 1;
+        }
+    }
+
+    for (best_slot[0..canon_count]) |maybe_idx| {
+        const idx = maybe_idx orelse continue;
+        if (n >= out.len) break;
+        const slot = &self.remote_hosts[idx];
+        var home: CreateHome = .{
+            .is_remote = true,
+            .online = slot.online,
+            .loaded = slot.loaded,
+            .companion_count = slot.count,
+            .can_create = slot.online and slot.loaded and slot.count < MAX_COMPANIONS,
+        };
+        home.host_id.set(slot.host_id.slice());
+        home.canonical_host_id.set(slot.canonicalId());
+        const lbl = if (!slot.host_label.isEmpty()) slot.host_label.slice() else slot.host_id.slice();
+        home.label.set(lbl);
+        if (!slot.online) {
+            var buf: [160]u8 = undefined;
+            const msg = std.fmt.bufPrint(&buf, "{s} is offline. Reconnect to create a companion here.", .{lbl}) catch "Offline. Reconnect to create a companion here.";
+            home.unavailable_reason.set(msg);
+        } else if (!slot.loaded) {
+            var buf: [160]u8 = undefined;
+            const msg = std.fmt.bufPrint(&buf, "Connecting to {s}…", .{lbl}) catch "Connecting…";
+            home.unavailable_reason.set(msg);
+        } else if (slot.count >= MAX_COMPANIONS) {
+            var buf: [160]u8 = undefined;
+            const msg = std.fmt.bufPrint(&buf, "{s} already has 8 companions.", .{lbl}) catch "Already has 8 companions.";
+            home.unavailable_reason.set(msg);
+        }
+        out[n] = home;
+        n += 1;
+    }
+    return n;
+}
+
+/// Resolves the pinned Home machine selection without silently jumping to another host if
+/// the chosen destination refreshes, disconnects, or is revoked.
+pub fn resolveCreateHome(
+    self: *const Self,
+    selected_host_id: []const u8,
+    selected_host_label: []const u8,
+) CreateHome {
+    var homes: [MAX_REMOTE_HOSTS + 1]CreateHome = undefined;
+    const count = self.eligibleCreateHomes(&homes);
+    if (selected_host_id.len > 0) {
+        for (homes[0..count]) |home| {
+            if (home.host_id.eql(selected_host_id)) return home;
+        }
+        var pinned: CreateHome = .{
+            .is_remote = !std.mem.eql(u8, selected_host_id, LOCAL_HOST_ID),
+            .online = false,
+            .loaded = false,
+            .can_create = false,
+        };
+        pinned.host_id.set(selected_host_id);
+        pinned.canonical_host_id.set(selected_host_id);
+        const lbl = if (selected_host_label.len > 0) selected_host_label else selected_host_id;
+        pinned.label.set(lbl);
+        var buf: [160]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "{s} is unavailable. Reconnect or pick another home machine.", .{lbl}) catch "Selected home machine is unavailable.";
+        pinned.unavailable_reason.set(msg);
+        return pinned;
+    }
+    for (homes[0..count]) |home| {
+        if (home.can_create) return home;
+    }
+    return homes[0];
+}
+
+/// Upserts a companion returned by remote `companion.create` directly into that home's slot
+/// and selects it so the UI opens it immediately with its authoritative home label.
+pub fn applyRemoteCreatedCompanion(
+    self: *Self,
+    allocator: std.mem.Allocator,
+    profile_id: []const u8,
+    result_json: []const u8,
+) ?[]const u8 {
+    const Envelope = struct { companion: ?WireCompanion = null };
+    const parsed = std.json.parseFromSlice(Envelope, allocator, result_json, .{ .ignore_unknown_fields = true }) catch return null;
+    defer parsed.deinit();
+    const wire = parsed.value.companion orelse return null;
+    const slot = self.findRemoteSlot(profile_id) orelse return null;
+    if (slot.revoked) return null;
+    const parsed_comp = RemoteCompanion.fromWire(&wire);
+    var updated = false;
+    for (slot.entries[0..slot.count]) |*existing| {
+        if (existing.id.eql(parsed_comp.id.slice())) {
+            existing.* = parsed_comp;
+            updated = true;
+            break;
+        }
+    }
+    if (!updated and slot.count < MAX_COMPANIONS) {
+        slot.entries[slot.count] = parsed_comp;
+        slot.count += 1;
+    }
+    slot.loaded = true;
+    slot.online = true;
+    self.rebuildUnified();
+    if (self.indexForIdentity(profile_id, parsed_comp.id.slice())) |idx| {
+        _ = self.select(idx);
+        return self.entries[idx].id.slice();
+    }
+    return null;
 }
 
 pub fn accessibleCount(self: *const Self) usize {

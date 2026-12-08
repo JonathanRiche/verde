@@ -278,4 +278,93 @@ class UnifiedCompanionRosterTest {
         // Ordinary thread on SLS returns null (falls back to thread route, not a companion).
         assertNull(resolveNotificationCompanionId(ThreadLink("sls", "ws-1", "th-plain", null), roster))
     }
+
+    @Test
+    fun sidebarRetainsSelectedCompanionAcrossOtherHostThreadSwitchAndTransientRefresh() {
+        val initial = DevicesState(
+            devices = listOf(
+                device("lightning", "Lightning", listOf(companion("cmp_j", "Juniper", lead = true))),
+                device("richetech", "Richetech", emptyList()),
+            ),
+            loaded = true,
+        )
+        val roster1 = buildUnifiedCompanionRoster(initial, activeHostId = "lightning")
+        val disp1 = resolveSidebarCompanionSelection(roster1, initial, retained = null, activeHostId = "lightning")
+        assertEquals("lightning", disp1.selected?.hostId)
+        assertEquals("cmp_j", disp1.selected?.entry?.id)
+        assertFalse(disp1.showPicker)
+        assertFalse(disp1.confirmedEmpty)
+        assertEquals(SidebarCompanionAction.DirectOpen("lightning", "cmp_j"), disp1.action)
+
+        // Switching active host to Richetech (0 companions) retains Juniper on Lightning.
+        val roster2 = buildUnifiedCompanionRoster(initial, activeHostId = "richetech")
+        val disp2 = resolveSidebarCompanionSelection(roster2, initial, retained = disp1.retained, activeHostId = "richetech")
+        assertEquals("lightning", disp2.selected?.hostId)
+        assertEquals("cmp_j", disp2.selected?.entry?.id)
+        assertFalse(disp2.confirmedEmpty)
+        assertFalse(disp2.showPicker)
+        assertEquals(SidebarCompanionAction.DirectOpen("lightning", "cmp_j"), disp2.action)
+
+        // Transient refresh on Lightning (loaded=false while Richetech has 0 companions) still retains Juniper!
+        val refreshing = DevicesState(
+            devices = listOf(
+                device("lightning", "Lightning", companions = null, loaded = false),
+                device("richetech", "Richetech", emptyList()),
+            ),
+            loaded = true,
+        )
+        val roster3 = buildUnifiedCompanionRoster(refreshing, activeHostId = "richetech")
+        val disp3 = resolveSidebarCompanionSelection(roster3, refreshing, retained = disp2.retained, activeHostId = "richetech")
+        assertEquals("lightning", disp3.selected?.hostId)
+        assertEquals("cmp_j", disp3.selected?.entry?.id)
+        assertFalse(disp3.confirmedEmpty)
+        assertTrue(disp3.showAvatar)
+
+        // Confirmed empty ONLY when Lightning also loads 0 companions.
+        val allEmpty = DevicesState(
+            devices = listOf(
+                device("lightning", "Lightning", emptyList()),
+                device("richetech", "Richetech", emptyList()),
+            ),
+            loaded = true,
+        )
+        val roster4 = buildUnifiedCompanionRoster(allEmpty, activeHostId = "richetech")
+        val disp4 = resolveSidebarCompanionSelection(roster4, allEmpty, retained = disp3.retained, activeHostId = "richetech")
+        assertNull(disp4.selected)
+        assertTrue(disp4.confirmedEmpty)
+        assertFalse(disp4.showPicker)
+        assertEquals(SidebarCompanionAction.OpenEmptyOrCreate, disp4.action)
+    }
+
+    @Test
+    fun createCompanionHomesDeduplicateFilterPermissionsAndStayPinnedOnDisconnect() {
+        val online = DevicesState(
+            devices = listOf(
+                device("lightning", "Lightning", listOf(companion("cmp_j", "Juniper")), runtimeId = "rt-l"),
+                device("lightning-dup", "Lightning LAN", listOf(companion("cmp_j", "Juniper")), runtimeId = "rt-l", phase = "reconnecting", connectionNotice = true, connection = "offline"),
+                device("richetech", "Richetech", emptyList(), runtimeId = "rt-r"),
+                device("readonly", "ReadOnly", emptyList(), runtimeId = "rt-ro", scopes = listOf("chat:read")),
+            ),
+            loaded = true,
+        )
+        val homes = buildCreateCompanionHomes(online, activeHostId = "lightning")
+        assertEquals(listOf("lightning", "richetech"), homes.map { it.hostId })
+        assertTrue(homes.all { it.canCreate })
+
+        // Pin selection to Richetech; dropping Richetech offline keeps Richetech pinned and unavailable (never jumps to Lightning!).
+        val disconnected = DevicesState(
+            devices = listOf(
+                device("lightning", "Lightning", listOf(companion("cmp_j", "Juniper")), runtimeId = "rt-l"),
+                device("richetech", "Richetech", emptyList(), runtimeId = "rt-r", phase = "failed", connectionNotice = true, connection = "offline"),
+            ),
+            loaded = true,
+        )
+        val homesAfter = buildCreateCompanionHomes(disconnected, activeHostId = "lightning")
+        val pinned = resolveSelectedCreateHome(homesAfter, selectedHostId = "richetech", selectedHostLabel = "Richetech", fallbackHostId = "lightning")
+        assertNotNull(pinned)
+        assertEquals("richetech", pinned!!.hostId)
+        assertEquals("Richetech", pinned.label)
+        assertFalse(pinned.canCreate)
+        assertNotNull(pinned.unavailableReason)
+    }
 }

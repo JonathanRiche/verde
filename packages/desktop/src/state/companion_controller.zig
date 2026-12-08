@@ -104,6 +104,8 @@ pub const HitAction = enum {
     sheet_backdrop,
     /// The sheet surface itself (blocks clicks to what is under it).
     sheet_body,
+    /// Create sheet: Home machine destination selector (index into eligible homes).
+    sheet_home,
     sheet_name_field,
     /// Suggests a name not already taken.
     sheet_name_suggest,
@@ -838,6 +840,9 @@ pub const SheetWorkspace = struct {
 /// the UI's text field; everything else is here so state code can submit it.
 pub const Sheet = struct {
     tab: SheetTab = .look,
+    /// Stable host ID and cached label for the selected Home machine in New companion.
+    home_host_id: roster_model.Text(roster_model.ID_CAPACITY) = .{},
+    home_host_label: roster_model.Text(roster_model.NAME_CAPACITY) = .{},
     appearance: roster_model.Appearance = .{},
     autonomy: roster_model.Autonomy = .steady,
     /// Index into `brain_providers` (a real harness; R1 has no "default").

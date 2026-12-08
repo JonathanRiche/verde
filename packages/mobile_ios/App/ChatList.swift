@@ -478,11 +478,16 @@ struct ChatListView: View {
         .foregroundStyle(VerdeTheme.text)
     }
 
-    /// The single companion entry: the avatar (or a way to meet the first companion).
+    /// The single companion entry: the retained/active avatar, or a way to meet the first companion
+    /// ONLY once the global roster is confirmed empty.
     @ViewBuilder private var companionButton: some View {
-        if let companionEntry, (!companionEntry.roster.entries.isEmpty || companionEntry.model.face != nil) {
+        if let companionEntry,
+           (companionEntry.sidebarDisplay?.selected != nil ||
+            (companionEntry.sidebarDisplay == nil && (!companionEntry.roster.entries.isEmpty || companionEntry.model.face != nil))) {
             CompanionHeaderButton(inList: true)
-        } else if let launcher, launcher.model.available || (companionEntry?.roster.anySupported == true) {
+        } else if let launcher,
+                  (companionEntry?.sidebarDisplay?.confirmedEmpty == true ||
+                   (companionEntry?.sidebarDisplay == nil && (launcher.model.available || (companionEntry?.roster.anySupported == true)))) {
             Button(action: launcher.open) {
                 Image(systemName: "person.crop.circle.badge.plus").frame(width: 44, height: 44).contentShape(Rectangle())
             }

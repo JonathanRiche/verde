@@ -25,6 +25,8 @@ final class CompanionSurfaceState {
     var companionsOpen = false
     /// Stable host+companion identity of the currently targeted companion (prevents wrong-host fallback).
     var selectedTarget: CompanionIdentity?
+    /// Last selected sidebar companion retained across thread switches and transient refreshes.
+    var retainedSidebarCompanion: RetainedSidebarCompanion?
     @ObservationIgnored var browserPath: [String] = []
     @ObservationIgnored var tabs: [String: CompanionMainTab] = [:]
     @ObservationIgnored let scroll = TranscriptScrollMemory()
@@ -110,6 +112,7 @@ struct CompanionSheet: View {
     var targetCompanionID: String? = nil
     var roster: UnifiedCompanionRoster? = nil
     var openUnifiedCompanions: (() -> Void)? = nil
+    var onCreatedCompanion: ((_ hostID: String, _ companionID: String?) -> Void)? = nil
     @State private var settings = false
     /// Settings open on the Brain page.
     @State private var settingsBrain = false
@@ -198,7 +201,7 @@ struct CompanionSheet: View {
                             .frame(maxWidth: .infinity)
                     }
                     .padding(.top, 10)
-                    CompanionCreateView(model: model, browse: browse, firstRun: true)
+                    CompanionCreateView(model: model, browse: browse, firstRun: true, initialHostID: effectiveHostID, onCreatedHost: onCreatedCompanion)
                 }
             } else {
                 VStack(spacing: 0) {
@@ -230,7 +233,9 @@ struct CompanionSheet: View {
         .font(VerdeTheme.ui())
         .accessibleSheet(isPresented: $settings) { CompanionSettings(model: model, browse: browse, startAtBrain: settingsBrain, focusLiveVoice: settingsLive) }
         .accessibleSheet(isPresented: $brainPicker) { CompanionBrainSheet(model: model, browse: browse) }
-        .accessibleSheet(isPresented: $creating) { CompanionCreateSheet(model: model, browse: browse) }
+        .accessibleSheet(isPresented: $creating) {
+            CompanionCreateSheet(model: model, browse: browse, initialHostID: effectiveHostID, onCreatedHost: onCreatedCompanion)
+        }
         .accessibleSheet(isPresented: $scheduled) {
             ScheduledScreen(model: model.schedules, companion: model, browse: browse, openChat: { workspace, thread in
                 scheduled = false
@@ -966,7 +971,9 @@ struct CompanionSettings: View {
             .accessibleSheet(isPresented: $appearanceSheet) {
                 CompanionAppearanceSheet(initial: appearance) { appearance = $0 }
             }
-            .accessibleSheet(isPresented: $creating) { CompanionCreateSheet(model: model, browse: browse) }
+            .accessibleSheet(isPresented: $creating) {
+                CompanionCreateSheet(model: model, browse: browse, initialHostID: browse.hostID)
+            }
             .confirmationDialog("Delete \(deleting?.name ?? "this companion")?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
                                 titleVisibility: .visible, presenting: deleting) { row in
                 Button("Delete \(row.name)", role: .destructive) { Task { await delete(row) } }

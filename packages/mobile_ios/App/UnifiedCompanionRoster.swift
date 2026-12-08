@@ -287,3 +287,226 @@ func parseVerdeOpenURL(_ url: URL) -> VerdeDeepLink? {
 private extension String {
     var nonEmpty: String? { isEmpty ? nil : self }
 }
+
+/// Last selected sidebar companion anchored by stable `(hostID, companionID)` identity.
+struct RetainedSidebarCompanion: Equatable {
+    let hostID: String
+    let companionID: String
+    let entry: UnifiedCompanionEntry
+}
+
+/// Resolved sidebar companion avatar presentation and tap action.
+/// - Retains the last selected `(homeHostID, companionID)` across thread switches and refreshes.
+/// - Shows empty/create state ONLY when the global roster is confirmed empty.
+/// - Opens the picker ONLY when > 1 companions exist globally.
+struct SidebarCompanionDisplay: Equatable {
+    let selected: UnifiedCompanionEntry?
+    let retained: RetainedSidebarCompanion?
+    let action: SidebarCompanionAction
+    let confirmedEmpty: Bool
+    let showPicker: Bool
+    let showAvatar: Bool
+}
+
+func resolveSidebarCompanionSelection(
+    roster: UnifiedCompanionRoster,
+    hosts: [UnifiedCompanionHostInput],
+    hostsLoaded: Bool,
+    retained: RetainedSidebarCompanion?,
+    activeHostID: String?,
+    activeHostCompanion: CompanionRow? = nil
+) -> SidebarCompanionDisplay {
+    let validRetained: RetainedSidebarCompanion? = retained.flatMap { prev in
+        if let live = roster.find(hostID: prev.hostID, companionID: prev.companionID) {
+            return RetainedSidebarCompanion(hostID: live.hostID, companionID: live.row.id, entry: live)
+        }
+        let revoked = roster.revokedHosts.contains(prev.hostID)
+        let hostInput = hosts.first { $0.hostID == prev.hostID }
+        let removedHost = hostsLoaded && hostInput == nil
+        let confirmedGone = hostInput?.view.map { v in
+            v.loaded && !v.list.companions.contains(where: { $0.id == prev.companionID })
+        } ?? false
+        return (revoked || removedHost || confirmedGone) ? nil : prev
+    }
+
+    let selected: UnifiedCompanionEntry?
+    if roster.entries.count == 1 {
+        selected = roster.entries[0]
+    } else if let validRetained {
+        selected = validRetained.entry
+    } else if !roster.entries.isEmpty {
+        selected = roster.entries.first(where: { $0.hostID == activeHostID && activeHostCompanion != nil && $0.row.id == activeHostCompanion?.id })
+            ?? roster.entries.first(where: { $0.row.lead })
+            ?? roster.entries.first
+    } else {
+        selected = nil
+    }
+
+    let nextRetained = selected.map { RetainedSidebarCompanion(hostID: $0.hostID, companionID: $0.row.id, entry: $0) } ?? validRetained
+    let anyAuthorizedHostLoaded = hosts.contains { input in
+        !isCompanionHostRevoked(input.host) && input.view?.loaded == true && input.view?.supported == true
+    }
+    let confirmedEmpty = selected == nil &&
+        roster.entries.isEmpty &&
+        !roster.anyLoading &&
+        roster.offlineHosts.isEmpty &&
+        hostsLoaded &&
+        (anyAuthorizedHostLoaded || hosts.allSatisfy { isCompanionHostRevoked($0.host) })
+
+    let showPicker = roster.entries.count > 1
+    let action: SidebarCompanionAction
+    if showPicker {
+        action = .openList
+    } else if let selected {
+        action = selected.available ? .directOpen(hostID: selected.hostID, companionID: selected.row.id) : .openList
+    } else if confirmedEmpty {
+        action = .openEmptyOrCreate
+    } else {
+        action = .openLoading
+    }
+
+    return SidebarCompanionDisplay(
+        selected: selected,
+        retained: nextRetained,
+        action: action,
+        confirmedEmpty: confirmedEmpty,
+        showPicker: showPicker,
+        showAvatar: selected != nil || confirmedEmpty
+    )
+}
+
+/// One eligible or pinned Home machine destination for the New companion flow.
+struct CreateCompanionHome: Identifiable, Equatable {
+    let hostID: String
+    let canonicalHostID: String
+    let label: String
+    let available: Bool
+    let unavailableReason: String?
+    let list: CompanionList
+    let workspaces: [Workspace]
+
+    var id: String { hostID }
+    var canCreate: Bool { available && unavailableReason == nil }
+
+    static func == (lhs: CreateCompanionHome, rhs: CreateCompanionHome) -> Bool {
+        lhs.hostID == rhs.hostID &&
+            lhs.canonicalHostID == rhs.canonicalHostID &&
+            lhs.label == rhs.label &&
+            lhs.available == rhs.available &&
+            lhs.unavailableReason == rhs.unavailableReason &&
+            lhs.list == rhs.list &&
+            lhs.workspaces.map(\.workspace_id) == rhs.workspaces.map(\.workspace_id)
+    }
+}
+
+/// Sources actual paired daemon hosts with stable identity and permission to create a companion,
+/// deduplicating repeated routes to the same canonical `runtime_id`.
+func buildCreateCompanionHomes(
+    hosts: [UnifiedCompanionHostInput],
+    activeHostID: String?,
+    activeList: CompanionList? = nil
+) -> [CreateCompanionHome] {
+    func effectiveList(_ input: UnifiedCompanionHostInput) -> (loaded: Bool, supported: Bool, list: CompanionList) {
+        if let view = input.view {
+            if !view.supported { return (view.loaded, false, CompanionList()) }
+            if view.loaded {
+                if input.hostID == activeHostID, let activeList, activeList.revision > view.list.revision {
+                    return (true, true, activeList)
+                }
+                return (true, true, view.list)
+            }
+        }
+        if input.hostID == activeHostID, let activeList {
+            return (true, true, activeList)
+        }
+        return (false, true, CompanionList())
+    }
+
+    func hasCreatePermission(_ input: UnifiedCompanionHostInput) -> Bool {
+        guard let host = input.host else { return true }
+        if host.phase == "ready" && !host.scopes.isEmpty && !host.scopes.contains("chat:write") { return false }
+        return true
+    }
+
+    func routeRank(_ input: UnifiedCompanionHostInput) -> Int {
+        var score = 0
+        if isHostOnlineForCompanions(input) { score += 8 }
+        let eff = effectiveList(input)
+        if eff.loaded { score += 4 }
+        if eff.supported { score += 2 }
+        if input.hostID == activeHostID { score += 1 }
+        return score
+    }
+
+    var order: [String] = []
+    var chosenByCanonical: [String: UnifiedCompanionHostInput] = [:]
+    for input in hosts {
+        if input.status == .unpaired { continue }
+        if isCompanionHostRevoked(input.host) { continue }
+        if !hasCreatePermission(input) { continue }
+        let eff = effectiveList(input)
+        if !eff.supported { continue }
+        let canonical = canonicalHostIDOf(input)
+        if let prev = chosenByCanonical[canonical] {
+            if routeRank(input) > routeRank(prev) { chosenByCanonical[canonical] = input }
+        } else {
+            order.append(canonical)
+            chosenByCanonical[canonical] = input
+        }
+    }
+
+    return order.compactMap { canonical in
+        guard let input = chosenByCanonical[canonical] else { return nil }
+        let online = isHostOnlineForCompanions(input)
+        let eff = effectiveList(input)
+        let label = input.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? (input.host?.label.isEmpty == false ? input.host!.label : input.hostID)
+            : input.label
+        let reason: String?
+        if !online {
+            reason = "\(label) is offline. Reconnect to create a companion here."
+        } else if !eff.loaded {
+            reason = "Connecting to \(label)…"
+        } else if eff.list.isFull {
+            reason = "\(label) already has \(CompanionList.maxCompanions) companions."
+        } else {
+            reason = nil
+        }
+        return CreateCompanionHome(
+            hostID: input.hostID,
+            canonicalHostID: canonical,
+            label: label,
+            available: online && reason == nil,
+            unavailableReason: reason,
+            list: eff.list,
+            workspaces: input.workspaces
+        )
+    }
+}
+
+/// Keeps the selected Home machine destination pinned by stable `hostID` during refreshes or
+/// disconnects so creation never silently falls back to another host.
+func resolveSelectedCreateHome(
+    homes: [CreateCompanionHome],
+    selectedHostID: String?,
+    selectedHostLabel: String? = nil,
+    fallbackHostID: String? = nil
+) -> CreateCompanionHome? {
+    if let selectedHostID, !selectedHostID.isEmpty {
+        if let match = homes.first(where: { $0.hostID == selectedHostID }) { return match }
+        let label = selectedHostLabel?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? selectedHostID
+        return CreateCompanionHome(
+            hostID: selectedHostID,
+            canonicalHostID: selectedHostID,
+            label: label,
+            available: false,
+            unavailableReason: "\(label) is unavailable. Reconnect or choose another home machine.",
+            list: CompanionList(),
+            workspaces: []
+        )
+    }
+    if let fallbackHostID, !fallbackHostID.isEmpty, let preferred = homes.first(where: { $0.hostID == fallbackHostID && $0.canCreate }) {
+        return preferred
+    }
+    return homes.first(where: { $0.canCreate }) ?? homes.first
+}
