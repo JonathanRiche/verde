@@ -110,7 +110,15 @@ pub fn content(state: *runtime.AppState) Content {
     const thread = state.currentThread();
     const thread_id: []const u8 = if (thread.committed) thread.local_thread_id else "";
     if (composer_mentions.isCompanionChat(&state.companion_roster, workspace_id, thread_id)) return out;
-    out.here = companion_ui.companionsHere(state, workspace_id);
+    const raw_here = companion_ui.companionsHere(state, workspace_id);
+    // Ordinary chats drop the generic "Companions here · Juniper · N chats"
+    // sub-header (it duplicates the sidebar). Keep only per-chat context:
+    // out-of-scope warnings and "Asked <Name>" chips.
+    for (raw_here.entries[0..raw_here.count]) |entry| {
+        if (!entry.blocked) continue;
+        out.here.entries[out.here.count] = entry;
+        out.here.count += 1;
+    }
     var ids: [MAX_ASKED_CHIPS][]const u8 = undefined;
     const asked = composer_mentions.askedFrom(workspace_id, thread_id, &ids);
     for (ids[0..asked]) |id| {
@@ -427,20 +435,29 @@ test "Companions here strip renders crew chips and the out-of-scope note" {
     panel.crew_index_count = 1;
 
     const shown = content(&state);
-    try testing.expectEqual(@as(usize, 2), shown.here.count);
-    try testing.expect(!shown.here.entries[0].blocked);
-    try testing.expectEqual(@as(usize, 1), shown.here.entries[0].chats);
-    try testing.expect(shown.here.entries[1].blocked);
+    // Ordinary in-scope crew chats no longer add a redundant "Companions here"
+    // strip above the composer; only out-of-scope warnings and explicit @mention
+    // Asked chips appear.
+    try testing.expectEqual(@as(usize, 1), shown.here.count);
+    try testing.expect(shown.here.entries[0].blocked);
     try testing.expect(stripHeight(&state) > 0.0);
 
     resetHits();
     state.palette_overlay_batch.clear();
     renderStrip(&state, .{ .x = 0, .y = 0, .w = 1100, .h = theme.scaledUi(STRIP_H_CSS) }, false);
+    try testing.expectEqual(@as(usize, 0), hit_count);
+    try testing.expectEqualStrings("ws_site", shown.here.entries[0].limited_to);
+
+    // Explicit @mention Asked chip renders and is clickable.
+    state.currentProject().threads.items[0].committed = true;
+    composer_mentions.noteAsked("cmp_juniper", "ws_verde", state.currentProject().threads.items[0].local_thread_id);
+    resetHits();
+    renderStrip(&state, .{ .x = 0, .y = 0, .w = 1100, .h = theme.scaledUi(STRIP_H_CSS) }, false);
     try testing.expectEqual(@as(usize, 1), hit_count);
-    try testing.expectEqual(HitKind.here, hits[0].kind);
+    try testing.expectEqual(HitKind.asked, hits[0].kind);
     try testing.expectEqual(@as(usize, 0), hits[0].index);
     try testing.expect(wantsPointerAt(hits[0].rect.x + 2.0, hits[0].rect.y + 2.0));
-    try testing.expectEqualStrings("ws_site", shown.here.entries[1].limited_to);
+    composer_mentions.reset();
 
     // Only an out-of-scope companion: the strip still explains it.
     panel.crew_index_count = 0;
@@ -479,13 +496,10 @@ test "Companions here chips are keyboard stops: F6 enters, Tab moves, Enter open
     roster.entries[0].name.set("Juniper");
     roster.entries[1].id.set("cmp_otto");
     roster.entries[1].name.set("Otto");
-    const panel = &state.companion_controller;
-    for (0..2) |index| {
-        panel.crew_index[index].companion_id.set(roster.entries[index].id.slice());
-        panel.crew_index[index].workspace_id.set("ws_verde");
-        panel.crew_index[index].thread_id.set("thr");
-    }
-    panel.crew_index_count = 2;
+    state.currentProject().threads.items[0].committed = true;
+    const thread_id = state.currentProject().threads.items[0].local_thread_id;
+    composer_mentions.noteAsked("cmp_otto", "ws_verde", thread_id);
+    composer_mentions.noteAsked("cmp_juniper", "ws_verde", thread_id);
 
     const strip: palette.Rect = .{ .x = 0, .y = 0, .w = 1100, .h = theme.scaledUi(STRIP_H_CSS) };
     resetHits();

@@ -989,7 +989,8 @@ pub fn renderWorkspaceAtForPaneWithReserveAndTranscriptLayoutWidth(
     // Paint after the transcript so the opaque header strip wins over any scrolled
     // message geometry or GL text that would otherwise overlap the title bar.
     if (state.companionMainViewActive()) {
-        queueChromeLabel(state, .{ .x = header.x + theme.scaledUi(28), .y = header.y + theme.scaledUi(12), .w = @max(header.w - theme.scaledUi(110), 0), .h = theme.scaledUi(28) }, state.companion_controller.identity.name.slice(), paletteColor(theme.COLOR_WHITE), theme.scaledUi(18), header);
+        companion_ui.main_header_rect = header;
+        companion_ui.main_header_right_reserve = header_right_reserve;
     } else renderHeader(state, header, header_right_reserve, pane_id);
     if (workspace_header_hit_count > 0) {
         const header_hit = &workspace_header_hits[workspace_header_hit_count - 1];
@@ -4114,29 +4115,24 @@ fn renderHeader(state: *app_state.AppState, rect: palette.Rect, right_reserve: f
             }
         }
     }
-    // "started by <Name>" + "↩ Back to <Name>" on a chat a companion
-    // started (R2.2 §5), left of the issue badge when the title keeps room.
+    // Crew-origin chats: one compact clickable "[avatar] ↩ <Name>" pill
+    // instead of separate "started by <Name>" + "↩ Back to <Name>" chrome.
     var companion_back_rect: palette.Rect = .{};
     var companion_back_label: []const u8 = "";
-    var companion_started_label: []const u8 = "";
-    var companion_started_x: f32 = 0.0;
+    var companion_back_appearance: ?@FieldType(companion_ui.CrewOwner, "appearance") = null;
     if (thread.committed and !subagent) {
         if (companion_ui.crewOwnerFor(state, project.id, thread.local_thread_id)) |owner| {
             const arena = state.palette_frame_text_arena.allocator();
-            companion_back_label = std.fmt.allocPrint(arena, "↩ Back to {s}", .{owner.name}) catch "";
-            companion_started_label = std.fmt.allocPrint(arena, "started by {s}", .{owner.name}) catch "";
-            const back_w = chromeLabelWidth(git_font, companion_back_label) + theme.scaledUi(20.0);
-            const started_w = chromeLabelWidth(git_font, companion_started_label);
+            companion_back_label = std.fmt.allocPrint(arena, "\u{21A9} {s}", .{owner.name}) catch "";
+            const avatar_sz = theme.scaledUi(16.0);
+            const back_w = theme.scaledUi(8.0) + avatar_sz + theme.scaledUi(6.0) + chromeLabelWidth(git_font, companion_back_label) + theme.scaledUi(10.0);
             const back_x = title_limit_x - button_gap - back_w;
             if (back_x - title_x - title_gap >= theme.scaledUi(96.0)) {
                 companion_back_rect = snapRect(.{ .x = back_x, .y = rect.y + @max((rect.h - git_h) * 0.5, theme.scaledUi(4.0)), .w = back_w, .h = git_h });
                 title_limit_x = back_x;
                 header_hit.companion_back_rect = companion_back_rect;
                 header_hit.companion_back_index = owner.index;
-                if (back_x - button_gap - started_w - title_x - title_gap >= theme.scaledUi(96.0)) {
-                    companion_started_x = back_x - button_gap - started_w;
-                    title_limit_x = companion_started_x;
-                } else companion_started_label = "";
+                companion_back_appearance = owner.appearance;
             }
         }
     }
@@ -4247,10 +4243,16 @@ fn renderHeader(state: *app_state.AppState, rect: palette.Rect, right_reserve: f
         const hover = mouse_ok and rectContains(companion_back_rect, mx, my);
         const fill = theme.mix(theme.background(), theme.accent(), if (hover) 0.22 else 0.12);
         queuePanel(state, companion_back_rect, paletteColor(fill), paletteColor(theme.mix(theme.background(), theme.accent(), 0.4)), companion_back_rect.h * 0.5, @max(@round(theme.scaledUi(1.0)), 1.0));
-        queueCenteredChromeLabel(state, companion_back_rect, companion_back_label, paletteColor(if (hover) theme.COLOR_WHITE else theme.mix(theme.COLOR_WHITE, theme.COLOR_TEXT_MUTED, 0.2)), git_font, rect);
-        if (companion_started_label.len > 0) {
-            queueChromeLabel(state, .{ .x = companion_started_x, .y = companion_back_rect.y + (git_h - git_font * 1.4) * 0.5, .w = chromeLabelWidth(git_font, companion_started_label) + 1.0, .h = git_font * 1.4 }, companion_started_label, paletteColor(theme.COLOR_TEXT_SUBTLE), git_font, rect);
+        const avatar_sz = theme.scaledUi(16.0);
+        const ax = companion_back_rect.x + theme.scaledUi(8.0);
+        const ay = companion_back_rect.y + (companion_back_rect.h - avatar_sz) * 0.5;
+        if (companion_back_appearance) |appearance| {
+            companion_ui.drawChipAvatar(state, appearance, .{ .x = ax, .y = ay, .w = avatar_sz, .h = avatar_sz }, rect);
         }
+        const lx = ax + avatar_sz + theme.scaledUi(6.0);
+        const lw = @max(companion_back_rect.x + companion_back_rect.w - theme.scaledUi(8.0) - lx, 0.0);
+        queueChromeLabel(state, .{ .x = lx, .y = companion_back_rect.y + (git_h - git_font * 1.4) * 0.5, .w = lw, .h = git_font * 1.4 }, companion_back_label, paletteColor(if (hover) theme.COLOR_WHITE else theme.mix(theme.COLOR_WHITE, theme.COLOR_TEXT_MUTED, 0.2)), git_font, rect);
+        tooltip.queueAvoiding(state, companion_back_rect, "Started by companion · Back to companion", &.{rect});
     }
 
     if (issue_badge_rect.w > 0.0) {

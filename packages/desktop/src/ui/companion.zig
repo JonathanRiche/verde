@@ -684,14 +684,14 @@ pub fn render(state: *runtime.AppState, width: f32, height: f32) void {
     const shown = if (settings_over) 0.0 else if (opening) theme.easeOutCubic(progress) else 1.0 - theme.easeOutCubic(1.0 - progress);
     if (shown < 1.0) {
         const start = transformMark(state);
-        renderDock(state, geometry);
+        if (floatingDockVisible(state)) renderDock(state, geometry);
         if (shown == 0.0) {
             // Live voice started from the keybind: the call pill by the bubble.
             renderLivePill(state, geometry);
             if (companion.menu == .live_settings) renderLiveSettings(state, geometry) else if (!settings_over) renderLivePillTooltip(state, geometry);
-            if (!settings_over) renderDockTooltip(state, geometry);
+            if (!settings_over and floatingDockVisible(state)) renderDockTooltip(state, geometry);
         }
-        if (shown > 0.0) transformSince(state, start, 1.0 - shown, 0.0, 6.0 * companionScale() * shown, null);
+        if (shown > 0.0 and floatingDockVisible(state)) transformSince(state, start, 1.0 - shown, 0.0, 6.0 * companionScale() * shown, null);
     }
     if (shown > 0.0) {
         const start = transformMark(state);
@@ -1227,7 +1227,7 @@ fn registerHits(state: *runtime.AppState, geometry: Geometry) void {
     defer if (main_view) |main| if (companion.visibility != .sidecar_open) registerMainViewMenuHits(state, main);
     switch (companion.visibility) {
         .collapsed_chip => {
-            companion.addHit(geometry.dock, .open);
+            if (floatingDockVisible(state)) companion.addHit(geometry.dock, .open);
             // Live started from the keybind keeps its call pill by the bubble.
             if (companion.menu == .live_settings) registerLiveSettingsHits(state, geometry) else registerLivePillHits(state, geometry);
         },
@@ -3525,17 +3525,37 @@ const CompanionMenuLayout = struct {
 fn companionMenuLayout(state: *runtime.AppState, geometry: Geometry) CompanionMenuLayout {
     const s = companionScale();
     const companion = &state.companion_controller;
-    const menu_w = @min(300.0 * s, geometry.panel.w - 24.0 * s);
+    const pure_switcher = state.companionMainViewActive();
+    const menu_w = @min(if (pure_switcher) 256.0 * s else 300.0 * s, @max(geometry.header.w - 24.0 * s, 200.0 * s));
     const row_count = companion.roster_row_count;
-    var layout: CompanionMenuLayout = undefined;
-    layout.row_count = row_count;
-    const x = geometry.panel.x + 12.0 * s;
+    var layout: CompanionMenuLayout = .{
+        .menu = .{},
+        .rows = undefined,
+        .row_count = row_count,
+        .edit = .{},
+        .rename = .{},
+        .orders = .{},
+        .new_conversation = .{},
+        .new_companion = .{},
+        .remove = .{},
+    };
+    const x = geometry.header.x + 12.0 * s;
     const inner_x = x + 6.0 * s;
     const inner_w = menu_w - 12.0 * s;
-    var y = geometry.header.y + geometry.header.h - 4.0 * s + 8.0 * s;
+    const menu_top = geometry.header.y + geometry.header.h - 2.0 * s;
+    var y = menu_top + 6.0 * s;
     for (0..row_count) |index| {
         layout.rows[index] = .{ .x = inner_x, .y = y, .w = inner_w, .h = MENU_ROW_HEIGHT * s };
         y += MENU_ROW_HEIGHT * s;
+    }
+    if (pure_switcher) {
+        if (companion.identity.count < companion_roster.MAX_COMPANIONS) {
+            y += 6.0 * s;
+            layout.new_companion = .{ .x = inner_x, .y = y, .w = inner_w, .h = MENU_ACTION_HEIGHT * s };
+            y += MENU_ACTION_HEIGHT * s;
+        }
+        layout.menu = .{ .x = x, .y = menu_top, .w = menu_w, .h = y + 6.0 * s - menu_top };
+        return layout;
     }
     y += 8.0 * s;
     layout.edit = .{ .x = inner_x, .y = y, .w = inner_w, .h = MENU_ROW_HEIGHT * s };
@@ -3549,12 +3569,9 @@ fn companionMenuLayout(state: *runtime.AppState, geometry: Geometry) CompanionMe
     if (companion.identity.count < companion_roster.MAX_COMPANIONS) {
         layout.new_companion = .{ .x = inner_x, .y = y, .w = inner_w, .h = MENU_ACTION_HEIGHT * s };
         y += MENU_ACTION_HEIGHT * s;
-    } else {
-        layout.new_companion = .{};
     }
     layout.remove = .{ .x = inner_x, .y = y, .w = inner_w, .h = MENU_ACTION_HEIGHT * s };
     y += MENU_ACTION_HEIGHT * s;
-    const menu_top = geometry.header.y + geometry.header.h - 4.0 * s;
     layout.menu = .{ .x = x, .y = menu_top, .w = menu_w, .h = y + 6.0 * s - menu_top };
     return layout;
 }
@@ -3628,17 +3645,21 @@ fn renderCompanionMenu(state: *runtime.AppState, geometry: Geometry) void {
         if (row.active) queueText(state, .{ .x = rect.x + rect.w - 22.0 * s, .y = rect.y + 11.0 * s, .w = 14.0 * s, .h = 17.0 * s }, "✓", color(chrome.accent), 12.0 * s, rect);
     }
     const name = companion.identity.name.slice();
-    queueRect(state, .{ .x = layout.menu.x + 10.0 * s, .y = layout.edit.y - 5.0 * s, .w = layout.menu.w - 20.0 * s, .h = 1.0 * s }, color(hairline()));
-    {
+    if (layout.edit.w > 0.0) {
+        queueRect(state, .{ .x = layout.menu.x + 10.0 * s, .y = layout.edit.y - 5.0 * s, .w = layout.menu.w - 20.0 * s, .h = 1.0 * s }, color(hairline()));
         const rect = layout.edit;
         renderMenuRowHighlight(state, rect, .menu_edit, 0);
         const text_w = @max(rect.w - 20.0 * s, 0.0);
         queueText(state, .{ .x = rect.x + 10.0 * s, .y = rect.y + 4.0 * s, .w = text_w, .h = 17.0 * s }, framePrint(state, "Edit {s}…", .{name}), color(chrome.text), 12.0 * s, rect);
         queueText(state, .{ .x = rect.x + 10.0 * s, .y = rect.y + 21.0 * s, .w = text_w, .h = 15.0 * s }, "Look, color, and which workspaces it works in", color(chrome.text_muted), 11.5 * s, rect);
+    } else if (layout.new_companion.w > 0.0 and layout.row_count > 0) {
+        queueRect(state, .{ .x = layout.menu.x + 10.0 * s, .y = layout.new_companion.y - 4.0 * s, .w = layout.menu.w - 20.0 * s, .h = 1.0 * s }, color(hairline()));
     }
-    renderMenuRowHighlight(state, layout.rename, .menu_rename, 0);
-    renderMenuAction(state, layout.rename, framePrint(state, "Rename {s}…", .{name}), false);
-    {
+    if (layout.rename.w > 0.0) {
+        renderMenuRowHighlight(state, layout.rename, .menu_rename, 0);
+        renderMenuAction(state, layout.rename, framePrint(state, "Rename {s}…", .{name}), false);
+    }
+    if (layout.orders.w > 0.0) {
         const rect = layout.orders;
         renderMenuRowHighlight(state, rect, .menu_orders, 0);
         const text_w = @max(rect.w - 20.0 * s, 0.0);
@@ -3646,16 +3667,22 @@ fn renderCompanionMenu(state: *runtime.AppState, geometry: Geometry) void {
         const orders = companion.identity.orders.slice();
         queueText(state, .{ .x = rect.x + 10.0 * s, .y = rect.y + 21.0 * s, .w = text_w, .h = 15.0 * s }, truncatedText(state, .ui, 11.5 * s, text_w, if (orders.len > 0) orders else "None yet. Rules it follows on every turn."), color(chrome.text_muted), 11.5 * s, rect);
     }
-    renderMenuRowHighlight(state, layout.new_conversation, .menu_new_conversation, 0);
-    renderMenuAction(state, layout.new_conversation, "✎ New conversation", false);
-    renderMenuRowHighlight(state, layout.new_companion, .menu_new_companion, 0);
-    renderMenuAction(state, layout.new_companion, "+ New companion", false);
-    renderMenuRowHighlight(state, layout.remove, .menu_remove, 0);
-    const remove_label = if (companion.remove_armed)
-        framePrint(state, "Delete {s} and its conversation? Click again", .{name})
-    else
-        framePrint(state, "Delete {s}", .{name});
-    renderMenuAction(state, layout.remove, truncatedText(state, .ui, 12.0 * s, layout.remove.w - 20.0 * s, remove_label), true);
+    if (layout.new_conversation.w > 0.0) {
+        renderMenuRowHighlight(state, layout.new_conversation, .menu_new_conversation, 0);
+        renderMenuAction(state, layout.new_conversation, "✎ New conversation", false);
+    }
+    if (layout.new_companion.w > 0.0) {
+        renderMenuRowHighlight(state, layout.new_companion, .menu_new_companion, 0);
+        renderMenuAction(state, layout.new_companion, "+ New companion", false);
+    }
+    if (layout.remove.w > 0.0) {
+        renderMenuRowHighlight(state, layout.remove, .menu_remove, 0);
+        const remove_label = if (companion.remove_armed)
+            framePrint(state, "Delete {s} and its conversation? Click again", .{name})
+        else
+            framePrint(state, "Delete {s}", .{name});
+        renderMenuAction(state, layout.remove, truncatedText(state, .ui, 12.0 * s, layout.remove.w - 20.0 * s, remove_label), true);
+    }
 }
 
 // ---- companion main view in the workspace (R2.2) ------------------------------
@@ -3665,9 +3692,39 @@ fn renderCompanionMenu(state: *runtime.AppState, geometry: Geometry) void {
 // band on top (`paneTopReserve`) and the tab rail on the right
 // (`paneReserve`); this section draws both and takes their input.
 
-// The tab inspector owns all main-view destinations. Floating onboarding
-// keeps its existing geometry until the companion thread is available.
+// The tab inspector owns companion tab bodies (`inspector_body`), while the
+// center chat pane's single 56px header (`main_header_rect`) always holds
+// Juniper's switcher and "⋯" menu regardless of inspector state.
 pub var inspector_body: palette.Rect = .{};
+pub var main_header_rect: palette.Rect = .{};
+pub var main_header_right_reserve: f32 = 0.0;
+
+/// Floating bottom-right bubble: hidden in companion main view always, and
+/// hidden while the expanded sidebar already shows the COMPANIONS section.
+/// Shown only when the sidebar is collapsed or hidden so a companion entry
+/// point remains reachable.
+pub fn floatingDockVisible(state: *const runtime.AppState) bool {
+    if (!state.isCompanionEnabled()) return false;
+    if (state.companionMainViewActive()) return false;
+    return state.isSidebarHidden() or state.isSidebarCollapsed();
+}
+
+/// Hands keyboard focus from the right-inspector labeled tab strip straight
+/// into the companion tab's interactive body controls (single Ctrl+F6 -> Tab
+/// inspector loop).
+pub fn focusInspectorBody(state: *runtime.AppState) bool {
+    const companion = &state.companion_controller;
+    if (!state.companionMainViewActive() or companion.main_stop_count == 0) return false;
+    for (companion.main_stops[0..companion.main_stop_count]) |stop| {
+        if (stop.action == .companion_menu or stop.action == .full_more or stop.action == .full_scope or stop.action == .brain_menu or stop.action == .full_tab) continue;
+        companion.main_focus = stop;
+        companion.main_focus_visible = true;
+        state.blurPaletteComposer();
+        state.markDirty();
+        return true;
+    }
+    return false;
+}
 
 fn mainRailWidth(state: *const runtime.AppState, panes: palette.Rect) f32 {
     _ = state;
@@ -3682,37 +3739,50 @@ pub fn paneTopReserve(state: *const runtime.AppState, panes: palette.Rect) f32 {
 }
 
 /// Main-view geometry in the shape the full-view helpers take; null when
-/// the main view is not showing.
+/// the main view is not showing. The single 56px center header stays active
+/// even when the right inspector is closed or switched to workspace tools.
 fn mainViewGeometry(state: *runtime.AppState) ?Geometry {
     if (!state.companionMainViewActive()) return null;
     const area = inspector_body;
-    if (!state.isSidePanelOpen() or state.companion_controller.inspector_page != .companion or area.w <= 0.0 or area.h <= 0.0) return null;
+    const has_inspector = state.isSidePanelOpen() and state.companion_controller.inspector_page == .companion and area.w > 0.0 and area.h > 0.0;
+    const header_area = main_header_rect;
+    const has_header = header_area.w > 0.0 and header_area.h > 0.0;
+    if (!has_header and !has_inspector) return null;
     const s = companionScale();
     const companion = &state.companion_controller;
-    const header: palette.Rect = .{ .x = area.x, .y = area.y, .w = area.w, .h = @min(FULL_HEADER_HEIGHT * s, area.h) };
-    const button = HEADER_BUTTON * s;
-    const button_y = header.y + (header.h - button) * 0.5;
-    var controls = fullHeaderControls(state, header.x + header.w - 12.0 * s, button_y, button, s);
-    // The scope remains in More when the inspector is too narrow for its pill.
-    if (controls.left < header.x + 180.0 * s) {
-        controls.scope = .{};
-        controls.left = controls.more.x;
+    const empty: palette.Rect = .{ .x = header_area.x, .y = header_area.y };
+
+    var header: palette.Rect = empty;
+    var avatar: palette.Rect = empty;
+    var name_button: palette.Rect = empty;
+    var more_button: palette.Rect = empty;
+    if (has_header) {
+        header = header_area;
+        const button = HEADER_BUTTON * s;
+        const button_y = header.y + (header.h - button) * 0.5;
+        const right_edge = header.x + header.w - main_header_right_reserve - 10.0 * s;
+        more_button = .{ .x = @max(right_edge - button, header.x), .y = button_y, .w = button, .h = button };
+        const av_sz = 28.0 * s;
+        avatar = .{ .x = header.x + 18.0 * s, .y = header.y + (header.h - av_sz) * 0.5, .w = av_sz, .h = av_sz };
+        const text_x = avatar.x + avatar.w + 10.0 * s;
+        const row_w = @max(more_button.x - 8.0 * s - text_x, 0.0);
+        const name_w = @min(text_measure.textWidth(.ui_bold, 16.0 * s, companion.identity.name.slice()) + 22.0 * s, row_w);
+        name_button = .{ .x = text_x - 4.0 * s, .y = header.y + 6.0 * s, .w = name_w + 4.0 * s, .h = 24.0 * s };
     }
-    const avatar: palette.Rect = .{ .x = header.x + 16.0 * s, .y = header.y + 10.0 * s, .w = 62.0 * s, .h = 64.0 * s };
-    const text_x = avatar.x + avatar.w + 10.0 * s;
-    const row_w = @max(controls.left - 8.0 * s - text_x, 0.0);
-    const name_w = @min(text_measure.textWidth(.ui_bold, 19.0 * s, companion.identity.name.slice()) + 22.0 * s, row_w);
-    const name_button: palette.Rect = .{ .x = text_x - 4.0 * s, .y = header.y + 14.0 * s, .w = name_w + 4.0 * s, .h = 28.0 * s };
-    const rail: palette.Rect = .{ .x = area.x, .y = header.y + header.h, .w = area.w, .h = @max(area.h - header.h, 0) };
-    const tab_body: palette.Rect = .{ .x = rail.x + RAIL_PAD * s, .y = rail.y + 14 * s, .w = @max(rail.w - RAIL_PAD * 2 * s, 0), .h = @max(rail.h - 28 * s, 0) };
-    const empty: palette.Rect = .{ .x = area.x, .y = area.y };
+    const rail: palette.Rect = if (has_inspector) area else empty;
+    const tab_body: palette.Rect = if (has_inspector) .{
+        .x = rail.x + RAIL_PAD * s,
+        .y = rail.y + 12.0 * s,
+        .w = @max(rail.w - RAIL_PAD * 2.0 * s, 0.0),
+        .h = @max(rail.h - 24.0 * s, 0.0),
+    } else empty;
     return .{
         .window = .{ .w = companion.frame_width, .h = companion.frame_height },
         .dock = empty,
         .dock_bubble = empty,
         .dock_avatar = empty,
         .dock_text = empty,
-        .panel = area,
+        .panel = if (has_header) header else rail,
         .header = header,
         .avatar = avatar,
         .name_button = name_button,
@@ -3727,16 +3797,16 @@ fn mainViewGeometry(state: *runtime.AppState) ?Geometry {
         .crew = empty,
         .crew_column = rail,
         .conversation = empty,
-        .schedules = if (companion.full_tab == .routines) routinesListRect(state, tab_body, s) else empty,
+        .schedules = if (has_inspector and companion.full_tab == .routines) routinesListRect(state, tab_body, s) else empty,
         .approval = empty,
         .error_strip = empty,
         .recap = empty,
-        .footer = .{ .x = area.x, .y = area.y + area.h, .w = header.w },
+        .footer = .{ .x = rail.x, .y = rail.y + rail.h, .w = rail.w },
         .full = true,
-        .scope_button = controls.scope,
-        .brain_button = controls.brain,
-        .budget_meter = controls.budget,
-        .more_button = controls.more,
+        .scope_button = empty,
+        .brain_button = empty,
+        .budget_meter = empty,
+        .more_button = more_button,
         .right_panel = rail,
         .tabs = [_]palette.Rect{.{}} ** FULL_TAB_COUNT,
         .tab_body = tab_body,
@@ -3766,13 +3836,18 @@ fn registerMainViewMenuHits(state: *runtime.AppState, geometry: Geometry) void {
     }
 }
 
-// Main view chrome: header band over the chat pane and the tab rail.
+// Main view chrome: single 56px header in the center pane, plus the companion
+// tab body in the right inspector when open on `.companion`.
 fn renderMainView(state: *runtime.AppState, geometry: Geometry) void {
     const s = companionScale();
-    queueRect(state, geometry.header, color(surface()));
-    if (geometry.right_panel.w > 0.0) queueRect(state, geometry.right_panel, color(surface()));
-    renderHeader(state, geometry);
-    if (geometry.right_panel.w > 0.0) renderRightPanel(state, geometry);
+    if (geometry.header.w > 0.0 and geometry.header.h > 0.0) {
+        queueRect(state, geometry.header, color(theme.background()));
+        renderHeader(state, geometry);
+    }
+    if (geometry.right_panel.w > 0.0) {
+        queueRect(state, geometry.right_panel, color(surface()));
+        renderRightPanel(state, geometry);
+    }
     renderMainFocusRing(state);
     _ = s;
     if (state.companion_controller.visibility == .sidecar_open) return;
@@ -4232,37 +4307,39 @@ fn renderFullHeader(state: *runtime.AppState, geometry: Geometry) void {
     const identity = &state.companion_controller.identity;
     const active = state.companion_roster.activeConst();
     const name_rect = geometry.name_button;
-    const name_font = 19.0 * s;
-    const name_w = @max(name_rect.w - 26.0 * s, 0.0);
+    const compact_main = state.companionMainViewActive();
+    const name_font = if (compact_main) 16.0 * s else 19.0 * s;
+    const name_w = @max(name_rect.w - 22.0 * s, 0.0);
     const name = truncatedText(state, .ui_bold, name_font, name_w, identity.name.slice());
-    queueBoldText(state, .{ .x = name_rect.x + 4.0 * s, .y = name_rect.y + 2.0 * s, .w = name_w, .h = 24.0 * s }, name, color(chrome.text), name_font, header);
+    queueBoldText(state, .{ .x = name_rect.x + 4.0 * s, .y = name_rect.y + 1.0 * s, .w = name_w, .h = if (compact_main) 21.0 * s else 24.0 * s }, name, color(chrome.text), name_font, header);
     var x = name_rect.x + 4.0 * s + @min(text_measure.textWidth(.ui_bold, name_font, name), name_w) + 6.0 * s;
-    queueChevronDown(state, .{ .x = x, .y = name_rect.y + (name_rect.h - 13.0 * s) * 0.5, .w = 13.0 * s, .h = 13.0 * s }, color(chrome.text_muted), header);
-    x += 20.0 * s;
+    queueChevronDown(state, .{ .x = x, .y = name_rect.y + (name_rect.h - 12.0 * s) * 0.5, .w = 12.0 * s, .h = 12.0 * s }, color(chrome.text_muted), header);
+    x += 18.0 * s;
     if (active != null and active.?.lead) {
         const pill_w = text_measure.textWidth(.ui_bold, 11.0 * s, "★ lead") + 14.0 * s;
-        const pill: palette.Rect = .{ .x = x, .y = name_rect.y + (name_rect.h - 20.0 * s) * 0.5, .w = pill_w, .h = 20.0 * s };
-        queuePanel(state, pill, color(opaqueOver(surface(), theme.withAlpha(chrome.warning, 40))), color(theme.withAlpha(chrome.warning, 140)), 10.0 * s, 1.0 * s);
+        const pill: palette.Rect = .{ .x = x, .y = name_rect.y + (name_rect.h - 18.0 * s) * 0.5, .w = pill_w, .h = 18.0 * s };
+        queuePanel(state, pill, color(opaqueOver(surface(), theme.withAlpha(chrome.warning, 40))), color(theme.withAlpha(chrome.warning, 140)), 9.0 * s, 1.0 * s);
         queueCenteredText(state, pill, "★ lead", color(chrome.warning), 11.0 * s, .ui_bold, header);
     }
     const workspaces = crewWorkspaceCount(&state.companion_controller);
-    const look = identity.appearance.look.label();
     const subtitle = if (active != null and active.?.setup_pending)
         // R5: first-run onboarding is still open.
         framePrint(state, "Setting up · {s} is getting to know you", .{identity.name.slice()})
     else if (workspaces == 0)
-        framePrint(state, "Idle · {s} look", .{look})
+        "Idle"
     else if (workspaces == 1)
-        framePrint(state, "Working in 1 workspace · {s} look", .{look})
+        "Working in 1 workspace"
     else
-        framePrint(state, "Working in {d} workspaces · {s} look", .{ workspaces, look });
+        framePrint(state, "Working in {d} workspaces", .{workspaces});
     const controls_left = if (geometry.scope_button.w > 0.0) geometry.scope_button.x else geometry.more_button.x;
     const sub_w = @max(controls_left - name_rect.x - 12.0 * s, 0.0);
-    queueText(state, .{ .x = name_rect.x + 4.0 * s, .y = name_rect.y + name_rect.h + 4.0 * s, .w = sub_w, .h = 17.0 * s }, truncatedText(state, .ui, 12.0 * s, sub_w, subtitle), color(chrome.text_muted), 12.0 * s, header);
+    const sub_font = if (compact_main) 11.5 * s else 12.0 * s;
+    const sub_y = if (compact_main) name_rect.y + name_rect.h + 1.0 * s else name_rect.y + name_rect.h + 4.0 * s;
+    queueText(state, .{ .x = name_rect.x + 4.0 * s, .y = sub_y, .w = sub_w, .h = 16.0 * s }, truncatedText(state, .ui, sub_font, sub_w, subtitle), color(chrome.text_muted), sub_font, header);
 
     renderHeaderPill(state, geometry.scope_button, framePrint(state, "{s} ▾", .{scopeLabel(state)}), state.companion_controller.menu == .scope);
     renderHeaderPill(state, geometry.brain_button, framePrint(state, "{s} ▾", .{truncatedText(state, .ui_bold, 12.0 * s, geometry.brain_button.w - 34.0 * s, brainLabel(state))}), state.companion_controller.menu == .brain);
-    if (state.companionMainViewActive())
+    if (compact_main)
         renderHeaderIconButton(state, geometry.more_button, "\u{EA7C}")
     else
         renderHeaderButton(state, geometry.more_button, "⋯");
@@ -4663,16 +4740,16 @@ fn renderScopeMenu(state: *runtime.AppState, geometry: Geometry) void {
     queueRoundedRect(state, .{ .x = if (all) toggle.x + toggle.w - knob - 2.0 * s else toggle.x + 2.0 * s, .y = toggle.y + 2.0 * s, .w = knob, .h = knob }, color(chrome.text), knob * 0.5);
 }
 
-// "⋯": Edit, New conversation, Make lead, Delete.
-const MORE_ACTIONS = [_]controller.HitAction{ .full_scope, .brain_menu, .menu_edit, .menu_new_conversation, .menu_lead, .menu_remove };
+// "⋯": all companion actions in one place (deduplicated from Juniper ▾).
+const MORE_ACTIONS = [_]controller.HitAction{ .full_scope, .brain_menu, .menu_edit, .menu_rename, .menu_orders, .menu_new_conversation, .menu_lead, .menu_remove };
 const MoreMenuLayout = struct { menu: palette.Rect, rows: [MORE_ACTIONS.len]palette.Rect };
 
 fn moreMenuLayout(geometry: Geometry) MoreMenuLayout {
     const s = companionScale();
     const w = 280.0 * s;
-    const x = @max(geometry.more_button.x + geometry.more_button.w - w, geometry.panel.x + 8.0 * s);
+    const x = @max(geometry.more_button.x + geometry.more_button.w - w, geometry.header.x + 8.0 * s);
     var layout: MoreMenuLayout = undefined;
-    var y = geometry.more_button.y + geometry.more_button.h + 10.0 * s;
+    var y = geometry.more_button.y + geometry.more_button.h + 8.0 * s;
     const top = y - 4.0 * s;
     for (&layout.rows) |*row| {
         row.* = .{ .x = x + 6.0 * s, .y = y, .w = w - 12.0 * s, .h = MENU_ACTION_HEIGHT * s };
@@ -4700,9 +4777,11 @@ fn renderMoreMenu(state: *runtime.AppState, geometry: Geometry) void {
     for (layout.rows, MORE_ACTIONS) |rect, action| {
         renderMenuRowHighlight(state, rect, action, 0);
         const label = switch (action) {
-            .full_scope => framePrint(state, "Works across: {s}…", .{scopeLabel(state)["↔ ".len..]}),
-            .brain_menu => framePrint(state, "Brain: {s}…", .{brainLabel(state)}),
-            .menu_edit => framePrint(state, "Edit {s}…", .{name}),
+            .full_scope => framePrint(state, "Works across: {s}\u{2026}", .{scopeLabel(state)["↔ ".len..]}),
+            .brain_menu => framePrint(state, "Brain: {s}\u{2026}", .{brainLabel(state)}),
+            .menu_edit => framePrint(state, "Edit {s}\u{2026}", .{name}),
+            .menu_rename => framePrint(state, "Rename {s}\u{2026}", .{name}),
+            .menu_orders => "Standing orders\u{2026}",
             .menu_new_conversation => "New conversation",
             .menu_lead => if (lead) "★ Lead companion" else "Make lead ★",
             else => if (companion.remove_armed) framePrint(state, "Delete {s}? Click again", .{name}) else framePrint(state, "Delete {s}", .{name}),
@@ -8573,22 +8652,34 @@ test "companion main view uses only the unified inspector geometry" {
     const layout = &state.project_controller.projects.items[1].workspace_layout;
     const panel = try layout.sidePanelMutable(allocator, layout.focusedTabId().?);
     const previous_body = inspector_body;
-    defer inspector_body = previous_body;
+    const previous_header = main_header_rect;
+    defer {
+        inspector_body = previous_body;
+        main_header_rect = previous_header;
+    }
     state.companion_controller.inspector_page = .companion;
     for ([_]f32{ 280, 400, 700 }) |width| {
+        main_header_rect = .{ .x = 260, .y = 0, .w = 600, .h = 56 };
         inspector_body = .{ .x = 800, .y = 72, .w = width, .h = 700 };
         panel.open = true;
         const geometry = mainViewGeometry(&state).?;
-        try std.testing.expectEqual(inspector_body.x, geometry.header.x);
-        try std.testing.expectEqual(inspector_body.w, geometry.header.w);
-        try std.testing.expect(geometry.tab_body.y >= geometry.header.y + geometry.header.h);
+        try std.testing.expectEqual(main_header_rect.x, geometry.header.x);
+        try std.testing.expectEqual(main_header_rect.w, geometry.header.w);
+        try std.testing.expectEqual(inspector_body.x, geometry.right_panel.x);
+        try std.testing.expectEqual(inspector_body.w, geometry.right_panel.w);
+        try std.testing.expect(geometry.tab_body.y >= inspector_body.y);
         try std.testing.expectEqual(@as(f32, 0), paneTopReserve(&state, inspector_body));
         try std.testing.expectEqual(@as(f32, 0), paneReserve(&state, inspector_body));
+        try std.testing.expect(!floatingDockVisible(&state));
         state.companion_controller.full_tab = .memory;
         memory_focused = true;
         memory_dragging = true;
         panel.open = false;
-        try std.testing.expect(mainViewGeometry(&state) == null);
+        // Closing the inspector hides the tab body and releases memory focus,
+        // while keeping the single 56px center header (Juniper ▾ + ⋯) visible.
+        const closed_geometry = mainViewGeometry(&state).?;
+        try std.testing.expect(closed_geometry.header.w > 0);
+        try std.testing.expectEqual(@as(f32, 0), closed_geometry.right_panel.w);
         var hidden_key: palette.event.KeyEvent = .{ .key = .@"return" };
         try std.testing.expect(!handleMemoryKeyDown(&state, &hidden_key));
         try std.testing.expect(!handleMemoryTextInput(&state, "hidden"));

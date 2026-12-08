@@ -73,21 +73,37 @@ const VIEW_TABS = [_]struct { view: SidePanelView, hint: []const u8, glyph: []co
     .{ .view = .files, .hint = "Files · Ctrl+F6 for panel controls", .glyph = NF_COD_FOLDER },
 };
 
-pub const HitKind = enum { view_tab, companion_tab, chat_actions, chat_action, pane_actions, file_tab, file_close, pop_out, close, open_browser };
+pub const HitKind = enum { view_tab, companion_tab, companion_more, companion_menu_item, file_tab, file_close, pop_out, close, open_browser };
 
-const COMPANION_TABS = [_]struct { tab: companion_controller.FullTab, label: []const u8, glyph: []const u8 }{
-    .{ .tab = .needs_you, .label = "Needs you", .glyph = "\u{EA6C}" },
-    .{ .tab = .activity, .label = "Activity", .glyph = "\u{EA7E}" },
-    .{ .tab = .crew, .label = "Crew · all workspaces and history", .glyph = "\u{EA82}" },
-    .{ .tab = .routines, .label = "Routines", .glyph = "\u{EBB2}" },
-    .{ .tab = .memory, .label = "Memory", .glyph = "\u{EAA4}" },
-    .{ .tab = .rules, .label = "Rules", .glyph = "\u{EB12}" },
-    .{ .tab = .settings, .label = "Companion settings and menus", .glyph = "\u{EB51}" },
+const CompanionPrimaryTab = struct {
+    tab: companion_controller.FullTab,
+    label: []const u8,
 };
-const INSPECTOR_TAB_COUNT = VIEW_TABS.len + COMPANION_TABS.len + 1;
+
+/// Labeled primary tabs in companion mode (replacing the 12-icon wrapping grid).
+const COMPANION_PRIMARY_TABS = [_]CompanionPrimaryTab{
+    .{ .tab = .needs_you, .label = "Needs you" },
+    .{ .tab = .crew, .label = "Crew" },
+    .{ .tab = .routines, .label = "Routines" },
+    .{ .tab = .memory, .label = "Memory" },
+};
+
+const CompanionMenuItem = union(enum) {
+    companion: struct { tab: companion_controller.FullTab, label: []const u8 },
+    workspace: struct { view: SidePanelView, label: []const u8 },
+};
+
+/// Secondary companion tabs + workspace-scoped tools under "More ▾".
+const COMPANION_MORE_ITEMS = [_]CompanionMenuItem{
+    .{ .companion = .{ .tab = .activity, .label = "Activity" } },
+    .{ .companion = .{ .tab = .rules, .label = "Rules" } },
+    .{ .workspace = .{ .view = .changes, .label = "Changes" } },
+    .{ .workspace = .{ .view = .files, .label = "Files" } },
+    .{ .workspace = .{ .view = .browser, .label = "Browser" } },
+};
 
 fn isTab(kind: HitKind) bool {
-    return kind == .view_tab or kind == .companion_tab or kind == .chat_actions;
+    return kind == .view_tab or kind == .companion_tab or kind == .companion_more;
 }
 
 const Hit = struct { rect: palette.Rect, kind: HitKind, view: SidePanelView = .browser, companion_tab: companion_controller.FullTab = .needs_you, action_index: usize = 0, pane_id: WorkspacePaneId = 0 };
@@ -122,13 +138,23 @@ var resizing: bool = false;
 var body_focused: bool = false;
 /// A press began in a Changes/Files body; its motion and release follow it.
 var body_drag: bool = false;
+/// Companion mode "More ▾" overflow dropdown open state and keyboard selection.
+var companion_more_open: bool = false;
+var companion_more_selected: usize = 0;
+var companion_more_menu_rect: palette.Rect = .{};
+var companion_primary_shown: usize = COMPANION_PRIMARY_TABS.len;
+/// True when the panel is presented as a dismissible slide-over drawer (<560px).
+var slide_over_active: bool = false;
 
 pub const Split = struct {
     content: palette.Rect,
     panel: ?palette.Rect,
+    slide_over: bool = false,
 };
 
 /// Carves the focused tab's panel off the right of the workspace rect.
+/// Below `min_panel * 2` (~560px), presents the open panel as a right-aligned
+/// slide-over drawer over full-width content so `[◨]` never fails silently.
 pub fn split(state: *runtime.AppState, rect: palette.Rect) Split {
     const none: Split = .{ .content = rect, .panel = null };
     const panel = state.currentSidePanel() orelse return none;
@@ -136,9 +162,15 @@ pub fn split(state: *runtime.AppState, rect: palette.Rect) Split {
     const layout = &state.project_controller.projects.items[state.project_controller.selected_index].workspace_layout;
     const min_panel = theme.scaledUi(MIN_PANEL_W_UI);
     const min_content = theme.scaledUi(MIN_CONTENT_W_UI);
-    // Narrow windows split evenly rather than hiding an open panel, so the
-    // toggle never looks dead; only truly tiny windows hide it.
-    if (rect.w < min_panel * 2.0) return none;
+    if (rect.w < min_panel * 2.0) {
+        const drawer_w = @round(@min(min_panel, @max(rect.w - theme.scaledUi(24.0), rect.w * 0.85)));
+        if (drawer_w <= 0.0) return none;
+        return .{
+            .content = rect,
+            .panel = .{ .x = @round(rect.x + rect.w - drawer_w), .y = rect.y, .w = drawer_w, .h = rect.h },
+            .slide_over = true,
+        };
+    }
     const desired = rect.w * layout.side_panel_ratio;
     const width = if (rect.w < min_panel + min_content)
         rect.w * 0.5
@@ -149,29 +181,41 @@ pub fn split(state: *runtime.AppState, rect: palette.Rect) Split {
     return .{
         .content = .{ .x = rect.x, .y = rect.y, .w = edge - rect.x, .h = rect.h },
         .panel = .{ .x = edge, .y = rect.y, .w = rect.x + rect.w - edge, .h = rect.h },
+        .slide_over = false,
     };
 }
 
 pub fn resetHitCache() void {
     companion.inspector_body = .{};
+    companion.main_header_rect = .{};
+    companion.main_header_right_reserve = 0.0;
     hit_count = 0;
     panel_rect = null;
     body_view = null;
+    companion_more_menu_rect = .{};
+    slide_over_active = false;
 }
 
 /// Renders the panel. Returns true when the browser view drew the live page
 /// (the frame's browser presentation then belongs to the panel).
 pub fn render(state: *runtime.AppState, workspace: palette.Rect, rect: palette.Rect) bool {
-    // Region: side panel = left divider, header (view tabs + actions), body.
+    // Region: side panel = optional slide-over scrim, left divider, header (tabs + actions), body.
     workspace_rect = workspace;
     panel_rect = rect;
     const panel = state.currentSidePanel() orelse return false;
+    slide_over_active = workspace.w < theme.scaledUi(MIN_PANEL_W_UI) * 2.0;
+    if (slide_over_active) {
+        const scrim_w = @max(rect.x - workspace.x, 0.0);
+        if (scrim_w > 0.0) {
+            queueRect(state, .{ .x = workspace.x, .y = workspace.y, .w = scrim_w, .h = workspace.h }, paletteColor(theme.scrim(0.32)));
+        }
+    }
     const stroke = @max(@round(theme.scaledUi(1.0)), 1.0);
     queueRect(state, rect, paletteColor(theme.COLOR_PANEL));
     queueRect(state, .{ .x = rect.x, .y = rect.y, .w = stroke, .h = rect.h }, paletteColor(theme.borderMuted()));
     // The grip sits on the panel side of the divider so it never steals
     // the neighbouring pane's edge (its scrollbar lives there).
-    grip_rect = .{
+    grip_rect = if (slide_over_active) .{} else .{
         .x = rect.x - stroke,
         .y = rect.y,
         .w = theme.scaledUi(RESIZE_GRIP_UI) * 2.0,
@@ -186,70 +230,72 @@ pub fn render(state: *runtime.AppState, workspace: palette.Rect, rect: palette.R
     renderHeader(state, header_rect, view, file_pane);
     queueRect(state, .{ .x = header_rect.x, .y = rect.y + header_h, .w = header_rect.w, .h = stroke }, paletteColor(theme.borderMuted()));
 
-    // The launcher is 44 display units plus its edge inset and shadow.
-    // Shorten the actual viewport (and hits), so the final row can scroll
-    // completely above it in every panel view, including native web content.
-    const bottom_safe_area: f32 = if (state.isCompanionEnabled()) @round(60.0 * theme.displayScaleFactor()) else 0.0;
-    const body = panelBodyRect(rect, header_h, stroke, bottom_safe_area);
+    // Only reserve the floating bubble safe area when the bubble is actually visible.
+    const bottom_safe_area: f32 = if (companion.floatingDockVisible(state)) @round(60.0 * theme.displayScaleFactor()) else 0.0;
+    var body = panelBodyRect(rect, header_h, stroke, bottom_safe_area);
     body_rect = body;
     body_view = view;
     if (state.companionMainViewActive()) switch (state.companion_controller.inspector_page) {
-        .companion => {
+        .companion, .chat_actions => {
+            if (state.companion_controller.inspector_page == .chat_actions) {
+                state.companion_controller.inspector_page = .companion;
+            }
+            if (state.companion_controller.full_tab == .settings) {
+                state.companion_controller.full_tab = .needs_you;
+            }
             body_view = null;
             companion.inspector_body = body;
+            if (companion_more_open) renderCompanionMoreMenu(state, rect, view);
             return false;
         },
-        .chat_actions => {
-            body_view = null;
-            const action_header: palette.Rect = .{ .x = body.x, .y = body.y, .w = body.w, .h = theme.scaledUi(56) };
-            for (chat_panel.renderInspectorActions(state, action_header), 0..) |target, action_index| {
-                if (target.w > 0 and target.h > 0) addHit(.{ .rect = target, .kind = .chat_action, .action_index = action_index });
-            }
-            const pane_action: palette.Rect = .{ .x = body.x + theme.scaledUi(16), .y = body.y + theme.scaledUi(72), .w = @max(body.w - theme.scaledUi(32), 0), .h = theme.scaledUi(36) };
-            queueRounded(state, pane_action, paletteColor(theme.COLOR_PANEL_ALT), theme.scaledUi(6), body);
-            state.palette_overlay_batch.roleText(state.allocator, .{ .x = pane_action.x + theme.scaledUi(12), .y = pane_action.y + theme.scaledUi(8), .w = @max(pane_action.w - theme.scaledUi(24), 0), .h = theme.scaledUi(20) }, "Split, move, zoom or close…", paletteColor(theme.COLOR_WHITE), theme.scaledUi(13), .ui, null, body) catch {};
-            addHit(.{ .rect = pane_action, .kind = .pane_actions });
-            // Body controls paint after the header; their focus ring must too.
-            if (headerFocusHit(state)) |hit| if (hit.kind == .chat_action or hit.kind == .pane_actions) {
-                state.palette_overlay_batch.panel(state.allocator, hit.rect, .{ .a = 0 }, paletteColor(theme.accent()), theme.scaledUi(VIEW_TAB_RADIUS_UI), @max(@round(theme.scaledUi(1)), 1)) catch {};
-            };
-            return false;
+        .workspace => {
+            // Workspace-scoped Files/Changes/Browser in companion mode: show
+            // an explicit scope bar naming the real context workspace.
+            const scope_h = @round(theme.scaledUi(26.0));
+            const scope_bar: palette.Rect = .{ .x = body.x, .y = body.y, .w = body.w, .h = scope_h };
+            renderWorkspaceScopeBar(state, scope_bar);
+            body.y += scope_h + stroke;
+            body.h = @max(body.h - scope_h - stroke, 0.0);
+            body_rect = body;
         },
-        .workspace => {},
     };
-    switch (view) {
-        .agents => {
+    const rendered_browser = switch (view) {
+        .agents => blk: {
             chat_panel.renderLinkedChatsPanel(state, body, state.sidePanelChatPaneId());
-            return false;
+            break :blk false;
         },
-        .changes => {
+        .changes => blk: {
             changes_view.resetHitCache();
             changes_view.render(state, body, bodyHasKeyboard(state));
-            return false;
+            break :blk false;
         },
-        .files => {
+        .files => blk: {
             files_view.resetHitCache();
             files_view.render(state, body, bodyHasKeyboard(state));
-            return false;
+            break :blk false;
         },
-        .file => {
-            body_file_pane = file_pane orelse return false;
+        .file => blk: {
+            body_file_pane = file_pane orelse break :blk false;
             file_viewer.renderDockedPane(state, body_file_pane, body);
-            return false;
+            break :blk false;
         },
-        .browser => {
+        .browser => blk: {
             const pane_id = state.sidePanelBrowserPaneId() orelse {
                 renderBrowserEmpty(state, body);
-                return false;
+                break :blk false;
             };
             if (!state.claimBrowserPanePresentation(pane_id)) {
                 browser_panel.renderPendingPresentation(state, body);
-                return false;
+                break :blk false;
             }
             browser_panel.renderDockAtWithReserve(state, body, 0.0);
-            return true;
+            break :blk true;
         },
+    };
+    if (state.companionMainViewActive() and companion_more_open) {
+        renderCompanionMoreMenu(state, rect, view);
     }
+    return rendered_browser;
 }
 
 fn panelBodyRect(rect: palette.Rect, header_h: f32, stroke: f32, bottom_safe_area: f32) palette.Rect {
@@ -337,23 +383,71 @@ fn renderHeader(state: *runtime.AppState, rect: palette.Rect, view: SidePanelVie
     }
 }
 
-/// The companion and workspace destinations share one wrapping icon grid.
-/// Reserve the rightmost column for Close / Pop out, at every window width.
-fn inspectorColumns(width: f32) usize {
-    const available = @max(width - theme.scaledUi(HEADER_PAD_X_UI * 2 + ICON_BUTTON_UI + VIEW_TAB_GAP_UI), theme.scaledUi(VIEW_TAB_W_UI + VIEW_TAB_GAP_UI));
-    return @max(1, @as(usize, @intFromFloat(@floor(available / theme.scaledUi(VIEW_TAB_W_UI + VIEW_TAB_GAP_UI)))));
-}
-
-fn inspectorTabRect(rect: palette.Rect, index: usize) palette.Rect {
-    const columns = inspectorColumns(rect.w);
-    return snap(.{ .x = rect.x + theme.scaledUi(HEADER_PAD_X_UI) + @as(f32, @floatFromInt(index % columns)) * theme.scaledUi(VIEW_TAB_W_UI + VIEW_TAB_GAP_UI), .y = rect.y + @as(f32, @floatFromInt(index / columns)) * theme.scaledUi(HEADER_H_UI) + theme.scaledUi(5), .w = theme.scaledUi(VIEW_TAB_W_UI), .h = theme.scaledUi(VIEW_TAB_H_UI) });
+/// Compact scope header rendered above Files/Changes/Browser in companion mode.
+fn renderWorkspaceScopeBar(state: *runtime.AppState, bar: palette.Rect) void {
+    const stroke = @max(@round(theme.scaledUi(1.0)), 1.0);
+    queueRect(state, bar, paletteColor(theme.mix(theme.COLOR_PANEL, theme.background(), 0.35)));
+    queueRect(state, .{ .x = bar.x, .y = bar.y + bar.h, .w = bar.w, .h = stroke }, paletteColor(theme.borderMuted()));
+    const font = theme.scaledUi(11.5);
+    const pad = theme.scaledUi(10.0);
+    const label = if (state.contextWorkspaceIndex()) |ws_index| blk: {
+        const ws = &state.project_controller.projects.items[ws_index];
+        break :blk std.fmt.allocPrint(state.palette_frame_text_arena.allocator(), "Workspace \u{00B7} {s}", .{ws.label}) catch ws.label;
+    } else "No workspace open";
+    const line_h = font * 1.35;
+    queueText(state, .{
+        .x = bar.x + pad,
+        .y = bar.y + (bar.h - line_h) * 0.5,
+        .w = @max(bar.w - pad * 2.0, 0.0),
+        .h = line_h,
+    }, label, paletteColor(theme.COLOR_TEXT_MUTED), font, bar);
 }
 
 fn inspectorHeaderHeight(state: *runtime.AppState, rect: palette.Rect) f32 {
-    const columns = inspectorColumns(rect.w);
-    const rows = (INSPECTOR_TAB_COUNT + columns - 1) / columns;
+    _ = rect;
     var buffer: [64]WorkspacePaneId = undefined;
-    return @as(f32, @floatFromInt(rows + @as(usize, if (dockedFiles(state, &buffer).len > 0) 1 else 0))) * theme.scaledUi(HEADER_H_UI);
+    const rows: usize = 1 + @as(usize, if (dockedFiles(state, &buffer).len > 0) 1 else 0);
+    return @round(@as(f32, @floatFromInt(rows)) * theme.scaledUi(HEADER_H_UI));
+}
+
+fn companionMoreActiveLabel(state: *const runtime.AppState, view: SidePanelView) ?[]const u8 {
+    if (!state.companionMainViewActive()) return null;
+    if (state.companion_controller.inspector_page == .workspace) {
+        return switch (view) {
+            .changes => "Changes",
+            .files, .file => "Files",
+            .browser => "Browser",
+            .agents => "Crew",
+        };
+    }
+    const hidden_from = @min(companion_primary_shown, COMPANION_PRIMARY_TABS.len);
+    for (COMPANION_PRIMARY_TABS[hidden_from..]) |entry| {
+        if (state.companion_controller.full_tab == entry.tab) return entry.label;
+    }
+    return switch (state.companion_controller.full_tab) {
+        .activity => "Activity",
+        .rules => "Rules",
+        else => null,
+    };
+}
+
+fn companionMoreOverflowCount() usize {
+    return COMPANION_PRIMARY_TABS.len -| @min(companion_primary_shown, COMPANION_PRIMARY_TABS.len);
+}
+
+fn companionMoreTotalCount() usize {
+    return companionMoreOverflowCount() + COMPANION_MORE_ITEMS.len;
+}
+
+fn companionMoreItemAt(index: usize) ?CompanionMenuItem {
+    const overflow = companionMoreOverflowCount();
+    if (index < overflow) {
+        const entry = COMPANION_PRIMARY_TABS[COMPANION_PRIMARY_TABS.len - overflow + index];
+        return .{ .companion = .{ .tab = entry.tab, .label = entry.label } };
+    }
+    const tail = index - overflow;
+    if (tail < COMPANION_MORE_ITEMS.len) return COMPANION_MORE_ITEMS[tail];
+    return null;
 }
 
 fn tabSelected(state: *runtime.AppState, hit: Hit, view: SidePanelView) bool {
@@ -361,58 +455,189 @@ fn tabSelected(state: *runtime.AppState, hit: Hit, view: SidePanelView) bool {
     return switch (hit.kind) {
         .view_tab => state.companion_controller.inspector_page == .workspace and hit.view == view,
         .companion_tab => state.companion_controller.inspector_page == .companion and hit.companion_tab == state.companion_controller.full_tab,
-        .chat_actions => state.companion_controller.inspector_page == .chat_actions,
+        .companion_more => companionMoreActiveLabel(state, view) != null or companion_more_open,
         else => false,
     };
 }
 
-fn inspectorIcon(state: *runtime.AppState, hit: Hit, glyph: []const u8, label: []const u8, view: SidePanelView, clip: palette.Rect) void {
+fn renderLabeledTab(state: *runtime.AppState, hit: Hit, label: []const u8, badge_count: usize, view: SidePanelView, clip: palette.Rect) void {
     const selected = tabSelected(state, hit, view);
     const hover = mouseIn(state, hit.rect);
-    if (selected or hover) queueRounded(state, hit.rect, paletteColor(if (selected) theme.wash(theme.accent(), 48) else theme.raise(theme.COLOR_PANEL, 0.06)), theme.scaledUi(VIEW_TAB_RADIUS_UI), clip);
-    const font = theme.scaledUi(ICON_FONT_UI);
-    queueIcon(state, .{ .x = hit.rect.x + (hit.rect.w - font) * 0.5, .y = hit.rect.y + (hit.rect.h - font) * 0.5, .w = font, .h = font }, glyph, paletteColor(if (selected or hover) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), font, clip);
-    tooltip.queueAvoiding(state, hit.rect, label, &.{clip});
+    if (selected or hover) {
+        queueRounded(state, hit.rect, paletteColor(if (selected) theme.wash(theme.accent(), 48) else theme.raise(theme.COLOR_PANEL, 0.06)), theme.scaledUi(VIEW_TAB_RADIUS_UI), clip);
+    }
+    const font = theme.scaledUi(12.0);
+    const pad_x = theme.scaledUi(8.0);
+    const line_h = font * 1.3;
+    const text_color = if (selected) theme.COLOR_WHITE else if (hover) theme.raise(theme.COLOR_TEXT_MUTED, 0.14) else theme.COLOR_TEXT_MUTED;
+    const label_w = runtime.paletteUiTextPrefixWidth(label, font, label.len);
+    queueText(state, .{
+        .x = hit.rect.x + pad_x,
+        .y = hit.rect.y + (hit.rect.h - line_h) * 0.5,
+        .w = @min(label_w + 2.0, @max(hit.rect.w - pad_x * 2.0, 0.0)),
+        .h = line_h,
+    }, label, paletteColor(text_color), font, clip);
+    if (badge_count > 0) {
+        var buf: [8]u8 = undefined;
+        const text = if (badge_count > 9) "9+" else std.fmt.bufPrint(&buf, "{d}", .{badge_count}) catch "9+";
+        const bfont = theme.scaledUi(10.0);
+        const bh = theme.scaledUi(15.0);
+        const bw = @max(bh, runtime.paletteUiTextPrefixWidth(text, bfont, text.len) + theme.scaledUi(7.0));
+        const bx = hit.rect.x + pad_x + label_w + theme.scaledUi(5.0);
+        if (bx + bw <= hit.rect.x + hit.rect.w - theme.scaledUi(3.0)) {
+            const brect = snap(.{ .x = bx, .y = hit.rect.y + (hit.rect.h - bh) * 0.5, .w = bw, .h = bh });
+            queueRounded(state, brect, paletteColor(theme.warning()), bh * 0.5, clip);
+            const tw = runtime.paletteUiTextPrefixWidth(text, bfont, text.len);
+            queueText(state, .{
+                .x = brect.x + (brect.w - tw) * 0.5,
+                .y = brect.y + (brect.h - bfont * 1.3) * 0.5,
+                .w = tw + 1.0,
+                .h = bfont * 1.3,
+            }, text, paletteColor(theme.foregroundOn(theme.warning())), bfont, clip);
+        }
+    }
     addHit(hit);
 }
 
 fn renderCompanionHeader(state: *runtime.AppState, rect: palette.Rect, view: SidePanelView, file_pane: ?WorkspacePaneId) void {
-    // Region: one icon tab grid for companion, workspace tools and chat actions.
-    var index: usize = 0;
-    for (COMPANION_TABS) |entry| {
-        inspectorIcon(state, .{ .rect = inspectorTabRect(rect, index), .kind = .companion_tab, .companion_tab = entry.tab }, entry.glyph, entry.label, view, rect);
-        if (entry.tab == .needs_you and companion.fullNeedsYouCount(state) > 0) {
-            const target = inspectorTabRect(rect, index);
-            const dot = theme.scaledUi(5);
-            queueRounded(state, .{ .x = target.x + target.w - dot, .y = target.y, .w = dot, .h = dot }, paletteColor(theme.warning()), dot * 0.5, rect);
-        }
-        index += 1;
-    }
-    for (VIEW_TABS) |entry| {
-        inspectorIcon(state, .{ .rect = inspectorTabRect(rect, index), .kind = .view_tab, .view = entry.view }, entry.glyph, if (entry.view == .agents) "Linked chats · this conversation" else entry.hint, view, rect);
-        index += 1;
-    }
-    inspectorIcon(state, .{ .rect = inspectorTabRect(rect, index), .kind = .chat_actions }, "\u{EA7C}", "Chat actions · open in editor, folder and pane actions", view, rect);
+    // Region: single-row labeled companion tabs (Needs you, Crew, Routines,
+    // Memory, More ▾) + right-aligned Pop-out (when applicable) and Close.
+    const pad = theme.scaledUi(HEADER_PAD_X_UI);
+    const gap = theme.scaledUi(4.0);
+    const tab_h = theme.scaledUi(VIEW_TAB_H_UI);
+    const row_h = @round(theme.scaledUi(HEADER_H_UI));
+    const tab_y = rect.y + (row_h - tab_h) * 0.5;
     const button = theme.scaledUi(ICON_BUTTON_UI);
-    const close_rect = snap(.{ .x = rect.x + rect.w - theme.scaledUi(HEADER_PAD_X_UI) - button, .y = rect.y + theme.scaledUi(3), .w = button, .h = button });
+    const show_pop = state.companion_controller.inspector_page == .workspace and ((view == .browser and state.sidePanelBrowserPaneId() != null) or view == .file);
+
+    var right = rect.x + rect.w - pad;
+    const close_rect = snap(.{ .x = right - button, .y = rect.y + (row_h - button) * 0.5, .w = button, .h = button });
     renderIconButton(state, close_rect, NF_COD_CLOSE, rect);
     addHit(.{ .rect = close_rect, .kind = .close });
     tooltip.queueAvoiding(state, close_rect, "Close inspector", &.{rect});
-    if ((view == .browser and state.sidePanelBrowserPaneId() != null) or view == .file) {
-        const pop = palette.Rect{ .x = close_rect.x, .y = close_rect.y + theme.scaledUi(HEADER_H_UI), .w = button, .h = button };
-        renderIconButton(state, pop, NF_COD_LINK_EXTERNAL, rect);
-        addHit(.{ .rect = pop, .kind = .pop_out });
-        tooltip.queueAvoiding(state, pop, "Move to own tab", &.{rect});
+    right = close_rect.x - gap;
+    if (show_pop) {
+        const pop_rect = snap(.{ .x = right - button, .y = close_rect.y, .w = button, .h = button });
+        renderIconButton(state, pop_rect, NF_COD_LINK_EXTERNAL, rect);
+        addHit(.{ .rect = pop_rect, .kind = .pop_out });
+        tooltip.queueAvoiding(state, pop_rect, "Move to own tab", &.{rect});
+        right = pop_rect.x - gap;
     }
+
+    const font = theme.scaledUi(12.0);
+    const tab_pad = theme.scaledUi(8.0);
+    const needs_count = companion.fullNeedsYouCount(state);
+    // Reserve space for the More ▾ button first so we know which primary tabs
+    // fit; any overflowed primary tab moves into More ▾ and keeps its label
+    // visible on the dropdown chip while active.
+    const reserve_more_label = if (companionMoreActiveLabel(state, view)) |active_more|
+        std.fmt.allocPrint(state.palette_frame_text_arena.allocator(), "{s} \u{25BE}", .{active_more}) catch "More \u{25BE}"
+    else
+        "More \u{25BE}";
+    var more_w = @round(runtime.paletteUiTextPrefixWidth(reserve_more_label, font, reserve_more_label.len) + tab_pad * 2.0);
+    var tabs_max_right = @max(right - more_w - gap, rect.x + pad);
+
+    var shown_count: usize = 0;
+    var probe_x = rect.x + pad;
+    for (COMPANION_PRIMARY_TABS) |entry| {
+        const badge: usize = if (entry.tab == .needs_you) needs_count else 0;
+        const badge_extra: f32 = if (badge > 0) theme.scaledUi(22.0) else 0.0;
+        const w = @round(runtime.paletteUiTextPrefixWidth(entry.label, font, entry.label.len) + tab_pad * 2.0 + badge_extra);
+        if (probe_x + w > tabs_max_right and probe_x > rect.x + pad) break;
+        shown_count += 1;
+        probe_x += @min(w, @max(tabs_max_right - probe_x, 0.0)) + gap;
+    }
+    companion_primary_shown = shown_count;
+
+    const more_label = if (companionMoreActiveLabel(state, view)) |active_more|
+        std.fmt.allocPrint(state.palette_frame_text_arena.allocator(), "{s} \u{25BE}", .{active_more}) catch "More \u{25BE}"
+    else
+        "More \u{25BE}";
+    more_w = @round(runtime.paletteUiTextPrefixWidth(more_label, font, more_label.len) + tab_pad * 2.0);
+    tabs_max_right = @max(right - more_w - gap, rect.x + pad);
+
+    var x = rect.x + pad;
+    shown_count = 0;
+    for (COMPANION_PRIMARY_TABS) |entry| {
+        const badge: usize = if (entry.tab == .needs_you) needs_count else 0;
+        const badge_extra: f32 = if (badge > 0) theme.scaledUi(22.0) else 0.0;
+        const w = @round(runtime.paletteUiTextPrefixWidth(entry.label, font, entry.label.len) + tab_pad * 2.0 + badge_extra);
+        if (x + w > tabs_max_right and x > rect.x + pad) break;
+        const tab_rect = snap(.{ .x = x, .y = tab_y, .w = @min(w, @max(tabs_max_right - x, 0.0)), .h = tab_h });
+        if (tab_rect.w > 0.0) {
+            renderLabeledTab(state, .{ .rect = tab_rect, .kind = .companion_tab, .companion_tab = entry.tab }, entry.label, badge, view, rect);
+            x = tab_rect.x + tab_rect.w + gap;
+            shown_count += 1;
+        }
+    }
+    companion_primary_shown = shown_count;
+    const more_rect = snap(.{ .x = @min(x, @max(right - more_w, rect.x + pad)), .y = tab_y, .w = @min(more_w, @max(right - x, 0.0)), .h = tab_h });
+    if (more_rect.w > 0.0) {
+        renderLabeledTab(state, .{ .rect = more_rect, .kind = .companion_more }, more_label, 0, view, rect);
+        tooltip.queueAvoiding(state, more_rect, "More companion & workspace views", &.{rect});
+    }
+
     var buffer: [64]WorkspacePaneId = undefined;
     const files = dockedFiles(state, &buffer);
     if (files.len > 0) {
-        const strip = palette.Rect{ .x = rect.x + theme.scaledUi(HEADER_PAD_X_UI), .y = rect.y + rect.h - theme.scaledUi(HEADER_H_UI), .w = @max(rect.w - theme.scaledUi(HEADER_PAD_X_UI * 2), 0), .h = theme.scaledUi(HEADER_H_UI) };
-        renderFileTabs(state, strip, strip.y + theme.scaledUi(5), theme.scaledUi(VIEW_TAB_H_UI), files, if (view == .file) file_pane else null);
+        const strip = palette.Rect{ .x = rect.x + pad, .y = rect.y + rect.h - row_h, .w = @max(rect.w - pad * 2.0, 0.0), .h = row_h };
+        renderFileTabs(state, strip, strip.y + (row_h - tab_h) * 0.5, tab_h, files, if (view == .file) file_pane else null);
     }
-    // Body actions are registered after this strip and draw their own ring.
-    const body_focus = if (header_focus) |focus| focus.key.kind == .chat_action or focus.key.kind == .pane_actions else false;
-    if (!body_focus) if (headerFocusHit(state)) |hit| state.palette_overlay_batch.panel(state.allocator, hit.rect, .{ .a = 0 }, paletteColor(theme.accent()), theme.scaledUi(VIEW_TAB_RADIUS_UI), @max(@round(theme.scaledUi(1)), 1)) catch {};
+    if (headerFocusHit(state)) |hit| {
+        state.palette_overlay_batch.panel(state.allocator, hit.rect, .{ .a = 0 }, paletteColor(theme.accent()), theme.scaledUi(VIEW_TAB_RADIUS_UI), @max(@round(theme.scaledUi(1)), 1)) catch {};
+    }
+}
+
+fn renderCompanionMoreMenu(state: *runtime.AppState, panel: palette.Rect, view: SidePanelView) void {
+    const pad = theme.scaledUi(6.0);
+    const row_h = @round(theme.scaledUi(28.0));
+    const caption_h = @round(theme.scaledUi(20.0));
+    const menu_w = @min(theme.scaledUi(210.0), @max(panel.w - theme.scaledUi(16.0), theme.scaledUi(150.0)));
+    const menu_x = @round(@max(panel.x + panel.w - menu_w - theme.scaledUi(10.0), panel.x + theme.scaledUi(8.0)));
+    const menu_y = @round(header_rect.y + theme.scaledUi(HEADER_H_UI) + theme.scaledUi(2.0));
+    const total_items = companionMoreTotalCount();
+    const menu_h = pad * 2.0 + @as(f32, @floatFromInt(total_items)) * row_h + caption_h + theme.scaledUi(6.0);
+    const menu_rect = snap(.{ .x = menu_x, .y = menu_y, .w = menu_w, .h = menu_h });
+    companion_more_menu_rect = menu_rect;
+    const stroke = @max(@round(theme.scaledUi(1.0)), 1.0);
+    queueRect(state, .{ .x = menu_rect.x, .y = menu_rect.y + theme.scaledUi(4.0), .w = menu_rect.w, .h = menu_rect.h }, paletteColor(theme.scrim(0.24)));
+    state.palette_overlay_batch.panel(state.allocator, menu_rect, paletteColor(theme.COLOR_PANEL_ALT), paletteColor(theme.borderMuted()), theme.scaledUi(8.0), stroke) catch {};
+
+    const font = theme.scaledUi(12.5);
+    const cap_font = theme.scaledUi(10.5);
+    var y = menu_rect.y + pad;
+    var drew_ws_caption = false;
+    for (0..total_items) |index| {
+        const item = companionMoreItemAt(index) orelse continue;
+        if (item == .workspace and !drew_ws_caption) {
+            drew_ws_caption = true;
+            y += theme.scaledUi(4.0);
+            queueRect(state, .{ .x = menu_rect.x + pad, .y = y, .w = menu_rect.w - pad * 2.0, .h = stroke }, paletteColor(theme.borderMuted()));
+            y += theme.scaledUi(2.0);
+            const ws_caption = if (state.contextWorkspaceIndex()) |ws_index| blk: {
+                const ws = &state.project_controller.projects.items[ws_index];
+                break :blk std.fmt.allocPrint(state.palette_frame_text_arena.allocator(), "WORKSPACE \u{00B7} {s}", .{ws.label}) catch "WORKSPACE";
+            } else "WORKSPACE (NONE)";
+            queueText(state, .{ .x = menu_rect.x + pad + theme.scaledUi(6.0), .y = y + theme.scaledUi(2.0), .w = menu_rect.w - pad * 2.0 - theme.scaledUi(12.0), .h = caption_h }, ws_caption, paletteColor(theme.COLOR_TEXT_SUBTLE), cap_font, menu_rect);
+            y += caption_h;
+        }
+        const row = snap(.{ .x = menu_rect.x + pad, .y = y, .w = menu_rect.w - pad * 2.0, .h = row_h });
+        const active = switch (item) {
+            .companion => |c| state.companion_controller.inspector_page == .companion and state.companion_controller.full_tab == c.tab,
+            .workspace => |w| state.companion_controller.inspector_page == .workspace and (view == w.view or (w.view == .files and view == .file)),
+        };
+        const hovered = mouseIn(state, row) or (header_focus != null and companion_more_selected == index);
+        if (active or hovered) {
+            queueRounded(state, row, paletteColor(if (active) theme.wash(theme.accent(), 48) else theme.raise(theme.COLOR_PANEL_ALT, 0.08)), theme.scaledUi(6.0), menu_rect);
+        }
+        const label = switch (item) {
+            .companion => |c| c.label,
+            .workspace => |w| w.label,
+        };
+        queueText(state, .{ .x = row.x + theme.scaledUi(8.0), .y = row.y + (row.h - font * 1.3) * 0.5, .w = row.w - theme.scaledUi(16.0), .h = font * 1.3 }, label, paletteColor(if (active or hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), font, menu_rect);
+        addHit(.{ .rect = row, .kind = .companion_menu_item, .action_index = index });
+        y += row_h;
+    }
 }
 
 /// Docked files of the focused tab, in panel (pane) order.
@@ -593,6 +818,42 @@ fn focusHeaderHit(state: *runtime.AppState, hit: Hit) void {
 /// Unhandled typing returns immediately to its existing input surface.
 pub fn handleHeaderKeyDown(state: *runtime.AppState, event: *const palette.event.KeyEvent) bool {
     if (!event.down) return false;
+    if (companion_more_open) {
+        const total = companionMoreTotalCount();
+        switch (event.key) {
+            .escape => {
+                companion_more_open = false;
+                state.markDirty();
+                return true;
+            },
+            .up => {
+                if (total > 0) companion_more_selected = (companion_more_selected + total - 1) % total;
+                state.markDirty();
+                return true;
+            },
+            .down => {
+                if (total > 0) companion_more_selected = (companion_more_selected + 1) % total;
+                state.markDirty();
+                return true;
+            },
+            .@"return", .kp_enter, .space => {
+                activateCompanionMoreItem(state, companion_more_selected);
+                return true;
+            },
+            .tab, .left, .right => {
+                companion_more_open = false;
+                state.markDirty();
+            },
+            else => {},
+        }
+    }
+    if (slide_over_active and event.key == .escape and !event.mod.primary() and !event.mod.alt) {
+        companion_more_open = false;
+        clearHeaderFocus(state);
+        body_focused = false;
+        state.setSidePanelOpen(false);
+        return true;
+    }
     const current = headerFocusHit(state);
     const enter = event.key == .f6 and !event.mod.shift and !event.mod.alt and
         (event.mod.ctrl or bodyHasKeyboard(state));
@@ -605,13 +866,19 @@ pub fn handleHeaderKeyDown(state: *runtime.AppState, event: *const palette.event
         if (current != null) {
             clearHeaderFocus(state);
         } else {
+            var fallback: ?Hit = null;
             for (hits[0..hit_count]) |hit| {
                 const panel = state.currentSidePanel() orelse return false;
                 const active_view = if (panel.view == .file) panel.return_view else panel.view;
+                if (fallback == null and isTab(hit.kind)) fallback = hit;
                 if (tabSelected(state, hit, active_view)) {
                     focusHeaderHit(state, hit);
                     return true;
                 }
+            }
+            if (fallback) |hit| {
+                focusHeaderHit(state, hit);
+                return true;
             }
             return false;
         }
@@ -629,18 +896,29 @@ pub fn handleHeaderKeyDown(state: *runtime.AppState, event: *const palette.event
         return false;
     }
     switch (event.key) {
-        .escape, .f6 => clearHeaderFocus(state),
+        .escape, .f6 => {
+            companion_more_open = false;
+            clearHeaderFocus(state);
+        },
         .@"return", .kp_enter, .space => {
             if (!event.repeat) activate(state, selected);
             if (!state.isSidePanelOpen()) clearHeaderFocus(state);
             state.markDirty();
         },
         .tab, .left, .right, .up, .down, .home, .end => {
+            // Single inspector focus loop: Tab forward off the last header stop
+            // (or Down from a companion tab) moves smoothly into the companion body.
+            if (state.companionMainViewActive() and event.key == .down and isTab(selected.kind) and state.companion_controller.inspector_page == .companion) {
+                if (companion.focusInspectorBody(state)) {
+                    clearHeaderFocus(state);
+                    return true;
+                }
+            }
             var stops: [hits.len]Hit = undefined;
             var count: usize = 0;
             const arrows_in_group = isTab(selected.kind) and event.key != .tab;
             for (hits[0..hit_count]) |hit| {
-                if (hit.kind == .open_browser) continue;
+                if (hit.kind == .open_browser or hit.kind == .companion_menu_item) continue;
                 if (arrows_in_group) {
                     if (!isTab(hit.kind)) continue;
                 } else if (isTab(hit.kind) and !std.meta.eql(HeaderKey.fromHit(hit), HeaderKey.fromHit(if (isTab(selected.kind)) selected else blk: {
@@ -668,6 +946,12 @@ pub fn handleHeaderKeyDown(state: *runtime.AppState, event: *const palette.event
                 }
             }
             const backwards = event.key == .left or event.key == .up or (event.key == .tab and event.mod.shift);
+            if (event.key == .tab and !backwards and index + 1 == count and state.companionMainViewActive() and state.companion_controller.inspector_page == .companion) {
+                if (companion.focusInspectorBody(state)) {
+                    clearHeaderFocus(state);
+                    return true;
+                }
+            }
             const next = if (event.key == .home) 0 else if (event.key == .end) count - 1 else (index + (if (backwards) count - 1 else 1)) % count;
             focusHeaderHit(state, stops[next]);
         },
@@ -701,8 +985,28 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, down: bool, c
         return false;
     };
     if (!rectContains(rect, x, y) and !rectContains(grip_rect, x, y)) {
+        if (companion_more_open) {
+            companion_more_open = false;
+            state.markDirty();
+            return true;
+        }
+        if (slide_over_active and rectContains(workspace_rect, x, y)) {
+            body_focused = false;
+            state.setSidePanelOpen(false);
+            return true;
+        }
         body_focused = false;
         return false;
+    }
+    if (companion_more_open) {
+        if (hitAt(x, y)) |hit| if (hit.kind == .companion_menu_item) {
+            activate(state, hit);
+            return true;
+        };
+        companion_more_open = false;
+        state.markDirty();
+        if (hitAt(x, y)) |hit| if (hit.kind == .companion_more) return true;
+        if (rectContains(companion_more_menu_rect, x, y)) return true;
     }
     if (rectContains(grip_rect, x, y)) {
         resizing = true;
@@ -873,35 +1177,53 @@ pub fn containsPoint(x: f32, y: f32) bool {
     return rectContains(rect, x, y);
 }
 
+fn activateCompanionMoreItem(state: *runtime.AppState, index: usize) void {
+    companion_more_open = false;
+    const item = companionMoreItemAt(index) orelse return;
+    switch (item) {
+        .companion => |c| {
+            state.companion_controller.closeMenu();
+            state.companion_controller.inspector_page = .companion;
+            state.companion_controller.full_tab = c.tab;
+            state.requestCompanionReads();
+            state.markDirty();
+        },
+        .workspace => |w| {
+            state.companion_controller.closeMenu();
+            state.companion_controller.inspector_page = .workspace;
+            state.setSidePanelView(w.view);
+            state.markDirty();
+        },
+    }
+}
+
 fn activate(state: *runtime.AppState, hit: Hit) void {
     switch (hit.kind) {
         .view_tab => {
+            companion_more_open = false;
             if (state.companionMainViewActive()) state.companion_controller.closeMenu();
             state.setSidePanelView(hit.view);
         },
         .companion_tab => {
+            companion_more_open = false;
             state.companion_controller.closeMenu();
             state.companion_controller.inspector_page = .companion;
             state.companion_controller.full_tab = hit.companion_tab;
             state.requestCompanionReads();
             state.markDirty();
         },
-        .chat_actions => {
-            state.companion_controller.closeMenu();
-            state.companion_controller.inspector_page = .chat_actions;
+        .companion_more => {
+            companion_more_open = !companion_more_open;
+            companion_more_selected = 0;
             state.markDirty();
         },
-        .chat_action => {
-            clearHeaderFocus(state);
-            _ = chat_panel.handleWorkspaceHeaderPaletteMouseButton(state, hit.rect.x + hit.rect.w * 0.5, hit.rect.y + hit.rect.h * 0.5, true);
-        },
-        .pane_actions => {
-            clearHeaderFocus(state);
-            workspace_panes.openInspectorPaneMenu(state, hit.rect);
-        },
+        .companion_menu_item => activateCompanionMoreItem(state, hit.action_index),
         .file_tab => state.showSidePanelFile(hit.pane_id),
         .file_close => state.closeSidePanelFile(hit.pane_id),
-        .close => state.setSidePanelOpen(false),
+        .close => {
+            companion_more_open = false;
+            state.setSidePanelOpen(false);
+        },
         .pop_out => if (body_view != null and body_view.? == .file)
             state.moveSidePanelFileToOwnTab(body_file_pane)
         else if (state.sidePanelBrowserPaneId()) |pane_id|
@@ -1170,18 +1492,22 @@ test "companion inspector tab model keeps every destination and keyboard target"
         theme.applyTheme(scale);
         for ([_]f32{ 280, 400, 700 }) |width| {
             resetHitCache();
-            const rect: palette.Rect = .{ .x = 20, .y = 20, .w = width * scale, .h = 150 * scale };
+            companion_more_open = false;
+            const rect: palette.Rect = .{ .x = 20, .y = 20, .w = width * scale, .h = 36 * scale };
             panel_rect = rect;
             renderHeader(state, rect, .agents, null);
             var count: usize = 0;
+            var saw_more = false;
             for (hits[0..hit_count]) |hit| {
                 if (!isTab(hit.kind)) continue;
                 count += 1;
+                if (hit.kind == .companion_more) saw_more = true;
                 try std.testing.expect(hit.rect.x >= rect.x and hit.rect.x + hit.rect.w <= rect.x + rect.w);
                 try std.testing.expect(hit.rect.y >= rect.y and hit.rect.y + hit.rect.h <= rect.y + rect.h);
                 try std.testing.expectEqual(@as(?palette.platform.CursorShape, .pointer), systemCursorAt(state, hit.rect.x + 2, hit.rect.y + 2));
             }
-            try std.testing.expectEqual(@as(usize, INSPECTOR_TAB_COUNT), count);
+            try std.testing.expect(count >= 2);
+            try std.testing.expect(saw_more);
             try std.testing.expectEqual(@as(f32, 0), companion.paneTopReserve(state, rect));
             try std.testing.expectEqual(@as(f32, 0), companion.paneReserve(state, rect));
             var enter: palette.event.KeyEvent = .{ .key = .f6, .mod = .{ .ctrl = true } };
@@ -1189,7 +1515,7 @@ test "companion inspector tab model keeps every destination and keyboard target"
             try std.testing.expect(handleHeaderKeyDown(state, &enter));
             var right: palette.event.KeyEvent = .{ .key = .right };
             var activate_key: palette.event.KeyEvent = .{ .key = .@"return" };
-            for (0..INSPECTOR_TAB_COUNT) |_| {
+            for (0..count) |_| {
                 try std.testing.expect(handleHeaderKeyDown(state, &right));
                 const focused = headerFocusHit(state).?;
                 try std.testing.expect(isTab(focused.kind));
@@ -1199,35 +1525,26 @@ test "companion inspector tab model keeps every destination and keyboard target"
         }
     }
     theme.applyTheme(1);
-    state.companion_controller.inspector_page = .chat_actions;
-    fixture.frame(1600, 960);
-    var action_count: usize = 0;
-    for (hits[0..hit_count], 0..) |hit, index| {
-        if (hit.kind != .chat_action and hit.kind != .pane_actions) continue;
-        action_count += 1;
-        for (hits[index + 1 .. hit_count]) |later| try std.testing.expect(!std.meta.eql(HeaderKey.fromHit(hit), HeaderKey.fromHit(later)));
-        focusHeaderHit(state, hit);
-        fixture.frame(1600, 960);
-        const focused = headerFocusHit(state).?;
-        try std.testing.expectEqual(HeaderKey.fromHit(hit), HeaderKey.fromHit(focused));
-        // The final command on the control is its transparent focus ring.
-        var last_on_control: ?palette.draw.Command = null;
-        for (state.palette_overlay_batch.commands.items) |command| {
-            if (std.meta.eql(command.rect, focused.rect)) last_on_control = command;
-        }
-        try std.testing.expect(last_on_control != null);
-        try std.testing.expectEqual(@as(f32, 0), last_on_control.?.color.a);
-    }
-    try std.testing.expect(action_count >= 3); // Open, Open with, pane actions.
-    for (hits[0..hit_count]) |hit| if (hit.kind == .pane_actions) {
-        focusHeaderHit(state, hit);
-        break;
-    };
-    var activate_action: palette.event.KeyEvent = .{ .key = .@"return" };
-    try std.testing.expect(handleHeaderKeyDown(state, &activate_action));
-    try std.testing.expect(header_focus == null); // The menu owns subsequent keys.
-    var escape_action: palette.event.KeyEvent = .{ .key = .escape };
-    try std.testing.expect(workspace_panes.handleMenuKeyDown(state, &escape_action));
+    companion_primary_shown = COMPANION_PRIMARY_TABS.len;
+    // Overflow menu exposes Activity, Rules, and workspace-scoped Changes/Files/Browser.
+    companion_more_open = false;
+    activateCompanionMoreItem(state, 2); // Changes
+    try std.testing.expectEqual(companion_controller.InspectorPage.workspace, state.companion_controller.inspector_page);
+    try std.testing.expectEqual(SidePanelView.changes, state.currentSidePanel().?.view);
+    try std.testing.expectEqualStrings("Changes", companionMoreActiveLabel(state, .changes).?);
+    activateCompanionMoreItem(state, 3); // Files
+    try std.testing.expectEqual(SidePanelView.files, state.currentSidePanel().?.view);
+    try std.testing.expectEqualStrings("Files", companionMoreActiveLabel(state, .files).?);
+    activateCompanionMoreItem(state, 4); // Browser
+    try std.testing.expectEqual(SidePanelView.browser, state.currentSidePanel().?.view);
+    try std.testing.expectEqualStrings("Browser", companionMoreActiveLabel(state, .browser).?);
+    // Narrow < 560px workspace opens the inspector as a dismissible slide-over drawer.
+    state.setSidePanelOpen(true);
+    const narrow = split(state, .{ .x = 0, .y = 0, .w = 480, .h = 700 });
+    try std.testing.expect(narrow.panel != null);
+    try std.testing.expect(narrow.slide_over);
+    try std.testing.expectEqual(@as(f32, 480), narrow.content.w);
+    // Regular chat view keeps its 4 workspace view tabs unchanged.
     clearHeaderFocus(state);
     state.setSidePanelOpen(false);
     companion.openFullView(state, 0, .rules);
@@ -1269,8 +1586,8 @@ test "companion inspector visual fixtures wide narrow collapsed and chat actions
     defer theme.applyTheme(1);
     const scenarios = [_]struct { name: []const u8, w: u32, h: u32, open: bool, page: companion_controller.InspectorPage, scale: f32 = 1, agent: bool = false }{
         .{ .name = "after-wide-companion", .w = 1600, .h = 960, .open = true, .page = .companion },
-        .{ .name = "after-wide-actions", .w = 1600, .h = 960, .open = true, .page = .chat_actions },
-        .{ .name = "after-narrow-expanded", .w = 1000, .h = 760, .open = true, .page = .companion },
+        .{ .name = "after-wide-workspace-changes", .w = 1600, .h = 960, .open = true, .page = .workspace },
+        .{ .name = "after-narrow-slideover", .w = 720, .h = 760, .open = true, .page = .companion },
         .{ .name = "after-narrow-collapsed", .w = 1000, .h = 760, .open = false, .page = .companion },
         .{ .name = "after-wide-fractional", .w = 1800, .h = 1100, .open = true, .page = .companion, .scale = 1.25 },
         .{ .name = "after-short-expanded", .w = 1100, .h = 600, .open = true, .page = .companion },
