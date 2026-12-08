@@ -50,20 +50,15 @@ struct VerdeApp: App {
     }
 }
 
-enum RootTab: Hashable {
-    /// R2.3: the Companions tab, first in the bottom bar.
-    case companions
-    case home, workspaces, hosts
-    /// Settings in the content pane beside a permanent sidebar (I11-6); a sheet otherwise.
-    case settings
-    /// Home and Workspaces show the browse stack (chats, files, changes); the others replace it.
-    var showsBrowse: Bool { self == .home || self == .workspaces }
-}
-
 private struct PairingSheet: Identifiable { let id: String }
 
 /// Owns app-wide signals: scene phase → foreground/background, NWPathMonitor →
 /// network_changed, and pairing links. HostsModel fans each out to every host core.
+///
+/// Mobile navigation v2: one chat list (all connected devices by default) and one content stack
+/// whose entries carry their host. Under 700 points the list is the stack's root; from 700 it is a
+/// column beside the content, and from 1000 the companion can open as a third pane. Width changes
+/// only re-place the panes, so the path, filters, drafts and scroll survive them.
 struct RootView: View {
     let hosts: HostsModel
     let browse: BrowseModel
@@ -72,103 +67,99 @@ struct RootView: View {
     let companionVoice: CompanionVoice
     let live: LiveVoice
     @State private var inbox = PushInbox.shared
-    /// A notification's chat, opened once the host switch has cleared the old routes.
-    @State private var routeAfterSwitch: BrowseRoute?
-    /// R9.4: a tapped companion notification's companion, opened by the Companions tab.
-    @State private var companionRequest: String?
     @Environment(\.scenePhase) private var scenePhase
-    @State private var tab: RootTab = .home
-    @State private var path: [BrowseRoute] = []
-    @State private var drawer = false
-    @GestureState private var drawerSwiping = false
+    /// The content stack; each entry names the host that owns it.
+    @State private var path: [HostRoute] = []
+    /// The list's filter, kept across launches. Empty strings mean All.
+    @AppStorage("chatList.device") private var filterDevice = ""
+    @AppStorage("chatList.workspaceHost") private var filterWorkspaceHost = ""
+    @AppStorage("chatList.workspaceID") private var filterWorkspaceID = ""
+    @State private var listQuery = ""
+    @State private var listSearching = false
     /// The width the shell has; drives the layout from outside its geometry reader too.
     @State private var windowWidth: CGFloat = 0
-    /// The user hid the permanent sidebar (for a full-width diff or terminal).
+    /// The chat's Agents panel is open beside it: the list column steps aside.
     @State private var agentsPanelVisible = false
+    /// The user hid the list column (for a full-width diff or terminal).
     @AppStorage("layout.sidebar.collapsed") private var sidebarCollapsed = false
-    /// The chat list is showing over Moss in the sidebar slot; Moss stays open behind it.
-    @State private var chatsPeek = false
-    /// Drawer scope (nil = All Workspaces); survives drawer open/close, resets per host.
-    @State private var workspaceScope: String?
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var monitor = NetworkMonitor()
     @State private var grace = GraceBackgroundTask()
     @State private var lock = AppLock()
     @State private var appearance = AppearanceSettings.shared
+    /// Settings is a sheet at every width (no second, embedded copy).
     @State private var settings = false
-    @State private var settingsAfterDrawer = false
-    /// The user opened Moss: a sheet on narrow windows, a pane on wide ones. Only explicit user
-    /// actions set this, so Moss never opens itself and a resize keeps it as it was.
+    /// Settings › Devices on its own ("Manage devices…").
+    @State private var devicesSheet = false
+    /// Names a new device before its pairing sheet.
+    @State private var addingDevice = false
+    /// The user opened the companion: a sheet under 1000 points, a third pane from 1000. Only
+    /// explicit user actions set this, so it never opens itself and a resize keeps it as it was.
     @State private var companionSheet = false
+    /// The companion's panel, draft, reading position and browser, kept when it moves between
+    /// the sheet and the third pane at 1000 points.
+    @State private var companionSurface = CompanionSurfaceState()
     @State private var companionDetent: PresentationDetent = .medium
     @State private var companionSettings = false
-    /// The New companion sheet, from the Companions row, Home's card or their "+".
+    /// The New companion sheet.
     @State private var companionCreating = false
-    /// A companion entry point tapped in the phone drawer: shown once the drawer has closed.
-    @State private var companionAfterDrawer: CompanionAfterDrawer?
-    @AppStorage(CompanionLookPrefs.showEntryPointsKey) private var showCompanionShortcuts = CompanionLookPrefs.showEntryPointsDefault
+    /// Devices was asked for from the companion sheet: shown once that sheet has closed.
+    @State private var devicesAfterCompanion = false
     /// Companion settings open on the Live voice keys (a Live error's repair).
     @State private var companionSettingsLive = false
-    /// The Live call bar's captions and full view, shared with the Companion sheet.
+    /// The Live call bar's captions and full view, shared with the companion sheet.
     @State private var livePill = LivePillState()
-    /// The software keyboard is up: the floating bubble steps aside.
-    @State private var keyboardUp = false
+
+    private var filterBinding: Binding<ChatListFilter> {
+        Binding(get: { ChatListFilter(stored: filterDevice, workspaceHost: filterWorkspaceHost, workspaceID: filterWorkspaceID) },
+                set: { value in
+                    filterDevice = value.device ?? ""
+                    filterWorkspaceHost = value.workspace?.host ?? ""
+                    filterWorkspaceID = value.workspace?.workspace ?? ""
+                })
+    }
+
+    private var screenActions: BrowseActions {
+        BrowseActions(hosts: { devicesSheet = true }, pair: { pairDevice() })
+    }
 
     @ViewBuilder private var shell: some View {
-        let actions = BrowseActions(hosts: { tab = .hosts }, pair: {
-            tab = .hosts
-            hosts.showPairing(hosts.active)
-        })
         GeometryReader { geometry in
             let panes = panesFor(width: geometry.size.width)
             ZStack(alignment: .leading) {
-                Group {
-                    if tab == .hosts { HostsScreen(model: hosts) { tab = .home; path = [] } }
-                    else if tab == .companions { companionsTab }
-                    else if tab == .settings { AppSettings(lock: lock, browse: browse, push: push, embedded: true) }
-                    else {
-                        BrowseStack(model: browse, actions: actions, path: $path) {
-                            if tab == .home { HomeScreen(model: browse, actions: actions) }
-                            else { WorkspacesScreen(model: browse, actions: actions) }
-                        }
-                    }
-                }.allowsHitTesting(!drawer).accessibilityHidden(drawer)
-                .environment(\.companionEntry, companionEntry(dockShown: (panes.tier.docked && panes.showsChats) || panes.mossVisible))
-                .environment(\.companionBubbleShown, floatingBubble(docked: panes.tier.docked))
-                .padding(.leading, panes.contentLeading).padding(.trailing, panes.contentTrailing)
-                // I12-10: a hidden sidebar leaves the tree entirely (no disabled controls for VoiceOver).
-                if panes.tier.docked && panes.showsChats {
-                    workspaceDrawer(permanent: true, width: panes.sidebar)
+                ContentStack(browse: browse, actions: screenActions, path: $path) { stackRoot(docked: panes.tier.docked) }
+                    .padding(.leading, panes.contentLeading).padding(.trailing, panes.contentTrailing)
+                // I12-10: a hidden list column leaves the tree entirely (no disabled controls for VoiceOver).
+                if panes.showsChats {
+                    chatList(column: true)
                         .frame(width: panes.sidebar)
                         .overlay(alignment: .trailing) { Rectangle().fill(VerdeTheme.border).frame(width: 1) }
                         // Typing in the composer shouldn't squeeze the list beside it.
                         .ignoresSafeArea(.keyboard, edges: .bottom)
                         .transition(.move(edge: .leading))
                 }
-                if panes.mossOverlay {
-                    // I12-1: too narrow to sit beside the content, Moss owns the screen: a scrim, then Moss.
-                    Color.black.opacity(0.4).ignoresSafeArea().onTapGesture { companionSheet = false }
-                        .accessibilityLabel("Close companion").accessibilityAddTraits(.isButton)
-                }
-                if panes.mossMounted {
-                    CompanionPane(name: companion.active?.name ?? "Companion", inSlot: panes.mossInSlot,
-                                  showChats: { chatsPeek = true }, close: { companionSheet = false }) {
-                        companionScreen(docked: true)
+                if panes.mossVisible {
+                    CompanionPane(name: companion.active?.name ?? "Companion", close: { companionSheet = false }) {
+                        companionScreen(pane: true)
                     }
                     .frame(width: panes.mossWidth)
                     .overlay(alignment: .leading) { Rectangle().fill(VerdeTheme.border).frame(width: 1) }
                     .offset(x: panes.mossLeading)
-                    .adaptivePaneHidden(!panes.mossVisible)
                 }
                 if companion.available {
-                    CompanionBubbleLayer(model: companion, voice: companionVoice, live: live, sheetOpen: companionSheet, visible: floatingBubble(docked: panes.tier.docked),
-                                         docked: panes.tier.docked, open: { companionSheet = true }, settings: { companionSettings = true })
+                    // Keeps the companion polled and hosts its sheets; the floating bubble itself is
+                    // gone (the list header's avatar is the one entry).
+                    CompanionBubbleLayer(model: companion, voice: companionVoice, live: live, sheetOpen: companionSheet, visible: false,
+                                         docked: true, open: { companionSheet = true }, settings: { companionSettings = true })
                         .zIndex(3)
-                        .accessibleSheet(isPresented: Binding(get: { companionSheet && !AdaptiveTier(width: windowWidth).docked },
-                                                    // Growing past the threshold hands Moss to the pane; only a dismissal closes it.
-                                                    set: { if !$0 && !AdaptiveTier(width: windowWidth).docked { companionSheet = false } })) {
-                            companionScreen(docked: false)
+                        .accessibleSheet(isPresented: Binding(get: { companionSheet && !AdaptiveTier(width: windowWidth).companionPane },
+                                                    // Growing past 1000 hands the companion to the pane; only a dismissal closes it.
+                                                    set: { if !$0 && !AdaptiveTier(width: windowWidth).companionPane { companionSheet = false } }),
+                                         onDismiss: {
+                                             if devicesAfterCompanion { devicesAfterCompanion = false; devicesSheet = true }
+                                         }) {
+                            companionScreen(pane: false)
                             // The setup card and accessible composer cannot share a medium sheet.
                             // Keep it large while the card is visible, including after a drag down.
                             .presentationDetents(companionNeedsLargeSheet ? [.large] : [.medium, .large],
@@ -184,47 +175,51 @@ struct RootView: View {
                         }
                 }
             }
-            .animation(reducedMotion || appearance.reducedMotion ? nil : .easeOut(duration: 0.2), value: drawer)
             .animation(reducedMotion || appearance.reducedMotion ? nil : .easeOut(duration: 0.2), value: sidebarCollapsed)
-            .animation(reducedMotion || appearance.reducedMotion ? nil : .easeOut(duration: 0.2), value: chatsPeek)
             .animation(reducedMotion || appearance.reducedMotion ? nil : .easeOut(duration: 0.2), value: companionSheet)
             .environment(\.agentsPanelVisibility, { agentsPanelVisible = $0 })
-            .environment(\.openWorkspaceDrawer, {
-                if currentPanes.tier.docked {
-                    sidebarCollapsed = false
-                    // The sidebar wins when both can't fit beside the chat: Moss closes.
-                    if currentPanes.sidebarYieldsToMoss { companionSheet = false }
-                } else { drawer = true }
-            })
+            .environment(\.openWorkspaceDrawer, { sidebarCollapsed = false })
             .environment(\.companionLauncher, companionLauncher)
-            .environment(\.adaptive, AdaptiveContext(tier: panes.tier, slotVisible: panes.contentLeading > 0,
+            .environment(\.companionEntry, companionEntry)
+            .environment(\.adaptive, AdaptiveContext(tier: panes.tier, slotVisible: panes.showsChats,
                                                      contentWidth: geometry.size.width - panes.contentLeading - panes.contentTrailing))
             .onChange(of: geometry.size.width, initial: true) { _, width in windowWidth = width }
-            .onChange(of: panes.tier.docked) { _, docked in if docked { drawer = false } }
             .onChange(of: companionSettings) { _, open in if !open { companionSettingsLive = false } }
             .onChange(of: companionSheet) { _, open in
-                if !open { chatsPeek = false }
-                // A Live error shown in the Companion goes away with it.
+                // A Live error shown in the companion goes away with it.
                 if !open && live.failure != nil { live.dismissFailure() }
             }
-            .onChange(of: browse.hostID) { workspaceScope = nil }
             // The active companion's chat keeps streaming beside whatever chat has focus (`chat_watch`).
             .onChange(of: companionWatchKey, initial: true) { _, _ in Task { await companion.updateWatch() } }
-            // The tab went away (shortcuts off, or a host without companions): back to Home.
-            .onChange(of: companionTabShown) { _, shown in if !shown && tab == .companions { tab = .home } }
-            // The companion's own chats stay out of Home, the drawer and History only once the core
-            // holds the roster; read it as soon as the host is ready, not only when the bubble polls
-            // (a hidden bubble never polls, and the first poll can come seconds after launch).
+            // The companion's own chats stay out of the list and History only once the core holds the
+            // roster; read it as soon as the host is ready, not only when the companion polls.
             .task(id: rosterKey) {
                 if browse.state.host?.phase == "ready" { await companion.refresh() }
             }
-            .onChange(of: browse.state.workspaces?.items.map(\.workspace_id)) { _, ids in
-                if let scope = workspaceScope, let ids, !ids.contains(scope) { workspaceScope = nil }
+            // A removed device resets the filter to All and drops its routes (no stale screens).
+            .onChange(of: hostIDs) { _, ids in hostsChanged(ids) }
+            // A scoped workspace its device no longer lists resets the scope.
+            .onChange(of: scopeMissing) { _, missing in
+                if missing { filterWorkspaceHost = ""; filterWorkspaceID = "" }
             }
             .background(VerdeTheme.background.ignoresSafeArea())
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboardUp = true }
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in keyboardUp = false }
         }
+    }
+
+    /// The stack's root: the chat list under 700 points, an empty "pick a chat" beside the list column.
+    @ViewBuilder private func stackRoot(docked: Bool) -> some View {
+        if docked {
+            EmptyContent()
+        } else {
+            chatList(column: false).toolbar(.hidden, for: .navigationBar)
+        }
+    }
+
+    private func chatList(column: Bool) -> some View {
+        ChatListView(browse: browse, filter: filterBinding, query: $listQuery, searching: $listSearching, selected: path.first,
+                     actions: ChatListActions(open: { openRoute($0) }, settings: { settings = true },
+                                              manageDevices: { devicesSheet = true }, pair: { pairDevice() },
+                                              hideList: column ? { sidebarCollapsed = true } : nil))
     }
 
     /// Re-reads the companion roster when the host or its phase changes (kept out of the body so the
@@ -235,34 +230,53 @@ struct RootView: View {
         return host + "/" + phase
     }
 
-    /// The floating bubble: only on the top-level lists, never over the keyboard.
-    private func floatingBubble(docked: Bool) -> Bool {
-        companion.available && bubbleVisible && !docked && !keyboardUp && floatingBubbleAllowed(tab: tab, pathDepth: path.count)
+    private var hostIDs: [String] { hosts.catalog.hosts.map(\.id) }
+
+    private var scopeMissing: Bool {
+        guard !filterWorkspaceHost.isEmpty, !filterWorkspaceID.isEmpty else { return false }
+        let state = browse.pinned(filterWorkspaceHost).state
+        guard state.hasSynced, let items = state.workspaces?.items else { return false }
+        return !items.contains { $0.workspace_id == filterWorkspaceID }
     }
 
-    /// Pushed screens dock the companion in their top bar (wide windows dock it in the sidebar).
-    /// I12-11: one companion entry per layout: the sidebar's dock while it shows, else the header avatar.
-    /// The Companions row, Home's create card and their "+": open the sheet (or pane), or New companion.
-    /// From the phone drawer they wait for it to close, as Settings does.
+    private func hostsChanged(_ ids: [String]) {
+        guard !hosts.loading else { return }
+        if !filterDevice.isEmpty && !ids.contains(filterDevice) { filterDevice = "" }
+        if !filterWorkspaceHost.isEmpty && !ids.contains(filterWorkspaceHost) { filterWorkspaceHost = ""; filterWorkspaceID = "" }
+        if let gone = path.firstIndex(where: { !ids.contains($0.host) }) { path = Array(path.prefix(gone)) }
+    }
+
+    /// "Pair a device…": the slot still waiting for its pairing, else a new named device.
+    private func pairDevice() {
+        if let waiting = hosts.rows.first(where: { ["unpaired", "signed_out"].contains($0.view?.auth_state ?? "") }) {
+            hosts.showPairing(waiting.saved.id)
+        } else {
+            addingDevice = true
+        }
+    }
+
+    /// The companion's entry points (the first-companion button and creation).
     private var companionLauncher: CompanionLauncher? {
         guard companion.available else { return nil }
-        return CompanionLauncher(model: companion, open: {
-            if drawer { companionAfterDrawer = .open; drawer = false } else { companionSheet = true; chatsPeek = false }
-        }, create: {
-            if drawer { companionAfterDrawer = .create; drawer = false } else { companionCreating = true }
-        })
+        return CompanionLauncher(model: companion, open: { openCompanion() }, create: { companionCreating = true })
     }
 
-    private func companionEntry(dockShown: Bool) -> CompanionHeaderEntry? {
-        guard companion.available, !dockShown else { return nil }
+    /// The list header's avatar (and, under 700 points, the pushed screens' bars).
+    private var companionEntry: CompanionHeaderEntry? {
+        guard companion.available else { return nil }
         return CompanionHeaderEntry(model: companion, voice: companionVoice, live: live,
-                              open: { companionSheet = true }, settings: { companionSettings = true })
+                                    open: { openCompanion() }, settings: { companionSettings = true })
+    }
+
+    /// The avatar opens the companion; beside the content (1000 points and up) it toggles the pane.
+    private func openCompanion() {
+        if currentPanes.tier.companionPane { companionSheet.toggle() } else { companionSheet = true }
     }
 
     private func panesFor(width: CGFloat) -> AdaptivePanes {
-        AdaptivePanes(width: width, sidebarCollapsed: sidebarCollapsed || agentsPanelVisible, mossOpen: companionSheet && companion.available, chatsPeek: chatsPeek,
+        AdaptivePanes(width: width, sidebarCollapsed: sidebarCollapsed || agentsPanelVisible, mossOpen: companionSheet && companion.available,
                       sidebarWidth: adaptiveSidebarWidth(dynamicTypeSize, window: width),
-                      // Moss's header and chips need more room at the accessibility sizes.
+                      // The companion's header and chips need more room at the accessibility sizes.
                       mossPaneWidth: dynamicTypeSize.isAccessibilitySize ? 400 : AdaptivePanes.mossPaneWidth)
     }
     private var currentPanes: AdaptivePanes { panesFor(width: windowWidth) }
@@ -271,112 +285,36 @@ struct RootView: View {
         dynamicTypeSize >= .xxLarge && !live.active && live.failure != nil && live.failureNeedsSetup
     }
 
-    /// The overlay drawer on narrow windows, the permanent sidebar on wide ones.
-    /// R2.3: the Companions tab (cards and the full companion screen). Chats open in the browse stack.
-    private var companionsTab: some View {
-        CompanionsTabScreen(model: companion, browse: browse, voice: companionVoice, live: live, open: { route in
-            tab = .home
-            openRoute(route)
-        }, settings: { companionSettings = true }, create: { companionCreating = true }, onHosts: { tab = .hosts },
-        request: $companionRequest)
-    }
-
     /// Changes when the companion chat to keep live changes (kept out of the body for the type checker).
     private var companionWatchKey: String {
         guard let target = companion.watchTarget else { return "" }
         return [target.host, target.workspace, target.thread].joined(separator: "/")
     }
 
-    /// The tab shows while the host serves companions and "Show Companions shortcuts" is on.
-    private var companionTabShown: Bool {
-        companionEntryVisibility(showShortcuts: showCompanionShortcuts, available: companion.available,
-                                 companionCount: companion.list?.companions.count).tab
+    /// The companion runs on the main (selected) host; its routes open there.
+    private func openCompanionRoute(_ route: BrowseRoute, pane: Bool) {
+        guard let host = hosts.active else { return }
+        if !pane { companionSheet = false }
+        openRoute(HostRoute(host: host, route: route))
     }
 
-    private func workspaceDrawer(permanent: Bool, width: CGFloat) -> some View {
-        WorkspaceDrawer(browse: browse, selected: path.last, tab: tab, scope: $workspaceScope, close: {
-            drawer = false
-            if permanent { if chatsPeek { chatsPeek = false } else { sidebarCollapsed = true } }
-        }, open: { route in
-            if !tab.showsBrowse { tab = .home }
-            openRoute(route)
-            drawer = false
-        }, root: { next in tab = next; path = []; drawer = false }, settings: {
-            // I11-6: beside a permanent sidebar Settings opens in the content pane like the other tabs.
-            if permanent { tab = .settings; path = [] } else { settingsAfterDrawer = true }
-            drawer = false
-        },
-        permanent: permanent, dock: permanent && companion.available ? AnyView(companionDock) : nil, width: width)
-        .environment(\.companionLauncher, companionLauncher)
-    }
-
-    /// Keep the custom drawer in a native modal layer, so UIKit navigation wrappers
-    /// behind it are excluded from accessibility along with the SwiftUI content.
-    private var phoneDrawer: some View {
-        GeometryReader { geometry in
-            ZStack(alignment: .leading) {
-                Color.black.opacity(0.5).ignoresSafeArea()
-                    .onTapGesture { drawer = false }
-                    .accessibilityLabel("Close workspace drawer").accessibilityAddTraits(.isButton)
-                workspaceDrawer(permanent: false, width: min(380, geometry.size.width * 0.92))
-                    .frame(width: min(380, geometry.size.width * 0.92))
-                    // Cancel button tracking once a horizontal drag is underway, so releasing
-                    // a swipe over a chat cannot also activate its row. Vertical drags scroll.
-                    .disabled(drawerSwiping)
-                    .simultaneousGesture(DragGesture(minimumDistance: 20).updating($drawerSwiping) { gesture, swiping, _ in
-                        swiping = gesture.translation.width < -20 && abs(gesture.translation.width) > abs(gesture.translation.height) * 1.5
-                    }.onEnded { gesture in
-                        if gesture.translation.width < -60 && abs(gesture.translation.width) > abs(gesture.translation.height) * 1.5 {
-                            drawer = false
-                        }
-                    })
-            }
-        }
-        .presentationBackground(.clear)
-        .preferredColorScheme(appearance.resolvedScheme)
-    }
-
-    private var companionDock: some View {
-        CompanionDock(model: companion, voice: companionVoice, live: live, open: companionSheet, toggle: {
-            // The row opens the shown (active) companion's full-screen chat, as Companions > name does,
-            // through the same request a companion notification uses (no stacked screens).
-            if let id = companion.active?.id {
-                companionSheet = false
-                companionSettings = false
-                drawer = false
-                tab = .companions
-                companionRequest = id
-                return
-            }
-            // No companion yet: Moss explains loading or offers to create one.
-            if companionSheet && AdaptiveTier(width: windowWidth).docked { companionSheet = false }
-            else { companionSheet = true; chatsPeek = false }
-        }, reveal: {
-            companionSheet = true
-            chatsPeek = false
-        }, settings: { companionSettings = true })
-    }
-
-    /// In a sheet, opening a chat closes Moss so the chat can be seen; beside the chat Moss stays.
-    private func companionScreen(docked: Bool) -> some View {
+    /// In a sheet, opening a chat closes the companion so the chat can be seen; as a pane it stays.
+    private func companionScreen(pane: Bool) -> some View {
         CompanionSheet(model: companion, browse: browse, voice: companionVoice, live: live, pill: livePill, open: { route in
-            if !docked { companionSheet = false }
-            if !tab.showsBrowse { tab = .home }
-            drawer = false
-            openRoute(route)
+            openCompanionRoute(route, pane: pane)
         }, showHome: {
-            if !docked { companionSheet = false }
-            drawer = false
-            tab = .home
+            if !pane { companionSheet = false }
             path = []
         }, onHosts: {
-            if !docked { companionSheet = false }
-            tab = .hosts
+            if pane { devicesSheet = true } else { devicesAfterCompanion = true; companionSheet = false }
+        }, surface: companionSurface, openOnDevice: { route in
+            if !pane { companionSheet = false }
+            openRoute(route)
         })
     }
 
-    /// Replaces the content beside a permanent sidebar without a push animation; pushes otherwise.
-    private func openRoute(_ route: BrowseRoute) {
+    /// Replaces the content beside the list column without a push animation; pushes otherwise.
+    private func openRoute(_ route: HostRoute) {
         guard currentPanes.tier.docked else {
             path = adaptivePath(path, opening: route, docked: false)
             return
@@ -399,19 +337,14 @@ struct RootView: View {
         .background(SecurityShield(lock: lock, covered: lock.covered).frame(width: 0, height: 0))
         .background(LiveCallBar(live: live, companion: companion, pill: livePill, call: live.active || (live.failure != nil && !companionSheet), covered: lock.covered,
                                 prepare: prepareLiveTarget, present: presentLiveTarget).frame(width: 0, height: 0))
-        .accessibleFullScreenCover(isPresented: $drawer, onDismiss: {
-            if settingsAfterDrawer { settingsAfterDrawer = false; settings = true }
-            switch companionAfterDrawer {
-            case .open?: companionSheet = true; chatsPeek = false
-            case .create?: companionCreating = true
-            case nil: break
-            }
-            companionAfterDrawer = nil
-        }) { phoneDrawer }
         .accessibleSheet(isPresented: $settings) { AppSettings(lock: lock, browse: browse, push: push) }
+        .accessibleSheet(isPresented: $devicesSheet) {
+            HostsScreen(model: hosts, onDone: { devicesSheet = false }).preferredColorScheme(appearance.resolvedScheme)
+        }
         .accessibleSheet(isPresented: $companionCreating) {
             CompanionCreateSheet(model: companion, browse: browse).preferredColorScheme(appearance.resolvedScheme)
         }
+        .modifier(AddHostAlert(model: hosts, isPresented: $addingDevice))
     }
 
     private var themeRefreshKey: String {
@@ -441,12 +374,13 @@ struct RootView: View {
             Task { await push.refresh() }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in lock.inactive = true }
+        // The companion and its Live call belong to the main host. Routes carry their own host, so
+        // switching it leaves the open chat and the list's filter alone.
         .onChange(of: hosts.active) { _, _ in
             live.end()
-            // Routes belong to the previous host's projections.
-            path = routeAfterSwitch.map { [$0] } ?? []
-            routeAfterSwitch = nil
-            drawer = false
+            // The main device's companions are a different set.
+            companionSurface.browserPath = []
+            companionSurface.panel = nil
         }
         .onChange(of: live.active) { _, active in
             if !active { livePill.expanded = false }
@@ -477,35 +411,24 @@ struct RootView: View {
     private var visibleThreads: [String] {
         let panes = currentPanes
         var keys: [String] = []
-        // The Companion sheet shows the companion's own chat, over the main one; its pane sits beside it.
+        // The companion sheet shows the companion's own chat, over the main one; its pane sits beside it.
         if companionSheet {
-            if !panes.tier.docked || panes.mossVisible, let key = companion.visibleKey() { keys.append(key) }
-            if !panes.tier.docked { return keys }
+            if let key = companion.visibleKey() { keys.append(key) }
+            if !panes.tier.companionPane { return keys }
         }
-        guard tab.showsBrowse, !drawer, !settings, let host = hosts.active,
-              case .thread(let workspace, let thread)? = path.last else { return keys }
-        keys.append([host, workspace, thread].joined(separator: "/"))
+        guard !settings, !devicesSheet, let top = path.last, case .thread(let workspace, let thread) = top.route else { return keys }
+        keys.append([top.host, workspace, thread].joined(separator: "/"))
         return keys
-    }
-
-    /// The bubble stays out of the drawer and off the companion's own chat screen.
-    private var bubbleVisible: Bool {
-        guard !drawer, !settings, !companionSettings else { return false }
-        if let conversation = companion.conversation, tab.showsBrowse,
-           case .thread(let workspace, let thread)? = path.last,
-           workspace == conversation.workspace, thread == conversation.thread { return false }
-        return true
     }
 
     /// The call bar's full view or voice settings: closes the app's own sheets over where it opens
     /// (the bar then waits for them to go) and reports what it opens over.
     private func prepareLiveTarget(_ target: LiveBarTarget) -> LiveBarBase {
         if target == .fullView { livePill.expanded = true }
-        drawer = false
-        if companionSheet && currentPanes.tier.docked {
+        if companionSheet && currentPanes.mossVisible {
             // The pane is part of the app's main content, so everything over the app closes.
-            chatsPeek = false
             settings = false
+            devicesSheet = false
             companionSettings = false
             if hosts.pairing != nil { hosts.showPairing(nil) }
             livePill.closeSheetChildren()
@@ -517,6 +440,7 @@ struct RootView: View {
         }
         if target == .voiceSettings && companionSettings { return .handled }
         settings = false
+        devicesSheet = false
         companionSettings = false
         if hosts.pairing != nil { hosts.showPairing(nil) }
         return .app
@@ -531,44 +455,36 @@ struct RootView: View {
         }
     }
 
-    /// A tapped notification or action: switch to its host and open the chat, handing any
-    /// approval or reply to the chat screen.
+    /// A tapped notification or action opens its chat on the host that sent it (the route carries
+    /// the host, so nothing switches), handing any approval or reply to the chat screen. Back then
+    /// returns to the list with its filters unchanged.
     private func openNotification() {
         guard !hosts.loading, inbox.pending != nil, let target = inbox.take(), hosts.row(target.hostID) != nil else { return }
+        settings = false
+        devicesSheet = false
+        companionSettings = false
         // R9.4: shown as a companion (its own turn, or a crew chat reporting to it), so the tap
-        // opens that companion's chat in the Companions tab, never the crew child thread.
+        // opens that companion, never the crew child thread. Companions run on the main host.
         if let companionID = target.opensCompanion {
-            settings = false
-            drawer = false
-            if !currentPanes.tier.docked { companionSheet = false }
-            companionSettings = false
-            tab = .companions
-            companionRequest = companionID
-            if hosts.active != target.hostID { routeAfterSwitch = nil; _ = hosts.select(target.hostID) }
+            if hosts.active != target.hostID { _ = hosts.select(target.hostID) }
+            Task { await companion.select(companionID) }
+            companionSheet = true
             return
         }
-        var route: BrowseRoute?
-        if let workspace = target.workspaceID, let thread = target.threadID {
-            route = .thread(workspace: workspace, thread: thread)
-            switch target.action {
-            case .approve: ApprovalHandoff.put(host: target.hostID, workspace: workspace, thread: thread, .init(decision: .approve, turnID: target.turnID))
-            case .deny: ApprovalHandoff.put(host: target.hostID, workspace: workspace, thread: thread, .init(decision: .deny, turnID: target.turnID))
-            case .reply(let text): PromptHandoff.put(host: target.hostID, workspace: workspace, thread: thread, text: text)
-            case .open: break
-            }
+        guard let workspace = target.workspaceID, let thread = target.threadID else { return }
+        switch target.action {
+        case .approve: ApprovalHandoff.put(host: target.hostID, workspace: workspace, thread: thread, .init(decision: .approve, turnID: target.turnID))
+        case .deny: ApprovalHandoff.put(host: target.hostID, workspace: workspace, thread: thread, .init(decision: .deny, turnID: target.turnID))
+        case .reply(let text): PromptHandoff.put(host: target.hostID, workspace: workspace, thread: thread, text: text)
+        case .open: break
         }
-        settings = false
-        drawer = false
-        // Moss beside the chat doesn't cover it, so it stays as the user left it.
-        if !currentPanes.tier.docked { companionSheet = false }
-        companionSettings = false
-        if !tab.showsBrowse { tab = .home }
-        if hosts.active != target.hostID {
-            routeAfterSwitch = route
-            if !hosts.select(target.hostID) { routeAfterSwitch = nil }
-        } else if let route {
-            if path.last != route { path = [route] }
+        // The companion beside the chat doesn't cover it, so it stays as the user left it.
+        if !currentPanes.tier.companionPane { companionSheet = false }
+        let route = HostRoute(host: target.hostID, route: .thread(workspace: workspace, thread: thread))
+        if path.last == route {
             NotificationCenter.default.post(name: .verdeChatHandoff, object: nil)
+        } else {
+            path = [route]
         }
     }
 
@@ -590,7 +506,8 @@ struct RootView: View {
         .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { activity in
             if let url = activity.webpageURL { hosts.open(url: url) }
         }
-        .accessibleSheet(item: Binding(get: { hosts.pairing.map(PairingSheet.init) },
+        // Settings and Devices show the pairing sheet over themselves.
+        .accessibleSheet(item: Binding(get: { settings || devicesSheet ? nil : hosts.pairing.map(PairingSheet.init) },
                              set: { hosts.showPairing($0?.id) })) { sheet in
             if let session = hosts.session(sheet.id) {
                 PairingView(model: session) { hosts.showPairing(nil) }
@@ -656,6 +573,3 @@ final class GraceBackgroundTask {
         task = .invalid
     }
 }
-
-/// What a companion entry point tapped in the phone drawer opens once the drawer is gone.
-enum CompanionAfterDrawer: Equatable { case open, create }

@@ -2,10 +2,11 @@ import XCTest
 @testable import VerdeApp
 
 final class AdaptiveLayoutTests: XCTestCase {
-    private func panes(_ width: CGFloat, collapsed: Bool = false, moss: Bool = false, peek: Bool = false) -> AdaptivePanes {
-        AdaptivePanes(width: width, sidebarCollapsed: collapsed, mossOpen: moss, chatsPeek: peek)
+    private func panes(_ width: CGFloat, collapsed: Bool = false, moss: Bool = false) -> AdaptivePanes {
+        AdaptivePanes(width: width, sidebarCollapsed: collapsed, mossOpen: moss)
     }
 
+    /// The same window-width breakpoints as Android's AdaptiveLayout: 600, 700, 1000.
     func testWidthThresholds() {
         XCTAssertEqual(AdaptiveTier(width: 0), .phone)
         XCTAssertEqual(AdaptiveTier(width: 430), .phone)
@@ -13,8 +14,8 @@ final class AdaptiveLayoutTests: XCTestCase {
         XCTAssertEqual(AdaptiveTier(width: 600), .single)
         XCTAssertEqual(AdaptiveTier(width: 699.5), .single)
         XCTAssertEqual(AdaptiveTier(width: 700), .split)
-        XCTAssertEqual(AdaptiveTier(width: 1019.5), .split)
-        XCTAssertEqual(AdaptiveTier(width: 1020), .triple)
+        XCTAssertEqual(AdaptiveTier(width: 999.5), .split)
+        XCTAssertEqual(AdaptiveTier(width: 1000), .triple)
         XCTAssertEqual(AdaptiveTier(width: 1400), .triple)
     }
 
@@ -24,23 +25,25 @@ final class AdaptiveLayoutTests: XCTestCase {
         XCTAssertTrue(AdaptiveTier.single.wide)
         XCTAssertFalse(AdaptiveTier.single.docked)
         XCTAssertTrue(AdaptiveTier.split.docked)
+        XCTAssertFalse(AdaptiveTier.split.companionPane, "Under 1000 the companion is a sheet")
         XCTAssertTrue(AdaptiveTier.triple.docked)
+        XCTAssertTrue(AdaptiveTier.triple.companionPane)
     }
 
-    /// Below 700 nothing moves: the content fills the window and the sheet and drawer stay in charge.
-    func testNarrowWindowsHaveNoPanesEvenWithMossOpen() {
+    /// Below 700 nothing moves: the content (the list, then what it opens) fills the window.
+    func testNarrowWindowsHaveNoPanesEvenWithTheCompanionOpen() {
         for width: CGFloat in [320, 430, 599, 600, 699] {
             for moss in [false, true] {
                 let layout = panes(width, moss: moss)
                 XCTAssertFalse(layout.showsChats)
-                XCTAssertFalse(layout.mossMounted)
+                XCTAssertFalse(layout.mossVisible)
                 XCTAssertEqual(layout.contentLeading, 0)
                 XCTAssertEqual(layout.contentTrailing, 0)
             }
         }
     }
 
-    func testPermanentSidebarAndCollapse() {
+    func testListColumnAndCollapse() {
         let open = panes(800)
         XCTAssertTrue(open.showsChats)
         XCTAssertEqual(open.contentLeading, AdaptivePanes.sidebarWidth)
@@ -49,44 +52,50 @@ final class AdaptiveLayoutTests: XCTestCase {
         XCTAssertEqual(hidden.contentLeading, 0, "Diffs and terminals get the full width")
     }
 
-    /// The product rule: without an explicit open, Moss gets no pane and no reserved space at any width.
-    func testMossNeverOpensItselfOrReservesSpace() {
+    /// The product rule: without an explicit open, the companion gets no pane and no reserved space.
+    func testCompanionNeverOpensItselfOrReservesSpace() {
         for width in stride(from: CGFloat(320), through: 1600, by: 20) {
             for collapsed in [false, true] {
-                for peek in [false, true] {
-                    let layout = panes(width, collapsed: collapsed, moss: false, peek: peek)
-                    XCTAssertFalse(layout.mossMounted, "width \(width)")
-                    XCTAssertFalse(layout.mossVisible, "width \(width)")
-                    XCTAssertFalse(layout.mossInSlot, "width \(width)")
-                    XCTAssertEqual(layout.contentTrailing, 0, "width \(width)")
-                    XCTAssertEqual(layout.showsChats, layout.tier.docked && !collapsed, "width \(width)")
-                }
+                let layout = panes(width, collapsed: collapsed, moss: false)
+                XCTAssertFalse(layout.mossVisible, "width \(width)")
+                XCTAssertEqual(layout.contentTrailing, 0, "width \(width)")
+                XCTAssertEqual(layout.showsChats, layout.tier.docked && !collapsed, "width \(width)")
             }
         }
     }
 
-    /// I12-1: Moss beside the content whenever the content keeps 420 points; the sidebar yields
-    /// first; only a window too narrow for that gets a dimmed overlay.
-    func testMossSitsBesideTheContentAndTheSidebarYieldsFirst() {
-        let portrait = panes(834, moss: true)
-        XCTAssertFalse(portrait.mossOverlay)
-        XCTAssertFalse(portrait.showsChats, "834 - 300 can't hold 360 + 420: the sidebar steps aside")
-        XCTAssertTrue(portrait.sidebarYieldsToMoss)
-        XCTAssertEqual(portrait.contentLeading, 0)
-        XCTAssertEqual(portrait.contentTrailing, 360)
-        XCTAssertEqual(portrait.mossLeading, 834 - 360)
-        let landscape = panes(1210, moss: true)
-        XCTAssertTrue(landscape.showsChats)
-        XCTAssertFalse(landscape.mossOverlay)
-        XCTAssertEqual(landscape.contentLeading, 300)
-        XCTAssertEqual(landscape.contentTrailing, 360)
-        let narrow = panes(720, moss: true)
-        XCTAssertTrue(narrow.mossOverlay, "720 can't hold 360 + 420: a dimmed overlay")
-        XCTAssertEqual(narrow.contentTrailing, 0)
-        XCTAssertEqual(panes(834).showsChats, true, "Closing Moss brings the sidebar back")
-        let hidden = panes(834, collapsed: true, moss: true)
-        XCTAssertFalse(hidden.sidebarYieldsToMoss)
-        XCTAssertFalse(hidden.mossOverlay)
+    /// 700–999: the companion is a sheet, so the list column never yields to it (Gemini #7).
+    func testCompanionIsASheetBelowTheThirdPaneBreakpoint() {
+        for width: CGFloat in [700, 834, 999] {
+            let layout = panes(width, moss: true)
+            XCTAssertFalse(layout.mossVisible, "width \(width)")
+            XCTAssertTrue(layout.showsChats, "width \(width)")
+            XCTAssertEqual(layout.contentTrailing, 0)
+        }
+    }
+
+    /// From 1000 the companion is the third pane beside the list and the content, with no window
+    /// where the tier says three panes but the list hides (the old 1020 vs 1080 conflict).
+    func testThirdPaneFitsBesideTheListFromTheBreakpoint() {
+        for width in stride(from: AdaptiveTier.tripleMinWidth, through: 1600, by: 10) {
+            let layout = panes(width, moss: true)
+            XCTAssertTrue(layout.showsChats, "width \(width)")
+            XCTAssertTrue(layout.mossVisible, "width \(width)")
+            XCTAssertGreaterThanOrEqual(width - layout.contentLeading - layout.contentTrailing, AdaptivePanes.contentMinWidth, "width \(width)")
+            XCTAssertEqual(layout.mossLeading + layout.mossWidth, width, "width \(width)")
+        }
+        let wide = panes(1200, moss: true)
+        XCTAssertEqual(wide.mossWidth, AdaptivePanes.mossPaneWidth)
+        XCTAssertEqual(wide.contentLeading, AdaptivePanes.sidebarWidth)
+        XCTAssertEqual(wide.contentTrailing, AdaptivePanes.mossPaneWidth)
+        XCTAssertLessThanOrEqual(AdaptivePanes.sidebarWidth + AdaptivePanes.mossPaneWidth + AdaptivePanes.contentMinWidth, AdaptiveTier.tripleMinWidth)
+    }
+
+    func testThirdPaneNarrowsBeforeTheContentAtLargeText() {
+        let layout = AdaptivePanes(width: 1000, sidebarCollapsed: false, mossOpen: true, sidebarWidth: 380, mossPaneWidth: 400)
+        XCTAssertTrue(layout.showsChats)
+        XCTAssertEqual(layout.mossWidth, AdaptivePanes.mossMinWidth, "1000 - 380 - 360 = 260, held at the minimum")
+        XCTAssertEqual(layout.contentTrailing, AdaptivePanes.mossMinWidth)
     }
 
     func testListsKeepTheReadableColumn() {
@@ -100,35 +109,16 @@ final class AdaptiveLayoutTests: XCTestCase {
         XCTAssertEqual(adaptiveSidebarWidth(.accessibility3, window: 834), 380)
         XCTAssertEqual(adaptiveSidebarWidth(.accessibility3, window: 700), 322)
         XCTAssertEqual(panes(834).contentLeading, 300)
-        XCTAssertEqual(AdaptivePanes(width: 834, sidebarCollapsed: false, mossOpen: false, chatsPeek: false, sidebarWidth: 380).contentLeading, 380)
+        XCTAssertEqual(AdaptivePanes(width: 834, sidebarCollapsed: false, mossOpen: false, sidebarWidth: 380).contentLeading, 380)
     }
 
-    func testClosingMossReturnsTheSidebar() {
-        XCTAssertEqual(panes(800, moss: false), panes(800))
-        XCTAssertTrue(panes(800, moss: false).showsChats)
-        XCTAssertFalse(panes(800, collapsed: true, moss: false).showsChats, "A sidebar the user hid stays hidden")
+    func testClosingTheCompanionKeepsTheList() {
+        XCTAssertEqual(panes(1200, moss: false), panes(1200))
+        XCTAssertTrue(panes(1200, moss: false).showsChats)
+        XCTAssertFalse(panes(800, collapsed: true, moss: false).showsChats, "A list the user hid stays hidden")
     }
 
-    func testMossGetsAThirdPaneAtWideWidths() {
-        let layout = panes(1200, moss: true)
-        XCTAssertTrue(layout.showsChats)
-        XCTAssertTrue(layout.mossVisible)
-        XCTAssertFalse(layout.mossInSlot)
-        XCTAssertEqual(layout.mossWidth, AdaptivePanes.mossPaneWidth)
-        XCTAssertEqual(layout.mossLeading, 1200 - AdaptivePanes.mossPaneWidth)
-        XCTAssertEqual(layout.contentLeading, AdaptivePanes.sidebarWidth)
-        XCTAssertEqual(layout.contentTrailing, AdaptivePanes.mossPaneWidth)
-        XCTAssertFalse(layout.mossOverlay)
-        XCTAssertGreaterThanOrEqual(AdaptiveTier.tripleMinWidth - AdaptivePanes.sidebarWidth - AdaptivePanes.mossPaneWidth, 360, "Content stays usable at the threshold")
-    }
-
-    func testThirdPaneIgnoresAPeekLeftOverFromTheSlot() {
-        let layout = panes(1200, moss: true, peek: true)
-        XCTAssertTrue(layout.mossVisible)
-        XCTAssertTrue(layout.showsChats)
-    }
-
-    func testSidebarOpensReplaceAndDrawerOpensPush() {
+    func testListOpensReplaceBesideItAndPushOnOneStack() {
         let a = BrowseRoute.thread(workspace: "w", thread: "a")
         let b = BrowseRoute.thread(workspace: "w", thread: "b")
         XCTAssertEqual(adaptivePath([a], opening: b, docked: true), [b])

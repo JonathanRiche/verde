@@ -125,27 +125,6 @@ final class ManageTests: XCTestCase {
         var terminal = Pane(id: "p", workspace_id: "w", kind: "terminal", title: "bash")
         terminal.can_stop = true
         XCTAssertTrue(drawerRowActive(thread: nil, pane: terminal))
-        XCTAssertEqual(drawerFooterDestination(tab: .home, route: nil), .home)
-        XCTAssertEqual(drawerFooterDestination(tab: .home, route: .files("w")), .workspaces, "the current screen, as on Android")
-        XCTAssertEqual(drawerFooterDestination(tab: .workspaces, route: .thread(workspace: "w", thread: "t")), .workspaces)
-        XCTAssertEqual(drawerFooterDestination(tab: .hosts, route: .changes("w")), .hosts)
-        XCTAssertEqual(drawerFooterDestination(tab: .settings, route: .changes("w")), .settings)
-    }
-
-    /// The footer marks the current screen's type, the same rule as Android.
-    func testFooterHighlightFollowsTheScreenType() {
-        let workspaces: [BrowseRoute] = [.thread(workspace: "w", thread: "t"), .files("w"), .changes("w"),
-                                         .patch(workspace: "w", root: "r", path: "p"),
-                                         .workspaceFile(workspace: "w", root: "r", path: "p", absolute: ""),
-                                         .terminal(workspace: "w", terminal: "t"), .workspace("w")]
-        for tab in [RootTab.home, .workspaces] {
-            for route in workspaces { XCTAssertEqual(drawerFooterDestination(tab: tab, route: route), .workspaces, "\(route)") }
-            XCTAssertEqual(drawerFooterDestination(tab: tab, route: .history), .home)
-            XCTAssertEqual(drawerFooterDestination(tab: tab, route: .newChat("w")), .home)
-            XCTAssertEqual(drawerFooterDestination(tab: tab, route: nil), tab)
-        }
-        XCTAssertEqual(drawerFooterDestination(tab: .settings, route: nil), .settings)
-        XCTAssertEqual(drawerFooterDestination(tab: .hosts, route: .history), .hosts)
     }
 
     func testNewChatRowsNameTheResolvedDefault() {

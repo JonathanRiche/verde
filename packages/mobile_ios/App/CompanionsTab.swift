@@ -139,6 +139,9 @@ enum CompanionMainTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     /// The sections this build shows (R9 Rules once client_core serves rules).
     static var shown: [CompanionMainTab] { allCases.filter { $0 != .rules || companionRulesSupported } }
+    /// Always-visible tabs; the rest sit under More so the strip fits every width.
+    static let primary: [CompanionMainTab] = [.chat, .needs]
+    static var more: [CompanionMainTab] { shown.filter { !primary.contains($0) } }
     var label: String {
         switch self {
         case .chat: return "Chat"
@@ -167,7 +170,11 @@ struct CompanionsTabScreen: View {
     let onHosts: () -> Void
     /// R9.4: a companion to open (a tapped companion notification); cleared once shown.
     var request: Binding<String?> = .constant(nil)
+    /// Adds Done when shown as a sheet over the companion.
+    var close: (() -> Void)? = nil
     @State private var path: [String] = []
+    /// Keeps the open companion when this browser moves between the sheet and the pane.
+    @Environment(\.companionSurface) private var surface
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -207,6 +214,9 @@ struct CompanionsTabScreen: View {
             .navigationTitle("Companions")
             .modifier(VerdeNavigation())
             .toolbar {
+                if let close {
+                    ToolbarItem(placement: .cancellationAction) { BarButton("Done", bold: true, action: close).keyboardShortcut(.cancelAction) }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(action: settings) { Image(systemName: "gearshape").frame(width: 44, height: 44).contentShape(Rectangle()) }
                         .accessibilityLabel("Companion settings")
@@ -228,6 +238,15 @@ struct CompanionsTabScreen: View {
             path = [id]
             Task { await model.select(id) }
         }
+        // A companion belongs to its host: after a host switch the old one's screen would read
+        // "This companion was removed." (Gemini #8), so go back to the new host's cards.
+        .onChange(of: browse.hostID) { _, _ in path = [] }
+        .onAppear {
+            guard path.isEmpty, let saved = surface?.browserPath, let last = saved.last else { return }
+            path = saved
+            if model.active?.id != last { Task { await model.select(last) } }
+        }
+        .onChange(of: path) { _, value in surface?.browserPath = value }
     }
 }
 
@@ -282,6 +301,8 @@ struct CompanionMainScreen: View {
     let settings: () -> Void
     let onHosts: () -> Void
     @State private var tab = CompanionMainTab.chat
+    /// Keeps the tab when the companion moves between its sheet and pane.
+    @Environment(\.companionSurface) private var surface
     @State private var scopeSheet = false
     @State private var brainSheet = false
     @State private var routinesSheet = false
@@ -307,6 +328,8 @@ struct CompanionMainScreen: View {
         }
         .background(VerdeTheme.background)
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear { if let saved = surface?.tabs[companionID] { tab = saved } }
+        .onChange(of: tab) { _, value in surface?.tabs[companionID] = value }
         .toolbar {
             if let row {
                 ToolbarItem(placement: .principal) {
@@ -415,31 +438,49 @@ struct CompanionMainScreen: View {
         .buttonStyle(.plain)
     }
 
-    /// Chat · Needs you · Activity · Routines · Memory · Rules · Crew; scrolls sideways when narrow.
+    /// Chat · Needs you · More (Activity, Routines, Memory, Rules, Crew, Settings): three tabs that
+    /// fit every width, so nothing clips or hides off the edge.
     private func tabStrip(_ row: CompanionRow, info: CompanionCardInfo) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 4) {
-                ForEach(CompanionMainTab.shown) { item in
-                    let selected = tab == item
+        let moreSelected = CompanionMainTab.more.contains(tab)
+        return HStack(spacing: 4) {
+            ForEach(CompanionMainTab.primary) { item in
+                let count = companionTabCount(item, info: info)
+                Button { tab = item } label: { tabLabel(item.label + count, selected: tab == item) }
+                    .buttonStyle(.plain)
+                    .hoverEffect()
+                    .accessibilityLabel(item.label + (count.isEmpty ? "" : "," + count))
+                    .accessibilityAddTraits(tab == item ? [.isButton, .isSelected] : .isButton)
+            }
+            Menu {
+                ForEach(CompanionMainTab.more) { item in
                     let count = companionTabCount(item, info: info)
                     Button { tab = item } label: {
-                        Text(item.label + count).font(VerdeTheme.ui(13, bold: selected))
-                            .foregroundStyle(selected ? VerdeTheme.text : VerdeTheme.muted)
-                            .padding(.horizontal, 12).padding(.vertical, 6)
-                            .background(selected ? VerdeTheme.mutedPanel : Color.clear, in: Capsule())
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
+                        if tab == item { Label(item.label + count, systemImage: "checkmark") } else { Text(item.label + count) }
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(item.label + (count.isEmpty ? "" : "," + count))
-                    .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
                 }
+                Divider()
+                Button(action: settings) { Label("Settings", systemImage: "slider.horizontal.3") }
+            } label: {
+                tabLabel((moreSelected ? tab.label : "More") + " ▾", selected: moreSelected)
             }
-            .padding(.horizontal, 10)
+            .hoverEffect()
+            .accessibilityLabel(moreSelected ? "More, " + tab.label : "More")
+            .accessibilityAddTraits(moreSelected ? .isSelected : [])
+            Spacer(minLength: 0)
         }
+        .padding(.horizontal, 10)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Sections")
         .accessibilityIdentifier("companion-main-tabs")
+    }
+
+    private func tabLabel(_ text: String, selected: Bool) -> some View {
+        Text(text).font(VerdeTheme.ui(13, bold: selected)).lineLimit(1)
+            .foregroundStyle(selected ? VerdeTheme.text : VerdeTheme.muted)
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .background(selected ? VerdeTheme.mutedPanel : Color.clear, in: Capsule())
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
     }
 
     // MARK: Sections

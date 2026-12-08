@@ -18,9 +18,11 @@ struct BrowseState {
     var hasData: Bool { home != nil || workspaces != nil }
 }
 
-/// Screen state for the selected host only. Projections come from that host's
-/// core (`home` / `workspaces` queries); nothing is merged across hosts and the
-/// daemon is never called directly.
+/// Screen state for one host. The root model follows the selected host (the companion's host);
+/// `pinned(_:)` returns a model fixed to one host, which every route uses so a chat, its Changes,
+/// Files, terminals and composer always talk to the host that owns them. Projections come from
+/// that host's own core (`home` / `workspaces` queries); runtime data is never merged into another
+/// host's core and the daemon is never called directly. The merged chat list only reads these.
 @MainActor @Observable
 final class BrowseModel {
     static let refreshTimeout: TimeInterval = 15
@@ -29,12 +31,16 @@ final class BrowseModel {
     private let cache: ViewCache?
     private let wallClock: () -> Int64
     private let saveInterval: TimeInterval
+    /// Set for a per-host model from `pinned(_:)`; nil for the root model.
+    let pinnedHost: String?
     private(set) var cached: CachedViews?
     private(set) var refreshing = false
     private var cachedFor: String?
     private var lastSave: Date?
     private var savedRevision: String?
     private var pendingSave: Task<Void, Never>?
+    /// Per-host models, created on first use and kept so screens keep their identity.
+    @ObservationIgnored private var children: [String: BrowseModel] = [:]
 
     init(hosts: HostsModel, cache: ViewCache? = nil,
          wallClock: @escaping () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
@@ -43,13 +49,37 @@ final class BrowseModel {
         self.cache = cache
         self.wallClock = wallClock
         self.saveInterval = saveInterval
+        pinnedHost = nil
         hosts.onActiveChange = { [weak self] in self?.activeChanged() }
         hosts.onStoreChange = { [weak self] id in self?.storeChanged(id) }
         activeChanged()
     }
 
-    var hostID: String? { hosts.active }
+    /// A model fixed to `host`; the root model forwards that host's store changes to it.
+    private init(pinned host: String, hosts: HostsModel, cache: ViewCache?, wallClock: @escaping () -> Int64,
+                 saveInterval: TimeInterval) {
+        self.hosts = hosts
+        self.cache = cache
+        self.wallClock = wallClock
+        self.saveInterval = saveInterval
+        pinnedHost = host
+        activeChanged()
+    }
+
+    var hostID: String? { pinnedHost ?? hosts.active }
     var session: PairingModel? { hosts.session(hostID) }
+    /// The host's name on this phone ("SLS"), shown to people as the device.
+    var hostLabel: String? { hostID.flatMap { hosts.row($0)?.saved.label } }
+
+    /// The model for one host's routes and rows. Asking a pinned model for another host goes
+    /// through nothing: only the root model owns children.
+    func pinned(_ host: String) -> BrowseModel {
+        if pinnedHost == host { return self }
+        if let existing = children[host] { return existing }
+        let child = BrowseModel(pinned: host, hosts: hosts, cache: cache, wallClock: wallClock, saveInterval: saveInterval)
+        children[host] = child
+        return child
+    }
 
     /// Every companion's own chat from the core `companion` view. The
     /// sidebar and workspace lists hide them; the companion bubble and sheet open them.
@@ -95,6 +125,7 @@ final class BrowseModel {
     }
 
     private func storeChanged(_ id: String) {
+        children[id]?.storeChanged(id)
         guard id == hostID, let store = session?.store else { return }
         if let auth = session?.row?.auth_state, HostsModel.wiped.contains(auth) {
             // HostsModel already cleared the file; drop the copy and any queued save.
@@ -113,6 +144,9 @@ final class BrowseModel {
     /// Throttled: at most one write per `saveInterval`, always of the newest projection.
     private func scheduleSave() {
         guard cache != nil, pendingSave == nil, let id = hostID else { return }
+        // The root model already saves the selected host; a pinned model saves the others, so
+        // an offline device still has cached rows for the merged list.
+        if pinnedHost != nil && id == hosts.active { return }
         let wait = lastSave.map { saveInterval - Date().timeIntervalSince($0) } ?? 0
         if wait <= 0 { save(id); return }
         pendingSave = Task { [weak self] in

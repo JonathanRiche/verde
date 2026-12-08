@@ -47,8 +47,12 @@ func transcriptBanner(_ state: TranscriptState, _ nowMs: Int64, sendError: Local
     gates.home = nil
     gates.workspaces = nil
     gates.savedAtMs = nil
-    // Host gates first; the slim "Reconnecting…" capsule yields to this thread's own error.
-    let host = browseBanner(gates, nowMs)
+    // Host gates first; the slim "Reconnecting…" capsule yields to this thread's own error. A
+    // lasting loss is the offline strip (`transcriptOfflineLine`), not a red card.
+    var host = transcriptOfflineLine(state) == nil ? browseBanner(gates, nowMs) : nil
+    if host?.slim == true, let name = browse.row?.saved.label ?? browse.host?.label {
+        host = Banner(text: "Reconnecting to \(name)… · sending waits", slim: true)
+    }
     if let host, !host.slim { return host }
     // A failed approval decision is also mirrored into the thread error; the approval card reports it.
     if let error = state.thread?.error, state.thread?.page.loading != true, !sameError(error, state.thread?.approval?.error),
@@ -69,6 +73,22 @@ func isSendFailure(_ error: LocalError, thread: ChatThreadView?, sendError: Loca
     return thread?.rows.last(where: { $0.role == "user" })?.delivery == "failed"
 }
 
+/// The owning device is offline or unreachable after the core's notice: the chat stays readable
+/// from what the core already holds, the composer keeps its draft, and Send waits (the core's
+/// `can_send` needs a ready connection; nothing is queued). Nil while connected, during the quiet
+/// reconnect window, and for gates that need the user (pairing, identity, update).
+func transcriptOfflineLine(_ state: TranscriptState) -> String? {
+    let browse = state.browse
+    guard !state.unavailable, !needsPairing(browse), let host = browse.host, host.auth_state != "loading",
+          host.auth_state != "repair_required", host.trust_proposal == nil, !host.update_required,
+          host.connection_notice, host.connection != "ready" else { return nil }
+    guard !browse.networkAvailable || ["failed", "reconnecting", "offline"].contains(host.connection) else { return nil }
+    let name = browse.row?.saved.label ?? host.label
+    let cached = state.thread?.rows.isEmpty == false
+    return cached ? "\(name) is offline · showing cached messages · sending waits until it reconnects"
+        : "\(name) is offline · sending waits until it reconnects"
+}
+
 enum TranscriptPlaceholder: Equatable { case loading, missing, offline, empty, error }
 
 func transcriptPlaceholder(_ state: TranscriptState) -> TranscriptPlaceholder? {
@@ -79,7 +99,8 @@ func transcriptPlaceholder(_ state: TranscriptState) -> TranscriptPlaceholder? {
     if thread?.error != nil { return .error }
     if let thread, !thread.page.loading, state.focusError == nil { return .empty }
     if state.focusError == "thread_unavailable" { return .missing }
-    if state.unavailable || !state.browse.networkAvailable || host?.phase == "failed" || needsPairing(state.browse) { return .offline }
+    if state.unavailable || !state.browse.networkAvailable || host?.phase == "failed" || needsPairing(state.browse)
+        || transcriptOfflineLine(state) != nil { return .offline }
     return .loading
 }
 

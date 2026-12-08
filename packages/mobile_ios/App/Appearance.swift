@@ -186,7 +186,6 @@ struct AppSettings: View {
     var embedded = false
     @Environment(\.dismiss) private var dismiss
     @State private var appearance = AppearanceSettings.shared
-    @AppStorage(CompanionBubbleStore.hiddenKey) private var companionBubbleHidden = false
     var body: some View {
         NavigationStack {
             Form {
@@ -209,12 +208,6 @@ struct AppSettings: View {
                 CompanionAppearancePrefsSection()
                 NotificationSettingsSection(registry: push)
                 SecuritySettings(lock: lock)
-                Section {
-                    Toggle("Companion bubble", isOn: Binding(get: { !companionBubbleHidden }, set: { companionBubbleHidden = !$0 }))
-                } header: { SectionTitle("Companion") } footer: {
-                    Text("A shortcut to your companion on hosts that support it: on Home and Workspaces, and as an avatar in the top bar of other screens.")
-                        .font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted)
-                }
                 CommitSettingsSection(browse: browse)
                 hostsSection
                 aboutSection
@@ -233,11 +226,12 @@ struct AppSettings: View {
         }.preferredColorScheme(appearance.resolvedScheme).tint(VerdeTheme.accent).foregroundStyle(VerdeTheme.text).font(VerdeTheme.ui())
     }
 
-    /// Paired hosts with their status; tapping one makes it the active host.
+    /// Paired devices (hosts) with their status; tapping one makes it the main device (the
+    /// companion's and the theme's). Pairing, renaming and sign-out live on the Devices page.
     private var hostsSection: some View {
         let hosts = browse.hosts
         return Section {
-            if hosts.rows.isEmpty { Text("No hosts yet. Add one from Hosts.").foregroundStyle(VerdeTheme.muted) }
+            if hosts.rows.isEmpty { Text("No devices yet.").foregroundStyle(VerdeTheme.muted) }
             ForEach(hosts.rows, id: \.saved.id) { row in
                 let status = hostStatus(row)
                 let current = hosts.active == row.saved.id
@@ -257,10 +251,13 @@ struct AppSettings: View {
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("\(row.saved.label), \(status)")
                 .accessibilityAddTraits(current ? [.isButton, .isSelected] : .isButton)
-                .accessibilityHint(current ? "" : "Switches to this host.")
+                .accessibilityHint(current ? "" : "Makes this your main device.")
             }
-        } header: { SectionTitle("Hosts") } footer: {
-            Text("Add, rename or sign out of hosts from Hosts.").font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted)
+            NavigationLink { HostsScreenList(model: hosts) } label: { Text("Manage devices") }
+                .accessibilityIdentifier("settings-devices")
+        } header: { SectionTitle("Devices") } footer: {
+            Text("Your chat list shows every connected device. The main device runs your companion and theme. Pair, rename or sign out from Manage devices.")
+                .font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted)
         }
     }
 

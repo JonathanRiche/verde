@@ -125,7 +125,26 @@ final class CompanionModel {
         return companionBrainName(provider: provider, models: [], model: threadSummary?.model ?? active?.model)
     }
     /// Every badge (bubble, header avatar, docked row, sheet) is the core's one "needs you" count (C8).
-    var badgeCount: Int { needsYouBadge(attention: browse.state.attention, items: needsYou) }
+    /// With several paired devices it adds each other device's own core count (mobile navigation
+    /// v2: the companion's "Needs you" covers every device); one device reads its own alone.
+    var badgeCount: Int { needsYouBadge(attention: browse.state.attention, items: needsYou) + otherDevicesNeedYou }
+
+    private var otherDevicesNeedYou: Int {
+        guard browse.pinnedHost == nil, browse.hosts.rows.count > 1 else { return 0 }
+        var total = 0
+        for row in browse.hosts.rows where row.saved.id != browse.hostID {
+            let state = browse.pinned(row.saved.id).state
+            if deviceStatus(state) != .unpaired { total += Int(state.attention?.needs_you ?? 0) }
+        }
+        return total
+    }
+
+    /// Needs-you rows across every paired device, or nil with one device (the main one's own list).
+    var needsAcrossDevices: [ChatListEntry]? {
+        guard browse.pinnedHost == nil, browse.hosts.rows.count > 1 else { return nil }
+        let slices = deviceSlices(browse)
+        return pairedDeviceIDs(slices).count > 1 ? companionNeedsAcross(slices) : nil
+    }
 
     var accessibilityStatus: String {
         bubbleAccessibilityValue(count: badgeCount, failed: failedCount, status: presence.status)

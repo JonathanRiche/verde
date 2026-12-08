@@ -41,6 +41,9 @@ func route(_ pane: Pane) -> BrowseRoute? {
 private struct OpenRouteKey: EnvironmentKey {
     static let defaultValue: (BrowseRoute) -> Void = { _ in }
 }
+private struct RouteHostKey: EnvironmentKey {
+    static let defaultValue: String? = nil
+}
 private struct ReplaceRouteKey: EnvironmentKey {
     static let defaultValue: (BrowseRoute) -> Void = { _ in }
 }
@@ -56,6 +59,37 @@ extension EnvironmentValues {
     var replaceRoute: (BrowseRoute) -> Void {
         get { self[ReplaceRouteKey.self] }
         set { self[ReplaceRouteKey.self] = newValue }
+    }
+    /// The host that owns the screen on top of the content stack; its links stay on that host.
+    var routeHost: String? {
+        get { self[RouteHostKey.self] }
+        set { self[RouteHostKey.self] = newValue }
+    }
+}
+
+/// A link to a route on the current screen's host: a navigation link carrying the host, or a
+/// button through `openRoute` outside a host-bound stack.
+struct RouteLink<Label: View>: View {
+    let route: BrowseRoute
+    @ViewBuilder let label: () -> Label
+    @Environment(\.routeHost) private var host
+    @Environment(\.openRoute) private var openRoute
+    init(value route: BrowseRoute, @ViewBuilder label: @escaping () -> Label) {
+        self.route = route
+        self.label = label
+    }
+    var body: some View {
+        if let host {
+            NavigationLink(value: HostRoute(host: host, route: route), label: label)
+        } else {
+            Button { openRoute(route) } label: { label() }
+        }
+    }
+}
+
+extension RouteLink where Label == Text {
+    init(_ title: String, value route: BrowseRoute) {
+        self.init(value: route) { Text(title) }
     }
 }
 
@@ -184,7 +218,7 @@ private struct MenuRow: View {
     @Environment(\.openRoute) private var openRoute
     var body: some View {
         Group {
-            if let destination { NavigationLink(value: destination) { content } } else { content }
+            if let destination { RouteLink(value: destination) { content } } else { content }
         }
         .contextMenu {
             if let destination { Button { openRoute(destination) } label: { Label("Open", systemImage: "arrow.forward") } }
@@ -244,23 +278,6 @@ private struct ThreadItem: View {
     }
 }
 
-private struct WorkspaceItem: View {
-    let workspace: Workspace
-    /// Companion chats, left out of the counts.
-    var hidden: Set<String> = []
-    /// Every workspace, to tell same-named ones apart.
-    var all: [Workspace] = []
-    var body: some View {
-        let info = workspaceSummary(workspace, hidden: hidden)
-        MenuRow(content: RowContent(title: workspaceDisplayLabel(workspace, among: all),
-                                    // S34: no raw path in the list; the workspace screen shows it.
-                                    detail: info.summary.isEmpty ? nil : info.summary,
-                                    dot: Dot(color: info.active > 0 ? VerdeTheme.accent : VerdeTheme.subtle, label: info.active > 0 ? "Active" : "Idle"),
-                                    badge: info.badge),
-                destination: .workspace(workspace.workspace_id), copies: [("Copy path", workspace.path)])
-    }
-}
-
 func hostDotColor(_ row: HostRow) -> Color {
     let status = hostStatus(row)
     if status == "Connected" { return VerdeTheme.accent }
@@ -285,9 +302,7 @@ private struct BrowseFrame<Content: View>: View {
     /// Home and Workspaces (the stack's root), as opposed to a pushed workspace screen.
     var isRoot = true
     @ViewBuilder let content: (BrowseState, Int64) -> Content
-    @State private var addingHost = false
 
-    @Environment(\.adaptive) private var adaptive
     var body: some View {
         let state = model.state
         Clock(ticking: ticking) { now in
@@ -307,7 +322,7 @@ private struct BrowseFrame<Content: View>: View {
                             if banner.busy { ProgressView().progressViewStyle(.linear) }
                             switch banner.action {
                             case .some(.retry): Button("Retry") { Task { await model.refresh() } }.disabled(state.refreshing)
-                            case .some(.hosts): Button("Open hosts", action: actions.hosts)
+                            case .some(.hosts): Button("Open devices", action: actions.hosts)
                             case nil: EmptyView()
                             }
                         }
@@ -328,27 +343,8 @@ private struct BrowseFrame<Content: View>: View {
             }
         }
         .navigationTitle(title)
-        .toolbar {
-            // iPad: the sidebar already shows the wordmark; one logo per screen.
-            if title == "Home" && !adaptive.slotVisible { ToolbarItem(placement: .principal) { VerdeWordmark() } }
-            // I15-2: New chat is a compose button in the bar (Home and Workspaces), not a floating
-            // pill; beside a visible sidebar its "+" already does this.
-            // Workspaces keeps its own New chat row (Android's choice), so only Home has the button.
-            if title == "Home" && !adaptive.slotVisible && gateOpen(model.state)
-                && model.state.workspaces?.items.contains(where: \.open) == true {
-                ToolbarItem(placement: .topBarTrailing) {
-                    NavigationLink(value: BrowseRoute.newChat(nil)) {
-                        Image(systemName: "square.and.pencil").frame(width: 44, height: 44).contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("New chat")
-                    .accessibilityIdentifier("home-new-chat")
-                }
-            }
-            ToolbarItem(placement: .topBarTrailing) { HostMenu(model: model.hosts) { addingHost = true } }
-        }
-        // Pushed screens (a workspace) already carry the avatar from the stack: one avatar per bar.
-        .modifier(RootCompanionToolbar(enabled: isRoot))
-        .modifier(AddHostAlert(model: model.hosts, isPresented: $addingHost))
+        // The screen belongs to one host (its route carries it); the chat list's chips filter, and
+        // nothing here switches hosts.
         .navigationBarTitleDisplayMode(.inline)
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
@@ -401,90 +397,6 @@ private struct Gate: View {
     }
 }
 
-struct HomeScreen: View {
-    let model: BrowseModel
-    let actions: BrowseActions
-    @Environment(\.adaptive) private var adaptive
-    @Environment(\.companionLauncher) private var launcher
-    @AppStorage(CompanionLookPrefs.showEntryPointsKey) private var showCompanionShortcuts = CompanionLookPrefs.showEntryPointsDefault
-    var body: some View {
-        let hidden = model.companionThreads
-        let panes = visiblePanes(model.state.home?.items ?? [], hidden: hidden)
-        let entry = companionEntryVisibility(showShortcuts: showCompanionShortcuts, available: launcher != nil,
-                                             companionCount: launcher?.model.list?.companions.count)
-        BrowseFrame(title: "Home", model: model, actions: actions,
-                    ticking: panes.contains { $0.can_stop && $0.started_at_ms != nil }) { state, now in
-            // S39: every section is the core's classification (C11); a chat appears in one only.
-            let sections = homeSections(state, limit: adaptive.tier.wide ? 5 : 8, hidden: hidden)
-            let workspaces = listedWorkspaces(state.workspaces?.items ?? [])
-            let labels = Dictionary(workspaces.map { ($0.workspace_id, $0.label) }, uniquingKeysWith: { a, _ in a })
-            // Terminals running a process stand beside running chats (the classifier covers chats).
-            let terminals = panes.filter { $0.kind == "terminal" && $0.can_stop }
-            if entry.homeCard, let launcher {
-                Section { CreateFirstCompanionCard(launcher: launcher) }
-            }
-            if !sections.needs.isEmpty {
-                TitledSection("Needs you") { ForEach(sections.needs, id: \.thread_id) { ThreadItem(browse: model, thread: $0, now: now, workspaceLabel: labels[$0.workspace_id]) } }
-            }
-            if !sections.running.isEmpty || !terminals.isEmpty {
-                TitledSection("Running") {
-                    ForEach(sections.running, id: \.thread_id) { thread in
-                        ThreadItem(browse: model, thread: thread, now: now, workspaceLabel: labels[thread.workspace_id],
-                                   startedAt: panes.first { $0.thread_id == thread.thread_id }?.started_at_ms)
-                    }
-                    ForEach(terminals, id: \.id) { PaneItem(browse: model, pane: $0, now: now) }
-                }
-            }
-            if sections.needs.isEmpty && sections.running.isEmpty && terminals.isEmpty { Section { Text("Nothing is running or waiting on you.") } }
-            if !sections.recent.isEmpty {
-                TitledSection("Recent") {
-                    ForEach(sections.recent, id: \.thread_id) { ThreadItem(browse: model, thread: $0, now: now, workspaceLabel: labels[$0.workspace_id]) }
-                }
-            }
-            let open = workspacesBesideCompanionRow(workspaces, rowShown: entry.listRow).filter(\.open)
-            if !open.isEmpty {
-                TitledSection("Workspaces") { ForEach(open, id: \.workspace_id) { WorkspaceItem(workspace: $0, hidden: hidden, all: workspaces) } }
-            } else if state.workspaces != nil {
-                Section { NavigationLink("Add a workspace", value: BrowseRoute.addWorkspace) }
-            }
-        }
-    }
-}
-
-struct WorkspacesScreen: View {
-    let model: BrowseModel
-    let actions: BrowseActions
-    @Environment(\.companionLauncher) private var launcher
-    @AppStorage(CompanionLookPrefs.showEntryPointsKey) private var showCompanionShortcuts = CompanionLookPrefs.showEntryPointsDefault
-    var body: some View {
-        let hidden = model.companionThreads
-        let entry = companionEntryVisibility(showShortcuts: showCompanionShortcuts, available: launcher != nil,
-                                             companionCount: launcher?.model.list?.companions.count)
-        BrowseFrame(title: "Workspaces", model: model, actions: actions) { state, _ in
-            let all = workspacesBesideCompanionRow(dedupedWorkspaces(state.workspaces?.items ?? []), rowShown: entry.listRow)
-            // The Companions row heads the list, with or without companions or workspaces.
-            if entry.listRow, let launcher {
-                Section { CompanionsEntryRow(launcher: launcher) }
-            }
-            if all.isEmpty {
-                NavigationLink("Add a workspace", value: BrowseRoute.addWorkspace)
-            } else {
-                Section {
-                    NavigationLink(value: BrowseRoute.newChat(nil)) { Label("New chat", systemImage: "square.and.pencil") }
-                    NavigationLink(value: BrowseRoute.history) { Label("History", systemImage: "clock") }
-                    NavigationLink(value: BrowseRoute.addWorkspace) { Label("Add workspace", systemImage: "folder.badge.plus") }
-                }
-                TitledSection("Open") {
-                    ForEach(all.filter(\.open), id: \.workspace_id) { WorkspaceItem(workspace: $0, hidden: hidden, all: all) } }
-                let closed = all.filter { !$0.open }
-                if !closed.isEmpty {
-                    TitledSection("Closed") { ForEach(closed, id: \.workspace_id) { WorkspaceItem(workspace: $0, hidden: hidden, all: all) } }
-                }
-            }
-        }
-    }
-}
-
 struct WorkspaceScreen: View {
     let model: BrowseModel
     let workspaceID: String
@@ -494,7 +406,7 @@ struct WorkspaceScreen: View {
     var body: some View {
         let workspace = model.state.workspaces?.items.first { $0.workspace_id == workspaceID }
         let hidden = model.companionThreads
-        BrowseFrame(title: workspace?.label ?? "Workspace", model: model, actions: actions,
+        BrowseFrame(title: chatPlaceLabel(workspace: workspace?.label ?? "Workspace", device: model.hostLabel) ?? "Workspace", model: model, actions: actions,
                     ticking: workspace?.panes.contains { $0.can_stop && $0.started_at_ms != nil } ?? false,
                     large: false, isRoot: false) { _, now in
             if let workspace {
@@ -506,7 +418,7 @@ struct WorkspaceScreen: View {
                     if panes.isEmpty { Text("No open panes.") }
                     ForEach(panes, id: \.id) { PaneItem(browse: model, pane: $0, now: now) }
                     if canWrite(model.state.host) && !workspace.path.isEmpty {
-                        NavigationLink(value: BrowseRoute.newTerminal(workspace: workspaceID, request: UUID())) {
+                        RouteLink(value: BrowseRoute.newTerminal(workspace: workspaceID, request: UUID())) {
                             Label("New terminal", systemImage: "plus.rectangle.on.rectangle")
                         }
                     }
@@ -554,51 +466,66 @@ private struct OptionalCompanionToolbar: ViewModifier {
     }
 }
 
-/// One tab's stack: every browse route resolves against the selected host only.
-struct BrowseStack<Root: View>: View {
-    let model: BrowseModel
+/// The content stack. Every entry carries the host that owns it, so each screen talks to that
+/// host's core (`BrowseModel.pinned`) whatever the list's filter or the selected host is; a host
+/// switch can no longer leave a stale route on another host's projections. Under 700 points the
+/// root is the chat list; from 700 the list is a column and the root is an empty "pick a chat".
+struct ContentStack<Root: View>: View {
+    let browse: BrowseModel
     let actions: BrowseActions
-    @Binding var path: [BrowseRoute]
+    @Binding var path: [HostRoute]
     @ViewBuilder let root: () -> Root
     @Environment(\.adaptive) private var adaptive
+    @Environment(\.companionLauncher) private var launcher
     var body: some View {
         NavigationStack(path: $path) {
-            root().modifier(VerdeNavigation()).minimalBackTitle().navigationDestination(for: BrowseRoute.self) { route in
-                Group { switch route {
-                case .history: ManageContainer(browse: model) { manage in HistoryScreen(browse: model, manage: manage) }
-                case .newChat(let id): ManageContainer(browse: model) { manage in NewChatScreen(browse: model, manage: manage, initialWorkspace: id) }
-                case .addWorkspace: ManageContainer(browse: model) { manage in AddWorkspaceScreen(manage: manage) }
-                case .workspace(let id): WorkspaceScreen(model: model, workspaceID: id, actions: actions)
-                case .thread(let workspace, let thread):
-                    TranscriptScreen(browse: model, workspaceID: workspace, threadID: thread, onHosts: actions.hosts)
-                case .terminal(let workspace, let terminal):
-                    TerminalScreen(browse: model, workspaceID: workspace, terminalID: terminal)
-                case .newTerminal(let workspace, _): TerminalScreen(browse: model, workspaceID: workspace, terminalID: nil)
-                case .changes(let workspace): ChangesRoute(browse: model, workspaceID: workspace)
-                case .files(let workspace): FilesRoute(browse: model, workspaceID: workspace)
-                case .patch(let workspace, let root, let path, let chat): PatchRoute(browse: model, workspaceID: workspace, root: root, path: path, filterThreadID: chat)
-                case .workspaceFile(let workspace, let root, let path, let absolute):
-                    WorkspaceFileRoute(browse: model, workspaceID: workspace, root: root, path: path, absolute: absolute)
-                } }
-                // The chat screen places the companion itself, before its "⋯" menu.
-                .modifier(OptionalCompanionToolbar(enabled: !isThreadRoute(route)))
-                // The sidebar replaces the route in place; a different route is a different screen.
-                .id(route)
-                // I11-5: every pushed screen keeps its back button, beside a sidebar too; it is the
-                // chevron alone everywhere, so it never reads "Home" on one screen and "Back" on another.
-                .modifier(VerdeNavigation())
-                .toolbarRole(.editor)
-                .minimalBackTitle()
+            root().minimalBackTitle().navigationDestination(for: HostRoute.self) { item in
+                destination(item)
             }
         }
-        .environment(\.openRoute, { route in path.append(route) })
-        .environment(\.replaceRoute, { route in
-            var next = path
-            if !next.isEmpty { next.removeLast() }
-            next.append(route)
+    }
+
+    private func destination(_ item: HostRoute) -> some View {
+        let model = browse.pinned(item.host)
+        let route = item.route
+        // Beside the list column the first screen has no Back: the list is the way back.
+        let firstBesideList = adaptive.tier.docked && path.first == item && path.count == 1
+        return Group { switch route {
+        case .history: ManageContainer(browse: model) { manage in HistoryScreen(browse: model, manage: manage) }
+        case .newChat(let id): ManageContainer(browse: model) { manage in NewChatScreen(browse: model, manage: manage, initialWorkspace: id) }
+        case .addWorkspace: ManageContainer(browse: model) { manage in AddWorkspaceScreen(manage: manage) }
+        case .workspace(let id): WorkspaceScreen(model: model, workspaceID: id, actions: actions)
+        case .thread(let workspace, let thread):
+            TranscriptScreen(browse: model, workspaceID: workspace, threadID: thread, onHosts: actions.hosts)
+        case .terminal(let workspace, let terminal):
+            TerminalScreen(browse: model, workspaceID: workspace, terminalID: terminal)
+        case .newTerminal(let workspace, _): TerminalScreen(browse: model, workspaceID: workspace, terminalID: nil)
+        case .changes(let workspace): ChangesRoute(browse: model, workspaceID: workspace)
+        case .files(let workspace): FilesRoute(browse: model, workspaceID: workspace)
+        case .patch(let workspace, let root, let path, let chat): PatchRoute(browse: model, workspaceID: workspace, root: root, path: path, filterThreadID: chat)
+        case .workspaceFile(let workspace, let root, let path, let absolute):
+            WorkspaceFileRoute(browse: model, workspaceID: workspace, root: root, path: path, absolute: absolute)
+        } }
+        // The chat screen places the companion itself, before its "⋯" menu.
+        .modifier(OptionalCompanionToolbar(enabled: !isThreadRoute(route)))
+        // The list replaces the route in place; a different route is a different screen.
+        .id(item)
+        .modifier(VerdeNavigation())
+        .toolbarRole(.editor)
+        .minimalBackTitle()
+        .navigationBarBackButtonHidden(firstBesideList)
+        .environment(\.routeHost, item.host)
+        // Companions (mentions, "started by") belong to the main host; another host's chat must not
+        // read that host's roster as its own.
+        .environment(\.companionLauncher, item.host == browse.hosts.active ? launcher : nil)
+        .environment(\.openRoute, { next in path.append(HostRoute(host: item.host, route: next)) })
+        .environment(\.replaceRoute, { next in
+            var updated = path
+            if !updated.isEmpty { updated.removeLast() }
+            updated.append(HostRoute(host: item.host, route: next))
             var transaction = Transaction()
             transaction.disablesAnimations = true
-            withTransaction(transaction) { path = next }
+            withTransaction(transaction) { path = updated }
         })
     }
 }

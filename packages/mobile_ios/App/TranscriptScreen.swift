@@ -26,6 +26,12 @@ struct TranscriptScreen: View {
     @Environment(\.adaptive) private var adaptive
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
+    /// "workspace · Device": the device that owns this chat (the route's host).
+    private var chatPlace: String? {
+        let workspace: String? = browse.state.workspaces?.items.first { $0.workspace_id == workspaceID }?.label
+        return chatPlaceLabel(workspace: workspace, device: browse.hostLabel)
+    }
+
     private var fallbackTitle: String? {
         browse.state.workspaces?.items.first { $0.workspace_id == workspaceID }?.threads.first { $0.thread_id == threadID }?.title
     }
@@ -87,10 +93,21 @@ struct TranscriptScreen: View {
                         if roomy {
                             HStack(spacing: 4) {
                                 ProviderGlyph(provider: summary.provider, size: 12)
-                                Text(rowSubtitle([providerDisplayName(summary.provider), summary.model]) ?? "")
+                                // Navigation v2: the chat's place, "verde · SLS" (the provider glyph stays).
+                                Text(chatPlace ?? rowSubtitle([providerDisplayName(summary.provider), summary.model]) ?? "")
                                     .font(VerdeTheme.ui(12)).foregroundStyle(.secondary).lineLimit(1)
                             }
                         }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .accessibilityElement(children: .combine)
+                }
+            } else if let place = chatPlace, dynamicTypeSize <= .large {
+                // Still loading, or its device is offline with nothing cached: the place shows anyway.
+                ToolbarItem(placement: .principal) {
+                    VStack(alignment: .center, spacing: 0) {
+                        Text(fallbackTitle ?? "Chat").font(VerdeTheme.ui(15, bold: true)).lineLimit(1).minimumScaleFactor(0.8)
+                        Text(place).font(VerdeTheme.ui(12)).foregroundStyle(.secondary).lineLimit(1)
                     }
                     .frame(maxWidth: .infinity)
                     .accessibilityElement(children: .combine)
@@ -189,6 +206,9 @@ struct TranscriptBody: View {
                         }, hosts: onHosts)
                     }
                 }
+                if let offline = transcriptOfflineLine(state) {
+                    OfflineStrip(text: offline, retry: { Task { await browse.refresh() } })
+                }
                 ZStack {
                     if let placeholder = transcriptPlaceholder(state) {
                         PlaceholderView(kind: placeholder, retry: model.retry)
@@ -247,6 +267,29 @@ private struct BannerCard: View {
     }
 }
 
+/// The owning device is offline: one quiet line over the cached transcript, with Retry. The
+/// composer below keeps the draft; Send stays disabled until the core reconnects.
+private struct OfflineStrip: View {
+    let text: String
+    let retry: () -> Void
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: "wifi.slash").font(.caption).accessibilityHidden(true)
+            Text(text).font(.caption).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            Button(action: retry) { Text("Retry").font(VerdeTheme.ui(12, bold: true)).frame(minHeight: 32) }
+                .buttonStyle(.plain).foregroundStyle(VerdeTheme.accent).hoverEffect()
+        }
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 12).padding(.vertical, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(uiColor: .secondarySystemBackground))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("offlineStrip")
+    }
+}
+
 private struct PlaceholderView: View {
     let kind: TranscriptPlaceholder
     let retry: () -> Void
@@ -258,7 +301,7 @@ private struct PlaceholderView: View {
                 ProgressView()
                 Text("Loading conversation…")
             case .missing: Text("This chat is no longer on the host.")
-            case .offline: Text("This conversation will load when the host is reachable.")
+            case .offline: Text("This conversation will load when its device is reachable.")
             case .empty: Text("No messages yet.")
             case .error:
                 Text("Couldn't load this conversation.")
@@ -339,6 +382,8 @@ private struct TranscriptList: View {
     @Environment(\.companionTranscriptExtras) private var extras
     /// R8: in a companion's chat, the running turn shows as one compact status row.
     @Environment(\.companionLiveStatus) private var liveStatus
+    /// The companion keeps the reading position across its sheet and pane (nil elsewhere).
+    @Environment(\.transcriptScrollMemory) private var scrollMemory
 
     /// Changes whenever the bottom of the transcript grows (new row, streaming delta, turn state).
     private func tailKey(_ items: [TranscriptItem]) -> String {
@@ -354,6 +399,8 @@ private struct TranscriptList: View {
         ScrollViewReader { proxy in
             GeometryReader { outer in list(proxy: proxy, outer: outer) }
         }
+        .onChange(of: position) { _, value in scrollMemory?.position = value }
+        .onChange(of: follow) { _, value in scrollMemory?.follow = value }
         .task(id: wantsLatest) {
             guard wantsLatest else { showLatest = false; return }
             try? await Task.sleep(for: .milliseconds(250))
@@ -485,9 +532,17 @@ private struct TranscriptList: View {
                     // scroll view: opacity zero can leave UIKit-backed rows unpainted even after
                     // their accessibility/layout tree has appeared.
                     .task {
+                        // A remembered reading position (the companion moving between sheet and
+                        // pane) is restored instead of jumping to the newest output.
+                        let saved: String? = scrollMemory?.follow == false ? scrollMemory?.position : nil
+                        if let saved {
+                            follow = false
+                            atBottom = false
+                            position = saved
+                        }
                         for _ in 0..<3 {
                             try? await Task.sleep(for: .milliseconds(30))
-                            proxy.scrollTo(bottomID, anchor: .bottom)
+                            if let saved { proxy.scrollTo(saved, anchor: .top) } else { proxy.scrollTo(bottomID, anchor: .bottom) }
                         }
                     }
                     // A resize reflows every row; keep the reader on the row they were reading.

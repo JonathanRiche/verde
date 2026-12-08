@@ -131,16 +131,17 @@ extension EnvironmentValues {
         set { self[DrawerActionKey.self] = newValue }
     }
 }
+/// Brings back the chat list column the user hid (700 points and up). Narrower windows have no
+/// drawer: the list is the root of the one stack and Back returns to it.
 struct DrawerButton: View {
     @Environment(\.openWorkspaceDrawer) private var open
-    @Environment(\.adaptive) private var adaptive
     var body: some View {
-        // With a permanent sidebar this only ever brings back a hidden one.
-        Button(action: open) { Image(systemName: adaptive.tier.docked ? "sidebar.left" : "line.3.horizontal").frame(width: 44, height: 44).contentShape(Rectangle()) }
-            .accessibilityLabel(adaptive.tier.docked ? "Show sidebar" : "Open workspace drawer")
-            // I11-8: distinct from the sidebar's own Hide button (both draw `sidebar.left`).
-            .accessibilityIdentifier(adaptive.tier.docked ? "sidebar-show" : "drawer-open")
-            .keyboardShortcut(adaptive.tier.docked ? KeyboardShortcut("\\", modifiers: .command) : nil)
+        Button(action: open) { Image(systemName: "sidebar.left").frame(width: 44, height: 44).contentShape(Rectangle()) }
+            .hoverEffect()
+            .accessibilityLabel("Show chat list")
+            // I11-8: distinct from the list's own Hide button (both draw `sidebar.left`).
+            .accessibilityIdentifier("sidebar-show")
+            .keyboardShortcut(KeyboardShortcut("\\", modifiers: .command))
     }
 }
 /// iOS 26 wraps toolbar items in Liquid Glass, so toolbar controls draw their own
@@ -162,7 +163,7 @@ struct ToolbarChrome: ViewModifier {
 struct VerdeNavigation: ViewModifier {
     @Environment(\.adaptive) private var adaptive
     func body(content: Content) -> some View {
-        content.toolbar { if !adaptive.slotVisible { ToolbarItem(placement: .topBarLeading) { DrawerButton() } } }
+        content.toolbar { if adaptive.tier.docked && !adaptive.slotVisible { ToolbarItem(placement: .topBarLeading) { DrawerButton() } } }
             .navigationBarTitleDisplayMode(.inline)
     }
 }

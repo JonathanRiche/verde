@@ -1,49 +1,73 @@
 import SwiftUI
 
+private struct PairingTarget: Identifiable { let id: String }
+
 private struct Confirmation: Identifiable {
     let id: String
     let name: String
     let forget: Bool
 }
 
-/// Host catalog, switching, pairing entry and sign-out. `onUse` returns to Home
-/// after selecting a paired host.
+/// The Devices page as its own sheet ("Manage devices…" from the chat list's device menu).
+/// `onDone` adds a Done button; `onUse` runs after making a paired host the main device.
 struct HostsScreen: View {
+    let model: HostsModel
+    var onUse: () -> Void = {}
+    var onDone: (() -> Void)? = nil
+
+    var body: some View {
+        NavigationStack {
+            HostsScreenList(model: model, onUse: onUse)
+                .toolbar {
+                    if let onDone { ToolbarItem(placement: .confirmationAction) { BarButton("Done", bold: true, action: onDone).keyboardShortcut(.cancelAction) } }
+                }
+        }
+    }
+}
+
+/// Settings › Devices: the host catalog, the main host (the companion's and theme's), pairing
+/// entry and sign-out. People see hosts as devices; "host" stays in code and protocol.
+struct HostsScreenList: View {
     let model: HostsModel
     var onUse: () -> Void = {}
     @State private var adding = false
     @State private var confirmation: Confirmation?
 
     var body: some View {
-        NavigationStack {
-            List {
-                if let error = model.error {
-                    Text(error).foregroundStyle(.red).accessibilityIdentifier("hostsError")
+        List {
+            if let error = model.error {
+                Text(error).foregroundStyle(.red).accessibilityIdentifier("hostsError")
+            }
+            if model.loading {
+                if model.busy { ProgressView() }
+                else { Button("Retry loading devices") { model.load() } }
+            } else {
+                if model.rows.isEmpty { Text("No saved devices. Add a device to pair with verde.") }
+                ForEach(model.rows, id: \.saved.id) { row in
+                    Section { HostCard(model: model, row: row, onUse: onUse) { confirmation = $0 } }
                 }
-                if model.loading {
-                    if model.busy { ProgressView() }
-                    else { Button("Retry loading hosts") { model.load() } }
-                } else {
-                    if model.rows.isEmpty { Text("No saved hosts. Add a host to pair with verde.") }
-                    ForEach(model.rows, id: \.saved.id) { row in
-                        Section { HostCard(model: model, row: row, onUse: onUse) { confirmation = $0 } }
-                    }
-                    Section {
-                        Button { adding = true } label: { Label("Add host", systemImage: "plus") }
-                            .buttonStyle(TonalButtonStyle())
-                            .listRowSeparator(.hidden)
-                            .accessibilityIdentifier("addHost")
-                    }
+                Section {
+                    Button { adding = true } label: { Label("Pair a device", systemImage: "plus") }
+                        .buttonStyle(TonalButtonStyle())
+                        .listRowSeparator(.hidden)
+                        .disabled(model.rows.count >= HostsModel.maxHosts)
+                        .accessibilityIdentifier("addHost")
                 }
             }
-            // S32 / I14-6: sentence-case headers in sheets too (the root setting stops at a sheet).
-            .headerProminence(.increased)
-            .modifier(ReadableListWidth())
-            .navigationTitle("Hosts").modifier(VerdeNavigation()).modifier(RootCompanionToolbar())
-            .listStyle(.plain).scrollContentBackground(.hidden).background(VerdeTheme.background)
-            .modifier(BubbleReserve())
         }
+        // S32 / I14-6: sentence-case headers in sheets too (the root setting stops at a sheet).
+        .headerProminence(.increased)
+        .modifier(ReadableListWidth())
+        .navigationTitle("Devices").navigationBarTitleDisplayMode(.inline)
+        .listStyle(.plain).scrollContentBackground(.hidden).background(VerdeTheme.background)
         .modifier(AddHostAlert(model: model, isPresented: $adding))
+        // Pairing opens over this page (Settings › Devices or the Devices sheet), which the root
+        // can't present over while this sheet is up.
+        .accessibleSheet(item: Binding(get: { model.pairing.map(PairingTarget.init) }, set: { model.showPairing($0?.id) })) { target in
+            if let session = model.session(target.id) {
+                PairingView(model: session) { model.showPairing(nil) }
+            }
+        }
         .alert(confirmation.map { $0.forget ? "Remove \($0.name) from this \(localDeviceModel)?" : "Sign out of \($0.name)?" } ?? "",
                isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }),
                presenting: confirmation) { item in
@@ -67,8 +91,8 @@ struct AddHostAlert: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-        .alert("Add host", isPresented: $isPresented) {
-            TextField("Host name", text: $label)
+        .alert("Pair a device", isPresented: $isPresented) {
+            TextField("Device name", text: $label)
             Button("Continue") {
                 model.add(label: label)
                 label = ""
@@ -76,53 +100,6 @@ struct AddHostAlert: ViewModifier {
             Button("Cancel", role: .cancel) { label = "" }
         }
         .onChange(of: label) { _, value in if value.count > 128 { label = String(value.prefix(128)) } }
-    }
-}
-
-/// Top-bar host switcher: every saved host (checkmark on the active one), then "Add new host".
-struct HostMenu: View {
-    let model: HostsModel
-    let add: () -> Void
-
-    var body: some View {
-        let rows = model.rows
-        let current = model.active.flatMap { model.row($0) }
-        Menu {
-            Section {
-                ForEach(rows, id: \.saved.id) { row in
-                    let status = hostStatus(row)
-                    Button { model.choose(row.saved.id) } label: {
-                        if row.saved.id == model.active {
-                            Label { Text(row.saved.label); Text(status) } icon: { Image(systemName: "checkmark") }
-                        } else {
-                            Text(row.saved.label); Text(status)
-                        }
-                    }
-                    .disabled(row.fatal || row.busy || row.view?.auth_state == "signing_out")
-                    .accessibilityIdentifier("host-menu-\(row.saved.id)")
-                }
-            }
-            Section {
-                Button(action: add) { Label("Add new host", systemImage: "plus") }
-                    .disabled(rows.count >= HostsModel.maxHosts)
-                    .accessibilityIdentifier("host-menu-add")
-            }
-        } label: {
-            HStack(spacing: 6) {
-                if let current { Circle().fill(hostDotColor(current)).frame(width: 7, height: 7) }
-                Text(current?.saved.label ?? "Hosts").font(VerdeTheme.ui(13, bold: true)).lineLimit(1)
-                    .frame(maxWidth: 140)
-                Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(VerdeTheme.muted)
-            }
-            .padding(.horizontal, 8).frame(height: 32)
-            .modifier(ToolbarChrome())
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
-        }
-        .disabled(model.loading)
-        .accessibilityLabel("Host: " + (current.map { "\($0.saved.label), \(hostStatus($0))" } ?? "none"))
-        .accessibilityHint("Switch host or add a new one")
-        .accessibilityIdentifier("host-menu")
     }
 }
 
@@ -155,7 +132,7 @@ private struct HostCard: View {
                     // The status is part of the row's text, never the dot's colour alone.
                     VStack(alignment: .leading, spacing: 2) {
                         Text(row.saved.label).font(VerdeTheme.ui(16, bold: true))
-                        Text(model.active == id ? "\(status) · Selected" : status).font(VerdeTheme.ui(13)).foregroundStyle(VerdeTheme.muted)
+                        Text(model.active == id ? "\(status) · Main device" : status).font(VerdeTheme.ui(13)).foregroundStyle(VerdeTheme.muted)
                             .accessibilityIdentifier("hostStatus")
                     }
                     Spacer(minLength: 4)
@@ -170,7 +147,7 @@ private struct HostCard: View {
             .buttonStyle(.plain)
             .disabled(pending || row.fatal)
             .accessibilityElement(children: .combine)
-            .accessibilityHint(usable ? (model.active == id ? "Opens Home" : "Uses this host") : "Reviews the pairing")
+            .accessibilityHint(usable ? (model.active == id ? "Your main device" : "Makes this your main device, for the companion and theme") : "Reviews the pairing")
             .accessibilityIdentifier("host-row-\(id)")
             Menu {
                 Button("Rename machine") { nickname = row.saved.label; renaming = true }
