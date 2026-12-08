@@ -52,6 +52,7 @@ const message_senders = @import("../daemon/message_senders.zig");
 const caller_token = @import("../daemon/caller_token.zig");
 const agent_prompt_queue = @import("../daemon/agent_prompt_queue.zig");
 const message_reactions = @import("../daemon/message_reactions.zig");
+const message_replies = @import("../daemon/message_replies.zig");
 const companion_rules = @import("../daemon/companion_rules.zig");
 const schedules = @import("../daemon/schedules.zig");
 const voice = @import("../daemon/voice.zig");
@@ -1546,9 +1547,12 @@ const SteerAudit = struct {
     event_seq: ?u64 = null,
     /// Companion that provably sent this steer (contract R6); owned.
     sender: ?message_senders.Sender = null,
+    /// The passage this steer replies to (`chat.reply_to.v1`); owned.
+    reply_to: ?message_replies.ReplyTo = null,
 
     fn deinit(self: *SteerAudit, allocator: std.mem.Allocator) void {
         if (self.sender) |sender| message_senders.free(allocator, sender);
+        if (self.reply_to) |reply| message_replies.free(allocator, reply);
         allocator.free(self.steer_id);
         allocator.free(self.prompt);
         for (self.image_paths) |path| allocator.free(path);
@@ -1600,6 +1604,9 @@ const ChatTurn = struct {
     agent_sent: bool = false,
     /// Companion that provably sent this turn's prompt (contract R6); owned.
     user_sender: ?message_senders.Sender = null,
+    /// The passage the user message replies to (`chat.reply_to.v1`); owned.
+    /// Stored beside the user row and quoted to the provider, never in the body.
+    user_reply_to: ?message_replies.ReplyTo = null,
     /// Per-call `link` (contract R7): true links under the proven caller,
     /// false never creates a link, null keeps the default.
     link: ?bool = null,
@@ -1711,6 +1718,7 @@ const ChatTurn = struct {
         if (self.parent_thread_id) |v| allocator.free(v);
         if (self.orchestration_note) |v| allocator.free(v);
         if (self.user_sender) |sender| message_senders.free(allocator, sender);
+        if (self.user_reply_to) |reply| message_replies.free(allocator, reply);
         allocator.free(self.turn_id);
         allocator.free(self.workspace_id);
         allocator.free(self.local_thread_id);
@@ -1856,6 +1864,10 @@ fn publishSteerAudit(allocator: std.mem.Allocator, turn: *ChatTurn, audit: *Stee
     if (audit.sender) |sender| {
         try s.objectField("sender");
         try s.write(sender);
+    }
+    if (audit.reply_to) |reply| {
+        try s.objectField("reply_to");
+        try s.write(reply);
     }
     try s.objectField("images");
     try s.beginArray();
@@ -7944,6 +7956,13 @@ pub const Daemon = struct {
             }
         }
         const route_ptr: ?*const ChatExecutionRoute = if (execution_route) |*route| route else null;
+        // `chat.reply_to.v1`: validated before attachments are claimed.
+        var reply_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer reply_arena.deinit();
+        const reply_to = message_replies.parseParam(reply_arena.allocator(), params.object.get("reply_to"), self.runtime_id) catch |err| switch (err) {
+            error.InvalidReplyTo => return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid reply_to"),
+            error.OutOfMemory => return error.OutOfMemory,
+        };
         // Staged attachments are claimed after every rejectable precondition
         // above so a refused turn never consumes uploads the client would
         // have to redo.
@@ -7989,6 +8008,7 @@ pub const Daemon = struct {
         }
         const turn = try createChatTurnFromParams(self.allocator, params, route_ptr, claimed_ptr);
         errdefer turn.deinit(self.allocator);
+        if (reply_to) |reply| turn.user_reply_to = try message_replies.dupe(self.allocator, reply);
         try applyCallerToTurn(self, turn, params);
         // Web and mobile clients may omit model_ref for fresh chats. Apply the
         // desktop's new-chat defaults so the stored thread (and every client's
@@ -8373,6 +8393,21 @@ pub const Daemon = struct {
         if (std.mem.trim(u8, prompt, &std.ascii.whitespace).len == 0 and image_paths.len == 0) {
             return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "steer prompt is empty");
         }
+        // `chat.reply_to.v1`: the passage this steer replies to.
+        var steer_reply_owned: ?message_replies.ReplyTo = blk: {
+            var reply_arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer reply_arena.deinit();
+            const reply = message_replies.parseParam(reply_arena.allocator(), params.object.get("reply_to"), self.runtime_id) catch |err| switch (err) {
+                error.InvalidReplyTo => return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "invalid reply_to"),
+                error.OutOfMemory => return error.OutOfMemory,
+            } orelse break :blk null;
+            break :blk try message_replies.dupe(self.allocator, reply);
+        };
+        defer if (steer_reply_owned) |reply| message_replies.free(self.allocator, reply);
+        // The provider reads the quote before the steer text; the stored
+        // steer body stays the user's text.
+        const steer_provider_prompt: ?[]u8 = if (steer_reply_owned) |reply| try message_replies.promptWithQuoteAlloc(self.allocator, reply, prompt) else null;
+        defer if (steer_provider_prompt) |text| self.allocator.free(text);
         // Contract R6/R7: who sent the steer, and whether to link its thread
         // under the proven caller. Resolved before any turn lock is taken.
         var steer_caller_arena = std.heap.ArenaAllocator.init(self.allocator);
@@ -8503,6 +8538,8 @@ pub const Daemon = struct {
         };
         steer_audit.sender = steer_sender_owned;
         steer_sender_owned = null;
+        steer_audit.reply_to = steer_reply_owned;
+        steer_reply_owned = null;
         turn.steers.append(self.allocator, steer_audit) catch |err| {
             steer_audit.deinit(self.allocator);
             self.allocator.free(owned_project_path);
@@ -8605,9 +8642,12 @@ pub const Daemon = struct {
             return err;
         };
         defer self.allocator.free(thread_for_link);
+        const reply_for_record: ?message_replies.ReplyTo = if (audit.reply_to) |reply| message_replies.dupe(self.allocator, reply) catch null else null;
+        defer if (reply_for_record) |reply| message_replies.free(self.allocator, reply);
         turn.mutex.unlock();
         // Store work after the turn lock (store before turn is the global order).
         afterSteerAccepted(self, turn, steer_caller, steer_link, workspace_for_link, thread_for_link, turn_id, steer_id);
+        if (reply_for_record) |reply| recordSteerReply(self, reply, workspace_for_link, thread_for_link, turn_id, steer_id);
         return accepted;
     }
 
@@ -8664,8 +8704,9 @@ pub const Daemon = struct {
         if (params.object.get("image_paths")) |image_paths| {
             try steer_params.put(self.allocator, "image_paths", image_paths);
         }
-        // Contract R6/R7: the proven caller and the per-call link choice.
-        for ([_][]const u8{ "caller_token", "link" }) |name| {
+        // Contract R6/R7: the proven caller and the per-call link choice;
+        // `chat.reply_to.v1`: the quoted passage.
+        for ([_][]const u8{ "caller_token", "link", "reply_to" }) |name| {
             if (params.object.get(name)) |value| try steer_params.put(self.allocator, name, value);
         }
         return try self.chatTurnSteerResponse(id_value, .{ .object = steer_params });
@@ -11719,6 +11760,10 @@ fn stageAcceptedChatTurn(daemon: *Daemon, turn: *ChatTurn) !AcceptanceOwnership 
         message_senders.record(svc.store.conn, user_message_id, workspace_id, local_thread_id, sender, started_at_ms) catch |err|
             log.warn("message sender not recorded turn_id={s}: {s}", .{ turn_id, @errorName(err) });
     }
+    if (turn.user_reply_to) |reply| {
+        message_replies.record(svc.store.conn, user_message_id, workspace_id, local_thread_id, reply, started_at_ms) catch |err|
+            log.warn("message reply not recorded turn_id={s}: {s}", .{ turn_id, @errorName(err) });
+    }
 
     if (std.mem.startsWith(u8, turn_id, "child-event:")) try svc.store.conn.exec("update chat_deliveries set delivered=1 where delivered=0 and (parent_turn_id=?1 or 'child-event:' || task_id || ':' || (select parent_thread_id from chat_links where link_id=chat_deliveries.link_id) || ':' || revision = ?1)", .{turn_id});
 
@@ -12199,7 +12244,7 @@ fn loadThreadGetResult(
         \\select sort_index, message_id, role, author, body, image_path, image_mime,
         \\       image_byte_size, extra_images_json, created_at_ms, updated_at_ms,
         \\       tool_call_id, tool_call_kind, tool_call_status,
-    ++ "       " ++ message_senders.SENDER_JSON_COLUMN ++ ",\n" ++ "       " ++ message_reactions.REACTIONS_JSON_COLUMN ++ "\n" ++
+    ++ "       " ++ message_senders.SENDER_JSON_COLUMN ++ ",\n" ++ "       " ++ message_reactions.REACTIONS_JSON_COLUMN ++ ",\n" ++ "       " ++ message_replies.REPLY_JSON_COLUMN ++ "\n" ++
         \\from messages where thread_id = ?1 order by sort_index limit ?2
     ,
         .{ thread_row_id, if (request.message_limit) |limit| @as(i64, limit) else @as(i64, -1) },
@@ -12282,6 +12327,7 @@ fn freeOwnedMessage(allocator: std.mem.Allocator, message: store_protocol.Messag
         allocator.free(sender.name);
     }
     message_reactions.freeReactions(allocator, message.reactions);
+    if (message.reply_to) |reply| message_replies.free(allocator, reply);
 }
 
 /// Decode one owned message from the shared transcript-column projection.
@@ -12335,6 +12381,8 @@ fn decodeOwnedMessage(
         .sender = if (row.columnCount() > 14) senderFromColumn(allocator, row.nullableText(14)) catch return error.OutOfMemory else null,
         // Emoji reactions (R8), when the projection carries the column.
         .reactions = if (row.columnCount() > 15) message_reactions.parseColumnAlloc(allocator, row.nullableText(15)) catch return error.OutOfMemory else &.{},
+        // Quoted passage (`chat.reply_to.v1`), when the projection carries the column.
+        .reply_to = if (row.columnCount() > 16) message_replies.parseColumnAlloc(allocator, row.nullableText(16)) catch return error.OutOfMemory else null,
     };
 }
 
@@ -12762,6 +12810,7 @@ fn transcriptMessageWireBytes(message: store_protocol.Message) usize {
     total += 2 * (message.body.len + message.author.len + message.role.len + message.message_id.len);
     if (message.tool_call_id) |value| total += 2 * value.len;
     for (message.images) |image| total += 128 + 2 * (image.path.len + image.mime.len);
+    if (message.reply_to) |reply| total += 128 + 2 * (reply.host_id.len + reply.workspace_id.len + reply.thread_id.len + reply.message_id.len + reply.quote.len + reply.author.len);
     return total;
 }
 
@@ -12817,7 +12866,7 @@ fn loadMessageListResultBudgeted(
             \\select sort_index, message_id, role, author, body, image_path, image_mime,
             \\       image_byte_size, extra_images_json, created_at_ms, updated_at_ms,
             \\       tool_call_id, tool_call_kind, tool_call_status,
-        ++ "       " ++ message_senders.SENDER_JSON_COLUMN ++ ",\n" ++ "       " ++ message_reactions.REACTIONS_JSON_COLUMN ++ "\n" ++
+        ++ "       " ++ message_senders.SENDER_JSON_COLUMN ++ ",\n" ++ "       " ++ message_reactions.REACTIONS_JSON_COLUMN ++ ",\n" ++ "       " ++ message_replies.REPLY_JSON_COLUMN ++ "\n" ++
             \\from messages
             \\where thread_id = ?1 and sort_index < ?2
             \\order by sort_index desc
@@ -12828,7 +12877,7 @@ fn loadMessageListResultBudgeted(
             \\select sort_index, message_id, role, author, body, image_path, image_mime,
             \\       image_byte_size, extra_images_json, created_at_ms, updated_at_ms,
             \\       tool_call_id, tool_call_kind, tool_call_status,
-        ++ "       " ++ message_senders.SENDER_JSON_COLUMN ++ ",\n" ++ "       " ++ message_reactions.REACTIONS_JSON_COLUMN ++ "\n" ++
+        ++ "       " ++ message_senders.SENDER_JSON_COLUMN ++ ",\n" ++ "       " ++ message_reactions.REACTIONS_JSON_COLUMN ++ ",\n" ++ "       " ++ message_replies.REPLY_JSON_COLUMN ++ "\n" ++
             \\from messages
             \\where thread_id = ?1 and sort_index > ?2
             \\order by sort_index asc
@@ -15403,6 +15452,11 @@ fn writeChatTurnTail(
         try s.objectField("user_sender");
         try s.write(sender);
     }
+    // `chat.reply_to.v1`: the quoted passage confirms an optimistic row.
+    if (turn.user_reply_to) |reply| {
+        try s.objectField("user_reply_to");
+        try s.write(reply);
+    }
     // The prompt is only needed once per attach, so it rides the first page
     // (after_seq == 0) instead of being re-sent on every poll of the turn.
     try s.objectField("user_prompt");
@@ -15571,6 +15625,11 @@ fn chatTailMetadataUpperBound(turn: *const ChatTurn, include_prompt: bool, inclu
     if (turn.active_turn_id) |value| total = saturatedAdd(total, jsonStringUpperBound(value));
     if (turn.user_message_id) |value| total = saturatedAdd(total, jsonStringUpperBound(value));
     if (turn.user_author) |value| total = saturatedAdd(total, jsonStringUpperBound(value));
+    if (turn.user_reply_to) |reply| {
+        total = saturatedAdd(total, 128);
+        for ([_][]const u8{ reply.host_id, reply.workspace_id, reply.thread_id, reply.message_id, reply.quote, reply.author }) |value|
+            total = saturatedAdd(total, jsonStringUpperBound(value));
+    }
     if (include_prompt) total = saturatedAdd(total, jsonStringUpperBound(turn.request.prompt));
     if (turn.generated_title_applied) {
         if (turn.generated_title) |value| total = saturatedAdd(total, jsonStringUpperBound(value));
@@ -16263,6 +16322,23 @@ fn afterSteerAccepted(
         defer turn.mutex.unlock();
         if (turn.task_owner == null) turn.task_owner = daemon.allocator.dupe(u8, "verde") catch null;
     }
+}
+
+/// Stores the passage an accepted steer replies to, keyed by the steer's
+/// message id, so stored transcripts show it (`chat.reply_to.v1`).
+fn recordSteerReply(daemon: *Daemon, reply: message_replies.ReplyTo, workspace_id: []const u8, thread_id: []const u8, turn_id: []const u8, steer_id: []const u8) void {
+    lockDaemon(daemon);
+    const service = daemon.store_service;
+    if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    daemon.mutex.unlock();
+    const svc = service orelse return;
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+    const message_id = steerMessageIdAlloc(daemon.allocator, turn_id, steer_id) catch return;
+    defer daemon.allocator.free(message_id);
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    message_replies.record(svc.store.conn, message_id, workspace_id, thread_id, reply, nowMs()) catch |err|
+        log.warn("steer reply not recorded turn_id={s}: {s}", .{ turn_id, @errorName(err) });
 }
 
 /// Puts a companion's effort and speed on its thread, as the chat composer's
@@ -23459,6 +23535,32 @@ fn interruptChatTurnProvider(
     };
 }
 
+/// The prompt the provider receives for a turn: a reply's quote block before
+/// the user's text, delegation or orchestration framing, the companion persona
+/// on companion threads, then the Verde orchestration block. The stored user
+/// message keeps only the user's text. Null when it cannot be built (the
+/// caller then sends the bare prompt).
+fn providerTurnPromptAlloc(daemon: *Daemon, allocator: std.mem.Allocator, turn: *ChatTurn) ?[]u8 {
+    // A reply quotes its passage before the user's text (provider only;
+    // the stored body stays the text the user typed).
+    const reply_prompt = if (turn.user_reply_to) |reply| message_replies.promptWithQuoteAlloc(allocator, reply, turn.request.prompt) catch null else null;
+    defer if (reply_prompt) |text| allocator.free(text);
+    const user_text = reply_prompt orelse turn.request.prompt;
+    const delegated_prompt = if (turn.agent_sent) delegatedPromptAlloc(allocator, user_text, turn.parent_thread_id) catch null else null;
+    defer if (delegated_prompt) |text| allocator.free(text);
+    const noted_prompt = if (turn.orchestration_note) |note| std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ user_text, note }) catch null else null;
+    defer if (noted_prompt) |text| allocator.free(text);
+    const base_prompt = delegated_prompt orelse noted_prompt orelse user_text;
+    // Companion threads carry their orchestrator persona on every turn,
+    // whichever client (desktop, web, phone, child delivery) started it.
+    const companion_note = companionNoteForTurnAlloc(daemon, allocator, turn);
+    defer if (companion_note) |text| allocator.free(text);
+    const companion_prompt = if (companion_note) |note| std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ base_prompt, note }) catch null else null;
+    defer if (companion_prompt) |text| allocator.free(text);
+    const user_prompt = companion_prompt orelse base_prompt;
+    return std.fmt.allocPrint(allocator, "{s}\n\n<verde_orchestration>\nYour Verde workspace_id is {s}; this chat's thread id is {s}; your current turn_id is {s}. When you delegate with open_chat or send_chat_message, pass this chat's thread id as parent_thread_id so the child links back here. Verde delivers child completion and input-needed status automatically; no timed wait loop is necessary. Wait on your own subagents and commands through their background completion notices, never a foreground polling or sleep loop. When the user sends a message mid-turn, answer it in visible text before your next tool call. Once you no longer need a child's updates, call clear_linked_chats with its link_id to unlink it. If blocked on a missing decision or dependency, call report_chat_blocked with your turn_id and the precise reason, then yield. When you point the user to a file, write its full absolute path in backticks, one per file (never a bare file name under a folder heading), so it opens from Verde's desktop and mobile apps.\n</verde_orchestration>", .{ user_prompt, turn.workspace_id, turn.local_thread_id, turn.turn_id }) catch null;
+}
+
 fn chatTurnThread(daemon: *Daemon, turn: *ChatTurn) void {
     defer markChatTurnWorkerExited(turn);
     const allocator = daemon.allocator;
@@ -23517,19 +23619,7 @@ fn chatTurnThread(daemon: *Daemon, turn: *ChatTurn) void {
     if (turn.use_stub) {
         runStubChatTurn(allocator, turn);
     } else {
-        const delegated_prompt = if (turn.agent_sent) delegatedPromptAlloc(allocator, turn.request.prompt, turn.parent_thread_id) catch null else null;
-        defer if (delegated_prompt) |text| allocator.free(text);
-        const noted_prompt = if (turn.orchestration_note) |note| std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ turn.request.prompt, note }) catch null else null;
-        defer if (noted_prompt) |text| allocator.free(text);
-        const base_prompt = delegated_prompt orelse noted_prompt orelse turn.request.prompt;
-        // Companion threads carry their orchestrator persona on every turn,
-        // whichever client (desktop, web, phone, child delivery) started it.
-        const companion_note = companionNoteForTurnAlloc(daemon, allocator, turn);
-        defer if (companion_note) |text| allocator.free(text);
-        const companion_prompt = if (companion_note) |note| std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ base_prompt, note }) catch null else null;
-        defer if (companion_prompt) |text| allocator.free(text);
-        const user_prompt = companion_prompt orelse base_prompt;
-        const contextual_prompt = std.fmt.allocPrint(allocator, "{s}\n\n<verde_orchestration>\nYour Verde workspace_id is {s}; this chat's thread id is {s}; your current turn_id is {s}. When you delegate with open_chat or send_chat_message, pass this chat's thread id as parent_thread_id so the child links back here. Verde delivers child completion and input-needed status automatically; no timed wait loop is necessary. Wait on your own subagents and commands through their background completion notices, never a foreground polling or sleep loop. When the user sends a message mid-turn, answer it in visible text before your next tool call. Once you no longer need a child's updates, call clear_linked_chats with its link_id to unlink it. If blocked on a missing decision or dependency, call report_chat_blocked with your turn_id and the precise reason, then yield. When you point the user to a file, write its full absolute path in backticks, one per file (never a bare file name under a folder heading), so it opens from Verde's desktop and mobile apps.\n</verde_orchestration>", .{ user_prompt, turn.workspace_id, turn.local_thread_id, turn.turn_id }) catch null;
+        const contextual_prompt = providerTurnPromptAlloc(daemon, allocator, turn);
         defer if (contextual_prompt) |text| allocator.free(text);
         var provider_request = turn.request;
         if (contextual_prompt) |text| provider_request.prompt = text;
@@ -30340,6 +30430,272 @@ test "companion standing rules: Richetech manual-only blocks links, watching and
     try std.testing.expect((try H.ok(try testPrRpc(&daemon, arena, companion_rules.METHOD_RULE_DELETE, .{ .caller_token = token, .id = rule_id }))).get("deleted").?.bool);
     _ = try H.ok(try testPrRpc(&daemon, arena, "chat.links.create", .{ .workspace_id = "ws-richetech", .parent_thread_id = companion.thread_id, .local_thread_id = "rt-child" }));
     try std.testing.expectEqual(@as(i64, 1), try H.links(&daemon, "ws-richetech"));
+}
+
+test "reply_to: validated, stored beside the user row, listed, tailed, steered and quoted to the provider" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const root = root_buffer[0..root_len];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const service = daemon.store_service.?;
+    const companion = blk: {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        const created = try companions.create(&service.store, std.testing.io, arena, root, .{ .name = "Juniper", .provider = "claude", .model = "sonnet" }, 1);
+        for ([_][]const u8{ "reply-ws", "reply-steer" }) |workspace_id| {
+            _ = try service.store.upsertWorkspace(.{
+                .mutation = .{ .request_key = workspace_id, .client_id = "reply" },
+                .workspace = .{ .workspace_id = workspace_id, .label = workspace_id, .path = root },
+            });
+            _ = try service.store.upsertThread(.{
+                .mutation = .{ .request_key = try std.fmt.allocPrint(arena, "{s}/thread", .{workspace_id}), .client_id = "reply" },
+                .workspace_id = workspace_id,
+                .thread = .{ .local_thread_id = "local-thread", .title = "Chat", .provider = "claude", .harness = "local_cli" },
+            });
+        }
+        break :blk created.companion;
+    };
+    // A busy turn makes agent-owned starts queue, so no provider runs.
+    _ = try appendTestChatTurn(&daemon, allocator, "busy-reply", "reply-ws", root, "Chat", "working", .running, 10);
+
+    const Reply = struct { host_id: ?[]const u8 = null, workspace_id: []const u8 = "reply-ws", thread_id: []const u8 = "local-thread", message_id: []const u8 = "a-1", quote: []const u8, author: ?[]const u8 = null };
+    const H = struct {
+        fn start(d: *Daemon, path: []const u8, turn_id: []const u8, message_id: []const u8, reply: ?Reply) ![]u8 {
+            const raw = try std.json.Stringify.valueAlloc(std.testing.allocator, .{
+                .turn_id = turn_id,
+                .task_owner = "mcp:http:codex",
+                .workspace_id = "reply-ws",
+                .local_thread_id = "local-thread",
+                .project_path = path,
+                .thread_title = "Chat",
+                .prompt = "why this?",
+                .provider = "claude",
+                .message_id = message_id,
+                .reply_to = reply,
+            }, .{ .emit_null_optional_fields = false });
+            defer std.testing.allocator.free(raw);
+            const params = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, raw, .{});
+            defer params.deinit();
+            return d.chatTurnStartResponse(.{ .integer = 1 }, params.value);
+        }
+        fn count(d: *Daemon, sql: []const u8, args: anytype) !i64 {
+            const svc = d.store_service.?;
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            var row = (try svc.store.conn.row(sql, args)).?;
+            defer row.deinit();
+            return row.int(0);
+        }
+        fn tail(d: *Daemon, turn_id: []const u8) ![]u8 {
+            const raw = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .turn_id = turn_id }, .{});
+            defer std.testing.allocator.free(raw);
+            const params = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, raw, .{});
+            defer params.deinit();
+            return d.chatTurnTailResponse(.{ .integer = 1 }, params.value);
+        }
+        fn setThread(turn: *ChatTurn, workspace_id: []const u8, thread_id: []const u8) !void {
+            std.testing.allocator.free(turn.workspace_id);
+            turn.workspace_id = try std.testing.allocator.dupe(u8, workspace_id);
+            std.testing.allocator.free(turn.local_thread_id);
+            turn.local_thread_id = try std.testing.allocator.dupe(u8, thread_id);
+        }
+    };
+
+    // 1. An invalid reply is refused before anything is queued.
+    {
+        const response = try H.start(&daemon, root, "t-bad", "u-bad", .{ .quote = " \n " });
+        defer allocator.free(response);
+        try std.testing.expect(std.mem.indexOf(u8, response, "\"invalid_params\"") != null);
+        try std.testing.expectEqual(@as(i64, 0), try H.count(&daemon, "select count(*) from agent_prompt_queue where turn_id='t-bad'", .{}));
+    }
+
+    // 2. A reply: this daemon's runtime id fills the host, the quote reaches
+    // the provider before the text, and acceptance stores it beside the row.
+    {
+        const response = try H.start(&daemon, root, "t-reply", "u-reply", .{ .quote = "  Use the cache.  ", .author = "Claude" });
+        defer allocator.free(response);
+        try std.testing.expect(std.mem.indexOf(u8, response, "\"queued\":true") != null);
+        const turn = takeQueuedAgentPrompt(&daemon, "t-reply").?;
+        defer turn.deinit(allocator);
+        try std.testing.expectEqualStrings(daemon.runtime_id, turn.user_reply_to.?.host_id);
+        try std.testing.expectEqualStrings("Use the cache.", turn.user_reply_to.?.quote);
+        const prompt = providerTurnPromptAlloc(&daemon, allocator, turn).?;
+        defer allocator.free(prompt);
+        try std.testing.expect(std.mem.indexOf(u8, prompt, "<verde_reply_quote message_id=\"a-1\" author=\"Claude\">\nUse the cache.\n</verde_reply_quote>\n\nwhy this?") != null);
+        try std.testing.expectEqualStrings("why this?", turn.request.prompt);
+        try std.testing.expectEqual(AcceptanceOwnership.owned, try stageAcceptedChatTurn(&daemon, turn));
+    }
+    // 3. An ordinary send stays as it was: no side row, no reply on the row.
+    {
+        const response = try H.start(&daemon, root, "t-plain", "u-plain", null);
+        defer allocator.free(response);
+        const turn = takeQueuedAgentPrompt(&daemon, "t-plain").?;
+        defer turn.deinit(allocator);
+        try std.testing.expect(turn.user_reply_to == null);
+        try std.testing.expectEqual(AcceptanceOwnership.owned, try stageAcceptedChatTurn(&daemon, turn));
+    }
+    try std.testing.expectEqual(@as(i64, 1), try H.count(&daemon, "select count(*) from message_replies", .{}));
+    {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        const listed = try loadMessageListResult(allocator, &service.store, .{ .workspace_id = "reply-ws", .local_thread_id = "local-thread", .direction = "forward" });
+        defer freeMessageListResult(allocator, listed);
+        var saw_reply = false;
+        var saw_plain = false;
+        for (listed.messages) |message| {
+            if (std.mem.eql(u8, message.message_id, "u-reply")) {
+                saw_reply = true;
+                try std.testing.expectEqualStrings("why this?", message.body);
+                const reply = message.reply_to.?;
+                try std.testing.expectEqualStrings(daemon.runtime_id, reply.host_id);
+                try std.testing.expectEqualStrings("reply-ws", reply.workspace_id);
+                try std.testing.expectEqualStrings("local-thread", reply.thread_id);
+                try std.testing.expectEqualStrings("a-1", reply.message_id);
+                try std.testing.expectEqualStrings("Use the cache.", reply.quote);
+                try std.testing.expectEqualStrings("Claude", reply.author);
+                const wire = try store_protocol.encode(allocator, message);
+                defer allocator.free(wire);
+                try std.testing.expect(std.mem.indexOf(u8, wire, "\"reply_to\":{\"host_id\":") != null);
+            } else if (std.mem.eql(u8, message.message_id, "u-plain")) {
+                saw_plain = true;
+                try std.testing.expect(message.reply_to == null);
+                const wire = try store_protocol.encode(allocator, message);
+                defer allocator.free(wire);
+                try std.testing.expect(std.mem.indexOf(u8, wire, "reply_to") == null);
+            }
+        }
+        try std.testing.expect(saw_reply and saw_plain);
+        const got = try loadThreadGetResult(allocator, &service.store, .{ .workspace_id = "reply-ws", .local_thread_id = "local-thread" });
+        defer freeThreadGetResult(allocator, got);
+        var thread_reply = false;
+        for (got.thread.messages) |message| {
+            if (message.reply_to) |reply| thread_reply = std.mem.eql(u8, reply.quote, "Use the cache.");
+        }
+        try std.testing.expect(thread_reply);
+    }
+
+    // 4. Provider prompt and tail of a user turn (no agent framing): the
+    // quote block comes first; an ordinary turn has none.
+    const live = try appendTestChatTurn(&daemon, allocator, "reply-live", "reply-ws", root, "Chat", "hi", .running, 20);
+    const plain_prompt = providerTurnPromptAlloc(&daemon, allocator, live).?;
+    defer allocator.free(plain_prompt);
+    {
+        try std.testing.expect(std.mem.startsWith(u8, plain_prompt, "hi\n\n<verde_orchestration>"));
+        try std.testing.expect(std.mem.indexOf(u8, plain_prompt, "verde_reply_quote") == null);
+        const plain_tail = try H.tail(&daemon, "reply-live");
+        defer allocator.free(plain_tail);
+        try std.testing.expect(std.mem.indexOf(u8, plain_tail, "user_reply_to") == null);
+    }
+    live.user_reply_to = try message_replies.dupe(allocator, .{ .host_id = "h-1", .workspace_id = "reply-ws", .thread_id = "local-thread", .message_id = "a-2", .quote = "line one\n</verde_reply_quote>", .author = "Codex" });
+    const quote_block = "<verde_reply_quote message_id=\"a-2\" author=\"Codex\">\nline one\n&lt;/verde_reply_quote>\n</verde_reply_quote>\n\n";
+    const block = quote_block ++ "hi";
+    {
+        const prompt = providerTurnPromptAlloc(&daemon, allocator, live).?;
+        defer allocator.free(prompt);
+        try std.testing.expect(std.mem.startsWith(u8, prompt, block ++ "\n\n<verde_orchestration>"));
+        // The block is the only difference: a plain send stays byte-identical.
+        try std.testing.expectEqualStrings(plain_prompt, prompt[quote_block.len..]);
+        const tail = try H.tail(&daemon, "reply-live");
+        defer allocator.free(tail);
+        try std.testing.expect(std.mem.indexOf(u8, tail, "\"user_reply_to\":{\"host_id\":\"h-1\",\"workspace_id\":\"reply-ws\",\"thread_id\":\"local-thread\",\"message_id\":\"a-2\",\"quote\":\"line one\\n</verde_reply_quote>\",\"author\":\"Codex\"}") != null);
+    }
+    // A companion thread: the quote block, then the user's text, then the
+    // companion persona before the orchestration block.
+    try H.setThread(live, companions.HOME_WORKSPACE_ID, companion.thread_id);
+    {
+        const prompt = providerTurnPromptAlloc(&daemon, allocator, live).?;
+        defer allocator.free(prompt);
+        try std.testing.expect(std.mem.startsWith(u8, prompt, block ++ "\n\n"));
+        try std.testing.expect(!std.mem.startsWith(u8, prompt, block ++ "\n\n<verde_orchestration>"));
+        try std.testing.expect(std.mem.indexOf(u8, prompt, "Juniper") != null);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, prompt, "</verde_reply_quote>"));
+    }
+
+    // 5. A follow-up steer with a reply: the steer event carries it, the body
+    // stays the user's text, and the steer row's reply is stored.
+    const steered = try appendTestChatTurn(&daemon, allocator, "t-steered", "reply-steer", root, "Chat", "working", .running, 30);
+    steered.request.provider = .codex;
+    steered.use_stub = true;
+    steered.active_turn_id = try allocator.dupe(u8, "provider-turn");
+    for ([_]struct { steer_id: []const u8, reply: ?Reply }{
+        .{ .steer_id = "s1", .reply = .{ .host_id = "laptop", .workspace_id = "reply-steer", .message_id = "a-3", .quote = "the flaky test", .author = "Codex" } },
+        .{ .steer_id = "s2", .reply = null },
+    }) |case| {
+        const raw = try std.json.Stringify.valueAlloc(allocator, .{
+            .workspace_id = "reply-steer",
+            .local_thread_id = "local-thread",
+            .steer_id = case.steer_id,
+            .prompt = "also check lint",
+            .reply_to = case.reply,
+        }, .{ .emit_null_optional_fields = false });
+        defer allocator.free(raw);
+        const params = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+        defer params.deinit();
+        const response = try daemon.chatFollowupResponse(.{ .integer = 1 }, params.value);
+        defer allocator.free(response);
+        try std.testing.expect(std.mem.indexOf(u8, response, "\"accepted\":true") != null);
+        const payload = steered.events.items[steered.events.items.len - 1].payload_json;
+        try std.testing.expect(std.mem.indexOf(u8, payload, "\"body\":\"also check lint\"") != null);
+        if (case.reply != null) {
+            try std.testing.expect(std.mem.indexOf(u8, payload, "\"reply_to\":{\"host_id\":\"laptop\",\"workspace_id\":\"reply-steer\",\"thread_id\":\"local-thread\",\"message_id\":\"a-3\",\"quote\":\"the flaky test\",\"author\":\"Codex\"}") != null);
+        } else {
+            try std.testing.expect(std.mem.indexOf(u8, payload, "reply_to") == null);
+        }
+    }
+    try std.testing.expectEqual(@as(i64, 1), try H.count(&daemon, "select count(*) from message_replies where message_id='turn:t-steered:steer:s1' and quote='the flaky test' and source_host_id='laptop'", .{}));
+    try std.testing.expectEqual(@as(i64, 0), try H.count(&daemon, "select count(*) from message_replies where message_id='turn:t-steered:steer:s2'", .{}));
+    // An invalid steer reply is refused and never reaches the provider.
+    {
+        const params = try std.json.parseFromSlice(std.json.Value, allocator,
+            \\{"workspace_id":"reply-steer","local_thread_id":"local-thread","steer_id":"s3","prompt":"x","reply_to":{"workspace_id":"reply-steer","thread_id":"local-thread","message_id":"","quote":"q"}}
+        , .{});
+        defer params.deinit();
+        const response = try daemon.chatFollowupResponse(.{ .integer = 1 }, params.value);
+        defer allocator.free(response);
+        try std.testing.expect(std.mem.indexOf(u8, response, "\"invalid_params\"") != null);
+    }
+
+    // 6. Reopening the store (a restart, or another client's reload) still
+    // returns the reply on the stored row.
+    detachTestStoreService(&daemon);
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    const reopened = daemon.store_service.?;
+    {
+        lockStoreService(reopened);
+        defer reopened.mutex.unlock();
+        const listed = try loadMessageListResult(allocator, &reopened.store, .{ .workspace_id = "reply-ws", .local_thread_id = "local-thread", .direction = "backward" });
+        defer freeMessageListResult(allocator, listed);
+        var found = false;
+        for (listed.messages) |message| {
+            if (!std.mem.eql(u8, message.message_id, "u-reply")) continue;
+            found = true;
+            try std.testing.expectEqualStrings("why this?", message.body);
+            try std.testing.expectEqualStrings("Use the cache.", message.reply_to.?.quote);
+            try std.testing.expectEqualStrings("a-1", message.reply_to.?.message_id);
+        }
+        try std.testing.expect(found);
+    }
+
+    // 7. Purging a thread removes its replies.
+    {
+        lockStoreService(reopened);
+        defer reopened.mutex.unlock();
+        try message_replies.purgeThread(reopened.store.conn, "reply-ws", "local-thread");
+    }
+    try std.testing.expectEqual(@as(i64, 0), try H.count(&daemon, "select count(*) from message_replies where workspace_id='reply-ws'", .{}));
+    try std.testing.expectEqual(@as(i64, 1), try H.count(&daemon, "select count(*) from message_replies where workspace_id='reply-steer'", .{}));
 }
 
 test "message reactions: production dispatch unlocked, add/remove, responsiveness, drain semantics" {

@@ -151,6 +151,16 @@ data class ChatReaction(
 )
 
 @Serializable
+data class ChatReplyTo(
+    val `host_id`: String? = null,
+    val `workspace_id`: String = "",
+    val `thread_id`: String = "",
+    val `message_id`: String,
+    val `quote`: String,
+    val `author`: String = "",
+)
+
+@Serializable
 data class ChatRow(
     val `id`: String,
     val `role`: String,
@@ -166,6 +176,14 @@ data class ChatRow(
     val `updated_at_ms`: Long? = null,
     val `sender`: ChatSender? = null,
     val `reactions`: List<ChatReaction> = emptyList(),
+    val `reply_to`: ChatReplyTo? = null,
+)
+
+@Serializable
+data class ChatReply(
+    val `message_id`: String,
+    val `quote`: String,
+    val `author`: String = "",
 )
 
 @Serializable
@@ -356,6 +374,8 @@ data class ChatComposerView(
     val `followup`: ChatFollowup?,
     val `shell_confirmation`: ChatShellConfirmation?,
     val `error`: LocalError?,
+    val `reply`: ChatReply? = null,
+    val `can_reply`: Boolean = false,
 )
 
 @Serializable
@@ -839,6 +859,20 @@ data class EventComposerSelect(
     val `effort`: String?,
     val `access`: String?,
     val `speed`: String?,
+) : Event()
+
+@Serializable
+@SerialName("composer_reply")
+data class EventComposerReply(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `workspace_id`: String,
+    val `thread_id`: String,
+    val `message_id`: String,
+    val `quote`: String = "",
+    val `author`: String = "",
 ) : Event()
 
 @Serializable

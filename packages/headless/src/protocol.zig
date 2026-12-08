@@ -409,6 +409,7 @@ pub const RUNTIME_CAPABILITY_NAMES = RUNTIME_CAPABILITY_NAMES_BASE ++
         ISSUES_CAPABILITY,
         PR_CHECKS_CAPABILITY,
         workspace_files_protocol.WRITE_CAPABILITY,
+        CHAT_REPLY_TO_CAPABILITY,
     };
 
 // Mobile capability names. Advertising a name promises the feature works;
@@ -437,6 +438,10 @@ pub const ISSUES_CAPABILITY: []const u8 = "issues.v1";
 /// `git.changes.pr_status|pr_merge|pr_ready`: pull request checks, merge and
 /// ready-for-review (git_changes_protocol.zig).
 pub const PR_CHECKS_CAPABILITY: []const u8 = "git.changes.pr_checks.v1";
+/// Optional `reply_to` (a quoted passage) on `chat.turn.start`,
+/// `chat.turn.steer` and `chat.followup`, stored beside the user message and
+/// returned on reads (store_protocol.MessageReplyTo); store-backed.
+pub const CHAT_REPLY_TO_CAPABILITY: []const u8 = "chat.reply_to.v1";
 
 /// Reserved names that must not be advertised yet; tests assert their absence.
 /// To turn one on, the owning task moves its constant from this list into

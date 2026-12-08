@@ -327,15 +327,18 @@ pub const Message = struct {
     sender: ?MessageSender = null,
     /// Emoji reactions (companions R8), grouped by emoji. Omitted when empty.
     reactions: []const MessageReaction = &.{},
+    /// The passage a user message replies to (`chat.reply_to.v1`). Omitted
+    /// when absent.
+    reply_to: ?MessageReplyTo = null,
 
     /// Same JSON as the default struct encoding, except that a null `sender`
-    /// and empty `reactions` are omitted, so message fingerprints from before
-    /// R6 still match.
+    /// or `reply_to` and empty `reactions` are omitted, so message
+    /// fingerprints from before R6 still match.
     pub fn jsonStringify(self: Message, s: anytype) !void {
         try s.beginObject();
         inline for (std.meta.fields(Message)) |field| {
             const value = @field(self, field.name);
-            const skip = if (comptime std.mem.eql(u8, field.name, "sender"))
+            const skip = if (comptime std.mem.eql(u8, field.name, "sender") or std.mem.eql(u8, field.name, "reply_to"))
                 value == null
             else if (comptime std.mem.eql(u8, field.name, "reactions"))
                 value.len == 0
@@ -374,7 +377,26 @@ test "message JSON omits a null sender and keeps the pre-R6 encoding" {
     const back = try std.json.parseFromSlice(Message, allocator, reacted, .{});
     defer back.deinit();
     try std.testing.expectEqual(@as(u32, 2), back.value.reactions[0].count);
+    const replied = try encode(allocator, Message{ .message_id = "m", .role = "user", .author = "You", .body = "hi", .reply_to = .{ .host_id = "h", .workspace_id = "ws", .thread_id = "t", .message_id = "src", .quote = "a passage", .author = "Codex" } });
+    defer allocator.free(replied);
+    try std.testing.expect(std.mem.endsWith(u8, replied, ",\"reply_to\":{\"host_id\":\"h\",\"workspace_id\":\"ws\",\"thread_id\":\"t\",\"message_id\":\"src\",\"quote\":\"a passage\",\"author\":\"Codex\"}}"));
+    const replied_back = try std.json.parseFromSlice(Message, allocator, replied, .{});
+    defer replied_back.deinit();
+    try std.testing.expectEqualStrings("a passage", replied_back.value.reply_to.?.quote);
 }
+
+/// A quoted passage a user message replies to (`chat.reply_to.v1`). The
+/// same object is the `reply_to` param of `chat.turn.start` / `chat.turn.steer`
+/// (where `host_id` is optional), stored rows, steer events and the tail's
+/// `user_reply_to`. `host_id` is the source host's runtime id.
+pub const MessageReplyTo = struct {
+    host_id: []const u8 = "",
+    workspace_id: []const u8 = "",
+    thread_id: []const u8 = "",
+    message_id: []const u8,
+    quote: []const u8,
+    author: []const u8 = "",
+};
 
 pub const MessageReaction = struct {
     emoji: []const u8,

@@ -2006,3 +2006,193 @@ test "send again while a turn is active queues freshly with new ids and preserve
         try expect(countRpc(&f, "chat.turn.start") == 0);
     }
 }
+
+// ---- replies (`chat.reply_to.v1`) ----
+
+fn composerData(f: *Fixture) !V {
+    return p.get(try f.query("composer"), "data");
+}
+fn draftRevision(f: *Fixture) ![]const u8 {
+    return std.fmt.allocPrint(f.a(), "{d}", .{f.host.state.chat.threads[0].saved.revision});
+}
+
+test "chat reply is set, cleared, bounded and survives a restart with the draft" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    try expect(!p.yes(p.get(try composerData(&f), "can_reply")));
+    f.host.state.rpc.runtime_capabilities = &.{chat.REPLY_CAPABILITY};
+    try expect(p.yes(p.get(try composerData(&f), "can_reply")));
+    try expect(p.get(try composerData(&f), "reply") == .null);
+
+    const before = f.host.state.chat.threads[0].saved.revision;
+    _ = try f.intent("composer_reply", .{ .message_id = "m-assistant", .quote = "  the passage  ", .author = "Claude" });
+    _ = try f.storage(null, false);
+    try expect(f.host.state.chat.threads[0].saved.revision == before + 1);
+    const reply = p.get(try composerData(&f), "reply");
+    try eql("m-assistant", p.s(reply, "message_id"));
+    try eql("the passage", p.s(reply, "quote"));
+    try eql("Claude", p.s(reply, "author"));
+
+    // The pending reply is saved with the draft and restored after a restart.
+    try f.draft("my answer");
+    const saved = try h.encode(f.a(), f.host.state.chat.threads[0].saved);
+    {
+        var restored = try Fixture.init();
+        defer restored.deinit();
+        _ = try restored.intent("thread_open", .{});
+        _ = try restored.storage(saved, false);
+        const view = p.get(try restored.query("composer"), "data");
+        try eql("my answer", p.s(p.get(view, "draft"), "text"));
+        try eql("the passage", p.s(p.get(view, "reply"), "quote"));
+    }
+
+    // An empty message_id clears it; an empty quote is refused and keeps the old one.
+    _ = try f.intent("composer_reply", .{ .message_id = "m-2", .quote = " \n ", .author = "" });
+    const receipts = f.host.state.receipts;
+    try eql("invalid_reply", receipts[receipts.len - 1].operation.@"error".?.code);
+    try eql("m-assistant", f.host.state.chat.threads[0].saved.reply.?.message_id);
+    _ = try f.intent("composer_reply", .{ .message_id = "", .quote = "", .author = "" });
+    _ = try f.storage(null, false);
+    try expect(f.host.state.chat.threads[0].saved.reply == null);
+    try expect(p.get(try composerData(&f), "reply") == .null);
+
+    // A long quote ends with "…" within the byte bound, cut on a UTF-8 boundary.
+    const long = try f.a().alloc(u8, 3000);
+    for (long, 0..) |*b, n| b.* = "\xC3\xA9"[n % 2];
+    const bounded = try chat.boundedReply(f.a(), "m", long, "a" ** 200);
+    try expect(bounded.quote.len <= chat.MAX_REPLY_QUOTE_BYTES);
+    try expect(std.mem.endsWith(u8, bounded.quote, "\u{2026}"));
+    try expect(std.unicode.utf8ValidateSlice(bounded.quote));
+    try expect(bounded.author.len == chat.MAX_REPLY_AUTHOR_BYTES);
+}
+
+test "chat send carries reply_to, shows it on the optimistic row and clears it once accepted" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    try f.draft("agreed");
+    _ = try f.intent("composer_reply", .{ .message_id = "m-assistant", .quote = "the passage", .author = "Claude" });
+    _ = try f.storage(null, false);
+    _ = try f.intent("send", .{ .draft_revision = try draftRevision(&f) });
+    const row = f.host.state.chat.threads[0].overlay[0];
+    try eql("agreed", row.body);
+    try eql("the passage", row.reply_to.?.quote);
+    try eql("m-assistant", row.reply_to.?.message_id);
+    try eql(ws, row.reply_to.?.workspace_id);
+    try f.reply("daemon.client.register", .{ .client_id = "fixture-client" });
+    try f.reply("chat.thread.upsert", .{ .store_revision = 100 });
+    const start = try f.params("chat.turn.start");
+    try eql("agreed", p.s(start, "prompt"));
+    const reply_to = p.get(start, "reply_to");
+    try eql(ws, p.s(reply_to, "workspace_id"));
+    try eql(thread, p.s(reply_to, "thread_id"));
+    try eql("m-assistant", p.s(reply_to, "message_id"));
+    try eql("the passage", p.s(reply_to, "quote"));
+    try eql("Claude", p.s(reply_to, "author"));
+    try expect(p.get(reply_to, "host_id") == .null and reply_to.object.get("host_id") == null);
+    // Thread view rows expose it too.
+    const rows = p.rows(p.get(p.get(try f.query("thread"), "data"), "rows"));
+    try eql("the passage", p.s(p.get(rows[rows.len - 1], "reply_to"), "quote"));
+    try f.reply("chat.turn.start", .{ .turn_id = p.s(start, "turn_id") });
+    try expect(f.host.state.chat.threads[0].saved.reply == null);
+    try eql("", f.host.state.chat.threads[0].saved.text);
+}
+
+test "chat send without a reply is unchanged and a failed reply send keeps it" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    try f.draft("plain");
+    _ = try f.intent("send", .{ .draft_revision = try draftRevision(&f) });
+    try expect(f.host.state.chat.threads[0].overlay[0].reply_to == null);
+    try f.reply("daemon.client.register", .{ .client_id = "fixture-client" });
+    try f.reply("chat.thread.upsert", .{ .store_revision = 100 });
+    const plain = try f.params("chat.turn.start");
+    try expect(plain.object.get("reply_to") == null);
+    try f.reply("chat.turn.start", .{ .turn_id = p.s(plain, "turn_id") });
+
+    var g = try Fixture.init();
+    defer g.deinit();
+    try g.open();
+    try g.draft("agreed");
+    _ = try g.intent("composer_reply", .{ .message_id = "m-assistant", .quote = "the passage", .author = "Claude" });
+    _ = try g.storage(null, false);
+    _ = try g.intent("send", .{ .draft_revision = try draftRevision(&g) });
+    try g.reply("daemon.client.register", .{ .client_id = "fixture-client" });
+    try g.reply("chat.thread.upsert", .{ .store_revision = 100 });
+    _ = try g.response("chat.turn.start", .null, .{ .code = "invalid_params", .message = "refused" });
+    const t = g.host.state.chat.threads[0];
+    try expect(t.send == null);
+    try eql("agreed", t.saved.text);
+    try eql("the passage", t.saved.reply.?.quote);
+    try eql("failed", t.overlay[0].delivery);
+    try eql("the passage", t.overlay[0].reply_to.?.quote);
+}
+
+test "chat steer follow-up carries reply_to and the cleared draft drops the reply" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    try f.seedTurn();
+    try f.draft("steer here");
+    _ = try f.intent("composer_reply", .{ .message_id = "m-assistant", .quote = "that line", .author = "Claude" });
+    _ = try f.storage(null, false);
+    _ = try f.intent("followup_submit", .{ .draft_revision = try draftRevision(&f), .kind = "steer" });
+    while (f.host.state.chat.threads[0].storage_id != null) _ = try f.storage(null, false);
+    const steer = try f.params("chat.turn.steer");
+    try eql("steer here", p.s(steer, "prompt"));
+    try eql("that line", p.s(p.get(steer, "reply_to"), "quote"));
+    try eql("m-assistant", p.s(p.get(steer, "reply_to"), "message_id"));
+    const t = f.host.state.chat.threads[0];
+    try eql("", t.saved.text);
+    try expect(t.saved.reply == null);
+    try eql("that line", t.saved.followup_reply.?.quote);
+
+    // A plain steer has no reply_to.
+    var g = try Fixture.init();
+    defer g.deinit();
+    try g.open();
+    try g.seedTurn();
+    try g.draft("plain steer");
+    _ = try g.intent("followup_submit", .{ .draft_revision = try draftRevision(&g), .kind = "steer" });
+    while (g.host.state.chat.threads[0].storage_id != null) _ = try g.storage(null, false);
+    try expect((try g.params("chat.turn.steer")).object.get("reply_to") == null);
+}
+
+test "chat rows parse reply_to from list pages, the tail's user row and steer events" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    const quoted = .{ .host_id = "runtime-a", .workspace_id = ws, .thread_id = thread, .message_id = "m-assistant", .quote = "the passage", .author = "Claude" };
+    _ = try f.intent("thread_open", .{});
+    try f.reply("chat.message.list", .{ .messages = .{
+        .{ .sort_index = 0, .message_id = "m-assistant", .role = "assistant", .author = "Claude", .body = "the passage and more" },
+        .{ .sort_index = 1, .message_id = "m-user", .role = "user", .author = "You", .body = "agreed", .reply_to = quoted },
+    }, .next_cursor = @as(?[]const u8, null) });
+    var listed = false;
+    for (f.host.state.chat.threads[0].rows) |r| if (h.eq(r.id, "m-user")) {
+        listed = true;
+        try eql("runtime-a", r.reply_to.?.host_id.?);
+        try eql("the passage", r.reply_to.?.quote);
+        try eql("Claude", r.reply_to.?.author);
+        try eql("agreed", r.body);
+    } else if (h.eq(r.id, "m-assistant")) try expect(r.reply_to == null);
+    try expect(listed);
+
+    try f.seedTurn();
+    const steer_payload = try h.encode(f.a(), .{ .steer_id = "s1", .message_id = "turn:fixture-turn:steer:s1", .title = "Steering current turn", .body = "also this", .images = .{}, .reply_to = quoted });
+    try f.tail(.{ .status = "running", .user_message_id = "fixture-turn:user", .user_prompt = "agreed", .user_reply_to = quoted, .events = .{.{ .seq = 1, .kind = "steer", .payload_json = steer_payload }} });
+    const overlay = f.host.state.chat.threads[0].overlay;
+    try eql("fixture-turn:user", overlay[0].id);
+    try eql("the passage", overlay[0].reply_to.?.quote);
+    var steered = false;
+    for (overlay[1..]) |r| if (r.message_id) |mid| if (h.eq(mid, "turn:fixture-turn:steer:s1")) {
+        steered = true;
+        try eql("the passage", r.reply_to.?.quote);
+    };
+    try expect(steered);
+    // The thread projection decodes into the native model.
+    const json = try h.encode(f.a(), try f.query("thread"));
+    _ = try std.json.parseFromSliceLeaky(wire.Query(m.ThreadView), f.a(), json, .{});
+}

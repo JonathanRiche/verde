@@ -30,7 +30,12 @@ pub const Reactor = struct { kind: []const u8, companion_id: ?[]const u8 = null,
 pub const Reaction = struct { emoji: []const u8, count: u32 = 0, mine: bool = false, reactors: []const Reactor = &.{} };
 /// `sender`: null for the human's own rows and for assistant/tool/system rows.
 /// `reactions`: emoji chips (R8), live-updated by `reaction` tail events and `chat_react`.
-pub const Row = struct { id: []const u8, role: []const u8, kind: []const u8 = "message", author: []const u8 = "", body: []const u8, created_at_ms: ?i64 = null, delivery: []const u8 = "committed", attachments: []const Attachment = &.{}, tool: ?Tool = null, message_id: ?[]const u8 = null, background: ?Background = null, updated_at_ms: ?i64 = null, sender: ?Sender = null, reactions: []const Reaction = &.{} };
+/// `reply_to`: the quoted passage this user row replies to, else null.
+/// A passage a user message replies to (`chat.reply_to.v1`): `quote` from `message_id` in
+/// `workspace_id`/`thread_id`, written by `author`. `host_id` is the host's runtime ID (null on
+/// optimistic rows). The row's `body` is the user's own text only.
+pub const ReplyTo = struct { host_id: ?[]const u8 = null, workspace_id: []const u8 = "", thread_id: []const u8 = "", message_id: []const u8, quote: []const u8, author: []const u8 = "" };
+pub const Row = struct { id: []const u8, role: []const u8, kind: []const u8 = "message", author: []const u8 = "", body: []const u8, created_at_ms: ?i64 = null, delivery: []const u8 = "committed", attachments: []const Attachment = &.{}, tool: ?Tool = null, message_id: ?[]const u8 = null, background: ?Background = null, updated_at_ms: ?i64 = null, sender: ?Sender = null, reactions: []const Reaction = &.{}, reply_to: ?ReplyTo = null };
 pub const Turn = struct { turn_id: []const u8, status: []const u8, after_seq: []const u8 = "0", started_at_ms: ?i64 = null, elapsed_ms: i64 = 0, stop_pending: bool = false };
 pub const Approval = struct { turn_id: []const u8, call_id: []const u8, title: []const u8, body: []const u8, resolution: []const u8 = "idle", @"error": ?h.LocalError = null };
 pub const Followup = struct { id: []const u8, kind: []const u8, state: []const u8 = "pending", delivery: []const u8 = "unsent", turn_id: []const u8, steer_id: []const u8, next_turn_id: []const u8, text: []const u8, attachments: []const Attachment = &.{}, voice: bool = false, paused: bool = false, can_retry: bool = false, can_pull_back: bool = true, can_dismiss: bool = false, can_send_again: bool = false, checking: bool = false, @"error": ?h.LocalError = null };
@@ -61,4 +66,8 @@ pub const Subagent = struct { row_id: []const u8 = "", tool_call_id: ?[]const u8
 /// waiting (and working) while the turn is active.
 pub const Orchestration = struct { links: []const LinkedAgent = &.{}, loaded: bool = false, loading: bool = false, @"error": ?h.LocalError = null, waiting_count: u32 = 0, working_count: u32 = 0, approval_count: u32 = 0, input_count: u32 = 0, needs_you: bool = false, title: []const u8 = "", summary: []const u8 = "", subagents: []const Subagent = &.{} };
 pub const ThreadView = struct { thread: p.ThreadSummary, rows: []const Row, page: Page, turn: ?Turn, approval: ?Approval, usage: ?Usage, stale: bool, @"error": ?h.LocalError, background_tasks: []const BackgroundTask = &.{}, orchestration: ?Orchestration = null };
-pub const ComposerView = struct { draft: Draft, selection: Selection, catalogs: Catalogs, mentions: []const Mention, provider_ready: bool, can_send: bool, can_stop: bool, send_operation: ?h.Operation, followup: ?Followup, shell_confirmation: ?ShellConfirmation, @"error": ?h.LocalError };
+/// The composer's pending reply (`composer_reply`), shown above the input with a cancel; saved with the draft.
+pub const Reply = struct { message_id: []const u8, quote: []const u8, author: []const u8 = "" };
+/// `reply`: the pending reply the next send carries, else null. `can_reply`: the host accepts
+/// replies (`chat.reply_to.v1`); hide Reply when false.
+pub const ComposerView = struct { draft: Draft, selection: Selection, catalogs: Catalogs, mentions: []const Mention, provider_ready: bool, can_send: bool, can_stop: bool, send_operation: ?h.Operation, followup: ?Followup, shell_confirmation: ?ShellConfirmation, @"error": ?h.LocalError, reply: ?Reply = null, can_reply: bool = false };
