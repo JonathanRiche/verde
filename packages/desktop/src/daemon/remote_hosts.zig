@@ -13,6 +13,7 @@ const builtin = @import("builtin");
 const headless = @import("headless");
 const Service = @import("../runtime/service.zig");
 const profiles = @import("../runtime/profile_store.zig");
+const connection = @import("../runtime/connection.zig");
 const manager_mod = @import("../runtime/manager.zig");
 const pair_client = @import("../runtime/pair_client.zig");
 const credential_store = @import("../runtime/credential_store.zig");
@@ -571,8 +572,40 @@ pub const Config = struct {
 
 pub const LaneKind = enum { foreground, background };
 
+/// FIFO ticket mutex for uncancelable router critical sections.
+/// Later arrivals (whether foreground or background) cannot barge ahead of or
+/// starve an already-enrolled waiter.
+const FifoMutex = struct {
+    next_ticket: std.atomic.Value(u32) = .init(0),
+    serving: std.atomic.Value(u32) = .init(0),
+
+    fn lock(self: *FifoMutex) void {
+        const ticket = self.next_ticket.fetchAdd(1, .seq_cst);
+        var current = self.serving.load(.seq_cst);
+        if (current == ticket) return;
+        var threaded = std.Io.Threaded.init_single_threaded;
+        const io = threaded.io();
+        while (current != ticket) {
+            io.futexWaitUncancelable(u32, &self.serving.raw, current);
+            current = self.serving.load(.acquire);
+        }
+    }
+
+    fn unlock(self: *FifoMutex) void {
+        std.debug.assert(self.serving.load(.monotonic) != self.next_ticket.load(.monotonic));
+        const prev = self.serving.fetchAdd(1, .seq_cst);
+        const next = prev +% 1;
+        if (self.next_ticket.load(.seq_cst) != next) {
+            var threaded = std.Io.Threaded.init_single_threaded;
+            // A futex wake need not pick the next ticket; wake all so the
+            // waiter holding `next` is guaranteed to proceed.
+            threaded.io().futexWake(u32, &self.serving.raw, std.math.maxInt(u32));
+        }
+    }
+};
+
 const Lane = struct {
-    mutex: std.Io.Mutex = .init,
+    mutex: FifoMutex = .{},
     service: ?Service = null,
     abandoned: ?Service.RpcTicket = null,
     profiles_refreshed_at: u64 = 0,
@@ -621,10 +654,10 @@ pub const Router = struct {
     owned_profile_path: ?[]u8 = null,
     /// Single shared `Service` lane so one `device_id` owns one bearer session
     /// on B's gateway (avoiding `PairCredentialManager` per-device slot eviction).
-    /// Foreground calls take priority via `foreground_waiting`.
+    /// `lane.mutex` uses FIFO ticket admission so neither newer foreground nor
+    /// newer background arrivals can barge ahead of or starve older waiters.
     lane: Lane = .{},
-    foreground_waiting: std.atomic.Value(u32) = .init(0),
-    cache_mutex: std.Io.Mutex = .init,
+    cache_mutex: FifoMutex = .{},
     meta_by_profile: std.StringHashMapUnmanaged(CachedHostMeta) = .empty,
     /// Test/hermetic memory-only device credentials to hydrate whenever a lane initializes.
     injected_credentials: std.ArrayListUnmanaged(CachedCredential) = .empty,
@@ -673,11 +706,10 @@ pub const Router = struct {
     /// Reconfigures the router before first use (or resets active lanes).
     /// Used by hermetic integration tests to inject temp profile store + backends.
     pub fn configureForTest(self: *Router, config: Config) !void {
-        const io = self.threaded.io();
-        try self.lane.mutex.lock(io);
-        defer self.lane.mutex.unlock(io);
-        try self.cache_mutex.lock(io);
-        defer self.cache_mutex.unlock(io);
+        self.lane.mutex.lock();
+        defer self.lane.mutex.unlock();
+        self.cache_mutex.lock();
+        defer self.cache_mutex.unlock();
 
         self.lane.deinit();
         var it = self.meta_by_profile.iterator();
@@ -697,10 +729,9 @@ pub const Router = struct {
     /// Injects a paired device credential into memory for hermetic tests
     /// (`durable_credentials = false`) without touching the OS keyring.
     pub fn hydrateDeviceCredential(self: *Router, profile_id: []const u8, credential: []const u8) !void {
-        const io = self.threaded.io();
         {
-            try self.cache_mutex.lock(io);
-            defer self.cache_mutex.unlock(io);
+            self.cache_mutex.lock();
+            defer self.cache_mutex.unlock();
             var replaced = false;
             for (self.injected_credentials.items) |*item| {
                 if (std.mem.eql(u8, item.profile_id, profile_id)) {
@@ -725,8 +756,8 @@ pub const Router = struct {
         }
         // Hydrate the shared lane if already initialized and enable the profile.
         {
-            try self.lane.mutex.lock(io);
-            defer self.lane.mutex.unlock(io);
+            self.lane.mutex.lock();
+            defer self.lane.mutex.unlock();
             if (self.lane.service) |*svc| {
                 svc.runtime_manager.hydrateDeviceCredential(profile_id, credential) catch {};
                 svc.runtime_manager.enable(profile_id, self.nowMs()) catch {};
@@ -736,9 +767,8 @@ pub const Router = struct {
 
     /// Clears a host's revocation latch (e.g. after re-pair) and forces metadata refresh.
     pub fn invalidateHostCache(self: *Router, profile_id: []const u8, clear_revoked: bool) void {
-        const io = self.threaded.io();
-        self.cache_mutex.lockUncancelable(io);
-        defer self.cache_mutex.unlock(io);
+        self.cache_mutex.lock();
+        defer self.cache_mutex.unlock();
         if (self.meta_by_profile.getPtr(profile_id)) |meta| {
             if (clear_revoked) meta.revoked = false;
             meta.clearMetaKeepRevocation(self.allocator);
@@ -747,18 +777,16 @@ pub const Router = struct {
 
     /// Marks a host as `access_revoked` so no further RPCs are sent with the dead credential.
     pub fn markHostRevoked(self: *Router, profile_id: []const u8) void {
-        const io = self.threaded.io();
-        self.cache_mutex.lockUncancelable(io);
-        defer self.cache_mutex.unlock(io);
+        self.cache_mutex.lock();
+        defer self.cache_mutex.unlock();
         const entry = self.ensureMetaEntryLocked(profile_id) catch return;
         entry.revoked = true;
         entry.clearMetaKeepRevocation(self.allocator);
     }
 
     pub fn isHostRevoked(self: *Router, profile_id: []const u8) bool {
-        const io = self.threaded.io();
-        self.cache_mutex.lockUncancelable(io);
-        defer self.cache_mutex.unlock(io);
+        self.cache_mutex.lock();
+        defer self.cache_mutex.unlock();
         const meta = self.meta_by_profile.get(profile_id) orelse return false;
         return meta.revoked;
     }
@@ -793,9 +821,8 @@ pub const Router = struct {
 
     /// Returns true if the cached capability list for `profile_id` includes `cap`.
     pub fn hostHasCapability(self: *Router, profile_id: []const u8, cap: []const u8) bool {
-        const io = self.threaded.io();
-        self.cache_mutex.lockUncancelable(io);
-        defer self.cache_mutex.unlock(io);
+        self.cache_mutex.lock();
+        defer self.cache_mutex.unlock();
         const meta = self.meta_by_profile.get(profile_id) orelse return false;
         for (meta.capabilities.items) |item| {
             if (std.mem.eql(u8, item, cap)) return true;
@@ -807,14 +834,9 @@ pub const Router = struct {
     /// if never fetched (e.g. after daemon restart before any foreground call).
     pub fn ensureHostMeta(self: *Router, lane_kind: LaneKind, profile_id: []const u8, expected_runtime_id: []const u8) void {
         if (!self.metaNeedsRefresh(profile_id, self.nowMs())) return;
-        const io = self.threaded.io();
         const lane = self.lanePtr(lane_kind);
-        if (lane_kind == .foreground) _ = self.foreground_waiting.fetchAdd(1, .acq_rel);
-        defer if (lane_kind == .foreground) {
-            _ = self.foreground_waiting.fetchSub(1, .acq_rel);
-        };
-        lane.mutex.lockUncancelable(io);
-        defer lane.mutex.unlock(io);
+        lane.mutex.lock();
+        defer lane.mutex.unlock();
         const service = self.readyServiceLocked(lane, false) catch return;
         self.refreshHostMetaLocked(service, lane, profile_id, expected_runtime_id) catch {};
     }
@@ -827,26 +849,23 @@ pub const Router = struct {
     }
 
     pub fn watcherShouldPoll(self: *Router, profile_id: []const u8, now: u64) bool {
-        const io = self.threaded.io();
-        self.cache_mutex.lockUncancelable(io);
-        defer self.cache_mutex.unlock(io);
+        self.cache_mutex.lock();
+        defer self.cache_mutex.unlock();
         const meta = self.meta_by_profile.get(profile_id) orelse return true;
         return now >= meta.watcher_next_poll_ms;
     }
 
     pub fn watcherNoteSuccess(self: *Router, profile_id: []const u8, now: u64) void {
-        const io = self.threaded.io();
-        self.cache_mutex.lockUncancelable(io);
-        defer self.cache_mutex.unlock(io);
+        self.cache_mutex.lock();
+        defer self.cache_mutex.unlock();
         const entry = self.ensureMetaEntryLocked(profile_id) catch return;
         entry.watcher_failures = 0;
         entry.watcher_next_poll_ms = now + WATCHER_MIN_POLL_INTERVAL_MS;
     }
 
     pub fn watcherNoteFailure(self: *Router, profile_id: []const u8, now: u64) void {
-        const io = self.threaded.io();
-        self.cache_mutex.lockUncancelable(io);
-        defer self.cache_mutex.unlock(io);
+        self.cache_mutex.lock();
+        defer self.cache_mutex.unlock();
         const entry = self.ensureMetaEntryLocked(profile_id) catch return;
         entry.watcher_failures = @min(entry.watcher_failures +| 1, 8);
         entry.watcher_next_poll_ms = now + watcherPollDelayMs(entry.watcher_failures);
@@ -961,9 +980,8 @@ pub const Router = struct {
     }
 
     fn applyInjectedCredentialsLocked(self: *Router, service: *Service) void {
-        const io = self.threaded.io();
-        self.cache_mutex.lockUncancelable(io);
-        defer self.cache_mutex.unlock(io);
+        self.cache_mutex.lock();
+        defer self.cache_mutex.unlock();
         const now = self.nowMs();
         for (self.injected_credentials.items) |cred| {
             if (service.snapshot(cred.profile_id)) |snap| {
@@ -1017,9 +1035,8 @@ pub const Router = struct {
     }
 
     fn claimAuthReprobeWindow(self: *Router, profile_id: []const u8, now: u64) bool {
-        const io = self.threaded.io();
-        self.cache_mutex.lockUncancelable(io);
-        defer self.cache_mutex.unlock(io);
+        self.cache_mutex.lock();
+        defer self.cache_mutex.unlock();
         const entry = self.ensureMetaEntryLocked(profile_id) catch return false;
         if (entry.revoked) return false;
         if (entry.last_auth_reprobe_ms != 0 and now -| entry.last_auth_reprobe_ms < self.config.auth_reprobe_cooldown_ms) {
@@ -1032,16 +1049,15 @@ pub const Router = struct {
     fn observeSettledSnapshotsLocked(self: *Router, service: *const Service) void {
         const snaps = service.snapshotsAlloc(self.allocator) catch return;
         defer self.allocator.free(snaps);
-        const io = self.threaded.io();
         for (snaps) |snap| {
             if (snap.failure_reason != null and snap.failure_reason.? == .device_credential_revoked) {
                 self.markHostRevoked(snap.profile_id);
             } else if (snap.execution_ready and snap.failure == null) {
-                self.cache_mutex.lockUncancelable(io);
+                self.cache_mutex.lock();
                 if (self.meta_by_profile.getPtr(snap.profile_id)) |meta| {
                     meta.last_auth_reprobe_ms = 0;
                 }
-                self.cache_mutex.unlock(io);
+                self.cache_mutex.unlock();
             }
         }
     }
@@ -1057,10 +1073,9 @@ pub const Router = struct {
 
     /// Forces a profile reload on the specified lane (used when profiles changed on disk).
     pub fn reloadProfiles(self: *Router, lane_kind: LaneKind) !void {
-        const io = self.threaded.io();
         const lane = self.lanePtr(lane_kind);
-        try lane.mutex.lock(io);
-        defer lane.mutex.unlock(io);
+        lane.mutex.lock();
+        defer lane.mutex.unlock();
         _ = try self.readyServiceLocked(lane, true);
     }
 
@@ -1069,12 +1084,9 @@ pub const Router = struct {
     ///
     /// Caller MUST have already verified companion identity and kill switch!
     pub fn listPairedHostsAlloc(self: *Router, arena: std.mem.Allocator, force_reload: bool) ![]ResolvedHost {
-        const io = self.threaded.io();
         const lane = &self.lane;
-        _ = self.foreground_waiting.fetchAdd(1, .acq_rel);
-        defer _ = self.foreground_waiting.fetchSub(1, .acq_rel);
-        try lane.mutex.lock(io);
-        defer lane.mutex.unlock(io);
+        lane.mutex.lock();
+        defer lane.mutex.unlock();
 
         const service = try self.readyServiceLocked(lane, force_reload);
         const snapshots = try service.snapshotsAlloc(self.allocator);
@@ -1112,9 +1124,8 @@ pub const Router = struct {
     }
 
     fn reconcileDeviceIdChange(self: *Router, profile_id: []const u8, current_device_id: ?[]const u8) void {
-        const io = self.threaded.io();
-        self.cache_mutex.lockUncancelable(io);
-        defer self.cache_mutex.unlock(io);
+        self.cache_mutex.lock();
+        defer self.cache_mutex.unlock();
         const meta = self.meta_by_profile.getPtr(profile_id) orelse return;
         const new_id = current_device_id orelse return;
         if (meta.device_id) |old_id| {
@@ -1130,9 +1141,8 @@ pub const Router = struct {
     }
 
     fn metaNeedsRefresh(self: *Router, profile_id: []const u8, now: u64) bool {
-        const io = self.threaded.io();
-        self.cache_mutex.lockUncancelable(io);
-        defer self.cache_mutex.unlock(io);
+        self.cache_mutex.lock();
+        defer self.cache_mutex.unlock();
         const meta = self.meta_by_profile.get(profile_id) orelse return true;
         if (meta.revoked) return false;
         if (meta.fetched_at_ms == 0) return true;
@@ -1140,9 +1150,8 @@ pub const Router = struct {
     }
 
     fn buildResolvedHost(self: *Router, arena: std.mem.Allocator, snap: Service.Snapshot) !ResolvedHost {
-        const io = self.threaded.io();
-        self.cache_mutex.lockUncancelable(io);
-        defer self.cache_mutex.unlock(io);
+        self.cache_mutex.lock();
+        defer self.cache_mutex.unlock();
         const cached = self.meta_by_profile.get(snap.profile_id);
 
         // Only authoritative device-auth rejection (`device_credential_revoked`)
@@ -1305,9 +1314,8 @@ pub const Router = struct {
             }
         } else |_| {}
 
-        const io = self.threaded.io();
-        self.cache_mutex.lockUncancelable(io);
-        defer self.cache_mutex.unlock(io);
+        self.cache_mutex.lock();
+        defer self.cache_mutex.unlock();
         const entry = try self.ensureMetaEntryLocked(profile_id);
         entry.clearMetaKeepRevocation(self.allocator);
         for (caps.items) |cap| try entry.capabilities.append(self.allocator, try self.allocator.dupe(u8, cap));
@@ -1326,12 +1334,9 @@ pub const Router = struct {
     /// Forces an immediate refresh of `device.self.get` + `core.capabilities` for
     /// one host (e.g. on a stale-cache pre-check denial or authorization failure).
     pub fn refreshHostMeta(self: *Router, profile_id: []const u8, expected_runtime_id: []const u8) !void {
-        const io = self.threaded.io();
         const lane = &self.lane;
-        _ = self.foreground_waiting.fetchAdd(1, .acq_rel);
-        defer _ = self.foreground_waiting.fetchSub(1, .acq_rel);
-        try lane.mutex.lock(io);
-        defer lane.mutex.unlock(io);
+        lane.mutex.lock();
+        defer lane.mutex.unlock();
         const service = try self.readyServiceLocked(lane, false);
         try self.refreshHostMetaLocked(service, lane, profile_id, expected_runtime_id);
     }
@@ -1353,14 +1358,9 @@ pub const Router = struct {
         if (!isAllowedRpc(method)) return error.UnsupportedRemoteMethod;
         if (self.isHostRevoked(profile_id)) return error.HostAccessRevoked;
 
-        const io = self.threaded.io();
         const lane = self.lanePtr(lane_kind);
-        if (lane_kind == .foreground) _ = self.foreground_waiting.fetchAdd(1, .acq_rel);
-        defer if (lane_kind == .foreground) {
-            _ = self.foreground_waiting.fetchSub(1, .acq_rel);
-        };
-        lane.mutex.lockUncancelable(io);
-        defer lane.mutex.unlock(io);
+        lane.mutex.lock();
+        defer lane.mutex.unlock();
 
         const service = self.readyServiceLocked(lane, false) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
@@ -1973,4 +1973,381 @@ test "remote hosts: buildResolvedHost distinguishes failed auth retry from conne
     const resolved_remint = try router.buildResolvedHost(arena, reminting_snap);
     try std.testing.expect(!resolved_remint.ready);
     try std.testing.expectEqualStrings("connecting", resolved_remint.not_ready_reason.?);
+}
+
+test "remote hosts: FifoMutex admits enrolled waiters strictly in FIFO order under contention" {
+    const Fixture = struct {
+        mutex: FifoMutex = .{},
+        order: [16]usize = undefined,
+        count: usize = 0,
+
+        fn run(self: *@This(), index: usize) void {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            self.order[self.count] = index;
+            self.count += 1;
+        }
+    };
+    var fixture: Fixture = .{};
+    fixture.mutex.lock();
+    var held = true;
+    var workers: [16]?std.Thread = @splat(null);
+    defer {
+        if (held) fixture.mutex.unlock();
+        for (workers) |worker| if (worker) |thread| thread.join();
+    }
+    const deadline = std.Io.Clock.awake.now(std.testing.io).nanoseconds + 5 * std.time.ns_per_s;
+    for (&workers, 0..) |*worker, index| {
+        worker.* = try std.Thread.spawn(.{}, Fixture.run, .{ &fixture, index });
+        // Observe ticket enrollment deterministically rather than sleeping.
+        while (fixture.mutex.next_ticket.load(.acquire) < index + 2) {
+            if (std.Io.Clock.awake.now(std.testing.io).nanoseconds >= deadline) return error.Timeout;
+            std.atomic.spinLoopHint();
+        }
+    }
+    fixture.mutex.unlock();
+    held = false;
+    for (&workers) |*worker| {
+        worker.*.?.join();
+        worker.* = null;
+    }
+    try std.testing.expectEqual(workers.len, fixture.count);
+    for (fixture.order, 0..) |value, index| try std.testing.expectEqual(index, value);
+}
+
+test "remote hosts: cache_mutex admits enrolled waiters strictly in FIFO order under contention" {
+    var router = Router.init(std.testing.allocator, .{
+        .enabled_override = true,
+        .dependencies = .{ .durable_credentials = false },
+    });
+    defer router.deinit();
+
+    const Fixture = struct {
+        router: *Router,
+        order: [12]usize = undefined,
+        count: usize = 0,
+
+        fn run(self: *@This(), index: usize) void {
+            self.router.cache_mutex.lock();
+            defer self.router.cache_mutex.unlock();
+            self.order[self.count] = index;
+            self.count += 1;
+        }
+    };
+    var fixture: Fixture = .{ .router = &router };
+    router.cache_mutex.lock();
+    var held = true;
+    var workers: [12]?std.Thread = @splat(null);
+    defer {
+        if (held) router.cache_mutex.unlock();
+        for (workers) |worker| if (worker) |thread| thread.join();
+    }
+    const deadline = std.Io.Clock.awake.now(std.testing.io).nanoseconds + 5 * std.time.ns_per_s;
+    for (&workers, 0..) |*worker, index| {
+        worker.* = try std.Thread.spawn(.{}, Fixture.run, .{ &fixture, index });
+        while (router.cache_mutex.next_ticket.load(.acquire) < index + 2) {
+            if (std.Io.Clock.awake.now(std.testing.io).nanoseconds >= deadline) return error.Timeout;
+            std.atomic.spinLoopHint();
+        }
+    }
+    router.cache_mutex.unlock();
+    held = false;
+    for (&workers) |*worker| {
+        worker.*.?.join();
+        worker.* = null;
+    }
+    try std.testing.expectEqual(workers.len, fixture.count);
+    for (fixture.order, 0..) |value, index| try std.testing.expectEqual(index, value);
+}
+
+test "remote hosts: mixed foreground and background Router calls preserve FIFO fairness under barge-in contention" {
+    const profile_mod = @import("../runtime/profile.zig");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const TEST_RUNTIME_ID = "11111111111111111111111111111111";
+    const TEST_INSTANCE_ID = "22222222222222222222222222222222";
+    const TEST_DEVICE_ID = "33333333333333333333333333333333";
+    const TEST_CREDENTIAL = "a" ** access_protocol.SECRET_HEX_BYTES;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    const profiles_path = try std.fs.path.join(allocator, &.{ path_buf[0..dir_len], "profiles.json" });
+    defer allocator.free(profiles_path);
+
+    var prof = try profile_mod.Profile.createPairedDirect(allocator, io, "FairPeer", "https://fair.test", null);
+    defer prof.deinit(allocator);
+    try prof.setPairedDevice(allocator, TEST_DEVICE_ID, "verde-runtime/test/fair");
+    try prof.setExpectedIdentity(allocator, TEST_RUNTIME_ID, TEST_INSTANCE_ID);
+    prof.desired_enabled = true;
+    try profiles.saveAtPath(allocator, io, profiles_path, &.{prof});
+
+    const FakeBackend = struct {
+        hold_holder: std.atomic.Value(bool) = .init(false),
+        holder_entered: std.atomic.Value(bool) = .init(false),
+        release_holder: std.atomic.Value(bool) = .init(false),
+        order_mutex: FifoMutex = .{},
+        order_len: usize = 0,
+        order_tags: [64]u8 = @splat(0),
+
+        fn retain(_: ?*anyopaque) void {}
+        fn release(_: ?*anyopaque) void {}
+
+        fn accessCall(
+            _: ?*anyopaque,
+            alloc: std.mem.Allocator,
+            _: manager_mod.TransportTarget,
+            path: []const u8,
+            _: ?[]const u8,
+            _: []const u8,
+        ) pair_client.Error![]u8 {
+            if (!std.mem.eql(u8, path, access_protocol.HTTP_ACCESS_TOKEN_PATH)) return error.ProtocolRejected;
+            return std.json.Stringify.valueAlloc(alloc, .{
+                .access_protocol_version = access_protocol.ACCESS_PROTOCOL_VERSION,
+                .token_type = access_protocol.ACCESS_TOKEN_TYPE,
+                .access_token = "b" ** access_protocol.SECRET_HEX_BYTES,
+                .expires_at_ms = @as(i64, 9_999_999_999_999),
+                .scopes = &[_][]const u8{ "repository:read", "chat:read", "chat:write" },
+            }, .{}) catch return error.OutOfMemory;
+        }
+
+        fn rpcCall(
+            raw_ctx: ?*anyopaque,
+            alloc: std.mem.Allocator,
+            _: manager_mod.TransportTarget,
+            _: []const u8,
+            raw_body: []const u8,
+        ) connection.TransportError![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+            var parsed = headless.parseRequest(alloc, raw_body) catch return error.ProtocolRejected;
+            defer parsed.deinit();
+            const method = parsed.request.method;
+            const req_id = parsed.request.id;
+
+            if (std.mem.eql(u8, method, "core.status")) {
+                const status = headless.StatusResult{
+                    .runtime_id = TEST_RUNTIME_ID,
+                    .instance_id = TEST_INSTANCE_ID,
+                    .server_version = "1.0.0",
+                    .protocol = .{ .major = headless.protocol.RUNTIME_PROTOCOL_MAJOR, .minor = 4 },
+                    .runtime_capabilities = &.{ "rpc.target.v1", "chat.turns.v1" },
+                    .limits = .{
+                        .max_request_bytes = 65_536,
+                        .max_response_bytes = 131_072,
+                        .max_attachment_bytes = 1_048_576,
+                        .max_parked_wait_ms = 9_000,
+                        .default_page_items = 25,
+                        .max_page_items = 75,
+                    },
+                    .headless_protocol_version = headless.HEADLESS_PROTOCOL_VERSION,
+                    .min_supported = headless.MIN_SUPPORTED_PROTOCOL_VERSION,
+                    .max_supported = headless.MAX_SUPPORTED_PROTOCOL_VERSION,
+                    .protocol_version = 26,
+                    .pid = 42,
+                    .session_count = 0,
+                    .chat_turn_count = 0,
+                    .capabilities = headless.Capabilities.phase1(),
+                };
+                return headless.encodeOkResponse(alloc, req_id, status) catch return error.OutOfMemory;
+            }
+            if (std.mem.eql(u8, method, access_protocol.METHOD_DEVICE_SELF_GET)) {
+                return headless.encodeOkResponse(alloc, req_id, .{
+                    .device = .{
+                        .device_id = TEST_DEVICE_ID,
+                        .preset = "full",
+                        .max_access_mode = "autonomous",
+                        .scopes = &[_][]const u8{ "repository:read", "chat:read", "chat:write" },
+                    },
+                }) catch return error.OutOfMemory;
+            }
+            if (std.mem.eql(u8, method, "core.capabilities")) {
+                return headless.encodeOkResponse(alloc, req_id, .{
+                    .runtime_capabilities = &[_][]const u8{ "rpc.target.v1", "chat.turns.v1" },
+                }) catch return error.OutOfMemory;
+            }
+
+            if (std.mem.eql(u8, method, "workspace.list") and self.hold_holder.swap(false, .acq_rel)) {
+                self.holder_entered.store(true, .release);
+                var threaded = std.Io.Threaded.init_single_threaded;
+                const wait_deadline = std.Io.Clock.awake.now(threaded.io()).nanoseconds + 5 * std.time.ns_per_s;
+                while (!self.release_holder.load(.acquire)) {
+                    if (std.Io.Clock.awake.now(threaded.io()).nanoseconds >= wait_deadline) return error.RequestTimedOut;
+                    std.atomic.spinLoopHint();
+                }
+            } else if (parsed.request.params == .object) {
+                const tag_str = jsonString(parsed.request.params.object.get("turn_id") orelse .null) orelse
+                    jsonString(parsed.request.params.object.get("workspace_id") orelse .null);
+                if (tag_str) |ts| if (ts.len > 0) {
+                    self.order_mutex.lock();
+                    defer self.order_mutex.unlock();
+                    if (self.order_len < self.order_tags.len) {
+                        self.order_tags[self.order_len] = ts[0];
+                        self.order_len += 1;
+                    }
+                };
+            }
+
+            return headless.encodeOkResponse(alloc, req_id, .{ .ok = true }) catch return error.OutOfMemory;
+        }
+    };
+
+    var backend: FakeBackend = .{};
+    var router = Router.init(allocator, .{
+        .profile_path = profiles_path,
+        .enabled_override = true,
+        .initial_connect_wait_ms = 2_000,
+        .busy_retry_budget_ms = 5_000,
+        .rpc_timeout_ms = 5_000,
+        .dependencies = .{
+            .rpc_backend = .{
+                .context = &backend,
+                .call = FakeBackend.rpcCall,
+                .retain_context = FakeBackend.retain,
+                .release_context = FakeBackend.release,
+            },
+            .access_backend = .{
+                .context = &backend,
+                .call = FakeBackend.accessCall,
+                .retain_context = FakeBackend.retain,
+                .release_context = FakeBackend.release,
+            },
+            .durable_credentials = false,
+        },
+    });
+    defer router.deinit();
+    try router.hydrateDeviceCredential(prof.id, TEST_CREDENTIAL);
+
+    // Warm the lane so the paired profile is execution_ready before contention begins.
+    {
+        var warm_arena = std.heap.ArenaAllocator.init(allocator);
+        defer warm_arena.deinit();
+        const hosts = try router.listPairedHostsAlloc(warm_arena.allocator(), false);
+        try std.testing.expectEqual(@as(usize, 1), hosts.len);
+        try std.testing.expect(hosts[0].ready);
+    }
+
+    const WorkerSpec = struct {
+        lane: LaneKind,
+        method: []const u8,
+        param_key: []const u8,
+        tag: []const u8,
+    };
+    // Mixed arrival order: older background watcher (`0`) followed by foreground (`1`),
+    // background (`2`), and newer foreground calls (`3`, `4`, `5`).
+    const specs = [_]WorkerSpec{
+        .{ .lane = .background, .method = "chat.turn.tail", .param_key = "turn_id", .tag = "0" },
+        .{ .lane = .foreground, .method = "chat.thread.list", .param_key = "workspace_id", .tag = "1" },
+        .{ .lane = .background, .method = "chat.turn.tail", .param_key = "turn_id", .tag = "2" },
+        .{ .lane = .foreground, .method = "chat.thread.list", .param_key = "workspace_id", .tag = "3" },
+        .{ .lane = .foreground, .method = "chat.thread.list", .param_key = "workspace_id", .tag = "4" },
+        .{ .lane = .foreground, .method = "chat.thread.list", .param_key = "workspace_id", .tag = "5" },
+    };
+
+    const Runner = struct {
+        fn runHolder(r: *Router, pid: []const u8, err_out: *?anyerror) void {
+            var out = r.call(.foreground, pid, TEST_RUNTIME_ID, TEST_INSTANCE_ID, "workspace.list", .{ .object = .empty }) catch |err| {
+                err_out.* = err;
+                return;
+            };
+            out.deinit(r.allocator);
+        }
+
+        fn runWaiter(r: *Router, pid: []const u8, spec: WorkerSpec, err_out: *?anyerror) void {
+            var arena_state = std.heap.ArenaAllocator.init(r.allocator);
+            defer arena_state.deinit();
+            var map: std.json.ObjectMap = .empty;
+            map.put(arena_state.allocator(), spec.param_key, .{ .string = spec.tag }) catch |err| {
+                err_out.* = err;
+                return;
+            };
+            var out = r.call(spec.lane, pid, TEST_RUNTIME_ID, TEST_INSTANCE_ID, spec.method, .{ .object = map }) catch |err| {
+                err_out.* = err;
+                return;
+            };
+            out.deinit(r.allocator);
+        }
+
+        fn runBargeIn(r: *Router, pid: []const u8, stop: *std.atomic.Value(bool), done_count: *std.atomic.Value(u32)) void {
+            var iter: u32 = 0;
+            while (!stop.load(.acquire) and iter < 16) : (iter += 1) {
+                var arena_state = std.heap.ArenaAllocator.init(r.allocator);
+                defer arena_state.deinit();
+                var map: std.json.ObjectMap = .empty;
+                map.put(arena_state.allocator(), "workspace_id", .{ .string = "B" }) catch break;
+                const lane: LaneKind = if (iter % 2 == 0) .foreground else .background;
+                var out = r.call(lane, pid, TEST_RUNTIME_ID, TEST_INSTANCE_ID, "chat.thread.list", .{ .object = map }) catch break;
+                out.deinit(r.allocator);
+                _ = done_count.fetchAdd(1, .acq_rel);
+            }
+        }
+    };
+
+    const deadline = std.Io.Clock.awake.now(io).nanoseconds + 5 * std.time.ns_per_s;
+
+    // 1. Park holder inside `workspace.list` while holding `router.lane.mutex`.
+    backend.hold_holder.store(true, .release);
+    var holder_err: ?anyerror = null;
+    var holder_thread: ?std.Thread = try std.Thread.spawn(.{}, Runner.runHolder, .{ &router, prof.id, &holder_err });
+    var barge_stop: std.atomic.Value(bool) = .init(false);
+    var barge_done: std.atomic.Value(u32) = .init(0);
+    var barge_thread: ?std.Thread = null;
+    var waiters: [specs.len]?std.Thread = @splat(null);
+    var waiter_errs: [specs.len]?anyerror = @splat(null);
+    defer {
+        backend.release_holder.store(true, .release);
+        barge_stop.store(true, .release);
+        if (holder_thread) |t| t.join();
+        for (waiters) |w| if (w) |t| t.join();
+        if (barge_thread) |t| t.join();
+    }
+
+    while (!backend.holder_entered.load(.acquire)) {
+        if (std.Io.Clock.awake.now(io).nanoseconds >= deadline) return error.Timeout;
+        std.atomic.spinLoopHint();
+    }
+    const base_ticket = router.lane.mutex.next_ticket.load(.acquire);
+
+    // 2. Enroll all 6 mixed background/foreground waiters in exact known arrival order.
+    for (&waiters, 0..) |*slot, i| {
+        slot.* = try std.Thread.spawn(.{}, Runner.runWaiter, .{ &router, prof.id, specs[i], &waiter_errs[i] });
+        const expected_ticket = base_ticket +% @as(u32, @intCast(i + 1));
+        while (router.lane.mutex.next_ticket.load(.acquire) != expected_ticket) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= deadline) return error.Timeout;
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    // 3. Start a continuous newer foreground/background barge-in contender before releasing the holder.
+    barge_thread = try std.Thread.spawn(.{}, Runner.runBargeIn, .{ &router, prof.id, &barge_stop, &barge_done });
+    const expected_barge_ticket = base_ticket +% @as(u32, @intCast(specs.len + 1));
+    while (router.lane.mutex.next_ticket.load(.acquire) != expected_barge_ticket) {
+        if (std.Io.Clock.awake.now(io).nanoseconds >= deadline) return error.Timeout;
+        std.atomic.spinLoopHint();
+    }
+
+    // 4. Release the holder and join all enrolled waiters + barge-in contender.
+    backend.release_holder.store(true, .release);
+    holder_thread.?.join();
+    holder_thread = null;
+    if (holder_err) |err| return err;
+
+    for (&waiters, 0..) |*slot, i| {
+        slot.*.?.join();
+        slot.* = null;
+        if (waiter_errs[i]) |err| return err;
+    }
+    barge_stop.store(true, .release);
+    barge_thread.?.join();
+    barge_thread = null;
+
+    // Every older enrolled waiter (`0`..`5`) MUST have been admitted in exact FIFO
+    // order before any newer barge-in call (`B`).
+    backend.order_mutex.lock();
+    defer backend.order_mutex.unlock();
+    try std.testing.expect(backend.order_len >= specs.len);
+    for (specs, 0..) |spec, i| {
+        try std.testing.expectEqual(spec.tag[0], backend.order_tags[i]);
+    }
 }
