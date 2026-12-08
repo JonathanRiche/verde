@@ -58,7 +58,23 @@ class MultiHostSwitchTest {
         return !condition()
     }
 
-    private fun pushCoreState(hostId: String) = runBlocking {
+    /**
+     * Runs [block] off the main thread and waits with the looper running. Once the shell is shown,
+     * its cache loads and BrowseModel's saves resume on Main (holding ViewCache's lock), so a
+     * `runBlocking` on the test's main thread could deadlock.
+     */
+    private fun <T> offMain(timeoutMs: Long = 10_000, block: suspend () -> T): T {
+        val result = java.util.concurrent.atomic.AtomicReference<Result<T>?>(null)
+        CoroutineScope(Dispatchers.IO).launch { result.set(runCatching { block() }) }
+        await(timeoutMs) { result.get() != null } // fails fast (ComposeTimeoutException) instead of hanging the suite
+        return result.get()!!.getOrThrow()
+    }
+
+    /** A bounded `runBlocking` for work that never needs the main looper (before the shell is shown). */
+    private fun <T> runBlocking(timeout: Long, block: suspend CoroutineScope.() -> T): T =
+        kotlinx.coroutines.runBlocking { withTimeout(timeout) { block() } }
+
+    private fun pushCoreState(hostId: String) = offMain {
         hosts.core(hostId)?.send { n, w -> EventForeground(now_ms = n, wall_time_ms = w) }
     }
 
@@ -123,9 +139,9 @@ class MultiHostSwitchTest {
             core.setDataset(hostDataset(core.saved.id, version = 1))
         }
         await { browse.state.value.hostId == "lightning" && browse.state.value.hasSynced && cores["sls"]?.synced == true }
-        await { runBlocking { cache.load("lightning") } != null }
+        await { runBlocking { withTimeout(BLOCK_TIMEOUT_MS) { cache.load("lightning") } } != null }
 
-        runBlocking {
+        offMain {
             val slsV1 = hostDataset("sls", version = 1)
             cache.save("sls", CachedViews(saved_at_ms = NOW - 60_000, home = slsV1.home, workspaces = slsV1.workspaces))
         }
@@ -186,7 +202,7 @@ class MultiHostSwitchTest {
         val rapidFinalHost = hosts.state.value.active
         store.putDelayMs = 0
 
-        val bigSaved = runBlocking { saveOversizedHost("oversized-host") }
+        val bigSaved = offMain { saveOversizedHost("oversized-host") }
 
         println(
             "METRIC_SUMMARY_AFTER " +
@@ -210,7 +226,7 @@ class MultiHostSwitchTest {
 
     @Test fun returningHostShowsCachedChatsAndHomeRecentWhileRefreshingAutomatically() {
         val slsCached = hostDataset("sls", version = 1)
-        runBlocking {
+        runBlocking(timeout = BLOCK_TIMEOUT_MS) {
             cache.save("sls", CachedViews(saved_at_ms = NOW - 120_000, home = slsCached.home, workspaces = slsCached.workspaces))
         }
         launch { core ->
@@ -299,7 +315,7 @@ class MultiHostSwitchTest {
 
     @Test fun offlineAndEmptyStatesRemainAccurateAcrossSwitches() {
         val slsCached = hostDataset("sls", version = 1)
-        runBlocking {
+        runBlocking(timeout = BLOCK_TIMEOUT_MS) {
             cache.save("sls", CachedViews(saved_at_ms = NOW - 180_000, home = slsCached.home, workspaces = slsCached.workspaces))
         }
         launch { core ->
@@ -487,7 +503,7 @@ class MultiHostSwitchTest {
         assertTrue(repairBanner.text.contains("Pair again", ignoreCase = true))
     }
 
-    @Test fun oversizedHostCacheCompactsAndPreservesOpenChats() = runBlocking {
+    @Test fun oversizedHostCacheCompactsAndPreservesOpenChats() = runBlocking(timeout = BLOCK_TIMEOUT_MS) {
         assertTrue(saveOversizedHost("busy-host"))
         val loaded = cache.load("busy-host")
         assertNotNull(loaded)
@@ -755,5 +771,9 @@ class MultiHostSwitchTest {
         override fun free(host: Long) { freed = true }
     }
 
-    companion object { const val NOW = 1_700_000_100_000L }
+    companion object {
+        const val NOW = 1_700_000_100_000L
+        /** Any blocking step fails after this instead of hanging the suite. */
+        const val BLOCK_TIMEOUT_MS = 10_000L
+    }
 }

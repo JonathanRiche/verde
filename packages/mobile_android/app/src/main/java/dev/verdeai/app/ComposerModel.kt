@@ -152,6 +152,7 @@ internal fun composerError(error: LocalError?): String? {
         "unknown_command" -> "That command isn't available for this provider."
         "provider_thread_required" -> "Send a message first. This command needs an existing conversation."
         "invalid_selection" -> "That option isn't available for this model."
+        "invalid_reply" -> "Couldn't quote that message. Your draft is kept; try Reply again."
         "resource_limit" -> "That's too large to keep on the phone. Remove an attachment or shorten the message."
         "invalid_input" -> "The phone couldn't use that. Try a smaller file or a shorter message."
         "stale_confirmation" -> "The command confirmation expired. Send it again."
@@ -607,6 +608,30 @@ internal class ComposerModel(
     }
 
     fun showNotice(text: String) { notice = text }
+
+    /**
+     * Reply to a message: the quote chip appears above the input and the field takes focus; the
+     * draft is untouched. Ordered after a pending draft save so a send right after sees the reply.
+     * A refused reply (`invalid_reply`) only shows a notice: nothing else changes.
+     */
+    fun setReply(messageId: String, quote: String, author: String) {
+        if (chat.latestComposer()?.can_reply != true || messageId.isEmpty() || quote.isBlank()) return
+        focusRequest++
+        scope.launch { dispatchReply(messageId, quote, author) }
+    }
+
+    /** ✕ on the chip: clears the pending reply (an empty message id); the draft stays. */
+    fun cancelReply() {
+        scope.launch { dispatchReply("", "", "") }
+    }
+
+    private suspend fun dispatchReply(messageId: String, quote: String, author: String) {
+        saveJob?.cancel()
+        flush()
+        val op = chat.dispatch { id, n, w -> EventComposerReply(now_ms=n, wall_time_ms=w, intent_id=id, workspace_id=workspaceId,
+            thread_id=threadId, message_id=messageId, quote=quote, author=author) }
+        if (op == null || op.state == "failed") fail(op) else if (notice == composerError(LocalError(code="invalid_reply", message=""))) notice = null
+    }
 
     /** A8-4: a transient notice (a voice hiccup) goes with the next action or when its sheet closes. */
     fun clearNotice(text: String? = null) { if (text == null || notice == text) notice = null }

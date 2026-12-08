@@ -343,6 +343,11 @@ internal fun ChatComposer(model: TranscriptModel, state: TranscriptState,
                 Text(notice, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall,
                     modifier = Modifier.testTag(COMPOSER_NOTICE).semantics { liveRegion = LiveRegionMode.Polite })
             }
+            // Reply: the quoted passage, from the core's composer projection (survives a fold and a restart).
+            view?.reply?.let { reply ->
+                ReplyChip(reply, onShow = { model.reveal(reply.message_id) }, onCancel = { composer.cancelReply() },
+                    modifier = Modifier.padding(vertical = if (dense) 4.dp else 0.dp))
+            }
             // Full composer: the resize handle tops the card, so suggestions never strand it mid-card.
             val extras = @Composable {
                 Suggestions(composer, view)

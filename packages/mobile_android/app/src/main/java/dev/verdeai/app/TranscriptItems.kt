@@ -111,6 +111,8 @@ internal fun TranscriptItem.showsRow(id: String): Boolean = when (this) {
     is TranscriptItem.Background -> rows.any { it.id == id }
     is TranscriptItem.ToolGroup -> rows.any { it.id == id }
     is TranscriptItem.Tool -> row.id == id
+    // A reply's quote jumps to the message it quotes.
+    is TranscriptItem.Message -> row.id == id
     // The companion's live status jumps to the pending approval card by its key.
     is TranscriptItem.Approval -> key == id
     else -> false
