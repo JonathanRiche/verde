@@ -847,7 +847,21 @@ internal fun rememberCompanionInlines(companion: CompanionModel, entry: Companio
     val onRules: () -> Unit = { rulesNow.value() }
     val labelsNow = rememberUpdatedState(ruleLabels)
     val ruleLabels = remember { RuleLabels({ labelsNow.value.workspace(it) }, { ws, t -> labelsNow.value.chat(ws, t) }) }
+    // R10: a tapped chip's change detail, in a sheet over the transcript (its scroll stays put).
+    var detail by remember(entry.id) { mutableStateOf<ChangeDetailRequest?>(null) }
+    val changes by companion.changes.collectAsState()
+    detail?.let { req ->
+        val retry = { companion.loadChange(req.ref) }
+        ChangeDetailSheet(req.ref, changes?.get(req.ref.key), onDismiss = { detail = null }, onRetry = retry,
+            extra = req.open?.let { (label, open) -> @Composable { NamedButton(label, onClick = { detail = null; open() }, modifier = Modifier.testTag("change-open")) } })
+    }
+    val showChange: (ChatRow, String, Pair<String, () -> Unit>?) -> Unit = { row, title, open ->
+        val ref = changeRefFor(row, entry.id, entry.workspace_id.ifEmpty { COMPANIONS_WORKSPACE_ID }, entry.thread_id, title)
+        companion.loadChange(ref)
+        detail = ChangeDetailRequest(ref, open)
+    }
     return remember(entry, crew, cards, mine) { { items ->
+        val toolRows = toolRowsIn(items)
         val extras = ArrayList<InlineAt>()
         crew.forEach { row ->
             extras += InlineAt(atMs = crewStartedAt(row, mine), item = TranscriptItem.Extra("crew:" + row.key) {
@@ -857,19 +871,26 @@ internal fun rememberCompanionInlines(companion: CompanionModel, entry: Companio
         rememberedIn(items).forEach { r ->
             // R8: anchored at its tool call (or the collapsed group holding it), never the bottom.
             extras += InlineAt(afterRowId = r.rowId, atMs = r.atMs, item = TranscriptItem.Extra("mem:" + r.rowId) {
-                RememberedChip(r, undone = r.memoryId in undone, enabled = canEdit.value) {
+                RememberedChip(r, undone = r.memoryId in undone, enabled = canEdit.value,
+                    onShow = toolRows[r.rowId]?.let { row -> { showChange(row, "Remembered: " + r.text, "Open memory" to onMemory) } }) {
                     companion.undoMemory(entry.id, r.memoryId) { undone += r.memoryId }
                 }
             })
         }
         selfChipsIn(items).forEach { chip ->
             extras += InlineAt(afterRowId = chip.rowId, atMs = chip.atMs,
-                item = TranscriptItem.Extra("self:" + chip.rowId) { SelfToolChip(chip, if (chip.memory) onMemory else null) })
+                item = TranscriptItem.Extra("self:" + chip.rowId) {
+                    SelfToolChip(chip, if (chip.memory) onMemory else null,
+                        onShow = toolRows[chip.rowId]?.let { row -> { showChange(row, chip.text, if (chip.memory) "Open memory" to onMemory else null) } })
+                })
         }
         // R9: rule and commitment notices, anchored like the R8 self chips.
         ruleChipsIn(items, ruleLabels).forEach { chip ->
             extras += InlineAt(afterRowId = chip.rowId, atMs = chip.atMs,
-                item = TranscriptItem.Extra("rule:" + chip.rowId) { RuleNoticeChip(chip, onRules) })
+                item = TranscriptItem.Extra("rule:" + chip.rowId) {
+                    RuleNoticeChip(chip, onRules,
+                        onShow = toolRows[chip.rowId]?.takeIf(::isRuleChangeRow)?.let { row -> { showChange(row, chip.text, "Open rules" to onRules) } })
+                })
         }
         inlineCards(cards, entry.thread_id).forEach { card ->
             extras += InlineAt(atMs = card.created_at_ms.takeIf { it > 0 }, item = TranscriptItem.Extra("card:${card.kind}:${card.id}") {
@@ -885,10 +906,12 @@ internal fun rememberCompanionInlines(companion: CompanionModel, entry: Companio
 
 /** "Remembered: <text>" with Undo (`companion.memory.undo`). */
 @Composable
-internal fun RememberedChip(r: Remembered, undone: Boolean, enabled: Boolean, onUndo: () -> Unit) {
+internal fun RememberedChip(r: Remembered, undone: Boolean, enabled: Boolean, onShow: (() -> Unit)? = null, onUndo: () -> Unit) {
     Row(Modifier.testTag("remembered-${r.memoryId}").fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(Modifier.weight(1f, fill = false).clip(RoundedCornerShape(10.dp)).background(VerdeColors.AccentWash).padding(horizontal = 10.dp, vertical = 6.dp),
+        Row(Modifier.weight(1f, fill = false).clip(RoundedCornerShape(10.dp)).background(VerdeColors.AccentWash)
+            .then(if (onShow != null) Modifier.testTag("remembered-show").changeChip((if (undone) "Forgot: " else "Remembered: ") + r.text, onShow) else Modifier)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically) {
             SelectionContainer {
                 Text((if (undone) "Forgot: " else "Remembered: ") + r.text, style = MaterialTheme.typography.bodySmall,
@@ -926,12 +949,31 @@ internal fun AskedChips(asked: List<CompanionOrigin>) {
 
 /** "✏️ Updated personality" etc.; memory chips open the Memory tab. */
 @Composable
-internal fun SelfToolChip(chip: SelfChip, onOpen: (() -> Unit)?) {
+internal fun SelfToolChip(chip: SelfChip, onOpen: (() -> Unit)?, onShow: (() -> Unit)? = null) {
     Box(Modifier.padding(vertical = 2.dp)) {
         Box(Modifier.testTag("self-chip").heightIn(min = 32.dp).clip(CircleShape).background(VerdeColors.PanelAlt)
-            .then(if (onOpen != null) Modifier.clickable(role = Role.Button, onClickLabel = "Open memory", onClick = onOpen) else Modifier)
-            .nameOnly(chip.text).padding(horizontal = 10.dp, vertical = 5.dp), contentAlignment = Alignment.Center) {
+            .then(when {
+                // R10: the chip shows what changed (the sheet links on to Memory).
+                onShow != null -> Modifier.changeChip(chip.text, onShow)
+                onOpen != null -> Modifier.clickable(role = Role.Button, onClickLabel = "Open memory", onClick = onOpen).nameOnly(chip.text)
+                else -> Modifier.nameOnly(chip.text)
+            })
+            .padding(horizontal = 10.dp, vertical = 5.dp), contentAlignment = Alignment.Center) {
             Text(chip.text, style = MaterialTheme.typography.labelMedium, color = VerdeColors.Muted, maxLines = 1)
+        }
+    }
+}
+
+/** R10: a chip's change detail request; [open] is the sheet's onward link ("Open memory"). */
+internal data class ChangeDetailRequest(val ref: ChangeRef, val open: Pair<String, () -> Unit>?)
+
+/** Tool rows by row id, inside collapsed groups too (to find a chip's tool call). */
+internal fun toolRowsIn(items: List<TranscriptItem>): Map<String, ChatRow> = buildMap {
+    items.forEach { item ->
+        when (item) {
+            is TranscriptItem.Tool -> put(item.row.id, item.row)
+            is TranscriptItem.ToolGroup -> item.rows.forEach { put(it.id, it) }
+            else -> {}
         }
     }
 }

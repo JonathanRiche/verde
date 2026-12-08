@@ -26,7 +26,8 @@ const MAX_ASKED_CHIPS: usize = 3;
 
 /// Strip chips, the header's "↩ Back to <Name>" pill, and the buttons of a
 /// companion thread's inline transcript items (`companion_transcript`).
-pub const HitKind = enum { here, asked, back, crew, undo, approve, deny, open_chat, self_tool, live_status, reaction, react_add, rule };
+/// `change` is a Remembered chip's "🧠 Remembered" label (R10: opens what changed).
+pub const HitKind = enum { here, asked, back, crew, undo, approve, deny, open_chat, self_tool, live_status, reaction, react_add, rule, change };
 
 pub const Hit = struct {
     rect: palette.Rect,

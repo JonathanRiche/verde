@@ -18,6 +18,7 @@ const message_senders = @import("message_senders.zig");
 const message_reactions = @import("message_reactions.zig");
 const message_replies = @import("message_replies.zig");
 const companion_rules = @import("companion_rules.zig");
+const companion_changes = @import("companion_changes.zig");
 const companion_prompt = @import("companion_prompt.zig");
 
 const Store = daemon_store.Store;
@@ -196,6 +197,7 @@ pub fn initialize(conn: zqlite.Conn) !bool {
     try message_reactions.initialize(conn);
     try message_replies.initialize(conn);
     try companion_rules.initialize(conn);
+    try companion_changes.initialize(conn);
     try companion_prompt.initialize(conn);
     if (reset_done) {
         try conn.execNoArgs(SCHEMA_SQL);
@@ -1035,6 +1037,8 @@ pub fn delete(store: *Store, io: std.Io, arena: std.mem.Allocator, pref_path: []
     try conn.exec("delete from companion_handoffs where companion_id=?", .{id});
     // Standing rules, commitments and the recovery snapshot (contract R9).
     try companion_rules.purgeCompanion(conn, id);
+    // Change-chip history (contract R10).
+    try companion_changes.purgeCompanion(conn, id);
     // Proposed routines never ran; they go with the companion.
     try conn.exec("delete from schedules where id in (select schedule_id from companion_routine_proposals where companion_id=?)", .{id});
     for ([_][]const u8{ "companion_routine_proposals", "companion_access_requests", "companion_self_changes" }) |table| {

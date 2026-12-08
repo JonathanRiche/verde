@@ -19,6 +19,8 @@ import { BrainFields, CompanionEdit, companionRowState, threadBrain } from './Co
 import { CompanionAvatar } from './CompanionAvatar'
 import { Icon } from './Icons'
 import { RuleChipView, RulesTab, revealRule, useCompanionRules } from './CompanionRules'
+import { ChangeChip } from './CompanionChangeDetail'
+import { extraChangeChip } from '../lib/companion_change'
 
 /// The full companion view (Revision R2.2, mockup section 4): header with
 /// scope and brain in ⋯; the companion's conversation in the normal
@@ -232,9 +234,10 @@ function CompanionView(props: { companion: Companion }) {
                 liveAvatar: (state) => <CompanionAvatar look={row().look} shape={row().shape} color={row().color} state={state} class="h-6 w-6" decorations={false} />,
                 annotate: (message) => (
                   <>
-                    <RememberedChip message={message} companion={row()} />
-                    <SelfToolChipView message={message} onOpenMemory={() => setTab('memory')} />
-                    <RuleChipView message={message} data={rules} onOpen={openRules} />
+                    <RememberedChip message={message} companion={row()} pane={live} />
+                    <SelfToolChipView message={message} companion={row()} pane={live} onOpenMemory={() => setTab('memory')} />
+                    <ExtraChangeChipView message={message} companion={row()} pane={live} onOpenMemory={() => setTab('memory')} />
+                    <RuleChipView message={message} data={rules} onOpen={openRules} companion_id={row().id} workspace_id={live.workspace_id} thread_id={live.thread_id} />
                   </>
                 ),
               }} />}
@@ -594,8 +597,10 @@ function CrewCard(props: { entry: CrewEntry; owner: Companion }) {
 const [undoneMemories, setUndoneMemories] = createSignal<ReadonlySet<string>>(new Set())
 
 /// Chips for the R5 self tools; personality and profile edits open Memory.
-function SelfToolChipView(props: { message: Message; onOpenMemory: () => void }) {
-  const chip = createMemo(() => selfToolChip(props.message))
+/// R5 self-tool chips; since R10 they expand to show what changed (Memory
+/// stays one click away inside the detail).
+function SelfToolChipView(props: { message: Message; companion: Companion; pane: LivePane; onOpenMemory: () => void }) {
+  const chip = createMemo(() => selfToolChip(props.message, props.companion.name))
   return (
     <Show when={chip()}>
       {(row) => (
@@ -603,15 +608,34 @@ function SelfToolChipView(props: { message: Message; onOpenMemory: () => void })
           when={row().kind !== 'setup_done'}
           fallback={<div class="companion-ui mt-1.5 w-fit rounded-full border border-[var(--border-muted)] bg-[var(--panel)] px-2.5 py-1 text-[12px]">{row().label}</div>}
         >
-          <button
-            type="button"
-            class="companion-ui mt-1.5 flex w-fit items-center gap-1.5 rounded-full border border-[var(--border-muted)] bg-[var(--panel)] px-2.5 py-1 text-[12px] hover:bg-[var(--accent-hover)]"
-            title="Open Memory"
-            onClick={() => props.onOpenMemory()}
-          >
-            {row().label}
-          </button>
+          <ChangeChip
+            message={props.message}
+            companion_id={props.companion.id}
+            workspace_id={props.pane.workspace_id}
+            thread_id={props.pane.thread_id}
+            label={row().label}
+            actions={[{ label: 'Open Memory', run: props.onOpenMemory }]}
+          />
         </Show>
+      )}
+    </Show>
+  )
+}
+
+/// R10 chips for `forget`, `set_autonomy` and `set_scope`.
+function ExtraChangeChipView(props: { message: Message; companion: Companion; pane: LivePane; onOpenMemory: () => void }) {
+  const chip = createMemo(() => extraChangeChip(props.message))
+  return (
+    <Show when={chip()}>
+      {(row) => (
+        <ChangeChip
+          message={props.message}
+          companion_id={props.companion.id}
+          workspace_id={props.pane.workspace_id}
+          thread_id={props.pane.thread_id}
+          label={row().label}
+          actions={row().kind === 'forget' ? [{ label: 'Open Memory', run: props.onOpenMemory }] : []}
+        />
       )}
     </Show>
   )
@@ -627,7 +651,7 @@ export function SetupNote(props: { name: string; class?: string }) {
   )
 }
 
-function RememberedChip(props: { message: Message; companion: Companion }) {
+function RememberedChip(props: { message: Message; companion: Companion; pane: LivePane }) {
   const entry = createMemo(() => rememberedFromMessage(props.message))
   const action = useAction()
   const undone = () => Boolean(entry() && undoneMemories().has(entry()!.memory_id))
@@ -641,18 +665,27 @@ function RememberedChip(props: { message: Message; companion: Companion }) {
   return (
     <Show when={entry()}>
       {(row) => (
-        <div class={`companion-ui mt-1.5 flex w-fit max-w-full items-center gap-1.5 rounded-full border border-[var(--border-muted)] bg-[var(--panel)] px-2.5 py-1 text-[12px] ${undone() ? 'opacity-60' : ''}`}>
-          <span aria-hidden="true">🧠</span>
-          <span class="min-w-0 select-text">
-            {undone() ? 'Forgotten: ' : 'Remembered: '}
-            <Show when={row().topic}><b>{row().topic}</b> → </Show>
-            <span class={undone() ? 'line-through' : ''}>{row().text || 'a note'}</span>
-          </span>
-          <Show when={!undone()}>
-            <span aria-hidden="true" class="text-[var(--text-subtle)]">·</span>
-            <button type="button" class="shrink-0 text-[var(--accent)] underline underline-offset-2 disabled:cursor-default disabled:opacity-40" disabled={action.busy()} onClick={undo}>Undo</button>
-          </Show>
-        </div>
+        <ChangeChip
+          message={props.message}
+          companion_id={props.companion.id}
+          workspace_id={props.pane.workspace_id}
+          thread_id={props.pane.thread_id}
+          dim={undone()}
+          label={`${undone() ? 'Forgotten' : '🧠 Remembered'}: ${row().topic ? `${row().topic} → ` : ''}${row().text || 'a note'}`}
+          content={
+            <>
+              <span aria-hidden="true">🧠 </span>
+              {undone() ? 'Forgotten: ' : 'Remembered: '}
+              <Show when={row().topic}><b>{row().topic}</b> → </Show>
+              <span class={undone() ? 'line-through' : ''}>{row().text || 'a note'}</span>
+            </>
+          }
+          trailing={
+            <Show when={!undone()}>
+              <button type="button" class="mt-1.5 shrink-0 text-[12px] text-[var(--accent)] underline underline-offset-2 disabled:cursor-default disabled:opacity-40" disabled={action.busy()} onClick={undo}>Undo</button>
+            </Show>
+          }
+        />
       )}
     </Show>
   )

@@ -1721,6 +1721,20 @@ data class EventCompanionCommitmentsLoad(
 ) : Event()
 
 @Serializable
+@SerialName("companion_change_load")
+data class EventCompanionChangeLoad(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `companion_id`: String,
+    val `change_id`: String? = null,
+    val `tool_call_id`: String? = null,
+    val `workspace_id`: String? = null,
+    val `thread_id`: String? = null,
+) : Event()
+
+@Serializable
 @SerialName("companion_commitment_update")
 data class EventCompanionCommitmentUpdate(
     val `api_version`: Long = 1,
@@ -3613,6 +3627,61 @@ data class CompanionCommitmentsQuery(
     val `api_version`: Long,
     val `revision`: String,
     val `data`: CompanionCommitmentsView?,
+    val `error`: LocalError?,
+)
+
+@Serializable
+data class CompanionChangeHunk(
+    val `kind`: String = "context",
+    val `text`: String = "",
+    val `gap`: Boolean = false,
+)
+
+@Serializable
+data class CompanionChangeField(
+    val `name`: String = "",
+    val `before`: String? = null,
+    val `after`: String? = null,
+)
+
+@Serializable
+data class CompanionChange(
+    val `id`: String = "",
+    val `companion_id`: String = "",
+    val `workspace_id`: String = "",
+    val `thread_id`: String = "",
+    val `tool_call_id`: String = "",
+    val `turn_id`: String = "",
+    val `tool`: String = "",
+    val `target`: String = "",
+    val `op`: String = "",
+    val `created_at_ms`: Long = 0,
+    val `summary`: String = "",
+    val `file`: String = "",
+    val `hunks`: List<CompanionChangeHunk> = emptyList(),
+    val `fields`: List<CompanionChangeField> = emptyList(),
+    val `before_bytes`: Long = 0,
+    val `after_bytes`: Long = 0,
+    val `truncated`: Boolean = false,
+    val `pending`: Boolean = false,
+    val `unavailable`: String = "",
+)
+
+@Serializable
+data class CompanionChangeView(
+    val `key`: String = "",
+    val `state`: String = "loading",
+    val `reason`: String = "",
+    val `refreshing`: Boolean = false,
+    val `change`: CompanionChange? = null,
+    val `error`: LocalError? = null,
+)
+
+@Serializable
+data class CompanionChangeQuery(
+    val `api_version`: Long,
+    val `revision`: String,
+    val `data`: CompanionChangeView?,
     val `error`: LocalError?,
 )
 

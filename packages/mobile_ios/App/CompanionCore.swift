@@ -171,6 +171,7 @@ enum CompanionIntent {
         case .ruleDelete: return "companion_rule_delete"
         case .commitmentList: return "companion_commitments_load"
         case .commitmentUpdate: return "companion_commitment_update"
+        case .changeLoad: return "companion_change_load"
         }
     }
 
@@ -182,7 +183,7 @@ enum CompanionIntent {
             break
         case .create, .update, .delete, .setActive, .newConversation, .ask, .activityRefresh, .memoryRefresh, .needsYouRefresh,
              .crewIndexRefresh, .memoryWrite, .memoryUndo, .routineResolve, .accessResolve, .selfChangeResolve,
-             .ruleList, .ruleUpsert, .ruleDelete, .commitmentList, .commitmentUpdate:
+             .ruleList, .ruleUpsert, .ruleDelete, .commitmentList, .commitmentUpdate, .changeLoad:
             guard case .object(let object)? = try? JSONDecoder().decode(JSONValue.self, from: params) else { throw CompanionRPCError.invalidResponse }
             for (key, value) in object where key != "intent_id" { fields[key] = value }
         case .linksList:
@@ -240,7 +241,7 @@ func companionReply(_ method: CompanionMethod, operation: CoreOperation, view: C
         return try encoder.encode(MutationReply(revision: list.revision, companion: row.map { CompanionWire(entry: $0) }))
     case .delete, .ask, .activityRefresh, .memoryRefresh, .needsYouRefresh, .crewIndexRefresh, .memoryWrite,
          .memoryUndo, .routineResolve, .accessResolve, .selfChangeResolve, .ruleList, .ruleUpsert, .ruleDelete,
-         .commitmentList, .commitmentUpdate:
+         .commitmentList, .commitmentUpdate, .changeLoad:
         // R2 panels and R9 rules/commitments answer through their own selectors; the receipt is the answer here.
         return try encoder.encode(MutationReply(revision: list.revision))
     case .setActive:
@@ -262,7 +263,7 @@ func companionBusy(_ method: CompanionMethod, _ view: CompanionViewState) -> Boo
     case .create, .update, .delete, .setActive, .newConversation: return view.saving
     case .ask, .activityRefresh, .memoryRefresh, .needsYouRefresh, .crewIndexRefresh, .memoryWrite, .memoryUndo,
          .routineResolve, .accessResolve, .selfChangeResolve, .ruleList, .ruleUpsert, .ruleDelete, .commitmentList,
-         .commitmentUpdate: return false
+         .commitmentUpdate, .changeLoad: return false
     case .linksList: return view.crew.loading
     case .brainSwitch: return false
     }

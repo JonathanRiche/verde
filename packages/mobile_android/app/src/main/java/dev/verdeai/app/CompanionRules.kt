@@ -201,6 +201,12 @@ internal fun ruleChipFrom(row: ChatRow, labels: RuleLabels): RuleChip? {
     return RuleChip(row.id, text, row.created_at_ms)
 }
 
+/** R10: `add_rule` / `update_rule` / `remove_rule` change the companion's rules (commitments don't). */
+internal fun isRuleChangeRow(row: ChatRow): Boolean {
+    val name = toolNameOf(row.tool ?: return false)
+    return namesTool(name, "add_rule") || namesTool(name, "update_rule") || namesTool(name, "remove_rule")
+}
+
 internal fun ruleChipsIn(items: List<TranscriptItem>, labels: RuleLabels): List<RuleChip> = items.flatMap { item ->
     when (item) {
         is TranscriptItem.Tool -> listOfNotNull(ruleChipFrom(item.row, labels))
@@ -212,11 +218,12 @@ internal fun ruleChipsIn(items: List<TranscriptItem>, labels: RuleLabels): List<
 // ---- Chips ----
 
 @Composable
-internal fun RuleNoticeChip(chip: RuleChip, onOpen: () -> Unit) {
+internal fun RuleNoticeChip(chip: RuleChip, onOpen: () -> Unit, onShow: (() -> Unit)? = null) {
     Box(Modifier.padding(vertical = 2.dp)) {
         Box(Modifier.testTag("rule-chip").heightIn(min = 32.dp).clip(RoundedCornerShape(16.dp)).background(VerdeColors.PanelAlt)
-            .clickable(role = Role.Button, onClickLabel = "Open rules", onClick = onOpen)
-            .nameOnly(chip.text).padding(horizontal = 10.dp, vertical = 5.dp), contentAlignment = Alignment.CenterStart) {
+            // R10: rule edits show what changed (the sheet links on to the Rules tab).
+            .then(if (onShow != null) Modifier.changeChip(chip.text, onShow) else Modifier.clickable(role = Role.Button, onClickLabel = "Open rules", onClick = onOpen).nameOnly(chip.text))
+            .padding(horizontal = 10.dp, vertical = 5.dp), contentAlignment = Alignment.CenterStart) {
             Text(chip.text, style = MaterialTheme.typography.labelMedium, color = VerdeColors.Muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
     }

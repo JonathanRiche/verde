@@ -815,3 +815,100 @@ test "R9 commitments load with resolved items and Done/Drop update optimisticall
     try f.topic();
     try expect(p.yes(p.get(try f.params("companion.commitment.list"), "include_resolved")));
 }
+
+// ---- R10 change-chip detail ----
+
+const soul_change =
+    \\{"change":{"id":"chg_00000000000000a1","companion_id":"cmp_a","workspace_id":"verde-companions","thread_id":"ta","tool_call_id":"call-1","turn_id":"turn-1","tool":"update_soul","target":"soul","op":"append","created_at_ms":40,"summary":"Added 2 lines to SOUL.md",
+    \\ "detail":{"file":"SOUL.md","hunks":[{"kind":"context","text":"Curious."},{"kind":"add","text":""},{"kind":"add","text":"Loves tidy diffs."},{"kind":"context","text":"…","gap":true}],"before_bytes":20,"after_bytes":39,"truncated":false},"future":1}}
+;
+
+test "R10 change load reads the detail once, caches it across reopen and host changes" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try loaded(&f);
+    const id = try f.intent("companion_change_load", .{ .companion_id = "cmp_a", .change_id = "chg_00000000000000a1", .workspace_id = "verde-companions", .thread_id = "ta" });
+    try eql("pending", (try f.receipt(id)).state);
+    const sent = try f.params("companion.change.get");
+    try eql("cmp_a", p.s(sent, "companion_id"));
+    try eql("chg_00000000000000a1", p.s(sent, "change_id"));
+    try eql("loading", p.s(try f.panel("companion_change:chg_00000000000000a1"), "state"));
+    // A second tap coalesces with the read in flight.
+    _ = try f.intent("companion_change_load", .{ .companion_id = "cmp_a", .change_id = "chg_00000000000000a1" });
+    try expect(f.pending("companion.change.get") == 1);
+    _ = try f.reply("companion.change.get", soul_change);
+    try eql("succeeded", (try f.receipt(id)).state);
+    var view = try f.panel("companion_change:chg_00000000000000a1");
+    try eql("ready", p.s(view, "state"));
+    const change = p.get(view, "change");
+    try eql("update_soul", p.s(change, "tool"));
+    try eql("SOUL.md", p.s(change, "file"));
+    const hunks = p.rows(p.get(change, "hunks"));
+    try expect(hunks.len == 4);
+    try eql("add", p.s(hunks[2], "kind"));
+    try eql("Loves tidy diffs.", p.s(hunks[2], "text"));
+    try expect(p.yes(p.get(hunks[3], "gap")));
+
+    // Reopening the sheet answers from the cache.
+    const again = try f.intent("companion_change_load", .{ .companion_id = "cmp_a", .change_id = "chg_00000000000000a1" });
+    try eql("succeeded", (try f.receipt(again)).state);
+    try expect(f.pending("companion.change.get") == 0);
+    // A companions change (another device, a forget) only marks it stale: the
+    // cached detail stays while the next load re-reads.
+    try f.topic();
+    try expect(f.pending("companion.change.get") == 0);
+    try eql("ready", p.s(try f.panel("companion_change:chg_00000000000000a1"), "state"));
+    _ = try f.intent("companion_change_load", .{ .companion_id = "cmp_a", .change_id = "chg_00000000000000a1" });
+    view = try f.panel("companion_change:chg_00000000000000a1");
+    try eql("ready", p.s(view, "state"));
+    try expect(p.yes(p.get(view, "refreshing")));
+    // Redacted since: the forgotten text is gone from the cache too.
+    _ = try f.reply("companion.change.get", "{\"change\":{\"id\":\"chg_00000000000000a1\",\"tool\":\"update_soul\",\"target\":\"soul\",\"op\":\"append\",\"created_at_ms\":40,\"unavailable\":\"redacted\",\"detail\":{\"hunks\":[{\"kind\":\"add\",\"text\":\"leak\"}]}}}");
+    view = try f.panel("companion_change:chg_00000000000000a1");
+    try eql("unavailable", p.s(view, "state"));
+    try eql("redacted", p.s(view, "reason"));
+    try expect(p.rows(p.get(p.get(view, "change"), "hunks")).len == 0);
+}
+
+test "R10 change load by tool call: legacy, unknown ids, unsupported hosts and fields" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try loaded(&f);
+    // No change id: looked up by tool call; none recorded → legacy.
+    _ = try f.intent("companion_change_load", .{ .companion_id = "cmp_a", .tool_call_id = "call-old", .workspace_id = "verde-companions", .thread_id = "ta" });
+    const by_tool = try f.params("companion.change.for_tool");
+    try eql("call-old", p.s(by_tool, "tool_call_id"));
+    try eql("ta", p.s(by_tool, "thread_id"));
+    _ = try f.fail("companion.change.for_tool", "not_found");
+    try eql("legacy", p.s(try f.panel("companion_change:tool:call-old"), "state"));
+    // Without a change id or tool call there is nothing to ask: legacy at once.
+    _ = try f.intent("companion_change_load", .{ .companion_id = "cmp_a" });
+    try eql("legacy", p.s(try f.panel("companion_change:"), "state"));
+    // A change id the host no longer has: unavailable.
+    _ = try f.intent("companion_change_load", .{ .companion_id = "cmp_a", .change_id = "chg_00000000000000ff" });
+    _ = try f.fail("companion.change.get", "not_found");
+    const lost = try f.panel("companion_change:chg_00000000000000ff");
+    try eql("unavailable", p.s(lost, "state"));
+    try eql("not_found", p.s(lost, "reason"));
+    // A host before R10.
+    _ = try f.intent("companion_change_load", .{ .companion_id = "cmp_a", .change_id = "chg_00000000000000b2" });
+    _ = try f.fail("companion.change.get", "method_not_found");
+    const old = try f.panel("companion_change:chg_00000000000000b2");
+    try eql("legacy", p.s(old, "state"));
+    try eql("unsupported", p.s(old, "reason"));
+    // Field changes and pending requests.
+    _ = try f.intent("companion_change_load", .{ .companion_id = "cmp_a", .change_id = "chg_00000000000000c3" });
+    _ = try f.reply("companion.change.get", "{\"change\":{\"id\":\"chg_00000000000000c3\",\"tool\":\"set_autonomy\",\"target\":\"autonomy\",\"op\":\"update\",\"created_at_ms\":5,\"summary\":\"Asked to change autonomy: steady → autonomous\",\"detail\":{\"fields\":[{\"name\":\"autonomy\",\"before\":\"steady\",\"after\":\"autonomous\"},{\"name\":\"note\"}],\"state\":\"pending\"}}}");
+    const fields = try f.panel("companion_change:chg_00000000000000c3");
+    try eql("ready", p.s(fields, "state"));
+    try expect(p.yes(p.get(p.get(fields, "change"), "pending")));
+    const rows = p.rows(p.get(p.get(fields, "change"), "fields"));
+    try eql("autonomous", p.s(rows[0], "after"));
+    try expect(p.get(rows[1], "before") == .null);
+    // A transient failure is an error the next load retries.
+    _ = try f.intent("companion_change_load", .{ .companion_id = "cmp_a", .change_id = "chg_00000000000000d4" });
+    _ = try f.fail("companion.change.get", "store_unavailable");
+    try eql("error", p.s(try f.panel("companion_change:chg_00000000000000d4"), "state"));
+    _ = try f.intent("companion_change_load", .{ .companion_id = "cmp_a", .change_id = "chg_00000000000000d4" });
+    try expect(f.pending("companion.change.get") == 1);
+}

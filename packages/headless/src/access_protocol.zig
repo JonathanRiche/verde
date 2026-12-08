@@ -341,6 +341,9 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     .{ .method = "companion.rule.list", .scope_mask = CHAT_READ },
     .{ .method = "companion.commitment.list", .scope_mask = CHAT_READ },
     .{ .method = "companion.snapshot.get", .scope_mask = CHAT_READ },
+    // Change-chip detail: what one self-change did (contract R10).
+    .{ .method = "companion.change.get", .scope_mask = CHAT_READ },
+    .{ .method = "companion.change.for_tool", .scope_mask = CHAT_READ },
     // Scheduled tasks: prompts the daemon sends into chats later or on a repeat.
     .{ .method = "schedule.list", .scope_mask = CHAT_READ },
     // Real-time voice: list providers (never keys) and mint short-lived

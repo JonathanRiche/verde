@@ -590,6 +590,13 @@ pub fn applyCrewJson(allocator: std.mem.Allocator, json: []const u8) void {
         const object = item.object;
         var entry: CrewEntry = .{};
         inline for (.{ "companion_id", "workspace_id", "thread_id", "title" }) |field| @field(entry, field).set(jsonString(object, field));
+        const host_label = jsonString(object, "host_label");
+        if (host_label.len > 0) {
+            var title_buf: [160]u8 = undefined;
+            const base_title = if (entry.title.len > 0) entry.title.slice() else "Remote chat";
+            const labeled = std.fmt.bufPrint(&title_buf, "{s} · {s}", .{ base_title, host_label }) catch base_title;
+            entry.title.set(labeled);
+        }
         entry.attention = std.meta.stringToEnum(companion_controller.Attention, jsonString(object, "attention")) orelse .idle;
         entry.created_at_ms = jsonI64(object, "created_at_ms");
         entry.updated_at_ms = jsonI64(object, "updated_at_ms");
@@ -683,7 +690,7 @@ pub fn parseRemembered(role_is_system: bool, author: []const u8, body: []const u
 }
 
 /// R5 self tools a companion calls on its own thread.
-pub const SelfTool = enum { soul, user, rename, look, finish };
+pub const SelfTool = enum { soul, user, rename, look, finish, forget, autonomy, scope };
 
 pub const SelfToolCall = struct {
     tool: SelfTool,
@@ -692,7 +699,8 @@ pub const SelfToolCall = struct {
 };
 
 /// Recognizes a self tool row (`update_soul`, `update_user`,
-/// `update_profile`, `finish_setup`) the way `parseRemembered` does.
+/// `update_profile`, `finish_setup`, and for R10 `set_autonomy`,
+/// `set_scope`, `forget`) the way `parseRemembered` does.
 pub fn parseSelfTool(role_is_system: bool, author: []const u8, body: []const u8, failed: bool) ?SelfToolCall {
     if (!role_is_system or failed) return null;
     const head = body[0..@min(body.len, 200)];
@@ -701,7 +709,18 @@ pub fn parseSelfTool(role_is_system: bool, author: []const u8, body: []const u8,
         .{ .token = "update_user", .tool = .user },
         .{ .token = "update_profile", .tool = .look },
         .{ .token = "finish_setup", .tool = .finish },
+        .{ .token = "set_autonomy", .tool = .autonomy },
+        .{ .token = "set_scope", .tool = .scope },
     };
+    // "forget" is a common word: only the tool title (or a body that starts with it) counts.
+    if (std.ascii.indexOfIgnoreCase(author, "forget") != null or std.ascii.startsWithIgnoreCase(head, "forget")) {
+        if (std.ascii.indexOfIgnoreCase(author, "update_") == null) {
+            // Nothing matched: no change, no chip.
+            const none = std.mem.indexOf(u8, body, "\"forgotten\":false") != null or std.mem.indexOf(u8, body, "\"forgotten\":0") != null or
+                std.mem.indexOf(u8, body, "\"forgotten\": false") != null or std.mem.indexOf(u8, body, "\"forgotten\": 0") != null;
+            return if (none) null else .{ .tool = .forget };
+        }
+    }
     for (names) |entry| {
         if (std.ascii.indexOfIgnoreCase(author, entry.token) == null and std.ascii.indexOfIgnoreCase(head, entry.token) == null) continue;
         if (entry.tool == .look) {

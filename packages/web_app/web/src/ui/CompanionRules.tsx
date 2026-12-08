@@ -10,6 +10,7 @@ import {
 import { call, companion } from '../lib/companion_state'
 import { store } from '../lib/store'
 import type { Message } from '../lib/types'
+import { ChangeChip } from './CompanionChangeDetail'
 
 /// Companions v2, Revision R9: the companion panel's "Rules" tab (standing
 /// rules, R9.1, and commitments, R9.3) and the inline "📌 Rule saved" chips.
@@ -118,19 +119,23 @@ export async function revealTranscriptMessage(thread_id: string, message_id: str
 // ---- Inline chip -------------------------------------------------------------------
 
 /// "📌 Rule saved · <scope> — <text>" after an add/update/remove_rule tool row.
-export function RuleChipView(props: { message: Message; data: CompanionRules; onOpen: (rule_id: string) => void }) {
+/// Since R10 it expands to show what changed; "Open rules" is in the detail.
+export function RuleChipView(props: {
+  message: Message; data: CompanionRules; onOpen: (rule_id: string) => void
+  companion_id: string; workspace_id?: string; thread_id?: string
+}) {
   const chip = createMemo(() => ruleChipFromMessage(props.message, scopeLookup, props.data.known))
   return (
     <Show when={chip()}>
       {(row) => (
-        <button
-          type="button"
-          class="companion-ui mt-1.5 flex w-fit max-w-full items-center gap-1.5 rounded-full border border-[var(--border-muted)] bg-[var(--panel)] px-2.5 py-1 text-left text-[12px] hover:bg-[var(--accent-hover)]"
-          title={`${row().label} · Open rules`}
-          onClick={() => props.onOpen(row().rule_id)}
-        >
-          <span class="min-w-0 truncate">{row().label}</span>
-        </button>
+        <ChangeChip
+          message={props.message}
+          companion_id={props.companion_id}
+          workspace_id={props.workspace_id}
+          thread_id={props.thread_id}
+          label={row().label}
+          actions={[{ label: 'Open rules', run: () => props.onOpen(row().rule_id) }]}
+        />
       )}
     </Show>
   )

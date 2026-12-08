@@ -94,6 +94,8 @@ test {
     _ = @import("ui/companion_chat_bits.zig");
     _ = @import("ui/needs_you_view.zig");
     _ = @import("ui/companion_transcript.zig");
+    _ = @import("ui/companion_change_detail.zig");
+    _ = @import("state/companion_changes.zig");
     _ = @import("ui/line_selection.zig");
     _ = @import("state/live_voice_controller.zig");
     _ = @import("state/live_voice_settings.zig");

@@ -697,6 +697,8 @@ enum CompanionMethod: String {
     case ruleDelete = "companion.rule.delete"
     case commitmentList = "companion.commitment.list"
     case commitmentUpdate = "companion.commitment.update"
+    /// R10: one self-change record (`companion.change.get`, or `companion.change.for_tool` by tool call).
+    case changeLoad = "companion.change.get"
 }
 
 enum CompanionRPCError: Error, Equatable {

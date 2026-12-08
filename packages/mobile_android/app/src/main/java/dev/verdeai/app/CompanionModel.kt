@@ -114,6 +114,8 @@ internal fun companionWorkspaceId(entry: CompanionEntry, workspaces: List<Worksp
 
 /** The daemon's Companions workspace (it holds every companion's thread). */
 internal const val COMPANIONS_WORKSPACE_ID = "verde-companions"
+/** R10: the core's per-change selector prefix (`companion_change:<key>`). */
+internal const val CHANGE_SELECTOR = "companion_change:"
 
 /**
  * The drawer's Companions row and Home's card. [needsYou] counts what needs the user across the
@@ -637,6 +639,23 @@ internal class CompanionSession(private val core: CompanionCore, private val sco
     suspend fun updateCommitment(companionId: String, id: String, status: CompanionCommitmentStatus): CompanionSave =
         mutate { n, w, rid -> EventCompanionCommitmentUpdate(now_ms = n, wall_time_ms = w, intent_id = rid, companion_id = companionId, id = id, status = status.name) }.second.ruleFailure()
 
+    // ---- R10 change-chip detail: `companion_change:<key>` views, cached by the core ----
+
+    val changes: StateFlow<Map<String, CompanionChangeView>?> = MutableStateFlow<Map<String, CompanionChangeView>?>(null).also { flow ->
+        scope.launch {
+            core.views.map { views -> views.filterKeys { it.startsWith(CHANGE_SELECTOR) } }.distinctUntilChanged().collect { raw ->
+                flow.value = raw.entries.mapNotNull { (k, v) ->
+                    (try { CoreJson.decodeFromJsonElement<CompanionChangeQuery>(v).data } catch (_: Exception) { null })?.let { k.removePrefix(CHANGE_SELECTOR) to it }
+                }.toMap()
+            }
+        }
+    }.asStateFlow()
+
+    suspend fun loadChange(ref: ChangeRef) {
+        dispatch { n, w, rid -> EventCompanionChangeLoad(now_ms = n, wall_time_ms = w, intent_id = rid, companion_id = ref.companionId,
+            change_id = ref.changeId, tool_call_id = ref.toolCallId, workspace_id = ref.workspaceId, thread_id = ref.threadId) }
+    }
+
     private fun CompanionSave.ruleFailure(): CompanionSave = if (this is CompanionSave.Failed) copy(message = ruleError(code, message)) else this
 
     /** `companion.new_conversation`: the old thread is archived and the companion gets a fresh one. */
@@ -951,6 +970,16 @@ internal class CompanionModel(
     val commitments: StateFlow<CompanionCommitmentsView?> = panelOf { it.commitments }
 
     fun loadRules(id: String) { val s = session ?: return; scope.launch { s.loadRules(id) } }
+
+    // ---- R10 change-chip detail ----
+
+    /** Change details by key (`chg_…` or `tool:<call id>`); the core caches them per host. */
+    val changes: StateFlow<Map<String, CompanionChangeView>?> = panelOf { it.changes }
+    /** Loads one chip's change; the core answers a cached one at once and retries after an error. */
+    fun loadChange(ref: ChangeRef) {
+        val s = session ?: return
+        scope.launch { s.loadChange(ref) }
+    }
     /** Resolved items too, for the collapsed "Resolved" list. */
     fun loadCommitments(id: String) { val s = session ?: return; scope.launch { s.loadCommitments(id, includeResolved = true) } }
 

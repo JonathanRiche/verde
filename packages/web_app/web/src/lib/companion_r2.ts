@@ -547,21 +547,23 @@ export type SelfToolChip =
 const SELF_TOOLS = ['update_soul', 'update_user', 'update_profile', 'finish_setup'] as const
 
 /// A self-tool call in the transcript → its chip ("✏️ Updated personality",
-/// "✏️ Renamed to X", "✏️ Changed look", "✅ Setup done"). Failed calls get none.
-export function selfToolChip(message: { role: string; author: string; body: string; tool_call_status?: string | null }): SelfToolChip | null {
+/// "✏️ Updated what <name> knows about you", "✏️ Renamed to X", "✏️ Changed
+/// look", "✅ Setup done"). Failed calls get none.
+export function selfToolChip(message: { role: string; author: string; body: string; tool_call_status?: string | null }, name = 'it'): SelfToolChip | null {
   if (message.role !== 'system' || message.tool_call_status === 'failed') return null
   const header = `${message.author}\n${message.body.slice(0, 240)}`.toLowerCase()
   const tool = SELF_TOOLS.find((name) => new RegExp(`(^|[^a-z])${name}(?![a-z_])`).test(header))
   if (!tool) return null
   if (tool === 'finish_setup') return { kind: 'setup_done', label: '✅ Setup done' }
-  if (tool === 'update_soul' || tool === 'update_user') return { kind: 'personality', label: '✏️ Updated personality' }
+  if (tool === 'update_soul') return { kind: 'personality', label: '✏️ Updated personality' }
+  if (tool === 'update_user') return { kind: 'personality', label: `✏️ Updated what ${name} knows about you` }
   const field = (key: string) => {
     const match = new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`).exec(message.body)
     if (!match) return ''
     try { return JSON.parse(`"${match[1]}"`) as string } catch { return match[1]! }
   }
-  const name = field('name')
-  if (name) return { kind: 'profile', label: `✏️ Renamed to ${name}` }
+  const renamed = field('name')
+  if (renamed) return { kind: 'profile', label: `✏️ Renamed to ${renamed}` }
   if (field('look') || field('shape') || field('color')) return { kind: 'profile', label: '✏️ Changed look' }
   return { kind: 'profile', label: '✏️ Updated profile' }
 }

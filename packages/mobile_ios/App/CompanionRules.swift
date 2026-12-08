@@ -332,6 +332,8 @@ struct RuleToolChip: Equatable, Identifiable {
     var workspaceID = ""
     var threadID = ""
     var text = ""
+    /// R10: the event behind the chip, for "Show what changed".
+    var change: CompanionChangeRef? = nil
 }
 
 /// The chip's line: "📌 Rule saved · Richetech — manual checks only".
@@ -380,9 +382,11 @@ func ruleToolChips(_ rows: [ChatRow]) -> [RuleToolChip] {
             return ""
         }
         let scope = field("scope")
-        return RuleToolChip(id: row.id, action: action, ruleID: field("id"),
-                            scope: scope.isEmpty ? nil : CompanionRuleScope(wire: scope),
-                            workspaceID: field("workspace_id"), threadID: field("thread_id"), text: field("text"))
+        var chip = RuleToolChip(id: row.id, action: action, ruleID: field("id"),
+                                scope: scope.isEmpty ? nil : CompanionRuleScope(wire: scope),
+                                workspaceID: field("workspace_id"), threadID: field("thread_id"), text: field("text"))
+        chip.change = companionChangeRef(row, title: ruleChipText(chip, scopeLabel: nil))
+        return chip
     }
 }
 
@@ -391,11 +395,25 @@ struct RuleToolChipView: View {
     let chip: RuleToolChip
     let scopeLabel: String?
     let openRules: (() -> Void)?
+    /// R10: set in the companion's own thread; the chip then opens "what changed" (Rules moves into it).
+    var change: CompanionChangeContext? = nil
 
     var body: some View {
         let text = ruleChipText(chip, scopeLabel: scopeLabel)
         let spoken = text.replacingOccurrences(of: "📌 ", with: "").replacingOccurrences(of: " · ", with: ", ")
             .replacingOccurrences(of: " — ", with: ": ")
+        if let change, let ref = chip.change {
+            CompanionChangeChipButton(ref: ref.titled(text.replacingOccurrences(of: "📌 ", with: "")), context: change, spoken: spoken,
+                                      actionLabel: openRules == nil ? nil : "Open Rules", action: openRules,
+                                      identifier: "companion-rule-chip") {
+                CompanionChangeChipLabel(text: text, lineLimit: 2)
+            }
+        } else {
+            plain(text: text, spoken: spoken)
+        }
+    }
+
+    @ViewBuilder private func plain(text: String, spoken: String) -> some View {
         let label = Text(text).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted).lineLimit(2)
             .padding(.horizontal, 10).padding(.vertical, 5)
             .background(VerdeTheme.accent.opacity(0.08), in: Capsule())

@@ -18,6 +18,7 @@ const add = @import("chat_catalogs.zig").append;
 pub const panels = @import("companion_panels.zig");
 /// R9 standing rules and commitments of the open companion.
 pub const rules = @import("companion_rules.zig");
+pub const changes = @import("companion_changes.zig");
 const A = std.mem.Allocator;
 const V = std.json.Value;
 const E = h.ApiError;
@@ -233,6 +234,7 @@ pub const State = struct {
     brain_provider: []const u8 = "",
     panels: panels.State = .{},
     rules: rules.State = .{},
+    changes: changes.State = .{},
 };
 
 const tags = [_][]const u8{ "companion_refresh", "companion_create", "companion_update", "companion_delete", "companion_set_active", "companion_new_conversation", "companion_crew_refresh", "companion_transcript_save", "companion_brain_switch" };
@@ -337,7 +339,7 @@ pub fn colorOf(a: A, value: []const u8) E![]const u8 {
 
 pub fn owns(tag: []const u8) bool {
     for (tags) |t| if (eq(t, tag)) return true;
-    return panels.owns(tag) or rules.owns(tag);
+    return panels.owns(tag) or rules.owns(tag) or changes.owns(tag);
 }
 
 pub fn receiptFields(context: []const u8) ?[]const u8 {
@@ -346,6 +348,7 @@ pub fn receiptFields(context: []const u8) ?[]const u8 {
     if (eq(context, "companion_update")) return "id revision name look shape color scope scope_workspace_ids autonomy provider model orders sort_index lead routines_freely effort speed";
     if (panels.receiptFields(context)) |fields| return fields;
     if (rules.receiptFields(context)) |fields| return fields;
+    if (changes.receiptFields(context)) |fields| return fields;
     if (eq(context, "companion_delete") or eq(context, "companion_set_active") or eq(context, "companion_new_conversation")) return "id";
     if (eq(context, "companion_crew_refresh")) return "workspace_id thread_id";
     if (eq(context, "companion_brain_switch")) return "companion_id provider model effort speed brief";
@@ -357,6 +360,7 @@ pub fn receiptFields(context: []const u8) ?[]const u8 {
 pub fn validate(a: A, tag: []const u8, event: V) E!void {
     if (panels.owns(tag)) return panels.validate(a, tag, event);
     if (rules.owns(tag)) return rules.validate(a, tag, event);
+    if (changes.owns(tag)) return changes.validate(a, tag, event);
     if (eq(tag, "companion_create")) {
         _ = try h.decode(Create, a, event);
     } else if (eq(tag, "companion_update")) {
@@ -388,6 +392,7 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!void {
     if (eq(tag, "companion_crew_refresh")) return crewRefresh(tx, id, event);
     if (panels.owns(tag)) return panels.intent(tx, tag, id, event);
     if (rules.owns(tag)) return rules.intent(tx, tag, id, event);
+    if (changes.owns(tag)) return changes.intent(tx, tag, id, event);
     if (!scoped(&tx.state, "chat:write")) return receipt(tx, id, "failed", failure("insufficient_scope", "This phone can't change companions on this host."));
     if (!s.view.supported) return receipt(tx, id, "failed", failure("unsupported", "Update verde on the computer to use companions."));
     if (s.ops.len >= MAX_OPS) return receipt(tx, id, "failed", failure("busy", "Still saving earlier changes. Try again shortly."));
@@ -432,6 +437,8 @@ pub fn pump(tx: *h.Transaction) E!void {
             // A side-panel read.
         } else if (try rules.result(tx, result)) {
             // A rules/commitments read or write.
+        } else if (try changes.result(tx, result)) {
+            // A change-chip detail read (R10).
         } else for (s.ops, 0..) |op, i| if (op.rpc_id == result.id) {
             const rest = try a.alloc(Op, s.ops.len - 1);
             @memcpy(rest[0..i], s.ops[0..i]);
@@ -455,13 +462,14 @@ pub fn topicChanged(tx: *h.Transaction) void {
     tx.state.companion.crew_dirty = true;
     panels.topicChanged(tx);
     rules.topicChanged(tx);
+    changes.topicChanged(tx);
 }
 
 /// Signing out or forgetting the host drops the companions, crew and queued transcript saves.
 pub fn observe(tx: *h.Transaction) void {
     if (tx.state.auth.credential != null) return;
     const s = &tx.state.companion;
-    if (s.view.loaded or s.view.crew.links.len > 0 or panels.active(s) or rules.active(s) or s.list_id != null or s.ops.len > 0 or s.crew_id != null or s.saves.len > 0 or s.dirty) {
+    if (s.view.loaded or s.view.crew.links.len > 0 or panels.active(s) or rules.active(s) or changes.active(s) or s.list_id != null or s.ops.len > 0 or s.crew_id != null or s.saves.len > 0 or s.dirty) {
         tx.state.companion = .{};
         tx.changed = true;
     }
@@ -470,6 +478,7 @@ pub fn observe(tx: *h.Transaction) void {
 pub fn query(a: A, state: *const h.State, selector: []const u8) E!?V {
     if (try panels.query(a, state, selector)) |view| return view;
     if (try rules.query(a, state, selector)) |view| return view;
+    if (try changes.query(a, state, selector)) |view| return view;
     if (eq(selector, "companion_catalog")) return try h.parseLimit(a, try h.encode(a, catalog), h.MAX_HTTP_INPUT);
     if (!eq(selector, "companion")) return null;
     var view = state.companion.view;
@@ -493,6 +502,7 @@ pub fn scopes(a: A, before: *const h.State, after: *const h.State, host_changed:
     if (host_changed or !clone.equal(View, before.companion.view, after.companion.view)) try add([]const u8, a, &out, "companion");
     try panels.scopes(a, before, after, host_changed, &out);
     try rules.scopes(a, before, after, host_changed, &out);
+    try changes.scopes(a, before, after, host_changed, &out);
     return out;
 }
 

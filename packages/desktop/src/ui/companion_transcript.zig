@@ -9,7 +9,11 @@
 //! - approval cards for the companion's crew approvals at their time, with
 //!   Approve / Deny (`chat.turn.approve`) and Open;
 //! - R9 "📌 Rule saved · <scope> — <text>" right after each `add_rule` /
-//!   `update_rule` / `remove_rule` tool row; the chip opens the Rules tab.
+//!   `update_rule` / `remove_rule` tool row.
+//!
+//! R10: every self-change chip (self tools, rules, and the Remembered
+//! chip's label) opens a "what changed" popover over the transcript
+//! (`companion_change_detail`); the chip's old action is a button in it.
 //!
 //! Each item is anchored after one message (its row's layout height grows by
 //! the items' block, see `rowExtrasHeight`), so the transcript's own
@@ -27,6 +31,7 @@ const companion_ui = @import("companion.zig");
 const companion_chat_bits = @import("companion_chat_bits.zig");
 const companion_rules_panel = @import("companion_rules_panel.zig");
 const companion_rules = @import("../state/companion_rules.zig");
+const companion_change_detail = @import("companion_change_detail.zig");
 const LineSelection = @import("line_selection.zig");
 const composer_mentions = @import("../state/composer_mentions.zig");
 const companion_roster = @import("../state/companion_roster.zig");
@@ -383,6 +388,7 @@ var text: LineSelection = .{};
 /// Called once per workspace pass (with the header hit reset).
 pub fn beginFrame(bounds: palette.Rect) void {
     text.beginFrame(bounds);
+    companion_change_detail.beginFrame();
 }
 
 /// Area the Copy / Select all menu stays inside (the transcript).
@@ -415,7 +421,7 @@ pub fn renderItem(state: *runtime.AppState, extra: Extra, extra_index: usize, re
     }
 }
 
-/// R9 "📌 Rule saved · <scope> — <text>": a chip that opens the Rules tab.
+/// R9 "📌 Rule saved · <scope> — <text>": a chip that shows what changed (R10).
 fn renderRule(state: *runtime.AppState, extra: Extra, extra_index: usize, rect: palette.Rect, clip: palette.Rect, visible: bool, live: bool) void {
     if (state.project_controller.projects.items.len == 0) return;
     const messages = state.currentThread().messages.items;
@@ -428,12 +434,14 @@ fn renderRule(state: *runtime.AppState, extra: Extra, extra_index: usize, rect: 
     companion_chat_bits.registerHit(.{ .rect = chip, .kind = .rule, .index = extra_index, .live = live, .clip = clip });
     if (!visible) return;
     const hovered = contains(intersect(chip, clip), state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y);
-    panelClipped(state, chip, theme.mix(theme.background(), theme.accent(), if (hovered) 0.16 else 0.1), theme.mix(theme.background(), theme.accent(), 0.3), chip.h * 0.5, clip);
+    companion_change_detail.chipHint(state, chip, hovered, .rule, extra_index);
+    const lit = hovered or companion_change_detail.isOpenFor(.rule, extra_index);
+    panelClipped(state, chip, theme.mix(theme.background(), theme.accent(), if (lit) 0.16 else 0.1), theme.mix(theme.background(), theme.accent(), 0.3), chip.h * 0.5, clip);
     label(state, .{ .x = chip.x + theme.scaledUi(14.0), .y = chip.y + (chip.h - font * 1.4) * 0.5, .w = chip.w - theme.scaledUi(20.0), .h = font * 1.4 }, chip_label, if (hovered) theme.COLOR_WHITE else theme.mix(theme.COLOR_WHITE, theme.COLOR_TEXT_MUTED, 0.2), font, clip);
 }
 
 /// R5 "✏️ Updated personality" / "✏️ Renamed to X" / "✅ Setup done": a
-/// chip that opens the Memory tab (or Edit for a new look).
+/// chip that shows what changed (R10); "Setup done" opens the Memory tab.
 fn renderSelfTool(state: *runtime.AppState, extra: Extra, extra_index: usize, rect: palette.Rect, clip: palette.Rect, visible: bool, live: bool) void {
     if (state.project_controller.projects.items.len == 0) return;
     const messages = state.currentThread().messages.items;
@@ -446,7 +454,9 @@ fn renderSelfTool(state: *runtime.AppState, extra: Extra, extra_index: usize, re
     companion_chat_bits.registerHit(.{ .rect = chip, .kind = .self_tool, .index = extra_index, .live = live, .clip = clip });
     if (!visible) return;
     const hovered = contains(intersect(chip, clip), state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y);
-    panelClipped(state, chip, theme.mix(theme.background(), theme.accent(), if (hovered) 0.16 else 0.1), theme.mix(theme.background(), theme.accent(), 0.3), chip.h * 0.5, clip);
+    if (call.tool != .finish) companion_change_detail.chipHint(state, chip, hovered, .self_tool, extra_index);
+    const lit = hovered or companion_change_detail.isOpenFor(.self_tool, extra_index);
+    panelClipped(state, chip, theme.mix(theme.background(), theme.accent(), if (lit) 0.16 else 0.1), theme.mix(theme.background(), theme.accent(), 0.3), chip.h * 0.5, clip);
     label(state, .{ .x = chip.x + theme.scaledUi(14.0), .y = chip.y + (chip.h - font * 1.4) * 0.5, .w = chip.w - theme.scaledUi(20.0), .h = font * 1.4 }, chip_label, if (hovered) theme.COLOR_WHITE else theme.mix(theme.COLOR_WHITE, theme.COLOR_TEXT_MUTED, 0.2), font, clip);
 }
 
@@ -462,6 +472,9 @@ pub fn selfToolLabel(state: *runtime.AppState, call: composer_mentions.SelfToolC
         },
         .look => "✏️ Changed look",
         .finish => "✅ Setup done",
+        .forget => "🧹 Forgot a memory",
+        .autonomy => "✏️ Changed autonomy",
+        .scope => "✏️ Changed where it works",
     };
 }
 
@@ -538,14 +551,20 @@ fn renderRemembered(state: *runtime.AppState, extra: Extra, extra_index: usize, 
     const undo_label = "Undo";
     const undo_w = textWidth(font, undo_label) + theme.scaledUi(16.0);
     const undo_rect = snap(.{ .x = rect.x + rect.w - undo_w - theme.scaledUi(4.0), .y = rect.y + theme.scaledUi(3.0), .w = undo_w, .h = rect.h - theme.scaledUi(6.0) });
+    const prefix = if (forgotten) "Forgotten:" else "🧠 Remembered:";
+    const prefix_w = textWidth(font, prefix);
+    // R10: the label is the chip's "what changed" button (the text stays selectable).
+    const change_rect = snap(.{ .x = rect.x + theme.scaledUi(3.0), .y = rect.y + theme.scaledUi(3.0), .w = prefix_w + theme.scaledUi(18.0), .h = rect.h - theme.scaledUi(6.0) });
+    companion_chat_bits.registerHit(.{ .rect = change_rect, .kind = .change, .index = extra_index, .live = live, .clip = clip });
     if (!forgotten) companion_chat_bits.registerHit(.{ .rect = undo_rect, .kind = .undo, .index = extra_index, .live = live, .clip = clip });
     if (!visible) return;
     panelClipped(state, rect, theme.mix(theme.background(), theme.accent(), if (forgotten) 0.04 else 0.1), theme.mix(theme.background(), theme.accent(), 0.3), rect.h * 0.5, clip);
-    const prefix = if (forgotten) "Forgotten:" else "🧠 Remembered:";
-    const prefix_w = textWidth(font, prefix);
+    const change_hovered = contains(intersect(change_rect, clip), state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y);
+    companion_change_detail.chipHint(state, change_rect, change_hovered, .change, extra_index);
+    if (change_hovered or companion_change_detail.isOpenFor(.change, extra_index)) roundedClipped(state, change_rect, theme.withAlpha(theme.COLOR_WHITE, 20), change_rect.h * 0.5, clip);
     const text_y = rect.y + (rect.h - font * 1.4) * 0.5;
     var x = rect.x + theme.scaledUi(12.0);
-    label(state, .{ .x = x, .y = text_y, .w = prefix_w + 1.0, .h = font * 1.4 }, prefix, theme.COLOR_TEXT_MUTED, font, clip);
+    label(state, .{ .x = x, .y = text_y, .w = prefix_w + 1.0, .h = font * 1.4 }, prefix, if (change_hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED, font, clip);
     x += prefix_w + theme.scaledUi(6.0);
     const content_right = if (forgotten) rect.x + rect.w - theme.scaledUi(12.0) else undo_rect.x - theme.scaledUi(6.0);
     const content_rect: palette.Rect = .{ .x = x, .y = text_y, .w = @max(content_right - x, 0.0), .h = font * 1.4 };
@@ -650,19 +669,16 @@ pub fn activate(state: *runtime.AppState, kind: companion_chat_bits.HitKind, ind
             composer_mentions.runCardAction(state, cache.extras[index].ref, action);
         },
         .live_status => if (state.project_controller.projects.items.len > 0) toggleLiveDetails(state.currentThread()),
-        .rule => {
-            companion_ui.openFullView(state, companionIndex(state), .rules);
-            companion_rules_panel.showRules(state);
-        },
+        .rule, .change => toggleChangeDetail(state, kind, index),
         .self_tool => {
             if (index >= cache.count or cache.extras[index].kind != .self_tool or state.project_controller.projects.items.len == 0) return;
             const messages = state.currentThread().messages.items;
             const ref = cache.extras[index].ref;
             if (ref >= messages.len) return;
             const call = composer_mentions.parseSelfTool(true, messages[ref].author, messages[ref].body, false) orelse return;
-            // A new look opens Edit; everything else is in the Memory tab.
-            if (call.tool == .look) {
-                companion_ui.openEditSheet(state);
+            // R10: self changes show what changed; "Setup done" still opens the Memory tab.
+            if (call.tool != .finish) {
+                toggleChangeDetail(state, kind, index);
             } else {
                 companion_ui.openFullView(state, companionIndex(state), .memory);
                 state.requestCompanionReads();
@@ -671,6 +687,66 @@ pub fn activate(state: *runtime.AppState, kind: companion_chat_bits.HitKind, ind
         else => {},
     }
     state.markDirty();
+}
+
+/// Opens (or closes) the R10 "what changed" popover for a chip.
+fn toggleChangeDetail(state: *runtime.AppState, kind: companion_chat_bits.HitKind, index: usize) void {
+    if (index >= cache.count or state.project_controller.projects.items.len == 0) return;
+    const extra = cache.extras[index];
+    const thread = state.currentThread();
+    const messages = thread.messages.items;
+    if (extra.ref >= messages.len) return;
+    const message = messages[extra.ref];
+    const companion = &state.companion_roster.entries[companionIndex(state)];
+    var title: []const u8 = "Change";
+    var secondary: companion_change_detail.Secondary = .none;
+    var is_forget = false;
+    switch (extra.kind) {
+        .self_tool => {
+            const call = composer_mentions.parseSelfTool(true, message.author, message.body, false) orelse return;
+            title = selfToolLabel(state, call);
+            is_forget = call.tool == .forget;
+            secondary = switch (call.tool) {
+                .look => .edit_look,
+                .soul, .user, .rename, .forget, .finish => .memory,
+                .autonomy, .scope => .none,
+            };
+        },
+        .rule => {
+            const call = companion_rules.parseToolRow(true, message.author, message.body, false) orelse return;
+            title = companion_rules_panel.chipLabel(state, call, theme.scaledUi(13.0), theme.scaledUi(MAX_W_CSS));
+            secondary = .rules;
+        },
+        .remembered => {
+            title = "🧠 Remembered";
+            secondary = .memory;
+        },
+        else => return,
+    }
+    var chip: palette.Rect = .{};
+    var clip: palette.Rect = .{};
+    for (companion_chat_bits.chipHits()) |hit| {
+        if (hit.kind != kind or hit.index != index) continue;
+        chip = hit.rect;
+        clip = hit.clip orelse .{};
+        break;
+    }
+    companion_change_detail.toggle(state, .{
+        .hit_kind = kind,
+        .extra_index = index,
+        .thread = @intFromPtr(thread),
+        .message_index = extra.ref,
+        .title = title,
+        .secondary = secondary,
+        .is_forget = is_forget,
+        .companion_id = companion.id.slice(),
+        .workspace_id = state.currentProject().id,
+        .thread_id = thread.local_thread_id,
+        .body = message.body,
+        .tool_call_id = message.tool_call_id orelse "",
+        .chip = chip,
+        .clip = clip,
+    });
 }
 
 // ---- input (selection) ------------------------------------------------------------
@@ -684,27 +760,38 @@ fn overlayOpen(state: *runtime.AppState) bool {
 }
 
 pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, down: bool, clicks: u8) bool {
+    if (companion_change_detail.handleMouseButton(state, x, y, button, down, clicks)) return true;
     if (!text.ownsPointer() and (text.line_count == 0 or overlayOpen(state))) return false;
     return text.handleMouseButton(state, x, y, button, down, clicks);
 }
 
 pub fn handleMouseMotion(state: *runtime.AppState, x: f32, y: f32, left_down: bool) bool {
+    if (companion_change_detail.handleMouseMotion(state, x, y, left_down)) return true;
     if (!left_down) text.dragging = false;
     return text.dragTo(state, x, y);
 }
 
 pub fn handleKey(state: *runtime.AppState, event: *const palette.event.KeyEvent) bool {
     if (!event.down) return false;
+    if (companion_change_detail.handleKey(state, event)) return true;
     return text.handleKey(state, event);
 }
 
 pub fn systemCursorAt(state: *runtime.AppState, x: f32, y: f32) ?palette.platform.CursorShape {
+    if (companion_change_detail.systemCursorAt(x, y)) |cursor| return cursor;
     if (!text.ownsPointer() and overlayOpen(state)) return null;
     return text.systemCursorAt(x, y);
 }
 
 pub fn drawMenu(state: *runtime.AppState) void {
+    // The R10 popover floats over the items; the item text menu above it.
+    companion_change_detail.draw(state);
     text.drawMenu(state);
+}
+
+/// Wheel over the R10 popover scrolls it, not the transcript.
+pub fn handleWheel(state: *runtime.AppState, x: f32, y: f32, wheel_y: f32) bool {
+    return companion_change_detail.handleWheel(state, x, y, wheel_y);
 }
 
 // ---- drawing helpers ---------------------------------------------------------------
@@ -865,22 +952,26 @@ test "companion transcript items: buttons dispatch, text is selectable, keyboard
     defer allocator.free(copied);
     try testing.expectEqualStrings("Run mise run headless-test", copied);
 
-    // Undo, Approve, Deny, Open are pointer targets and keyboard stops.
+    // The Remembered label (R10 what changed), Undo, Approve, Deny, Open are pointer targets and keyboard stops.
     const hits = companion_chat_bits.chipHits();
-    try testing.expectEqual(@as(usize, 4), hits.len);
-    try testing.expectEqual(companion_chat_bits.HitKind.undo, hits[0].kind);
-    try testing.expect(companion_chat_bits.wantsPointerAt(hits[1].rect.x + 2.0, hits[1].rect.y + 2.0));
+    try testing.expectEqual(@as(usize, 5), hits.len);
+    try testing.expectEqual(companion_chat_bits.HitKind.change, hits[0].kind);
+    try testing.expectEqual(companion_chat_bits.HitKind.undo, hits[1].kind);
+    try testing.expect(companion_chat_bits.wantsPointerAt(hits[2].rect.x + 2.0, hits[2].rect.y + 2.0));
 
     // Click Approve.
-    try testing.expect(companion_chat_bits.handleMouseButton(&state, hits[1].rect.x + 2.0, hits[1].rect.y + 2.0));
+    try testing.expect(companion_chat_bits.handleMouseButton(&state, hits[2].rect.x + 2.0, hits[2].rect.y + 2.0));
     var captured = composer_mentions.capturedRequests();
     try testing.expectEqualStrings(composer_mentions.METHOD_APPROVE, captured[captured.len - 1].method);
     try testing.expectEqualStrings("{\"turn_id\":\"tu\",\"call_id\":\"ca\",\"decision\":\"approve\"}", captured[captured.len - 1].paramsJson());
 
-    // Keyboard: F6 from the composer lands on Undo; Enter undoes.
+    // Keyboard: F6 from the composer lands on the Remembered label, Tab on Undo; Enter undoes.
     state.composer_controller.focused = true;
     var f6: palette.event.KeyEvent = .{ .key = .f6 };
     try testing.expect(companion_chat_bits.handleKeyDown(&state, &f6));
+    try testing.expectEqual(companion_chat_bits.HitKind.change, companion_chat_bits.keyboardFocus().?.kind);
+    var tab: palette.event.KeyEvent = .{ .key = .tab };
+    try testing.expect(companion_chat_bits.handleKeyDown(&state, &tab));
     try testing.expectEqual(companion_chat_bits.HitKind.undo, companion_chat_bits.keyboardFocus().?.kind);
     var enter: palette.event.KeyEvent = .{ .key = .@"return" };
     try testing.expect(companion_chat_bits.handleKeyDown(&state, &enter));
@@ -1079,4 +1170,273 @@ test "companion transcript R9 rule chips anchor at their tool rows, before timed
     try testing.expectEqual(Kind.approval, out[1].kind);
     try testing.expectEqual(@as(usize, 1), out[1].anchor);
     try testing.expectEqual(height(.remembered), height(.rule));
+}
+
+// ---- R10: change-chip detail ---------------------------------------------------
+
+const companion_changes = @import("../state/companion_changes.zig");
+
+fn r10Fixture(allocator: std.mem.Allocator, state: *runtime.AppState) !*chat_types.ChatThread {
+    for (state.project_controller.projects.items) |*project| project.deinit(allocator);
+    state.project_controller.projects.clearRetainingCapacity();
+    try state.project_controller.projects.append(allocator, try runtime.Project.init(allocator, companion_roster.HOME_WORKSPACE_ID, "Companions", "/tmp/companions", 0));
+    state.project_controller.selected_index = 0;
+    const thread = state.currentThreadMutable();
+    try state.appendProjectedMessageToThread(thread, .assistant, "Juniper", "Sure, more casual from now on.", null, &.{});
+    // 1: a recorded R10 change (result carries change_id).
+    try state.appendProjectedMessageToThread(thread, .system, "verde · update_soul", "{\"replace\":\"casual teammate\"}\n{\"companion_id\":\"cmp_j\",\"file\":\"SOUL.md\",\"change_id\":\"chg_00000000000000a1\"}", null, &.{});
+    // 2: a legacy self change (no change_id, no tool call id).
+    try state.appendProjectedMessageToThread(thread, .system, "verde · update_user", "{\"append\":\"Prefers short answers\"}", null, &.{});
+    // 3: a legacy remember with a tool call id (looked up by tool call).
+    try state.appendProjectedMessageToThread(thread, .system, "verde · remember", "{\"text\":\"ships from release/0.4\",\"topic\":\"release\"}\n{\"memory_id\":\"a1b2c3d4e5f60718\"}", null, &.{});
+    thread.messages.items[3].tool_call_id = try allocator.dupe(u8, "call_rem");
+    // 4: a rule change.
+    try state.appendProjectedMessageToThread(thread, .system, "verde · add_rule", "{\"scope\":\"global\",\"text\":\"manual checks only\"}\n{\"rule\":{\"id\":\"rule_1\",\"scope\":\"global\",\"text\":\"manual checks only\",\"scope_label\":\"Everywhere\"},\"created\":true,\"change_id\":\"chg_00000000000000b2\"}", null, &.{});
+    try state.appendProjectedMessageToThread(thread, .assistant, "Juniper", "Done.", null, &.{});
+    const roster = &state.companion_roster;
+    roster.loaded = true;
+    roster.count = 1;
+    roster.entries[0].id.set("cmp_j");
+    roster.entries[0].name.set("Juniper");
+    roster.entries[0].home_workspace_id.set(companion_roster.HOME_WORKSPACE_ID);
+    roster.entries[0].thread_id.set(thread.local_thread_id);
+    return thread;
+}
+
+/// One transcript pass: item block, then the popover (as `chat_panel` does).
+fn r10Pass(state: *runtime.AppState, thread: *const chat_types.ChatThread, column: palette.Rect) void {
+    companion_chat_bits.resetHits();
+    beginFrame(column);
+    _ = state.palette_frame_text_arena.reset(.retain_capacity);
+    renderBlock(state, extrasFor(state, thread), 0, thread.messages.items.len, column, 700.0, column, true);
+    drawMenu(state);
+}
+
+fn r10Hit(kind: companion_chat_bits.HitKind) ?companion_chat_bits.Hit {
+    for (companion_chat_bits.chipHits()) |hit| if (hit.kind == kind) return hit;
+    return null;
+}
+
+fn r10HasLine(value: []const u8) bool {
+    for (companion_change_detail.recordedLines()) |*line| if (std.mem.eql(u8, line.value(), value)) return true;
+    return false;
+}
+
+fn r10State(allocator: std.mem.Allocator, storage: anytype) !runtime.AppState {
+    const app_config = @import("../app/config.zig");
+    return runtime.AppState.init(allocator, storage, app_config.AppConfig{ .companion_enabled = true }, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+}
+
+test "companion change chips are buttons: click opens the detail without moving the transcript" {
+    const storage_mod = @import("../state/storage.zig");
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try r10State(allocator, &storage);
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    composer_mentions.reset();
+    defer composer_mentions.reset();
+    companion_changes.reset();
+    defer companion_changes.reset();
+    companion_changes.captureRequests(true);
+    companion_change_detail.reset();
+    defer companion_change_detail.reset();
+    defer text.reset();
+    const thread = try r10Fixture(allocator, &state);
+    const column: palette.Rect = .{ .x = 300, .y = 0, .w = 700, .h = 800 };
+
+    r10Pass(&state, thread, column);
+    // Every self-change chip is a pointer target: personality, user, Remembered's label, rule.
+    var self_tools: usize = 0;
+    for (companion_chat_bits.chipHits()) |hit| {
+        if (hit.kind == .self_tool) self_tools += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), self_tools);
+    const change = r10Hit(.change) orelse return error.TestExpectedEqual;
+    const rule = r10Hit(.rule) orelse return error.TestExpectedEqual;
+    try testing.expect(companion_chat_bits.wantsPointerAt(change.rect.x + 2.0, change.rect.y + 2.0));
+    try testing.expect(companion_chat_bits.wantsPointerAt(rule.rect.x + 2.0, rule.rect.y + 2.0));
+
+    const scroll_before = state.transcript_controller.pending_scroll_px;
+    const hash_before = layoutHash(&state);
+    const rows_before = rowExtrasHeight(&state, thread, 0, thread.messages.items.len);
+    const trailing_before = trailingHeight(&state, thread);
+
+    // Click the personality chip: the recorded change is fetched by id.
+    const soul = companion_chat_bits.chipHits()[0];
+    try testing.expectEqual(companion_chat_bits.HitKind.self_tool, soul.kind);
+    try testing.expect(companion_chat_bits.handleMouseButton(&state, soul.rect.x + 2.0, soul.rect.y + 2.0));
+    try testing.expect(companion_change_detail.isOpenFor(.self_tool, soul.index));
+    const captured = companion_changes.capturedRequests();
+    try testing.expectEqual(@as(usize, 1), captured.len);
+    try testing.expectEqualStrings(companion_changes.METHOD_GET, captured[0].method);
+    try testing.expectEqualStrings("{\"companion_id\":\"cmp_j\",\"change_id\":\"chg_00000000000000a1\"}", captured[0].paramsJson());
+
+    r10Pass(&state, thread, column);
+    try testing.expect(r10HasLine("Loading what changed…"));
+    // The popover floats: no scroll request and no layout change.
+    try testing.expectEqual(scroll_before, state.transcript_controller.pending_scroll_px);
+    try testing.expectEqual(hash_before, layoutHash(&state));
+    try testing.expectEqual(rows_before, rowExtrasHeight(&state, thread, 0, thread.messages.items.len));
+    try testing.expectEqual(trailing_before, trailingHeight(&state, thread));
+    const panel = companion_change_detail.lastPanel() orelse return error.TestExpectedEqual;
+    try testing.expect(panel.y >= soul.rect.y + soul.rect.h);
+    // Over the popover the cursor is its own, not the chips' beneath.
+    try testing.expectEqual(@as(?palette.platform.CursorShape, .pointer), systemCursorAt(&state, companion_change_detail.lastButton(.close).?.x + 2.0, companion_change_detail.lastButton(.close).?.y + 2.0));
+
+    // Clicking the chip again closes it.
+    try testing.expect(handleMouseButton(&state, soul.rect.x + 2.0, soul.rect.y + 2.0, 1, true, 1));
+    try testing.expect(!companion_change_detail.isOpen());
+    try testing.expect(handleMouseButton(&state, soul.rect.x + 2.0, soul.rect.y + 2.0, 1, false, 1));
+    try testing.expectEqual(scroll_before, state.transcript_controller.pending_scroll_px);
+}
+
+test "companion change detail renders replace lines, legacy text and redacted state" {
+    const storage_mod = @import("../state/storage.zig");
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try r10State(allocator, &storage);
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    composer_mentions.reset();
+    defer composer_mentions.reset();
+    companion_changes.reset();
+    defer companion_changes.reset();
+    companion_changes.captureRequests(true);
+    companion_change_detail.reset();
+    defer companion_change_detail.reset();
+    defer text.reset();
+    const thread = try r10Fixture(allocator, &state);
+    const column: palette.Rect = .{ .x = 300, .y = 0, .w = 700, .h = 800 };
+    r10Pass(&state, thread, column);
+
+    // Replace: a −/+ pair under the daemon's summary.
+    const soul = companion_chat_bits.chipHits()[0];
+    activate(&state, .self_tool, soul.index);
+    companion_changes.complete("chg_00000000000000a1", false,
+        \\{"change":{"id":"chg_00000000000000a1","tool":"update_soul","target":"soul","op":"replace","created_at_ms":1,"summary":"Changed 1 line in SOUL.md",
+        \\"detail":{"file":"SOUL.md","before_bytes":6,"after_bytes":15,"truncated":false,"hunks":[{"kind":"remove","text":"formal"},{"kind":"add","text":"casual teammate"}]}}}
+    , "", false);
+    r10Pass(&state, thread, column);
+    try testing.expect(r10HasLine("Changed 1 line in SOUL.md"));
+    try testing.expect(r10HasLine("formal"));
+    try testing.expect(r10HasLine("casual teammate"));
+    // Selectable: an I-beam over a line, and a triple-click selects it for copy.
+    var line_box: palette.Rect = .{};
+    for (companion_change_detail.recordedLines()) |*line| if (std.mem.eql(u8, line.value(), "casual teammate")) {
+        line_box = line.box();
+    };
+    try testing.expectEqual(@as(?palette.platform.CursorShape, .text), systemCursorAt(&state, line_box.x + 2.0, line_box.y + 2.0));
+    try testing.expect(handleMouseButton(&state, line_box.x + 2.0, line_box.y + 2.0, 1, true, 3));
+    try testing.expect(handleMouseButton(&state, line_box.x + 2.0, line_box.y + 2.0, 1, false, 3));
+    r10Pass(&state, thread, column);
+    // Escape clears the selection first, then closes.
+    var escape: palette.event.KeyEvent = .{ .key = .escape };
+    try testing.expect(handleKey(&state, &escape));
+    try testing.expect(companion_change_detail.isOpen());
+    try testing.expect(handleKey(&state, &escape));
+    try testing.expect(!companion_change_detail.isOpen());
+
+    // Legacy (no change_id, no tool call): honest text plus the requested change, no request sent.
+    r10Pass(&state, thread, column);
+    const before = companion_changes.capturedRequests().len;
+    const user = companion_chat_bits.chipHits()[1];
+    try testing.expectEqual(companion_chat_bits.HitKind.self_tool, user.kind);
+    activate(&state, .self_tool, user.index);
+    try testing.expectEqual(before, companion_changes.capturedRequests().len);
+    r10Pass(&state, thread, column);
+    try testing.expect(r10HasLine("Requested change"));
+    try testing.expect(r10HasLine("Prefers short answers"));
+    var legacy_seen = false;
+    for (companion_change_detail.recordedLines()) |*line| {
+        if (std.mem.startsWith(u8, line.value(), "Details weren't recorded")) legacy_seen = true;
+    }
+    try testing.expect(legacy_seen);
+
+    // A click outside closes it (and swallows its release).
+    try testing.expect(handleMouseButton(&state, 5.0, 790.0, 1, true, 1));
+    try testing.expect(!companion_change_detail.isOpen());
+    try testing.expect(handleMouseButton(&state, 5.0, 790.0, 1, false, 1));
+
+    // Remembered by tool call; the daemon says it was later forgotten.
+    r10Pass(&state, thread, column);
+    const remembered = r10Hit(.change) orelse return error.TestExpectedEqual;
+    activate(&state, .change, remembered.index);
+    const captured = companion_changes.capturedRequests();
+    try testing.expectEqualStrings(companion_changes.METHOD_FOR_TOOL, captured[captured.len - 1].method);
+    try testing.expect(std.mem.indexOf(u8, captured[captured.len - 1].paramsJson(), "\"tool_call_id\":\"call_rem\"") != null);
+    companion_changes.complete("tool:call_rem", true, "{\"change\":{\"id\":\"chg_c\",\"created_at_ms\":1,\"summary\":\"Remembered a fact\",\"unavailable\":\"redacted\"}}", "", false);
+    r10Pass(&state, thread, column);
+    try testing.expect(r10HasLine(companion_changes.REDACTED_TEXT));
+    // No Copy for an unavailable change; Open Memory and Close remain.
+    try testing.expect(companion_change_detail.lastButton(.copy) == null);
+    try testing.expect(companion_change_detail.lastButton(.secondary) != null);
+}
+
+test "companion change detail: an older daemon (method_not_found) shows the legacy text, keyboard opens and closes" {
+    const storage_mod = @import("../state/storage.zig");
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try r10State(allocator, &storage);
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    composer_mentions.reset();
+    defer composer_mentions.reset();
+    companion_changes.reset();
+    defer companion_changes.reset();
+    companion_changes.captureRequests(true);
+    companion_change_detail.reset();
+    defer companion_change_detail.reset();
+    defer text.reset();
+    const thread = try r10Fixture(allocator, &state);
+    const column: palette.Rect = .{ .x = 300, .y = 0, .w = 700, .h = 800 };
+    r10Pass(&state, thread, column);
+
+    // F6 from the composer, Tab to the rule chip, Enter opens its detail.
+    state.composer_controller.focused = true;
+    var f6: palette.event.KeyEvent = .{ .key = .f6 };
+    try testing.expect(companion_chat_bits.handleKeyDown(&state, &f6));
+    var tab: palette.event.KeyEvent = .{ .key = .tab };
+    while (companion_chat_bits.keyboardFocus().?.kind != .rule) try testing.expect(companion_chat_bits.handleKeyDown(&state, &tab));
+    var enter: palette.event.KeyEvent = .{ .key = .@"return" };
+    try testing.expect(companion_chat_bits.handleKeyDown(&state, &enter));
+    try testing.expect(companion_change_detail.isOpenFor(.rule, companion_chat_bits.keyboardFocus().?.index));
+    companion_changes.complete("chg_00000000000000b2", false, null, "method_not_found", false);
+    r10Pass(&state, thread, column);
+    var legacy_seen = false;
+    for (companion_change_detail.recordedLines()) |*line| {
+        if (std.mem.startsWith(u8, line.value(), "Details weren't recorded")) legacy_seen = true;
+    }
+    try testing.expect(legacy_seen);
+    try testing.expect(r10HasLine("manual checks only"));
+    // The keyboard is inside: Tab moves between its buttons, Escape closes and keeps the chip focused.
+    try testing.expect(handleKey(&state, &tab));
+    var escape: palette.event.KeyEvent = .{ .key = .escape };
+    try testing.expect(handleKey(&state, &escape));
+    try testing.expect(!companion_change_detail.isOpen());
+    try testing.expectEqual(companion_chat_bits.HitKind.rule, companion_chat_bits.keyboardFocus().?.kind);
+    // Escape again leaves the chips for the composer.
+    try testing.expect(companion_chat_bits.handleKeyDown(&state, &escape));
+    try testing.expect(companion_chat_bits.keyboardFocus() == null);
 }

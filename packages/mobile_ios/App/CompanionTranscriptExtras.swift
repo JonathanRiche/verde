@@ -110,6 +110,8 @@ func transcriptWindowContains(_ time: Int64, from: Int64?, until: Int64?) -> Boo
 struct RememberedEntry: Equatable, Identifiable {
     var memoryID: String
     var text: String
+    /// R10: the event behind the chip, for "Show what changed".
+    var change: CompanionChangeRef? = nil
     var id: String { memoryID }
 }
 
@@ -133,7 +135,8 @@ func rememberedEntries(_ rows: [ChatRow]) -> [RememberedEntry] {
         guard name.contains("remember"), !name.contains("forget"),
               let output = tool.output, let id = jsonString("memory_id", in: output), !id.isEmpty else { return nil }
         let text = tool.input.flatMap { jsonString("text", in: $0) } ?? ""
-        return RememberedEntry(memoryID: id, text: text)
+        return RememberedEntry(memoryID: id, text: text,
+                               change: companionChangeRef(row, title: "Remembered: " + (text.isEmpty ? "a note" : text)))
     }
 }
 
@@ -143,6 +146,8 @@ struct SelfToolChip: Equatable, Identifiable {
     var id: String
     var text: String
     var memoryLink: Bool
+    /// R10: the event behind the chip; nil for chips that change nothing (finish_setup).
+    var change: CompanionChangeRef? = nil
 }
 
 /// The self tool chips among `rows` (only completed calls).
@@ -166,9 +171,15 @@ func selfToolChips(_ rows: [ChatRow]) -> [SelfToolChip] {
         }
         else if name.contains("set_scope") { chip = ("✏️ Changed where it works", false) }
         else if name.contains("finish_setup") { chip = ("✓ Setup finished", true) }
+        else if name.contains("forget") {
+            // R10: `forget` gets a chip too, so its record can be opened. Forgotten text is never shown again.
+            chip = ("🧹 Forgot a memory", true)
+        }
         else { chip = nil }
         guard let chip else { return nil }
-        return SelfToolChip(id: row.id, text: chip.0, memoryLink: chip.1)
+        let finished = name.contains("finish_setup")
+        return SelfToolChip(id: row.id, text: chip.0, memoryLink: chip.1,
+                            change: finished ? nil : companionChangeRef(row, title: chip.0))
     }
 }
 
@@ -184,6 +195,8 @@ func transcriptItemRows(_ item: TranscriptItem) -> [ChatRow] {
 /// "Remembered: …" with Undo (`companion.memory.undo`).
 struct RememberedChip: View {
     let entry: RememberedEntry
+    /// R10: where "Show what changed" loads from; nil keeps the plain label.
+    var change: CompanionChangeContext? = nil
     let undo: () async -> String?
     @State private var undone = false
     @State private var working = false
@@ -192,11 +205,19 @@ struct RememberedChip: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 6) {
-                Image(systemName: undone ? "arrow.uturn.backward" : "brain").font(.system(size: 11)).foregroundStyle(VerdeTheme.accent)
-                    .accessibilityHidden(true)
-                Text(undone ? "Forgotten" : "Remembered: " + (entry.text.isEmpty ? "a note" : entry.text))
-                    .font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted).lineLimit(2)
-                    .textSelection(.enabled)
+                let label = HStack(spacing: 6) {
+                    Image(systemName: undone ? "arrow.uturn.backward" : "brain").font(.system(size: 11)).foregroundStyle(VerdeTheme.accent)
+                        .accessibilityHidden(true)
+                    Text(undone ? "Forgotten" : "Remembered: " + (entry.text.isEmpty ? "a note" : entry.text))
+                        .font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted).lineLimit(2)
+                }
+                if let change, let ref = entry.change {
+                    CompanionChangeChipButton(ref: ref, context: change,
+                                              spoken: undone ? "Forgotten" : "Remembered: " + (entry.text.isEmpty ? "a note" : entry.text),
+                                              identifier: "companion-remembered-detail") { label }
+                } else {
+                    label.textSelection(.enabled)
+                }
                 if !undone {
                     Button {
                         Task {
@@ -252,6 +273,10 @@ func companionTranscriptExtras(model: CompanionModel, row: CompanionRow, open: @
     let openedAt = opened
     let approvals = model.needsYouCards(for: row.id).filter { $0.cardKind == .approval && $0.thread_id != row.thread_id }
     let companionID = row.id
+    // R10: chips open their change record from the companion's own thread.
+    let changeContext = CompanionChangeContext(model: model, companionID: row.id,
+                                               workspaceID: row.workspace_id.isEmpty ? "verde-companions" : row.workspace_id,
+                                               threadID: row.thread_id)
     let key = companionTranscriptExtrasKey(row: row, crew: crew, opened: openedAt, cards: approvals.map(\.cardKey),
                                            memoryLink: openMemory != nil, rulesLink: openRules != nil)
     return CompanionTranscriptExtras(key: key) { item, from, until, timed in
@@ -263,13 +288,14 @@ func companionTranscriptExtras(model: CompanionModel, row: CompanionRow, open: @
         guard !remembered.isEmpty || !selfChips.isEmpty || !ruleChips.isEmpty || !started.isEmpty else { return nil }
         return AnyView(VStack(alignment: .leading, spacing: 6) {
             ForEach(selfChips) { chip in
-                SelfToolChipView(chip: chip, openMemory: chip.memoryLink ? openMemory : nil)
+                SelfToolChipView(chip: chip, openMemory: chip.memoryLink ? openMemory : nil, change: changeContext)
             }
             ForEach(ruleChips) { chip in
-                RuleToolChipView(chip: chip, scopeLabel: ruleChipScopeLabel(chip, workspaces: workspaces), openRules: openRules)
+                RuleToolChipView(chip: chip, scopeLabel: ruleChipScopeLabel(chip, workspaces: workspaces), openRules: openRules,
+                                 change: changeContext)
             }
             ForEach(remembered) { entry in
-                RememberedChip(entry: entry) { await model.undoMemory(companionID, memoryID: entry.memoryID) }
+                RememberedChip(entry: entry, change: changeContext) { await model.undoMemory(companionID, memoryID: entry.memoryID) }
             }
             ForEach(started) { entry in
                 CrewPill(entry: entry, workspace: labels[entry.workspace_id]) {
@@ -288,8 +314,22 @@ func companionTranscriptExtras(model: CompanionModel, row: CompanionRow, open: @
 struct SelfToolChipView: View {
     let chip: SelfToolChip
     let openMemory: (() -> Void)?
+    /// R10: set in the companion's own thread; the chip then opens "what changed" (Memory moves into it).
+    var change: CompanionChangeContext? = nil
 
     var body: some View {
+        if let change, let ref = chip.change {
+            CompanionChangeChipButton(ref: ref, context: change, spoken: chip.text.replacingOccurrences(of: "✏️ ", with: ""),
+                                      actionLabel: openMemory == nil ? nil : "Open Memory", action: openMemory,
+                                      identifier: "companion-self-chip") {
+                CompanionChangeChipLabel(text: chip.text)
+            }
+        } else {
+            plain
+        }
+    }
+
+    @ViewBuilder private var plain: some View {
         let label = Text(chip.text).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted).lineLimit(1)
             .padding(.horizontal, 10).padding(.vertical, 5)
             .background(VerdeTheme.accent.opacity(0.08), in: Capsule())

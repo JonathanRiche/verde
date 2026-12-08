@@ -2140,6 +2140,7 @@ test {
     _ = @import("daemon/message_reactions.zig");
     _ = @import("daemon/message_replies.zig");
     _ = @import("daemon/companion_rules.zig");
+    _ = @import("daemon/companion_changes.zig");
     _ = @import("daemon/schedules.zig");
     _ = @import("daemon/voice.zig");
     _ = @import("daemon/attachment_store.zig");

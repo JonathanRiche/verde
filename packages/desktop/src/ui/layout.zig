@@ -173,7 +173,8 @@ pub fn handleCompanionMouseMotion(state: *runtime.AppState, x: f32, y: f32, drag
 
 /// Routes wheel input to the sidecar without occluding outside content.
 pub fn handleCompanionWheel(state: *runtime.AppState, x: f32, y: f32, wheel_y: f32) bool {
-    return companion.handleWheel(state, x, y, wheel_y) or needs_you_view.handleWheel(state, x, y, wheel_y);
+    return companion.handleWheel(state, x, y, wheel_y) or needs_you_view.handleWheel(state, x, y, wheel_y) or
+        companion_transcript.handleWheel(state, x, y, wheel_y);
 }
 
 /// Owns a Companion Escape sequence through its matching key-up.

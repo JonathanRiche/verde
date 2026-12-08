@@ -54,6 +54,7 @@ const agent_prompt_queue = @import("../daemon/agent_prompt_queue.zig");
 const message_reactions = @import("../daemon/message_reactions.zig");
 const message_replies = @import("../daemon/message_replies.zig");
 const companion_rules = @import("../daemon/companion_rules.zig");
+const companion_changes = @import("../daemon/companion_changes.zig");
 const schedules = @import("../daemon/schedules.zig");
 const voice = @import("../daemon/voice.zig");
 const provider_usage = @import("../daemon/provider_usage.zig");
@@ -15971,6 +15972,7 @@ fn resolveChatExecutionRoute(
 fn companionResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u8, params: std.json.Value) ![]u8 {
     if (isCompanionOpsMethod(method)) return try companionOpsResponse(daemon, id_value, method, params);
     if (isCompanionRulesMethod(method)) return try companionRulesResponse(daemon, id_value, method, params);
+    if (isAnyOf(&companion_changes.READ_METHODS, method)) return try companionChangesResponse(daemon, id_value, method, params);
     const allocator = daemon.allocator;
     const Kind = enum { list, create, update, delete, set_active, new_conversation };
     const kind: Kind = if (std.mem.eql(u8, method, companions.METHOD_LIST))
@@ -16446,33 +16448,44 @@ fn companionOpsResponse(daemon: *Daemon, id_value: std.json.Value, method: []con
         isAnyOf(&companion_ops.SELF_METHODS, method))
     {
         const thread_id = str(object, "thread_id") orelse return try fail(allocator, id_value, "thread_id is required: pass your own Verde thread id");
+        // R10: the live tool call behind this request (before the store lock).
+        const change_origin = liveCompanionToolOrigin(daemon, arena, thread_id, companionToolName(method));
         lockStoreService(svc);
         defer svc.mutex.unlock();
         const companion = companion_ops.requireCompanionThread(conn, arena, thread_id) catch |err| return try companionErrorResponse(allocator, id_value, err);
         if (std.mem.eql(u8, method, companion_ops.METHOD_MEMORY_REMEMBER)) {
             const text = str(object, "text") orelse return try fail(allocator, id_value, "text is required");
+            const memory_file: []const u8 = if (str(object, "topic")) |topic| try std.fmt.allocPrint(arena, "topics/{s}", .{topic}) else "memory";
+            const memory_before = companionFileText(io, arena, pref_path, companion.id, memory_file);
             const remembered = companion_memory.remember(io, arena, pref_path, companion.id, text, str(object, "topic"), now) catch |err| return try companionErrorResponse(allocator, id_value, err);
+            const change_id = recordCompanionFileChange(conn, io, arena, pref_path, companion, change_origin, "remember", "memory", "add", remembered.file, memory_before, now);
             _ = companions.touch(conn) catch {};
             publishCompanionsChange(daemon, svc, companion.id);
-            return try okValueResponse(allocator, id_value, .{ .companion_id = companion.id, .memory_id = remembered.memory_id[0..], .file = remembered.file });
+            return try okValueResponseOmitNull(allocator, id_value, .{ .companion_id = companion.id, .memory_id = remembered.memory_id[0..], .file = remembered.file, .change_id = change_id });
         }
         if (std.mem.eql(u8, method, companion_ops.METHOD_MEMORY_FORGET)) {
             const memory_id = str(object, "memory_id");
             const text = str(object, "text");
             if (memory_id == null and text == null) return try fail(allocator, id_value, "memory_id or text is required");
+            const memory_before = companion_memory.read(io, arena, pref_path, companion.id) catch null;
             const forgotten = companion_memory.forget(io, arena, pref_path, companion.id, memory_id, text, now) catch |err| return try companionErrorResponse(allocator, id_value, err);
-            if (forgotten != null) {
+            var change_id: ?[]const u8 = null;
+            if (forgotten) |value| {
+                change_id = recordCompanionForget(conn, arena, companion, change_origin, memory_before, &value, now);
                 _ = companions.touch(conn) catch {};
                 publishCompanionsChange(daemon, svc, companion.id);
             }
             const forgotten_id: ?[]const u8 = if (forgotten) |value| try arena.dupe(u8, &value) else null;
-            return try okValueResponseOmitNull(allocator, id_value, .{ .companion_id = companion.id, .forgotten = forgotten != null, .memory_id = forgotten_id });
+            return try okValueResponseOmitNull(allocator, id_value, .{ .companion_id = companion.id, .forgotten = forgotten != null, .memory_id = forgotten_id, .change_id = change_id });
         }
         if (std.mem.eql(u8, method, companion_ops.METHOD_JOURNAL_APPEND)) {
             const text = str(object, "text") orelse return try fail(allocator, id_value, "text is required");
+            const journal_file = try std.fmt.allocPrint(arena, "journal/{s}", .{stamp.day[0..]});
+            const journal_before = companionFileText(io, arena, pref_path, companion.id, journal_file);
             companion_memory.journal(io, arena, pref_path, companion.id, text, .{ .date = &stamp.day, .time = &stamp.time }, now) catch |err| return try companionErrorResponse(allocator, id_value, err);
+            const change_id = recordCompanionFileChange(conn, io, arena, pref_path, companion, change_origin, "journal", "journal", "append", journal_file, journal_before, now);
             publishCompanionsChange(daemon, svc, companion.id);
-            return try okValueResponse(allocator, id_value, .{ .companion_id = companion.id, .date = stamp.day[0..] });
+            return try okValueResponseOmitNull(allocator, id_value, .{ .companion_id = companion.id, .date = stamp.day[0..], .change_id = change_id });
         }
         if (std.mem.eql(u8, method, companion_ops.METHOD_ROUTINE_PROPOSE)) {
             const proposal: companion_ops.ProposeParams = .{
@@ -16505,14 +16518,16 @@ fn companionOpsResponse(daemon: *Daemon, id_value: std.json.Value, method: []con
             const body = str(object, "body");
             const append_text = str(object, "append");
             if ((body == null) == (append_text == null)) return try fail(allocator, id_value, "pass exactly one of body or append");
+            const file_before = companionFileText(io, arena, pref_path, companion.id, file);
             const memory_id = (if (body) |value|
                 companion_memory.write(io, arena, pref_path, companion.id, file, value, now)
             else
                 companion_memory.append(io, arena, pref_path, companion.id, file, append_text.?, now)) catch |err| return try companionErrorResponse(allocator, id_value, err);
+            const change_id = recordCompanionFileChange(conn, io, arena, pref_path, companion, change_origin, if (std.mem.eql(u8, file, "soul")) "update_soul" else "update_user", file, if (body != null) "replace" else "append", file, file_before, now);
             _ = companions.touch(conn) catch {};
             publishCompanionsChange(daemon, svc, companion.id);
             writeCompanionActivity(daemon, companion.id, .{ .ts_ms = now, .kind = .self_update, .summary = if (std.mem.eql(u8, file, "soul")) "Updated personality (SOUL.md)" else "Updated notes about you (USER.md)", .thread_id = companion.thread_id });
-            return try okValueResponse(allocator, id_value, .{ .companion_id = companion.id, .memory_id = memory_id[0..], .file = file });
+            return try okValueResponseOmitNull(allocator, id_value, .{ .companion_id = companion.id, .memory_id = memory_id[0..], .file = file, .change_id = change_id });
         }
         if (std.mem.eql(u8, method, companion_ops.METHOD_SELF_UPDATE_PROFILE)) {
             const request: companions.UpdateParams = .{
@@ -16542,7 +16557,8 @@ fn companionOpsResponse(daemon: *Daemon, id_value: std.json.Value, method: []con
                 try summary.writer.writeAll(part[0]);
             }
             writeCompanionActivity(daemon, companion.id, .{ .ts_ms = now, .kind = .self_update, .summary = summary.written(), .thread_id = companion.thread_id });
-            return try okValueResponse(allocator, id_value, .{ .revision = result.revision, .companion = result.companion });
+            const change_id = recordCompanionProfileChange(conn, arena, companion, result.companion, request, change_origin, now);
+            return try okValueResponseOmitNull(allocator, id_value, .{ .revision = result.revision, .companion = result.companion, .change_id = change_id });
         }
         if (std.mem.eql(u8, method, companion_ops.METHOD_SELF_SET_AUTONOMY) or std.mem.eql(u8, method, companion_ops.METHOD_SELF_SET_SCOPE)) {
             const reason = str(object, "reason") orelse "";
@@ -16571,7 +16587,8 @@ fn companionOpsResponse(daemon: *Daemon, id_value: std.json.Value, method: []con
             else
                 try std.fmt.allocPrint(arena, "Asked to change its {s}: {s}", .{ what, reason });
             writeCompanionActivity(daemon, companion.id, .{ .ts_ms = now, .kind = .self_update, .summary = summary, .thread_id = companion.thread_id, .outcome = change.state });
-            return try okValueResponse(allocator, id_value, .{ .companion_id = companion.id, .state = change.state, .request_ids = change.request_ids });
+            const change_id = recordCompanionSettingChange(conn, arena, companion, object, is_autonomy, change.state, change_origin, now);
+            return try okValueResponseOmitNull(allocator, id_value, .{ .companion_id = companion.id, .state = change.state, .request_ids = change.request_ids, .change_id = change_id });
         }
         if (std.mem.eql(u8, method, companion_ops.METHOD_SELF_FINISH_SETUP)) {
             const revision = companions.finishSetup(conn, companion.id, now) catch |err| return try companionErrorResponse(allocator, id_value, err);
@@ -16709,13 +16726,20 @@ fn companionOpsResponse(daemon: *Daemon, id_value: std.json.Value, method: []con
         if (std.mem.eql(u8, method, companion_ops.METHOD_MEMORY_WRITE)) {
             const file = str(object, "file") orelse return try fail(allocator, id_value, "file is required: soul, user, memory or topics/<name>");
             const body = str(object, "body") orelse return try fail(allocator, id_value, "body is required");
+            const file_before = companionFileText(io, arena, pref_path, companion.id, file);
             const memory_id = companion_memory.write(io, arena, pref_path, companion.id, file, body, now) catch |err| return try companionErrorResponse(allocator, id_value, err);
+            // R10: memories the user removed vanish from change history too.
+            if (companion_changes.removedMemoryNeedles(arena, file_before, body) catch null) |needles| {
+                _ = companion_changes.redactMatching(conn, arena, companion.id, needles, now) catch 0;
+            }
             const next = companions.touch(conn) catch |err| return try companionErrorResponse(allocator, id_value, err);
             publishCompanionsChange(daemon, svc, companion.id);
             return try okValueResponse(allocator, id_value, .{ .revision = next, .memory_id = memory_id[0..] });
         } else if (std.mem.eql(u8, method, companion_ops.METHOD_MEMORY_UNDO)) {
             const memory_id = str(object, "memory_id") orelse return try fail(allocator, id_value, "memory_id is required");
+            const undo_before = companion_memory.read(io, arena, pref_path, companion.id) catch null;
             const forgotten = companion_memory.forget(io, arena, pref_path, companion.id, memory_id, null, now) catch |err| return try companionErrorResponse(allocator, id_value, err);
+            if (forgotten) |value| redactForgottenMemory(conn, arena, companion.id, undo_before, &value, now);
             const next = companions.touch(conn) catch |err| return try companionErrorResponse(allocator, id_value, err);
             publishCompanionsChange(daemon, svc, companion.id);
             return try okValueResponse(allocator, id_value, .{ .revision = next, .undone = forgotten != null });
@@ -16752,6 +16776,7 @@ fn companionForSchedule(arena: std.mem.Allocator, conn: zqlite.Conn, schedule: s
 fn isCompanionMethod(method: []const u8) bool {
     if (isCompanionOpsMethod(method)) return true;
     if (isCompanionRulesMethod(method)) return true;
+    if (isAnyOf(&companion_changes.READ_METHODS, method)) return true;
     for ([_][]const u8{ companions.METHOD_LIST, companions.METHOD_CREATE, companions.METHOD_UPDATE, companions.METHOD_DELETE, companions.METHOD_SET_ACTIVE, companions.METHOD_NEW_CONVERSATION }) |name| {
         if (std.mem.eql(u8, method, name)) return true;
     }
@@ -16784,6 +16809,269 @@ fn companionErrorResponse(allocator: std.mem.Allocator, id_value: std.json.Value
         else => error.StoreUnavailable,
     };
     return try storeErrorResponse(allocator, id_value, store_err);
+}
+
+// ---- companion change history (contract R10) -----------------------------------
+
+/// The MCP tool name behind a companion-thread method (R10 attribution).
+fn companionToolName(method: []const u8) ?[]const u8 {
+    const pairs = [_][2][]const u8{
+        .{ companion_ops.METHOD_MEMORY_REMEMBER, "remember" },
+        .{ companion_ops.METHOD_MEMORY_FORGET, "forget" },
+        .{ companion_ops.METHOD_JOURNAL_APPEND, "journal" },
+        .{ companion_ops.METHOD_SELF_UPDATE_SOUL, "update_soul" },
+        .{ companion_ops.METHOD_SELF_UPDATE_USER, "update_user" },
+        .{ companion_ops.METHOD_SELF_UPDATE_PROFILE, "update_profile" },
+        .{ companion_ops.METHOD_SELF_SET_AUTONOMY, "set_autonomy" },
+        .{ companion_ops.METHOD_SELF_SET_SCOPE, "set_scope" },
+    };
+    for (pairs) |pair| if (std.mem.eql(u8, method, pair[0])) return pair[1];
+    return null;
+}
+
+/// Where a companion's self-change happened: its thread, plus the newest
+/// unfinished `tool_call` event of the running turn there whose title names
+/// `tool` (best effort; the MCP call reaches the daemon while that tool call
+/// is still open). Takes the daemon and turn locks, never the store's.
+fn liveCompanionToolOrigin(daemon: *Daemon, arena: std.mem.Allocator, thread_id: []const u8, tool: ?[]const u8) companion_changes.Origin {
+    var origin: companion_changes.Origin = .{ .workspace_id = companions.HOME_WORKSPACE_ID, .thread_id = arena.dupe(u8, thread_id) catch thread_id };
+    const name = tool orelse return origin;
+    lockDaemon(daemon);
+    defer daemon.mutex.unlock();
+    var newest_start: i64 = std.math.minInt(i64);
+    for (daemon.chat_turns.items) |turn| {
+        if (turn.consumed or !std.mem.eql(u8, turn.workspace_id, companions.HOME_WORKSPACE_ID) or !std.mem.eql(u8, turn.local_thread_id, thread_id)) continue;
+        lockTurn(turn);
+        defer turn.mutex.unlock();
+        if (turn.status != .running and turn.status != .waiting_approval) continue;
+        if (turn.started_at_ms < newest_start) continue;
+        // Newest first; a call whose latest update finished is skipped entirely.
+        var finished: std.ArrayList([]const u8) = .empty;
+        var index = turn.events.items.len;
+        scan: while (index > 0) {
+            index -= 1;
+            const event = turn.events.items[index];
+            if (!std.mem.eql(u8, event.kind, "tool_call")) continue;
+            const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, event.payload_json, .{ .allocate = .alloc_always }) catch continue;
+            if (parsed != .object) continue;
+            const call_id = jsonString(parsed.object.get("call_id") orelse .null) orelse continue;
+            for (finished.items) |done| if (std.mem.eql(u8, done, call_id)) continue :scan;
+            if (jsonString(parsed.object.get("status") orelse .null)) |status| {
+                if (std.mem.eql(u8, status, "completed") or std.mem.eql(u8, status, "failed") or std.mem.eql(u8, status, "cancelled")) {
+                    finished.append(arena, call_id) catch {};
+                    continue;
+                }
+            }
+            const title = jsonString(parsed.object.get("title") orelse .null) orelse continue;
+            if (std.mem.indexOf(u8, title, name) == null) continue;
+            origin.tool_call_id = call_id;
+            origin.turn_id = arena.dupe(u8, turn.turn_id) catch null;
+            newest_start = turn.started_at_ms;
+            break;
+        }
+    }
+    return origin;
+}
+
+fn companionChangeOrigin(origin: ?companion_changes.Origin, companion: companions.Companion) companion_changes.Origin {
+    return origin orelse .{ .workspace_id = companions.HOME_WORKSPACE_ID, .thread_id = companion.thread_id };
+}
+
+/// A companion file's path relative to its folder: wire names (`soul`,
+/// `memory`, `topics/<n>`) or `journal/<date>`.
+fn companionChangeRelPath(arena: std.mem.Allocator, file: []const u8) ![]const u8 {
+    if (std.mem.startsWith(u8, file, "journal/")) return try std.fmt.allocPrint(arena, "{s}.md", .{file});
+    return try companion_memory.relativePath(arena, file);
+}
+
+/// The current text of one companion file ("" when missing or unreadable).
+fn companionFileText(io: std.Io, arena: std.mem.Allocator, pref_path: []const u8, companion_id: []const u8, file: []const u8) []const u8 {
+    const relative = companionChangeRelPath(arena, file) catch return "";
+    const path = std.fs.path.join(arena, &.{ pref_path, "companions", companion_id, relative }) catch return "";
+    return std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(companion_memory.MAX_FILE_BYTES * 2)) catch "";
+}
+
+/// Records a file self-change from `before` to the file's text now. Never
+/// fails the tool: a recording error only drops the change id.
+fn recordCompanionFileChange(conn: zqlite.Conn, io: std.Io, arena: std.mem.Allocator, pref_path: []const u8, companion: companions.Companion, origin: ?companion_changes.Origin, tool: []const u8, target: []const u8, op: []const u8, file: []const u8, before: []const u8, now: i64) ?[]const u8 {
+    const after = companionFileText(io, arena, pref_path, companion.id, file);
+    const relative = companionChangeRelPath(arena, file) catch file;
+    return companion_changes.recordFile(conn, arena, companion.id, companionChangeOrigin(origin, companion), tool, target, op, relative, before, after, now) catch |err| {
+        log.warn("companion change record failed: {s}", .{@errorName(err)});
+        return null;
+    };
+}
+
+/// Redacts every earlier change that shows a forgotten memory, found by its
+/// id in the memory files as they were before the forget.
+fn redactForgottenMemory(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: []const u8, before: ?companion_memory.Snapshot, memory_id: []const u8, now: i64) void {
+    var needles: std.ArrayList([]const u8) = .empty;
+    needles.append(arena, std.fmt.allocPrint(arena, "mem:{s}", .{memory_id}) catch return) catch return;
+    if (before) |snapshot| {
+        var found = companion_changes.memoryNeedles(arena, snapshot.memory, memory_id) catch null;
+        for (snapshot.topics) |topic| {
+            if (found != null) break;
+            found = companion_changes.memoryNeedles(arena, topic.body, memory_id) catch null;
+        }
+        if (found) |pair| needles.append(arena, pair[0]) catch {};
+    }
+    _ = companion_changes.redactMatching(conn, arena, companion_id, needles.items, now) catch |err| {
+        log.warn("companion change redaction failed: {s}", .{@errorName(err)});
+    };
+}
+
+/// `forget`: redacts earlier rows with the memory, then records the forget
+/// itself already redacted (its diff would show the forgotten text).
+fn recordCompanionForget(conn: zqlite.Conn, arena: std.mem.Allocator, companion: companions.Companion, origin: ?companion_changes.Origin, before: ?companion_memory.Snapshot, memory_id: []const u8, now: i64) ?[]const u8 {
+    redactForgottenMemory(conn, arena, companion.id, before, memory_id, now);
+    return companion_changes.record(conn, arena, .{
+        .companion_id = companion.id,
+        .origin = companionChangeOrigin(origin, companion),
+        .tool = "forget",
+        .target = "memory",
+        .op = "remove",
+        .summary = "Forgot a memory",
+        .detail_json = "{}",
+        .redacted = true,
+    }, now) catch |err| {
+        log.warn("companion change record failed: {s}", .{@errorName(err)});
+        return null;
+    };
+}
+
+fn recordCompanionFields(conn: zqlite.Conn, arena: std.mem.Allocator, companion: companions.Companion, origin: ?companion_changes.Origin, tool: []const u8, target: []const u8, op: []const u8, fields: []const companion_changes.Field, state: []const u8, now: i64) ?[]const u8 {
+    return companion_changes.recordFields(conn, arena, companion.id, companionChangeOrigin(origin, companion), tool, target, op, .{ .fields = fields, .state = state }, now) catch |err| {
+        log.warn("companion change record failed: {s}", .{@errorName(err)});
+        return null;
+    };
+}
+
+fn recordCompanionProfileChange(conn: zqlite.Conn, arena: std.mem.Allocator, before: companions.Companion, after: companions.Companion, request: companions.UpdateParams, origin: ?companion_changes.Origin, now: i64) ?[]const u8 {
+    var fields: std.ArrayList(companion_changes.Field) = .empty;
+    const parts = [_]struct { []const u8, bool, []const u8, []const u8 }{
+        .{ "name", request.name != null, before.name, after.name },
+        .{ "look", request.look != null, before.look, after.look },
+        .{ "shape", request.shape != null, before.shape, after.shape },
+        .{ "color", request.color != null, before.color, after.color },
+        .{ "orders", request.orders != null, before.orders, after.orders },
+    };
+    for (parts) |part| {
+        if (part[1]) fields.append(arena, .{ .name = part[0], .before = part[2], .after = part[3] }) catch return null;
+    }
+    return recordCompanionFields(conn, arena, before, origin, "update_profile", "profile", "update", fields.items, "applied", now);
+}
+
+fn companionWorkspaceLabels(conn: zqlite.Conn, arena: std.mem.Allocator, scope: []const u8, ids: []const []const u8) []const u8 {
+    if (std.mem.eql(u8, scope, "all")) return "all workspaces";
+    var out: std.Io.Writer.Allocating = .init(arena);
+    for (ids, 0..) |id, index| {
+        if (index > 0) out.writer.writeAll(", ") catch return "";
+        const label = blk: {
+            var row = (conn.row("select label from workspaces where workspace_id=?", .{id}) catch null) orelse break :blk id;
+            defer row.deinit();
+            break :blk arena.dupe(u8, row.text(0)) catch id;
+        };
+        out.writer.writeAll(if (label.len > 0) label else id) catch return "";
+    }
+    return out.written();
+}
+
+fn onOff(value: bool) []const u8 {
+    return if (value) "on" else "off";
+}
+
+/// `set_autonomy` / `set_scope`: what changed now, or (pending) what the
+/// companion asked for.
+fn recordCompanionSettingChange(conn: zqlite.Conn, arena: std.mem.Allocator, before: companions.Companion, object: std.json.ObjectMap, is_autonomy: bool, state: []const u8, origin: ?companion_changes.Origin, now: i64) ?[]const u8 {
+    const after = (companions.find(conn, arena, before.id) catch null) orelse before;
+    const pending = std.mem.eql(u8, state, "pending");
+    var fields: std.ArrayList(companion_changes.Field) = .empty;
+    if (is_autonomy) {
+        if (companions.optionalString(object, "level") catch null) |raw| {
+            const wanted = companions.normalizeAutonomy(raw) catch raw;
+            fields.append(arena, .{ .name = "autonomy", .before = before.autonomy, .after = if (pending) wanted else after.autonomy }) catch return null;
+        }
+        if (companions.optionalBool(object, "routines_freely") catch null) |wanted| {
+            fields.append(arena, .{ .name = "routines_freely", .before = onOff(before.routines_freely), .after = onOff(if (pending) wanted else after.routines_freely) }) catch return null;
+        }
+        return recordCompanionFields(conn, arena, before, origin, "set_autonomy", "autonomy", "update", fields.items, state, now);
+    }
+    const raw_scope = (companions.optionalString(object, "scope") catch null) orelse after.scope;
+    const wanted_scope = companions.normalizeScope(raw_scope) catch raw_scope;
+    var requested: std.ArrayList([]const u8) = .empty;
+    if (object.get("workspace_ids")) |value| if (value == .array) for (value.array.items) |item| {
+        if (item == .string) requested.append(arena, item.string) catch {};
+    };
+    fields.append(arena, .{ .name = "scope", .before = before.scope, .after = if (pending) wanted_scope else after.scope }) catch return null;
+    fields.append(arena, .{
+        .name = "workspaces",
+        .before = companionWorkspaceLabels(conn, arena, before.scope, before.scope_workspace_ids),
+        .after = if (pending) companionWorkspaceLabels(conn, arena, wanted_scope, requested.items) else companionWorkspaceLabels(conn, arena, after.scope, after.scope_workspace_ids),
+    }) catch return null;
+    return recordCompanionFields(conn, arena, before, origin, "set_scope", "scope", "update", fields.items, state, now);
+}
+
+fn recordCompanionRuleChange(conn: zqlite.Conn, arena: std.mem.Allocator, companion: companions.Companion, origin: ?companion_changes.Origin, tool: []const u8, before: ?companion_rules.Rule, after: companion_rules.Rule, now: i64) ?[]const u8 {
+    var fields: std.ArrayList(companion_changes.Field) = .empty;
+    const parts = [_]struct { []const u8, ?[]const u8, []const u8 }{
+        .{ "text", if (before) |rule| rule.text else null, after.text },
+        .{ "scope", if (before) |rule| rule.scope_label else null, after.scope_label },
+        .{ "manual_only", if (before) |rule| onOff(rule.manual_only) else null, onOff(after.manual_only) },
+        .{ "no_watch", if (before) |rule| onOff(rule.no_watch) else null, onOff(after.no_watch) },
+        .{ "no_link", if (before) |rule| onOff(rule.no_link) else null, onOff(after.no_link) },
+    };
+    for (parts) |part| {
+        // A new rule lists its text, scope and only the flags it sets.
+        if (before == null and std.mem.eql(u8, part[2], "off")) continue;
+        fields.append(arena, .{ .name = part[0], .before = part[1], .after = part[2] }) catch return null;
+    }
+    return recordCompanionFields(conn, arena, companion, origin, tool, "rule", if (before == null) "add" else "update", fields.items, "applied", now);
+}
+
+fn recordCompanionRuleRemoval(conn: zqlite.Conn, arena: std.mem.Allocator, companion: companions.Companion, origin: ?companion_changes.Origin, removed: companion_rules.Removed, now: i64) ?[]const u8 {
+    const fields = [_]companion_changes.Field{
+        .{ .name = "text", .before = removed.text },
+        .{ .name = "scope", .before = removed.scope_label },
+    };
+    return recordCompanionFields(conn, arena, companion, origin, "remove_rule", "rule", "remove", &fields, "applied", now);
+}
+
+/// `companion.change.get` / `companion.change.for_tool` (paired chat:read).
+fn companionChangesResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u8, params: std.json.Value) ![]u8 {
+    const allocator = daemon.allocator;
+    lockDaemon(daemon);
+    const service = daemon.store_service;
+    if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    daemon.mutex.unlock();
+    const svc = service orelse return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_STORE_UNAVAILABLE, "store is unavailable");
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+    if (params != .object) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "params must be an object");
+    const object = params.object;
+    const str = struct {
+        fn get(o: std.json.ObjectMap, name: []const u8) ?[]const u8 {
+            const value = companions.optionalString(o, name) catch return null;
+            return if (value) |text| (if (text.len == 0) null else text) else null;
+        }
+    }.get;
+    const companion_id = str(object, "companion_id") orelse str(object, "id") orelse
+        return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "companion_id is required");
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    const conn = svc.store.conn;
+    const change = if (std.mem.eql(u8, method, companion_changes.METHOD_GET)) blk: {
+        const change_id = str(object, "change_id") orelse return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "change_id is required");
+        break :blk companion_changes.get(conn, arena, companion_id, change_id) catch |err| return try companionErrorResponse(allocator, id_value, err);
+    } else blk: {
+        const tool_call_id = str(object, "tool_call_id") orelse return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "tool_call_id is required");
+        const workspace_id = str(object, "workspace_id") orelse companions.HOME_WORKSPACE_ID;
+        const thread_id = str(object, "thread_id") orelse return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "thread_id is required");
+        break :blk companion_changes.forTool(conn, arena, companion_id, workspace_id, thread_id, tool_call_id) catch |err| return try companionErrorResponse(allocator, id_value, err);
+    };
+    const found = change orelse return try errorResponseAlloc(allocator, id_value, "not_found", "no recorded change (it may predate change history)");
+    return try okValueResponseOmitNull(allocator, id_value, .{ .change = found });
 }
 
 // ---- companion rules, commitments, snapshot (contract R9) -----------------------
@@ -16833,6 +17121,14 @@ fn companionRulesResponse(daemon: *Daemon, id_value: std.json.Value, method: []c
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const now = nowMs();
+    // R10: the live tool call behind a companion's rule edit (before the store lock).
+    const rule_tool: ?[]const u8 = if (std.mem.eql(u8, method, companion_rules.METHOD_RULE_DELETE)) "remove_rule" else if (std.mem.eql(u8, method, companion_rules.METHOD_RULE_UPSERT)) (if (str(object, "id") == null) "add_rule" else "update_rule") else null;
+    const rule_origin: ?companion_changes.Origin = origin: {
+        const tool = rule_tool orelse break :origin null;
+        const token = str(object, "caller_token") orelse break :origin null;
+        const caller = (caller_token.verifyAlloc(arena, token) catch null) orelse break :origin null;
+        break :origin liveCompanionToolOrigin(daemon, arena, caller.thread_id, tool);
+    };
     lockStoreService(svc);
     defer svc.mutex.unlock();
     const conn = svc.store.conn;
@@ -16873,10 +17169,15 @@ fn companionRulesResponse(daemon: *Daemon, id_value: std.json.Value, method: []c
                 }
             }
         }
+        const rule_before: ?companion_rules.Rule = if (input.id) |rule_id| (companion_rules.findRule(conn, arena, companion.id, rule_id) catch null) else null;
         const upserted = companion_rules.upsertRule(conn, arena, companion.id, input, if (actor.by_companion) "companion" else "user", now) catch |err| return try companionRulesErrorResponse(allocator, id_value, err);
+        const change_id: ?[]const u8 = if (actor.by_companion and (upserted.created or rule_before != null))
+            recordCompanionRuleChange(conn, arena, companion, rule_origin, if (rule_before == null) "add_rule" else "update_rule", rule_before, upserted.rule, now)
+        else
+            null;
         _ = companions.touch(conn) catch {};
         publishCompanionsChange(daemon, svc, companion.id);
-        return try okValueResponse(allocator, id_value, .{ .rule = upserted.rule, .created = upserted.created });
+        return try okValueResponseOmitNull(allocator, id_value, .{ .rule = upserted.rule, .created = upserted.created, .change_id = change_id });
     }
     if (std.mem.eql(u8, method, companion_rules.METHOD_RULE_DELETE)) {
         const id = str(object, "id") orelse str(object, "rule_id") orelse return try companionRulesErrorResponse(allocator, id_value, error.InvalidParams);
@@ -16885,7 +17186,8 @@ fn companionRulesResponse(daemon: *Daemon, id_value: std.json.Value, method: []c
         if (companion_rules.takeRule(conn, arena, companion.id, id) catch |err| return try companionRulesErrorResponse(allocator, id_value, err)) |removed| {
             _ = companions.touch(conn) catch {};
             publishCompanionsChange(daemon, svc, companion.id);
-            return try okValueResponseOmitNull(allocator, id_value, .{ .deleted = true, .removed = removed });
+            const change_id: ?[]const u8 = if (actor.by_companion) recordCompanionRuleRemoval(conn, arena, companion, rule_origin, removed, now) else null;
+            return try okValueResponseOmitNull(allocator, id_value, .{ .deleted = true, .removed = removed, .change_id = change_id });
         }
         const deleted = companion_rules.deleteRule(conn, companion.id, id) catch |err| return try companionRulesErrorResponse(allocator, id_value, err);
         if (deleted) {
@@ -30941,6 +31243,153 @@ test "message reactions: user and companion, idempotent, listed, tailed, validat
         // Purging the thread removes its reactions.
         try message_reactions.purgeThread(service.store.conn, "react-ws", "local-thread");
         var row = (try service.store.conn.row("select count(*) from message_reactions where workspace_id='react-ws'", .{})).?;
+        defer row.deinit();
+        try std.testing.expectEqual(@as(i64, 0), row.int(0));
+    }
+}
+
+test "companion change history: event-time diffs, for_tool, forget redaction and purge (R10)" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const root = root_buffer[0..root_len];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const service = daemon.store_service.?;
+    const companion = blk: {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        const created = try companions.create(&service.store, std.testing.io, arena, root, .{ .name = "Juniper", .provider = "claude", .model = "sonnet" }, 1);
+        _ = try service.store.upsertWorkspace(.{
+            .mutation = .{ .request_key = "ws-synthetic", .client_id = "r10" },
+            .workspace = .{ .workspace_id = "ws-synthetic", .label = "Synthetic", .path = root },
+        });
+        break :blk created.companion;
+    };
+    const token = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, companion.thread_id);
+    const H = struct {
+        fn ok(reply: std.json.Value) !std.json.ObjectMap {
+            if (reply.object.get("error")) |err| {
+                std.debug.print("unexpected error: {s}\n", .{err.object.get("message").?.string});
+                return error.TestUnexpectedError;
+            }
+            return reply.object.get("result").?.object;
+        }
+        fn change(d: *Daemon, a: std.mem.Allocator, companion_id: []const u8, change_id: []const u8) !std.json.ObjectMap {
+            return (try ok(try testPrRpc(d, a, companion_changes.METHOD_GET, .{ .companion_id = companion_id, .change_id = change_id }))).get("change").?.object;
+        }
+        fn kinds(a: std.mem.Allocator, detail: std.json.ObjectMap) ![]const u8 {
+            var out: std.ArrayList(u8) = .empty;
+            for (detail.get("hunks").?.array.items) |hunk| {
+                const kind = hunk.object.get("kind").?.string;
+                try out.append(a, if (hunk.object.get("gap") != null) '~' else if (std.mem.eql(u8, kind, "add")) '+' else if (std.mem.eql(u8, kind, "remove")) '-' else ' ');
+            }
+            return out.items;
+        }
+    };
+
+    // A running companion turn with the open MCP tool call: the change row
+    // is attributed to that call and turn.
+    const turn = try appendTestChatTurn(&daemon, allocator, "turn-r10", companions.HOME_WORKSPACE_ID, root, "Juniper", "hi", .running, 5);
+    allocator.free(turn.local_thread_id);
+    turn.local_thread_id = try allocator.dupe(u8, companion.thread_id);
+    turn.appendEvent(allocator, "tool_call", "{\"call_id\":\"call-soul-1\",\"title\":\"mcp__verde__update_soul\",\"status\":\"in_progress\"}");
+
+    // update_soul body, then append: hunks contain only the added lines.
+    const seeded = try H.ok(try testPrRpc(&daemon, arena, companion_ops.METHOD_SELF_UPDATE_SOUL, .{ .thread_id = companion.thread_id, .body = "# Juniper\nCalm.\nCurious.\n" }));
+    const seeded_id = seeded.get("change_id").?.string;
+    turn.appendEvent(allocator, "tool_call", "{\"call_id\":\"call-soul-1\",\"title\":\"mcp__verde__update_soul\",\"status\":\"completed\"}");
+    turn.appendEvent(allocator, "tool_call", "{\"call_id\":\"call-soul-2\",\"title\":\"mcp__verde__update_soul\",\"status\":\"in_progress\"}");
+    const appended = try H.ok(try testPrRpc(&daemon, arena, companion_ops.METHOD_SELF_UPDATE_SOUL, .{ .thread_id = companion.thread_id, .append = "Loves tidy diffs." }));
+    const append_id = appended.get("change_id").?.string;
+    const append_change = try H.change(&daemon, arena, companion.id, append_id);
+    try std.testing.expectEqualStrings("update_soul", append_change.get("tool").?.string);
+    try std.testing.expectEqualStrings("soul", append_change.get("target").?.string);
+    try std.testing.expectEqualStrings("append", append_change.get("op").?.string);
+    try std.testing.expectEqualStrings("turn-r10", append_change.get("turn_id").?.string);
+    const append_detail = append_change.get("detail").?.object;
+    try std.testing.expectEqualStrings("SOUL.md", append_detail.get("file").?.string);
+    try std.testing.expectEqualStrings(" ++", try H.kinds(arena, append_detail));
+    try std.testing.expectEqualStrings("Loves tidy diffs.", append_detail.get("hunks").?.array.items[2].object.get("text").?.string);
+
+    // for_tool finds each call's own row; an unknown (legacy) call is not_found.
+    const by_tool = (try H.ok(try testPrRpc(&daemon, arena, companion_changes.METHOD_FOR_TOOL, .{ .companion_id = companion.id, .workspace_id = companions.HOME_WORKSPACE_ID, .thread_id = companion.thread_id, .tool_call_id = "call-soul-2" }))).get("change").?.object;
+    try std.testing.expectEqualStrings(append_id, by_tool.get("id").?.string);
+    const first_by_tool = (try H.ok(try testPrRpc(&daemon, arena, companion_changes.METHOD_FOR_TOOL, .{ .companion_id = companion.id, .workspace_id = companions.HOME_WORKSPACE_ID, .thread_id = companion.thread_id, .tool_call_id = "call-soul-1" }))).get("change").?.object;
+    try std.testing.expectEqualStrings(seeded_id, first_by_tool.get("id").?.string);
+    try std.testing.expectEqualStrings("not_found", testPrErrorCode(try testPrRpc(&daemon, arena, companion_changes.METHOD_FOR_TOOL, .{ .companion_id = companion.id, .workspace_id = companions.HOME_WORKSPACE_ID, .thread_id = companion.thread_id, .tool_call_id = "call-before-r10" })));
+    try std.testing.expectEqualStrings("not_found", testPrErrorCode(try testPrRpc(&daemon, arena, companion_changes.METHOD_GET, .{ .companion_id = companion.id, .change_id = "chg_0000000000000000" })));
+    try std.testing.expectEqualStrings("not_found", testPrErrorCode(try testPrRpc(&daemon, arena, companion_changes.METHOD_GET, .{ .companion_id = "cmp_other", .change_id = append_id })));
+
+    // Replace: remove/add pairs. A later edit never changes the earlier row.
+    const replaced = try H.ok(try testPrRpc(&daemon, arena, companion_ops.METHOD_SELF_UPDATE_USER, .{ .thread_id = companion.thread_id, .body = "Name: Sam\nShell: bash\n" }));
+    _ = replaced;
+    const user_edit = try H.ok(try testPrRpc(&daemon, arena, companion_ops.METHOD_SELF_UPDATE_USER, .{ .thread_id = companion.thread_id, .body = "Name: Sam\nShell: fish\n" }));
+    const user_detail = (try H.change(&daemon, arena, companion.id, user_edit.get("change_id").?.string)).get("detail").?.object;
+    try std.testing.expectEqualStrings(" -+", try H.kinds(arena, user_detail));
+    try std.testing.expectEqualStrings("Shell: bash", user_detail.get("hunks").?.array.items[1].object.get("text").?.string);
+    try std.testing.expectEqualStrings("Shell: fish", user_detail.get("hunks").?.array.items[2].object.get("text").?.string);
+    _ = try H.ok(try testPrRpc(&daemon, arena, companion_ops.METHOD_SELF_UPDATE_SOUL, .{ .thread_id = companion.thread_id, .body = "# Someone else\n" }));
+    const still = (try H.change(&daemon, arena, companion.id, append_id)).get("detail").?.object;
+    try std.testing.expectEqualStrings(" ++", try H.kinds(arena, still));
+
+    // remember → forget: the remember row is redacted, the forget row never
+    // shows the text, and neither leaks it.
+    const remembered = try H.ok(try testPrRpc(&daemon, arena, companion_ops.METHOD_MEMORY_REMEMBER, .{ .thread_id = companion.thread_id, .text = "Synthetic secret fact" }));
+    const remember_id = remembered.get("change_id").?.string;
+    const remember_detail = (try H.change(&daemon, arena, companion.id, remember_id)).get("detail").?.object;
+    try std.testing.expect(std.mem.indexOf(u8, try H.kinds(arena, remember_detail), "+") != null);
+    const forgot = try H.ok(try testPrRpc(&daemon, arena, companion_ops.METHOD_MEMORY_FORGET, .{ .thread_id = companion.thread_id, .text = "secret fact" }));
+    try std.testing.expect(forgot.get("forgotten").?.bool);
+    const forget_change = try H.change(&daemon, arena, companion.id, forgot.get("change_id").?.string);
+    try std.testing.expectEqualStrings("redacted", forget_change.get("unavailable").?.string);
+    const redacted = try H.change(&daemon, arena, companion.id, remember_id);
+    try std.testing.expectEqualStrings("redacted", redacted.get("unavailable").?.string);
+    try std.testing.expect(redacted.get("detail") == null);
+    {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        var row = (try service.store.conn.row("select count(*) from companion_changes where instr(detail_json, 'Synthetic secret') > 0", .{})).?;
+        defer row.deinit();
+        try std.testing.expectEqual(@as(i64, 0), row.int(0));
+    }
+
+    // Fields: autonomy lowering applies; rules record add / remove.
+    const lowered = try H.ok(try testPrRpc(&daemon, arena, companion_ops.METHOD_SELF_SET_AUTONOMY, .{ .thread_id = companion.thread_id, .level = "careful" }));
+    const autonomy_fields = (try H.change(&daemon, arena, companion.id, lowered.get("change_id").?.string)).get("detail").?.object.get("fields").?.array.items;
+    try std.testing.expectEqualStrings("autonomy", autonomy_fields[0].object.get("name").?.string);
+    try std.testing.expectEqualStrings("careful", autonomy_fields[0].object.get("after").?.string);
+    const rule = try H.ok(try testPrRpc(&daemon, arena, companion_rules.METHOD_RULE_UPSERT, .{ .caller_token = token, .scope = "workspace", .workspace_id = "ws-synthetic", .text = "manual checks only", .manual_only = true }));
+    const rule_change = try H.change(&daemon, arena, companion.id, rule.get("change_id").?.string);
+    try std.testing.expectEqualStrings("add", rule_change.get("op").?.string);
+    const removed = try H.ok(try testPrRpc(&daemon, arena, companion_rules.METHOD_RULE_DELETE, .{ .caller_token = token, .id = rule.get("rule").?.object.get("id").?.string }));
+    try std.testing.expectEqualStrings("remove", (try H.change(&daemon, arena, companion.id, removed.get("change_id").?.string)).get("op").?.string);
+    // The user's own rule edits are not companion self-changes.
+    const by_user = try H.ok(try testPrRpc(&daemon, arena, companion_rules.METHOD_RULE_UPSERT, .{ .companion_id = companion.id, .scope = "global", .text = "keep replies short" }));
+    try std.testing.expect(by_user.get("change_id") == null);
+
+    // Deleting the companion purges its history (its turn finished first).
+    {
+        lockTurn(turn);
+        defer turn.mutex.unlock();
+        turn.status = .completed;
+        turn.worker_done = true;
+    }
+    _ = try H.ok(try testPrRpc(&daemon, arena, companions.METHOD_DELETE, .{ .id = companion.id }));
+    {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        var row = (try service.store.conn.row("select count(*) from companion_changes where companion_id=?", .{companion.id})).?;
         defer row.deinit();
         try std.testing.expectEqual(@as(i64, 0), row.int(0));
     }
