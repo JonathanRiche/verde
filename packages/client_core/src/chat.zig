@@ -90,7 +90,7 @@ pub const Thread = struct {
     tail_sent_ms: i64 = 0,
     @"error": ?h.LocalError = null,
 };
-pub const State = struct { orchestration: []const @import("orchestration.zig").Parent = &.{}, threads: []Thread = &.{}, requests: []const Request = &.{}, client_id: ?[]const u8 = null, generation: u64 = 0, instance_id: ?[]const u8 = null, history: wire.HistoryView = .{ .query = "", .items = &.{}, .next_cursor = null, .loading = false, .@"error" = null }, history_epoch: u64 = 0, history_restarts: u8 = 0, history_workspace: []const u8 = "", history_cursors: []const []const u8 = &.{} };
+pub const State = struct { orchestration: []const @import("orchestration.zig").Parent = &.{}, threads: []Thread = &.{}, requests: []const Request = &.{}, client_id: ?[]const u8 = null, generation: u64 = 0, instance_id: ?[]const u8 = null, history: wire.HistoryView = .{ .query = "", .items = &.{}, .next_cursor = null, .loading = false, .@"error" = null }, history_epoch: u64 = 0, history_restarts: u8 = 0, history_workspace: []const u8 = "", history_cursors: []const []const u8 = &.{}, held: bool = false };
 fn value(a: A, item: anytype) E!V {
     return h.parseLimit(a, try h.encode(a, item), h.MAX_HTTP_INPUT);
 }
@@ -1702,7 +1702,8 @@ fn receiveResult(tx: *h.Transaction, request: Request, result: V) E!void {
 /// Drain only owned RPC outcomes, then schedule eligible reads and durable follow-ups.
 pub fn pump(tx: *h.Transaction) E!void {
     const s = &tx.state.chat;
-    if (s.generation != tx.state.generation) {
+    const reconnected = s.generation != tx.state.generation;
+    if (reconnected) {
         s.generation = tx.state.generation;
         s.client_id = null;
         for (s.threads) |*t| {
@@ -1721,6 +1722,19 @@ pub fn pump(tx: *h.Transaction) E!void {
             t.followup_check = null;
         }
     }
+    // A reply can start and commit entirely while the phone is away (socket closed, or held
+    // while the app was frozen), so sync never shows a running turn to tail and the screen
+    // keeps its focus, sending no new `focus`. After a reconnect or the end of a background
+    // hold, re-read the newest page of each chat on screen that is not mid-turn; a running
+    // turn resumes by tail at its cursor instead. The page merges by message id (no duplicates).
+    const held = h.link.holding(&tx.state);
+    const resumed = s.held and !held;
+    s.held = held;
+    if (reconnected or resumed) for (s.threads) |*t| {
+        if (!(t.focused or t.watched) or active(t) or t.send != null) continue;
+        t.reconcile = true;
+        t.retry_at = 0;
+    };
     const count = tx.state.rpc.results.len;
     for (0..count) |_| {
         const result = rpc.takeResult(tx).?;
