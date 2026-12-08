@@ -8839,11 +8839,17 @@ pub const Daemon = struct {
             svc.mutex.unlock();
             return err;
         };
+        const reply = loadDurableTurnReply(self.allocator, &svc.store, record) catch |err| {
+            svc.mutex.unlock();
+            freeTurnRecord(self.allocator, record);
+            return err;
+        };
         svc.mutex.unlock();
         defer freeTurnRecord(self.allocator, record);
+        defer if (reply) |text| self.allocator.free(text);
         if (!durableTurnRecordIsTerminal(record))
             return try errorResponseAlloc(self.allocator, id_value, "not_found", "turn not found");
-        return try durableChatTurnTailResponse(self.allocator, id_value, record);
+        return try durableChatTurnTailResponse(self.allocator, id_value, record, reply);
     }
 
     fn chatTurnApproveResponse(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
@@ -16172,10 +16178,26 @@ fn durableTurnRecordIsTerminal(record: store_protocol.TurnRecord) bool {
         std.mem.eql(u8, record.status, "aborted");
 }
 
+/// The final assistant row from this exact committed turn, independent of newer chat activity.
+fn loadDurableTurnReply(allocator: std.mem.Allocator, store: *daemon_store.Store, record: store_protocol.TurnRecord) !?[]u8 {
+    if (!durableTurnRecordIsTerminal(record) or !std.mem.eql(u8, record.status, "completed")) return null;
+    const prefix = try std.fmt.allocPrint(allocator, "turn:{s}:msg:", .{record.turn_id});
+    defer allocator.free(prefix);
+    var row = (try store.conn.row(
+        \\select m.body from messages m join threads t on t.id=m.thread_id
+        \\join workspaces w on w.id=t.workspace_id
+        \\where w.workspace_id=? and t.local_thread_id=? and m.role=1
+        \\and substr(m.message_id,1,?)=? order by m.sort_index desc,m.id desc limit 1
+    , .{ record.workspace_id, record.local_thread_id, prefix.len, prefix })) orelse return null;
+    defer row.deinit();
+    return try allocator.dupe(u8, row.text(0));
+}
+
 fn durableChatTurnTailResponse(
     allocator: std.mem.Allocator,
     id_value: std.json.Value,
     record: store_protocol.TurnRecord,
+    reply: ?[]const u8,
 ) ![]u8 {
     var writer: std.Io.Writer.Allocating = .init(allocator);
     errdefer writer.deinit();
@@ -16208,7 +16230,7 @@ fn durableChatTurnTailResponse(
     try s.objectField("user_prompt");
     try s.write(null);
     try s.objectField("result_reply_text");
-    try s.write(null);
+    try s.write(reply);
     try s.objectField("generated_title");
     try s.write(null);
     try s.objectField("generated_title_expected");
@@ -36226,5 +36248,48 @@ test "companion change history: event-time diffs, for_tool, forget redaction and
         var row = (try service.store.conn.row("select count(*) from companion_changes where companion_id=?", .{companion.id})).?;
         defer row.deinit();
         try std.testing.expectEqual(@as(i64, 0), row.int(0));
+    }
+}
+
+test "voice durable handoff tail recovers exact turn findings after eviction and replay" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var daemon = Daemon.init(allocator);
+    defer daemon.deinit();
+    try attachTestStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const store = &daemon.store_service.?.store;
+    _ = try store.upsertWorkspace(.{
+        .mutation = .{ .request_key = "voice-ws", .client_id = "test" },
+        .workspace = .{ .workspace_id = "voice-ws", .label = "Voice", .path = "/tmp/voice" },
+    });
+    _ = try store.upsertThread(.{
+        .mutation = .{ .request_key = "voice-thread", .client_id = "test" },
+        .workspace_id = "voice-ws",
+        .thread = .{ .local_thread_id = "companion", .title = "Companion", .provider = "codex", .harness = "local_cli" },
+    });
+    for ([_][]const u8{ "turn:voice-request:msg:1", "turn:voice-request:msg:4", "turn:unrelated:msg:9" }, [_][]const u8{ "Checking now", "The companion redesign shipped; the broader redesign is deferred.", "Unrelated newer answer" }, 0..) |id, body, index| {
+        _ = try store.appendMessage(.{
+            .mutation = .{ .request_key = id, .client_id = "test" },
+            .workspace_id = "voice-ws",
+            .thread_id = "companion",
+            .message = .{ .message_id = id, .role = "assistant", .author = "Codex", .body = body, .sort_index = index },
+        });
+    }
+    try store.conn.execNoArgs("insert into chat_turns(turn_id,workspace_id,local_thread_id,status,started_at_ms,provider,committed_store_revision) values('voice-request','voice-ws','companion','completed',1,'codex',1)");
+    // No volatile ChatTurn exists, exactly as after completed-turn eviction or daemon restart.
+    try std.testing.expectEqual(@as(usize, 0), daemon.chat_turns.items.len);
+    for (0..2) |_| {
+        const raw = try daemon.handleRequest("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"chat.turn.tail\",\"params\":{\"turn_id\":\"voice-request\",\"after_seq\":0}}");
+        defer allocator.free(raw);
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+        defer parsed.deinit();
+        const result = parsed.value.object.get("result").?.object;
+        try std.testing.expectEqualStrings("completed", result.get("status").?.string);
+        try std.testing.expectEqualStrings("The companion redesign shipped; the broader redesign is deferred.", result.get("result_reply_text").?.string);
+        try std.testing.expect(!result.get("has_more_events").?.bool);
     }
 }

@@ -19,6 +19,7 @@ const Transcript = @import("../live_voice/transcript.zig");
 const Machine = @import("../live_voice/session.zig");
 const protocol = @import("../live_voice/protocol.zig");
 const Request = @import("../live_voice/request.zig");
+const StatusRequest = @import("../live_voice/status_request.zig");
 pub const Settings = @import("live_voice_settings.zig");
 
 const log = std.log.scoped(.live_voice_ui);
@@ -76,6 +77,20 @@ pub const ApprovalMatch = union(enum) { found: ApprovalCandidate, not_found, amb
 const MintContext = struct {
     pref_path: []u8,
     companion_id: []u8,
+    workspace: ?[]const u8 = null,
+    parent: ?[]const u8 = null,
+
+    fn bind(self: *MintContext, a: std.mem.Allocator, workspace: []const u8, parent: []const u8) !void {
+        if (self.workspace) |bound| {
+            if (!std.mem.eql(u8, bound, workspace) or !std.mem.eql(u8, self.parent.?, parent)) return error.ScopeChanged;
+            return;
+        }
+        const home = try a.dupe(u8, workspace);
+        errdefer a.free(home);
+        const thread = try a.dupe(u8, parent);
+        self.workspace = home;
+        self.parent = thread;
+    }
 };
 
 const Retiring = struct { engine: *Engine, mint: *MintContext };
@@ -129,6 +144,7 @@ save_job: ?*SaveJob = null,
 save_attempts: u8 = 0,
 last_save_ms: i64 = 0,
 requests: std.ArrayList(*Request) = .empty,
+status_requests: std.ArrayList(*StatusRequest) = .empty,
 reply_revision: u64 = 0,
 call_epoch: u64 = 0,
 stop_serial: u64 = 0,
@@ -141,6 +157,8 @@ error_message: ?[]const u8 = null,
 notes: std.ArrayList(Engine.Note) = .empty,
 
 pub fn deinit(self: *Self) void {
+    for (self.status_requests.items) |job| job.destroy();
+    self.status_requests.deinit(self.allocator);
     if (self.engine) |engine| engine.destroy();
     if (self.mint) |mint| self.freeMint(mint);
     for (&self.retiring) |*slot| if (slot.*) |entry| {
@@ -206,6 +224,10 @@ pub fn start(self: *Self, host: anytype) void {
             self.allocator.destroy(mint);
             return self.startFailed();
         },
+    };
+    if (host.liveSaveTarget()) |target| mint.bind(self.allocator, target.workspace_id, target.thread_id) catch {
+        self.freeMint(mint);
+        return self.startFailed();
     };
     var session_id: [16]u8 = undefined;
     randomHex(&session_id);
@@ -323,6 +345,31 @@ pub fn tick(self: *Self, host: anytype) void {
             requestFrame();
         }
     }
+    var status_index: usize = 0;
+    while (status_index < self.status_requests.items.len) {
+        const job = self.status_requests.items[status_index];
+        if (!job.done.load(.acquire)) {
+            status_index += 1;
+            continue;
+        }
+        defer job.destroy();
+        _ = self.status_requests.orderedRemove(status_index);
+        if (self.engine) |engine| {
+            if (job.epoch != self.call_epoch) continue;
+            var arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const target = host.liveSaveTarget();
+            const same_target = if (target) |value| std.mem.eql(u8, value.workspace_id, job.workspace) and std.mem.eql(u8, value.thread_id, job.parent) else false;
+            const output = if (!same_target or !std.mem.eql(u8, job.companion, host.liveCompanionId()))
+                objectOf(a, .{ .@"error" = "scope_changed" })
+            else if (job.output) |raw|
+                std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}) catch objectOf(a, .{ .@"error" = "status_unavailable" })
+            else
+                objectOf(a, .{ .@"error" = "status_unavailable", .freshness = "unavailable" });
+            engine.sendToolResult(job.call_id, "companion_status", output);
+        }
+    }
     self.maybeSave(host, now);
 }
 
@@ -384,12 +431,31 @@ fn runTool(self: *Self, host: anytype, engine: *Engine, call_id: []const u8, nam
         self.stopRequests(host, engine, call_id) catch engine.sendToolResult(call_id, name, objectOf(arena, .{ .stopped = @as(?bool, null), .@"error" = "delivery_uncertain" }));
         return;
     }
+    if (std.mem.eql(u8, name, "companion_status")) {
+        self.startStatus(host, call_id) catch |err| engine.sendToolResult(call_id, name, objectOf(arena, .{ .@"error" = if (err == error.ScopeChanged) "scope_changed" else "status_unavailable" }));
+        return;
+    }
     const output = self.toolOutput(host, arena, name, fields, now) catch objectOf(arena, .{ .@"error" = "failed" });
     engine.sendToolResult(call_id, name, output);
 }
 
+fn startStatus(self: *Self, host: anytype, call_id: []const u8) !void {
+    const target = host.liveSaveTarget() orelse return error.NotReady;
+    const identity = host.liveCompanionId();
+    if (self.mint) |mint| {
+        if (!std.mem.eql(u8, mint.companion_id, identity)) return error.ScopeChanged;
+        try mint.bind(self.allocator, target.workspace_id, target.thread_id);
+    }
+    if (self.status_requests.items.len >= 4) return error.Busy;
+    var arena = std.heap.ArenaAllocator.init(self.allocator);
+    defer arena.deinit();
+    const cached = try std.json.Stringify.valueAlloc(arena.allocator(), try host.liveCompanionStatus(arena.allocator()), .{});
+    const job = try StatusRequest.create(self.allocator, host.livePrefPath(), target.workspace_id, target.thread_id, identity, call_id, cached, self.call_epoch);
+    errdefer job.destroy();
+    try self.status_requests.append(self.allocator, job);
+}
+
 fn toolOutput(self: *Self, host: anytype, arena: std.mem.Allocator, name: []const u8, fields: std.json.ObjectMap, now: i64) !std.json.Value {
-    if (std.mem.eql(u8, name, "companion_status")) return host.liveCompanionStatus(arena);
     if (std.mem.eql(u8, name, "decide_approval")) {
         const approve_value = fields.get("approve") orelse .null;
         if (approve_value != .bool) return objectOf(arena, .{ .@"error" = "missing_decision" });
@@ -762,6 +828,8 @@ fn startFailed(self: *Self) void {
 fn freeMint(self: *Self, mint: *MintContext) void {
     self.allocator.free(mint.pref_path);
     self.allocator.free(mint.companion_id);
+    if (mint.workspace) |value| self.allocator.free(value);
+    if (mint.parent) |value| self.allocator.free(value);
     self.allocator.destroy(mint);
 }
 
@@ -967,7 +1035,6 @@ test "tools route to the companion and approvals" {
     try undecided.put(arena, "chat", .{ .string = "deploy" });
     try testing.expectEqualStrings("missing_decision", (try controller.toolOutput(&host, arena, "decide_approval", undecided, 4)).object.get("error").?.string);
     try testing.expectEqualStrings("unknown_tool", (try controller.toolOutput(&host, arena, "nope", .empty, 5)).object.get("error").?.string);
-    _ = try controller.toolOutput(&host, arena, "companion_status", .empty, 6);
 }
 
 test "presentation labels follow phase and activity" {
@@ -1027,4 +1094,16 @@ test "voice corrections retire only the identified reply and preserve independen
     try testing.expect(first.superseded and !second.superseded);
     controller.supersedeRequest("missing");
     try testing.expect(!second.superseded);
+}
+
+test "voice status tool binds the call to one stable home and companion thread" {
+    var mint: MintContext = .{ .pref_path = &.{}, .companion_id = &.{} };
+    defer {
+        if (mint.workspace) |value| testing.allocator.free(value);
+        if (mint.parent) |value| testing.allocator.free(value);
+    }
+    try mint.bind(testing.allocator, "home", "companion-thread");
+    try mint.bind(testing.allocator, "home", "companion-thread");
+    try testing.expectError(error.ScopeChanged, mint.bind(testing.allocator, "another-host-home", "companion-thread"));
+    try testing.expectError(error.ScopeChanged, mint.bind(testing.allocator, "home", "new-conversation"));
 }

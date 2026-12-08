@@ -145,7 +145,12 @@ fn run(self: *Self) void {
         inline for (.{ "completed", "failed", "aborted", "interrupted" }) |terminal| {
             if (std.mem.eql(u8, status, terminal)) {
                 self.status = terminal;
-                self.reply = self.allocator.dupe(u8, string(result, "result_reply_text")) catch null;
+                const reply = string(result, "result_reply_text");
+                self.reply = if (reply.len > 0) self.allocator.dupe(u8, reply) catch null else if (std.mem.eql(u8, terminal, "completed")) recoverReply(self) catch null else null;
+                if (std.mem.eql(u8, terminal, "completed") and self.reply == null) {
+                    self.status = "failed";
+                    self.reply = self.allocator.dupe(u8, "The reply could not be recovered. Do not repeat this task automatically.") catch null;
+                }
                 return;
             }
         }
@@ -163,4 +168,42 @@ fn stop(self: *Self, client: anytype) void {
     const accepted = field(result.response.result orelse .null, "accepted");
     self.cancel_ok = result.response.err == null and accepted == .bool and accepted.bool;
     if (self.cancel_ok) self.status = "aborted";
+}
+
+/// Compatibility with daemons whose durable tail omits the answer after volatile turn eviction.
+fn recoverReply(self: *Self) !?[]const u8 {
+    const a = self.allocator;
+    const prefix = try std.fmt.allocPrint(a, "turn:{s}:msg:", .{self.turn});
+    defer a.free(prefix);
+    var cursor: ?[]const u8 = null;
+    defer if (cursor) |value| a.free(value);
+    for (0..128) |_| {
+        if (self.detach.load(.acquire) or self.cancel.load(.acquire)) return null;
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var transport: daemon.HeadlessTransport = .{ .allocator = arena.allocator(), .pref_path = self.pref_path, .timeout_ms = 5000 };
+        var client = daemon.headlessClient(arena.allocator(), &transport);
+        var page = try client.call("chat.message.list", .{ .workspace_id = self.workspace, .local_thread_id = self.thread, .direction = "backward", .limit = @as(u32, 200), .cursor = cursor });
+        defer page.deinit();
+        if (page.response.err != null) return null;
+        const value = page.response.result orelse return null;
+        const messages = field(value, "messages");
+        var answer: []const u8 = "";
+        var newest: i64 = -1;
+        if (messages == .array) for (messages.array.items) |message| {
+            if (!std.mem.eql(u8, string(message, "role"), "assistant") or !std.mem.startsWith(u8, string(message, "message_id"), prefix)) continue;
+            const order = field(message, "sort_index");
+            if (order == .integer and order.integer >= newest) {
+                newest = order.integer;
+                answer = string(message, "body");
+            }
+        };
+        if (answer.len > 0) return try a.dupe(u8, answer);
+        const next = string(value, "next_cursor");
+        if (next.len == 0 or std.mem.eql(u8, next, cursor orelse "")) return null;
+        const owned = try a.dupe(u8, next);
+        if (cursor) |old| a.free(old);
+        cursor = owned;
+    }
+    return null;
 }

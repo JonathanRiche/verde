@@ -15736,6 +15736,8 @@ pub const AppState = struct {
 
     fn liveChatRowJson(arena: std.mem.Allocator, row: *const companion_controller.ChatRow) !std.json.Value {
         var object: std.json.ObjectMap = .empty;
+        try object.put(arena, "workspace_id", .{ .string = try arena.dupe(u8, row.workspace_id.slice()) });
+        try object.put(arena, "thread_id", .{ .string = try arena.dupe(u8, row.thread_id.slice()) });
         try object.put(arena, "title", .{ .string = try arena.dupe(u8, if (row.title.slice().len > 0) row.title.slice() else "Chat") });
         try object.put(arena, "status", .{ .string = row.attention.label() });
         if (row.detail.slice().len > 0) try object.put(arena, "detail", .{ .string = try arena.dupe(u8, row.detail.slice()) });

@@ -457,7 +457,10 @@ pub fn instructionsAlloc(allocator: std.mem.Allocator, name: []const u8, charact
         \\the current turn or queue a follow-up; acceptance does not mean the work has finished. Only accepted=true confirms delivery; accepted=null is uncertain. Check the request before retrying to avoid duplicate work.
         \\When a companion_update arrives, summarize it briefly only if it answers the current request. An update
         \\may belong to an earlier request: do not repeat an interpretation the user has already corrected.
+        \\A completed status without answer text does not mean the companion found nothing. Never repeat an accepted task automatically to obtain its findings. Wait for its result or ask for that request's stored answer. New user follow-ups remain separate requests.
         \\companion_status lists the linked crew and chats needing attention, not every open or finished chat.
+        \\Use the current crew status for a matching stable host/workspace/thread identity. Needs-you entries may be cached events from older turns.
+        \\If status is unavailable or incomplete, say it is unverified; never turn a cached failure into a claim about the current turn.
         \\An empty crew does not mean nothing is running or that a chat does not exist. For workspace-wide status,
         \\finished work, finding threads, commits, pushes, releases, or pane cleanup, call ask_companion to inspect them.
         \\If asked to stop work, call stop_companion and report its actual outcome.
