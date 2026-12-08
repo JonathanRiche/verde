@@ -334,3 +334,23 @@ test "prompt block precedes the user's text and neutralises closing tags" {
     // Exactly one real closing tag survives.
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, hostile, "</verde_reply_quote>"));
 }
+
+test "reply_to quote reaches the prompt block exactly: markdown-ish text, newlines, unicode, < and &" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A selected excerpt as a client sends it (JSON-escaped, with surrounding whitespace to trim).
+    const reply = (try parseTestParam(arena,
+        "{\"workspace_id\":\"ws\",\"thread_id\":\"t\",\"message_id\":\"m-7\",\"author\":\"Claude\"," ++
+            "\"quote\":\" \\n Use *care* & `x < y` in **Vec<T>**\\n\\u2022 na\\u00efve caf\\u00e9 \\u65e5\\u672c \\ud83c\\udf3f\\n> [log](https://ci/a?b=1&c=2) \\t\\n\"}",
+    )).?;
+    const excerpt = "Use *care* & `x < y` in **Vec<T>**\n\u{2022} na\u{ef}ve caf\u{e9} \u{65e5}\u{672c} \u{1F33F}\n> [log](https://ci/a?b=1&c=2)";
+    try std.testing.expectEqualStrings(excerpt, reply.quote);
+    const prompt = try promptWithQuoteAlloc(arena, reply, "why & how?");
+    // The body is the excerpt verbatim: only a `<verde_reply_quote` tag would be neutralised, so
+    // `&`, `<`, markdown marks, newlines and non-ASCII are left exactly as quoted.
+    try std.testing.expectEqualStrings(
+        "<verde_reply_quote message_id=\"m-7\" author=\"Claude\">\n" ++ excerpt ++ "\n</verde_reply_quote>\n\nwhy & how?",
+        prompt,
+    );
+}
