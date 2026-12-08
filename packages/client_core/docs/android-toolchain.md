@@ -69,6 +69,11 @@ It then links against those files. The NDK's own clang is not used.
 
 ## Verify
 
+For focused iteration, run `mise run mobile-core-unit-test -- -Dtest-filter=<substring>`
+(repeat the filter to match several names). This avoids building the C ABI smoke
+library. Run the full `mobile-core-test` gate below for final verification; it
+retains all unit tests and C ABI smoke coverage.
+
 ```sh
 mise run mobile-core-test
 mise run mobile-core-android

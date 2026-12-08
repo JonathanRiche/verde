@@ -35,6 +35,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const ndk_option = b.option([]const u8, "android-ndk", "Android NDK root (default: $ANDROID_NDK_HOME)");
+    const test_filters = b.option([]const []const u8, "test-filter", "Compile and run matching unit tests (repeatable); test still runs the C ABI smoke test") orelse &.{};
 
     const options = b.addOptions();
     options.addOption([:0]const u8, "version", zon.version);
@@ -53,7 +54,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "headless", .module = headless }},
     });
-    addTestStep(b, target, optimize, options, remote);
+    addTestStep(b, target, optimize, options, remote, test_filters);
     addContractStep(b, target, optimize, options);
     addAndroidStep(b, optimize, options, ndk_option orelse b.graph.environ_map.get("ANDROID_NDK_HOME"));
     addJvmStep(b, optimize);
@@ -77,20 +78,24 @@ fn addTestStep(
     optimize: std.builtin.OptimizeMode,
     options: *std.Build.Step.Options,
     remote: *std.Build.Module,
+    test_filters: []const []const u8,
 ) void {
     const test_step = b.step("test", "Run unit tests and the C ABI smoke test");
-    const remote_tests = b.addTest(.{ .root_module = remote, .use_llvm = true });
-    test_step.dependOn(&b.addRunArtifact(remote_tests).step);
+    const unit_step = b.step("unit-test", "Run unit tests only (use test for C ABI smoke coverage)");
+    test_step.dependOn(unit_step);
+    const remote_tests = b.addTest(.{ .root_module = remote, .use_llvm = true, .filters = test_filters });
+    unit_step.dependOn(&b.addRunArtifact(remote_tests).step);
 
     const unit_tests = b.addTest(.{
         .root_module = createCoreModule(b, target, optimize, options),
         .use_llvm = true,
+        .filters = test_filters,
     });
     const run_unit_tests = b.addRunArtifact(unit_tests);
     // The allowlist audit parses `src/`; run from the package root regardless
     // of where `zig build` was invoked.
     run_unit_tests.setCwd(b.path("."));
-    test_step.dependOn(&run_unit_tests.step);
+    unit_step.dependOn(&run_unit_tests.step);
 
     const host_lib = addCoreLibrary(b, createCoreModule(b, target, optimize, options));
     const smoke_module = b.createModule(.{
@@ -108,7 +113,7 @@ fn addTestStep(
     test_step.dependOn(&run_smoke.step);
 
     const fmt_check = b.addFmt(.{ .paths = &.{ "src", "build.zig", "build.zig.zon" }, .check = true });
-    test_step.dependOn(&fmt_check.step);
+    unit_step.dependOn(&fmt_check.step);
 }
 
 /// K-14: the real core against a temporary daemon and verde-web. Kept out of

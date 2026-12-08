@@ -115,6 +115,11 @@ description = "Runs the mobile client core (packages/client_core) unit tests and
 dir = "packages/client_core"
 run = "zig build test --release=safe"
 
+[tasks.mobile-core-unit-test]
+description = "Runs mobile core unit tests for iteration; pass -Dtest-filter=substring. Use mobile-core-test for final C ABI coverage."
+dir = "packages/client_core"
+run = "zig build unit-test --release=safe"
+
 [tasks.mobile-core-contract]
 description = "Runs the mobile client core contract suite against a temporary headless daemon and verde-web on loopback (Linux)."
 dir = "packages/client_core"
