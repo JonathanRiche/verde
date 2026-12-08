@@ -1647,7 +1647,7 @@ test "a watched companion thread streams without re-sending the shared projectio
     try expect(stats.shared <= seconds + 2 and stats.pages > 3 * seconds);
 }
 
-test "timed Markdown stream reports loaded history cadence and exact final content" {
+test "loaded history keeps timed Markdown streaming cadence bounded with exact final content" {
     inline for (.{ false, true }) |watched| {
         var f = try Fixture.init();
         defer f.deinit();
@@ -1683,8 +1683,10 @@ test "timed Markdown stream reports loaded history cadence and exact final conte
         var stats = try playStream(&f, s, 20, null);
         try stats.print(f.a(), if (watched) "loaded companion rtt=40" else "loaded chat rtt=40");
         try eql(s.full, stats.final);
-        try expect(try StreamStats.pct(f.a(), stats.gaps.items, 95) <= 500);
-        try expect(try StreamStats.pct(f.a(), stats.lags.items, 95) <= 500);
+        try expect(try StreamStats.pct(f.a(), stats.gaps.items, 95) <= 100);
+        try expect(try StreamStats.pct(f.a(), stats.lags.items, 95) <= 140);
+        try expect(stats.first_visible_ms <= 20);
+        try expect(stats.final_visible_ms <= 140);
     }
 }
 
@@ -1794,7 +1796,7 @@ fn largeCost(f: *Fixture, count: usize, row_bytes: usize, tools: bool) !LargeCos
     return .{ .handle_ms = handle / n, .idle_ms = idle / n, .query_ms = query_ms, .query_bytes = view.len, .live_ms = live_ms, .live_bytes = live.len, .view_bytes = view_bytes, .pace_ms = t.retry_at - t.tail_sent_ms };
 }
 
-test "live reply cost on large transcripts stays bounded: small live view, paced by size" {
+test "live reply cost on large transcripts stays bounded: small live view, bounded pace" {
     // A short chat, then ~9 MB and ~11 MB of loaded rows (a `thread:` view is capped near 12 MB).
     inline for (.{ .{ 40, 1400, false }, .{ 1000, 1400, true }, .{ 1000, 3800, true } }) |shape| {
         var f = try Fixture.init();
@@ -1803,7 +1805,7 @@ test "live reply cost on large transcripts stays bounded: small live view, paced
         if (print_stream_bench) std.debug.print("stream-bench cost rows={d} body_bytes={d}: page_handle_ms={d:.2} timer_handle_ms={d:.2} thread_query_ms={d:.2} thread_query_bytes={d} live_query_ms={d:.2} live_query_bytes={d} pace_ms={d}\n", .{ f.host.state.chat.threads[0].rows.len, c.view_bytes, c.handle_ms, c.idle_ms, c.query_ms, c.query_bytes, c.live_ms, c.live_bytes, c.pace_ms });
         // The streamed page re-sends the live rows only, and pages space out with size.
         try expect(c.live_bytes < 64 * 1024);
-        try expect(c.pace_ms == @max(50, @as(i64, @intCast(c.view_bytes / 25_000))));
+        try expect(c.pace_ms == @min(100, @max(50, @as(i64, @intCast(c.view_bytes / 25_000)))));
     }
 }
 

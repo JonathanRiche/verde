@@ -328,10 +328,12 @@ fn tail(tx: *h.Transaction, i: usize) E!void {
 /// a few deltas per page rather than a request (and a core transaction) per token. A page with nothing new (an expired park, or a daemon that does not park) keeps
 /// the idle pause, so an idle turn never spins. `pump` sends the tail once due.
 const TAIL_PACE_MS: i64 = 50;
+const TAIL_MAX_PACE_MS: i64 = 100;
 const TAIL_IDLE_MS: i64 = 160;
 /// Every core event deep-copies the loaded transcripts (about 1 ms per MB on a desktop, several
 /// on a phone), so long chats space their pages out: 1 ms of pace per 25 KB loaded (40 ms/MB)
-/// keeps that copy to a small, size-independent share of a phone core while text streams.
+/// gives large state copies some headroom. Bound that budget: an uncapped history-based pause
+/// reached 335–448 ms on real transcript sizes and exposed each page as a large text burst.
 const TAIL_PACE_BYTES_PER_MS: usize = 25_000;
 fn paceTail(tx: *h.Transaction, i: usize, progressed: bool) void {
     var loaded: usize = 0;
@@ -339,7 +341,7 @@ fn paceTail(tx: *h.Transaction, i: usize, progressed: bool) void {
         loaded += r.body.len;
         if (r.tool) |tool| loaded += (if (tool.input) |v| v.len else 0) + (if (tool.output) |v| v.len else 0);
     };
-    const pace = @max(TAIL_PACE_MS, @as(i64, @intCast(loaded / TAIL_PACE_BYTES_PER_MS)));
+    const pace = @min(TAIL_MAX_PACE_MS, @max(TAIL_PACE_MS, @as(i64, @intCast(loaded / TAIL_PACE_BYTES_PER_MS))));
     const t = &tx.state.chat.threads[i];
     t.retry_at = if (progressed) t.tail_sent_ms + pace else (tx.state.now_ms orelse 0) + TAIL_IDLE_MS;
 }
