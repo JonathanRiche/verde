@@ -2197,18 +2197,18 @@ fn abortThreadSend(self: anytype, thread: *ChatThread) void {
     self.setSidebarNotice(if (send_state.local_command) "Stopping command..." else providerNoticeFmt(&notice_buf, thread.provider, "Stopping {s} reply...", "Stopping provider reply..."));
 }
 
+/// Providers whose local harness supports mid-turn steering (`chat.turn.steer`).
+pub fn providerSupportsSteer(provider: Provider) bool {
+    return switch (provider) {
+        .codex, .claude, .pi, .fx, .antigravity => true,
+        .opencode, .cursor, .grok, .muse, .custom_acp => false,
+    };
+}
+
 pub fn queueOrSteerDraftDuringSend(self: anytype) void {
     if (self.project_controller.projects.items.len == 0) return;
     const thread = self.currentThreadMutable();
-    const kind: FollowupKind = switch (thread.provider) {
-        .codex, .claude, .pi, .fx => .steer,
-        .opencode => .queue,
-        .cursor => .queue,
-        .antigravity => .queue,
-        .grok => .queue,
-        .muse => .queue,
-        .custom_acp => .queue,
-    };
+    const kind: FollowupKind = if (providerSupportsSteer(thread.provider)) .steer else .queue;
     self.storeDraftDuringSend(kind);
 }
 
@@ -2224,10 +2224,7 @@ pub fn storeThreadFollowupPrompt(self: anytype, project_index: usize, thread_ind
     if (thread.isSendAcceptancePending()) return false;
     if (std.mem.trim(u8, prompt, &std.ascii.whitespace).len == 0) return false;
 
-    const kind: FollowupKind = switch (thread.provider) {
-        .codex, .claude, .pi, .fx => .steer,
-        .opencode, .cursor, .antigravity, .grok, .muse, .custom_acp => .queue,
-    };
+    const kind: FollowupKind = if (providerSupportsSteer(thread.provider)) .steer else .queue;
     const send_state = thread.send_state;
     send_state.mutex.lock();
     defer send_state.mutex.unlock();
@@ -2380,10 +2377,14 @@ pub fn storeDraftDuringSend(self: anytype, kind: FollowupKind) void {
     self.resetComposerInputWidget();
     self.setSidebarNotice(switch (kind) {
         .queue => "Queued. Sends after the current reply.",
-        .steer => if (thread.provider == .claude)
-            "Steer queued. Waiting for Claude to accept it."
-        else
-            "Steer queued. Waiting for Codex to accept it.",
+        .steer => switch (thread.provider) {
+            .claude => "Steer queued. Waiting for Claude to accept it.",
+            .codex => "Steer queued. Waiting for Codex to accept it.",
+            .pi => "Steer queued. Waiting for Pi to accept it.",
+            .fx => "Steer queued. Waiting for FX to accept it.",
+            .antigravity => "Steer queued. Waiting for Antigravity to accept it.",
+            else => "Steer queued. Waiting for the agent to accept it.",
+        },
     });
 }
 
@@ -2440,18 +2441,10 @@ pub fn pendingFollowupHint(self: anytype) ?[:0]const u8 {
     if (self.project_controller.projects.items.len == 0) return null;
     const thread = self.currentThread();
     if (!thread.isSendPending()) return null;
-    return switch (thread.provider) {
-        .codex => "Enter to queue \u{00B7} Tab to steer",
-        .opencode => "Tab to queue",
-        .claude => "Enter to queue \u{00B7} Tab to steer",
-        .cursor => "Tab to queue",
-        .pi => "Enter to queue \u{00B7} Tab to steer",
-        .fx => "Enter to queue \u{00B7} Tab to steer",
-        .antigravity => "Tab to queue",
-        .grok => "Tab to queue",
-        .muse => "Tab to queue",
-        .custom_acp => "Tab to queue",
-    };
+    return if (providerSupportsSteer(thread.provider))
+        "Enter to steer \u{00B7} Tab to queue"
+    else
+        "Enter to queue";
 }
 
 pub fn interruptThreadViaHarness(
@@ -8705,7 +8698,7 @@ pub fn issuePendingProviderSteer(
     thread: *ChatThread,
 ) void {
     const provider = thread.provider;
-    if (provider != .codex and provider != .claude) return;
+    if (!providerSupportsSteer(provider)) return;
     if (threadUsesRemoteRuntime(thread)) {
         const remote_send_state = thread.send_state;
         remote_send_state.mutex.lock();
@@ -8743,13 +8736,13 @@ pub fn issuePendingProviderSteer(
         if (pending_thread_id) |resolved_thread_id| {
             const resolved_turn_id: ?[]const u8 = switch (provider) {
                 .codex => send_state.active_turn_id,
-                .claude, .pi, .fx => if (send_state.active_turn_id) |active| active else "",
-                .opencode, .cursor, .antigravity, .grok, .muse, .custom_acp => null,
+                .claude, .pi, .fx, .antigravity => if (send_state.active_turn_id) |active| active else "",
+                .opencode, .cursor, .grok, .muse, .custom_acp => null,
             };
             if (resolved_turn_id) |active_turn_id| {
                 thread_id = self.allocator.dupe(u8, resolved_thread_id) catch null;
                 turn_id = self.allocator.dupe(u8, active_turn_id) catch null;
-                if ((provider == .codex or provider == .claude) and send_state.daemon_owned) {
+                if (providerSupportsSteer(provider) and send_state.daemon_owned) {
                     if (send_state.daemon_turn_id) |daemon_id| {
                         daemon_turn_id = self.allocator.dupe(u8, daemon_id) catch null;
                     }
@@ -8760,7 +8753,7 @@ pub fn issuePendingProviderSteer(
                     &images,
                     send_state.pending_followup.?.images.items,
                 ) catch {};
-                const daemon_identity_ready = (provider != .codex and provider != .claude) or !send_state.daemon_owned or daemon_turn_id != null;
+                const daemon_identity_ready = !providerSupportsSteer(provider) or !send_state.daemon_owned or daemon_turn_id != null;
                 send_state.pending_followup_signal_sent = thread_id != null and turn_id != null and prompt != null and daemon_identity_ready and
                     images.items.len == send_state.pending_followup.?.images.items.len;
                 if (!send_state.pending_followup_signal_sent) {
@@ -8801,9 +8794,9 @@ pub fn issuePendingProviderSteer(
     defer self.allocator.free(owned_prompt);
     defer if (daemon_turn_id) |owned_daemon_turn_id| self.allocator.free(owned_daemon_turn_id);
 
-    // Daemon-owned Codex and Claude turns must steer through their owner. This
-    // keeps the GUI from opening a second provider client for the same turn.
-    const daemon_steer = (provider == .codex or provider == .claude) and daemon_turn_id != null;
+    // Daemon-owned turns steer through their owner. This keeps the GUI from
+    // opening a second provider client for the same turn.
+    const daemon_steer = providerSupportsSteer(provider) and daemon_turn_id != null;
     const steer_id = if (daemon_steer)
         std.fmt.allocPrint(self.allocator, "gui-steer:{s}:{d}", .{ daemon_turn_id.?, unixTimestampMs() }) catch null
     else
@@ -8830,6 +8823,8 @@ pub fn issuePendingProviderSteer(
                 self.markDirty();
                 self.setSidebarNotice(if (provider == .claude)
                     "Claude was already finishing this turn, so your message will send next."
+                else if (provider == .antigravity)
+                    "Antigravity was already finishing this turn, so your message will send next."
                 else
                     "Codex was already finishing this turn, so your message will send next.");
                 return;
@@ -8844,6 +8839,8 @@ pub fn issuePendingProviderSteer(
         }
         self.setSidebarNotice(if (provider == .claude)
             "Claude could not steer this turn. The message was restored to the composer."
+        else if (provider == .antigravity)
+            "Antigravity could not steer this turn. The message was restored to the composer."
         else if (provider == .fx)
             (if (images.items.len > 0)
                 "FX steering accepts text only. The message was restored to the composer."
@@ -8898,6 +8895,8 @@ pub fn issuePendingProviderSteer(
     }
     self.setSidebarNotice(if (provider == .claude)
         "Claude steer sent. Waiting for the current turn to update."
+    else if (provider == .antigravity)
+        "Antigravity steer sent. Waiting for the current turn to update."
     else
         "Codex steer sent. Waiting for the current turn to update.");
 }
@@ -8958,6 +8957,19 @@ test "late steer becomes the next turn instead of restoring the draft" {
     try std.testing.expect(!pendingProviderSteerCanSignal(thread.send_state));
 }
 
+test "providerSupportsSteer matches steer-capable harnesses" {
+    try std.testing.expect(providerSupportsSteer(.codex));
+    try std.testing.expect(providerSupportsSteer(.claude));
+    try std.testing.expect(providerSupportsSteer(.pi));
+    try std.testing.expect(providerSupportsSteer(.fx));
+    try std.testing.expect(providerSupportsSteer(.antigravity));
+    try std.testing.expect(!providerSupportsSteer(.opencode));
+    try std.testing.expect(!providerSupportsSteer(.cursor));
+    try std.testing.expect(!providerSupportsSteer(.grok));
+    try std.testing.expect(!providerSupportsSteer(.muse));
+    try std.testing.expect(!providerSupportsSteer(.custom_acp));
+}
+
 pub fn dispatchPendingFollowup(self: anytype, project_index: usize, thread_index: usize, thread: *ChatThread) void {
     const send_state = thread.send_state;
     send_state.mutex.lock();
@@ -8972,7 +8984,14 @@ pub fn dispatchPendingFollowup(self: anytype, project_index: usize, thread_index
     defer followup.deinit(self.allocator);
 
     if (followup.kind == .steer and followup.state == .sent_inline) {
-        self.setSidebarNotice(if (thread.provider == .claude) "Claude steer applied." else "Codex steer applied.");
+        self.setSidebarNotice(switch (thread.provider) {
+            .claude => "Claude steer applied.",
+            .codex => "Codex steer applied.",
+            .pi => "Pi steer applied.",
+            .fx => "FX steer applied.",
+            .antigravity => "Antigravity steer applied.",
+            else => "Steer applied.",
+        });
         return;
     }
 

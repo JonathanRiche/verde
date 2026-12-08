@@ -3086,11 +3086,7 @@ fn paletteComposerPromptEvent(context: ?*anyopaque, event: palette.ComposerPromp
             // `@Name …` asks that companion (companion.ask), not this chat's agent.
             if (!state.hasActiveFileSearch() and composer_mentions.submitDraft(state) != .not_ask) return;
             if (state.currentThread().isSendPendingForUi()) {
-                if (state.currentThread().provider == .codex or state.currentThread().provider == .claude) {
-                    state.queueDraftDuringSend();
-                } else {
-                    state.setSidebarNotice("This thread is still running. Press Tab to queue a follow-up.");
-                }
+                state.queueOrSteerDraftDuringSend();
                 return;
             }
             if (state.acceptPrimaryFileSearchResult()) return;
@@ -3182,9 +3178,10 @@ fn paletteComposerPromptEvent(context: ?*anyopaque, event: palette.ComposerPromp
             thread.access_mode = next;
             state.markDirty();
         },
-        .send_clicked => {
+        .stop_clicked => {
             if (state.currentThread().isSendPendingForUi()) state.abortCurrentThreadSend();
         },
+        .send_clicked => {},
         .focus_changed => |focused| {
             state.composer_controller.focused = focused;
             if (focused) {
@@ -3217,9 +3214,7 @@ fn companionComposerPromptEvent(context: ?*anyopaque, event: palette.ComposerPro
             if (state.companion_controller.orders_mode) return state.finishCompanionOrders(text);
             submitCompanionPrompt(state, text);
         },
-        .send_clicked => {
-            if (state.companion_controller.rename_mode) return state.finishCompanionRename(state.companion_composer.text());
-            if (state.companion_controller.orders_mode) return state.finishCompanionOrders(state.companion_composer.text());
+        .stop_clicked => {
             const location = state.activeCompanionThreadLocation() orelse return;
             const project = &state.project_controller.projects.items[location.project_index];
             const thread = &project.threads.items[location.thread_index];
@@ -3227,6 +3222,10 @@ fn companionComposerPromptEvent(context: ?*anyopaque, event: palette.ComposerPro
                 const stopped = state.abortThreadByLocalId(project.id, thread.local_thread_id);
                 state.companion_controller.ui_error = if (stopped) null else "The companion's turn could not be stopped.";
             }
+        },
+        .send_clicked => {
+            if (state.companion_controller.rename_mode) return state.finishCompanionRename(state.companion_composer.text());
+            if (state.companion_controller.orders_mode) return state.finishCompanionOrders(state.companion_composer.text());
         },
         // The composer's model pill is the companion's brain picker.
         .model_clicked => {
@@ -14858,7 +14857,11 @@ pub const AppState = struct {
         var model_buf: [128]u8 = undefined;
         self.companion_composer.setModelLabel(self.allocator, companion_ui.modelLabel(self, &model_buf)) catch {};
         const pending = if (thread) |value| value.isSendPendingForUi() else false;
-        self.companion_composer.setSendState(if (!rename and pending) .stop else .send);
+        const show_stop = !rename and pending;
+        const has_draft = std.mem.trim(u8, self.companion_composer.text(), &std.ascii.whitespace).len > 0;
+        self.companion_composer.setShowStopButton(show_stop);
+        self.companion_composer.setSendState(if (show_stop and !has_draft) .disabled else .send);
+        self.companion_composer.setStopPulseFactor(if (show_stop) theme.activityPulse(profiler.nowNs()) else 1.0);
         var placeholder_buffer: [128]u8 = undefined;
         const placeholder = if (self.companion_controller.orders_mode)
             "Standing orders, e.g. \"Run tests before calling work done. Never push to main.\""
@@ -15732,7 +15735,9 @@ pub const AppState = struct {
         self.composer_controller.composer.setShowReasoningToggle(true);
         self.composer_controller.composer.model_index = self.composerModelIndex(thread.provider, thread.model_ref);
         const send_pending = thread.isSendPendingForUi();
-        self.composer_controller.composer.setSendState(if (send_pending) .stop else .send);
+        const has_draft = std.mem.trim(u8, thread.currentDraft(), &std.ascii.whitespace).len > 0 or thread.draftImageCount() > 0;
+        self.composer_controller.composer.setShowStopButton(send_pending);
+        self.composer_controller.composer.setSendState(if (send_pending and !has_draft) .disabled else .send);
         self.composer_controller.composer.setStopPulseFactor(if (send_pending) theme.activityPulse(profiler.nowNs()) else 1.0);
         // Always resync: an unlisted model ref has no index but must still
         // replace the previous thread's label with its own raw ref.
@@ -17676,10 +17681,10 @@ pub const AppState = struct {
         self.composer_controller.composer.focused = true;
         self.composer_controller.focused = true;
         self.markDirty();
-        self.setSidebarNotice(if (thread.provider == .codex or thread.provider == .claude)
-            "Editing follow-up. Press Enter to queue it, or Tab to steer."
+        self.setSidebarNotice(if (chat_controller.providerSupportsSteer(thread.provider))
+            "Editing follow-up. Press Enter to steer, or Tab to queue."
         else
-            "Editing queued message. Press Tab to queue it again.");
+            "Editing queued message. Press Enter to queue it again.");
     }
 
     pub fn handleComposerDraftImageClearMouseButton(self: *AppState, x: f32, y: f32, down: bool) bool {

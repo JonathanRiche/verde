@@ -154,6 +154,7 @@ pub const ComposerPromptPart = enum {
     reasoning,
     fast,
     access,
+    stop,
     send,
 };
 
@@ -298,6 +299,7 @@ pub const ComposerPromptEvent = union(enum) {
     reasoning_changed: usize,
     fast_changed: bool,
     access_changed: bool,
+    stop_clicked,
     send_clicked,
     focus_changed: bool,
 };
@@ -372,6 +374,7 @@ pub fn ComposerPrompt(comptime config: ComposerPromptConfig) type {
         reasoning_icon_slot_count: usize = 0,
         fast_enabled: bool = false,
         access_enabled: bool = false,
+        show_stop_button: bool = false,
         send_state: ComposerPromptSendState = .send,
         stop_pulse_factor: f32 = 1.0,
         undo_stack: std.ArrayList(EditSnapshot) = .empty,
@@ -716,6 +719,12 @@ pub fn ComposerPrompt(comptime config: ComposerPromptConfig) type {
             self.send_state = state;
         }
 
+        /// Shows a separate pulsing stop button beside the send arrow so a
+        /// running turn can be stopped or steered/queued independently.
+        pub fn setShowStopButton(self: *Component, show: bool) void {
+            self.show_stop_button = show;
+        }
+
         /// Sets the host-driven 0..1 breathing emphasis for the stop control.
         pub fn setStopPulseFactor(self: *Component, factor: f32) void {
             self.stop_pulse_factor = @max(0.0, @min(factor, 1.0));
@@ -816,6 +825,7 @@ pub fn ComposerPrompt(comptime config: ComposerPromptConfig) type {
         pub fn hitTest(self: *const Component, point: draw.Vec2) ?ComposerPromptPart {
             const geometry = self.toolbarGeometry();
             if (geometry.send.contains(point)) return .send;
+            if (self.show_stop_button and geometry.stop.w > 0.0 and geometry.stop.contains(point)) return .stop;
             if (self.show_directory_toggle and geometry.directory.w > 0.0 and geometry.directory.contains(point)) return .directory;
             if (geometry.runtime.w > 0.0 and geometry.runtime.contains(point)) return .runtime;
             if (geometry.model.contains(point)) return .model;
@@ -879,6 +889,10 @@ pub fn ComposerPrompt(comptime config: ComposerPromptConfig) type {
 
         pub fn sendButtonRect(self: *const Component) draw.Rect {
             return self.toolbarGeometry().send;
+        }
+
+        pub fn stopButtonRect(self: *const Component) draw.Rect {
+            return self.toolbarGeometry().stop;
         }
 
         pub fn modelRect(self: *const Component) draw.Rect {
@@ -979,6 +993,21 @@ pub fn ComposerPrompt(comptime config: ComposerPromptConfig) type {
             }
             if (self.show_access_toggle) {
                 try self.renderPill(allocator, batch, true, &.{}, geometry.access, config.access_icon, self.accessLabel(), "", self.hovered_part == .access or self.access_enabled);
+            }
+
+            if (self.show_stop_button and geometry.stop.w > 0.0) {
+                const stop_panel_color: draw.Color = blk: {
+                    if (self.hovered_part == .stop) break :blk self.style.stop_button_hover_color;
+                    const alpha = 0.76 + self.stop_pulse_factor * 0.24;
+                    break :blk draw.Color{
+                        .r = self.style.stop_button_color.r,
+                        .g = self.style.stop_button_color.g,
+                        .b = self.style.stop_button_color.b,
+                        .a = self.style.stop_button_color.a * alpha,
+                    };
+                };
+                try batch.panel(allocator, geometry.stop, stop_panel_color, null, geometry.stop.h * 0.5, 0.0);
+                try renderStopSquare(allocator, batch, geometry.stop, self.style.stop_foreground_color, if (self.hovered_part == .stop) 1.0 else self.stop_pulse_factor);
             }
 
             const send_disabled = self.send_state == .disabled or self.send_state == .pending;
@@ -1423,6 +1452,7 @@ pub fn ComposerPrompt(comptime config: ComposerPromptConfig) type {
                         self.access_enabled = !self.access_enabled;
                         self.emit(.{ .access_changed = self.access_enabled });
                     },
+                    .stop => self.emit(.stop_clicked),
                     .send => {
                         if (self.send_state != .disabled and self.send_state != .pending) {
                             self.emit(.send_clicked);
@@ -1995,6 +2025,7 @@ pub fn ComposerPrompt(comptime config: ComposerPromptConfig) type {
             reasoning: draw.Rect,
             fast: draw.Rect,
             access: draw.Rect,
+            stop: draw.Rect,
             send: draw.Rect,
         } {
             const toolbar = self.toolbarRect();
@@ -2007,8 +2038,18 @@ pub fn ComposerPrompt(comptime config: ComposerPromptConfig) type {
                 .w = send_size,
                 .h = send_size,
             });
-            // Extra air before the send control so the rightmost pill is not visually glued to the button.
-            const max_x = send.x - self.scaled(config.control_gap) * 2.0;
+            const stop: draw.Rect = if (self.show_stop_button)
+                snapRect(.{
+                    .x = send.x - self.scaled(config.control_gap) - send_size,
+                    .y = send.y,
+                    .w = send_size,
+                    .h = send_size,
+                })
+            else
+                .{ .x = send.x, .y = send.y, .w = 0.0, .h = 0.0 };
+            // Extra air before the rightmost action control so the rightmost pill is not visually glued to the button.
+            const action_left = if (self.show_stop_button) stop.x else send.x;
+            const max_x = action_left - self.scaled(config.control_gap) * 2.0;
             const avail_total = @max(max_x - toolbar.x, 0.0);
 
             // The directory pill sits ahead of the shared four-pill budget: it
@@ -2111,6 +2152,7 @@ pub fn ComposerPrompt(comptime config: ComposerPromptConfig) type {
                 .reasoning = reasoning,
                 .fast = fast,
                 .access = access,
+                .stop = stop,
                 .send = send,
             };
         }
@@ -2220,4 +2262,43 @@ test "composer prompt preferred height grows with wrapped text from a line floor
     try prompt.setText(std.testing.allocator, "one\ntwo\nthree\nfour");
     try std.testing.expectEqual(empty_h + 2.0 * 18.0, prompt.preferredHeight(2.0, 0.0));
     try std.testing.expectEqual(empty_h + 2.0 * 18.0 + 5.0, prompt.preferredHeight(2.0, 5.0));
+}
+
+test "composer prompt stop button sits beside send arrow and emits distinct events" {
+    const Prompt = ComposerPrompt(.{ .x = 0, .y = 0, .width = 420, .height = 120 });
+    const Recorder = struct {
+        stop_clicks: usize = 0,
+        send_clicks: usize = 0,
+        submits: usize = 0,
+        fn onEvent(context: ?*anyopaque, event: ComposerPromptEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            switch (event) {
+                .stop_clicked => self.stop_clicks += 1,
+                .send_clicked => self.send_clicks += 1,
+                .submitted => self.submits += 1,
+                else => {},
+            }
+        }
+    };
+    var recorder: Recorder = .{};
+    var prompt = Prompt.init();
+    defer prompt.deinit(std.testing.allocator);
+    prompt.setCallbacks(.{ .context = &recorder, .on_event = Recorder.onEvent });
+    prompt.setShowStopButton(true);
+    prompt.setSendState(.send);
+
+    const stop_rect = prompt.stopButtonRect();
+    const send_rect = prompt.sendButtonRect();
+    try std.testing.expect(stop_rect.w > 0.0);
+    try std.testing.expect(stop_rect.x + stop_rect.w < send_rect.x);
+    try std.testing.expectEqual(ComposerPromptPart.stop, prompt.hitTest(.{ .x = stop_rect.x + stop_rect.w * 0.5, .y = stop_rect.y + stop_rect.h * 0.5 }).?);
+    try std.testing.expectEqual(ComposerPromptPart.send, prompt.hitTest(.{ .x = send_rect.x + send_rect.w * 0.5, .y = send_rect.y + send_rect.h * 0.5 }).?);
+
+    try std.testing.expect(try prompt.handleInput(std.testing.allocator, .{ .mouse_down = .{ .x = stop_rect.x + stop_rect.w * 0.5, .y = stop_rect.y + stop_rect.h * 0.5 } }));
+    try std.testing.expectEqual(@as(usize, 1), recorder.stop_clicks);
+    try std.testing.expectEqual(@as(usize, 0), recorder.submits);
+
+    try std.testing.expect(try prompt.handleInput(std.testing.allocator, .{ .mouse_down = .{ .x = send_rect.x + send_rect.w * 0.5, .y = send_rect.y + send_rect.h * 0.5 } }));
+    try std.testing.expectEqual(@as(usize, 1), recorder.send_clicks);
+    try std.testing.expectEqual(@as(usize, 1), recorder.submits);
 }

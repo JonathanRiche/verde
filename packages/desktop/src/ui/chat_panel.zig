@@ -13471,7 +13471,7 @@ fn renderComposerShortcutHints(state: *app_state.AppState, directory_rect: palet
         renderComposerSelectorTooltip(state, model_rect, "Choose model", keybinds.formatFirstKeybind(&shortcut_buf, config.chat_model_picker));
     } else if (state.composer_controller.composer.showReasoningToggle() and run_rect.contains(point)) {
         renderComposerSelectorTooltip(state, run_rect, "Run settings", keybinds.formatFirstKeybind(&shortcut_buf, config.chat_run_config));
-    } else if (state.hasPendingStream() and state.composer_controller.composer.sendButtonRect().contains(point)) {
+    } else if (state.hasPendingStream() and (if (state.composer_controller.composer.show_stop_button) state.composer_controller.composer.stopButtonRect() else state.composer_controller.composer.sendButtonRect()).contains(point)) {
         renderStopButtonAgentsTooltip(state);
     }
 }
@@ -13484,7 +13484,10 @@ fn renderStopButtonAgentsTooltip(state: *app_state.AppState) void {
     if (!activity.waiting()) return;
     var buf: [96]u8 = undefined;
     const label = std.fmt.bufPrint(&buf, "Stop turn \u{00B7} {d} agent{s} running", .{ activity.active, if (activity.active == 1) "" else "s" }) catch return;
-    const target = state.composer_controller.composer.sendButtonRect();
+    const target = if (state.composer_controller.composer.show_stop_button)
+        state.composer_controller.composer.stopButtonRect()
+    else
+        state.composer_controller.composer.sendButtonRect();
     const font_size = theme.scaledUi(11.0);
     const text_w = app_state.paletteUiTextPrefixWidth(label, font_size, label.len);
     const pad_x = theme.scaledUi(7.0);

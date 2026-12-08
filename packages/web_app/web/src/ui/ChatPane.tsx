@@ -1519,9 +1519,26 @@ function Composer(props: { pane: LivePane; focused: boolean; embedded?: Embedded
     focusChatPrompt(field, store.compact(), store.composerFocusExplicit())
   })
 
+  const queueDraft = () => {
+    if (uploading() || store.sending()) return
+    persistDraft()
+    suggestions()?.close()
+    if (field) {
+      field.value = ''
+      setBlank(true)
+    }
+    void store.submitFollowup(props.pane, 'queue').then(syncFieldFromStore)
+  }
+
   const onKeyDown = (event: KeyboardEvent) => {
     if (composing()) return
     if (suggestions()?.keydown(event)) { event.stopPropagation(); return }
+    if (event.key === 'Tab' && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey &&
+        running() && (!blank() || attachments().length > 0)) {
+      event.preventDefault()
+      queueDraft()
+      return
+    }
     if (!composerEnterShouldSubmit(event, {
       compact: store.compact(),
       coarsePointer: window.matchMedia('(pointer: coarse)').matches,

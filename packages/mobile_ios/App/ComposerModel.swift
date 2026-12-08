@@ -48,7 +48,7 @@ enum FollowupKind: String, CaseIterable, Equatable {
 }
 
 /// Providers whose daemon bridge steers a running reply natively.
-private let nativeSteerProviders: Set<String> = ["codex", "claude", "pi", "fx"]
+private let nativeSteerProviders: Set<String> = ["codex", "claude", "pi", "fx", "antigravity"]
 
 /// Whether this build's core models carry the `interrupt` follow-up (true once regenerated).
 let followupInterruptAvailable = EventFollowupSubmitKind(rawValue: FollowupKind.interrupt.rawValue) != nil

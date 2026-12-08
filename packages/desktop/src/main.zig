@@ -3242,7 +3242,7 @@ fn handlePendingThreadFollowupShortcut(state: *AppState, event: *const palette.e
         return false;
     }
 
-    state.queueOrSteerDraftDuringSend();
+    state.queueDraftDuringSend();
     return true;
 }
 

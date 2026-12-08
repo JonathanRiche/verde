@@ -3,7 +3,7 @@ import { unwrapResult } from './live'
 import type { Attachment, FollowupKind, LivePane, PendingFollowup, RpcEnvelope } from './types'
 
 export function followupKind(provider?: string, harness = 'local_cli'): FollowupKind {
-  return harness === 'local_cli' && ['codex', 'claude', 'pi', 'fx'].includes(provider ?? '') ? 'steer' : 'queue'
+  return harness === 'local_cli' && ['codex', 'claude', 'pi', 'fx', 'antigravity'].includes(provider ?? '') ? 'steer' : 'queue'
 }
 
 export function followupKey(pane: LivePane): string {
@@ -17,7 +17,7 @@ export function followupHint(pending: PendingFollowup | null, kind: FollowupKind
   if (pending) return pending.state === 'fallback_next_turn'
     ? 'Steering unavailable. Queued for the next turn.'
     : 'Queued. Sends after the current reply.'
-  return kind === 'steer' ? 'Send to steer the current reply.' : 'Send to queue after the current reply.'
+  return kind === 'steer' ? 'Send to steer · Tab to queue.' : 'Send to queue after the current reply.'
 }
 
 // Only explicit pre-acceptance rejections can safely become a new turn.

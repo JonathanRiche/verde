@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { FOLLOWUP_CACHE_KEY, createFollowupApi, steerCanFallback, followupRpcError, FollowupRejectedError } from './followups'
+import { FOLLOWUP_CACHE_KEY, createFollowupApi, followupKind, steerCanFallback, followupRpcError, FollowupRejectedError } from './followups'
 
 const pane = { kind: 'chat', workspace_id: 'w', thread_id: 't', pane_id: 1 }
 const image = { path: '/tmp/image.png', mime: 'image/png' }
@@ -307,4 +307,13 @@ test('persisted follow-ups fail closed when their runtime or cwd route changes',
   route = 'local:runtime-a:primary'
   expect(await reloaded.retryFollowup(pane)).toBe(true)
   expect(reloaded.starts).toHaveLength(1)
+})
+
+test('followupKind defaults to steer for steer-capable harnesses and queue otherwise', () => {
+  for (const provider of ['codex', 'claude', 'pi', 'fx', 'antigravity']) {
+    expect(followupKind(provider)).toBe('steer')
+  }
+  for (const provider of ['opencode', 'cursor', 'grok', 'muse', 'custom_acp']) {
+    expect(followupKind(provider)).toBe('queue')
+  }
 })

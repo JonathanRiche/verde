@@ -101,7 +101,7 @@ internal fun composerAction(draft: String): ComposerAction {
 }
 
 /** Providers the daemon can steer natively mid-turn (`chat.turn.steer`). */
-internal val NATIVE_STEER_PROVIDERS = setOf("codex", "claude", "pi", "fx")
+internal val NATIVE_STEER_PROVIDERS = setOf("codex", "claude", "pi", "fx", "antigravity")
 
 /**
  * Default for a message sent while a turn runs: a native steer where the provider supports it
