@@ -2103,7 +2103,7 @@ pub const Dock = struct {
         return null;
     }
 
-    fn findPaneByIdConst(self: *const Dock, pane_id: u32) ?*const PaneLeaf {
+    pub fn findPaneByIdConst(self: *const Dock, pane_id: u32) ?*const PaneLeaf {
         for (self.tabs.items) |*tab| {
             if (findPaneLeafConst(tab.root, pane_id)) |leaf| return leaf;
         }
