@@ -20,7 +20,11 @@ pub const LEGACY_FILE_NAME = "companions.json";
 /// `HOME_WORKSPACE_ID`; the GUI may not import the daemon). It holds every
 /// companion's thread and is never offered as a scope choice.
 pub const HOME_WORKSPACE_ID = "verde-companions";
+pub const LOCAL_HOST_ID = "local";
+pub const DEFAULT_LOCAL_LABEL = "This device";
 pub const MAX_COMPANIONS: usize = 8;
+pub const MAX_REMOTE_HOSTS: usize = 8;
+pub const MAX_UNIFIED_COMPANIONS: usize = 16;
 pub const NAME_CAPACITY: usize = 32;
 pub const ORDERS_CAPACITY: usize = 1024;
 /// Workspaces an "Only selected" companion may reach.
@@ -270,9 +274,37 @@ pub const Companion = struct {
     /// The workspace that holds `thread_id` (the Companions workspace): the
     /// daemon's `workspace_id`, else resolved from the local projection.
     home_workspace_id: Ref = .{},
+    /// Stable host identity ("local" for this machine's daemon, or the remote
+    /// profile/host id). Combined with `id`, uniquely identifies a companion
+    /// even when two companions share an identical display name.
+    host_id: Text(ID_CAPACITY) = .{},
+    /// Verified canonical daemon `runtime_id` used to deduplicate repeated routes.
+    canonical_host_id: Text(ID_CAPACITY) = .{},
+    /// Remote runtime profile id for `RuntimeService.beginRpc`; empty when local.
+    profile_id: Text(ID_CAPACITY) = .{},
+    /// Human-readable home device label ("This device", "Lightning", "SLS").
+    host_label: Text(NAME_CAPACITY) = .{},
+    is_remote: bool = false,
+    host_online: bool = true,
 
     pub fn appearance(self: *const Companion) Appearance {
         return .{ .look = self.look, .shape = self.shape, .color = self.color };
+    }
+
+    pub fn isLocal(self: *const Companion) bool {
+        return !self.is_remote;
+    }
+
+    pub fn hostIdSlice(self: *const Companion) []const u8 {
+        return if (self.host_id.isEmpty()) LOCAL_HOST_ID else self.host_id.slice();
+    }
+
+    pub fn hostLabelSlice(self: *const Companion) []const u8 {
+        return if (self.host_label.isEmpty()) DEFAULT_LOCAL_LABEL else self.host_label.slice();
+    }
+
+    pub fn hasIdentity(self: *const Companion, host_id: []const u8, id: []const u8) bool {
+        return std.mem.eql(u8, self.hostIdSlice(), host_id) and self.id.eql(id);
     }
 
     pub fn scopeWorkspaceIds(self: *const Companion) []const Ref {
@@ -289,21 +321,127 @@ pub const Companion = struct {
     }
 };
 
-entries: [MAX_COMPANIONS]Companion = [_]Companion{.{}} ** MAX_COMPANIONS,
+/// Lightweight per-remote-host companion metadata (omits 5 KB local scope-id
+/// arrays and 1 KB orders so `Roster` stays compact and stack-safe).
+pub const RemoteCompanion = struct {
+    id: Text(ID_CAPACITY) = .{},
+    name: Name = .{},
+    look: Look = .cubby,
+    shape: Shape = .cube,
+    color: Color = .auto,
+    scope: Scope = .all,
+    autonomy: Autonomy = .steady,
+    setup_pending: bool = false,
+    thread_id: Ref = .{},
+    home_workspace_id: Ref = .{},
+    sort_index: i64 = 0,
+    lead: bool = false,
+    needs_you: u32 = 0,
+    routines_freely: bool = false,
+
+    fn fromWire(wire: *const WireCompanion) RemoteCompanion {
+        var out: RemoteCompanion = .{
+            .look = Look.parse(wire.look),
+            .shape = Shape.parse(wire.shape),
+            .color = Color.parse(wire.color),
+            .scope = Scope.parse(wire.scope),
+            .autonomy = Autonomy.parse(wire.autonomy),
+            .setup_pending = std.mem.eql(u8, wire.setup_state, "pending"),
+            .sort_index = wire.sort_index,
+            .lead = wire.lead,
+            .needs_you = clampCount(wire.needs_you),
+            .routines_freely = wire.routines_freely,
+        };
+        out.id.set(wire.id);
+        const name = cleanName(wire.name);
+        out.name.set(if (name.len > 0) name else out.look.label());
+        out.thread_id.set(wire.thread_id);
+        out.home_workspace_id.set(if (wire.workspace_id.len > 0) wire.workspace_id else HOME_WORKSPACE_ID);
+        return out;
+    }
+
+    fn toCompanion(self: *const RemoteCompanion, slot: *const RemoteHostSlot, canon: []const u8) Companion {
+        var entry: Companion = .{
+            .id = self.id,
+            .name = self.name,
+            .look = self.look,
+            .shape = self.shape,
+            .color = self.color,
+            .scope = self.scope,
+            .autonomy = self.autonomy,
+            .setup_pending = self.setup_pending,
+            .thread_id = self.thread_id,
+            .home_workspace_id = self.home_workspace_id,
+            .sort_index = self.sort_index,
+            .lead = self.lead,
+            .needs_you = self.needs_you,
+            .routines_freely = self.routines_freely,
+            .host_id = slot.host_id,
+            .profile_id = slot.profile_id,
+            .host_label = slot.host_label,
+            .is_remote = true,
+            .host_online = slot.online,
+        };
+        entry.canonical_host_id.set(canon);
+        return entry;
+    }
+};
+
+pub const RemoteHostSlot = struct {
+    host_id: Text(ID_CAPACITY) = .{},
+    canonical_runtime_id: Text(ID_CAPACITY) = .{},
+    profile_id: Text(ID_CAPACITY) = .{},
+    host_label: Text(NAME_CAPACITY) = .{},
+    online: bool = false,
+    revoked: bool = false,
+    loaded: bool = false,
+    loading: bool = false,
+    revision: i64 = 0,
+    active_id: Text(ID_CAPACITY) = .{},
+    entries: [MAX_COMPANIONS]RemoteCompanion = [_]RemoteCompanion{.{}} ** MAX_COMPANIONS,
+    count: usize = 0,
+
+    pub fn canonicalId(self: *const RemoteHostSlot) []const u8 {
+        return if (!self.canonical_runtime_id.isEmpty()) self.canonical_runtime_id.slice() else self.host_id.slice();
+    }
+};
+
+pub const SidebarAction = union(enum) {
+    open_empty_create,
+    open_loading,
+    direct_open: usize,
+    open_list,
+};
+
+/// Unified projected roster across local + authorized connected remote Verde daemons.
+entries: [MAX_UNIFIED_COMPANIONS]Companion = [_]Companion{.{}} ** MAX_UNIFIED_COMPANIONS,
 count: usize = 0,
 active_index: usize = 0,
-/// True once a `companion.list` result arrived. Until then the GUI never
-/// assumes the roster is empty.
+/// True once at least one authorized host's `companion.list` result arrived.
 loaded: bool = false,
-/// `companions_meta.revision` of the last applied list.
+/// Local daemon's `companions_meta.revision` of the last applied list.
 revision: i64 = 0,
 
+/// Local daemon backing slot (merged first in `rebuildUnified`).
+local_entries: [MAX_COMPANIONS]Companion = [_]Companion{.{}} ** MAX_COMPANIONS,
+local_count: usize = 0,
+local_active_id: Text(ID_CAPACITY) = .{},
+local_runtime_id: Text(ID_CAPACITY) = .{},
+local_label: Text(NAME_CAPACITY) = .{},
+local_loaded: bool = false,
+
+/// Connected/authorized remote daemon backing slots.
+remote_hosts: [MAX_REMOTE_HOSTS]RemoteHostSlot = [_]RemoteHostSlot{.{}} ** MAX_REMOTE_HOSTS,
+remote_host_count: usize = 0,
+
 pub fn init() Self {
-    return .{};
+    var self: Self = .{};
+    self.local_label.set(DEFAULT_LOCAL_LABEL);
+    return self;
 }
 
 pub fn items(self: *const Self) []const Companion {
-    return self.entries[0..@min(self.count, MAX_COMPANIONS)];
+    return self.entries[0..@min(self.count, MAX_UNIFIED_COMPANIONS)];
 }
 
 pub fn active(self: *Self) ?*Companion {
@@ -318,10 +456,62 @@ pub fn activeConst(self: *const Self) ?*const Companion {
 }
 
 pub fn isFull(self: *const Self) bool {
-    return self.count >= MAX_COMPANIONS;
+    return self.local_count >= MAX_COMPANIONS;
+}
+
+pub fn accessibleCount(self: *const Self) usize {
+    var total: usize = 0;
+    for (self.items()) |*entry| {
+        if (entry.host_online) total += 1;
+    }
+    return total;
+}
+
+pub fn anyHostLoading(self: *const Self) bool {
+    if (!self.local_loaded) return true;
+    for (self.remote_hosts[0..@min(self.remote_host_count, MAX_REMOTE_HOSTS)]) |*slot| {
+        if (!slot.revoked and slot.loading and !slot.loaded) return true;
+    }
+    return false;
+}
+
+pub fn multiHost(self: *const Self) bool {
+    var first_host: ?[]const u8 = null;
+    for (self.items()) |*entry| {
+        const host = if (!entry.canonical_host_id.isEmpty()) entry.canonical_host_id.slice() else entry.hostIdSlice();
+        if (first_host) |prev| {
+            if (!std.mem.eql(u8, prev, host)) return true;
+        } else {
+            first_host = host;
+        }
+    }
+    return false;
+}
+
+/// Sidebar companion entry rule (counts companions, not devices):
+/// - 2+ companions anywhere (including same host): one unified selectable list
+/// - 1 accessible companion across hosts: direct open on its authoritative home
+/// - 1 offline companion: unified list showing offline state (never wrong-host create)
+/// - 0 companions while any authorized host is loading: loading state
+/// - 0 companions settled: existing empty/create flow
+pub fn sidebarAction(self: *const Self) SidebarAction {
+    if (self.count >= 2) return .open_list;
+    if (self.count == 1) {
+        return if (self.entries[0].host_online) .{ .direct_open = 0 } else .open_list;
+    }
+    return if (self.anyHostLoading()) .open_loading else .open_empty_create;
+}
+
+pub fn indexForIdentity(self: *const Self, host_id: []const u8, id: []const u8) ?usize {
+    for (self.items(), 0..) |*entry, index| {
+        if (entry.hasIdentity(host_id, id)) return index;
+    }
+    return null;
 }
 
 pub fn indexForId(self: *const Self, id: []const u8) ?usize {
+    // Prefer local companion first when unqualified, then any remote match.
+    for (self.items(), 0..) |*entry, index| if (entry.isLocal() and entry.id.eql(id)) return index;
     for (self.items(), 0..) |*entry, index| if (entry.id.eql(id)) return index;
     return null;
 }
@@ -329,9 +519,33 @@ pub fn indexForId(self: *const Self, id: []const u8) ?usize {
 /// Index of the companion that owns this thread, if any.
 pub fn indexForThread(self: *const Self, workspace_id: []const u8, thread_id: []const u8) ?usize {
     for (self.items(), 0..) |*entry, index| {
+        if (entry.isLocal() and entry.hasThread(workspace_id, thread_id)) return index;
+    }
+    for (self.items(), 0..) |*entry, index| {
         if (entry.hasThread(workspace_id, thread_id)) return index;
     }
     return null;
+}
+
+pub fn indexForHostThread(self: *const Self, host_id: []const u8, workspace_id: []const u8, thread_id: []const u8) ?usize {
+    for (self.items(), 0..) |*entry, index| {
+        if (std.mem.eql(u8, entry.hostIdSlice(), host_id) and entry.hasThread(workspace_id, thread_id)) return index;
+    }
+    return null;
+}
+
+pub fn setLocalIdentity(self: *Self, runtime_id: []const u8, label: []const u8) void {
+    var changed = false;
+    if (runtime_id.len > 0 and !self.local_runtime_id.eql(runtime_id)) {
+        self.local_runtime_id.set(runtime_id);
+        changed = true;
+    }
+    const clean_label = if (label.len > 0) label else DEFAULT_LOCAL_LABEL;
+    if (!self.local_label.eql(clean_label)) {
+        self.local_label.set(clean_label);
+        changed = true;
+    }
+    if (changed) self.rebuildUnified();
 }
 
 /// Optimistic local pick; the caller also sends `companion.set_active`.
@@ -348,10 +562,16 @@ pub fn cycleTarget(self: *const Self, forward: bool) ?usize {
     return if (forward) (current + 1) % self.count else (current + self.count - 1) % self.count;
 }
 
-/// Case-insensitive, like the daemon's uniqueness check.
+/// Case-insensitive uniqueness check within the same home daemon (different
+/// daemons may legitimately have identically named companions).
 pub fn nameTaken(self: *const Self, name: []const u8, skip_index: ?usize) bool {
+    const target_host: []const u8 = if (skip_index) |idx|
+        (if (idx < self.count) self.entries[idx].hostIdSlice() else LOCAL_HOST_ID)
+    else
+        LOCAL_HOST_ID;
     for (self.items(), 0..) |*entry, index| {
         if (skip_index != null and skip_index.? == index) continue;
+        if (!std.mem.eql(u8, entry.hostIdSlice(), target_host)) continue;
         if (std.ascii.eqlIgnoreCase(entry.name.slice(), name)) return true;
     }
     return false;
@@ -397,27 +617,250 @@ const WireList = struct {
     companions: []const WireCompanion = &.{},
 };
 
-/// Replaces the roster with a `companion.list` result object. GUI-only
-/// fields (the resolved home workspace) carry over by id and thread.
+/// Replaces the local host's roster with a `companion.list` result object and
+/// rebuilds the unified multi-host projection. GUI-only fields (the resolved
+/// home workspace) carry over by id and thread.
 pub fn applyList(self: *Self, allocator: std.mem.Allocator, result_json: []const u8) !void {
     const parsed = try std.json.parseFromSlice(WireList, allocator, result_json, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
-    var next: Self = .{ .loaded = true, .revision = parsed.value.revision };
+    var next_entries: [MAX_COMPANIONS]Companion = [_]Companion{.{}} ** MAX_COMPANIONS;
+    var next_count: usize = 0;
     for (parsed.value.companions) |*wire| {
-        if (next.count >= MAX_COMPANIONS) break;
+        if (next_count >= MAX_COMPANIONS) break;
         if (wire.id.len == 0) continue;
         var entry = companionFromWire(wire);
         if (wire.workspace_id.len > 0) {
             entry.home_workspace_id.set(wire.workspace_id);
-        } else if (self.indexForId(wire.id)) |previous| {
-            const old = &self.entries[previous];
-            if (old.thread_id.eql(entry.thread_id.slice())) entry.home_workspace_id = old.home_workspace_id;
+        } else {
+            for (self.local_entries[0..@min(self.local_count, MAX_COMPANIONS)]) |*old| {
+                if (old.id.eql(wire.id) and old.thread_id.eql(entry.thread_id.slice())) {
+                    entry.home_workspace_id = old.home_workspace_id;
+                    break;
+                }
+            }
+            if (entry.home_workspace_id.isEmpty()) {
+                if (self.indexForIdentity(LOCAL_HOST_ID, wire.id)) |previous| {
+                    const old = &self.entries[previous];
+                    if (old.thread_id.eql(entry.thread_id.slice())) entry.home_workspace_id = old.home_workspace_id;
+                }
+            }
         }
-        if (std.mem.eql(u8, wire.id, parsed.value.active_id)) next.active_index = next.count;
-        next.entries[next.count] = entry;
-        next.count += 1;
+        next_entries[next_count] = entry;
+        next_count += 1;
     }
-    self.* = next;
+    self.local_entries = next_entries;
+    self.local_count = next_count;
+    self.local_loaded = true;
+    self.revision = parsed.value.revision;
+    self.local_active_id.set(parsed.value.active_id);
+    if (self.local_label.isEmpty()) self.local_label.set(DEFAULT_LOCAL_LABEL);
+    // Keep legacy local active_id selection when no remote companion is currently active.
+    const preserve_remote = if (self.activeConst()) |cur| cur.is_remote else false;
+    self.rebuildUnified();
+    if (!preserve_remote and parsed.value.active_id.len > 0) {
+        if (self.indexForIdentity(LOCAL_HOST_ID, parsed.value.active_id)) |idx| {
+            self.active_index = idx;
+        }
+    }
+}
+
+/// Applies a connected remote daemon's `companion.list` result and rebuilds the
+/// unified roster. Keeps companion data on its authoritative home daemon.
+pub fn applyRemoteHostList(
+    self: *Self,
+    allocator: std.mem.Allocator,
+    profile_id: []const u8,
+    runtime_id: []const u8,
+    host_label: []const u8,
+    online: bool,
+    result_json: []const u8,
+) !void {
+    if (profile_id.len == 0) return;
+    const parsed = try std.json.parseFromSlice(WireList, allocator, result_json, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    const slot = self.ensureRemoteSlot(profile_id) orelse return;
+    slot.host_id.set(profile_id);
+    slot.profile_id.set(profile_id);
+    slot.canonical_runtime_id.set(if (runtime_id.len > 0) runtime_id else profile_id);
+    slot.host_label.set(if (host_label.len > 0) host_label else profile_id);
+    slot.online = online;
+    slot.revoked = false;
+    slot.loaded = true;
+    slot.loading = false;
+    slot.revision = parsed.value.revision;
+    slot.active_id.set(parsed.value.active_id);
+    slot.count = 0;
+    for (parsed.value.companions) |*wire| {
+        if (slot.count >= MAX_COMPANIONS) break;
+        if (wire.id.len == 0) continue;
+        slot.entries[slot.count] = RemoteCompanion.fromWire(wire);
+        slot.count += 1;
+    }
+    self.rebuildUnified();
+}
+
+pub fn setRemoteHostLoading(self: *Self, profile_id: []const u8, runtime_id: []const u8, host_label: []const u8) void {
+    if (profile_id.len == 0) return;
+    const slot = self.ensureRemoteSlot(profile_id) orelse return;
+    slot.host_id.set(profile_id);
+    slot.profile_id.set(profile_id);
+    if (runtime_id.len > 0) slot.canonical_runtime_id.set(runtime_id);
+    slot.host_label.set(if (host_label.len > 0) host_label else profile_id);
+    slot.revoked = false;
+    slot.loading = !slot.loaded;
+    self.rebuildUnified();
+}
+
+pub fn setRemoteHostAvailability(self: *Self, profile_id: []const u8, online: bool) void {
+    const slot = self.findRemoteSlot(profile_id) orelse return;
+    if (slot.online == online and (!online or !slot.loading)) return;
+    slot.online = online;
+    if (!online) slot.loading = false;
+    self.rebuildUnified();
+}
+
+/// Revocation / sign-out / removal immediately purges all cached companions
+/// for `profile_id` so the UI never exposes stale companion access.
+pub fn revokeRemoteHost(self: *Self, profile_id: []const u8) void {
+    var i: usize = 0;
+    var removed = false;
+    while (i < self.remote_host_count) {
+        if (self.remote_hosts[i].profile_id.eql(profile_id) or self.remote_hosts[i].host_id.eql(profile_id)) {
+            self.remote_hosts[i] = .{};
+            var j = i;
+            while (j + 1 < self.remote_host_count) : (j += 1) {
+                self.remote_hosts[j] = self.remote_hosts[j + 1];
+            }
+            self.remote_host_count -= 1;
+            self.remote_hosts[self.remote_host_count] = .{};
+            removed = true;
+        } else {
+            i += 1;
+        }
+    }
+    if (removed) self.rebuildUnified();
+}
+
+fn findRemoteSlot(self: *Self, profile_id: []const u8) ?*RemoteHostSlot {
+    for (self.remote_hosts[0..@min(self.remote_host_count, MAX_REMOTE_HOSTS)]) |*slot| {
+        if (slot.profile_id.eql(profile_id) or slot.host_id.eql(profile_id)) return slot;
+    }
+    return null;
+}
+
+fn ensureRemoteSlot(self: *Self, profile_id: []const u8) ?*RemoteHostSlot {
+    if (self.findRemoteSlot(profile_id)) |slot| return slot;
+    if (self.remote_host_count >= MAX_REMOTE_HOSTS) return null;
+    const slot = &self.remote_hosts[self.remote_host_count];
+    slot.* = .{};
+    self.remote_host_count += 1;
+    return slot;
+}
+
+fn remoteRouteRank(slot: *const RemoteHostSlot) u8 {
+    var score: u8 = 0;
+    if (slot.online) score += 4;
+    if (slot.loaded) score += 2;
+    if (slot.count > 0) score += 1;
+    return score;
+}
+
+/// Projects local + non-revoked remote companion slots into `self.entries`,
+/// deduplicating repeated routes to the same canonical `runtime_id` (preferring
+/// local > online > loaded > first-seen) while preserving identical names across
+/// distinct daemons or on the same daemon.
+pub fn rebuildUnified(self: *Self) void {
+    var prev_host: Text(ID_CAPACITY) = .{};
+    var prev_id: Text(ID_CAPACITY) = .{};
+    var had_prev = false;
+    if (self.activeConst()) |cur| {
+        prev_host.set(cur.hostIdSlice());
+        prev_id = cur.id;
+        had_prev = !cur.id.isEmpty();
+    }
+
+    var next_count: usize = 0;
+
+    const local_canonical = if (!self.local_runtime_id.isEmpty()) self.local_runtime_id.slice() else LOCAL_HOST_ID;
+    const local_label = if (!self.local_label.isEmpty()) self.local_label.slice() else DEFAULT_LOCAL_LABEL;
+
+    // 1. Local companions first (source is `self.local_entries`, destination is `self.entries` — zero stack copy).
+    for (self.local_entries[0..@min(self.local_count, MAX_COMPANIONS)]) |raw| {
+        if (next_count >= MAX_UNIFIED_COMPANIONS) break;
+        self.entries[next_count] = raw;
+        self.entries[next_count].host_id.set(LOCAL_HOST_ID);
+        self.entries[next_count].canonical_host_id.set(local_canonical);
+        self.entries[next_count].profile_id.set("");
+        self.entries[next_count].host_label.set(local_label);
+        self.entries[next_count].is_remote = false;
+        self.entries[next_count].host_online = true;
+        next_count += 1;
+    }
+
+    // 2. Deduplicate remote host slots by canonical runtime_id (skip any route
+    // pointing to the local daemon, and among duplicate remote routes pick the
+    // best-ranked online/loaded route).
+    const rcount = @min(self.remote_host_count, MAX_REMOTE_HOSTS);
+    var best_for_slot = [_]bool{false} ** MAX_REMOTE_HOSTS;
+    for (0..rcount) |i| {
+        const slot = &self.remote_hosts[i];
+        if (slot.revoked or !slot.loaded) continue;
+        const canon = slot.canonicalId();
+        if (!self.local_runtime_id.isEmpty() and std.mem.eql(u8, canon, self.local_runtime_id.slice())) continue;
+        var dominated = false;
+        for (0..rcount) |j| {
+            if (i == j) continue;
+            const other = &self.remote_hosts[j];
+            if (other.revoked or !other.loaded) continue;
+            if (!std.mem.eql(u8, canon, other.canonicalId())) continue;
+            const rank_i = remoteRouteRank(slot);
+            const rank_j = remoteRouteRank(other);
+            if (rank_j > rank_i or (rank_j == rank_i and j < i)) {
+                dominated = true;
+                break;
+            }
+        }
+        best_for_slot[i] = !dominated;
+    }
+
+    var any_loaded = self.local_loaded;
+    for (0..rcount) |i| {
+        if (!best_for_slot[i]) continue;
+        const slot = &self.remote_hosts[i];
+        any_loaded = true;
+        const canon = slot.canonicalId();
+        for (slot.entries[0..@min(slot.count, MAX_COMPANIONS)]) |*raw| {
+            if (next_count >= MAX_UNIFIED_COMPANIONS) break;
+            var duplicate = false;
+            for (self.entries[0..next_count]) |*existing| {
+                if (std.mem.eql(u8, existing.canonical_host_id.slice(), canon) and existing.id.eql(raw.id.slice())) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) continue;
+            self.entries[next_count] = raw.toCompanion(slot, canon);
+            next_count += 1;
+        }
+    }
+
+    self.count = next_count;
+    self.loaded = any_loaded;
+
+    // Preserve active selection by stable (host_id, companion_id) identity.
+    self.active_index = 0;
+    if (had_prev) {
+        if (self.indexForIdentity(prev_host.slice(), prev_id.slice())) |idx| {
+            self.active_index = idx;
+            return;
+        }
+    }
+    if (!self.local_active_id.isEmpty()) {
+        if (self.indexForIdentity(LOCAL_HOST_ID, self.local_active_id.slice())) |idx| {
+            self.active_index = idx;
+            return;
+        }
+    }
 }
 
 /// The `companion` object of a create/update/new_conversation result, for its id.
@@ -567,4 +1010,73 @@ test "result id extraction and the legacy file is deleted idempotently" {
     deleteLegacyFile(allocator, dir_path);
     deleteLegacyFile(allocator, dir_path);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, LEGACY_FILE_NAME, .{}));
+}
+
+test "unified multi-host roster: 0/1/2+ sidebar actions, duplicate names, route dedupe, offline and revocation" {
+    const allocator = std.testing.allocator;
+    var roster = Self.init();
+    roster.setLocalIdentity("rt-local", "This Mac");
+
+    // Local loading -> open_loading before settled.
+    try std.testing.expectEqual(SidebarAction.open_loading, roster.sidebarAction());
+
+    // 0 companions settled across local + remote -> open_empty_create.
+    try roster.applyList(allocator, "{\"revision\":1,\"companions\":[]}");
+    try roster.applyRemoteHostList(allocator, "prof-lightning", "rt-lightning", "Lightning", true, "{\"revision\":1,\"companions\":[]}");
+    try std.testing.expectEqual(@as(usize, 0), roster.count);
+    try std.testing.expectEqual(SidebarAction.open_empty_create, roster.sidebarAction());
+
+    // 1 accessible companion on remote host when local has 0 -> direct_open(0)!
+    try roster.applyRemoteHostList(allocator, "prof-lightning", "rt-lightning", "Lightning", true,
+        \\{"revision":2,"active_id":"cmp_j","companions":[{"id":"cmp_j","name":"Juniper","thread_id":"th-l","workspace_id":"verde-companions","lead":true}]}
+    );
+    try std.testing.expectEqual(@as(usize, 1), roster.count);
+    try std.testing.expectEqual(@as(usize, 1), roster.accessibleCount());
+    try std.testing.expectEqual(SidebarAction{ .direct_open = 0 }, roster.sidebarAction());
+    try std.testing.expectEqualStrings("Lightning", roster.entries[0].hostLabelSlice());
+    try std.testing.expect(roster.entries[0].is_remote);
+
+    // Identical name "Juniper" added on local host + duplicate route to Lightning -> 2 entries (route deduped!).
+    try roster.applyList(allocator,
+        \\{"revision":2,"active_id":"cmp_j","companions":[{"id":"cmp_j","name":"Juniper","thread_id":"th-local","workspace_id":"verde-companions"}]}
+    );
+    // Repeated offline route pointing to rt-lightning must dedupe against online prof-lightning.
+    try roster.applyRemoteHostList(allocator, "prof-lightning-lan", "rt-lightning", "Lightning LAN", false,
+        \\{"revision":2,"companions":[{"id":"cmp_j","name":"Juniper","thread_id":"th-l","workspace_id":"verde-companions"}]}
+    );
+    // Repeated route pointing to local daemon's runtime_id must also dedupe against local.
+    try roster.applyRemoteHostList(allocator, "prof-loopback", "rt-local", "Loopback", true,
+        \\{"revision":2,"companions":[{"id":"cmp_j","name":"Juniper","thread_id":"th-local","workspace_id":"verde-companions"}]}
+    );
+    try std.testing.expectEqual(@as(usize, 2), roster.count);
+    try std.testing.expectEqual(SidebarAction.open_list, roster.sidebarAction());
+    try std.testing.expect(roster.multiHost());
+    const local_idx = roster.indexForIdentity(LOCAL_HOST_ID, "cmp_j").?;
+    const remote_idx = roster.indexForIdentity("prof-lightning", "cmp_j").?;
+    try std.testing.expect(local_idx != remote_idx);
+    try std.testing.expectEqualStrings("This Mac", roster.entries[local_idx].hostLabelSlice());
+    try std.testing.expectEqualStrings("Lightning", roster.entries[remote_idx].hostLabelSlice());
+
+    // Remote Juniper was already active before local Juniper arrived, so rebuildUnified preserved it;
+    // explicitly switch to local Juniper and back to remote Juniper, then verify local rename preserves remote selection.
+    try std.testing.expect(roster.activeConst().?.hasIdentity("prof-lightning", "cmp_j"));
+    try std.testing.expect(roster.select(local_idx));
+    try std.testing.expect(roster.activeConst().?.hasIdentity(LOCAL_HOST_ID, "cmp_j"));
+    try std.testing.expect(roster.select(remote_idx));
+    try roster.applyList(allocator,
+        \\{"revision":3,"active_id":"cmp_j","companions":[{"id":"cmp_j","name":"Juniper Local","thread_id":"th-local","workspace_id":"verde-companions"}]}
+    );
+    try std.testing.expect(roster.activeConst().?.hasIdentity("prof-lightning", "cmp_j"));
+
+    // Mark remote offline -> availability reflects offline without dropping or wrong-host fallback.
+    roster.setRemoteHostAvailability("prof-lightning", false);
+    try std.testing.expectEqual(@as(usize, 1), roster.accessibleCount());
+    try std.testing.expect(!roster.entries[roster.indexForIdentity("prof-lightning", "cmp_j").?].host_online);
+
+    // Revoke remote host -> immediately purged (0 stale access) and remaining single local companion opens directly!
+    roster.revokeRemoteHost("prof-lightning");
+    roster.revokeRemoteHost("prof-lightning-lan");
+    try std.testing.expect(roster.indexForIdentity("prof-lightning", "cmp_j") == null);
+    try std.testing.expectEqual(@as(usize, 1), roster.count);
+    try std.testing.expectEqual(SidebarAction{ .direct_open = 0 }, roster.sidebarAction());
 }

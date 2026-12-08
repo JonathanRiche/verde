@@ -180,7 +180,8 @@ struct RootView: View {
             .environment(\.openNewChat, openNewChatAction)
             .environment(\.companionLauncher, companionLauncher)
             .environment(\.companionEntry, companionEntry)
-            .environment(\.companionDestination, { AnyView(companionScreen()) })
+            .environment(\.companionDestination, { hostID, companionID in AnyView(companionScreen(hostID: hostID, companionID: companionID)) })
+            .environment(\.companionsListDestination, { AnyView(companionsListScreen()) })
             .environment(\.adaptive, AdaptiveContext(tier: panes.tier, slotVisible: panes.showsChats,
                                                      contentWidth: geometry.size.width - panes.contentLeading))
             .onChange(of: geometry.size.width, initial: true) { _, width in windowWidth = width }
@@ -191,10 +192,15 @@ struct RootView: View {
             }
             // The active companion's chat keeps streaming beside whatever chat has focus (`chat_watch`).
             .onChange(of: companionWatchKey, initial: true) { _, _ in Task { await companion.updateWatch() } }
-            // The companion's own chats stay out of the list and History only once the core holds the
-            // roster; read it as soon as the host is ready, not only when the companion polls.
-            .task(id: rosterKey) {
+            // Read the companion roster across every ready paired host (initial connect & reconnect),
+            // reusing the per-host core sessions and live `companions` subscriptions.
+            .task(id: allHostsCompanionKey) {
                 if browse.state.host?.phase == "ready" { await companion.refresh() }
+                for row in hosts.rows {
+                    guard row.view?.phase == "ready", row.view?.auth_state == "paired",
+                          let session = hosts.session(row.saved.id) else { continue }
+                    CompanionModel.triggerHostRefresh(session)
+                }
             }
             // A removed device resets the filter to All and drops its routes (no stale screens).
             .onChange(of: hostIDs) { _, ids in hostsChanged(ids) }
@@ -222,12 +228,32 @@ struct RootView: View {
                                               hideList: column ? { sidebarCollapsed = true } : nil))
     }
 
-    /// Re-reads the companion roster when the host or its phase changes (kept out of the body so the
-    /// type checker stays fast on CI).
-    private var rosterKey: String {
-        let host: String = browse.hostID ?? ""
-        let phase: String = browse.state.host?.phase ?? ""
-        return host + "/" + phase
+    /// Re-reads companion rosters across every paired host whenever any host connects or reconnects.
+    private var allHostsCompanionKey: String {
+        let parts = hosts.rows.map { row in
+            "\(row.saved.id):\(row.view?.phase ?? ""):\(row.view?.auth_state ?? ""):\(row.view?.instance_id ?? "")"
+        }
+        return (browse.hostID ?? "") + "|" + parts.joined(separator: ",")
+    }
+
+    /// Unified live companion roster across all authorized connected Verde daemons.
+    private var unifiedRoster: UnifiedCompanionRoster {
+        let inputs: [UnifiedCompanionHostInput] = hosts.rows.map { row in
+            let pinned = browse.pinned(row.saved.id)
+            let session = hosts.session(row.saved.id)
+            let compView = decodeCompanionView(session?.store.snapshots["companion"])
+            return UnifiedCompanionHostInput(
+                hostID: row.saved.id,
+                label: row.saved.label,
+                host: row.view,
+                fatal: row.fatal,
+                networkAvailable: pinned.state.networkAvailable,
+                view: compView,
+                workspaces: pinned.state.workspaces?.items ?? [],
+                status: deviceStatus(pinned.state)
+            )
+        }
+        return buildUnifiedCompanionRoster(hosts: inputs, activeHostID: hosts.active, activeList: companion.list)
     }
 
     private var hostIDs: [String] { hosts.catalog.hosts.map(\.id) }
@@ -268,27 +294,59 @@ struct RootView: View {
 
     /// The companion's entry points (the first-companion button and creation).
     private var companionLauncher: CompanionLauncher? {
-        guard companion.available else { return nil }
-        return CompanionLauncher(model: companion, open: { openCompanion() }, create: { companionCreating = true })
+        let roster = unifiedRoster
+        guard companion.available || roster.anySupported || !roster.entries.isEmpty else { return nil }
+        return CompanionLauncher(model: companion, open: { openSidebarCompanion() }, create: { companionCreating = true })
     }
 
     /// The list header's avatar (and, under 700 points, the pushed screens' bars).
     private var companionEntry: CompanionHeaderEntry? {
-        guard companion.available else { return nil }
+        let roster = unifiedRoster
+        guard companion.available || roster.anySupported || !roster.entries.isEmpty else { return nil }
         return CompanionHeaderEntry(model: companion, voice: companionVoice, live: live,
-                                    open: { openCompanion() }, settings: { companionSettings = true })
+                                    open: { openSidebarCompanion() }, settings: { companionSettings = true }, roster: roster)
     }
 
-    /// Every companion entry (the header avatar, Companions, a notification, the call bar) opens
-    /// the same full-size screen: pushed over what is open (Back returns there), or back to it
-    /// when it is already in the stack.
+    /// Sidebar companion entry rule:
+    /// - Exactly 1 accessible companion across hosts -> open it directly on its home daemon.
+    /// - 2+ companions anywhere (including same host) -> open one unified selectable list.
+    /// - 0 companions (or initial loading) -> open existing empty/create (or loading) flow.
+    private func openSidebarCompanion() {
+        companionSurface.flushActiveDraft()
+        let roster = unifiedRoster
+        switch roster.action {
+        case .directOpen(let hostID, let companionID):
+            openCompanionDirect(hostID: hostID, companionID: companionID)
+        case .openList:
+            guard let anchor = hosts.active ?? hosts.rows.first?.saved.id else { return }
+            navigation.openCompanionsList(host: anchor)
+        case .openEmptyOrCreate, .openLoading:
+            guard let host = hosts.active ?? hosts.rows.first?.saved.id else { return }
+            companionSurface.selectedTarget = nil
+            navigation.openCompanion(host: host)
+        }
+    }
+
+    /// Opens a known companion directly on its authoritative home daemon.
+    private func openCompanionDirect(hostID: String, companionID: String, fromList: Bool = false) {
+        companionSurface.flushActiveDraft()
+        if hosts.active != hostID { _ = hosts.select(hostID) }
+        Task { await companion.select(companionID) }
+        if fromList {
+            navigation.openCompanionTarget(host: hostID, companionID: companionID)
+        } else {
+            navigation.openCompanion(host: hostID, companionID: companionID)
+        }
+    }
+
+    /// Opens the active companion (used by Live call bar).
     private func openCompanion() {
         guard let host = hosts.active else { return }
-        navigation.openCompanion(host: host)
+        navigation.openCompanion(host: host, companionID: companion.active?.id)
     }
 
     /// The companion's screen is open (on top) or under a chat it opened.
-    private var companionOnTop: Bool { path.last?.route == .companion }
+    private var companionOnTop: Bool { isCompanionRoute(path.last?.route) }
 
     private func panesFor(width: CGFloat) -> AdaptivePanes {
         AdaptivePanes(width: width, sidebarCollapsed: sidebarCollapsed || agentsPanelVisible,
@@ -302,17 +360,44 @@ struct RootView: View {
         return [target.host, target.workspace, target.thread].joined(separator: "/")
     }
 
+    /// The unified selectable list of ALL companions across connected Verde daemons.
+    private func companionsListScreen() -> some View {
+        UnifiedCompanionsListScreen(
+            roster: unifiedRoster,
+            model: companion,
+            browse: browse,
+            onOpen: { hostID, companionID in
+                openCompanionDirect(hostID: hostID, companionID: companionID, fromList: true)
+            },
+            onCreateOnHost: { hostID in
+                if hosts.active != hostID { _ = hosts.select(hostID) }
+                companionCreating = true
+            },
+            onSettings: { companionSettings = true },
+            onRefresh: {
+                await companion.refresh()
+                for row in hosts.rows {
+                    if let session = hosts.session(row.saved.id) { CompanionModel.triggerHostRefresh(session) }
+                }
+            }
+        )
+    }
+
     /// The companion's full-size screen. A chat it opens is pushed over it (its own routes run on
-    /// the main host; the needs list's rows on the device that owns them), so Back returns to it.
-    private func companionScreen() -> some View {
+    /// the selected companion's home host; the needs list's rows on the device that owns them).
+    private func companionScreen(hostID: String, companionID: String?) -> some View {
         CompanionSheet(model: companion, browse: browse, voice: companionVoice, live: live, pill: livePill, open: { route in
-            guard let host = hosts.active else { return }
-            path.append(HostRoute(host: host, route: route))
+            path.append(HostRoute(host: hostID, route: route))
         }, showHome: {
             path = []
         }, onHosts: {
             devicesSheet = true
         }, surface: companionSurface, openOnDevice: { route in
+            path.append(route)
+        }, targetHostID: hostID, targetCompanionID: companionID, roster: unifiedRoster, openUnifiedCompanions: {
+            navigation.openCompanionsList(host: hostID)
+        })
+    }
             path.append(route)
         })
     }
@@ -416,7 +501,7 @@ struct RootView: View {
         var keys: [String] = []
         guard !settings, !devicesSheet, let top = path.last else { return keys }
         // The companion's screen shows its own chat.
-        if top.route == .companion {
+        if isCompanionRoute(top.route) {
             if let key = companion.visibleKey() { keys.append(key) }
             return keys
         }
@@ -459,16 +544,21 @@ struct RootView: View {
     /// the host, so nothing switches), handing any approval or reply to the chat screen. Back then
     /// returns to the list with its filters unchanged.
     private func openNotification() {
-        guard !hosts.loading, inbox.pending != nil, let target = inbox.take(), hosts.row(target.hostID) != nil else { return }
+        guard !hosts.loading, inbox.pending != nil, let target = inbox.take(), let hostRow = hosts.row(target.hostID) else { return }
+        if isCompanionHostRevoked(hostRow.view) { return }
         settings = false
         devicesSheet = false
         companionSettings = false
+        let roster = unifiedRoster
         // R9.4: shown as a companion (its own turn, or a crew chat reporting to it), so the tap
-        // opens that companion, never the crew child thread. Also route an open for a companion's
-        // own thread (without companion_id) to the same full-size companion screen.
-        let companionID = target.opensCompanion ?? (target.action == .open && target.hostID == hosts.active
-            ? companion.companions.first(where: { $0.workspace_id == target.workspaceID && $0.thread_id == target.threadID })?.id : nil)
+        // opens that companion directly (bypassing the 2+ list), never the crew child thread or a wrong host.
+        let companionID = target.opensCompanion
+            ?? (target.action == .open ? roster.findByThread(hostID: target.hostID, workspaceID: target.workspaceID, threadID: target.threadID)?.row.id : nil)
+            ?? (target.action == .open && target.hostID == hosts.active
+                ? companion.companions.first(where: { $0.workspace_id == target.workspaceID && $0.thread_id == target.threadID })?.id : nil)
         if let companionID {
+            companionSurface.flushActiveDraft()
+            companionSurface.selectedTarget = CompanionIdentity(hostID: target.hostID, companionID: companionID)
             if hosts.active != target.hostID { _ = hosts.select(target.hostID) }
             Task { await companion.select(companionID) }
             // Match regular chat notifications (below) and Android: a notification replaces the detail so Back returns to the list.
@@ -491,6 +581,29 @@ struct RootView: View {
         }
     }
 
+    /// Deep link (`verde://open?host_id=...&companion_id=...`) targeting a known companion opens directly
+    /// on its authoritative home host without falling back to another host on revocation or unknown host.
+    func openDeepLink(_ url: URL) -> Bool {
+        guard let deep = parseVerdeOpenURL(url) else { return false }
+        guard let hostRow = hosts.row(deep.hostID), !isCompanionHostRevoked(hostRow.view) else { return true }
+        let roster = unifiedRoster
+        let compID = deep.companionID
+            ?? roster.findByThread(hostID: deep.hostID, workspaceID: deep.workspaceID, threadID: deep.threadID)?.row.id
+        if let compID {
+            companionSurface.flushActiveDraft()
+            companionSurface.selectedTarget = CompanionIdentity(hostID: deep.hostID, companionID: compID)
+            if hosts.active != deep.hostID { _ = hosts.select(deep.hostID) }
+            Task { await companion.select(compID) }
+            navigation.path = [HostRoute(host: deep.hostID, route: .companion)]
+            return true
+        }
+        if let ws = deep.workspaceID, let th = deep.threadID {
+            navigation.path = [HostRoute(host: deep.hostID, route: .thread(workspace: ws, thread: th))]
+            return true
+        }
+        return false
+    }
+
     var body: some View {
         lifecycleContent
         .task {
@@ -505,9 +618,11 @@ struct RootView: View {
             try? await Task.sleep(nanoseconds: 1_000_000_000)
             hosts.begin()
         }
-        .onOpenURL { url in hosts.open(url: url) }
+        .onOpenURL { url in
+            if !openDeepLink(url) { hosts.open(url: url) }
+        }
         .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { activity in
-            if let url = activity.webpageURL { hosts.open(url: url) }
+            if let url = activity.webpageURL, !openDeepLink(url) { hosts.open(url: url) }
         }
         // Settings and Devices show the pairing sheet over themselves.
         .accessibleSheet(item: Binding(get: { settings || devicesSheet ? nil : hosts.pairing.map(PairingSheet.init) },

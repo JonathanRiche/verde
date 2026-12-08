@@ -16,6 +16,7 @@ struct CompanionHeaderEntry {
     let live: LiveVoice
     let open: () -> Void
     let settings: () -> Void
+    var roster: UnifiedCompanionRoster = .empty
 }
 
 private struct CompanionEntryKey: EnvironmentKey { static let defaultValue: CompanionHeaderEntry? = nil }
@@ -57,9 +58,19 @@ struct CompanionHeaderButton: View {
     @Environment(\.adaptive) private var adaptive
 
     var body: some View {
-        if let entry, inList || !adaptive.tier.docked, let active = entry.model.face, !ownChat(entry.model) {
+        if let entry, inList || !adaptive.tier.docked, let active = displayFace(entry), !ownChat(entry.model) {
             CompanionHeaderFace(entry: entry, active: active)
         }
+    }
+
+    private func displayFace(_ entry: CompanionHeaderEntry) -> CompanionRow? {
+        if let sole = entry.roster.entries.count == 1 ? entry.roster.entries.first : nil {
+            return sole.row
+        }
+        if let lead = entry.roster.entries.first(where: { $0.row.lead }) ?? entry.roster.entries.first {
+            return lead.row
+        }
+        return entry.model.face
     }
 
     private func ownChat(_ model: CompanionModel) -> Bool {
@@ -80,19 +91,25 @@ private struct CompanionHeaderFace: View {
     private static let diameter: CGFloat = 40
 
     var body: some View {
-        let badge = entry.model.badgeCount
+        let rosterCount = entry.roster.totalCount
+        let badge = rosterCount > 0 ? max(entry.roster.totalNeedsYou, entry.model.badgeCount) : entry.model.badgeCount
         let failed = entry.model.failedCount
+        let label = rosterCount >= 2
+            ? (badge > 0 ? "Companions, \(rosterCount) companions, \(badge) needs you" : "Companions, \(rosterCount) companions")
+            : bubbleAccessibilityLabel(name: active.name, count: badge, failed: failed)
+        let hint = entry.live.active ? "Ends the live conversation."
+            : (rosterCount >= 2 ? "Shows all \(rosterCount) companions." : "Opens your companion. Touch and hold to talk, or use the Talk live action.")
         face
-            .overlay(alignment: .topTrailing) { badgeView(badge, failed: failed) }
+            .overlay(alignment: .topTrailing) { badgeView(badge, failed: failed, rosterCount: rosterCount) }
             .frame(width: 44, height: 44)
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { value in changed(value) }
                 .onEnded { value in ended(value) })
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(bubbleAccessibilityLabel(name: active.name, count: badge, failed: failed))
+            .accessibilityLabel(label)
             .accessibilityValue(accessibilityValue)
-            .accessibilityHint(entry.live.active ? "Ends the live conversation." : "Opens your companion. Touch and hold to talk, or use the Talk live action.")
+            .accessibilityHint(hint)
             .accessibilityAddTraits(.isButton)
             .accessibilityAction { if entry.live.active { entry.live.end() } else { entry.open() } }
             .accessibilityAction(named: entry.live.active ? "End live conversation" : "Talk live") { entry.live.toggle() }
@@ -122,7 +139,7 @@ private struct CompanionHeaderFace: View {
         .frame(width: d, height: d)
     }
 
-    @ViewBuilder private func badgeView(_ badge: Int, failed: Int) -> some View {
+    @ViewBuilder private func badgeView(_ badge: Int, failed: Int, rosterCount: Int) -> some View {
         if badge == 0 && failed > 0 {
             Circle().fill(VerdeTheme.danger).frame(width: 10, height: 10)
                 .overlay(Circle().stroke(VerdeTheme.panel, lineWidth: 1.5))
@@ -136,6 +153,15 @@ private struct CompanionHeaderFace: View {
                 .overlay(Capsule().stroke(VerdeTheme.panel, lineWidth: 1.5))
                 .offset(x: 2, y: -1)
                 .accessibilityHidden(true)
+        } else if rosterCount >= 2 {
+            Text("\(rosterCount)")
+                .font(VerdeTheme.ui(10, bold: true)).foregroundStyle(Color.white)
+                .padding(.horizontal, 4).frame(minWidth: 17, minHeight: 17)
+                .background(VerdeTheme.accent, in: Capsule())
+                .overlay(Capsule().stroke(VerdeTheme.panel, lineWidth: 1.5))
+                .offset(x: 2, y: -1)
+                .accessibilityHidden(true)
+                .accessibilityIdentifier("companion-roster-count")
         }
     }
 

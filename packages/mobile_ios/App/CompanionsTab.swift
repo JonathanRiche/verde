@@ -254,34 +254,189 @@ struct CompanionsTabScreen: View {
 struct CompanionCard: View {
     let row: CompanionRow
     let info: CompanionCardInfo
+    var hostLabel: String? = nil
 
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
             CompanionAvatar(entry: row, state: info.state, width: 46, decorative: true)
-                .frame(width: 56, height: 56)
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Text(row.name + (row.lead ? " ★" : "")).font(VerdeTheme.ui(16, bold: true)).lineLimit(1)
-                    Spacer(minLength: 4)
-                    if info.needsYou > 0 { AttentionBadge(text: "\(info.needsYou)") }
+                    Text(row.name + (row.lead ? " ★" : "")).font(VerdeTheme.ui(16, bold: true)).foregroundStyle(VerdeTheme.text).lineLimit(1)
+                    if let hostLabel, !hostLabel.isEmpty {
+                        Text(hostLabel)
+                            .font(VerdeTheme.ui(11, bold: true))
+                            .foregroundStyle(VerdeTheme.muted)
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(VerdeTheme.panel, in: RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(VerdeTheme.border))
+                            .lineLimit(1)
+                    }
+                    if info.needsYou > 0 {
+                        Text("\(info.needsYou)").font(VerdeTheme.ui(11, bold: true)).foregroundStyle(VerdeTheme.background)
+                            .padding(.horizontal, 7).padding(.vertical, 1).background(VerdeTheme.warning, in: Capsule())
+                    }
                 }
-                Text(info.status).font(VerdeTheme.ui(13)).foregroundStyle(VerdeTheme.muted).lineLimit(2)
+                Text(info.status).font(VerdeTheme.ui(13)).foregroundStyle(info.needsYou > 0 ? VerdeTheme.warning : VerdeTheme.muted).lineLimit(2)
             }
-            Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(VerdeTheme.subtle)
-                .accessibilityHidden(true)
+            Spacer(minLength: 0)
         }
         .padding(.vertical, 6)
         .frame(minHeight: 56)
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(companionCardAccessibilityLabel(row, info: info))
+        .accessibilityLabel(companionCardAccessibilityLabel(row, info: info, hostLabel: hostLabel))
         .accessibilityAddTraits(.isButton)
     }
 }
 
-/// "Juniper, lead, Working in verde and cloud, 8/20 today, 2 need you".
-func companionCardAccessibilityLabel(_ row: CompanionRow, info: CompanionCardInfo) -> String {
+/// Full-size unified selectable list of ALL accessible companions across connected Verde daemons.
+/// Clearly names each companion's home device, handles identical companion names via stable
+/// `(hostID, companionID)` identity, surfaces offline/loading devices without stale access, and
+/// opens any selected companion on its authoritative home daemon.
+struct UnifiedCompanionsListScreen: View {
+    let roster: UnifiedCompanionRoster
+    let model: CompanionModel
+    let browse: BrowseModel
+    let onOpen: (_ hostID: String, _ companionID: String) -> Void
+    let onCreateOnHost: (_ hostID: String) -> Void
+    let onSettings: () -> Void
+    let onRefresh: () async -> Void
+    @Environment(\.sidebarToggle) private var sidebarToggle
+    @Environment(\.companionNavBarHidden) private var navBarHidden
+    @State private var pickCreateHost = false
+
+    private var eligibleCreateHosts: [HostRow] {
+        browse.hosts.rows.filter { row in
+            guard !isCompanionHostRevoked(row.view) else { return false }
+            let view = decodeCompanionView(browse.hosts.session(row.saved.id)?.store.snapshots["companion"])
+            return view?.supported != false && (view?.list.isFull != true)
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if navBarHidden {
+                HStack(spacing: 8) {
+                    if let sidebarToggle { SidebarToggleButton(state: sidebarToggle) }
+                    Text("Companions").font(VerdeTheme.ui(20, bold: true)).accessibilityAddTraits(.isHeader)
+                    Spacer(minLength: 0)
+                    Button(action: onSettings) {
+                        Image(systemName: "gearshape").frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Companion settings")
+                    .accessibilityIdentifier("companions-settings")
+                }
+                .padding(.leading, sidebarToggle != nil ? 4 : 16).padding(.trailing, 8).padding(.vertical, 4)
+            }
+            List {
+                if roster.entries.isEmpty && roster.anyLoading {
+                    HStack { Spacer(); ProgressView("Loading companions…"); Spacer() }.padding(.vertical, 24)
+                        .listRowBackground(VerdeTheme.background)
+                } else if roster.entries.isEmpty {
+                    Section {
+                        CreateFirstCompanionCard(launcher: CompanionLauncher(model: model, open: startCreate, create: startCreate))
+                    }
+                    .listRowBackground(VerdeTheme.panel)
+                } else {
+                    ForEach(roster.entries) { entry in
+                        Button {
+                            onOpen(entry.hostID, entry.row.id)
+                        } label: {
+                            CompanionCard(row: entry.row, info: cardInfo(for: entry), hostLabel: entry.hostLabel)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("companion-card-\(entry.hostID)-\(entry.row.id)")
+                        .accessibilityHint("Opens \(entry.row.name) on \(entry.hostLabel).")
+                    }
+                    if !eligibleCreateHosts.isEmpty {
+                        Button(action: startCreate) {
+                            Label("New companion", systemImage: "plus")
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .foregroundStyle(VerdeTheme.accent)
+                        .accessibilityIdentifier("companions-new")
+                    }
+                }
+                if !roster.offlineHosts.isEmpty {
+                    let names = roster.offlineHosts.map(\.label).joined(separator: ", ")
+                    Text("Offline: \(names)")
+                        .font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted)
+                        .accessibilityIdentifier("companions-offline-note")
+                }
+                if roster.anyLoading && !roster.entries.isEmpty {
+                    Text("Syncing other connected devices…")
+                        .font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted)
+                        .accessibilityIdentifier("companions-loading-note")
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(VerdeTheme.background)
+            .modifier(ReadableListWidth())
+            .refreshable { await onRefresh() }
+        }
+        .background(VerdeTheme.background)
+        .navigationTitle("Companions")
+        .toolbar {
+            if !navBarHidden {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(action: onSettings) {
+                        Image(systemName: "gearshape").frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Companion settings")
+                    .accessibilityIdentifier("companions-settings")
+                }
+            }
+        }
+        .confirmationDialog("New companion on which device?", isPresented: $pickCreateHost, titleVisibility: .visible) {
+            ForEach(eligibleCreateHosts, id: \.saved.id) { host in
+                Button(host.saved.label) { onCreateOnHost(host.saved.id) }
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+        .accessibilityIdentifier("unified-companions-list")
+    }
+
+    private func startCreate() {
+        let hosts = eligibleCreateHosts
+        if hosts.count > 1 {
+            pickCreateHost = true
+        } else if let target = hosts.first?.saved.id ?? browse.hostID {
+            onCreateOnHost(target)
+        }
+    }
+
+    private func cardInfo(for entry: UnifiedCompanionEntry) -> CompanionCardInfo {
+        if entry.hostID == browse.hostID {
+            let base = model.cardInfo(for: entry.row)
+            if !entry.available {
+                return CompanionCardInfo(state: .blocked, status: "Offline · \(base.status)", needsYou: base.needsYou, working: 0, workspaces: [])
+            }
+            return base
+        }
+        let scope = entry.row.scope == .selected
+            ? (entry.row.scope_workspace_ids.count == 1 ? "1 workspace" : "\(entry.row.scope_workspace_ids.count) workspaces")
+            : "All workspaces"
+        let baseStatus = entry.row.setupPending
+            ? "Setting up · \(entry.row.name) is getting to know you"
+            : (entry.needsYou > 0 ? "\(entry.needsYou) needs you" : "Idle · \(scope)")
+        let state: CompanionAvatarState = !entry.available ? .blocked : (entry.needsYou > 0 ? .waiting : .idle)
+        return CompanionCardInfo(
+            state: state,
+            status: entry.available ? baseStatus : "Offline · \(baseStatus)",
+            needsYou: entry.needsYou,
+            working: 0,
+            workspaces: []
+        )
+    }
+}
+
+/// "Juniper, Lightning, lead, Working in verde and cloud, 2 need you".
+func companionCardAccessibilityLabel(_ row: CompanionRow, info: CompanionCardInfo, hostLabel: String? = nil) -> String {
     var parts = [row.name]
+    if let hostLabel, !hostLabel.isEmpty { parts.append(hostLabel) }
     if row.lead { parts.append("lead") }
     parts.append(info.status)
     if info.needsYou > 0 { parts.append(needsYouCount(info.needsYou)) }

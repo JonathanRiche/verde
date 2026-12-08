@@ -63,6 +63,7 @@ const composer_controller = @import("state/composer_controller.zig");
 const companion_controller = @import("state/companion_controller.zig");
 const companion_roster_mod = @import("state/companion_roster.zig");
 const companion_sync_mod = @import("state/companion_sync.zig");
+const remote_companion_sync_mod = @import("state/remote_companion_sync.zig");
 const schedules_sync_mod = @import("state/schedules_sync.zig");
 const live_voice_controller_mod = @import("state/live_voice_controller.zig");
 const linked_chats_controller = @import("state/linked_chats_controller.zig");
@@ -3260,6 +3261,23 @@ fn canonicalizeCompanionTextChange(state: anytype, text: []const u8) !void {
 /// workspace, which need not be the workspace on screen.
 fn submitCompanionPrompt(state: anytype, text: []const u8) void {
     if (std.mem.trim(u8, text, &std.ascii.whitespace).len == 0) return;
+    if (state.companion_roster.activeConst()) |active_comp| {
+        if (active_comp.is_remote) {
+            const service = state.runtime_service orelse {
+                state.companion_controller.ui_error = "This companion's home device is not connected.";
+                state.markDirty();
+                return;
+            };
+            if (!state.remote_companion_sync.sendRemotePrompt(service, active_comp, text)) {
+                const msg = state.remote_companion_sync.active_remote_chat.error_message.slice();
+                state.companion_controller.ui_error = if (msg.len > 0) msg else "Could not reach this companion's home device.";
+            } else {
+                state.companion_controller.ui_error = null;
+            }
+            state.markDirty();
+            return;
+        }
+    }
     // Mid-turn, Enter steers the running turn like the chat composer does.
     if (companionTurnRunning(state)) {
         if (!steerCompanionTurn(state, text)) {
@@ -5157,6 +5175,7 @@ pub const AppState = struct {
     companion_view_return_id: companion_roster_mod.Ref = .{},
     /// Background `companion.*` requests (list and mutations).
     companion_sync: companion_sync_mod = .{},
+    remote_companion_sync: remote_companion_sync_mod = .{},
     /// Background calls to the daemon's scheduled tasks (Companion panel).
     companion_schedules: schedules_sync_mod = .{},
     /// Live voice with the Companion (native audio + provider WebSocket).
@@ -13687,6 +13706,11 @@ pub const AppState = struct {
     /// Archives the active companion's thread and starts a fresh one.
     pub fn startNewCompanionConversation(self: *AppState) void {
         const companion = self.companion_roster.activeConst() orelse return;
+        if (companion.is_remote) {
+            self.companion_controller.ui_error = "Open the companion's home device to start a new conversation.";
+            self.markDirty();
+            return;
+        }
         if (self.activeCompanionThread()) |thread| {
             if (thread.isSendPendingForUi()) {
                 self.companion_controller.ui_error = "Wait for the current turn to finish first.";
@@ -13732,6 +13756,11 @@ pub const AppState = struct {
             .read_failed => {},
         }
         self.companion_sync.pump(self.storage.pref_path, roster.loaded, unixTimestampMs());
+        if (self.runtime_service) |service| {
+            if (self.remote_companion_sync.poll(self.allocator, service, &self.companion_roster, unixTimestampMs())) {
+                self.markDirty();
+            }
+        }
     }
 
     fn applyCompanionList(self: *AppState, json: []const u8) void {
@@ -15091,8 +15120,41 @@ pub const AppState = struct {
     pub fn selectCompanion(self: *AppState, index: usize) void {
         self.companion_controller.rename_mode = false;
         self.companion_controller.orders_mode = false;
-        if (self.companion_roster.select(index)) self.sendCompanionSetActive();
+        // Persist any unsent companion composer draft under the outgoing (host_id, companion_id).
+        if (self.companion_roster.activeConst()) |prev| {
+            self.remote_companion_sync.drafts.save(prev.hostIdSlice(), prev.id.slice(), self.companion_composer.text());
+        }
+        if (self.companion_roster.select(index)) {
+            if (self.companion_roster.activeConst()) |next| {
+                if (!next.is_remote) self.sendCompanionSetActive();
+                // Restore the incoming companion's isolated draft.
+                const saved_draft = self.remote_companion_sync.drafts.load(next.hostIdSlice(), next.id.slice());
+                const callbacks = self.companion_composer.callbacks;
+                self.companion_composer.setCallbacks(.{});
+                self.companion_composer.setText(self.allocator, saved_draft) catch {};
+                self.companion_composer.setCallbacks(callbacks);
+            }
+        }
         self.afterCompanionRosterChange();
+    }
+
+    /// Opens a remote companion in the expanded companion surface, loading its
+    /// transcript from its authoritative home daemon without touching local SQLite.
+    pub fn openRemoteCompanionView(self: *AppState, index: usize) void {
+        if (index >= self.companion_roster.count) return;
+        if (index != self.companion_roster.active_index) self.selectCompanion(index);
+        const entry = self.companion_roster.activeConst() orelse return;
+        if (!entry.is_remote) return;
+        if (self.runtime_service) |service| {
+            _ = self.remote_companion_sync.openRemoteCompanion(service, entry, unixTimestampMs());
+            const err = self.remote_companion_sync.active_remote_chat.error_message.slice();
+            self.companion_controller.ui_error = if (err.len > 0) err else null;
+        } else {
+            self.companion_controller.ui_error = "This companion's home device is not connected.";
+        }
+        self.openCompanion();
+        self.companion_controller.expanded = true;
+        self.markDirty();
     }
 
     pub fn cycleCompanion(self: *AppState, forward: bool) void {
@@ -15331,6 +15393,17 @@ pub const AppState = struct {
             return self.markDirty();
         }
         const companion = self.companion_roster.activeConst() orelse return;
+        if (companion.is_remote) {
+            if (self.runtime_service) |service| {
+                if (!self.remote_companion_sync.deleteRemoteCompanion(service, companion)) {
+                    panel.ui_error = "Could not delete companion on its home device.";
+                }
+            } else {
+                panel.ui_error = "This companion's home device is not connected.";
+            }
+            self.afterCompanionRosterChange();
+            return;
+        }
         if (self.activeCompanionThread()) |thread| {
             if (thread.isSendPendingForUi()) {
                 panel.ui_error = "Wait for the current turn to finish first.";
@@ -15411,7 +15484,17 @@ pub const AppState = struct {
         self.companion_controller.rename_mode = false;
         if (self.companion_roster.active()) |companion| {
             companion.name.set(name);
-            self.sendCompanionPatch(.{ .id = companion.id.slice(), .name = companion.name.slice() });
+            if (companion.is_remote) {
+                if (self.runtime_service) |service| {
+                    if (!self.remote_companion_sync.renameRemoteCompanion(service, companion, companion.name.slice())) {
+                        self.companion_controller.ui_error = "Could not rename companion on its home device.";
+                    }
+                } else {
+                    self.companion_controller.ui_error = "This companion's home device is not connected.";
+                }
+            } else {
+                self.sendCompanionPatch(.{ .id = companion.id.slice(), .name = companion.name.slice() });
+            }
         }
         self.afterCompanionRosterChange();
     }
@@ -18208,6 +18291,7 @@ pub const AppState = struct {
         // Join linked-chat fetch workers before any owner they read from goes away.
         self.linked_chats.deinit(self.allocator);
         self.companion_sync.deinit();
+        self.remote_companion_sync.deinit();
         self.companion_schedules.deinit();
         self.live_voice.deinit();
         self.resource_waiters.deinit(self.allocator);

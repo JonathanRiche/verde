@@ -47,6 +47,19 @@ struct CompanionViewState: Decodable {
     private enum Keys: String, CodingKey { case loaded, loading, saving, supported, crew, brain_switch, last_created, error }
     private struct Created: Decodable { var intent_id: String?; var companion_id: String? }
     private struct ErrorCode: Decodable { var code: String? }
+    init(loaded: Bool = false, loading: Bool = false, saving: Bool = false, supported: Bool = true,
+         list: CompanionList = CompanionList(), crew: Crew = Crew(), brain_switch: BrainSwitchState? = nil,
+         last_created: (intent: String, id: String)? = nil, errorCode: String? = nil) {
+        self.loaded = loaded
+        self.loading = loading
+        self.saving = saving
+        self.supported = supported
+        self.list = list
+        self.crew = crew
+        self.brain_switch = brain_switch
+        self.last_created = last_created
+        self.errorCode = errorCode
+    }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         loaded = try c.decodeIfPresent(Bool.self, forKey: .loaded) ?? false

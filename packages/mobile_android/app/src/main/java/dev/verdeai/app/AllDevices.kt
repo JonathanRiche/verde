@@ -7,6 +7,8 @@ import androidx.lifecycle.ViewModel
 import dev.verdeai.core.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import kotlinx.serialization.json.decodeFromJsonElement
+import java.util.UUID
 
 /*
  * The one chat list across every paired device. Each device's rows come from that device's own
@@ -24,6 +26,7 @@ internal data class DeviceProjection(
     val attention: AttentionView? = null,
     val cachedAtMs: Long? = null,
     val synced: Boolean = false,
+    val companions: CompanionView? = null,
 ) {
     val view get() = row?.view
     val hasData get() = workspaces != null && (synced || cachedAtMs != null || workspaces.items.isNotEmpty())
@@ -86,8 +89,9 @@ internal class AllDevicesModel(
                 mutableState.update { current ->
                     current.copy(loaded = true, devices = value.rows.map { row ->
                         val known = current.devices.find { it.hostId == row.saved.id }
-                        // A sign-out or removal retires that device's rows at once.
+                        // A sign-out, removal, or revocation retires that device's rows and companions at once.
                         if (known == null || row.view?.auth_state in HostsModel.WIPED) DeviceProjection(row.saved.id, row.saved.label, row)
+                        else if (row.view?.auth_state == "repair_required" || row.view?.trust_proposal != null) known.copy(label = row.saved.label, row = row, companions = null)
                         else known.copy(label = row.saved.label, row = row)
                     })
                 }
@@ -120,8 +124,54 @@ internal class AllDevicesModel(
         if (core.shared.value.attention == null || core.shared.value.workspaces == null) {
             launch { try { core.refreshShared() } catch (e: CancellationException) { throw e } catch (_: Exception) { } }
         }
+        // Observe this host's companion projection and trigger companion_refresh on ready/reconnect.
+        launch {
+            try {
+                applyCompanion(id, core.query("companion"))
+            } catch (e: CancellationException) { throw e } catch (_: Exception) { }
+            core.views.map { it["companion"] }.distinctUntilChanged().collect { elem ->
+                if (elem != null) applyCompanion(id, elem)
+            }
+        }
+        launch {
+            var wasReady = false
+            core.hosts.map { it?.data?.items?.firstOrNull() }.collect { view ->
+                val revoked = view != null && (view.auth_state in REVOKED_COMPANION_AUTH || view.trust_proposal != null)
+                if (revoked) {
+                    wasReady = false
+                    update(id) { it.copy(companions = null) }
+                    CompanionThreads.update(id, emptyList())
+                    return@collect
+                }
+                val isReady = view != null && view.phase == "ready" && view.auth_state == "paired"
+                val cur = state.value.devices.find { it.hostId == id }?.companions
+                if (isReady && (!wasReady || cur == null || (!cur.loaded && !cur.loading && cur.supported))) {
+                    wasReady = true
+                    if (cur?.loading != true && cur?.supported != false) {
+                        try {
+                            val intentId = UUID.randomUUID().toString()
+                            core.send { n, w -> EventCompanionRefresh(now_ms = n, wall_time_ms = w, intent_id = intentId) }
+                        } catch (e: CancellationException) { throw e } catch (_: Exception) { }
+                    }
+                } else if (!isReady) {
+                    wasReady = false
+                }
+            }
+        }
         // Every snapshot applies to this device's rows only, so a late reply can't touch another device.
         core.shared.collect { snap -> apply(id, snap) }
+    }
+
+    private fun applyCompanion(id: String, elem: kotlinx.serialization.json.JsonElement) {
+        val view = try { CoreJson.decodeFromJsonElement<CompanionQuery>(elem).data } catch (_: Exception) { null } ?: return
+        val currentDevice = state.value.devices.find { it.hostId == id }
+        if (currentDevice != null && isCompanionHostRevoked(currentDevice)) {
+            update(id) { it.copy(companions = null) }
+            CompanionThreads.update(id, emptyList())
+            return
+        }
+        update(id) { it.copy(companions = view) }
+        if (view.loaded) CompanionThreads.update(id, view.companions)
     }
 
     private fun apply(id: String, snap: CoreHost.SharedSnapshot) {
@@ -129,8 +179,13 @@ internal class AllDevicesModel(
         val workspaces = snap.workspaces?.data
         val attention = snap.attention?.data
         if (view?.auth_state in HostsModel.WIPED) {
-            update(id) { it.copy(workspaces = null, attention = null, cachedAtMs = null, synced = false) }
+            update(id) { it.copy(workspaces = null, attention = null, companions = null, cachedAtMs = null, synced = false) }
+            CompanionThreads.update(id, emptyList())
             return
+        }
+        if (view?.auth_state == "repair_required" || view?.trust_proposal != null) {
+            update(id) { it.copy(companions = null) }
+            CompanionThreads.update(id, emptyList())
         }
         update(id) { p ->
             val synced = p.synced || view?.sync_state == "ready"
@@ -226,18 +281,23 @@ private val byRecency = compareByDescending<ListRow> { it.lastActivityMs ?: Long
     .thenBy { it.device }.thenBy { it.workspaceId }.thenBy { it.threadId }
 
 /** One device's sections from its own projection: the core's attention lists, or its thread states as a fallback. */
-internal fun deviceSections(device: DeviceProjection, wsId: String?, hidden: Set<String>, stale: Boolean, recentLimit: Int = 8): ListSections {
+internal fun deviceSections(device: DeviceProjection, wsId: String?, hidden: Set<String>, stale: Boolean, recentLimit: Int = 8,
+    hiddenByHost: Set<String> = emptySet()): ListSections {
     val items = device.workspaces?.items.orEmpty()
     val labels = workspaceLabels(items)
     val threads = items.flatMap { it.threads }.associateBy { it.workspace_id to it.thread_id }
     val openIds = items.filter { it.open }.map { it.workspace_id }.toSet()
+    val deviceHidden = if (hiddenByHost.isEmpty()) hidden else hidden + hiddenByHost.mapNotNull { key ->
+        val sep = key.indexOf('\u001f')
+        if (sep > 0 && key.substring(0, sep) == device.hostId) key.substring(sep + 1) else null
+    }
     fun row(ws: String, id: String, title: String, status: String, at: Long?, state: ChatState): ListRow {
         val known = threads[ws to id]
         return ListRow(device.hostId, device.label, ws, id, title.ifBlank { known?.title.orEmpty() }, known?.provider,
             status.ifEmpty { known?.status.orEmpty() }, state, at ?: known?.last_activity_at_ms,
             labels[ws] ?: items.find { it.workspace_id == ws }?.label ?: ws, known?.orchestration_subtitle.orEmpty(), stale)
     }
-    fun inScope(ws: String, thread: String) = (wsId == null || ws == wsId) && thread !in hidden
+    fun inScope(ws: String, thread: String) = (wsId == null || ws == wsId) && ws != COMPANIONS_WORKSPACE_ID && thread !in deviceHidden
     val seen = HashSet<Pair<String, String>>()
     fun List<ListRow>.once() = filter { seen.add(it.workspaceId to it.threadId) }
     val attention = device.attention
@@ -261,25 +321,26 @@ internal fun deviceSections(device: DeviceProjection, wsId: String?, hidden: Set
     }
     if (wsId != null) {
         val ws = items.find { it.workspace_id == wsId }
-        val all = ws?.let(::workspaceThreads).orEmpty().filter { listed(it) && it.thread_id !in hidden }
+        val all = ws?.let(::workspaceThreads).orEmpty().filter { listed(it) && it.thread_id !in deviceHidden }
         val (archived, current) = all.partition { it.archived }
         val chats = current.map { row(it.workspace_id, it.thread_id, it.title, it.status, it.last_activity_at_ms, chatState(it.state)) }.once()
         return ListSections(needs, running, chats, archived.size)
     }
     val recent = (attention?.recent?.filter { inScope(it.workspace_id, it.thread_id) && (it.workspace_id in openIds || threads[it.workspace_id to it.thread_id] == null) }
         ?.map { row(it.workspace_id, it.thread_id, it.title, it.status, it.last_activity_at_ms, chatState(it.state)) }
-        ?: recentThreads(device.workspaces, limit = recentLimit * 2, hidden = hidden)
+        ?: recentThreads(device.workspaces, limit = recentLimit * 2, hidden = deviceHidden)
             .map { row(it.workspace_id, it.thread_id, it.title, it.status, it.last_activity_at_ms, chatState(it.state)) })
         .once().take(recentLimit)
     return ListSections(needs, running, recent)
 }
 
 /** Every visible device's sections, merged by recency. Same-named workspaces stay separate rows. */
-internal fun mergedSections(state: DevicesState, filter: ListFilter, hidden: Set<String>, query: String = ""): ListSections {
+internal fun mergedSections(state: DevicesState, filter: ListFilter, hidden: Set<String>, query: String = "",
+    hiddenByHost: Set<String> = emptySet()): ListSections {
     val visible = visibleDevices(state.devices, filter)
     val parts = visible.filter { it.hasData }.map { d ->
         val stale = deviceStatus(d, state.networkAvailable) == DeviceStatus.Offline
-        deviceSections(d, filter.wsId.takeIf { filter.wsHost == d.hostId }, hidden, stale)
+        deviceSections(d, filter.wsId.takeIf { filter.wsHost == d.hostId }, hidden, stale, hiddenByHost = hiddenByHost)
     }
     val q = query.trim()
     fun List<ListRow>.matching() = if (q.isEmpty()) this else filter {

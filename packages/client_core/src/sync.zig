@@ -333,11 +333,13 @@ pub fn pushFrom(tx: *host.Transaction, socket: ?[]const u8, text: []const u8) ho
             if (!eq(expected, instance)) {
                 try tx.invalidateTransport();
                 reset(tx);
+                host.companion.onReconnect(tx, true);
                 _ = try rpc.beginHandshake(tx);
                 return;
             }
         }
         try delta.hello(tx, socket);
+        host.companion.onReconnect(tx, false);
         // If the socket reconnected while RPC stayed ready, but an earlier seed
         // failed or never completed (so delta could not negotiate), refresh now
         // instead of waiting for manual pull-to-refresh.

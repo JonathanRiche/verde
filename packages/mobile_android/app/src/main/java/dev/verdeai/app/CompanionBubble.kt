@@ -360,7 +360,9 @@ internal class CompanionDockState(val name: String, val character: AvatarSpec, v
     /** A7-1: chats the core lists as failed and unseen. */
     val failed: Int = 0,
     /** The sidebar row's tap: the companion's full-screen chat (Companions > name). Null keeps [onToggle]. */
-    val onOpenChat: (() -> Unit)? = null)
+    val onOpenChat: (() -> Unit)? = null,
+    /** Unified companion roster count across authorized connected hosts (counts companions, not devices). */
+    val rosterCount: Int = 0)
 
 /** Moss in the permanent sidebar instead of floating over content: tap to open, plus talk and Live. */
 @Composable
@@ -531,8 +533,16 @@ internal fun CompanionHeaderButton(state: CompanionDockState) {
         .clearAndSetSemantics {
             testTag = COMPANION_HEADER
             role = Role.Button
-            contentDescription = bubbleDescription(state.name, state.count, state.failed); stateDescription = bubbleStateValue(state)
-            onClick(label = "Open ${state.name}") { open(); true }
+            contentDescription = if (state.rosterCount >= 2) {
+                buildString {
+                    append("Companions, ${state.rosterCount} companions")
+                    if (state.count > 0) append(", ${needsLabel(state.count)}")
+                }
+            } else {
+                bubbleDescription(state.name, state.count, state.failed)
+            }
+            stateDescription = bubbleStateValue(state)
+            onClick(label = if (state.rosterCount >= 2) "Show companions" else "Open ${state.name}") { open(); true }
             customActions = buildList {
                 val talk = state.talk
                 if (talk != null) add(CustomAccessibilityAction(if (talking) "Stop and send" else "Talk to ${state.name}") {
@@ -552,6 +562,12 @@ internal fun CompanionHeaderButton(state: CompanionDockState) {
             }
         }
         if (state.count > 0) NeedsBadge(state.count, Modifier.align(Alignment.TopEnd))
+        else if (state.rosterCount >= 2) Box(
+            Modifier.align(Alignment.TopEnd).background(VerdeColors.Accent, CircleShape).padding(horizontal = 5.dp, vertical = 1.dp)
+                .testTag("companion-roster-count"),
+        ) {
+            Text("${state.rosterCount}", style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp), color = VerdeColors.Background)
+        }
         state.chip.text?.let { text ->
             androidx.compose.ui.window.Popup(alignment = Alignment.TopEnd,
                 offset = with(LocalDensity.current) { IntOffset(0, 52.dp.roundToPx()) },

@@ -1013,7 +1013,11 @@ fn activatePaletteHit(state: *runtime.AppState, hit: SidebarHit) void {
             state.openSettingsModal();
         },
         .companions => @import("needs_you_view.zig").openNeedsYouList(state), // companions-v2 @mention agent: main-area Needs-you list
-        .companions_toggle => state.companion_controller.sidebar_collapsed = !state.companion_controller.sidebar_collapsed,
+        .companions_toggle => switch (state.companion_roster.sidebarAction()) {
+            .direct_open => |idx| companion_ui.openFullView(state, idx, null),
+            .open_empty_create => companion_ui.openNewCompanion(state),
+            .open_list, .open_loading => state.companion_controller.sidebar_collapsed = !state.companion_controller.sidebar_collapsed,
+        },
         .companions_add => companion_ui.openNewCompanion(state),
         .companion_row, .companion_here => companion_ui.openFullView(state, hit.project_index, null),
     }
@@ -2155,24 +2159,31 @@ fn renderCompanionsSection(state: *runtime.AppState, rect: palette.Rect, clip: p
         y += row_h;
     }
 
-    // COMPANIONS caption with fold chevron and "+".
+    const count = companion_ui.sidebarCompanionCount(state);
+    // COMPANIONS caption with fold chevron, companion count (not device count), and "+".
     const caption_h = theme.scaledUi(SIDEBAR_COMPANION_CAPTION_H_CSS);
     const add_w = theme.scaledUi(24.0);
     const caption: palette.Rect = .{ .x = rect.x, .y = y, .w = rect.w - add_w - theme.scaledUi(4.0), .h = caption_h };
     const add: palette.Rect = .{ .x = rect.x + rect.w - add_w, .y = y + (caption_h - add_w) * 0.5, .w = add_w, .h = add_w };
     const collapsed = state.companion_controller.sidebar_collapsed;
     const caption_font = theme.scaledUi(SIDEBAR_SECTION_LABEL_FONT_CSS);
+    const arena = state.palette_frame_text_arena.allocator();
+    const caption_text = if (count >= 2)
+        (if (collapsed)
+            (std.fmt.allocPrint(arena, "⌂ COMPANIONS ({d}) ›", .{count}) catch "⌂ COMPANIONS ›")
+        else
+            (std.fmt.allocPrint(arena, "⌂ COMPANIONS ({d})", .{count}) catch "⌂ COMPANIONS"))
+    else if (collapsed) "⌂ COMPANIONS ›" else "⌂ COMPANIONS";
     if (companionsHovered(.companions_toggle, 0)) queuePaletteRoundedRect(state, caption, paletteColor(hoverFill()), theme.scaledUi(6.0));
-    queuePaletteText(state, .{ .x = caption.x + theme.scaledUi(4.0), .y = @round(caption.y + (caption_h - caption_font * 1.3) * 0.5), .w = caption.w, .h = caption_font * 1.3 }, if (collapsed) "⌂ COMPANIONS ›" else "⌂ COMPANIONS", paletteColor(theme.COLOR_TEXT_MUTED), caption_font, clip);
+    queuePaletteText(state, .{ .x = caption.x + theme.scaledUi(4.0), .y = @round(caption.y + (caption_h - caption_font * 1.3) * 0.5), .w = caption.w, .h = caption_font * 1.3 }, caption_text, paletteColor(theme.COLOR_TEXT_MUTED), caption_font, clip);
     addPaletteHit(caption, .companions_toggle, 0, 0);
-    offerTooltip(state, caption, if (collapsed) "Show companions" else "Hide companions");
+    offerTooltip(state, caption, if (count == 1) "Open companion" else if (collapsed) "Show companions" else "Hide companions");
     renderPaletteSidebarActionIcon(state, add, NF_COD_ADD, companionsHovered(.companions_add, 0), clip);
     addPaletteHit(add, .companions_add, 0, 0);
     offerTooltip(state, add, "New companion");
     y += caption_h;
     if (collapsed) return;
 
-    const count = companion_ui.sidebarCompanionCount(state);
     const avatar = theme.scaledUi(22.0);
     if (count == 0) {
         const row: palette.Rect = .{ .x = rect.x, .y = y, .w = rect.w, .h = row_h };
@@ -2180,18 +2191,23 @@ fn renderCompanionsSection(state: *runtime.AppState, rect: palette.Rect, clip: p
         if (hovered) queuePaletteRoundedRect(state, row, paletteColor(hoverFill()), theme.scaledUi(8.0));
         const cy = row.y + row.h * 0.5;
         companion_ui.drawSidebarAvatar(state, .{ .x = row.x + theme.scaledUi(5.0), .y = cy - avatar * 0.5, .w = avatar, .h = avatar }, clip);
-        queuePaletteText(state, .{ .x = row.x + avatar + theme.scaledUi(15.0), .y = @round(cy - font * 0.65), .w = row.w - avatar - theme.scaledUi(20.0), .h = font * 1.3 }, "New companion", paletteColor(if (hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), font, clip);
-        addPaletteHit(row, .companions_add, 1, 0);
-        offerTooltip(state, row, "Create your first companion");
+        const loading_remote = state.companion_roster.remote_host_count > 0 and state.companion_roster.anyHostLoading();
+        const empty_label = if (loading_remote) "Loading companions…" else "New companion";
+        queuePaletteText(state, .{ .x = row.x + avatar + theme.scaledUi(15.0), .y = @round(cy - font * 0.65), .w = row.w - avatar - theme.scaledUi(20.0), .h = font * 1.3 }, empty_label, paletteColor(if (hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), font, clip);
+        if (!loading_remote) {
+            addPaletteHit(row, .companions_add, 1, 0);
+            offerTooltip(state, row, "Create your first companion");
+        }
         return;
     }
     const panel_open = state.companion_controller.visibility == .sidecar_open;
+    const show_home_device = count >= 2 or state.companion_roster.multiHost();
     for (0..count) |index| {
         const info = companion_ui.sidebarCompanion(state, index);
         const row: palette.Rect = .{ .x = rect.x, .y = y, .w = rect.w, .h = row_h };
         y += row_h;
         const hovered = companionsHovered(.companion_row, index);
-        const main_selected = !needs_selected and state.companionMainViewActive() and state.companion_roster.indexForThread(state.currentProject().id, state.currentThread().local_thread_id) == index;
+        const main_selected = !needs_selected and !info.is_remote and state.companionMainViewActive() and state.companion_roster.indexForThread(state.currentProject().id, state.currentThread().local_thread_id) == index;
         if (main_selected or (info.active and panel_open)) {
             queuePaletteRoundedRect(state, row, paletteColor(selectedRowFill()), theme.scaledUi(8.0));
             const bar_w = @max(@round(theme.scaledUi(3.0)), 2.0);
@@ -2213,20 +2229,35 @@ fn renderCompanionsSection(state: *runtime.AppState, rect: palette.Rect, clip: p
         const show_companion_badge = info.needs_you > 0 and !(count == 1 and info.needs_you == needs_total);
         if (show_companion_badge) {
             right = renderCompanionBadge(state, row, info.needs_you, true, clip) - theme.scaledUi(6.0);
-        } else {
-            var meta_buf: [24]u8 = undefined;
-            // R5: "Setting up" while its first-run onboarding is open.
+        }
+        // Always clearly name the companion's home device in multi-companion lists
+        // or for remote companions, and surface offline availability clearly.
+        {
+            var meta_buf: [64]u8 = undefined;
             const setting_up = index < state.companion_roster.count and state.companion_roster.entries[index].setup_pending;
-            const meta = if (setting_up) "Setting up" else if (info.workspaces > 0) std.fmt.bufPrint(&meta_buf, "{d} ws", .{info.workspaces}) catch "" else "idle";
-            const meta_w = text_measure.textWidth(.ui, meta_font, meta);
-            queuePaletteText(state, .{ .x = right - meta_w, .y = @round(cy - meta_font * 0.65), .w = meta_w + 1.0, .h = meta_font * 1.3 }, meta, paletteColor(theme.COLOR_TEXT_SUBTLE), meta_font, clip);
-            right -= meta_w + theme.scaledUi(6.0);
+            const meta: []const u8 = if (!info.host_online)
+                (std.fmt.bufPrint(&meta_buf, "{s} · offline", .{info.host_label}) catch "offline")
+            else if (show_home_device or info.is_remote)
+                info.host_label
+            else if (show_companion_badge)
+                ""
+            else if (setting_up)
+                "Setting up"
+            else if (info.workspaces > 0)
+                (std.fmt.bufPrint(&meta_buf, "{d} ws", .{info.workspaces}) catch "")
+            else
+                "idle";
+            if (meta.len > 0) {
+                const meta_w = text_measure.textWidth(.ui, meta_font, meta);
+                queuePaletteText(state, .{ .x = right - meta_w, .y = @round(cy - meta_font * 0.65), .w = meta_w + 1.0, .h = meta_font * 1.3 }, meta, paletteColor(if (!info.host_online) theme.warning() else theme.COLOR_TEXT_SUBTLE), meta_font, clip);
+                right -= meta_w + theme.scaledUi(6.0);
+            }
         }
         const label_x = row.x + theme.scaledUi(5.0) + avatar + theme.scaledUi(10.0);
-        const label = if (info.lead) std.fmt.allocPrint(state.palette_frame_text_arena.allocator(), "{s} ★", .{info.name}) catch info.name else info.name;
+        const label = if (info.lead) std.fmt.allocPrint(arena, "{s} ★", .{info.name}) catch info.name else info.name;
         queuePaletteText(state, .{ .x = label_x, .y = @round(cy - font * 0.65), .w = @max(right - label_x, theme.scaledUi(24.0)), .h = font * 1.3 }, label, paletteColor(if (main_selected or hovered or (info.active and panel_open)) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), font, clip);
         addPaletteHit(row, .companion_row, index, 0);
-        offerTooltip(state, row, std.fmt.allocPrint(state.palette_frame_text_arena.allocator(), "Open {s}", .{info.name}) catch "Open companion");
+        offerTooltip(state, row, std.fmt.allocPrint(arena, "Open {s} ({s})", .{ info.name, info.host_label }) catch "Open companion");
     }
 }
 
@@ -4677,4 +4708,55 @@ test "pinned Companions row shows by default and hides with its setting" {
     state.palette_overlay_batch.clear();
     renderPalette(&state, rail);
     try std.testing.expect(hasCompanionsHit() == null);
+}
+
+test "desktop sidebar unified multi-host roster: 0/1/2+, identical names, home device labels, and Herdr coexistence" {
+    const storage_mod = @import("../state/storage.zig");
+    const app_config = @import("../app/config.zig");
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, app_config.AppConfig{ .companion_enabled = true }, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    const rail: palette.Rect = .{ .x = 0, .y = 0, .w = 260, .h = 700 };
+
+    // 0 companions settled -> empty/create flow.
+    try state.companion_roster.applyList(allocator, "{\"revision\":1,\"companions\":[]}");
+    try std.testing.expectEqual(@import("../state/companion_roster.zig").SidebarAction.open_empty_create, state.companion_roster.sidebarAction());
+
+    // 1 remote companion while local has 0 -> single row, direct open on toggle!
+    try state.companion_roster.applyRemoteHostList(allocator, "prof-lightning", "rt-lightning", "Lightning", true,
+        \\{"revision":1,"active_id":"cmp_j","companions":[{"id":"cmp_j","name":"Juniper","thread_id":"th-l","workspace_id":"verde-companions"}]}
+    );
+    state.palette_overlay_batch.clear();
+    renderPalette(&state, rail);
+    var rows: usize = 0;
+    for (palette_hits[0..palette_hit_count]) |hit| if (hit.kind == .companion_row) {
+        rows += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 1), rows);
+    try std.testing.expectEqualStrings("Lightning", companion_ui.sidebarCompanion(&state, 0).host_label);
+
+    // 2 identically named companions across local + remote -> 2 distinct selectable rows with home device labels!
+    try state.companion_roster.applyList(allocator,
+        \\{"revision":2,"active_id":"cmp_j","companions":[{"id":"cmp_j","name":"Juniper","thread_id":"th-local","workspace_id":"verde-companions"}]}
+    );
+    state.palette_overlay_batch.clear();
+    renderPalette(&state, rail);
+    rows = 0;
+    for (palette_hits[0..palette_hit_count]) |hit| if (hit.kind == .companion_row) {
+        rows += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 2), rows);
+    try std.testing.expectEqualStrings("This device", companion_ui.sidebarCompanion(&state, 0).host_label);
+    try std.testing.expectEqualStrings("Lightning", companion_ui.sidebarCompanion(&state, 1).host_label);
+    try std.testing.expect(!companion_ui.sidebarCompanion(&state, 0).is_remote);
+    try std.testing.expect(companion_ui.sidebarCompanion(&state, 1).is_remote);
 }

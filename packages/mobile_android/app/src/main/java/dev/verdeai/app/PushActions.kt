@@ -28,6 +28,26 @@ internal fun notificationRoute(link: ThreadLink, companions: List<CompanionEntry
     (link.companionId ?: companions.firstOrNull { it.thread_id == link.threadId && it.workspace_id == link.workspaceId }?.id)
         ?.let(Routes::companion) ?: Routes.thread(link.workspaceId, link.threadId)
 
+/** Resolves the companion id for a notification link across the unified roster and active host. */
+internal fun resolveNotificationCompanionId(
+    link: ThreadLink,
+    roster: UnifiedCompanionRoster,
+    activeHostCompanions: List<CompanionEntry> = emptyList(),
+): String? = link.companionId
+    ?: roster.findByThread(link.hostId, link.workspaceId, link.threadId)?.entry?.id
+    ?: activeHostCompanions.firstOrNull { it.thread_id == link.threadId && it.workspace_id == link.workspaceId }?.id
+
+/** Host-qualified route for a notification link, resolving companion identity across the unified roster. */
+internal fun notificationRouteOnHost(
+    link: ThreadLink,
+    roster: UnifiedCompanionRoster,
+    activeHostCompanions: List<CompanionEntry> = emptyList(),
+): String {
+    val companionId = resolveNotificationCompanionId(link, roster, activeHostCompanions)
+    return if (companionId != null) Routes.companion(link.hostId, companionId)
+    else Routes.thread(link.workspaceId, link.threadId)
+}
+
 /**
  * The screen a tapped notification or action shows. Approve/Reply/Stop still act on the notified
  * thread through the core; only the screen differs for a companion's push.

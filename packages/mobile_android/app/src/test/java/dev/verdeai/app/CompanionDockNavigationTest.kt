@@ -84,6 +84,7 @@ class CompanionDockNavigationTest {
         activeHost: String = savedHosts.first().id,
         activeCompanionId: String = ASTRA,
         requireFocusBeforeThread: Boolean = false,
+        companionsByHost: Map<String, List<CompanionEntry>>? = null,
     ) {
         val store = Store()
         store.values[HostsModel.CATALOG_KEY] = CoreJson.encodeToString(HostCatalog(savedHosts, activeHost))
@@ -93,7 +94,18 @@ class CompanionDockNavigationTest {
                 @Suppress("UNCHECKED_CAST")
                 override fun <T : ViewModel> create(modelClass: Class<T>): T = when (modelClass) {
                     HostsModel::class.java -> HostsModel(store, signals, ViewCache(Store())) { saved ->
-                        val fake = FakeCore(saved, activeCompanionId = activeCompanionId, requireFocusBeforeThread = requireFocusBeforeThread).also(cores::add)
+                        val initial = companionsByHost?.get(saved.id) ?: if (saved.id == activeHost) {
+                            listOf(
+                                if (activeCompanionId == JUNIPER) CompanionEntry(JUNIPER, "Juniper", thread_id = JUNIPER_THREAD, workspace_id = COMPANIONS_WS)
+                                else CompanionEntry(ASTRA, "Astra", thread_id = ASTRA_THREAD, workspace_id = COMPANIONS_WS),
+                            )
+                        } else emptyList()
+                        val fake = FakeCore(
+                            saved,
+                            activeCompanionId = initial.firstOrNull { it.id == activeCompanionId }?.id ?: initial.firstOrNull()?.id.orEmpty(),
+                            requireFocusBeforeThread = requireFocusBeforeThread,
+                            initialCompanions = initial,
+                        ).also(cores::add)
                         CoreHost.create(Config(1, saved.id, saved.label, null, null, 1, "", 0uL), EffectExecutor(store, saved.id), fake)
                     }
                     else -> BrowseModel(hosts, ViewCache(Store()), signals)
@@ -189,8 +201,15 @@ class CompanionDockNavigationTest {
         assertFalse(exists(CHAT_LIST))
     }
 
+    private val twoHostCompanions = mapOf(
+        HOST to listOf(
+            CompanionEntry(JUNIPER, "Juniper", thread_id = JUNIPER_THREAD, workspace_id = COMPANIONS_WS),
+            CompanionEntry(ASTRA, "Astra", thread_id = ASTRA_THREAD, workspace_id = COMPANIONS_WS),
+        ),
+    )
+
     @Test fun moreCompanionsOpensTheFullSizeRosterAndANameOpensItsChat() {
-        launch()
+        launch(companionsByHost = twoHostCompanions)
         compose.onNodeWithTag(LIST_MORE).performClick()
         compose.onNodeWithText("Companions").performClick()
         await { exists(COMPANIONS_TAB_SCREEN) }
@@ -228,7 +247,7 @@ class CompanionDockNavigationTest {
     }
 
     @Test fun aNotificationForACompanionsOwnChatOpensItsCompanionNotAPlainChat() {
-        launch()
+        launch(companionsByHost = twoHostCompanions)
         // An older push without the companion id, for Juniper's own conversation.
         links.value = ThreadLink(HOST, COMPANIONS_WS, "th_juniper")
         assertFullSizeCompanion("Juniper")
@@ -719,11 +738,144 @@ class CompanionDockNavigationTest {
         await { !exists(COMPANION_SCREEN) && exists(COMPOSER_FIELD) }
     }
 
-    /** A paired host that syncs through a timer and serves two companions. */
+    // ---- Unified multi-daemon companion roster (0 / 1 / 2+, duplicate names, send/reply & draft isolation) ----
+
+    @Test fun zeroCompanionsAcrossTwoHostsOpensEmptyCreateFlowFromSidebar() {
+        launch(
+            savedHosts = listOf(SavedHost("lightning", "Lightning"), SavedHost("sls", "SLS")),
+            activeHost = "sls",
+            companionsByHost = mapOf("lightning" to emptyList(), "sls" to emptyList()),
+        )
+        compose.onNode(avatar).performClick()
+        await { exists(COMPANIONS_TAB_SCREEN) && exists("companions-create-card") }
+    }
+
+    @Test fun singleCompanionOnNonActiveHostOpensDirectlyFromSidebar() {
+        // Active host SLS has 0 companions; Lightning has 1 companion ("Juniper").
+        // Sidebar counts companions (1), NOT devices (2), and opens Lightning's Juniper directly!
+        launch(
+            savedHosts = listOf(SavedHost("sls", "SLS"), SavedHost("lightning", "Lightning")),
+            activeHost = "sls",
+            companionsByHost = mapOf(
+                "sls" to emptyList(),
+                "lightning" to listOf(CompanionEntry(JUNIPER, "Juniper", thread_id = JUNIPER_THREAD, workspace_id = COMPANIONS_WS)),
+            ),
+        )
+        await { compose.onAllNodes(hasContentDescription("Juniper", substring = true) and avatar).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNode(avatar).performClick()
+        assertFullSizeCompanion("Juniper")
+        await { compose.onAllNodesWithTag("companion-home-host").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("companion-home-host").assertTextEquals("Lightning")
+    }
+
+    @Test fun twoCompanionsOnSameHostOpenUnifiedSelectableListFromSidebar() {
+        launch(
+            savedHosts = listOf(SavedHost("lightning", "Lightning")),
+            activeHost = "lightning",
+            companionsByHost = mapOf(
+                "lightning" to listOf(
+                    CompanionEntry(JUNIPER, "Juniper", thread_id = JUNIPER_THREAD, workspace_id = COMPANIONS_WS),
+                    CompanionEntry(ASTRA, "Astra", thread_id = ASTRA_THREAD, workspace_id = COMPANIONS_WS),
+                ),
+            ),
+        )
+        await { compose.onAllNodes(hasContentDescription("2 companions", substring = true) and avatar).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNode(avatar).performClick()
+        await { exists(COMPANIONS_TAB_SCREEN) }
+        compose.onNodeWithTag("companion-card-lightning-$JUNIPER").assertExists()
+        compose.onNodeWithTag("companion-card-lightning-$ASTRA").assertExists().performClick()
+        assertFullSizeCompanion("Astra")
+    }
+
+    @Test fun identicalNamesAcrossTwoHostsShowHomeDeviceNamesIsolateDraftsAndRouteSendReplyToSelectedHome() {
+        launch(
+            savedHosts = listOf(SavedHost("lightning", "Lightning"), SavedHost("sls", "SLS")),
+            activeHost = "lightning",
+            companionsByHost = mapOf(
+                "lightning" to listOf(CompanionEntry("cmp_shared", "Juniper", thread_id = "th_lightning", workspace_id = COMPANIONS_WS)),
+                "sls" to listOf(CompanionEntry("cmp_shared", "Juniper", thread_id = "th_sls", workspace_id = COMPANIONS_WS)),
+            ),
+        )
+        val lightningCore = cores.first { it.saved.id == "lightning" }
+        val slsCore = cores.first { it.saved.id == "sls" }
+
+        // Sidebar counts 2 companions across 2 hosts and opens one unified selectable list.
+        await { compose.onAllNodes(hasContentDescription("2 companions", substring = true) and avatar).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNode(avatar).performClick()
+        await { exists(COMPANIONS_TAB_SCREEN) }
+        compose.onNodeWithTag("companion-card-lightning-cmp_shared")
+            .assertContentDescriptionContains("Lightning", substring = true)
+            .performClick()
+        assertFullSizeCompanion("Juniper")
+        compose.onNodeWithTag("companion-home-host").assertTextEquals("Lightning")
+
+        // Send a message on Lightning and verify actual send/reply hits Lightning ONLY.
+        await { exists(COMPOSER_FIELD) }
+        compose.onNodeWithTag(COMPOSER_FIELD).performTextInput("Hello Lightning")
+        flushDraftDebounce()
+        compose.onNodeWithTag(COMPOSER_SEND).performClick()
+        await { compose.onAllNodesWithText("Reply from Juniper on Lightning", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        assertTrue(lightningCore.events.any { it is EventSend && it.thread_id == "th_lightning" })
+        assertFalse(slsCore.events.any { it is EventSend })
+
+        // Leave an unsent draft on Lightning before switching to SLS's identically named Juniper.
+        compose.onNodeWithTag(COMPOSER_FIELD).performTextInput("Draft only for Lightning")
+        flushDraftDebounce()
+
+        // Go back to unified list and open SLS's Juniper.
+        backPress()
+        await { exists(COMPANIONS_TAB_SCREEN) }
+        compose.onNodeWithTag("companion-card-sls-cmp_shared")
+            .assertContentDescriptionContains("SLS", substring = true)
+            .performClick()
+        assertFullSizeCompanion("Juniper")
+        await { compose.onAllNodes(hasTestTag("companion-home-host") and hasText("SLS")).fetchSemanticsNodes().isNotEmpty() }
+        await { exists(COMPOSER_FIELD) }
+        // Draft isolation: Lightning's draft must NOT appear in SLS's composer.
+        assertTrue(compose.onAllNodes(hasTestTag(COMPOSER_FIELD) and hasText("Draft only for Lightning", substring = true)).fetchSemanticsNodes().isEmpty())
+
+        // Send on SLS and verify it routes strictly to SLS.
+        compose.onNodeWithTag(COMPOSER_FIELD).performTextInput("Hello SLS")
+        flushDraftDebounce()
+        compose.onNodeWithTag(COMPOSER_SEND).performClick()
+        await { compose.onAllNodesWithText("Reply from Juniper on SLS", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        assertTrue(slsCore.events.any { it is EventSend && it.thread_id == "th_sls" })
+
+        // Switch back to Lightning's Juniper and confirm its isolated draft survived intact!
+        backPress()
+        await { exists(COMPANIONS_TAB_SCREEN) }
+        compose.onNodeWithTag("companion-card-lightning-cmp_shared").performClick()
+        assertFullSizeCompanion("Juniper")
+        await { compose.onAllNodes(hasTestTag(COMPOSER_FIELD) and hasText("Draft only for Lightning", substring = true)).fetchSemanticsNodes().isNotEmpty() }
+    }
+
+    @Test @Config(qualifiers = "w360dp-h780dp")
+    fun phoneTwoHostsNotificationStillOpensTargetCompanionDirectlyBypassingList() {
+        launch(
+            savedHosts = listOf(SavedHost("lightning", "Lightning"), SavedHost("sls", "SLS")),
+            activeHost = "lightning",
+            companionsByHost = mapOf(
+                "lightning" to listOf(CompanionEntry("cmp_l", "Juniper", thread_id = "th_l", workspace_id = COMPANIONS_WS)),
+                "sls" to listOf(CompanionEntry("cmp_s", "Sage", thread_id = "th_s", workspace_id = COMPANIONS_WS)),
+            ),
+        )
+        await { compose.onAllNodes(hasContentDescription("2 companions", substring = true) and avatar).fetchSemanticsNodes().isNotEmpty() }
+        // Select SLS and deliver a push targeted at SLS's Sage -> opens Sage directly without showing list.
+        hosts.select("sls")
+        links.value = ThreadLink("sls", COMPANIONS_WS, "th_s", "cmp_s")
+        assertFullSizeCompanion("Sage")
+        assertFalse(exists(COMPANIONS_TAB_SCREEN))
+    }
+
+    /** A paired host that syncs through a timer and serves its configured companions. */
     private class FakeCore(
         val saved: SavedHost,
         activeCompanionId: String = ASTRA,
         private val requireFocusBeforeThread: Boolean = false,
+        initialCompanions: List<CompanionEntry> = listOf(
+            CompanionEntry(JUNIPER, "Juniper", thread_id = JUNIPER_THREAD, workspace_id = COMPANIONS_WS),
+            CompanionEntry(ASTRA, "Astra", thread_id = ASTRA_THREAD, workspace_id = COMPANIONS_WS),
+        ),
     ) : CoreBridge {
         val events = CopyOnWriteArrayList<Event>()
         @Volatile var freed = false
@@ -731,10 +883,7 @@ class CompanionDockNavigationTest {
         @Volatile var voiceSupported = true
         @Volatile private var activeId = activeCompanionId
         @Volatile private var lastCreated: CompanionCreated? = null
-        private val companions = CopyOnWriteArrayList(listOf(
-            CompanionEntry(JUNIPER, "Juniper", thread_id = JUNIPER_THREAD, workspace_id = COMPANIONS_WS),
-            CompanionEntry(ASTRA, "Astra", thread_id = ASTRA_THREAD, workspace_id = COMPANIONS_WS),
-        ))
+        private val companions = CopyOnWriteArrayList(initialCompanions)
         @Volatile private var focusedThread: String? = null
         private val extraRows = CopyOnWriteArrayList<ChatRow>()
         @Volatile private var row = HostView(saved.id, saved.label, null, null, null, "idle", Lifecycle.background, "paired", "empty",

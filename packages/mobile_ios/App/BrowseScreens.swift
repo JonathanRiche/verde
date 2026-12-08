@@ -18,26 +18,57 @@ enum BrowseRoute: Hashable {
     /// `chat`: the Changes chat filter, where a Comment on the diff goes first.
     case patch(workspace: String, root: String, path: String, chat: String? = nil)
     case workspaceFile(workspace: String, root: String, path: String, absolute: String)
-    /// The active companion's full-size chat (on the main host), a destination like any chat.
+    /// The active companion's full-size chat (on its authoritative home host), a destination like any chat.
     case companion
+    /// A specific companion on `HostRoute.host` (used when opening from the unified list across hosts).
+    case companionTarget(String)
+    /// The unified selectable list of all accessible companions across connected daemons.
+    case companionsList
 }
 
-/// The companion's full-size screen for the `.companion` route, built by the root view (which
-/// owns its voice, Live call and surface state).
-private struct CompanionDestinationKey: EnvironmentKey { static let defaultValue: (@MainActor () -> AnyView)? = nil }
+/// The companion's full-size screen for `.companion` / `.companionTarget`, built by the root view.
+private struct CompanionDestinationKey: EnvironmentKey { static let defaultValue: (@MainActor (String, String?) -> AnyView)? = nil }
+private struct CompanionsListDestinationKey: EnvironmentKey { static let defaultValue: (@MainActor () -> AnyView)? = nil }
 
 extension EnvironmentValues {
-    var companionDestination: (@MainActor () -> AnyView)? {
+    var companionDestination: (@MainActor (String, String?) -> AnyView)? {
         get { self[CompanionDestinationKey.self] }
         set { self[CompanionDestinationKey.self] = newValue }
+    }
+    var companionsListDestination: (@MainActor () -> AnyView)? {
+        get { self[CompanionsListDestinationKey.self] }
+        set { self[CompanionsListDestinationKey.self] = newValue }
+    }
+}
+
+func isCompanionRoute(_ route: BrowseRoute?) -> Bool {
+    switch route {
+    case .companion?, .companionTarget(_)?: return true
+    default: return false
     }
 }
 
 /// Opening the companion: nothing when it is on top, back to it when it is lower in the stack,
 /// else pushed on top of what is open so Back returns exactly there.
 func companionPath(_ path: [HostRoute], host: String) -> [HostRoute] {
-    if let index = path.firstIndex(where: { $0.route == .companion }) { return Array(path.prefix(through: index)) }
+    if let index = path.firstIndex(where: { $0.route == .companion && $0.host == host }) { return Array(path.prefix(through: index)) }
+    if let index = path.firstIndex(where: { $0.route == .companion }) {
+        var next = Array(path.prefix(upTo: index))
+        next.append(HostRoute(host: host, route: .companion))
+        return next
+    }
     return path + [HostRoute(host: host, route: .companion)]
+}
+
+func companionTargetPath(_ path: [HostRoute], host: String, companionID: String) -> [HostRoute] {
+    let target = HostRoute(host: host, route: .companionTarget(companionID))
+    if let index = path.firstIndex(of: target) { return Array(path.prefix(through: index)) }
+    return path + [target]
+}
+
+func companionsListPath(_ path: [HostRoute], host: String) -> [HostRoute] {
+    if let index = path.firstIndex(where: { $0.route == .companionsList }) { return Array(path.prefix(through: index)) }
+    return path + [HostRoute(host: host, route: .companionsList)]
 }
 
 /// The root view's navigation: the content stack and the companion's surface state, which outlive
@@ -49,12 +80,26 @@ final class AppNavigation {
 
     /// Every companion entry lands here: the header avatar, the Companions row, a notification,
     /// the call bar's full view.
-    func openCompanion(host: String) {
+    func openCompanion(host: String, companionID: String? = nil) {
+        if let companionID {
+            companionSurface.selectedTarget = CompanionIdentity(hostID: host, companionID: companionID)
+        }
         let next = companionPath(path, host: host)
         if next != path { path = next }
     }
 
-    var companionOnTop: Bool { path.last?.route == .companion }
+    func openCompanionTarget(host: String, companionID: String) {
+        companionSurface.selectedTarget = CompanionIdentity(hostID: host, companionID: companionID)
+        let next = companionTargetPath(path, host: host, companionID: companionID)
+        if next != path { path = next }
+    }
+
+    func openCompanionsList(host: String) {
+        let next = companionsListPath(path, host: host)
+        if next != path { path = next }
+    }
+
+    var companionOnTop: Bool { isCompanionRoute(path.last?.route) }
 }
 
 /// The workspace a screen belongs to, if any.
@@ -493,7 +538,7 @@ struct TitledSection<Content: View>: View {
 
 private func isThreadRoute(_ route: BrowseRoute) -> Bool {
     switch route {
-    case .thread, .companion: return true
+    case .thread, .companion, .companionTarget, .companionsList: return true
     default: return false
     }
 }
@@ -517,6 +562,7 @@ struct ContentStack<Root: View>: View {
     @Environment(\.adaptive) private var adaptive
     @Environment(\.companionLauncher) private var launcher
     @Environment(\.companionDestination) private var companionDestination
+    @Environment(\.companionsListDestination) private var companionsListDestination
     var body: some View {
         NavigationStack(path: $path) {
             root().minimalBackTitle().navigationDestination(for: HostRoute.self) { item in
@@ -547,7 +593,15 @@ struct ContentStack<Root: View>: View {
             WorkspaceFileRoute(browse: model, workspaceID: workspace, root: root, path: path, absolute: absolute)
         case .companion:
             // Its own header carries the name and controls; the bar only holds Back (and sidebar toggle when pushed).
-            (companionDestination?() ?? AnyView(EmptyContent()))
+            (companionDestination?(item.host, nil) ?? AnyView(EmptyContent()))
+                .environment(\.companionNavBarHidden, firstBesideList)
+                .toolbar(firstBesideList ? .hidden : .visible, for: .navigationBar)
+        case .companionTarget(let companionID):
+            (companionDestination?(item.host, companionID) ?? AnyView(EmptyContent()))
+                .environment(\.companionNavBarHidden, firstBesideList)
+                .toolbar(firstBesideList ? .hidden : .visible, for: .navigationBar)
+        case .companionsList:
+            (companionsListDestination?() ?? AnyView(EmptyContent()))
                 .environment(\.companionNavBarHidden, firstBesideList)
                 .toolbar(firstBesideList ? .hidden : .visible, for: .navigationBar)
         } }

@@ -1414,6 +1414,11 @@ fn dockNeedsYouCount(state: *runtime.AppState) usize {
 /// One COMPANIONS row in the sidebar (R2.2).
 pub const SidebarCompanion = struct {
     name: []const u8,
+    id: []const u8,
+    host_id: []const u8,
+    host_label: []const u8,
+    is_remote: bool,
+    host_online: bool,
     appearance: companion_roster.Appearance,
     lead: bool,
     needs_you: usize,
@@ -1428,16 +1433,21 @@ pub fn sidebarCompanionCount(state: *const runtime.AppState) usize {
 
 pub fn sidebarCompanion(state: *runtime.AppState, index: usize) SidebarCompanion {
     const roster = &state.companion_roster;
-    const entry = &roster.entries[@min(index, companion_roster.MAX_COMPANIONS - 1)];
+    const entry = &roster.entries[@min(index, companion_roster.MAX_UNIFIED_COMPANIONS - 1)];
     const active = index == roster.active_index;
     var needs: usize = entry.needs_you;
-    if (active) needs = @max(needs, dockNeedsYouCount(state) -| state.companion_controller.inboxNeedsYouCount());
+    if (active and !entry.is_remote) needs = @max(needs, dockNeedsYouCount(state) -| state.companion_controller.inboxNeedsYouCount());
     return .{
         .name = entry.name.slice(),
+        .id = entry.id.slice(),
+        .host_id = entry.hostIdSlice(),
+        .host_label = entry.hostLabelSlice(),
+        .is_remote = entry.is_remote,
+        .host_online = entry.host_online,
         .appearance = entry.appearance(),
         .lead = entry.lead,
         .needs_you = needs,
-        .workspaces = @max(if (active) crewWorkspaceCount(&state.companion_controller) else 0, indexWorkspaceCount(&state.companion_controller, entry.id.slice())),
+        .workspaces = if (entry.is_remote) 0 else @max(if (active) crewWorkspaceCount(&state.companion_controller) else 0, indexWorkspaceCount(&state.companion_controller, entry.id.slice())),
         .active = active,
     };
 }
@@ -1522,8 +1532,14 @@ pub fn openFromSidebar(state: *runtime.AppState) void {
 pub fn openFullView(state: *runtime.AppState, index: ?usize, tab: ?controller.FullTab) void {
     if (!state.isCompanionEnabled()) return;
     if (tab) |value| state.companion_controller.full_tab = value;
+    const target_index = index orelse state.companion_roster.active_index;
+    if (target_index < state.companion_roster.count and state.companion_roster.entries[target_index].is_remote) {
+        state.openRemoteCompanionView(target_index);
+        if (tab) |value| state.companion_controller.full_tab = value;
+        return;
+    }
     // The main view: the companion's thread in a normal chat pane.
-    if (state.openCompanionMainView(index orelse state.companion_roster.active_index)) {
+    if (state.openCompanionMainView(target_index)) {
         if (tab != null) {
             state.companion_controller.inspector_page = .companion;
             state.setSidePanelOpen(true);

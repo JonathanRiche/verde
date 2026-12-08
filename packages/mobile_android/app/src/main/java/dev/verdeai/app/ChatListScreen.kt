@@ -107,12 +107,13 @@ internal fun ChatListScreen(
     /** The permanent sidebar's collapse control. */
     onCollapse: (() -> Unit)? = null,
     hidden: Set<String> = emptySet(),
+    hiddenByHost: Set<String> = emptySet(),
     modifier: Modifier = Modifier,
 ) {
     val paired = pairedDevices(state.devices)
     val multi = paired.size > 1
     val visible = visibleDevices(state.devices, filter)
-    val sections = remember(state, filter, hidden, query) { mergedSections(state, filter, hidden, query) }
+    val sections = remember(state, filter, hidden, hiddenByHost, query) { mergedSections(state, filter, hidden, query, hiddenByHost) }
     val now = rememberListNow(sections.running.isNotEmpty())
     val colorIndex = state.devices.mapIndexed { i, d -> d.hostId to i }.toMap()
     val scope = workspaceFilterLabel(state, filter)

@@ -56,9 +56,11 @@ final class CompanionModel {
     }
 
     /// Live updates: whichever of the core view and the last read is newer.
+    /// Never returns a snapshot captured for a previous host after switching hosts.
     var list: CompanionList? {
         let live = coreView.flatMap { $0.loaded && $0.supported ? $0.list : nil }
-        switch (live, snapshot) {
+        let read = boundHost == browse.hostID ? snapshot : nil
+        switch (live, read) {
         case let (live?, read?): return live.revision >= read.revision ? live : read
         case let (live?, nil): return live
         case let (nil, read): return read
@@ -314,6 +316,7 @@ final class CompanionModel {
     }
 
     func select(_ id: String) async {
+        resetIfHostChanged()
         guard id != active?.id else { return }
         crewLinks = []
         if let error = await mutate({ client in
@@ -321,6 +324,18 @@ final class CompanionModel {
             adopt(revision: reply.revision) { $0.active_id = reply.activeID }
         }) { notice = error }
         await refresh()
+    }
+
+    /// Triggers a non-blocking `companion_refresh` intent on any connected host's core
+    /// so all-devices discovery keeps every paired host's companion roster live.
+    static func triggerHostRefresh(_ session: PairingModel) {
+        guard let host = session.host else { return }
+        let view = decodeCompanionView(session.store.snapshots["companion"])
+        guard view?.supported != false, view?.loading != true else { return }
+        let intentID = UUID().uuidString
+        _ = try? host.sendIntent { now, wall in
+            .companion_refresh(EventCompanionRefresh(now_ms: now, wall_time_ms: wall, intent_id: intentID))
+        }
     }
 
     /// The active companion's chat. The daemon creates it with the companion; this only waits for

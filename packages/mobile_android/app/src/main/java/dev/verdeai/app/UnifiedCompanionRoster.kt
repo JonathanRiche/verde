@@ -1,0 +1,208 @@
+package dev.verdeai.app
+
+import dev.verdeai.core.CompanionEntry
+import dev.verdeai.core.CompanionView
+import dev.verdeai.core.Workspace
+
+/*
+ * Live, unified companion roster across every authorized paired Verde daemon.
+ * Reuses AllDevices' per-host projections and core subscriptions, deduplicates
+ * repeated routes to the same canonical daemon (runtime_id), preserves distinct
+ * companions even when they share an identical display name, drops revoked
+ * hosts immediately without stale access, and drives the 0 / 1 / 2+ sidebar
+ * companion entry rule.
+ */
+
+internal val REVOKED_COMPANION_AUTH = setOf("unpaired", "signing_out", "signed_out", "repair_required")
+private val REVOKED_ERROR_CODES = setOf("repair_required", "runtime_changed", "access_revoked", "permission_denied", "unauthorized")
+
+internal data class CompanionIdentity(val hostId: String, val companionId: String) {
+    val routeKey: String get() = "$hostId\u001f$companionId"
+}
+
+internal data class UnifiedCompanionEntry(
+    val hostId: String,
+    val canonicalHostId: String,
+    val hostLabel: String,
+    val entry: CompanionEntry,
+    val available: Boolean,
+    val activeOnHost: Boolean,
+    val needsYou: Int,
+    val workspaces: List<Workspace> = emptyList(),
+    val status: DeviceStatus = DeviceStatus.Online,
+) {
+    val identity: CompanionIdentity get() = CompanionIdentity(hostId, entry.id)
+    val key: String get() = "$hostId:${entry.id}"
+}
+
+internal sealed interface SidebarCompanionAction {
+    data class DirectOpen(val hostId: String, val companionId: String) : SidebarCompanionAction
+    data object OpenList : SidebarCompanionAction
+    data object OpenEmptyOrCreate : SidebarCompanionAction
+    data object OpenLoading : SidebarCompanionAction
+}
+
+internal data class UnifiedCompanionRoster(
+    val entries: List<UnifiedCompanionEntry> = emptyList(),
+    val anyLoading: Boolean = false,
+    val anySupported: Boolean = false,
+    val offlineHosts: List<DeviceProjection> = emptyList(),
+    val revokedHosts: Set<String> = emptySet(),
+) {
+    /** Companions currently accessible on authorized connected daemons (counts companions, not devices). */
+    val accessibleCount: Int get() = entries.count { it.available }
+    val totalCount: Int get() = entries.size
+    val totalNeedsYou: Int get() = entries.sumOf { it.needsYou }
+    val multiHost: Boolean get() = entries.map { it.canonicalHostId }.distinct().size > 1
+
+    /**
+     * Sidebar companion entry behavior:
+     * - 2+ companions anywhere (including same host): one unified selectable list
+     * - exactly 1 accessible companion across hosts: open it directly on its authoritative home
+     * - 1 offline known companion: open the unified list showing offline state (never wrong-host create)
+     * - 0 companions while authorized hosts are still loading: loading state
+     * - 0 companions once settled: existing empty/create flow
+     */
+    val action: SidebarCompanionAction
+        get() = when {
+            entries.size >= 2 -> SidebarCompanionAction.OpenList
+            entries.size == 1 -> if (entries[0].available) {
+                SidebarCompanionAction.DirectOpen(entries[0].hostId, entries[0].entry.id)
+            } else {
+                SidebarCompanionAction.OpenList
+            }
+            anyLoading -> SidebarCompanionAction.OpenLoading
+            else -> SidebarCompanionAction.OpenEmptyOrCreate
+        }
+
+    fun find(hostId: String, companionId: String): UnifiedCompanionEntry? =
+        entries.firstOrNull { it.hostId == hostId && it.entry.id == companionId }
+
+    fun findByThread(hostId: String, workspaceId: String, threadId: String): UnifiedCompanionEntry? =
+        entries.firstOrNull { it.hostId == hostId && it.entry.workspace_id == workspaceId && it.entry.thread_id == threadId }
+
+    fun companionThreadKeys(): Set<String> =
+        entries.mapNotNull { e -> e.entry.thread_id.takeIf { it.isNotEmpty() }?.let { "${e.hostId}\u001f$it" } }.toSet()
+}
+
+internal fun isCompanionHostRevoked(device: DeviceProjection): Boolean {
+    val view = device.view ?: return false
+    if (view.auth_state in REVOKED_COMPANION_AUTH) return true
+    if (view.trust_proposal != null) return true
+    if (view.error?.code in REVOKED_ERROR_CODES) return true
+    if (view.phase == "ready" && view.scopes.isNotEmpty() && "chat:read" !in view.scopes) return true
+    return false
+}
+
+internal fun canonicalHostIdOf(device: DeviceProjection): String =
+    device.view?.runtime_id?.takeIf { it.isNotBlank() } ?: device.hostId
+
+internal fun isHostOnlineForCompanions(device: DeviceProjection, networkAvailable: Boolean): Boolean {
+    val view = device.view ?: return false
+    if (!networkAvailable || device.row?.fatal == true) return false
+    if (isCompanionHostRevoked(device)) return false
+    if (view.phase != "ready") return false
+    if (view.connection_notice && view.connection in setOf("failed", "reconnecting", "offline")) return false
+    return true
+}
+
+internal fun buildUnifiedCompanionRoster(
+    state: DevicesState,
+    activeHostId: String?,
+    activeHostCompanion: CompanionUiState? = null,
+): UnifiedCompanionRoster {
+    val revoked = LinkedHashSet<String>()
+    val candidates = mutableListOf<DeviceProjection>()
+    for (device in state.devices) {
+        if (isCompanionHostRevoked(device)) {
+            revoked.add(device.hostId)
+        } else {
+            candidates.add(device)
+        }
+    }
+
+    // Deduplicate repeated routes to the same authoritative daemon (same canonical runtime_id).
+    // Prefer an online route, then one with loaded companions, then the active host, then catalog order.
+    fun effectiveView(d: DeviceProjection): CompanionView? =
+        d.companions ?: activeHostCompanion?.takeIf { it.hostId == d.hostId }?.view
+
+    fun routeRank(d: DeviceProjection): Int {
+        var score = 0
+        if (isHostOnlineForCompanions(d, state.networkAvailable)) score += 8
+        val v = effectiveView(d)
+        if (v?.loaded == true) score += 4
+        if (v?.supported == true) score += 2
+        if (d.hostId == activeHostId) score += 1
+        return score
+    }
+
+    val chosenByCanonical = LinkedHashMap<String, DeviceProjection>()
+    for (device in candidates) {
+        val canonical = canonicalHostIdOf(device)
+        val prev = chosenByCanonical[canonical]
+        if (prev == null || routeRank(device) > routeRank(prev)) {
+            chosenByCanonical[canonical] = device
+        }
+    }
+
+    val entries = mutableListOf<UnifiedCompanionEntry>()
+    val seenIds = HashSet<Pair<String, String>>()
+    val offlineHosts = mutableListOf<DeviceProjection>()
+    var anyLoading = false
+    var anySupported = false
+
+    for ((canonical, device) in chosenByCanonical) {
+        val status = deviceStatus(device, state.networkAvailable)
+        val online = isHostOnlineForCompanions(device, state.networkAvailable)
+        val view = effectiveView(device)
+        val workspaces = device.workspaces?.items.orEmpty()
+        val hostLabel = device.label.ifBlank { device.view?.label?.ifBlank { null } ?: device.hostId }
+
+        if (view != null && !view.supported) continue
+        if (view != null && view.supported) anySupported = true
+
+        val loaded = view?.loaded == true
+        if (!loaded) {
+            if (status == DeviceStatus.Offline || (!online && device.view != null && device.view!!.phase == "failed")) {
+                offlineHosts.add(device)
+            } else if (view?.error == null) {
+                anyLoading = true
+                // Authorized paired host still connecting/loading companions may support them.
+                anySupported = true
+            }
+            continue
+        }
+
+        if (!online && view.companions.isEmpty()) {
+            offlineHosts.add(device)
+            continue
+        }
+
+        for (raw in view.companions) {
+            if (!seenIds.add(canonical to raw.id)) continue
+            val normalized = raw.copy(workspace_id = companionWorkspaceId(raw, workspaces))
+            val isActiveOnHost = normalized.id == view.active_id
+            entries.add(
+                UnifiedCompanionEntry(
+                    hostId = device.hostId,
+                    canonicalHostId = canonical,
+                    hostLabel = hostLabel,
+                    entry = normalized,
+                    available = online,
+                    activeOnHost = isActiveOnHost,
+                    needsYou = normalized.needs_you.toInt().coerceAtLeast(0),
+                    workspaces = workspaces,
+                    status = status,
+                ),
+            )
+        }
+    }
+
+    return UnifiedCompanionRoster(
+        entries = entries,
+        anyLoading = anyLoading,
+        anySupported = anySupported,
+        offlineHosts = offlineHosts,
+        revokedHosts = revoked,
+    )
+}

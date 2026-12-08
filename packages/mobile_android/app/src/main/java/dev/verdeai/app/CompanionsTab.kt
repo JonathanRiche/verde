@@ -186,7 +186,65 @@ private fun BottomTab(label: String, active: Boolean, modifier: Modifier, badge:
 // ---- Companions tab ----
 
 /** One card's data, computed by the shell from the companion list, the crew index and needs-you cards. */
-internal data class CompanionCardData(val entry: CompanionEntry, val active: Boolean, val state: CompanionState, val status: String, val needsYou: Int)
+internal data class CompanionCardData(
+    val entry: CompanionEntry,
+    val active: Boolean,
+    val state: CompanionState,
+    val status: String,
+    val needsYou: Int,
+    val hostId: String = "",
+    val hostLabel: String = "",
+    val available: Boolean = true,
+)
+
+internal fun unifiedCompanionCards(
+    roster: UnifiedCompanionRoster,
+    activeHostId: String?,
+    activeState: CompanionUiState,
+    activeSnapshot: CompanionSnapshot,
+    index: CompanionCrewIndexView? = null,
+    cards: CompanionNeedsYouView? = null,
+): List<CompanionCardData> {
+    val activeHostCards = if (activeHostId != null && activeState.hostId == activeHostId) {
+        companionCards(activeState, activeSnapshot, roster.entries.firstOrNull { it.hostId == activeHostId }?.workspaces.orEmpty(),
+            online = roster.entries.firstOrNull { it.hostId == activeHostId }?.available != false, index = index, cards = cards)
+            .associateBy { it.entry.id }
+    } else emptyMap()
+    return roster.entries.map { item ->
+        val detailed = if (item.hostId == activeHostId) activeHostCards[item.entry.id] else null
+        if (detailed != null) {
+            detailed.copy(
+                hostId = item.hostId,
+                hostLabel = item.hostLabel,
+                available = item.available,
+                state = if (!item.available) CompanionState.Blocked else detailed.state,
+                status = if (!item.available) "Offline · ${detailed.status}" else detailed.status,
+            )
+        } else {
+            val scopeText = companionScopeText(item.entry, item.workspaces)
+            val baseStatus = setupNote(item.entry) ?: companionStatusLine(
+                if (item.needsYou > 0) needsLabel(item.needsYou) else null,
+                emptyList(),
+                scopeText,
+            )
+            val pose = when {
+                !item.available -> CompanionState.Blocked
+                item.needsYou > 0 -> CompanionState.Waiting
+                else -> CompanionState.Idle
+            }
+            CompanionCardData(
+                entry = item.entry,
+                active = item.hostId == activeHostId && item.activeOnHost,
+                state = pose,
+                status = if (!item.available) "Offline · $baseStatus" else baseStatus,
+                needsYou = item.needsYou,
+                hostId = item.hostId,
+                hostLabel = item.hostLabel,
+                available = item.available,
+            )
+        }
+    }
+}
 
 internal fun companionCards(state: CompanionUiState, snapshot: CompanionSnapshot, workspaces: List<Workspace>, online: Boolean,
     index: CompanionCrewIndexView? = null, cards: CompanionNeedsYouView? = null): List<CompanionCardData> {
@@ -216,9 +274,26 @@ internal fun companionCards(state: CompanionUiState, snapshot: CompanionSnapshot
 }
 
 @Composable
-internal fun CompanionsTabScreen(state: CompanionUiState, cards: List<CompanionCardData>, onOpen: (String) -> Unit, onNew: () -> Unit,
-    onSettings: () -> Unit, onRetry: () -> Unit, onBack: (() -> Unit)? = null) {
-    val status = companionsStatus(state.view)
+internal fun CompanionsTabScreen(
+    state: CompanionUiState,
+    cards: List<CompanionCardData>,
+    onOpen: (String) -> Unit,
+    onNew: () -> Unit,
+    onSettings: () -> Unit,
+    onRetry: () -> Unit,
+    onBack: (() -> Unit)? = null,
+    roster: UnifiedCompanionRoster? = null,
+    onOpenTarget: ((hostId: String, companionId: String) -> Unit)? = null,
+    canCreateMore: Boolean = cards.size < MAX_COMPANIONS,
+) {
+    val status = if (roster != null) {
+        when {
+            roster.entries.isNotEmpty() -> CompanionsStatus.Ready
+            roster.anyLoading -> CompanionsStatus.Loading
+            roster.anySupported -> CompanionsStatus.Ready
+            else -> companionsStatus(state.view)
+        }
+    } else companionsStatus(state.view)
     Column(Modifier.fillMaxSize().testTag(COMPANIONS_TAB_SCREEN)) {
         val sidebarToggle = LocalSidebarToggle.current
         val back = onBack?.takeIf { LocalBackVisible.current != false }
@@ -236,10 +311,28 @@ internal fun CompanionsTabScreen(state: CompanionUiState, cards: List<CompanionC
                 Button(onClick = onRetry, shape = MaterialTheme.shapes.small) { Text("Retry") }
             }
             CompanionsStatus.Ready -> LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(cards, key = { it.entry.id }) { CompanionCard(it) { onOpen(it.entry.id) } }
+                items(cards, key = { if (it.hostId.isNotEmpty()) "${it.hostId}:${it.entry.id}" else it.entry.id }) { card ->
+                    CompanionCard(card) {
+                        if (onOpenTarget != null && card.hostId.isNotEmpty()) onOpenTarget(card.hostId, card.entry.id)
+                        else onOpen(card.entry.id)
+                    }
+                }
+                if (roster != null && roster.offlineHosts.isNotEmpty()) {
+                    item(key = "offline-hosts") {
+                        val names = roster.offlineHosts.joinToString(", ") { it.label }
+                        Text("Offline: $names", Modifier.padding(horizontal = 4.dp, vertical = 2.dp).testTag("companions-offline-note"),
+                            style = MaterialTheme.typography.bodySmall, color = VerdeColors.Muted)
+                    }
+                }
+                if (roster != null && roster.anyLoading && cards.isNotEmpty()) {
+                    item(key = "loading-hosts") {
+                        Text("Syncing other connected devices…", Modifier.padding(horizontal = 4.dp, vertical = 2.dp).testTag("companions-loading-note"),
+                            style = MaterialTheme.typography.bodySmall, color = VerdeColors.Muted)
+                    }
+                }
                 item(key = "new") {
                     if (cards.isEmpty()) FirstCompanionCreateCard(onNew)
-                    else if (cards.size < MAX_COMPANIONS) OutlinedButton(onClick = onNew, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag(COMPANION_NEW),
+                    else if (canCreateMore) OutlinedButton(onClick = onNew, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag(COMPANION_NEW),
                         shape = RoundedCornerShape(14.dp)) {
                         Icon(Icons.Filled.Add, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("New companion")
                     }
@@ -252,16 +345,30 @@ internal fun CompanionsTabScreen(state: CompanionUiState, cards: List<CompanionC
 @Composable
 private fun CompanionCard(card: CompanionCardData, onClick: () -> Unit) {
     val e = card.entry
-    Row(Modifier.testTag("companion-card-${e.id}").fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(VerdeColors.PanelAlt)
-        .clickable(role = Role.Button, onClickLabel = "Open ${e.displayName}", onClick = onClick)
-        .nameOnly(listOfNotNull(e.displayName, "lead".takeIf { e.lead }, card.status,
-            card.needsYou.takeIf { it > 0 }?.let(::needsLabel)).joinToString(", "))
+    val tag = if (card.hostId.isNotEmpty()) "companion-card-${card.hostId}-${e.id}" else "companion-card-${e.id}"
+    val home = card.hostLabel.takeIf { it.isNotBlank() }
+    val description = listOfNotNull(
+        e.displayName,
+        home,
+        "lead".takeIf { e.lead },
+        card.status,
+        card.needsYou.takeIf { it > 0 }?.let(::needsLabel),
+    ).joinToString(", ")
+    Row(Modifier.testTag(tag).fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(VerdeColors.PanelAlt)
+        .clickable(role = Role.Button, onClickLabel = if (home != null) "Open ${e.displayName} on $home" else "Open ${e.displayName}", onClick = onClick)
+        .nameOnly(description)
         .padding(12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         CompanionAvatar(e.avatar, card.state, size = 46.dp)
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(e.displayName + if (e.lead) " \u2605" else "", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, maxLines = 1,
                     overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                if (home != null) {
+                    Box(Modifier.clip(RoundedCornerShape(6.dp)).background(VerdeColors.Panel).border(1.dp, VerdeColors.Border, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 6.dp, vertical = 1.dp)) {
+                        Text(home, style = MaterialTheme.typography.labelSmall, color = VerdeColors.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
                 if (card.needsYou > 0) Box(Modifier.background(VerdeColors.Warning, CircleShape).padding(horizontal = 7.dp, vertical = 1.dp)) {
                     Text("${card.needsYou}", style = MaterialTheme.typography.labelSmall, color = VerdeColors.Background)
                 }
@@ -317,6 +424,11 @@ internal fun CompanionScreen(
     onLiveSettings: () -> Unit = {},
     onRetry: () -> Unit = companion::refresh,
     onHosts: () -> Unit = {},
+    hostId: String = "",
+    hostLabelOverride: String? = null,
+    hostRevoked: Boolean = false,
+    hostMissing: Boolean = false,
+    showHostLabel: Boolean = false,
 ) {
     val state by companion.state.collectAsState()
     val index by companion.crewIndex.collectAsState()
@@ -328,9 +440,10 @@ internal fun CompanionScreen(
     val liveUi = live?.ui?.collectAsState()?.value
     val liveSupported = live?.voice?.collectAsState()?.value?.supported != false
     val cards by companion.needsYouCards.collectAsState()
-    val entry = state.companions?.firstOrNull { it.id == id }
-    LaunchedEffect(id, entry != null) {
-        if (entry == null) return@LaunchedEffect
+    val hostMatches = hostId.isEmpty() || (state.hostId == hostId && browse.hostId == hostId)
+    val entry = if (hostMatches && !hostRevoked && !hostMissing) state.companions?.firstOrNull { it.id == id } else null
+    LaunchedEffect(hostId, id, entry != null, hostMatches) {
+        if (!hostMatches || entry == null) return@LaunchedEffect
         if (state.active?.id != id) companion.switchTo(id)
         companion.refreshCrewIndex()
         companion.refreshNeedsYou(id)
@@ -338,15 +451,33 @@ internal fun CompanionScreen(
         companion.refreshActivity(id)
     }
     val host = browse.host
-    val online = host?.phase == "ready" && browse.networkAvailable
-    val hostLabel = browse.row?.saved?.label ?: host?.label
+    val online = hostMatches && host?.phase == "ready" && browse.networkAvailable
+    val hostLabel = hostLabelOverride ?: browse.row?.saved?.label ?: host?.label
     val liveBar = LocalLiveBar.current
     val headerTop = if (liveBar != null && liveBar.height > 0) {
         Modifier.padding(top = with(androidx.compose.ui.platform.LocalDensity.current) { liveBar.height.toDp() })
     } else {
         Modifier.statusBarsPadding()
     }
-    if (entry == null) {
+    if (hostRevoked || hostMissing) {
+        Column(Modifier.fillMaxSize().then(headerTop).padding(24.dp).testTag("companion-host-unavailable"), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                LocalSidebarToggle.current?.let { SidebarToggleButton(it) }
+                if (LocalBackVisible.current != false) IconButton(onClick = onBack, modifier = Modifier.named("Back")) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, null)
+                }
+            }
+            SelectionContainer {
+                Text(
+                    if (hostRevoked) "Access to ${hostLabel ?: "this device"} was revoked. Re-pair to continue."
+                    else "${hostLabel ?: "This device"} is no longer connected.",
+                )
+            }
+            Button(onClick = onHosts, shape = MaterialTheme.shapes.small) { Text("Manage devices") }
+        }
+        return
+    }
+    if (!hostMatches || entry == null) {
         Column(Modifier.fillMaxSize().then(headerTop).padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 LocalSidebarToggle.current?.let { SidebarToggleButton(it) }
@@ -354,12 +485,12 @@ internal fun CompanionScreen(
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, null)
                 }
             }
-            val unreachable = !online || (host?.connection_notice == true && host.connection in setOf("failed", "reconnecting", "offline"))
-            if (state.companions == null && (unreachable || state.view?.error != null)) {
+            val unreachable = hostMatches && (!online || (host?.connection_notice == true && host.connection in setOf("failed", "reconnecting", "offline")))
+            if (hostMatches && state.companions == null && (unreachable || state.view?.error != null)) {
                 Text(if (hostLabel != null && unreachable) "Can't reach $hostLabel." else companionError(state.view?.error))
                 Button(onClick = onRetry, shape = MaterialTheme.shapes.small) { Text("Retry") }
             } else {
-                Text(if (state.companions == null) "Loading…" else "This companion was removed.")
+                Text(if (!hostMatches || state.companions == null) "Loading…" else "This companion was removed.")
             }
         }
         return
@@ -405,6 +536,10 @@ internal fun CompanionScreen(
             Column(Modifier.weight(1f)) {
                 Text(entry.displayName + if (entry.lead) " \u2605" else "", style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (showHostLabel && !hostLabel.isNullOrBlank()) {
+                    Text(hostLabel, Modifier.testTag("companion-home-host"), style = MaterialTheme.typography.labelSmall, color = VerdeColors.Muted, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis)
+                }
                 setupNote(entry)?.let { Text(it, Modifier.testTag("companion-setup-note"), style = MaterialTheme.typography.labelSmall, color = VerdeColors.Accent, maxLines = 1,
                     overflow = TextOverflow.Ellipsis) }
             }

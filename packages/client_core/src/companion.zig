@@ -465,11 +465,31 @@ pub fn topicChanged(tx: *h.Transaction) void {
     changes.topicChanged(tx);
 }
 
-/// Signing out or forgetting the host drops the companions, crew and queued transcript saves.
-pub fn observe(tx: *h.Transaction) void {
-    if (tx.state.auth.credential != null) return;
+/// Reconnect sync: when a host's session re-establishes (`core.hello`), mark
+/// any previously loaded companion list dirty so creates/renames/removes made
+/// while offline are fetched immediately. When the daemon's `instance_id`
+/// changed, reset the revision floor so a fresh store can replace the old list.
+pub fn onReconnect(tx: *h.Transaction, instance_changed: bool) void {
     const s = &tx.state.companion;
-    if (s.view.loaded or s.view.crew.links.len > 0 or panels.active(s) or rules.active(s) or changes.active(s) or s.list_id != null or s.ops.len > 0 or s.crew_id != null or s.saves.len > 0 or s.dirty) {
+    if (instance_changed) s.view.revision = 0;
+    if (s.view.loaded) topicChanged(tx);
+}
+
+/// Signing out, forgetting, revocation (`repair_required`), identity change, or
+/// losing `chat:read` drops the companions, crew and queued transcript saves so
+/// clients never expose stale companion access.
+pub fn observe(tx: *h.Transaction) void {
+    const revoked = tx.state.auth.credential == null or
+        tx.state.auth.credential_invalid or
+        eq(tx.state.auth_state, "repair_required") or
+        eq(tx.state.auth_state, "unpaired") or
+        eq(tx.state.auth_state, "signed_out") or
+        eq(tx.state.auth_state, "signing_out") or
+        tx.state.rpc.phase == .awaiting_trust or
+        (tx.state.rpc.phase == .ready and !scoped(&tx.state, "chat:read"));
+    if (!revoked) return;
+    const s = &tx.state.companion;
+    if (s.view.loaded or s.view.companions.len > 0 or s.view.crew.links.len > 0 or panels.active(s) or rules.active(s) or changes.active(s) or s.list_id != null or s.ops.len > 0 or s.crew_id != null or s.saves.len > 0 or s.dirty) {
         tx.state.companion = .{};
         tx.changed = true;
     }

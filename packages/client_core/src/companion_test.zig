@@ -939,3 +939,40 @@ test "R10 change load by tool call: legacy, unknown ids, unsupported hosts and f
     _ = try f.intent("companion_change_load", .{ .companion_id = "cmp_a", .change_id = "chg_00000000000000d4" });
     try expect(f.pending("companion.change.get") == 1);
 }
+
+test "revocation clears cached companions immediately and reconnect re-syncs loaded roster" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try loaded(&f);
+    var view = try f.view();
+    try expect(p.yes(p.get(view, "loaded")));
+    try expect((try f.companions()).len == 2);
+
+    // Reconnect (core.hello) automatically re-reads a loaded companion list so
+    // off-device renames/removals sync cleanly without manual refresh.
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        try @import("sync.zig").push(&tx, "{\"jsonrpc\":\"2.0\",\"method\":\"core.hello\",\"params\":{\"status_envelope\":{\"runtime_id\":\"0123456789abcdef0123456789abcdef\",\"instance_id\":\"00112233445566778899aabbccddeeff\"}}}");
+        try companion.pump(&tx);
+        std.testing.allocator.free(try tx.commit(&f.host, std.testing.allocator));
+    }
+    try expect(f.pending("companion.list") == 1);
+    _ = try f.reply("companion.list", "{\"revision\":9,\"active_id\":\"cmp_a\",\"workspace_id\":\"verde-companions\",\"companions\":[{\"id\":\"cmp_a\",\"name\":\"Juniper Renamed\",\"look\":\"sprout\",\"thread_id\":\"ta\",\"sort_index\":0,\"created_at_ms\":1}]}");
+    const renamed = try f.companions();
+    try expect(renamed.len == 1);
+    try eql("Juniper Renamed", p.s(renamed[0], "name"));
+
+    // Remote revocation (repeated 401 -> repair_required) immediately clears
+    // loaded companions so clients never expose stale companion access.
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        try @import("auth.zig").unauthorized(&tx, true);
+        companion.observe(&tx);
+        std.testing.allocator.free(try tx.commit(&f.host, std.testing.allocator));
+    }
+    view = try f.view();
+    try expect(!p.yes(p.get(view, "loaded")));
+    try expect((try f.companions()).len == 0);
+}
