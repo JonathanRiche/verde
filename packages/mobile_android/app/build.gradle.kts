@@ -108,8 +108,12 @@ android {
     testOptions { unitTests.isIncludeAndroidResources = true }
 }
 
-// AGP does not preserve task dependencies from the jniLibs source directory.
-tasks.named("preBuild") { dependsOn(syncNativeLibraries) }
+// Only packaging consumes Android JNI libraries. JVM/Robolectric tests use
+// buildJvmCore below; wiring this to preBuild cross-compiled both Android ABIs
+// on every host-only test run as well.
+tasks.matching { it.name.startsWith("merge") && it.name.endsWith("JniLibFolders") }.configureEach {
+    dependsOn(syncNativeLibraries)
+}
 
 // Host-JVM build of the same core with the JNI exports, for JNI-level unit tests.
 val buildJvmCore by tasks.registering(Exec::class) {
@@ -118,6 +122,10 @@ val buildJvmCore by tasks.registering(Exec::class) {
 }
 tasks.withType<Test>().configureEach {
     dependsOn(buildJvmCore)
+    // Native changes must invalidate host tests even when Kotlin is unchanged.
+    inputs.dir(coreDirectory.dir("zig-out/lib/jvm"))
+        .withPropertyName("hostNativeCore")
+        .withPathSensitivity(PathSensitivity.RELATIVE)
     systemProperty("java.library.path", coreDirectory.dir("zig-out/lib/jvm").asFile.absolutePath)
     systemProperty("verde.core.fixtures", coreDirectory.dir("src/fixtures").asFile.absolutePath)
 }
