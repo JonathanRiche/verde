@@ -917,9 +917,11 @@ fn syncMouseCursor(state: *AppState, cache: *CursorState) void {
             return;
         }
     }
-    if (!modalHitAtMouse(state) and browser_ui.wantsPointerAt(state, state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y)) {
-        applySystemCursor(cache, .pointer);
-        return;
+    if (!modalHitAtMouse(state)) {
+        if (browser_ui.systemCursorAt(state, state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y)) |cursor| {
+            applySystemCursor(cache, cursor);
+            return;
+        }
     }
     // WKWebView and windowed WebView2 apply CSS cursors themselves. Calling
     // Window.setCursor while their child view is hit would overwrite that choice.
@@ -2609,7 +2611,7 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 syncWindowTextInput(window, state);
                 return true;
             }
-            if (terminal_panel_ui.menuOpen() and terminal_panel_ui.handlePaletteMouseButton(state, button_event.x, button_event.y, button_event.button, button_event.down)) {
+            if (terminal_panel_ui.menuOpen() and terminal_panel_ui.handlePaletteMouseButton(state, button_event.x, button_event.y, button_event.button, button_event.down, button_event.clicks)) {
                 syncWindowTextInput(window, state);
                 return true;
             }
@@ -2783,7 +2785,7 @@ fn handleEvent(window: *palette.platform.Window, state: *AppState, keyboard: *ke
                 syncWindowTextInput(window, state);
                 return true;
             }
-            if (terminal_panel_ui.handlePaletteMouseButton(state, button_event.x, button_event.y, button_event.button, button_event.down)) {
+            if (terminal_panel_ui.handlePaletteMouseButton(state, button_event.x, button_event.y, button_event.button, button_event.down, button_event.clicks)) {
                 syncWindowTextInput(window, state);
                 return true;
             }

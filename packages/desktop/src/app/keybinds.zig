@@ -1589,7 +1589,7 @@ pub fn prefixTargetLabel(buf: []u8, target: PrefixTarget) []const u8 {
             .refresh => "Reload app",
             .open_default => "Open project",
             .open_editor => "Open in editor",
-            .new_thread => "New thread",
+            .new_thread => "New chat",
             .add_workspace => "Add workspace",
             .add_workspace_tab => "New tab",
             .workspace_show_all => "All workspaces",

@@ -1472,7 +1472,7 @@ fn renderProvider(state: *runtime.AppState, width: f32, height: f32) void {
     const snapshot = provider_setup.readinessSnapshot(state);
     const footer = providerFooter(layout);
     const checking = sc.provider_recheck_generation != 0 or sc.provider_setup.checking_until_ms != 0 or allChecking(state, snapshot);
-    const check_label: []const u8 = if (checking) "Checking..." else "Check again";
+    const check_label: []const u8 = if (checking) "Checking\u{2026}" else "Check again";
     if (sc.provider_setup.visible()) {
         renderSetup(state, layout);
         // After an install the primary continues to sign-in; after success
@@ -1500,11 +1500,13 @@ fn renderProvider(state: *runtime.AppState, width: f32, height: f32) void {
 }
 
 fn allChecking(state: *runtime.AppState, snapshot: Snapshot) bool {
+    var any_shown = false;
     for (PROVIDERS) |provider| {
         if (!rowShown(state, provider)) continue;
+        any_shown = true;
         if (snapshot.forProvider(provider) != .checking) return false;
     }
-    return true;
+    return any_shown;
 }
 
 // Inline sign-in / install terminal shown in place of the provider list.

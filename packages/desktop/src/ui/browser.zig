@@ -120,6 +120,9 @@ const BrowserOverflowAction = union(enum) {
     copy_url,
     open_external,
     toggle_inspector,
+    inspector_mode_point,
+    inspector_mode_draw_box,
+    inspector_mode_draw_freeform,
     clear_history,
     import_cookies,
     tab_placement,
@@ -258,6 +261,30 @@ pub fn handlePaletteMouseMotion(state: *app_state.AppState, x: f32, y: f32) void
 }
 
 /// Returns whether the pointer is over an enabled browser chrome action.
+/// OS cursor for browser chrome: I-beam over the address bar, pointer over
+/// enabled buttons/tabs/menus, null otherwise.
+pub fn systemCursorAt(state: *app_state.AppState, x: f32, y: f32) ?palette.platform.CursorShape {
+    if (!state.isBrowserVisible()) return null;
+    if (browser_history_controller.browserSuggestionsVisible(state) and suggestionRowAtPoint(x, y) != null) return .pointer;
+    if (state.browser_controller.toolbar_overflow_open and rectContainsPoint(palette_overflow_menu_rect, x, y)) return .pointer;
+    var index = palette_hit_count;
+    while (index > 0) {
+        index -= 1;
+        const hit = palette_hits[index];
+        if (!rectContainsPoint(hit.rect, x, y)) continue;
+        return switch (hit.kind) {
+            .address => .text,
+            .back => if (state.browserCanGoBack()) .pointer else .default,
+            .forward => if (state.browserCanGoForward()) .pointer else .default,
+            .inspect_toggle, .inspect_mode_menu => if (state.canUseBrowserInspector()) .pointer else .default,
+            .copy_url, .open_external => if (state.browserState().current_url != null) .pointer else .default,
+            else => .pointer,
+        };
+    }
+    if (wantsPointerAt(state, x, y)) return .pointer;
+    return null;
+}
+
 pub fn wantsPointerAt(state: *app_state.AppState, x: f32, y: f32) bool {
     if (!state.isBrowserVisible()) return false;
 
@@ -1404,7 +1431,7 @@ fn renderToolbarOverflowMenu(
     const hidden_action_rows: usize =
         @as(usize, if (copy_visible) 0 else 1) +
         @as(usize, if (external_visible) 0 else 1) +
-        @as(usize, if (inspector_visible) 0 else 1);
+        @as(usize, if (inspector_visible) 0 else 4);
     const action_rows: usize = 10 + hidden_action_rows;
     const row_count = max_tab_rows + action_rows;
     const separator_h = theme.scaledUi(context_menu.SEPARATOR_HEIGHT_UI);
@@ -1472,7 +1499,15 @@ fn renderToolbarOverflowMenu(
         y += row_h;
     }
     if (!inspector_visible) {
-        renderToolbarOverflowRow(state, overflowRowRect(y, row_h, pad, menu_w), if (state.isBrowserInspectorEnabled()) "Disable inspector" else "Enable inspector", .toggle_inspector, state.canUseBrowserInspector());
+        const can_inspect = state.canUseBrowserInspector();
+        const mode = state.browserInspectorMode();
+        renderToolbarOverflowRow(state, overflowRowRect(y, row_h, pad, menu_w), if (state.isBrowserInspectorEnabled()) "Disable inspector" else "Enable inspector", .toggle_inspector, can_inspect);
+        y += row_h;
+        renderToolbarOverflowRow(state, overflowRowRect(y, row_h, pad, menu_w), if (mode == .point) "\u{2713} Inspector: Point" else "Inspector: Point", .inspector_mode_point, can_inspect);
+        y += row_h;
+        renderToolbarOverflowRow(state, overflowRowRect(y, row_h, pad, menu_w), if (mode == .draw_box) "\u{2713} Inspector: Draw box" else "Inspector: Draw box", .inspector_mode_draw_box, can_inspect);
+        y += row_h;
+        renderToolbarOverflowRow(state, overflowRowRect(y, row_h, pad, menu_w), if (mode == .draw_freeform) "\u{2713} Inspector: Draw freeform" else "Inspector: Draw freeform", .inspector_mode_draw_freeform, can_inspect);
         y += row_h;
     }
     renderToolbarOverflowRow(state, overflowRowRect(y, row_h, pad, menu_w), "Clear browsing history", .clear_history, true);
@@ -1499,7 +1534,7 @@ fn renderToolbarOverflowRow(state: *app_state.AppState, rect: palette.Rect, labe
         .close_pane, .close_tab => NF_COD_CLOSE,
         .copy_url => NF_COD_COPY,
         .reload => NF_COD_REFRESH,
-        .toggle_inspector => NF_COD_INSPECT,
+        .toggle_inspector, .inspector_mode_point, .inspector_mode_draw_box, .inspector_mode_draw_freeform => NF_COD_INSPECT,
         .toggle_pin => NF_COD_PINNED,
         .maximize_pane => "\u{F0616}",
         .clear_history => "\u{EA81}",
@@ -1555,6 +1590,9 @@ fn activateOverflowAction(state: *app_state.AppState, action: BrowserOverflowAct
         .copy_url => copyCurrentUrl(state),
         .open_external => state.openCurrentBrowserUrlExternally(),
         .toggle_inspector => if (state.canUseBrowserInspector()) state.toggleBrowserInspector(),
+        .inspector_mode_point => if (state.canUseBrowserInspector()) state.setBrowserInspectorMode(.point),
+        .inspector_mode_draw_box => if (state.canUseBrowserInspector()) state.setBrowserInspectorMode(.draw_box),
+        .inspector_mode_draw_freeform => if (state.canUseBrowserInspector()) state.setBrowserInspectorMode(.draw_freeform),
         .clear_history => browser_history_controller.clearBrowserHistory(state),
         .import_cookies => state.beginCookieImport(),
         .tab_placement => if (state.currentProjectVisibleBrowserPaneId()) |pane_id| {
@@ -1879,11 +1917,20 @@ fn renderPaletteAddressField(state: *app_state.AppState, rect: palette.Rect) voi
     queuePaletteIcon(state, security_rect, security_glyph, security_rect.w, paletteColor(security_color));
     addPaletteHit(security_rect, .security_info);
 
+    // Horizontal scroll while editing keeps the caret visible in narrow panes.
+    const cursor = if (focused) utf8PrefixLen(address, state.browser_controller.address_cursor) else 0;
+    const prefix_w = if (focused) app_state.paletteUiTextPrefixWidth(address, font_size, cursor) else 0.0;
+    const caret_margin = theme.scaledUi(8.0);
+    const scroll_x: f32 = if (focused and text_rect.w > caret_margin and prefix_w > text_rect.w - caret_margin)
+        prefix_w - (text_rect.w - caret_margin)
+    else
+        0.0;
+
     // Draw selection highlight underneath the text so glyphs read over it.
     if (focused) {
         if (addressSelectionRange(state, address)) |sel| {
-            const x0 = text_rect.x + app_state.paletteUiTextPrefixWidth(address, font_size, sel.start);
-            const x1 = text_rect.x + app_state.paletteUiTextPrefixWidth(address, font_size, sel.end);
+            const x0 = text_rect.x - scroll_x + app_state.paletteUiTextPrefixWidth(address, font_size, sel.start);
+            const x1 = text_rect.x - scroll_x + app_state.paletteUiTextPrefixWidth(address, font_size, sel.end);
             const clamped_x0 = @max(x0, text_rect.x);
             const clamped_x1 = @min(x1, text_rect.x + text_rect.w);
             if (clamped_x1 > clamped_x0) {
@@ -1899,19 +1946,17 @@ fn renderPaletteAddressField(state: *app_state.AppState, rect: palette.Rect) voi
 
     queuePaletteText(
         state,
-        text_rect,
+        .{ .x = text_rect.x - scroll_x, .y = text_rect.y, .w = text_rect.w + scroll_x, .h = text_rect.h },
         text,
         paletteColor(if (address.len == 0 and !focused) theme.COLOR_TEXT_SUBTLE else theme.COLOR_WHITE),
         font_size,
-        rect,
+        text_rect,
     );
 
     if (focused) {
-        const cursor = utf8PrefixLen(address, state.browser_controller.address_cursor);
-        const prefix_w = app_state.paletteUiTextPrefixWidth(address, font_size, cursor);
-        const caret_x = text_rect.x + prefix_w;
+        const caret_x = text_rect.x - scroll_x + prefix_w;
         queuePaletteRect(state, .{
-            .x = @min(caret_x, rect.x + rect.w - pad_x - theme.scaledUi(1.5)),
+            .x = std.math.clamp(caret_x, text_rect.x, rect.x + rect.w - pad_x - theme.scaledUi(1.5)),
             .y = text_rect.y + theme.scaledUi(1.0),
             .w = theme.scaledUi(1.5),
             .h = text_rect.h - theme.scaledUi(2.0),
@@ -1927,7 +1972,7 @@ fn renderPaletteAddressField(state: *app_state.AppState, rect: palette.Rect) voi
                 .y = text_rect.y,
                 .w = text_rect.x + text_rect.w - caret_x,
                 .h = text_rect.h,
-            }, completion, paletteColor(theme.COLOR_TEXT_SUBTLE), font_size, rect);
+            }, completion, paletteColor(theme.COLOR_TEXT_SUBTLE), font_size, text_rect);
         }
     }
 }

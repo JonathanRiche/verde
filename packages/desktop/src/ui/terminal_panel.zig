@@ -694,9 +694,9 @@ fn terminalPressedMouseButton(buttons: palette.event.ButtonState) ?u8 {
     return null;
 }
 
-pub fn handlePaletteMouseButton(state: *app_state.AppState, x: f32, y: f32, button: u8, down: bool) bool {
+pub fn handlePaletteMouseButton(state: *app_state.AppState, x: f32, y: f32, button: u8, down: bool, clicks: u8) bool {
     if (state.project_controller.projects.items.len == 0) return false;
-    return handleMouseButtonInPanes(state, x, y, button, down, 1);
+    return handleMouseButtonInPanes(state, x, y, button, down, clicks);
 }
 
 fn handleMouseButtonInPanes(state: *app_state.AppState, x: f32, y: f32, button: u8, down: bool, clicks: u8) bool {

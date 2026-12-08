@@ -42,6 +42,7 @@ const zig_dif = @import("zig_dif");
 const platform_runtime = @import("platform_runtime");
 const viewer = @import("../state/file_viewer_controller.zig");
 const side_panel = @import("side_panel.zig");
+const tooltip = @import("tooltip.zig");
 const agent_prompt_popover = @import("agent_prompt_popover.zig");
 
 const Document = viewer.Document;
@@ -298,6 +299,16 @@ fn headerMeta(arena: std.mem.Allocator, doc: *const Document) ![]const u8 {
     };
 }
 
+fn actionTooltip(action: Action) []const u8 {
+    return switch (action) {
+        .close => "Close file",
+        .reload, .retry => "Reload file",
+        .open_external => "Open externally",
+        .edit => "Edit in Neovim",
+        .ask_agent => "Ask agent about selection",
+    };
+}
+
 fn renderIconButton(state: *runtime.AppState, geometry: *PaneGeometry, action: Action, rect: palette.Rect, glyph: []const u8, clip: palette.Rect) void {
     geometry.addButton(action, rect);
     const hovered = isHovered(geometry.pane_id, action);
@@ -306,6 +317,7 @@ fn renderIconButton(state: *runtime.AppState, geometry: *PaneGeometry, action: A
     const glyph_w = text_measure.textWidth(.icon, size, glyph);
     const fill = if (hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED;
     queueRoleText(state, .{ .x = rect.x + (rect.w - glyph_w) * 0.5, .y = rect.y + (rect.h - size * 1.3) * 0.5, .w = glyph_w, .h = size * 1.3 }, glyph, fill, size, .icon, clip);
+    tooltip.queueAvoiding(state, rect, actionTooltip(action), &.{clip});
 }
 
 fn isHovered(pane_id: WorkspacePaneId, action: Action) bool {
@@ -773,6 +785,7 @@ pub fn systemCursorAt(x: f32, y: f32) ?palette.platform.CursorShape {
     const geometry = geometryAt(x, y) orelse return null;
     if (geometry.buttonAt(x, y) != null) return .pointer;
     if (geometry.line_count > 0 and contains(geometry.gutter, x, y)) return .pointer;
+    if (geometry.line_count > 0 and contains(geometry.body, x, y)) return .text;
     return null;
 }
 
