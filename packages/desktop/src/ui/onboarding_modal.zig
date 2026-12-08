@@ -1458,6 +1458,9 @@ fn renderProvider(state: *runtime.AppState, width: f32, height: f32) void {
         std.fmt.bufPrint(&heading_buf, "Connect {s} on {s}", .{ value.displayName(), runtime_label orelse "the runtime" }) catch "Connect a tool on the runtime"
     else if (runtime_label) |label| std.fmt.bufPrint(&heading_buf, "Connect an AI provider on {s}", .{label}) catch "Connect an AI provider on the runtime" else "Connect an AI provider";
     queueRoleText(state, .{ .x = modal.x + pad, .y = y, .w = content_w, .h = theme.scaledUi(28.0) }, heading, theme.COLOR_WHITE, theme.scaledUi(22.0), TEXT_ROLE, modal);
+    if (tool == null and runtime_label == null) {
+        drawStepBadge(state, modal, 1);
+    }
     y += theme.scaledUi(34.0);
     const intro_size = theme.scaledUi(13.5);
     var intro_buf: [200]u8 = undefined;
@@ -1743,6 +1746,7 @@ fn renderMcp(state: *runtime.AppState, width: f32, height: f32) void {
     var y = modal.y + pad;
 
     queueRoleText(state, .{ .x = modal.x + pad, .y = y, .w = content_w, .h = theme.scaledUi(28.0) }, "Make Verde work better with your agents", theme.COLOR_WHITE, theme.scaledUi(22.0), TEXT_ROLE, modal);
+    drawStepBadge(state, modal, 2);
     y += theme.scaledUi(36.0);
     _ = drawSelectable(state, .mcp_description, 0, .{ .x = modal.x + pad, .y = y, .w = content_w, .h = 0.0 }, "Enable Verde's MCP tools for agents you start in terminal panes or use through Verde.", theme.COLOR_TEXT_SUBTLE, theme.scaledUi(13.5), TEXT_ROLE, modal, 2);
     y += theme.scaledUi(54.0);
@@ -1780,6 +1784,7 @@ fn renderFolder(state: *runtime.AppState, width: f32, height: f32) void {
     const y = modal.y + pad;
 
     queueRoleText(state, .{ .x = modal.x + pad, .y = y, .w = content_w, .h = theme.scaledUi(28.0) }, "Let Verde open your project folders", theme.COLOR_WHITE, theme.scaledUi(22.0), TEXT_ROLE, modal);
+    drawStepBadge(state, modal, 3);
     _ = drawSelectable(state, .folder_description, 0, .{ .x = modal.x + pad, .y = y + theme.scaledUi(36.0), .w = content_w, .h = 0.0 }, "macOS asks once before an app opens Documents, Desktop, or Downloads. Answer now, so agents and your other devices are never stuck behind a prompt on this Mac that nobody is there to click.", theme.COLOR_TEXT_SUBTLE, theme.scaledUi(13.5), TEXT_ROLE, modal, 3);
 
     for (folder_access.FOLDERS, 0..) |folder, index| {
@@ -1795,6 +1800,22 @@ fn renderFolder(state: *runtime.AppState, width: f32, height: f32) void {
 
 // One protected folder: status dot, name and path, its answer, and the
 // Allow / Open Settings button when there is something to do.
+fn drawStepBadge(state: *runtime.AppState, modal: palette.Rect, step: u8) void {
+    const total: u8 = if (@import("builtin").os.tag == .macos) 3 else 2;
+    if (step > total) return;
+    var buf: [24]u8 = undefined;
+    const text = std.fmt.bufPrint(&buf, "Step {d} of {d}", .{ step, total }) catch return;
+    const font = theme.scaledUi(12.0);
+    const pad = theme.scaledUi(PAD_UI);
+    const w = text_measure.textWidth(TEXT_ROLE, font, text);
+    queueRoleText(state, .{
+        .x = modal.x + modal.w - pad - w,
+        .y = modal.y + pad + theme.scaledUi(6.0),
+        .w = w + 1.0,
+        .h = font * 1.35,
+    }, text, theme.COLOR_TEXT_SUBTLE, font, TEXT_ROLE, modal);
+}
+
 fn renderFolderRow(state: *runtime.AppState, rect: palette.Rect, index: usize, folder: folder_access.Folder, clip: palette.Rect) void {
     const status = folder_access.status(folder);
     const status_color = folderStatusColor(status);

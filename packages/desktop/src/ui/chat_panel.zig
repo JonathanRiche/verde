@@ -179,7 +179,11 @@ const UsageActionHit = struct {
     rect: palette.Rect = .{},
     /// Set when the button signs in to this provider instead of showing usage.
     sign_in_provider: ?app_state.Provider = null,
+    /// Set when the button retries the last user message in this thread.
+    retry_turn: bool = false,
 };
+
+var empty_add_workspace_rect: palette.Rect = .{};
 
 const MAX_USAGE_ACTION_HITS = 16;
 var usage_action_hit_count: usize = 0;
@@ -2539,7 +2543,14 @@ fn estimateWorkspaceOriginX(state: *app_state.AppState, workspace_width: f32) f3
 pub fn handleWorkspaceHeaderPaletteMouseButton(state: *app_state.AppState, x: f32, y: f32, down: bool) bool {
     if (!down) return false;
     header_menu_keyboard_index = null;
-    if (state.project_controller.projects.items.len == 0) return false;
+    if (state.project_controller.projects.items.len == 0) {
+        if (empty_add_workspace_rect.w > 0.0 and rectContains(empty_add_workspace_rect, x, y)) {
+            state.openAddWorkspace(false);
+            state.noteInteraction();
+            return true;
+        }
+        return false;
+    }
 
     if (gitMenuHit()) |menu_hit| {
         if (rectContains(menu_hit.git_menu_panel_rect, x, y)) {
@@ -2714,7 +2725,9 @@ pub fn handleWorkspaceHeaderPaletteMouseButton(state: *app_state.AppState, x: f3
 /// show a pointer (hand) cursor. Mirrors the precedence of
 /// `handleWorkspaceHeaderPaletteMouseButton`.
 pub fn workspaceHeaderWantsPointerAt(state: *const app_state.AppState, x: f32, y: f32) bool {
-    if (state.project_controller.projects.items.len == 0) return false;
+    if (state.project_controller.projects.items.len == 0) {
+        return empty_add_workspace_rect.w > 0.0 and rectContains(empty_add_workspace_rect, x, y);
+    }
     if (gitMenuHit()) |menu_hit| {
         var i: usize = 0;
         while (i < menu_hit.git_menu_row_count) : (i += 1) {
@@ -2805,6 +2818,7 @@ pub fn transcriptActionWantsPointerAt(x: f32, y: f32) bool {
 const TranscriptAction = union(enum) {
     usage,
     sign_in: app_state.Provider,
+    retry_turn,
     diff_file_open: []const u8,
     diff_file_comment: DiffFileCommentHit,
     diff_layout: bool,
@@ -2826,6 +2840,7 @@ fn transcriptActionAt(x: f32, y: f32) ?TranscriptAction {
     while (index < usage_action_hit_count) : (index += 1) {
         const hit = usage_action_hits[index];
         if (!rectContains(hit.rect, x, y)) continue;
+        if (hit.retry_turn) return .retry_turn;
         return if (hit.sign_in_provider) |provider| .{ .sign_in = provider } else .usage;
     }
     index = 0;
@@ -3635,6 +3650,7 @@ pub fn handleTranscriptPaletteMouseButton(state: *app_state.AppState, x: f32, y:
             switch (action) {
                 .usage => _ = state.showCurrentProviderUsage(),
                 .sign_in => |provider| state.loginChatProvider(provider),
+                .retry_turn => retryLastFailedTurn(state),
                 .diff_file_open => |path| state.openTranscriptFileReference(path),
                 .diff_file_comment => |comment| state.beginDiffCommentDraft(comment.path, comment.additions, comment.deletions, comment.patch),
                 .diff_layout => |split| state.setDiffLayoutPreference(if (split) .split else .stacked),
@@ -4683,12 +4699,49 @@ fn renderWorkspaceHeaderShortcutKeyTip(state: *app_state.AppState, target: palet
     }, label, paletteColor(theme.accent()), font_size, clip);
 }
 
+fn retryLastFailedTurn(state: *app_state.AppState) void {
+    if (state.project_controller.projects.items.len == 0) return;
+    const thread = state.currentThread();
+    if (thread.isSendPendingForUi()) return;
+    if (std.mem.trim(u8, thread.currentDraft(), &std.ascii.whitespace).len > 0) {
+        state.setSidebarNotice("Clear your draft before retrying the failed turn.");
+        return;
+    }
+    var i = thread.messages.items.len;
+    while (i > 0) {
+        i -= 1;
+        const msg = thread.messages.items[i];
+        if (msg.role != .user) continue;
+        const trimmed = std.mem.trim(u8, msg.body, &std.ascii.whitespace);
+        if (trimmed.len == 0) continue;
+        const prompt = state.allocator.dupe(u8, msg.body) catch return;
+        defer state.allocator.free(prompt);
+        state.setDraft(prompt);
+        state.sendDraft() catch {
+            state.setSidebarNotice("Could not retry the last turn.");
+        };
+        return;
+    }
+    state.setSidebarNotice("No previous message to retry.");
+}
+
 fn renderEmptyProjects(state: *app_state.AppState, rect: palette.Rect) void {
     const x = rect.x + theme.scaledUi(44.0);
     var y = rect.y + theme.scaledUi(86.0);
     queueText(state, .{ .x = x, .y = y, .w = rect.w - theme.scaledUi(88.0), .h = theme.scaledUi(38.0) }, "No workspaces yet", paletteColor(theme.COLOR_WHITE), theme.scaledUi(28.0), rect);
     y += theme.scaledUi(42.0);
-    queueText(state, .{ .x = x, .y = y, .w = rect.w - theme.scaledUi(88.0), .h = theme.scaledUi(28.0) }, "Use the sidebar to add a workspace and start chatting.", paletteColor(theme.COLOR_TEXT_MUTED), theme.scaledUi(16.0), rect);
+    queueText(state, .{ .x = x, .y = y, .w = rect.w - theme.scaledUi(88.0), .h = theme.scaledUi(28.0) }, "Add a workspace to start chatting, running terminals, or browsing.", paletteColor(theme.COLOR_TEXT_MUTED), theme.scaledUi(16.0), rect);
+    y += theme.scaledUi(44.0);
+    const btn_font = theme.scaledUi(14.0);
+    const btn_label = "Add workspace";
+    const btn_w = text_measure.textWidth(.ui, btn_font, btn_label) + theme.scaledUi(32.0);
+    const btn_h = theme.scaledUi(38.0);
+    const btn_rect = snapRect(.{ .x = x, .y = y, .w = btn_w, .h = btn_h });
+    empty_add_workspace_rect = btn_rect;
+    const hovered = rectContains(btn_rect, state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y);
+    const fill = if (hovered) theme.raise(theme.accent(), 0.08) else theme.accent();
+    queueRounded(state, btn_rect, paletteColor(fill), theme.scaledUi(8.0));
+    queueCenteredChromeLabel(state, btn_rect, btn_label, paletteColor(theme.foregroundOn(fill)), btn_font, rect);
 }
 
 /// While the current thread is streaming, keep `auto_follow_pending` on when the viewport is at
@@ -8783,6 +8836,12 @@ fn recordUsageActionHit(rect: palette.Rect, sign_in_provider: ?app_state.Provide
     usage_action_hit_count += 1;
 }
 
+fn recordRetryTurnHit(rect: palette.Rect) void {
+    if (usage_action_hit_count >= usage_action_hits.len) return;
+    usage_action_hits[usage_action_hit_count] = .{ .rect = rect, .retry_turn = true };
+    usage_action_hit_count += 1;
+}
+
 // Provider failure region with a direct usage or sign-in action.
 fn renderProviderFailureActionCard(
     state: *app_state.AppState,
@@ -8875,6 +8934,21 @@ fn renderProviderFailureActionCard(
     });
     renderDiffFileActionButton(state, copy_button, copy_label, false, clip);
     state.recordTranscriptCopyHit(copy_button, copy_payload, toolCopyIdentity(message_index, copy_payload));
+
+    // Offer an in-place Retry CTA when a prior user prompt exists and no send is active.
+    if (state.project_controller.projects.items.len > 0 and !state.currentThread().isSendPendingForUi()) {
+        const retry_label = "Retry";
+        const retry_button = snapRect(.{
+            .x = copy_button.x + copy_button.w + theme.scaledUi(8.0),
+            .y = button.y,
+            .w = @max(theme.scaledUi(64.0), text_measure.textWidth(.ui, theme.scaledUi(11.5), retry_label) + theme.scaledUi(28.0)),
+            .h = button.h,
+        });
+        if (retry_button.x + retry_button.w <= bubble.x + bubble.w - pad) {
+            renderDiffFileActionButton(state, retry_button, retry_label, false, clip);
+            if (intersectClipRect(clip, retry_button)) |visible_retry| recordRetryTurnHit(visible_retry);
+        }
+    }
 }
 
 /// The transcript card that sets this workspace up on another machine
