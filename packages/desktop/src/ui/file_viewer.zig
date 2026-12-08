@@ -93,6 +93,11 @@ const PaneGeometry = struct {
     body: palette.Rect,
     /// Text documents only (zero rect otherwise).
     gutter: palette.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    /// Rendered markdown layout metrics for native character-range selection.
+    is_markdown: bool = false,
+    md_origin_x: f32 = 0.0,
+    md_origin_y: f32 = 0.0,
+    md_width: f32 = 0.0,
     line_top: f32 = 0.0,
     line_h: f32 = 1.0,
     line_count: usize = 0,
@@ -129,11 +134,22 @@ const PaneGeometry = struct {
 };
 
 const DragState = struct { pane_id: WorkspacePaneId };
+const MarkdownSelection = struct {
+    pane_id: WorkspacePaneId,
+    range: chat_markdown.SelectionRange,
+    dragging: bool = false,
+
+    fn isCollapsed(self: MarkdownSelection) bool {
+        return self.range.anchor.line_index == self.range.focus.line_index and
+            self.range.anchor.column == self.range.focus.column;
+    }
+};
 const HoverState = struct { pane_id: WorkspacePaneId, action: Action };
 
 var geometries: [8]PaneGeometry = undefined;
 var geometry_count: usize = 0;
 var drag: ?DragState = null;
+var md_selection: ?MarkdownSelection = null;
 var hovered_button: ?HoverState = null;
 
 /// Called by `workspace_panes` before it draws panes for a frame.
@@ -493,9 +509,50 @@ fn renderTruncationNotice(state: *runtime.AppState, doc: *const Document, geomet
     queueRoleText(state, .{ .x = link.x, .y = rect.y + (rect.h - text_h) * 0.5, .w = label_w, .h = text_h }, label, fill, font, .ui_bold, notice_clip);
 }
 
+fn markdownOptions() chat_markdown.RenderOptions {
+    const font = theme.scaledUi(MARKDOWN_FONT_CSS);
+    return .{
+        .base_font_size = font,
+        .line_height = font * 1.5,
+        .glyph_width = font * 0.53,
+        .code_font_size = font * 0.88,
+    };
+}
+
+fn extractMarkdownSelectionAlloc(
+    allocator: std.mem.Allocator,
+    view: chat_markdown.BodyView,
+    width: f32,
+    range: chat_markdown.SelectionRange,
+) !?[]u8 {
+    var batch: palette.RenderBatch = .{};
+    defer batch.deinit(allocator);
+    var frame_text: std.ArrayList(u8) = .empty;
+    defer frame_text.deinit(allocator);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var context: chat_markdown.PaletteRenderContext = .{
+        .allocator = allocator,
+        .batch = &batch,
+        .frame_text = &frame_text,
+        .text_arena = &arena,
+        .cursor = .{ .x = 0.0, .y = 0.0, .w = width, .h = 1_000_000.0 },
+        .available_width = width,
+    };
+    var output = chat_markdown.renderSelectablePaletteBody(&context, allocator, view, markdownOptions(), range, true);
+    defer output.deinit(allocator);
+    if (output.copied_text) |copied| {
+        if (copied.len == 0) return null;
+        return try allocator.dupe(u8, copied);
+    }
+    return null;
+}
+
 fn renderMarkdown(state: *runtime.AppState, doc: *Document, geometry: *PaneGeometry, clip: palette.Rect) void {
     // Rendered markdown: built once per width/scale into the document's
     // origin-relative batch, then replayed translated by the scroll offset.
+    // When native character-range selection is active on this pane, draw
+    // through `chat_markdown.renderSelectablePaletteBody` so highlights stay exact.
     if (doc.markdown == null and !doc.markdown_failed) {
         doc.markdown = chat_markdown.buildBodyView(state.allocator, doc.loaded.text) catch blk: {
             doc.markdown_failed = true;
@@ -514,13 +571,7 @@ fn renderMarkdown(state: *runtime.AppState, doc: *Document, geometry: *PaneGeome
     const pad = theme.scaledUi(MARKDOWN_PAD_CSS);
     const width = @max(@min(body.w - pad * 2.0, theme.scaledUi(MARKDOWN_MAX_WIDTH_CSS)), theme.scaledUi(120.0));
     const scale = theme.uiScaleFactor();
-    const font = theme.scaledUi(MARKDOWN_FONT_CSS);
-    const options: chat_markdown.RenderOptions = .{
-        .base_font_size = font,
-        .line_height = font * 1.5,
-        .glyph_width = font * 0.53,
-        .code_font_size = font * 0.88,
-    };
+    const options = markdownOptions();
     if (!doc.md_valid or @abs(doc.md_width - width) > 0.5 or @abs(doc.md_scale - scale) > 0.001) {
         doc.invalidateMarkdownCache();
         var context: chat_markdown.PaletteRenderContext = .{
@@ -540,8 +591,29 @@ fn renderMarkdown(state: *runtime.AppState, doc: *Document, geometry: *PaneGeome
     geometry.max_scroll_y = @max(doc.md_height + pad * 2.0 - body.h, 0.0);
     geometry.line_h = theme.scaledUi(CODE_LINE_CSS);
     const scroll = scrollY(state, geometry.pane_id, geometry.max_scroll_y);
-    const x = body.x + @max((body.w - width) * 0.5, pad);
-    state.palette_overlay_batch.appendTranslatedBatch(state.allocator, &doc.md_batch, .{ .x = @round(x), .y = @round(body.y + pad - scroll) }, body_clip) catch {};
+    const x = @round(body.x + @max((body.w - width) * 0.5, pad));
+    const y = @round(body.y + pad - scroll);
+    geometry.is_markdown = true;
+    geometry.md_origin_x = x;
+    geometry.md_origin_y = y;
+    geometry.md_width = width;
+    if (md_selection) |active| {
+        if (active.pane_id == geometry.pane_id and !active.isCollapsed()) {
+            var context: chat_markdown.PaletteRenderContext = .{
+                .allocator = state.allocator,
+                .batch = &state.palette_overlay_batch,
+                .frame_text = &state.palette_frame_text,
+                .text_arena = &state.palette_frame_text_arena,
+                .cursor = .{ .x = x, .y = y, .w = width, .h = 1_000_000.0 },
+                .available_width = width,
+                .clip = body_clip,
+            };
+            var output = chat_markdown.renderSelectablePaletteBody(&context, state.allocator, view, options, active.range, false);
+            output.deinit(state.allocator);
+            return;
+        }
+    }
+    state.palette_overlay_batch.appendTranslatedBatch(state.allocator, &doc.md_batch, .{ .x = x, .y = y }, body_clip) catch {};
 }
 
 fn renderImage(state: *runtime.AppState, texture: anytype, body: palette.Rect, clip: palette.Rect) void {
@@ -648,6 +720,26 @@ pub fn handleMouseDown(state: *runtime.AppState, pane_id: WorkspacePaneId, x: f3
         return true;
     }
     const doc = state.fileViewerDocument(pane_id) orelse return true;
+    if (geometry.is_markdown and contains(geometry.body, x, y)) {
+        if (doc.markdown) |view| {
+            const md_rect: palette.Rect = .{ .x = geometry.md_origin_x, .y = geometry.md_origin_y, .w = geometry.md_width, .h = 1_000_000.0 };
+            if (chat_markdown.hitTestSelectablePaletteBody(state.allocator, view, markdownOptions(), md_rect, geometry.md_width, x, y) catch null) |point| {
+                if (shift and md_selection != null and md_selection.?.pane_id == pane_id) {
+                    md_selection.?.range.focus = point;
+                    md_selection.?.dragging = true;
+                } else {
+                    md_selection = .{ .pane_id = pane_id, .range = .{ .anchor = point, .focus = point }, .dragging = true };
+                }
+                state.markDirty();
+                return true;
+            }
+        }
+        if (md_selection != null and md_selection.?.pane_id == pane_id) {
+            md_selection = null;
+            state.markDirty();
+        }
+        return true;
+    }
     if (geometry.line_count > 0 and contains(geometry.gutter, x, y)) {
         const line = geometry.lineAt(y) orelse return true;
         if (shift and doc.selection != null) {
@@ -668,7 +760,14 @@ pub fn handleMouseDown(state: *runtime.AppState, pane_id: WorkspacePaneId, x: f3
 
 pub fn handleMouseUp(state: *runtime.AppState) bool {
     if (agent_prompt_popover.endDrag()) return true;
-    _ = state;
+    if (md_selection) |*active| {
+        if (active.dragging) {
+            active.dragging = false;
+            if (active.isCollapsed()) md_selection = null;
+            state.markDirty();
+            return true;
+        }
+    }
     if (drag == null) return false;
     drag = null;
     return true;
@@ -676,6 +775,27 @@ pub fn handleMouseUp(state: *runtime.AppState) bool {
 
 pub fn handleMouseMotion(state: *runtime.AppState, x: f32, y: f32) bool {
     if (agent_prompt_popover.isOpen() and agent_prompt_popover.handleMouseMotion(state, x, y)) return true;
+    if (md_selection) |*active| {
+        if (active.dragging) {
+            const geometry = geometryFor(active.pane_id) orelse {
+                active.dragging = false;
+                return false;
+            };
+            const doc = state.fileViewerDocument(active.pane_id) orelse return true;
+            if (doc.markdown) |view| {
+                const md_rect: palette.Rect = .{ .x = geometry.md_origin_x, .y = geometry.md_origin_y, .w = geometry.md_width, .h = 1_000_000.0 };
+                if (chat_markdown.hitTestSelectablePaletteBody(state.allocator, view, markdownOptions(), md_rect, geometry.md_width, x, y) catch null) |point| {
+                    active.range.focus = point;
+                    state.markDirty();
+                }
+            }
+            if (y < geometry.body.y or y > geometry.body.y + geometry.body.h) {
+                const direction: f32 = if (y < geometry.body.y) 1.0 else -1.0;
+                _ = scrollBy(state, active.pane_id, geometry, 0.0, direction);
+            }
+            return true;
+        }
+    }
     if (drag) |active| {
         const geometry = geometryFor(active.pane_id) orelse {
             drag = null;
@@ -781,11 +901,12 @@ fn activate(state: *runtime.AppState, pane_id: WorkspacePaneId, action: Action) 
 }
 
 pub fn systemCursorAt(x: f32, y: f32) ?palette.platform.CursorShape {
+    if (md_selection) |active| if (active.dragging) return .text;
     if (drag != null) return .pointer;
     const geometry = geometryAt(x, y) orelse return null;
     if (geometry.buttonAt(x, y) != null) return .pointer;
     if (geometry.line_count > 0 and contains(geometry.gutter, x, y)) return .pointer;
-    if (geometry.line_count > 0 and contains(geometry.body, x, y)) return .text;
+    if ((geometry.line_count > 0 or geometry.is_markdown) and contains(geometry.body, x, y)) return .text;
     return null;
 }
 
@@ -844,6 +965,13 @@ pub fn handlePaneKeyDown(state: *runtime.AppState, pane_id: WorkspacePaneId, eve
             _ = scrollBy(state, pane_id, geometry, if (event.key == .left) -1.0 else 1.0, 0.0);
         },
         .escape => {
+            if (md_selection) |active| {
+                if (active.pane_id == pane_id) {
+                    md_selection = null;
+                    state.markDirty();
+                    return true;
+                }
+            }
             if (doc.selection == null) return false;
             doc.selection = null;
             state.markDirty();
@@ -859,12 +987,29 @@ pub fn handlePaneKeyDown(state: *runtime.AppState, pane_id: WorkspacePaneId, eve
             openAskAgent(state, pane_id);
         },
         .a => {
-            if (!primary or geometry.line_count == 0) return false;
+            if (!primary) return false;
+            if (geometry.is_markdown) {
+                const view = doc.markdown orelse return false;
+                const last = chat_markdown.lastSelectablePointInBody(state.allocator, view, geometry.md_width, markdownOptions()) catch return false;
+                md_selection = .{ .pane_id = pane_id, .range = .{ .anchor = .{ .line_index = 0, .column = 0 }, .focus = last } };
+                state.markDirty();
+                return true;
+            }
+            if (geometry.line_count == 0) return false;
             doc.selection = .{ .anchor = 0, .head = @intCast(geometry.line_count - 1) };
             state.markDirty();
         },
         .c => {
             if (!primary) return false;
+            if (md_selection) |active| {
+                if (active.pane_id == pane_id and !active.isCollapsed()) {
+                    const view = doc.markdown orelse return false;
+                    const copied = (extractMarkdownSelectionAlloc(state.allocator, view, geometry.md_width, active.range) catch null) orelse return false;
+                    defer state.allocator.free(copied);
+                    copyToClipboard(state, copied);
+                    return true;
+                }
+            }
             const selection = doc.selection orelse return false;
             const text = viewer.sourceForLines(doc.loaded.text, doc.loaded.model.lines, selection.first(), selection.last());
             copyToClipboard(state, text);
@@ -973,4 +1118,20 @@ fn queueRoleText(state: *runtime.AppState, rect: palette.Rect, value: []const u8
     // the frame is drawn, so text is copied into the frame arena.
     const stable = state.palette_frame_text_arena.allocator().dupe(u8, value) catch return;
     state.palette_overlay_batch.roleText(state.allocator, rect, stable, paletteColor(fill), font_size, role, null, clip) catch {};
+}
+
+test "file viewer native markdown range selection extracts selected text and selects all" {
+    const allocator = std.testing.allocator;
+    const source = "# Heading\n\nAlpha beta gamma.\n";
+    var view = try chat_markdown.buildBodyView(allocator, source);
+    defer view.deinit(allocator);
+    const width: f32 = 480.0;
+    const last = try chat_markdown.lastSelectablePointInBody(allocator, view, width, markdownOptions());
+    const full = (try extractMarkdownSelectionAlloc(allocator, view, width, .{
+        .anchor = .{ .line_index = 0, .column = 0 },
+        .focus = last,
+    })).?;
+    defer allocator.free(full);
+    try std.testing.expect(std.mem.indexOf(u8, full, "Heading") != null);
+    try std.testing.expect(std.mem.indexOf(u8, full, "Alpha beta gamma.") != null);
 }
