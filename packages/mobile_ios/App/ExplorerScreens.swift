@@ -75,19 +75,36 @@ struct ChangesRoute: View {
         _model = State(initialValue: ExplorerModel(browse: browse, workspaceID: workspaceID))
     }
 
+    // Split into typed helpers: as one expression, Xcode 16.2 can't type-check this body in time.
     var body: some View {
-        let workspace = browse.state.workspaces?.items.first { $0.workspace_id == workspaceID }
-        let changes = model.changes
-        let repos = changes?.repos ?? []
-        let threads = workspace?.threads ?? []
-        // The ledger's title wins; a chat the catalog knows by a better name fills a placeholder.
-        let owners: [ChangesFilter] = changeOwners(repos).map { owner in
+        let workspace: Workspace? = browse.state.workspaces?.items.first { $0.workspace_id == workspaceID }
+        let changes: ExplorerChangesView? = model.changes
+        let repos: [GitWorkspaceRepo] = changes?.repos ?? []
+        let threads: [ThreadSummary] = workspace?.threads ?? []
+        let owners: [ChangesFilter] = namedOwners(repos, threads: threads)
+        let filter: ChangesFilter = activeFilter(owners)
+        return presented(column(changes, repos, threads: threads, owners: owners, filter: filter, label: workspace?.label), changes: changes)
+    }
+
+    /// The ledger's title wins; a chat the catalog knows by a better name fills a placeholder.
+    private func namedOwners(_ repos: [GitWorkspaceRepo], threads: [ThreadSummary]) -> [ChangesFilter] {
+        changeOwners(repos).map { (owner: ChangesFilter) -> ChangesFilter in
             guard case .chat(let id, let title) = owner, title.hasPrefix("Chat "),
                   let better = threads.first(where: { $0.thread_id == id })?.title,
                   !better.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return owner }
             return .chat(threadID: id, title: better)
         }
-        let filter = activeFilter(owners)
+    }
+
+    /// Pass 16: with no chat claiming the files, any of the workspace's chats can review
+    /// and commit them (its Commit… sheet lists every changed file).
+    private func reviewChats(_ threads: [ThreadSummary]) -> [ChangesFilter] {
+        threads.filter { listed($0) && !browse.companionThreads.contains($0.thread_id) }
+            .map { (thread: ThreadSummary) -> ChangesFilter in .chat(threadID: thread.thread_id, title: thread.title.isEmpty ? "New chat" : thread.title) }
+    }
+
+    private func column(_ changes: ExplorerChangesView?, _ repos: [GitWorkspaceRepo], threads: [ThreadSummary],
+                        owners: [ChangesFilter], filter: ChangesFilter, label: String?) -> some View {
         VStack(spacing: 0) {
             if !repos.isEmpty { chips(repos, owners: owners, filter: filter) }
             if !repos.isEmpty, let error = explorerErrorText(changes?.error) {
@@ -96,11 +113,7 @@ struct ChangesRoute: View {
             }
             content(changes, repos, filter: filter).frame(maxWidth: .infinity, maxHeight: .infinity)
             if repos.contains(where: { !$0.files.isEmpty }) {
-                // Pass 16: with no chat claiming the files, any of the workspace's chats can review
-                // and commit them (its Commit… sheet lists every changed file).
-                let chats: [ChangesFilter] = threads.filter { listed($0) && !browse.companionThreads.contains($0.thread_id) }
-                    .map { .chat(threadID: $0.thread_id, title: $0.title.isEmpty ? "New chat" : $0.title) }
-                CommitBar(filter: filter, owners: owners, chats: chats, onCommit: commit)
+                CommitBar(filter: filter, owners: owners, chats: reviewChats(threads), onCommit: commit)
             }
         }
         .background(VerdeTheme.background)
@@ -109,12 +122,16 @@ struct ChangesRoute: View {
         .navigationTitle("Changes")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ExplorerTitle(title: "Changes", subtitle: workspace?.label)
+            ExplorerTitle(title: "Changes", subtitle: label)
             ToolbarItem(placement: .primaryAction) {
                 if changes?.loading == true { ProgressView() }
                 else { Button { model.openChanges() } label: { Image(systemName: "arrow.clockwise").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle()) }.accessibilityLabel("Refresh changes") }
             }
         }
+    }
+
+    private func presented<Content: View>(_ content: Content, changes: ExplorerChangesView?) -> some View {
+        content
         .modifier(ExplorerSync(browse: browse, model: model))
         .onAppear { model.openChanges() }
         .onDisappear { model.closeChanges() }
