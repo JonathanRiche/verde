@@ -14,13 +14,13 @@ private final class HostsCore: HostCore {
     private var sequence = 0
     private var started = false
     private let offline: Bool
-    private let deleteDelayMs: UInt32
+    private let holdDelete: Bool
     var rejectRetry = false
 
-    init(_ saved: SavedHost, offline: Bool, revoked: Bool, deleteDelayMs: UInt32) {
+    init(_ saved: SavedHost, offline: Bool, revoked: Bool, holdDelete: Bool) {
         self.saved = saved
         self.offline = offline
-        self.deleteDelayMs = deleteDelayMs
+        self.holdDelete = holdDelete
         row = hostView(saved.id, saved.label, phase: offline ? "failed" : "ready", auth: revoked ? "repair_required" : "paired")
     }
 
@@ -37,10 +37,7 @@ private final class HostsCore: HostCore {
             op = CoreOperation(intent_id: intent, state: "pending", error: nil)
             row.auth_state = "signing_out"
             row.error = nil
-            if deleteDelayMs > 0 {
-                effects.append(.set_timer(EffectSetTimer(effect_id: next(), generation: "1", timer_id: "delete",
-                    delay_ms: deleteDelayMs, purpose: "test")))
-            } else { delete() }
+            if !holdDelete { delete() }
         }
         switch event {
         case .start:
@@ -102,16 +99,18 @@ private final class HostsCore: HostCore {
 final class HostsModelTests: XCTestCase {
     private var storage = MemoryStorage()
     private var cores: [HostsCore] = []
+    private var coreHosts: [String: CoreHost] = [:]
     private var models: [HostsModel] = []
     private var offline = false
     private var revoked = false
-    private var deleteDelayMs: UInt32 = 0
+    private var holdDelete = false
     private var legacy: String?
 
     override func tearDown() async throws {
         for model in models { await model.close() }
         models = []
         cores = []
+        coreHosts = [:]
     }
 
     private func seed() throws {
@@ -126,10 +125,12 @@ final class HostsModelTests: XCTestCase {
         let storage = self.storage
         let legacy = self.legacy
         let model = HostsModel(storage: storage, cache: nil, deviceLabel: "Test phone", legacyID: { legacy }) { [unowned self] saved, store in
-            let fake = HostsCore(saved, offline: self.offline, revoked: self.revoked, deleteDelayMs: self.deleteDelayMs)
+            let fake = HostsCore(saved, offline: self.offline, revoked: self.revoked, holdDelete: self.holdDelete)
             self.cores.append(fake)
-            return CoreHost(core: fake, store: store, transport: NullTransport(),
-                            storage: HostScopedStorage(base: storage, hostID: saved.id))
+            let host = CoreHost(core: fake, store: store, transport: NullTransport(),
+                                storage: HostScopedStorage(base: storage, hostID: saved.id))
+            self.coreHosts[saved.id] = host
+            return host
         }
         models.append(model)
         model.foreground(true)
@@ -161,7 +162,7 @@ final class HostsModelTests: XCTestCase {
 
     func testSignOutIsHostScopedAndRemovalWaitsForDeleteAcknowledgements() async throws {
         try seed()
-        deleteDelayMs = 300
+        holdDelete = true
         let model = try await launch()
         model.signOut("alpha")
         try await waitUntil("signing out") { model.row("alpha")?.view?.auth_state == "signing_out" }
@@ -170,6 +171,8 @@ final class HostsModelTests: XCTestCase {
         XCTAssertEqual(model.rows.count, 2)
         XCTAssertNotNil(storage.values["vc/1/alpha/credential"])
         XCTAssertEqual(core("beta").events.count { if case .sign_out = $0 { return true }; return false }, 0)
+        // Release the held credential deletion deterministically rather than racing a wall-clock timer.
+        try await coreHosts["alpha"]?.send(.timer_fired(EventTimerFired(now_ms: 0, wall_time_ms: 0, timer_id: "delete", generation: "1")))
         try await waitUntil("signed out") { model.row("alpha")?.view?.auth_state == "signed_out" }
         XCTAssertNil(storage.values["vc/1/alpha/credential"])
         XCTAssertNil(storage.values["vc/1/alpha/profile"])

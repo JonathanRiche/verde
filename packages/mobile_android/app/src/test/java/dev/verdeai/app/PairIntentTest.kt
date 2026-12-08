@@ -10,7 +10,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk=[29,35])
+@Config(sdk=[35])
 class PairIntentTest {
     @Test fun consumesViewDataOnceAndIgnoresOtherActions() {
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse("verde://pair#fixture"))

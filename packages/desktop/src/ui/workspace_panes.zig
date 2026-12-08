@@ -4559,16 +4559,17 @@ test "fresh install first frames render with no workspaces and onboarding open" 
     // Empty store: no workspace exists yet and the provider dialog is up.
     try std.testing.expectEqual(@as(usize, 0), state.project_controller.projects.items.len);
     state.settings_controller.provider_onboarding_visible = true;
-    // Main-loop order: modal hits, then layout/render, over several frames
-    // and window sizes (including a minimized 0x0 framebuffer).
+    // Main-loop order: modal hits, then layout/render across window sizes
+    // (including a minimized 0x0 framebuffer).
     const sizes = [_][2]f32{ .{ 1280.0, 800.0 }, .{ 640.0, 480.0 }, .{ 0.0, 0.0 } };
     for (sizes) |size| {
-        for (0..3) |_| {
-            ui_layout.refreshPaletteModalHits(&state, size[0], size[1]);
-            state.palette_overlay_batch.clear();
-            state.palette_frame_text.clearRetainingCapacity();
-            _ = state.palette_frame_text_arena.reset(.retain_capacity);
-            ui_layout.renderRoot(&state, size[0], size[1]);
+        ui_layout.refreshPaletteModalHits(&state, size[0], size[1]);
+        state.palette_overlay_batch.clear();
+        state.palette_frame_text.clearRetainingCapacity();
+        _ = state.palette_frame_text_arena.reset(.retain_capacity);
+        ui_layout.renderRoot(&state, size[0], size[1]);
+        if (size[0] > 0.0 and size[1] > 0.0) {
+            try std.testing.expect(state.palette_overlay_batch.commands.items.len > 0);
         }
     }
 }

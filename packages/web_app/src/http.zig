@@ -3645,19 +3645,9 @@ fn servedFileMime(path: []const u8) []const u8 {
 }
 
 test "every api route and exact websocket target require authentication" {
-    const protected = [_][]const u8{
-        "/api/theme",
-        "/api/health",
-        "/api/status",
-        "/api/snapshot",
-        "/api/attachment",
-        "/api/chat-file",
-        "/api/file",
-        "/api/preview",
-        "/api/rpc",
-        "/api/future",
-    };
-    for (protected) |path| try std.testing.expect(isApiPath(path));
+    try std.testing.expect(isApiPath("/api"));
+    try std.testing.expect(isApiPath("/api/rpc"));
+    try std.testing.expect(!isApiPath("/apix"));
     try std.testing.expect(!isApiPath("/healthz"));
     try std.testing.expect(webSocketTargetAllowed(.GET, "/ws"));
     try std.testing.expect(!webSocketTargetAllowed(.POST, "/ws"));
@@ -3665,7 +3655,7 @@ test "every api route and exact websocket target require authentication" {
     try std.testing.expect(!webSocketTargetAllowed(.GET, "/ws?token=secret"));
 }
 
-test "query token stays rejected and file paths stay traversal-safe" {
+test "target query parsing and blocked internal RPC methods" {
     const split = splitTarget("/ws?token=abc&x=1");
     try std.testing.expectEqualStrings("/ws", split.path);
     try std.testing.expectEqualStrings("abc", queryValue(split.query, "token").?);

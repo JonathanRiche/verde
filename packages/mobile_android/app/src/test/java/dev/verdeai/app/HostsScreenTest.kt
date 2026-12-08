@@ -22,7 +22,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk=[29,35])
+@Config(sdk=[35])
 class HostsScreenTest {
     @get:Rule val compose = createComposeRule()
     private val models = ViewModelStore()

@@ -61,14 +61,11 @@ test "inline code absolute file paths become citations" {
     const ranged = find((try rendering.markdown.render(a, "`/src/main.zig:10-20`")).nodes, "code").?.citation.?;
     try eql("/src/main.zig", ranged.path);
     try expect(ranged.line.? == 10 and ranged.end_line.? == 20);
-    const relative = find((try rendering.markdown.render(a, "in `gliff-android/artifacts/promo/sigil-promo.mp4`")).nodes, "code").?.citation.?;
-    try eql("gliff-android/artifacts/promo/sigil-promo.mp4", relative.path);
     const rel_line = find((try rendering.markdown.render(a, "`./src/main.zig:42`")).nodes, "code").?.citation.?;
     try eql("src/main.zig", rel_line.path);
     try expect(rel_line.line.? == 42);
-    try eql("api/routes.ts", find((try rendering.markdown.render(a, "`api/routes.ts`")).nodes, "code").?.citation.?.path);
-    for ([_][]const u8{ "`ls -la`", "`/usr/bin/env`", "`/bin/cat /tmp/a.txt`", "`rel.zig`", "`origin/master`", "`.cache/promo/`", "`../up.txt`", "`~/x.txt`", "`https://x.io/a.js`", "`src/main:12`", "`npm i @types/node`", "`/api/file.json`", "`/a%20b.txt`", "`file:///x.txt`" }) |input|
-        try expect(find((try rendering.markdown.render(a, input)).nodes, "code").?.citation == null);
+    // Exhaustive positive/negative path rules live in shared/file_citation.zig.
+    try expect(find((try rendering.markdown.render(a, "`ls -la`")).nodes, "code").?.citation == null);
 }
 
 fn framed(a: std.mem.Allocator, path: []const u8, patch: []const u8) ![]const u8 {

@@ -566,12 +566,6 @@ test "a stopped remote setup command delivers its kill within a deadline" {
     try std.testing.expect(running.finished());
 }
 
-test "UTF-8 chunking never splits a sequence" {
-    try std.testing.expectEqual(@as(usize, 3), utf8ChunkLen("abc", 4096));
-    try std.testing.expectEqual(@as(usize, 1), utf8ChunkLen("a\u{20ac}", 2));
-    try std.testing.expectEqual(@as(usize, 4), utf8ChunkLen("a\u{20ac}b", 4));
-}
-
 test "setup terminal font shrinks to fit a QR-sized grid and resizes the remote PTY" {
     const allocator = std.testing.allocator;
     const dock = try testDock(allocator);

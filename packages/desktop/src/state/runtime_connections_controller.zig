@@ -2831,15 +2831,6 @@ pub fn setCardNotice(self: anytype, value: []const u8) void {
 // Tests: pure state/validation seams with no AppState dependency
 // ---------------------------------------------------------------------------
 
-test "account row actions round-trip and target one account machine" {
-    const machine_row = 2 * connect_accounts.LINK_ROW_STRIDE + 5;
-    const decoded = decodeRowAction(encodeRowAction(machine_row, .link_machine)).?;
-    try std.testing.expectEqual(RowAction.link_machine, decoded.action);
-    try std.testing.expectEqual(@as(usize, 2), decoded.row / connect_accounts.LINK_ROW_STRIDE);
-    try std.testing.expectEqual(@as(usize, 5), decoded.row % connect_accounts.LINK_ROW_STRIDE);
-    try std.testing.expectEqual(RowAction.account_sign_out, decodeRowAction(encodeRowAction(1, .account_sign_out)).?.action);
-}
-
 test "the add wizard auto-connects only a single machine, once, on first sign-in" {
     var rc: State = .{};
     rc.wizard_open = true;
@@ -2888,13 +2879,18 @@ test "readiness state machine serializes manifest before providers" {
     try std.testing.expectEqual(ReadinessRequest.manifest, readinessNextRequest(&rc, 1_250).?);
 }
 
-test "row action encoding round-trips every action for the last profile row" {
+test "row action encoding round-trips every action for the last profile row and account machines" {
     inline for (@typeInfo(RowAction).@"enum".fields) |field| {
         const action: RowAction = @enumFromInt(field.value);
         const decoded = decodeRowAction(encodeRowAction(profile.MAX_PROFILES, action)).?;
         try std.testing.expectEqual(profile.MAX_PROFILES, decoded.row);
         try std.testing.expectEqual(action, decoded.action);
     }
+    const machine_row = 2 * connect_accounts.LINK_ROW_STRIDE + 5;
+    const decoded_machine = decodeRowAction(encodeRowAction(machine_row, .link_machine)).?;
+    try std.testing.expectEqual(RowAction.link_machine, decoded_machine.action);
+    try std.testing.expectEqual(@as(usize, 2), decoded_machine.row / connect_accounts.LINK_ROW_STRIDE);
+    try std.testing.expectEqual(@as(usize, 5), decoded_machine.row % connect_accounts.LINK_ROW_STRIDE);
     try std.testing.expect(decodeRowAction(255) == null);
 }
 

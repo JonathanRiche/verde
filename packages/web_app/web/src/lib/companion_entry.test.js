@@ -2,21 +2,14 @@ import { describe, expect, test } from 'bun:test'
 import { COMPANIONS_WORKSPACE_ID, MAX_COMPANIONS, companionPaletteCommands, withoutCompanionsWorkspace } from './companion'
 import { COMPANION_PREF_DEFAULTS, companionPrefs } from './companion_prefs'
 
-describe('companion pref defaults', () => {
-  test('entry points are on, theme matching on, motion not reduced', () => {
-    expect(COMPANION_PREF_DEFAULTS).toEqual({
-      match_theme_colors: true, reduce_motion: false, companion_sidebar_entry: true, companion_palette_commands: true,
-      companion_header_details: false,
-    })
-    expect(companionPrefs.headerDetails()).toBe(false)
-    // No stored value (no localStorage here): every signal starts at its default.
-    expect(companionPrefs.sidebarEntry()).toBe(true)
-    expect(companionPrefs.paletteCommands()).toBe(true)
-    expect(companionPrefs.matchThemeColors()).toBe(true)
-    expect(companionPrefs.reduceMotion()).toBe(false)
-  })
+describe('companion prefs without storage', () => {
+  test('defaults match COMPANION_PREF_DEFAULTS and setters work without localStorage', () => {
+    expect(companionPrefs.headerDetails()).toBe(COMPANION_PREF_DEFAULTS.companion_header_details)
+    expect(companionPrefs.sidebarEntry()).toBe(COMPANION_PREF_DEFAULTS.companion_sidebar_entry)
+    expect(companionPrefs.paletteCommands()).toBe(COMPANION_PREF_DEFAULTS.companion_palette_commands)
+    expect(companionPrefs.matchThemeColors()).toBe(COMPANION_PREF_DEFAULTS.match_theme_colors)
+    expect(companionPrefs.reduceMotion()).toBe(COMPANION_PREF_DEFAULTS.reduce_motion)
 
-  test('setters update the signals even without storage', () => {
     companionPrefs.setPaletteCommands(false)
     expect(companionPrefs.paletteCommands()).toBe(false)
     companionPrefs.setPaletteCommands(true)

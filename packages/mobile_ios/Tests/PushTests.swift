@@ -473,4 +473,15 @@ final class PushRegistryTests: XCTestCase {
         XCTAssertEqual(RelayStub.calls.last?.method, "DELETE")
         XCTAssertEqual(try state(storage), PushState())
     }
+
+    func testPushOpenReturnsGenericNoticeOrRejectsMalformedRequests() throws {
+        let generic = try PushDecrypt.open(PushOpenInput(envelope: "not-an-envelope",
+            keys: [.init(host_id: "alpha", record_base64: "e30=")], recent: []))
+        XCTAssertFalse(generic.opened)
+        XCTAssertNotNil(generic.error)
+        XCTAssertNil(generic.host_id)
+        XCTAssertTrue(generic.deep_link.hasPrefix("verde://open"))
+        XCTAssertFalse(generic.title.isEmpty)
+        XCTAssertThrowsError(try PushDecrypt.open(PushOpenInput(api_version: 2, envelope: "x", keys: [])))
+    }
 }

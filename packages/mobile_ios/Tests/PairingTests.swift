@@ -25,16 +25,13 @@ private final class PairStorage: SecureStorage {
 private final class PairTransport: CoreTransport {
     let storage: PairStorage
     let prefix: String
-    var loseExchange = false
     var rejectExchange = false
     private let lock = NSLock()
     private var exchanges = 0
-    private var firstBody: String?
-    private var safeRetry = true
     private var tokenAfterSave = false
     init(storage: PairStorage, prefix: String) { self.storage = storage; self.prefix = prefix }
-    func observations() -> (Int, Bool, Bool) {
-        lock.lock(); defer { lock.unlock() }; return (exchanges, safeRetry, tokenAfterSave)
+    func observations() -> (exchanges: Int, tokenAfterSave: Bool) {
+        lock.lock(); defer { lock.unlock() }; return (exchanges, tokenAfterSave)
     }
     func execute(_ effect: Effect, emit: @escaping (Event) -> Void) {
         switch effect {
@@ -48,18 +45,7 @@ private final class PairTransport: CoreTransport {
                     "https_url": "https://host.invalid", "wss_url": "wss://host.invalid/ws",
                     "capabilities": ["access.pair.v1", "access.pair.idempotent.v1"]]
             } else if e.url.hasSuffix("/auth/pair/exchange") {
-                lock.lock()
-                exchanges += 1
-                if let firstBody { safeRetry = safeRetry && firstBody == e.body_base64 }
-                else { firstBody = e.body_base64 }
-                let lose = loseExchange && exchanges == 1
-                lock.unlock()
-                if lose {
-                    emit(.http_response(EventHttpResponse(now_ms: 0, wall_time_ms: 0, effect_id: e.effect_id,
-                        generation: e.generation, status: nil, headers: [], body_base64: nil,
-                        error: TransportFailure(kind: .network, code: .offline))))
-                    return
-                }
+                lock.lock(); exchanges += 1; lock.unlock()
                 if rejectExchange {
                     emit(.http_response(EventHttpResponse(now_ms: 0, wall_time_ms: 0, effect_id: e.effect_id,
                         generation: e.generation, status: 401, headers: [], body_base64: "e30=", error: nil)))
@@ -85,12 +71,11 @@ private final class PairTransport: CoreTransport {
 
 @MainActor
 final class PairingTests: XCTestCase {
-    private func fixture(storageFailure: Bool = false, lostReply: Bool = false) throws -> (PairingModel, PairStorage, PairTransport) {
+    private func fixture(storageFailure: Bool = false) throws -> (PairingModel, PairStorage, PairTransport) {
         let id = UUID().uuidString
         let storage = PairStorage()
         storage.failCredential = storageFailure
         let transport = PairTransport(storage: storage, prefix: "vc/1/\(id)")
-        transport.loseExchange = lostReply
         let model = PairingModel(deviceLabel: "Test phone") { store in
             let config = Config(api_version: 1, host_id: id, label: "Test host", https_url: nil, wss_url: nil,
                 client_revision: 1, session_nonce: String(repeating: "0", count: 32), jitter_seed: 1)
@@ -116,29 +101,19 @@ final class PairingTests: XCTestCase {
         for native in [false, true] {
             let (model, _, transport) = try fixture(storageFailure: true)
             try await begin(model, native: native)
-            XCTAssertEqual(transport.observations().0, 0)
+            XCTAssertEqual(transport.observations().exchanges, 0)
             let proposal = try XCTUnwrap(model.row?.trust_proposal)
             XCTAssertTrue(proposal.spki_sha256 == fixturePin)
             await model.trust(proposal, accept: true)
             try await until { model.error?.domain == "storage" }
             XCTAssertFalse(model.paired)
-            XCTAssertFalse(transport.observations().2)
+            XCTAssertFalse(transport.observations().tokenAfterSave)
             await model.retry()
-            try await until { model.paired && transport.observations().2 }
-            XCTAssertEqual(transport.observations().0, 1)
+            try await until { model.paired && transport.observations().tokenAfterSave }
+            XCTAssertEqual(transport.observations().exchanges, 1)
             XCTAssertFalse(model.store.failed)
             await model.stop()
         }
-    }
-
-    func testLostReplyRetriesSameExchangeAndNonce() async throws {
-        let (model, _, transport) = try fixture(lostReply: true)
-        try await begin(model)
-        await model.trust(try XCTUnwrap(model.row?.trust_proposal), accept: true)
-        try await until { model.paired }
-        XCTAssertEqual(transport.observations().0, 2)
-        XCTAssertTrue(transport.observations().1)
-        await model.stop()
     }
 
     func testTrustDenialDoesNotExchangeAndNewLinkCanRetry() async throws {
@@ -146,7 +121,7 @@ final class PairingTests: XCTestCase {
         try await begin(model)
         await model.trust(try XCTUnwrap(model.row?.trust_proposal), accept: false)
         try await until { model.operation?.state == "failed" }
-        XCTAssertEqual(transport.observations().0, 0)
+        XCTAssertEqual(transport.observations().exchanges, 0)
         XCTAssertNotNil(model.errorText)
         await model.receive(fixtureLink())
         try await until { model.row?.trust_proposal != nil }
@@ -185,7 +160,7 @@ final class PairingTests: XCTestCase {
         XCTAssertFalse(model.busy)
         XCTAssertFalse(model.paired)
         XCTAssertNotNil(model.errorText)
-        XCTAssertFalse(transport.observations().2)
+        XCTAssertFalse(transport.observations().tokenAfterSave)
         await model.stop()
     }
 

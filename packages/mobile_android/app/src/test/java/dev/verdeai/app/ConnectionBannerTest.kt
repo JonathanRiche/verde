@@ -78,4 +78,8 @@ class ConnectionBannerTest {
     @Test fun aFreshStartWithoutDataSaysConnectingNotConnected() {
         assertEquals("Connecting", hostStatus(HostRow(saved, view("connecting", "resuming", false, sync = "empty"))))
     }
+
+    @Test fun pairingErrorsNeverEchoPeerMessages() {
+        assertFalse(pairingError(LocalError(code = "unknown", message = "untrusted fixture")).contains("untrusted fixture"))
+    }
 }

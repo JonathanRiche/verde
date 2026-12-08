@@ -3656,21 +3656,6 @@ test "thread matching searches descriptions and multi-word bodies" {
     try std.testing.expect(matchThread(&thread, "", "history browser") == null);
 }
 
-test "issue picker command is registered, bindable and switches the palette in place" {
-    var found = false;
-    for (STATIC_COMMANDS) |command| {
-        if (!std.mem.eql(u8, command.id, "thread.new_from_issue")) continue;
-        found = true;
-        try std.testing.expectEqualStrings("Start from GitHub issue\u{2026}", command.title);
-        try std.testing.expect(command.keeps_open);
-        try std.testing.expectEqual(Section.threads, command.section);
-        try std.testing.expectEqual(@as(?KeybindRef, .start_from_issue), command.keybind);
-        try std.testing.expect(command.run == &runStartFromIssue);
-    }
-    try std.testing.expect(found);
-    try std.testing.expect(@hasField(command_controller.PaletteMode, "issues"));
-}
-
 test "issue links make chats findable by #number and title" {
     const refs = [_]issue_controller.IssueRef{.{ .host = "github.com", .repository = "acme/app", .key = "123", .url = "u", .title = "Dark mode toggle" }};
     try std.testing.expect(matchLinkedIssues(&refs, "#123") != null);

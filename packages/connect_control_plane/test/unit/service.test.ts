@@ -145,6 +145,68 @@ describe("endpoint enrollment boundary", () => {
     firstPlaintext.fill(0);
     retryPlaintext.fill(0);
   });
+
+  test("unlink clears inventory, queues provider cleanup, and rejects unknown links", async () => {
+    const store = new MemoryStore();
+    const now = new Date();
+    const challenge: LinkChallengeRecord = {
+      challengeId: "chl_22222222222222222222222222222222",
+      requestId: "req_33333333333333333333333333333333",
+      requestDigest: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      principal,
+      runtimeId: "0123456789abcdef0123456789abcdef",
+      instanceId: "abcdef0123456789abcdef0123456789",
+      runtimeSigningJwk: signingPublic,
+      runtimeKeyThumbprint: await runtimeKeyThumbprint(signingPublic),
+      runtimeEncryptionJwk: encryptionPublic,
+      runtimeEncryptionKeyThumbprint: await encryptionKeyThumbprint(encryptionPublic),
+      nonce: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      nonceHash: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+      audience: "https://connect.example.test",
+      expiresAt: new Date(now.getTime() + 60_000),
+      createdAt: now,
+      consumedAt: null,
+      proofDigest: null,
+      linkId: null,
+    };
+    await store.issueChallenge(challenge, audit("link.challenge_issued"));
+    const link = (
+      await store.consumeChallengeAndCreateLink({
+        challengeId: challenge.challengeId,
+        principal,
+        proofDigest: "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+        linkId: "lnk_44444444444444444444444444444444",
+        now,
+        audit: audit("link.created"),
+      })
+    ).record;
+
+    const service = new ConnectService(
+      config(),
+      store,
+      await GrantSigner.create(signingPrivate),
+      new NoopTestEndpointProvider(),
+    );
+    const unlinked = (await service.unlink(
+      principal,
+      link.linkId,
+      { contract_version: "1", request_id: "req_44444444444444444444444444444444" },
+      correlationId(),
+    )) as { status: string; unlinked_at?: string };
+    expect(unlinked.status).toBe("unlinked");
+    expect(unlinked.unlinked_at).toBeDefined();
+    expect(await store.queryInventory(principal, null)).toEqual([]);
+    const claimed = await store.claimProviderCleanup(new Date(Date.now() + 1_000), 10);
+    expect(claimed).toMatchObject([{ action: "remove_link", targetId: link.linkId }]);
+    await expect(
+      service.unlink(
+        principal,
+        "lnk_99999999999999999999999999999999",
+        { contract_version: "1", request_id: "req_55555555555555555555555555555555" },
+        correlationId(),
+      ),
+    ).rejects.toMatchObject({ status: 404, code: "link_not_found" });
+  });
 });
 
 async function decryptCredential(body: Record<string, unknown>): Promise<Uint8Array> {

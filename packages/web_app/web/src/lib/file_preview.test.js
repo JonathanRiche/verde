@@ -3,12 +3,9 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { loadFilePreview } from './file_preview.ts'
 
 const original_fetch = globalThis.fetch
-const { createObjectURL, revokeObjectURL } = URL
 
 afterEach(() => {
   globalThis.fetch = original_fetch
-  URL.createObjectURL = createObjectURL
-  URL.revokeObjectURL = revokeObjectURL
 })
 
 describe('loadFilePreview', () => {

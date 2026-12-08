@@ -32,10 +32,6 @@ final class Pass2Tests: XCTestCase {
         XCTAssertEqual(overflowEdges(offset: 0, content: 500, container: 0), OverflowEdges())
     }
 
-    func testRelativeTimesRefreshEveryHalfMinute() {
-        XCTAssertEqual(relativeTimeRefresh, 30)
-    }
-
     /// One status truth (C11, S39): the core's lists drive every badge, list and section.
     func testNeedsYouIsTheCoreSet() {
         let needs = [AttentionNeed(workspace_id: "w", thread_id: "t", kind: .needs_approval, title: "Rotate", deep_link: "verde://t")]

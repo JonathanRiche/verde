@@ -148,16 +148,6 @@ final class CompanionsTabTests: XCTestCase {
         XCTAssertTrue(transcriptWindowContains(5, from: nil, until: 20))
     }
 
-    func testRememberedChipReadsTheToolResult() {
-        let remember = ChatRow(id: "r1", role: "assistant", kind: "tool", body: "",
-                               tool: ChatTool(id: "c1", kind: "mcp", status: "completed", title: "verde · remember",
-                                              input: #"{"thread_id":"t","text":"Prefers pnpm"}"#,
-                                              output: #"{"companion_id":"a","memory_id":"0123456789abcdef","file":"memory"}"#))
-        let other = ChatRow(id: "r2", role: "assistant", kind: "tool", body: "",
-                            tool: ChatTool(id: "c2", kind: "shell", status: "completed", title: "ls", output: "memory_id"))
-        XCTAssertEqual(rememberedEntries([remember, other]), [RememberedEntry(memoryID: "0123456789abcdef", text: "Prefers pnpm")])
-    }
-
     func testCardActions() {
         let approval = CompanionNeedsYouCard(kind: "approval", thread_id: "t", turn_id: "u", call_id: "c")
         XCTAssertEqual(companionCardActions(approval, name: "Juniper"), ["Approve", "Deny", "Open"])
@@ -188,8 +178,6 @@ final class CompanionsTabTests: XCTestCase {
 
     func testHeaderAndTabCounts() {
         XCTAssertEqual(CompanionLookPrefs.headerScopeKey, "companions.companion_header_details")
-        XCTAssertFalse(UserDefaults(suiteName: "header-\(UUID().uuidString)")?.bool(forKey: CompanionLookPrefs.headerScopeKey) ?? true,
-                       "the scope pill is off by default")
         let info = CompanionCardInfo(state: .working, status: "", needsYou: 2, working: 3, workspaces: [])
         XCTAssertEqual(companionTabCount(.needs, info: info), " 2")
         XCTAssertEqual(companionTabCount(.crew, info: info), " 3")

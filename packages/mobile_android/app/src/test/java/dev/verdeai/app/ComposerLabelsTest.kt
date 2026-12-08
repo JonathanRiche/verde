@@ -127,4 +127,16 @@ class ComposerLabelsTest {
         assertEquals("GPT-6.1 Sol", middleFit("GPT-6.1 Sol", 20f, width))
         assertEquals("GPT…Sol", middleFit("GPT-6.1 Sol", 7f, width))
     }
+
+    @Test fun explicitCatalogWithoutADefaultSentinelStillMarksTheKnownDefault() {
+        val catalogs = dev.verdeai.core.ChatCatalogs(
+            models = listOf(dev.verdeai.core.ChatChoice("sol", "Sol"), dev.verdeai.core.ChatChoice("astra", "Astra")),
+            default_model_label = "Sol",
+        )
+        assertEquals(listOf("Sol (default)", "Astra"), newChatModelChoices(catalogs, "astra").map { it.label })
+        assertEquals("sol", modelCurrent(catalogs, null))
+        val laterDefault = catalogs.copy(default_model_label = "Astra")
+        assertEquals("astra", modelCurrent(laterDefault, null))
+        assertEquals(listOf("Sol", "Astra (default)"), newChatModelChoices(laterDefault, null).map { it.label })
+    }
 }

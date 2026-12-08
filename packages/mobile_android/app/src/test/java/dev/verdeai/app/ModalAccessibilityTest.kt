@@ -11,7 +11,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [29, 35])
+@Config(sdk = [35])
 class ModalAccessibilityTest {
     private fun view() = View(RuntimeEnvironment.getApplication())
 

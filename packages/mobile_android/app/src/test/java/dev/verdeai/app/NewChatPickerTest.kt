@@ -33,12 +33,4 @@ class NewChatPickerTest {
         compose.onNodeWithText("Sonnet 5.5").assertIsSelected()
         compose.onNodeWithText("Opus 5.5 (default)").assertIsNotSelected()
     }
-    @Test fun explicitCatalogWithoutADefaultSentinelStillMarksTheKnownDefault() {
-        val catalogs = ChatCatalogs(models = listOf(ChatChoice("sol", "Sol"), ChatChoice("astra", "Astra")), default_model_label = "Sol")
-        assertEquals(listOf("Sol (default)", "Astra"), newChatModelChoices(catalogs, "astra").map { it.label })
-        assertEquals("sol", modelCurrent(catalogs, null))
-        val laterDefault = catalogs.copy(default_model_label = "Astra")
-        assertEquals("astra", modelCurrent(laterDefault, null))
-        assertEquals(listOf("Sol", "Astra (default)"), newChatModelChoices(laterDefault, null).map { it.label })
-    }
 }

@@ -117,4 +117,37 @@ class CompanionArtTest {
         assertEquals("Juniper, Moss look, working", companionAvatarLabel("Juniper", AvatarLook.Moss, CompanionState.Working))
         assertEquals("Cubby look, needs you", companionAvatarLabel(" ", AvatarLook.Cubby, CompanionState.Waiting))
     }
+
+    @Test fun parsesTheCompanionPushObjectLeniently() {
+        fun parse(json: String) = parsePushCompanion(dev.verdeai.core.CoreJson.parseToJsonElement(json))
+        val c = parse("""{"kind":"completed","companion":{"id":"cmp_1","name":"Juniper","look":"leo","shape":"cube","color":"#ff3b3b",
+            "crew":{"title":"Fix CI","workspace_id":"w"},"future":1}}""")!!
+        assertEquals(PushCompanion("cmp_1", "Juniper", "leo", "cube", "#ff3b3b", "Fix CI"), c)
+        assertEquals("Juniper · Fix CI", c.title)
+        assertEquals("Juniper", parse("""{"companion":{"id":"x","name":"Juniper","crew":"  "}}""")!!.title)
+        assertEquals(AvatarSpec("cubby", "cube", "auto"), parse("""{"companion":{"id":"x","name":"Pip"}}""")!!.spec)
+        assertNull(parse("""{"kind":"completed"}"""))
+        assertNull(parse("""{"companion":{"name":"No id"}}"""))
+        assertNull(parse("""{"companion":"cmp_1"}"""))
+        // An unnamed companion reads as its look.
+        assertEquals("Leo", PushCompanion("x", "", "leo").title)
+    }
+
+    @Test fun avatarCacheKeysDifferByWhatTheAvatarWearsAndItsColours() {
+        val palette = themeAvatarPalette(VerdePalette())
+        val base = avatarCacheKey(AvatarSpec("cubby", "cube", "auto"), palette, 192)
+        assertEquals(base, avatarCacheKey(AvatarSpec("cubby", "cube", "AUTO"), palette, 192))
+        assertNotEquals(base, avatarCacheKey(AvatarSpec("cubby", "heart", "auto"), palette, 192))
+        assertNotEquals(base, avatarCacheKey(AvatarSpec("leo", "cube", "auto"), palette, 192))
+        assertNotEquals(base, avatarCacheKey(AvatarSpec("cubby", "cube", "#ff3b3b"), palette, 192))
+        assertNotEquals(base, avatarCacheKey(AvatarSpec("cubby", "cube", "auto"), ORIGINAL_AVATAR_PALETTE, 192))
+        // Unknown values key as their fallbacks.
+        assertEquals(base, avatarCacheKey(AvatarSpec("dragon", "star", "auto"), palette, 192))
+    }
+
+    @Test fun theCompanionNotificationNameIsNeverDoubled() {
+        assertEquals("Juniper", companionNotificationTitle("Juniper", "Juniper"))
+        assertEquals("Juniper \u00b7 Fix CI", companionNotificationTitle("Juniper", "Juniper \u00b7 Fix CI"))
+        assertEquals("Juniper: Fix the build", companionNotificationTitle("Juniper", "Fix the build"))
+    }
 }

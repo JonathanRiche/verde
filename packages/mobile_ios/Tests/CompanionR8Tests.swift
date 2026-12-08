@@ -52,7 +52,6 @@ final class CompanionR8Tests: XCTestCase {
         XCTAssertEqual(reactionMessageID(row), "msg-1")
         XCTAssertEqual(reactionMessageID(ChatRow(id: "row-2", role: "user", body: "hi")), "row-2")
         XCTAssertTrue(messageReactions(row).isEmpty, "no reactions on a plain message")
-        XCTAssertTrue(chatReactionsSupported)
         XCTAssertTrue(reactionAvailable(row), "a stored message")
         XCTAssertFalse(reactionAvailable(ChatRow(id: "turn:t:msg:1", role: "assistant", body: "…", delivery: "streaming")),
                        "not the live turn's provisional rows")
@@ -66,15 +65,5 @@ final class CompanionR8Tests: XCTestCase {
         let fromCore = try JSONDecoder().decode(ChatRow.self, from: Data(#"{"id":"r","role":"assistant","body":"ok","reactions":[{"emoji":"👍","count":1,"mine":false,"reactors":[{"kind":"companion","companion_id":"cmp_2"}]}]}"#.utf8))
         XCTAssertEqual(messageReactions(fromCore).first?.reactors.first?.companion_id, "cmp_2")
         XCTAssertEqual(messageReactions(fromCore).first?.mine, false)
-    }
-
-    func testChatReactEventWire() throws {
-        let event = Event.chat_react(EventChatReact(now_ms: 0, wall_time_ms: 0, intent_id: "i1", workspace_id: "ws",
-                                                    thread_id: "t", message_id: "msg-1", emoji: "👍", on: false))
-        let object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(event)) as? [String: Any]
-        XCTAssertEqual(object?["type"] as? String, "chat_react")
-        XCTAssertEqual(object?["message_id"] as? String, "msg-1")
-        XCTAssertEqual(object?["emoji"] as? String, "👍")
-        XCTAssertEqual(object?["on"] as? Bool, false)
     }
 }

@@ -33,9 +33,10 @@ class CompanionHeaderTest {
 
     @Test fun topBarShowsTheCompanionWithItsBadgeAndOpensIt() {
         var opened = 0
+        var header by mutableStateOf<CompanionDockState?>(state(1) { opened++ })
         compose.setContent {
             VerdeTheme {
-                CompositionLocalProvider(LocalCompanionHeader provides state(1) { opened++ }) {
+                CompositionLocalProvider(LocalCompanionHeader provides header) {
                     VerdeTopBar(title = { Text("Chat") })
                 }
             }
@@ -44,6 +45,9 @@ class CompanionHeaderTest {
         compose.waitForIdle()
         compose.mainClock.advanceTimeBy(1_000)
         assertEquals(1, opened)
+        header = null
+        compose.waitForIdle()
+        compose.onNodeWithTag(COMPANION_HEADER).assertDoesNotExist()
     }
 
     @Test fun accessibleValueChangesWithTheCompanionsActualState() {
@@ -149,10 +153,5 @@ class CompanionHeaderTest {
         assertEquals(2, layouts.single().lineCount)
         assertEquals(androidx.compose.ui.text.font.FontWeight.SemiBold, layouts.single().layoutInput.style.fontWeight)
         compose.onNodeWithContentDescription("Unread").assertDoesNotExist()
-    }
-
-    @Test fun noHeaderButtonWithoutTheShellsState() {
-        compose.setContent { VerdeTheme { VerdeTopBar(title = { Text("Chat") }) } }
-        compose.onNodeWithTag(COMPANION_HEADER).assertDoesNotExist()
     }
 }

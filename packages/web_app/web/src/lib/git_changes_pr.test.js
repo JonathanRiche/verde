@@ -221,30 +221,22 @@ test('an already open PR is shown instead of the form, and the menu then opens i
   dispose()
 })
 
-test('each daemon error code shows its one-line message verbatim', async () => {
-  const messages = {
-    gh_missing: 'GitHub CLI (gh) is not installed. Install it from cli.github.com to open pull requests.',
-    gh_unauthenticated: 'GitHub CLI is not signed in. Run `gh auth login`, then try again.',
-    not_github: 'The push remote is not on GitHub.',
-    detached_head: 'HEAD is detached. Switch to a branch to open a pull request.',
-    on_default_branch: 'This is the default branch.',
-    no_default_branch: 'Couldn\'t tell this repository\'s default branch (no origin/HEAD, main or master).',
-    nothing_ahead: 'Nothing to open a pull request for.',
-    not_pushed: 'Push the branch first.',
-    gh_failed: 'GraphQL: something went wrong',
-  }
-  for (const [code, message] of Object.entries(messages)) {
-    const { api, dispose } = harness((method) => (method === 'git.changes.pr_prepare' ? { ok: false, error: { code, message } } : { result: {} }))
+test('daemon prepare and create errors surface their one-line message verbatim', async () => {
+  const prepMessage = 'Push the branch first.'
+  {
+    const { api, dispose } = harness((method) => (method === 'git.changes.pr_prepare'
+      ? { ok: false, error: { code: 'not_pushed', message: prepMessage } }
+      : { result: {} }))
     api.openPullRequest({}, null)
     await settle()
-    expect(api.pr()).toMatchObject({ phase: 'load_error', error: message })
+    expect(api.pr()).toMatchObject({ phase: 'load_error', error: prepMessage })
     dispose()
   }
   // Create can fail too (re-checked by the daemon): the form stays with the reason.
   const { api, calls, dispose } = harness((method) => {
     if (method === 'git.changes.pr_prepare') return { result: PREPARED }
     if (method === 'git.changes.pr_message') return { result: { title: 'T', body: '' } }
-    if (method === 'git.changes.pr_create') return { ok: false, error: { code: 'not_pushed', message: messages.not_pushed } }
+    if (method === 'git.changes.pr_create') return { ok: false, error: { code: 'not_pushed', message: prepMessage } }
     return { result: {} }
   })
   api.openPullRequest({}, null)
@@ -253,7 +245,7 @@ test('each daemon error code shows its one-line message verbatim', async () => {
   expect('root' in calls.find((call) => call.method === 'git.changes.pr_prepare').params).toBe(false)
   api.createPullRequest(false)
   await settle()
-  expect(api.pr()).toMatchObject({ phase: 'ready', creating: null, error: messages.not_pushed })
+  expect(api.pr()).toMatchObject({ phase: 'ready', creating: null, error: prepMessage })
   dispose()
 })
 

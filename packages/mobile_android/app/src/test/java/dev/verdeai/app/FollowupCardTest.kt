@@ -1,5 +1,8 @@
 package dev.verdeai.app
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import dev.verdeai.core.ChatFollowup
@@ -44,51 +47,6 @@ class FollowupCardTest {
         can_send_again = canSendAgain,
         checking = checking,
     )
-
-    @Test fun modelDescribesLabelsAndActionsPerState() {
-        val uncertain = followupCardModel(
-            followup(delivery = "uncertain", canRetry = true, canDismiss = true),
-            EventFollowupSubmitKind.steer,
-        )
-        assertEquals("Steer follow-up", uncertain.title)
-        assertEquals("Unconfirmed", uncertain.statusLabel)
-        assertTrue(uncertain.confirmDismiss)
-        assertEquals(
-            listOf(FollowupCardAction.CheckDelivery, FollowupCardAction.CopyText, FollowupCardAction.Dismiss),
-            uncertain.actions,
-        )
-
-        val notDelivered = followupCardModel(
-            followup(state = "not_delivered", delivery = "unsent", canSendAgain = true, canPullBack = true, canDismiss = true),
-            EventFollowupSubmitKind.steer,
-        )
-        assertEquals("Steer not delivered", notDelivered.title)
-        assertEquals("Not delivered", notDelivered.statusLabel)
-        assertFalse(notDelivered.confirmDismiss)
-        assertNull(notDelivered.warning)
-        assertEquals(
-            listOf(FollowupCardAction.SendAgain, FollowupCardAction.Edit, FollowupCardAction.CopyText, FollowupCardAction.Dismiss),
-            notDelivered.actions,
-        )
-
-        val sending = followupCardModel(
-            followup(delivery = "sending", paused = false),
-            EventFollowupSubmitKind.steer,
-        )
-        assertEquals("Sending", sending.statusLabel)
-        assertTrue(sending.actions.isEmpty())
-
-        val queued = followupCardModel(
-            followup(kind = "queue", state = "pending", delivery = "unsent", paused = true, canPullBack = true, canRetry = true, canDismiss = true),
-            EventFollowupSubmitKind.queue,
-        )
-        assertEquals("Queued follow-up", queued.title)
-        assertEquals("Not sent", queued.statusLabel)
-        assertEquals(
-            listOf(FollowupCardAction.PullBack, FollowupCardAction.Remove, FollowupCardAction.Retry),
-            queued.actions,
-        )
-    }
 
     @Test fun uncertainCardChecksDeliveryCopiesAndConfirmsLocalDismiss() {
         var checked = 0
@@ -139,29 +97,6 @@ class FollowupCardTest {
         assertEquals(listOf(true, false), dismissed)
     }
 
-    @Test fun checkingStateDisablesCheckDeliveryButton() {
-        var checked = 0
-        compose.setContent {
-            VerdeTheme {
-                FollowupCard(
-                    f = followup(delivery = "uncertain", canRetry = false, canDismiss = true, checking = true),
-                    kind = EventFollowupSubmitKind.steer,
-                    busy = false,
-                    sendPending = false,
-                    onCheckDelivery = { checked++ },
-                    onSendAgain = {},
-                    onRetry = {},
-                    onPullBack = {},
-                    onCancel = {},
-                    onDismiss = {},
-                    onCopy = {},
-                )
-            }
-        }
-        compose.onNodeWithText("Checking\u2026").assertIsNotEnabled()
-        assertEquals(0, checked)
-    }
-
     @Test fun notDeliveredCardOffersSendAgainEditCopyAndDismissAndDisablesWhileSending() {
         var sentAgain = 0
         var edited = 0
@@ -203,37 +138,16 @@ class FollowupCardTest {
         assertEquals(listOf(false), dismissed)
     }
 
-    @Test fun sendAgainIsDisabledWhileAnotherSendIsInFlight() {
-        var sentAgain = 0
+    @Test fun disabledAndHiddenFollowupStates() {
+        var current by mutableStateOf(followup(delivery = "uncertain", canRetry = false, canDismiss = true, checking = true))
+        var sendPending by mutableStateOf(false)
         compose.setContent {
             VerdeTheme {
                 FollowupCard(
-                    f = followup(state = "not_delivered", delivery = "unsent", canSendAgain = true, canPullBack = true, canDismiss = true),
+                    f = current,
                     kind = EventFollowupSubmitKind.steer,
                     busy = false,
-                    sendPending = true,
-                    onCheckDelivery = {},
-                    onSendAgain = { sentAgain++ },
-                    onRetry = {},
-                    onPullBack = {},
-                    onCancel = {},
-                    onDismiss = {},
-                    onCopy = {},
-                )
-            }
-        }
-        compose.onNodeWithText("Send again").assertIsNotEnabled()
-        assertEquals(0, sentAgain)
-    }
-
-    @Test fun deliveredInlineSteerHidesCard() {
-        compose.setContent {
-            VerdeTheme {
-                FollowupCard(
-                    f = followup(state = "sent_inline", delivery = "accepted", paused = false),
-                    kind = EventFollowupSubmitKind.steer,
-                    busy = false,
-                    sendPending = false,
+                    sendPending = sendPending,
                     onCheckDelivery = {},
                     onSendAgain = {},
                     onRetry = {},
@@ -244,6 +158,16 @@ class FollowupCardTest {
                 )
             }
         }
+        compose.onNodeWithText("Checking\u2026").assertIsNotEnabled()
+
+        current = followup(state = "not_delivered", delivery = "unsent", canSendAgain = true, canPullBack = true, canDismiss = true)
+        sendPending = true
+        compose.waitForIdle()
+        compose.onNodeWithText("Send again").assertIsNotEnabled()
+
+        current = followup(state = "sent_inline", delivery = "accepted", paused = false)
+        sendPending = false
+        compose.waitForIdle()
         compose.onNodeWithTag(COMPOSER_FOLLOWUP).assertDoesNotExist()
     }
 }

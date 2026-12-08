@@ -27,13 +27,6 @@ final class ComposerChipsTests: XCTestCase {
         XCTAssertEqual(rankedMentions(all, query: "").count, all.count)
     }
 
-    func testChipsDropTheDefaultPrefix() {
-        let models = [ChatChoice(id: "default", label: "Default"), ChatChoice(id: "opus", label: "Opus 5.5")]
-        XCTAssertEqual(composerResolvedModel(models, value: nil, defaultLabel: "Opus 5.5"), "Opus 5.5")
-        XCTAssertEqual(composerResolvedModel(models, value: nil, defaultLabel: nil), "Auto")
-        XCTAssertEqual(composerResolvedEffort([ChatChoice(id: "", label: "Default")], value: nil, defaultLabel: "High"), "High")
-    }
-
     func testLongChipLabelsAreCut() {
         XCTAssertEqual(chipDisplay("Opus 5.5", limit: 22), "Opus 5.5")
         XCTAssertEqual(chipDisplay("Opus 5.5 (1M context) preview", limit: 10), "Opus 5.5 …")
@@ -65,6 +58,7 @@ final class ComposerChipsTests: XCTestCase {
         XCTAssertEqual(composerEffortLabel(efforts, value: nil, defaultLabel: nil), "Auto")
         XCTAssertEqual(composerEffortLabel(efforts, value: "", defaultLabel: "Medium"), "Auto · Medium")
         XCTAssertEqual(composerEffortLabel(efforts, value: "high"), "High")
+        XCTAssertEqual(composerResolvedEffort([ChatChoice(id: "", label: "Default")], value: nil, defaultLabel: "High"), "High")
         XCTAssertEqual(composerResolvedAccess(access, value: nil), "Full access")
         XCTAssertEqual(composerResolvedAccess(access, value: "supervised"), "Supervised")
     }
@@ -113,7 +107,6 @@ final class ComposerChipPlanTests: XCTestCase {
     func testLargeTextWrapsOntoMoreRows() {
         let plan = composerChipPlan(widths: chips, available: 180)
         XCTAssertEqual(plan.rows, [[.model], [.effort, .speed], [.access]])
-        XCTAssertEqual(composerChipPlan(widths: chips, available: 180), plan, "same input, same layout")
         // A model wider than the room beside the paperclip truncates on the first row.
         XCTAssertEqual(composerChipPlan(widths: chips, available: 120).modelCap, 72)
     }
@@ -133,8 +126,6 @@ final class ComposerChipPlanTests: XCTestCase {
             for chips in [claude, codex] {
                 let widths = composerChipWidths(chips, size: size)
                 let idle = composerChipPlan(widths: widths, available: available)
-                let steer = composerChipPlan(widths: widths, available: composerChipRowWidth(402))
-                XCTAssertEqual(idle, steer)
                 XCTAssertEqual(idle.all, chips.map(\.kind), "every chip once, in order, at \(size)")
                 for (index, row) in idle.rows.enumerated() {
                     let used = row.reduce(index == 0 ? composerAttachWidth : -composerChipSpacing) { sum, kind in

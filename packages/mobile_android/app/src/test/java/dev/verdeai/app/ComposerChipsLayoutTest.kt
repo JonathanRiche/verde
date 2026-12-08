@@ -54,64 +54,75 @@ class ComposerChipsLayoutTest {
         ChatSelection(provider = if (codex) "codex" else "claude"), catalogs(codex), emptyList(), provider_ready = true,
         can_send = true, can_stop = true, send_operation = null, followup = null, shell_confirmation = null, error = null)
 
-    private fun check(fontScale: Float, codex: Boolean, steer: Boolean, width: Int = 379, autoModel: Boolean = false) {
-        val scale = fontScale
+    private data class Case(val fontScale: Float, val codex: Boolean, val steer: Boolean, val width: Int = 379, val autoModel: Boolean = false)
+
+    private fun checkAll(cases: List<Case>) {
+        var current by mutableStateOf(cases.first())
         compose.setContent {
             val base = LocalDensity.current
-            CompositionLocalProvider(LocalDensity provides Density(base.density, scale)) {
+            val c = current
+            CompositionLocalProvider(LocalDensity provides Density(base.density, c.fontScale)) {
                 VerdeTheme {
-                    Box(Modifier.requiredWidth(width.dp)) {
-                        SettingsControls(view(codex).let { if (autoModel) it.copy(catalogs = it.catalogs.copy(default_model_label = "Auto")) else it }, state(steer), if (codex) "codex" else "claude") {}
+                    Box(Modifier.requiredWidth(c.width.dp)) {
+                        SettingsControls(
+                            view(c.codex).let { if (c.autoModel) it.copy(catalogs = it.catalogs.copy(default_model_label = "Auto")) else it },
+                            state(c.steer),
+                            if (c.codex) "codex" else "claude",
+                        ) {}
                     }
                 }
             }
         }
-        val labels = if (codex) listOf(if (autoModel) "Auto" else "GPT-6.1 Sol", "Auto", "Std", "Full").distinct() else listOf("Opus 5.5", "Auto", "Full")
-        val row = compose.onNodeWithTag(COMPOSER_CHIPS).getUnclippedBoundsInRoot()
-        val lefts = labels.map { label ->
-            val node = compose.onAllNodes(hasText(label), useUnmergedTree = true).onFirst()
-            node.assertExists("$label at ${fontScale}x (codex=$codex, steer=$steer)")
-            val bounds = node.getUnclippedBoundsInRoot()
-            assertTrue("$label stays inside the row at ${fontScale}x", bounds.right <= row.right + 1.dp && bounds.left >= row.left - 1.dp)
-            bounds
-        }
-        if (autoModel) {
-            // Model and effort both say Auto; finding just one could hide a squeezed model label.
-            compose.onAllNodes(hasText("Auto"), useUnmergedTree = true).assertCountEquals(2)
-            compose.onAllNodes(hasText("Auto"), useUnmergedTree = true).fetchSemanticsNodes().indices.forEach { index ->
-                val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
-                compose.onAllNodes(hasText("Auto"), useUnmergedTree = true)[index]
-                    .performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult) { it(layouts) }
-                val layout = layouts.single()
-                assertTrue("Auto must fit its actual slot at $width dp/$scale",
-                    layout.multiParagraph.intrinsics.maxIntrinsicWidth <= layout.layoutInput.constraints.maxWidth)
-                assertFalse(layout.isLineEllipsized(0))
+        for (c in cases) {
+            current = c
+            compose.waitForIdle()
+            val labels = if (c.codex) listOf(if (c.autoModel) "Auto" else "GPT-6.1 Sol", "Auto", "Std", "Full").distinct() else listOf("Opus 5.5", "Auto", "Full")
+            val row = compose.onNodeWithTag(COMPOSER_CHIPS).getUnclippedBoundsInRoot()
+            val lefts = labels.map { label ->
+                val node = compose.onAllNodes(hasText(label), useUnmergedTree = true).onFirst()
+                node.assertExists("$label at ${c.fontScale}x (codex=${c.codex}, steer=${c.steer})")
+                val bounds = node.getUnclippedBoundsInRoot()
+                assertTrue("$label stays inside the row at ${c.fontScale}x", bounds.right <= row.right + 1.dp && bounds.left >= row.left - 1.dp)
+                bounds
             }
+            if (c.autoModel) {
+                // Model and effort both say Auto; finding just one could hide a squeezed model label.
+                compose.onAllNodes(hasText("Auto"), useUnmergedTree = true).assertCountEquals(2)
+                compose.onAllNodes(hasText("Auto"), useUnmergedTree = true).fetchSemanticsNodes().indices.forEach { index ->
+                    val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+                    compose.onAllNodes(hasText("Auto"), useUnmergedTree = true)[index]
+                        .performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult) { it(layouts) }
+                    val layout = layouts.single()
+                    assertTrue("Auto must fit its actual slot at ${c.width} dp/${c.fontScale}",
+                        layout.multiParagraph.intrinsics.maxIntrinsicWidth <= layout.layoutInput.constraints.maxWidth)
+                    assertFalse(layout.isLineEllipsized(0))
+                }
+            }
+            // Reading order: model · effort · speed · access (rows wrap, but never reorder).
+            lefts.zipWithNext().forEach { (a, b) -> assertTrue("order at ${c.fontScale}x", b.top > a.top + 1.dp || b.left > a.left) }
+            // Every chip keeps its name on its own node.
+            listOf("Model", "Effort", "Access").forEach { compose.onNodeWithContentDescription("$it:", substring = true).assertExists() }
+            if (c.codex) compose.onNodeWithContentDescription("Speed: Standard. Change").assertExists()
         }
-        // Reading order: model · effort · speed · access (rows wrap, but never reorder).
-        lefts.zipWithNext().forEach { (a, b) -> assertTrue("order at ${fontScale}x", b.top > a.top + 1.dp || b.left > a.left) }
-        // Every chip keeps its name on its own node.
-        listOf("Model", "Effort", "Access").forEach { compose.onNodeWithContentDescription("$it:", substring = true).assertExists() }
-        if (codex) compose.onNodeWithContentDescription("Speed: Standard. Change").assertExists()
     }
 
     @Test
     @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
     @Config(sdk = [35], qualifiers = "w360dp-h900dp-420dpi")
-    fun coverAutoModelKeepsTheWholeShortLabel() = check(1f, codex = true, steer = false, width = 328, autoModel = true)
+    fun coverAutoModelAndSteerKeepWholeShortLabels() = checkAll(listOf(
+        Case(1f, codex = true, steer = false, width = 328, autoModel = true),
+        Case(2f, codex = true, steer = true, width = 328, autoModel = true),
+    ))
 
-    @Test
-    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
-    @Config(sdk = [35], qualifiers = "w360dp-h900dp-420dpi")
-    fun coverSteerAtMaximumFontKeepsLabels() = check(2f, codex = true, steer = true, width = 328, autoModel = true)
-
-    @Test fun largeIdleClaude() = check(1.3f, codex = false, steer = false)
-    @Test fun largeSteerCodex() = check(1.3f, codex = true, steer = true)
-    @Test fun xxlIdleCodex() = check(1.8f, codex = true, steer = false)
-    @Test fun xxlSteerClaude() = check(1.8f, codex = false, steer = true)
-    @Test fun axlIdleClaude() = check(2.0f, codex = false, steer = false)
-    @Test fun axlSteerCodex() = check(2.0f, codex = true, steer = true)
-    @Test fun defaultSizeCodexKeepsEveryLabel() = check(1.0f, codex = true, steer = false)
+    @Test fun phoneScaleAndProviderMatrixKeepsLabelsAndOrder() = checkAll(listOf(
+        Case(1.0f, codex = true, steer = false),
+        Case(1.3f, codex = false, steer = false),
+        Case(1.3f, codex = true, steer = true),
+        Case(1.8f, codex = true, steer = false),
+        Case(1.8f, codex = false, steer = true),
+        Case(2.0f, codex = false, steer = false),
+        Case(2.0f, codex = true, steer = true),
+    ))
 
     @Test
     @OptIn(ExperimentalTestApi::class)

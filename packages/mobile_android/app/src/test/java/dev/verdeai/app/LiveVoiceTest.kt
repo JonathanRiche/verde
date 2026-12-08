@@ -166,4 +166,11 @@ class LiveVoiceTest {
         assertFalse(LiveUi(phase = LivePhase.Live, errorCode = "voice_not_configured").needsSettings)
         assertTrue(liveError("voice_not_configured").contains("Companion settings"))
     }
+
+    @Test fun statusLabelsFollowPhase() {
+        assertEquals("Connecting…", liveStatusLabel(LiveUi(phase = LivePhase.Connecting), false, "Moss"))
+        assertEquals("Moss is speaking", liveStatusLabel(LiveUi(phase = LivePhase.Live), true, "Moss"))
+        assertEquals("Muted", liveStatusLabel(LiveUi(phase = LivePhase.Live, muted = true), false, "Moss"))
+        assertEquals("Listening", liveStatusLabel(LiveUi(phase = LivePhase.Live), false, "Moss"))
+    }
 }

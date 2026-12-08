@@ -399,18 +399,3 @@ test "server frames parse incrementally and fragments assemble" {
     try testing.expectEqualStrings("hello", message.payload);
     try testing.expectError(error.ProtocolError, assembler.push(allocator, .{ .fin = true, .opcode = .continuation, .payload = "x" }));
 }
-
-test "client compiles against std's TLS connection" {
-    const Handler = struct {
-        fn onMessage(_: @This(), _: []const u8) !void {}
-    };
-    _ = &Client.connect;
-    _ = &Client.destroy;
-    _ = &Client.sendText;
-    _ = &Client.close;
-    _ = &Client.fd;
-    _ = &Client.hasBuffered;
-    var run = false;
-    _ = &run;
-    if (run) try Client.receive(@as(*Client, undefined), Handler{});
-}

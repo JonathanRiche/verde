@@ -12,7 +12,8 @@ describe("OIDC JWT access-token profile", () => {
   let reportedIssuer = "";
   let metadataContentType = "application/json";
   let jwksFetches = 0;
-  let jwksDelayMs = 0;
+  let jwksEntered: PromiseWithResolvers<void> | null = null;
+  let jwksGate: PromiseWithResolvers<void> | null = null;
 
   beforeAll(async () => {
     const pair = await generateKeyPair("EdDSA", { crv: "Ed25519", extractable: true });
@@ -42,7 +43,8 @@ describe("OIDC JWT access-token profile", () => {
         }
         if (path === "/jwks") {
           jwksFetches += 1;
-          if (jwksDelayMs > 0) await Bun.sleep(jwksDelayMs);
+          jwksEntered?.resolve();
+          if (jwksGate !== null) await jwksGate.promise;
           return Response.json({ keys: [jwk] });
         }
         return new Response("not found", { status: 404 });
@@ -104,11 +106,17 @@ describe("OIDC JWT access-token profile", () => {
       .setIssuedAt(now)
       .setExpirationTime(now + 60)
       .sign(unknownPair.privateKey);
-    jwksDelayMs = 20;
-    const results = await Promise.allSettled(
+    jwksEntered = Promise.withResolvers<void>();
+    jwksGate = Promise.withResolvers<void>();
+    const pending = Promise.allSettled(
       Array.from({ length: 8 }, () => authenticator.authenticate(`Bearer ${unknown}`)),
     );
-    jwksDelayMs = 0;
+    await jwksEntered.promise;
+    await Promise.resolve();
+    jwksGate.resolve();
+    const results = await pending;
+    jwksEntered = null;
+    jwksGate = null;
     expect(results.every((result) => result.status === "rejected")).toBeTrue();
     expect(jwksFetches).toBe(2);
     await expect(authenticator.authenticate(`Bearer ${unknown}`)).rejects.toMatchObject({

@@ -14,11 +14,13 @@ final class CompanionStreamingTests: XCTestCase {
         let remember = tool("r1", title: "verde · remember", input: #"{"text":"Prefers pnpm"}"#,
                             output: #"{"memory_id":"0123456789abcdef"}"#)
         let soul = tool("r2", title: "verde · update_soul", input: #"{"append":"Concise"}"#, output: "{}")
+        let shell = ChatRow(id: "s1", role: "assistant", kind: "tool", body: "",
+                            tool: ChatTool(id: "cs1", kind: "shell", status: "completed", title: "ls", output: "memory_id"))
         let message = ChatRow(id: "m1", role: "assistant", body: "Hello")
-        for _ in 0..<50 { _ = cache.chips([remember, soul, message]) }
-        XCTAssertEqual(cache.parses, 2, "two tool rows, parsed once each; plain messages are never parsed")
-        let chips = cache.chips([remember, soul])
-        XCTAssertEqual(chips.remembered.map(\.memoryID), ["0123456789abcdef"])
+        for _ in 0..<50 { _ = cache.chips([remember, soul, shell, message]) }
+        XCTAssertEqual(cache.parses, 3, "three tool rows, parsed once each; plain messages are never parsed")
+        let chips = cache.chips([remember, soul, shell])
+        XCTAssertEqual(chips.remembered, [RememberedEntry(memoryID: "0123456789abcdef", text: "Prefers pnpm")])
         XCTAssertEqual(chips.selfTools.map(\.text), ["✏️ Updated personality"])
 
         // A row that streams on (its output grows) is a new version and parsed again.
@@ -26,7 +28,7 @@ final class CompanionStreamingTests: XCTestCase {
         _ = cache.chips([running])
         let done = tool("r3", title: "verde · remember", input: #"{"text":"x"}"#, output: #"{"memory_id":"fedcba9876543210"}"#)
         XCTAssertEqual(cache.chips([done]).remembered.map(\.memoryID), ["fedcba9876543210"])
-        XCTAssertEqual(cache.parses, 4)
+        XCTAssertEqual(cache.parses, 5)
         XCTAssertNil(CompanionChipCache.key(message))
     }
 

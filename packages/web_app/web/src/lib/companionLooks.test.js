@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import {
-  COMPANION_LOOKS, COMPANION_STATES, CUBBY_SHAPES, KEY_VAR, ORIGINAL_VARS, colorVars, drawLook, effectiveColor, parseColor,
+  COMPANION_LOOKS, COMPANION_STATES, CUBBY_SHAPES, ORIGINAL_VARS, colorVars, drawLook, effectiveColor, parseColor,
 } from './companionLooks'
 
 describe('color resolution', () => {
@@ -19,8 +19,7 @@ describe('color resolution', () => {
   test('a hex pins the look key color', () => {
     expect(colorVars('cubby', '#ff3b3b', true)).toEqual({ '--accent': '#ff3b3b' })
     expect(colorVars('cap', '#ff3b3b', true)).toEqual({ '--danger': '#ff3b3b' })
-    for (const look of ['bloom', 'bolt', 'pup', 'leo']) expect(KEY_VAR[look]).toBe('--warning')
-    for (const look of ['cubby', 'sprout', 'moss', 'wren']) expect(KEY_VAR[look]).toBe('--accent')
+    expect(colorVars('bloom', '#ff3b3b', true)).toEqual({ '--warning': '#ff3b3b' })
   })
 
   test('invalid colors are auto', () => {
@@ -58,13 +57,17 @@ describe('look and shape fallback', () => {
   })
 
   test('Cubby is first in the picker order', () => {
-    expect(COMPANION_LOOKS).toEqual(['cubby', 'sprout', 'moss', 'wren', 'cap', 'bloom', 'bolt', 'leo', 'pup'])
+    expect(COMPANION_LOOKS[0]).toBe('cubby')
   })
 
   test('blocked uses the paused pose and waiting the approval pose', () => {
-    expect(drawLook('sprout', 'blocked').svg).not.toBe(drawLook('sprout', 'idle').svg)
-    expect(drawLook('sprout', 'waiting').svg).toContain('cubbyWave')
-    expect(drawLook('sprout', 'thinking').svg).toBe(drawLook('sprout', 'idle').svg)
+    const idle = drawLook('sprout', 'idle').svg
+    const blocked = drawLook('sprout', 'blocked').svg
+    const waiting = drawLook('sprout', 'waiting').svg
+    expect(blocked).not.toBe(idle)
+    expect(waiting).not.toBe(idle)
+    expect(waiting).not.toBe(blocked)
+    expect(drawLook('sprout', 'thinking').svg).toBe(idle)
   })
 })
 

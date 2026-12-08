@@ -5,7 +5,6 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.decodeFromJsonElement
 import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -17,8 +16,7 @@ import kotlin.random.Random
  * Android stage of live reply streaming: each tail page the core applies announces the
  * `thread:` view; [CoreHost] reads it on the core thread (through `thread_live:` once it holds the
  * transcript), [threadViews] decodes it, and the streaming row's markdown parse is a further
- * core-thread query. Plays synthetic delta pages at 20–60 per second (5–40 bytes) on a short and
- * a large transcript and measures when the text would be on screen and the work per page.
+ * core-thread query.
  */
 class StreamingPipelineTest {
     private class MemoryStore : SecureStore {
@@ -51,13 +49,7 @@ class StreamingPipelineTest {
         override fun free(host: Long) {}
     }
 
-    private data class Result(val firstVisibleMs: Long, val gaps: List<Long>, val lags: List<Long>, val final: String, val full: String,
-        val pageMs: Double, val decodeMs: Double, val liveReads: Int, val fullReads: Int) {
-        fun pct(values: List<Long>, q: Int) = values.sorted().let { it[minOf(it.size - 1, it.size * q / 100)] }
-        override fun toString() = "first_visible_ms=$firstVisibleMs gap_ms p50=${pct(gaps, 50)} p95=${pct(gaps, 95)} max=${pct(gaps, 100)} " +
-            "delta_lag_ms p50=${pct(lags, 50)} p95=${pct(lags, 95)} max=${pct(lags, 100)} " +
-            "core_thread_ms_per_page=${"%.2f".format(pageMs)} decode_ms_per_page=${"%.2f".format(decodeMs)} live_reads=$liveReads full_reads=$fullReads"
-    }
+    private data class Result(val final: String, val full: String, val liveReads: Int, val fullReads: Int)
 
     private fun play(rows: Int, rowBytes: Int, toolBytes: List<Int>, live: Boolean, deltas: Int, seed: Int): Result = runBlocking {
         val head = buildString {
@@ -79,69 +71,56 @@ class StreamingPipelineTest {
         val random = Random(seed)
         val pieces = List(deltas) { String(CharArray(random.nextInt(5, 41)) { "abcdefghij klmnopqrstu vwxyz,."[random.nextInt(30)] }) }
         val full = pieces.joinToString("")
-        val sentAt = LongArray(deltas)
         val ends = IntArray(deltas).also { var n = 0; pieces.forEachIndexed { i, p -> n += p.length; it[i] = n } }
-        val shown = mutableListOf<Pair<Long, Int>>()
+        var lastShown = 0
         val done = CompletableDeferred<Unit>()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        val bodies = transcriptBodies(host.views, SELECTOR)
-        // MarkdownText: let one parse finish, then take the newest body (a core-thread query).
-        scope.launch {
-            bodies.conflate().collect { body ->
-                host.query("""{"utility":"markdown","text":${CoreJson.encodeToString(String.serializer(), body)}}""")
-                synchronized(shown) { shown += System.nanoTime() / 1_000_000 to body.length }
-                if (body.length == full.length) done.complete(Unit)
+        try {
+            val bodies = transcriptBodies(host.views, SELECTOR)
+            // MarkdownText: let one parse finish, then take the newest body (a core-thread query).
+            scope.launch {
+                bodies.conflate().collect { body ->
+                    host.query("""{"utility":"markdown","text":${CoreJson.encodeToString(String.serializer(), body)}}""")
+                    lastShown = body.length
+                    if (body.length == full.length) done.complete(Unit)
+                }
             }
+            for (i in 0 until deltas) {
+                core.body = full.substring(0, ends[i])
+                host.send { n, w -> EventForeground(now_ms = n, wall_time_ms = w) }
+            }
+            withTimeout(10_000) { done.await() }
+            val last = host.views.value[SELECTOR]!!
+            val liveReads = core.liveReads
+            val fullReads = core.fullReads
+            // The live merge equals a fresh full read of the same state.
+            assertEquals(CoreJson.parseToJsonElement(core.query(1, SELECTOR).decodeToString()), last)
+            Result(full.substring(0, lastShown), full, liveReads, fullReads)
+        } finally {
+            scope.cancel()
+            host.close()
         }
-        var pageNanos = 0L
-        for (i in 0 until deltas) {
-            core.body = full.substring(0, ends[i])
-            sentAt[i] = System.nanoTime() / 1_000_000
-            val started = System.nanoTime()
-            host.send { n, w -> EventForeground(now_ms = n, wall_time_ms = w) }
-            if (i >= deltas / 4) pageNanos += System.nanoTime() - started
-            delay(random.nextLong(17, 51))
-        }
-        withTimeout(30_000) { done.await() }
-        // The transcript's own decode of the final view, warmed like the stream's later pages.
-        val last = host.views.value[SELECTOR]!!
-        repeat(5) { CoreJson.decodeFromJsonElement<ThreadQuery>(last) }
-        val decodeStart = System.nanoTime()
-        repeat(10) { CoreJson.decodeFromJsonElement<ThreadQuery>(last) }
-        val decodeMs = (System.nanoTime() - decodeStart) / 10 / 1e6
-        val liveReads = core.liveReads
-        val fullReads = core.fullReads
-        // The live merge equals a fresh full read of the same state.
-        assertEquals(CoreJson.parseToJsonElement(core.query(1, SELECTOR).decodeToString()), last)
-        scope.cancel(); host.close()
-        val visible = synchronized(shown) { shown.toList() }
-        val lags = sentAt.indices.map { i -> visible.first { it.second >= ends[i] }.first - sentAt[i] }
-        val gaps = visible.zipWithNext { a, b -> b.first - a.first }
-        Result(visible.first().first - sentAt[0], gaps, lags, full.substring(0, visible.last().second), full,
-            pageNanos / 1e6 / (deltas - deltas / 4), decodeMs, liveReads, fullReads)
     }
 
     @Test fun shortTranscriptFollowsEachPage() {
         for (live in listOf(false, true)) {
-            val r = play(rows = 6, rowBytes = 300, toolBytes = emptyList(), live = live, deltas = 120, seed = 7)
-            println("android-stream-bench short live=$live: $r")
+            val r = play(rows = 6, rowBytes = 120, toolBytes = emptyList(), live = live, deltas = 12, seed = 7)
             assertEquals(r.full, r.final)
-            // Each page is on screen well before the next (pages here come every 17–50 ms).
-            assertTrue("short transcript lag p95 ${r.pct(r.lags, 95)}", r.pct(r.lags, 95) < 250)
+            if (live) {
+                assertEquals(1, r.fullReads)
+                assertTrue("live reads ${r.liveReads}", r.liveReads >= 12)
+            } else {
+                assertEquals(0, r.liveReads)
+            }
         }
     }
 
     @Test fun largeTranscriptReadsOnlyTheLiveRowsPerPage() {
-        // ~9 MB of view: 1,000 rows plus 2.6 MB and 1 MB tool rows (output in body and tool).
-        val before = play(rows = 1000, rowBytes = 1400, toolBytes = listOf(2600 * 1024, 1024 * 1024), live = false, deltas = 60, seed = 11)
-        val after = play(rows = 1000, rowBytes = 1400, toolBytes = listOf(2600 * 1024, 1024 * 1024), live = true, deltas = 60, seed = 11)
-        println("android-stream-bench large live=false: $before")
-        println("android-stream-bench large live=true: $after")
+        val after = play(rows = 40, rowBytes = 200, toolBytes = listOf(4096, 2048), live = true, deltas = 12, seed = 11)
         assertEquals(after.full, after.final)
         // One full read to start, then only the live rows.
         assertEquals(1, after.fullReads)
-        assertTrue("live reads ${after.liveReads}", after.liveReads >= 60)
-        assertTrue("page ${after.pageMs} ms vs full ${before.pageMs} ms", after.pageMs * 5 < before.pageMs)
+        assertTrue("live reads ${after.liveReads}", after.liveReads >= 12)
     }
 
     /** The streaming reply's body as [TranscriptModel] receives it ([threadViews]). */

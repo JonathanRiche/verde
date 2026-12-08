@@ -619,12 +619,3 @@ test "notes free their strings" {
     const partial: Note = .{ .user_partial = .{ .text = try allocator.dupe(u8, "hi"), .cumulative = true, .item_id = try allocator.dupe(u8, "i") } };
     partial.deinit(allocator);
 }
-
-test "engine compiles" {
-    var run_it = false;
-    _ = &run_it;
-    if (run_it) {
-        const engine = try start(std.testing.allocator, undefined, false);
-        engine.destroy();
-    }
-}

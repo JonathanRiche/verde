@@ -69,13 +69,12 @@ fn push(tag: []const u8, payload: anytype) void {
 fn spawnTracked(comptime f: anytype, args: anytype) !void {
     const thread = try std.Thread.spawn(.{}, f, args);
     lock(&threads_lock);
-    defer threads_lock.unlock();
     threads.append(gpa, thread) catch {
         threads_lock.unlock();
         thread.join();
-        threads_lock = .unlocked;
         return error.OutOfMemory;
     };
+    threads_lock.unlock();
 }
 
 fn joinAll() void {
@@ -756,8 +755,12 @@ const World = struct {
             child_pids[1].store(pid, .release);
             const listening = w.path("verde-web listening on http://127.0.0.1:{d}/", .{port});
             const deadline = monoMs() + 20_000;
+            var already_exited = false;
             const ready = while (monoMs() < deadline) {
-                if (exited(pid)) break false;
+                if (exited(pid)) {
+                    already_exited = true;
+                    break false;
+                }
                 if (w.logContains(log_name, listening)) {
                     var scratch = std.heap.ArenaAllocator.init(gpa);
                     defer scratch.deinit();
@@ -772,7 +775,7 @@ const World = struct {
                 w.web_port = port;
                 return;
             }
-            _ = stopChild(pid, "verde-web (retry)");
+            if (!already_exited) _ = stopChild(pid, "verde-web (retry)");
             child_pids[1].store(0, .release);
             std.debug.print("contract: verde-web attempt {d} on reserved port failed; retrying\n", .{attempt + 1});
             w.dumpLog(log_name);

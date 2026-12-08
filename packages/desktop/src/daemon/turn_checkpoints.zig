@@ -803,10 +803,10 @@ test "turn_checkpoints capture marks links, large and filtered files unrestorabl
     const Edit = struct {
         fn apply(_: @This(), r: *TestRepo) !void {
             try r.write("lfs.bin", "pointer 2\n");
-            const big = try testing.allocator.alloc(u8, 17 * 1024 * 1024);
-            defer testing.allocator.free(big);
-            @memset(big, 'z');
-            try r.write("big.bin", big);
+            const big_path = try std.fs.path.join(r.arena_state.allocator(), &.{ r.root, "big.bin" });
+            var big_file = try std.Io.Dir.cwd().createFile(testing.io, big_path, .{});
+            defer big_file.close(testing.io);
+            try big_file.setLength(testing.io, 17 * 1024 * 1024);
             const link = try std.fs.path.join(r.arena_state.allocator(), &.{ r.root, "link" });
             try std.Io.Dir.cwd().symLink(testing.io, "crlf.txt", link, .{});
         }

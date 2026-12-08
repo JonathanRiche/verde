@@ -700,7 +700,7 @@ fn centeredLabel(state: *runtime.AppState, rect: palette.Rect, value: []const u8
 /// Palette text metrics, cutting only at UTF-8 codepoint boundaries.
 fn truncatedLabel(buffer: []u8, label: []const u8, max_w: f32, font_size: f32) []const u8 {
     const ellipsis = "…";
-    const bounded = utf8SafePrefix(label, buffer.len - ellipsis.len);
+    const bounded = text_measure.utf8SafePrefix(label, buffer.len - ellipsis.len);
     if (bounded.len == label.len and text_measure.textWidth(.ui, font_size, bounded) <= max_w) return label;
     const ellipsis_w = text_measure.textWidth(.ui, font_size, ellipsis);
     var end: usize = 0;
@@ -808,20 +808,11 @@ fn paletteColor(value: [4]f32) palette.Color {
     return .{ .r = value[0], .g = value[1], .b = value[2], .a = value[3] };
 }
 
-/// Longest prefix of `text` within `max_bytes` that ends on a UTF-8 codepoint
-/// boundary, so truncated labels never end in half a multi-byte character.
-fn utf8SafePrefix(text: []const u8, max_bytes: usize) []const u8 {
-    if (text.len <= max_bytes) return text;
-    var end = max_bytes;
-    while (end > 0 and (text[end] & 0xC0) == 0x80) end -= 1;
-    return text[0..end];
-}
-
 test "truncated labels never end inside a multi-byte codepoint" {
     const label = "UI fix R3 Stream A \u{2014} sidebar and tab strip";
     const dash = comptime std.mem.indexOf(u8, label, "\u{2014}").?;
     var cut: usize = dash;
     while (cut <= dash + 3) : (cut += 1) {
-        try std.testing.expect(std.unicode.utf8ValidateSlice(utf8SafePrefix(label, cut)));
+        try std.testing.expect(std.unicode.utf8ValidateSlice(text_measure.utf8SafePrefix(label, cut)));
     }
 }

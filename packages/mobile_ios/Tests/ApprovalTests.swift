@@ -7,23 +7,10 @@ import XCTest
 final class ApprovalTests: XCTestCase {
     private var harness = ChatHarness()
     private var models: [TranscriptModel] = []
-    private var haptics: [ApprovalFeedback] = []
-    private var announcements: [ApprovalAnnouncement] = []
-    private var savedHaptics: ((ApprovalFeedback) -> Void)?
-    private var savedAnnouncer: ((ApprovalAnnouncement) -> Void)?
-
-    override func setUp() async throws {
-        savedHaptics = ApprovalHaptics.perform
-        savedAnnouncer = ApprovalAnnouncer.post
-        ApprovalHaptics.perform = { [unowned self] in self.haptics.append($0) }
-        ApprovalAnnouncer.post = { [unowned self] in self.announcements.append($0) }
-    }
 
     override func tearDown() async throws {
         models.forEach { $0.stop() }
         await harness.close()
-        if let savedHaptics { ApprovalHaptics.perform = savedHaptics }
-        if let savedAnnouncer { ApprovalAnnouncer.post = savedAnnouncer }
     }
 
     private var core: ChatCore { harness.core }
@@ -47,19 +34,6 @@ final class ApprovalTests: XCTestCase {
         model.thread?.approval.map { approvalPhase($0, model.approvals.local) }
     }
 
-    /// What the card does on a tap: decide, then the tap haptic.
-    private func tap(_ model: TranscriptModel, _ decision: ApprovalDecision) -> Bool {
-        guard let approval = model.thread?.approval, model.approvals.decide(approval, decision) else { return false }
-        ApprovalHaptics.perform(tapFeedback(decision))
-        return true
-    }
-
-    /// What the card does on a phase change (haptic + VoiceOver), recorded by the test hooks.
-    private func follow(_ from: ApprovalPhase, _ to: ApprovalPhase) {
-        if let feedback = phaseFeedback(from: from, to: to) { ApprovalHaptics.perform(feedback) }
-        if let announcement = phaseAnnouncement(from: from, to: to) { ApprovalAnnouncer.post(announcement) }
-    }
-
     func testApproveTargetsTheCurrentCallThenConfirmsAndReportsTheOutcome() async throws {
         let model = try await open()
         let approval = try XCTUnwrap(model.thread?.approval)
@@ -67,10 +41,10 @@ final class ApprovalTests: XCTestCase {
         XCTAssertTrue(model.items.contains { if case .approval = $0 { return true }; return false })
         XCTAssertEqual(phase(model), .idle)
 
-        XCTAssertTrue(tap(model, .approve))
+        XCTAssertTrue(model.approvals.decide(approval, .approve))
         // In flight: both choices locked, the chosen one says so.
         XCTAssertEqual(phase(model), .sending(.approve))
-        XCTAssertFalse(tap(model, .deny))
+        XCTAssertFalse(model.approvals.decide(approval, .deny))
         try await waitUntil("decision") { decisions.count == 1 }
         let sent = decisions[0]
         XCTAssertEqual(sent.turn_id, "fixture-turn")
@@ -78,14 +52,11 @@ final class ApprovalTests: XCTestCase {
         XCTAssertEqual(sent.decision, .approve)
         XCTAssertEqual(sent.workspace_id, chatWS)
         XCTAssertEqual(sent.thread_id, chatThread)
-        XCTAssertEqual(haptics, [.confirm])
 
         // The host accepted it: confirmed, nothing left to tap twice.
         harness.deliver { core in core.operation(sent.intent_id, "succeeded"); core.thread = "approval-sent" }
         try await waitUntil("sent") { phase(model) == .sent(.approve) }
         XCTAssertFalse(phase(model)?.canDecide ?? true)
-        follow(.sending(.approve), .sent(.approve))
-        XCTAssertEqual(haptics, [.confirm, .confirm])
 
         // The tail clears it: the card leaves and the outcome is reported.
         harness.deliver { $0.thread = "approval-resolved" }

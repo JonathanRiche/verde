@@ -70,26 +70,4 @@ class AgentsPanelTest {
         compose.setContent { VerdeTheme { AgentsPanel(ChatOrchestration(loaded = true), close = {}, open = {}) } }
         compose.onNodeWithText("No agents yet. Linked chats and subagents will appear here.").assertIsDisplayed()
     }
-
-    @Test fun headingNamesTheProvider() {
-        assertEquals("Claude subagents", subagentsHeading("claude"))
-        assertEquals("OpenCode subagents", subagentsHeading("opencode"))
-        assertEquals("Acme subagents", subagentsHeading("acme"))
-        assertEquals("Subagents", subagentsHeading(null))
-        assertEquals("Subagents", subagentsHeading(""))
-    }
-
-    @Test fun aSubagentJumpFindsItsToolGroup() {
-        val row = ChatRow(id = "saved-1", role = "system", kind = "tool", author = "Subagent", body = "Input:\nx",
-            tool = ChatTool(id = "agent-1", kind = "subagent", status = "completed"))
-        val items = transcriptItems(ChatThreadView(
-            thread = ThreadSummary("w", "t", "Chat", "claude", null, null, open = true, archived = false, last_activity_at_ms = null,
-                status = "idle", history_bucket = "today"),
-            rows = listOf(row), page = ChatPage(has_older = false, cursor = null, loading = false),
-            turn = null, approval = null, usage = null, stale = false, error = null))
-        val group = items.single()
-        assertTrue(group is TranscriptItem.ToolGroup && group.subagent)
-        assertTrue(group.showsRow("saved-1"))
-        assertFalse(group.showsRow("other"))
-    }
 }

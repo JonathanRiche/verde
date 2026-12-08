@@ -36,17 +36,6 @@ final class ComposerTests: XCTestCase {
         XCTAssertEqual(composerToken("/help", caret: 3)?.query, "he")
     }
 
-    func testImageEncodingIsBoundedJPEG() throws {
-        let image = UIGraphicsImageRenderer(size: CGSize(width: 2400, height: 1800)).image { context in
-            UIColor.blue.setFill(); context.fill(CGRect(x: 0, y: 0, width: 2400, height: 1800))
-        }
-        let bytes = try XCTUnwrap(composerImage(image))
-        XCTAssertLessThanOrEqual(bytes.count, ComposerModel.maxImageBytes)
-        let decoded = try XCTUnwrap(UIImage(data: bytes))
-        XCTAssertLessThanOrEqual(max(decoded.size.width, decoded.size.height), 2048)
-        XCTAssertEqual(Array(bytes.prefix(2)), [0xff, 0xd8])
-    }
-
     func testLargePhotoKeepsProviderSizeWithinTheImageLimit() throws {
         let format = UIGraphicsImageRendererFormat(); format.scale = 1
         let photo = UIGraphicsImageRenderer(size: CGSize(width: 4032, height: 3024), format: format).image { context in
@@ -56,6 +45,7 @@ final class ComposerTests: XCTestCase {
             }
         }
         let bytes = try XCTUnwrap(composerImage(photo))
+        XCTAssertEqual(Array(bytes.prefix(2)), [0xff, 0xd8])
         XCTAssertLessThanOrEqual(bytes.count, ComposerModel.maxImageBytes)
         let decoded = try XCTUnwrap(UIImage(data: bytes))
         XCTAssertEqual(max(decoded.size.width, decoded.size.height), 2048, accuracy: 1)

@@ -45,4 +45,50 @@ class ComposerParsingTest {
         assertEquals(listOf(EventFollowupSubmitKind.queue), followupAlternatives("claude", images=true))
         assertEquals(listOf(EventFollowupSubmitKind.queue), followupAlternatives("grok", images=false))
     }
+
+    @Test fun followupCardModelDescribesLabelsAndActionsPerState() {
+        fun followup(
+            kind: String = "steer",
+            state: String = "pending",
+            delivery: String = "uncertain",
+            paused: Boolean = true,
+            canRetry: Boolean = false,
+            canPullBack: Boolean = false,
+            canDismiss: Boolean = false,
+            canSendAgain: Boolean = false,
+        ) = ChatFollowup(
+            id = "f-1", kind = kind, state = state, delivery = delivery, turn_id = "turn-1",
+            steer_id = "steer-1", next_turn_id = "turn-2", text = "How are we doing on my new asks?",
+            paused = paused, can_retry = canRetry, can_pull_back = canPullBack,
+            can_dismiss = canDismiss, can_send_again = canSendAgain, checking = false,
+        )
+
+        val uncertain = followupCardModel(followup(delivery = "uncertain", canRetry = true, canDismiss = true), EventFollowupSubmitKind.steer)
+        assertEquals("Steer follow-up", uncertain.title)
+        assertEquals("Unconfirmed", uncertain.statusLabel)
+        assertTrue(uncertain.confirmDismiss)
+        assertEquals(listOf(FollowupCardAction.CheckDelivery, FollowupCardAction.CopyText, FollowupCardAction.Dismiss), uncertain.actions)
+
+        val notDelivered = followupCardModel(
+            followup(state = "not_delivered", delivery = "unsent", canSendAgain = true, canPullBack = true, canDismiss = true),
+            EventFollowupSubmitKind.steer,
+        )
+        assertEquals("Steer not delivered", notDelivered.title)
+        assertEquals("Not delivered", notDelivered.statusLabel)
+        assertFalse(notDelivered.confirmDismiss)
+        assertNull(notDelivered.warning)
+        assertEquals(listOf(FollowupCardAction.SendAgain, FollowupCardAction.Edit, FollowupCardAction.CopyText, FollowupCardAction.Dismiss), notDelivered.actions)
+
+        val sending = followupCardModel(followup(delivery = "sending", paused = false), EventFollowupSubmitKind.steer)
+        assertEquals("Sending", sending.statusLabel)
+        assertTrue(sending.actions.isEmpty())
+
+        val queued = followupCardModel(
+            followup(kind = "queue", state = "pending", delivery = "unsent", paused = true, canPullBack = true, canRetry = true, canDismiss = true),
+            EventFollowupSubmitKind.queue,
+        )
+        assertEquals("Queued follow-up", queued.title)
+        assertEquals("Not sent", queued.statusLabel)
+        assertEquals(listOf(FollowupCardAction.PullBack, FollowupCardAction.Remove, FollowupCardAction.Retry), queued.actions)
+    }
 }

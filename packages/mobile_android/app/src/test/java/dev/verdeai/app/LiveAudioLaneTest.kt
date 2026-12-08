@@ -23,11 +23,16 @@ class LiveAudioLaneTest {
     private val events: MutableList<String> = Collections.synchronizedList(mutableListOf())
     private val lane = LiveAudioLane(dispatcher, acquire = { events += "acquire" }, release = { events += "release" })
 
-    @After fun close() { dispatcher.close() }
+    private val gates = Collections.synchronizedList(mutableListOf<CountDownLatch>())
+
+    @After fun close() {
+        synchronized(gates) { gates.forEach { it.countDown() } }
+        dispatcher.close()
+    }
 
     /** Blocks the lane until the returned latch opens, so work queues up behind it. */
     private fun blockLane(): CountDownLatch {
-        val gate = CountDownLatch(1)
+        val gate = CountDownLatch(1).also { gates += it }
         executor.execute { gate.await(5, TimeUnit.SECONDS) }
         return gate
     }
@@ -90,8 +95,9 @@ class LiveAudioLaneTest {
     @Test fun cancelledSetupIsSkipped() = runBlocking {
         val gate = blockLane()
         val call = launch(start = CoroutineStart.UNDISPATCHED) { lane.run { events += "speaker start" } }
-        call.cancelAndJoin()
+        call.cancel()
         gate.countDown()
+        withTimeout(5_000) { call.join() }
         drain()
         assertEquals(emptyList<String>(), events)
     }

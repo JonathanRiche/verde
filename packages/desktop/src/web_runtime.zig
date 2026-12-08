@@ -115,14 +115,11 @@ pub fn allowedMethod(method: []const u8) bool {
     return false;
 }
 
-test "web runtime routing exposes the read-only rewind preview but never apply or undo" {
+test "web runtime routing exposes only chat execution and repository inspection" {
+    try std.testing.expect(allowedMethod("chat.turn.start"));
     try std.testing.expect(allowedMethod("chat.rewind.preview"));
     try std.testing.expect(!allowedMethod("chat.rewind.apply"));
     try std.testing.expect(!allowedMethod("chat.rewind.undo"));
-}
-
-test "web runtime routing exposes only chat execution and repository inspection" {
-    try std.testing.expect(allowedMethod("chat.turn.start"));
     try std.testing.expect(allowedMethod("workspace.files.read"));
     // Pull requests for a chat's pushed branch (pr_create opens one on GitHub).
     try std.testing.expect(allowedMethod("git.changes.pr_prepare"));

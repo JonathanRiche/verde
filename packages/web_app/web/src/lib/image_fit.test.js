@@ -7,8 +7,8 @@ function fakeFile(size, name = 'photo.png', type = 'image/png') {
 }
 
 /// Encoded size is proportional to pixel count, so tests can steer how many
-/// shrink steps it takes to fit.
-function fakeCodec({ width, height, bytes_per_pixel, fail_decode = false, png_bytes_per_pixel }) {
+/// shrink steps it takes to fit without allocating tens of megabytes.
+function fakeCodec({ width, height, bytes_per_pixel, png_bytes_per_pixel }) {
   const calls = []
   let closed = false
   return {
@@ -16,7 +16,6 @@ function fakeCodec({ width, height, bytes_per_pixel, fail_decode = false, png_by
     closed: () => closed,
     codec: {
       async decode() {
-        if (fail_decode) throw new Error('decode failed')
         return { width, height, close: () => { closed = true } }
       },
       async encode(_image, w, h, mime) {
@@ -31,12 +30,13 @@ function fakeCodec({ width, height, bytes_per_pixel, fail_decode = false, png_by
 describe('fitImageForUpload', () => {
 
   test('falls back to JPEG and shrinks until it fits', async () => {
-    const fake = fakeCodec({ width: 4000, height: 3000, bytes_per_pixel: 0.5, png_bytes_per_pixel: 4 })
-    const fitted = await fitImageForUpload(fakeFile(30_000_000, 'shot.PNG'), 'image/png', 2_000_000, fake.codec)
+    const fake = fakeCodec({ width: 400, height: 300, bytes_per_pixel: 0.5, png_bytes_per_pixel: 4 })
+    const fitted = await fitImageForUpload(fakeFile(300_000, 'shot.PNG'), 'image/png', 20_000, fake.codec)
     expect(fitted.mime).toBe('image/jpeg')
     expect(fitted.name).toBe('shot.jpg')
-    expect(fitted.blob.size).toBeLessThanOrEqual(2_000_000)
-    expect(fake.calls.at(-1).w).toBeLessThan(4000)
+    expect(fitted.blob.size).toBeLessThanOrEqual(20_000)
+    expect(fake.calls.at(-1).w).toBeLessThan(400)
+    expect(fake.closed()).toBe(true)
   })
 
 })

@@ -6,6 +6,7 @@ import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.runBlocking
@@ -34,14 +35,21 @@ class LiveCallServiceTest {
     /** End then Start: the ending call's late clean-up must not stop the new call's service. */
     @Test fun aStaleEndingKeepsTheNewerCall() {
         val first = LiveCalls.started(context, "Moss")
-        assertEquals(LiveCallService::class.java.name, shadowOf(context).nextStartedService.component?.className)
-        val second = LiveCalls.started(context, "Moss")
-        LiveCalls.ended(context, first)
-        assertTrue(LiveCalls.active.value)
-        assertNullStop()
-        LiveCalls.ended(context, second)
-        assertFalse(LiveCalls.active.value)
-        assertEquals(LiveCallService::class.java.name, shadowOf(context).nextStoppedService.component?.className)
+        var second: Long? = null
+        try {
+            assertEquals(LiveCallService::class.java.name, shadowOf(context).nextStartedService.component?.className)
+            second = LiveCalls.started(context, "Moss")
+            LiveCalls.ended(context, first)
+            assertTrue(LiveCalls.active.value)
+            assertNullStop()
+            LiveCalls.ended(context, second)
+            second = null
+            assertFalse(LiveCalls.active.value)
+            assertEquals(LiveCallService::class.java.name, shadowOf(context).nextStoppedService.component?.className)
+        } finally {
+            LiveCalls.ended(context, first)
+            if (second != null) LiveCalls.ended(context, second)
+        }
     }
 
     private fun assertNullStop() = assertEquals(null, shadowOf(context).nextStoppedService)
@@ -81,11 +89,17 @@ class LiveCallServiceTest {
             override val foreground: StateFlow<Boolean> = front
             override val network: StateFlow<NetworkState> = MutableStateFlow(NetworkState(true, "n"))
         }
-        val signals = CallAwareSignals(base, CoroutineScope(SupervisorJob() + Dispatchers.Unconfined))
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val signals = CallAwareSignals(base, scope)
         val call = LiveCalls.started(context, "Moss")
-        front.value = false
-        assertTrue(withTimeout(1_000) { signals.foreground.first { it } })
-        LiveCalls.ended(context, call)
-        assertFalse(withTimeout(1_000) { signals.foreground.first { !it } })
+        try {
+            front.value = false
+            assertTrue(withTimeout(1_000) { signals.foreground.first { it } })
+            LiveCalls.ended(context, call)
+            assertFalse(withTimeout(1_000) { signals.foreground.first { !it } })
+        } finally {
+            LiveCalls.ended(context, call)
+            scope.cancel()
+        }
     }
 }

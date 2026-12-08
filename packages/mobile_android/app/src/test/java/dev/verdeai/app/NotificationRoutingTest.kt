@@ -22,7 +22,6 @@ import org.robolectric.annotation.Config
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
-@org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
 class NotificationRoutingTest {
     private val context: Application = ApplicationProvider.getApplicationContext()
 

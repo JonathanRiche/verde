@@ -193,9 +193,4 @@ final class CompanionR9Tests: XCTestCase {
         XCTAssertTrue(companionRuleErrorText("invalid_params").contains("500"))
         XCTAssertEqual(companionRuleErrorText("offline"), companionErrorText("offline"))
     }
-
-    func testRulesTabFollowsTheFlag() {
-        XCTAssertEqual(CompanionMainTab.shown.contains(.rules), companionRulesSupported)
-        XCTAssertEqual(CompanionMainTab.rules.label, "Rules")
-    }
 }

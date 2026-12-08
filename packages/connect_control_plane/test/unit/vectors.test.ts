@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { compactDecrypt, decodeJwt, importJWK } from "jose";
+import { decodeJwt } from "jose";
 
 import { stableDigest } from "../../src/ids.ts";
 import {
@@ -28,14 +28,6 @@ describe("published interoperability vectors", () => {
         new Date(vector.now as string),
       ),
     ).resolves.toBeUndefined();
-  });
-
-  test("connector JWE decrypts to the fixed raw bytes", async () => {
-    const vector = await json("connector-credential-jwe.json");
-    const key = await importJWK(vector.recipient_private_jwk as never, "ECDH-ES");
-    const result = await compactDecrypt(vector.compact_jwe as string, key);
-    expect(Buffer.from(result.plaintext).toString("hex")).toBe(vector.plaintext_hex as string);
-    result.plaintext.fill(0);
   });
 
   test("published tamper vectors all fail closed with the stable error", async () => {

@@ -202,3 +202,12 @@ fn estimatedTextWidth(font_size: f32, text: []const u8) f32 {
 fn fallbackAscent(font_size: f32) f32 {
     return font_size * 0.82;
 }
+
+/// Longest prefix of `text` within `max_bytes` that ends on a UTF-8 codepoint
+/// boundary, so truncated labels never end in half a multi-byte character.
+pub fn utf8SafePrefix(text: []const u8, max_bytes: usize) []const u8 {
+    if (text.len <= max_bytes) return text;
+    var end = max_bytes;
+    while (end > 0 and (text[end] & 0xC0) == 0x80) end -= 1;
+    return text[0..end];
+}

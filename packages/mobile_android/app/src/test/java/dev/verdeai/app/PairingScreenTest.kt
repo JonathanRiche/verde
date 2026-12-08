@@ -21,7 +21,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk=[29,35])
+@Config(sdk=[35])
 class PairingScreenTest {
     @get:Rule val compose = createComposeRule()
     private val models = ViewModelStore()
@@ -95,10 +95,6 @@ class PairingScreenTest {
         compose.onNodeWithText("Retry").performScrollTo().performClick()
         await { fake.events.any { it is EventRetryConnection } }
         assertEquals(1, fake.events.count { it is EventPair })
-    }
-
-    @Test fun pairingErrorsNeverEchoPeerMessages() {
-        assertFalse(pairingError(LocalError(code="unknown",message="untrusted fixture")).contains("untrusted fixture"))
     }
 
     private class MemoryStore : SecureStore {

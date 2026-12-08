@@ -383,18 +383,6 @@ test "tooltip side placement stays beside the strip control before covering pane
     const blocked: palette.Rect = .{ .x = 36, .y = 0, .w = 864, .h = 38 };
     const clear = place(window, target, 180, 28, 4, 6, &.{ row, title, blocked }).?;
     try std.testing.expect(clear.y >= title.y + title.h + 6);
-    // Match the actual 32-UI strip with a 4-UI control inset at common scales.
-    for ([_]f32{ 1, 1.25, 1.5 }) |scale| {
-        const strip: palette.Rect = .{ .x = 0, .y = 0, .w = 900 * scale, .h = 32 * scale };
-        const toggle: palette.Rect = .{ .x = 8 * scale, .y = 4 * scale, .w = 30 * scale, .h = 24 * scale };
-        const pane_title: palette.Rect = .{ .x = 0, .y = strip.h, .w = strip.w, .h = 60 * scale };
-        const width = text_measure.textWidth(.ui, 12 * scale, "Show sidebar · Ctrl+Shift+S") + 16 * scale;
-        const height = (12 * 1.3 + 12) * scale;
-        const actual = place(.{ .x = 0, .y = 0, .w = strip.w, .h = 600 * scale }, toggle, width, height, 4 * scale, 6 * scale, &.{ strip, pane_title }).?;
-        try std.testing.expect(actual.x >= toggle.x + toggle.w + 6 * scale);
-        try std.testing.expect(encloses(strip, context_menu.snap(actual)));
-        try std.testing.expect(!overlaps(actual, pane_title));
-    }
 }
 
 test "tooltip left edge strip prefers right with either caller exclusion set and fractional zoom" {

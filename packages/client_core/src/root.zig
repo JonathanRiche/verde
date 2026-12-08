@@ -161,7 +161,7 @@ test {
     _ = @import("auth_harness.zig");
     _ = @import("attention_test.zig");
     _ = @import("link_test.zig");
-    _ = @import("verde_remote").selection_prompt;
+    _ = jni;
 }
 
 // Upstream parser diagnostics can include escape payloads. Never log them.

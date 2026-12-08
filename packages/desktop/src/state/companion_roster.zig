@@ -532,11 +532,8 @@ test "companion list takes the daemon workspace, else keeps the resolved home wh
     var roster = Self.init();
     try roster.applyList(allocator, "{\"revision\":1,\"companions\":[{\"id\":\"a\",\"name\":\"A\",\"thread_id\":\"t\",\"workspace_id\":\"verde-companions\"}]}");
     try std.testing.expectEqualStrings(HOME_WORKSPACE_ID, roster.entries[0].home_workspace_id.slice());
-}
 
-test "companion list keeps the resolved home only while the thread is unchanged" {
-    const allocator = std.testing.allocator;
-    var roster = Self.init();
+    roster = Self.init();
     try roster.applyList(allocator, "{\"revision\":1,\"companions\":[{\"id\":\"a\",\"name\":\"A\",\"thread_id\":\"t\"}]}");
     roster.entries[0].home_workspace_id.set("companions-ws");
     try roster.applyList(allocator, "{\"revision\":2,\"companions\":[{\"id\":\"a\",\"name\":\"B\",\"thread_id\":\"t\"}]}");

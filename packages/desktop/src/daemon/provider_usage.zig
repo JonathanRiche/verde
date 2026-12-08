@@ -484,6 +484,7 @@ test "usage: the deadline answers with what is ready and the late read fills the
     Fake.hold.store(false, .release);
     var spins: usize = 0;
     while (service.workers.load(.acquire) != 0 and spins < 2_000) : (spins += 1) platform_runtime.sleepMillis(1);
+    try testing.expectEqual(@as(usize, 0), service.workers.load(.acquire));
     const later = try service.collect(arena, false);
     try testing.expectEqualStrings(usage.Status.ok, later[0].status);
     try testing.expectEqual(@as(u32, 2), Fake.reads.load(.acquire));
@@ -512,6 +513,7 @@ test "usage: an abandoned read's late answer is dropped" {
     // only the second read's answer lands.
     var spins: usize = 0;
     while (service.workers.load(.acquire) != 0 and spins < 4_000) : (spins += 1) platform_runtime.sleepMillis(1);
+    try testing.expectEqual(@as(usize, 0), service.workers.load(.acquire));
     try testing.expect(!service.slots.getPtr(.claude).in_flight);
     try testing.expectEqual(Fake.now(), service.slots.getPtr(.claude).latest.?.usage.fetched_at_ms);
 }

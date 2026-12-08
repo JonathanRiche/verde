@@ -15,6 +15,7 @@
 const std = @import("std");
 
 const proto = @import("headless").issue_protocol;
+const platform_runtime = @import("platform_runtime");
 const gh_cli = @import("gh_cli.zig");
 const git_changes = @import("git_changes.zig");
 
@@ -1746,15 +1747,21 @@ test "the cache caps concurrent fetches, shares one in flight, and evicts by siz
     };
     var seen: ?[]const u8 = null;
     const thread = try std.Thread.spawn(.{}, Waiter.wait, .{ &cache, &seen });
+    var waiter_joined = false;
+    errdefer if (!waiter_joined) {
+        cache.finish("a", null, 100, 5);
+        thread.join();
+    };
     // Finish only once the waiter is blocked on the fetch in flight; it asked
     // for a refresh, so only sharing that fetch can give it "A".
     var spins: usize = 0;
     while (cache.waiters() == 0) : (spins += 1) {
-        if (spins > 1_000_000) return error.TestWaiterNeverBlocked;
-        std.Thread.yield() catch {};
+        if (spins >= 2_000) return error.TestWaiterNeverBlocked;
+        platform_runtime.sleepMillis(1);
     }
     cache.finish("a", "A", 100, 5);
     thread.join();
+    waiter_joined = true;
     try testing.expectEqualStrings("A", seen.?);
     cache.finish("b", null, 100, 5);
     try testing.expectEqual(@as(usize, 0), cache.running());

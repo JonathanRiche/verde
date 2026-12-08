@@ -663,10 +663,10 @@ fn drawDraft(state: *runtime.AppState, geo: *const Geometry, own_text: bool) voi
             draft.id,
             if (draft.provider.len != 0) draft.provider else "your default provider",
             if (draft.model.len != 0) " / " else "",
-            utf8SafePrefix(draft.model, 80),
+            text_measure.utf8SafePrefix(draft.model, 80),
         }) catch draft.id
     else
-        std.fmt.bufPrint(&meta_buf, "Draft {s} \u{00B7} no model triage: {s}", .{ draft.id, utf8SafePrefix(draft.triage_note, 300) }) catch draft.id;
+        std.fmt.bufPrint(&meta_buf, "Draft {s} \u{00B7} no model triage: {s}", .{ draft.id, text_measure.utf8SafePrefix(draft.triage_note, 300) }) catch draft.id;
     selectableLine(state, own_text, TEXT_META, 0, .{ .x = geo.content_x, .y = geo.meta_y, .w = geo.content_w, .h = line_h }, meta, theme.COLOR_TEXT_SUBTLE, scaled(BODY_FONT_CSS - 1.0), card);
     selectableLine(state, own_text, TEXT_TITLE, 0, .{ .x = geo.content_x, .y = geo.draft_title_y, .w = geo.content_w, .h = line_h }, draft.title, theme.COLOR_WHITE, scaled(BODY_FONT_CSS + 1.0), card);
 
@@ -762,7 +762,7 @@ fn centeredLabel(state: *runtime.AppState, rect: palette.Rect, value: []const u8
 /// UTF-8 codepoint boundaries.
 fn truncatedLabel(buffer: []u8, label: []const u8, max_w: f32, font_size: f32, role: palette.FontRole) []const u8 {
     const ellipsis = "\u{2026}";
-    const bounded = utf8SafePrefix(label, buffer.len - ellipsis.len);
+    const bounded = text_measure.utf8SafePrefix(label, buffer.len - ellipsis.len);
     if (bounded.len == label.len and text_measure.textWidth(role, font_size, bounded) <= max_w) return label;
     const ellipsis_w = text_measure.textWidth(role, font_size, ellipsis);
     var end: usize = 0;
@@ -822,13 +822,6 @@ fn snapRect(rect: palette.Rect) palette.Rect {
 
 fn paletteColor(value: [4]f32) palette.Color {
     return .{ .r = value[0], .g = value[1], .b = value[2], .a = value[3] };
-}
-
-fn utf8SafePrefix(text: []const u8, max_bytes: usize) []const u8 {
-    if (text.len <= max_bytes) return text;
-    var end = max_bytes;
-    while (end > 0 and (text[end] & 0xC0) == 0x80) end -= 1;
-    return text[0..end];
 }
 
 // ---------------------------------------------------------------------------

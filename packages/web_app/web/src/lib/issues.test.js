@@ -14,13 +14,8 @@ import { DAEMON_UPDATE_NEEDED } from './daemon_update.ts'
 // Shared with client_core shared/issue_context.zig; never edit one side only.
 const fixtures = JSON.parse(readFileSync(new URL('../../../../client_core/src/shared/fixtures/issue_context.json', import.meta.url), 'utf8'))
 
-test('fixture file is the shared client_core one and is not empty', () => {
-  expect(fixtures.blocks.length).toBeGreaterThan(0)
-  expect(fixtures.urls.length).toBeGreaterThan(0)
-  expect(fixtures.compose.length).toBeGreaterThan(0)
-})
-
 test('context blocks parse into cards and user text (shared fixtures)', () => {
+  expect(fixtures.blocks.length).toBeGreaterThan(0)
   for (const fixture of fixtures.blocks) {
     const label = `fixture ${fixture.name}`
     expect([label, issueUserText(fixture.body)]).toEqual([label, fixture.user_text])
@@ -36,6 +31,7 @@ test('context blocks parse into cards and user text (shared fixtures)', () => {
 })
 
 test('pasted GitHub issue and pull request urls are recognised (shared fixtures)', () => {
+  expect(fixtures.urls.length).toBeGreaterThan(0)
   for (const fixture of fixtures.urls) {
     const found = parseIssueUrl(fixture.input)
     expect([fixture.input, found !== null]).toEqual([fixture.input, fixture.ok])
@@ -45,6 +41,7 @@ test('pasted GitHub issue and pull request urls are recognised (shared fixtures)
 })
 
 test('composed prompts add the default line only for a blank draft (shared fixtures)', () => {
+  expect(fixtures.compose.length).toBeGreaterThan(0)
   for (const fixture of fixtures.compose) {
     expect(composeIssuePrompt(fixture.draft, issueKind(fixture.kind), fixture.contexts)).toBe(fixture.expected)
   }

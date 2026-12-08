@@ -123,6 +123,7 @@ pub const Client = struct {
     allocator: std.mem.Allocator,
     config: Config,
     endpoint: Endpoint,
+    poll_interval_ms: u64 = POLL_INTERVAL_MS,
 
     pub fn init(allocator: std.mem.Allocator, config: Config) !Client {
         const endpoint = try resolveEndpoint(allocator, config);
@@ -486,7 +487,7 @@ pub const Client = struct {
                 if (!try self.sessionIsActive(session_id)) break;
             }
 
-            sleepMs(POLL_INTERVAL_MS);
+            if (self.poll_interval_ms > 0) sleepMs(self.poll_interval_ms);
         } else {
             return error.OpencodeRequestTimedOut;
         }
@@ -3300,6 +3301,7 @@ fn fakeOpenCodeClient(service: *const FakeOpenCodeService) !Client {
         .allocator = allocator,
         .config = .{ .allocator = allocator },
         .endpoint = try Endpoint.init(allocator, base_url, null),
+        .poll_interval_ms = 0,
     };
 }
 

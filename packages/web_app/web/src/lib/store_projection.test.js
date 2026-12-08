@@ -318,17 +318,10 @@ describe('requestTerminalOpen', () => {
 })
 
 describe('requestPaneClose', () => {
-  test('native pane identity cannot create a desktop transport route', async () => {
+  test('reports capability_unavailable for a detached chat even with a native pane id', async () => {
     const response = await requestPaneClose(async () => { throw new Error('unexpected RPC') },
       'workspace-1', { kind: 'chat', native_pane_id: 42 })
-    expect(response.error?.message).toBe('This pane has no running session to close.')
-  })
-
-  test('reports unavailable instead of archiving a detached chat', async () => {
-    const response = await requestPaneClose(async () => {
-      throw new Error('unexpected call')
-    }, 'workspace-1', { kind: 'chat' })
-
     expect(response.error?.code).toBe('capability_unavailable')
+    expect(response.error?.message).toBe('This pane has no running session to close.')
   })
 })

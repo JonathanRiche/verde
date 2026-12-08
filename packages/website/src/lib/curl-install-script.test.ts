@@ -17,6 +17,10 @@ const metadata = {
   body: 'Notes with "browser_download_url":"https://example.invalid/fake-macos-arm64.zip"',
 }
 
+const entryIndex = installScript.indexOf('os="$(uname -s)"')
+if (entryIndex <= 0) throw new Error('curl-install-script entry marker not found')
+const definitions = installScript.slice(0, entryIndex)
+
 for (const [format, json] of Object.entries({
   pretty: JSON.stringify(metadata, null, 2),
   compact: JSON.stringify(metadata),
@@ -25,7 +29,6 @@ for (const [format, json] of Object.entries({
 })) {
   test(`selects the Linux archive and version from ${format} metadata`, () => {
     // Run the actual installer's definitions without downloading or installing.
-    const definitions = installScript.slice(0, installScript.indexOf('os="$(uname -s)"'))
     const result = Bun.spawnSync(['sh', '-c', `${definitions}
 latest_tag_from_json
 asset_url_for 'verde-.+-linux-x86_64[.]tar[.]gz$'
@@ -60,7 +63,6 @@ async function stubBin(root: string, stubs: Record<string, string>) {
   return bin
 }
 
-const definitions = installScript.slice(0, installScript.indexOf('os="$(uname -s)"'))
 const allWpeLibs = `printf '\\tlibWPEWebKit-2.0.so.1 (libc6,x86-64) => /usr/lib/libWPEWebKit-2.0.so.1\\n\\tlibsoup-3.0.so.0 (libc6,x86-64) => /usr/lib/libsoup-3.0.so.0\\n'`
 const gstAutoaudiosinkPresent = '[ "$1" = --exists ] && [ "$2" = autoaudiosink ]'
 
@@ -190,26 +192,26 @@ test('resolves a relative install prefix against the working directory', async (
   expect(result.stdout.toString()).toContain(`export PATH="${root}/rel/bin:$PATH"`)
 })
 
-for (const [installed, force, message] of [
-  ['9.9.8', '0', 'Upgrading Verde 9.9.8 → 9.9.9...'],
-  ['9.10.0', '0', 'Downgrading Verde 9.10.0 → 9.9.9...'],
-  ['v9.9.10', '0', 'Downgrading Verde 9.9.10 → 9.9.9...'],
-  ['9.9.9', '1', 'Reinstalling Verde 9.9.9...'],
-]) {
-  test(`describes replacing ${installed} with 9.9.9 (force=${force})`, async () => {
-    const root = await tempDir()
-    const prefix = join(root, 'prefix')
+test('describes upgrading, downgrading, and reinstalling against installed VERSION', async () => {
+  const root = await tempDir()
+  const bin = await linuxReleaseFixture(root)
+  for (const [index, [installed, force, message]] of [
+    ['9.9.8', '0', 'Upgrading Verde 9.9.8 → 9.9.9...'],
+    ['9.10.0', '0', 'Downgrading Verde 9.10.0 → 9.9.9...'],
+    ['v9.9.10', '0', 'Downgrading Verde 9.9.10 → 9.9.9...'],
+    ['9.9.9', '1', 'Reinstalling Verde 9.9.9...'],
+  ].entries()) {
+    const prefix = join(root, `prefix-${index}`)
     await mkdir(join(prefix, 'share', 'verde'), { recursive: true })
     await writeFile(join(prefix, 'share', 'verde', 'VERSION'), `${installed}\n`)
-    const bin = await linuxReleaseFixture(root)
     const result = Bun.spawnSync(['sh', '-c', installScript], {
       env: { PATH: `${bin}:/usr/bin:/bin`, HOME: root, VERDE_INSTALL_PREFIX: prefix, VERDE_FORCE_INSTALL: force },
       timeout: 20_000,
     })
     expect(result.exitCode).toBe(0)
     expect(result.stdout.toString().split('\n')[0]).toBe(message)
-  })
-}
+  }
+})
 
 test('reports missing curl and wget before contacting GitHub', async () => {
   const root = await tempDir()

@@ -293,6 +293,42 @@ describeDatabase("PostgreSQL concurrency and durability", () => {
     ).rejects.toMatchObject({ status: 409, code: "idempotency_conflict" });
     expect(await store.queryInventory(principal, null)).toEqual([]);
   });
+
+  test("unlink clears inventory and durably queues remove_link provider cleanup", async () => {
+    const unlinkPrincipal = { issuer: "https://id.example.test", subject: "postgres-unlink" };
+    const unlinkChallenge: LinkChallengeRecord = {
+      ...challenge("chl_55555555555555555555555555555555"),
+      requestId: "req_55555555555555555555555555555555",
+      principal: unlinkPrincipal,
+      runtimeId: "11111111111111111111111111111111",
+      instanceId: "22222222222222222222222222222222",
+    };
+    await store.issueChallenge(unlinkChallenge, audit("link.challenge_issued"));
+    const linked = (
+      await store.consumeChallengeAndCreateLink({
+        challengeId: unlinkChallenge.challengeId,
+        principal: unlinkPrincipal,
+        proofDigest: "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD",
+        linkId: "lnk_55555555555555555555555555555555",
+        now: new Date(),
+        audit: audit("link.created"),
+      })
+    ).record;
+    const unlinked = await store.unlinkLink(
+      linked.linkId,
+      unlinkPrincipal,
+      new Date(),
+      audit("link.unlinked"),
+    );
+    expect(unlinked?.status).toBe("unlinked");
+    expect(await store.queryInventory(unlinkPrincipal, null)).toEqual([]);
+    const claimed = await store.claimProviderCleanup(new Date(Date.now() + 1_000), 20);
+    const removeJob = claimed.find(
+      (job) => job.action === "remove_link" && job.targetId === linked.linkId,
+    );
+    expect(removeJob).toBeDefined();
+    expect(await store.completeProviderCleanup(removeJob!.jobId, removeJob!.claimToken)).toBeTrue();
+  });
 });
 
 function endpointEnrollment(

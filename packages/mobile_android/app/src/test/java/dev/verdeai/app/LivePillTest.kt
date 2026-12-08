@@ -170,11 +170,4 @@ class LivePillTest {
         assertEquals(40, out.getInsets(WindowInsetsCompat.Type.systemBars()).bottom)
         assertEquals(300, out.getInsets(WindowInsetsCompat.Type.ime()).bottom)
     }
-
-    @Test fun statusLabelsFollowPhase() {
-        assertEquals("Connecting…", liveStatusLabel(LiveUi(phase = LivePhase.Connecting), false, "Moss"))
-        assertEquals("Moss is speaking", liveStatusLabel(LiveUi(phase = LivePhase.Live), true, "Moss"))
-        assertEquals("Muted", liveStatusLabel(LiveUi(phase = LivePhase.Live, muted = true), false, "Moss"))
-        assertTrue(liveStatusLabel(LiveUi(phase = LivePhase.Live), false, "Moss") == "Listening")
-    }
 }

@@ -365,6 +365,29 @@ fn migrateToVersionInternal(
     try conn.commit();
 }
 
+const V2_DEDUPE_THREADS_SQL =
+    \\delete from messages where thread_id in (
+    \\  select t.id from threads t
+    \\  where t.local_thread_id is not null
+    \\    and exists (
+    \\      select 1 from threads t2
+    \\      where t2.workspace_id = t.workspace_id
+    \\        and t2.local_thread_id = t.local_thread_id
+    \\        and t2.id > t.id
+    \\    )
+    \\);
+    \\delete from threads where id in (
+    \\  select t.id from threads t
+    \\  where t.local_thread_id is not null
+    \\    and exists (
+    \\      select 1 from threads t2
+    \\      where t2.workspace_id = t.workspace_id
+    \\        and t2.local_thread_id = t.local_thread_id
+    \\        and t2.id > t.id
+    \\    )
+    \\);
+;
+
 fn migrateV1ToV2(conn: zqlite.Conn) !void {
     // Production flip (S1 Minor 5 / S5 P3 handoff): legacy v1 DBs may hold
     // duplicate non-null (workspace_id, local_thread_id) rows. Dedupe before
@@ -373,28 +396,7 @@ fn migrateV1ToV2(conn: zqlite.Conn) !void {
     // id, so keeping the newest row preserves the latest transcript content.
     // Messages for discarded rows are deleted first because foreign_keys are
     // off during migration (cascade would not fire).
-    try conn.execNoArgs(
-        \\delete from messages where thread_id in (
-        \\  select t.id from threads t
-        \\  where t.local_thread_id is not null
-        \\    and exists (
-        \\      select 1 from threads t2
-        \\      where t2.workspace_id = t.workspace_id
-        \\        and t2.local_thread_id = t.local_thread_id
-        \\        and t2.id > t.id
-        \\    )
-        \\);
-        \\delete from threads where id in (
-        \\  select t.id from threads t
-        \\  where t.local_thread_id is not null
-        \\    and exists (
-        \\      select 1 from threads t2
-        \\      where t2.workspace_id = t.workspace_id
-        \\        and t2.local_thread_id = t.local_thread_id
-        \\        and t2.id > t.id
-        \\    )
-        \\);
-    );
+    try conn.execNoArgs(V2_DEDUPE_THREADS_SQL);
     try conn.execNoArgs(
         \\create table if not exists store_state (
         \\    id integer primary key check (id = 1),
@@ -1671,28 +1673,7 @@ test "v1 to v2 dedupe keeps max-rowid survivor and its messages; idempotent re-r
     try std.testing.expectEqual(@as(i64, 2), total_threads.int(0));
 
     // NEW-3: re-execute the dedupe SQL directly (version gate would no-op).
-    try conn.execNoArgs(
-        \\delete from messages where thread_id in (
-        \\  select t.id from threads t
-        \\  where t.local_thread_id is not null
-        \\    and exists (
-        \\      select 1 from threads t2
-        \\      where t2.workspace_id = t.workspace_id
-        \\        and t2.local_thread_id = t.local_thread_id
-        \\        and t2.id > t.id
-        \\    )
-        \\);
-        \\delete from threads where id in (
-        \\  select t.id from threads t
-        \\  where t.local_thread_id is not null
-        \\    and exists (
-        \\      select 1 from threads t2
-        \\      where t2.workspace_id = t.workspace_id
-        \\        and t2.local_thread_id = t.local_thread_id
-        \\        and t2.id > t.id
-        \\    )
-        \\);
-    );
+    try conn.execNoArgs(V2_DEDUPE_THREADS_SQL);
     var after_sql_rerun = (try conn.row(
         "select count(*) from threads where local_thread_id = 'shared-thread'",
         .{},

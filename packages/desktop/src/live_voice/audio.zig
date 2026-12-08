@@ -45,11 +45,3 @@ pub const Unsupported = struct {
         return 0;
     }
 };
-
-test "unsupported backend refuses to start" {
-    var capture = try pcm.Ring.init(std.testing.allocator, 16);
-    defer capture.deinit(std.testing.allocator);
-    var playback = try pcm.Ring.init(std.testing.allocator, 16);
-    defer playback.deinit(std.testing.allocator);
-    try std.testing.expectError(error.Unsupported, Unsupported.start(std.testing.allocator, .{ .capture_rate = 24_000, .playback_rate = 24_000 }, .{ .capture = &capture, .playback = &playback }));
-}

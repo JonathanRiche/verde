@@ -55,6 +55,7 @@ pub fn streamingHoldLength(source: []const u8) usize {
 }
 
 test {
+    _ = parser;
     _ = streaming;
 }
 
