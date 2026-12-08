@@ -386,11 +386,12 @@ internal class ScheduleController(
         s.copy(view = view, receivedAtMs = if (s.view?.now_ms != view.now_ms || s.receivedAtMs == 0L) clock() else s.receivedAtMs)
     }
 
-    /** Sends one intent with [id]; false when the core refused it outright. */
+    /** Sends one intent with [id]; false when the core refused it or closed during teardown/host-switch. */
     private suspend fun dispatch(id: String, build: (Long, Long, String) -> Event): Boolean =
         try { core.send { n, w -> build(n, w, id) }; true }
         catch (e: CancellationException) { throw e }
         catch (_: CoreInputRejected) { false }
+        catch (_: Exception) { false }
 
     /** Sends and waits for the receipt; null on success, else a message for the user. */
     private suspend fun perform(id: String = UUID.randomUUID().toString(), timeoutMs: Long = SETTLE_TIMEOUT_MS,
