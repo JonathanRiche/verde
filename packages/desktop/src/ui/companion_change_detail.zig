@@ -415,24 +415,37 @@ pub fn draw(state: *runtime.AppState) void {
     }
 
     // Buttons, right-aligned: [Copy] [Open …] [Retry] [Close].
+    // Clamp proportionally on narrow popovers so no button clips past the left edge.
     const mx = state.transcript_controller.palette_mouse_x;
     const my = state.transcript_controller.palette_mouse_y;
-    var bx = panel.x + panel.w - pad;
     const by = panel.y + panel.h - pad - button_h;
     const order = [_]Button{ .close, .retry, .secondary, .copy };
-    for (order) |button| {
+    const btn_gap = theme.scaledUi(8.0);
+    var natural_widths: [4]f32 = .{ 0, 0, 0, 0 };
+    var visible_buttons: usize = 0;
+    var total_w: f32 = 0.0;
+    for (order, 0..) |button, oi| {
+        if (!buttonShown(button, &detail)) continue;
+        natural_widths[oi] = textWidth(font, buttonLabel(button)) + theme.scaledUi(22.0);
+        if (visible_buttons > 0) total_w += btn_gap;
+        total_w += natural_widths[oi];
+        visible_buttons += 1;
+    }
+    const width_scale: f32 = if (total_w > inner_w and total_w > 0.0) @max(inner_w / total_w, 0.5) else 1.0;
+    var bx = panel.x + panel.w - pad;
+    for (order, 0..) |button, oi| {
         if (!buttonShown(button, &detail)) continue;
         const text = buttonLabel(button);
-        const bw = textWidth(font, text) + theme.scaledUi(22.0);
+        const bw = @max(natural_widths[oi] * width_scale, theme.scaledUi(44.0));
         bx -= bw;
-        const rect = snap(.{ .x = bx, .y = by, .w = bw, .h = button_h });
-        bx -= theme.scaledUi(8.0);
+        const rect = snap(.{ .x = @max(bx, panel.x + pad), .y = by, .w = @min(bw, @max(panel.x + panel.w - pad - @max(bx, panel.x + pad), 0.0)), .h = button_h });
+        bx -= btn_gap;
         layout.buttons[@intFromEnum(button)] = rect;
         const hovered = contains(rect, mx, my);
         const fill = theme.mix(theme.COLOR_PANEL_ALT, theme.COLOR_WHITE, if (hovered) 0.12 else 0.06);
         state.palette_overlay_batch.panel(state.allocator, rect, color(fill), color(theme.borderMuted()), theme.scaledUi(7.0), @max(@round(theme.scaledUi(1.0)), 1.0)) catch {};
-        const tw = textWidth(font, text);
-        label(state, .{ .x = rect.x + (rect.w - tw) * 0.5, .y = rect.y + (rect.h - font * 1.4) * 0.5, .w = tw + 1.0, .h = font * 1.4 }, text, theme.COLOR_WHITE, font, panel);
+        const tw = @min(textWidth(font, text), @max(rect.w - theme.scaledUi(6.0), 0.0));
+        label(state, .{ .x = rect.x + @max((rect.w - tw) * 0.5, theme.scaledUi(3.0)), .y = rect.y + (rect.h - font * 1.4) * 0.5, .w = tw + 1.0, .h = font * 1.4 }, text, theme.COLOR_WHITE, font, rect);
         if (open.focus == button) {
             const ring_w = @max(1.0, @round(theme.scaledUi(2.0)));
             const ring_gap = @max(@round(theme.scaledUi(2.0)), ring_w);

@@ -240,6 +240,8 @@ const SettingsLayout = struct {
     modal: palette.Rect,
     header: palette.Rect,
     footer: palette.Rect,
+    nav_clip: palette.Rect,
+    nav_max_scroll: f32,
     body_clip: palette.Rect,
     max_scroll_y: f32,
     close: palette.Rect,
@@ -552,13 +554,22 @@ fn computeLayout(state: *runtime.AppState, width: f32, height: f32) SettingsLayo
     const category = state.settings_controller.active_category;
     const header: palette.Rect = .{ .x = modal.x, .y = modal.y, .w = modal.w, .h = m.header_h };
     const nav_x = modal.x + theme.scaledUi(8.0);
-    const nav_y = header.y + header.h + theme.scaledUi(8.0);
+    const nav_top = header.y + header.h + theme.scaledUi(8.0);
     const nav_row_h = theme.scaledUi(32.0);
+    const nav_clip: palette.Rect = .{
+        .x = modal.x,
+        .y = header.y + header.h,
+        .w = m.nav_w + theme.scaledUi(12.0),
+        .h = @max(modal.h - header.h, 0.0),
+    };
+    const nav_total_h = @as(f32, @floatFromInt(settings_controller.Category.all.len)) * nav_row_h + theme.scaledUi(16.0);
+    const nav_max_scroll = @max(nav_total_h - nav_clip.h, 0.0);
+    nav_scroll_y = theme.clampf(nav_scroll_y, 0.0, nav_max_scroll);
     var nav: [settings_controller.Category.all.len]palette.Rect = undefined;
     for (settings_controller.Category.all, 0..) |_, index| {
         nav[index] = .{
             .x = nav_x,
-            .y = nav_y + @as(f32, @floatFromInt(index)) * nav_row_h,
+            .y = nav_top + @as(f32, @floatFromInt(index)) * nav_row_h - nav_scroll_y,
             .w = m.nav_w,
             .h = nav_row_h - theme.scaledUi(2.0),
         };
@@ -1002,6 +1013,8 @@ fn computeLayout(state: *runtime.AppState, width: f32, height: f32) SettingsLayo
         .modal = modal,
         .header = header,
         .footer = footer,
+        .nav_clip = nav_clip,
+        .nav_max_scroll = nav_max_scroll,
         .body_clip = body_clip,
         .max_scroll_y = max_scroll_y,
         .close = close,
@@ -1581,7 +1594,9 @@ pub fn registerHits(state: *runtime.AppState, width: f32, height: f32, sink_queu
     queue_hit(state, layout.modal, .modal_block, 0);
     queue_hit(state, layout.close, .settings_close, 0);
     for (settings_controller.Category.all, 0..) |_, index| {
-        queue_hit(state, layout.nav[index], .settings_category, index);
+        if (intersectRect(layout.nav[index], layout.nav_clip)) |visible_nav| {
+            queue_hit(state, visible_nav, .settings_category, index);
+        }
         recordFocusStop(.settings_category, index, layout.nav[index], null);
     }
     focus_body_clip = layout.body_clip;
@@ -2201,6 +2216,15 @@ pub fn handleWheel(state: *runtime.AppState, width: f32, height: f32, x: f32, y:
         }
         return true;
     }
+    if (layout.nav_max_scroll > 0.0 and rectContains(layout.nav_clip, x, y)) {
+        const nav_delta = -wheel_y * theme.scaledUi(48.0);
+        const next_nav = theme.clampf(nav_scroll_y + nav_delta, 0.0, layout.nav_max_scroll);
+        if (next_nav != nav_scroll_y) {
+            nav_scroll_y = next_nav;
+            state.markDirty();
+        }
+        return true;
+    }
     if (layout.max_scroll_y <= 0.0) return true;
     if (!rectContains(layout.body_clip, x, y)) return true;
 
@@ -2772,8 +2796,25 @@ fn moveFocus(state: *runtime.AppState, forward: bool) void {
     }
 }
 
+var nav_scroll_y: f32 = 0.0;
+
+fn scrollCategoryNavIntoView(index: usize) void {
+    const row_h = theme.scaledUi(32.0);
+    const pad = theme.scaledUi(8.0);
+    const top = pad + @as(f32, @floatFromInt(index)) * row_h;
+    const bottom = top + row_h;
+    if (top < nav_scroll_y) {
+        nav_scroll_y = @max(top - pad, 0.0);
+    } else if (bottom > nav_scroll_y + @max(last_nav_clip_h, row_h)) {
+        nav_scroll_y = @max(bottom - @max(last_nav_clip_h, row_h) + pad, 0.0);
+    }
+}
+
+var last_nav_clip_h: f32 = 400.0;
+
 fn selectCategoryByKeyboard(state: *runtime.AppState, index: usize) void {
     applySettingsCategory(state, index);
+    scrollCategoryNavIntoView(index);
     keyboard_focus = .{ .action = .settings_category, .index = index };
     focus_ring_visible = true;
     state.markDirty();
@@ -3659,22 +3700,32 @@ fn pointInRect(x: f32, y: f32, rect: palette.Rect) bool {
 }
 
 fn drawCategoryNav(state: *runtime.AppState, layout: SettingsLayout) void {
+    last_nav_clip_h = layout.nav_clip.h;
     const active = @intFromEnum(state.settings_controller.active_category);
     for (settings_controller.Category.all, 0..) |category, index| {
         const rect = layout.nav[index];
+        if (rect.y + rect.h <= layout.nav_clip.y or rect.y >= layout.nav_clip.y + layout.nav_clip.h) continue;
         const selected = index == active;
         const hovered = state.settings_controller.hover_category == @as(u8, @intCast(index));
         if (selected) {
-            queueRoundedRect(state, rect, paletteColor(theme.withAlpha(theme.accent(), 40)), radiusSm());
+            state.palette_overlay_batch.roundedRectClipped(state.allocator, rect, paletteColor(theme.withAlpha(theme.accent(), 40)), radiusSm(), layout.nav_clip) catch {};
         } else if (hovered) {
-            queueRoundedRect(state, rect, paletteColor(controlHoverSurface()), radiusSm());
+            state.palette_overlay_batch.roundedRectClipped(state.allocator, rect, paletteColor(controlHoverSurface()), radiusSm(), layout.nav_clip) catch {};
         }
         queueText(state, .{
             .x = rect.x + theme.scaledUi(10.0),
             .y = rect.y + (rect.h - theme.scaledUi(16.0)) * 0.5,
             .w = rect.w - theme.scaledUi(14.0),
             .h = theme.scaledUi(16.0),
-        }, category.label(), paletteColor(if (selected or hovered) theme.COLOR_WHITE else textLabel()), theme.scaledUi(13.0), layout.modal);
+        }, category.label(), paletteColor(if (selected or hovered) theme.COLOR_WHITE else textLabel()), theme.scaledUi(13.0), layout.nav_clip);
+    }
+    if (layout.nav_max_scroll > 0.0 and layout.nav_clip.h > theme.scaledUi(24.0)) {
+        const track_x = layout.nav_clip.x + layout.nav_clip.w - theme.scaledUi(4.0);
+        const track_h = layout.nav_clip.h - theme.scaledUi(12.0);
+        const content_h = layout.nav_clip.h + layout.nav_max_scroll;
+        const thumb_h = @max(track_h * (layout.nav_clip.h / content_h), theme.scaledUi(24.0));
+        const thumb_y = layout.nav_clip.y + theme.scaledUi(6.0) + (track_h - thumb_h) * (nav_scroll_y / layout.nav_max_scroll);
+        state.palette_overlay_batch.roundedRectClipped(state.allocator, .{ .x = track_x, .y = thumb_y, .w = theme.scaledUi(3.0), .h = thumb_h }, paletteColor(theme.withAlpha(theme.COLOR_WHITE, 55)), theme.scaledUi(1.5), layout.nav_clip) catch {};
     }
 }
 

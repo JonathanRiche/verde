@@ -112,7 +112,7 @@ const STATIC_COMMANDS = [_]Command{
     .{ .id = "thread.choose_directory", .title = "Choose chat working directory", .keywords = "cwd folder path scratch home project", .section = .threads, .keybind = .chat_directory_picker, .run = runChooseChatDirectory, .enabled = hasFocusedGuiChat },
     .{ .id = "thread.rename_current", .title = "Rename current chat", .keywords = "thread title label", .section = .threads, .run = runRenameCurrentChat, .enabled = currentThreadCommitted },
     .{ .id = "thread.regenerate_title", .title = "Regenerate chat title", .keywords = "thread rename luna automatic", .section = .threads, .run = runRegenerateChatTitle, .enabled = canRegenerateChatTitle },
-    .{ .id = "thread.sync_current", .title = "Sync current thread", .keywords = "refresh provider", .section = .threads, .run = runSyncCurrentThread, .enabled = canSyncCurrentThread },
+    .{ .id = "thread.sync_current", .title = "Sync current chat", .keywords = "refresh provider thread", .section = .threads, .run = runSyncCurrentThread, .enabled = canSyncCurrentThread },
     .{ .id = "thread.review_changes", .title = "Review & commit changes", .keywords = "git commit push diff changes stage", .section = .threads, .run = runReviewChanges, .enabled = hasFocusedCommittedGuiChat },
     .{ .id = "thread.commit_and_push", .title = "Commit & push", .keywords = "git commit push changes quick", .section = .threads, .run = runCommitAndPush, .enabled = hasFocusedCommittedGuiChat },
     .{ .id = "thread.push", .title = "Push", .keywords = "git push branch upstream publish", .section = .threads, .run = runPush, .enabled = hasFocusedCommittedGuiChat },
@@ -120,12 +120,12 @@ const STATIC_COMMANDS = [_]Command{
     .{ .id = "thread.pull_request_open", .title = "Open pull request", .keywords = "git github pr checks ci status merge failing", .section = .threads, .run = runPullRequest, .enabled = hasFocusedKnownPullRequest },
     .{ .id = "thread.handoff_current", .title = "Handoff current chat or TUI", .keywords = "transfer provider model agent continue context", .section = .threads, .run = runHandoffCurrent, .enabled = canHandoffFocusedPane },
     .{ .id = "thread.rewind_current", .title = "Rewind current chat to an earlier message", .keywords = "undo revert restore files checkpoint edit from here back", .section = .threads, .run = runRewindCurrent, .enabled = canRewindCurrent },
-    .{ .id = "thread.open_current_codex_tui", .title = "Open Codex TUI for current thread", .keywords = "open codex tui current thread terminal resume active focused", .section = .threads, .run = runOpenCurrentThreadInTui, .enabled = canOpenFocusedCodexThreadInTui },
-    .{ .id = "thread.open_current_tui", .title = "Open current thread in TUI", .keywords = "open agent tui current thread opencode claude cursor terminal resume active focused", .section = .threads, .run = runOpenCurrentThreadInTui, .enabled = canOpenFocusedNonCodexThreadInTui },
-    .{ .id = "thread.archive_current", .title = "Archive current thread", .keywords = "delete remove chat", .section = .threads, .run = runArchiveCurrentThread, .enabled = currentThreadNotPending },
-    .{ .id = "thread.import_codex", .title = "Import Codex thread", .keywords = "resume session", .section = .threads, .run = runImportCodex, .enabled = hasProjects },
-    .{ .id = "thread.import_opencode", .title = "Import OpenCode thread", .keywords = "resume session", .section = .threads, .run = runImportOpencode, .enabled = hasProjects },
-    .{ .id = "thread.import_claude", .title = "Import Claude thread", .keywords = "resume session", .section = .threads, .run = runImportClaude, .enabled = hasProjects },
+    .{ .id = "thread.open_current_codex_tui", .title = "Open Codex TUI for current chat", .keywords = "open codex tui current thread chat terminal resume active focused", .section = .threads, .run = runOpenCurrentThreadInTui, .enabled = canOpenFocusedCodexThreadInTui },
+    .{ .id = "thread.open_current_tui", .title = "Open current chat in TUI", .keywords = "open agent tui current thread chat opencode claude cursor terminal resume active focused", .section = .threads, .run = runOpenCurrentThreadInTui, .enabled = canOpenFocusedNonCodexThreadInTui },
+    .{ .id = "thread.archive_current", .title = "Archive current chat", .keywords = "delete remove chat thread", .section = .threads, .run = runArchiveCurrentThread, .enabled = currentThreadNotPending },
+    .{ .id = "thread.import_codex", .title = "Import Codex chat", .keywords = "resume session thread", .section = .threads, .run = runImportCodex, .enabled = hasProjects },
+    .{ .id = "thread.import_opencode", .title = "Import OpenCode chat", .keywords = "resume session thread", .section = .threads, .run = runImportOpencode, .enabled = hasProjects },
+    .{ .id = "thread.import_claude", .title = "Import Claude chat", .keywords = "resume session thread", .section = .threads, .run = runImportClaude, .enabled = hasProjects },
     .{ .id = "pane.split_chat_right", .title = "Split chat right", .keywords = "vsplit vertical pane", .section = .panes, .keybind = .workspace_split_chat_vertical, .run = runSplitChatRight, .enabled = hasProjects },
     .{ .id = "pane.split_chat_down", .title = "Split chat down", .keywords = "hsplit horizontal pane stacked", .section = .panes, .keybind = .workspace_split_chat_horizontal, .run = runSplitChatDown, .enabled = hasProjects },
     .{ .id = "pane.split_terminal_right", .title = "Split terminal right", .keywords = "vsplit vertical shell", .section = .panes, .keybind = .workspace_split_terminal_vertical, .run = runSplitTerminalRight, .enabled = hasProjects },
@@ -1359,9 +1359,9 @@ fn computeActionMenuLayout(state: *runtime.AppState) void {
     appendAction(.open_new, "Open in new pane", true);
     appendAction(.replace, "Replace current pane", true);
     appendAction(.open_tui, if (in_tui) "Open as chat" else "Open in TUI", in_tui or can_sync);
-    appendAction(.sync, "Sync thread", can_sync);
+    appendAction(.sync, "Sync chat", can_sync);
     appendAction(.handoff, "Handoff to another agent", !pending);
-    appendAction(.archive, "Archive thread", !pending);
+    appendAction(.archive, "Archive chat", !pending);
     placeActionMenu(selected);
 }
 

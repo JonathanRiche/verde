@@ -1275,15 +1275,18 @@ fn renderPrefixWhichKey(state: *runtime.AppState, workspace: palette.Rect) void 
     // Size the grid from the unfiltered table so the panel does not jump as rows filter out.
     const wanted_rows = (bindings.len + columns - 1) / columns;
     const rows = @max(@min(wanted_rows, max_rows), 1);
-    const shown = @min(match_count, rows * columns);
-    const hidden = match_count - shown;
+    const page_size = @max(rows * columns, 1);
+    const total_pages = if (match_count == 0) 1 else (match_count + page_size - 1) / page_size;
     prefix_help_rows = rows;
-    prefix_help_shown = shown;
-    if (shown == 0) {
+    prefix_help_shown = match_count;
+    if (match_count == 0) {
         state.prefix_help_selected = 0;
-    } else if (state.prefix_help_selected >= shown) {
-        state.prefix_help_selected = shown - 1;
+    } else if (state.prefix_help_selected >= match_count) {
+        state.prefix_help_selected = match_count - 1;
     }
+    const page = if (match_count == 0) 0 else state.prefix_help_selected / page_size;
+    const page_start = page * page_size;
+    const page_end = @min(page_start + page_size, match_count);
 
     const panel_h = pad * 2.0 + line_h * 1.5 + line_h * @as(f32, @floatFromInt(rows));
     const rect = snapRect(.{ .x = workspace.x + margin, .y = workspace.y + workspace.h - prefixBarHeight() - margin - panel_h, .w = panel_w, .h = panel_h });
@@ -1294,10 +1297,16 @@ fn renderPrefixWhichKey(state: *runtime.AppState, workspace: palette.Rect) void 
     var chord_buf: [32]u8 = undefined;
     const chord = keybinds.formatFirstKeybind(&chord_buf, config.prefix.keys);
     var header_buf: [96]u8 = undefined;
-    const header = std.fmt.bufPrint(&header_buf, "{s} keybinds{s}", .{
-        if (navigate) "Workspace nav" else chord,
-        if (hidden > 0) "  (table truncated)" else "",
-    }) catch chord;
+    const header = if (total_pages > 1)
+        std.fmt.bufPrint(&header_buf, "{s} keybinds  (page {d}/{d})", .{
+            if (navigate) "Workspace nav" else chord,
+            page + 1,
+            total_pages,
+        }) catch chord
+    else
+        std.fmt.bufPrint(&header_buf, "{s} keybinds", .{
+            if (navigate) "Workspace nav" else chord,
+        }) catch chord;
     const header_h = header_size * 1.25;
     const header_w = runtime.paletteUiTextPrefixWidth(header, header_size, header.len);
     queuePrefixText(state, .{ .x = rect.x + pad, .y = rect.y + pad, .w = header_w, .h = header_h }, header, paletteColor(theme.current_colors.text_muted), header_size, rect);
@@ -1309,22 +1318,22 @@ fn renderPrefixWhichKey(state: *runtime.AppState, workspace: palette.Rect) void 
     }, query, font_size, rect);
 
     const grid_y = rect.y + pad + line_h * 1.5;
-    if (shown == 0) {
+    if (match_count == 0) {
         const empty = "No keybinds match";
         queuePrefixText(state, .{ .x = rect.x + pad + cell_pad_x, .y = grid_y + (line_h - text_h) * 0.5, .w = inner_w, .h = text_h }, empty, paletteColor(theme.current_colors.text_subtle), font_size, rect);
         return;
     }
-    for (matches[0..shown], 0..) |binding_index, index| {
+    for (matches[page_start..page_end], 0..) |binding_index, local_index| {
         const binding = bindings[binding_index];
-        const col = index / rows;
-        const row = index % rows;
+        const col = local_index / rows;
+        const row = local_index % rows;
         const cell: palette.Rect = .{
             .x = rect.x + pad + @as(f32, @floatFromInt(col)) * (col_w + col_gap),
             .y = grid_y + @as(f32, @floatFromInt(row)) * line_h,
             .w = col_w,
             .h = line_h,
         };
-        const selected = index == state.prefix_help_selected;
+        const selected = (page_start + local_index) == state.prefix_help_selected;
         if (selected) {
             queuePaletteRoundedRect(state, snapRect(cell), paletteColor(theme.withAlpha(theme.accent(), 38)), theme.scaledUi(5.0));
         }
@@ -2980,6 +2989,48 @@ pub fn handlePaletteKeyDown(state: *runtime.AppState, event: *const palette.even
         if (folder_browser.handleKeyDown(state, event)) return true;
     }
     if (runtimeWizardOwnsKeys(state)) {
+        if (state.runtime_connections.wizard_step == .pair_confirm) {
+            switch (event.key) {
+                .escape => {
+                    pair_confirm_focus = .none;
+                    state.cancelRuntimeConnectionWizard();
+                    return true;
+                },
+                .tab, .left, .right => {
+                    const backwards = event.key == .left or (event.key == .tab and event.mod.shift);
+                    pair_confirm_focus = switch (pair_confirm_focus) {
+                        .none => if (backwards) .confirm else .cancel,
+                        .cancel => if (backwards) .confirm else .reject,
+                        .reject => if (backwards) .cancel else .confirm,
+                        .confirm => if (backwards) .reject else .cancel,
+                    };
+                    state.markDirty();
+                    return true;
+                },
+                .@"return", .kp_enter, .space => {
+                    switch (pair_confirm_focus) {
+                        .cancel => {
+                            pair_confirm_focus = .none;
+                            state.cancelRuntimeConnectionWizard();
+                        },
+                        .reject => {
+                            pair_confirm_focus = .none;
+                            state.runtimeConnectionWizardConnect();
+                        },
+                        .confirm => {
+                            pair_confirm_focus = .none;
+                            state.submitRuntimeConnectionWizard();
+                        },
+                        .none => {},
+                    }
+                    state.markDirty();
+                    return true;
+                },
+                else => {},
+            }
+        } else {
+            pair_confirm_focus = .none;
+        }
         if (state.runtime_connections.wizard_step == .method) switch (event.key) {
             .tab, .down, .up => {
                 state.cycleRuntimeWizardMethodFocus(event.key == .up or (event.key == .tab and event.mod.shift));
@@ -3967,6 +4018,12 @@ fn renderRuntimeWizardModal(state: *runtime.AppState, width: f32, height: f32) v
             drawActionButton(state, layout.buttons[0], "Cancel", theme.COLOR_PANEL_ALT);
             drawActionButton(state, layout.buttons[1], "Not this runtime", theme.COLOR_PANEL_ALT);
             drawActionButton(state, layout.buttons[2], "Trust and pair", theme.accent());
+            switch (pair_confirm_focus) {
+                .cancel => drawWizardFocusRing(state, layout.buttons[0]),
+                .reject => drawWizardFocusRing(state, layout.buttons[1]),
+                .confirm => drawWizardFocusRing(state, layout.buttons[2]),
+                .none => {},
+            }
         },
         .connect_setup => {
             drawWizardField(state, layout, .label, "NAME", "Team control plane");
@@ -4337,6 +4394,8 @@ fn renderRuntimeCredentialModal(state: *runtime.AppState, width: f32, height: f3
 
 const RuntimeTrustFocus = enum { none, cancel, confirm };
 var runtime_trust_focus: RuntimeTrustFocus = .none;
+const PairConfirmFocus = enum { none, cancel, reject, confirm };
+var pair_confirm_focus: PairConfirmFocus = .none;
 
 // Renders the explicit first-contact daemon identity confirmation modal.
 fn renderRuntimeTrustModal(state: *runtime.AppState, width: f32, height: f32) void {
