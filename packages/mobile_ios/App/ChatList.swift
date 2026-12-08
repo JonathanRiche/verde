@@ -468,19 +468,9 @@ struct ChatListView: View {
                 companionButton
                 moreMenu(slices: slices, paired: paired, current: current, multi: multi)
             }
-            // The column's hide button sits on the second row, so the device chip keeps its name
-            // beside search, the avatar and ⋯ in a 300-point column.
             HStack(spacing: 6) {
                 workspaceMenu(slices: slices, current: current, multi: multi)
                 Spacer(minLength: 4)
-                if let hide = actions.hideList {
-                    Button(action: hide) { Image(systemName: "sidebar.left").frame(width: 44, height: 44).contentShape(Rectangle()) }
-                        .buttonStyle(.plain)
-                        .hoverEffect()
-                        .accessibilityLabel("Hide chat list")
-                        .accessibilityIdentifier("sidebar-hide")
-                        .keyboardShortcut(KeyboardShortcut("\\", modifiers: .command))
-                }
             }
         }
         .padding(.leading, chatListInset).padding(.trailing, chatListInset - iconButtonSlack)
@@ -615,6 +605,11 @@ struct ChatListView: View {
                 Button(action: actions.manageDevices) { Label("Devices…", systemImage: "desktopcomputer") }
             }
             Button(action: actions.settings) { Label("Settings", systemImage: "gearshape") }
+            if let hide = actions.hideList {
+                Divider()
+                Button(action: hide) { Label("Hide sidebar", systemImage: "sidebar.left") }
+                    .accessibilityIdentifier("sidebar-hide-menu")
+            }
         } label: {
             Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(Rectangle())
         }
@@ -1018,12 +1013,24 @@ private struct ChatListRow: View {
 /// The content pane before anything is opened beside the list column (700 points and up).
 struct EmptyContent: View {
     @Environment(\.adaptive) private var adaptive
+    @Environment(\.openNewChat) private var openNewChat
     var body: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 12) {
             Image(systemName: "bubble.left.and.bubble.right").font(.system(size: 32)).foregroundStyle(VerdeTheme.subtle)
                 .accessibilityHidden(true)
-            Text(adaptive.slotVisible ? "Pick a chat from the list." : "Show the chat list to pick a chat.")
+            Text(adaptive.slotVisible ? "Pick a chat from the list." : "Show the sidebar to pick a chat.")
                 .font(VerdeTheme.ui(15)).foregroundStyle(VerdeTheme.muted)
+            if !adaptive.slotVisible, let openNewChat {
+                Button(action: openNewChat) {
+                    Label("New chat", systemImage: "square.and.pencil")
+                        .font(VerdeTheme.ui(15, bold: true))
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 44)
+                }
+                .buttonStyle(TonalButtonStyle(fullWidth: false))
+                .hoverEffect()
+                .accessibilityIdentifier("empty-new-chat")
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(VerdeTheme.background)

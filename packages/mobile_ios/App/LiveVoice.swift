@@ -58,6 +58,14 @@ final class LiveVoice {
     }
 
     var active: Bool { phase == .connecting || phase == .live }
+    /// The host's live-voice support flag from the core's `voice` projection (defaults true until loaded).
+    var supported: Bool { LiveVoiceClient(browse: companion.browse).view?.supported != false }
+    /// Companion targeted by the active/connecting live voice session.
+    private(set) var activeCompanionID: String?
+    /// Injectable microphone-permission request (for deterministic tests).
+    @ObservationIgnored var requestRecordPermission: @MainActor () async -> Bool = {
+        await SystemPrompts.shared.run { await AVAudioApplication.requestRecordPermission() }
+    }
     @ObservationIgnored private var starting = false
     var failure: String? { if case .failed(let message) = phase { return message }; return nil }
     /// The failure is fixed in Companion settings (no voice key, or a rejected one), not by retrying.
@@ -114,11 +122,11 @@ final class LiveVoice {
 
     /// S46: Connecting shows in the same transaction as the tap, and a stale dictation notice
     /// ("Didn't catch that") goes with it.
-    func toggle() {
+    func toggle(companionID: String? = nil) {
         if active { end(); return }
         speech.notice = nil
         connectingNow()
-        Task { await start() }
+        Task { await start(companionID: companionID) }
     }
 
     /// Shows Connecting at once; `start` then runs from that state.
@@ -128,11 +136,13 @@ final class LiveVoice {
         notice = nil
     }
 
-    func start() async {
+    func start(companionID: String? = nil) async {
         // `toggle` may already show Connecting; only a start in progress or a live call stops this one.
         guard !starting && phase != .live else { return }
         starting = true
         defer { starting = false }
+        let targetCompanionID = companionID ?? companion.active?.id
+        activeCompanionID = targetCompanionID
         // Suspended first: push-to-talk and reading aloud stop without deactivating the session on
         // the main thread, since Live takes it over.
         speech.suspended = true
@@ -151,13 +161,13 @@ final class LiveVoice {
         // The session activates on the audio queue while permission is checked and the host mints
         // the provider token; teardown hands it back on every path.
         audioToken = audioSession.begin()
-        guard await SystemPrompts.shared.run({ await AVAudioApplication.requestRecordPermission() }) else {
+        guard await requestRecordPermission() else {
             if current == generation { fail("Allow Microphone access for verde in Settings to talk live.") }
             return
         }
         guard current == generation else { return }
         do {
-            let session = try await LiveVoiceClient(browse: companion.browse).createSession(companionID: companion.active?.id)
+            let session = try await LiveVoiceClient(browse: companion.browse).createSession(companionID: targetCompanionID ?? companion.active?.id)
             guard current == generation else { return }
             try connect(session, generation: current)
         } catch LiveVoiceError.failed(let code) {
@@ -228,6 +238,7 @@ final class LiveVoice {
     private func teardown() {
         callEpoch += 1
         replyRevision += 1
+        activeCompanionID = nil
         latestRequestID = nil
         supersededRequests.removeAll()
         generation += 1
@@ -328,7 +339,7 @@ final class LiveVoice {
         socket?.cancel(with: .goingAway, reason: nil); socket = nil
         uplink.detach()
         do {
-            let session = try await LiveVoiceClient(browse: companion.browse).createSession(companionID: companion.active?.id)
+            let session = try await LiveVoiceClient(browse: companion.browse).createSession(companionID: activeCompanionID ?? companion.active?.id)
             guard next == generation else { return }
             try connect(session, generation: next)
         } catch LiveVoiceError.failed(let code) {
