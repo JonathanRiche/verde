@@ -155,8 +155,9 @@ internal fun HistoryScreen(browse: BrowseModel, manage: ManageModel, onOpenThrea
     val history = state.workspaces?.history
     val workspaces = userWorkspaces(state.workspaces?.items.orEmpty())
     val labels = workspaceLabels(workspaces)
-    var query by remember { mutableStateOf("") }
-    var filter by remember { mutableStateOf<String?>(null) }
+    // Kept across a fold or rotation (the activity is recreated).
+    var query by rememberSaveable { mutableStateOf("") }
+    var filter by rememberSaveable { mutableStateOf<String?>(null) }
     // What the core's history currently reflects; a leftover search from an earlier visit resets.
     var applied by remember { mutableStateOf((history?.query ?: "") to null as String?) }
     LaunchedEffect(query, filter, state.hostId) {

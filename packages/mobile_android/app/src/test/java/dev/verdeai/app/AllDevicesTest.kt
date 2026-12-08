@@ -1,0 +1,355 @@
+package dev.verdeai.app
+
+import android.os.Looper
+import androidx.activity.OnBackPressedDispatcher
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.requiredWidth
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.StateRestorationTester
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import dev.verdeai.core.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+
+/**
+ * The one chat list across devices: All devices by default with two paired hosts, same-named
+ * workspaces kept apart, a row opening on its own host, Back to the unchanged list, and each host
+ * loading or failing on its own. The rules run as pure functions and through the real [VerdeApp].
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], qualifiers = "w411dp-h1500dp")
+class AllDevicesTest {
+    @get:Rule val compose = createComposeRule()
+    private val models = ViewModelStore()
+    private val store = Store()
+    private val cacheStore = Store()
+    private val cache = ViewCache(cacheStore)
+    private val cores = ConcurrentHashMap<String, FakeCore>()
+    private val modes = ConcurrentHashMap<String, Mode>()
+    private lateinit var hosts: HostsModel
+    private lateinit var browse: BrowseModel
+    private lateinit var back: OnBackPressedDispatcher
+
+    private enum class Mode { Ok, Slow, Offline }
+
+    @Before fun clearPrefs() {
+        RuntimeEnvironment.getApplication().getSharedPreferences("verde-chat-list", 0).edit().clear().commit()
+    }
+
+    @After fun cleanup() {
+        compose.runOnUiThread { models.clear() }
+        await { cores.values.all { it.freed } }
+    }
+
+    private fun await(condition: () -> Boolean) = compose.waitUntil(5000) { shadowOf(Looper.getMainLooper()).idle(); condition() }
+    private fun exists(matcher: SemanticsMatcher) = compose.onAllNodes(matcher, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+    private fun rowTag(host: String, ws: String, thread: String) = "list-row-$host/$ws/$thread"
+    private fun row(host: String, thread: String) = hasTestTag(rowTag(host, WS_VERDE, thread)) or hasTestTag(rowTag(host, WS_RICHE, thread))
+
+    private fun createModels(saved: List<SavedHost> = listOf(LIGHTNING, SLS)) {
+        store.values[HostsModel.CATALOG_KEY] = CoreJson.encodeToString(HostCatalog(saved, saved.first().id))
+        compose.runOnUiThread {
+            val provider = ViewModelProvider(models, object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T = when (modelClass) {
+                    HostsModel::class.java -> HostsModel(store, FakeSignals(), cache) { host ->
+                        val fake = FakeCore(host, modes[host.id] ?: Mode.Ok).also { cores[host.id] = it }
+                        CoreHost.create(Config(1, host.id, host.label, null, null, 1, "", 0uL), EffectExecutor(store, host.id), fake)
+                    }
+                    else -> BrowseModel(hosts, cache, FakeSignals(), wallClock = { NOW }, saveIntervalMs = 0)
+                } as T
+            })
+            hosts = provider[HostsModel::class.java]
+            browse = provider[BrowseModel::class.java]
+        }
+    }
+
+    private fun launch(saved: List<SavedHost> = listOf(LIGHTNING, SLS)) {
+        createModels(saved)
+        compose.setContent {
+            back = LocalOnBackPressedDispatcherOwner.current!!.onBackPressedDispatcher
+            VerdeApp(hosts, browse, UiClock(now = { NOW }, ticking = false), cache = cache)
+        }
+        await { !hosts.state.value.loading }
+    }
+
+    // ---- Pure rules ----
+
+    private fun device(id: String, label: String, items: List<Workspace>, synced: Boolean = true, cachedAt: Long? = null) =
+        DeviceProjection(id, label, HostRow(SavedHost(id, label), hostView(id, label, "ready")),
+            WorkspacesView(items, false, false, null, HistoryView("", emptyList(), null, false, null)), null, cachedAt, synced)
+
+    @Test fun sameNamedWorkspacesStaySeparateAndRowsKeepTheirDevice() {
+        val state = DevicesState(listOf(device("lightning", "Lightning", LIGHTNING_DATA), device("sls", "SLS", SLS_DATA)), loaded = true)
+        val all = mergedSections(state, ListFilter(), emptySet())
+        // Both "verde" workspaces (even with the same id) give their own rows, never deduplicated.
+        assertEquals(setOf("lightning/$WS_VERDE/l1", "lightning/$WS_VERDE/l2", "sls/$WS_VERDE/s1", "sls/$WS_RICHE/s2"), all.all.map { it.key }.toSet())
+        assertEquals(listOf("l1"), all.needs.map { it.threadId })
+        assertEquals(listOf("s1"), all.running.map { it.threadId })
+        // The filter stores {host, workspace}, and its label names the device.
+        val sls = ListFilter(wsHost = "sls", wsId = WS_VERDE)
+        assertEquals(listOf("s1"), mergedSections(state, sls, emptySet()).all.map { it.threadId })
+        assertEquals("verde · SLS", workspaceFilterLabel(state, sls))
+        assertEquals(listOf("l1", "l2"), mergedSections(state, ListFilter(wsHost = "lightning", wsId = WS_VERDE), emptySet()).all.map { it.threadId })
+        // The workspace menu groups each device's own workspaces.
+        assertEquals(listOf(WS_VERDE, WS_RICHE), menuWorkspaces(state.devices[1], open = true).map { it.first.workspace_id }.sorted().reversed())
+    }
+
+    @Test fun aRemovedDeviceResetsTheFilterAndOneDeviceNeedsNoDeviceFilter() {
+        val both = listOf(device("lightning", "Lightning", LIGHTNING_DATA), device("sls", "SLS", SLS_DATA))
+        val chosen = ListFilter(device = "sls", wsHost = "sls", wsId = WS_RICHE)
+        assertEquals(chosen, effectiveFilter(chosen, both))
+        // SLS removed: back to All.
+        assertEquals(ListFilter(), effectiveFilter(chosen, both.take(1)))
+        // A workspace its device no longer has resets too.
+        assertEquals(ListFilter(device = "sls"), effectiveFilter(chosen, listOf(both[0], device("sls", "SLS", SLS_DATA.take(1)))))
+    }
+
+    @Test fun eachDeviceHasItsOwnStatus() {
+        val ok = device("lightning", "Lightning", LIGHTNING_DATA)
+        val cold = DeviceProjection("sls", "SLS", HostRow(SavedHost("sls", "SLS"), hostView("sls", "SLS", "connecting")))
+        val cached = device("sls", "SLS", SLS_DATA, synced = false, cachedAt = NOW - 60_000)
+        val offline = cached.copy(row = HostRow(SavedHost("sls", "SLS"), hostView("sls", "SLS", "disabled", connection = "offline", notice = true)))
+        assertEquals(DeviceStatus.Online, deviceStatus(ok, true))
+        assertEquals(DeviceStatus.Loading, deviceStatus(cold, true))
+        assertEquals(DeviceStatus.Updating, deviceStatus(cached, true))
+        assertEquals(DeviceStatus.Offline, deviceStatus(offline, true))
+        // An offline device's cached rows still show, marked stale; the other device's don't.
+        val rows = mergedSections(DevicesState(listOf(ok, offline), loaded = true), ListFilter(), emptySet()).all
+        assertTrue(rows.filter { it.hostId == "sls" }.all { it.stale } && rows.any { it.hostId == "sls" })
+        assertTrue(rows.filter { it.hostId == "lightning" }.none { it.stale })
+    }
+
+    // ---- The real shell ----
+
+    @Test fun twoPairedDevicesDefaultToAllDevicesAndMergeTheirChats() {
+        launch()
+        await { exists(row("lightning", "l1")) && exists(row("sls", "s1")) }
+        compose.onNodeWithTag(DEVICE_CHIP).assertExists().assertContentDescriptionEquals("Device filter: All devices")
+        compose.onNodeWithTag(WORKSPACE_CHIP).assertContentDescriptionEquals("Workspace filter: All workspaces")
+        // Each row names its workspace and device.
+        compose.onNode(hasTestTag(rowTag("sls", WS_VERDE, "s1"))).assert(hasContentDescription("verde", substring = true))
+            .assert(hasContentDescription("SLS", substring = true))
+        // No bottom bar, drawer or top-bar host pill.
+        assertFalse(exists(hasContentDescription("Open workspace drawer")))
+        assertFalse(exists(hasTestTag("bottom-tab-Home")))
+    }
+
+    @Test fun oneDeviceHidesTheDeviceChip() {
+        launch(listOf(LIGHTNING))
+        await { exists(row("lightning", "l1")) }
+        compose.onNodeWithTag(DEVICE_CHIP).assertDoesNotExist()
+        compose.onNodeWithTag(WORKSPACE_CHIP).assertExists()
+    }
+
+    @Test fun aRowOpensOnItsOwnHostAndBackReturnsToTheSameList() {
+        launch()
+        await { exists(row("sls", "s1")) }
+        // Choose Lightning's verde, then go back to All, so the filter is something to keep.
+        compose.onNodeWithTag(DEVICE_CHIP).performClick()
+        compose.onNodeWithText("All connected devices").assertExists()
+        compose.onNodeWithText("Pair a device…").assertExists()
+        compose.onNodeWithText("Manage devices…").performClick()
+        await { exists(hasText("Devices")) }
+        pressBack()
+        await { exists(hasTestTag(CHAT_LIST)) }
+        assertEquals("lightning", hosts.state.value.active)
+        compose.onNode(hasTestTag(rowTag("sls", WS_VERDE, "s1"))).performClick()
+        // The chat talks to SLS's core, not Lightning's.
+        await { hosts.state.value.active == "sls" && cores.getValue("sls").focused.contains("s1") }
+        assertFalse(cores.getValue("lightning").focused.contains("s1"))
+        await { exists(hasText("verde · SLS", substring = true)) } // the chat header's "workspace · Device"
+        pressBack()
+        await { exists(hasTestTag(CHAT_LIST)) }
+        // Same merged list and filter; nothing flashed away.
+        assertTrue(exists(row("lightning", "l1")) && exists(row("sls", "s1")))
+        compose.onNodeWithTag(DEVICE_CHIP).assertContentDescriptionEquals("Device filter: All devices")
+        // The list is the root: one more Back leaves the app (nothing left to intercept it).
+        assertFalse(back.hasEnabledCallbacks())
+    }
+
+    @Test fun sameNamedWorkspaceFilterPicksTheRightDevice() {
+        launch()
+        await { exists(row("sls", "s1")) && exists(row("lightning", "l1")) }
+        compose.onNodeWithTag(WORKSPACE_CHIP).performClick()
+        compose.onNodeWithTag("ws-option-sls-$WS_VERDE").performClick()
+        await { !exists(row("lightning", "l1")) }
+        compose.onNodeWithTag(WORKSPACE_CHIP).assertContentDescriptionEquals("Workspace filter: verde · SLS")
+        assertTrue(exists(row("sls", "s1")))
+        assertFalse(exists(row("sls", "s2")))
+        // Workspace shortcuts and the scoped New chat name the device.
+        compose.onNodeWithText("Changes", useUnmergedTree = true).assertExists()
+        compose.onNodeWithText("New chat in verde · SLS", useUnmergedTree = true).assertExists()
+        compose.onNodeWithTag(WORKSPACE_CHIP).performClick()
+        compose.onNodeWithTag("ws-option-lightning-$WS_VERDE").performClick()
+        await { exists(row("lightning", "l1")) && !exists(row("sls", "s1")) }
+        compose.onNodeWithTag(WORKSPACE_CHIP).assertContentDescriptionEquals("Workspace filter: verde · Lightning")
+    }
+
+    @Test fun aSlowDeviceLoadsOnItsOwnWhileTheOtherRenders() {
+        modes["sls"] = Mode.Slow
+        launch()
+        await { exists(row("lightning", "l1")) }
+        compose.onNodeWithTag(deviceLineTag("sls")).assert(hasContentDescription("Loading SLS…", substring = true) or hasText("Loading SLS…", substring = true))
+        compose.onNodeWithTag(deviceLineTag("lightning")).assertDoesNotExist()
+        assertFalse(exists(row("sls", "s1")))
+    }
+
+    @Test fun anOfflineDeviceShowsItsCachedRowsAndRetriesAlone() {
+        modes["sls"] = Mode.Offline
+        runBlocking {
+            assertTrue(cache.save("sls", CachedViews(saved_at_ms = NOW - 60_000, home = HomeView(emptyList(), false, false, emptyList(), null),
+                workspaces = WorkspacesView(SLS_DATA, false, false, null, HistoryView("", emptyList(), null, false, null)))))
+        }
+        launch()
+        await { exists(row("lightning", "l1")) && exists(row("sls", "s1")) }
+        compose.onNode(hasTestTag(rowTag("sls", WS_VERDE, "s1"))).assert(hasContentDescription("offline", substring = true))
+        compose.onNode(hasTestTag(rowTag("lightning", WS_VERDE, "l1"))).assert(!hasContentDescription("offline", substring = true))
+        compose.onNodeWithTag(deviceLineTag("sls"), useUnmergedTree = true).assertExists()
+        compose.onNodeWithText("SLS offline · showing cached", useUnmergedTree = true).assertExists()
+        val before = cores.getValue("lightning").events.count { it is EventRetryConnection }
+        compose.onNodeWithContentDescription("Retry SLS").performClick()
+        await { cores.getValue("sls").events.any { it is EventRetryConnection } }
+        assertEquals(before, cores.getValue("lightning").events.count { it is EventRetryConnection })
+    }
+
+    /** A fold recreates the activity at another width: the filter and the open chat come back. */
+    @Test @Config(qualifiers = "w1200dp-h900dp") fun foldKeepsTheFilterAndTheOpenChat() {
+        createModels()
+        var width by mutableIntStateOf(400)
+        val tester = StateRestorationTester(compose)
+        tester.setContent {
+            back = LocalOnBackPressedDispatcherOwner.current!!.onBackPressedDispatcher
+            Box(Modifier.requiredWidth(width.dp)) { VerdeApp(hosts, browse, UiClock(now = { NOW }, ticking = false), cache = cache) }
+        }
+        await { exists(row("sls", "s2")) }
+        compose.onNodeWithTag(WORKSPACE_CHIP).performClick()
+        compose.onNodeWithTag("ws-option-sls-$WS_RICHE").performClick()
+        await { !exists(row("lightning", "l1")) }
+        compose.onNode(hasTestTag(rowTag("sls", WS_RICHE, "s2"))).performClick()
+        await { cores.getValue("sls").focused.contains("s2") }
+        compose.onNodeWithContentDescription("Back").assertExists()
+
+        // Unfold: list beside the chat, same filter and chat; no ‹ for the first detail.
+        width = 750
+        tester.emulateSavedInstanceStateRestore()
+        await { exists(hasTestTag(SHELL_SIDEBAR)) }
+        compose.onNodeWithTag(WORKSPACE_CHIP).assertContentDescriptionEquals("Workspace filter: richetech · SLS")
+        assertTrue(exists(hasText("Richetech manual checks")))
+        compose.onNodeWithContentDescription("Back").assertDoesNotExist()
+
+        // Fold again: the chat on top, Back to the same filtered list.
+        width = 400
+        tester.emulateSavedInstanceStateRestore()
+        await { !exists(hasTestTag(SHELL_SIDEBAR)) }
+        compose.onNodeWithContentDescription("Back").assertExists().performClick()
+        await { exists(hasTestTag(CHAT_LIST)) }
+        compose.onNodeWithTag(WORKSPACE_CHIP).assertContentDescriptionEquals("Workspace filter: richetech · SLS")
+    }
+
+    private fun pressBack() {
+        compose.runOnUiThread { back.onBackPressed() }
+        compose.waitForIdle()
+    }
+
+    private class FakeSignals : AppSignals {
+        override val foreground = MutableStateFlow(true)
+        override val network = MutableStateFlow(NetworkState(true, "net-1"))
+    }
+
+    private class Store : SecureStore {
+        val values = ConcurrentHashMap<String, String>()
+        override suspend fun get(key: String): String? = values[key]
+        override suspend fun put(key: String, value: String) { values[key] = value }
+        override suspend fun delete(key: String) { values.remove(key) }
+    }
+
+    /** One host: syncs after a timer (Ok), never (Slow), or stays offline with a raised notice (Offline). */
+    private class FakeCore(val saved: SavedHost, val mode: Mode) : CoreBridge {
+        val events = CopyOnWriteArrayList<Event>()
+        val focused get() = events.filterIsInstance<EventFocus>().mapNotNull { it.thread_id }
+        @Volatile var freed = false
+        @Volatile private var row = hostView(saved.id, saved.label, "idle").copy(lifecycle = Lifecycle.background, sync_state = "empty")
+        @Volatile private var synced = false
+        private var sequence = 0
+        private val data = if (saved.id == "sls") SLS_DATA else LIGHTNING_DATA
+        override fun create(config: ByteArray) = 1L
+        override fun handle(host: Long, event: ByteArray): ByteArray {
+            val decoded = CoreJson.decodeFromString<Event>(event.decodeToString())
+            events.add(decoded)
+            val effects = mutableListOf<Effect>()
+            when (decoded) {
+                is EventForeground -> {
+                    row = row.copy(lifecycle = Lifecycle.foreground)
+                    when (mode) {
+                        Mode.Ok -> if (row.phase != "ready") { row = row.copy(phase = "connecting", sync_state = "loading"); effects.add(EffectSetTimer("t${sequence++}", "1", "sync", 10, "test")) }
+                        Mode.Slow -> row = row.copy(phase = "connecting", sync_state = "loading")
+                        Mode.Offline -> row = row.copy(phase = "disabled", connection = "offline", connection_notice = true)
+                    }
+                }
+                is EventTimerFired -> if (decoded.timer_id == "sync") { synced = true; row = row.copy(phase = "ready", sync_state = "ready") }
+                else -> Unit
+            }
+            effects.add(EffectStateChanged("s${sequence++}", "1", "1", listOf("hosts", "home", "workspaces")))
+            return CoreJson.encodeToString(EffectBatch(1, "1", effects)).encodeToByteArray()
+        }
+        override fun query(host: Long, selector: String): ByteArray = when (selector) {
+            "home" -> CoreJson.encodeToString(HomeQuery(1, "1", HomeView(emptyList(), !synced, false, emptyList(), null), null))
+            "workspaces" -> CoreJson.encodeToString(WorkspacesQuery(1, "1", WorkspacesView(if (synced) data else emptyList(), !synced, false, null,
+                HistoryView("", emptyList(), null, false, null)), null))
+            "attention" -> CoreJson.encodeToString(AttentionQuery(1, "1", null, null))
+            else -> CoreJson.encodeToString(HostsQuery(1, "1", HostsView(listOf(row), emptyList()), null))
+        }.encodeToByteArray()
+        override fun free(host: Long) { freed = true }
+    }
+
+    private companion object {
+        const val NOW = 1_700_000_100_000L
+        const val WS_VERDE = "verde"
+        const val WS_RICHE = "riche"
+        val LIGHTNING = SavedHost("lightning", "Lightning")
+        val SLS = SavedHost("sls", "SLS")
+
+        fun hostView(id: String, label: String, phase: String, connection: String = "ready", notice: Boolean = false) =
+            HostView(id, label, null, null, null, phase, Lifecycle.foreground, "paired", if (phase == "ready") "ready" else "loading",
+                emptyList(), emptyList(), null, null, false, null, connection = connection, connection_notice = notice)
+
+        fun thread(ws: String, id: String, title: String, at: Long, state: String? = null, status: String = "idle") =
+            ThreadSummary(ws, id, title, "codex", null, null, open = true, archived = false, last_activity_at_ms = at, status = status,
+                history_bucket = "Today", state = state)
+
+        fun workspace(id: String, label: String, path: String, threads: List<ThreadSummary>) =
+            Workspace(id, label, path, open = true, panes = emptyList(), threads = threads)
+
+        // The same workspace id and name on both machines: still two workspaces.
+        val LIGHTNING_DATA = listOf(workspace(WS_VERDE, "verde", "/home/u/verde", listOf(
+            thread(WS_VERDE, "l1", "Fix stuck mobile steers", NOW - 120_000, state = "needs_you", status = "waiting_approval"),
+            thread(WS_VERDE, "l2", "Headless bug triage", NOW - 3_600_000))))
+        val SLS_DATA = listOf(
+            workspace(WS_VERDE, "verde", "/srv/verde", listOf(thread(WS_VERDE, "s1", "Two-machine E2E test", NOW - 60_000, state = "running", status = "working"))),
+            workspace(WS_RICHE, "richetech", "/srv/richetech", listOf(thread(WS_RICHE, "s2", "Richetech manual checks", NOW - 7_200_000))))
+    }
+}

@@ -14,8 +14,10 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.material.icons.filled.Menu
-import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.foundation.clickable
+import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.platform.testTag
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import androidx.compose.ui.focus.focusRequester
@@ -80,28 +82,20 @@ internal object Routes {
 /** One companion's full screen, over wherever you are (Back returns there); repeat opens don't stack. */
 internal fun androidx.navigation.NavController.openCompanion(id: String) = navigate(Routes.companion(id)) { launchSingleTop = true }
 
-private val TABS = listOf(Routes.COMPANIONS, Routes.HOME, Routes.WORKSPACES, Routes.HOSTS)
-
 /**
- * K: the drawer footer destination a screen belongs to, so the footer always marks where you are:
- * Settings for settings, Workspaces for anything inside a workspace (chats, terminals, files,
- * changes), Home for history and new chat.
+ * Whether a detail screen shows its ‹ Back: always on one-pane windows; beside the list only when the
+ * detail stack is deeper than one entry (the list itself is the way back from the first one). Null
+ * outside the shell, where each screen decides.
  */
-internal fun footerTab(route: String?): String = when {
-    route == null -> ""
-    // One rule on both platforms: the current screen's type, never where it was opened from.
-    route == Routes.HOME || route == ManageRoutes.HISTORY || route == ManageRoutes.NEW_CHAT || route == ManageRoutes.NEW_CHAT_IN -> Routes.HOME
-    route == Routes.HOSTS -> Routes.HOSTS
-    route == Routes.COMPANIONS || route == Routes.COMPANION -> Routes.COMPANIONS
-    route == Routes.SECURITY || route.startsWith("settings/") -> Routes.SECURITY
-    // Workspaces, a workspace, its chats, terminals, files, changes, patches and file viewers.
-    else -> Routes.WORKSPACES
-}
+internal val LocalBackVisible = staticCompositionLocalOf<Boolean?> { null }
 
-/** App shell: workspace drawer over one NavHost. Every browse screen reads only the selected host's core. */
+/** "workspace · Device" for a chat header, from the device that owns the open route. */
+internal val LocalChatContext = staticCompositionLocalOf<(String) -> String?> { { null } }
+
+/** App shell: one chat list over every paired device, and one NavHost for what it opens. */
 @Composable
 internal fun VerdeApp(hosts: HostsModel, browse: BrowseModel, clock: UiClock = remember { UiClock() },
-    lock: AppLockControls? = null, push: PushControls? = null) {
+    lock: AppLockControls? = null, push: PushControls? = null, cache: ViewCache? = null) {
     val hostsState by hosts.state.collectAsState()
     val gitBinding: GitChangesBinding = viewModel(factory = viewModelFactory { initializer { GitChangesBinding(hosts, browse.state) } })
     val gitClient by gitBinding.client.collectAsState()
@@ -109,7 +103,7 @@ internal fun VerdeApp(hosts: HostsModel, browse: BrowseModel, clock: UiClock = r
         AppearanceSystemBars()
         CompositionLocalProvider(LocalUiClock provides clock, LocalAppLockControls provides lock, LocalGitChangesClient provides gitClient,
             LocalPushControls provides push, LocalModalLayers provides remember { ModalLayers() }) {
-            val app = @Composable { if (hostsState.loading) HostsScreen(hosts) else AdaptiveWindow { Shell(hosts, browse, hostsState) } }
+            val app = @Composable { if (hostsState.loading) HostsScreen(hosts) else AdaptiveWindow { Shell(hosts, browse, hostsState, cache) } }
             if (lock != null) AppLockGate(lock.model, lock.auth, app) else app()
         }
     }
@@ -117,33 +111,67 @@ internal fun VerdeApp(hosts: HostsModel, browse: BrowseModel, clock: UiClock = r
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState) {
+private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState, cache: ViewCache?) {
     val nav = rememberNavController()
-    val start = remember { if (hostsState.active != null) Routes.HOME else Routes.HOSTS }
     val entry by nav.currentBackStackEntryAsState()
     val route = entry?.destination?.route
     val pairing = hostsState.pairing != null && route == Routes.HOSTS
-    // Terminals keep the full height and their own back bar.
-    val immersive = route == Routes.TERMINAL || route == Routes.NEW_TERMINAL
-    // Highlight only actual root destinations; detail routes select their own row.
-    val currentTab = footerTab(route)
-    val drawer = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val browseState by browse.state.collectAsState()
     val manage: ManageModel = viewModel(key = "manage", factory = viewModelFactory { initializer { ManageModel(hosts, browse.state) } })
-    val manageState by manage.state.collectAsState()
     val companion: CompanionModel = viewModel(key = "companion", factory = viewModelFactory { initializer { CompanionModel(hosts, browse.state) } })
-    var threadAction by remember { mutableStateOf<Pair<ThreadSummary, String>?>(null) }
-    fun open(route: String, tab: Boolean = false) {
-        // F4: a drawer jump goes on top of Home, never on a tab visited long before, so Back from
-        // the chat it opened lands on Home (the navigation path), not a stale Settings or Hosts.
-        if (tab) nav.tab(route) else nav.navigate(route) {
+    // The one list: every paired device's own projection, read from its own core.
+    val devicesModel: AllDevicesModel = viewModel(key = "all-devices", factory = viewModelFactory { initializer { AllDevicesModel(hosts, cache) } })
+    val devicesRaw by devicesModel.state.collectAsState()
+    val devices = devicesRaw.copy(networkAvailable = browseState.networkAvailable)
+    val context = LocalContext.current
+    // Filters aren't navigation: they survive Back, folds and restarts; a removed device resets to All.
+    var savedFilter by rememberSaveable(stateSaver = ListFilterSaver) { mutableStateOf(ListFilterPrefs.load(context)) }
+    val filter = if (devices.loaded) effectiveFilter(savedFilter, devices.devices) else savedFilter
+    LaunchedEffect(filter, devices.loaded) { if (devices.loaded && filter != savedFilter) savedFilter = filter }
+    LaunchedEffect(savedFilter) { ListFilterPrefs.save(context, savedFilter) }
+    // One saved scroll position and search for the list, whichever pane shows it.
+    val listScroll = rememberSaveable(saver = androidx.compose.foundation.lazy.LazyListState.Saver) { androidx.compose.foundation.lazy.LazyListState() }
+    var listQuery by rememberSaveable { mutableStateOf("") }
+    var listSearching by rememberSaveable { mutableStateOf(false) }
+    // "Which device?" for New chat/workspace/terminal under All devices, and Pair a device.
+    var devicePick by remember { mutableStateOf<Pair<String, (String) -> Unit>?>(null) }
+    var addingDevice by rememberSaveable { mutableStateOf(false) }
+    // The device every open route belongs to. A switch made elsewhere never leaves another device's route open.
+    var contentHost by rememberSaveable { mutableStateOf(hostsState.active) }
+    fun open(route: String, host: String? = hosts.state.value.active) {
+        contentHost = host
+        // The list is the root: a jump from it replaces what was open, so Back returns to the list.
+        nav.navigate(route) {
             popUpTo(nav.graph.findStartDestination().id) { saveState = false }
             launchSingleTop = true
         }
-        scope.launch { drawer.close() }
     }
-    // D-14: a notification opens its thread once its host is the selected one.
+    fun openOn(host: String, route: String) {
+        val now = hosts.state.value
+        if (now.active == host && now.pairing == null) open(route, host) else hosts.select(host) { open(route, host) }
+    }
+    LaunchedEffect(hostsState.active) {
+        val active = hostsState.active
+        if (contentHost != active && nav.currentDestination?.route !in setOf(Routes.HOME, Routes.HOSTS, Routes.SECURITY))
+            nav.popBackStack(Routes.HOME, inclusive = false)
+        contentHost = active
+    }
+    // Saved as ids, so an open Rename/Close dialog survives a fold.
+    var threadActionKey by rememberSaveable { mutableStateOf<List<String>?>(null) }
+    var threadActionThread by remember { mutableStateOf<ThreadSummary?>(null) }
+    val threadAction: Pair<ThreadSummary, String>? = threadActionKey?.let { key ->
+        val (ws, th, action) = key
+        (threadActionThread?.takeIf { it.workspace_id == ws && it.thread_id == th }
+            ?: browseState.workspaces?.items?.find { it.workspace_id == ws }?.threads?.find { it.thread_id == th })?.let { it to action }
+    }
+    fun setThreadAction(value: Pair<ThreadSummary, String>?) {
+        threadActionThread = value?.first
+        threadActionKey = value?.let { arrayListOf(it.first.workspace_id, it.first.thread_id, it.second) }
+    }
+    var actionHost by rememberSaveable { mutableStateOf(browseState.hostId) }
+    LaunchedEffect(browseState.hostId) { if (actionHost != browseState.hostId) { setThreadAction(null); actionHost = browseState.hostId } }
+    // D-14: a notification opens its thread once its host is the selected one, like a list row.
     LocalPushControls.current?.let { push ->
         val link by push.links.collectAsState()
         LaunchedEffect(link, hostsState.active) {
@@ -153,19 +181,11 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             // subcomposition) has set its graph; navigating then throws.
             nav.currentBackStackEntryFlow.first()
             push.consumeLink(target)
-            nav.navigate(notificationRoute(target)) { launchSingleTop = true }
-            drawer.close()
+            open(notificationRoute(target), target.hostId)
         }
         PushOptInPrompt(hostsState)
     }
-    // Sidebar scope: null is All Workspaces. It filters the drawer only and resets per host.
-    var workspaceScope by rememberSaveable(browseState.hostId) { mutableStateOf<String?>(null) }
-    LaunchedEffect(browseState.hostId) { threadAction = null }
-    LaunchedEffect(browseState.workspaces?.items?.map { it.workspace_id }) {
-        val ids = browseState.workspaces?.items?.map { it.workspace_id } ?: return@LaunchedEffect
-        if (workspaceScope != null && workspaceScope !in ids) workspaceScope = null
-    }
-    // Machine Companion: a draggable bubble over every main screen, opening a sheet.
+    // Machine Companion: one entry (the avatar), a sheet below 1000dp and a third pane from 1000dp.
     CompanionVisibility(companion)
     val companionState by companion.state.collectAsState()
     // Reset per host; survives rotation.
@@ -175,25 +195,18 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     // The user's choice, kept while the window narrows and widens again.
     var sidebarCollapsed by rememberSaveable { mutableStateOf(false) }
     var agentsPanelVisible by remember { mutableStateOf(false) }
-    // The Companions row (drawer and sidebar) shows whenever its pref is on, even before the list
-    // loads, and opens the companion sheet (which then explains loading or an outdated host).
-    val shortcutsOn = LocalAppearanceSettings.current?.companionShortcuts ?: true
-    val shortcutShown = companionShortcutVisible(shortcutsOn, browseState.hostId != null && !pairing)
-    val panes = shellPanes(tier, sidebarCollapsed || agentsPanelVisible, companionOpen && (companionState.available || shortcutShown), pairing,
-        LocalWindowWidthDp.current)
-    // The modal drawer is unused while docked; a saved open state must not scrim the new layout.
-    LaunchedEffect(tier.docked) { if (tier.docked) drawer.snapTo(DrawerValue.Closed) }
+    val avatarUp = browseState.hostId != null && !pairing
+    val panes = shellPanes(tier, sidebarCollapsed || agentsPanelVisible, companionOpen && avatarUp, pairing, LocalWindowWidthDp.current)
     val companionNow = companionSnapshot(companionState, browseState)
     val companionActive = companionNow.active
     val onCompanionThread = route == Routes.THREAD && companionActive != null && companionActive.thread_id.isNotEmpty() &&
         entry?.arguments?.getString("thread") == companionActive.thread_id && entry?.arguments?.getString("ws") == companionActive.workspace_id
-    val drawerOpen = drawer.isOpen || drawer.targetValue == DrawerValue.Open
     val bubbleContext = LocalContext.current
     val bubblePrefs = remember(bubbleContext) { BubblePrefs.of(bubbleContext) }
     // A sheet covers what it opens; a pane has it open beside it.
-    fun leaveCompanion(route: String, tab: Boolean = false) {
+    fun leaveCompanion(route: String) {
         if (panes.moss == MossPlacement.Sheet) companionOpen = false
-        open(route, tab)
+        open(route)
     }
     // Companion voice: one recognizer/TTS for the activity, and the companion chat's model shared
     // by the bubble's hold-to-talk and the sheet.
@@ -267,7 +280,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     val talkLevel by voice.level.collectAsState()
     val talkSpeaking by voice.speaking.collectAsState()
     val talkError by voice.error.collectAsState()
-    // Companion conversations stay behind the bubble: chat lists leave them out.
+    // Companion conversations stay behind the companion: chat lists leave them out.
     val companionThreads = remember(companionState.companions) { companionThreadIds(companionState.companions) }
     // Live's call bar stays up until the call is ended (or a failed one closed), floating over the
     // top of every screen. Dialogs, sheets (the companion's too) and menus are windows over all that:
@@ -301,23 +314,13 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     CompositionLocalProvider(LocalLiveBar provides liveBar.takeIf { callUp }) {
     threadAction?.let { (thread, action) ->
         key(browseState.hostId, thread.workspace_id, thread.thread_id, action) {
-            ThreadActionDialog(thread, action, manage, onDismiss = { threadAction = null }, onClosed = {
-                threadAction = null
+            ThreadActionDialog(thread, action, manage, onDismiss = { setThreadAction(null) }, onClosed = {
+                setThreadAction(null)
                 if (entry?.arguments?.getString("thread") == thread.thread_id &&
-                    entry?.arguments?.getString("ws") == thread.workspace_id) open(Routes.HOME, tab = true)
+                    entry?.arguments?.getString("ws") == thread.workspace_id) nav.popBackStack(Routes.HOME, inclusive = false)
             })
         }
     }
-    // The Companions row (drawer and sidebar) and Home's first-companion card; the pref hides both,
-    // the bubble and the sheet's own New companion stay.
-    val companionShortcut = if (!shortcutShown) null else CompanionShortcut(
-        count = companionState.companions.orEmpty().size, needsYou = companionNow.pulse.needsYou,
-        avatar = companionActive?.avatar ?: AvatarSpec(),
-        onOpen = {
-            // R2.3: the row opens the Companions tab (its cards, or the create card when there are none).
-            if (!companionState.available) companion.refresh()
-            open(Routes.COMPANIONS, tab = true)
-        }, status = companionsStatus(companionState.view))
     // "started by <Name>" / "↩ Back to <Name>": chats the active companion's crew opened.
     val originCrew = companionState.view?.crew?.links.orEmpty()
     val originIndex by companion.crewIndex.collectAsState()
@@ -327,7 +330,8 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         // The crew index knows every companion's chats; older hosts only the active one's crew.
         val starter = companionStartedChat(originIndex, ws, thread)?.let { id -> companionState.companions?.firstOrNull { it.id == id } }
             ?: companionActive?.takeIf { it.thread_id != thread && startedByCompanion(originCrew, ws, thread) }
-        starter?.let { a -> CompanionOrigin(a.displayName, a.avatar) { nav.navigate(Routes.companion(a.id)) } }
+        // Single top: going back and forth between a crew chat and its companion never stacks copies.
+        starter?.let { a -> CompanionOrigin(a.displayName, a.avatar) { nav.openCompanion(a.id) } }
     }
     val companionDirectory = remember(companionState.companions) {
         val list = companionState.companions.orEmpty()
@@ -336,9 +340,9 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     val askedMap by companion.asked.collectAsState()
     val companionAskedChips: (String, String) -> List<CompanionOrigin> = { ws, thread ->
         askedFrom(askedMap, originIndex?.last_asked, ws, thread).mapNotNull { id -> companionState.companions?.firstOrNull { it.id == id } }
-            .map { c -> CompanionOrigin(c.displayName, c.avatar) { nav.navigate(Routes.companion(c.id)) } }
+            .map { c -> CompanionOrigin(c.displayName, c.avatar) { nav.openCompanion(c.id) } }
     }
-    // Sheets the Companions tab and the companion screen open over the shell.
+    // Sheets the companion screen opens over the shell.
     var companionEditing by rememberSaveable { mutableStateOf(false) }
     var companionCreating by rememberSaveable { mutableStateOf(false) }
     var companionRoutines by rememberSaveable { mutableStateOf(false) }
@@ -353,35 +357,12 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             onRetry = companion::refresh)
     }
     val companionScreen: @Composable (String) -> Unit = { id ->
-        // One companion at a time: the full screen replaces the Moss pane or sheet (not a second copy beside it).
+        // One companion at a time: the full screen replaces the companion pane or sheet (not a second copy beside it).
         LaunchedEffect(id) { companionOpen = false }
         CompanionScreen(id, companion, browseState, companionNow, companionTranscript, voice, onBack = { nav.popBackStack() },
             onOpenChat = { ws, chat -> nav.navigate(Routes.thread(ws, chat)) },
             onCitation = { ws, citation -> nav.navigate(Routes.file(ws, citation)) },
             onEdit = { companionEditing = true }, onRoutines = { companionRoutines = true })
-    }
-    val workspaceDrawer: @Composable (Boolean, Boolean, () -> Unit, (@Composable () -> Unit)?) -> Unit = { persistent, visible, onClose, dock ->
-            WorkspaceDrawer(browseState, currentTab, visible = visible, onClose = onClose,
-                onTab = { open(it, tab = true) },
-                onThread = { ws, thread -> open(Routes.thread(ws, thread)) },
-                onHistory = { open(ManageRoutes.HISTORY) },
-                scope = workspaceScope, onScope = { workspaceScope = it }, onNewChat = { open(ManageRoutes.newChat(it)) },
-                selectedWorkspace = entry?.arguments?.getString("ws"), selectedThread = entry?.arguments?.getString("thread"),
-                selectedTerminal = entry?.arguments?.getString("terminal"),
-                onTerminal = { ws, terminal -> open(Routes.terminal(ws, terminal)) },
-                onNewTerminal = { open(Routes.newTerminal(it)) },
-                onAddWorkspace = { open(ManageRoutes.ADD_WORKSPACE) },
-                onWorkspaceSettings = { open(Routes.workspace(it)) },
-                onSettings = LocalAppLockControls.current?.let { { open(Routes.SECURITY) } },
-                onChanges = { open(Routes.changes(it)) }, onFiles = { open(Routes.files(it)) },
-                canManageWorkspaces = manageState.view?.can_manage_workspaces == true,
-                onReopen = { manage.setArchived(it, false) },
-                canEditThreads = manageState.view?.can_create_threads == true,
-                onThreadAction = { thread, action -> scope.launch {
-                    drawer.close()
-                    threadAction = thread to action
-                } },
-                persistent = persistent, dock = dock, companions = companionShortcut)
     }
     val companionPanel: @Composable (MossPlacement) -> Unit = { placement ->
         CompanionSheet(hosts, browse, manage, companion,
@@ -392,7 +373,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
                 else if (pane.kind == "terminal" && terminal != null) leaveCompanion(Routes.terminal(pane.workspace_id, terminal))
             },
             onOpenChat = { ws, chat -> leaveCompanion(Routes.thread(ws, chat)) },
-            onActivity = { leaveCompanion(Routes.HOME, tab = true) },
+            onActivity = { if (panes.moss == MossPlacement.Sheet) companionOpen = false; nav.popBackStack(Routes.HOME, inclusive = false) },
             onCitation = { ws, citation -> leaveCompanion(Routes.file(ws, citation)) },
             settingsRequested = companionSettings,
             liveSettings = liveSettings, onLiveSettingsShown = { liveSettings = false },
@@ -404,22 +385,26 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             onDismiss = { companionOpen = false; companionSettings = false; live.dismissError() })
     }
     val workspaceNames = remember(browseState.workspaces?.items) { workspaceLabels(browseState.workspaces?.items.orEmpty()) }
+    // "workspace · Device" for the open chat's header, from the device that owns it.
+    val chatContext: (String) -> String? = { ws ->
+        val owner = devices.devices.find { it.hostId == (contentHost ?: hostsState.active) }
+        val name = owner?.let { workspaceLabels(it.workspaces?.items.orEmpty())[ws] } ?: workspaceNames[ws]
+        listOfNotNull(name, owner?.label?.takeIf { pairedDevices(devices.devices).size > 1 }).joinToString(" · ").ifEmpty { null }
+    }
     CompositionLocalProvider(LocalHiddenThreads provides companionThreads, LocalWorkspaceLabels provides workspaceNames,
-        LocalCompanionDirectory provides companionDirectory) {
-    // Moss on a docked window: in the sidebar, or its rail, rather than floating over the content.
-    val companionUp = companionState.available && !bubblePrefs.hidden && !pairing
-    // S1: the floating bubble only on the top-level lists, never over the keyboard or a dialog;
-    // every other screen carries the companion in its top app bar instead.
-    val topLevel = route in TABS
+        LocalCompanionDirectory provides companionDirectory, LocalChatContext provides chatContext) {
+    // The optional bubble floats only over the phone list, never over the keyboard or a dialog.
+    val topLevel = route == Routes.HOME
     val imeUp = WindowInsets.isImeVisible
-    val bubbleShown = companionUp && !tier.docked && topLevel && route != Routes.COMPANIONS && !companionOpen && !onCompanionThread && !drawerOpen &&
-        !hostsState.loading && !imeUp && threadAction == null
+    val bubbleShown = companionState.available && !bubblePrefs.hidden && !pairing && !tier.docked && topLevel && !companionOpen &&
+        !onCompanionThread && !hostsState.loading && !imeUp && threadAction == null
     // The open chat shows its own approval pill, so its need isn't announced again over it.
     val openChatKey = if (route == Routes.THREAD) entry?.arguments?.let { a ->
         val ws = a.getString("ws"); val th = a.getString("thread")
         if (ws != null && th != null) chatKey(ws, th) else null } else null
-    val headerShown = companionUp && !tier.docked && !topLevel && route != null && !onCompanionThread && !hostsState.loading
-    val dockShown = companionUp && tier.docked && panes.moss != MossPlacement.SidebarSlot
+    // The avatar: in the list's header, and in the top bar of whatever a phone shows instead of the list.
+    val headerShown = avatarUp && !tier.docked && !topLevel && route != null && !onCompanionThread && !hostsState.loading
+    val listAvatarShown = avatarUp && !hostsState.loading
     val companionCharacter = (companionActive?.avatar ?: AvatarSpec())
     val companionName = companionActive?.name?.ifBlank { null } ?: companionCharacter.label
     val companionPoseNow = avatarStateOf(browseState.host?.phase == "ready" && browseState.networkAvailable, companionNow.asking, companionNow.isWorking)
@@ -436,40 +421,77 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         },
         move = voice::move, release = voice::release, cancel = voice::cancel,
         stopSpeaking = voice::stopSpeaking, clearError = voice::clearError)
-    val bubbleChip = rememberBubbleChip(bubbleShown || ((headerShown || dockShown) && !companionOpen), browseState.hostId, companionName, companionNow.needKeys,
+    val bubbleChip = rememberBubbleChip(bubbleShown || ((headerShown || listAvatarShown) && !companionOpen), browseState.hostId, companionName, companionNow.needKeys,
         companionNow.companionThread?.takeIf { !activeTurn(it.status) }?.last_activity_at_ms,
         { companionActive?.let { companion.latestReply(it.workspace_id, it.thread_id) } }, bubbleTalk,
         quietKeys = openChatKey?.let(::setOf).orEmpty())
-    val headerState = if (headerShown) CompanionDockState(companionName, companionCharacter, companionPoseNow, companionNow.pulse.needsYou,
+    fun avatarState() = CompanionDockState(companionName, companionCharacter, companionPoseNow, companionNow.pulse.needsYou,
         companionNow.isWorking, bubbleChip, bubbleTalk, bubbleLive, opened = companionOpen,
-        onToggle = { companionSettings = false; companionOpen = !companionOpen }, failed = companionNow.failed) else null
-    // The sidebar row opens the shown (active) companion's full-screen chat, as Companions > name does.
-    val onActiveCompanionScreen = route == Routes.COMPANION && companionActive != null && entry?.arguments?.getString("id") == companionActive.id
-    val dockState = if (dockShown) CompanionDockState(companionName, companionCharacter, companionPoseNow, companionNow.pulse.needsYou,
-        companionNow.isWorking, bubbleChip, bubbleTalk, bubbleLive, opened = companionOpen || onActiveCompanionScreen,
-        onToggle = { companionSettings = false; companionOpen = !companionOpen }, failed = companionNow.failed,
-        onOpenChat = companionActive?.let { a -> {
-            nav.openCompanion(a.id)
-            scope.launch { drawer.close() }
-            Unit
-        } }) else null
+        onToggle = { companionSettings = false; companionOpen = !companionOpen }, failed = companionNow.failed)
+    val headerState = if (headerShown) avatarState() else null
+    val listAvatar = if (listAvatarShown) avatarState() else null
+    // ---- The list's actions, each routed to the device that owns it ----
+    val paired = pairedDevices(devices.devices)
+    /** Runs [action] on the device the filter names, the only device, or the one the user picks. */
+    fun onDevice(title: String, action: (String) -> Unit) {
+        val host = filter.wsHost ?: filter.device ?: paired.singleOrNull()?.hostId
+        if (host != null) action(host) else devicePick = title to action
+    }
+    fun workspaceOn(host: String): String? = filter.wsId?.takeIf { filter.wsHost == host }
+        ?: mostRecentOpenWorkspace(devices.devices.find { it.hostId == host }?.workspaces?.items.orEmpty())?.workspace_id
+    val settings = LocalAppLockControls.current?.let { { open(Routes.SECURITY) } }
+    val listActions = ChatListActions(
+        onOpenChat = { row -> openOn(row.hostId, Routes.thread(row.workspaceId, row.threadId)) },
+        onRetry = devicesModel::retry,
+        onNewChat = {
+            val ws = filter.wsId
+            val host = filter.wsHost
+            if (host != null && ws != null) openOn(host, ManageRoutes.newChat(ws))
+            else onDevice("New chat on which device?") { h -> openOn(h, ManageRoutes.newChat(null)) }
+        },
+        onChanges = { h, ws -> openOn(h, Routes.changes(ws)) },
+        onFiles = { h, ws -> openOn(h, Routes.files(ws)) },
+        onWorkspace = { h, ws -> openOn(h, Routes.workspace(ws)) },
+        onNewWorkspace = { onDevice("New workspace on which device?") { h -> openOn(h, ManageRoutes.ADD_WORKSPACE) } },
+        onPairDevice = {
+            val unpaired = hostsState.rows.firstOrNull { it.view?.auth_state == "unpaired" }
+            if (unpaired != null) { hosts.showPairing(unpaired.saved.id); open(Routes.HOSTS) } else addingDevice = true
+        },
+        onManageDevices = { open(Routes.HOSTS) },
+        onHistory = {
+            val host = filter.wsHost ?: filter.device ?: hostsState.active ?: paired.firstOrNull()?.hostId
+            if (host != null) openOn(host, ManageRoutes.HISTORY)
+        },
+        onNewTerminal = { onDevice("New terminal on which device?") { h -> workspaceOn(h)?.let { openOn(h, Routes.newTerminal(it)) } } },
+        onSettings = settings,
+    )
+    val docked = tier.docked
+    val selectedKey = if (route == Routes.THREAD && docked) entry?.arguments?.let { a -> "$contentHost/${a.getString("ws")}/${a.getString("thread")}" } else null
+    val chatList: @Composable (Modifier, (() -> Unit)?) -> Unit = { modifier, onCollapse ->
+        // Back closes the search before it leaves the list.
+        androidx.activity.compose.BackHandler(enabled = listSearching) {
+            listSearching = false; listQuery = ""
+        }
+        ChatListScreen(devices, filter, { savedFilter = it }, listScroll, listQuery, { listQuery = it }, listSearching, { listSearching = it },
+            listActions, companion = listAvatar, selected = selectedKey, onCollapse = onCollapse, hidden = companionThreads, modifier = modifier)
+    }
     // A6-2: when no control has focus (a tap on the transcript, a closed dialog), the shell itself
     // holds it, so a stray Space or Enter does nothing instead of giving the first control (Back,
-    // the drawer button) focus and pressing it. Tab still moves on to the first control.
+    // the list's first chip) focus and pressing it. Tab still moves on to the first control.
     val shellFocus = remember { ShellFocus(scope) }
-    val headerFocus = remember { androidx.compose.ui.focus.FocusRequester() }
     val contentFocus = remember { androidx.compose.ui.focus.FocusRequester() }
     val bubbleFocus = remember { androidx.compose.ui.focus.FocusRequester() }
     val agentsBackDispatcher = androidx.activity.compose.LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
     val inputMode = androidx.compose.ui.platform.LocalInputModeManager.current
-    val hasShellHeader = !pairing && route in TABS
     var shellHolds by remember { mutableStateOf(false) }
     var shellHasFocus by remember { mutableStateOf(false) }
     LaunchedEffect(shellFocus) { shellFocus.requestFocus() }
     // Navigation can dispose the composer's focused node while the parking target is disabled.
-    // Park again on top-level destinations so Android doesn't spend the next Tab entering the view.
-    LaunchedEffect(route) { if (hasShellHeader) shellFocus.requestFocus() }
+    // Park again on the list so Android doesn't spend the next Tab entering the view.
+    LaunchedEffect(route) { if (topLevel) shellFocus.requestFocus() }
     val parkTouch = remember(shellFocus) { { shellFocus.requestFocus() } }
+    // Beside the list, a detail's ‹ shows only once there is more than one entry to go back through.
+    val backVisible = !docked || nav.previousBackStackEntry?.destination?.route != Routes.HOME
     Box(Modifier.fillMaxSize().focusRequester(shellFocus.requester)
         .focusProperties { canFocus = shellFocus.parked }
         .onFocusChanged { shellHolds = it.isFocused; shellHasFocus = it.hasFocus }
@@ -485,78 +507,42 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
                 // Request a real region, not Enter on the parking target (which can stay empty).
                 inputMode.requestInputMode(androidx.compose.ui.input.InputMode.Keyboard)
                 shellFocus.release()
-                runCatching { (if (hasShellHeader) headerFocus else contentFocus).requestFocus() }
+                runCatching { contentFocus.requestFocus() }
                 return@onPreviewKeyEvent true
             }
             // Enter would otherwise "enter" the shell and land on its first control.
             shellHolds && event.key in setOf(Key.Enter, Key.NumPadEnter, Key.Spacebar, Key.DirectionCenter)
         }
         .focusTarget()) {
-    ModalNavigationDrawer(drawerState = drawer, gesturesEnabled = !pairing && !immersive && !tier.docked,
-        drawerContent = {
-            if (tier.docked) Spacer(Modifier.size(0.dp))
-            else workspaceDrawer(false, drawer.isOpen || drawer.targetValue == DrawerValue.Open, { scope.launch { drawer.close() } }, null)
-        }) {
         AdaptiveShellFrame(panes,
-            sidebar = { workspaceDrawer(true, true, { sidebarCollapsed = true }, dockState?.let { { CompanionDock(it) } }) },
-            rail = { SidebarRail(onExpand = { sidebarCollapsed = false }, onNewChat = { open(ManageRoutes.newChat(null)) },
-                dock = dockState?.let { { CompanionRailDock(it) } }, currentTab = currentTab, onTab = { open(it, tab = true) },
-                onSettings = LocalAppLockControls.current?.let { { open(Routes.SECURITY) } }) },
+            sidebar = { chatList(Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Start + WindowInsetsSides.Vertical))) { sidebarCollapsed = true } },
+            rail = { SidebarRail(onExpand = { sidebarCollapsed = false }, onNewChat = listActions.onNewChat) },
             moss = { companionPanel(panes.moss) }) {
-        Scaffold(
-            contentWindowInsets = contentWindowInsets(tier, panes),
-            // R2.3: on phones a bottom bar with the Companions tab first (hidden with the shortcuts pref).
-            bottomBar = {
-                if (!pairing && !tier.docked && shortcutShown && route in TABS)
-                    CompanionsBottomBar(currentTab, companionNow.pulse.needsYou, companionActive?.avatar ?: AvatarSpec()) { open(it, tab = true) }
-            },
-            topBar = {
-                if (!pairing && route in TABS) Box(Modifier.background(VerdeColors.Panel).statusBarsPadding()
-                    .dismissKeyboardOnTouch(parkTouch).focusRequester(headerFocus)
-                    .keyboardRegion(contentFocus, if (bubbleShown) bubbleFocus else androidx.compose.ui.focus.FocusRequester.Default)) {
-                    // S28: one logo: beside the full sidebar (which carries it) the content bar has none.
-                    VerdeTopBar(title = { if (panes.sidebar != SidebarMode.Full) VerdeWordmark() },
-                        navigationIcon = { if (!tier.docked) IconButton(onClick = { scope.launch { drawer.open() } }, modifier = Modifier.named("Open workspace drawer")) {
-                            Icon(Icons.Filled.Menu, contentDescription = null)
-                        } }, actions = {
-                            // A11-1: New chat as a compose button before the host pill on Home and
-                            // Workspaces; the docked sidebar has its own "+".
-                            if (!tier.docked && (route == Routes.HOME || route == Routes.WORKSPACES) && userWorkspaces(browseState.workspaces?.items.orEmpty()).any { it.open })
-                                IconButton(onClick = { nav.navigate(ManageRoutes.newChat(null)) }, modifier = Modifier.named("New chat")) {
-                                    Icon(Icons.Outlined.Edit, contentDescription = null)
-                                }
-                            HostSwitcher(hosts,
-                                // Hosts lists the machines; after a switch, land on the new host's Home.
-                                onSwitched = { if (nav.currentDestination?.route == Routes.HOSTS) nav.tab(Routes.HOME) },
-                                onPairing = { nav.tab(Routes.HOSTS) })
-                        })
-                }
-            },
-        ) { padding ->
+        Scaffold(contentWindowInsets = contentWindowInsets(tier, panes)) { padding ->
             Box(Modifier.padding(padding).consumeWindowInsets(padding)
-                .then(if (hasShellHeader) Modifier.dismissKeyboardOnTouch(parkTouch) else Modifier).focusRequester(contentFocus)
-                .keyboardRegion(if (hasShellHeader) headerFocus else androidx.compose.ui.focus.FocusRequester.Default)) {
-                CompositionLocalProvider(LocalAgentsPanelVisible provides { agentsPanelVisible = it }, LocalWorkspaceMenu provides (if (tier.docked) null else ({ scope.launch { drawer.open() }; Unit })),
-                    LocalCompanionHeader provides headerState, LocalShellFocus provides shellFocus, LocalCompanionShortcut provides companionShortcut,
+                .then(if (topLevel) Modifier.dismissKeyboardOnTouch(parkTouch) else Modifier).focusRequester(contentFocus)) {
+                CompositionLocalProvider(LocalAgentsPanelVisible provides { agentsPanelVisible = it }, LocalWorkspaceMenu provides null,
+                    LocalCompanionHeader provides headerState, LocalShellFocus provides shellFocus,
                     LocalCompanionMentions provides companionState.companions.orEmpty(), LocalCompanionOrigin provides companionOrigin,
                     LocalCompanionAsk provides (if (companionState.available) companion::ask else null), LocalCompanionAsked provides companionAskedChips,
-                    LocalBubbleReserve provides (if (bubbleShown) BUBBLE_RESERVE else 0.dp)) {
-                    Graph(nav, start, hosts, browse, manage, companionsTab, companionScreen) { thread, action -> threadAction = thread to action }
+                    LocalBubbleReserve provides (if (bubbleShown) BUBBLE_RESERVE else 0.dp), LocalBackVisible provides backVisible) {
+                    Graph(nav, hosts, browse, manage, companionsTab, companionScreen,
+                        // The list is the root on one-pane windows; beside it, the empty detail.
+                        home = { if (docked) DetailPlaceholder() else chatList(Modifier, null) },
+                        onUse = { nav.popBackStack(Routes.HOME, inclusive = false) }) { thread, action -> setThreadAction(thread to action) }
                 }
-                // The overlay is the last content control, before Scaffold's header in reverse
-                // search. Insets are already consumed, so its screen position stays unchanged.
+                // The overlay is the last content control. Insets are already consumed, so its
+                // screen position stays unchanged.
                 if (companionState.available) CompanionBubbleLayer(bubbleShown, bubbleChip, companionName, companionCharacter, companionPoseNow,
                     companionNow.pulse.needsYou, companionNow.isWorking, bubbleTalk, bubbleLive, failed = companionNow.failed,
                     windowPadding = padding,
-                focusModifier = Modifier.focusRequester(bubbleFocus)
-                        .then(if (hasShellHeader) Modifier.keyboardBridge(headerFocus) else Modifier),
+                    focusModifier = Modifier.focusRequester(bubbleFocus),
                     onOpen = { companionSettings = false; companionOpen = true })
             }
         }
         }
-    }
-    // Last, so it floats above every screen, the drawer and the bubble.
-    if (callUp) LiveShellBar(liveBar, statusTop)
+        // Last, so it floats above every screen and the bubble.
+        if (callUp) LiveShellBar(liveBar, statusTop)
     }
     }
     if (panes.moss == MossPlacement.Sheet) companionPanel(MossPlacement.Sheet)
@@ -566,19 +552,31 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         ScheduledSheet(companion, manage, browseState, a, onOpenChat = { ws, chat -> companionRoutines = false; open(Routes.thread(ws, chat)) },
             onDismiss = { companionRoutines = false })
     }
+    devicePick?.let { (title, action) -> DevicePickerDialog(title, devices, onPick = { devicePick = null; action(it) }) { devicePick = null } }
+    if (addingDevice) AddHostDialog(onAdd = { hosts.add(it); open(Routes.HOSTS) }, onDismiss = { addingDevice = false })
     }
 }
 
-private fun NavHostController.tab(route: String) = navigate(route) {
-    // Drawer destinations always open their root, never a saved nested chat.
-    popUpTo(graph.findStartDestination().id) { saveState = false }
-    launchSingleTop = true
-    restoreState = false
+/** "Which device?" for work that has to start somewhere: New chat, New workspace, New terminal. */
+@Composable
+private fun DevicePickerDialog(title: String, devices: DevicesState, onPick: (String) -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(onDismissRequest = onDismiss, title = { LiveOverModal(); Text(title) },
+        text = { Column {
+            pairedDevices(devices.devices).forEach { d ->
+                val status = deviceStatus(d, devices.networkAvailable)
+                ListItem(headlineContent = { Text(d.label) }, supportingContent = { Text(deviceStatusLabel(status, d.hasData)) },
+                    colors = ListItemDefaults.colors(containerColor = androidx.compose.ui.graphics.Color.Transparent),
+                    modifier = Modifier.clickable(role = androidx.compose.ui.semantics.Role.Button) { onPick(d.hostId) }
+                        .pointerHoverIcon(androidx.compose.ui.input.pointer.PointerIcon.Hand).testTag("pick-device-${d.hostId}"))
+            }
+        } },
+        confirmButton = {}, dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } })
 }
 
 @Composable
-private fun Graph(nav: NavHostController, start: String, hosts: HostsModel, browse: BrowseModel, manage: ManageModel,
+private fun Graph(nav: NavHostController, hosts: HostsModel, browse: BrowseModel, manage: ManageModel,
     companionsTab: @Composable () -> Unit, companionScreen: @Composable (String) -> Unit,
+    home: @Composable () -> Unit, onUse: () -> Unit,
     onThreadAction: (ThreadSummary, String) -> Unit) {
     val openPane: (Pane) -> Unit = { pane ->
         val thread = pane.thread_id
@@ -588,31 +586,31 @@ private fun Graph(nav: NavHostController, start: String, hosts: HostsModel, brow
     }
     val openThread: (ThreadSummary) -> Unit = { nav.navigate(Routes.thread(it.workspace_id, it.thread_id)) }
     val openWorkspace: (String) -> Unit = { nav.navigate(Routes.workspace(it)) }
-    val showHosts: () -> Unit = { nav.tab(Routes.HOSTS) }
+    val showHosts: () -> Unit = { nav.navigate(Routes.HOSTS) { launchSingleTop = true } }
     val openFile: (String, FileCitation) -> Unit = { ws, citation -> nav.navigate(Routes.file(ws, citation)) }
     val openAsked: (String, String) -> Unit = { ws, thread -> nav.navigate(Routes.thread(ws, thread)) }
     val pair: () -> Unit = {
         browse.state.value.hostId?.let { id -> if (browse.state.value.row?.view?.auth_state != "signing_out") hosts.showPairing(id) }
-        nav.tab(Routes.HOSTS)
+        showHosts()
     }
-    NavHost(nav, startDestination = start) {
-        composable(Routes.HOME) {
-            HomeScreen(browse, openPane, openThread, openWorkspace, showHosts, pair,
-                // Docked windows have it in the sidebar, not floating over content.
-                onNewChat = if (LocalWindowTier.current.docked) null else ({ nav.navigate(ManageRoutes.newChat(null)) }), onHistory = { nav.navigate(ManageRoutes.HISTORY) })
-        }
+    val back: () -> Unit = { nav.popBackStack() }
+    NavHost(nav, startDestination = Routes.HOME) {
+        composable(Routes.HOME) { home() }
+        // Older saved stacks may still name these; they open the same list's pieces.
         composable(Routes.WORKSPACES) {
-            WorkspacesScreen(browse, openWorkspace, showHosts, pair, onNewChat = { nav.navigate(ManageRoutes.newChat(null)) },
-                onHistory = { nav.navigate(ManageRoutes.HISTORY) }) { nav.navigate(ManageRoutes.ADD_WORKSPACE) }
+            Column(Modifier.fillMaxSize()) {
+                VerdeTopBar(title = { Text("Workspaces") }, navigationIcon = { BackButton(back) })
+                WorkspacesScreen(browse, openWorkspace, showHosts, pair, onHistory = { nav.navigate(ManageRoutes.HISTORY) }) { nav.navigate(ManageRoutes.ADD_WORKSPACE) }
+            }
         }
         composable(Routes.COMPANIONS) { companionsTab() }
         composable(Routes.COMPANION) { entry -> companionScreen(entry.arguments?.getString("id").orEmpty()) }
         composable(Routes.HOSTS) {
-            val security = LocalAppLockControls.current?.let { { nav.navigate(Routes.SECURITY) } }
-            HostsScreen(hosts, onUse = { nav.tab(Routes.HOME) }, onSecurity = security)
+            val security = LocalAppLockControls.current?.let { { nav.navigate(Routes.SECURITY) { launchSingleTop = true } } }
+            HostsScreen(hosts, onUse = onUse, onSecurity = security, onBack = back)
         }
         composable(Routes.SECURITY) {
-            LocalAppLockControls.current?.let { SecuritySettingsScreen(it.model, it.auth, onHosts = { nav.tab(Routes.HOSTS) }) { nav.popBackStack() } }
+            LocalAppLockControls.current?.let { SecuritySettingsScreen(it.model, it.auth, onHosts = showHosts, onBack = back) }
         }
         composable(Routes.WORKSPACE) { entry ->
             val ws = entry.arguments?.getString("ws").orEmpty()
@@ -673,6 +671,13 @@ private fun Graph(nav: NavHostController, start: String, hosts: HostsModel, brow
             TerminalScreen(hosts, browse, ws, null,
                 onRelaunch = { nav.navigate(Routes.newTerminal(ws)) { popUpTo(Routes.NEW_TERMINAL) { inclusive = true } } }) { nav.popBackStack() }
         }
+    }
+}
+
+@Composable
+private fun BackButton(onBack: () -> Unit) {
+    IconButton(onClick = onBack, modifier = Modifier.named("Back")) {
+        Icon(androidx.compose.material.icons.Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null)
     }
 }
 

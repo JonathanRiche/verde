@@ -127,9 +127,7 @@ class CompanionR2Test {
         assertNull(companionAskText("@Juniper ", "Juniper"))
     }
 
-    @Test fun companionRoutesBelongToTheCompanionsTab() {
-        assertEquals(Routes.COMPANIONS, footerTab(Routes.COMPANIONS))
-        assertEquals(Routes.COMPANIONS, footerTab(Routes.COMPANION))
+    @Test fun companionRouteEncodesItsId() {
         assertEquals("companion/a%20b", Routes.companion("a b"))
     }
 

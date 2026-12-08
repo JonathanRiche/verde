@@ -93,6 +93,9 @@ class BrowseTest {
         compose.onNodeWithTag(COMPANION_SHEET).assertDoesNotExist()
         compose.onNodeWithTag(COMPANION_BUBBLE).assertDoesNotExist()
         compose.onNodeWithContentDescription("Open workspace drawer").assertDoesNotExist()
+        // The list is the sidebar; the detail beside it starts empty.
+        compose.onNode(hasTestTag(CHAT_LIST) and hasAnyAncestor(hasTestTag(SHELL_SIDEBAR))).assertExists()
+        compose.onNodeWithText("Pick a chat on the left.").assertExists()
         compose.onNodeWithContentDescription("Collapse sidebar").performClick()
         compose.onNodeWithTag(SHELL_RAIL).assertExists()
         compose.onNodeWithTag(SHELL_SIDEBAR).assertDoesNotExist()
@@ -100,13 +103,16 @@ class BrowseTest {
         compose.onNodeWithTag(SHELL_SIDEBAR).assertExists()
     }
 
-    @Test @Config(qualifiers = "w400dp-h800dp") fun phoneWindowKeepsTheModalDrawer() {
+    @Test @Config(qualifiers = "w400dp-h800dp") fun phoneWindowShowsTheChatListAsItsRoot() {
         launch()
         await { !hosts.state.value.loading && browse.state.value.home != null }
         compose.waitForIdle()
         compose.onNodeWithTag(SHELL_SIDEBAR).assertDoesNotExist()
         compose.onNodeWithTag(SHELL_RAIL).assertDoesNotExist()
-        compose.onNodeWithContentDescription("Open workspace drawer").assertExists()
+        // One list, no drawer and no bottom bar.
+        compose.onNodeWithTag(CHAT_LIST).assertExists()
+        compose.onNodeWithContentDescription("Open workspace drawer").assertDoesNotExist()
+        compose.onNodeWithTag("bottom-tab-Home").assertDoesNotExist()
         compose.onNodeWithTag(SHELL_CONTENT).assertWidthIsEqualTo(400.dp)
     }
 
@@ -118,8 +124,7 @@ class BrowseTest {
         tester.setContent {
             Box(Modifier.requiredWidth(width.dp)) { VerdeApp(hosts, browse, UiClock(now={ NOW }, ticking=false)) }
         }
-        await { !hosts.state.value.loading && browse.state.value.home != null }
-        compose.waitForIdle()
+        await { compose.onAllNodes(hasText("Layout chat"), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
         compose.onAllNodes(hasText("Layout chat"), useUnmergedTree = true)[0].performClick()
         compose.waitForIdle()
         compose.onNodeWithTag(COMPOSER_FIELD).performTextInput("half a thought")

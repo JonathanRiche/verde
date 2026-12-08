@@ -54,7 +54,7 @@ class MainActivity : ComponentActivity() {
         ConnectionDiagnostics.observe(lifecycleScope, app.signals, browse)
         consumePairIntent(intent)
         val auth = AndroidDeviceAuth(this)
-        setContent { VerdeApp(hosts, browse, lock = AppLockControls(lock, auth), push = push) }
+        setContent { VerdeApp(hosts, browse, lock = AppLockControls(lock, auth), push = push, cache = cache) }
     }
     /**
      * D-14: registers with every paired host whenever Verde is in the foreground or the set of

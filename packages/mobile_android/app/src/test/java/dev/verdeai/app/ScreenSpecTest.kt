@@ -117,23 +117,6 @@ class ScreenSpecTest {
         assertEquals(null, ImageAttachments.readFully(java.io.ByteArrayInputStream(data), limit = 1000))
     }
 
-    @Test fun theFooterMarksWhereYouAre() {
-        assertEquals(Routes.SECURITY, footerTab(Routes.SECURITY))
-        assertEquals(Routes.WORKSPACES, footerTab(Routes.THREAD))
-        assertEquals(Routes.HOME, footerTab(ManageRoutes.HISTORY))
-        assertEquals(Routes.HOSTS, footerTab(Routes.HOSTS))
-    }
-
-    /** The footer highlight follows the current screen's type, the same fixed mapping as iOS. */
-    @Test fun footerHighlightsTheCurrentScreensType() {
-        listOf(Routes.THREAD, Routes.FILES, Routes.CHANGES, Routes.PATCH, Routes.FILE, Routes.WORKSPACE_FILE, Routes.TERMINAL,
-            Routes.NEW_TERMINAL, Routes.WORKSPACES, Routes.WORKSPACE).forEach { assertEquals(it, Routes.WORKSPACES, footerTab(it)) }
-        listOf(Routes.HOME, ManageRoutes.HISTORY, ManageRoutes.NEW_CHAT, ManageRoutes.NEW_CHAT_IN).forEach { assertEquals(it, Routes.HOME, footerTab(it)) }
-        assertEquals(Routes.SECURITY, footerTab(Routes.SECURITY))
-        assertEquals(Routes.HOSTS, footerTab(Routes.HOSTS))
-        assertEquals("", footerTab(null))
-    }
-
     /** A11-3: History reads the live last activity, so a filtered list keeps All's ages and order. */
     @Test fun historyUsesLiveLastActivity() {
         fun t(id: String, at: Long) = dev.verdeai.core.ThreadSummary("ws", id, id, "codex", null, null, open = true, archived = false,

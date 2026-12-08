@@ -31,9 +31,9 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * The docked sidebar's companion row (avatar, name, talk, Live): tapping the name opens the shown
- * (active) companion's full-screen chat, the same `companion/{id}` route as Companions > name, over
- * wherever you were, without opening Moss's side pane. Runs the real [VerdeApp] over a fake core.
+ * The companion has one entry: the avatar in the chat list's header. Below 1000dp it opens the
+ * companion as a sheet, from 1000dp as a third pane; the sidebar's Companions row and dock are gone.
+ * Runs the real [VerdeApp] over a fake core.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], qualifiers = "w882dp-h900dp")
@@ -54,8 +54,8 @@ class CompanionDockNavigationTest {
 
     private fun exists(tag: String) = compose.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
 
-    /** The sidebar row's one tap target: the active companion's avatar and name. */
-    private val dockRow = hasContentDescription("Astra, nothing needs you") and hasAnyAncestor(hasTestTag(COMPANION_DOCK))
+    /** The list header's avatar: the companion's one entry. */
+    private val avatar = hasTestTag(COMPANION_HEADER) and hasAnyAncestor(hasTestTag(CHAT_LIST))
 
     private fun launch() {
         val store = Store()
@@ -79,66 +79,34 @@ class CompanionDockNavigationTest {
             back = LocalOnBackPressedDispatcherOwner.current!!.onBackPressedDispatcher
             VerdeApp(hosts, browse, UiClock(now = { NOW }, ticking = false))
         }
-        await { compose.onAllNodes(dockRow).fetchSemanticsNodes().isNotEmpty() }
-        // Somewhere to come back to: the Companions tab, from the sidebar.
-        compose.onNodeWithTag(DRAWER_COMPANIONS).performClick()
-        await { exists(COMPANIONS_TAB_SCREEN) }
+        await { compose.onAllNodes(avatar).fetchSemanticsNodes().isNotEmpty() }
     }
 
-    private fun tapName() {
-        compose.onNode(dockRow).performClick()
-        await { exists(COMPANION_SCREEN) }
-        compose.waitForIdle()
-    }
-
-    private fun pressBack() {
-        compose.runOnUiThread { back.onBackPressed() }
-        compose.waitForIdle()
-    }
-
-    private fun assertShownCompanionFullScreen() {
-        // The shown companion (Astra, the active one, not the first in the list), in the content area.
-        compose.onNode(hasText("Astra") and hasAnyAncestor(hasTestTag(COMPANION_SCREEN))).assertExists()
-        assertFalse(exists(COMPANIONS_TAB_SCREEN))
-        // Full screen, like Companions > Astra: never Moss's side pane or sheet beside the chat.
-        assertFalse(exists(COMPANION_PANE))
-        assertFalse(exists(COMPANION_SHEET))
-        // Already the active companion: the screen must not switch to another one.
+    @Test fun oneCompanionEntryOpensASheetBelow1000dp() {
+        launch()
+        // No Companions row, no sidebar dock: the avatar is the only entry.
+        assertFalse(exists(DRAWER_COMPANIONS))
+        assertFalse(exists(COMPANION_DOCK))
+        compose.onNode(avatar).performClick()
+        await { exists(COMPANION_SHEET) }
+        assertFalse(exists(SHELL_MOSS))
+        // The sheet is a modal window with its own Back; dismissing it leaves the list as it was.
+        compose.onNodeWithContentDescription("Close sheet").performSemanticsAction(SemanticsActions.OnClick)
+        await { !exists(COMPANION_SHEET) }
+        assertTrue(exists(CHAT_LIST))
         assertTrue(core.events.none { it is EventCompanionSetActive })
     }
 
-    private fun assertBackOnTheCompanionsTab() {
-        await { exists(COMPANIONS_TAB_SCREEN) }
-        assertFalse(exists(COMPANION_SCREEN))
-    }
-
-    @Test fun tappingTheNameOpensTheShownCompanionAndBackReturns() {
-        launch()
-        compose.onNode(dockRow).assert(SemanticsMatcher("click label") {
-            it.config.getOrElseNullable(SemanticsActions.OnClick) { null }?.label == "Open Astra chat"
-        })
-        tapName()
-        assertShownCompanionFullScreen()
-        pressBack()
-        assertBackOnTheCompanionsTab()
-    }
-
-    @Test fun repeatedTapsDoNotStackCompanionScreens() {
-        launch()
-        repeat(3) { tapName() }
-        assertShownCompanionFullScreen()
-        pressBack()
-        assertBackOnTheCompanionsTab()
-    }
-
-    /** A wide (three-pane) window: still the full-screen chat, not Moss's third pane. */
     @Test @Config(qualifiers = "w1400dp-h900dp")
-    fun expandedWindowOpensTheFullScreenChat() {
+    fun wideWindowOpensTheCompanionAsAThirdPane() {
         launch()
-        tapName()
-        assertShownCompanionFullScreen()
-        pressBack()
-        assertBackOnTheCompanionsTab()
+        compose.onNode(avatar).performClick()
+        await { exists(SHELL_MOSS) }
+        assertTrue(exists(COMPANION_PANE))
+        assertFalse(exists(COMPANION_SHEET))
+        // The list and the detail stay beside it.
+        assertTrue(exists(SHELL_SIDEBAR))
+        assertTrue(exists(CHAT_LIST))
     }
 
     @OptIn(ExperimentalTestApi::class)
