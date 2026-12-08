@@ -70,6 +70,12 @@ pub const ImageAttachment = struct {
     path: []const u8,
 };
 
+pub const EmbeddedResource = struct {
+    uri: []const u8,
+    mime_type: ?[]const u8 = null,
+    text: []const u8,
+};
+
 pub const ChatThreadSummary = struct {
     id: []const u8,
     title: []const u8,
@@ -219,12 +225,17 @@ pub const ToolCallKind = enum(u8) {
 pub fn isSubagentToolName(name: []const u8) bool {
     const trimmed = std.mem.trim(u8, name, &std.ascii.whitespace);
     if (trimmed.len == 0) return false;
-    return std.ascii.eqlIgnoreCase(trimmed, "task") or
-        std.ascii.eqlIgnoreCase(trimmed, "agent") or
-        std.ascii.eqlIgnoreCase(trimmed, "subagent") or
-        std.ascii.eqlIgnoreCase(trimmed, "taskexecute") or
-        std.ascii.eqlIgnoreCase(trimmed, "spawnagent") or
-        std.ascii.eqlIgnoreCase(trimmed, "spawn_agent");
+    const normalized = if (std.ascii.startsWithIgnoreCase(trimmed, "run "))
+        std.mem.trimStart(u8, trimmed[4..], &std.ascii.whitespace)
+    else
+        trimmed;
+    return std.ascii.eqlIgnoreCase(normalized, "task") or
+        std.ascii.eqlIgnoreCase(normalized, "agent") or
+        std.ascii.eqlIgnoreCase(normalized, "subagent") or
+        std.ascii.eqlIgnoreCase(normalized, "taskexecute") or
+        std.ascii.eqlIgnoreCase(normalized, "spawnagent") or
+        std.ascii.eqlIgnoreCase(normalized, "spawn_agent") or
+        std.ascii.eqlIgnoreCase(normalized, "invoke_subagent");
 }
 
 pub const ToolCallStatus = enum(u8) {
@@ -290,8 +301,12 @@ pub const SendPromptRequest = struct {
     user_message_uuid: ?[]const u8 = null,
     image: ?ImageAttachment = null,
     images: []const ImageAttachment = &.{},
+    /// Optional embedded file/resource blocks for ACP `promptCapabilities.embeddedContext`.
+    resources: []const EmbeddedResource = &.{},
     cwd: ?[]const u8 = null,
     model: ?[]const u8 = null,
+    /// Optional ACP session mode override (e.g. "default", "accept-edits", "plan").
+    session_mode: ?[]const u8 = null,
     /// When set (OpenCode), sent as the JSON `variant` string instead of mapping `reasoning_effort`.
     opencode_variant: ?[]const u8 = null,
     cursor_model_params_json: ?[]const u8 = null,
@@ -301,6 +316,7 @@ pub const SendPromptRequest = struct {
     sandbox_mode: ?SandboxMode = null,
     stream_context: ?*anyopaque = null,
     on_thread_id: ?*const fn (?*anyopaque, []const u8) void = null,
+    on_thread_title: ?*const fn (?*anyopaque, []const u8) void = null,
     on_turn_id: ?*const fn (?*anyopaque, []const u8) void = null,
     on_stream_delta: ?*const fn (?*anyopaque, []const u8) void = null,
     on_stream_event: ?*const fn (?*anyopaque, StreamEvent) void = null,

@@ -8484,7 +8484,7 @@ pub const Daemon = struct {
             }
         }
         const steer_provider = turn.request.provider;
-        if ((steer_provider != .codex and steer_provider != .claude and steer_provider != .pi and steer_provider != .fx) or turn.request.harness_kind != .local_cli) {
+        if ((steer_provider != .codex and steer_provider != .claude and steer_provider != .pi and steer_provider != .fx and steer_provider != .antigravity) or turn.request.harness_kind != .local_cli) {
             turn.mutex.unlock();
             self.mutex.unlock();
             return try errorResponseAlloc(self.allocator, id_value, "invalid_state", "provider does not support daemon steering");
@@ -8569,6 +8569,7 @@ pub const Daemon = struct {
             .codex => .{ .codex = .{ .cwd = owned_project_path, .launch_on_connect = false } },
             .pi => .{ .pi = .{ .cwd = owned_project_path } },
             .fx => .{ .fx = .{ .cwd = owned_project_path } },
+            .antigravity => .{ .antigravity = .{ .cwd = owned_project_path } },
             else => .{ .claude = .{ .cwd = owned_project_path } },
         };
         // Set only when the provider provably never received the steer (no
@@ -23929,6 +23930,7 @@ fn chatTurnThread(daemon: *Daemon, turn: *ChatTurn) void {
         const result = send_runner.run(allocator, provider_request, .{
             .context = turn,
             .on_thread_id = chatSinkThreadId,
+            .on_thread_title = chatSinkThreadTitle,
             .on_turn_id = chatSinkTurnId,
             .on_stream_delta = chatSinkDelta,
             .on_stream_event = chatSinkEvent,
@@ -24824,6 +24826,64 @@ fn chatSinkThreadId(context: ?*anyopaque, thread_id: []const u8) void {
     if (turn.provider_thread_id) |old| allocator.free(old);
     turn.provider_thread_id = allocator.dupe(u8, thread_id) catch null;
     turn.appendStringEvent(allocator, "thread_id", "thread_id", thread_id);
+}
+
+fn chatSinkThreadTitle(context: ?*anyopaque, raw_title: []const u8) void {
+    const turn = chatTurnFromContext(context) orelse return;
+    const allocator = turn.allocator;
+    const title = (chat_threads.makeGeneratedThreadTitle(allocator, raw_title) catch return) orelse return;
+    var owned_title: ?[:0]const u8 = title;
+    defer if (owned_title) |value| allocator.free(value);
+
+    lockTurn(turn);
+    if (turn.generated_title) |existing| {
+        if (std.mem.eql(u8, existing, title)) {
+            turn.mutex.unlock();
+            return;
+        }
+    }
+    const expected_title = allocator.dupe(u8, if (turn.generated_title_applied)
+        (turn.generated_title orelse turn.request.thread_title)
+    else
+        turn.request.thread_title) catch {
+        turn.mutex.unlock();
+        return;
+    };
+    const daemon = turn.daemon;
+    turn.mutex.unlock();
+    defer allocator.free(expected_title);
+
+    if (daemon) |owner| {
+        lockDaemon(owner);
+        const service = owner.store_service;
+        if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+        owner.mutex.unlock();
+        if (service) |svc| {
+            defer _ = svc.in_flight.fetchSub(1, .monotonic);
+            lockStoreService(svc);
+            const revision = svc.store.applyInFlightAutomaticTitle(
+                turn.workspace_id,
+                turn.local_thread_id,
+                expected_title,
+                title,
+            ) catch null;
+            svc.mutex.unlock();
+            if (revision) |store_revision| {
+                owner.appendJournalEntry(.chat_thread, turn.local_thread_id, turn.workspace_id, .{ .store = store_revision });
+            } else {
+                // Manual rename already diverged from expected_title; do not overwrite.
+                return;
+            }
+        }
+    }
+
+    lockTurn(turn);
+    defer turn.mutex.unlock();
+    if (turn.generated_title) |old| allocator.free(old);
+    turn.generated_title = title;
+    owned_title = null;
+    turn.generated_title_applied = true;
+    turn.appendStringEvent(allocator, "thread_title", "title", title);
 }
 
 fn chatSinkTurnId(context: ?*anyopaque, turn_id: []const u8) void {

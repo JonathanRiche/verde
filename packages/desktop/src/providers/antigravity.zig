@@ -29,10 +29,22 @@ const SET_MODEL_REQUEST_ID: i64 = 12;
 const SET_CONFIG_MODEL_REQUEST_ID: i64 = 13;
 const SET_CONFIG_EFFORT_REQUEST_ID: i64 = 14;
 const SESSION_CLOSE_REQUEST_ID: i64 = 15;
+const SET_CONFIG_MODE_REQUEST_ID: i64 = 16;
+/// Mid-turn steering `session/prompt` request ids start here so their replies
+/// are distinguished from the primary turn (`id == 3`).
+const STEER_REQUEST_ID_BASE: i64 = 1000;
+
+const SteerState = struct {
+    child: ?*platform_process.OwnedChild = null,
+    image_supported: bool = false,
+    next_id: i64 = STEER_REQUEST_ID_BASE,
+    pending: usize = 0,
+};
 
 const SpawnOptions = struct {
     auto_approve: bool = false,
     sandbox: bool = false,
+    process_per_session: bool = false,
 };
 
 /// Auth probes spawn the full ACP agent; a wedged handshake must end before
@@ -55,11 +67,12 @@ const ACP_HARNESS: acp.Harness = .{
     .assistant_author = "Antigravity",
     .permission_default_title = "Antigravity permission request",
     .agent_error_message = antigravityAgentErrorMessage,
+    .stream_thought_text = true,
 };
 
 /// Guards `active_sessions`. Its own single child slot is unused here: one
-/// slot let a second concurrent agy turn overwrite the first, so Stop for
-/// the first chat was silently dropped (its turn stayed
+/// slot let a second concurrent agy turn overwrite the first, so Stop and
+/// steer for the first chat were silently dropped (its turn stayed
 /// "Stopping" until the process ended on its own).
 var active_process_state: acp.ActiveProcessState = .{};
 
@@ -79,12 +92,13 @@ var cancel_force_grace_ms: u64 = CANCEL_FORCE_GRACE_MS;
 var next_session_generation: u64 = 1;
 
 /// One running `agy acp` turn. Every concurrent Antigravity chat has its own
-/// entry so interrupt reaches the session it was asked for.
+/// entry so interrupt and steer reach the session they were asked for.
 const ActiveSession = struct {
     child: *platform_process.OwnedChild,
     stdin: ?std.Io.File = null,
     session_id_buffer: [MAX_SESSION_ID_BYTES]u8 = undefined,
     session_id_len: usize = 0,
+    steer: SteerState = .{},
     /// Identifies this registration, so a late watchdog never acts on a
     /// newer turn that reuses the slot or the process pointer.
     generation: u64 = 0,
@@ -116,12 +130,13 @@ fn sessionForChildLocked(child: *platform_process.OwnedChild) ?*ActiveSession {
 }
 
 /// Registers (or replaces) the running turn for `session_id`. Returns false
-/// when it cannot be tracked; such a turn simply cannot be interrupted,
-/// as before a session is ready.
+/// when it cannot be tracked; such a turn simply cannot be interrupted or
+/// steered, as before a session is ready.
 fn registerSession(
     child: *platform_process.OwnedChild,
     stdin: ?std.Io.File,
     session_id: []const u8,
+    image_supported: bool,
 ) bool {
     if (session_id.len == 0 or session_id.len > MAX_SESSION_ID_BYTES) return false;
     active_process_state.lock();
@@ -135,7 +150,7 @@ fn registerSession(
     }
     for (&active_sessions) |*slot| {
         if (slot.* != null) continue;
-        var entry: ActiveSession = .{ .child = child, .stdin = stdin };
+        var entry: ActiveSession = .{ .child = child, .stdin = stdin, .steer = .{ .child = child, .image_supported = image_supported } };
         @memcpy(entry.session_id_buffer[0..session_id.len], session_id);
         entry.session_id_len = session_id.len;
         entry.generation = next_session_generation;
@@ -204,20 +219,6 @@ fn cancelAckWatchdog(generation: u64) void {
     session.child.forceTerminateTree();
 }
 
-fn clearRegistration(child: *platform_process.OwnedChild) void {
-    active_process_state.lock();
-    defer active_process_state.unlock();
-    clearRegistrationLocked(child);
-}
-
-fn clearRegistrationLocked(child: *platform_process.OwnedChild) void {
-    for (&active_sessions) |*slot| {
-        if (slot.*) |*session| {
-            if (session.child == child) slot.* = null;
-        }
-    }
-}
-
 fn antigravityAgentErrorMessage(text: []const u8) ?[]const u8 {
     if (std.mem.indexOf(u8, text, "valid license of this product") != null or
         std.mem.indexOf(u8, text, "(#3501)") != null or
@@ -240,6 +241,11 @@ pub const Config = struct {
     // agy persists its own model selection per conversation; null or
     // "default" defers to it.
     model: ?[]const u8 = null,
+    /// Optional custom agent name (`agy acp --agent <name>`).
+    agent: ?[]const u8 = null,
+    /// Serve each session from an isolated worker (`--process-per-session`),
+    /// required by `agy acp` for client-configured HTTP MCP servers.
+    process_per_session: bool = false,
 };
 
 pub const Client = struct {
@@ -352,6 +358,12 @@ pub const Client = struct {
         return self.logoutAcp() catch |err| return mapAcpError(err);
     }
 
+    /// Runs standard ACP `authenticate` with one of agy's advertised `authMethods`
+    /// (`oauth-personal`, `oauth-business`, `gemini-api-key`, `agent-platform`, `terminal-login`).
+    pub fn authenticate(self: *Client, method_id: []const u8) !void {
+        return self.authenticateAcp(method_id) catch |err| return mapAcpError(err);
+    }
+
     pub fn readThread(
         self: *Client,
         allocator: std.mem.Allocator,
@@ -373,10 +385,34 @@ pub const Client = struct {
         try interruptSession(request.thread_id);
     }
 
+    /// Writes a mid-turn `session/prompt` into the running `agy acp` turn.
+    /// Per Antigravity ACP docs, sending a prompt while a turn runs steers
+    /// that turn instead of starting a new one. `SteerNotDelivered` lets
+    /// callers queue the message as the next turn instead.
     pub fn steerThread(self: *Client, request: provider_types.SteerThreadRequest) !void {
         _ = self;
-        _ = request;
-        return error.UnsupportedOperation;
+        const has_text = std.mem.trim(u8, request.prompt, &std.ascii.whitespace).len > 0;
+        if (!has_text and request.images.len == 0) return error.SteerNotDelivered;
+
+        active_process_state.lock();
+        defer active_process_state.unlock();
+        const session = sessionForIdLocked(request.thread_id) orelse return error.SteerNotDelivered;
+        const steer_state = &session.steer;
+        const session_id = session.sessionId();
+        const stdin = session.stdin orelse return error.SteerNotDelivered;
+        if (request.images.len > 0 and !steer_state.image_supported) return error.SteerNotDelivered;
+
+        const line = acp.makePromptRequestAlloc(
+            std.heap.page_allocator,
+            steer_state.next_id,
+            session_id,
+            .{ .prompt = request.prompt, .images = request.images },
+            steer_state.image_supported,
+        ) catch return error.SteerNotDelivered;
+        defer std.heap.page_allocator.free(line);
+        acp.writeJsonLineToFile(std.heap.page_allocator, stdin, line) catch return error.SteerNotDelivered;
+        steer_state.next_id += 1;
+        steer_state.pending += 1;
     }
 
     fn listThreadsAcp(self: *Client, allocator: std.mem.Allocator) ![]provider_types.ChatThreadSummary {
@@ -553,6 +589,35 @@ pub const Client = struct {
         return error.AcpFailed;
     }
 
+    fn authenticateAcp(self: *Client, method_id: []const u8) !void {
+        var proc = try self.spawnAcp(self.allocator, .{});
+        defer proc.deinit();
+
+        try proc.writeLine(try acp.makeInitializeRequestAlloc(self.allocator, 1));
+
+        var read_buffer: [16 * 1024]u8 = undefined;
+        var reader = proc.process.child.stdout.?.reader(proc.threaded.io(), &read_buffer);
+        while (try acp.takeLineAlloc(self.allocator, &reader)) |raw_line| {
+            defer self.allocator.free(raw_line);
+            const line = std.mem.trim(u8, raw_line, " \t\r");
+            if (line.len == 0) continue;
+            var parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, line, .{});
+            defer parsed.deinit();
+            try acp.failIfJsonRpcError(ACP_HARNESS, parsed.value);
+            const id = acp.responseId(parsed.value) orelse continue;
+            if (id == 1) {
+                try proc.writeLine(try acp.makeAuthenticateRequestAlloc(self.allocator, 2, method_id));
+                try proc.closeStdin();
+                continue;
+            }
+            if (id == 2) {
+                proc.stop();
+                return;
+            }
+        }
+        return error.AcpFailed;
+    }
+
     fn readThreadAcp(
         self: *Client,
         allocator: std.mem.Allocator,
@@ -597,19 +662,6 @@ pub const Client = struct {
         allocator: std.mem.Allocator,
         request: provider_types.SendPromptRequest,
     ) !provider_types.SendPromptResult {
-        // Full Access runs agy's own auto-approve mode so concurrent tool
-        // permission requests never queue behind ACP's approval exchange.
-        // Supervised mode enables agy's `--sandbox` when requested.
-        const auto_approve = acp.shouldAutoApprovePermission(request);
-        const sandbox = !auto_approve and (request.sandbox_mode orelse .danger_full_access) == .workspace_write;
-        var proc = try self.spawnAcp(allocator, .{ .auto_approve = auto_approve, .sandbox = sandbox });
-        defer proc.deinit();
-        // Drop this turn's registry entry on every exit path, before the
-        // process it points at is released.
-        defer clearRegistration(&proc.process);
-
-        const cwd = try self.cwdAbsoluteAllocForRequest(allocator, request);
-        defer allocator.free(cwd);
         // agy reads Verde's MCP entry from ~/.gemini/config/mcp_config.json;
         // the per-session server is offered too but the shared layer drops it
         // unless agy advertises `mcpCapabilities.http`.
@@ -624,14 +676,34 @@ pub const Client = struct {
             .client_name = "antigravity",
         } else null;
 
+        // Full Access runs agy's own auto-approve mode so concurrent tool
+        // permission requests never queue behind ACP's approval exchange.
+        // Supervised mode enables agy's `--sandbox` when requested.
+        const auto_approve = acp.shouldAutoApprovePermission(request);
+        const sandbox = !auto_approve and (request.sandbox_mode orelse .danger_full_access) == .workspace_write;
+        var proc = try self.spawnAcp(allocator, .{
+            .auto_approve = auto_approve,
+            .sandbox = sandbox,
+            .process_per_session = self.config.process_per_session or mcp_http != null,
+        });
+        defer proc.deinit();
+        // Drop this turn's registry entry on every exit path, before the
+        // process it points at is released.
+        defer clearRegistration(&proc.process);
+
+        const cwd = try self.cwdAbsoluteAllocForRequest(allocator, request);
+        defer allocator.free(cwd);
+
         var state: acp.SendPromptState = .{};
         defer state.deinit(allocator);
+        defer clearRegistration(&proc.process);
         const requested_model = requestedModel(request.model orelse self.config.model);
         var config_plan: ConfigSwitchPlan = .{};
         defer config_plan.deinit(allocator);
         var switch_model: ?[]u8 = null;
         defer if (switch_model) |model| allocator.free(model);
         var pending_switch: PendingSwitch = .none;
+        var awaiting_steers = false;
 
         try proc.writeLine(try acp.makeInitializeRequestAlloc(allocator, 1));
 
@@ -641,8 +713,13 @@ pub const Client = struct {
             defer allocator.free(raw_line);
             const line = std.mem.trim(u8, raw_line, " \t\r");
             if (line.len == 0) continue;
+            switch (try interceptSteerResponse(allocator, line, &proc.process, awaiting_steers)) {
+                .forward => {},
+                .consumed => continue,
+                .turn_finished => break,
+            }
             if (state.session_id == null and !config_plan.has_config_options and switch_model == null) {
-                config_plan = try configSwitchPlanFromLineAlloc(allocator, line, 2, requested_model, request.reasoning_effort);
+                config_plan = try configSwitchPlanFromLineAlloc(allocator, line, 2, requested_model, request.reasoning_effort, request.session_mode);
                 if (!config_plan.has_config_options) {
                     switch_model = try sessionModelSwitchAlloc(allocator, line, requested_model, request.reasoning_effort);
                 }
@@ -665,12 +742,19 @@ pub const Client = struct {
                         if (switched) {
                             // Re-read thought_level from the model-switch reply so
                             // effort is checked against the new model's catalog.
-                            var refreshed = try configSwitchPlanFromLineAlloc(allocator, line, SET_CONFIG_MODEL_REQUEST_ID, null, desiredEffort(requested_model, request.reasoning_effort));
+                            var refreshed = try configSwitchPlanFromLineAlloc(allocator, line, SET_CONFIG_MODEL_REQUEST_ID, null, desiredEffort(requested_model, request.reasoning_effort), request.session_mode);
                             defer refreshed.deinit(allocator);
                             if (refreshed.effort) |effort| {
                                 if (state.session_id) |session_id| {
                                     try proc.writeLine(try acp.makeSetConfigOptionRequestAlloc(allocator, SET_CONFIG_EFFORT_REQUEST_ID, session_id, "thought_level", effort));
                                     pending_switch = .config_effort;
+                                    continue;
+                                }
+                            }
+                            if (refreshed.mode) |mode| {
+                                if (state.session_id) |session_id| {
+                                    try proc.writeLine(try acp.makeSetConfigOptionRequestAlloc(allocator, SET_CONFIG_MODE_REQUEST_ID, session_id, "mode", mode));
+                                    pending_switch = .config_mode;
                                     continue;
                                 }
                             }
@@ -682,6 +766,22 @@ pub const Client = struct {
                 },
                 .config_effort => {
                     if (try switchResponseStatus(allocator, line, SET_CONFIG_EFFORT_REQUEST_ID)) |switched| {
+                        if (switched) {
+                            if (config_plan.mode) |mode| {
+                                if (state.session_id) |session_id| {
+                                    try proc.writeLine(try acp.makeSetConfigOptionRequestAlloc(allocator, SET_CONFIG_MODE_REQUEST_ID, session_id, "mode", mode));
+                                    pending_switch = .config_mode;
+                                    continue;
+                                }
+                            }
+                            pending_switch = .none;
+                            try submitPrompt(allocator, &proc, &state, request);
+                            continue;
+                        }
+                    }
+                },
+                .config_mode => {
+                    if (try switchResponseStatus(allocator, line, SET_CONFIG_MODE_REQUEST_ID)) |switched| {
                         if (switched) {
                             pending_switch = .none;
                             try submitPrompt(allocator, &proc, &state, request);
@@ -707,7 +807,7 @@ pub const Client = struct {
                 },
                 .session_ready => {
                     if (state.session_id) |session_id| {
-                        if (!registerSession(&proc.process, proc.process.child.stdin, session_id)) {
+                        if (!registerSession(&proc.process, proc.process.child.stdin, session_id, state.capabilities.image)) {
                             log.warn("antigravity turn is not interruptible: session registry full or id too long", .{});
                         }
                         if (request.on_thread_id) |on_thread_id| on_thread_id(request.stream_context, session_id);
@@ -721,6 +821,9 @@ pub const Client = struct {
                             } else if (config_plan.effort) |effort| {
                                 try proc.writeLine(try acp.makeSetConfigOptionRequestAlloc(allocator, SET_CONFIG_EFFORT_REQUEST_ID, session_id, "thought_level", effort));
                                 pending_switch = .config_effort;
+                            } else if (config_plan.mode) |mode| {
+                                try proc.writeLine(try acp.makeSetConfigOptionRequestAlloc(allocator, SET_CONFIG_MODE_REQUEST_ID, session_id, "mode", mode));
+                                pending_switch = .config_mode;
                             } else {
                                 try submitPrompt(allocator, &proc, &state, request);
                             }
@@ -732,7 +835,10 @@ pub const Client = struct {
                         }
                     }
                 },
-                .prompt_done => break,
+                .prompt_done => {
+                    if (finishTurnUnlessSteering(&proc.process)) break;
+                    awaiting_steers = true;
+                },
             }
             if (request.on_should_stop) |should_stop| {
                 if (should_stop(request.stream_context)) {
@@ -771,7 +877,7 @@ pub const Client = struct {
 
         var threaded: std.Io.Threaded = .init(allocator, .{});
         errdefer threaded.deinit();
-        var argv_buf: [4][]const u8 = undefined;
+        var argv_buf: [8][]const u8 = undefined;
         var argv_len: usize = 0;
         argv_buf[argv_len] = executable;
         argv_len += 1;
@@ -783,6 +889,18 @@ pub const Client = struct {
         } else if (options.sandbox) {
             argv_buf[argv_len] = "--sandbox";
             argv_len += 1;
+        }
+        if (options.process_per_session) {
+            argv_buf[argv_len] = "--process-per-session";
+            argv_len += 1;
+        }
+        if (self.config.agent) |agent_name| {
+            if (agent_name.len > 0) {
+                argv_buf[argv_len] = "--agent";
+                argv_len += 1;
+                argv_buf[argv_len] = agent_name;
+                argv_len += 1;
+            }
         }
         var child = try platform_process.spawn(allocator, threaded.io(), .{
             .argv = argv_buf[0..argv_len],
@@ -856,7 +974,7 @@ fn submitPrompt(
             effective_request.prompt = fallback_prompt.?;
         }
     }
-    try proc.writeLine(try acp.makePromptRequestAlloc(allocator, 3, session_id, effective_request, state.capabilities.image));
+    try proc.writeLine(try acp.makePromptRequestWithCapabilitiesAlloc(allocator, 3, session_id, effective_request, state.capabilities));
     state.prompt_submitted = true;
 }
 
@@ -877,21 +995,71 @@ fn writeSystemPromptMeta(context: ?*const anyopaque, stringify: *std.json.String
     });
 }
 
+const SteerIntercept = enum { forward, consumed, turn_finished };
+
+fn interceptSteerResponse(
+    allocator: std.mem.Allocator,
+    line: []const u8,
+    child: *platform_process.OwnedChild,
+    awaiting_steers: bool,
+) !SteerIntercept {
+    if (std.mem.indexOf(u8, line, "\"method\"") != null) return .forward;
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch return .forward;
+    defer parsed.deinit();
+    const id = acp.responseId(parsed.value) orelse return .forward;
+    if (id < STEER_REQUEST_ID_BASE) return .forward;
+    active_process_state.lock();
+    defer active_process_state.unlock();
+    const session = sessionForChildLocked(child) orelse return if (awaiting_steers) .turn_finished else .consumed;
+    const steer_state = &session.steer;
+    steer_state.pending -|= 1;
+    if (!awaiting_steers or steer_state.pending > 0) return .consumed;
+    clearRegistrationLocked(child);
+    return .turn_finished;
+}
+
+fn finishTurnUnlessSteering(child: *platform_process.OwnedChild) bool {
+    active_process_state.lock();
+    defer active_process_state.unlock();
+    if (sessionForChildLocked(child)) |session| {
+        if (session.steer.pending > 0) return false;
+    }
+    clearRegistrationLocked(child);
+    return true;
+}
+
+fn clearRegistration(child: *platform_process.OwnedChild) void {
+    active_process_state.lock();
+    defer active_process_state.unlock();
+    clearRegistrationLocked(child);
+}
+
+fn clearRegistrationLocked(child: *platform_process.OwnedChild) void {
+    for (&active_sessions) |*slot| {
+        if (slot.*) |*session| {
+            if (session.child == child) slot.* = null;
+        }
+    }
+}
+
 const PendingSwitch = enum {
     none,
     legacy_model,
     config_model,
     config_effort,
+    config_mode,
 };
 
 const ConfigSwitchPlan = struct {
     has_config_options: bool = false,
     model: ?[]u8 = null,
     effort: ?[]u8 = null,
+    mode: ?[]u8 = null,
 
     fn deinit(self: *ConfigSwitchPlan, allocator: std.mem.Allocator) void {
         if (self.model) |m| allocator.free(m);
         if (self.effort) |e| allocator.free(e);
+        if (self.mode) |m| allocator.free(m);
         self.* = .{};
     }
 };
@@ -923,6 +1091,7 @@ fn configSwitchPlanFromLineAlloc(
     expected_id: i64,
     requested_model: ?[]const u8,
     requested_effort: ?provider_types.ReasoningEffort,
+    requested_mode: ?[]const u8,
 ) !ConfigSwitchPlan {
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch return .{};
     defer parsed.deinit();
@@ -937,6 +1106,7 @@ fn configSwitchPlanFromLineAlloc(
 
     const desired_base: ?[]const u8 = if (requested_model) |model| splitModelId(model).base else null;
     const desired_tier: ?[]const u8 = if (desiredEffort(requested_model, requested_effort)) |effort| @tagName(effort) else null;
+    const desired_mode = nonEmptyTrimmed(requested_mode);
 
     for (config_options.array.items) |entry| {
         if (entry != .object) continue;
@@ -958,6 +1128,14 @@ fn configSwitchPlanFromLineAlloc(
                 if (configOptionHasValue(options.array.items, tier)) {
                     if (current == null or !std.mem.eql(u8, current.?, tier)) {
                         plan.effort = try allocator.dupe(u8, tier);
+                    }
+                }
+            }
+        } else if (std.mem.eql(u8, id, "mode")) {
+            if (desired_mode) |mode| {
+                if (configOptionHasValue(options.array.items, mode)) {
+                    if (current == null or !std.mem.eql(u8, current.?, mode)) {
+                        plan.mode = try allocator.dupe(u8, mode);
                     }
                 }
             }
@@ -1397,31 +1575,34 @@ test "configSwitchPlanFromLineAlloc plans model and thought_level switches via c
     const line =
         \\{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-1","configOptions":[
         \\{"id":"model","type":"select","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"},{"value":"gemini-4-carbon","name":"Gemini 4 Carbon"}]},
-        \\{"id":"thought_level","type":"select","currentValue":"high","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"},{"value":"xhigh","name":"Extra"}]}
+        \\{"id":"thought_level","type":"select","currentValue":"high","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"},{"value":"xhigh","name":"Extra"}]},
+        \\{"id":"mode","type":"select","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"accept-edits","name":"Accept edits"},{"value":"plan","name":"Plan"}]}
         \\]}}
     ;
-    var both = try configSwitchPlanFromLineAlloc(allocator, line, 2, "gemini-4-carbon", .low);
+    var both = try configSwitchPlanFromLineAlloc(allocator, line, 2, "gemini-4-carbon", .low, "plan");
     defer both.deinit(allocator);
     try std.testing.expect(both.has_config_options);
     try std.testing.expectEqualStrings("gemini-4-carbon", both.model.?);
     try std.testing.expectEqualStrings("low", both.effort.?);
+    try std.testing.expectEqualStrings("plan", both.mode.?);
 
-    // Already on requested model and effort -> no switches needed.
-    var same = try configSwitchPlanFromLineAlloc(allocator, line, 2, "gemini-4-neon", .high);
+    // Already on requested model, effort, and mode -> no switches needed.
+    var same = try configSwitchPlanFromLineAlloc(allocator, line, 2, "gemini-4-neon", .high, "default");
     defer same.deinit(allocator);
     try std.testing.expect(same.has_config_options);
     try std.testing.expectEqual(@as(?[]u8, null), same.model);
     try std.testing.expectEqual(@as(?[]u8, null), same.effort);
+    try std.testing.expectEqual(@as(?[]u8, null), same.mode);
 
     // Legacy folded model ref splits into base model + effort.
-    var folded = try configSwitchPlanFromLineAlloc(allocator, line, 2, "gemini-4-neon-xhigh", null);
+    var folded = try configSwitchPlanFromLineAlloc(allocator, line, 2, "gemini-4-neon-xhigh", null, null);
     defer folded.deinit(allocator);
     try std.testing.expect(folded.has_config_options);
     try std.testing.expectEqual(@as(?[]u8, null), folded.model);
     try std.testing.expectEqualStrings("xhigh", folded.effort.?);
 
     // Legacy response without configOptions falls back to session/set_model.
-    var legacy = try configSwitchPlanFromLineAlloc(allocator, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s-1\"}}", 2, "gemini-4-carbon", .low);
+    var legacy = try configSwitchPlanFromLineAlloc(allocator, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s-1\"}}", 2, "gemini-4-carbon", .low, null);
     defer legacy.deinit(allocator);
     try std.testing.expect(!legacy.has_config_options);
 }
@@ -1471,37 +1652,62 @@ test "systemPrompt.append capability and _meta serialization" {
     try std.testing.expect(std.mem.indexOf(u8, req, "\"_meta\":{\"antigravity\":{\"systemPrompt\":{\"append\":\"<verde_workspace>root</verde_workspace>\"}}}") != null);
 }
 
-test "concurrent antigravity sessions keep separate interrupt targets" {
+test "interceptSteerResponse drains pending steer replies before finishing turn" {
+    const allocator = std.testing.allocator;
+    var dummy_child: platform_process.OwnedChild = undefined;
+    try std.testing.expect(registerSession(&dummy_child, null, "steer-test-session", false));
+    active_process_state.lock();
+    sessionForChildLocked(&dummy_child).?.steer.pending = 1;
+    active_process_state.unlock();
+    defer clearRegistration(&dummy_child);
+
+    // Turn cannot finish while a steer reply is pending.
+    try std.testing.expect(!finishTurnUnlessSteering(&dummy_child));
+    // Primary prompt response (id 3) is forwarded; notifications are forwarded.
+    try std.testing.expectEqual(SteerIntercept.forward, try interceptSteerResponse(allocator, "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}", &dummy_child, true));
+    try std.testing.expectEqual(SteerIntercept.forward, try interceptSteerResponse(allocator, "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{}}", &dummy_child, true));
+    // The steer reply (id >= 1000) finishes the turn once awaiting_steers is true.
+    try std.testing.expectEqual(SteerIntercept.turn_finished, try interceptSteerResponse(allocator, "{\"jsonrpc\":\"2.0\",\"id\":1000,\"result\":{\"stopReason\":\"end_turn\"}}", &dummy_child, true));
+    try std.testing.expect(finishTurnUnlessSteering(&dummy_child));
+}
+
+test "concurrent antigravity sessions keep separate interrupt and steer targets" {
     var first: platform_process.OwnedChild = undefined;
     var second: platform_process.OwnedChild = undefined;
-    try std.testing.expect(registerSession(&first, null, "session-first"));
+    try std.testing.expect(registerSession(&first, null, "session-first", false));
     // A second chat starting later must not displace the first one.
-    try std.testing.expect(registerSession(&second, null, "session-second"));
+    try std.testing.expect(registerSession(&second, null, "session-second", true));
     defer clearRegistration(&first);
     defer clearRegistration(&second);
 
     active_process_state.lock();
     try std.testing.expect(sessionForIdLocked("session-first").?.child == &first);
     try std.testing.expect(sessionForIdLocked("session-second").?.child == &second);
+    try std.testing.expect(!sessionForIdLocked("session-first").?.steer.image_supported);
+    try std.testing.expect(sessionForIdLocked("session-second").?.steer.image_supported);
     try std.testing.expect(sessionForIdLocked("session-unknown") == null);
+    sessionForChildLocked(&second).?.steer.pending = 1;
     active_process_state.unlock();
 
-    // Finishing the first turn leaves the second registered.
-    clearRegistration(&first);
+    // Steer bookkeeping is per session: the first turn can finish while the
+    // second still awaits a steer reply, and finishing it leaves the second
+    // registered.
+    try std.testing.expect(!finishTurnUnlessSteering(&second));
+    try std.testing.expect(finishTurnUnlessSteering(&first));
     active_process_state.lock();
     try std.testing.expect(sessionForIdLocked("session-first") == null);
     try std.testing.expect(sessionForIdLocked("session-second").?.child == &second);
     active_process_state.unlock();
 
     // Resuming a session id under a new process replaces the stale entry.
-    try std.testing.expect(registerSession(&first, null, "session-second"));
+    try std.testing.expect(registerSession(&first, null, "session-second", false));
     active_process_state.lock();
     try std.testing.expect(sessionForIdLocked("session-second").?.child == &first);
     try std.testing.expect(sessionForChildLocked(&second) == null);
     active_process_state.unlock();
 
-    try std.testing.expect(!registerSession(&first, null, ""));
-    try std.testing.expect(!registerSession(&first, null, "x" ** (MAX_SESSION_ID_BYTES + 1)));
+    try std.testing.expect(!registerSession(&first, null, "", false));
+    try std.testing.expect(!registerSession(&first, null, "x" ** (MAX_SESSION_ID_BYTES + 1), false));
 }
 
 test "stopping an antigravity turn that never acknowledges cancel ends only that turn" {
@@ -1517,11 +1723,11 @@ test "stopping an antigravity turn that never acknowledges cancel ends only that
     var bystander = try platform_process.spawn(allocator, io, .{ .argv = &.{ "sleep", "600" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
     defer bystander.kill(io);
 
-    try std.testing.expect(registerSession(&stuck, stuck.child.stdin, "stuck-session"));
+    try std.testing.expect(registerSession(&stuck, stuck.child.stdin, "stuck-session", false));
     defer clearRegistration(&stuck);
     // Registered later: with a single slot this displaced the first turn and
     // its Stop was dropped.
-    try std.testing.expect(registerSession(&bystander, bystander.child.stdin, "bystander-session"));
+    try std.testing.expect(registerSession(&bystander, bystander.child.stdin, "bystander-session", false));
     defer clearRegistration(&bystander);
 
     cancel_ack_grace_ms = 150;
@@ -1549,7 +1755,7 @@ test "stopping an antigravity turn that never acknowledges cancel ends only that
     clearRegistration(&stuck);
 
     // Outlive the force-kill window, then prove the other turn was untouched
-    // and still registered.
+    // and still accepts input (a steer would be written to this pipe).
     platform_runtime.sleepMillis(400);
     try std.testing.expect((try bystander.poll(io)) == null);
     active_process_state.lock();
@@ -1563,14 +1769,14 @@ test "stopping an antigravity turn that never acknowledges cancel ends only that
 test "a turn that stops in time is left alone by the cancel watchdog" {
     var first: platform_process.OwnedChild = undefined;
     var second: platform_process.OwnedChild = undefined;
-    try std.testing.expect(registerSession(&first, null, "watchdog-first"));
+    try std.testing.expect(registerSession(&first, null, "watchdog-first", false));
     active_process_state.lock();
     const stale = sessionForIdLocked("watchdog-first").?.generation;
     active_process_state.unlock();
     // The turn ends and the same process pointer is reused by a new turn.
     clearRegistration(&first);
-    try std.testing.expect(registerSession(&first, null, "watchdog-first"));
-    try std.testing.expect(registerSession(&second, null, "watchdog-second"));
+    try std.testing.expect(registerSession(&first, null, "watchdog-first", false));
+    try std.testing.expect(registerSession(&second, null, "watchdog-second", false));
     defer clearRegistration(&first);
     defer clearRegistration(&second);
 

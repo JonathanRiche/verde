@@ -37,6 +37,7 @@ pub const Result = struct {
 pub const Sink = struct {
     context: ?*anyopaque = null,
     on_thread_id: ?*const fn (?*anyopaque, []const u8) void = null,
+    on_thread_title: ?*const fn (?*anyopaque, []const u8) void = null,
     on_turn_id: ?*const fn (?*anyopaque, []const u8) void = null,
     on_stream_delta: ?*const fn (?*anyopaque, []const u8) void = null,
     on_stream_event: ?*const fn (?*anyopaque, harness.StreamEvent) void = null,
@@ -121,6 +122,7 @@ pub fn run(allocator: std.mem.Allocator, request: Request, sink: Sink) !Result {
         .sandbox_mode = sandboxModeForMode(request.provider, request.access_mode),
         .stream_context = sink.context,
         .on_thread_id = sink.on_thread_id,
+        .on_thread_title = sink.on_thread_title,
         .on_turn_id = sink.on_turn_id,
         .on_stream_delta = sink.on_stream_delta,
         .on_stream_event = sink.on_stream_event,

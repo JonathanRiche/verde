@@ -11,6 +11,7 @@ pub const AuthState = provider_types.AuthState;
 pub const MessageRole = provider_types.MessageRole;
 pub const ChatMessage = provider_types.ChatMessage;
 pub const ImageAttachment = provider_types.ImageAttachment;
+pub const EmbeddedResource = provider_types.EmbeddedResource;
 pub const ChatThreadSummary = provider_types.ChatThreadSummary;
 pub const ModelInfo = provider_types.ModelInfo;
 pub const freeModelInfos = provider_types.freeModelInfos;

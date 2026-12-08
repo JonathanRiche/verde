@@ -38,6 +38,9 @@ pub const Harness = struct {
     /// Replaces a provider-specific error emitted as assistant prose with a
     /// user-facing explanation. Returning null preserves ordinary text.
     agent_error_message: ?*const fn ([]const u8) ?[]const u8 = null,
+    /// When true, `agent_thought_chunk` text is streamed as `.output` on the
+    /// `.think` tool row instead of emitting only a content-less liveness pulse.
+    stream_thought_text: bool = false,
 };
 
 const Mutex = struct {
@@ -358,6 +361,8 @@ pub fn takeLineAlloc(allocator: std.mem.Allocator, reader: anytype) !?[]u8 {
 
 pub const Capabilities = struct {
     image: bool = false,
+    /// `promptCapabilities.embeddedContext`: agent accepts `resource` blocks in `session/prompt`.
+    embedded_context: bool = false,
     load_session: bool = false,
     list_sessions: bool = false,
     /// `sessionCapabilities.resume`: restore a session without replaying its
@@ -419,6 +424,7 @@ pub const SendPromptState = struct {
     thinking: bool = false,
     /// Count of thought segments seen this turn; keys the transient row ids.
     thought_segments: u32 = 0,
+    thought_text: std.ArrayList(u8) = .empty,
     /// Hash of the last plan published this turn. Agents resend the whole
     /// plan on every change, so identical resends are not repeated as cards.
     last_plan_hash: ?u64 = null,
@@ -426,6 +432,7 @@ pub const SendPromptState = struct {
     pub fn deinit(self: *SendPromptState, allocator: std.mem.Allocator) void {
         if (self.session_id) |session_id| allocator.free(session_id);
         self.reply.deinit(allocator);
+        self.thought_text.deinit(allocator);
         self.cursor.deinit(allocator);
     }
 };
@@ -519,6 +526,11 @@ pub fn handleSendPromptLine(
     // with one of Verde's initialize/session/prompt request ids.
     if (isMethod(parsed.value, "session/request_permission")) {
         try handlePermissionRequest(allocator, harness, parsed.value, request, stdin);
+        return .continue_reading;
+    }
+    if (isMethod(parsed.value, "elicitation/create") and serverRequestId(parsed.value) != null) {
+        finishThinking(request, state);
+        try handleElicitationRequest(allocator, harness, parsed.value, request, stdin);
         return .continue_reading;
     }
 
@@ -620,6 +632,12 @@ pub fn makeInitializeRequestAlloc(allocator: std.mem.Allocator, id: i64) ![]u8 {
     try stringify.endObject();
     try stringify.objectField("terminal");
     try stringify.write(false);
+    try stringify.objectField("elicitation");
+    try stringify.beginObject();
+    try stringify.objectField("form");
+    try stringify.beginObject();
+    try stringify.endObject();
+    try stringify.endObject();
     try stringify.endObject();
     try stringify.objectField("clientInfo");
     try stringify.beginObject();
@@ -734,9 +752,19 @@ pub fn makePromptRequestAlloc(
     request: provider_types.SendPromptRequest,
     image_supported: bool,
 ) ![]u8 {
+    return makePromptRequestWithCapabilitiesAlloc(allocator, id, session_id, request, .{ .image = image_supported });
+}
+
+pub fn makePromptRequestWithCapabilitiesAlloc(
+    allocator: std.mem.Allocator,
+    id: i64,
+    session_id: []const u8,
+    request: provider_types.SendPromptRequest,
+    capabilities: Capabilities,
+) ![]u8 {
     const images = try collectImageAttachments(allocator, request);
     defer allocator.free(images);
-    if (images.len > 0 and !image_supported) return error.AcpAttachmentsUnsupported;
+    if (images.len > 0 and !capabilities.image) return error.AcpAttachmentsUnsupported;
 
     var writer: std.Io.Writer.Allocating = .init(allocator);
     errdefer writer.deinit();
@@ -757,6 +785,25 @@ pub fn makePromptRequestAlloc(
     try stringify.endObject();
     for (images) |image| {
         try writeImageContentBlock(allocator, &stringify, image);
+    }
+    if (capabilities.embedded_context) {
+        for (request.resources) |resource| {
+            try stringify.beginObject();
+            try stringify.objectField("type");
+            try stringify.write("resource");
+            try stringify.objectField("resource");
+            try stringify.beginObject();
+            try stringify.objectField("uri");
+            try stringify.write(resource.uri);
+            if (resource.mime_type) |mime| {
+                try stringify.objectField("mimeType");
+                try stringify.write(mime);
+            }
+            try stringify.objectField("text");
+            try stringify.write(resource.text);
+            try stringify.endObject();
+            try stringify.endObject();
+        }
     }
     try stringify.endArray();
     try stringify.endObject();
@@ -861,6 +908,20 @@ pub fn makeSessionCloseRequestAlloc(allocator: std.mem.Allocator, id: i64, sessi
     return writer.toOwnedSlice();
 }
 
+/// Standard ACP `authenticate` with one of the agent's advertised `authMethods`.
+pub fn makeAuthenticateRequestAlloc(allocator: std.mem.Allocator, id: i64, method_id: []const u8) ![]u8 {
+    var writer: std.Io.Writer.Allocating = .init(allocator);
+    errdefer writer.deinit();
+    var stringify: std.json.Stringify = .{ .writer = &writer.writer, .options = .{} };
+    try stringify.write(.{
+        .jsonrpc = "2.0",
+        .id = id,
+        .method = "authenticate",
+        .params = .{ .methodId = method_id },
+    });
+    return writer.toOwnedSlice();
+}
+
 /// Standard ACP `auth/logout` when the agent advertises `agentCapabilities.auth.logout`.
 pub fn makeLogoutRequestAlloc(allocator: std.mem.Allocator, id: i64) ![]u8 {
     var writer: std.Io.Writer.Allocating = .init(allocator);
@@ -951,6 +1012,7 @@ pub fn parseCapabilities(value: std.json.Value) Capabilities {
     const sys_prompt = if (meta_agy) |a| getObjectField(a, "systemPrompt") else null;
     return .{
         .image = if (prompt) |p| getOptionalObjectBool(p, "image") orelse false else false,
+        .embedded_context = if (prompt) |p| getOptionalObjectBool(p, "embeddedContext") orelse false else false,
         .load_session = getOptionalObjectBool(agent, "loadSession") orelse false,
         .list_sessions = if (sessions) |s| sessionCapabilityPresent(s, "list") else false,
         .resume_session = if (sessions) |s| sessionCapabilityPresent(s, "resume") else false,
@@ -1078,9 +1140,13 @@ fn handleLiveSessionUpdate(
     const update = sessionUpdateObject(value) orelse return;
     const kind = getOptionalObjectString(update, "sessionUpdate") orelse return;
     if (std.mem.eql(u8, kind, "agent_thought_chunk")) {
-        // Reasoning text is never shown; like Codex, it only drives the
-        // transient "Thinking" indicator until visible output arrives.
-        startThinking(request, state);
+        if (harness.stream_thought_text) {
+            try streamThoughtChunk(allocator, request, state, contentText(update));
+        } else {
+            // Reasoning text is never shown; like Codex, it only drives the
+            // transient "Thinking" indicator until visible output arrives.
+            startThinking(request, state);
+        }
         return;
     }
     if (std.mem.eql(u8, kind, "agent_message_chunk")) {
@@ -1112,6 +1178,15 @@ fn handleLiveSessionUpdate(
         try state.reply.appendSlice(allocator, text);
         if (request.on_stream_delta) |on_stream_delta| {
             on_stream_delta(request.stream_context, text);
+        }
+        return;
+    }
+    if (std.mem.eql(u8, kind, "session_info_update")) {
+        if (getOptionalObjectString(update, "title")) |raw_title| {
+            const trimmed = std.mem.trim(u8, raw_title, " \t\r\n");
+            if (trimmed.len > 0) {
+                if (request.on_thread_title) |on_thread_title| on_thread_title(request.stream_context, trimmed);
+            }
         }
         return;
     }
@@ -1202,6 +1277,33 @@ fn planBodyAlloc(allocator: std.mem.Allocator, update: std.json.Value) !?[]u8 {
     return try body.toOwnedSlice();
 }
 
+const MAX_THOUGHT_SEGMENT_BYTES: usize = 4096;
+
+fn streamThoughtChunk(
+    allocator: std.mem.Allocator,
+    request: provider_types.SendPromptRequest,
+    state: *SendPromptState,
+    maybe_text: ?[]const u8,
+) !void {
+    if (!state.thinking) {
+        state.thinking = true;
+        state.thought_segments +|= 1;
+        state.thought_text.clearRetainingCapacity();
+    }
+    if (maybe_text) |chunk| {
+        if (chunk.len > 0 and state.thought_text.items.len < MAX_THOUGHT_SEGMENT_BYTES) {
+            const remaining = MAX_THOUGHT_SEGMENT_BYTES - state.thought_text.items.len;
+            try state.thought_text.appendSlice(allocator, truncateUtf8(chunk, remaining));
+        }
+    }
+    const text = std.mem.trim(u8, state.thought_text.items, " \t\r\n");
+    if (text.len > 0) {
+        emitThinkUpdate(request, state.thought_segments, .in_progress, "Thinking", text);
+    } else {
+        emitThinkStatus(request, state.thought_segments, .in_progress);
+    }
+}
+
 /// Opens a content-less `think` row so the GUI shows "Thinking" while an
 /// agent streams reasoning. The shared upsert drops the row again once the
 /// terminal status lands, mirroring Codex reasoning items.
@@ -1209,24 +1311,42 @@ fn startThinking(request: provider_types.SendPromptRequest, state: *SendPromptSt
     if (state.thinking) return;
     state.thinking = true;
     state.thought_segments +|= 1;
+    state.thought_text.clearRetainingCapacity();
     emitThinkStatus(request, state.thought_segments, .in_progress);
 }
 
 fn finishThinking(request: provider_types.SendPromptRequest, state: *SendPromptState) void {
     if (!state.thinking) return;
     state.thinking = false;
-    emitThinkStatus(request, state.thought_segments, .completed);
+    const text = std.mem.trim(u8, state.thought_text.items, " \t\r\n");
+    if (text.len > 0) {
+        emitThinkUpdate(request, state.thought_segments, .completed, "Thought", text);
+    } else {
+        emitThinkStatus(request, state.thought_segments, .completed);
+    }
+    state.thought_text.clearRetainingCapacity();
 }
 
 fn emitThinkStatus(request: provider_types.SendPromptRequest, segment: u32, status: provider_types.ToolCallStatus) void {
+    emitThinkUpdate(request, segment, status, "", null);
+}
+
+fn emitThinkUpdate(
+    request: provider_types.SendPromptRequest,
+    segment: u32,
+    status: provider_types.ToolCallStatus,
+    title: []const u8,
+    output: ?[]const u8,
+) void {
     const on_stream_event = request.on_stream_event orelse return;
     var id_buf: [32]u8 = undefined;
     const call_id = std.fmt.bufPrint(&id_buf, "acp-thought-{d}", .{segment}) catch return;
     on_stream_event(request.stream_context, .{ .tool_call = .{
         .call_id = call_id,
-        .title = "",
+        .title = title,
         .kind = .think,
         .status = status,
+        .output = output,
     } });
 }
 
@@ -1470,6 +1590,161 @@ fn handlePermissionRequest(
     }
 }
 
+fn handleElicitationRequest(
+    allocator: std.mem.Allocator,
+    harness: Harness,
+    value: std.json.Value,
+    request: provider_types.SendPromptRequest,
+    stdin: ?std.Io.File,
+) !void {
+    const id = serverRequestId(value) orelse return;
+    const response = try elicitationResponseAlloc(allocator, harness, id, getObjectField(value, "params") orelse .null, request);
+    defer allocator.free(response);
+    if (stdin) |file| try writeJsonLineToFile(allocator, file, response);
+}
+
+/// Translates ACP `elicitation/create` forms into Verde's approval/choice
+/// callback. Handles empty confirmation schemas, booleans, and enum/choice
+/// questions; declines unsupported free-text schemas so the agent falls back
+/// to asking in chat.
+fn elicitationResponseAlloc(
+    allocator: std.mem.Allocator,
+    harness: Harness,
+    id: std.json.Value,
+    params: std.json.Value,
+    request: provider_types.SendPromptRequest,
+) ![]u8 {
+    if (request.on_should_stop) |should_stop| {
+        if (should_stop(request.stream_context)) return elicitationActionAlloc(allocator, id, "cancel");
+    }
+    const callback = request.on_approval_request orelse return elicitationActionAlloc(allocator, id, "decline");
+    const message = getOptionalObjectString(params, "message") orelse harness.permission_default_title;
+    const schema = getObjectField(params, "requestedSchema") orelse .null;
+    const props_value = getObjectField(schema, "properties");
+
+    if (props_value == null or props_value.? != .object or props_value.?.object.count() == 0) {
+        const call_id = try std.json.Stringify.valueAlloc(allocator, id, .{});
+        defer allocator.free(call_id);
+        const decision = callback(request.stream_context, .{
+            .call_id = call_id,
+            .title = harness.assistant_author,
+            .body = message,
+        });
+        if (request.on_should_stop) |should_stop| {
+            if (should_stop(request.stream_context)) return elicitationActionAlloc(allocator, id, "cancel");
+        }
+        return if (decision == .approve)
+            std.json.Stringify.valueAlloc(allocator, .{ .jsonrpc = "2.0", .id = id, .result = .{ .action = "accept", .content = .{} } }, .{})
+        else
+            elicitationActionAlloc(allocator, id, "decline");
+    }
+
+    const props = props_value.?.object;
+    // Validate every property is answerable through boolean/choice prompts
+    // before prompting the user; otherwise decline cleanly so the agent asks in chat.
+    var check_it = props.iterator();
+    while (check_it.next()) |entry| {
+        if (!elicitationPropertySupported(entry.value_ptr.*)) {
+            return elicitationActionAlloc(allocator, id, "decline");
+        }
+    }
+
+    var writer: std.Io.Writer.Allocating = .init(allocator);
+    errdefer writer.deinit();
+    var stringify: std.json.Stringify = .{ .writer = &writer.writer, .options = .{} };
+    try stringify.beginObject();
+    try stringify.objectField("jsonrpc");
+    try stringify.write("2.0");
+    try stringify.objectField("id");
+    try stringify.write(id);
+    try stringify.objectField("result");
+    try stringify.beginObject();
+    try stringify.objectField("action");
+    try stringify.write("accept");
+    try stringify.objectField("content");
+    try stringify.beginObject();
+
+    var it = props.iterator();
+    var field_index: usize = 0;
+    while (it.next()) |entry| : (field_index += 1) {
+        const key = entry.key_ptr.*;
+        const prop = entry.value_ptr.*;
+        const prop_title = getOptionalObjectString(prop, "title") orelse getOptionalObjectString(prop, "description") orelse key;
+        const prop_type = getOptionalObjectString(prop, "type") orelse "";
+
+        if (std.mem.eql(u8, prop_type, "boolean")) {
+            var call_buf: [64]u8 = undefined;
+            const call_id = std.fmt.bufPrint(&call_buf, "acp-elicit-{d}", .{field_index}) catch "acp-elicit";
+            const body = try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ message, prop_title });
+            defer allocator.free(body);
+            const decision = callback(request.stream_context, .{
+                .call_id = call_id,
+                .title = harness.assistant_author,
+                .body = body,
+            });
+            if (request.on_should_stop) |should_stop| {
+                if (should_stop(request.stream_context)) return elicitationActionAlloc(allocator, id, "cancel");
+            }
+            try stringify.objectField(key);
+            try stringify.write(decision == .approve);
+            continue;
+        }
+
+        if (getObjectField(prop, "enum")) |enum_val| {
+            if (enum_val == .array) {
+                var chosen: ?[]const u8 = null;
+                for (enum_val.array.items, 0..) |opt, opt_index| {
+                    if (opt != .string) continue;
+                    var call_buf: [64]u8 = undefined;
+                    const call_id = std.fmt.bufPrint(&call_buf, "acp-elicit-{d}-{d}", .{ field_index, opt_index }) catch "acp-elicit";
+                    const body = try std.fmt.allocPrint(allocator, "{s}\n\n{s}\nOption: {s}", .{ message, prop_title, opt.string });
+                    defer allocator.free(body);
+                    const decision = callback(request.stream_context, .{
+                        .call_id = call_id,
+                        .title = harness.assistant_author,
+                        .body = body,
+                    });
+                    if (request.on_should_stop) |should_stop| {
+                        if (should_stop(request.stream_context)) return elicitationActionAlloc(allocator, id, "cancel");
+                    }
+                    if (decision == .approve) {
+                        chosen = opt.string;
+                        break;
+                    }
+                }
+                const selected = chosen orelse return elicitationActionAlloc(allocator, id, "decline");
+                try stringify.objectField(key);
+                try stringify.write(selected);
+                continue;
+            }
+        }
+    }
+
+    try stringify.endObject();
+    try stringify.endObject();
+    try stringify.endObject();
+    return writer.toOwnedSlice();
+}
+
+fn elicitationPropertySupported(prop: std.json.Value) bool {
+    if (prop != .object) return false;
+    const prop_type = getOptionalObjectString(prop, "type") orelse "";
+    if (std.mem.eql(u8, prop_type, "boolean")) return true;
+    if (getObjectField(prop, "enum")) |enum_val| {
+        if (enum_val == .array and enum_val.array.items.len > 0) {
+            for (enum_val.array.items) |item| {
+                if (item != .string) return false;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+fn elicitationActionAlloc(allocator: std.mem.Allocator, id: std.json.Value, action: []const u8) ![]u8 {
+    return std.json.Stringify.valueAlloc(allocator, .{ .jsonrpc = "2.0", .id = id, .result = .{ .action = action } }, .{});
+}
+
 fn permissionOptionId(params: std.json.Value, decision: provider_types.ApprovalDecision) ?[]const u8 {
     const options = getObjectField(params, "options") orelse return null;
     if (options != .array) return null;
@@ -1541,7 +1816,11 @@ fn toolEventAlloc(allocator: std.mem.Allocator, update: std.json.Value) !?ToolEv
     errdefer if (error_text) |value| allocator.free(value);
     const locations = try toolLocationsAlloc(allocator, update);
     errdefer if (locations) |value| allocator.free(value);
-    const raw = try jsonValueCompactAlloc(allocator, update);
+    const raw_full = try jsonValueCompactAlloc(allocator, update);
+    const raw = if (raw_full.len <= 16 * 1024) raw_full else blk: {
+        allocator.free(raw_full);
+        break :blk try allocator.dupe(u8, "");
+    };
     errdefer allocator.free(raw);
 
     const has_meaningful_content = input != null or output != null or error_text != null or locations != null;
@@ -1650,7 +1929,18 @@ fn toolTitleAlloc(allocator: std.mem.Allocator, update: std.json.Value) ![]u8 {
     if (mcpToolName(update)) |tool_name| {
         return std.fmt.allocPrint(allocator, "MCP: {s}", .{tool_name});
     }
-    if (toolTitle(update)) |title| return allocator.dupe(u8, title);
+    if (toolTitle(update)) |title| {
+        if (provider_types.isSubagentToolName(title)) {
+            const raw_input = getObjectField(update, "rawInput") orelse nested_input: {
+                const tool_call = getObjectField(update, "toolCall") orelse break :nested_input null;
+                break :nested_input getObjectField(tool_call, "rawInput");
+            };
+            if (raw_input) |input| {
+                if (getTrimmedObjectString(input, "Role")) |role| return allocator.dupe(u8, role);
+            }
+        }
+        return allocator.dupe(u8, title);
+    }
     return allocator.dupe(u8, "");
 }
 
@@ -2540,4 +2830,124 @@ test "parseCapabilities and session setup gate additionalDirectories, close, and
     const logout_req = try makeLogoutRequestAlloc(allocator, 10);
     defer allocator.free(logout_req);
     try std.testing.expect(std.mem.indexOf(u8, logout_req, "\"method\":\"auth/logout\"") != null);
+
+    const auth_req = try makeAuthenticateRequestAlloc(allocator, 11, "oauth-personal");
+    defer allocator.free(auth_req);
+    try std.testing.expect(std.mem.indexOf(u8, auth_req, "\"method\":\"authenticate\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, auth_req, "\"methodId\":\"oauth-personal\"") != null);
+}
+
+test "live session_info_update, embedded resources, and elicitation forms" {
+    const allocator = std.testing.allocator;
+    const Capture = struct {
+        title: [64]u8 = undefined,
+        title_len: usize = 0,
+        fn onTitle(ctx: ?*anyopaque, title: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.title_len = @min(title.len, self.title.len);
+            @memcpy(self.title[0..self.title_len], title[0..self.title_len]);
+        }
+        fn approve(_: ?*anyopaque, _: provider_types.ApprovalRequest) provider_types.ApprovalDecision {
+            return .approve;
+        }
+    };
+    var capture: Capture = .{};
+    var state: SendPromptState = .{ .prompt_submitted = true };
+    defer state.deinit(allocator);
+    const req = provider_types.SendPromptRequest{
+        .prompt = "hi",
+        .resources = &.{.{ .uri = "file:///w/a.zig", .mime_type = "text/plain", .text = "const x = 1;" }},
+        .stream_context = &capture,
+        .on_thread_title = Capture.onTitle,
+        .on_approval_request = Capture.approve,
+    };
+
+    const title_line =
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"session_info_update","title":"Refactored ACP"}}}
+    ;
+    _ = try handleSendPromptLine(allocator, TEST_HARNESS, title_line, req, &state, null);
+    try std.testing.expectEqualStrings("Refactored ACP", capture.title[0..capture.title_len]);
+
+    const prompt_with_res = try makePromptRequestWithCapabilitiesAlloc(allocator, 3, "s", req, .{ .embedded_context = true });
+    defer allocator.free(prompt_with_res);
+    try std.testing.expect(std.mem.indexOf(u8, prompt_with_res, "\"type\":\"resource\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt_with_res, "\"uri\":\"file:///w/a.zig\"") != null);
+
+    var confirm_params = try std.json.parseFromSlice(std.json.Value, allocator,
+        \\{"message":"Proceed?","requestedSchema":{"type":"object","properties":{}}}
+    , .{});
+    defer confirm_params.deinit();
+    const confirm_resp = try elicitationResponseAlloc(allocator, TEST_HARNESS, .{ .integer = 40 }, confirm_params.value, req);
+    defer allocator.free(confirm_resp);
+    try std.testing.expect(std.mem.indexOf(u8, confirm_resp, "\"action\":\"accept\"") != null);
+
+    var enum_params = try std.json.parseFromSlice(std.json.Value, allocator,
+        \\{"message":"Pick mode","requestedSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["fast","safe"]}}}}
+    , .{});
+    defer enum_params.deinit();
+    const enum_resp = try elicitationResponseAlloc(allocator, TEST_HARNESS, .{ .integer = 41 }, enum_params.value, req);
+    defer allocator.free(enum_resp);
+    try std.testing.expect(std.mem.indexOf(u8, enum_resp, "\"mode\":\"fast\"") != null);
+
+    var text_params = try std.json.parseFromSlice(std.json.Value, allocator,
+        \\{"message":"Enter token","requestedSchema":{"type":"object","properties":{"token":{"type":"string"}}}}
+    , .{});
+    defer text_params.deinit();
+    const text_resp = try elicitationResponseAlloc(allocator, TEST_HARNESS, .{ .integer = 42 }, text_params.value, req);
+    defer allocator.free(text_resp);
+    try std.testing.expect(std.mem.indexOf(u8, text_resp, "\"action\":\"decline\"") != null);
+}
+
+test "invoke_subagent maps to subagent kind with Role title and stream_thought_text emits thought output" {
+    const allocator = std.testing.allocator;
+    const Capture = struct {
+        kind: ?provider_types.ToolCallKind = null,
+        title: [64]u8 = undefined,
+        title_len: usize = 0,
+        output: [128]u8 = undefined,
+        output_len: usize = 0,
+        fn onEvent(ctx: ?*anyopaque, event: provider_types.StreamEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            switch (event) {
+                .tool_call => |call| {
+                    self.kind = call.kind;
+                    self.title_len = @min(call.title.len, self.title.len);
+                    @memcpy(self.title[0..self.title_len], call.title[0..self.title_len]);
+                    if (call.output) |out| {
+                        self.output_len = @min(out.len, self.output.len);
+                        @memcpy(self.output[0..self.output_len], out[0..self.output_len]);
+                    }
+                },
+                else => {},
+            }
+        }
+    };
+    var capture: Capture = .{};
+    var state: SendPromptState = .{ .prompt_submitted = true };
+    defer state.deinit(allocator);
+    const req = provider_types.SendPromptRequest{
+        .prompt = "hi",
+        .stream_context = &capture,
+        .on_stream_event = Capture.onEvent,
+    };
+    const agy_harness: Harness = .{
+        .diagnostics_category = .antigravity_acp,
+        .assistant_author = "Antigravity",
+        .permission_default_title = "Permission",
+        .stream_thought_text = true,
+    };
+
+    const thought =
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Checking ACP handlers..."}}}}
+    ;
+    _ = try handleSendPromptLine(allocator, agy_harness, thought, req, &state, null);
+    try std.testing.expectEqual(provider_types.ToolCallKind.think, capture.kind.?);
+    try std.testing.expectEqualStrings("Checking ACP handlers...", capture.output[0..capture.output_len]);
+
+    const subagent =
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":"tc-1","title":"Run invoke_subagent","kind":"other","status":"in_progress","rawInput":{"Role":"Codebase Researcher","TypeName":"research"}}}}
+    ;
+    _ = try handleSendPromptLine(allocator, agy_harness, subagent, req, &state, null);
+    try std.testing.expectEqual(provider_types.ToolCallKind.subagent, capture.kind.?);
+    try std.testing.expectEqualStrings("Codebase Researcher", capture.title[0..capture.title_len]);
 }
