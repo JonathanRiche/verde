@@ -2169,7 +2169,8 @@ fn renderCompanionsSection(state: *runtime.AppState, rect: palette.Rect, clip: p
         const row: palette.Rect = .{ .x = rect.x, .y = y, .w = rect.w, .h = row_h };
         y += row_h;
         const hovered = companionsHovered(.companion_row, index);
-        if (info.active and panel_open) {
+        const main_selected = state.companionMainViewActive() and state.companion_roster.indexForThread(state.currentProject().id, state.currentThread().local_thread_id) == index;
+        if (main_selected or (info.active and panel_open)) {
             queuePaletteRoundedRect(state, row, paletteColor(selectedRowFill()), theme.scaledUi(8.0));
         } else if (hovered) {
             queuePaletteRoundedRect(state, row, paletteColor(hoverFill()), theme.scaledUi(8.0));
@@ -3083,7 +3084,7 @@ fn renderOpenPaneRow(
         null;
     // One selected treatment per pane: a pane that is also an ACTIVE row
     // keeps its selected fill on the ACTIVE row only.
-    const focused = state.sidebarProjectIndex() == project_index and layout.focused_pane_id == pane.id and
+    const focused = state.sidebarPaneSelected(project_index, pane.id) and
         (show_workspace_tag or !paneShownInActive(project_index, pane.id));
     const hovered = state.transcript_controller.palette_mouse_in_workspace and rectContainsPoint(rect, state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y);
     // Selection is the only accent fill; hover is a neutral tint so a

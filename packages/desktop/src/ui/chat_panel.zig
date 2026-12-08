@@ -988,7 +988,9 @@ pub fn renderWorkspaceAtForPaneWithReserveAndTranscriptLayoutWidth(
 
     // Paint after the transcript so the opaque header strip wins over any scrolled
     // message geometry or GL text that would otherwise overlap the title bar.
-    renderHeader(state, header, header_right_reserve, pane_id);
+    if (state.companionMainViewActive()) {
+        queueChromeLabel(state, .{ .x = header.x + theme.scaledUi(28), .y = header.y + theme.scaledUi(12), .w = @max(header.w - theme.scaledUi(110), 0), .h = theme.scaledUi(28) }, state.companion_controller.identity.name.slice(), paletteColor(theme.COLOR_WHITE), theme.scaledUi(18), header);
+    } else renderHeader(state, header, header_right_reserve, pane_id);
     if (workspace_header_hit_count > 0) {
         const header_hit = &workspace_header_hits[workspace_header_hit_count - 1];
         companion_chat_bits.registerBackPill(state, header_hit.companion_back_rect, header_hit.companion_back_index, live_composer);
@@ -1244,7 +1246,14 @@ pub fn handleLinkedChatsMouseButton(state: *app_state.AppState, x: f32, y: f32, 
         .open => state.openLinkedChat(hit.workspace_id.slice(), hit.local_thread_id.slice()),
         .hide => state.clearLinkedChats(hit.workspace_id.slice(), hit.parent_id.slice(), hit.link_id.slice()),
         .clear_done => state.clearLinkedChats(hit.workspace_id.slice(), hit.parent_id.slice(), null),
-        .agents_view => state.setSidePanelView(.agents),
+        .agents_view => {
+            if (state.companionMainViewActive()) {
+                state.setSidePanelOpen(true);
+                state.companion_controller.inspector_page = .companion;
+                state.companion_controller.full_tab = .crew;
+                state.markDirty();
+            } else state.setSidePanelView(.agents);
+        },
         .agents_dismiss => {
             // link_id carries the spawn signature the bar was showing.
             const signature = std.fmt.parseInt(u64, hit.link_id.slice(), 10) catch return true;
@@ -1624,6 +1633,8 @@ var agents_auto_opened_next: usize = 0;
 var agents_auto_open_watch: u64 = 0;
 
 fn maybeAutoOpenAgentsPanel(state: *app_state.AppState, thread_key: u64, activity: AgentActivity) void {
+    // The companion already has Crew navigation; never open a second inspector.
+    if (state.companionMainViewActive()) return;
     if (agents_auto_open_watch == thread_key) {
         if (!activity.waiting()) {
             agents_auto_open_watch = 0;
@@ -1748,6 +1759,7 @@ fn agentsBarHeadline(buf: []u8, bar: *const AgentsBar) []const u8 {
         return std.fmt.bufPrint(buf, "{d} agent{s} need{s} input{s}{s}", .{ activity.attention, if (activity.attention == 1) "" else "s", if (activity.attention == 1) "s" else "", sep, elapsed }) catch "Agent needs input";
     }
     if (activity.finished == 0) {
+        if (!bar.quiet) return std.fmt.bufPrint(buf, "{d} agent{s} working{s}{s}", .{ activity.active, if (activity.active == 1) "" else "s", sep, elapsed }) catch "Agents working";
         return std.fmt.bufPrint(buf, "Waiting on {d} agent{s}{s}{s}", .{ activity.active, if (activity.active == 1) "" else "s", sep, elapsed }) catch "Waiting on agents";
     }
     return std.fmt.bufPrint(buf, "{d} of {d} agents done{s}{s}", .{ activity.finished, activity.total, sep, elapsed }) catch "Waiting on agents";
@@ -1780,7 +1792,7 @@ fn renderAgentsBar(state: *app_state.AppState, rect: palette.Rect, bar: *const A
     // agent's own mark (an approval wait is a waiting dot too).
     if (done) {
         queueLinkedChatStatusDot(state, rect.x + pad, cy, if (bar.done_failed > 0) .failed else .completed, rect);
-    } else if (bar.activity.attention == 0 and bar.activity.waiting()) {
+    } else if (bar.quiet and bar.activity.attention == 0 and bar.activity.waiting()) {
         queueWaitingStatusMark(state, rect.x + pad, cy, rect);
     } else {
         queueLinkedChatStatusDot(state, rect.x + pad, cy, bar.activity.urgent, rect);
@@ -3953,6 +3965,12 @@ fn workspaceHeaderControlHit(x: f32, y: f32) ?*WorkspaceHeaderHitCache {
         }
     }
     return null;
+}
+
+pub fn renderInspectorActions(state: *app_state.AppState, rect: palette.Rect) [5]palette.Rect {
+    renderHeader(state, rect, 0, state.sidePanelChatPaneId());
+    const hit = &workspace_header_hits[workspace_header_hit_count - 1];
+    return .{ hit.open_main_rect, hit.chevron_rect, hit.git_main_rect, hit.git_chevron_rect, hit.issue_badge_rect };
 }
 
 fn renderHeader(state: *app_state.AppState, rect: palette.Rect, right_reserve: f32, pane_id: ?app_state.WorkspacePaneId) void {
@@ -6251,7 +6269,7 @@ fn transcriptPendingStreamHeight(state: *app_state.AppState, thread: *const app_
         total += pendingSingleRowHeight(state, event, send_state.started_at_ms, msg_idx, column_width, variant_hash) + theme.scaledUi(12.0);
         pi += 1;
     }
-    if (!folded) {
+    if (!folded and (live == null or send_state.streamRevealedText().len > 0)) {
         const stream_msg_idx = base + send_state.pending_events.items.len;
         total += pendingStreamBodyHeight(state, send_state, stream_msg_idx, column_width, variant_hash) + theme.scaledUi(12.0);
     }
@@ -6336,7 +6354,7 @@ fn renderCompanionLiveStatus(state: *app_state.AppState, send_state: anytype, st
     companion_ui.drawSidebarAvatarAt(state, status.index, .{ .x = row.x + theme.scaledUi(6.0), .y = row.y + theme.scaledUi(4.0), .w = avatar, .h = avatar }, clip);
     const text = switch (label) {
         .working => "Working\u{2026}",
-        .thinking => "Thinking\u{2026}",
+        .thinking => if (send_state.streamRevealedText().len > 0) "Replying\u{2026}" else "Thinking\u{2026}",
         .needs_you => "Needs you",
     };
     const font = theme.scaledUi(13.5);
@@ -6515,7 +6533,7 @@ fn renderPendingTranscriptStream(state: *app_state.AppState, thread: *const app_
         // composer; the turn's own label stays "Working".
         formatPendingWorkingLabel(&status_buf, send_state.started_at_ms, thinking);
     var header_y = folded_group_y;
-    if (folded) {
+    if (folded or (live != null and stream_text.len == 0)) {
         renderTurnFinishLines(state, column, y, clip, agents[0..agent_count]);
     } else {
         const body: []const u8 = if (stream_text.len > 0) stream_text else "Waiting for streamed output...";
@@ -6532,7 +6550,8 @@ fn renderPendingTranscriptStream(state: *app_state.AppState, thread: *const app_
                 .y = y,
                 .height = assistant_h,
             });
-            renderTranscriptBubbleFromParts(state, column, y, assistant_h, .assistant, working_label, body, stream_text.len == 0, stream_plain, clip, stream_msg_idx, stream_text.len > 0, true);
+            const reply_label = if (live) |status| state.companion_roster.entries[status.index].name.slice() else working_label;
+            renderTranscriptBubbleFromParts(state, column, y, assistant_h, .assistant, reply_label, body, stream_text.len == 0, stream_plain, clip, stream_msg_idx, stream_text.len > 0, live == null);
         }
         renderTurnFinishLines(state, column, y + assistant_h + theme.scaledUi(12.0), clip, agents[0..agent_count]);
         header_y = y;
@@ -6541,7 +6560,7 @@ fn renderPendingTranscriptStream(state: *app_state.AppState, thread: *const app_
     // group's header); once that has scrolled out of view, keep it pinned to
     // the viewport's top edge.
     const header_visible = header_y + theme.scaledUi(STICKY_TURN_HEADER_CSS) >= clip.y and header_y <= clip.y + clip.h;
-    if (send_state.local_command or header_visible) return false;
+    if (live != null or send_state.local_command or header_visible) return false;
     renderStickyTurnStatus(state, strip_clip, working_label, activity);
     return true;
 }
@@ -8260,6 +8279,12 @@ const RowAttribution = struct {
 /// thread is `from_thread`, else "Parent agent"); only unfenced human
 /// steers read "You". Null keeps the default label.
 fn rowAttribution(state: *app_state.AppState, buf: []u8, role: app_state.ChatRole, author: []const u8, body: []const u8, message_id: ?[]const u8) ?RowAttribution {
+    if (role == .assistant and state.project_controller.projects.items.len > 0) {
+        if (companion_transcript.companionForThread(state, state.currentThread())) |index| {
+            const entry = &state.companion_roster.entries[index];
+            return .{ .label = entry.name.slice(), .appearance = entry.appearance() };
+        }
+    }
     const fenced = parentSteerBody(role, body) != null;
     const steer_id = if (message_id) |id| std.mem.indexOf(u8, id, ":steer:") != null else false;
     const steering = fenced or steer_id or isSteeringAuthor(role, author);
@@ -14081,6 +14106,60 @@ const CursorBenchFixture = struct {
         self.tmp.cleanup();
     }
 };
+
+test "companion chat renders one live status and names streamed and completed replies" {
+    const allocator = std.testing.allocator;
+    var fixture = try CursorBenchFixture.init(allocator, 0, 0);
+    defer fixture.deinit(allocator);
+    const state = fixture.state;
+    const project = &state.project_controller.projects.items[0];
+    const home_id = try allocator.dupeZ(u8, companion_roster.HOME_WORKSPACE_ID);
+    allocator.free(project.id);
+    project.id = home_id;
+    state.app_config.companion_enabled = true;
+    state.companion_roster = .{ .loaded = true, .count = 1 };
+    const entry = &state.companion_roster.entries[0];
+    entry.id.set("cmp_j");
+    entry.name.set("Juniper");
+    entry.home_workspace_id.set(companion_roster.HOME_WORKSPACE_ID);
+    entry.thread_id.set(state.currentThread().local_thread_id);
+    const hasText = struct {
+        fn check(batch: *const palette.RenderBatch, needle: []const u8) bool {
+            for (batch.commands.items) |command| {
+                if (command.kind == .text and std.mem.indexOf(u8, command.text, needle) != null) return true;
+            }
+            return false;
+        }
+    }.check;
+    fixture.renderTail();
+    try std.testing.expect(hasText(&state.palette_overlay_batch, "Thinking"));
+    try std.testing.expect(!hasText(&state.palette_overlay_batch, "Waiting for streamed output"));
+    try std.testing.expect(firstPendingRowHit(null) == null);
+    const send_state = state.currentThreadMutable().send_state;
+    try send_state.partial_text.appendSlice(std.heap.page_allocator, "Here is the reply.");
+    send_state.reveal_len = send_state.partial_text.items.len;
+    for ([_]f32{ 480, 720, 1100 }) |width| {
+        fixture.column.w = width;
+        fixture.renderTail();
+        try std.testing.expect(hasText(&state.palette_overlay_batch, "Juniper"));
+        try std.testing.expect(!hasText(&state.palette_overlay_batch, "Working"));
+        try std.testing.expect(firstPendingRowHit(null) != null);
+    }
+    send_state.status = .idle;
+    var buf: [160]u8 = undefined;
+    const attribution = rowAttribution(state, &buf, .assistant, "Codex", "Here is the reply.", null).?;
+    try std.testing.expectEqualStrings("Juniper", attribution.label);
+    try std.testing.expect(attribution.appearance != null);
+    // Concurrent child work is distinct from the companion's own reply.
+    var bar: AgentsBar = undefined;
+    bar.mode = .working;
+    bar.activity = .{ .active = 1, .total = 1 };
+    bar.elapsed_len = 0;
+    bar.quiet = false;
+    try std.testing.expectEqualStrings("1 agent working", agentsBarHeadline(&buf, &bar));
+    bar.quiet = true;
+    try std.testing.expectEqualStrings("Waiting on 1 agent", agentsBarHeadline(&buf, &bar));
+}
 
 fn firstPendingRowHit(pending_index: ?usize) ?PendingRowHit {
     for (pending_row_hits[0..pending_row_hit_count]) |hit| {

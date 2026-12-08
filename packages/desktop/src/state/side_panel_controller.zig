@@ -50,6 +50,7 @@ pub fn toggleSidePanel(self: anytype) void {
     };
     panel.open = !panel.open;
     if (!panel.open) {
+        if (self.companionMainViewActive()) self.companion_controller.closeMenu();
         self.browser_controller.address_focused = false;
         self.unfocusBrowserPane();
     }
@@ -65,7 +66,12 @@ pub fn setSidePanelView(self: anytype, view: SidePanelView) void {
     const layout = selectedLayout(self) orelse return;
     const tab_id = layout.focusedTabId() orelse return;
     const panel = layout.sidePanelMutable(self.allocator, tab_id) catch return;
-    if (panel.open and panel.view == view) return;
+    const companion_switch = self.companionMainViewActive() and self.companion_controller.inspector_page != .workspace;
+    if (companion_switch) self.companion_controller.inspector_page = .workspace;
+    if (panel.open and panel.view == view) {
+        if (companion_switch) self.markDirty();
+        return;
+    }
     panel.open = true;
     panel.view = view;
     if (view != .browser) {
@@ -119,6 +125,7 @@ pub fn showSidePanelFile(self: anytype, pane_id: WorkspacePaneId) void {
     if (!layout.isDockedFilePane(tab_id, pane_id)) return;
     const panel = layout.sidePanelMutable(self.allocator, tab_id) catch return;
     if (panel.view == .changes or panel.view == .files) panel.return_view = panel.view;
+    if (self.companionMainViewActive()) self.companion_controller.inspector_page = .workspace;
     panel.open = true;
     panel.view = .file;
     panel.file_pane_id = pane_id;

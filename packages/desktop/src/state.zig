@@ -7112,6 +7112,7 @@ pub const AppState = struct {
 
     pub fn selectProjectAtIndex(self: *AppState, index: usize) bool {
         if (index >= self.project_controller.projects.items.len) return false;
+        self.rememberCompanionReturnWorkspace(index);
         const switch_started_ms = platform_runtime.unixTimestampMs();
         const hydration_generation_before_focus = self.transcriptHydrationGeneration();
         defer {
@@ -8813,6 +8814,7 @@ pub const AppState = struct {
         if (project_index >= self.project_controller.projects.items.len) return;
         const project = &self.project_controller.projects.items[project_index];
         if (thread_index >= project.threads.items.len) return;
+        self.rememberCompanionReturnWorkspace(project_index);
         self.project_controller.selected_index = project_index;
         project.selected_thread_index = thread_index;
         self.focusProjectThreadInWorkspace(project_index, thread_index) catch |err| {
@@ -14801,6 +14803,23 @@ pub const AppState = struct {
         return selected;
     }
 
+    /// Shared by notification/thread reveals and explicit companion navigation.
+    fn rememberCompanionReturnWorkspace(self: *AppState, destination: usize) void {
+        const projects = self.project_controller.projects.items;
+        const current = self.project_controller.selected_index;
+        if (destination >= projects.len or current >= projects.len) return;
+        if (isCompanionsWorkspace(&projects[destination]) and !isCompanionsWorkspace(&projects[current])) self.companion_view_return_id.set(projects[current].id);
+    }
+
+    /// Highlight the pane actually displayed, independently of the workspace
+    /// remembered for the companion's return navigation.
+    pub fn sidebarPaneSelected(self: *const AppState, project_index: usize, pane_id: WorkspacePaneId) bool {
+        const projects = self.project_controller.projects.items;
+        if (project_index >= projects.len or project_index != self.project_controller.selected_index) return false;
+        if (isCompanionsWorkspace(&projects[project_index])) return false;
+        return projects[project_index].workspace_layout.focused_pane_id == pane_id;
+    }
+
     /// The pinned "Companions" sidebar row (Settings → Companion).
     pub fn companionSidebarEntryVisible(self: *const AppState) bool {
         return self.isCompanionEnabled() and self.app_config.companion_sidebar_entry;
@@ -15484,6 +15503,7 @@ pub const AppState = struct {
     /// and gets it back when the panel closes.
     pub fn openCompanion(self: *AppState) void {
         if (!self.isCompanionEnabled()) return;
+        if (self.openCompanionMainView(self.companion_roster.active_index)) return;
         const was_open = self.companion_controller.visibility == .sidecar_open;
         self.companion_controller.show();
         if (was_open) return;
@@ -15495,6 +15515,10 @@ pub const AppState = struct {
 
     pub fn toggleCompanion(self: *AppState) void {
         if (!self.isCompanionEnabled()) return;
+        if (self.companionMainViewActive()) {
+            self.closeCompanion();
+            return;
+        }
         if (self.companion_controller.visibility == .collapsed_chip) {
             self.openCompanion();
             return;
@@ -15607,6 +15631,10 @@ pub const AppState = struct {
     /// Collapses the panel and returns focus to the chat composer when it
     /// had it before the panel opened.
     pub fn closeCompanion(self: *AppState) void {
+        if (self.companionMainViewActive()) {
+            const returning = self.sidebarProjectIndex();
+            if (returning != self.project_controller.selected_index) _ = self.selectProjectAtIndex(returning);
+        }
         self.companion_controller.collapse();
         self.blurCompanionComposer();
         self.restoreChatFocusAfterCompanion();

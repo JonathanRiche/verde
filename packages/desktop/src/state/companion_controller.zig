@@ -772,6 +772,8 @@ pub const ActivityEvent = struct {
 };
 
 /// Right-panel tabs of the companion main view (R2.2).
+pub const InspectorPage = enum { companion, workspace, chat_actions };
+
 pub const FullTab = enum {
     needs_you,
     activity,
@@ -1254,6 +1256,7 @@ pub const BrainProvider = struct {
     selected: bool = false,
 };
 
+inspector_page: InspectorPage = .companion,
 visibility: Visibility = .collapsed_chip,
 run_phase: RunPhase = .idle,
 needs_approval: bool = false,

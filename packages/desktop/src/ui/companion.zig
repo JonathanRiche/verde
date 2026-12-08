@@ -1077,7 +1077,7 @@ fn tabBadgeWidth(state: *runtime.AppState, tab: controller.FullTab, s: f32) f32 
 }
 
 /// Needs-you cards for the active companion: its own count plus chats anywhere.
-fn fullNeedsYouCount(state: *runtime.AppState) usize {
+pub fn fullNeedsYouCount(state: *runtime.AppState) usize {
     const own: usize = if (state.companion_roster.activeConst()) |active| active.needs_you else 0;
     return @max(@max(own, state.companion_controller.card_count), dockNeedsYouCount(state));
 }
@@ -1217,6 +1217,12 @@ fn registerHits(state: *runtime.AppState, geometry: Geometry) void {
     const companion = &state.companion_controller;
     companion.clearHits();
     const main_view = mainViewGeometry(state);
+    _ = releaseHiddenInspectorInput(state);
+    if (state.companionMainViewActive() and main_view == null) {
+        companion.main_stop_count = 0;
+        companion.main_focus = null;
+        companion.main_focus_visible = false;
+    }
     if (main_view) |main| registerMainViewHits(state, main);
     defer if (main_view) |main| if (companion.visibility != .sidecar_open) registerMainViewMenuHits(state, main);
     switch (companion.visibility) {
@@ -1517,7 +1523,13 @@ pub fn openFullView(state: *runtime.AppState, index: ?usize, tab: ?controller.Fu
     if (!state.isCompanionEnabled()) return;
     if (tab) |value| state.companion_controller.full_tab = value;
     // The main view: the companion's thread in a normal chat pane.
-    if (state.openCompanionMainView(index orelse state.companion_roster.active_index)) return;
+    if (state.openCompanionMainView(index orelse state.companion_roster.active_index)) {
+        if (tab != null) {
+            state.companion_controller.inspector_page = .companion;
+            state.setSidePanelOpen(true);
+        }
+        return;
+    }
     // Thread not in the projection yet: the expanded panel stands in.
     if (index) |value| if (value != state.companion_roster.active_index) state.selectCompanion(value);
     state.openCompanion();
@@ -3653,38 +3665,46 @@ fn renderCompanionMenu(state: *runtime.AppState, geometry: Geometry) void {
 // band on top (`paneTopReserve`) and the tab rail on the right
 // (`paneReserve`); this section draws both and takes their input.
 
+// The tab inspector owns all main-view destinations. Floating onboarding
+// keeps its existing geometry until the companion thread is available.
+pub var inspector_body: palette.Rect = .{};
+
 fn mainRailWidth(state: *const runtime.AppState, panes: palette.Rect) f32 {
-    if (!state.companionMainViewActive() or panes.w <= 0.0) return 0.0;
-    const rail = RIGHT_PANEL_WIDTH * companionScale();
-    return if (panes.w - rail >= DOCK_MIN_PANE_WIDTH * companionScale()) rail else 0.0;
+    _ = state;
+    _ = panes;
+    return 0;
 }
 
-/// Height the panes give up for the companion header in the main view.
 pub fn paneTopReserve(state: *const runtime.AppState, panes: palette.Rect) f32 {
-    if (!state.companionMainViewActive() or panes.h <= 0.0) return 0.0;
-    return @min(FULL_HEADER_HEIGHT * companionScale(), panes.h * 0.5);
+    _ = state;
+    _ = panes;
+    return 0;
 }
 
 /// Main-view geometry in the shape the full-view helpers take; null when
 /// the main view is not showing.
 fn mainViewGeometry(state: *runtime.AppState) ?Geometry {
     if (!state.companionMainViewActive()) return null;
-    const area = pane_area;
-    if (area.w <= 0.0 or area.h <= 0.0) return null;
+    const area = inspector_body;
+    if (!state.isSidePanelOpen() or state.companion_controller.inspector_page != .companion or area.w <= 0.0 or area.h <= 0.0) return null;
     const s = companionScale();
     const companion = &state.companion_controller;
-    const rail_w = mainRailWidth(state, area);
-    const header: palette.Rect = .{ .x = area.x, .y = area.y, .w = area.w - rail_w, .h = paneTopReserve(state, area) };
+    const header: palette.Rect = .{ .x = area.x, .y = area.y, .w = area.w, .h = @min(FULL_HEADER_HEIGHT * s, area.h) };
     const button = HEADER_BUTTON * s;
     const button_y = header.y + (header.h - button) * 0.5;
-    const controls = fullHeaderControls(state, header.x + header.w - 12.0 * s, button_y, button, s);
+    var controls = fullHeaderControls(state, header.x + header.w - 12.0 * s, button_y, button, s);
+    // The scope remains in More when the inspector is too narrow for its pill.
+    if (controls.left < header.x + 180.0 * s) {
+        controls.scope = .{};
+        controls.left = controls.more.x;
+    }
     const avatar: palette.Rect = .{ .x = header.x + 16.0 * s, .y = header.y + 10.0 * s, .w = 62.0 * s, .h = 64.0 * s };
     const text_x = avatar.x + avatar.w + 10.0 * s;
     const row_w = @max(controls.left - 8.0 * s - text_x, 0.0);
     const name_w = @min(text_measure.textWidth(.ui_bold, 19.0 * s, companion.identity.name.slice()) + 22.0 * s, row_w);
     const name_button: palette.Rect = .{ .x = text_x - 4.0 * s, .y = header.y + 14.0 * s, .w = name_w + 4.0 * s, .h = 28.0 * s };
-    const rail: palette.Rect = if (rail_w > 0.0) .{ .x = area.x + area.w - rail_w, .y = area.y, .w = rail_w, .h = area.h } else .{};
-    const tab_body = if (rail_w > 0.0) fullTabBody(state, rail, s) else palette.Rect{};
+    const rail: palette.Rect = .{ .x = area.x, .y = header.y + header.h, .w = area.w, .h = @max(area.h - header.h, 0) };
+    const tab_body: palette.Rect = .{ .x = rail.x + RAIL_PAD * s, .y = rail.y + 14 * s, .w = @max(rail.w - RAIL_PAD * 2 * s, 0), .h = @max(rail.h - 28 * s, 0) };
     const empty: palette.Rect = .{ .x = area.x, .y = area.y };
     return .{
         .window = .{ .w = companion.frame_width, .h = companion.frame_height },
@@ -3707,7 +3727,7 @@ fn mainViewGeometry(state: *runtime.AppState) ?Geometry {
         .crew = empty,
         .crew_column = rail,
         .conversation = empty,
-        .schedules = if (rail_w > 0.0 and companion.full_tab == .routines) routinesListRect(state, tab_body, s) else empty,
+        .schedules = if (companion.full_tab == .routines) routinesListRect(state, tab_body, s) else empty,
         .approval = empty,
         .error_strip = empty,
         .recap = empty,
@@ -3718,7 +3738,7 @@ fn mainViewGeometry(state: *runtime.AppState) ?Geometry {
         .budget_meter = controls.budget,
         .more_button = controls.more,
         .right_panel = rail,
-        .tabs = if (rail_w > 0.0) fullTabRects(state, rail, s) else [_]palette.Rect{.{}} ** FULL_TAB_COUNT,
+        .tabs = [_]palette.Rect{.{}} ** FULL_TAB_COUNT,
         .tab_body = tab_body,
     };
 }
@@ -3782,6 +3802,7 @@ fn routinesTabShown(state: *const runtime.AppState, geometry: Geometry) bool {
 fn registerFullViewHits(state: *runtime.AppState, geometry: Geometry) void {
     const companion = &state.companion_controller;
     companion.main_stop_count = 0;
+    if (state.companionMainViewActive()) addTabHit(companion, geometry.name_button, .companion_menu, 0);
     addTabHit(companion, geometry.scope_button, .full_scope, 0);
     addTabHit(companion, geometry.brain_button, .brain_menu, 0);
     addTabHit(companion, geometry.more_button, .full_more, 0);
@@ -4241,7 +4262,10 @@ fn renderFullHeader(state: *runtime.AppState, geometry: Geometry) void {
 
     renderHeaderPill(state, geometry.scope_button, framePrint(state, "{s} ▾", .{scopeLabel(state)}), state.companion_controller.menu == .scope);
     renderHeaderPill(state, geometry.brain_button, framePrint(state, "{s} ▾", .{truncatedText(state, .ui_bold, 12.0 * s, geometry.brain_button.w - 34.0 * s, brainLabel(state))}), state.companion_controller.menu == .brain);
-    renderHeaderButton(state, geometry.more_button, "⋯");
+    if (state.companionMainViewActive())
+        renderHeaderIconButton(state, geometry.more_button, "\u{EA7C}")
+    else
+        renderHeaderButton(state, geometry.more_button, "⋯");
 
     renderHeaderIconButton(state, geometry.expand_button, NF_MD_ARROW_COLLAPSE);
     renderLiveButton(state, geometry.live_button);
@@ -4283,31 +4307,33 @@ fn renderRightPanel(state: *runtime.AppState, geometry: Geometry) void {
     const companion = &state.companion_controller;
     const column = geometry.right_panel;
     queueRect(state, .{ .x = column.x, .y = column.y, .w = snappedStroke(1.0 * s), .h = column.h }, color(hairline()));
-    // Tab strip: labels with an accent underline on the active tab, a
-    // count badge on Needs you, and a hairline under the strip.
-    const strip_bottom = fullTabStripBottom(state, column, s);
-    queueRect(state, .{ .x = column.x, .y = @round(strip_bottom - snappedStroke(1.0 * s)), .w = column.w, .h = snappedStroke(1.0 * s) }, color(hairline()));
-    for (std.enums.values(controller.FullTab), geometry.tabs) |tab, rect| {
-        if (rect.w <= 0.0) continue;
-        const selected = tab == companion.full_tab;
-        const hovered = headerButtonHovered(state, rect);
-        if (hovered and !selected) queueRoundedRect(state, .{ .x = rect.x, .y = rect.y + 4.0 * s, .w = rect.w, .h = rect.h - 10.0 * s }, color(opaqueOver(surface(), chrome.menu_hover)), 6.0 * s);
-        const label = fullTabLabel(state, tab);
-        const font = FULL_TAB_FONT * s;
-        const label_w = text_measure.textWidth(.ui_bold, font, label);
-        const label_x = rect.x + 8.0 * s;
-        queueBoldText(state, .{ .x = label_x, .y = rect.y + (rect.h - font * 1.35) * 0.5 - 1.0 * s, .w = label_w + 1.0, .h = font * 1.35 }, label, color(if (selected or hovered) chrome.text else chrome.text_muted), font, column);
-        const badge = fullTabBadge(state, tab);
-        if (badge.len > 0) {
-            const badge_h = 17.0 * s;
-            const badge_w = tabBadgeWidth(state, tab, s) - 6.0 * s;
-            const badge_rect: palette.Rect = .{ .x = label_x + label_w + 6.0 * s, .y = rect.y + (rect.h - badge_h) * 0.5 - 1.0 * s, .w = badge_w, .h = badge_h };
-            queueRoundedRect(state, badge_rect, color(chrome.warning), badge_h * 0.5);
-            queueCenteredText(state, badge_rect, badge, color(surface()), 10.5 * s, .ui_bold, column);
-        }
-        if (selected) {
-            const bar_h = @max(@round(2.0 * s), 2.0);
-            queueRect(state, .{ .x = rect.x + 4.0 * s, .y = @round(strip_bottom - bar_h), .w = rect.w - 8.0 * s, .h = bar_h }, color(chrome.accent));
+    if (!state.companionMainViewActive()) {
+        // Tab strip: labels with an accent underline on the active tab, a
+        // count badge on Needs you, and a hairline under the strip.
+        const strip_bottom = fullTabStripBottom(state, column, s);
+        queueRect(state, .{ .x = column.x, .y = @round(strip_bottom - snappedStroke(1.0 * s)), .w = column.w, .h = snappedStroke(1.0 * s) }, color(hairline()));
+        for (std.enums.values(controller.FullTab), geometry.tabs) |tab, rect| {
+            if (rect.w <= 0.0) continue;
+            const selected = tab == companion.full_tab;
+            const hovered = headerButtonHovered(state, rect);
+            if (hovered and !selected) queueRoundedRect(state, .{ .x = rect.x, .y = rect.y + 4.0 * s, .w = rect.w, .h = rect.h - 10.0 * s }, color(opaqueOver(surface(), chrome.menu_hover)), 6.0 * s);
+            const label = fullTabLabel(state, tab);
+            const font = FULL_TAB_FONT * s;
+            const label_w = text_measure.textWidth(.ui_bold, font, label);
+            const label_x = rect.x + 8.0 * s;
+            queueBoldText(state, .{ .x = label_x, .y = rect.y + (rect.h - font * 1.35) * 0.5 - 1.0 * s, .w = label_w + 1.0, .h = font * 1.35 }, label, color(if (selected or hovered) chrome.text else chrome.text_muted), font, column);
+            const badge = fullTabBadge(state, tab);
+            if (badge.len > 0) {
+                const badge_h = 17.0 * s;
+                const badge_w = tabBadgeWidth(state, tab, s) - 6.0 * s;
+                const badge_rect: palette.Rect = .{ .x = label_x + label_w + 6.0 * s, .y = rect.y + (rect.h - badge_h) * 0.5 - 1.0 * s, .w = badge_w, .h = badge_h };
+                queueRoundedRect(state, badge_rect, color(chrome.warning), badge_h * 0.5);
+                queueCenteredText(state, badge_rect, badge, color(surface()), 10.5 * s, .ui_bold, column);
+            }
+            if (selected) {
+                const bar_h = @max(@round(2.0 * s), 2.0);
+                queueRect(state, .{ .x = rect.x + 4.0 * s, .y = @round(strip_bottom - bar_h), .w = rect.w - 8.0 * s, .h = bar_h }, color(chrome.accent));
+            }
         }
     }
     const body = geometry.tab_body;
@@ -4884,13 +4910,32 @@ fn saveMemory(state: *runtime.AppState) void {
     memory_field_dirty = false;
 }
 
+// Closing the inspector or changing its page hands input back immediately,
+// without discarding an unsaved memory draft or an open rule editor.
+fn inspectorFieldsVisible(state: *const runtime.AppState) bool {
+    if (!state.isCompanionEnabled()) return false;
+    if (state.companionMainViewActive()) return state.isSidePanelOpen() and state.companion_controller.inspector_page == .companion and inspector_body.w > 0 and inspector_body.h > 0;
+    return state.companion_controller.visibility == .sidecar_open;
+}
+
+fn releaseHiddenInspectorInput(state: *runtime.AppState) bool {
+    const visible = inspectorFieldsVisible(state);
+    if (!visible or state.companion_controller.full_tab != .memory) {
+        memory_focused = false;
+        memory_dragging = false;
+    }
+    if (!visible or state.companion_controller.full_tab != .rules) rules_panel.blurField();
+    return visible;
+}
+
 /// R9: keeps platform text input on while the rule editor's field is focused.
 pub fn rulesWantTextInput(state: *const runtime.AppState) bool {
-    return state.isCompanionEnabled() and rules_panel.wantsTextInput(state);
+    return inspectorFieldsVisible(state) and rules_panel.wantsTextInput(state);
 }
 
 /// Keys for the focused memory editor; Escape leaves it.
 pub fn handleMemoryKeyDown(state: *runtime.AppState, event: *const palette.event.KeyEvent) bool {
+    if (!releaseHiddenInspectorInput(state)) return false;
     // R9: the Rules tab's text field shares this route.
     if (rules_panel.handleKeyDown(state, event)) return true;
     if (!memory_focused or !event.down) return false;
@@ -4924,6 +4969,7 @@ pub fn handleMemoryKeyDown(state: *runtime.AppState, event: *const palette.event
 }
 
 pub fn handleMemoryTextInput(state: *runtime.AppState, text: []const u8) bool {
+    if (!releaseHiddenInspectorInput(state)) return false;
     if (rules_panel.handleTextInput(state, text)) return true;
     if (!memory_focused or state.companion_controller.full_tab != .memory) return false;
     if (memory_field.insert(state.allocator, text) catch false) memory_field_dirty = true;
@@ -8515,43 +8561,39 @@ test "full view needs-you cards carry their actions and activity and memory rend
     try std.testing.expect(batchHasText(&state.palette_overlay_batch, "SOUL.md"));
 }
 
-test "companion main view reserves a header band and tab rail beside a normal chat pane" {
+test "companion main view uses only the unified inspector geometry" {
     const allocator = std.testing.allocator;
-    theme.applyTheme(1.0);
     var state: runtime.AppState = undefined;
     try testState(allocator, &state);
     defer deinitTestState(allocator, &state);
-    var home = try runtime.Project.init(allocator, companion_roster.HOME_WORKSPACE_ID, "Companions", "/tmp/companions", 0);
-    state.project_controller.projects.append(allocator, home) catch |err| {
-        home.deinit(allocator);
-        return err;
-    };
+    try state.project_controller.projects.append(allocator, try runtime.Project.init(allocator, companion_roster.HOME_WORKSPACE_ID, "Companions", "/tmp/companions", 0));
+    state.project_controller.selected_index = 1;
     state.companion_roster.loaded = true;
     state.companion_roster.count = 1;
-    state.companion_roster.entries[0].name.set("Juniper");
-    state.companion_controller.frame_width = 1800.0;
-    state.companion_controller.frame_height = 900.0;
-    const previous_area = pane_area;
-    defer pane_area = previous_area;
-    pane_area = .{ .x = 300.0, .y = 0.0, .w = 1500.0, .h = 900.0 };
-
-    // Another workspace selected: no main view, panes keep everything.
-    state.project_controller.selected_index = 0;
-    try std.testing.expect(mainViewGeometry(&state) == null);
-    try std.testing.expectEqual(@as(f32, 0.0), paneTopReserve(&state, pane_area));
-
-    state.project_controller.selected_index = 1;
-    state.app_config.companion_header_details = true;
-    const main = mainViewGeometry(&state).?;
-    try std.testing.expectApproxEqAbs(FULL_HEADER_HEIGHT, paneTopReserve(&state, pane_area), 0.01);
-    try std.testing.expectApproxEqAbs(RIGHT_PANEL_WIDTH, paneReserve(&state, pane_area), 0.01);
-    try std.testing.expect(main.header.x + main.header.w <= main.right_panel.x + 0.5);
-    registerHits(&state, computeGeometry(&state, 1800.0, 900.0));
-    try std.testing.expectEqual(controller.HitAction.full_scope, state.companion_controller.hitAt(main.scope_button.x + 4.0, main.scope_button.y + 4.0).?);
-    try std.testing.expectEqual(FULL_TAB_COUNT, countHits(&state, .full_tab));
-    render(&state, 1800.0, 900.0);
-    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Juniper"));
-    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "↔ All workspaces ▾"));
+    const layout = &state.project_controller.projects.items[1].workspace_layout;
+    const panel = try layout.sidePanelMutable(allocator, layout.focusedTabId().?);
+    const previous_body = inspector_body;
+    defer inspector_body = previous_body;
+    state.companion_controller.inspector_page = .companion;
+    for ([_]f32{ 280, 400, 700 }) |width| {
+        inspector_body = .{ .x = 800, .y = 72, .w = width, .h = 700 };
+        panel.open = true;
+        const geometry = mainViewGeometry(&state).?;
+        try std.testing.expectEqual(inspector_body.x, geometry.header.x);
+        try std.testing.expectEqual(inspector_body.w, geometry.header.w);
+        try std.testing.expect(geometry.tab_body.y >= geometry.header.y + geometry.header.h);
+        try std.testing.expectEqual(@as(f32, 0), paneTopReserve(&state, inspector_body));
+        try std.testing.expectEqual(@as(f32, 0), paneReserve(&state, inspector_body));
+        state.companion_controller.full_tab = .memory;
+        memory_focused = true;
+        memory_dragging = true;
+        panel.open = false;
+        try std.testing.expect(mainViewGeometry(&state) == null);
+        var hidden_key: palette.event.KeyEvent = .{ .key = .@"return" };
+        try std.testing.expect(!handleMemoryKeyDown(&state, &hidden_key));
+        try std.testing.expect(!handleMemoryTextInput(&state, "hidden"));
+        try std.testing.expect(!memory_focused and !memory_dragging);
+    }
 }
 
 test "main view keyboard: F6 enters, Tab moves between header pills and tabs, Escape leaves" {

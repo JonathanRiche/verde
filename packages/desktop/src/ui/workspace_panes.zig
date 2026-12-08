@@ -745,6 +745,16 @@ pub fn focusPaneInDirection(state: *runtime.AppState, dir: FocusDirection) bool 
     return focusPaneInDirectionFromRects(state, current_id, dir, pane_rects[0..pane_rect_count]);
 }
 
+pub fn openInspectorPaneMenu(state: *runtime.AppState, anchor: palette.Rect) void {
+    const pane_id = state.sidePanelChatPaneId() orelse return;
+    menu_focus_action = null;
+    menu_keyboard_submenu = false;
+    split_menu_kind = .split_button;
+    split_menu_open_for = pane_id;
+    split_menu_anchor = anchor;
+    state.markDirty();
+}
+
 pub fn openFocusedChatPaneContextMenu(state: *runtime.AppState) bool {
     if (state.project_controller.projects.items.len == 0) return false;
     const pane_id = state.project_controller.projects.items[state.project_controller.selected_index].workspace_layout.focused_pane_id orelse return false;
@@ -3574,7 +3584,7 @@ fn renderLeafWithin(state: *runtime.AppState, pane_id: runtime.WorkspacePaneId, 
     renderInactivePaneFade(state, pane_id, rect);
     if ((kind == .chat or kind == .terminal) and header_h > 0.0) {
         const header_rect = palette.Rect{ .x = rect.x, .y = rect.y, .w = rect.w, .h = header_h };
-        renderPaneOverlay(state, pane_id, header_rect);
+        if (!state.companionMainViewActive()) renderPaneOverlay(state, pane_id, header_rect);
     }
     renderZoomControl(state, pane_id, kind, rect, header_h, maximized);
     if (kind == .terminal) renderTerminalHeaderFocus(state, pane_id);
@@ -3667,7 +3677,7 @@ fn queuePaneFrame(state: *runtime.AppState, rect: palette.Rect, color: palette.C
 
 /// Terminal controls stay stable; chat headers defer to the visible tab strip.
 fn paneShowsSidePanelToggle(state: *runtime.AppState, kind: runtime.WorkspacePaneKind) bool {
-    return kind == .terminal or (kind == .chat and !workspace_strip.isVisible(state));
+    return kind == .terminal or (kind == .chat and (state.companionMainViewActive() or !workspace_strip.isVisible(state)));
 }
 
 // Top-right zoom control for chat, terminal, and browser workspace panes.
@@ -3680,12 +3690,12 @@ fn renderZoomControl(
     maximized: bool,
 ) void {
     // A lone pane in its tab has nothing to zoom over.
-    const can_zoom = state.canToggleCurrentProjectWorkspacePaneMaximized(pane_id);
+    const can_zoom = !state.companionMainViewActive() and state.canToggleCurrentProjectWorkspacePaneMaximized(pane_id);
     if (kind == .terminal and !state.isCurrentProjectWorkspacePaneFocused(pane_id)) return;
     const control_size = theme.scaledUi(PANE_CHROME_CONTROL_SIZE_CSS);
     const margin = theme.scaledUi(PANE_CHROME_RIGHT_MARGIN_CSS);
     // Browser owns the far-right close action; keep zoom immediately to its left.
-    const split_reserve = if (kind == .chat or kind == .terminal or kind == .browser or kind == .file)
+    const split_reserve = if (state.companionMainViewActive()) @as(f32, 0) else if (kind == .chat or kind == .terminal or kind == .browser or kind == .file)
         theme.scaledUi((PANE_CHROME_CONTROL_SIZE_CSS + PANE_CHROME_CONTROL_GAP_CSS) * (if (kind == .terminal) @as(f32, 2) else 1))
     else
         0.0;

@@ -116,6 +116,9 @@ pub fn buildExtras(
     for (crew, 0..) |*entry, index| {
         if (count == out.len) break;
         if (!entry.companion_id.eql(companion_id)) continue;
+        // Finished links remain in Crew history rather than accumulating at
+        // the conversation tail when their original timestamps are unknown.
+        if (entry.attention == .done or entry.attention == .idle) continue;
         const time = composer_mentions.crewStartedAt(entry);
         out[count] = .{ .anchor = anchorForTime(messages, time), .kind = .crew, .time = time, .ref = index };
         count += 1;
@@ -1051,7 +1054,7 @@ test "companion composer: no project chip, Message <Name> placeholder, brain cha
     try testing.expectEqual(before, state.companion_sync.queue_len);
 }
 
-test "trailing items stay out of the row layout hash; earlier ones shape it" {
+test "companion transcript items: trailing items stay out of the row layout hash" {
     composer_mentions.reset();
     defer composer_mentions.reset();
     const messages = [_]TestMessage{
@@ -1060,7 +1063,7 @@ test "trailing items stay out of the row layout hash; earlier ones shape it" {
     };
     // A crew chat opened after the newest row: trailing.
     composer_mentions.applyCrewJson(testing.allocator,
-        \\{"crew":[{"companion_id":"cmp_j","workspace_id":"ws","thread_id":"t1","title":"Fix CI","created_at_ms":900,"updated_at_ms":900}]}
+        \\{"crew":[{"companion_id":"cmp_j","workspace_id":"ws","thread_id":"t1","title":"Fix CI","attention":"running","created_at_ms":900,"updated_at_ms":900}]}
     );
     var out: [MAX_EXTRAS]Extra = undefined;
     const count = buildExtras(&messages, "cmp_j", "thr_j", composer_mentions.crewEntries(), composer_mentions.cards(), &out);
@@ -1072,7 +1075,7 @@ test "trailing items stay out of the row layout hash; earlier ones shape it" {
     try testing.expect(blockHeight(out[0..count], trailingStart(messages.len), std.math.maxInt(usize)) > 0.0);
 }
 
-test "a trailing item appearing or moving leaves the transcript layout hash alone" {
+test "companion transcript items: completed crew leaves the trailing layout" {
     const storage_mod = @import("../state/storage.zig");
     const app_config = @import("../app/config.zig");
     const allocator = testing.allocator;
@@ -1118,6 +1121,8 @@ test "a trailing item appearing or moving leaves the transcript layout hash alon
         \\{"crew":[{"companion_id":"cmp_j","workspace_id":"ws","thread_id":"t1","title":"Fix CI","attention":"done","updated_at_ms":950}]}
     );
     try testing.expectEqual(@as(u64, 0), layoutHash(&state));
+    try testing.expectEqual(@as(usize, 0), extrasFor(&state, thread).len);
+    try testing.expectEqual(@as(f32, 0), trailingHeight(&state, thread));
 }
 
 test "R8: remembered and self-tool chips stay at their tool row through later turns" {
