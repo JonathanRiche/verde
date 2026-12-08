@@ -35807,6 +35807,8 @@ test "companion decisions remote crew continuation end-to-end: offline retry, dr
 
 test "reply_to: validated, stored beside the user row, listed, tailed, steered and quoted to the provider" {
     const allocator = std.testing.allocator;
+    // Prompt composition binds the provider token on this fixture's thread.
+    defer provider_mcp.setTurnCallerToken(null);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
