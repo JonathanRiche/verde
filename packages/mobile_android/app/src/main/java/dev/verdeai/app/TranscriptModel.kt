@@ -1,5 +1,7 @@
 package dev.verdeai.app
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.verdeai.core.*
@@ -282,6 +284,33 @@ internal class TranscriptModel(
                 message_id = row.message_id ?: row.id, emoji = emoji, on = on) }
         }
     }
+
+    /** Reply: the transcript row to scroll to (a quote's source); the transcript list takes it. */
+    internal var revealRequest by androidx.compose.runtime.mutableStateOf<String?>(null)
+
+    /** Scrolls to the row showing [messageId]; false when that message isn't among the loaded rows. */
+    fun reveal(messageId: String): Boolean {
+        val row = replySourceRow(messageId, state.value.thread?.rows.orEmpty()) ?: return false
+        revealRequest = row.id
+        return true
+    }
+
+    /**
+     * The paired device a quote came from when it isn't this chat's own (as on iOS): its
+     * `host_id` is the source runtime id, matched against each saved host's runtime id.
+     */
+    fun replyDevice(reply: ChatReplyTo, devices: List<Pair<String?, String>> = replyDevices.value): String? =
+        replyQuoteDevice(reply.host_id, ownRuntimeId(), devices)
+
+    /** This chat's own device runtime id: the browsed host's view, else its row in the paired-host list. */
+    private fun ownRuntimeId(): String? = state.value.browse.host?.runtime_id
+        ?: state.value.browse.hostId?.let { id -> hosts.state.value.rows.find { it.saved.id == id }?.view?.runtime_id }
+
+    /** Paired devices as (runtime id, label), live: a device's runtime id arrives once its core reports in. */
+    val replyDevices: StateFlow<List<Pair<String?, String>>> = hosts.state
+        .map { s -> s.rows.map { it.view?.runtime_id to it.saved.label } }
+        .distinctUntilChanged()
+        .stateIn(scope, SharingStarted.Eagerly, hosts.state.value.rows.map { it.view?.runtime_id to it.saved.label })
 
     /**
      * Sends one chat intent with a fresh id and returns its operation. A call the core refuses

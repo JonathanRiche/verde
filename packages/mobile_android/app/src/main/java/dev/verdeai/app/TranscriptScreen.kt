@@ -529,6 +529,12 @@ internal fun TranscriptList(items: List<TranscriptItem>, state: TranscriptState,
             anchored = true
         }
     }
+    // Reply: a quote's source message, through the same scroll-and-outline as a task jump.
+    LaunchedEffect(ctx.model.revealRequest) {
+        val id = ctx.model.revealRequest ?: return@LaunchedEffect
+        jump?.target = id
+        ctx.model.revealRequest = null
+    }
     // U1: the running-tasks bar (and the Agents panel's subagents) scroll to a row.
     LaunchedEffect(jump?.target) {
         val id = jump?.target ?: return@LaunchedEffect
@@ -658,6 +664,10 @@ internal fun MessageRow(row: ChatRow, ctx: TranscriptContext) {
                     Text(it, style = MaterialTheme.typography.labelSmall, color = if (row.delivery == "failed") colors.error else colors.outline)
                 }
             }
+            row.reply_to?.let { reply ->
+                val devices by ctx.model.replyDevices.collectAsState()
+                ReplyQuoteBlock(reply, device = ctx.model.replyDevice(reply, devices)) { ctx.model.reveal(reply.message_id) }
+            }
             if (row.attachments.isNotEmpty()) AttachmentStrip(row, ctx)
             if (mine && row.delivery == "failed") FailedSend(row, ctx.model)
             if (body.isNotEmpty()) {
@@ -671,6 +681,11 @@ internal fun MessageRow(row: ChatRow, ctx: TranscriptContext) {
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
             LiveOverMenu()
             ReactionPickerRow(row) { menu = false }
+            // Reply sits beside React: quotes this message in the composer's chip.
+            if (replyable(row, body, ctx.model.latestComposer()?.can_reply == true)) {
+                DropdownMenuItem(text = { Text("Reply") }, modifier = Modifier.testTag(MESSAGE_REPLY),
+                    onClick = { menu = false; ctx.model.composer.setReply(replyMessageId(row), body, who.removeSuffix(" \u00b7 steered")) })
+            }
             DropdownMenuItem(text = { Text("Copy message") }, onClick = { menu = false; clipboard.setText(AnnotatedString(body)) })
             DropdownMenuItem(text = { Text("Select text") }, onClick = { menu = false; selecting = true })
         }
