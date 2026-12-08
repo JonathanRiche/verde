@@ -10,14 +10,19 @@ import kotlinx.serialization.encodeToString
 import java.util.UUID
 
 @Serializable
-internal data class SavedHost(val id: String, val label: String)
+internal data class SavedHost(
+    val id: String,
+    val label: String,
+    val ownership: String = HostOwnership.OWNED,
+)
 @Serializable
 internal data class HostCatalog(val hosts: List<SavedHost>, val active: String?)
 internal data class HostRow(val saved: SavedHost, val view: HostView? = null,
     val operation: Operation? = null, val busy: Boolean = false, val fatal: Boolean = false)
 internal data class HostsState(val rows: List<HostRow> = emptyList(), val active: String? = null,
     val loading: Boolean = true, val busy: Boolean = false, val error: String? = null,
-    val pairing: String? = null)
+    val pairing: String? = null,
+    val peerLinks: Map<String, List<PeerLinkSummary>> = emptyMap())
 
 /** Owns platform host identities/selection only; every protocol action belongs to its core. */
 internal class HostsModel(private val store: SecureStore,
@@ -38,7 +43,14 @@ internal class HostsModel(private val store: SecureStore,
     private var pendingSelection: Pair<String, () -> Unit>? = null
     private var selecting = false
     private var closed = false
+    private val peerIntro = PeerIntroCoordinator(store, CorePeerIntroClient(::currentCoreOrNull))
+    private var peerReconcileJob: Job? = null
     init {
+        scope.launch {
+            peerIntro.links.collect { links ->
+                mutableState.update { it.copy(peerLinks = links) }
+            }
+        }
         // Read the current signals first so each new core gets start → network → foreground.
         signals?.let { source ->
             scope.launch { source.network.collect { network(it) } }
@@ -94,7 +106,10 @@ internal class HostsModel(private val store: SecureStore,
                 // Local removal or a missing credential retires this host's warm-start cache.
                 val state = value.host?.auth_state
                 if (state in WIPED && !cleared) { cleared=true; cache?.clear(saved.id) }
-                else if (state == "paired") cleared=false
+                else if (state == "paired") {
+                    cleared=false
+                    if (value.host?.phase == "ready") schedulePeerReconcile()
+                }
             } }
             try { pairing.coreHost().operations.collect { value ->
                 row(saved.id) { it.copy(operation=value?.data?.items?.find { op -> op.intent_id == operations[saved.id] }) }
@@ -168,16 +183,66 @@ internal class HostsModel(private val store: SecureStore,
         row(id) { it.copy(saved=it.saved.copy(label=name)) }
         onRenamed()
     }
-    fun add(label: String, link: String? = null) = catalogAction {
+    fun add(label: String, link: String? = null, ownership: String = HostOwnership.OWNED) = catalogAction {
         if (catalog.hosts.size >= 32) {
             mutableState.update { it.copy(error="Remove a host before adding another (32 host limit).") }
             return@catalogAction
         }
-        val saved = SavedHost(UUID.randomUUID().toString(), label.trim().take(128).ifEmpty { "My host" })
+        val saved = SavedHost(
+            UUID.randomUUID().toString(),
+            label.trim().take(128).ifEmpty { "My host" },
+            HostOwnership.normalize(ownership),
+        )
         persist(HostCatalog(catalog.hosts + saved, saved.id))
         mutableState.update { it.copy(rows=it.rows + HostRow(saved), active=saved.id, pairing=saved.id) }
         open(saved)
         link?.let { sessions[saved.id]?.receiveLink(it) }
+    }
+    /** Marks a host as owned (eligible for automatic peer introductions) or shared/guest. */
+    fun setOwnership(id: String, ownership: String) = catalogAction {
+        val normalized = HostOwnership.normalize(ownership)
+        if (catalog.hosts.none { it.id == id }) return@catalogAction
+        persist(catalog.copy(hosts=catalog.hosts.map { if (it.id == id) it.copy(ownership=normalized) else it }))
+        row(id) { it.copy(saved=it.saved.copy(ownership=normalized)) }
+        schedulePeerReconcile()
+    }
+    /** Explicitly retries or clears a prior peer revocation between two owned hosts. */
+    fun reconnectPeer(sourceHostId: String, targetKey: String) {
+        if (closed || state.value.loading) return
+        scope.launch {
+            try {
+                peerIntro.reconcile(peerCandidates(), forceSourceHostId = sourceHostId, forceTargetKey = targetKey)
+            } catch (_: Exception) {
+            }
+        }
+    }
+    private fun peerCandidates(): List<PeerHostCandidate> = state.value.rows.map { row ->
+        val paired = row.view?.auth_state == "paired" && row.view.trust_proposal == null
+        PeerHostCandidate(
+            hostId = row.saved.id,
+            label = row.saved.label,
+            ownership = HostOwnership.normalize(row.saved.ownership),
+            paired = paired,
+            ready = paired && row.view?.phase == "ready",
+        )
+    }
+    private fun schedulePeerReconcile() {
+        if (closed || !foreground || state.value.loading) return
+        val candidates = peerCandidates()
+        if (candidates.count { it.ownership == HostOwnership.OWNED && it.paired } < 2) {
+            if (state.value.peerLinks.isNotEmpty()) {
+                peerReconcileJob?.cancel()
+                peerReconcileJob = scope.launch { peerIntro.reconcile(candidates) }
+            }
+            return
+        }
+        peerReconcileJob?.cancel()
+        peerReconcileJob = scope.launch {
+            delay(150)
+            if (!closed && foreground) {
+                try { peerIntro.reconcile(peerCandidates()) } catch (_: Exception) {}
+            }
+        }
     }
     fun showPairing(id: String?) { mutableState.update { it.copy(pairing=id) } }
     fun receiveLink(link: String) {
@@ -192,10 +257,12 @@ internal class HostsModel(private val store: SecureStore,
     fun foreground(active: Boolean) {
         foreground=active
         sessions.values.forEach { it.foreground(active) }
+        if (active) schedulePeerReconcile()
     }
     fun network(state: NetworkState) {
         network=state
         sessions.values.forEach { it.network(state) }
+        if (state.available) schedulePeerReconcile()
     }
     fun signOut(id: String, forget: Boolean = false) = action(id) { core, intent ->
         core.send { n,w -> if (forget) EventForgetHost(now_ms=n, wall_time_ms=w, intent_id=intent, host_id=id)

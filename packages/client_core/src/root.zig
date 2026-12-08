@@ -161,6 +161,7 @@ test {
     _ = @import("auth_harness.zig");
     _ = @import("attention_test.zig");
     _ = @import("link_test.zig");
+    _ = @import("peer_intro_test.zig");
     _ = @import("verde_remote").selection_prompt;
 }
 

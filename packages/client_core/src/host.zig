@@ -7,6 +7,7 @@ pub const sync = @import("sync.zig");
 const terminal = @import("terminal_pump.zig");
 pub const chat = @import("chat.zig");
 pub const push = @import("push.zig");
+pub const peer_intro = @import("peer_intro.zig");
 pub const attention = @import("attention.zig");
 pub const manage = @import("manage.zig");
 pub const git = @import("git_changes.zig");
@@ -81,6 +82,7 @@ pub const State = struct {
     terminal: terminal.State = .{},
     chat: chat.State = .{},
     push: push.State = .{},
+    peer_intro: peer_intro.State = .{},
     attention: attention.State = .{},
     manage: manage.State = .{},
     git: git.State = .{},
@@ -159,6 +161,7 @@ pub const Host = struct {
         try attachments.observe(&tx);
         try attachments.pump(&tx);
         try push.pump(&tx);
+        try peer_intro.pump(&tx);
         try chat_index.pump(&tx);
         try attention.pump(&tx);
         try link.pump(&tx);
@@ -199,6 +202,8 @@ pub const Host = struct {
             data = voice_view;
         } else if (try attachments.query(a, s, &self.blobs, selector)) |attachments_view| {
             data = attachments_view;
+        } else if (try peer_intro.query(a, s, selector)) |peer_intro_view| {
+            data = peer_intro_view;
         } else if (eq(selector, "manage")) {
             data = try manage.query(a, s);
         } else if (try attention.query(a, s, selector)) |attention_view| {
@@ -287,6 +292,7 @@ pub const Transaction = struct {
     pub fn invalidateTransport(self: *Transaction) ApiError!void {
         if (self.state.generation == std.math.maxInt(u64)) return error.ResourceLimit;
         try rpc.invalidate(self);
+        peer_intro.clearTransientGrant(self);
         terminal.invalidate(self);
         sync.delta.invalidate(self);
         self.state.generation += 1;
@@ -398,6 +404,7 @@ pub const Transaction = struct {
             try voice.intent(self, tag, event);
             try attachments.intent(self, tag, event);
             _ = try push.intent(self, tag, event);
+            try peer_intro.intent(self, tag, event);
             try attention.intent(self, tag, event);
             try sync.intent(self, tag, event);
             // Pull-to-refresh: an explicit retry also re-reads a ready connection's snapshot and catalog.
@@ -759,7 +766,7 @@ fn changedScopes(tx: *Transaction, before: *const State) ApiError![]const []cons
     // Terminal receipts/output invalidate terminals and operations, not every
     // cached transcript and workspace. Querying those on each key overwhelms
     // the platform's serial core executor even when network RTT is tiny.
-    const git_scopes = try std.mem.concat(a, []const u8, &.{ try git.scopes(a, before, &tx.state), try explorer.scopes(a, before, &tx.state), try companion.scopes(a, before, &tx.state, host_changed), schedules.scopes(before, &tx.state, host_changed), voice.scopes(before, &tx.state), attachments.scopes(before, &tx.state) });
+    const git_scopes = try std.mem.concat(a, []const u8, &.{ try git.scopes(a, before, &tx.state), try explorer.scopes(a, before, &tx.state), try companion.scopes(a, before, &tx.state, host_changed), schedules.scopes(before, &tx.state, host_changed), voice.scopes(before, &tx.state), attachments.scopes(before, &tx.state), peer_intro.scopes(before, &tx.state, host_changed) });
     if (!otherViewsChanged(before, &tx.state, host_changed)) return std.mem.concat(a, []const u8, &.{ own, git_scopes });
     const shared: []const []const u8 = if (sharedViewsChanged(before, &tx.state, host_changed)) &.{ "home", "workspaces", "attention", "manage" } else &.{};
     return std.mem.concat(a, []const u8, &.{ own, try chat.scopes(tx, before, host_changed), shared, git_scopes });
@@ -872,7 +879,7 @@ fn append(comptime T: type, a: A, slice: *[]const T, item: T) ApiError!void {
     next[slice.len] = item;
     slice.* = next;
 }
-const intents = [_][]const u8{ "git_status_refresh", "git_push", "git_retry", "git_summary_refresh", "git_review_open", "git_message_generate", "git_commit", "git_pull_push", "git_config_set", "git_pr_prepare", "git_pr_message", "git_pr_create", "git_pr_close", "sign_out", "forget_host", "pair", "trust_decision", "retry_connection", "chat_react", "chat_watch", "focus", "thread_open", "thread_load_older", "history_search", "history_load_more", "draft_set", "composer_select", "composer_reply", "send", "turn_cancel", "followup_submit", "followup_retry", "followup_send_again", "followup_dismiss", "followup_pull_back", "followup_cancel", "approval_decide", "shell_prepare", "shell_confirm", "slash_search", "slash_run", "mention_search", "terminal_create", "terminal_attach", "terminal_detach", "terminal_input", "terminal_resize", "terminal_kill", "push_register", "thread_rename", "thread_close", "thread_sync", "thread_create", "new_chat_select", "workspace_create", "workspace_rename", "workspace_identity", "workspace_archive", "workspace_close", "directory_list", "file_open", "workspace_files_list", "workspace_file_read", "workspace_preview_close", "workspace_changes_open", "workspace_changes_close", "workspace_file_patch", "workspace_file_save", "companion_refresh", "companion_create", "companion_update", "companion_delete", "companion_set_active", "companion_new_conversation", "companion_activity_refresh", "companion_memory_refresh", "companion_needs_you_refresh", "companion_crew_index_refresh", "companion_memory_write", "companion_memory_undo", "companion_routine_resolve", "companion_access_resolve", "companion_self_change_resolve", "companion_ask", "companion_rules_load", "companion_rule_upsert", "companion_rule_delete", "companion_commitments_load", "companion_commitment_update", "companion_crew_refresh", "companion_transcript_save", "companion_brain_switch", "schedule_refresh", "schedule_create", "schedule_update", "schedule_delete", "schedule_run", "voice_providers_refresh", "voice_provider_configure", "voice_session_create", "voice_request_submit", "voice_request_cancel", "attachment_fetch", "attachment_release" };
+const intents = [_][]const u8{ "git_status_refresh", "git_push", "git_retry", "git_summary_refresh", "git_review_open", "git_message_generate", "git_commit", "git_pull_push", "git_config_set", "git_pr_prepare", "git_pr_message", "git_pr_create", "git_pr_close", "sign_out", "forget_host", "pair", "trust_decision", "retry_connection", "chat_react", "chat_watch", "focus", "thread_open", "thread_load_older", "history_search", "history_load_more", "draft_set", "composer_select", "composer_reply", "send", "turn_cancel", "followup_submit", "followup_retry", "followup_send_again", "followup_dismiss", "followup_pull_back", "followup_cancel", "approval_decide", "shell_prepare", "shell_confirm", "slash_search", "slash_run", "mention_search", "terminal_create", "terminal_attach", "terminal_detach", "terminal_input", "terminal_resize", "terminal_kill", "push_register", "thread_rename", "thread_close", "thread_sync", "thread_create", "new_chat_select", "workspace_create", "workspace_rename", "workspace_identity", "workspace_archive", "workspace_close", "directory_list", "file_open", "workspace_files_list", "workspace_file_read", "workspace_preview_close", "workspace_changes_open", "workspace_changes_close", "workspace_file_patch", "workspace_file_save", "companion_refresh", "companion_create", "companion_update", "companion_delete", "companion_set_active", "companion_new_conversation", "companion_activity_refresh", "companion_memory_refresh", "companion_needs_you_refresh", "companion_crew_index_refresh", "companion_memory_write", "companion_memory_undo", "companion_routine_resolve", "companion_access_resolve", "companion_self_change_resolve", "companion_ask", "companion_rules_load", "companion_rule_upsert", "companion_rule_delete", "companion_commitments_load", "companion_commitment_update", "companion_crew_refresh", "companion_transcript_save", "companion_brain_switch", "schedule_refresh", "schedule_create", "schedule_update", "schedule_delete", "schedule_run", "voice_providers_refresh", "voice_provider_configure", "voice_session_create", "voice_request_submit", "voice_request_cancel", "attachment_fetch", "attachment_release", "peer_intro_status", "peer_intro_grant", "peer_intro_accept", "peer_intro_clear_grant" };
 fn isIntent(tag: []const u8) bool {
     for (intents) |intent| if (eq(tag, intent)) return true;
     return false;
@@ -911,6 +918,8 @@ fn validateIntent(a: A, tag: []const u8, event: V) ApiError!void {
         try voice.validate(a, tag, event);
     } else if (attachments.owns(tag)) {
         try attachments.validate(a, tag, event);
+    } else if (peer_intro.owns(tag)) {
+        try peer_intro.validate(a, tag, event);
     } else if (eq(tag, "file_open")) {
         try files.validate(a, event);
     } else if (eq(tag, "terminal_create")) {
@@ -1037,6 +1046,7 @@ fn receiptField(context: []const u8, key: []const u8, top: bool) bool {
         if (schedules.receiptFields(context)) |fields| break :blk fields;
         if (voice.receiptFields(context)) |fields| break :blk fields;
         if (attachments.receiptFields(context)) |fields| break :blk fields;
+        if (peer_intro.receiptFields(context)) |fields| break :blk fields;
         if (eq(context, "file_open")) break :blk "path kind max_bytes";
         break :blk "";
     };

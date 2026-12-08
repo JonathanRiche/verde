@@ -32,6 +32,8 @@ pub const FailureKind = enum {
     authentication,
     /// The transport session must be re-established; device authority was not rejected.
     session_authentication,
+    /// The runtime accepted authentication but denied permission/scope for this request (HTTP 403).
+    permission_denied,
     network,
     server_unavailable,
     identity,
@@ -79,6 +81,7 @@ pub const TransportError = error{
     OutOfMemory,
     AuthenticationRequired,
     SessionAuthenticationRequired,
+    PermissionDenied,
     NetworkUnavailable,
     RequestTimedOut,
     ConnectionClosed,
@@ -291,6 +294,7 @@ fn classifyHandshakeError(err: anyerror) FailureKind {
     return switch (err) {
         error.AuthenticationRequired => .authentication,
         error.SessionAuthenticationRequired => .session_authentication,
+        error.PermissionDenied => .permission_denied,
         error.NetworkUnavailable,
         error.RequestTimedOut,
         error.ConnectionClosed,
@@ -723,6 +727,7 @@ const ErrorTransport = struct {
         return switch (self.failure) {
             .authentication => error.AuthenticationRequired,
             .session_authentication => error.SessionAuthenticationRequired,
+            .permission_denied => error.PermissionDenied,
             .network => error.NetworkUnavailable,
             .server_unavailable => error.ServerUnavailable,
             .wrong_service => error.WrongService,

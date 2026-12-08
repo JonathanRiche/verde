@@ -4,6 +4,22 @@ import Observation
 struct SavedHost: Codable, Equatable {
     var id: String
     var label: String
+    var ownership: String = HostOwnership.owned
+
+    init(id: String, label: String, ownership: String = HostOwnership.owned) {
+        self.id = id
+        self.label = label
+        self.ownership = HostOwnership.normalize(ownership)
+    }
+
+    private enum CodingKeys: String, CodingKey { case id, label, ownership }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        label = try c.decode(String.self, forKey: .label)
+        ownership = HostOwnership.normalize(try c.decodeIfPresent(String.self, forKey: .ownership))
+    }
 }
 
 struct HostCatalog: Codable, Equatable {
@@ -45,9 +61,12 @@ final class HostsModel {
     private var cleared: Set<String> = []
     private(set) var isForeground = false
     private(set) var networkState: NetworkState?
+    private(set) var peerLinks: [String: [PeerLinkSummary]] = [:]
     private var pendingLink: String?
     private var began = false
     private var closed = false
+    @ObservationIgnored private var peerIntro: PeerIntroCoordinator?
+    @ObservationIgnored private var peerReconcileTask: Task<Void, Never>?
     /// Browse/cache observers: the active host changed, or a host's store published.
     @ObservationIgnored var onActiveChange: (() -> Void)?
     @ObservationIgnored var onStoreChange: ((String) -> Void)?
@@ -68,6 +87,14 @@ final class HostsModel {
         self.deviceLabel = deviceLabel
         self.legacyID = legacyID
         self.makeHost = makeHost
+        let coordinator = PeerIntroCoordinator(
+            storage: storage,
+            client: CorePeerIntroClient { [weak self] id in self?.sessions[id]?.host }
+        )
+        coordinator.onLinksChange = { [weak self] updated in
+            self?.peerLinks = updated
+        }
+        self.peerIntro = coordinator
     }
 
     static func live(deviceLabel: String) -> HostsModel {
@@ -195,18 +222,75 @@ final class HostsModel {
         return saved
     }
 
-    func add(label: String, link: String? = nil) {
+    func add(label: String, link: String? = nil, ownership: String = HostOwnership.owned) {
         catalogAction {
             guard catalog.hosts.count < Self.maxHosts else {
                 error = "Remove a host before adding another (32 host limit)."
                 return
             }
             let trimmed = String(label.trimmingCharacters(in: .whitespacesAndNewlines).prefix(128))
-            let saved = SavedHost(id: UUID().uuidString.lowercased(), label: trimmed.isEmpty ? "My host" : trimmed)
+            let saved = SavedHost(
+                id: UUID().uuidString.lowercased(),
+                label: trimmed.isEmpty ? "My host" : trimmed,
+                ownership: HostOwnership.normalize(ownership)
+            )
             try persist(HostCatalog(hosts: catalog.hosts + [saved], active: saved.id))
             pairing = saved.id
             open(saved)
             if let link, let session = sessions[saved.id] { Task { await session.receive(link) } }
+        }
+    }
+
+    /// Marks a host as owned (eligible for automatic peer introductions) or shared/guest.
+    func setOwnership(_ id: String, ownership: String) {
+        let normalized = HostOwnership.normalize(ownership)
+        catalogAction {
+            guard let index = catalog.hosts.firstIndex(where: { $0.id == id }) else { return }
+            var next = catalog
+            next.hosts[index].ownership = normalized
+            try persist(next)
+            schedulePeerReconcile()
+        }
+    }
+
+    /// Explicitly retries or clears a prior peer revocation between two owned hosts.
+    func reconnectPeer(sourceHostID: String, targetKey: String) {
+        guard !closed, !loading, let peerIntro else { return }
+        let candidates = peerCandidates()
+        Task {
+            await peerIntro.reconcile(hosts: candidates, forceSourceHostID: sourceHostID, forceTargetKey: targetKey)
+        }
+    }
+
+    private func peerCandidates() -> [PeerHostCandidate] {
+        rows.map { row in
+            let paired = row.view?.auth_state == "paired" && row.view?.trust_proposal == nil
+            return PeerHostCandidate(
+                hostID: row.saved.id,
+                label: row.saved.label,
+                ownership: HostOwnership.normalize(row.saved.ownership),
+                paired: paired,
+                ready: paired && row.view?.phase == "ready"
+            )
+        }
+    }
+
+    private func schedulePeerReconcile() {
+        guard !closed, isForeground, !loading, let peerIntro else { return }
+        let candidates = peerCandidates()
+        let ownedPairedCount = candidates.filter { $0.ownership == HostOwnership.owned && $0.paired }.count
+        if ownedPairedCount < 2 {
+            if !peerLinks.isEmpty {
+                peerReconcileTask?.cancel()
+                peerReconcileTask = Task { await peerIntro.reconcile(hosts: candidates) }
+            }
+            return
+        }
+        peerReconcileTask?.cancel()
+        peerReconcileTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(150))
+            guard let self, !Task.isCancelled, !self.closed, self.isForeground, let peerIntro = self.peerIntro else { return }
+            await peerIntro.reconcile(hosts: self.peerCandidates())
         }
     }
 
@@ -243,6 +327,7 @@ final class HostsModel {
         if let networkState { session.network(networkState) }
         session.foreground(isForeground)
         Task { await session.start() }
+        if isForeground { reportClientInfo([session]) }
     }
 
     private func storeChanged(_ id: String) {
@@ -251,7 +336,10 @@ final class HostsModel {
             // Local removal or a missing credential retires this host's warm-start cache.
             if Self.wiped.contains(state) {
                 if !cleared.contains(id) { cleared.insert(id); cache?.clear(id) }
-            } else if state == "paired" { cleared.remove(id) }
+            } else if state == "paired" {
+                cleared.remove(id)
+                if session.row?.phase == "ready" { schedulePeerReconcile() }
+            }
         }
         if session.awaitingSubmit { Task { await session.submitPending() } }
         onStoreChange?(id)
@@ -278,8 +366,17 @@ final class HostsModel {
     }
 
     func foreground(_ active: Bool) {
+        let returning = active && !isForeground
         isForeground = active
         sessions.values.forEach { $0.foreground(active) }
+        if returning { reportClientInfo(Array(sessions.values)) }
+        if active { schedulePeerReconcile() }
+    }
+
+    /// Hands each host's core this app's troubleshooting record (`ClientInfoReporter`).
+    private func reportClientInfo(_ targets: [PairingModel]) {
+        guard !targets.isEmpty else { return }
+        Task { let event = await ClientInfoReporter.event(); targets.forEach { $0.clientInfo(event) } }
     }
 
     /// Ends every host's background grace hold now (the app is about to be suspended).
@@ -290,6 +387,7 @@ final class HostsModel {
     func network(_ state: NetworkState) {
         networkState = state
         sessions.values.forEach { $0.network(state) }
+        if state.available { schedulePeerReconcile() }
     }
 
     // MARK: Host actions
@@ -328,6 +426,8 @@ final class HostsModel {
     func close() async {
         closed = true
         pendingLink = nil
+        peerReconcileTask?.cancel()
+        peerReconcileTask = nil
         let all = Array(sessions.values)
         sessions.removeAll()
         for session in all { await session.stop() }

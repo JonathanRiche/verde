@@ -124,6 +124,8 @@ private struct HostCard: View {
         let pending = row.busy || row.operation?.state == "pending"
         let failure = row.operation?.error ?? row.view?.error
         let status = hostStatus(row)
+        let isGuest = HostOwnership.normalize(row.saved.ownership) == HostOwnership.guest
+        let links = model.peerLinks[id] ?? []
         // S22: a list row: tap to use the host (or review its pairing); actions in the row menu.
         HStack(spacing: 4) {
             Button { open(id) } label: {
@@ -151,6 +153,9 @@ private struct HostCard: View {
             .accessibilityIdentifier("host-row-\(id)")
             Menu {
                 Button("Rename machine") { nickname = row.saved.label; renaming = true }
+                Button(isGuest ? "Mark as my computer" : "Mark as shared / guest device") {
+                    model.setOwnership(id, ownership: isGuest ? HostOwnership.owned : HostOwnership.guest)
+                }
                 if !usable && row.view?.auth_state != "signing_out" { Button("Pair / review host") { model.showPairing(id) } }
                 if failure?.retryable == true { Button("Retry connection") { model.retry(id) } }
                 if let view = row.view, !["loading", "signed_out", "signing_out"].contains(view.auth_state) {
@@ -165,6 +170,27 @@ private struct HostCard: View {
                 Button("Save") { model.rename(id, label: nickname) }
                     .disabled(nickname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || nickname.count > 128)
             } message: { Text("This nickname is saved on this \(localDeviceModel).") }
+        }
+        if usable && isGuest {
+            Text("Shared device · Not auto-linked")
+                .font(VerdeTheme.ui(13))
+                .foregroundStyle(VerdeTheme.muted)
+        } else if usable && !links.isEmpty {
+            ForEach(links) { link in
+                HStack(spacing: 8) {
+                    Text(link.detail)
+                        .font(VerdeTheme.ui(13))
+                        .foregroundStyle(link.state == PeerIntroCoordinator.stateRevoked ? .red : VerdeTheme.muted)
+                    Spacer(minLength: 4)
+                    if link.canReconnect {
+                        Button("Reconnect") {
+                            model.reconnectPeer(sourceHostID: id, targetKey: link.targetRuntimeID ?? link.targetHostID)
+                        }
+                        .font(VerdeTheme.ui(13, bold: true))
+                        .buttonStyle(.borderless)
+                    }
+                }
+            }
         }
         if failure?.code == "sign_out_unconfirmed" {
             Text("Sign out could not be confirmed. Your local pairing is still saved.")

@@ -320,6 +320,7 @@ pub fn cancelled(err: host.LocalError) bool {
 pub fn failure(kind: connection.FailureKind, code: []const u8, uncertain: bool) host.LocalError {
     return .{ .domain = switch (kind) {
         .authentication, .session_authentication => "auth",
+        .permission_denied => "permission",
         .identity => "identity",
         .protocol, .wrong_service => "protocol",
         .resource => "resource",

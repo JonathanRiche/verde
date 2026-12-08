@@ -70,6 +70,10 @@ pub const METHOD_DEVICE_SELF_GET: []const u8 = "device.self.get";
 pub const METHOD_DEVICE_SELF_REVOKE: []const u8 = "device.self.revoke";
 pub const METHOD_DEVICE_LIST: []const u8 = "device.list";
 pub const METHOD_DEVICE_REVOKE: []const u8 = "device.revoke";
+/// Owner-authorized peer host introductions (`peer.introduce.v1`).
+pub const METHOD_PEER_INTRODUCE_STATUS: []const u8 = "peer.introduce.status";
+pub const METHOD_PEER_INTRODUCE_GRANT: []const u8 = "peer.introduce.grant";
+pub const METHOD_PEER_INTRODUCE_ACCEPT: []const u8 = "peer.introduce.accept";
 
 pub const METHOD_DAEMON_DEVICE_LIST: []const u8 = "daemon.access.device.list";
 pub const METHOD_DAEMON_DEVICE_REVOKE: []const u8 = "daemon.access.device.revoke";
@@ -500,6 +504,9 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     .{ .method = "device.push.register", .scope_mask = scopeBit(.device_write) },
     .{ .method = "device.push.unregister", .scope_mask = scopeBit(.device_write) },
     .{ .method = "device.push.test", .scope_mask = scopeBit(.device_write) },
+    .{ .method = METHOD_PEER_INTRODUCE_STATUS, .scope_mask = scopeBit(.device_write) },
+    .{ .method = METHOD_PEER_INTRODUCE_GRANT, .scope_mask = scopeBit(.device_write) },
+    .{ .method = METHOD_PEER_INTRODUCE_ACCEPT, .scope_mask = scopeBit(.device_write) },
 
     // Managed processes run arbitrary project commands, so they sit behind
     // their own opt-in scopes rather than terminal or repository authority.

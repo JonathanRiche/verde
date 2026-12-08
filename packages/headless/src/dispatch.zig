@@ -52,6 +52,8 @@ const MUTATING_METHODS = [_][]const u8{
     "device.push.register",
     "device.push.unregister",
     "device.push.test",
+    access_protocol.METHOD_PEER_INTRODUCE_GRANT,
+    access_protocol.METHOD_PEER_INTRODUCE_ACCEPT,
     "session.create",
     "session.attach",
     "session.detach",
