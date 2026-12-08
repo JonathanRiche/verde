@@ -21,7 +21,9 @@ const APP_NAME: [:0]const u8 = "Native";
 pub const LEGACY_STATE_FILE_NAME = "state.json";
 pub const PENDING_STATE_SPOOL_FILE_NAME = "pending-state-spool.json";
 const PENDING_STATE_SPOOL_TEMP_FILE_NAME = "pending-state-spool.json.tmp";
-const PENDING_STATE_SPOOL_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Leave headroom above `MAX_MESSAGE_BYTES` (8 MiB) so an oversized snapshot
+/// plus its compact baseline and adoption repairs can still spool durably.
+const PENDING_STATE_SPOOL_MAX_BYTES: usize = 16 * 1024 * 1024;
 const SNAPSHOT_REQUEST_HEADROOM_BYTES: usize = 64 * 1024;
 /// Focus acknowledgements are best-effort UI bookkeeping and must never own
 /// more than a short background transport window.
@@ -695,6 +697,7 @@ pub const Storage = struct {
         errdefer arena.deinit();
         const value = try std.json.parseFromSliceLeaky(PendingStateSpool, arena.allocator(), bytes, .{
             .allocate = .alloc_always,
+            .ignore_unknown_fields = true,
         });
         if (value.version != 1 and value.version != 2) return error.UnsupportedPendingStateSpoolVersion;
         return .{ .arena = arena, .value = value };
@@ -703,7 +706,7 @@ pub const Storage = struct {
     /// Atomically replace and fsync the close-time spool before state teardown.
     pub fn writePendingStateSpool(self: *const Storage, spool: PendingStateSpool) !void {
         var counter: std.Io.Writer.Discarding = .init(&.{});
-        try std.json.Stringify.value(spool, .{ .whitespace = .minified }, &counter.writer);
+        try std.json.Stringify.value(spool, .{ .whitespace = .minified, .emit_null_optional_fields = false }, &counter.writer);
         if (counter.fullCount() > PENDING_STATE_SPOOL_MAX_BYTES) return error.PendingStateSpoolTooLarge;
 
         var threaded: std.Io.Threaded = .init(self.allocator, .{});
@@ -720,7 +723,7 @@ pub const Storage = struct {
         // Stream the preflight-bounded payload directly to disk.
         var write_buffer: [64 * 1024]u8 = undefined;
         var writer = file.writer(threaded.io(), &write_buffer);
-        try std.json.Stringify.value(spool, .{ .whitespace = .minified }, &writer.interface);
+        try std.json.Stringify.value(spool, .{ .whitespace = .minified, .emit_null_optional_fields = false }, &writer.interface);
         try writer.interface.flush();
         try file.sync(threaded.io());
         file.close(threaded.io());

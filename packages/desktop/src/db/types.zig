@@ -260,6 +260,11 @@ pub const PersistedThread = struct {
     /// Durable sort-index boundary before the bounded `messages` tail.
     message_offset: usize = 0,
     messages: []const PersistedMessage = &.{},
+    /// Local message-tail truncation boundary set only when the GUI explicitly
+    /// removed live messages (rejected-send rollback or setup-card cancel).
+    /// Null means any `current_end < baseline_end` delta reflects sparse daemon
+    /// `sort_index` values or unhydrated suffix lag, not a local deletion.
+    local_truncation_offset: ?usize = null,
 };
 
 pub const PersistedProject = struct {

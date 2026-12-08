@@ -61,6 +61,9 @@ const FlushWorkerArgs = struct {
     storage: *const Storage,
     loaded: ?LoadedPersistedState,
     baseline: ?LoadedPersistedState,
+    /// Compact baseline derived from the acknowledged wire delta so sparse or
+    /// suffix-lagged threads keep their durable baseline extent on ack.
+    next_baseline: ?LoadedPersistedState = null,
     body_capture: ?persistence.IncrementalBodyCapture = null,
     kind: FlushKind = .snapshot,
     selected_project_index: ?usize = null,
@@ -571,12 +574,14 @@ fn flushWorkerMain(args: *FlushWorkerArgs) void {
     }
 
     // Wire only local-only transcript rows: the revision-paired baseline
-    // proves every row below its extent is already daemon-durable.
-    // `args.loaded` stays the full capture for baseline/rebase publication.
-    var wire: ?LoadedPersistedState = if (args.baseline) |baseline|
-        persistence.clonePersistedSpoolDelta(args.allocator, args.loaded.?.value, baseline.value) catch null
-    else
-        null;
+    // proves every row below its extent is already daemon-durable, and even
+    // without a baseline hydrated durable rows stay off the wire.
+    // `args.loaded` stays the full capture for rebase publication.
+    var wire: ?LoadedPersistedState = persistence.clonePersistedSpoolDelta(
+        args.allocator,
+        args.loaded.?.value,
+        if (args.baseline) |baseline| baseline.value else null,
+    ) catch null;
     defer if (wire) |*owned| owned.deinit();
     const payload = if (wire) |owned| owned.value else args.loaded.?.value;
     const fits_transport = args.storage.stateFitsSnapshotTransport(payload) catch false;
@@ -595,6 +600,7 @@ fn flushWorkerMain(args: *FlushWorkerArgs) void {
         args.result.done.store(true, .release);
         return;
     };
+    args.next_baseline = persistence.clonePersistedBaseline(args.allocator, payload) catch null;
     args.result.acknowledged_revision = args.storage.currentProjectionObservedRevision();
     args.result.success = true;
     args.result.done.store(true, .release);
@@ -823,13 +829,18 @@ pub fn pollFlushWorker(self: anytype) void {
             self.lifecycle.stashConflictRebase(args);
         } else if (success and args.kind != .workspace) {
             // Save acknowledgement and baseline publication are one frame-thread
-            // transaction. Conflict merges only inspect metadata, so retain a
-            // compact baseline rather than a second copy of every body.
+            // transaction. Prefer the worker's delta-derived baseline so sparse
+            // or suffix-lagged threads keep their durable baseline extent.
             if (self.lifecycle.projection_baseline) |*old| old.deinit();
-            self.lifecycle.projection_baseline = if (args.loaded) |loaded|
-                persistence.clonePersistedBaseline(storage.allocator, loaded.value) catch null
-            else
-                null;
+            if (args.next_baseline) |next_baseline| {
+                self.lifecycle.projection_baseline = next_baseline;
+                args.next_baseline = null;
+            } else {
+                self.lifecycle.projection_baseline = if (args.loaded) |loaded|
+                    persistence.clonePersistedBaseline(storage.allocator, loaded.value) catch null
+                else
+                    null;
+            }
             self.lifecycle.projection_baseline_revision = if (self.lifecycle.projection_baseline != null)
                 acknowledged_revision
             else
@@ -850,6 +861,7 @@ pub fn pollFlushWorker(self: anytype) void {
         }
         if (args.loaded) |*loaded| loaded.deinit();
         if (args.baseline) |*baseline| baseline.deinit();
+        if (args.next_baseline) |*next_baseline| next_baseline.deinit();
         if (args.body_capture) |*capture| capture.deinit();
         storage.allocator.destroy(args);
         self.lifecycle.flush_args = null;
@@ -867,6 +879,7 @@ pub fn pollFlushWorker(self: anytype) void {
                 self.lifecycle.flush_snapshot_generation,
                 acknowledged_revision,
             );
+            acknowledgeLocalMessageTruncations(self, self.lifecycle.flush_snapshot_generation);
             const closed = self.lifecycle.dropAcknowledgedThreadCloses(storage.allocator);
             if (closed != 0) runtime_log.trace("daemon thread closes acknowledged count={d} store_revision={d}", .{ closed, acknowledged_revision });
         }
@@ -997,6 +1010,12 @@ fn acknowledgeDraftMutations(self: anytype, generation: u64, revision: u64) void
     }
 }
 
+fn acknowledgeLocalMessageTruncations(self: anytype, generation: u64) void {
+    if (comptime @hasDecl(std.meta.Child(@TypeOf(self)), "acknowledgeLocalMessageTruncations")) {
+        self.acknowledgeLocalMessageTruncations(generation);
+    }
+}
+
 /// Blocking flush for shutdown and latency-sensitive pre-turn durability.
 /// Waits for any in-flight worker first, then performs a synchronous save.
 pub fn flushDirtyBlocking(self: anytype) void {
@@ -1056,19 +1075,18 @@ fn flushDirtyBlockingResult(self: anytype) !void {
         };
         var persisted_owned = true;
         defer if (persisted_owned) persisted.deinit();
-        // Same baseline-relative wire payload as the flush worker.
+        // Same baseline-relative wire payload as the flush worker; even
+        // without a matching baseline, hydrated durable rows stay off the wire.
         const baseline_current = self.lifecycle.projection_baseline != null and
             self.lifecycle.projection_baseline_revision == observed_revision;
-        var wire: ?LoadedPersistedState = if (baseline_current)
-            persistence.clonePersistedSpoolDelta(
-                self.storage.allocator,
-                persisted.value,
-                self.lifecycle.projection_baseline.?.value,
-            ) catch null
-        else
-            null;
+        var wire: ?LoadedPersistedState = persistence.clonePersistedSpoolDelta(
+            self.storage.allocator,
+            persisted.value,
+            if (baseline_current) self.lifecycle.projection_baseline.?.value else null,
+        ) catch null;
         defer if (wire) |*owned| owned.deinit();
-        self.storage.saveCaptured(if (wire) |owned| owned.value else persisted.value, observed_revision) catch |err| {
+        const payload = if (wire) |owned| owned.value else persisted.value;
+        self.storage.saveCaptured(payload, observed_revision) catch |err| {
             if (err == error.StoreRevisionConflict) {
                 var baseline_copy: ?LoadedPersistedState = null;
                 if (self.lifecycle.projection_baseline) |baseline| {
@@ -1106,7 +1124,7 @@ fn flushDirtyBlockingResult(self: anytype) !void {
         if (self.lifecycle.projection_baseline) |*old| old.deinit();
         self.lifecycle.projection_baseline = persistence.clonePersistedBaseline(
             self.storage.allocator,
-            persisted.value,
+            payload,
         ) catch null;
         self.lifecycle.projection_baseline_revision = if (self.lifecycle.projection_baseline != null)
             acknowledged_revision
@@ -1114,6 +1132,7 @@ fn flushDirtyBlockingResult(self: anytype) !void {
             null;
         self.storage.clearPendingStateSpoolBestEffort();
         acknowledgeDraftMutations(self, self.lifecycle.dirty_generation, acknowledged_revision);
+        acknowledgeLocalMessageTruncations(self, self.lifecycle.dirty_generation);
         self.lifecycle.clearDirty();
         self.lifecycle.next_flush_attempt_ms = 0;
         clearCloseDurabilityNoticeAfterSuccess(self);
@@ -1485,4 +1504,95 @@ test "rejected snapshot with durable spool stops retries without marking daemon 
     try std.testing.expect(!storage.unavailable);
     try std.testing.expect(state.lifecycle.persistenceFailureForMs(200) == null);
     try std.testing.expect(!state.lifecycle.persistenceNeedsFrames(1_000_000));
+}
+
+test "shutdown handoff with huge sparse hydrated thread stays small and preserves baseline extent" {
+    const allocator = std.testing.allocator;
+    const huge = try allocator.alloc(u8, 3 * 1024 * 1024);
+    defer allocator.free(huge);
+    @memset(huge, 'z');
+
+    const FakeStorage = struct {
+        allocator: std.mem.Allocator,
+        saved_message_count: usize = std.math.maxInt(usize),
+        saved_offset: usize = 0,
+        saves: usize = 0,
+
+        fn currentProjectionObservedRevision(_: *const @This()) u64 {
+            return 42;
+        }
+        fn saveCaptured(self: *@This(), payload: db_types.PersistedState, revision: u64) !void {
+            try std.testing.expectEqual(@as(u64, 42), revision);
+            const thread = payload.projects[0].threads.?[0];
+            self.saved_message_count = thread.messages.len;
+            self.saved_offset = thread.message_offset;
+            self.saves += 1;
+        }
+        fn markPersistenceUnavailable(_: *@This()) void {}
+        fn clearPendingStateSpoolBestEffort(_: *@This()) void {}
+    };
+    const FakeState = struct {
+        lifecycle: State = .{},
+        storage: *FakeStorage,
+        huge_body: []const u8,
+        spools: usize = 0,
+
+        fn hasUnresolvedAdoptionRows(_: *@This()) bool {
+            return false;
+        }
+        fn completePendingProjectionRepairBlocking(_: *@This()) !void {}
+        fn buildPersistedState(self: *@This(), alloc: std.mem.Allocator) !LoadedPersistedState {
+            var loaded = LoadedPersistedState.init(alloc);
+            errdefer loaded.deinit();
+            const a = loaded.allocator();
+            const msgs = try a.alloc(db_types.PersistedMessage, 3);
+            msgs[0] = .{ .role = .assistant, .author = "A", .body = self.huge_body, .message_id = "turn:t:msg:1" };
+            msgs[1] = .{ .role = .assistant, .author = "A", .body = self.huge_body, .message_id = "turn:t:msg:2" };
+            msgs[2] = .{ .role = .assistant, .author = "A", .body = self.huge_body, .message_id = "turn:t:msg:3" };
+            const threads = try a.alloc(db_types.PersistedThread, 1);
+            // Sparse/suffix-lagged hydrated thread: 9 MiB across 3 messages at offset 1 (end=4 < baseline=5).
+            threads[0] = .{
+                .title = "Big sparse",
+                .local_thread_id = "big-sparse",
+                .message_offset = 1,
+                .messages = msgs,
+            };
+            const projects = try a.alloc(db_types.PersistedProject, 1);
+            projects[0] = .{ .id = "ws-1", .label = "W", .path = "/w", .threads = threads };
+            loaded.value.projects = projects;
+            return loaded;
+        }
+        fn spoolPendingStateForShutdown(self: *@This()) !void {
+            self.spools += 1;
+        }
+    };
+
+    var storage: FakeStorage = .{ .allocator = allocator };
+    var state: FakeState = .{ .storage = &storage, .huge_body = huge };
+    defer state.lifecycle.deinit();
+
+    var baseline = LoadedPersistedState.init(allocator);
+    const base_threads = [_]db_types.PersistedThread{.{
+        .title = "Big sparse",
+        .local_thread_id = "big-sparse",
+        .message_offset = 5,
+    }};
+    const base_projects = [_]db_types.PersistedProject{.{
+        .id = "ws-1",
+        .label = "W",
+        .path = "/w",
+        .threads = &base_threads,
+    }};
+    baseline.value.projects = &base_projects;
+    state.lifecycle.projection_baseline = baseline;
+    state.lifecycle.projection_baseline_revision = 42;
+    state.lifecycle.dirty = true;
+
+    try handoffDirtyStateForShutdown(&state);
+    try std.testing.expectEqual(@as(usize, 1), storage.saves);
+    try std.testing.expectEqual(@as(usize, 0), storage.saved_message_count);
+    try std.testing.expectEqual(@as(usize, 5), storage.saved_offset);
+    try std.testing.expectEqual(@as(usize, 0), state.spools);
+    try std.testing.expect(!state.lifecycle.dirty);
+    try std.testing.expectEqual(@as(usize, 5), state.lifecycle.projection_baseline.?.value.projects[0].threads.?[0].message_offset);
 }

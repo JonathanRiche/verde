@@ -433,6 +433,7 @@ fn threadSnapshotWithBodies(
         .draft_extra_images = try imageListSnapshot(allocator, thread.draft_extra_images.items),
         .message_offset = thread.persisted_message_offset,
         .messages = try messages.toOwnedSlice(allocator),
+        .local_truncation_offset = thread.local_message_truncation_offset,
     };
 }
 
@@ -1548,6 +1549,7 @@ fn cloneThreads(
             else
                 thread.message_offset + thread.messages.len,
             .messages = if (include_messages) try cloneMessages(allocator, thread.messages) else &.{},
+            .local_truncation_offset = if (include_messages) thread.local_truncation_offset else null,
         };
     }
     return cloned;
@@ -1713,10 +1715,62 @@ fn persistedThreadIndexById(threads: []const PersistedThread, id: []const u8) ?u
     return null;
 }
 
+fn isDaemonTurnMessage(message: PersistedMessage) bool {
+    const id = message.message_id orelse return false;
+    return std.mem.startsWith(u8, id, "turn:");
+}
+
+fn hasDurableMessageId(message: PersistedMessage) bool {
+    const id = message.message_id orelse return false;
+    return id.len > 0;
+}
+
+/// Apply a genuine local truncation tail onto `target_thread`. Carrying only
+/// from the truncation anchor (1 anchor row when truncating at the end of a
+/// non-empty transcript, or an empty tail at offset 0 when clearing to empty)
+/// lets the daemon drop rows past `current_end` without ever re-sending
+/// megabytes of hydrated durable history.
+fn applyBoundedTruncationDelta(
+    allocator: std.mem.Allocator,
+    target_thread: *PersistedThread,
+    thread: PersistedThread,
+    trunc_at: usize,
+) !void {
+    const current_end = thread.message_offset + thread.messages.len;
+    if (current_end == 0) {
+        target_thread.message_offset = 0;
+        target_thread.messages = &.{};
+        return;
+    }
+    const clamped_trunc = @min(trunc_at, current_end);
+    const tail_start = if (clamped_trunc >= current_end and current_end > thread.message_offset)
+        current_end - 1
+    else
+        @max(clamped_trunc, thread.message_offset);
+    target_thread.message_offset = tail_start;
+    target_thread.messages = try cloneMessages(
+        allocator,
+        thread.messages[tail_start - thread.message_offset ..],
+    );
+}
+
+fn cloneNonDaemonTurnSuffix(
+    allocator: std.mem.Allocator,
+    target_thread: *PersistedThread,
+    thread: PersistedThread,
+) !void {
+    var rel: usize = 0;
+    while (rel < thread.messages.len and isDaemonTurnMessage(thread.messages[rel])) : (rel += 1) {}
+    if (rel < thread.messages.len) {
+        target_thread.message_offset = thread.message_offset + rel;
+        target_thread.messages = try cloneMessages(allocator, thread.messages[rel..]);
+    }
+}
+
 /// Build the baseline-relative payload used both as the close sidecar's local
 /// overlay and as the `state.snapshot.replace` wire body. Rows below the
 /// baseline extent are daemon-owned and immutable in the GUI, so only the
-/// suffix past that extent (or the whole transcript of a thread/workspace the
+/// suffix past that extent (or local-only rows of a thread/workspace the
 /// baseline lacks) is carried. Hydrated history never rides the wire, which
 /// keeps snapshots of large transcripts under the daemon transport limit.
 pub fn clonePersistedSpoolDelta(
@@ -1724,11 +1778,34 @@ pub fn clonePersistedSpoolDelta(
     current: PersistedState,
     baseline: ?PersistedState,
 ) !LoadedPersistedState {
-    const base = baseline orelse return clonePersistedState(backing_allocator, current);
     var loaded = try clonePersistedBaseline(backing_allocator, current);
     errdefer loaded.deinit();
     const allocator = loaded.allocator();
     const loaded_projects = @constCast(loaded.value.projects);
+
+    const base = baseline orelse {
+        for (current.projects, 0..) |project, project_index| {
+            if (project.messages.len > 0) {
+                loaded_projects[project_index].messages = try cloneMessages(allocator, project.messages);
+            }
+            if (project.threads) |threads| {
+                const loaded_threads = @constCast(loaded_projects[project_index].threads.?);
+                for (threads, 0..) |thread, thread_index| {
+                    if (thread.local_truncation_offset) |trunc_at| {
+                        try applyBoundedTruncationDelta(allocator, &loaded_threads[thread_index], thread, trunc_at);
+                        continue;
+                    }
+                    var first_local: usize = 0;
+                    while (first_local < thread.messages.len and hasDurableMessageId(thread.messages[first_local])) : (first_local += 1) {}
+                    if (first_local < thread.messages.len) {
+                        loaded_threads[thread_index].message_offset = thread.message_offset + first_local;
+                        loaded_threads[thread_index].messages = try cloneMessages(allocator, thread.messages[first_local..]);
+                    }
+                }
+            }
+        }
+        return loaded;
+    };
 
     for (current.projects, 0..) |project, project_index| {
         const project_id = project.id orelse {
@@ -1740,7 +1817,7 @@ pub fn clonePersistedSpoolDelta(
             if (project.threads) |threads| {
                 const loaded_threads = @constCast(loaded_projects[project_index].threads.?);
                 for (threads, 0..) |thread, thread_index| {
-                    loaded_threads[thread_index].messages = try cloneMessages(allocator, thread.messages);
+                    try cloneNonDaemonTurnSuffix(allocator, &loaded_threads[thread_index], thread);
                 }
             }
             continue;
@@ -1750,29 +1827,41 @@ pub fn clonePersistedSpoolDelta(
             const loaded_threads = @constCast(loaded_projects[project_index].threads.?);
             for (threads, 0..) |thread, thread_index| {
                 const thread_id = thread.local_thread_id orelse {
-                    loaded_threads[thread_index].messages = try cloneMessages(allocator, thread.messages);
+                    try cloneNonDaemonTurnSuffix(allocator, &loaded_threads[thread_index], thread);
                     continue;
                 };
                 const base_thread_index = persistedThreadIndexById(base_threads, thread_id);
                 if (base_thread_index == null) {
-                    loaded_threads[thread_index].messages = try cloneMessages(allocator, thread.messages);
+                    try cloneNonDaemonTurnSuffix(allocator, &loaded_threads[thread_index], thread);
                 } else {
                     const base_thread = base_threads[base_thread_index.?];
                     const baseline_end = base_thread.message_offset + base_thread.messages.len;
                     const current_end = thread.message_offset + thread.messages.len;
-                    if (current_end > baseline_end) {
-                        const suffix_start = @max(baseline_end, thread.message_offset);
-                        loaded_threads[thread_index].message_offset = suffix_start;
-                        loaded_threads[thread_index].messages = try cloneMessages(
-                            allocator,
-                            thread.messages[suffix_start - thread.message_offset ..],
-                        );
+                    if (thread.local_truncation_offset) |trunc_at| {
+                        const effective_start = if (current_end > baseline_end)
+                            @min(trunc_at, baseline_end)
+                        else
+                            trunc_at;
+                        try applyBoundedTruncationDelta(allocator, &loaded_threads[thread_index], thread, effective_start);
+                    } else if (current_end > baseline_end) {
+                        const raw_suffix_start = @max(baseline_end, thread.message_offset);
+                        var rel: usize = raw_suffix_start - thread.message_offset;
+                        while (rel < thread.messages.len and isDaemonTurnMessage(thread.messages[rel])) : (rel += 1) {}
+                        if (rel < thread.messages.len) {
+                            loaded_threads[thread_index].message_offset = thread.message_offset + rel;
+                            loaded_threads[thread_index].messages = try cloneMessages(allocator, thread.messages[rel..]);
+                        } else {
+                            loaded_threads[thread_index].message_offset = current_end;
+                            loaded_threads[thread_index].messages = &.{};
+                        }
                     } else if (current_end < baseline_end) {
-                        // Local truncation (e.g. a rejected send rolled back
-                        // its staged row). Only a carried tail lets the
-                        // daemon drop rows past current_end.
-                        loaded_threads[thread_index].message_offset = thread.message_offset;
-                        loaded_threads[thread_index].messages = try cloneMessages(allocator, thread.messages);
+                        // Without an explicit local truncation, `current_end < baseline_end`
+                        // reflects sparse SQLite `sort_index` gaps or live rows kept across a
+                        // bounded suffix gap (`keepLiveTranscriptRows`), not a deletion.
+                        // Preserve `baseline_end` with an empty tail so the daemon treats
+                        // this thread as a no-op and hydrated history never rides the wire.
+                        loaded_threads[thread_index].message_offset = baseline_end;
+                        loaded_threads[thread_index].messages = &.{};
                     }
                 }
             }
@@ -1792,16 +1881,32 @@ test "transport delta keeps hydrated durable history off the snapshot wire" {
         .{ .role = .assistant, .author = "A", .body = huge, .message_id = "turn:t:msg:3" },
         .{ .role = .system, .author = "Handoff prepared", .body = "local-only row" },
     };
+    const huge_with_small_tail = [_]PersistedMessage{
+        .{ .role = .assistant, .author = "A", .body = huge, .message_id = "turn:t:msg:1" },
+        .{ .role = .assistant, .author = "A", .body = huge, .message_id = "turn:t:msg:2" },
+        .{ .role = .assistant, .author = "A", .body = huge, .message_id = "turn:t:msg:3" },
+        .{ .role = .user, .author = "You", .body = "anchor row", .message_id = "turn:t:msg:4" },
+    };
     const rolled_back = [_]PersistedMessage{.{ .role = .user, .author = "You", .body = "kept" }};
     const base_threads = [_]PersistedThread{
         .{ .title = "Big", .local_thread_id = "big", .message_offset = 43 },
         .{ .title = "Cold", .local_thread_id = "cold", .message_offset = 3 },
         .{ .title = "Trunc", .local_thread_id = "trunc", .message_offset = 2 },
+        .{ .title = "Sparse", .local_thread_id = "sparse", .message_offset = 4 },
+        .{ .title = "HugeTrunc", .local_thread_id = "huge-trunc", .message_offset = 5 },
+        .{ .title = "Adopted", .local_thread_id = "adopted", .message_offset = 0 },
     };
     const cur_threads = [_]PersistedThread{
         .{ .title = "Big", .local_thread_id = "big", .message_offset = 40, .messages = &hydrated },
         .{ .title = "Cold", .local_thread_id = "cold", .message_offset = 0, .messages = hydrated[0..3] },
-        .{ .title = "Trunc", .local_thread_id = "trunc", .message_offset = 0, .messages = &rolled_back },
+        .{ .title = "Trunc", .local_thread_id = "trunc", .message_offset = 0, .messages = &rolled_back, .local_truncation_offset = 1 },
+        // Sparse sort_index / suffix-lagged hydrated thread (9 MiB, current_end 3 < baseline_end 4,
+        // no local truncation): must stay off the wire and keep baseline_end.
+        .{ .title = "Sparse", .local_thread_id = "sparse", .message_offset = 0, .messages = hydrated[0..3] },
+        // Real rollback at end of a 9 MiB hydrated thread carries only the 1 anchor row.
+        .{ .title = "HugeTrunc", .local_thread_id = "huge-trunc", .message_offset = 0, .messages = &huge_with_small_tail, .local_truncation_offset = 4 },
+        // Newly adopted daemon-owned `turn:` rows (9 MiB) past baseline_end stay off the wire.
+        .{ .title = "Adopted", .local_thread_id = "adopted", .message_offset = 0, .messages = hydrated[0..3] },
     };
     const base_projects = [_]PersistedProject{.{ .id = "w", .label = "W", .path = "/w", .threads = &base_threads }};
     const cur_projects = [_]PersistedProject{.{ .id = "w", .label = "W", .path = "/w", .threads = &cur_threads }};
@@ -1819,15 +1924,38 @@ test "transport delta keeps hydrated durable history off the snapshot wire" {
     // Unchanged thread: an empty tail at its extent is a daemon no-op.
     try std.testing.expectEqual(@as(usize, 3), t[1].message_offset);
     try std.testing.expectEqual(@as(usize, 0), t[1].messages.len);
-    // Local truncation carries the whole tail so the daemon drops the rest.
+    // Explicit local truncation carries only its bounded tail.
     try std.testing.expectEqual(@as(usize, 0), t[2].message_offset);
     try std.testing.expectEqual(@as(usize, 1), t[2].messages.len);
+    // Sparse / suffix-lagged thread carries zero messages and keeps baseline_end.
+    try std.testing.expectEqual(@as(usize, 4), t[3].message_offset);
+    try std.testing.expectEqual(@as(usize, 0), t[3].messages.len);
+    // Real rollback on a 9 MiB thread carries only the final anchor row.
+    try std.testing.expectEqual(@as(usize, 3), t[4].message_offset);
+    try std.testing.expectEqual(@as(usize, 1), t[4].messages.len);
+    try std.testing.expectEqualStrings("anchor row", t[4].messages[0].body);
+    // Adopted daemon `turn:` suffix stays off the wire.
+    try std.testing.expectEqual(@as(usize, 3), t[5].message_offset);
+    try std.testing.expectEqual(@as(usize, 0), t[5].messages.len);
 
-    // Extents survive the acknowledgement baseline.
+    // Extents survive the acknowledgement baseline, including sparse threads.
     var compact = try clonePersistedBaseline(a, wire.value);
     defer compact.deinit();
     try std.testing.expectEqual(@as(usize, 44), compact.value.projects[0].threads.?[0].message_offset);
     try std.testing.expectEqual(@as(usize, 3), compact.value.projects[0].threads.?[1].message_offset);
+    try std.testing.expectEqual(@as(usize, 4), compact.value.projects[0].threads.?[3].message_offset);
+    try std.testing.expectEqual(@as(usize, 4), compact.value.projects[0].threads.?[4].message_offset);
+
+    // Without a baseline, hydrated durable rows (non-empty message_id) still
+    // stay off the wire/spool; only trailing local-only rows ride.
+    var no_base = try clonePersistedSpoolDelta(a, cur, null);
+    defer no_base.deinit();
+    const nb = no_base.value.projects[0].threads.?;
+    try std.testing.expectEqual(@as(usize, 43), nb[0].message_offset);
+    try std.testing.expectEqual(@as(usize, 1), nb[0].messages.len);
+    try std.testing.expectEqualStrings("local-only row", nb[0].messages[0].body);
+    try std.testing.expectEqual(@as(usize, 3), nb[3].message_offset);
+    try std.testing.expectEqual(@as(usize, 0), nb[3].messages.len);
 }
 
 pub fn applyPersistedTerminalDocksJson(self: anytype, project: *Project, json: []const u8) !void {

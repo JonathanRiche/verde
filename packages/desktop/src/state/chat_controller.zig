@@ -145,8 +145,20 @@ pub const InitialSendSnapshot = struct {
     }
 
     pub fn restore(self: *InitialSendSnapshot, state: anytype, thread: *ChatThread) void {
+        var popped = false;
         while (thread.messages.items.len > self.message_count) {
             state.releaseMessage(thread.messages.pop().?);
+            popped = true;
+        }
+        if (popped) {
+            const generation = if (@hasField(@TypeOf(state.*), "lifecycle"))
+                state.lifecycle.dirty_generation +% 1
+            else
+                0;
+            thread.noteLocalMessageTruncation(
+                thread.persisted_message_offset + thread.messages.items.len,
+                generation,
+            );
         }
         if (self.title) |title| {
             state.allocator.free(thread.title);
@@ -7071,6 +7083,8 @@ pub fn replaceThreadTranscriptFromStoreMessages(
     thread.clearMessages(allocator);
     std.mem.swap(@TypeOf(thread.messages), &thread.messages, &staged.messages);
     thread.persisted_message_offset = 0;
+    thread.local_message_truncation_offset = null;
+    thread.local_message_truncation_generation = 0;
     thread.rebuildBackgroundTasksFromMessages(allocator);
     thread.touch();
 }
@@ -9213,6 +9227,7 @@ pub fn finishCursorModelCacheThread(self: anytype) void {
 }
 
 pub fn finishProviderReadinessThread(self: anytype) void {
+    self.provider_controller.readiness.shutdown_requested.store(true, .release);
     self.provider_controller.readiness.mutex.lock();
     const maybe_worker = self.provider_controller.readiness.worker;
     self.provider_controller.readiness.worker = null;

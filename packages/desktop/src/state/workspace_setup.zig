@@ -1036,6 +1036,10 @@ fn closeCard(self: anytype, remove_message: bool) void {
     self.releaseMessage(removed);
     forgetTranscriptRows(self, found.thread);
     self.markDirty();
+    found.thread.noteLocalMessageTruncation(
+        found.thread.persisted_message_offset + found.index,
+        self.lifecycle.dirty_generation,
+    );
 }
 
 /// Removing a row renumbers every row after it, and the card is often the

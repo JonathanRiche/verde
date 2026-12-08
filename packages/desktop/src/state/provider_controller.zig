@@ -344,6 +344,9 @@ pub const ProviderReadinessState = struct {
     /// session rechecks on `PROVIDER_UPDATE_RECHECK_MS` so a CLI release
     /// published after launch still raises the update toast.
     last_started_ms: i64 = 0,
+    /// Set by `AppState.deinit` so in-flight readiness RPCs cancel promptly
+    /// and skip network version lookups during shutdown.
+    shutdown_requested: std.atomic.Value(bool) = .init(false),
 };
 
 /// How often a running Verde looks for newer provider CLIs.
@@ -784,6 +787,7 @@ fn computeProviderRelease(
 }
 
 fn runProviderReadinessJob(job: ReadinessJob) void {
+    if (job.state.shutdown_requested.load(.acquire)) return;
     var local_version: ProviderHarnessVersion = .{};
     var plan: provider_cli_version.UpdatePlan = .{};
     if (provider_cli_version.executableForProvider(@tagName(job.provider))) |executable| {
@@ -794,19 +798,20 @@ fn runProviderReadinessJob(job: ReadinessJob) void {
         provider_cli_version.planUpdate(std.heap.page_allocator, executable, &plan);
     }
     if (local_version.slice().len > 0) publishVersionWhileChecking(job.state, job.provider, local_version);
+    if (job.state.shutdown_requested.load(.acquire)) return;
 
     // Latest-channel lookup overlaps the daemon auth handshake. Both are
     // network or process waits; running them one after another is most of
     // the multi-second Providers page delay.
     var release: ReleaseLookup = .{};
-    const release_thread: ?std.Thread = if (local_version.slice().len == 0) null else std.Thread.spawn(.{}, computeProviderRelease, .{
+    const release_thread: ?std.Thread = if (local_version.slice().len == 0 or job.state.shutdown_requested.load(.acquire)) null else std.Thread.spawn(.{}, computeProviderRelease, .{
         job.state,
         job.provider,
         local_version,
         plan,
         &release,
     }) catch null;
-    if (release_thread == null and local_version.slice().len > 0) {
+    if (release_thread == null and local_version.slice().len > 0 and !job.state.shutdown_requested.load(.acquire)) {
         computeProviderRelease(job.state, job.provider, local_version, plan, &release);
     }
 
@@ -814,16 +819,18 @@ fn runProviderReadinessJob(job: ReadinessJob) void {
     var transport: daemon_client.HeadlessTransport = .{
         .allocator = allocator,
         .pref_path = job.pref_path,
+        .cancel = &job.state.shutdown_requested,
     };
     var client = daemon_client.headlessClient(allocator, &transport);
     var fetched = fetchProviderReadiness(&client, job.provider, job.project_path);
     if (release_thread) |thread| thread.join();
+    if (job.state.shutdown_requested.load(.acquire)) return;
 
     // The local probe is the binary this process would run. A daemon that
     // searched PATH earlier can still report a different copy.
     if (fetched.readiness != .missing and local_version.slice().len > 0) fetched.version = local_version;
     if (fetched.readiness != .missing and fetched.version.slice().len > 0) {
-        if (local_version.slice().len == 0) {
+        if (local_version.slice().len == 0 and !job.state.shutdown_requested.load(.acquire)) {
             release = releaseForInstalledVersion(@tagName(job.provider), fetched.version.slice(), &plan);
         }
         fetched.package_managed = plan.managed;

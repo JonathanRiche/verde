@@ -381,6 +381,13 @@ pub const ChatThread = struct {
     /// make the live row count trail the durable extent permanently), so
     /// repeated refreshes do not refetch the same empty suffix.
     transcript_suffix_checked_end: usize = 0,
+    /// Earliest absolute message offset where the GUI explicitly removed live
+    /// rows (e.g. rejected-send rollback or setup-card cancel). Null means any
+    /// `current_end < baseline_end` difference is sparse/lagging history and
+    /// must not serialize hydrated rows as a truncation tail.
+    local_message_truncation_offset: ?usize = null,
+    /// Persistence dirty generation associated with `local_message_truncation_offset`.
+    local_message_truncation_generation: u64 = 0,
     messages: std.ArrayList(ChatMessage),
     background_tasks: std.ArrayList(BackgroundTask),
     send_state: *SendState,
@@ -576,6 +583,23 @@ pub const ChatThread = struct {
         const next_title = try chat_threads.makeThreadTitle(allocator, prompt);
         allocator.free(self.title);
         self.title = next_title;
+    }
+
+    pub fn noteLocalMessageTruncation(self: *ChatThread, offset: usize, generation: u64) void {
+        self.local_message_truncation_offset = if (self.local_message_truncation_offset) |existing|
+            @min(existing, offset)
+        else
+            offset;
+        self.local_message_truncation_generation = generation;
+    }
+
+    pub fn clearLocalMessageTruncationIfCovered(self: *ChatThread, acknowledged_generation: u64) void {
+        if (self.local_message_truncation_offset != null and
+            self.local_message_truncation_generation <= acknowledged_generation)
+        {
+            self.local_message_truncation_offset = null;
+            self.local_message_truncation_generation = 0;
+        }
     }
 
     pub fn touch(self: *ChatThread) void {

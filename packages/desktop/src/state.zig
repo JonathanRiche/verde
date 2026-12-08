@@ -1720,6 +1720,10 @@ fn transferProjectionThreadRuntime(current: *ChatThread, replacement: *ChatThrea
     // have set it on the replacement for this refresh.
     if (replacement.transcript_suffix_gap_end == 0) replacement.transcript_suffix_gap_end = current.transcript_suffix_gap_end;
     replacement.transcript_suffix_checked_end = @max(replacement.transcript_suffix_checked_end, current.transcript_suffix_checked_end);
+    if (keep_materialized_transcript and current.local_message_truncation_offset != null) {
+        replacement.local_message_truncation_offset = current.local_message_truncation_offset;
+        replacement.local_message_truncation_generation = current.local_message_truncation_generation;
+    }
     // Title generation is GUI-owned and is never reconstructed from a daemon
     // projection, so its worker/result state always follows the stable thread.
     std.mem.swap(@TypeOf(current.title_generation_state), &current.title_generation_state, &replacement.title_generation_state);
@@ -2071,6 +2075,13 @@ fn acknowledgeDraftMutationsInProjects(projects: []Project, generation: u64, rev
                 thread.draft_mutation_ack_revision = revision;
             }
         }
+    }
+}
+
+fn acknowledgeLocalMessageTruncationsInProjects(projects: []Project, generation: u64) void {
+    for (projects) |*project| {
+        for (project.threads.items) |*thread| thread.clearLocalMessageTruncationIfCovered(generation);
+        for (project.archived_threads.items) |*thread| thread.clearLocalMessageTruncationIfCovered(generation);
     }
 }
 
@@ -18059,6 +18070,11 @@ pub const AppState = struct {
         acknowledgeDraftMutationsInProjects(self.project_controller.archived_projects.items, generation, revision);
     }
 
+    pub fn acknowledgeLocalMessageTruncations(self: *AppState, generation: u64) void {
+        acknowledgeLocalMessageTruncationsInProjects(self.project_controller.projects.items, generation);
+        acknowledgeLocalMessageTruncationsInProjects(self.project_controller.archived_projects.items, generation);
+    }
+
     pub fn resetComposerInputWidget(self: *AppState) void {
         self.composer_controller.input_nonce +%= 1;
         self.composer_controller.overlay_scroll_y = 0.0;
@@ -18300,10 +18316,38 @@ pub const AppState = struct {
         // blocking join further down (inside the 10s watchdog envelope) does
         // not wait out the 4s core.changes budget.
         self.change_cursor_loop.beginShutdown();
+        self.provider_controller.readiness.shutdown_requested.store(true, .release);
         self.pollAcknowledgements();
         acknowledgement_controller.deinit(self);
         self.preparePendingSendsForShutdown();
         runtime_log.diagnostic("AppState.deinit pending sends prepared", .{});
+        // Settle every worker that can publish final durable state (sends,
+        // titles, cursor loop) and flush/spool before joining background
+        // probe/cache workers so a slow network/CLI probe cannot hold the
+        // shutdown watchdog past dirty-state durability.
+        self.finishAllSendThreads();
+        runtime_log.diagnostic("AppState.deinit send threads finished", .{});
+        self.finishAllTitleGenerationThreads();
+        runtime_log.diagnostic("AppState.deinit title generation threads finished", .{});
+        self.deinitRuntimeService();
+        runtime_log.diagnostic("AppState.deinit runtime service released", .{});
+        self.change_cursor_loop.join();
+        runtime_log.diagnostic("AppState.deinit change cursor loop joined", .{});
+        _ = self.pollSend();
+        runtime_log.diagnostic("AppState.deinit sends polled", .{});
+        while (true) {
+            self.handoffDirtyStateForShutdown() catch |err| {
+                // Worker settlement can publish a final dirty generation after
+                // the interactive preflight. It must acquire durable ownership
+                // before the watchdog may exit, even though teardown is ending.
+                runtime_log.diagnostic("AppState.deinit final durability handoff failed: {s}", .{@errorName(err)});
+                platform_runtime.sleepMillis(500);
+                continue;
+            };
+            break;
+        }
+        shutdown_watchdog_state_durable.store(true, .release);
+        runtime_log.diagnostic("AppState.deinit dirty state durable", .{});
         self.finishPickerThread();
         runtime_log.diagnostic("AppState.deinit picker finished", .{});
         self.finishSlashCommandThread();
@@ -18340,12 +18384,6 @@ pub const AppState = struct {
         self.settings_controller.update.deinit();
         self.settings_controller.package_update_probe.deinit();
         runtime_log.diagnostic("AppState.deinit updater finished", .{});
-        self.finishAllSendThreads();
-        runtime_log.diagnostic("AppState.deinit send threads finished", .{});
-        self.finishAllTitleGenerationThreads();
-        runtime_log.diagnostic("AppState.deinit title generation threads finished", .{});
-        self.deinitRuntimeService();
-        runtime_log.diagnostic("AppState.deinit runtime service released", .{});
         if (self.workspace_runtime_defaults) |*defaults| defaults.deinit(self.allocator);
         self.workspace_runtime_defaults = null;
         if (self.workspace_folder_picker_id) |id| self.allocator.free(id);
@@ -18354,26 +18392,9 @@ pub const AppState = struct {
         self.workspace_settings_project_id = null;
         if (self.workspace_folders_config) |*config| config.deinit(self.allocator);
         self.workspace_folders_config = null;
-        self.change_cursor_loop.join();
-        runtime_log.diagnostic("AppState.deinit change cursor loop joined", .{});
-        _ = self.pollSend();
-        runtime_log.diagnostic("AppState.deinit sends polled", .{});
-        while (true) {
-            self.handoffDirtyStateForShutdown() catch |err| {
-                // Worker settlement can publish a final dirty generation after
-                // the interactive preflight. It must acquire durable ownership
-                // before the watchdog may exit, even though teardown is ending.
-                runtime_log.diagnostic("AppState.deinit final durability handoff failed: {s}", .{@errorName(err)});
-                platform_runtime.sleepMillis(500);
-                continue;
-            };
-            break;
-        }
         self.chat_controller.deinit(self.allocator);
         runtime_log.diagnostic("AppState.deinit chat controller finished", .{});
-        shutdown_watchdog_state_durable.store(true, .release);
         chat_controller.deinitProcessGlobalState(self.storage.pref_path);
-        runtime_log.diagnostic("AppState.deinit dirty state durable", .{});
         self.lifecycle.deinitWithAllocator(self.allocator);
         self.file_search_controller.deinit(self.allocator);
         self.composer_controller.composer.deinit(self.allocator);

@@ -479,8 +479,14 @@ fn mainInner(init: std.process.Init) !void {
         }
         previous_loop_start_ns = loop_start_ns;
         if (consumeTerminationSignal()) {
-            runtime_log.diagnostic("shutdown requested by termination signal", .{});
-            if (closePreflightPassed(&state)) break;
+            const repeated = state.close_durability_notice;
+            runtime_log.diagnostic("shutdown requested by termination signal repeated={}", .{repeated});
+            if (closePreflightPassed(&state) or repeated) {
+                if (repeated and state.close_durability_notice) {
+                    runtime_log.diagnostic("forcing clean exit on repeated termination signal after durability handoff failure", .{});
+                }
+                break;
+            }
         }
         var frame_sample = profiler.FrameSample{};
         syncWindowTextInput(window, &state);
