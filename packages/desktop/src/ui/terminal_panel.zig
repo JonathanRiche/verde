@@ -666,7 +666,25 @@ pub fn handlePaletteMouseMotion(state: *app_state.AppState, x: f32, y: f32, butt
     return true;
 }
 
+const RelaunchHit = struct {
+    dock_id: u32 = 0,
+    rect: palette.Rect = .{},
+};
+
+var relaunch_hits: [MAX_PANE_HITS]RelaunchHit = undefined;
+var relaunch_hit_count: usize = 0;
+
+fn relaunchHitAt(x: f32, y: f32) ?RelaunchHit {
+    var i = relaunch_hit_count;
+    while (i > 0) {
+        i -= 1;
+        if (rectContains(relaunch_hits[i].rect, x, y)) return relaunch_hits[i];
+    }
+    return null;
+}
+
 pub fn mouseShapeAtPoint(state: *const app_state.AppState, x: f32, y: f32) ?ghostty_vt.MouseShape {
+    if (relaunchHitAt(x, y) != null) return .pointer;
     const target = paneAtPoint(x, y) orelse return null;
     const dock = dockConst(state, target.dock_id) orelse return null;
     return dock.mouseShapeForPane(target.pane_id);
@@ -720,6 +738,15 @@ fn handleMouseButtonInPanes(state: *app_state.AppState, x: f32, y: f32, button: 
             return true;
         }
         return true;
+    }
+    if (button == 1 and down) {
+        if (relaunchHitAt(x, y)) |hit| {
+            state.restartTerminalDockForWorkspace(state.project_controller.selected_index, hit.dock_id) catch {
+                state.setSidebarNotice("Could not relaunch terminal.");
+            };
+            state.noteInteraction();
+            return true;
+        }
     }
     if (button == 3 and rightClickSelectedPane(state, x, y, down)) return true;
     if (routeTerminalMouseButton(state, x, y, button, down)) return true;
@@ -926,6 +953,18 @@ fn renderPane(state: *app_state.AppState, dock: anytype, pane_id: u32, rect: pal
         renderTerminalScrollbar(state, rect, grid_rect, scrollbar);
     }
     dock.markPaneRendered(pane_id);
+    // Exited/stopped workspace terminal: show an in-pane recovery bar with a
+    // direct Relaunch button instead of leaving a dead pane with no cue.
+    if (hit_cache.dock_id != STANDALONE_DOCK_ID) {
+        if (dock.findPaneByIdConst(pane_id)) |pane| {
+            if (pane.session) |session| {
+                if (!session.isRunning()) {
+                    var exit_buf: [192]u8 = undefined;
+                    renderExitedBanner(state, rect, viewport_clip, session.statusText(&exit_buf));
+                }
+            }
+        }
+    }
     // Workspace panes own the outer focus/status frame. Internal terminal
     // splits retain an indicator without duplicating that frame.
     if (dock.activePaneConst()) |active| {
@@ -2120,10 +2159,57 @@ fn openContextMenu(kind: TerminalContextMenuKind, tab_index: usize, pane_id: u32
     hit_cache.menu_anchor = .{ .x = x, .y = y, .w = 1.0, .h = 1.0 };
 }
 
+fn renderExitedBanner(state: *app_state.AppState, pane_rect: palette.Rect, clip: palette.Rect, message: []const u8) void {
+    const pad = theme.scaledUi(10.0);
+    const bar_h = theme.scaledUi(38.0);
+    if (pane_rect.w < theme.scaledUi(160.0) or pane_rect.h < bar_h + pad) return;
+    const bar: palette.Rect = .{
+        .x = @round(pane_rect.x + pad),
+        .y = @round(pane_rect.y + pane_rect.h - bar_h - pad),
+        .w = @round(pane_rect.w - pad * 2.0),
+        .h = @round(bar_h),
+    };
+    const stroke = @max(@round(theme.scaledUi(1.0)), 1.0);
+    state.palette_overlay_batch.panel(state.allocator, bar, paletteColor(theme.COLOR_PANEL_ALT), paletteColor(theme.warning()), theme.scaledUi(8.0), stroke) catch {};
+    const font = theme.scaledUi(12.5);
+    const btn_label = "Relaunch";
+    const btn_h = theme.scaledUi(26.0);
+    const btn_w = theme.scaledUi(84.0);
+    const btn_rect: palette.Rect = .{
+        .x = @round(bar.x + bar.w - theme.scaledUi(8.0) - btn_w),
+        .y = @round(bar.y + (bar.h - btn_h) * 0.5),
+        .w = @round(btn_w),
+        .h = @round(btn_h),
+    };
+    const hovered = rectContains(btn_rect, state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y);
+    const fill = if (hovered) theme.raise(theme.accent(), 0.08) else theme.accent();
+    queueRounded(state, btn_rect, paletteColor(fill), theme.scaledUi(6.0));
+    const btn_text_w = app_state.paletteUiTextPrefixWidth(btn_label, font, btn_label.len);
+    queueText(state, .{
+        .x = btn_rect.x + @max((btn_rect.w - btn_text_w) * 0.5, 0.0),
+        .y = btn_rect.y + (btn_rect.h - font * 1.3) * 0.5,
+        .w = @min(btn_text_w + 1.0, btn_rect.w),
+        .h = font * 1.3,
+    }, btn_label, paletteColor(theme.foregroundOn(fill)), font, clip);
+    if (relaunch_hit_count < relaunch_hits.len) {
+        relaunch_hits[relaunch_hit_count] = .{ .dock_id = hit_cache.dock_id, .rect = btn_rect };
+        relaunch_hit_count += 1;
+    }
+    const text_x = bar.x + theme.scaledUi(12.0);
+    const text_w = @max(btn_rect.x - theme.scaledUi(10.0) - text_x, 0.0);
+    queueText(state, .{
+        .x = text_x,
+        .y = bar.y + (bar.h - font * 1.35) * 0.5,
+        .w = text_w,
+        .h = font * 1.35,
+    }, message, paletteColor(theme.COLOR_WHITE), font, clip);
+}
+
 pub fn resetHitCache() void {
     hit_cache.pane_count = 0;
     hit_cache.tab_count = 0;
     hit_cache.menu_count = 0;
+    relaunch_hit_count = 0;
 }
 
 fn appendPaneHit(pane_id: u32, rect: palette.Rect) void {

@@ -2242,6 +2242,7 @@ fn renderPaneCanvas(state: *app_state.AppState, pane_rect: palette.Rect) void {
 
     if (page_is_empty) {
         renderPanePlaceholder(state, pane_rect);
+        if (browser_state.status == .failed) renderFailedLoadBanner(state, pane_rect, browser_state.last_error);
         return;
     }
 
@@ -2255,6 +2256,9 @@ fn renderPaneCanvas(state: *app_state.AppState, pane_rect: palette.Rect) void {
                 browserTextureTint(),
                 null,
             ) catch {};
+            if (browser_state.status == .failed and !state.browser_controller.surface_suspended_for_palette_overlay) {
+                renderFailedLoadBanner(state, pane_rect, browser_state.last_error);
+            }
             return;
         }
     }
@@ -2265,6 +2269,58 @@ fn renderPaneCanvas(state: *app_state.AppState, pane_rect: palette.Rect) void {
 
     // Fall back to the full pane bounds while the browser frame has not arrived yet.
     renderPanePlaceholder(state, pane_rect);
+    if (browser_state.status == .failed) renderFailedLoadBanner(state, pane_rect, browser_state.last_error);
+}
+
+fn renderFailedLoadBanner(state: *app_state.AppState, pane_rect: palette.Rect, last_error: ?[]const u8) void {
+    const pad = theme.scaledUi(10.0);
+    const bar_h = theme.scaledUi(40.0);
+    if (pane_rect.w < theme.scaledUi(180.0) or pane_rect.h < bar_h + pad) return;
+    const bar = snapEdges(.{
+        .x = pane_rect.x + pad,
+        .y = pane_rect.y + pad,
+        .w = pane_rect.w - pad * 2.0,
+        .h = bar_h,
+    });
+    queuePalettePanel(state, bar, paletteColor(theme.COLOR_PANEL_ALT), paletteColor(theme.danger()), theme.scaledUi(8.0), hairline());
+    const font = theme.scaledUi(12.5);
+    const btn_h = theme.scaledUi(26.0);
+    const btn_w = theme.scaledUi(74.0);
+    const reload_rect = snapEdges(.{
+        .x = bar.x + bar.w - theme.scaledUi(8.0) - btn_w,
+        .y = bar.y + (bar.h - btn_h) * 0.5,
+        .w = btn_w,
+        .h = btn_h,
+    });
+    const hovered = rectHovered(reload_rect);
+    const fill = if (hovered) theme.raise(theme.accent(), 0.08) else theme.accent();
+    queuePaletteRoundedRect(state, reload_rect, paletteColor(fill), theme.scaledUi(6.0));
+    const label_w = app_state.paletteUiTextPrefixWidth("Reload", font, "Reload".len);
+    queuePaletteText(state, .{
+        .x = reload_rect.x + @max((reload_rect.w - label_w) * 0.5, 0.0),
+        .y = reload_rect.y + (reload_rect.h - font * 1.3) * 0.5,
+        .w = @min(label_w + 1.0, reload_rect.w),
+        .h = font * 1.3,
+    }, "Reload", paletteColor(theme.foregroundOn(fill)), font, bar);
+    addPaletteHit(reload_rect, .navigate);
+
+    const icon_sz = theme.scaledUi(14.0);
+    queuePaletteIcon(state, .{
+        .x = bar.x + theme.scaledUi(10.0),
+        .y = bar.y + (bar.h - icon_sz) * 0.5,
+        .w = icon_sz,
+        .h = icon_sz,
+    }, NF_COD_ERROR, icon_sz, paletteColor(theme.danger()));
+    const text_x = bar.x + theme.scaledUi(10.0) + icon_sz + theme.scaledUi(8.0);
+    const text_w = @max(reload_rect.x - theme.scaledUi(10.0) - text_x, 0.0);
+    const msg = if (last_error) |err| if (err.len > 0) err else "Page failed to load." else "Page failed to load.";
+    var buf: [200]u8 = undefined;
+    queuePaletteText(state, .{
+        .x = text_x,
+        .y = bar.y + (bar.h - font * 1.35) * 0.5,
+        .w = text_w,
+        .h = font * 1.35,
+    }, ellipsizedTabTitle(&buf, msg, text_w, font), paletteColor(theme.COLOR_WHITE), font, bar);
 }
 
 fn browserTextureTint() palette.Color {
