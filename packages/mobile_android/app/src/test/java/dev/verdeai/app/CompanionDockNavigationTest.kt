@@ -62,11 +62,15 @@ class CompanionDockNavigationTest {
     @After fun cleanup() {
         compose.runOnUiThread { models.clear() }
         await { cores.all { it.freed } }
+        compose.waitForIdle()
     }
 
-    private fun await(condition: () -> Boolean) = compose.waitUntil(5000) {
-        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(50))
-        condition()
+    private fun await(condition: () -> Boolean) = compose.waitUntil(5000) { shadowOf(Looper.getMainLooper()).idle(); condition() }
+
+    /** Advances Robolectric's main looper once past ComposerModel's draft-save debounce. */
+    private fun flushDraftDebounce() {
+        compose.runOnUiThread { shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(ComposerModel.DRAFT_DELAY_MS + 50L)) }
+        compose.waitForIdle()
     }
 
     private fun exists(tag: String) = compose.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
@@ -258,6 +262,7 @@ class CompanionDockNavigationTest {
         assertFullSizeCompanion()
         await { exists(COMPOSER_FIELD) && compose.onAllNodesWithText(TRANSCRIPT_TEXT, substring = true).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithTag(COMPOSER_FIELD).performTextInput("half a thought for Astra")
+        flushDraftDebounce()
         await { core.events.any { it is EventDraftSet && it.text == "half a thought for Astra" } }
         for (w in listOf(412.dp, null, 360.dp, null)) {
             width = w
@@ -345,6 +350,7 @@ class CompanionDockNavigationTest {
         compose.onAllNodesWithText("Waking Juniper", substring = true).assertCountEquals(0)
 
         compose.onNodeWithTag(COMPOSER_FIELD).performTextInput("Ping Juniper from sidebar")
+        flushDraftDebounce()
         await { lightning.events.any { it is EventDraftSet && it.text == "Ping Juniper from sidebar" } }
         compose.onNodeWithTag(COMPOSER_SEND).performClick()
         await {
@@ -377,6 +383,7 @@ class CompanionDockNavigationTest {
 
         // Type a draft, then drop the host offline/unreachable.
         compose.onNodeWithTag(COMPOSER_FIELD).performTextInput("Keep this draft while offline")
+        flushDraftDebounce()
         await { lightning.events.any { it is EventDraftSet && it.text == "Keep this draft while offline" } }
 
         lightning.offline = true
