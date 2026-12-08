@@ -1,0 +1,326 @@
+package dev.verdeai.app
+
+import android.content.Context
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.ui.graphics.Color
+import androidx.lifecycle.ViewModel
+import dev.verdeai.core.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+
+/*
+ * The one chat list across every paired device. Each device's rows come from that device's own
+ * core projection (workspaces it permits plus its chat summaries and attention); nothing is merged
+ * into another device's core, rows keep their (host, workspace, thread) identity and are never
+ * deduplicated across devices. Each device loads, fails and refreshes on its own.
+ */
+
+/** One paired device's own projection. [cachedAtMs] is set while its warm cache stands in for a live sync. */
+internal data class DeviceProjection(
+    val hostId: String,
+    val label: String,
+    val row: HostRow? = null,
+    val workspaces: WorkspacesView? = null,
+    val attention: AttentionView? = null,
+    val cachedAtMs: Long? = null,
+    val synced: Boolean = false,
+) {
+    val view get() = row?.view
+    val hasData get() = workspaces != null && (synced || cachedAtMs != null || workspaces.items.isNotEmpty())
+}
+
+internal data class DevicesState(
+    val devices: List<DeviceProjection> = emptyList(),
+    val networkAvailable: Boolean = true,
+    val loaded: Boolean = false,
+)
+
+internal enum class DeviceStatus { Online, Updating, Loading, Reconnecting, Offline, NeedsAttention }
+
+private val UNPAIRED = setOf("unpaired", "signed_out", "signing_out")
+
+/** A device the list merges: paired, or still loading its pairing state. */
+internal fun isPairedDevice(row: HostRow): Boolean = row.view == null || row.view.auth_state !in UNPAIRED
+
+/** Follows the connection UI rules: nothing until the core's notice, then a slim line; offline keeps cached rows. */
+internal fun deviceStatus(device: DeviceProjection, networkAvailable: Boolean): DeviceStatus {
+    val view = device.view
+    return when {
+        view != null && (view.auth_state == "repair_required" || view.trust_proposal != null || view.update_required) -> DeviceStatus.NeedsAttention
+        device.row?.fatal == true || !networkAvailable -> DeviceStatus.Offline
+        view != null && view.connection_notice && view.connection in setOf("failed", "reconnecting", "offline") -> DeviceStatus.Offline
+        view != null && view.phase == "failed" && view.error != null -> DeviceStatus.Offline
+        !device.hasData -> DeviceStatus.Loading
+        !device.synced -> DeviceStatus.Updating
+        view != null && view.connection_notice && view.connection != "ready" -> DeviceStatus.Reconnecting
+        else -> DeviceStatus.Online
+    }
+}
+
+/** The device menu's status words ("online", "slow · loading", "offline · showing cached"). */
+internal fun deviceStatusLabel(status: DeviceStatus, hasData: Boolean): String = when (status) {
+    DeviceStatus.Online -> "online"
+    DeviceStatus.Updating, DeviceStatus.Loading -> "loading"
+    DeviceStatus.Reconnecting -> "reconnecting"
+    DeviceStatus.Offline -> if (hasData) "offline · showing cached" else "offline"
+    DeviceStatus.NeedsAttention -> "needs attention"
+}
+
+/** Owns no host state: it only reads each saved host's core and warm cache through their public APIs. */
+internal class AllDevicesModel(
+    private val hosts: HostsModel,
+    private val cache: ViewCache? = null,
+    signals: AppSignals? = null,
+) : ViewModel() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mutableState = MutableStateFlow(DevicesState())
+    val state = mutableState.asStateFlow()
+    private val jobs = mutableMapOf<String, Job>()
+
+    init {
+        scope.launch {
+            hosts.state.collect { value ->
+                if (value.loading) return@collect
+                val ids = value.rows.map { it.saved.id }.toSet()
+                (jobs.keys - ids).forEach { jobs.remove(it)?.cancel() }
+                mutableState.update { current ->
+                    current.copy(loaded = true, devices = value.rows.map { row ->
+                        val known = current.devices.find { it.hostId == row.saved.id }
+                        // A sign-out or removal retires that device's rows at once.
+                        if (known == null || row.view?.auth_state in HostsModel.WIPED) DeviceProjection(row.saved.id, row.saved.label, row)
+                        else known.copy(label = row.saved.label, row = row)
+                    })
+                }
+                ids.forEach { id -> if (id !in jobs) jobs[id] = scope.launch { follow(id) } }
+            }
+        }
+        signals?.let { source ->
+            scope.launch { source.network.collect { n -> mutableState.update { it.copy(networkAvailable = n.available) } } }
+        }
+    }
+
+    private fun update(id: String, change: (DeviceProjection) -> DeviceProjection) {
+        mutableState.update { s -> s.copy(devices = s.devices.map { if (it.hostId == id) change(it) else it }) }
+    }
+
+    private fun wiped(id: String) = state.value.devices.find { it.hostId == id }?.view?.auth_state in HostsModel.WIPED
+
+    private suspend fun follow(id: String) = coroutineScope {
+        // The warm cache shows at once; it never replaces a projection this session has synced.
+        cache?.let { store ->
+            launch {
+                val saved = store.load(id) ?: return@launch
+                update(id) {
+                    if (it.synced || it.hasData || wiped(id)) it
+                    else it.copy(workspaces = saved.workspaces, attention = null, cachedAtMs = saved.saved_at_ms)
+                }
+            }
+        }
+        val core = try { hosts.core(id) } catch (e: CancellationException) { throw e } catch (_: Exception) { null } ?: return@coroutineScope
+        if (core.shared.value.attention == null || core.shared.value.workspaces == null) {
+            launch { try { core.refreshShared() } catch (e: CancellationException) { throw e } catch (_: Exception) { } }
+        }
+        // Every snapshot applies to this device's rows only, so a late reply can't touch another device.
+        core.shared.collect { snap -> apply(id, snap) }
+    }
+
+    private fun apply(id: String, snap: CoreHost.SharedSnapshot) {
+        val view = snap.hosts?.data?.items?.firstOrNull()
+        val workspaces = snap.workspaces?.data
+        val attention = snap.attention?.data
+        if (view?.auth_state in HostsModel.WIPED) {
+            update(id) { it.copy(workspaces = null, attention = null, cachedAtMs = null, synced = false) }
+            return
+        }
+        update(id) { p ->
+            val synced = p.synced || view?.sync_state == "ready"
+            when {
+                // A background refresh never swaps the last complete projection for a loading one.
+                p.synced && view?.sync_state == "loading" && p.workspaces != null -> p
+                synced && workspaces != null -> p.copy(workspaces = workspaces, attention = attention ?: p.attention, cachedAtMs = null, synced = true)
+                p.cachedAtMs != null -> p
+                workspaces != null && (view?.sync_state in setOf("ready", "stale") || workspaces.items.isNotEmpty()) ->
+                    p.copy(workspaces = workspaces, attention = attention)
+                else -> p
+            }
+        }
+    }
+
+    /** Retry for one device: skips its backoff and re-reads its snapshot; other devices are untouched. */
+    fun retry(id: String) = hosts.retry(id)
+
+    override fun onCleared() { scope.cancel() }
+}
+
+// ---- Filter ----
+
+/** Device and workspace filters. The workspace is always {host, workspace_id}, never a name. */
+internal data class ListFilter(val device: String? = null, val wsHost: String? = null, val wsId: String? = null) {
+    val scoped get() = wsHost != null && wsId != null
+}
+
+internal val ListFilterSaver = Saver<ListFilter, List<String>>(
+    save = { arrayListOf(it.device.orEmpty(), it.wsHost.orEmpty(), it.wsId.orEmpty()) },
+    restore = { ListFilter(it[0].ifEmpty { null }, it[1].ifEmpty { null }, it[2].ifEmpty { null }) },
+)
+
+/** The last filter, kept across restarts. Ids only (no titles or paths). */
+internal object ListFilterPrefs {
+    private const val FILE = "verde-chat-list"
+    fun load(context: Context): ListFilter = context.getSharedPreferences(FILE, Context.MODE_PRIVATE).let {
+        ListFilter(it.getString("device", null), it.getString("ws_host", null), it.getString("ws_id", null))
+    }
+    fun save(context: Context, filter: ListFilter) {
+        context.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
+            .putString("device", filter.device).putString("ws_host", filter.wsHost).putString("ws_id", filter.wsId).apply()
+    }
+}
+
+/**
+ * The filter as it applies now: a removed or unpaired device resets to All, one paired device needs no
+ * device filter, and a workspace its device no longer has (once that device has data) resets to All.
+ */
+internal fun effectiveFilter(filter: ListFilter, devices: List<DeviceProjection>): ListFilter {
+    val paired = devices.filter { d -> d.row?.let(::isPairedDevice) ?: true }
+    val ids = paired.map { it.hostId }.toSet()
+    val device = filter.device?.takeIf { it in ids && paired.size > 1 }
+    var wsHost = filter.wsHost?.takeIf { it in ids && (device == null || it == device) }
+    var wsId = filter.wsId.takeIf { wsHost != null }
+    val owner = paired.find { it.hostId == wsHost }
+    if (owner != null && owner.hasData && owner.workspaces?.items?.none { it.workspace_id == wsId } == true) { wsHost = null; wsId = null }
+    if (wsHost == null || wsId == null) { wsHost = null; wsId = null }
+    return ListFilter(device, wsHost, wsId)
+}
+
+// ---- Rows ----
+
+internal data class ListRow(
+    val hostId: String,
+    val device: String,
+    val workspaceId: String,
+    val threadId: String,
+    val title: String,
+    val provider: String?,
+    val status: String,
+    val state: ChatState,
+    val lastActivityMs: Long?,
+    val workspaceLabel: String,
+    val orchestration: String = "",
+    /** The device is offline: its cached row is shown dimmed. */
+    val stale: Boolean = false,
+) {
+    val key get() = "$hostId/$workspaceId/$threadId"
+}
+
+internal data class ListSections(
+    val needs: List<ListRow> = emptyList(),
+    val running: List<ListRow> = emptyList(),
+    /** Recent under All workspaces; every chat of the workspace when one is chosen. */
+    val recent: List<ListRow> = emptyList(),
+    val archived: Int = 0,
+) {
+    val all get() = needs + running + recent
+}
+
+private val byRecency = compareByDescending<ListRow> { it.lastActivityMs ?: Long.MIN_VALUE }
+    .thenBy { it.device }.thenBy { it.workspaceId }.thenBy { it.threadId }
+
+/** One device's sections from its own projection: the core's attention lists, or its thread states as a fallback. */
+internal fun deviceSections(device: DeviceProjection, wsId: String?, hidden: Set<String>, stale: Boolean, recentLimit: Int = 8): ListSections {
+    val items = device.workspaces?.items.orEmpty()
+    val labels = workspaceLabels(items)
+    val threads = items.flatMap { it.threads }.associateBy { it.workspace_id to it.thread_id }
+    val openIds = items.filter { it.open }.map { it.workspace_id }.toSet()
+    fun row(ws: String, id: String, title: String, status: String, at: Long?, state: ChatState): ListRow {
+        val known = threads[ws to id]
+        return ListRow(device.hostId, device.label, ws, id, title.ifBlank { known?.title.orEmpty() }, known?.provider,
+            status.ifEmpty { known?.status.orEmpty() }, state, at ?: known?.last_activity_at_ms,
+            labels[ws] ?: items.find { it.workspace_id == ws }?.label ?: ws, known?.orchestration_subtitle.orEmpty(), stale)
+    }
+    fun inScope(ws: String, thread: String) = (wsId == null || ws == wsId) && thread !in hidden
+    val seen = HashSet<Pair<String, String>>()
+    fun List<ListRow>.once() = filter { seen.add(it.workspaceId to it.threadId) }
+    val attention = device.attention
+    val needs: List<ListRow>
+    val running: List<ListRow>
+    if (attention != null) {
+        needs = (attention.needs.filter { inScope(it.workspace_id, it.thread_id) }.map { n ->
+            val known = threads[n.workspace_id to n.thread_id]
+            row(n.workspace_id, n.thread_id, n.title, known?.status.orEmpty(), known?.last_activity_at_ms, ChatState.NeedsYou)
+        } + attention.failed.filter { inScope(it.workspace_id, it.thread_id) }.map {
+            row(it.workspace_id, it.thread_id, it.title, it.status, it.last_activity_at_ms, ChatState.Failed)
+        }).once()
+        running = attention.running.filter { inScope(it.workspace_id, it.thread_id) }
+            .map { row(it.workspace_id, it.thread_id, it.title, it.status, it.last_activity_at_ms, ChatState.Running) }.once()
+    } else {
+        val live = items.filter { it.open }.flatMap { it.threads }.filter { !it.archived && listed(it) && inScope(it.workspace_id, it.thread_id) }
+        needs = live.filter { chatState(it.state) in setOf(ChatState.NeedsYou, ChatState.Failed) }
+            .map { row(it.workspace_id, it.thread_id, it.title, it.status, it.last_activity_at_ms, chatState(it.state)) }.once()
+        running = live.filter { chatState(it.state) == ChatState.Running }
+            .map { row(it.workspace_id, it.thread_id, it.title, it.status, it.last_activity_at_ms, ChatState.Running) }.once()
+    }
+    if (wsId != null) {
+        val ws = items.find { it.workspace_id == wsId }
+        val all = ws?.let(::workspaceThreads).orEmpty().filter { listed(it) && it.thread_id !in hidden }
+        val (archived, current) = all.partition { it.archived }
+        val chats = current.map { row(it.workspace_id, it.thread_id, it.title, it.status, it.last_activity_at_ms, chatState(it.state)) }.once()
+        return ListSections(needs, running, chats, archived.size)
+    }
+    val recent = (attention?.recent?.filter { inScope(it.workspace_id, it.thread_id) && (it.workspace_id in openIds || threads[it.workspace_id to it.thread_id] == null) }
+        ?.map { row(it.workspace_id, it.thread_id, it.title, it.status, it.last_activity_at_ms, chatState(it.state)) }
+        ?: recentThreads(device.workspaces, limit = recentLimit * 2, hidden = hidden)
+            .map { row(it.workspace_id, it.thread_id, it.title, it.status, it.last_activity_at_ms, chatState(it.state)) })
+        .once().take(recentLimit)
+    return ListSections(needs, running, recent)
+}
+
+/** Every visible device's sections, merged by recency. Same-named workspaces stay separate rows. */
+internal fun mergedSections(state: DevicesState, filter: ListFilter, hidden: Set<String>, query: String = ""): ListSections {
+    val visible = visibleDevices(state.devices, filter)
+    val parts = visible.filter { it.hasData }.map { d ->
+        val stale = deviceStatus(d, state.networkAvailable) == DeviceStatus.Offline
+        deviceSections(d, filter.wsId.takeIf { filter.wsHost == d.hostId }, hidden, stale)
+    }
+    val q = query.trim()
+    fun List<ListRow>.matching() = if (q.isEmpty()) this else filter {
+        it.title.contains(q, ignoreCase = true) || it.workspaceLabel.contains(q, ignoreCase = true) || it.device.contains(q, ignoreCase = true)
+    }
+    val recentCap = if (filter.scoped) Int.MAX_VALUE else 16
+    return ListSections(
+        parts.flatMap { it.needs }.sortedWith(byRecency).matching(),
+        parts.flatMap { it.running }.sortedWith(byRecency).matching(),
+        parts.flatMap { it.recent }.sortedWith(byRecency).take(recentCap).matching(),
+        parts.sumOf { it.archived },
+    )
+}
+
+internal fun pairedDevices(devices: List<DeviceProjection>): List<DeviceProjection> = devices.filter { d -> d.row?.let(::isPairedDevice) ?: true }
+
+/** The devices whose rows show: the chosen workspace's device, else the device filter, else every paired one. */
+internal fun visibleDevices(devices: List<DeviceProjection>, filter: ListFilter): List<DeviceProjection> {
+    val paired = pairedDevices(devices)
+    return when {
+        filter.wsHost != null -> paired.filter { it.hostId == filter.wsHost }
+        filter.device != null -> paired.filter { it.hostId == filter.device }
+        else -> paired
+    }
+}
+
+/** A device's open (or closed) workspaces for the workspace menu, newest first, with their needs-you counts. */
+internal fun menuWorkspaces(device: DeviceProjection, open: Boolean): List<Pair<Workspace, Int>> {
+    val needs = device.attention?.needs?.groupingBy { it.workspace_id }?.eachCount()
+    return switcherWorkspaces(device.workspaces?.items.orEmpty()).filter { it.open == open }.map { ws ->
+        ws to (needs?.get(ws.workspace_id) ?: ws.threads.count { !it.archived && chatState(it.state) == ChatState.NeedsYou })
+    }
+}
+
+/** "verde" or, when several devices show, "verde · SLS". */
+internal fun workspaceFilterLabel(state: DevicesState, filter: ListFilter): String? {
+    val device = state.devices.find { it.hostId == filter.wsHost } ?: return null
+    val ws = filter.wsId ?: return null
+    val name = workspaceLabels(device.workspaces?.items.orEmpty())[ws] ?: ws
+    return if (pairedDevices(state.devices).size > 1 && filter.device == null) "$name · ${device.label}" else name
+}
+
+/** A stable colour per device (catalog order), from the workspace identity palette. */
+internal fun deviceColor(index: Int, accent: Color, dark: Boolean): Color = workspaceColor(index * 3 + 1, accent, dark)

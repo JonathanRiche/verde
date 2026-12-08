@@ -16,6 +16,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Home
@@ -383,12 +384,29 @@ internal fun CompanionScreen(
             horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Pill(scopePillText(entry), "companion-scope-pill", onClick = { scoping = true }, enabled = state.canEdit)
         }
-        // Tabs: a scrolling strip, so Memory and Crew stay reachable on narrow phones.
-        ScrollableTabRow(selectedTabIndex = tabs.indexOf(tab).coerceAtLeast(0), edgePadding = 8.dp, containerColor = VerdeColors.Background, modifier = Modifier.testTag("companion-tabs")) {
-            tabs.forEach { t ->
+        // Tabs: Chat · Needs you · More ▾, so nothing clips at any width (740dp included); the rest are in More.
+        val more = tabs.filter { it != CompanionTab.Chat && it != CompanionTab.Needs }
+        var moreOpen by remember { mutableStateOf(false) }
+        TabRow(selectedTabIndex = if (tab in more) 2 else tabs.indexOf(tab).coerceIn(0, 1), containerColor = VerdeColors.Background,
+            modifier = Modifier.testTag("companion-tabs")) {
+            listOf(CompanionTab.Chat, CompanionTab.Needs).forEach { t ->
                 val count = if (t == CompanionTab.Needs) needs else 0
                 Tab(selected = tab == t, onClick = { tab = t }, modifier = Modifier.testTag("companion-tab-${t.name}"),
-                    text = { Text(if (count > 0) "${t.label} $count" else t.label, maxLines = 1) })
+                    text = { Text(if (count > 0) "${t.label} $count" else t.label, maxLines = 1, overflow = TextOverflow.Ellipsis) })
+            }
+            Box {
+                Tab(selected = tab in more, onClick = { moreOpen = true }, modifier = Modifier.testTag("companion-tab-More"),
+                    text = { Text((if (tab in more) tab.label else "More") + " \u25BE", maxLines = 1, overflow = TextOverflow.Ellipsis) })
+                DropdownMenu(expanded = moreOpen, onDismissRequest = { moreOpen = false }) {
+                    LiveOverMenu()
+                    more.forEach { t ->
+                        DropdownMenuItem(text = { Text(t.label) }, modifier = Modifier.testTag("companion-tab-${t.name}"),
+                            trailingIcon = if (tab == t) ({ Icon(Icons.Filled.Check, null, Modifier.size(18.dp)) }) else null,
+                            onClick = { moreOpen = false; tab = t })
+                    }
+                    HorizontalDivider()
+                    DropdownMenuItem(text = { Text("Companion settings") }, enabled = state.canEdit, onClick = { moreOpen = false; onEdit() })
+                }
             }
         }
         Box(Modifier.weight(1f).fillMaxWidth()) {

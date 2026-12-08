@@ -179,7 +179,7 @@ internal fun ThreadRoute(hosts: HostsModel, browse: BrowseModel, manage: ManageM
 
 /** One flexible title slot: subtitles never cost the title its second line. */
 @Composable
-internal fun TranscriptTitle(title: String, provider: String?) {
+internal fun TranscriptTitle(title: String, provider: String?, context: String? = null) {
     val measurer = rememberTextMeasurer()
     val style = MaterialTheme.typography.bodyMedium
     val defaultScale = LocalDensity.current.fontScale == 1f
@@ -189,10 +189,13 @@ internal fun TranscriptTitle(title: String, provider: String?) {
             constraints = Constraints(maxWidth = constraints.maxWidth))
         Column {
             Text(title, maxLines = 2, overflow = TextOverflow.Ellipsis, style = style)
-            if (defaultScale && layout.lineCount == 1 && !layout.hasVisualOverflow && provider != null) {
+            if (defaultScale && layout.lineCount == 1 && !layout.hasVisualOverflow && (provider != null || context != null)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    ProviderGlyph(provider, Modifier.size(12.dp))
-                    Text(PROVIDERS.find { it.first == provider }?.second ?: provider.replaceFirstChar { it.uppercase() },
+                    // "workspace · Device", then the provider.
+                    context?.let { Text(if (provider != null) "$it \u00b7" else it, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.labelSmall, color = VerdeColors.Muted, modifier = Modifier.weight(1f, fill = false)) }
+                    if (provider != null) ProviderGlyph(provider, Modifier.size(12.dp))
+                    if (provider != null) Text(PROVIDERS.find { it.first == provider }?.second ?: provider.replaceFirstChar { it.uppercase() },
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                         style = MaterialTheme.typography.labelSmall, color = VerdeColors.Muted)
                 }
@@ -232,7 +235,8 @@ internal fun TranscriptScreen(
     val context = TranscriptContext(model, now, onCitation, state.turn?.started_at_ms, threads, onOpenThread, gitChanges)
     val openDrawer = LocalWorkspaceMenu.current
     val tier = LocalWindowTier.current
-    var agentsOpen by remember(model) { mutableStateOf(false) }
+    // Kept across a fold or rotation (the activity is recreated).
+    var agentsOpen by rememberSaveable(model.workspaceId, model.threadId) { mutableStateOf(false) }
     var agentsKeyboardEntered by remember(model) { mutableStateOf(false) }
     val agentsInputMode = androidx.compose.ui.platform.LocalInputModeManager.current
     // The side panel only beside a chat that keeps its minimum width; otherwise it is a sheet. A panel
@@ -285,12 +289,12 @@ internal fun TranscriptScreen(
         Box(Modifier.focusRequester(headerEntry).keyboardRegion(composerFocus)) {
         VerdeTopBar(
             title = {
-                TranscriptTitle(state.thread?.thread?.title ?: title ?: "Chat", state.thread?.thread?.provider)
+                TranscriptTitle(state.thread?.thread?.title ?: title ?: "Chat", state.thread?.thread?.provider, LocalChatContext.current(model.workspaceId))
             },
             showWorkspaceMenu = false,
             navigationIcon = {
                 // Beside a permanent sidebar neither has a job: chats are switched from the list.
-                if (!tier.docked) Row {
+                if (LocalBackVisible.current ?: !tier.docked) Row {
                     IconButton(onClick = onBack, modifier = Modifier.named("Back")) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null) }
                     openDrawer?.let { open ->
                         IconButton(onClick = open, modifier = Modifier.named("Open workspace drawer")) { Icon(Icons.Filled.Menu, contentDescription = null) }

@@ -21,6 +21,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.Role
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.foundation.clickable
 import androidx.compose.material.icons.filled.Settings
@@ -28,9 +29,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 
-/** Host catalog, pairing and sign-out. `onUse` leaves for Home after selecting a paired host. */
+/**
+ * Host catalog, pairing and sign-out, shown to users as Devices. `onUse` returns to the chat list
+ * after selecting a paired host; with [onBack] it is a screen of its own with a ‹ Back.
+ */
 @Composable
-internal fun HostsScreen(model: HostsModel, onUse: () -> Unit = {}, onSecurity: (() -> Unit)? = null) {
+internal fun HostsScreen(model: HostsModel, onUse: () -> Unit = {}, onSecurity: (() -> Unit)? = null, onBack: (() -> Unit)? = null) {
     val state by model.state.collectAsState()
     var adding by rememberSaveable { mutableStateOf(false) }
     var confirmation by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
@@ -38,16 +42,21 @@ internal fun HostsScreen(model: HostsModel, onUse: () -> Unit = {}, onSecurity: 
     var renameLabel by rememberSaveable { mutableStateOf("") }
     val pair = state.pairing?.let(model::pairing)
     BackHandler(enabled=pair != null) { model.showPairing(null) }
-    Surface(Modifier.fillMaxSize()) {
+    Surface(Modifier.fillMaxSize()) { Column(Modifier.fillMaxSize()) {
+        if (onBack != null && pair == null) VerdeTopBar(title = { Text("Devices") }, showWorkspaceMenu = false, navigationIcon = {
+            IconButton(onClick = onBack, modifier = Modifier.named("Back")) {
+                Icon(androidx.compose.material.icons.Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null)
+            }
+        })
         if (pair != null) {
             Column(Modifier.safeDrawingPadding()) {
-                TextButton(onClick={ model.showPairing(null) }) { Text("Back to hosts") }
+                TextButton(onClick={ model.showPairing(null) }) { Text("Back to devices") }
                 Box(Modifier.weight(1f)) { PairingScreen(pair) }
             }
         } else Column(Modifier.safeDrawingPadding().verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement=Arrangement.spacedBy(16.dp)) {
-            // Android-only (r5): no tagline, like iOS.
-            Text("Hosts", style=MaterialTheme.typography.titleLarge)
+            // Android-only (r5): no tagline, like iOS. "Host" stays in code and protocol.
+            if (onBack == null) Text("Devices", style=MaterialTheme.typography.titleLarge)
             if (state.busy && !state.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
             state.error?.let { Text(it, color=MaterialTheme.colorScheme.error) }
             when {
@@ -113,6 +122,7 @@ internal fun HostsScreen(model: HostsModel, onUse: () -> Unit = {}, onSecurity: 
             // Settings is a drawer tab; Hosts doesn't repeat it (iOS parity).
             // Clear of the bottom band that holds the resting companion bubble (r5).
             if (LocalBubbleReserve.current > 0.dp) Spacer(Modifier.height(BOTTOM_BAND))
+        }
         }
         if (pair == null && LocalBubbleReserve.current > 0.dp) Box(Modifier.fillMaxSize().safeDrawingPadding(), contentAlignment = Alignment.BottomCenter) {
             BottomBand()

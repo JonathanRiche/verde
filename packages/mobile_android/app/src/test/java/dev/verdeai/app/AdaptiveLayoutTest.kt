@@ -68,8 +68,8 @@ class AdaptiveLayoutTest {
         fun moss(tier: WindowTier) = shellPanes(tier, collapsed = false, mossOpen = true, pairing = false)
         assertEquals(ShellPanes(SidebarMode.Hidden, MossPlacement.Sheet), moss(WindowTier.Compact))
         assertEquals(ShellPanes(SidebarMode.Hidden, MossPlacement.Sheet), moss(WindowTier.Medium))
-        // It takes over the sidebar's slot only here, and only while open.
-        assertEquals(ShellPanes(SidebarMode.Hidden, MossPlacement.SidebarSlot), moss(WindowTier.TwoPane))
+        // Below 1000dp the companion is a sheet over list + chat; it never takes the list's place.
+        assertEquals(ShellPanes(SidebarMode.Full, MossPlacement.Sheet), moss(WindowTier.TwoPane))
         assertEquals(ShellPanes(SidebarMode.Full, MossPlacement.ThirdPane), moss(WindowTier.ThreePane))
     }
 
@@ -190,18 +190,16 @@ class AdaptiveLayoutTest {
         contentWidth().let { assertTrue("$it", it >= (1200 - 300 - 2).dp) }
     }
 
-    @Test fun mossSwapsWithTheSidebarAndGivesItBack() {
+    /** Below 1000dp the companion is a sheet: the list keeps its place and no pane is carved out for it. */
+    @Test fun aTwoPaneCompanionKeepsTheListAndTakesNoPane() {
         var open by mutableStateOf(false)
         frame(750, { open })
         compose.onNodeWithText("Chats").assertExists()
         open = true
         compose.waitForIdle()
-        compose.onNodeWithText("Chats").assertDoesNotExist()
-        compose.onNodeWithTag(SHELL_MOSS).assertWidthIsEqualTo(MOSS_SLOT_WIDTH)
-        open = false
-        compose.waitForIdle()
         compose.onNodeWithText("Chats").assertExists()
         compose.onNodeWithTag(SHELL_MOSS).assertDoesNotExist()
+        contentWidth().let { assertTrue("$it", it >= (750 - 300 - 2).dp) }
     }
 
     @Test fun mossGetsItsOwnPaneOnAWideWindow() {
@@ -394,20 +392,21 @@ class AdaptiveLayoutTest {
         assertEquals(text, moss)
     }
 
-    @Test fun railKeepsNewChatExpandAndMoss() {
+    @Test fun railKeepsNewChatAndExpandOnly() {
         val taps = mutableListOf<String>()
         compose.setContent {
             VerdeTheme {
                 Box(Modifier.fillMaxSize()) {
-                    SidebarRail(onExpand = { taps += "expand" }, onNewChat = { taps += "new" },
-                        dock = { CompanionRailDock(dockState(onToggle = { taps += "moss" })) })
+                    SidebarRail(onExpand = { taps += "expand" }, onNewChat = { taps += "new" })
                 }
             }
         }
         compose.onNodeWithContentDescription("Expand sidebar").performClick()
         compose.onNodeWithContentDescription("New chat").performClick()
-        compose.onNodeWithContentDescription("Moss, 2 things need you").performClick()
-        assertEquals(listOf("expand", "new", "moss"), taps)
+        // No footer tabs and no companion dock: the list's avatar is the companion's one entry.
+        compose.onNodeWithContentDescription("Home").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Hosts").assertDoesNotExist()
+        assertEquals(listOf("expand", "new"), taps)
     }
 
     // ---- Three-pane overflow (companion + chat + agents on a foldable) ----
@@ -421,20 +420,18 @@ class AdaptiveLayoutTest {
         // The chat with its Agents panel and no companion: the sidebar collapses to the rail and both fit.
         val before = shellPanes(tier, collapsed = true, mossOpen = false, pairing = false, widthDp = foldWidth)
         assertTrue(agentsPanelFits(contentWidthDp(before, foldWidth)))
-        // The companion opens: it takes the sidebar's slot; the chat keeps >= 360dp, but the Agents panel no longer fits beside it.
+        // The companion opens as a sheet below 1000dp: the chat and its Agents panel keep their room.
         val open = shellPanes(tier, collapsed = true, mossOpen = true, pairing = false, widthDp = foldWidth)
-        assertEquals(MossPlacement.SidebarSlot, open.moss)
+        assertEquals(MossPlacement.Sheet, open.moss)
         val chat = contentWidthDp(open, foldWidth)
         assertTrue(chat >= CHAT_MIN_WIDTH_DP)
-        assertFalse(agentsPanelFits(chat))
-        assertTrue(MOSS_SLOT_WIDTH.value >= MOSS_MIN_WIDTH_DP)
+        assertTrue(agentsPanelFits(chat))
     }
 
-    @Test fun aCompanionThatWouldSqueezeTheChatMovesToASlotOrASheet() {
-        // A third pane needs sidebar + companion + 360dp of chat; otherwise the companion takes the sidebar's slot.
+    @Test fun aCompanionThatWouldSqueezeTheChatBecomesASheet() {
+        // A third pane needs sidebar + companion + 360dp of chat; otherwise the companion is the sheet.
         assertEquals(MossPlacement.ThirdPane, shellPanes(WindowTier.ThreePane, false, true, false, widthDp = 1000f).moss)
-        assertEquals(MossPlacement.SidebarSlot, shellPanes(WindowTier.ThreePane, false, true, false, widthDp = 900f).moss)
-        // A slot that would leave less than 360dp becomes the sheet.
+        assertEquals(MossPlacement.Sheet, shellPanes(WindowTier.ThreePane, false, true, false, widthDp = 900f).moss)
         assertEquals(MossPlacement.Sheet, shellPanes(WindowTier.TwoPane, false, true, false, widthDp = 650f).moss)
         // Closed stays closed at any width.
         assertEquals(MossPlacement.None, shellPanes(WindowTier.ThreePane, false, false, false, widthDp = 500f).moss)

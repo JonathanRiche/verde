@@ -302,7 +302,9 @@ internal fun VerdeTopBar(title: @Composable () -> Unit, navigationIcon: @Composa
     // touch or accessibility area (its 48dp buttons were reported 25dp tall).
     Column(Modifier.zIndex(1f).background(VerdeColors.Panel)) {
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            navigationIcon()
+            // Beside the chat list, the first detail has no ‹ (the list is the way back); a dialog keeps its own.
+            val inDialog = androidx.compose.ui.platform.LocalView.current.parent is androidx.compose.ui.window.DialogWindowProvider
+            if (LocalBackVisible.current != false || inDialog) navigationIcon()
             // The drawer button always sits next to Back on the leading side (iOS and the chat header).
             if (showWorkspaceMenu) LocalWorkspaceMenu.current?.let { open ->
                 IconButton(onClick = open, modifier = Modifier.named("Open workspace drawer")) { Icon(Icons.Filled.Menu, contentDescription = null) }

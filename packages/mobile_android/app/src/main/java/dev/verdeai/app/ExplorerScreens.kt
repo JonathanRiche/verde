@@ -119,7 +119,11 @@ internal fun ChangesScreen(
         // The ledger's title wins; a chat the catalog knows by a better name fills a blank one.
         changeOwners(repos).map { o -> if (o.title.startsWith("Chat ")) threads.find { it.thread_id == o.threadId }?.title?.takeIf { it.isNotBlank() }?.let { o.copy(title = it) } ?: o else o }
     }
-    var filter by remember { mutableStateOf<ChangesFilter>(ChangesFilter.All) }
+    // Kept across a fold or rotation (the activity is recreated).
+    var filter by rememberSaveable(stateSaver = listSaver<ChangesFilter, String>(
+        save = { f -> when (f) { ChangesFilter.All -> listOf("all"); ChangesFilter.Unassigned -> listOf("unassigned"); is ChangesFilter.Chat -> listOf("chat", f.threadId, f.title) } },
+        restore = { v -> when (v[0]) { "unassigned" -> ChangesFilter.Unassigned; "chat" -> ChangesFilter.Chat(v[1], v[2]); else -> ChangesFilter.All } },
+    )) { mutableStateOf<ChangesFilter>(ChangesFilter.All) }
     if (filter is ChangesFilter.Chat && owners.none { it.threadId == (filter as ChangesFilter.Chat).threadId }) filter = ChangesFilter.All
     val files = repos.sumOf { it.files.size }
     val unassigned = repos.sumOf { r -> r.files.count { it.matches(ChangesFilter.Unassigned) } }

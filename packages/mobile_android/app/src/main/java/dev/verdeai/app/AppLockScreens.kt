@@ -131,8 +131,10 @@ internal fun SecuritySettingsScreen(model: AppLockModel, auth: DeviceAuth, onHos
     val settings = state.settings
     val lockOn = settings.enabled
     Column(Modifier.fillMaxSize()) {
-        VerdeTopBar(title = { Text("Settings") })
-        // S8: Appearance (with Companions), Notifications, Security, Hosts, About.
+        VerdeTopBar(title = { Text("Settings") }, showWorkspaceMenu = false, navigationIcon = {
+            IconButton(onClick = onBack, modifier = Modifier.named("Back")) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null) }
+        })
+        // S8: Appearance (with Companions), Notifications, Security, Devices, About.
         CompositionLocalProvider(LocalSectionInset provides 0.dp) {
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -186,8 +188,8 @@ internal fun SecuritySettingsScreen(model: AppLockModel, auth: DeviceAuth, onHos
             }
             if (onHosts != null) {
                 HorizontalDivider()
-                VerdeSection("Hosts")
-                SettingLink("Manage hosts", "Pair, rename, switch or sign out of the computers this phone uses.", onHosts)
+                VerdeSection("Devices")
+                SettingLink("Manage devices", "Pair, rename or sign out of the computers this phone uses.", onHosts)
             }
             HorizontalDivider()
             VerdeSection("About")

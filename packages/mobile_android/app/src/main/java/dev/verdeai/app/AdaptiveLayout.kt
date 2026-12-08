@@ -5,9 +5,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Home
-import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
@@ -113,9 +110,9 @@ internal enum class MossPlacement { None, Sheet, SidebarSlot, ThirdPane }
 internal data class ShellPanes(val sidebar: SidebarMode, val moss: MossPlacement)
 
 /**
- * Which panes a window shows. [mossOpen] only ever comes from the user opening Moss. With the
- * window's [widthDp], Moss never leaves the chat below [CHAT_MIN_WIDTH_DP]: a third pane that
- * doesn't fit takes the sidebar's slot instead, and a slot that doesn't fit becomes the sheet.
+ * Which panes a window shows. [mossOpen] only ever comes from the user opening the companion. It is
+ * a sheet below [THREE_PANE_WINDOW_DP] and a third pane from there; with the window's [widthDp] it
+ * never leaves the chat below [CHAT_MIN_WIDTH_DP], so a third pane that doesn't fit becomes the sheet.
  */
 internal fun shellPanes(tier: WindowTier, collapsed: Boolean, mossOpen: Boolean, pairing: Boolean, widthDp: Float = Float.MAX_VALUE): ShellPanes {
     fun sidebarFor(moss: MossPlacement) = when {
@@ -126,14 +123,9 @@ internal fun shellPanes(tier: WindowTier, collapsed: Boolean, mossOpen: Boolean,
     val preferred = when {
         !mossOpen -> MossPlacement.None
         tier == WindowTier.ThreePane -> MossPlacement.ThirdPane
-        tier == WindowTier.TwoPane -> MossPlacement.SidebarSlot
         else -> MossPlacement.Sheet
     }
-    val fallbacks = listOf(preferred) + when (preferred) {
-        MossPlacement.ThirdPane -> listOf(MossPlacement.SidebarSlot, MossPlacement.Sheet)
-        MossPlacement.SidebarSlot -> listOf(MossPlacement.Sheet)
-        else -> emptyList()
-    }
+    val fallbacks = listOf(preferred) + if (preferred == MossPlacement.ThirdPane) listOf(MossPlacement.Sheet) else emptyList()
     val moss = fallbacks.firstOrNull { m ->
         m == MossPlacement.None || m == MossPlacement.Sheet || contentWidthDp(ShellPanes(sidebarFor(m), m), widthDp) >= CHAT_MIN_WIDTH_DP
     } ?: MossPlacement.Sheet
@@ -214,28 +206,14 @@ internal fun contentWindowInsets(tier: WindowTier, panes: ShellPanes): WindowIns
     return WindowInsets.safeDrawing.only(sides)
 }
 
-/** The collapsed sidebar: expand, new chat and Moss stay reachable while content gets nearly the full width. */
+/** The collapsed list: expand and new chat stay reachable while content gets nearly the full width. */
 @Composable
-internal fun SidebarRail(onExpand: () -> Unit, onNewChat: () -> Unit, dock: (@Composable ColumnScope.() -> Unit)?,
-    currentTab: String = "", onTab: (String) -> Unit = {}, onSettings: (() -> Unit)? = null) {
+internal fun SidebarRail(onExpand: () -> Unit, onNewChat: () -> Unit) {
     Column(Modifier.fillMaxHeight().background(VerdeColors.Panel)
         .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Start + WindowInsetsSides.Vertical))
         .width(SIDEBAR_RAIL_WIDTH), horizontalAlignment = Alignment.CenterHorizontally) {
         IconButton(onClick = onExpand, modifier = Modifier.named("Expand sidebar")) { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null) }
         IconButton(onClick = onNewChat, modifier = Modifier.named("New chat")) { Icon(Icons.Filled.Add, null) }
-        Spacer(Modifier.weight(1f))
-        dock?.invoke(this)
-        // F8: the collapsed rail keeps the four destinations (icons only), so they stay one tap away.
-        @Composable fun tab(label: String, icon: androidx.compose.ui.graphics.painter.Painter, active: Boolean, go: () -> Unit) {
-            IconButton(onClick = go, modifier = Modifier.background(if (active) VerdeColors.AccentWash else VerdeColors.Panel, androidx.compose.foundation.shape.RoundedCornerShape(10.dp))
-                .named(label).semantics { selected = active }) {
-                Icon(icon, contentDescription = null, tint = if (active) VerdeColors.AccentHi else VerdeColors.Muted)
-            }
-        }
-        tab("Home", androidx.compose.ui.graphics.vector.rememberVectorPainter(Icons.Filled.Home), currentTab == Routes.HOME) { onTab(Routes.HOME) }
-        tab("Workspaces", androidx.compose.ui.res.painterResource(R.drawable.ic_folder), currentTab == Routes.WORKSPACES) { onTab(Routes.WORKSPACES) }
-        tab("Hosts", androidx.compose.ui.res.painterResource(R.drawable.host_machine), currentTab == Routes.HOSTS) { onTab(Routes.HOSTS) }
-        onSettings?.let { tab("Settings", androidx.compose.ui.res.painterResource(R.drawable.ic_settings), currentTab == Routes.SECURITY, it) }
     }
 }
 

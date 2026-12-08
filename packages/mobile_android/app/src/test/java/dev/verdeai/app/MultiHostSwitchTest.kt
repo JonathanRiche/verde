@@ -1,17 +1,10 @@
 package dev.verdeai.app
 
 import android.os.Looper
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.width
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
-import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
-import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
@@ -97,24 +90,22 @@ class MultiHostSwitchTest {
             hosts = provider[HostsModel::class.java]
             browse = provider[BrowseModel::class.java]
         }
-        compose.setContent {
-            VerdeTheme {
-                val browseState by browse.state.collectAsState()
-                Row(Modifier.fillMaxSize()) {
-                    Box(Modifier.width(300.dp).fillMaxHeight()) {
-                        WorkspaceDrawer(
-                            browseState, Routes.HOME, visible = true, onClose = {}, onTab = {},
-                            onThread = { _, _ -> }, onHistory = {}, scope = null, onScope = {},
-                            onNewChat = {}, persistent = true,
-                        )
-                    }
-                    Box(Modifier.weight(1f).fillMaxHeight()) {
-                        HomeScreen(browse, onOpenPane = {}, onOpenThread = {}, onOpenWorkspace = {},
-                            onHosts = {}, onPair = {})
-                    }
-                }
-            }
-        }
+        // The shipping shell: at 750dp the merged all-devices list sits in the sidebar.
+        compose.setContent { VerdeApp(hosts, browse, UiClock(now = { NOW }, ticking = false), cache = cache) }
+    }
+
+    /** Merged-list rows that belong to [host] (`list-row-<host>/<ws>/<thread>`). */
+    private fun rowsOn(host: String) = SemanticsMatcher("list rows of $host") { node ->
+        node.config.getOrNull(SemanticsProperties.TestTag)?.startsWith("list-row-$host/") == true
+    }
+    private fun listRow(host: String, title: String) = rowsOn(host) and hasContentDescription(title, substring = true)
+    private fun count(matcher: SemanticsMatcher) = compose.onAllNodes(matcher, useUnmergedTree = true).fetchSemanticsNodes().size
+    private fun exists(matcher: SemanticsMatcher) = count(matcher) > 0
+
+    /** Each host's chats only ever show under that host's rows. */
+    private fun assertNoCrossHostRows() {
+        assertEquals(0, count(rowsOn("sls") and hasContentDescription("Lightning Chat", substring = true)))
+        assertEquals(0, count(rowsOn("lightning") and hasContentDescription("SLS Chat", substring = true)))
     }
 
     @After fun cleanup() {
@@ -233,16 +224,17 @@ class MultiHostSwitchTest {
         // Cached SLS chat appears before live v2 finishes, and Home Recent isn't wiped by empty AttentionView.
         await { browse.state.value.hostId == "sls" && visibleChatTitles(browse.state.value) == listOf("SLS Chat v1") }
         assertNull("Cached view must not publish an empty unsynced attention overlay", browse.state.value.attention)
-        compose.waitForIdle()
-        compose.onAllNodes(hasText("SLS Chat v1"), useUnmergedTree = true).assertCountEquals(2) // Home Recent + Fold sidebar
+        // The merged list shows SLS's cached row under SLS (Lightning's rows stay alongside, as designed).
+        await { exists(listRow("sls", "SLS Chat v1")) }
+        assertNoCrossHostRows()
 
         // Live sync completes automatically and updates to v2 without manual refresh.
         await { browse.state.value.hostId == "sls" && visibleChatTitles(browse.state.value) == listOf("SLS Chat v2") }
         assertTrue(browse.state.value.hasSynced)
         assertNull(browse.state.value.savedAtMs)
-        compose.waitForIdle()
-        compose.onAllNodes(hasText("SLS Chat v2"), useUnmergedTree = true).assertCountEquals(2)
-        compose.onAllNodes(hasText("Lightning Chat v1"), useUnmergedTree = true).assertCountEquals(0)
+        await { exists(listRow("sls", "SLS Chat v2")) }
+        assertEquals(0, count(listRow("sls", "SLS Chat v1")))
+        assertNoCrossHostRows()
     }
 
     @Test fun firstVisitShowsLoadingAndFetchesAutomaticallyWithoutLeakingPreviousHost() {
@@ -252,8 +244,7 @@ class MultiHostSwitchTest {
             core.setDataset(hostDataset(core.saved.id, version = 1))
         }
         await { browse.state.value.hostId == "lightning" && browse.state.value.hasSynced }
-        compose.waitForIdle()
-        compose.onAllNodes(hasText("Lightning Chat v1"), useUnmergedTree = true)[0].assertExists()
+        await { exists(listRow("lightning", "Lightning Chat v1")) }
 
         val observedOnSls = CopyOnWriteArrayList<BrowseState>()
         val recorder = CoroutineScope(Dispatchers.Main.immediate).launch {
@@ -262,13 +253,16 @@ class MultiHostSwitchTest {
         compose.runOnUiThread { hosts.select("sls") }
         await { browse.state.value.hostId == "sls" }
         compose.waitForIdle()
-        // First visit with cold cache shows loading on both Home and Fold sidebar, never Lightning's chats.
-        compose.onNodeWithTag("drawer-loading").assertExists()
-        compose.onAllNodes(hasText("Lightning Chat v1"), useUnmergedTree = true).assertCountEquals(0)
+        // First visit with a cold cache: until SLS has data its device line says so (never a list-wide
+        // spinner), and no SLS row ever carries Lightning's chats.
+        if (cores["sls"]?.synced != true && !exists(rowsOn("sls"))) assertTrue(exists(hasTestTag(deviceLineTag("sls"))))
+        assertNoCrossHostRows()
 
         // Fetches automatically without manual refresh.
         await { browse.state.value.hostId == "sls" && visibleChatTitles(browse.state.value) == listOf("SLS Chat v1") }
         recorder.cancel()
+        await { exists(listRow("sls", "SLS Chat v1")) }
+        assertNoCrossHostRows()
         assertTrue(
             "Lightning chats must never appear in SLS BrowseState",
             observedOnSls.none { st -> visibleChatTitles(st).any { it.contains("Lightning") } },
@@ -316,8 +310,10 @@ class MultiHostSwitchTest {
         }
         // Connected empty host (0 workspaces) renders accurate empty state rather than infinite spinner.
         await { browse.state.value.hostId == "lightning" && browse.state.value.hasSynced }
-        compose.waitForIdle()
-        compose.onNodeWithText("No workspaces on this host yet. Add one from the Workspaces menu.").assertExists()
+        // In the merged list an empty, synced host adds no rows and no loading line.
+        await { exists(listRow("sls", "SLS Chat")) }
+        assertFalse(exists(rowsOn("lightning")))
+        assertFalse(exists(hasTestTag(deviceLineTag("lightning"))))
 
         // Go offline: returning host with cache shows its cached chats + offline banner.
         signals.network.value = NetworkState(false, "")
@@ -343,34 +339,36 @@ class MultiHostSwitchTest {
         compose.waitForIdle()
         assertFalse("Offline cold host must not spin", showSpinner(browse.state.value))
         assertFalse(hasContent(browse.state.value))
-        compose.onNodeWithTag("drawer-offline").assertExists()
+        await { exists(hasTestTag(deviceLineTag("sls")) and hasAnyDescendant(hasText("SLS offline", substring = true))) }
+        assertFalse(exists(rowsOn("sls")))
 
         // Network returns: cold SLS reconnects and fetches automatically without manual refresh.
         signals.network.value = NetworkState(true, "net-2")
         await { browse.state.value.hostId == "sls" && visibleChatTitles(browse.state.value) == listOf("SLS Chat v1") }
     }
 
-    @Test fun drawerSearchDoesNotLeakAcrossHostSwitch() {
+    @Test fun listSearchSpansDevicesAndSurvivesAHostSwitch() {
         launch { core ->
             core.syncDelayMs = 10
             core.refreshDelayMs = 40
             core.setDataset(hostDataset(core.saved.id, version = 1))
         }
         await { browse.state.value.hostId == "lightning" && browse.state.value.hasSynced && cores["sls"]?.synced == true }
-        compose.waitForIdle()
+        await { exists(listRow("lightning", "Lightning Chat v1")) && exists(listRow("sls", "SLS Chat v1")) }
 
-        // Filter Lightning's sidebar with a query that would hide SLS chats if leaked.
+        // One search over every device's chats.
         compose.onNodeWithContentDescription("Search chats").performClick()
-        compose.onNodeWithTag("drawer-search").performTextInput("Lightning")
-        compose.waitForIdle()
-        compose.onAllNodes(hasText("Lightning Chat v1"), useUnmergedTree = true)[0].assertExists()
+        compose.onNodeWithTag("list-search").performTextInput("SLS Chat")
+        await { !exists(rowsOn("lightning")) }
+        assertTrue(exists(listRow("sls", "SLS Chat v1")))
 
-        // Switch to SLS: search resets and SLS chats are immediately visible.
+        // Switching the active host doesn't reset or leak the list: same search, same rows.
         compose.runOnUiThread { hosts.select("sls") }
         await { browse.state.value.hostId == "sls" && browse.state.value.hasSynced }
         compose.waitForIdle()
-        compose.onNodeWithTag("drawer-search").assertDoesNotExist()
-        compose.onAllNodes(hasText("SLS Chat v1"), useUnmergedTree = true)[0].assertExists()
+        assertTrue(exists(listRow("sls", "SLS Chat v1")))
+        assertFalse(exists(rowsOn("lightning")))
+        assertNoCrossHostRows()
     }
 
     @Test fun transientConnectionFailureRecoversOnHostSwitchAndForegroundWithoutForceClose() {
@@ -398,10 +396,11 @@ class MultiHostSwitchTest {
         // Switching back to SLS while the app stays open recovers automatically and loads SLS chats.
         compose.runOnUiThread { hosts.select("sls") }
         await { browse.state.value.hostId == "sls" && visibleChatTitles(browse.state.value) == listOf("SLS Chat v2") }
-        assertEquals("ready", browse.state.value.host?.connection)
+        // Wait for ready (not a sample): auto-wake may send one redundant retry off a mid-recovery snapshot.
+        await { browse.state.value.host?.connection == "ready" }
         assertNull(browse.state.value.host?.error)
-        compose.waitForIdle()
-        compose.onAllNodes(hasText("SLS Chat v2"), useUnmergedTree = true).assertCountEquals(2)
+        await { exists(listRow("sls", "SLS Chat v2")) }
+        assertNoCrossHostRows()
 
         // 2) While already viewing SLS, a transient failure surfaces "Connection failed",
         //    and background -> foreground recovers automatically without force-closing the app.
@@ -420,7 +419,8 @@ class MultiHostSwitchTest {
         await { browse.state.value.host?.lifecycle == Lifecycle.background }
         signals.foreground.value = true
         await { browse.state.value.hostId == "sls" && visibleChatTitles(browse.state.value) == listOf("SLS Chat v3") }
-        assertEquals("ready", browse.state.value.host?.connection)
+        // Wait for ready (not a sample): auto-wake may send one redundant retry off a mid-recovery snapshot.
+        await { browse.state.value.host?.connection == "ready" }
         assertNull(browse.state.value.host?.error)
     }
 
@@ -454,7 +454,10 @@ class MultiHostSwitchTest {
         await { browse.state.value.host?.lifecycle == Lifecycle.background }
         signals.foreground.value = true
         await { browse.state.value.hostId == "sls" && visibleChatTitles(browse.state.value) == listOf("SLS Chat v2") }
-        assertEquals("ready", browse.state.value.host?.connection)
+        // Recovered to ready. BrowseModel's auto-wake may still send one redundant retry_connection off
+        // a snapshot taken mid-recovery (briefly "resuming"), so wait for ready rather than sample it.
+        await { browse.state.value.host?.connection == "ready" }
+        assertEquals(listOf("SLS Chat v2"), visibleChatTitles(browse.state.value))
 
         // 2) Genuine device offline reports offline accurately until connectivity returns.
         signals.network.value = NetworkState(false, "")
