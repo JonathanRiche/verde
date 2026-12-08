@@ -327,7 +327,6 @@ final class HostsModel {
         if let networkState { session.network(networkState) }
         session.foreground(isForeground)
         Task { await session.start() }
-        if isForeground { reportClientInfo([session]) }
     }
 
     private func storeChanged(_ id: String) {
@@ -366,17 +365,9 @@ final class HostsModel {
     }
 
     func foreground(_ active: Bool) {
-        let returning = active && !isForeground
         isForeground = active
         sessions.values.forEach { $0.foreground(active) }
-        if returning { reportClientInfo(Array(sessions.values)) }
         if active { schedulePeerReconcile() }
-    }
-
-    /// Hands each host's core this app's troubleshooting record (`ClientInfoReporter`).
-    private func reportClientInfo(_ targets: [PairingModel]) {
-        guard !targets.isEmpty else { return }
-        Task { let event = await ClientInfoReporter.event(); targets.forEach { $0.clientInfo(event) } }
     }
 
     /// Ends every host's background grace hold now (the app is about to be suspended).
