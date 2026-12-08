@@ -59,3 +59,51 @@ final class LiveToolTests: XCTestCase {
         XCTAssertEqual(matchApproval("", []), .notFound)
     }
 }
+
+@MainActor
+final class CompanionLiveButtonParityTests: XCTestCase {
+    func testPureStatesLabelsAndDescriptionsMatchAndroidParity() {
+        XCTAssertEqual(companionLiveButtonState(phase: .idle, liveSupported: true, online: true, isActive: true), .ready)
+        XCTAssertEqual(companionLiveButtonState(phase: .connecting, liveSupported: true, online: true, isActive: true), .connecting)
+        XCTAssertEqual(companionLiveButtonState(phase: .live, liveSupported: true, online: true, isActive: true), .active)
+        XCTAssertEqual(companionLiveButtonState(phase: .idle, liveSupported: true, online: false, isActive: true), .offline)
+        XCTAssertEqual(companionLiveButtonState(phase: .idle, liveSupported: false, online: true, isActive: true), .unsupported)
+        XCTAssertEqual(companionLiveButtonState(phase: .idle, liveSupported: true, online: true, isActive: false), .switching)
+
+        XCTAssertEqual(companionLiveButtonLabel(.ready), "Live")
+        XCTAssertEqual(companionLiveButtonLabel(.connecting), "Connecting…")
+        XCTAssertEqual(companionLiveButtonLabel(.active), "End live")
+        XCTAssertEqual(companionLiveButtonLabel(.offline), "Live")
+        XCTAssertEqual(companionLiveButtonLabel(.unsupported), "Live")
+
+        XCTAssertEqual(companionLiveButtonDescription(.ready, companionName: "Juniper", hostLabel: "Lightning"),
+                       "Start live voice chat with Juniper")
+        XCTAssertEqual(companionLiveButtonDescription(.connecting, companionName: "Juniper", hostLabel: "Lightning"),
+                       "Cancel live voice chat with Juniper")
+        XCTAssertEqual(companionLiveButtonDescription(.active, companionName: "Juniper", hostLabel: "Lightning"),
+                       "End live voice chat with Juniper")
+        XCTAssertEqual(companionLiveButtonDescription(.offline, companionName: "Juniper", hostLabel: "Lightning"),
+                       "Live voice unavailable: Lightning is offline")
+        XCTAssertEqual(companionLiveButtonDescription(.unsupported, companionName: "Juniper", hostLabel: "Lightning"),
+                       "Live voice unavailable: update verde on Lightning")
+    }
+
+    func testPermissionDeniedSetsClearFailureAndEndResetsTarget() async throws {
+        let harness = ChatHarness()
+        try await harness.launch()
+        let companion = CompanionModel(browse: harness.browse)
+        let voice = CompanionVoice()
+        let live = LiveVoice(companion: companion, speech: voice)
+        live.requestRecordPermission = { false }
+
+        await live.start(companionID: "juniper")
+        XCTAssertEqual(live.failure, "Allow Microphone access for verde in Settings to talk live.")
+        XCTAssertNil(live.activeCompanionID, "teardown clears target after failure")
+
+        live.dismissFailure()
+        XCTAssertEqual(live.phase, .idle)
+        live.end()
+        XCTAssertEqual(live.phase, .idle)
+        await harness.close()
+    }
+}

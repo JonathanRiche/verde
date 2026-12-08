@@ -98,14 +98,13 @@ struct CompanionSheet: View {
     @State private var settingsLive = false
     /// The brain chip's picker, on its own (I3-10).
     @State private var brainPicker = false
-    @State private var confirmNew = false
     /// The New companion sheet from the header.
     @State private var creating = false
-    /// Why "New conversation" failed (e.g. the companion is mid-turn).
-    @State private var newConversationError: String?
     @State private var scheduled = false
     /// Settings or New companion asked for from there: shown once it has closed.
     @State private var afterCompanions: CompanionsFollowUp?
+    @Environment(\.sidebarToggle) private var sidebarToggle
+    @Environment(\.companionNavBarHidden) private var navBarHidden
 
     var body: some View {
         Group {
@@ -114,16 +113,26 @@ struct CompanionSheet: View {
             } else if model.needsFirstCompanion {
                 // After the v2 reset (or on a new machine) there is no companion yet: meet the first one here.
                 VStack(spacing: 0) {
-                    Text("Meet your companion").font(VerdeTheme.ui(17, bold: true)).accessibilityAddTraits(.isHeader)
-                        .frame(maxWidth: .infinity).padding(.top, 14)
+                    ZStack(alignment: .leading) {
+                        if navBarHidden, let sidebarToggle { SidebarToggleButton(state: sidebarToggle).padding(.leading, 4) }
+                        Text("Meet your companion").font(VerdeTheme.ui(17, bold: true)).accessibilityAddTraits(.isHeader)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .padding(.top, 10)
                     CompanionCreateView(model: model, browse: browse, firstRun: true)
                 }
             } else {
-                VStack(spacing: 12) {
-                    if let notice = model.notice { Text(notice).foregroundStyle(VerdeTheme.warning).textSelection(.enabled) }
-                    else { ProgressView("Loading your companion…") }
+                VStack(spacing: 0) {
+                    if navBarHidden, let sidebarToggle {
+                        HStack { SidebarToggleButton(state: sidebarToggle); Spacer() }
+                            .padding(.leading, 4).padding(.top, 6)
+                    }
+                    VStack(spacing: 12) {
+                        if let notice = model.notice { Text(notice).foregroundStyle(VerdeTheme.warning).textSelection(.enabled) }
+                        else { ProgressView("Loading your companion…") }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .background(VerdeTheme.background)
@@ -133,18 +142,6 @@ struct CompanionSheet: View {
         .accessibleSheet(isPresented: $settings) { CompanionSettings(model: model, browse: browse, startAtBrain: settingsBrain, focusLiveVoice: settingsLive) }
         .accessibleSheet(isPresented: $brainPicker) { CompanionBrainSheet(model: model, browse: browse) }
         .accessibleSheet(isPresented: $creating) { CompanionCreateSheet(model: model, browse: browse) }
-        .alert("Start a new conversation?", isPresented: $confirmNew) {
-            Button("New conversation") { Task { newConversationError = await model.newConversation() } }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text(newConversationMessage(name: model.active?.name ?? "Your companion"))
-        }
-        .alert("Couldn't start a new conversation", isPresented: Binding(get: { newConversationError != nil },
-                                                                          set: { if !$0 { newConversationError = nil } })) {
-            Button("OK", role: .cancel) { newConversationError = nil }
-        } message: {
-            Text(newConversationError ?? "")
-        }
         .accessibleSheet(isPresented: $scheduled) {
             ScheduledScreen(model: model.schedules, companion: model, browse: browse, openChat: { workspace, thread in
                 scheduled = false
@@ -182,7 +179,6 @@ struct CompanionSheet: View {
         .onChange(of: pill.sheetRequest) { _, request in
             guard let request else { return }
             scheduled = false
-            confirmNew = false
             creating = false
             if request.voiceSettings { settingsBrain = false; settingsLive = true; settings = true } else { settings = false }
         }
@@ -190,8 +186,8 @@ struct CompanionSheet: View {
 
     private func content(_ active: CompanionRow) -> some View {
         VStack(spacing: 0) {
-            CompanionHeader(model: model, live: live, entry: active, panel: $surface.panel, showHome: showHome,
-                            newConversation: { confirmNew = true }, newCompanion: { creating = true },
+            CompanionHeader(model: model, browse: browse, live: live, entry: active, panel: $surface.panel, showHome: showHome,
+                            newCompanion: { creating = true },
                             showScheduled: { scheduled = true }, allCompanions: { surface.companionsOpen = true }) {
                 settingsBrain = false; settingsLive = false; settings = true
             }
@@ -271,19 +267,21 @@ func summaryColor(_ tone: SummaryTone) -> Color {
     }
 }
 
-/// One ~44pt row: avatar, name with a colored status suffix, Live, and a menu.
+/// One ~44pt row: optional docked sidebar toggle, avatar, name with a colored status suffix, Live pill, and a menu.
 private struct CompanionHeader: View {
     let model: CompanionModel
+    let browse: BrowseModel
     let live: LiveVoice
     let entry: CompanionRow
     @Binding var panel: CompanionPanel?
     let showHome: () -> Void
-    let newConversation: () -> Void
     let newCompanion: () -> Void
     let showScheduled: () -> Void
     var allCompanions: (() -> Void)? = nil
     let openSettings: () -> Void
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.sidebarToggle) private var sidebarToggle
+    @Environment(\.companionNavBarHidden) private var navBarHidden
 
     /// Give the status its own line at accessibility sizes, before it can truncate beside controls.
     private var nameLayout: AnyLayout {
@@ -299,12 +297,16 @@ private struct CompanionHeader: View {
         let running = model.runningCount
         let working = (presence.state == .working || presence.state == .thinking) && running == 0
         let connected = presence.connected
+        let online = browse.state.host?.phase == "ready" && browse.state.networkAvailable
+        let liveState = companionLiveButtonState(phase: live.phase, liveSupported: live.supported, online: online, isActive: model.active?.id == entry.id)
         let suffix = companionStatusSuffix(needsYou: needs, crewRunning: running, working: working,
                                            failed: presence.failure, connected: connected, failedChats: model.failedCount)
         let target = companionHeaderPanel(needsYou: needs, running: running, working: working,
                                           failed: presence.failure, connected: connected, failedChats: model.failedCount)
         let companions = model.companions
+        let showHeaderToggle = navBarHidden && sidebarToggle != nil
         HStack(spacing: 8) {
+            if showHeaderToggle, let sidebarToggle { SidebarToggleButton(state: sidebarToggle) }
             CompanionAvatar(entry: entry, state: presence.state, width: 28, badges: false, decorative: true)
             nameLayout {
                 Text(entry.name).font(VerdeTheme.ui(16, bold: true)).lineLimit(1).minimumScaleFactor(0.7).layoutPriority(1)
@@ -357,18 +359,11 @@ private struct CompanionHeader: View {
                 .accessibilityHint("Shows prompts \(entry.name) runs later or on repeat.")
                 .accessibilityIdentifier("companion-scheduled")
             }
-            Button { live.toggle() } label: {
-                Image(systemName: live.active ? "waveform.circle.fill" : "waveform")
-                    .font(.system(size: 17, weight: .semibold)).frame(width: 44, height: 44)
+            CompanionLiveButton(state: liveState, companionName: entry.name, hostLabel: browse.hostLabel) {
+                live.toggle(companionID: entry.id)
             }
-            .accessibilityLabel(live.active ? "End live conversation" : "Talk live")
-            .accessibilityHint(live.active ? "" : "Starts a real-time voice conversation with \(entry.name).")
-            .accessibilityIdentifier("companion-live")
             Menu {
-                Button(action: newConversation) { Label("New conversation", systemImage: "square.and.pencil") }
-                    .disabled(model.conversation == nil || model.saving || model.conversationBusy)
-                    .accessibilityIdentifier("companion-new-conversation")
-                Button(action: newCompanion) { Label("New companion…", systemImage: "plus") }
+                Button(action: newCompanion) { Label("New companion", systemImage: "plus") }
                     .disabled(model.list?.isFull == true)
                     .accessibilityIdentifier("companion-new-companion")
                 Button(action: showScheduled) { Label("Scheduled tasks…", systemImage: "clock") }
@@ -396,7 +391,7 @@ private struct CompanionHeader: View {
             .accessibilityLabel("Companion options")
             .accessibilityIdentifier("companion-settings")
         }
-        .padding(.leading, 14).padding(.trailing, 4).padding(.top, 10)
+        .padding(.leading, showHeaderToggle ? 4 : 14).padding(.trailing, 4).padding(.top, 10)
         .frame(minHeight: 44)
     }
 }

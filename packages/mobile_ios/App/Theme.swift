@@ -124,24 +124,70 @@ struct StatusPip: View {
         }
     }
 }
+struct SidebarToggle {
+    let visible: Bool
+    let toggle: () -> Void
+}
+
+func sidebarToggleLabel(visible: Bool) -> String { visible ? "Hide sidebar" : "Show sidebar" }
+func sidebarToggleIdentifier(visible: Bool) -> String { visible ? "sidebar-hide" : "sidebar-show" }
+
 private struct DrawerActionKey: EnvironmentKey { static let defaultValue: () -> Void = {} }
+private struct SidebarToggleKey: EnvironmentKey { static let defaultValue: SidebarToggle? = nil }
+private struct OpenNewChatKey: EnvironmentKey { static let defaultValue: (() -> Void)? = nil }
+private struct AgentsPanelCloseTokenKey: EnvironmentKey { static let defaultValue: Int = 0 }
+private struct CompanionNavBarHiddenKey: EnvironmentKey { static let defaultValue: Bool = false }
+
 extension EnvironmentValues {
     var openWorkspaceDrawer: () -> Void {
         get { self[DrawerActionKey.self] }
         set { self[DrawerActionKey.self] = newValue }
     }
+    var sidebarToggle: SidebarToggle? {
+        get { self[SidebarToggleKey.self] }
+        set { self[SidebarToggleKey.self] = newValue }
+    }
+    var openNewChat: (() -> Void)? {
+        get { self[OpenNewChatKey.self] }
+        set { self[OpenNewChatKey.self] = newValue }
+    }
+    var agentsPanelCloseToken: Int {
+        get { self[AgentsPanelCloseTokenKey.self] }
+        set { self[AgentsPanelCloseTokenKey.self] = newValue }
+    }
+    var companionNavBarHidden: Bool {
+        get { self[CompanionNavBarHiddenKey.self] }
+        set { self[CompanionNavBarHiddenKey.self] = newValue }
+    }
 }
+
+/// Split-panel toggle at the upper left of docked content headers: shows "Hide sidebar" when
+/// expanded and "Show sidebar" when collapsed, distinct from Back.
+struct SidebarToggleButton: View {
+    let state: SidebarToggle
+    var body: some View {
+        Button(action: state.toggle) {
+            Image(systemName: "sidebar.left")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(state.visible ? VerdeTheme.accent : VerdeTheme.text)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .hoverEffect()
+        .accessibilityLabel(sidebarToggleLabel(visible: state.visible))
+        .accessibilityIdentifier(sidebarToggleIdentifier(visible: state.visible))
+        .keyboardShortcut(KeyboardShortcut("\\", modifiers: .command))
+    }
+}
+
 /// Brings back the chat list column the user hid (700 points and up). Narrower windows have no
 /// drawer: the list is the root of the one stack and Back returns to it.
 struct DrawerButton: View {
     @Environment(\.openWorkspaceDrawer) private var open
+    @Environment(\.sidebarToggle) private var sidebarToggle
     var body: some View {
-        Button(action: open) { Image(systemName: "sidebar.left").frame(width: 44, height: 44).contentShape(Rectangle()) }
-            .hoverEffect()
-            .accessibilityLabel("Show chat list")
-            // I11-8: distinct from the list's own Hide button (both draw `sidebar.left`).
-            .accessibilityIdentifier("sidebar-show")
-            .keyboardShortcut(KeyboardShortcut("\\", modifiers: .command))
+        SidebarToggleButton(state: sidebarToggle ?? SidebarToggle(visible: false, toggle: open))
     }
 }
 /// iOS 26 wraps toolbar items in Liquid Glass, so toolbar controls draw their own
@@ -162,9 +208,14 @@ struct ToolbarChrome: ViewModifier {
 }
 struct VerdeNavigation: ViewModifier {
     @Environment(\.adaptive) private var adaptive
+    @Environment(\.sidebarToggle) private var sidebarToggle
     func body(content: Content) -> some View {
-        content.toolbar { if adaptive.tier.docked && !adaptive.slotVisible { ToolbarItem(placement: .topBarLeading) { DrawerButton() } } }
-            .navigationBarTitleDisplayMode(.inline)
+        content.toolbar {
+            if adaptive.tier.docked, let sidebarToggle {
+                ToolbarItem(placement: .topBarLeading) { SidebarToggleButton(state: sidebarToggle) }
+            }
+        }
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 

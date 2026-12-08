@@ -8,15 +8,40 @@ import XCTest
 /// transcript and tabs survive resizes and reopening. Also the chat list's devices menu label.
 @MainActor
 final class CompanionNavigationTests: XCTestCase {
-    /// A daemon that always lists one companion whose chat is the chat fixture's thread.
+    /// A daemon that lists Juniper by default and supports creating and switching companions.
     private final class OneCompanionRPC: CompanionRPC {
+        private var revision: Int64 = 3
+        private var activeID = "juniper"
+        private var companions: [[String: Any]] = [
+            ["id": "juniper", "name": "Juniper", "look": "moss", "workspace_id": chatWS, "thread_id": chatThread, "sort_index": 1],
+        ]
+        var createdNames: [String] = []
+
         func call(_ method: CompanionMethod, params: Data) async throws -> Data {
             switch method {
             case .list:
-                return Data("""
-                {"revision":3,"active_id":"juniper","companions":[{"id":"juniper","name":"Juniper","look":"moss",
-                 "workspace_id":"\(chatWS)","thread_id":"\(chatThread)","sort_index":1}]}
-                """.utf8)
+                return try JSONSerialization.data(withJSONObject: [
+                    "revision": revision,
+                    "active_id": activeID,
+                    "companions": companions,
+                ])
+            case .create:
+                let obj = (try? JSONSerialization.jsonObject(with: params) as? [String: Any]) ?? [:]
+                let name = (obj["name"] as? String) ?? "Nova"
+                let id = "cmp_\(name.lowercased())"
+                createdNames.append(name)
+                revision += 1
+                let row: [String: Any] = [
+                    "id": id, "name": name, "look": (obj["look"] as? String) ?? "cubby",
+                    "workspace_id": chatWS, "thread_id": "th_\(id)", "sort_index": companions.count + 1,
+                ]
+                companions.append(row)
+                return try JSONSerialization.data(withJSONObject: ["revision": revision, "companion": row])
+            case .setActive:
+                let obj = (try? JSONSerialization.jsonObject(with: params) as? [String: Any]) ?? [:]
+                if let id = obj["id"] as? String { activeID = id }
+                revision += 1
+                return try JSONSerialization.data(withJSONObject: ["revision": revision, "active_id": activeID])
             case .linksList: return Data(#"{"links":[]}"#.utf8)
             default: throw CompanionRPCError.remote(code: "unscripted")
             }
@@ -35,6 +60,7 @@ final class CompanionNavigationTests: XCTestCase {
         window?.isHidden = true
         window?.rootViewController = nil
         window = nil
+        UserDefaults.standard.removeObject(forKey: "layout.sidebar.collapsed")
         CompanionModel.makeRPC = CompanionModel.liveRPC
         FocusClaim.owner = nil
         try await super.tearDown()
@@ -77,11 +103,11 @@ final class CompanionNavigationTests: XCTestCase {
         let window: UIWindow
     }
 
-    private func launch(width: CGFloat) async throws -> Shell {
+    private func launch(width: CGFloat, rpc: OneCompanionRPC = OneCompanionRPC()) async throws -> Shell {
         guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
             throw XCTSkip("No window scene in the test host.")
         }
-        CompanionModel.makeRPC = { _, _ in OneCompanionRPC() }
+        CompanionModel.makeRPC = { _, _ in rpc }
         let harness = ChatHarness()
         try await harness.launch()
         let companion = CompanionModel(browse: harness.browse)
@@ -184,6 +210,66 @@ final class CompanionNavigationTests: XCTestCase {
         XCTAssertEqual(shell.navigation.companionSurface.tabs["juniper"], .memory)
         XCTAssertTrue(conversation(shell) === model)
         XCTAssertEqual(model.input.text, "Half-written thought")
+        await shell.harness.close()
+    }
+
+    func testNewCompanionCreateOpensNewCompanionWhileCancelPreservesJuniperAndDraft() async throws {
+        let rpc = OneCompanionRPC()
+        let shell = try await launch(width: 1024, rpc: rpc)
+        shell.navigation.openCompanion(host: "alpha")
+        let model = conversation(shell)
+        try await waitUntil("juniper loaded") { model.thread != nil && model.input.view != nil }
+        model.input.edit("Draft for Juniper", selection: NSRange(location: 0, length: 5))
+
+        // Cancelling creation (never calling create) leaves Juniper active and its draft + selection untouched.
+        XCTAssertEqual(shell.companion.active?.name, "Juniper")
+        XCTAssertTrue(rpc.createdNames.isEmpty)
+        XCTAssertEqual(model.input.text, "Draft for Juniper")
+        XCTAssertEqual(model.input.selection, NSRange(location: 0, length: 5))
+
+        // Creating "Nova" creates and activates Nova so the full-size companion view switches to Nova.
+        let error = await shell.companion.create(CompanionDraft(name: "Nova", provider: "codex", model: "gpt-5"))
+        XCTAssertNil(error)
+        XCTAssertEqual(rpc.createdNames, ["Nova"])
+        XCTAssertEqual(shell.companion.active?.name, "Nova")
+        XCTAssertEqual(shell.navigation.path, [companionRoute])
+        await shell.harness.close()
+    }
+
+    func testSidebarCollapsePreservesDraftSelectionAndScrollOnLargeAndPhoneLayouts() async throws {
+        UserDefaults.standard.set(false, forKey: "layout.sidebar.collapsed")
+        let shell = try await launch(width: 1024)
+        shell.navigation.openCompanion(host: "alpha")
+        let model = conversation(shell)
+        try await waitUntil("companion loaded") { model.thread != nil && model.input.view != nil }
+        model.input.edit("Draft kept across sidebar toggle", selection: NSRange(location: 6, length: 4))
+        shell.navigation.companionSurface.scroll.position = "anchor-row-1"
+        shell.navigation.companionSurface.scroll.follow = false
+
+        // Collapse sidebar on large layout: reclaims full width (no residual rail) and preserves draft, selection & scroll.
+        UserDefaults.standard.set(true, forKey: "layout.sidebar.collapsed")
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(AdaptivePanes(width: 1024, sidebarCollapsed: true).contentLeading, 0)
+        XCTAssertTrue(conversation(shell) === model)
+        XCTAssertEqual(model.input.text, "Draft kept across sidebar toggle")
+        XCTAssertEqual(model.input.selection, NSRange(location: 6, length: 4))
+        XCTAssertEqual(shell.navigation.companionSurface.scroll.position, "anchor-row-1")
+        XCTAssertFalse(shell.navigation.companionSurface.scroll.follow)
+
+        // Expand sidebar again: draft, selection, scroll and route stay intact.
+        UserDefaults.standard.set(false, forKey: "layout.sidebar.collapsed")
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(AdaptivePanes(width: 1024, sidebarCollapsed: false).contentLeading, AdaptivePanes.sidebarWidth)
+        XCTAssertEqual(model.input.text, "Draft kept across sidebar toggle")
+        XCTAssertEqual(model.input.selection, NSRange(location: 6, length: 4))
+        XCTAssertEqual(shell.navigation.companionSurface.scroll.position, "anchor-row-1")
+
+        // Narrow to phone width (390pt): docked sidebar disabled, draft and selection still preserved.
+        shell.window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertFalse(AdaptivePanes(width: 390, sidebarCollapsed: false).tier.docked)
+        XCTAssertEqual(model.input.text, "Draft kept across sidebar toggle")
+        XCTAssertEqual(model.input.selection, NSRange(location: 6, length: 4))
         await shell.harness.close()
     }
 }

@@ -225,7 +225,7 @@ struct CompanionsTabScreen: View {
             }
             .navigationDestination(for: String.self) { id in
                 CompanionMainScreen(model: model, browse: browse, voice: voice, live: live, companionID: id,
-                                    open: open, settings: settings, onHosts: onHosts)
+                                    open: open, settings: settings, create: create, onHosts: onHosts)
                     .toolbarRole(.editor)
                     .minimalBackTitle()
             }
@@ -299,6 +299,7 @@ struct CompanionMainScreen: View {
     let companionID: String
     let open: (BrowseRoute) -> Void
     let settings: () -> Void
+    var create: (() -> Void)? = nil
     let onHosts: () -> Void
     @State private var tab = CompanionMainTab.chat
     /// Keeps the tab when the companion moves between its sheet and pane.
@@ -306,7 +307,7 @@ struct CompanionMainScreen: View {
     @State private var scopeSheet = false
     @State private var brainSheet = false
     @State private var routinesSheet = false
-    @State private var confirmNew = false
+    @State private var creating = false
     @State private var confirmDelete = false
     @State private var pendingPrompt: String?
     @State private var error: String?
@@ -340,6 +341,13 @@ struct CompanionMainScreen: View {
                     .accessibilityElement(children: .combine)
                     .accessibilityAddTraits(.isHeader)
                 }
+                ToolbarItem(placement: .topBarTrailing) {
+                    let online = browse.state.host?.phase == "ready" && browse.state.networkAvailable
+                    let liveState = companionLiveButtonState(phase: live.phase, liveSupported: live.supported, online: online, isActive: model.active?.id == row.id)
+                    CompanionLiveButton(state: liveState, companionName: row.name, hostLabel: browse.hostLabel) {
+                        live.toggle(companionID: row.id)
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) { menu(row) }
             }
         }
@@ -356,10 +364,7 @@ struct CompanionMainScreen: View {
                 open(.thread(workspace: workspace, thread: thread))
             }
         }
-        .alert("Start a new conversation?", isPresented: $confirmNew) {
-            Button("New conversation") { Task { error = await model.newConversation() } }
-            Button("Cancel", role: .cancel) {}
-        } message: { Text(newConversationMessage(name: row?.name ?? "Your companion")) }
+        .accessibleSheet(isPresented: $creating) { CompanionCreateSheet(model: model, browse: browse) }
         .confirmationDialog("Delete \(row?.name ?? "this companion")?", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("Delete", role: .destructive) {
                 Task {
@@ -373,8 +378,9 @@ struct CompanionMainScreen: View {
     private func menu(_ row: CompanionRow) -> some View {
         Menu {
             Button(action: settings) { Label("Edit…", systemImage: "slider.horizontal.3") }
-            Button { confirmNew = true } label: { Label("New conversation", systemImage: "square.and.pencil") }
-                .disabled(model.conversation == nil || model.saving || model.conversationBusy)
+            Button { if let create { create() } else { creating = true } } label: { Label("New companion", systemImage: "plus") }
+                .disabled(model.list?.isFull == true)
+                .accessibilityIdentifier("companion-new-companion")
             Button { brainSheet = true } label: { Label("Brain…", systemImage: "cpu") }
             Button { scopeSheet = true } label: {
                 Label("Works across: " + companionScopePill(row, labels: model.workspaceLabels).replacingOccurrences(of: "↔ ", with: "") + "…",

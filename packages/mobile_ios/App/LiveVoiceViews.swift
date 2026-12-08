@@ -1,5 +1,96 @@
 import SwiftUI
 
+/// State of the discoverable two-way Live voice pill in companion headers (parity with Android).
+enum CompanionLiveButtonState: Equatable {
+    case ready, connecting, active, offline, unsupported, switching
+}
+
+func companionLiveButtonState(phase: LiveVoice.Phase, liveSupported: Bool, online: Bool, isActive: Bool) -> CompanionLiveButtonState {
+    switch phase {
+    case .live: return .active
+    case .connecting: return .connecting
+    case .idle, .failed:
+        if !liveSupported { return .unsupported }
+        if !online { return .offline }
+        if !isActive { return .switching }
+        return .ready
+    }
+}
+
+func companionLiveButtonLabel(_ state: CompanionLiveButtonState) -> String {
+    switch state {
+    case .active: return "End live"
+    case .connecting: return "Connecting…"
+    case .ready, .offline, .unsupported, .switching: return "Live"
+    }
+}
+
+func companionLiveButtonDescription(_ state: CompanionLiveButtonState, companionName: String, hostLabel: String?) -> String {
+    switch state {
+    case .ready: return "Start live voice chat with \(companionName)"
+    case .connecting: return "Cancel live voice chat with \(companionName)"
+    case .active: return "End live voice chat with \(companionName)"
+    case .offline: return "Live voice unavailable: \(hostLabel ?? "host") is offline"
+    case .unsupported: return "Live voice unavailable: update verde on \(hostLabel ?? "this host")"
+    case .switching: return "Live voice unavailable while opening \(companionName)"
+    }
+}
+
+/// Discoverable two-way Live voice pill in companion headers, visually and semantically distinct
+/// from the composer's dictation microphone. Shows start, connecting, active/end, and disabled
+/// unavailable (offline / unsupported) states on phone and larger layouts.
+struct CompanionLiveButton: View {
+    let state: CompanionLiveButtonState
+    let companionName: String
+    let hostLabel: String?
+    let action: () -> Void
+
+    private var enabled: Bool { state == .ready || state == .connecting || state == .active }
+    private var active: Bool { state == .active || state == .connecting }
+
+    var body: some View {
+        let label = companionLiveButtonLabel(state)
+        let description = companionLiveButtonDescription(state, companionName: companionName, hostLabel: hostLabel)
+        let fill: Color = switch state {
+        case .active: VerdeTheme.accent
+        case .connecting: VerdeTheme.accent.opacity(0.18)
+        case .ready: VerdeTheme.alternate
+        case .offline, .unsupported, .switching: VerdeTheme.alternate.opacity(0.45)
+        }
+        let border: Color = active ? VerdeTheme.accent : (enabled ? VerdeTheme.border : VerdeTheme.border.opacity(0.45))
+        let textColor: Color = switch state {
+        case .active: VerdeTheme.onAccent
+        case .connecting: VerdeTheme.accent
+        case .ready: VerdeTheme.text
+        case .offline, .unsupported, .switching: VerdeTheme.muted
+        }
+        let iconColor: Color = state == .active ? VerdeTheme.onAccent : (enabled ? VerdeTheme.accent : VerdeTheme.muted)
+
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: state == .active ? "waveform.circle.fill" : "waveform")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(iconColor)
+                Text(label)
+                    .font(VerdeTheme.ui(13, bold: true))
+                    .foregroundStyle(textColor)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(fill, in: Capsule())
+            .overlay(Capsule().stroke(border))
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .hoverEffect()
+        .disabled(!enabled)
+        .accessibilityLabel(description)
+        .accessibilityIdentifier("companion-live")
+    }
+}
+
 /// An orb that swells with whoever is talking; with Reduce Motion it only changes brightness.
 struct LiveOrb: View {
     let input: Double

@@ -546,8 +546,9 @@ struct ContentStack<Root: View>: View {
         case .workspaceFile(let workspace, let root, let path, let absolute):
             WorkspaceFileRoute(browse: model, workspaceID: workspace, root: root, path: path, absolute: absolute)
         case .companion:
-            // Its own header carries the name and controls; the bar only holds Back.
+            // Its own header carries the name and controls; the bar only holds Back (and sidebar toggle when pushed).
             (companionDestination?() ?? AnyView(EmptyContent()))
+                .environment(\.companionNavBarHidden, firstBesideList)
                 .toolbar(firstBesideList ? .hidden : .visible, for: .navigationBar)
         } }
         // The chat and companion screens place the companion themselves (or don't need it).

@@ -21,6 +21,7 @@ struct TranscriptScreen: View {
     @State private var model: TranscriptModel?
     @State private var agentsOpen = false
     @Environment(\.agentsPanelVisibility) private var setAgentsPanelVisible
+    @Environment(\.agentsPanelCloseToken) private var agentsPanelCloseToken
     @Environment(\.openRoute) private var openRoute
     @State private var git: GitChangesModel?
     @Environment(\.adaptive) private var adaptive
@@ -130,6 +131,7 @@ struct TranscriptScreen: View {
         // so a quick return to this chat doesn't churn the core's focus slot.
         .onChange(of: agentsOpen) { _, open in setAgentsPanelVisible(open && adaptive.tier.docked) }
         .onChange(of: adaptive.tier) { _, tier in setAgentsPanelVisible(agentsOpen && tier.docked) }
+        .onChange(of: agentsPanelCloseToken) { _, _ in if agentsOpen { agentsOpen = false } }
         .onDisappear { model?.setVisible(false); setAgentsPanelVisible(false) }
     }
 }

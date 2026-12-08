@@ -86,6 +86,8 @@ struct RootView: View {
     @State private var windowWidth: CGFloat = 0
     /// The chat's Agents panel is open beside it: the list column steps aside.
     @State private var agentsPanelVisible = false
+    /// Bumped when the user explicitly taps Show sidebar while the Agents panel is open.
+    @State private var agentsPanelCloseToken = 0
     /// The user hid the list column (for a full-width diff or terminal).
     @AppStorage("layout.sidebar.collapsed") private var sidebarCollapsed = false
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
@@ -162,7 +164,20 @@ struct RootView: View {
             }
             .animation(reducedMotion || appearance.reducedMotion ? nil : .easeOut(duration: 0.2), value: sidebarCollapsed)
             .environment(\.agentsPanelVisibility, { agentsPanelVisible = $0 })
-            .environment(\.openWorkspaceDrawer, { sidebarCollapsed = false })
+            .environment(\.agentsPanelCloseToken, agentsPanelCloseToken)
+            .environment(\.openWorkspaceDrawer, {
+                if agentsPanelVisible { agentsPanelCloseToken += 1 }
+                sidebarCollapsed = false
+            })
+            .environment(\.sidebarToggle, panes.tier.docked ? SidebarToggle(visible: panes.showsChats, toggle: {
+                if panes.showsChats {
+                    sidebarCollapsed = true
+                } else {
+                    if agentsPanelVisible { agentsPanelCloseToken += 1 }
+                    sidebarCollapsed = false
+                }
+            }) : nil)
+            .environment(\.openNewChat, openNewChatAction)
             .environment(\.companionLauncher, companionLauncher)
             .environment(\.companionEntry, companionEntry)
             .environment(\.companionDestination, { AnyView(companionScreen()) })
@@ -216,6 +231,17 @@ struct RootView: View {
     }
 
     private var hostIDs: [String] { hosts.catalog.hosts.map(\.id) }
+
+    /// Starts a new chat on the filtered/scoped/active paired device so New chat stays reachable when the sidebar is collapsed.
+    private var openNewChatAction: (() -> Void)? {
+        let paired = pairedDeviceIDs(deviceSlices(browse))
+        let stored = ChatListFilter(stored: filterDevice, workspaceHost: filterWorkspaceHost, workspaceID: filterWorkspaceID)
+        let current = effectiveChatListFilter(stored, paired: paired)
+        let targetHost = current.workspace?.host ?? current.device ?? hosts.active ?? paired.first
+        guard let targetHost else { return nil }
+        let targetWorkspace = current.workspace?.host == targetHost ? current.workspace?.workspace : nil
+        return { openRoute(HostRoute(host: targetHost, route: .newChat(targetWorkspace))) }
+    }
 
     private var scopeMissing: Bool {
         guard !filterWorkspaceHost.isEmpty, !filterWorkspaceID.isEmpty else { return false }

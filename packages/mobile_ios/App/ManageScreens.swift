@@ -423,14 +423,20 @@ struct ThreadActions: View {
     @State private var name = ""
     @Environment(\.dismiss) private var dismiss
     @Environment(\.adaptive) private var adaptive
+    @Environment(\.openNewChat) private var openNewChat
     var body: some View {
+        let writable = !manage.busy && canWrite(manage.browse.state.host)
         Menu {
+            if let openNewChat {
+                Button(action: openNewChat) { Label("New chat", systemImage: "square.and.pencil") }
+                Divider()
+            }
             if let git, !adaptive.inlineGit { Section { GitMenuItems(model: git) }.disabled(git.busy) }
-            Button("Rename chat") { name = title; rename = true }
-            Button("Sync chat") { Task { await manage.thread("sync", workspace: workspace, thread: thread) } }
-            Button("Close chat", role: .destructive) { close = true }
+            Button("Rename chat") { name = title; rename = true }.disabled(!writable)
+            Button("Sync chat") { Task { await manage.thread("sync", workspace: workspace, thread: thread) } }.disabled(!writable)
+            Button("Close chat", role: .destructive) { close = true }.disabled(!writable)
         } label: { Image(systemName: "ellipsis").frame(width: 44, height: 44) }
-        .accessibilityLabel("Chat actions").disabled(manage.busy || !canWrite(manage.browse.state.host))
+        .accessibilityLabel("Chat actions").disabled(!writable && openNewChat == nil)
         .alert("Rename chat", isPresented: $rename) {
             TextField("Title", text: $name)
             Button("Cancel", role: .cancel) {}
