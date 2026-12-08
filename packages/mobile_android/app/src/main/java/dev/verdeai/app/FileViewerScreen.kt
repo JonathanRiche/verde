@@ -65,13 +65,19 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import dev.verdeai.core.FileCitation
 
-private object ViewerPreferences { var htmlPreview = false }
+internal object ViewerPreferences {
+    var htmlPreview = false
+    var markdownFullWidth = false
+}
 
 internal const val FILE_LINE_TAG = "file-line"
 internal const val FILE_TARGET_TAG = "file-line-target"
 internal const val FILE_PROBLEM_TAG = "file-problem"
 internal const val FILE_PARTIAL_TAG = "file-partial"
 internal const val FILE_MARKDOWN_TAG = "file-markdown"
+internal const val FILE_MARKDOWN_FRAME_TAG = "file-markdown-frame"
+internal const val FILE_MODE_TOGGLE_TAG = "file-mode-toggle"
+internal const val FILE_WIDTH_TOGGLE_TAG = "file-width-toggle"
 internal const val FILE_IMAGE_TAG = "file-image"
 internal const val FILE_PDF_TAG = "file-pdf"
 internal const val FILE_SVG_TAG = "file-svg"
@@ -123,12 +129,15 @@ internal fun FileViewerScreen(
     val download = rememberDownload(model, title)
     // A cited line is only visible in the source; a plain markdown link opens formatted.
     var formatted by remember(model) { mutableStateOf(if (model.kind == ViewerKind.Html) ViewerPreferences.htmlPreview else target == null) }
+    var fullWidth by remember(model) { mutableStateOf(ViewerPreferences.markdownFullWidth) }
+    val wide = LocalWindowTier.current.wide
     val toggle = when (state.content) {
         is FileContent.Html -> if (formatted) "Source" else "Preview"
-        is FileContent.Markdown -> if (formatted) "Source" else "Formatted"
+        is FileContent.Markdown -> if (formatted) "Source" else "Preview"
         is FileContent.Svg -> if (formatted) "Source" else "Image"
         else -> null
     }
+    val showWidthToggle = state.content is FileContent.Markdown && formatted && wide
     val subtitle = target?.let { if (it.end != null && it.end > it.line) "Lines ${it.line}–${it.end}" else "Line ${it.line}" }
     // Text editing (Files tab): the editor replaces the view until Save succeeds or the edit is
     // cancelled. Leaving with a changed draft asks first; nothing typed is ever logged.
@@ -168,7 +177,11 @@ internal fun FileViewerScreen(
         } else {
             if (model.canEdit(state)) TextButton(onClick = { selection?.clear(); model.startEdit() },
                 modifier = buttonModifier.named("Edit file")) { Text("Edit") }
-            if (toggle != null) TextButton(onClick = { formatted = !formatted; if (model.kind == ViewerKind.Html) ViewerPreferences.htmlPreview = formatted }, modifier = Modifier.heightIn(min = 48.dp).pointerHoverIcon(PointerIcon.Hand).named(if (formatted) "Show source" else "Preview")) { Text(toggle) }
+            if (showWidthToggle) TextButton(
+                onClick = { fullWidth = !fullWidth; ViewerPreferences.markdownFullWidth = fullWidth },
+                modifier = buttonModifier.named(if (fullWidth) "Readable width" else "Full width").testTag(FILE_WIDTH_TOGGLE_TAG),
+            ) { Text(if (fullWidth) "Readable" else "Full width") }
+            if (toggle != null) TextButton(onClick = { formatted = !formatted; if (model.kind == ViewerKind.Html) ViewerPreferences.htmlPreview = formatted }, modifier = buttonModifier.named(if (formatted) "Show source" else "Preview").testTag(FILE_MODE_TOGGLE_TAG)) { Text(toggle) }
             if (model.path != null && state.problem != FileProblem.GatewayTooLarge) {
                 if (saving) CircularProgressIndicator(Modifier.padding(12.dp).size(24.dp).testTag("file-saving"), strokeWidth = 2.dp)
                 else IconButton(onClick = download, modifier = Modifier.named("Download file")) { Icon(DownloadIcon, contentDescription = null) }
@@ -184,7 +197,7 @@ internal fun FileViewerScreen(
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     when (content) {
                         is FileContent.Text -> TextFile(content, target)
-                        is FileContent.Markdown -> if (formatted) MarkdownFile(content, model, onCitation) else TextFile(content.source, target)
+                        is FileContent.Markdown -> if (formatted) MarkdownFile(content, model, onCitation, fullWidth) else TextFile(content.source, target)
                         is FileContent.Image -> ImageFile(content.bitmap)
                         is FileContent.Audio -> AudioFile(content.body)
                         is FileContent.Html -> if (formatted) HtmlFile(content, model.path ?: "", model.previewRoot) else TextFile(content.source, target)
@@ -434,13 +447,17 @@ private fun TextFile(content: FileContent.Text, target: LineTarget?) {
 private fun AnnotatedString.ifEmpty(other: () -> AnnotatedString) = if (isEmpty()) other() else this
 
 @Composable
-private fun MarkdownFile(content: FileContent.Markdown, model: FileViewerModel, onCitation: (FileCitation) -> Unit) {
+private fun MarkdownFile(content: FileContent.Markdown, model: FileViewerModel, onCitation: (FileCitation) -> Unit, fullWidth: Boolean) {
     val colors = MaterialTheme.colorScheme
     val callback by rememberUpdatedState(onCitation)
     val codeForeground = VerdeColors.Heading1
     val blocks = remember(content, colors, codeForeground) { markdownBlocks(content.nodes, MdStyle(colors.primary, colors.surfaceVariant, codeForeground)) { callback(it) } }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
-        MarkdownBlocks(blocks, model, Modifier.testTag(FILE_MARKDOWN_TAG))
+    val capped = LocalWindowTier.current.wide && !fullWidth
+    Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), contentAlignment = Alignment.TopCenter) {
+        Box(Modifier.then(if (capped) Modifier.widthIn(max = TRANSCRIPT_TEXT_MAX_WIDTH) else Modifier)
+            .fillMaxWidth().padding(16.dp).testTag(FILE_MARKDOWN_FRAME_TAG)) {
+            MarkdownBlocks(blocks, model, Modifier.testTag(FILE_MARKDOWN_TAG))
+        }
     }
 }
 

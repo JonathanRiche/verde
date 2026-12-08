@@ -119,4 +119,72 @@ final class FileViewerTests: XCTestCase {
             if size > 4 { XCTAssertEqual(result.error?.kind, .resource) }
         }
     }
+
+    private func buildLargeAuditMarkdown() -> String {
+        var out = "# Desktop UX Audit\n\n"
+        for section in 1...45 {
+            out += "## Section \(section) Finding\n\n"
+            out += "- Observed evidence in `/home/volt/development/verde_workspace/verde/packages/desktop/src/ui/sidebar.zig` with **bold** and `inline code`.\n"
+            out += "- Repeated detail line for section \(section): " + String(repeating: "audit finding context with clear rationale. ", count: 32) + "\n\n"
+            if section == 20 {
+                out += "```zig\nconst marker = \"inside fence\";\n// ## Not a heading\n```\n\n"
+            }
+        }
+        out += "## Final Conclusion\n\nEnd of audit.\n"
+        return out
+    }
+
+    func testMarkdownChunksKeepSmallSingleAndSplitLargeAuditSafely() {
+        let small = "# Small\n\nHello.\n"
+        XCTAssertEqual(markdownChunks(small), [small])
+
+        let audit = buildLargeAuditMarkdown()
+        XCTAssertGreaterThan(audit.utf8.count, 70 * 1024)
+        let chunks = markdownChunks(audit)
+        XCTAssertGreaterThanOrEqual(chunks.count, 3)
+        for chunk in chunks {
+            XCTAssertLessThanOrEqual(chunk.utf8.count, markdownChunkBytes)
+        }
+        XCTAssertEqual(chunks.joined(), audit)
+        XCTAssertTrue(chunks.contains { $0.contains("```zig\nconst marker = \"inside fence\";\n// ## Not a heading\n```") })
+    }
+
+    @MainActor
+    func testLargeAndSmallMarkdownRenderThroughRealCoreViaReader() async throws {
+        let storage = MemoryStorage()
+        let native = try NativeHostCore(config: Config(api_version: 1, host_id: "alpha", label: "Studio", client_revision: 1,
+                                                       session_nonce: String(repeating: "a", count: 32), jitter_seed: 1))
+        let host = CoreHost(core: native, store: CoreViewStore(), transport: NullTransport(),
+                            storage: HostScopedStorage(base: storage, hostID: "alpha"))
+        defer { Task { try? await host.shutdown() } }
+
+        let audit = buildLargeAuditMarkdown()
+        let auditBytes = Data(audit.utf8)
+        XCTAssertGreaterThan(auditBytes.count, 70 * 1024)
+
+        let auditModel = FileViewerModel()
+        await auditModel.load(host: host, path: "/home/volt/development/verde_workspace/verde/tmp/desktop-ux-review/desktop-ux-audit.md") { _ in
+            .bytes(auditBytes, sha256: "abc")
+        }
+        XCTAssertNil(auditModel.problem)
+        let auditBlocks = try XCTUnwrap(auditModel.blocks, "75 KB markdown must render through real client_core as preview blocks, not raw fallback")
+        let auditPlain = markdownPlainText(auditBlocks)
+        XCTAssertTrue(auditPlain.contains("Desktop UX Audit"), "start heading rendered")
+        XCTAssertTrue(auditPlain.contains("Section 20 Finding"), "middle heading rendered")
+        XCTAssertTrue(auditPlain.contains("Final Conclusion"), "end heading rendered")
+        XCTAssertFalse(auditPlain.contains("**bold**"), "markdown emphasis must be parsed, not shown raw")
+
+        let small = "# Small Guide\n\nShort **summary**.\n"
+        let smallModel = FileViewerModel()
+        await smallModel.load(host: host, path: "/w/small.md") { _ in
+            .bytes(Data(small.utf8), sha256: "def")
+        }
+        XCTAssertNil(smallModel.problem)
+        let smallBlocks = try XCTUnwrap(smallModel.blocks)
+        let smallPlain = markdownPlainText(smallBlocks)
+        XCTAssertTrue(smallPlain.contains("Small Guide"))
+        XCTAssertTrue(smallPlain.contains("summary"))
+        XCTAssertFalse(smallPlain.contains("**summary**"))
+        try await host.shutdown()
+    }
 }
