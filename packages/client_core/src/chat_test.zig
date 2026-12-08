@@ -1171,6 +1171,90 @@ test "watching a thread that is not loaded yet pages it in; on:false clears it" 
     try expect(!f.host.state.chat.threads[0].watched);
 }
 
+/// Sync before it lists the fixture thread (a cold start, or a companion created a moment ago).
+fn hideFromSync(f: *Fixture) !V {
+    var tx = try h.Transaction.init(&f.host);
+    defer tx.deinit();
+    const meta = try h.parse(f.a(), try h.encode(f.a(), tx.state.sync.catalog[0]));
+    tx.state.sync.catalog = &.{};
+    _ = try tx.commit(&f.host, f.a());
+    return meta;
+}
+/// Sync commits a catalog listing the fixture thread; the next transaction pumps.
+fn syncLists(f: *Fixture, meta: V) !void {
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        tx.state.sync.catalog = try tx.allocator().dupe(V, &.{meta});
+        _ = try tx.commit(&f.host, f.a());
+    }
+    f.now += 10;
+    _ = try f.event("timer_fired", .{ .timer_id = "unrelated", .generation = "0" });
+}
+fn receiptState(f: *Fixture, intent_id: []const u8) ?[]const u8 {
+    for (f.host.state.receipts) |r| if (h.eq(r.operation.intent_id, intent_id)) return r.operation.state;
+    return null;
+}
+
+test "a companion chat watched before sync lists it pages in once sync does (Waking forever)" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const meta = try hideFromSync(&f);
+    // The companion list (one short RPC) lands before the snapshot and catalog pages.
+    _ = try f.intent("chat_watch", .{ .on = true });
+    try expect(f.host.state.chat.threads.len == 0);
+    try eql("pending", receiptState(&f, "intent-1").?);
+    try std.testing.expectError(error.MissingRequest, f.find("chat.message.list"));
+    // No `thread:` projection yet: the app shows its waiting state, not an empty chat.
+    const selector = try chat.selectorFor(f.a(), "thread", ws, thread);
+    try expect(p.get(try h.parse(f.a(), try f.host.query(selector, f.a())), "data") == .null);
+    try syncLists(&f, meta);
+    try expect(f.host.state.chat.threads.len == 1);
+    try expect(f.host.state.chat.threads[0].watched);
+    try expect(p.get(try h.parse(f.a(), try f.host.query(selector, f.a())), "data") != .null);
+    _ = try f.storage(null, false);
+    try f.recorded("chat.message.list", @embedFile("fixtures/chat/page-0.json"));
+    try expect(f.host.state.chat.threads[0].rows.len == 40);
+    try eql("succeeded", receiptState(&f, "intent-1").?);
+    // Exactly one page: later events don't re-attach or re-read.
+    f.now += 10;
+    _ = try f.event("timer_fired", .{ .timer_id = "unrelated", .generation = "0" });
+    try std.testing.expectError(error.MissingRequest, f.find("chat.message.list"));
+}
+
+test "a pending companion watch waits out an offline host and attaches when sync lists it" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const meta = try hideFromSync(&f);
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        tx.state.rpc.phase = .connecting;
+        _ = try tx.commit(&f.host, f.a());
+    }
+    _ = try f.intent("chat_watch", .{ .on = true });
+    try syncLists(&f, meta);
+    // Listed but offline: the thread exists (the app opens the conversation) and nothing is sent.
+    try expect(f.host.state.chat.threads.len == 1 and f.host.state.chat.threads[0].watched);
+    try std.testing.expectError(error.MissingRequest, f.find("chat.message.list"));
+}
+
+test "unwatching or watching another thread drops a pending watch" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const meta = try hideFromSync(&f);
+    _ = try f.intent("chat_watch", .{ .on = true });
+    _ = try f.intent("chat_watch", .{ .on = false });
+    try expect(f.host.state.chat.watch_pending == null);
+    try eql("succeeded", receiptState(&f, "intent-1").?);
+    try syncLists(&f, meta);
+    try expect(f.host.state.chat.threads.len == 0);
+    // A new conversation (another thread) replaces the waiting one.
+    _ = try f.intent("chat_watch", .{ .on = true });
+    _ = try f.event("chat_watch", .{ .intent_id = "other", .workspace_id = ws, .thread_id = "another-thread", .on = true, .now_ms = f.now });
+    try eql("another-thread", f.host.state.chat.watch_pending.?.thread_id);
+}
+
 // ---- R6: companion sender attribution ----
 
 test "rows carry the companion sender from stored messages, the tail's user_sender and steer events" {

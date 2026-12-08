@@ -90,7 +90,9 @@ pub const Thread = struct {
     tail_sent_ms: i64 = 0,
     @"error": ?h.LocalError = null,
 };
-pub const State = struct { orchestration: []const @import("orchestration.zig").Parent = &.{}, threads: []Thread = &.{}, requests: []const Request = &.{}, client_id: ?[]const u8 = null, generation: u64 = 0, instance_id: ?[]const u8 = null, history: wire.HistoryView = .{ .query = "", .items = &.{}, .next_cursor = null, .loading = false, .@"error" = null }, history_epoch: u64 = 0, history_restarts: u8 = 0, history_workspace: []const u8 = "", history_cursors: []const []const u8 = &.{}, held: bool = false };
+pub const State = struct { orchestration: []const @import("orchestration.zig").Parent = &.{}, threads: []Thread = &.{}, requests: []const Request = &.{}, client_id: ?[]const u8 = null, generation: u64 = 0, instance_id: ?[]const u8 = null, history: wire.HistoryView = .{ .query = "", .items = &.{}, .next_cursor = null, .loading = false, .@"error" = null }, history_epoch: u64 = 0, history_restarts: u8 = 0, history_workspace: []const u8 = "", history_cursors: []const []const u8 = &.{}, held: bool = false, watch_pending: ?PendingWatch = null };
+/// A `chat_watch` for a thread sync does not list yet (see `attachPendingWatch`).
+pub const PendingWatch = struct { workspace_id: []const u8, thread_id: []const u8, intent: []const u8 };
 fn value(a: A, item: anytype) E!V {
     return h.parseLimit(a, try h.encode(a, item), h.MAX_HTTP_INPUT);
 }
@@ -169,6 +171,44 @@ fn ensure(tx: *h.Transaction, ws: []const u8, id: []const u8) E!?usize {
     if (meta.profile_id != null and !eq(meta.profile_id.?, "local")) return null;
     if (meta.runtime_id) |runtime| if (tx.state.rpc.runtime_id != null and !eq(runtime, tx.state.rpc.runtime_id.?)) return null;
     return try insert(tx, ws, id, meta, path);
+}
+/// `chat_watch` on thread `i`: the one watched thread, alongside whichever has focus (focus
+/// changes keep it). Pages the thread in when it has nothing to reconcile streamed rows against.
+fn startWatch(tx: *h.Transaction, i: usize, intent_id: []const u8) E!void {
+    for (tx.state.chat.threads, 0..) |*other, n| other.watched = n == i;
+    const t = &tx.state.chat.threads[i];
+    t.retry_at = 0;
+    if (!online(tx) or !scope(tx, "chat:read") or t.loading or t.rows.len > 0) {
+        operation(tx, intent_id, "succeeded", null);
+        return;
+    }
+    if (!t.loaded and t.storage_id == null) {
+        const storage_key = try key(tx, t);
+        const effect = try tx.emit("secure_store_get", .{ .key = storage_key });
+        try tx.track(.store_get, effect, storage_key);
+        t.storage_id = effect;
+    }
+    // The first page gives the streamed rows something to reconcile against.
+    try page(tx, i, false, intent_id);
+}
+/// Attaches a `chat_watch` that arrived before sync listed its thread, once sync does. Until
+/// then the thread has no `thread:` projection; a listing that never names it (removed thread)
+/// leaves the watch waiting, which costs nothing.
+fn attachPendingWatch(tx: *h.Transaction) E!void {
+    const w = tx.state.chat.watch_pending orelse return;
+    const found = ensure(tx, w.workspace_id, w.thread_id) catch |e| switch (e) {
+        error.OutOfMemory => return e,
+        // At the thread cap, or an unreadable listing: never fail every event over it.
+        else => {
+            tx.state.chat.watch_pending = null;
+            reject(tx, w.intent, "thread_unavailable");
+            return;
+        },
+    };
+    const i = found orelse return;
+    tx.state.chat.watch_pending = null;
+    tx.changed = true;
+    try startWatch(tx, i, w.intent);
 }
 /// D-10: a thread this client just created opens before sync lists it.
 pub fn adopt(tx: *h.Transaction, ws: []const u8, meta: store.Thread) E!void {
@@ -513,6 +553,10 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
         for (tx.state.chat.threads) |*t| if (eq(t.workspace_id, p.s(event, "workspace_id")) and eq(t.id, p.s(event, "thread_id"))) {
             t.watched = false;
         };
+        if (tx.state.chat.watch_pending) |w| if (eq(w.workspace_id, p.s(event, "workspace_id")) and eq(w.thread_id, p.s(event, "thread_id"))) {
+            operation(tx, w.intent, "succeeded", null);
+            tx.state.chat.watch_pending = null;
+        };
         operation(tx, id, "succeeded", null);
         return true;
     }
@@ -523,29 +567,31 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
         operation(tx, id, "succeeded", null);
         return false;
     }
+    const watch = eq(tag, "chat_watch");
+    if (watch) {
+        // A newer watch replaces one still waiting for sync.
+        if (tx.state.chat.watch_pending) |w| operation(tx, w.intent, "succeeded", null);
+        tx.state.chat.watch_pending = null;
+    }
     const i = (try ensure(tx, p.s(event, "workspace_id"), p.s(event, "thread_id"))) orelse {
+        if (watch and p.s(event, "workspace_id").len > 0 and p.s(event, "thread_id").len > 0) {
+            // The companion list can name its thread before sync lists it: a cold start reads
+            // the short list before the snapshot and catalog land, and a new companion's thread
+            // reaches sync later still. Refusing here left the companion "Waking…" for good
+            // (the app sends one watch per thread), so keep it and attach once sync lists it.
+            for (tx.state.chat.threads) |*other| other.watched = false;
+            tx.state.chat.watch_pending = .{ .workspace_id = p.s(event, "workspace_id"), .thread_id = p.s(event, "thread_id"), .intent = id };
+            operation(tx, id, "pending", null);
+            return true;
+        }
         reject(tx, id, "thread_unavailable");
         return true;
     };
-    const t = &tx.state.chat.threads[i];
-    if (eq(tag, "chat_watch")) {
-        // One watched thread at a time, alongside whichever has focus; focus changes keep it.
-        for (tx.state.chat.threads, 0..) |*other, n| other.watched = n == i;
-        t.retry_at = 0;
-        if (!online(tx) or !scope(tx, "chat:read") or t.loading or t.rows.len > 0) {
-            operation(tx, id, "succeeded", null);
-            return true;
-        }
-        if (!t.loaded and t.storage_id == null) {
-            const storage_key = try key(tx, t);
-            const effect = try tx.emit("secure_store_get", .{ .key = storage_key });
-            try tx.track(.store_get, effect, storage_key);
-            t.storage_id = effect;
-        }
-        // The first page gives the streamed rows something to reconcile against.
-        try page(tx, i, false, id);
+    if (watch) {
+        try startWatch(tx, i, id);
         return true;
     }
+    const t = &tx.state.chat.threads[i];
     if (eq(tag, "chat_react")) {
         const message_id = p.s(event, "message_id");
         const emoji = p.s(event, "emoji");
@@ -1813,6 +1859,7 @@ pub fn pump(tx: *h.Transaction) E!void {
         if (result.@"error") |failure| try failed(tx, request, failure, result.steer_can_fallback) else try receiveResult(tx, request, result.value orelse .null);
     }
     try @import("orchestration.zig").pump(tx);
+    try attachPendingWatch(tx);
     if (!online(tx)) return;
     if (tx.state.rpc.instance_id) |instance| {
         if (s.instance_id != null and !eq(s.instance_id.?, instance)) {
