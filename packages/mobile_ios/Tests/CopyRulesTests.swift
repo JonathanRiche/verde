@@ -17,11 +17,4 @@ final class CopyRulesTests: XCTestCase {
         XCTAssertFalse(liveVoiceNeedsSetup("offline"))
         XCTAssertFalse(liveVoiceNeedsSetup(nil))
     }
-
-    func testFloatingBubbleOnlyOnTopLevelLists() {
-        XCTAssertTrue(floatingBubbleAllowed(tab: .home, pathDepth: 0))
-        XCTAssertTrue(floatingBubbleAllowed(tab: .hosts, pathDepth: 0))
-        XCTAssertFalse(floatingBubbleAllowed(tab: .home, pathDepth: 1))
-        XCTAssertFalse(floatingBubbleAllowed(tab: .workspaces, pathDepth: 2))
-    }
 }

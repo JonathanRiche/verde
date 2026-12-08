@@ -27,10 +27,6 @@ extension EnvironmentValues {
     }
 }
 
-/// The floating bubble shows only on the top-level lists; pushed screens dock it in their top bar.
-/// The Companions tab is the companion itself, so no bubble floats over it.
-func floatingBubbleAllowed(tab: RootTab, pathDepth: Int) -> Bool { tab != .companions && (!tab.showsBrowse || pathDepth == 0) }
-
 /// Adds the header avatar as the screen's leading trailing-bar item. Screens with a "⋯" menu
 /// place `CompanionHeaderButton` themselves, just before it.
 struct CompanionToolbar: ViewModifier {
@@ -41,25 +37,27 @@ struct CompanionToolbar: ViewModifier {
 
 /// Home, Workspaces, Hosts and Settings beside a hidden sidebar: no bubble floats there on wide
 /// windows, so the header carries the avatar (U1 iPad). Phones keep their floating bubble.
+/// Kept for screens that used to carry the avatar beside a hidden sidebar. The chat list's header is
+/// now the companion's one entry, so this adds nothing (Gemini counted three duplicate entries).
 struct RootCompanionToolbar: ViewModifier {
     var enabled = true
-    @Environment(\.adaptive) private var adaptive
-    func body(content: Content) -> some View {
-        content.toolbar {
-            if enabled && adaptive.tier.docked { ToolbarItem(placement: .topBarTrailing) { CompanionHeaderButton() } }
-        }
-    }
+    func body(content: Content) -> some View { content }
 }
 
+/// The companion's one entry (mobile navigation v2): the avatar in the chat list's header. Under
+/// 700 points the list is hidden behind pushed screens, so their bars carry the same avatar; from
+/// 700 the list column is always beside them and their bars leave it out.
 struct CompanionHeaderButton: View {
     /// The chat on screen; the avatar stays off the companion's own conversation.
     var workspace: String? = nil
     var thread: String? = nil
+    /// The chat list's own header, shown at every width.
+    var inList = false
     @Environment(\.companionEntry) private var entry
-    @AppStorage(CompanionBubbleStore.hiddenKey) private var hidden = false
+    @Environment(\.adaptive) private var adaptive
 
     var body: some View {
-        if let entry, !hidden, let active = entry.model.face, !ownChat(entry.model) {
+        if let entry, inList || !adaptive.tier.docked, let active = entry.model.face, !ownChat(entry.model) {
             CompanionHeaderFace(entry: entry, active: active)
         }
     }

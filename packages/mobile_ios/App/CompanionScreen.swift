@@ -1,7 +1,76 @@
 import SwiftUI
 import UIKit
 
-/// The Companion sheet opened from the floating bubble: a one-row header, a summary strip of
+/// What the companions sheet asked for once it has closed.
+private enum CompanionsFollowUp { case settings, create }
+
+/// A transcript's reading position kept outside its view, so a new view of the same chat starts
+/// where the reader was (nil position or `follow` = at the newest output).
+@MainActor
+final class TranscriptScrollMemory {
+    var position: String?
+    var follow = true
+    func reset() { position = nil; follow = true }
+}
+
+/// The companion surface's state that must outlive one presentation. Crossing 1000 points swaps
+/// the sheet for the third pane (two different views), so the open panel, a pending prompt, the
+/// companions browser (open, its screen and tab), the conversation's model (with the unsaved
+/// draft) and the reading position live here, owned by the root view.
+@MainActor @Observable
+final class CompanionSurfaceState {
+    var panel: CompanionPanel?
+    var pendingPrompt: String?
+    var companionsOpen = false
+    @ObservationIgnored var browserPath: [String] = []
+    @ObservationIgnored var tabs: [String: CompanionMainTab] = [:]
+    @ObservationIgnored let scroll = TranscriptScrollMemory()
+    @ObservationIgnored private var conversation: TranscriptModel?
+    @ObservationIgnored private var conversationKey = ""
+    /// Views showing each model; it turns invisible only when the last one goes, since the new
+    /// presentation can appear before the old one disappears.
+    @ObservationIgnored private var shown: [ObjectIdentifier: Int] = [:]
+
+    /// The companion chat's model, kept across presentations of the same host and thread.
+    func conversation(browse: BrowseModel, workspace: String, thread: String) -> TranscriptModel {
+        let key = (browse.hostID ?? "") + "\n" + workspace + "\n" + thread
+        if let conversation, conversationKey == key, !conversation.closed { return conversation }
+        let next = TranscriptModel(browse: browse, workspaceID: workspace, threadID: thread)
+        next.start()
+        conversation = next
+        conversationKey = key
+        scroll.reset()
+        return next
+    }
+
+    func show(_ model: TranscriptModel) {
+        shown[ObjectIdentifier(model), default: 0] += 1
+    }
+
+    /// True when no presentation shows `model` any more.
+    func hide(_ model: TranscriptModel) -> Bool {
+        let id = ObjectIdentifier(model)
+        let left = max(0, (shown[id] ?? 1) - 1)
+        shown[id] = left == 0 ? nil : left
+        return left == 0
+    }
+}
+
+private struct CompanionSurfaceKey: EnvironmentKey { static let defaultValue: CompanionSurfaceState? = nil }
+private struct TranscriptScrollMemoryKey: EnvironmentKey { static let defaultValue: TranscriptScrollMemory? = nil }
+
+extension EnvironmentValues {
+    var companionSurface: CompanionSurfaceState? {
+        get { self[CompanionSurfaceKey.self] }
+        set { self[CompanionSurfaceKey.self] = newValue }
+    }
+    var transcriptScrollMemory: TranscriptScrollMemory? {
+        get { self[TranscriptScrollMemoryKey.self] }
+        set { self[TranscriptScrollMemoryKey.self] = newValue }
+    }
+}
+
+/// The Companion sheet (or third pane) opened from the chat list's avatar: a one-row header, a summary strip of
 /// what needs the user and what the crew is doing (expanding to compact lists), and the companion
 /// conversation with a dense transcript and single-row composer. Rows open their chat in the main
 /// navigation via `open`.
@@ -13,9 +82,13 @@ struct CompanionSheet: View {
     /// The call bar's state: captions and whether the sheet shows the full Live view.
     let pill: LivePillState
     let open: (BrowseRoute) -> Void
-    /// Closes the sheet and shows Home (all activity).
+    /// Closes the sheet and shows the chat list (all activity).
     let showHome: () -> Void
     let onHosts: () -> Void
+    /// Panel, pending prompt, companions browser and conversation, shared by the sheet and the pane.
+    @Bindable var surface: CompanionSurfaceState
+    /// Opens a row on the device that owns it (the needs list spans every paired device).
+    var openOnDevice: ((HostRoute) -> Void)? = nil
     @State private var settings = false
     /// Settings open on the Brain page.
     @State private var settingsBrain = false
@@ -28,11 +101,9 @@ struct CompanionSheet: View {
     @State private var creating = false
     /// Why "New conversation" failed (e.g. the companion is mid-turn).
     @State private var newConversationError: String?
-    /// A prompt typed or picked before the companion's chat existed; sent once it opens.
-    @State private var pendingPrompt: String?
-    /// The summary strip's open panel; the header's count toggles it too.
-    @State private var panel: CompanionPanel?
     @State private var scheduled = false
+    /// Settings or New companion asked for from there: shown once it has closed.
+    @State private var afterCompanions: CompanionsFollowUp?
 
     var body: some View {
         Group {
@@ -80,6 +151,24 @@ struct CompanionSheet: View {
                 open(.thread(workspace: workspace, thread: thread))
             })
         }
+        .accessibleSheet(isPresented: $surface.companionsOpen, onDismiss: {
+            switch afterCompanions {
+            case .settings?: settingsBrain = false; settingsLive = false; settings = true
+            case .create?: creating = true
+            case nil: break
+            }
+            afterCompanions = nil
+        }) {
+            CompanionsTabScreen(model: model, browse: browse, voice: voice, live: live, open: { route in
+                surface.companionsOpen = false
+                open(route)
+            }, settings: { afterCompanions = .settings; surface.companionsOpen = false },
+            create: { afterCompanions = .create; surface.companionsOpen = false },
+            onHosts: { surface.companionsOpen = false; onHosts() }, close: { surface.companionsOpen = false })
+            // A sheet has no list column beside it.
+            .environment(\.adaptive, AdaptiveContext())
+            .environment(\.companionSurface, surface)
+        }
         // The header's count of enabled tasks; the Scheduled screen keeps it fresh while open.
         .task(id: browse.hostID) { await model.schedules.refresh() }
         // R2: the crew index and the active companion's panels (live afterwards).
@@ -99,9 +188,9 @@ struct CompanionSheet: View {
 
     private func content(_ active: CompanionRow) -> some View {
         VStack(spacing: 0) {
-            CompanionHeader(model: model, live: live, entry: active, panel: $panel, showHome: showHome,
+            CompanionHeader(model: model, live: live, entry: active, panel: $surface.panel, showHome: showHome,
                             newConversation: { confirmNew = true }, newCompanion: { creating = true },
-                            showScheduled: { scheduled = true }) {
+                            showScheduled: { scheduled = true }, allCompanions: { surface.companionsOpen = true }) {
                 settingsBrain = false; settingsLive = false; settings = true
             }
             if active.setupPending {
@@ -132,7 +221,7 @@ struct CompanionSheet: View {
                                 close: { live.dismissFailure() })
                     .padding(.horizontal, 12).padding(.bottom, 6)
             }
-            CompanionSummary(model: model, open: open, expanded: $panel)
+            CompanionSummary(model: model, open: open, expanded: $surface.panel, openOnDevice: openOnDevice)
             // The pinned block ends in a hairline; the transcript fades below this boundary.
             Divider().overlay(VerdeTheme.border).accessibilityHidden(true)
             // The call bar over the app opens the full view here.
@@ -149,8 +238,8 @@ struct CompanionSheet: View {
         Group {
             if let conversation = model.conversation {
                 CompanionConversation(browse: browse, voice: voice, name: active.name, workspaceID: conversation.workspace,
-                                      threadID: conversation.thread, pendingPrompt: $pendingPrompt, onHosts: onHosts,
-                                      openBrain: { brainPicker = true }, brainResolved: { model.resolvedBrainName = $0 },
+                                      threadID: conversation.thread, pendingPrompt: $surface.pendingPrompt, onHosts: onHosts,
+                                      openBrain: { brainPicker = true }, surface: surface, brainResolved: { model.resolvedBrainName = $0 },
                                       selectionChanged: { picked, effort, speed in
                                           Task { await model.saveBrainSettings(model: picked, effort: effort, speed: speed) }
                                       })
@@ -160,8 +249,8 @@ struct CompanionSheet: View {
                     .environment(\.companionLiveStatus, CompanionLiveStatus(appearance: active.appearance, name: active.name))
             } else {
                 CompanionStarter(busy: model.saving, name: active.name, voice: voice, send: { prompt in
-                    pendingPrompt = prompt
-                    Task { if await model.ensureConversation() == nil { pendingPrompt = nil } }
+                    surface.pendingPrompt = prompt
+                    Task { if await model.ensureConversation() == nil { surface.pendingPrompt = nil } }
                 }, sendVoice: { transcript in
                     voice.pendingPrompt = transcript
                     Task { if await model.ensureConversation() == nil { voice.pendingPrompt = nil } }
@@ -190,8 +279,8 @@ private struct CompanionHeader: View {
     let newConversation: () -> Void
     let newCompanion: () -> Void
     let showScheduled: () -> Void
+    var allCompanions: (() -> Void)? = nil
     let openSettings: () -> Void
-    @AppStorage(CompanionBubbleStore.hiddenKey) private var bubbleHidden = false
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     /// Give the status its own line at accessibility sizes, before it can truncate beside controls.
@@ -293,10 +382,11 @@ private struct CompanionHeader: View {
                     .disabled(model.saving)
                 }
                 Button(action: openSettings) { Label("Settings", systemImage: "slider.horizontal.3") }
-                if bubbleHidden {
-                    Button { bubbleHidden = false } label: { Label("Show bubble", systemImage: "eye") }
-                } else {
-                    Button(role: .destructive) { bubbleHidden = true } label: { Label("Hide bubble", systemImage: "eye.slash") }
+                if let allCompanions {
+                    // Each companion's own screen: Chat · Needs you · More (Activity, Routines,
+                    // Memory, Rules, Crew).
+                    Button(action: allCompanions) { Label("Companions…", systemImage: "person.2.crop.square.stack") }
+                        .accessibilityIdentifier("companion-all")
                 }
             } label: {
                 Image(systemName: "ellipsis.circle").font(.system(size: 17, weight: .semibold)).frame(width: 44, height: 44)
@@ -315,9 +405,29 @@ private struct CompanionSummary: View {
     let model: CompanionModel
     let open: (BrowseRoute) -> Void
     @Binding var expanded: CompanionPanel?
+    var openOnDevice: ((HostRoute) -> Void)? = nil
+
+    /// The needs list: every paired device's rows, tagged "workspace · Device", or the main
+    /// device's own with one device.
+    private func needsRows() -> [SummaryRow] {
+        if let across = model.needsAcrossDevices, openOnDevice != nil {
+            return across.map { entry in
+                SummaryRow(id: entry.host + "/" + entry.thread.workspace_id + "/" + entry.thread.thread_id, color: VerdeTheme.warning,
+                           title: entry.thread.title.isEmpty ? "Untitled chat" : entry.thread.title,
+                           detail: chatPlaceLabel(workspace: entry.workspaceLabel, device: entry.deviceLabel) ?? entry.deviceLabel,
+                           label: entry.offline ? "Needs you, offline" : "Needs you",
+                           route: .thread(workspace: entry.thread.workspace_id, thread: entry.thread.thread_id), host: entry.host)
+            }
+        }
+        return model.needsYou.map { item in
+            SummaryRow(id: item.id, color: VerdeTheme.warning, title: item.title,
+                       detail: item.workspaceLabel ?? item.reason, label: item.reason,
+                       route: .thread(workspace: item.workspaceID, thread: item.threadID))
+        }
+    }
 
     var body: some View {
-        let needs = model.needsYou
+        let needs = needsRows()
         let activity = model.activity
         let needsText = needsSummary(model.badgeCount)
         let failed = model.failedChats
@@ -341,11 +451,7 @@ private struct CompanionSummary: View {
                         Spacer(minLength: 0)
                     }
                     if expanded == .needs && !needs.isEmpty {
-                        list(needs.map { item in
-                            SummaryRow(id: item.id, color: VerdeTheme.warning, title: item.title,
-                                       detail: item.workspaceLabel ?? item.reason, label: item.reason,
-                                       route: .thread(workspace: item.workspaceID, thread: item.threadID))
-                        })
+                        list(needs)
                     } else if expanded == .failed && !failed.isEmpty {
                         list(failed.map { item in
                             SummaryRow(id: item.id, color: VerdeTheme.danger, title: item.title,
@@ -397,7 +503,9 @@ private struct CompanionSummary: View {
         ScrollView {
             LazyVStack(spacing: 0) {
                 ForEach(rows) { row in
-                    Button { open(row.route) } label: {
+                    Button {
+                        if let host = row.host, let openOnDevice { openOnDevice(HostRoute(host: host, route: row.route)) } else { open(row.route) }
+                    } label: {
                         HStack(spacing: 8) {
                             Circle().fill(row.color).frame(width: 6, height: 6)
                             Text(row.title).font(VerdeTheme.ui(14)).lineLimit(1).truncationMode(.tail)
@@ -426,6 +534,8 @@ private struct SummaryRow: Identifiable {
     let detail: String
     let label: String
     let route: BrowseRoute
+    /// The owning device when the row comes from another device's list.
+    var host: String? = nil
 }
 
 func crewColor(_ attention: CrewAttention) -> Color {
@@ -538,6 +648,8 @@ struct CompanionConversation: View {
     let onHosts: () -> Void
     /// The composer's brain label opens Settings → Brain.
     let openBrain: () -> Void
+    /// Keeps the model (and the unsaved draft) and the reading position across sheet and pane.
+    var surface: CompanionSurfaceState? = nil
     /// Reports the brain's resolved name so settings and Conversations use the same one.
     var brainResolved: (String?) -> Void = { _ in }
     /// R3: the composer's model, effort or speed changed; the companion's brain follows.
@@ -551,6 +663,7 @@ struct CompanionConversation: View {
                 TranscriptBody(model: model, browse: browse, onHosts: onHosts, compactComposer: composer(model))
                     .environment(\.compactChat, true)
                     .environment(\.companionSpeaker, name)
+                    .environment(\.transcriptScrollMemory, surface?.scroll)
                     .overlay(alignment: .top) {
                         if let thread = model.thread, thread.rows.isEmpty, !thread.page.loading, thread.error == nil {
                             SuggestionList(enabled: true) { model.input.ask($0) }.padding(14)
@@ -568,10 +681,15 @@ struct CompanionConversation: View {
         }
         .onAppear {
             if model == nil || model?.closed == true {
-                let next = TranscriptModel(browse: browse, workspaceID: workspaceID, threadID: threadID)
-                model = next
-                next.start()
+                if let surface {
+                    model = surface.conversation(browse: browse, workspace: workspaceID, thread: threadID)
+                } else {
+                    let next = TranscriptModel(browse: browse, workspaceID: workspaceID, threadID: threadID)
+                    model = next
+                    next.start()
+                }
             }
+            if let model { surface?.show(model) }
             model?.setVisible(true)
             if let prompt = pendingPrompt {
                 pendingPrompt = nil
@@ -580,6 +698,8 @@ struct CompanionConversation: View {
             takeVoicePrompt()
         }
         .onDisappear {
+            // The sheet and the pane share the model: only the last one to go hides it.
+            if let model, let surface, !surface.hide(model) { return }
             model?.setVisible(false)
             // Leaving the companion stops listening and speaking; a mic notice ("No microphone
             // is available.") goes with the sheet (I6-4).
@@ -670,7 +790,6 @@ struct CompanionSettings: View {
     @State private var appearanceSheet = false
     @State private var creating = false
     @State private var deleting: CompanionRow?
-    @AppStorage(CompanionBubbleStore.hiddenKey) private var bubbleHidden = false
     @AppStorage(CompanionLookPrefs.matchThemeKey) private var matchTheme = true
 
     init(model: CompanionModel, browse: BrowseModel, startAtBrain: Bool = false, focusLiveVoice: Bool = false) {
@@ -774,9 +893,6 @@ struct CompanionSettings: View {
             CompanionVoiceSettings()
             LiveVoiceSettings(browse: browse, highlighted: liveHighlight).id(liveVoiceAnchor)
             companionList
-            Section {
-                Toggle("Show the floating bubble", isOn: Binding(get: { !bubbleHidden }, set: { bubbleHidden = !$0 }))
-            } footer: { Text("Long-press the bubble to hide it; turn it back on here or in Settings.") }
         }
         // S32 / I14-6: sentence-case headers in sheets too (the root setting stops at a sheet).
         .headerProminence(.increased)

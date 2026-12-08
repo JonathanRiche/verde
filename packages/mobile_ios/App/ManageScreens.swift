@@ -66,7 +66,7 @@ struct HistoryScreen: View {
                     ForEach(sections[index].1, id: \.thread_id) { thread in
                         let subtitle = historySubtitle(withLiveActivity(thread, live), workspace: labels[thread.workspace_id], now: now)
                         let unread = coreChatState(thread.state) == .unread
-                        NavigationLink(value: BrowseRoute.thread(workspace: thread.workspace_id, thread: thread.thread_id)) {
+                        RouteLink(value: BrowseRoute.thread(workspace: thread.workspace_id, thread: thread.thread_id)) {
                             HStack(alignment: .top, spacing: 12) {
                                 ProviderGlyph(provider: thread.provider).padding(.top, 2)
                                 VStack(alignment: .leading, spacing: 2) {
@@ -133,7 +133,8 @@ struct NewChatScreen: View {
     let manage: ManageModel
     let initialWorkspace: String?
     @State private var workspace = ""
-    @Environment(\.openRoute) private var openRoute
+    /// The new chat replaces this form, so Back returns to where New chat was opened from.
+    @Environment(\.replaceRoute) private var replaceRoute
     var body: some View {
         let workspaces = listedWorkspaces(browse.state.workspaces?.items ?? []).filter(\.open)
         let chat = manage.view?.new_chat
@@ -164,7 +165,7 @@ struct NewChatScreen: View {
                 Button {
                     Task {
                         if let job = await manage.createThread(workspace), let thread = job.thread_id {
-                            openRoute(.thread(workspace: job.workspace_id ?? workspace, thread: thread))
+                            replaceRoute(.thread(workspace: job.workspace_id ?? workspace, thread: thread))
                         }
                     }
                 } label: {
@@ -264,7 +265,8 @@ struct AddWorkspaceScreen: View {
     let manage: ManageModel
     @State private var path = ""
     @State private var label = ""
-    @Environment(\.openRoute) private var openRoute
+    /// The new workspace replaces this form, so Back doesn't reopen it.
+    @Environment(\.replaceRoute) private var replaceRoute
     var body: some View {
         let problem = workspacePathProblem(path)
         Form {
@@ -282,7 +284,7 @@ struct AddWorkspaceScreen: View {
             Section {
                 Button {
                     Task {
-                        if let job = await manage.createWorkspace(path: path, label: label), let id = job.workspace_id { openRoute(.workspace(id)) }
+                        if let job = await manage.createWorkspace(path: path, label: label), let id = job.workspace_id { replaceRoute(.workspace(id)) }
                     }
                 } label: {
                     if manage.busy { ProgressView().tint(VerdeTheme.onAccent) } else { Text("Add workspace") }
@@ -368,8 +370,8 @@ struct WorkspaceActions: View {
         // it, and several rows presenting one sheet at once present nothing.
         Section {
             ManageNotice(model: manage)
-            NavigationLink("New chat", value: BrowseRoute.newChat(workspace.workspace_id)).disabled(manage.view?.can_create_threads != true)
-            NavigationLink("History", value: BrowseRoute.history)
+            RouteLink("New chat", value: BrowseRoute.newChat(workspace.workspace_id)).disabled(manage.view?.can_create_threads != true)
+            RouteLink("History", value: BrowseRoute.history)
             Button("Rename workspace") { label = workspace.label; rename = true }.disabled(manage.view?.can_manage_workspaces != true)
                 .alert("Rename workspace", isPresented: $rename) {
                     TextField("Name", text: $label)

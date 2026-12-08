@@ -1,0 +1,1021 @@
+import SwiftUI
+import UIKit
+
+/*
+ * The one chat list (mobile navigation v2). It replaces Home, Workspaces, the workspace screen's
+ * chat list and the old drawer. With two or more paired devices it shows All connected devices by
+ * default: each device's own projection (the workspaces it lets this phone see, its chat summaries
+ * and its "needs you" set) read through that device's own core handle, merged here for display
+ * only. Rows keep (device, workspace, thread) identity and are never deduplicated across devices.
+ * Each device loads, fails and refreshes on its own; nothing list-wide waits for a slow one.
+ * The merge rules are pure and unit tested; the view below only draws them.
+ */
+
+// MARK: - Routes
+
+/// A route on the device that owns it. The content stack holds these, so a chat, its Changes,
+/// Files, terminals and composer always talk to their own host's core, whatever the filter says.
+struct HostRoute: Hashable {
+    let host: String
+    let route: BrowseRoute
+}
+
+// MARK: - Filter
+
+/// A workspace on one device. Same-named workspaces on two devices are two different refs.
+struct WorkspaceRef: Hashable {
+    let host: String
+    let workspace: String
+}
+
+/// The list's device and workspace filter; nil means All. Never navigation: Back never changes it.
+struct ChatListFilter: Equatable {
+    var device: String?
+    var workspace: WorkspaceRef?
+
+    /// Persisted as three strings (empty = All) in `AppStorage`.
+    init(device: String? = nil, workspace: WorkspaceRef? = nil) {
+        self.device = device
+        self.workspace = workspace
+    }
+
+    init(stored device: String, workspaceHost: String, workspaceID: String) {
+        self.device = device.isEmpty ? nil : device
+        workspace = workspaceHost.isEmpty || workspaceID.isEmpty ? nil : WorkspaceRef(host: workspaceHost, workspace: workspaceID)
+    }
+}
+
+/// The filter the list actually applies. With one paired device there is nothing to filter by
+/// device. A device (or a workspace's device) that is no longer paired resets to All.
+func effectiveChatListFilter(_ stored: ChatListFilter, paired: [String]) -> ChatListFilter {
+    var filter = stored
+    if paired.count <= 1 { filter.device = nil }
+    if let device = filter.device, !paired.contains(device) { filter.device = nil }
+    if let scope = filter.workspace {
+        if !paired.contains(scope.host) { filter.workspace = nil }
+        else if let device = filter.device, device != scope.host { filter.workspace = nil }
+    }
+    return filter
+}
+
+// MARK: - Devices
+
+/// One paired device's input to the merged list: its own projection, live or cached.
+struct DeviceSlice {
+    let id: String
+    /// The host's name on this phone ("SLS"). People see hosts as devices.
+    let label: String
+    /// Catalog position; picks the device's colour mark.
+    let index: Int
+    let state: BrowseState
+    /// The device's companion chats, kept out of the list.
+    var hidden: Set<String> = []
+}
+
+/// How one device is doing, for its own slim status line. No status ever empties another device.
+enum DeviceStatus: Equatable {
+    case online
+    /// Its cached rows are shown while the live projection arrives ("Updating SLS…").
+    case updating
+    /// Nothing cached yet: placeholder rows in its place ("Loading SLS…").
+    case loading
+    /// The core raised `connection_notice` for a short outage: the quiet capsule, rows unchanged.
+    case reconnecting
+    /// Unreachable, offline or failed: its cached rows dimmed and tagged, with Retry.
+    case offline
+    /// Needs the user (pair again, review identity, update) before it can list anything new.
+    case needsAttention(String)
+    /// Not paired, signed out or signing out: not part of the list.
+    case unpaired
+}
+
+/// A device's status from its own browse state, using the same connection rules as the
+/// single-host screens (`browseBanner`): nothing until `connection_notice`, then the slim capsule;
+/// red only for a lasting loss, offline or a failure.
+func deviceStatus(_ state: BrowseState) -> DeviceStatus {
+    if state.fatal || state.row?.fatal == true { return .offline }
+    guard let host = state.host, host.auth_state != "loading" else { return hasContent(state) ? .updating : .loading }
+    if needsPairing(state) || host.auth_state == "signing_out" { return .unpaired }
+    if host.auth_state == "repair_required" { return .needsAttention("pair again") }
+    if host.trust_proposal != nil { return .needsAttention("review its identity") }
+    if host.update_required { return .needsAttention("update required") }
+    if !state.networkAvailable || host.phase == "failed" { return .offline }
+    if host.connection_notice && host.connection != "ready" {
+        return ["failed", "reconnecting", "offline"].contains(host.connection) ? .offline : .reconnecting
+    }
+    if !hasContent(state) { return .loading }
+    if state.savedAtMs != nil { return .updating }
+    return .online
+}
+
+/// The devices that count as paired for the device filter (in catalog order). A device whose
+/// state is still loading counts, so the chip doesn't flicker at launch.
+func pairedDeviceIDs(_ slices: [DeviceSlice]) -> [String] {
+    slices.filter { deviceStatus($0.state) != .unpaired }.map(\.id)
+}
+
+/// Every saved device's own projection, in catalog order, read through its per-device model.
+@MainActor
+func deviceSlices(_ browse: BrowseModel) -> [DeviceSlice] {
+    var result: [DeviceSlice] = []
+    for (index, row) in browse.hosts.rows.enumerated() {
+        let model = browse.pinned(row.saved.id)
+        result.append(DeviceSlice(id: row.saved.id, label: row.saved.label, index: index, state: model.state, hidden: model.companionThreads))
+    }
+    return result
+}
+
+/// The companion's "Needs you" across every paired device: each device's own waits (not its
+/// failures, which have their own pill), merged by recency like the chat list and never deduped.
+/// Each row keeps its owning device, so it opens there.
+func companionNeedsAcross(_ slices: [DeviceSlice]) -> [ChatListEntry] {
+    mergeChatList(slices, filter: ChatListFilter(), recentLimit: 0).needs.filter { coreChatState($0.thread.state) == .needs_you }
+}
+
+/// The device's status as its menu row reads it.
+func deviceStatusLabel(_ status: DeviceStatus) -> String {
+    switch status {
+    case .online: return "Online"
+    case .updating: return "Updating"
+    case .loading: return "Loading"
+    case .reconnecting: return "Reconnecting"
+    case .offline: return "Offline · showing cached"
+    case .needsAttention(let text): return text.prefix(1).uppercased() + text.dropFirst()
+    case .unpaired: return "Not paired"
+    }
+}
+
+/// A fixed colour per catalog position, so a device keeps its mark across launches.
+func deviceColor(_ index: Int) -> Color {
+    let palette: [UInt32] = [0x5FA8E0, 0xE0904F, 0x9F7AEA, 0x4FBF9F, 0xE06A9A, 0xC9B03C, 0x6A8CE0, 0x8FBF4F]
+    return Color(hex: palette[((index % palette.count) + palette.count) % palette.count])
+}
+
+// MARK: - Merged rows
+
+struct ChatListID: Hashable {
+    let host: String
+    let workspace: String
+    let thread: String
+}
+
+/// One chat row: its owning device, workspace and thread, never merged with another device's.
+struct ChatListEntry: Identifiable {
+    let host: String
+    let deviceLabel: String
+    let deviceIndex: Int
+    let thread: ThreadSummary
+    let workspaceLabel: String
+    /// A running turn's start, for its elapsed time.
+    var startedAt: Int64? = nil
+    /// The device is offline: the row is cached, dimmed and tagged.
+    var offline = false
+    var id: ChatListID { ChatListID(host: host, workspace: thread.workspace_id, thread: thread.thread_id) }
+    var route: HostRoute { HostRoute(host: host, route: .thread(workspace: thread.workspace_id, thread: thread.thread_id)) }
+}
+
+/// A terminal row (running terminals on the merged list; every terminal in a workspace scope).
+struct ChatListTerminal: Identifiable {
+    let host: String
+    let deviceLabel: String
+    let deviceIndex: Int
+    let pane: Pane
+    let workspaceLabel: String
+    var offline = false
+    var id: String { host + "/" + pane.workspace_id + "/" + (pane.terminal_id ?? pane.id) }
+    var route: HostRoute? {
+        guard let terminal = pane.terminal_id else { return nil }
+        return HostRoute(host: host, route: .terminal(workspace: pane.workspace_id, terminal: terminal))
+    }
+}
+
+struct MergedChatList {
+    var needs: [ChatListEntry] = []
+    var running: [ChatListEntry] = []
+    /// "Recent" on the merged list; "Chats" in a workspace scope.
+    var recent: [ChatListEntry] = []
+    /// Archived chats, in a workspace scope only.
+    var archived: [ChatListEntry] = []
+    /// Running terminals (merged list) or all of the workspace's terminals (scope).
+    var terminals: [ChatListTerminal] = []
+    var isEmpty: Bool { needs.isEmpty && running.isEmpty && recent.isEmpty && terminals.isEmpty }
+}
+
+/// The core's live state per thread in one workspace (C11), from the device's attention set.
+func attentionStates(_ attention: AttentionView?, workspace: String) -> [String: AttentionChatState] {
+    guard let attention else { return [:] }
+    var states: [String: AttentionChatState] = [:]
+    for chat in attention.recent where chat.workspace_id == workspace { states[chat.thread_id] = chat.state }
+    for chat in attention.running where chat.workspace_id == workspace { states[chat.thread_id] = .running }
+    for chat in attention.failed where chat.workspace_id == workspace { states[chat.thread_id] = .failed }
+    for need in attention.needs where need.workspace_id == workspace { states[need.thread_id] = .needs_you }
+    return states
+}
+
+/// Merges each visible device's own sections. Needs you, Running and Recent merge by recency,
+/// ties keeping catalog (device) order; Recent is capped on the merged list only. A device's rows
+/// come only from its own slice, so a late or slow response can never touch another device's rows.
+func mergeChatList(_ slices: [DeviceSlice], filter: ChatListFilter, recentLimit: Int, query: String = "") -> MergedChatList {
+    var out = MergedChatList()
+    for slice in slices {
+        if let device = filter.device, device != slice.id { continue }
+        if let scope = filter.workspace, scope.host != slice.id { continue }
+        let status = deviceStatus(slice.state)
+        if status == .unpaired { continue }
+        let offline = status == .offline
+        let all = listedWorkspaces(slice.state.workspaces?.items ?? [])
+        var labels: [String: String] = [:]
+        for workspace in all { labels[workspace.workspace_id] = workspaceDisplayLabel(workspace, among: all) }
+        let panes = visiblePanes(slice.state.home?.items ?? [], hidden: slice.hidden)
+        func entry(_ thread: ThreadSummary, running: Bool = false) -> ChatListEntry {
+            let started = running ? panes.first(where: { $0.thread_id == thread.thread_id })?.started_at_ms : nil
+            return ChatListEntry(host: slice.id, deviceLabel: slice.label, deviceIndex: slice.index, thread: thread,
+                                 workspaceLabel: labels[thread.workspace_id] ?? thread.workspace_id, startedAt: started, offline: offline)
+        }
+        func terminal(_ pane: Pane) -> ChatListTerminal {
+            ChatListTerminal(host: slice.id, deviceLabel: slice.label, deviceIndex: slice.index, pane: pane,
+                             workspaceLabel: labels[pane.workspace_id] ?? pane.workspace_id, offline: offline)
+        }
+        func bucket(_ thread: ThreadSummary) {
+            switch coreChatState(thread.state) {
+            case .needs_you, .failed: out.needs.append(entry(thread))
+            case .running: out.running.append(entry(thread, running: true))
+            case .unread, .idle: out.recent.append(entry(thread))
+            }
+        }
+        if let scope = filter.workspace {
+            guard let workspace = all.first(where: { $0.workspace_id == scope.workspace }) else { continue }
+            let live = attentionStates(slice.state.attention, workspace: workspace.workspace_id)
+            for thread in workspaceThreads(workspace, hidden: slice.hidden) where listed(thread) {
+                var current = thread
+                if let state = live[thread.thread_id] { current.state = state.rawValue }
+                if current.archived { out.archived.append(entry(current)) } else { bucket(current) }
+            }
+            for pane in visiblePanes(workspace.panes, hidden: slice.hidden) where pane.kind == "terminal" && pane.terminal_id != nil {
+                out.terminals.append(terminal(pane))
+            }
+        } else {
+            if slice.state.attention != nil {
+                let sections = homeSections(slice.state, limit: 500, hidden: slice.hidden)
+                out.needs += sections.needs.map { entry($0) }
+                out.running += sections.running.map { entry($0, running: true) }
+                out.recent += sections.recent.map { entry($0) }
+            } else {
+                // A cached projection has no attention set: the catalog's own chat states (C11).
+                for thread in all.filter(\.open).flatMap(\.threads)
+                    where !thread.archived && listed(thread) && !slice.hidden.contains(thread.thread_id) { bucket(thread) }
+            }
+            for pane in panes where pane.kind == "terminal" && pane.terminal_id != nil && pane.can_stop {
+                out.terminals.append(terminal(pane))
+            }
+        }
+    }
+    let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    func keep(_ entry: ChatListEntry) -> Bool {
+        needle.isEmpty || entry.thread.title.localizedCaseInsensitiveContains(needle)
+            || entry.workspaceLabel.localizedCaseInsensitiveContains(needle) || entry.deviceLabel.localizedCaseInsensitiveContains(needle)
+    }
+    out.needs = byRecency(out.needs.filter(keep))
+    out.running = byRecency(out.running.filter(keep))
+    out.archived = byRecency(out.archived.filter(keep))
+    let recent = byRecency(out.recent.filter(keep))
+    out.recent = filter.workspace == nil ? Array(recent.prefix(max(0, recentLimit))) : recent
+    out.terminals = out.terminals.filter { needle.isEmpty || $0.pane.title.localizedCaseInsensitiveContains(needle) }
+    return out
+}
+
+/// Newest activity first; untimed rows keep their place after the timed ones (stable).
+private func byRecency(_ entries: [ChatListEntry]) -> [ChatListEntry] {
+    entries.enumerated().sorted { a, b in
+        let l = a.element.thread.last_activity_at_ms ?? .min, r = b.element.thread.last_activity_at_ms ?? .min
+        return l != r ? l > r : a.offset < b.offset
+    }.map(\.element)
+}
+
+/// "verde · SLS · 5 min ago": the workspace is dropped inside a workspace scope and the device
+/// when the list shows one device only.
+func chatListSubtitle(workspace: String?, device: String?, state: String?, time: String?, offline: Bool) -> String {
+    rowSubtitle([workspace, device, state, time, offline ? "offline" : nil]) ?? ""
+}
+
+// MARK: - Workspace menu
+
+struct WorkspaceChoice: Identifiable {
+    let ref: WorkspaceRef
+    let label: String
+    let needs: Int
+    let open: Bool
+    var id: WorkspaceRef { ref }
+}
+
+/// One device's group in the workspace menu.
+struct DeviceWorkspaces: Identifiable {
+    let id: String
+    let label: String
+    let status: DeviceStatus
+    let open: [WorkspaceChoice]
+    let closed: [WorkspaceChoice]
+}
+
+/// Workspaces grouped under each visible device (only the filtered one when filtering), in the
+/// core's recency order, with each workspace's needs-you count.
+func workspaceMenuGroups(_ slices: [DeviceSlice], device: String?) -> [DeviceWorkspaces] {
+    slices.compactMap { slice in
+        if let device, device != slice.id { return nil }
+        let status = deviceStatus(slice.state)
+        if status == .unpaired { return nil }
+        let all = listedWorkspaces(slice.state.workspaces?.items ?? [])
+        let ordered = switcherWorkspaces(all)
+        func choice(_ workspace: Workspace) -> WorkspaceChoice {
+            let needs: Int
+            if let attention = slice.state.attention {
+                needs = Set(attention.needs.filter { $0.workspace_id == workspace.workspace_id && !slice.hidden.contains($0.thread_id) }.map(\.thread_id)).count
+            } else {
+                needs = workspace.threads.filter { coreChatState($0.state) == .needs_you && !slice.hidden.contains($0.thread_id) }.count
+            }
+            return WorkspaceChoice(ref: WorkspaceRef(host: slice.id, workspace: workspace.workspace_id),
+                                   label: workspaceDisplayLabel(workspace, among: all), needs: needs, open: workspace.open)
+        }
+        return DeviceWorkspaces(id: slice.id, label: slice.label, status: status,
+                                open: ordered.filter(\.open).map(choice), closed: ordered.filter { !$0.open }.map(choice))
+    }
+}
+
+/// The workspace chip: "All workspaces", or the workspace with its device when the list spans
+/// several ("verde · SLS"), so same-named workspaces are never confused.
+func workspaceChipLabel(_ filter: ChatListFilter, slices: [DeviceSlice], multiDevice: Bool) -> String {
+    guard let scope = filter.workspace, let slice = slices.first(where: { $0.id == scope.host }) else { return "All workspaces" }
+    let all = listedWorkspaces(slice.state.workspaces?.items ?? [])
+    let name = all.first { $0.workspace_id == scope.workspace }.map { workspaceDisplayLabel($0, among: all) } ?? "Workspace"
+    return multiDevice && filter.device == nil ? name + " · " + slice.label : name
+}
+
+/// "verde · SLS" for a chat header: the chat's workspace and the device that owns it.
+func chatPlaceLabel(workspace: String?, device: String?) -> String? { rowSubtitle([workspace, device]) }
+
+// MARK: - View
+
+struct ChatListActions {
+    var open: (HostRoute) -> Void
+    var settings: () -> Void
+    var manageDevices: () -> Void
+    var pair: () -> Void
+    /// Hides the list column (700 points and up); nil when the list is the stack's root.
+    var hideList: (() -> Void)? = nil
+}
+
+/// What a device choice is for when the list spans several devices.
+private enum DevicePurpose: Identifiable {
+    case newChat, newWorkspace, history, newTerminal
+    var id: Int {
+        switch self {
+        case .newChat: return 0
+        case .newWorkspace: return 1
+        case .history: return 2
+        case .newTerminal: return 3
+        }
+    }
+    var title: String {
+        switch self {
+        case .newChat: return "New chat on which device?"
+        case .newWorkspace: return "New workspace on which device?"
+        case .history: return "Whose chats?"
+        case .newTerminal: return "New terminal on which device?"
+        }
+    }
+}
+
+/// The one chat list, with its context header. The same view is the stack's root under 700
+/// points and the list column beside the content from 700.
+struct ChatListView: View {
+    let browse: BrowseModel
+    @Binding var filter: ChatListFilter
+    @Binding var query: String
+    @Binding var searching: Bool
+    /// The route on screen beside the list (highlighted when the list is a column).
+    let selected: HostRoute?
+    let actions: ChatListActions
+    @Environment(\.adaptive) private var adaptive
+    @Environment(\.companionEntry) private var companionEntry
+    @Environment(\.companionLauncher) private var launcher
+    @State private var devicePurpose: DevicePurpose?
+    @State private var showArchived = false
+    @FocusState private var searchFocused: Bool
+
+    private var slices: [DeviceSlice] { deviceSlices(browse) }
+
+    var body: some View {
+        let slices = self.slices
+        let paired = pairedDeviceIDs(slices)
+        let current = effectiveChatListFilter(filter, paired: paired)
+        let multi = paired.count > 1
+        let visible = slices.filter { paired.contains($0.id) && (current.device == nil || current.device == $0.id) }
+        let merged = mergeChatList(slices, filter: current, recentLimit: adaptive.tier.wide ? 12 : 10, query: searching ? query : "")
+        VStack(spacing: 0) {
+            header(slices: slices, paired: paired, current: current, multi: multi)
+            statusLines(visible)
+            if searching { searchField }
+            if let scope = current.workspace, let slice = slices.first(where: { $0.id == scope.host }) {
+                scopeShortcuts(scope, slice: slice)
+            }
+            TimelineView(.periodic(from: .now, by: relativeTimeRefresh)) { context in
+                let now = Int64(context.date.timeIntervalSince1970 * 1000)
+                list(merged, visible: visible, current: current, multi: multi, now: now, paired: paired)
+            }
+            newChatBar(current: current, slices: slices, paired: paired, multi: multi)
+        }
+        .background(VerdeTheme.background)
+        .overlay(alignment: .top) { reconnectCapsule(visible) }
+        .confirmationDialog(devicePurpose?.title ?? "", isPresented: Binding(get: { devicePurpose != nil }, set: { if !$0 { devicePurpose = nil } }),
+                            titleVisibility: .visible, presenting: devicePurpose) { purpose in
+            ForEach(slices.filter { paired.contains($0.id) }, id: \.id) { slice in
+                Button(slice.label) { perform(purpose, host: slice.id, slices: slices) }
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+        .onChange(of: current.workspace) { _, _ in showArchived = false }
+    }
+
+    // MARK: Header
+
+    private func header(slices: [DeviceSlice], paired: [String], current: ChatListFilter, multi: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: actions.hideList == nil ? 6 : 0) {
+                if multi { deviceMenu(slices: slices, paired: paired, current: current).layoutPriority(1) }
+                else { VerdeWordmark() }
+                Spacer(minLength: 4)
+                Button {
+                    searching.toggle()
+                    if searching { searchFocused = true } else { query = "" }
+                } label: {
+                    Image(systemName: "magnifyingglass").frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .hoverEffect()
+                .accessibilityLabel(searching ? "Close search" : "Search chats")
+                .accessibilityIdentifier("chat-list-search")
+                companionButton
+                moreMenu(slices: slices, paired: paired, current: current, multi: multi)
+            }
+            // The column's hide button sits on the second row, so the device chip keeps its name
+            // beside search, the avatar and ⋯ in a 300-point column.
+            HStack(spacing: 6) {
+                workspaceMenu(slices: slices, current: current, multi: multi)
+                Spacer(minLength: 4)
+                if let hide = actions.hideList {
+                    Button(action: hide) { Image(systemName: "sidebar.left").frame(width: 44, height: 44).contentShape(Rectangle()) }
+                        .buttonStyle(.plain)
+                        .hoverEffect()
+                        .accessibilityLabel("Hide chat list")
+                        .accessibilityIdentifier("sidebar-hide")
+                        .keyboardShortcut(KeyboardShortcut("\\", modifiers: .command))
+                }
+            }
+        }
+        .padding(.horizontal, 12).padding(.top, 4).padding(.bottom, 6)
+        .foregroundStyle(VerdeTheme.text)
+    }
+
+    /// The single companion entry: the avatar (or a way to meet the first companion).
+    @ViewBuilder private var companionButton: some View {
+        if companionEntry?.model.face != nil {
+            CompanionHeaderButton(inList: true)
+        } else if let launcher, launcher.model.available {
+            Button(action: launcher.open) {
+                Image(systemName: "person.crop.circle.badge.plus").frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .hoverEffect()
+            .accessibilityLabel("Companion")
+            .accessibilityIdentifier("chat-list-companion")
+        }
+    }
+
+    private func chip<ChipLabel: View>(_ accessibility: String, @ViewBuilder label: () -> ChipLabel) -> some View {
+        HStack(spacing: 6) {
+            label()
+            Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(VerdeTheme.muted)
+        }
+        .font(VerdeTheme.ui(13, bold: true))
+        .lineLimit(1)
+        .padding(.horizontal, 10)
+        .frame(minHeight: 32)
+        .background(VerdeTheme.panel, in: Capsule())
+        .overlay(Capsule().stroke(VerdeTheme.border))
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
+        .accessibilityLabel(accessibility)
+    }
+
+    private func deviceMenu(slices: [DeviceSlice], paired: [String], current: ChatListFilter) -> some View {
+        let chosen = slices.first { $0.id == current.device }
+        return Menu {
+            Button { filter.device = nil } label: {
+                if current.device == nil { Label("All connected devices", systemImage: "checkmark") } else { Text("All connected devices") }
+            }
+            Section {
+                ForEach(slices.filter { paired.contains($0.id) }, id: \.id) { slice in
+                    let status = deviceStatusLabel(deviceStatus(slice.state))
+                    Button {
+                        filter.device = slice.id
+                        if let scope = filter.workspace, scope.host != slice.id { filter.workspace = nil }
+                    } label: {
+                        if current.device == slice.id {
+                            Label { Text(slice.label); Text(status) } icon: { Image(systemName: "checkmark") }
+                        } else {
+                            Text(slice.label); Text(status)
+                        }
+                    }
+                }
+            }
+            Section {
+                Button(action: actions.pair) { Label("Pair a device…", systemImage: "plus") }
+                    .disabled(browse.hosts.rows.count >= HostsModel.maxHosts)
+                Button(action: actions.manageDevices) { Label("Manage devices…", systemImage: "desktopcomputer") }
+            }
+        } label: {
+            chip("Device filter: " + (chosen?.label ?? "All devices")) {
+                if let chosen {
+                    RoundedRectangle(cornerRadius: 2).fill(deviceColor(chosen.index)).frame(width: 8, height: 8)
+                } else if actions.hideList == nil {
+                    // In the 300-point column the name needs the room more than the icon.
+                    Image(systemName: "square.on.square").font(.system(size: 12))
+                }
+                Text(chosen?.label ?? "All devices").fixedSize(horizontal: chosen == nil, vertical: false)
+            }
+        }
+        .hoverEffect()
+        .accessibilityIdentifier("device-chip")
+    }
+
+    private func workspaceMenu(slices: [DeviceSlice], current: ChatListFilter, multi: Bool) -> some View {
+        let groups = workspaceMenuGroups(slices, device: current.device)
+        let closed = groups.filter { !$0.closed.isEmpty }
+        return Menu {
+            Button { filter.workspace = nil } label: {
+                if current.workspace == nil { Label("All workspaces", systemImage: "checkmark") } else { Text("All workspaces") }
+            }
+            ForEach(groups) { group in
+                Section(multi ? group.label + (group.status == .online ? "" : " · " + deviceStatusLabel(group.status)) : "Workspaces") {
+                    ForEach(group.open) { item in workspaceButton(item, current: current) }
+                }
+            }
+            if !closed.isEmpty {
+                Menu {
+                    ForEach(closed) { group in
+                        Section(multi ? group.label : "Closed") {
+                            ForEach(group.closed) { item in
+                                Button { reopen(item.ref) } label: { Text(item.label) }
+                            }
+                        }
+                    }
+                } label: { Label("Closed workspaces", systemImage: "archivebox") }
+            }
+            Button { chooseDevice(.newWorkspace, current: current, slices: slices) } label: {
+                Label("New workspace…", systemImage: "folder.badge.plus")
+            }
+        } label: {
+            chip("Workspace filter: " + workspaceChipLabel(current, slices: slices, multiDevice: multi)) {
+                Image(systemName: "square.grid.2x2").font(.system(size: 12))
+                Text(workspaceChipLabel(current, slices: slices, multiDevice: multi))
+            }
+        }
+        .hoverEffect()
+        .accessibilityIdentifier("workspace-chip")
+    }
+
+    private func workspaceButton(_ item: WorkspaceChoice, current: ChatListFilter) -> some View {
+        let count = item.needs > 0 ? needsYouCount(item.needs) : ""
+        return Button { filter.workspace = item.ref } label: {
+            if current.workspace == item.ref {
+                Label { Text(item.label); Text(count) } icon: { Image(systemName: "checkmark") }
+            } else {
+                Text(item.label); Text(count)
+            }
+        }
+    }
+
+    private func moreMenu(slices: [DeviceSlice], paired: [String], current: ChatListFilter, multi: Bool) -> some View {
+        Menu {
+            Button { chooseDevice(.history, current: current, slices: slices) } label: { Label("All chats", systemImage: "clock") }
+            Button { chooseDevice(.newTerminal, current: current, slices: slices) } label: { Label("New terminal", systemImage: "terminal") }
+            if !multi {
+                // One paired device hides the device chip; pairing stays one menu away.
+                Button(action: actions.pair) { Label("Pair a device…", systemImage: "plus") }
+                    .disabled(browse.hosts.rows.count >= HostsModel.maxHosts)
+                Button(action: actions.manageDevices) { Label("Devices…", systemImage: "desktopcomputer") }
+            }
+            Button(action: actions.settings) { Label("Settings", systemImage: "gearshape") }
+        } label: {
+            Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(Rectangle())
+        }
+        .hoverEffect()
+        .accessibilityLabel("More")
+        .accessibilityIdentifier("chat-list-more")
+    }
+
+    // MARK: Device status
+
+    @ViewBuilder private func statusLines(_ visible: [DeviceSlice]) -> some View {
+        ForEach(visible, id: \.id) { slice in
+            let status = deviceStatus(slice.state)
+            switch status {
+            case .updating, .loading:
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.mini)
+                    Text((status == .updating ? "Updating " : "Loading ") + slice.label + "…")
+                    Spacer(minLength: 0)
+                }
+                .font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted)
+                .padding(.horizontal, 16).frame(minHeight: 24)
+                .accessibilityElement(children: .combine)
+            case .offline:
+                HStack(spacing: 8) {
+                    Circle().fill(VerdeTheme.danger).frame(width: 6, height: 6).accessibilityHidden(true)
+                    Text(slice.label + " offline · " + (hasContent(slice.state) ? "showing cached" : "nothing cached")).lineLimit(1)
+                    Spacer(minLength: 0)
+                    Button("Retry") { Task { await browse.pinned(slice.id).refresh() } }
+                        .font(VerdeTheme.ui(12, bold: true)).frame(minHeight: 32).hoverEffect()
+                        .disabled(browse.pinned(slice.id).refreshing)
+                }
+                .font(VerdeTheme.ui(12))
+                .padding(.horizontal, 16).padding(.vertical, 2)
+                .background(VerdeTheme.danger.opacity(0.12))
+                .accessibilityElement(children: .combine)
+                .accessibilityAction(named: "Retry") { Task { await browse.pinned(slice.id).refresh() } }
+            case .needsAttention(let text):
+                HStack(spacing: 8) {
+                    Circle().fill(VerdeTheme.warning).frame(width: 6, height: 6).accessibilityHidden(true)
+                    Text(slice.label + ": " + text).lineLimit(1)
+                    Spacer(minLength: 0)
+                    Button("Fix", action: actions.manageDevices).font(VerdeTheme.ui(12, bold: true)).frame(minHeight: 32).hoverEffect()
+                }
+                .font(VerdeTheme.ui(12))
+                .padding(.horizontal, 16).padding(.vertical, 2)
+                .background(VerdeTheme.danger.opacity(0.12))
+                .accessibilityElement(children: .combine)
+            case .online, .reconnecting, .unpaired:
+                EmptyView()
+            }
+        }
+    }
+
+    /// The quiet "Reconnecting…" capsule over the top of the list (never a row), per device.
+    @ViewBuilder private func reconnectCapsule(_ visible: [DeviceSlice]) -> some View {
+        let names = visible.filter { deviceStatus($0.state) == .reconnecting }.map(\.label)
+        if !names.isEmpty {
+            SlimBanner(text: "Reconnecting to " + names.joined(separator: ", ") + "…").padding(.top, 52)
+        }
+    }
+
+    // MARK: Search
+
+    private var searchField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").foregroundStyle(VerdeTheme.subtle).accessibilityHidden(true)
+            TextField("Search chats", text: $query)
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                .submitLabel(.search)
+                .focused($searchFocused)
+                .accessibilityIdentifier("chat-list-search-field")
+            Button {
+                query = ""
+                searching = false
+            } label: {
+                Image(systemName: "xmark.circle.fill").foregroundStyle(VerdeTheme.subtle).frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .hoverEffect()
+            .keyboardShortcut(.cancelAction)
+            .accessibilityLabel("Close search")
+        }
+        .padding(.leading, 12)
+        .frame(minHeight: 44)
+        .background(VerdeTheme.alternate, in: RoundedRectangle(cornerRadius: 10))
+        .padding(.horizontal, 12).padding(.bottom, 6)
+    }
+
+    // MARK: Workspace scope
+
+    private func scopeShortcuts(_ scope: WorkspaceRef, slice: DeviceSlice) -> some View {
+        let workspace = slice.state.workspaces?.items.first { $0.workspace_id == scope.workspace }
+        let terminals = visiblePanes(workspace?.panes ?? [], hidden: slice.hidden).filter { $0.kind == "terminal" && $0.terminal_id != nil }
+        let writable = canWrite(slice.state.host) && workspace?.path.isEmpty == false
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                shortcut("Changes", icon: "plusminus") { actions.open(HostRoute(host: scope.host, route: .changes(scope.workspace))) }
+                shortcut("Files", icon: "folder") { actions.open(HostRoute(host: scope.host, route: .files(scope.workspace))) }
+                Menu {
+                    ForEach(terminals, id: \.id) { pane in
+                        if let id = pane.terminal_id {
+                            Button(pane.title.isEmpty ? "Terminal" : pane.title) {
+                                actions.open(HostRoute(host: scope.host, route: .terminal(workspace: scope.workspace, terminal: id)))
+                            }
+                        }
+                    }
+                    if writable {
+                        Button { actions.open(HostRoute(host: scope.host, route: .newTerminal(workspace: scope.workspace, request: UUID()))) } label: {
+                            Label("New terminal", systemImage: "plus")
+                        }
+                    }
+                    if terminals.isEmpty && !writable { Text("No terminals") }
+                } label: { shortcutLabel("Terminals" + (terminals.isEmpty ? "" : " \(terminals.count)"), icon: "terminal") }
+                .hoverEffect()
+                shortcut("Workspace", icon: "gearshape") { actions.open(HostRoute(host: scope.host, route: .workspace(scope.workspace))) }
+            }
+            .padding(.horizontal, 12)
+        }
+        .padding(.bottom, 4)
+    }
+
+    private func shortcut(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) { shortcutLabel(title, icon: icon) }.buttonStyle(.plain).hoverEffect()
+    }
+
+    private func shortcutLabel(_ title: String, icon: String) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: icon).font(.system(size: 12, weight: .semibold))
+            Text(title).font(VerdeTheme.ui(13))
+        }
+        .foregroundStyle(VerdeTheme.text)
+        .padding(.horizontal, 10).frame(minHeight: 32)
+        .background(VerdeTheme.alternate, in: Capsule())
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
+    }
+
+    // MARK: List
+
+    private func list(_ merged: MergedChatList, visible: [DeviceSlice], current: ChatListFilter, multi: Bool, now: Int64,
+                      paired: [String]) -> some View {
+        let showDevice = multi && current.device == nil
+        let showWorkspace = current.workspace == nil
+        let placeholders = visible.filter { deviceStatus($0.state) == .loading }
+        return List {
+            if paired.isEmpty {
+                Section {
+                    Text(browse.hosts.loading ? "Loading devices…" : "Pair this \(localDeviceModel) with a computer running verde to see its chats.")
+                        .foregroundStyle(VerdeTheme.muted)
+                    if !browse.hosts.loading { Button("Pair a device", action: actions.pair).modifier(PrimaryRow()).accessibilityIdentifier("pairHost") }
+                }
+            }
+            if !merged.needs.isEmpty {
+                TitledSection("Needs you") {
+                    ForEach(merged.needs) { row($0, showWorkspace: showWorkspace, showDevice: showDevice, now: now) }
+                }
+            }
+            if !merged.running.isEmpty || (!merged.terminals.isEmpty && current.workspace == nil) {
+                TitledSection("Running") {
+                    ForEach(merged.running) { row($0, showWorkspace: showWorkspace, showDevice: showDevice, now: now) }
+                    if current.workspace == nil {
+                        ForEach(merged.terminals) { terminalRow($0, showWorkspace: showWorkspace, showDevice: showDevice) }
+                    }
+                }
+            }
+            if !merged.recent.isEmpty {
+                TitledSection(current.workspace == nil ? "Recent" : "Chats") {
+                    ForEach(merged.recent) { row($0, showWorkspace: showWorkspace, showDevice: showDevice, now: now) }
+                }
+            }
+            ForEach(placeholders, id: \.id) { slice in
+                Section {
+                    ForEach(0..<2, id: \.self) { _ in placeholderRow(slice, showDevice: showDevice) }
+                }
+            }
+            if current.workspace != nil && !merged.archived.isEmpty {
+                Section {
+                    Button { showArchived.toggle() } label: {
+                        HStack {
+                            Text("Archived (\(merged.archived.count))").foregroundStyle(VerdeTheme.muted)
+                            Spacer()
+                            Image(systemName: showArchived ? "chevron.down" : "chevron.right").font(.caption).foregroundStyle(VerdeTheme.subtle)
+                        }
+                        .frame(minHeight: 44).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .hoverEffect()
+                    .accessibilityValue(showArchived ? "expanded" : "collapsed")
+                    if showArchived {
+                        ForEach(merged.archived) { row($0, showWorkspace: false, showDevice: false, now: now) }
+                    }
+                }
+            }
+            if !paired.isEmpty && merged.isEmpty && placeholders.isEmpty {
+                Section {
+                    Text(searching && !query.isEmpty ? "No chats match." : current.workspace == nil ? "Nothing is running or waiting on you." : "No chats in this workspace yet.")
+                        .foregroundStyle(VerdeTheme.muted)
+                    if searching && !query.isEmpty {
+                        Button("Search all chat history") { chooseDevice(.history, current: current, slices: visible) }
+                    }
+                }
+            }
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .environment(\.defaultMinListRowHeight, 44)
+        .refreshable { await refresh(visible) }
+    }
+
+    private func row(_ entry: ChatListEntry, showWorkspace: Bool, showDevice: Bool, now: Int64) -> some View {
+        ChatListRow(entry: entry, now: now, showWorkspace: showWorkspace, showDevice: showDevice,
+                    selected: adaptive.tier.docked && selected == entry.route) { actions.open(entry.route) }
+    }
+
+    private func terminalRow(_ terminal: ChatListTerminal, showWorkspace: Bool, showDevice: Bool) -> some View {
+        Button { if let route = terminal.route { actions.open(route) } } label: {
+            HStack(spacing: 12) {
+                if let provider = terminal.pane.provider { ProviderGlyph(provider: provider, size: 20) }
+                else { Image(systemName: "terminal").frame(width: 20).accessibilityHidden(true) }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(terminal.pane.title.isEmpty ? "Terminal" : terminal.pane.title).font(VerdeTheme.ui(16)).lineLimit(2)
+                    HStack(spacing: 5) {
+                        if showDevice { DeviceMark(index: terminal.deviceIndex) }
+                        Text(chatListSubtitle(workspace: showWorkspace ? terminal.workspaceLabel : nil, device: showDevice ? terminal.deviceLabel : nil,
+                                              state: "Terminal · " + paneLabel(terminal.pane), time: nil, offline: terminal.offline))
+                            .font(VerdeTheme.ui(13)).foregroundStyle(VerdeTheme.muted).lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 4)
+                StatusPip(active: terminal.pane.status == "working", attention: terminal.pane.status == "waiting")
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .hoverEffect(.highlight)
+        .opacity(terminal.offline ? 0.55 : 1)
+        .listRowBackground(adaptive.tier.docked && selected == terminal.route ? VerdeTheme.accent.opacity(0.19) : Color.clear)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func placeholderRow(_ slice: DeviceSlice, showDevice: Bool) -> some View {
+        HStack(spacing: 12) {
+            RoundedRectangle(cornerRadius: 4).fill(VerdeTheme.alternate).frame(width: 20, height: 20)
+            VStack(alignment: .leading, spacing: 6) {
+                RoundedRectangle(cornerRadius: 3).fill(VerdeTheme.alternate).frame(width: 180, height: 12)
+                RoundedRectangle(cornerRadius: 3).fill(VerdeTheme.alternate).frame(width: 100, height: 10)
+            }
+            Spacer(minLength: 4)
+            if showDevice {
+                HStack(spacing: 4) {
+                    DeviceMark(index: slice.index)
+                    Text(slice.label).font(VerdeTheme.ui(11)).foregroundStyle(VerdeTheme.muted)
+                }
+            }
+        }
+        .frame(minHeight: 44)
+        .listRowBackground(Color.clear)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Loading \(slice.label)")
+    }
+
+    // MARK: New chat
+
+    private func newChatBar(current: ChatListFilter, slices: [DeviceSlice], paired: [String], multi: Bool) -> some View {
+        let label = current.workspace == nil ? "New chat" : "New chat in " + workspaceChipLabel(current, slices: slices, multiDevice: true)
+        return VStack(spacing: 0) {
+            Divider().overlay(VerdeTheme.border)
+            Button { chooseDevice(.newChat, current: current, slices: slices) } label: {
+                Label(label, systemImage: "square.and.pencil")
+                    .font(VerdeTheme.ui(15, bold: true)).lineLimit(1)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(VerdeTheme.accent)
+            .hoverEffect()
+            .disabled(paired.isEmpty)
+            .keyboardShortcut("n", modifiers: .command)
+            .accessibilityIdentifier("chat-list-new-chat")
+            .padding(.horizontal, 12).padding(.vertical, 4)
+        }
+    }
+
+    // MARK: Actions
+
+    /// Runs `purpose` on the scoped or filtered device, the only paired one, or asks which.
+    private func chooseDevice(_ purpose: DevicePurpose, current: ChatListFilter, slices: [DeviceSlice]) {
+        let paired = pairedDeviceIDs(self.slices)
+        if let scope = current.workspace { perform(purpose, host: scope.host, slices: slices); return }
+        if let device = current.device { perform(purpose, host: device, slices: slices); return }
+        if paired.count == 1, let only = paired.first { perform(purpose, host: only, slices: slices); return }
+        if paired.isEmpty { return }
+        devicePurpose = purpose
+    }
+
+    private func perform(_ purpose: DevicePurpose, host: String, slices: [DeviceSlice]) {
+        devicePurpose = nil
+        let scope = filter.workspace?.host == host ? filter.workspace?.workspace : nil
+        switch purpose {
+        case .newChat: actions.open(HostRoute(host: host, route: .newChat(scope)))
+        case .newWorkspace: actions.open(HostRoute(host: host, route: .addWorkspace))
+        case .history: actions.open(HostRoute(host: host, route: .history))
+        case .newTerminal:
+            let items = browse.pinned(host).state.workspaces?.items ?? []
+            let target = scope ?? mostRecentOpenWorkspace(listedWorkspaces(items))?.workspace_id
+            if let target { actions.open(HostRoute(host: host, route: .newTerminal(workspace: target, request: UUID()))) }
+            else { actions.open(HostRoute(host: host, route: .addWorkspace)) }
+        }
+    }
+
+    /// Reopens a closed workspace on its own device, then scopes the list to it.
+    private func reopen(_ ref: WorkspaceRef) {
+        let model = browse.pinned(ref.host)
+        Task {
+            let manage = ManageModel(browse: model)
+            await manage.start()
+            if await manage.workspace("reopen", id: ref.workspace) != nil { filter.workspace = ref }
+        }
+    }
+
+    private func refresh(_ visible: [DeviceSlice]) async {
+        let models = visible.map { browse.pinned($0.id) }
+        await withTaskGroup(of: Void.self) { group in
+            for model in models { group.addTask { await model.refresh() } }
+        }
+    }
+}
+
+/// A device's colour square beside its name.
+struct DeviceMark: View {
+    let index: Int
+    var body: some View {
+        RoundedRectangle(cornerRadius: 2).fill(deviceColor(index)).frame(width: 7, height: 7).accessibilityHidden(true)
+    }
+}
+
+/// One chat: title, then "workspace · device · state or time" with the device's colour mark.
+private struct ChatListRow: View {
+    let entry: ChatListEntry
+    let now: Int64
+    let showWorkspace: Bool
+    let showDevice: Bool
+    let selected: Bool
+    let open: () -> Void
+
+    var body: some View {
+        let core = coreChatState(entry.thread.state)
+        let state = RowState(core)
+        let stateText: String? = entry.thread.orchestration_subtitle.isEmpty ? core.label(status: entry.thread.status) : entry.thread.orchestration_subtitle
+        // A live state replaces the age (I6-9); a running turn shows its elapsed time.
+        let age: String? = state == nil ? entry.thread.last_activity_at_ms.map { agoLabel($0, now) } : nil
+        let elapsed: String? = core == .running ? entry.startedAt.map { elapsedLabel($0, now) } : nil
+        let detail = chatListSubtitle(workspace: showWorkspace ? entry.workspaceLabel : nil, device: showDevice ? entry.deviceLabel : nil,
+                                      state: stateText, time: elapsed ?? age, offline: entry.offline)
+        Button(action: open) {
+            HStack(spacing: 12) {
+                ProviderGlyph(provider: entry.thread.provider, size: 20)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(entry.thread.title.isEmpty ? "New chat" : entry.thread.title)
+                        .font(VerdeTheme.ui(16).weight(core == .unread ? .semibold : .regular)).lineLimit(2)
+                    HStack(spacing: 5) {
+                        if showDevice { DeviceMark(index: entry.deviceIndex) }
+                        Text(styled(detail, state: state, stateText: stateText)).font(VerdeTheme.ui(13)).foregroundStyle(VerdeTheme.muted).lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 4)
+                if let state {
+                    StatusPip(active: state == .working, attention: state == .attention, failed: state == .failed)
+                }
+            }
+            .padding(.vertical, 2)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .hoverEffect(.highlight)
+        .opacity(entry.offline ? 0.55 : 1)
+        .listRowBackground(selected ? VerdeTheme.accent.opacity(0.19) : Color.clear)
+        .contextMenu {
+            Button(action: open) { Label("Open", systemImage: "arrow.forward") }
+            // Copied text goes to the pasteboard only; it is never logged.
+            Button { UIPasteboard.general.string = entry.thread.title } label: { Label("Copy title", systemImage: "doc.on.doc") }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityValue(core == .unread ? "Unread" : "")
+        .accessibilityIdentifier("chat-row")
+    }
+
+    private func styled(_ detail: String, state: RowState?, stateText: String?) -> AttributedString {
+        var text = AttributedString(detail)
+        if let state, let stateText, let range = text.range(of: stateText) { text[range].foregroundColor = state.color }
+        return text
+    }
+}
+
+/// The content pane before anything is opened beside the list column (700 points and up).
+struct EmptyContent: View {
+    @Environment(\.adaptive) private var adaptive
+    var body: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "bubble.left.and.bubble.right").font(.system(size: 32)).foregroundStyle(VerdeTheme.subtle)
+                .accessibilityHidden(true)
+            Text(adaptive.slotVisible ? "Pick a chat from the list." : "Show the chat list to pick a chat.")
+                .font(VerdeTheme.ui(15)).foregroundStyle(VerdeTheme.muted)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(VerdeTheme.background)
+        .modifier(VerdeNavigation())
+    }
+}

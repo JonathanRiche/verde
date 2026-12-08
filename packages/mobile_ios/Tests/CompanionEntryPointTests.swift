@@ -44,12 +44,6 @@ final class CompanionEntryPointTests: XCTestCase {
                        CompanionEntryVisibility(listRow: false, homeCard: false, tab: false))
     }
 
-    func testNoBubbleOverTheCompanionsTab() {
-        XCTAssertFalse(floatingBubbleAllowed(tab: .companions, pathDepth: 0))
-        XCTAssertTrue(floatingBubbleAllowed(tab: .home, pathDepth: 0))
-        XCTAssertEqual(drawerFooterDestination(tab: .companions, route: nil), .companions)
-    }
-
     func testCompanionsWorkspaceIsListedOnce() {
         func ws(_ id: String) -> Workspace { Workspace(workspace_id: id, label: id, path: "/" + id, open: true, panes: [], threads: []) }
         let items = [ws("verde-companions"), ws("app")]

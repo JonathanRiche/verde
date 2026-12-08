@@ -1,0 +1,85 @@
+import SwiftUI
+import UIKit
+import XCTest
+@testable import VerdeApp
+
+/// On-screen check for mobile navigation v2 (not part of the normal run): renders the real root
+/// view with two fake paired devices ("Lightning" and "SLS", both serving the K-09 fixtures) and
+/// writes PNGs of the chat list and of an SLS chat opened like a notification tap.
+/// Run with `TEST_RUNNER_VERDE_NAV_SHOTS=<dir> xcodebuild test-without-building …
+/// -only-testing:Tests/NavScreenshotTests`; on an iPad the scene turns to landscape first.
+@MainActor
+final class NavScreenshotTests: XCTestCase {
+    @MainActor private final class QuietPush: PushSystem {
+        func authorization() async -> PushAuthorization { .denied }
+        func requestAuthorization() async -> Bool { false }
+        func registerForRemoteNotifications() {}
+    }
+
+    func testCaptureNavigationScreens() async throws {
+        guard let dir = ProcessInfo.processInfo.environment["VERDE_NAV_SHOTS"], !dir.isEmpty else {
+            throw XCTSkip("Set TEST_RUNNER_VERDE_NAV_SHOTS to a folder to capture the navigation screens.")
+        }
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
+            throw XCTSkip("No window scene in the test host.")
+        }
+        let pad = UIDevice.current.userInterfaceIdiom == .pad
+        if pad {
+            for window in scene.windows { window.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations() }
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight)) { error in
+                print("nav shots: landscape request failed: \(error.localizedDescription)")
+            }
+            try await Task.sleep(for: .seconds(3))
+        }
+        let screen = scene.coordinateSpace.bounds.size
+        let orientation = screen.width > screen.height ? "landscape" : "portrait"
+        let sizes: [(String, CGSize)] = pad
+            ? [("ipad-" + orientation, screen), ("ipad-split-wide", CGSize(width: 900, height: screen.height)),
+               ("ipad-split-narrow", CGSize(width: 680, height: screen.height))]
+            : [("iphone-portrait", screen)]
+
+        let storage = MemoryStorage()
+        storage.set(HostsModel.catalogKey, try encoded(HostCatalog(hosts: [SavedHost(id: "alpha", label: "Lightning"),
+                                                                          SavedHost(id: "beta", label: "SLS")], active: "alpha")))
+        let hosts = HostsModel(storage: storage, cache: nil, deviceLabel: "Test phone") { saved, store in
+            CoreHost(core: ChatCore(saved), store: store, transport: NullTransport(),
+                     storage: HostScopedStorage(base: storage, hostID: saved.id))
+        }
+        let browse = BrowseModel(hosts: hosts)
+        hosts.foreground(true)
+        hosts.network(NetworkState(available: true, id: "net-1"))
+        hosts.begin()
+        try await waitUntil("both devices ready", timeout: 10) {
+            hosts.rows.count == 2 && hosts.rows.allSatisfy { $0.view?.phase == "ready" }
+        }
+        let companion = CompanionModel(browse: browse)
+        let voice = CompanionVoice()
+        let live = LiveVoice(companion: companion, speech: voice)
+        let push = PushRegistry(config: PushConfig(relayURL: nil, environment: "sandbox"), storage: MemoryStorage(), system: QuietPush())
+
+        for (name, size) in sizes {
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(origin: .zero, size: size)
+            window.windowLevel = .alert + 1
+            window.rootViewController = UIHostingController(rootView: RootView(hosts: hosts, browse: browse, push: push, companion: companion,
+                                                                               companionVoice: voice, live: live))
+            window.makeKeyAndVisible()
+            try await Task.sleep(for: .seconds(3))
+            try snap(window, URL(fileURLWithPath: dir).appendingPathComponent(name + "-list.png"))
+            PushInbox.shared.open(PushTarget(hostID: "beta", workspaceID: "fixture-ws", threadID: "layout-thread", turnID: nil,
+                                             kind: "turn_completed", action: .open))
+            try await Task.sleep(for: .seconds(3))
+            try snap(window, URL(fileURLWithPath: dir).appendingPathComponent(name + "-chat.png"))
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        await hosts.close()
+        FocusClaim.owner = nil
+    }
+
+    private func snap(_ window: UIWindow, _ url: URL) throws {
+        let renderer = UIGraphicsImageRenderer(bounds: window.bounds)
+        let image = renderer.image { _ in _ = window.drawHierarchy(in: window.bounds, afterScreenUpdates: true) }
+        try XCTUnwrap(image.pngData()).write(to: url)
+    }
+}
