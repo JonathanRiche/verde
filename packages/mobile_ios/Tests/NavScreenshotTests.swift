@@ -134,6 +134,78 @@ final class NavScreenshotTests: XCTestCase {
         FocusClaim.owner = nil
     }
 
+    /// A daemon that always lists one companion ("Juniper") on the chat fixture's thread.
+    private final class OneCompanionRPC: CompanionRPC {
+        func call(_ method: CompanionMethod, params: Data) async throws -> Data {
+            switch method {
+            case .list:
+                return Data("""
+                {"revision":3,"active_id":"juniper","companions":[{"id":"juniper","name":"Juniper","look":"moss",
+                 "workspace_id":"\(chatWS)","thread_id":"\(chatThread)","sort_index":1}]}
+                """.utf8)
+            case .linksList: return Data(#"{"links":[]}"#.utf8)
+            default: throw CompanionRPCError.remote(code: "unscripted")
+            }
+        }
+    }
+
+    /// The list header and the companion opened from a companion notification (the same entry the
+    /// header avatar uses), on iPhone and on iPad full width and split. Uses only APIs the
+    /// released build has, so the same test gives before and after shots.
+    func testCaptureCompanionScreens() async throws {
+        guard let dir = ProcessInfo.processInfo.environment["VERDE_NAV_SHOTS"], !dir.isEmpty else {
+            throw XCTSkip("Set TEST_RUNNER_VERDE_NAV_SHOTS to a folder to capture the companion screens.")
+        }
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
+            throw XCTSkip("No window scene in the test host.")
+        }
+        let screen = scene.coordinateSpace.bounds.size
+        let sizes: [(String, CGSize)] = UIDevice.current.userInterfaceIdiom == .pad
+            ? [("ipad", screen), ("ipad-split-wide", CGSize(width: 900, height: screen.height)),
+               ("ipad-split-narrow", CGSize(width: 680, height: screen.height))]
+            : [("iphone", screen)]
+        CompanionModel.makeRPC = { _, _ in OneCompanionRPC() }
+        defer { CompanionModel.makeRPC = CompanionModel.liveRPC }
+        let storage = MemoryStorage()
+        storage.set(HostsModel.catalogKey, try encoded(HostCatalog(hosts: [SavedHost(id: "alpha", label: "Lightning"),
+                                                                          SavedHost(id: "beta", label: "SLS")], active: "alpha")))
+        let hosts = HostsModel(storage: storage, cache: nil, deviceLabel: "Test phone") { saved, store in
+            CoreHost(core: ChatCore(saved), store: store, transport: NullTransport(),
+                     storage: HostScopedStorage(base: storage, hostID: saved.id))
+        }
+        let browse = BrowseModel(hosts: hosts)
+        hosts.foreground(true)
+        hosts.network(NetworkState(available: true, id: "net-1"))
+        hosts.begin()
+        try await waitUntil("both devices ready", timeout: 10) {
+            hosts.rows.count == 2 && hosts.rows.allSatisfy { $0.view?.phase == "ready" }
+        }
+        let push = PushRegistry(config: PushConfig(relayURL: nil, environment: "sandbox"), storage: MemoryStorage(), system: QuietPush())
+        for (name, size) in sizes {
+            let companion = CompanionModel(browse: browse)
+            let voice = CompanionVoice()
+            let live = LiveVoice(companion: companion, speech: voice)
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(origin: .zero, size: size)
+            window.windowLevel = .alert + 1
+            window.rootViewController = UIHostingController(rootView: RootView(hosts: hosts, browse: browse, push: push, companion: companion,
+                                                                               companionVoice: voice, live: live))
+            window.makeKeyAndVisible()
+            try await waitUntil("companion roster", timeout: 10) { companion.active != nil }
+            try await Task.sleep(for: .seconds(2))
+            try snap(window, URL(fileURLWithPath: dir).appendingPathComponent(name + "-header.png"))
+            PushInbox.shared.open(PushTarget(hostID: "alpha", workspaceID: chatWS, threadID: chatThread, turnID: nil,
+                                             kind: "turn_completed", action: .open, companionID: "juniper"))
+            try await Task.sleep(for: .seconds(4))
+            // A sheet is its own presented controller: draw the window with it.
+            try snap(window, URL(fileURLWithPath: dir).appendingPathComponent(name + "-companion.png"))
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        await hosts.close()
+        FocusClaim.owner = nil
+    }
+
     private func snap(_ window: UIWindow, _ url: URL) throws {
         let renderer = UIGraphicsImageRenderer(bounds: window.bounds)
         let image = renderer.image { _ in _ = window.drawHierarchy(in: window.bounds, afterScreenUpdates: true) }

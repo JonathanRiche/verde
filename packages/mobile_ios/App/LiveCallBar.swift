@@ -27,12 +27,10 @@ enum LiveBarTarget: Sendable { case fullView, voiceSettings }
 enum LiveBarBase: Sendable {
     /// Already showing; nothing more to do.
     case handled
-    /// The app's main content (the Companion sheet or settings is presented next).
+    /// The app's main content (the companion's screen opens, or settings is presented next).
     case app
-    /// The open Companion sheet.
-    case companionSheet
-    /// The open Companion pane beside the chat; its own sheets present from the app.
-    case companionPane
+    /// The companion's full-size screen is on top; its own sheets present from the app.
+    case companionScreen
 }
 
 /// The call bar: the pill and captions while a call connects or runs, or why it stopped.
@@ -273,9 +271,7 @@ struct LiveCallBar: UIViewRepresentable {
             settle = Task { [weak self] in
                 for _ in 0..<30 {
                     guard let self, let root = self.window?.rootViewController else { return }
-                    let presenting: UIViewController? = base == .companionSheet ? root.presentedViewController : root
-                    // The Companion sheet closed meanwhile.
-                    guard let presenter = presenting else { return }
+                    let presenter: UIViewController = root
                     guard presenter.presentedViewController != nil else {
                         self.present?(target, base)
                         return

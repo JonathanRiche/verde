@@ -2,8 +2,8 @@ import XCTest
 @testable import VerdeApp
 
 final class AdaptiveLayoutTests: XCTestCase {
-    private func panes(_ width: CGFloat, collapsed: Bool = false, moss: Bool = false) -> AdaptivePanes {
-        AdaptivePanes(width: width, sidebarCollapsed: collapsed, mossOpen: moss)
+    private func panes(_ width: CGFloat, collapsed: Bool = false) -> AdaptivePanes {
+        AdaptivePanes(width: width, sidebarCollapsed: collapsed)
     }
 
     /// The same window-width breakpoints as Android's AdaptiveLayout: 600, 700, 1000.
@@ -25,21 +25,15 @@ final class AdaptiveLayoutTests: XCTestCase {
         XCTAssertTrue(AdaptiveTier.single.wide)
         XCTAssertFalse(AdaptiveTier.single.docked)
         XCTAssertTrue(AdaptiveTier.split.docked)
-        XCTAssertFalse(AdaptiveTier.split.companionPane, "Under 1000 the companion is a sheet")
         XCTAssertTrue(AdaptiveTier.triple.docked)
-        XCTAssertTrue(AdaptiveTier.triple.companionPane)
     }
 
     /// Below 700 nothing moves: the content (the list, then what it opens) fills the window.
-    func testNarrowWindowsHaveNoPanesEvenWithTheCompanionOpen() {
+    func testNarrowWindowsHaveNoPanes() {
         for width: CGFloat in [320, 430, 599, 600, 699] {
-            for moss in [false, true] {
-                let layout = panes(width, moss: moss)
-                XCTAssertFalse(layout.showsChats)
-                XCTAssertFalse(layout.mossVisible)
-                XCTAssertEqual(layout.contentLeading, 0)
-                XCTAssertEqual(layout.contentTrailing, 0)
-            }
+            let layout = panes(width)
+            XCTAssertFalse(layout.showsChats)
+            XCTAssertEqual(layout.contentLeading, 0)
         }
     }
 
@@ -52,50 +46,16 @@ final class AdaptiveLayoutTests: XCTestCase {
         XCTAssertEqual(hidden.contentLeading, 0, "Diffs and terminals get the full width")
     }
 
-    /// The product rule: without an explicit open, the companion gets no pane and no reserved space.
-    func testCompanionNeverOpensItselfOrReservesSpace() {
+    /// The companion is content, never a pane: at every width the list column follows only the
+    /// tier and the user's collapse, and the content runs to the window's trailing edge.
+    func testCompanionTakesNoPaneAtAnyWidth() {
         for width in stride(from: CGFloat(320), through: 1600, by: 20) {
             for collapsed in [false, true] {
-                let layout = panes(width, collapsed: collapsed, moss: false)
-                XCTAssertFalse(layout.mossVisible, "width \(width)")
-                XCTAssertEqual(layout.contentTrailing, 0, "width \(width)")
+                let layout = panes(width, collapsed: collapsed)
                 XCTAssertEqual(layout.showsChats, layout.tier.docked && !collapsed, "width \(width)")
+                XCTAssertEqual(layout.contentLeading, layout.showsChats ? AdaptivePanes.sidebarWidth : 0, "width \(width)")
             }
         }
-    }
-
-    /// 700–999: the companion is a sheet, so the list column never yields to it (Gemini #7).
-    func testCompanionIsASheetBelowTheThirdPaneBreakpoint() {
-        for width: CGFloat in [700, 834, 999] {
-            let layout = panes(width, moss: true)
-            XCTAssertFalse(layout.mossVisible, "width \(width)")
-            XCTAssertTrue(layout.showsChats, "width \(width)")
-            XCTAssertEqual(layout.contentTrailing, 0)
-        }
-    }
-
-    /// From 1000 the companion is the third pane beside the list and the content, with no window
-    /// where the tier says three panes but the list hides (the old 1020 vs 1080 conflict).
-    func testThirdPaneFitsBesideTheListFromTheBreakpoint() {
-        for width in stride(from: AdaptiveTier.tripleMinWidth, through: 1600, by: 10) {
-            let layout = panes(width, moss: true)
-            XCTAssertTrue(layout.showsChats, "width \(width)")
-            XCTAssertTrue(layout.mossVisible, "width \(width)")
-            XCTAssertGreaterThanOrEqual(width - layout.contentLeading - layout.contentTrailing, AdaptivePanes.contentMinWidth, "width \(width)")
-            XCTAssertEqual(layout.mossLeading + layout.mossWidth, width, "width \(width)")
-        }
-        let wide = panes(1200, moss: true)
-        XCTAssertEqual(wide.mossWidth, AdaptivePanes.mossPaneWidth)
-        XCTAssertEqual(wide.contentLeading, AdaptivePanes.sidebarWidth)
-        XCTAssertEqual(wide.contentTrailing, AdaptivePanes.mossPaneWidth)
-        XCTAssertLessThanOrEqual(AdaptivePanes.sidebarWidth + AdaptivePanes.mossPaneWidth + AdaptivePanes.contentMinWidth, AdaptiveTier.tripleMinWidth)
-    }
-
-    func testThirdPaneNarrowsBeforeTheContentAtLargeText() {
-        let layout = AdaptivePanes(width: 1000, sidebarCollapsed: false, mossOpen: true, sidebarWidth: 380, mossPaneWidth: 400)
-        XCTAssertTrue(layout.showsChats)
-        XCTAssertEqual(layout.mossWidth, AdaptivePanes.mossMinWidth, "1000 - 380 - 360 = 260, held at the minimum")
-        XCTAssertEqual(layout.contentTrailing, AdaptivePanes.mossMinWidth)
     }
 
     func testListsKeepTheReadableColumn() {
@@ -109,13 +69,12 @@ final class AdaptiveLayoutTests: XCTestCase {
         XCTAssertEqual(adaptiveSidebarWidth(.accessibility3, window: 834), 380)
         XCTAssertEqual(adaptiveSidebarWidth(.accessibility3, window: 700), 322)
         XCTAssertEqual(panes(834).contentLeading, 300)
-        XCTAssertEqual(AdaptivePanes(width: 834, sidebarCollapsed: false, mossOpen: false, sidebarWidth: 380).contentLeading, 380)
+        XCTAssertEqual(AdaptivePanes(width: 834, sidebarCollapsed: false, sidebarWidth: 380).contentLeading, 380)
     }
 
-    func testClosingTheCompanionKeepsTheList() {
-        XCTAssertEqual(panes(1200, moss: false), panes(1200))
-        XCTAssertTrue(panes(1200, moss: false).showsChats)
-        XCTAssertFalse(panes(800, collapsed: true, moss: false).showsChats, "A list the user hid stays hidden")
+    func testAListTheUserHidStaysHidden() {
+        XCTAssertTrue(panes(1200).showsChats)
+        XCTAssertFalse(panes(800, collapsed: true).showsChats)
     }
 
     func testListOpensReplaceBesideItAndPushOnOneStack() {
