@@ -616,6 +616,9 @@ internal class CompanionSession(private val core: CompanionCore, private val sco
     /** R5: approve or deny the companion's own request to raise its autonomy or routines setting. */
     suspend fun resolveSelfChange(id: String, requestId: String, approve: Boolean): CompanionSave =
         mutate { n, w, rid -> EventCompanionSelfChangeResolve(now_ms = n, wall_time_ms = w, intent_id = rid, id = id, request_id = requestId, approve = approve) }.second
+    /** Snooze, unsnooze, dismiss, or retire a pending user decision from Needs you. */
+    suspend fun updateDecision(id: String, decisionId: String, action: String, snoozeMs: Long? = null, note: String? = null): CompanionSave =
+        mutate { n, w, rid -> EventCompanionDecisionUpdate(now_ms = n, wall_time_ms = w, intent_id = rid, id = id, decision_id = decisionId, action = action, snooze_ms = snoozeMs, note = note) }.second
     /** R2 @mention: the text goes to the companion's own thread with a link back to this chat. */
     suspend fun ask(id: String, text: String, workspaceId: String, threadId: String): CompanionSave =
         mutate { n, w, rid -> EventCompanionAsk(now_ms = n, wall_time_ms = w, intent_id = rid, id = id, text = text, workspace_id = workspaceId, thread_id = threadId) }.second
@@ -964,6 +967,8 @@ internal class CompanionModel(
     fun resolveRoutine(id: String, scheduleId: String, approve: Boolean) = save({ it.resolveRoutine(id, scheduleId, approve) })
     fun resolveAccess(id: String, requestId: String, action: String) = save({ it.resolveAccess(id, requestId, action) })
     fun resolveSelfChange(id: String, requestId: String, approve: Boolean) = save({ it.resolveSelfChange(id, requestId, approve) })
+    fun updateDecision(id: String, decisionId: String, action: String, snoozeMs: Long? = null, note: String? = null) =
+        save({ it.updateDecision(id, decisionId, action, snoozeMs, note) })
 
     // ---- R9 rules and commitments ----
 

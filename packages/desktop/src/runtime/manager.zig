@@ -105,6 +105,7 @@ pub const Failure = enum {
     tunnel_wait,
     tunnel_exited,
     authentication,
+    permission_denied,
     network,
     identity,
     protocol,
@@ -127,6 +128,7 @@ pub const FailureReason = enum {
     authentication_required,
     session_authentication_required,
     device_credential_revoked,
+    permission_denied,
     identity_changed,
     workspace_binding_missing,
     provider_unavailable,
@@ -1728,6 +1730,15 @@ pub const Manager = struct {
 
         switch (worker_result.?) {
             .failed => |failure| {
+                // HTTP 403 permission denial is scoped to this RPC; the bearer
+                // and runtime connection remain healthy and authenticated.
+                if (failure == .permission_denied and kind == .user) {
+                    publishRpcResult(entry, lane, .{
+                        .ticket = kind.user,
+                        .result = .{ .failed = .permission_denied },
+                    });
+                    return;
+                }
                 if (!self.recoverStaleBearer(entry, failure)) {
                     try self.invalidateExecution(entry, failure, now_ms);
                 }
@@ -2315,7 +2326,7 @@ fn accessWorker(task: *AccessTask) void {
 fn mapAccessFailure(err: pair_client.Error) AccessFailure {
     return switch (err) {
         error.OutOfMemory => .resource,
-        error.AuthenticationRequired => .authentication,
+        error.AuthenticationRequired, error.PermissionDenied => .authentication,
         error.SessionAuthenticationRequired => .session_authentication,
         error.RateLimited => .rate_limited,
         error.NetworkUnavailable,
@@ -2613,6 +2624,7 @@ fn callSystemGateway(
     return response catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.AuthenticationRequired => error.AuthenticationRequired,
+        error.PermissionDenied => error.PermissionDenied,
         error.RequestTimedOut => error.RequestTimedOut,
         error.DaemonUnavailable => error.ServerUnavailable,
         error.WrongService, error.RedirectRejected => error.WrongService,
@@ -2774,6 +2786,7 @@ fn mapTransportFailure(err: connection.TransportError) connection.FailureKind {
         error.OutOfMemory => .resource,
         error.AuthenticationRequired => .authentication,
         error.SessionAuthenticationRequired => .session_authentication,
+        error.PermissionDenied => .permission_denied,
         error.NetworkUnavailable,
         error.RequestTimedOut,
         error.ConnectionClosed,
@@ -3043,6 +3056,7 @@ fn snapshotEntry(entry: *const Entry) Snapshot {
 fn mapConnectionFailure(failure: connection.FailureKind) Failure {
     return switch (failure) {
         .authentication, .session_authentication => .authentication,
+        .permission_denied => .permission_denied,
         .network => .network,
         .server_unavailable => .network,
         .identity => .identity,
@@ -3056,6 +3070,7 @@ fn mapConnectionFailureReason(failure: connection.FailureKind) FailureReason {
     return switch (failure) {
         .authentication => .authentication_required,
         .session_authentication => .session_authentication_required,
+        .permission_denied => .permission_denied,
         .network => .transport_offline,
         .server_unavailable => .server_unavailable,
         .identity => .identity_changed,
@@ -3068,6 +3083,7 @@ fn mapConnectionFailureReason(failure: connection.FailureKind) FailureReason {
 fn mapManagerFailureReason(failure: Failure) FailureReason {
     return switch (failure) {
         .missing_credential, .authentication, .pairing_rejected => .authentication_required,
+        .permission_denied => .permission_denied,
         .network, .tunnel_readiness, .tunnel_wait, .tunnel_exited => .transport_offline,
         .identity => .identity_changed,
         .protocol => .invalid_protocol_response,

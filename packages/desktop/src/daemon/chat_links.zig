@@ -1,6 +1,13 @@
 //! Durable orchestration links, task state, and parent notification outbox.
 const std = @import("std");
 const zqlite = @import("zqlite");
+const remote_hosts_store = @import("remote_hosts_store.zig");
+
+fn hasRemoteLinksTable(conn: zqlite.Conn) bool {
+    var row = (conn.row("select 1 from sqlite_master where type='table' and name='remote_links'", .{}) catch return false) orelse return false;
+    row.deinit();
+    return true;
+}
 
 /// Which parent asked for each delegated task. A side ledger created at store
 /// open (like the access and push tables) rather than a chat_tasks column, so
@@ -190,8 +197,13 @@ pub fn activeChildCount(conn: zqlite.Conn, workspace: []const u8, parent: []cons
         \\ where coalesce(l.parent_workspace_id,l.workspace_id)=?1 and l.parent_thread_id=?2 and l.delivery_enabled=1 and d.delivered=0
         \\ and (?3 is null or d.parent_turn_id is null or d.parent_turn_id<>?3))
     , .{ workspace, parent, batch_turn })) orelse return 0;
-    defer row.deinit();
-    return @intCast(@max(0, row.int(0)));
+    const local_count: usize = @intCast(@max(0, row.int(0)));
+    row.deinit();
+    const remote_count: usize = if (hasRemoteLinksTable(conn))
+        remote_hosts_store.activeRemoteChildCount(conn, workspace, parent, batch_turn) catch 0
+    else
+        0;
+    return local_count + remote_count;
 }
 
 pub fn writeLinks(conn: zqlite.Conn, s: *std.json.Stringify, workspace: []const u8, parent: []const u8, include_hidden: bool) !void {
@@ -214,6 +226,9 @@ pub fn writeLinks(conn: zqlite.Conn, s: *std.json.Stringify, workspace: []const 
         try s.write(.{ .link_id = row.text(0), .workspace_id = row.text(9), .parent_workspace_id = workspace, .parent_thread_id = parent, .local_thread_id = row.text(1), .title = row.text(2), .provider = if (provider < providers.len) providers[provider] else "unknown", .status = row.text(4), .summary = row.text(5), .turn_id = row.nullableText(6), .updated_at_ms = row.int(7), .hidden = row.int(8) != 0 });
     }
     if (rows.err) |err| return err;
+    if (hasRemoteLinksTable(conn)) {
+        try remote_hosts_store.writeRemoteLinkItems(conn, s, workspace, parent, null, include_hidden);
+    }
     try s.endArray();
     // Parent relationships remain navigable even when a parent hides its child row.
     try s.objectField("parents");
@@ -242,6 +257,9 @@ pub fn clear(conn: zqlite.Conn, workspace: []const u8, parent: []const u8, link_
     // Removing a child from the panel unlinks it: queued results are dropped
     // and it stops notifying the parent until the parent delegates to it again.
     try conn.exec("update chat_deliveries set delivered=1 where delivered=0 and link_id in (select link_id from chat_links where coalesce(parent_workspace_id,workspace_id)=? and parent_thread_id=? and hidden=1)", .{ workspace, parent });
+    if (hasRemoteLinksTable(conn)) {
+        try remote_hosts_store.clearRemoteLinks(conn, workspace, parent, link_id, completed_only);
+    }
 }
 
 /// Write the MCP task representation from durable state, including its result.

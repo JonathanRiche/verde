@@ -427,6 +427,17 @@ final class CompanionModel {
         await perform(.selfChangeResolve, ["id": .string(id), "request_id": .string(requestID), "approve": .bool(approve)])
     }
 
+    /// Snooze, unsnooze, dismiss, or retire a pending user decision card.
+    func updateDecision(_ id: String, decisionID: String, action: String, snoozeMs: Int64? = nil) async -> String? {
+        var params: [String: JSONValue] = [
+            "id": .string(id),
+            "decision_id": .string(decisionID),
+            "action": .string(action),
+        ]
+        if let snoozeMs { params["snooze_ms"] = .integer(snoozeMs) }
+        return await perform(.decisionUpdate, params)
+    }
+
     /// Approve / Deny on an approval card (`chat.turn.approve` with the card's turn and call).
     func decide(_ card: CompanionNeedsYouCard, _ decision: ApprovalDecision) async -> String? {
         guard let hostID = browse.hostID, let session = browse.hosts.session(hostID) else { return companionErrorText("offline") }

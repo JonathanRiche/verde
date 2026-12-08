@@ -51,6 +51,9 @@ class MainActivity : ComponentActivity() {
         browse = provider[BrowseModel::class.java]
         val actions = provider[NotificationActionsModel::class.java]
         val push = pushControls(app, actions)
+        // device.client_info.v1: each host's core reports this record once connected.
+        lifecycleScope.launch { observeClientInfo(app.signals.foreground, hosts) { clientInfoRecord(app, app.appLock.state.value.settings.enabled,
+            app.push.notifier.allowed(), app.push.registrar.state.value.asked) } }
         ConnectionDiagnostics.observe(lifecycleScope, app.signals, browse)
         consumePairIntent(intent)
         val auth = AndroidDeviceAuth(this)

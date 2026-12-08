@@ -1,10 +1,24 @@
 //! Gateway-owned, bounded store-client identities for authenticated pair sessions.
 const std = @import("std");
-const auth = @import("auth.zig");
+pub const auth = @import("auth.zig");
 const access = @import("headless").access_protocol;
 const protocol = @import("headless").protocol;
 
 pub const ACCESS_CAP_NOTICE = "This device is limited to approval-required access. The request was clamped to supervised mode; shell commands require explicit approval.";
+/// Reserved params field owned by the gateway (`access.actor.v1`). Always
+/// stripped from client input and stamped by the gateway on mutating chat RPCs.
+pub const GATEWAY_ACTOR_FIELD = "_gateway_actor";
+
+/// Mutating chat RPCs that receive the gateway-authenticated device actor stamp.
+pub fn isActorStampedChatMethod(method: []const u8) bool {
+    return std.mem.eql(u8, method, "chat.turn.start") or
+        std.mem.eql(u8, method, "chat.thread.upsert") or
+        std.mem.eql(u8, method, "chat.subagent.open") or
+        std.mem.eql(u8, method, "chat.turn.approve") or
+        std.mem.eql(u8, method, "chat.turn.cancel") or
+        std.mem.eql(u8, method, "chat.turn.steer") or
+        std.mem.eql(u8, method, "chat.followup");
+}
 
 pub const Manager = struct {
     const Entry = struct {
@@ -156,15 +170,41 @@ pub const Manager = struct {
         defer parsed.deinit();
         const root = &parsed.value.object;
         const method = root.get("method").?.string;
+        const arena = parsed.arena.allocator();
+
+        // Always strip client-supplied gateway actor field; stamp the
+        // authenticated device_id on mutating chat RPCs (`access.actor.v1`).
+        var actor_modified = false;
+        if (root.getPtr("params")) |p| {
+            if (p.* == .object) {
+                if (p.object.swapRemove(GATEWAY_ACTOR_FIELD)) actor_modified = true;
+            }
+        }
+        if (isActorStampedChatMethod(method)) {
+            if (!root.contains("params") or root.get("params").? == .null)
+                try root.put(arena, "params", .{ .object = .empty });
+            if (root.getPtr("params")) |p| {
+                if (p.* == .object) {
+                    var actor_obj: std.json.ObjectMap = .empty;
+                    try actor_obj.put(arena, "device_id", .{ .string = &claims.device_id });
+                    try p.object.put(arena, GATEWAY_ACTOR_FIELD, .{ .object = actor_obj });
+                    actor_modified = true;
+                }
+            }
+        }
+
         if (std.mem.eql(u8, method, "device.push.register") or
             std.mem.eql(u8, method, "device.push.unregister") or
             std.mem.eql(u8, method, "device.push.test") or
             std.mem.eql(u8, method, access.METHOD_DEVICE_SELF_GET) or
-            std.mem.eql(u8, method, access.METHOD_DEVICE_SELF_REVOKE))
+            std.mem.eql(u8, method, access.METHOD_DEVICE_SELF_REVOKE) or
+            std.mem.eql(u8, method, access.METHOD_DEVICE_CLIENT_INFO_REPORT) or
+            std.mem.eql(u8, method, access.METHOD_PEER_INTRODUCE_STATUS) or
+            std.mem.eql(u8, method, access.METHOD_PEER_INTRODUCE_GRANT) or
+            std.mem.eql(u8, method, access.METHOD_PEER_INTRODUCE_ACCEPT))
         {
             // The private daemon trusts only the gateway's authenticated device
             // identity. Never allow a paired caller to select another phone.
-            const arena = parsed.arena.allocator();
             if (!root.contains("params") or root.get("params").? == .null)
                 try root.put(arena, "params", .{ .object = .empty });
             const params = root.getPtr("params").?;
@@ -188,12 +228,22 @@ pub const Manager = struct {
         const writes = access.scopeBit(.chat_write) | access.scopeBit(.repository_write);
         const process_write = (access.requiredScopeMaskForRpc(method) orelse 0) & access.scopeBit(.process_write) != 0;
         // Extra params on a read must not turn read authority into registration.
-        if (!register and !process_write and (access.requiredScopeMaskForRpc(method) orelse 0) & writes == 0) return (try daemon.callRaw(raw)).json;
+        if (!register and !process_write and (access.requiredScopeMaskForRpc(method) orelse 0) & writes == 0) {
+            if (!actor_modified) return (try daemon.callRaw(raw)).json;
+            const encoded = try std.json.Stringify.valueAlloc(allocator, parsed.value, .{});
+            defer allocator.free(encoded);
+            return (try daemon.callRaw(encoded)).json;
+        }
         const params = root.getPtr("params");
         const mutation = if (params) |value| if (value.* == .object) value.object.getPtr("mutation") else null else null;
         // Process ownership lives at params.client_id, not params.mutation.
         if (process_write and (params == null or params.?.* != .object)) return (try daemon.callRaw(raw)).json;
-        if (!register and !process_write and (mutation == null or mutation.?.* != .object)) return (try daemon.callRaw(raw)).json;
+        if (!register and !process_write and (mutation == null or mutation.?.* != .object)) {
+            if (!actor_modified) return (try daemon.callRaw(raw)).json;
+            const encoded = try std.json.Stringify.valueAlloc(allocator, parsed.value, .{});
+            defer allocator.free(encoded);
+            return (try daemon.callRaw(encoded)).json;
+        }
 
         try self.mutex.lock(io);
         defer self.mutex.unlock(io);
@@ -454,7 +504,7 @@ test "push RPC forwarding binds every operation to the authenticated device" {
     var manager: Manager = .{};
     var daemon: FakeDaemon = .{};
     const claims: auth.PairClaims = .{ .device_id = @splat('a'), .scope_mask = access.scopeBit(.device_write), .deadline_ms = auth.nowMillis(std.testing.io) + 60000 };
-    for ([_][]const u8{ "device.push.register", "device.push.unregister", "device.push.test", access.METHOD_DEVICE_SELF_GET, access.METHOD_DEVICE_SELF_REVOKE }) |method| {
+    for ([_][]const u8{ "device.push.register", "device.push.unregister", "device.push.test", access.METHOD_DEVICE_SELF_GET, access.METHOD_DEVICE_SELF_REVOKE, access.METHOD_DEVICE_CLIENT_INFO_REPORT, access.METHOD_PEER_INTRODUCE_STATUS, access.METHOD_PEER_INTRODUCE_GRANT, access.METHOD_PEER_INTRODUCE_ACCEPT }) |method| {
         const raw = try std.json.Stringify.valueAlloc(a, .{ .id = 1, .method = method, .params = .{ .device_id = "forged-other-phone", .platform = "android", .send_token = "fixture", .public_key = "fixture" } }, .{});
         defer a.free(raw);
         const forwarded = try manager.forward(a, std.testing.io, claims, raw, &daemon);
@@ -556,6 +606,58 @@ test "paired execution clamps defaults and elevated modes with durable notices a
     daemon.cap = null;
     const uncapped = try manager.forward(a, std.testing.io, claims, raw, &daemon);
     defer a.free(uncapped);
-    try std.testing.expectEqualStrings(raw, uncapped);
+    var uncapped_parsed = try std.json.parseFromSlice(std.json.Value, a, uncapped, .{});
+    defer uncapped_parsed.deinit();
+    const uncapped_params = uncapped_parsed.value.object.get("params").?.object;
+    try std.testing.expectEqualStrings("full_access", uncapped_params.get("access_mode").?.string);
+    try std.testing.expectEqualStrings(&claims.device_id, uncapped_params.get(GATEWAY_ACTOR_FIELD).?.object.get("device_id").?.string);
     try std.testing.expectEqual(@as(usize, 10), daemon.executions);
+}
+
+test "gateway stamps _gateway_actor on mutating chat RPCs and strips spoofed values" {
+    const FakeDaemon = struct {
+        pub fn callRaw(_: *@This(), raw: []const u8) !@import("daemon.zig").CallResult {
+            var request = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, raw, .{});
+            defer request.deinit();
+            const method = request.value.object.get("method").?.string;
+            if (std.mem.eql(u8, method, access.METHOD_DAEMON_DEVICE_AUTHORIZE)) {
+                return .{ .json = try std.json.Stringify.valueAlloc(std.testing.allocator, .{
+                    .result = access.DeviceAuthorizationResult{
+                        .access_protocol_version = access.ACCESS_PROTOCOL_VERSION,
+                        .device_id = request.value.object.get("params").?.object.get("device_id").?.string,
+                        .scopes = &.{"chat:write"},
+                        .max_access_mode = null,
+                    },
+                }, .{}) };
+            }
+            return .{ .json = try std.testing.allocator.dupe(u8, raw) };
+        }
+    };
+    const a = std.testing.allocator;
+    const claims: auth.PairClaims = .{ .device_id = @splat('d'), .scope_mask = 0xffff, .deadline_ms = auth.nowMillis(std.testing.io) + 60000 };
+    var manager: Manager = .{};
+    var daemon: FakeDaemon = .{};
+
+    // Spoofed _gateway_actor on chat.turn.start is overwritten with authenticated device_id.
+    const spoofed_start =
+        \\{"id":1,"method":"chat.turn.start","params":{"workspace_id":"ws","local_thread_id":"t","turn_id":"x","_gateway_actor":{"device_id":"spoofed"}}}
+    ;
+    const out_start = try manager.forward(a, std.testing.io, claims, spoofed_start, &daemon);
+    defer a.free(out_start);
+    var parsed_start = try std.json.parseFromSlice(std.json.Value, a, out_start, .{});
+    defer parsed_start.deinit();
+    try std.testing.expectEqualStrings(
+        &claims.device_id,
+        parsed_start.value.object.get("params").?.object.get(GATEWAY_ACTOR_FIELD).?.object.get("device_id").?.string,
+    );
+
+    // Spoofed _gateway_actor on a read RPC is stripped completely.
+    const spoofed_read =
+        \\{"id":2,"method":"workspace.list","params":{"_gateway_actor":{"device_id":"spoofed"}}}
+    ;
+    const out_read = try manager.forward(a, std.testing.io, claims, spoofed_read, &daemon);
+    defer a.free(out_read);
+    var parsed_read = try std.json.parseFromSlice(std.json.Value, a, out_read, .{});
+    defer parsed_read.deinit();
+    try std.testing.expect(!parsed_read.value.object.get("params").?.object.contains(GATEWAY_ACTOR_FIELD));
 }

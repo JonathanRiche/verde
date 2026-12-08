@@ -87,7 +87,8 @@ pub const SCHEMA_SQL: [:0]const u8 =
     \\ source_message_id text,
     \\ created_by text not null default 'user',
     \\ created_at_ms integer not null,
-    \\ updated_at_ms integer not null
+    \\ updated_at_ms integer not null,
+    \\ runtime_id text
     \\);
     \\create index if not exists companion_rules_companion_idx on companion_rules(companion_id, created_at_ms);
     \\create table if not exists companion_commitments (
@@ -118,6 +119,18 @@ pub const SCHEMA_SQL: [:0]const u8 =
 
 pub fn initialize(conn: zqlite.Conn) !void {
     try conn.execNoArgs(SCHEMA_SQL);
+    // Additive column for databases created before remote hosts existed.
+    var rows = try conn.rows("pragma table_info(companion_rules)", .{});
+    var has_runtime_id = false;
+    while (rows.next()) |row| {
+        if (std.mem.eql(u8, row.text(1), "runtime_id")) has_runtime_id = true;
+    }
+    const err = rows.err;
+    rows.deinit();
+    if (err) |e| return e;
+    if (!has_runtime_id) {
+        try conn.execNoArgs("alter table companion_rules add column runtime_id text");
+    }
 }
 
 /// Removes every rule, commitment and the snapshot of a companion. Caller
@@ -135,6 +148,7 @@ pub const Rule = struct {
     companion_id: []const u8,
     /// "global" | "workspace" | "thread".
     scope: []const u8,
+    runtime_id: ?[]const u8 = null,
     workspace_id: ?[]const u8 = null,
     thread_id: ?[]const u8 = null,
     text: []const u8,
@@ -169,6 +183,10 @@ pub const Rule = struct {
         try s.write(self.companion_id);
         try s.objectField("scope");
         try s.write(self.scope);
+        if (self.runtime_id) |value| {
+            try s.objectField("runtime_id");
+            try s.write(value);
+        }
         if (self.workspace_id) |value| {
             try s.objectField("workspace_id");
             try s.write(value);
@@ -346,7 +364,7 @@ fn workspaceExists(conn: zqlite.Conn, workspace_id: []const u8) !bool {
 const RULE_COLUMNS =
     "r.id,r.companion_id,r.scope,r.workspace_id,r.thread_id,r.text,r.manual_only,r.no_watch,r.no_link," ++
     "r.source_workspace_id,r.source_thread_id,r.source_message_id,r.created_by,r.created_at_ms,r.updated_at_ms," ++
-    "w.label,(select t.title from threads t where t.workspace_id=w.id and t.local_thread_id=r.thread_id)";
+    "w.label,(select t.title from threads t where t.workspace_id=w.id and t.local_thread_id=r.thread_id),r.runtime_id";
 const RULE_FROM = " from companion_rules r left join workspaces w on w.workspace_id=r.workspace_id ";
 /// Global, then workspace, then thread rules; oldest first within each.
 const RULE_ORDER = " order by case r.scope when 'global' then 0 when 'workspace' then 1 else 2 end, r.created_at_ms, r.rowid";
@@ -370,6 +388,7 @@ fn readRule(arena: std.mem.Allocator, row: anytype) !Rule {
         .id = try arena.dupe(u8, row.text(0)),
         .companion_id = try arena.dupe(u8, row.text(1)),
         .scope = scope,
+        .runtime_id = try dupeOpt(arena, row.nullableText(17)),
         .workspace_id = workspace_id,
         .thread_id = thread_id,
         .text = try arena.dupe(u8, row.text(5)),
@@ -412,9 +431,22 @@ pub fn applicableRules(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id
     return queryRules(
         conn,
         arena,
-        "where r.companion_id=? and (r.scope='global' or (r.scope='workspace' and r.workspace_id=?) or (r.scope='thread' and r.workspace_id=? and ? is not null and r.thread_id=?))",
+        "where r.companion_id=? and (r.scope='global' or (r.runtime_id is null and r.scope='workspace' and r.workspace_id=?) or (r.runtime_id is null and r.scope='thread' and r.workspace_id=? and ? is not null and r.thread_id=?))",
         RULE_ORDER,
         .{ companion_id, workspace_id, workspace_id, thread_id, thread_id },
+    );
+}
+
+/// Rules that apply to a remote target `(runtime_id, workspace_id, thread_id)`:
+/// global rules apply everywhere; workspace/thread rules match only when they
+/// were written against that exact `runtime_id`.
+pub fn applicableRemoteRules(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: []const u8, runtime_id: []const u8, workspace_id: []const u8, thread_id: ?[]const u8) ![]Rule {
+    return queryRules(
+        conn,
+        arena,
+        "where r.companion_id=? and (r.scope='global' or (r.runtime_id=? and r.scope='workspace' and r.workspace_id=?) or (r.runtime_id=? and r.scope='thread' and r.workspace_id=? and ? is not null and r.thread_id=?))",
+        RULE_ORDER,
+        .{ companion_id, runtime_id, workspace_id, runtime_id, workspace_id, thread_id, thread_id },
     );
 }
 
@@ -423,6 +455,7 @@ pub fn applicableRules(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id
 pub const RuleInput = struct {
     id: ?[]const u8 = null,
     scope: ?[]const u8 = null,
+    runtime_id: ?[]const u8 = null,
     workspace_id: ?[]const u8 = null,
     thread_id: ?[]const u8 = null,
     text: ?[]const u8 = null,
@@ -438,6 +471,7 @@ pub fn parseRuleInput(object: std.json.ObjectMap) Failure!RuleInput {
     return .{
         .id = try optionalId(object, "id"),
         .scope = try optionalId(object, "scope"),
+        .runtime_id = try optionalId(object, "runtime_id"),
         .workspace_id = try optionalId(object, "workspace_id"),
         .thread_id = try optionalId(object, "thread_id"),
         .text = try optionalString(object, "text"),
@@ -473,19 +507,21 @@ pub fn upsertRule(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: []c
     if (!isOneOf(&SCOPES, scope)) return error.InvalidParams;
     const text = try cleanText(input.text orelse base.text, MAX_RULE_TEXT_BYTES, false);
     // A scope change drops ids the new scope does not use.
+    var runtime_id: ?[]const u8 = input.runtime_id orelse base.runtime_id;
     var workspace_id: ?[]const u8 = input.workspace_id orelse base.workspace_id;
     var thread_id: ?[]const u8 = input.thread_id orelse base.thread_id;
     if (std.mem.eql(u8, scope, "global")) {
+        runtime_id = null;
         workspace_id = null;
         thread_id = null;
     } else if (std.mem.eql(u8, scope, "workspace")) {
         thread_id = null;
         const workspace = workspace_id orelse return error.InvalidParams;
-        if (!try workspaceExists(conn, workspace)) return error.InvalidParams;
+        if (runtime_id == null and !try workspaceExists(conn, workspace)) return error.InvalidParams;
     } else {
         const workspace = workspace_id orelse return error.InvalidParams;
         if (thread_id == null) return error.InvalidParams;
-        if (!try workspaceExists(conn, workspace)) return error.InvalidParams;
+        if (runtime_id == null and !try workspaceExists(conn, workspace)) return error.InvalidParams;
     }
     const manual_only = input.manual_only orelse base.manual_only;
     const no_watch = input.no_watch orelse base.no_watch;
@@ -493,17 +529,17 @@ pub fn upsertRule(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: []c
 
     if (existing) |rule| {
         try conn.exec(
-            "update companion_rules set scope=?,workspace_id=?,thread_id=?,text=?,manual_only=?,no_watch=?,no_link=?," ++
+            "update companion_rules set scope=?,runtime_id=?,workspace_id=?,thread_id=?,text=?,manual_only=?,no_watch=?,no_link=?," ++
                 "source_workspace_id=coalesce(?,source_workspace_id),source_thread_id=coalesce(?,source_thread_id),source_message_id=coalesce(?,source_message_id),updated_at_ms=? where id=?",
-            .{ scope, workspace_id, thread_id, text, @as(i64, @intFromBool(manual_only)), @as(i64, @intFromBool(no_watch)), @as(i64, @intFromBool(no_link)), input.source_workspace_id, input.source_thread_id, input.source_message_id, now_ms, rule.id },
+            .{ scope, runtime_id, workspace_id, thread_id, text, @as(i64, @intFromBool(manual_only)), @as(i64, @intFromBool(no_watch)), @as(i64, @intFromBool(no_link)), input.source_workspace_id, input.source_thread_id, input.source_message_id, now_ms, rule.id },
         );
         return .{ .rule = (try findRule(conn, arena, companion_id, rule.id)).?, .created = false };
     }
 
     if (input.id == null) {
         if (try conn.row(
-            "select id from companion_rules where companion_id=? and scope=? and coalesce(workspace_id,'')=coalesce(?,'') and coalesce(thread_id,'')=coalesce(?,'') and text=?",
-            .{ companion_id, scope, workspace_id, thread_id, text },
+            "select id from companion_rules where companion_id=? and scope=? and coalesce(runtime_id,'')=coalesce(?,'') and coalesce(workspace_id,'')=coalesce(?,'') and coalesce(thread_id,'')=coalesce(?,'') and text=?",
+            .{ companion_id, scope, runtime_id, workspace_id, thread_id, text },
         )) |row| {
             defer row.deinit();
             const id = try arena.dupe(u8, row.text(0));
@@ -517,8 +553,8 @@ pub fn upsertRule(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: []c
     }
     const id = input.id orelse try mintId(arena, "rule_");
     try conn.exec(
-        "insert into companion_rules(id,companion_id,scope,workspace_id,thread_id,text,manual_only,no_watch,no_link,source_workspace_id,source_thread_id,source_message_id,created_by,created_at_ms,updated_at_ms) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        .{ id, companion_id, scope, workspace_id, thread_id, text, @as(i64, @intFromBool(manual_only)), @as(i64, @intFromBool(no_watch)), @as(i64, @intFromBool(no_link)), input.source_workspace_id, input.source_thread_id, input.source_message_id, created_by, now_ms, now_ms },
+        "insert into companion_rules(id,companion_id,scope,runtime_id,workspace_id,thread_id,text,manual_only,no_watch,no_link,source_workspace_id,source_thread_id,source_message_id,created_by,created_at_ms,updated_at_ms) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        .{ id, companion_id, scope, runtime_id, workspace_id, thread_id, text, @as(i64, @intFromBool(manual_only)), @as(i64, @intFromBool(no_watch)), @as(i64, @intFromBool(no_link)), input.source_workspace_id, input.source_thread_id, input.source_message_id, created_by, now_ms, now_ms },
     );
     return .{ .rule = (try findRule(conn, arena, companion_id, id)).?, .created = true };
 }
@@ -534,6 +570,7 @@ pub fn deleteRule(conn: zqlite.Conn, companion_id: []const u8, id: []const u8) !
 pub const Removed = struct {
     id: []const u8,
     scope: []const u8,
+    runtime_id: ?[]const u8 = null,
     workspace_id: ?[]const u8 = null,
     thread_id: ?[]const u8 = null,
     text: []const u8,
@@ -577,6 +614,23 @@ pub const BLOCKED_CODE = "rule_blocked";
 /// companion on (workspace, thread), or null.
 pub fn check(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: []const u8, workspace_id: []const u8, thread_id: ?[]const u8, action: Action) !?Hit {
     const rules = try applicableRules(conn, arena, companion_id, workspace_id, thread_id);
+    var index = rules.len;
+    while (index > 0) {
+        index -= 1;
+        const rule = rules[index];
+        const hit = switch (action) {
+            .link => rule.blocksLink(),
+            .watch => rule.blocksWatch(),
+            .schedule => rule.manual_only,
+        };
+        if (hit) return .{ .rule_id = rule.id, .text = rule.text };
+    }
+    return null;
+}
+
+/// Checks standing rules against a remote target `(runtime_id, workspace_id, thread_id)`.
+pub fn checkRemote(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: []const u8, runtime_id: []const u8, workspace_id: []const u8, thread_id: ?[]const u8, action: Action) !?Hit {
+    const rules = try applicableRemoteRules(conn, arena, companion_id, runtime_id, workspace_id, thread_id);
     var index = rules.len;
     while (index > 0) {
         index -= 1;
@@ -1153,4 +1207,32 @@ test "companion rules: every R9 method is reachable for paired clients with the 
         try std.testing.expectEqual(access.scopeBit(.chat_write), access.requiredScopeMaskForRpc(method) orelse return error.PairedMethodUnreachable);
         try std.testing.expect(headless.isMutatingMethod(method));
     }
+}
+
+test "companion rules: global and host-qualified rules apply to remote targets without leaking across hosts" {
+    var conn = try zqlite.open(":memory:", zqlite.OpenFlags.Create | zqlite.OpenFlags.EXResCode);
+    defer conn.close();
+    try conn.execNoArgs("create table workspaces (id integer primary key, workspace_id text unique, label text);");
+    try conn.execNoArgs("create table threads (id integer primary key, workspace_id integer, local_thread_id text, title text);");
+    try conn.execNoArgs("insert into workspaces(id, workspace_id, label) values(1, 'ws-shared', 'Local Shared');");
+    try initialize(conn);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Local workspace rule on ws-shared must NOT match remote host B's ws-shared
+    _ = try upsertRule(conn, arena, "cmp_1", .{ .scope = "workspace", .workspace_id = "ws-shared", .text = "Local no link", .no_link = true }, "user", 100);
+    try std.testing.expect((try check(conn, arena, "cmp_1", "ws-shared", null, .link)) != null);
+    try std.testing.expect((try checkRemote(conn, arena, "cmp_1", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "ws-shared", null, .link)) == null);
+
+    // Host-qualified rule on host B's ws-shared matches host B, NOT local or host C
+    _ = try upsertRule(conn, arena, "cmp_1", .{ .scope = "workspace", .runtime_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", .workspace_id = "ws-shared", .text = "Host B no watch", .no_watch = true }, "user", 200);
+    try std.testing.expect((try checkRemote(conn, arena, "cmp_1", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "ws-shared", null, .watch)) != null);
+    try std.testing.expect((try checkRemote(conn, arena, "cmp_1", "cccccccccccccccccccccccccccccccc", "ws-shared", null, .watch)) == null);
+    try std.testing.expect((try check(conn, arena, "cmp_1", "ws-shared", null, .watch)) == null);
+
+    // Global rule matches everywhere (local and every remote host)
+    _ = try upsertRule(conn, arena, "cmp_1", .{ .scope = "global", .text = "Global no link", .no_link = true }, "user", 300);
+    try std.testing.expect((try checkRemote(conn, arena, "cmp_1", "cccccccccccccccccccccccccccccccc", "ws-any", null, .link)) != null);
 }

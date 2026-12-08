@@ -1,0 +1,2059 @@
+//! Hermetic two-daemon integration scenario (`VERDE_IT_SCENARIO=remote_hosts`)
+//! covering acceptance criteria T1 through T18 from the companion remote hosts plan.
+//!
+//! Spawns two completely isolated in-process Verde daemons (A = origin, B = destination),
+//! each with its own temporary directory, SQLite store, stub provider (`chat_stub_mode = true`),
+//! and Unix-socket IPC listener. Never touches the user's running daemon, database,
+//! profile store, or OS keyring (`durable_credentials = false`).
+//!
+//! A pairs to B through B's real `daemon.access.pairing.create` + `daemon.access.pairing.exchange`
+//! RPCs, and routes calls through a `GatewayBridge` executing the production
+//! `access_protocol.requiredScopeMaskForRpc` fail-closed scope table, B's real
+//! `daemon.access.device.authorize` (revocation + scope + `max_access_mode` enforcement),
+//! supervised clamping, and gateway-owned `_gateway_actor` stamping (`access.actor.v1`).
+
+const std = @import("std");
+const headless = @import("headless");
+const platform_ipc = @import("platform/ipc.zig");
+const platform_runtime = @import("platform_runtime");
+const sessionizer = @import("terminal/sessionizer.zig");
+const cli_main = @import("cli/main.zig");
+const mcp_http = @import("mcp/http_server.zig");
+const caller_token = @import("daemon/caller_token.zig");
+const access_store = @import("daemon/access_store.zig");
+const remote_hosts = @import("daemon/remote_hosts.zig");
+const remote_hosts_store = @import("daemon/remote_hosts_store.zig");
+const profile = @import("runtime/profile.zig");
+const profile_store = @import("runtime/profile_store.zig");
+const manager_mod = @import("runtime/manager.zig");
+const connection = @import("runtime/connection.zig");
+const pair_client = @import("runtime/pair_client.zig");
+const zqlite = @import("zqlite");
+const paired_clients = @import("web_gateway_paired_clients");
+
+const access_protocol = headless.access_protocol;
+const gateway_auth = paired_clients.auth;
+const EMPTY_OBJ: struct {} = .{};
+
+// ---- Injectable test clock (for T8 unreachable threshold) -----------------------
+
+const TestClock = struct {
+    now_ms: std.atomic.Value(u64),
+
+    fn init(initial_ms: u64) TestClock {
+        return .{ .now_ms = .init(initial_ms) };
+    }
+
+    fn now(ctx: ?*anyopaque) u64 {
+        const self: *TestClock = @ptrCast(@alignCast(ctx.?));
+        return self.now_ms.load(.acquire);
+    }
+
+    fn advance(self: *TestClock, delta_ms: u64) void {
+        _ = self.now_ms.fetchAdd(delta_ms, .acq_rel);
+    }
+};
+
+// ---- In-process isolated daemon runner ------------------------------------------
+
+const DaemonRunner = struct {
+    allocator: std.mem.Allocator,
+    pref_path: []u8,
+    stop_requested: std.atomic.Value(bool) = .init(false),
+    ready: std.atomic.Value(bool) = .init(false),
+    failed: std.atomic.Value(bool) = .init(false),
+    daemon_ptr: std.atomic.Value(?*sessionizer.Daemon) = .init(null),
+    configure_ctx: ?*anyopaque = null,
+    configure_fn: ?sessionizer.TestDaemonConfigureFn = null,
+    thread: ?std.Thread = null,
+
+    fn start(
+        allocator: std.mem.Allocator,
+        pref_path: []const u8,
+        configure_ctx: ?*anyopaque,
+        configure_fn: ?sessionizer.TestDaemonConfigureFn,
+    ) !*DaemonRunner {
+        const self = try allocator.create(DaemonRunner);
+        errdefer allocator.destroy(self);
+        self.* = .{
+            .allocator = allocator,
+            .pref_path = try allocator.dupe(u8, pref_path),
+            .configure_ctx = configure_ctx,
+            .configure_fn = configure_fn,
+        };
+        errdefer allocator.free(self.pref_path);
+        self.thread = try std.Thread.spawn(.{}, threadMain, .{self});
+        const deadline = platform_runtime.unixTimestampMs() + 15_000;
+        while (!self.ready.load(.acquire)) {
+            if (self.failed.load(.acquire)) return error.TestDaemonStartFailed;
+            if (platform_runtime.unixTimestampMs() >= deadline) return error.TestDaemonStartTimeout;
+            platform_runtime.sleepMillis(5);
+        }
+        return self;
+    }
+
+    fn threadMain(self: *DaemonRunner) void {
+        sessionizer.runDaemonForTest(
+            self.allocator,
+            self.pref_path,
+            &self.stop_requested,
+            self,
+            onConfigure,
+            .{ .context = self, .notify = onReady },
+        ) catch |err| {
+            std.debug.print("remote_hosts_it daemon failed ({s}): {s}\n", .{ self.pref_path, @errorName(err) });
+            self.failed.store(true, .release);
+        };
+    }
+
+    fn onConfigure(raw: *anyopaque, daemon_instance: *sessionizer.Daemon) !void {
+        const self: *DaemonRunner = @ptrCast(@alignCast(raw));
+        self.daemon_ptr.store(daemon_instance, .release);
+        if (self.configure_fn) |cfg| {
+            try cfg(self.configure_ctx.?, daemon_instance);
+        }
+    }
+
+    fn onReady(raw: *anyopaque) !void {
+        const self: *DaemonRunner = @ptrCast(@alignCast(raw));
+        self.ready.store(true, .release);
+    }
+
+    fn daemon(self: *DaemonRunner) *sessionizer.Daemon {
+        return self.daemon_ptr.load(.acquire).?;
+    }
+
+    fn stopAndDestroy(self: *DaemonRunner) void {
+        self.stop_requested.store(true, .release);
+        if (sessionizer.defaultSocketPath(self.allocator, self.pref_path)) |endpoint| {
+            defer self.allocator.free(endpoint);
+            platform_ipc.wake(self.allocator, endpoint, .{
+                .max_message_bytes = 8 * 1024 * 1024,
+                .max_response_bytes = 8 * 1024 * 1024,
+                .timeout_ms = 5_000,
+            });
+        } else |_| {}
+        if (self.thread) |t| t.join();
+        self.thread = null;
+        self.allocator.free(self.pref_path);
+        self.allocator.destroy(self);
+    }
+};
+
+const DirectEndpointTransport = struct {
+    allocator: std.mem.Allocator,
+    endpoint: []const u8,
+
+    fn send(ctx: *anyopaque, request_json: []const u8) anyerror![]u8 {
+        const self: *DirectEndpointTransport = @ptrCast(@alignCast(ctx));
+        return platform_ipc.requestAlloc(self.allocator, self.endpoint, request_json, .{
+            .max_message_bytes = 8 * 1024 * 1024,
+            .max_response_bytes = 8 * 1024 * 1024,
+            .timeout_ms = 15_000,
+        });
+    }
+
+    fn client(self: *DirectEndpointTransport) headless.Client {
+        return headless.Client.init(self.allocator, self, send);
+    }
+};
+
+// ---- Production-policy GatewayBridge (A -> B) -----------------------------------
+// Executes the REAL production `packages/web_app/src/paired_clients.zig`
+// (`Manager.forward`: device authorization, supervised clamping + durable notice,
+// `_gateway_actor` strip & stamp, `device.self.*` scoping, gateway-owned client_id)
+// and `packages/web_app/src/auth.zig` (`PairCredentialManager`) against Daemon B.
+
+const GatewayBridge = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    daemon_b_pref: []const u8,
+    mutex: std.Io.Mutex = .init,
+    pair_creds: gateway_auth.PairCredentialManager,
+    paired_manager: paired_clients.Manager = .{},
+    last_bearer: [128]u8 = @splat(0),
+    last_bearer_len: usize = 0,
+
+    // Observability counters
+    rpc_to_b_count: std.atomic.Value(u64) = .init(0),
+    last_turn_start_access_mode: [64]u8 = @splat(0),
+    last_turn_start_access_mode_len: usize = 0,
+    last_turn_start_had_on_behalf_of: std.atomic.Value(bool) = .init(false),
+
+    // Fault injection toggles for T8, T9, T11, T13, P5
+    offline: std.atomic.Value(bool) = .init(false),
+    drop_next_turn_start_response: std.atomic.Value(bool) = .init(false),
+    strip_new_capabilities: std.atomic.Value(bool) = .init(false),
+    evict_bearer_once_on_rpc: std.atomic.Value(bool) = .init(false),
+    return_403_on_scope_denial: std.atomic.Value(bool) = .init(false),
+    override_runtime_id: ?[]const u8 = null,
+    override_instance_id: ?[]const u8 = null,
+
+    fn init(allocator: std.mem.Allocator, io: std.Io, daemon_b_pref: []const u8) !GatewayBridge {
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .daemon_b_pref = daemon_b_pref,
+            .pair_creds = try gateway_auth.PairCredentialManager.init(.{}),
+        };
+    }
+
+    fn deinit(self: *GatewayBridge) void {
+        self.pair_creds.deinit();
+    }
+
+    fn retain(_: ?*anyopaque) void {}
+    fn release(_: ?*anyopaque) void {}
+
+    fn dependencies(self: *GatewayBridge) manager_mod.Dependencies {
+        return .{
+            .rpc_backend = .{
+                .context = self,
+                .call = rpcCall,
+                .retain_context = retain,
+                .release_context = release,
+            },
+            .access_backend = .{
+                .context = self,
+                .call = accessCall,
+                .retain_context = retain,
+                .release_context = release,
+            },
+            .durable_credentials = false,
+        };
+    }
+
+    fn sendToDaemonBAlloc(self: *GatewayBridge, allocator: std.mem.Allocator, request_json: []const u8) ![]u8 {
+        const endpoint = try sessionizer.defaultSocketPath(allocator, self.daemon_b_pref);
+        defer allocator.free(endpoint);
+        return platform_ipc.requestAlloc(allocator, endpoint, request_json, .{
+            .max_message_bytes = 8 * 1024 * 1024,
+            .max_response_bytes = 8 * 1024 * 1024,
+            .timeout_ms = 15_000,
+        });
+    }
+
+    /// Adapter passed to production `paired_clients.Manager.forward` so every
+    /// forwarded JSON-RPC call hits Daemon B over Unix IPC while recording
+    /// wire observability and applying hermetic fault hooks.
+    const DaemonBAdapter = struct {
+        bridge: *GatewayBridge,
+        allocator: std.mem.Allocator,
+
+        pub const CallResult = struct {
+            json: []u8,
+        };
+
+        pub fn callRaw(self: *DaemonBAdapter, request_json: []const u8) !CallResult {
+            var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+
+            var method: []const u8 = "";
+            var req_id: std.json.Value = .null;
+            if (std.json.parseFromSlice(std.json.Value, arena, request_json, .{})) |parsed| {
+                if (parsed.value == .object) {
+                    method = jsonStr(parsed.value.object.get("method")) orelse "";
+                    req_id = parsed.value.object.get("id") orelse .null;
+                    if (std.mem.eql(u8, method, "chat.turn.start")) {
+                        if (parsed.value.object.get("params")) |p| {
+                            if (p == .object) {
+                                const mode_seen = jsonStr(p.object.get("access_mode")) orelse "full_access";
+                                self.bridge.mutex.lockUncancelable(self.bridge.io);
+                                const n = @min(mode_seen.len, self.bridge.last_turn_start_access_mode.len);
+                                @memcpy(self.bridge.last_turn_start_access_mode[0..n], mode_seen[0..n]);
+                                self.bridge.last_turn_start_access_mode_len = n;
+                                self.bridge.mutex.unlock(self.bridge.io);
+                                self.bridge.last_turn_start_had_on_behalf_of.store(p.object.contains("on_behalf_of"), .release);
+                            }
+                        }
+                    }
+                    // If `override_instance_id` is set and the request target carries an older instance_id,
+                    // reject with `runtime_identity_mismatch` just like B does after state recreation.
+                    if (self.bridge.override_instance_id) |new_inst| {
+                        if (parsed.value.object.get("target")) |t| {
+                            if (t == .object) {
+                                if (jsonStr(t.object.get("instance_id"))) |req_inst| {
+                                    if (!std.mem.eql(u8, req_inst, new_inst)) {
+                                        return .{ .json = try std.json.Stringify.valueAlloc(self.allocator, .{
+                                            .jsonrpc = "2.0",
+                                            .id = req_id,
+                                            .@"error" = .{
+                                                .code = headless.protocol.ERR_RUNTIME_IDENTITY_MISMATCH,
+                                                .message = "runtime instance changed",
+                                            },
+                                        }, .{}) };
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else |_| {}
+
+            const raw_resp = try self.bridge.sendToDaemonBAlloc(self.allocator, request_json);
+
+            // T9 fault hook: drop response to `chat.turn.start` ONCE AFTER B started the turn!
+            if (std.mem.eql(u8, method, "chat.turn.start") and self.bridge.drop_next_turn_start_response.swap(false, .acq_rel)) {
+                self.allocator.free(raw_resp);
+                return error.ConnectionClosed;
+            }
+
+            // Rewrite `core.status` / `core.capabilities` for T11 / T13 fault tests when armed.
+            if ((std.mem.eql(u8, method, "core.status") and (self.bridge.override_runtime_id != null or self.bridge.override_instance_id != null or self.bridge.strip_new_capabilities.load(.acquire))) or
+                (std.mem.eql(u8, method, "core.capabilities") and self.bridge.strip_new_capabilities.load(.acquire)))
+            {
+                defer self.allocator.free(raw_resp);
+                var rparsed = std.json.parseFromSlice(std.json.Value, arena, raw_resp, .{ .allocate = .alloc_always }) catch return .{ .json = try self.allocator.dupe(u8, raw_resp) };
+                if (rparsed.value == .object) {
+                    if (rparsed.value.object.getPtr("result")) |res| {
+                        if (res.* == .object) {
+                            if (self.bridge.override_runtime_id) |rid| {
+                                try res.object.put(arena, "runtime_id", .{ .string = rid });
+                            }
+                            if (self.bridge.override_instance_id) |iid| {
+                                try res.object.put(arena, "instance_id", .{ .string = iid });
+                            }
+                            if (self.bridge.strip_new_capabilities.load(.acquire)) {
+                                if (res.object.getPtr("runtime_capabilities")) |rc| {
+                                    if (rc.* == .array) {
+                                        var filtered: std.json.Array = .init(arena);
+                                        for (rc.array.items) |item| {
+                                            if (item == .string and (std.mem.eql(u8, item.string, headless.protocol.COMPANION_REMOTE_HOSTS_CAPABILITY) or
+                                                std.mem.eql(u8, item.string, headless.protocol.ACCESS_ACTOR_CAPABILITY)))
+                                            {
+                                                continue;
+                                            }
+                                            try filtered.append(item);
+                                        }
+                                        rc.* = .{ .array = filtered };
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return .{ .json = try std.json.Stringify.valueAlloc(self.allocator, rparsed.value, .{}) };
+            }
+
+            return .{ .json = raw_resp };
+        }
+    };
+
+    /// Implements `POST /auth/access-token` using B's real `daemon.access.device.authenticate`
+    /// RPC and production `gateway_auth.PairCredentialManager.issueAccessToken`.
+    fn accessCall(
+        raw_ctx: ?*anyopaque,
+        allocator: std.mem.Allocator,
+        _: manager_mod.TransportTarget,
+        path: []const u8,
+        authorization: ?[]const u8,
+        body: []const u8,
+    ) pair_client.Error![]u8 {
+        const self: *GatewayBridge = @ptrCast(@alignCast(raw_ctx.?));
+        if (self.offline.load(.acquire)) return error.NetworkUnavailable;
+        if (std.mem.eql(u8, path, access_protocol.HTTP_PAIR_EXCHANGE_PATH)) {
+            var arena_state = std.heap.ArenaAllocator.init(allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            const parsed_body = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch return error.ProtocolRejected;
+            const ex_req = std.json.Stringify.valueAlloc(arena, .{
+                .jsonrpc = "2.0",
+                .id = 1,
+                .method = access_protocol.METHOD_DAEMON_PAIRING_EXCHANGE,
+                .params = parsed_body,
+            }, .{}) catch return error.OutOfMemory;
+            const ex_resp = self.sendToDaemonBAlloc(arena, ex_req) catch return error.NetworkUnavailable;
+            const ex_parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, ex_resp, .{}) catch return error.ProtocolRejected;
+            if (ex_parsed != .object) return error.ProtocolRejected;
+            if (ex_parsed.object.get("error") != null) return error.AuthenticationRequired;
+            const res = ex_parsed.object.get("result") orelse return error.ProtocolRejected;
+            return std.json.Stringify.valueAlloc(allocator, res, .{}) catch return error.OutOfMemory;
+        }
+        if (!std.mem.eql(u8, path, access_protocol.HTTP_ACCESS_TOKEN_PATH)) return error.ProtocolRejected;
+        const auth_header = authorization orelse return error.AuthenticationRequired;
+        const prefix = access_protocol.DEVICE_AUTHORIZATION_SCHEME ++ " ";
+        if (!std.mem.startsWith(u8, auth_header, prefix)) return error.AuthenticationRequired;
+        const rest = auth_header[prefix.len..];
+        const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return error.AuthenticationRequired;
+        const device_id = rest[0..dot];
+        const device_credential = rest[dot + 1 ..];
+
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        if (access_protocol.parseAccessTokenRequest(arena, body)) |_| {} else |_| {}
+
+        // Authenticate against B's REAL `daemon.access.device.authenticate`.
+        const auth_req = std.json.Stringify.valueAlloc(arena, .{
+            .jsonrpc = "2.0",
+            .id = 1,
+            .method = access_protocol.METHOD_DAEMON_DEVICE_AUTHENTICATE,
+            .params = .{
+                .access_protocol_version = access_protocol.ACCESS_PROTOCOL_VERSION,
+                .device_id = device_id,
+                .device_credential = device_credential,
+                .requested_scopes = &[_][]const u8{"runtime:read"},
+            },
+        }, .{}) catch return error.OutOfMemory;
+        const auth_resp = self.sendToDaemonBAlloc(arena, auth_req) catch return error.NetworkUnavailable;
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, auth_resp, .{}) catch return error.ProtocolRejected;
+        if (parsed != .object or parsed.object.get("error") != null) return error.AuthenticationRequired;
+
+        // Fetch the device's full granted scopes from B's REAL `daemon.access.device.list`.
+        const list_req = std.json.Stringify.valueAlloc(arena, .{
+            .jsonrpc = "2.0",
+            .id = 2,
+            .method = access_protocol.METHOD_DAEMON_DEVICE_LIST,
+            .params = access_protocol.DeviceListRequest{ .access_protocol_version = access_protocol.ACCESS_PROTOCOL_VERSION },
+        }, .{}) catch return error.OutOfMemory;
+        const list_resp = self.sendToDaemonBAlloc(arena, list_req) catch return error.NetworkUnavailable;
+        const list_parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, list_resp, .{}) catch return error.ProtocolRejected;
+        var granted_scopes: std.ArrayList([]const u8) = .empty;
+        var granted_mask: u16 = 0;
+        if (list_parsed == .object) {
+            if (list_parsed.object.get("result")) |res| {
+                if (res == .object) {
+                    if (res.object.get("devices")) |devs| {
+                        if (devs == .array) {
+                            for (devs.array.items) |dev| {
+                                if (dev != .object) continue;
+                                const did = jsonStr(dev.object.get("device_id")) orelse continue;
+                                if (!std.mem.eql(u8, did, device_id)) continue;
+                                if (dev.object.get("scopes")) |sc_arr| {
+                                    if (sc_arr == .array) {
+                                        for (sc_arr.array.items) |sc_val| {
+                                            if (sc_val == .string) {
+                                                granted_scopes.append(arena, sc_val.string) catch return error.OutOfMemory;
+                                                if (access_protocol.parseScope(sc_val.string)) |sc| {
+                                                    granted_mask |= access_protocol.scopeBit(sc);
+                                                } else |_| {}
+                                            }
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        const now_mono = gateway_auth.nowMillis(self.io);
+        const now_unix = platform_runtime.unixTimestampMs();
+        var issued = self.pair_creds.issueAccessToken(self.io, device_id, granted_mask, now_mono, now_unix) catch return error.AuthenticationRequired;
+        defer issued.clear();
+
+        self.mutex.lockUncancelable(self.io);
+        const blen = @min(issued.value.len, self.last_bearer.len);
+        @memcpy(self.last_bearer[0..blen], issued.value[0..blen]);
+        self.last_bearer_len = blen;
+        self.mutex.unlock(self.io);
+
+        return std.json.Stringify.valueAlloc(allocator, .{
+            .access_protocol_version = access_protocol.ACCESS_PROTOCOL_VERSION,
+            .access_token = issued.value[0..],
+            .token_type = "Bearer",
+            .expires_at_ms = issued.expires_at_ms,
+            .scopes = granted_scopes.items,
+        }, .{}) catch return error.OutOfMemory;
+    }
+
+    /// Implements `POST /api/rpc` using production `gateway_auth.PairCredentialManager`,
+    /// `access_protocol.requiredScopeMaskForRpc`, B's real `daemon.access.device.authorize`,
+    /// and production `paired_clients.Manager.forward`.
+    fn rpcCall(
+        raw_ctx: ?*anyopaque,
+        allocator: std.mem.Allocator,
+        _: manager_mod.TransportTarget,
+        bearer: []const u8,
+        raw_body: []const u8,
+    ) connection.TransportError![]u8 {
+        const self: *GatewayBridge = @ptrCast(@alignCast(raw_ctx.?));
+        if (self.offline.load(.acquire)) return error.NetworkUnavailable;
+
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        // 1. Validate bearer via production `PairCredentialManager`.
+        // Optional fault: simulate sibling local process (`verde-gui`) evicting the
+        // bearer slot on an older 1-slot gateway right before a foreground RPC.
+        if (self.evict_bearer_once_on_rpc.swap(false, .acq_rel)) {
+            return error.AuthenticationRequired;
+        }
+        const now_mono = gateway_auth.nowMillis(self.io);
+        const claims = (self.pair_creds.validateAccessToken(self.io, bearer, now_mono) catch return error.AuthenticationRequired) orelse return error.AuthenticationRequired;
+
+        // 2. Parse JSON-RPC method & id.
+        var parsed = std.json.parseFromSlice(std.json.Value, arena, raw_body, .{ .allocate = .alloc_always }) catch return error.ProtocolRejected;
+        if (parsed.value != .object) return error.ProtocolRejected;
+        const root = &parsed.value.object;
+        const method = jsonStr(root.get("method")) orelse return error.ProtocolRejected;
+        const req_id = root.get("id") orelse .null;
+
+        // 3. Production fail-closed `PAIRED_RPC_METHODS` scope table check!
+        const required_mask = access_protocol.requiredScopeMaskForRpc(method) orelse {
+            if (self.return_403_on_scope_denial.load(.acquire)) return error.PermissionDenied;
+            return std.json.Stringify.valueAlloc(allocator, .{
+                .jsonrpc = "2.0",
+                .id = req_id,
+                .@"error" = .{ .code = "forbidden", .message = "method is not exposed to paired clients" },
+            }, .{}) catch return error.OutOfMemory;
+        };
+        if (!access_protocol.scopeMaskContains(claims.scope_mask, required_mask)) {
+            if (self.return_403_on_scope_denial.load(.acquire)) return error.PermissionDenied;
+            return std.json.Stringify.valueAlloc(allocator, .{
+                .jsonrpc = "2.0",
+                .id = req_id,
+                .@"error" = .{ .code = "insufficient_scope", .message = "paired device lacks required scope" },
+            }, .{}) catch return error.OutOfMemory;
+        }
+        const req_scope_names = access_protocol.scopeNamesAlloc(arena, required_mask) catch return error.OutOfMemory;
+
+        // 4. Production `daemon.access.device.authorize` on B (revocation + durable scope check).
+        const authz_req = std.json.Stringify.valueAlloc(arena, .{
+            .jsonrpc = "2.0",
+            .id = 0,
+            .method = access_protocol.METHOD_DAEMON_DEVICE_AUTHORIZE,
+            .params = access_protocol.DeviceAuthorizeRequest{
+                .access_protocol_version = access_protocol.ACCESS_PROTOCOL_VERSION,
+                .device_id = &claims.device_id,
+                .required_scopes = req_scope_names,
+            },
+        }, .{}) catch return error.OutOfMemory;
+        const authz_raw = self.sendToDaemonBAlloc(arena, authz_req) catch return error.NetworkUnavailable;
+        const authz_parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, authz_raw, .{}) catch return error.ProtocolRejected;
+        if (authz_parsed != .object) return error.ProtocolRejected;
+        if (authz_parsed.object.get("error")) |err_val| {
+            const code = if (err_val == .object) (jsonStr(err_val.object.get("code")) orelse "forbidden") else "forbidden";
+            const msg = if (err_val == .object) (jsonStr(err_val.object.get("message")) orelse "denied") else "denied";
+            if (std.mem.eql(u8, code, "authentication_rejected") or std.mem.eql(u8, code, "device_revoked") or std.mem.eql(u8, code, "resource_not_found")) {
+                self.pair_creds.clearDeviceCredentials(self.io, &claims.device_id) catch {};
+                var close_adapter: DaemonBAdapter = .{ .bridge = self, .allocator = allocator };
+                self.paired_manager.closeDevice(allocator, self.io, &close_adapter, &claims.device_id) catch {};
+                return error.AuthenticationRequired;
+            }
+            return std.json.Stringify.valueAlloc(allocator, .{
+                .jsonrpc = "2.0",
+                .id = req_id,
+                .@"error" = .{ .code = code, .message = msg },
+            }, .{}) catch return error.OutOfMemory;
+        }
+
+        // Count every RPC that reached B past authorization.
+        _ = self.rpc_to_b_count.fetchAdd(1, .acq_rel);
+
+        // 5. Route through the REAL production `paired_clients.Manager.forward`!
+        var adapter: DaemonBAdapter = .{ .bridge = self, .allocator = allocator };
+        return self.paired_manager.forward(allocator, self.io, claims, raw_body, &adapter) catch |err| switch (err) {
+            error.ConnectionClosed => return error.ConnectionClosed,
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.NetworkUnavailable,
+        };
+    }
+
+    fn lastBearer(self: *GatewayBridge, buf: []u8) []const u8 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const n = @min(self.last_bearer_len, buf.len);
+        @memcpy(buf[0..n], self.last_bearer[0..n]);
+        return buf[0..n];
+    }
+
+    fn lastAccessMode(self: *GatewayBridge, buf: []u8) []const u8 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const n = @min(self.last_turn_start_access_mode_len, buf.len);
+        @memcpy(buf[0..n], self.last_turn_start_access_mode[0..n]);
+        return buf[0..n];
+    }
+};
+
+// ---- Helpers --------------------------------------------------------------------
+
+fn jsonObjField(v: ?std.json.Value, key: []const u8) ?std.json.Value {
+    const val = v orelse return null;
+    if (val != .object) return null;
+    return val.object.get(key);
+}
+
+fn jsonStr(v: ?std.json.Value) ?[]const u8 {
+    const val = v orelse return null;
+    return if (val == .string) val.string else null;
+}
+
+fn jsonBool(v: ?std.json.Value) ?bool {
+    const val = v orelse return null;
+    return if (val == .bool) val.bool else null;
+}
+
+fn jsonInt(v: ?std.json.Value) ?i64 {
+    const val = v orelse return null;
+    return if (val == .integer) val.integer else null;
+}
+
+const McpCallResult = struct {
+    is_error: bool,
+    payload: std.json.Value,
+    raw_text: []const u8,
+};
+
+fn callMcpTool(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    tool_name: []const u8,
+    arguments: anytype,
+    caller_tok: ?[]const u8,
+) !McpCallResult {
+    const body = try std.json.Stringify.valueAlloc(arena, .{
+        .jsonrpc = "2.0",
+        .id = 1,
+        .method = "tools/call",
+        .params = .{
+            .name = tool_name,
+            .arguments = arguments,
+        },
+    }, .{ .emit_null_optional_fields = false });
+    const ctx: mcp_http.RequestContext = .{
+        .protocol_version = mcp_http.MODERN_PROTOCOL_VERSION,
+        .client_name = "remote-hosts-it",
+        .owner = "remote-hosts-it",
+        .caller_token = caller_tok,
+    };
+    const reply = (try cli_main.handleMcpHttpRequest(arena, io, body, ctx)) orelse return error.McpNoReply;
+    const outer = try std.json.parseFromSliceLeaky(std.json.Value, arena, reply, .{});
+    if (jsonObjField(outer, "error")) |rpc_err| {
+        return .{ .is_error = true, .payload = rpc_err, .raw_text = reply };
+    }
+    const res = jsonObjField(outer, "result") orelse return error.McpMissingResult;
+    var is_err = jsonBool(jsonObjField(res, "isError")) orelse false;
+    const content = jsonObjField(res, "content") orelse return error.McpMissingContent;
+    if (content != .array or content.array.items.len == 0) return error.McpEmptyContent;
+    const text = jsonStr(jsonObjField(content.array.items[0], "text")) orelse return error.McpMissingText;
+    const parsed_text = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch std.json.Value{ .string = text };
+    if (jsonObjField(parsed_text, "error") != null) is_err = true;
+    if (jsonBool(jsonObjField(parsed_text, "ok"))) |ok_v| if (!ok_v) {
+        is_err = true;
+    };
+    const payload = if (!is_err) (jsonObjField(parsed_text, "result") orelse parsed_text) else parsed_text;
+    return .{ .is_error = is_err, .payload = payload, .raw_text = text };
+}
+
+fn errorCodeOf(res: McpCallResult) ?[]const u8 {
+    if (jsonStr(jsonObjField(res.payload, "code"))) |c| return c;
+    if (jsonObjField(res.payload, "error")) |e| {
+        if (jsonStr(jsonObjField(e, "code"))) |c| return c;
+    }
+    return null;
+}
+
+const PairedDeviceCreds = struct {
+    device_id: []const u8,
+    device_credential: []const u8,
+};
+
+fn pairDeviceOnB(
+    arena: std.mem.Allocator,
+    client_b: *headless.Client,
+    label: []const u8,
+    preset: ?access_protocol.PairingPreset,
+) !PairedDeviceCreds {
+    var created = try client_b.call(access_protocol.METHOD_DAEMON_PAIRING_GRANT_CREATE, access_protocol.PairingGrantCreateRequest{
+        .access_protocol_version = access_protocol.ACCESS_PROTOCOL_VERSION,
+        .label = label,
+        .preset = preset,
+    });
+    if (!created.response.isOk()) return error.PairCreateFailed;
+    const grant_id = try arena.dupe(u8, jsonStr(jsonObjField(created.response.result, "grant_id")).?);
+    const pairing_token = try arena.dupe(u8, jsonStr(jsonObjField(created.response.result, "pairing_token")).?);
+
+    var exchanged = try client_b.call(access_protocol.METHOD_DAEMON_PAIRING_EXCHANGE, .{
+        .access_protocol_version = access_protocol.ACCESS_PROTOCOL_VERSION,
+        .grant_id = grant_id,
+        .pairing_token = pairing_token,
+        .device_label = label,
+    });
+    if (!exchanged.response.isOk()) return error.PairExchangeFailed;
+    const device_id = try arena.dupe(u8, jsonStr(jsonObjField(exchanged.response.result, "device_id")).?);
+    const device_credential = try arena.dupe(u8, jsonStr(jsonObjField(exchanged.response.result, "device_credential")).?);
+    return .{ .device_id = device_id, .device_credential = device_credential };
+}
+
+fn savePairedProfile(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    profiles_path: []const u8,
+    label: []const u8,
+    device_id: []const u8,
+    runtime_id: []const u8,
+    instance_id: []const u8,
+) ![]u8 {
+    var p = try profile.Profile.createPairedDirect(allocator, io, label, "https://lightning.test", null);
+    defer p.deinit(allocator);
+    const cred_ref = try std.fmt.allocPrint(allocator, "verde-runtime/{s}/device", .{device_id});
+    defer allocator.free(cred_ref);
+    try p.setPairedDevice(allocator, device_id, cred_ref);
+    try p.setExpectedIdentity(allocator, runtime_id, instance_id);
+    p.desired_enabled = true;
+    const id = try allocator.dupe(u8, p.id);
+    errdefer allocator.free(id);
+    try profile_store.saveAtPath(allocator, io, profiles_path, &.{p});
+    return id;
+}
+
+fn waitTurnTerminalOnClient(io: std.Io, client: *headless.Client, turn_id: []const u8) !void {
+    const deadline = platform_runtime.unixTimestampMs() + 10_000;
+    while (true) {
+        var tail = try client.call("chat.turn.tail", .{ .turn_id = turn_id });
+        if (tail.response.isOk()) {
+            const st = jsonStr(jsonObjField(tail.response.result, "status")) orelse "";
+            if (std.mem.eql(u8, st, "completed") or std.mem.eql(u8, st, "failed") or std.mem.eql(u8, st, "aborted")) return;
+        }
+        if (platform_runtime.unixTimestampMs() >= deadline) return error.WaitTurnTerminalTimeout;
+        try io.sleep(.fromMilliseconds(15), .awake);
+    }
+}
+
+fn waitRemoteTaskState(
+    io: std.Io,
+    daemon_a: *sessionizer.Daemon,
+    conn_a: zqlite.Conn,
+    turn_id: []const u8,
+    wanted_state: []const u8,
+) !void {
+    const deadline = platform_runtime.unixTimestampMs() + 10_000;
+    while (true) {
+        _ = sessionizer.runRemoteWatcherTick(daemon_a, true) catch 0;
+        var row = try conn_a.row("select state from remote_tasks where turn_id=?", .{turn_id});
+        if (row) |*r| {
+            const st = r.text(0);
+            const matched = std.mem.eql(u8, st, wanted_state);
+            r.deinit();
+            if (matched) return;
+        }
+        if (platform_runtime.unixTimestampMs() >= deadline) {
+            std.debug.print("timeout waiting for remote_tasks turn_id={s} state={s}\n", .{ turn_id, wanted_state });
+            return error.WaitRemoteTaskStateTimeout;
+        }
+        try io.sleep(.fromMilliseconds(20), .awake);
+    }
+}
+
+fn waitDeliveryCount(io: std.Io, conn_a: zqlite.Conn, task_id: []const u8, status: []const u8, expected: i64) !void {
+    const deadline = platform_runtime.unixTimestampMs() + 10_000;
+    while (true) {
+        var row = (try conn_a.row("select count(*) from remote_deliveries where task_id=? and status=? and delivered=1", .{ task_id, status })).?;
+        const count = row.int(0);
+        row.deinit();
+        if (count == expected) return;
+        if (platform_runtime.unixTimestampMs() >= deadline) {
+            std.debug.print("timeout waiting for delivery task={s} status={s} got={d} want={d}\n", .{ task_id, status, count, expected });
+            return error.WaitDeliveryCountTimeout;
+        }
+        try io.sleep(.fromMilliseconds(20), .awake);
+    }
+}
+
+const RouterConfigureCtx = struct {
+    profiles_path: []const u8,
+    bridge: *GatewayBridge,
+    clock: *TestClock,
+    hydrate_profile_id: ?[]const u8 = null,
+    hydrate_credential: ?[]const u8 = null,
+
+    fn configure(raw: *anyopaque, daemon: *sessionizer.Daemon) !void {
+        const self: *RouterConfigureCtx = @ptrCast(@alignCast(raw));
+        try daemon.remote_hosts.configureForTest(.{
+            .profile_path = self.profiles_path,
+            .dependencies = self.bridge.dependencies(),
+            .clock_ctx = self.clock,
+            .clock_fn = TestClock.now,
+            .busy_retry_budget_ms = 2_000,
+            .initial_connect_wait_ms = 2_000,
+            .rpc_timeout_ms = 10_000,
+        });
+        if (self.hydrate_profile_id) |pid| {
+            if (self.hydrate_credential) |cred| {
+                try daemon.remote_hosts.hydrateDeviceCredential(pid, cred);
+            }
+        }
+    }
+};
+
+// ---- Main scenario entry point --------------------------------------------------
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+pub fn run(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root_dir: []const u8,
+    installEndpointFn: *const fn (std.mem.Allocator, []const u8) anyerror!void,
+) !void {
+    if (setenv(sessionizer.SESSION_DAEMON_CHAT_STUB_ENV_NAME, "1", 1) != 0) return error.SetEnvFailed;
+    defer _ = unsetenv(sessionizer.SESSION_DAEMON_CHAT_STUB_ENV_NAME);
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const pref_a = try std.fs.path.join(arena, &.{ root_dir, "daemon-a" });
+    const pref_b = try std.fs.path.join(arena, &.{ root_dir, "daemon-b" });
+    const profiles_path = try std.fs.path.join(arena, &.{ root_dir, "runtime_profiles.json" });
+    try std.Io.Dir.cwd().createDirPath(io, pref_a);
+    try std.Io.Dir.cwd().createDirPath(io, pref_b);
+    try profile_store.saveAtPath(allocator, io, profiles_path, &.{});
+
+    // Point `cli_main.handleMcpHttpRequest` at Daemon A's isolated socket.
+    try installEndpointFn(allocator, pref_a);
+
+    var clock = TestClock.init(1_000_000);
+    var bridge = try GatewayBridge.init(allocator, io, pref_b);
+    defer bridge.deinit();
+
+    // Start isolated Daemon B first.
+    var runner_b = try DaemonRunner.start(allocator, pref_b, null, null);
+    defer runner_b.stopAndDestroy();
+
+    // Start isolated Daemon A with hermetic router config (zero profiles initially!).
+    var cfg_ctx: RouterConfigureCtx = .{
+        .profiles_path = profiles_path,
+        .bridge = &bridge,
+        .clock = &clock,
+    };
+    var runner_a = try DaemonRunner.start(allocator, pref_a, &cfg_ctx, RouterConfigureCtx.configure);
+    var active_runner_a: ?*DaemonRunner = runner_a;
+    defer if (active_runner_a) |r| r.stopAndDestroy();
+
+    const endpoint_a = try sessionizer.defaultSocketPath(arena, pref_a);
+    const endpoint_b = try sessionizer.defaultSocketPath(arena, pref_b);
+    var transport_a: DirectEndpointTransport = .{ .allocator = arena, .endpoint = endpoint_a };
+    var client_a = transport_a.client();
+    var transport_b: DirectEndpointTransport = .{ .allocator = arena, .endpoint = endpoint_b };
+    var client_b = transport_b.client();
+
+    // Get B's runtime identity and seed B's workspace + repo binding + readable thread.
+    var status_b = try client_b.call("core.status", EMPTY_OBJ);
+    if (!status_b.response.isOk()) return error.RemoteItStatusB;
+    const b_status = try client_b.decodeStatus(&status_b);
+    const b_runtime_id = try arena.dupe(u8, b_status.runtime_id);
+    const b_instance_id = try arena.dupe(u8, b_status.instance_id);
+
+    var reg_b = try client_b.call(headless.registry.METHOD_DAEMON_CLIENT_REGISTER, .{ .persistent = false });
+    const cid_b = (try client_b.decodeClientRegister(&reg_b)).client_id;
+    _ = try client_b.call(headless.store.METHOD_WORKSPACE_UPSERT, headless.store.WorkspaceUpsertRequest{
+        .mutation = .{ .request_key = "it-ws-b", .client_id = cid_b },
+        .workspace = .{ .workspace_id = "ws-b", .label = "Remote Project", .path = pref_b },
+    });
+    _ = try client_b.call(headless.store.METHOD_WORKSPACE_REPOSITORY_UPSERT, headless.store.WorkspaceRepositoryUpsertRequest{
+        .mutation = .{ .request_key = "it-repo-b", .client_id = cid_b },
+        .workspace_id = "ws-b",
+        .repository = .{ .repository_id = "primary", .label = "Primary" },
+    });
+    _ = try client_b.call(headless.store.METHOD_WORKSPACE_REPOSITORY_BINDING_UPSERT, headless.store.WorkspaceRepositoryBindingUpsertRequest{
+        .mutation = .{ .request_key = "it-bind-b", .client_id = cid_b },
+        .workspace_id = "ws-b",
+        .repository_id = "primary",
+        .binding = .{ .runtime_id = b_runtime_id, .root_path = pref_b },
+    });
+    _ = try client_b.call(headless.store.METHOD_CHAT_THREAD_UPSERT, headless.store.ThreadUpsertRequest{
+        .mutation = .{ .request_key = "it-thr-b-read", .client_id = cid_b },
+        .workspace_id = "ws-b",
+        .thread = .{ .local_thread_id = "thread-b-read", .title = "Remote History Thread", .provider = "codex", .harness = "local_cli" },
+    });
+    _ = try client_b.call(headless.store.METHOD_CHAT_MESSAGE_APPEND, headless.store.MessageAppendRequest{
+        .mutation = .{ .request_key = "it-msg-b-read", .client_id = cid_b },
+        .workspace_id = "ws-b",
+        .thread_id = "thread-b-read",
+        .message = .{ .message_id = "msg-b-1", .role = "assistant", .author = "Codex", .body = "Remote B transcript sentinel" },
+    });
+
+    // Seed Daemon A with a local workspace having the SAME workspace_id `ws-b` (for T15!),
+    // a plain non-companion thread (for T17c!), and a real companion Juniper!
+    var reg_a = try client_a.call(headless.registry.METHOD_DAEMON_CLIENT_REGISTER, .{ .persistent = false });
+    const cid_a = (try client_a.decodeClientRegister(&reg_a)).client_id;
+    _ = try client_a.call(headless.store.METHOD_WORKSPACE_UPSERT, headless.store.WorkspaceUpsertRequest{
+        .mutation = .{ .request_key = "it-ws-a-shadow", .client_id = cid_a },
+        .workspace = .{ .workspace_id = "ws-b", .label = "Local Shadow Workspace", .path = pref_a },
+    });
+    _ = try client_a.call(headless.store.METHOD_CHAT_THREAD_UPSERT, headless.store.ThreadUpsertRequest{
+        .mutation = .{ .request_key = "it-thr-a-plain", .client_id = cid_a },
+        .workspace_id = "ws-b",
+        .thread = .{ .local_thread_id = "plain-thread", .title = "Plain Local Chat", .provider = "codex", .harness = "local_cli" },
+    });
+    var cmp_created = try client_a.call("companion.create", .{
+        .name = "Juniper",
+        .provider = "codex",
+        .model = "gpt-5",
+    });
+    if (!cmp_created.response.isOk()) return error.RemoteItCompanionCreate;
+    const cmp_obj = jsonObjField(cmp_created.response.result, "companion").?;
+    const cmp_id = try arena.dupe(u8, jsonStr(jsonObjField(cmp_obj, "id")).?);
+    const cmp_thread = try arena.dupe(u8, jsonStr(jsonObjField(cmp_obj, "thread_id")).?);
+    // Wait for Juniper's onboarding kickoff turn to finish so her thread is idle.
+    try waitTurnTerminalOnClient(io, &client_a, try std.fmt.allocPrint(arena, "onboard:{s}", .{cmp_id}));
+
+    const cmp_token = try caller_token.mintAlloc(arena, "verde-companions", cmp_thread);
+    const plain_token = try caller_token.mintAlloc(arena, "ws-b", "plain-thread");
+
+    // Open direct read-only SQLite handles for assertions on A and B.
+    const db_a_path = try std.fs.path.joinZ(arena, &.{ pref_a, "state.sqlite" });
+    const db_b_path = try std.fs.path.joinZ(arena, &.{ pref_b, "state.sqlite" });
+    const conn_a = try zqlite.open(db_a_path, zqlite.OpenFlags.ReadOnly | zqlite.OpenFlags.EXResCode);
+    defer conn_a.close();
+    const conn_b = try zqlite.open(db_b_path, zqlite.OpenFlags.ReadOnly | zqlite.OpenFlags.EXResCode);
+    defer conn_b.close();
+
+    // =========================================================================
+    // T13a: Zero paired hosts -> list_hosts local-only, 0 service inits / keyring touches
+    // =========================================================================
+    {
+        const local_ws = try callMcpTool(arena, io, "list_workspaces", EMPTY_OBJ, null);
+        if (local_ws.is_error) return error.T13LocalWsFailed;
+        if (runner_a.daemon().remote_hosts.service_init_count.load(.acquire) != 0) return error.T13UnexpectedServiceInit;
+
+        const empty_hosts = try callMcpTool(arena, io, "list_hosts", EMPTY_OBJ, cmp_token);
+        if (empty_hosts.is_error) return error.T13ListHostsFailed;
+        const hosts_arr = jsonObjField(empty_hosts.payload, "hosts").?.array.items;
+        if (hosts_arr.len != 1 or !(jsonBool(jsonObjField(hosts_arr[0], "local")) orelse false)) return error.T13ExpectedLocalOnly;
+        std.debug.print("remote_hosts_it: PASS T13a (zero paired hosts lazy start)\n", .{});
+    }
+
+    // =========================================================================
+    // Pair A to B (Full default!) & T1: Discovery
+    // =========================================================================
+    const full_creds = try pairDeviceOnB(arena, &client_b, "Origin A Full", null);
+    const profile_id = try savePairedProfile(allocator, io, profiles_path, "lightning", full_creds.device_id, b_runtime_id, b_instance_id);
+    defer allocator.free(profile_id);
+    cfg_ctx.hydrate_profile_id = profile_id;
+    cfg_ctx.hydrate_credential = full_creds.device_credential;
+    try runner_a.daemon().remote_hosts.hydrateDeviceCredential(profile_id, full_creds.device_credential);
+    try runner_a.daemon().remote_hosts.reloadProfiles(.foreground);
+    try runner_a.daemon().remote_hosts.reloadProfiles(.background);
+
+    {
+        const hosts_res = try callMcpTool(arena, io, "list_hosts", EMPTY_OBJ, cmp_token);
+        if (hosts_res.is_error) return error.T1ListHostsFailed;
+        // Never leak credentials or tokens in list_hosts output.
+        if (std.mem.indexOf(u8, hosts_res.raw_text, full_creds.device_credential) != null) return error.T1CredentialLeaked;
+        const hosts_arr = jsonObjField(hosts_res.payload, "hosts").?.array.items;
+        if (hosts_arr.len != 2) return error.T1ExpectedTwoHosts;
+        const h = hosts_arr[1];
+        if (!std.mem.eql(u8, jsonStr(jsonObjField(h, "runtime_id")).?, b_runtime_id)) return error.T1RuntimeIdMismatch;
+        if (!std.mem.eql(u8, jsonStr(jsonObjField(h, "label")).?, "lightning")) return error.T1LabelMismatch;
+        if (!(jsonBool(jsonObjField(h, "ready")) orelse false)) {
+            std.debug.print("remote_hosts_it: T1HostNotReady payload={s}\n", .{hosts_res.raw_text});
+            return error.T1HostNotReady;
+        }
+        if (jsonObjField(h, "usable_tools").?.array.items.len != 13) {
+            std.debug.print("remote_hosts_it: T1UsableToolsCount payload={s}\n", .{hosts_res.raw_text});
+            return error.T1UsableToolsCount;
+        }
+        std.debug.print("remote_hosts_it: PASS T1 (discovery)\n", .{});
+    }
+
+    // =========================================================================
+    // T17: Companion-only enforcement (all 4 refused caller shapes + 0 RPCs to B)
+    // =========================================================================
+    {
+        const rpcs_before = bridge.rpc_to_b_count.load(.acquire);
+        // (a) No caller token
+        const no_tok = try callMcpTool(arena, io, "list_workspaces", .{ .host = "lightning" }, null);
+        if (!no_tok.is_error or !std.mem.eql(u8, errorCodeOf(no_tok) orelse "", "companion_caller_required")) return error.T17NoTokenNotRefused;
+        const no_tok_hosts = try callMcpTool(arena, io, "list_hosts", EMPTY_OBJ, null);
+        if (no_tok_hosts.is_error or jsonObjField(no_tok_hosts.payload, "hosts").?.array.items.len != 1) return error.T17NoTokenSawRemoteHost;
+
+        // (b) Forged / foreign token
+        const forged = try callMcpTool(arena, io, "list_workspaces", .{ .host = "lightning" }, "vct1.Zm9v.YmFy.00000000000000000000000000000000");
+        if (!forged.is_error or !std.mem.eql(u8, errorCodeOf(forged) orelse "", "companion_caller_required")) return error.T17ForgedNotRefused;
+
+        // (c) Valid token for non-companion thread
+        const non_cmp = try callMcpTool(arena, io, "open_chat", .{ .host = "lightning", .workspace_id = "ws-b", .provider = "codex" }, plain_token);
+        if (!non_cmp.is_error or !std.mem.eql(u8, errorCodeOf(non_cmp) orelse "", "companion_caller_required")) return error.T17NonCompanionNotRefused;
+
+        // (d) Bare parent_thread_id naming companion thread (no token)
+        const bare_parent = try callMcpTool(arena, io, "open_chat", .{ .host = "lightning", .workspace_id = "ws-b", .provider = "codex", .parent_thread_id = cmp_thread }, null);
+        if (!bare_parent.is_error or !std.mem.eql(u8, errorCodeOf(bare_parent) orelse "", "companion_caller_required")) return error.T17BareParentNotRefused;
+
+        // Assert ZERO RPCs reached B and ZERO remote_tasks rows written.
+        if (bridge.rpc_to_b_count.load(.acquire) != rpcs_before) return error.T17RpcReachedB;
+        var rt_cnt = (try conn_a.row("select count(*) from remote_tasks", .{})).?;
+        const rt_n = rt_cnt.int(0);
+        rt_cnt.deinit();
+        if (rt_n != 0) return error.T17RemoteTasksWritten;
+
+        // Direct chat.turn.approve for a turn_id NOT in remote_tasks must NOT forward to B.
+        var bad_approve = try client_a.call("chat.turn.approve", .{ .turn_id = "not-a-remote-turn", .call_id = "c1", .decision = "approve" });
+        if (bad_approve.response.isOk()) return error.T17NonRemoteApproveSucceeded;
+        if (bridge.rpc_to_b_count.load(.acquire) != rpcs_before) return error.T17NonRemoteApproveReachedB;
+
+        std.debug.print("remote_hosts_it: PASS T17 (companion-only gate)\n", .{});
+    }
+
+    // =========================================================================
+    // T2: Remote reads match direct queries to B and carry host.runtime_id
+    // =========================================================================
+    {
+        const ws_res = try callMcpTool(arena, io, "list_workspaces", .{ .host = "lightning" }, cmp_token);
+        if (ws_res.is_error) return error.T2ListWorkspacesFailed;
+        if (!std.mem.eql(u8, jsonStr(jsonObjField(jsonObjField(ws_res.payload, "host"), "runtime_id")).?, b_runtime_id)) return error.T2WsMissingHostTag;
+        if (std.mem.indexOf(u8, ws_res.raw_text, "Remote Project") == null) return error.T2WsMissingRemoteProject;
+        if (std.mem.indexOf(u8, ws_res.raw_text, "Local Shadow Workspace") != null) return error.T2WsReturnedLocal;
+
+        const thr_res = try callMcpTool(arena, io, "list_chat_threads", .{ .host = b_runtime_id, .workspace_id = "ws-b" }, cmp_token);
+        if (thr_res.is_error) return error.T2ListThreadsFailed;
+        if (!std.mem.eql(u8, jsonStr(jsonObjField(jsonObjField(thr_res.payload, "host"), "runtime_id")).?, b_runtime_id)) return error.T2ThreadsMissingHostTag;
+        if (std.mem.indexOf(u8, thr_res.raw_text, "thread-b-read") == null) return error.T2ThreadsMissingRemoteThread;
+
+        const read_res = try callMcpTool(arena, io, "read_chat_thread", .{ .host = "lightning", .workspace_id = "ws-b", .local_thread_id = "thread-b-read" }, cmp_token);
+        if (read_res.is_error) return error.T2ReadThreadFailed;
+        if (std.mem.indexOf(u8, read_res.raw_text, "Remote B transcript sentinel") == null) return error.T2ReadMissingContent;
+        if (!std.mem.eql(u8, jsonStr(jsonObjField(jsonObjField(read_res.payload, "host"), "runtime_id")).?, b_runtime_id)) return error.T2ReadMissingHostTag;
+        std.debug.print("remote_hosts_it: PASS T2 (remote reads)\n", .{});
+    }
+
+    // =========================================================================
+    // T15: No local fallback (unknown host and offline B, even with same ws-b on A)
+    // =========================================================================
+    {
+        const unk = try callMcpTool(arena, io, "list_chat_threads", .{ .host = "does-not-exist", .workspace_id = "ws-b" }, cmp_token);
+        if (!unk.is_error or !std.mem.eql(u8, errorCodeOf(unk) orelse "", "unknown_host")) return error.T15UnknownHostFellBack;
+        if (std.mem.indexOf(u8, unk.raw_text, "plain-thread") != null) return error.T15UnknownHostReturnedLocal;
+
+        bridge.offline.store(true, .release);
+        const off = try callMcpTool(arena, io, "list_chat_threads", .{ .host = "lightning", .workspace_id = "ws-b" }, cmp_token);
+        bridge.offline.store(false, .release);
+        clock.advance(60_000);
+        if (!off.is_error or !std.mem.eql(u8, errorCodeOf(off) orelse "", "host_offline")) return error.T15OfflineFellBack;
+        if (std.mem.indexOf(u8, off.raw_text, "plain-thread") != null) return error.T15OfflineReturnedLocal;
+        std.debug.print("remote_hosts_it: PASS T15 (no local fallback)\n", .{});
+    }
+
+    // =========================================================================
+    // T3: Delegation completes + Crew + T14 Audit & destination attribution
+    // =========================================================================
+    const remote_thread_t3 = blk: {
+        const opened = try callMcpTool(arena, io, "open_chat", .{
+            .host = "lightning",
+            .workspace_id = "ws-b",
+            .provider = "codex",
+            .parent_thread_id = cmp_thread,
+        }, cmp_token);
+        if (opened.is_error) {
+            std.debug.print("remote_hosts_it: T3OpenChatFailed payload={s}\n", .{opened.raw_text});
+            return error.T3OpenChatFailed;
+        }
+        if (!std.mem.eql(u8, jsonStr(jsonObjField(jsonObjField(opened.payload, "host"), "runtime_id")).?, b_runtime_id)) return error.T3OpenMissingHost;
+        break :blk try arena.dupe(u8, jsonStr(jsonObjField(opened.payload, "local_thread_id")).?);
+    };
+    // Verify A did NOT create `remote_thread_t3` locally.
+    {
+        var check_local = try client_a.call(headless.store.METHOD_CHAT_THREAD_GET, .{ .workspace_id = "ws-b", .local_thread_id = remote_thread_t3 });
+        if (check_local.response.isOk()) return error.T3CreatedLocallyOnA;
+    }
+    // Reject A-local project_path on remote send_chat_message.
+    {
+        const bad_path = try callMcpTool(arena, io, "send_chat_message", .{
+            .host = "lightning",
+            .workspace_id = "ws-b",
+            .local_thread_id = remote_thread_t3,
+            .prompt = "should fail",
+            .project_path = "/tmp/local-a-path",
+        }, cmp_token);
+        if (!bad_path.is_error) return error.T3ProjectPathNotRejected;
+    }
+    const turn_t3 = "remote-it-t3-turn";
+    {
+        const sent = try callMcpTool(arena, io, "send_chat_message", .{
+            .host = "lightning",
+            .workspace_id = "ws-b",
+            .local_thread_id = remote_thread_t3,
+            .parent_thread_id = cmp_thread,
+            .turn_id = turn_t3,
+            .title = "Fix flaky test",
+            .prompt = "hello remote delegation",
+        }, cmp_token);
+        if (sent.is_error) {
+            std.debug.print("remote_hosts_it: T3SendFailed payload={s}\n", .{sent.raw_text});
+            return error.T3SendFailed;
+        }
+        try waitTurnTerminalOnClient(io, &client_b, turn_t3);
+        try waitRemoteTaskState(io, runner_a.daemon(), conn_a, turn_t3, "completed");
+        try waitDeliveryCount(io, conn_a, turn_t3, "completed", 1);
+
+        // Verify companion.crew.list on A shows remote row with runtime_id + host_label + done.
+        var crew_resp = try client_a.call("companion.crew.list", EMPTY_OBJ);
+        if (!crew_resp.response.isOk()) return error.T3CrewListFailed;
+        const crew_items = jsonObjField(crew_resp.response.result, "crew").?.array.items;
+        var found_crew = false;
+        for (crew_items) |item| {
+            if (std.mem.eql(u8, jsonStr(jsonObjField(item, "thread_id")) orelse "", remote_thread_t3)) {
+                if (!std.mem.eql(u8, jsonStr(jsonObjField(item, "runtime_id")) orelse "", b_runtime_id)) return error.T3CrewRuntimeId;
+                if (!std.mem.eql(u8, jsonStr(jsonObjField(item, "host_label")) orelse "", "lightning")) return error.T3CrewHostLabel;
+                if (!std.mem.eql(u8, jsonStr(jsonObjField(item, "attention")) orelse "", "done")) return error.T3CrewNotDone;
+                found_crew = true;
+            }
+        }
+        if (!found_crew) return error.T3CrewRowMissing;
+
+        // Verify parent companion thread received the delivery naming "lightning".
+        var parent_msgs = try client_a.call(headless.store.METHOD_CHAT_MESSAGE_LIST, headless.store.MessageListRequest{
+            .workspace_id = "verde-companions",
+            .local_thread_id = cmp_thread,
+            .limit = 50,
+        });
+        if (!parent_msgs.response.isOk()) return error.T3ParentThreadReadFailed;
+        const parent_json = try std.json.Stringify.valueAlloc(arena, parent_msgs.response.result.?, .{});
+        if (std.mem.indexOf(u8, parent_json, "on lightning completed") == null) return error.T3DeliveryMissingHostName;
+
+        std.debug.print("remote_hosts_it: PASS T3 (delegation completes + Crew)\n", .{});
+    }
+
+    // =========================================================================
+    // T14: Audit on A (allowed + denied, no secrets) & attribution on B (access.actor.v1)
+    // =========================================================================
+    {
+        // A's companion activity log must contain allowed & denied `remote` entries without secrets.
+        var act = try client_a.call("companion.activity.list", .{ .id = cmp_id, .limit = 100 });
+        if (!act.response.isOk()) return error.T14ActivityListFailed;
+        const act_json = try std.json.Stringify.valueAlloc(arena, act.response.result.?, .{});
+        if (std.mem.indexOf(u8, act_json, "\"kind\":\"remote\"") == null) return error.T14NoRemoteAuditEntry;
+        if (std.mem.indexOf(u8, act_json, "\"outcome\":\"ok\"") == null) return error.T14NoAllowedAudit;
+        if (std.mem.indexOf(u8, act_json, "unknown_host") == null) return error.T14NoDeniedAudit;
+        if (std.mem.indexOf(u8, act_json, full_creds.device_credential) != null) return error.T14CredentialInAudit;
+        if (std.mem.indexOf(u8, act_json, cmp_token) != null) return error.T14TokenInAudit;
+
+        // B's `message_senders` & `remote_message_actors` must carry Juniper display attribution & A's device_id.
+        {
+            var sender_row = (try conn_b.row(
+                "select kind, name from message_senders where workspace_id='ws-b' and thread_id=? limit 1",
+                .{remote_thread_t3},
+            )) orelse return error.T14MissingMessageSenderOnB;
+            defer sender_row.deinit();
+            if (!std.mem.eql(u8, sender_row.text(0), "remote_companion")) return error.T14SenderKindMismatch;
+            if (!std.mem.startsWith(u8, sender_row.text(1), "Juniper on ")) return error.T14SenderNameMismatch;
+        }
+        {
+            var actor_row = (try conn_b.row(
+                "select device_id, on_behalf_name from remote_message_actors where workspace_id='ws-b' and thread_id=? limit 1",
+                .{remote_thread_t3},
+            )) orelse return error.T14MissingRemoteActorOnB;
+            defer actor_row.deinit();
+            if (!std.mem.eql(u8, actor_row.text(0), full_creds.device_id)) return error.T14DeviceIdMismatch;
+            if (!std.mem.eql(u8, actor_row.text(1), "Juniper")) return error.T14OnBehalfNameMismatch;
+        }
+
+        // Spoofed `_gateway_actor` from a paired caller is overwritten by the gateway with real device_id.
+        const spoof_rpc = try std.json.Stringify.valueAlloc(arena, .{
+            .jsonrpc = "2.0",
+            .id = 99,
+            .method = "chat.turn.start",
+            .params = .{
+                .turn_id = "t14-spoof-turn",
+                .workspace_id = "ws-b",
+                .repository_id = "primary",
+                .local_thread_id = remote_thread_t3,
+                .prompt = "spoof check",
+                .thread_title = "Fix flaky test",
+                .provider = "codex",
+                .harness = "local_cli",
+                ._gateway_actor = .{ .device_id = "spoofed-device-id" },
+            },
+        }, .{});
+        var bearer_buf: [128]u8 = undefined;
+        const bearer_b = try arena.dupe(u8, bridge.lastBearer(&bearer_buf));
+        const spoof_resp = try GatewayBridge.rpcCall(&bridge, arena, .{ .direct_https = "https://lightning.test" }, bearer_b, spoof_rpc);
+        _ = spoof_resp;
+        try waitTurnTerminalOnClient(io, &client_b, "t14-spoof-turn");
+        var spoof_row = (try conn_b.row("select device_id from remote_message_actors where turn_id='t14-spoof-turn'", .{})) orelse return error.T14SpoofActorMissing;
+        defer spoof_row.deinit();
+        if (!std.mem.eql(u8, spoof_row.text(0), full_creds.device_id)) return error.T14SpoofNotOverwritten;
+
+        std.debug.print("remote_hosts_it: PASS T14 (audit + access.actor.v1)\n", .{});
+    }
+
+    // =========================================================================
+    // T4: Approval via MCP `approve_chat_turn`, direct `chat.turn.approve`, and Deny
+    // =========================================================================
+    {
+        // 4a: Approve via MCP `approve_chat_turn` (by turn_id alone!)
+        const t4a = "remote-it-t4a";
+        const s4a = try callMcpTool(arena, io, "send_chat_message", .{
+            .host = "lightning",
+            .workspace_id = "ws-b",
+            .local_thread_id = remote_thread_t3,
+            .parent_thread_id = cmp_thread,
+            .turn_id = t4a,
+            .prompt = "orchestration approval",
+        }, cmp_token);
+        if (s4a.is_error) return error.T4aSendFailed;
+        try waitRemoteTaskState(io, runner_a.daemon(), conn_a, t4a, "waiting_approval");
+        const cards_4a = try client_a.call("companion.needs_you.list", .{ .id = cmp_id });
+        const cards_4a_json = try std.json.Stringify.valueAlloc(arena, cards_4a.response.result.?, .{});
+        if (std.mem.indexOf(u8, cards_4a_json, "lightning") == null or std.mem.indexOf(u8, cards_4a_json, "orch-approval") == null) return error.T4aNeedsYouMissing;
+
+        const appr_mcp = try callMcpTool(arena, io, "approve_chat_turn", .{
+            .turn_id = t4a,
+            .call_id = "orch-approval",
+            .decision = "approve",
+        }, cmp_token);
+        if (appr_mcp.is_error) return error.T4aApproveMcpFailed;
+        try waitTurnTerminalOnClient(io, &client_b, t4a);
+        try waitRemoteTaskState(io, runner_a.daemon(), conn_a, t4a, "completed");
+        try waitDeliveryCount(io, conn_a, t4a, "completed", 1);
+
+        // 4b: Approve via direct daemon RPC `chat.turn.approve` (non-MCP user answering needs-you card!)
+        const t4b = "remote-it-t4b";
+        const s4b = try callMcpTool(arena, io, "send_chat_message", .{
+            .host = "lightning",
+            .workspace_id = "ws-b",
+            .local_thread_id = remote_thread_t3,
+            .parent_thread_id = cmp_thread,
+            .turn_id = t4b,
+            .prompt = "orchestration approval",
+        }, cmp_token);
+        if (s4b.is_error) return error.T4bSendFailed;
+        try waitRemoteTaskState(io, runner_a.daemon(), conn_a, t4b, "waiting_approval");
+        var appr_rpc = try client_a.call("chat.turn.approve", .{ .turn_id = t4b, .call_id = "orch-approval", .decision = "approve" });
+        if (!appr_rpc.response.isOk()) return error.T4bApproveRpcFailed;
+        try waitTurnTerminalOnClient(io, &client_b, t4b);
+        try waitRemoteTaskState(io, runner_a.daemon(), conn_a, t4b, "completed");
+        try waitDeliveryCount(io, conn_a, t4b, "completed", 1);
+
+        // 4c: Deny works too
+        const t4c = "remote-it-t4c";
+        const s4c = try callMcpTool(arena, io, "send_chat_message", .{
+            .host = "lightning",
+            .workspace_id = "ws-b",
+            .local_thread_id = remote_thread_t3,
+            .parent_thread_id = cmp_thread,
+            .turn_id = t4c,
+            .prompt = "orchestration approval",
+        }, cmp_token);
+        if (s4c.is_error) return error.T4cSendFailed;
+        try waitRemoteTaskState(io, runner_a.daemon(), conn_a, t4c, "waiting_approval");
+        const deny_mcp = try callMcpTool(arena, io, "approve_chat_turn", .{
+            .turn_id = t4c,
+            .call_id = "orch-approval",
+            .decision = "deny",
+        }, cmp_token);
+        if (deny_mcp.is_error) return error.T4cDenyFailed;
+        try waitTurnTerminalOnClient(io, &client_b, t4c);
+        try waitRemoteTaskState(io, runner_a.daemon(), conn_a, t4c, "completed");
+        const tail_4c = try client_b.call("chat.turn.tail", .{ .turn_id = t4c });
+        const tail_4c_json = try std.json.Stringify.valueAlloc(arena, tail_4c.response.result.?, .{});
+        if (std.mem.indexOf(u8, tail_4c_json, "stub-denied") == null) return error.T4cDenyNotDeliveredToStub;
+
+        std.debug.print("remote_hosts_it: PASS T4 (approval MCP + direct RPC + deny)\n", .{});
+    }
+
+    // =========================================================================
+    // T5: Blocked + follow-up resume
+    // =========================================================================
+    {
+        const t5 = "remote-it-t5-blocked";
+        const s5 = try callMcpTool(arena, io, "send_chat_message", .{
+            .host = "lightning",
+            .workspace_id = "ws-b",
+            .local_thread_id = remote_thread_t3,
+            .parent_thread_id = cmp_thread,
+            .turn_id = t5,
+            .prompt = "slow steer target",
+        }, cmp_token);
+        if (s5.is_error) return error.T5SendFailed;
+        var blk_resp = try client_b.call("chat.tasks.blocked", .{ .task_id = t5, .reason = "Need API contract decision" });
+        if (!blk_resp.response.isOk()) return error.T5ReportBlockedFailed;
+        try waitRemoteTaskState(io, runner_a.daemon(), conn_a, t5, "blocked");
+        try waitDeliveryCount(io, conn_a, t5, "blocked", 1);
+        try waitTurnTerminalOnClient(io, &client_b, t5);
+
+        // Follow-up send resumes the remote thread and completes.
+        const t5_resume = "remote-it-t5-resume";
+        const s5r = try callMcpTool(arena, io, "send_chat_message", .{
+            .host = "lightning",
+            .workspace_id = "ws-b",
+            .local_thread_id = remote_thread_t3,
+            .parent_thread_id = cmp_thread,
+            .turn_id = t5_resume,
+            .prompt = "proceed with option A",
+        }, cmp_token);
+        if (s5r.is_error) return error.T5ResumeFailed;
+        try waitTurnTerminalOnClient(io, &client_b, t5_resume);
+        try waitRemoteTaskState(io, runner_a.daemon(), conn_a, t5_resume, "completed");
+        std.debug.print("remote_hosts_it: PASS T5 (blocked + resume)\n", .{});
+    }
+
+    // =========================================================================
+    // T9: Idempotent retry when `chat.turn.start` response drops once
+    // =========================================================================
+    {
+        const t9 = "remote-it-t9-idem";
+        bridge.drop_next_turn_start_response.store(true, .release);
+        const first_try = try callMcpTool(arena, io, "send_chat_message", .{
+            .host = "lightning",
+            .workspace_id = "ws-b",
+            .local_thread_id = remote_thread_t3,
+            .parent_thread_id = cmp_thread,
+            .turn_id = t9,
+            .prompt = "idempotent payload t9",
+        }, cmp_token);
+        if (!first_try.is_error or !std.mem.eql(u8, errorCodeOf(first_try) orelse "", "host_offline")) return error.T9DropDidNotSurfaceOffline;
+
+        // Advance injectable clock past reconnect backoff after the dropped connection.
+        clock.advance(60_000);
+
+        // Retry with the exact same `turn_id`!
+        const retry = try callMcpTool(arena, io, "send_chat_message", .{
+            .host = "lightning",
+            .workspace_id = "ws-b",
+            .local_thread_id = remote_thread_t3,
+            .parent_thread_id = cmp_thread,
+            .turn_id = t9,
+            .prompt = "idempotent payload t9",
+        }, cmp_token);
+        if (retry.is_error) return error.T9RetryFailed;
+        try waitTurnTerminalOnClient(io, &client_b, t9);
+        try waitRemoteTaskState(io, runner_a.daemon(), conn_a, t9, "completed");
+
+        var b_turns = (try conn_b.row("select count(*) from chat_turns where turn_id=?", .{t9})).?;
+        const b_turn_cnt = b_turns.int(0);
+        b_turns.deinit();
+        if (b_turn_cnt != 1) return error.T9DuplicateTurnOnB;
+
+        var b_msgs = (try conn_b.row("select count(*) from messages where body='idempotent payload t9'", .{})).?;
+        const b_msg_cnt = b_msgs.int(0);
+        b_msgs.deinit();
+        if (b_msg_cnt != 1) return error.T9DuplicateUserMessageOnB;
+
+        std.debug.print("remote_hosts_it: PASS T9 (idempotent retry)\n", .{});
+    }
+
+    // =========================================================================
+    // T8: Offline mid-task -> unreachable after 60s (injectable clock) -> reconnect single delivery + fast-fail send
+    // =========================================================================
+    {
+        const t8 = "remote-it-t8-offline";
+        const s8 = try callMcpTool(arena, io, "send_chat_message", .{
+            .host = "lightning",
+            .workspace_id = "ws-b",
+            .local_thread_id = remote_thread_t3,
+            .parent_thread_id = cmp_thread,
+            .turn_id = t8,
+            .prompt = "slow remote task",
+        }, cmp_token);
+        if (s8.is_error) return error.T8SendFailed;
+
+        // Take B's gateway offline while t8 runs.
+        bridge.offline.store(true, .release);
+        _ = try sessionizer.runRemoteWatcherTick(runner_a.daemon(), true);
+        clock.advance(30_000);
+        _ = try sessionizer.runRemoteWatcherTick(runner_a.daemon(), true);
+        {
+            var r = (try conn_a.row("select state from remote_tasks where turn_id=?", .{t8})).?;
+            const st = try arena.dupe(u8, r.text(0));
+            r.deinit();
+            if (std.mem.eql(u8, st, "unreachable")) return error.T8UnreachableTooEarly;
+        }
+        clock.advance(35_000);
+        _ = try sessionizer.runRemoteWatcherTick(runner_a.daemon(), true);
+        {
+            var r = (try conn_a.row("select state from remote_tasks where turn_id=?", .{t8})).?;
+            const st = try arena.dupe(u8, r.text(0));
+            r.deinit();
+            if (!std.mem.eql(u8, st, "unreachable")) return error.T8NotUnreachableAfter60s;
+            var dc = (try conn_a.row("select count(*) from remote_deliveries where task_id=?", .{t8})).?;
+            const d_n = dc.int(0);
+            dc.deinit();
+            if (d_n != 0) return error.T8UnreachableSpammedDelivery;
+        }
+
+        // Send while offline fails fast with `host_offline` and leaves NO row in remote_tasks!
+        const t8_fastfail = "remote-it-t8-fastfail";
+        const ff = try callMcpTool(arena, io, "send_chat_message", .{
+            .host = "lightning",
+            .workspace_id = "ws-b",
+            .local_thread_id = remote_thread_t3,
+            .parent_thread_id = cmp_thread,
+            .turn_id = t8_fastfail,
+            .prompt = "offline send",
+        }, cmp_token);
+        if (!ff.is_error or !std.mem.eql(u8, errorCodeOf(ff) orelse "", "host_offline")) return error.T8SendDidNotFastFail;
+        var ff_row = (try conn_a.row("select count(*) from remote_tasks where turn_id=?", .{t8_fastfail})).?;
+        const ff_cnt = ff_row.int(0);
+        ff_row.deinit();
+        if (ff_cnt != 0) return error.T8OfflineSendQueuedTask;
+
+        // Wait for t8 to finish on B, bring gateway back online -> reconciles and delivers EXACTLY ONCE.
+        try waitTurnTerminalOnClient(io, &client_b, t8);
+        bridge.offline.store(false, .release);
+        clock.advance(60_000);
+        try waitRemoteTaskState(io, runner_a.daemon(), conn_a, t8, "completed");
+        try waitDeliveryCount(io, conn_a, t8, "completed", 1);
+
+        std.debug.print("remote_hosts_it: PASS T8 (offline, unreachable, fast-fail, reconnect)\n", .{});
+    }
+
+    // =========================================================================
+    // T10: Daemon A restart mid-task -> watcher resumes and delivers once
+    // =========================================================================
+    {
+        const t10 = "remote-it-t10-restart";
+        const s10 = try callMcpTool(arena, io, "send_chat_message", .{
+            .host = "lightning",
+            .workspace_id = "ws-b",
+            .local_thread_id = remote_thread_t3,
+            .parent_thread_id = cmp_thread,
+            .turn_id = t10,
+            .prompt = "orchestration approval",
+        }, cmp_token);
+        if (s10.is_error) return error.T10SendFailed;
+
+        // Stop Daemon A completely while `t10` is still active on B!
+        runner_a.stopAndDestroy();
+        active_runner_a = null;
+
+        // Restart Daemon A2 on the exact same `pref_a`!
+        runner_a = try DaemonRunner.start(allocator, pref_a, &cfg_ctx, RouterConfigureCtx.configure);
+        active_runner_a = runner_a;
+
+        // Approve `t10` on B via A2 -> A2's watcher reconciles and delivers EXACTLY ONCE!
+        try waitRemoteTaskState(io, runner_a.daemon(), conn_a, t10, "waiting_approval");
+        var appr_10 = try client_a.call("chat.turn.approve", .{ .turn_id = t10, .call_id = "orch-approval", .decision = "approve" });
+        if (!appr_10.response.isOk()) return error.T10ApproveAfterRestartFailed;
+        try waitTurnTerminalOnClient(io, &client_b, t10);
+        try waitRemoteTaskState(io, runner_a.daemon(), conn_a, t10, "completed");
+        try waitDeliveryCount(io, conn_a, t10, "completed", 1);
+
+        std.debug.print("remote_hosts_it: PASS T10 (daemon A restart recovery)\n", .{});
+    }
+
+    // =========================================================================
+    // T13b: Older B without `companion.remote_hosts.v1` or `access.actor.v1`
+    // =========================================================================
+    {
+        bridge.strip_new_capabilities.store(true, .release);
+        runner_a.daemon().remote_hosts.invalidateHostCache(profile_id, false);
+        const ws_old = try callMcpTool(arena, io, "list_workspaces", .{ .host = "lightning" }, cmp_token);
+        if (ws_old.is_error) return error.T13bReadFailed;
+
+        const t13b = "remote-it-t13b-oldb";
+        bridge.last_turn_start_had_on_behalf_of.store(true, .release);
+        const s13b = try callMcpTool(arena, io, "send_chat_message", .{
+            .host = "lightning",
+            .workspace_id = "ws-b",
+            .local_thread_id = remote_thread_t3,
+            .parent_thread_id = cmp_thread,
+            .turn_id = t13b,
+            .prompt = "older B delegation",
+        }, cmp_token);
+        if (s13b.is_error) return error.T13bSendFailed;
+        if (bridge.last_turn_start_had_on_behalf_of.load(.acquire)) return error.T13bSentOnBehalfOfToOlderB;
+        try waitTurnTerminalOnClient(io, &client_b, t13b);
+        try waitRemoteTaskState(io, runner_a.daemon(), conn_a, t13b, "completed");
+        try waitDeliveryCount(io, conn_a, t13b, "completed", 1);
+
+        bridge.strip_new_capabilities.store(false, .release);
+        runner_a.daemon().remote_hosts.invalidateHostCache(profile_id, false);
+        std.debug.print("remote_hosts_it: PASS T13b (older B compatibility)\n", .{});
+    }
+
+    // =========================================================================
+    // T18: User-configured `host_access` via `companion.update` AND `set_scope` + self-widening card
+    // =========================================================================
+    {
+        // 18a: `companion.update` sets host_access="none" -> reflected in companion.list, list_hosts, and refuses calls
+        var upd_none = try client_a.call("companion.update", .{ .id = cmp_id, .host_access = "none" });
+        if (!upd_none.response.isOk()) return error.T18UpdateNoneFailed;
+        const list_cmp = try client_a.call("companion.list", EMPTY_OBJ);
+        const list_cmp_json = try std.json.Stringify.valueAlloc(arena, list_cmp.response.result.?, .{});
+        if (std.mem.indexOf(u8, list_cmp_json, "\"host_access\":\"none\"") == null) return error.T18ListMissingHostAccess;
+
+        const rpcs_before = bridge.rpc_to_b_count.load(.acquire);
+        const h_none = try callMcpTool(arena, io, "list_hosts", EMPTY_OBJ, cmp_token);
+        if (h_none.is_error or jsonObjField(h_none.payload, "hosts").?.array.items.len != 1) return error.T18ListHostsNotFiltered;
+        const denied_none = try callMcpTool(arena, io, "list_workspaces", .{ .host = "lightning" }, cmp_token);
+        if (!denied_none.is_error or !std.mem.eql(u8, errorCodeOf(denied_none) orelse "", "companion_restricted")) return error.T18CallNotRestricted;
+        if (bridge.rpc_to_b_count.load(.acquire) != rpcs_before) return error.T18RestrictedReachedB;
+
+        // Restore to `all` via `companion.update`.
+        var upd_all = try client_a.call("companion.update", .{ .id = cmp_id, .host_access = "all" });
+        if (!upd_all.response.isOk()) return error.T18UpdateAllFailed;
+
+        // 18b: Conversational narrowing via `set_scope` applies immediately.
+        const narrow = try callMcpTool(arena, io, "set_scope", .{
+            .thread_id = cmp_thread,
+            .host_access = "none",
+            .reason = "User asked to stay local only",
+        }, cmp_token);
+        if (narrow.is_error or !std.mem.eql(u8, jsonStr(jsonObjField(narrow.payload, "state")) orelse "", "applied")) return error.T18NarrowNotApplied;
+        const blocked_after_narrow = try callMcpTool(arena, io, "list_workspaces", .{ .host = "lightning" }, cmp_token);
+        if (!blocked_after_narrow.is_error or !std.mem.eql(u8, errorCodeOf(blocked_after_narrow) orelse "", "companion_restricted")) return error.T18NarrowDidNotBlock;
+
+        // 18c: Self-widening via `set_scope` creates approval card and does NOT apply until approved!
+        const widen = try callMcpTool(arena, io, "set_scope", .{
+            .thread_id = cmp_thread,
+            .host_access = "all",
+            .reason = "Need lightning for builds",
+        }, cmp_token);
+        if (widen.is_error or !std.mem.eql(u8, jsonStr(jsonObjField(widen.payload, "state")) orelse "", "pending")) return error.T18WidenNotPending;
+        const req_id = jsonStr(jsonObjField(widen.payload, "request_ids").?.array.items[0]).?;
+        // Still refused before approval!
+        const still_blocked = try callMcpTool(arena, io, "list_workspaces", .{ .host = "lightning" }, cmp_token);
+        if (!still_blocked.is_error or !std.mem.eql(u8, errorCodeOf(still_blocked) orelse "", "companion_restricted")) return error.T18WidenAppliedBeforeApproval;
+        // Approve the self_change card -> access restored!
+        var resolved_sc = try client_a.call("companion.self_change.resolve", .{ .id = cmp_id, .request_id = req_id, .approve = true });
+        if (!resolved_sc.response.isOk()) return error.T18WidenResolveFailed;
+        const ok_after_approve = try callMcpTool(arena, io, "list_workspaces", .{ .host = "lightning" }, cmp_token);
+        if (ok_after_approve.is_error) return error.T18StillBlockedAfterApproval;
+
+        std.debug.print("remote_hosts_it: PASS T18 (user-configured host_access + self-widening)\n", .{});
+    }
+
+    // =========================================================================
+    // T12: Scope `selected` + remote access card (`allow_once` & `add`) + standing rule `no_link`
+    // =========================================================================
+    {
+        var set_sel = try client_a.call("companion.update", .{
+            .id = cmp_id,
+            .scope = "selected",
+            .scope_workspace_ids = &.{"ws-b"}, // local ws-b only, NOT remote (b_runtime_id, ws-b)!
+        });
+        if (!set_sel.response.isOk()) return error.T12SetSelectedFailed;
+
+        const rpcs_before = bridge.rpc_to_b_count.load(.acquire);
+        const refused_open = try callMcpTool(arena, io, "open_chat", .{
+            .host = "lightning",
+            .workspace_id = "ws-b",
+            .provider = "codex",
+            .parent_thread_id = cmp_thread,
+        }, cmp_token);
+        if (!refused_open.is_error or !std.mem.eql(u8, errorCodeOf(refused_open) orelse "", "companion_restricted")) return error.T12SelectedNotRefused;
+        if (bridge.rpc_to_b_count.load(.acquire) != rpcs_before) return error.T12SelectedReachedB;
+
+        // Pending workspace_request card created for `(b_runtime_id, ws-b)`!
+        var req_row1 = (try conn_a.row("select id from companion_access_requests where companion_id=? and runtime_id=? and workspace_id='ws-b' and status='pending'", .{ cmp_id, b_runtime_id })) orelse return error.T12AccessCardMissing;
+        const req_id1 = try arena.dupe(u8, req_row1.text(0));
+        req_row1.deinit();
+
+        // `allow_once` lets ONE open succeed and is then consumed!
+        var res_once = try client_a.call("companion.access.resolve", .{ .id = cmp_id, .request_id = req_id1, .action = "allow_once" });
+        if (!res_once.response.isOk()) return error.T12AllowOnceResolveFailed;
+        const open_once_ok = try callMcpTool(arena, io, "open_chat", .{
+            .host = "lightning",
+            .workspace_id = "ws-b",
+            .provider = "codex",
+            .parent_thread_id = cmp_thread,
+        }, cmp_token);
+        if (open_once_ok.is_error) return error.T12AllowOnceFailed;
+        const open_second_refused = try callMcpTool(arena, io, "open_chat", .{
+            .host = "lightning",
+            .workspace_id = "ws-b",
+            .provider = "codex",
+            .parent_thread_id = cmp_thread,
+        }, cmp_token);
+        if (!open_second_refused.is_error or !std.mem.eql(u8, errorCodeOf(open_second_refused) orelse "", "companion_restricted")) return error.T12AllowOnceNotConsumed;
+
+        // `add` permanently grants `(b_runtime_id, ws-b)`.
+        var req_row2 = (try conn_a.row("select id from companion_access_requests where companion_id=? and runtime_id=? and workspace_id='ws-b' and status='pending'", .{ cmp_id, b_runtime_id })) orelse return error.T12SecondCardMissing;
+        const req_id2 = try arena.dupe(u8, req_row2.text(0));
+        req_row2.deinit();
+        var res_add = try client_a.call("companion.access.resolve", .{ .id = cmp_id, .request_id = req_id2, .action = "add" });
+        if (!res_add.response.isOk()) return error.T12AddResolveFailed;
+        const open_added_ok = try callMcpTool(arena, io, "open_chat", .{
+            .host = "lightning",
+            .workspace_id = "ws-b",
+            .provider = "codex",
+            .parent_thread_id = cmp_thread,
+        }, cmp_token);
+        if (open_added_ok.is_error) return error.T12AddGrantDidNotAllow;
+
+        // Standing rule with `no_link` and `no_watch` on `(b_runtime_id, ws-b)`:
+        // `no_watch` blocks `tail_chat_turn` with 0 network calls; `no_link` returns `rule_applied`!
+        var rule_res = try client_a.call("companion.rule.upsert", .{
+            .companion_id = cmp_id,
+            .scope = "workspace",
+            .runtime_id = b_runtime_id,
+            .workspace_id = "ws-b",
+            .text = "No remote links or watches on ws-b",
+            .no_link = true,
+            .no_watch = true,
+        });
+        if (!rule_res.response.isOk()) return error.T12RuleUpsertFailed;
+        const rule_id = try arena.dupe(u8, jsonStr(jsonObjField(jsonObjField(rule_res.response.result, "rule"), "id")).?);
+
+        const rpcs_before_watch = bridge.rpc_to_b_count.load(.acquire);
+        const watch_blocked = try callMcpTool(arena, io, "tail_chat_turn", .{ .host = "lightning", .turn_id = turn_t3 }, cmp_token);
+        if (!watch_blocked.is_error or !std.mem.eql(u8, errorCodeOf(watch_blocked) orelse "", "rule_blocked")) return error.T12WatchRuleNotBlocked;
+        if (bridge.rpc_to_b_count.load(.acquire) != rpcs_before_watch) return error.T12WatchRuleReachedB;
+
+        const open_unlinked = try callMcpTool(arena, io, "open_chat", .{
+            .host = "lightning",
+            .workspace_id = "ws-b",
+            .provider = "codex",
+            .parent_thread_id = cmp_thread,
+        }, cmp_token);
+        if (open_unlinked.is_error or jsonObjField(open_unlinked.payload, "rule_applied") == null) return error.T12LinkRuleNotApplied;
+
+        // Cleanup rule and restore scope `all`.
+        _ = try client_a.call("companion.rule.delete", .{ .companion_id = cmp_id, .id = rule_id });
+        _ = try client_a.call("companion.update", .{ .id = cmp_id, .scope = "all" });
+        std.debug.print("remote_hosts_it: PASS T12 (selected scope, access cards, standing rules)\n", .{});
+    }
+
+    // =========================================================================
+    // T6: Destination authorization (Monitor preset refuses writes; Chat preset clamps supervised)
+    // =========================================================================
+    {
+        // 6a: Monitor preset -> reads work, open_chat / send_chat_message return `host_permission_denied`, nothing created on B.
+        const mon_creds = try pairDeviceOnB(arena, &client_b, "Origin A Monitor", .monitor);
+        const mon_pid = try savePairedProfile(allocator, io, profiles_path, "lightning", mon_creds.device_id, b_runtime_id, b_instance_id);
+        defer allocator.free(mon_pid);
+        try runner_a.daemon().remote_hosts.hydrateDeviceCredential(mon_pid, mon_creds.device_credential);
+        try runner_a.daemon().remote_hosts.reloadProfiles(.foreground);
+
+        const mon_read = try callMcpTool(arena, io, "list_workspaces", .{ .host = "lightning" }, cmp_token);
+        if (mon_read.is_error) return error.T6MonitorReadFailed;
+
+        var before_thr_row = (try conn_b.row("select count(*) from threads", .{})).?;
+        const before_thr_cnt = before_thr_row.int(0);
+        before_thr_row.deinit();
+
+        const mon_open = try callMcpTool(arena, io, "open_chat", .{ .host = "lightning", .workspace_id = "ws-b", .provider = "codex" }, cmp_token);
+        if (!mon_open.is_error or !std.mem.eql(u8, errorCodeOf(mon_open) orelse "", "host_permission_denied")) return error.T6MonitorOpenNotDenied;
+        const mon_send = try callMcpTool(arena, io, "send_chat_message", .{ .host = "lightning", .workspace_id = "ws-b", .local_thread_id = remote_thread_t3, .prompt = "denied write" }, cmp_token);
+        if (!mon_send.is_error or !std.mem.eql(u8, errorCodeOf(mon_send) orelse "", "host_permission_denied")) return error.T6MonitorSendNotDenied;
+
+        var after_thr_row = (try conn_b.row("select count(*) from threads", .{})).?;
+        const after_thr_cnt = after_thr_row.int(0);
+        after_thr_row.deinit();
+        if (after_thr_cnt != before_thr_cnt) return error.T6MonitorCreatedThreadOnB;
+
+        // 6b: Chat preset -> sends work AND B enforces `access_mode == "supervised"`.
+        const chat_creds = try pairDeviceOnB(arena, &client_b, "Origin A Chat", .chat);
+        const chat_pid = try savePairedProfile(allocator, io, profiles_path, "lightning", chat_creds.device_id, b_runtime_id, b_instance_id);
+        defer allocator.free(chat_pid);
+        try runner_a.daemon().remote_hosts.hydrateDeviceCredential(chat_pid, chat_creds.device_credential);
+        try runner_a.daemon().remote_hosts.reloadProfiles(.foreground);
+        try runner_a.daemon().remote_hosts.reloadProfiles(.background);
+
+        const t6_chat = "remote-it-t6-chat";
+        const chat_send = try callMcpTool(arena, io, "send_chat_message", .{
+            .host = "lightning",
+            .workspace_id = "ws-b",
+            .local_thread_id = remote_thread_t3,
+            .parent_thread_id = cmp_thread,
+            .turn_id = t6_chat,
+            .prompt = "chat preset send",
+        }, cmp_token);
+        if (chat_send.is_error) return error.T6ChatPresetSendFailed;
+        var mode_buf: [64]u8 = undefined;
+        if (!std.mem.eql(u8, bridge.lastAccessMode(&mode_buf), "supervised")) return error.T6ChatPresetNotClampedSupervised;
+        try waitTurnTerminalOnClient(io, &client_b, t6_chat);
+        try waitRemoteTaskState(io, runner_a.daemon(), conn_a, t6_chat, "completed");
+
+        std.debug.print("remote_hosts_it: PASS T6 (destination Monitor & Chat presets)\n", .{});
+    }
+
+    // =========================================================================
+    // T7: Revocation mid-task + bounded call count + local work unaffected
+    // =========================================================================
+    {
+        const rev_creds = try pairDeviceOnB(arena, &client_b, "Origin A Revoke", null);
+        const rev_pid = try savePairedProfile(allocator, io, profiles_path, "lightning", rev_creds.device_id, b_runtime_id, b_instance_id);
+        defer allocator.free(rev_pid);
+        try runner_a.daemon().remote_hosts.hydrateDeviceCredential(rev_pid, rev_creds.device_credential);
+        try runner_a.daemon().remote_hosts.reloadProfiles(.foreground);
+        try runner_a.daemon().remote_hosts.reloadProfiles(.background);
+
+        const t7 = "remote-it-t7-revoke";
+        const s7 = try callMcpTool(arena, io, "send_chat_message", .{
+            .host = "lightning",
+            .workspace_id = "ws-b",
+            .local_thread_id = remote_thread_t3,
+            .parent_thread_id = cmp_thread,
+            .turn_id = t7,
+            .prompt = "orchestration approval",
+        }, cmp_token);
+        if (s7.is_error) return error.T7SendFailed;
+
+        // Revoke A's device on B while `t7` is running!
+        var revoked = try client_b.call(access_protocol.METHOD_DAEMON_DEVICE_REVOKE, access_protocol.DeviceRevokeRequest{
+            .access_protocol_version = access_protocol.ACCESS_PROTOCOL_VERSION,
+            .device_id = rev_creds.device_id,
+        });
+        if (!revoked.response.isOk()) return error.T7RevokeFailed;
+
+        // Next call returns `host_access_revoked`, task becomes `access_revoked` and delivers once.
+        const after_rev = try callMcpTool(arena, io, "list_workspaces", .{ .host = "lightning" }, cmp_token);
+        if (!after_rev.is_error or !std.mem.eql(u8, errorCodeOf(after_rev) orelse "", "host_access_revoked")) return error.T7DidNotReturnRevoked;
+        try waitRemoteTaskState(io, runner_a.daemon(), conn_a, t7, "access_revoked");
+        try waitDeliveryCount(io, conn_a, t7, "access_revoked", 1);
+
+        // No retry storm: subsequent ticks & calls send ZERO additional RPCs to B!
+        const rpcs_after_latch = bridge.rpc_to_b_count.load(.acquire);
+        _ = try sessionizer.runRemoteWatcherTick(runner_a.daemon(), true);
+        _ = try sessionizer.runRemoteWatcherTick(runner_a.daemon(), true);
+        const second_call = try callMcpTool(arena, io, "list_workspaces", .{ .host = "lightning" }, cmp_token);
+        if (!second_call.is_error or !std.mem.eql(u8, errorCodeOf(second_call) orelse "", "host_access_revoked")) return error.T7LatchBroken;
+        if (bridge.rpc_to_b_count.load(.acquire) != rpcs_after_latch) return error.T7RetryStormAfterRevocation;
+
+        // Local work on A is unaffected!
+        const local_ok = try callMcpTool(arena, io, "list_workspaces", EMPTY_OBJ, cmp_token);
+        if (local_ok.is_error) return error.T7LocalWorkBroken;
+
+        // Clean up `t7` on B so B's stub worker finishes cleanly on shutdown.
+        _ = try client_b.call("chat.turn.cancel", .{ .turn_id = t7 });
+        std.debug.print("remote_hosts_it: PASS T7 (revocation mid-task + no retry storm)\n", .{});
+    }
+
+    // =========================================================================
+    // T11: Identity changed (0 RPCs) & instance_id recreated (open tasks -> lost)
+    // =========================================================================
+    {
+        // 11a: Different runtime_id -> `host_identity_changed`, zero tool RPCs dispatched.
+        const id_creds = try pairDeviceOnB(arena, &client_b, "Origin A Identity", null);
+        const id_pid = try savePairedProfile(allocator, io, profiles_path, "lightning", id_creds.device_id, b_runtime_id, b_instance_id);
+        defer allocator.free(id_pid);
+        bridge.override_runtime_id = "ffffffffffffffffffffffffffffffff";
+        try runner_a.daemon().remote_hosts.hydrateDeviceCredential(id_pid, id_creds.device_credential);
+        try runner_a.daemon().remote_hosts.reloadProfiles(.foreground);
+
+        const id_err = try callMcpTool(arena, io, "list_workspaces", .{ .host = "lightning" }, cmp_token);
+        if (!id_err.is_error or !std.mem.eql(u8, errorCodeOf(id_err) orelse "", "host_identity_changed")) return error.T11RuntimeIdMismatchNotDetected;
+        bridge.override_runtime_id = null;
+
+        // 11b: Same runtime_id, recreated instance_id -> open tasks become `lost` with 1 delivery.
+        const inst_pid = try savePairedProfile(allocator, io, profiles_path, "lightning", id_creds.device_id, b_runtime_id, b_instance_id);
+        defer allocator.free(inst_pid);
+        try runner_a.daemon().remote_hosts.hydrateDeviceCredential(inst_pid, id_creds.device_credential);
+        try runner_a.daemon().remote_hosts.reloadProfiles(.foreground);
+        try runner_a.daemon().remote_hosts.reloadProfiles(.background);
+
+        const t11 = "remote-it-t11-lost";
+        const s11 = try callMcpTool(arena, io, "send_chat_message", .{
+            .host = "lightning",
+            .workspace_id = "ws-b",
+            .local_thread_id = remote_thread_t3,
+            .parent_thread_id = cmp_thread,
+            .turn_id = t11,
+            .prompt = "orchestration approval",
+        }, cmp_token);
+        if (s11.is_error) return error.T11SendFailed;
+
+        // Simulate B recreating state with a new `instance_id` (same `runtime_id`).
+        bridge.override_instance_id = "99999999999999999999999999999999";
+        try waitRemoteTaskState(io, runner_a.daemon(), conn_a, t11, "lost");
+        try waitDeliveryCount(io, conn_a, t11, "lost", 1);
+        bridge.override_instance_id = null;
+        _ = try client_b.call("chat.turn.cancel", .{ .turn_id = t11 });
+
+        std.debug.print("remote_hosts_it: PASS T11 (identity changed + instance recreated)\n", .{});
+    }
+
+    // =========================================================================
+    // T16: Pairing defaults (Full default, explicit Chat/Monitor preserved, reopen preserves scopes)
+    // =========================================================================
+    {
+        var def_grant = try client_b.call(access_protocol.METHOD_DAEMON_PAIRING_GRANT_CREATE, access_protocol.PairingGrantCreateRequest{
+            .access_protocol_version = access_protocol.ACCESS_PROTOCOL_VERSION,
+            .label = "T16 Default",
+        });
+        if (!def_grant.response.isOk()) return error.T16DefaultGrantFailed;
+        if (!std.mem.eql(u8, jsonStr(jsonObjField(def_grant.response.result, "preset")) orelse "", "full")) return error.T16DefaultNotFull;
+
+        const mon_t16 = try pairDeviceOnB(arena, &client_b, "T16 Monitor", .monitor);
+        const reopen_b = try zqlite.open(db_b_path, zqlite.OpenFlags.ReadOnly | zqlite.OpenFlags.EXResCode);
+        defer reopen_b.close();
+        var stored_mon = try access_store.getDevice(allocator, reopen_b, mon_t16.device_id);
+        defer stored_mon.deinit(allocator);
+        if (stored_mon.preset != .monitor) return error.T16MonitorNotPreserved;
+        if ((stored_mon.scope_mask & access_protocol.scopeBit(.chat_write)) != 0) return error.T16MonitorWidened;
+
+        std.debug.print("remote_hosts_it: PASS T16 (pairing defaults)\n", .{});
+    }
+
+    // =========================================================================
+    // P1-P5: Mobile-assisted peer introductions (`peer.introduce.v1`) +
+    //        sibling-process bearer eviction & HTTP 403 error-mapping regressions
+    // =========================================================================
+    {
+        // Start from a clean profile file on A (no pre-existing A->B pairing!).
+        try profile_store.saveAtPath(allocator, io, profiles_path, &.{});
+        try runner_a.daemon().remote_hosts.reloadProfiles(.foreground);
+
+        // Pair an Owner Phone (Full preset, device:write, uncapped) on BOTH A and B,
+        // plus a Guest Phone (Chat preset, no device:write) on BOTH A and B.
+        const phone_on_a = try pairDeviceOnB(arena, &client_a, "Owner Phone", .full);
+        const phone_on_b = try pairDeviceOnB(arena, &client_b, "Owner Phone", .full);
+        const guest_on_a = try pairDeviceOnB(arena, &client_a, "Guest Phone", .chat);
+        const guest_on_b = try pairDeviceOnB(arena, &client_b, "Guest Phone", .chat);
+
+        const a_status_resp = try client_a.call("core.status", EMPTY_OBJ);
+        const a_runtime_id = jsonStr(jsonObjField(a_status_resp.response.result, "runtime_id")) orelse return error.P1MissingRuntimeIdA;
+
+        // P0: A shared or legacy Full-preset pairing WITHOUT explicit host-owner
+        // authorization (`daemon.access.peer_intro.authorize` or `allow_peer_intro: true`)
+        // MUST fail closed for transitive introductions on BOTH Host A and Host B!
+        {
+            const unauth_st_b = try client_b.call(access_protocol.METHOD_PEER_INTRODUCE_STATUS, .{
+                .device_id = phone_on_b.device_id,
+            });
+            if (!unauth_st_b.response.isOk()) return error.P0StatusFailed;
+            const auth_flag = jsonObjField(unauth_st_b.response.result, "intro_authorized") orelse return error.P0MissingIntroAuthorized;
+            if (auth_flag != .bool or auth_flag.bool) return error.P0LegacyFullShouldNotBeAuthorized;
+
+            const unauth_grant = try client_b.call(access_protocol.METHOD_PEER_INTRODUCE_GRANT, .{
+                .device_id = phone_on_b.device_id,
+                .peer_runtime_id = a_runtime_id,
+                .peer_label = "SLS",
+                .preset = "full",
+            });
+            if (unauth_grant.response.isOk()) return error.P0UnauthFullGrantAllowed;
+
+            const unauth_accept = try client_a.call(access_protocol.METHOD_PEER_INTRODUCE_ACCEPT, .{
+                .device_id = phone_on_a.device_id,
+                .target_runtime_id = b_runtime_id,
+                .target_instance_id = b_instance_id,
+                .target_label = "richetech",
+                .grant_id = "11111111111111111111111111111111",
+                .pairing_token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                .endpoints = &[_]struct { kind: []const u8, https_url: []const u8 }{
+                    .{ .kind = "direct_https", .https_url = "https://richetech.tail.test" },
+                },
+            });
+            if (unauth_accept.response.isOk()) return error.P0UnauthFullAcceptAllowed;
+
+            // Guest/Chat device cannot be authorized for peer introductions even locally.
+            const guest_auth = try client_b.call(access_protocol.METHOD_DAEMON_PEER_INTRO_AUTHORIZE, .{
+                .device_id = guest_on_b.device_id,
+                .authorized = true,
+            });
+            if (guest_auth.response.isOk()) return error.P0GuestAuthorizeAllowed;
+
+            // Owner explicitly authorizes their phone on BOTH Host A and Host B.
+            const auth_a = try client_a.call(access_protocol.METHOD_DAEMON_PEER_INTRO_AUTHORIZE, .{
+                .device_id = phone_on_a.device_id,
+                .authorized = true,
+            });
+            if (!auth_a.response.isOk()) return error.P0AuthorizeAFailed;
+            const auth_b = try client_b.call(access_protocol.METHOD_DAEMON_PEER_INTRO_AUTHORIZE, .{
+                .device_id = phone_on_b.device_id,
+                .authorized = true,
+            });
+            if (!auth_b.response.isOk()) return error.P0AuthorizeBFailed;
+
+            const auth_st_b = try client_b.call(access_protocol.METHOD_PEER_INTRODUCE_STATUS, .{
+                .device_id = phone_on_b.device_id,
+            });
+            if (!auth_st_b.response.isOk()) return error.P0AuthStatusFailed;
+            const auth_flag2 = jsonObjField(auth_st_b.response.result, "intro_authorized") orelse return error.P0MissingIntroAuthorizedAfter;
+            if (auth_flag2 != .bool or !auth_flag2.bool) return error.P0NotAuthorizedAfterOptIn;
+        }
+
+        // P2a: Guest phone (Chat preset, lacking device:write) is refused fail-closed on BOTH B and A!
+        {
+            const g_grant = try client_b.call(access_protocol.METHOD_PEER_INTRODUCE_GRANT, .{
+                .device_id = guest_on_b.device_id,
+                .peer_runtime_id = a_runtime_id,
+                .peer_label = "SLS",
+            });
+            if (g_grant.response.isOk()) return error.P2GuestGrantAllowed;
+
+            const g_status = try client_a.call(access_protocol.METHOD_PEER_INTRODUCE_STATUS, .{
+                .device_id = guest_on_a.device_id,
+            });
+            if (g_status.response.isOk()) return error.P2GuestStatusAllowed;
+        }
+
+        // P3: Offline / unreachable retry — B is offline when A tries to accept -> `unreachable`,
+        // no profile saved; once B comes online, retry succeeds cleanly!
+        {
+            const grant_off = try client_b.call(access_protocol.METHOD_PEER_INTRODUCE_GRANT, .{
+                .device_id = phone_on_b.device_id,
+                .peer_runtime_id = a_runtime_id,
+                .peer_label = "SLS",
+                .preset = "full",
+            });
+            if (!grant_off.response.isOk()) return error.P3GrantFailed;
+            const g_res = grant_off.response.result.?;
+            const g_id = jsonStr(jsonObjField(g_res, "grant_id")) orelse return error.P3MissingGrantId;
+            const g_tok = jsonStr(jsonObjField(g_res, "pairing_token")) orelse return error.P3MissingGrantTok;
+
+            bridge.offline.store(true, .release);
+            const acc_off = try client_a.call(access_protocol.METHOD_PEER_INTRODUCE_ACCEPT, .{
+                .device_id = phone_on_a.device_id,
+                .target_runtime_id = b_runtime_id,
+                .target_instance_id = b_instance_id,
+                .target_label = "richetech",
+                .grant_id = g_id,
+                .pairing_token = g_tok,
+                .endpoints = &[_]struct { kind: []const u8, https_url: []const u8 }{
+                    .{ .kind = "direct_https", .https_url = "https://richetech.tail.test" },
+                },
+            });
+            bridge.offline.store(false, .release);
+            if (!acc_off.response.isOk()) return error.P3AcceptOfflineCallFailed;
+            if (!std.mem.eql(u8, jsonStr(jsonObjField(acc_off.response.result, "status")) orelse "", "unreachable")) {
+                return error.P3ExpectedUnreachable;
+            }
+            // Retry with B online now succeeds!
+            const acc_ok = try client_a.call(access_protocol.METHOD_PEER_INTRODUCE_ACCEPT, .{
+                .device_id = phone_on_a.device_id,
+                .target_runtime_id = b_runtime_id,
+                .target_instance_id = b_instance_id,
+                .target_label = "richetech",
+                .grant_id = g_id,
+                .pairing_token = g_tok,
+                .endpoints = &[_]struct { kind: []const u8, https_url: []const u8 }{
+                    .{ .kind = "direct_https", .https_url = "https://richetech.tail.test" },
+                },
+            });
+            if (!acc_ok.response.isOk()) return error.P1AcceptFailed;
+            const acc_res = acc_ok.response.result.?;
+            if (!std.mem.eql(u8, jsonStr(jsonObjField(acc_res, "status")) orelse "", "paired")) return error.P1NotPaired;
+            const peer_dev_id = jsonStr(jsonObjField(acc_res, "device_id")) orelse return error.P1MissingPeerDeviceId;
+            // Independent peer identity: MUST NOT copy phone's device_id!
+            if (std.mem.eql(u8, peer_dev_id, phone_on_b.device_id)) return error.P1CopiedPhoneDeviceId;
+
+            // Idempotency: a second accept for the same runtime_id returns `already_paired`.
+            const acc_dup = try client_a.call(access_protocol.METHOD_PEER_INTRODUCE_ACCEPT, .{
+                .device_id = phone_on_a.device_id,
+                .target_runtime_id = b_runtime_id,
+                .target_instance_id = b_instance_id,
+                .target_label = "richetech",
+                .grant_id = g_id,
+                .pairing_token = g_tok,
+                .endpoints = &[_]struct { kind: []const u8, https_url: []const u8 }{
+                    .{ .kind = "direct_https", .https_url = "https://richetech.tail.test" },
+                },
+            });
+            if (!acc_dup.response.isOk() or !std.mem.eql(u8, jsonStr(jsonObjField(acc_dup.response.result, "status")) orelse "", "already_paired")) {
+                return error.P1NotIdempotent;
+            }
+
+            // P1 E2E: Companion Juniper on A immediately discovers B, lists workspaces/threads,
+            // AND reads a chat thread (`read_chat_thread`) through the newly introduced peer link!
+            const p1_ws = try callMcpTool(arena, io, "list_workspaces", .{ .host = "richetech" }, cmp_token);
+            if (p1_ws.is_error) return error.P1ListWorkspacesFailed;
+            const p1_read = try callMcpTool(arena, io, "read_chat_thread", .{
+                .host = "richetech",
+                .workspace_id = "ws-b",
+                .local_thread_id = "thread-b-read",
+            }, cmp_token);
+            if (p1_read.is_error) return error.P1ReadChatThreadFailed;
+
+            // P5a: Sibling-process bearer eviction regression (simulate verde-gui evicting
+            // verde-daemon's bearer right before `read_chat_thread` on an older 1-slot gateway!).
+            // Must recover cleanly and NEVER falsely latch `host_access_revoked`!
+            bridge.evict_bearer_once_on_rpc.store(true, .release);
+            const p5_read = try callMcpTool(arena, io, "read_chat_thread", .{
+                .host = "richetech",
+                .workspace_id = "ws-b",
+                .local_thread_id = "thread-b-read",
+            }, cmp_token);
+            if (p5_read.is_error) return error.P5BearerEvictionFalseRevocation;
+
+            // P4a: Intentional revocation of A's peer device on B sticks!
+            const rev_peer = try client_b.call(access_protocol.METHOD_DAEMON_DEVICE_REVOKE, access_protocol.DeviceRevokeRequest{
+                .access_protocol_version = access_protocol.ACCESS_PROTOCOL_VERSION,
+                .device_id = peer_dev_id,
+            });
+            if (!rev_peer.response.isOk()) return error.P4RevokeFailed;
+
+            // Non-forced peer.introduce.grant on B MUST return `peer_revoked` and mint NO grant!
+            const blocked_grant = try client_b.call(access_protocol.METHOD_PEER_INTRODUCE_GRANT, .{
+                .device_id = phone_on_b.device_id,
+                .peer_runtime_id = a_runtime_id,
+                .peer_label = "SLS",
+            });
+            if (!blocked_grant.response.isOk()) return error.P4BlockedGrantCallFailed;
+            if (!std.mem.eql(u8, jsonStr(jsonObjField(blocked_grant.response.result, "status")) orelse "", "peer_revoked")) {
+                return error.P4RevocationDidNotStick;
+            }
+            if (jsonObjField(blocked_grant.response.result, "grant_id") != null) return error.P4MintedGrantWhileRevoked;
+
+            // P2b + P4b + P5b: Explicit `force_reintroduce = true` with scoped `monitor` preset
+            // clears the tombstone and mints a read-only Monitor peer credential.
+            // HTTP 403 (`error.PermissionDenied`) on `open_chat` must return `host_permission_denied`,
+            // NEVER `host_access_revoked`, and subsequent `read_chat_thread` must STILL succeed!
+            const forced_grant = try client_b.call(access_protocol.METHOD_PEER_INTRODUCE_GRANT, .{
+                .device_id = phone_on_b.device_id,
+                .peer_runtime_id = a_runtime_id,
+                .peer_label = "SLS",
+                .preset = "monitor",
+                .force_reintroduce = true,
+            });
+            if (!forced_grant.response.isOk()) return error.P4ForcedGrantFailed;
+            const fg_res = forced_grant.response.result.?;
+            if (!std.mem.eql(u8, jsonStr(jsonObjField(fg_res, "status")) orelse "", "issued")) return error.P4ForcedGrantNotGranted;
+
+            const forced_acc = try client_a.call(access_protocol.METHOD_PEER_INTRODUCE_ACCEPT, .{
+                .device_id = phone_on_a.device_id,
+                .target_runtime_id = b_runtime_id,
+                .target_instance_id = b_instance_id,
+                .target_label = "richetech",
+                .grant_id = jsonStr(jsonObjField(fg_res, "grant_id")).?,
+                .pairing_token = jsonStr(jsonObjField(fg_res, "pairing_token")).?,
+                .endpoints = &[_]struct { kind: []const u8, https_url: []const u8 }{
+                    .{ .kind = "direct_https", .https_url = "https://richetech.tail.test" },
+                },
+                .force_reintroduce = true,
+            });
+            if (!forced_acc.response.isOk() or !std.mem.eql(u8, jsonStr(jsonObjField(forced_acc.response.result, "status")) orelse "", "paired")) {
+                return error.P4ForcedAcceptFailed;
+            }
+
+            bridge.return_403_on_scope_denial.store(true, .release);
+            defer bridge.return_403_on_scope_denial.store(false, .release);
+            const mon_open = try callMcpTool(arena, io, "open_chat", .{
+                .host = "richetech",
+                .workspace_id = "ws-b",
+                .provider = "codex",
+            }, cmp_token);
+            if (!mon_open.is_error or !std.mem.eql(u8, errorCodeOf(mon_open) orelse "", "host_permission_denied")) {
+                return error.P5Http403NotPermissionDenied;
+            }
+            // Connection stays healthy and NOT falsely latched revoked: read_chat_thread still works!
+            const mon_read = try callMcpTool(arena, io, "read_chat_thread", .{
+                .host = "richetech",
+                .workspace_id = "ws-b",
+                .local_thread_id = "thread-b-read",
+            }, cmp_token);
+            if (mon_read.is_error) return error.P5ReadFailedAfter403;
+
+            // P4c: Outbound profile deletion on A is automatically detected and tombstoned!
+            try profile_store.saveAtPath(allocator, io, profiles_path, &.{});
+            const a_st = try client_a.call(access_protocol.METHOD_PEER_INTRODUCE_STATUS, .{
+                .device_id = phone_on_a.device_id,
+            });
+            if (!a_st.response.isOk()) return error.P4OutboundStatusFailed;
+            const g_after_del = try client_b.call(access_protocol.METHOD_PEER_INTRODUCE_GRANT, .{
+                .device_id = phone_on_b.device_id,
+                .peer_runtime_id = a_runtime_id,
+                .peer_label = "SLS",
+            });
+            if (!g_after_del.response.isOk()) return error.P4OutboundGrantFailed;
+            const acc_blocked = try client_a.call(access_protocol.METHOD_PEER_INTRODUCE_ACCEPT, .{
+                .device_id = phone_on_a.device_id,
+                .target_runtime_id = b_runtime_id,
+                .target_instance_id = b_instance_id,
+                .target_label = "richetech",
+                .grant_id = jsonStr(jsonObjField(g_after_del.response.result, "grant_id")).?,
+                .pairing_token = jsonStr(jsonObjField(g_after_del.response.result, "pairing_token")).?,
+                .endpoints = &[_]struct { kind: []const u8, https_url: []const u8 }{
+                    .{ .kind = "direct_https", .https_url = "https://richetech.tail.test" },
+                },
+            });
+            if (!acc_blocked.response.isOk() or !std.mem.eql(u8, jsonStr(jsonObjField(acc_blocked.response.result, "status")) orelse "", "peer_revoked")) {
+                return error.P4OutboundRemovalDidNotStick;
+            }
+        }
+
+        std.debug.print("remote_hosts_it: PASS P1-P5 (mobile peer introductions, scoping, guest rejection, offline retry, revocations, 403 & bearer eviction)\n", .{});
+    }
+
+    std.debug.print("headless-daemon-it: remote_hosts passed (T1-T18 + P1-P5)\n", .{});
+}

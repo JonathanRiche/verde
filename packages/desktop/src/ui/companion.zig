@@ -4116,6 +4116,12 @@ fn cardButtons(state: *runtime.AppState, card: *const controller.NeedsCard, out:
             out[1] = "Deny";
             break :blk 2;
         },
+        .decision => blk: {
+            out[0] = "Open";
+            out[1] = "Snooze";
+            out[2] = "Dismiss";
+            break :blk 3;
+        },
         .other => 0,
     };
     return out[0..count];
@@ -4525,7 +4531,7 @@ fn renderNeedsCard(state: *runtime.AppState, rect: palette.Rect, card: *const co
     const s = companionScale();
     const chrome = theme.companionChrome();
     const accent = switch (card.kind) {
-        .budget, .routine_proposal, .workspace_request, .approval, .self_change => chrome.warning,
+        .budget, .routine_proposal, .workspace_request, .approval, .self_change, .decision => chrome.warning,
         .blocked => chrome.danger,
         .other => chrome.text_subtle,
     };
@@ -4537,6 +4543,7 @@ fn renderNeedsCard(state: *runtime.AppState, rect: palette.Rect, card: *const co
         .budget => "Budget",
         .blocked => "Blocked",
         .self_change => "Wants to change",
+        .decision => "Decision",
         .other => "Needs you",
     };
     const text_x = rect.x + 16.0 * s;

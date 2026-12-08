@@ -126,6 +126,11 @@ const ClearCompletedParams = struct {
     completed_only: bool = true,
 };
 
+const WireLinkHost = struct {
+    runtime_id: []const u8 = "",
+    label: []const u8 = "",
+};
+
 const WireLink = struct {
     link_id: []const u8,
     workspace_id: []const u8 = "",
@@ -137,6 +142,7 @@ const WireLink = struct {
     turn_id: ?[]const u8 = null,
     updated_at_ms: i64 = 0,
     hidden: bool = false,
+    host: ?WireLinkHost = null,
 };
 
 const ListResult = struct {
@@ -436,7 +442,14 @@ fn dupeEntry(allocator: std.mem.Allocator, link: WireLink) !Entry {
     errdefer allocator.free(link_id);
     const local_thread_id = try allocator.dupe(u8, link.local_thread_id);
     errdefer allocator.free(local_thread_id);
-    const title = try allocator.dupe(u8, if (link.title.len > 0) link.title else "Untitled chat");
+    const base_title = if (link.title.len > 0) link.title else "Untitled chat";
+    const title = if (link.host) |host|
+        if (host.label.len > 0)
+            try std.fmt.allocPrint(allocator, "{s} · {s}", .{ base_title, host.label })
+        else
+            try allocator.dupe(u8, base_title)
+    else
+        try allocator.dupe(u8, base_title);
     errdefer allocator.free(title);
     const provider = try allocator.dupe(u8, link.provider);
     errdefer allocator.free(provider);

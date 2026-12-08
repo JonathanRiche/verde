@@ -198,6 +198,25 @@ describe('Revision R5: onboarding and self tools', () => {
     const cards = parseNeedsCards({ cards: [{ kind: 'self_change', id: 'c1', companion_id: 'juniper', request_id: 'r9', title: 'Raise autonomy', summary: 'Steady → Autonomous', reason: 'routine work' }] })
     expect(cards[0]).toMatchObject({ kind: 'self_change', request_id: 'r9', body: 'Steady → Autonomous', meta: 'routine work' })
   })
+
+  test('decision needs-you cards parse and update via companion.decision.update', async () => {
+    const { updateDecision } = await import('./companion_r2')
+    const cards = parseNeedsCards({
+      cards: [{
+        kind: 'decision', id: 'dec_0011223344556677', decision_id: 'dec_0011223344556677',
+        companion_id: 'juniper', title: 'Cut Play internal release', summary: 'Publish v1.4 now?',
+        waiting_on: 'Release chat paused', relevance: 'Review takes 2h', workspace_id: 'ws1', thread_id: 't1',
+      }],
+    })
+    expect(cards[0]).toMatchObject({
+      kind: 'decision', key: 'dec_0011223344556677', decision_id: 'dec_0011223344556677',
+      title: 'Cut Play internal release', body: 'Publish v1.4 now?', meta: 'Waiting: Release chat paused',
+      waiting_on: 'Release chat paused', relevance: 'Review takes 2h',
+    })
+    const calls = []
+    await updateDecision(async (method, params) => { calls.push([method, params]); return { ok: true, result: {} } }, 'juniper', 'dec_0011223344556677', 'snooze', 7200000)
+    expect(calls).toEqual([['companion.decision.update', { companion_id: 'juniper', id: 'dec_0011223344556677', action: 'snooze', snooze_ms: 7200000 }]])
+  })
 })
 
 test('sidebar Needs you row: shown only with a count', async () => {

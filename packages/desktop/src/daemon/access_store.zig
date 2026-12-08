@@ -1453,3 +1453,59 @@ test "preset column migration keeps legacy masks and new defaults persist caps" 
     try std.testing.expect(stored.preset == null);
     try std.testing.expectError(error.DuplicateAccessScope, createPairingGrant(std.testing.io, conn, .{ .access_protocol_version = 1, .preset = .chat, .scopes = &access.ALL_SCOPE_NAMES }, 6000));
 }
+
+test "pairing defaults: new pairings default to Full, explicit presets preserved, existing devices unchanged" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(std.testing.io, &buffer);
+    const path = try std.fs.path.joinZ(a, &.{ buffer[0..len], "t16_defaults.sqlite" });
+    defer a.free(path);
+    const conn = try zqlite.open(path, zqlite.OpenFlags.Create | zqlite.OpenFlags.EXResCode);
+    defer conn.close();
+    try initialize(conn);
+
+    // 1. Default grant without explicit preset or scopes produces Full device.
+    var default_grant = try createPairingGrant(std.testing.io, conn, .{ .access_protocol_version = 1 }, 1000);
+    defer default_grant.clear();
+    try std.testing.expectEqual(@as(?access.PairingPreset, .full), default_grant.preset);
+    try std.testing.expectEqual(try access.scopeMask(access.PairingPreset.full.scopes()), default_grant.scope_mask);
+    try std.testing.expect(default_grant.max_access_mode == null);
+    var default_dev = try exchangePairingGrant(std.testing.io, conn, .{
+        .access_protocol_version = 1,
+        .grant_id = &default_grant.grant_id,
+        .pairing_token = .{ .bytes = &default_grant.pairing_token },
+        .device_label = "Default Laptop",
+    }, 1100);
+    defer default_dev.clear();
+    try std.testing.expectEqual(@as(?access.PairingPreset, .full), default_dev.preset);
+
+    // 2. Explicit Chat and Monitor presets are preserved with exact scopes/caps.
+    var chat_grant = try createPairingGrant(std.testing.io, conn, .{ .access_protocol_version = 1, .preset = .chat }, 1200);
+    defer chat_grant.clear();
+    try std.testing.expectEqual(@as(?access.PairingPreset, .chat), chat_grant.preset);
+    try std.testing.expectEqual(@as(?access.AccessMode, .supervised), chat_grant.max_access_mode);
+
+    var monitor_grant = try createPairingGrant(std.testing.io, conn, .{ .access_protocol_version = 1, .preset = .monitor }, 1300);
+    defer monitor_grant.clear();
+    try std.testing.expectEqual(@as(?access.PairingPreset, .monitor), monitor_grant.preset);
+    try std.testing.expectEqual(try access.scopeMask(access.PairingPreset.monitor.scopes()), monitor_grant.scope_mask);
+    var monitor_dev = try exchangePairingGrant(std.testing.io, conn, .{
+        .access_protocol_version = 1,
+        .grant_id = &monitor_grant.grant_id,
+        .pairing_token = .{ .bytes = &monitor_grant.pairing_token },
+        .device_label = "Monitor Phone",
+    }, 1400);
+    defer monitor_dev.clear();
+
+    // 3. Reopening the store preserves the narrower device without widening.
+    const reopened = try zqlite.open(path, zqlite.OpenFlags.EXResCode);
+    defer reopened.close();
+    try initialize(reopened);
+    var stored_monitor = try getDevice(a, reopened, &monitor_dev.device_id);
+    defer stored_monitor.deinit(a);
+    try std.testing.expectEqual(@as(?access.PairingPreset, .monitor), stored_monitor.preset);
+    try std.testing.expectEqual(try access.scopeMask(access.PairingPreset.monitor.scopes()), stored_monitor.scope_mask);
+    try std.testing.expect((stored_monitor.scope_mask & access.scopeBit(.chat_write)) == 0);
+}

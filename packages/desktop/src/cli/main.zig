@@ -5473,8 +5473,20 @@ fn mcpToolsList(allocator: std.mem.Allocator, out: output.Output, id_value: std.
     try s.beginObject();
     try s.objectField("tools");
     try s.beginArray();
-    try writeMcpTypedTool(&s, "list_workspaces", "List durable Verde workspaces and their repository projections from the session daemon.", &.{});
+    try writeMcpTypedTool(&s, "list_hosts", "List this machine and paired remote Verde hosts available to companions, with readiness, effective access scopes, and usable tools.", &.{
+        .{ .name = "caller_token", .type_name = "string", .description = "Companions: your caller token from your instructions. Others omit it." },
+    });
+    try writeMcpTypedTool(&s, "get_client_info", "Read-only: which Verde phone app (platform, version, build, OS, model, locale) sent the latest message in your conversation, plus troubleshooting settings (notification permission, push registered, app lock, background/battery limits, companion bubble). all: true lists every paired device with status current, stale or unknown (never reported: an older app).", &.{
+        .{ .name = "caller_token", .type_name = "string", .description = "Companions: your caller token from your instructions (needed unless all is true)." },
+        .{ .name = "all", .type_name = "boolean", .description = "true: every paired device of this computer instead of the one behind this conversation." },
+    });
+    try writeMcpTypedTool(&s, "list_workspaces", "List durable Verde workspaces and their repository projections from the session daemon.", &.{
+        HOST_MCP_INPUT,
+        OPTIONAL_CALLER_TOKEN_MCP_INPUT,
+    });
     try writeMcpTypedTool(&s, "list_chat_threads", "Search durable chat history by title/description, including closed chats. Omit workspace_id to search all workspaces. Returns stable thread IDs and a pagination cursor; use read_chat_thread for contents.", &.{
+        HOST_MCP_INPUT,
+        OPTIONAL_CALLER_TOKEN_MCP_INPUT,
         .{ .name = "workspace_id", .type_name = "string", .description = "Stable workspace ID; omit for all workspaces." },
         .{ .name = "query", .type_name = "string", .description = "Case-insensitive title/description search." },
         .{ .name = "open", .type_name = "boolean", .description = "Omit for open and closed chats; false for closed history." },
@@ -5767,7 +5779,20 @@ const McpToolInput = struct {
     required: bool = false,
 };
 
+const HOST_MCP_INPUT: McpToolInput = .{
+    .name = "host",
+    .type_name = "string",
+    .description = "Optional paired host (list_hosts); omit for this machine.",
+};
+
+const OPTIONAL_CALLER_TOKEN_MCP_INPUT: McpToolInput = .{
+    .name = "caller_token",
+    .type_name = "string",
+    .description = "Companions: your caller token from your instructions. Others omit it.",
+};
+
 const OPEN_CHAT_MCP_INPUTS = [_]McpToolInput{
+    HOST_MCP_INPUT,
     .{ .name = "parent_thread_id", .type_name = "string", .description = "Your Verde local thread id; show the new child in your linked chats panel." },
     .{ .name = "caller_token", .type_name = "string", .description = "Companions: your caller token from your instructions, so your standing rules apply. Others omit it." },
     .{ .name = "workspace_id", .type_name = "string", .description = "Required workspace id, index, or path. Pass a stable id to avoid desktop-selection dependence.", .required = true },
@@ -5808,12 +5833,14 @@ const CHAT_DRAFT_GET_MCP_INPUTS = [_]McpToolInput{
 // (chat=false) yields a structured capability_unavailable error and is never
 // silently re-routed through Live.
 const CHAT_LINKS_MCP_INPUTS = [_]McpToolInput{
+    HOST_MCP_INPUT,
     .{ .name = "workspace_id", .type_name = "string", .description = "Workspace owning the parent chat.", .required = true },
     .{ .name = "parent_thread_id", .type_name = "string", .description = "Your Verde conversation local thread id.", .required = true },
     .{ .name = "link_id", .type_name = "string", .description = "Optional specific link to unlink; otherwise unlink all finished links." },
 };
 
 const CHAT_SEND_MCP_INPUTS = [_]McpToolInput{
+    HOST_MCP_INPUT,
     .{ .name = "parent_thread_id", .type_name = "string", .description = "Your Verde local thread id; links this child and enables automatic status delivery to your conversation." },
     .{ .name = "workspace_id", .type_name = "string", .description = "Stable workspace id owning the thread.", .required = true },
     .{ .name = "local_thread_id", .type_name = "string", .description = "Stable thread id returned by open_chat or read from the thread list.", .required = true },
@@ -5827,6 +5854,8 @@ const CHAT_SEND_MCP_INPUTS = [_]McpToolInput{
 };
 
 const ISSUE_LIST_MCP_INPUTS = [_]McpToolInput{
+    HOST_MCP_INPUT,
+    OPTIONAL_CALLER_TOKEN_MCP_INPUT,
     .{ .name = "workspace_id", .type_name = "string", .description = "Stable workspace id.", .required = true },
     .{ .name = "filter", .type_name = "string", .enum_values = &.{ "assigned", "open", "created" }, .description = "assigned (to me, default), open, or created (by me)." },
     .{ .name = "query", .type_name = "string", .description = "Optional GitHub search text; qualifiers such as label:bug pass through." },
@@ -5836,6 +5865,8 @@ const ISSUE_LIST_MCP_INPUTS = [_]McpToolInput{
 };
 
 const ISSUE_READ_MCP_INPUTS = [_]McpToolInput{
+    HOST_MCP_INPUT,
+    OPTIONAL_CALLER_TOKEN_MCP_INPUT,
     .{ .name = "workspace_id", .type_name = "string", .description = "Stable workspace id.", .required = true },
     .{ .name = "reference", .type_name = "string", .description = "123, #123, owner/repo#123, or a GitHub issue or pull request URL of the workspace's own repository.", .required = true },
 };
@@ -5852,23 +5883,30 @@ const CHAT_FOLLOWUP_MCP_INPUTS = [_]McpToolInput{
 };
 
 const CHAT_TAIL_MCP_INPUTS = [_]McpToolInput{
+    HOST_MCP_INPUT,
     .{ .name = "turn_id", .type_name = "string", .description = "Turn id returned by send_chat_message.", .required = true },
     .{ .name = "after_seq", .type_name = "integer", .description = "Optional event cursor; only events with seq greater than this are returned. Defaults to 0." },
     .{ .name = "caller_token", .type_name = "string", .description = "Companions: your caller token from your instructions. Others omit it." },
 };
 
 const CHAT_APPROVE_MCP_INPUTS = [_]McpToolInput{
+    HOST_MCP_INPUT,
+    OPTIONAL_CALLER_TOKEN_MCP_INPUT,
     .{ .name = "turn_id", .type_name = "string", .description = "Turn id with the pending approval.", .required = true },
     .{ .name = "call_id", .type_name = "string", .description = "Pending approval call id from the turn's tail events.", .required = true },
     .{ .name = "decision", .type_name = "string", .description = "approve or deny; defaults to approve.", .enum_values = &.{ "approve", "deny" } },
 };
 
 const CHAT_STOP_MCP_INPUTS = [_]McpToolInput{
+    HOST_MCP_INPUT,
+    OPTIONAL_CALLER_TOKEN_MCP_INPUT,
     .{ .name = "turn_id", .type_name = "string", .description = "Turn id to stop.", .required = true },
     .{ .name = "followup_pending", .type_name = "boolean", .description = "Optional: mark the thread as expecting an immediate follow-up send." },
 };
 
 const CHAT_READ_MCP_INPUTS = [_]McpToolInput{
+    HOST_MCP_INPUT,
+    OPTIONAL_CALLER_TOKEN_MCP_INPUT,
     .{ .name = "workspace_id", .type_name = "string", .description = "Stable workspace id owning the thread.", .required = true },
     .{ .name = "local_thread_id", .type_name = "string", .description = "Stable thread id to read.", .required = true },
 };
@@ -5877,6 +5915,8 @@ const SCHEDULE_TARGET_DESCRIPTION = "Where each run sends the prompt. Existing c
 const SCHEDULE_REPEAT_DESCRIPTION = "When to run, in the desktop host's local time. One time: {\"kind\":\"once\",\"at_ms\":<UTC epoch milliseconds>}. Repeating: {\"kind\":\"interval\",\"every_minutes\":120} (5 to 10080). Daily: {\"kind\":\"daily\",\"time\":\"09:00\",\"weekdays\":[1,2,3,4,5]} (0 = Sunday; omit weekdays for every day).";
 
 const SCHEDULE_LIST_MCP_INPUTS = [_]McpToolInput{
+    HOST_MCP_INPUT,
+    OPTIONAL_CALLER_TOKEN_MCP_INPUT,
     .{ .name = "workspace_id", .type_name = "string", .description = "Optional: only tasks that target this workspace or report to a chat in it." },
 };
 
@@ -5929,6 +5969,8 @@ const TERMINAL_KEY_MCP_INPUTS = [_]McpToolInput{
     .{ .name = "shift", .type_name = "boolean", .description = "Hold Shift for key." },
     .{ .name = "super", .type_name = "boolean", .description = "Hold Super/Command for key." },
 };
+
+const CLIENT_INFO_OLDER_HOST = "{\"ok\":true,\"result\":{\"status\":\"unknown\",\"note\":\"This Verde host is older and does not record which phone app sent a message. Update Verde on this computer.\"}}";
 
 fn writeMcpTypedTool(s: *std.json.Stringify, name: []const u8, description: []const u8, inputs: []const McpToolInput) !void {
     try s.beginObject();
@@ -6024,6 +6066,7 @@ fn writeMcpCompanionTools(s: *std.json.Stringify) !void {
     try writeMcpTypedTool(s, "request_workspace", "Companions only: ask the user to let you work in a workspace outside your selected scope. The user answers on a Needs-you card (allow once, add, or deny).", &.{
         COMPANION_THREAD_INPUT,
         .{ .name = "workspace_id", .type_name = "string", .description = "The workspace you need.", .required = true },
+        .{ .name = "runtime_id", .type_name = "string", .description = "Optional paired host runtime_id when requesting a remote workspace." },
         .{ .name = "reason", .type_name = "string", .description = "Why, in one sentence.", .required = true },
     });
     try writeMcpTypedTool(s, "update_soul", "Companions only: rewrite (body) or add to (append) your SOUL.md: your personality, purpose and style. 64 KB cap.", &.{
@@ -6050,10 +6093,12 @@ fn writeMcpCompanionTools(s: *std.json.Stringify) !void {
         .{ .name = "routines_freely", .type_name = "boolean", .description = "Whether you may create routines without approval." },
         .{ .name = "reason", .type_name = "string", .description = "Why, in one sentence.", .required = true },
     });
-    try writeMcpTypedTool(s, "set_scope", "Companions only: change which workspaces you work in. Narrowing applies now; widening asks the user (a workspace request per added workspace, or a Needs-you card for all workspaces).", &.{
+    try writeMcpTypedTool(s, "set_scope", "Companions only: change which workspaces or paired hosts you work on. Narrowing applies now; widening asks the user on a Needs-you card.", &.{
         COMPANION_THREAD_INPUT,
-        .{ .name = "scope", .type_name = "string", .description = "all or selected.", .required = true },
+        .{ .name = "scope", .type_name = "string", .description = "Optional workspace scope: all or selected." },
         .{ .name = "workspace_ids", .type_name = "array", .items_type_name = "string", .description = "Workspaces for scope selected." },
+        .{ .name = "host_access", .type_name = "string", .enum_values = &.{ "all", "selected", "none" }, .description = "Optional remote host access: all, selected, or none." },
+        .{ .name = "host_runtime_ids", .type_name = "array", .items_type_name = "string", .description = "Allowed paired host runtime_ids when host_access is selected." },
         .{ .name = "reason", .type_name = "string", .description = "Why, in one sentence.", .required = true },
     });
     try writeMcpTypedTool(s, "react", "Companions only: add (or remove) an emoji reaction on a chat message, shown with your avatar. Acknowledge a message that needs no answer with just a reaction such as 👍 and no text reply. message_id defaults to the user's latest message on your own thread.", &.{
@@ -6085,6 +6130,7 @@ fn writeMcpCompanionR9Tools(s: *std.json.Stringify) !void {
         COMPANION_CALLER_INPUT,
         .{ .name = "text", .type_name = "string", .description = "The rule in the user's words, one line, at most 500 bytes.", .required = true },
         .{ .name = "scope", .type_name = "string", .enum_values = &.{ "global", "workspace", "thread" }, .description = "global (everywhere), workspace, or thread (one chat).", .required = true },
+        .{ .name = "runtime_id", .type_name = "string", .description = "Optional paired host runtime_id for a remote workspace or thread rule." },
         .{ .name = "workspace_id", .type_name = "string", .description = "Workspace id, for scope workspace or thread." },
         .{ .name = "thread_id", .type_name = "string", .description = "Chat (local thread) id, for scope thread." },
     } ++ RULE_FLAG_INPUTS ++ [_]McpToolInput{
@@ -6095,6 +6141,7 @@ fn writeMcpCompanionR9Tools(s: *std.json.Stringify) !void {
         .{ .name = "id", .type_name = "string", .description = "Rule id (rule_...).", .required = true },
         .{ .name = "text", .type_name = "string", .description = "New text, at most 500 bytes." },
         .{ .name = "scope", .type_name = "string", .enum_values = &.{ "global", "workspace", "thread" }, .description = "New scope." },
+        .{ .name = "runtime_id", .type_name = "string", .description = "Optional paired host runtime_id for a remote workspace or thread rule." },
         .{ .name = "workspace_id", .type_name = "string", .description = "Workspace id, for scope workspace or thread." },
         .{ .name = "thread_id", .type_name = "string", .description = "Chat id, for scope thread." },
     } ++ RULE_FLAG_INPUTS));
@@ -6121,10 +6168,48 @@ fn writeMcpCompanionR9Tools(s: *std.json.Stringify) !void {
         .{ .name = "workspace_id", .type_name = "string", .description = "Optional workspace it is about." },
         .{ .name = "thread_id", .type_name = "string", .description = "Optional chat it is about." },
     });
+    try writeMcpTypedTool(s, "record_decision", "Companions only: durably record a real decision waiting on the user (never for normal FYIs), so it survives parallel work, restarts, and compaction and appears in Needs you.", &.{
+        COMPANION_CALLER_INPUT,
+        .{ .name = "title", .type_name = "string", .description = "Short actionable decision title (at most 160 bytes).", .required = true },
+        .{ .name = "question", .type_name = "string", .description = "Exact decision or options waiting on the user (at most 800 bytes).", .required = true },
+        .{ .name = "waiting_on", .type_name = "string", .description = "What work is paused or waiting on this decision (at most 400 bytes)." },
+        .{ .name = "relevance", .type_name = "string", .description = "Why it matters, urgency, or deadline context (at most 400 bytes)." },
+        .{ .name = "topic_key", .type_name = "string", .description = "Short topic slug for grouping related decisions (at most 120 bytes)." },
+        .{ .name = "origin_kind", .type_name = "string", .enum_values = &.{ "companion", "crew", "routine", "approval" }, .description = "Where the decision originated (default companion)." },
+        .{ .name = "workspace_id", .type_name = "string", .description = "Optional workspace waiting on this decision." },
+        .{ .name = "thread_id", .type_name = "string", .description = "Optional crew/chat thread_id to route the answer back to (requires workspace_id)." },
+        .{ .name = "turn_id", .type_name = "string", .description = "Optional originating turn id." },
+        .{ .name = "blocking", .type_name = "boolean", .description = "True when active work is genuinely blocked until the user answers." },
+    });
+    try writeMcpTypedTool(s, "list_decisions", "Companions only: list your pending user decisions (optionally including snoozed or resolved items, or scoped to a workspace/thread).", &.{
+        COMPANION_CALLER_INPUT,
+        .{ .name = "workspace_id", .type_name = "string", .description = "Optional workspace filter." },
+        .{ .name = "thread_id", .type_name = "string", .description = "Optional thread filter." },
+        .{ .name = "include_resolved", .type_name = "boolean", .description = "Include resolved, dismissed, and obsolete items." },
+        .{ .name = "include_snoozed", .type_name = "boolean", .description = "Include currently snoozed items (default true)." },
+    });
+    try writeMcpTypedTool(s, "update_decision", "Companions only: snooze, unsnooze, dismiss, ask for clarification on, retire (obsolete), or edit an open pending decision. Never resolves or authorizes an action.", &.{
+        COMPANION_CALLER_INPUT,
+        .{ .name = "id", .type_name = "string", .description = "Decision id (dec_...).", .required = true },
+        .{ .name = "action", .type_name = "string", .enum_values = &.{ "snooze", "unsnooze", "dismiss", "clarify", "retire", "obsolete", "edit" }, .description = "Lifecycle action to apply.", .required = true },
+        .{ .name = "snooze_ms", .type_name = "integer", .description = "Snooze duration in milliseconds (default 2 hours)." },
+        .{ .name = "note", .type_name = "string", .description = "Clarification question or retirement note." },
+        .{ .name = "title", .type_name = "string", .description = "Updated title (action=edit)." },
+        .{ .name = "question", .type_name = "string", .description = "Updated question (action=edit)." },
+        .{ .name = "waiting_on", .type_name = "string", .description = "Updated waiting_on (action=edit)." },
+        .{ .name = "relevance", .type_name = "string", .description = "Updated relevance (action=edit)." },
+        .{ .name = "blocking", .type_name = "boolean", .description = "Updated blocking flag (action=edit)." },
+    });
+    try writeMcpTypedTool(s, "resolve_decision", "Companions only: resolve an open pending decision once the user gives a clear, unambiguous answer, and route that answer back to waiting work at most once.", &.{
+        COMPANION_CALLER_INPUT,
+        .{ .name = "id", .type_name = "string", .description = "Decision id (dec_...).", .required = true },
+        .{ .name = "answer", .type_name = "string", .description = "The user's clear, unambiguous decision answer.", .required = true },
+        .{ .name = "route_to_target", .type_name = "boolean", .description = "Route the answer back to the target thread_id if set (default true)." },
+    });
 }
 
 fn mcpCompanionR9Tool(tool_name: []const u8) bool {
-    for ([_][]const u8{ "add_rule", "update_rule", "remove_rule", "commit", "resolve_commitment", "checkpoint" }) |name| {
+    for ([_][]const u8{ "add_rule", "update_rule", "remove_rule", "commit", "resolve_commitment", "checkpoint", "record_decision", "list_decisions", "update_decision", "resolve_decision" }) |name| {
         if (std.mem.eql(u8, tool_name, name)) return true;
     }
     return false;
@@ -6150,6 +6235,10 @@ fn mcpCompanionMethod(tool_name: []const u8) ?[]const u8 {
         .{ "commit", "companion.commitment.create" },
         .{ "resolve_commitment", "companion.commitment.update" },
         .{ "checkpoint", "companion.snapshot.set" },
+        .{ "record_decision", "companion.decision.create" },
+        .{ "list_decisions", "companion.decision.list" },
+        .{ "update_decision", "companion.decision.update" },
+        .{ "resolve_decision", "companion.decision.resolve" },
     };
     for (pairs) |pair| if (std.mem.eql(u8, tool_name, pair[0])) return pair[1];
     return null;
@@ -6458,6 +6547,11 @@ fn mcpToolsCall(
             return try mcpError(allocator, out, id_value, -32602, "linked chat tools require workspace_id");
         const parent_thread_id = mcpArgString(arguments, "parent_thread_id") orelse
             return try mcpError(allocator, out, id_value, -32602, "linked chat tools require parent_thread_id");
+        const host = mcpArgRemoteHost(arguments) catch
+            return try mcpError(allocator, out, id_value, -32602, "host must be a string");
+        if (host) |remote_host| {
+            return try mcpRemoteHostCall(allocator, out, io, id_value, tool_name, remote_host, arguments);
+        }
         const response = chatDaemonCallEnvelopeAlloc(allocator, io, if (std.mem.eql(u8, tool_name, "list_linked_chats")) "chat.links.list" else "chat.links.clear", .{
             .workspace_id = workspace_id,
             .parent_thread_id = parent_thread_id,
@@ -6467,6 +6561,13 @@ fn mcpToolsCall(
         return try mcpToolTextResult(allocator, out, id_value, response, tool_name);
     }
     if (mcpScheduleMethod(tool_name)) |method| {
+        if (std.mem.eql(u8, tool_name, "list_schedules")) {
+            const host = mcpArgRemoteHost(arguments) catch
+                return try mcpError(allocator, out, id_value, -32602, "host must be a string");
+            if (host) |remote_host| {
+                return try mcpRemoteHostCall(allocator, out, io, id_value, tool_name, remote_host, arguments);
+            }
+        }
         const response = mcpScheduleCallAlloc(allocator, io, method, arguments) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
         defer allocator.free(response);
         return try mcpToolTextResult(allocator, out, id_value, response, tool_name);
@@ -6520,6 +6621,11 @@ fn mcpToolsCall(
         if (mcpArgIsNonNull(arguments, "limit") and (limit == null or limit.? == 0 or limit.? > headless.issue_protocol.MAX_LIST_LIMIT)) {
             return try mcpError(allocator, out, id_value, -32602, "list_issues limit must be an integer from 1 to 200");
         }
+        const host = mcpArgRemoteHost(arguments) catch
+            return try mcpError(allocator, out, id_value, -32602, "host must be a string");
+        if (host) |remote_host| {
+            return try mcpRemoteHostCall(allocator, out, io, id_value, tool_name, remote_host, arguments);
+        }
         const response = chatDaemonCallEnvelopeAlloc(allocator, io, headless.issue_protocol.METHOD_ISSUE_LIST, headless.issue_protocol.IssueListRequest{
             .workspace_id = workspace_id,
             .filter = mcpArgString(arguments, "filter") orelse "assigned",
@@ -6536,6 +6642,11 @@ fn mcpToolsCall(
             return try mcpError(allocator, out, id_value, -32602, "read_issue requires workspace_id");
         const reference = mcpArgString(arguments, "reference") orelse
             return try mcpError(allocator, out, id_value, -32602, "read_issue requires reference");
+        const host = mcpArgRemoteHost(arguments) catch
+            return try mcpError(allocator, out, id_value, -32602, "host must be a string");
+        if (host) |remote_host| {
+            return try mcpRemoteHostCall(allocator, out, io, id_value, tool_name, remote_host, arguments);
+        }
         const response = chatDaemonCallEnvelopeAlloc(allocator, io, headless.issue_protocol.METHOD_ISSUE_VIEW, headless.issue_protocol.IssueViewRequest{
             .workspace_id = workspace_id,
             .reference = reference,
@@ -6553,6 +6664,14 @@ fn mcpToolsCall(
             return try mcpError(allocator, out, id_value, -32602, "send_chat_message issue must be a non-empty string");
         }
         const prompt = mcpArgString(arguments, "prompt") orelse if (issue != null) "" else return try mcpError(allocator, out, id_value, -32602, "send_chat_message requires prompt");
+        const host = mcpArgRemoteHost(arguments) catch
+            return try mcpError(allocator, out, id_value, -32602, "host must be a string");
+        if (host) |remote_host| {
+            if (mcpArgIsNonNull(arguments, "project_path")) {
+                return try mcpError(allocator, out, id_value, -32602, "remote send_chat_message resolves the working directory on the destination host; omit project_path");
+            }
+            return try mcpRemoteHostCall(allocator, out, io, id_value, tool_name, remote_host, arguments);
+        }
         const project_path = mcpArgString(arguments, "project_path") orelse
             getenvSlice("VERDE_WORKSPACE_PATH") orelse
             return try mcpError(allocator, out, id_value, -32602, "send_chat_message requires project_path when VERDE_WORKSPACE_PATH is unset");
@@ -6611,43 +6730,69 @@ fn mcpToolsCall(
         if (mcpArgIsNonNull(arguments, "after_seq") and after_seq == null) {
             return try mcpError(allocator, out, id_value, -32602, "tail_chat_turn after_seq must be a non-negative integer");
         }
+        const host = mcpArgRemoteHost(arguments) catch
+            return try mcpError(allocator, out, id_value, -32602, "host must be a string");
+        if (host) |remote_host| {
+            return try mcpRemoteHostCall(allocator, out, io, id_value, tool_name, remote_host, arguments);
+        }
         const response = chatDaemonCallEnvelopeAlloc(allocator, io, "chat.turn.tail", .{
             .turn_id = turn_id,
             .after_seq = after_seq orelse 0,
-            // Companions' standing rules may forbid watching (R9.1).
+            // Companions' standing rules may forbid watching (R9.1), and remote
+            // turn lookup enforces verified companion ownership when called via MCP.
             .caller_token = mcpCallerToken(arguments),
+            .via_mcp = true,
         }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
         defer allocator.free(response);
-        return try mcpToolTextResult(allocator, out, id_value, response, tool_name);
+        return try mcpRemoteAwareToolResult(allocator, out, id_value, response, tool_name);
     }
     if (std.mem.eql(u8, tool_name, "approve_chat_turn")) {
         const turn_id = mcpArgString(arguments, "turn_id") orelse
             return try mcpError(allocator, out, id_value, -32602, "approve_chat_turn requires turn_id");
         const call_id = mcpArgString(arguments, "call_id") orelse
             return try mcpError(allocator, out, id_value, -32602, "approve_chat_turn requires call_id");
+        const host = mcpArgRemoteHost(arguments) catch
+            return try mcpError(allocator, out, id_value, -32602, "host must be a string");
+        if (host) |remote_host| {
+            return try mcpRemoteHostCall(allocator, out, io, id_value, tool_name, remote_host, arguments);
+        }
         const response = chatDaemonCallEnvelopeAlloc(allocator, io, "chat.turn.approve", .{
             .turn_id = turn_id,
             .call_id = call_id,
             .decision = mcpArgString(arguments, "decision") orelse "approve",
+            .caller_token = mcpCallerToken(arguments),
+            .via_mcp = true,
         }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
         defer allocator.free(response);
-        return try mcpToolTextResult(allocator, out, id_value, response, tool_name);
+        return try mcpRemoteAwareToolResult(allocator, out, id_value, response, tool_name);
     }
     if (std.mem.eql(u8, tool_name, "stop_chat_turn")) {
         const turn_id = mcpArgString(arguments, "turn_id") orelse
             return try mcpError(allocator, out, id_value, -32602, "stop_chat_turn requires turn_id");
+        const host = mcpArgRemoteHost(arguments) catch
+            return try mcpError(allocator, out, id_value, -32602, "host must be a string");
+        if (host) |remote_host| {
+            return try mcpRemoteHostCall(allocator, out, io, id_value, tool_name, remote_host, arguments);
+        }
         const response = chatDaemonCallEnvelopeAlloc(allocator, io, "chat.turn.cancel", .{
             .turn_id = turn_id,
             .followup_pending = mcpArgBool(arguments, "followup_pending") orelse false,
+            .caller_token = mcpCallerToken(arguments),
+            .via_mcp = true,
         }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
         defer allocator.free(response);
-        return try mcpToolTextResult(allocator, out, id_value, response, tool_name);
+        return try mcpRemoteAwareToolResult(allocator, out, id_value, response, tool_name);
     }
     if (std.mem.eql(u8, tool_name, "read_chat_thread")) {
         const workspace_id = mcpArgString(arguments, "workspace_id") orelse
             return try mcpError(allocator, out, id_value, -32602, "read_chat_thread requires workspace_id");
         const local_thread_id = mcpArgString(arguments, "local_thread_id") orelse
             return try mcpError(allocator, out, id_value, -32602, "read_chat_thread requires local_thread_id");
+        const host = mcpArgRemoteHost(arguments) catch
+            return try mcpError(allocator, out, id_value, -32602, "host must be a string");
+        if (host) |remote_host| {
+            return try mcpRemoteHostCall(allocator, out, io, id_value, tool_name, remote_host, arguments);
+        }
         const response = chatDaemonCallEnvelopeAlloc(allocator, io, headless.store.METHOD_CHAT_THREAD_GET, .{
             .workspace_id = workspace_id,
             .local_thread_id = local_thread_id,
@@ -6711,6 +6856,11 @@ fn mcpToolsCall(
                 error.InvalidReasoningVariantType => return try mcpError(allocator, out, id_value, -32602, "open_chat reasoning_variant must be a string"),
                 error.InvalidFastModeType => return try mcpError(allocator, out, id_value, -32602, "open_chat fast_mode must be a boolean"),
             };
+            const host = mcpArgRemoteHost(arguments) catch
+                return try mcpError(allocator, out, id_value, -32602, "host must be a string");
+            if (host) |remote_host| {
+                return try mcpRemoteHostCall(allocator, out, io, id_value, tool_name, remote_host, arguments);
+            }
             const target_pane_id = mcpArgU32(arguments, "target_pane_id");
             if (mcpArgIsNonNull(arguments, "target_pane_id") and target_pane_id == null) {
                 return try mcpError(allocator, out, id_value, -32602, "open_chat target_pane_id must be a non-negative integer");
@@ -6797,7 +6947,32 @@ fn mcpToolsCall(
             defer allocator.free(reported);
             return try mcpToolTextResult(allocator, out, id_value, reported, tool_name);
         }
+        if (std.mem.eql(u8, tool_name, "list_hosts")) {
+            const response = chatDaemonCallEnvelopeAlloc(allocator, io, "remote.hosts.list", .{
+                .caller_token = mcpCallerToken(arguments),
+            }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
+            defer allocator.free(response);
+            return try mcpToolTextResult(allocator, out, id_value, response, tool_name);
+        }
+        if (std.mem.eql(u8, tool_name, "get_client_info")) {
+            if (mcpArgIsNonNull(arguments, "all") and mcpArgBool(arguments, "all") == null)
+                return try mcpError(allocator, out, id_value, -32602, "all must be a boolean");
+            const response = chatDaemonCallEnvelopeAlloc(allocator, io, "device.client_info.get", .{
+                .caller_token = mcpCallerToken(arguments),
+                .all = mcpArgBool(arguments, "all") orelse false,
+            }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
+            defer allocator.free(response);
+            // An older Verde host records no app info: degrade, never fail.
+            if (liveResponseErrorCodeEquals(allocator, response, "method_not_found"))
+                return try mcpToolTextResult(allocator, out, id_value, CLIENT_INFO_OLDER_HOST, tool_name);
+            return try mcpToolTextResult(allocator, out, id_value, response, tool_name);
+        }
         if (std.mem.eql(u8, tool_name, "list_workspaces")) {
+            const host = mcpArgRemoteHost(arguments) catch
+                return try mcpError(allocator, out, id_value, -32602, "host must be a string");
+            if (host) |remote_host| {
+                return try mcpRemoteHostCall(allocator, out, io, id_value, tool_name, remote_host, arguments);
+            }
             const request: headless.store.WorkspaceListRequest = .{};
             const daemon_response = mcpDaemonSessionCallAlloc(
                 allocator,
@@ -6814,6 +6989,11 @@ fn mcpToolsCall(
                 (mcpArgIsNonNull(arguments, "limit") and mcpArgU32(arguments, "limit") == null) or
                 (mcpArgIsNonNull(arguments, "open") and mcpArgBool(arguments, "open") == null))
                 return try mcpError(allocator, out, id_value, -32602, "invalid limit or open filter");
+            const host = mcpArgRemoteHost(arguments) catch
+                return try mcpError(allocator, out, id_value, -32602, "host must be a string");
+            if (host) |remote_host| {
+                return try mcpRemoteHostCall(allocator, out, io, id_value, tool_name, remote_host, arguments);
+            }
             const response = chatDaemonCallEnvelopeAlloc(allocator, io, headless.store.METHOD_CHAT_THREAD_LIST, headless.store.ThreadListRequest{
                 .workspace_id = mcpArgString(arguments, "workspace_id") orelse "",
                 .query = mcpArgString(arguments, "query") orelse "",
@@ -7248,6 +7428,16 @@ fn daemonResponseEnvelopeAlloc(allocator: std.mem.Allocator, parsed: *const head
         try s.write(parsed.response.err.?.code);
         try s.objectField("message");
         try s.write(parsed.response.err.?.message);
+        if (parsed.response.err.?.data) |data| {
+            if (data == .object) {
+                var it = data.object.iterator();
+                while (it.next()) |entry| {
+                    if (std.mem.eql(u8, entry.key_ptr.*, "code") or std.mem.eql(u8, entry.key_ptr.*, "message")) continue;
+                    try s.objectField(entry.key_ptr.*);
+                    try s.write(entry.value_ptr.*);
+                }
+            }
+        }
         try s.endObject();
     }
     try s.endObject();
@@ -7274,7 +7464,7 @@ fn chatDaemonCallEnvelopeAlloc(
         .allocator = arena,
         .pref_path = pref_path,
     };
-    if (std.mem.eql(u8, method, "chat.tasks.watch")) transport.timeout_ms = 30000;
+    if (std.mem.eql(u8, method, "chat.tasks.watch") or std.mem.startsWith(u8, method, "remote.hosts.")) transport.timeout_ms = 35_000;
     var client = daemon_client.headlessClient(arena, &transport);
     try chatDaemonRequireCapability(&client);
 
@@ -9316,6 +9506,89 @@ fn mcpToolTextResult(
     try out.stdout("{s}\n", .{writer.written()});
 }
 
+/// Parses optional `host` argument. Returns `null` when omitted, null, empty,
+/// or `"local"`; returns the non-empty trimmed host selector otherwise.
+/// Rejects non-string values so malformed inputs never fall back to local.
+fn mcpArgRemoteHost(arguments: std.json.Value) error{InvalidHostType}!?[]const u8 {
+    if (arguments != .object) return null;
+    const value = arguments.object.get("host") orelse return null;
+    switch (value) {
+        .null => return null,
+        .string => |raw| {
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "local")) return null;
+            return trimmed;
+        },
+        else => return error.InvalidHostType,
+    }
+}
+
+/// Dispatches a host-qualified MCP tool call to daemon A's `remote.hosts.call`.
+/// Never falls back to a local handler on any error.
+fn mcpRemoteHostCall(
+    allocator: std.mem.Allocator,
+    out: output.Output,
+    io: std.Io,
+    id_value: std.json.Value,
+    tool_name: []const u8,
+    remote_host: []const u8,
+    arguments: std.json.Value,
+) !void {
+    const response = chatDaemonCallEnvelopeAlloc(allocator, io, "remote.hosts.call", .{
+        .host = remote_host,
+        .tool = tool_name,
+        .caller_token = mcpCallerToken(arguments),
+        .arguments = arguments,
+    }) catch |err| return try mcpChatDaemonError(allocator, out, id_value, err);
+    defer allocator.free(response);
+    return try mcpRemoteAwareToolResult(allocator, out, id_value, response, tool_name);
+}
+
+/// Emits an MCP tool result, setting `isError: true` when the daemon envelope
+/// carries a structured error (`ok: false`).
+fn mcpRemoteAwareToolResult(
+    allocator: std.mem.Allocator,
+    out: output.Output,
+    id_value: std.json.Value,
+    text: []const u8,
+    tool_name: []const u8,
+) !void {
+    var is_err = false;
+    if (std.json.parseFromSlice(std.json.Value, allocator, text, .{})) |parsed| {
+        defer parsed.deinit();
+        if (parsed.value == .object) {
+            if (parsed.value.object.get("ok")) |ok_val| {
+                if (ok_val == .bool and !ok_val.bool) is_err = true;
+            }
+            if (parsed.value.object.contains("error")) is_err = true;
+        }
+    } else |_| {}
+
+    if (!is_err) return try mcpToolTextResult(allocator, out, id_value, text, tool_name);
+
+    const tagged_text = try mcpToolResponseWithNameAlloc(allocator, text, tool_name);
+    defer allocator.free(tagged_text);
+    var writer: std.Io.Writer.Allocating = .init(allocator);
+    defer writer.deinit();
+    var s: std.json.Stringify = .{ .writer = &writer.writer, .options = .{} };
+    try mcpBeginResult(&s, id_value);
+    try s.beginObject();
+    try s.objectField("content");
+    try s.beginArray();
+    try s.beginObject();
+    try s.objectField("type");
+    try s.write("text");
+    try s.objectField("text");
+    try s.write(tagged_text);
+    try s.endObject();
+    try s.endArray();
+    try s.objectField("isError");
+    try s.write(true);
+    try s.endObject();
+    try s.endObject();
+    try out.stdout("{s}\n", .{writer.written()});
+}
+
 const McpUnavailableCapability = struct {
     name: []const u8,
     message: []const u8,
@@ -10854,4 +11127,60 @@ test "issue intake CLI and MCP arguments" {
         } else false;
         try std.testing.expect(listed);
     }
+}
+
+test "MCP tools/list exposes list_hosts and optional host on exactly the covered tools" {
+    const a = std.testing.allocator;
+    var writer: std.Io.Writer.Allocating = .init(a);
+    defer writer.deinit();
+    try mcpToolsList(a, .{ .io = std.testing.io, .stdout_writer = &writer.writer }, .{ .integer = 1 });
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, writer.written(), .{});
+    defer parsed.deinit();
+    const tools = parsed.value.object.get("result").?.object.get("tools").?.array.items;
+
+    const covered = [_][]const u8{
+        "list_workspaces",
+        "list_chat_threads",
+        "read_chat_thread",
+        "open_chat",
+        "send_chat_message",
+        "tail_chat_turn",
+        "approve_chat_turn",
+        "stop_chat_turn",
+        "list_linked_chats",
+        "clear_linked_chats",
+        "list_issues",
+        "read_issue",
+        "list_schedules",
+    };
+
+    var saw_list_hosts = false;
+    var host_tool_count: usize = 0;
+    for (tools) |tool| {
+        const name = tool.object.get("name").?.string;
+        const schema = tool.object.get("inputSchema").?.object;
+        const props = if (schema.get("properties")) |p| (if (p == .object) p.object else null) else null;
+        const has_host = if (props) |p| p.contains("host") else false;
+
+        if (std.mem.eql(u8, name, "list_hosts")) {
+            saw_list_hosts = true;
+            try std.testing.expect(tool.object.get("annotations").?.object.get("readOnlyHint").?.bool);
+            try std.testing.expect(!has_host);
+        }
+
+        const is_covered = for (covered) |c| {
+            if (std.mem.eql(u8, c, name)) break true;
+        } else false;
+
+        try std.testing.expectEqual(is_covered, has_host);
+        if (has_host) {
+            host_tool_count += 1;
+            // `host` must always be optional, never required.
+            if (schema.get("required")) |req| {
+                for (req.array.items) |r| try std.testing.expect(!std.mem.eql(u8, r.string, "host"));
+            }
+        }
+    }
+    try std.testing.expect(saw_list_hosts);
+    try std.testing.expectEqual(covered.len, host_tool_count);
 }

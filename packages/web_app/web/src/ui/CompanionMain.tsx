@@ -5,7 +5,7 @@ import {
 import { COMPANIONS_WORKSPACE_ID, companionBrainFromPane, diffPatch, type Companion } from '../lib/companion'
 import {
   ATTENTION_DOT, ATTENTION_LABEL, MEMORY_MAX_BYTES, activityLabel, answerApproval, crewByWorkspace, fetchActivity,
-  crewStartedAt, fetchMemory, fetchNeeds, fetchRoutines, nextUp, relativeTime, rememberedFromMessage, resolveSelfChange, selfToolChip, rememberedEntries, stripMemoryMarkers, undoMemory, resolveAccess, resolveRoutine, runRoutine, setRoutineEnabled,
+  crewStartedAt, fetchMemory, fetchNeeds, fetchRoutines, nextUp, relativeTime, rememberedFromMessage, resolveSelfChange, selfToolChip, rememberedEntries, stripMemoryMarkers, undoMemory, updateDecision, resolveAccess, resolveRoutine, runRoutine, setRoutineEnabled,
   writeMemory, type ActivityEvent, type CrewEntry, type MemoryFile, type NeedsCard, type R2Read, type Routine,
 } from '../lib/companion_r2'
 import { call, companion } from '../lib/companion_state'
@@ -775,6 +775,11 @@ function NeedsCardView(props: { card: NeedsCard; onChanged: () => void; showOwne
           <Match when={props.card.kind === 'workspace_request'}><span>{name()} wants a new workspace</span></Match>
           <Match when={props.card.kind === 'routine_proposal'}><span>{name()} proposes a routine</span></Match>
           <Match when={props.card.kind === 'self_change'}><span>{name()} wants to change its settings</span></Match>
+          <Match when={props.card.kind === 'decision'}>
+            <span>Decision</span>
+            <Show when={props.card.workspace_id}><span class="rounded-[5px] bg-[var(--panel-alt)] px-1.5 text-[11px] text-[var(--text-muted)]">▤ {workspaceLabel(props.card.workspace_id)}</span></Show>
+            <span class="min-w-0 truncate">{props.card.title}</span>
+          </Match>
           <Match when={props.card.kind === 'blocked'}><span>{name()} is blocked</span></Match>
         </Switch>
       </div>
@@ -803,6 +808,15 @@ function NeedsCardView(props: { card: NeedsCard; onChanged: () => void; showOwne
           <Match when={props.card.kind === 'self_change'}>
             <button type="button" class={PRIMARY} disabled={action.busy()} onClick={() => void action.run(() => resolveSelfChange(call, props.card.companion_id, props.card.request_id || props.card.key, true), 'Could not answer').then(done)}>Approve</button>
             <button type="button" class={DANGER} disabled={action.busy()} onClick={() => void action.run(() => resolveSelfChange(call, props.card.companion_id, props.card.request_id || props.card.key, false), 'Could not answer').then(done)}>Deny</button>
+          </Match>
+          <Match when={props.card.kind === 'decision'}>
+            <Show when={props.card.workspace_id && props.card.thread_id} fallback={
+              <button type="button" class={PRIMARY} onClick={() => { if (props.card.companion_id) void companion.select(props.card.companion_id); companion.openMain('companion') }}>Reply</button>
+            }>
+              <button type="button" class={PRIMARY} onClick={openChat}>Open</button>
+            </Show>
+            <button type="button" class={BUTTON} disabled={action.busy()} onClick={() => void action.run(() => updateDecision(call, props.card.companion_id, props.card.decision_id || props.card.key, 'snooze', 2 * 60 * 60 * 1000), 'Could not snooze').then(done)}>Snooze 2h</button>
+            <button type="button" class={DANGER} disabled={action.busy()} onClick={() => void action.run(() => updateDecision(call, props.card.companion_id, props.card.decision_id || props.card.key, 'dismiss'), 'Could not dismiss').then(done)}>Dismiss</button>
           </Match>
           <Match when={props.card.kind === 'blocked' && props.card.thread_id}>
             <button type="button" class={BUTTON} onClick={openChat}>Open</button>

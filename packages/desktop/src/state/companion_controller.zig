@@ -747,7 +747,7 @@ pub const CrewIndexRow = struct {
     attention: Attention = .idle,
 };
 
-pub const CardKind = enum { approval, routine_proposal, workspace_request, budget, blocked, self_change, other };
+pub const CardKind = enum { approval, routine_proposal, workspace_request, budget, blocked, self_change, decision, other };
 
 /// `companion.needs_you.list` card, with the ids its buttons need.
 pub const NeedsCard = struct {

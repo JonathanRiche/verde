@@ -17,6 +17,7 @@ pub const Feature = enum {
     issues,
     pr_checks,
     usage,
+    remote_hosts,
 
     pub fn capabilityName(self: Feature) []const u8 {
         return switch (self) {
@@ -24,6 +25,7 @@ pub const Feature = enum {
             .issues => protocol.ISSUES_CAPABILITY,
             .pr_checks => protocol.PR_CHECKS_CAPABILITY,
             .usage => protocol.PROVIDERS_USAGE_CAPABILITY,
+            .remote_hosts => protocol.COMPANION_REMOTE_HOSTS_CAPABILITY,
         };
     }
 
@@ -53,6 +55,7 @@ pub const Availability = struct {
     issues: bool = false,
     pr_checks: bool = false,
     usage: bool = false,
+    remote_hosts: bool = false,
 
     pub fn fromRuntimeCapabilities(names: []const []const u8) Availability {
         if (!contains(names, BASE_MARKER)) return .{};
@@ -63,6 +66,7 @@ pub const Availability = struct {
             .issues = contains(names, Feature.issues.capabilityName()),
             .pr_checks = contains(names, Feature.pr_checks.capabilityName()),
             .usage = contains(names, Feature.usage.capabilityName()),
+            .remote_hosts = contains(names, Feature.remote_hosts.capabilityName()),
         };
     }
 
@@ -74,6 +78,7 @@ pub const Availability = struct {
             .issues => self.issues,
             .pr_checks => self.pr_checks,
             .usage => self.usage,
+            .remote_hosts => self.remote_hosts,
         };
     }
 
@@ -90,6 +95,7 @@ pub const Availability = struct {
         if (self.issues) bits |= 1 << 3;
         if (self.pr_checks) bits |= 1 << 4;
         if (self.usage) bits |= 1 << 5;
+        if (self.remote_hosts) bits |= 1 << 6;
         return bits;
     }
 
@@ -101,6 +107,7 @@ pub const Availability = struct {
             .issues = bits & (1 << 3) != 0,
             .pr_checks = bits & (1 << 4) != 0,
             .usage = bits & (1 << 5) != 0,
+            .remote_hosts = bits & (1 << 6) != 0,
         };
     }
 };

@@ -651,6 +651,33 @@ test "setup_state reads pending or done, and a self_change card resolves through
     try expect(f.pending("companion.list") == 1);
 }
 
+test "decision needs-you card reads metadata and snooze/dismiss updates through companion_decision_update" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try loadedR2(&f);
+    _ = try f.intent("companion_needs_you_refresh", .{ .id = "cmp_a" });
+    _ = try f.reply("companion.needs_you.list",
+        \\{"cards":[{"kind":"decision","id":"dec_0011223344556677","decision_id":"dec_0011223344556677","companion_id":"cmp_a","title":"Cut Play internal release","summary":"Publish v1.4 to Play internal now?","waiting_on":"Release chat paused","relevance":"Play review takes 2h","workspace_id":"ws1","thread_id":"t1"}]}
+    );
+    const card = p.rows(p.get(try f.panel("companion_needs_you"), "cards"))[0];
+    try eql("decision", p.s(card, "kind"));
+    try eql("dec_0011223344556677", p.s(card, "decision_id"));
+    try eql("Release chat paused", p.s(card, "waiting_on"));
+    try eql("Play review takes 2h", p.s(card, "relevance"));
+
+    try eql("invalid_params", (try f.receipt(try f.intent("companion_decision_update", .{ .id = "cmp_a", .decision_id = "dec_0011223344556677", .action = "approve" }))).@"error".?.code);
+    const snooze = try f.intent("companion_decision_update", .{ .id = "cmp_a", .decision_id = "dec_0011223344556677", .action = "snooze", .snooze_ms = @as(i64, 7_200_000) });
+    const sent = try f.params("companion.decision.update");
+    try eql("cmp_a", p.s(sent, "companion_id"));
+    try eql("dec_0011223344556677", p.s(sent, "id"));
+    try eql("snooze", p.s(sent, "action"));
+    try expect(p.num(p.get(sent, "snooze_ms")).? == 7_200_000);
+    _ = try f.reply("companion.decision.update", "{\"decision\":{\"id\":\"dec_0011223344556677\",\"status\":\"open\"}}");
+    try eql("succeeded", (try f.receipt(snooze)).state);
+    try expect(f.pending("companion.needs_you.list") == 1);
+    try expect(f.pending("companion.list") == 1);
+}
+
 // ---- Revision R9 ----
 
 const rule_list =

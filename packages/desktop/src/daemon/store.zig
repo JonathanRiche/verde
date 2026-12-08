@@ -489,8 +489,11 @@ pub const Store = struct {
         }
         access_store.initialize(conn) catch |err| return mapOpenError(err);
         @import("push.zig").initialize(conn) catch |err| return mapOpenError(err);
+        @import("device_client_info.zig").initialize(conn) catch |err| return mapOpenError(err);
         @import("chat_links.zig").initialize(conn) catch |err| return mapOpenError(err);
         const companions_v2_reset = @import("companions.zig").initialize(conn) catch |err| return mapOpenError(err);
+        @import("remote_hosts_store.zig").initialize(conn) catch |err| return mapOpenError(err);
+        @import("peer_intro_store.zig").initialize(conn) catch |err| return mapOpenError(err);
         @import("agent_prompt_queue.zig").initialize(conn) catch |err| return mapOpenError(err);
         @import("schedules.zig").initialize(conn) catch |err| return mapOpenError(err);
         if (runtime_identity) |identity| {

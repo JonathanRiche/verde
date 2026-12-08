@@ -12,6 +12,9 @@ const harness = @import("../providers/harness.zig");
 const headless = @import("headless");
 const session_protocol = headless.session_protocol;
 const push = @import("../daemon/push.zig");
+const device_client_info = @import("../daemon/device_client_info.zig");
+const peer_intro_store = @import("../daemon/peer_intro_store.zig");
+const peer_intro = @import("../daemon/peer_intro.zig");
 const daemon_client = @import("../daemon/client.zig");
 const app_config = @import("../app/config.zig");
 const custom_acp_agents = @import("../app/custom_acp_agents.zig");
@@ -54,7 +57,10 @@ const agent_prompt_queue = @import("../daemon/agent_prompt_queue.zig");
 const message_reactions = @import("../daemon/message_reactions.zig");
 const message_replies = @import("../daemon/message_replies.zig");
 const companion_rules = @import("../daemon/companion_rules.zig");
+const companion_decisions = @import("../daemon/companion_decisions.zig");
 const companion_changes = @import("../daemon/companion_changes.zig");
+const remote_hosts = @import("../daemon/remote_hosts.zig");
+const remote_hosts_store = @import("../daemon/remote_hosts_store.zig");
 const schedules = @import("../daemon/schedules.zig");
 const voice = @import("../daemon/voice.zig");
 const provider_usage = @import("../daemon/provider_usage.zig");
@@ -1608,6 +1614,8 @@ const ChatTurn = struct {
     /// The passage the user message replies to (`chat.reply_to.v1`); owned.
     /// Stored beside the user row and quoted to the provider, never in the body.
     user_reply_to: ?message_replies.ReplyTo = null,
+    /// Gateway-stamped paired device actor + optional display-only `on_behalf_of` (`access.actor.v1`).
+    remote_actor: ?RemoteTurnActor = null,
     /// Per-call `link` (contract R7): true links under the proven caller,
     /// false never creates a link, null keeps the default.
     link: ?bool = null,
@@ -1720,6 +1728,7 @@ const ChatTurn = struct {
         if (self.orchestration_note) |v| allocator.free(v);
         if (self.user_sender) |sender| message_senders.free(allocator, sender);
         if (self.user_reply_to) |reply| message_replies.free(allocator, reply);
+        if (self.remote_actor) |actor| actor.deinit(allocator);
         allocator.free(self.turn_id);
         allocator.free(self.workspace_id);
         allocator.free(self.local_thread_id);
@@ -2396,6 +2405,10 @@ pub const Daemon = struct {
     /// Serializes scheduled-task claims, deliveries, and edits so a run and
     /// an edit never interleave. Taken before every other daemon lock.
     schedule_mutex: ParkingMutex = .{},
+    /// Serializes resolved-decision continuation dispatches (local and remote)
+    /// so concurrent resolve RPCs and startup/tick retries never race.
+    /// Taken before daemon.mutex and svc.mutex.
+    decision_delivery_mutex: ParkingMutex = .{},
     /// Set by schedule.create/update so the scheduler loop runs immediately.
     schedule_wake: std.atomic.Value(bool) = .init(false),
     changes_signal: std.atomic.Value(u32) = .init(0),
@@ -2424,6 +2437,14 @@ pub const Daemon = struct {
     /// (Q10) and push through this data-plane signal instead. Bumped on every
     /// turn event append and on durable-commit publication flips.
     turn_events_signal: std.atomic.Value(u32) = .init(0),
+    /// Lazy paired-host router for companion remote host discovery and RPCs.
+    remote_hosts: remote_hosts.Router,
+    /// True only while at least one non-terminal remote task exists (lock-free idle gate).
+    remote_active_tasks: std.atomic.Value(bool) = .init(false),
+    /// Monotonic generation bumped when any remote task is inserted/recovered/updated.
+    remote_task_gen: std.atomic.Value(u64) = .init(0),
+    /// Set whenever a remote task starts or changes so the remote watcher wakes immediately.
+    remote_watcher_wake: std.atomic.Value(bool) = .init(false),
 
     pub fn init(allocator: std.mem.Allocator) Daemon {
         return initWithPrefPath(allocator, "");
@@ -2452,6 +2473,7 @@ pub const Daemon = struct {
             .git_changes = .init(allocator),
             .rewind = .init(allocator),
             .issue_cache = .init(allocator),
+            .remote_hosts = remote_hosts.Router.init(allocator, .{}),
         };
     }
 
@@ -2479,6 +2501,7 @@ pub const Daemon = struct {
         self.registry.deinit(self.allocator);
         self.journal.deinit(self.allocator);
         self.pairing_requests.deinit();
+        self.remote_hosts.deinit();
     }
 
     fn pollSessions(self: *Daemon) void {
@@ -2818,7 +2841,7 @@ pub const Daemon = struct {
         self.bumpRegistryRevision(.{ .topic = .session, .resource_id = session.session_id, .workspace_id = workspace_id });
     }
 
-    fn handleRequest(self: *Daemon, request_json: []const u8) ![]u8 {
+    pub fn handleRequest(self: *Daemon, request_json: []const u8) ![]u8 {
         var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, request_json, .{}) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             // Duplicate fields are ambiguous before typed params decoding and
@@ -2927,6 +2950,8 @@ pub const Daemon = struct {
         if (std.mem.eql(u8, method, "chat.subagent.open")) return try self.chatSubagentOpenResponse(id_value, params);
         if (isStoreMethod(method)) return try self.handleStoreRequest(id_value, method, params);
         if (isPushMethod(method)) return try self.handlePushRequest(id_value, method, params);
+        if (isClientInfoMethod(method)) return try self.handleClientInfoRequest(id_value, method, params);
+        if (isPeerIntroMethod(method)) return try self.handlePeerIntroRequest(id_value, method, params);
         if (isPairingRequestMethod(method)) return try self.handlePairingRequest(id_value, method, params);
         if (isAccessMethod(method)) return try self.handleAccessRequest(id_value, method, params);
         if (isConnectMethod(method)) return try self.handleConnectRequest(id_value, method, params);
@@ -2938,6 +2963,7 @@ pub const Daemon = struct {
         if (!std.mem.startsWith(u8, method, "chat.links.") and !std.mem.startsWith(u8, method, "chat.tasks.") and
             !std.mem.startsWith(u8, method, "browser.history.") and
             !std.mem.startsWith(u8, method, "companion.") and
+            !std.mem.startsWith(u8, method, "remote.hosts.") and
             !std.mem.startsWith(u8, method, "schedule.") and
             !std.mem.eql(u8, method, "chat.attachment.read") and
             !std.mem.startsWith(u8, method, "voice.") and
@@ -2977,6 +3003,7 @@ pub const Daemon = struct {
         if (std.mem.eql(u8, method, "companion.brain.switch")) return try companionBrainSwitchResponse(self, id_value, params);
         if (std.mem.eql(u8, method, attachment_store.METHOD_READ)) return try chatAttachmentReadResponse(self, id_value, params);
         if (isCompanionMethod(method)) return try companionResponse(self, id_value, method, params);
+        if (std.mem.startsWith(u8, method, "remote.hosts.")) return try remoteHostsResponse(self, id_value, method, params);
         if (std.mem.eql(u8, method, METHOD_CHAT_MESSAGE_REACT)) return try chatMessageReactResponse(self, id_value, params);
         if (std.mem.startsWith(u8, method, "schedule.")) return try scheduleResponse(self, id_value, method, params);
         if (std.mem.startsWith(u8, method, "voice.")) return try voiceResponse(self, id_value, method, params);
@@ -3466,6 +3493,442 @@ pub const Daemon = struct {
         return okValueResponse(self.allocator, id_value, .{ .accepted = true });
     }
 
+    /// `device.client_info.v1`. `report` comes from a paired phone through the
+    /// gateway, which injects the authenticated `device_id`; `get` is local
+    /// only (not a paired RPC) and backs the MCP `get_client_info` tool.
+    fn handleClientInfoRequest(self: *Daemon, id_value: std.json.Value, method: []const u8, params: std.json.Value) ![]u8 {
+        if (params != .object) return errorResponseAlloc(self.allocator, id_value, "invalid_params", "client info params must be an object");
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const is_report = std.mem.eql(u8, method, device_client_info.METHOD_REPORT);
+        // resolveCaller takes the store lock itself; resolve it first.
+        const caller: ResolvedCaller = if (is_report) .{} else try resolveCaller(self, arena, params);
+        lockDaemon(self);
+        const service = self.store_service;
+        const accepting = service != null and !service.?.draining and (!is_report or self.accepting_mutations);
+        if (accepting) _ = service.?.in_flight.fetchAdd(1, .monotonic);
+        self.mutex.unlock();
+        if (!accepting) return errorResponseAlloc(self.allocator, id_value, "capability_unavailable", "client info store unavailable");
+        const svc = service.?;
+        defer _ = svc.in_flight.fetchSub(1, .monotonic);
+        if (is_report) {
+            const device = jsonString(params.object.get("device_id") orelse .null) orelse
+                return errorResponseAlloc(self.allocator, id_value, "invalid_params", "authenticated device is required");
+            const encoded = try std.json.Stringify.valueAlloc(arena, params, .{});
+            if (encoded.len > device_client_info.MAX_REPORT_BYTES) return errorResponseAlloc(self.allocator, id_value, "invalid_params", "client info report is too large");
+            var rejection: device_client_info.Rejection = .{};
+            const report = device_client_info.parseReport(params, &rejection) catch {
+                const message = try std.fmt.allocPrint(arena, "client info {s}{s}{s}", .{ rejection.field, if (rejection.field.len > 0) ": " else "", rejection.reason });
+                return errorResponseAlloc(self.allocator, id_value, "invalid_params", message);
+            };
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            _ = access_store.authorizeDevice(svc.store.conn, device, &.{"device:read"}) catch
+                return errorResponseAlloc(self.allocator, id_value, "device_authorization_rejected", "device authorization rejected");
+            device_client_info.record(svc.store.conn, self.allocator, device, report, nowMs()) catch |err| {
+                log.warn("client info not stored: {s}", .{@errorName(err)});
+                return errorResponseAlloc(self.allocator, id_value, "store_unavailable", "client info could not be stored");
+            };
+            return okValueResponse(self.allocator, id_value, .{ .accepted = true });
+        }
+        const all = jsonBool(params.object.get("all") orelse .null) orelse false;
+        if (!all and caller.thread_id == null)
+            return errorResponseAlloc(self.allocator, id_value, "invalid_params", "pass all: true, or your caller_token to read the device behind this conversation");
+        const json = blk: {
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            break :blk device_client_info.getJson(svc.store.conn, arena, .{ .all = all, .workspace_id = caller.workspace_id, .thread_id = caller.thread_id }, nowMs()) catch |err| {
+                log.warn("client info read failed: {s}", .{@errorName(err)});
+                return errorResponseAlloc(self.allocator, id_value, "store_unavailable", "client info could not be read");
+            };
+        };
+        return okValueResponse(self.allocator, id_value, try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{}));
+    }
+
+    /// `peer.introduce.v1`: owner-authorized peer host introductions orchestrated
+    /// by a trusted mobile device holding uncapped `device:write` authority.
+    /// The gateway overwrites `params.device_id` with the authenticated device.
+    fn handlePeerIntroRequest(self: *Daemon, id_value: std.json.Value, method: []const u8, params: std.json.Value) ![]u8 {
+        if (params != .object) return errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "peer.introduce params must be an object");
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const is_mutating = !std.mem.eql(u8, method, access_protocol.METHOD_PEER_INTRODUCE_STATUS);
+        lockDaemon(self);
+        const service = self.store_service;
+        const accepting = service != null and !service.?.draining and (!is_mutating or self.accepting_mutations);
+        if (accepting) _ = service.?.in_flight.fetchAdd(1, .monotonic);
+        const local_runtime_id = self.runtime_id;
+        const local_instance_id = self.instance_id;
+        const pref_path = self.pref_path;
+        self.mutex.unlock();
+        if (!accepting) return errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_CAPABILITY_UNAVAILABLE, "peer introduction store unavailable");
+        const svc = service.?;
+        defer _ = svc.in_flight.fetchSub(1, .monotonic);
+
+        const now_ms = nowMs();
+
+        // Owner-only local daemon RPC: explicitly grant or revoke transitive
+        // peer-introduction authority for an active uncapped `device:write` device.
+        // Not in `PAIRED_RPC_METHODS`, so remote paired clients can never invoke it.
+        if (std.mem.eql(u8, method, access_protocol.METHOD_DAEMON_PEER_INTRO_AUTHORIZE)) {
+            const target_id_val = params.object.get("device_id") orelse return errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "device_id is required");
+            const auth_val = params.object.get("authorized") orelse return errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "authorized boolean is required");
+            if (target_id_val != .string or auth_val != .bool) {
+                return errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid daemon.access.peer_intro.authorize parameters");
+            }
+            access_protocol.validateDeviceId(target_id_val.string) catch {
+                return errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid device_id");
+            };
+
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            var target_device = access_store.getDevice(self.allocator, svc.store.conn, target_id_val.string) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return errorResponseAlloc(self.allocator, id_value, "device_not_found", "active device not found"),
+            };
+            defer target_device.deinit(self.allocator);
+            if (auth_val.bool) {
+                if (!access_protocol.scopeMaskContains(target_device.scope_mask, access_protocol.scopeBit(.device_write)) or target_device.max_access_mode != null) {
+                    return errorResponseAlloc(self.allocator, id_value, "forbidden", "only active uncapped owner devices holding device:write may be authorized for peer introductions");
+                }
+            }
+            try peer_intro_store.setDeviceAuthorized(svc.store.conn, target_device.device_id, auth_val.bool, now_ms);
+            return okValueResponse(self.allocator, id_value, .{
+                .device_id = target_device.device_id,
+                .authorized = auth_val.bool,
+            });
+        }
+
+        // Verify caller is an active, uncapped owner device holding `device:write`.
+        var owner = blk: {
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            break :blk peer_intro.verifyOwnerDevice(self.allocator, svc.store.conn, params) catch |err| {
+                return switch (err) {
+                    error.MissingCallerDevice => errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "authenticated device is required"),
+                    error.DeviceRevoked => errorResponseAlloc(self.allocator, id_value, "authentication_rejected", "device authorization rejected"),
+                    error.OwnerAuthorityRequired => errorResponseAlloc(self.allocator, id_value, "forbidden", "owner-level device authority is required for peer introductions"),
+                    error.InvalidScope => errorResponseAlloc(self.allocator, id_value, "forbidden", "insufficient scope"),
+                    error.OutOfMemory => error.OutOfMemory,
+                };
+            };
+        };
+        defer owner.deinit(self.allocator);
+
+        var threaded = std.Io.Threaded.init_single_threaded;
+        const io = threaded.io();
+        const local_label = localHostLabelAlloc(arena);
+
+        // 1. `peer.introduce.status`
+        if (std.mem.eql(u8, method, access_protocol.METHOD_PEER_INTRODUCE_STATUS)) {
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            const status = peer_intro.buildStatusAlloc(
+                arena,
+                io,
+                svc.store.conn,
+                &self.remote_hosts,
+                pref_path,
+                local_runtime_id,
+                local_instance_id,
+                local_label,
+                owner.intro_authorized,
+                now_ms,
+            ) catch |err| {
+                log.warn("peer.introduce.status failed: {s}", .{@errorName(err)});
+                return errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_STORE_UNAVAILABLE, "could not read peer introduction status");
+            };
+            return okValueResponse(self.allocator, id_value, status);
+        }
+
+        // Fail closed for mutating introductions: a shared or legacy Full pairing
+        // is NOT by itself consent for transitive introductions.
+        if (!owner.intro_authorized) {
+            return errorResponseAlloc(self.allocator, id_value, "peer_intro_not_authorized", "host owner has not authorized this device for peer introductions");
+        }
+
+        // 2. `peer.introduce.grant` (called on Target B to mint a single-use scoped grant for Initiator A)
+        if (std.mem.eql(u8, method, access_protocol.METHOD_PEER_INTRODUCE_GRANT)) {
+            const input = peer_intro.parseGrantInput(arena, params) catch {
+                return errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid peer.introduce.grant parameters");
+            };
+            if (std.mem.eql(u8, input.peer_runtime_id, local_runtime_id)) {
+                return errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "cannot introduce a host to itself");
+            }
+
+            // Compute requested scope mask and enforce non-escalation against the owner phone's scopes.
+            const effective_preset: ?access_protocol.PairingPreset = if (input.scopes.len == 0) input.preset orelse .full else null;
+            const requested_mask = access_protocol.scopeMask(if (effective_preset) |p| p.scopes() else input.scopes) catch {
+                return errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid requested peer scopes");
+            };
+            if (!access_protocol.scopeMaskContains(owner.scope_mask, requested_mask)) {
+                return errorResponseAlloc(self.allocator, id_value, "forbidden", "requested peer scopes exceed caller device authority");
+            }
+
+            const endpoints = peer_intro.readLocalEndpointsAlloc(arena, io, pref_path) catch &.{};
+
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            peer_intro_store.pruneExpiredGrants(svc.store.conn, now_ms) catch {};
+
+            if (try peer_intro_store.isRevoked(svc.store.conn, input.peer_runtime_id, .inbound)) {
+                if (!input.force_reintroduce) {
+                    return okValueResponseOmitNull(self.allocator, id_value, .{
+                        .status = "peer_revoked",
+                        .runtime_id = local_runtime_id,
+                        .instance_id = local_instance_id,
+                        .label = local_label,
+                        .endpoints = endpoints,
+                    });
+                }
+                try peer_intro_store.clearRevocation(svc.store.conn, input.peer_runtime_id, .inbound);
+            }
+
+            var issued = access_store.createPairingGrant(io, svc.store.conn, .{
+                .access_protocol_version = access_protocol.ACCESS_PROTOCOL_VERSION,
+                .preset = if (input.scopes.len == 0) effective_preset else null,
+                .max_access_mode = input.max_access_mode,
+                .ttl_seconds = peer_intro.PEER_GRANT_TTL_SECONDS,
+                .label = input.peer_label,
+                .scopes = input.scopes,
+            }, now_ms) catch |err| return try accessAdminErrorResponse(self.allocator, id_value, err);
+            defer issued.clear();
+
+            try peer_intro_store.recordGrant(svc.store.conn, &issued.grant_id, input.peer_runtime_id, owner.device_id, now_ms);
+            const scope_names = try access_protocol.scopeNamesAlloc(arena, issued.scope_mask);
+
+            // Serialize response explicitly so the one-time pairing token is revealed
+            // once in the response payload and immediately cleared by `defer issued.clear()`.
+            var writer: std.Io.Writer.Allocating = .init(self.allocator);
+            errdefer writer.deinit();
+            var s: std.json.Stringify = .{ .writer = &writer.writer, .options = .{} };
+            try beginOk(&s, id_value);
+            try s.objectField("result");
+            try s.beginObject();
+            try s.objectField("status");
+            try s.write("issued");
+            try s.objectField("runtime_id");
+            try s.write(local_runtime_id);
+            try s.objectField("instance_id");
+            try s.write(local_instance_id);
+            try s.objectField("label");
+            try s.write(local_label);
+            try s.objectField("grant_id");
+            try s.write(issued.grant_id[0..]);
+            try s.objectField("pairing_token");
+            try s.write(issued.pairing_token[0..]);
+            try s.objectField("expires_at_ms");
+            try s.write(issued.expires_at_ms);
+            try s.objectField("scopes");
+            try s.write(scope_names);
+            if (issued.preset) |preset| {
+                try s.objectField("preset");
+                try s.write(@tagName(preset));
+            }
+            if (issued.max_access_mode) |cap| {
+                try s.objectField("max_access_mode");
+                try s.write(@tagName(cap));
+            }
+            try s.objectField("endpoints");
+            try s.write(endpoints);
+            try s.endObject();
+            try s.endObject();
+            return try writer.toOwnedSlice();
+        }
+
+        // 3. `peer.introduce.accept` (called on Initiator A to directly exchange B's one-time grant)
+        if (std.mem.eql(u8, method, access_protocol.METHOD_PEER_INTRODUCE_ACCEPT)) {
+            var input = peer_intro.parseAcceptInput(arena, params) catch |err| switch (err) {
+                error.UnsupportedTransport => return okValueResponseOmitNull(self.allocator, id_value, .{
+                    .status = "unsupported_transport",
+                    .runtime_id = jsonString(params.object.get("target_runtime_id") orelse .null) orelse "",
+                }),
+                else => return errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "invalid peer.introduce.accept parameters"),
+            };
+            defer input.clearSecret();
+            if (params.object.get("pairing_token")) |raw_tok| {
+                if (raw_tok == .string) std.crypto.secureZero(u8, @constCast(raw_tok.string));
+            }
+
+            if (std.mem.eql(u8, input.target_runtime_id, local_runtime_id)) {
+                return errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "cannot pair a host to itself");
+            }
+
+            const profile_path = try self.remote_hosts.profilePathAlloc(arena);
+
+            // Reconcile user-deleted outbound profiles and check outbound revocation tombstone.
+            {
+                const present_rids = try peer_intro.listPresentPeerRuntimeIdsAlloc(arena, io, profile_path);
+                lockStoreService(svc);
+                defer svc.mutex.unlock();
+                _ = try peer_intro_store.reconcileRemovedOutboundProfiles(svc.store.conn, arena, present_rids, now_ms);
+                if (try peer_intro_store.isRevoked(svc.store.conn, input.target_runtime_id, .outbound)) {
+                    if (!input.force_reintroduce) {
+                        return okValueResponseOmitNull(self.allocator, id_value, .{
+                            .status = "peer_revoked",
+                            .runtime_id = input.target_runtime_id,
+                        });
+                    }
+                    try peer_intro_store.clearRevocation(svc.store.conn, input.target_runtime_id, .outbound);
+                }
+            }
+
+            // Idempotency: if an active non-revoked profile for `target_runtime_id` already exists
+            // and `!force_reintroduce`, return `already_paired` without spending the grant.
+            if (!input.force_reintroduce) {
+                if (try peer_intro.findExistingPeerProfile(arena, io, profile_path, input.target_runtime_id)) |existing| {
+                    if (!self.remote_hosts.isHostRevoked(existing.profile_id)) {
+                        return okValueResponseOmitNull(self.allocator, id_value, .{
+                            .status = "already_paired",
+                            .profile_id = existing.profile_id,
+                            .runtime_id = input.target_runtime_id,
+                            .device_id = existing.device_id,
+                        });
+                    }
+                }
+            }
+
+            // Build the direct exchange payload (never copying the phone's credential).
+            var nonce_bytes: [16]u8 = undefined;
+            io.randomSecure(&nonce_bytes) catch io.random(&nonce_bytes);
+            const client_nonce = std.fmt.bytesToHex(nonce_bytes, .lower);
+            const exchange_body = try std.fmt.allocPrint(
+                self.allocator,
+                "{{\"access_protocol_version\":{d},\"grant_id\":\"{s}\",\"pairing_token\":\"{s}\",\"device_label\":{f},\"client_nonce\":\"{s}\"}}",
+                .{
+                    access_protocol.ACCESS_PROTOCOL_VERSION,
+                    input.grant_id,
+                    input.pairing_token,
+                    std.json.fmt(local_label, .{}),
+                    client_nonce[0..],
+                },
+            );
+            defer {
+                std.crypto.secureZero(u8, exchange_body);
+                self.allocator.free(exchange_body);
+            }
+
+            // Perform direct exchange with Target B (outside store mutex!).
+            const raw_response = self.remote_hosts.exchangePeerGrantAlloc(
+                self.allocator,
+                input.endpoint.https_url,
+                exchange_body,
+            ) catch |err| switch (err) {
+                error.NetworkUnavailable, error.RequestTimedOut, error.ConnectionClosed, error.ServerUnavailable => {
+                    return okValueResponseOmitNull(self.allocator, id_value, .{
+                        .status = "unreachable",
+                        .runtime_id = input.target_runtime_id,
+                    });
+                },
+                error.AuthenticationRequired, error.SessionAuthenticationRequired, error.PermissionDenied, error.RateLimited => {
+                    return okValueResponseOmitNull(self.allocator, id_value, .{
+                        .status = "rejected",
+                        .runtime_id = input.target_runtime_id,
+                    });
+                },
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    return okValueResponseOmitNull(self.allocator, id_value, .{
+                        .status = "rejected",
+                        .runtime_id = input.target_runtime_id,
+                    });
+                },
+            };
+            defer {
+                std.crypto.secureZero(u8, raw_response);
+                self.allocator.free(raw_response);
+            }
+
+            const ExchangeResponse = struct {
+                access_protocol_version: u32,
+                runtime_id: []const u8,
+                instance_id: []const u8,
+                device_id: []const u8,
+                device_credential: []const u8,
+            };
+            var parsed_exchange = std.json.parseFromSlice(ExchangeResponse, self.allocator, raw_response, .{
+                .ignore_unknown_fields = true,
+            }) catch {
+                return okValueResponseOmitNull(self.allocator, id_value, .{
+                    .status = "rejected",
+                    .runtime_id = input.target_runtime_id,
+                });
+            };
+            defer {
+                std.crypto.secureZero(u8, @constCast(parsed_exchange.value.device_credential));
+                parsed_exchange.deinit();
+            }
+            const ex = parsed_exchange.value;
+            if (ex.access_protocol_version != access_protocol.ACCESS_PROTOCOL_VERSION) {
+                return okValueResponseOmitNull(self.allocator, id_value, .{
+                    .status = "rejected",
+                    .runtime_id = input.target_runtime_id,
+                });
+            }
+            // Pin verification: B's cryptographic runtime_id MUST match what the owner phone introduced.
+            if (!std.mem.eql(u8, ex.runtime_id, input.target_runtime_id)) {
+                return okValueResponseOmitNull(self.allocator, id_value, .{
+                    .status = "identity_mismatch",
+                    .runtime_id = input.target_runtime_id,
+                });
+            }
+            access_protocol.validateDeviceId(ex.device_id) catch {
+                return okValueResponseOmitNull(self.allocator, id_value, .{
+                    .status = "rejected",
+                    .runtime_id = input.target_runtime_id,
+                });
+            };
+            access_protocol.validateSecret(ex.device_credential) catch {
+                return okValueResponseOmitNull(self.allocator, id_value, .{
+                    .status = "rejected",
+                    .runtime_id = input.target_runtime_id,
+                });
+            };
+
+            // Save non-secret profile atomically, then store A's own independent device credential.
+            const profile_id = try peer_intro.upsertPeerProfileAlloc(
+                self.allocator,
+                io,
+                profile_path,
+                ex.runtime_id,
+                ex.instance_id,
+                input.target_label,
+                input.endpoint,
+                ex.device_id,
+            );
+            defer self.allocator.free(profile_id);
+
+            try self.remote_hosts.storeIntroducedPeerCredential(profile_id, ex.device_credential);
+            self.remote_hosts.invalidateHostCache(profile_id, true);
+            self.remote_hosts.reloadProfiles(.foreground) catch {};
+
+            {
+                lockStoreService(svc);
+                defer svc.mutex.unlock();
+                try peer_intro_store.recordOutboundProfile(
+                    svc.store.conn,
+                    ex.runtime_id,
+                    profile_id,
+                    ex.device_id,
+                    owner.device_id,
+                    now_ms,
+                );
+            }
+
+            return okValueResponseOmitNull(self.allocator, id_value, .{
+                .status = "paired",
+                .profile_id = profile_id,
+                .runtime_id = ex.runtime_id,
+                .device_id = ex.device_id,
+            });
+        }
+
+        return errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_UNKNOWN_METHOD, "unknown peer.introduce method");
+    }
+
     /// Access storage stays behind the private session-daemon endpoint. Local
     /// administrators and the loopback gateway use private bridge methods.
     /// Public device aliases are restricted or identity-bound by the gateway.
@@ -3542,6 +4005,12 @@ pub const Daemon = struct {
                     now_ms,
                 ) catch |err| return try accessAdminErrorResponse(self.allocator, id_value, err);
                 defer issued.clear();
+                if (create_request.allow_peer_intro) {
+                    if (issued.max_access_mode == null and access_protocol.scopeMaskContains(issued.scope_mask, access_protocol.scopeBit(.device_write))) {
+                        peer_intro_store.markGrantAllowsPeerIntro(service.store.conn, &issued.grant_id, now_ms) catch |err|
+                            return try accessAdminErrorResponse(self.allocator, id_value, err);
+                    }
+                }
                 const scope_names = access_protocol.scopeNamesAlloc(arena, issued.scope_mask) catch |err|
                     return try accessAdminErrorResponse(self.allocator, id_value, err);
                 break :response try pairingGrantCreateResponse(
@@ -3654,6 +4123,9 @@ pub const Daemon = struct {
                     revoke_request.device_id,
                     now_ms,
                 ) catch |err| return try accessAdminErrorResponse(self.allocator, id_value, err);
+                if (revoked) {
+                    _ = peer_intro_store.onDeviceRevoked(service.store.conn, revoke_request.device_id, now_ms) catch {};
+                }
                 const result: access_protocol.DeviceRevokeResult = .{
                     .access_protocol_version = access_protocol.ACCESS_PROTOCOL_VERSION,
                     .revoked = revoked,
@@ -3670,6 +4142,7 @@ pub const Daemon = struct {
                     now_ms,
                 ) catch |err| return try accessAdminErrorResponse(self.allocator, id_value, err);
                 defer issued.clear();
+                peer_intro_store.onGrantExchanged(service.store.conn, exchange_request.grant_id, &issued.device_id, now_ms) catch {};
                 const scope_names = access_protocol.scopeNamesAlloc(arena, issued.scope_mask) catch |err|
                     return try accessAdminErrorResponse(self.allocator, id_value, err);
                 break :response try pairingGrantExchangeResponse(
@@ -7457,6 +7930,21 @@ pub const Daemon = struct {
                         if (!accepting) return error.InvalidState;
                         const link_id = jsonString(params.object.get("link_id") orelse .null);
                         try chat_links.clear(svc.store.conn, workspace, parent, link_id, jsonBool(params.object.get("completed_only") orelse .null) orelse (link_id == null));
+                        // Retire crew-origin decisions for hidden links under a companion.
+                        var dec_arena = std.heap.ArenaAllocator.init(self.allocator);
+                        defer dec_arena.deinit();
+                        if (companions.idForThread(svc.store.conn, dec_arena.allocator(), workspace, parent) catch null) |cid| {
+                            var hidden_rows = svc.store.conn.rows(
+                                "select workspace_id, local_thread_id from chat_links where coalesce(parent_workspace_id,workspace_id)=? and parent_thread_id=? and hidden=1",
+                                .{ workspace, parent },
+                            ) catch null;
+                            if (hidden_rows) |*rows| {
+                                defer rows.deinit();
+                                while (rows.next()) |r| {
+                                    _ = companion_decisions.retireUnlinkedCrewDecisions(svc.store.conn, cid, r.text(0), r.text(1), nowMs()) catch {};
+                                }
+                            }
+                        }
                         try s.write(.{ .cleared = true });
                     } else if (std.mem.eql(u8, method, "chat.links.create")) {
                         if (!accepting) return error.InvalidState;
@@ -7478,7 +7966,10 @@ pub const Daemon = struct {
                     } else return error.InvalidParams;
                 } else if (std.mem.eql(u8, method, "chat.tasks.get")) {
                     const task = jsonString(params.object.get("task_id") orelse .null) orelse return error.InvalidParams;
-                    _ = try chat_links.writeTask(svc.store.conn, self.allocator, &s, task);
+                    _ = chat_links.writeTask(svc.store.conn, self.allocator, &s, task) catch |err| switch (err) {
+                        error.ResourceNotFound => try remote_hosts_store.writeRemoteTask(svc.store.conn, self.allocator, &s, task),
+                        else => return err,
+                    };
                 } else if (std.mem.eql(u8, method, "chat.tasks.watch")) {
                     const ids = params.object.get("task_ids") orelse return error.InvalidParams;
                     if (ids != .array or ids.array.items.len == 0 or ids.array.items.len > 64) return error.InvalidParams;
@@ -8307,18 +8798,19 @@ pub const Daemon = struct {
                 }
                 defer turn.mutex.unlock();
                 const after: u64 = @intCast(after_seq);
-                const through_seq = if (max_bytes) |requested|
-                    chatTailPageEndSeq(turn, after, @min(requested, MAX_RESPONSE_BYTES))
+                const effective_max_bytes: ?usize = if (max_bytes) |requested| @min(requested, MAX_RESPONSE_BYTES) else null;
+                const through_seq = if (effective_max_bytes) |limit|
+                    chatTailPageEndSeq(turn, after, limit)
                 else
                     turn.next_seq - 1;
                 const has_more_events = chatTailHasEventsAfter(turn, through_seq);
-                if (chatTailUpperBound(turn, after, through_seq, !has_more_events) > MAX_RESPONSE_BYTES) return error.ResponseTooLarge;
+                if (effective_max_bytes == null and chatTailUpperBound(turn, after, through_seq, !has_more_events) > MAX_RESPONSE_BYTES) return error.ResponseTooLarge;
                 var writer: std.Io.Writer.Allocating = .init(self.allocator);
                 errdefer writer.deinit();
                 var s: std.json.Stringify = .{ .writer = &writer.writer, .options = .{} };
                 try beginOk(&s, id_value);
                 try s.objectField("result");
-                try writeChatTurnTail(&s, turn, after, through_seq, has_more_events);
+                try writeChatTurnTail(self.allocator, &s, turn, after, through_seq, has_more_events, effective_max_bytes);
                 try s.endObject();
                 return try writer.toOwnedSlice();
             }
@@ -8334,11 +8826,18 @@ pub const Daemon = struct {
 
         lockStoreService(svc);
         const record = loadTurnRecord(self.allocator, &svc.store, .{ .turn_id = turn_id }) catch |err| {
+            if (err == error.ResourceNotFound) {
+                var remote_arena = std.heap.ArenaAllocator.init(self.allocator);
+                defer remote_arena.deinit();
+                const remote_task = remote_hosts_store.findRemoteTask(svc.store.conn, remote_arena.allocator(), turn_id) catch null;
+                svc.mutex.unlock();
+                if (remote_task) |task| {
+                    return try forwardRemoteTurnRpc(self, svc, id_value, task, "chat.turn.tail", params);
+                }
+                return try errorResponseAlloc(self.allocator, id_value, "not_found", "turn not found");
+            }
             svc.mutex.unlock();
-            return switch (err) {
-                error.ResourceNotFound => try errorResponseAlloc(self.allocator, id_value, "not_found", "turn not found"),
-                else => err,
-            };
+            return err;
         };
         svc.mutex.unlock();
         defer freeTurnRecord(self.allocator, record);
@@ -8349,18 +8848,37 @@ pub const Daemon = struct {
 
     fn chatTurnApproveResponse(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
         if (params != .object) return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "params must be an object");
-        const turn = self.findChatTurn(jsonString(params.object.get("turn_id") orelse .null) orelse return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "missing turn_id")) orelse
-            return try errorResponseAlloc(self.allocator, id_value, "not_found", "turn not found");
+        const turn_id = jsonString(params.object.get("turn_id") orelse .null) orelse return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "missing turn_id");
         const call_id = jsonString(params.object.get("call_id") orelse .null) orelse return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "missing call_id");
         const decision_text = jsonString(params.object.get("decision") orelse .null) orelse return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "missing decision");
         const decision: ApprovalDecision = if (std.mem.eql(u8, decision_text, "approve")) .approve else .deny;
-        lockTurn(turn);
-        defer turn.mutex.unlock();
-        if (turn.pending_approval == null or !std.mem.eql(u8, turn.pending_approval.?.call_id, call_id)) return try errorResponseAlloc(self.allocator, id_value, "not_found", "approval not found");
-        if (turn.approval_call_id) |old| self.allocator.free(old);
-        turn.approval_call_id = try self.allocator.dupe(u8, call_id);
-        turn.approval_decision = decision;
-        return try okValueResponse(self.allocator, id_value, .{ .accepted = true });
+        lockDaemon(self);
+        if (self.findChatTurn(turn_id)) |turn| {
+            lockTurn(turn);
+            self.mutex.unlock();
+            defer turn.mutex.unlock();
+            if (turn.pending_approval == null or !std.mem.eql(u8, turn.pending_approval.?.call_id, call_id)) return try errorResponseAlloc(self.allocator, id_value, "not_found", "approval not found");
+            if (turn.approval_call_id) |old| self.allocator.free(old);
+            turn.approval_call_id = try self.allocator.dupe(u8, call_id);
+            turn.approval_decision = decision;
+            return try okValueResponse(self.allocator, id_value, .{ .accepted = true });
+        }
+        const service = self.store_service;
+        if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+        self.mutex.unlock();
+        const svc = service orelse return try errorResponseAlloc(self.allocator, id_value, "not_found", "turn not found");
+        defer _ = svc.in_flight.fetchSub(1, .monotonic);
+        var remote_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer remote_arena.deinit();
+        const remote_task = blk: {
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            break :blk remote_hosts_store.findRemoteTask(svc.store.conn, remote_arena.allocator(), turn_id) catch null;
+        };
+        if (remote_task) |task| {
+            return try forwardRemoteTurnRpc(self, svc, id_value, task, "chat.turn.approve", params);
+        }
+        return try errorResponseAlloc(self.allocator, id_value, "not_found", "turn not found");
     }
 
     /// R9.1: a steer (or follow-up) with `link: true` that a companion's
@@ -8600,7 +9118,7 @@ pub const Daemon = struct {
             client.steerThread(.{
                 .thread_id = owned_provider_thread_id,
                 .turn_id = owned_provider_turn_id,
-                .prompt = prompt,
+                .prompt = steer_provider_prompt orelse prompt,
                 .images = images,
             }) catch |err| {
                 // SteerNotDelivered: the bridge refused (e.g. Claude already
@@ -8656,6 +9174,7 @@ pub const Daemon = struct {
         // Store work after the turn lock (store before turn is the global order).
         afterSteerAccepted(self, turn, steer_caller, steer_link, workspace_for_link, thread_for_link, turn_id, steer_id);
         if (reply_for_record) |reply| recordSteerReply(self, reply, workspace_for_link, thread_for_link, turn_id, steer_id);
+        recordSteerOrigin(self, params, workspace_for_link, thread_for_link, turn_id, steer_id);
         return accepted;
     }
 
@@ -8724,7 +9243,8 @@ pub const Daemon = struct {
         if (params != .object) return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "params must be an object");
         const requested_id = jsonString(params.object.get("turn_id") orelse .null) orelse return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "missing turn_id");
         self.workspace_lifecycle_mutex.lock();
-        defer self.workspace_lifecycle_mutex.unlock();
+        var lifecycle_locked = true;
+        defer if (lifecycle_locked) self.workspace_lifecycle_mutex.unlock();
         // A queued voice/MCP request must be cancellable before a worker exists.
         // Move it into the terminal turn list atomically. If the dispatcher
         // already selected it, start's identity guard sees this aborted turn.
@@ -8764,7 +9284,24 @@ pub const Daemon = struct {
             return try okValueResponse(self.allocator, id_value, .{ .accepted = true });
         }
         const turn = self.findChatTurn(requested_id) orelse {
+            const service = self.store_service;
+            if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
             self.mutex.unlock();
+            self.workspace_lifecycle_mutex.unlock();
+            lifecycle_locked = false;
+            if (service) |svc| {
+                defer _ = svc.in_flight.fetchSub(1, .monotonic);
+                var remote_arena = std.heap.ArenaAllocator.init(self.allocator);
+                defer remote_arena.deinit();
+                const remote_task = blk: {
+                    lockStoreService(svc);
+                    defer svc.mutex.unlock();
+                    break :blk remote_hosts_store.findRemoteTask(svc.store.conn, remote_arena.allocator(), requested_id) catch null;
+                };
+                if (remote_task) |task| {
+                    return try forwardRemoteTurnRpc(self, svc, id_value, task, "chat.turn.cancel", params);
+                }
+            }
             return try errorResponseAlloc(self.allocator, id_value, "not_found", "turn not found");
         };
         const followup_pending = jsonBool(params.object.get("followup_pending") orelse .null) orelse false;
@@ -10954,6 +11491,50 @@ pub fn runDaemonWithMcp(
     return runDaemonOptions(allocator, pref_path, .{ .mcp_handler = mcp_handler });
 }
 
+pub const TestDaemonConfigureFn = *const fn (context: *anyopaque, daemon: *Daemon) anyerror!void;
+
+pub fn runDaemonForTest(
+    allocator: std.mem.Allocator,
+    pref_path: []const u8,
+    stop_requested: *std.atomic.Value(bool),
+    configure_ctx: ?*anyopaque,
+    configure_fn: ?TestDaemonConfigureFn,
+    ready_callback: ?DaemonReadyCallback,
+) !void {
+    const endpoint = try defaultSocketPath(allocator, pref_path);
+    defer allocator.free(endpoint);
+    const pid_path = try pidFilePath(allocator, pref_path);
+    defer allocator.free(pid_path);
+
+    var daemon = Daemon.initWithPrefPath(allocator, pref_path);
+    defer daemon.deinit();
+    daemon.idle_exit_ms = null;
+    if (configure_fn) |cfg| try cfg(configure_ctx.?, &daemon);
+    daemon.registry.revision_hook = .{ .context = &daemon, .notify = registryRevisionHookNotify };
+    var server_context: SessionizerServerContext = .{
+        .daemon = &daemon,
+        .endpoint = endpoint,
+        .pid_path = pid_path,
+        .pref_path = pref_path,
+        .stop_requested = stop_requested,
+        .ready_callback = ready_callback,
+    };
+    defer finishSessionizerServer(&server_context);
+
+    try platform_ipc.serve(allocator, endpoint, .{
+        .context = &server_context,
+        .should_stop = sessionizerServerShouldStop,
+        .handle_request = handleSessionizerServerRequest,
+        .on_ready = sessionizerServerReady,
+        .on_closing = sessionizerServerClosing,
+        .on_draining = sessionizerServerDraining,
+    }, .{
+        .max_message_bytes = SESSIONIZER_MAX_MESSAGE_BYTES,
+        .max_response_bytes = SESSIONIZER_MAX_MESSAGE_BYTES,
+        .timeout_ms = SESSIONIZER_REQUEST_TIMEOUT_MS,
+    });
+}
+
 const RunDaemonOptions = struct {
     mcp_handler: ?mcp_http.Handler = null,
     ready_callback: ?DaemonReadyCallback = null,
@@ -11103,6 +11684,7 @@ const SessionizerServerContext = struct {
     drain_thread: ?std.Thread = null,
     push_thread: ?std.Thread = null,
     schedule_thread: ?std.Thread = null,
+    remote_watcher_thread: ?std.Thread = null,
     origin_backfill_thread: ?std.Thread = null,
     pid_published: bool = false,
 };
@@ -11128,6 +11710,13 @@ fn sessionizerServerReady(raw_context: *anyopaque) !void {
     dispatchParentDeliveries(context.daemon);
     context.push_thread = try std.Thread.spawn(.{}, pushSenderThread, .{context});
     context.schedule_thread = try std.Thread.spawn(.{}, schedulerThread, .{context});
+    if (context.daemon.store_service) |svc| {
+        lockStoreService(svc);
+        const active_remote = remote_hosts_store.countActiveRemoteTasks(svc.store.conn) catch 0;
+        svc.mutex.unlock();
+        if (active_remote > 0) markRemoteTasksActive(context.daemon);
+    }
+    context.remote_watcher_thread = try std.Thread.spawn(.{}, remoteWatcherThread, .{context});
     // Best effort and off the request path: readiness never waits for git.
     context.origin_backfill_thread = std.Thread.spawn(.{}, originBackfillThread, .{context}) catch |err| blk: {
         log.warn("origin backfill thread failed to start err={s}", .{@errorName(err)});
@@ -11162,6 +11751,7 @@ fn sessionizerServerClosing(raw_context: *anyopaque) void {
     joinDrainThread(context);
     joinPushThread(context);
     joinSchedulerThread(context);
+    joinRemoteWatcherThread(context);
     joinOriginBackfillThread(context);
     finalizeSessionizerStore(context);
 }
@@ -11502,7 +12092,7 @@ fn storeFaultFromEnv(allocator: std.mem.Allocator) !daemon_store.StoreFault {
 /// tests may redirect via VERDE_SESSION_DAEMON_STORE_DIR or disable via
 /// VERDE_SESSION_DAEMON_STORE_DISABLE. Runs the shared migration chain and
 /// advertises store=true only after the writer is published.
-fn maybeInitStoreService(daemon: *Daemon) !void {
+pub fn maybeInitStoreService(daemon: *Daemon) !void {
     // NIT-1: never silently store-less. Empty pref_path is unreachable in
     // production (__session-daemon always passes a real path).
     if (daemon.pref_path.len == 0) {
@@ -11587,6 +12177,7 @@ fn maybeInitStoreService(daemon: *Daemon) !void {
     try service.store.conn.execNoArgs("update chat_deliveries set delivered=1 where delivered=2");
     try service.store.conn.execNoArgs("update chat_links set delivery_enabled=0 where hidden=1");
     try service.store.conn.execNoArgs("update chat_deliveries set delivered=1 where delivered=0 and link_id in (select link_id from chat_links where delivery_enabled=0)");
+    try remote_hosts_store.recoverDeliveries(service.store.conn);
     // Turn checkpoints live next to the claims file; an interrupted rewind
     // rolls back before any client can see the store.
     rewindOpenStore(daemon, service, effective_dir.path);
@@ -11772,14 +12363,34 @@ fn stageAcceptedChatTurn(daemon: *Daemon, turn: *ChatTurn) !AcceptanceOwnership 
         message_replies.record(svc.store.conn, user_message_id, workspace_id, local_thread_id, reply, started_at_ms) catch |err|
             log.warn("message reply not recorded turn_id={s}: {s}", .{ turn_id, @errorName(err) });
     }
+    if (turn.remote_actor) |actor| {
+        remote_hosts_store.recordRemoteMessageActor(svc.store.conn, .{
+            .message_id = user_message_id,
+            .workspace_id = workspace_id,
+            .thread_id = local_thread_id,
+            .turn_id = turn_id,
+            .device_id = actor.device_id,
+            .on_behalf_kind = actor.on_behalf_kind,
+            .on_behalf_name = actor.on_behalf_name,
+            .origin_runtime_id = actor.origin_runtime_id,
+            .origin_label = actor.origin_label,
+            .created_at_ms = started_at_ms,
+        }) catch |err|
+            log.warn("remote message actor not recorded turn_id={s}: {s}", .{ turn_id, @errorName(err) });
+    }
 
     if (std.mem.startsWith(u8, turn_id, "child-event:")) try svc.store.conn.exec("update chat_deliveries set delivered=1 where delivered=0 and (parent_turn_id=?1 or 'child-event:' || task_id || ':' || (select parent_thread_id from chat_links where link_id=chat_deliveries.link_id) || ':' || revision = ?1)", .{turn_id});
+    if (std.mem.startsWith(u8, turn_id, "remote-child-event:")) try svc.store.conn.exec("update remote_deliveries set delivered=1 where delivered=0 and (parent_turn_id=?1 or 'remote-child-event:' || task_id || ':' || (select parent_thread_id from remote_links where link_id=remote_deliveries.link_id) || ':' || revision = ?1)", .{turn_id});
 
-    if (!std.mem.startsWith(u8, turn_id, "child-event:")) try svc.store.conn.exec("update chat_links set delivery_enabled=1 where coalesce(parent_workspace_id,workspace_id)=? and parent_thread_id=? and hidden=0", .{ workspace_id, local_thread_id });
+    const is_child_event = std.mem.startsWith(u8, turn_id, "child-event:") or std.mem.startsWith(u8, turn_id, "remote-child-event:");
+    if (!is_child_event) {
+        try svc.store.conn.exec("update chat_links set delivery_enabled=1 where coalesce(parent_workspace_id,workspace_id)=? and parent_thread_id=? and hidden=0", .{ workspace_id, local_thread_id });
+        try svc.store.conn.exec("update remote_links set delivery_enabled=1 where parent_workspace_id=? and parent_thread_id=? and hidden=0", .{ workspace_id, local_thread_id });
+    }
     // A parent's automatic reply to a child notification is not delegated
     // work; reporting it upward would cascade one child turn through every
     // ancestor as a chain of child-event turns.
-    if (turn.task_owner == null and !std.mem.startsWith(u8, turn_id, "child-event:")) {
+    if (turn.task_owner == null and !is_child_event) {
         var linked = try svc.store.conn.row("select 1 from chat_links where workspace_id=? and local_thread_id=? and hidden=0 limit 1", .{ workspace_id, local_thread_id });
         if (linked) |*row| {
             row.deinit();
@@ -12027,7 +12638,7 @@ fn commitChatTurnDurable(daemon: *Daemon, turn: *ChatTurn) !void {
     });
     // A parent's interim replies to child notifications are not worth a
     // push; only the reply once every linked child has settled is.
-    const interim_orchestration_reply = std.mem.startsWith(u8, turn_id, "child-event:") and
+    const interim_orchestration_reply = (std.mem.startsWith(u8, turn_id, "child-event:") or std.mem.startsWith(u8, turn_id, "remote-child-event:")) and
         (chat_links.activeChildCount(service.store.conn, workspace_id, local_thread_id, null) catch 0) != 0;
     if (chatTurnStatusIsTerminal(status) and !interim_orchestration_reply) {
         var threaded: std.Io.Threaded = .init(daemon.allocator, .{});
@@ -12052,17 +12663,23 @@ fn commitChatTurnDurable(daemon: *Daemon, turn: *ChatTurn) !void {
         const summary = blocked_reason orelse if (final_reply.len != 0) final_reply else error_message orelse "";
         const result_json = try std.json.Stringify.valueAlloc(arena, .{ .content = .{.{ .type = "text", .text = summary }}, .isError = status != .completed or blocked_reason != null }, .{});
         try chat_links.updateTask(service.store.conn, turn_id, if (blocked_reason != null and status == .completed) "blocked" else @tagName(status), summary, null, result_json, finished_at_ms);
+        if (status == .completed and blocked_reason == null) {
+            _ = companion_decisions.retireCompletedCrewDecisions(service.store.conn, workspace_id, local_thread_id, finished_at_ms) catch {};
+        }
     }
 
     // Steering notifications are only acknowledged after the receiving
     // parent's transcript is durable. A crash before this point replays them.
     try service.store.conn.exec("update chat_deliveries set delivered=1 where delivered=2 and parent_turn_id=?", .{turn_id});
+    try service.store.conn.exec("update remote_deliveries set delivered=1 where delivered=2 and parent_turn_id=?", .{turn_id});
 
     if (status == .aborted and !followup_pending) {
         // The user stopped this parent: drop queued child results with the
         // link so a later re-enable does not replay them as a burst of turns.
         try service.store.conn.exec("update chat_deliveries set delivered=1 where delivered=0 and link_id in (select link_id from chat_links where coalesce(parent_workspace_id,workspace_id)=? and parent_thread_id=?)", .{ workspace_id, local_thread_id });
         try service.store.conn.exec("update chat_links set delivery_enabled=0 where coalesce(parent_workspace_id,workspace_id)=? and parent_thread_id=?", .{ workspace_id, local_thread_id });
+        try service.store.conn.exec("update remote_deliveries set delivered=1 where delivered=0 and link_id in (select link_id from remote_links where parent_workspace_id=? and parent_thread_id=?)", .{ workspace_id, local_thread_id });
+        try service.store.conn.exec("update remote_links set delivery_enabled=0 where parent_workspace_id=? and parent_thread_id=?", .{ workspace_id, local_thread_id });
     }
 
     if (chatTurnStatusIsTerminal(status)) logCompanionTurnOutcome(daemon, service, arena, .{
@@ -14283,6 +14900,9 @@ fn methodRunsUnlocked(method: []const u8) bool {
         // Companion roster is one small store row; it pins in_flight and
         // checks the drain flag itself.
         std.mem.startsWith(u8, method, "companion.") or
+        // Remote host discovery and calls run over paired gateways without
+        // holding lockDaemon.
+        std.mem.startsWith(u8, method, "remote.hosts.") or
         // Scheduled tasks are short store work plus, for schedule.run, a chat
         // turn start that owns its own lock windows.
         std.mem.startsWith(u8, method, "schedule.") or
@@ -14295,6 +14915,7 @@ fn methodRunsUnlocked(method: []const u8) bool {
         std.mem.eql(u8, method, "session.kill") or
         std.mem.eql(u8, method, "chat.turn.start") or
         std.mem.eql(u8, method, "chat.turn.cancel") or
+        std.mem.eql(u8, method, "chat.turn.approve") or
         std.mem.eql(u8, method, "chat.turn.tail") or
         std.mem.eql(u8, method, "chat.turn.steer") or
         std.mem.eql(u8, method, "chat.followup") or
@@ -14352,6 +14973,8 @@ fn methodRunsUnlocked(method: []const u8) bool {
         // Local access administration is daemon-owned SQLite work and takes
         // only its own short lockDaemon bookkeeping window.
         isPushMethod(method) or
+        isClientInfoMethod(method) or
+        isPeerIntroMethod(method) or
         isPairingRequestMethod(method) or
         isAccessMethod(method) or
         // Connect owns bounded filesystem/network work and takes the SQLite
@@ -14366,6 +14989,17 @@ fn methodRunsUnlocked(method: []const u8) bool {
         // Message reactions take short lockDaemon/store windows and check
         // accepting_mutations/draining themselves.
         std.mem.eql(u8, method, METHOD_CHAT_MESSAGE_REACT);
+}
+
+fn isClientInfoMethod(method: []const u8) bool {
+    return std.mem.eql(u8, method, device_client_info.METHOD_REPORT) or std.mem.eql(u8, method, device_client_info.METHOD_GET);
+}
+
+fn isPeerIntroMethod(method: []const u8) bool {
+    return std.mem.eql(u8, method, access_protocol.METHOD_PEER_INTRODUCE_STATUS) or
+        std.mem.eql(u8, method, access_protocol.METHOD_PEER_INTRODUCE_GRANT) or
+        std.mem.eql(u8, method, access_protocol.METHOD_PEER_INTRODUCE_ACCEPT) or
+        std.mem.eql(u8, method, access_protocol.METHOD_DAEMON_PEER_INTRO_AUTHORIZE);
 }
 
 fn isPushMethod(method: []const u8) bool {
@@ -14765,6 +15399,7 @@ fn finishSessionizerServer(context: *SessionizerServerContext) void {
     joinDrainThread(context);
     joinPushThread(context);
     joinSchedulerThread(context);
+    joinRemoteWatcherThread(context);
     // Store finalization is primarily done in on_closing (before endpoint
     // release). This call is a no-op when that already ran.
     finalizeSessionizerStore(context);
@@ -15411,11 +16046,13 @@ fn writeChatTurnSummary(s: *std.json.Stringify, turn: *const ChatTurn) !void {
 }
 
 fn writeChatTurnTail(
+    allocator: std.mem.Allocator,
     s: *std.json.Stringify,
     turn: *const ChatTurn,
     after_seq: u64,
     through_seq: u64,
     has_more_events: bool,
+    max_bytes: ?usize,
 ) !void {
     try s.beginObject();
     try s.objectField("status");
@@ -15431,6 +16068,8 @@ fn writeChatTurnTail(
     try s.write(turn.started_at_ms);
     try s.objectField("events");
     try s.beginArray();
+    const metadata_bytes = if (max_bytes != null) chatTailMetadataUpperBound(turn, after_seq == 0, !has_more_events) else 0;
+    const single_event_budget: ?usize = if (max_bytes) |limit| (if (limit > metadata_bytes + 512) limit - metadata_bytes - 512 else 1024) else null;
     for (chatTailEventsAfter(turn, after_seq)) |event| {
         if (event.seq > through_seq) break;
         try s.beginObject();
@@ -15439,7 +16078,17 @@ fn writeChatTurnTail(
         try s.objectField("kind");
         try s.write(event.kind);
         try s.objectField("payload_json");
-        try s.write(event.payload_json);
+        if (single_event_budget) |budget| {
+            if (chatEventUpperBound(event) > budget) {
+                const compact = try compactChatEventPayloadAlloc(allocator, event.kind, event.payload_json, budget / 2);
+                defer allocator.free(compact);
+                try s.write(compact);
+            } else {
+                try s.write(event.payload_json);
+            }
+        } else {
+            try s.write(event.payload_json);
+        }
         try s.endObject();
     }
     try s.endArray();
@@ -15662,6 +16311,104 @@ fn chatEventUpperBound(event: ChatEvent) usize {
     var total: usize = 96;
     total = saturatedAdd(total, jsonStringUpperBound(event.kind));
     return saturatedAdd(total, jsonStringUpperBound(event.payload_json));
+}
+
+/// Compacts a single oversized `chat.turn.tail` event so a client's `max_bytes`
+/// cap (e.g. mobile's 1 MB HTTP limit) is never exceeded by one huge diff or
+/// tool_call payload. Preserves identifying/summary fields and drops huge raw/patch bodies.
+fn compactChatEventPayloadAlloc(allocator: std.mem.Allocator, kind: []const u8, payload_json: []const u8, max_payload_bytes: usize) ![]u8 {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, payload_json, .{}) catch {
+        return try allocator.dupe(u8, "{}");
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return try allocator.dupe(u8, "{}");
+    const obj = parsed.value.object;
+
+    var writer: std.Io.Writer.Allocating = .init(allocator);
+    errdefer writer.deinit();
+    var s: std.json.Stringify = .{ .writer = &writer.writer, .options = .{} };
+
+    if (std.mem.eql(u8, kind, "tool_call")) {
+        try s.beginObject();
+        inline for (.{ "call_id", "title", "kind", "status", "error_text", "locations" }) |field| {
+            if (obj.get(field)) |val| {
+                try s.objectField(field);
+                try s.write(val);
+            }
+        }
+        try s.objectField("output");
+        try s.write("(output truncated for live stream)");
+        try s.endObject();
+        return writer.toOwnedSlice();
+    }
+
+    if (std.mem.eql(u8, kind, "diff")) {
+        try s.beginObject();
+        if (obj.get("scope")) |scope| {
+            try s.objectField("scope");
+            try s.write(scope);
+        }
+        try s.objectField("files");
+        try s.beginArray();
+        if (obj.get("files")) |files| {
+            if (files == .array) {
+                for (files.array.items) |file| {
+                    if (file != .object) continue;
+                    try s.beginObject();
+                    inline for (.{ "path", "additions", "deletions" }) |field| {
+                        if (file.object.get(field)) |val| {
+                            try s.objectField(field);
+                            try s.write(val);
+                        }
+                    }
+                    try s.endObject();
+                }
+            }
+        }
+        try s.endArray();
+        try s.endObject();
+        return writer.toOwnedSlice();
+    }
+
+    const cap = @max(max_payload_bytes, 256);
+    if (std.mem.eql(u8, kind, "message") or std.mem.eql(u8, kind, "steer")) {
+        try s.beginObject();
+        inline for (.{ "title", "steer_id", "message_id" }) |field| {
+            if (obj.get(field)) |val| {
+                try s.objectField(field);
+                try s.write(val);
+            }
+        }
+        if (obj.get("body")) |body| {
+            if (body == .string) {
+                try s.objectField("body");
+                try s.write(truncateUtf8Safe(body.string, cap));
+            }
+        }
+        try s.endObject();
+        return writer.toOwnedSlice();
+    }
+
+    if (std.mem.eql(u8, kind, "assistant_delta")) {
+        try s.beginObject();
+        if (obj.get("text")) |text| {
+            if (text == .string) {
+                try s.objectField("text");
+                try s.write(truncateUtf8Safe(text.string, cap));
+            }
+        }
+        try s.endObject();
+        return writer.toOwnedSlice();
+    }
+
+    return try allocator.dupe(u8, "{}");
+}
+
+fn truncateUtf8Safe(text: []const u8, max_bytes: usize) []const u8 {
+    if (text.len <= max_bytes) return text;
+    var end = max_bytes;
+    while (end > 0 and (text[end] & 0xC0) == 0x80) end -= 1;
+    return text[0..end];
 }
 
 fn jsonStringUpperBound(value: []const u8) usize {
@@ -15980,6 +16727,7 @@ fn resolveChatExecutionRoute(
 fn companionResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u8, params: std.json.Value) ![]u8 {
     if (isCompanionOpsMethod(method)) return try companionOpsResponse(daemon, id_value, method, params);
     if (isCompanionRulesMethod(method)) return try companionRulesResponse(daemon, id_value, method, params);
+    if (isCompanionDecisionsMethod(method)) return try companionDecisionsResponse(daemon, id_value, method, params);
     if (isAnyOf(&companion_changes.READ_METHODS, method)) return try companionChangesResponse(daemon, id_value, method, params);
     const allocator = daemon.allocator;
     const Kind = enum { list, create, update, delete, set_active, new_conversation };
@@ -16016,8 +16764,9 @@ fn companionResponse(daemon: *Daemon, id_value: std.json.Value, method: []const 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = std.Io.Threaded.global_single_threaded.io();
-    const stamp = companion_ops.localStamp(.local, nowMs());
-    const view: companion_ops.View = .{ .day = &stamp.day, .approvals = companionPendingApprovals(daemon, arena) };
+    const now = nowMs();
+    const stamp = companion_ops.localStamp(.local, now);
+    const view: companion_ops.View = .{ .day = &stamp.day, .approvals = companionPendingApprovals(daemon, arena), .now_ms = now };
     switch (kind) {
         .list => {
             const listing = blk: {
@@ -16181,6 +16930,1918 @@ fn okValueResponseOmitNull(allocator: std.mem.Allocator, id_value: std.json.Valu
     return try writer.toOwnedSlice();
 }
 
+/// Verifies a caller token and confirms its thread belongs to a current
+/// companion. A bare `parent_thread_id` is never proof.
+fn verifyCompanionCaller(
+    svc: *StoreService,
+    arena: std.mem.Allocator,
+    token_opt: ?[]const u8,
+) !?companions.Companion {
+    const raw = token_opt orelse return null;
+    if (raw.len == 0) return null;
+    const verified = (try caller_token.verifyAlloc(arena, raw)) orelse return null;
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    return try companions.findByThread(svc.store.conn, arena, verified.workspace_id, verified.thread_id);
+}
+
+fn remoteHostErrorResponse(
+    allocator: std.mem.Allocator,
+    id_value: std.json.Value,
+    err_info: remote_hosts.StructuredError,
+) ![]u8 {
+    var writer: std.Io.Writer.Allocating = .init(allocator);
+    errdefer writer.deinit();
+    var s: std.json.Stringify = .{ .writer = &writer.writer, .options = .{} };
+    try s.beginObject();
+    try s.objectField("jsonrpc");
+    try s.write("2.0");
+    try s.objectField("id");
+    try s.write(id_value);
+    try s.objectField("error");
+    try s.beginObject();
+    try s.objectField("code");
+    try s.write(err_info.code.wireName());
+    try s.objectField("message");
+    try s.write(err_info.message);
+    try s.objectField("data");
+    try s.beginObject();
+    try s.objectField("code");
+    try s.write(err_info.code.wireName());
+    try s.objectField("retryable");
+    try s.write(err_info.retryable);
+    if (err_info.reason) |reason| {
+        try s.objectField("reason");
+        try s.write(reason);
+    }
+    if (err_info.missing_scope) |scope| {
+        try s.objectField("missing_scope");
+        try s.write(scope);
+    }
+    if (err_info.candidates.len > 0) {
+        try s.objectField("candidates");
+        try s.write(err_info.candidates);
+    }
+    try s.endObject();
+    try s.endObject();
+    try s.endObject();
+    return try writer.toOwnedSlice();
+}
+
+fn remoteHostsResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u8, params: std.json.Value) ![]u8 {
+    const allocator = daemon.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    if (std.mem.eql(u8, method, "remote.hosts.list")) {
+        lockDaemon(daemon);
+        const service = daemon.store_service;
+        if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+        const local_runtime_id = try arena.dupe(u8, daemon.runtime_id);
+        const local_instance_id = try arena.dupe(u8, daemon.instance_id);
+        daemon.mutex.unlock();
+        defer if (service) |svc| {
+            _ = svc.in_flight.fetchSub(1, .monotonic);
+        };
+
+        const token = if (params == .object) jsonString(params.object.get("caller_token") orelse .null) else null;
+        const companion: ?companions.Companion = if (service) |svc|
+            try verifyCompanionCaller(svc, arena, token)
+        else
+            null;
+
+        var all_tool_names: std.ArrayList([]const u8) = .empty;
+        for (remote_hosts.COVERED_TOOLS) |t| try all_tool_names.append(arena, t.name);
+
+        var hosts: std.ArrayList(remote_hosts.HostInfo) = .empty;
+        try hosts.append(arena, .{
+            .local = true,
+            .runtime_id = local_runtime_id,
+            .instance_id = local_instance_id,
+            .profile_id = null,
+            .label = "local",
+            .phase = "connected",
+            .ready = true,
+            .failure = null,
+            .capabilities = &headless.protocol.RUNTIME_CAPABILITY_NAMES,
+            .scopes = &headless.access_protocol.ALL_SCOPE_NAMES,
+            .preset = "full",
+            .max_access_mode = null,
+            .usable_tools = all_tool_names.items,
+            .restricted = false,
+        });
+
+        // Companion-only gate and kill switch: non-companions or disabled
+        // feature return only local with zero profile/keyring/network access.
+        var host_access_policy: remote_hosts_store.HostAccessPolicy = .{};
+        if (companion) |cmp| {
+            if (service) |svc| {
+                lockStoreService(svc);
+                defer svc.mutex.unlock();
+                host_access_policy = remote_hosts_store.loadHostAccess(svc.store.conn, arena, cmp.id) catch .{};
+            }
+        }
+        if (companion != null and daemon.remote_hosts.isEnabled() and host_access_policy.mode != .none) {
+            const paired = daemon.remote_hosts.listPairedHostsAlloc(arena, false) catch |err| blk: {
+                log.warn("remote.hosts.list failed to load paired hosts: {s}", .{@errorName(err)});
+                break :blk &[_]remote_hosts.ResolvedHost{};
+            };
+            for (paired) |host| {
+                const allowed_by_policy = if (host.runtime_id) |rid| host_access_policy.allowsHost(rid) else (host_access_policy.mode == .all);
+                const usable = if (host.ready and allowed_by_policy)
+                    try remote_hosts.usableToolsAlloc(arena, host.scope_mask, host.capabilities)
+                else
+                    &[_][]const u8{};
+                try hosts.append(arena, .{
+                    .local = false,
+                    .runtime_id = host.runtime_id,
+                    .instance_id = host.instance_id,
+                    .profile_id = host.profile_id,
+                    .label = host.label,
+                    .phase = host.phase,
+                    .ready = host.ready,
+                    .failure = host.not_ready_reason,
+                    .capabilities = host.capabilities,
+                    .scopes = host.scopes,
+                    .preset = host.preset,
+                    .max_access_mode = host.max_access_mode,
+                    .usable_tools = usable,
+                    .restricted = !allowed_by_policy,
+                });
+            }
+        }
+        if (companion != null) {
+            return try okValueResponse(allocator, id_value, .{
+                .hosts = hosts.items,
+                .host_access = .{
+                    .mode = host_access_policy.mode.wireName(),
+                    .runtime_ids = host_access_policy.runtime_ids,
+                },
+            });
+        }
+        return try okValueResponse(allocator, id_value, .{ .hosts = hosts.items });
+    }
+    if (std.mem.eql(u8, method, "remote.hosts.call")) {
+        return try remoteHostsCallResponse(daemon, id_value, params);
+    }
+    return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_UNKNOWN_METHOD, "unknown remote hosts method");
+}
+
+fn auditRemoteCall(
+    daemon: *Daemon,
+    companion_id: []const u8,
+    runtime_id: ?[]const u8,
+    host_label: ?[]const u8,
+    tool: []const u8,
+    workspace_id: ?[]const u8,
+    thread_id: ?[]const u8,
+    outcome: []const u8,
+    detail: []const u8,
+) void {
+    var arena_state = std.heap.ArenaAllocator.init(daemon.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const label = host_label orelse "remote";
+    const summary = std.fmt.allocPrint(arena, "{s} on {s}: {s}{s}{s}", .{
+        tool,
+        label,
+        outcome,
+        if (detail.len > 0) " — " else "",
+        detail,
+    }) catch outcome;
+    writeCompanionActivity(daemon, companion_id, .{
+        .ts_ms = nowMs(),
+        .kind = .remote,
+        .summary = summary,
+        .workspace_id = workspace_id,
+        .thread_id = thread_id,
+        .outcome = outcome,
+        .runtime_id = runtime_id,
+        .host_label = host_label,
+        .tool = tool,
+    });
+}
+
+/// Inserts `"host": { "runtime_id": ..., "label": ... }` into a JSON object
+/// (either the top-level `result` from B) and optionally `rule_applied`.
+fn tagRemoteResultWithHostAlloc(
+    allocator: std.mem.Allocator,
+    raw_rpc_json: []const u8,
+    runtime_id: []const u8,
+    host_label: []const u8,
+    rule_applied: ?companion_rules.Applied,
+) !std.json.Parsed(std.json.Value) {
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw_rpc_json, .{ .allocate = .alloc_always });
+    errdefer parsed.deinit();
+    const arena = parsed.arena.allocator();
+    if (parsed.value != .object) return parsed;
+    const res_ptr = parsed.value.object.getPtr("result") orelse return parsed;
+    if (res_ptr.* != .object) return parsed;
+    var host_obj: std.json.ObjectMap = .empty;
+    try host_obj.put(arena, "runtime_id", .{ .string = try arena.dupe(u8, runtime_id) });
+    try host_obj.put(arena, "label", .{ .string = try arena.dupe(u8, host_label) });
+    try res_ptr.object.put(arena, "host", .{ .object = host_obj });
+    if (rule_applied) |applied| {
+        var rule_obj: std.json.ObjectMap = .empty;
+        try rule_obj.put(arena, "rule_id", .{ .string = try arena.dupe(u8, applied.rule_id) });
+        try rule_obj.put(arena, "text", .{ .string = try arena.dupe(u8, applied.text) });
+        try rule_obj.put(arena, "effect", .{ .string = try arena.dupe(u8, applied.effect) });
+        try res_ptr.object.put(arena, "rule_applied", .{ .object = rule_obj });
+    }
+    return parsed;
+}
+
+fn mapRemoteCallError(
+    arena: std.mem.Allocator,
+    err: remote_hosts.CallError,
+    host_label: []const u8,
+    required_scope: ?headless.access_protocol.Scope,
+) !remote_hosts.StructuredError {
+    return switch (err) {
+        error.RemoteHostsDisabled => remote_hosts.remoteHostsDisabledError(),
+        error.HostAccessRevoked => .{
+            .code = .host_access_revoked,
+            .message = try std.fmt.allocPrint(arena, "Access to host \"{s}\" was revoked. Re-pair this machine on {s} to restore access.", .{ host_label, host_label }),
+            .retryable = false,
+        },
+        error.HostIdentityChanged => .{
+            .code = .host_identity_changed,
+            .message = try std.fmt.allocPrint(arena, "Host \"{s}\" presented a different runtime identity than pinned. Verify and re-trust the connection before calling it.", .{host_label}),
+            .retryable = false,
+        },
+        error.HostInstanceChanged => .{
+            .code = .host_identity_changed,
+            .message = try std.fmt.allocPrint(arena, "Host \"{s}\" was recreated with a new instance identity. Verify and re-trust the connection.", .{host_label}),
+            .retryable = false,
+        },
+        error.HostPermissionDenied => if (required_scope) |sc|
+            try remote_hosts.permissionDeniedError(arena, host_label, sc)
+        else
+            .{
+                .code = .host_permission_denied,
+                .message = try std.fmt.allocPrint(arena, "Host \"{s}\" denied this action. Change this device's access on {s}.", .{ host_label, host_label }),
+                .retryable = false,
+            },
+        error.HostNotReady => .{
+            .code = .host_not_ready,
+            .message = try std.fmt.allocPrint(arena, "Host \"{s}\" is not ready yet.", .{host_label}),
+            .retryable = false,
+            .reason = "connecting",
+        },
+        error.UnknownHost => .{
+            .code = .unknown_host,
+            .message = try std.fmt.allocPrint(arena, "Host \"{s}\" is no longer configured.", .{host_label}),
+            .retryable = false,
+        },
+        else => .{
+            .code = .host_offline,
+            .message = try std.fmt.allocPrint(arena, "Host \"{s}\" is offline or timed out. Check that Verde is running there and retry.", .{host_label}),
+            .retryable = true,
+        },
+    };
+}
+
+fn remoteHostsCallResponse(daemon: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+    const allocator = daemon.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    if (params != .object) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "params must be an object");
+    const host_selector = jsonString(params.object.get("host") orelse .null) orelse
+        return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "missing host");
+    const tool_name = jsonString(params.object.get("tool") orelse .null) orelse
+        return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "missing tool");
+    const token = jsonString(params.object.get("caller_token") orelse .null);
+    const args = params.object.get("arguments") orelse std.json.Value{ .object = .empty };
+    const args_obj = if (args == .object) args.object else std.json.ObjectMap.empty;
+    const req_workspace_id = jsonString(args_obj.get("workspace_id") orelse .null);
+    const req_thread_id = jsonString(args_obj.get("local_thread_id") orelse .null);
+
+    lockDaemon(daemon);
+    const service = daemon.store_service;
+    if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    const accepting = daemon.accepting_mutations;
+    const local_runtime_id = try arena.dupe(u8, daemon.runtime_id);
+    daemon.mutex.unlock();
+    const svc = service orelse return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_STORE_UNAVAILABLE, "store is unavailable");
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+
+    // 1. Companion-only gate FIRST (before any profile, keyring, or network access).
+    // A bare parent_thread_id is never proof.
+    const companion = (try verifyCompanionCaller(svc, arena, token)) orelse {
+        const safe_host = companion_log.scrubAlloc(arena, host_selector, 64) catch "remote";
+        log.warn("remote host call refused: companion_caller_required tool={s} host={s}", .{ tool_name, safe_host });
+        return try remoteHostErrorResponse(allocator, id_value, remote_hosts.companionCallerRequiredError());
+    };
+
+    // 2. Kill switch check.
+    if (!daemon.remote_hosts.isEnabled()) {
+        auditRemoteCall(daemon, companion.id, null, host_selector, tool_name, req_workspace_id, req_thread_id, "remote_hosts_disabled", "kill_switch");
+        return try remoteHostErrorResponse(allocator, id_value, remote_hosts.remoteHostsDisabledError());
+    }
+
+    // 3. Tool allowlist lookup.
+    const covered = remote_hosts.findCoveredTool(tool_name) orelse {
+        auditRemoteCall(daemon, companion.id, null, host_selector, tool_name, req_workspace_id, req_thread_id, "unsupported_tool", "allowlist");
+        return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "tool does not support remote host routing");
+    };
+    const is_mutating_tool = std.mem.eql(u8, tool_name, "open_chat") or
+        std.mem.eql(u8, tool_name, "send_chat_message") or
+        std.mem.eql(u8, tool_name, "approve_chat_turn") or
+        std.mem.eql(u8, tool_name, "stop_chat_turn");
+    if (is_mutating_tool and !accepting) {
+        return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_STATE, "daemon is preparing shutdown and is not accepting mutations");
+    }
+
+    // 4. Per-companion host_access quick check (`none` refuses before touching profiles/keyring).
+    const host_access = blk: {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        break :blk try remote_hosts_store.loadHostAccess(svc.store.conn, arena, companion.id);
+    };
+    if (host_access.mode == .none) {
+        const err_info = try remote_hosts.companionRestrictedError(arena, "This companion is restricted from accessing other machines (host_access is none).");
+        auditRemoteCall(daemon, companion.id, null, host_selector, tool_name, req_workspace_id, req_thread_id, "companion_restricted", "host_access:none");
+        return try remoteHostErrorResponse(allocator, id_value, err_info);
+    }
+
+    // 5. Resolve host selector (NEVER falls back to local).
+    const paired = daemon.remote_hosts.listPairedHostsAlloc(arena, false) catch |err| {
+        const err_info = remote_hosts.StructuredError{
+            .code = .host_offline,
+            .message = try std.fmt.allocPrint(arena, "Could not inspect paired hosts ({s}).", .{@errorName(err)}),
+            .retryable = true,
+        };
+        auditRemoteCall(daemon, companion.id, null, host_selector, tool_name, req_workspace_id, req_thread_id, "host_offline", "catalog");
+        return try remoteHostErrorResponse(allocator, id_value, err_info);
+    };
+    var resolved = switch (try remote_hosts.resolveSelector(arena, paired, host_selector)) {
+        .remote => |h| h,
+        .err => |err_info| {
+            auditRemoteCall(daemon, companion.id, null, host_selector, tool_name, req_workspace_id, req_thread_id, err_info.code.wireName(), "host_resolve");
+            return try remoteHostErrorResponse(allocator, id_value, err_info);
+        },
+        .local => {
+            const err_info = remote_hosts.StructuredError{
+                .code = .unknown_host,
+                .message = "Expected a paired remote host.",
+                .retryable = false,
+            };
+            auditRemoteCall(daemon, companion.id, null, host_selector, tool_name, req_workspace_id, req_thread_id, "unknown_host", "host_resolve");
+            return try remoteHostErrorResponse(allocator, id_value, err_info);
+        },
+    };
+
+    // 6. Per-companion host_access `selected` check.
+    if (resolved.runtime_id) |rid| {
+        if (!host_access.allowsHost(rid)) {
+            const err_info = try remote_hosts.companionRestrictedError(
+                arena,
+                try std.fmt.allocPrint(arena, "This companion is not permitted to access host \"{s}\" (host_access restriction).", .{resolved.label}),
+            );
+            auditRemoteCall(daemon, companion.id, rid, resolved.label, tool_name, req_workspace_id, req_thread_id, "companion_restricted", "host_access:selected");
+            return try remoteHostErrorResponse(allocator, id_value, err_info);
+        }
+    }
+
+    // 7. Validate host readiness / revocation / identity / offline (NEVER falls back to local).
+    if (try remote_hosts.validateHostReady(arena, resolved)) |err_info| {
+        auditRemoteCall(daemon, companion.id, resolved.runtime_id, resolved.label, tool_name, req_workspace_id, req_thread_id, err_info.code.wireName(), err_info.reason orelse "host_not_ready");
+        return try remoteHostErrorResponse(allocator, id_value, err_info);
+    }
+    const host_runtime_id = resolved.runtime_id orelse {
+        const err_info = remote_hosts.StructuredError{
+            .code = .host_not_ready,
+            .message = try std.fmt.allocPrint(arena, "Host \"{s}\" has no verified runtime identity yet.", .{resolved.label}),
+            .retryable = false,
+            .reason = "identity_verification_required",
+        };
+        auditRemoteCall(daemon, companion.id, null, resolved.label, tool_name, req_workspace_id, req_thread_id, "host_not_ready", "no_runtime_id");
+        return try remoteHostErrorResponse(allocator, id_value, err_info);
+    };
+
+    // 8. Companion scope `selected` check for remote workspace (host-qualified `(runtime_id, workspace_id)`).
+    if (req_workspace_id) |ws_id| {
+        if (ws_id.len > 0 and std.mem.eql(u8, companion.scope, "selected")) {
+            const consume_once = std.mem.eql(u8, tool_name, "open_chat");
+            const allowed = blk: {
+                lockStoreService(svc);
+                defer svc.mutex.unlock();
+                break :blk try remote_hosts_store.remoteWorkspaceAllowed(svc.store.conn, companion.id, companion.scope, host_runtime_id, ws_id, consume_once);
+            };
+            if (!allowed) {
+                // Create a Needs-you workspace access request card for this remote workspace.
+                var threaded = std.Io.Threaded.init_single_threaded;
+                const reason = try std.fmt.allocPrint(arena, "Access workspace {s} on {s} ({s})", .{ ws_id, resolved.label, tool_name });
+                const request_id = blk: {
+                    lockStoreService(svc);
+                    defer svc.mutex.unlock();
+                    const req_id = try companion_ops.requestRemoteAccess(svc.store.conn, arena, threaded.io(), companion.id, host_runtime_id, ws_id, reason, null, nowMs());
+                    break :blk req_id;
+                };
+                publishCompanionsChange(daemon, svc, companion.id);
+                const err_info = try remote_hosts.companionRestrictedError(
+                    arena,
+                    try std.fmt.allocPrint(
+                        arena,
+                        "This companion has scope=selected and is not allowed on workspace \"{s}\" on host \"{s}\". A workspace access request ({s}) was created for the user.",
+                        .{ ws_id, resolved.label, request_id },
+                    ),
+                );
+                auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, tool_name, ws_id, req_thread_id, "companion_restricted", "scope:selected");
+                return try remoteHostErrorResponse(allocator, id_value, err_info);
+            }
+        }
+    }
+
+    // 9. Standing rules evaluated BEFORE any network call!
+    var link_rule_applied: ?companion_rules.Applied = null;
+    if (std.mem.eql(u8, tool_name, "tail_chat_turn")) {
+        const turn_id = jsonString(args_obj.get("turn_id") orelse .null) orelse "";
+        const rule_hit: ?companion_rules.Hit = blk: {
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            const task = try remote_hosts_store.findRemoteTask(svc.store.conn, arena, turn_id);
+            const ws = if (task) |t| t.workspace_id else (req_workspace_id orelse "");
+            const tid = if (task) |t| t.local_thread_id else req_thread_id;
+            break :blk try companion_rules.checkRemote(svc.store.conn, arena, companion.id, host_runtime_id, ws, tid, .watch);
+        };
+        if (rule_hit) |hit| {
+            auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, tool_name, req_workspace_id, req_thread_id, "rule_blocked", "standing_rule:watch");
+            return try ruleBlockedResponse(allocator, id_value, hit);
+        }
+    } else if (std.mem.eql(u8, tool_name, "open_chat") or std.mem.eql(u8, tool_name, "send_chat_message")) {
+        if (req_workspace_id) |ws_id| {
+            const rule_hit: ?companion_rules.Hit = blk: {
+                lockStoreService(svc);
+                defer svc.mutex.unlock();
+                break :blk try companion_rules.checkRemote(svc.store.conn, arena, companion.id, host_runtime_id, ws_id, req_thread_id, .link);
+            };
+            if (rule_hit) |hit| {
+                link_rule_applied = .{ .rule_id = hit.rule_id, .text = hit.text };
+            }
+        }
+    }
+
+    // 9b. Local-on-A host-filtered link tools (never touch network).
+    if (std.mem.eql(u8, tool_name, "list_linked_chats")) {
+        const parent_ws = jsonString(args_obj.get("workspace_id") orelse .null) orelse companions.HOME_WORKSPACE_ID;
+        const parent_tid = jsonString(args_obj.get("parent_thread_id") orelse .null) orelse companion.thread_id;
+        const include_hidden = jsonBool(args_obj.get("include_hidden") orelse .null) orelse false;
+        var out_writer: std.Io.Writer.Allocating = .init(allocator);
+        errdefer out_writer.deinit();
+        var s: std.json.Stringify = .{ .writer = &out_writer.writer, .options = .{} };
+        try beginOk(&s, id_value);
+        try s.objectField("result");
+        try s.beginObject();
+        try s.objectField("links");
+        try s.beginArray();
+        {
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            try remote_hosts_store.writeRemoteLinkItems(svc.store.conn, &s, parent_ws, parent_tid, host_runtime_id, include_hidden);
+        }
+        try s.endArray();
+        try s.objectField("parents");
+        try s.beginArray();
+        try s.endArray();
+        try s.objectField("host");
+        try s.write(.{ .runtime_id = host_runtime_id, .label = resolved.label });
+        try s.endObject();
+        try s.endObject();
+        auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, tool_name, parent_ws, parent_tid, "ok", "");
+        return try out_writer.toOwnedSlice();
+    }
+    if (std.mem.eql(u8, tool_name, "clear_linked_chats")) {
+        const parent_ws = jsonString(args_obj.get("workspace_id") orelse .null) orelse companions.HOME_WORKSPACE_ID;
+        const parent_tid = jsonString(args_obj.get("parent_thread_id") orelse .null) orelse companion.thread_id;
+        const link_id = jsonString(args_obj.get("link_id") orelse .null);
+        const completed_only = jsonBool(args_obj.get("completed_only") orelse .null) orelse (link_id == null);
+        {
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            try remote_hosts_store.clearRemoteLinksForHost(svc.store.conn, parent_ws, parent_tid, host_runtime_id, link_id, completed_only);
+            publishCompanionsChange(daemon, svc, companion.id);
+        }
+        auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, tool_name, parent_ws, parent_tid, "ok", "");
+        return try okValueResponse(allocator, id_value, .{
+            .cleared = true,
+            .host = .{ .runtime_id = host_runtime_id, .label = resolved.label },
+        });
+    }
+
+    // 10. Optional capability check on B.
+    if (covered.required_capability) |req_cap| {
+        if (resolved.capabilities.len > 0 and !remote_hosts.containsString(resolved.capabilities, req_cap)) {
+            const err_info = try remote_hosts.notSupportedOnHostError(arena, resolved.label, req_cap);
+            auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, tool_name, req_workspace_id, req_thread_id, "not_supported_on_host", req_cap);
+            return try remoteHostErrorResponse(allocator, id_value, err_info);
+        }
+    }
+
+    // 11. Destination scope pre-check with single refresh on stale-cache denial.
+    if (covered.required_scope) |req_scope| {
+        if (resolved.access_known and (resolved.scope_mask & headless.access_protocol.scopeBit(req_scope)) == 0) {
+            // Refresh device.self.get once before rejecting on a cached denial.
+            daemon.remote_hosts.refreshHostMeta(resolved.profile_id, host_runtime_id) catch {};
+            if (daemon.remote_hosts.listPairedHostsAlloc(arena, false)) |refreshed_list| {
+                if (try remote_hosts.resolveSelector(arena, refreshed_list, host_runtime_id) == .remote) {
+                    resolved = (try remote_hosts.resolveSelector(arena, refreshed_list, host_runtime_id)).remote;
+                }
+            } else |_| {}
+            if (resolved.access_revoked) {
+                const err_info = (try remote_hosts.validateHostReady(arena, resolved)).?;
+                auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, tool_name, req_workspace_id, req_thread_id, "host_access_revoked", "device_revoked");
+                return try remoteHostErrorResponse(allocator, id_value, err_info);
+            }
+            if (resolved.access_known and (resolved.scope_mask & headless.access_protocol.scopeBit(req_scope)) == 0) {
+                const err_info = try remote_hosts.permissionDeniedError(arena, resolved.label, req_scope);
+                auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, tool_name, req_workspace_id, req_thread_id, "host_permission_denied", req_scope.wireName());
+                return try remoteHostErrorResponse(allocator, id_value, err_info);
+            }
+        }
+    }
+
+    // 12. Tool-specific dispatch to B.
+    if (std.mem.eql(u8, tool_name, "open_chat")) {
+        return try remoteOpenChatResponse(daemon, svc, arena, id_value, companion, resolved, host_runtime_id, args_obj, link_rule_applied);
+    }
+    if (std.mem.eql(u8, tool_name, "send_chat_message")) {
+        return try remoteSendChatMessageResponse(daemon, svc, arena, id_value, companion, local_runtime_id, resolved, host_runtime_id, args_obj, link_rule_applied);
+    }
+    if (std.mem.eql(u8, tool_name, "tail_chat_turn") or std.mem.eql(u8, tool_name, "approve_chat_turn") or std.mem.eql(u8, tool_name, "stop_chat_turn")) {
+        return try remoteTurnControlResponse(daemon, svc, arena, id_value, companion, resolved, host_runtime_id, tool_name, args_obj);
+    }
+
+    // Read tools: map to B RPC method + params.
+    const rpc_method: []const u8 = if (std.mem.eql(u8, tool_name, "list_workspaces"))
+        "workspace.list"
+    else if (std.mem.eql(u8, tool_name, "list_chat_threads"))
+        "chat.thread.list"
+    else if (std.mem.eql(u8, tool_name, "read_chat_thread"))
+        "chat.thread.get"
+    else if (std.mem.eql(u8, tool_name, "list_issues"))
+        "issue.list"
+    else if (std.mem.eql(u8, tool_name, "read_issue"))
+        "issue.view"
+    else if (std.mem.eql(u8, tool_name, "list_schedules"))
+        "schedule.list"
+    else
+        return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "unsupported remote tool");
+
+    var rpc_params: std.json.ObjectMap = .empty;
+    if (std.mem.eql(u8, tool_name, "list_chat_threads")) {
+        try rpc_params.put(arena, "workspace_id", .{ .string = req_workspace_id orelse "" });
+        try rpc_params.put(arena, "query", .{ .string = jsonString(args_obj.get("query") orelse .null) orelse "" });
+        if (args_obj.get("open")) |v| if (v == .bool) try rpc_params.put(arena, "open", v);
+        try rpc_params.put(arena, "limit", .{ .integer = jsonI64(args_obj.get("limit") orelse .null) orelse 50 });
+        if (jsonString(args_obj.get("cursor") orelse .null)) |c| try rpc_params.put(arena, "cursor", .{ .string = c });
+        try rpc_params.put(arena, "recent_first", .{ .bool = true });
+    } else if (std.mem.eql(u8, tool_name, "read_chat_thread")) {
+        try rpc_params.put(arena, "workspace_id", .{ .string = req_workspace_id orelse "" });
+        try rpc_params.put(arena, "local_thread_id", .{ .string = req_thread_id orelse "" });
+    } else if (std.mem.eql(u8, tool_name, "list_issues")) {
+        try rpc_params.put(arena, "workspace_id", .{ .string = req_workspace_id orelse "" });
+        try rpc_params.put(arena, "filter", .{ .string = jsonString(args_obj.get("filter") orelse .null) orelse "assigned" });
+        try rpc_params.put(arena, "query", .{ .string = jsonString(args_obj.get("query") orelse .null) orelse "" });
+        if (args_obj.get("labels")) |v| if (v == .array) try rpc_params.put(arena, "labels", v);
+        try rpc_params.put(arena, "state", .{ .string = jsonString(args_obj.get("state") orelse .null) orelse "open" });
+        try rpc_params.put(arena, "limit", .{ .integer = jsonI64(args_obj.get("limit") orelse .null) orelse 50 });
+    } else if (std.mem.eql(u8, tool_name, "read_issue")) {
+        try rpc_params.put(arena, "workspace_id", .{ .string = req_workspace_id orelse "" });
+        try rpc_params.put(arena, "reference", .{ .string = jsonString(args_obj.get("reference") orelse .null) orelse "" });
+    } else if (std.mem.eql(u8, tool_name, "list_schedules")) {
+        if (req_workspace_id) |ws| try rpc_params.put(arena, "workspace_id", .{ .string = ws });
+    }
+
+    var outcome = daemon.remote_hosts.call(.foreground, resolved.profile_id, host_runtime_id, null, rpc_method, .{ .object = rpc_params }) catch |err| {
+        if (err == error.HostAccessRevoked) {
+            lockStoreService(svc);
+            _ = remote_hosts_store.failOpenTasksForHost(svc.store.conn, arena, host_runtime_id, resolved.profile_id, .access_revoked, "Host access was revoked", nowMs()) catch 0;
+            svc.mutex.unlock();
+            publishCompanionsChange(daemon, svc, companion.id);
+            dispatchParentDeliveries(daemon);
+        }
+        const err_info = try mapRemoteCallError(arena, err, resolved.label, covered.required_scope);
+        auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, tool_name, req_workspace_id, req_thread_id, err_info.code.wireName(), @errorName(err));
+        return try remoteHostErrorResponse(allocator, id_value, err_info);
+    };
+    defer outcome.deinit(allocator);
+
+    if (outcome.rpc_error_code) |code| {
+        if (std.mem.eql(u8, code, "insufficient_scope") or std.mem.eql(u8, code, "forbidden")) {
+            const err_info = if (covered.required_scope) |sc|
+                try remote_hosts.permissionDeniedError(arena, resolved.label, sc)
+            else
+                remote_hosts.StructuredError{ .code = .host_permission_denied, .message = outcome.rpc_error_message orelse "permission denied", .retryable = false };
+            auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, tool_name, req_workspace_id, req_thread_id, "host_permission_denied", code);
+            return try remoteHostErrorResponse(allocator, id_value, err_info);
+        }
+        if (std.mem.eql(u8, code, "method_not_found") or std.mem.eql(u8, code, "unknown_method") or std.mem.eql(u8, code, "unsupported") or std.mem.eql(u8, code, "capability_unavailable")) {
+            const err_info = try remote_hosts.notSupportedOnHostError(arena, resolved.label, rpc_method);
+            auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, tool_name, req_workspace_id, req_thread_id, "not_supported_on_host", code);
+            return try remoteHostErrorResponse(allocator, id_value, err_info);
+        }
+        auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, tool_name, req_workspace_id, req_thread_id, code, outcome.rpc_error_message orelse "");
+        return try errorResponseAlloc(allocator, id_value, code, outcome.rpc_error_message orelse "remote host error");
+    }
+
+    var tagged = try tagRemoteResultWithHostAlloc(allocator, outcome.json, host_runtime_id, resolved.label, null);
+    defer tagged.deinit();
+
+    // For read_chat_thread, if B's chat.thread.get omitted `messages`, fetch chat.message.list too.
+    if (std.mem.eql(u8, tool_name, "read_chat_thread")) {
+        if (tagged.value == .object) {
+            if (tagged.value.object.getPtr("result")) |res_ptr| {
+                if (res_ptr.* == .object and !res_ptr.object.contains("messages")) {
+                    if (daemon.remote_hosts.call(.foreground, resolved.profile_id, host_runtime_id, null, "chat.message.list", .{ .object = rpc_params })) |msg_val| {
+                        var msg_outcome = msg_val;
+                        defer msg_outcome.deinit(allocator);
+                        if (msg_outcome.rpc_error_code == null) {
+                            if (std.json.parseFromSliceLeaky(std.json.Value, tagged.arena.allocator(), msg_outcome.json, .{})) |msg_parsed| {
+                                if (msg_parsed == .object) {
+                                    if (msg_parsed.object.get("result")) |mres| {
+                                        if (mres == .object) {
+                                            if (mres.object.get("messages")) |msgs| {
+                                                try res_ptr.object.put(tagged.arena.allocator(), "messages", msgs);
+                                            }
+                                        }
+                                    }
+                                }
+                            } else |_| {}
+                        }
+                    } else |_| {}
+                }
+            }
+        }
+    }
+
+    auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, tool_name, req_workspace_id, req_thread_id, "ok", "");
+    const final_result = if (tagged.value == .object) tagged.value.object.get("result") orelse tagged.value else tagged.value;
+    return try okValueResponse(allocator, id_value, final_result);
+}
+
+fn remoteOpenChatResponse(
+    daemon: *Daemon,
+    svc: *StoreService,
+    arena: std.mem.Allocator,
+    id_value: std.json.Value,
+    companion: companions.Companion,
+    resolved: remote_hosts.ResolvedHost,
+    host_runtime_id: []const u8,
+    args_obj: std.json.ObjectMap,
+    link_rule_applied: ?companion_rules.Applied,
+) ![]u8 {
+    const allocator = daemon.allocator;
+    const workspace_id = jsonString(args_obj.get("workspace_id") orelse .null) orelse
+        return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "open_chat requires workspace_id");
+    const provider = jsonString(args_obj.get("provider") orelse .null) orelse
+        return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "open_chat requires provider");
+    const model = jsonString(args_obj.get("model") orelse .null);
+    const reasoning_effort = jsonString(args_obj.get("reasoning_effort") orelse .null);
+    const reasoning_variant = jsonString(args_obj.get("reasoning_variant") orelse .null);
+    const fast_mode = jsonBool(args_obj.get("fast_mode") orelse .null);
+
+    // Validate provider against B (`providers.status`), not A.
+    var status_outcome = daemon.remote_hosts.call(.foreground, resolved.profile_id, host_runtime_id, null, "providers.status", .{ .object = .empty }) catch |err| {
+        const err_info = try mapRemoteCallError(arena, err, resolved.label, .chat_write);
+        auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, "open_chat", workspace_id, null, err_info.code.wireName(), @errorName(err));
+        return try remoteHostErrorResponse(allocator, id_value, err_info);
+    };
+    defer status_outcome.deinit(allocator);
+    if (status_outcome.rpc_error_code == null) {
+        if (std.json.parseFromSliceLeaky(std.json.Value, arena, status_outcome.json, .{})) |parsed| {
+            if (parsed == .object) {
+                if (parsed.object.get("result")) |res| {
+                    if (res == .object) {
+                        if (res.object.get("providers")) |plist| {
+                            if (plist == .array and plist.array.items.len > 0) {
+                                var found = false;
+                                for (plist.array.items) |item| {
+                                    if (item == .object) {
+                                        if (jsonString(item.object.get("provider") orelse .null)) |p| {
+                                            if (std.mem.eql(u8, p, provider)) {
+                                                found = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if (!found) {
+                                    auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, "open_chat", workspace_id, null, "invalid_params", "unknown_provider_on_host");
+                                    return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "provider is not supported on the destination host");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else |_| {}
+    }
+
+    // Mint durable thread id and create the thread on B via `chat.thread.upsert`.
+    var rand_bytes: [8]u8 = undefined;
+    std.Io.Threaded.global_single_threaded.io().random(&rand_bytes);
+    const local_thread_id = try std.fmt.allocPrint(arena, "remote-thread-{d}-{s}", .{ nowMs(), std.fmt.bytesToHex(rand_bytes, .lower) });
+    const request_key = try std.fmt.allocPrint(arena, "remote:open:{s}", .{local_thread_id});
+
+    var thread_obj: std.json.ObjectMap = .empty;
+    try thread_obj.put(arena, "local_thread_id", .{ .string = local_thread_id });
+    try thread_obj.put(arena, "title", .{ .string = "New Chat" });
+    try thread_obj.put(arena, "provider", .{ .string = provider });
+    try thread_obj.put(arena, "harness", .{ .string = "local_cli" });
+    if (model) |m| try thread_obj.put(arena, "model_ref", .{ .string = m });
+    if (reasoning_effort) |e| try thread_obj.put(arena, "reasoning_effort", .{ .string = e });
+    if (reasoning_variant) |v| try thread_obj.put(arena, "reasoning_variant", .{ .string = v });
+    if (fast_mode) |f| try thread_obj.put(arena, "fast_mode", .{ .string = if (f) "on" else "off" });
+    try thread_obj.put(arena, "last_activity_at", .{ .integer = @divTrunc(nowMs(), std.time.ms_per_s) });
+
+    var mutation_obj: std.json.ObjectMap = .empty;
+    try mutation_obj.put(arena, "request_key", .{ .string = request_key });
+    try mutation_obj.put(arena, "client_id", .{ .string = "remote-companion" });
+
+    var upsert_params: std.json.ObjectMap = .empty;
+    try upsert_params.put(arena, "mutation", .{ .object = mutation_obj });
+    try upsert_params.put(arena, "workspace_id", .{ .string = workspace_id });
+    try upsert_params.put(arena, "thread", .{ .object = thread_obj });
+
+    var upsert_outcome = daemon.remote_hosts.call(.foreground, resolved.profile_id, host_runtime_id, null, "chat.thread.upsert", .{ .object = upsert_params }) catch |err| {
+        const err_info = try mapRemoteCallError(arena, err, resolved.label, .chat_write);
+        auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, "open_chat", workspace_id, local_thread_id, err_info.code.wireName(), @errorName(err));
+        return try remoteHostErrorResponse(allocator, id_value, err_info);
+    };
+    defer upsert_outcome.deinit(allocator);
+
+    if (upsert_outcome.rpc_error_code) |code| {
+        if (std.mem.eql(u8, code, "insufficient_scope") or std.mem.eql(u8, code, "forbidden")) {
+            const err_info = try remote_hosts.permissionDeniedError(arena, resolved.label, .chat_write);
+            auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, "open_chat", workspace_id, local_thread_id, "host_permission_denied", code);
+            return try remoteHostErrorResponse(allocator, id_value, err_info);
+        }
+        auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, "open_chat", workspace_id, local_thread_id, code, upsert_outcome.rpc_error_message orelse "");
+        return try errorResponseAlloc(allocator, id_value, code, upsert_outcome.rpc_error_message orelse "failed to open chat on remote host");
+    }
+
+    // Link on A under the companion's thread unless a standing rule forbids linking.
+    if (link_rule_applied == null) {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        const link_id = try remote_hosts_store.upsertRemoteLink(svc.store.conn, arena, .{
+            .parent_workspace_id = companion.workspace_id,
+            .parent_thread_id = companion.thread_id,
+            .companion_id = companion.id,
+            .runtime_id = host_runtime_id,
+            .host_label = resolved.label,
+            .workspace_id = workspace_id,
+            .local_thread_id = local_thread_id,
+            .title = "New Chat",
+            .provider = provider,
+            .now_ms = nowMs(),
+        });
+        _ = link_id;
+    }
+    publishCompanionsChange(daemon, svc, companion.id);
+    auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, "open_chat", workspace_id, local_thread_id, "ok", "");
+
+    return try okValueResponseOmitNull(allocator, id_value, .{
+        .host = remote_hosts.HostTag{ .runtime_id = host_runtime_id, .label = resolved.label },
+        .workspace_id = workspace_id,
+        .local_thread_id = local_thread_id,
+        .thread_id = local_thread_id,
+        .created = true,
+        .provider = provider,
+        .model = model,
+        .reasoning_effort = reasoning_effort,
+        .reasoning_variant = reasoning_variant,
+        .fast_mode = fast_mode,
+        .presented = false,
+        .rule_applied = link_rule_applied,
+    });
+}
+
+fn remoteSendChatMessageResponse(
+    daemon: *Daemon,
+    svc: *StoreService,
+    arena: std.mem.Allocator,
+    id_value: std.json.Value,
+    companion: companions.Companion,
+    local_runtime_id: []const u8,
+    resolved: remote_hosts.ResolvedHost,
+    host_runtime_id: []const u8,
+    args_obj: std.json.ObjectMap,
+    link_rule_applied: ?companion_rules.Applied,
+) ![]u8 {
+    const allocator = daemon.allocator;
+    const workspace_id = jsonString(args_obj.get("workspace_id") orelse .null) orelse
+        return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "send_chat_message requires workspace_id");
+    const local_thread_id = jsonString(args_obj.get("local_thread_id") orelse .null) orelse
+        return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "send_chat_message requires local_thread_id");
+    if (args_obj.get("project_path")) |pp| {
+        if (pp != .null) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "remote send_chat_message resolves the working directory on the destination host; omit project_path");
+    }
+    const prompt = jsonString(args_obj.get("prompt") orelse .null) orelse
+        return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "send_chat_message requires prompt");
+    const explicit_link = jsonBool(args_obj.get("link") orelse .null);
+    const title_arg = jsonString(args_obj.get("title") orelse .null);
+
+    // Mint or accept caller-supplied turn_id for idempotent retry.
+    const turn_id: []const u8 = if (jsonString(args_obj.get("turn_id") orelse .null)) |tid| blk: {
+        if (tid.len == 0) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "turn_id cannot be empty");
+        break :blk tid;
+    } else blk: {
+        var rand_bytes: [8]u8 = undefined;
+        std.Io.Threaded.global_single_threaded.io().random(&rand_bytes);
+        break :blk try std.fmt.allocPrint(arena, "remote-turn-{d}-{s}", .{ nowMs(), std.fmt.bytesToHex(rand_bytes, .lower) });
+    };
+
+    // If A already recorded a non-sending remote task for this turn_id, return idempotently.
+    const existing_task = blk: {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        break :blk try remote_hosts_store.findRemoteTask(svc.store.conn, arena, turn_id);
+    };
+    if (existing_task) |task| {
+        if (!std.mem.eql(u8, task.state, "sending")) {
+            return try okValueResponseOmitNull(allocator, id_value, .{
+                .host = remote_hosts.HostTag{ .runtime_id = host_runtime_id, .label = resolved.label },
+                .turn_id = task.turn_id,
+                .workspace_id = task.workspace_id,
+                .local_thread_id = task.local_thread_id,
+                .status = task.state,
+                .created = false,
+            });
+        }
+    }
+
+    // Resolve thread provider/title and workspace default repository_id on B (never send A-local paths).
+    var thread_provider: []const u8 = "codex";
+    var thread_title: []const u8 = title_arg orelse "Remote Chat";
+    {
+        var get_params: std.json.ObjectMap = .empty;
+        try get_params.put(arena, "workspace_id", .{ .string = workspace_id });
+        try get_params.put(arena, "local_thread_id", .{ .string = local_thread_id });
+        if (daemon.remote_hosts.call(.foreground, resolved.profile_id, host_runtime_id, null, "chat.thread.get", .{ .object = get_params })) |out_val| {
+            var out = out_val;
+            defer out.deinit(allocator);
+            if (out.rpc_error_code == null) {
+                if (std.json.parseFromSliceLeaky(std.json.Value, arena, out.json, .{})) |parsed| {
+                    if (parsed == .object) {
+                        if (parsed.object.get("result")) |res| {
+                            if (res == .object) {
+                                const thr = if (res.object.get("thread")) |t| (if (t == .object) t.object else res.object) else res.object;
+                                if (jsonString(thr.get("provider") orelse .null)) |p| if (p.len > 0) {
+                                    thread_provider = p;
+                                };
+                                if (title_arg == null) {
+                                    if (jsonString(thr.get("title") orelse .null)) |t| if (t.len > 0) {
+                                        thread_title = t;
+                                    };
+                                }
+                            }
+                        }
+                    }
+                } else |_| {}
+            }
+        } else |err| {
+            const err_info = try mapRemoteCallError(arena, err, resolved.label, .chat_write);
+            auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, "send_chat_message", workspace_id, local_thread_id, err_info.code.wireName(), @errorName(err));
+            return try remoteHostErrorResponse(allocator, id_value, err_info);
+        }
+    }
+
+    var repository_id: []const u8 = "primary";
+    {
+        if (daemon.remote_hosts.call(.foreground, resolved.profile_id, host_runtime_id, null, "workspace.list", .{ .object = .empty })) |ws_val| {
+            var ws_out = ws_val;
+            defer ws_out.deinit(allocator);
+            if (ws_out.rpc_error_code == null) {
+                if (std.json.parseFromSliceLeaky(std.json.Value, arena, ws_out.json, .{})) |parsed| {
+                    if (parsed == .object) {
+                        if (parsed.object.get("result")) |res| {
+                            if (res == .object) {
+                                if (res.object.get("workspaces")) |wlist| {
+                                    if (wlist == .array) {
+                                        for (wlist.array.items) |w| {
+                                            if (w == .object) {
+                                                if (jsonString(w.object.get("workspace_id") orelse .null)) |wid| {
+                                                    if (std.mem.eql(u8, wid, workspace_id)) {
+                                                        if (jsonString(w.object.get("default_repository_id") orelse .null)) |dr| if (dr.len > 0) {
+                                                            repository_id = dr;
+                                                        };
+                                                        if (w.object.get("repositories")) |repos| {
+                                                            if (repos == .array and repos.array.items.len > 0 and repos.array.items[0] == .object) {
+                                                                if (jsonString(repos.array.items[0].object.get("repository_id") orelse .null)) |rid| if (rid.len > 0) {
+                                                                    repository_id = rid;
+                                                                };
+                                                            }
+                                                        }
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else |_| {}
+            }
+        } else |_| {}
+    }
+
+    // Build B's `chat.turn.start` params (route mode using repository_id).
+    var start_params: std.json.ObjectMap = .empty;
+    try start_params.put(arena, "turn_id", .{ .string = turn_id });
+    try start_params.put(arena, "workspace_id", .{ .string = workspace_id });
+    try start_params.put(arena, "repository_id", .{ .string = repository_id });
+    try start_params.put(arena, "local_thread_id", .{ .string = local_thread_id });
+    try start_params.put(arena, "prompt", .{ .string = prompt });
+    try start_params.put(arena, "thread_title", .{ .string = thread_title });
+    try start_params.put(arena, "provider", .{ .string = thread_provider });
+    try start_params.put(arena, "harness", .{ .string = "local_cli" });
+    try start_params.put(arena, "task_owner", .{ .string = "remote" });
+
+    // Phase 6: attach display-only `on_behalf_of` ONLY when B advertises `access.actor.v1`.
+    if (remote_hosts.containsString(resolved.capabilities, headless.protocol.ACCESS_ACTOR_CAPABILITY)) {
+        var obo: std.json.ObjectMap = .empty;
+        try obo.put(arena, "kind", .{ .string = "companion" });
+        try obo.put(arena, "name", .{ .string = companion.name });
+        try obo.put(arena, "origin_runtime_id", .{ .string = local_runtime_id });
+        try obo.put(arena, "origin_label", .{ .string = localHostLabelAlloc(arena) });
+        try start_params.put(arena, "on_behalf_of", .{ .object = obo });
+    }
+
+    const start_params_json = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = start_params }, .{});
+    const should_link = (explicit_link orelse true) and (link_rule_applied == null);
+
+    // Durable write in state `sending` BEFORE the network call (section 5 idempotency).
+    {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        if (should_link) {
+            const lid = try remote_hosts_store.upsertRemoteLink(svc.store.conn, arena, .{
+                .parent_workspace_id = companion.workspace_id,
+                .parent_thread_id = companion.thread_id,
+                .companion_id = companion.id,
+                .runtime_id = host_runtime_id,
+                .host_label = resolved.label,
+                .workspace_id = workspace_id,
+                .local_thread_id = local_thread_id,
+                .title = thread_title,
+                .provider = thread_provider,
+                .now_ms = nowMs(),
+            });
+            _ = lid;
+        }
+        _ = try remote_hosts_store.insertSendingTask(svc.store.conn, .{
+            .turn_id = turn_id,
+            .runtime_id = host_runtime_id,
+            .instance_id = resolved.instance_id orelse "",
+            .profile_id = resolved.profile_id,
+            .host_label = resolved.label,
+            .workspace_id = workspace_id,
+            .local_thread_id = local_thread_id,
+            .title = thread_title,
+            .parent_workspace_id = companion.workspace_id,
+            .parent_thread_id = companion.thread_id,
+            .companion_id = companion.id,
+            .prompt_json = start_params_json,
+            .now_ms = nowMs(),
+        });
+    }
+
+    var start_outcome = daemon.remote_hosts.call(.foreground, resolved.profile_id, host_runtime_id, resolved.instance_id, "chat.turn.start", .{ .object = start_params }) catch |err| {
+        if (err == error.HostAccessRevoked) {
+            lockStoreService(svc);
+            try remote_hosts_store.deleteSendingTask(svc.store.conn, turn_id);
+            _ = remote_hosts_store.failOpenTasksForHost(svc.store.conn, arena, host_runtime_id, resolved.profile_id, .access_revoked, "Host access was revoked", nowMs()) catch 0;
+            publishCompanionsChange(daemon, svc, companion.id);
+            svc.mutex.unlock();
+            dispatchParentDeliveries(daemon);
+        } else if (err == error.HostIdentityChanged or err == error.HostInstanceChanged or err == error.HostPermissionDenied) {
+            lockStoreService(svc);
+            try remote_hosts_store.deleteSendingTask(svc.store.conn, turn_id);
+            svc.mutex.unlock();
+        }
+        // Note: on HostOffline (unknown outcome mid-flight), we KEEP the `sending` row
+        // so the watcher (or caller retry with the same turn_id) reconciles by turn_id!
+        if (err == error.HostOffline) markRemoteTasksActive(daemon);
+        const err_info = try mapRemoteCallError(arena, err, resolved.label, .chat_write);
+        auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, "send_chat_message", workspace_id, local_thread_id, err_info.code.wireName(), @errorName(err));
+        return try remoteHostErrorResponse(allocator, id_value, err_info);
+    };
+    defer start_outcome.deinit(allocator);
+
+    if (start_outcome.rpc_error_code) |code| {
+        if (std.mem.eql(u8, code, "insufficient_scope") or std.mem.eql(u8, code, "forbidden")) {
+            lockStoreService(svc);
+            try remote_hosts_store.deleteSendingTask(svc.store.conn, turn_id);
+            svc.mutex.unlock();
+            const err_info = try remote_hosts.permissionDeniedError(arena, resolved.label, .chat_write);
+            auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, "send_chat_message", workspace_id, local_thread_id, "host_permission_denied", code);
+            return try remoteHostErrorResponse(allocator, id_value, err_info);
+        }
+        // If turn_id was already consumed on B (completed during a lost response!),
+        // move out of `sending` to `running` so the watcher reconciles its final status cleanly.
+        if (std.mem.eql(u8, code, headless.protocol.ERR_INVALID_STATE) and
+            std.mem.indexOf(u8, start_outcome.rpc_error_message orelse "", "already consumed") != null)
+        {
+            lockStoreService(svc);
+            _ = try remote_hosts_store.transitionTask(svc.store.conn, .{
+                .turn_id = turn_id,
+                .state = .running,
+                .summary = "",
+                .now_ms = nowMs(),
+            });
+            svc.mutex.unlock();
+            markRemoteTasksActive(daemon);
+            auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, "send_chat_message", workspace_id, local_thread_id, "ok", "idempotent_reconciled");
+            return try okValueResponseOmitNull(allocator, id_value, .{
+                .host = remote_hosts.HostTag{ .runtime_id = host_runtime_id, .label = resolved.label },
+                .turn_id = turn_id,
+                .workspace_id = workspace_id,
+                .local_thread_id = local_thread_id,
+                .status = "running",
+                .created = false,
+                .rule_applied = link_rule_applied,
+            });
+        }
+        lockStoreService(svc);
+        try remote_hosts_store.deleteSendingTask(svc.store.conn, turn_id);
+        svc.mutex.unlock();
+        auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, "send_chat_message", workspace_id, local_thread_id, code, start_outcome.rpc_error_message orelse "");
+        return try errorResponseAlloc(allocator, id_value, code, start_outcome.rpc_error_message orelse "failed to start turn on remote host");
+    }
+
+    // Accepted on B: transition `sending -> running` (clears prompt_json).
+    {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        _ = try remote_hosts_store.transitionTask(svc.store.conn, .{
+            .turn_id = turn_id,
+            .state = .running,
+            .summary = "",
+            .now_ms = nowMs(),
+        });
+    }
+    markRemoteTasksActive(daemon);
+    publishCompanionsChange(daemon, svc, companion.id);
+    auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, "send_chat_message", workspace_id, local_thread_id, "ok", "");
+
+    var tagged = try tagRemoteResultWithHostAlloc(allocator, start_outcome.json, host_runtime_id, resolved.label, link_rule_applied);
+    defer tagged.deinit();
+    const final_result = if (tagged.value == .object) tagged.value.object.get("result") orelse tagged.value else tagged.value;
+    return try okValueResponse(allocator, id_value, final_result);
+}
+
+fn remoteTurnControlResponse(
+    daemon: *Daemon,
+    svc: *StoreService,
+    arena: std.mem.Allocator,
+    id_value: std.json.Value,
+    companion: companions.Companion,
+    resolved: remote_hosts.ResolvedHost,
+    host_runtime_id: []const u8,
+    tool_name: []const u8,
+    args_obj: std.json.ObjectMap,
+) ![]u8 {
+    const allocator = daemon.allocator;
+    const turn_id = jsonString(args_obj.get("turn_id") orelse .null) orelse
+        return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "missing turn_id");
+
+    // Verify ownership if this turn is tracked in remote_tasks.
+    const maybe_task = blk: {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        break :blk try remote_hosts_store.findRemoteTask(svc.store.conn, arena, turn_id);
+    };
+    if (maybe_task) |task| {
+        if (!std.mem.eql(u8, task.companion_id, companion.id) and !std.mem.eql(u8, task.parent_thread_id, companion.thread_id)) {
+            const err_info = try remote_hosts.companionRestrictedError(arena, "Only the companion that owns this remote task may inspect or control it.");
+            auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, tool_name, task.workspace_id, task.local_thread_id, "companion_restricted", "task_owner");
+            return try remoteHostErrorResponse(allocator, id_value, err_info);
+        }
+    }
+
+    const rpc_method: []const u8 = if (std.mem.eql(u8, tool_name, "tail_chat_turn"))
+        "chat.turn.tail"
+    else if (std.mem.eql(u8, tool_name, "approve_chat_turn"))
+        "chat.turn.approve"
+    else
+        "chat.turn.cancel";
+
+    var rpc_params: std.json.ObjectMap = .empty;
+    try rpc_params.put(arena, "turn_id", .{ .string = turn_id });
+    if (std.mem.eql(u8, tool_name, "tail_chat_turn")) {
+        try rpc_params.put(arena, "after_seq", .{ .integer = jsonI64(args_obj.get("after_seq") orelse .null) orelse 0 });
+    } else if (std.mem.eql(u8, tool_name, "approve_chat_turn")) {
+        const call_id = jsonString(args_obj.get("call_id") orelse .null) orelse
+            return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "approve_chat_turn requires call_id");
+        try rpc_params.put(arena, "call_id", .{ .string = call_id });
+        try rpc_params.put(arena, "decision", .{ .string = jsonString(args_obj.get("decision") orelse .null) orelse "approve" });
+    } else {
+        try rpc_params.put(arena, "followup_pending", .{ .bool = jsonBool(args_obj.get("followup_pending") orelse .null) orelse false });
+    }
+
+    const req_scope = remote_hosts.toolRequiredScope(tool_name);
+    var outcome = daemon.remote_hosts.call(.foreground, resolved.profile_id, host_runtime_id, null, rpc_method, .{ .object = rpc_params }) catch |err| {
+        const err_info = try mapRemoteCallError(arena, err, resolved.label, req_scope);
+        auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, tool_name, if (maybe_task) |t| t.workspace_id else null, if (maybe_task) |t| t.local_thread_id else null, err_info.code.wireName(), @errorName(err));
+        return try remoteHostErrorResponse(allocator, id_value, err_info);
+    };
+    defer outcome.deinit(allocator);
+
+    if (outcome.rpc_error_code) |code| {
+        if (std.mem.eql(u8, code, "insufficient_scope") or std.mem.eql(u8, code, "forbidden")) {
+            const err_info = if (req_scope) |sc|
+                try remote_hosts.permissionDeniedError(arena, resolved.label, sc)
+            else
+                remote_hosts.StructuredError{ .code = .host_permission_denied, .message = outcome.rpc_error_message orelse "permission denied", .retryable = false };
+            auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, tool_name, if (maybe_task) |t| t.workspace_id else null, if (maybe_task) |t| t.local_thread_id else null, "host_permission_denied", code);
+            return try remoteHostErrorResponse(allocator, id_value, err_info);
+        }
+        auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, tool_name, if (maybe_task) |t| t.workspace_id else null, if (maybe_task) |t| t.local_thread_id else null, code, outcome.rpc_error_message orelse "");
+        return try errorResponseAlloc(allocator, id_value, code, outcome.rpc_error_message orelse "remote turn call failed");
+    }
+
+    // Update local remote_tasks cache after approval or cancel.
+    if (maybe_task) |task| {
+        if (std.mem.eql(u8, tool_name, "approve_chat_turn")) {
+            const decision = jsonString(args_obj.get("decision") orelse .null) orelse "approve";
+            lockStoreService(svc);
+            _ = remote_hosts_store.transitionTask(svc.store.conn, .{
+                .turn_id = task.turn_id,
+                .state = .running,
+                .summary = "",
+                .approval_json = null,
+                .now_ms = nowMs(),
+            }) catch {};
+            publishCompanionsChange(daemon, svc, companion.id);
+            svc.mutex.unlock();
+            markRemoteTasksActive(daemon);
+            auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, tool_name, task.workspace_id, task.local_thread_id, "ok", decision);
+        } else if (std.mem.eql(u8, tool_name, "stop_chat_turn")) {
+            lockStoreService(svc);
+            _ = remote_hosts_store.transitionTask(svc.store.conn, .{
+                .turn_id = task.turn_id,
+                .state = .canceled,
+                .summary = "Stopped",
+                .now_ms = nowMs(),
+            }) catch {};
+            publishCompanionsChange(daemon, svc, companion.id);
+            svc.mutex.unlock();
+            auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, tool_name, task.workspace_id, task.local_thread_id, "ok", "canceled");
+        } else {
+            auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, tool_name, task.workspace_id, task.local_thread_id, "ok", "");
+        }
+    } else {
+        auditRemoteCall(daemon, companion.id, host_runtime_id, resolved.label, tool_name, null, null, "ok", "");
+    }
+
+    var tagged = try tagRemoteResultWithHostAlloc(allocator, outcome.json, host_runtime_id, resolved.label, null);
+    defer tagged.deinit();
+    const final_result = if (tagged.value == .object) tagged.value.object.get("result") orelse tagged.value else tagged.value;
+    return try okValueResponse(allocator, id_value, final_result);
+}
+
+/// Forwards `chat.turn.tail`, `chat.turn.approve`, or `chat.turn.cancel` for a
+/// `turn_id` that exists in `remote_tasks` on A.
+///
+/// Section 4 rules:
+/// - When `params.via_mcp == true`: MUST carry a verified companion caller token
+///   and that companion MUST own the task (`task.companion_id`); otherwise returns
+///   `companion_caller_required` / `companion_restricted` with zero network calls.
+/// - When `params.via_mcp != true`: direct daemon client forwarding (e.g. the user
+///   answering a needs-you approval card or reading status of a delegated remote turn).
+fn forwardRemoteTurnRpc(
+    daemon: *Daemon,
+    svc: *StoreService,
+    id_value: std.json.Value,
+    task: remote_hosts_store.RemoteTask,
+    rpc_method: []const u8,
+    params: std.json.Value,
+) ![]u8 {
+    const allocator = daemon.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const via_mcp = if (params == .object) (jsonBool(params.object.get("via_mcp") orelse .null) orelse false) else false;
+    const tool_name: []const u8 = if (std.mem.eql(u8, rpc_method, "chat.turn.approve"))
+        "approve_chat_turn"
+    else if (std.mem.eql(u8, rpc_method, "chat.turn.cancel"))
+        "stop_chat_turn"
+    else
+        "tail_chat_turn";
+
+    var actor_label: []const u8 = "user";
+    if (via_mcp) {
+        const companion = (try verifyCompanionCaller(svc, arena, jsonString(params.object.get("caller_token") orelse .null))) orelse {
+            log.warn("refused non-companion MCP {s} for remote turn_id={s}: companion_caller_required", .{ tool_name, task.turn_id });
+            return try remoteHostErrorResponse(allocator, id_value, remote_hosts.companionCallerRequiredError());
+        };
+        if (!std.mem.eql(u8, companion.id, task.companion_id)) {
+            const err_info = try remote_hosts.companionRestrictedError(arena, "This remote turn belongs to a different companion.");
+            auditRemoteCall(daemon, companion.id, task.runtime_id, task.host_label, tool_name, task.workspace_id, task.local_thread_id, "companion_restricted", "task_owner_mismatch");
+            return try remoteHostErrorResponse(allocator, id_value, err_info);
+        }
+        actor_label = companion.id;
+        // Standing rule check for MCP watch.
+        if (std.mem.eql(u8, rpc_method, "chat.turn.tail")) {
+            const watch_hit = blk: {
+                lockStoreService(svc);
+                defer svc.mutex.unlock();
+                break :blk companion_rules.checkRemote(svc.store.conn, arena, companion.id, task.runtime_id, task.workspace_id, task.local_thread_id, .watch) catch null;
+            };
+            if (watch_hit) |hit| {
+                auditRemoteCall(daemon, companion.id, task.runtime_id, task.host_label, tool_name, task.workspace_id, task.local_thread_id, "rule_blocked", hit.rule_id);
+                return try ruleBlockedResponse(allocator, id_value, hit);
+            }
+        }
+    }
+
+    if (!daemon.remote_hosts.isEnabled()) {
+        return try remoteHostErrorResponse(allocator, id_value, remote_hosts.remoteHostsDisabledError());
+    }
+
+    var forward_params: std.json.ObjectMap = .empty;
+    try forward_params.put(arena, "turn_id", .{ .string = task.turn_id });
+    if (params == .object) {
+        if (std.mem.eql(u8, rpc_method, "chat.turn.tail")) {
+            if (params.object.get("after_seq")) |v| try forward_params.put(arena, "after_seq", v);
+            if (params.object.get("wait_ms")) |v| try forward_params.put(arena, "wait_ms", v);
+            if (params.object.get("max_bytes")) |v| try forward_params.put(arena, "max_bytes", v);
+        } else if (std.mem.eql(u8, rpc_method, "chat.turn.approve")) {
+            if (params.object.get("call_id")) |v| try forward_params.put(arena, "call_id", v);
+            if (params.object.get("decision")) |v| try forward_params.put(arena, "decision", v);
+        } else if (std.mem.eql(u8, rpc_method, "chat.turn.cancel")) {
+            if (params.object.get("followup_pending")) |v| try forward_params.put(arena, "followup_pending", v);
+        }
+    }
+
+    const req_scope = remote_hosts.toolRequiredScope(tool_name);
+    var outcome = daemon.remote_hosts.call(
+        .foreground,
+        task.profile_id,
+        task.runtime_id,
+        if (task.instance_id.len > 0) task.instance_id else null,
+        rpc_method,
+        .{ .object = forward_params },
+    ) catch |err| {
+        if (err == error.HostAccessRevoked) {
+            lockStoreService(svc);
+            _ = remote_hosts_store.failOpenTasksForHost(svc.store.conn, arena, task.runtime_id, null, .access_revoked, "Access to host was revoked", nowMs()) catch 0;
+            publishCompanionsChange(daemon, svc, task.companion_id);
+            svc.mutex.unlock();
+            dispatchParentDeliveries(daemon);
+        }
+        const err_info = try mapRemoteCallError(arena, err, task.host_label, req_scope);
+        auditRemoteCall(daemon, task.companion_id, task.runtime_id, task.host_label, tool_name, task.workspace_id, task.local_thread_id, err_info.code.wireName(), actor_label);
+        return try remoteHostErrorResponse(allocator, id_value, err_info);
+    };
+    defer outcome.deinit(allocator);
+
+    if (outcome.rpc_error_code) |code| {
+        auditRemoteCall(daemon, task.companion_id, task.runtime_id, task.host_label, tool_name, task.workspace_id, task.local_thread_id, code, actor_label);
+        return try errorResponseAlloc(allocator, id_value, code, outcome.rpc_error_message orelse "remote turn call failed");
+    }
+
+    if (std.mem.eql(u8, rpc_method, "chat.turn.approve")) {
+        const decision = if (params == .object) (jsonString(params.object.get("decision") orelse .null) orelse "approve") else "approve";
+        const detail = try std.fmt.allocPrint(arena, "{s} by {s}", .{ decision, actor_label });
+        lockStoreService(svc);
+        _ = remote_hosts_store.transitionTask(svc.store.conn, .{
+            .turn_id = task.turn_id,
+            .state = .running,
+            .summary = "",
+            .approval_json = null,
+            .now_ms = nowMs(),
+        }) catch {};
+        publishCompanionsChange(daemon, svc, task.companion_id);
+        svc.mutex.unlock();
+        markRemoteTasksActive(daemon);
+        auditRemoteCall(daemon, task.companion_id, task.runtime_id, task.host_label, tool_name, task.workspace_id, task.local_thread_id, "ok", detail);
+    } else if (std.mem.eql(u8, rpc_method, "chat.turn.cancel")) {
+        const detail = try std.fmt.allocPrint(arena, "canceled by {s}", .{actor_label});
+        lockStoreService(svc);
+        _ = remote_hosts_store.transitionTask(svc.store.conn, .{
+            .turn_id = task.turn_id,
+            .state = .canceled,
+            .summary = "Stopped",
+            .now_ms = nowMs(),
+        }) catch {};
+        publishCompanionsChange(daemon, svc, task.companion_id);
+        svc.mutex.unlock();
+        auditRemoteCall(daemon, task.companion_id, task.runtime_id, task.host_label, tool_name, task.workspace_id, task.local_thread_id, "ok", detail);
+    } else {
+        auditRemoteCall(daemon, task.companion_id, task.runtime_id, task.host_label, tool_name, task.workspace_id, task.local_thread_id, "ok", actor_label);
+    }
+
+    var tagged = try tagRemoteResultWithHostAlloc(allocator, outcome.json, task.runtime_id, task.host_label, null);
+    defer tagged.deinit();
+    const final_result = if (tagged.value == .object) tagged.value.object.get("result") orelse tagged.value else tagged.value;
+    return try okValueResponse(allocator, id_value, final_result);
+}
+
+fn markRemoteTasksActive(daemon: *Daemon) void {
+    _ = daemon.remote_task_gen.fetchAdd(1, .acq_rel);
+    daemon.remote_active_tasks.store(true, .release);
+    daemon.remote_watcher_wake.store(true, .release);
+}
+
+fn joinRemoteWatcherThread(context: *SessionizerServerContext) void {
+    if (context.remote_watcher_thread) |thread| thread.join();
+    context.remote_watcher_thread = null;
+}
+
+/// Background lane watcher for active `remote_tasks` (section 3.5).
+/// Lazy & lock-free when idle: takes zero daemon or store locks and touches no
+/// SQLite, profiles, keyring, or network until a remote task is active. While
+/// active, polls on a >= 2 s paced interval unless woken by an explicit event.
+fn remoteWatcherThread(context: *SessionizerServerContext) void {
+    const daemon = context.daemon;
+    var next_poll_ms: i64 = 0;
+    while (!context.stop_requested.load(.acquire)) {
+        if (!daemon.remote_active_tasks.load(.acquire) and !daemon.remote_watcher_wake.load(.acquire)) {
+            sleepMs(500);
+            continue;
+        }
+        const woke = daemon.remote_watcher_wake.swap(false, .acq_rel);
+        const now_ms = nowMs();
+        if (woke or now_ms >= next_poll_ms) {
+            _ = runRemoteWatcherTick(daemon, woke) catch |err| {
+                log.warn("remote task watcher tick deferred: {s}", .{@errorName(err)});
+            };
+            next_poll_ms = nowMs() + @as(i64, @intCast(remote_hosts.WATCHER_MIN_POLL_INTERVAL_MS));
+        }
+        sleepMs(500);
+    }
+}
+
+/// Executes one pass of the remote-task background watcher using the dedicated
+/// `.background` lane of `daemon.remote_hosts`. Returns the number of tasks
+/// whose state changed. Exposed `pub` for deterministic hermetic tests.
+pub fn runRemoteWatcherTick(daemon: *Daemon, force_poll: bool) !usize {
+    if (!daemon.remote_hosts.isEnabled()) return 0;
+    lockDaemon(daemon);
+    const service = if (daemon.accepting_mutations) daemon.store_service else null;
+    if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    const local_runtime_id = daemon.allocator.dupe(u8, daemon.runtime_id) catch {
+        daemon.mutex.unlock();
+        if (service) |svc| _ = svc.in_flight.fetchSub(1, .monotonic);
+        return error.OutOfMemory;
+    };
+    daemon.mutex.unlock();
+    defer daemon.allocator.free(local_runtime_id);
+    const svc = service orelse return 0;
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+
+    var arena_state = std.heap.ArenaAllocator.init(daemon.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const gen_before = daemon.remote_task_gen.load(.acquire);
+    const active_tasks = blk: {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        break :blk try remote_hosts_store.listActiveRemoteTasks(svc.store.conn, arena);
+    };
+    if (active_tasks.len == 0) {
+        if (daemon.remote_task_gen.load(.acquire) == gen_before) {
+            daemon.remote_active_tasks.store(false, .release);
+        }
+        return 0;
+    }
+
+    const router_now_u64 = daemon.remote_hosts.nowMs();
+    const router_now_i64: i64 = @intCast(router_now_u64);
+    var total_changes: usize = 0;
+
+    // Group active tasks by profile_id (one host per group, batches <= 64).
+    var visited = try arena.alloc(bool, active_tasks.len);
+    @memset(visited, false);
+
+    for (active_tasks, 0..) |first, first_idx| {
+        if (visited[first_idx]) continue;
+        var host_tasks: std.ArrayList(remote_hosts_store.RemoteTask) = .empty;
+        for (active_tasks[first_idx..], first_idx..) |cand, idx| {
+            if (visited[idx]) continue;
+            if (!std.mem.eql(u8, cand.profile_id, first.profile_id) or !std.mem.eql(u8, cand.runtime_id, first.runtime_id)) continue;
+            visited[idx] = true;
+            try host_tasks.append(arena, cand);
+        }
+
+        // 1. Check revocation latch first: zero network calls for revoked hosts.
+        if (daemon.remote_hosts.isHostRevoked(first.profile_id)) {
+            lockStoreService(svc);
+            const changed = remote_hosts_store.failOpenTasksForHost(svc.store.conn, arena, first.runtime_id, null, .access_revoked, "Host access was revoked", router_now_i64) catch 0;
+            if (changed > 0) publishCompanionsChange(daemon, svc, first.companion_id);
+            svc.mutex.unlock();
+            total_changes += changed;
+            continue;
+        }
+
+        // 2. Check profile existence on disk (removed profile -> access_revoked, 0 network calls).
+        if (!daemon.remote_hosts.hasProfileOnDisk(first.profile_id)) {
+            daemon.remote_hosts.markHostRevoked(first.profile_id);
+            lockStoreService(svc);
+            const changed = remote_hosts_store.failOpenTasksForHost(svc.store.conn, arena, null, first.profile_id, .access_revoked, "Connection profile was removed", router_now_i64) catch 0;
+            if (changed > 0) publishCompanionsChange(daemon, svc, first.companion_id);
+            svc.mutex.unlock();
+            total_changes += changed;
+            continue;
+        }
+
+        // 3. Respect per-host idle pacing (>= 2s) and exponential backoff on failure.
+        if (!force_poll and !daemon.remote_hosts.watcherShouldPoll(first.profile_id, router_now_u64)) {
+            continue;
+        }
+
+        // Ensure host capabilities are populated on the background lane (e.g. after A restart).
+        daemon.remote_hosts.ensureHostMeta(.background, first.profile_id, first.runtime_id);
+        if (daemon.remote_hosts.isHostRevoked(first.profile_id)) {
+            lockStoreService(svc);
+            const changed = remote_hosts_store.failOpenTasksForHost(svc.store.conn, arena, first.runtime_id, null, .access_revoked, "Host access was revoked", router_now_i64) catch 0;
+            if (changed > 0) publishCompanionsChange(daemon, svc, first.companion_id);
+            svc.mutex.unlock();
+            total_changes += changed;
+            continue;
+        }
+
+        // 4. Separate `sending` tasks (unknown-outcome reconciliation) from live tasks.
+        var live_tasks: std.ArrayList(remote_hosts_store.RemoteTask) = .empty;
+        var host_failed = false;
+        for (host_tasks.items) |task| {
+            if (std.mem.eql(u8, task.state, "sending")) {
+                const outcome = reconcileSendingRemoteTask(daemon, svc, arena, local_runtime_id, task, router_now_i64);
+                switch (outcome) {
+                    .changed => total_changes += 1,
+                    .unchanged => {},
+                    .host_revoked => {
+                        daemon.remote_hosts.markHostRevoked(first.profile_id);
+                        lockStoreService(svc);
+                        total_changes += remote_hosts_store.failOpenTasksForHost(svc.store.conn, arena, first.runtime_id, null, .access_revoked, "Host access was revoked", router_now_i64) catch 0;
+                        publishCompanionsChange(daemon, svc, first.companion_id);
+                        svc.mutex.unlock();
+                        host_failed = true;
+                        break;
+                    },
+                    .host_lost => {
+                        lockStoreService(svc);
+                        total_changes += remote_hosts_store.failOpenTasksForHost(svc.store.conn, arena, first.runtime_id, null, .lost, "Remote host state was recreated", router_now_i64) catch 0;
+                        publishCompanionsChange(daemon, svc, first.companion_id);
+                        svc.mutex.unlock();
+                        host_failed = true;
+                        break;
+                    },
+                    .host_offline => {
+                        host_failed = true;
+                        break;
+                    },
+                }
+            } else {
+                try live_tasks.append(arena, task);
+            }
+        }
+        if (host_failed) {
+            daemon.remote_hosts.watcherNoteFailure(first.profile_id, router_now_u64);
+            continue;
+        }
+
+        // 5. Poll live tasks in batches of up to 64.
+        if (live_tasks.items.len > 0) {
+            const use_tasks_watch = daemon.remote_hosts.hostHasCapability(first.profile_id, headless.protocol.COMPANION_REMOTE_HOSTS_CAPABILITY);
+            var offset: usize = 0;
+            while (offset < live_tasks.items.len) {
+                const end = @min(offset + 64, live_tasks.items.len);
+                const slice = live_tasks.items[offset..end];
+                offset = end;
+
+                const batch_outcome = pollRemoteHostBatch(daemon, svc, arena, local_runtime_id, slice, use_tasks_watch, router_now_i64);
+                switch (batch_outcome) {
+                    .ok => |changed| {
+                        total_changes += changed;
+                        daemon.remote_hosts.watcherNoteSuccess(first.profile_id, router_now_u64);
+                    },
+                    .host_revoked => {
+                        daemon.remote_hosts.markHostRevoked(first.profile_id);
+                        lockStoreService(svc);
+                        total_changes += remote_hosts_store.failOpenTasksForHost(svc.store.conn, arena, first.runtime_id, null, .access_revoked, "Host access was revoked", router_now_i64) catch 0;
+                        publishCompanionsChange(daemon, svc, first.companion_id);
+                        svc.mutex.unlock();
+                        break;
+                    },
+                    .host_lost => {
+                        lockStoreService(svc);
+                        total_changes += remote_hosts_store.failOpenTasksForHost(svc.store.conn, arena, first.runtime_id, null, .lost, "Remote host state was recreated", router_now_i64) catch 0;
+                        publishCompanionsChange(daemon, svc, first.companion_id);
+                        svc.mutex.unlock();
+                        break;
+                    },
+                    .host_offline => |err_text| {
+                        daemon.remote_hosts.watcherNoteFailure(first.profile_id, router_now_u64);
+                        var any_unreach = false;
+                        lockStoreService(svc);
+                        for (slice) |t| {
+                            if (remote_hosts_store.noteTaskUnreachable(svc.store.conn, t.turn_id, router_now_i64, err_text) catch false) {
+                                any_unreach = true;
+                                total_changes += 1;
+                            }
+                        }
+                        if (any_unreach) publishCompanionsChange(daemon, svc, first.companion_id);
+                        svc.mutex.unlock();
+                        break;
+                    },
+                }
+            }
+        }
+    }
+
+    if (total_changes > 0) {
+        dispatchParentDeliveries(daemon);
+    }
+    return total_changes;
+}
+
+const ReconcileOutcome = enum { changed, unchanged, host_revoked, host_lost, host_offline };
+
+fn reconcileSendingRemoteTask(
+    daemon: *Daemon,
+    svc: *StoreService,
+    arena: std.mem.Allocator,
+    local_runtime_id: []const u8,
+    task: remote_hosts_store.RemoteTask,
+    now_ms: i64,
+) ReconcileOutcome {
+    // 1. Check whether B already accepted `task.turn_id`.
+    var tail_params: std.json.ObjectMap = .empty;
+    tail_params.put(arena, "turn_id", .{ .string = task.turn_id }) catch return .unchanged;
+    tail_params.put(arena, "after_seq", .{ .integer = 0 }) catch return .unchanged;
+    tail_params.put(arena, "wait_ms", .{ .integer = 0 }) catch return .unchanged;
+
+    const exp_inst: ?[]const u8 = if (task.instance_id.len > 0) task.instance_id else null;
+    if (daemon.remote_hosts.call(.background, task.profile_id, task.runtime_id, exp_inst, "chat.turn.tail", .{ .object = tail_params })) |outcome_val| {
+        var outcome = outcome_val;
+        defer outcome.deinit(daemon.allocator);
+        if (outcome.rpc_error_code == null) {
+            if (applyRemoteTailJson(daemon, svc, arena, local_runtime_id, task, outcome.json, now_ms)) return .changed;
+            // Turn exists on B even if still running -> transition sending -> running.
+            lockStoreService(svc);
+            const moved = remote_hosts_store.transitionTask(svc.store.conn, .{
+                .turn_id = task.turn_id,
+                .state = .running,
+                .summary = "",
+                .now_ms = now_ms,
+            }) catch false;
+            if (moved) publishCompanionsChange(daemon, svc, task.companion_id);
+            svc.mutex.unlock();
+            return if (moved) .changed else .unchanged;
+        }
+        // If not_found on B, resend with the same turn_id within retry bounds.
+        if (std.mem.eql(u8, outcome.rpc_error_code.?, "not_found") or std.mem.eql(u8, outcome.rpc_error_code.?, "resource_not_found")) {
+            const can_retry = blk: {
+                lockStoreService(svc);
+                defer svc.mutex.unlock();
+                break :blk remote_hosts_store.bumpSendAttempt(svc.store.conn, task.turn_id, now_ms, "Reconciling unknown send outcome") catch false;
+            };
+            if (!can_retry or task.prompt_json == null) {
+                lockStoreService(svc);
+                const moved = remote_hosts_store.transitionTask(svc.store.conn, .{
+                    .turn_id = task.turn_id,
+                    .state = .failed,
+                    .summary = "Could not confirm remote turn start after retries",
+                    .last_error = "send_retry_exhausted",
+                    .now_ms = now_ms,
+                }) catch false;
+                if (moved) publishCompanionsChange(daemon, svc, task.companion_id);
+                svc.mutex.unlock();
+                return if (moved) .changed else .unchanged;
+            }
+            const parsed_prompt = std.json.parseFromSliceLeaky(std.json.Value, arena, task.prompt_json.?, .{}) catch return .unchanged;
+            if (daemon.remote_hosts.call(.background, task.profile_id, task.runtime_id, exp_inst, "chat.turn.start", parsed_prompt)) |send_out_val| {
+                var send_out = send_out_val;
+                defer send_out.deinit(daemon.allocator);
+                if (send_out.rpc_error_code == null or (std.mem.eql(u8, send_out.rpc_error_code.?, headless.protocol.ERR_INVALID_STATE) and
+                    std.mem.indexOf(u8, send_out.rpc_error_message orelse "", "already consumed") != null))
+                {
+                    lockStoreService(svc);
+                    const moved = remote_hosts_store.transitionTask(svc.store.conn, .{
+                        .turn_id = task.turn_id,
+                        .state = .running,
+                        .summary = "",
+                        .now_ms = now_ms,
+                    }) catch false;
+                    if (moved) publishCompanionsChange(daemon, svc, task.companion_id);
+                    svc.mutex.unlock();
+                    return if (moved) .changed else .unchanged;
+                }
+                // If B rejected permanently (e.g. invalid_params / insufficient_scope), fail once.
+                lockStoreService(svc);
+                const moved = remote_hosts_store.transitionTask(svc.store.conn, .{
+                    .turn_id = task.turn_id,
+                    .state = .failed,
+                    .summary = send_out.rpc_error_message orelse send_out.rpc_error_code.?,
+                    .last_error = send_out.rpc_error_code.?,
+                    .now_ms = now_ms,
+                }) catch false;
+                if (moved) publishCompanionsChange(daemon, svc, task.companion_id);
+                svc.mutex.unlock();
+                return if (moved) .changed else .unchanged;
+            } else |err| return switch (err) {
+                error.HostAccessRevoked => .host_revoked,
+                error.HostInstanceChanged, error.HostIdentityChanged => .host_lost,
+                else => .host_offline,
+            };
+        }
+        return .unchanged;
+    } else |err| return switch (err) {
+        error.HostAccessRevoked => .host_revoked,
+        error.HostInstanceChanged, error.HostIdentityChanged => .host_lost,
+        else => .host_offline,
+    };
+}
+
+const BatchPollOutcome = union(enum) {
+    ok: usize,
+    host_revoked,
+    host_lost,
+    host_offline: []const u8,
+};
+
+fn pollRemoteHostBatch(
+    daemon: *Daemon,
+    svc: *StoreService,
+    arena: std.mem.Allocator,
+    local_runtime_id: []const u8,
+    tasks: []const remote_hosts_store.RemoteTask,
+    use_tasks_watch: bool,
+    now_ms: i64,
+) BatchPollOutcome {
+    if (tasks.len == 0) return .{ .ok = 0 };
+    const first = tasks[0];
+    const exp_inst: ?[]const u8 = if (first.instance_id.len > 0) first.instance_id else null;
+
+    if (use_tasks_watch) {
+        var ids_arr: std.json.Array = .init(arena);
+        var revs_arr: std.json.Array = .init(arena);
+        for (tasks) |t| {
+            ids_arr.append(.{ .string = t.turn_id }) catch return .{ .ok = 0 };
+            revs_arr.append(.{ .integer = t.remote_revision }) catch return .{ .ok = 0 };
+        }
+        var watch_params: std.json.ObjectMap = .empty;
+        watch_params.put(arena, "task_ids", .{ .array = ids_arr }) catch return .{ .ok = 0 };
+        watch_params.put(arena, "revisions", .{ .array = revs_arr }) catch return .{ .ok = 0 };
+        watch_params.put(arena, "wait_ms", .{ .integer = 0 }) catch return .{ .ok = 0 };
+
+        var outcome = daemon.remote_hosts.call(.background, first.profile_id, first.runtime_id, exp_inst, "chat.tasks.watch", .{ .object = watch_params }) catch |err| {
+            return switch (err) {
+                error.HostAccessRevoked => .host_revoked,
+                error.HostInstanceChanged, error.HostIdentityChanged => .host_lost,
+                else => .{ .host_offline = @errorName(err) },
+            };
+        };
+        defer outcome.deinit(daemon.allocator);
+        if (outcome.rpc_error_code == null) {
+            const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, outcome.json, .{}) catch return .{ .ok = 0 };
+            const res = if (parsed == .object) parsed.object.get("result") else null;
+            const list = if (res) |r| (if (r == .object) r.object.get("tasks") else null) else null;
+            if (list) |arr| if (arr == .array) {
+                var changes: usize = 0;
+                for (arr.array.items, 0..) |item, idx| {
+                    if (idx >= tasks.len) break;
+                    if (applyRemoteTaskJson(daemon, svc, arena, local_runtime_id, tasks[idx], item, now_ms)) {
+                        changes += 1;
+                    }
+                }
+                return .{ .ok = changes };
+            };
+            return .{ .ok = 0 };
+        }
+        // If one of the task_ids wasn't found in B's chat_tasks (e.g. older or missing task),
+        // fall through to per-task `chat.turn.tail` polling for this batch.
+    }
+
+    // Fallback path (`chat.turns.v1` compatible): poll each task via `chat.turn.tail`.
+    var changes: usize = 0;
+    for (tasks) |task| {
+        var tail_params: std.json.ObjectMap = .empty;
+        tail_params.put(arena, "turn_id", .{ .string = task.turn_id }) catch continue;
+        tail_params.put(arena, "after_seq", .{ .integer = 0 }) catch continue;
+        tail_params.put(arena, "wait_ms", .{ .integer = 0 }) catch continue;
+
+        var outcome = daemon.remote_hosts.call(.background, task.profile_id, task.runtime_id, exp_inst, "chat.turn.tail", .{ .object = tail_params }) catch |err| {
+            return switch (err) {
+                error.HostAccessRevoked => .host_revoked,
+                error.HostInstanceChanged, error.HostIdentityChanged => .host_lost,
+                else => .{ .host_offline = @errorName(err) },
+            };
+        };
+        defer outcome.deinit(daemon.allocator);
+        if (outcome.rpc_error_code) |code| {
+            if (std.mem.eql(u8, code, "not_found") or std.mem.eql(u8, code, "resource_not_found")) {
+                // Task vanished on B (e.g. B recreated state or purged thread).
+                lockStoreService(svc);
+                const moved = remote_hosts_store.transitionTask(svc.store.conn, .{
+                    .turn_id = task.turn_id,
+                    .state = .lost,
+                    .summary = "Remote turn is no longer present on host",
+                    .last_error = code,
+                    .now_ms = now_ms,
+                }) catch false;
+                if (moved) publishCompanionsChange(daemon, svc, task.companion_id);
+                svc.mutex.unlock();
+                if (moved) changes += 1;
+            }
+            continue;
+        }
+        if (applyRemoteTailJson(daemon, svc, arena, local_runtime_id, task, outcome.json, now_ms)) {
+            changes += 1;
+        }
+    }
+    return .{ .ok = changes };
+}
+
+fn applyRemoteTaskJson(
+    daemon: *Daemon,
+    svc: *StoreService,
+    arena: std.mem.Allocator,
+    local_runtime_id: []const u8,
+    task: remote_hosts_store.RemoteTask,
+    entry_val: std.json.Value,
+    now_ms: i64,
+) bool {
+    if (entry_val != .object) return false;
+    const remote_rev = jsonI64(entry_val.object.get("revision") orelse .null);
+    const task_val = entry_val.object.get("task") orelse entry_val;
+    if (task_val != .object) return false;
+    const status_str = jsonString(task_val.object.get("status") orelse .null) orelse return false;
+    const status_msg = jsonString(task_val.object.get("statusMessage") orelse .null) orelse "";
+
+    var has_approval = false;
+    var approval_json: ?[]const u8 = null;
+    if (task_val.object.get("inputRequests")) |ir| {
+        if (ir == .object and ir.object.count() > 0) {
+            has_approval = true;
+            approval_json = std.json.Stringify.valueAlloc(arena, ir, .{}) catch null;
+        }
+    }
+    var result_is_error = false;
+    var summary = status_msg;
+    if (task_val.object.get("result")) |res| {
+        if (res == .object) {
+            result_is_error = jsonBool(res.object.get("isError") orelse .null) orelse false;
+            if (summary.len == 0) {
+                if (res.object.get("content")) |content| {
+                    if (content == .array and content.array.items.len > 0 and content.array.items[0] == .object) {
+                        summary = jsonString(content.array.items[0].object.get("text") orelse .null) orelse "";
+                    }
+                }
+            }
+        }
+    }
+
+    // Distinguish `blocked` from `failed` on B's MCP task shape:
+    // B sets `status: "working"` when blocked mid-turn with no result, or
+    // `status: "completed"` + `isError: true` when blocked at turn end.
+    // Check `chat.tasks.get` statusMessage / remoteState if present.
+    var mapped = remote_hosts_store.mapRemoteStatus(status_str, has_approval, result_is_error, summary);
+    if (std.mem.eql(u8, status_str, "working") and status_msg.len > 0 and !has_approval) {
+        // B's `chat_links.writeTask` maps `blocked` (result_json is null) to
+        // status="working" with non-empty statusMessage = blocked reason.
+        mapped = .blocked;
+    }
+
+    lockStoreService(svc);
+    const changed = remote_hosts_store.transitionTask(svc.store.conn, .{
+        .turn_id = task.turn_id,
+        .state = mapped,
+        .summary = summary,
+        .approval_json = approval_json,
+        .remote_revision = remote_rev,
+        .clear_unreachable = true,
+        .now_ms = now_ms,
+    }) catch false;
+    if (changed) {
+        publishCompanionsChange(daemon, svc, task.companion_id);
+        if (mapped.shouldDeliver()) {
+            enqueueRemoteCrewPush(svc.store.conn, arena, local_runtime_id, task, mapped, summary, now_ms);
+        }
+    }
+    svc.mutex.unlock();
+    return changed;
+}
+
+fn applyRemoteTailJson(
+    daemon: *Daemon,
+    svc: *StoreService,
+    arena: std.mem.Allocator,
+    local_runtime_id: []const u8,
+    task: remote_hosts_store.RemoteTask,
+    raw_json: []const u8,
+    now_ms: i64,
+) bool {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, raw_json, .{}) catch return false;
+    const res = if (parsed == .object) parsed.object.get("result") else null;
+    if (res == null or res.? != .object) return false;
+    const obj = res.?.object;
+    const status_str = jsonString(obj.get("status") orelse .null) orelse return false;
+
+    var has_approval = false;
+    var approval_json: ?[]const u8 = null;
+    if (obj.get("pending_approval")) |pa| {
+        if (pa == .object) {
+            has_approval = true;
+            approval_json = std.json.Stringify.valueAlloc(arena, pa, .{}) catch null;
+        }
+    }
+    const err_msg = jsonString(obj.get("error_message") orelse .null) orelse "";
+    var summary: []const u8 = err_msg;
+    if (summary.len == 0) {
+        if (jsonString(obj.get("reply_text") orelse .null)) |rt| summary = rt;
+    }
+    if (summary.len == 0) {
+        // Extract last assistant message or delta text from tail events/messages.
+        if (obj.get("messages")) |msgs| {
+            if (msgs == .array) {
+                var i = msgs.array.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    const m = msgs.array.items[i];
+                    if (m != .object) continue;
+                    const role = jsonString(m.object.get("role") orelse .null) orelse "";
+                    if (std.mem.eql(u8, role, "assistant")) {
+                        const body = jsonString(m.object.get("body") orelse .null) orelse "";
+                        if (body.len > 0) {
+                            summary = body;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    const mapped = remote_hosts_store.mapRemoteStatus(status_str, has_approval, std.mem.eql(u8, status_str, "failed"), summary);
+
+    lockStoreService(svc);
+    const changed = remote_hosts_store.transitionTask(svc.store.conn, .{
+        .turn_id = task.turn_id,
+        .state = mapped,
+        .summary = summary,
+        .approval_json = approval_json,
+        .clear_unreachable = true,
+        .now_ms = now_ms,
+    }) catch false;
+    if (changed) {
+        publishCompanionsChange(daemon, svc, task.companion_id);
+        if (mapped.shouldDeliver()) {
+            enqueueRemoteCrewPush(svc.store.conn, arena, local_runtime_id, task, mapped, summary, now_ms);
+        }
+    }
+    svc.mutex.unlock();
+    return changed;
+}
+
+fn enqueueRemoteCrewPush(
+    conn: zqlite.Conn,
+    arena: std.mem.Allocator,
+    local_runtime_id: []const u8,
+    task: remote_hosts_store.RemoteTask,
+    state: remote_hosts_store.TaskState,
+    summary: []const u8,
+    now_ms: i64,
+) void {
+    var payload: push.Payload = .{
+        .runtime_id = local_runtime_id,
+        .workspace_id = task.parent_workspace_id,
+        .thread_id = task.parent_thread_id,
+        .turn_id = task.turn_id,
+        .kind = state.wireName(),
+        .title = if (task.title.len > 0) task.title else task.local_thread_id,
+        .snippet = summary,
+    };
+    companion_ops.decorateRemoteCrewPush(conn, arena, task.companion_id, task.host_label, &payload) catch |err| {
+        log.warn("remote crew push decoration failed: {s}", .{@errorName(err)});
+    };
+    var threaded = std.Io.Threaded.init_single_threaded;
+    push.enqueueAttention(conn, arena, threaded.io(), payload, now_ms) catch |err| {
+        log.warn("remote crew push enqueue failed: {s}", .{@errorName(err)});
+    };
+}
+
+fn localHostLabelAlloc(arena: std.mem.Allocator) []const u8 {
+    if (builtin.os.tag == .linux or builtin.os.tag == .macos) {
+        var host_buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
+        if (std.posix.gethostname(&host_buf)) |name| {
+            const trimmed = std.mem.trim(u8, name, " \t\r\n");
+            if (trimmed.len > 0) return arena.dupe(u8, trimmed) catch "local";
+        } else |_| {}
+    }
+    return "local";
+}
+
 fn isAnyOf(names: []const []const u8, method: []const u8) bool {
     for (names) |name| if (std.mem.eql(u8, method, name)) return true;
     return false;
@@ -16261,16 +18922,96 @@ fn dupeSender(allocator: std.mem.Allocator, sender: message_senders.Sender) !mes
     return .{ .kind = kind, .companion_id = companion_id, .name = try allocator.dupe(u8, sender.name) };
 }
 
+const RemoteTurnActor = struct {
+    device_id: []u8,
+    on_behalf_kind: []u8,
+    on_behalf_name: []u8,
+    origin_runtime_id: []u8,
+    origin_label: []u8,
+
+    fn deinit(self: RemoteTurnActor, allocator: std.mem.Allocator) void {
+        allocator.free(self.device_id);
+        allocator.free(self.on_behalf_kind);
+        allocator.free(self.on_behalf_name);
+        allocator.free(self.origin_runtime_id);
+        allocator.free(self.origin_label);
+    }
+};
+
+fn sanitizeBoundedActorText(arena: std.mem.Allocator, raw: ?[]const u8, max_len: usize) ![]const u8 {
+    const text = std.mem.trim(u8, raw orelse "", " \t\r\n");
+    if (text.len == 0) return "";
+    var out: std.ArrayList(u8) = .empty;
+    for (text) |byte| {
+        if (out.items.len >= max_len) break;
+        if (byte < 0x20 or byte == 0x7f) continue;
+        try out.append(arena, byte);
+    }
+    return out.items;
+}
+
 /// chat.turn.start: attaches the proven sender and the R7 `link` choice to
 /// a new turn. `link: true` with a proven caller makes the caller the parent.
+/// When the gateway stamped `_gateway_actor.device_id` (`access.actor.v1`),
+/// records the acting device and optional bounded display-only `on_behalf_of`.
 fn applyCallerToTurn(daemon: *Daemon, turn: *ChatTurn, params: std.json.Value) !void {
     if (params != .object) return;
     turn.link = jsonBool(params.object.get("link") orelse .null);
     var arena_state = std.heap.ArenaAllocator.init(daemon.allocator);
     defer arena_state.deinit();
-    const caller = try resolveCaller(daemon, arena_state.allocator(), params);
+    const arena = arena_state.allocator();
+    const caller = try resolveCaller(daemon, arena, params);
     if (caller.sender) |sender| {
         turn.user_sender = try dupeSender(daemon.allocator, sender);
+    }
+    // Destination attribution (`access.actor.v1`): trust only the gateway-stamped
+    // `_gateway_actor.device_id`; treat `on_behalf_of` as untrusted display text.
+    if (params.object.get("_gateway_actor")) |actor_val| {
+        if (actor_val == .object) {
+            const dev_id = try sanitizeBoundedActorText(arena, jsonString(actor_val.object.get("device_id") orelse .null), 128);
+            if (dev_id.len > 0) {
+                var ob_kind: []const u8 = "";
+                var ob_name: []const u8 = "";
+                var ob_rid: []const u8 = "";
+                var ob_label: []const u8 = "";
+                if (params.object.get("on_behalf_of")) |ob_val| {
+                    if (ob_val == .object) {
+                        ob_kind = try sanitizeBoundedActorText(arena, jsonString(ob_val.object.get("kind") orelse .null), 32);
+                        ob_name = try sanitizeBoundedActorText(arena, jsonString(ob_val.object.get("name") orelse .null), 64);
+                        ob_rid = try sanitizeBoundedActorText(arena, jsonString(ob_val.object.get("origin_runtime_id") orelse .null), 64);
+                        ob_label = try sanitizeBoundedActorText(arena, jsonString(ob_val.object.get("origin_label") orelse .null), 64);
+                    }
+                }
+                const owned_dev = try daemon.allocator.dupe(u8, dev_id);
+                errdefer daemon.allocator.free(owned_dev);
+                const owned_kind = try daemon.allocator.dupe(u8, ob_kind);
+                errdefer daemon.allocator.free(owned_kind);
+                const owned_name = try daemon.allocator.dupe(u8, ob_name);
+                errdefer daemon.allocator.free(owned_name);
+                const owned_rid = try daemon.allocator.dupe(u8, ob_rid);
+                errdefer daemon.allocator.free(owned_rid);
+                const owned_label = try daemon.allocator.dupe(u8, ob_label);
+                errdefer daemon.allocator.free(owned_label);
+                turn.remote_actor = .{
+                    .device_id = owned_dev,
+                    .on_behalf_kind = owned_kind,
+                    .on_behalf_name = owned_name,
+                    .origin_runtime_id = owned_rid,
+                    .origin_label = owned_label,
+                };
+                if (turn.user_sender == null and ob_name.len > 0) {
+                    const display_name = if (ob_label.len > 0)
+                        try std.fmt.allocPrint(arena, "{s} on {s}", .{ ob_name, ob_label })
+                    else
+                        ob_name;
+                    turn.user_sender = try dupeSender(daemon.allocator, .{
+                        .kind = "remote_companion",
+                        .companion_id = "",
+                        .name = display_name,
+                    });
+                }
+            }
+        }
     }
     if (turn.link == true) {
         if (caller.thread_id) |caller_thread| {
@@ -16351,6 +19092,36 @@ fn recordSteerReply(daemon: *Daemon, reply: message_replies.ReplyTo, workspace_i
         log.warn("steer reply not recorded turn_id={s}: {s}", .{ turn_id, @errorName(err) });
 }
 
+/// Records which paired device sent an accepted steer (gateway-stamped
+/// `_gateway_actor.device_id`, `access.actor.v1`), like turn starts, so
+/// `device.client_info.get` can name the phone behind the latest message.
+fn recordSteerOrigin(daemon: *Daemon, params: std.json.Value, workspace_id: []const u8, thread_id: []const u8, turn_id: []const u8, steer_id: []const u8) void {
+    if (params != .object) return;
+    const actor = params.object.get("_gateway_actor") orelse return;
+    if (actor != .object) return;
+    const device_id = jsonString(actor.object.get("device_id") orelse .null) orelse return;
+    if (device_id.len == 0 or device_id.len > 128) return;
+    lockDaemon(daemon);
+    const service = daemon.store_service;
+    if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    daemon.mutex.unlock();
+    const svc = service orelse return;
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+    const message_id = steerMessageIdAlloc(daemon.allocator, turn_id, steer_id) catch return;
+    defer daemon.allocator.free(message_id);
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    remote_hosts_store.recordRemoteMessageActor(svc.store.conn, .{
+        .message_id = message_id,
+        .workspace_id = workspace_id,
+        .thread_id = thread_id,
+        .turn_id = turn_id,
+        .device_id = device_id,
+        .created_at_ms = nowMs(),
+    }) catch |err|
+        log.warn("steer origin not recorded turn_id={s}: {s}", .{ turn_id, @errorName(err) });
+}
+
 /// Puts a companion's effort and speed on its thread, as the chat composer's
 /// selection would, when `thread_id` is a companion's current thread. Caller
 /// holds the store mutex. Returns the store revision when it changed.
@@ -16420,7 +19191,7 @@ fn companionOpsResponse(daemon: *Daemon, id_value: std.json.Value, method: []con
     const io = threaded.io();
     const now = nowMs();
     const stamp = companion_ops.localStamp(.local, now);
-    const view: companion_ops.View = .{ .day = &stamp.day, .approvals = companionPendingApprovals(daemon, arena) };
+    const view: companion_ops.View = .{ .day = &stamp.day, .approvals = companionPendingApprovals(daemon, arena), .now_ms = now };
     const object: std.json.ObjectMap = if (params == .object) params.object else .empty;
     const fail = struct {
         fn invalid(a: std.mem.Allocator, id: std.json.Value, message: []const u8) ![]u8 {
@@ -16575,7 +19346,9 @@ fn companionOpsResponse(daemon: *Daemon, id_value: std.json.Value, method: []con
                 const routines_freely = companions.optionalBool(object, "routines_freely") catch return try fail(allocator, id_value, "routines_freely must be a boolean");
                 break :blk companion_ops.setAutonomy(conn, arena, io, companion, str(object, "level"), routines_freely, reason, now);
             } else blk: {
-                const scope = str(object, "scope") orelse return try fail(allocator, id_value, "scope is required: all or selected");
+                const scope = str(object, "scope");
+                const host_access = str(object, "host_access");
+                if (scope == null and host_access == null) return try fail(allocator, id_value, "scope or host_access is required");
                 var ids: std.ArrayList([]const u8) = .empty;
                 if (object.get("workspace_ids")) |value| switch (value) {
                     .null => {},
@@ -16585,7 +19358,16 @@ fn companionOpsResponse(daemon: *Daemon, id_value: std.json.Value, method: []con
                     },
                     else => return try companionErrorResponse(allocator, id_value, error.InvalidScope),
                 };
-                break :blk companion_ops.setScope(conn, arena, io, companion, scope, ids.items, reason, now);
+                var host_ids: std.ArrayList([]const u8) = .empty;
+                if (object.get("host_runtime_ids")) |value| switch (value) {
+                    .null => {},
+                    .array => |array| for (array.items) |item| {
+                        if (item != .string or item.string.len == 0) return try companionErrorResponse(allocator, id_value, error.InvalidScope);
+                        try host_ids.append(arena, item.string);
+                    },
+                    else => return try companionErrorResponse(allocator, id_value, error.InvalidScope),
+                };
+                break :blk companion_ops.setScopeWithHosts(conn, arena, io, companion, scope, ids.items, host_access, host_ids.items, reason, now);
             }) catch |err| return try companionErrorResponse(allocator, id_value, err);
             _ = companions.touch(conn) catch {};
             publishCompanionsChange(daemon, svc, companion.id);
@@ -16613,6 +19395,16 @@ fn companionOpsResponse(daemon: *Daemon, id_value: std.json.Value, method: []con
         }
         // companion.access.request
         const workspace_id = str(object, "workspace_id") orelse return try fail(allocator, id_value, "workspace_id is required");
+        if (str(object, "runtime_id")) |rid| {
+            if (rid.len == 0) return try fail(allocator, id_value, "runtime_id cannot be empty");
+            if (remote_hosts_store.remoteWorkspaceAllowed(conn, companion.id, companion.scope, rid, workspace_id, false) catch false) {
+                return try okValueResponse(allocator, id_value, .{ .companion_id = companion.id, .request_id = "", .state = "already_allowed" });
+            }
+            const request_id = companion_ops.requestRemoteAccess(conn, arena, io, companion.id, rid, workspace_id, str(object, "reason") orelse "", null, now) catch |err| return try companionErrorResponse(allocator, id_value, err);
+            _ = companions.touch(conn) catch {};
+            publishCompanionsChange(daemon, svc, companion.id);
+            return try okValueResponse(allocator, id_value, .{ .companion_id = companion.id, .request_id = request_id, .state = "pending" });
+        }
         {
             var row = (conn.row("select 1 from workspaces where workspace_id=?", .{workspace_id}) catch
                 return try storeErrorResponse(allocator, id_value, error.StoreUnavailable)) orelse return try fail(allocator, id_value, "workspace not found");
@@ -16701,14 +19493,16 @@ fn companionOpsResponse(daemon: *Daemon, id_value: std.json.Value, method: []con
         };
         var opened: ?std.json.Value = null;
         var open_error: ?std.json.Value = null;
-        if (resolution.open_params_json) |raw| run: {
-            const open_params = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch break :run;
-            const response = try daemon.chatSubagentOpenResponse(.{ .integer = 0 }, open_params);
-            defer allocator.free(response);
-            const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{ .allocate = .alloc_always }) catch break :run;
-            if (parsed != .object) break :run;
-            opened = parsed.object.get("result");
-            open_error = parsed.object.get("error");
+        if (resolution.runtime_id == null) {
+            if (resolution.open_params_json) |raw| run: {
+                const open_params = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch break :run;
+                const response = try daemon.chatSubagentOpenResponse(.{ .integer = 0 }, open_params);
+                defer allocator.free(response);
+                const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{ .allocate = .alloc_always }) catch break :run;
+                if (parsed != .object) break :run;
+                opened = parsed.object.get("result");
+                open_error = parsed.object.get("error");
+            }
         }
         return try okValueResponseOmitNull(allocator, id_value, .{
             .revision = revision,
@@ -16784,6 +19578,7 @@ fn companionForSchedule(arena: std.mem.Allocator, conn: zqlite.Conn, schedule: s
 fn isCompanionMethod(method: []const u8) bool {
     if (isCompanionOpsMethod(method)) return true;
     if (isCompanionRulesMethod(method)) return true;
+    if (isCompanionDecisionsMethod(method)) return true;
     if (isAnyOf(&companion_changes.READ_METHODS, method)) return true;
     for ([_][]const u8{ companions.METHOD_LIST, companions.METHOD_CREATE, companions.METHOD_UPDATE, companions.METHOD_DELETE, companions.METHOD_SET_ACTIVE, companions.METHOD_NEW_CONVERSATION }) |name| {
         if (std.mem.eql(u8, method, name)) return true;
@@ -17240,6 +20035,237 @@ fn companionRulesResponse(daemon: *Daemon, id_value: std.json.Value, method: []c
     return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_UNKNOWN_METHOD, "unknown companion method");
 }
 
+// ---- companion pending user decisions ------------------------------------------
+
+fn isCompanionDecisionsMethod(method: []const u8) bool {
+    return isAnyOf(&companion_decisions.READ_METHODS, method) or isAnyOf(&companion_decisions.MUTATING_METHODS, method);
+}
+
+fn companionDecisionsErrorResponse(allocator: std.mem.Allocator, id_value: std.json.Value, err: anyerror) ![]u8 {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    const message: []const u8 = switch (err) {
+        error.InvalidParams => "invalid params for pending decision operation",
+        error.NotFound => "pending decision or companion not found",
+        error.NotCompanionThread => "caller_token did not verify to a companion's thread",
+        error.TooManyDecisions => "a companion has at most 40 open pending decisions; resolve or dismiss one first",
+        error.DecisionClosed => "this pending decision is already closed",
+        else => return try companionErrorResponse(allocator, id_value, err),
+    };
+    return try errorResponseAlloc(allocator, id_value, companion_decisions.errorCode(err).?, message);
+}
+
+fn localMinuteOfDay(now_ms: i64) ?u16 {
+    const local = schedules.toLocal(.local, @divFloor(now_ms, std.time.ms_per_s)) orelse return null;
+    return @as(u16, local.hour) * 60 + @as(u16, local.minute);
+}
+
+fn companionDecisionsResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u8, params: std.json.Value) ![]u8 {
+    const allocator = daemon.allocator;
+    const mutating = isAnyOf(&companion_decisions.MUTATING_METHODS, method);
+    lockDaemon(daemon);
+    const service = daemon.store_service;
+    if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    const accepting = daemon.accepting_mutations;
+    daemon.mutex.unlock();
+    const svc = service orelse return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_STORE_UNAVAILABLE, "store is unavailable");
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+    if (mutating and !accepting) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_STATE, "daemon is preparing shutdown and is not accepting mutations");
+    if (params != .object) return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "params must be an object");
+    const object = params.object;
+    const str = struct {
+        fn get(o: std.json.ObjectMap, name: []const u8) ?[]const u8 {
+            const value = companions.optionalString(o, name) catch return null;
+            return if (value) |text| (if (text.len == 0) null else text) else null;
+        }
+    }.get;
+    const intOpt = struct {
+        fn get(o: std.json.ObjectMap, name: []const u8) ?i64 {
+            const value = o.get(name) orelse return null;
+            return if (value == .integer) value.integer else null;
+        }
+    }.get;
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const now = nowMs();
+
+    // `companion.decision.resolve` may route a continuation prompt after releasing `svc.mutex`.
+    if (std.mem.eql(u8, method, companion_decisions.METHOD_RESOLVE)) {
+        const decision_id = str(object, "id") orelse str(object, "decision_id") orelse return try companionDecisionsErrorResponse(allocator, id_value, error.InvalidParams);
+        const answer = str(object, "answer") orelse return try companionDecisionsErrorResponse(allocator, id_value, error.InvalidParams);
+        const route_to_target = (companions.optionalBool(object, "route_to_target") catch null) orelse true;
+        const user_scope = str(object, "user_scope");
+
+        const resolved_step = blk: {
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            const conn = svc.store.conn;
+            const actor = companion_rules.resolveActor(conn, arena, object) catch |err| return try companionDecisionsErrorResponse(allocator, id_value, err);
+            const companion = actor.companion;
+            const default_source: ?[]const u8 = if (actor.by_companion and str(object, "source_message_id") == null)
+                companion_rules.latestUserMessageId(conn, arena, companion.thread_id) catch null
+            else
+                null;
+            const res = companion_decisions.resolveDecision(conn, arena, companion.id, decision_id, .{
+                .user_scope = user_scope,
+                .answer = answer,
+                .source_message_id = str(object, "source_message_id") orelse default_source,
+                .route_to_target = route_to_target,
+            }, now) catch |err| return try companionDecisionsErrorResponse(allocator, id_value, err);
+            if (!res.already_resolved) {
+                _ = companions.touch(conn) catch {};
+                publishCompanionsChange(daemon, svc, companion.id);
+                writeCompanionActivity(daemon, companion.id, .{
+                    .ts_ms = now,
+                    .kind = .decision,
+                    .summary = try std.fmt.allocPrint(arena, "Resolved decision: {s}", .{res.decision.title}),
+                    .workspace_id = res.decision.workspace_id,
+                    .thread_id = res.decision.thread_id orelse companion.thread_id,
+                    .outcome = "resolved",
+                });
+            }
+            break :blk .{ .companion = companion, .res = res };
+        };
+
+        var final_decision = resolved_step.res.decision;
+        var continuation_dispatched = final_decision.continuation_dispatched_at_ms != null;
+        var continuation_outcome: ?[]const u8 = if (continuation_dispatched) "already_started" else null;
+        if (resolved_step.res.should_dispatch_continuation) {
+            const dispatched = dispatchDecisionContinuationOne(daemon, arena, svc, final_decision);
+            final_decision = dispatched.decision;
+            continuation_dispatched = dispatched.dispatched;
+            continuation_outcome = @tagName(dispatched.outcome);
+        }
+        return try okValueResponseOmitNull(allocator, id_value, .{
+            .decision = final_decision,
+            .already_resolved = resolved_step.res.already_resolved,
+            .continuation_dispatched = continuation_dispatched,
+            .continuation_outcome = continuation_outcome,
+        });
+    }
+
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    const conn = svc.store.conn;
+    const actor = companion_rules.resolveActor(conn, arena, object) catch |err| return try companionDecisionsErrorResponse(allocator, id_value, err);
+    const companion = actor.companion;
+    const default_source: ?[]const u8 = if (actor.by_companion and str(object, "source_message_id") == null)
+        companion_rules.latestUserMessageId(conn, arena, companion.thread_id) catch null
+    else
+        null;
+
+    if (std.mem.eql(u8, method, companion_decisions.METHOD_LIST)) {
+        const include_resolved = (companions.optionalBool(object, "include_resolved") catch null) orelse false;
+        const include_snoozed = (companions.optionalBool(object, "include_snoozed") catch null) orelse true;
+        const items = companion_decisions.listDecisions(conn, arena, companion.id, .{
+            .user_scope = str(object, "user_scope") orelse companion_decisions.DEFAULT_USER_SCOPE,
+            .workspace_id = str(object, "workspace_id"),
+            .thread_id = str(object, "thread_id"),
+            .include_resolved = include_resolved,
+            .include_snoozed = include_snoozed,
+            .now_ms = now,
+        }) catch |err| return try companionDecisionsErrorResponse(allocator, id_value, err);
+        return try okValueResponseOmitNull(allocator, id_value, .{ .decisions = items });
+    }
+    if (std.mem.eql(u8, method, companion_decisions.METHOD_SETTINGS_GET)) {
+        const settings = companion_decisions.getSettings(conn, arena, companion.id, str(object, "user_scope")) catch |err| return try companionDecisionsErrorResponse(allocator, id_value, err);
+        return try okValueResponseOmitNull(allocator, id_value, .{ .settings = settings });
+    }
+    if (std.mem.eql(u8, method, companion_decisions.METHOD_SETTINGS_SET)) {
+        const updated = companion_decisions.setSettings(conn, arena, companion.id, str(object, "user_scope"), .{
+            .reminders_enabled = companions.optionalBool(object, "reminders_enabled") catch return try companionDecisionsErrorResponse(allocator, id_value, error.InvalidParams),
+            .push_reminders_enabled = companions.optionalBool(object, "push_reminders_enabled") catch return try companionDecisionsErrorResponse(allocator, id_value, error.InvalidParams),
+            .quiet_hours_enabled = companions.optionalBool(object, "quiet_hours_enabled") catch return try companionDecisionsErrorResponse(allocator, id_value, error.InvalidParams),
+            .quiet_start_min = intOpt(object, "quiet_start_min"),
+            .quiet_end_min = intOpt(object, "quiet_end_min"),
+            .min_reminder_interval_ms = intOpt(object, "min_reminder_interval_ms"),
+            .min_intervening_turns = intOpt(object, "min_intervening_turns"),
+        }, now) catch |err| return try companionDecisionsErrorResponse(allocator, id_value, err);
+        _ = companions.touch(conn) catch {};
+        publishCompanionsChange(daemon, svc, companion.id);
+        return try okValueResponseOmitNull(allocator, id_value, .{ .settings = updated });
+    }
+    if (std.mem.eql(u8, method, companion_decisions.METHOD_CREATE)) {
+        const blocking = (companions.optionalBool(object, "blocking") catch null) orelse false;
+        const created = companion_decisions.createDecision(conn, arena, companion.id, .{
+            .user_scope = str(object, "user_scope"),
+            .title = str(object, "title") orelse return try companionDecisionsErrorResponse(allocator, id_value, error.InvalidParams),
+            .question = str(object, "question") orelse return try companionDecisionsErrorResponse(allocator, id_value, error.InvalidParams),
+            .waiting_on = str(object, "waiting_on") orelse "",
+            .relevance = str(object, "relevance") orelse "",
+            .topic_key = str(object, "topic_key") orelse "",
+            .origin_kind = str(object, "origin_kind") orelse "companion",
+            .runtime_id = str(object, "runtime_id"),
+            .workspace_id = str(object, "workspace_id"),
+            .thread_id = str(object, "thread_id"),
+            .turn_id = str(object, "turn_id"),
+            .source_message_id = str(object, "source_message_id") orelse default_source,
+            .blocking = blocking,
+        }, now) catch |err| return try companionDecisionsErrorResponse(allocator, id_value, err);
+        _ = companions.touch(conn) catch {};
+        publishCompanionsChange(daemon, svc, companion.id);
+        if (created.created) {
+            writeCompanionActivity(daemon, companion.id, .{
+                .ts_ms = now,
+                .kind = .decision,
+                .summary = try std.fmt.allocPrint(arena, "Recorded decision: {s}", .{created.decision.title}),
+                .workspace_id = created.decision.workspace_id,
+                .thread_id = created.decision.thread_id orelse companion.thread_id,
+                .outcome = "open",
+            });
+            // Blocking decisions enqueue a sealed push alert when reminders & push are enabled and outside quiet hours.
+            if (created.decision.blocking) {
+                const settings = companion_decisions.getSettings(conn, arena, companion.id, str(object, "user_scope")) catch companion_decisions.Settings{ .companion_id = companion.id };
+                if (settings.reminders_enabled and settings.push_reminders_enabled and !settings.inQuietHours(localMinuteOfDay(now))) {
+                    var threaded: std.Io.Threaded = .init(allocator, .{});
+                    defer threaded.deinit();
+                    const runtime_id = daemon.runtime_id;
+                    enqueueAttentionPush(conn, arena, threaded.io(), .{
+                        .runtime_id = runtime_id,
+                        .workspace_id = created.decision.workspace_id orelse companions.HOME_WORKSPACE_ID,
+                        .thread_id = created.decision.thread_id orelse companion.thread_id,
+                        .turn_id = created.decision.id,
+                        .kind = "input_needed",
+                        .title = created.decision.title,
+                        .snippet = created.decision.question,
+                    }, now) catch |err| log.warn("decision push enqueue failed: {s}", .{@errorName(err)});
+                }
+            }
+        }
+        return try okValueResponseOmitNull(allocator, id_value, .{ .decision = created.decision, .created = created.created });
+    }
+    if (std.mem.eql(u8, method, companion_decisions.METHOD_UPDATE)) {
+        const decision_id = str(object, "id") orelse str(object, "decision_id") orelse return try companionDecisionsErrorResponse(allocator, id_value, error.InvalidParams);
+        const action = str(object, "action") orelse return try companionDecisionsErrorResponse(allocator, id_value, error.InvalidParams);
+        const updated = companion_decisions.updateDecision(conn, arena, companion.id, decision_id, .{
+            .user_scope = str(object, "user_scope"),
+            .action = action,
+            .snooze_ms = intOpt(object, "snooze_ms"),
+            .snoozed_until_ms = intOpt(object, "snoozed_until_ms"),
+            .note = str(object, "note"),
+            .title = str(object, "title"),
+            .question = str(object, "question"),
+            .waiting_on = str(object, "waiting_on"),
+            .relevance = str(object, "relevance"),
+            .topic_key = str(object, "topic_key"),
+            .blocking = companions.optionalBool(object, "blocking") catch return try companionDecisionsErrorResponse(allocator, id_value, error.InvalidParams),
+        }, now) catch |err| return try companionDecisionsErrorResponse(allocator, id_value, err);
+        _ = companions.touch(conn) catch {};
+        publishCompanionsChange(daemon, svc, companion.id);
+        writeCompanionActivity(daemon, companion.id, .{
+            .ts_ms = now,
+            .kind = .decision,
+            .summary = try std.fmt.allocPrint(arena, "Decision {s}: {s}", .{ action, updated.title }),
+            .workspace_id = updated.workspace_id,
+            .thread_id = updated.thread_id orelse companion.thread_id,
+            .outcome = updated.status,
+        });
+        return try okValueResponseOmitNull(allocator, id_value, .{ .decision = updated });
+    }
+    return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_UNKNOWN_METHOD, "unknown companion decision method");
+}
+
 /// Runs `body(conn, arena, ctx)` under the store mutex with `in_flight`
 /// pinned; null when the store is unavailable or the check fails (a rule
 /// check never turns into a hard failure of the action).
@@ -17562,8 +20588,8 @@ fn schedulerThread(context: *SessionizerServerContext) void {
             } else |err| log.warn("scheduled tasks deferred: {s}", .{@errorName(err)});
             next_tick_ms = nowMs() + schedules.TICK_MS;
         }
-        // Queued agent prompts due now: newly queued or backing off.
-        if (queuedAgentPromptsDue(daemon)) dispatchParentDeliveries(daemon);
+        // Queued agent prompts or resolved-decision continuations due now: newly queued or backing off.
+        if (queuedAgentPromptsDue(daemon) or decisionContinuationsDue(daemon)) dispatchParentDeliveries(daemon);
         sleepMs(250);
     }
 }
@@ -18691,21 +21717,27 @@ fn companionNoteForTurnAlloc(daemon: *Daemon, allocator: std.mem.Allocator, turn
     daemon.mutex.unlock();
     const svc = service orelse return null;
     defer _ = svc.in_flight.fetchSub(1, .monotonic);
+    const has_paired_hosts = daemon.remote_hosts.hasAnyPairedProfileOnDisk();
     lockStoreService(svc);
     defer svc.mutex.unlock();
     // R9.2: the session-start block on a fresh provider session, else the
     // compact block (companion_prompt picks and records the tier).
+    const now = nowMs();
     const tiered = companion_prompt_tiers.noteForTurnAlloc(svc.store.conn, allocator, daemon.pref_path, turn.workspace_id, turn.local_thread_id, .{
         .session_id = turn.request.provider_thread_id orelse "",
         .provider = @tagName(turn.request.provider),
-        .now_ms = nowMs(),
+        .now_ms = now,
+        .has_paired_hosts = has_paired_hosts,
+        .incoming_prompt = turn.request.prompt,
+        .turn_id = turn.turn_id,
+        .local_minute_of_day = localMinuteOfDay(now),
     }) catch |err| {
         log.warn("companion persona lookup failed: {s}", .{@errorName(err)});
         return null;
     };
     var note: ?[]u8 = if (tiered) |value| value.text else null;
     if (note != null) {
-        const summary = if (std.mem.startsWith(u8, turn.turn_id, "child-event:"))
+        const summary = if (std.mem.startsWith(u8, turn.turn_id, "child-event:") or std.mem.startsWith(u8, turn.turn_id, "remote-child-event:"))
             "Woke for a crew report"
         else if (std.mem.startsWith(u8, turn.turn_id, "ask:"))
             "Asked from another chat"
@@ -24538,7 +27570,633 @@ fn dispatchParentDeliveriesOnce(daemon: *Daemon) !void {
             },
         }
     }
+    // Remote child deliveries: consumed through the exact same `deliverThreadPrompt`
+    // delivery path as local children (durable outbox, stable event ids, steer or
+    // new turn, explicit stop disables continuations).
+    const RemoteDelivery = struct {
+        task: []const u8,
+        link: []const u8,
+        revision: i64,
+        workspace: []const u8,
+        parent: []const u8,
+        child_workspace: []const u8,
+        child: []const u8,
+        runtime_id: []const u8,
+        host_label: []const u8,
+        title: []const u8,
+        status: []const u8,
+        summary: []const u8,
+        approval_json: ?[]const u8,
+    };
+    var remote_pending: std.ArrayList(RemoteDelivery) = .empty;
+    {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        var rrows = try svc.store.conn.rows(
+            \\select d.task_id, d.link_id, d.revision, l.parent_workspace_id, l.parent_thread_id,
+            \\ d.workspace_id, d.local_thread_id, d.runtime_id, d.host_label, d.title, d.status, d.summary, d.approval_json
+            \\from remote_deliveries d join remote_links l on l.link_id=d.link_id
+            \\where d.delivered=0 and l.delivery_enabled=1 order by d.rowid
+        , .{});
+        defer rrows.deinit();
+        while (rrows.next()) |row| try remote_pending.append(arena, .{
+            .task = try arena.dupe(u8, row.text(0)),
+            .link = try arena.dupe(u8, row.text(1)),
+            .revision = row.int(2),
+            .workspace = try arena.dupe(u8, row.text(3)),
+            .parent = try arena.dupe(u8, row.text(4)),
+            .child_workspace = try arena.dupe(u8, row.text(5)),
+            .child = try arena.dupe(u8, row.text(6)),
+            .runtime_id = try arena.dupe(u8, row.text(7)),
+            .host_label = try arena.dupe(u8, row.text(8)),
+            .title = try arena.dupe(u8, row.text(9)),
+            .status = try arena.dupe(u8, row.text(10)),
+            .summary = try arena.dupe(u8, row.text(11)),
+            .approval_json = if (row.nullableText(12)) |v| try arena.dupe(u8, v) else null,
+        });
+        if (rrows.err) |err| return err;
+    }
+    var rhandled = try arena.alloc(bool, remote_pending.items.len);
+    @memset(rhandled, false);
+    for (remote_pending.items, 0..) |first, first_index| {
+        if (rhandled[first_index]) continue;
+        var rbatch: std.ArrayList(RemoteDelivery) = .empty;
+        for (remote_pending.items[first_index..], first_index..) |candidate, index| {
+            if (rhandled[index] or !std.mem.eql(u8, candidate.workspace, first.workspace) or !std.mem.eql(u8, candidate.parent, first.parent)) continue;
+            rhandled[index] = true;
+            if (rbatch.items.len == max_batched_child_deliveries) continue;
+            try rbatch.append(arena, candidate);
+        }
+        const identity = try std.fmt.allocPrint(arena, "remote-child-event:{s}:{s}:{d}", .{ first.task, first.parent, first.revision });
+        var prompt: std.Io.Writer.Allocating = .init(arena);
+        for (rbatch.items, 0..) |delivery, index| {
+            if (index != 0) try prompt.writer.writeAll("\n\n");
+            try prompt.writer.writeAll(try remote_hosts_store.formatRemoteDeliveryAlloc(
+                arena,
+                delivery.host_label,
+                delivery.runtime_id,
+                delivery.child_workspace,
+                delivery.child,
+                delivery.task,
+                delivery.title,
+                delivery.status,
+                delivery.summary,
+                delivery.approval_json,
+            ));
+        }
+        const active_children = blk: {
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            for (rbatch.items) |delivery| try svc.store.conn.exec("update remote_deliveries set parent_turn_id=? where task_id=? and link_id=? and revision=? and delivered=0", .{ identity, delivery.task, delivery.link, delivery.revision });
+            syncCompanionThreadPrefs(daemon, svc, first.workspace, first.parent);
+            break :blk try chat_links.activeChildCount(svc.store.conn, first.workspace, first.parent, identity);
+        };
+        const note = try orchestrationReplyNoteAlloc(arena, active_children);
+        switch (try deliverThreadPrompt(daemon, arena, svc, first.workspace, first.parent, identity, prompt.written(), note)) {
+            .deferred, .started => continue,
+            .already_started => {
+                lockStoreService(svc);
+                defer svc.mutex.unlock();
+                try svc.store.conn.exec("update remote_deliveries set delivered=1 where delivered=0 and parent_turn_id=?", .{identity});
+            },
+            .steered => |running_id| {
+                lockStoreService(svc);
+                defer svc.mutex.unlock();
+                for (rbatch.items) |delivery| try svc.store.conn.exec("update remote_deliveries set delivered=case when exists(select 1 from chat_turns where turn_id=? and status not in ('running','waiting_approval')) then 1 else 2 end,parent_turn_id=? where task_id=? and link_id=? and revision=?", .{ running_id, running_id, delivery.task, delivery.link, delivery.revision });
+            },
+        }
+    }
     try dispatchQueuedAgentPrompts(daemon, arena, svc);
+    dispatchDecisionContinuations(daemon, arena, svc);
+}
+
+const DecisionContinuationOutcome = enum { started, steered, already_started, deferred, failed };
+
+const DecisionContinuationDispatchResult = struct {
+    dispatched: bool,
+    outcome: DecisionContinuationOutcome,
+    decision: companion_decisions.Decision,
+};
+
+fn decisionContinuationsDue(daemon: *Daemon) bool {
+    lockDaemon(daemon);
+    const service = if (daemon.accepting_mutations) daemon.store_service else null;
+    if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    daemon.mutex.unlock();
+    const svc = service orelse return false;
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    return companion_decisions.hasPendingContinuationsDue(svc.store.conn, nowMs()) catch false;
+}
+
+pub fn dispatchDecisionContinuationsForTest(daemon: *Daemon) void {
+    dispatchParentDeliveries(daemon);
+}
+
+fn dispatchDecisionContinuations(daemon: *Daemon, arena: std.mem.Allocator, svc: *StoreService) void {
+    const due = blk: {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        break :blk companion_decisions.listPendingContinuations(svc.store.conn, arena, nowMs(), 32) catch |err| {
+            log.warn("decision continuation scan failed: {s}", .{@errorName(err)});
+            return;
+        };
+    };
+    for (due) |decision| {
+        _ = dispatchDecisionContinuationOne(daemon, arena, svc, decision);
+    }
+}
+
+/// Delivers a single resolved decision's continuation to its local or remote
+/// waiting crew thread with durable outbox recovery and idempotent retry.
+/// Serialized by `daemon.decision_delivery_mutex` (taken outside `daemon.mutex`
+/// and `svc.mutex`) so concurrent resolve RPCs and startup/tick retries never
+/// double-resume a waiting thread.
+fn dispatchDecisionContinuationOne(
+    daemon: *Daemon,
+    arena: std.mem.Allocator,
+    svc: *StoreService,
+    initial: companion_decisions.Decision,
+) DecisionContinuationDispatchResult {
+    daemon.decision_delivery_mutex.lock();
+    defer daemon.decision_delivery_mutex.unlock();
+
+    const now = nowMs();
+    const decision = blk: {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        break :blk (companion_decisions.findDecision(svc.store.conn, arena, initial.companion_id, initial.user_scope, initial.id) catch null) orelse initial;
+    };
+    if (!std.mem.eql(u8, decision.status, "resolved")) {
+        return .{ .dispatched = false, .outcome = .failed, .decision = decision };
+    }
+    if (decision.continuation_dispatched_at_ms != null or std.mem.eql(u8, decision.continuation_state, "dispatched")) {
+        return .{ .dispatched = true, .outcome = .already_started, .decision = decision };
+    }
+    if (!std.mem.eql(u8, decision.continuation_state, "pending")) {
+        return .{ .dispatched = false, .outcome = .failed, .decision = decision };
+    }
+    const target_ws = decision.workspace_id orelse return .{ .dispatched = false, .outcome = .failed, .decision = decision };
+    const target_thread = decision.thread_id orelse return .{ .dispatched = false, .outcome = .failed, .decision = decision };
+    const identity = decision.continuation_key orelse (std.fmt.allocPrint(arena, "decision:{s}", .{decision.id}) catch return .{ .dispatched = false, .outcome = .deferred, .decision = decision });
+    const routed_prompt = companion_decisions.formatContinuationPromptAlloc(arena, decision) catch return .{ .dispatched = false, .outcome = .deferred, .decision = decision };
+
+    if (decision.runtime_id) |host_runtime_id| {
+        return dispatchRemoteDecisionContinuationLocked(daemon, arena, svc, decision, host_runtime_id, target_ws, target_thread, identity, routed_prompt, now);
+    }
+
+    // Local continuation: verify durable turn/steer idempotency first so a crash
+    // after turn/steer commit and before marking `dispatched` never double-resumes.
+    const already_persisted = blk: {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        if (svc.store.conn.row("select 1 from chat_turns where turn_id=?", .{identity}) catch null) |row_val| {
+            var row = row_val;
+            row.deinit();
+            break :blk true;
+        }
+        const steer_pattern = std.fmt.allocPrint(arena, "%:steer:{s}", .{identity}) catch break :blk false;
+        if (svc.store.conn.row(
+            "select 1 from messages m join threads t on t.id = m.thread_id join workspaces w on w.id = t.workspace_id where w.workspace_id=? and t.local_thread_id=? and m.message_id like ? limit 1",
+            .{ target_ws, target_thread, steer_pattern },
+        ) catch null) |row_val| {
+            var row = row_val;
+            row.deinit();
+            break :blk true;
+        }
+        break :blk false;
+    };
+    if (already_persisted) {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        _ = companion_decisions.markContinuationDispatched(svc.store.conn, decision.companion_id, decision.user_scope, decision.id, identity, now) catch {};
+        publishCompanionsChange(daemon, svc, decision.companion_id);
+        const refreshed = (companion_decisions.findDecision(svc.store.conn, arena, decision.companion_id, decision.user_scope, decision.id) catch null) orelse decision;
+        return .{ .dispatched = true, .outcome = .already_started, .decision = refreshed };
+    }
+
+    var permanent = false;
+    var refusal: ?[]const u8 = null;
+    const delivery = deliverThreadPromptWithOptions(daemon, arena, svc, target_ws, target_thread, identity, routed_prompt, null, .{
+        .permanent = &permanent,
+        .refusal = &refusal,
+    }) catch |err| blk: {
+        log.warn("decision continuation delivery deferred id={s}: {s}", .{ decision.id, @errorName(err) });
+        refusal = @errorName(err);
+        break :blk ThreadPromptDelivery.deferred;
+    };
+
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    switch (delivery) {
+        .started, .already_started, .steered => {
+            const dispatched_turn: []const u8 = switch (delivery) {
+                .steered => |tid| tid,
+                .started, .already_started => identity,
+                .deferred => unreachable,
+            };
+            _ = companion_decisions.markContinuationDispatched(svc.store.conn, decision.companion_id, decision.user_scope, decision.id, dispatched_turn, now) catch {};
+            publishCompanionsChange(daemon, svc, decision.companion_id);
+            const refreshed = (companion_decisions.findDecision(svc.store.conn, arena, decision.companion_id, decision.user_scope, decision.id) catch null) orelse decision;
+            const out: DecisionContinuationOutcome = switch (delivery) {
+                .started => .started,
+                .steered => .steered,
+                .already_started => .already_started,
+                .deferred => unreachable,
+            };
+            return .{ .dispatched = true, .outcome = out, .decision = refreshed };
+        },
+        .deferred => {
+            const reason = refusal orelse "target thread busy or unavailable";
+            if (permanent) {
+                _ = companion_decisions.markContinuationFailed(svc.store.conn, decision.companion_id, decision.user_scope, decision.id, reason, now) catch {};
+                publishCompanionsChange(daemon, svc, decision.companion_id);
+                const refreshed = (companion_decisions.findDecision(svc.store.conn, arena, decision.companion_id, decision.user_scope, decision.id) catch null) orelse decision;
+                return .{ .dispatched = false, .outcome = .failed, .decision = refreshed };
+            }
+            const still_pending = companion_decisions.scheduleContinuationRetry(svc.store.conn, decision.companion_id, decision.user_scope, decision.id, reason, now) catch false;
+            publishCompanionsChange(daemon, svc, decision.companion_id);
+            const refreshed = (companion_decisions.findDecision(svc.store.conn, arena, decision.companion_id, decision.user_scope, decision.id) catch null) orelse decision;
+            return .{ .dispatched = false, .outcome = if (still_pending) .deferred else .failed, .decision = refreshed };
+        },
+    }
+}
+
+/// Remote crew continuation dispatcher (caller holds `daemon.decision_delivery_mutex`).
+/// Uses the deterministic `identity` (`decision:<id>`) as the remote `turn_id` and
+/// persists a `remote_tasks` row in `sending` state BEFORE calling the remote host
+/// so transport failures or daemon crashes reconcile via `chat.turn.tail(turn_id)`
+/// before retrying — guaranteeing delivery after outage/crash with zero duplicate resumes.
+fn dispatchRemoteDecisionContinuationLocked(
+    daemon: *Daemon,
+    arena: std.mem.Allocator,
+    svc: *StoreService,
+    decision: companion_decisions.Decision,
+    host_runtime_id: []const u8,
+    target_ws: []const u8,
+    target_thread: []const u8,
+    identity: []const u8,
+    routed_prompt: []const u8,
+    now: i64,
+) DecisionContinuationDispatchResult {
+    const allocator = daemon.allocator;
+    const local_runtime_id = blk: {
+        lockDaemon(daemon);
+        defer daemon.mutex.unlock();
+        break :blk arena.dupe(u8, daemon.runtime_id) catch return .{ .dispatched = false, .outcome = .deferred, .decision = decision };
+    };
+
+    // Helper closures via local struct for concise status transitions.
+    const finish = struct {
+        fn dispatched(
+            d: *Daemon,
+            a: std.mem.Allocator,
+            s: *StoreService,
+            dec: companion_decisions.Decision,
+            turn_id: []const u8,
+            outcome: DecisionContinuationOutcome,
+            ts: i64,
+        ) DecisionContinuationDispatchResult {
+            lockStoreService(s);
+            defer s.mutex.unlock();
+            _ = companion_decisions.markContinuationDispatched(s.store.conn, dec.companion_id, dec.user_scope, dec.id, turn_id, ts) catch {};
+            publishCompanionsChange(d, s, dec.companion_id);
+            const refreshed = (companion_decisions.findDecision(s.store.conn, a, dec.companion_id, dec.user_scope, dec.id) catch null) orelse dec;
+            return .{ .dispatched = true, .outcome = outcome, .decision = refreshed };
+        }
+        fn retry(
+            d: *Daemon,
+            a: std.mem.Allocator,
+            s: *StoreService,
+            dec: companion_decisions.Decision,
+            reason: []const u8,
+            ts: i64,
+        ) DecisionContinuationDispatchResult {
+            lockStoreService(s);
+            defer s.mutex.unlock();
+            const still_pending = companion_decisions.scheduleContinuationRetry(s.store.conn, dec.companion_id, dec.user_scope, dec.id, reason, ts) catch false;
+            publishCompanionsChange(d, s, dec.companion_id);
+            const refreshed = (companion_decisions.findDecision(s.store.conn, a, dec.companion_id, dec.user_scope, dec.id) catch null) orelse dec;
+            return .{ .dispatched = false, .outcome = if (still_pending) .deferred else .failed, .decision = refreshed };
+        }
+        fn failed(
+            d: *Daemon,
+            a: std.mem.Allocator,
+            s: *StoreService,
+            dec: companion_decisions.Decision,
+            reason: []const u8,
+            ts: i64,
+        ) DecisionContinuationDispatchResult {
+            lockStoreService(s);
+            defer s.mutex.unlock();
+            _ = companion_decisions.markContinuationFailed(s.store.conn, dec.companion_id, dec.user_scope, dec.id, reason, ts) catch {};
+            publishCompanionsChange(d, s, dec.companion_id);
+            const refreshed = (companion_decisions.findDecision(s.store.conn, a, dec.companion_id, dec.user_scope, dec.id) catch null) orelse dec;
+            return .{ .dispatched = false, .outcome = .failed, .decision = refreshed };
+        }
+    };
+
+    // Step 1: Check existing remote_tasks row keyed by deterministic `identity`.
+    const existing_task = blk: {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        break :blk remote_hosts_store.findRemoteTask(svc.store.conn, arena, identity) catch null;
+    };
+    if (existing_task) |task| {
+        if (!std.mem.eql(u8, task.state, "sending")) {
+            if (std.mem.eql(u8, task.state, "failed") or std.mem.eql(u8, task.state, "access_revoked") or std.mem.eql(u8, task.state, "lost")) {
+                const msg = if (task.summary.len > 0) task.summary else task.state;
+                return finish.failed(daemon, arena, svc, decision, msg, now);
+            }
+            return finish.dispatched(daemon, arena, svc, decision, identity, .already_started, now);
+        }
+        // Prior attempt wrote `sending` and crashed or hit an unknown-outcome failure:
+        // reconcile via `chat.turn.tail(turn_id)` on B before deciding to resend.
+        const rec = reconcileSendingRemoteTask(daemon, svc, arena, local_runtime_id, task, now);
+        switch (rec) {
+            .host_revoked => {
+                daemon.remote_hosts.markHostRevoked(task.profile_id);
+                lockStoreService(svc);
+                _ = remote_hosts_store.failOpenTasksForHost(svc.store.conn, arena, task.runtime_id, null, .access_revoked, "Host access was revoked", now) catch 0;
+                svc.mutex.unlock();
+                return finish.failed(daemon, arena, svc, decision, "Host access was revoked", now);
+            },
+            .host_lost => {
+                lockStoreService(svc);
+                _ = remote_hosts_store.failOpenTasksForHost(svc.store.conn, arena, task.runtime_id, null, .lost, "Remote host state was recreated", now) catch 0;
+                svc.mutex.unlock();
+                return finish.failed(daemon, arena, svc, decision, "Remote host state was recreated", now);
+            },
+            .host_offline => {
+                markRemoteTasksActive(daemon);
+                return finish.retry(daemon, arena, svc, decision, "remote host offline while reconciling continuation", now);
+            },
+            .changed, .unchanged => {
+                const refreshed_task = blk: {
+                    lockStoreService(svc);
+                    defer svc.mutex.unlock();
+                    break :blk remote_hosts_store.findRemoteTask(svc.store.conn, arena, identity) catch null;
+                };
+                if (refreshed_task) |rt| {
+                    if (!std.mem.eql(u8, rt.state, "sending")) {
+                        if (std.mem.eql(u8, rt.state, "failed") or std.mem.eql(u8, rt.state, "access_revoked") or std.mem.eql(u8, rt.state, "lost")) {
+                            const msg = if (rt.summary.len > 0) rt.summary else rt.state;
+                            return finish.failed(daemon, arena, svc, decision, msg, now);
+                        }
+                        markRemoteTasksActive(daemon);
+                        return finish.dispatched(daemon, arena, svc, decision, identity, .started, now);
+                    }
+                }
+                markRemoteTasksActive(daemon);
+                return finish.retry(daemon, arena, svc, decision, "remote continuation still reconciling", now);
+            },
+        }
+    }
+
+    // Step 2: Validate remote host availability, companion policy, and scope.
+    if (!daemon.remote_hosts.isEnabled()) {
+        return finish.failed(daemon, arena, svc, decision, "remote_hosts_disabled", now);
+    }
+
+    const companion_info = blk: {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        const cmp = (companions.find(svc.store.conn, arena, decision.companion_id) catch null) orelse break :blk null;
+        const policy = remote_hosts_store.loadHostAccess(svc.store.conn, arena, cmp.id) catch remote_hosts_store.HostAccessPolicy{};
+        const ws_allowed = remote_hosts_store.remoteWorkspaceAllowed(svc.store.conn, cmp.id, cmp.scope, host_runtime_id, target_ws, false) catch false;
+        break :blk .{ .companion = cmp, .policy = policy, .ws_allowed = ws_allowed };
+    } orelse return finish.failed(daemon, arena, svc, decision, "companion not found", now);
+
+    const companion = companion_info.companion;
+    if (companion_info.policy.mode == .none or !companion_info.policy.allowsHost(host_runtime_id)) {
+        return finish.failed(daemon, arena, svc, decision, "companion restricted from remote host", now);
+    }
+    if (!companion_info.ws_allowed) {
+        return finish.failed(daemon, arena, svc, decision, "remote workspace not allowed for companion", now);
+    }
+
+    const paired = daemon.remote_hosts.listPairedHostsAlloc(arena, false) catch |err| {
+        return finish.retry(daemon, arena, svc, decision, @errorName(err), now);
+    };
+    var resolved = switch (remote_hosts.resolveSelector(arena, paired, host_runtime_id) catch return finish.retry(daemon, arena, svc, decision, "remote host lookup failed", now)) {
+        .remote => |r| r,
+        .local => return finish.failed(daemon, arena, svc, decision, "remote runtime_id resolved to local host", now),
+        .err => |e| {
+            if (e.code == .unknown_host and decision.continuation_attempts < 2) {
+                return finish.retry(daemon, arena, svc, decision, e.message, now);
+            }
+            return finish.failed(daemon, arena, svc, decision, e.message, now);
+        },
+    };
+
+    if (remote_hosts.validateHostReady(arena, resolved) catch null) |err_info| {
+        if (err_info.code == .host_offline or err_info.code == .host_not_ready) {
+            return finish.retry(daemon, arena, svc, decision, err_info.message, now);
+        }
+        return finish.failed(daemon, arena, svc, decision, err_info.message, now);
+    }
+
+    if (resolved.access_known and (resolved.scope_mask & headless.access_protocol.scopeBit(.chat_write)) == 0) {
+        daemon.remote_hosts.refreshHostMeta(resolved.profile_id, host_runtime_id) catch {};
+        if (daemon.remote_hosts.listPairedHostsAlloc(arena, false)) |refreshed_list| {
+            if (remote_hosts.resolveSelector(arena, refreshed_list, host_runtime_id) catch null) |sel| {
+                if (sel == .remote) resolved = sel.remote;
+            }
+        } else |_| {}
+        if (resolved.access_revoked) return finish.failed(daemon, arena, svc, decision, "host access revoked", now);
+        if (resolved.access_known and (resolved.scope_mask & headless.access_protocol.scopeBit(.chat_write)) == 0) {
+            return finish.failed(daemon, arena, svc, decision, "host permission denied (chat:write)", now);
+        }
+    }
+
+    // Step 3: Resolve remote thread provider/title and workspace default repository_id on B.
+    var thread_provider: []const u8 = "codex";
+    var thread_title: []const u8 = decision.title;
+    {
+        var get_params: std.json.ObjectMap = .empty;
+        get_params.put(arena, "workspace_id", .{ .string = target_ws }) catch return finish.retry(daemon, arena, svc, decision, "oom", now);
+        get_params.put(arena, "local_thread_id", .{ .string = target_thread }) catch return finish.retry(daemon, arena, svc, decision, "oom", now);
+        if (daemon.remote_hosts.call(.foreground, resolved.profile_id, host_runtime_id, resolved.instance_id, "chat.thread.get", .{ .object = get_params })) |out_val| {
+            var out = out_val;
+            defer out.deinit(allocator);
+            if (out.rpc_error_code) |code| {
+                if (std.mem.eql(u8, code, "not_found") or std.mem.eql(u8, code, "resource_not_found") or
+                    std.mem.eql(u8, code, "insufficient_scope") or std.mem.eql(u8, code, "forbidden"))
+                {
+                    return finish.failed(daemon, arena, svc, decision, out.rpc_error_message orelse code, now);
+                }
+            } else if (std.json.parseFromSliceLeaky(std.json.Value, arena, out.json, .{})) |parsed| {
+                if (parsed == .object) {
+                    if (parsed.object.get("result")) |res| {
+                        if (res == .object) {
+                            const thr = if (res.object.get("thread")) |t| (if (t == .object) t.object else res.object) else res.object;
+                            if (jsonString(thr.get("provider") orelse .null)) |p| if (p.len > 0) {
+                                thread_provider = p;
+                            };
+                            if (jsonString(thr.get("title") orelse .null)) |t| if (t.len > 0) {
+                                thread_title = t;
+                            };
+                        }
+                    }
+                }
+            } else |_| {}
+        } else |err| {
+            return switch (err) {
+                error.HostAccessRevoked, error.HostPermissionDenied, error.HostIdentityChanged, error.HostInstanceChanged => finish.failed(daemon, arena, svc, decision, @errorName(err), now),
+                else => finish.retry(daemon, arena, svc, decision, @errorName(err), now),
+            };
+        }
+    }
+
+    var repository_id: []const u8 = "primary";
+    if (daemon.remote_hosts.call(.foreground, resolved.profile_id, host_runtime_id, resolved.instance_id, "workspace.list", .{ .object = .empty })) |ws_val| {
+        var ws_out = ws_val;
+        defer ws_out.deinit(allocator);
+        if (ws_out.rpc_error_code == null) {
+            if (std.json.parseFromSliceLeaky(std.json.Value, arena, ws_out.json, .{})) |parsed| {
+                if (parsed == .object) {
+                    if (parsed.object.get("result")) |res| {
+                        if (res == .object) {
+                            if (res.object.get("workspaces")) |wlist| {
+                                if (wlist == .array) {
+                                    for (wlist.array.items) |w| {
+                                        if (w == .object) {
+                                            if (jsonString(w.object.get("workspace_id") orelse .null)) |wid| {
+                                                if (std.mem.eql(u8, wid, target_ws)) {
+                                                    if (jsonString(w.object.get("default_repository_id") orelse .null)) |dr| if (dr.len > 0) {
+                                                        repository_id = dr;
+                                                    };
+                                                    if (w.object.get("repositories")) |repos| {
+                                                        if (repos == .array and repos.array.items.len > 0 and repos.array.items[0] == .object) {
+                                                            if (jsonString(repos.array.items[0].object.get("repository_id") orelse .null)) |rid| if (rid.len > 0) {
+                                                                repository_id = rid;
+                                                            };
+                                                        }
+                                                    }
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else |_| {}
+        }
+    } else |_| {}
+
+    var start_params: std.json.ObjectMap = .empty;
+    start_params.put(arena, "turn_id", .{ .string = identity }) catch return finish.retry(daemon, arena, svc, decision, "oom", now);
+    start_params.put(arena, "workspace_id", .{ .string = target_ws }) catch return finish.retry(daemon, arena, svc, decision, "oom", now);
+    start_params.put(arena, "repository_id", .{ .string = repository_id }) catch return finish.retry(daemon, arena, svc, decision, "oom", now);
+    start_params.put(arena, "local_thread_id", .{ .string = target_thread }) catch return finish.retry(daemon, arena, svc, decision, "oom", now);
+    start_params.put(arena, "prompt", .{ .string = routed_prompt }) catch return finish.retry(daemon, arena, svc, decision, "oom", now);
+    start_params.put(arena, "thread_title", .{ .string = thread_title }) catch return finish.retry(daemon, arena, svc, decision, "oom", now);
+    start_params.put(arena, "provider", .{ .string = thread_provider }) catch return finish.retry(daemon, arena, svc, decision, "oom", now);
+    start_params.put(arena, "harness", .{ .string = "local_cli" }) catch return finish.retry(daemon, arena, svc, decision, "oom", now);
+    start_params.put(arena, "task_owner", .{ .string = "remote" }) catch return finish.retry(daemon, arena, svc, decision, "oom", now);
+    if (remote_hosts.containsString(resolved.capabilities, headless.protocol.ACCESS_ACTOR_CAPABILITY)) {
+        var obo: std.json.ObjectMap = .empty;
+        obo.put(arena, "kind", .{ .string = "companion" }) catch {};
+        obo.put(arena, "name", .{ .string = companion.name }) catch {};
+        obo.put(arena, "origin_runtime_id", .{ .string = local_runtime_id }) catch {};
+        obo.put(arena, "origin_label", .{ .string = localHostLabelAlloc(arena) }) catch {};
+        start_params.put(arena, "on_behalf_of", .{ .object = obo }) catch {};
+    }
+    const start_params_json = std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = start_params }, .{}) catch
+        return finish.retry(daemon, arena, svc, decision, "oom", now);
+
+    // Step 4: Durable outbox write (`sending`) BEFORE calling B.
+    {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        _ = remote_hosts_store.upsertRemoteLink(svc.store.conn, arena, .{
+            .parent_workspace_id = companion.workspace_id,
+            .parent_thread_id = companion.thread_id,
+            .companion_id = companion.id,
+            .runtime_id = host_runtime_id,
+            .host_label = resolved.label,
+            .workspace_id = target_ws,
+            .local_thread_id = target_thread,
+            .title = thread_title,
+            .provider = thread_provider,
+            .now_ms = now,
+        }) catch {};
+        _ = remote_hosts_store.insertSendingTask(svc.store.conn, .{
+            .turn_id = identity,
+            .runtime_id = host_runtime_id,
+            .instance_id = resolved.instance_id orelse "",
+            .profile_id = resolved.profile_id,
+            .host_label = resolved.label,
+            .workspace_id = target_ws,
+            .local_thread_id = target_thread,
+            .title = thread_title,
+            .parent_workspace_id = companion.workspace_id,
+            .parent_thread_id = companion.thread_id,
+            .companion_id = companion.id,
+            .prompt_json = start_params_json,
+            .now_ms = now,
+        }) catch |err| {
+            return finish.retry(daemon, arena, svc, decision, @errorName(err), now);
+        };
+    }
+
+    // Step 5: Send `chat.turn.start` with deterministic `turn_id = identity`.
+    var start_outcome = daemon.remote_hosts.call(.foreground, resolved.profile_id, host_runtime_id, resolved.instance_id, "chat.turn.start", .{ .object = start_params }) catch |err| {
+        if (err == error.HostAccessRevoked) {
+            lockStoreService(svc);
+            remote_hosts_store.deleteSendingTask(svc.store.conn, identity) catch {};
+            _ = remote_hosts_store.failOpenTasksForHost(svc.store.conn, arena, host_runtime_id, resolved.profile_id, .access_revoked, "Host access was revoked", now) catch 0;
+            svc.mutex.unlock();
+            return finish.failed(daemon, arena, svc, decision, "Host access was revoked", now);
+        }
+        if (err == error.HostIdentityChanged or err == error.HostInstanceChanged or err == error.HostPermissionDenied) {
+            lockStoreService(svc);
+            remote_hosts_store.deleteSendingTask(svc.store.conn, identity) catch {};
+            svc.mutex.unlock();
+            return finish.failed(daemon, arena, svc, decision, @errorName(err), now);
+        }
+        // Unknown outcome (e.g. HostOffline / dropped response): KEEP `sending` row
+        // so retry reconciles via `chat.turn.tail(turn_id)` without duplicate resumes.
+        markRemoteTasksActive(daemon);
+        return finish.retry(daemon, arena, svc, decision, @errorName(err), now);
+    };
+    defer start_outcome.deinit(allocator);
+
+    if (start_outcome.rpc_error_code) |code| {
+        if (std.mem.eql(u8, code, headless.protocol.ERR_INVALID_STATE) and
+            std.mem.indexOf(u8, start_outcome.rpc_error_message orelse "", "already consumed") != null)
+        {
+            lockStoreService(svc);
+            _ = remote_hosts_store.transitionTask(svc.store.conn, .{
+                .turn_id = identity,
+                .state = .running,
+                .summary = "",
+                .now_ms = now,
+            }) catch false;
+            svc.mutex.unlock();
+            markRemoteTasksActive(daemon);
+            return finish.dispatched(daemon, arena, svc, decision, identity, .already_started, now);
+        }
+        lockStoreService(svc);
+        remote_hosts_store.deleteSendingTask(svc.store.conn, identity) catch {};
+        svc.mutex.unlock();
+        return finish.failed(daemon, arena, svc, decision, start_outcome.rpc_error_message orelse code, now);
+    }
+
+    lockStoreService(svc);
+    _ = remote_hosts_store.transitionTask(svc.store.conn, .{
+        .turn_id = identity,
+        .state = .running,
+        .summary = "",
+        .now_ms = now,
+    }) catch false;
+    svc.mutex.unlock();
+    markRemoteTasksActive(daemon);
+    return finish.dispatched(daemon, arena, svc, decision, identity, .started, now);
 }
 
 /// An agent-sent prompt held by queueAgentTurnIfThreadBusy.
@@ -25027,8 +28685,10 @@ fn daemonStoreIsOpen(daemon: *Daemon) bool {
 /// - otherwise complete with a canned assistant delta.
 fn runStubChatTurn(allocator: std.mem.Allocator, turn: *ChatTurn) void {
     const prompt = turn.request.prompt;
-    if (std.mem.eql(u8, prompt, "orchestration approval")) {
-        _ = chatSinkApproval(turn, .{ .call_id = "orch-approval", .title = "Approval needed", .body = "Allow the isolated test operation?" });
+    var approval_denied = false;
+    if (std.mem.indexOf(u8, prompt, "orchestration approval") != null) {
+        const decision = chatSinkApproval(turn, .{ .call_id = "orch-approval", .title = "Approval needed", .body = "Allow the isolated test operation?" });
+        approval_denied = decision == .deny;
     }
     const want_fail = std.mem.indexOf(u8, prompt, "fail") != null;
     const want_slow = std.mem.indexOf(u8, prompt, "slow") != null;
@@ -25054,11 +28714,12 @@ fn runStubChatTurn(allocator: std.mem.Allocator, turn: *ChatTurn) void {
         turn.finished_at_ms = nowMs();
         return;
     }
+    const stub_reply = if (approval_denied) "stub-denied" else "stub-ok";
     turn.status = .completed;
     if (turn.provider_thread_id) |old| allocator.free(old);
     turn.provider_thread_id = allocator.dupe(u8, "stub-provider-thread") catch null;
-    turn.result_reply_text = allocator.dupe(u8, "stub-ok") catch null;
-    turn.appendStringEvent(allocator, "assistant_delta", "text", "stub-ok");
+    turn.result_reply_text = allocator.dupe(u8, stub_reply) catch null;
+    turn.appendStringEvent(allocator, "assistant_delta", "text", stub_reply);
     turn.appendEvent(allocator, "completed", "{}");
     turn.finished_at_ms = nowMs();
 }
@@ -31056,6 +34717,855 @@ test "companion standing rules: Richetech manual-only blocks links, watching and
     try std.testing.expect((try H.ok(try testPrRpc(&daemon, arena, companion_rules.METHOD_RULE_DELETE, .{ .caller_token = token, .id = rule_id }))).get("deleted").?.bool);
     _ = try H.ok(try testPrRpc(&daemon, arena, "chat.links.create", .{ .workspace_id = "ws-richetech", .parent_thread_id = companion.thread_id, .local_thread_id = "rt-child" }));
     try std.testing.expectEqual(@as(i64, 1), try H.links(&daemon, "ws-richetech"));
+}
+
+test "companion decisions end-to-end: Needs you dedupe, restart persistence, snooze/dismiss, prompt resurfacing, and exactly-once resolve" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const root = root_buf[0..root_len];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const H = struct {
+        fn ok(value: std.json.Value) !std.json.ObjectMap {
+            if (value.object.get("error")) |err_val| {
+                std.debug.print("unexpected RPC error: {any}\n", .{err_val});
+                return error.TestExpectedOk;
+            }
+            return value.object.get("result").?.object;
+        }
+    };
+
+    var juniper_id: []const u8 = "";
+    var juniper_thread: []const u8 = "";
+    var otto_id: []const u8 = "";
+    var decision_a_id: []const u8 = "";
+    var saved_runtime_id: []const u8 = "";
+    var saved_instance_id: []const u8 = "";
+
+    // Phase 1: create companions, crew chat, decision A + parallel B + Otto's decision.
+    {
+        var daemon = Daemon.initWithPrefPath(allocator, root);
+        defer daemon.deinit();
+        saved_runtime_id = try arena.dupe(u8, daemon.runtime_id);
+        saved_instance_id = try arena.dupe(u8, daemon.instance_id);
+        try attachTestRuntimeStoreService(&daemon, db_path);
+        defer detachTestStoreService(&daemon);
+        const store_service = daemon.store_service.?;
+
+        for ([_][2][]const u8{ .{ "ws-alpha", "Alpha" }, .{ "ws-beta", "Beta" } }) |ws| {
+            _ = try store_service.store.upsertWorkspace(.{
+                .mutation = .{ .request_key = ws[0], .client_id = "test" },
+                .workspace = .{ .workspace_id = ws[0], .label = ws[1], .path = root },
+            });
+        }
+        _ = try store_service.store.upsertThread(.{
+            .mutation = .{ .request_key = "crew-alpha", .client_id = "test" },
+            .workspace_id = "ws-alpha",
+            .thread = .{ .local_thread_id = "crew-alpha", .title = "Alpha Release Crew", .provider = "claude", .harness = "local_cli" },
+        });
+        const juniper = (try companions.create(&store_service.store, std.testing.io, arena, root, .{ .name = "Juniper", .provider = "codex", .model = "gpt-5" }, 10)).companion;
+        const otto = (try companions.create(&store_service.store, std.testing.io, arena, root, .{ .name = "Otto", .provider = "codex", .model = "gpt-5" }, 11)).companion;
+        juniper_id = try arena.dupe(u8, juniper.id);
+        juniper_thread = try arena.dupe(u8, juniper.thread_id);
+        otto_id = try arena.dupe(u8, otto.id);
+        const token = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, juniper.thread_id);
+
+        // Link crew-alpha under Juniper and mark its task blocked.
+        try chat_links.linkAcross(store_service.store.conn, allocator, companions.HOME_WORKSPACE_ID, juniper.thread_id, "ws-alpha", "crew-alpha");
+        try chat_links.createTask(store_service.store.conn, "task-alpha-1", "ws-alpha", "crew-alpha", juniper.thread_id, 100);
+        try chat_links.updateTask(store_service.store.conn, "task-alpha-1", "blocked", "Need approval to cut Play internal build", null, null, 110);
+
+        // Record decision A via RPC (linked to crew-alpha).
+        const created_a = try H.ok(try testPrRpc(&daemon, arena, companion_decisions.METHOD_CREATE, .{
+            .caller_token = token,
+            .title = "Cut Alpha Play internal build",
+            .question = "Publish Alpha v1.4 to Play internal testing now?",
+            .waiting_on = "Alpha Release Crew paused before upload",
+            .relevance = "Play review takes 2 hours",
+            .topic_key = "alpha-release",
+            .origin_kind = "crew",
+            .workspace_id = "ws-alpha",
+            .thread_id = "crew-alpha",
+            .blocking = true,
+        }));
+        try std.testing.expect(created_a.get("created").?.bool);
+        decision_a_id = try arena.dupe(u8, created_a.get("decision").?.object.get("id").?.string);
+
+        // Needs you shows ONE `decision` card for crew-alpha — NO duplicate synthetic `blocked` card!
+        const needs_a = (try H.ok(try testPrRpc(&daemon, arena, companion_ops.METHOD_NEEDS_YOU_LIST, .{ .id = juniper_id }))).get("cards").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), needs_a.len);
+        try std.testing.expectEqualStrings("decision", needs_a[0].object.get("kind").?.string);
+        try std.testing.expectEqualStrings(decision_a_id, needs_a[0].object.get("decision_id").?.string);
+
+        // Snoozing decision A hides it from Needs you without falling back to a duplicate `blocked` card!
+        _ = try H.ok(try testPrRpc(&daemon, arena, companion_decisions.METHOD_UPDATE, .{
+            .companion_id = juniper_id,
+            .id = decision_a_id,
+            .action = "snooze",
+            .snooze_ms = @as(i64, 2 * std.time.ms_per_hour),
+        }));
+        const needs_snoozed = (try H.ok(try testPrRpc(&daemon, arena, companion_ops.METHOD_NEEDS_YOU_LIST, .{ .id = juniper_id }))).get("cards").?.array.items;
+        try std.testing.expectEqual(@as(usize, 0), needs_snoozed.len);
+
+        // Unsnooze A so it is open across the upcoming daemon restart.
+        _ = try H.ok(try testPrRpc(&daemon, arena, companion_decisions.METHOD_UPDATE, .{
+            .companion_id = juniper_id,
+            .id = decision_a_id,
+            .action = "unsnooze",
+        }));
+
+        // Parallel item B under Juniper (ws-beta) + private item under Otto + user_bob scope.
+        _ = try H.ok(try testPrRpc(&daemon, arena, companion_decisions.METHOD_CREATE, .{
+            .caller_token = token,
+            .title = "Pick Beta cache backend",
+            .question = "Redis or SQLite for Beta?",
+            .workspace_id = "ws-beta",
+            .topic_key = "beta-cache",
+        }));
+        _ = try H.ok(try testPrRpc(&daemon, arena, companion_decisions.METHOD_CREATE, .{
+            .companion_id = otto_id,
+            .title = "Otto archival choice",
+            .question = "Archive old branches?",
+        }));
+        _ = try H.ok(try testPrRpc(&daemon, arena, companion_decisions.METHOD_CREATE, .{
+            .companion_id = juniper_id,
+            .user_scope = "user_bob",
+            .title = "Bob deploy choice",
+            .question = "Deploy Bob's staging?",
+        }));
+
+        // Reminder settings round-trip.
+        const prefs = (try H.ok(try testPrRpc(&daemon, arena, companion_decisions.METHOD_SETTINGS_SET, .{
+            .companion_id = juniper_id,
+            .quiet_hours_enabled = true,
+            .quiet_start_min = @as(i64, 23 * 60),
+            .quiet_end_min = @as(i64, 7 * 60),
+        }))).get("settings").?.object;
+        try std.testing.expect(prefs.get("quiet_hours_enabled").?.bool);
+    }
+
+    // Phase 2: fresh Daemon + reopened SQLite store (simulates full restart).
+    {
+        var daemon = Daemon.initWithPrefPath(allocator, root);
+        defer daemon.deinit();
+        allocator.free(daemon.runtime_id);
+        daemon.runtime_id = try allocator.dupe(u8, saved_runtime_id);
+        allocator.free(daemon.instance_id);
+        daemon.instance_id = try allocator.dupe(u8, saved_instance_id);
+        try attachTestRuntimeStoreService(&daemon, db_path);
+        defer detachTestStoreService(&daemon);
+        const store_service = daemon.store_service.?;
+        const token = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, juniper_thread);
+
+        // Scoping persists across restart: Juniper/local has 2 (A and B); Otto has 1; user_bob has 1.
+        const juniper_items = (try H.ok(try testPrRpc(&daemon, arena, companion_decisions.METHOD_LIST, .{ .companion_id = juniper_id }))).get("decisions").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), juniper_items.len);
+        const alpha_only = (try H.ok(try testPrRpc(&daemon, arena, companion_decisions.METHOD_LIST, .{ .companion_id = juniper_id, .workspace_id = "ws-alpha" }))).get("decisions").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), alpha_only.len);
+        const otto_items = (try H.ok(try testPrRpc(&daemon, arena, companion_decisions.METHOD_LIST, .{ .companion_id = otto_id }))).get("decisions").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), otto_items.len);
+        const bob_items = (try H.ok(try testPrRpc(&daemon, arena, companion_decisions.METHOD_LIST, .{ .companion_id = juniper_id, .user_scope = "user_bob" }))).get("decisions").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), bob_items.len);
+
+        // Prompt context injection on status recap after restart resurfaces A and B, never Otto's or Bob's.
+        const note = (try companion_prompt_tiers.noteForTurnAlloc(store_service.store.conn, allocator, root, companions.HOME_WORKSPACE_ID, juniper_thread, .{
+            .provider = "codex",
+            .now_ms = nowMs(),
+            .incoming_prompt = "Give me a status recap, what needs me?",
+            .turn_id = "turn-recap-after-restart",
+        })).?;
+        defer allocator.free(note.text);
+        try std.testing.expect(std.mem.indexOf(u8, note.text, "<pending_decisions>") != null);
+        try std.testing.expect(std.mem.indexOf(u8, note.text, "Cut Alpha Play internal build") != null);
+        try std.testing.expect(std.mem.indexOf(u8, note.text, "Pick Beta cache backend") != null);
+        try std.testing.expect(std.mem.indexOf(u8, note.text, "Otto archival choice") == null);
+        try std.testing.expect(std.mem.indexOf(u8, note.text, "Bob deploy choice") == null);
+
+        // Late answer resolves decision A once; second resolve is idempotent and never double-dispatches.
+        const res1 = try H.ok(try testPrRpc(&daemon, arena, companion_decisions.METHOD_RESOLVE, .{
+            .caller_token = token,
+            .id = decision_a_id,
+            .answer = "Yes, publish Alpha v1.4 to Play internal now.",
+            .route_to_target = false,
+        }));
+        try std.testing.expect(!res1.get("already_resolved").?.bool);
+        try std.testing.expectEqualStrings("resolved", res1.get("decision").?.object.get("status").?.string);
+
+        const res2 = try H.ok(try testPrRpc(&daemon, arena, companion_decisions.METHOD_RESOLVE, .{
+            .caller_token = token,
+            .id = decision_a_id,
+            .answer = "Yes, publish Alpha v1.4 to Play internal now.",
+            .route_to_target = true,
+        }));
+        try std.testing.expect(res2.get("already_resolved").?.bool);
+        try std.testing.expect(!res2.get("continuation_dispatched").?.bool);
+
+        // After resolution, A no longer appears in recap prompt; only still-open B remains.
+        const note_after = (try companion_prompt_tiers.noteForTurnAlloc(store_service.store.conn, allocator, root, companions.HOME_WORKSPACE_ID, juniper_thread, .{
+            .provider = "codex",
+            .now_ms = nowMs() + 60_000,
+            .incoming_prompt = "status recap",
+            .turn_id = "turn-recap-after-resolve",
+        })).?;
+        defer allocator.free(note_after.text);
+        try std.testing.expect(std.mem.indexOf(u8, note_after.text, "Cut Alpha Play internal build") == null);
+        try std.testing.expect(std.mem.indexOf(u8, note_after.text, "Pick Beta cache backend") != null);
+    }
+}
+
+test "companion decisions local continuation crash recovery: claim-before-delivery gap, retry after deferral, and post-commit crash dedupe" {
+    const allocator = std.testing.allocator;
+    const c_env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    if (c_env.setenv(SESSION_DAEMON_CHAT_STUB_ENV_NAME, "1", 1) != 0) return error.SetEnvFailed;
+    defer _ = c_env.unsetenv(SESSION_DAEMON_CHAT_STUB_ENV_NAME);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const root = root_buf[0..root_len];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const H = struct {
+        fn ok(value: std.json.Value) !std.json.ObjectMap {
+            if (value.object.get("error")) |err_val| {
+                std.debug.print("unexpected RPC error: {any}\n", .{err_val});
+                return error.TestExpectedOk;
+            }
+            return value.object.get("result").?.object;
+        }
+        fn waitTurnsDone(d: *Daemon) void {
+            const deadline = nowMs() + 5_000;
+            while (nowMs() < deadline) {
+                var active = false;
+                lockDaemon(d);
+                for (d.chat_turns.items) |t| {
+                    lockTurn(t);
+                    if (!t.worker_done or t.durability_pending) active = true;
+                    t.mutex.unlock();
+                }
+                d.mutex.unlock();
+                if (!active) return;
+                sleepMs(10);
+            }
+        }
+    };
+
+    var saved_runtime_id: []const u8 = "";
+    var saved_instance_id: []const u8 = "";
+    var juniper_id: []const u8 = "";
+    var juniper_thread: []const u8 = "";
+    var dec_crash_before_id: []const u8 = "";
+    var dec_crash_after_turn_id: []const u8 = "";
+    var dec_crash_after_steer_id: []const u8 = "";
+    var dec_archived_id: []const u8 = "";
+
+    // Phase 1: set up decisions and simulate three crash/failure states.
+    {
+        var daemon = Daemon.initWithPrefPath(allocator, root);
+        defer daemon.deinit();
+        saved_runtime_id = try arena.dupe(u8, daemon.runtime_id);
+        saved_instance_id = try arena.dupe(u8, daemon.instance_id);
+        try attachTestRuntimeStoreService(&daemon, db_path);
+        defer detachTestStoreService(&daemon);
+        const svc = daemon.store_service.?;
+
+        _ = try svc.store.upsertWorkspace(.{
+            .mutation = .{ .request_key = "ws-local", .client_id = "test" },
+            .workspace = .{ .workspace_id = "ws-local", .label = "Local", .path = root },
+        });
+        for ([_][]const u8{ "crew-before", "crew-after-turn", "crew-after-steer", "crew-archived" }) |tid| {
+            _ = try svc.store.upsertThread(.{
+                .mutation = .{ .request_key = tid, .client_id = "test" },
+                .workspace_id = "ws-local",
+                .thread = .{ .local_thread_id = tid, .title = tid, .provider = "codex", .harness = "local_cli" },
+            });
+        }
+        try svc.store.conn.exec("update threads set archived=1 where local_thread_id='crew-archived'", .{});
+
+        const juniper = (try companions.create(&svc.store, std.testing.io, arena, root, .{ .name = "Juniper", .provider = "codex", .model = "gpt-5" }, 10)).companion;
+        juniper_id = try arena.dupe(u8, juniper.id);
+        juniper_thread = try arena.dupe(u8, juniper.thread_id);
+
+        // 1) Crash-before-delivery gap: resolveDecision writes `continuation_state='pending'`
+        // and leaves `continuation_dispatched_at_ms=null` (never pre-claimed before delivery).
+        const c1 = try companion_decisions.createDecision(svc.store.conn, arena, juniper.id, .{
+            .title = "Local crash-before-delivery",
+            .question = "Ship local release?",
+            .origin_kind = "crew",
+            .workspace_id = "ws-local",
+            .thread_id = "crew-before",
+        }, 100);
+        dec_crash_before_id = try arena.dupe(u8, c1.decision.id);
+        const r1 = try companion_decisions.resolveDecision(svc.store.conn, arena, juniper.id, dec_crash_before_id, .{
+            .answer = "Yes, ship now.",
+            .route_to_target = true,
+        }, 200);
+        try std.testing.expect(r1.should_dispatch_continuation);
+        try std.testing.expectEqualStrings("pending", r1.decision.continuation_state);
+        try std.testing.expect(r1.decision.continuation_dispatched_at_ms == null);
+        // Simulate process crash right here BEFORE calling deliverThreadPrompt!
+
+        // 2) Crash-after-turn-commit-before-ack: resolveDecision wrote `pending`, and the
+        // target turn (`decision:<id>`) is already durable in `chat_turns`, but daemon crashed
+        // before marking `continuation_state='dispatched'`.
+        const c2 = try companion_decisions.createDecision(svc.store.conn, arena, juniper.id, .{
+            .title = "Local crash-after-turn-commit",
+            .question = "Use staging key?",
+            .origin_kind = "crew",
+            .workspace_id = "ws-local",
+            .thread_id = "crew-after-turn",
+        }, 110);
+        dec_crash_after_turn_id = try arena.dupe(u8, c2.decision.id);
+        _ = try companion_decisions.resolveDecision(svc.store.conn, arena, juniper.id, dec_crash_after_turn_id, .{
+            .answer = "Use staging key.",
+            .route_to_target = true,
+        }, 210);
+        const c2_key = try std.fmt.allocPrint(arena, "decision:{s}", .{dec_crash_after_turn_id});
+        try svc.store.conn.exec(
+            "insert into chat_turns(turn_id,workspace_id,local_thread_id,status,started_at_ms,finished_at_ms,provider) values(?,?,?,'completed',215,216,'codex')",
+            .{ c2_key, "ws-local", "crew-after-turn" },
+        );
+
+        // 3) Crash-after-steer-commit-before-ack: persisted steer message exists in `messages`.
+        const c3 = try companion_decisions.createDecision(svc.store.conn, arena, juniper.id, .{
+            .title = "Local crash-after-steer-commit",
+            .question = "Include hotfix?",
+            .origin_kind = "crew",
+            .workspace_id = "ws-local",
+            .thread_id = "crew-after-steer",
+        }, 120);
+        dec_crash_after_steer_id = try arena.dupe(u8, c3.decision.id);
+        _ = try companion_decisions.resolveDecision(svc.store.conn, arena, juniper.id, dec_crash_after_steer_id, .{
+            .answer = "Include hotfix.",
+            .route_to_target = true,
+        }, 220);
+        const steer_msg_id = try std.fmt.allocPrint(arena, "turn:run-99:steer:decision:{s}", .{dec_crash_after_steer_id});
+        try svc.store.conn.exec(
+            "insert into messages(thread_id,sort_index,role,author,body,message_id) values((select t.id from threads t join workspaces w on w.id = t.workspace_id where w.workspace_id='ws-local' and t.local_thread_id='crew-after-steer'),0,0,'You','Include hotfix.',?)",
+            .{steer_msg_id},
+        );
+
+        // 4) Archived target thread: permanent refusal marks `continuation_state='failed'`.
+        const c4 = try companion_decisions.createDecision(svc.store.conn, arena, juniper.id, .{
+            .title = "Archived crew decision",
+            .question = "Continue archived chat?",
+            .origin_kind = "crew",
+            .workspace_id = "ws-local",
+            .thread_id = "crew-archived",
+        }, 130);
+        dec_archived_id = try arena.dupe(u8, c4.decision.id);
+        _ = try companion_decisions.resolveDecision(svc.store.conn, arena, juniper.id, dec_archived_id, .{
+            .answer = "Continue.",
+            .route_to_target = true,
+        }, 230);
+    }
+
+    // Phase 2: restart daemon and run startup/recovery continuation dispatch.
+    {
+        var daemon = Daemon.initWithPrefPath(allocator, root);
+        defer daemon.deinit();
+        allocator.free(daemon.runtime_id);
+        daemon.runtime_id = try allocator.dupe(u8, saved_runtime_id);
+        allocator.free(daemon.instance_id);
+        daemon.instance_id = try allocator.dupe(u8, saved_instance_id);
+        try attachTestRuntimeStoreService(&daemon, db_path);
+        defer {
+            H.waitTurnsDone(&daemon);
+            detachTestStoreService(&daemon);
+        }
+        const svc = daemon.store_service.?;
+        const token = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, juniper_thread);
+
+        try std.testing.expect(decisionContinuationsDue(&daemon));
+        dispatchDecisionContinuationsForTest(&daemon);
+        H.waitTurnsDone(&daemon);
+
+        // 1) Crash-before-delivery was recovered and started ONCE!
+        const d1 = (try companion_decisions.findDecision(svc.store.conn, arena, juniper_id, null, dec_crash_before_id)).?;
+        try std.testing.expectEqualStrings("dispatched", d1.continuation_state);
+        try std.testing.expect(d1.continuation_dispatched_at_ms != null);
+        var count1 = (try svc.store.conn.row("select count(*) from chat_turns where workspace_id='ws-local' and local_thread_id='crew-before'", .{})).?;
+        defer count1.deinit();
+        try std.testing.expectEqual(@as(i64, 1), count1.int(0));
+
+        // 2) Crash-after-turn-commit marked dispatched WITHOUT starting a second turn!
+        const d2 = (try companion_decisions.findDecision(svc.store.conn, arena, juniper_id, null, dec_crash_after_turn_id)).?;
+        try std.testing.expectEqualStrings("dispatched", d2.continuation_state);
+        try std.testing.expect(d2.continuation_dispatched_at_ms != null);
+        var count2 = (try svc.store.conn.row("select count(*) from chat_turns where workspace_id='ws-local' and local_thread_id='crew-after-turn'", .{})).?;
+        defer count2.deinit();
+        try std.testing.expectEqual(@as(i64, 1), count2.int(0));
+
+        // 3) Crash-after-steer-commit marked dispatched WITHOUT starting a duplicate turn!
+        const d3 = (try companion_decisions.findDecision(svc.store.conn, arena, juniper_id, null, dec_crash_after_steer_id)).?;
+        try std.testing.expectEqualStrings("dispatched", d3.continuation_state);
+        try std.testing.expect(d3.continuation_dispatched_at_ms != null);
+        var count3 = (try svc.store.conn.row("select count(*) from chat_turns where workspace_id='ws-local' and local_thread_id='crew-after-steer'", .{})).?;
+        defer count3.deinit();
+        try std.testing.expectEqual(@as(i64, 0), count3.int(0));
+
+        // 4) Archived thread permanently failed (stops retrying cleanly).
+        const d4 = (try companion_decisions.findDecision(svc.store.conn, arena, juniper_id, null, dec_archived_id)).?;
+        try std.testing.expectEqualStrings("failed", d4.continuation_state);
+        try std.testing.expect(!decisionContinuationsDue(&daemon));
+
+        // Repeated dispatch & duplicate resolve RPC never start another turn.
+        dispatchDecisionContinuationsForTest(&daemon);
+        const dup_res = try H.ok(try testPrRpc(&daemon, arena, companion_decisions.METHOD_RESOLVE, .{
+            .caller_token = token,
+            .id = dec_crash_before_id,
+            .answer = "Yes, ship now.",
+            .route_to_target = true,
+        }));
+        try std.testing.expect(dup_res.get("already_resolved").?.bool);
+        try std.testing.expect(dup_res.get("continuation_dispatched").?.bool);
+        try std.testing.expectEqualStrings("already_started", dup_res.get("continuation_outcome").?.string);
+        H.waitTurnsDone(&daemon);
+        var count1_after = (try svc.store.conn.row("select count(*) from chat_turns where workspace_id='ws-local' and local_thread_id='crew-before'", .{})).?;
+        defer count1_after.deinit();
+        try std.testing.expectEqual(@as(i64, 1), count1_after.int(0));
+    }
+}
+
+test "companion decisions remote crew continuation end-to-end: offline retry, dropped-response crash reconciliation, and zero duplicate resume" {
+    const allocator = std.testing.allocator;
+    const manager_mod = @import("../runtime/manager.zig");
+    const profile_mod = @import("../runtime/profile.zig");
+    const profile_store_mod = @import("../runtime/profile_store.zig");
+    const pair_client_mod = @import("../runtime/pair_client.zig");
+    const connection_mod = @import("../runtime/connection.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const root = root_buf[0..root_len];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    const profiles_path = try std.fs.path.join(allocator, &.{ root, "runtime_profiles.json" });
+    defer allocator.free(profiles_path);
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const REMOTE_RUNTIME_ID = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    const REMOTE_INSTANCE_ID = "f0e1d2c3b4a5968778695a4b3c2d1e0f";
+    const REMOTE_DEVICE_ID = "0123456789abcdef0123456789abcdef";
+
+    const MockRemoteHost = struct {
+        const SelfMock = @This();
+        allocator: std.mem.Allocator,
+        mutex: ParkingMutex = .{},
+        offline: std.atomic.Value(bool) = .init(false),
+        drop_next_turn_start_response: std.atomic.Value(bool) = .init(false),
+        turn_start_calls: std.atomic.Value(u32) = .init(0),
+        turn_tail_calls: std.atomic.Value(u32) = .init(0),
+        accepted_turns: std.StringHashMapUnmanaged([]u8) = .empty,
+
+        fn deinit(self: *SelfMock) void {
+            var it = self.accepted_turns.iterator();
+            while (it.next()) |e| {
+                self.allocator.free(e.key_ptr.*);
+                self.allocator.free(e.value_ptr.*);
+            }
+            self.accepted_turns.deinit(self.allocator);
+        }
+
+        fn retain(_: ?*anyopaque) void {}
+        fn release(_: ?*anyopaque) void {}
+
+        fn dependencies(self: *SelfMock) manager_mod.Dependencies {
+            return .{
+                .rpc_backend = .{ .context = self, .call = rpcCall, .retain_context = retain, .release_context = release },
+                .access_backend = .{ .context = self, .call = accessCall, .retain_context = retain, .release_context = release },
+                .durable_credentials = false,
+            };
+        }
+
+        fn accessCall(
+            raw_ctx: ?*anyopaque,
+            alloc: std.mem.Allocator,
+            _: manager_mod.TransportTarget,
+            path: []const u8,
+            _: ?[]const u8,
+            _: []const u8,
+        ) pair_client_mod.Error![]u8 {
+            const self: *SelfMock = @ptrCast(@alignCast(raw_ctx.?));
+            if (self.offline.load(.acquire)) return error.NetworkUnavailable;
+            if (!std.mem.eql(u8, path, headless.access_protocol.HTTP_ACCESS_TOKEN_PATH)) return error.ProtocolRejected;
+            return std.json.Stringify.valueAlloc(alloc, .{
+                .access_protocol_version = headless.access_protocol.ACCESS_PROTOCOL_VERSION,
+                .access_token = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+                .token_type = "Bearer",
+                .expires_at_ms = nowMs() + 3_600_000,
+                .scopes = &[_][]const u8{ "runtime:read", "chat:read", "chat:write" },
+            }, .{}) catch return error.OutOfMemory;
+        }
+
+        fn rpcCall(
+            raw_ctx: ?*anyopaque,
+            alloc: std.mem.Allocator,
+            _: manager_mod.TransportTarget,
+            _: []const u8,
+            raw_body: []const u8,
+        ) connection_mod.TransportError![]u8 {
+            const self: *SelfMock = @ptrCast(@alignCast(raw_ctx.?));
+            if (self.offline.load(.acquire)) return error.NetworkUnavailable;
+            var local_arena = std.heap.ArenaAllocator.init(alloc);
+            defer local_arena.deinit();
+            const a = local_arena.allocator();
+            const parsed = std.json.parseFromSlice(std.json.Value, a, raw_body, .{}) catch return error.ProtocolRejected;
+            if (parsed.value != .object) return error.ProtocolRejected;
+            const id_val = parsed.value.object.get("id") orelse .null;
+            const method = jsonString(parsed.value.object.get("method") orelse .null) orelse "";
+            const params = parsed.value.object.get("params") orelse .null;
+
+            if (std.mem.eql(u8, method, "core.status")) {
+                const status_res: headless.protocol.StatusResult = .{
+                    .runtime_id = REMOTE_RUNTIME_ID,
+                    .instance_id = REMOTE_INSTANCE_ID,
+                    .server_version = "0.1.0-test",
+                    .runtime_capabilities = &headless.protocol.RUNTIME_CAPABILITY_NAMES,
+                    .headless_protocol_version = headless.protocol.HEADLESS_PROTOCOL_VERSION,
+                    .min_supported = headless.protocol.HEADLESS_PROTOCOL_VERSION,
+                    .max_supported = headless.protocol.HEADLESS_PROTOCOL_VERSION,
+                    .protocol_version = PROTOCOL_VERSION,
+                    .pid = 42,
+                    .session_count = 0,
+                    .chat_turn_count = 0,
+                    .capabilities = .{},
+                };
+                return std.json.Stringify.valueAlloc(alloc, .{
+                    .jsonrpc = "2.0",
+                    .id = id_val,
+                    .result = status_res,
+                }, .{}) catch return error.OutOfMemory;
+            }
+            if (std.mem.eql(u8, method, "core.capabilities")) {
+                return std.json.Stringify.valueAlloc(alloc, .{
+                    .jsonrpc = "2.0",
+                    .id = id_val,
+                    .result = .{
+                        .runtime_capabilities = &headless.protocol.RUNTIME_CAPABILITY_NAMES,
+                    },
+                }, .{}) catch return error.OutOfMemory;
+            }
+            if (std.mem.eql(u8, method, "device.self.get")) {
+                return std.json.Stringify.valueAlloc(alloc, .{
+                    .jsonrpc = "2.0",
+                    .id = id_val,
+                    .result = .{
+                        .device_id = REMOTE_DEVICE_ID,
+                        .preset = "full",
+                        .scopes = &[_][]const u8{ "runtime:read", "chat:read", "chat:write" },
+                    },
+                }, .{}) catch return error.OutOfMemory;
+            }
+            if (std.mem.eql(u8, method, "chat.thread.get")) {
+                return std.json.Stringify.valueAlloc(alloc, .{
+                    .jsonrpc = "2.0",
+                    .id = id_val,
+                    .result = .{
+                        .thread = .{
+                            .local_thread_id = "remote-crew-1",
+                            .title = "Remote Release Crew",
+                            .provider = "codex",
+                        },
+                    },
+                }, .{}) catch return error.OutOfMemory;
+            }
+            if (std.mem.eql(u8, method, "workspace.list")) {
+                return std.json.Stringify.valueAlloc(alloc, .{
+                    .jsonrpc = "2.0",
+                    .id = id_val,
+                    .result = .{
+                        .workspaces = &[_]struct { workspace_id: []const u8, default_repository_id: []const u8 }{
+                            .{ .workspace_id = "ws-remote", .default_repository_id = "primary" },
+                        },
+                    },
+                }, .{}) catch return error.OutOfMemory;
+            }
+            if (std.mem.eql(u8, method, "chat.turn.start")) {
+                _ = self.turn_start_calls.fetchAdd(1, .acq_rel);
+                const turn_id = if (params == .object) (jsonString(params.object.get("turn_id") orelse .null) orelse "") else "";
+                const prompt = if (params == .object) (jsonString(params.object.get("prompt") orelse .null) orelse "") else "";
+                self.mutex.lock();
+                const already = self.accepted_turns.contains(turn_id);
+                if (!already) {
+                    const k = self.allocator.dupe(u8, turn_id) catch {
+                        self.mutex.unlock();
+                        return error.OutOfMemory;
+                    };
+                    const v = self.allocator.dupe(u8, prompt) catch {
+                        self.allocator.free(k);
+                        self.mutex.unlock();
+                        return error.OutOfMemory;
+                    };
+                    self.accepted_turns.put(self.allocator, k, v) catch {
+                        self.allocator.free(k);
+                        self.allocator.free(v);
+                        self.mutex.unlock();
+                        return error.OutOfMemory;
+                    };
+                }
+                self.mutex.unlock();
+                // Simulate dropped response / crash AFTER remote B already accepted the turn!
+                if (self.drop_next_turn_start_response.swap(false, .acq_rel)) {
+                    return error.ConnectionClosed;
+                }
+                if (already) {
+                    return std.json.Stringify.valueAlloc(alloc, .{
+                        .jsonrpc = "2.0",
+                        .id = id_val,
+                        .@"error" = .{ .code = headless.protocol.ERR_INVALID_STATE, .message = "turn_id already consumed" },
+                    }, .{}) catch return error.OutOfMemory;
+                }
+                return std.json.Stringify.valueAlloc(alloc, .{
+                    .jsonrpc = "2.0",
+                    .id = id_val,
+                    .result = .{ .turn_id = turn_id, .status = "running" },
+                }, .{}) catch return error.OutOfMemory;
+            }
+            if (std.mem.eql(u8, method, "chat.turn.tail")) {
+                _ = self.turn_tail_calls.fetchAdd(1, .acq_rel);
+                const turn_id = if (params == .object) (jsonString(params.object.get("turn_id") orelse .null) orelse "") else "";
+                self.mutex.lock();
+                const found = self.accepted_turns.contains(turn_id);
+                self.mutex.unlock();
+                if (!found) {
+                    return std.json.Stringify.valueAlloc(alloc, .{
+                        .jsonrpc = "2.0",
+                        .id = id_val,
+                        .@"error" = .{ .code = "not_found", .message = "turn not found" },
+                    }, .{}) catch return error.OutOfMemory;
+                }
+                return std.json.Stringify.valueAlloc(alloc, .{
+                    .jsonrpc = "2.0",
+                    .id = id_val,
+                    .result = .{ .turn_id = turn_id, .status = "running", .events = &[_]u8{} },
+                }, .{}) catch return error.OutOfMemory;
+            }
+            return error.ProtocolRejected;
+        }
+    };
+
+    var mock_b: MockRemoteHost = .{ .allocator = allocator };
+    defer mock_b.deinit();
+
+    // Write one paired profile for remote host B into temp profiles_path.
+    var p = try profile_mod.Profile.createPairedDirect(allocator, std.testing.io, "richetech", "https://richetech.tail.test", null);
+    defer p.deinit(allocator);
+    try p.setPairedDevice(allocator, REMOTE_DEVICE_ID, "verde-runtime/0123456789abcdef0123456789abcdef/device");
+    try p.setExpectedIdentity(allocator, REMOTE_RUNTIME_ID, REMOTE_INSTANCE_ID);
+    p.desired_enabled = true;
+    const profile_id = try arena.dupe(u8, p.id);
+    try profile_store_mod.saveAtPath(allocator, std.testing.io, profiles_path, &.{p});
+
+    const TestClock = struct {
+        now_ms: std.atomic.Value(u64) = .init(1_000_000),
+        fn now(ctx: ?*anyopaque) u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return self.now_ms.load(.acquire);
+        }
+        fn advance(self: *@This(), delta: u64) void {
+            _ = self.now_ms.fetchAdd(delta, .acq_rel);
+        }
+    };
+    var clock: TestClock = .{};
+
+    const H = struct {
+        fn ok(value: std.json.Value) !std.json.ObjectMap {
+            if (value.object.get("error")) |err_val| {
+                std.debug.print("unexpected RPC error: {any}\n", .{err_val});
+                return error.TestExpectedOk;
+            }
+            return value.object.get("result").?.object;
+        }
+        fn configureRouter(d: *Daemon, path: []const u8, b: *MockRemoteHost, clk: *TestClock, pid: []const u8) !void {
+            try d.remote_hosts.configureForTest(.{
+                .profile_path = path,
+                .dependencies = b.dependencies(),
+                .clock_ctx = clk,
+                .clock_fn = TestClock.now,
+                .enabled_override = true,
+                .busy_retry_budget_ms = 1_000,
+                .initial_connect_wait_ms = 1_000,
+                .rpc_timeout_ms = 5_000,
+            });
+            try d.remote_hosts.hydrateDeviceCredential(pid, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+        }
+    };
+
+    var saved_runtime_id: []const u8 = "";
+    var saved_instance_id: []const u8 = "";
+    var juniper_id: []const u8 = "";
+    var juniper_thread: []const u8 = "";
+    var dec_offline_id: []const u8 = "";
+    var dec_drop_id: []const u8 = "";
+
+    // Phase 1: resolve remote decision #1 while B is OFFLINE, and remote decision #2 while B DROPS the response.
+    {
+        var daemon = Daemon.initWithPrefPath(allocator, root);
+        defer daemon.deinit();
+        saved_runtime_id = try arena.dupe(u8, daemon.runtime_id);
+        saved_instance_id = try arena.dupe(u8, daemon.instance_id);
+        try attachTestRuntimeStoreService(&daemon, db_path);
+        defer detachTestStoreService(&daemon);
+        const svc = daemon.store_service.?;
+        try H.configureRouter(&daemon, profiles_path, &mock_b, &clock, profile_id);
+
+        const juniper = (try companions.create(&svc.store, std.testing.io, arena, root, .{ .name = "Juniper", .provider = "codex", .model = "gpt-5" }, 10)).companion;
+        juniper_id = try arena.dupe(u8, juniper.id);
+        juniper_thread = try arena.dupe(u8, juniper.thread_id);
+        const token = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, juniper.thread_id);
+
+        // Allow companion to access remote host B + remote workspace.
+        try remote_hosts_store.setHostAccess(svc.store.conn, juniper.id, .all, &.{}, nowMs());
+        try remote_hosts_store.addRemoteWorkspaceGrant(svc.store.conn, juniper.id, REMOTE_RUNTIME_ID, "ws-remote");
+
+        // Warm up host discovery while B is online.
+        const paired_warm = try daemon.remote_hosts.listPairedHostsAlloc(arena, false);
+        try std.testing.expectEqual(@as(usize, 1), paired_warm.len);
+        try std.testing.expect(paired_warm[0].ready and !paired_warm[0].offline);
+
+        // Create remote decision #1 and take B OFFLINE before user answers.
+        const c1 = try H.ok(try testPrRpc(&daemon, arena, companion_decisions.METHOD_CREATE, .{
+            .caller_token = token,
+            .title = "Cut remote Play internal build",
+            .question = "Ship build from richetech?",
+            .waiting_on = "Remote Release Crew on richetech",
+            .origin_kind = "crew",
+            .runtime_id = REMOTE_RUNTIME_ID,
+            .workspace_id = "ws-remote",
+            .thread_id = "remote-crew-1",
+            .blocking = true,
+        }));
+        dec_offline_id = try arena.dupe(u8, c1.get("decision").?.object.get("id").?.string);
+
+        mock_b.offline.store(true, .release);
+        const res1 = try H.ok(try testPrRpc(&daemon, arena, companion_decisions.METHOD_RESOLVE, .{
+            .caller_token = token,
+            .id = dec_offline_id,
+            .answer = "Yes, ship from richetech.",
+            .route_to_target = true,
+        }));
+        try std.testing.expect(!res1.get("continuation_dispatched").?.bool);
+        try std.testing.expectEqualStrings("deferred", res1.get("continuation_outcome").?.string);
+        try std.testing.expectEqualStrings("pending", res1.get("decision").?.object.get("continuation_state").?.string);
+        try std.testing.expectEqual(@as(u32, 0), mock_b.turn_start_calls.load(.acquire));
+
+        // Bring B online, advance past reconnect backoff, wait until host B reconnects,
+        // then create remote decision #2 and drop the `chat.turn.start` response AFTER B accepted it!
+        mock_b.offline.store(false, .release);
+        const ready_deadline = nowMs() + 5_000;
+        while (nowMs() < ready_deadline) {
+            clock.advance(60_000);
+            const cur = try daemon.remote_hosts.listPairedHostsAlloc(arena, false);
+            if (cur.len == 1 and cur[0].ready and !cur[0].offline) break;
+            sleepMs(10);
+        }
+        const c2 = try H.ok(try testPrRpc(&daemon, arena, companion_decisions.METHOD_CREATE, .{
+            .caller_token = token,
+            .title = "Approve remote migration",
+            .question = "Run schema migration on richetech?",
+            .waiting_on = "Remote DB Crew on richetech",
+            .origin_kind = "crew",
+            .runtime_id = REMOTE_RUNTIME_ID,
+            .workspace_id = "ws-remote",
+            .thread_id = "remote-crew-1",
+            .blocking = true,
+        }));
+        dec_drop_id = try arena.dupe(u8, c2.get("decision").?.object.get("id").?.string);
+
+        mock_b.drop_next_turn_start_response.store(true, .release);
+        const res2 = try H.ok(try testPrRpc(&daemon, arena, companion_decisions.METHOD_RESOLVE, .{
+            .caller_token = token,
+            .id = dec_drop_id,
+            .answer = "Yes, run migration now.",
+            .route_to_target = true,
+        }));
+        // B already accepted `decision:<dec_drop_id>` once, while A saw ConnectionClosed and kept `sending` + `pending`!
+        try std.testing.expect(!res2.get("continuation_dispatched").?.bool);
+        try std.testing.expectEqualStrings("deferred", res2.get("continuation_outcome").?.string);
+        try std.testing.expectEqualStrings("pending", res2.get("decision").?.object.get("continuation_state").?.string);
+        try std.testing.expectEqual(@as(u32, 1), mock_b.turn_start_calls.load(.acquire));
+        const drop_key = try std.fmt.allocPrint(arena, "decision:{s}", .{dec_drop_id});
+        const sending_row = (try remote_hosts_store.findRemoteTask(svc.store.conn, arena, drop_key)).?;
+        try std.testing.expectEqualStrings("sending", sending_row.state);
+
+        // Simulate retry timers expiring right before daemon A crashes & restarts.
+        try svc.store.conn.exec("update companion_decisions set continuation_next_retry_at_ms=0 where continuation_state='pending'", .{});
+    }
+
+    // Phase 2: daemon A restarts from durable SQLite DB while B is online!
+    {
+        var daemon = Daemon.initWithPrefPath(allocator, root);
+        defer daemon.deinit();
+        allocator.free(daemon.runtime_id);
+        daemon.runtime_id = try allocator.dupe(u8, saved_runtime_id);
+        allocator.free(daemon.instance_id);
+        daemon.instance_id = try allocator.dupe(u8, saved_instance_id);
+        try attachTestRuntimeStoreService(&daemon, db_path);
+        defer detachTestStoreService(&daemon);
+        const svc = daemon.store_service.?;
+        try H.configureRouter(&daemon, profiles_path, &mock_b, &clock, profile_id);
+        const token = try caller_token.mintAlloc(arena, companions.HOME_WORKSPACE_ID, juniper_thread);
+
+        try std.testing.expect(decisionContinuationsDue(&daemon));
+        dispatchDecisionContinuationsForTest(&daemon);
+
+        // Decision #1 (was offline) delivered ONCE after retry!
+        const d1 = (try companion_decisions.findDecision(svc.store.conn, arena, juniper_id, null, dec_offline_id)).?;
+        try std.testing.expectEqualStrings("dispatched", d1.continuation_state);
+        try std.testing.expect(d1.continuation_dispatched_at_ms != null);
+
+        // Decision #2 (response dropped after B accepted) reconciled via `chat.turn.tail` WITHOUT calling `chat.turn.start` a second time!
+        const d2 = (try companion_decisions.findDecision(svc.store.conn, arena, juniper_id, null, dec_drop_id)).?;
+        try std.testing.expectEqualStrings("dispatched", d2.continuation_state);
+        try std.testing.expect(d2.continuation_dispatched_at_ms != null);
+        try std.testing.expect(mock_b.turn_tail_calls.load(.acquire) >= 1);
+
+        // Total `chat.turn.start` calls across BOTH decisions = EXACTLY 2 (one for #1, one for #2 — ZERO duplicates!).
+        try std.testing.expectEqual(@as(u32, 2), mock_b.turn_start_calls.load(.acquire));
+
+        const k1 = try std.fmt.allocPrint(arena, "decision:{s}", .{dec_offline_id});
+        const k2 = try std.fmt.allocPrint(arena, "decision:{s}", .{dec_drop_id});
+        try std.testing.expect(mock_b.accepted_turns.contains(k1));
+        try std.testing.expect(mock_b.accepted_turns.contains(k2));
+        try std.testing.expect(std.mem.indexOf(u8, mock_b.accepted_turns.get(k1).?, "Yes, ship from richetech.") != null);
+        try std.testing.expect(std.mem.indexOf(u8, mock_b.accepted_turns.get(k2).?, "Yes, run migration now.") != null);
+
+        // Further dispatches or duplicate resolve RPCs send ZERO additional remote calls!
+        dispatchDecisionContinuationsForTest(&daemon);
+        const dup = try H.ok(try testPrRpc(&daemon, arena, companion_decisions.METHOD_RESOLVE, .{
+            .caller_token = token,
+            .id = dec_drop_id,
+            .answer = "Yes, run migration now.",
+            .route_to_target = true,
+        }));
+        try std.testing.expect(dup.get("already_resolved").?.bool);
+        try std.testing.expect(dup.get("continuation_dispatched").?.bool);
+        try std.testing.expectEqual(@as(u32, 2), mock_b.turn_start_calls.load(.acquire));
+        try std.testing.expect(!decisionContinuationsDue(&daemon));
+    }
 }
 
 test "reply_to: validated, stored beside the user row, listed, tailed, steered and quoted to the provider" {

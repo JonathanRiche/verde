@@ -89,6 +89,10 @@ pub const NeedsYouCard = struct {
     /// `workspace_request`.
     workspace_label: []const u8 = "",
     reason: []const u8 = "",
+    /// `decision`: durable pending user decision fields.
+    decision_id: []const u8 = "",
+    waiting_on: []const u8 = "",
+    relevance: []const u8 = "",
     created_at_ms: i64 = 0,
     detail_json: []const u8 = "{}",
 };
@@ -146,7 +150,7 @@ pub const State = struct {
 };
 
 const reads = [_][]const u8{ "companion_activity_refresh", "companion_memory_refresh", "companion_needs_you_refresh", "companion_crew_index_refresh" };
-const writes = [_][]const u8{ "companion_memory_write", "companion_memory_undo", "companion_routine_resolve", "companion_access_resolve", "companion_self_change_resolve", "companion_ask" };
+const writes = [_][]const u8{ "companion_memory_write", "companion_memory_undo", "companion_routine_resolve", "companion_access_resolve", "companion_self_change_resolve", "companion_decision_update", "companion_ask" };
 
 const ActivityRefresh = struct { id: []const u8, limit: ?u32 = null, before_ms: ?i64 = null };
 const Id = struct { id: []const u8 };
@@ -156,6 +160,7 @@ const MemoryUndo = struct { id: []const u8, memory_id: []const u8 };
 const RoutineResolve = struct { id: []const u8, schedule_id: []const u8, approve: bool };
 const SelfChangeResolve = struct { id: []const u8, request_id: []const u8, approve: bool };
 const AccessResolve = struct { id: []const u8, request_id: []const u8, action: []const u8 };
+const DecisionUpdate = struct { id: []const u8, decision_id: []const u8, action: []const u8, snooze_ms: ?i64 = null, note: ?[]const u8 = null };
 const Ask = struct { id: []const u8, text: []const u8, workspace_id: ?[]const u8 = null, thread_id: ?[]const u8 = null };
 
 pub fn owns(tag: []const u8) bool {
@@ -174,6 +179,7 @@ pub fn receiptFields(context: []const u8) ?[]const u8 {
     if (eq(context, "companion_routine_resolve")) return "id schedule_id approve";
     if (eq(context, "companion_access_resolve")) return "id request_id action";
     if (eq(context, "companion_self_change_resolve")) return "id request_id approve";
+    if (eq(context, "companion_decision_update")) return "id decision_id action snooze_ms note";
     if (eq(context, "companion_ask")) return "id text workspace_id thread_id";
     return null;
 }
@@ -195,6 +201,8 @@ pub fn validate(a: A, tag: []const u8, event: V) E!void {
         _ = try h.decode(AccessResolve, a, event);
     } else if (eq(tag, "companion_self_change_resolve")) {
         _ = try h.decode(SelfChangeResolve, a, event);
+    } else if (eq(tag, "companion_decision_update")) {
+        _ = try h.decode(DecisionUpdate, a, event);
     } else if (eq(tag, "companion_ask")) {
         _ = try h.decode(Ask, a, event);
     }
@@ -277,6 +285,17 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, id: []const u8, event: V) E!v
         try params.put(a, "request_id", .{ .string = r.request_id });
         try params.put(a, "approve", .{ .bool = r.approve });
         rpc_id = try rpc.request(tx, "companion.self_change.resolve", V{ .object = params }, c.write);
+    } else if (eq(tag, "companion_decision_update")) {
+        const r = try h.decode(DecisionUpdate, a, event);
+        if (!c.ref(r.decision_id)) return c.receipt(tx, id, "failed", c.failure("invalid_params", "That pending decision can't be found."));
+        if (!isValidDecisionAction(r.action)) return c.receipt(tx, id, "failed", c.failure("invalid_params", "Choose snooze, unsnooze, dismiss or retire."));
+        var dparams: std.json.ObjectMap = .empty;
+        try dparams.put(a, "companion_id", .{ .string = companion_id });
+        try dparams.put(a, "id", .{ .string = r.decision_id });
+        try dparams.put(a, "action", .{ .string = r.action });
+        if (r.snooze_ms) |ms| try dparams.put(a, "snooze_ms", .{ .integer = ms });
+        if (r.note) |note| try dparams.put(a, "note", .{ .string = note });
+        rpc_id = try rpc.request(tx, "companion.decision.update", V{ .object = dparams }, c.write);
     } else {
         // companion_ask
         const r = try h.decode(Ask, a, event);
@@ -338,7 +357,7 @@ pub fn mutated(tx: *h.Transaction, op: c.Op, result: rpc.Result) E!void {
 
 fn markAfterWrite(ps: *State, op: c.Op) void {
     if ((eq(op.kind, "companion_memory_write") or eq(op.kind, "companion_memory_undo")) and eq(ps.memory.companion_id, op.companion_id)) ps.memory_read.dirty = true;
-    if (eq(op.kind, "companion_routine_resolve") or eq(op.kind, "companion_access_resolve") or eq(op.kind, "companion_self_change_resolve")) ps.needs_read.dirty = true;
+    if (eq(op.kind, "companion_routine_resolve") or eq(op.kind, "companion_access_resolve") or eq(op.kind, "companion_self_change_resolve") or eq(op.kind, "companion_decision_update")) ps.needs_read.dirty = true;
     if (eq(ps.activity.companion_id, op.companion_id) and !eq(op.kind, "companion_ask")) ps.activity_read.dirty = true;
 }
 
@@ -556,10 +575,11 @@ fn needsRead(tx: *h.Transaction, r: rpc.Result) E!void {
         const approval = p.s(row, "approval_id");
         const request = p.s(row, "request_id");
         const schedule = p.s(row, "schedule_id");
+        const decision = p.s(row, "decision_id");
         const own = p.s(row, "id");
         try add(NeedsYouCard, a, &cards, .{
             .kind = kind,
-            .id = if (own.len > 0) own else if (approval.len > 0) approval else if (request.len > 0) request else schedule,
+            .id = if (own.len > 0) own else if (decision.len > 0) decision else if (approval.len > 0) approval else if (request.len > 0) request else schedule,
             .companion_id = p.s(row, "companion_id"),
             .title = p.s(row, "title"),
             .summary = p.s(row, "summary"),
@@ -574,6 +594,9 @@ fn needsRead(tx: *h.Transaction, r: rpc.Result) E!void {
             .prompt = p.s(row, "prompt"),
             .workspace_label = p.s(row, "workspace_label"),
             .reason = p.s(row, "reason"),
+            .decision_id = decision,
+            .waiting_on = p.s(row, "waiting_on"),
+            .relevance = p.s(row, "relevance"),
             .created_at_ms = p.num(p.get(row, "created_at_ms")) orelse 0,
             .detail_json = try h.encode(a, row),
         });
@@ -629,6 +652,10 @@ pub fn isValidTopicName(name: []const u8) bool {
 
 pub fn isValidAccessAction(action: []const u8) bool {
     return eq(action, "allow_once") or eq(action, "add") or eq(action, "deny");
+}
+
+pub fn isValidDecisionAction(action: []const u8) bool {
+    return eq(action, "snooze") or eq(action, "unsnooze") or eq(action, "dismiss") or eq(action, "retire") or eq(action, "obsolete");
 }
 
 fn sameFilter(x: ?[]const u8, y: ?[]const u8) bool {

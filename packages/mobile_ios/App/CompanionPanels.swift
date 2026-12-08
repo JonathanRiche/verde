@@ -12,6 +12,7 @@ func companionCardActions(_ card: CompanionNeedsYouCard, name: String) -> [Strin
     case .approval?: return ["Approve", "Deny"] + (card.thread_id.isEmpty ? [] : ["Open"])
     case .workspaceRequest?: return ["Allow once", "Add to \(name)'s workspaces", "Deny"]
     case .routineProposal?, .selfChange?: return ["Approve", "Deny"]
+    case .decision?: return (card.thread_id.isEmpty ? [] : ["Open"]) + ["Snooze", "Dismiss"]
     case .blocked?, nil: return card.thread_id.isEmpty ? [] : ["Open"]
     }
 }
@@ -23,6 +24,7 @@ func companionCardTitle(_ card: CompanionNeedsYouCard, name: String) -> String {
     case .workspaceRequest?: return "\(name) wants a new workspace" + (card.workspace_label.isEmpty ? "" : ": " + card.workspace_label)
     case .routineProposal?: return "Proposed routine" + (card.title.isEmpty ? "" : ": " + card.title)
     case .selfChange?: return card.title.isEmpty ? "\(name) wants more independence" : "\(name) wants to change: " + card.title
+    case .decision?: return card.title.isEmpty ? "Decision needed" : "Decision: " + card.title
     case .blocked?, nil: return card.title.isEmpty ? "Needs your input" : card.title
     }
 }
@@ -48,8 +50,14 @@ struct CompanionNeedsYouCardView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(companionCardTitle(card, name: name)).font(VerdeTheme.ui(14, bold: true)).textSelection(.enabled)
-            let detail = [card.summary, card.reason, card.schedule.isEmpty ? "" : "Schedule: " + card.schedule, card.prompt]
-                .filter { !$0.isEmpty }
+            let detail = [
+                card.summary,
+                card.reason,
+                card.reason.isEmpty && !card.waiting_on.isEmpty ? "Waiting: " + card.waiting_on : "",
+                card.reason.isEmpty ? card.relevance : "",
+                card.schedule.isEmpty ? "" : "Schedule: " + card.schedule,
+                card.prompt,
+            ].filter { !$0.isEmpty }
             ForEach(Array(detail.enumerated()), id: \.offset) { _, line in
                 Text(line).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.muted).lineLimit(6).textSelection(.enabled)
             }
@@ -80,6 +88,11 @@ struct CompanionNeedsYouCardView: View {
         case .selfChange?:
             button("Approve", primary: true) { await model.resolveSelfChange(companionID, requestID: card.request_id, approve: true) }
             button("Deny") { await model.resolveSelfChange(companionID, requestID: card.request_id, approve: false) }
+        case .decision?:
+            let decisionID = card.decision_id.isEmpty ? card.id : card.decision_id
+            if !card.thread_id.isEmpty { openButton }
+            button("Snooze") { await model.updateDecision(companionID, decisionID: decisionID, action: "snooze", snoozeMs: 2 * 60 * 60 * 1000) }
+            button("Dismiss") { await model.updateDecision(companionID, decisionID: decisionID, action: "dismiss") }
         case .blocked?, nil:
             if !card.thread_id.isEmpty { openButton }
         }

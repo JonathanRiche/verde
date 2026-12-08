@@ -577,6 +577,25 @@ data class EventNetworkChanged(
 ) : Event()
 
 @Serializable
+@SerialName("client_info")
+data class EventClientInfo(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `platform`: String,
+    val `app_version`: String,
+    val `build`: String,
+    val `os_version`: String = "",
+    val `device_model`: String = "",
+    val `locale`: String = "",
+    val `notification_permission`: String? = null,
+    val `app_lock_enabled`: Boolean? = null,
+    val `background_restricted`: Boolean? = null,
+    val `battery_optimized`: Boolean? = null,
+    val `companion_bubble`: Boolean? = null,
+) : Event()
+
+@Serializable
 @SerialName("http_response")
 data class EventHttpResponse(
     val `api_version`: Long = 1,
@@ -1656,6 +1675,20 @@ data class EventCompanionSelfChangeResolve(
 ) : Event()
 
 @Serializable
+@SerialName("companion_decision_update")
+data class EventCompanionDecisionUpdate(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `id`: String,
+    val `decision_id`: String,
+    val `action`: String,
+    val `snooze_ms`: Long? = null,
+    val `note`: String? = null,
+) : Event()
+
+@Serializable
 @SerialName("companion_ask")
 data class EventCompanionAsk(
     val `api_version`: Long = 1,
@@ -1855,6 +1888,54 @@ data class EventAttachmentRelease(
     val `wall_time_ms`: Long,
     val `intent_id`: String,
     val `key`: String,
+) : Event()
+
+@Serializable
+@SerialName("peer_intro_status")
+data class EventPeerIntroStatus(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+) : Event()
+
+@Serializable
+@SerialName("peer_intro_grant")
+data class EventPeerIntroGrant(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `peer_runtime_id`: String,
+    val `peer_label`: String,
+    val `preset`: String? = null,
+    val `force_reintroduce`: Boolean = false,
+) : Event()
+
+@Serializable
+@SerialName("peer_intro_accept")
+data class EventPeerIntroAccept(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
+    val `target_runtime_id`: String,
+    val `target_instance_id`: String? = null,
+    val `target_label`: String,
+    val `grant_id`: String,
+    val `pairing_token`: String,
+    val `expires_at_ms`: Long? = null,
+    val `endpoints`: List<PeerIntroEndpoint>,
+    val `force_reintroduce`: Boolean = false,
+) : Event()
+
+@Serializable
+@SerialName("peer_intro_clear_grant")
+data class EventPeerIntroClearGrant(
+    val `api_version`: Long = 1,
+    val `now_ms`: Long,
+    val `wall_time_ms`: Long,
+    val `intent_id`: String,
 ) : Event()
 
 @Serializable
@@ -3478,6 +3559,9 @@ data class CompanionNeedsYouCard(
     val `prompt`: String = "",
     val `workspace_label`: String = "",
     val `reason`: String = "",
+    val `decision_id`: String = "",
+    val `waiting_on`: String = "",
+    val `relevance`: String = "",
     val `created_at_ms`: Long = 0,
     val `detail_json`: String = "{}",
 )
@@ -3863,5 +3947,88 @@ data class AttachmentsQuery(
     val `api_version`: Long,
     val `revision`: String,
     val `data`: AttachmentsView?,
+    val `error`: LocalError?,
+)
+
+@Serializable
+data class PeerIntroEndpoint(
+    val `kind`: String,
+    val `https_url`: String,
+    val `wss_url`: String? = null,
+    val `spki_sha256`: String? = null,
+)
+
+@Serializable
+data class PeerIntroPairedPeer(
+    val `runtime_id`: String,
+    val `profile_id`: String,
+    val `label`: String,
+    val `device_id`: String? = null,
+    val `revoked`: Boolean = false,
+)
+
+@Serializable
+data class PeerIntroRevokedPeer(
+    val `peer_runtime_id`: String,
+    val `direction`: String,
+    val `reason`: String,
+    val `revoked_at_ms`: Long,
+)
+
+@Serializable
+data class PeerIntroStatus(
+    val `intent_id`: String,
+    val `runtime_id`: String,
+    val `instance_id`: String,
+    val `label`: String,
+    val `intro_authorized`: Boolean = false,
+    val `endpoints`: List<PeerIntroEndpoint> = emptyList(),
+    val `paired_peers`: List<PeerIntroPairedPeer> = emptyList(),
+    val `revoked_peers`: List<PeerIntroRevokedPeer> = emptyList(),
+)
+
+@Serializable
+data class PeerIntroGrant(
+    val `intent_id`: String,
+    val `status`: String,
+    val `runtime_id`: String,
+    val `instance_id`: String? = null,
+    val `label`: String? = null,
+    val `grant_id`: String? = null,
+    val `pairing_token`: String? = null,
+    val `expires_at_ms`: Long? = null,
+    val `scopes`: List<String> = emptyList(),
+    val `preset`: String? = null,
+    val `max_access_mode`: String? = null,
+    val `endpoints`: List<PeerIntroEndpoint> = emptyList(),
+)
+
+@Serializable
+data class PeerIntroAccept(
+    val `intent_id`: String,
+    val `status`: String,
+    val `runtime_id`: String,
+    val `profile_id`: String? = null,
+    val `device_id`: String? = null,
+)
+
+@Serializable
+data class PeerIntroView(
+    val `supported`: Boolean,
+    val `can_manage_devices`: Boolean,
+    val `origin`: String? = null,
+    val `spki_sha256`: String? = null,
+    val `loading`: Boolean = false,
+    val `status`: PeerIntroStatus? = null,
+    val `grant`: PeerIntroGrant? = null,
+    val `accept`: PeerIntroAccept? = null,
+    val `error`: LocalError? = null,
+)
+
+@Serializable
+data class PeerIntroQuery(
+    val `api_version`: Long,
+    val `revision`: String,
+    val `data`: PeerIntroView?,
     val `error`: LocalError?,
 )

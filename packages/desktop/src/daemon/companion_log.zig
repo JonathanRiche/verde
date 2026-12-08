@@ -32,6 +32,10 @@ pub const Kind = enum {
     @"error",
     /// The companion changed its own profile, autonomy, scope or setup.
     self_update,
+    /// A companion invoked a tool targeting a paired remote host.
+    remote,
+    /// Pending user decision recorded, reminded, resolved, or retired.
+    decision,
 };
 
 pub const Activity = struct {
@@ -43,6 +47,9 @@ pub const Activity = struct {
     routine_id: ?[]const u8 = null,
     approval_id: ?[]const u8 = null,
     outcome: ?[]const u8 = null,
+    runtime_id: ?[]const u8 = null,
+    host_label: ?[]const u8 = null,
+    tool: ?[]const u8 = null,
 };
 
 pub const MemoryOp = enum { remember, forget, edit };
@@ -85,6 +92,9 @@ pub fn appendActivityChecked(io: std.Io, allocator: std.mem.Allocator, pref_path
         .routine_id = try optionalField(arena, event.routine_id),
         .approval_id = try optionalField(arena, event.approval_id),
         .outcome = try optionalField(arena, event.outcome),
+        .runtime_id = try optionalRuntimeIdField(arena, event.runtime_id),
+        .host_label = try optionalField(arena, event.host_label),
+        .tool = try optionalField(arena, event.tool),
     }, .{ .emit_null_optional_fields = false });
     if (!try appendLine(io, arena, path, line)) {
         log.warn("companion activity log is full id={s} month={s}; dropping events", .{ companion_id, month });
@@ -140,6 +150,9 @@ pub const ActivityRecord = struct {
     routine_id: ?[]const u8 = null,
     approval_id: ?[]const u8 = null,
     outcome: ?[]const u8 = null,
+    runtime_id: ?[]const u8 = null,
+    host_label: ?[]const u8 = null,
+    tool: ?[]const u8 = null,
 };
 
 pub const MAX_LIST: usize = 500;
@@ -237,6 +250,23 @@ fn optionalField(arena: std.mem.Allocator, value: ?[]const u8) !?[]const u8 {
     return try scrubAlloc(arena, text, MAX_FIELD_BYTES);
 }
 
+/// Validates a non-secret 32-char hex runtime_id without tripping the generic
+/// 32-char token scrubber. Anything else falls back to `scrubAlloc`.
+fn optionalRuntimeIdField(arena: std.mem.Allocator, value: ?[]const u8) !?[]const u8 {
+    const text = value orelse return null;
+    if (text.len == 32) {
+        var all_hex = true;
+        for (text) |byte| {
+            if (!std.ascii.isHex(byte) or std.ascii.isUpper(byte)) {
+                all_hex = false;
+                break;
+            }
+        }
+        if (all_hex) return try arena.dupe(u8, text);
+    }
+    return try scrubAlloc(arena, text, MAX_FIELD_BYTES);
+}
+
 /// One line, at most `cap` bytes (UTF-8 safe), with anything that looks
 /// like a credential replaced by `[redacted]`.
 pub fn scrubAlloc(arena: std.mem.Allocator, text: []const u8, cap: usize) ![]const u8 {
@@ -251,6 +281,13 @@ pub fn scrubAlloc(arena: std.mem.Allocator, text: []const u8, cap: usize) ![]con
         }
         if (std.ascii.isControl(byte)) {
             index += 1;
+            continue;
+        }
+        if (std.mem.startsWith(u8, text[index..], "verde://pair")) {
+            var end = index;
+            while (end < text.len and !std.ascii.isWhitespace(text[end])) end += 1;
+            try out.appendSlice(arena, "[redacted]");
+            index = end;
             continue;
         }
         if (isTokenByte(byte) and (index == 0 or !isTokenByte(text[index - 1]))) {
@@ -278,7 +315,7 @@ fn isTokenByte(byte: u8) bool {
 }
 
 fn looksSecret(token: []const u8) bool {
-    const prefixes = [_][]const u8{ "sk-", "sk_", "ghp_", "gho_", "ghs_", "github_pat_", "xox", "AKIA", "AIza", "glpat-", "eyJ" };
+    const prefixes = [_][]const u8{ "sk-", "sk_", "ghp_", "gho_", "ghs_", "github_pat_", "xox", "AKIA", "AIza", "glpat-", "eyJ", "vct1." };
     for (prefixes) |prefix| {
         if (token.len >= prefix.len + 12 and std.mem.startsWith(u8, token, prefix)) return true;
     }
@@ -434,4 +471,35 @@ test "companion log: memory log records chained ops with fingerprints" {
         }
     }
     try std.testing.expectEqual(@as(usize, 3), count);
+}
+
+test "companion log: remote audit entries record host and tool and scrub tokens and pair links" {
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    const io = std.testing.io;
+    const ts: i64 = 1_767_225_600_000 + 3_600_000;
+    const rid = "0123456789abcdef0123456789abcdef";
+    try appendActivityChecked(io, std.testing.allocator, dir.pref, "cmp_remote", .{
+        .ts_ms = ts,
+        .kind = .remote,
+        .summary = "list_workspaces on lightning (token vct1.d3M.dGg.0123456789abcdef0123456789abcdef link verde://pair?g=abc&s=secret1234567890 cred 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef)",
+        .workspace_id = "ws-1",
+        .outcome = "ok",
+        .runtime_id = rid,
+        .host_label = "lightning",
+        .tool = "list_workspaces",
+    });
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const list = try listActivity(io, arena_state.allocator(), dir.pref, "cmp_remote", 10, null);
+    try std.testing.expectEqual(@as(usize, 1), list.len);
+    try std.testing.expectEqualStrings("remote", list[0].kind);
+    try std.testing.expectEqualStrings(rid, list[0].runtime_id.?);
+    try std.testing.expectEqualStrings("lightning", list[0].host_label.?);
+    try std.testing.expectEqualStrings("list_workspaces", list[0].tool.?);
+    try std.testing.expectEqualStrings("ok", list[0].outcome.?);
+    try std.testing.expect(std.mem.indexOf(u8, list[0].summary, "vct1.") == null);
+    try std.testing.expect(std.mem.indexOf(u8, list[0].summary, "verde://pair") == null);
+    try std.testing.expect(std.mem.indexOf(u8, list[0].summary, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") == null);
 }

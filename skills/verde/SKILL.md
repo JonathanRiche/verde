@@ -95,6 +95,19 @@ Full parameter lists: [references/mcp-tools.md](references/mcp-tools.md) and
    `link_id`, or none to clear finished ones) unlinks them once you no longer need
    their updates. Clearing never cancels work or deletes the chat.
 
+**Paired remote hosts (companions only):** verified Verde companions can call
+`list_hosts` to see paired machines and pass `host` (`runtime_id`, `profile_id`,
+or unique label) to the covered tools (`list_workspaces`, `list_chat_threads`,
+`read_chat_thread`, `open_chat`, `send_chat_message`, `tail_chat_turn`,
+`approve_chat_turn`, `stop_chat_turn`, `list_linked_chats`,
+`clear_linked_chats`, `list_issues`, `read_issue`, `list_schedules`). Work
+started on a paired host runs there and reports completion, approvals, and
+blockers back to the companion automatically. Non-companion chats cannot use
+remote `host` (`companion_caller_required`), and remote calls never fall back to
+local. Tools needing a desktop GUI (panes, tabs, terminals, browser, processes,
+leases, drafts, `present_chat`, `queue_chat_followup`, schedule mutations,
+`pair_runtime`) stay local-only.
+
 **No Verde thread id** (a TUI agent in a terminal pane, or an external MCP
 client)? Omit `parent_thread_id`; nothing is delivered to you. Task-capable MCP
 clients get a task handle from `send_chat_message`; others read

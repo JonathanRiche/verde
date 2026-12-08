@@ -140,6 +140,7 @@ final class CompanionNavigationTests: XCTestCase {
             PushInbox.shared.open(PushTarget(hostID: "alpha", workspaceID: chatWS, threadID: chatThread, turnID: nil,
                                              kind: "turn_completed", action: .open, companionID: "juniper"))
             try await waitUntil("cold notification at \(width)") { shell.navigation.path == [self.companionRoute] }
+            try await Task.sleep(for: .milliseconds(600))
             assertNoSheet(shell, "cold notification at \(width)")
 
             // A notification for the companion's own thread (no companionID) also opens the companion screen.

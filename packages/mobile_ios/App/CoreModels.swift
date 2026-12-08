@@ -2054,6 +2054,7 @@ enum Event: Codable {
     case `background`(EventBackground)
     case `shutdown`(EventShutdown)
     case `network_changed`(EventNetworkChanged)
+    case `client_info`(EventClientInfo)
     case `http_response`(EventHttpResponse)
     case `ws_open`(EventWsOpen)
     case `ws_message`(EventWsMessage)
@@ -2144,6 +2145,7 @@ enum Event: Codable {
     case `companion_routine_resolve`(EventCompanionRoutineResolve)
     case `companion_access_resolve`(EventCompanionAccessResolve)
     case `companion_self_change_resolve`(EventCompanionSelfChangeResolve)
+    case `companion_decision_update`(EventCompanionDecisionUpdate)
     case `companion_ask`(EventCompanionAsk)
     case `companion_rules_load`(EventCompanionRulesLoad)
     case `companion_rule_upsert`(EventCompanionRuleUpsert)
@@ -2160,6 +2162,10 @@ enum Event: Codable {
     case `companion_brain_switch`(EventCompanionBrainSwitch)
     case `attachment_fetch`(EventAttachmentFetch)
     case `attachment_release`(EventAttachmentRelease)
+    case `peer_intro_status`(EventPeerIntroStatus)
+    case `peer_intro_grant`(EventPeerIntroGrant)
+    case `peer_intro_accept`(EventPeerIntroAccept)
+    case `peer_intro_clear_grant`(EventPeerIntroClearGrant)
     case `companion_crew_refresh`(EventCompanionCrewRefresh)
     case `schedule_refresh`(EventScheduleRefresh)
     case `schedule_create`(EventScheduleCreate)
@@ -2179,6 +2185,7 @@ enum Event: Codable {
         case "background": self = .`background`(try EventBackground(from: decoder))
         case "shutdown": self = .`shutdown`(try EventShutdown(from: decoder))
         case "network_changed": self = .`network_changed`(try EventNetworkChanged(from: decoder))
+        case "client_info": self = .`client_info`(try EventClientInfo(from: decoder))
         case "http_response": self = .`http_response`(try EventHttpResponse(from: decoder))
         case "ws_open": self = .`ws_open`(try EventWsOpen(from: decoder))
         case "ws_message": self = .`ws_message`(try EventWsMessage(from: decoder))
@@ -2269,6 +2276,7 @@ enum Event: Codable {
         case "companion_routine_resolve": self = .`companion_routine_resolve`(try EventCompanionRoutineResolve(from: decoder))
         case "companion_access_resolve": self = .`companion_access_resolve`(try EventCompanionAccessResolve(from: decoder))
         case "companion_self_change_resolve": self = .`companion_self_change_resolve`(try EventCompanionSelfChangeResolve(from: decoder))
+        case "companion_decision_update": self = .`companion_decision_update`(try EventCompanionDecisionUpdate(from: decoder))
         case "companion_ask": self = .`companion_ask`(try EventCompanionAsk(from: decoder))
         case "companion_rules_load": self = .`companion_rules_load`(try EventCompanionRulesLoad(from: decoder))
         case "companion_rule_upsert": self = .`companion_rule_upsert`(try EventCompanionRuleUpsert(from: decoder))
@@ -2285,6 +2293,10 @@ enum Event: Codable {
         case "companion_brain_switch": self = .`companion_brain_switch`(try EventCompanionBrainSwitch(from: decoder))
         case "attachment_fetch": self = .`attachment_fetch`(try EventAttachmentFetch(from: decoder))
         case "attachment_release": self = .`attachment_release`(try EventAttachmentRelease(from: decoder))
+        case "peer_intro_status": self = .`peer_intro_status`(try EventPeerIntroStatus(from: decoder))
+        case "peer_intro_grant": self = .`peer_intro_grant`(try EventPeerIntroGrant(from: decoder))
+        case "peer_intro_accept": self = .`peer_intro_accept`(try EventPeerIntroAccept(from: decoder))
+        case "peer_intro_clear_grant": self = .`peer_intro_clear_grant`(try EventPeerIntroClearGrant(from: decoder))
         case "companion_crew_refresh": self = .`companion_crew_refresh`(try EventCompanionCrewRefresh(from: decoder))
         case "schedule_refresh": self = .`schedule_refresh`(try EventScheduleRefresh(from: decoder))
         case "schedule_create": self = .`schedule_create`(try EventScheduleCreate(from: decoder))
@@ -2305,6 +2317,7 @@ enum Event: Codable {
         case .`background`(let value): try value.encode(to: encoder)
         case .`shutdown`(let value): try value.encode(to: encoder)
         case .`network_changed`(let value): try value.encode(to: encoder)
+        case .`client_info`(let value): try value.encode(to: encoder)
         case .`http_response`(let value): try value.encode(to: encoder)
         case .`ws_open`(let value): try value.encode(to: encoder)
         case .`ws_message`(let value): try value.encode(to: encoder)
@@ -2395,6 +2408,7 @@ enum Event: Codable {
         case .`companion_routine_resolve`(let value): try value.encode(to: encoder)
         case .`companion_access_resolve`(let value): try value.encode(to: encoder)
         case .`companion_self_change_resolve`(let value): try value.encode(to: encoder)
+        case .`companion_decision_update`(let value): try value.encode(to: encoder)
         case .`companion_ask`(let value): try value.encode(to: encoder)
         case .`companion_rules_load`(let value): try value.encode(to: encoder)
         case .`companion_rule_upsert`(let value): try value.encode(to: encoder)
@@ -2411,6 +2425,10 @@ enum Event: Codable {
         case .`companion_brain_switch`(let value): try value.encode(to: encoder)
         case .`attachment_fetch`(let value): try value.encode(to: encoder)
         case .`attachment_release`(let value): try value.encode(to: encoder)
+        case .`peer_intro_status`(let value): try value.encode(to: encoder)
+        case .`peer_intro_grant`(let value): try value.encode(to: encoder)
+        case .`peer_intro_accept`(let value): try value.encode(to: encoder)
+        case .`peer_intro_clear_grant`(let value): try value.encode(to: encoder)
         case .`companion_crew_refresh`(let value): try value.encode(to: encoder)
         case .`schedule_refresh`(let value): try value.encode(to: encoder)
         case .`schedule_create`(let value): try value.encode(to: encoder)
@@ -2668,6 +2686,96 @@ extension EventNetworkChanged {
         try c.encode(self.`network_id`, forKey: .`network_id`)
         var tag = encoder.container(keyedBy: ModelDiscriminator.self)
         try tag.encode("network_changed", forKey: .type)
+    }
+}
+
+struct EventClientInfo: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `platform`: String
+    var `app_version`: String
+    var `build`: String
+    var `os_version`: String = ""
+    var `device_model`: String = ""
+    var `locale`: String = ""
+    var `notification_permission`: String? = nil
+    var `app_lock_enabled`: Bool? = nil
+    var `background_restricted`: Bool? = nil
+    var `battery_optimized`: Bool? = nil
+    var `companion_bubble`: Bool? = nil
+}
+
+extension EventClientInfo {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `platform`
+        case `app_version`
+        case `build`
+        case `os_version`
+        case `device_model`
+        case `locale`
+        case `notification_permission`
+        case `app_lock_enabled`
+        case `background_restricted`
+        case `battery_optimized`
+        case `companion_bubble`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`platform` = try c.decode(String.self, forKey: .`platform`)
+        self.`app_version` = try c.decode(String.self, forKey: .`app_version`)
+        self.`build` = try c.decode(String.self, forKey: .`build`)
+        if !c.contains(.`os_version`) { self.`os_version` = "" } else {
+        self.`os_version` = try c.decode(String.self, forKey: .`os_version`)
+        }
+        if !c.contains(.`device_model`) { self.`device_model` = "" } else {
+        self.`device_model` = try c.decode(String.self, forKey: .`device_model`)
+        }
+        if !c.contains(.`locale`) { self.`locale` = "" } else {
+        self.`locale` = try c.decode(String.self, forKey: .`locale`)
+        }
+        if !c.contains(.`notification_permission`) { self.`notification_permission` = nil } else {
+        self.`notification_permission` = try c.decodeIfPresent(String.self, forKey: .`notification_permission`)
+        }
+        if !c.contains(.`app_lock_enabled`) { self.`app_lock_enabled` = nil } else {
+        self.`app_lock_enabled` = try c.decodeIfPresent(Bool.self, forKey: .`app_lock_enabled`)
+        }
+        if !c.contains(.`background_restricted`) { self.`background_restricted` = nil } else {
+        self.`background_restricted` = try c.decodeIfPresent(Bool.self, forKey: .`background_restricted`)
+        }
+        if !c.contains(.`battery_optimized`) { self.`battery_optimized` = nil } else {
+        self.`battery_optimized` = try c.decodeIfPresent(Bool.self, forKey: .`battery_optimized`)
+        }
+        if !c.contains(.`companion_bubble`) { self.`companion_bubble` = nil } else {
+        self.`companion_bubble` = try c.decodeIfPresent(Bool.self, forKey: .`companion_bubble`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`platform`, forKey: .`platform`)
+        try c.encode(self.`app_version`, forKey: .`app_version`)
+        try c.encode(self.`build`, forKey: .`build`)
+        try c.encode(self.`os_version`, forKey: .`os_version`)
+        try c.encode(self.`device_model`, forKey: .`device_model`)
+        try c.encode(self.`locale`, forKey: .`locale`)
+        try c.encode(self.`notification_permission`, forKey: .`notification_permission`)
+        try c.encode(self.`app_lock_enabled`, forKey: .`app_lock_enabled`)
+        try c.encode(self.`background_restricted`, forKey: .`background_restricted`)
+        try c.encode(self.`battery_optimized`, forKey: .`battery_optimized`)
+        try c.encode(self.`companion_bubble`, forKey: .`companion_bubble`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("client_info", forKey: .type)
     }
 }
 
@@ -6884,6 +6992,64 @@ extension EventCompanionSelfChangeResolve {
     }
 }
 
+struct EventCompanionDecisionUpdate: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `id`: String
+    var `decision_id`: String
+    var `action`: String
+    var `snooze_ms`: Int64? = nil
+    var `note`: String? = nil
+}
+
+extension EventCompanionDecisionUpdate {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `id`
+        case `decision_id`
+        case `action`
+        case `snooze_ms`
+        case `note`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`id` = try c.decode(String.self, forKey: .`id`)
+        self.`decision_id` = try c.decode(String.self, forKey: .`decision_id`)
+        self.`action` = try c.decode(String.self, forKey: .`action`)
+        if !c.contains(.`snooze_ms`) { self.`snooze_ms` = nil } else {
+        self.`snooze_ms` = try c.decodeIfPresent(Int64.self, forKey: .`snooze_ms`)
+        }
+        if !c.contains(.`note`) { self.`note` = nil } else {
+        self.`note` = try c.decodeIfPresent(String.self, forKey: .`note`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`id`, forKey: .`id`)
+        try c.encode(self.`decision_id`, forKey: .`decision_id`)
+        try c.encode(self.`action`, forKey: .`action`)
+        try c.encode(self.`snooze_ms`, forKey: .`snooze_ms`)
+        try c.encode(self.`note`, forKey: .`note`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("companion_decision_update", forKey: .type)
+    }
+}
+
 struct EventCompanionAsk: Codable {
     var `api_version`: UInt32 = 1
     var `now_ms`: Int64
@@ -7717,6 +7883,200 @@ extension EventAttachmentRelease {
         try c.encode(self.`key`, forKey: .`key`)
         var tag = encoder.container(keyedBy: ModelDiscriminator.self)
         try tag.encode("attachment_release", forKey: .type)
+    }
+}
+
+struct EventPeerIntroStatus: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+}
+
+extension EventPeerIntroStatus {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("peer_intro_status", forKey: .type)
+    }
+}
+
+struct EventPeerIntroGrant: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `peer_runtime_id`: String
+    var `peer_label`: String
+    var `preset`: String? = nil
+    var `force_reintroduce`: Bool = false
+}
+
+extension EventPeerIntroGrant {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `peer_runtime_id`
+        case `peer_label`
+        case `preset`
+        case `force_reintroduce`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`peer_runtime_id` = try c.decode(String.self, forKey: .`peer_runtime_id`)
+        self.`peer_label` = try c.decode(String.self, forKey: .`peer_label`)
+        if !c.contains(.`preset`) { self.`preset` = nil } else {
+        self.`preset` = try c.decodeIfPresent(String.self, forKey: .`preset`)
+        }
+        if !c.contains(.`force_reintroduce`) { self.`force_reintroduce` = false } else {
+        self.`force_reintroduce` = try c.decode(Bool.self, forKey: .`force_reintroduce`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`peer_runtime_id`, forKey: .`peer_runtime_id`)
+        try c.encode(self.`peer_label`, forKey: .`peer_label`)
+        try c.encode(self.`preset`, forKey: .`preset`)
+        try c.encode(self.`force_reintroduce`, forKey: .`force_reintroduce`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("peer_intro_grant", forKey: .type)
+    }
+}
+
+struct EventPeerIntroAccept: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `target_runtime_id`: String
+    var `target_instance_id`: String? = nil
+    var `target_label`: String
+    var `grant_id`: String
+    var `pairing_token`: String
+    var `expires_at_ms`: Int64? = nil
+    var `endpoints`: [PeerIntroEndpoint]
+    var `force_reintroduce`: Bool = false
+}
+
+extension EventPeerIntroAccept {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `target_runtime_id`
+        case `target_instance_id`
+        case `target_label`
+        case `grant_id`
+        case `pairing_token`
+        case `expires_at_ms`
+        case `endpoints`
+        case `force_reintroduce`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`target_runtime_id` = try c.decode(String.self, forKey: .`target_runtime_id`)
+        if !c.contains(.`target_instance_id`) { self.`target_instance_id` = nil } else {
+        self.`target_instance_id` = try c.decodeIfPresent(String.self, forKey: .`target_instance_id`)
+        }
+        self.`target_label` = try c.decode(String.self, forKey: .`target_label`)
+        self.`grant_id` = try c.decode(String.self, forKey: .`grant_id`)
+        self.`pairing_token` = try c.decode(String.self, forKey: .`pairing_token`)
+        if !c.contains(.`expires_at_ms`) { self.`expires_at_ms` = nil } else {
+        self.`expires_at_ms` = try c.decodeIfPresent(Int64.self, forKey: .`expires_at_ms`)
+        }
+        self.`endpoints` = try c.decode([PeerIntroEndpoint].self, forKey: .`endpoints`)
+        if !c.contains(.`force_reintroduce`) { self.`force_reintroduce` = false } else {
+        self.`force_reintroduce` = try c.decode(Bool.self, forKey: .`force_reintroduce`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`target_runtime_id`, forKey: .`target_runtime_id`)
+        try c.encode(self.`target_instance_id`, forKey: .`target_instance_id`)
+        try c.encode(self.`target_label`, forKey: .`target_label`)
+        try c.encode(self.`grant_id`, forKey: .`grant_id`)
+        try c.encode(self.`pairing_token`, forKey: .`pairing_token`)
+        try c.encode(self.`expires_at_ms`, forKey: .`expires_at_ms`)
+        try c.encode(self.`endpoints`, forKey: .`endpoints`)
+        try c.encode(self.`force_reintroduce`, forKey: .`force_reintroduce`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("peer_intro_accept", forKey: .type)
+    }
+}
+
+struct EventPeerIntroClearGrant: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+}
+
+extension EventPeerIntroClearGrant {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("peer_intro_clear_grant", forKey: .type)
     }
 }
 
@@ -14290,6 +14650,9 @@ struct CompanionNeedsYouCard: Codable {
     var `prompt`: String = ""
     var `workspace_label`: String = ""
     var `reason`: String = ""
+    var `decision_id`: String = ""
+    var `waiting_on`: String = ""
+    var `relevance`: String = ""
     var `created_at_ms`: Int64 = 0
     var `detail_json`: String = "{}"
 }
@@ -14312,6 +14675,9 @@ extension CompanionNeedsYouCard {
         case `prompt`
         case `workspace_label`
         case `reason`
+        case `decision_id`
+        case `waiting_on`
+        case `relevance`
         case `created_at_ms`
         case `detail_json`
     }
@@ -14363,6 +14729,15 @@ extension CompanionNeedsYouCard {
         if !c.contains(.`reason`) { self.`reason` = "" } else {
         self.`reason` = try c.decode(String.self, forKey: .`reason`)
         }
+        if !c.contains(.`decision_id`) { self.`decision_id` = "" } else {
+        self.`decision_id` = try c.decode(String.self, forKey: .`decision_id`)
+        }
+        if !c.contains(.`waiting_on`) { self.`waiting_on` = "" } else {
+        self.`waiting_on` = try c.decode(String.self, forKey: .`waiting_on`)
+        }
+        if !c.contains(.`relevance`) { self.`relevance` = "" } else {
+        self.`relevance` = try c.decode(String.self, forKey: .`relevance`)
+        }
         if !c.contains(.`created_at_ms`) { self.`created_at_ms` = 0 } else {
         self.`created_at_ms` = try c.decode(Int64.self, forKey: .`created_at_ms`)
         }
@@ -14388,6 +14763,9 @@ extension CompanionNeedsYouCard {
         try c.encode(self.`prompt`, forKey: .`prompt`)
         try c.encode(self.`workspace_label`, forKey: .`workspace_label`)
         try c.encode(self.`reason`, forKey: .`reason`)
+        try c.encode(self.`decision_id`, forKey: .`decision_id`)
+        try c.encode(self.`waiting_on`, forKey: .`waiting_on`)
+        try c.encode(self.`relevance`, forKey: .`relevance`)
         try c.encode(self.`created_at_ms`, forKey: .`created_at_ms`)
         try c.encode(self.`detail_json`, forKey: .`detail_json`)
     }
@@ -16164,6 +16542,374 @@ extension AttachmentsQuery {
         self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
         self.`revision` = try c.decode(String.self, forKey: .`revision`)
         self.`data` = try c.decodeIfPresent(AttachmentsView.self, forKey: .`data`)
+        self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`revision`, forKey: .`revision`)
+        try c.encode(self.`data`, forKey: .`data`)
+        try c.encode(self.`error`, forKey: .`error`)
+    }
+}
+
+struct PeerIntroEndpoint: Codable {
+    var `kind`: String
+    var `https_url`: String
+    var `wss_url`: String? = nil
+    var `spki_sha256`: String? = nil
+}
+
+extension PeerIntroEndpoint {
+    private enum CodingKeys: String, CodingKey {
+        case `kind`
+        case `https_url`
+        case `wss_url`
+        case `spki_sha256`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`kind` = try c.decode(String.self, forKey: .`kind`)
+        self.`https_url` = try c.decode(String.self, forKey: .`https_url`)
+        if !c.contains(.`wss_url`) { self.`wss_url` = nil } else {
+        self.`wss_url` = try c.decodeIfPresent(String.self, forKey: .`wss_url`)
+        }
+        if !c.contains(.`spki_sha256`) { self.`spki_sha256` = nil } else {
+        self.`spki_sha256` = try c.decodeIfPresent(String.self, forKey: .`spki_sha256`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`kind`, forKey: .`kind`)
+        try c.encode(self.`https_url`, forKey: .`https_url`)
+        try c.encode(self.`wss_url`, forKey: .`wss_url`)
+        try c.encode(self.`spki_sha256`, forKey: .`spki_sha256`)
+    }
+}
+
+struct PeerIntroPairedPeer: Codable {
+    var `runtime_id`: String
+    var `profile_id`: String
+    var `label`: String
+    var `device_id`: String? = nil
+    var `revoked`: Bool = false
+}
+
+extension PeerIntroPairedPeer {
+    private enum CodingKeys: String, CodingKey {
+        case `runtime_id`
+        case `profile_id`
+        case `label`
+        case `device_id`
+        case `revoked`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`runtime_id` = try c.decode(String.self, forKey: .`runtime_id`)
+        self.`profile_id` = try c.decode(String.self, forKey: .`profile_id`)
+        self.`label` = try c.decode(String.self, forKey: .`label`)
+        if !c.contains(.`device_id`) { self.`device_id` = nil } else {
+        self.`device_id` = try c.decodeIfPresent(String.self, forKey: .`device_id`)
+        }
+        if !c.contains(.`revoked`) { self.`revoked` = false } else {
+        self.`revoked` = try c.decode(Bool.self, forKey: .`revoked`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`runtime_id`, forKey: .`runtime_id`)
+        try c.encode(self.`profile_id`, forKey: .`profile_id`)
+        try c.encode(self.`label`, forKey: .`label`)
+        try c.encode(self.`device_id`, forKey: .`device_id`)
+        try c.encode(self.`revoked`, forKey: .`revoked`)
+    }
+}
+
+struct PeerIntroRevokedPeer: Codable {
+    var `peer_runtime_id`: String
+    var `direction`: String
+    var `reason`: String
+    var `revoked_at_ms`: Int64
+}
+
+extension PeerIntroRevokedPeer {
+    private enum CodingKeys: String, CodingKey {
+        case `peer_runtime_id`
+        case `direction`
+        case `reason`
+        case `revoked_at_ms`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`peer_runtime_id` = try c.decode(String.self, forKey: .`peer_runtime_id`)
+        self.`direction` = try c.decode(String.self, forKey: .`direction`)
+        self.`reason` = try c.decode(String.self, forKey: .`reason`)
+        self.`revoked_at_ms` = try c.decode(Int64.self, forKey: .`revoked_at_ms`)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`peer_runtime_id`, forKey: .`peer_runtime_id`)
+        try c.encode(self.`direction`, forKey: .`direction`)
+        try c.encode(self.`reason`, forKey: .`reason`)
+        try c.encode(self.`revoked_at_ms`, forKey: .`revoked_at_ms`)
+    }
+}
+
+struct PeerIntroStatus: Codable {
+    var `intent_id`: String
+    var `runtime_id`: String
+    var `instance_id`: String
+    var `label`: String
+    var `intro_authorized`: Bool = false
+    var `endpoints`: [PeerIntroEndpoint] = []
+    var `paired_peers`: [PeerIntroPairedPeer] = []
+    var `revoked_peers`: [PeerIntroRevokedPeer] = []
+}
+
+extension PeerIntroStatus {
+    private enum CodingKeys: String, CodingKey {
+        case `intent_id`
+        case `runtime_id`
+        case `instance_id`
+        case `label`
+        case `intro_authorized`
+        case `endpoints`
+        case `paired_peers`
+        case `revoked_peers`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`runtime_id` = try c.decode(String.self, forKey: .`runtime_id`)
+        self.`instance_id` = try c.decode(String.self, forKey: .`instance_id`)
+        self.`label` = try c.decode(String.self, forKey: .`label`)
+        if !c.contains(.`intro_authorized`) { self.`intro_authorized` = false } else {
+        self.`intro_authorized` = try c.decode(Bool.self, forKey: .`intro_authorized`)
+        }
+        if !c.contains(.`endpoints`) { self.`endpoints` = [] } else {
+        self.`endpoints` = try c.decode([PeerIntroEndpoint].self, forKey: .`endpoints`)
+        }
+        if !c.contains(.`paired_peers`) { self.`paired_peers` = [] } else {
+        self.`paired_peers` = try c.decode([PeerIntroPairedPeer].self, forKey: .`paired_peers`)
+        }
+        if !c.contains(.`revoked_peers`) { self.`revoked_peers` = [] } else {
+        self.`revoked_peers` = try c.decode([PeerIntroRevokedPeer].self, forKey: .`revoked_peers`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`runtime_id`, forKey: .`runtime_id`)
+        try c.encode(self.`instance_id`, forKey: .`instance_id`)
+        try c.encode(self.`label`, forKey: .`label`)
+        try c.encode(self.`intro_authorized`, forKey: .`intro_authorized`)
+        try c.encode(self.`endpoints`, forKey: .`endpoints`)
+        try c.encode(self.`paired_peers`, forKey: .`paired_peers`)
+        try c.encode(self.`revoked_peers`, forKey: .`revoked_peers`)
+    }
+}
+
+struct PeerIntroGrant: Codable {
+    var `intent_id`: String
+    var `status`: String
+    var `runtime_id`: String
+    var `instance_id`: String? = nil
+    var `label`: String? = nil
+    var `grant_id`: String? = nil
+    var `pairing_token`: String? = nil
+    var `expires_at_ms`: Int64? = nil
+    var `scopes`: [String] = []
+    var `preset`: String? = nil
+    var `max_access_mode`: String? = nil
+    var `endpoints`: [PeerIntroEndpoint] = []
+}
+
+extension PeerIntroGrant {
+    private enum CodingKeys: String, CodingKey {
+        case `intent_id`
+        case `status`
+        case `runtime_id`
+        case `instance_id`
+        case `label`
+        case `grant_id`
+        case `pairing_token`
+        case `expires_at_ms`
+        case `scopes`
+        case `preset`
+        case `max_access_mode`
+        case `endpoints`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`status` = try c.decode(String.self, forKey: .`status`)
+        self.`runtime_id` = try c.decode(String.self, forKey: .`runtime_id`)
+        if !c.contains(.`instance_id`) { self.`instance_id` = nil } else {
+        self.`instance_id` = try c.decodeIfPresent(String.self, forKey: .`instance_id`)
+        }
+        if !c.contains(.`label`) { self.`label` = nil } else {
+        self.`label` = try c.decodeIfPresent(String.self, forKey: .`label`)
+        }
+        if !c.contains(.`grant_id`) { self.`grant_id` = nil } else {
+        self.`grant_id` = try c.decodeIfPresent(String.self, forKey: .`grant_id`)
+        }
+        if !c.contains(.`pairing_token`) { self.`pairing_token` = nil } else {
+        self.`pairing_token` = try c.decodeIfPresent(String.self, forKey: .`pairing_token`)
+        }
+        if !c.contains(.`expires_at_ms`) { self.`expires_at_ms` = nil } else {
+        self.`expires_at_ms` = try c.decodeIfPresent(Int64.self, forKey: .`expires_at_ms`)
+        }
+        if !c.contains(.`scopes`) { self.`scopes` = [] } else {
+        self.`scopes` = try c.decode([String].self, forKey: .`scopes`)
+        }
+        if !c.contains(.`preset`) { self.`preset` = nil } else {
+        self.`preset` = try c.decodeIfPresent(String.self, forKey: .`preset`)
+        }
+        if !c.contains(.`max_access_mode`) { self.`max_access_mode` = nil } else {
+        self.`max_access_mode` = try c.decodeIfPresent(String.self, forKey: .`max_access_mode`)
+        }
+        if !c.contains(.`endpoints`) { self.`endpoints` = [] } else {
+        self.`endpoints` = try c.decode([PeerIntroEndpoint].self, forKey: .`endpoints`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`status`, forKey: .`status`)
+        try c.encode(self.`runtime_id`, forKey: .`runtime_id`)
+        try c.encode(self.`instance_id`, forKey: .`instance_id`)
+        try c.encode(self.`label`, forKey: .`label`)
+        try c.encode(self.`grant_id`, forKey: .`grant_id`)
+        try c.encode(self.`pairing_token`, forKey: .`pairing_token`)
+        try c.encode(self.`expires_at_ms`, forKey: .`expires_at_ms`)
+        try c.encode(self.`scopes`, forKey: .`scopes`)
+        try c.encode(self.`preset`, forKey: .`preset`)
+        try c.encode(self.`max_access_mode`, forKey: .`max_access_mode`)
+        try c.encode(self.`endpoints`, forKey: .`endpoints`)
+    }
+}
+
+struct PeerIntroAccept: Codable {
+    var `intent_id`: String
+    var `status`: String
+    var `runtime_id`: String
+    var `profile_id`: String? = nil
+    var `device_id`: String? = nil
+}
+
+extension PeerIntroAccept {
+    private enum CodingKeys: String, CodingKey {
+        case `intent_id`
+        case `status`
+        case `runtime_id`
+        case `profile_id`
+        case `device_id`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`status` = try c.decode(String.self, forKey: .`status`)
+        self.`runtime_id` = try c.decode(String.self, forKey: .`runtime_id`)
+        if !c.contains(.`profile_id`) { self.`profile_id` = nil } else {
+        self.`profile_id` = try c.decodeIfPresent(String.self, forKey: .`profile_id`)
+        }
+        if !c.contains(.`device_id`) { self.`device_id` = nil } else {
+        self.`device_id` = try c.decodeIfPresent(String.self, forKey: .`device_id`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`status`, forKey: .`status`)
+        try c.encode(self.`runtime_id`, forKey: .`runtime_id`)
+        try c.encode(self.`profile_id`, forKey: .`profile_id`)
+        try c.encode(self.`device_id`, forKey: .`device_id`)
+    }
+}
+
+struct PeerIntroView: Codable {
+    var `supported`: Bool
+    var `can_manage_devices`: Bool
+    var `origin`: String? = nil
+    var `spki_sha256`: String? = nil
+    var `loading`: Bool = false
+    var `status`: PeerIntroStatus? = nil
+    var `grant`: PeerIntroGrant? = nil
+    var `accept`: PeerIntroAccept? = nil
+    var `error`: LocalError? = nil
+}
+
+extension PeerIntroView {
+    private enum CodingKeys: String, CodingKey {
+        case `supported`
+        case `can_manage_devices`
+        case `origin`
+        case `spki_sha256`
+        case `loading`
+        case `status`
+        case `grant`
+        case `accept`
+        case `error`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`supported` = try c.decode(Bool.self, forKey: .`supported`)
+        self.`can_manage_devices` = try c.decode(Bool.self, forKey: .`can_manage_devices`)
+        if !c.contains(.`origin`) { self.`origin` = nil } else {
+        self.`origin` = try c.decodeIfPresent(String.self, forKey: .`origin`)
+        }
+        if !c.contains(.`spki_sha256`) { self.`spki_sha256` = nil } else {
+        self.`spki_sha256` = try c.decodeIfPresent(String.self, forKey: .`spki_sha256`)
+        }
+        if !c.contains(.`loading`) { self.`loading` = false } else {
+        self.`loading` = try c.decode(Bool.self, forKey: .`loading`)
+        }
+        if !c.contains(.`status`) { self.`status` = nil } else {
+        self.`status` = try c.decodeIfPresent(PeerIntroStatus.self, forKey: .`status`)
+        }
+        if !c.contains(.`grant`) { self.`grant` = nil } else {
+        self.`grant` = try c.decodeIfPresent(PeerIntroGrant.self, forKey: .`grant`)
+        }
+        if !c.contains(.`accept`) { self.`accept` = nil } else {
+        self.`accept` = try c.decodeIfPresent(PeerIntroAccept.self, forKey: .`accept`)
+        }
+        if !c.contains(.`error`) { self.`error` = nil } else {
+        self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`supported`, forKey: .`supported`)
+        try c.encode(self.`can_manage_devices`, forKey: .`can_manage_devices`)
+        try c.encode(self.`origin`, forKey: .`origin`)
+        try c.encode(self.`spki_sha256`, forKey: .`spki_sha256`)
+        try c.encode(self.`loading`, forKey: .`loading`)
+        try c.encode(self.`status`, forKey: .`status`)
+        try c.encode(self.`grant`, forKey: .`grant`)
+        try c.encode(self.`accept`, forKey: .`accept`)
+        try c.encode(self.`error`, forKey: .`error`)
+    }
+}
+
+struct PeerIntroQuery: Codable {
+    var `api_version`: UInt32
+    var `revision`: String
+    var `data`: PeerIntroView?
+    var `error`: LocalError?
+}
+
+extension PeerIntroQuery {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `revision`
+        case `data`
+        case `error`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        self.`revision` = try c.decode(String.self, forKey: .`revision`)
+        self.`data` = try c.decodeIfPresent(PeerIntroView.self, forKey: .`data`)
         self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
     }
     func encode(to encoder: Encoder) throws {

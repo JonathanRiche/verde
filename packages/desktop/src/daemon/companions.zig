@@ -18,8 +18,10 @@ const message_senders = @import("message_senders.zig");
 const message_reactions = @import("message_reactions.zig");
 const message_replies = @import("message_replies.zig");
 const companion_rules = @import("companion_rules.zig");
+const companion_decisions = @import("companion_decisions.zig");
 const companion_changes = @import("companion_changes.zig");
 const companion_prompt = @import("companion_prompt.zig");
+const remote_hosts_store = @import("remote_hosts_store.zig");
 
 const Store = daemon_store.Store;
 const log = std.log.scoped(.companions);
@@ -197,6 +199,7 @@ pub fn initialize(conn: zqlite.Conn) !bool {
     try message_reactions.initialize(conn);
     try message_replies.initialize(conn);
     try companion_rules.initialize(conn);
+    try companion_decisions.initialize(conn);
     try companion_changes.initialize(conn);
     try companion_prompt.initialize(conn);
     if (reset_done) {
@@ -287,6 +290,8 @@ fn purgeThread(conn: zqlite.Conn, workspace_id: []const u8, thread_id: []const u
     try message_reactions.purgeThread(conn, workspace_id, thread_id);
     try message_replies.purgeThread(conn, workspace_id, thread_id);
     try companion_prompt.purgeThread(conn, workspace_id, thread_id);
+    const now_ms: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).nanoseconds, std.time.ns_per_ms));
+    try companion_decisions.purgeThread(conn, workspace_id, thread_id, now_ms);
     try conn.exec("delete from threads where workspace_id=(select id from workspaces where workspace_id=?) and local_thread_id=?", .{ workspace_id, thread_id });
     try conn.exec("update workspaces set companion_thread_local_id=null where workspace_id=? and companion_thread_local_id=?", .{ workspace_id, thread_id });
     const keyed = [_][]const u8{ "chat_completions", "thread_descriptions", "thread_issue_links", "chat_turns", "chat_tasks" };
@@ -306,6 +311,9 @@ fn purgeThread(conn: zqlite.Conn, workspace_id: []const u8, thread_id: []const u
             "delete from chat_links where (coalesce(parent_workspace_id,workspace_id)=? and parent_thread_id=?) or (workspace_id=? and local_thread_id=?)",
             .{ workspace_id, thread_id, workspace_id, thread_id },
         );
+    }
+    if (try tableExists(conn, "remote_tasks")) {
+        try remote_hosts_store.purgeParentThread(conn, workspace_id, thread_id);
     }
 }
 
@@ -343,6 +351,10 @@ pub const Companion = struct {
     setup_state: []const u8 = "done",
     /// Open needs-you cards; filled by `companion_ops.decorate`.
     needs_you: i64 = 0,
+    /// Optional per-companion remote host access: "all" (default) | "selected" | "none".
+    host_access: []const u8 = "all",
+    /// Allowed host `runtime_id`s when `host_access` is "selected".
+    host_access_runtime_ids: []const []const u8 = &.{},
 };
 
 /// `companion.list` result.
@@ -356,6 +368,10 @@ const COLUMNS = "id,name,look,shape,color,scope,autonomy,provider,model,thread_i
 
 fn companionFromRow(conn: zqlite.Conn, arena: std.mem.Allocator, row: anytype) !Companion {
     const id = try arena.dupe(u8, row.text(0));
+    const host_policy: remote_hosts_store.HostAccessPolicy = if (try tableExists(conn, "companion_host_access"))
+        try remote_hosts_store.loadHostAccess(conn, arena, id)
+    else
+        .{};
     return .{
         .id = id,
         .name = try arena.dupe(u8, row.text(1)),
@@ -377,6 +393,8 @@ fn companionFromRow(conn: zqlite.Conn, arena: std.mem.Allocator, row: anytype) !
         .effort = try arena.dupe(u8, row.text(16)),
         .speed = try arena.dupe(u8, row.text(17)),
         .setup_state = try arena.dupe(u8, row.text(18)),
+        .host_access = host_policy.mode.wireName(),
+        .host_access_runtime_ids = host_policy.runtime_ids,
     };
 }
 
@@ -502,6 +520,8 @@ pub const UpdateParams = struct {
     routines_freely: ?bool = null,
     effort: ?[]const u8 = null,
     speed: ?[]const u8 = null,
+    host_access: ?[]const u8 = null,
+    host_access_runtime_ids: ?[]const []const u8 = null,
 };
 
 /// Optional string field: absent or null is null; any other type is invalid.
@@ -566,6 +586,20 @@ pub fn parseUpdate(arena: std.mem.Allocator, params: std.json.Value) (Failure ||
         },
         else => return error.InvalidScope,
     };
+    var host_ids: ?[]const []const u8 = null;
+    if (object.get("host_access_runtime_ids")) |value| switch (value) {
+        .null => {},
+        .array => |array| {
+            if (array.items.len > MAX_SCOPE_WORKSPACES) return error.InvalidScope;
+            const ids = try arena.alloc([]const u8, array.items.len);
+            for (array.items, ids) |item, *slot| {
+                if (item != .string or item.string.len == 0 or item.string.len > 128) return error.InvalidScope;
+                slot.* = item.string;
+            }
+            host_ids = ids;
+        },
+        else => return error.InvalidScope,
+    };
     return .{
         .id = (try optionalString(object, "id")) orelse return error.InvalidParams,
         .revision = try optionalInt(object, "revision"),
@@ -584,6 +618,8 @@ pub fn parseUpdate(arena: std.mem.Allocator, params: std.json.Value) (Failure ||
         .routines_freely = try optionalBool(object, "routines_freely"),
         .effort = try optionalString(object, "effort"),
         .speed = try optionalString(object, "speed"),
+        .host_access = optionalString(object, "host_access") catch return error.InvalidScope,
+        .host_access_runtime_ids = host_ids,
     };
 }
 
@@ -791,6 +827,21 @@ pub fn update(conn: zqlite.Conn, arena: std.mem.Allocator, params: UpdateParams,
         const count = row.int(0);
         row.deinit();
         if (count == 0) return error.InvalidScope;
+    }
+    if (params.host_access != null or params.host_access_runtime_ids != null) {
+        const mode_str = params.host_access orelse current.host_access;
+        const mode = remote_hosts_store.HostAccessMode.parse(mode_str) orelse return error.InvalidScope;
+        const effective_ids = params.host_access_runtime_ids orelse current.host_access_runtime_ids;
+        if (mode == .selected and effective_ids.len == 0) return error.InvalidScope;
+        if (try tableExists(conn, "companion_host_access")) {
+            try remote_hosts_store.setHostAccess(
+                conn,
+                current.id,
+                mode,
+                if (mode == .selected) effective_ids else &.{},
+                now_ms,
+            );
+        }
     }
     try conn.exec(
         "update companions set name=?,look=?,shape=?,color=?,scope=?,autonomy=?,provider=?,model=?,orders=?,sort_index=?,updated_at_ms=?,lead=?,routines_freely=?,effort=?,speed=? where id=?",
@@ -1037,8 +1088,13 @@ pub fn delete(store: *Store, io: std.Io, arena: std.mem.Allocator, pref_path: []
     try conn.exec("delete from companion_handoffs where companion_id=?", .{id});
     // Standing rules, commitments and the recovery snapshot (contract R9).
     try companion_rules.purgeCompanion(conn, id);
+    // Durable pending user decisions.
+    try companion_decisions.purgeCompanion(conn, id);
     // Change-chip history (contract R10).
     try companion_changes.purgeCompanion(conn, id);
+    if (try tableExists(conn, "remote_tasks")) {
+        try remote_hosts_store.purgeCompanion(conn, id);
+    }
     // Proposed routines never ran; they go with the companion.
     try conn.exec("delete from schedules where id in (select schedule_id from companion_routine_proposals where companion_id=?)", .{id});
     for ([_][]const u8{ "companion_routine_proposals", "companion_access_requests", "companion_self_changes" }) |table| {

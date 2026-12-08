@@ -138,6 +138,9 @@ final class PairingModel {
             available: state.available, network_id: state.id)))
     }
 
+    /// `device.client_info.v1`: the core reports the record once its connection is ready.
+    func clientInfo(_ event: EventClientInfo) { enqueue(.client_info(event)) }
+
     private func enqueue(_ event: Event) {
         signals.append(event)
         Task { await drain() }

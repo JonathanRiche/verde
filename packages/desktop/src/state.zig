@@ -4082,6 +4082,7 @@ fn failureReasonStatus(snapshot: RuntimeService.Snapshot, reason: RuntimeService
         // Only the manager's explicit revocation reason (set solely on the
         // device-auth endpoint's authoritative rejection) reads as revoked.
         .device_credential_revoked => authenticationRejectedStatus(snapshot),
+        .permission_denied => .limited,
         // A malformed stored credential needs re-entry / re-pair, same as a
         // missing one.
         .credential_invalid => credentialMissingStatus(snapshot),
@@ -4134,6 +4135,7 @@ fn legacyFailureStatus(snapshot: RuntimeService.Snapshot, failure: RuntimeFailur
         .missing_credential => credentialMissingStatus(snapshot),
         .unsupported_transport => if (snapshot.access == .connect) .runtime_selection_required else .unsupported,
         .authentication => sessionAuthFailedStatus(snapshot),
+        .permission_denied => .limited,
         .identity => .identity_mismatch,
         .network, .no_loopback_port, .tunnel_spawn, .tunnel_readiness, .tunnel_wait, .tunnel_exited => .connection_failed,
         .protocol => .invalid_protocol,
@@ -13814,6 +13816,12 @@ pub const AppState = struct {
                             card.ref.set(if (request_id.len > 0) request_id else jsonString(object, "id"));
                             card.ref2.set(jsonString(object, "reason"));
                         },
+                        .decision => {
+                            const decision_id = jsonString(object, "decision_id");
+                            card.id.set(if (decision_id.len > 0) decision_id else jsonString(object, "id"));
+                            card.ref.set(jsonString(object, "workspace_id"));
+                            card.ref2.set(jsonString(object, "thread_id"));
+                        },
                         .budget, .other => {},
                     }
                     panel.cards[panel.card_count] = card;
@@ -13900,6 +13908,17 @@ pub const AppState = struct {
                 _ = self.companion_sync.enqueue(.self_change_resolve, .{ .id = companion_id, .request_id = card.ref.slice(), .approve = choice == 0 });
                 self.companion_sync.requestRead(.needs_you, companion_id);
             },
+            .decision => {
+                if (choice == 0) {
+                    self.openCompanionCardChat(card);
+                } else if (choice == 1) {
+                    _ = self.companion_sync.enqueue(.decision_update, .{ .companion_id = companion_id, .id = card.id.slice(), .action = "snooze", .snooze_ms = @as(i64, 2 * std.time.ms_per_hour) });
+                    self.companion_sync.requestRead(.needs_you, companion_id);
+                } else {
+                    _ = self.companion_sync.enqueue(.decision_update, .{ .companion_id = companion_id, .id = card.id.slice(), .action = "dismiss" });
+                    self.companion_sync.requestRead(.needs_you, companion_id);
+                }
+            },
             // Crew approvals: Approve / Deny through `chat.turn.approve`; Open (2).
             .approval => if (choice < 2 and card.turn_id.slice().len > 0) {
                 _ = self.companion_sync.enqueue(.turn_approve, .{ .turn_id = card.turn_id.slice(), .call_id = card.call_id.slice(), .decision = if (choice == 0) "approve" else "deny" });
@@ -13915,14 +13934,24 @@ pub const AppState = struct {
     fn openCompanionCardChat(self: *AppState, card: companion_controller.NeedsCard) void {
         const panel = &self.companion_controller;
         switch (card.kind) {
-            .approval, .blocked => {
-                const resolved = self.projectThreadIndexByLocalId(card.ref.slice(), card.ref2.slice()) orelse {
-                    panel.ui_error = "That chat is no longer available.";
-                    return self.markDirty();
-                };
-                self.selectThreadForProject(resolved.project_index, resolved.thread_index);
-                panel.collapse();
-                self.blurCompanionComposer();
+            .approval, .blocked, .decision => {
+                if (card.ref.slice().len > 0 and card.ref2.slice().len > 0) {
+                    if (self.projectThreadIndexByLocalId(card.ref.slice(), card.ref2.slice())) |resolved| {
+                        self.selectThreadForProject(resolved.project_index, resolved.thread_index);
+                        panel.collapse();
+                        self.blurCompanionComposer();
+                        self.markDirty();
+                        return;
+                    }
+                }
+                if (card.kind == .decision) {
+                    // Companion-originated decision: stay in the companion chat and focus composer.
+                    _ = self.companion_composer.handleInput(self.allocator, .{ .focus = true }) catch {};
+                    self.markDirty();
+                    return;
+                }
+                panel.ui_error = "That chat is no longer available.";
+                return self.markDirty();
             },
             else => {},
         }

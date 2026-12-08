@@ -7,8 +7,10 @@
 const std = @import("std");
 const zqlite = @import("zqlite");
 const companions = @import("companions.zig");
+const companion_decisions = @import("companion_decisions.zig");
 const schedules = @import("schedules.zig");
 const push = @import("push.zig");
+const remote_hosts_store = @import("remote_hosts_store.zig");
 
 const Companion = companions.Companion;
 const HOME = companions.HOME_WORKSPACE_ID;
@@ -76,6 +78,7 @@ pub const PendingApproval = struct {
 pub const View = struct {
     day: []const u8,
     approvals: []const PendingApproval = &.{},
+    now_ms: i64 = 0,
 };
 
 /// Fills `needs_you` for one companion.
@@ -97,29 +100,56 @@ pub const CrewEntry = struct {
     status: []const u8,
     attention: []const u8,
     updated_at_ms: i64,
+    /// Present only for remote crew chats (absent for local rows).
+    runtime_id: ?[]const u8 = null,
+    host_label: ?[]const u8 = null,
     /// Latest task summary (for blocked cards); not on the wire.
     summary: []const u8 = "",
+    /// Latest turn id / approval json for remote needs-you cards; not on the wire.
+    turn_id: ?[]const u8 = null,
+    approval_json: ?[]const u8 = null,
 
     pub fn jsonStringify(self: CrewEntry, s: anytype) !void {
-        try s.write(.{
-            .companion_id = self.companion_id,
-            .workspace_id = self.workspace_id,
-            .thread_id = self.thread_id,
-            .title = self.title,
-            .status = self.status,
-            .attention = self.attention,
-            .updated_at_ms = self.updated_at_ms,
-        });
+        try s.beginObject();
+        try s.objectField("companion_id");
+        try s.write(self.companion_id);
+        try s.objectField("workspace_id");
+        try s.write(self.workspace_id);
+        try s.objectField("thread_id");
+        try s.write(self.thread_id);
+        try s.objectField("title");
+        try s.write(self.title);
+        try s.objectField("status");
+        try s.write(self.status);
+        try s.objectField("attention");
+        try s.write(self.attention);
+        try s.objectField("updated_at_ms");
+        try s.write(self.updated_at_ms);
+        if (self.runtime_id) |rid| {
+            try s.objectField("runtime_id");
+            try s.write(rid);
+        }
+        if (self.host_label) |label| {
+            try s.objectField("host_label");
+            try s.write(label);
+        }
+        try s.endObject();
     }
 };
 
 fn attentionFor(status: []const u8) []const u8 {
     if (std.mem.eql(u8, status, "waiting_approval")) return "approval";
     if (std.mem.eql(u8, status, "blocked")) return "blocked";
-    if (std.mem.eql(u8, status, "failed")) return "failed";
-    if (std.mem.eql(u8, status, "running") or std.mem.eql(u8, status, "accepted")) return "running";
+    if (std.mem.eql(u8, status, "failed") or std.mem.eql(u8, status, "unreachable") or std.mem.eql(u8, status, "access_revoked") or std.mem.eql(u8, status, "lost")) return "failed";
+    if (std.mem.eql(u8, status, "running") or std.mem.eql(u8, status, "accepted") or std.mem.eql(u8, status, "sending")) return "running";
     if (std.mem.eql(u8, status, "completed")) return "done";
     return "idle";
+}
+
+fn hasRemoteTables(conn: zqlite.Conn) bool {
+    var row = (conn.row("select 1 from sqlite_master where type='table' and name='remote_links'", .{}) catch return false) orelse return false;
+    row.deinit();
+    return true;
 }
 
 /// Visible crew chats under every companion's current thread, newest first.
@@ -154,6 +184,42 @@ pub fn crewList(conn: zqlite.Conn, arena: std.mem.Allocator, approvals: []const 
         });
     }
     if (rows.err) |err| return err;
+
+    // Remote crew chats (section 3.6: additive runtime_id and host_label fields).
+    if (hasRemoteTables(conn)) {
+        var rrows = try conn.rows(
+            \\select c.id, l.workspace_id, l.local_thread_id, l.title, l.runtime_id, l.host_label,
+            \\ (select k.state from remote_tasks k where k.runtime_id=l.runtime_id and k.workspace_id=l.workspace_id and k.local_thread_id=l.local_thread_id and k.parent_thread_id=l.parent_thread_id order by k.created_at_ms desc, k.rowid desc limit 1),
+            \\ (select k.summary from remote_tasks k where k.runtime_id=l.runtime_id and k.workspace_id=l.workspace_id and k.local_thread_id=l.local_thread_id and k.parent_thread_id=l.parent_thread_id order by k.created_at_ms desc, k.rowid desc limit 1),
+            \\ (select k.updated_at_ms from remote_tasks k where k.runtime_id=l.runtime_id and k.workspace_id=l.workspace_id and k.local_thread_id=l.local_thread_id and k.parent_thread_id=l.parent_thread_id order by k.created_at_ms desc, k.rowid desc limit 1),
+            \\ (select k.turn_id from remote_tasks k where k.runtime_id=l.runtime_id and k.workspace_id=l.workspace_id and k.local_thread_id=l.local_thread_id and k.parent_thread_id=l.parent_thread_id order by k.created_at_ms desc, k.rowid desc limit 1),
+            \\ (select k.approval_json from remote_tasks k where k.runtime_id=l.runtime_id and k.workspace_id=l.workspace_id and k.local_thread_id=l.local_thread_id and k.parent_thread_id=l.parent_thread_id order by k.created_at_ms desc, k.rowid desc limit 1),
+            \\ l.updated_at_ms
+            \\from remote_links l
+            \\join companions c on c.thread_id=l.parent_thread_id and l.parent_workspace_id=?
+            \\where l.hidden=0
+        , .{HOME});
+        defer rrows.deinit();
+        while (rrows.next()) |row| {
+            const status: []const u8 = if (row.nullableText(6)) |value| try arena.dupe(u8, value) else "idle";
+            try out.append(arena, .{
+                .companion_id = try arena.dupe(u8, row.text(0)),
+                .workspace_id = try arena.dupe(u8, row.text(1)),
+                .thread_id = try arena.dupe(u8, row.text(2)),
+                .title = try arena.dupe(u8, row.text(3)),
+                .status = status,
+                .attention = attentionFor(status),
+                .updated_at_ms = row.nullableInt(8) orelse row.int(11),
+                .runtime_id = try arena.dupe(u8, row.text(4)),
+                .host_label = try arena.dupe(u8, row.text(5)),
+                .summary = if (row.nullableText(7)) |value| try arena.dupe(u8, value) else "",
+                .turn_id = if (row.nullableText(9)) |value| try arena.dupe(u8, value) else null,
+                .approval_json = if (row.nullableText(10)) |value| try arena.dupe(u8, value) else null,
+            });
+        }
+        if (rrows.err) |err| return err;
+    }
+
     std.mem.sort(CrewEntry, out.items, {}, struct {
         fn lessThan(_: void, a: CrewEntry, b: CrewEntry) bool {
             return a.updated_at_ms > b.updated_at_ms;
@@ -186,6 +252,17 @@ pub const Card = struct {
     /// requested value ("autonomous", "true", "all").
     change: ?[]const u8 = null,
     value: ?[]const u8 = null,
+    /// Present for remote host cards (absent for local cards).
+    runtime_id: ?[]const u8 = null,
+    host_label: ?[]const u8 = null,
+    /// `decision`: durable pending user decision fields.
+    decision_id: ?[]const u8 = null,
+    waiting_on: ?[]const u8 = null,
+    relevance: ?[]const u8 = null,
+    topic_key: ?[]const u8 = null,
+    origin_kind: ?[]const u8 = null,
+    blocking: ?bool = null,
+    snoozed_until_ms: ?i64 = null,
 };
 
 /// Every open card, for one companion or all of them, newest first.
@@ -246,27 +323,50 @@ pub fn needsYou(conn: zqlite.Conn, arena: std.mem.Allocator, view: View, compani
 
     // Workspace requests.
     {
-        var rows = try conn.rows(
-            \\select r.companion_id, r.id, r.workspace_id, r.reason, r.created_at_ms, coalesce(w.label, r.workspace_id), c.name
-            \\from companion_access_requests r join companions c on c.id=r.companion_id
-            \\left join workspaces w on w.workspace_id=r.workspace_id where r.status='pending'
-        , .{});
+        const has_runtime_col = blk: {
+            var cols = conn.rows("pragma table_info(companion_access_requests)", .{}) catch break :blk false;
+            var found = false;
+            while (cols.next()) |c| if (std.mem.eql(u8, c.text(1), "runtime_id")) {
+                found = true;
+            };
+            cols.deinit();
+            break :blk found;
+        };
+        var rows = if (has_runtime_col)
+            try conn.rows(
+                \\select r.companion_id, r.id, r.workspace_id, r.reason, r.created_at_ms, coalesce(w.label, r.workspace_id), c.name, r.runtime_id
+                \\from companion_access_requests r join companions c on c.id=r.companion_id
+                \\left join workspaces w on w.workspace_id=r.workspace_id where r.status='pending'
+            , .{})
+        else
+            try conn.rows(
+                \\select r.companion_id, r.id, r.workspace_id, r.reason, r.created_at_ms, coalesce(w.label, r.workspace_id), c.name, null
+                \\from companion_access_requests r join companions c on c.id=r.companion_id
+                \\left join workspaces w on w.workspace_id=r.workspace_id where r.status='pending'
+            , .{});
         defer rows.deinit();
         while (rows.next()) |row| {
             const owner = try arena.dupe(u8, row.text(0));
             if (!wanted(companion_id, owner)) continue;
             const reason = try arena.dupe(u8, row.text(3));
+            const rid: ?[]const u8 = if (row.nullableText(7)) |v| try arena.dupe(u8, v) else null;
+            const title = if (rid) |host_id|
+                try std.fmt.allocPrint(arena, "{s} wants a workspace on {s}", .{ row.text(6), host_id })
+            else
+                try std.fmt.allocPrint(arena, "{s} wants a new workspace", .{row.text(6)});
             try cards.append(arena, .{
                 .kind = "workspace_request",
                 .id = try std.fmt.allocPrint(arena, "access:{s}", .{row.text(1)}),
                 .companion_id = owner,
-                .title = try std.fmt.allocPrint(arena, "{s} wants a new workspace", .{row.text(6)}),
+                .title = title,
                 .summary = reason,
                 .created_at_ms = row.int(4),
                 .request_id = try arena.dupe(u8, row.text(1)),
                 .workspace_id = try arena.dupe(u8, row.text(2)),
                 .workspace_label = try arena.dupe(u8, row.text(5)),
                 .reason = reason,
+                .runtime_id = rid,
+                .host_label = rid,
             });
         }
         if (rows.err) |err| return err;
@@ -301,9 +401,98 @@ pub fn needsYou(conn: zqlite.Conn, arena: std.mem.Allocator, view: View, compani
         if (rows.err) |err| return err;
     }
 
-    // Blocked or failed crew chats.
+    // Durable pending user decisions (active and not currently snoozed).
+    {
+        const effective_now_ms: i64 = if (view.now_ms > 0) view.now_ms else @intCast(@divTrunc(std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).nanoseconds, std.time.ns_per_ms));
+        const active_decisions = companion_decisions.activeForNeedsYou(conn, arena, companion_id, null, effective_now_ms) catch &.{};
+        for (active_decisions) |decision| {
+            const ws_label: ?[]const u8 = if (decision.workspace_label.len > 0) decision.workspace_label else null;
+            const summary_text = if (decision.question.len > 0) decision.question else decision.title;
+            const reason_text: ?[]const u8 = if (decision.waiting_on.len > 0 and decision.relevance.len > 0)
+                try std.fmt.allocPrint(arena, "Waiting: {s} · {s}", .{ decision.waiting_on, decision.relevance })
+            else if (decision.waiting_on.len > 0)
+                try std.fmt.allocPrint(arena, "Waiting: {s}", .{decision.waiting_on})
+            else if (decision.relevance.len > 0)
+                decision.relevance
+            else
+                null;
+            try cards.append(arena, .{
+                .kind = "decision",
+                .id = decision.id,
+                .companion_id = decision.companion_id,
+                .title = decision.title,
+                .summary = clip(summary_text, MAX_SUMMARY_BYTES),
+                .created_at_ms = decision.updated_at_ms,
+                .workspace_id = decision.workspace_id,
+                .thread_id = decision.thread_id,
+                .turn_id = decision.turn_id,
+                .workspace_label = ws_label,
+                .reason = reason_text,
+                .runtime_id = decision.runtime_id,
+                .host_label = decision.runtime_id,
+                .decision_id = decision.id,
+                .waiting_on = if (decision.waiting_on.len > 0) decision.waiting_on else null,
+                .relevance = if (decision.relevance.len > 0) decision.relevance else null,
+                .topic_key = if (decision.topic_key.len > 0) decision.topic_key else null,
+                .origin_kind = decision.origin_kind,
+                .blocking = decision.blocking,
+                .snoozed_until_ms = decision.snoozed_until_ms,
+            });
+        }
+    }
+
+    // Blocked, failed, approval-waiting, unreachable, or revoked crew chats.
     for (try crewList(conn, arena, view.approvals)) |entry| {
         if (!wanted(companion_id, entry.companion_id)) continue;
+        // Avoid duplicate Needs-you cards when a durable pending decision already
+        // tracks this crew chat (including while that decision is snoozed).
+        if (std.mem.eql(u8, entry.status, "blocked") and (companion_decisions.hasTrackedCrewDecision(conn, entry.companion_id, entry.workspace_id, entry.thread_id) catch false)) {
+            continue;
+        }
+        if (entry.runtime_id) |rid| {
+            const hlabel = entry.host_label orelse rid;
+            const chat_title = if (entry.title.len > 0) entry.title else "A crew chat";
+            if (std.mem.eql(u8, entry.status, "waiting_approval")) {
+                const details = remote_hosts_store.extractApprovalDetails(arena, entry.approval_json);
+                const cid = if (details) |d| d.call_id else "";
+                const tid = entry.turn_id orelse "";
+                try cards.append(arena, .{
+                    .kind = "approval",
+                    .id = try std.fmt.allocPrint(arena, "approval:{s}:{s}", .{ tid, cid }),
+                    .companion_id = entry.companion_id,
+                    .title = try std.fmt.allocPrint(arena, "{s} on {s}", .{ if (details) |d| d.title else chat_title, hlabel }),
+                    .summary = clip(if (details) |d| (if (d.message.len > 0) d.message else entry.summary) else entry.summary, MAX_SUMMARY_BYTES),
+                    .created_at_ms = entry.updated_at_ms,
+                    .workspace_id = entry.workspace_id,
+                    .thread_id = entry.thread_id,
+                    .turn_id = entry.turn_id,
+                    .call_id = if (cid.len > 0) cid else null,
+                    .runtime_id = rid,
+                    .host_label = hlabel,
+                });
+                continue;
+            }
+            if (std.mem.eql(u8, entry.status, "blocked") or
+                std.mem.eql(u8, entry.status, "failed") or
+                std.mem.eql(u8, entry.status, "unreachable") or
+                std.mem.eql(u8, entry.status, "access_revoked"))
+            {
+                try cards.append(arena, .{
+                    .kind = if (std.mem.eql(u8, entry.status, "unreachable")) "unreachable" else if (std.mem.eql(u8, entry.status, "access_revoked")) "access_revoked" else "blocked",
+                    .id = try std.fmt.allocPrint(arena, "remote:{s}:{s}:{s}", .{ rid, entry.workspace_id, entry.thread_id }),
+                    .companion_id = entry.companion_id,
+                    .title = try std.fmt.allocPrint(arena, "{s} on {s} is {s}", .{ chat_title, hlabel, entry.status }),
+                    .summary = clip(entry.summary, MAX_SUMMARY_BYTES),
+                    .created_at_ms = entry.updated_at_ms,
+                    .workspace_id = entry.workspace_id,
+                    .thread_id = entry.thread_id,
+                    .turn_id = entry.turn_id,
+                    .runtime_id = rid,
+                    .host_label = hlabel,
+                });
+            }
+            continue;
+        }
         if (!std.mem.eql(u8, entry.status, "blocked") and !std.mem.eql(u8, entry.status, "failed")) continue;
         try cards.append(arena, .{
             .kind = "blocked",
@@ -512,6 +701,40 @@ pub fn requestAccess(conn: zqlite.Conn, arena: std.mem.Allocator, io: std.Io, co
     return id;
 }
 
+/// Records (or refreshes) a host-qualified pending workspace access request
+/// for a scope-`selected` companion on `(runtime_id, workspace_id)`.
+pub fn requestRemoteAccess(
+    conn: zqlite.Conn,
+    arena: std.mem.Allocator,
+    io: std.Io,
+    companion_id: []const u8,
+    runtime_id: []const u8,
+    workspace_id: []const u8,
+    reason: []const u8,
+    open_params_json: ?[]const u8,
+    now_ms: i64,
+) ![]const u8 {
+    if (workspace_id.len == 0 or workspace_id.len > 512 or runtime_id.len == 0) return error.InvalidParams;
+    const trimmed = clip(std.mem.trim(u8, reason, " \t\r\n"), MAX_REASON_BYTES);
+    if (try conn.row("select id from companion_access_requests where companion_id=? and runtime_id=? and workspace_id=? and status='pending'", .{ companion_id, runtime_id, workspace_id })) |row| {
+        defer row.deinit();
+        const id = try arena.dupe(u8, row.text(0));
+        try conn.exec(
+            "update companion_access_requests set reason=case when ?='' then reason else ? end, open_params_json=coalesce(?,open_params_json), created_at_ms=? where id=?",
+            .{ trimmed, trimmed, open_params_json, now_ms, id },
+        );
+        return id;
+    }
+    var random_bytes: [6]u8 = undefined;
+    io.random(&random_bytes);
+    const id = try std.fmt.allocPrint(arena, "req_{s}", .{std.fmt.bytesToHex(random_bytes, .lower)});
+    try conn.exec(
+        "insert into companion_access_requests(id,companion_id,workspace_id,runtime_id,reason,open_params_json,created_at_ms) values(?,?,?,?,?,?,?)",
+        .{ id, companion_id, workspace_id, runtime_id, trimmed, open_params_json, now_ms },
+    );
+    return id;
+}
+
 /// True when the companion may already work in the workspace.
 pub fn inScope(companion: Companion, workspace_id: []const u8) bool {
     if (!std.mem.eql(u8, companion.scope, "selected") or std.mem.eql(u8, workspace_id, HOME)) return true;
@@ -522,15 +745,38 @@ pub fn inScope(companion: Companion, workspace_id: []const u8) bool {
 pub const AccessResolution = struct {
     status: []const u8,
     workspace_id: []const u8,
+    runtime_id: ?[]const u8 = null,
     /// The blocked open to run now (allow_once and add).
     open_params_json: ?[]const u8,
 };
 
 pub fn resolveAccess(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: []const u8, request_id: []const u8, action: []const u8, now_ms: i64) !AccessResolution {
-    var row = (try conn.row("select workspace_id, open_params_json from companion_access_requests where id=? and companion_id=? and status='pending'", .{ request_id, companion_id })) orelse return error.NotFound;
-    const workspace_id = try arena.dupe(u8, row.text(0));
-    const open: ?[]const u8 = if (row.nullableText(1)) |value| try arena.dupe(u8, value) else null;
-    row.deinit();
+    const has_runtime_col = blk: {
+        var cols = conn.rows("pragma table_info(companion_access_requests)", .{}) catch break :blk false;
+        defer cols.deinit();
+        var found = false;
+        while (cols.next()) |c| if (std.mem.eql(u8, c.text(1), "runtime_id")) {
+            found = true;
+        };
+        break :blk found;
+    };
+    const workspace_id, const open, const runtime_id = if (has_runtime_col) blk: {
+        var row = (try conn.row("select workspace_id, open_params_json, runtime_id from companion_access_requests where id=? and companion_id=? and status='pending'", .{ request_id, companion_id })) orelse return error.NotFound;
+        defer row.deinit();
+        break :blk .{
+            try arena.dupe(u8, row.text(0)),
+            if (row.nullableText(1)) |value| try arena.dupe(u8, value) else null,
+            if (row.nullableText(2)) |value| try arena.dupe(u8, value) else null,
+        };
+    } else blk: {
+        var row = (try conn.row("select workspace_id, open_params_json from companion_access_requests where id=? and companion_id=? and status='pending'", .{ request_id, companion_id })) orelse return error.NotFound;
+        defer row.deinit();
+        break :blk .{
+            try arena.dupe(u8, row.text(0)),
+            if (row.nullableText(1)) |value| try arena.dupe(u8, value) else null,
+            @as(?[]const u8, null),
+        };
+    };
     const status: []const u8 = if (std.mem.eql(u8, action, "allow_once"))
         "allowed_once"
     else if (std.mem.eql(u8, action, "add"))
@@ -540,17 +786,21 @@ pub fn resolveAccess(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: 
     else
         return error.InvalidParams;
     if (std.mem.eql(u8, status, "added")) {
-        {
-            var exists = (try conn.row("select 1 from workspaces where workspace_id=?", .{workspace_id})) orelse return error.InvalidScope;
-            exists.deinit();
+        if (runtime_id) |rid| {
+            try remote_hosts_store.addRemoteWorkspaceGrant(conn, companion_id, rid, workspace_id);
+        } else {
+            {
+                var exists = (try conn.row("select 1 from workspaces where workspace_id=?", .{workspace_id})) orelse return error.InvalidScope;
+                exists.deinit();
+            }
+            try conn.exec("insert or ignore into companion_scope_workspaces(companion_id,workspace_id) values(?,?)", .{ companion_id, workspace_id });
         }
-        try conn.exec("insert or ignore into companion_scope_workspaces(companion_id,workspace_id) values(?,?)", .{ companion_id, workspace_id });
     }
     // A one-time grant stays unconsumed until an open uses it: the pending
     // open the caller runs now, or the companion's next one.
     const consumed: i64 = if (std.mem.eql(u8, status, "allowed_once")) 0 else 1;
     try conn.exec("update companion_access_requests set status=?, consumed=?, resolved_at_ms=? where id=?", .{ status, consumed, now_ms, request_id });
-    return .{ .status = status, .workspace_id = workspace_id, .open_params_json = if (std.mem.eql(u8, status, "denied")) null else open };
+    return .{ .status = status, .workspace_id = workspace_id, .runtime_id = runtime_id, .open_params_json = if (std.mem.eql(u8, status, "denied")) null else open };
 }
 
 // ---- self-modification (R5) -----------------------------------------------------
@@ -622,36 +872,92 @@ pub fn setAutonomy(conn: zqlite.Conn, arena: std.mem.Allocator, io: std.Io, comp
 /// `set_scope`: narrowing applies now; widening asks the user (a workspace
 /// request per added workspace, or a `self_change` card for "all").
 pub fn setScope(conn: zqlite.Conn, arena: std.mem.Allocator, io: std.Io, companion: Companion, scope: []const u8, workspace_ids: []const []const u8, reason: []const u8, now_ms: i64) !SelfChange {
-    const wanted = try companions.normalizeScope(scope);
+    return setScopeWithHosts(conn, arena, io, companion, scope, workspace_ids, null, &.{}, reason, now_ms);
+}
+
+/// Extended `set_scope` supporting optional `host_access` (`all | selected | none`)
+/// and `host_runtime_ids`. Narrowing host access applies immediately; widening
+/// creates a `self_change` approval card (`change = "host_access"`).
+pub fn setScopeWithHosts(
+    conn: zqlite.Conn,
+    arena: std.mem.Allocator,
+    io: std.Io,
+    companion: Companion,
+    scope: ?[]const u8,
+    workspace_ids: []const []const u8,
+    host_access: ?[]const u8,
+    host_runtime_ids: []const []const u8,
+    reason: []const u8,
+    now_ms: i64,
+) !SelfChange {
+    if (scope == null and host_access == null) return error.InvalidParams;
     var requests: std.ArrayList([]const u8) = .empty;
-    if (std.mem.eql(u8, wanted, "all")) {
-        if (!std.mem.eql(u8, companion.scope, "all")) {
-            try requests.append(arena, try createSelfChange(conn, arena, io, companion.id, "scope", "all", reason, now_ms));
-        }
-        return .{ .state = if (requests.items.len > 0) "pending" else "applied", .request_ids = requests.items };
-    }
-    if (workspace_ids.len == 0) return error.InvalidScope;
-    for (workspace_ids) |workspace_id| {
-        var row = (try conn.row("select 1 from workspaces where workspace_id=?", .{workspace_id})) orelse return error.InvalidScope;
-        row.deinit();
-    }
-    const was_all = std.mem.eql(u8, companion.scope, "all");
-    var keep: std.ArrayList([]const u8) = .empty;
-    for (workspace_ids) |workspace_id| {
-        if (was_all or inScope(companion, workspace_id)) {
-            try keep.append(arena, workspace_id);
+    if (scope) |raw_scope| {
+        const wanted = try companions.normalizeScope(raw_scope);
+        if (std.mem.eql(u8, wanted, "all")) {
+            if (!std.mem.eql(u8, companion.scope, "all")) {
+                try requests.append(arena, try createSelfChange(conn, arena, io, companion.id, "scope", "all", reason, now_ms));
+            }
         } else {
-            try requests.append(arena, try requestAccess(conn, arena, io, companion.id, workspace_id, reason, null, now_ms));
+            if (workspace_ids.len == 0) return error.InvalidScope;
+            for (workspace_ids) |workspace_id| {
+                var row = (try conn.row("select 1 from workspaces where workspace_id=?", .{workspace_id})) orelse return error.InvalidScope;
+                row.deinit();
+            }
+            const was_all = std.mem.eql(u8, companion.scope, "all");
+            var keep: std.ArrayList([]const u8) = .empty;
+            for (workspace_ids) |workspace_id| {
+                if (was_all or inScope(companion, workspace_id)) {
+                    try keep.append(arena, workspace_id);
+                } else {
+                    try requests.append(arena, try requestAccess(conn, arena, io, companion.id, workspace_id, reason, null, now_ms));
+                }
+            }
+            if (keep.items.len > 0) {
+                try conn.exec("delete from companion_scope_workspaces where companion_id=?", .{companion.id});
+                for (keep.items) |workspace_id| {
+                    try conn.exec("insert or ignore into companion_scope_workspaces(companion_id,workspace_id) values(?,?)", .{ companion.id, workspace_id });
+                }
+                try conn.exec("update companions set scope='selected', updated_at_ms=? where id=?", .{ now_ms, companion.id });
+            }
         }
     }
-    // Narrow to what is already allowed; with nothing allowed yet, keep the
-    // current scope until the user answers the requests.
-    if (keep.items.len > 0) {
-        try conn.exec("delete from companion_scope_workspaces where companion_id=?", .{companion.id});
-        for (keep.items) |workspace_id| {
-            try conn.exec("insert or ignore into companion_scope_workspaces(companion_id,workspace_id) values(?,?)", .{ companion.id, workspace_id });
+    if (host_access) |raw_host_access| {
+        const wanted_mode = remote_hosts_store.HostAccessMode.parse(raw_host_access) orelse return error.InvalidScope;
+        if (wanted_mode == .selected and host_runtime_ids.len == 0) return error.InvalidScope;
+        const current = try remote_hosts_store.loadHostAccess(conn, arena, companion.id);
+        switch (wanted_mode) {
+            .none => {
+                // Always narrowing or unchanged: applies immediately.
+                try remote_hosts_store.setHostAccess(conn, companion.id, .none, &.{}, now_ms);
+            },
+            .selected => {
+                var all_already_allowed = current.mode == .all;
+                if (current.mode == .selected) {
+                    all_already_allowed = true;
+                    for (host_runtime_ids) |rid| {
+                        if (!current.allowsHost(rid)) {
+                            all_already_allowed = false;
+                            break;
+                        }
+                    }
+                }
+                if (all_already_allowed) {
+                    try remote_hosts_store.setHostAccess(conn, companion.id, .selected, host_runtime_ids, now_ms);
+                } else {
+                    const value_json = try std.json.Stringify.valueAlloc(arena, .{
+                        .mode = "selected",
+                        .runtime_ids = host_runtime_ids,
+                    }, .{});
+                    try requests.append(arena, try createSelfChange(conn, arena, io, companion.id, "host_access", value_json, reason, now_ms));
+                }
+            },
+            .all => {
+                if (current.mode != .all) {
+                    try requests.append(arena, try createSelfChange(conn, arena, io, companion.id, "host_access", "all", reason, now_ms));
+                }
+            },
         }
-        try conn.exec("update companions set scope='selected', updated_at_ms=? where id=?", .{ now_ms, companion.id });
     }
     return .{ .state = if (requests.items.len > 0) "pending" else "applied", .request_ids = requests.items };
 }
@@ -670,6 +976,27 @@ pub fn resolveSelfChange(conn: zqlite.Conn, arena: std.mem.Allocator, companion_
         } else if (std.mem.eql(u8, change, "scope")) {
             try conn.exec("delete from companion_scope_workspaces where companion_id=?", .{companion_id});
             try conn.exec("update companions set scope='all', updated_at_ms=? where id=?", .{ now_ms, companion_id });
+        } else if (std.mem.eql(u8, change, "host_access")) {
+            if (std.mem.eql(u8, value, "all")) {
+                try remote_hosts_store.setHostAccess(conn, companion_id, .all, &.{}, now_ms);
+            } else if (std.mem.eql(u8, value, "none")) {
+                try remote_hosts_store.setHostAccess(conn, companion_id, .none, &.{}, now_ms);
+            } else {
+                const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, value, .{}) catch return error.InvalidScope;
+                if (parsed != .object) return error.InvalidScope;
+                const mode_val = parsed.object.get("mode") orelse return error.InvalidScope;
+                if (mode_val != .string) return error.InvalidScope;
+                const mode = remote_hosts_store.HostAccessMode.parse(mode_val.string) orelse return error.InvalidScope;
+                var ids: std.ArrayList([]const u8) = .empty;
+                if (parsed.object.get("runtime_ids")) |rids_val| {
+                    if (rids_val == .array) {
+                        for (rids_val.array.items) |item| {
+                            if (item == .string and item.string.len > 0) try ids.append(arena, item.string);
+                        }
+                    }
+                }
+                try remote_hosts_store.setHostAccess(conn, companion_id, mode, ids.items, now_ms);
+            }
         }
     }
     const status: []const u8 = if (approve) "approved" else "denied";
@@ -680,6 +1007,10 @@ pub fn resolveSelfChange(conn: zqlite.Conn, arena: std.mem.Allocator, companion_
 fn selfChangeTitle(arena: std.mem.Allocator, name: []const u8, change: []const u8, value: []const u8) ![]const u8 {
     if (std.mem.eql(u8, change, "autonomy")) return std.fmt.allocPrint(arena, "{s} wants to be {s}", .{ name, value });
     if (std.mem.eql(u8, change, "routines_freely")) return std.fmt.allocPrint(arena, "{s} wants to create routines freely", .{name});
+    if (std.mem.eql(u8, change, "host_access")) {
+        if (std.mem.eql(u8, value, "all")) return std.fmt.allocPrint(arena, "{s} wants to work on all paired hosts", .{name});
+        return std.fmt.allocPrint(arena, "{s} wants access to additional paired hosts", .{name});
+    }
     return std.fmt.allocPrint(arena, "{s} wants to work in all workspaces", .{name});
 }
 
@@ -714,6 +1045,26 @@ pub fn decoratePush(conn: zqlite.Conn, arena: std.mem.Allocator, payload: *push.
     payload.companion = pushRef(companion, true);
     payload.target = "companion";
     payload.title = try crewPushTitle(arena, companion.name, payload.title);
+}
+
+/// Decorates a push notification for a remote crew chat event, including the
+/// remote host label in the title (`"<Name> · <chat title> on <host_label>"`).
+pub fn decorateRemoteCrewPush(
+    conn: zqlite.Conn,
+    arena: std.mem.Allocator,
+    companion_id: []const u8,
+    host_label: []const u8,
+    payload: *push.Payload,
+) !void {
+    const companion = (try companions.find(conn, arena, companion_id)) orelse return;
+    payload.companion = pushRef(companion, true);
+    payload.target = "companion";
+    const base_title = if (payload.title.len > 0) payload.title else "A crew chat";
+    const titled_with_host = if (host_label.len > 0)
+        try std.fmt.allocPrint(arena, "{s} on {s}", .{ base_title, host_label })
+    else
+        base_title;
+    payload.title = try crewPushTitle(arena, companion.name, titled_with_host);
 }
 
 fn pushRef(companion: Companion, crew: bool) push.CompanionRef {

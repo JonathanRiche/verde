@@ -256,7 +256,7 @@ export async function askCompanion(call: Call, id: string, text: string, context
 
 // ---- Needs you --------------------------------------------------------------------
 
-export type NeedsKind = 'approval' | 'routine_proposal' | 'workspace_request' | 'self_change' | 'blocked'
+export type NeedsKind = 'approval' | 'routine_proposal' | 'workspace_request' | 'self_change' | 'decision' | 'blocked'
 
 export interface NeedsCard {
   kind: NeedsKind
@@ -270,12 +270,15 @@ export interface NeedsCard {
   approval_id: string
   request_id: string
   schedule_id: string
+  decision_id?: string
+  waiting_on?: string
+  relevance?: string
   /// `approval` cards resolve with `chat.turn.approve { turn_id, call_id }`.
   turn_id: string
   call_id: string
 }
 
-const NEEDS_KINDS: readonly NeedsKind[] = ['approval', 'routine_proposal', 'workspace_request', 'self_change', 'blocked']
+const NEEDS_KINDS: readonly NeedsKind[] = ['approval', 'routine_proposal', 'workspace_request', 'self_change', 'decision', 'blocked']
 
 export function parseNeedsCards(result: unknown): NeedsCard[] {
   const root = record(result)
@@ -288,18 +291,24 @@ export function parseNeedsCards(result: unknown): NeedsCard[] {
     const request_id = text(row.request_id)
     const schedule_id = text(row.schedule_id)
     const approval_id = text(row.approval_id)
+    const decision_id = text(row.decision_id)
+    const waiting_on = text(row.waiting_on)
+    const relevance = text(row.relevance)
     out.push({
       kind,
-      key: text(row.id) || request_id || schedule_id || approval_id || `${kind}-${index}`,
+      key: text(row.id) || decision_id || request_id || schedule_id || approval_id || `${kind}-${index}`,
       companion_id: text(row.companion_id),
       title: text(row.title),
       body: text(row.summary) || text(row.body) || text(row.prompt),
-      meta: text(row.reason) || text(row.meta) || text(row.detail) || (kind === 'routine_proposal' ? text(row.schedule) : ''),
+      meta: text(row.reason) || text(row.meta) || text(row.detail) || (kind === 'routine_proposal' ? text(row.schedule) : '') || (waiting_on ? `Waiting: ${waiting_on}` : ''),
       workspace_id: text(row.workspace_id),
       thread_id: text(row.thread_id),
       approval_id,
       request_id,
       schedule_id,
+      decision_id,
+      waiting_on,
+      relevance,
       turn_id: text(row.turn_id),
       call_id: text(row.call_id),
     })
@@ -319,6 +328,9 @@ export const resolveAccess = (call: Call, id: string, request_id: string, action
 
 export const resolveRoutine = (call: Call, id: string, schedule_id: string, approve: boolean) =>
   write(call, 'companion.routine.resolve', { id, schedule_id, approve }, 'Could not answer the proposal')
+
+export const updateDecision = (call: Call, companion_id: string, id: string, action: 'snooze' | 'unsnooze' | 'dismiss' | 'retire', snooze_ms?: number) =>
+  write(call, 'companion.decision.update', snooze_ms !== undefined ? { companion_id, id, action, snooze_ms } : { companion_id, id, action }, 'Could not update the decision')
 
 // ---- Activity ---------------------------------------------------------------------
 

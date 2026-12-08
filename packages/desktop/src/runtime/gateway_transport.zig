@@ -2,7 +2,7 @@
 
 const std = @import("std");
 
-pub const MAX_RPC_FRAME_BYTES: usize = 1024 * 1024;
+pub const MAX_RPC_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const MIN_BEARER_TOKEN_BYTES: usize = 32;
 pub const MAX_BEARER_TOKEN_BYTES: usize = 4 * 1024;
 pub const DEFAULT_TIMEOUT_MS: i64 = 15_000;
@@ -266,7 +266,8 @@ fn gatewayUrlAlloc(allocator: std.mem.Allocator, local_port: u16) ![]u8 {
 fn validateStatus(status: std.http.Status) !void {
     switch (status) {
         .ok => return,
-        .unauthorized, .forbidden => return error.AuthenticationRequired,
+        .unauthorized => return error.AuthenticationRequired,
+        .forbidden => return error.PermissionDenied,
         .payload_too_large => return error.RequestTooLarge,
         .not_found, .method_not_allowed, .unsupported_media_type => return error.WrongService,
         .moved_permanently, .found, .see_other, .temporary_redirect, .permanent_redirect => return error.RedirectRejected,
@@ -314,4 +315,13 @@ test "direct endpoint keeps credentials on one verified origin" {
     try std.testing.expectError(error.InvalidDirectUrl, endpointUrlAlloc(std.testing.allocator, "https://user@runtime.test", "/api/rpc"));
     try std.testing.expectError(error.InvalidDirectUrl, endpointUrlAlloc(std.testing.allocator, "https://runtime.test/base", "/api/rpc"));
     try std.testing.expectError(error.InvalidDirectUrl, endpointUrlAlloc(std.testing.allocator, "https://runtime.test?tenant=one", "/api/rpc"));
+}
+
+test "RPC status validation distinguishes 401 authentication from 403 permission denied" {
+    try validateStatus(.ok);
+    try std.testing.expectError(error.AuthenticationRequired, validateStatus(.unauthorized));
+    try std.testing.expectError(error.PermissionDenied, validateStatus(.forbidden));
+    // Auth endpoints still treat both 401 and 403 as credential/grant rejection.
+    try std.testing.expectError(error.AuthenticationRequired, validateAuthStatus(.unauthorized));
+    try std.testing.expectError(error.AuthenticationRequired, validateAuthStatus(.forbidden));
 }

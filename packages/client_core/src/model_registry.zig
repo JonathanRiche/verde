@@ -15,6 +15,7 @@ const companion = @import("companion.zig");
 const schedules = @import("schedules.zig");
 const voice = @import("voice.zig");
 const attachments = @import("attachments.zig");
+const peer_intro = @import("peer_intro.zig");
 pub const types = .{
     .{ "TerminalConfig", terminal.Config },
     .{ "TerminalCursorShape", terminal.CursorShape },
@@ -239,4 +240,12 @@ pub const types = .{
     .{ "AttachmentItem", attachments.Item },
     .{ "AttachmentsView", attachments.View },
     .{ "AttachmentsQuery", wire.Query(attachments.View) },
+    .{ "PeerIntroEndpoint", peer_intro.Endpoint },
+    .{ "PeerIntroPairedPeer", peer_intro.PairedPeer },
+    .{ "PeerIntroRevokedPeer", peer_intro.RevokedPeer },
+    .{ "PeerIntroStatus", peer_intro.Status },
+    .{ "PeerIntroGrant", peer_intro.Grant },
+    .{ "PeerIntroAccept", peer_intro.Accept },
+    .{ "PeerIntroView", peer_intro.View },
+    .{ "PeerIntroQuery", wire.Query(peer_intro.View) },
 };

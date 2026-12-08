@@ -228,6 +228,14 @@ pub fn main(init: std.process.Init) !void {
         try runChatOrchestrationScenario(allocator, io);
         return;
     };
+    if (scenario) |value| if (std.mem.eql(u8, value, "remote_hosts")) {
+        try runRemoteHostsScenario(allocator, io);
+        return;
+    };
+    if (scenario) |value| if (std.mem.eql(u8, value, "client_info")) {
+        try runClientInfoScenario(allocator, io);
+        return;
+    };
 
     if (scenario) |value| if (std.mem.eql(u8, value, "schedules")) {
         try runScheduleScenario(allocator, io);
@@ -11522,6 +11530,49 @@ fn runScheduleScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     var missing = try client.call("schedule.delete", .{ .id = id });
     if (missing.response.isOk() or !std.mem.eql(u8, missing.response.err.?.code, "not_found")) return error.ScheduleDeleteNotFound;
     std.debug.print("headless-daemon-it: schedule scenario ok\n", .{});
+}
+
+fn runRemoteHostsScenario(allocator: std.mem.Allocator, io: std.Io) !void {
+    const root_dir = try makePrefPath(allocator, "remote-hosts");
+    defer allocator.free(root_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, root_dir) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, root_dir);
+
+    const Installer = struct {
+        var active: ?EndpointIsolation = null;
+        fn install(alloc: std.mem.Allocator, pref_a: []const u8) !void {
+            if (active) |*old| old.deinit(alloc);
+            active = try EndpointIsolation.install(alloc, pref_a);
+        }
+        fn cleanup(alloc: std.mem.Allocator) void {
+            if (active) |*old| old.deinit(alloc);
+            active = null;
+        }
+    };
+    defer Installer.cleanup(allocator);
+
+    try @import("remote_hosts_it.zig").run(allocator, io, root_dir, Installer.install);
+}
+
+/// `device.client_info.v1` end to end: gateway report, phone-started turn, MCP read.
+fn runClientInfoScenario(allocator: std.mem.Allocator, io: std.Io) !void {
+    const root_dir = try makePrefPath(allocator, "client-info");
+    defer allocator.free(root_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, root_dir) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, root_dir);
+    const Installer = struct {
+        var active: ?EndpointIsolation = null;
+        fn install(alloc: std.mem.Allocator, pref: []const u8) !void {
+            if (active) |*old| old.deinit(alloc);
+            active = try EndpointIsolation.install(alloc, pref);
+        }
+        fn cleanup(alloc: std.mem.Allocator) void {
+            if (active) |*old| old.deinit(alloc);
+            active = null;
+        }
+    };
+    defer Installer.cleanup(allocator);
+    try @import("client_info_it.zig").run(allocator, io, root_dir, Installer.install);
 }
 
 fn runChatOrchestrationScenario(allocator: std.mem.Allocator, io: std.Io) !void {

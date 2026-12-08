@@ -68,11 +68,20 @@ pub const METHOD_DAEMON_PAIRING_GRANT_LIST: []const u8 = "daemon.access.pairing.
 pub const METHOD_DAEMON_PAIRING_GRANT_REVOKE: []const u8 = "daemon.access.pairing.revoke";
 pub const METHOD_DEVICE_SELF_GET: []const u8 = "device.self.get";
 pub const METHOD_DEVICE_SELF_REVOKE: []const u8 = "device.self.revoke";
+/// A paired device reports its own app/settings record (`device.client_info.v1`).
+pub const METHOD_DEVICE_CLIENT_INFO_REPORT: []const u8 = "device.client_info.report";
+/// Owner-authorized peer host introductions (`peer.introduce.v1`).
+pub const METHOD_PEER_INTRODUCE_STATUS: []const u8 = "peer.introduce.status";
+pub const METHOD_PEER_INTRODUCE_GRANT: []const u8 = "peer.introduce.grant";
+pub const METHOD_PEER_INTRODUCE_ACCEPT: []const u8 = "peer.introduce.accept";
 pub const METHOD_DEVICE_LIST: []const u8 = "device.list";
 pub const METHOD_DEVICE_REVOKE: []const u8 = "device.revoke";
 
 pub const METHOD_DAEMON_DEVICE_LIST: []const u8 = "daemon.access.device.list";
 pub const METHOD_DAEMON_DEVICE_REVOKE: []const u8 = "daemon.access.device.revoke";
+/// Owner-only local RPC to explicitly authorize or revoke transitive peer-introduction
+/// authority for an active paired device on this host (never remotely callable).
+pub const METHOD_DAEMON_PEER_INTRO_AUTHORIZE: []const u8 = "daemon.access.peer_intro.authorize";
 // Gateway-only bridge RPCs. These remain blocked from generic HTTP and
 // WebSocket forwarding; the loopback gateway invokes them over the private
 // daemon socket after applying its network authentication policy.
@@ -341,6 +350,9 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     .{ .method = "companion.rule.list", .scope_mask = CHAT_READ },
     .{ .method = "companion.commitment.list", .scope_mask = CHAT_READ },
     .{ .method = "companion.snapshot.get", .scope_mask = CHAT_READ },
+    // Pending user decisions (missed-decision follow-up).
+    .{ .method = "companion.decision.list", .scope_mask = CHAT_READ },
+    .{ .method = "companion.decision.settings.get", .scope_mask = CHAT_READ },
     // Change-chip detail: what one self-change did (contract R10).
     .{ .method = "companion.change.get", .scope_mask = CHAT_READ },
     .{ .method = "companion.change.for_tool", .scope_mask = CHAT_READ },
@@ -395,6 +407,11 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     .{ .method = "companion.commitment.create", .scope_mask = CHAT_WRITE },
     .{ .method = "companion.commitment.update", .scope_mask = CHAT_WRITE },
     .{ .method = "companion.snapshot.set", .scope_mask = CHAT_WRITE },
+    // Pending user decisions (missed-decision follow-up).
+    .{ .method = "companion.decision.create", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.decision.update", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.decision.resolve", .scope_mask = CHAT_WRITE },
+    .{ .method = "companion.decision.settings.set", .scope_mask = CHAT_WRITE },
     // Moves a companion's conversation to another provider with a handoff.
     .{ .method = "companion.brain.switch", .scope_mask = CHAT_WRITE },
     .{ .method = "schedule.create", .scope_mask = CHAT_WRITE },
@@ -500,9 +517,16 @@ pub const PAIRED_RPC_METHODS = [_]PairedRpcMethod{
     .{ .method = METHOD_DEVICE_SELF_GET, .scope_mask = scopeBit(.device_read) },
     // Signing out must remain available to default (non-device:write) grants.
     .{ .method = METHOD_DEVICE_SELF_REVOKE, .scope_mask = scopeBit(.device_read) },
+    // Describes only the calling device, like self-service; legacy grants have device:read.
+    .{ .method = METHOD_DEVICE_CLIENT_INFO_REPORT, .scope_mask = scopeBit(.device_read) },
     .{ .method = "device.push.register", .scope_mask = scopeBit(.device_write) },
     .{ .method = "device.push.unregister", .scope_mask = scopeBit(.device_write) },
     .{ .method = "device.push.test", .scope_mask = scopeBit(.device_write) },
+    // Owner-authorized peer host introductions require device:write (Full preset)
+    // and are further restricted by the daemon to uncapped owner devices.
+    .{ .method = METHOD_PEER_INTRODUCE_STATUS, .scope_mask = scopeBit(.device_write) },
+    .{ .method = METHOD_PEER_INTRODUCE_GRANT, .scope_mask = scopeBit(.device_write) },
+    .{ .method = METHOD_PEER_INTRODUCE_ACCEPT, .scope_mask = scopeBit(.device_write) },
 
     // Managed processes run arbitrary project commands, so they sit behind
     // their own opt-in scopes rather than terminal or repository authority.
@@ -596,6 +620,10 @@ pub const PairingGrantCreateRequest = struct {
     scopes: []const []const u8 = &.{},
     preset: ?PairingPreset = null,
     max_access_mode: ?AccessMode = null,
+    /// Explicit owner opt-in allowing the paired device to orchestrate transitive
+    /// peer host introductions (`peer.introduce.v1`). Always defaults to false so
+    /// a shared Full pairing is never by itself consent for transitive introductions.
+    allow_peer_intro: bool = false,
 };
 
 pub const PairingGrantListRequest = struct {

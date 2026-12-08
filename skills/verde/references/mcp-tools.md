@@ -11,20 +11,21 @@ index, path, or `current`. Prefer stable ids.
 
 | Tool | Parameters | Notes |
 | --- | --- | --- |
-| `list_workspaces` (RO) | none | Durable workspaces from the session daemon. |
-| `list_panes` (RO) | `workspace` | Chat and terminal panes grouped into tabs. |
-| `list_chat_threads` (RO) | `workspace_id`, `query`, `open`, `limit`, `cursor` | Search chat history, including closed chats. |
-| `read_chat_thread` (RO) | **`workspace_id`**, **`local_thread_id`** | Durable transcript, works without the GUI. |
-| `open_chat` | **`workspace_id`**, **`provider`**, `parent_thread_id`, `model`, `reasoning_effort` or `reasoning_variant`, `fast_mode`, `target_pane_id`, `axis` | Creates a durable thread; never creates workspaces or takes focus. |
-| `present_chat` | **`workspace_id`**, **`local_thread_id`**, `target_pane_id`, `axis` | Shows (and reopens if closed) a saved chat without focus. |
-| `send_chat_message` | **`workspace_id`**, **`local_thread_id`**, **`prompt`**, `parent_thread_id`, `title`, `project_path`, `turn_id` | Returns `turn_id`; queued if the thread is busy. `turn_id` makes retries idempotent. |
-| `queue_chat_followup` | **`workspace_id`**, **`pane_id`**, **`prompt`**, `image_paths`, `steer_id`, `parent_thread_id` | Steers a running turn; `invalid_state` when idle or unsupported. Reuse `steer_id` on retry. |
-| `tail_chat_turn` (RO) | **`turn_id`**, `after_seq` | Streamed events and status, for clients without automatic delivery. |
-| `approve_chat_turn` | **`turn_id`**, **`call_id`**, `decision` (`approve`/`deny`) | Answers a pending tool approval. |
-| `stop_chat_turn` (destructive) | **`turn_id`**, `followup_pending` | Stopping a finished turn is a no-op. |
-| `get_chat_draft` (RO) / `set_chat_draft` | `pane_id` or `local_thread_id` (+ `workspace_id`), `text`, `append` | Reads or stages composer text without sending. |
-| `list_linked_chats` (RO) | **`workspace_id`**, **`parent_thread_id`** | Your delegated children and their status. |
-| `clear_linked_chats` | **`workspace_id`**, **`parent_thread_id`**, `link_id` | Unlinks one child, or all finished ones. Does not cancel. |
+| `list_hosts` (RO) | `caller_token` | Lists this machine (`local: true`) and, for verified companions, paired remote hosts with readiness, scopes, and `usable_tools`. |
+| `list_workspaces` (RO) | `host`, `caller_token` | Durable workspaces from the session daemon (or paired `host` for companions). |
+| `list_panes` (RO) | `workspace` | Chat and terminal panes grouped into tabs (local only). |
+| `list_chat_threads` (RO) | `host`, `caller_token`, `workspace_id`, `query`, `open`, `limit`, `cursor` | Search chat history, including closed chats. |
+| `read_chat_thread` (RO) | **`workspace_id`**, **`local_thread_id`**, `host`, `caller_token` | Durable transcript, works without the GUI. |
+| `open_chat` | **`workspace_id`**, **`provider`**, `host`, `caller_token`, `parent_thread_id`, `model`, `reasoning_effort` or `reasoning_variant`, `fast_mode`, `target_pane_id`, `axis` | Creates a durable thread; never creates workspaces or takes focus. |
+| `present_chat` | **`workspace_id`**, **`local_thread_id`**, `target_pane_id`, `axis` | Shows (and reopens if closed) a saved chat without focus (local only). |
+| `send_chat_message` | **`workspace_id`**, **`local_thread_id`**, **`prompt`**, `host`, `caller_token`, `parent_thread_id`, `title`, `project_path`, `turn_id` | Returns `turn_id`; queued if the thread is busy. `turn_id` makes retries idempotent. `project_path` is local-only (rejected on remote `host`). |
+| `queue_chat_followup` | **`workspace_id`**, **`pane_id`**, **`prompt`**, `image_paths`, `steer_id`, `parent_thread_id` | Steers a running turn (local only); `invalid_state` when idle or unsupported. Reuse `steer_id` on retry. |
+| `tail_chat_turn` (RO) | **`turn_id`**, `after_seq`, `host`, `caller_token` | Streamed events and status; resolves remote turns by `turn_id` for the owning companion. |
+| `approve_chat_turn` | **`turn_id`**, **`call_id`**, `decision` (`approve`/`deny`), `host`, `caller_token` | Answers a pending tool approval (local or remote delegated turn). |
+| `stop_chat_turn` (destructive) | **`turn_id`**, `followup_pending`, `host`, `caller_token` | Stopping a finished turn is a no-op. |
+| `get_chat_draft` (RO) / `set_chat_draft` | `pane_id` or `local_thread_id` (+ `workspace_id`), `text`, `append` | Reads or stages composer text without sending (local only). |
+| `list_linked_chats` (RO) | **`workspace_id`**, **`parent_thread_id`**, `host`, `caller_token` | Your delegated children (including remote children) and their status. |
+| `clear_linked_chats` | **`workspace_id`**, **`parent_thread_id`**, `link_id`, `host`, `caller_token` | Unlinks one child, or all finished ones. Does not cancel. |
 | `report_chat_blocked` | **`turn_id`**, **`reason`**, `waiting_for_resources` | Notifies the parent (or user), then yield. Resources such as `build` or `port:3000` resume you automatically when free. |
 | `add_workspace_tab` | `kind` (`chat`/`terminal`), `workspace` | Opens a background tab without changing selection. |
 | `close_pane` (destructive) | **`workspace`**, **`pane_id`** | Only when the user asked. |
@@ -33,7 +34,7 @@ index, path, or `current`. Prefer stable ids.
 
 | Tool | Parameters | Notes |
 | --- | --- | --- |
-| `list_schedules` (RO) | `workspace_id` | Soonest first, with last-run status. |
+| `list_schedules` (RO) | `workspace_id`, `host`, `caller_token` | Soonest first, with last-run status. |
 | `create_schedule` | **`prompt`**, **`target`**, **`repeat`**, `name`, `parent_thread_id`, `parent_workspace_id`, `enabled`, `created_by` | See target/repeat shapes in SKILL.md. Works without the GUI. |
 | `update_schedule` | **`id`**, `name`, `prompt`, `target`, `repeat`, `enabled` | Only passed fields change. |
 | `delete_schedule` (destructive) | **`id`** | Chats from earlier runs are kept. |
@@ -95,5 +96,7 @@ arguments are rejected.
 
 | Tool | Parameters | Notes |
 | --- | --- | --- |
-| `pair_runtime` | **`link`**, `label`, `device_label`, `expect_runtime_id` | The `verde://pair` link is a one-time secret: never echo or log it. |
-| `runtime_pair_status` | **`profile_id`** | `exchanging`, `awaiting_confirmation`, `paired`, `failed`, `unknown_profile`. |
+| `pair_runtime` | **`link`**, `label`, `device_label`, `expect_runtime_id` | The `verde://pair` link is a one-time secret: never echo or log it (local only). |
+| `runtime_pair_status` | **`profile_id`** | `exchanging`, `awaiting_confirmation`, `paired`, `failed`, `unknown_profile` (local only). |
+
+**Paired host support (companions only):** Only verified companions (with a valid caller token) may pass a non-local `host` (`runtime_id`, `profile_id`, or unique label from `list_hosts`). Covered tools: `list_workspaces`, `list_chat_threads`, `read_chat_thread`, `open_chat`, `send_chat_message`, `tail_chat_turn`, `approve_chat_turn`, `stop_chat_turn`, `list_linked_chats`, `clear_linked_chats`, `list_issues`, `read_issue`, and `list_schedules`. Not host-qualified: panes, tabs, `present_chat`, `queue_chat_followup`, drafts, schedule mutations, terminals, browser, processes, leases, and `pair_runtime`. Remote calls never fall back to local.

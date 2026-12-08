@@ -582,7 +582,8 @@ private fun NeedsTab(companion: CompanionModel, entry: CompanionEntry, cards: Li
             NeedsCard(card, entry, label, enabled, onOpenChat,
                 onRoutine = { approve -> companion.resolveRoutine(entry.id, card.schedule_id, approve) },
                 onAccess = { action -> companion.resolveAccess(entry.id, card.request_id, action) },
-                onSelfChange = { approve -> companion.resolveSelfChange(entry.id, card.request_id, approve) })
+                onSelfChange = { approve -> companion.resolveSelfChange(entry.id, card.request_id, approve) },
+                onDecision = { action, snoozeMs -> companion.updateDecision(entry.id, card.decision_id.ifEmpty { card.id }, action, snoozeMs) })
         }
     }
 }
@@ -593,13 +594,15 @@ internal fun needsCardTitle(card: CompanionNeedsYouCard, name: String, workspace
     "routine_proposal" -> "$name proposes a routine: " + card.title.ifBlank { card.summary }
     "workspace_request" -> "$name wants a new workspace: $workspace"
     "self_change" -> "$name asks to " + card.title.ifBlank { card.summary.ifBlank { "change its settings" } }.replaceFirstChar { it.lowercase() }
+    "decision" -> "Decision: " + card.title.ifBlank { card.summary.ifBlank { "Needs your decision" } }
     "blocked" -> "Blocked: " + card.title.ifBlank { card.summary.ifBlank { "a chat" } }
     else -> card.title.ifBlank { card.summary.ifBlank { card.kind } }
 }
 
 @Composable
 internal fun NeedsCard(card: CompanionNeedsYouCard, entry: CompanionEntry, label: (String) -> String, enabled: Boolean,
-    onOpenChat: (String, String) -> Unit, onRoutine: (Boolean) -> Unit, onAccess: (String) -> Unit, onSelfChange: (Boolean) -> Unit = {}) {
+    onOpenChat: (String, String) -> Unit, onRoutine: (Boolean) -> Unit, onAccess: (String) -> Unit, onSelfChange: (Boolean) -> Unit = {},
+    onDecision: (String, Long?) -> Unit = { _, _ -> }) {
     val name = entry.displayName
     val ws = card.workspace_id.takeIf { it.isNotEmpty() }?.let(label) ?: ""
     Column(Modifier.testTag("needs-card-${card.kind}").fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(VerdeColors.PanelAlt)
@@ -608,6 +611,10 @@ internal fun NeedsCard(card: CompanionNeedsYouCard, entry: CompanionEntry, label
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(needsCardTitle(card, name, ws), style = MaterialTheme.typography.titleSmall)
                 card.summary.takeIf { it.isNotBlank() && it != card.title }?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = VerdeColors.Muted) }
+                if (card.kind == "decision") {
+                    val detail = card.reason.ifBlank { listOfNotNull(card.waiting_on.takeIf { it.isNotBlank() }?.let { "Waiting: $it" }, card.relevance.takeIf { it.isNotBlank() }).joinToString(" · ") }
+                    if (detail.isNotBlank()) Text(detail, style = MaterialTheme.typography.labelSmall, color = VerdeColors.Subtle)
+                }
                 if (ws.isNotEmpty() && card.kind != "workspace_request") Text(ws, style = MaterialTheme.typography.labelSmall, color = VerdeColors.Subtle)
             }
         }
@@ -625,6 +632,12 @@ internal fun NeedsCard(card: CompanionNeedsYouCard, entry: CompanionEntry, label
                     Button(onClick = { onAccess("allow_once") }, enabled = enabled, shape = MaterialTheme.shapes.small) { Text("Allow once") }
                     OutlinedButton(onClick = { onAccess("add") }, enabled = enabled, shape = MaterialTheme.shapes.small) { Text("Add to $name's workspaces") }
                     TextButton(onClick = { onAccess("deny") }, enabled = enabled) { Text("Deny") }
+                }
+                "decision" -> {
+                    if (card.thread_id.isNotEmpty() && card.workspace_id.isNotEmpty())
+                        Button(onClick = { onOpenChat(card.workspace_id, card.thread_id) }, shape = MaterialTheme.shapes.small) { Text("Open") }
+                    OutlinedButton(onClick = { onDecision("snooze", 2 * 60 * 60 * 1000L) }, enabled = enabled, shape = MaterialTheme.shapes.small) { Text("Snooze") }
+                    TextButton(onClick = { onDecision("dismiss", null) }, enabled = enabled) { Text("Dismiss") }
                 }
                 else -> if (card.thread_id.isNotEmpty() && card.workspace_id.isNotEmpty())
                     Button(onClick = { onOpenChat(card.workspace_id, card.thread_id) }, shape = MaterialTheme.shapes.small) { Text("Open") }
@@ -943,7 +956,8 @@ internal fun rememberCompanionInlines(companion: CompanionModel, entry: Companio
                 NeedsCard(card, entry, label, canEdit.value, onOpenChat,
                     onRoutine = { approve -> companion.resolveRoutine(entry.id, card.schedule_id, approve) },
                     onAccess = { action -> companion.resolveAccess(entry.id, card.request_id, action) },
-                onSelfChange = { approve -> companion.resolveSelfChange(entry.id, card.request_id, approve) })
+                    onSelfChange = { approve -> companion.resolveSelfChange(entry.id, card.request_id, approve) },
+                    onDecision = { action, snoozeMs -> companion.updateDecision(entry.id, card.decision_id.ifEmpty { card.id }, action, snoozeMs) })
             })
         }
         mergeInlineAt(items, extras)

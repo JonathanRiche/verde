@@ -435,6 +435,7 @@ pub const LoginResult = union(enum) {
 pub const PAIR_TOKEN_ENTROPY_BYTES: usize = 32;
 pub const PAIR_TOKEN_BYTES: usize = PAIR_TOKEN_ENTROPY_BYTES * 2;
 pub const MAX_ACCESS_TOKENS: usize = 256;
+pub const DEFAULT_MAX_ACCESS_TOKENS_PER_DEVICE: usize = 4;
 pub const MAX_WEBSOCKET_TICKETS: usize = 256;
 pub const DEFAULT_ACCESS_TOKEN_TTL_MS: i64 = 15 * 60 * 1000;
 pub const DEFAULT_WEBSOCKET_TICKET_TTL_MS: i64 = 30 * 1000;
@@ -464,6 +465,7 @@ pub const IssuedPairCredential = struct {
 
 pub const PairCredentialOptions = struct {
     max_access_tokens: usize = MAX_ACCESS_TOKENS,
+    max_access_tokens_per_device: usize = DEFAULT_MAX_ACCESS_TOKENS_PER_DEVICE,
     max_websocket_tickets: usize = MAX_WEBSOCKET_TICKETS,
     access_token_ttl_ms: i64 = DEFAULT_ACCESS_TOKEN_TTL_MS,
     websocket_ticket_ttl_ms: i64 = DEFAULT_WEBSOCKET_TICKET_TTL_MS,
@@ -493,6 +495,7 @@ pub const PairCredentialManager = struct {
 
     pub fn init(options: PairCredentialOptions) !PairCredentialManager {
         if (options.max_access_tokens == 0 or options.max_access_tokens > MAX_ACCESS_TOKENS or
+            options.max_access_tokens_per_device == 0 or
             options.max_websocket_tickets == 0 or options.max_websocket_tickets > MAX_WEBSOCKET_TICKETS)
         {
             return error.InvalidPairCredentialLimit;
@@ -523,7 +526,7 @@ pub const PairCredentialManager = struct {
         defer self.mutex.unlock(io);
         self.pruneLocked(now_ms);
         const entries = self.access_entries[0..self.options.max_access_tokens];
-        const slot = entryForDevice(entries, device_id) orelse availableEntry(entries) orelse
+        const slot = selectAccessSlotForDevice(entries, device_id, self.options.max_access_tokens_per_device) orelse
             return error.TooManyAccessTokens;
         const deadline_ms = saturatingAdd(now_ms, self.options.access_token_ttl_ms);
         const expires_at_ms = saturatingAdd(unix_now_ms, self.options.access_token_ttl_ms);
@@ -879,6 +882,30 @@ fn availableEntry(entries: []PairCredentialManager.AccessEntry) ?*PairCredential
     return null;
 }
 
+/// Pick a free access-token slot for `device_id` up to `per_device_limit`
+/// concurrent active tokens (so co-resident desktop GUI + daemon clients on
+/// one machine do not evict each other). Once `device_id` reaches its limit
+/// (or the global table has no free slot), reuse only that device's oldest
+/// slot so one device can never starve other devices.
+fn selectAccessSlotForDevice(
+    entries: []PairCredentialManager.AccessEntry,
+    device_id: []const u8,
+    per_device_limit: usize,
+) ?*PairCredentialManager.AccessEntry {
+    var count: usize = 0;
+    var oldest: ?*PairCredentialManager.AccessEntry = null;
+    for (entries) |*entry| {
+        if (entry.active and std.mem.eql(u8, entry.claims.device_id[0..], device_id)) {
+            count += 1;
+            if (oldest == null or entry.claims.deadline_ms < oldest.?.claims.deadline_ms) {
+                oldest = entry;
+            }
+        }
+    }
+    if (count >= per_device_limit) return oldest;
+    return availableEntry(entries) orelse oldest;
+}
+
 fn entryForDevice(
     entries: []PairCredentialManager.AccessEntry,
     device_id: []const u8,
@@ -1116,6 +1143,7 @@ test "pair access tokens expire and WebSocket tickets are one use" {
 test "Pair credentials replace per device without consuming another device capacity" {
     var manager = try PairCredentialManager.init(.{
         .max_access_tokens = 2,
+        .max_access_tokens_per_device = 1,
         .max_websocket_tickets = 2,
         .access_token_ttl_ms = 1_000,
         .websocket_ticket_ttl_ms = 100,
@@ -1161,6 +1189,54 @@ test "Pair credentials replace per device without consuming another device capac
     var consumed_b = (try manager.consumeWebSocketTicket(std.testing.io, ticket_b.value[0..], 1_008)).?;
     defer consumed_b.clear();
     try std.testing.expectEqualStrings(device_b, consumed_b.device_id[0..]);
+}
+
+test "Pair access tokens allow bounded concurrent local sessions and clear all on revoke" {
+    var manager = try PairCredentialManager.init(.{
+        .max_access_tokens = 8,
+        .max_access_tokens_per_device = 4,
+        .max_websocket_tickets = 4,
+        .access_token_ttl_ms = 10_000,
+        .websocket_ticket_ttl_ms = 1_000,
+    });
+    defer manager.deinit();
+    const device_a = "0123456789abcdef0123456789abcdef";
+    const device_b = "fedcba9876543210fedcba9876543210";
+
+    var t1 = try manager.issueAccessToken(std.testing.io, device_a, 1, 1_000, 10_000);
+    defer t1.clear();
+    var t2 = try manager.issueAccessToken(std.testing.io, device_a, 1, 1_001, 10_001);
+    defer t2.clear();
+    var t3 = try manager.issueAccessToken(std.testing.io, device_a, 1, 1_002, 10_002);
+    defer t3.clear();
+    var t4 = try manager.issueAccessToken(std.testing.io, device_a, 1, 1_003, 10_003);
+    defer t4.clear();
+
+    // Co-resident processes (e.g. desktop GUI + daemon) stay valid concurrently.
+    for ([_][]const u8{ t1.value[0..], t2.value[0..], t3.value[0..], t4.value[0..] }) |tok| {
+        var claims = (try manager.validateAccessToken(std.testing.io, tok, 1_004)).?;
+        claims.clear();
+    }
+
+    // 5th mint evicts only the oldest token (t1) for device_a, keeping t2..t4 valid.
+    var t5 = try manager.issueAccessToken(std.testing.io, device_a, 1, 1_004, 10_004);
+    defer t5.clear();
+    try std.testing.expect((try manager.validateAccessToken(std.testing.io, t1.value[0..], 1_005)) == null);
+    for ([_][]const u8{ t2.value[0..], t3.value[0..], t4.value[0..], t5.value[0..] }) |tok| {
+        var claims = (try manager.validateAccessToken(std.testing.io, tok, 1_005)).?;
+        claims.clear();
+    }
+
+    // Other device stays unaffected, and revoking device_a wipes ALL of its tokens at once.
+    var tb = try manager.issueAccessToken(std.testing.io, device_b, 2, 1_005, 10_005);
+    defer tb.clear();
+    try manager.clearDeviceCredentials(std.testing.io, device_a);
+    for ([_][]const u8{ t2.value[0..], t3.value[0..], t4.value[0..], t5.value[0..] }) |tok| {
+        try std.testing.expect((try manager.validateAccessToken(std.testing.io, tok, 1_006)) == null);
+    }
+    var surviving_b = (try manager.validateAccessToken(std.testing.io, tb.value[0..], 1_006)).?;
+    defer surviving_b.clear();
+    try std.testing.expectEqualStrings(device_b, surviving_b.device_id[0..]);
 }
 
 test "approval pairing submissions are limited even when every request is well formed" {

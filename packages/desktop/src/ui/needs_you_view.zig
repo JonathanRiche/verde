@@ -280,6 +280,7 @@ fn kindLabel(kind: composer_mentions.CardKind) []const u8 {
         .budget => "Budget",
         .blocked => "Blocked",
         .self_change => "Wants to change",
+        .decision => "Decision",
         .other => "Needs you",
     };
 }
@@ -304,7 +305,7 @@ fn renderCard(state: *runtime.AppState, x: f32, y: f32, w: f32, index: usize, ca
         else => card.summary.slice(),
     };
     const meta = switch (card.kind) {
-        .workspace_request, .self_change => card.reason.slice(),
+        .workspace_request, .self_change, .decision => card.reason.slice(),
         .routine_proposal => card.schedule.slice(),
         else => "",
     };
@@ -318,7 +319,7 @@ fn renderCard(state: *runtime.AppState, x: f32, y: f32, w: f32, index: usize, ca
     const h = pad * 2.0 + title_font * 1.4 + theme.scaledUi(4.0) + body_h + meta_h + theme.scaledUi(10.0) + button_h;
     const rect = snap(.{ .x = x, .y = y, .w = w, .h = h });
     const tone = switch (card.kind) {
-        .approval, .workspace_request, .budget, .routine_proposal, .self_change => theme.warning(),
+        .approval, .workspace_request, .budget, .routine_proposal, .self_change, .decision => theme.warning(),
         .blocked => theme.danger(),
         .other => theme.accent(),
     };

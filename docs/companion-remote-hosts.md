@@ -1,0 +1,102 @@
+# Companion Access to Paired Remote Hosts
+
+Status: implemented (`companion.remote_hosts.v1`, `access.actor.v1`).
+
+## Model
+
+A Verde companion running on machine **A** (the origin daemon) can discover machines the user has already paired with A (**B**, the destination daemon), read from them, and delegate chats to them through Verde MCP tools, with completion, approval-needed, and blocked status flowing back into the companion's conversation and Crew.
+
+- **No daemon-to-daemon sync.** Machine A's daemon acts as a paired client of machine B's gateway using the existing connection profiles, pinned `runtime_id` / `instance_id`, device credentials, and OS credential store (`packages/desktop/src/daemon/remote_hosts.zig` wrapping `packages/desktop/src/runtime/service.zig`). No separate companion credential or pairing step exists.
+- **Companions only.** A non-local `host` argument is honored only when a daemon-minted caller token (`caller_token` argument, `X-Verde-Caller` header, or `VERDE_CALLER_TOKEN`) verifies via `caller_token.verifyAlloc` and names a current companion thread. A bare `parent_thread_id` is never proof. Ordinary agent chats, external MCP clients, and callers with missing/invalid/non-companion tokens receive `companion_caller_required` with zero network calls, zero profile/keyring access, and no `remote_tasks` row; for them `list_hosts` returns only the local machine.
+- **No fallback to local.** An unknown, not-ready, offline, revoked, identity-mismatched, or disabled remote host always returns a structured MCP error (`isError: true`). A host-qualified call never falls back to running locally.
+- **Destination is authoritative.** Effective access is bounded by what machine B grants machine A's device (`scopes`, `preset`, `max_access_mode`, revocation). New user-authorized pairings default to **Full** unless the user selects a narrower preset (`Chat` or `Monitor`). Existing devices retain their stored scopes on upgrade.
+- **Lazy start & kill switch.** When no paired hosts exist and no active `remote_tasks` exist, A never initializes a remote service or touches the OS credential store. Setting `VERDE_REMOTE_HOSTS=0` disables remote hosts (`list_hosts` returns only local; any remote `host` fails with `remote_hosts_disabled`).
+
+## Tool coverage
+
+### New discovery tool
+
+- `list_hosts` (read-only): returns this machine (`local: true`) plus each paired host's `runtime_id`, `profile_id`, `label`, `phase`, `ready`, `not_ready_reason`, `capabilities`, effective `scopes` / `preset` / `max_access_mode`, `usable_tools`, and any per-companion `host_access` restriction. Never exposes credentials, secret URLs, or SSH secrets.
+
+### Tools accepting optional `host`
+
+`host` accepts a canonical `runtime_id`, a `profile_id`, or a unique case-insensitive `label`. Omitting `host`, passing `""`, or passing `"local"` targets this machine and preserves local responses unchanged. Remote responses add `host: { runtime_id, label }` at the top level.
+
+| Tool | RPC(s) on B | Required scope on B |
+| --- | --- | --- |
+| `list_workspaces` | `workspace.list` | `repository:read` |
+| `list_chat_threads` | `chat.thread.list` | `chat:read` |
+| `read_chat_thread` | `chat.thread.get` | `chat:read` |
+| `open_chat` | `chat.thread.upsert` (+ `providers.status` / `provider.models.list`) | `chat:write` |
+| `send_chat_message` | `chat.turn.start` | `chat:write` |
+| `tail_chat_turn` | `chat.turn.tail` | `chat:read` |
+| `approve_chat_turn` | `chat.turn.approve` | `chat:write` |
+| `stop_chat_turn` | `chat.turn.cancel` | `chat:write` |
+| `list_linked_chats` | Local on A (filtered by `host`) | none |
+| `clear_linked_chats` | Local on A (filtered by `host`) | none |
+| `list_issues`, `read_issue` | `issue.list`, `issue.view` | `repository:read` |
+| `list_schedules` | `schedule.list` | `chat:read` |
+
+Remote `send_chat_message` resolves the working directory on B from B's workspace/repository binding and rejects A-local `project_path` values.
+
+### Tools NOT host-qualified
+
+The following tools require the destination's desktop UI or have no paired RPC and remain local-only with unchanged schemas: `list_panes`, `close_pane`, `add_workspace_tab`, `present_chat`, `queue_chat_followup`, `get_chat_draft`, `set_chat_draft`, `create_schedule`, `update_schedule`, `delete_schedule`, `run_schedule`, all terminal surface tools, all browser tools, all process/lease tools, and `pair_runtime` / `runtime_pair_status`.
+
+### Turn-addressed forwarding
+
+`tail_chat_turn`, `approve_chat_turn`, `stop_chat_turn`, and the underlying daemon RPCs (`chat.turn.tail`, `chat.turn.approve`, `chat.turn.cancel`, `chat.tasks.get`) look up `turn_id` locally first and then in A's `remote_tasks` table.
+
+- **Non-MCP daemon clients** (e.g. a user answering a Needs-you approval card on desktop/web/mobile) can forward `chat.turn.approve`, `chat.turn.cancel`, `chat.turn.tail`, and `chat.tasks.get` only for turns already recorded in `remote_tasks`.
+- **MCP callers** reaching a remote turn must still present a verified companion caller token matching the companion that owns the `remote_tasks` row.
+
+## Authorization order
+
+Every host-qualified MCP call checks, in order:
+
+1. **Verified companion caller** (`caller_token.verifyAlloc` + current companion thread; else `companion_caller_required`).
+2. **Feature enabled** (`VERDE_REMOTE_HOSTS != 0`; else `remote_hosts_disabled`).
+3. **Host resolution, identity pin, and readiness** (`unknown_host`, `ambiguous_host`, `host_identity_changed`, `host_access_revoked`, `host_offline`, `host_not_ready`).
+4. **Per-companion `host_access` restriction** (`all` default | `selected` | `none`, configurable via `companion.update` and conversationally via `set_scope`; narrowing applies immediately, self-widening creates a Needs-you approval card).
+5. **Companion workspace scope `selected`** (requires a host-qualified grant `(runtime_id, workspace_id)` in `companion_remote_scope_workspaces` or an unconsumed `allowed_once` request; otherwise creates a Needs-you access request card and returns `companion_restricted`).
+6. **Standing rules** (`companion_rules`): global rules apply everywhere; workspace/thread rules match a remote target only when scoped to that `runtime_id`. Evaluated before any network call (`rule_blocked` / `rule_applied`).
+7. **Static tool-to-RPC allowlist** on A (`remote_hosts.isAllowedRpc`).
+8. **Destination capability and scope enforcement** on B (A pre-checks cached scopes with a single `device.self.get` refresh on cached denial; B's gateway enforces per-RPC scopes and revocation fail-closed).
+
+## Structured errors
+
+Errors return MCP `isError: true` with stable `code`, plain-language `message`, and `retryable`:
+
+- `companion_caller_required`, `remote_hosts_disabled`, `companion_restricted`
+- `unknown_host`, `ambiguous_host` (includes `candidates`)
+- `host_not_ready` (includes `reason`: `credential_unavailable`, `identity_verification_required`, `connecting`, `unsupported`)
+- `host_offline` (`retryable: true`), `host_identity_changed`, `host_access_revoked`
+- `host_permission_denied` (includes `missing_scope`), `not_supported_on_host`
+
+## Retries, offline behavior, and durability
+
+- **Prioritized single lane.** `remote_hosts.Router` shares one `runtime.Service` lane per origin daemon (matching machine B's gateway invariant of one active access token per paired `device_id`) and gives foreground tool calls priority over background watcher ticks via a `foreground_waiting` counter. `RuntimeRpcBusy` retries boundedly (up to 15 s) inside the router, and a stale bearer token after a gateway restart re-mints once while genuine device revocation latches `host_access_revoked`. When no remote tasks are active, the background watcher sleeps lock-free without touching the store, profiles, keyring, or network.
+- **Idempotent sends.** A records a `remote_tasks` row in state `sending` before calling `chat.turn.start` with a caller-supplied `turn_id`. On unknown send outcome, the watcher checks B by `turn_id` and resends with the same `turn_id` at most 3 times within 60 s before marking `failed`. Offline at send time fails fast with `host_offline` and leaves nothing queued.
+- **Offline while running.** The background watcher backs off exponentially (2 s base up to 30 s). After 60 s unreachable, the task becomes `unreachable` (one Needs-you card, no delivery spam). On reconnect, state reconciles and any transition delivers once.
+- **Delivery and restart recovery.** Transitions write to `remote_deliveries` and deliver through the exact same `deliverThreadPrompt` path local children use (`remote-child-event:<task_id>:<parent_thread_id>:<revision>`). Restarts resume active `remote_tasks` without duplicate deliveries.
+- **Revocation & identity replacement.** Revocation on B latches `host_access_revoked`, marks open tasks `access_revoked` (one delivery each), and stops polling without deleting the user's profile. Different `runtime_id` fails with `host_identity_changed` (zero RPCs); new `instance_id` marks open tasks `lost` (one delivery each).
+
+## Audit and destination attribution
+
+- **On A:** Every host-qualified companion call appends a `remote` entry to `companion_log` (host label, `runtime_id`, tool, target ids, outcome, refusal reason) scrubbed with `scrubAlloc` (secrets, `vct1.` tokens, and `verde://pair` links are redacted). Refused non-companion calls log at daemon warning level. Forwarded approvals record whether the user or a companion decided.
+- **On B (`access.actor.v1`):** The gateway strips any client-supplied `_gateway_actor` field and stamps `_gateway_actor: { device_id }` on mutating chat RPCs (`chat.turn.start`, `chat.thread.upsert`, `chat.subagent.open`, `chat.turn.approve`, `chat.turn.cancel`, `chat.turn.steer`, `chat.followup`). When B advertises `access.actor.v1`, A may include length-bounded display-only `on_behalf_of` (`kind`, `name`, `origin_runtime_id`, `origin_label`). B records the acting `device_id` in `remote_message_actors` and display sender attribution (`"<Name> on <origin_label>"`) in `message_senders`.
+
+## Compatibility
+
+- All tables are additive side tables created at store open (no SQLite schema version bump, no `PROTOCOL_VERSION` bump).
+- Capabilities: `companion.remote_hosts.v1` (origin) and `access.actor.v1` (destination).
+- Against an older B lacking these capabilities, A skips `on_behalf_of` attribution and falls back from `chat.tasks.watch` to `chat.turn.tail` (`chat.turns.v1`).
+
+## Testing
+
+All tests are hermetic (temporary directories, stub providers, loopback/in-memory transport, memory-only credentials; never touch the user's daemon, profile store, or OS keyring):
+
+```sh
+verde lease run -- zig build daemon-test --release=safe -Dbrowser-backend=native_webview -Dtest-filter="remote hosts"
+verde lease run -- VERDE_IT_SCENARIO=remote_hosts zig build headless-daemon-it --release=safe -Dbrowser-backend=native_webview
+```

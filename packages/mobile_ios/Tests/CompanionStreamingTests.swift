@@ -20,7 +20,8 @@ final class CompanionStreamingTests: XCTestCase {
         for _ in 0..<50 { _ = cache.chips([remember, soul, shell, message]) }
         XCTAssertEqual(cache.parses, 3, "three tool rows, parsed once each; plain messages are never parsed")
         let chips = cache.chips([remember, soul, shell])
-        XCTAssertEqual(chips.remembered, [RememberedEntry(memoryID: "0123456789abcdef", text: "Prefers pnpm")])
+        XCTAssertEqual(chips.remembered.map(\.memoryID), ["0123456789abcdef"])
+        XCTAssertEqual(chips.remembered.map(\.text), ["Prefers pnpm"])
         XCTAssertEqual(chips.selfTools.map(\.text), ["✏️ Updated personality"])
 
         // A row that streams on (its output grows) is a new version and parsed again.

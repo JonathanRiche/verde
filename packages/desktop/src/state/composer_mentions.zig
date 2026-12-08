@@ -26,6 +26,7 @@ pub const METHOD_CREW_LIST = "companion.crew.list";
 pub const METHOD_ACTIVITY_LIST = "companion.activity.list";
 pub const METHOD_MEMORY_UNDO = "companion.memory.undo";
 pub const METHOD_SELF_CHANGE_RESOLVE = "companion.self_change.resolve";
+pub const METHOD_DECISION_UPDATE = "companion.decision.update";
 pub const METHOD_REACT = "chat.message.react";
 
 pub const MAX_CANDIDATES: usize = companion_roster.MAX_COMPANIONS;
@@ -306,7 +307,7 @@ pub fn askedFrom(workspace_id: []const u8, thread_id: []const u8, out: [][]const
 
 // ---- Needs-you cards ---------------------------------------------------------------
 
-pub const CardKind = enum { approval, routine_proposal, workspace_request, budget, blocked, self_change, other };
+pub const CardKind = enum { approval, routine_proposal, workspace_request, budget, blocked, self_change, decision, other };
 
 /// One `companion.needs_you.list {}` card with every field its actions use.
 pub const Card = struct {
@@ -321,8 +322,11 @@ pub const Card = struct {
     call_id: companion_roster.Ref = .{},
     schedule_id: companion_roster.Text(96) = .{},
     request_id: companion_roster.Text(96) = .{},
+    decision_id: companion_roster.Text(96) = .{},
     workspace_label: companion_roster.Text(96) = .{},
     reason: companion_roster.Text(320) = .{},
+    waiting_on: companion_roster.Text(240) = .{},
+    relevance: companion_roster.Text(240) = .{},
     schedule: companion_roster.Text(64) = .{},
     prompt: companion_roster.Text(320) = .{},
     used: u32 = 0,
@@ -339,6 +343,8 @@ pub const CardAction = enum {
     allow_once,
     add,
     extend,
+    snooze,
+    dismiss,
 
     pub fn label(self: CardAction) []const u8 {
         return switch (self) {
@@ -348,6 +354,8 @@ pub const CardAction = enum {
             .allow_once => "Allow once",
             .add => "Add to workspaces",
             .extend => "Extend +10",
+            .snooze => "Snooze",
+            .dismiss => "Dismiss",
         };
     }
 };
@@ -360,6 +368,7 @@ pub fn cardActions(kind: CardKind) []const CardAction {
         .workspace_request => &.{ .allow_once, .add, .deny },
         .budget => &.{},
         .self_change => &.{ .approve, .deny },
+        .decision => &.{ .open, .snooze, .dismiss },
         .blocked => &.{.open},
         .other => &.{},
     };
@@ -404,6 +413,19 @@ pub fn cardRequestAlloc(allocator: std.mem.Allocator, card: *const Card, action:
             .request_id = if (card.request_id.len > 0) card.request_id.slice() else card.id.slice(),
             .approve = action == .approve,
         }, .{}) },
+        .decision => .{ .kind = .decision_update, .method = METHOD_DECISION_UPDATE, .params_json = if (action == .snooze)
+            try std.json.Stringify.valueAlloc(allocator, .{
+                .companion_id = companion_id,
+                .id = if (card.decision_id.len > 0) card.decision_id.slice() else card.id.slice(),
+                .action = "snooze",
+                .snooze_ms = @as(i64, 2 * std.time.ms_per_hour),
+            }, .{})
+        else
+            try std.json.Stringify.valueAlloc(allocator, .{
+                .companion_id = companion_id,
+                .id = if (card.decision_id.len > 0) card.decision_id.slice() else card.id.slice(),
+                .action = "dismiss",
+            }, .{}) },
         .blocked, .other => null,
     };
 }
@@ -414,13 +436,26 @@ pub fn runCardAction(state: anytype, card_index: usize, action: CardAction) void
     if (card_index >= session.card_count) return;
     const card = session.cards[card_index];
     if (action == .open) {
-        const resolved = state.projectThreadIndexByLocalId(card.workspace_id.slice(), card.thread_id.slice()) orelse {
-            state.setSidebarNotice("That chat is no longer available.");
-            return;
-        };
-        session.needs_open = false;
-        state.selectThreadForProject(resolved.project_index, resolved.thread_index);
-        state.markDirty();
+        if (card.workspace_id.len > 0 and card.thread_id.len > 0) {
+            if (state.projectThreadIndexByLocalId(card.workspace_id.slice(), card.thread_id.slice())) |resolved| {
+                session.needs_open = false;
+                state.selectThreadForProject(resolved.project_index, resolved.thread_index);
+                state.markDirty();
+                return;
+            }
+        }
+        if (card.kind == .decision) {
+            if (state.companion_roster.indexForId(card.companion_id.slice())) |roster_index| {
+                const entry = &state.companion_roster.entries[roster_index];
+                if (state.projectThreadIndexByLocalId(entry.home_workspace_id.slice(), entry.thread_id.slice())) |resolved| {
+                    session.needs_open = false;
+                    state.selectThreadForProject(resolved.project_index, resolved.thread_index);
+                    state.markDirty();
+                    return;
+                }
+            }
+        }
+        state.setSidebarNotice("That chat is no longer available.");
         return;
     }
     const page = std.heap.page_allocator;
@@ -483,7 +518,7 @@ pub fn applyCardsJson(allocator: std.mem.Allocator, json: []const u8) void {
         var card: Card = .{ .kind = std.meta.stringToEnum(CardKind, jsonString(object, "kind")) orelse .other };
         // R4: no daily budget UI on desktop.
         if (card.kind == .budget) continue;
-        inline for (.{ "id", "companion_id", "title", "summary", "workspace_id", "thread_id", "turn_id", "call_id", "schedule_id", "request_id", "workspace_label", "reason", "schedule", "prompt" }) |field| {
+        inline for (.{ "id", "companion_id", "title", "summary", "workspace_id", "thread_id", "turn_id", "call_id", "schedule_id", "request_id", "decision_id", "workspace_label", "reason", "waiting_on", "relevance", "schedule", "prompt" }) |field| {
             @field(card, field).set(jsonString(object, field));
         }
         card.used = jsonU32(object, "used");
@@ -834,7 +869,7 @@ pub fn react(state: anytype, workspace_id: []const u8, thread_id: []const u8, me
 
 // ---- RPC runner ---------------------------------------------------------------------
 
-pub const JobKind = enum { ask, approve, routine_resolve, access_resolve, budget_extend, self_change_resolve, needs_list, crew_list, activity_list, memory_undo, react };
+pub const JobKind = enum { ask, approve, routine_resolve, access_resolve, budget_extend, self_change_resolve, decision_update, needs_list, crew_list, activity_list, memory_undo, react };
 
 fn methodFor(kind: JobKind) []const u8 {
     return switch (kind) {
@@ -844,6 +879,7 @@ fn methodFor(kind: JobKind) []const u8 {
         .access_resolve => METHOD_ACCESS_RESOLVE,
         .budget_extend => METHOD_BUDGET_EXTEND,
         .self_change_resolve => METHOD_SELF_CHANGE_RESOLVE,
+        .decision_update => METHOD_DECISION_UPDATE,
         .needs_list => METHOD_NEEDS_YOU_LIST,
         .crew_list => METHOD_CREW_LIST,
         .activity_list => METHOD_ACTIVITY_LIST,
@@ -1084,7 +1120,7 @@ pub fn poll(state: anytype) void {
                 var buf: [160]u8 = undefined;
                 state.setSidebarNotice(std.fmt.bufPrint(&buf, "Could not undo that memory{s}{s}.", .{ if (code.len > 0) ": " else "", code }) catch "Could not undo that memory.");
             },
-            .approve, .routine_resolve, .access_resolve, .budget_extend, .self_change_resolve => {
+            .approve, .routine_resolve, .access_resolve, .budget_extend, .self_change_resolve, .decision_update => {
                 if (!ok) {
                     var buf: [160]u8 = undefined;
                     state.setSidebarNotice(std.fmt.bufPrint(&buf, "That action did not go through{s}{s}.", .{ if (code.len > 0) ": " else "", code }) catch "That action did not go through.");
@@ -1314,4 +1350,28 @@ test "self tool rows map to their chips" {
     try std.testing.expectEqual(SelfTool.finish, (parseSelfTool(true, "verde · finish_setup", "{}", false) orelse return error.TestExpectedEqual).tool);
     try std.testing.expect(parseSelfTool(true, "verde · finish_setup", "{}", true) == null);
     try std.testing.expect(parseSelfTool(true, "Read", "{}", false) == null);
+}
+
+test "decision needs-you card parses metadata and dispatches snooze and dismiss" {
+    const allocator = std.testing.allocator;
+    reset();
+    defer reset();
+    applyCardsJson(allocator,
+        \\{"cards":[{"kind":"decision","id":"dec_0011223344556677","decision_id":"dec_0011223344556677","companion_id":"cmp_j","title":"Cut Play internal release","summary":"Publish v1.4 now?","reason":"Waiting: Release chat paused","workspace_id":"ws1","thread_id":"t1"}]}
+    );
+    try std.testing.expectEqual(@as(usize, 1), cards().len);
+    const card = &cards()[0];
+    try std.testing.expectEqual(CardKind.decision, card.kind);
+    try std.testing.expectEqualStrings("dec_0011223344556677", card.decision_id.slice());
+    try std.testing.expectEqualSlices(CardAction, &.{ .open, .snooze, .dismiss }, cardActions(card.kind));
+
+    const snooze_req = (try cardRequestAlloc(allocator, card, .snooze)) orelse return error.TestExpectedEqual;
+    defer allocator.free(snooze_req.params_json);
+    try std.testing.expectEqualStrings(METHOD_DECISION_UPDATE, snooze_req.method);
+    try std.testing.expect(std.mem.indexOf(u8, snooze_req.params_json, "\"action\":\"snooze\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snooze_req.params_json, "\"id\":\"dec_0011223344556677\"") != null);
+
+    const dismiss_req = (try cardRequestAlloc(allocator, card, .dismiss)) orelse return error.TestExpectedEqual;
+    defer allocator.free(dismiss_req.params_json);
+    try std.testing.expect(std.mem.indexOf(u8, dismiss_req.params_json, "\"action\":\"dismiss\"") != null);
 }

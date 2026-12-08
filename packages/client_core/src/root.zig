@@ -161,6 +161,8 @@ test {
     _ = @import("auth_harness.zig");
     _ = @import("attention_test.zig");
     _ = @import("link_test.zig");
+    _ = @import("client_info_test.zig");
+    _ = @import("peer_intro_test.zig");
     _ = jni;
 }
 

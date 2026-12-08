@@ -12,6 +12,7 @@ const std = @import("std");
 const zqlite = @import("zqlite");
 const companions = @import("companions.zig");
 const companion_rules = @import("companion_rules.zig");
+const companion_decisions = @import("companion_decisions.zig");
 
 const log = std.log.scoped(.companion_prompt);
 
@@ -169,22 +170,28 @@ pub const ContextText = struct {
     rules: []const u8 = "",
     /// `- [cmt_…] <text>` lines, open only, newest first, at most 5.
     commitments: []const u8 = "",
+    /// `<pending_decisions>…</pending_decisions>` (due + quietly tracked).
+    decisions: []const u8 = "",
     /// `<recovery_snapshot …>…</recovery_snapshot>` (session-start block only).
     snapshot: []const u8 = "",
-    /// Persona bullets for the rule, commitment and checkpoint tools.
+    /// Persona bullets for the rule, commitment, decision and checkpoint tools.
     tools_note: []const u8 = "",
 };
 
 /// Loads the companion's prompt context from the R9 tables (all of its
-/// rules: every one constrains what it does from its own thread).
-fn loadContextText(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: []const u8, now_ms: i64) !ContextText {
+/// rules: every one constrains what it does from its own thread) and pending
+/// user decisions.
+fn loadContextText(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: []const u8, now_ms: i64, resurface: companion_decisions.ResurfaceInput, record_reminders: bool) !ContextText {
     var ctx = try companion_rules.promptContextAlloc(conn, arena, companion_id, null, null);
     defer ctx.deinit();
+    const decisions_block = companion_decisions.promptBlockForTurnAlloc(conn, arena, companion_id, resurface, record_reminders) catch "";
+    const tools_note = try std.fmt.allocPrint(arena, "{s}\n{s}", .{ companion_rules.PERSONA_TOOLS_NOTE, companion_decisions.PERSONA_TOOLS_NOTE });
     return .{
         .rules = try ctx.rulesTextAlloc(arena),
         .commitments = try ctx.commitmentsTextAlloc(arena),
+        .decisions = decisions_block,
         .snapshot = try ctx.snapshotTextAlloc(arena, now_ms),
-        .tools_note = companion_rules.PERSONA_TOOLS_NOTE,
+        .tools_note = tools_note,
     };
 }
 
@@ -198,6 +205,8 @@ pub const Inputs = struct {
     soul: []const u8 = "",
     user: []const u8 = "",
     context: ContextText = .{},
+    /// True only when at least one paired remote host exists on this machine.
+    has_paired_hosts: bool = false,
 };
 
 fn clip(text: []const u8, cap: usize) []const u8 {
@@ -253,6 +262,8 @@ fn writeRulesAndCommitments(w: *std.Io.Writer, context: ContextText) !void {
             count += 1;
         }
     }
+    const decisions = std.mem.trim(u8, context.decisions, "\r\n");
+    if (decisions.len > 0) try w.print("{s}\n", .{decisions});
 }
 
 /// The session-start block. The tool list itself comes from the Verde MCP
@@ -290,6 +301,18 @@ pub fn sessionStartAlloc(allocator: std.mem.Allocator, inputs: Inputs) ![]u8 {
     } else {
         try w.writeAll("You may work in every workspace on this machine, including ones added later.\n");
     }
+    if (inputs.has_paired_hosts) {
+        if (std.mem.eql(u8, companion.host_access, "none")) {
+            try w.writeAll("Paired hosts: you are restricted to this machine only (host_access: none).\n");
+        } else {
+            try w.writeAll("Paired hosts: other machines paired with Verde are available. Call list_hosts to see them and pass host to covered tools; work started on another machine runs there and reports back here.\n");
+            if (std.mem.eql(u8, companion.host_access, "selected")) {
+                try w.writeAll("You may use only your selected paired hosts (check list_hosts); use set_scope to ask the user before adding another machine.\n");
+            } else if (std.mem.eql(u8, companion.scope, "selected")) {
+                try w.writeAll("Your selected-workspace scope applies on paired hosts too; ask the user with request_workspace (passing runtime_id) before opening a remote workspace outside your scope.\n");
+            }
+        }
+    }
     try writeRulesAndCommitments(w, inputs.context);
     const snapshot = std.mem.trim(u8, inputs.context.snapshot, "\r\n");
     if (snapshot.len > 0) try w.print("Your last verified state (re-check before relying on anything time-sensitive):\n{s}\n", .{snapshot});
@@ -303,6 +326,7 @@ pub fn sessionStartAlloc(allocator: std.mem.Allocator, inputs: Inputs) ![]u8 {
         \\  browser work. Routines: propose_routine with thread_id "{s}".
         \\- Memory and self: remember / forget / journal, update_soul / update_user, update_profile, set_autonomy and
         \\  set_scope (lowering applies now; raising asks the user), request_workspace.
+        \\- Phone app questions (version, missing notifications): get_client_info; all: true for every paired device.
         \\
     , .{thread_id});
     const tools_note = std.mem.trim(u8, inputs.context.tools_note, "\r\n");
@@ -360,6 +384,10 @@ fn readProfileFile(io: std.Io, arena: std.mem.Allocator, memory_dir: []const u8,
 /// Loads everything a block needs for the companion on this thread, or null
 /// for ordinary chats. `profile` reads SOUL.md and USER.md.
 pub fn loadInputs(conn: zqlite.Conn, arena: std.mem.Allocator, io: std.Io, pref_path: []const u8, workspace_id: []const u8, thread_id: []const u8, profile: bool, now_ms: i64) !?Inputs {
+    return loadInputsWithResurface(conn, arena, io, pref_path, workspace_id, thread_id, profile, now_ms, .{ .now_ms = now_ms, .is_session_start = profile }, false);
+}
+
+fn loadInputsWithResurface(conn: zqlite.Conn, arena: std.mem.Allocator, io: std.Io, pref_path: []const u8, workspace_id: []const u8, thread_id: []const u8, profile: bool, now_ms: i64, resurface: companion_decisions.ResurfaceInput, record_reminders: bool) !?Inputs {
     const companion = (try companions.findByThread(conn, arena, workspace_id, thread_id)) orelse return null;
     var scope: std.ArrayList(companions.ScopeWorkspace) = .empty;
     if (std.mem.eql(u8, companion.scope, "selected")) {
@@ -382,7 +410,7 @@ pub fn loadInputs(conn: zqlite.Conn, arena: std.mem.Allocator, io: std.Io, pref_
         .scope = scope.items,
         .soul = if (profile) readProfileFile(io, arena, memory_dir, "SOUL.md") else "",
         .user = if (profile) readProfileFile(io, arena, memory_dir, "USER.md") else "",
-        .context = try loadContextText(conn, arena, companion.id, now_ms),
+        .context = try loadContextText(conn, arena, companion.id, now_ms, resurface, record_reminders),
     };
 }
 
@@ -403,6 +431,16 @@ pub const TurnOptions = struct {
     now_ms: i64,
     /// For reading SOUL.md / USER.md; null uses a blocking default.
     io: ?std.Io = null,
+    /// True when at least one paired remote host exists on disk.
+    has_paired_hosts: bool = false,
+    /// Incoming prompt text for sensible-moment decision resurfacing.
+    incoming_prompt: []const u8 = "",
+    /// Turn id for distinguishing user turns from child-event wakes.
+    turn_id: []const u8 = "",
+    /// Host local minute-of-day (0..1439) for quiet-hours checks.
+    local_minute_of_day: ?u16 = null,
+    /// Host/app notification setting (false suppresses proactive nudges).
+    notifications_enabled: bool = true,
 };
 
 pub const Note = struct {
@@ -422,7 +460,17 @@ pub fn noteForTurnAlloc(conn: zqlite.Conn, allocator: std.mem.Allocator, pref_pa
     const reason = decide(state, session_id, options.provider);
     const tier = reason.tier();
     const io = options.io orelse std.Io.Threaded.global_single_threaded.io();
-    const inputs = (try loadInputs(conn, arena, io, pref_path, workspace_id, thread_id, tier == .session_start, options.now_ms)) orelse return null;
+    const current_turn = (if (state) |s| s.turns else 0) + 1;
+    var inputs = (try loadInputsWithResurface(conn, arena, io, pref_path, workspace_id, thread_id, tier == .session_start, options.now_ms, .{
+        .incoming_prompt = options.incoming_prompt,
+        .turn_id = options.turn_id,
+        .current_turn = current_turn,
+        .now_ms = options.now_ms,
+        .is_session_start = tier == .session_start,
+        .local_minute_of_day = options.local_minute_of_day,
+        .notifications_enabled = options.notifications_enabled,
+    }, true)) orelse return null;
+    inputs.has_paired_hosts = options.has_paired_hosts;
     const block = switch (tier) {
         .session_start => try sessionStartAlloc(arena, inputs),
         .compact => try compactAlloc(arena, inputs),
@@ -895,4 +943,51 @@ test "companion prompt R9 benchmark: 20 turns, one provider switch, one compacti
     });
     std.debug.print("prompt+reads est. tokens: baseline {d}, R9 {d}\n", .{ estTokens(totals.base) + estTokens(totals.base_reads), estTokens(totals.r9) + estTokens(totals.r9_reads) });
     try std.testing.expect(r9_bytes_total < base_bytes_total);
+}
+
+test "companion prompt: remote hosts note appears only when paired hosts exist and reflects restrictions" {
+    const base_companion: companions.Companion = .{
+        .id = "cmp_rh",
+        .name = "Juniper",
+        .look = "cubby",
+        .shape = "cube",
+        .color = "auto",
+        .scope = "all",
+        .scope_workspace_ids = &.{},
+        .autonomy = "steady",
+        .provider = "codex",
+        .model = "gpt-5",
+        .thread_id = "companion-thread-1",
+        .orders = "",
+        .sort_index = 0,
+        .created_at_ms = 1,
+        .updated_at_ms = 1,
+    };
+    const without_hosts = try sessionStartAlloc(std.testing.allocator, .{
+        .companion = base_companion,
+        .memory_dir = "/tmp/cmp_rh",
+        .has_paired_hosts = false,
+    });
+    defer std.testing.allocator.free(without_hosts);
+    try std.testing.expect(std.mem.indexOf(u8, without_hosts, "list_hosts") == null);
+
+    const with_hosts = try sessionStartAlloc(std.testing.allocator, .{
+        .companion = base_companion,
+        .memory_dir = "/tmp/cmp_rh",
+        .has_paired_hosts = true,
+    });
+    defer std.testing.allocator.free(with_hosts);
+    try std.testing.expect(std.mem.indexOf(u8, with_hosts, "list_hosts") != null);
+    try std.testing.expect(std.mem.indexOf(u8, with_hosts, "runs there and reports back here") != null);
+
+    var restricted = base_companion;
+    restricted.host_access = "none";
+    const none_hosts = try sessionStartAlloc(std.testing.allocator, .{
+        .companion = restricted,
+        .memory_dir = "/tmp/cmp_rh",
+        .has_paired_hosts = true,
+    });
+    defer std.testing.allocator.free(none_hosts);
+    try std.testing.expect(std.mem.indexOf(u8, none_hosts, "host_access: none") != null);
+    try std.testing.expect(std.mem.indexOf(u8, none_hosts, "list_hosts") == null);
 }

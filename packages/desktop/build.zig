@@ -87,6 +87,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "headless", .module = headless_module }},
     });
+    const web_gateway_paired_clients_module = b.createModule(.{
+        .root_source_file = b.path("../web_app/src/paired_clients.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "headless", .module = headless_module }},
+    });
     // Browser contract tests use a narrower module root than the full app, so
     // portable platform helpers must be explicit imports instead of escaping it.
     const platform_runtime_module = b.createModule(.{
@@ -615,6 +621,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "ghostty-vt", .module = ghostty.module("ghostty-vt") },
                 .{ .name = "headless", .module = headless_module },
                 .{ .name = "verde_remote", .module = remote_module },
+                .{ .name = "web_gateway_paired_clients", .module = web_gateway_paired_clients_module },
                 .{ .name = "toml", .module = toml_module },
                 .{ .name = "loop_wakeup", .module = loop_wakeup_module },
                 .{ .name = "palette", .module = palette.module("palette") },

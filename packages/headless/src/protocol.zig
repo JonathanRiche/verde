@@ -409,7 +409,12 @@ pub const RUNTIME_CAPABILITY_NAMES = RUNTIME_CAPABILITY_NAMES_BASE ++
         ISSUES_CAPABILITY,
         PR_CHECKS_CAPABILITY,
         workspace_files_protocol.WRITE_CAPABILITY,
+        COMPANION_REMOTE_HOSTS_CAPABILITY,
+        ACCESS_ACTOR_CAPABILITY,
         CHAT_REPLY_TO_CAPABILITY,
+        DEVICE_CLIENT_INFO_CAPABILITY,
+        PEER_INTRODUCE_CAPABILITY,
+        COMPANION_DECISIONS_CAPABILITY,
     };
 
 // Mobile capability names. Advertising a name promises the feature works;
@@ -438,10 +443,23 @@ pub const ISSUES_CAPABILITY: []const u8 = "issues.v1";
 /// `git.changes.pr_status|pr_merge|pr_ready`: pull request checks, merge and
 /// ready-for-review (git_changes_protocol.zig).
 pub const PR_CHECKS_CAPABILITY: []const u8 = "git.changes.pr_checks.v1";
+/// Companion access to paired remote hosts (discovery, reads, delegation, Crew).
+pub const COMPANION_REMOTE_HOSTS_CAPABILITY: []const u8 = "companion.remote_hosts.v1";
+/// Companion durable pending user decisions (`companion.decision.*` and Needs you `decision` cards).
+pub const COMPANION_DECISIONS_CAPABILITY: []const u8 = "companion.decisions.v1";
+/// Destination gateway actor stamp and untrusted display-only `on_behalf_of`.
+pub const ACCESS_ACTOR_CAPABILITY: []const u8 = "access.actor.v1";
 /// Optional `reply_to` (a quoted passage) on `chat.turn.start`,
 /// `chat.turn.steer` and `chat.followup`, stored beside the user message and
 /// returned on reads (store_protocol.MessageReplyTo); store-backed.
 pub const CHAT_REPLY_TO_CAPABILITY: []const u8 = "chat.reply_to.v1";
+/// `device.client_info.report`: a paired phone reports its app version, build
+/// and allowlisted troubleshooting settings (gateway-bound to the device);
+/// store-backed. Clients report only when the host advertises this.
+pub const DEVICE_CLIENT_INFO_CAPABILITY: []const u8 = "device.client_info.v1";
+/// Owner-authorized peer host introductions orchestrated by a trusted mobile
+/// device (`peer.introduce.status|grant|accept`); store-backed.
+pub const PEER_INTRODUCE_CAPABILITY: []const u8 = "peer.introduce.v1";
 
 /// Reserved names that must not be advertised yet; tests assert their absence.
 /// To turn one on, the owning task moves its constant from this list into

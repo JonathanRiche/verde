@@ -63,6 +63,8 @@ pub const Mutation = enum {
     memory_write,
     /// R5 `self_change` card: Approve/Deny.
     self_change_resolve,
+    /// Pending user decision card: Snooze / Dismiss.
+    decision_update,
 
     pub fn method(self: Mutation) []const u8 {
         return switch (self) {
@@ -76,6 +78,7 @@ pub const Mutation = enum {
             .budget_extend => METHOD_BUDGET_EXTEND,
             .turn_approve => "chat.turn.approve",
             .self_change_resolve => "companion.self_change.resolve",
+            .decision_update => "companion.decision.update",
             .memory_write => "companion.memory.write",
         };
     }

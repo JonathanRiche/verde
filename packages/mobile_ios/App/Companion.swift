@@ -689,6 +689,8 @@ enum CompanionMethod: String {
     case accessResolve = "companion.access.resolve"
     /// R5: Approve/Deny on a `self_change` card.
     case selfChangeResolve = "companion.self_change.resolve"
+    /// Snooze/Dismiss/Retire a pending user decision card.
+    case decisionUpdate = "companion.decision.update"
     case linksList = "chat.links.list"
     case brainSwitch = "companion.brain.switch"
     /// R9.1 standing rules and R9.3 commitments.
@@ -1006,6 +1008,8 @@ enum CompanionCardKind: String {
     case approval, routineProposal = "routine_proposal", workspaceRequest = "workspace_request", blocked
     /// R5: the companion asks to raise its own autonomy or to create routines freely.
     case selfChange = "self_change"
+    /// Durable pending user decision waiting on a clear user answer.
+    case decision
 }
 
 /// R5: "Setting up · Juniper is getting to know you".

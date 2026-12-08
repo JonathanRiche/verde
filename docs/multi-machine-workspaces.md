@@ -24,8 +24,10 @@ the CLI for this; agents may.
    workspace settings stay on the machine that has them.
 2. **Clients merge; daemons don't sync.** Each client (desktop, phone, web)
    already connects to every paired machine and builds the combined view
-   itself. Daemons never talk to each other, and no client writes one
-   machine's settings to another.
+   itself. Daemons never sync state with each other and no client writes one
+   machine's settings to another; a daemon may act as a paired client of
+   another machine's gateway on behalf of the user's companions (see
+   [Companion Access to Paired Remote Hosts](companion-remote-hosts.md)).
 3. **Repositories match by git identity.** Checkouts are the same repository
    when their normalized `origin` matches. Forks stay separate. Never match by
    name or path.

@@ -74,6 +74,10 @@ internal fun HostsScreen(model: HostsModel, onUse: () -> Unit = {}, onSecurity: 
                         // iOS. Tapping an unselected paired host uses it; the selected one just says so.
                         val selected = state.active == id
                         val usable = row.view?.auth_state == "paired" && row.view.trust_proposal == null
+                        val ownership = HostOwnership.normalize(row.saved.ownership)
+                        val isGuest = ownership == HostOwnership.GUEST
+                        val isUnconfirmed = ownership == HostOwnership.UNCONFIRMED
+                        val links = state.peerLinks[id].orEmpty()
                         Column(Modifier.fillMaxWidth()) {
                             HostHeading(row, selected=selected, enabled=!state.busy,
                                 onOpen=when {
@@ -83,9 +87,46 @@ internal fun HostsScreen(model: HostsModel, onUse: () -> Unit = {}, onSecurity: 
                                     else -> null
                                 },
                                 onRename={ renameLabel=row.saved.label; renaming=id },
+                                onMarkOwned=if (ownership != HostOwnership.OWNED) { { model.setOwnership(id, HostOwnership.OWNED) } } else null,
+                                onMarkGuest=if (ownership != HostOwnership.GUEST) { { model.setOwnership(id, HostOwnership.GUEST) } } else null,
                                 onSignOut=if (row.view != null && row.view.auth_state !in listOf("loading", "signed_out", "signing_out") && !pending && !row.fatal)
                                     { { confirmation=id to false } } else null)
                             Column(Modifier.padding(start=56.dp), verticalArrangement=Arrangement.spacedBy(4.dp)) {
+                                if (usable && isUnconfirmed) {
+                                    Text("Confirm whether this is your computer before auto-linking",
+                                        style=MaterialTheme.typography.bodySmall, color=VerdeColors.Muted)
+                                    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                                        TextButton(
+                                            onClick={ model.setOwnership(id, HostOwnership.OWNED) },
+                                            enabled=!state.busy && !pending,
+                                            contentPadding=PaddingValues(horizontal=8.dp, vertical=0.dp),
+                                        ) { Text("My computer", style=MaterialTheme.typography.labelMedium) }
+                                        TextButton(
+                                            onClick={ model.setOwnership(id, HostOwnership.GUEST) },
+                                            enabled=!state.busy && !pending,
+                                            contentPadding=PaddingValues(horizontal=8.dp, vertical=0.dp),
+                                        ) { Text("Shared / guest", style=MaterialTheme.typography.labelMedium) }
+                                    }
+                                } else if (usable && isGuest) {
+                                    Text("Shared device · Not auto-linked",
+                                        style=MaterialTheme.typography.bodySmall, color=VerdeColors.Muted)
+                                } else if (usable && links.isNotEmpty()) {
+                                    links.forEach { link ->
+                                        Row(verticalAlignment=Alignment.CenterVertically,
+                                            horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                                            Text(link.detail,
+                                                style=MaterialTheme.typography.bodySmall,
+                                                color=if (link.state == PeerIntroCoordinator.STATE_REVOKED) VerdeColors.Danger else VerdeColors.Muted,
+                                                modifier=Modifier.weight(1f, fill=false))
+                                            if (link.canReconnect) {
+                                                TextButton(
+                                                    onClick={ model.reconnectPeer(id, link.targetRuntimeId ?: link.targetHostId) },
+                                                    contentPadding=PaddingValues(horizontal=8.dp, vertical=0.dp),
+                                                ) { Text("Reconnect", style=MaterialTheme.typography.labelMedium) }
+                                            }
+                                        }
+                                    }
+                                }
                                 when {
                                     failure?.code == "sign_out_unconfirmed" -> {
                                         Text("Sign out could not be confirmed. Your local pairing is still saved.")
@@ -128,7 +169,11 @@ internal fun HostsScreen(model: HostsModel, onUse: () -> Unit = {}, onSecurity: 
             BottomBand()
         }
     }
-    if (adding) AddHostDialog(onAdd={ model.add(it) }, onDismiss={ adding=false })
+    if (adding) AddHostDialog(
+        onAdd={ model.add(it) },
+        onAddWithOwnership={ label, ownership -> model.add(label, ownership = ownership) },
+        onDismiss={ adding=false },
+    )
     renaming?.let { id ->
         AlertDialog(onDismissRequest={ if (!state.busy) renaming=null }, title={ LiveOverModal(); Text("Rename machine") },
             text={ Column(verticalArrangement=Arrangement.spacedBy(12.dp)) {
@@ -155,11 +200,39 @@ internal fun HostsScreen(model: HostsModel, onUse: () -> Unit = {}, onSecurity: 
 
 /** Names a new host; [onAdd] saves it and opens its pairing flow. Shared by Hosts and the top-bar switcher. */
 @Composable
-internal fun AddHostDialog(onAdd: (String) -> Unit, onDismiss: () -> Unit) {
+internal fun AddHostDialog(
+    onAdd: (String) -> Unit,
+    onDismiss: () -> Unit,
+    onAddWithOwnership: ((String, String) -> Unit)? = null,
+) {
     var label by rememberSaveable { mutableStateOf("") }
+    var confirmOwned by rememberSaveable { mutableStateOf(false) }
     AlertDialog(onDismissRequest=onDismiss, title={ LiveOverModal(); Text("Add host") },
-        text={ OutlinedTextField(label, { label=it.take(128) }, label={ Text("Host name") }, singleLine=true) },
-        confirmButton={ TextButton(onClick={ onAdd(label); onDismiss() }) { Text("Continue") } },
+        text={
+            Column(verticalArrangement=Arrangement.spacedBy(12.dp)) {
+                OutlinedTextField(label, { label=it.take(128) }, label={ Text("Host name") }, singleLine=true)
+                if (onAddWithOwnership != null) {
+                    Row(verticalAlignment=Alignment.CenterVertically, horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                        Checkbox(checked=confirmOwned, onCheckedChange={ confirmOwned=it })
+                        Column {
+                            Text("This is my computer", style=MaterialTheme.typography.bodyMedium)
+                            Text("Allow auto-linking with my other authorized computers. Leave unchecked for shared or guest devices.",
+                                style=MaterialTheme.typography.bodySmall, color=VerdeColors.Muted)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton={
+            TextButton(onClick={
+                if (onAddWithOwnership != null) {
+                    onAddWithOwnership(label, if (confirmOwned) HostOwnership.OWNED else HostOwnership.UNCONFIRMED)
+                } else {
+                    onAdd(label)
+                }
+                onDismiss()
+            }) { Text("Continue") }
+        },
         dismissButton={ TextButton(onClick=onDismiss) { Text("Cancel") } })
 }
 
@@ -177,7 +250,7 @@ internal fun hostDotColor(row: HostRow): Color {
 /** Keep destructive actions out of the everyday machine-switching flow. */
 @Composable
 private fun HostHeading(row: HostRow, selected: Boolean, enabled: Boolean, onOpen: (() -> Unit)?,
-    onRename: () -> Unit, onSignOut: (() -> Unit)?) {
+    onRename: () -> Unit, onMarkOwned: (() -> Unit)?, onMarkGuest: (() -> Unit)?, onSignOut: (() -> Unit)?) {
     var menu by remember(row.saved.id) { mutableStateOf(false) }
     val status = hostStatus(row)
     // S29: the row's clickable part is one named node; the actions button beside it stays its own target.
@@ -214,6 +287,18 @@ private fun HostHeading(row: HostRow, selected: Boolean, enabled: Boolean, onOpe
                 LiveOverMenu()
                 DropdownMenuItem(text={ Text("Rename machine") }, leadingIcon={ Icon(Icons.Filled.Edit, contentDescription=null) },
                     onClick={ menu=false; onRename() })
+                onMarkOwned?.let { markOwned ->
+                    DropdownMenuItem(
+                        text={ Text("Mark as my computer") },
+                        onClick={ menu=false; markOwned() },
+                    )
+                }
+                onMarkGuest?.let { markGuest ->
+                    DropdownMenuItem(
+                        text={ Text("Mark as shared / guest device") },
+                        onClick={ menu=false; markGuest() },
+                    )
+                }
                 onSignOut?.let { signOut ->
                     HorizontalDivider()
                     DropdownMenuItem(text={ Text("Sign out of host", color=VerdeColors.Danger) },

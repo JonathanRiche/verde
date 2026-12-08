@@ -39,6 +39,28 @@ with `approve_chat_turn` or the MCP Tasks input-response mechanism.
 agents. Both require a workspace and parent thread ID. Clear accepts a specific
 `link_id`; without one it hides finished rows.
 
+## Remote companion children (paired hosts)
+
+Verified companions (with a daemon-minted caller token) can also delegate chats
+onto paired remote machines by calling `list_hosts` and passing the optional
+`host` selector (`runtime_id`, `profile_id`, or unique label) to covered tools
+(`list_workspaces`, `list_chat_threads`, `read_chat_thread`, `open_chat`,
+`send_chat_message`, `tail_chat_turn`, `approve_chat_turn`, `stop_chat_turn`,
+`list_linked_chats`, `clear_linked_chats`, `list_issues`, `read_issue`,
+`list_schedules`). Non-companion callers receive `companion_caller_required`
+and see only the local machine in `list_hosts`.
+
+Remote turns are persisted in A's `remote_tasks` / `remote_links` /
+`remote_deliveries` tables and tracked by a background watcher (which sleeps
+lock-free when no remote tasks are active, and yields priority to foreground
+tool calls). Completion, failure, cancellation, blocked reports, and pending approvals
+deliver into the companion's parent thread through the same `deliverThreadPrompt`
+outbox as local children, naming the host in the notification, Crew entry, and
+Needs-you card. Forwarding `chat.turn.approve`, `chat.turn.cancel`,
+`chat.turn.tail`, and `chat.tasks.get` by `turn_id` lets both the user (via a
+Needs-you card) and the owning companion answer approvals or stop a remote turn.
+See [Companion Access to Paired Remote Hosts](companion-remote-hosts.md).
+
 ## External MCP clients
 
 Verde's Streamable HTTP endpoint supports the

@@ -4,6 +4,7 @@ const std = @import("std");
 const host = @import("host.zig");
 const files = @import("files.zig");
 const schedules = @import("schedules.zig");
+const peer_intro = @import("peer_intro.zig");
 pub const Config = host.Config;
 pub const Lifecycle = host.Lifecycle;
 pub const LocalError = host.LocalError;
@@ -23,6 +24,9 @@ pub const Event = union(enum) {
     background: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, grace_ms: ?u32 = null },
     shutdown: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64 },
     network_changed: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, available: bool, network_id: []const u8 },
+    /// This app's allowlisted troubleshooting record (`device.client_info.v1`); send at start and on every foreground.
+    /// `notification_permission`: granted, denied, not_determined or provisional; null fields are unknown.
+    client_info: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, platform: []const u8, app_version: []const u8, build: []const u8, os_version: []const u8 = "", device_model: []const u8 = "", locale: []const u8 = "", notification_permission: ?[]const u8 = null, app_lock_enabled: ?bool = null, background_restricted: ?bool = null, battery_optimized: ?bool = null, companion_bubble: ?bool = null },
     http_response: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, effect_id: []const u8, generation: []const u8, status: ?u16, headers: []const Header, body_base64: ?[]const u8, @"error": ?TransportFailure },
     ws_open: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, socket_id: []const u8, generation: []const u8, protocol: []const u8 },
     ws_message: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, socket_id: []const u8, generation: []const u8, text: []const u8 },
@@ -114,6 +118,7 @@ pub const Event = union(enum) {
     companion_routine_resolve: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, id: []const u8, schedule_id: []const u8, approve: bool },
     companion_access_resolve: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, id: []const u8, request_id: []const u8, action: []const u8 },
     companion_self_change_resolve: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, id: []const u8, request_id: []const u8, approve: bool },
+    companion_decision_update: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, id: []const u8, decision_id: []const u8, action: []const u8, snooze_ms: ?i64 = null, note: ?[]const u8 = null },
     companion_ask: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, id: []const u8, text: []const u8, workspace_id: ?[]const u8 = null, thread_id: ?[]const u8 = null },
     companion_rules_load: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, companion_id: []const u8 },
     companion_rule_upsert: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, companion_id: []const u8, id: ?[]const u8 = null, scope: []const u8, workspace_id: ?[]const u8 = null, thread_id: ?[]const u8 = null, text: []const u8, manual_only: ?bool = null, no_watch: ?bool = null, no_link: ?bool = null, source_workspace_id: ?[]const u8 = null, source_thread_id: ?[]const u8 = null, source_message_id: ?[]const u8 = null },
@@ -130,6 +135,10 @@ pub const Event = union(enum) {
     companion_brain_switch: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, companion_id: ?[]const u8 = null, provider: []const u8, model: []const u8, effort: ?[]const u8 = null, speed: ?[]const u8 = null, brief: ?bool = null },
     attachment_fetch: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, workspace_id: []const u8, thread_id: []const u8, message_id: []const u8, index: u32 },
     attachment_release: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, key: []const u8 },
+    peer_intro_status: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8 },
+    peer_intro_grant: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, peer_runtime_id: []const u8, peer_label: []const u8, preset: ?[]const u8 = null, force_reintroduce: bool = false },
+    peer_intro_accept: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, target_runtime_id: []const u8, target_instance_id: ?[]const u8 = null, target_label: []const u8, grant_id: []const u8, pairing_token: []const u8, expires_at_ms: ?i64 = null, endpoints: []const peer_intro.Endpoint, force_reintroduce: bool = false },
+    peer_intro_clear_grant: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8 },
     companion_crew_refresh: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, workspace_id: []const u8, thread_id: []const u8 },
     schedule_refresh: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, workspace_id: ?[]const u8 = null },
     schedule_create: struct { api_version: u32 = 1, now_ms: i64, wall_time_ms: i64, intent_id: []const u8, name: ?[]const u8 = null, prompt: []const u8, target: schedules.Target, repeat: schedules.Repeat, enabled: ?bool = null, parent_workspace_id: ?[]const u8 = null, parent_thread_id: ?[]const u8 = null, created_by: ?[]const u8 = null },
