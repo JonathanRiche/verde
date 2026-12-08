@@ -1,6 +1,7 @@
 //! Codex provider harness backed by `codex app-server`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const provider_diagnostics = @import("diagnostics.zig");
 const platform_process = @import("../platform/process.zig");
 const platform_runtime = @import("platform_runtime");
@@ -135,9 +136,18 @@ const SharedServerState = struct {
     mutex: Mutex = .{},
     child: ?platform_process.OwnedChild = null,
     owns_child: bool = false,
+    /// Monotonic generation bumped when the owned child changes so a stale
+    /// Client closing later never underflows the current child's refcount.
+    generation: u64 = 0,
+    /// Live Clients currently connected to the owned app-server.
+    active_clients: usize = 0,
     /// Loopback URL the owned child listens on; empty without one.
     url_bytes: [OWNED_URL_CAPACITY]u8 = undefined,
     url_len: usize = 0,
+    /// Canonical executable path resolved when the owned child was spawned, so
+    /// upgrades or relocations of `codex` recycle an idle server automatically.
+    executable_bytes: [std.Io.Dir.max_path_bytes]u8 = undefined,
+    executable_len: usize = 0,
 };
 
 var shared_server_state: SharedServerState = .{};
@@ -225,6 +235,7 @@ pub const Client = struct {
     allocator: std.mem.Allocator,
     config: Config,
     stream: ?std.Io.net.Stream = null,
+    owned_server_generation: ?u64 = null,
     initialized: bool = false,
     next_request_id: u64 = 1,
     loaded_threads: std.StringHashMap(void),
@@ -825,6 +836,10 @@ pub const Client = struct {
             stream.close(threaded.io());
             self.stream = null;
         }
+        if (self.owned_server_generation) |generation| {
+            releaseOwnedClientRef(generation);
+            self.owned_server_generation = null;
+        }
 
         self.initialized = false;
     }
@@ -921,10 +936,14 @@ pub const Client = struct {
     /// trusting the port number. Without `launch_on_connect` (readiness
     /// probes) no owned server means `NotConnected`.
     fn connectOwnedWebSocket(self: *Client) !void {
+        if (self.config.launch_on_connect) {
+            recycleIdleStaleOwnedServer(self.allocator, self.config.executable);
+        }
         var url_buffer: [OWNED_URL_CAPACITY]u8 = undefined;
         if (ownedServerUrl(&url_buffer)) |url| {
-            if (try self.connectOwnedUrl(url, 1, false)) |stream| {
-                self.stream = stream;
+            if (try self.connectOwnedUrl(url, 1, false)) |connected| {
+                self.stream = connected.stream;
+                self.owned_server_generation = connected.generation;
                 return;
             }
         }
@@ -936,8 +955,9 @@ pub const Client = struct {
             const url = url_buffer[0..shared_server_state.url_len];
             @memcpy(url, shared_server_state.url_bytes[0..url.len]);
             // Another client may have just spawned it and still be waiting.
-            if (try self.connectOwnedUrl(url, MAX_CONNECT_WAIT_ATTEMPTS, true)) |stream| {
-                self.stream = stream;
+            if (try self.connectOwnedUrl(url, MAX_CONNECT_WAIT_ATTEMPTS, true)) |connected| {
+                self.stream = connected.stream;
+                self.owned_server_generation = connected.generation;
                 return;
             }
             stopOwnedServerLocked();
@@ -954,19 +974,25 @@ pub const Client = struct {
             return err;
         };
         sleepMs(80);
-        if (try self.connectOwnedUrl(reserved, MAX_CONNECT_WAIT_ATTEMPTS, true)) |stream| {
+        if (try self.connectOwnedUrl(reserved, MAX_CONNECT_WAIT_ATTEMPTS, true)) |connected| {
             runtime_log.trace("codex.connectOwnedWebSocket connected after spawn", .{});
-            self.stream = stream;
+            self.stream = connected.stream;
+            self.owned_server_generation = connected.generation;
             return;
         }
         stopOwnedServerLocked();
         return error.NotConnected;
     }
 
+    const ConnectedOwnedStream = struct {
+        stream: std.Io.net.Stream,
+        generation: u64,
+    };
+
     /// The reserved port can be taken before codex binds it; codex then
     /// exits. Keep a connection only while the spawned child still runs and
     /// still owns `url`.
-    fn connectOwnedUrl(self: *Client, url: []const u8, attempts: usize, comptime caller_holds_lock: bool) !?std.Io.net.Stream {
+    fn connectOwnedUrl(self: *Client, url: []const u8, attempts: usize, comptime caller_holds_lock: bool) !?ConnectedOwnedStream {
         if (!ownedChildRunning(url, caller_holds_lock)) return null;
         const uri = try std.Uri.parse(url);
         var host_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
@@ -976,7 +1002,9 @@ pub const Client = struct {
             try self.tryConnectWebSocket(uri, host, port)
         else
             try self.waitForWebSocket(uri, host, port, attempts)) orelse return null;
-        if (ownedChildRunning(url, caller_holds_lock)) return stream;
+        if (acquireOwnedClientRef(url, caller_holds_lock)) |generation| {
+            return .{ .stream = stream, .generation = generation };
+        }
         var threaded = std.Io.Threaded.init_single_threaded;
         stream.close(threaded.io());
         return null;
@@ -998,6 +1026,9 @@ pub const Client = struct {
         };
         defer self.allocator.free(executable);
         runtime_log.trace("codex.spawnWebSocketServer executable={s}", .{executable});
+
+        var canonical_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const canonical_executable = canonicalExecutablePath(executable, &canonical_buf);
 
         var argv = [_][]const u8{
             executable,
@@ -1028,6 +1059,14 @@ pub const Client = struct {
         runtime_log.trace("codex.spawnWebSocketServer started pid={d}", .{child.processId() orelse 0});
         shared_server_state.child = child;
         shared_server_state.owns_child = true;
+        shared_server_state.generation +%= 1;
+        shared_server_state.active_clients = 0;
+        if (canonical_executable.len <= shared_server_state.executable_bytes.len) {
+            @memcpy(shared_server_state.executable_bytes[0..canonical_executable.len], canonical_executable);
+            shared_server_state.executable_len = canonical_executable.len;
+        } else {
+            shared_server_state.executable_len = 0;
+        }
     }
 
     fn tryConnectWebSocket(
@@ -2100,7 +2139,112 @@ fn ownedChildRunningLocked(url: []const u8) bool {
     shared_server_state.child = null;
     shared_server_state.owns_child = false;
     shared_server_state.url_len = 0;
+    shared_server_state.executable_len = 0;
+    shared_server_state.active_clients = 0;
+    shared_server_state.generation +%= 1;
     return false;
+}
+
+fn acquireOwnedClientRef(url: []const u8, comptime caller_holds_lock: bool) ?u64 {
+    if (!caller_holds_lock) shared_server_state.mutex.lock();
+    defer if (!caller_holds_lock) shared_server_state.mutex.unlock();
+    if (!ownedChildRunningLocked(url)) return null;
+    shared_server_state.active_clients += 1;
+    return shared_server_state.generation;
+}
+
+fn releaseOwnedClientRef(generation: u64) void {
+    shared_server_state.mutex.lock();
+    defer shared_server_state.mutex.unlock();
+    if (shared_server_state.generation == generation and shared_server_state.active_clients > 0) {
+        shared_server_state.active_clients -= 1;
+    }
+}
+
+/// If the owned `codex app-server` is idle and its underlying binary was
+/// deleted or replaced (for example by a package or mise upgrade), stop it so
+/// the next connect spawns a fresh server whose sibling helpers (`codex-code-mode-host`)
+/// exist alongside the running executable.
+fn recycleIdleStaleOwnedServer(allocator: std.mem.Allocator, configured_executable: []const u8) void {
+    var recorded_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var recorded_len: usize = 0;
+    var snapshot_generation: u64 = 0;
+    var snapshot_pid: ?u32 = null;
+
+    {
+        shared_server_state.mutex.lock();
+        defer shared_server_state.mutex.unlock();
+        if (!shared_server_state.owns_child or shared_server_state.child == null) return;
+        if (shared_server_state.active_clients > 0) return;
+        snapshot_generation = shared_server_state.generation;
+        snapshot_pid = if (shared_server_state.child) |child| child.processId() else null;
+        recorded_len = shared_server_state.executable_len;
+        if (recorded_len > 0) {
+            @memcpy(recorded_buf[0..recorded_len], shared_server_state.executable_bytes[0..recorded_len]);
+        }
+    }
+
+    var proc_exe_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const proc_exe: ?[]const u8 = if (snapshot_pid) |pid| readLinuxProcExe(pid, &proc_exe_buf) else null;
+
+    const current_executable = resolveConfiguredExecutableCanonicalAlloc(allocator, configured_executable);
+    defer if (current_executable) |path| allocator.free(path);
+
+    if (!executableIdentityStale(recorded_buf[0..recorded_len], current_executable, proc_exe)) return;
+
+    shared_server_state.mutex.lock();
+    defer shared_server_state.mutex.unlock();
+    if (!shared_server_state.owns_child or shared_server_state.child == null) return;
+    if (shared_server_state.generation != snapshot_generation) return;
+    if (shared_server_state.active_clients > 0) return;
+
+    runtime_log.diagnostic(
+        "codex owned app-server binary changed or deleted; restarting pid={d}",
+        .{snapshot_pid orelse 0},
+    );
+    stopOwnedServerLocked();
+}
+
+fn executableIdentityStale(
+    recorded_executable: []const u8,
+    current_executable: ?[]const u8,
+    proc_exe: ?[]const u8,
+) bool {
+    if (proc_exe) |exe| {
+        if (std.mem.endsWith(u8, exe, " (deleted)")) return true;
+    }
+    if (recorded_executable.len > 0) {
+        if (current_executable) |current| {
+            if (!std.mem.eql(u8, recorded_executable, current)) return true;
+        }
+    }
+    return false;
+}
+
+fn canonicalExecutablePath(path: []const u8, buffer: *[std.Io.Dir.max_path_bytes]u8) []const u8 {
+    if (!std.fs.path.isAbsolute(path)) return path;
+    var threaded = std.Io.Threaded.init_single_threaded;
+    const len = std.Io.Dir.realPathFileAbsolute(threaded.io(), path, buffer) catch return path;
+    return buffer[0..len];
+}
+
+fn resolveConfiguredExecutableCanonicalAlloc(allocator: std.mem.Allocator, configured_executable: []const u8) ?[]u8 {
+    var env_map = process_env.buildAugmentedEnvMap(allocator) catch return null;
+    defer env_map.deinit();
+    const resolved = process_env.resolveExecutableInEnvMapAlloc(allocator, &env_map, configured_executable) catch return null;
+    defer allocator.free(resolved);
+    var canonical_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const canonical = canonicalExecutablePath(resolved, &canonical_buf);
+    return allocator.dupe(u8, canonical) catch null;
+}
+
+fn readLinuxProcExe(pid: u32, buffer: *[std.Io.Dir.max_path_bytes]u8) ?[]const u8 {
+    if (builtin.os.tag != .linux or pid == 0) return null;
+    var link_path_buf: [64]u8 = undefined;
+    const link_path = std.fmt.bufPrintZ(&link_path_buf, "/proc/{d}/exe", .{pid}) catch return null;
+    const len = std.c.readlink(link_path.ptr, buffer.ptr, buffer.len);
+    if (len <= 0) return null;
+    return buffer[0..@intCast(len)];
 }
 
 /// Picks a free loopback port for a new app-server. The kernel hands out
@@ -2118,6 +2262,9 @@ fn reserveLoopbackWebSocketUrl(buffer: *[OWNED_URL_CAPACITY]u8) ![]const u8 {
 
 fn stopOwnedServerLocked() void {
     shared_server_state.url_len = 0;
+    shared_server_state.executable_len = 0;
+    shared_server_state.active_clients = 0;
+    shared_server_state.generation +%= 1;
     if (shared_server_state.child) |*child| {
         if (shared_server_state.owns_child) {
             runtime_log.diagnostic("codex.stopOwnedServer stopping pid={d}", .{child.processId() orelse 0});
@@ -5362,4 +5509,63 @@ test "codex /usage labels windows by their stated length, not their slot" {
     // No stated length keeps the historical slot name.
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "• Codex weekly: 70% left") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "5h") == null);
+}
+
+test "codex owned server staleness detects deleted proc exe and binary relocation" {
+    // Healthy server: same canonical binary and non-deleted /proc/pid/exe.
+    try std.testing.expect(!executableIdentityStale(
+        "/usr/lib/openai-codex/bin/codex",
+        "/usr/lib/openai-codex/bin/codex",
+        "/usr/lib/openai-codex/bin/codex",
+    ));
+
+    // In-place package overwrite keeps the wrapper path the same, while Linux
+    // marks the running process binary as deleted.
+    try std.testing.expect(executableIdentityStale(
+        "/usr/bin/codex",
+        "/usr/bin/codex",
+        "/usr/lib/openai-codex/bin/codex (deleted)",
+    ));
+
+    // Cross-installer migration or mise/brew version upgrade changes canonical path.
+    try std.testing.expect(executableIdentityStale(
+        "/home/volt/.local/share/mise/installs/codex/0.174.0/bin/codex",
+        "/usr/bin/codex",
+        null,
+    ));
+
+    // Transient lookup failure (current == null) without a deleted proc exe
+    // should not trigger a spurious restart.
+    try std.testing.expect(!executableIdentityStale(
+        "/usr/bin/codex",
+        null,
+        "/usr/lib/openai-codex/bin/codex",
+    ));
+}
+
+test "codex owned server client ref count ignores releases from older generations" {
+    shared_server_state.mutex.lock();
+    const saved_generation = shared_server_state.generation;
+    const saved_clients = shared_server_state.active_clients;
+    shared_server_state.generation = 41;
+    shared_server_state.active_clients = 2;
+    shared_server_state.mutex.unlock();
+    defer {
+        shared_server_state.mutex.lock();
+        shared_server_state.generation = saved_generation;
+        shared_server_state.active_clients = saved_clients;
+        shared_server_state.mutex.unlock();
+    }
+
+    // Releasing an older generation must not touch the current active count.
+    releaseOwnedClientRef(40);
+    try std.testing.expectEqual(@as(usize, 2), shared_server_state.active_clients);
+
+    // Matching generation decrements cleanly and saturates at zero.
+    releaseOwnedClientRef(41);
+    try std.testing.expectEqual(@as(usize, 1), shared_server_state.active_clients);
+    releaseOwnedClientRef(41);
+    try std.testing.expectEqual(@as(usize, 0), shared_server_state.active_clients);
+    releaseOwnedClientRef(41);
+    try std.testing.expectEqual(@as(usize, 0), shared_server_state.active_clients);
 }
