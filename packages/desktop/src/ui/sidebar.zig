@@ -2208,7 +2208,10 @@ fn renderCompanionsSection(state: *runtime.AppState, rect: palette.Rect, clip: p
         const cy = row.y + row.h * 0.5;
         companion_ui.drawSidebarAvatarAt(state, index, .{ .x = row.x + theme.scaledUi(5.0), .y = cy - avatar * 0.5, .w = avatar, .h = avatar }, clip);
         var right = row.x + row.w - theme.scaledUi(8.0);
-        if (info.needs_you > 0) {
+        // When a single companion owns every item in the "Needs you" row right
+        // above, don't repeat the exact same amber [N] badge 24px below.
+        const show_companion_badge = info.needs_you > 0 and !(count == 1 and info.needs_you == needs_total);
+        if (show_companion_badge) {
             right = renderCompanionBadge(state, row, info.needs_you, true, clip) - theme.scaledUi(6.0);
         } else {
             var meta_buf: [24]u8 = undefined;
@@ -2940,11 +2943,15 @@ fn renderPaletteSettingsButton(state: *runtime.AppState, rect: palette.Rect, cli
 fn chatSurfaceStatusForUi(thread: *const native_state.ChatThread) native_state.SurfaceStatus {
     return switch (thread.activityStatusForUi()) {
         .idle => .idle,
-        .working => .working,
+        .working, .background => .working,
         .waiting => .waiting,
         .done => .done,
         .@"error" => .@"error",
     };
+}
+
+pub fn threadHasUnsentDraft(thread: *const native_state.ChatThread) bool {
+    return std.mem.trim(u8, thread.currentDraft(), &std.ascii.whitespace).len > 0 or thread.draftImageCount() > 0;
 }
 
 const CollapsedPaneIndicator = struct {
@@ -3185,6 +3192,8 @@ fn renderOpenPaneRow(
     var comm_buf: [96]u8 = undefined;
     var title: []const u8 = "";
     var running = false;
+    var chat_background = false;
+    var has_unsent_draft = false;
     var status: ?native_state.SurfaceStatus = null;
     // Unix ms when the pane's live work began, when known; drives the elapsed
     // portion of the status label.
@@ -3202,8 +3211,11 @@ fn renderOpenPaneRow(
                 queuePaletteProviderGlyph(state, thread.provider, icon_x, cy, clip);
                 if (!compact_tile) changes_badge = gitChangesBadge(state, project, thread);
                 title = chatDisplayTitle(thread.title);
+                const activity = thread.activityStatusForUi();
+                chat_background = activity == .background;
                 status = chatSurfaceStatusForUi(thread);
-                running = status.? == .working;
+                running = activity == .working;
+                has_unsent_draft = !focused and threadHasUnsentDraft(thread);
                 agent_activity = chatAgentActivity(state, project, thread);
                 if (running) {
                     status_started_at_ms = thread.sendStartedAtMsForUi();
@@ -3308,7 +3320,17 @@ fn renderOpenPaneRow(
         lease_run_status.label(&agents_buf, lease)
     else
         "";
-    const status_label = if (compact_tile) "" else if (agents_label.len > 0) agents_label else paneStatusLabelText(&status_buf, status, running, status_started_at_ms);
+    const status_label = if (compact_tile)
+        ""
+    else if (agents_label.len > 0)
+        agents_label
+    else if (chat_background)
+        "Background"
+    else
+        paneStatusLabelText(&status_buf, status, running, status_started_at_ms);
+    const passive_wait = chat_background or
+        (lease_status != null and lease_status.?.phase == .waiting and agent_wait_label.len == 0) or
+        (agent_activity.waiting() and agent_activity.attention == 0 and agent_wait_label.len > 0);
     var shortcut_buf: [16]u8 = undefined;
     const shortcut_label = if (state.ctrl_shortcut_hints_visible and shortcut_index != null and active_shortcut and state.shift_shortcut_hints_visible)
         if (state.command_controller.keyboard_config) |config|
@@ -3328,6 +3350,8 @@ fn renderOpenPaneRow(
     const badge_font = status_font;
     const status_color_opt: ?[4]f32 = if (shortcut_label.len > 0)
         null
+    else if (passive_wait)
+        theme.COLOR_TEXT_MUTED
     else
         paneStatusColor(status, running) orelse
             (if (agent_activity.waiting()) chat_panel.agentActivityColor(agent_activity) else null);
@@ -3356,8 +3380,13 @@ fn renderOpenPaneRow(
     const title_font = theme.scaledUi(13.5);
     // Measured, codepoint-safe ellipsis in the title's own face (rows draw
     // with the batch default role), never a per-character width guess.
-    var title_buf: [160]u8 = undefined;
-    const shown = workspace_strip.ellipsize(&title_buf, title, @max(trailing.title_right - (rect.x + title_left), 0.0), title_font, SIDEBAR_ROW_TITLE_ROLE);
+    var draft_title_buf: [192]u8 = undefined;
+    const display_title = if (has_unsent_draft)
+        std.fmt.bufPrint(&draft_title_buf, "\u{270E} {s}", .{title}) catch title
+    else
+        title;
+    var title_buf: [192]u8 = undefined;
+    const shown = workspace_strip.ellipsize(&title_buf, display_title, @max(trailing.title_right - (rect.x + title_left), 0.0), title_font, SIDEBAR_ROW_TITLE_ROLE);
 
     // Accent stays on the indicators (bar, status pip); running and selected
     // titles use the primary text colour so they read on the accent tint.
@@ -3385,7 +3414,7 @@ fn renderOpenPaneRow(
         const animated = running or agent_activity.waiting() or (if (status) |s| s == .working or s == .waiting else false);
         const pulse: f32 = if (animated) attentionPulse(state, project_index) else 1.0;
         const label_x = trailing.label_x;
-        const mark_kind: StatusMark = if (agents_label.len > 0)
+        const mark_kind: StatusMark = if (agents_label.len > 0 or chat_background)
             .dot
         else
             statusMarkFor(status, running);
@@ -3711,11 +3740,18 @@ pub fn panePip(
         .chat => |ref| {
             if (ref.thread_index >= project.threads.items.len) return null;
             const thread = &project.threads.items[ref.thread_index];
+            const activity_state = thread.activityStatusForUi();
+            if (activity_state == .background) {
+                return .{ .color = theme.COLOR_TEXT_MUTED, .animated = false, .rank = 1, .mark = .dot };
+            }
             status = chatSurfaceStatusForUi(thread);
-            running = status.? == .working;
+            running = activity_state == .working;
             if (status.? == .idle) {
                 const activity = chatAgentActivity(state, project, thread);
-                if (activity.waiting()) return .{ .color = chat_panel.agentActivityColor(activity), .animated = true, .rank = if (activity.attention > 0) 4 else 2 };
+                if (activity.waiting()) {
+                    const color = if (activity.attention > 0) theme.warning() else theme.COLOR_TEXT_MUTED;
+                    return .{ .color = color, .animated = activity.attention > 0, .rank = if (activity.attention > 0) 4 else 2 };
+                }
             }
         },
         .terminal => |ref| {
@@ -3752,7 +3788,9 @@ fn paneStatusColor(status: ?native_state.SurfaceStatus, running: bool) ?[4]f32 {
             .working => theme.statusRunning(),
             .waiting => theme.warning(),
             .@"error" => theme.statusFailed(),
-            .done => theme.statusSuccess(),
+            // Quiet check for unread completion: reserves bright colour for
+            // actionable attention (amber) and failures (red).
+            .done => theme.COLOR_TEXT_MUTED,
             .idle => if (running) theme.statusRunning() else null,
         };
     }

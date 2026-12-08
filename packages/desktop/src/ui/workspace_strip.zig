@@ -179,6 +179,15 @@ pub fn plusTabRect(strip: palette.Rect, after_x: f32) palette.Rect {
 /// Label shown on a tab: the title of its preferred pane (the last-focused
 /// child of a split tile), so a chat│terminal tile reads as the chat you
 /// were working in rather than an arbitrary member.
+fn tabHasUnsentDraft(state: *const runtime.AppState, project_index: usize, tab: runtime.WorkspaceTab) bool {
+    const project = &state.project_controller.projects.items[project_index];
+    const pane = project.workspace_layout.paneById(tab.preferred_pane_id) orelse return false;
+    return switch (pane.ref) {
+        .chat => |ref| ref.thread_index < project.threads.items.len and sidebar.threadHasUnsentDraft(&project.threads.items[ref.thread_index]),
+        else => false,
+    };
+}
+
 pub fn tabLabel(state: *const runtime.AppState, project_index: usize, tab: runtime.WorkspaceTab, term_title_buf: *sidebar.TerminalTitleBuffer) []const u8 {
     const project = &state.project_controller.projects.items[project_index];
     const pane = project.workspace_layout.paneById(tab.preferred_pane_id) orelse return "Pane";
@@ -377,9 +386,14 @@ pub fn render(state: *runtime.AppState, strip: palette.Rect) void {
             sidebar.queuePaneGlyph(state, project_index, project, pane, .{ .x = content_x, .y = cy - icon_slot * 0.5, .w = icon_slot, .h = icon_slot }, clip);
         }
         content_x += icon_reserve;
+        var draft_buf: [LABEL_BUFFER_LEN]u8 = undefined;
+        const display_title = if (!selected and tabHasUnsentDraft(state, project_index, tab))
+            std.fmt.bufPrint(&draft_buf, "\u{270E} {s}", .{title}) catch title
+        else
+            title;
         var label_buf: [LABEL_BUFFER_LEN]u8 = undefined;
         const label_right = rect.x + rect.w - @max(tip_reserve, pad_x * 0.75);
-        const label = truncatedLabel(&label_buf, title, @max(label_right - content_x, 0.0), font_size);
+        const label = truncatedLabel(&label_buf, display_title, @max(label_right - content_x, 0.0), font_size);
         const text_color = if (selected) theme.COLOR_WHITE else if (hovered) theme.raise(theme.COLOR_TEXT_MUTED, 0.12) else theme.COLOR_TEXT_MUTED;
         const line_h = font_size * LINE_HEIGHT_FACTOR;
         queueText(state, .{ .x = content_x, .y = rect.y + @max((rect.h - line_h) * 0.5, 0.0), .w = @max(label_right - content_x, 0.0), .h = line_h }, label, paletteColor(text_color), font_size, clip);

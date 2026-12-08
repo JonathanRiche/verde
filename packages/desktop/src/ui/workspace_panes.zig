@@ -1137,7 +1137,7 @@ fn paneAgentVisualStatus(state: *const runtime.AppState, pane_id: runtime.Worksp
             const thread = &project.threads.items[ref.thread_index];
             break :blk switch (thread.activityStatusForUi()) {
                 .idle => .idle,
-                .working => .working,
+                .working, .background => .working,
                 .waiting => .waiting,
                 .done => .done,
                 .@"error" => .@"error",

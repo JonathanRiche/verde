@@ -2299,8 +2299,11 @@ fn renderThreadRow(state: *runtime.AppState, row_index: usize, tr: ThreadRef, re
     // Most recent chats are open, so only the rarer state is labelled:
     // chats not open in any pane read "closed", like daemon history rows.
     const is_open = threadOpenPaneId(project, tr.thread) != null;
+    const is_focused = tr.project == state.project_controller.selected_index and tr.thread == project.selected_thread_index and !state.companionMainViewActive();
+    const has_draft = !is_focused and sidebar.threadHasUnsentDraft(thread);
     const time_w = theme.scaledUi(56.0);
     const open_w = if (!is_open) theme.scaledUi(48.0) else 0.0;
+    const draft_w = if (has_draft) theme.scaledUi(48.0) else 0.0;
     // Show the owning workspace when results span workspaces (global scope).
     const show_workspace = state.command_controller.scope_project == null;
     const workspace_w = if (show_workspace) workspaceColumnWidth(project.label, rect.w) else 0.0;
@@ -2308,7 +2311,7 @@ fn renderThreadRow(state: *runtime.AppState, row_index: usize, tr: ThreadRef, re
     queueFittedText(state, .{
         .x = title_x,
         .y = text_y,
-        .w = rect.w - (title_x - rect.x) - workspace_w - open_w - time_w - theme.scaledUi(16.0),
+        .w = rect.w - (title_x - rect.x) - workspace_w - draft_w - open_w - time_w - theme.scaledUi(16.0),
         .h = font_size * 1.3,
     }, thread.title, paletteColor(if (emphasis) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), font_size, row_clip);
 
@@ -2320,6 +2323,10 @@ fn renderThreadRow(state: *runtime.AppState, row_index: usize, tr: ThreadRef, re
     if (!is_open) {
         right -= open_w;
         queueText(state, .{ .x = right, .y = text_y, .w = open_w, .h = font_size * 1.3 }, "closed", paletteColor(theme.COLOR_TEXT_SUBTLE), theme.scaledUi(12.0), row_clip);
+    }
+    if (has_draft) {
+        right -= draft_w;
+        queueText(state, .{ .x = right, .y = text_y, .w = draft_w, .h = font_size * 1.3 }, "\u{270E} Draft", paletteColor(theme.COLOR_TEXT_MUTED), theme.scaledUi(12.0), row_clip);
     }
     if (show_workspace) {
         right -= workspace_w;

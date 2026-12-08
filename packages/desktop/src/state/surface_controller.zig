@@ -621,7 +621,7 @@ pub fn terminalSurfaceDisplayStatus(self: anytype, surface: *const SurfaceState)
         const dock = self.projectTerminalDock(index, surface.dock_id) orelse return status;
         const session_id = dock.activeSessionId() orelse return status;
         if (!std.mem.eql(u8, surface.session_id, session_id)) return status;
-        if (dock.activeClaudeBackgroundShells()) return .waiting;
+        if (dock.activeClaudeBackgroundShells()) return .working;
         return status;
     }
     return status;

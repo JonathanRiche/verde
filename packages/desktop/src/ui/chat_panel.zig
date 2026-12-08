@@ -869,8 +869,15 @@ pub fn renderWorkspaceAtForPaneWithReserveAndTranscriptLayoutWidth(
         0.0;
     // Cached like the follow-up pin above: a borrowed per-revision snapshot.
     const pending_approval = if (live_composer) state.pendingApprovalSnapshotCached() else null;
-    const approval_reserve = if (pending_approval != null)
-        theme.scaledUi(APPROVAL_CARD_HEIGHT) + theme.scaledUi(10.0)
+    const unfocused_approval_pending = !live_composer and state.currentThread().activityStatusForUi() == .waiting;
+    const approval_card_h: f32 = if (pending_approval) |approval|
+        approvalCardHeight(approval.*, chatContentColumn(rect.x, rect.w).w)
+    else if (unfocused_approval_pending)
+        theme.scaledUi(40.0)
+    else
+        0.0;
+    const approval_reserve = if (approval_card_h > 0.0)
+        approval_card_h + theme.scaledUi(10.0)
     else
         0.0;
     // Selected remote runtime that cannot run right now: explain and offer
@@ -1059,13 +1066,23 @@ pub fn renderWorkspaceAtForPaneWithReserveAndTranscriptLayoutWidth(
         }
     }
     if (pending_approval) |approval| {
+        const card_h = approvalCardHeight(approval.*, composer_rect.w);
         const card_rect = palette.Rect{
             .x = composer_rect.x,
-            .y = composer_rect.y - bang_mode_reserve - attachment_reserve - background_task_reserve - followup_reserve - theme.scaledUi(APPROVAL_CARD_HEIGHT) - theme.scaledUi(8.0),
+            .y = composer_rect.y - bang_mode_reserve - attachment_reserve - background_task_reserve - followup_reserve - card_h - theme.scaledUi(8.0),
             .w = composer_rect.w,
-            .h = theme.scaledUi(APPROVAL_CARD_HEIGHT),
+            .h = card_h,
         };
         renderApprovalCard(state, card_rect, approval.*, pane_id);
+    } else if (unfocused_approval_pending) {
+        const banner_h = theme.scaledUi(40.0);
+        const banner_rect = palette.Rect{
+            .x = composer_rect.x,
+            .y = composer_rect.y - bang_mode_reserve - attachment_reserve - background_task_reserve - followup_reserve - banner_h - theme.scaledUi(8.0),
+            .w = composer_rect.w,
+            .h = banner_h,
+        };
+        renderUnfocusedApprovalBanner(state, banner_rect);
     } else if (live_composer) {
         approval_hits = .{};
     }
@@ -1525,16 +1542,16 @@ pub fn agentActivityColor(activity: AgentActivity) [4]f32 {
     return theme.statusSuccess();
 }
 
-/// Short sidebar status for a working chat that is waiting on agents
-/// ("Waiting · 2 agents", "1/3 agents done", "Agent needs input"); empty
+/// Short sidebar status for a working chat that is waiting on helper agents
+/// ("2 helpers running", "1/3 agents done", "Agent needs input"); empty
 /// when nothing is running.
 pub fn agentActivitySidebarLabel(buf: []u8, activity: AgentActivity) []const u8 {
     if (!activity.waiting()) return "";
     if (activity.attention > 0) return if (activity.attention == 1) "Agent needs input" else "Agents need input";
     if (activity.finished == 0) {
-        return std.fmt.bufPrint(buf, "Waiting · {d} agent{s}", .{ activity.active, if (activity.active == 1) "" else "s" }) catch "Waiting";
+        return std.fmt.bufPrint(buf, "{d} helper{s} running", .{ activity.active, if (activity.active == 1) "" else "s" }) catch "Helpers running";
     }
-    return std.fmt.bufPrint(buf, "{d}/{d} agents done", .{ activity.finished, activity.total }) catch "Waiting";
+    return std.fmt.bufPrint(buf, "{d}/{d} agents done", .{ activity.finished, activity.total }) catch "Helpers running";
 }
 
 /// Elapsed time of the in-flight turn, empty when none is pending.
@@ -1918,8 +1935,8 @@ test "agent activity counts live, attention and settled agents" {
 test "agent sidebar label names the wait, progress, or input request" {
     var buf: [32]u8 = undefined;
     try std.testing.expectEqualStrings("", agentActivitySidebarLabel(&buf, .{ .total = 2, .finished = 2 }));
-    try std.testing.expectEqualStrings("Waiting · 1 agent", agentActivitySidebarLabel(&buf, .{ .total = 1, .active = 1 }));
-    try std.testing.expectEqualStrings("Waiting · 3 agents", agentActivitySidebarLabel(&buf, .{ .total = 3, .active = 3 }));
+    try std.testing.expectEqualStrings("1 helper running", agentActivitySidebarLabel(&buf, .{ .total = 1, .active = 1 }));
+    try std.testing.expectEqualStrings("3 helpers running", agentActivitySidebarLabel(&buf, .{ .total = 3, .active = 3 }));
     try std.testing.expectEqualStrings("1/3 agents done", agentActivitySidebarLabel(&buf, .{ .total = 3, .active = 2, .finished = 1 }));
     try std.testing.expectEqualStrings("Agent needs input", agentActivitySidebarLabel(&buf, .{ .total = 2, .active = 2, .attention = 1 }));
 }
@@ -3672,16 +3689,40 @@ pub fn handleTranscriptPaletteMouseButton(state: *app_state.AppState, x: f32, y:
     return false;
 }
 
+fn approvalCardHeight(approval: app_state.PendingApproval, card_w: f32) f32 {
+    const pad = theme.scaledUi(16.0);
+    const font_size = theme.scaledUi(13.0);
+    const inner_w = @max(card_w - pad * 2.0, theme.scaledUi(120.0));
+    const chars_per_line = @max(@as(usize, @intFromFloat(inner_w / (font_size * FIXED_TEXT_CELL_EM))), 1);
+    const lines = std.math.clamp(wrappedLineCount(approval.body, chars_per_line), 2, 6);
+    const body_h = @as(f32, @floatFromInt(lines)) * font_size * 1.38;
+    return @max(theme.scaledUi(APPROVAL_CARD_HEIGHT), theme.scaledUi(38.0) + body_h + theme.scaledUi(16.0) + theme.scaledUi(36.0) + pad);
+}
+
+fn renderUnfocusedApprovalBanner(state: *app_state.AppState, rect: palette.Rect) void {
+    const pad = theme.scaledUi(14.0);
+    queuePanel(state, snapRect(rect), paletteColor(theme.mix(theme.COLOR_PANEL_ALT, theme.warning(), 0.14)), paletteColor(theme.warning()), theme.scaledUi(10.0), @max(@round(theme.scaledUi(1.0)), 1.0));
+    const dot = theme.scaledUi(8.0);
+    queueRounded(state, .{ .x = rect.x + pad, .y = rect.y + (rect.h - dot) * 0.5, .w = dot, .h = dot }, paletteColor(theme.warning()), dot * 0.5);
+    const font = theme.scaledUi(13.0);
+    queueChromeLabel(state, .{ .x = rect.x + pad + dot + theme.scaledUi(8.0), .y = rect.y + (rect.h - font * 1.35) * 0.5, .w = @max(rect.w - pad * 2.0 - dot - theme.scaledUi(8.0), 0.0), .h = font * 1.35 }, "Approval needed \u{00B7} Click this pane to review", paletteColor(theme.COLOR_WHITE), font, rect);
+}
+
 // Pending provider approval card above the composer.
 fn renderApprovalCard(state: *app_state.AppState, rect: palette.Rect, approval: app_state.PendingApproval, pane_id: ?app_state.WorkspacePaneId) void {
     const pad = theme.scaledUi(16.0);
     const button_h = theme.scaledUi(36.0);
     const button_w = theme.scaledUi(96.0);
     const gap = theme.scaledUi(12.0);
-    queueRounded(state, rect, paletteColor(theme.COLOR_PANEL_ALT), theme.scaledUi(12.0));
-    queueBorder(state, rect, paletteColor(theme.COLOR_GREEN), theme.scaledUi(12.0), theme.scaledUi(1.0));
+    queuePanel(state, snapRect(rect), paletteColor(theme.COLOR_PANEL_ALT), paletteColor(theme.warning()), theme.scaledUi(12.0), @max(@round(theme.scaledUi(1.0)), 1.0));
     queueText(state, .{ .x = rect.x + pad, .y = rect.y + theme.scaledUi(12.0), .w = rect.w - pad * 2.0, .h = theme.scaledUi(20.0) }, approval.title, paletteColor(theme.COLOR_WHITE), theme.scaledUi(14.0), rect);
-    queueText(state, .{ .x = rect.x + pad, .y = rect.y + theme.scaledUi(38.0), .w = rect.w - pad * 2.0, .h = @max(rect.h - button_h - pad * 2.0 - theme.scaledUi(42.0), theme.scaledUi(44.0)) }, approval.body, paletteColor(theme.COLOR_TEXT_MUTED), theme.scaledUi(13.0), rect);
+    const body_rect = palette.Rect{
+        .x = rect.x + pad,
+        .y = rect.y + theme.scaledUi(38.0),
+        .w = @max(rect.w - pad * 2.0, theme.scaledUi(80.0)),
+        .h = @max(rect.h - button_h - pad * 2.0 - theme.scaledUi(42.0), theme.scaledUi(36.0)),
+    };
+    renderWrappedBody(state, body_rect, approval.body, paletteColor(theme.COLOR_TEXT_MUTED), theme.scaledUi(13.0), body_rect);
 
     const deny_rect = palette.Rect{ .x = rect.x + rect.w - pad - button_w * 2.0 - gap, .y = rect.y + rect.h - pad - button_h, .w = button_w, .h = button_h };
     const approve_rect = palette.Rect{ .x = deny_rect.x + button_w + gap, .y = deny_rect.y, .w = button_w, .h = button_h };

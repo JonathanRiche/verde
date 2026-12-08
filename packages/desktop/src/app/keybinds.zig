@@ -1807,6 +1807,7 @@ const DEFAULT_PREFIX_TABLE = [_]DefaultPrefixEntry{
     .{ .accelerator = "Shift+N", .target = "workspace.pane_previous" },
     .{ .accelerator = "LeftBracket", .target = "workspace.previous" },
     .{ .accelerator = "RightBracket", .target = "workspace.next" },
+    .{ .accelerator = "Semicolon", .target = "navigation.back" },
     .{ .accelerator = "Shift+LeftBracket", .target = "workspace.active_previous" },
     .{ .accelerator = "Shift+RightBracket", .target = "workspace.active_next" },
     .{ .accelerator = "1", .target = "workspace.pane_select.1" },
@@ -2873,4 +2874,16 @@ test "mouse navigation bindings parse, match, and round-trip" {
 
     const defaults = defaultNavigationBindings(.forward);
     try std.testing.expectEqual(@as(u8, @intFromEnum(palette.event.MouseButton.forward)), defaults[0].mouse_button);
+
+    // Ctrl+B ; provides keyboard Go back without colliding with Alt+Left (terminal.split_left).
+    var prefix = try cloneDefaultPrefixConfig(std.testing.allocator);
+    defer prefix.deinit(std.testing.allocator);
+    var saw_back = false;
+    for (prefix.bindings.items) |binding| {
+        if (binding.key.key == .semicolon and !binding.key.shift and !binding.key.ctrl and !binding.key.alt) {
+            try std.testing.expect(binding.target == .app and binding.target.app == .navigate_back);
+            saw_back = true;
+        }
+    }
+    try std.testing.expect(saw_back);
 }

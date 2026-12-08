@@ -325,7 +325,7 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button: u8, d
                 state.companion_controller.memory_scroll_y = 0.0;
                 state.requestCompanionReads();
             },
-            .card_action => state.resolveCompanionCard(result.index / 4, @intCast(result.index % 4)),
+            .card_action => handleCardAction(state, result.index / 4, @intCast(result.index % 4)),
             .memory_file, .memory_text, .memory_save => if (down and button == 1) {
                 const main = mainViewGeometry(state) orelse computeGeometry(state, companion.frame_width, companion.frame_height);
                 pressMemory(state, main, action, result.index, x, y, clicks);
@@ -4025,7 +4025,7 @@ fn runMainAction(state: *runtime.AppState, action: controller.HitAction, index: 
         .full_more => companion.openMenu(.more),
         .live_status => companion.live_details_open = !companion.live_details_open,
         .brain_menu => companion.openMenu(.brain),
-        .card_action => state.resolveCompanionCard(index / 4, @intCast(index % 4)),
+        .card_action => handleCardAction(state, index / 4, @intCast(index % 4)),
         .crew_open => state.openCompanionChatRow(false, index),
         .menu_edit => openEditSheet(state),
         .budget_step => state.stepActiveCompanionBudget(index == 1),
@@ -4105,7 +4105,8 @@ fn cardButtons(state: *runtime.AppState, card: *const controller.NeedsCard, out:
         },
         .blocked => blk: {
             out[0] = "Open";
-            break :blk 1;
+            out[1] = "Dismiss";
+            break :blk 2;
         },
         .self_change => blk: {
             out[0] = "Approve";
@@ -4489,6 +4490,21 @@ fn renderNextUp(state: *runtime.AppState, layout: *const FullTabLayout) void {
         queuePanel(state, rect, color(headerButtonFill(headerButtonHovered(state, rect))), color(chrome.border), 7.0 * s, 1.0 * s);
         queueCenteredText(state, rect, label, color(chrome.text), 11.0 * s, .ui_bold, card);
     }
+}
+
+fn handleCardAction(state: *runtime.AppState, index: usize, choice: u8) void {
+    const companion = &state.companion_controller;
+    if (index < companion.card_count and companion.cards[index].kind == .blocked and choice == 1) {
+        // In-place Dismiss for blocked cards so every Needs-you item is resolvable.
+        var i = index;
+        while (i + 1 < companion.card_count) : (i += 1) {
+            companion.cards[i] = companion.cards[i + 1];
+        }
+        companion.card_count -= 1;
+        state.markDirty();
+        return;
+    }
+    state.resolveCompanionCard(index, choice);
 }
 
 /// A right-panel card (mockup §4): bordered surface with a 3px accent edge.

@@ -37,14 +37,42 @@ const CARD_W_MAX_CSS: f32 = 760.0;
 pub const StopAction = union(enum) {
     close,
     card: struct { index: usize, action: composer_mentions.CardAction },
+    /// Local in-place dismiss for `.blocked` cards that have no daemon dismiss RPC.
+    dismiss_blocked: usize,
     /// Open an inbox chat (`companion_controller.inbox` index).
     inbox: usize,
 };
 
 const Stop = struct { rect: palette.Rect, action: StopAction };
 
+const MAX_DISMISSED_BLOCKED: usize = 32;
+var dismissed_blocked_ids: [MAX_DISMISSED_BLOCKED][96]u8 = undefined;
+var dismissed_blocked_lens: [MAX_DISMISSED_BLOCKED]usize = [_]usize{0} ** MAX_DISMISSED_BLOCKED;
+var dismissed_blocked_count: usize = 0;
+
+fn isBlockedDismissed(id: []const u8) bool {
+    if (id.len == 0) return false;
+    for (0..dismissed_blocked_count) |i| {
+        if (std.mem.eql(u8, dismissed_blocked_ids[i][0..dismissed_blocked_lens[i]], id)) return true;
+    }
+    return false;
+}
+
+fn dismissBlockedId(id: []const u8) void {
+    if (id.len == 0 or isBlockedDismissed(id)) return;
+    const slot = if (dismissed_blocked_count < MAX_DISMISSED_BLOCKED) blk: {
+        const idx = dismissed_blocked_count;
+        dismissed_blocked_count += 1;
+        break :blk idx;
+    } else 0;
+    const n = @min(id.len, dismissed_blocked_ids[slot].len);
+    @memcpy(dismissed_blocked_ids[slot][0..n], id[0..n]);
+    dismissed_blocked_lens[slot] = n;
+}
+
 const View = struct {
     rect: palette.Rect = .{},
+    body_rect: palette.Rect = .{},
     scroll_y: f32 = 0.0,
     max_scroll: f32 = 0.0,
     stops: [MAX_STOPS]Stop = undefined,
@@ -134,7 +162,12 @@ pub fn render(state: *runtime.AppState, rect: palette.Rect) void {
     const title_font = theme.scaledUi(20.0);
     const cards = composer_mentions.cards();
     const other = otherChatCount(companion);
-    const total = cards.len + other;
+    var visible_cards: usize = 0;
+    for (cards) |*card| {
+        if (card.kind == .blocked and isBlockedDismissed(card.id.slice())) continue;
+        visible_cards += 1;
+    }
+    const total = visible_cards + other;
     queueLabel(state, .{ .x = column_x, .y = rect.y + theme.scaledUi(14.0), .w = column_w, .h = title_font * 1.4 }, "Needs you", color(theme.COLOR_WHITE), title_font, rect);
     var sub_buf: [96]u8 = undefined;
     const subtitle = if (!composer_mentions.cardsLoaded() and total == 0)
@@ -152,17 +185,23 @@ pub fn render(state: *runtime.AppState, rect: palette.Rect) void {
 
     // Body: groups by companion, then other chats; scrolls under the header.
     const body: palette.Rect = .{ .x = rect.x, .y = rect.y + header_h, .w = rect.w, .h = @max(rect.h - header_h, 0.0) };
+    view.body_rect = body;
     var y = body.y + theme.scaledUi(16.0) - view.scroll_y;
     const roster = &state.companion_roster;
     var grouped: [composer_mentions.MAX_CARDS]bool = [_]bool{false} ** composer_mentions.MAX_CARDS;
     for (roster.items(), 0..) |*entry, roster_index| {
         var count: usize = 0;
         for (cards) |*card| {
+            if (card.kind == .blocked and isBlockedDismissed(card.id.slice())) continue;
             if (card.companion_id.eql(entry.id.slice())) count += 1;
         }
         if (count == 0) continue;
         y = groupHeader(state, column_x, y, column_w, entry.name.slice(), count, roster_index, body);
         for (cards, 0..) |*card, index| {
+            if (card.kind == .blocked and isBlockedDismissed(card.id.slice())) {
+                grouped[index] = true;
+                continue;
+            }
             if (!card.companion_id.eql(entry.id.slice())) continue;
             grouped[index] = true;
             y = renderCard(state, column_x, y, column_w, index, card, entry.name.slice(), mx, my, body);
@@ -170,9 +209,13 @@ pub fn render(state: *runtime.AppState, rect: palette.Rect) void {
         y += theme.scaledUi(10.0);
     }
     var ungrouped: usize = 0;
-    for (cards, 0..) |_, index| if (!grouped[index]) {
-        ungrouped += 1;
-    };
+    for (cards, 0..) |*card, index| {
+        if (card.kind == .blocked and isBlockedDismissed(card.id.slice())) {
+            grouped[index] = true;
+            continue;
+        }
+        if (!grouped[index]) ungrouped += 1;
+    }
     if (ungrouped > 0) {
         y = groupHeader(state, column_x, y, column_w, "Other companions", ungrouped, null, body);
         for (cards, 0..) |*card, index| if (!grouped[index]) {
@@ -265,7 +308,14 @@ fn renderCard(state: *runtime.AppState, x: f32, y: f32, w: f32, index: usize, ca
         .routine_proposal => card.schedule.slice(),
         else => "",
     };
-    const h = pad * 2.0 + title_font * 1.4 + theme.scaledUi(4.0) + body_font * 1.4 + (if (meta.len > 0) meta_font * 1.4 + theme.scaledUi(2.0) else 0.0) + theme.scaledUi(10.0) + button_h;
+    const body_w = @max(w - pad * 2.0, theme.scaledUi(80.0));
+    var body_lines: [4][]const u8 = undefined;
+    const body_line_count = wrapLines(body_text, body_w, body_font, &body_lines);
+    var meta_lines: [3][]const u8 = undefined;
+    const meta_line_count = if (meta.len > 0) wrapLines(meta, body_w, meta_font, &meta_lines) else 0;
+    const body_h = @as(f32, @floatFromInt(@max(body_line_count, 1))) * body_font * 1.4;
+    const meta_h = if (meta_line_count > 0) @as(f32, @floatFromInt(meta_line_count)) * meta_font * 1.4 + theme.scaledUi(2.0) else 0.0;
+    const h = pad * 2.0 + title_font * 1.4 + theme.scaledUi(4.0) + body_h + meta_h + theme.scaledUi(10.0) + button_h;
     const rect = snap(.{ .x = x, .y = y, .w = w, .h = h });
     const tone = switch (card.kind) {
         .approval, .workspace_request, .budget, .routine_proposal, .self_change => theme.warning(),
@@ -282,11 +332,20 @@ fn renderCard(state: *runtime.AppState, x: f32, y: f32, w: f32, index: usize, ca
         const block = cardBlock(index);
         selectableLabel(state, block, .{ .x = inner_x, .y = line_y, .w = inner_w, .h = title_font * 1.4 }, title, color(theme.COLOR_TEXT_MUTED), title_font, intersect(rect, clip));
         line_y += title_font * 1.4 + theme.scaledUi(4.0);
-        selectableLabel(state, block + 1, .{ .x = rect.x + pad, .y = line_y, .w = rect.w - pad * 2.0, .h = body_font * 1.4 }, body_text, color(theme.COLOR_WHITE), body_font, intersect(rect, clip));
-        line_y += body_font * 1.4;
-        if (meta.len > 0) {
+        if (body_line_count == 0) {
+            line_y += body_font * 1.4;
+        } else {
+            for (body_lines[0..body_line_count], 0..) |line, li| {
+                selectableLabel(state, block + 1 + @as(u32, @intCast(li)), .{ .x = rect.x + pad, .y = line_y, .w = body_w, .h = body_font * 1.4 }, line, color(theme.COLOR_WHITE), body_font, intersect(rect, clip));
+                line_y += body_font * 1.4;
+            }
+        }
+        if (meta_line_count > 0) {
             line_y += theme.scaledUi(2.0);
-            selectableLabel(state, block + 2, .{ .x = rect.x + pad, .y = line_y, .w = rect.w - pad * 2.0, .h = meta_font * 1.4 }, meta, color(theme.COLOR_TEXT_SUBTLE), meta_font, intersect(rect, clip));
+            for (meta_lines[0..meta_line_count], 0..) |line, mi| {
+                selectableLabel(state, block + 5 + @as(u32, @intCast(mi)), .{ .x = rect.x + pad, .y = line_y, .w = body_w, .h = meta_font * 1.4 }, line, color(theme.COLOR_TEXT_SUBTLE), meta_font, intersect(rect, clip));
+                line_y += meta_font * 1.4;
+            }
         }
     }
     // Buttons register even off screen so Tab can reach (and scroll to) them.
@@ -297,6 +356,10 @@ fn renderCard(state: *runtime.AppState, x: f32, y: f32, w: f32, index: usize, ca
         const bw = textWidth(theme.scaledUi(13.0), label) + theme.scaledUi(24.0);
         button(state, snap(.{ .x = bx, .y = by, .w = bw, .h = button_h }), label, .{ .card = .{ .index = index, .action = action } }, position == 0 and action != .open, mx, my, clip);
         bx += bw + theme.scaledUi(8.0);
+    }
+    if (card.kind == .blocked) {
+        const dismiss_w = textWidth(theme.scaledUi(13.0), "Dismiss") + theme.scaledUi(24.0);
+        button(state, snap(.{ .x = bx, .y = by, .w = dismiss_w, .h = button_h }), "Dismiss", .{ .dismiss_blocked = index }, false, mx, my, clip);
     }
     return y + h + theme.scaledUi(8.0);
 }
@@ -374,10 +437,21 @@ fn focusedIndex() ?usize {
 
 // ---- input --------------------------------------------------------------------------
 
+fn stopHitClip(action: StopAction) palette.Rect {
+    return switch (action) {
+        .close => view.rect,
+        else => view.body_rect,
+    };
+}
+
 fn run(state: *runtime.AppState, action: StopAction) void {
     switch (action) {
         .close => close(state),
         .card => |card| composer_mentions.runCardAction(state, card.index, card.action),
+        .dismiss_blocked => |index| {
+            const cards = composer_mentions.cards();
+            if (index < cards.len) dismissBlockedId(cards[index].id.slice());
+        },
         .inbox => |index| {
             composer_mentions.setNeedsListOpen(false);
             state.openCompanionChatRow(true, index);
@@ -393,7 +467,7 @@ pub fn handleMouseButton(state: *runtime.AppState, x: f32, y: f32, button_index:
     if (text.ownsPointer()) return text.handleMouseButton(state, x, y, button_index, down, clicks) or true;
     if (!contains(view.rect, x, y)) return false;
     if (down and button_index == 1) for (view.stops[0..view.stop_count]) |stop| {
-        if (!contains(intersect(stop.rect, view.rect), x, y)) continue;
+        if (!contains(intersect(stop.rect, stopHitClip(stop.action)), x, y)) continue;
         view.focus = stop.action;
         view.focus_visible = false;
         run(state, stop.action);
@@ -432,7 +506,7 @@ pub fn systemCursorAt(x: f32, y: f32) ?palette.platform.CursorShape {
     if (text.menu != null or text.dragging) if (text.systemCursorAt(x, y)) |cursor| return cursor;
     if (!contains(view.rect, x, y)) return null;
     for (view.stops[0..view.stop_count]) |stop| {
-        if (contains(intersect(stop.rect, view.rect), x, y)) return .pointer;
+        if (contains(intersect(stop.rect, stopHitClip(stop.action)), x, y)) return .pointer;
     }
     if (text.systemCursorAt(x, y)) |cursor| return cursor;
     return .default;
@@ -513,11 +587,47 @@ fn intersect(a: palette.Rect, b: palette.Rect) palette.Rect {
 /// Stable selection blocks: four per card (title, body, detail) and per
 /// inbox row (title, detail), keyed by list position.
 fn cardBlock(index: usize) u32 {
-    return @as(u32, @intCast(index)) * 4 + 1;
+    return @as(u32, @intCast(index)) * 8 + 1;
 }
 
 fn inboxBlock(index: usize) u32 {
     return 1024 + @as(u32, @intCast(index)) * 4;
+}
+
+fn wrapLines(value: []const u8, max_w: f32, font: f32, out: [][]const u8) usize {
+    const trimmed = std.mem.trim(u8, value, " \t\r\n");
+    if (trimmed.len == 0 or out.len == 0) return 0;
+    var count: usize = 0;
+    var start: usize = 0;
+    while (start < trimmed.len and count < out.len) {
+        while (start < trimmed.len and (trimmed[start] == ' ' or trimmed[start] == '\t' or trimmed[start] == '\r')) start += 1;
+        if (start >= trimmed.len) break;
+        if (count + 1 == out.len) {
+            out[count] = std.mem.trimEnd(u8, trimmed[start..], " \t\r\n");
+            count += 1;
+            break;
+        }
+        var end = start;
+        var last_break: ?usize = null;
+        while (end < trimmed.len) {
+            if (trimmed[end] == '\n') {
+                last_break = end;
+                break;
+            }
+            const step = std.unicode.utf8ByteSequenceLength(trimmed[end]) catch 1;
+            const next = @min(end + step, trimmed.len);
+            if (textWidth(font, trimmed[start..next]) > max_w and end > start) break;
+            if (trimmed[end] == ' ' or trimmed[end] == '\t') last_break = end;
+            end = next;
+        }
+        const cut = if (end < trimmed.len) (last_break orelse end) else end;
+        const line_end = if (cut > start) cut else end;
+        out[count] = std.mem.trimEnd(u8, trimmed[start..line_end], " \t\r\n");
+        count += 1;
+        start = line_end;
+        if (start < trimmed.len and (trimmed[start] == '\n' or trimmed[start] == ' ' or trimmed[start] == '\t')) start += 1;
+    }
+    return count;
 }
 
 /// A content line: recorded for selection (highlight first), then drawn.
@@ -702,4 +812,55 @@ test "Needs-you card text is selectable and copies through one line layout" {
     try testing.expect(isOpen());
     try testing.expect(handleKeyDown(&state, &escape));
     try testing.expect(!isOpen());
+}
+
+test "Needs-you clips scrolled card hits below the fixed header and dismisses blocked cards" {
+    const storage_mod = @import("../state/storage.zig");
+    const app_config = @import("../app/config.zig");
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, app_config.AppConfig{ .companion_enabled = true }, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    composer_mentions.reset();
+    defer composer_mentions.reset();
+    dismissed_blocked_count = 0;
+    defer dismissed_blocked_count = 0;
+    composer_mentions.captureRequests(true);
+
+    const roster = &state.companion_roster;
+    roster.loaded = true;
+    roster.count = 1;
+    roster.entries[0].id.set("cmp_j");
+    roster.entries[0].name.set("Juniper");
+    composer_mentions.applyCardsJson(allocator,
+        \\{"cards":[{"kind":"blocked","id":"blk_1","companion_id":"cmp_j","title":"Routine paused","summary":"Command failed after 3 attempts with a very long error message that should wrap onto multiple lines cleanly without clipping silently."}]}
+    );
+    openNeedsYouList(&state);
+    const rect: palette.Rect = .{ .x = 260, .y = 0, .w = 500, .h = 260 };
+    render(&state, rect);
+    // Close + Open + Dismiss for the blocked card.
+    try testing.expectEqual(@as(usize, 3), view.stop_count);
+    try testing.expect(view.stops[2].action == .dismiss_blocked);
+    // Scroll the card's buttons up behind the fixed 64px header: pointer & click
+    // on the header region must NOT hit the scrolled-under card button.
+    view.scroll_y = view.stops[1].rect.y - rect.y - 20.0;
+    render(&state, rect);
+    const hidden_btn = view.stops[1].rect;
+    try testing.expect(hidden_btn.y < view.body_rect.y);
+    try testing.expectEqual(@as(?palette.platform.CursorShape, .default), systemCursorAt(hidden_btn.x + 2.0, rect.y + 20.0));
+    // Scroll back and click Dismiss: blocked card hides immediately.
+    view.scroll_y = 0.0;
+    render(&state, rect);
+    const dismiss_btn = view.stops[2].rect;
+    try testing.expect(handleMouseButton(&state, dismiss_btn.x + 2.0, dismiss_btn.y + 2.0, 1, true, 1));
+    render(&state, rect);
+    try testing.expectEqual(@as(usize, 1), view.stop_count);
 }

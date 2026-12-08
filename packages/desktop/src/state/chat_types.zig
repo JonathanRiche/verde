@@ -672,8 +672,8 @@ pub const ChatThread = struct {
     }
 
     /// Activity state consumed by provider-neutral pane chrome and the ACTIVE
-    /// cluster. Approval requests and live background work are waiting, rather
-    /// than generic working or a misleading completed state.
+    /// cluster. Pending approvals need user action (`.waiting`), while running
+    /// background tasks are passive `.background` work (never amber).
     pub fn activityStatusForUi(self: *const ChatThread) ChatActivityStatus {
         if (!self.send_state.mutex.tryLock()) return .working;
         defer self.send_state.mutex.unlock();
@@ -681,7 +681,7 @@ pub const ChatThread = struct {
             return if (self.send_state.pending_approval != null and self.send_state.approval_decision == null) .waiting else .working;
         }
         for (self.background_tasks.items) |task| {
-            if (task.status == .running) return .waiting;
+            if (task.status == .running) return .background;
         }
         if (self.completion_pending) return .done;
         return if (self.send_state.status == .failed) .@"error" else .idle;
@@ -908,6 +908,9 @@ pub const SendStatus = enum {
 pub const ChatActivityStatus = enum {
     idle,
     working,
+    /// Passive background work (e.g. background tasks); never amber.
+    background,
+    /// Actionable human input needed (pending approval).
     waiting,
     done,
     @"error",

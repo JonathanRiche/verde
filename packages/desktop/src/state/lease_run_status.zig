@@ -52,11 +52,11 @@ pub fn forThread(pref_path: []const u8, thread_id: []const u8) ?Status {
     return found;
 }
 
-/// Sidebar label: "Waiting · build" while queued, "Building" (or
+/// Sidebar label: "Queued · build" while waiting on a lease, "Building" (or
 /// "Running deps") while the leased command runs.
 pub fn label(buf: []u8, status: Status) []const u8 {
     return switch (status.phase) {
-        .waiting => std.fmt.bufPrint(buf, "Waiting · {s}", .{status.resource}) catch "Waiting",
+        .waiting => std.fmt.bufPrint(buf, "Queued · {s}", .{status.resource}) catch "Queued",
         .running => if (std.mem.eql(u8, status.resource, "build"))
             "Building"
         else
