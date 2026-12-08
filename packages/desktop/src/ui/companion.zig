@@ -3845,6 +3845,9 @@ fn renderMainView(state: *runtime.AppState, geometry: Geometry) void {
         renderHeader(state, geometry);
     }
     if (geometry.right_panel.w > 0.0) {
+        const side_panel = @import("side_panel.zig");
+        const prev_body_z: ?i32 = if (side_panel.isSlideOverActive()) state.palette_overlay_batch.setZIndex(side_panel.SLIDE_OVER_Z + 3) else null;
+        defer if (prev_body_z) |z| state.palette_overlay_batch.restoreZIndex(z);
         queueRect(state, geometry.right_panel, color(surface()));
         renderRightPanel(state, geometry);
     }

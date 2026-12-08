@@ -196,6 +196,16 @@ pub fn resetHitCache() void {
     slide_over_active = false;
 }
 
+/// Z-index for the narrow (<560px) slide-over drawer above workspace headers,
+/// composers, and the center companion header (COMPANION_Z = 1550).
+pub const SLIDE_OVER_Z: i32 = 1552;
+/// Z-index for the companion "More ▾" dropdown above both the drawer and body.
+const MORE_MENU_Z: i32 = 1558;
+
+pub fn isSlideOverActive() bool {
+    return slide_over_active;
+}
+
 /// Renders the panel. Returns true when the browser view drew the live page
 /// (the frame's browser presentation then belongs to the panel).
 pub fn render(state: *runtime.AppState, workspace: palette.Rect, rect: palette.Rect) bool {
@@ -204,6 +214,8 @@ pub fn render(state: *runtime.AppState, workspace: palette.Rect, rect: palette.R
     panel_rect = rect;
     const panel = state.currentSidePanel() orelse return false;
     slide_over_active = workspace.w < theme.scaledUi(MIN_PANEL_W_UI) * 2.0;
+    const prev_slide_z: ?i32 = if (slide_over_active) state.palette_overlay_batch.setZIndex(SLIDE_OVER_Z) else null;
+    defer if (prev_slide_z) |z| state.palette_overlay_batch.restoreZIndex(z);
     if (slide_over_active) {
         const scrim_w = @max(rect.x - workspace.x, 0.0);
         if (scrim_w > 0.0) {
@@ -589,6 +601,8 @@ fn renderCompanionHeader(state: *runtime.AppState, rect: palette.Rect, view: Sid
 }
 
 fn renderCompanionMoreMenu(state: *runtime.AppState, panel: palette.Rect, view: SidePanelView) void {
+    const prev_z = state.palette_overlay_batch.setZIndex(MORE_MENU_Z);
+    defer state.palette_overlay_batch.restoreZIndex(prev_z);
     const pad = theme.scaledUi(6.0);
     const row_h = @round(theme.scaledUi(28.0));
     const caption_h = @round(theme.scaledUi(20.0));
