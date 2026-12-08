@@ -240,7 +240,7 @@ actor CoreHost {
              .foreground, .background, .network_changed, .focus,
              // Chat intents (I-05): e.g. an overlapping page or an already-answered approval.
              .thread_load_older, .turn_cancel, .approval_decide,
-             .draft_set, .composer_select, .send, .slash_search, .slash_run, .mention_search,
+             .draft_set, .composer_select, .composer_reply, .send, .slash_search, .slash_run, .mention_search,
              .shell_confirm, .followup_submit, .followup_retry, .followup_send_again, .followup_dismiss, .followup_pull_back, .followup_cancel,
              .new_chat_select, .thread_create, .thread_rename, .thread_close, .thread_sync,
              .workspace_create, .workspace_rename, .workspace_identity, .workspace_archive, .workspace_close,

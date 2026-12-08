@@ -579,11 +579,13 @@ private func plainBlock(_ block: MdBlock) -> String {
 /// A sheet with a message's rendered text, freely selectable, plus Copy all.
 struct SelectTextSheet: View {
     let text: String
+    /// Reply: quotes the selected passage (the edit menu's Reply, before Copy); nil hides it.
+    var reply: ((String) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
-            SelectableText(text: text)
+            SelectableText(text: text, reply: reply.map { reply in { quote in reply(quote); dismiss() } })
                 .background(VerdeTheme.background)
                 .navigationTitle("Select text")
                 .navigationBarTitleDisplayMode(.inline)
@@ -599,9 +601,13 @@ struct SelectTextSheet: View {
 /// Read-only, selectable text (drag handles, Copy, Select All) in the app's body font.
 private struct SelectableText: UIViewRepresentable {
     let text: String
+    var reply: ((String) -> Void)? = nil
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> UITextView {
         let view = UITextView()
+        view.delegate = context.coordinator
         view.isEditable = false
         view.isSelectable = true
         view.backgroundColor = .clear
@@ -615,6 +621,25 @@ private struct SelectableText: UIViewRepresentable {
     }
 
     func updateUIView(_ view: UITextView, context: Context) {
+        context.coordinator.reply = reply
         if view.text != text { view.text = text }
     }
+
+    /// Adds Reply ahead of the system's own items (Copy, Select All, …), which stay as they are.
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var reply: ((String) -> Void)?
+
+        func textView(_ textView: UITextView, editMenuForTextIn range: NSRange, suggestedActions: [UIMenuElement]) -> UIMenu? {
+            guard let reply, let quote = selectedQuote(textView.text, range: range) else { return nil }
+            let action = UIAction(title: "Reply", image: UIImage(systemName: "arrowshape.turn.up.left")) { _ in reply(quote) }
+            return UIMenu(children: [action] + suggestedActions)
+        }
+    }
+}
+
+/// The selected passage to quote, trimmed; nil when the selection is empty or blank.
+func selectedQuote(_ text: String, range: NSRange) -> String? {
+    guard range.length > 0, let bounds = Range(range, in: text) else { return nil }
+    let quote = text[bounds].trimmingCharacters(in: .whitespacesAndNewlines)
+    return quote.isEmpty ? nil : quote
 }

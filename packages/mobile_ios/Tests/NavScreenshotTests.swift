@@ -77,6 +77,63 @@ final class NavScreenshotTests: XCTestCase {
         FocusClaim.owner = nil
     }
 
+    /// Reply to a passage: a chat on "Lightning" with a pending reply chip in the composer and two
+    /// sent quoted messages (one quoting this chat, one quoting a message from "SLS").
+    func testCaptureReplyScreens() async throws {
+        guard let dir = ProcessInfo.processInfo.environment["VERDE_NAV_SHOTS"], !dir.isEmpty else {
+            throw XCTSkip("Set TEST_RUNNER_VERDE_NAV_SHOTS to a folder to capture the reply screens.")
+        }
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
+            throw XCTSkip("No window scene in the test host.")
+        }
+        let screen = scene.coordinateSpace.bounds.size
+        let sizes: [(String, CGSize)] = UIDevice.current.userInterfaceIdiom == .pad
+            ? [("ipad-reply", screen), ("ipad-split-narrow-reply", CGSize(width: 680, height: screen.height))]
+            : [("iphone-reply", screen)]
+        let plan = "Plan: land the reply chip first, then the quote block. Both read from the core, so a restart keeps them."
+        var source = ChatRow(id: "reply-source", role: "assistant", author: "Codex", body: plan)
+        source.message_id = "m-plan"
+        var mine = ChatRow(id: "reply-mine", role: "user", body: "Yes, chip first. Keep the draft when it's cancelled.")
+        mine.reply_to = ChatReplyTo(host_id: "rt-lightning", workspace_id: chatWS, thread_id: chatThread, message_id: "m-plan",
+                                    quote: "land the reply chip first, then the quote block.", author: "Codex")
+        var other = ChatRow(id: "reply-other", role: "user", body: "Same order as on the other machine.")
+        other.reply_to = ChatReplyTo(host_id: "rt-sls", workspace_id: "fixture-ws", thread_id: "layout-thread", message_id: "m-elsewhere",
+                                     quote: "Ship the quote block after the chip.", author: "Claude")
+        let pending = ChatReply(message_id: "m-plan", quote: "Both read from the core, so a restart keeps them.", author: "Codex")
+
+        let storage = MemoryStorage()
+        storage.set(HostsModel.catalogKey, try encoded(HostCatalog(hosts: [SavedHost(id: "alpha", label: "Lightning"),
+                                                                          SavedHost(id: "beta", label: "SLS")], active: "alpha")))
+        let hosts = HostsModel(storage: storage, cache: nil, deviceLabel: "Test phone") { saved, store in
+            let core = ChatCore(saved)
+            core.runtimeID = saved.id == "alpha" ? "rt-lightning" : "rt-sls"
+            if saved.id == "alpha" { core.canReply = true; core.reply = pending; core.extraRows = [source, mine, other] }
+            return CoreHost(core: core, store: store, transport: NullTransport(), storage: HostScopedStorage(base: storage, hostID: saved.id))
+        }
+        let browse = BrowseModel(hosts: hosts)
+        hosts.foreground(true)
+        hosts.network(NetworkState(available: true, id: "net-1"))
+        hosts.begin()
+        try await waitUntil("both devices ready", timeout: 10) {
+            hosts.rows.count == 2 && hosts.rows.allSatisfy { $0.view?.phase == "ready" }
+        }
+        for (name, size) in sizes {
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(origin: .zero, size: size)
+            window.windowLevel = .alert + 1
+            window.rootViewController = UIHostingController(rootView: NavigationStack {
+                TranscriptScreen(browse: browse.pinned("alpha"), workspaceID: chatWS, threadID: chatThread)
+            })
+            window.makeKeyAndVisible()
+            try await Task.sleep(for: .seconds(4))
+            try snap(window, URL(fileURLWithPath: dir).appendingPathComponent(name + ".png"))
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        await hosts.close()
+        FocusClaim.owner = nil
+    }
+
     private func snap(_ window: UIWindow, _ url: URL) throws {
         let renderer = UIGraphicsImageRenderer(bounds: window.bounds)
         let image = renderer.image { _ in _ = window.drawHierarchy(in: window.bounds, afterScreenUpdates: true) }

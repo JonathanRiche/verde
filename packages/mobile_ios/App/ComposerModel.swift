@@ -254,6 +254,26 @@ final class ComposerModel {
         enqueue { [self] in _ = await flush() }
     }
 
+    /// The passage the next message replies to, from the core's projection (so it survives a
+    /// resize, the companion's sheet ⇄ pane swap and a restart, like the draft).
+    var reply: ChatReply? { view?.reply }
+    /// The host takes replies (`chat.reply_to.v1`); Reply is hidden otherwise.
+    var canReply: Bool { view?.can_reply == true }
+
+    /// Reply to a passage: the quote chip appears above the input and the keyboard comes up. The
+    /// draft is untouched. Ordered after any pending draft save, so a send sees the reply.
+    func setReply(messageID: String, quote: String, author: String) {
+        guard canReply, !messageID.isEmpty, !quote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let reply = ChatReply(message_id: messageID, quote: quote, author: author)
+        enqueue { [self] in _ = await dispatch { id in composerReplyEvent(intentID: id, workspaceID: chat.workspaceID, threadID: chat.threadID, reply: reply) } }
+        focusRequest += 1
+    }
+
+    /// The chip's ✕: drops the quote and keeps the draft.
+    func cancelReply() {
+        enqueue { [self] in _ = await dispatch { id in composerReplyEvent(intentID: id, workspaceID: chat.workspaceID, threadID: chat.threadID, reply: nil) } }
+    }
+
     private func refresh() async {
         guard let host = chat.host, let data = try? await host.query(chat.composerSelector), let next = try? JSONDecoder().decode(ComposerQuery.self, from: data).data else { return }
         adopt(next)
@@ -489,6 +509,13 @@ final class ComposerModel {
 func chatSendEvent(intentID: String, workspaceID: String, threadID: String, draftRevision: String, voice: Bool) -> Event {
     .send(EventSend(now_ms: 0, wall_time_ms: 0, intent_id: intentID, workspace_id: workspaceID, thread_id: threadID,
                     draft_revision: draftRevision, voice: voice))
+}
+
+/// `composer_reply` (`chat.reply_to.v1`): `reply` sets the passage the next message quotes; nil
+/// clears it (an empty message ID). The core keeps it with the draft and bounds the quote.
+func composerReplyEvent(intentID: String, workspaceID: String, threadID: String, reply: ChatReply?) -> Event {
+    .composer_reply(EventComposerReply(now_ms: 0, wall_time_ms: 0, intent_id: intentID, workspace_id: workspaceID, thread_id: threadID,
+                                       message_id: reply?.message_id ?? "", quote: reply?.quote ?? "", author: reply?.author ?? ""))
 }
 
 /// A confirmed inline steer is retained by core as a receipt, not pending UI.

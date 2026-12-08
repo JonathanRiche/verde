@@ -166,6 +166,18 @@ final class TranscriptModel: DiffRenderSource {
     private(set) var composer: ChatComposerView?
     /// Renderable items, rebuilt once per thread projection (never per frame).
     private(set) var items: [TranscriptItem] = []
+    /// Reply: a quoted message to scroll to; the transcript list takes it.
+    private(set) var revealRequest: TranscriptReveal?
+
+    /// Scrolls to the quoted message when it is among the loaded rows; false when it isn't
+    /// (the quote then says "Earlier message not loaded").
+    func reveal(messageID: String) -> Bool {
+        guard let id = transcriptItemID(forMessage: messageID, in: items) else { return false }
+        revealRequest = TranscriptReveal(itemID: id)
+        return true
+    }
+
+    func revealHandled() { revealRequest = nil }
     /// Bumped on every send from this phone: the transcript follows it to the bottom even when the
     /// turn fails at once and its row never shows as "Sending" (I8-4).
     private(set) var ownSends = 0
