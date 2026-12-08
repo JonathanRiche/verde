@@ -138,6 +138,51 @@ private fun AnnotatedString.Builder.appendInline(node: MarkdownNode, style: MdSt
     }
 }
 
+// ---- Plain text (iOS `markdownPlainText`) ----
+
+/** Rendered blocks as plain text (no markdown syntax): what Select text and Reply quote. */
+internal fun markdownPlainText(blocks: List<MdBlock>): String =
+    blocks.map(::plainBlock).filter { it.isNotEmpty() }.joinToString("\n\n")
+
+/** The core's markdown AST as the text the user sees (styles and link targets are irrelevant here). */
+internal fun markdownNodesPlainText(nodes: List<MarkdownNode>): String =
+    markdownPlainText(markdownBlocks(nodes, MdStyle(Color.Unspecified, Color.Unspecified)) {})
+
+internal fun plainBlock(block: MdBlock): String = when (block) {
+    is MdBlock.Paragraph -> block.text.text
+    is MdBlock.Heading -> block.text.text
+    is MdBlock.Bullets -> block.items.mapIndexed { index, item ->
+        (if (block.ordered) "${index + 1}. " else "\u2022 ") + plainItem(item)
+    }.joinToString("\n")
+    is MdBlock.Quote -> markdownPlainText(block.blocks)
+    is MdBlock.Code -> block.code.removeSuffix("\n")
+    MdBlock.Rule -> ""
+    is MdBlock.Table -> block.rows.joinToString("\n") { row -> row.joinToString("\t") { it.text } }
+}
+
+/** One list item's text, without its bullet or number (the marker isn't part of what is quoted). */
+internal fun plainItem(item: List<MdBlock>): String = markdownPlainText(item).replace("\n\n", "\n")
+
+// ---- Per-block long-press (Reply to one block) ----
+
+/** A long-pressed block of a message: its kind ("paragraph", "list item", …) for the menu, and its visible text. */
+internal data class BlockQuote(val kind: String, val text: String)
+
+/**
+ * Provided by a message row: a long-press on one of its top-level blocks (paragraph, heading,
+ * list item, quote, code block, table) names that block, then opens the row's menu. Null
+ * everywhere else (file viewer, Select text), where blocks take no long-press of their own.
+ */
+internal val LocalBlockPress = compositionLocalOf<((BlockQuote) -> Unit)?> { null }
+
+/** Long-press here reports [quote] to the enclosing message row; nothing when no row asks. */
+@Composable
+private fun Modifier.blockPress(kind: String, text: () -> String): Modifier {
+    val press = LocalBlockPress.current ?: return this
+    val latest by rememberUpdatedState(text)
+    return longPressMenu("Message actions") { press(BlockQuote(kind, latest().trim())) }
+}
+
 /**
  * Maps every UTF-8 byte offset of [text] to its UTF-16 index (continuation bytes map to the start
  * of their character), so K-11 byte spans can style a Kotlin string.
@@ -232,27 +277,28 @@ internal fun MarkdownBlocks(blocks: List<MdBlock>, model: HighlightSource, modif
 private fun MdBlockView(block: MdBlock, model: HighlightSource) {
     val type = MaterialTheme.typography
     when (block) {
-        is MdBlock.Paragraph -> Text(block.text, style = type.bodyMedium)
+        is MdBlock.Paragraph -> Text(block.text, Modifier.blockPress("paragraph") { block.text.text }, style = type.bodyMedium)
         // S15: headings use the body family (semibold, onSurface), as on iOS; the display face is for app titles.
-        is MdBlock.Heading -> Text(block.text, Modifier.semantics { heading() }, color = MaterialTheme.colorScheme.onSurface,
+        is MdBlock.Heading -> Text(block.text, Modifier.semantics { heading() }.blockPress("heading") { block.text.text }, color = MaterialTheme.colorScheme.onSurface,
             style = androidx.compose.ui.text.TextStyle(fontFamily = VerdeSans, fontWeight = FontWeight.SemiBold,
                 fontSize = when (block.level) { 1 -> 20.sp; 2 -> 18.sp; 3 -> 16.sp; else -> 15.sp },
                 lineHeight = when (block.level) { 1 -> 26.sp; 2 -> 24.sp; 3 -> 22.sp; else -> 21.sp }))
         is MdBlock.Bullets -> Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             block.items.forEachIndexed { index, item ->
-                Row {
-                    Text(if (block.ordered) "${index + 1}." else "•", Modifier.widthIn(min = 20.dp), style = type.bodyMedium)
-                    MarkdownBlocks(item, model, Modifier.weight(1f))
+                // Each item is one block: what it contains (paragraphs, nested lists) takes no press of its own.
+                Row(Modifier.blockPress("list item") { plainItem(item) }) {
+                    Text(if (block.ordered) "${index + 1}." else "\u2022", Modifier.widthIn(min = 20.dp), style = type.bodyMedium)
+                    CompositionLocalProvider(LocalBlockPress provides null) { MarkdownBlocks(item, model, Modifier.weight(1f)) }
                 }
             }
         }
-        is MdBlock.Quote -> Row(Modifier.height(IntrinsicSize.Min)) {
+        is MdBlock.Quote -> Row(Modifier.blockPress("quote") { markdownPlainText(block.blocks) }.height(IntrinsicSize.Min)) {
             Box(Modifier.width(3.dp).fillMaxHeight().background(MaterialTheme.colorScheme.outlineVariant))
-            MarkdownBlocks(block.blocks, model, Modifier.padding(start = 8.dp).weight(1f))
+            CompositionLocalProvider(LocalBlockPress provides null) { MarkdownBlocks(block.blocks, model, Modifier.padding(start = 8.dp).weight(1f)) }
         }
-        is MdBlock.Code -> CodeBlock(block.code, block.language, model)
+        is MdBlock.Code -> Box(Modifier.blockPress("code block") { plainBlock(block) }) { CodeBlock(block.code, block.language, model) }
         MdBlock.Rule -> HorizontalDivider()
-        is MdBlock.Table -> MarkdownTable(block.rows)
+        is MdBlock.Table -> Box(Modifier.blockPress("table") { plainBlock(block) }) { MarkdownTable(block.rows) }
     }
 }
 

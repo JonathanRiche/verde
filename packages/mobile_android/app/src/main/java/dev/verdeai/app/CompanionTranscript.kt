@@ -119,40 +119,67 @@ private fun CompactMessageRow(row: ChatRow, ctx: TranscriptContext) {
         row.message_id?.contains(":steer:") == true) return MessageRow(row, ctx)
     @Suppress("DEPRECATION") val clipboard = LocalClipboardManager.current
     var menu by remember { mutableStateOf(false) }
+    // As in MessageRow: the long-pressed block (Reply to just it) and the inline Select text mode.
+    var block by remember { mutableStateOf<BlockQuote?>(null) }
+    val pressBlock: (BlockQuote) -> Unit = remember { { block = it; menu = true } }
+    var selecting by remember { mutableStateOf(false) }
     val delivery = deliveryLabel(row.delivery)
-    if (row.role == "user") {
+    val directory = LocalCompanionDirectory.current
+    val author = remember(row, directory) { authorLabel(messageAuthor(row, directory.byId, directory.byThread), row.author.ifEmpty { "Assistant" }) }
+    val user = row.role == "user"
+    // Your bubble shows its text as typed; a reply's markdown is rendered, so its visible text is the plain rendering.
+    val visible = if (user) row.body else renderedPlainText(row.body, ctx.model)
+    val close = { menu = false; block = null }
+    val actions: @Composable () -> Unit = {
+        DropdownMenu(expanded = menu, onDismissRequest = close) {
+            LiveOverMenu()
+            ReactionPickerRow(row) { close() }
+            ReplyMenuItems(row, visible, author, block, ctx.model) { close() }
+            DropdownMenuItem(text = { Text("Copy message") }, onClick = { close(); clipboard.setText(AnnotatedString(row.body)) })
+            DropdownMenuItem(text = { Text("Select text") }, onClick = { close(); selecting = true })
+        }
+    }
+    val selectPanel: @Composable () -> Unit = {
+        val reply = if (replyable(row, visible, ctx.model.latestComposer()?.can_reply == true))
+            { quote: String -> selecting = false; ctx.model.composer.setReply(replyMessageId(row), quote, author) } else null
+        SelectTextPanel(visible, reply) { selecting = false }
+    }
+    val quote: @Composable () -> Unit = {
+        row.reply_to?.let { reply ->
+            val devices by ctx.model.replyDevices.collectAsState()
+            ReplyQuoteBlock(reply, device = ctx.model.replyDevice(reply, devices)) { ctx.model.reveal(reply.message_id) }
+        }
+    }
+    if (user) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             Column(Modifier.align(Alignment.CenterEnd).widthIn(max = maxWidth * .8f)
                 .background(VerdeColors.UserBubble, RoundedCornerShape(12.dp))
-                .longPressMenu("Copy message") { menu = true }
+                .longPressMenu("Copy message") { if (!selecting) menu = true }
                 .padding(horizontal = 10.dp, vertical = 8.dp), horizontalAlignment = Alignment.End) {
-                Text(row.body, style = MaterialTheme.typography.bodyMedium)
+                quote()
+                if (selecting) selectPanel() else Text(row.body, style = MaterialTheme.typography.bodyMedium)
                 ReactionChips(row)
                 delivery?.let { Text(it, style = MaterialTheme.typography.labelSmall,
                     color = if (row.delivery == "failed") MaterialTheme.colorScheme.error else VerdeColors.Subtle) }
             }
-            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                LiveOverMenu()
-                ReactionPickerRow(row) { menu = false }
-                DropdownMenuItem(text = { Text("Copy message") }, onClick = { menu = false; clipboard.setText(AnnotatedString(row.body)) })
-            }
+            actions()
         }
         return
     }
     // S32: replies sit in their own bubble, inset like yours (iOS: assistant fill, 12dp corners).
     Box(Modifier.fillMaxWidth().padding(end = 32.dp)) {
         Column(Modifier.background(VerdeColors.Assistant, RoundedCornerShape(12.dp))
-            .longPressMenu("Copy message") { menu = true }
+            .longPressMenu("Copy message") { if (!selecting) menu = true }
             .padding(horizontal = 10.dp, vertical = 8.dp)) {
-            if (row.body.isNotEmpty()) MarkdownText(streamTail(row), ctx.model, ctx.onCitation)
+            quote()
+            if (selecting) selectPanel()
+            else if (row.body.isNotEmpty()) CompositionLocalProvider(LocalBlockPress provides pressBlock) {
+                MarkdownText(streamTail(row), ctx.model, ctx.onCitation)
+            }
             delivery?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = VerdeColors.Subtle) }
             ReactionChips(row)
         }
-        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            LiveOverMenu()
-            ReactionPickerRow(row) { menu = false }
-            DropdownMenuItem(text = { Text("Copy message") }, onClick = { menu = false; clipboard.setText(AnnotatedString(row.body)) })
-        }
+        actions()
     }
 }
 

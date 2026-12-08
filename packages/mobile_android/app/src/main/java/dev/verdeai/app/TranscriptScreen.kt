@@ -627,6 +627,9 @@ internal val LocalNewestFocus = staticCompositionLocalOf<androidx.compose.ui.foc
 internal fun MessageRow(row: ChatRow, ctx: TranscriptContext) {
     @Suppress("DEPRECATION") val clipboard = LocalClipboardManager.current
     var menu by remember { mutableStateOf(false) }
+    // The block a long-press landed on (Reply to just that block); cleared when the menu closes.
+    var block by remember { mutableStateOf<BlockQuote?>(null) }
+    val pressBlock: (BlockQuote) -> Unit = remember { { block = it; menu = true } }
     var selecting by remember { mutableStateOf(false) }
     // A6-2: closing a menu or the Select text dialog returns focus here, not to the header's Back.
     val rowFocus = remember { androidx.compose.ui.focus.FocusRequester() }
@@ -643,6 +646,7 @@ internal fun MessageRow(row: ChatRow, ctx: TranscriptContext) {
     // A7-4: Tab goes from the card to its own controls (Copy code, links) before the next row, and
     // the card's focus stop has a name.
     val who = authorLabel(author, row.author.ifEmpty { "Assistant" })
+    val replyAuthor = who.removeSuffix(" \u00b7 steered")
     Box(Modifier.fillMaxWidth().then(rememberGroupTab(expanded = true)), contentAlignment = if (mine) Alignment.CenterEnd else Alignment.CenterStart) {
         Column(
             Modifier.fillMaxWidth()
@@ -653,7 +657,8 @@ internal fun MessageRow(row: ChatRow, ctx: TranscriptContext) {
                 .focusRequester(rowFocus)
                 .semantics { contentDescription = "$who message" }
                 .focusable()
-                .longPressMenu("Message actions") { menu = true }
+                // While selecting text, a held press belongs to the selection, not the menu.
+                .longPressMenu("Message actions") { if (!selecting) menu = true }
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
@@ -674,28 +679,31 @@ internal fun MessageRow(row: ChatRow, ctx: TranscriptContext) {
             }
             if (row.attachments.isNotEmpty()) AttachmentStrip(row, ctx)
             if (mine && row.delivery == "failed") FailedSend(row, ctx.model)
-            if (body.isNotEmpty()) {
+            if (body.isNotEmpty() && selecting) {
+                val text = renderedPlainText(body, ctx.model)
+                val reply = if (replyable(row, text, ctx.model.latestComposer()?.can_reply == true))
+                    { quote: String -> selecting = false; ctx.model.composer.setReply(replyMessageId(row), quote, replyAuthor) } else null
+                SelectTextPanel(text, reply) {
+                    selecting = false
+                    refocus++
+                }
+            } else if (body.isNotEmpty()) {
                 // A2-11: prompts and replies share the core's markdown AST (desktop
                 // transcriptBodyUsesMarkdown), so `code` and **bold** in a prompt render. It is safe
                 // by construction: only http(s)/mailto links are tappable and remote images never load.
-                MarkdownText(streamTail(row.copy(body = body)), ctx.model, ctx.onCitation)
+                CompositionLocalProvider(LocalBlockPress provides pressBlock) {
+                    MarkdownText(streamTail(row.copy(body = body)), ctx.model, ctx.onCitation)
+                }
             }
             ReactionChips(row)
         }
-        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false; block = null }) {
             LiveOverMenu()
-            ReactionPickerRow(row) { menu = false }
-            // Reply sits beside React: quotes this message in the composer's chip.
-            if (replyable(row, body, ctx.model.latestComposer()?.can_reply == true)) {
-                DropdownMenuItem(text = { Text("Reply") }, modifier = Modifier.testTag(MESSAGE_REPLY),
-                    onClick = { menu = false; ctx.model.composer.setReply(replyMessageId(row), body, who.removeSuffix(" \u00b7 steered")) })
-            }
-            DropdownMenuItem(text = { Text("Copy message") }, onClick = { menu = false; clipboard.setText(AnnotatedString(body)) })
-            DropdownMenuItem(text = { Text("Select text") }, onClick = { menu = false; selecting = true })
-        }
-        if (selecting) SelectTextDialog({ MarkdownText(body, ctx.model, ctx.onCitation) }) {
-            selecting = false
-            refocus++
+            ReactionPickerRow(row) { menu = false; block = null }
+            // Reply sits beside React: quotes this message's visible text (or the long-pressed block) in the composer's chip.
+            ReplyMenuItems(row, renderedPlainText(body, ctx.model), replyAuthor, block, ctx.model) { menu = false; block = null }
+            DropdownMenuItem(text = { Text("Copy message") }, onClick = { menu = false; block = null; clipboard.setText(AnnotatedString(body)) })
+            DropdownMenuItem(text = { Text("Select text") }, onClick = { menu = false; block = null; selecting = true })
         }
         LaunchedEffect(refocus) {
             if (refocus == 0) return@LaunchedEffect
@@ -936,19 +944,6 @@ internal fun StopBar(model: TranscriptModel, state: TranscriptState) {
                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)) { Text("Stop") }
         }
     }
-}
-
-/** The whole message, rendered (A2-7: no markdown marks) and selectable, for copying part of it. */
-@Composable
-private fun SelectTextDialog(content: @Composable () -> Unit, onDismiss: () -> Unit) {
-    AlertDialog(onDismissRequest = onDismiss,
-        title = { LiveOverModal(); Text("Select text") },
-        text = {
-            Box(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
-                androidx.compose.foundation.text.selection.SelectionContainer { content() }
-            }
-        },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } })
 }
 
 /** S19: a message that didn't send says why and offers Retry and Remove (48dp each) on its own row. */
