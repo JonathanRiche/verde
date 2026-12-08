@@ -63,6 +63,12 @@ final class ChatCore: HostCore {
         new_chat: ManageNewChat(selection: ChatSelection(), catalogs: ChatCatalogs()),
         can_manage_workspaces: true, can_create_threads: true)
     var rejectDraft = false
+    /// Reply (`chat.reply_to.v1`): the composer projection's `can_reply` and pending `reply`
+    /// (`composer_reply` saves or clears it); set them before launch.
+    var canReply = false
+    var reply: ChatReply?
+    /// Rows appended to the recorded thread (e.g. a sent message with `reply_to`).
+    var extraRows: [ChatRow] = []
     var holdSelection = false
     var rejectSelection = false
     private var heldSelection: EventComposerSelect?
@@ -90,6 +96,8 @@ final class ChatCore: HostCore {
     /// Runs under the core lock for `approval_decide` (defaults to a pending receipt + projection).
     var onDecide: ((ChatCore, String) -> Void)? { get { locked { _onDecide } } set { locked { _onDecide = newValue } } }
     var operations: [String: CoreOperation] { locked { _operations } }
+    /// The host's runtime ID (what a quote's `reply_to.host_id` names); nil by default.
+    var runtimeID: String? { get { locked { row.runtime_id } } set { locked { row.runtime_id = newValue } } }
     /// Only call from `onDecide` (already under the lock).
     func setOperation(_ id: String, _ state: String, _ error: LocalError? = nil) {
         if _operations[id] == nil { order.append(id) }
@@ -183,6 +191,12 @@ final class ChatCore: HostCore {
             view.draft = ChatDraft(revision: e.intent_id, text: e.text, attachments: e.attachments.map { ChatAttachment(local_id: $0.local_id, name: $0.name, mime: $0.mime, byte_size: $0.byte_size) }, persisted: true)
             draftView = view
             setOperation(e.intent_id, "succeeded")
+        case .composer_reply(let e):
+            var view = try draftView ?? JSONDecoder().decode(ComposerQuery.self, from: SharedFixtures.data("d06", "composer-idle.json")).data!
+            if !canReply { setOperation(e.intent_id, "failed", LocalError(code: "unsupported", message: "Replies aren't available.")); break }
+            reply = e.message_id.isEmpty ? nil : ChatReply(message_id: e.message_id, quote: e.quote, author: e.author)
+            draftView = view
+            setOperation(e.intent_id, "succeeded")
         case .send(let e):
             if e.draft_revision == draftView?.draft.revision {
                 draftView?.draft.text = ""
@@ -218,10 +232,23 @@ final class ChatCore: HostCore {
         case "home": return try encoded(K09.homeLive)
         case "workspaces": return try encoded(K09.workspacesLive)
         default:
-            if selector.hasPrefix("thread:") { return _ensured ? SharedFixtures.data(directory, "\(_thread).json") : Self.notFound }
+            if selector.hasPrefix("thread:") {
+                guard _ensured else { return Self.notFound }
+                let recorded = SharedFixtures.data(directory, "\(_thread).json")
+                guard !extraRows.isEmpty, var thread = try JSONDecoder().decode(ThreadQuery.self, from: recorded).data else { return recorded }
+                thread.rows += extraRows
+                return try encoded(ThreadQuery(api_version: 1, revision: String(sequence), data: thread, error: nil))
+            }
             if selector.hasPrefix("composer:") {
-                if let draftView { return try encoded(ComposerQuery(api_version: 1, revision: String(sequence), data: draftView, error: nil)) }
-                return _ensured && directory == "d06" ? SharedFixtures.data("d06", "\(_composer).json") : Self.notFound
+                if var view = draftView {
+                    view.can_reply = canReply; view.reply = reply
+                    return try encoded(ComposerQuery(api_version: 1, revision: String(sequence), data: view, error: nil))
+                }
+                guard _ensured && directory == "d06" else { return Self.notFound }
+                let recorded = SharedFixtures.data("d06", "\(_composer).json")
+                guard canReply, var view = try JSONDecoder().decode(ComposerQuery.self, from: recorded).data else { return recorded }
+                view.can_reply = true; view.reply = reply
+                return try encoded(ComposerQuery(api_version: 1, revision: String(sequence), data: view, error: nil))
             }
             if selector.hasPrefix("{") { return utility(selector) }
             return Self.notFound

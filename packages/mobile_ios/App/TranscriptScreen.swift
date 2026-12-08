@@ -398,6 +398,15 @@ private struct TranscriptList: View {
     var body: some View {
         ScrollViewReader { proxy in
             GeometryReader { outer in list(proxy: proxy, outer: outer) }
+                // Reply: a quote's source message, scrolled into the middle.
+                .onChange(of: model.revealRequest) { _, request in
+                    guard let request else { return }
+                    follow = false
+                    withAnimation(reducedMotion || AppearanceSettings.shared.reducedMotion ? nil : .default) {
+                        proxy.scrollTo(request.itemID, anchor: .center)
+                    }
+                    model.revealHandled()
+                }
         }
         .onChange(of: position) { _, value in scrollMemory?.position = value }
         .onChange(of: follow) { _, value in scrollMemory?.follow = value }
@@ -848,6 +857,8 @@ private struct MessageRow: View {
     let row: ChatRow
     let model: TranscriptModel
     @Environment(\.compactChat) private var compact
+    /// The companion's name in its own chat (the quoted author of its replies).
+    @Environment(\.companionSpeaker) private var speaker
     /// R6: the roster, for a companion sender's avatar and current name.
     @Environment(\.companionLauncher) private var companionLauncher
     @State private var selecting = false
@@ -904,6 +915,9 @@ private struct MessageRow: View {
                         Text(label) .font(VerdeTheme.ui(10)).foregroundStyle(row.delivery == "failed" ? VerdeTheme.danger : Color.secondary)
                     }
                 }
+                if let reply = row.reply_to {
+                    ReplyQuoteBlock(reply: reply, device: replyDevice(reply, model: model)) { model.reveal(messageID: reply.message_id) }
+                }
                 if !row.attachments.isEmpty {
                     AttachmentStrip(browse: model.browse, workspaceID: model.workspaceID, threadID: model.threadID, row: row, longest: 160)
                 }
@@ -921,11 +935,36 @@ private struct MessageRow: View {
             .overlay {
                 if agentStyled { RoundedRectangle(cornerRadius: 12).stroke(VerdeTheme.accent.opacity(0.5)) }
             }
-            .contextMenu { MessageMenu(text: shown, model: model, selecting: $selecting, row: row) }
+            .contextMenu { MessageMenu(text: shown, model: model, selecting: $selecting, row: row, replyAuthor: replyAuthor(who)) }
         }
         .accessibilityIdentifier("message-row")
-        .accessibleSheet(isPresented: $selecting) { SelectTextSheet(text: renderedPlainText(shown, model: model)) }
+        .accessibleSheet(isPresented: $selecting) {
+            SelectTextSheet(text: renderedPlainText(shown, model: model), reply: replyHandler(row, text: shown, author: replyAuthor(who), model: model))
+        }
     }
+
+    /// Who a reply to this message quotes: the companion, the agent, you, or the assistant's name.
+    private func replyAuthor(_ who: RowAttribution) -> String {
+        switch who.speaker {
+        case .companion(_, let name): return name
+        case .agent: return "Agent"
+        case .you: return "You"
+        case .assistant: return row.author.isEmpty ? (speaker ?? "Assistant") : row.author
+        }
+    }
+}
+
+/// The device a quote came from, when it isn't this chat's own.
+@MainActor private func replyDevice(_ reply: ChatReplyTo, model: TranscriptModel) -> String? {
+    let browse = model.browse
+    return replyQuoteDevice(reply.host_id, ownRuntimeID: browse.state.host?.runtime_id,
+                            devices: browse.hosts.rows.map { (runtimeID: $0.view?.runtime_id, label: $0.saved.label) })
+}
+
+/// Select text's Reply: quotes the selected passage of this message (nil hides Reply).
+@MainActor private func replyHandler(_ row: ChatRow, text: String, author: String, model: TranscriptModel) -> ((String) -> Void)? {
+    guard replyable(row, text: text, canReply: model.input.canReply) else { return nil }
+    return { quote in model.input.setReply(messageID: reactionMessageID(row), quote: quote, author: author) }
 }
 
 /// A message that didn't send (S19): why, then Retry (sends the kept draft again) and Remove.
@@ -963,9 +1002,17 @@ private struct MessageMenu: View {
     @Binding var selecting: Bool
     /// R8: the message to react to (long-press picker).
     var row: ChatRow? = nil
+    /// Reply: the quoted author; nil hides Reply.
+    var replyAuthor: String? = nil
 
     var body: some View {
         if let row { ReactionMenu(row: row, model: model) }
+        if let row, let replyAuthor, replyable(row, text: text, canReply: model.input.canReply) {
+            // The whole message; Select text quotes part of it.
+            Button {
+                model.input.setReply(messageID: reactionMessageID(row), quote: renderedPlainText(text, model: model), author: replyAuthor)
+            } label: { Label("Reply", systemImage: "arrowshape.turn.up.left") }
+        }
         Button { UIPasteboard.general.string = renderedPlainText(text, model: model) } label: { Label("Copy text", systemImage: "doc.on.doc") }
         Button { UIPasteboard.general.string = text } label: { Label("Copy as Markdown", systemImage: "chevron.left.forwardslash.chevron.right") }
         Button { selecting = true } label: { Label("Select text", systemImage: "selection.pin.in.out") }
@@ -1040,11 +1087,37 @@ private struct CompactMessageRow: View {
     @Environment(\.companionSpeaker) private var speaker
     @State private var selecting = false
 
+    /// Who a reply to this message quotes.
+    private var author: String { mine ? "You" : speaker ?? (row.author.isEmpty ? "Assistant" : row.author) }
+
+    /// "You: …" / "<speaker>: …", with the quote (when this replies to a passage) read first.
+    private var spoken: String {
+        let who: String = mine ? "You: " : (speaker ?? (row.author.isEmpty ? "Reply" : row.author)) + ": "
+        let quote: String = row.reply_to.map { replyChipTitle($0.author) + ", " + $0.quote + ". " } ?? ""
+        return who + quote + shown
+    }
+
+    @ViewBuilder private var quote: some View {
+        if let reply = row.reply_to {
+            ReplyQuoteBlock(reply: reply, device: replyDevice(reply, model: model)) { model.reveal(messageID: reply.message_id) }
+                .frame(maxWidth: 320)
+        }
+    }
+
+    private var selectSheet: SelectTextSheet {
+        SelectTextSheet(text: renderedPlainText(shown, model: model), reply: replyHandler(row, text: shown, author: author, model: model))
+    }
+
+    private func showQuoted() {
+        if let reply = row.reply_to { _ = model.reveal(messageID: reply.message_id) }
+    }
+
     var body: some View {
         let delivery = deliveryLabel(row.delivery)
         HStack(alignment: .bottom, spacing: 0) {
             if mine { Spacer(minLength: 56) }
             VStack(alignment: mine ? .trailing : .leading, spacing: 2) {
+                quote
                 if !row.attachments.isEmpty {
                     AttachmentStrip(browse: model.browse, workspaceID: model.workspaceID, threadID: model.threadID, row: row,
                                     longest: 120, alignment: mine ? .trailing : .leading)
@@ -1067,12 +1140,13 @@ private struct CompactMessageRow: View {
                 ReactionChips(row: row, model: model, alignment: mine ? .trailing : .leading)
             }
             .frame(maxWidth: mine ? nil : .infinity, alignment: mine ? .trailing : .leading)
-            .contextMenu { MessageMenu(text: shown, model: model, selecting: $selecting, row: row) }
-            .accessibleSheet(isPresented: $selecting) { SelectTextSheet(text: renderedPlainText(shown, model: model)) }
+            .contextMenu { MessageMenu(text: shown, model: model, selecting: $selecting, row: row, replyAuthor: author) }
+            .accessibleSheet(isPresented: $selecting) { selectSheet }
             if !mine { Spacer(minLength: 32) }
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel((mine ? "You: " : (speaker ?? (row.author.isEmpty ? "Reply" : row.author)) + ": ") + shown)
+        .accessibilityLabel(spoken)
+        .accessibilityAction(named: "Show quoted message", showQuoted)
         .accessibilityIdentifier("message-row")
     }
 }

@@ -527,6 +527,10 @@ struct ChatComposer: View {
                 }
                 .frame(height: 48)
             }
+            // Reply: the quoted passage, from the core's composer projection (survives resize and restart).
+            if let reply = model.reply {
+                ReplyChip(reply: reply, show: { model.chat.reveal(messageID: reply.message_id) }, cancel: { model.cancelReply() })
+            }
     }
 
     private var fullBody: some View {
