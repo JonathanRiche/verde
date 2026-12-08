@@ -29,8 +29,9 @@ pub const Request = struct {
     reply: []const u8 = "",
     error_code: ?[]const u8 = null,
     rpc_id: ?u64 = null,
-    phase: enum { settings, start, tail, cancel, done } = .settings,
+    phase: enum { settings, start, tail, reply, cancel, done } = .settings,
     after_seq: u64 = 0,
+    reply_cursor: ?[]const u8 = null,
     retry_at: i64 = 0,
     deadline: i64 = 0,
 };
@@ -81,6 +82,15 @@ fn tail(tx: *h.Transaction, item: *Request) E!void {
     item.phase = .tail;
     item.rpc_id = try rpc.request(tx, "chat.turn.tail", .{ .turn_id = item.turn_id, .after_seq = item.after_seq, .wait_ms = @min(@as(u32, 25000), tx.state.rpc.limits.max_parked_wait_ms), .max_bytes = tx.state.rpc.limits.max_response_bytes }, .{ .mutation = false, .intent_id = PREFIX, .parked_wait_ms = @min(@as(u32, 25000), tx.state.rpc.limits.max_parked_wait_ms), .timeout_ms = 30000 });
 }
+fn readReply(tx: *h.Transaction, item: *Request) E!void {
+    item.rpc_id = try rpc.request(tx, "chat.message.list", .{
+        .workspace_id = item.workspace_id,
+        .local_thread_id = item.thread_id,
+        .direction = "backward",
+        .limit = @min(@as(u32, 200), tx.state.rpc.limits.max_page_items),
+        .cursor = item.reply_cursor,
+    }, .{ .mutation = false, .intent_id = PREFIX });
+}
 pub fn pump(tx: *h.Transaction) E!void {
     const count = tx.state.rpc.results.len;
     for (0..count) |_| {
@@ -95,13 +105,13 @@ pub fn pump(tx: *h.Transaction) E!void {
             tx.changed = true;
             if (result.@"error") |err| {
                 const code = err.rpc_code orelse err.code;
-                if (item.phase == .tail and (err.retryable or eq(code, "not_found") or eq(code, "resource_not_found"))) {
+                if ((item.phase == .tail or item.phase == .reply) and (err.retryable or eq(code, "not_found") or eq(code, "resource_not_found"))) {
                     item.retry_at = (tx.state.now_ms orelse 0) + 1000;
                     try tx.setTimer("voice_request_retry", 1000);
                 } else {
                     item.error_code = code;
                     item.status = if (eq(err.delivery orelse "", "uncertain")) "uncertain" else "failed";
-                    const was_tail = item.phase == .tail;
+                    const was_tail = item.phase == .tail or item.phase == .reply;
                     item.phase = .done;
                     if (!was_tail) receipt(tx, item.intent_id, item.status, code);
                 }
@@ -153,7 +163,6 @@ pub fn pump(tx: *h.Transaction) E!void {
                 },
                 .tail => {
                     const status = p.s(value, "status");
-                    item.status = status;
                     for (p.rows(p.get(value, "events"))) |e| item.after_seq = @max(item.after_seq, p.uint(p.get(e, "seq")) orelse 0);
                     if (p.yes(p.get(value, "has_more_events"))) {
                         try tail(tx, item);
@@ -161,11 +170,49 @@ pub fn pump(tx: *h.Transaction) E!void {
                     }
                     if (eq(status, "completed") or eq(status, "failed") or eq(status, "aborted") or eq(status, "interrupted")) {
                         item.reply = p.s(value, "result_reply_text");
+                        if (eq(status, "completed") and item.reply.len == 0) {
+                            // Older daemons' durable tail advertises completion without the answer.
+                            // Recover by exact turn id, never from the chat's latest assistant message.
+                            item.status = "running";
+                            item.phase = .reply;
+                            try readReply(tx, item);
+                            break;
+                        }
+                        item.status = status;
                         item.error_code = if (eq(status, "completed")) null else status;
                         item.phase = .done;
                     } else {
+                        item.status = status;
                         item.retry_at = (tx.state.now_ms orelse 0) + 200;
                         try tx.setTimer("voice_request_retry", 200);
+                    }
+                },
+                .reply => {
+                    const prefix = try std.fmt.allocPrint(tx.allocator(), "turn:{s}:msg:", .{item.turn_id});
+                    var answer: []const u8 = "";
+                    var newest: u64 = 0;
+                    for (p.rows(p.get(value, "messages"))) |message| {
+                        if (!eq(p.s(message, "role"), "assistant") or !std.mem.startsWith(u8, p.s(message, "message_id"), prefix)) continue;
+                        const order = p.uint(p.get(message, "sort_index")) orelse 0;
+                        if (answer.len == 0 or order >= newest) {
+                            answer = p.s(message, "body");
+                            newest = order;
+                        }
+                    }
+                    if (answer.len > 0) {
+                        item.reply = answer;
+                        item.status = "completed";
+                        item.phase = .done;
+                    } else {
+                        const cursor = p.s(value, "next_cursor");
+                        if (cursor.len > 0 and !eq(cursor, item.reply_cursor orelse "")) {
+                            item.reply_cursor = cursor;
+                            try readReply(tx, item);
+                        } else {
+                            item.status = "failed";
+                            item.error_code = "reply_unavailable";
+                            item.phase = .done;
+                        }
                     }
                 },
                 .cancel => {
@@ -186,7 +233,7 @@ pub fn observe(tx: *h.Transaction) E!void {
     if (tx.state.rpc.phase != .ready or !tx.state.network_available or tx.state.lifecycle != .foreground) return;
     for (@constCast(tx.state.voice.requests)) |*item| {
         if (item.phase != .done and item.deadline <= (tx.state.now_ms orelse 0)) {
-            const was_tail = item.phase == .tail;
+            const was_tail = item.phase == .tail or item.phase == .reply;
             item.status = "uncertain";
             item.error_code = "timeout";
             item.phase = .done;
@@ -194,7 +241,10 @@ pub fn observe(tx: *h.Transaction) E!void {
             if (!was_tail) receipt(tx, item.intent_id, "uncertain", "timeout");
             tx.changed = true;
         }
-        if (item.phase == .tail and item.rpc_id == null and item.retry_at <= (tx.state.now_ms orelse 0)) try tail(tx, item);
+        if (item.rpc_id == null and item.retry_at <= (tx.state.now_ms orelse 0)) {
+            if (item.phase == .tail) try tail(tx, item);
+            if (item.phase == .reply) try readReply(tx, item);
+        }
         if (item.phase == .cancel and item.rpc_id == null) {
             var starting = false;
             for (tx.state.voice.requests) |prior| if (eq(prior.turn_id, item.turn_id) and prior.phase == .start) {

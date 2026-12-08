@@ -241,6 +241,7 @@ test "voice tails paginate and retry queued turns without retracting acceptance"
     _ = try f.event("foreground", .{});
     _ = try f.reply("chat.turn.tail", "{\"status\":\"completed\",\"events\":[{\"seq\":5}],\"has_more_events\":true}");
     try expect(p.uint(p.get(try f.params("chat.turn.tail"), "after_seq")) == 5);
+    try expect(!h.eq(p.s(p.rows(p.get(try f.view(), "requests"))[0], "status"), "completed"));
     _ = try f.reply("chat.turn.tail", "{\"status\":\"completed\",\"result_reply_text\":\"full answer\"}");
     try eql("full answer", p.s(p.rows(p.get(try f.view(), "requests"))[0], "reply"));
 }
@@ -284,4 +285,45 @@ test "voice never replays an uncertain start" {
     f.now += 1000;
     _ = try f.event("foreground", .{});
     try expect(f.pending("chat.turn.start") == 0);
+}
+
+test "voice handoff recovers durable findings once by exact turn through delayed and duplicate pages" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    const id = try f.intent("voice_request_submit", .{ .workspace_id = "ws", .thread_id = "moss", .prompt = "what shipped" });
+    const turn = try acceptVoice(&f, false);
+    _ = try f.reply("chat.turn.tail", "{\"status\":\"completed\",\"result_reply_text\":null,\"has_more_events\":false}");
+    var rows = p.rows(p.get(try f.view(), "requests"));
+    try eql("running", p.s(rows[0], "status"));
+    try eql("", p.s(rows[0], "reply"));
+    const read = try f.params("chat.message.list");
+    try eql("ws", p.s(read, "workspace_id"));
+    try eql("moss", p.s(read, "local_thread_id"));
+    _ = try f.reply("chat.message.list", "{\"messages\":[{\"message_id\":\"turn:other:msg:9\",\"role\":\"assistant\",\"body\":\"Wrong newer turn\",\"sort_index\":99}],\"next_cursor\":\"older\"}");
+    try eql("older", p.s(try f.params("chat.message.list"), "cursor"));
+    const page = try f.find("chat.message.list");
+    const response = try h.encode(f.a(), .{ .jsonrpc = "2.0", .id = page.id, .result = .{ .messages = .{
+        .{ .message_id = try std.fmt.allocPrint(f.a(), "turn:{s}:msg:1", .{turn}), .role = "assistant", .body = "Checking now", .sort_index = 2 },
+        .{ .message_id = try std.fmt.allocPrint(f.a(), "turn:{s}:msg:4", .{turn}), .role = "assistant", .body = "The companion redesign shipped. The broader redesign is deferred.", .sort_index = 5 },
+    } } });
+    _ = try f.respond(page, response);
+    rows = p.rows(p.get(try f.view(), "requests"));
+    try eql("completed", p.s(rows[0], "status"));
+    try eql("The companion redesign shipped. The broader redesign is deferred.", p.s(rows[0], "reply"));
+    _ = try f.respond(page, response); // Replayed HTTP completion must not create another handoff or reply.
+    try expect(p.rows(p.get(try f.view(), "requests")).len == 1);
+    try expect(f.pending("chat.turn.start") == 0 and f.pending("chat.message.list") == 0);
+    try eql("succeeded", (try f.receipt(id)).state);
+    _ = try f.intent("voice_request_submit", .{ .workspace_id = "ws", .thread_id = "moss", .prompt = "what shipped" });
+    const followup = try acceptVoice(&f, false);
+    try expect(!h.eq(turn, followup)); // A genuine new user request with the same words still runs.
+    _ = try f.reply("chat.turn.tail", "{\"status\":\"completed\",\"result_reply_text\":\"A new follow-up answer\"}");
+    try eql("A new follow-up answer", p.s(p.rows(p.get(try f.view(), "requests"))[1], "reply"));
+    _ = try f.intent("voice_request_submit", .{ .workspace_id = "ws", .thread_id = "moss", .prompt = "unrecoverable answer" });
+    _ = try acceptVoice(&f, false);
+    _ = try f.reply("chat.turn.tail", "{\"status\":\"completed\",\"result_reply_text\":null}");
+    _ = try f.reply("chat.message.list", "{\"messages\":[]}");
+    const missing = p.rows(p.get(try f.view(), "requests"))[2];
+    try eql("failed", p.s(missing, "status"));
+    try eql("reply_unavailable", p.s(missing, "error_code"));
 }

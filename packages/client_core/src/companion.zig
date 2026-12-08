@@ -107,8 +107,16 @@ pub const Created = struct {
     intent_id: []const u8,
     companion_id: []const u8,
 };
+/// The remote runtime owning a linked chat.
+pub const LinkHost = struct {
+    runtime_id: []const u8 = "",
+    label: []const u8 = "",
+};
+
 /// One delegated chat of the companion thread; `workspace_id` is the child's.
 pub const Link = struct {
+    host: ?LinkHost = null,
+    turn_id: ?[]const u8 = null,
     link_id: []const u8 = "",
     workspace_id: []const u8 = "",
     parent_workspace_id: []const u8 = "",
@@ -282,7 +290,7 @@ pub const Update = struct {
     speed: ?[]const u8 = null,
 };
 const Id = struct { id: []const u8 };
-const Crewing = struct { workspace_id: []const u8, thread_id: []const u8 };
+const Crewing = struct { workspace_id: []const u8, thread_id: []const u8, fresh: bool = false };
 const BrainSwitchRequest = struct { companion_id: ?[]const u8 = null, provider: []const u8, model: []const u8, effort: ?[]const u8 = null, speed: ?[]const u8 = null, brief: ?bool = null };
 const TranscriptSave = struct { workspace_id: []const u8, thread_id: []const u8, session_id: []const u8, messages: []const TranscriptMessage };
 
@@ -350,7 +358,7 @@ pub fn receiptFields(context: []const u8) ?[]const u8 {
     if (rules.receiptFields(context)) |fields| return fields;
     if (changes.receiptFields(context)) |fields| return fields;
     if (eq(context, "companion_delete") or eq(context, "companion_set_active") or eq(context, "companion_new_conversation")) return "id";
-    if (eq(context, "companion_crew_refresh")) return "workspace_id thread_id";
+    if (eq(context, "companion_crew_refresh")) return "workspace_id thread_id fresh";
     if (eq(context, "companion_brain_switch")) return "companion_id provider model effort speed brief";
     if (eq(context, "companion_transcript_save")) return "workspace_id thread_id session_id messages";
     if (eq(context, "messages")) return "key role author body created_at_ms";
@@ -834,12 +842,23 @@ fn crewRefresh(tx: *h.Transaction, id: []const u8, event: V) E!void {
         s.crew_id = null;
         if (s.crew_intent.len > 0) receipt(tx, s.crew_intent, "succeeded", null);
         s.crew_intent = "";
-    } else if (s.crew_id != null) return receipt(tx, id, "succeeded", null);
+    } else if (s.crew_id != null) {
+        if (!r.fresh) return receipt(tx, id, "succeeded", null);
+        // Voice needs a read issued after this call, not a foreground poll already in flight.
+        // Its eventual result is ignored by RPC id; reads have no external side effects.
+        if (s.crew_intent.len > 0) receipt(tx, s.crew_intent, "succeeded", null);
+    }
     s.view.crew.loading = true;
     s.crew_intent = id;
     s.crew_id = try rpc.request(tx, "chat.links.list", .{ .workspace_id = r.workspace_id, .parent_thread_id = r.thread_id }, read);
     tx.changed = true;
     receipt(tx, id, "pending", null);
+}
+
+fn invalidCrew(tx: *h.Transaction, id: []const u8) E!void {
+    // Preserve the last view for UI continuity, but never certify an incomplete read as fresh.
+    tx.state.companion.view.crew.@"error" = failure("invalid_response", "The host didn't return a complete crew status.");
+    receipt(tx, id, "failed", tx.state.companion.view.crew.@"error");
 }
 
 fn crewListed(tx: *h.Transaction, result: rpc.Result) E!void {
@@ -854,10 +873,11 @@ fn crewListed(tx: *h.Transaction, result: rpc.Result) E!void {
     }
     const a = tx.allocator();
     var links: []const Link = &.{};
-    for (p.rows(p.get(result.value orelse .null, "links"))) |row| {
-        if (links.len >= MAX_LINKS) break;
-        const link = std.json.parseFromValueLeaky(Link, a, row, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch continue;
-        if (link.local_thread_id.len == 0 or link.workspace_id.len == 0) continue;
+    const wire_links = p.get(result.value orelse .null, "links");
+    if (wire_links != .array or wire_links.array.items.len > MAX_LINKS) return invalidCrew(tx, id);
+    for (wire_links.array.items) |row| {
+        const link = std.json.parseFromValueLeaky(Link, a, row, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return invalidCrew(tx, id);
+        if (link.local_thread_id.len == 0 or link.workspace_id.len == 0 or p.s(row, "status").len == 0) return invalidCrew(tx, id);
         try add(Link, a, &links, link);
     }
     s.view.crew.links = links;

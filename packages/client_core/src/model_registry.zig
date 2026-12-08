@@ -187,6 +187,7 @@ pub const types = .{
     .{ "CompanionEntry", companion.Companion },
     .{ "CompanionBrainSwitch", companion.BrainSwitch },
     .{ "CompanionCreated", companion.Created },
+    .{ "CompanionLinkHost", companion.LinkHost },
     .{ "CompanionLink", companion.Link },
     .{ "CompanionCrew", companion.Crew },
     .{ "CompanionView", companion.View },

@@ -1947,6 +1947,7 @@ data class EventCompanionCrewRefresh(
     val `intent_id`: String,
     val `workspace_id`: String,
     val `thread_id`: String,
+    val `fresh`: Boolean = false,
 ) : Event()
 
 @Serializable
@@ -3385,7 +3386,15 @@ data class CompanionCreated(
 )
 
 @Serializable
+data class CompanionLinkHost(
+    val `runtime_id`: String = "",
+    val `label`: String = "",
+)
+
+@Serializable
 data class CompanionLink(
+    val `host`: CompanionLinkHost? = null,
+    val `turn_id`: String? = null,
     val `link_id`: String = "",
     val `workspace_id`: String = "",
     val `parent_workspace_id`: String = "",

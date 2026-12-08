@@ -976,3 +976,33 @@ test "revocation clears cached companions immediately and reconnect re-syncs loa
     try expect(!p.yes(p.get(view, "loaded")));
     try expect((try f.companions()).len == 0);
 }
+
+test "voice status crew refresh preserves turn and remote host identity across failed to running" {
+    var f = try Fixture.init(all_scopes);
+    defer f.deinit();
+    try loadedR2(&f);
+    _ = try f.intent("companion_crew_refresh", .{ .workspace_id = "verde-companions", .thread_id = "ta" });
+    _ = try f.reply("chat.links.list", "{\"links\":[{\"workspace_id\":\"ws\",\"local_thread_id\":\"t\",\"status\":\"failed\",\"turn_id\":\"old\"}]}");
+    const first = p.rows(p.get(p.get(try f.view(), "crew"), "links"));
+    try eql("failed", p.s(first[0], "status"));
+    _ = try f.intent("companion_crew_refresh", .{ .workspace_id = "verde-companions", .thread_id = "ta" });
+    _ = try f.reply("chat.links.list", "{\"links\":[{\"workspace_id\":\"ws\",\"local_thread_id\":\"t\",\"status\":\"running\",\"turn_id\":\"new\"},{\"workspace_id\":\"ws\",\"local_thread_id\":\"t\",\"status\":\"failed\",\"host\":{\"runtime_id\":\"remote\",\"label\":\"Other host\"}}]}");
+    const next = p.rows(p.get(p.get(try f.view(), "crew"), "links"));
+    try eql("running", p.s(next[0], "status"));
+    try eql("new", p.s(next[0], "turn_id"));
+    try eql("failed", p.s(next[1], "status"));
+    try eql("remote", p.s(p.get(next[1], "host"), "runtime_id"));
+    _ = try f.intent("companion_crew_refresh", .{ .workspace_id = "verde-companions", .thread_id = "ta" });
+    const earlier = try f.find("chat.links.list");
+    const voice = try f.intent("companion_crew_refresh", .{ .workspace_id = "verde-companions", .thread_id = "ta", .fresh = true });
+    try expect(f.pending("chat.links.list") == 2);
+    _ = try f.respond(earlier, try std.fmt.allocPrint(f.a(), "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"links\":[]}}}}", .{earlier.id}));
+    try expect(p.get(p.get(try f.view(), "crew"), "loading").bool);
+    _ = try f.reply("chat.links.list", "{\"links\":[{\"workspace_id\":\"ws\",\"local_thread_id\":\"t\",\"status\":\"running\",\"turn_id\":\"newest\"}]}");
+    try eql("succeeded", (try f.receipt(voice)).state);
+    try eql("newest", p.s(p.rows(p.get(p.get(try f.view(), "crew"), "links"))[0], "turn_id"));
+    const missing = try f.intent("companion_crew_refresh", .{ .workspace_id = "verde-companions", .thread_id = "ta" });
+    _ = try f.reply("chat.links.list", "{}");
+    try eql("failed", (try f.receipt(missing)).state);
+    try eql("invalid_response", p.s(p.get(p.get(try f.view(), "crew"), "error"), "code"));
+}

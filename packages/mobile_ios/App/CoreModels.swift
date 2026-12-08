@@ -8087,6 +8087,7 @@ struct EventCompanionCrewRefresh: Codable {
     var `intent_id`: String
     var `workspace_id`: String
     var `thread_id`: String
+    var `fresh`: Bool = false
 }
 
 extension EventCompanionCrewRefresh {
@@ -8097,6 +8098,7 @@ extension EventCompanionCrewRefresh {
         case `intent_id`
         case `workspace_id`
         case `thread_id`
+        case `fresh`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -8108,6 +8110,9 @@ extension EventCompanionCrewRefresh {
         self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
         self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
         self.`thread_id` = try c.decode(String.self, forKey: .`thread_id`)
+        if !c.contains(.`fresh`) { self.`fresh` = false } else {
+        self.`fresh` = try c.decode(Bool.self, forKey: .`fresh`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -8117,6 +8122,7 @@ extension EventCompanionCrewRefresh {
         try c.encode(self.`intent_id`, forKey: .`intent_id`)
         try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
         try c.encode(self.`thread_id`, forKey: .`thread_id`)
+        try c.encode(self.`fresh`, forKey: .`fresh`)
         var tag = encoder.container(keyedBy: ModelDiscriminator.self)
         try tag.encode("companion_crew_refresh", forKey: .type)
     }
@@ -13911,7 +13917,35 @@ extension CompanionCreated {
     }
 }
 
+struct CompanionLinkHost: Codable {
+    var `runtime_id`: String = ""
+    var `label`: String = ""
+}
+
+extension CompanionLinkHost {
+    private enum CodingKeys: String, CodingKey {
+        case `runtime_id`
+        case `label`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`runtime_id`) { self.`runtime_id` = "" } else {
+        self.`runtime_id` = try c.decode(String.self, forKey: .`runtime_id`)
+        }
+        if !c.contains(.`label`) { self.`label` = "" } else {
+        self.`label` = try c.decode(String.self, forKey: .`label`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`runtime_id`, forKey: .`runtime_id`)
+        try c.encode(self.`label`, forKey: .`label`)
+    }
+}
+
 struct CompanionLink: Codable {
+    var `host`: CompanionLinkHost? = nil
+    var `turn_id`: String? = nil
     var `link_id`: String = ""
     var `workspace_id`: String = ""
     var `parent_workspace_id`: String = ""
@@ -13926,6 +13960,8 @@ struct CompanionLink: Codable {
 
 extension CompanionLink {
     private enum CodingKeys: String, CodingKey {
+        case `host`
+        case `turn_id`
         case `link_id`
         case `workspace_id`
         case `parent_workspace_id`
@@ -13939,6 +13975,12 @@ extension CompanionLink {
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`host`) { self.`host` = nil } else {
+        self.`host` = try c.decodeIfPresent(CompanionLinkHost.self, forKey: .`host`)
+        }
+        if !c.contains(.`turn_id`) { self.`turn_id` = nil } else {
+        self.`turn_id` = try c.decodeIfPresent(String.self, forKey: .`turn_id`)
+        }
         if !c.contains(.`link_id`) { self.`link_id` = "" } else {
         self.`link_id` = try c.decode(String.self, forKey: .`link_id`)
         }
@@ -13972,6 +14014,8 @@ extension CompanionLink {
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`host`, forKey: .`host`)
+        try c.encode(self.`turn_id`, forKey: .`turn_id`)
         try c.encode(self.`link_id`, forKey: .`link_id`)
         try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
         try c.encode(self.`parent_workspace_id`, forKey: .`parent_workspace_id`)
