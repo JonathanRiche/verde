@@ -2,9 +2,11 @@ package dev.verdeai.app
 
 import android.os.Looper
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.test.*
@@ -60,7 +62,9 @@ class FileViewerTest {
     private fun exists(text: String, substring: Boolean = false) =
         compose.onAllNodesWithText(text, substring=substring, useUnmergedTree=true).fetchSemanticsNodes().isNotEmpty()
 
-    private fun start() {
+    private fun start(adaptive: Boolean = false) {
+        ViewerPreferences.htmlPreview = false
+        ViewerPreferences.markdownFullWidth = false
         store.values[HostsModel.CATALOG_KEY]=CoreJson.encodeToString(HostCatalog(listOf(SavedHost("alpha","Studio")), "alpha"))
         compose.runOnUiThread {
             hosts=ViewModelProvider(models, object : ViewModelProvider.Factory {
@@ -73,8 +77,11 @@ class FileViewerTest {
         }
         compose.setContent {
             MaterialTheme {
-                backDispatcher = androidx.activity.compose.LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
-                current?.let { (model, target) -> FileViewerScreen(model, target, onCitation={ citations.add(it) }, onBack={ backs.incrementAndGet() }) }
+                val content: @Composable () -> Unit = {
+                    backDispatcher = androidx.activity.compose.LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
+                    current?.let { (model, target) -> FileViewerScreen(model, target, onCitation={ citations.add(it) }, onBack={ backs.incrementAndGet() }) }
+                }
+                if (adaptive) AdaptiveWindow { content() } else content()
             }
         }
     }
@@ -356,6 +363,109 @@ class FileViewerTest {
         override val network=MutableStateFlow(NetworkState(true, "net-1"))
     }
 
+    private fun buildLargeAuditMarkdown(): String = buildString {
+        append("# Desktop UX Audit\n\n")
+        for (section in 1..45) {
+            append("## Section $section Finding\n\n")
+            append("- Observed evidence in `/home/volt/development/verde_workspace/verde/packages/desktop/src/ui/sidebar.zig` with **bold** and `inline code`.\n")
+            append("- Repeated detail line for section $section: " + "audit finding context with clear rationale. ".repeat(32) + "\n\n")
+            if (section == 20) {
+                append("```zig\nconst marker = \"inside fence\";\n// ## Not a heading\n```\n\n")
+            }
+        }
+        append("## Final Conclusion\n\nEnd of audit.\n")
+    }
+
+    @Test fun markdownChunksKeepSmallDocsSingleAndSplitLargeAuditSafely() {
+        val small = "# Small\n\nHello.\n"
+        assertEquals(listOf(small), markdownChunks(small))
+
+        val audit = buildLargeAuditMarkdown()
+        assertTrue("Audit should exceed 64 KiB (actual=${audit.encodeToByteArray().size})", audit.encodeToByteArray().size > 70 * 1024)
+        val chunks = markdownChunks(audit)
+        assertTrue("Expected >= 3 chunks, got ${chunks.size}", chunks.size >= 3)
+        chunks.forEach { chunk ->
+            assertTrue("Chunk exceeded 30 KiB: ${chunk.encodeToByteArray().size}", chunk.encodeToByteArray().size <= MARKDOWN_CHUNK_BYTES)
+        }
+        assertEquals(audit, chunks.joinToString(""))
+        // Never splits inside the normal fenced code block.
+        assertTrue(chunks.any { it.contains("```zig\nconst marker = \"inside fence\";\n// ## Not a heading\n```") })
+    }
+
+    @Test @Config(qualifiers = "w882dp-h900dp")
+    fun largeAuditMarkdownOpensRenderedWithPreviewSourceAndWidthToggleOnFoldAcrossRoutes() {
+        val audit = buildLargeAuditMarkdown()
+        val small = "# Small Guide\n\nShort summary.\n"
+        val citationPath = "/home/volt/development/verde_workspace/verde/tmp/desktop-ux-review/desktop-ux-audit.md"
+        files[citationPath] = audit.encodeToByteArray()
+        files["/w/small.md"] = small.encodeToByteArray()
+        start(adaptive = true)
+
+        // 1. Companion/chat citation route (~75 KB audit): renders Preview by default (not raw line-numbered text), with Source & Width toggles.
+        val auditModel = open(citationPath)
+        await { auditModel.state.value.content is FileContent.Markdown }
+        assertTrue(core.markdownQueries.size >= 3)
+        assertTrue(core.markdownQueries.all { it.encodeToByteArray().size <= 64 * 1024 })
+        compose.onNodeWithTag(FILE_MARKDOWN_TAG).assertExists()
+        compose.onAllNodesWithTag(FILE_LINE_TAG).assertCountEquals(0)
+        compose.onNodeWithTag(FILE_MODE_TOGGLE_TAG).assert(hasText("Source")).assertContentDescriptionEquals("Show source")
+        compose.onNodeWithTag(FILE_WIDTH_TOGGLE_TAG).assert(hasText("Full width")).assertContentDescriptionEquals("Full width")
+
+        // Readable default caps width at <= 720dp on 882dp Fold; tapping Full width expands beyond 720dp and back.
+        val readableWidth = compose.onNodeWithTag(FILE_MARKDOWN_FRAME_TAG).getUnclippedBoundsInRoot().let { it.right - it.left }
+        assertTrue("Expected readable width <= 722dp, got $readableWidth", readableWidth <= TRANSCRIPT_TEXT_MAX_WIDTH + 2.dp)
+        compose.onNodeWithTag(FILE_WIDTH_TOGGLE_TAG).performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag(FILE_WIDTH_TOGGLE_TAG).assert(hasText("Readable")).assertContentDescriptionEquals("Readable width")
+        val fullWidth = compose.onNodeWithTag(FILE_MARKDOWN_FRAME_TAG).getUnclippedBoundsInRoot().let { it.right - it.left }
+        assertTrue("Expected full width > readable width ($fullWidth vs $readableWidth)", fullWidth > readableWidth + 80.dp)
+        compose.onNodeWithTag(FILE_WIDTH_TOGGLE_TAG).performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag(FILE_WIDTH_TOGGLE_TAG).assert(hasText("Full width"))
+
+        // Switching to Source shows line-numbered Markdown and hides width toggle; Preview returns to rendered Markdown.
+        compose.onNodeWithTag(FILE_MODE_TOGGLE_TAG).performClick()
+        compose.waitForIdle()
+        compose.onAllNodesWithTag(FILE_LINE_TAG).fetchSemanticsNodes().let { assertTrue(it.isNotEmpty()) }
+        compose.onNodeWithTag(FILE_MODE_TOGGLE_TAG).assert(hasText("Preview")).assertContentDescriptionEquals("Preview")
+        compose.onNodeWithTag(FILE_WIDTH_TOGGLE_TAG).assertDoesNotExist()
+        compose.onNodeWithTag(FILE_MODE_TOGGLE_TAG).performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag(FILE_MARKDOWN_TAG).assertExists()
+        compose.onNodeWithTag(FILE_WIDTH_TOGGLE_TAG).assertExists()
+
+        // 2. Files-tab route on the same ~75 KB audit: renders Preview consistently + keeps Edit + Width + Source.
+        val wsAudit = openWorkspace("tmp/desktop-ux-review/desktop-ux-audit.md",
+            editableView("tmp/desktop-ux-review/desktop-ux-audit.md", audit))
+        await { wsAudit.state.value.content is FileContent.Markdown }
+        compose.onNodeWithTag(FILE_MARKDOWN_TAG).assertExists()
+        compose.onNodeWithTag(FILE_MODE_TOGGLE_TAG).assert(hasText("Source"))
+        compose.onNodeWithTag(FILE_WIDTH_TOGGLE_TAG).assertExists()
+        assertTrue(editButton())
+
+        // 3. Small Markdown citation: renders in 1 query with the same Preview/Source + Width controls.
+        val beforeSmall = core.markdownQueries.size
+        val smallModel = open("/w/small.md")
+        await { smallModel.state.value.content is FileContent.Markdown }
+        assertEquals(1, core.markdownQueries.size - beforeSmall)
+        compose.onNodeWithTag(FILE_MARKDOWN_TAG).assertExists()
+        compose.onNodeWithTag(FILE_MODE_TOGGLE_TAG).assert(hasText("Source"))
+    }
+
+    @Test @Config(qualifiers = "w360dp-h780dp")
+    fun largeAuditMarkdownOnPhoneOpensRenderedWithSourceToggleAndNoWidthToggle() {
+        val audit = buildLargeAuditMarkdown()
+        val citationPath = "/home/volt/development/verde_workspace/verde/tmp/desktop-ux-review/desktop-ux-audit.md"
+        files[citationPath] = audit.encodeToByteArray()
+        start(adaptive = true)
+
+        val model = open(citationPath)
+        await { model.state.value.content is FileContent.Markdown }
+        compose.onNodeWithTag(FILE_MARKDOWN_TAG).assertExists()
+        compose.onNodeWithTag(FILE_MODE_TOGGLE_TAG).assert(hasText("Source"))
+        compose.onNodeWithTag(FILE_WIDTH_TOGGLE_TAG).assertDoesNotExist()
+    }
+
     private class Store : SecureStore {
         val values=ConcurrentHashMap<String,String>()
         override suspend fun get(key: String): String? = values[key]
@@ -368,6 +478,7 @@ class FileViewerTest {
                            val failures: Map<String, String>) : CoreBridge {
         val events=CopyOnWriteArrayList<Event>()
         val highlightLanguages=CopyOnWriteArrayList<String>()
+        val markdownQueries=CopyOnWriteArrayList<String>()
         private val operations=ConcurrentHashMap<String, Operation>()
         @Volatile var auth="paired"
         @Volatile var lifecycle=Lifecycle.foreground
@@ -429,10 +540,15 @@ class FileViewerTest {
                     highlightLanguages.add(q["language"]!!.jsonPrimitive.content)
                     """{"spans":[{"start":0,"end":5,"kind":"keyword"}]}"""
                 }
-                // "# Guide\n\nSee main.\n": a heading and a paragraph, as the core's AST shapes them.
-                else -> """{"nodes":[{"kind":"document","start":0,"end":$bytes,"children":[
-                    {"kind":"heading","start":0,"end":7,"level":1,"children":[{"kind":"text","start":2,"end":7,"text":"Guide","children":[]}]},
-                    {"kind":"paragraph","start":9,"end":18,"children":[{"kind":"text","start":9,"end":18,"text":"See main.","children":[]}]}]}]}"""
+                // Enforce the core's real 64 KiB single-query cap and return heading nodes from each chunk.
+                else -> {
+                    markdownQueries.add(text)
+                    if (bytes > 64 * 1024) return """{"api_version":1,"revision":"1","data":null,"error":{"domain":"render","code":"resource_limit","message":"Rendering budget exceeded."}}"""
+                    val heading = text.lineSequence().firstOrNull { it.startsWith("#") }?.trimStart('#', ' ')?.replace("\"", "\\\"") ?: "Guide"
+                    """{"nodes":[{"kind":"document","start":0,"end":$bytes,"children":[
+                        {"kind":"heading","start":0,"end":7,"level":1,"children":[{"kind":"text","start":2,"end":7,"text":"$heading","children":[]}]},
+                        {"kind":"paragraph","start":9,"end":18,"children":[{"kind":"text","start":9,"end":18,"text":"See main.","children":[]}]}]}]}"""
+                }
             }
             return """{"api_version":1,"revision":"1","data":$data,"error":null}"""
         }

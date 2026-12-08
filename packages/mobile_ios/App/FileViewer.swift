@@ -129,6 +129,107 @@ func fileLineRange(_ text: String, line: UInt64?, end: UInt64?) -> NSRange? {
     return NSRange(location: starts[first], length: stop - starts[first])
 }
 
+/// Raw UTF-8 chunk ceiling for multi-query Markdown rendering (keeps JSON selectors safely under the core's 64 KiB cap).
+let markdownChunkBytes = 30 * 1024
+/// Largest Markdown file rendered as formatted blocks, in `markdownChunkBytes` pieces (matches highlight ceiling).
+let maxMarkdownBytes = 1024 * 1024
+
+private func isMarkdownHeadingOrRule(_ line: String) -> Bool {
+    let trimmed = line.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
+    if trimmed.isEmpty { return false }
+    var hashes = 0
+    var idx = trimmed.startIndex
+    while idx < trimmed.endIndex, hashes < 6, trimmed[idx] == "#" {
+        hashes += 1
+        idx = trimmed.index(after: idx)
+    }
+    if hashes >= 1 && hashes <= 6 && (idx == trimmed.endIndex || trimmed[idx] == " " || trimmed[idx] == "\t") { return true }
+    let stripped = trimmed.trimmingCharacters(in: .whitespaces)
+    if stripped.count >= 3 && (stripped.allSatisfy { $0 == "-" } || stripped.allSatisfy { $0 == "*" } || stripped.allSatisfy { $0 == "_" }) { return true }
+    return false
+}
+
+/// Splits a Markdown document into safe chunks each at most `maxBytes` UTF-8 bytes so files over the
+/// core's 64 KiB single-query budget (e.g. a 75 KB audit) render completely without splitting inside
+/// fenced code blocks, tables, lists, or paragraphs.
+func markdownChunks(_ text: String, maxBytes: Int = markdownChunkBytes) -> [String] {
+    if text.isEmpty || text.utf8.count <= maxBytes { return [text] }
+    var lines: [String] = []
+    var lineBytes: [Int] = []
+    let utf8 = text.utf8
+    var start = utf8.startIndex
+    while start < utf8.endIndex {
+        let end = utf8[start...].firstIndex(of: 10).map { utf8.index(after: $0) } ?? utf8.endIndex
+        let line = String(text[start..<end])
+        lines.append(line)
+        lineBytes.append(utf8.distance(from: start, to: end))
+        start = end
+    }
+    var out: [String] = []
+    var chunkStart = 0
+    var carryPrefix = ""
+    while chunkStart < lines.count {
+        var chunkBytes = carryPrefix.utf8.count
+        var inFence: Character? = nil
+        var fenceHeader = ""
+        if !carryPrefix.isEmpty {
+            let trimmed = String(carryPrefix.drop(while: { $0 == " " || $0 == "\t" || $0 == ">" }))
+            if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+                inFence = trimmed.first
+                fenceHeader = carryPrefix
+            }
+        }
+        var lastHeadingSplit: Int? = nil
+        var lastBlankSplit: Int? = nil
+        var lastOutsideFence: Int? = nil
+        var splitAt: Int? = nil
+        var splitInsideFence = false
+        var i = chunkStart
+        while i < lines.count {
+            let line = lines[i]
+            let bytes = lineBytes[i]
+            let trimmed = String(line.drop(while: { $0 == " " || $0 == "\t" || $0 == ">" }))
+            let isFenceToggle = trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~")
+            if i > chunkStart && inFence == nil {
+                if isMarkdownHeadingOrRule(line) { lastHeadingSplit = i }
+                if lines[i - 1].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { lastBlankSplit = i }
+                lastOutsideFence = i
+            }
+            if chunkBytes > 0 && chunkBytes + bytes > maxBytes {
+                if let safeSplit = lastHeadingSplit ?? lastBlankSplit ?? lastOutsideFence, safeSplit > chunkStart {
+                    splitAt = safeSplit
+                } else {
+                    splitAt = i
+                    splitInsideFence = inFence != nil
+                }
+                break
+            }
+            if isFenceToggle, let ch = trimmed.first {
+                if inFence == nil {
+                    inFence = ch
+                    fenceHeader = line.hasSuffix("\n") ? line : line + "\n"
+                } else if inFence == ch {
+                    inFence = nil
+                    fenceHeader = ""
+                }
+            }
+            chunkBytes += bytes
+            i += 1
+        }
+        let end = splitAt ?? lines.count
+        var body = carryPrefix
+        for k in chunkStart..<end { body += lines[k] }
+        if splitInsideFence, let fence = inFence {
+            if !body.isEmpty && !body.hasSuffix("\n") { body += "\n" }
+            body += fence == "~" ? "~~~" : "```"
+        }
+        out.append(body)
+        carryPrefix = (splitInsideFence && inFence != nil) ? fenceHeader : ""
+        chunkStart = end > chunkStart ? end : chunkStart + 1
+    }
+    return out
+}
+
 @MainActor @Observable
 final class FileViewerModel: HighlightSource {
     var loading = false
@@ -246,18 +347,44 @@ final class FileViewerModel: HighlightSource {
         } catch is CancellationError { clear() }
         catch { clear(); problem = (error as? FileProblem) ?? .failed }
     }
-    /// Syntax colours (S13: plain-text files use the shared palette) and the markdown preview of `decoded`.
+    /// Syntax colours (S13: plain-text and markdown source use the shared palette) and the markdown preview of `decoded`.
     private func decorate(_ decoded: String, kind: ViewerKind, path: String) async throws {
-        if kind == .text, !language(path).isEmpty {
+        if (kind == .text || kind == .markdown), !language(path).isEmpty {
             let ranges = await fileSyntax(decoded, language: language(path))
             try Task.checkCancellation()
             if let ranges, text == decoded { syntax = ranges }
         }
-        if kind == .markdown, decoded.utf8.count <= 64 * 1024,
-           let data = await utility("markdown", decoded), let parsed = try? JSONDecoder().decode(MarkdownQuery.self, from: data).data,
-           text == decoded {
-            blocks = markdownBlocks(parsed.nodes)
+        if kind == .markdown, let rendered = await renderMarkdown(decoded) {
+            try Task.checkCancellation()
+            if text == decoded { blocks = rendered }
         }
+    }
+
+    private func renderMarkdown(_ decoded: String) async -> [MdBlock]? {
+        guard decoded.utf8.count <= maxMarkdownBytes else { return nil }
+        var out: [MdBlock] = []
+        for chunk in markdownChunks(decoded) {
+            guard let part = await renderMarkdownChunk(chunk) else { return nil }
+            out += part
+        }
+        return out
+    }
+
+    private func renderMarkdownChunk(_ chunk: String) async -> [MdBlock]? {
+        if let data = await utility("markdown", chunk),
+           let parsed = try? JSONDecoder().decode(MarkdownQuery.self, from: data).data {
+            return markdownBlocks(parsed.nodes)
+        }
+        // Only split further when JSON escaping pushed a chunk past the 64 KiB selector cap.
+        guard let selectorData = try? JSONSerialization.data(withJSONObject: ["utility": "markdown", "text": chunk]),
+              selectorData.count > 64 * 1024 else { return nil }
+        let mid = chunk.index(chunk.startIndex, offsetBy: chunk.count / 2)
+        let split = chunk[mid...].firstIndex(of: "\n") ?? chunk[..<mid].lastIndex(of: "\n")
+        guard let split, split > chunk.startIndex, chunk.index(after: split) < chunk.endIndex else { return nil }
+        let next = chunk.index(after: split)
+        guard let first = await renderMarkdownChunk(String(chunk[..<next])),
+              let second = await renderMarkdownChunk(String(chunk[next...])) else { return nil }
+        return first + second
     }
     /// Shows the text a save just wrote in place; its hash is the base of the next save.
     func applySaved(_ saved: FileSaved, path: String) async {
@@ -274,7 +401,8 @@ final class FileViewerModel: HighlightSource {
         guard let host, text.utf8.count <= 64 * 1024 else { return nil }
         var payload = ["utility": utility, "text": text]
         payload["language"] = language
-        guard let data = try? JSONSerialization.data(withJSONObject: payload), let selector = String(data: data, encoding: .utf8) else { return nil }
+        guard let data = try? JSONSerialization.data(withJSONObject: payload), data.count <= 64 * 1024,
+              let selector = String(data: data, encoding: .utf8) else { return nil }
         return try? await host.query(selector)
     }
     func cachedHighlight(_ code: String, language: String) -> RenderResult<[RenderSpan]>? { highlights[language + "\u{0}" + code] }
@@ -288,7 +416,10 @@ final class FileViewerModel: HighlightSource {
     }
 }
 
-@MainActor private enum ViewerPreferences { static var htmlPreview = false }
+@MainActor enum ViewerPreferences {
+    static var htmlPreview = false
+    static var markdownFullWidth = false
+}
 
 struct ViewerRequest: Identifiable { let id = UUID(); let citation: FileCitation }
 struct FileViewer: View {
@@ -304,10 +435,12 @@ struct FileViewer: View {
     var editTarget: FileEditTarget? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.lineSelection) private var lineSelection
+    @Environment(\.adaptive) private var adaptive
     @State private var model = FileViewerModel()
     @State private var source = false
     @State private var htmlPreview = false
     @State private var htmlChoiceLoaded = false
+    @State private var fullWidth = ViewerPreferences.markdownFullWidth
     @State private var attempt = 0
     @State private var share: SharedFile?
     @State private var host: CoreHost?
@@ -373,7 +506,15 @@ struct FileViewer: View {
             else if let pdf = model.pdf { NativePDF(document: pdf) }
             else if let image = model.image { ZoomImage(image: image) }
             else if let svg = model.svg, !source || model.text == nil { SVGPreview(html: svgPreviewHTML(svg)) }
-            else if let blocks = model.blocks, !source { ScrollView { MarkdownBlocks(blocks: blocks, source: model).padding() } }
+            else if let blocks = model.blocks, !source {
+                ScrollView {
+                    MarkdownBlocks(blocks: blocks, source: model)
+                        .padding()
+                        .frame(maxWidth: adaptive.tier.wide && !fullWidth ? transcriptTextWidth : .infinity, alignment: .leading)
+                        .frame(maxWidth: .infinity)
+                }
+                .accessibilityIdentifier("file-markdown")
+            }
             else if lineSelection != nil, let split = model.split() { SelectableFileText(split: split, target: citeLines, styled: model.styledLines()) }
             else if let text = model.text { FileText(text: text, target: fileLineRange(text, line: citation.line, end: citation.end_line), syntax: model.syntax) }
             // Before the first load starts nothing above applies. An empty Group would drop this
@@ -438,7 +579,23 @@ struct FileViewer: View {
                 Button { htmlPreview.toggle(); ViewerPreferences.htmlPreview = htmlPreview } label: { Label(htmlPreview ? "Source" : "Preview", systemImage: htmlPreview ? "chevron.left.forwardslash.chevron.right" : "eye").frame(minWidth: 44, minHeight: 44) }
                     .accessibilityLabel(htmlPreview ? "Show source" : "Preview")
             }
-            if model.blocks != nil || (model.svg != nil && model.text != nil) { Button(source ? "Preview" : "Source") { source.toggle() } }
+            if model.blocks != nil, !source, adaptive.tier.wide {
+                Button(fullWidth ? "Readable" : "Full width") {
+                    fullWidth.toggle()
+                    ViewerPreferences.markdownFullWidth = fullWidth
+                }
+                .frame(minWidth: 44, minHeight: 44)
+                .hoverEffect()
+                .accessibilityLabel(fullWidth ? "Readable width" : "Full width")
+                .accessibilityIdentifier("file-width-toggle")
+            }
+            if model.blocks != nil || (model.svg != nil && model.text != nil) {
+                Button(source ? "Preview" : "Source") { source.toggle() }
+                    .frame(minWidth: 44, minHeight: 44)
+                    .hoverEffect()
+                    .accessibilityLabel(source ? "Preview" : "Show source")
+                    .accessibilityIdentifier("file-mode-toggle")
+            }
             if canDownload {
                 if download != nil { ProgressView() }
                 else { Button { export() } label: { Image(systemName: "square.and.arrow.up").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle()) }.accessibilityLabel("Share or open file") }

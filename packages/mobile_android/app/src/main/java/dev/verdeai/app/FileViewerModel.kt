@@ -72,6 +72,124 @@ internal const val MAX_TEXT_BYTES = 2L * 1024 * 1024
 internal const val MAX_IMAGE_BYTES = 16L * 1024 * 1024
 /** The gateway's own ceiling (`MAX_SERVED_FILE_BYTES`). */
 internal const val MAX_DOCUMENT_BYTES = 32L * 1024 * 1024
+/** Raw UTF-8 chunk ceiling for multi-query Markdown rendering (keeps JSON selectors safely under the core's 64 KiB cap). */
+internal const val MARKDOWN_CHUNK_BYTES = 30 * 1024
+/** Largest Markdown file rendered as formatted blocks, in [MARKDOWN_CHUNK_BYTES] pieces (matches highlight ceiling). */
+internal const val MAX_FILE_MARKDOWN_BYTES = 1024 * 1024
+
+private fun utf8ByteCount(text: String): Int {
+    var bytes = 0
+    var i = 0
+    while (i < text.length) {
+        val cp = text.codePointAt(i)
+        bytes += when {
+            cp < 0x80 -> 1
+            cp < 0x800 -> 2
+            cp < 0x10000 -> 3
+            else -> 4
+        }
+        i += Character.charCount(cp)
+    }
+    return bytes
+}
+
+private fun isMarkdownHeadingOrRule(line: String): Boolean {
+    val trimmed = line.trimEnd('\r', '\n')
+    if (trimmed.isEmpty()) return false
+    var hashes = 0
+    while (hashes < trimmed.length && hashes < 6 && trimmed[hashes] == '#') hashes++
+    if (hashes in 1..6 && (hashes == trimmed.length || trimmed[hashes] == ' ' || trimmed[hashes] == '\t')) return true
+    val stripped = trimmed.trim()
+    if (stripped.length >= 3 && (stripped.all { it == '-' } || stripped.all { it == '*' } || stripped.all { it == '_' })) return true
+    return false
+}
+
+/**
+ * Splits a Markdown document into safe chunks each at most [maxBytes] UTF-8 bytes so files over the
+ * core's 64 KiB single-query budget (e.g. a 75 KB audit) render completely without splitting inside
+ * fenced code blocks, tables, lists, or paragraphs.
+ */
+internal fun markdownChunks(text: String, maxBytes: Int = MARKDOWN_CHUNK_BYTES): List<String> {
+    if (text.isEmpty() || utf8ByteCount(text) <= maxBytes) return listOf(text)
+    val lines = ArrayList<String>()
+    val lineBytes = ArrayList<Int>()
+    var pos = 0
+    while (pos < text.length) {
+        val nl = text.indexOf('\n', pos)
+        val end = if (nl < 0) text.length else nl + 1
+        val line = text.substring(pos, end)
+        lines.add(line)
+        lineBytes.add(utf8ByteCount(line))
+        pos = end
+    }
+    val out = ArrayList<String>()
+    var chunkStart = 0
+    var carryPrefix = ""
+    while (chunkStart < lines.size) {
+        var chunkBytes = utf8ByteCount(carryPrefix)
+        var inFence: Char? = null
+        var fenceHeader = ""
+        if (carryPrefix.isNotEmpty()) {
+            val t = carryPrefix.trimStart(' ', '\t', '>')
+            if (t.startsWith("```") || t.startsWith("~~~")) {
+                inFence = t[0]
+                fenceHeader = carryPrefix
+            }
+        }
+        var lastHeadingSplit: Int? = null
+        var lastBlankSplit: Int? = null
+        var lastOutsideFence: Int? = null
+        var splitAt: Int? = null
+        var splitInsideFence = false
+        var i = chunkStart
+        while (i < lines.size) {
+            val line = lines[i]
+            val bytes = lineBytes[i]
+            val trimmed = line.trimStart(' ', '\t', '>')
+            val isFenceToggle = trimmed.startsWith("```") || trimmed.startsWith("~~~")
+            if (i > chunkStart && inFence == null) {
+                if (isMarkdownHeadingOrRule(line)) lastHeadingSplit = i
+                if (lines[i - 1].trim().isEmpty()) lastBlankSplit = i
+                lastOutsideFence = i
+            }
+            if (chunkBytes > 0 && chunkBytes + bytes > maxBytes) {
+                val safeSplit = lastHeadingSplit ?: lastBlankSplit ?: lastOutsideFence
+                if (safeSplit != null && safeSplit > chunkStart) {
+                    splitAt = safeSplit
+                } else {
+                    splitAt = i
+                    splitInsideFence = inFence != null
+                }
+                break
+            }
+            if (isFenceToggle) {
+                val ch = trimmed[0]
+                if (inFence == null) {
+                    inFence = ch
+                    fenceHeader = if (line.endsWith('\n')) line else "$line\n"
+                } else if (inFence == ch) {
+                    inFence = null
+                    fenceHeader = ""
+                }
+            }
+            chunkBytes += bytes
+            i++
+        }
+        val end = splitAt ?: lines.size
+        val body = buildString {
+            append(carryPrefix)
+            for (k in chunkStart until end) append(lines[k])
+            if (splitInsideFence && inFence != null) {
+                if (isNotEmpty() && last() != '\n') append('\n')
+                append(if (inFence == '~') "~~~" else "```")
+            }
+        }
+        out.add(body)
+        carryPrefix = if (splitInsideFence && inFence != null) fenceHeader else ""
+        chunkStart = if (end > chunkStart) end else chunkStart + 1
+    }
+    return out
+}
 
 /** Per-kind phone limit, enforced while streaming; bigger files get the "too large" state. */
 internal fun viewerLimit(kind: ViewerKind) = when (kind) {
@@ -564,8 +682,25 @@ internal class FileViewerModel(
     }
 
     private suspend fun markdown(host: CoreHost, text: String): List<MarkdownNode>? {
+        if (utf8ByteCount(text) > MAX_FILE_MARKDOWN_BYTES) return null
+        val out = ArrayList<MarkdownNode>()
+        for (chunk in markdownChunks(text)) {
+            val nodes = markdownChunk(host, chunk) ?: return null
+            out.addAll(nodes)
+        }
+        return out
+    }
+
+    private suspend fun markdownChunk(host: CoreHost, text: String): List<MarkdownNode>? {
         val selector = buildJsonObject { put("utility", "markdown"); put("text", text) }.toString()
-        if (selector.length > TranscriptModel.MAX_RENDER_SELECTOR) return null
+        if (utf8ByteCount(selector) > TranscriptModel.MAX_RENDER_SELECTOR) {
+            val mid = text.indexOf('\n', text.length / 2).takeIf { it in 1 until text.length - 1 }
+                ?: text.lastIndexOf('\n', text.length / 2).takeIf { it in 1 until text.length - 1 }
+                ?: return null
+            val first = markdownChunk(host, text.substring(0, mid + 1)) ?: return null
+            val second = markdownChunk(host, text.substring(mid + 1)) ?: return null
+            return first + second
+        }
         return try { CoreJson.decodeFromJsonElement<MarkdownQuery>(host.query(selector)).data?.nodes }
             catch (e: CancellationException) { throw e } catch (_: Exception) { null }
     }

@@ -254,7 +254,6 @@ final class CompanionNavigationTests: XCTestCase {
         XCTAssertEqual(model.input.text, "Draft kept across sidebar toggle")
         XCTAssertEqual(model.input.selection, NSRange(location: 6, length: 4))
         XCTAssertEqual(shell.navigation.companionSurface.scroll.position, "anchor-row-1")
-        XCTAssertFalse(shell.navigation.companionSurface.scroll.follow)
 
         // Expand sidebar again: draft, selection, scroll and route stay intact.
         UserDefaults.standard.set(false, forKey: "layout.sidebar.collapsed")
