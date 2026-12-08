@@ -93,15 +93,29 @@ class BrowseTest {
         compose.onNodeWithTag(COMPANION_SHEET).assertDoesNotExist()
         compose.onNodeWithTag(COMPANION_BUBBLE).assertDoesNotExist()
         compose.onNodeWithContentDescription("Open workspace drawer").assertDoesNotExist()
-        // The list is the sidebar; the detail beside it starts empty.
+        // The list is the sidebar; the detail beside it starts empty with the upper-left Hide sidebar toggle.
         compose.onNode(hasTestTag(CHAT_LIST) and hasAnyAncestor(hasTestTag(SHELL_SIDEBAR))).assertExists()
         compose.onNodeWithText("Pick a chat on the left.").assertExists()
-        // In the 300dp docked sidebar, Collapse sidebar lives inside ⋯ so the device label fits.
+        compose.onNodeWithTag(SIDEBAR_TOGGLE).assertContentDescriptionEquals("Hide sidebar")
+            .assertTouchWidthIsEqualTo(48.dp).assertTouchHeightIsEqualTo(48.dp).performClick()
+        // Collapsing reclaims the entire 750dp width: no residual rail, divider, or Expand rail button.
+        compose.onNodeWithTag(SHELL_SIDEBAR).assertDoesNotExist()
+        compose.onNodeWithTag(SHELL_RAIL).assertDoesNotExist()
+        compose.onNodeWithContentDescription("Expand sidebar").assertDoesNotExist()
+        compose.onNodeWithTag(SHELL_CONTENT).assertWidthIsEqualTo(750.dp)
+        compose.onNodeWithTag(SIDEBAR_TOGGLE).assertContentDescriptionEquals("Show sidebar")
+            .assertTouchWidthIsEqualTo(48.dp).assertTouchHeightIsEqualTo(48.dp)
+        compose.onNodeWithText("New chat").assertExists()
+        compose.onNodeWithTag(SIDEBAR_TOGGLE).performClick()
+        compose.onNodeWithTag(SHELL_SIDEBAR).assertExists()
+        compose.onNodeWithTag(SIDEBAR_TOGGLE).assertContentDescriptionEquals("Hide sidebar")
+        // Secondary path from sidebar ⋯ > Hide sidebar also reclaims full width.
         compose.onNodeWithTag(LIST_MORE).performClick()
         compose.onNodeWithTag(LIST_COLLAPSE).performClick()
-        compose.onNodeWithTag(SHELL_RAIL).assertExists()
         compose.onNodeWithTag(SHELL_SIDEBAR).assertDoesNotExist()
-        compose.onNodeWithContentDescription("Expand sidebar").performClick()
+        compose.onNodeWithTag(SHELL_RAIL).assertDoesNotExist()
+        compose.onNodeWithTag(SHELL_CONTENT).assertWidthIsEqualTo(750.dp)
+        compose.onNodeWithContentDescription("Show sidebar").performClick()
         compose.onNodeWithTag(SHELL_SIDEBAR).assertExists()
     }
 

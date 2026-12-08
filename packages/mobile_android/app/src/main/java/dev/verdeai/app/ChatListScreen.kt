@@ -134,8 +134,8 @@ internal fun ChatListScreen(
                 companion?.let { CompanionHeaderButton(it) }
                 MoreMenu(actions, onCollapse.takeIf { collapseInMenu })
                 if (!collapseInMenu) onCollapse?.let {
-                    IconButton(onClick = it, modifier = Modifier.pointerHoverIcon(PointerIcon.Hand).named("Collapse sidebar").testTag(LIST_COLLAPSE)) {
-                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, null)
+                    IconButton(onClick = it, modifier = Modifier.pointerHoverIcon(PointerIcon.Hand).named("Hide sidebar").testTag(LIST_COLLAPSE)) {
+                        Icon(painterResource(R.drawable.ic_sidebar_hide), null, modifier = Modifier.size(22.dp))
                     }
                 }
             }
@@ -353,11 +353,12 @@ private fun MoreMenu(actions: ChatListActions, onCollapse: (() -> Unit)? = null)
             DropdownMenuItem(text = { Text("All chats") }, onClick = { open = false; actions.onHistory() })
             DropdownMenuItem(text = { Text("New terminal") }, onClick = { open = false; actions.onNewTerminal() })
             actions.onSettings?.let { settings -> DropdownMenuItem(text = { Text("Settings") }, onClick = { open = false; settings() }) }
-            // A narrow sidebar keeps its collapse control here, so the device label isn't squeezed.
+            // A narrow sidebar keeps its hide control here as a secondary path beside the chat header toggle.
             onCollapse?.let { collapse ->
                 HorizontalDivider(color = VerdeColors.Border)
-                DropdownMenuItem(text = { Text("Collapse sidebar") }, modifier = Modifier.testTag(LIST_COLLAPSE),
-                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, null) }, onClick = { open = false; collapse() })
+                DropdownMenuItem(text = { Text("Hide sidebar") }, modifier = Modifier.testTag(LIST_COLLAPSE),
+                    leadingIcon = { Icon(painterResource(R.drawable.ic_sidebar_hide), null, modifier = Modifier.size(20.dp)) },
+                    onClick = { open = false; collapse() })
             }
         }
     }
@@ -474,7 +475,24 @@ private fun ListChatRow(row: ListRow, now: Long, showWorkspace: Boolean, showDev
 /** The detail pane before anything is open beside the list. */
 @Composable
 internal fun DetailPlaceholder() {
-    Box(Modifier.fillMaxSize().background(VerdeColors.Background), contentAlignment = Alignment.Center) {
-        Text("Pick a chat on the left.", style = MaterialTheme.typography.bodyLarge, color = VerdeColors.Muted)
+    val toggle = LocalSidebarToggle.current
+    val onNewChat = LocalNewChat.current
+    Box(Modifier.fillMaxSize().background(VerdeColors.Background)) {
+        if (toggle != null) {
+            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                SidebarToggleButton(toggle)
+            }
+        }
+        Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(if (toggle?.visible == false) "Sidebar hidden." else "Pick a chat on the left.",
+                style = MaterialTheme.typography.bodyLarge, color = VerdeColors.Muted)
+            if (toggle?.visible == false && onNewChat != null) {
+                OutlinedButton(onClick = onNewChat, modifier = Modifier.heightIn(min = 48.dp).pointerHoverIcon(PointerIcon.Hand)) {
+                    Icon(Icons.Filled.Add, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("New chat")
+                }
+            }
+        }
     }
 }
