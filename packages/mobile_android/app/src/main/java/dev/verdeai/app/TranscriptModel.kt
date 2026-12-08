@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.*
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.put
@@ -29,9 +30,36 @@ internal fun chatSelector(prefix: String, workspaceId: String, threadId: String)
 }
 private const val HEX = "0123456789ABCDEF"
 
-private fun decodeThread(value: JsonElement?): ChatThreadView? = value?.let {
-    try { CoreJson.decodeFromJsonElement<ThreadQuery>(it).data } catch (_: Exception) { null }
+/** Each collector owns its cache. The core host preserves saved JsonElement identities when a
+ * live suffix matches its digest; decode only replaced rows, including edits/reactions/reconnects.
+ */
+internal class ThreadViewDecoder {
+    private var sourceRows: List<JsonElement> = emptyList()
+    private var decodedRows: List<ChatRow> = emptyList()
+
+    fun decode(value: JsonElement?): ChatThreadView? = try {
+        val envelope = value as? JsonObject
+        val data = envelope?.get("data") as? JsonObject
+        val rows = data?.get("rows") as? JsonArray
+        if (envelope == null || data == null || rows == null) {
+            sourceRows = emptyList(); decodedRows = emptyList()
+            null
+        } else {
+            val metadata = JsonObject(envelope + ("data" to JsonObject(data + ("rows" to JsonArray(emptyList())))))
+            val view = CoreJson.decodeFromJsonElement<ThreadQuery>(metadata).data
+            val decoded = rows.mapIndexed { i, row ->
+                if (i < sourceRows.size && row === sourceRows[i]) decodedRows[i]
+                else CoreJson.decodeFromJsonElement<ChatRow>(row)
+            }
+            sourceRows = rows; decodedRows = decoded
+            view?.copy(rows = decoded)
+        }
+    } catch (_: Exception) {
+        sourceRows = emptyList(); decodedRows = emptyList()
+        null
+    }
 }
+
 private fun decodeComposer(value: JsonElement?): ChatComposerView? = value?.let {
     try { CoreJson.decodeFromJsonElement<ComposerQuery>(it).data } catch (_: Exception) { null }
 }
@@ -41,11 +69,11 @@ private fun decodeComposer(value: JsonElement?): ChatComposerView? = value?.let 
  * core thread and conflated: a slow decode skips to the newest view rather than queueing. Live
  * reply text reaches the screen through here once per applied tail page.
  */
-internal fun threadViews(views: Flow<Map<String, JsonElement>>, threadSelector: String, composerSelector: String): Flow<Pair<ChatThreadView?, ChatComposerView?>> =
+internal fun threadViews(views: Flow<Map<String, JsonElement>>, threadSelector: String, composerSelector: String): Flow<Pair<ChatThreadView?, ChatComposerView?>> = flow {
+    val decoder = ThreadViewDecoder()
     views.map { it[threadSelector] to it[composerSelector] }.distinctUntilChanged()
-        .map { (thread, composer) -> decodeThread(thread) to decodeComposer(composer) }
-        .flowOn(Dispatchers.Default)
-        .conflate()
+        .collect { (thread, composer) -> emit(decoder.decode(thread) to decodeComposer(composer)) }
+}.flowOn(Dispatchers.Default).conflate()
 
 /**
  * Which on-screen surface currently owns the core's single `focus` slot. A screen only clears

@@ -59,8 +59,10 @@ final class CoreViewStore {
     private(set) var workspaces: WorkspacesQuery?
     /// The core's one "needs you" set and unread count (C8), announced with Home.
     private(set) var attention: AttentionQuery?
-    // Future selectors remain lossless until their typed models are registered.
+    // Native envelopes; thread envelopes may contain only live rows. Read threadViews for the
+    // complete typed transcript, reconstructed without re-encoding saved rows.
     private(set) var snapshots: [String: Data] = [:]
+    private(set) var threadViews: [String: ThreadSnapshot] = [:]
     private(set) var notifications: [EffectNotify] = []
     private(set) var failed = false
     /// Set once this handle's core has reported a completed sync; its projections
@@ -69,7 +71,7 @@ final class CoreViewStore {
     /// Platform observers (host catalog, warm-start cache) run after each publication.
     @ObservationIgnored var onApply: (() -> Void)?
 
-    func apply(_ updates: [String: Data], notifications: [EffectNotify]) {
+    func apply(_ updates: [String: Data], notifications: [EffectNotify], threads: [String: ThreadSnapshot] = [:]) {
         do {
             for (selector, data) in updates {
                 switch selector {
@@ -81,6 +83,7 @@ final class CoreViewStore {
                 default: break
                 }
                 snapshots[selector] = data
+                if selector.hasPrefix("thread:") { threadViews[selector] = threads[selector] }
             }
             if let row = hosts?.data?.items.first {
                 if ["signing_out", "signed_out"].contains(row.auth_state) {
@@ -89,6 +92,7 @@ final class CoreViewStore {
                     workspaces = nil
                     attention = nil
                     synced = false
+                    threadViews.removeAll()
                     snapshots = snapshots.filter { $0.key == "hosts" || $0.key == "operations" }
                 } else if row.sync_state == "ready" { synced = true }
             }
@@ -145,6 +149,7 @@ actor CoreHost {
     private var terminals: [String: TerminalVT] = [:]
     /// Latest `terminal:<id>` query results, used to find a newly created session.
     private var terminalViews: [String: Data] = [:]
+    private var threadCache = ThreadViewCache()
 
     init(core: HostCore, store: CoreViewStore,
          transport: CoreTransport = SessionTransport(), storage: SecureStorage = KeychainStorage(),
@@ -363,6 +368,7 @@ actor CoreHost {
         var notices: [EffectNotify] = []
         let continuation = self.continuation
         let emit: (Event) -> Void = { continuation.yield($0) }
+        var threads: [String: ThreadSnapshot] = [:]
         for effect in effects {
             switch effect {
             case .set_timer(let value):
@@ -380,7 +386,19 @@ actor CoreHost {
                 emit(storage.execute(effect))
             case .state_changed(let value):
                 for selector in value.scopes {
-                    let data = try core.query(selector)
+                    let data: Data
+                    if selector.hasPrefix("thread:") {
+                        let snapshot = try threadCache.read(selector, query: core.query)
+                        threads[selector] = snapshot
+                        data = snapshot.bytes
+                    } else {
+                        data = try core.query(selector)
+                        if selector == "hosts", let hosts = try? JSONDecoder().decode(HostsQuery.self, from: data),
+                           hosts.data?.items.contains(where: { ["signing_out", "signed_out"].contains($0.auth_state) }) == true {
+                            threadCache.clear()
+                            threads.removeAll()
+                        }
+                    }
                     updates[selector] = data
                     if selector.hasPrefix("terminal:") { terminalViews[selector] = data }
                 }
@@ -392,7 +410,7 @@ actor CoreHost {
         }
         if !updates.isEmpty || !notices.isEmpty {
             let previous = publication
-            publication = Task { await previous?.value; await store.apply(updates, notifications: notices) }
+            publication = Task { await previous?.value; await store.apply(updates, notifications: notices, threads: threads) }
         }
     }
     private func finish() {
@@ -403,6 +421,7 @@ actor CoreHost {
         timers.values.forEach { $0.cancel() }
         timers.removeAll()
         transport.stop()
+        threadCache.clear()
         core.close()
         let open = Array(terminals.values)
         terminals.removeAll()

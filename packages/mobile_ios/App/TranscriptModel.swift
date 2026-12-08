@@ -219,6 +219,7 @@ final class TranscriptModel: DiffRenderSource {
     @ObservationIgnored private var unfocusTask: Task<Void, Never>?
     @ObservationIgnored private var requestedCursor: String?
     @ObservationIgnored private var decodeTask: Task<Void, Never>?
+    @ObservationIgnored private var threadSnapshot: ThreadSnapshot?
     @ObservationIgnored private var threadData: Data?
     @ObservationIgnored private var composerData: Data?
     @ObservationIgnored private var sends: AsyncStream<(CoreHost, Event, ((Bool) -> Void)?)>.Continuation?
@@ -355,6 +356,7 @@ final class TranscriptModel: DiffRenderSource {
         lastGate = nil
         lastReady = false
         threadData = nil
+        threadSnapshot = nil
         composerData = nil
         if thread != nil { thread = nil }
         if composer != nil { composer = nil }
@@ -382,7 +384,7 @@ final class TranscriptModel: DiffRenderSource {
             _ = (b.hostID, b.fatal, b.networkAvailable, b.host?.phase, b.host?.auth_state, b.host?.sync_state,
                  b.host?.trust_proposal != nil, b.host?.update_required, session?.host != nil)
             if let store = session?.store {
-                _ = (store.snapshots[threadSelector], store.snapshots[composerSelector], store.hosts?.revision, store.operations?.revision, store.failed)
+                _ = (store.threadViews[threadSelector], store.snapshots[threadSelector], store.snapshots[composerSelector], store.hosts?.revision, store.operations?.revision, store.failed)
             }
         } onChange: { [weak self] in
             Task { @MainActor in
@@ -399,13 +401,15 @@ final class TranscriptModel: DiffRenderSource {
             guard let self else { return }
             while !self.closed {
                 let bytes = self.threadData
+                let snapshot = self.threadSnapshot
                 let identity = self.boundSession
                 let decoded = await Task.detached(priority: .userInitiated) {
-                    let thread = bytes.flatMap { try? JSONDecoder().decode(ThreadQuery.self, from: $0) }?.data
+                    let thread = snapshot?.query.data ?? bytes.flatMap { try? JSONDecoder().decode(ThreadQuery.self, from: $0) }?.data
                     return (thread, thread.map(transcriptItems) ?? [])
                 }.value
                 guard !self.closed else { break }
-                if bytes != self.threadData || identity != self.boundSession { continue }
+                if identity != self.boundSession { continue }
+                if self.threadData == nil && self.threadSnapshot == nil && (bytes != nil || snapshot != nil) { continue }
                 self.thread = decoded.0
                 let removed = self.removedFailures
                 self.items = removed.isEmpty ? decoded.1 : decoded.1.filter { item in
@@ -413,7 +417,9 @@ final class TranscriptModel: DiffRenderSource {
                     return true
                 }
                 self.approvals.update(thread: self.thread)
-                break
+                // Publish completed work even if another page arrived during preparation. Dropping
+                // every superseded result can hide all text until a busy stream finally stops.
+                if bytes == self.threadData && snapshot === self.threadSnapshot { break }
             }
             self.decodeTask = nil
         }
@@ -425,8 +431,10 @@ final class TranscriptModel: DiffRenderSource {
         guard let host, let store else { return }
         if store.failed && !fatal { fatal = true }
         let threadBytes = store.snapshots[threadSelector]
-        if threadBytes != threadData {
+        let snapshot = store.threadViews[threadSelector]
+        if threadBytes != threadData || snapshot !== threadSnapshot {
             threadData = threadBytes
+            threadSnapshot = snapshot
             scheduleThreadDecode()
         }
         let composerBytes = store.snapshots[composerSelector]
