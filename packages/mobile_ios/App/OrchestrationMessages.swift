@@ -257,3 +257,24 @@ func childReplySummary(_ reply: String) -> String {
     }
     return ""
 }
+
+// MARK: - Scheduled routine runs
+
+/// A scheduled routine's run: the core marks its prompt row with a `routine` sender (provenance)
+/// and strips the `<verde_schedule>` envelope, so the body is only the prompt. Never decided from
+/// the text: a row without that sender is the user's own message, verbatim, whatever it contains.
+func isRoutineRow(_ row: ChatRow) -> Bool { row.sender?.kind == "routine" }
+
+/// "Routine · Morning brief"; just "Routine" once the schedule is deleted (the core sends no name).
+func routineTitle(_ sender: ChatSender?) -> String {
+    let name = sender?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    return name.isEmpty ? "Routine" : "Routine · " + name
+}
+
+/// The compact row's line: "Routine · Morning brief · Today 09:00". A live row may not carry its
+/// time yet; then the time is left out.
+func routineLabel(_ row: ChatRow, now: Date = Date(), calendar: Calendar = .current, locale: Locale = .current) -> String {
+    let title = routineTitle(row.sender)
+    guard let ms = row.created_at_ms, ms > 0 else { return title }
+    return title + " · " + scheduleMomentText(ms, now: now, calendar: calendar, locale: locale)
+}

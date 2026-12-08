@@ -8011,6 +8011,8 @@ pub const Daemon = struct {
         errdefer turn.deinit(self.allocator);
         if (reply_to) |reply| turn.user_reply_to = try message_replies.dupe(self.allocator, reply);
         try applyCallerToTurn(self, turn, params);
+        // A routine run the scheduler is delivering carries its provenance.
+        try applyRoutineToTurn(self, turn);
         // Web and mobile clients may omit model_ref for fresh chats. Apply the
         // desktop's new-chat defaults so the stored thread (and every client's
         // picker) names the model that actually runs. A model they do choose
@@ -8417,6 +8419,10 @@ pub const Daemon = struct {
         const steer_link = jsonBool(params.object.get("link") orelse .null);
         var steer_sender_owned: ?message_senders.Sender = if (steer_caller.sender) |sender| try dupeSender(self.allocator, sender) else null;
         defer if (steer_sender_owned) |sender| message_senders.free(self.allocator, sender);
+        // A routine run steered into a busy chat carries its provenance too.
+        if (steer_sender_owned == null) if (requested_steer_id) |run_id| {
+            steer_sender_owned = try routineSenderForRun(self, self.allocator, run_id);
+        };
 
         lockDaemon(self);
         if (!self.accepting_mutations) {
@@ -12327,6 +12333,7 @@ fn freeOwnedMessage(allocator: std.mem.Allocator, message: store_protocol.Messag
         allocator.free(sender.kind);
         allocator.free(sender.companion_id);
         allocator.free(sender.name);
+        allocator.free(sender.schedule_id);
     }
     message_reactions.freeReactions(allocator, message.reactions);
     if (message.reply_to) |reply| message_replies.free(allocator, reply);
@@ -12390,7 +12397,7 @@ fn decodeOwnedMessage(
 
 fn senderFromColumn(allocator: std.mem.Allocator, json: ?[]const u8) !?store_protocol.MessageSender {
     const sender = (try message_senders.parseColumnAlloc(allocator, json)) orelse return null;
-    return .{ .kind = sender.kind, .companion_id = sender.companion_id, .name = sender.name };
+    return .{ .kind = sender.kind, .companion_id = sender.companion_id, .name = sender.name, .schedule_id = sender.schedule_id };
 }
 
 /// Decode one owned chat.thread.get attachment list. Unlike snapshot reads,
@@ -17642,7 +17649,10 @@ fn fireScheduleRun(daemon: *Daemon, arena: std.mem.Allocator, svc: *StoreService
             .status = if (schedule.pending_late) "late" else "ok",
             .thread_id = thread_id,
         }, run_id),
-        .steered => |turn_id| finishScheduleRun(daemon, svc, schedule, run_id, .{ .status = "queued", .thread_id = thread_id }, turn_id),
+        .steered => |turn_id| blk: {
+            recordRoutineSteer(svc, arena, schedule, workspace_id, thread_id, turn_id, run_id);
+            break :blk finishScheduleRun(daemon, svc, schedule, run_id, .{ .status = "queued", .thread_id = thread_id }, turn_id);
+        },
         .deferred => blk: {
             // Busy with a turn that cannot take a follow-up now: keep the run
             // pending; the next tick starts it once the chat is idle.
@@ -17659,6 +17669,45 @@ fn fireScheduleRun(daemon: *Daemon, arena: std.mem.Allocator, svc: *StoreService
             }, null);
         },
     };
+}
+
+/// Owned routine sender for `run_id` when it is a schedule's pending run
+/// (see `message_senders.routineForPendingRun`), else null.
+fn routineSenderForRun(daemon: *Daemon, allocator: std.mem.Allocator, run_id: []const u8) !?message_senders.Sender {
+    if (!std.mem.startsWith(u8, run_id, "schedule:")) return null;
+    lockDaemon(daemon);
+    const service = daemon.store_service;
+    if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    daemon.mutex.unlock();
+    const svc = service orelse return null;
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    const sender = (message_senders.routineForPendingRun(svc.store.conn, arena_state.allocator(), run_id) catch null) orelse return null;
+    return try message_senders.dupe(allocator, sender);
+}
+
+/// Stamps a new turn the scheduler is starting with its routine sender, so
+/// acceptance records it and the tail carries it as `user_sender`.
+fn applyRoutineToTurn(daemon: *Daemon, turn: *ChatTurn) !void {
+    if (turn.user_sender != null) return;
+    turn.user_sender = try routineSenderForRun(daemon, daemon.allocator, turn.turn_id);
+}
+
+/// Records the routine sender on the steer row a run became when its chat
+/// was busy (`turn:<turn>:steer:<run_id>`).
+fn recordRoutineSteer(svc: *StoreService, arena: std.mem.Allocator, schedule: schedules.Schedule, workspace_id: []const u8, thread_id: []const u8, turn_id: []const u8, run_id: []const u8) void {
+    const message_id = steerMessageIdAlloc(arena, turn_id, run_id) catch return;
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    message_senders.record(svc.store.conn, message_id, workspace_id, thread_id, .{
+        .kind = message_senders.ROUTINE_KIND,
+        .companion_id = "",
+        .schedule_id = schedule.id,
+        .name = schedule.name,
+    }, nowMs()) catch |err| log.warn("routine steer sender not recorded id={s}: {s}", .{ schedule.id, @errorName(err) });
 }
 
 /// A routine run that reports to (or targets) a companion's thread is
@@ -17826,6 +17875,221 @@ test "schedule RPC creates, lists, runs, and deletes against the store" {
     const missing = try Call.run(&daemon, schedules.METHOD_DELETE, run_params);
     defer missing.deinit();
     try std.testing.expectEqualStrings("not_found", jsonString(missing.value.object.get("error").?.object.get("code").?).?);
+}
+
+test "routine runs carry daemon-proven routine provenance on list, tail and steers; old rows backfill; literal markup stays the user's" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const root = root_buffer[0..root_len];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    const service = daemon.store_service.?;
+    const workspaces = [_][]const u8{ "ws-routine", "ws-steer", "ws-literal" };
+    var start_schedule: schedules.Schedule = undefined;
+    var steer_schedule: schedules.Schedule = undefined;
+    {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        for (workspaces) |workspace_id| {
+            _ = try service.store.upsertWorkspace(.{
+                .mutation = .{ .request_key = workspace_id, .client_id = "routine" },
+                .workspace = .{ .workspace_id = workspace_id, .label = workspace_id, .path = root },
+            });
+            const key = try std.fmt.allocPrint(arena, "{s}/thread", .{workspace_id});
+            _ = try service.store.upsertThread(.{
+                .mutation = .{ .request_key = key, .client_id = "routine" },
+                .workspace_id = workspace_id,
+                .thread = .{ .local_thread_id = "local-thread", .title = "Juniper", .provider = "codex", .harness = "local_cli" },
+            });
+        }
+        var diag: schedules.Diagnostic = .{};
+        const conn = service.store.conn;
+        const daily: schedules.Repeat = .{ .daily = .{ .hour = 9, .minute = 0 } };
+        const a = try schedules.create(conn, arena, .{ .fixed = 0 }, .{ .name = "Morning check", .prompt = "Say hi.", .target = .{ .thread = .{ .workspace_id = "ws-routine", .thread_id = "local-thread" } }, .repeat = daily }, 1_000, &diag);
+        start_schedule = try schedules.beginManualRun(conn, arena, a.id, 2_000);
+        const b = try schedules.create(conn, arena, .{ .fixed = 0 }, .{ .name = "Lint sweep", .prompt = "Run lint.", .target = .{ .thread = .{ .workspace_id = "ws-steer", .thread_id = "local-thread" } }, .repeat = daily }, 1_000, &diag);
+        steer_schedule = try schedules.beginManualRun(conn, arena, b.id, 2_000);
+    }
+    const start_run = start_schedule.pending_run_id.?;
+
+    const H = struct {
+        /// Starts `turn_id` on a busy thread so it queues (no provider runs).
+        fn start(d: *Daemon, path: []const u8, turn_id: []const u8, workspace_id: []const u8, prompt: []const u8) !void {
+            const raw = try std.json.Stringify.valueAlloc(std.testing.allocator, .{
+                .turn_id = turn_id,
+                .task_owner = "verde",
+                .workspace_id = workspace_id,
+                .local_thread_id = "local-thread",
+                .project_path = path,
+                .thread_title = "Juniper",
+                .prompt = prompt,
+                .provider = "codex",
+                .model_ref = "codex:gpt-5",
+            }, .{ .emit_null_optional_fields = false });
+            defer std.testing.allocator.free(raw);
+            const params = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, raw, .{});
+            defer params.deinit();
+            const response = try d.chatTurnStartResponse(.{ .integer = 1 }, params.value);
+            defer std.testing.allocator.free(response);
+            try std.testing.expect(std.mem.indexOf(u8, response, "\"queued\":true") != null);
+        }
+        fn count(d: *Daemon, sql: []const u8, args: anytype) !i64 {
+            const svc = d.store_service.?;
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            var row = (try svc.store.conn.row(sql, args)).?;
+            defer row.deinit();
+            return row.int(0);
+        }
+        /// The stored user row's wire sender JSON (chat.message.list shape), or "null".
+        fn listedSender(d: *Daemon, workspace_id: []const u8, message_id: []const u8) ![]u8 {
+            const svc = d.store_service.?;
+            lockStoreService(svc);
+            defer svc.mutex.unlock();
+            const listed = try loadMessageListResult(std.testing.allocator, &svc.store, .{ .workspace_id = workspace_id, .local_thread_id = "local-thread", .direction = "backward" });
+            defer freeMessageListResult(std.testing.allocator, listed);
+            for (listed.messages) |message| {
+                if (!std.mem.eql(u8, message.message_id, message_id)) continue;
+                return std.json.Stringify.valueAlloc(std.testing.allocator, message.sender, .{});
+            }
+            return error.TestExpectedEqual;
+        }
+    };
+    for (workspaces) |workspace_id| {
+        const busy_id = try std.fmt.allocPrint(arena, "busy-{s}", .{workspace_id});
+        const busy = try appendTestChatTurn(&daemon, allocator, busy_id, workspace_id, root, "Juniper", "working", .running, 10);
+        if (std.mem.eql(u8, workspace_id, "ws-steer")) {
+            busy.request.provider = .codex;
+            busy.use_stub = true;
+            busy.active_turn_id = try allocator.dupe(u8, "provider-turn");
+        }
+    }
+
+    // 1. The scheduler's own run (its id is the schedule's pending run):
+    // the turn carries the routine sender, the tail's `user_sender` shows
+    // it, and the stored row lists it with the schedule's current name.
+    const start_prompt = try schedules.runPromptAlloc(arena, start_schedule);
+    try H.start(&daemon, root, start_run, "ws-routine", start_prompt);
+    {
+        const turn = takeQueuedAgentPrompt(&daemon, start_run).?;
+        defer turn.deinit(allocator);
+        try std.testing.expectEqualStrings("routine", turn.user_sender.?.kind);
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        var s: std.json.Stringify = .{ .writer = &out.writer };
+        try writeChatTurnTail(allocator, &s, turn, 0, 0, false, null);
+        const expected_tail = try std.fmt.allocPrint(arena, "\"user_sender\":{{\"kind\":\"routine\",\"schedule_id\":\"{s}\",\"name\":\"Morning check\"}}", .{start_schedule.id});
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), expected_tail) != null);
+        try std.testing.expectEqual(AcceptanceOwnership.owned, try stageAcceptedChatTurn(&daemon, turn));
+    }
+    const start_message_id = try std.fmt.allocPrint(arena, "turn:{s}:user", .{start_run});
+    {
+        const listed = try H.listedSender(&daemon, "ws-routine", start_message_id);
+        defer allocator.free(listed);
+        const expected = try std.fmt.allocPrint(arena, "{{\"kind\":\"routine\",\"schedule_id\":\"{s}\",\"name\":\"Morning check\"}}", .{start_schedule.id});
+        try std.testing.expectEqualStrings(expected, listed);
+    }
+    // A renamed schedule relabels; a deleted one lists an empty name ("Routine").
+    {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        try service.store.conn.exec("update schedules set name='Daily hello' where id=?", .{start_schedule.id});
+    }
+    {
+        const listed = try H.listedSender(&daemon, "ws-routine", start_message_id);
+        defer allocator.free(listed);
+        try std.testing.expect(std.mem.indexOf(u8, listed, "\"name\":\"Daily hello\"") != null);
+    }
+    {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        _ = try schedules.delete(service.store.conn, start_schedule.id);
+    }
+    {
+        const listed = try H.listedSender(&daemon, "ws-routine", start_message_id);
+        defer allocator.free(listed);
+        const expected = try std.fmt.allocPrint(arena, "{{\"kind\":\"routine\",\"schedule_id\":\"{s}\",\"name\":\"\"}}", .{start_schedule.id});
+        try std.testing.expectEqualStrings(expected, listed);
+    }
+
+    // 2. A run fired into a busy chat becomes a steer: the live steer event
+    // and the stored steer row both carry the routine sender.
+    const fired = try fireScheduleRun(&daemon, arena, service, steer_schedule);
+    try std.testing.expectEqualStrings("queued", fired.status);
+    {
+        const steered = daemon.findChatTurn("busy-ws-steer").?;
+        const payload = steered.events.items[steered.events.items.len - 1].payload_json;
+        const expected = try std.fmt.allocPrint(arena, "\"sender\":{{\"kind\":\"routine\",\"schedule_id\":\"{s}\",\"name\":\"Lint sweep\"}}", .{steer_schedule.id});
+        try std.testing.expect(std.mem.indexOf(u8, payload, expected) != null);
+    }
+    const steer_message_id = try std.fmt.allocPrint(arena, "turn:busy-ws-steer:steer:{s}", .{steer_schedule.pending_run_id.?});
+    try std.testing.expectEqual(@as(i64, 1), try H.count(&daemon, "select count(*) from message_senders where message_id=? and kind='routine' and schedule_id=?", .{ steer_message_id, steer_schedule.id }));
+
+    // 3. Text is never proof: the user's own message quoting the markup, and
+    // a client-chosen `schedule:` id that is not a pending run, stay the user's.
+    try H.start(&daemon, root, "t-literal", "ws-literal", start_prompt);
+    {
+        const turn = takeQueuedAgentPrompt(&daemon, "t-literal").?;
+        defer turn.deinit(allocator);
+        try std.testing.expect(turn.user_sender == null);
+        try std.testing.expectEqual(AcceptanceOwnership.owned, try stageAcceptedChatTurn(&daemon, turn));
+    }
+    const forged_id = try std.fmt.allocPrint(arena, "schedule:{s}:999", .{steer_schedule.id});
+    const forged_prompt = try schedules.runPromptAlloc(arena, steer_schedule);
+    try H.start(&daemon, root, forged_id, "ws-literal", forged_prompt);
+    {
+        const turn = takeQueuedAgentPrompt(&daemon, forged_id).?;
+        defer turn.deinit(allocator);
+        try std.testing.expect(turn.user_sender == null);
+        try std.testing.expectEqual(AcceptanceOwnership.owned, try stageAcceptedChatTurn(&daemon, turn));
+    }
+    {
+        const listed = try H.listedSender(&daemon, "ws-literal", "turn:t-literal:user");
+        defer allocator.free(listed);
+        try std.testing.expectEqualStrings("null", listed);
+        try std.testing.expectEqual(@as(i64, 0), try H.count(&daemon, "select count(*) from message_senders where message_id='turn:t-literal:user'", .{}));
+    }
+
+    // 4. Backfill (runs once when the column is added): runs stored before
+    // the daemon stamped them are labeled from the scheduler-minted turn id
+    // plus its envelope for the same schedule; a mismatched envelope, a
+    // plain message quoting the markup, and an already stamped row are not.
+    {
+        lockStoreService(service);
+        defer service.mutex.unlock();
+        const conn = service.store.conn;
+        try conn.exec("delete from message_senders where message_id=?", .{start_message_id});
+        const mismatched = try std.fmt.allocPrint(arena, "<verde_schedule id=\"sch-other\" name=\"x\">y</verde_schedule>\n\nz", .{});
+        try conn.exec(
+            \\insert into messages(thread_id, sort_index, role, author, body, message_id)
+            \\select th.id, 900, 0, 'You', ?, 'turn:t-old:steer:schedule:sch-old:5' from threads th join workspaces w on w.id = th.workspace_id
+            \\where w.workspace_id = 'ws-literal' and th.local_thread_id = 'local-thread'
+        , .{"<verde_schedule id=\"sch-old\" name=\"Old\">x</verde_schedule>\n\nold steer"});
+        try conn.exec(
+            \\insert into messages(thread_id, sort_index, role, author, body, message_id)
+            \\select th.id, 901, 0, 'You', ?, 'turn:t-old:steer:schedule:sch-old:6' from threads th join workspaces w on w.id = th.workspace_id
+            \\where w.workspace_id = 'ws-literal' and th.local_thread_id = 'local-thread'
+        , .{mismatched});
+        // Restored start run + the forged id (its envelope names the steer
+        // schedule, matching its id): both labeled; t-literal is not.
+        try std.testing.expectEqual(@as(usize, 3), try message_senders.backfillRoutines(conn));
+        try std.testing.expectEqual(@as(usize, 0), try message_senders.backfillRoutines(conn));
+    }
+    try std.testing.expectEqual(@as(i64, 1), try H.count(&daemon, "select count(*) from message_senders where message_id=? and kind='routine' and schedule_id=?", .{ start_message_id, start_schedule.id }));
+    try std.testing.expectEqual(@as(i64, 1), try H.count(&daemon, "select count(*) from message_senders where message_id='turn:t-old:steer:schedule:sch-old:5' and schedule_id='sch-old'", .{}));
+    try std.testing.expectEqual(@as(i64, 0), try H.count(&daemon, "select count(*) from message_senders where message_id='turn:t-old:steer:schedule:sch-old:6'", .{}));
+    try std.testing.expectEqual(@as(i64, 0), try H.count(&daemon, "select count(*) from message_senders where message_id='turn:t-literal:user'", .{}));
 }
 
 /// Real-time voice: provider list, key configuration, and session minting.

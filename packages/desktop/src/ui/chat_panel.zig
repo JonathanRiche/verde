@@ -8328,6 +8328,9 @@ const ScheduledRun = struct {
 /// runPromptAlloc); show only the task prompt, labelled with the schedule.
 fn scheduledRun(role: app_state.ChatRole, body: []const u8) ?ScheduledRun {
     if (role != .user) return null;
+    // Only rows the daemon marked as a routine run (sender kind `routine`);
+    // a user's own message that quotes the markup stays verbatim.
+    if (message_senders.routineForBody(body) == null) return null;
     const open = "<verde_schedule id=\"";
     const name_attr = "\" name=\"";
     const close = "</verde_schedule>";
@@ -11398,7 +11401,10 @@ fn renderTranscriptBubbleFromParts(
     }
     if (scheduledRun(role, body_raw)) |run| {
         var label_buf: [256]u8 = undefined;
-        const label = std.fmt.bufPrint(&label_buf, "Scheduled \u{00B7} {s}", .{run.name}) catch "Scheduled";
+        // The schedule's current name from the daemon; "Routine" once deleted.
+        const routine = message_senders.routineForBody(body_raw);
+        const routine_name = if (routine) |entry| entry.name.slice() else run.name;
+        const label = if (routine_name.len == 0) "Routine" else std.fmt.bufPrint(&label_buf, "Routine \u{00B7} {s}", .{routine_name}) catch "Routine";
         return renderTranscriptBubbleFromParts(state, column, y, height, role, label, run.prompt, muted_body, assistant_plain_layout, clip, message_index, streaming, active);
     }
     const bubble_width = if (role == .user) column.w * 0.62 else column.w;
@@ -14401,6 +14407,13 @@ test "pointer hits skip layout rows that outlived their messages" {
 
 test "scheduled turns show the schedule name and only the task prompt" {
     const body = "<verde_schedule id=\"sch-1\" name=\"Monitor release\">This turn was started by a Verde scheduled task. Do the task and report the result briefly.</verde_schedule>\n\nCheck CI.";
+    // Text alone is never proof: until the daemon marks the row a routine
+    // run, a user's message quoting the markup stays verbatim.
+    message_senders.reset();
+    defer message_senders.reset();
+    try std.testing.expect(scheduledRun(.user, body) == null);
+    try std.testing.expectEqualStrings(body, transcriptDisplayBody(.user, body));
+    message_senders.putRoutine(body, .{});
     const run = scheduledRun(.user, body).?;
     try std.testing.expectEqualStrings("Monitor release", run.name);
     try std.testing.expectEqualStrings("Check CI.", run.prompt);

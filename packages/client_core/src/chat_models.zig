@@ -23,7 +23,11 @@ pub const BackgroundTask = struct { row_id: []const u8, task_id: ?[]const u8 = n
 /// `kind` "background_task" rows carry `background`; their `body` is the command alone.
 /// Who sent a user-side row when it was not the human (R6): `kind` is `companion` (or newer);
 /// `name` is the name stored when it was sent (prefer the roster's current name for `companion_id`).
-pub const Sender = struct { kind: []const u8, companion_id: []const u8 = "", name: []const u8 = "" };
+/// Kind `routine` (daemon-proven scheduled routine run): `schedule_id` names the schedule and `name`
+/// is its current name, "" once deleted (label it "Routine"). Render such a row as a compact routine
+/// event ("⏰ Routine · name · time"), not a user bubble; its `body` is already the routine's prompt
+/// without the `<verde_schedule>` envelope.
+pub const Sender = struct { kind: []const u8, companion_id: []const u8 = "", name: []const u8 = "", schedule_id: []const u8 = "" };
 /// Who reacted (R8): `kind` is `user` (you, on any device) or `companion` (with its id and name).
 pub const Reactor = struct { kind: []const u8, companion_id: ?[]const u8 = null, name: ?[]const u8 = null };
 /// One emoji's chip under a message; `mine` is true when you reacted with it.

@@ -133,6 +133,7 @@ data class ChatSender(
     val `kind`: String,
     val `companion_id`: String = "",
     val `name`: String = "",
+    val `schedule_id`: String = "",
 )
 
 @Serializable

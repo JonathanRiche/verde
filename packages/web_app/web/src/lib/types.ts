@@ -1,4 +1,4 @@
-import type { CompanionSender } from './message_sender'
+import type { MessageSender } from './message_sender'
 import type { Reaction } from './reactions'
 export type Source = 'daemon' | 'live' | 'mock'
 
@@ -24,8 +24,9 @@ export interface Message {
   tool_call_kind?: string | null
   tool_call_status?: string | null
   created_at_ms?: number | null
-  /// Set when a companion sent this row (Revision R6); absent means the human.
-  sender?: CompanionSender | null
+  /// Set when a companion sent this row (Revision R6) or a scheduled routine
+  /// started it; absent means the human.
+  sender?: MessageSender | null
   /// Reaction chips (Revision R8).
   reactions?: Reaction[]
 }

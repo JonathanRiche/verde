@@ -162,6 +162,8 @@ func liveToolItemIDs(_ items: [TranscriptItem], turnActive: Bool) -> Set<String>
     for item in items.reversed() {
         switch item {
         case .message(let row) where row.role == "user": return out
+        // A routine run's prompt starts its turn just like a user message does.
+        case .routine: return out
         case .tool, .toolGroup: out.insert(item.id)
         default: break
         }

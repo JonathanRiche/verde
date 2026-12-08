@@ -22,6 +22,11 @@ internal sealed interface TranscriptItem {
     data class Think(val row: ChatRow) : TranscriptItem { override val key get() = "r:" + row.id }
     /** "Changed files" VERDE_DIFF_V2 summary row — D-07 replaces the default renderer. */
     data class Diff(val row: ChatRow) : TranscriptItem { override val key get() = "r:" + row.id }
+    /**
+     * A scheduled routine run's prompt (daemon-proven: `sender.kind == "routine"`): one compact
+     * event line ("Routine · name · time") that expands to the prompt, never a user bubble.
+     */
+    data class Routine(val row: ChatRow) : TranscriptItem { override val key get() = "r:" + row.id }
     /** System notices, including A-09 access-cap notices. */
     data class Notice(val row: ChatRow) : TranscriptItem { override val key get() = "r:" + row.id }
     /** The latest provider usage summary, parsed by the core. */
@@ -74,6 +79,7 @@ internal fun mergeInlineAt(items: List<TranscriptItem>, extras: List<InlineAt>):
         is TranscriptItem.Think -> item.row.created_at_ms
         is TranscriptItem.Diff -> item.row.created_at_ms
         is TranscriptItem.Notice -> item.row.created_at_ms
+        is TranscriptItem.Routine -> item.row.created_at_ms
         is TranscriptItem.Usage -> item.row.created_at_ms
         is TranscriptItem.ChildNotice -> item.row.created_at_ms
         is TranscriptItem.Voice -> item.rows.lastOrNull()?.created_at_ms
@@ -244,6 +250,8 @@ internal fun transcriptItems(view: ChatThreadView): List<TranscriptItem> {
             isDiffRow(row) -> TranscriptItem.Diff(row)
             isThinkRow(row) -> TranscriptItem.Think(row)
             index == lastUsage -> TranscriptItem.Usage(row, view.usage!!)
+            // Provenance comes only from the core's sender, never from the body's markup.
+            isRoutineRow(row) -> TranscriptItem.Routine(row)
             // R6: a steer stored as "system" is still a message (from an agent), not a notice.
             row.role == "system" && parentSteerBody(row.role, row.body) == null -> TranscriptItem.Notice(row)
             else -> TranscriptItem.Message(row)
@@ -256,6 +264,13 @@ internal fun transcriptItems(view: ChatThreadView): List<TranscriptItem> {
     view.turn?.takeIf { activeTurn(it.status) }?.let { out.add(TranscriptItem.Working(it, it.status == "waiting_approval" || view.approval != null)) }
     return out
 }
+
+/** A scheduled routine run's prompt row, as marked by the daemon (the core already stripped the envelope). */
+internal fun isRoutineRow(row: ChatRow) = row.sender?.kind == "routine"
+
+/** "Routine · Morning check", or just "Routine" once the schedule was deleted. */
+internal fun routineLabel(row: ChatRow): String =
+    row.sender?.name?.trim()?.takeIf { it.isNotEmpty() }?.let { "Routine \u00b7 $it" } ?: "Routine"
 
 /** A C10 background command row (the core strips its task ID / log / PID / stop lines). */
 internal fun isBackgroundRow(row: ChatRow) = row.kind == "background_task" && row.background != null

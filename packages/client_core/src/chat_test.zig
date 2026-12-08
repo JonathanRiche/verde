@@ -1224,6 +1224,66 @@ test "rows carry the companion sender from stored messages, the tail's user_send
     try expect(std.mem.indexOf(u8, json, "\"sender\":{\"kind\":\"companion\"") != null);
 }
 
+// ---- Routine provenance (scheduled routine runs) ----
+
+fn threadRow(f: *Fixture, id: []const u8) !V {
+    const data = p.get(try f.query("thread"), "data");
+    for (p.rows(p.get(data, "rows"))) |r| if (h.eq(p.s(r, "id"), id) or h.eq(p.s(r, "message_id"), id)) return r;
+    return error.MissingRow;
+}
+
+test "routine senders map to compact routine rows with the envelope stripped; literal markup stays the user's" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    _ = try f.intent("thread_open", .{});
+    _ = try f.storage(null, false);
+    const envelope = "<verde_schedule id=\"sch-1\" name=\"Morning check\">This turn was started by a Verde scheduled task. Do the task and report the result briefly.</verde_schedule>\n\nSay hi.";
+    var page0 = try h.parse(f.a(), @embedFile("fixtures/chat/page-0.json"));
+    const items = page0.object.getPtr("messages").?.array.items;
+    // Stored routine run (reopened transcript).
+    try items[0].object.put(f.a(), "role", .{ .string = "user" });
+    try items[0].object.put(f.a(), "body", .{ .string = envelope });
+    try items[0].object.put(f.a(), "sender", try f.value(.{ .kind = "routine", .schedule_id = "sch-1", .name = "Morning check" }));
+    // A routine whose schedule was deleted: still a routine, empty name.
+    try items[1].object.put(f.a(), "role", .{ .string = "user" });
+    try items[1].object.put(f.a(), "body", .{ .string = envelope });
+    try items[1].object.put(f.a(), "sender", try f.value(.{ .kind = "routine", .schedule_id = "sch-gone", .name = "" }));
+    // The user typed the markup themselves: no sender, kept verbatim.
+    try items[2].object.put(f.a(), "role", .{ .string = "user" });
+    try items[2].object.put(f.a(), "body", .{ .string = envelope });
+    _ = try f.response("chat.message.list", page0, null);
+    if (@import("chat_catalogs.zig").supportsModelDiscovery(f.host.state.chat.threads[0].metadata.provider)) try f.reply("provider.models.list", .{ .models = .{} });
+
+    const stored = try threadRow(&f, "old-5");
+    try eql("routine", p.s(p.get(stored, "sender"), "kind"));
+    try eql("sch-1", p.s(p.get(stored, "sender"), "schedule_id"));
+    try eql("Morning check", p.s(p.get(stored, "sender"), "name"));
+    try eql("Say hi.", p.s(stored, "body"));
+    const deleted = try threadRow(&f, "old-6");
+    try eql("routine", p.s(p.get(deleted, "sender"), "kind"));
+    try eql("", p.s(p.get(deleted, "sender"), "name"));
+    try eql("Say hi.", p.s(deleted, "body"));
+    const literal = try threadRow(&f, "old-7");
+    try expect(p.get(literal, "sender") == .null);
+    try eql(envelope, p.s(literal, "body"));
+
+    // Live delivery: the tail's user_sender marks the running turn's prompt.
+    try f.seedTurn();
+    try f.tail(.{ .status = "running", .user_message_id = "turn:schedule:sch-1:5:user", .user_prompt = envelope, .user_sender = .{ .kind = "routine", .schedule_id = "sch-1", .name = "Morning check" }, .events = .{
+        .{ .seq = 1, .kind = "assistant_delta", .payload_json = "{\"text\":\"Hi!\"}" },
+    } });
+    const live = try threadRow(&f, "turn:schedule:sch-1:5:user");
+    try eql("routine", p.s(p.get(live, "sender"), "kind"));
+    try eql("Say hi.", p.s(live, "body"));
+}
+
+test "routinePrompt strips only a leading scheduler envelope" {
+    try eql("Run lint.", chat.routinePrompt("<verde_schedule id=\"a\" name=\"b\">x</verde_schedule>\n\nRun lint."));
+    try eql("plain", chat.routinePrompt("plain"));
+    try eql("see <verde_schedule id=\"a\">x</verde_schedule>", chat.routinePrompt("see <verde_schedule id=\"a\">x</verde_schedule>"));
+    try eql("<verde_schedule id=\"a\">unterminated", chat.routinePrompt("<verde_schedule id=\"a\">unterminated"));
+}
+
 // ---- R8: reactions ----
 
 fn reactionsOfRow(f: *Fixture, id: []const u8) ![]const V {

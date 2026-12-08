@@ -849,6 +849,7 @@ private struct TranscriptRow: View {
         case .working(let turn, let waiting): WorkingRow(turn: turn, waitingApproval: waiting)
         case .approval(let approval): ApprovalCard(approval: approval, controller: model.approvals, disclosure: model.disclosure)
         case .background(let rows): BackgroundTaskCard(rows: rows, disclosure: model.disclosure)
+        case .routine(let row): RoutineRow(row: row, model: model)
         }
     }
 }
@@ -1292,6 +1293,51 @@ private struct NoticeRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         // S32: System rows are neutral, as on Android; amber is only for what waits on you.
         .background(VerdeTheme.alternate, in: RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+/// A scheduled routine's run: one compact event line ("Routine · name · time") instead of the
+/// prompt as your bubble. Tapping it shows the prompt (selectable, with Copy); the companion's
+/// reply follows as usual. Expansion is kept per row id.
+private struct RoutineRow: View {
+    let row: ChatRow
+    let model: TranscriptModel
+    @Environment(\.compactChat) private var compact
+
+    var body: some View {
+        let key = "\(row.id):routine"
+        let expanded = model.disclosure.flag(key)
+        let prompt = row.body.trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = routineLabel(row)
+        VStack(alignment: .leading, spacing: 4) {
+            Button { model.disclosure.toggle(key) } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "alarm").font(.system(size: 12)).accessibilityHidden(true)
+                    Text(label).lineLimit(1).truncationMode(.tail)
+                    if !prompt.isEmpty { DisclosureChevron(expanded: expanded) }
+                }
+                .font(compact ? VerdeTheme.ui(12) : Font.caption.weight(.medium)).foregroundStyle(.secondary)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(prompt.isEmpty)
+            .accessibilityLabel(label)
+            .accessibilityHint(prompt.isEmpty ? "" : (expanded ? "Hides the routine's prompt." : "Shows the routine's prompt."))
+            .accessibilityValue(prompt.isEmpty ? "" : (expanded ? "Expanded" : "Collapsed"))
+            .accessibilityIdentifier("routine-row")
+            if expanded && !prompt.isEmpty {
+                Text(prompt).font(VerdeTheme.ui(compact ? 13 : 14)).foregroundStyle(VerdeTheme.muted)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10).padding(.vertical, 8)
+                    .background(VerdeTheme.alternate, in: RoundedRectangle(cornerRadius: 10))
+                    .contextMenu { Button { UIPasteboard.general.string = prompt } label: { Label("Copy", systemImage: "doc.on.doc") } }
+                    .accessibilityIdentifier("routine-prompt")
+            }
+        }
+        .padding(.horizontal, compact ? 0 : 4).padding(.vertical, 2)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

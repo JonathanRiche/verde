@@ -529,6 +529,7 @@ struct ChatSender: Codable {
     var `kind`: String
     var `companion_id`: String = ""
     var `name`: String = ""
+    var `schedule_id`: String = ""
 }
 
 extension ChatSender {
@@ -536,6 +537,7 @@ extension ChatSender {
         case `kind`
         case `companion_id`
         case `name`
+        case `schedule_id`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -546,12 +548,16 @@ extension ChatSender {
         if !c.contains(.`name`) { self.`name` = "" } else {
         self.`name` = try c.decode(String.self, forKey: .`name`)
         }
+        if !c.contains(.`schedule_id`) { self.`schedule_id` = "" } else {
+        self.`schedule_id` = try c.decode(String.self, forKey: .`schedule_id`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(self.`kind`, forKey: .`kind`)
         try c.encode(self.`companion_id`, forKey: .`companion_id`)
         try c.encode(self.`name`, forKey: .`name`)
+        try c.encode(self.`schedule_id`, forKey: .`schedule_id`)
     }
 }
 

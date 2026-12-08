@@ -6207,6 +6207,8 @@ pub fn applyDaemonChatTurnTailValue(self: anytype, thread: *ChatThread, root: st
     if (jsonValueString(result.object.get("user_message_id") orelse .null)) |user_message_id| {
         // R6: a companion-sent prompt carries its sender.
         message_senders.noteJson(user_message_id, result.object.get("user_sender"));
+        // A routine run's prompt is drawn as the routine, not as the user's.
+        if (jsonValueString(result.object.get("user_prompt") orelse .null)) |prompt| message_senders.noteRoutineJson(result.object.get("user_sender"), prompt);
         if (jsonValueString(result.object.get("user_prompt") orelse .null)) |user_prompt| {
             if (!threadHasMessageId(thread, user_message_id)) {
                 // Agent-sent prompts carry their sender; only human prompts read "You".
@@ -6320,6 +6322,7 @@ pub fn applyDaemonChatEventLocked(self: anytype, send_state: *SendState, kind: [
         errdefer if (payload_message_id) |value| std.heap.page_allocator.free(value);
         // R6: a companion's steer or message names its sender.
         if (payload_message_id) |value| message_senders.noteJson(value, object.get("sender"));
+        message_senders.noteRoutineJson(object.get("sender"), body);
         var event: PendingTimelineEvent = .{
             .role = .system,
             .author = owned_author,
@@ -7112,6 +7115,7 @@ fn appendStoreMessageToThread(
     if (message_id) |value| {
         message_senders.noteJson(value, object.get("sender"));
         message_reactions.noteJson(value, object.get("reactions"), false);
+        message_senders.noteRoutineJson(object.get("sender"), body);
     }
 
     try thread.messages.append(allocator, .{

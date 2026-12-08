@@ -1,7 +1,9 @@
 /// Who sent a transcript row (Revision R6) and steer unwrapping.
 ///
 /// Rows a companion sent carry `sender: {kind:"companion", companion_id, name}`;
-/// everything else is the human ("You"). Steers arrive fenced for the provider
+/// rows a scheduled routine started carry
+/// `sender: {kind:"routine", schedule_id, name}` (name "" once the schedule is
+/// deleted); everything else is the human ("You"). Steers arrive fenced for the provider
 /// (`<verde_parent_message from_thread="…">…</verde_parent_message>` plus a
 /// "(Steering from …)" or delegation trailer); the UI only ever shows the
 /// inner words.
@@ -12,9 +14,25 @@ export interface CompanionSender {
   name: string
 }
 
-export function parseSender(raw: unknown): CompanionSender | null {
+export interface RoutineSender {
+  kind: 'routine'
+  schedule_id: string
+  /// The schedule's current name; "" when the schedule was deleted.
+  name: string
+}
+
+export type MessageSender = CompanionSender | RoutineSender
+
+export function parseSender(raw: unknown): MessageSender | null {
   if (!raw || typeof raw !== 'object') return null
   const row = raw as Record<string, unknown>
+  if (row.kind === 'routine') {
+    return {
+      kind: 'routine',
+      schedule_id: typeof row.schedule_id === 'string' ? row.schedule_id : '',
+      name: typeof row.name === 'string' ? row.name : '',
+    }
+  }
   if (row.kind !== 'companion') return null
   const companion_id = typeof row.companion_id === 'string' ? row.companion_id : ''
   const name = typeof row.name === 'string' ? row.name : ''
@@ -45,12 +63,31 @@ export const parentSteerBody = (body: string): string | null => parentSteer(body
 /// A steer row id (`turn:<t>:steer:<id>` stored, `<turn>-steer-<id>` live).
 export const isSteerId = (message_id: string | undefined) => Boolean(message_id && /(^|[:-])steer[:-]/.test(message_id))
 
+const SCHEDULE_OPEN = '<verde_schedule'
+const SCHEDULE_CLOSE = '</verde_schedule>'
+
+/// The prompt of a routine run: the text after the scheduler's leading
+/// `<verde_schedule …>…</verde_schedule>` envelope, leading whitespace
+/// trimmed. Call only for rows the daemon labeled `sender.kind === "routine"`;
+/// a body without the envelope is returned as is.
+export function routinePrompt(body: string): string {
+  if (!body.startsWith(SCHEDULE_OPEN)) return body
+  const end = body.indexOf(SCHEDULE_CLOSE)
+  if (end < 0) return body
+  return body.slice(end + SCHEDULE_CLOSE.length).trimStart()
+}
+
+/// "Routine · <name>", or just "Routine" once the schedule was deleted.
+export const routineLabel = (name: string) => (name ? `Routine · ${name}` : 'Routine')
+
 /// How a row is attributed. Fenced steers always come from an agent: the
 /// sending companion (by `sender`, else the wrapper's `from_thread` when it is
 /// a known companion thread), otherwise a generic "Agent". Only unfenced rows
-/// are the human's ("You", "steered" for an unfenced steer).
+/// are the human's ("You", "steered" for an unfenced steer). A routine row
+/// (trusted daemon `sender`, never inferred from text) shows its prompt with
+/// the scheduler envelope stripped.
 export interface RowAttribution {
-  who: 'you' | 'companion' | 'agent' | 'other'
+  who: 'you' | 'companion' | 'agent' | 'routine' | 'other'
   companion_id: string
   name: string
   steered: boolean
@@ -63,12 +100,15 @@ export interface Roster {
 }
 
 export function attributeRow(
-  message: { message_id?: string; role: string; body: string; sender?: CompanionSender | null },
+  message: { message_id?: string; role: string; body: string; sender?: MessageSender | null },
   roster: Roster,
 ): RowAttribution {
   const fenced = parentSteer(message.body)
   const body = fenced ? fenced.text : message.body
   const sender = message.sender
+  if (sender?.kind === 'routine') {
+    return { who: 'routine', companion_id: '', name: sender.name, steered: Boolean(fenced) || isSteerId(message.message_id), body: routinePrompt(body) }
+  }
   if (sender?.kind === 'companion') {
     const name = (sender.companion_id && roster.nameOf(sender.companion_id)) || sender.name || 'Companion'
     return { who: 'companion', companion_id: sender.companion_id, name, steered: Boolean(fenced) || isSteerId(message.message_id), body }
@@ -83,4 +123,21 @@ export function attributeRow(
     return { who: 'you', companion_id: '', name: 'You', steered: isSteerId(message.message_id), body }
   }
   return { who: 'other', companion_id: '', name: '', steered: false, body }
+}
+
+/// The live user row a `chat.turn.tail` result announces for a turn another
+/// sender started (a companion or a scheduled routine): `user_prompt` keyed
+/// by `user_message_id`, attributed by `user_sender`. Human turns return null
+/// because the sending client already shows its own optimistic row. Live rows
+/// carry no timestamp.
+export function tailUserRow(
+  result: { user_message_id?: unknown; user_prompt?: unknown; user_sender?: unknown } | null | undefined,
+  turn_id: string,
+): { message_id: string; role: 'user'; author: string; body: string; sender: MessageSender } | null {
+  if (!result || typeof result.user_prompt !== 'string') return null
+  const sender = parseSender(result.user_sender)
+  if (!sender) return null
+  const message_id = typeof result.user_message_id === 'string' && result.user_message_id ? result.user_message_id : `${turn_id}-user`
+  const author = sender.kind === 'routine' ? routineLabel(sender.name) : sender.name || 'Companion'
+  return { message_id, role: 'user', author, body: result.user_prompt, sender }
 }

@@ -5,6 +5,11 @@
 //! GUI keeps them in this side table keyed by message id, so transcript rows
 //! (committed or pending) look them up without a new owned field on every
 //! message copy. Bounded; filled from worker and render threads.
+//!
+//! Routine runs (daemon sender kind `routine`) are kept by the exact prompt
+//! body, because the transcript renderer sees role and body only: a body is
+//! drawn as a routine run only when the daemon marked a row with that body as
+//! one, never because it merely contains the `<verde_schedule>` markup.
 
 const std = @import("std");
 const state_sync = @import("sync.zig");
@@ -55,6 +60,45 @@ pub fn get(message_id: ?[]const u8) ?Sender {
     return map.get(id);
 }
 
+/// A daemon-proven routine run: the schedule's current name ("" once the
+/// schedule was deleted).
+pub const Routine = struct {
+    name: companion_roster.Text(96) = .{},
+};
+
+var routines: std.AutoHashMapUnmanaged(u64, Routine) = .empty;
+
+/// Records `body` as a routine run's prompt when `sender` (a JSON `sender`
+/// or `user_sender`) is a daemon `routine` sender; ignores anything else.
+pub fn noteRoutineJson(sender: ?std.json.Value, body: []const u8) void {
+    const value = sender orelse return;
+    if (value != .object or body.len == 0) return;
+    const kind = value.object.get("kind") orelse return;
+    if (kind != .string or !std.mem.eql(u8, kind.string, "routine")) return;
+    var entry: Routine = .{};
+    if (value.object.get("name")) |name| if (name == .string) entry.name.set(name.string);
+    putRoutine(body, entry);
+}
+
+pub fn putRoutine(body: []const u8, entry: Routine) void {
+    const page = std.heap.page_allocator;
+    mutex.lock();
+    defer mutex.unlock();
+    if (routines.count() >= MAX_ENTRIES) routines.clearAndFree(page);
+    routines.put(page, bodyKey(body), entry) catch {};
+}
+
+/// The routine run whose prompt is exactly `body`, if the daemon marked one.
+pub fn routineForBody(body: []const u8) ?Routine {
+    mutex.lock();
+    defer mutex.unlock();
+    return routines.get(bodyKey(body));
+}
+
+fn bodyKey(body: []const u8) u64 {
+    return std.hash.Wyhash.hash(0x5eed_7a11, body);
+}
+
 /// Forgets everything (tests).
 pub fn reset() void {
     mutex.lock();
@@ -67,6 +111,7 @@ fn clearLocked() void {
     var keys = map.keyIterator();
     while (keys.next()) |key| page.free(key.*);
     map.clearAndFree(page);
+    routines.clearAndFree(page);
 }
 
 test "companion senders are kept by message id; others are ignored" {
@@ -85,4 +130,25 @@ test "companion senders are kept by message id; others are ignored" {
     try std.testing.expect(get("turn:t1:user") == null);
     try std.testing.expect(get("turn:t1:msg:1") == null);
     try std.testing.expect(get(null) == null);
+}
+
+test "routine runs are kept by their exact body; other senders and bodies are not" {
+    reset();
+    defer reset();
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
+        \\[{"kind":"routine","schedule_id":"sch-1","name":"Morning check"},{"kind":"companion","companion_id":"cmp_j","name":"Juniper"},{"kind":"routine","schedule_id":"sch-2","name":""}]
+    , .{});
+    defer parsed.deinit();
+    noteRoutineJson(parsed.value.array.items[0], "<verde_schedule id=\"sch-1\" name=\"Morning check\">x</verde_schedule>\n\nSay hi.");
+    noteRoutineJson(parsed.value.array.items[1], "hello");
+    noteRoutineJson(parsed.value.array.items[2], "gone");
+    noteRoutineJson(null, "nothing");
+    const found = routineForBody("<verde_schedule id=\"sch-1\" name=\"Morning check\">x</verde_schedule>\n\nSay hi.") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("Morning check", found.name.slice());
+    try std.testing.expectEqualStrings("", (routineForBody("gone") orelse return error.TestExpectedEqual).name.slice());
+    try std.testing.expect(routineForBody("hello") == null);
+    try std.testing.expect(routineForBody("<verde_schedule id=\"sch-1\" name=\"Morning check\">x</verde_schedule>\n\nSay bye.") == null);
+    // A routine sender is not a companion sender.
+    noteJson("turn:schedule:sch-1:5:user", parsed.value.array.items[0]);
+    try std.testing.expect(get("turn:schedule:sch-1:5:user") == null);
 }

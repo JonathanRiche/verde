@@ -92,6 +92,7 @@ internal data class TranscriptRenderers(
     val think: @Composable (TranscriptItem.Think, TranscriptContext) -> Unit = { item, ctx -> ThinkCard(item.row, ctx) },
     val diff: @Composable (TranscriptItem.Diff, TranscriptContext) -> Unit = { item, ctx -> DiffCard(item.row, ctx) },
     val notice: @Composable (TranscriptItem.Notice, TranscriptContext) -> Unit = { item, ctx -> NoticeRow(item.row, ctx) },
+    val routine: @Composable (TranscriptItem.Routine, TranscriptContext) -> Unit = { item, ctx -> RoutineRow(item.row, ctx.now) },
     val usage: @Composable (TranscriptItem.Usage, TranscriptContext) -> Unit = { item, _ -> UsageCard(item.usage) },
     val working: @Composable (TranscriptItem.Working, TranscriptContext) -> Unit = { item, ctx -> WorkingRow(item, ctx) },
     val approval: @Composable (TranscriptItem.Approval, TranscriptContext) -> Unit = ApprovalRenderer,
@@ -107,6 +108,7 @@ internal data class TranscriptRenderers(
         is TranscriptItem.Think -> think(item, ctx)
         is TranscriptItem.Diff -> diff(item, ctx)
         is TranscriptItem.Notice -> notice(item, ctx)
+        is TranscriptItem.Routine -> routine(item, ctx)
         is TranscriptItem.Usage -> usage(item, ctx)
         is TranscriptItem.Working -> working(item, ctx)
         is TranscriptItem.Approval -> approval(item, ctx)
@@ -734,6 +736,54 @@ internal fun NoticeRow(row: ChatRow, ctx: TranscriptContext) {
         .padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         if (row.author.isNotEmpty()) Text(row.author, style = MaterialTheme.typography.labelSmall, color = colors.onSecondaryContainer)
         MarkdownText(row.body, ctx.model, ctx.onCitation)
+    }
+}
+
+/** When a routine ran: the time today, else the date and time. Null when the (live) row has no time yet. */
+internal fun routineTimeLabel(atMs: Long?, nowMs: Long): String? {
+    if (atMs == null) return null
+    val day = java.text.SimpleDateFormat("yyyyMMdd", java.util.Locale.ROOT)
+    val date = java.util.Date(atMs)
+    val format = if (day.format(date) == day.format(java.util.Date(nowMs))) java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT)
+        else java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT)
+    return format.format(date)
+}
+
+/**
+ * A scheduled routine run (both transcripts): one compact muted line (clock icon, "Routine · name",
+ * the time, chevron) that is chrome; a tap shows the prompt as selectable text with Copy. No
+ * reactions. The expansion is keyed by row id so it survives recomposition and scrolling.
+ */
+@Composable
+internal fun RoutineRow(row: ChatRow, now: Long) {
+    val colors = MaterialTheme.colorScheme
+    val disclosure = rememberDisclosure("routine:" + row.id, false)
+    val label = routineLabel(row)
+    val time = routineTimeLabel(row.created_at_ms, now)
+    val prompt = row.body.trim()
+    Column(Modifier.fillMaxWidth().testTag("routine-row")) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 40.dp).clip(RoundedCornerShape(10.dp)).background(VerdeColors.PanelAlt).then(disclosure.track)
+            .clickable(enabled = prompt.isNotEmpty(), role = androidx.compose.ui.semantics.Role.Button,
+                onClickLabel = if (disclosure.expanded) "Hide prompt" else "Show prompt") { disclosure.toggle() }
+            .nameOnly(listOfNotNull(label, time).joinToString(", "),
+                state = if (prompt.isEmpty()) null else if (disclosure.expanded) "Expanded" else "Collapsed")
+            .padding(horizontal = 10.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Icon(androidx.compose.ui.res.painterResource(R.drawable.ic_schedule), contentDescription = null, tint = VerdeColors.Subtle,
+                modifier = Modifier.size(14.dp))
+            Text(label, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelMedium, color = VerdeColors.Muted,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            time?.let { Text("\u00b7 $it", style = MaterialTheme.typography.labelSmall, color = VerdeColors.Subtle, maxLines = 1) }
+            Spacer(Modifier.weight(1f))
+            if (prompt.isNotEmpty()) Chevron(disclosure.expanded)
+        }
+        if (disclosure.expanded && prompt.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 2.dp),
+            verticalAlignment = Alignment.Top) {
+            androidx.compose.foundation.text.selection.SelectionContainer(Modifier.weight(1f).padding(top = 8.dp)) {
+                Text(prompt, Modifier.testTag("routine-prompt"), style = MaterialTheme.typography.bodySmall, color = colors.onSurface)
+            }
+            CopyIconButton("Copy prompt") { prompt }
+        }
     }
 }
 

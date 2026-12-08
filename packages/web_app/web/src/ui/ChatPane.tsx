@@ -28,6 +28,7 @@ import { CompanionAvatar } from './CompanionAvatar'
 import { Reactable } from './Reactions'
 import { companion } from '../lib/companion_state'
 import { AskedChips, StartedBy } from './CompanionChatBits'
+import { RoutineEventRow } from './RoutineEventRow'
 import { copyText, decorateCodeBlocks } from '../lib/highlight'
 import { DiffLayoutToggle, DiffPatch } from './DiffView'
 import { SidePanelToggle } from './SidePanel'
@@ -1085,6 +1086,12 @@ export function TranscriptRow(props: { message: Message; pane: LivePane }) {
     },
   }))
   const html = () => renderMarkdown(props.message.body)
+
+  // A scheduled routine run (trusted daemon sender, never the body text): a
+  // compact expandable event row instead of a user bubble.
+  if (who().who === 'routine') {
+    return <RoutineEventRow message={props.message} name={who().name} prompt={who().body} steered={who().steered} />
+  }
 
   if (who().who !== 'other') {
     const sender = () => companion.companions().find((row) => row.id === who().companion_id)

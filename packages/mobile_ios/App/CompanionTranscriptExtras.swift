@@ -80,7 +80,7 @@ extension EnvironmentValues {
 func transcriptItemTime(_ item: TranscriptItem) -> Int64? {
     switch item {
     case .message(let row), .tool(let row), .think(let row), .diff(let row), .notice(let row), .usage(let row, _),
-         .childNotification(let row, _):
+         .childNotification(let row, _), .routine(let row):
         return row.created_at_ms
     case .toolGroup(let rows, _), .background(let rows): return rows.first?.created_at_ms
     case .working, .approval: return nil

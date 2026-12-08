@@ -1011,7 +1011,7 @@ fn messageRow(a: A, message: store.Message, fallback: []const u8, delivery: []co
     if (message.image) |image| if (images.len == 0) {
         try add(m.Attachment, a, &images, .{ .local_id = image.path, .name = baseName(image.path), .mime = image.mime, .byte_size = try decimal(a, image.byte_size), .reference = image.path, .status = "committed", .index = 0 });
     };
-    return .{ .message_id = if (message.message_id.len > 0) message.message_id else null, .id = if (message.message_id.len > 0) message.message_id else fallback, .role = message.role, .author = message.author, .body = message.body, .delivery = delivery, .created_at_ms = message.created_at_ms, .updated_at_ms = message.updated_at_ms, .attachments = images, .kind = if (message.tool_call_id != null) "tool" else "message", .tool = if (message.tool_call_id) |id| try toolView(a, id, message) else null, .sender = if (message.sender) |s| senderFrom(s.kind, s.companion_id, s.name) else null };
+    return .{ .message_id = if (message.message_id.len > 0) message.message_id else null, .id = if (message.message_id.len > 0) message.message_id else fallback, .role = message.role, .author = message.author, .body = message.body, .delivery = delivery, .created_at_ms = message.created_at_ms, .updated_at_ms = message.updated_at_ms, .attachments = images, .kind = if (message.tool_call_id != null) "tool" else "message", .tool = if (message.tool_call_id) |id| try toolView(a, id, message) else null, .sender = if (message.sender) |s| senderFrom(s.kind, s.companion_id, s.name, s.schedule_id) else null };
 }
 /// R6 `sender` (`{kind, companion_id, name}`) on a stored message, steer event or the tail's
 /// `user_sender`; null when absent (a human row).
@@ -1208,13 +1208,25 @@ fn replyToOf(v: V) ?m.ReplyTo {
 }
 fn senderOf(v: V) ?m.Sender {
     if (v != .object) return null;
-    return senderFrom(p.s(v, "kind"), p.s(v, "companion_id"), p.s(v, "name"));
+    return senderFrom(p.s(v, "kind"), p.s(v, "companion_id"), p.s(v, "name"), p.s(v, "schedule_id"));
 }
 /// As the daemon's `store.MessageSender`: `kind` defaults to `companion`; a sender naming
-/// no companion (no id and no name) is treated as absent.
-fn senderFrom(kind: []const u8, companion_id: []const u8, name: []const u8) ?m.Sender {
+/// no companion (no id and no name) is treated as absent. A `routine` sender (the daemon's
+/// proof that a scheduled routine delivered the row) keeps an empty name: its schedule was deleted.
+fn senderFrom(kind: []const u8, companion_id: []const u8, name: []const u8, schedule_id: []const u8) ?m.Sender {
+    if (eq(kind, "routine")) return .{ .kind = "routine", .schedule_id = schedule_id, .name = name };
     if (companion_id.len == 0 and name.len == 0) return null;
     return .{ .kind = if (kind.len > 0) kind else "companion", .companion_id = companion_id, .name = name };
+}
+/// The task prompt of a routine run's stored prompt: the text after the scheduler's
+/// `<verde_schedule …>…</verde_schedule>` envelope (daemon `schedules.runPromptAlloc`). Only
+/// applied to rows whose sender proves a routine, so a user's message quoting the markup stays
+/// verbatim. A body without the envelope is returned as is.
+pub fn routinePrompt(body: []const u8) []const u8 {
+    const close = "</verde_schedule>";
+    if (!std.mem.startsWith(u8, body, "<verde_schedule ")) return body;
+    const end = std.mem.indexOf(u8, body, close) orelse return body;
+    return std.mem.trimStart(u8, body[end + close.len ..], " \t\r\n");
 }
 /// The file name of a host path (POSIX or Windows separators); the full path stays in `reference`.
 fn baseName(path: []const u8) []const u8 {
@@ -1960,6 +1972,15 @@ pub fn query(a: A, state: *const h.State, selector: []const u8) E!?V {
         };
         if (!duplicate) try add(m.Row, a, &rows, overlay);
     }
+    // Routine runs show their prompt, never the scheduler's envelope.
+    for (rows, 0..) |r, index| if (r.sender) |sender| if (eq(sender.kind, "routine")) {
+        const copy = try a.dupe(m.Row, rows);
+        for (copy[index..]) |*row| if (row.sender) |s| if (eq(s.kind, "routine")) {
+            row.body = routinePrompt(row.body);
+        };
+        rows = copy;
+        break;
+    };
     if (t.reaction_overrides.len > 0) {
         const copy = try a.dupe(m.Row, rows);
         for (copy) |*r| if (overrideOf(t, r.message_id orelse r.id)) |reactions| {

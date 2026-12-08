@@ -429,10 +429,42 @@ pub const MessageReactor = struct {
 };
 
 pub const MessageSender = struct {
+    /// "companion" | "remote_companion" | "routine" (a scheduled routine run).
     kind: []const u8 = "companion",
     companion_id: []const u8 = "",
     name: []const u8 = "",
+    /// Kind "routine" only: the schedule that fired; `name` is then the
+    /// schedule's current name, "" once the schedule was deleted.
+    schedule_id: []const u8 = "",
+
+    /// Companion senders keep their pre-routine JSON; routine senders are
+    /// `{kind, schedule_id, name}`.
+    pub fn jsonStringify(self: MessageSender, s: anytype) !void {
+        try s.beginObject();
+        try s.objectField("kind");
+        try s.write(self.kind);
+        if (std.mem.eql(u8, self.kind, "routine")) {
+            try s.objectField("schedule_id");
+            try s.write(self.schedule_id);
+        } else {
+            try s.objectField("companion_id");
+            try s.write(self.companion_id);
+        }
+        try s.objectField("name");
+        try s.write(self.name);
+        try s.endObject();
+    }
 };
+
+test "routine senders encode their schedule and parse back" {
+    const allocator = std.testing.allocator;
+    const sent = try encode(allocator, Message{ .message_id = "turn:schedule:sch-1:5:user", .role = "user", .author = "Daily", .body = "x", .sender = .{ .kind = "routine", .schedule_id = "sch-1", .name = "Daily" } });
+    defer allocator.free(sent);
+    try std.testing.expect(std.mem.endsWith(u8, sent, ",\"sender\":{\"kind\":\"routine\",\"schedule_id\":\"sch-1\",\"name\":\"Daily\"}}"));
+    const parsed = try std.json.parseFromSlice(Message, allocator, sent, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("sch-1", parsed.value.sender.?.schedule_id);
+}
 
 /// Thread activity is Unix seconds. Older CLI clients wrote milliseconds;
 /// normalize those values before comparing or displaying persisted activity.

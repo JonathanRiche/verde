@@ -11,7 +11,7 @@ import {
   type PrefixTarget,
   type WebKeybindConfig,
 } from './keybinds'
-import { parseSender } from './message_sender'
+import { parseSender, tailUserRow } from './message_sender'
 import { parseReactions, type Reaction } from './reactions'
 import { COMPANIONS_WORKSPACE_ID, selectableWorkspaceId, userWorkspaces } from './companion_ids'
 import { dynamicModelOptions, type DynamicModelRow, type ModelOption } from './models'
@@ -2621,6 +2621,9 @@ export function createAppStore() {
     /// Author for flushed assistant segments, matching the committed rows'
     /// provider label so live and durable transcripts read identically.
     author_label: string
+    /// The turn's prompt when a companion or routine started it (the tail's
+    /// `user_prompt` + `user_sender`); human turns already show their own row.
+    user_row?: Message | null
   }
   const [tailApprovals, setTailApprovals] = createSignal<Record<string, PendingApproval | null>>({})
   const approvalTracker = createApprovalTracker()
@@ -2659,7 +2662,7 @@ export function createAppStore() {
 
   const overlayMessages = (pane: LivePane, tail: TurnTail): Message[] => {
     void pane
-    const rows = [...tail.parts]
+    const rows = tail.user_row ? [tail.user_row, ...tail.parts] : [...tail.parts]
     // Desktop parity: the streaming bubble is always present while a turn
     // works — its author slot carries the ticking Working/Thinking timer and
     // an empty stream shows the waiting placeholder. ChatPane renders the
@@ -2941,11 +2944,15 @@ export function createAppStore() {
         started_at_ms?: number
         page_last_seq?: number
         events?: Array<{ seq?: number; kind?: string; payload_json?: string }>
+        user_message_id?: string
+        user_prompt?: string
+        user_sender?: unknown
       }>(response)
       if (!result) {
         clearOverlay(key)
         return
       }
+      if (!tail.user_row) tail.user_row = tailUserRow(result, tail.turn_id)
       // Prefer the daemon's acceptance clock over any local estimate.
       if (typeof result.started_at_ms === 'number' && result.started_at_ms > 0) {
         tail.started_at_ms = result.started_at_ms
@@ -3370,7 +3377,14 @@ export function createAppStore() {
     if (!pane) return []
     const key = paneKey(pane.workspace_id, pane.pane_id)
     const committed = transcriptHistory.matches(key, transcriptIdentity(pane)) ? transcripts()[key] ?? [] : []
-    const overlay = overlays()[key]
+    let overlay = overlays()[key]
+    // The tail's sender-attributed prompt row yields to its committed copy.
+    const live_user = overlay?.[0]
+    if (live_user?.sender && live_user.role === 'user') {
+      for (let index = committed.length - 1; index >= 0; index--) {
+        if (committed[index].message_id === live_user.message_id) { overlay = overlay!.slice(1); break }
+      }
+    }
     return overlay?.length ? [...committed, ...overlay] : committed
   }
 

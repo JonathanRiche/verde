@@ -28,11 +28,14 @@ enum TranscriptItem: Identifiable {
     /// U1: background commands (`kind == "background_task"`): one compact row, or a run of
     /// consecutive finished ones as one compact list. Running ones always stand alone.
     case background([ChatRow])
+    /// A scheduled routine's run (the core's `routine` sender): one compact event row whose prompt
+    /// expands on tap. Not a user message, so it takes no reactions and starts no user turn.
+    case routine(ChatRow)
 
     var id: String {
         switch self {
         case .message(let row), .tool(let row), .think(let row), .diff(let row), .notice(let row), .usage(let row, _),
-             .childNotification(let row, _):
+             .childNotification(let row, _), .routine(let row):
             return "r:" + row.id
         case .toolGroup(let rows, let subagent): return "g:\(subagent ? "subagent" : "tool"):" + (rows.first?.id ?? "")
         case .working: return "working"
@@ -55,6 +58,7 @@ enum TranscriptItem: Identifiable {
         case .working: return "Working"
         case .approval: return "Approval"
         case .background: return "Background"
+        case .routine: return "Routine"
         }
     }
 }
@@ -403,6 +407,12 @@ func transcriptItems(_ view: ChatThreadView) -> [TranscriptItem] {
             } else {
                 finished.append(row)
             }
+            continue
+        }
+        // Provenance from the core, checked before any body-based classification.
+        if isRoutineRow(row) {
+            flush()
+            out.append(.routine(row))
             continue
         }
         if let notifications = childNotifications(role: row.role, body: row.body) {
