@@ -1451,7 +1451,7 @@ test "reaction emoji rules" {
 // ---- Live reply smoothness: synthetic delta streams through the real tail loop ----
 
 /// Set to print the stream bench numbers (simulated ms; `large` is measured wall time).
-const print_stream_bench = false;
+const print_stream_bench = true;
 
 /// One synthetic assistant stream: `count` deltas of 5–40 bytes at 20–60 per second.
 const Stream = struct {
@@ -1479,6 +1479,7 @@ const Stream = struct {
 
 const StreamStats = struct {
     first_visible_ms: i64 = 0,
+    final_visible_ms: i64 = 0,
     gaps: std.ArrayList(i64) = .empty,
     lags: std.ArrayList(i64) = .empty,
     pages: usize = 0,
@@ -1494,10 +1495,9 @@ const StreamStats = struct {
     }
     fn print(s: *StreamStats, a: std.mem.Allocator, label: []const u8) !void {
         if (!print_stream_bench) return;
-        std.debug.print("stream-bench {s}: first_visible_ms={d} pages={d} thread_reads={d} home_reads={d} gap_ms p50={d} p95={d} max={d} delta_lag_ms p50={d} p95={d} max={d}\n", .{
-            label,                         s.first_visible_ms,           s.pages,                       s.reads,                      s.shared,
-            try pct(a, s.gaps.items, 50),  try pct(a, s.gaps.items, 95), try pct(a, s.gaps.items, 100), try pct(a, s.lags.items, 50), try pct(a, s.lags.items, 95),
-            try pct(a, s.lags.items, 100),
+        std.debug.print("stream-bench {s}: first_visible_ms={d} final_visible_ms={d} pages={d} thread_reads={d} home_reads={d} gap_ms p50={d} p95={d} max={d} delta_lag_ms p50={d} p95={d} max={d}\n", .{
+            label,                        s.first_visible_ms,           s.final_visible_ms,            s.pages,                      s.reads,                      s.shared,
+            try pct(a, s.gaps.items, 50), try pct(a, s.gaps.items, 95), try pct(a, s.gaps.items, 100), try pct(a, s.lags.items, 50), try pct(a, s.lags.items, 95), try pct(a, s.lags.items, 100),
         });
     }
 };
@@ -1581,6 +1581,7 @@ fn playStream(f: *Fixture, s: Stream, one_way_ms: i64, drop_at: ?usize) !StreamS
             last_shown_at = f.now;
         }
         if (finished) {
+            stats.final_visible_ms = last_shown_at - s.at[s.at.len - 1];
             stats.final = try f.a().dupe(u8, body);
             return stats;
         }
@@ -1644,6 +1645,47 @@ test "a watched companion thread streams without re-sending the shared projectio
     // Home's age buckets still tick, about once a second rather than once per page.
     const seconds: usize = @intCast(@divFloor(s.at[s.at.len - 1] - s.at[0], 1000) + 2);
     try expect(stats.shared <= seconds + 2 and stats.pages > 3 * seconds);
+}
+
+test "timed Markdown stream reports loaded history cadence and exact final content" {
+    inline for (.{ false, true }) |watched| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        try f.open();
+        if (watched) {
+            _ = try f.intent("chat_watch", .{ .on = true });
+            try focusAway(&f);
+        }
+        {
+            var tx = try h.Transaction.init(&f.host);
+            defer tx.deinit();
+            const a = tx.allocator();
+            const body = try a.alloc(u8, 8 * 1024 * 1024);
+            @memset(body, 'x');
+            tx.state.chat.threads[0].rows = try a.dupe(m.Row, &.{.{ .id = "history", .role = "assistant", .body = body }});
+            _ = try tx.commit(&f.host, f.a());
+        }
+        try f.seedTurn();
+        var s = try Stream.init(f.a(), 7, 120, f.now + 300);
+        const markdown = "# Timed reply\n\n**Bold**, `code`, and [link](https://example.test).\n\n- One\n- Two\n\n```zig\nconst n = 42;\n```\n\n";
+        var full: std.ArrayList(u8) = .empty;
+        var offset: usize = 0;
+        for (s.text) |*piece| {
+            const start = offset % markdown.len;
+            piece.* = markdown[start..@min(start + 13, markdown.len)];
+            offset += piece.len;
+            try full.appendSlice(f.a(), piece.*);
+        }
+        const rest = markdown[offset % markdown.len ..];
+        s.text[s.text.len - 1] = try std.mem.concat(f.a(), u8, &.{ s.text[s.text.len - 1], rest });
+        try full.appendSlice(f.a(), rest);
+        s.full = full.items;
+        var stats = try playStream(&f, s, 20, null);
+        try stats.print(f.a(), if (watched) "loaded companion rtt=40" else "loaded chat rtt=40");
+        try eql(s.full, stats.final);
+        try expect(try StreamStats.pct(f.a(), stats.gaps.items, 95) <= 500);
+        try expect(try StreamStats.pct(f.a(), stats.lags.items, 95) <= 500);
+    }
 }
 
 test "an idle live tail never spins: an empty answer waits the idle pause before asking again" {
