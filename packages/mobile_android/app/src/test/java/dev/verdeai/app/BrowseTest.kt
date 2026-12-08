@@ -96,7 +96,9 @@ class BrowseTest {
         // The list is the sidebar; the detail beside it starts empty.
         compose.onNode(hasTestTag(CHAT_LIST) and hasAnyAncestor(hasTestTag(SHELL_SIDEBAR))).assertExists()
         compose.onNodeWithText("Pick a chat on the left.").assertExists()
-        compose.onNodeWithContentDescription("Collapse sidebar").performClick()
+        // In the 300dp docked sidebar, Collapse sidebar lives inside ⋯ so the device label fits.
+        compose.onNodeWithTag(LIST_MORE).performClick()
+        compose.onNodeWithTag(LIST_COLLAPSE).performClick()
         compose.onNodeWithTag(SHELL_RAIL).assertExists()
         compose.onNodeWithTag(SHELL_SIDEBAR).assertDoesNotExist()
         compose.onNodeWithContentDescription("Expand sidebar").performClick()

@@ -138,13 +138,14 @@ internal enum class TranscriptPlaceholder { Loading, Missing, Offline, Empty, Er
 internal fun transcriptPlaceholder(state: TranscriptState): TranscriptPlaceholder? {
     val thread = state.thread
     val host = state.browse.host
+    val unreachable = host?.connection_notice == true && host.connection in setOf("failed", "reconnecting", "offline")
     return when {
         thread != null && thread.rows.isNotEmpty() -> null
         thread?.page?.loading == true -> TranscriptPlaceholder.Loading
         thread?.error != null -> TranscriptPlaceholder.Error
-        thread != null && !thread.page.loading && state.focusError == null -> TranscriptPlaceholder.Empty
+        thread != null && !thread.page.loading -> TranscriptPlaceholder.Empty
         state.focusError == "thread_unavailable" -> TranscriptPlaceholder.Missing
-        state.fatal || !state.browse.networkAvailable || host?.phase == "failed" || needsPairing(state.browse) -> TranscriptPlaceholder.Offline
+        state.fatal || !state.browse.networkAvailable || host?.phase == "failed" || unreachable || needsPairing(state.browse) -> TranscriptPlaceholder.Offline
         else -> TranscriptPlaceholder.Loading
     }
 }
@@ -431,7 +432,7 @@ internal fun TranscriptScreen(
 }
 
 @Composable
-private fun BannerCard(banner: Banner, onRetry: () -> Unit, onHosts: () -> Unit) {
+internal fun BannerCard(banner: Banner, onRetry: () -> Unit, onHosts: () -> Unit) {
     Card(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
         colors = CardDefaults.cardColors(containerColor =
             if (banner.error) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.secondaryContainer)) {

@@ -52,6 +52,17 @@ internal const val DEVICE_CHIP = "device-chip"
 internal const val WORKSPACE_CHIP = "workspace-chip"
 internal const val LIST_NEW_CHAT = "list-new-chat"
 internal const val LIST_MORE = "list-more"
+internal const val LIST_HEADER = "list-header"
+internal const val LIST_COLLAPSE = "list-collapse"
+
+/**
+ * The list's one content inset: the header's first control, the workspace chip, the search field,
+ * section titles and the row icons (8dp row margin + 8dp row padding) all start here.
+ */
+internal val LIST_CONTENT_INSET = 16.dp
+
+/** Narrower than this (the docked sidebar), Collapse sidebar moves into ⋯ so the device label fits. */
+internal val HEADER_INLINE_COLLAPSE_MIN = 360.dp
 internal fun deviceLineTag(hostId: String) = "device-line-$hostId"
 internal fun listRowTag(row: ListRow) = "list-row-${row.key}"
 
@@ -70,6 +81,8 @@ internal class ChatListActions(
     val onHistory: () -> Unit,
     val onNewTerminal: () -> Unit,
     val onSettings: (() -> Unit)?,
+    /** ⋯ > Companions: every companion, full size (null before the host has companions). */
+    val onCompanions: (() -> Unit)? = null,
 )
 
 /**
@@ -104,28 +117,33 @@ internal fun ChatListScreen(
     val colorIndex = state.devices.mapIndexed { i, d -> d.hostId to i }.toMap()
     val scope = workspaceFilterLabel(state, filter)
     Column(modifier.fillMaxSize().background(VerdeColors.Panel).testTag(CHAT_LIST)) {
-        // ---- Context header ----
-        Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(start = 8.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            if (multi) DeviceMenu(state, filter, onFilter, colorIndex, actions, Modifier.weight(1f, fill = false))
-            else VerdeWordmark()
-            Spacer(Modifier.weight(1f))
-            IconButton(onClick = { onSearching(!searching); if (searching) onQuery("") },
-                modifier = Modifier.pointerHoverIcon(PointerIcon.Hand).named(if (searching) "Close search" else "Search chats")) {
-                Icon(if (searching) Icons.Filled.Close else Icons.Filled.Search, null)
-            }
-            companion?.let { CompanionHeaderButton(it) }
-            MoreMenu(actions)
-            onCollapse?.let {
-                IconButton(onClick = it, modifier = Modifier.pointerHoverIcon(PointerIcon.Hand).named("Collapse sidebar")) {
-                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, null)
+        // ---- Context header: [devices ▾] · Search · companion · ⋯ · ‹ (the sidebar's collapse) ----
+        // The device control takes what the icons leave, so the icons never shrink; in a narrow
+        // sidebar Collapse goes into ⋯ instead of squeezing the label.
+        BoxWithConstraints(Modifier.fillMaxWidth().testTag(LIST_HEADER)) {
+            val collapseInMenu = onCollapse != null && maxWidth < HEADER_INLINE_COLLAPSE_MIN
+            Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(start = LIST_CONTENT_INSET, end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Box(Modifier.weight(1f)) {
+                    if (multi) DeviceMenu(state, filter, onFilter, colorIndex, actions) else VerdeWordmark()
+                }
+                IconButton(onClick = { onSearching(!searching); if (searching) onQuery("") },
+                    modifier = Modifier.pointerHoverIcon(PointerIcon.Hand).named(if (searching) "Close search" else "Search chats")) {
+                    Icon(if (searching) Icons.Filled.Close else Icons.Filled.Search, null)
+                }
+                companion?.let { CompanionHeaderButton(it) }
+                MoreMenu(actions, onCollapse.takeIf { collapseInMenu })
+                if (!collapseInMenu) onCollapse?.let {
+                    IconButton(onClick = it, modifier = Modifier.pointerHoverIcon(PointerIcon.Hand).named("Collapse sidebar").testTag(LIST_COLLAPSE)) {
+                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, null)
+                    }
                 }
             }
         }
         if (paired.isNotEmpty()) WorkspaceMenu(state, filter, onFilter, scope, colorIndex, actions)
         if (searching) OutlinedTextField(query, onQuery, singleLine = true, placeholder = { Text("Search chats") },
             leadingIcon = { Icon(Icons.Filled.Search, null) },
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp).testTag("list-search"))
+            modifier = Modifier.fillMaxWidth().padding(horizontal = LIST_CONTENT_INSET, vertical = 4.dp).testTag("list-search"))
         // ---- One slim line per device that isn't simply online; never a list-wide spinner. ----
         visible.forEach { d -> DeviceLine(d, deviceStatus(d, state.networkAvailable), actions) }
         if (filter.scoped) ScopeShortcuts(filter, actions)
@@ -194,11 +212,12 @@ private fun DeviceMark(index: Int, size: androidx.compose.ui.unit.Dp = 8.dp) {
     Box(Modifier.size(size).background(deviceColor(index, VerdeColors.Accent, VerdeColors.dark), RoundedCornerShape(2.dp)))
 }
 
+/** A filter pill: what it filters by, its value and ▾. TalkBack reads "[name], drop down list". */
 @Composable
 private fun Chip(label: String, name: String, tag: String, modifier: Modifier = Modifier, leading: @Composable () -> Unit = {}, onClick: () -> Unit) {
     val shape = RoundedCornerShape(50)
     Row(modifier.heightIn(min = 40.dp).clip(shape).background(VerdeColors.PanelAlt, shape)
-        .clickable(role = Role.Button, onClick = onClick).pointerHoverIcon(PointerIcon.Hand).testTag(tag).nameOnly(name)
+        .clickable(role = Role.DropdownList, onClick = onClick).pointerHoverIcon(PointerIcon.Hand).testTag(tag).nameOnly(name)
         .padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         leading()
         Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
@@ -208,12 +227,16 @@ private fun Chip(label: String, name: String, tag: String, modifier: Modifier = 
 
 @Composable
 private fun DeviceMenu(state: DevicesState, filter: ListFilter, onFilter: (ListFilter) -> Unit, colors: Map<String, Int>,
-    actions: ChatListActions, modifier: Modifier) {
+    actions: ChatListActions, modifier: Modifier = Modifier) {
     var open by remember { mutableStateOf(false) }
     val chosen = state.devices.find { it.hostId == filter.device }
+    val label = chosen?.label ?: "All devices"
     Box(modifier) {
-        Chip(chosen?.label ?: "All devices", "Device filter: ${chosen?.label ?: "All devices"}", DEVICE_CHIP,
-            leading = { if (chosen != null) DeviceMark(colors[chosen.hostId] ?: 0) }) { open = true }
+        // A labelled dropdown, not a bare caret: devices icon, "All devices" (or the device), ▾.
+        Chip(label, "Devices: $label", DEVICE_CHIP, leading = {
+            Icon(painterResource(R.drawable.host_machine), null, Modifier.size(18.dp), tint = VerdeColors.Muted)
+            if (chosen != null) DeviceMark(colors[chosen.hostId] ?: 0)
+        }) { open = true }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }, containerColor = VerdeColors.PanelAlt) {
             LiveOverMenu()
             DropdownMenuItem(text = { Text("All connected devices") },
@@ -251,7 +274,7 @@ private fun WorkspaceMenu(state: DevicesState, filter: ListFilter, onFilter: (Li
     var closedOpen by remember { mutableStateOf(false) }
     val multi = pairedDevices(state.devices).size > 1
     val scoped = state.devices.find { it.hostId == filter.wsHost }?.workspaces?.items?.find { it.workspace_id == filter.wsId }
-    Box(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp)) {
+    Box(Modifier.fillMaxWidth().padding(horizontal = LIST_CONTENT_INSET, vertical = 2.dp)) {
         Chip(scope ?: "All workspaces", "Workspace filter: ${scope ?: "All workspaces"}", WORKSPACE_CHIP,
             leading = { if (scoped != null) WorkspaceChip(scoped, 20.dp) }) { closedOpen = false; open = true }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }, containerColor = VerdeColors.PanelAlt,
@@ -318,7 +341,7 @@ private fun WorkspaceMenu(state: DevicesState, filter: ListFilter, onFilter: (Li
 }
 
 @Composable
-private fun MoreMenu(actions: ChatListActions) {
+private fun MoreMenu(actions: ChatListActions, onCollapse: (() -> Unit)? = null) {
     var open by remember { mutableStateOf(false) }
     Box {
         IconButton(onClick = { open = true }, modifier = Modifier.pointerHoverIcon(PointerIcon.Hand).named("More").testTag(LIST_MORE)) {
@@ -326,9 +349,16 @@ private fun MoreMenu(actions: ChatListActions) {
         }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             LiveOverMenu()
+            actions.onCompanions?.let { companions -> DropdownMenuItem(text = { Text("Companions") }, onClick = { open = false; companions() }) }
             DropdownMenuItem(text = { Text("All chats") }, onClick = { open = false; actions.onHistory() })
             DropdownMenuItem(text = { Text("New terminal") }, onClick = { open = false; actions.onNewTerminal() })
             actions.onSettings?.let { settings -> DropdownMenuItem(text = { Text("Settings") }, onClick = { open = false; settings() }) }
+            // A narrow sidebar keeps its collapse control here, so the device label isn't squeezed.
+            onCollapse?.let { collapse ->
+                HorizontalDivider(color = VerdeColors.Border)
+                DropdownMenuItem(text = { Text("Collapse sidebar") }, modifier = Modifier.testTag(LIST_COLLAPSE),
+                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, null) }, onClick = { open = false; collapse() })
+            }
         }
     }
 }

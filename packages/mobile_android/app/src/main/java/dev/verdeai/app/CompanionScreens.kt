@@ -248,7 +248,7 @@ internal fun CompanionSheet(
                 val liveFull = live != null && liveUi?.active == true && liveExpanded
                 when {
                     liveFull && live != null -> LivePanel(live, liveName, onCollapse = { onLiveExpanded(false) })
-                    transcript != null && flags.loaded -> {
+                    transcript != null -> {
                         val knownThreads = remember(workspaces, active.workspace_id) {
                             workspaces.find { it.workspace_id == active.workspace_id }?.threads.orEmpty() +
                                 workspaces.filter { it.workspace_id != active.workspace_id }.flatMap { it.threads }
@@ -256,9 +256,14 @@ internal fun CompanionSheet(
                         CompanionConversation(transcript, active, knownThreads, voice, onBrain = { brainOnly = true },
                             onSelection = { companion.persistBrain(active, it) },
                             onCitation = { onCitation(active.workspace_id, it) },
-                            onOpenThread = { onOpenChat(active.workspace_id, it) })
+                            onOpenThread = { onOpenChat(active.workspace_id, it) },
+                            onRetry = { browse.refresh(); companion.refresh(); transcript.retry() })
                     }
-                    state.view?.can_edit != true -> Centered { Text("${active.displayName} will be ready when the host is reachable.") }
+                    state.view?.can_edit != true -> Centered {
+                        val label = browseState.row?.saved?.label ?: browseState.host?.label
+                        Text(if (label != null) "Can't reach $label." else "${active.displayName} will be ready when the host is reachable.")
+                        Button(onClick = { browse.refresh(); companion.refresh() }, shape = MaterialTheme.shapes.small) { Text("Retry") }
+                    }
                     // The daemon creates the thread with the companion; it shows once it has synced.
                     else -> Centered { CircularProgressIndicator(); Text("Waking ${active.displayName}…") }
                 }
@@ -547,7 +552,9 @@ internal fun CompanionConversation(model: TranscriptModel, active: CompanionEntr
     /** R2: crew pills, Remembered chips and needs-you cards among the rows (the full companion screen). */
     inline: (List<TranscriptItem>) -> List<TranscriptItem> = { it },
     /** R3: the composer's model/effort/speed changed; the companion's brain follows. */
-    onSelection: ((ChatSelection) -> Unit)? = null) {
+    onSelection: ((ChatSelection) -> Unit)? = null,
+    onRetry: () -> Unit = model::retry,
+    onHosts: () -> Unit = {}) {
     DisposableEffect(model) {
         model.setVisible(true)
         onDispose { model.setVisible(false) }
@@ -569,7 +576,12 @@ internal fun CompanionConversation(model: TranscriptModel, active: CompanionEntr
         }
     }
     val name = active.name.ifBlank { "your companion" }
+    val banner = transcriptBanner(state, now)
+    val hostLabel = state.browse.row?.saved?.label ?: state.browse.host?.label
     Column(Modifier.fillMaxSize()) {
+        banner?.takeUnless { it.slim }?.let { card ->
+            BannerCard(card, onRetry = { if (state.thread?.error != null) model.retry() else onRetry() }, onHosts = onHosts)
+        }
         Box(Modifier.weight(1f).fillMaxWidth().clipToBounds().topEdgeFade(VerdeColors.Background, bottom = true)) {
             when (transcriptPlaceholder(state)) {
                 null -> TranscriptList(items, state, context, CompactTranscriptRenderers, spacing = 4.dp,
@@ -577,12 +589,18 @@ internal fun CompanionConversation(model: TranscriptModel, active: CompanionEntr
                 TranscriptPlaceholder.Empty -> Suggestions(active.name) { model.composer.ask(it) }
                 TranscriptPlaceholder.Loading -> Centered { CircularProgressIndicator() }
                 TranscriptPlaceholder.Missing -> Centered { Text("${active.displayName}'s conversation is no longer on the host.") }
-                TranscriptPlaceholder.Offline -> Centered { Text("This conversation will load when the host is reachable.") }
+                TranscriptPlaceholder.Offline -> Centered {
+                    Text(if (!state.browse.networkAvailable) "You're offline. ${active.displayName} will load when you're back online."
+                        else if (hostLabel != null) "Can't reach $hostLabel. ${active.displayName} will load when it's reachable."
+                        else "This conversation will load when the host is reachable.")
+                    Button(onClick = onRetry, shape = MaterialTheme.shapes.small) { Text("Retry") }
+                }
                 TranscriptPlaceholder.Error -> Centered {
                     Text("Couldn't load this conversation.")
-                    Button(onClick = model::retry, shape = MaterialTheme.shapes.small) { Text("Retry loading") }
+                    Button(onClick = onRetry, shape = MaterialTheme.shapes.small) { Text("Retry loading") }
                 }
             }
+            banner?.takeIf { it.slim }?.let { SlimBanner(it.text, Modifier.align(Alignment.TopCenter).padding(top = 8.dp)) }
         }
         val mic: (@Composable () -> Unit)? = if (voice != null && voice.available) ({ MicButton(voice, model, name) }) else null
         // R3: the same model + effort chip and menu as any chat (effort, speed, access where offered).

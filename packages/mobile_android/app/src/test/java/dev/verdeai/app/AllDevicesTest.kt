@@ -148,7 +148,7 @@ class AllDevicesTest {
     @Test fun twoPairedDevicesDefaultToAllDevicesAndMergeTheirChats() {
         launch()
         await { exists(row("lightning", "l1")) && exists(row("sls", "s1")) }
-        compose.onNodeWithTag(DEVICE_CHIP).assertExists().assertContentDescriptionEquals("Device filter: All devices")
+        compose.onNodeWithTag(DEVICE_CHIP).assertExists().assertContentDescriptionEquals("Devices: All devices")
         compose.onNodeWithTag(WORKSPACE_CHIP).assertContentDescriptionEquals("Workspace filter: All workspaces")
         // Each row names its workspace and device.
         compose.onNode(hasTestTag(rowTag("sls", WS_VERDE, "s1"))).assert(hasContentDescription("verde", substring = true))
@@ -186,7 +186,7 @@ class AllDevicesTest {
         await { exists(hasTestTag(CHAT_LIST)) }
         // Same merged list and filter; nothing flashed away.
         assertTrue(exists(row("lightning", "l1")) && exists(row("sls", "s1")))
-        compose.onNodeWithTag(DEVICE_CHIP).assertContentDescriptionEquals("Device filter: All devices")
+        compose.onNodeWithTag(DEVICE_CHIP).assertContentDescriptionEquals("Devices: All devices")
         // The list is the root: one more Back leaves the app (nothing left to intercept it).
         assertFalse(back.hasEnabledCallbacks())
     }
