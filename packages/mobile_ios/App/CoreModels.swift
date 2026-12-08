@@ -621,6 +621,52 @@ extension ChatReaction {
     }
 }
 
+struct ChatReplyTo: Codable {
+    var `host_id`: String? = nil
+    var `workspace_id`: String = ""
+    var `thread_id`: String = ""
+    var `message_id`: String
+    var `quote`: String
+    var `author`: String = ""
+}
+
+extension ChatReplyTo {
+    private enum CodingKeys: String, CodingKey {
+        case `host_id`
+        case `workspace_id`
+        case `thread_id`
+        case `message_id`
+        case `quote`
+        case `author`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`host_id`) { self.`host_id` = nil } else {
+        self.`host_id` = try c.decodeIfPresent(String.self, forKey: .`host_id`)
+        }
+        if !c.contains(.`workspace_id`) { self.`workspace_id` = "" } else {
+        self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
+        }
+        if !c.contains(.`thread_id`) { self.`thread_id` = "" } else {
+        self.`thread_id` = try c.decode(String.self, forKey: .`thread_id`)
+        }
+        self.`message_id` = try c.decode(String.self, forKey: .`message_id`)
+        self.`quote` = try c.decode(String.self, forKey: .`quote`)
+        if !c.contains(.`author`) { self.`author` = "" } else {
+        self.`author` = try c.decode(String.self, forKey: .`author`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`host_id`, forKey: .`host_id`)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`thread_id`, forKey: .`thread_id`)
+        try c.encode(self.`message_id`, forKey: .`message_id`)
+        try c.encode(self.`quote`, forKey: .`quote`)
+        try c.encode(self.`author`, forKey: .`author`)
+    }
+}
+
 struct ChatRow: Codable {
     var `id`: String
     var `role`: String
@@ -636,6 +682,7 @@ struct ChatRow: Codable {
     var `updated_at_ms`: Int64? = nil
     var `sender`: ChatSender? = nil
     var `reactions`: [ChatReaction] = []
+    var `reply_to`: ChatReplyTo? = nil
 }
 
 extension ChatRow {
@@ -654,6 +701,7 @@ extension ChatRow {
         case `updated_at_ms`
         case `sender`
         case `reactions`
+        case `reply_to`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -693,6 +741,9 @@ extension ChatRow {
         if !c.contains(.`reactions`) { self.`reactions` = [] } else {
         self.`reactions` = try c.decode([ChatReaction].self, forKey: .`reactions`)
         }
+        if !c.contains(.`reply_to`) { self.`reply_to` = nil } else {
+        self.`reply_to` = try c.decodeIfPresent(ChatReplyTo.self, forKey: .`reply_to`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -710,6 +761,35 @@ extension ChatRow {
         try c.encode(self.`updated_at_ms`, forKey: .`updated_at_ms`)
         try c.encode(self.`sender`, forKey: .`sender`)
         try c.encode(self.`reactions`, forKey: .`reactions`)
+        try c.encode(self.`reply_to`, forKey: .`reply_to`)
+    }
+}
+
+struct ChatReply: Codable {
+    var `message_id`: String
+    var `quote`: String
+    var `author`: String = ""
+}
+
+extension ChatReply {
+    private enum CodingKeys: String, CodingKey {
+        case `message_id`
+        case `quote`
+        case `author`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.`message_id` = try c.decode(String.self, forKey: .`message_id`)
+        self.`quote` = try c.decode(String.self, forKey: .`quote`)
+        if !c.contains(.`author`) { self.`author` = "" } else {
+        self.`author` = try c.decode(String.self, forKey: .`author`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`message_id`, forKey: .`message_id`)
+        try c.encode(self.`quote`, forKey: .`quote`)
+        try c.encode(self.`author`, forKey: .`author`)
     }
 }
 
@@ -1525,6 +1605,8 @@ struct ChatComposerView: Codable {
     var `followup`: ChatFollowup?
     var `shell_confirmation`: ChatShellConfirmation?
     var `error`: LocalError?
+    var `reply`: ChatReply? = nil
+    var `can_reply`: Bool = false
 }
 
 extension ChatComposerView {
@@ -1540,6 +1622,8 @@ extension ChatComposerView {
         case `followup`
         case `shell_confirmation`
         case `error`
+        case `reply`
+        case `can_reply`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -1554,6 +1638,12 @@ extension ChatComposerView {
         self.`followup` = try c.decodeIfPresent(ChatFollowup.self, forKey: .`followup`)
         self.`shell_confirmation` = try c.decodeIfPresent(ChatShellConfirmation.self, forKey: .`shell_confirmation`)
         self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
+        if !c.contains(.`reply`) { self.`reply` = nil } else {
+        self.`reply` = try c.decodeIfPresent(ChatReply.self, forKey: .`reply`)
+        }
+        if !c.contains(.`can_reply`) { self.`can_reply` = false } else {
+        self.`can_reply` = try c.decode(Bool.self, forKey: .`can_reply`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -1568,6 +1658,8 @@ extension ChatComposerView {
         try c.encode(self.`followup`, forKey: .`followup`)
         try c.encode(self.`shell_confirmation`, forKey: .`shell_confirmation`)
         try c.encode(self.`error`, forKey: .`error`)
+        try c.encode(self.`reply`, forKey: .`reply`)
+        try c.encode(self.`can_reply`, forKey: .`can_reply`)
     }
 }
 
@@ -1980,6 +2072,7 @@ enum Event: Codable {
     case `thread_load_older`(EventThreadLoadOlder)
     case `draft_set`(EventDraftSet)
     case `composer_select`(EventComposerSelect)
+    case `composer_reply`(EventComposerReply)
     case `send`(EventSend)
     case `turn_cancel`(EventTurnCancel)
     case `followup_submit`(EventFollowupSubmit)
@@ -2103,6 +2196,7 @@ enum Event: Codable {
         case "thread_load_older": self = .`thread_load_older`(try EventThreadLoadOlder(from: decoder))
         case "draft_set": self = .`draft_set`(try EventDraftSet(from: decoder))
         case "composer_select": self = .`composer_select`(try EventComposerSelect(from: decoder))
+        case "composer_reply": self = .`composer_reply`(try EventComposerReply(from: decoder))
         case "send": self = .`send`(try EventSend(from: decoder))
         case "turn_cancel": self = .`turn_cancel`(try EventTurnCancel(from: decoder))
         case "followup_submit": self = .`followup_submit`(try EventFollowupSubmit(from: decoder))
@@ -2227,6 +2321,7 @@ enum Event: Codable {
         case .`thread_load_older`(let value): try value.encode(to: encoder)
         case .`draft_set`(let value): try value.encode(to: encoder)
         case .`composer_select`(let value): try value.encode(to: encoder)
+        case .`composer_reply`(let value): try value.encode(to: encoder)
         case .`send`(let value): try value.encode(to: encoder)
         case .`turn_cancel`(let value): try value.encode(to: encoder)
         case .`followup_submit`(let value): try value.encode(to: encoder)
@@ -3662,6 +3757,64 @@ extension EventComposerSelect {
         try c.encode(self.`speed`, forKey: .`speed`)
         var tag = encoder.container(keyedBy: ModelDiscriminator.self)
         try tag.encode("composer_select", forKey: .type)
+    }
+}
+
+struct EventComposerReply: Codable {
+    var `api_version`: UInt32 = 1
+    var `now_ms`: Int64
+    var `wall_time_ms`: Int64
+    var `intent_id`: String
+    var `workspace_id`: String
+    var `thread_id`: String
+    var `message_id`: String
+    var `quote`: String = ""
+    var `author`: String = ""
+}
+
+extension EventComposerReply {
+    private enum CodingKeys: String, CodingKey {
+        case `api_version`
+        case `now_ms`
+        case `wall_time_ms`
+        case `intent_id`
+        case `workspace_id`
+        case `thread_id`
+        case `message_id`
+        case `quote`
+        case `author`
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if !c.contains(.`api_version`) { self.`api_version` = 1 } else {
+        self.`api_version` = try c.decode(UInt32.self, forKey: .`api_version`)
+        }
+        self.`now_ms` = try c.decode(Int64.self, forKey: .`now_ms`)
+        self.`wall_time_ms` = try c.decode(Int64.self, forKey: .`wall_time_ms`)
+        self.`intent_id` = try c.decode(String.self, forKey: .`intent_id`)
+        self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
+        self.`thread_id` = try c.decode(String.self, forKey: .`thread_id`)
+        self.`message_id` = try c.decode(String.self, forKey: .`message_id`)
+        if !c.contains(.`quote`) { self.`quote` = "" } else {
+        self.`quote` = try c.decode(String.self, forKey: .`quote`)
+        }
+        if !c.contains(.`author`) { self.`author` = "" } else {
+        self.`author` = try c.decode(String.self, forKey: .`author`)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.`api_version`, forKey: .`api_version`)
+        try c.encode(self.`now_ms`, forKey: .`now_ms`)
+        try c.encode(self.`wall_time_ms`, forKey: .`wall_time_ms`)
+        try c.encode(self.`intent_id`, forKey: .`intent_id`)
+        try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
+        try c.encode(self.`thread_id`, forKey: .`thread_id`)
+        try c.encode(self.`message_id`, forKey: .`message_id`)
+        try c.encode(self.`quote`, forKey: .`quote`)
+        try c.encode(self.`author`, forKey: .`author`)
+        var tag = encoder.container(keyedBy: ModelDiscriminator.self)
+        try tag.encode("composer_reply", forKey: .type)
     }
 }
 

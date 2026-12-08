@@ -2138,6 +2138,7 @@ test {
     _ = @import("daemon/message_senders.zig");
     _ = @import("daemon/agent_prompt_queue.zig");
     _ = @import("daemon/message_reactions.zig");
+    _ = @import("daemon/message_replies.zig");
     _ = @import("daemon/companion_rules.zig");
     _ = @import("daemon/schedules.zig");
     _ = @import("daemon/voice.zig");

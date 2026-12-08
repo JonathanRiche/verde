@@ -16,6 +16,7 @@ const daemon_store = @import("store.zig");
 const schedules = @import("schedules.zig");
 const message_senders = @import("message_senders.zig");
 const message_reactions = @import("message_reactions.zig");
+const message_replies = @import("message_replies.zig");
 const companion_rules = @import("companion_rules.zig");
 const companion_prompt = @import("companion_prompt.zig");
 
@@ -193,6 +194,7 @@ pub fn initialize(conn: zqlite.Conn) !bool {
     };
     try message_senders.initialize(conn);
     try message_reactions.initialize(conn);
+    try message_replies.initialize(conn);
     try companion_rules.initialize(conn);
     try companion_prompt.initialize(conn);
     if (reset_done) {
@@ -281,6 +283,7 @@ fn stringField(value: std.json.Value, name: []const u8) ?[]const u8 {
 fn purgeThread(conn: zqlite.Conn, workspace_id: []const u8, thread_id: []const u8) !void {
     try message_senders.purgeThread(conn, workspace_id, thread_id);
     try message_reactions.purgeThread(conn, workspace_id, thread_id);
+    try message_replies.purgeThread(conn, workspace_id, thread_id);
     try companion_prompt.purgeThread(conn, workspace_id, thread_id);
     try conn.exec("delete from threads where workspace_id=(select id from workspaces where workspace_id=?) and local_thread_id=?", .{ workspace_id, thread_id });
     try conn.exec("update workspaces set companion_thread_local_id=null where workspace_id=? and companion_thread_local_id=?", .{ workspace_id, thread_id });

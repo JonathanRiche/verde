@@ -22,8 +22,8 @@ const Request = struct { id: u64, thread: usize, kind: Kind, intent: []const u8 
 /// cross-platform contract; the daemon appends it to the provider prompt only).
 pub const VOICE_NOTE = "<voice_turn>The user spoke this message aloud from their phone and will hear your reply read aloud. Start with one short spoken acknowledgement sentence before using tools. Keep the reply brief and conversational: plain sentences, no markdown, no code blocks, no tables, no lists of file paths; say numbers and names naturally. Put anything long in a follow-up chat instead of reading it out.</voice_turn>";
 /// `route`: the manifest route `chat.turn.start` used for a thread without repository metadata.
-const Send = struct { intent: []const u8, revision: u64, text: []const u8, inputs: []const wire.AttachmentInput, settings: store.Thread, turn_id: []const u8, message_id: []const u8, attachments: []const m.Attachment = &.{}, index: usize = 0, offset: usize = 0, chunk: usize = 0, sent_bytes: usize = 0, followup: bool = false, voice: bool = false, route: ?ManifestRoute = null };
-const Saved = struct { version: u32 = 1, revision: u64 = 0, text: []const u8 = "", inputs: []const wire.AttachmentInput = &.{}, selection: m.Selection = .{}, selection_base: ?m.Selection = null, followup: ?m.Followup = null, followup_inputs: []const wire.AttachmentInput = &.{}, followup_settings: ?store.Thread = null, route: []const u8 = "" };
+const Send = struct { intent: []const u8, revision: u64, text: []const u8, inputs: []const wire.AttachmentInput, settings: store.Thread, turn_id: []const u8, message_id: []const u8, attachments: []const m.Attachment = &.{}, index: usize = 0, offset: usize = 0, chunk: usize = 0, sent_bytes: usize = 0, followup: bool = false, voice: bool = false, route: ?ManifestRoute = null, reply: ?m.Reply = null };
+const Saved = struct { version: u32 = 1, revision: u64 = 0, text: []const u8 = "", inputs: []const wire.AttachmentInput = &.{}, selection: m.Selection = .{}, selection_base: ?m.Selection = null, followup: ?m.Followup = null, followup_inputs: []const wire.AttachmentInput = &.{}, followup_settings: ?store.Thread = null, route: []const u8 = "", reply: ?m.Reply = null, followup_reply: ?m.Reply = null };
 const ReactionOverride = struct { message_id: []const u8, reactions: []const m.Reaction };
 const ReactionPending = struct { intent: []const u8, message_id: []const u8, before: ?[]const m.Reaction };
 /// In-flight read-only evidence check for an unconfirmed follow-up (`followup_retry`).
@@ -346,10 +346,10 @@ fn beginSend(tx: *h.Transaction, i: usize, intent_id: []const u8, followup: bool
     const a = tx.allocator();
     const turn_id = if (followup) t.saved.followup.?.next_turn_id else try std.fmt.allocPrint(a, "mobile:{s}:{d}", .{ tx.state.config.session_nonce, tx.state.next_id });
     const message_id = try std.fmt.allocPrint(a, "{s}:user", .{turn_id});
-    t.send = .{ .intent = intent_id, .revision = t.saved.revision, .text = if (followup) t.saved.followup.?.text else if (std.mem.startsWith(u8, t.saved.text, "!!")) t.saved.text[1..] else t.saved.text, .inputs = if (followup) t.saved.followup_inputs else t.saved.inputs, .settings = if (followup) t.saved.followup_settings.? else metadata(t), .turn_id = turn_id, .message_id = message_id, .followup = followup, .voice = voice };
+    t.send = .{ .intent = intent_id, .revision = t.saved.revision, .text = if (followup) t.saved.followup.?.text else if (std.mem.startsWith(u8, t.saved.text, "!!")) t.saved.text[1..] else t.saved.text, .inputs = if (followup) t.saved.followup_inputs else t.saved.inputs, .settings = if (followup) t.saved.followup_settings.? else metadata(t), .turn_id = turn_id, .message_id = message_id, .followup = followup, .voice = voice, .reply = if (followup) t.saved.followup_reply else t.saved.reply };
     t.send_intent = intent_id;
     t.overlay = &.{};
-    try add(m.Row, a, &t.overlay, .{ .id = message_id, .role = "user", .body = t.send.?.text, .delivery = "optimistic", .created_at_ms = tx.state.wall_time_ms, .attachments = try attachments(a, t.send.?.inputs) });
+    try add(m.Row, a, &t.overlay, .{ .id = message_id, .role = "user", .body = t.send.?.text, .delivery = "optimistic", .created_at_ms = tx.state.wall_time_ms, .attachments = try attachments(a, t.send.?.inputs), .reply_to = if (t.send.?.reply) |reply| replyRow(t, reply) else null });
     try upsert(tx, i);
 }
 /// Largest attached file. Its base64 has to fit one `draft_set` event (`h.MAX_HTTP_INPUT`).
@@ -383,6 +383,8 @@ fn uploadNext(tx: *h.Transaction, i: usize) E!void {
         send.route = try addRoute(tx.allocator(), &tx.state, t, &params, ids.len > 0);
         // Spoken turns ask the agent for a short, speakable reply; the daemon hides the note.
         if (send.voice) try params.object.put(tx.allocator(), "orchestration_note", .{ .string = VOICE_NOTE });
+        // A reply quotes a passage; the daemon stores it beside the message and shows it to the agent.
+        if (send.reply) |reply| try params.object.put(tx.allocator(), "reply_to", try replyParams(tx.allocator(), t, reply));
         try call(tx, i, .start, "chat.turn.start", params, true, send.intent);
     }
 }
@@ -462,7 +464,7 @@ fn uploadChunk(tx: *h.Transaction, i: usize) E!void {
 /// Chat intents use the host's rolling receipt deduplication before entering here.
 pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
     var owned = false;
-    inline for (.{ "chat_react", "chat_watch", "focus", "thread_open", "thread_load_older", "history_search", "history_load_more", "draft_set", "composer_select", "send", "turn_cancel", "followup_submit", "followup_retry", "followup_send_again", "followup_dismiss", "followup_pull_back", "followup_cancel", "approval_decide", "shell_prepare", "shell_confirm", "slash_search", "slash_run", "mention_search" }) |name| {
+    inline for (.{ "chat_react", "chat_watch", "focus", "thread_open", "thread_load_older", "history_search", "history_load_more", "draft_set", "composer_select", "composer_reply", "send", "turn_cancel", "followup_submit", "followup_retry", "followup_send_again", "followup_dismiss", "followup_pull_back", "followup_cancel", "approval_decide", "shell_prepare", "shell_confirm", "slash_search", "slash_run", "mention_search" }) |name| {
         if (eq(tag, name)) owned = true;
     }
     if (!owned) return false;
@@ -620,6 +622,25 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
         try persist(tx, i);
         return true;
     }
+    if (eq(tag, "composer_reply")) {
+        // Saved with the draft (like its text) so the pending reply survives a restart.
+        const message_id = p.s(event, "message_id");
+        const reply: ?m.Reply = if (message_id.len == 0) null else boundedReply(tx.allocator(), message_id, p.s(event, "quote"), p.s(event, "author")) catch |e| switch (e) {
+            error.InvalidArgument => {
+                reject(tx, id, "invalid_reply");
+                return true;
+            },
+            else => return e,
+        };
+        if (t.saved.revision == std.math.maxInt(u64)) return error.ResourceLimit;
+        t.saved.reply = reply;
+        t.saved.revision += 1;
+        t.edited = true;
+        try add([]const u8, tx.allocator(), &t.storage_intents, id);
+        operation(tx, id, "pending", null);
+        try persist(tx, i);
+        return true;
+    }
     if (eq(tag, "followup_dismiss") or eq(tag, "followup_pull_back") or eq(tag, "followup_cancel")) {
         const f = if (t.saved.followup) |*f| f else {
             reject(tx, id, "followup_unavailable");
@@ -637,6 +658,7 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
             if (p.yes(p.get(event, "restore_to_draft"))) {
                 t.saved.text = if (t.saved.text.len == 0) f.text else try std.fmt.allocPrint(tx.allocator(), "{s}\n\n{s}", .{ t.saved.text, f.text });
                 for (t.saved.followup_inputs) |input| try add(wire.AttachmentInput, tx.allocator(), &t.saved.inputs, input);
+                if (t.saved.reply == null) t.saved.reply = t.saved.followup_reply;
                 t.saved.revision += 1;
             }
         } else {
@@ -651,12 +673,14 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
             if (eq(tag, "followup_pull_back")) {
                 t.saved.text = if (t.saved.text.len == 0) f.text else try std.fmt.allocPrint(tx.allocator(), "{s}\n\n{s}", .{ t.saved.text, f.text });
                 for (t.saved.followup_inputs) |input| try add(wire.AttachmentInput, tx.allocator(), &t.saved.inputs, input);
+                if (t.saved.reply == null) t.saved.reply = t.saved.followup_reply;
                 t.saved.revision += 1;
             }
         }
         t.saved.followup = null;
         t.saved.followup_inputs = &.{};
         t.saved.followup_settings = null;
+        t.saved.followup_reply = null;
         t.followup_dispatch = false;
         t.followup_clear_draft = false;
         t.followup_check = null;
@@ -762,6 +786,7 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
             const requested = p.s(event, "kind");
             t.saved.followup = .{ .id = fid, .kind = if (t.saved.inputs.len > 0 and eq(requested, "steer")) "queue" else requested, .turn_id = t.turn.?.turn_id, .steer_id = fid, .next_turn_id = try std.fmt.allocPrint(tx.allocator(), "{s}:next", .{fid}), .text = t.saved.text, .attachments = try attachments(tx.allocator(), t.saved.inputs), .voice = p.yes(p.get(event, "voice")) };
             t.saved.followup_inputs = t.saved.inputs;
+            t.saved.followup_reply = t.saved.reply;
             t.saved.followup_settings = metadata(t);
             t.saved.route = try route(tx.allocator(), t);
             t.followup_intent = id;
@@ -911,6 +936,7 @@ pub fn complete(tx: *h.Transaction, pending: h.Pending, event: V) E!bool {
                     t.saved.followup = saved.followup;
                     t.saved.followup_inputs = saved.followup_inputs;
                     t.saved.followup_settings = saved.followup_settings;
+                    t.saved.followup_reply = saved.followup_reply;
                     t.saved.route = saved.route;
                 }
                 if (t.saved.followup) |*f| {
@@ -939,6 +965,7 @@ pub fn complete(tx: *h.Transaction, pending: h.Pending, event: V) E!bool {
                         if (t.followup_clear_draft and t.saved.revision == written.revision and eq(t.saved.text, f.text)) {
                             t.saved.text = "";
                             t.saved.inputs = &.{};
+                            t.saved.reply = null;
                             t.saved.revision += 1;
                             t.dirty = true;
                         }
@@ -949,7 +976,9 @@ pub fn complete(tx: *h.Transaction, pending: h.Pending, event: V) E!bool {
                     if (eq(f.delivery, "sending") and t.followup_dispatch and online(tx)) {
                         t.followup_dispatch = false;
                         if (eq(f.kind, "steer") and eq(f.state, "pending")) {
-                            try call(tx, i, .steer, "chat.turn.steer", .{ .turn_id = f.turn_id, .steer_id = f.steer_id, .prompt = f.text, .image_paths = [_][]const u8{} }, true, t.followup_intent);
+                            var params = try value(tx.allocator(), .{ .turn_id = f.turn_id, .steer_id = f.steer_id, .prompt = f.text, .image_paths = [_][]const u8{} });
+                            if (t.saved.followup_reply) |reply| try params.object.put(tx.allocator(), "reply_to", try replyParams(tx.allocator(), t, reply));
+                            try call(tx, i, .steer, "chat.turn.steer", params, true, t.followup_intent);
                         } else try beginSend(tx, i, t.followup_intent, true, t.saved.followup.?.voice);
                     }
                 }
@@ -1130,6 +1159,53 @@ fn settleReaction(a: A, t: *Thread, intent_id: []const u8) E!?ReactionPending {
 }
 
 const SentBy = struct { message_id: []const u8, sender: m.Sender };
+// ---- replies (`chat.reply_to.v1`) ----
+
+/// Host capability for `reply_to` on `chat.turn.start`/`chat.turn.steer`; clients hide Reply without it.
+pub const REPLY_CAPABILITY = "chat.reply_to.v1";
+/// The daemon's bounds for `reply_to` (it applies them again): a longer quote is cut at a UTF-8
+/// boundary and ends with "…" within `MAX_REPLY_QUOTE_BYTES`; the author is cut without one.
+pub const MAX_REPLY_QUOTE_BYTES: usize = 2000;
+pub const MAX_REPLY_AUTHOR_BYTES: usize = 128;
+pub const MAX_REPLY_ID_BYTES: usize = 256;
+const RepliedBy = struct { message_id: []const u8, reply_to: m.ReplyTo };
+fn replySupported(state: *const h.State) bool {
+    for (state.rpc.runtime_capabilities) |name| if (eq(name, REPLY_CAPABILITY)) return true;
+    return false;
+}
+/// The longest prefix of `text` within `max` bytes that ends on a UTF-8 boundary.
+fn utf8Prefix(text: []const u8, max: usize) []const u8 {
+    if (text.len <= max) return text;
+    var end = max;
+    while (end > 0 and (text[end] & 0xC0) == 0x80) end -= 1;
+    return text[0..end];
+}
+/// A pending reply from `composer_reply`, trimmed and bounded. InvalidArgument for an empty
+/// quote, an over-long message ID or text that is not UTF-8.
+pub fn boundedReply(a: A, message_id: []const u8, quote_raw: []const u8, author_raw: []const u8) E!m.Reply {
+    const ellipsis = "\u{2026}";
+    const quote = std.mem.trim(u8, quote_raw, " \t\r\n");
+    const author = std.mem.trim(u8, author_raw, " \t\r\n");
+    if (message_id.len > MAX_REPLY_ID_BYTES or quote.len == 0 or !std.unicode.utf8ValidateSlice(quote) or !std.unicode.utf8ValidateSlice(author)) return error.InvalidArgument;
+    const bounded_quote = if (quote.len <= MAX_REPLY_QUOTE_BYTES) quote else try std.fmt.allocPrint(a, "{s}" ++ ellipsis, .{std.mem.trimEnd(u8, utf8Prefix(quote, MAX_REPLY_QUOTE_BYTES - ellipsis.len), " \t\r\n")});
+    return .{ .message_id = message_id, .quote = bounded_quote, .author = utf8Prefix(author, MAX_REPLY_AUTHOR_BYTES) };
+}
+/// `reply_to` params: the quoted message lives in this thread; the host fills its own `host_id`.
+fn replyParams(a: A, t: *const Thread, reply: m.Reply) E!V {
+    return value(a, .{ .workspace_id = t.workspace_id, .thread_id = t.id, .message_id = reply.message_id, .quote = reply.quote, .author = reply.author });
+}
+fn replyRow(t: *const Thread, reply: m.Reply) m.ReplyTo {
+    return .{ .workspace_id = t.workspace_id, .thread_id = t.id, .message_id = reply.message_id, .quote = reply.quote, .author = reply.author };
+}
+/// `reply_to` on a stored message, the tail's `user_reply_to` or a steer event; null when absent
+/// or without a message ID and quote.
+fn replyToOf(v: V) ?m.ReplyTo {
+    if (v != .object) return null;
+    const message_id = p.s(v, "message_id");
+    const quote = p.s(v, "quote");
+    if (message_id.len == 0 or quote.len == 0) return null;
+    return .{ .host_id = if (p.get(v, "host_id") == .string) p.s(v, "host_id") else null, .workspace_id = p.s(v, "workspace_id"), .thread_id = p.s(v, "thread_id"), .message_id = message_id, .quote = quote, .author = p.s(v, "author") };
+}
 fn senderOf(v: V) ?m.Sender {
     if (v != .object) return null;
     return senderFrom(p.s(v, "kind"), p.s(v, "companion_id"), p.s(v, "name"));
@@ -1164,6 +1240,7 @@ fn receivePage(tx: *h.Transaction, request: Request, result: V) E!void {
         const id = try std.fmt.allocPrint(tx.allocator(), "legacy:{s}:{d}", .{ t.id, message.sort_index + index });
         var converted = try messageRow(tx.allocator(), message, id, "committed");
         converted.reactions = try reactionsOf(tx.allocator(), p.get(item, "reactions"));
+        converted.reply_to = replyToOf(p.get(item, "reply_to"));
         var duplicate = false;
         for (next) |r| if (eq(r.id, converted.id)) {
             duplicate = true;
@@ -1308,25 +1385,35 @@ fn receiveTail(tx: *h.Transaction, i: usize, result: V) E!void {
         try add(m.Row, tx.allocator(), &overlay, r);
     };
     const user_sender = senderOf(p.get(result, "user_sender"));
+    const user_reply_to = replyToOf(p.get(result, "user_reply_to"));
     if (overlay.len == 0 and p.get(result, "user_prompt") == .string) {
-        try add(m.Row, tx.allocator(), &overlay, .{ .id = p.s(result, "user_message_id"), .role = "user", .body = p.s(result, "user_prompt"), .delivery = "streaming", .sender = user_sender });
-    } else if (user_sender != null) for (@constCast(overlay)) |*r| if (eq(r.id, p.s(result, "user_message_id"))) {
-        r.sender = user_sender;
+        try add(m.Row, tx.allocator(), &overlay, .{ .id = p.s(result, "user_message_id"), .role = "user", .body = p.s(result, "user_prompt"), .delivery = "streaming", .sender = user_sender, .reply_to = user_reply_to });
+    } else if (user_sender != null or user_reply_to != null) for (@constCast(overlay)) |*r| if (eq(r.id, p.s(result, "user_message_id"))) {
+        if (user_sender != null) r.sender = user_sender;
+        // The host's copy confirms the optimistic row's quote.
+        if (user_reply_to != null) r.reply_to = user_reply_to;
     };
     const output = apply.apply(tx.allocator(), t.events, .{ .streaming = !terminal(status), .status = if (eq(status, "failed")) .failed else if (eq(status, "aborted") or eq(status, "interrupted")) .aborted else .completed, .provider = t.saved.selection.provider orelse t.metadata.provider, .reply_text = p.s(result, "result_reply_text"), .failure_message = if (p.get(result, "error_message") == .string) p.s(result, "error_message") else null }) catch |e| return h.mapError(e);
     // Steer (and message) events carry their sender; the applied rows keep the event's message_id.
     var senders: []const SentBy = &.{};
+    // Steer events also carry the passage they reply to.
+    var replies: []const RepliedBy = &.{};
     for (t.events) |event| if (eq(event.kind, "steer") or eq(event.kind, "message")) {
         const decoded = h.parse(tx.allocator(), event.payload_json) catch continue;
-        const sender = senderOf(p.get(decoded, "sender")) orelse continue;
         const message_id = p.s(decoded, "message_id");
-        if (message_id.len > 0) try add(SentBy, tx.allocator(), &senders, .{ .message_id = message_id, .sender = sender });
+        if (message_id.len == 0) continue;
+        if (replyToOf(p.get(decoded, "reply_to"))) |reply_to| try add(RepliedBy, tx.allocator(), &replies, .{ .message_id = message_id, .reply_to = reply_to });
+        const sender = senderOf(p.get(decoded, "sender")) orelse continue;
+        try add(SentBy, tx.allocator(), &senders, .{ .message_id = message_id, .sender = sender });
     };
     for (output, 0..) |message, index| {
         const id = try std.fmt.allocPrint(tx.allocator(), "turn:{s}:msg:{d}", .{ t.turn.?.turn_id, index + 1 });
         var row = try messageRow(tx.allocator(), message, id, "streaming");
         for (senders) |s| if (eq(s.message_id, message.message_id)) {
             row.sender = s.sender;
+        };
+        for (replies) |r| if (eq(r.message_id, message.message_id)) {
+            row.reply_to = r.reply_to;
         };
         try add(m.Row, tx.allocator(), &overlay, row);
     }
@@ -1553,9 +1640,11 @@ fn receiveResult(tx: *h.Transaction, request: Request, result: V) E!void {
                 t.saved.followup = null;
                 t.saved.followup_inputs = &.{};
                 t.saved.followup_settings = null;
+                t.saved.followup_reply = null;
             } else if (t.saved.revision == send.revision) {
                 t.saved.text = "";
                 t.saved.inputs = &.{};
+                t.saved.reply = null;
                 t.saved.revision += 1;
             }
             t.send = null;
@@ -1847,7 +1936,7 @@ pub fn query(a: A, state: *const h.State, selector: []const u8) E!?V {
         if (state.auth.credential) |credential| for (credential.scopes) |s| if (eq(s, "chat:write")) {
             can_write = true;
         };
-        return try value(a, m.ComposerView{ .draft = .{ .revision = try decimal(a, t.saved.revision), .text = t.saved.text, .attachments = if (t.send != null and t.send.?.revision == t.saved.revision) try sendAttachments(a, t.send.?) else try attachments(a, t.saved.inputs), .persisted = t.loaded and !t.dirty and t.storage_id == null }, .selection = t.saved.selection, .catalogs = try c.favorites(a, try c.catalogs(a, t.saved.selection, t.dynamic_models, t.slash), t.saved.selection.provider orelse t.metadata.provider, p.get(state.sync.snapshot, "config")), .mentions = t.mentions, .provider_ready = state.rpc.phase == .ready, .can_send = can_write and state.rpc.bearer != null and state.rpc.phase == .ready and state.lifecycle == .foreground and t.loaded and t.send == null and !active(t), .can_stop = can_write and active(t) and !t.turn.?.stop_pending, .send_operation = op, .followup = followup, .shell_confirmation = t.confirmation, .@"error" = t.@"error" });
+        return try value(a, m.ComposerView{ .draft = .{ .revision = try decimal(a, t.saved.revision), .text = t.saved.text, .attachments = if (t.send != null and t.send.?.revision == t.saved.revision) try sendAttachments(a, t.send.?) else try attachments(a, t.saved.inputs), .persisted = t.loaded and !t.dirty and t.storage_id == null }, .selection = t.saved.selection, .catalogs = try c.favorites(a, try c.catalogs(a, t.saved.selection, t.dynamic_models, t.slash), t.saved.selection.provider orelse t.metadata.provider, p.get(state.sync.snapshot, "config")), .mentions = t.mentions, .provider_ready = state.rpc.phase == .ready, .can_send = can_write and state.rpc.bearer != null and state.rpc.phase == .ready and state.lifecycle == .foreground and t.loaded and t.send == null and !active(t), .can_stop = can_write and active(t) and !t.turn.?.stop_pending, .send_operation = op, .followup = followup, .shell_confirmation = t.confirmation, .@"error" = t.@"error", .reply = t.saved.reply, .can_reply = replySupported(state) });
     }
     var rows = t.rows;
     for (t.overlay) |overlay| {
