@@ -401,15 +401,195 @@ class CompanionDockNavigationTest {
         compose.onNodeWithTag(COMPOSER_FIELD).assertTextEquals("Keep this draft while offline")
     }
 
+    // ---- Follow-up: top-right ellipsis "New companion" & discoverable Live two-way voice ----
+
+    @Test fun ellipsisNewCompanionCancelKeepsJuniperAndDraftAndCreateOpensNewCompanion() {
+        launch(
+            savedHosts = listOf(SavedHost("lightning", "Lightning")),
+            activeHost = "lightning",
+            activeCompanionId = JUNIPER,
+            requireFocusBeforeThread = true,
+        )
+        val lightning = cores.single()
+        compose.onNode(avatar).performClick()
+        assertFullSizeCompanion("Juniper")
+        await { exists(COMPOSER_FIELD) && compose.onAllNodesWithText(TRANSCRIPT_TEXT, substring = true).fetchSemanticsNodes().isNotEmpty() }
+
+        compose.onNodeWithTag(COMPOSER_FIELD).performTextInput("Draft for Juniper")
+        flushDraftDebounce()
+        await { lightning.events.any { it is EventDraftSet && it.text == "Draft for Juniper" } }
+
+        // Top-right ellipsis: "New companion" replaces "New conversation".
+        compose.onNodeWithContentDescription("More for Juniper").performClick()
+        compose.onAllNodesWithText("New conversation").assertCountEquals(0)
+        compose.onNodeWithTag("companion-menu-new").assertExists().performClick()
+
+        // Opens actual companion creation UI; Cancel returns to Juniper with draft intact.
+        await { exists(COMPANION_SETTINGS) && exists("companion-new-name") }
+        compose.onNodeWithTag("companion-create-cancel").performScrollTo().assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.OnClick) { it() }
+        await { !exists(COMPANION_SETTINGS) }
+        assertFullSizeCompanion("Juniper")
+        compose.onNodeWithTag(COMPOSER_FIELD).assertTextEquals("Draft for Juniper")
+        assertFalse(lightning.events.any { it is EventCompanionCreate })
+
+        // Reopen New companion, name it "Nova", create it -> opens Nova's full-size screen.
+        compose.onNodeWithContentDescription("More for Juniper").performClick()
+        compose.onNodeWithTag("companion-menu-new").performClick()
+        await { exists("companion-new-name") }
+        compose.onNodeWithTag("companion-new-name").performScrollTo().assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.SetText) { it(androidx.compose.ui.text.AnnotatedString("Nova")) }
+        await { compose.onAllNodes(hasTestTag("companion-create") and isEnabled() and hasText("Meet Nova")).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("companion-create").performScrollTo().assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.OnClick) { it() }
+
+        await { lightning.events.any { it is EventCompanionCreate && it.name == "Nova" } }
+        await { !exists(COMPANION_SETTINGS) }
+        assertFullSizeCompanion("Nova")
+    }
+
+    @Test fun liveVoiceButtonPureStatesCoverReadyConnectingActiveAndUnavailable() {
+        assertEquals(LiveButtonState.Ready, companionLiveButtonState(LiveUi(), false, liveSupported = true, online = true, isActive = true))
+        assertEquals(LiveButtonState.Connecting, companionLiveButtonState(LiveUi(), liveStarting = true, liveSupported = true, online = true, isActive = true))
+        assertEquals(LiveButtonState.Connecting, companionLiveButtonState(LiveUi(phase = LivePhase.Connecting), false, liveSupported = true, online = true, isActive = true))
+        assertEquals(LiveButtonState.Active, companionLiveButtonState(LiveUi(phase = LivePhase.Live), false, liveSupported = true, online = true, isActive = true))
+        assertEquals(LiveButtonState.Offline, companionLiveButtonState(LiveUi(), false, liveSupported = true, online = false, isActive = true))
+        assertEquals(LiveButtonState.Unsupported, companionLiveButtonState(LiveUi(), false, liveSupported = false, online = true, isActive = true))
+        assertEquals(LiveButtonState.Switching, companionLiveButtonState(LiveUi(), false, liveSupported = true, online = true, isActive = false))
+
+        assertEquals("Live", companionLiveButtonLabel(LiveButtonState.Ready))
+        assertEquals("Connecting…", companionLiveButtonLabel(LiveButtonState.Connecting))
+        assertEquals("End live", companionLiveButtonLabel(LiveButtonState.Active))
+        assertEquals("Start live voice chat with Juniper", companionLiveButtonDescription(LiveButtonState.Ready, "Juniper", "Lightning"))
+        assertEquals("End live voice chat with Juniper", companionLiveButtonDescription(LiveButtonState.Active, "Juniper", "Lightning"))
+        assertEquals("Live voice unavailable: Lightning is offline", companionLiveButtonDescription(LiveButtonState.Offline, "Juniper", "Lightning"))
+        assertEquals("Live voice unavailable: update verde on Lightning", companionLiveButtonDescription(LiveButtonState.Unsupported, "Juniper", "Lightning"))
+    }
+
+    @Test fun liveVoiceButtonStartEndPermissionAndUnavailableStatesOnFold() {
+        val app = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.app.Application>()
+        val shadowApp = shadowOf(app)
+        shadowApp.denyPermissions(android.Manifest.permission.RECORD_AUDIO)
+
+        launch(
+            savedHosts = listOf(SavedHost("lightning", "Lightning"), SavedHost("sls", "SLS")),
+            activeHost = "lightning",
+            activeCompanionId = JUNIPER,
+            requireFocusBeforeThread = true,
+        )
+        val lightning = cores.first { it.saved.id == "lightning" }
+        val sls = cores.first { it.saved.id == "sls" }
+        compose.onNode(avatar).performClick()
+        assertFullSizeCompanion("Juniper")
+        await { exists(COMPANION_LIVE_BUTTON) && exists(COMPOSER_FIELD) }
+
+        // Distinct from dictation mic: discoverable "Live" pill in companion header.
+        compose.onNodeWithTag(COMPANION_LIVE_BUTTON)
+            .assertIsEnabled()
+            .assertContentDescriptionEquals("Start live voice chat with Juniper")
+            .assert(hasText("Live"))
+
+        // Without mic permission: tapping Live opens rationale dialog; dismissing shows permission notice.
+        compose.onNodeWithTag(COMPANION_LIVE_BUTTON).performClick()
+        await { compose.onAllNodesWithText("Talk to your companion").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag(COMPANION_LIVE_BUTTON).assert(hasText("Connecting…"))
+        compose.onNodeWithText("Not now").performClick()
+        await { compose.onAllNodesWithText("Allow microphone access to start live voice.").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag(COMPANION_LIVE_BUTTON).assert(hasText("Live"))
+
+        // Grant mic permission: tapping Live starts a session wired to Juniper on Lightning (not SLS), then tapping again ends it.
+        shadowApp.grantPermissions(android.Manifest.permission.RECORD_AUDIO)
+        compose.onNodeWithTag(COMPANION_LIVE_BUTTON).performClick()
+        await {
+            lightning.events.any { it is EventVoiceSessionCreate && it.companion_id == JUNIPER } &&
+                compose.onAllNodes(hasTestTag(COMPANION_LIVE_BUTTON) and hasText("Connecting…")).fetchSemanticsNodes().isNotEmpty()
+        }
+        assertFalse(sls.events.any { it is EventVoiceSessionCreate })
+        compose.onNodeWithTag(COMPANION_LIVE_BUTTON).performClick()
+        await { compose.onAllNodes(hasTestTag(COMPANION_LIVE_BUTTON) and hasText("Live")).fetchSemanticsNodes().isNotEmpty() }
+
+        // Unavailable state 1: host offline disables Live with clear explanation.
+        lightning.offline = true
+        signals.network.value = NetworkState(false, "net-offline")
+        await {
+            compose.onAllNodes(hasTestTag(COMPANION_LIVE_BUTTON) and isNotEnabled()).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithTag(COMPANION_LIVE_BUTTON).assertContentDescriptionEquals("Live voice unavailable: Lightning is offline")
+
+        // Recover online, then unavailable state 2: host doesn't support live voice.
+        lightning.offline = false
+        signals.network.value = NetworkState(true, "net-back")
+        await { compose.onAllNodes(hasTestTag(COMPANION_LIVE_BUTTON) and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
+        lightning.voiceSupported = false
+        signals.network.value = NetworkState(true, "net-refresh-voice")
+        await {
+            compose.onAllNodes(hasTestTag(COMPANION_LIVE_BUTTON) and isNotEnabled()).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithTag(COMPANION_LIVE_BUTTON).assertContentDescriptionEquals("Live voice unavailable: update verde on Lightning")
+    }
+
+    @Test @Config(qualifiers = "w360dp-h780dp")
+    fun liveVoiceButtonStartEndAndPermissionStatesOnPhone() {
+        val app = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.app.Application>()
+        val shadowApp = shadowOf(app)
+        shadowApp.denyPermissions(android.Manifest.permission.RECORD_AUDIO)
+
+        launch(
+            savedHosts = listOf(SavedHost("lightning", "Lightning")),
+            activeHost = "lightning",
+            activeCompanionId = JUNIPER,
+            requireFocusBeforeThread = true,
+        )
+        val lightning = cores.single()
+        compose.onNode(avatar).performClick()
+        assertFullSizeCompanion("Juniper")
+        await { exists(COMPANION_LIVE_BUTTON) && exists(COMPOSER_FIELD) }
+        compose.onNodeWithTag(COMPANION_LIVE_BUTTON).assertIsEnabled().assert(hasText("Live"))
+
+        // Permission rationale then cancel.
+        compose.onNodeWithTag(COMPANION_LIVE_BUTTON).performClick()
+        await { compose.onAllNodesWithText("Talk to your companion").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Not now").performClick()
+        await { compose.onAllNodesWithText("Allow microphone access to start live voice.").fetchSemanticsNodes().isNotEmpty() }
+
+        // Granted permission -> start -> end on phone width.
+        shadowApp.grantPermissions(android.Manifest.permission.RECORD_AUDIO)
+        compose.onNodeWithTag(COMPANION_LIVE_BUTTON).performClick()
+        await { lightning.events.any { it is EventVoiceSessionCreate && it.companion_id == JUNIPER } }
+        compose.onNodeWithTag(COMPANION_LIVE_BUTTON).assert(hasText("Connecting…")).performClick()
+        await { compose.onAllNodes(hasTestTag(COMPANION_LIVE_BUTTON) and hasText("Live")).fetchSemanticsNodes().isNotEmpty() }
+
+        // Unavailable states on phone width: host offline, then host unsupported.
+        lightning.offline = true
+        signals.network.value = NetworkState(false, "net-phone-offline")
+        await { compose.onAllNodes(hasTestTag(COMPANION_LIVE_BUTTON) and isNotEnabled()).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag(COMPANION_LIVE_BUTTON).assertContentDescriptionEquals("Live voice unavailable: Lightning is offline")
+
+        lightning.offline = false
+        signals.network.value = NetworkState(true, "net-phone-back")
+        await { compose.onAllNodes(hasTestTag(COMPANION_LIVE_BUTTON) and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
+        lightning.voiceSupported = false
+        signals.network.value = NetworkState(true, "net-phone-unsupported")
+        await { compose.onAllNodes(hasTestTag(COMPANION_LIVE_BUTTON) and isNotEnabled()).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag(COMPANION_LIVE_BUTTON).assertContentDescriptionEquals("Live voice unavailable: update verde on Lightning")
+    }
+
     /** A paired host that syncs through a timer and serves two companions. */
     private class FakeCore(
         val saved: SavedHost,
-        private val activeCompanionId: String = ASTRA,
+        activeCompanionId: String = ASTRA,
         private val requireFocusBeforeThread: Boolean = false,
     ) : CoreBridge {
         val events = CopyOnWriteArrayList<Event>()
         @Volatile var freed = false
         @Volatile var offline = false
+        @Volatile var voiceSupported = true
+        @Volatile private var activeId = activeCompanionId
+        @Volatile private var lastCreated: CompanionCreated? = null
+        private val companions = CopyOnWriteArrayList(listOf(
+            CompanionEntry(JUNIPER, "Juniper", thread_id = JUNIPER_THREAD, workspace_id = COMPANIONS_WS),
+            CompanionEntry(ASTRA, "Astra", thread_id = ASTRA_THREAD, workspace_id = COMPANIONS_WS),
+        ))
         @Volatile private var focusedThread: String? = null
         private val extraRows = CopyOnWriteArrayList<ChatRow>()
         @Volatile private var row = HostView(saved.id, saved.label, null, null, null, "idle", Lifecycle.background, "paired", "empty",
@@ -441,6 +621,21 @@ class CompanionDockNavigationTest {
                     if (decoded.thread_id != null) focusedThread = decoded.thread_id
                     operations[decoded.intent_id] = Operation(decoded.intent_id, "succeeded", null)
                 }
+                is EventCompanionCreate -> {
+                    val newId = "cmp_${decoded.name.lowercase()}_${sequence++}"
+                    val newThread = "th_$newId"
+                    companions.add(CompanionEntry(newId, decoded.name, thread_id = newThread, workspace_id = COMPANIONS_WS))
+                    lastCreated = CompanionCreated(decoded.intent_id, newId)
+                    activeId = newId
+                    operations[decoded.intent_id] = Operation(decoded.intent_id, "succeeded", null)
+                }
+                is EventCompanionSetActive -> {
+                    activeId = decoded.id
+                    operations[decoded.intent_id] = Operation(decoded.intent_id, "succeeded", null)
+                }
+                is EventCompanionUpdate -> {
+                    operations[decoded.intent_id] = Operation(decoded.intent_id, "succeeded", null)
+                }
                 is EventDraftSet -> { draft = decoded.text; operations[decoded.intent_id] = Operation(decoded.intent_id, "succeeded", null) }
                 is EventSend -> {
                     val sentText = draft.orEmpty()
@@ -451,8 +646,9 @@ class CompanionDockNavigationTest {
                 }
                 else -> Unit
             }
-            effects.add(EffectStateChanged("s${sequence++}", "1", "1", listOf("hosts", "home", "workspaces", COMPANION_SELECTOR, "operations") +
-                listOf(JUNIPER_THREAD, ASTRA_THREAD).flatMap { listOf(chatSelector("thread", COMPANIONS_WS, it), chatSelector("composer", COMPANIONS_WS, it)) }))
+            val threadIds = companions.map { it.thread_id }.filter { it.isNotEmpty() }
+            effects.add(EffectStateChanged("s${sequence++}", "1", "1", listOf("hosts", "home", "workspaces", "manage", "voice", COMPANION_SELECTOR, "operations") +
+                threadIds.flatMap { listOf(chatSelector("thread", COMPANIONS_WS, it), chatSelector("composer", COMPANIONS_WS, it)) }))
             return CoreJson.encodeToString(EffectBatch(1, "1", effects)).encodeToByteArray()
         }
         override fun query(host: Long, selector: String): ByteArray = when {
@@ -467,18 +663,32 @@ class CompanionDockNavigationTest {
                 else HomeQuery(1, "1", HomeView(emptyList(), row.sync_state == "loading", false, emptyList(), null), null))
             "workspaces" -> CoreJson.encodeToString(if (synced) WORKSPACES
                 else WorkspacesQuery(1, "1", WorkspacesView(emptyList(), row.sync_state == "loading", false, null, HistoryView("", emptyList(), null, false, null)), null))
-            COMPANION_SELECTOR -> CoreJson.encodeToString(CompanionQuery(1, "1", CompanionView(loaded = synced, active_id = activeCompanionId,
+            "manage" -> CoreJson.encodeToString(ManageQuery(1, "1", ManageView(
+                operations = emptyList(),
+                directory = ManageDirectory(),
+                new_chat = ManageNewChat(
+                    workspace_id = WORKSPACES.data?.items?.firstOrNull()?.workspace_id,
+                    selection = ChatSelection(provider = "codex", model = "gpt-5"),
+                    providers = listOf(ChatChoice("codex", "Codex", enabled = true)),
+                    catalogs = ChatCatalogs(models = listOf(ChatChoice("gpt-5", "GPT-5", enabled = true))),
+                    loading = false,
+                    can_create = true,
+                ),
+                can_manage_workspaces = true,
+                can_create_threads = true,
+            ), null))
+            "voice" -> CoreJson.encodeToString(VoiceQuery(1, "1", VoiceView(loaded = synced, supported = voiceSupported), null))
+            COMPANION_SELECTOR -> CoreJson.encodeToString(CompanionQuery(1, "1", CompanionView(loaded = synced, active_id = activeId,
                 can_edit = !offline,
-                companions = if (synced) listOf(
-                    CompanionEntry(JUNIPER, "Juniper", thread_id = JUNIPER_THREAD, workspace_id = COMPANIONS_WS),
-                    CompanionEntry(ASTRA, "Astra", thread_id = ASTRA_THREAD, workspace_id = COMPANIONS_WS)) else emptyList(),
+                last_created = lastCreated,
+                companions = if (synced) companions.toList() else emptyList(),
                 crew = CompanionCrew()), null))
             else -> CoreJson.encodeToString(HostsQuery(1, "1", HostsView(listOf(row), emptyList()), null))
         }
 
         /** The companion's conversation: the d06 rich thread under the companion's ids. */
         private fun companionThread(selector: String): String {
-            val id = if (selector.contains(ASTRA_THREAD)) ASTRA_THREAD else JUNIPER_THREAD
+            val id = companions.map { it.thread_id }.firstOrNull { it.isNotEmpty() && selector.contains(it) } ?: JUNIPER_THREAD
             if (requireFocusBeforeThread && focusedThread != id) {
                 return CoreJson.encodeToString(ThreadQuery(1, "1", null, null))
             }

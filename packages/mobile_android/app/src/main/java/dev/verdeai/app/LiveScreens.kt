@@ -35,8 +35,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
@@ -75,6 +78,7 @@ internal const val LIVE_PANEL = "companion-live"
 internal const val LIVE_PILL = "companion-live-pill"
 internal const val LIVE_PILL_CAPTIONS = "companion-live-pill-captions"
 internal const val LIVE_CALL_BAR = "companion-live-call-bar"
+internal const val COMPANION_LIVE_BUTTON = "companion-live-button"
 
 /** The bar is already Connecting behind the OS dialog, not an active host rendering Idle. */
 internal fun permissionLiveUi(ui: LiveUi, awaitingPermission: Boolean): LiveUi =
@@ -88,6 +92,8 @@ internal fun permissionLiveUi(ui: LiveUi, awaitingPermission: Boolean): LiveUi =
 internal class LiveBarHost(private val content: State<@Composable (top: Dp) -> Unit>) {
     /** Bottom edge of the docked bar on screen, px (0 until laid out). */
     var bottom by mutableIntStateOf(0)
+    /** Total height of the docked bar including the status bar inset, px (0 until laid out). */
+    var height by mutableIntStateOf(0)
     /** The screen's top inset (status bar, cutout), px. */
     var statusTop by mutableIntStateOf(0)
     /** The view whose window holds the docked bar; it gets no second one. */
@@ -376,7 +382,11 @@ internal fun LiveCallBar(ui: LiveUi, input: () -> Float, output: () -> Float, ch
  */
 @Composable
 internal fun LiveShellBar(host: LiveBarHost, statusTop: Int) {
-    Box(Modifier.fillMaxWidth().onGloballyPositioned { host.bottom = (it.positionOnScreen().y + it.size.height).roundToInt() }) {
+    DisposableEffect(host) { onDispose { host.height = 0; host.bottom = 0 } }
+    Box(Modifier.fillMaxWidth().onGloballyPositioned {
+        host.height = it.size.height
+        host.bottom = (it.positionOnScreen().y + it.size.height).roundToInt()
+    }) {
         host.Bar(with(LocalDensity.current) { statusTop.toDp() })
     }
 }
@@ -566,6 +576,100 @@ private fun ProviderRow(live: LiveVoice, provider: VoiceProvider, isDefault: Boo
 internal fun LiveButton(active: Boolean, onClick: () -> Unit) {
     IconButton(onClick = onClick, modifier = Modifier.semantics { contentDescription = if (active) "End live voice" else "Start live voice" }) {
         Icon(painterResource(R.drawable.ic_waveform), contentDescription = null, tint = if (active) VerdeColors.Accent else VerdeColors.Text)
+    }
+}
+
+internal enum class LiveButtonState { Ready, Connecting, Active, Offline, Unsupported, Switching }
+
+/** Pure availability & phase mapping for the companion header's discoverable Live voice button. */
+internal fun companionLiveButtonState(
+    liveUi: LiveUi?,
+    liveStarting: Boolean,
+    liveSupported: Boolean,
+    online: Boolean,
+    isActive: Boolean,
+): LiveButtonState = when {
+    liveUi?.phase == LivePhase.Live || liveUi?.phase == LivePhase.Reconnecting -> LiveButtonState.Active
+    liveStarting || liveUi?.phase == LivePhase.Connecting -> LiveButtonState.Connecting
+    !liveSupported -> LiveButtonState.Unsupported
+    !online -> LiveButtonState.Offline
+    !isActive -> LiveButtonState.Switching
+    else -> LiveButtonState.Ready
+}
+
+internal fun companionLiveButtonLabel(state: LiveButtonState): String = when (state) {
+    LiveButtonState.Active -> "End live"
+    LiveButtonState.Connecting -> "Connecting…"
+    LiveButtonState.Ready, LiveButtonState.Offline, LiveButtonState.Unsupported, LiveButtonState.Switching -> "Live"
+}
+
+internal fun companionLiveButtonDescription(state: LiveButtonState, companionName: String, hostLabel: String?): String = when (state) {
+    LiveButtonState.Ready -> "Start live voice chat with $companionName"
+    LiveButtonState.Connecting -> "Cancel live voice chat with $companionName"
+    LiveButtonState.Active -> "End live voice chat with $companionName"
+    LiveButtonState.Offline -> "Live voice unavailable: ${hostLabel ?: "host"} is offline"
+    LiveButtonState.Unsupported -> "Live voice unavailable: update verde on ${hostLabel ?: "this host"}"
+    LiveButtonState.Switching -> "Live voice unavailable while opening $companionName"
+}
+
+/**
+ * Discoverable two-way Live voice button in the companion header, visually and semantically
+ * distinct from the composer's dictation microphone. Shows start, connecting, active/end, and
+ * disabled unavailable (offline / unsupported) states on phone and Fold.
+ */
+@Composable
+internal fun CompanionLiveButton(
+    state: LiveButtonState,
+    companionName: String,
+    hostLabel: String?,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val enabled = state == LiveButtonState.Ready || state == LiveButtonState.Connecting || state == LiveButtonState.Active
+    val active = state == LiveButtonState.Active || state == LiveButtonState.Connecting
+    val label = companionLiveButtonLabel(state)
+    val description = companionLiveButtonDescription(state, companionName, hostLabel)
+    val bg = when {
+        state == LiveButtonState.Active -> VerdeColors.Accent
+        state == LiveButtonState.Connecting -> VerdeColors.Accent.copy(alpha = 0.18f)
+        enabled -> VerdeColors.PanelAlt
+        else -> VerdeColors.PanelAlt.copy(alpha = 0.45f)
+    }
+    val borderColor = when {
+        active -> VerdeColors.Accent
+        enabled -> VerdeColors.Border
+        else -> VerdeColors.Border.copy(alpha = 0.45f)
+    }
+    val contentColor = when {
+        state == LiveButtonState.Active -> VerdeColors.Background
+        state == LiveButtonState.Connecting -> VerdeColors.Accent
+        enabled -> VerdeColors.Text
+        else -> VerdeColors.Muted
+    }
+    val iconTint = when {
+        state == LiveButtonState.Active -> VerdeColors.Background
+        enabled -> VerdeColors.Accent
+        else -> VerdeColors.Muted
+    }
+    Box(
+        modifier = modifier
+            .minimumInteractiveComponentSize()
+            .testTag(COMPANION_LIVE_BUTTON)
+            .background(bg, CircleShape)
+            .border(1.dp, borderColor, CircleShape)
+            .then(if (enabled) Modifier.clickable(role = androidx.compose.ui.semantics.Role.Button, onClick = onClick)
+                .pointerHoverIcon(PointerIcon.Hand) else Modifier)
+            .semantics(mergeDescendants = true) {
+                contentDescription = description
+                if (!enabled) this.disabled()
+            }
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            Icon(painterResource(R.drawable.ic_waveform), contentDescription = null, tint = iconTint, modifier = Modifier.size(16.dp))
+            Text(label, style = MaterialTheme.typography.labelMedium, color = contentColor, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
     }
 }
 

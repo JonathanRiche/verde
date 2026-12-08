@@ -273,24 +273,30 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         // A Live call carries on in the background like a phone call (LiveCallService); talk and read-aloud stop.
         if (!shellLifecycle.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) voice.pause()
     }
-    fun toggleLive() {
-        if (!live.ui.value.active) {
+    fun toggleLive(companionId: String? = null) {
+        if (!live.ui.value.active && !liveStarting) {
             // The recognizer can report an error as pause stops it. Retire that notice before
             // either the permission preview or the real Connecting frame is published.
             voice.suppressed = true
             voice.clearError(); companionTranscript?.composer?.clearNotice()
         }
         when {
-            live.ui.value.active -> live.stop()
+            live.ui.value.active -> { liveStarting = false; live.stop() }
+            liveStarting -> { liveStarting = false; mic.cancel(); live.stop() }
             // Granting the microphone carries straight on into the call. A7-8: the call bar is set up
             // while the permission dialog is open, so "Connecting…" shows the first frame after it.
             !mic.granted() -> {
                 voice.clearError(); companionTranscript?.composer?.clearNotice(); live.dismissError()
                 liveStarting = true
-                mic.request(onGranted = { if (liveStarting && !live.ui.value.active) { voice.pause(); live.start() } },
-                    onDismiss = { liveStarting = false })
+                mic.request(
+                    onGranted = { if (liveStarting && !live.ui.value.active) { voice.pause(); live.start(companionId) } },
+                    onDismiss = {
+                        if (liveStarting) companionTranscript?.composer?.showNotice("Allow microphone access to start live voice.")
+                        liveStarting = false
+                    },
+                )
             }
-            else -> { voice.clearError(); companionTranscript?.composer?.clearNotice(); voice.pause(); live.start() }
+            else -> { voice.clearError(); companionTranscript?.composer?.clearNotice(); voice.pause(); live.start(companionId) }
         }
     }
     val talkState by voice.talk.collectAsState()
@@ -320,7 +326,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             onSettings = { liveSettings = true },
             onCaptions = { liveCaptions = !liveCaptions }, onMute = live::toggleMute,
             onEnd = { liveStarting = false; mic.cancel(); live.stop() },
-            onRetry = ::toggleLive, onClose = live::dismissError, statusBarHeight = top)
+            onRetry = { toggleLive() }, onClose = live::dismissError, statusBarHeight = top)
     }
     val currentCallBar = rememberUpdatedState(callBarUi)
     val liveBar = remember { LiveBarHost(currentCallBar) }
@@ -378,8 +384,8 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         CompanionScreen(id, companion, browseState, companionNow, companionTranscript, voice, onBack = { nav.popBackStack() },
             onOpenChat = { ws, chat -> nav.navigate(Routes.thread(ws, chat)) },
             onCitation = { ws, citation -> nav.navigate(Routes.file(ws, citation)) },
-            onEdit = { companionEditing = true }, onRoutines = { companionRoutines = true },
-            live = live, onLive = ::toggleLive, liveExpanded = liveExpanded, onLiveExpanded = { liveExpanded = it },
+            onEdit = { companionEditing = true }, onNewCompanion = { companionCreating = true }, onRoutines = { companionRoutines = true },
+            live = live, liveStarting = liveStarting, onLive = { toggleLive(id) }, liveExpanded = liveExpanded, onLiveExpanded = { liveExpanded = it },
             onLiveSettings = { liveSettings = true },
             onRetry = { browse.refresh(); companion.refresh(); companionTranscript?.retry() },
             onHosts = { nav.navigate(Routes.HOSTS) { launchSingleTop = true } })
@@ -408,7 +414,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     val companionCharacter = (companionActive?.avatar ?: AvatarSpec())
     val companionName = companionActive?.name?.ifBlank { null } ?: companionCharacter.label
     val companionPoseNow = avatarStateOf(browseState.host?.phase == "ready" && browseState.networkAvailable, companionNow.asking, companionNow.isWorking)
-    val bubbleLive = if (liveView?.supported == false) null else BubbleLive(liveUi.active, { maxOf(liveLevel, liveInput) }, ::toggleLive)
+    val bubbleLive = if (liveView?.supported == false) null else BubbleLive(liveUi.active, { maxOf(liveLevel, liveInput) }, { toggleLive() })
     val bubbleTalk = if (!voice.available || liveUi.active) null else BubbleTalk(talkState, talkLevel, talkSpeaking, talkError,
         start = {
             val model = companionTranscript
@@ -549,7 +555,11 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     }
     if (liveSettings) CompanionSettingsSheet(companion, manage, browseState, voice, live, companionTranscript, focusLive = true) { liveSettings = false }
     if (companionEditing || companionCreating) CompanionSettingsSheet(companion, manage, browseState, voice, live, companionTranscript,
-        startAdding = companionCreating) { companionEditing = false; companionCreating = false }
+        startAdding = companionCreating,
+        onCreated = { createdId ->
+            companionEditing = false; companionCreating = false
+            if (!createdId.isNullOrEmpty()) nav.openCompanion(createdId)
+        }) { companionEditing = false; companionCreating = false }
     if (companionRoutines) companionNow.active?.let { a ->
         ScheduledSheet(companion, manage, browseState, a, onOpenChat = { ws, chat -> companionRoutines = false; open(Routes.thread(ws, chat)) },
             onDismiss = { companionRoutines = false })
