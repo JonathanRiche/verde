@@ -24,8 +24,9 @@ internal data class ThreadLink(val hostId: String, val workspaceId: String, val 
  * Where a notification link navigates: a companion's push (its own turn, or a crew child reporting
  * to it) opens that companion's chat in the Companions tab; any other opens its thread.
  */
-internal fun notificationRoute(link: ThreadLink): String =
-    link.companionId?.let(Routes::companion) ?: Routes.thread(link.workspaceId, link.threadId)
+internal fun notificationRoute(link: ThreadLink, companions: List<CompanionEntry> = emptyList()): String =
+    (link.companionId ?: companions.firstOrNull { it.thread_id == link.threadId && it.workspace_id == link.workspaceId }?.id)
+        ?.let(Routes::companion) ?: Routes.thread(link.workspaceId, link.threadId)
 
 /**
  * The screen a tapped notification or action shows. Approve/Reply/Stop still act on the notified

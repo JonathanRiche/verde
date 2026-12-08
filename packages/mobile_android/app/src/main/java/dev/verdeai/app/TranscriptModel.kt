@@ -135,14 +135,16 @@ internal class TranscriptModel(
         }
         launch { host.failed.collect { failed -> if (failed) mutableState.update { it.copy(fatal=true) } } }
         var lastReady = false
+        var lastSyncReady = false
         combine(visible, host.hosts, host.operations, browse.map { it.networkAvailable }) { shown, query, operations, network ->
             val view = query?.data?.items?.firstOrNull()
-            Gate(shown, ready(view), settling(view, network), failure(operations))
+            Gate(shown, ready(view), view?.sync_state == "ready", settling(view, network), failure(operations))
         }
             .distinctUntilChanged()
             .collectLatest { gate ->
-                if (gate.ready && !lastReady) readyEpoch++
+                if ((gate.ready && !lastReady) || (gate.syncReady && !lastSyncReady)) readyEpoch++
                 lastReady = gate.ready
+                lastSyncReady = gate.syncReady
                 mutableState.update { it.copy(focusError=gate.failure) }
                 if (gate.visible) {
                     // Each intent spends a core receipt: wait out an in-flight connection instead of
@@ -157,7 +159,7 @@ internal class TranscriptModel(
             }
     }
 
-    private data class Gate(val visible: Boolean, val ready: Boolean, val settling: Boolean, val failure: String?)
+    private data class Gate(val visible: Boolean, val ready: Boolean, val syncReady: Boolean, val settling: Boolean, val failure: String?)
 
     /**
      * Paired, online and still connecting or syncing. Offline, failed or trust-blocked hosts are not

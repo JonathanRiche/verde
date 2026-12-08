@@ -19,6 +19,13 @@ import androidx.lifecycle.ViewModelStore
 import dev.verdeai.core.*
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.junit4.StateRestorationTester
+import androidx.compose.ui.semantics.getOrNull
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Rule
@@ -31,9 +38,12 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * The companion has one entry: the avatar in the chat list's header. Below 1000dp it opens the
- * companion as a sheet, from 1000dp as a third pane; the sidebar's Companions row and dock are gone.
- * Runs the real [VerdeApp] over a fake core.
+ * The companion is one full-size destination (`companion/{id}`), opened in the content area at every
+ * width: the whole screen on a phone, the detail pane beside the list on a fold or a wide window;
+ * never a sheet or a side pane. Every entry leads there: the list's avatar, a chat's top-bar avatar,
+ * ⋯ > Companions, and a notification tap whether the app was warm, cold or in the background. Back
+ * returns to exactly where it was opened from; tabs, draft and transcript survive a fold and a
+ * rotation. Runs the real [VerdeApp] over a fake core.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], qualifiers = "w882dp-h900dp")
@@ -44,69 +54,222 @@ class CompanionDockNavigationTest {
     private val core get() = cores.single()
     private lateinit var hosts: HostsModel
     private lateinit var back: OnBackPressedDispatcher
+    private val signals = FakeSignals()
+    private val links = kotlinx.coroutines.flow.MutableStateFlow<ThreadLink?>(null)
+    /** The app's width, changed to fold and unfold it (the window itself stays as configured). */
+    private var width by androidx.compose.runtime.mutableStateOf<androidx.compose.ui.unit.Dp?>(null)
 
     @After fun cleanup() {
         compose.runOnUiThread { models.clear() }
         await { cores.all { it.freed } }
     }
 
-    private fun await(condition: () -> Boolean) = compose.waitUntil(5000) { shadowOf(Looper.getMainLooper()).idle(); condition() }
+    private fun await(condition: () -> Boolean) = compose.waitUntil(5000) {
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(50))
+        condition()
+    }
 
     private fun exists(tag: String) = compose.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
 
     /** The list header's avatar: the companion's one entry. */
     private val avatar = hasTestTag(COMPANION_HEADER) and hasAnyAncestor(hasTestTag(CHAT_LIST))
 
-    private fun launch() {
+    private fun launch(
+        restoration: StateRestorationTester? = null,
+        savedHosts: List<SavedHost> = listOf(SavedHost(HOST, "Studio")),
+        activeHost: String = savedHosts.first().id,
+        activeCompanionId: String = ASTRA,
+        requireFocusBeforeThread: Boolean = false,
+    ) {
         val store = Store()
-        store.values[HostsModel.CATALOG_KEY] = CoreJson.encodeToString(HostCatalog(listOf(SavedHost(HOST, "Studio")), HOST))
+        store.values[HostsModel.CATALOG_KEY] = CoreJson.encodeToString(HostCatalog(savedHosts, activeHost))
         lateinit var browse: BrowseModel
         compose.runOnUiThread {
             val provider = ViewModelProvider(models, object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
                 override fun <T : ViewModel> create(modelClass: Class<T>): T = when (modelClass) {
-                    HostsModel::class.java -> HostsModel(store, FakeSignals(), ViewCache(Store())) { saved ->
-                        val fake = FakeCore(saved).also(cores::add)
+                    HostsModel::class.java -> HostsModel(store, signals, ViewCache(Store())) { saved ->
+                        val fake = FakeCore(saved, activeCompanionId = activeCompanionId, requireFocusBeforeThread = requireFocusBeforeThread).also(cores::add)
                         CoreHost.create(Config(1, saved.id, saved.label, null, null, 1, "", 0uL), EffectExecutor(store, saved.id), fake)
                     }
-                    else -> BrowseModel(hosts, ViewCache(Store()), FakeSignals())
+                    else -> BrowseModel(hosts, ViewCache(Store()), signals)
                 } as T
             })
             hosts = provider[HostsModel::class.java]
             browse = provider[BrowseModel::class.java]
         }
-        compose.setContent {
-            back = LocalOnBackPressedDispatcherOwner.current!!.onBackPressedDispatcher
-            VerdeApp(hosts, browse, UiClock(now = { NOW }, ticking = false))
+        val push = PushControls(kotlinx.coroutines.flow.MutableStateFlow(PushUiState()), {}, {}, { true }, links) { consumed ->
+            if (links.value == consumed) links.value = null
         }
+        val app: @androidx.compose.runtime.Composable () -> Unit = {
+            back = LocalOnBackPressedDispatcherOwner.current!!.onBackPressedDispatcher
+            androidx.compose.foundation.layout.Box(width?.let { Modifier.requiredWidth(it) } ?: Modifier) {
+                VerdeApp(hosts, browse, UiClock(now = { NOW }, ticking = false), push = push)
+            }
+        }
+        if (restoration != null) restoration.setContent(app) else compose.setContent(app)
         await { compose.onAllNodes(avatar).fetchSemanticsNodes().isNotEmpty() }
     }
 
-    @Test fun oneCompanionEntryOpensASheetBelow1000dp() {
+    /** The full-size companion screen showing [name], in the shell's content area (never a sheet or side pane). */
+    private fun assertFullSizeCompanion(name: String = "Astra") {
+        await { exists(COMPANION_SCREEN) && compose.onAllNodes(hasText(name, substring = true) and hasAnyAncestor(hasTestTag(COMPANION_SCREEN)))
+            .fetchSemanticsNodes().isNotEmpty() }
+        assertFalse(exists(COMPANION_SHEET))
+        assertFalse(exists(COMPANION_PANE))
+        assertFalse(exists(SHELL_MOSS))
+        // It fills the content area: the whole window on a phone, the detail pane beside the list.
+        val screen = compose.onNodeWithTag(COMPANION_SCREEN).fetchSemanticsNode().boundsInRoot
+        val content = compose.onNodeWithTag(SHELL_CONTENT).fetchSemanticsNode().boundsInRoot
+        assertEquals(content.width, screen.width, 1f)
+        assertTrue(screen.height >= content.height * .9f)
+    }
+
+    private fun backPress() {
+        compose.runOnUiThread { back.onBackPressed() }
+        compose.waitForIdle()
+    }
+
+    @Test fun theAvatarOpensTheFullSizeCompanionInTheDetailPaneOfAnUnfoldedFold() {
         launch()
-        // No Companions row, no sidebar dock: the avatar is the only entry.
+        // No Companions row, no sidebar dock: the avatar is the entry.
         assertFalse(exists(DRAWER_COMPANIONS))
         assertFalse(exists(COMPANION_DOCK))
         compose.onNode(avatar).performClick()
-        await { exists(COMPANION_SHEET) }
-        assertFalse(exists(SHELL_MOSS))
-        // The sheet is a modal window with its own Back; dismissing it leaves the list as it was.
-        compose.onNodeWithContentDescription("Close sheet").performSemanticsAction(SemanticsActions.OnClick)
-        await { !exists(COMPANION_SHEET) }
+        assertFullSizeCompanion()
+        // The list stays on the left.
+        assertTrue(exists(SHELL_SIDEBAR))
+        assertTrue(compose.onAllNodes(hasTestTag(CHAT_LIST) and hasAnyAncestor(hasTestTag(SHELL_SIDEBAR))).fetchSemanticsNodes().isNotEmpty())
+        // Back returns to where it was opened from: the empty detail beside the list.
+        backPress()
+        await { !exists(COMPANION_SCREEN) }
         assertTrue(exists(CHAT_LIST))
-        assertTrue(core.events.none { it is EventCompanionSetActive })
+    }
+
+    @Test @Config(qualifiers = "w360dp-h780dp")
+    fun onAPhoneTheAvatarOpensAFullScreenCompanionAndBackReturnsToTheList() {
+        launch()
+        compose.onNode(avatar).performClick()
+        assertFullSizeCompanion()
+        // One pane: the companion replaces the list, with its own Back.
+        assertFalse(exists(CHAT_LIST))
+        compose.onAllNodes(hasContentDescription("Back") and hasAnyAncestor(hasTestTag(COMPANION_SCREEN))).assertCountEquals(1)
+        backPress()
+        await { exists(CHAT_LIST) && !exists(COMPANION_SCREEN) }
     }
 
     @Test @Config(qualifiers = "w1400dp-h900dp")
-    fun wideWindowOpensTheCompanionAsAThirdPane() {
+    fun aWideWindowUsesTheSameDetailPane() {
         launch()
         compose.onNode(avatar).performClick()
-        await { exists(SHELL_MOSS) }
-        assertTrue(exists(COMPANION_PANE))
-        assertFalse(exists(COMPANION_SHEET))
-        // The list and the detail stay beside it.
+        assertFullSizeCompanion()
         assertTrue(exists(SHELL_SIDEBAR))
         assertTrue(exists(CHAT_LIST))
+    }
+
+    @Test @Config(qualifiers = "w412dp-h900dp")
+    fun fromAnOpenChatTheAvatarOpensTheCompanionAndBackReturnsToThatChat() {
+        launch()
+        await { compose.onAllNodes(hasTestTagPrefix("list-row-")).fetchSemanticsNodes().isNotEmpty() }
+        val row = compose.onAllNodes(hasTestTagPrefix("list-row-")).fetchSemanticsNodes().first()
+        val rowTag = row.config[androidx.compose.ui.semantics.SemanticsProperties.TestTag]
+        compose.onNodeWithTag(rowTag).performClick()
+        await { !exists(CHAT_LIST) && exists(COMPANION_HEADER) }
+        val chatTitle = compose.onAllNodes(hasTestTag(COMPANION_HEADER)).fetchSemanticsNodes().size
+        assertEquals(1, chatTitle)
+        compose.onNodeWithTag(COMPANION_HEADER).performClick()
+        assertFullSizeCompanion()
+        backPress()
+        // The chat is back, as it was (its top bar again carries the avatar); not the list.
+        await { !exists(COMPANION_SCREEN) && exists(COMPANION_HEADER) }
+        assertFalse(exists(CHAT_LIST))
+    }
+
+    @Test fun moreCompanionsOpensTheFullSizeRosterAndANameOpensItsChat() {
+        launch()
+        compose.onNodeWithTag(LIST_MORE).performClick()
+        compose.onNodeWithText("Companions").performClick()
+        await { exists(COMPANIONS_TAB_SCREEN) }
+        assertFalse(exists(COMPANION_SHEET))
+        compose.onNodeWithContentDescription("Juniper", substring = true).performClick()
+        assertFullSizeCompanion("Juniper")
+    }
+
+    // ---- Notification taps: warm, cold and from the background ----
+
+    private val astraPush = ThreadLink(HOST, COMPANIONS_WS, "th_astra", ASTRA)
+
+    @Test fun aNotificationWithTheAppWarmOpensTheFullSizeCompanion() {
+        launch()
+        links.value = astraPush
+        assertFullSizeCompanion()
+        assertNull(links.value)
+        backPress()
+        await { !exists(COMPANION_SCREEN) && exists(CHAT_LIST) }
+    }
+
+    @Test fun aColdStartFromANotificationOpensTheFullSizeCompanion() {
+        links.value = astraPush
+        launch()
+        assertFullSizeCompanion()
+    }
+
+    @Test fun aNotificationTappedFromTheBackgroundOpensTheFullSizeCompanion() {
+        launch()
+        signals.foreground.value = false
+        compose.waitForIdle()
+        links.value = astraPush
+        signals.foreground.value = true
+        assertFullSizeCompanion()
+    }
+
+    @Test fun aNotificationForACompanionsOwnChatOpensItsCompanionNotAPlainChat() {
+        launch()
+        // An older push without the companion id, for Juniper's own conversation.
+        links.value = ThreadLink(HOST, COMPANIONS_WS, "th_juniper")
+        assertFullSizeCompanion("Juniper")
+    }
+
+    // ---- Fold, unfold and rotation ----
+
+    @Test fun tabsSurviveFoldUnfoldAndRotation() {
+        val restoration = StateRestorationTester(compose)
+        launch(restoration)
+        compose.onNode(avatar).performClick()
+        assertFullSizeCompanion()
+        compose.onNodeWithTag("companion-tab-Needs").performClick()
+        compose.onNodeWithTag("companion-tab-Needs").assertIsSelected()
+        // Fold (the window narrows to a phone's), with the activity recreated.
+        width = 412.dp
+        restoration.emulateSavedInstanceStateRestore()
+        assertFullSizeCompanion()
+        compose.onNodeWithTag("companion-tab-Needs").assertIsSelected()
+        // Unfold again, and rotate.
+        width = null
+        restoration.emulateSavedInstanceStateRestore()
+        assertFullSizeCompanion()
+        compose.onNodeWithTag("companion-tab-Needs").assertIsSelected()
+    }
+
+    @Test fun theDraftAndTranscriptSurviveFoldUnfoldAndRotation() {
+        val restoration = StateRestorationTester(compose)
+        launch(restoration)
+        compose.onNode(avatar).performClick()
+        assertFullSizeCompanion()
+        await { exists(COMPOSER_FIELD) && compose.onAllNodesWithText(TRANSCRIPT_TEXT, substring = true).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag(COMPOSER_FIELD).performTextInput("half a thought for Astra")
+        await { core.events.any { it is EventDraftSet && it.text == "half a thought for Astra" } }
+        for (w in listOf(412.dp, null, 360.dp, null)) {
+            width = w
+            restoration.emulateSavedInstanceStateRestore()
+            assertFullSizeCompanion()
+            await { exists(COMPOSER_FIELD) && compose.onAllNodesWithText(TRANSCRIPT_TEXT, substring = true).fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag(COMPOSER_FIELD).assertTextEquals("half a thought for Astra")
+        }
+    }
+
+    private fun hasTestTagPrefix(prefix: String) = SemanticsMatcher("TestTag starts with $prefix") { node ->
+        node.config.getOrNull(androidx.compose.ui.semantics.SemanticsProperties.TestTag)?.startsWith(prefix) == true
     }
 
     @OptIn(ExperimentalTestApi::class)
@@ -149,13 +312,104 @@ class CompanionDockNavigationTest {
         override suspend fun delete(key: String) { values.remove(key) }
     }
 
-    /** A paired host that syncs through a timer and serves two companions; Astra (second) is active. */
-    private class FakeCore(val saved: SavedHost) : CoreBridge {
+    // ---- Blocker regression: sidebar icon vs notification convergence, send/reply, offline recovery, multi-host header ----
+
+    @Test fun sidebarAvatarOpensWorkingJuniperWithoutWakingHangAndSendsReplyOnAllDevicesFold() {
+        launch(
+            savedHosts = listOf(SavedHost("lightning", "Lightning"), SavedHost("sls", "SLS")),
+            activeHost = "lightning",
+            activeCompanionId = JUNIPER,
+            requireFocusBeforeThread = true,
+        )
+        val lightning = cores.first { it.saved.id == "lightning" }
+        val sls = cores.first { it.saved.id == "sls" }
+
+        // Multi-host header: visible "All devices" label, accessible dropdown name, Collapse moved into ⋯ in 300dp sidebar, aligned 16dp inset.
+        await { exists(DEVICE_CHIP) && exists(WORKSPACE_CHIP) }
+        compose.onNodeWithText("All devices", useUnmergedTree = true).assertExists()
+        compose.onNodeWithContentDescription("Devices: All devices").assertExists()
+        assertFalse(exists(LIST_COLLAPSE))
+        val deviceLeft = compose.onNodeWithTag(DEVICE_CHIP).fetchSemanticsNode().boundsInRoot.left
+        val wsLeft = compose.onNodeWithTag(WORKSPACE_CHIP).fetchSemanticsNode().boundsInRoot.left
+        assertEquals(deviceLeft, wsLeft, 1f)
+
+        // Tap Juniper's sidebar icon: opens full-size CompanionScreen (never popup/sheet, never hangs on "Waking Juniper…"),
+        // focuses Juniper's thread on Lightning, renders transcript + composer, sends message and receives reply.
+        compose.onNode(avatar).performClick()
+        assertFullSizeCompanion("Juniper")
+        await {
+            lightning.events.any { it is EventFocus && it.workspace_id == COMPANIONS_WS && it.thread_id == JUNIPER_THREAD } &&
+                exists(COMPOSER_FIELD) &&
+                compose.onAllNodesWithText(TRANSCRIPT_TEXT, substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onAllNodesWithText("Waking Juniper", substring = true).assertCountEquals(0)
+
+        compose.onNodeWithTag(COMPOSER_FIELD).performTextInput("Ping Juniper from sidebar")
+        await { lightning.events.any { it is EventDraftSet && it.text == "Ping Juniper from sidebar" } }
+        compose.onNodeWithTag(COMPOSER_SEND).performClick()
+        await {
+            lightning.events.any { it is EventSend && it.workspace_id == COMPANIONS_WS && it.thread_id == JUNIPER_THREAD } &&
+                compose.onAllNodesWithText("Ping Juniper from sidebar", substring = true).fetchSemanticsNodes().isNotEmpty() &&
+                compose.onAllNodesWithText("Reply from Juniper on Lightning", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        // SLS never received Juniper's focus or send.
+        assertFalse(sls.events.any { it is EventSend })
+
+        // Control: notification tap for Juniper converges on the exact same full-size screen and conversation.
+        backPress()
+        await { !exists(COMPANION_SCREEN) }
+        links.value = ThreadLink("lightning", COMPANIONS_WS, JUNIPER_THREAD, JUNIPER)
+        assertFullSizeCompanion("Juniper")
+        await { compose.onAllNodesWithText("Reply from Juniper on Lightning", substring = true).fetchSemanticsNodes().isNotEmpty() }
+    }
+
+    @Test fun offlineCompanionShowsReachabilityRetryAndPreservesDraft() {
+        launch(
+            savedHosts = listOf(SavedHost("lightning", "Lightning")),
+            activeHost = "lightning",
+            activeCompanionId = JUNIPER,
+            requireFocusBeforeThread = true,
+        )
+        val lightning = cores.single()
+        compose.onNode(avatar).performClick()
+        assertFullSizeCompanion("Juniper")
+        await { exists(COMPOSER_FIELD) && compose.onAllNodesWithText(TRANSCRIPT_TEXT, substring = true).fetchSemanticsNodes().isNotEmpty() }
+
+        // Type a draft, then drop the host offline/unreachable.
+        compose.onNodeWithTag(COMPOSER_FIELD).performTextInput("Keep this draft while offline")
+        await { lightning.events.any { it is EventDraftSet && it.text == "Keep this draft while offline" } }
+
+        lightning.offline = true
+        signals.network.value = NetworkState(false, "net-offline")
+        await { compose.onAllNodesWithText("Can't reach Lightning", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag(COMPOSER_FIELD).assertTextEquals("Keep this draft while offline")
+        compose.onAllNodesWithText("Waking Juniper", substring = true).assertCountEquals(0)
+
+        // Tap Retry in the companion screen once Lightning is reachable again: recovers and draft is still intact.
+        lightning.offline = false
+        compose.onNode(hasText("Retry") and hasAnyAncestor(hasTestTag(COMPANION_SCREEN))).performClick()
+        signals.network.value = NetworkState(true, "net-2")
+        await { lightning.events.any { it is EventRetryConnection } }
+        await { compose.onAllNodesWithText("Can't reach Lightning", substring = true).fetchSemanticsNodes().isEmpty() }
+        compose.onNodeWithTag(COMPOSER_FIELD).assertTextEquals("Keep this draft while offline")
+    }
+
+    /** A paired host that syncs through a timer and serves two companions. */
+    private class FakeCore(
+        val saved: SavedHost,
+        private val activeCompanionId: String = ASTRA,
+        private val requireFocusBeforeThread: Boolean = false,
+    ) : CoreBridge {
         val events = CopyOnWriteArrayList<Event>()
         @Volatile var freed = false
+        @Volatile var offline = false
+        @Volatile private var focusedThread: String? = null
+        private val extraRows = CopyOnWriteArrayList<ChatRow>()
         @Volatile private var row = HostView(saved.id, saved.label, null, null, null, "idle", Lifecycle.background, "paired", "empty",
             emptyList(), emptyList(), null, null, false, null)
         @Volatile private var synced = false
+        @Volatile private var draft: String? = null
+        private val operations = ConcurrentHashMap<String, Operation>()
         private var sequence = 0
         override fun create(config: ByteArray) = 1L
         override fun handle(host: Long, event: ByteArray): ByteArray {
@@ -167,24 +421,78 @@ class CompanionDockNavigationTest {
                     row = row.copy(lifecycle = Lifecycle.foreground)
                     if (row.phase != "ready") { row = row.copy(phase = "connecting", sync_state = "loading"); effects.add(EffectSetTimer("t${sequence++}", "1", "sync", 10, "test")) }
                 }
-                is EventTimerFired -> if (decoded.timer_id == "sync") { synced = true; row = row.copy(phase = "ready", sync_state = "ready") }
+                is EventNetworkChanged -> {
+                    if (offline) row = row.copy(phase = "failed", connection = "reconnecting", connection_notice = true)
+                    else if (synced) row = row.copy(phase = "ready", connection = "ready", connection_notice = false)
+                }
+                is EventRetryConnection -> {
+                    if (!offline) { synced = true; row = row.copy(phase = "ready", sync_state = "ready", connection = "ready", connection_notice = false) }
+                    operations[decoded.intent_id] = Operation(decoded.intent_id, "succeeded", null)
+                }
+                is EventTimerFired -> if (decoded.timer_id == "sync") { synced = true; row = row.copy(phase = "ready", sync_state = "ready", connection = "ready", connection_notice = false) }
+                is EventFocus -> {
+                    if (decoded.thread_id != null) focusedThread = decoded.thread_id
+                    operations[decoded.intent_id] = Operation(decoded.intent_id, "succeeded", null)
+                }
+                is EventDraftSet -> { draft = decoded.text; operations[decoded.intent_id] = Operation(decoded.intent_id, "succeeded", null) }
+                is EventSend -> {
+                    val sentText = draft.orEmpty()
+                    draft = ""
+                    extraRows.add(ChatRow(id = "user-${sequence++}", kind = "message", role = "user", author = "You", body = sentText, delivery = "sent", message_id = "m-user-$sequence"))
+                    extraRows.add(ChatRow(id = "asst-${sequence++}", kind = "message", role = "assistant", author = "Juniper", body = "Reply from Juniper on ${saved.label}", delivery = "sent", message_id = "m-asst-$sequence"))
+                    operations[decoded.intent_id] = Operation(decoded.intent_id, "succeeded", null)
+                }
                 else -> Unit
             }
-            effects.add(EffectStateChanged("s${sequence++}", "1", "1", listOf("hosts", "home", "workspaces", COMPANION_SELECTOR)))
+            effects.add(EffectStateChanged("s${sequence++}", "1", "1", listOf("hosts", "home", "workspaces", COMPANION_SELECTOR, "operations") +
+                listOf(JUNIPER_THREAD, ASTRA_THREAD).flatMap { listOf(chatSelector("thread", COMPANIONS_WS, it), chatSelector("composer", COMPANIONS_WS, it)) }))
             return CoreJson.encodeToString(EffectBatch(1, "1", effects)).encodeToByteArray()
         }
-        override fun query(host: Long, selector: String): ByteArray = when (selector) {
+        override fun query(host: Long, selector: String): ByteArray = when {
+            selector.startsWith("thread:") -> companionThread(selector)
+            selector.startsWith("composer:") -> composer()
+            selector == "operations" -> CoreJson.encodeToString(OperationsQuery(1, "1", OperationsView(operations.values.toList()), null))
+            else -> query(selector)
+        }.encodeToByteArray()
+
+        private fun query(selector: String): String = when (selector) {
             "home" -> CoreJson.encodeToString(if (synced) HOME
                 else HomeQuery(1, "1", HomeView(emptyList(), row.sync_state == "loading", false, emptyList(), null), null))
             "workspaces" -> CoreJson.encodeToString(if (synced) WORKSPACES
                 else WorkspacesQuery(1, "1", WorkspacesView(emptyList(), row.sync_state == "loading", false, null, HistoryView("", emptyList(), null, false, null)), null))
-            COMPANION_SELECTOR -> CoreJson.encodeToString(CompanionQuery(1, "1", CompanionView(loaded = synced, active_id = ASTRA,
+            COMPANION_SELECTOR -> CoreJson.encodeToString(CompanionQuery(1, "1", CompanionView(loaded = synced, active_id = activeCompanionId,
+                can_edit = !offline,
                 companions = if (synced) listOf(
-                    CompanionEntry(JUNIPER, "Juniper", thread_id = "th_juniper", workspace_id = COMPANIONS_WS),
-                    CompanionEntry(ASTRA, "Astra", thread_id = "th_astra", workspace_id = COMPANIONS_WS)) else emptyList(),
+                    CompanionEntry(JUNIPER, "Juniper", thread_id = JUNIPER_THREAD, workspace_id = COMPANIONS_WS),
+                    CompanionEntry(ASTRA, "Astra", thread_id = ASTRA_THREAD, workspace_id = COMPANIONS_WS)) else emptyList(),
                 crew = CompanionCrew()), null))
             else -> CoreJson.encodeToString(HostsQuery(1, "1", HostsView(listOf(row), emptyList()), null))
-        }.encodeToByteArray()
+        }
+
+        /** The companion's conversation: the d06 rich thread under the companion's ids. */
+        private fun companionThread(selector: String): String {
+            val id = if (selector.contains(ASTRA_THREAD)) ASTRA_THREAD else JUNIPER_THREAD
+            if (requireFocusBeforeThread && focusedThread != id) {
+                return CoreJson.encodeToString(ThreadQuery(1, "1", null, null))
+            }
+            val query = CoreJson.decodeFromString<ThreadQuery>(fixture("thread-rich"))
+            val data = query.data!!
+            return CoreJson.encodeToString(query.copy(data = data.copy(
+                thread = data.thread.copy(workspace_id = COMPANIONS_WS, thread_id = id),
+                rows = data.rows + extraRows,
+            )))
+        }
+
+        private fun composer(): String {
+            val base = CoreJson.parseToJsonElement(fixture("composer-idle")).jsonObject
+            val data = base["data"]!!.jsonObject.let { d ->
+                val text = draft ?: return@let d
+                JsonObject(d + ("draft" to JsonObject(d["draft"]!!.jsonObject + ("text" to JsonPrimitive(text)))))
+            }
+            return JsonObject(base + ("data" to data)).toString()
+        }
+
+        private fun fixture(name: String) = CompanionDockNavigationTest::class.java.getResource("/fixtures/d06/$name.json")!!.readText()
         override fun free(host: Long) { freed = true }
     }
 
@@ -194,6 +502,10 @@ class CompanionDockNavigationTest {
         const val JUNIPER = "cmp_juniper"
         const val ASTRA = "cmp_astra"
         const val COMPANIONS_WS = "verde-companions"
+        const val JUNIPER_THREAD = "th_juniper"
+        const val ASTRA_THREAD = "th_astra"
+        /** A bottom-visible message of the companion's conversation (from d06 thread-rich). */
+        const val TRANSCRIPT_TEXT = "Provider restarted after an update."
         private fun read(name: String) = CompanionDockNavigationTest::class.java.getResource("/fixtures/k09/$name")!!.readText()
         val HOME: HomeQuery = CoreJson.decodeFromString(read("home-live.json"))
         val WORKSPACES: WorkspacesQuery = CoreJson.decodeFromString(read("workspaces-live.json"))

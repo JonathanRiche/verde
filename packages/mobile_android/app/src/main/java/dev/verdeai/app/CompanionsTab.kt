@@ -217,10 +217,13 @@ internal fun companionCards(state: CompanionUiState, snapshot: CompanionSnapshot
 
 @Composable
 internal fun CompanionsTabScreen(state: CompanionUiState, cards: List<CompanionCardData>, onOpen: (String) -> Unit, onNew: () -> Unit,
-    onSettings: () -> Unit, onRetry: () -> Unit) {
+    onSettings: () -> Unit, onRetry: () -> Unit, onBack: (() -> Unit)? = null) {
     val status = companionsStatus(state.view)
     Column(Modifier.fillMaxSize().testTag(COMPANIONS_TAB_SCREEN)) {
-        Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        val back = onBack?.takeIf { LocalBackVisible.current != false }
+        Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(start = if (back != null) 4.dp else 16.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            back?.let { IconButton(onClick = it, modifier = Modifier.named("Back")) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null, tint = VerdeColors.Accent) } }
             Text("Companions", Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
             IconButton(onClick = onSettings, modifier = Modifier.named("Companion settings")) { Icon(Icons.Filled.Settings, null, tint = VerdeColors.Subtle) }
         }
@@ -302,9 +305,24 @@ internal fun CompanionScreen(
     onCitation: (workspaceId: String, citation: FileCitation) -> Unit,
     onEdit: () -> Unit,
     onRoutines: () -> Unit,
+    /** Real-time voice, when the shell has it: Live's button, its full view (from the call bar) and a failed call's card. */
+    live: LiveVoice? = null,
+    onLive: () -> Unit = {},
+    liveExpanded: Boolean = false,
+    onLiveExpanded: (Boolean) -> Unit = {},
+    onLiveSettings: () -> Unit = {},
+    onRetry: () -> Unit = companion::refresh,
+    onHosts: () -> Unit = {},
 ) {
     val state by companion.state.collectAsState()
     val index by companion.crewIndex.collectAsState()
+    // Open: the roster and crew refresh faster, as they did for the companion sheet.
+    DisposableEffect(companion) {
+        companion.setSheetOpen(true)
+        onDispose { companion.setSheetOpen(false) }
+    }
+    val liveUi = live?.ui?.collectAsState()?.value
+    val liveSupported = live?.voice?.collectAsState()?.value?.supported != false
     val cards by companion.needsYouCards.collectAsState()
     val entry = state.companions?.firstOrNull { it.id == id }
     LaunchedEffect(id, entry != null) {
@@ -315,15 +333,23 @@ internal fun CompanionScreen(
         // `chat_opened` times place the crew pills in the conversation.
         companion.refreshActivity(id)
     }
+    val host = browse.host
+    val online = host?.phase == "ready" && browse.networkAvailable
+    val hostLabel = browse.row?.saved?.label ?: host?.label
     if (entry == null) {
         Column(Modifier.fillMaxSize().statusBarsPadding().padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             IconButton(onClick = onBack, modifier = Modifier.named("Back")) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null) }
-            Text(if (state.companions == null) "Loading…" else "This companion was removed.")
+            val unreachable = !online || (host?.connection_notice == true && host.connection in setOf("failed", "reconnecting", "offline"))
+            if (state.companions == null && (unreachable || state.view?.error != null)) {
+                Text(if (hostLabel != null && unreachable) "Can't reach $hostLabel." else companionError(state.view?.error))
+                Button(onClick = onRetry, shape = MaterialTheme.shapes.small) { Text("Retry") }
+            } else {
+                Text(if (state.companions == null) "Loading…" else "This companion was removed.")
+            }
         }
         return
     }
     val workspaces = browse.workspaces?.items.orEmpty()
-    val online = browse.host?.phase == "ready" && browse.networkAvailable
     val isActive = state.active?.id == id
     val crew = crewRows(index, id, if (isActive) snapshot.crew else null)
     val working = crew.count { it.status.running }
@@ -355,13 +381,19 @@ internal fun CompanionScreen(
     Column(Modifier.fillMaxSize().testTag(COMPANION_SCREEN)) {
         Row(Modifier.fillMaxWidth().statusBarsPadding().heightIn(min = 52.dp).padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            IconButton(onClick = onBack, modifier = Modifier.named("Back")) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null, tint = VerdeColors.Accent) }
+            // Beside the list on a fold the list is the way back from a first screen, as for any chat.
+            if (LocalBackVisible.current != false) IconButton(onClick = onBack, modifier = Modifier.named("Back")) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, null, tint = VerdeColors.Accent)
+            } else Spacer(Modifier.width(4.dp))
             CompanionAvatar(entry.avatar, pose, size = 30.dp, description = companionAvatarLabel(entry.displayName, entry.avatarLook, pose))
             Column(Modifier.weight(1f)) {
                 Text(entry.displayName + if (entry.lead) " \u2605" else "", style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 setupNote(entry)?.let { Text(it, Modifier.testTag("companion-setup-note"), style = MaterialTheme.typography.labelSmall, color = VerdeColors.Accent, maxLines = 1,
                     overflow = TextOverflow.Ellipsis) }
+            }
+            if (live != null && liveSupported && isActive) LiveButton(liveUi?.active == true) {
+                voice?.clearError(); transcript?.composer?.clearNotice(); onLive()
             }
             Box {
                 IconButton(onClick = { menu = true }, modifier = Modifier.named("More for ${entry.displayName}")) { Icon(Icons.Filled.MoreVert, null) }
@@ -415,16 +447,30 @@ internal fun CompanionScreen(
                     // Crew pills, Remembered chips and cards sit among the messages, at their time.
                     val inline = rememberCompanionInlines(companion, entry, crew, myCards, ::label, onOpenChat, onMemory = { tab = CompanionTab.Memory },
                         onRules = { tab = CompanionTab.Rules }, ruleLabels = RuleLabels.of(workspaces))
-                    if (transcript != null && isActive) {
+                    // S9: a failed call explains itself here and offers its repair.
+                    if (live != null && isActive && liveUi?.phase == LivePhase.Failed) LiveFailureCard(liveUi,
+                        onSettings = { live.dismissError(); onLiveSettings() }, onRetry = onLive, onClose = live::dismissError)
+                    // The call bar's companion, dots or captions open Live's full view in place of the conversation.
+                    if (live != null && isActive && liveUi?.active == true && liveExpanded) {
+                        LivePanel(live, entry.name.ifBlank { "your companion" }, onCollapse = { onLiveExpanded(false) })
+                    } else if (transcript != null && isActive) {
                         val known = remember(workspaces) { workspaces.flatMap { it.threads } }
                         // Inside a companion's own chat `@` offers files, not companions.
                         CompositionLocalProvider(LocalCompanionMentions provides emptyList(), LocalCompanionAsk provides null) {
                             CompanionConversation(transcript, entry, known, voice, onBrain = onEdit, onCitation = { onCitation(entry.workspace_id, it) },
                                 onOpenThread = { onOpenChat(entry.workspace_id, it) }, inline = inline,
-                                onSelection = { companion.persistBrain(entry, it) })
+                                onSelection = { companion.persistBrain(entry, it) }, onRetry = onRetry, onHosts = onHosts)
                         }
-                    } else Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text(if (entry.thread_id.isEmpty()) "Waking ${entry.displayName}…" else "Loading the conversation…", color = VerdeColors.Muted)
+                    } else Column(Modifier.fillMaxSize().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically)) {
+                        if (!online || state.view?.can_edit != true) {
+                            Text(if (hostLabel != null) "Can't reach $hostLabel." else "${entry.displayName} will be ready when the host is reachable.",
+                                color = VerdeColors.Muted)
+                            Button(onClick = onRetry, shape = MaterialTheme.shapes.small) { Text("Retry") }
+                        } else {
+                            CircularProgressIndicator()
+                            Text(if (entry.thread_id.isEmpty()) "Waking ${entry.displayName}…" else "Loading the conversation…", color = VerdeColors.Muted)
+                        }
                     }
                 }
                 CompanionTab.Needs -> NeedsTab(companion, entry, myCards, cards, if (isActive) snapshot else null, ::label, onOpenChat, onRoutines)
