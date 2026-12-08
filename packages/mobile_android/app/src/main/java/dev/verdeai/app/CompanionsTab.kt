@@ -304,9 +304,11 @@ internal fun CompanionScreen(
     onOpenChat: (workspaceId: String, threadId: String) -> Unit,
     onCitation: (workspaceId: String, citation: FileCitation) -> Unit,
     onEdit: () -> Unit,
+    onNewCompanion: (() -> Unit)? = null,
     onRoutines: () -> Unit,
     /** Real-time voice, when the shell has it: Live's button, its full view (from the call bar) and a failed call's card. */
     live: LiveVoice? = null,
+    liveStarting: Boolean = false,
     onLive: () -> Unit = {},
     liveExpanded: Boolean = false,
     onLiveExpanded: (Boolean) -> Unit = {},
@@ -336,8 +338,14 @@ internal fun CompanionScreen(
     val host = browse.host
     val online = host?.phase == "ready" && browse.networkAvailable
     val hostLabel = browse.row?.saved?.label ?: host?.label
+    val liveBar = LocalLiveBar.current
+    val headerTop = if (liveBar != null && liveBar.height > 0) {
+        Modifier.padding(top = with(androidx.compose.ui.platform.LocalDensity.current) { liveBar.height.toDp() })
+    } else {
+        Modifier.statusBarsPadding()
+    }
     if (entry == null) {
-        Column(Modifier.fillMaxSize().statusBarsPadding().padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.fillMaxSize().then(headerTop).padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             IconButton(onClick = onBack, modifier = Modifier.named("Back")) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null) }
             val unreachable = !online || (host?.connection_notice == true && host.connection in setOf("failed", "reconnecting", "offline"))
             if (state.companions == null && (unreachable || state.view?.error != null)) {
@@ -375,11 +383,10 @@ internal fun CompanionScreen(
     if (tab !in tabs) tab = CompanionTab.Chat
     var menu by remember { mutableStateOf(false) }
     var scoping by rememberSaveable { mutableStateOf(false) }
-    var confirmNew by rememberSaveable { mutableStateOf(false) }
     var confirmDelete by rememberSaveable { mutableStateOf(false) }
     fun label(ws: String) = workspaces.find { it.workspace_id == ws }?.label ?: "Workspace"
     Column(Modifier.fillMaxSize().testTag(COMPANION_SCREEN)) {
-        Row(Modifier.fillMaxWidth().statusBarsPadding().heightIn(min = 52.dp).padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically,
+        Row(Modifier.fillMaxWidth().then(headerTop).heightIn(min = 52.dp).padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             // Beside the list on a fold the list is the way back from a first screen, as for any chat.
             if (LocalBackVisible.current != false) IconButton(onClick = onBack, modifier = Modifier.named("Back")) {
@@ -392,8 +399,11 @@ internal fun CompanionScreen(
                 setupNote(entry)?.let { Text(it, Modifier.testTag("companion-setup-note"), style = MaterialTheme.typography.labelSmall, color = VerdeColors.Accent, maxLines = 1,
                     overflow = TextOverflow.Ellipsis) }
             }
-            if (live != null && liveSupported && isActive) LiveButton(liveUi?.active == true) {
-                voice?.clearError(); transcript?.composer?.clearNotice(); onLive()
+            if (live != null) {
+                val liveState = companionLiveButtonState(liveUi, liveStarting && isActive, liveSupported, online, isActive)
+                CompanionLiveButton(liveState, entry.displayName, hostLabel, onClick = {
+                    voice?.clearError(); transcript?.composer?.clearNotice(); onLive()
+                })
             }
             Box {
                 IconButton(onClick = { menu = true }, modifier = Modifier.named("More for ${entry.displayName}")) { Icon(Icons.Filled.MoreVert, null) }
@@ -402,8 +412,12 @@ internal fun CompanionScreen(
                     DropdownMenuItem(text = { Text("Works across: ${scopeLabel(entry)}\u2026") }, enabled = state.canEdit,
                         modifier = Modifier.testTag("companion-menu-scope"), onClick = { menu = false; scoping = true })
                     DropdownMenuItem(text = { Text("Edit\u2026") }, onClick = { menu = false; onEdit() })
-                    DropdownMenuItem(text = { Text("New conversation") }, enabled = state.canEdit && entry.thread_id.isNotEmpty(),
-                        onClick = { menu = false; confirmNew = true })
+                    if (onNewCompanion != null) {
+                        DropdownMenuItem(text = { Text("New companion") },
+                            enabled = state.canEdit && (state.companions?.size ?: 0) < MAX_COMPANIONS,
+                            modifier = Modifier.testTag("companion-menu-new"),
+                            onClick = { menu = false; onNewCompanion() })
+                    }
                     DropdownMenuItem(text = { Text(if (entry.lead) "Remove lead" else "Make lead") }, enabled = state.canEdit,
                         modifier = Modifier.testTag("companion-lead-toggle"),
                         onClick = { menu = false; if (entry.lead) companion.removeLead(entry.id) else companion.makeLead(entry.id) })
@@ -486,10 +500,6 @@ internal fun CompanionScreen(
         scoping = false
         companion.update(entry.id, patch)
     }
-    if (confirmNew) AlertDialog(onDismissRequest = { confirmNew = false }, title = { LiveOverModal(); Text("Start a new conversation?") },
-        text = { Text("${entry.displayName} starts fresh. The current conversation is archived on the host.") },
-        confirmButton = { TextButton(onClick = { confirmNew = false; companion.newConversation(entry.id) }) { Text("New conversation") } },
-        dismissButton = { TextButton(onClick = { confirmNew = false }) { Text("Cancel") } })
     if (confirmDelete) AlertDialog(onDismissRequest = { confirmDelete = false }, title = { LiveOverModal(); Text("Delete ${entry.displayName}?") },
         text = { Text("${entry.displayName}, its conversation and its memory are deleted from the host. You can't undo this.") },
         confirmButton = { TextButton(onClick = { confirmDelete = false; companion.remove(entry.id, onSaved = onBack) }) {

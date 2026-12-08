@@ -207,17 +207,22 @@ internal class LiveVoice(
         }
     }
 
-    fun toggle() = if (ui.value.active) stop() else start()
+    private var activeCompanionId: String? = null
 
-    fun start() {
+    fun toggle(companionId: String? = null) = if (ui.value.active) stop() else start(companionId)
+
+    fun start(companionId: String? = null) {
         if (ui.value.active) return
+        activeCompanionId = companionId ?: companion.state.value.active?.id
         // A new call also retires relays after a natural disconnect or failure.
         replyRevision++
         replyJobs.forEach { it.cancel() }; replyJobs.clear()
         latestRequestId = null; supersededRequests.clear()
         mutableUi.value = LiveUi(phase = LivePhase.Connecting)
         connectingSince = System.currentTimeMillis()
-        val name = companion.state.value.active?.name.orEmpty()
+        val entry = activeCompanionId?.let { target -> companion.state.value.companions?.firstOrNull { it.id == target } }
+            ?: companion.state.value.active
+        val name = entry?.name.orEmpty()
         val record = LiveTranscript(assistantAuthor = liveAssistantAuthor(name))
         transcript = record
         val started = System.currentTimeMillis()
@@ -347,7 +352,7 @@ internal class LiveVoice(
 
     private suspend fun createSession(): VoiceSession? {
         val sent = dispatch { n, w, id -> EventVoiceSessionCreate(now_ms = n, wall_time_ms = w, intent_id = id,
-            companion_id = companion.state.value.active?.id) } ?: run { fail("offline"); return null }
+            companion_id = activeCompanionId ?: companion.state.value.active?.id) } ?: run { fail("offline"); return null }
         val (host, id) = sent
         val session = withTimeoutOrNull(SESSION_WAIT_MS) {
             host.views.map { decodeVoice(it["voice"])?.session }.first { it != null && it.intent_id == id && it.status != "pending" }

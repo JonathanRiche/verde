@@ -65,7 +65,10 @@ internal fun CompanionSettingsSheet(companion: CompanionModel, manage: ManageMod
     /** A2-8: opened to repair live voice: scroll to its API keys and highlight them. */
     focusLive: Boolean = false,
     /** Opened from "New companion": start on Create. */
-    startAdding: Boolean = false, onDismiss: () -> Unit) {
+    startAdding: Boolean = false,
+    /** Called with the new companion's id (when known) right after creation succeeds. */
+    onCreated: ((String?) -> Unit)? = null,
+    onDismiss: () -> Unit) {
     var brain by remember { mutableStateOf(startOnBrain) }
     val transcriptState = transcript?.state?.collectAsState()?.value
     val sheetScroll = rememberScrollState()
@@ -114,7 +117,14 @@ internal fun CompanionSettingsSheet(companion: CompanionModel, manage: ManageMod
                             leadingIcon = { Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp)) })
                     }
                 }
-                if (creating) CreateCompanion(companion, manage, state, browse, companions) { adding = false }
+                if (creating) CreateCompanion(
+                    companion, manage, state, browse, companions,
+                    onCancel = { if (startAdding) onDismiss() else adding = false },
+                    onCreated = { id ->
+                        adding = false
+                        if (onCreated != null) onCreated(id)
+                    },
+                )
                 else if (active != null) key(active.id) {
                     EditCompanion(companion, state, browse, companions, active, companionBrainLabel(active, transcriptState),
                         onRemove = { confirmRemove = true }, onDone = onDismiss, onBrain = { brain = true })
@@ -145,7 +155,7 @@ internal fun CompanionSettingsSheet(companion: CompanionModel, manage: ManageMod
 
 @Composable
 private fun CreateCompanion(companion: CompanionModel, manage: ManageModel, state: CompanionUiState, browse: BrowseState,
-    companions: List<CompanionEntry>, onDone: () -> Unit) {
+    companions: List<CompanionEntry>, onCancel: () -> Unit, onCreated: (String?) -> Unit) {
     // Cubby is first and preselected.
     var look by rememberSaveable { mutableStateOf(AvatarLook.Cubby.id) }
     var shape by rememberSaveable { mutableStateOf(AvatarShape.Cube.id) }
@@ -234,14 +244,14 @@ private fun CreateCompanion(companion: CompanionModel, manage: ManageModel, stat
     state.saveError?.let { Text(it, Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error) }
     if (!state.canEdit && !state.saving) Text("Connect to the host to create companions.", Modifier.padding(horizontal = 16.dp), color = VerdeColors.Muted)
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.End) {
-        if (companions.isNotEmpty()) TextButton(onClick = onDone) { Text("Cancel") }
+        if (companions.isNotEmpty()) TextButton(onClick = onCancel, modifier = Modifier.testTag("companion-create-cancel")) { Text("Cancel") }
         val clean = cleanCompanionName(name)
         Button(onClick = {
             companion.create(CompanionDraft(name = clean, look = look, shape = shape, color = color, autonomy = autonomy.wire.name,
                 provider = provider, model = model, effort = effort, speed = speed)) { id ->
                 val ids = scopeIds
                 if (id != null && ids != null) companion.update(id, CompanionPatch(scope = "selected", scopeWorkspaceIds = ids))
-                onDone()
+                onCreated(id)
             }
         }, enabled = enabled && problem == null && provider.isNotEmpty() && model.isNotEmpty(), shape = MaterialTheme.shapes.small,
             modifier = Modifier.testTag("companion-create")) {
@@ -280,7 +290,7 @@ private fun BrainPicker(manage: ManageModel, browse: BrowseState, choice: BrainC
     val chat = manageState.view?.new_chat?.takeIf { it.workspace_id == ws }
     val current by rememberUpdatedState(choice)
     var defaulted by remember { mutableStateOf<Pair<String, String>?>(null) }
-    LaunchedEffect(chat) {
+    LaunchedEffect(chat, choice.provider, choice.model) {
         val c = current
         if (c.provider.isEmpty()) { defaultHarness(chat)?.let { onPick(BrainChoice(it)) }; return@LaunchedEffect }
         if (c.model.isEmpty()) { defaultModel(chat, c.provider)?.let { onPick(c.copy(model = it)) }; return@LaunchedEffect }
