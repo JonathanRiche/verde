@@ -2,9 +2,6 @@ package dev.verdeai.app
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.Add
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
@@ -15,6 +12,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
@@ -24,6 +23,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 
 /*
@@ -36,7 +36,6 @@ internal const val TWO_PANE_WINDOW_DP = 700f
 internal const val THREE_PANE_WINDOW_DP = 1000f
 
 internal val SIDEBAR_WIDTH = 300.dp
-internal val SIDEBAR_RAIL_WIDTH = 56.dp
 internal val MOSS_PANE_WIDTH = 320.dp
 internal val MOSS_SLOT_WIDTH = 340.dp
 internal val TRANSCRIPT_TEXT_MAX_WIDTH = 720.dp
@@ -55,7 +54,7 @@ internal fun agentsPanelFits(paneWidthDp: Float): Boolean = paneWidthDp >= CHAT_
 /** The content (chat) width the shell leaves for [panes] in a [widthDp] window (without a hinge). */
 internal fun contentWidthDp(panes: ShellPanes, widthDp: Float): Float {
     var w = widthDp
-    w -= when (panes.sidebar) { SidebarMode.Full -> SIDEBAR_WIDTH.value; SidebarMode.Rail -> SIDEBAR_RAIL_WIDTH.value; SidebarMode.Hidden -> 0f }
+    w -= when (panes.sidebar) { SidebarMode.Full -> SIDEBAR_WIDTH.value; SidebarMode.Hidden -> 0f }
     w -= when (panes.moss) { MossPlacement.SidebarSlot -> MOSS_SLOT_WIDTH.value; MossPlacement.ThirdPane -> MOSS_PANE_WIDTH.value; else -> 0f }
     return w
 }
@@ -64,6 +63,13 @@ internal const val SHELL_SIDEBAR = "shell-sidebar"
 internal const val SHELL_RAIL = "shell-rail"
 internal const val SHELL_MOSS = "shell-moss"
 internal const val SHELL_CONTENT = "shell-content"
+internal const val SIDEBAR_TOGGLE = "sidebar-toggle"
+
+/** Docked-window sidebar toggle shared with every content screen header; null on phones and during pairing. */
+internal data class SidebarToggleState(val visible: Boolean, val onToggle: () -> Unit)
+internal val LocalSidebarToggle = staticCompositionLocalOf<SidebarToggleState?> { null }
+/** Shell new-chat action shared with content headers/menus so collapsing the sidebar never hides New chat. */
+internal val LocalNewChat = staticCompositionLocalOf<(() -> Unit)?> { null }
 
 internal enum class WindowTier {
     /** Under 600dp: the phone layout, cover screens included. */
@@ -102,7 +108,7 @@ internal fun AdaptiveWindow(content: @Composable () -> Unit) {
     }
 }
 
-internal enum class SidebarMode { Hidden, Full, Rail }
+internal enum class SidebarMode { Hidden, Full }
 
 /** Where an open Moss goes; None whenever it is closed, so it never takes or reserves space by itself. */
 internal enum class MossPlacement { None, Sheet, SidebarSlot, ThirdPane }
@@ -113,11 +119,11 @@ internal data class ShellPanes(val sidebar: SidebarMode, val moss: MossPlacement
  * Which panes a window shows. [mossOpen] only ever comes from the user opening the companion. It is
  * a sheet below [THREE_PANE_WINDOW_DP] and a third pane from there; with the window's [widthDp] it
  * never leaves the chat below [CHAT_MIN_WIDTH_DP], so a third pane that doesn't fit becomes the sheet.
+ * Collapsing the sidebar reclaims its entire width (no residual rail).
  */
 internal fun shellPanes(tier: WindowTier, collapsed: Boolean, mossOpen: Boolean, pairing: Boolean, widthDp: Float = Float.MAX_VALUE): ShellPanes {
     fun sidebarFor(moss: MossPlacement) = when {
-        !tier.docked || pairing || moss == MossPlacement.SidebarSlot -> SidebarMode.Hidden
-        collapsed -> SidebarMode.Rail
+        !tier.docked || pairing || collapsed || moss == MossPlacement.SidebarSlot -> SidebarMode.Hidden
         else -> SidebarMode.Full
     }
     val preferred = when {
@@ -138,7 +144,7 @@ internal fun shellPanes(tier: WindowTier, collapsed: Boolean, mossOpen: Boolean,
  * lose the open chat's scroll position and every other saved value under the NavHost.
  */
 @Composable
-internal fun AdaptiveShellFrame(panes: ShellPanes, sidebar: @Composable () -> Unit, rail: @Composable () -> Unit,
+internal fun AdaptiveShellFrame(panes: ShellPanes, sidebar: @Composable () -> Unit, rail: @Composable () -> Unit = {},
     moss: @Composable () -> Unit, content: @Composable () -> Unit) {
     // These panes sit outside any Surface, whose content color icons and text would otherwise inherit.
     CompositionLocalProvider(LocalContentColor provides VerdeColors.Text) {
@@ -153,10 +159,6 @@ internal fun AdaptiveShellFrame(panes: ShellPanes, sidebar: @Composable () -> Un
         when (panes.sidebar) {
             SidebarMode.Full -> {
                 Box(Modifier.width(sideWidth ?: SIDEBAR_WIDTH).fillMaxHeight().testTag(SHELL_SIDEBAR)) { sidebar() }
-                if (segments == null) PaneDivider()
-            }
-            SidebarMode.Rail -> {
-                Box(Modifier.width(sideWidth ?: SIDEBAR_RAIL_WIDTH).fillMaxHeight().testTag(SHELL_RAIL)) { rail() }
                 if (segments == null) PaneDivider()
             }
             SidebarMode.Hidden -> Unit
@@ -206,14 +208,20 @@ internal fun contentWindowInsets(tier: WindowTier, panes: ShellPanes): WindowIns
     return WindowInsets.safeDrawing.only(sides)
 }
 
-/** The collapsed list: expand and new chat stay reachable while content gets nearly the full width. */
+/** Split-panel toggle button at upper left of docked content headers: distinct from Back. */
 @Composable
-internal fun SidebarRail(onExpand: () -> Unit, onNewChat: () -> Unit) {
-    Column(Modifier.fillMaxHeight().background(VerdeColors.Panel)
-        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Start + WindowInsetsSides.Vertical))
-        .width(SIDEBAR_RAIL_WIDTH), horizontalAlignment = Alignment.CenterHorizontally) {
-        IconButton(onClick = onExpand, modifier = Modifier.named("Expand sidebar")) { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null) }
-        IconButton(onClick = onNewChat, modifier = Modifier.named("New chat")) { Icon(Icons.Filled.Add, null) }
+internal fun SidebarToggleButton(state: SidebarToggleState, modifier: Modifier = Modifier) {
+    val label = if (state.visible) "Hide sidebar" else "Show sidebar"
+    val icon = if (state.visible) R.drawable.ic_sidebar_hide else R.drawable.ic_sidebar_show
+    IconButton(
+        onClick = state.onToggle,
+        modifier = modifier
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .pointerHoverIcon(PointerIcon.Hand)
+            .named(label)
+            .testTag(SIDEBAR_TOGGLE),
+    ) {
+        Icon(painterResource(icon), contentDescription = null, modifier = Modifier.size(22.dp))
     }
 }
 

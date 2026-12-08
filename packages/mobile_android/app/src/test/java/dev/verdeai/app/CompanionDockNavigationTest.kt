@@ -574,6 +574,151 @@ class CompanionDockNavigationTest {
         compose.onNodeWithTag(COMPANION_LIVE_BUTTON).assertContentDescriptionEquals("Live voice unavailable: update verde on Lightning")
     }
 
+    // ---- Follow-up: full-width sidebar collapse, upper-left split-panel Show/Hide sidebar ----
+
+    @Test fun foldSidebarCollapseReclaimsFullWidthAndPreservesStateInOrdinaryAndCompanionChats() {
+        launch(
+            savedHosts = listOf(SavedHost("lightning", "Lightning")),
+            activeHost = "lightning",
+            activeCompanionId = JUNIPER,
+        )
+        // Open an ordinary chat from the docked sidebar.
+        await { compose.onAllNodes(hasTestTagPrefix("list-row-")).fetchSemanticsNodes().isNotEmpty() }
+        val rowTag = compose.onAllNodes(hasTestTagPrefix("list-row-")).fetchSemanticsNodes().first()
+            .config[androidx.compose.ui.semantics.SemanticsProperties.TestTag]
+        compose.onNodeWithTag(rowTag).performClick()
+        await { exists(COMPOSER_FIELD) && compose.onAllNodesWithText(TRANSCRIPT_TEXT, substring = true).fetchSemanticsNodes().isNotEmpty() }
+
+        // Expanded on Fold: Hide sidebar sits at upper left (>= 48dp), no Back on first detail, row selected in sidebar.
+        compose.onNodeWithTag(SHELL_SIDEBAR).assertExists()
+        compose.onNodeWithTag(SHELL_RAIL).assertDoesNotExist()
+        compose.onNodeWithTag(SIDEBAR_TOGGLE).assertContentDescriptionEquals("Hide sidebar")
+            .assertTouchWidthIsEqualTo(48.dp).assertTouchHeightIsEqualTo(48.dp)
+        compose.onNodeWithContentDescription("Back").assertDoesNotExist()
+        compose.onNodeWithTag(rowTag).assertIsSelected()
+
+        // Enter draft, set composer text selection, and capture transcript item position before collapsing.
+        compose.onNodeWithTag(COMPOSER_FIELD).performTextInput("Ordinary chat draft")
+        flushDraftDebounce()
+        compose.onNodeWithTag(COMPOSER_FIELD).performSemanticsAction(SemanticsActions.SetSelection) { it(0, 8, false) }
+        compose.waitForIdle()
+        val selectionBefore = compose.onNodeWithTag(COMPOSER_FIELD).fetchSemanticsNode()
+            .config.getOrNull(androidx.compose.ui.semantics.SemanticsProperties.TextSelectionRange)
+        assertEquals(androidx.compose.ui.text.TextRange(0, 8), selectionBefore)
+        val transcriptBefore = compose.onAllNodesWithText(TRANSCRIPT_TEXT, substring = true).fetchSemanticsNodes().first().boundsInRoot.top
+
+        // Collapse sidebar: reclaims entire 882dp width, removes rail/divider/+, keeps Show sidebar at upper left.
+        compose.onNodeWithTag(SIDEBAR_TOGGLE).performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag(SHELL_SIDEBAR).assertDoesNotExist()
+        compose.onNodeWithTag(SHELL_RAIL).assertDoesNotExist()
+        compose.onNodeWithContentDescription("Expand sidebar").assertDoesNotExist()
+        compose.onNodeWithTag(SHELL_CONTENT).assertWidthIsEqualTo(882.dp)
+        compose.onNodeWithTag(SIDEBAR_TOGGLE).assertContentDescriptionEquals("Show sidebar")
+            .assertTouchWidthIsEqualTo(48.dp).assertTouchHeightIsEqualTo(48.dp)
+        // Draft, composer selection, and transcript scroll stay intact.
+        compose.onNodeWithTag(COMPOSER_FIELD).assertTextEquals("Ordinary chat draft")
+        assertEquals(
+            androidx.compose.ui.text.TextRange(0, 8),
+            compose.onNodeWithTag(COMPOSER_FIELD).fetchSemanticsNode()
+                .config.getOrNull(androidx.compose.ui.semantics.SemanticsProperties.TextSelectionRange),
+        )
+        val transcriptAfter = compose.onAllNodesWithText(TRANSCRIPT_TEXT, substring = true).fetchSemanticsNodes().first().boundsInRoot.top
+        assertEquals(transcriptBefore, transcriptAfter, 24f)
+
+        // Re-expanding restores the sidebar, selected row highlight, and Hide sidebar icon.
+        compose.onNodeWithContentDescription("Show sidebar").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag(SHELL_SIDEBAR).assertExists()
+        compose.onNodeWithTag(rowTag).assertIsSelected()
+        compose.onNodeWithTag(SIDEBAR_TOGGLE).assertContentDescriptionEquals("Hide sidebar")
+        compose.onNodeWithTag(COMPOSER_FIELD).assertTextEquals("Ordinary chat draft")
+
+        // Now open Juniper (companion chat) over the ordinary chat so BOTH Hide/Show sidebar AND Back are shown.
+        compose.onNode(avatar).performClick()
+        assertFullSizeCompanion("Juniper")
+        await { exists(COMPOSER_FIELD) && compose.onAllNodesWithText(TRANSCRIPT_TEXT, substring = true).fetchSemanticsNodes().isNotEmpty() }
+        val toggleBounds = compose.onNodeWithTag(SIDEBAR_TOGGLE).assertContentDescriptionEquals("Hide sidebar")
+            .assertTouchWidthIsEqualTo(48.dp).assertTouchHeightIsEqualTo(48.dp)
+            .fetchSemanticsNode().boundsInRoot
+        val backBounds = compose.onNodeWithContentDescription("Back")
+            .assertTouchWidthIsEqualTo(48.dp).assertTouchHeightIsEqualTo(48.dp)
+            .fetchSemanticsNode().boundsInRoot
+        assertTrue("Sidebar toggle must sit to the left of Back", toggleBounds.right <= backBounds.left + 1f)
+
+        compose.onNodeWithTag(COMPOSER_FIELD).performTextInput("Juniper kept draft")
+        flushDraftDebounce()
+        compose.onNodeWithTag(COMPOSER_FIELD).performSemanticsAction(SemanticsActions.SetSelection) { it(0, 7, false) }
+        compose.waitForIdle()
+
+        // Collapse sidebar inside companion chat: full 882dp reclaimed, no rail, Show sidebar distinct from Back, draft+selection kept.
+        compose.onNodeWithTag(SIDEBAR_TOGGLE).performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag(SHELL_SIDEBAR).assertDoesNotExist()
+        compose.onNodeWithTag(SHELL_RAIL).assertDoesNotExist()
+        compose.onNodeWithTag(SHELL_CONTENT).assertWidthIsEqualTo(882.dp)
+        compose.onNodeWithTag(SIDEBAR_TOGGLE).assertContentDescriptionEquals("Show sidebar")
+        compose.onNodeWithContentDescription("Back").assertExists()
+        compose.onNodeWithTag(COMPOSER_FIELD).assertTextEquals("Juniper kept draft")
+        assertEquals(
+            androidx.compose.ui.text.TextRange(0, 7),
+            compose.onNodeWithTag(COMPOSER_FIELD).fetchSemanticsNode()
+                .config.getOrNull(androidx.compose.ui.semantics.SemanticsProperties.TextSelectionRange),
+        )
+
+        // Show sidebar again, verify New chat in sidebar is reachable, then Back returns to ordinary chat.
+        compose.onNodeWithTag(SIDEBAR_TOGGLE).performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag(SHELL_SIDEBAR).assertExists()
+        compose.onNodeWithTag(LIST_NEW_CHAT).assertExists()
+        compose.onNodeWithTag(SIDEBAR_TOGGLE).assertContentDescriptionEquals("Hide sidebar")
+        compose.onNodeWithTag(COMPOSER_FIELD).assertTextEquals("Juniper kept draft")
+
+        compose.onNodeWithContentDescription("Back").performClick()
+        await { !exists(COMPANION_SCREEN) && exists(COMPOSER_FIELD) }
+        compose.onNodeWithTag(COMPOSER_FIELD).assertTextEquals("Ordinary chat draft")
+
+        // Collapse again in ordinary chat and verify New chat is directly reachable via Chat actions (⋯) > New chat.
+        compose.onNodeWithTag(SIDEBAR_TOGGLE).performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag(SHELL_SIDEBAR).assertDoesNotExist()
+        compose.onNodeWithContentDescription("Chat actions").performClick()
+        compose.onNodeWithText("New chat").assertExists().performClick()
+        await { compose.onAllNodesWithText("New chat", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag(SIDEBAR_TOGGLE).assertContentDescriptionEquals("Show sidebar")
+    }
+
+    @Test @Config(qualifiers = "w360dp-h780dp")
+    fun phoneOrdinaryAndCompanionChatsShowBackAndNeverSidebarToggleOrRail() {
+        launch(
+            savedHosts = listOf(SavedHost("lightning", "Lightning")),
+            activeHost = "lightning",
+            activeCompanionId = JUNIPER,
+        )
+        // Ordinary chat on phone: Back shown, no sidebar toggle or rail.
+        await { compose.onAllNodes(hasTestTagPrefix("list-row-")).fetchSemanticsNodes().isNotEmpty() }
+        val rowTag = compose.onAllNodes(hasTestTagPrefix("list-row-")).fetchSemanticsNodes().first()
+            .config[androidx.compose.ui.semantics.SemanticsProperties.TestTag]
+        compose.onNodeWithTag(rowTag).performClick()
+        await { !exists(CHAT_LIST) && exists(COMPOSER_FIELD) }
+        compose.onNodeWithContentDescription("Back").assertExists()
+        compose.onNodeWithTag(SIDEBAR_TOGGLE).assertDoesNotExist()
+        compose.onNodeWithTag(SHELL_SIDEBAR).assertDoesNotExist()
+        compose.onNodeWithTag(SHELL_RAIL).assertDoesNotExist()
+        compose.onNodeWithContentDescription("Show sidebar").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Hide sidebar").assertDoesNotExist()
+
+        // Companion chat on phone: Back shown, no sidebar toggle or rail.
+        compose.onNodeWithTag(COMPANION_HEADER).performClick()
+        assertFullSizeCompanion("Juniper")
+        compose.onNodeWithContentDescription("Back").assertExists()
+        compose.onNodeWithTag(SIDEBAR_TOGGLE).assertDoesNotExist()
+        compose.onNodeWithTag(SHELL_SIDEBAR).assertDoesNotExist()
+        compose.onNodeWithTag(SHELL_RAIL).assertDoesNotExist()
+        compose.onNodeWithContentDescription("Back").performClick()
+        await { !exists(COMPANION_SCREEN) && exists(COMPOSER_FIELD) }
+    }
+
     /** A paired host that syncs through a timer and serves two companions. */
     private class FakeCore(
         val saved: SavedHost,
@@ -595,7 +740,9 @@ class CompanionDockNavigationTest {
         @Volatile private var row = HostView(saved.id, saved.label, null, null, null, "idle", Lifecycle.background, "paired", "empty",
             emptyList(), emptyList(), null, null, false, null)
         @Volatile private var synced = false
-        @Volatile private var draft: String? = null
+        private val drafts = ConcurrentHashMap<String, String>()
+        private val threadSelectors = ConcurrentHashMap<String, Pair<String, String>>()
+        private val extraSelectors = CopyOnWriteArrayList<String>()
         private val operations = ConcurrentHashMap<String, Operation>()
         private var sequence = 0
         override fun create(config: ByteArray) = 1L
@@ -618,7 +765,14 @@ class CompanionDockNavigationTest {
                 }
                 is EventTimerFired -> if (decoded.timer_id == "sync") { synced = true; row = row.copy(phase = "ready", sync_state = "ready", connection = "ready", connection_notice = false) }
                 is EventFocus -> {
-                    if (decoded.thread_id != null) focusedThread = decoded.thread_id
+                    if (decoded.thread_id != null) {
+                        focusedThread = decoded.thread_id
+                        val ws = decoded.workspace_id ?: COMPANIONS_WS
+                        val threadSel = chatSelector("thread", ws, decoded.thread_id)
+                        threadSelectors[threadSel] = ws to decoded.thread_id
+                        extraSelectors.addIfAbsent(threadSel)
+                        extraSelectors.addIfAbsent(chatSelector("composer", ws, decoded.thread_id))
+                    }
                     operations[decoded.intent_id] = Operation(decoded.intent_id, "succeeded", null)
                 }
                 is EventCompanionCreate -> {
@@ -636,10 +790,16 @@ class CompanionDockNavigationTest {
                 is EventCompanionUpdate -> {
                     operations[decoded.intent_id] = Operation(decoded.intent_id, "succeeded", null)
                 }
-                is EventDraftSet -> { draft = decoded.text; operations[decoded.intent_id] = Operation(decoded.intent_id, "succeeded", null) }
+                is EventDraftSet -> {
+                    val compSel = chatSelector("composer", decoded.workspace_id, decoded.thread_id)
+                    drafts[compSel] = decoded.text
+                    extraSelectors.addIfAbsent(compSel)
+                    operations[decoded.intent_id] = Operation(decoded.intent_id, "succeeded", null)
+                }
                 is EventSend -> {
-                    val sentText = draft.orEmpty()
-                    draft = ""
+                    val compSel = chatSelector("composer", decoded.workspace_id, decoded.thread_id)
+                    val sentText = drafts[compSel].orEmpty()
+                    drafts[compSel] = ""
                     extraRows.add(ChatRow(id = "user-${sequence++}", kind = "message", role = "user", author = "You", body = sentText, delivery = "sent", message_id = "m-user-$sequence"))
                     extraRows.add(ChatRow(id = "asst-${sequence++}", kind = "message", role = "assistant", author = "Juniper", body = "Reply from Juniper on ${saved.label}", delivery = "sent", message_id = "m-asst-$sequence"))
                     operations[decoded.intent_id] = Operation(decoded.intent_id, "succeeded", null)
@@ -648,12 +808,12 @@ class CompanionDockNavigationTest {
             }
             val threadIds = companions.map { it.thread_id }.filter { it.isNotEmpty() }
             effects.add(EffectStateChanged("s${sequence++}", "1", "1", listOf("hosts", "home", "workspaces", "manage", "voice", COMPANION_SELECTOR, "operations") +
-                threadIds.flatMap { listOf(chatSelector("thread", COMPANIONS_WS, it), chatSelector("composer", COMPANIONS_WS, it)) }))
+                threadIds.flatMap { listOf(chatSelector("thread", COMPANIONS_WS, it), chatSelector("composer", COMPANIONS_WS, it)) } + extraSelectors))
             return CoreJson.encodeToString(EffectBatch(1, "1", effects)).encodeToByteArray()
         }
         override fun query(host: Long, selector: String): ByteArray = when {
             selector.startsWith("thread:") -> companionThread(selector)
-            selector.startsWith("composer:") -> composer()
+            selector.startsWith("composer:") -> composer(selector)
             selector == "operations" -> CoreJson.encodeToString(OperationsQuery(1, "1", OperationsView(operations.values.toList()), null))
             else -> query(selector)
         }.encodeToByteArray()
@@ -686,24 +846,27 @@ class CompanionDockNavigationTest {
             else -> CoreJson.encodeToString(HostsQuery(1, "1", HostsView(listOf(row), emptyList()), null))
         }
 
-        /** The companion's conversation: the d06 rich thread under the companion's ids. */
+        /** Serves the d06 rich thread under the requested workspace/thread ids. */
         private fun companionThread(selector: String): String {
-            val id = companions.map { it.thread_id }.firstOrNull { it.isNotEmpty() && selector.contains(it) } ?: JUNIPER_THREAD
+            val (ws, id) = threadSelectors[selector]
+                ?: companions.firstOrNull { it.thread_id.isNotEmpty() && selector == chatSelector("thread", it.workspace_id, it.thread_id) }
+                    ?.let { it.workspace_id to it.thread_id }
+                ?: (COMPANIONS_WS to JUNIPER_THREAD)
             if (requireFocusBeforeThread && focusedThread != id) {
                 return CoreJson.encodeToString(ThreadQuery(1, "1", null, null))
             }
             val query = CoreJson.decodeFromString<ThreadQuery>(fixture("thread-rich"))
             val data = query.data!!
             return CoreJson.encodeToString(query.copy(data = data.copy(
-                thread = data.thread.copy(workspace_id = COMPANIONS_WS, thread_id = id),
+                thread = data.thread.copy(workspace_id = ws, thread_id = id),
                 rows = data.rows + extraRows,
             )))
         }
 
-        private fun composer(): String {
+        private fun composer(selector: String): String {
             val base = CoreJson.parseToJsonElement(fixture("composer-idle")).jsonObject
             val data = base["data"]!!.jsonObject.let { d ->
-                val text = draft ?: return@let d
+                val text = drafts[selector] ?: return@let d
                 JsonObject(d + ("draft" to JsonObject(d["draft"]!!.jsonObject + ("text" to JsonPrimitive(text)))))
             }
             return JsonObject(base + ("data" to data)).toString()

@@ -308,14 +308,19 @@ internal fun TranscriptScreen(
             actions = {
                 TextButton(onClick = { agentsOpen = !agentsOpen }, modifier = Modifier.heightIn(min = 48.dp).named("Show linked agents")) { Text("Agents") }
                 // Git actions never sit between the companion and ⋯: they get the row under the header.
-                if (onThreadAction != null) Box(Modifier.focusRequester(headerFocus)) {
+                val onNewChat = LocalNewChat.current
+                if (onThreadAction != null || onNewChat != null) Box(Modifier.focusRequester(headerFocus)) {
                     val thread = state.thread?.thread
-                    IconButton(onClick = { chatMenu = true }, enabled = thread != null, modifier = Modifier.named("Chat actions")) {
+                    IconButton(onClick = { chatMenu = true }, enabled = thread != null || onNewChat != null, modifier = Modifier.named("Chat actions")) {
                         Icon(Icons.Filled.MoreVert, contentDescription = null, modifier = Modifier.rotate(90f))
                     }
                     DropdownMenu(expanded = chatMenu, onDismissRequest = { chatMenu = false }) {
                         LiveOverMenu()
-                        listOf("Rename chat" to "rename", "Sync chat" to "sync", "Close chat" to "close").forEach { (label, action) ->
+                        onNewChat?.let { newChat ->
+                            DropdownMenuItem(text = { Text("New chat") }, onClick = { chatMenu = false; newChat() })
+                            if (onThreadAction != null) HorizontalDivider(color = VerdeColors.Border)
+                        }
+                        if (onThreadAction != null) listOf("Rename chat" to "rename", "Sync chat" to "sync", "Close chat" to "close").forEach { (label, action) ->
                             DropdownMenuItem(text = { Text(label) },
                                 enabled = canEditThread && thread != null &&
                                     (action != "sync" || (!activeStatus(thread.status) && thread.status != "waiting_approval")),

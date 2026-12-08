@@ -522,14 +522,27 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             shellHolds && event.key in setOf(Key.Enter, Key.NumPadEnter, Key.Spacebar, Key.DirectionCenter)
         }
         .focusTarget()) {
+        val sidebarToggle = if (docked && !pairing) {
+            SidebarToggleState(
+                visible = panes.sidebar == SidebarMode.Full,
+                onToggle = {
+                    if (panes.sidebar == SidebarMode.Full) {
+                        sidebarCollapsed = true
+                    } else {
+                        if (agentsPanelVisible) agentsBackDispatcher?.onBackPressed()
+                        sidebarCollapsed = false
+                    }
+                },
+            )
+        } else null
         AdaptiveShellFrame(panes,
             sidebar = { chatList(Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Start + WindowInsetsSides.Vertical))) { sidebarCollapsed = true } },
-            rail = { SidebarRail(onExpand = { sidebarCollapsed = false }, onNewChat = listActions.onNewChat) },
             moss = {}) {
         Scaffold(contentWindowInsets = contentWindowInsets(tier, panes)) { padding ->
             Box(Modifier.padding(padding).consumeWindowInsets(padding)
                 .then(if (topLevel) Modifier.dismissKeyboardOnTouch(parkTouch) else Modifier).focusRequester(contentFocus)) {
                 CompositionLocalProvider(LocalAgentsPanelVisible provides { agentsPanelVisible = it }, LocalWorkspaceMenu provides null,
+                    LocalSidebarToggle provides sidebarToggle, LocalNewChat provides listActions.onNewChat,
                     LocalCompanionHeader provides headerState, LocalShellFocus provides shellFocus,
                     LocalCompanionMentions provides companionState.companions.orEmpty(), LocalCompanionOrigin provides companionOrigin,
                     LocalCompanionAsk provides (if (companionState.available) companion::ask else null), LocalCompanionAsked provides companionAskedChips,

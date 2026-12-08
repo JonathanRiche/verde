@@ -303,7 +303,9 @@ internal fun VerdeTopBar(title: @Composable () -> Unit, navigationIcon: @Composa
     Column(Modifier.zIndex(1f).background(VerdeColors.Panel)) {
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             // Beside the chat list, the first detail has no ‹ (the list is the way back); a dialog keeps its own.
+            // On docked windows, the split-panel sidebar toggle sits at upper left, distinct from Back.
             val inDialog = androidx.compose.ui.platform.LocalView.current.parent is androidx.compose.ui.window.DialogWindowProvider
+            if (!inDialog) LocalSidebarToggle.current?.let { SidebarToggleButton(it) }
             if (LocalBackVisible.current != false || inDialog) navigationIcon()
             // The drawer button always sits next to Back on the leading side (iOS and the chat header).
             if (showWorkspaceMenu) LocalWorkspaceMenu.current?.let { open ->

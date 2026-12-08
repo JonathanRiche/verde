@@ -220,9 +220,11 @@ internal fun CompanionsTabScreen(state: CompanionUiState, cards: List<CompanionC
     onSettings: () -> Unit, onRetry: () -> Unit, onBack: (() -> Unit)? = null) {
     val status = companionsStatus(state.view)
     Column(Modifier.fillMaxSize().testTag(COMPANIONS_TAB_SCREEN)) {
+        val sidebarToggle = LocalSidebarToggle.current
         val back = onBack?.takeIf { LocalBackVisible.current != false }
-        Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(start = if (back != null) 4.dp else 16.dp, end = 4.dp),
+        Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(start = if (sidebarToggle != null || back != null) 4.dp else 16.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically) {
+            sidebarToggle?.let { SidebarToggleButton(it) }
             back?.let { IconButton(onClick = it, modifier = Modifier.named("Back")) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null, tint = VerdeColors.Accent) } }
             Text("Companions", Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
             IconButton(onClick = onSettings, modifier = Modifier.named("Companion settings")) { Icon(Icons.Filled.Settings, null, tint = VerdeColors.Subtle) }
@@ -346,7 +348,12 @@ internal fun CompanionScreen(
     }
     if (entry == null) {
         Column(Modifier.fillMaxSize().then(headerTop).padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            IconButton(onClick = onBack, modifier = Modifier.named("Back")) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null) }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                LocalSidebarToggle.current?.let { SidebarToggleButton(it) }
+                if (LocalBackVisible.current != false) IconButton(onClick = onBack, modifier = Modifier.named("Back")) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, null)
+                }
+            }
             val unreachable = !online || (host?.connection_notice == true && host.connection in setOf("failed", "reconnecting", "offline"))
             if (state.companions == null && (unreachable || state.view?.error != null)) {
                 Text(if (hostLabel != null && unreachable) "Can't reach $hostLabel." else companionError(state.view?.error))
@@ -388,10 +395,12 @@ internal fun CompanionScreen(
     Column(Modifier.fillMaxSize().testTag(COMPANION_SCREEN)) {
         Row(Modifier.fillMaxWidth().then(headerTop).heightIn(min = 52.dp).padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            val sidebarToggle = LocalSidebarToggle.current
+            sidebarToggle?.let { SidebarToggleButton(it) }
             // Beside the list on a fold the list is the way back from a first screen, as for any chat.
             if (LocalBackVisible.current != false) IconButton(onClick = onBack, modifier = Modifier.named("Back")) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, null, tint = VerdeColors.Accent)
-            } else Spacer(Modifier.width(4.dp))
+            } else if (sidebarToggle == null) Spacer(Modifier.width(4.dp))
             CompanionAvatar(entry.avatar, pose, size = 30.dp, description = companionAvatarLabel(entry.displayName, entry.avatarLook, pose))
             Column(Modifier.weight(1f)) {
                 Text(entry.displayName + if (entry.lead) " \u2605" else "", style = MaterialTheme.typography.titleLarge,

@@ -79,7 +79,10 @@ class AdaptiveLayoutTest {
         assertEquals(SidebarMode.Hidden, sidebar(WindowTier.Medium))
         assertEquals(SidebarMode.Full, sidebar(WindowTier.TwoPane))
         assertEquals(SidebarMode.Full, sidebar(WindowTier.ThreePane))
-        assertEquals(SidebarMode.Rail, sidebar(WindowTier.TwoPane, collapsed = true))
+        // Collapsing reclaims the sidebar's entire width (no residual rail).
+        assertEquals(SidebarMode.Hidden, sidebar(WindowTier.TwoPane, collapsed = true))
+        assertEquals(SidebarMode.Hidden, sidebar(WindowTier.ThreePane, collapsed = true))
+        assertEquals(foldWidth, contentWidthDp(shellPanes(WindowTier.TwoPane, collapsed = true, mossOpen = false, pairing = false, widthDp = foldWidth), foldWidth))
         assertEquals(SidebarMode.Hidden, sidebar(WindowTier.Compact, collapsed = true))
         assertEquals(SidebarMode.Hidden, sidebar(WindowTier.TwoPane, pairing = true))
     }
@@ -216,10 +219,12 @@ class AdaptiveLayoutTest {
         compose.onNodeWithTag(SHELL_CONTENT).assertWidthIsEqualTo(650.dp)
     }
 
-    @Test fun collapsedSidebarLeavesARail() {
+    @Test fun collapsedSidebarReclaimsFullWidthWithNoRail() {
         frame(750, { false }, collapsed = { true })
         compose.onNodeWithTag(SHELL_SIDEBAR).assertDoesNotExist()
-        compose.onNodeWithText("Rail").assertExists()
+        compose.onNodeWithTag(SHELL_RAIL).assertDoesNotExist()
+        compose.onNodeWithText("Rail").assertDoesNotExist()
+        compose.onNodeWithTag(SHELL_CONTENT).assertWidthIsEqualTo(750.dp)
     }
 
     /**
@@ -376,37 +381,39 @@ class AdaptiveLayoutTest {
     }
 
     @Test fun sidePanesInheritTheThemeTextColor() {
-        var rail: androidx.compose.ui.graphics.Color? = null
+        var sidebar: androidx.compose.ui.graphics.Color? = null
         var moss: androidx.compose.ui.graphics.Color? = null
         var text: androidx.compose.ui.graphics.Color? = null
         compose.setContent {
             VerdeTheme {
                 text = VerdeColors.Text
-                AdaptiveShellFrame(ShellPanes(SidebarMode.Rail, MossPlacement.SidebarSlot), sidebar = {},
-                    rail = { rail = androidx.compose.material3.LocalContentColor.current },
+                AdaptiveShellFrame(ShellPanes(SidebarMode.Full, MossPlacement.ThirdPane),
+                    sidebar = { sidebar = androidx.compose.material3.LocalContentColor.current },
                     moss = { moss = androidx.compose.material3.LocalContentColor.current }, content = {})
             }
         }
         compose.waitForIdle()
-        assertEquals(text, rail)
+        assertEquals(text, sidebar)
         assertEquals(text, moss)
     }
 
-    @Test fun railKeepsNewChatAndExpandOnly() {
-        val taps = mutableListOf<String>()
+    @Test fun sidebarToggleUsesDistinctShowAndHideLabelsAndMinTouchTarget() {
+        var visible by mutableStateOf(true)
         compose.setContent {
             VerdeTheme {
-                Box(Modifier.fillMaxSize()) {
-                    SidebarRail(onExpand = { taps += "expand" }, onNewChat = { taps += "new" })
-                }
+                SidebarToggleButton(SidebarToggleState(visible = visible, onToggle = { visible = !visible }))
             }
         }
-        compose.onNodeWithContentDescription("Expand sidebar").performClick()
-        compose.onNodeWithContentDescription("New chat").performClick()
-        // No footer tabs and no companion dock: the list's avatar is the companion's one entry.
-        compose.onNodeWithContentDescription("Home").assertDoesNotExist()
-        compose.onNodeWithContentDescription("Hosts").assertDoesNotExist()
-        assertEquals(listOf("expand", "new"), taps)
+        val toggle = compose.onNodeWithTag(SIDEBAR_TOGGLE)
+        toggle.assertContentDescriptionEquals("Hide sidebar")
+            .assertTouchWidthIsEqualTo(48.dp)
+            .assertTouchHeightIsEqualTo(48.dp)
+            .performClick()
+        toggle.assertContentDescriptionEquals("Show sidebar")
+            .assertTouchWidthIsEqualTo(48.dp)
+            .assertTouchHeightIsEqualTo(48.dp)
+            .performClick()
+        toggle.assertContentDescriptionEquals("Hide sidebar")
     }
 
     // ---- Three-pane overflow (companion + chat + agents on a foldable) ----
