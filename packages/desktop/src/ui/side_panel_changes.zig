@@ -39,8 +39,8 @@ const changes = @import("../state/workspace_changes_controller.zig");
 
 const AppState = runtime.AppState;
 
-const PAD_UI: f32 = 12.0;
-const TITLE_ROW_UI: f32 = 34.0;
+const PAD_UI: f32 = theme.ui.SPACE_MD;
+const TITLE_ROW_UI: f32 = theme.ui.SUBHEADER_H;
 const STATS_ROW_UI: f32 = 24.0;
 const CHIP_H_UI: f32 = 28.0;
 const CHIP_GAP_UI: f32 = 6.0;
@@ -50,8 +50,8 @@ const DIFF_PAD_UI: f32 = 6.0;
 const NOTE_H_UI: f32 = 34.0;
 const CODE_FONT_UI: f32 = 12.0;
 const CODE_LINE_UI: f32 = 19.0;
-const LABEL_FONT_UI: f32 = 12.5;
-const SMALL_FONT_UI: f32 = 11.0;
+const LABEL_FONT_UI: f32 = theme.ui.FONT_BODY;
+const SMALL_FONT_UI: f32 = theme.ui.FONT_META;
 const WHEEL_STEP_UI: f32 = 48.0;
 const BAR_BLOCKS: usize = 5;
 
@@ -221,16 +221,17 @@ pub fn render(state: *AppState, rect: palette.Rect, focused: bool) void {
     const pad = theme.scaledUi(PAD_UI);
     const clip = rect;
 
-    var y = rect.y + theme.scaledUi(6.0);
+    var y = rect.y;
     const data = model.result();
     y = renderTitleRow(state, rect, y, data, clip);
     if (data) |result| {
         y = renderStatsRow(state, rect, y, result, clip);
         y = renderChips(state, rect, y, clip);
+        y += theme.scaledUi(4.0);
     }
-    y += theme.scaledUi(4.0);
-    queueRect(state, .{ .x = rect.x, .y = y, .w = rect.w, .h = @max(@round(theme.scaledUi(1.0)), 1.0) }, paletteColor(theme.borderMuted()), clip);
-    y += @max(@round(theme.scaledUi(1.0)), 1.0);
+    const divider_h = theme.ui.hairlineWidth();
+    queueRect(state, .{ .x = rect.x, .y = @round(y), .w = rect.w, .h = divider_h }, paletteColor(theme.ui.dividerColor()), clip);
+    y = @round(y) + divider_h;
 
     list_rect = .{ .x = rect.x, .y = y, .w = rect.w, .h = @max(rect.y + rect.h - y, 0.0) };
     const result = data orelse {
@@ -262,14 +263,21 @@ fn renderTitleRow(state: *AppState, rect: palette.Rect, y: f32, data: ?changes.W
     const model = &state.workspace_changes;
     const pad = theme.scaledUi(PAD_UI);
     const row_h = theme.scaledUi(TITLE_ROW_UI);
-    const button_h = theme.scaledUi(28.0);
+    const button_h = theme.scaledUi(theme.ui.CONTROL_MD);
     const button_y = y + (row_h - button_h) * 0.5;
 
     const commit_w = theme.scaledUi(98.0);
-    const commit_rect = palette.Rect{ .x = rect.x + rect.w - pad - commit_w, .y = button_y, .w = commit_w, .h = button_h };
+    const commit_rect = theme.ui.snapEdges(palette.Rect{ .x = rect.x + rect.w - pad - commit_w, .y = button_y, .w = commit_w, .h = button_h });
     // Match the chat header's Git control; this opens the workspace commit sheet.
     const commit_hovered = pointIn(commit_rect);
-    state.palette_overlay_batch.panel(state.allocator, snapRect(commit_rect), paletteColor(theme.mix(theme.background(), theme.COLOR_WHITE, if (commit_hovered) 0.13 else 0.07)), paletteColor(theme.withAlpha(theme.COLOR_WHITE, 28)), theme.scaledUi(7.0), @max(@round(theme.scaledUi(1.0)), 1.0)) catch {};
+    state.palette_overlay_batch.panel(
+        state.allocator,
+        commit_rect,
+        paletteColor(if (commit_hovered) theme.ui.surfaceControlHover() else theme.ui.surfaceControl()),
+        paletteColor(if (commit_hovered) theme.ui.borderControlHover() else theme.ui.borderControl()),
+        theme.scaledUi(theme.ui.RADIUS_SM),
+        theme.ui.hairlineWidth(),
+    ) catch {};
     const commit_icon_w = theme.scaledUi(14.0);
     queueIcon(state, .{ .x = commit_rect.x + theme.scaledUi(10.0), .y = commit_rect.y, .w = commit_icon_w, .h = commit_rect.h }, "\u{EAFC}", paletteColor(theme.accent()), commit_icon_w, clip);
     const commit_font = theme.scaledUi(12.5);

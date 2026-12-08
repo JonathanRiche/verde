@@ -401,15 +401,15 @@ const log = std.log.scoped(.native_ui_settings);
 var current_fade_alpha: f32 = 1.0;
 
 fn radiusSm() f32 {
-    return theme.scaledUi(6.0);
+    return theme.scaledUi(theme.ui.RADIUS_SM);
 }
 
 fn radiusMd() f32 {
-    return theme.scaledUi(8.0);
+    return theme.scaledUi(theme.ui.RADIUS_MD);
 }
 
 fn radiusLg() f32 {
-    return theme.scaledUi(12.0);
+    return theme.scaledUi(theme.ui.RADIUS_LG);
 }
 
 fn textLabel() [4]f32 {
@@ -458,7 +458,7 @@ fn sidebarDockWidth(state: *const runtime.AppState, width: f32) f32 {
 const PANEL_W_UI: f32 = 640.0;
 /// Dims the whole window behind the drawer (sidebar, workspace, Companion),
 /// as strongly as the command palette; clicks there dismiss (see registerHits).
-const SCRIM_ALPHA: f32 = 0.55;
+const SCRIM_ALPHA: f32 = theme.ui.SCRIM_ALPHA;
 
 fn panelWidth(width: f32, dock_x: f32) f32 {
     const max_w = @max(width - dock_x - theme.scaledUi(12.0), theme.scaledUi(300.0));
@@ -2991,25 +2991,18 @@ pub fn closeDropdowns(state: *runtime.AppState) void {
 
 const FOCUS_RING_GAP_UI: f32 = 5.0;
 
-// Focus ring: accent outline offset outside the focused control.
+// Focus ring: shared desktop accent outline offset outside the focused control.
 fn drawFocusRing(state: *runtime.AppState) void {
     if (!focus_ring_visible) return;
     const index = focusedStopIndex() orelse return;
     const stop = focus_stops[index];
-    const ring_w = @max(1.0, @round(theme.scaledUi(2.0)));
+    const ring_w = theme.ui.focusRingWidth();
     // At least 4px of clear space between the ring and what it encloses
     // (switch-row labels start at the row's left edge); the radius stays
     // concentric with the control's corners.
     const gap = @max(@round(theme.scaledUi(FOCUS_RING_GAP_UI)), ring_w);
-    const left = @round(stop.rect.x - gap);
-    const top = @round(stop.rect.y - gap);
-    const ring: palette.Rect = .{
-        .x = left,
-        .y = top,
-        .w = @round(stop.rect.x + stop.rect.w + gap) - left,
-        .h = @round(stop.rect.y + stop.rect.h + gap) - top,
-    };
-    const color = paletteColor(theme.accent());
+    const ring = theme.ui.focusRingRect(stop.rect, gap);
+    const color = paletteColor(theme.ui.focusRingColor());
     if (stop.clip) |clip| {
         queueBorderClipped(state, ring, color, radiusSm() + gap, ring_w, clip);
     } else {

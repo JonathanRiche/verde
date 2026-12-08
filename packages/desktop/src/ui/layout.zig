@@ -1289,10 +1289,16 @@ fn renderPrefixWhichKey(state: *runtime.AppState, workspace: palette.Rect) void 
     const page_end = @min(page_start + page_size, match_count);
 
     const panel_h = pad * 2.0 + line_h * 1.5 + line_h * @as(f32, @floatFromInt(rows));
-    const rect = snapRect(.{ .x = workspace.x + margin, .y = workspace.y + workspace.h - prefixBarHeight() - margin - panel_h, .w = panel_w, .h = panel_h });
-    const radius = theme.scaledUi(8.0);
-    queuePaletteRoundedRect(state, rect, paletteColor(theme.withAlpha(theme.COLOR_PANEL_ALT, 245)), radius);
-    queuePaletteBorder(state, rect, paletteColor(theme.accent()), radius, theme.scaledUi(1.0));
+    const rect = theme.ui.snapEdges(palette.Rect{ .x = workspace.x + margin, .y = workspace.y + workspace.h - prefixBarHeight() - margin - panel_h, .w = panel_w, .h = panel_h });
+    const radius = theme.scaledUi(theme.ui.RADIUS_MD);
+    state.palette_overlay_batch.panel(
+        state.allocator,
+        rect,
+        paletteColor(theme.withAlpha(theme.ui.surfaceElevated(), 248)),
+        paletteColor(theme.ui.borderFocus()),
+        radius,
+        theme.ui.hairlineWidth(),
+    ) catch {};
 
     var chord_buf: [32]u8 = undefined;
     const chord = keybinds.formatFirstKeybind(&chord_buf, config.prefix.keys);
@@ -1375,9 +1381,15 @@ fn renderPrefixWhichKeySearch(state: *runtime.AppState, area: palette.Rect, quer
 
     const field_w = @min(area.w, theme.scaledUi(260.0));
     if (field_w <= pad_x * 2.0) return;
-    const field = snapRect(.{ .x = area.x, .y = area.y, .w = field_w, .h = area.h });
-    queuePaletteRoundedRect(state, field, paletteColor(theme.sink(theme.COLOR_PANEL_ALT, 0.06)), theme.scaledUi(5.0));
-    queuePaletteBorder(state, field, paletteColor(theme.accent()), theme.scaledUi(5.0), theme.scaledUi(1.0));
+    const field = theme.ui.snapEdges(palette.Rect{ .x = area.x, .y = area.y, .w = field_w, .h = area.h });
+    state.palette_overlay_batch.panel(
+        state.allocator,
+        field,
+        paletteColor(theme.ui.surfaceInput()),
+        paletteColor(theme.ui.borderFocus()),
+        theme.scaledUi(theme.ui.RADIUS_SM),
+        theme.ui.hairlineWidth(),
+    ) catch {};
     const slash_w = runtime.paletteUiTextPrefixWidth("/", font_size, 1);
     queuePrefixText(state, .{ .x = field.x + pad_x, .y = text_y, .w = slash_w, .h = text_h }, "/", paletteColor(theme.accent()), font_size, field);
     const text_x = field.x + pad_x + slash_w + theme.scaledUi(5.0);
@@ -1654,17 +1666,31 @@ fn queueModalHit(state: *runtime.AppState, rect: palette.Rect, action: runtime.P
 fn drawActionButton(state: *runtime.AppState, rect: palette.Rect, label: []const u8, color: [4]f32) void {
     const hovered = pointInRect(state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y, rect);
     const fill = if (hovered) theme.raise(color, 0.055) else color;
-    const border = if (hovered) theme.raise(color, 0.14) else theme.raise(color, 0.06);
-    queuePaletteRoundedRect(state, rect, paletteColor(fill), theme.scaledUi(7.0));
-    queuePaletteBorder(state, rect, paletteColor(border), theme.scaledUi(7.0), theme.scaledUi(if (hovered) 1.5 else 1.0));
-    const font_size = theme.scaledUi(14.0);
-    const estimated_text_width = @as(f32, @floatFromInt(label.len)) * font_size * 0.52;
+    const is_neutral = std.meta.eql(color, theme.COLOR_PANEL_ALT) or std.meta.eql(color, theme.COLOR_PANEL);
+    const resolved_fill = if (is_neutral) (if (hovered) theme.ui.surfaceControlHover() else theme.ui.surfaceControl()) else fill;
+    const border = if (is_neutral)
+        (if (hovered) theme.ui.borderControlHover() else theme.ui.borderControl())
+    else if (hovered)
+        theme.raise(color, 0.14)
+    else
+        theme.raise(color, 0.06);
+    state.palette_overlay_batch.panel(
+        state.allocator,
+        theme.ui.snapEdges(rect),
+        paletteColor(resolved_fill),
+        paletteColor(border),
+        theme.scaledUi(theme.ui.RADIUS_SM),
+        theme.ui.hairlineWidth(),
+    ) catch {};
+    const font_size = theme.scaledUi(theme.ui.FONT_BODY);
+    const measured_w = runtime.paletteUiTextPrefixWidth(label, font_size, label.len);
+    const text_h = font_size * 1.25;
     queuePaletteText(state, .{
-        .x = rect.x + @max((rect.w - estimated_text_width) * 0.5, theme.scaledUi(4.0)),
-        .y = rect.y + (rect.h - font_size * 1.25) * 0.5,
-        .w = @max(@min(estimated_text_width + theme.scaledUi(2.0), rect.w - theme.scaledUi(8.0)), theme.scaledUi(8.0)),
-        .h = font_size * 1.25,
-    }, label, paletteColor(theme.foregroundOn(fill)), font_size, rect);
+        .x = @round(rect.x + @max((rect.w - measured_w) * 0.5, theme.scaledUi(6.0))),
+        .y = @round(rect.y + (rect.h - text_h) * 0.5),
+        .w = @max(@min(measured_w + theme.scaledUi(2.0), rect.w - theme.scaledUi(12.0)), theme.scaledUi(8.0)),
+        .h = text_h,
+    }, label, paletteColor(theme.foregroundOn(resolved_fill)), font_size, rect);
 }
 
 // ---------------------------------------------------------------------------
@@ -2175,9 +2201,15 @@ fn drawWorkspaceSettingsSegment(state: *runtime.AppState, rect: palette.Rect, la
 
 fn drawModalChromeVisual(state: *runtime.AppState, width: f32, height: f32, modal: palette.Rect) void {
     const scrim: palette.Rect = .{ .x = 0.0, .y = 0.0, .w = width, .h = height };
-    queuePaletteRoundedRect(state, scrim, paletteColor(theme.scrim(0.68)), 0.0);
-    queuePaletteRoundedRect(state, modal, paletteColor(theme.COLOR_PANEL), theme.scaledUi(12.0));
-    queuePaletteBorder(state, modal, paletteColor(theme.withAlpha(theme.borderMuted(), 110)), theme.scaledUi(12.0), theme.scaledUi(1.0));
+    queuePaletteRoundedRect(state, scrim, paletteColor(theme.scrim(theme.ui.SCRIM_ALPHA)), 0.0);
+    state.palette_overlay_batch.panel(
+        state.allocator,
+        theme.ui.snapEdges(modal),
+        paletteColor(theme.ui.surfaceChrome()),
+        paletteColor(theme.ui.borderSubtle()),
+        theme.scaledUi(theme.ui.RADIUS_LG),
+        theme.ui.hairlineWidth(),
+    ) catch {};
 }
 
 fn registerModalChromeHits(state: *runtime.AppState, width: f32, height: f32, modal: palette.Rect, dismissible: bool) void {
@@ -2187,12 +2219,18 @@ fn registerModalChromeHits(state: *runtime.AppState, width: f32, height: f32, mo
 }
 
 fn drawTextField(state: *runtime.AppState, rect: palette.Rect, value: []const u8, hint: []const u8, focused: bool, cursor: usize) void {
-    const border = if (focused) theme.accent() else theme.COLOR_PANEL_MUTED;
-    queuePaletteRoundedRect(state, rect, paletteColor(theme.sink(theme.COLOR_PANEL_ALT, 0.03)), theme.scaledUi(7.0));
-    queuePaletteBorder(state, rect, paletteColor(border), theme.scaledUi(7.0), theme.scaledUi(1.0));
+    const border = if (focused) theme.ui.borderFocus() else theme.ui.borderSubtle();
+    state.palette_overlay_batch.panel(
+        state.allocator,
+        theme.ui.snapEdges(rect),
+        paletteColor(theme.ui.surfaceInput()),
+        paletteColor(border),
+        theme.scaledUi(theme.ui.RADIUS_SM),
+        theme.ui.hairlineWidth(),
+    ) catch {};
     const text = if (value.len > 0) value else hint;
     const color = if (value.len > 0) theme.COLOR_WHITE else theme.COLOR_TEXT_SUBTLE;
-    const font_size = theme.scaledUi(14.0);
+    const font_size = theme.scaledUi(theme.ui.FONT_BODY);
     const text_x = rect.x + theme.scaledUi(10.0);
     const text_y = rect.y + theme.scaledUi(8.0);
     const text_w = rect.w - theme.scaledUi(20.0);
@@ -4739,8 +4777,8 @@ fn renderWorkspaceRenameModal(state: *runtime.AppState, width: f32, height: f32)
     drawModalChromeVisual(state, width, height, modal);
     const pad = theme.scaledUi(18.0);
     const renaming_thread = state.rename_thread_index != null;
-    queuePaletteText(state, .{ .x = modal.x + pad, .y = modal.y + pad, .w = modal.w - pad * 2.0, .h = theme.scaledUi(24.0) }, if (renaming_thread) "Rename chat" else "Rename workspace", paletteColor(theme.COLOR_WHITE), theme.scaledUi(17.0), modal);
-    queuePaletteText(state, .{ .x = modal.x + pad, .y = modal.y + theme.scaledUi(44.0), .w = modal.w - pad * 2.0, .h = theme.scaledUi(20.0) }, state.project_controller.projects.items[rename_index].path, paletteColor(theme.COLOR_TEXT_SUBTLE), theme.scaledUi(13.0), modal);
+    queuePaletteText(state, .{ .x = modal.x + pad, .y = modal.y + pad, .w = modal.w - pad * 2.0, .h = theme.scaledUi(24.0) }, if (renaming_thread) "Rename chat" else "Rename workspace", paletteColor(theme.COLOR_WHITE), theme.scaledUi(theme.ui.FONT_TITLE), modal);
+    queuePaletteText(state, .{ .x = modal.x + pad, .y = modal.y + theme.scaledUi(44.0), .w = modal.w - pad * 2.0, .h = theme.scaledUi(20.0) }, state.project_controller.projects.items[rename_index].path, paletteColor(theme.COLOR_TEXT_SUBTLE), theme.scaledUi(theme.ui.FONT_BODY), modal);
     const input_rect: palette.Rect = .{ .x = modal.x + pad, .y = modal.y + theme.scaledUi(76.0), .w = modal.w - pad * 2.0, .h = theme.scaledUi(34.0) };
     drawTextField(state, input_rect, state.renameInput(), if (renaming_thread) "Chat title" else "Workspace label", state.palette_modal_text_focus == .project_rename, state.project_rename_cursor);
     const gap = theme.scaledUi(10.0);
@@ -4762,13 +4800,13 @@ fn renderWorkspaceAddModal(state: *runtime.AppState, width: f32, height: f32) vo
     drawModalChromeVisual(state, width, height, modal);
     const pad = theme.scaledUi(18.0);
     var y = modal.y + pad;
-    queuePaletteText(state, .{ .x = modal.x + pad, .y = y, .w = modal.w - pad * 2.0, .h = theme.scaledUi(24.0) }, "New workspace", paletteColor(theme.COLOR_WHITE), theme.scaledUi(17.0), modal);
+    queuePaletteText(state, .{ .x = modal.x + pad, .y = y, .w = modal.w - pad * 2.0, .h = theme.scaledUi(24.0) }, "New workspace", paletteColor(theme.COLOR_WHITE), theme.scaledUi(theme.ui.FONT_TITLE), modal);
     y += theme.scaledUi(30.0);
-    queuePaletteText(state, .{ .x = modal.x + pad, .y = y, .w = modal.w - pad * 2.0, .h = theme.scaledUi(18.0) }, "Blank folder creates a numbered workspace.", paletteColor(theme.COLOR_TEXT_SUBTLE), theme.scaledUi(13.0), modal);
+    queuePaletteText(state, .{ .x = modal.x + pad, .y = y, .w = modal.w - pad * 2.0, .h = theme.scaledUi(18.0) }, "Blank folder creates a numbered workspace.", paletteColor(theme.COLOR_TEXT_SUBTLE), theme.scaledUi(theme.ui.FONT_BODY), modal);
     y += theme.scaledUi(18.0);
-    queuePaletteText(state, .{ .x = modal.x + pad, .y = y, .w = modal.w - pad * 2.0, .h = theme.scaledUi(18.0) }, "Verde manages its working directory.", paletteColor(theme.COLOR_TEXT_SUBTLE), theme.scaledUi(13.0), modal);
+    queuePaletteText(state, .{ .x = modal.x + pad, .y = y, .w = modal.w - pad * 2.0, .h = theme.scaledUi(18.0) }, "Verde manages its working directory.", paletteColor(theme.COLOR_TEXT_SUBTLE), theme.scaledUi(theme.ui.FONT_BODY), modal);
     y += theme.scaledUi(18.0);
-    queuePaletteText(state, .{ .x = modal.x + pad, .y = y, .w = modal.w - pad * 2.0, .h = theme.scaledUi(18.0) }, "Blank name uses the shown default.", paletteColor(theme.COLOR_TEXT_SUBTLE), theme.scaledUi(13.0), modal);
+    queuePaletteText(state, .{ .x = modal.x + pad, .y = y, .w = modal.w - pad * 2.0, .h = theme.scaledUi(18.0) }, "Blank name uses the shown default.", paletteColor(theme.COLOR_TEXT_SUBTLE), theme.scaledUi(theme.ui.FONT_BODY), modal);
     y += theme.scaledUi(24.0);
     var default_name_buf: [64]u8 = undefined;
     const default_name = state.defaultProjectImportName(&default_name_buf);

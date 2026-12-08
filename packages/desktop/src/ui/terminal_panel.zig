@@ -8,6 +8,7 @@ const host = @import("host.zig");
 const app_state = @import("../state.zig");
 const colors = @import("colors.zig");
 const context_menu = @import("context_menu.zig");
+const text_measure = @import("text_measure.zig");
 const theme = @import("theme.zig");
 const terminal = @import("../terminal/terminal.zig");
 const runtime_log = @import("../runtime/log.zig");
@@ -872,16 +873,30 @@ fn handleWheelInPanes(state: *app_state.AppState, x: f32, y: f32, wheel_y: f32) 
 }
 
 fn renderTabs(state: *app_state.AppState, dock: anytype, header: palette.Rect) void {
-    const tab_h = theme.scaledUi(24.0);
+    const tab_h = theme.scaledUi(theme.ui.CONTROL_SM);
+    const font = theme.scaledUi(theme.ui.FONT_META);
+    const radius = theme.scaledUi(theme.ui.RADIUS_SM);
     var x = header.x + theme.scaledUi(92.0);
     for (dock.tabs.items, 0..) |_, index| {
         var title_buf: [96]u8 = undefined;
         const label = dock.tabTitle(index, &title_buf);
-        const tab_w = theme.clampf(@as(f32, @floatFromInt(label.len)) * theme.scaledUi(7.0) + theme.scaledUi(24.0), theme.scaledUi(72.0), theme.scaledUi(180.0));
-        const tab_rect = palette.Rect{ .x = x, .y = header.y + theme.scaledUi(5.0), .w = tab_w, .h = tab_h };
+        const measured = text_measure.textWidth(.ui, font, label);
+        const tab_w = theme.clampf(measured + theme.scaledUi(20.0), theme.scaledUi(72.0), theme.scaledUi(180.0));
+        const tab_rect = theme.ui.snapEdges(palette.Rect{ .x = x, .y = header.y + (header.h - tab_h) * 0.5, .w = tab_w, .h = tab_h });
         appendTabHit(index, tab_rect);
-        if (index == dock.active_tab_index) queueRounded(state, tab_rect, paletteColor(theme.COLOR_PANEL_ALT), theme.scaledUi(6.0));
-        queueText(state, .{ .x = tab_rect.x + theme.scaledUi(10.0), .y = tab_rect.y + theme.scaledUi(4.0), .w = tab_rect.w - theme.scaledUi(20.0), .h = tab_rect.h }, label, paletteColor(theme.COLOR_TEXT_MUTED), theme.scaledUi(12.0), tab_rect);
+        const active = index == dock.active_tab_index;
+        if (active) {
+            state.palette_overlay_batch.panel(
+                state.allocator,
+                tab_rect,
+                paletteColor(theme.ui.surfaceSelected()),
+                paletteColor(theme.ui.borderSelected()),
+                radius,
+                theme.ui.hairlineWidth(),
+            ) catch {};
+        }
+        const text_h = font * 1.25;
+        queueText(state, .{ .x = tab_rect.x + theme.scaledUi(10.0), .y = tab_rect.y + (tab_rect.h - text_h) * 0.5, .w = tab_rect.w - theme.scaledUi(20.0), .h = text_h }, label, paletteColor(if (active) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), font, tab_rect);
         x += tab_w + theme.scaledUi(6.0);
         if (x > header.x + header.w - theme.scaledUi(80.0)) break;
     }
@@ -891,16 +906,17 @@ fn renderPaneNode(state: *app_state.AppState, dock: anytype, node: anytype, rect
     switch (node.*) {
         .leaf => |leaf| renderPane(state, dock, leaf.id, rect, viewport_clip),
         .split => |split| {
+            const divider = theme.ui.hairlineWidth();
             if (split.axis == .vertical) {
-                const split_x = rect.x + rect.w * split.ratio;
+                const split_x = @round(rect.x + rect.w * split.ratio);
                 renderPaneNode(state, dock, split.first, .{ .x = rect.x, .y = rect.y, .w = split_x - rect.x, .h = rect.h }, viewport_clip);
                 renderPaneNode(state, dock, split.second, .{ .x = split_x, .y = rect.y, .w = rect.x + rect.w - split_x, .h = rect.h }, viewport_clip);
-                queueRect(state, .{ .x = split_x - theme.scaledUi(0.5), .y = rect.y, .w = theme.scaledUi(1.0), .h = rect.h }, paletteColor(theme.COLOR_PANEL_MUTED));
+                queueRect(state, .{ .x = split_x, .y = rect.y, .w = divider, .h = rect.h }, paletteColor(theme.ui.dividerColor()));
             } else {
-                const split_y = rect.y + rect.h * split.ratio;
+                const split_y = @round(rect.y + rect.h * split.ratio);
                 renderPaneNode(state, dock, split.first, .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = split_y - rect.y }, viewport_clip);
                 renderPaneNode(state, dock, split.second, .{ .x = rect.x, .y = split_y, .w = rect.w, .h = rect.y + rect.h - split_y }, viewport_clip);
-                queueRect(state, .{ .x = rect.x, .y = split_y - theme.scaledUi(0.5), .w = rect.w, .h = theme.scaledUi(1.0) }, paletteColor(theme.COLOR_PANEL_MUTED));
+                queueRect(state, .{ .x = rect.x, .y = split_y, .w = rect.w, .h = divider }, paletteColor(theme.ui.dividerColor()));
             }
         },
     }

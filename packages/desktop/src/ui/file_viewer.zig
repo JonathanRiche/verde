@@ -49,26 +49,26 @@ const Document = viewer.Document;
 const WorkspacePaneId = runtime.WorkspacePaneId;
 
 // Geometry tokens (CSS px, scaled with `theme.scaledUi`).
-const HEADER_HEIGHT_CSS: f32 = 40.0;
+const HEADER_HEIGHT_CSS: f32 = theme.ui.HEADER_H;
 /// Shared with workspace_panes' chrome: zoom sits one slot left of the close X.
-const CONTROL_SIZE_CSS: f32 = 30.0;
+const CONTROL_SIZE_CSS: f32 = theme.ui.CONTROL_MD;
 const CONTROL_GAP_CSS: f32 = 6.0;
 const RIGHT_MARGIN_CSS: f32 = 10.0;
-const HEADER_PAD_CSS: f32 = 12.0;
-const HEADER_FONT_CSS: f32 = 13.0;
+const HEADER_PAD_CSS: f32 = theme.ui.SPACE_MD;
+const HEADER_FONT_CSS: f32 = theme.ui.FONT_BODY;
 const HEADER_ICON_CSS: f32 = 14.0;
-const CODE_FONT_CSS: f32 = 13.0;
+const CODE_FONT_CSS: f32 = theme.ui.FONT_BODY;
 const CODE_LINE_CSS: f32 = 20.0;
 const CODE_PAD_Y_CSS: f32 = 6.0;
 const GUTTER_PAD_CSS: f32 = 10.0;
-const CODE_GAP_CSS: f32 = 12.0;
-const NOTICE_HEIGHT_CSS: f32 = 30.0;
+const CODE_GAP_CSS: f32 = theme.ui.SPACE_MD;
+const NOTICE_HEIGHT_CSS: f32 = theme.ui.CONTROL_MD;
 const MARKDOWN_FONT_CSS: f32 = 15.0;
-const MARKDOWN_PAD_CSS: f32 = 24.0;
+const MARKDOWN_PAD_CSS: f32 = theme.ui.SPACE_XL;
 const MARKDOWN_MAX_WIDTH_CSS: f32 = 880.0;
-const IMAGE_PAD_CSS: f32 = 16.0;
+const IMAGE_PAD_CSS: f32 = theme.ui.SPACE_LG;
 const WHEEL_LINES: f32 = 3.0;
-const BUTTON_HEIGHT_CSS: f32 = 30.0;
+const BUTTON_HEIGHT_CSS: f32 = theme.ui.CONTROL_MD;
 
 // Codicons from the bundled Nerd Font (icon role).
 const NF_COD_CLOSE = "\u{EA76}";

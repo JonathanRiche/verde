@@ -33,14 +33,14 @@ const workspace_layout = @import("../state/workspace_layout.zig");
 const SidePanelView = workspace_layout.SidePanelView;
 const WorkspacePaneId = workspace_layout.WorkspacePaneId;
 
-const HEADER_H_UI: f32 = 36.0;
+const HEADER_H_UI: f32 = theme.ui.HEADER_H;
 const HEADER_PAD_X_UI: f32 = 10.0;
-const VIEW_TAB_W_UI: f32 = 30.0;
-const VIEW_TAB_GAP_UI: f32 = 2.0;
-const VIEW_TAB_H_UI: f32 = 26.0;
-const VIEW_TAB_RADIUS_UI: f32 = 6.0;
-const LABEL_FONT_UI: f32 = 13.0;
-const ICON_BUTTON_UI: f32 = 30.0;
+const VIEW_TAB_W_UI: f32 = theme.ui.CONTROL_MD;
+const VIEW_TAB_GAP_UI: f32 = theme.ui.SPACE_XS;
+const VIEW_TAB_H_UI: f32 = theme.ui.CONTROL_MD;
+const VIEW_TAB_RADIUS_UI: f32 = theme.ui.RADIUS_SM;
+const LABEL_FONT_UI: f32 = theme.ui.FONT_BODY;
+const ICON_BUTTON_UI: f32 = theme.ui.CONTROL_MD;
 const ICON_FONT_UI: f32 = 15.0;
 /// Pointer slop either side of the panel's left edge for resizing.
 const RESIZE_GRIP_UI: f32 = 4.0;
@@ -48,7 +48,7 @@ const RESIZE_GRIP_UI: f32 = 4.0;
 const MIN_PANEL_W_UI: f32 = 280.0;
 const MIN_CONTENT_W_UI: f32 = 360.0;
 const EMPTY_BUTTON_W_UI: f32 = 150.0;
-const EMPTY_BUTTON_H_UI: f32 = 34.0;
+const EMPTY_BUTTON_H_UI: f32 = theme.ui.CONTROL_LG;
 /// Docked file tabs: natural width is capped, and they shrink to the
 /// minimum before older ones scroll out of the header.
 const FILE_TAB_MAX_W_UI: f32 = 180.0;
@@ -263,7 +263,7 @@ pub fn render(state: *runtime.AppState, workspace: palette.Rect, rect: palette.R
         .workspace => {
             // Workspace-scoped Files/Changes/Browser in companion mode: show
             // an explicit scope bar naming the real context workspace.
-            const scope_h = @round(theme.scaledUi(26.0));
+            const scope_h = @round(theme.scaledUi(theme.ui.SCOPE_BAR_H));
             const scope_bar: palette.Rect = .{ .x = body.x, .y = body.y, .w = body.w, .h = scope_h };
             renderWorkspaceScopeBar(state, scope_bar);
             body.y += scope_h + stroke;
@@ -352,9 +352,17 @@ fn renderHeader(state: *runtime.AppState, rect: palette.Rect, view: SidePanelVie
         const tab = snap(.{ .x = x, .y = tab_y, .w = theme.scaledUi(VIEW_TAB_W_UI), .h = tab_h });
         const selected = entry.view == view;
         const hovered = mouseIn(state, tab);
-        if (selected or hovered) {
-            const fill = if (selected) theme.wash(theme.accent(), 48) else theme.raise(theme.COLOR_PANEL, 0.06);
-            queueRounded(state, tab, paletteColor(fill), theme.scaledUi(VIEW_TAB_RADIUS_UI), rect);
+        if (selected) {
+            state.palette_overlay_batch.panel(
+                state.allocator,
+                tab,
+                paletteColor(theme.ui.surfaceSelected()),
+                paletteColor(theme.ui.borderSelected()),
+                theme.scaledUi(VIEW_TAB_RADIUS_UI),
+                theme.ui.hairlineWidth(),
+            ) catch {};
+        } else if (hovered) {
+            queueRounded(state, tab, paletteColor(theme.ui.surfaceRowHover()), theme.scaledUi(VIEW_TAB_RADIUS_UI), rect);
         }
         const color = if (selected) theme.COLOR_WHITE else if (hovered) theme.raise(theme.COLOR_TEXT_MUTED, 0.12) else theme.COLOR_TEXT_MUTED;
         queueIcon(state, .{
@@ -391,16 +399,16 @@ fn renderHeader(state: *runtime.AppState, rect: palette.Rect, view: SidePanelVie
         renderFileTabs(state, strip, tab_y, tab_h, files, if (view == .file) file_pane else null);
     }
     if (headerFocusHit(state)) |hit| {
-        state.palette_overlay_batch.panel(state.allocator, hit.rect, .{ .a = 0 }, paletteColor(theme.accent()), theme.scaledUi(VIEW_TAB_RADIUS_UI), @max(@round(theme.scaledUi(1)), 1)) catch {};
+        state.palette_overlay_batch.panel(state.allocator, hit.rect, .{ .a = 0 }, paletteColor(theme.ui.focusRingColor()), theme.scaledUi(VIEW_TAB_RADIUS_UI), theme.ui.focusRingWidth()) catch {};
     }
 }
 
 /// Compact scope header rendered above Files/Changes/Browser in companion mode.
 fn renderWorkspaceScopeBar(state: *runtime.AppState, bar: palette.Rect) void {
-    const stroke = @max(@round(theme.scaledUi(1.0)), 1.0);
-    queueRect(state, bar, paletteColor(theme.mix(theme.COLOR_PANEL, theme.background(), 0.35)));
-    queueRect(state, .{ .x = bar.x, .y = bar.y + bar.h, .w = bar.w, .h = stroke }, paletteColor(theme.borderMuted()));
-    const font = theme.scaledUi(11.5);
+    const stroke = theme.ui.hairlineWidth();
+    queueRect(state, bar, paletteColor(theme.mix(theme.ui.surfaceChrome(), theme.ui.surfaceCanvas(), 0.35)));
+    queueRect(state, .{ .x = bar.x, .y = @round(bar.y + bar.h), .w = bar.w, .h = stroke }, paletteColor(theme.ui.dividerColor()));
+    const font = theme.scaledUi(theme.ui.FONT_META);
     const pad = theme.scaledUi(10.0);
     const label = if (state.contextWorkspaceIndex()) |ws_index| blk: {
         const ws = &state.project_controller.projects.items[ws_index];
@@ -475,10 +483,19 @@ fn tabSelected(state: *runtime.AppState, hit: Hit, view: SidePanelView) bool {
 fn renderLabeledTab(state: *runtime.AppState, hit: Hit, label: []const u8, badge_count: usize, view: SidePanelView, clip: palette.Rect) void {
     const selected = tabSelected(state, hit, view);
     const hover = mouseIn(state, hit.rect);
-    if (selected or hover) {
-        queueRounded(state, hit.rect, paletteColor(if (selected) theme.wash(theme.accent(), 48) else theme.raise(theme.COLOR_PANEL, 0.06)), theme.scaledUi(VIEW_TAB_RADIUS_UI), clip);
+    if (selected) {
+        state.palette_overlay_batch.panel(
+            state.allocator,
+            hit.rect,
+            paletteColor(theme.ui.surfaceSelected()),
+            paletteColor(theme.ui.borderSelected()),
+            theme.scaledUi(VIEW_TAB_RADIUS_UI),
+            theme.ui.hairlineWidth(),
+        ) catch {};
+    } else if (hover) {
+        queueRounded(state, hit.rect, paletteColor(theme.ui.surfaceRowHover()), theme.scaledUi(VIEW_TAB_RADIUS_UI), clip);
     }
-    const font = theme.scaledUi(12.0);
+    const font = theme.scaledUi(theme.ui.FONT_META);
     const pad_x = theme.scaledUi(8.0);
     const line_h = font * 1.3;
     const text_color = if (selected) theme.COLOR_WHITE else if (hover) theme.raise(theme.COLOR_TEXT_MUTED, 0.14) else theme.COLOR_TEXT_MUTED;
@@ -517,7 +534,7 @@ fn renderCompanionHeader(state: *runtime.AppState, rect: palette.Rect, view: Sid
     const pad = theme.scaledUi(HEADER_PAD_X_UI);
     const gap = theme.scaledUi(4.0);
     const tab_h = theme.scaledUi(VIEW_TAB_H_UI);
-    const row_h = @round(theme.scaledUi(HEADER_H_UI));
+    const row_h = @min(@round(theme.scaledUi(HEADER_H_UI)), rect.h);
     const tab_y = rect.y + (row_h - tab_h) * 0.5;
     const button = theme.scaledUi(ICON_BUTTON_UI);
     const show_pop = state.companion_controller.inspector_page == .workspace and ((view == .browser and state.sidePanelBrowserPaneId() != null) or view == .file);
@@ -596,7 +613,7 @@ fn renderCompanionHeader(state: *runtime.AppState, rect: palette.Rect, view: Sid
         renderFileTabs(state, strip, strip.y + (row_h - tab_h) * 0.5, tab_h, files, if (view == .file) file_pane else null);
     }
     if (headerFocusHit(state)) |hit| {
-        state.palette_overlay_batch.panel(state.allocator, hit.rect, .{ .a = 0 }, paletteColor(theme.accent()), theme.scaledUi(VIEW_TAB_RADIUS_UI), @max(@round(theme.scaledUi(1)), 1)) catch {};
+        state.palette_overlay_batch.panel(state.allocator, hit.rect, .{ .a = 0 }, paletteColor(theme.ui.focusRingColor()), theme.scaledUi(VIEW_TAB_RADIUS_UI), theme.ui.focusRingWidth()) catch {};
     }
 }
 
@@ -604,7 +621,7 @@ fn renderCompanionMoreMenu(state: *runtime.AppState, panel: palette.Rect, view: 
     const prev_z = state.palette_overlay_batch.setZIndex(MORE_MENU_Z);
     defer state.palette_overlay_batch.restoreZIndex(prev_z);
     const pad = theme.scaledUi(6.0);
-    const row_h = @round(theme.scaledUi(28.0));
+    const row_h = @round(theme.scaledUi(theme.ui.CONTROL_MD));
     const caption_h = @round(theme.scaledUi(20.0));
     const menu_w = @min(theme.scaledUi(210.0), @max(panel.w - theme.scaledUi(16.0), theme.scaledUi(150.0)));
     const menu_x = @round(@max(panel.x + panel.w - menu_w - theme.scaledUi(10.0), panel.x + theme.scaledUi(8.0)));
@@ -613,12 +630,12 @@ fn renderCompanionMoreMenu(state: *runtime.AppState, panel: palette.Rect, view: 
     const menu_h = pad * 2.0 + @as(f32, @floatFromInt(total_items)) * row_h + caption_h + theme.scaledUi(6.0);
     const menu_rect = snap(.{ .x = menu_x, .y = menu_y, .w = menu_w, .h = menu_h });
     companion_more_menu_rect = menu_rect;
-    const stroke = @max(@round(theme.scaledUi(1.0)), 1.0);
+    const stroke = theme.ui.hairlineWidth();
     queueRect(state, .{ .x = menu_rect.x, .y = menu_rect.y + theme.scaledUi(4.0), .w = menu_rect.w, .h = menu_rect.h }, paletteColor(theme.scrim(0.24)));
-    state.palette_overlay_batch.panel(state.allocator, menu_rect, paletteColor(theme.COLOR_PANEL_ALT), paletteColor(theme.borderMuted()), theme.scaledUi(8.0), stroke) catch {};
+    state.palette_overlay_batch.panel(state.allocator, menu_rect, paletteColor(theme.ui.surfaceElevated()), paletteColor(theme.ui.borderSubtle()), theme.scaledUi(theme.ui.RADIUS_MD), stroke) catch {};
 
-    const font = theme.scaledUi(12.5);
-    const cap_font = theme.scaledUi(10.5);
+    const font = theme.scaledUi(theme.ui.FONT_BODY);
+    const cap_font = theme.scaledUi(theme.ui.FONT_MICRO);
     var y = menu_rect.y + pad;
     var drew_ws_caption = false;
     for (0..total_items) |index| {
@@ -759,12 +776,12 @@ fn renderIconButton(state: *runtime.AppState, rect: palette.Rect, glyph: []const
 }
 
 fn renderBrowserEmpty(state: *runtime.AppState, rect: palette.Rect) void {
-    queueRect(state, rect, paletteColor(theme.background()));
+    queueRect(state, rect, paletteColor(theme.ui.surfaceCanvas()));
     const pad = theme.scaledUi(20.0);
     const width = @max(rect.w - pad * 2.0, 0.0);
     if (width <= 0.0) return;
-    const title_font = theme.scaledUi(14.0);
-    const body_font = theme.scaledUi(12.0);
+    const title_font = theme.scaledUi(theme.ui.FONT_SECTION);
+    const body_font = theme.scaledUi(theme.ui.FONT_META);
     const title = "No preview yet";
     const body = "Agents in this tab open pages here.";
     const title_h = title_font * 1.4;
@@ -787,17 +804,26 @@ fn renderBrowserEmpty(state: *runtime.AppState, rect: palette.Rect) void {
         .w = button_w,
         .h = button_h,
     });
-    const fill = if (mouseIn(state, button)) theme.raise(theme.accent(), 0.08) else theme.accent();
-    queueRounded(state, button, paletteColor(fill), theme.scaledUi(8.0), rect);
+    const hovered = mouseIn(state, button);
+    const fill = theme.ui.primaryButtonFill(hovered);
+    state.palette_overlay_batch.panel(
+        state.allocator,
+        button,
+        paletteColor(fill),
+        paletteColor(theme.ui.primaryButtonBorder(hovered)),
+        theme.scaledUi(theme.ui.RADIUS_SM),
+        theme.ui.hairlineWidth(),
+    ) catch {};
     const label = "Open browser";
-    const label_w = runtime.paletteUiTextPrefixWidth(label, body_font * 1.08, label.len);
-    const line_h = body_font * 1.08 * 1.25;
+    const label_font = theme.scaledUi(theme.ui.FONT_BODY);
+    const label_w = runtime.paletteUiTextPrefixWidth(label, label_font, label.len);
+    const line_h = label_font * 1.25;
     queueText(state, .{
         .x = button.x + @max((button.w - label_w) * 0.5, 0.0),
         .y = button.y + (button.h - line_h) * 0.5,
         .w = label_w + theme.scaledUi(2.0),
         .h = line_h,
-    }, label, paletteColor(theme.foregroundOn(fill)), body_font * 1.08, button);
+    }, label, paletteColor(theme.ui.primaryButtonText()), label_font, button);
     addHit(.{ .rect = button, .kind = .open_browser });
 }
 
@@ -1507,7 +1533,7 @@ test "companion inspector tab model keeps every destination and keyboard target"
         for ([_]f32{ 280, 400, 700 }) |width| {
             resetHitCache();
             companion_more_open = false;
-            const rect: palette.Rect = .{ .x = 20, .y = 20, .w = width * scale, .h = 36 * scale };
+            const rect: palette.Rect = .{ .x = 20, .y = 20, .w = width * scale, .h = theme.ui.HEADER_H * scale };
             panel_rect = rect;
             renderHeader(state, rect, .agents, null);
             var count: usize = 0;
@@ -1615,6 +1641,133 @@ test "companion inspector visual fixtures wide narrow collapsed and chat actions
         fixture.frame(@floatFromInt(scenario.w), @floatFromInt(scenario.h));
         // Exactly one inspector owns the space; no companion header band.
         try std.testing.expectEqual(@as(f32, 0), companion.paneTopReserve(state, .{ .w = @floatFromInt(scenario.w), .h = @floatFromInt(scenario.h) }));
+        var offscreen = try palette.gpu.Offscreen.init(gfx.renderer, scenario.w, scenario.h);
+        defer offscreen.deinit();
+        const bg = theme.background();
+        _ = try offscreen.render(&state.palette_overlay_batch, .{ .clear = paletteColor(bg) });
+        const pixels = try allocator.alloc(u8, @as(usize, scenario.w) * scenario.h * 4);
+        defer allocator.free(pixels);
+        try offscreen.readRgba(pixels);
+        const png = try palette.image_codec.encodeRgba(allocator, pixels, scenario.w, scenario.h, .{});
+        defer allocator.free(png);
+        const path = try std.fmt.allocPrint(allocator, "{s}/{s}.png", .{ std.mem.span(destination), scenario.name });
+        defer allocator.free(path);
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = png });
+    }
+}
+
+test "desktop visual cohesion fixtures: ordinary, inspector, settings, companion, wide and narrow" {
+    const destination = std.c.getenv("VERDE_COHESION_VISUAL_DIR") orelse return;
+    const allocator = std.heap.page_allocator;
+    const gfx = try palette.Graphics.init(allocator, null, .{ .fonts = .{
+        .ui = .{ .memory = @embedFile("../assets/fonts/NotoSans-Regular.ttf") },
+        .bold = .{ .memory = @embedFile("../assets/fonts/NotoSans-Bold.ttf") },
+        .prose = .{ .memory = @embedFile("../assets/fonts/NotoSans-Regular.ttf") },
+        .mono = .{ .memory = @embedFile("../assets/fonts/JetBrainsMonoNerdFont-Regular.ttf") },
+        .icon = .{ .memory = @embedFile("../assets/fonts/SymbolsNerdFontMono-Regular.ttf") },
+        .icon_fallback = .{ .memory = @embedFile("../assets/fonts/Codicon.ttf") },
+        .symbols = .{ .memory = @embedFile("../assets/fonts/NotoSansSymbols2-Regular.ttf") },
+        .symbols_alt = .{ .memory = @embedFile("../assets/fonts/NotoSansSymbols-Regular.ttf") },
+    }, .font_options = .{ .io = std.testing.io } });
+    defer gfx.deinit();
+    @import("text_measure.zig").configure(gfx.fonts);
+    defer @import("text_measure.zig").clear();
+    var fixture = try InspectorFixture.init();
+    defer fixture.deinit();
+    const state = fixture.state;
+    // Populate ordinary Workspace A with a realistic multi-turn chat so
+    // non-companion workflows show transcript, tool rows, header, strip, and composer.
+    const ws_a_thread = &state.project_controller.projects.items[1].threads.items[0];
+    try state.appendProjectedMessageToThread(ws_a_thread, .user, "You", "Align panel headers, surfaces, borders, and controls across the desktop app.", null, &.{});
+    try state.appendProjectedMessageToThread(ws_a_thread, .system, "Read · theme.zig", "packages/desktop/src/ui/theme.zig (lines 1-160)", null, &.{});
+    try state.appendProjectedMessageToThread(ws_a_thread, .assistant, "Claude", "## Visual cohesion plan\n\nUnify header baselines, surface hierarchy, dividers, and focus rings across every pane.\n\n```zig\npub const HEADER_H_UI: f32 = 40.0;\n```", null, &.{});
+    try state.project_controller.projects.items[1].threads.items[0].setTitleText(std.testing.allocator, "Desktop visual cohesion");
+    // Ensure Workspace A has a second tab so the workspace strip shows active + inactive tabs.
+    state.createThreadForProject(1);
+    if (state.project_controller.projects.items[1].threads.items.len > 1) {
+        try state.project_controller.projects.items[1].threads.items[1].setTitleText(std.testing.allocator, "API refactor");
+        state.project_controller.projects.items[1].threads.items[1].committed = true;
+    }
+    state.selectThreadForProject(1, 0);
+
+    defer theme.applyTheme(1);
+    const ScenarioKind = enum { ordinary_files, ordinary_changes, ordinary_browser, companion_needs, settings_modal, new_workspace_dialog, command_palette, narrow_ordinary, narrow_companion, fractional_ordinary };
+    const scenarios = [_]struct { name: []const u8, w: u32, h: u32, scale: f32 = 1.0, kind: ScenarioKind }{
+        .{ .name = "wide-ordinary-chat-files", .w = 1600, .h = 960, .kind = .ordinary_files },
+        .{ .name = "wide-ordinary-chat-changes", .w = 1600, .h = 960, .kind = .ordinary_changes },
+        .{ .name = "wide-ordinary-chat-browser", .w = 1600, .h = 960, .kind = .ordinary_browser },
+        .{ .name = "wide-companion-inspector", .w = 1600, .h = 960, .kind = .companion_needs },
+        .{ .name = "wide-settings-modal", .w = 1600, .h = 960, .kind = .settings_modal },
+        .{ .name = "wide-new-workspace-dialog", .w = 1600, .h = 960, .kind = .new_workspace_dialog },
+        .{ .name = "wide-command-palette", .w = 1600, .h = 960, .kind = .command_palette },
+        .{ .name = "fractional-ordinary-chat", .w = 1600, .h = 960, .scale = 1.25, .kind = .fractional_ordinary },
+        .{ .name = "narrow-ordinary-chat", .w = 960, .h = 760, .kind = .narrow_ordinary },
+        .{ .name = "narrow-companion-slideover", .w = 760, .h = 760, .kind = .narrow_companion },
+    };
+    for (scenarios) |scenario| {
+        theme.applyTheme(scenario.scale);
+        state.cancelSettingsModal();
+        state.settings_controller.modal_visible = false;
+        state.settings_controller.modal_closing = false;
+        state.settings_controller.modal_anim_progress = 0.0;
+        state.closeCommandPalette();
+        state.closeCompanion();
+        state.project_controller.show_creator = false;
+        state.setSidebarCollapsed(false);
+        state.setSidebarHidden(false);
+        state.app_config.workspace_tabs = .always;
+        state.selectThreadForProject(1, 0);
+        switch (scenario.kind) {
+            .ordinary_files => {
+                state.setSidePanelOpen(true);
+                state.setSidePanelView(.files);
+            },
+            .ordinary_changes => {
+                state.setSidePanelOpen(true);
+                state.setSidePanelView(.changes);
+            },
+            .ordinary_browser => {
+                state.setSidePanelOpen(true);
+                state.setSidePanelView(.browser);
+            },
+            .companion_needs => {
+                state.app_config.workspace_tabs = .automatic;
+                companion.openFullView(state, 0, .needs_you);
+                state.setSidePanelOpen(true);
+                state.companion_controller.inspector_page = .companion;
+            },
+            .settings_modal => {
+                state.setSidePanelOpen(false);
+                state.openSettingsModal();
+                state.settings_controller.modal_anim_progress = 1.0;
+            },
+            .new_workspace_dialog => {
+                state.setSidePanelOpen(false);
+                state.project_controller.show_creator = true;
+            },
+            .command_palette => {
+                state.setSidePanelOpen(false);
+                state.openCommandPalette(null);
+            },
+            .narrow_ordinary => {
+                state.setSidebarHidden(true);
+                state.app_config.workspace_tabs = .automatic;
+                state.setSidePanelOpen(false);
+            },
+            .narrow_companion => {
+                state.app_config.workspace_tabs = .automatic;
+                companion.openFullView(state, 0, .needs_you);
+                state.setSidePanelOpen(true);
+                state.companion_controller.inspector_page = .companion;
+            },
+            .fractional_ordinary => {
+                state.setSidePanelOpen(true);
+                state.setSidePanelView(.files);
+            },
+        }
+        // Warm up composer layout geometry before capturing the settled frame.
+        fixture.frame(@floatFromInt(scenario.w), @floatFromInt(scenario.h));
+        fixture.frame(@floatFromInt(scenario.w), @floatFromInt(scenario.h));
         var offscreen = try palette.gpu.Offscreen.init(gfx.renderer, scenario.w, scenario.h);
         defer offscreen.deinit();
         const bg = theme.background();

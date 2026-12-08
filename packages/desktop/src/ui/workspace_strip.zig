@@ -19,7 +19,7 @@ const profiler = @import("../runtime/profiler.zig");
 
 /// Strip height in unscaled UI units: one compact tab row, matching the
 /// sidebar header row so the pane region loses the least height possible.
-pub const STRIP_HEIGHT_UI: f32 = 32.0;
+pub const STRIP_HEIGHT_UI: f32 = theme.ui.STRIP_H;
 /// Vertical inset between the strip edge and the tab body; tabs are full
 /// rectangles inside it so every tab shares one height and the bottom gap
 /// to pane content stays constant.
@@ -52,8 +52,8 @@ pub const TAB_PAD_X_UI: f32 = 12.0;
 /// The trailing "+" tab is square-ish: tab height plus a little side padding
 /// so the glyph has a comfortable hit target without reading as a label tab.
 pub const PLUS_TAB_WIDTH_UI: f32 = 30.0;
-const LABEL_FONT_UI: f32 = 13.0;
-const TAB_RADIUS_UI: f32 = 3.0;
+const LABEL_FONT_UI: f32 = theme.ui.FONT_BODY;
+const TAB_RADIUS_UI: f32 = theme.ui.RADIUS_SM;
 const PIP_SIZE_UI: f32 = 6.0;
 const PIP_GAP_UI: f32 = 6.0;
 /// Ctrl-reveal key tip: same square badge the sidebar pane rows draw so the
@@ -708,14 +708,32 @@ test "sidebar toggle dot explains background activity" {
 fn renderTab(state: *runtime.AppState, rect: palette.Rect, clip: palette.Rect, selected: bool, hovered: bool) void {
     const radius = theme.scaledUi(TAB_RADIUS_UI);
     const fill: [4]f32 = if (selected)
-        theme.wash(theme.accent(), 64)
+        theme.ui.surfaceSelected()
     else if (hovered)
-        theme.raise(theme.COLOR_PANEL_ALT, 0.06)
+        theme.ui.surfaceRowHover()
     else
-        theme.COLOR_PANEL_ALT;
-    queueRoundedRectClipped(state, rect, paletteColor(fill), radius, clip);
-    const edge: [4]f32 = if (selected) theme.withAlpha(theme.accent(), 180) else theme.borderMuted();
-    queueBorderClipped(state, rect, paletteColor(edge), radius, 1.0, clip);
+        theme.ui.surfaceElevated();
+    const edge: [4]f32 = if (selected)
+        theme.ui.borderSelected()
+    else if (hovered)
+        theme.ui.borderControlHover()
+    else
+        theme.ui.borderSubtle();
+    const snapped = theme.ui.snapEdges(rect);
+    const clipped = intersect(snapped, clip) orelse return;
+    if (clipped.w < snapped.w - 0.5 or clipped.h < snapped.h - 0.5) {
+        queueRoundedRectClipped(state, snapped, paletteColor(fill), radius, clip);
+        queueBorderClipped(state, snapped, paletteColor(edge), radius, theme.ui.hairlineWidth(), clip);
+    } else {
+        state.palette_overlay_batch.panel(
+            state.allocator,
+            snapped,
+            paletteColor(fill),
+            paletteColor(edge),
+            radius,
+            theme.ui.hairlineWidth(),
+        ) catch {};
+    }
 }
 
 /// Key label for the tab's Ctrl+N binding while plain Ctrl is held (the

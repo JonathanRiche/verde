@@ -31,14 +31,14 @@ const CARD_MAX_W_CSS: f32 = 760.0;
 const REVIEW_MAX_H_CSS: f32 = 700.0;
 const TITLE_H_CSS: f32 = 26.0;
 const LINE_H_CSS: f32 = 19.0;
-const FIELD_H_CSS: f32 = 34.0;
-const BUTTON_H_CSS: f32 = 32.0;
-const BUTTON_PAD_X_CSS: f32 = 16.0;
+const FIELD_H_CSS: f32 = theme.ui.CONTROL_LG;
+const BUTTON_H_CSS: f32 = theme.ui.CONTROL_MD;
+const BUTTON_PAD_X_CSS: f32 = theme.ui.SPACE_LG;
 const BUTTON_MIN_W_CSS: f32 = 84.0;
-const GAP_CSS: f32 = 12.0;
-const TITLE_FONT_CSS: f32 = 16.0;
-const BODY_FONT_CSS: f32 = 13.0;
-const BUTTON_FONT_CSS: f32 = 13.0;
+const GAP_CSS: f32 = theme.ui.SPACE_MD;
+const TITLE_FONT_CSS: f32 = theme.ui.FONT_TITLE;
+const BODY_FONT_CSS: f32 = theme.ui.FONT_BODY;
+const BUTTON_FONT_CSS: f32 = theme.ui.FONT_BODY;
 /// Rows scrolled per wheel notch or arrow key.
 const SCROLL_LINES: f32 = 3.0;
 /// The shared selection layer holds 192 lines; leave room for the others.

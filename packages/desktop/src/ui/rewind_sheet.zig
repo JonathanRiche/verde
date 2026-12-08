@@ -37,16 +37,16 @@ const CARD_PAD_CSS: f32 = 16.0;
 const HEADER_H_CSS: f32 = 22.0;
 const LINE_H_CSS: f32 = 18.0;
 const ROW_H_CSS: f32 = 26.0;
-const BUTTON_H_CSS: f32 = 30.0;
-const SMALL_BUTTON_H_CSS: f32 = 24.0;
+const BUTTON_H_CSS: f32 = theme.ui.CONTROL_MD;
+const SMALL_BUTTON_H_CSS: f32 = theme.ui.CONTROL_SM;
 const BUTTON_PAD_X_CSS: f32 = 14.0;
 const BUTTON_MIN_W_CSS: f32 = 76.0;
 const CHECKBOX_CSS: f32 = 15.0;
 const STATUS_W_CSS: f32 = 128.0;
 const BLOCK_GAP_CSS: f32 = 10.0;
-const TITLE_FONT_CSS: f32 = 14.0;
-const BODY_FONT_CSS: f32 = 12.5;
-const SMALL_FONT_CSS: f32 = 11.5;
+const TITLE_FONT_CSS: f32 = theme.ui.FONT_SECTION;
+const BODY_FONT_CSS: f32 = theme.ui.FONT_BODY;
+const SMALL_FONT_CSS: f32 = theme.ui.FONT_META;
 /// Most file rows shown at once; the list scrolls by rows beyond it.
 const MAX_VISIBLE_ROWS: usize = 8;
 

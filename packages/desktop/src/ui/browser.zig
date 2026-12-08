@@ -34,11 +34,11 @@ const NF_COD_WARNING = "\u{EA6C}";
 const NF_COD_LINK_EXTERNAL = "\u{EB14}";
 const NF_COD_GLOBE = "\u{EB01}";
 
-const TAB_ROW_HEIGHT: f32 = 36.0;
-const NAV_ROW_HEIGHT: f32 = 44.0;
+const TAB_ROW_HEIGHT: f32 = 38.0;
+const NAV_ROW_HEIGHT: f32 = 42.0;
 const TOOLBAR_HEIGHT: f32 = TAB_ROW_HEIGHT + NAV_ROW_HEIGHT;
-const TOOLBAR_BUTTON_SIZE: f32 = 30.0;
-const TOOLBAR_BUTTON_RADIUS: f32 = 8.0;
+const TOOLBAR_BUTTON_SIZE: f32 = theme.ui.CONTROL_MD;
+const TOOLBAR_BUTTON_RADIUS: f32 = theme.ui.RADIUS_SM;
 const TOOLBAR_ICON_SIZE: f32 = 15.0;
 const TOOLBAR_CHEVRON_SIZE: f32 = 11.0;
 const TOOLBAR_GAP: f32 = 6.0;
@@ -1246,7 +1246,7 @@ fn renderToolbar(state: *app_state.AppState, dock_rect: palette.Rect, right_rese
             .w = @min(tabs_w, theme.scaledUi(190.0)),
             .h = button_size,
         };
-        queuePalettePanel(state, tab_rect, paletteColor(theme.COLOR_PANEL_ALT), paletteColor(theme.COLOR_PANEL_MUTED), theme.scaledUi(6.0), hairline());
+        queuePalettePanel(state, tab_rect, paletteColor(theme.ui.surfaceElevated()), paletteColor(theme.ui.borderSubtle()), theme.scaledUi(theme.ui.RADIUS_SM), hairline());
         const tab_close_size: f32 = 0.0;
         const tab_close_rect: palette.Rect = .{
             .x = tab_rect.x + tab_rect.w - tab_close_size - theme.scaledUi(3.0),
@@ -1277,9 +1277,9 @@ fn renderToolbar(state: *app_state.AppState, dock_rect: palette.Rect, right_rese
             queuePalettePanel(
                 state,
                 tab_rect,
-                paletteColor(if (active or rectHovered(tab_rect)) theme.COLOR_PANEL_ALT else theme.background()),
-                paletteColor(if (active) theme.withAlpha(theme.accent(), 150) else theme.COLOR_PANEL_MUTED),
-                theme.scaledUi(6.0),
+                paletteColor(if (active) theme.ui.surfaceSelected() else if (rectHovered(tab_rect)) theme.ui.surfaceRowHover() else theme.ui.surfaceChrome()),
+                paletteColor(if (active) theme.ui.borderSelected() else theme.ui.borderSubtle()),
+                theme.scaledUi(theme.ui.RADIUS_SM),
                 hairline(),
             );
             const tab_close_size = theme.scaledUi(18.0);
@@ -1878,7 +1878,7 @@ fn renderPaletteAddressField(state: *app_state.AppState, rect: palette.Rect) voi
     const focused = state.browser_controller.address_focused;
     const address = state.browserState().addressInput();
     const text = if (address.len == 0 and !focused) "Search or enter address" else address;
-    const font_size = theme.scaledUi(14.0);
+    const font_size = theme.scaledUi(theme.ui.FONT_BODY);
     const pad_x = theme.scaledUi(10.0);
     const security_slot = theme.scaledUi(20.0);
     const text_rect: palette.Rect = .{
@@ -1890,9 +1890,9 @@ fn renderPaletteAddressField(state: *app_state.AppState, rect: palette.Rect) voi
     queuePalettePanel(
         state,
         rect,
-        paletteColor(if (focused) theme.raise(theme.COLOR_PANEL_ALT, 0.10) else theme.COLOR_PANEL_ALT),
-        paletteColor(if (state.browserState().status == .failed) theme.danger() else if (focused) theme.accent() else theme.COLOR_PANEL_MUTED),
-        theme.scaledUi(8.0),
+        paletteColor(if (focused) theme.ui.surfaceElevated() else theme.ui.surfaceInput()),
+        paletteColor(if (state.browserState().status == .failed) theme.danger() else if (focused) theme.ui.borderFocus() else theme.ui.borderSubtle()),
+        theme.scaledUi(theme.ui.RADIUS_SM),
         hairline(),
     );
 

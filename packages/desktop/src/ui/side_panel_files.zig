@@ -43,14 +43,14 @@ const Row = file_explorer.Row;
 
 // Geometry tokens (CSS px).
 const PAD_UI: f32 = 10.0;
-const FILTER_ROW_UI: f32 = 40.0;
-const FILTER_H_UI: f32 = 28.0;
+const FILTER_ROW_UI: f32 = theme.ui.SUBHEADER_H;
+const FILTER_H_UI: f32 = theme.ui.CONTROL_MD;
 const ROW_UI: f32 = 26.0;
 const INDENT_UI: f32 = 14.0;
 const CHEVRON_UI: f32 = 14.0;
 const ICON_SLOT_UI: f32 = 18.0;
-const LABEL_FONT_UI: f32 = 13.0;
-const NOTE_FONT_UI: f32 = 12.0;
+const LABEL_FONT_UI: f32 = theme.ui.FONT_BODY;
+const NOTE_FONT_UI: f32 = theme.ui.FONT_META;
 const ICON_FONT_UI: f32 = 14.0;
 const WHEEL_ROWS: f32 = 3.0;
 const IGNORED_ALPHA: u8 = 110;
@@ -139,8 +139,8 @@ pub fn render(state: *AppState, rect: palette.Rect, focused: bool) void {
     var y = rect.y;
     renderFilterRow(state, rect, y, focused);
     y += theme.scaledUi(FILTER_ROW_UI);
-    const stroke = @max(@round(theme.scaledUi(1.0)), 1.0);
-    queueRect(state, .{ .x = rect.x, .y = y, .w = rect.w, .h = stroke }, theme.borderMuted(), rect);
+    const stroke = theme.ui.hairlineWidth();
+    queueRect(state, .{ .x = rect.x, .y = @round(y), .w = rect.w, .h = stroke }, theme.ui.dividerColor(), rect);
     y += stroke;
     list_rect = .{ .x = rect.x, .y = y, .w = rect.w, .h = @max(rect.y + rect.h - y, 0.0) };
     row_h = theme.scaledUi(ROW_UI);
@@ -168,18 +168,24 @@ fn renderFilterRow(state: *AppState, rect: palette.Rect, y: f32, focused: bool) 
     const field_h = theme.scaledUi(FILTER_H_UI);
     const button = field_h;
     const field_y = y + (row - field_h) * 0.5;
-    refresh_rect = .{ .x = rect.x + rect.w - pad - button, .y = field_y, .w = button, .h = button };
+    refresh_rect = theme.ui.snapEdges(palette.Rect{ .x = rect.x + rect.w - pad - button, .y = field_y, .w = button, .h = button });
     const refresh_hovered = contains(refresh_rect, mouse[0], mouse[1]);
-    if (refresh_hovered) queueRounded(state, refresh_rect, theme.withAlpha(theme.COLOR_PANEL_MUTED, 220), theme.scaledUi(6.0), rect);
+    if (refresh_hovered) queueRounded(state, refresh_rect, theme.ui.surfaceControlHover(), theme.scaledUi(theme.ui.RADIUS_SM), rect);
     queueIcon(state, refresh_rect, NF_REFRESH, if (refresh_hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED, theme.scaledUi(ICON_FONT_UI), rect);
 
-    filter_rect = .{ .x = rect.x + pad, .y = field_y, .w = @max(refresh_rect.x - theme.scaledUi(6.0) - rect.x - pad, 0.0), .h = field_h };
+    filter_rect = theme.ui.snapEdges(palette.Rect{ .x = rect.x + pad, .y = field_y, .w = @max(refresh_rect.x - theme.scaledUi(6.0) - rect.x - pad, 0.0), .h = field_h });
     const active = focused and filter_focused;
-    const radius = theme.scaledUi(6.0);
-    // Bordered field: border shape with the fill inset by one pixel.
-    queueRounded(state, filter_rect, if (active) theme.withAlpha(theme.accent(), 200) else theme.borderMuted(), radius, rect);
-    const inset = @max(@round(theme.scaledUi(1.0)), 1.0);
-    queueRounded(state, .{ .x = filter_rect.x + inset, .y = filter_rect.y + inset, .w = filter_rect.w - inset * 2.0, .h = filter_rect.h - inset * 2.0 }, theme.COLOR_PANEL_ALT, @max(radius - inset, 0.0), rect);
+    const radius = theme.scaledUi(theme.ui.RADIUS_SM);
+    // Single crisp panel command per Palette crisp-chrome rules.
+    const filter_border = if (active) theme.ui.borderFocus() else theme.ui.borderSubtle();
+    state.palette_overlay_batch.panel(
+        state.allocator,
+        filter_rect,
+        .{ .r = theme.ui.surfaceInput()[0], .g = theme.ui.surfaceInput()[1], .b = theme.ui.surfaceInput()[2], .a = theme.ui.surfaceInput()[3] },
+        .{ .r = filter_border[0], .g = filter_border[1], .b = filter_border[2], .a = filter_border[3] },
+        radius,
+        theme.ui.hairlineWidth(),
+    ) catch {};
 
     const icon_slot = theme.scaledUi(26.0);
     queueIcon(state, .{ .x = filter_rect.x, .y = filter_rect.y, .w = icon_slot, .h = filter_rect.h }, NF_SEARCH, theme.COLOR_TEXT_SUBTLE, theme.scaledUi(12.5), rect);

@@ -33,16 +33,16 @@ const log = std.log.scoped(.companion_rules_panel);
 // ---- geometry tokens (CSS px, times the display scale) ---------------------------------
 
 const HEADING_H: f32 = 18.0;
-const HEADING_FONT: f32 = 11.0;
+const HEADING_FONT: f32 = theme.ui.FONT_MICRO;
 const CARD_PAD: f32 = 10.0;
-const CARD_GAP: f32 = 8.0;
-const CARD_RADIUS: f32 = 10.0;
-const BODY_FONT: f32 = 12.5;
+const CARD_GAP: f32 = theme.ui.SPACE_SM;
+const CARD_RADIUS: f32 = theme.ui.RADIUS_MD;
+const BODY_FONT: f32 = theme.ui.FONT_BODY;
 const BODY_LINE_H: f32 = 18.0;
-const META_FONT: f32 = 11.0;
+const META_FONT: f32 = theme.ui.FONT_META;
 const META_H: f32 = 16.0;
-const BUTTON_H: f32 = 22.0;
-const BUTTON_FONT: f32 = 11.5;
+const BUTTON_H: f32 = theme.ui.CONTROL_SM;
+const BUTTON_FONT: f32 = theme.ui.FONT_META;
 const PILL_H: f32 = 18.0;
 const PILL_FONT: f32 = 10.5;
 const CHIP_H: f32 = 24.0;

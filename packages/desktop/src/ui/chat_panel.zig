@@ -46,7 +46,7 @@ const workspace_identity = @import("workspace_identity.zig");
 const log = std.log.scoped(.chat_panel);
 const runtime_log = @import("../runtime/log.zig");
 
-const TOP_BAR_HEIGHT: f32 = 57.0; // ~70% of legacy 82px cap
+const TOP_BAR_HEIGHT: f32 = theme.ui.HEADER_H;
 const WORKSPACE_HEADER_ICON_CONTROL_CSS: f32 = 30.0;
 const WORKSPACE_HEADER_CHEVRON_CONTROL_CSS: f32 = 22.0;
 const WORKSPACE_HEADER_CONTROL_GAP_CSS: f32 = 6.0;
@@ -711,7 +711,8 @@ pub fn renderWorkspaceAtWithTranscriptLayoutWidth(state: *app_state.AppState, re
 }
 
 pub fn paneHeaderHeight(rect: palette.Rect) f32 {
-    return theme.clampf(rect.h * 0.098, theme.scaledUi(38.0), theme.scaledUi(TOP_BAR_HEIGHT));
+    _ = rect;
+    return @round(theme.scaledUi(TOP_BAR_HEIGHT));
 }
 
 pub fn renderWorkspaceAtForPane(state: *app_state.AppState, rect: palette.Rect, pane_id: ?app_state.WorkspacePaneId) void {
@@ -804,8 +805,8 @@ pub fn renderWorkspaceAtForPaneWithReserveAndTranscriptLayoutWidth(
         return;
     }
 
-    // ~30% shorter than the original (0.14 / 54 / 82) clamp: scale each bound by 0.7.
-    const header_height = theme.clampf(rect.h * 0.098, theme.scaledUi(38.0), theme.scaledUi(TOP_BAR_HEIGHT));
+    // Unified header baseline shared with the right side panel and file viewer.
+    const header_height = @round(theme.scaledUi(TOP_BAR_HEIGHT));
     // A3: the prompt box hugs its content: an empty composer shows
     // COMPOSER_EMPTY_LINES lines and grows line by line up to the old fixed
     // size (32% of the pane, clamped), after which the text scrolls inside it.
@@ -4053,9 +4054,10 @@ fn renderHeader(state: *app_state.AppState, rect: palette.Rect, right_reserve: f
             .h = rect.h,
         }, paletteColor(theme.accent()));
     }
-    queueRect(state, .{ .x = rect.x, .y = rect.y + rect.h - 1.0, .w = rect.w, .h = 1.0 }, paletteColor(if (subagent) theme.accent() else theme.borderMuted()));
+    const header_stroke = theme.ui.hairlineWidth();
+    queueRect(state, .{ .x = rect.x, .y = @round(rect.y + rect.h) - header_stroke, .w = rect.w, .h = header_stroke }, paletteColor(if (subagent) theme.accent() else theme.ui.dividerColor()));
 
-    const padding_x = theme.scaledUi(28.0);
+    const padding_x = theme.scaledUi(24.0);
     // Older daemons and clients store the placeholder as "New Chat"; show it
     // in sentence case like the rest of the UI.
     const title_src: []const u8 = if (thread.committed and thread.title.len > 0 and !std.mem.eql(u8, thread.title, "New Chat"))
@@ -4063,10 +4065,10 @@ fn renderHeader(state: *app_state.AppState, rect: palette.Rect, right_reserve: f
     else
         "New chat";
 
-    const button_h = theme.scaledUi(30.0);
+    const button_h = theme.scaledUi(theme.ui.CONTROL_MD);
     const button_gap = theme.scaledUi(WORKSPACE_HEADER_CONTROL_GAP_CSS);
-    const title_gap = theme.scaledUi(16.0);
-    const title_font = theme.scaledUi(18.0);
+    const title_gap = theme.scaledUi(theme.ui.SPACE_LG);
+    const title_font = theme.scaledUi(theme.ui.FONT_TITLE);
 
     const open_folder = state.defaultOpenShowsFolderIcon();
     const open_tex = state.defaultOpenIconTexture();
@@ -4248,18 +4250,19 @@ fn renderHeader(state: *app_state.AppState, rect: palette.Rect, right_reserve: f
 
     if (git_main_rect.w > 0.0) {
         const busy = git_view.busy_label != null or git_view.menu.busy;
-        const whole: palette.Rect = .{ .x = git_main_rect.x, .y = git_main_rect.y, .w = git_main_rect.w + git_chevron_rect.w, .h = git_h };
-        const radius = theme.scaledUi(7.0);
+        const whole = theme.ui.snapEdges(palette.Rect{ .x = git_main_rect.x, .y = git_main_rect.y, .w = git_main_rect.w + git_chevron_rect.w, .h = git_h });
+        const radius = theme.scaledUi(theme.ui.RADIUS_SM);
+        const stroke = theme.ui.hairlineWidth();
         const main_hover = mouse_ok and !busy and rectContains(git_main_rect, mx, my);
         const chevron_hover_git = mouse_ok and rectContains(git_chevron_rect, mx, my);
-        queueRounded(state, whole, paletteColor(theme.mix(theme.background(), theme.COLOR_WHITE, 0.07)), radius);
+        const any_hover = main_hover or chevron_hover_git or (git_menu_open and paneIdEqual(git_menu_pane_id, pane_id));
+        queuePanel(state, whole, paletteColor(theme.ui.surfaceControl()), paletteColor(if (any_hover) theme.ui.borderControlHover() else theme.ui.borderControl()), radius, stroke);
         // Hover fills the hovered half only: the same rounded shape clipped.
-        if (main_hover) queueRoundedClipped(state, whole, paletteColor(theme.mix(theme.background(), theme.COLOR_WHITE, 0.13)), radius, git_main_rect);
+        if (main_hover) queueRoundedClipped(state, whole, paletteColor(theme.ui.surfaceControlHover()), radius, git_main_rect);
         if (chevron_hover_git or (git_menu_open and paneIdEqual(git_menu_pane_id, pane_id))) {
-            queueRoundedClipped(state, whole, paletteColor(theme.mix(theme.background(), theme.COLOR_WHITE, 0.13)), radius, git_chevron_rect);
+            queueRoundedClipped(state, whole, paletteColor(theme.ui.surfaceControlHover()), radius, git_chevron_rect);
         }
-        queueBorder(state, whole, paletteColor(theme.withAlpha(theme.COLOR_WHITE, 28)), radius, theme.scaledUi(1.0));
-        queueRect(state, .{ .x = git_chevron_rect.x, .y = whole.y + theme.scaledUi(6.0), .w = theme.scaledUi(1.0), .h = git_h - theme.scaledUi(12.0) }, paletteColor(theme.withAlpha(theme.COLOR_WHITE, 28)));
+        queueRect(state, .{ .x = @round(git_chevron_rect.x), .y = whole.y + theme.scaledUi(6.0), .w = stroke, .h = git_h - theme.scaledUi(12.0) }, paletteColor(theme.ui.borderControl()));
 
         var gx = git_main_rect.x + git_pad_x;
         if (git_view.busy_label != null) {
@@ -4319,8 +4322,8 @@ fn renderHeader(state: *app_state.AppState, rect: palette.Rect, right_reserve: f
     if (issue_badge_rect.w > 0.0) {
         const hover = mouse_ok and rectContains(issue_badge_rect, mx, my);
         const menu_here = issue_menu_open and paneIdEqual(issue_menu_pane_id, pane_id);
-        const fill = theme.mix(theme.background(), theme.COLOR_WHITE, if (hover or menu_here) 0.13 else 0.07);
-        queuePanel(state, issue_badge_rect, paletteColor(fill), paletteColor(theme.mix(theme.background(), theme.COLOR_WHITE, 0.16)), theme.scaledUi(7.0), @max(@round(theme.scaledUi(1.0)), 1.0));
+        const active_hover = hover or menu_here;
+        queuePanel(state, issue_badge_rect, paletteColor(if (active_hover) theme.ui.surfaceControlHover() else theme.ui.surfaceControl()), paletteColor(if (active_hover) theme.ui.borderControlHover() else theme.ui.borderControl()), theme.scaledUi(theme.ui.RADIUS_SM), theme.ui.hairlineWidth());
         const icon_size = theme.scaledUi(13.0);
         queueIconText(state, .{ .x = issue_badge_rect.x + theme.scaledUi(9.0), .y = issue_badge_rect.y + (issue_badge_rect.h - icon_size) * 0.5, .w = icon_size, .h = icon_size }, NF_COD_ISSUES, paletteColor(theme.accent()), icon_size, rect);
         const label_x = issue_badge_rect.x + theme.scaledUi(9.0) + icon_size + theme.scaledUi(6.0);
@@ -12276,14 +12279,14 @@ fn syncAgentsWaitingPlaceholder(state: *app_state.AppState) void {
 
 /// Renders the unfocused split-pane prompt preview without touching the shared live composer widget.
 fn renderInactiveComposer(state: *app_state.AppState, rect: palette.Rect) void {
-    const radius = theme.scaledUi(13.0);
+    const radius = theme.scaledUi(theme.ui.RADIUS_LG);
     queuePanel(
         state,
-        rect,
-        paletteColor(theme.withAlpha(theme.COLOR_PANEL_ALT, 248)),
-        paletteColor(theme.COLOR_PANEL_MUTED),
+        theme.ui.snapEdges(rect),
+        paletteColor(theme.withAlpha(theme.ui.surfaceElevated(), 248)),
+        paletteColor(theme.ui.borderSubtle()),
         radius,
-        @max(theme.scaledUi(1.0), 1.0),
+        theme.ui.hairlineWidth(),
     );
 
     const draft = state.currentDraft();

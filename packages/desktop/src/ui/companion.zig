@@ -1926,7 +1926,7 @@ fn renderHeader(state: *runtime.AppState, geometry: Geometry) void {
     const s = companionScale();
     const chrome = theme.companionChrome();
     const header = geometry.header;
-    if (header.w < 160.0 * s or header.h < 50.0 * s) return;
+    if (header.w < 160.0 * s or header.h < 40.0 * s) return;
     const identity = &state.companion_controller.identity;
     const appearance = activeAppearance(state);
     drawAvatar(state, avatarInSlot(geometry.avatar, appearance.look), characterVisual(state), appearance);
@@ -1947,8 +1947,8 @@ fn renderHeader(state: *runtime.AppState, geometry: Geometry) void {
     renderHeaderIconButton(state, geometry.expand_button, if (state.companion_controller.expanded) NF_MD_ARROW_COLLAPSE else NF_MD_ARROW_EXPAND);
     renderLiveButton(state, geometry.live_button);
     renderHeaderIconButton(state, geometry.close_button, NF_COD_CHROME_MINIMIZE);
-    const divider_inset = snappedStroke(1.0 * s);
-    queueRect(state, .{ .x = header.x + divider_inset, .y = header.y + header.h - 1.0 * s, .w = @max(header.w - divider_inset * 2.0, 0.0), .h = 1.0 * s }, color(hairline()));
+    const header_stroke = theme.ui.hairlineWidth();
+    queueRect(state, .{ .x = header.x, .y = @round(header.y + header.h) - header_stroke, .w = header.w, .h = header_stroke }, color(theme.ui.dividerColor()));
 }
 
 /// Codicon chevron-down from the icon font; the UI text face has no
@@ -2007,7 +2007,7 @@ fn renderHeaderIconButton(state: *runtime.AppState, rect: palette.Rect, glyph: [
     if (rect.w <= 0.0 or rect.h <= 0.0) return;
     const s = companionScale();
     const hovered = headerButtonHovered(state, rect);
-    queuePanel(state, rect, color(headerButtonFill(hovered)), color(hairline()), 7.0 * s, 1.0 * s);
+    queuePanel(state, rect, color(headerButtonFill(hovered)), color(hairline()), theme.ui.RADIUS_SM * s, theme.ui.hairlineWidth());
     const icon = 15.0 * s;
     queueIcon(state, .{ .x = rect.x + (rect.w - icon) * 0.5, .y = rect.y + (rect.h - icon) * 0.5, .w = icon, .h = icon }, glyph, color(headerGlyphColor(hovered)), rect);
 }
@@ -2032,7 +2032,7 @@ fn renderHeaderButton(state: *runtime.AppState, rect: palette.Rect, glyph: []con
     if (rect.w <= 0.0 or rect.h <= 0.0) return;
     const s = companionScale();
     const hovered = headerButtonHovered(state, rect);
-    queuePanel(state, rect, color(headerButtonFill(hovered)), color(hairline()), 7.0 * s, 1.0 * s);
+    queuePanel(state, rect, color(headerButtonFill(hovered)), color(hairline()), theme.ui.RADIUS_SM * s, theme.ui.hairlineWidth());
     queueCenteredText(state, rect, glyph, color(headerGlyphColor(hovered)), 14.0 * s, .ui_bold, rect);
 }
 
@@ -3783,7 +3783,7 @@ fn mainViewGeometry(state: *runtime.AppState) ?Geometry {
         const text_x = avatar.x + avatar.w + 10.0 * s;
         const row_w = @max(more_button.x - 8.0 * s - text_x, 0.0);
         const name_w = @min(text_measure.textWidth(.ui_bold, 16.0 * s, companion.identity.name.slice()) + 22.0 * s, row_w);
-        name_button = .{ .x = text_x - 4.0 * s, .y = header.y + 6.0 * s, .w = name_w + 4.0 * s, .h = 24.0 * s };
+        name_button = .{ .x = text_x - 4.0 * s, .y = header.y + 4.0 * s, .w = name_w + 4.0 * s, .h = 22.0 * s };
     }
     const rail: palette.Rect = if (has_inspector) area else empty;
     const tab_body: palette.Rect = if (has_inspector) .{
@@ -4373,8 +4373,8 @@ fn renderFullHeader(state: *runtime.AppState, geometry: Geometry) void {
     renderHeaderIconButton(state, geometry.expand_button, NF_MD_ARROW_COLLAPSE);
     renderLiveButton(state, geometry.live_button);
     renderHeaderIconButton(state, geometry.close_button, NF_COD_CHROME_MINIMIZE);
-    const divider_inset = snappedStroke(1.0 * s);
-    queueRect(state, .{ .x = header.x + divider_inset, .y = header.y + header.h - 1.0 * s, .w = @max(header.w - divider_inset * 2.0, 0.0), .h = 1.0 * s }, color(hairline()));
+    const header_stroke = theme.ui.hairlineWidth();
+    queueRect(state, .{ .x = header.x, .y = @round(header.y + header.h) - header_stroke, .w = header.w, .h = header_stroke }, color(theme.ui.dividerColor()));
 }
 
 fn renderHeaderPill(state: *runtime.AppState, rect: palette.Rect, label: []const u8, open: bool) void {
@@ -8413,7 +8413,7 @@ test "full view header: only ⋯ by default, scope and brain in its menu, scope 
     try std.testing.expectEqual(controller.HitAction.full_more, state.companion_controller.hitAt(geometry.more_button.x + 4.0, geometry.more_button.y + 4.0).?);
     render(&state, 2000.0, 900.0);
     try std.testing.expect(batchHasText(&state.palette_overlay_batch, "★ lead"));
-    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Cubby look"));
+    try std.testing.expect(batchHasText(&state.palette_overlay_batch, "Idle"));
     try std.testing.expect(!batchHasText(&state.palette_overlay_batch, "↔ All workspaces ▾"));
 
     state.companion_controller.openMenu(.more);

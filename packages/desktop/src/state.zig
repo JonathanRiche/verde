@@ -2629,9 +2629,9 @@ fn paletteColor(color: [4]f32) palette.Color {
 
 fn paletteComposerStyle() PaletteComposerPrompt.Style {
     return .{
-        .background_color = paletteColor(theme.withAlpha(theme.COLOR_PANEL_ALT, 248)),
-        .border_color = paletteColor(theme.COLOR_PANEL_MUTED),
-        .focus_border_color = paletteColor(theme.COLOR_GREEN),
+        .background_color = paletteColor(theme.withAlpha(theme.ui.surfaceElevated(), 248)),
+        .border_color = paletteColor(theme.ui.borderSubtle()),
+        .focus_border_color = paletteColor(theme.ui.borderFocus()),
         .focus_border_width = 1.5,
         .control_background_color = paletteColor(theme.withAlpha(theme.COLOR_PANEL_MUTED, 86)),
         .control_hover_color = paletteColor(theme.withAlpha(theme.raise(theme.COLOR_PANEL_ALT, 0.08), 210)),
@@ -2667,8 +2667,8 @@ fn companionComposerStyle() CompanionComposerPrompt.Style {
         // The idle frame is a 1 px ring; in the bright companion border colour
         // its anti-aliased corners read as jagged. Use the chat composer's
         // low-contrast panel border so both idle frames look the same.
-        .border_color = paletteColor(theme.COLOR_PANEL_MUTED),
-        .focus_border_color = paletteColor(chrome.accent),
+        .border_color = paletteColor(theme.ui.borderSubtle()),
+        .focus_border_color = paletteColor(theme.ui.borderFocus()),
         .focus_border_width = @max(@round(COMPANION_COMPOSER_FOCUS_BORDER_WIDTH * scale), 1.0) / scale,
         // The model pill is the companion's only model control: a filled
         // chip like the chat composer's, not bare text.
@@ -2743,7 +2743,7 @@ pub const PaletteComposerPrompt = palette.composerPrompt(.{
     // Toolbar labels measure with real shaped advances (paletteCachedGlyphAdvance),
     // so this only needs to cover renderer rounding, not font-substitution error.
     .pill_label_width_fudge = 3.0,
-    .corner_radius = 18.0,
+    .corner_radius = theme.ui.RADIUS_LG,
     .border_width = 1.0,
     // These comptime values are only the pre-first-frame fallback. The
     // component receives the active palette through `setStyle` every frame.
@@ -2810,7 +2810,7 @@ pub const CompanionComposerPrompt = palette.composerPrompt(.{
     .pill_chevron_gap = 6.0,
     .model_min_width = 126.0,
     .model_max_width = 220.0,
-    .corner_radius = 18.0,
+    .corner_radius = theme.ui.RADIUS_LG,
     .border_width = 1.0,
     .background_color = paletteColor(theme.companionChromeFor(theme.default_colors).surface),
     .border_color = paletteColor(theme.companionChromeFor(theme.default_colors).border),

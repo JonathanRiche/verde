@@ -604,8 +604,8 @@ fn renderCrew(state: *runtime.AppState, extra: Extra, rect: palette.Rect, clip: 
     companion_chat_bits.registerHit(.{ .rect = rect, .kind = .crew, .index = extra.ref, .live = live, .clip = clip });
     if (!visible) return;
     const hovered = contains(intersect(rect, clip), state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y);
-    const fill = theme.mix(theme.background(), theme.COLOR_WHITE, if (hovered) 0.08 else 0.05);
-    panelClipped(state, rect, fill, theme.mix(theme.background(), theme.accent(), 0.25), rect.h * 0.3, clip);
+    const fill = if (hovered) theme.ui.surfaceControlHover() else theme.ui.surfaceControl();
+    panelClipped(state, rect, fill, if (hovered) theme.ui.borderControlHover() else theme.ui.borderSubtle(), theme.scaledUi(theme.ui.RADIUS_MD), clip);
     const avatar = theme.scaledUi(22.0);
     companion_ui.drawChipAvatar(state, state.companion_roster.entries[companionIndex(state)].appearance(), .{ .x = rect.x + theme.scaledUi(9.0), .y = rect.y + (rect.h - avatar) * 0.5, .w = avatar, .h = avatar }, clip);
     var x = rect.x + theme.scaledUi(9.0) + avatar + theme.scaledUi(8.0);
@@ -701,7 +701,7 @@ fn renderApproval(state: *runtime.AppState, extra: Extra, extra_index: usize, re
         bx += bw + theme.scaledUi(8.0);
     }
     if (!visible) return;
-    panelClipped(state, rect, theme.mix(theme.background(), theme.COLOR_WHITE, 0.04), theme.mix(theme.background(), theme.warning(), 0.5), theme.scaledUi(10.0), clip);
+    panelClipped(state, rect, theme.ui.surfaceElevated(), theme.mix(theme.ui.dividerColor(), theme.warning(), 0.55), theme.scaledUi(theme.ui.RADIUS_MD), clip);
     const arena = state.palette_frame_text_arena.allocator();
     const title_font = theme.scaledUi(12.5);
     const body_font = theme.scaledUi(14.0);
@@ -721,7 +721,7 @@ fn renderApproval(state: *runtime.AppState, extra: Extra, extra_index: usize, re
         const base = theme.mix(theme.background(), theme.COLOR_WHITE, 0.08);
         const fill = if (primary) theme.mix(base, theme.accent(), if (hovered) 0.75 else 0.6) else theme.mix(base, theme.COLOR_WHITE, if (hovered) 0.08 else 0.0);
         const border = if (action.kind == .deny) theme.mix(theme.background(), theme.danger(), 0.6) else theme.mix(theme.background(), theme.COLOR_WHITE, 0.18);
-        panelClipped(state, button_rect, fill, border, theme.scaledUi(7.0), clip);
+        panelClipped(state, button_rect, fill, border, theme.scaledUi(theme.ui.RADIUS_SM), clip);
         const font = theme.scaledUi(13.0);
         const w = textWidth(font, action.label);
         label(state, .{ .x = button_rect.x + (button_rect.w - w) * 0.5, .y = button_rect.y + (button_rect.h - font * 1.4) * 0.5, .w = w + 1.0, .h = font * 1.4 }, action.label, if (action.kind == .deny) theme.danger() else theme.COLOR_WHITE, font, clip);

@@ -17,9 +17,9 @@ const theme = @import("theme.zig");
 pub const ROW_HEIGHT_UI: f32 = 32.0;
 pub const PAD_UI: f32 = 6.0;
 pub const SEPARATOR_HEIGHT_UI: f32 = 9.0;
-pub const FONT_SIZE_UI: f32 = 13.0;
-pub const RADIUS_UI: f32 = 9.0;
-pub const ROW_RADIUS_UI: f32 = 6.0;
+pub const FONT_SIZE_UI: f32 = theme.ui.FONT_BODY;
+pub const RADIUS_UI: f32 = theme.ui.RADIUS_MD;
+pub const ROW_RADIUS_UI: f32 = theme.ui.RADIUS_SM;
 pub const LABEL_INSET_UI: f32 = 10.0;
 /// Room reserved at a row's leading edge for a check mark.
 pub const CHECK_SLOT_UI: f32 = 22.0;

@@ -145,9 +145,10 @@ pub fn renderStrip(state: *runtime.AppState, rect: palette.Rect, live: bool) voi
         for (hits[first_hit..hit_count]) |*hit| hit.live = live;
         if (live) drawFocusRing(state, hits[first_hit..hit_count]);
     }
-    const fill = theme.mix(theme.background(), theme.COLOR_WHITE, 0.03);
+    const fill = theme.mix(theme.ui.surfaceCanvas(), theme.COLOR_WHITE, 0.03);
     queueRect(state, rect, color(fill));
-    queueRect(state, .{ .x = rect.x, .y = rect.y + rect.h - 1.0, .w = rect.w, .h = 1.0 }, color(theme.borderMuted()));
+    const stroke = theme.ui.hairlineWidth();
+    queueRect(state, .{ .x = rect.x, .y = @round(rect.y + rect.h) - stroke, .w = rect.w, .h = stroke }, color(theme.ui.dividerColor()));
 
     const font = theme.scaledUi(12.5);
     const chip_h = theme.scaledUi(CHIP_H_CSS);
@@ -334,14 +335,14 @@ fn drawFocusRing(state: *runtime.AppState, drawn: []const Hit) void {
     const focus = keyboard_focus orelse return;
     for (drawn) |hit| {
         if (hit.kind != focus.kind or hit.index != focus.index) continue;
-        const ring_w = @max(1.0, @round(theme.scaledUi(2.0)));
-        const gap = @max(@round(theme.scaledUi(2.0)), ring_w);
-        const ring = snap(.{ .x = hit.rect.x - gap, .y = hit.rect.y - gap, .w = hit.rect.w + gap * 2.0, .h = hit.rect.h + gap * 2.0 });
-        const radius = if (hit.clip == null) ring.h * 0.5 else theme.scaledUi(7.0) + gap;
+        const ring_w = theme.ui.focusRingWidth();
+        const gap = theme.ui.focusRingGap();
+        const ring = theme.ui.focusRingRect(hit.rect, gap);
+        const radius = if (hit.clip == null) ring.h * 0.5 else theme.scaledUi(theme.ui.RADIUS_SM) + gap;
         if (hit.clip) |clip| {
-            state.palette_overlay_batch.rectBorderClipped(state.allocator, ring, color(theme.accent()), radius, ring_w, clip) catch {};
+            state.palette_overlay_batch.rectBorderClipped(state.allocator, ring, color(theme.ui.focusRingColor()), radius, ring_w, clip) catch {};
         } else {
-            state.palette_overlay_batch.rectBorder(state.allocator, ring, color(theme.accent()), radius, ring_w) catch {};
+            state.palette_overlay_batch.rectBorder(state.allocator, ring, color(theme.ui.focusRingColor()), radius, ring_w) catch {};
         }
         return;
     }

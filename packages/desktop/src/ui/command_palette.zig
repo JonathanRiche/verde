@@ -637,9 +637,15 @@ pub fn render(state: *runtime.AppState, width: f32, height: f32) void {
     // background keeps a subtle elevation while guaranteeing the text tokens land
     // on a dark surface, matching the contrast the rest of the UI gets on PANEL.
     // The scrim is a touch heavier (0.55) so background content reads as dimmed.
-    queueRect(state, .{ .x = 0.0, .y = 0.0, .w = width, .h = height }, paletteColor(theme.scrim(0.55)));
-    queueRoundedRect(state, modal_rect, paletteColor(theme.raise(theme.background(), 0.04)), theme.scaledUi(16.0));
-    queueBorder(state, modal_rect, paletteColor(theme.COLOR_PANEL_MUTED), theme.scaledUi(16.0), theme.scaledUi(1.0));
+    queueRect(state, .{ .x = 0.0, .y = 0.0, .w = width, .h = height }, paletteColor(theme.scrim(theme.ui.SCRIM_ALPHA)));
+    state.palette_overlay_batch.panel(
+        state.allocator,
+        theme.ui.snapEdges(modal_rect),
+        paletteColor(theme.ui.surfaceChrome()),
+        paletteColor(theme.ui.borderSubtle()),
+        theme.scaledUi(theme.ui.RADIUS_LG),
+        theme.ui.hairlineWidth(),
+    ) catch {};
 
     renderSearchField(state);
     renderScopeLine(state);
@@ -2095,16 +2101,21 @@ pub fn searchTextInset() f32 {
     return @max(theme.scaledUi(12.0), theme.scaledUi(SEARCH_FIELD_RADIUS_UI));
 }
 
-const SEARCH_FIELD_RADIUS_UI: f32 = 7.0;
+const SEARCH_FIELD_RADIUS_UI: f32 = theme.ui.RADIUS_SM;
 
 fn renderSearchField(state: *runtime.AppState) void {
     const focused = state.palette_modal_text_focus == .command_palette;
     const value = state.commandPaletteQuery();
-    const border = if (focused) theme.COLOR_GREEN else theme.COLOR_PANEL_MUTED;
-    // Recessed field: darker than the (opaque) panel so it reads as an input,
-    // matching the sidebar's selected-workspace card treatment.
-    queueRoundedRect(state, input_rect, paletteColor(theme.background()), theme.scaledUi(SEARCH_FIELD_RADIUS_UI));
-    queueBorder(state, input_rect, paletteColor(border), theme.scaledUi(SEARCH_FIELD_RADIUS_UI), theme.scaledUi(1.0));
+    const border = if (focused) theme.ui.borderFocus() else theme.ui.borderSubtle();
+    // Single crisp panel command matching Files filter, Sidebar search, and modal inputs.
+    state.palette_overlay_batch.panel(
+        state.allocator,
+        theme.ui.snapEdges(input_rect),
+        paletteColor(theme.ui.surfaceInput()),
+        paletteColor(border),
+        theme.scaledUi(SEARCH_FIELD_RADIUS_UI),
+        theme.ui.hairlineWidth(),
+    ) catch {};
 
     const font_size = theme.scaledUi(14.0);
     const line_height = font_size * 1.25;
@@ -2489,9 +2500,15 @@ fn renderClosedWorkspaceRow(state: *runtime.AppState, row_index: usize, archived
 fn renderSwitcher(state: *runtime.AppState, width: f32, height: f32) void {
     // Light scrim: the popover is a dropdown, not a modal takeover.
     queueRect(state, .{ .x = 0.0, .y = 0.0, .w = width, .h = height }, paletteColor(theme.scrim(0.12)));
-    const radius = theme.scaledUi(10.0);
-    queueRoundedRect(state, modal_rect, paletteColor(theme.raise(theme.background(), 0.06)), radius);
-    queueBorder(state, modal_rect, paletteColor(theme.COLOR_PANEL_MUTED), radius, theme.scaledUi(1.0));
+    const radius = theme.scaledUi(theme.ui.RADIUS_MD);
+    state.palette_overlay_batch.panel(
+        state.allocator,
+        theme.ui.snapEdges(modal_rect),
+        paletteColor(theme.ui.surfaceElevated()),
+        paletteColor(theme.ui.borderSubtle()),
+        radius,
+        theme.ui.hairlineWidth(),
+    ) catch {};
     renderSearchField(state);
 
     if (result_count == 0) {
@@ -3191,8 +3208,8 @@ fn issueRepoLabel(buf: []u8, picker: *const issue_controller.Picker) []const u8 
 fn renderIssuePicker(state: *runtime.AppState, width: f32, height: f32) void {
     settings_text.beginFrame(width, height);
     issue_text_used = true;
-    queueRect(state, .{ .x = 0.0, .y = 0.0, .w = width, .h = height }, paletteColor(theme.scrim(0.55)));
-    queuePanel(state, modal_rect, paletteColor(theme.raise(theme.background(), 0.04)), paletteColor(theme.COLOR_PANEL_MUTED), theme.scaledUi(16.0));
+    queueRect(state, .{ .x = 0.0, .y = 0.0, .w = width, .h = height }, paletteColor(theme.scrim(theme.ui.SCRIM_ALPHA)));
+    queuePanel(state, modal_rect, paletteColor(theme.ui.surfaceChrome()), paletteColor(theme.ui.borderSubtle()), theme.scaledUi(theme.ui.RADIUS_LG));
     renderSearchField(state);
     renderIssueControls(state);
     renderIssueStatus(state);

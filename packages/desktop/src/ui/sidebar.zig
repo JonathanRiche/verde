@@ -73,8 +73,8 @@ const SIDEBAR_FOOTER_RESERVE_CSS: f32 = 56.0;
 const SIDEBAR_ACTIVE_MAX_ROWS: usize = 10;
 /// Caption band above ACTIVE rows, including the gap under the label.
 const SIDEBAR_ACTIVE_LABEL_H_CSS: f32 = 20.0;
-/// Section captions ("Active", "Open"): sentence case, one size for both.
-const SIDEBAR_SECTION_LABEL_FONT_CSS: f32 = 12.0;
+/// Section captions ("Active", "Companions", "Open"): sentence case, shared meta tier.
+const SIDEBAR_SECTION_LABEL_FONT_CSS: f32 = theme.ui.FONT_META;
 /// Hairline divider plus trailing gap that separates ACTIVE from the tree.
 const SIDEBAR_ACTIVE_TRAILING_H_CSS: f32 = 12.0;
 /// Keep at least this much of the workspace tree visible under a tall ACTIVE
@@ -351,13 +351,14 @@ pub fn renderPalette(state: *runtime.AppState, rect: palette.Rect) void {
     // (not in the expanded pass) so a collapsed rail can never leave it stuck on.
     attention_motion_animating = false;
 
-    queuePaletteRect(state, rect, paletteColor(theme.COLOR_PANEL));
+    queuePaletteRect(state, rect, paletteColor(theme.ui.surfaceChrome()));
+    const divider_w = theme.ui.hairlineWidth();
     queuePaletteRect(state, .{
-        .x = rect.x + rect.w - theme.scaledUi(1.0),
+        .x = @round(rect.x + rect.w) - divider_w,
         .y = rect.y,
-        .w = theme.scaledUi(1.0),
+        .w = divider_w,
         .h = rect.h,
-    }, paletteColor(theme.borderMuted()));
+    }, paletteColor(theme.ui.dividerColor()));
 
     renderPaletteExpandedSidebar(state, rect);
     renderKeyboardFocusRing(state);
@@ -2170,12 +2171,12 @@ fn renderCompanionsSection(state: *runtime.AppState, rect: palette.Rect, clip: p
     const arena = state.palette_frame_text_arena.allocator();
     const caption_text = if (count >= 2)
         (if (collapsed)
-            (std.fmt.allocPrint(arena, "⌂ COMPANIONS ({d}) ›", .{count}) catch "⌂ COMPANIONS ›")
+            (std.fmt.allocPrint(arena, "⌂ Companions ({d}) ›", .{count}) catch "⌂ Companions ›")
         else
-            (std.fmt.allocPrint(arena, "⌂ COMPANIONS ({d})", .{count}) catch "⌂ COMPANIONS"))
-    else if (collapsed) "⌂ COMPANIONS ›" else "⌂ COMPANIONS";
-    if (companionsHovered(.companions_toggle, 0)) queuePaletteRoundedRect(state, caption, paletteColor(hoverFill()), theme.scaledUi(6.0));
-    queuePaletteText(state, .{ .x = caption.x + theme.scaledUi(4.0), .y = @round(caption.y + (caption_h - caption_font * 1.3) * 0.5), .w = caption.w, .h = caption_font * 1.3 }, caption_text, paletteColor(theme.COLOR_TEXT_MUTED), caption_font, clip);
+            (std.fmt.allocPrint(arena, "⌂ Companions ({d})", .{count}) catch "⌂ Companions"))
+    else if (collapsed) "⌂ Companions ›" else "⌂ Companions";
+    if (companionsHovered(.companions_toggle, 0)) queuePaletteRoundedRect(state, caption, paletteColor(hoverFill()), theme.scaledUi(theme.ui.RADIUS_SM));
+    queuePaletteText(state, .{ .x = caption.x + theme.scaledUi(4.0), .y = @round(caption.y + (caption_h - caption_font * 1.3) * 0.5), .w = caption.w, .h = caption_font * 1.3 }, caption_text, paletteColor(theme.COLOR_TEXT_SUBTLE), caption_font, clip);
     addPaletteHit(caption, .companions_toggle, 0, 0);
     offerTooltip(state, caption, if (count == 1) "Open companion" else if (collapsed) "Show companions" else "Hide companions");
     renderPaletteSidebarActionIcon(state, add, NF_COD_ADD, companionsHovered(.companions_add, 0), clip);
@@ -2536,9 +2537,17 @@ test "sidebar reveals a newly focused row past the viewport edge" {
 /// rows so it reads as part of the rail under any theme.
 fn renderPaletteSearchTrigger(state: *runtime.AppState, rect: palette.Rect) void {
     const hovered = search_trigger_hovered;
-    if (hovered) {
-        queuePaletteRoundedRect(state, snapRect(rect), paletteColor(hoverFill()), theme.scaledUi(6.0));
-    }
+    const snapped = theme.ui.snapEdges(rect);
+    const fill = if (hovered) theme.ui.surfaceControlHover() else theme.ui.surfaceInput();
+    const edge = if (hovered) theme.ui.borderControlHover() else theme.ui.borderSubtle();
+    state.palette_overlay_batch.panel(
+        state.allocator,
+        snapped,
+        paletteColor(fill),
+        paletteColor(edge),
+        theme.scaledUi(theme.ui.RADIUS_SM),
+        theme.ui.hairlineWidth(),
+    ) catch {};
     addPaletteHit(rect, .command_palette, 0, 0);
     offerTooltip(state, rect, tooltipWithShortcut(state, "Search chats and commands", keyboardBindings(state, "command_palette")));
 
@@ -2546,13 +2555,13 @@ fn renderPaletteSearchTrigger(state: *runtime.AppState, rect: palette.Rect) void
     const fg = if (hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED;
     const icon_font = theme.scaledUi(12.5);
     queuePaletteIcon(state, .{
-        .x = rect.x + theme.scaledUi(8.0),
+        .x = rect.x + theme.scaledUi(9.0),
         .y = cy - icon_font * 0.55,
         .w = icon_font,
         .h = icon_font,
-    }, NF_COD_SEARCH, icon_font, paletteColor(fg), null);
+    }, NF_COD_SEARCH, icon_font, paletteColor(if (hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_SUBTLE), null);
 
-    const label_font = theme.scaledUi(12.5);
+    const label_font = theme.scaledUi(theme.ui.FONT_META);
     queuePaletteText(state, .{
         .x = rect.x + theme.scaledUi(28.0),
         .y = @round(cy - label_font * 0.65),

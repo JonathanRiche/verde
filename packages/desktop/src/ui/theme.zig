@@ -695,7 +695,193 @@ fn syncMarkdownColors() void {
 
 pub const TRANSCRIPT_BUBBLE_PADDING_X: f32 = 18.0;
 pub const TRANSCRIPT_BUBBLE_PADDING_Y: f32 = 14.0;
-pub const TRANSCRIPT_BUBBLE_ROUNDING: f32 = 14.0;
+pub const TRANSCRIPT_BUBBLE_ROUNDING: f32 = 12.0;
+
+/// Desktop-wide visual cohesion tokens built on the active `ThemeColors` and
+/// Palette's crisp-chrome rules (whole-pixel strokes, independent edge
+/// snapping, unified header baselines, surface ladder, typography, and focus
+/// ring). Every desktop surface reads these shared tokens rather than
+/// inventing local radii, header heights, border colors, or focus styles.
+pub const ui = struct {
+    // Shared typography hierarchy (CSS px, scaled via `theme.scaledUi`).
+    pub const FONT_TITLE: f32 = 16.0;
+    pub const FONT_SECTION: f32 = 13.5;
+    pub const FONT_BODY: f32 = 13.0;
+    pub const FONT_META: f32 = 12.0;
+    pub const FONT_MICRO: f32 = 11.0;
+
+    // Shared spacing cadence (CSS px).
+    pub const SPACE_XS: f32 = 4.0;
+    pub const SPACE_SM: f32 = 8.0;
+    pub const SPACE_MD: f32 = 12.0;
+    pub const SPACE_LG: f32 = 16.0;
+    pub const SPACE_XL: f32 = 24.0;
+
+    // Three-rung corner radius ladder (CSS px).
+    /// Controls, buttons, tabs, inputs, chips, and list/menu rows.
+    pub const RADIUS_SM: f32 = 6.0;
+    /// Floating bars, popovers, context menus, tooltips, inline sheets, toasts.
+    pub const RADIUS_MD: f32 = 8.0;
+    /// Modals, dialogs, settings cards, command palette, composer, transcript cards.
+    pub const RADIUS_LG: f32 = 12.0;
+
+    // Shared structural bar & control heights (CSS px).
+    /// Compact horizontal workspace tab strip.
+    pub const STRIP_H: f32 = 34.0;
+    /// Unified primary header height shared across chat panes, companion
+    /// header, right inspector, and file viewer so horizontal hairlines meet
+    /// on one continuous baseline across columns while fitting two-line
+    /// companion titles cleanly.
+    pub const HEADER_H: f32 = 48.0;
+    /// Secondary inspector toolbar row (Files filter, Changes header).
+    pub const SUBHEADER_H: f32 = 38.0;
+    /// Compact scope strip (e.g. companion workspace-scoped inspector bar).
+    pub const SCOPE_BAR_H: f32 = 28.0;
+
+    // Three-rung interactive control heights (CSS px).
+    pub const CONTROL_SM: f32 = 26.0;
+    pub const CONTROL_MD: f32 = 30.0;
+    pub const CONTROL_LG: f32 = 34.0;
+
+    /// Unified backdrop scrim opacity for modal dialogs and overlays.
+    pub const SCRIM_ALPHA: f32 = 0.56;
+
+    /// Whole-pixel hairline width per Palette crisp-chrome rules.
+    pub fn hairlineWidth() f32 {
+        return @max(@round(scaledUi(1.0)), 1.0);
+    }
+
+    /// Whole-pixel keyboard focus ring stroke width.
+    pub fn focusRingWidth() f32 {
+        return @max(@round(scaledUi(2.0)), 2.0);
+    }
+
+    /// Concentric outward gap for detached keyboard focus rings.
+    pub fn focusRingGap() f32 {
+        return @max(@round(scaledUi(3.0)), 2.0);
+    }
+
+    /// Independent edge snapping (`round(x)`, `round(x + w) - round(x)`).
+    pub fn snapEdges(rect: anytype) @TypeOf(rect) {
+        const x = @round(rect.x);
+        const y = @round(rect.y);
+        return .{
+            .x = x,
+            .y = y,
+            .w = @max(@round(rect.x + rect.w) - x, 0.0),
+            .h = @max(@round(rect.y + rect.h) - y, 0.0),
+        };
+    }
+
+    /// Snapped outer ring rect expanded by `gap` on all sides.
+    pub fn focusRingRect(rect: anytype, gap: f32) @TypeOf(rect) {
+        const left = @round(rect.x - gap);
+        const top = @round(rect.y - gap);
+        return .{
+            .x = left,
+            .y = top,
+            .w = @max(@round(rect.x + rect.w + gap) - left, 0.0),
+            .h = @max(@round(rect.y + rect.h + gap) - top, 0.0),
+        };
+    }
+
+    // ---- shared surface ladder ------------------------------------------------
+
+    /// Main reading canvas (transcript, empty states).
+    pub fn surfaceCanvas() [4]f32 {
+        return background();
+    }
+
+    /// Structural chrome backing (sidebar, right inspector, settings drawer, modals).
+    pub fn surfaceChrome() [4]f32 {
+        return COLOR_PANEL;
+    }
+
+    /// Elevated floating/card surface (cards, menus, popovers, command palette).
+    pub fn surfaceElevated() [4]f32 {
+        return COLOR_PANEL_ALT;
+    }
+
+    /// Sunken text-input well (filter boxes, search fields, modal text inputs).
+    pub fn surfaceInput() [4]f32 {
+        return if (isLightPalette()) COLOR_PANEL_ALT else sink(COLOR_PANEL_ALT, 0.04);
+    }
+
+    /// Neutral interactive button/chip fill at rest.
+    pub fn surfaceControl() [4]f32 {
+        return if (isLightPalette()) raise(COLOR_PANEL, 0.05) else mix(background(), COLOR_WHITE, 0.08);
+    }
+
+    /// Neutral interactive button/chip fill on hover.
+    pub fn surfaceControlHover() [4]f32 {
+        return if (isLightPalette()) raise(COLOR_PANEL, 0.10) else mix(background(), COLOR_WHITE, 0.14);
+    }
+
+    /// Quiet hover wash for list rows, tabs, and icon buttons on chrome surfaces.
+    pub fn surfaceRowHover() [4]f32 {
+        return raise(COLOR_PANEL, 0.06);
+    }
+
+    /// Calm selected tab/row tint matching the settings nav and inspector tabs.
+    pub fn surfaceSelected() [4]f32 {
+        return wash(accent(), 44);
+    }
+
+    // ---- shared dividers, borders, and focus states ---------------------------
+
+    /// Quiet neutral structural hairline between panes, headers, and footers.
+    pub fn dividerColor() [4]f32 {
+        return borderMuted();
+    }
+
+    /// Subtle border for cards, modals, and resting inputs.
+    pub fn borderSubtle() [4]f32 {
+        return borderMuted();
+    }
+
+    /// Resting border for secondary buttons, dropdowns, and chips.
+    pub fn borderControl() [4]f32 {
+        return mix(borderMuted(), COLOR_TEXT_SUBTLE, 0.25);
+    }
+
+    /// Hover border for secondary buttons, dropdowns, and chips.
+    pub fn borderControlHover() [4]f32 {
+        return mix(borderMuted(), COLOR_TEXT_MUTED, 0.45);
+    }
+
+    /// Refined accent border for selected tabs and active pills.
+    pub fn borderSelected() [4]f32 {
+        return mix(borderMuted(), accent(), 0.55);
+    }
+
+    /// Refined accent border for focused text inputs and the active composer.
+    pub fn borderFocus() [4]f32 {
+        return mix(borderMuted(), accent(), 0.78);
+    }
+
+    /// Unified keyboard focus ring stroke color.
+    pub fn focusRingColor() [4]f32 {
+        return withAlpha(accent(), if (isLightPalette()) 235 else 225);
+    }
+
+    pub fn primaryButtonFill(hovered: bool) [4]f32 {
+        return if (hovered) raise(accent(), 0.06) else accent();
+    }
+
+    pub fn primaryButtonBorder(hovered: bool) [4]f32 {
+        return mix(accent(), foregroundOn(accent()), if (hovered) 0.22 else 0.12);
+    }
+
+    pub fn primaryButtonText() [4]f32 {
+        const fill = accent();
+        const base = foregroundOn(fill);
+        const pole: [4]f32 = if (contrastRatio(.{ 1.0, 1.0, 1.0, 1.0 }, fill) >= contrastRatio(.{ 0.0, 0.0, 0.0, 1.0 }, fill))
+            .{ 1.0, 1.0, 1.0, 1.0 }
+        else
+            .{ 0.0, 0.0, 0.0, 1.0 };
+        return ensureContrast(base, fill, pole, 4.5);
+    }
+};
 
 /// Markdown rendering palette. Grouped here so a future light theme can swap
 /// the whole table in one place. All values are RGBA [4]f32 in 0..1 space.
@@ -1490,4 +1676,39 @@ test "running status never shares success's hue" {
     all_green.warning = comptime hexColor("#4FD18B");
     const info_hue = hueDegrees(statusRunningFor(all_green)).?;
     try std.testing.expect(@abs(info_hue - STATUS_INFO_HUE) < 2.0);
+}
+
+test "shared ui design tokens enforce crisp whole-pixel strokes and readable states across themes" {
+    const saved = current_colors;
+    const saved_scale = current_ui_scale;
+    defer {
+        current_colors = saved;
+        syncLegacyColors();
+        applyTheme(saved_scale);
+    }
+    for ([_]f32{ 1.0, 1.25, 1.5, 2.0 }) |scale| {
+        applyTheme(scale);
+        const hairline = ui.hairlineWidth();
+        const ring = ui.focusRingWidth();
+        try std.testing.expectEqual(@round(hairline), hairline);
+        try std.testing.expectEqual(@round(ring), ring);
+        try std.testing.expect(hairline >= 1.0);
+        try std.testing.expect(ring >= 2.0);
+    }
+    const Rect = struct { x: f32, y: f32, w: f32, h: f32 };
+    const snapped = ui.snapEdges(Rect{ .x = 10.4, .y = 20.6, .w = 99.7, .h = 30.2 });
+    try std.testing.expectEqual(@as(f32, 10.0), snapped.x);
+    try std.testing.expectEqual(@as(f32, 21.0), snapped.y);
+    try std.testing.expectEqual(@as(f32, 100.0), snapped.w);
+    try std.testing.expectEqual(@as(f32, 30.0), snapped.h);
+
+    for ([_]ThemeColors{ verde_dark_colors, verde_light_colors, verde_legacy_colors }) |palette_colors| {
+        current_colors = palette_colors;
+        syncLegacyColors();
+        try std.testing.expect(contrastRatio(ui.primaryButtonText(), ui.primaryButtonFill(false)) >= 4.5);
+        try std.testing.expect(!std.meta.eql(ui.surfaceControl(), ui.surfaceControlHover()));
+        try std.testing.expect(ui.RADIUS_SM < ui.RADIUS_MD and ui.RADIUS_MD < ui.RADIUS_LG);
+        try std.testing.expect(ui.CONTROL_SM < ui.CONTROL_MD and ui.CONTROL_MD < ui.CONTROL_LG);
+        try std.testing.expect(ui.FONT_MICRO < ui.FONT_META and ui.FONT_META < ui.FONT_BODY and ui.FONT_BODY < ui.FONT_TITLE);
+    }
 }

@@ -157,9 +157,9 @@ pub fn render(state: *runtime.AppState, rect: palette.Rect) void {
     const mx = state.transcript_controller.palette_mouse_x;
     const my = state.transcript_controller.palette_mouse_y;
 
-    // Header: title, count, close.
-    const header_h = theme.scaledUi(64.0);
-    const title_font = theme.scaledUi(20.0);
+    // Header: title, count, close — shares the desktop panel header baseline.
+    const header_h = @round(theme.scaledUi(theme.ui.HEADER_H));
+    const title_font = theme.scaledUi(theme.ui.FONT_TITLE);
     const cards = composer_mentions.cards();
     const other = otherChatCount(companion);
     var visible_cards: usize = 0;
@@ -168,7 +168,11 @@ pub fn render(state: *runtime.AppState, rect: palette.Rect) void {
         visible_cards += 1;
     }
     const total = visible_cards + other;
-    queueLabel(state, .{ .x = column_x, .y = rect.y + theme.scaledUi(14.0), .w = column_w, .h = title_font * 1.4 }, "Needs you", color(theme.COLOR_WHITE), title_font, rect);
+    const sub_font = theme.scaledUi(theme.ui.FONT_META);
+    const title_h = title_font * 1.3;
+    const sub_h = sub_font * 1.3;
+    const title_y = rect.y + @max((header_h - title_h - sub_h) * 0.5, theme.scaledUi(4.0));
+    queueLabel(state, .{ .x = column_x, .y = title_y, .w = column_w, .h = title_h }, "Needs you", color(theme.COLOR_WHITE), title_font, rect);
     var sub_buf: [96]u8 = undefined;
     const subtitle = if (!composer_mentions.cardsLoaded() and total == 0)
         "Loading…"
@@ -176,12 +180,12 @@ pub fn render(state: *runtime.AppState, rect: palette.Rect) void {
         "Nothing needs you right now."
     else
         std.fmt.bufPrint(&sub_buf, "{d} item{s} across your companions and chats", .{ total, if (total == 1) "" else "s" }) catch "";
-    const sub_font = theme.scaledUi(12.5);
-    queueLabel(state, .{ .x = column_x, .y = rect.y + theme.scaledUi(14.0) + title_font * 1.4, .w = column_w, .h = sub_font * 1.4 }, subtitle, color(theme.COLOR_TEXT_MUTED), sub_font, rect);
-    const close_size = theme.scaledUi(28.0);
-    const close_rect = snap(.{ .x = rect.x + rect.w - pad - close_size, .y = rect.y + theme.scaledUi(16.0), .w = close_size, .h = close_size });
+    queueLabel(state, .{ .x = column_x, .y = title_y + title_h, .w = column_w, .h = sub_h }, subtitle, color(theme.COLOR_TEXT_MUTED), sub_font, rect);
+    const close_size = theme.scaledUi(theme.ui.CONTROL_MD);
+    const close_rect = snap(.{ .x = rect.x + rect.w - pad - close_size, .y = rect.y + (header_h - close_size) * 0.5, .w = close_size, .h = close_size });
     button(state, close_rect, "×", .close, false, mx, my, rect);
-    queueRect(state, .{ .x = rect.x, .y = rect.y + header_h - 1.0, .w = rect.w, .h = 1.0 }, color(theme.borderMuted()));
+    const header_stroke = theme.ui.hairlineWidth();
+    queueRect(state, .{ .x = rect.x, .y = rect.y + header_h - header_stroke, .w = rect.w, .h = header_stroke }, color(theme.ui.dividerColor()));
 
     // Body: groups by companion, then other chats; scrolls under the header.
     const body: palette.Rect = .{ .x = rect.x, .y = rect.y + header_h, .w = rect.w, .h = @max(rect.h - header_h, 0.0) };
@@ -403,9 +407,9 @@ fn button(state: *runtime.AppState, rect: palette.Rect, label: []const u8, actio
     if (clipped.h < rect.h) {
         roundedClipped(state, rect, color(fill), theme.scaledUi(7.0), clip);
     } else {
-        state.palette_overlay_batch.panel(state.allocator, rect, color(fill), color(border), theme.scaledUi(7.0), @max(@round(theme.scaledUi(1.0)), 1.0)) catch {};
+        state.palette_overlay_batch.panel(state.allocator, rect, color(fill), color(border), theme.scaledUi(theme.ui.RADIUS_SM), theme.ui.hairlineWidth()) catch {};
     }
-    const font = theme.scaledUi(13.0);
+    const font = theme.scaledUi(theme.ui.FONT_BODY);
     const w = textWidth(font, label);
     const text_color = if (danger) theme.danger() else theme.COLOR_WHITE;
     queueLabel(state, .{ .x = rect.x + @max((rect.w - w) * 0.5, 0.0), .y = rect.y + (rect.h - font * 1.4) * 0.5, .w = @min(w + 1.0, rect.w), .h = font * 1.4 }, label, color(text_color), font, clip);
@@ -414,10 +418,10 @@ fn button(state: *runtime.AppState, rect: palette.Rect, label: []const u8, actio
 fn drawFocusRing(state: *runtime.AppState) void {
     if (!view.focus_visible) return;
     const stop = focusedStop() orelse return;
-    const ring_w = @max(1.0, @round(theme.scaledUi(2.0)));
-    const gap = @max(@round(theme.scaledUi(3.0)), ring_w);
-    const ring = snap(.{ .x = stop.rect.x - gap, .y = stop.rect.y - gap, .w = stop.rect.w + gap * 2.0, .h = stop.rect.h + gap * 2.0 });
-    state.palette_overlay_batch.rectBorder(state.allocator, ring, color(theme.accent()), theme.scaledUi(7.0) + gap, ring_w) catch {};
+    const ring_w = theme.ui.focusRingWidth();
+    const gap = theme.ui.focusRingGap();
+    const ring = theme.ui.focusRingRect(stop.rect, gap);
+    state.palette_overlay_batch.rectBorder(state.allocator, ring, color(theme.ui.focusRingColor()), theme.scaledUi(theme.ui.RADIUS_SM) + gap, ring_w) catch {};
 }
 
 fn focusedStop() ?Stop {
