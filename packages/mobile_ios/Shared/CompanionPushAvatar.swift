@@ -64,10 +64,14 @@ struct CompanionArtStill: View {
         Canvas { context, canvas in
             context.fill(Path(CGRect(origin: .zero, size: canvas)), with: .color(palette.dark.mix(palette.muted, 0.35).color))
             // The art fills ~80% of the square; the system crops sender pictures to a circle.
-            let box = min(canvas.width, canvas.height) * 0.8
-            let scale = min(box / vb.w, box / vb.h)
+            // Explicit CGFloat: Xcode 16.2 finds the mixed Double/CGFloat '/' below ambiguous.
+            let vx = CGFloat(vb.x), vy = CGFloat(vb.y), vw = CGFloat(vb.w), vh = CGFloat(vb.h)
+            let box: CGFloat = min(canvas.width, canvas.height) * 0.8
+            let scale: CGFloat = min(box / vw, box / vh)
             var art = context
-            art.translateBy(x: (canvas.width - vb.w * scale) / 2 - vb.x * scale, y: (canvas.height - vb.h * scale) / 2 - vb.y * scale)
+            let dx: CGFloat = (canvas.width - vw * scale) / 2 - vx * scale
+            let dy: CGFloat = (canvas.height - vh * scale) / 2 - vy * scale
+            art.translateBy(x: dx, y: dy)
             art.scaleBy(x: scale, y: scale)
             renderCompanionArt(nodes, in: art, state: .idle, time: 0, still: true)
         }
