@@ -333,8 +333,8 @@ final class CompanionModel {
         let view = decodeCompanionView(session.store.snapshots["companion"])
         guard view?.supported != false, view?.loading != true else { return }
         let intentID = UUID().uuidString
-        _ = try? host.sendIntent { now, wall in
-            .companion_refresh(EventCompanionRefresh(now_ms: now, wall_time_ms: wall, intent_id: intentID))
+        Task {
+            try? await host.send(.companion_refresh(EventCompanionRefresh(now_ms: 0, wall_time_ms: 0, intent_id: intentID)))
         }
     }
 

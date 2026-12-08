@@ -32,6 +32,18 @@ struct UnifiedCompanionEntry: Identifiable, Equatable {
 
     var id: String { "\(hostID):\(row.id)" }
     var identity: CompanionIdentity { CompanionIdentity(hostID: hostID, companionID: row.id) }
+
+    static func == (lhs: UnifiedCompanionEntry, rhs: UnifiedCompanionEntry) -> Bool {
+        lhs.hostID == rhs.hostID &&
+            lhs.canonicalHostID == rhs.canonicalHostID &&
+            lhs.hostLabel == rhs.hostLabel &&
+            lhs.row == rhs.row &&
+            lhs.available == rhs.available &&
+            lhs.activeOnHost == rhs.activeOnHost &&
+            lhs.needsYou == rhs.needsYou &&
+            lhs.status == rhs.status &&
+            lhs.workspaces.map(\.workspace_id) == rhs.workspaces.map(\.workspace_id)
+    }
 }
 
 enum SidebarCompanionAction: Equatable {

@@ -72,7 +72,7 @@ final class UnifiedCompanionRosterTests: XCTestCase {
                 loading: !loaded,
                 saving: false,
                 supported: supported,
-                list: CompanionList(revision: 1, active_id: rows.first?.id, companions: rows)
+                list: CompanionList(revision: 1, active_id: rows.first?.id ?? "", companions: rows)
             )
         }
         return UnifiedCompanionHostInput(
@@ -207,13 +207,14 @@ final class UnifiedCompanionRosterTests: XCTestCase {
         let convA = surface.conversation(browse: browseA, workspace: "verde-companions", thread: "th-same")
         let convB = surface.conversation(browse: browseB, workspace: "verde-companions", thread: "th-same")
         XCTAssertFalse(convA === convB, "identical workspace+thread IDs on different hosts must keep separate TranscriptModels")
-        convA.input.text = "Draft on Lightning"
-        convB.input.text = "Draft on SLS"
+        convA.input.edit("Draft on Lightning", selection: NSRange(location: 18, length: 0))
+        convB.input.edit("Draft on SLS", selection: NSRange(location: 12, length: 0))
         let reopenedA = surface.conversation(browse: browseA, workspace: "verde-companions", thread: "th-same")
         let reopenedB = surface.conversation(browse: browseB, workspace: "verde-companions", thread: "th-same")
         XCTAssertTrue(reopenedA === convA)
         XCTAssertTrue(reopenedB === convB)
         XCTAssertEqual(reopenedA.input.text, "Draft on Lightning")
         XCTAssertEqual(reopenedB.input.text, "Draft on SLS")
+        await harness.close()
     }
 }

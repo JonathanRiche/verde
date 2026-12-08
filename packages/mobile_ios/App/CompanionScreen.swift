@@ -39,14 +39,14 @@ final class CompanionSurfaceState {
     /// Flushes any pending composer draft on the currently active companion conversation.
     func flushActiveDraft() {
         guard let current = conversations[activeConversationKey], !current.closed else { return }
-        Task { @MainActor in _ = await current.input.flush() }
+        current.input.flushNow()
     }
 
     /// The companion chat's model, kept across presentations of the same host and thread.
     func conversation(browse: BrowseModel, workspace: String, thread: String) -> TranscriptModel {
         let key = (browse.hostID ?? "") + "\n" + workspace + "\n" + thread
         if activeConversationKey != key, let previous = conversations[activeConversationKey], !previous.closed {
-            Task { @MainActor in _ = await previous.input.flush() }
+            previous.input.flushNow()
             scroll.reset()
         }
         activeConversationKey = key
@@ -277,7 +277,17 @@ struct CompanionSheet: View {
         VStack(spacing: 0) {
             let homeLabel: String? = browse.hosts.rows.count > 1 ? targetHostRow?.saved.label : nil
             CompanionHeader(model: model, browse: browse, live: live, entry: active, homeHostLabel: homeLabel, panel: $surface.panel, showHome: showHome,
-                            newCompanion: { creating = true },
+                            newCompanion: {
+                                if targetCompanionID == nil { surface.selectedTarget = nil }
+                                creating = true
+                            },
+                            selectCompanion: { otherID in
+                                surface.flushActiveDraft()
+                                if let hostID = effectiveHostID {
+                                    surface.selectedTarget = CompanionIdentity(hostID: hostID, companionID: otherID)
+                                }
+                                Task { await model.select(otherID) }
+                            },
                             showScheduled: { scheduled = true }, allCompanions: openUnifiedCompanions ?? { surface.companionsOpen = true }) {
                 settingsBrain = false; settingsLive = false; settings = true
             }
@@ -372,6 +382,7 @@ private struct CompanionHeader: View {
     @Binding var panel: CompanionPanel?
     let showHome: () -> Void
     let newCompanion: () -> Void
+    var selectCompanion: ((String) -> Void)? = nil
     let showScheduled: () -> Void
     var allCompanions: (() -> Void)? = nil
     let openSettings: () -> Void
@@ -473,7 +484,10 @@ private struct CompanionHeader: View {
                 if companions.count > 1 {
                     Menu {
                         ForEach(companions) { other in
-                            Button { Task { await model.select(other.id) } } label: {
+                            Button {
+                                if let selectCompanion { selectCompanion(other.id) }
+                                else { Task { await model.select(other.id) } }
+                            } label: {
                                 if other.id == entry.id { Label(other.name, systemImage: "checkmark") } else { Text(other.name) }
                             }
                         }

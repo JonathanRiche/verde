@@ -398,9 +398,6 @@ struct RootView: View {
             navigation.openCompanionsList(host: hostID)
         })
     }
-            path.append(route)
-        })
-    }
 
     /// Replaces the content beside the list column without a push animation; pushes otherwise.
     private func openRoute(_ route: HostRoute) {
