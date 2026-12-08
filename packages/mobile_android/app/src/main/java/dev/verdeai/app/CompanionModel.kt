@@ -519,12 +519,13 @@ internal class CompanionSession(private val core: CompanionCore, private val sco
         try { CoreJson.decodeFromJsonElement<CompanionQuery>(it).data } catch (_: Exception) { null }
     }
 
-    /** Sends one intent; null when the core refused it outright. */
+    /** Sends one intent; null when the core refused it or closed during teardown/host-switch. */
     private suspend fun dispatch(build: (Long, Long, String) -> Event): String? {
         val id = UUID.randomUUID().toString()
         return try { core.send { n, w -> build(n, w, id) }; id }
         catch (e: CancellationException) { throw e }
         catch (_: CoreInputRejected) { null }
+        catch (_: Exception) { null }
     }
 
     private suspend fun settled(id: String, timeoutMs: Long): Operation? = withTimeoutOrNull(timeoutMs) {
