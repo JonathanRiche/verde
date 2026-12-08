@@ -157,124 +157,159 @@ struct CompanionSheet: View {
     }
 
     var body: some View {
-        Group {
-            if targetHostRevoked || targetHostMissing {
-                let label = targetHostRow?.saved.label ?? effectiveHostID ?? "this device"
-                VStack(spacing: 0) {
-                    if navBarHidden, let sidebarToggle {
-                        HStack { SidebarToggleButton(state: sidebarToggle); Spacer() }
-                            .padding(.leading, 4).padding(.top, 6)
-                    }
-                    VStack(spacing: 12) {
-                        Text(targetHostRevoked
-                             ? "Access to \(label) was revoked. Re-pair to continue."
-                             : "\(label) is no longer connected.")
-                            .foregroundStyle(VerdeTheme.warning).multilineTextAlignment(.center).textSelection(.enabled)
-                        Button("Manage devices", action: onHosts).buttonStyle(.borderedProminent)
-                    }
-                    .padding(24)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+        mainBody
+            .task(id: "\(targetHostID ?? "")/\(effectiveCompanionID ?? "")/\(browse.hostID ?? "")/\(model.active?.id ?? "")") {
+                guard !targetHostRevoked, !targetHostMissing else { return }
+                if let targetHostID, browse.hostID != targetHostID {
+                    _ = browse.hosts.select(targetHostID)
+                    return
                 }
-                .accessibilityIdentifier("companion-host-unavailable")
-            } else if let active = resolvedEntry {
-                content(active)
-            } else if hostMatches, effectiveCompanionID != nil, model.list != nil {
-                VStack(spacing: 0) {
-                    if navBarHidden, let sidebarToggle {
-                        HStack { SidebarToggleButton(state: sidebarToggle); Spacer() }
-                            .padding(.leading, 4).padding(.top, 6)
-                    }
-                    VStack(spacing: 12) {
-                        Text("This companion was removed.").foregroundStyle(VerdeTheme.muted).textSelection(.enabled)
-                        if let openUnifiedCompanions {
-                            Button("All companions", action: openUnifiedCompanions).buttonStyle(.bordered)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-            } else if hostMatches, effectiveCompanionID == nil, model.needsFirstCompanion {
-                // After the v2 reset (or on a new machine) there is no companion yet: meet the first one here.
-                VStack(spacing: 0) {
-                    ZStack(alignment: .leading) {
-                        if navBarHidden, let sidebarToggle { SidebarToggleButton(state: sidebarToggle).padding(.leading, 4) }
-                        Text("Meet your companion").font(VerdeTheme.ui(17, bold: true)).accessibilityAddTraits(.isHeader)
-                            .frame(maxWidth: .infinity)
-                    }
-                    .padding(.top, 10)
-                    CompanionCreateView(model: model, browse: browse, firstRun: true, initialHostID: effectiveHostID, onCreatedHost: onCreatedCompanion)
-                }
-            } else {
-                VStack(spacing: 0) {
-                    if navBarHidden, let sidebarToggle {
-                        HStack { SidebarToggleButton(state: sidebarToggle); Spacer() }
-                            .padding(.leading, 4).padding(.top, 6)
-                    }
-                    VStack(spacing: 12) {
-                        if hostMatches, let notice = model.notice { Text(notice).foregroundStyle(VerdeTheme.warning).textSelection(.enabled) }
-                        else { ProgressView("Loading your companion…") }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if let wanted = effectiveCompanionID, model.companions.contains(where: { $0.id == wanted }), model.active?.id != wanted {
+                    await model.select(wanted)
                 }
             }
-        }
-        .task(id: "\(targetHostID ?? "")/\(effectiveCompanionID ?? "")/\(browse.hostID ?? "")/\(model.active?.id ?? "")") {
-            guard !targetHostRevoked, !targetHostMissing else { return }
-            if let targetHostID, browse.hostID != targetHostID {
-                _ = browse.hosts.select(targetHostID)
-                return
+            .background(VerdeTheme.background)
+            .tint(VerdeTheme.accent)
+            .foregroundStyle(VerdeTheme.text)
+            .font(VerdeTheme.ui())
+            .accessibleSheet(isPresented: $settings) { CompanionSettings(model: model, browse: browse, startAtBrain: settingsBrain, focusLiveVoice: settingsLive) }
+            .accessibleSheet(isPresented: $brainPicker) { CompanionBrainSheet(model: model, browse: browse) }
+            .accessibleSheet(isPresented: $creating) {
+                CompanionCreateSheet(model: model, browse: browse, initialHostID: effectiveHostID, onCreatedHost: onCreatedCompanion)
             }
-            if let wanted = effectiveCompanionID, model.companions.contains(where: { $0.id == wanted }), model.active?.id != wanted {
-                await model.select(wanted)
+            .accessibleSheet(isPresented: $scheduled) {
+                ScheduledScreen(model: model.schedules, companion: model, browse: browse, openChat: { workspace, thread in
+                    scheduled = false
+                    // The companion's own chat is already this screen.
+                    if let chat = model.conversation, chat.workspace == workspace, chat.thread == thread { return }
+                    open(.thread(workspace: workspace, thread: thread))
+                })
             }
-        }
-        .background(VerdeTheme.background)
-        .tint(VerdeTheme.accent)
-        .foregroundStyle(VerdeTheme.text)
-        .font(VerdeTheme.ui())
-        .accessibleSheet(isPresented: $settings) { CompanionSettings(model: model, browse: browse, startAtBrain: settingsBrain, focusLiveVoice: settingsLive) }
-        .accessibleSheet(isPresented: $brainPicker) { CompanionBrainSheet(model: model, browse: browse) }
-        .accessibleSheet(isPresented: $creating) {
-            CompanionCreateSheet(model: model, browse: browse, initialHostID: effectiveHostID, onCreatedHost: onCreatedCompanion)
-        }
-        .accessibleSheet(isPresented: $scheduled) {
-            ScheduledScreen(model: model.schedules, companion: model, browse: browse, openChat: { workspace, thread in
+            .accessibleSheet(isPresented: $surface.companionsOpen, onDismiss: {
+                switch afterCompanions {
+                case .settings?: settingsBrain = false; settingsLive = false; settings = true
+                case .create?: creating = true
+                case nil: break
+                }
+                afterCompanions = nil
+            }) {
+                CompanionsTabScreen(model: model, browse: browse, voice: voice, live: live, open: { route in
+                    surface.companionsOpen = false
+                    open(route)
+                }, settings: { afterCompanions = .settings; surface.companionsOpen = false },
+                create: { afterCompanions = .create; surface.companionsOpen = false },
+                onHosts: { surface.companionsOpen = false; onHosts() }, close: { surface.companionsOpen = false })
+                // A sheet has no list column beside it.
+                .environment(\.adaptive, AdaptiveContext())
+                .environment(\.companionSurface, surface)
+            }
+            // The header's count of enabled tasks; the Scheduled screen keeps it fresh while open.
+            .task(id: browse.hostID) { await model.schedules.refresh() }
+            // R2: the crew index and the active companion's panels (live afterwards).
+            .task(id: (browse.hostID ?? "") + "/" + (model.active?.id ?? "")) {
+                await model.loadCrewIndex()
+                if let id = model.active?.id { await model.loadPanels(id) }
+            }
+            // The call bar opens the full view or voice settings over this sheet's own sheets.
+            .onChange(of: pill.sheetRequest) { _, request in
+                guard let request else { return }
                 scheduled = false
-                // The companion's own chat is already this screen.
-                if let chat = model.conversation, chat.workspace == workspace, chat.thread == thread { return }
-                open(.thread(workspace: workspace, thread: thread))
-            })
-        }
-        .accessibleSheet(isPresented: $surface.companionsOpen, onDismiss: {
-            switch afterCompanions {
-            case .settings?: settingsBrain = false; settingsLive = false; settings = true
-            case .create?: creating = true
-            case nil: break
+                creating = false
+                if request.voiceSettings { settingsBrain = false; settingsLive = true; settings = true } else { settings = false }
             }
-            afterCompanions = nil
-        }) {
-            CompanionsTabScreen(model: model, browse: browse, voice: voice, live: live, open: { route in
-                surface.companionsOpen = false
-                open(route)
-            }, settings: { afterCompanions = .settings; surface.companionsOpen = false },
-            create: { afterCompanions = .create; surface.companionsOpen = false },
-            onHosts: { surface.companionsOpen = false; onHosts() }, close: { surface.companionsOpen = false })
-            // A sheet has no list column beside it.
-            .environment(\.adaptive, AdaptiveContext())
-            .environment(\.companionSurface, surface)
+    }
+
+    @ViewBuilder
+    private var mainBody: some View {
+        if targetHostRevoked || targetHostMissing {
+            unavailableHostBody
+        } else if let active = resolvedEntry {
+            content(active)
+        } else if hostMatches, effectiveCompanionID != nil, model.list != nil {
+            removedCompanionBody
+        } else if hostMatches, effectiveCompanionID == nil, model.needsFirstCompanion {
+            firstCompanionBody
+        } else {
+            loadingCompanionBody
         }
-        // The header's count of enabled tasks; the Scheduled screen keeps it fresh while open.
-        .task(id: browse.hostID) { await model.schedules.refresh() }
-        // R2: the crew index and the active companion's panels (live afterwards).
-        .task(id: (browse.hostID ?? "") + "/" + (model.active?.id ?? "")) {
-            await model.loadCrewIndex()
-            if let id = model.active?.id { await model.loadPanels(id) }
+    }
+
+    private var unavailableHostBody: some View {
+        let label = targetHostRow?.saved.label ?? effectiveHostID ?? "this device"
+        return VStack(spacing: 0) {
+            if navBarHidden, let sidebarToggle {
+                HStack { SidebarToggleButton(state: sidebarToggle); Spacer() }
+                    .padding(.leading, 4).padding(.top, 6)
+            }
+            VStack(spacing: 12) {
+                Text(targetHostRevoked
+                     ? "Access to \(label) was revoked. Re-pair to continue."
+                     : "\(label) is no longer connected.")
+                    .foregroundStyle(VerdeTheme.warning).multilineTextAlignment(.center).textSelection(.enabled)
+                Button("Manage devices", action: onHosts).buttonStyle(.borderedProminent)
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        // The call bar opens the full view or voice settings over this sheet's own sheets.
-        .onChange(of: pill.sheetRequest) { _, request in
-            guard let request else { return }
-            scheduled = false
-            creating = false
-            if request.voiceSettings { settingsBrain = false; settingsLive = true; settings = true } else { settings = false }
+        .accessibilityIdentifier("companion-host-unavailable")
+    }
+
+    private var removedCompanionBody: some View {
+        VStack(spacing: 0) {
+            if navBarHidden, let sidebarToggle {
+                HStack { SidebarToggleButton(state: sidebarToggle); Spacer() }
+                    .padding(.leading, 4).padding(.top, 6)
+            }
+            VStack(spacing: 12) {
+                Text("This companion was removed.").foregroundStyle(VerdeTheme.muted).textSelection(.enabled)
+                if let openUnifiedCompanions {
+                    Button("All companions", action: openUnifiedCompanions).buttonStyle(.bordered)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private var firstCompanionBody: some View {
+        // After the v2 reset (or on a new machine) there is no companion yet: meet the first one here.
+        VStack(spacing: 0) {
+            ZStack(alignment: .leading) {
+                if navBarHidden, let sidebarToggle { SidebarToggleButton(state: sidebarToggle).padding(.leading, 4) }
+                Text("Meet your companion").font(VerdeTheme.ui(17, bold: true)).accessibilityAddTraits(.isHeader)
+                    .frame(maxWidth: .infinity)
+            }
+            .padding(.top, 10)
+            CompanionCreateView(model: model, browse: browse, firstRun: true, initialHostID: effectiveHostID, onCreatedHost: onCreatedCompanion)
+        }
+    }
+
+    private var loadingCompanionBody: some View {
+        let hostFatal = hostMatches && (browse.state.fatal || browse.state.row?.fatal == true)
+        return VStack(spacing: 0) {
+            if navBarHidden, let sidebarToggle {
+                HStack { SidebarToggleButton(state: sidebarToggle); Spacer() }
+                    .padding(.leading, 4).padding(.top, 6)
+            }
+            VStack(spacing: 12) {
+                if hostFatal {
+                    Text("Connection unavailable. Tap Retry to reconnect.")
+                        .foregroundStyle(VerdeTheme.warning).multilineTextAlignment(.center).textSelection(.enabled)
+                    Button("Retry") {
+                        if let id = effectiveHostID { browse.hosts.retry(id) }
+                        Task { await browse.refresh(); await model.refresh() }
+                    }.buttonStyle(.borderedProminent)
+                } else if hostMatches, let notice = model.notice {
+                    Text(notice).foregroundStyle(VerdeTheme.warning).textSelection(.enabled)
+                    Button("Retry") {
+                        if let id = effectiveHostID { browse.hosts.retry(id) }
+                        Task { await browse.refresh(); await model.refresh() }
+                    }.buttonStyle(.bordered)
+                } else {
+                    ProgressView("Loading your companion…")
+                }
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
@@ -338,28 +373,40 @@ struct CompanionSheet: View {
 
     @ViewBuilder
     private func conversationArea(_ active: CompanionRow) -> some View {
-        Group {
-            if let conversation = conversationFor(active) {
-                CompanionConversation(browse: browse, voice: voice, name: active.name, workspaceID: conversation.workspace,
-                                      threadID: conversation.thread, pendingPrompt: $surface.pendingPrompt, onHosts: onHosts,
-                                      openBrain: { brainPicker = true }, surface: surface, brainResolved: { model.resolvedBrainName = $0 },
-                                      selectionChanged: { picked, effort, speed in
-                                          Task { await model.saveBrainSettings(model: picked, effort: effort, speed: speed) }
-                                      })
-                    .id((browse.hostID ?? "") + "/" + conversation.workspace + "/" + conversation.thread)
-                    // R2: crew pills, crew approval cards and Remembered chips among the messages.
-                    .environment(\.companionTranscriptExtras, companionTranscriptExtras(model: model, row: active, open: open))
-                    .environment(\.companionLiveStatus, CompanionLiveStatus(appearance: active.appearance, name: active.name))
-            } else {
-                CompanionStarter(busy: model.saving, name: active.name, voice: voice, send: { prompt in
-                    surface.pendingPrompt = prompt
-                    Task { if await model.ensureConversation() == nil { surface.pendingPrompt = nil } }
-                }, sendVoice: { transcript in
-                    voice.pendingPrompt = transcript
-                    Task { if await model.ensureConversation() == nil { voice.pendingPrompt = nil } }
-                })
-            }
+        if let conversation = conversationFor(active) {
+            conversationView(active, workspace: conversation.workspace, thread: conversation.thread)
+        } else {
+            starterView(active)
         }
+    }
+
+    private func conversationView(_ active: CompanionRow, workspace: String, thread: String) -> some View {
+        let hostPrefix = browse.hostID ?? ""
+        let viewID = "\(hostPrefix)/\(workspace)/\(thread)"
+        let extras = companionTranscriptExtras(model: model, row: active, open: open)
+        let liveStatus = CompanionLiveStatus(appearance: active.appearance, name: active.name)
+        return CompanionConversation(
+            browse: browse, voice: voice, name: active.name, workspaceID: workspace,
+            threadID: thread, pendingPrompt: $surface.pendingPrompt, onHosts: onHosts,
+            openBrain: { brainPicker = true }, surface: surface, brainResolved: { model.resolvedBrainName = $0 },
+            selectionChanged: { picked, effort, speed in
+                Task { await model.saveBrainSettings(model: picked, effort: effort, speed: speed) }
+            }
+        )
+        .id(viewID)
+        // R2: crew pills, crew approval cards and Remembered chips among the messages.
+        .environment(\.companionTranscriptExtras, extras)
+        .environment(\.companionLiveStatus, liveStatus)
+    }
+
+    private func starterView(_ active: CompanionRow) -> some View {
+        CompanionStarter(busy: model.saving, name: active.name, voice: voice, send: { prompt in
+            surface.pendingPrompt = prompt
+            Task { if await model.ensureConversation() == nil { surface.pendingPrompt = nil } }
+        }, sendVoice: { transcript in
+            voice.pendingPrompt = transcript
+            Task { if await model.ensureConversation() == nil { voice.pendingPrompt = nil } }
+        })
     }
 
     private func conversationFor(_ entry: CompanionRow) -> (workspace: String, thread: String)? {

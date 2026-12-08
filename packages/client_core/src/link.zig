@@ -135,6 +135,9 @@ pub fn foreground(tx: *h.Transaction) E!void {
             try auth.resetForReconnect(tx);
         }
         tx.changed = true;
+    } else if (auth.canRecoverPaired(s) and (s.auth.blocked or s.auth.retry != null or s.rpc.phase == .failed)) {
+        // Explicit foreground signal while already foregrounded still wakes a stuck paired host.
+        try auth.resetForReconnect(tx);
     }
 }
 

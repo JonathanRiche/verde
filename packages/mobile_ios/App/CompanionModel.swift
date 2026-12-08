@@ -22,7 +22,7 @@ final class CompanionModel {
     /// Set when this host answered that it doesn't know the companion methods.
     private(set) var unsupportedHost: String?
     @ObservationIgnored private var boundHost: String?
-    @ObservationIgnored private var channel: (host: String, rpc: CompanionRPC)?
+    @ObservationIgnored private var channel: (host: String, sessionID: ObjectIdentifier, rpc: CompanionRPC)?
 
     /// Scheduled tasks on this host (the sheet's "Scheduled" entry).
     let schedules: ScheduleModel
@@ -36,9 +36,10 @@ final class CompanionModel {
 
     private func rpc(_ hostID: String?) -> CompanionRPC? {
         guard let hostID, let session = browse.hosts.session(hostID) else { return nil }
-        if let channel, channel.host == hostID { return channel.rpc }
+        let sessionID = ObjectIdentifier(session)
+        if let channel, channel.host == hostID && channel.sessionID == sessionID { return channel.rpc }
         guard let made = Self.makeRPC(hostID, session) else { return nil }
-        channel = (hostID, made)
+        channel = (hostID, sessionID, made)
         return made
     }
 

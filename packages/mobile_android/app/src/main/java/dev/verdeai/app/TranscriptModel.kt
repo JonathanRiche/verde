@@ -117,6 +117,7 @@ internal class TranscriptModel(
     val workspaceId: String,
     val threadId: String,
     private val unfocusDelayMs: Long = UNFOCUS_DELAY_MS,
+    private val targetHostId: String? = null,
 ) : ViewModel(), MarkdownSource {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mutableState = MutableStateFlow(TranscriptState(workspaceId, threadId))
@@ -136,14 +137,37 @@ internal class TranscriptModel(
     /** D-09: this thread's approval decisions (helpers in Approvals.kt are shared with D-14). */
     val approvals = ApprovalController(viewModelScope, workspaceId, threadId, state.map { it.thread }, host = { core })
 
+    private fun activeHostId(): String? = targetHostId ?: browse.value.hostId
+
+    private fun scopedBrowse(value: BrowseState, hostView: HostView? = null): BrowseState {
+        val target = targetHostId ?: return value
+        if (value.hostId == target) return value
+        val row = hosts.state.value.rows.find { it.saved.id == target }
+        return BrowseState(
+            hostId = target,
+            row = row?.copy(view = hostView ?: row.view),
+            networkAvailable = value.networkAvailable,
+            fatal = row?.fatal == true,
+        )
+    }
+
     init {
-        scope.launch { browse.collect { value -> mutableState.update { it.copy(browse=value) } } }
-        scope.launch { browse.map { it.hostId }.distinctUntilChanged().collectLatest { id -> observe(id) } }
+        scope.launch {
+            browse.collect { value ->
+                mutableState.update { it.copy(browse = scopedBrowse(value, core?.hosts?.value?.data?.items?.firstOrNull())) }
+            }
+        }
+        scope.launch {
+            val hostIdFlow = if (targetHostId != null) flowOf(targetHostId) else browse.map { it.hostId }
+            combine(hostIdFlow, hosts.sessionVersions) { id, versions ->
+                id to (id?.let { versions[it] } ?: 0)
+            }.distinctUntilChanged().collectLatest { (id, _) -> observe(id) }
+        }
     }
 
     private suspend fun observe(id: String?) = coroutineScope {
-        core = null; connected.value = null; focused = false; focusIntent = null; requestedCursor = null
-        mutableState.update { it.copy(thread=null, composer=null, focusError=null, fatal=false) }
+        core = null; connected.value = null; focused = false; focusIntent = null; focusEpoch = -1; readyEpoch = 0; requestedCursor = null
+        mutableState.update { it.copy(browse = scopedBrowse(browse.value), thread=null, composer=null, focusError=null, fatal=false) }
         if (id == null) return@coroutineScope
         val host = try { hosts.core(id) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
         if (host == null) { mutableState.update { it.copy(fatal=true) }; return@coroutineScope }
@@ -164,22 +188,42 @@ internal class TranscriptModel(
         launch { host.failed.collect { failed -> if (failed) mutableState.update { it.copy(fatal=true) } } }
         var lastReady = false
         var lastSyncReady = false
-        combine(visible, host.hosts, host.operations, browse.map { it.networkAvailable }) { shown, query, operations, network ->
+        var lastCatalogHasThread = false
+        val hasCatalogThread = host.views.map { views ->
+            val wsView = views["workspaces"]?.let {
+                try { CoreJson.decodeFromJsonElement<WorkspacesQuery>(it).data } catch (_: Exception) { null }
+            }
+            wsView?.items?.any { ws -> ws.workspace_id == workspaceId && ws.threads.any { it.thread_id == threadId } } == true
+        }.distinctUntilChanged()
+        combine(
+            visible,
+            host.hosts,
+            host.operations,
+            browse.map { it.networkAvailable },
+            hasCatalogThread,
+        ) { shown, query, operations, network, catalogHasThread ->
             val view = query?.data?.items?.firstOrNull()
-            Gate(shown, ready(view), view?.sync_state == "ready", settling(view, network), failure(operations))
+            if (targetHostId != null && browse.value.hostId != targetHostId) {
+                mutableState.update { it.copy(browse = scopedBrowse(browse.value, view)) }
+            }
+            Gate(shown, ready(view), view?.sync_state == "ready", settling(view, network), failure(operations), catalogHasThread)
         }
             .distinctUntilChanged()
             .collectLatest { gate ->
-                if ((gate.ready && !lastReady) || (gate.syncReady && !lastSyncReady)) readyEpoch++
+                if ((gate.ready && !lastReady) || (gate.syncReady && !lastSyncReady) || (gate.catalogHasThread && !lastCatalogHasThread)) {
+                    readyEpoch++
+                }
                 lastReady = gate.ready
                 lastSyncReady = gate.syncReady
+                lastCatalogHasThread = gate.catalogHasThread
                 mutableState.update { it.copy(focusError=gate.failure) }
+                val missingProjection = mutableState.value.let { it.thread == null || it.composer == null }
                 if (gate.visible) {
                     // Each intent spends a core receipt: wait out an in-flight connection instead of
                     // spending one on a certain rejection, and re-focus only after a rejected focus
-                    // *and* a fresh ready edge so this can never loop.
+                    // or missing projection *and* a fresh ready/sync/catalog edge so this can never loop.
                     if (!focused && !gate.settling) sendFocus(host)
-                    else if (focused && gate.failure != null && readyEpoch > focusEpoch) sendFocus(host)
+                    else if (focused && !gate.settling && readyEpoch > focusEpoch && (gate.failure != null || missingProjection)) sendFocus(host)
                 } else if (focused) {
                     delay(unfocusDelayMs)
                     sendUnfocus(host)
@@ -187,7 +231,14 @@ internal class TranscriptModel(
             }
     }
 
-    private data class Gate(val visible: Boolean, val ready: Boolean, val syncReady: Boolean, val settling: Boolean, val failure: String?)
+    private data class Gate(
+        val visible: Boolean,
+        val ready: Boolean,
+        val syncReady: Boolean,
+        val settling: Boolean,
+        val failure: String?,
+        val catalogHasThread: Boolean,
+    )
 
     /**
      * Paired, online and still connecting or syncing. Offline, failed or trust-blocked hosts are not
@@ -213,7 +264,8 @@ internal class TranscriptModel(
         val id = UUID.randomUUID().toString()
         focusIntent = id; focused = true; focusEpoch = readyEpoch
         FocusClaim.owner = this
-        send(host) { n, w -> EventFocus(now_ms=n, wall_time_ms=w, intent_id=id, workspace_id=workspaceId, thread_id=threadId, terminal_id=null) }
+        val ok = send(host) { n, w -> EventFocus(now_ms=n, wall_time_ms=w, intent_id=id, workspace_id=workspaceId, thread_id=threadId, terminal_id=null) }
+        if (!ok) focused = false
     }
 
     private suspend fun sendUnfocus(host: CoreHost) {
@@ -252,7 +304,14 @@ internal class TranscriptModel(
     fun removeFailed(rowId: String) { mutableState.update { it.copy(removed = it.removed + rowId) } }
 
     fun retry() {
-        val host = core ?: return
+        val id = activeHostId()
+        val host = core
+        val hostView = host?.hosts?.value?.data?.items?.firstOrNull()
+        val hostRow = id?.let { target -> hosts.state.value.rows.find { it.saved.id == target } }
+        if (id != null && (state.value.fatal || host == null || hostRow?.fatal == true || !ready(hostView))) {
+            hosts.retry(id)
+        }
+        if (host == null || state.value.fatal || hostRow?.fatal == true) return
         requestedCursor = null
         scope.launch { sendFocus(host) }
     }
@@ -286,7 +345,7 @@ internal class TranscriptModel(
     }
 
     /** Image previews for this chat's attachments (fetched through the core, cached on disk). */
-    internal val images by lazy { AttachmentImages(scope, { core }, { browse.value.hostId }) }
+    internal val images by lazy { AttachmentImages(scope, { core }, { activeHostId() }) }
 
     // ---- D-08 composer hooks ----
 
@@ -334,7 +393,7 @@ internal class TranscriptModel(
 
     /** This chat's own device runtime id: the browsed host's view, else its row in the paired-host list. */
     private fun ownRuntimeId(): String? = state.value.browse.host?.runtime_id
-        ?: state.value.browse.hostId?.let { id -> hosts.state.value.rows.find { it.saved.id == id }?.view?.runtime_id }
+        ?: activeHostId()?.let { id -> hosts.state.value.rows.find { it.saved.id == id }?.view?.runtime_id }
 
     /** Paired devices as (runtime id, label), live: a device's runtime id arrives once its core reports in. */
     val replyDevices: StateFlow<List<Pair<String?, String>>> = hosts.state

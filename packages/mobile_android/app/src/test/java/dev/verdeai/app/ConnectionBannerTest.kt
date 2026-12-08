@@ -82,4 +82,31 @@ class ConnectionBannerTest {
     @Test fun pairingErrorsNeverEchoPeerMessages() {
         assertFalse(pairingError(LocalError(code = "unknown", message = "untrusted fixture")).contains("untrusted fixture"))
     }
+
+    @Test fun fatalHostAndStalledThreadExposeRetryActionInsteadOfDeadEnd() {
+        val fatalBrowse = BrowseState(hostId = "primary", row = HostRow(saved, null, fatal = true), fatal = true)
+        val bBanner = browseBanner(fatalBrowse, 0)!!
+        assertTrue(bBanner.error)
+        assertEquals(BannerAction.Retry, bBanner.action)
+        assertFalse(bBanner.text.contains("reopen verde", ignoreCase = true))
+        assertEquals("Connection unavailable — tap Retry", hostStatus(HostRow(saved, null, fatal = true)))
+
+        val fatalTranscript = TranscriptState("w", "t", fatalBrowse, fatal = true)
+        val tBanner = transcriptBanner(fatalTranscript, 0)!!
+        assertTrue(tBanner.error)
+        assertEquals(BannerAction.Retry, tBanner.action)
+        assertEquals(TranscriptPlaceholder.Offline, transcriptPlaceholder(fatalTranscript))
+
+        // When thread has not loaded yet, workspace sync failure must surface as Error + Retry instead of infinite Loading.
+        val syncErrBrowse = browse(view("ready", "ready", false)).copy(
+            workspaces = WorkspacesView(emptyList(), loading = false, stale = false,
+                error = LocalError(domain = "rpc", code = "timeout", message = "Timed out"),
+                history = HistoryView("", emptyList(), null, false, null))
+        )
+        val stalledState = TranscriptState("w", "t", syncErrBrowse, thread = null, composer = null)
+        assertEquals(TranscriptPlaceholder.Error, transcriptPlaceholder(stalledState))
+        val stalledBanner = transcriptBanner(stalledState, 0)!!
+        assertTrue(stalledBanner.error)
+        assertEquals(BannerAction.Retry, stalledBanner.action)
+    }
 }

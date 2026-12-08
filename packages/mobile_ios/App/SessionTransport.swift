@@ -20,7 +20,10 @@ final class SessionTransport: CoreTransport {
             switch effect {
             case .file_fetch(let e): self.start(id: e.effect_id, effect: effect, emit: emit)
             case .http_request(let e): self.start(id: e.effect_id, effect: effect, emit: emit)
-            case .tls_probe(let e): self.start(id: e.effect_id, effect: effect, emit: emit)
+            case .tls_probe(let e):
+                // Evict idle/half-open pooled sockets before reconnecting (parity with Android).
+                self.pool.close()
+                self.start(id: e.effect_id, effect: effect, emit: emit)
             case .ws_open(let e): self.start(id: e.effect_id, effect: effect, emit: emit)
             case .http_cancel(let e): self.operations[e.request_id]?.cancel()
             case .ws_close(let e): self.operations[e.socket_id]?.close(code: e.code)
@@ -431,7 +434,9 @@ final class SessionOperation: NSObject, URLSessionDataDelegate, URLSessionWebSoc
         case .tls_probe(let e):
             emit(.tls_peer(EventTlsPeer(now_ms: 0, wall_time_ms: 0, effect_id: e.effect_id,
                 generation: e.generation, origin: e.origin, spki_sha256: "", system_trusted: false, error: failure)))
-        case .ws_open: emitClosed(code: nil, clean: false, error: failure ?? TransportFailure(kind: .network, code: .unknown))
+        case .ws_open:
+            pool?.close()
+            emitClosed(code: nil, clean: false, error: failure ?? TransportFailure(kind: .network, code: .unknown))
         default: break
         }
         finish()

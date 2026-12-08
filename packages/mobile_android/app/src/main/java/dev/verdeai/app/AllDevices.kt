@@ -79,13 +79,14 @@ internal class AllDevicesModel(
     private val mutableState = MutableStateFlow(DevicesState())
     val state = mutableState.asStateFlow()
     private val jobs = mutableMapOf<String, Job>()
+    private val followedVersions = mutableMapOf<String, Int>()
 
     init {
         scope.launch {
-            hosts.state.collect { value ->
+            combine(hosts.state, hosts.sessionVersions) { value, versions -> value to versions }.collect { (value, versions) ->
                 if (value.loading) return@collect
                 val ids = value.rows.map { it.saved.id }.toSet()
-                (jobs.keys - ids).forEach { jobs.remove(it)?.cancel() }
+                (jobs.keys - ids).forEach { jobs.remove(it)?.cancel(); followedVersions.remove(it) }
                 mutableState.update { current ->
                     current.copy(loaded = true, devices = value.rows.map { row ->
                         val known = current.devices.find { it.hostId == row.saved.id }
@@ -95,7 +96,14 @@ internal class AllDevicesModel(
                         else known.copy(label = row.saved.label, row = row)
                     })
                 }
-                ids.forEach { id -> if (id !in jobs) jobs[id] = scope.launch { follow(id) } }
+                ids.forEach { id ->
+                    val ver = versions[id] ?: 0
+                    if (id !in jobs || followedVersions[id] != ver) {
+                        jobs.remove(id)?.cancel()
+                        followedVersions[id] = ver
+                        jobs[id] = scope.launch { follow(id) }
+                    }
+                }
             }
         }
         signals?.let { source ->

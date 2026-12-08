@@ -59,7 +59,9 @@ internal class BrowseModel(
 
     init {
         scope.launch {
-            hosts.state.map { it.active }.distinctUntilChanged().collect { id -> switchHost(id) }
+            combine(hosts.state.map { it.active }.distinctUntilChanged(), hosts.sessionVersions) { active, versions ->
+                active to (active?.let { versions[it] } ?: 0)
+            }.distinctUntilChanged().collect { (id, _) -> switchHost(id) }
         }
         scope.launch {
             hosts.state.collect { value ->
@@ -314,6 +316,10 @@ internal class BrowseModel(
     fun refresh() {
         if (refreshJob?.isActive == true) return
         val id = state.value.hostId ?: return
+        if (state.value.fatal || state.value.row?.fatal == true) {
+            hosts.retry(id)
+            return
+        }
         val generation = switchGeneration
         mutableState.update { it.copy(refreshing = true) }
         refreshJob = scope.launch {

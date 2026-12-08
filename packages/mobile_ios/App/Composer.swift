@@ -27,6 +27,21 @@ func composerPlaceholder(_ kind: FollowupKind?, short: Bool = false) -> String {
     kind.map { $0.hint + "…" } ?? (short ? "Ask anything" : "Ask anything, or use / for commands and @ to search files.")
 }
 
+/// Composer placeholder accounting for unloaded/offline/error thread state (Android parity).
+func composerFieldPlaceholder(view: ChatComposerView?, state: TranscriptState, followup: FollowupKind?, short: Bool = false, compactPlaceholder: String? = nil) -> String {
+    if view == nil {
+        switch transcriptPlaceholder(state) {
+        case .offline: return "Offline — reconnect to send."
+        case .error: return "Couldn't load composer — retry above."
+        case .missing: return "This chat is no longer on the host."
+        default: return "Loading…"
+        }
+    }
+    if view?.provider_ready != true { return "Offline. Your draft is kept." }
+    if let compactPlaceholder { return followup.map { $0.hint + "…" } ?? compactPlaceholder }
+    return composerPlaceholder(followup, short: short)
+}
+
 /// The line under the controls while a reply runs. The empty field's placeholder already says
 /// it, and a follow-up card speaks for itself, so the hint shows once (I2-5).
 func composerHintLine(_ kind: FollowupKind?, text: String, followupShown: Bool) -> String? {
@@ -555,7 +570,7 @@ struct ChatComposer: View {
                 .frame(height: promptHeight)
                 .overlay(alignment: .topLeading) {
                     if model.text.isEmpty {
-                        Text(composerPlaceholder(followupKind, short: dynamicTypeSize.isAccessibilitySize))
+                        Text(composerFieldPlaceholder(view: model.view, state: model.chat.state, followup: followupKind, short: dynamicTypeSize.isAccessibilitySize))
                             .font(VerdeTheme.ui()).foregroundStyle(VerdeTheme.subtle).allowsHitTesting(false).accessibilityHidden(true)
                     }
                 }
@@ -733,7 +748,7 @@ struct ChatComposer: View {
                     .frame(height: min(max(44, contentHeight), dynamicTypeSize.isAccessibilitySize ? 140 : 160))
                     .overlay(alignment: .leading) {
                         if model.text.isEmpty {
-                            Text(followupKind.map { $0.hint + "…" } ?? compact.placeholder)
+                            Text(composerFieldPlaceholder(view: model.view, state: model.chat.state, followup: followupKind, compactPlaceholder: compact.placeholder))
                                 .font(VerdeTheme.ui(15)).foregroundStyle(VerdeTheme.subtle).lineLimit(1)
                                 .allowsHitTesting(false).accessibilityHidden(true)
                         }

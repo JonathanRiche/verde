@@ -143,6 +143,7 @@ internal fun HostsScreen(model: HostsModel, onUse: () -> Unit = {}, onSecurity: 
                                         TextButton(onClick={ model.remove(id) }) { Text("Remove from hosts") }
                                         TextButton(onClick={ model.showPairing(id) }) { Text("Pair again") }
                                     }
+                                    row.fatal -> TextButton(onClick={ model.retry(id) }, enabled=!state.busy && !pending) { Text("Retry connection") }
                                     failure?.retryable == true -> TextButton(onClick={ model.retry(id) }, enabled=!state.busy && !pending) { Text("Retry connection") }
                                 }
                                 if (pending) { LinearProgressIndicator(Modifier.fillMaxWidth()); Text("Finishing host action…") }

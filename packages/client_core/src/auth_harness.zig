@@ -390,4 +390,37 @@ test "paired host recovers from transient tls/cancelled failure on retry, foregr
     });
     _ = try find(cancelled_batch, "set_timer");
     try expect(!g.host.state.auth.blocked and h.eq(g.host.state.auth.phase, "reconnecting"));
+
+    // 4) Manual retry_connection while a paired host is stuck mid-probe/auth tears down the
+    // hung transport and starts a fresh tls_probe immediately.
+    var r = try Fixture.init();
+    defer r.deinit();
+    _ = try r.token(try r.credential(try r.exchange(true)));
+    _ = try r.event("background", .{});
+    const hung_probe = try find(try r.event("foreground", .{}), "tls_probe");
+    const gen_before = r.host.state.generation;
+    const retried = try r.event("retry_connection", .{ .intent_id = "retry-hung-probe" });
+    const fresh_probe = try find(retried, "tls_probe");
+    try expect(r.host.state.generation == gen_before + 1);
+    try expect(!h.eq(get(hung_probe, "effect_id").string, get(fresh_probe, "effect_id").string));
+
+    // 5) Already-paired host seeing a corrupt/proxy discovery body backs off instead of blocking.
+    const disc_req = try find(try r.event("tls_peer", .{
+        .effect_id = get(fresh_probe, "effect_id").string,
+        .generation = get(fresh_probe, "generation").string,
+        .origin = "https://host.example",
+        .spki_sha256 = pin,
+        .system_trusted = true,
+        .@"error" = @as(?u8, null),
+    }), "http_request");
+    const proxy_html = try r.event("http_response", .{
+        .effect_id = get(disc_req, "effect_id").string,
+        .generation = get(disc_req, "generation").string,
+        .status = 200,
+        .headers = .{},
+        .body_base64 = try auth.encode64(r.arena.allocator(), "<html>502</html>"),
+        .@"error" = @as(?u8, null),
+    });
+    _ = try find(proxy_html, "set_timer");
+    try expect(!r.host.state.auth.blocked and h.eq(r.host.state.auth.phase, "reconnecting"));
 }

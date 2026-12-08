@@ -125,9 +125,13 @@ internal data class TranscriptRenderers(
 /** Transcript-level banner: host gates first (shared with browse), then this thread's own error. */
 internal fun transcriptBanner(state: TranscriptState, nowMs: Long): Banner? {
     val browse = state.browse
-    if (state.fatal) return Banner("Connection unavailable — reopen verde.", error=true)
+    if (state.fatal) return Banner("Connection unavailable. Tap Retry to reconnect.", BannerAction.Retry, error=true)
     if (needsPairing(browse)) return Banner("This phone isn't paired with ${browse.row?.saved?.label ?: "this host"}.", BannerAction.Hosts, error=true)
-    val host = browseBanner(browse.copy(home=null, workspaces=null, savedAtMs=null), nowMs)
+    val host = browseBanner(
+        if (state.thread == null) browse.copy(savedAtMs=null)
+        else browse.copy(home=null, workspaces=null, savedAtMs=null),
+        nowMs,
+    )
     if (host != null && !host.slim) return host
     // A failed approval decision also lands in the thread error; the approval card reports it.
     // S19: a failed send is reported on its message row, not as a chat that couldn't load.
@@ -142,41 +146,51 @@ internal fun transcriptPlaceholder(state: TranscriptState): TranscriptPlaceholde
     val thread = state.thread
     val host = state.browse.host
     val unreachable = host?.connection_notice == true && host.connection in setOf("failed", "reconnecting", "offline")
+    val syncError = state.browse.workspaces?.error != null || state.browse.home?.error != null
     return when {
         thread != null && thread.rows.isNotEmpty() -> null
         thread?.page?.loading == true -> TranscriptPlaceholder.Loading
         thread?.error != null -> TranscriptPlaceholder.Error
         thread != null && !thread.page.loading -> TranscriptPlaceholder.Empty
         state.focusError == "thread_unavailable" -> TranscriptPlaceholder.Missing
-        state.fatal || !state.browse.networkAvailable || host?.phase == "failed" || unreachable || needsPairing(state.browse) -> TranscriptPlaceholder.Offline
+        state.fatal || state.browse.row?.fatal == true || !state.browse.networkAvailable || host?.phase == "failed" || unreachable || needsPairing(state.browse) -> TranscriptPlaceholder.Offline
+        syncError || (state.focusError != null && state.focusError != "unavailable") -> TranscriptPlaceholder.Error
+        state.focusError == "unavailable" -> TranscriptPlaceholder.Offline
         else -> TranscriptPlaceholder.Loading
     }
 }
 
-/** Navigation entry: one [TranscriptModel] per back-stack entry, bound to the selected host. */
+/** Navigation entry: one [TranscriptModel] per back-stack entry, bound to the target or selected host. */
 @Composable
 internal fun ThreadRoute(hosts: HostsModel, browse: BrowseModel, manage: ManageModel, workspaceId: String, threadId: String, onHosts: () -> Unit,
                          onCitation: (FileCitation) -> Unit = {}, onThreadAction: (ThreadSummary, String) -> Unit,
-                         onOpenThread: ((String) -> Unit)? = null, onOpenAgent: ((String, String) -> Unit)? = null, onBack: () -> Unit) {
-    val model: TranscriptModel = viewModel(key = "transcript:$workspaceId:$threadId",
-        factory = viewModelFactory { initializer { TranscriptModel(hosts, browse.state, workspaceId, threadId) } })
+                         onOpenThread: ((String) -> Unit)? = null, onOpenAgent: ((String, String) -> Unit)? = null,
+                         hostId: String? = null, onBack: () -> Unit) {
     val browseState by browse.state.collectAsState()
-    val workspaces = browseState.workspaces?.items.orEmpty()
+    val targetHost = hostId?.takeIf { it.isNotEmpty() } ?: browseState.hostId
+    LaunchedEffect(hostId) {
+        if (!hostId.isNullOrEmpty() && hosts.state.value.active != hostId) {
+            hosts.select(hostId)
+        }
+    }
+    val model: TranscriptModel = viewModel(key = "transcript:${targetHost}:$workspaceId:$threadId",
+        factory = viewModelFactory { initializer { TranscriptModel(hosts, browse.state, workspaceId, threadId, targetHostId = hostId?.takeIf { it.isNotEmpty() }) } })
+    val workspaces = if (browseState.hostId == targetHost) browseState.workspaces?.items.orEmpty() else emptyList()
     val threads = workspaces.find { it.workspace_id == workspaceId }?.threads.orEmpty()
     // Child chats may live in another workspace; this workspace's threads win the lookup.
     val knownThreads = threads + workspaces.filter { it.workspace_id != workspaceId }.flatMap { it.threads }
     val title = threads.find { it.thread_id == threadId }?.title
     val manageState by manage.state.collectAsState()
     val gitClient = LocalGitChangesClient.current
-    val git = if (gitClient == null) null else viewModel<GitChangesModel>(key = "git:${browseState.hostId}:${System.identityHashCode(gitClient)}:$workspaceId:$threadId",
+    val git = if (gitClient == null) null else viewModel<GitChangesModel>(key = "git:${targetHost}:${System.identityHashCode(gitClient)}:$workspaceId:$threadId",
         factory = viewModelFactory { initializer { GitChangesModel(GitChat(workspaceId, threadId), gitClient) } })
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
     LaunchedEffect(git, lifecycleState) { if (lifecycleState == Lifecycle.State.RESUMED) git?.focus() }
     // An "Ask agent" selection from the file or diff viewer arrives with this navigation.
-    LaunchedEffect(model) { PromptHandoff.take(browseState.hostId, workspaceId, threadId)?.let(model.composer::ask) }
+    LaunchedEffect(model) { PromptHandoff.take(targetHost, workspaceId, threadId)?.let(model.composer::ask) }
     // A Changes-view Comment arrives as draft text: appended and focused, never sent.
-    LaunchedEffect(model) { CommentHandoff.take(browseState.hostId, workspaceId, threadId)?.let(model.composer::appendComment) }
-    TranscriptScreen(model, title, onBack, onHosts, browse::refresh, onCitation,
+    LaunchedEffect(model) { CommentHandoff.take(targetHost, workspaceId, threadId)?.let(model.composer::appendComment) }
+    TranscriptScreen(model, title, onBack, onHosts, { targetHost?.let(hosts::retry); browse.refresh() }, onCitation,
         canEditThread = manageState.view?.can_create_threads == true, onThreadAction = onThreadAction,
         gitChanges = git, threads = knownThreads, onOpenThread = onOpenThread, onOpenAgent = onOpenAgent, bottomBar = { m, s -> ChatComposer(m, s) })
 }
@@ -333,9 +347,10 @@ internal fun TranscriptScreen(
         gitChanges?.let { GitChangesHeader(it) }
         LocalCompanionOrigin.current(model.workspaceId, model.threadId)?.let { CompanionOriginStrip(it) }
         LocalCompanionAsked.current(model.workspaceId, model.threadId).takeIf { it.isNotEmpty() }?.let { AskedChips(it) }
+        val retryAll = { onRetryConnection(); model.retry() }
         val banner = transcriptBanner(state, now)
         banner?.takeUnless { it.slim }?.let { banner ->
-            BannerCard(banner, onRetry = { if (state.thread?.error != null) model.retry() else onRetryConnection() }, onHosts = onHosts)
+            BannerCard(banner, onRetry = retryAll, onHosts = onHosts)
         }
         // A-KB: a tap on the transcript (not taken by a control) or a scroll drag puts the keyboard away.
         val dismissKeyboard = rememberKeyboardDismiss()
@@ -389,7 +404,7 @@ internal fun TranscriptScreen(
             CompositionLocalProvider(LocalDismissKeyboard provides dismissKeyboard, LocalNewestFocus provides newestFocus, LocalGroupTab provides groupTab) {
             when (val placeholder = transcriptPlaceholder(state)) {
                 null -> TranscriptList(items, state, context, renderers, jump = jump)
-                else -> Placeholder(placeholder, model)
+                else -> Placeholder(placeholder, retryAll)
             }
             }
             banner?.takeIf { it.slim }?.let { SlimBanner(it.text, Modifier.align(Alignment.TopCenter).padding(top = 8.dp)) }
@@ -457,17 +472,20 @@ internal fun BannerCard(banner: Banner, onRetry: () -> Unit, onHosts: () -> Unit
 }
 
 @Composable
-private fun Placeholder(kind: TranscriptPlaceholder, model: TranscriptModel) {
+private fun Placeholder(kind: TranscriptPlaceholder, onRetry: () -> Unit) {
     Column(Modifier.fillMaxSize().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically)) {
         when (kind) {
             TranscriptPlaceholder.Loading -> { CircularProgressIndicator(); Text("Loading conversation…") }
             TranscriptPlaceholder.Missing -> Text("This chat is no longer on the host.")
-            TranscriptPlaceholder.Offline -> Text("This conversation will load when the host is reachable.")
+            TranscriptPlaceholder.Offline -> {
+                Text("This conversation will load when the host is reachable.")
+                Button(onClick = onRetry) { Text("Retry") }
+            }
             TranscriptPlaceholder.Empty -> Text("No messages yet.")
             TranscriptPlaceholder.Error -> {
                 Text("Couldn't load this conversation.")
-                Button(onClick = model::retry) { Text("Retry loading") }
+                Button(onClick = onRetry) { Text("Retry loading") }
             }
         }
     }

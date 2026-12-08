@@ -41,6 +41,7 @@ class MultiHostSwitchTest {
     private val cache = ViewCache(cacheStore)
     private val signals = FakeSignals()
     private val cores = ConcurrentHashMap<String, TwoHostCore>()
+    private val createCounts = ConcurrentHashMap<String, Int>()
 
     private fun await(timeoutMs: Long = 5_000, condition: () -> Boolean) = compose.waitUntil(timeoutMs) {
         shadowOf(Looper.getMainLooper()).idle()
@@ -93,6 +94,7 @@ class MultiHostSwitchTest {
                         val fake = TwoHostCore(saved).also {
                             configure(it)
                             cores[saved.id] = it
+                            createCounts[saved.id] = (createCounts[saved.id] ?: 0) + 1
                         }
                         CoreHost.create(
                             dev.verdeai.core.Config(1, saved.id, saved.label, null, null, 1, "", 0uL),
@@ -503,6 +505,82 @@ class MultiHostSwitchTest {
         assertTrue(repairBanner.text.contains("Pair again", ignoreCase = true))
     }
 
+    @Test fun deadCoreSessionReopensViaRetryAndMultiHostForegroundWithoutRelaunch() {
+        launch { core ->
+            core.syncDelayMs = 15
+            core.refreshDelayMs = 30
+            core.setDataset(hostDataset(core.saved.id, version = 1))
+        }
+        await { browse.state.value.hostId == "lightning" && browse.state.value.hasSynced && cores["sls"]?.synced == true }
+        assertEquals(1, createCounts["lightning"])
+        assertEquals(1, createCounts["sls"])
+
+        // 1) Simulate fatal CoreHost failure on Lightning (matches 15:19 Fold "Lightning offline" + "Connection unavailable").
+        val deadLightning = cores["lightning"]!!
+        deadLightning.failNextHandle = true
+        runCatching { pushCoreState("lightning") }
+        await { hosts.state.value.rows.find { it.saved.id == "lightning" }?.fatal == true }
+        assertTrue(browse.state.value.fatal || browse.state.value.row?.fatal == true)
+        val fatalBanner = browseBanner(browse.state.value, NOW)
+        assertNotNull(fatalBanner)
+        assertEquals(BannerAction.Retry, fatalBanner!!.action)
+
+        // Manual retry reopens a fresh CoreHost, clears fatal, and reconnects without relaunch.
+        compose.runOnUiThread { hosts.retry("lightning") }
+        await { (createCounts["lightning"] ?: 0) >= 2 }
+        await { hosts.state.value.rows.find { it.saved.id == "lightning" }?.fatal == false }
+        await { browse.state.value.hostId == "lightning" && browse.state.value.host?.connection == "ready" && visibleChatTitles(browse.state.value).any { it.contains("Lightning") } }
+        assertTrue("Old dead CoreHost must be freed on reopen", deadLightning.freed)
+
+        // 2) Both Lightning (active) and SLS (non-active) fail transiently -> foreground resume recovers BOTH hosts.
+        cores["lightning"]!!.enterFailed(
+            error = LocalError(domain = "auth", code = "cancelled", message = "Connection failed", retryable = false),
+            nextDataset = hostDataset("lightning", version = 2),
+        )
+        cores["sls"]!!.enterFailed(
+            error = LocalError(domain = "auth", code = "cancelled", message = "Connection failed", retryable = false),
+            nextDataset = hostDataset("sls", version = 2),
+        )
+        pushCoreState("lightning")
+        pushCoreState("sls")
+        await { hosts.state.value.rows.find { it.saved.id == "sls" }?.view?.connection == "failed" }
+
+        signals.foreground.value = false
+        await { hosts.state.value.rows.find { it.saved.id == "lightning" }?.view?.lifecycle == Lifecycle.background }
+        signals.foreground.value = true
+        await { hosts.state.value.rows.find { it.saved.id == "lightning" }?.view?.connection == "ready" }
+        await { hosts.state.value.rows.find { it.saved.id == "sls" }?.view?.connection == "ready" }
+        await { exists(listRow("sls", "SLS Chat v2")) && exists(listRow("lightning", "Lightning Chat v2")) }
+    }
+
+    @Test fun remoteSlsThreadRecoversTranscriptAndComposerAfterHostSwitchAndInitialFocusFailure() {
+        launch { core ->
+            core.syncDelayMs = 15
+            core.refreshDelayMs = 30
+            core.setDataset(hostDataset(core.saved.id, version = 1))
+            if (core.saved.id == "sls") {
+                core.enableThread = true
+                core.failFirstFocus = true
+            }
+        }
+        await { browse.state.value.hostId == "lightning" && browse.state.value.hasSynced && cores["sls"]?.synced == true }
+
+        // Open SLS thread directly from All-devices list while active host is Lightning.
+        // First focus fails transiently (reproducing stalled "Loading conversation…" / "Loading…");
+        // refreshing/re-syncing SLS recovers BOTH transcript rows and composer on target host SLS without duplicate sends.
+        compose.onNode(listRow("sls", "SLS Chat v1"), useUnmergedTree = true).performClick()
+        await { hosts.state.value.active == "sls" }
+        await { cores["sls"]!!.focusCount >= 1 }
+        // Trigger a sync ready edge on SLS after the first focus failure.
+        val sls = cores["sls"]!!
+        sls.failFirstFocus = false
+        compose.runOnUiThread { hosts.retry("sls") }
+        await { exists(hasText("SLS transcript body", substring = true)) }
+        // Composer is hydrated (not stuck on "Loading…").
+        assertFalse(exists(hasText("Loading conversation…", substring = true)))
+        assertFalse(exists(hasText("Loading…", substring = true)))
+    }
+
     @Test fun oversizedHostCacheCompactsAndPreservesOpenChats() = runBlocking(timeout = BLOCK_TIMEOUT_MS) {
         assertTrue(saveOversizedHost("busy-host"))
         val loaded = cache.load("busy-host")
@@ -626,6 +704,12 @@ class MultiHostSwitchTest {
         @Volatile private var loading = false
         @Volatile private var inBackoff = false
         @Volatile var unreachable = false
+        @Volatile var failNextHandle = false
+        @Volatile var enableThread = false
+        @Volatile var failFirstFocus = false
+        @Volatile var focusCount = 0
+        @Volatile private var focusedKey: Pair<String, String>? = null
+        @Volatile private var operations = mutableListOf<Operation>()
         private var network = true
         private var sequence = 0
 
@@ -676,9 +760,14 @@ class MultiHostSwitchTest {
         override fun create(config: ByteArray) = 1L
 
         override fun handle(host: Long, event: ByteArray): ByteArray {
+            if (failNextHandle) {
+                failNextHandle = false
+                throw CoreFailure(7)
+            }
             val decoded = CoreJson.decodeFromString<Event>(event.decodeToString())
             events.add(decoded)
             val effects = mutableListOf<Effect>()
+            val changed = mutableListOf("hosts", "home", "workspaces", "attention")
             fun timer(id: String, delay: Long) {
                 effects.add(EffectSetTimer("t${sequence++}", "1", id, delay, "test"))
             }
@@ -746,25 +835,101 @@ class MultiHostSwitchTest {
                         timer("refresh", refreshDelayMs)
                     }
                 }
+                is EventFocus -> {
+                    val wsId = decoded.workspace_id
+                    val thId = decoded.thread_id
+                    if (enableThread && wsId != null && thId != null) {
+                        focusCount++
+                        if (failFirstFocus) {
+                            operations.add(Operation(decoded.intent_id, "failed", LocalError(domain = "chat", code = "unavailable", message = "Temporarily unavailable", retryable = true)))
+                            changed.add("operations")
+                        } else {
+                            focusedKey = wsId to thId
+                            operations.add(Operation(decoded.intent_id, "succeeded", null))
+                            changed.add("operations")
+                            changed.add(chatSelector("thread", wsId, thId))
+                            changed.add(chatSelector("composer", wsId, thId))
+                        }
+                    } else if (wsId == null && thId == null) {
+                        focusedKey = null
+                    }
+                }
                 else -> Unit
             }
-            effects.add(EffectStateChanged("s${sequence++}", "1", "${sequence}", listOf("hosts", "home", "workspaces", "attention")))
+            effects.add(EffectStateChanged("s${sequence++}", "1", "${sequence}", changed))
             return CoreJson.encodeToString(EffectBatch(1, "$sequence", effects)).encodeToByteArray()
         }
 
-        override fun query(host: Long, selector: String): ByteArray = when (selector) {
-            "home" -> CoreJson.encodeToString(
+        override fun query(host: Long, selector: String): ByteArray = when {
+            selector == "home" -> CoreJson.encodeToString(
                 if (synced) HomeQuery(1, "$sequence", dataset.home.copy(loading = loading, stale = row.sync_state == "stale", error = syncError), null)
                 else HomeQuery(1, "$sequence", HomeView(emptyList(), loading, false, emptyList(), syncError), null)
             )
-            "workspaces" -> CoreJson.encodeToString(
+            selector == "workspaces" -> CoreJson.encodeToString(
                 if (synced) WorkspacesQuery(1, "$sequence", dataset.workspaces.copy(loading = loading, stale = row.sync_state == "stale", error = syncError), null)
                 else WorkspacesQuery(1, "$sequence", WorkspacesView(emptyList(), loading, false, syncError, HistoryView("", emptyList(), null, loading, syncError)), null)
             )
-            "attention" -> CoreJson.encodeToString(
+            selector == "attention" -> CoreJson.encodeToString(
                 if (synced) AttentionQuery(1, "$sequence", dataset.attention.copy(loading = loading), null)
                 else AttentionQuery(1, "$sequence", AttentionView(emptyList(), 0, loading), null)
             )
+            selector == "operations" -> CoreJson.encodeToString(
+                OperationsQuery(1, "$sequence", OperationsView(operations.toList()), null)
+            )
+            selector.startsWith("thread:") && focusedKey != null -> {
+                val (wsId, thId) = focusedKey!!
+                val summary = dataset.workspaces.items.find { it.workspace_id == wsId }?.threads?.find { it.thread_id == thId }
+                    ?: ThreadSummary(workspace_id = wsId, thread_id = thId, title = "SLS Chat", provider = "claude", model = "claude", cwd = "/sls", open = true, archived = false, last_activity_at_ms = NOW, status = "idle", history_bucket = "Today", state = "idle")
+                CoreJson.encodeToString(
+                    ThreadQuery(
+                        1,
+                        "$sequence",
+                        ChatThreadView(
+                            thread = summary,
+                            rows = listOf(
+                                ChatRow(
+                                    id = "m-1",
+                                    role = "assistant",
+                                    author = "Claude",
+                                    body = "SLS transcript body",
+                                    created_at_ms = NOW,
+                                    delivery = "committed",
+                                    message_id = "m-1",
+                                )
+                            ),
+                            page = ChatPage(false, null, false),
+                            turn = null,
+                            approval = null,
+                            usage = null,
+                            stale = false,
+                            error = null,
+                        ),
+                        null,
+                    )
+                )
+            }
+            selector.startsWith("composer:") && focusedKey != null -> {
+                CoreJson.encodeToString(
+                    ComposerQuery(
+                        1,
+                        "$sequence",
+                        ChatComposerView(
+                            draft = ChatDraft(revision = "1", text = "", attachments = emptyList(), persisted = true),
+                            selection = ChatSelection(provider = "claude", model = "claude", effort = "", access = "", speed = ""),
+                            catalogs = ChatCatalogs(),
+                            mentions = emptyList(),
+                            provider_ready = true,
+                            can_send = true,
+                            can_stop = false,
+                            send_operation = null,
+                            followup = null,
+                            shell_confirmation = null,
+                            error = null,
+                        ),
+                        null,
+                    )
+                )
+            }
             else -> CoreJson.encodeToString(HostsQuery(1, "$sequence", HostsView(listOf(row), emptyList()), null))
         }.encodeToByteArray()
 

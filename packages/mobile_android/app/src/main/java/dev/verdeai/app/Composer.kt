@@ -355,7 +355,12 @@ internal fun ChatComposer(model: TranscriptModel, state: TranscriptState,
             }
             if (dense) extras()
             val placeholder = when {
-                view == null -> "Loading…"
+                view == null -> when (transcriptPlaceholder(state)) {
+                    TranscriptPlaceholder.Offline -> "Offline — reconnect to send."
+                    TranscriptPlaceholder.Error -> "Couldn't load composer — retry above."
+                    TranscriptPlaceholder.Missing -> "This chat is no longer on the host."
+                    else -> "Loading…"
+                }
                 !ready -> "Offline. Your draft is kept."
                 running -> followupHint(null, kind)
                 compact && placeholderText != null -> placeholderText

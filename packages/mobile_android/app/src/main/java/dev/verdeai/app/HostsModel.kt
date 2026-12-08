@@ -39,6 +39,10 @@ internal class HostsModel(private val store: SecureStore,
     private var foreground = false
     private var network: NetworkState? = null
     private val opened = MutableStateFlow<Set<String>>(emptySet())
+    private val mutableSessionVersions = MutableStateFlow<Map<String, Int>>(emptyMap())
+    /** Increments whenever a host's core session is reopened so observers re-bind cleanly. */
+    val sessionVersions: StateFlow<Map<String, Int>> = mutableSessionVersions.asStateFlow()
+    private val lastAutoReopenMs = mutableMapOf<String, Long>()
     private var pendingLink: String? = null
     private var pendingSelection: Pair<String, () -> Unit>? = null
     private var selecting = false
@@ -114,6 +118,56 @@ internal class HostsModel(private val store: SecureStore,
             try { pairing.coreHost().operations.collect { value ->
                 row(saved.id) { it.copy(operation=value?.data?.items?.find { op -> op.intent_id == operations[saved.id] }) }
             } } catch (_: Exception) { row(saved.id) { it.copy(fatal=true) } }
+        }
+    }
+    private fun reopen(id: String) {
+        if (closed) return
+        val saved = catalog.hosts.find { it.id == id } ?: return
+        observers.remove(id)?.cancel()
+        sessions.remove(id)?.dispose()
+        operations.remove(id)
+        opened.update { it - id }
+        row(id) { it.copy(fatal = false, busy = false, operation = null) }
+        open(saved)
+        mutableSessionVersions.update { it + (id to ((it[id] ?: 0) + 1)) }
+    }
+    private fun recoverAllHosts() {
+        if (closed || state.value.loading || !foreground) return
+        val netAvailable = network?.available != false
+        if (!netAvailable) return
+        val nowMs = android.os.SystemClock.elapsedRealtime()
+        for (row in state.value.rows) {
+            val id = row.saved.id
+            if (row.fatal) {
+                val last = lastAutoReopenMs[id]
+                if (last == null || nowMs - last >= AUTO_REOPEN_COOLDOWN_MS) {
+                    lastAutoReopenMs[id] = nowMs
+                    reopen(id)
+                }
+                continue
+            }
+            val view = row.view ?: continue
+            if (view.auth_state != "paired" || view.trust_proposal != null || view.update_required) continue
+            val inBackoff = view.phase == "reconnecting" || view.retry_at_ms != null
+            val recoverableFailure = (view.phase == "failed" || view.connection == "failed") &&
+                (view.error == null || view.error.code !in TERMINAL_HOST_ERRORS)
+            if (inBackoff || recoverableFailure) {
+                val session = sessions[id] ?: continue
+                scope.launch {
+                    try {
+                        session.coreHost().send { n, w ->
+                            EventRetryConnection(now_ms = n, wall_time_ms = w, intent_id = UUID.randomUUID().toString())
+                        }
+                    } catch (_: CoreInputRejected) { }
+                    catch (_: Exception) {
+                        val prev = lastAutoReopenMs[id]
+                        if (prev == null || android.os.SystemClock.elapsedRealtime() - prev >= AUTO_REOPEN_COOLDOWN_MS) {
+                            lastAutoReopenMs[id] = android.os.SystemClock.elapsedRealtime()
+                            reopen(id)
+                        }
+                    }
+                }
+            }
         }
     }
     private fun row(id: String, change: (HostRow) -> HostRow) {
@@ -257,21 +311,34 @@ internal class HostsModel(private val store: SecureStore,
     fun foreground(active: Boolean) {
         foreground=active
         sessions.values.forEach { it.foreground(active) }
-        if (active) schedulePeerReconcile()
+        if (active) {
+            recoverAllHosts()
+            schedulePeerReconcile()
+        }
     }
     fun network(state: NetworkState) {
         network=state
         sessions.values.forEach { it.network(state) }
-        if (state.available) schedulePeerReconcile()
+        if (state.available) {
+            recoverAllHosts()
+            schedulePeerReconcile()
+        }
     }
     fun signOut(id: String, forget: Boolean = false) = action(id) { core, intent ->
         core.send { n,w -> if (forget) EventForgetHost(now_ms=n, wall_time_ms=w, intent_id=intent, host_id=id)
             else EventSignOut(now_ms=n, wall_time_ms=w, intent_id=intent, host_id=id) }
     }
-    fun retry(id: String) = action(id) { core, intent ->
-        core.send { n,w -> EventRetryConnection(now_ms=n, wall_time_ms=w, intent_id=intent) }
+    fun retry(id: String) {
+        val row = state.value.rows.find { it.saved.id == id } ?: return
+        if (row.fatal) {
+            reopen(id)
+            return
+        }
+        action(id, reopenOnFailure = true) { core, intent ->
+            core.send { n,w -> EventRetryConnection(now_ms=n, wall_time_ms=w, intent_id=intent) }
+        }
     }
-    private fun action(id: String, block: suspend (CoreHost, String) -> Unit) {
+    private fun action(id: String, reopenOnFailure: Boolean = false, block: suspend (CoreHost, String) -> Unit) {
         val row = state.value.rows.find { it.saved.id == id } ?: return
         if (row.busy || row.operation?.state == "pending" || row.fatal) return
         val session = sessions[id] ?: return
@@ -279,10 +346,18 @@ internal class HostsModel(private val store: SecureStore,
         operations[id]=intent
         row(id) { it.copy(busy=true, operation=null) }
         scope.launch {
+            var reopened = false
             try { block(session.coreHost(), intent) }
             catch (_: CoreInputRejected) { mutableState.update { it.copy(error="This host is still loading or finishing an action. Try again shortly.") } }
-            catch (_: Exception) { row(id) { it.copy(fatal=true) } }
-            finally { row(id) { it.copy(busy=false) } }
+            catch (_: Exception) {
+                if (reopenOnFailure) {
+                    reopened = true
+                    reopen(id)
+                } else {
+                    row(id) { it.copy(fatal=true) }
+                }
+            }
+            finally { if (!reopened) row(id) { it.copy(busy=false) } }
         }
     }
     /** Catalog removal is allowed only after the core confirms its secure-store deletes. */
@@ -307,12 +382,18 @@ internal class HostsModel(private val store: SecureStore,
     }
     companion object {
         const val CATALOG_KEY = "android/1/hosts"
+        const val AUTO_REOPEN_COOLDOWN_MS = 10_000L
         val WIPED = setOf("unpaired", "signing_out", "signed_out")
+        val TERMINAL_HOST_ERRORS = setOf(
+            "repair_required", "trust_denied", "exchange_uncertain",
+            "stored_profile_invalid", "stored_credential_invalid",
+            "update_required", "runtime_changed", "identity_rejected",
+        )
     }
 }
 
 internal fun hostStatus(row: HostRow): String = when {
-    row.fatal -> "Connection unavailable — reopen verde"
+    row.fatal -> "Connection unavailable — tap Retry"
     row.view == null || row.view.auth_state == "loading" -> "Loading"
     row.view.auth_state == "signed_out" -> "Signed out"
     row.view.auth_state == "signing_out" -> "Removing local data"

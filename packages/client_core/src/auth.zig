@@ -259,9 +259,10 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
             return false;
         } else {
             try cancelRetry(tx);
-            if (tx.state.rpc.phase == .failed and canRecoverPaired(&tx.state)) {
-                suspendSession(tx);
-                try tx.invalidateTransport();
+            // A manual retry while not ready tears down any hung probe, auth request,
+            // or stale socket so recovery starts cleanly from `tls_probe`.
+            if (!h.link.ready(&tx.state) and canRecoverPaired(&tx.state)) {
+                try resetForReconnect(tx);
             }
         }
         tx.state.host_error = null;
@@ -606,7 +607,13 @@ pub fn complete(tx: *h.Transaction, p: h.Pending, event: V) E!bool {
     }
     finishResponse(tx, p, event) catch |err| {
         if (err == error.OutOfMemory) return err;
-        fail(tx, "protocol_rejected", false);
+        // An already-paired host seeing a truncated/proxy body during a transient gateway
+        // restart backs off and retries instead of permanently blocking until force-close.
+        if (eq(tx.state.auth_state, "paired") and s.pair == null and canRecoverPaired(&tx.state)) {
+            try retry(tx, p.key);
+        } else {
+            fail(tx, "protocol_rejected", false);
+        }
     };
     return true;
 }
@@ -623,7 +630,11 @@ fn finishResponse(tx: *h.Transaction, p: h.Pending, event: V) E!void {
     if (eq(p.key, "auth_discovery")) {
         remote.pair_client.validateDirectDiscovery(a, endpoint(tx).?, body) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            fail(tx, "discovery_rejected", false);
+            if (eq(tx.state.auth_state, "paired") and s.pair == null and canRecoverPaired(&tx.state)) {
+                try retry(tx, p.key);
+            } else {
+                fail(tx, "discovery_rejected", false);
+            }
             return;
         };
         const pin: Pin = .{ .origin = try h.string(value, "https_url"), .wss_url = try h.string(value, "wss_url"), .spki_sha256 = s.observed_spki.?, .runtime_id = try h.string(value, "runtime_id"), .instance_id = try h.string(value, "instance_id") };

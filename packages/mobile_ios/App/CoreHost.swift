@@ -141,8 +141,10 @@ actor CoreHost {
     private let events: AsyncStream<Event>
     private let continuation: AsyncStream<Event>.Continuation
     private var pump: Task<Void, Never>?
-    private var timers: [String: Task<Void, Never>] = [:]
+    private var timers: [String: (id: UUID, task: Task<Void, Never>)] = [:]
     private var publication: Task<Void, Never>?
+    private var lastNowMs: Int64 = 0
+    private let uptimeMs: () -> Int64
     private var stopped = false
     private let terminalBridge: TerminalBridge
     // Output for an unregistered terminal reports `unavailable`.
@@ -153,15 +155,23 @@ actor CoreHost {
 
     init(core: HostCore, store: CoreViewStore,
          transport: CoreTransport = SessionTransport(), storage: SecureStorage = KeychainStorage(),
-         terminals: TerminalBridge = NativeTerminalBridge.shared) {
+         terminals: TerminalBridge = NativeTerminalBridge.shared,
+         uptimeMs: @escaping () -> Int64 = { Int64(ProcessInfo.processInfo.systemUptime * 1000) }) {
         self.core = core
         self.store = store
         self.transport = transport
         self.storage = storage
+        self.uptimeMs = uptimeMs
         terminalBridge = terminals
         let channel = AsyncStream<Event>.makeStream()
         events = channel.stream
         continuation = channel.continuation
+    }
+
+    private func monotonicNowMs() -> Int64 {
+        let raw = uptimeMs()
+        if raw > lastNowMs { lastNowMs = raw }
+        return lastNowMs
     }
 
     static func live(hostID: String, label: String, httpsURL: String?, wssURL: String?,
@@ -180,9 +190,13 @@ actor CoreHost {
 
     /// The actor stamps time at delivery, including user intents and async completions.
     func send(_ event: Event) throws {
+        try send(event, allowRejected: false)
+    }
+
+    private func send(_ event: Event, allowRejected: Bool) throws {
         var shutdown = false
         if case .shutdown = event { shutdown = true }
-        try deliver(recoverable: Self.recoverable(event), shutdown: shutdown) {
+        try deliver(recoverable: allowRejected || Self.recoverable(event), shutdown: shutdown) {
             let encoded = try JSONEncoder().encode(event)
             guard case .object(let object) = try JSONDecoder().decode(JSONValue.self, from: encoded) else {
                 throw CoreBridgeError.invalidOutput
@@ -213,7 +227,7 @@ actor CoreHost {
         }
         do {
             var object = try build()
-            object["now_ms"] = .integer(Int64(ProcessInfo.processInfo.systemUptime * 1000))
+            object["now_ms"] = .integer(monotonicNowMs())
             object["wall_time_ms"] = .integer(Int64(Date().timeIntervalSince1970 * 1000))
             let output: Data
             do { output = try core.handle(JSONEncoder().encode(JSONValue.object(object))) }
@@ -361,7 +375,9 @@ actor CoreHost {
     }
     private func receive(_ event: Event) {
         guard !stopped else { return }
-        do { try send(event) } catch { /* send publishes a fixed, non-sensitive failure. */ }
+        do { try send(event, allowRejected: true) }
+        catch CoreBridgeError.rejected { /* Stale or late async completion rejected cleanly; host remains usable. */ }
+        catch { /* send publishes a fixed, non-sensitive failure. */ }
     }
     private func dispatch(_ effects: [Effect]) throws {
         var updates: [String: Data] = [:]
@@ -372,16 +388,20 @@ actor CoreHost {
         for effect in effects {
             switch effect {
             case .set_timer(let value):
-                timers.removeValue(forKey: value.timer_id)?.cancel()
-                timers[value.timer_id] = Task {
+                timers.removeValue(forKey: value.timer_id)?.task.cancel()
+                let token = UUID()
+                let task = Task {
                     do { try await Task.sleep(nanoseconds: UInt64(value.delay_ms) * 1_000_000) }
                     catch { return }
                     guard !Task.isCancelled else { return }
                     emit(.timer_fired(EventTimerFired(now_ms: 0, wall_time_ms: 0,
                          timer_id: value.timer_id, generation: value.generation)))
-                    self.timers.removeValue(forKey: value.timer_id)
+                    if self.timers[value.timer_id]?.id == token {
+                        self.timers.removeValue(forKey: value.timer_id)
+                    }
                 }
-            case .cancel_timer(let value): timers.removeValue(forKey: value.timer_id)?.cancel()
+                timers[value.timer_id] = (token, task)
+            case .cancel_timer(let value): timers.removeValue(forKey: value.timer_id)?.task.cancel()
             case .secure_store_get, .secure_store_put, .secure_store_delete:
                 emit(storage.execute(effect))
             case .state_changed(let value):
@@ -418,7 +438,7 @@ actor CoreHost {
         continuation.finish()
         pump?.cancel()
         pump = nil
-        timers.values.forEach { $0.cancel() }
+        timers.values.forEach { $0.task.cancel() }
         timers.removeAll()
         transport.stop()
         threadCache.clear()
@@ -432,13 +452,13 @@ actor CoreHost {
             // Explicit shutdown is preferred. Dropping a host still seals the
             // native lifecycle before tearing down all owned platform work.
             let event = Event.shutdown(EventShutdown(
-                now_ms: Int64(ProcessInfo.processInfo.systemUptime * 1000),
+                now_ms: max(lastNowMs, uptimeMs()),
                 wall_time_ms: Int64(Date().timeIntervalSince1970 * 1000)))
             if let bytes = try? JSONEncoder().encode(event) { _ = try? core.handle(bytes) }
         }
         continuation.finish()
         pump?.cancel()
-        timers.values.forEach { $0.cancel() }
+        timers.values.forEach { $0.task.cancel() }
         transport.stop()
         core.close()
     }

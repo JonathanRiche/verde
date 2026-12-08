@@ -103,9 +103,10 @@ class EffectExecutor(
             }
             is EffectSetTimer -> {
                 timers.remove(effect.timer_id)?.cancel()
-                val job = scope.launch(start = CoroutineStart.LAZY) {
+                lateinit var job: Job
+                job = scope.launch(start = CoroutineStart.LAZY) {
                     delay(effect.delay_ms.coerceAtLeast(0))
-                    timers.remove(effect.timer_id)
+                    timers.remove(effect.timer_id, job)
                     emit { n, w -> EventTimerFired(now_ms=n, wall_time_ms=w, timer_id=effect.timer_id, generation=effect.generation) }
                 }
                 timers[effect.timer_id] = job
@@ -440,6 +441,7 @@ class EffectExecutor(
                 }
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { state.finish(code, true, null, SocketTraceEvent.PeerClose) }
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    evictPool()
                     response?.close(); state.finish(null, false, transport(t))
                 }
             })

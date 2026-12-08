@@ -727,7 +727,11 @@ internal class CompanionModel(
     private var planner: ScheduleController? = null
 
     init {
-        scope.launch { browse.map { it.hostId }.distinctUntilChanged().collectLatest { id -> observe(id) } }
+        scope.launch {
+            combine(browse.map { it.hostId }.distinctUntilChanged(), hosts.sessionVersions) { id, versions ->
+                id to (id?.let { versions[it] } ?: 0)
+            }.distinctUntilChanged().collectLatest { (id, _) -> observe(id) }
+        }
     }
 
     private suspend fun observe(id: String?) = coroutineScope {

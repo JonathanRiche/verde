@@ -16,6 +16,13 @@ private final class HostsCore: HostCore {
     private let offline: Bool
     private let holdDelete: Bool
     var rejectRetry = false
+    var failNextHandle = false
+    var enableThread = false
+    var failFirstFocus = false
+    var catalogReady = true
+    var focusCount = 0
+    private var focusedKey: (String, String)?
+    private var workspaces: [Workspace] = []
 
     init(_ saved: SavedHost, offline: Bool, revoked: Bool, holdDelete: Bool) {
         self.saved = saved
@@ -24,10 +31,46 @@ private final class HostsCore: HostCore {
         row = hostView(saved.id, saved.label, phase: offline ? "failed" : "ready", auth: revoked ? "repair_required" : "paired")
     }
 
+    func setReadyStale() {
+        lock.lock(); defer { lock.unlock() }
+        row.phase = "ready"
+        row.sync_state = "stale"
+        row.connection = "ready"
+        row.connection_notice = false
+        row.error = nil
+    }
+
+    func setFailed() {
+        lock.lock(); defer { lock.unlock() }
+        row.phase = "failed"
+        row.connection = "failed"
+        row.connection_notice = true
+        row.error = LocalError(domain: "auth", code: "cancelled", message: "Connection failed", retryable: false)
+    }
+
+    func publishCatalog(ws: String, thread: String, title: String) {
+        lock.lock(); defer { lock.unlock() }
+        let summary = ThreadSummary(workspace_id: ws, thread_id: thread, title: title, provider: "claude", model: "claude",
+                                    cwd: "/sls", open: true, archived: false, last_activity_at_ms: 1_700_000_000_000,
+                                    status: "idle", history_bucket: "Today")
+        workspaces = [Workspace(workspace_id: ws, label: "mirage", path: "/sls", open: true, panes: [], threads: [summary])]
+        catalogReady = true
+        row.phase = "ready"
+        row.sync_state = "ready"
+        row.connection = "ready"
+        row.connection_notice = false
+        row.error = nil
+    }
+
     func handle(_ bytes: Data) throws -> Data {
         lock.lock(); defer { lock.unlock() }
+        if failNextHandle {
+            failNextHandle = false
+            throw CoreBridgeError.status(7)
+        }
         let event = try JSONDecoder().decode(Event.self, from: bytes)
         var effects: [Effect] = []
+        var scopes = ["hosts", "operations", "workspaces"]
         func next() -> String { sequence += 1; return "e\(sequence)" }
         func delete() {
             effects.append(.secure_store_delete(EffectSecureStoreDelete(effect_id: next(), generation: "1",
@@ -59,6 +102,28 @@ private final class HostsCore: HostCore {
         case .retry_connection(let e):
             if rejectRetry { throw CoreBridgeError.status(5) }
             if op?.error?.code == "sign_out_delete_failed" { wipe(e.intent_id) }
+            else if row.auth_state == "paired" {
+                row.phase = "ready"
+                row.sync_state = "ready"
+                row.connection = "ready"
+                row.connection_notice = false
+                row.error = nil
+            }
+        case .focus(let e):
+            if enableThread, let ws = e.workspace_id, let th = e.thread_id {
+                focusCount += 1
+                if failFirstFocus {
+                    op = CoreOperation(intent_id: e.intent_id, state: "failed",
+                                       error: LocalError(domain: "chat", code: "unavailable", message: "Temporarily unavailable", retryable: true))
+                } else {
+                    focusedKey = (ws, th)
+                    op = CoreOperation(intent_id: e.intent_id, state: "succeeded", error: nil)
+                    scopes.append(chatSelector("thread", ws, th))
+                    scopes.append(chatSelector("composer", ws, th))
+                }
+            } else if e.workspace_id == nil && e.thread_id == nil {
+                focusedKey = nil
+            }
         case .timer_fired(let e) where e.timer_id == "delete":
             delete()
         case .secure_store_done(let e):
@@ -78,7 +143,7 @@ private final class HostsCore: HostCore {
         }
         events.append(event)
         effects.append(.state_changed(EffectStateChanged(effect_id: next(), generation: "1",
-            revision: String(sequence), scopes: ["hosts", "operations"])))
+            revision: String(sequence), scopes: scopes)))
         return try encoded(EffectBatch(api_version: 1, revision: String(sequence), effects: effects))
     }
 
@@ -87,6 +152,39 @@ private final class HostsCore: HostCore {
         if selector == "operations" {
             return try encoded(OperationsQuery(api_version: 1, revision: String(sequence),
                 data: OperationsView(items: op.map { [$0] } ?? []), error: nil))
+        }
+        if selector == "workspaces" {
+            return try encoded(WorkspacesQuery(api_version: 1, revision: String(sequence),
+                data: WorkspacesView(items: catalogReady ? workspaces : [], loading: !catalogReady, stale: false, error: nil,
+                                     history: HistoryView(query: "", items: [], next_cursor: nil, loading: false, error: nil)),
+                error: nil))
+        }
+        if selector.hasPrefix("thread:"), let (ws, th) = focusedKey {
+            let summary = ThreadSummary(workspace_id: ws, thread_id: th, title: "Fall Email Data Pipeline", provider: "claude",
+                                        model: "claude", cwd: "/sls", open: true, archived: false, last_activity_at_ms: 1_700_000_000_000,
+                                        status: "idle", history_bucket: "Today")
+            return try encoded(ThreadQuery(api_version: 1, revision: String(sequence),
+                data: ChatThreadView(thread: summary,
+                                     rows: [ChatRow(id: "m-1", role: "assistant", author: "Claude", body: "SLS transcript body",
+                                                    created_at_ms: 1_700_000_000_000, delivery: "delivered", message_id: "m-1")],
+                                     page: ChatPage(has_older: false, cursor: nil, loading: false),
+                                     turn: nil, approval: nil, usage: nil, stale: false, error: nil),
+                error: nil))
+        }
+        if selector.hasPrefix("composer:"), focusedKey != nil {
+            return try encoded(ComposerQuery(api_version: 1, revision: String(sequence),
+                data: ChatComposerView(draft: ChatDraft(revision: "1", text: "", attachments: [], persisted: true),
+                                       selection: ChatSelection(provider: "claude", model: "claude", effort: "", access: "", speed: ""),
+                                       catalogs: ChatCatalogs(),
+                                       mentions: [],
+                                       provider_ready: true,
+                                       can_send: true,
+                                       can_stop: false,
+                                       send_operation: nil,
+                                       followup: nil,
+                                       shell_confirmation: nil,
+                                       error: nil),
+                error: nil))
         }
         return try encoded(HostsQuery(api_version: 1, revision: String(sequence),
             data: HostsView(items: [row], operations: op.map { [$0] } ?? []), error: nil))
@@ -239,5 +337,75 @@ final class HostsModelTests: XCTestCase {
             XCTAssertThrowsError(try scoped.delete(key))
         }
         XCTAssertEqual(base.values.keys.sorted(), ["vc/1/alpha/credential"])
+    }
+
+    func testFatalSessionReopensOnRetryAndMultiHostForegroundRecoversAllPairedHosts() async throws {
+        try seed()
+        let model = try await launch()
+        let firstAlpha = try XCTUnwrap(model.session("alpha"))
+        let alphaCoreCountBefore = cores.filter { $0.saved.id == "alpha" }.count
+
+        // 1) Simulate dead CoreHost on alpha (matches 15:19 Fold fatal host state).
+        core("alpha").failNextHandle = true
+        _ = try? await coreHosts["alpha"]?.send(.foreground(EventForeground(now_ms: 0, wall_time_ms: 0)))
+        try await waitUntil("alpha marked fatal") { model.row("alpha")?.fatal == true }
+
+        // Manual retry reopens a fresh session + CoreHost without relaunch.
+        model.retry("alpha")
+        try await waitUntil("alpha reopened and ready") {
+            self.cores.filter { $0.saved.id == "alpha" }.count > alphaCoreCountBefore
+                && model.row("alpha")?.fatal == false
+                && model.row("alpha")?.view?.phase == "ready"
+        }
+        XCTAssertTrue(model.session("alpha") !== firstAlpha)
+
+        // 2) Both alpha (active) and beta (non-active) enter failed state -> foreground resume recovers BOTH hosts.
+        core("alpha").setFailed()
+        core("beta").setFailed()
+        try await coreHosts["alpha"]?.send(.foreground(EventForeground(now_ms: 0, wall_time_ms: 0)))
+        try await coreHosts["beta"]?.send(.foreground(EventForeground(now_ms: 0, wall_time_ms: 0)))
+        try await waitUntil("both failed") {
+            model.row("alpha")?.view?.phase == "failed" && model.row("beta")?.view?.phase == "failed"
+        }
+
+        model.foreground(false)
+        model.foreground(true)
+        try await waitUntil("both hosts recovered on foreground") {
+            model.row("alpha")?.view?.phase == "ready" && model.row("beta")?.view?.phase == "ready"
+        }
+    }
+
+    func testStalledRemoteThreadRecoversTranscriptAndComposerOnCatalogAndReopen() async throws {
+        try seed()
+        let model = try await launch()
+        let browse = BrowseModel(hosts: model)
+        let slsBrowse = browse.pinned("beta")
+        let slsCore = core("beta")
+        slsCore.enableThread = true
+        slsCore.failFirstFocus = true
+        slsCore.catalogReady = false
+        slsCore.setReadyStale()
+        try await coreHosts["beta"]?.send(.foreground(EventForeground(now_ms: 0, wall_time_ms: 0)))
+        try await waitUntil("beta stale") { model.row("beta")?.view?.sync_state == "stale" }
+
+        let transcript = TranscriptModel(browse: slsBrowse, workspaceID: "ws-mirage", threadID: "th-pipeline")
+        transcript.start()
+        transcript.setVisible(true)
+        defer { transcript.stop() }
+
+        // First focus fails transiently; thread and composer stay unloaded until SLS catalog/sync arrives.
+        try await waitUntil("first focus attempted") { slsCore.focusCount >= 1 }
+        XCTAssertNil(transcript.thread)
+        XCTAssertNil(transcript.composer)
+
+        // Catalog arrives & sync settles -> TranscriptModel automatically re-focuses and loads BOTH transcript AND composer.
+        slsCore.failFirstFocus = false
+        slsCore.publishCatalog(ws: "ws-mirage", thread: "th-pipeline", title: "Fall Email Data Pipeline")
+        model.retry("beta")
+        try await waitUntil("transcript and composer hydrated") {
+            transcript.thread?.rows.first?.body == "SLS transcript body" && transcript.composer?.can_send == true
+        }
+        XCTAssertEqual(transcriptPlaceholder(transcript.state), nil)
+        XCTAssertNotEqual(composerFieldPlaceholder(view: transcript.composer, state: transcript.state, followup: nil), "Loading…")
     }
 }

@@ -193,6 +193,59 @@ final class CoreHostTests: XCTestCase {
             XCTAssertEqual(e.error?.code, .io); XCTAssertEqual(e.generation, "8")
         } else { XCTFail() }
     }
+
+    @MainActor
+    func testMonotonicClockClampingAndRejectedAsyncCompletionKeepsHostAlive() async throws {
+        final class ClockAndRejectCore: HostCore {
+            let lock = NSLock()
+            var timestamps: [Int64] = []
+            var rejectTimerOnce = true
+            var timerSeen = false
+            func handle(_ bytes: Data) throws -> Data {
+                let event = try JSONDecoder().decode(Event.self, from: bytes)
+                lock.lock()
+                defer { lock.unlock() }
+                switch event {
+                case .start(let e):
+                    timestamps.append(e.now_ms)
+                    return Data(#"{"api_version":1,"revision":"1","effects":[{"type":"set_timer","effect_id":"t1","generation":"1","timer_id":"retry","delay_ms":10,"purpose":"retry"}]}"#.utf8)
+                case .timer_fired(let e):
+                    timestamps.append(e.now_ms)
+                    timerSeen = true
+                    if rejectTimerOnce {
+                        rejectTimerOnce = false
+                        throw CoreBridgeError.status(1)
+                    }
+                    return Data(#"{"api_version":1,"revision":"2","effects":[]}"#.utf8)
+                case .foreground(let e):
+                    timestamps.append(e.now_ms)
+                    return Data(#"{"api_version":1,"revision":"3","effects":[]}"#.utf8)
+                default:
+                    return Data(#"{"api_version":1,"revision":"4","effects":[]}"#.utf8)
+                }
+            }
+            func query(_ selector: String) throws -> Data {
+                Data(#"{"api_version":1,"revision":"1","data":null,"error":null}"#.utf8)
+            }
+            func close() {}
+        }
+        var rawNow: Int64 = 5_000
+        let core = ClockAndRejectCore()
+        let store = CoreViewStore()
+        let host = CoreHost(core: core, store: store, transport: FakeTransport(), storage: MemoryStorage(), uptimeMs: { rawNow })
+        try await host.send(.start(EventStart(now_ms: 0, wall_time_ms: 0, foreground: true, network_available: true)))
+        try await waitUntil("timer fired") { core.lock.withLock { core.timerSeen } }
+        XCTAssertFalse(store.failed, "Rejected async timer completion must not poison CoreHost")
+        // Clock jitter stepping backward must be clamped monotonically.
+        rawNow = 4_200
+        try await host.send(.foreground(EventForeground(now_ms: 0, wall_time_ms: 0)))
+        XCTAssertFalse(store.failed)
+        let stamps = core.lock.withLock { core.timestamps }
+        XCTAssertGreaterThanOrEqual(stamps.count, 3)
+        XCTAssertEqual(stamps.first, 5_000)
+        XCTAssertEqual(stamps.last, 5_000)
+        try await host.shutdown()
+    }
 }
 
 // Unsigned simulator apps have no Keychain entitlement. Exercise the exact

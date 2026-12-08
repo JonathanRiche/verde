@@ -216,7 +216,7 @@ internal fun browseBanner(state: BrowseState, nowMs: Long): Banner? {
     val saved = state.savedAtMs?.let { " Showing saved data from ${agoLabel(it, nowMs)}." } ?: ""
     val scopes = if (state.home?.incomplete_scopes?.isNotEmpty() == true) Banner("Some host data is still loading.") else null
     return when {
-        state.fatal || state.row?.fatal == true -> Banner("Connection unavailable — reopen verde.", error=true)
+        state.fatal || state.row?.fatal == true -> Banner("Connection unavailable. Tap Retry to reconnect.", BannerAction.Retry, error=true)
         host == null || host.auth_state == "loading" -> null
         needsPairing(state) -> null
         host.auth_state == "repair_required" -> Banner("Pair again — device authorization needs renewal.", BannerAction.Hosts, error=true)

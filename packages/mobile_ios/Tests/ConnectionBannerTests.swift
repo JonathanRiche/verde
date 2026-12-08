@@ -107,4 +107,35 @@ final class ConnectionBannerTests: XCTestCase {
     func testAFreshStartWithoutDataSaysConnectingNotConnected() {
         XCTAssertEqual(status(view("connecting", "resuming", notice: false, sync: "empty")), "Connecting")
     }
+
+    func testFatalHostAndStalledThreadExposeRetryActionAndAccurateComposerPlaceholder() throws {
+        let fatalRow = HostRow(saved: saved, view: nil, operation: nil, busy: false, fatal: true)
+        let fatalBrowse = BrowseState(hostID: "primary", row: fatalRow, fatal: true)
+        let bBanner = try XCTUnwrap(browseBanner(fatalBrowse, 0))
+        XCTAssertTrue(bBanner.error)
+        XCTAssertEqual(bBanner.action, .retry)
+        XCTAssertFalse(bBanner.text.localizedCaseInsensitiveContains("reopen verde"))
+        XCTAssertEqual(hostStatus(fatalRow), "Connection unavailable — tap Retry")
+
+        let fatalTranscript = TranscriptState(browse: fatalBrowse, fatal: true)
+        let tBanner = try XCTUnwrap(transcriptBanner(fatalTranscript, 0))
+        XCTAssertTrue(tBanner.error)
+        XCTAssertEqual(tBanner.action, .retry)
+        XCTAssertEqual(transcriptPlaceholder(fatalTranscript), .offline)
+        XCTAssertEqual(composerFieldPlaceholder(view: nil, state: fatalTranscript, followup: nil), "Offline — reconnect to send.")
+
+        // When thread has not loaded yet, workspace sync failure must surface as Error + Retry instead of infinite Loading.
+        var syncErrBrowse = browse(view("ready", "ready", notice: false))
+        syncErrBrowse.workspaces = WorkspacesView(
+            items: [], loading: false, stale: false,
+            error: LocalError(domain: "rpc", code: "timeout", message: "Timed out"),
+            history: HistoryView(query: "", items: [], next_cursor: nil, loading: false, error: nil)
+        )
+        let stalledState = TranscriptState(browse: syncErrBrowse, thread: nil, composer: nil)
+        XCTAssertEqual(transcriptPlaceholder(stalledState), .error)
+        let stalledBanner = try XCTUnwrap(transcriptBanner(stalledState, 0))
+        XCTAssertTrue(stalledBanner.error)
+        XCTAssertEqual(stalledBanner.action, .retry)
+        XCTAssertEqual(composerFieldPlaceholder(view: nil, state: stalledState, followup: nil), "Couldn't load composer — retry above.")
+    }
 }

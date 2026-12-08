@@ -199,21 +199,23 @@ struct TranscriptBody: View {
     var body: some View {
         GeometryReader { geometry in
             let state = model.state
+            let retryAll = {
+                Task { await browse.refresh() }
+                model.retry()
+            }
             VStack(spacing: 0) {
                 TimelineView(.periodic(from: .now, by: 30)) { context in
                     if let banner = transcriptBanner(state, nowMs(context.date), sendError: model.input.view?.error, sendNotice: model.input.notice),
                        !banner.slim {
-                        BannerCard(banner: banner, retry: {
-                            if state.thread?.error != nil { model.retry() } else { Task { await browse.refresh() } }
-                        }, hosts: onHosts)
+                        BannerCard(banner: banner, retry: retryAll, hosts: onHosts)
                     }
                 }
                 if let offline = transcriptOfflineLine(state) {
-                    OfflineStrip(text: offline, retry: { Task { await browse.refresh() } })
+                    OfflineStrip(text: offline, retry: retryAll)
                 }
                 ZStack {
                     if let placeholder = transcriptPlaceholder(state) {
-                        PlaceholderView(kind: placeholder, retry: model.retry)
+                        PlaceholderView(kind: placeholder, retry: retryAll)
                     } else {
                         TranscriptList(model: model, page: state.thread?.page, approval: state.thread?.approval, turn: state.turn,
                                        background: state.thread?.background_tasks ?? [])
@@ -303,7 +305,9 @@ private struct PlaceholderView: View {
                 ProgressView()
                 Text("Loading conversation…")
             case .missing: Text("This chat is no longer on the host.")
-            case .offline: Text("This conversation will load when its device is reachable.")
+            case .offline:
+                Text("This conversation will load when its device is reachable.")
+                Button("Retry", action: retry).buttonStyle(PrimaryButtonStyle(fullWidth: false))
             case .empty: Text("No messages yet.")
             case .error:
                 Text("Couldn't load this conversation.")

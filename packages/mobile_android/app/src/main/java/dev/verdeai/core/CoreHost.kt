@@ -69,6 +69,7 @@ class CoreHost private constructor(
         if (!closed) completeNow(completion, received, kind)
     }
     private val tracedRequests = mutableMapOf<String, Pair<String, Long>>()
+    private var lastNowMs = 0L
     private var closed = false
     private val closing = AtomicBoolean(false)
     private val mutableViews = MutableStateFlow<Map<String, JsonElement>>(emptyMap())
@@ -103,6 +104,12 @@ class CoreHost private constructor(
         executor.attach(::complete)
     }
 
+    private fun monotonicNow(): Long {
+        val current = executor.now().coerceAtLeast(lastNowMs)
+        lastNowMs = current
+        return current
+    }
+
     private fun complete(completion: Completion) {
         val received = System.nanoTime()
         scope.launch {
@@ -110,7 +117,7 @@ class CoreHost private constructor(
             try {
                 // Completions construct immutable events; stamp again when actually dispatched
                 // so deferred summaries cannot send an older clock value into the core.
-                val event = completion(executor.now(), executor.wall())
+                val event = completion(monotonicNow(), executor.wall())
                 responses.submit(completion, received, event is EventHttpResponse && summaryEffects.remove(event.effect_id))
             } catch (error: Exception) { fail(error) }
         }
@@ -118,7 +125,8 @@ class CoreHost private constructor(
 
     private fun completeNow(completion: Completion, received: Long, kind: String) {
         traceMetadata?.invoke("response_kind=$kind queue_ms=${(System.nanoTime()-received)/1_000_000}")
-        try { dispatch(completion(executor.now(), executor.wall())) }
+        try { dispatch(completion(monotonicNow(), executor.wall())) }
+        catch (_: CoreInputRejected) { /* Stale or out-of-window completion: leave host alive. */ }
         catch (error: Exception) { fail(error) }
     }
 
@@ -142,7 +150,7 @@ class CoreHost private constructor(
         scope.launch {
             if (terminals[id] === vt) {
                 terminals.remove(id)
-                if (!closed) try { dispatch(EventTerminalDetach(now_ms=executor.now(), wall_time_ms=executor.wall(),
+                if (!closed) try { dispatch(EventTerminalDetach(now_ms=monotonicNow(), wall_time_ms=executor.wall(),
                     intent_id=java.util.UUID.randomUUID().toString(), terminal_id=id)) }
                 catch (_: CoreInputRejected) {} catch (error: Exception) { fail(error) }
             }
@@ -157,7 +165,7 @@ class CoreHost private constructor(
     suspend fun createTerminal(replies: Boolean, event: (Long, Long) -> EventTerminalCreate): Pair<String, TerminalVt>? = withContext(dispatcher) {
         check(!closed) { "host_closed" }
         val before = mutableViews.value.keys.filter { it.startsWith("terminal:") }.toSet()
-        try { dispatch(event(executor.now(), executor.wall())) }
+        try { dispatch(event(monotonicNow(), executor.wall())) }
         catch (e: CoreInputRejected) { throw e } catch (error: Exception) { fail(error); throw CoreFailure(-1) }
         val id = mutableViews.value.filterKeys { it.startsWith("terminal:") && it !in before }.values.firstNotNullOfOrNull {
             CoreJson.decodeFromJsonElement(TerminalQuery.serializer(), it).data?.terminal_id
@@ -201,7 +209,7 @@ class CoreHost private constructor(
 
     suspend fun send(event: (Long, Long) -> Event) = withContext(dispatcher) {
         check(!closed) { "host_closed" }
-        try { dispatch(event(executor.now(), executor.wall())) }
+        try { dispatch(event(monotonicNow(), executor.wall())) }
         catch (e: CoreInputRejected) { throw e } catch (error: Exception) { fail(error); throw CoreFailure(-1) }
     }
 
@@ -440,7 +448,7 @@ class CoreHost private constructor(
         try {
             withContext(NonCancellable + dispatcher) {
                 if (!closed) {
-                    try { dispatch(EventShutdown(now_ms = executor.now(), wall_time_ms = executor.wall())) }
+                    try { dispatch(EventShutdown(now_ms = monotonicNow(), wall_time_ms = executor.wall())) }
                     finally { closed = true; executor.close(); core.free(handle); closeTerminals() }
                 }
             }

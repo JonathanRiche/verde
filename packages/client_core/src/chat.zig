@@ -90,7 +90,7 @@ pub const Thread = struct {
     tail_sent_ms: i64 = 0,
     @"error": ?h.LocalError = null,
 };
-pub const State = struct { orchestration: []const @import("orchestration.zig").Parent = &.{}, threads: []Thread = &.{}, requests: []const Request = &.{}, client_id: ?[]const u8 = null, generation: u64 = 0, instance_id: ?[]const u8 = null, history: wire.HistoryView = .{ .query = "", .items = &.{}, .next_cursor = null, .loading = false, .@"error" = null }, history_epoch: u64 = 0, history_restarts: u8 = 0, history_workspace: []const u8 = "", history_cursors: []const []const u8 = &.{}, held: bool = false, watch_pending: ?PendingWatch = null };
+pub const State = struct { orchestration: []const @import("orchestration.zig").Parent = &.{}, threads: []Thread = &.{}, requests: []const Request = &.{}, client_id: ?[]const u8 = null, generation: u64 = 0, instance_id: ?[]const u8 = null, history: wire.HistoryView = .{ .query = "", .items = &.{}, .next_cursor = null, .loading = false, .@"error" = null }, history_epoch: u64 = 0, history_restarts: u8 = 0, history_workspace: []const u8 = "", history_cursors: []const []const u8 = &.{}, held: bool = false, watch_pending: ?PendingWatch = null, focus_pending: ?PendingWatch = null };
 /// A `chat_watch` for a thread sync does not list yet (see `attachPendingWatch`).
 pub const PendingWatch = struct { workspace_id: []const u8, thread_id: []const u8, intent: []const u8 };
 fn value(a: A, item: anytype) E!V {
@@ -209,6 +209,44 @@ fn attachPendingWatch(tx: *h.Transaction) E!void {
     tx.state.chat.watch_pending = null;
     tx.changed = true;
     try startWatch(tx, i, w.intent);
+}
+/// Attaches a `focus` / `thread_open` that arrived before sync finished listing its thread.
+/// Once sync is ready with a complete catalog and still does not list it, fails `thread_unavailable`.
+fn attachPendingFocus(tx: *h.Transaction) E!void {
+    const f = tx.state.chat.focus_pending orelse return;
+    const found = ensure(tx, f.workspace_id, f.thread_id) catch |e| switch (e) {
+        error.OutOfMemory => return e,
+        else => {
+            tx.state.chat.focus_pending = null;
+            reject(tx, f.intent, "thread_unavailable");
+            return;
+        },
+    };
+    const i = found orelse {
+        if (online(tx) and tx.state.sync.has_catalog and !tx.state.sync.loading and tx.state.sync.@"error" == null) {
+            tx.state.chat.focus_pending = null;
+            reject(tx, f.intent, "thread_unavailable");
+        }
+        return;
+    };
+    tx.state.chat.focus_pending = null;
+    for (tx.state.chat.threads, 0..) |*other, n| other.focused = n == i;
+    const t = &tx.state.chat.threads[i];
+    t.retry_at = 0;
+    if (!t.loaded and t.storage_id == null) {
+        const storage_key = try key(tx, t);
+        const effect = try tx.emit("secure_store_get", .{ .key = storage_key });
+        try tx.track(.store_get, effect, storage_key);
+        t.storage_id = effect;
+    }
+    tx.changed = true;
+    if (!online(tx) or !scope(tx, "chat:read")) {
+        t.reconcile = true;
+        reject(tx, f.intent, "unavailable");
+        return;
+    }
+    try page(tx, i, false, f.intent);
+    if (scope(tx, "runtime:read") and c.supportsModelDiscovery(t.saved.selection.provider orelse t.metadata.provider) and !exists(tx, i, .model_list)) try call(tx, i, .model_list, "provider.models.list", .{ .provider = t.saved.selection.provider orelse t.metadata.provider, .project_path = t.cwd }, false, "");
 }
 /// D-10: a thread this client just created opens before sync lists it.
 pub fn adopt(tx: *h.Transaction, ws: []const u8, meta: store.Thread) E!void {
@@ -562,14 +600,19 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
         operation(tx, id, "succeeded", null);
         return true;
     }
-    if (eq(tag, "focus")) for (tx.state.chat.threads) |*t| {
-        t.focused = false;
-    };
+    if (eq(tag, "focus")) {
+        for (tx.state.chat.threads) |*t| t.focused = false;
+        if (tx.state.chat.focus_pending) |pending| {
+            operation(tx, pending.intent, "succeeded", null);
+            tx.state.chat.focus_pending = null;
+        }
+    }
     if (eq(tag, "focus") and p.get(event, "thread_id") == .null) {
         operation(tx, id, "succeeded", null);
         return false;
     }
     const watch = eq(tag, "chat_watch");
+    const opening_focus = eq(tag, "focus") or eq(tag, "thread_open");
     if (watch) {
         // A newer watch replaces one still waiting for sync.
         if (tx.state.chat.watch_pending) |w| operation(tx, w.intent, "succeeded", null);
@@ -583,6 +626,13 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
             // (the app sends one watch per thread), so keep it and attach once sync lists it.
             for (tx.state.chat.threads) |*other| other.watched = false;
             tx.state.chat.watch_pending = .{ .workspace_id = p.s(event, "workspace_id"), .thread_id = p.s(event, "thread_id"), .intent = id };
+            operation(tx, id, "pending", null);
+            return true;
+        }
+        if (opening_focus and p.s(event, "workspace_id").len > 0 and p.s(event, "thread_id").len > 0 and (!online(tx) or !tx.state.sync.has_catalog or tx.state.sync.loading)) {
+            // Opening a cached remote thread while its host is still connecting or paging its
+            // thread catalog must wait for sync instead of permanently stranding the thread.
+            tx.state.chat.focus_pending = .{ .workspace_id = p.s(event, "workspace_id"), .thread_id = p.s(event, "thread_id"), .intent = id };
             operation(tx, id, "pending", null);
             return true;
         }
@@ -739,6 +789,19 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
         return true;
     }
     if (!online(tx) or !scope(tx, "chat:read")) {
+        if (eq(tag, "thread_open") or eq(tag, "focus")) {
+            // Keep focus and schedule reconciliation so the transcript and composer recover
+            // automatically once the host reconnects, and load the local draft immediately.
+            t.focused = true;
+            t.reconcile = true;
+            t.retry_at = 0;
+            if (!t.loaded and t.storage_id == null) {
+                const storage_key = try key(tx, t);
+                const effect = try tx.emit("secure_store_get", .{ .key = storage_key });
+                try tx.track(.store_get, effect, storage_key);
+                t.storage_id = effect;
+            }
+        }
         reject(tx, id, "unavailable");
         return true;
     }
@@ -751,7 +814,12 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
             try tx.track(.store_get, effect, storage_key);
             t.storage_id = effect;
         }
-        try page(tx, i, false, id);
+        if (t.loading) {
+            // A page load for this thread is already in flight; coalesce instead of failing focus.
+            if (id.len > 0) operation(tx, id, "succeeded", null);
+        } else {
+            try page(tx, i, false, id);
+        }
         if (scope(tx, "runtime:read") and c.supportsModelDiscovery(t.saved.selection.provider orelse t.metadata.provider) and !exists(tx, i, .model_list)) try call(tx, i, .model_list, "provider.models.list", .{ .provider = t.saved.selection.provider orelse t.metadata.provider, .project_path = t.cwd }, false, "");
         return true;
     }
@@ -1552,12 +1620,22 @@ fn failed(tx: *h.Transaction, request: Request, failure: h.LocalError, fallback:
     operation(tx, request.intent, if (eq(failure.delivery orelse "", "uncertain")) "uncertain" else "failed", failure);
     if (request.kind == .page or request.kind == .legacy) {
         t.loading = false;
-        t.retry_at = if (failure.retryable) (tx.state.now_ms orelse 0) + 1000 else std.math.maxInt(i64);
-        if (failure.retryable and online(tx)) try tx.setTimer("chat_retry", 1000);
+        const auto_retry = (failure.retryable or rpc.cancelled(failure)) and request.cursor == null and (t.focused or t.watched);
+        if (auto_retry) {
+            // Cancelled or transient initial/reconcile page loads must keep reconciling so
+            // `chat_retry` or reconnect automatically re-fetches instead of stranding blank.
+            t.reconcile = true;
+            t.retry_at = (tx.state.now_ms orelse 0) + 1000;
+            if (online(tx)) try tx.setTimer("chat_retry", 1000);
+        } else {
+            t.retry_at = if (failure.retryable) (tx.state.now_ms orelse 0) + 1000 else std.math.maxInt(i64);
+            if (failure.retryable and online(tx)) try tx.setTimer("chat_retry", 1000);
+        }
         const code = failure.rpc_code orelse "";
         if (eq(code, "revision_expired")) {
             t.cursor = null;
             t.seen_cursors = &.{};
+            t.reconcile = true;
             t.retry_at = (tx.state.now_ms orelse 0) + 1000;
             try tx.setTimer("chat_retry", 1000);
         }
@@ -1791,7 +1869,8 @@ pub fn pump(tx: *h.Transaction) E!void {
     const resumed = s.held and !held;
     s.held = held;
     if (reconnected or resumed) for (s.threads) |*t| {
-        if (!(t.focused or t.watched) or active(t) or t.send != null) continue;
+        if (!(t.focused or t.watched) or t.send != null) continue;
+        if (active(t) and t.rows.len > 0) continue;
         t.reconcile = true;
         t.retry_at = 0;
     };
@@ -1874,6 +1953,7 @@ pub fn pump(tx: *h.Transaction) E!void {
     }
     try @import("orchestration.zig").pump(tx);
     try attachPendingWatch(tx);
+    try attachPendingFocus(tx);
     if (!online(tx)) return;
     if (tx.state.rpc.instance_id) |instance| {
         if (s.instance_id != null and !eq(s.instance_id.?, instance)) {
@@ -1962,6 +2042,8 @@ pub fn pump(tx: *h.Transaction) E!void {
 /// Receipts chat will still update (queued follow-up, send, unacked storage or
 /// open requests) must survive host receipt eviction even while shown settled.
 pub fn holdsIntent(state: *const State, id: []const u8) bool {
+    if (state.watch_pending) |w| if (eq(w.intent, id)) return true;
+    if (state.focus_pending) |f| if (eq(f.intent, id)) return true;
     for (state.requests) |request| if (eq(request.intent, id)) return true;
     for (state.threads) |t| {
         if (t.saved.followup != null and eq(t.followup_intent, id)) return true;
@@ -2052,7 +2134,7 @@ pub fn query(a: A, state: *const h.State, selector: []const u8) E!?V {
     // Saved rows can keep a stale running status after a turn ends; only the live turn waits on them.
     if (active(t)) try @import("orchestration.zig").countRunningSubagents(a, &agents);
     const from = if (live) liveFrom(t, background.rows) else 0;
-    var view = try value(a, m.ThreadView{ .orchestration = agents, .thread = try summary(a, t, state.wall_time_ms), .rows = background.rows[from..], .page = .{ .has_older = t.cursor != null, .cursor = t.cursor, .loading = t.loading }, .turn = turn, .approval = t.approval, .usage = usage_, .stale = state.stale, .@"error" = t.@"error", .background_tasks = background.running });
+    var view = try value(a, m.ThreadView{ .orchestration = agents, .thread = try summary(a, t, state.wall_time_ms), .rows = background.rows[from..], .page = .{ .has_older = t.cursor != null, .cursor = t.cursor, .loading = t.loading or (t.reconcile and t.rows.len == 0 and t.@"error" == null and state.lifecycle == .foreground and state.network_available and state.rpc.phase == .ready) }, .turn = turn, .approval = t.approval, .usage = usage_, .stale = state.stale, .@"error" = t.@"error", .background_tasks = background.running });
     if (live) try liveView(a, &view, background.rows, from);
     return view;
 }

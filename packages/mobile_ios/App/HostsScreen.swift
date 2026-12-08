@@ -166,13 +166,13 @@ private struct HostCard: View {
                     }
                 }
                 if !usable && row.view?.auth_state != "signing_out" { Button("Pair / review host") { model.showPairing(id) } }
-                if failure?.retryable == true { Button("Retry connection") { model.retry(id) } }
+                if row.fatal || failure?.retryable == true { Button("Retry connection") { model.retry(id) } }
                 if let view = row.view, !["loading", "signed_out", "signing_out"].contains(view.auth_state) {
                     Button("Sign out", role: .destructive) { confirm(Confirmation(id: id, name: row.saved.label, forget: false)) }
                 }
             } label: { Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(Rectangle()).accessibilityLabel("Machine actions") }
             .buttonStyle(.borderless)
-            .disabled(pending || row.fatal)
+            .disabled(pending)
             .alert("Rename machine", isPresented: $renaming) {
                 TextField("Name on this \(localDeviceModel)", text: $nickname)
                 Button("Cancel", role: .cancel) {}
@@ -235,7 +235,7 @@ private struct HostCard: View {
             Text("Local credential and host trust have been removed.")
             Button("Remove from hosts") { model.remove(id) }
             Button("Pair again") { model.showPairing(id) }
-        } else if failure?.retryable == true {
+        } else if row.fatal || failure?.retryable == true {
             Button("Retry connection") { model.retry(id) }.disabled(pending).frame(minHeight: 44)
         }
         if pending {

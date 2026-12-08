@@ -30,7 +30,7 @@ struct TranscriptState {
     var fatal = false
 
     var turn: ChatTurn? { thread?.turn.flatMap { activeTurn($0.status) ? $0 : nil } }
-    /// The core handle or this host's session is gone; only reopening Verde recovers.
+    /// The core handle or this host's session died and needs reopening.
     var unavailable: Bool { fatal || browse.fatal || browse.row?.fatal == true }
     var canStop: Bool { composer?.can_stop == true && turn?.stop_pending == false && !stopSending }
     var stopping: Bool { turn?.stop_pending == true || stopSending }
@@ -39,13 +39,15 @@ struct TranscriptState {
 /// Transcript-level banner: host gates first (shared with browse), then this thread's own error.
 func transcriptBanner(_ state: TranscriptState, _ nowMs: Int64, sendError: LocalError? = nil, sendNotice: String? = nil) -> Banner? {
     let browse = state.browse
-    if state.unavailable { return Banner(text: "Connection unavailable — reopen verde.", error: true) }
+    if state.unavailable { return Banner(text: "Connection unavailable. Tap Retry to reconnect.", action: .retry, error: true) }
     if needsPairing(browse) {
         return Banner(text: "This \(localDeviceModel) isn't paired with \(browse.row?.saved.label ?? "this host").", action: .hosts, error: true)
     }
     var gates = browse
-    gates.home = nil
-    gates.workspaces = nil
+    if state.thread != nil {
+        gates.home = nil
+        gates.workspaces = nil
+    }
     gates.savedAtMs = nil
     // Host gates first; the slim "Reconnecting…" capsule yields to this thread's own error. A
     // lasting loss is the offline strip (`transcriptOfflineLine`), not a red card.
@@ -94,6 +96,7 @@ enum TranscriptPlaceholder: Equatable { case loading, missing, offline, empty, e
 func transcriptPlaceholder(_ state: TranscriptState) -> TranscriptPlaceholder? {
     let thread = state.thread
     let host = state.browse.host
+    let syncError = state.browse.workspaces?.error != nil || state.browse.home?.error != nil
     if let thread, !thread.rows.isEmpty { return nil }
     if thread?.page.loading == true { return .loading }
     if thread?.error != nil { return .error }
@@ -101,6 +104,8 @@ func transcriptPlaceholder(_ state: TranscriptState) -> TranscriptPlaceholder? {
     if state.focusError == "thread_unavailable" { return .missing }
     if state.unavailable || !state.browse.networkAvailable || host?.phase == "failed" || needsPairing(state.browse)
         || transcriptOfflineLine(state) != nil { return .offline }
+    if syncError || (state.focusError != nil && state.focusError != "unavailable") { return .error }
+    if state.focusError == "unavailable" { return .offline }
     return .loading
 }
 
@@ -215,6 +220,7 @@ final class TranscriptModel: DiffRenderSource {
     @ObservationIgnored private var readyEpoch = 0
     @ObservationIgnored private var lastReady = false
     @ObservationIgnored private var lastSyncReady = false
+    @ObservationIgnored private var lastCatalogHasThread = false
     @ObservationIgnored private var lastGate: Gate?
     @ObservationIgnored private var unfocusTask: Task<Void, Never>?
     @ObservationIgnored private var requestedCursor: String?
@@ -242,6 +248,8 @@ final class TranscriptModel: DiffRenderSource {
         var syncReady: Bool
         var settling: Bool
         var failure: String?
+        var catalogHasThread = false
+        var missingProjection = false
         /// Another screen's model holds the core's single focus while this one still thinks it has it.
         var claimLost = false
     }
@@ -309,9 +317,14 @@ final class TranscriptModel: DiffRenderSource {
         focused = false
     }
 
-    /// Explicit user retry: re-focus reloads the newest page and restarts the live tail.
+    /// Explicit user retry: reopens a dead host or retries host sync when needed, and re-focuses
+    /// to reload the newest page and restart the live tail.
     func retry() {
-        guard let host else { return }
+        let hostView = browse.state.host
+        if let id = browse.hostID, state.unavailable || host == nil || !ready(hostView) {
+            browse.hosts.retry(id)
+        }
+        guard let host, !state.unavailable else { return }
         requestedCursor = nil
         sendFocus(host)
     }
@@ -352,9 +365,13 @@ final class TranscriptModel: DiffRenderSource {
         host = nil
         focused = false
         focusIntent = nil
+        focusEpoch = -1
+        readyEpoch = 0
         requestedCursor = nil
         lastGate = nil
         lastReady = false
+        lastSyncReady = false
+        lastCatalogHasThread = false
         threadData = nil
         threadSnapshot = nil
         composerData = nil
@@ -384,7 +401,8 @@ final class TranscriptModel: DiffRenderSource {
             _ = (b.hostID, b.fatal, b.networkAvailable, b.host?.phase, b.host?.auth_state, b.host?.sync_state,
                  b.host?.trust_proposal != nil, b.host?.update_required, session?.host != nil)
             if let store = session?.store {
-                _ = (store.threadViews[threadSelector], store.snapshots[threadSelector], store.snapshots[composerSelector], store.hosts?.revision, store.operations?.revision, store.failed)
+                _ = (store.threadViews[threadSelector], store.snapshots[threadSelector], store.snapshots[composerSelector],
+                     store.hosts?.revision, store.workspaces?.revision, store.operations?.revision, store.failed)
             }
         } onChange: { [weak self] in
             Task { @MainActor in
@@ -449,23 +467,32 @@ final class TranscriptModel: DiffRenderSource {
         approvals.settle(operations: store.operations?.data?.items)
 
         let b = browse.state
+        let catalogHasThread = (store.workspaces?.data?.items ?? b.workspaces?.items ?? []).contains { ws in
+            ws.workspace_id == workspaceID && ws.threads.contains { $0.thread_id == threadID }
+        }
+        let missingProjection = thread == nil || composer == nil
         let gate = Gate(visible: visible, ready: ready(b.host), syncReady: b.host?.sync_state == "ready",
                         settling: settling(b.host, network: b.networkAvailable),
                         failure: failure(store.operations),
+                        catalogHasThread: catalogHasThread,
+                        missingProjection: missingProjection,
                         claimLost: focused && FocusClaim.owner != ObjectIdentifier(self) && !watchedHere)
         guard gate != lastGate else { return }
         lastGate = gate
         unfocusTask?.cancel()
-        if (gate.ready && !lastReady) || (gate.syncReady && !lastSyncReady) { readyEpoch += 1 }
+        if (gate.ready && !lastReady) || (gate.syncReady && !lastSyncReady) || (gate.catalogHasThread && !lastCatalogHasThread) {
+            readyEpoch += 1
+        }
         lastReady = gate.ready
         lastSyncReady = gate.syncReady
+        lastCatalogHasThread = gate.catalogHasThread
         if focusError != gate.failure { focusError = gate.failure }
         if gate.visible {
             // Each intent spends a core receipt: wait out an in-flight connection instead of
-            // spending one on a certain rejection, and re-focus only after a rejected focus *and*
-            // a fresh ready edge so this can never loop.
+            // spending one on a certain rejection, and re-focus only after a rejected focus or
+            // missing projection *and* a fresh ready/sync/catalog edge so this can never loop.
             if !focused && !gate.settling { sendFocus(host) }
-            else if focused && gate.failure != nil && readyEpoch > focusEpoch { sendFocus(host) }
+            else if focused && !gate.settling && readyEpoch > focusEpoch && (gate.failure != nil || gate.missingProjection) { sendFocus(host) }
             else if shouldReclaimFocus(visible: gate.visible, focused: focused, claimLost: gate.claimLost,
                                        released: FocusClaim.owner == nil, settling: gate.settling,
                                        readyEpoch: readyEpoch, reclaimEpoch: reclaimEpoch) {
@@ -524,7 +551,10 @@ final class TranscriptModel: DiffRenderSource {
         focusEpoch = readyEpoch
         FocusClaim.owner = ObjectIdentifier(self)
         enqueue(host, .focus(EventFocus(now_ms: 0, wall_time_ms: 0, intent_id: id, workspace_id: workspaceID,
-                                        thread_id: threadID, terminal_id: nil)))
+                                        thread_id: threadID, terminal_id: nil))) { [weak self] ok in
+            guard let self, !ok, self.focusIntent == id else { return }
+            self.focused = false
+        }
     }
 
     private func sendUnfocus(_ host: CoreHost) {

@@ -59,6 +59,8 @@ final class HostsModel {
     private var intents: [String: String] = [:]
     private var acting: Set<String> = []
     private var cleared: Set<String> = []
+    private var lastAutoReopen: [String: Date] = [:]
+    private static let autoReopenCooldown: TimeInterval = 10
     private(set) var isForeground = false
     private(set) var networkState: NetworkState?
     private(set) var peerLinks: [String: [PeerLinkSummary]] = [:]
@@ -198,7 +200,8 @@ final class HostsModel {
     /// Host-menu switch: selects the host (browse state, routes and caches follow
     /// `onActiveChange`) and opens its pairing sheet when it can't browse until paired or re-trusted.
     func choose(_ id: String) {
-        guard let row = row(id), !row.fatal, !row.busy, row.view?.auth_state != "signing_out" else { return }
+        guard let row = row(id), !row.busy, row.view?.auth_state != "signing_out" else { return }
+        if row.fatal { reopen(id) }
         if catalog.active != id { guard select(id) else { return } }
         if let view = row.view, ["unpaired", "repair_required", "signed_out"].contains(view.auth_state) || view.trust_proposal != nil {
             pairing = id
@@ -365,12 +368,54 @@ final class HostsModel {
         receiveLink(url.absoluteString)
     }
 
+    /// Replaces a dead/fatal session handle with a fresh CoreHost so Retry/foreground/network
+    /// recovery never requires force-closing the app.
+    @discardableResult
+    func reopen(_ id: String) -> Bool {
+        guard !closed, let saved = catalog.hosts.first(where: { $0.id == id }) else { return false }
+        let old = sessions.removeValue(forKey: id)
+        if let old { Task { await old.stop() } }
+        intents[id] = nil
+        acting.remove(id)
+        open(saved)
+        onStoreChange?(id)
+        if catalog.active == id { onActiveChange?() }
+        return true
+    }
+
+    private func recoverAllHosts() {
+        guard !closed, !loading, isForeground, networkState?.available != false else { return }
+        let now = Date()
+        for saved in catalog.hosts {
+            let id = saved.id
+            guard let row = row(id) else { continue }
+            if row.fatal || sessions[id] == nil {
+                if let last = lastAutoReopen[id], now.timeIntervalSince(last) < Self.autoReopenCooldown { continue }
+                lastAutoReopen[id] = now
+                reopen(id)
+                continue
+            }
+            guard let view = row.view, view.auth_state == "paired", view.trust_proposal == nil, !view.update_required else { continue }
+            let store = sessions[id]?.store
+            let hasSyncError = store?.home?.data?.error != nil || store?.workspaces?.data?.error != nil
+            let recoverableFailure = view.phase == "failed" && view.error?.code != "repair_required"
+            let stalledOrBackoff = view.phase == "reconnecting" || view.retry_at_ms != nil
+                || (view.phase == "ready" && (view.sync_state == "stale" || hasSyncError))
+            if recoverableFailure || stalledOrBackoff {
+                retry(id)
+            }
+        }
+    }
+
     func foreground(_ active: Bool) {
         let returning = active && !isForeground
         isForeground = active
         sessions.values.forEach { $0.foreground(active) }
         if returning { reportClientInfo(Array(sessions.values)) }
-        if active { schedulePeerReconcile() }
+        if active {
+            recoverAllHosts()
+            schedulePeerReconcile()
+        }
     }
 
     /// Hands each host's core this app's troubleshooting record (`ClientInfoReporter`).
@@ -387,7 +432,10 @@ final class HostsModel {
     func network(_ state: NetworkState) {
         networkState = state
         sessions.values.forEach { $0.network(state) }
-        if state.available { schedulePeerReconcile() }
+        if state.available {
+            recoverAllHosts()
+            schedulePeerReconcile()
+        }
     }
 
     // MARK: Host actions
@@ -401,13 +449,19 @@ final class HostsModel {
     }
 
     /// Also retries a failed local delete: the core resumes deletion without repeating revoke.
+    /// If the host's core handle died (`row.fatal`), recreates a fresh session without relaunching.
     func retry(_ id: String) {
-        action(id) { host, intent in
+        guard !closed, let row = row(id), !row.busy else { return }
+        if row.fatal || sessions[id] == nil {
+            reopen(id)
+            return
+        }
+        action(id, reopenOnFailure: true) { host, intent in
             try await host.send(.retry_connection(EventRetryConnection(now_ms: 0, wall_time_ms: 0, intent_id: intent)))
         }
     }
 
-    private func action(_ id: String, _ block: @escaping (CoreHost, String) async throws -> Void) {
+    private func action(_ id: String, reopenOnFailure: Bool = false, _ block: @escaping (CoreHost, String) async throws -> Void) {
         guard !closed, let row = row(id), !row.busy, row.operation?.state != "pending", !row.fatal,
               let session = sessions[id] else { return }
         let intent = UUID().uuidString
@@ -416,10 +470,15 @@ final class HostsModel {
         Task {
             defer { acting.remove(id) }
             await session.start()
-            guard let host = session.host else { return } // Open failure is already published as fatal.
+            guard let host = session.host else {
+                if reopenOnFailure { reopen(id) }
+                return
+            }
             do { try await block(host, intent) }
             catch CoreBridgeError.rejected { error = "This host is still loading or finishing an action. Try again shortly." }
-            catch { /* The host closed and its store published a fixed failure. */ }
+            catch {
+                if reopenOnFailure { reopen(id) }
+            }
         }
     }
 
@@ -462,7 +521,7 @@ extension HostsModel: PushHosts {
 }
 
 func hostStatus(_ row: HostRow) -> String {
-    if row.fatal { return "Connection unavailable — reopen verde" }
+    if row.fatal { return "Connection unavailable — tap Retry" }
     guard let view = row.view, view.auth_state != "loading" else { return "Loading" }
     if view.auth_state == "signed_out" { return "Signed out" }
     if view.auth_state == "signing_out" { return "Removing local data" }

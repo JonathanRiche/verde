@@ -2469,3 +2469,74 @@ test "chat rows parse reply_to from list pages, the tail's user row and steer ev
     const json = try h.encode(f.a(), try f.query("thread"));
     _ = try std.json.parseFromSliceLeaky(wire.Query(m.ThreadView), f.a(), json, .{});
 }
+
+test "focus before catalog finishes waits for sync and auto-loads transcript and composer" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.host.state.sync.catalog = &.{};
+    f.host.state.sync.has_catalog = false;
+    f.host.state.sync.loading = true;
+
+    _ = try f.intent("focus", .{ .terminal_id = @as(?[]const u8, null) });
+    try expect(f.host.state.chat.focus_pending != null);
+    try expect(f.host.state.chat.threads.len == 0);
+
+    // Sync completes with the catalog listing the thread: focus attaches and requests the first page.
+    {
+        var tx = try h.Transaction.init(&f.host);
+        defer tx.deinit();
+        const record = try h.parse(tx.allocator(), @embedFile("fixtures/chat/thread.json"));
+        var meta = p.get(record, "thread");
+        try meta.object.put(tx.allocator(), "workspace_id", .{ .string = ws });
+        tx.state.sync.catalog = try tx.allocator().dupe(V, &.{meta});
+        tx.state.sync.has_catalog = true;
+        tx.state.sync.loading = false;
+        const out = try tx.commit(&f.host, std.testing.allocator);
+        std.testing.allocator.free(out);
+    }
+    _ = try f.event("foreground", .{});
+    try expect(f.host.state.chat.focus_pending == null);
+    try expect(f.host.state.chat.threads.len == 1 and f.host.state.chat.threads[0].focused);
+    _ = try f.find("chat.message.list");
+    _ = try f.storage(null, false);
+    try f.recorded("chat.message.list", @embedFile("fixtures/chat/page-0.json"));
+    try expect(p.rows(p.get(p.get(try f.query("thread"), "data"), "rows")).len > 0);
+    try expect(p.get(try f.query("composer"), "data") != .null);
+}
+
+test "focus while offline and cancelled/retryable initial page recover automatically without stranding blank" {
+    // 1) Focus while offline retains focus and loads once back online.
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.host.state.network_available = false;
+    _ = try f.intent("focus", .{ .terminal_id = @as(?[]const u8, null) });
+    try expect(f.host.state.chat.threads.len == 1 and f.host.state.chat.threads[0].focused);
+    try expect(f.host.state.chat.threads[0].reconcile);
+    _ = try f.storage(null, false);
+    // Reconnect: chat.pump automatically fetches the initial page.
+    f.host.state.network_available = true;
+    _ = try f.event("foreground", .{});
+    _ = try f.find("chat.message.list");
+    try f.recorded("chat.message.list", @embedFile("fixtures/chat/page-0.json"));
+    try expect(p.rows(p.get(p.get(try f.query("thread"), "data"), "rows")).len > 0);
+
+    // 2) Initial page fails with a retryable transport reset: chat_retry re-fetches automatically.
+    var g = try Fixture.init();
+    defer g.deinit();
+    _ = try g.intent("focus", .{ .terminal_id = @as(?[]const u8, null) });
+    _ = try g.storage(null, false);
+    const page_call = try g.find("chat.message.list");
+    _ = try g.event("http_response", .{
+        .effect_id = page_call.effect_id,
+        .generation = try std.fmt.allocPrint(g.a(), "{d}", .{g.host.state.generation}),
+        .status = @as(?u16, null),
+        .headers = .{},
+        .body_base64 = @as(?[]const u8, null),
+        .@"error" = .{ .kind = "network", .code = "reset" },
+    });
+    try expect(!g.host.state.chat.threads[0].loading and g.host.state.chat.threads[0].reconcile);
+    try g.tick(1000);
+    _ = try g.find("chat.message.list");
+    try g.recorded("chat.message.list", @embedFile("fixtures/chat/page-0.json"));
+    try expect(p.rows(p.get(p.get(try g.query("thread"), "data"), "rows")).len > 0);
+}

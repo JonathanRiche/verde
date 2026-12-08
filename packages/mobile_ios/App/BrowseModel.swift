@@ -176,16 +176,30 @@ final class BrowseModel {
 
     /// Pull-to-refresh / Retry: `retry_connection` skips any reconnect backoff and,
     /// when the connection is ready, re-reads the snapshot and thread catalog.
+    /// Reopens a dead/fatal host session without requiring a relaunch.
     func refresh() async {
-        guard !refreshing, let session else { return }
+        guard !refreshing else { return }
+        if state.fatal || state.row?.fatal == true || session == nil {
+            if let id = hostID { hosts.retry(id) }
+            return
+        }
+        guard let session else { return }
         refreshing = true
         defer { refreshing = false }
         await session.start()
-        guard let host = session.host else { return }
+        guard let host = session.host else {
+            if let id = hostID { hosts.retry(id) }
+            return
+        }
         do {
             try await host.send(.retry_connection(EventRetryConnection(now_ms: 0, wall_time_ms: 0,
                 intent_id: UUID().uuidString)))
-        } catch { return } // A rejection leaves state unchanged; a closed host already published its failure.
+        } catch CoreBridgeError.rejected {
+            return
+        } catch {
+            if let id = hostID { hosts.retry(id) }
+            return
+        }
         let deadline = Date().addingTimeInterval(Self.refreshTimeout)
         while session.store.home?.data?.loading == true, Date() < deadline, !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 100_000_000)
@@ -387,7 +401,7 @@ func needsPairing(_ state: BrowseState) -> Bool {
 func browseBanner(_ state: BrowseState, _ nowMs: Int64) -> Banner? {
     let saved = state.savedAtMs.map { " Showing saved data from \(agoLabel($0, nowMs))." } ?? ""
     let scopes = state.home?.incomplete_scopes.isEmpty == false ? Banner(text: "Some host data is still loading.") : nil
-    if state.fatal || state.row?.fatal == true { return Banner(text: "Connection unavailable — reopen verde.", error: true) }
+    if state.fatal || state.row?.fatal == true { return Banner(text: "Connection unavailable. Tap Retry to reconnect.", action: .retry, error: true) }
     guard let host = state.host, host.auth_state != "loading" else { return nil }
     if needsPairing(state) { return nil }
     if host.auth_state == "repair_required" {

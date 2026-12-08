@@ -529,4 +529,40 @@ class CoreHostTest {
         try { serializer.readFrom(encrypted.inputStream()); fail("tamper accepted") }
         catch (_: javax.crypto.AEADBadTagException) { }
     }
+
+    @Test fun nonMonotonicClockIsClampedAndRejectedCompletionDoesNotKillHost() = runBlocking {
+        val core = FakeCore()
+        val rawClock = java.util.concurrent.atomic.AtomicLong(5_000)
+        val exec = EffectExecutor(MemoryStore(), "test", { rawClock.get() }, { 1000 })
+        val host = CoreHost.create(config, exec, core)
+        try {
+            start(host)
+            val first = core.next<EventStart>()
+            assertEquals(5_000L, first.now_ms)
+            // Clock steps backward (e.g. Doze / clock jitter): CoreHost clamps monotonically.
+            rawClock.set(4_200)
+            host.send { n, w -> EventForeground(now_ms = n, wall_time_ms = w) }
+            val second = core.next<EventForeground>()
+            assertEquals(5_000L, second.now_ms)
+            assertFalse(host.failed.value)
+
+            // A rejected effect completion (CoreInputRejected) must NOT poison CoreHost into fatal.
+            var rejectOnce = true
+            core.reaction = { event ->
+                if (event is EventTimerFired && rejectOnce) {
+                    rejectOnce = false
+                    throw CoreInputRejected(1)
+                }
+                emptyList()
+            }
+            core.effects = listOf(EffectSetTimer("t-reject", "1", "retry", 10, "retry"))
+            host.send { n, w -> EventForeground(now_ms = n, wall_time_ms = w) }
+            assertEquals("retry", core.next<EventTimerFired>().timer_id)
+            // Host stays alive and handles subsequent events normally.
+            rawClock.set(5_100)
+            host.send { n, w -> EventForeground(now_ms = n, wall_time_ms = w) }
+            assertEquals(5_100L, core.next<EventForeground>().now_ms)
+            assertFalse(host.failed.value)
+        } finally { host.close() }
+    }
 }

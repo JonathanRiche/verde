@@ -245,7 +245,8 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     val panes = shellPanes(tier, sidebarCollapsed || agentsPanelVisible, mossOpen = false, pairing, LocalWindowWidthDp.current)
     val companionNow = companionSnapshot(companionState, browseState)
     val companionActive = companionNow.active
-    val onCompanionThread = route == Routes.THREAD && companionActive != null && companionActive.thread_id.isNotEmpty() &&
+    val onThreadRoute = route == Routes.THREAD
+    val onCompanionThread = onThreadRoute && companionActive != null && companionActive.thread_id.isNotEmpty() &&
         entry?.arguments?.getString("thread") == companionActive.thread_id && entry?.arguments?.getString("ws") == companionActive.workspace_id
     // Any companion's own screen is showing; the active one's when [onActiveCompanionScreen].
     val onCompanionScreen = route == Routes.COMPANION || route == Routes.COMPANION_ON_HOST
@@ -270,7 +271,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
         companionState.available && companionState.hostId == browseState.hostId && it.workspace_id.isNotEmpty() && it.thread_id.isNotEmpty()
     }?.let { a ->
         viewModel<TranscriptModel>(key = "companion:${browseState.hostId}:${a.workspace_id}:${a.thread_id}",
-            factory = viewModelFactory { initializer { TranscriptModel(hosts, browse.state, a.workspace_id, a.thread_id) } })
+            factory = viewModelFactory { initializer { TranscriptModel(hosts, browse.state, a.workspace_id, a.thread_id, targetHostId = browseState.hostId) } })
     }
     // Flush any unsent draft immediately when switching companions or hosts so each home stays isolated.
     DisposableEffect(companionTranscript) {
@@ -361,12 +362,13 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     }
     // Opening another chat stops a reply being read aloud.
     val openThread = entry?.arguments?.getString("thread")
-    LaunchedEffect(route, openThread) { if (route == Routes.THREAD && !onCompanionThread) voice.stopSpeaking() }
+    LaunchedEffect(route, openThread) { if (onThreadRoute && !onCompanionThread) voice.stopSpeaking() }
     val shellLifecycle by androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
     val visibleWorkspace = entry?.arguments?.getString("ws")
-    LaunchedEffect(shellLifecycle, route, hostsState.active, visibleWorkspace, openThread) {
-        val host = hostsState.active
-        VisibleThread.tag = if (shellLifecycle.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) && route == Routes.THREAD &&
+    val visibleThreadHost = if (route == Routes.THREAD) entry?.arguments?.getString("host")?.takeIf { it.isNotEmpty() } ?: hostsState.active else hostsState.active
+    LaunchedEffect(shellLifecycle, route, visibleThreadHost, visibleWorkspace, openThread) {
+        val host = visibleThreadHost
+        VisibleThread.tag = if (shellLifecycle.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) && onThreadRoute &&
             host != null && visibleWorkspace != null && openThread != null) NotificationTags.thread(host, visibleWorkspace, openThread) else null
     }
     val mic = rememberMicPermission()
@@ -543,7 +545,10 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             liveExpanded = liveExpanded,
             onLiveExpanded = { liveExpanded = it },
             onLiveSettings = { liveSettings = true },
-            onRetry = { browse.refresh(); companion.refresh(); companionTranscript?.retry() },
+            onRetry = {
+                if (targetHost.isNotEmpty()) hosts.retry(targetHost)
+                browse.refresh(); companion.refresh(); companionTranscript?.retry()
+            },
             onHosts = { nav.navigate(Routes.HOSTS) { launchSingleTop = true } },
             hostId = targetHost,
             hostLabelOverride = hostProjection?.label ?: hostsState.rows.find { it.saved.id == targetHost }?.saved?.label,
@@ -555,7 +560,11 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     val workspaceNames = remember(browseState.workspaces?.items) { workspaceLabels(browseState.workspaces?.items.orEmpty()) }
     // "workspace · Device" for the open chat's header, from the device that owns it.
     val chatContext: (String) -> String? = { ws ->
-        val owner = devices.devices.find { it.hostId == (contentHost ?: hostsState.active) }
+        val routeOwner = when (route) {
+            Routes.COMPANION_ON_HOST, Routes.THREAD -> entry?.arguments?.getString("host")?.takeIf { it.isNotEmpty() }
+            else -> null
+        } ?: contentHost ?: hostsState.active
+        val owner = devices.devices.find { it.hostId == routeOwner }
         val name = owner?.let { workspaceLabels(it.workspaces?.items.orEmpty())[ws] } ?: workspaceNames[ws]
         listOfNotNull(name, owner?.label?.takeIf { pairedDevices(devices.devices).size > 1 }).joinToString(" · ").ifEmpty { null }
     }
@@ -567,7 +576,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     val bubbleShown = companionState.available && !bubblePrefs.hidden && !pairing && !tier.docked && topLevel &&
         !onCompanionThread && !hostsState.loading && !imeUp && threadAction == null
     // The open chat shows its own approval pill, so its need isn't announced again over it.
-    val openChatKey = if (route == Routes.THREAD) entry?.arguments?.let { a ->
+    val openChatKey = if (onThreadRoute) entry?.arguments?.let { a ->
         val ws = a.getString("ws"); val th = a.getString("thread")
         if (ws != null && th != null) chatKey(ws, th) else null } else null
     // The avatar: in the list's header, and in the top bar of whatever a phone shows instead of the list.
@@ -660,7 +669,10 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             ({ if (route != Routes.COMPANIONS) nav.navigate(Routes.COMPANIONS) { launchSingleTop = true } }) else null,
     )
     val docked = tier.docked
-    val selectedKey = if (route == Routes.THREAD && docked) entry?.arguments?.let { a -> "$contentHost/${a.getString("ws")}/${a.getString("thread")}" } else null
+    val selectedKey = if (onThreadRoute && docked) entry?.arguments?.let { a ->
+        val host = a.getString("host")?.takeIf { it.isNotEmpty() } ?: contentHost
+        "$host/${a.getString("ws")}/${a.getString("thread")}"
+    } else null
     val chatList: @Composable (Modifier, (() -> Unit)?) -> Unit = { modifier, onCollapse ->
         // Back closes the search before it leaves the list.
         androidx.activity.compose.BackHandler(enabled = listSearching) {
@@ -848,13 +860,9 @@ private fun Graph(nav: NavHostController, hosts: HostsModel, browse: BrowseModel
             val args = entry.arguments
             val ws = args?.getString("ws").orEmpty()
             val expectedHost = args?.getString("host").orEmpty()
-            val browseNow by browse.state.collectAsState()
-            if (expectedHost.isNotEmpty() && browseNow.hostId != expectedHost) {
-                Box(Modifier.fillMaxSize())
-            } else {
-                ThreadRoute(hosts, browse, manage, ws, args?.getString("thread").orEmpty(), showHosts, onCitation = { openFile(ws, it) }, onThreadAction = onThreadAction,
-                    onOpenThread = { nav.navigate(Routes.thread(ws, it, expectedHost)) }, onOpenAgent = { childWs, child -> nav.navigate(Routes.thread(childWs, child, expectedHost)) }) { nav.popBackStack() }
-            }
+            ThreadRoute(hosts, browse, manage, ws, args?.getString("thread").orEmpty(), showHosts, onCitation = { openFile(ws, it) }, onThreadAction = onThreadAction,
+                onOpenThread = { nav.navigate(Routes.thread(ws, it, expectedHost)) }, onOpenAgent = { childWs, child -> nav.navigate(Routes.thread(childWs, child, expectedHost)) },
+                hostId = expectedHost.takeIf { it.isNotEmpty() }) { nav.popBackStack() }
         }
         composable(Routes.TERMINAL) { entry ->
             val args = entry.arguments
