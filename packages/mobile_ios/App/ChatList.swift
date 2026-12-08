@@ -385,6 +385,17 @@ private enum DevicePurpose: Identifiable {
     }
 }
 
+/// The chat list's one horizontal inset: the header's chips, the search field, the workspace
+/// shortcuts and every row's content start here, so they line up in a column and full width.
+let chatListInset: CGFloat = 16
+/// A 44-point icon button's glyph sits about this far inside its frame; the header's trailing
+/// padding takes it off so the last glyph ends on the rows' content edge.
+private let iconButtonSlack: CGFloat = 12
+
+/// "Devices: All devices" / "Devices: SLS": the device menu's label and what VoiceOver reads.
+func deviceMenuTitle(_ chosen: String?) -> String { chosen ?? "All devices" }
+func deviceMenuAccessibility(_ chosen: String?) -> String { "Devices: " + deviceMenuTitle(chosen) }
+
 /// The one chat list, with its context header. The same view is the stack's root under 700
 /// points and the list column beside the content from 700.
 struct ChatListView: View {
@@ -472,7 +483,8 @@ struct ChatListView: View {
                 }
             }
         }
-        .padding(.horizontal, 12).padding(.top, 4).padding(.bottom, 6)
+        .padding(.leading, chatListInset).padding(.trailing, chatListInset - iconButtonSlack)
+        .padding(.top, 4).padding(.bottom, 6)
         .foregroundStyle(VerdeTheme.text)
     }
 
@@ -534,14 +546,11 @@ struct ChatListView: View {
                 Button(action: actions.manageDevices) { Label("Manage devices…", systemImage: "desktopcomputer") }
             }
         } label: {
-            chip("Device filter: " + (chosen?.label ?? "All devices")) {
-                if let chosen {
-                    RoundedRectangle(cornerRadius: 2).fill(deviceColor(chosen.index)).frame(width: 8, height: 8)
-                } else if actions.hideList == nil {
-                    // In the 300-point column the name needs the room more than the icon.
-                    Image(systemName: "square.on.square").font(.system(size: 12))
-                }
-                Text(chosen?.label ?? "All devices").fixedSize(horizontal: chosen == nil, vertical: false)
+            // A visible label, not a bare ▾: the devices icon, "All devices" or the device's name, and
+            // the chevron. A long device name truncates; "All devices" always fits.
+            chip(deviceMenuAccessibility(chosen?.label)) {
+                Image(systemName: "laptopcomputer.and.iphone").font(.system(size: 12)).accessibilityHidden(true)
+                Text(deviceMenuTitle(chosen?.label)).fixedSize(horizontal: chosen == nil, vertical: false)
             }
         }
         .hoverEffect()
@@ -692,7 +701,7 @@ struct ChatListView: View {
         .padding(.leading, 12)
         .frame(minHeight: 44)
         .background(VerdeTheme.alternate, in: RoundedRectangle(cornerRadius: 10))
-        .padding(.horizontal, 12).padding(.bottom, 6)
+        .padding(.horizontal, chatListInset).padding(.bottom, 6)
     }
 
     // MARK: Workspace scope
@@ -723,7 +732,7 @@ struct ChatListView: View {
                 .hoverEffect()
                 shortcut("Workspace", icon: "gearshape") { actions.open(HostRoute(host: scope.host, route: .workspace(scope.workspace))) }
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, chatListInset)
         }
         .padding(.bottom, 4)
     }
@@ -811,6 +820,8 @@ struct ChatListView: View {
             }
         }
         .listStyle(.plain)
+        // Rows start on the header's inset (not the system margin, which differs by device).
+        .contentMargins(.horizontal, chatListInset, for: .scrollContent)
         .scrollContentBackground(.hidden)
         .environment(\.defaultMinListRowHeight, 44)
         .refreshable { await refresh(visible) }
@@ -887,7 +898,7 @@ struct ChatListView: View {
             .disabled(paired.isEmpty)
             .keyboardShortcut("n", modifiers: .command)
             .accessibilityIdentifier("chat-list-new-chat")
-            .padding(.horizontal, 12).padding(.vertical, 4)
+            .padding(.horizontal, chatListInset).padding(.vertical, 4)
         }
     }
 

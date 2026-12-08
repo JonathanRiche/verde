@@ -97,7 +97,7 @@ func transcriptPlaceholder(_ state: TranscriptState) -> TranscriptPlaceholder? {
     if let thread, !thread.rows.isEmpty { return nil }
     if thread?.page.loading == true { return .loading }
     if thread?.error != nil { return .error }
-    if let thread, !thread.page.loading, state.focusError == nil { return .empty }
+    if let thread, !thread.page.loading { return .empty }
     if state.focusError == "thread_unavailable" { return .missing }
     if state.unavailable || !state.browse.networkAvailable || host?.phase == "failed" || needsPairing(state.browse)
         || transcriptOfflineLine(state) != nil { return .offline }
@@ -214,6 +214,7 @@ final class TranscriptModel: DiffRenderSource {
     @ObservationIgnored private var reclaimEpoch = -1
     @ObservationIgnored private var readyEpoch = 0
     @ObservationIgnored private var lastReady = false
+    @ObservationIgnored private var lastSyncReady = false
     @ObservationIgnored private var lastGate: Gate?
     @ObservationIgnored private var unfocusTask: Task<Void, Never>?
     @ObservationIgnored private var requestedCursor: String?
@@ -237,6 +238,7 @@ final class TranscriptModel: DiffRenderSource {
     private struct Gate: Equatable {
         var visible: Bool
         var ready: Bool
+        var syncReady: Bool
         var settling: Bool
         var failure: String?
         /// Another screen's model holds the core's single focus while this one still thinks it has it.
@@ -439,14 +441,16 @@ final class TranscriptModel: DiffRenderSource {
         approvals.settle(operations: store.operations?.data?.items)
 
         let b = browse.state
-        let gate = Gate(visible: visible, ready: ready(b.host), settling: settling(b.host, network: b.networkAvailable),
+        let gate = Gate(visible: visible, ready: ready(b.host), syncReady: b.host?.sync_state == "ready",
+                        settling: settling(b.host, network: b.networkAvailable),
                         failure: failure(store.operations),
                         claimLost: focused && FocusClaim.owner != ObjectIdentifier(self) && !watchedHere)
         guard gate != lastGate else { return }
         lastGate = gate
         unfocusTask?.cancel()
-        if gate.ready && !lastReady { readyEpoch += 1 }
+        if (gate.ready && !lastReady) || (gate.syncReady && !lastSyncReady) { readyEpoch += 1 }
         lastReady = gate.ready
+        lastSyncReady = gate.syncReady
         if focusError != gate.failure { focusError = gate.failure }
         if gate.visible {
             // Each intent spends a core receipt: wait out an in-flight connection instead of

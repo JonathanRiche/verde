@@ -13,10 +13,11 @@ final class TranscriptScrollMemory {
     func reset() { position = nil; follow = true }
 }
 
-/// The companion surface's state that must outlive one presentation. Crossing 1000 points swaps
-/// the sheet for the third pane (two different views), so the open panel, a pending prompt, the
-/// companions browser (open, its screen and tab), the conversation's model (with the unsaved
-/// draft) and the reading position live here, owned by the root view.
+/// The companion surface's state that must outlive one view of it. Its full-size screen is rebuilt
+/// when the window changes size class, when a chat pushed over it is popped, and when it is closed
+/// and opened again, so the open panel, a pending prompt, the companions browser (open, its screen
+/// and tab), the conversation's model (with the unsaved draft) and the reading position live
+/// here, owned by the root view.
 @MainActor @Observable
 final class CompanionSurfaceState {
     var panel: CompanionPanel?
@@ -70,7 +71,8 @@ extension EnvironmentValues {
     }
 }
 
-/// The Companion sheet (or third pane) opened from the chat list's avatar: a one-row header, a summary strip of
+/// The companion's full-size screen (a content-stack destination) opened from the chat list's avatar,
+/// the Companions row or a notification: a one-row header, a summary strip of
 /// what needs the user and what the crew is doing (expanding to compact lists), and the companion
 /// conversation with a dense transcript and single-row composer. Rows open their chat in the main
 /// navigation via `open`.
@@ -82,10 +84,10 @@ struct CompanionSheet: View {
     /// The call bar's state: captions and whether the sheet shows the full Live view.
     let pill: LivePillState
     let open: (BrowseRoute) -> Void
-    /// Closes the sheet and shows the chat list (all activity).
+    /// Shows the chat list (all activity).
     let showHome: () -> Void
     let onHosts: () -> Void
-    /// Panel, pending prompt, companions browser and conversation, shared by the sheet and the pane.
+    /// Panel, pending prompt, companions browser and conversation, kept across rebuilds of this screen.
     @Bindable var surface: CompanionSurfaceState
     /// Opens a row on the device that owns it (the needs list spans every paired device).
     var openOnDevice: ((HostRoute) -> Void)? = nil
@@ -146,7 +148,7 @@ struct CompanionSheet: View {
         .accessibleSheet(isPresented: $scheduled) {
             ScheduledScreen(model: model.schedules, companion: model, browse: browse, openChat: { workspace, thread in
                 scheduled = false
-                // The companion's own chat is already under this sheet.
+                // The companion's own chat is already this screen.
                 if let chat = model.conversation, chat.workspace == workspace, chat.thread == thread { return }
                 open(.thread(workspace: workspace, thread: thread))
             })
@@ -648,7 +650,7 @@ struct CompanionConversation: View {
     let onHosts: () -> Void
     /// The composer's brain label opens Settings → Brain.
     let openBrain: () -> Void
-    /// Keeps the model (and the unsaved draft) and the reading position across sheet and pane.
+    /// Keeps the model (and the unsaved draft) and the reading position across rebuilds of the screen.
     var surface: CompanionSurfaceState? = nil
     /// Reports the brain's resolved name so settings and Conversations use the same one.
     var brainResolved: (String?) -> Void = { _ in }
@@ -698,11 +700,11 @@ struct CompanionConversation: View {
             takeVoicePrompt()
         }
         .onDisappear {
-            // The sheet and the pane share the model: only the last one to go hides it.
+            // A rebuilt screen shares the model (and may appear first): only the last one to go hides it.
             if let model, let surface, !surface.hide(model) { return }
             model?.setVisible(false)
             // Leaving the companion stops listening and speaking; a mic notice ("No microphone
-            // is available.") goes with the sheet (I6-4).
+            // is available.") goes with the screen (I6-4).
             voice.cancel()
             voice.leave()
             voice.notice = nil

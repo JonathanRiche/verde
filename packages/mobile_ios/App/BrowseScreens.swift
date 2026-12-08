@@ -18,6 +18,43 @@ enum BrowseRoute: Hashable {
     /// `chat`: the Changes chat filter, where a Comment on the diff goes first.
     case patch(workspace: String, root: String, path: String, chat: String? = nil)
     case workspaceFile(workspace: String, root: String, path: String, absolute: String)
+    /// The active companion's full-size chat (on the main host), a destination like any chat.
+    case companion
+}
+
+/// The companion's full-size screen for the `.companion` route, built by the root view (which
+/// owns its voice, Live call and surface state).
+private struct CompanionDestinationKey: EnvironmentKey { static let defaultValue: (@MainActor () -> AnyView)? = nil }
+
+extension EnvironmentValues {
+    var companionDestination: (@MainActor () -> AnyView)? {
+        get { self[CompanionDestinationKey.self] }
+        set { self[CompanionDestinationKey.self] = newValue }
+    }
+}
+
+/// Opening the companion: nothing when it is on top, back to it when it is lower in the stack,
+/// else pushed on top of what is open so Back returns exactly there.
+func companionPath(_ path: [HostRoute], host: String) -> [HostRoute] {
+    if let index = path.firstIndex(where: { $0.route == .companion }) { return Array(path.prefix(through: index)) }
+    return path + [HostRoute(host: host, route: .companion)]
+}
+
+/// The root view's navigation: the content stack and the companion's surface state, which outlive
+/// any one view of them (resizes, rotation, a chat pushed over the companion and popped).
+@MainActor @Observable
+final class AppNavigation {
+    var path: [HostRoute] = []
+    let companionSurface = CompanionSurfaceState()
+
+    /// Every companion entry lands here: the header avatar, the Companions row, a notification,
+    /// the call bar's full view.
+    func openCompanion(host: String) {
+        let next = companionPath(path, host: host)
+        if next != path { path = next }
+    }
+
+    var companionOnTop: Bool { path.last?.route == .companion }
 }
 
 /// The workspace a screen belongs to, if any.
@@ -455,8 +492,10 @@ struct TitledSection<Content: View>: View {
 }
 
 private func isThreadRoute(_ route: BrowseRoute) -> Bool {
-    if case .thread = route { return true }
-    return false
+    switch route {
+    case .thread, .companion: return true
+    default: return false
+    }
 }
 
 private struct OptionalCompanionToolbar: ViewModifier {
@@ -477,6 +516,7 @@ struct ContentStack<Root: View>: View {
     @ViewBuilder let root: () -> Root
     @Environment(\.adaptive) private var adaptive
     @Environment(\.companionLauncher) private var launcher
+    @Environment(\.companionDestination) private var companionDestination
     var body: some View {
         NavigationStack(path: $path) {
             root().minimalBackTitle().navigationDestination(for: HostRoute.self) { item in
@@ -505,8 +545,12 @@ struct ContentStack<Root: View>: View {
         case .patch(let workspace, let root, let path, let chat): PatchRoute(browse: model, workspaceID: workspace, root: root, path: path, filterThreadID: chat)
         case .workspaceFile(let workspace, let root, let path, let absolute):
             WorkspaceFileRoute(browse: model, workspaceID: workspace, root: root, path: path, absolute: absolute)
+        case .companion:
+            // Its own header carries the name and controls; the bar only holds Back.
+            (companionDestination?() ?? AnyView(EmptyContent()))
+                .toolbar(firstBesideList ? .hidden : .visible, for: .navigationBar)
         } }
-        // The chat screen places the companion itself, before its "⋯" menu.
+        // The chat and companion screens place the companion themselves (or don't need it).
         .modifier(OptionalCompanionToolbar(enabled: !isThreadRoute(route)))
         // The list replaces the route in place; a different route is a different screen.
         .id(item)
