@@ -295,13 +295,15 @@ fn createCoreModule(
 /// Shared library with an unversioned soname, built with LLVM (the
 /// self-hosted x86 backend miscompiles Verde code).
 fn addCoreLibrary(b: *std.Build, module: *std.Build.Module) *std.Build.Step.Compile {
-    return b.addLibrary(.{
+    const lib = b.addLibrary(.{
         .name = lib_name,
         .linkage = .dynamic,
         .root_module = module,
         .use_llvm = true,
-        .use_lld = true,
     });
+    // Zig 0.16's LLD cannot link Mach-O, including the native macOS test library.
+    lib.use_lld = lib.rootModuleTarget().ofmt != .macho;
+    return lib;
 }
 
 /// Zig libc installation file pointing at the NDK's bionic headers and the
