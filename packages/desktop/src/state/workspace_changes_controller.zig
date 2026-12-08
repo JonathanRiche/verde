@@ -642,10 +642,8 @@ fn spawn(self: anytype, lane: *Lane, job: Job, params: anytype, tag: []const u8,
 // ------------------------------------------------------------------
 
 fn selectedWorkspaceId(self: anytype) ?[]const u8 {
-    const projects = self.project_controller.projects.items;
-    if (projects.len == 0) return null;
-    const index = @min(self.project_controller.selected_index, projects.len - 1);
-    return projects[index].id;
+    const index = self.contextWorkspaceIndex() orelse return null;
+    return self.project_controller.projects.items[index].id;
 }
 
 /// Workspace whose Changes view is on screen: the focused tab's side panel
@@ -905,9 +903,7 @@ pub fn commentOnWorkspaceChangesSelection(self: anytype) void {
     const selection = state.selection orelse return;
     const lines = selection.promptLines() orelse return;
     const projects = self.project_controller.projects.items;
-    if (projects.len == 0) return;
-    const project_index = self.project_controller.selected_index;
-    if (project_index >= projects.len) return;
+    const project_index = self.contextWorkspaceIndex() orelse return;
     const project = &projects[project_index];
     if (project.threads.items.len == 0) {
         self.setSidebarNotice("Open a chat in this workspace to comment on changes.");

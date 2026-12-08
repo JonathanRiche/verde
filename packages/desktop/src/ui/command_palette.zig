@@ -33,7 +33,7 @@ const log = std.log.scoped(.native_ui_command_palette);
 
 /// Hard cap on rendered rows per frame; results beyond this are reachable by
 /// narrowing the query, matching how launcher UIs bound their lists.
-const MAX_ROWS: usize = 64;
+const MAX_ROWS: usize = 128;
 /// Row storage: the issue picker lists up to `MAX_LIST_LIMIT` issues plus
 /// its "Load more" row; every other mode stays capped at `MAX_ROWS`.
 const RESULT_CAPACITY: usize = 208;
@@ -941,6 +941,7 @@ fn buildSuggestions(state: *runtime.AppState) void {
     var recent: [8]struct { ref: ThreadRef, at: i64 } = undefined;
     var recent_count: usize = 0;
     for (state.project_controller.projects.items, 0..) |*project, pi| {
+        if (!listedWorkspace(project)) continue;
         for (project.threads.items, 0..) |*thread, ti| {
             if (!thread.committed or thread.archived) continue;
             const at = thread.last_activity_at;
@@ -959,12 +960,14 @@ fn buildSuggestions(state: *runtime.AppState) void {
         appendResult(.{ .header = "Recent chats" });
         for (recent[0..recent_count]) |entry| appendResult(.{ .thread = entry.ref });
     }
-    appendResult(.{ .header = "Commands" });
-    for (STATIC_COMMANDS, 0..) |command, ci| {
-        if (!command.enabled(state)) continue;
-        appendResult(.{ .command = ci });
+    var has_other_workspaces = false;
+    for (state.project_controller.projects.items, 0..) |*project, pi| {
+        if (pi != state.sidebarProjectIndex() and listedWorkspace(project)) {
+            has_other_workspaces = true;
+            break;
+        }
     }
-    if (state.project_controller.projects.items.len > 1) {
+    if (has_other_workspaces) {
         appendResult(.{ .header = "Workspaces" });
         for (state.project_controller.projects.items, 0..) |*project, pi| {
             if (pi == state.sidebarProjectIndex() or !listedWorkspace(project)) continue;
@@ -978,6 +981,11 @@ fn buildSuggestions(state: *runtime.AppState) void {
             remaining -= 1;
             appendResult(.{ .closed_workspace = remaining });
         }
+    }
+    appendResult(.{ .header = "Commands" });
+    for (STATIC_COMMANDS, 0..) |command, ci| {
+        if (!command.enabled(state)) continue;
+        appendResult(.{ .command = ci });
     }
 }
 
@@ -2103,19 +2111,30 @@ fn renderSearchField(state: *runtime.AppState) void {
     const inset = searchTextInset();
     const text_x = input_rect.x + inset;
     const text_y = input_rect.y + (input_rect.h - line_height) * 0.5;
-    const text_w = input_rect.w - inset * 2.0;
+    const text_w = @max(input_rect.w - inset * 2.0, 1.0);
+    const text_clip: palette.Rect = .{ .x = text_x, .y = input_rect.y, .w = text_w, .h = input_rect.h };
+    const clamped_cursor = @min(state.command_controller.cursor, value.len);
+    const caret_w = @max(@round(theme.scaledUi(1.0)), 1.0);
+    const cursor_offset = if (value.len > 0) runtime.paletteUiTextPrefixWidth(value, font_size, clamped_cursor) else 0.0;
+    const total_w = if (value.len > 0) runtime.paletteUiTextPrefixWidth(value, font_size, value.len) else 0.0;
+    const scroll_margin = caret_w + theme.scaledUi(4.0);
+    const hscroll: f32 = if (value.len == 0 or total_w + scroll_margin <= text_w)
+        0.0
+    else if (cursor_offset + scroll_margin > text_w)
+        @min(cursor_offset + scroll_margin - text_w, @max(total_w + scroll_margin - text_w, 0.0))
+    else
+        0.0;
 
     if (focused) {
         state.modal_text_input_rect = input_rect;
         state.modal_text_input_font_size = font_size;
         if (state.modal_text_selection_anchor) |anchor| {
-            const cursor = @min(state.command_controller.cursor, value.len);
             const a = @min(anchor, value.len);
-            if (a != cursor) {
-                const start = @min(a, cursor);
-                const end = @max(a, cursor);
-                const x0 = text_x + runtime.paletteUiTextPrefixWidth(value, font_size, start);
-                const x1 = text_x + runtime.paletteUiTextPrefixWidth(value, font_size, end);
+            if (a != clamped_cursor) {
+                const start = @min(a, clamped_cursor);
+                const end = @max(a, clamped_cursor);
+                const x0 = text_x + runtime.paletteUiTextPrefixWidth(value, font_size, start) - hscroll;
+                const x1 = text_x + runtime.paletteUiTextPrefixWidth(value, font_size, end) - hscroll;
                 const clamped_x0 = @max(x0, text_x);
                 const clamped_x1 = @min(x1, text_x + text_w);
                 if (clamped_x1 > clamped_x0) {
@@ -2130,18 +2149,17 @@ fn renderSearchField(state: *runtime.AppState) void {
     else if (issueMode(state))
         "Search issues (label:bug and other GitHub qualifiers work)"
     else
-        "Search threads and commands...";
+        "Search chats and commands\u{2026}";
     const shown = if (value.len > 0) value else placeholder;
     const color = if (value.len > 0) theme.COLOR_WHITE else theme.COLOR_TEXT_SUBTLE;
-    const caret_w = @max(@round(theme.scaledUi(1.0)), 1.0);
     // The placeholder starts one caret width plus 3px in, so the idle caret
     // never sits on its first letter (same as the shared composer).
-    const shown_x = if (value.len > 0) text_x else text_x + caret_w + theme.scaledUi(3.0);
-    queueRoleText(state, .{ .x = shown_x, .y = text_y, .w = text_w - (shown_x - text_x), .h = line_height }, shown, paletteColor(color), font_size, input_rect);
+    const shown_x = if (value.len > 0) text_x - hscroll else text_x + caret_w + theme.scaledUi(3.0);
+    const shown_w = if (value.len > 0) @max(total_w + scroll_margin, text_w) else text_w - (shown_x - text_x);
+    queueRoleText(state, .{ .x = shown_x, .y = text_y, .w = shown_w, .h = line_height }, shown, paletteColor(color), font_size, text_clip);
 
     if (focused) {
-        const clamped_cursor = @min(state.command_controller.cursor, value.len);
-        const cursor_x = text_x + runtime.paletteUiTextPrefixWidth(value, font_size, clamped_cursor);
+        const cursor_x = theme.clampf(text_x + cursor_offset - hscroll, text_x, text_x + text_w - caret_w);
         queueRect(state, .{ .x = cursor_x, .y = text_y, .w = caret_w, .h = line_height }, paletteColor(theme.COLOR_WHITE));
     }
 }
@@ -3744,5 +3762,52 @@ test "workspace switcher never lists the Companions workspace, even while its ch
         listed += 1;
     };
     try std.testing.expectEqual(@as(usize, 2), listed);
+    result_count = 0;
+}
+
+test "empty-query palette excludes Companions chats from Recent and never buries Workspaces" {
+    const storage_mod = @import("../state/storage.zig");
+    const companion_roster = @import("../state/companion_roster.zig");
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, @import("../app/config.zig").AppConfig{ .companion_enabled = true }, .{ .gl_texture_uploads_enabled = false, .browser_textures_enabled = false });
+    defer {
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    for (state.project_controller.projects.items) |*project| project.deinit(allocator);
+    state.project_controller.projects.clearRetainingCapacity();
+    try state.project_controller.projects.append(allocator, try runtime.Project.init(allocator, companion_roster.HOME_WORKSPACE_ID, "Companions", "/tmp/companions", 0));
+    try state.project_controller.projects.append(allocator, try runtime.Project.init(allocator, "ws_verde", "verde", "/tmp/verde", 0));
+    try state.project_controller.projects.append(allocator, try runtime.Project.init(allocator, "ws_cloud", "cloud", "/tmp/cloud", 0));
+    state.project_controller.projects.items[0].threads.items[0].committed = true;
+    state.project_controller.projects.items[0].threads.items[0].last_activity_at = 9_999_999;
+    state.project_controller.projects.items[1].threads.items[0].committed = true;
+    state.project_controller.projects.items[1].threads.items[0].last_activity_at = 1_000;
+    state.project_controller.selected_index = 1;
+
+    result_cap = MAX_ROWS;
+    result_count = 0;
+    buildSuggestions(&state);
+    var saw_workspace = false;
+    var saw_real_recent = false;
+    for (results[0..result_count]) |row| switch (row.ref) {
+        .thread => |ref| {
+            try std.testing.expect(ref.project != 0);
+            if (ref.project == 1) saw_real_recent = true;
+        },
+        .workspace => |pi| {
+            try std.testing.expect(pi != 0);
+            if (pi == 2) saw_workspace = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(saw_real_recent);
+    try std.testing.expect(saw_workspace);
     result_count = 0;
 }

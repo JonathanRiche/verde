@@ -1893,8 +1893,17 @@ fn renderPaletteExpandedSidebar(state: *runtime.AppState, rect: palette.Rect) vo
     const divider_above = (if (companions_h > 0.0) companions_top + companions_h else companions_top - theme.scaledUi(8.0)) + switcher_pad * 0.5;
     const switcher_top = divider_above + switcher_pad * 0.5;
     const divider_below = switcher_top + switcher_h + switcher_pad * 0.5;
-    // "Companions here" strip for the scoped workspace (R2.2 §5).
-    const here = if (state.companionSidebarEntryVisible() and has_selected and !all_scope) companion_ui.companionsHere(state, projects[selected_index].id) else companion_ui.Here{};
+    // "Companions here" strip for the scoped workspace (R2.2 §5): suppress
+    // when a single companion has normal access (already listed directly above
+    // under COMPANIONS); keep whenever multiple companions or a scope block apply.
+    const raw_here = if (state.companionSidebarEntryVisible() and has_selected and !all_scope) companion_ui.companionsHere(state, projects[selected_index].id) else companion_ui.Here{};
+    const show_here = raw_here.count > 0 and (companion_ui.sidebarCompanionCount(state) > 1 or blk: {
+        for (raw_here.entries[0..raw_here.count]) |entry| {
+            if (entry.blocked) break :blk true;
+        }
+        break :blk false;
+    });
+    const here = if (show_here) raw_here else companion_ui.Here{};
     const here_h: f32 = if (here.count > 0) theme.scaledUi(20.0) + @as(f32, @floatFromInt(here.count)) * theme.scaledUi(26.0) + theme.scaledUi(6.0) else 0.0;
     const here_top = divider_below + switcher_pad * 0.5;
     const list_top = here_top + here_h + theme.scaledUi(4.0);
@@ -2096,8 +2105,8 @@ const SIDEBAR_COMPANION_CAPTION_H_CSS: f32 = 24.0;
 fn companionsSectionHeight(state: *runtime.AppState) f32 {
     const row = theme.scaledUi(SIDEBAR_COMPANION_ROW_H_CSS);
     const rows: f32 = if (state.companion_controller.sidebar_collapsed) 0.0 else @floatFromInt(@max(companion_ui.sidebarCompanionCount(state), 1));
-    // The "Needs you" row shows only while something needs the user.
-    const needs_row: f32 = if (companion_ui.sidebarNeedsYouTotal(state) > 0) row else 0.0;
+    // The "Needs you" row shows while something needs the user or the view is open.
+    const needs_row: f32 = if (companion_ui.sidebarNeedsYouTotal(state) > 0 or @import("needs_you_view.zig").isOpen()) row else 0.0;
     return needs_row + theme.scaledUi(SIDEBAR_COMPANION_CAPTION_H_CSS) + rows * row;
 }
 
@@ -2118,15 +2127,28 @@ fn renderCompanionsSection(state: *runtime.AppState, rect: palette.Rect, clip: p
 
     // Needs you: only while something needs the user, with a warning badge.
     const needs_total = companion_ui.sidebarNeedsYouTotal(state);
-    if (needs_total > 0) {
+    const needs_selected = @import("needs_you_view.zig").isOpen();
+    if (needs_total > 0 or needs_selected) {
         const row: palette.Rect = .{ .x = rect.x, .y = y, .w = rect.w, .h = row_h };
         const total = needs_total;
         const hovered = companionsHovered(.companions, 0);
-        if (hovered) queuePaletteRoundedRect(state, row, paletteColor(hoverFill()), theme.scaledUi(8.0));
+        if (needs_selected) {
+            queuePaletteRoundedRect(state, row, paletteColor(selectedRowFill()), theme.scaledUi(8.0));
+            const bar_w = @max(@round(theme.scaledUi(3.0)), 2.0);
+            const bar_inset = theme.scaledUi(6.0);
+            queuePaletteRoundedRect(state, snapRect(.{
+                .x = row.x,
+                .y = row.y + bar_inset,
+                .w = bar_w,
+                .h = @max(row.h - bar_inset * 2.0, bar_w),
+            }), paletteColor(selectedBarColor()), bar_w * 0.5);
+        } else if (hovered) {
+            queuePaletteRoundedRect(state, row, paletteColor(hoverFill()), theme.scaledUi(8.0));
+        }
         const cy = row.y + row.h * 0.5;
         const dot = theme.scaledUi(8.0);
         queuePaletteRoundedRect(state, .{ .x = row.x + theme.scaledUi(12.0), .y = cy - dot * 0.5, .w = dot, .h = dot }, paletteColor(if (total > 0) theme.warning() else theme.COLOR_TEXT_SUBTLE), dot * 0.5);
-        queuePaletteText(state, .{ .x = row.x + theme.scaledUi(32.0), .y = @round(cy - font * 0.65), .w = row.w - theme.scaledUi(70.0), .h = font * 1.3 }, "Needs you", paletteColor(if (hovered or total > 0) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), font, clip);
+        queuePaletteText(state, .{ .x = row.x + theme.scaledUi(32.0), .y = @round(cy - font * 0.65), .w = row.w - theme.scaledUi(70.0), .h = font * 1.3 }, "Needs you", paletteColor(if (needs_selected or hovered or total > 0) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), font, clip);
         if (total > 0) _ = renderCompanionBadge(state, row, total, true, clip);
         addPaletteHit(row, .companions, 0, 0);
         offerTooltip(state, row, tooltipWithShortcut(state, "Everything that needs you", keyboardBindings(state, "companion")));
@@ -2169,9 +2191,17 @@ fn renderCompanionsSection(state: *runtime.AppState, rect: palette.Rect, clip: p
         const row: palette.Rect = .{ .x = rect.x, .y = y, .w = rect.w, .h = row_h };
         y += row_h;
         const hovered = companionsHovered(.companion_row, index);
-        const main_selected = state.companionMainViewActive() and state.companion_roster.indexForThread(state.currentProject().id, state.currentThread().local_thread_id) == index;
+        const main_selected = !needs_selected and state.companionMainViewActive() and state.companion_roster.indexForThread(state.currentProject().id, state.currentThread().local_thread_id) == index;
         if (main_selected or (info.active and panel_open)) {
             queuePaletteRoundedRect(state, row, paletteColor(selectedRowFill()), theme.scaledUi(8.0));
+            const bar_w = @max(@round(theme.scaledUi(3.0)), 2.0);
+            const bar_inset = theme.scaledUi(6.0);
+            queuePaletteRoundedRect(state, snapRect(.{
+                .x = row.x,
+                .y = row.y + bar_inset,
+                .w = bar_w,
+                .h = @max(row.h - bar_inset * 2.0, bar_w),
+            }), paletteColor(selectedBarColor()), bar_w * 0.5);
         } else if (hovered) {
             queuePaletteRoundedRect(state, row, paletteColor(hoverFill()), theme.scaledUi(8.0));
         }
@@ -2191,7 +2221,7 @@ fn renderCompanionsSection(state: *runtime.AppState, rect: palette.Rect, clip: p
         }
         const label_x = row.x + theme.scaledUi(5.0) + avatar + theme.scaledUi(10.0);
         const label = if (info.lead) std.fmt.allocPrint(state.palette_frame_text_arena.allocator(), "{s} ★", .{info.name}) catch info.name else info.name;
-        queuePaletteText(state, .{ .x = label_x, .y = @round(cy - font * 0.65), .w = @max(right - label_x, theme.scaledUi(24.0)), .h = font * 1.3 }, label, paletteColor(if (hovered or (info.active and panel_open)) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), font, clip);
+        queuePaletteText(state, .{ .x = label_x, .y = @round(cy - font * 0.65), .w = @max(right - label_x, theme.scaledUi(24.0)), .h = font * 1.3 }, label, paletteColor(if (main_selected or hovered or (info.active and panel_open)) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), font, clip);
         addPaletteHit(row, .companion_row, index, 0);
         offerTooltip(state, row, std.fmt.allocPrint(state.palette_frame_text_arena.allocator(), "Open {s}", .{info.name}) catch "Open companion");
     }
@@ -2312,12 +2342,14 @@ fn collectOpenUnits(state: *runtime.AppState, all_scope: bool) []OpenUnit {
     const selected_index = state.sidebarProjectIndex();
     var total: usize = 0;
     for (projects, 0..) |*project, index| {
+        if (runtime.AppState.isCompanionsWorkspace(project)) continue;
         if (!all_scope and index != selected_index) continue;
         total += project.workspace_layout.panes.items.len;
     }
     const units = state.palette_frame_text_arena.allocator().alloc(OpenUnit, total) catch return &.{};
     var count: usize = 0;
     for (projects, 0..) |*project, project_index| {
+        if (runtime.AppState.isCompanionsWorkspace(project)) continue;
         if (!all_scope and project_index != selected_index) continue;
         const layout = &project.workspace_layout;
         for (layout.panes.items, 0..) |pane, pane_index| {
@@ -2635,6 +2667,8 @@ fn renderAttentionClusterSection(
 fn collectAttentionClusterRows(state: *runtime.AppState, rows: []AttentionClusterRow) usize {
     var row_count: usize = 0;
     for (state.project_controller.projects.items, 0..) |*project, project_index| {
+        // The hidden Companions workspace is surfaced under COMPANIONS, never ACTIVE.
+        if (runtime.AppState.isCompanionsWorkspace(project)) continue;
         // ACTIVE is global: it lists working/waiting panes from every open
         // workspace regardless of the switcher scope (scope filters OPEN only).
         for (project.workspace_layout.panes.items) |*pane| {
@@ -3126,20 +3160,19 @@ fn renderOpenPaneRow(
         title_left += shift;
     }
 
-    // Chats a companion started carry a small chip with its avatar and name.
+    // Chats a companion started carry a compact 14px companion avatar badge
+    // with hover tooltip, preserving horizontal room for readable task titles.
     if (!compact_tile) switch (pane.ref) {
         .chat => |ref| if (ref.thread_index < project.threads.items.len) {
             if (companion_ui.crewOwnerFor(state, project.id, project.threads.items[ref.thread_index].local_thread_id)) |owner| {
-                const chip_font = theme.scaledUi(11.0);
                 const avatar = theme.scaledUi(14.0);
-                const name_w = @min(text_measure.textWidth(.ui, chip_font, owner.name), theme.scaledUi(56.0));
-                const chip: palette.Rect = .{ .x = rect.x + title_left - theme.scaledUi(2.0), .y = cy - theme.scaledUi(9.0), .w = avatar + name_w + theme.scaledUi(10.0), .h = theme.scaledUi(18.0) };
-                queuePaletteRoundedRect(state, chip, paletteColor(theme.withAlpha(theme.accent(), 36)), chip.h * 0.5);
-                companion_ui.drawChipAvatar(state, owner.appearance, .{ .x = chip.x + theme.scaledUi(3.0), .y = cy - avatar * 0.5, .w = avatar, .h = avatar }, clip);
-                var name_buf: [64]u8 = undefined;
-                const shown_name = workspace_strip.ellipsize(&name_buf, owner.name, name_w, chip_font, SIDEBAR_ROW_TITLE_ROLE);
-                queuePaletteText(state, .{ .x = chip.x + avatar + theme.scaledUi(6.0), .y = @round(cy - chip_font * 0.65), .w = name_w + 1.0, .h = chip_font * 1.3 }, shown_name, paletteColor(theme.COLOR_TEXT_MUTED), chip_font, clip);
-                title_left += chip.w + theme.scaledUi(4.0);
+                const badge: palette.Rect = .{ .x = rect.x + title_left - theme.scaledUi(1.0), .y = cy - avatar * 0.5, .w = avatar, .h = avatar };
+                companion_ui.drawChipAvatar(state, owner.appearance, badge, clip);
+                if (rectContainsPoint(clip, badge.x, badge.y)) {
+                    const tip = std.fmt.allocPrint(state.palette_frame_text_arena.allocator(), "Started by {s}", .{owner.name}) catch "Started by companion";
+                    offerTooltip(state, badge, tip);
+                }
+                title_left += avatar + theme.scaledUi(5.0);
             }
         },
         else => {},

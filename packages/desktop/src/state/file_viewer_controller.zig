@@ -604,9 +604,7 @@ pub const PendingLink = struct {
 // ------------------------------------------------------------------
 
 fn selectedProjectIndex(self: anytype) ?usize {
-    const projects = self.project_controller.projects.items;
-    if (projects.len == 0) return null;
-    return @min(self.project_controller.selected_index, projects.len - 1);
+    return self.contextWorkspaceIndex();
 }
 
 fn rootsEntry(self: anytype, workspace_id: []const u8) ?*RootsEntry {

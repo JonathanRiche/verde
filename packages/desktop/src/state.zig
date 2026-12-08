@@ -14803,6 +14803,17 @@ pub const AppState = struct {
         return selected;
     }
 
+    /// Context workspace for workspace-scoped tools (Files, Changes, Browser,
+    /// tab strip, palette): resolves through `sidebarProjectIndex()` and returns
+    /// `null` when no real (non-Companions) workspace is open.
+    pub fn contextWorkspaceIndex(self: *const AppState) ?usize {
+        const projects = self.project_controller.projects.items;
+        if (projects.len == 0) return null;
+        const index = self.sidebarProjectIndex();
+        if (index >= projects.len or isCompanionsWorkspace(&projects[index])) return null;
+        return index;
+    }
+
     /// Shared by notification/thread reveals and explicit companion navigation.
     fn rememberCompanionReturnWorkspace(self: *AppState, destination: usize) void {
         const projects = self.project_controller.projects.items;
@@ -14814,6 +14825,7 @@ pub const AppState = struct {
     /// Highlight the pane actually displayed, independently of the workspace
     /// remembered for the companion's return navigation.
     pub fn sidebarPaneSelected(self: *const AppState, project_index: usize, pane_id: WorkspacePaneId) bool {
+        if (composer_mentions.needsListOpen()) return false;
         const projects = self.project_controller.projects.items;
         if (project_index >= projects.len or project_index != self.project_controller.selected_index) return false;
         if (isCompanionsWorkspace(&projects[project_index])) return false;

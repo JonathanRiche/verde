@@ -13,6 +13,7 @@ const text_measure = @import("text_measure.zig");
 const runtime = @import("runtime.zig");
 const sidebar = @import("sidebar.zig");
 const chat_panel = @import("chat_panel.zig");
+const companion_ui = @import("companion.zig");
 const workspace_panes = @import("workspace_panes.zig");
 const profiler = @import("../runtime/profiler.zig");
 
@@ -78,7 +79,7 @@ const LABEL_BUFFER_LEN: usize = 96;
 /// tab's hit so it wins the overlap.
 /// `scroll_left`/`scroll_right` are the overflow chevrons at the ends of
 /// an overflowing tab row.
-pub const HitKind = enum { tab, add_tab, sidebar_toggle, side_panel_toggle, close_tab, scroll_left, scroll_right };
+pub const HitKind = enum { tab, companion_tab, add_tab, sidebar_toggle, side_panel_toggle, close_tab, scroll_left, scroll_right };
 
 const StripHit = struct {
     rect: palette.Rect,
@@ -197,28 +198,42 @@ pub fn render(state: *runtime.AppState, strip: palette.Rect) void {
     // (The accent belongs to the focused pane, not this chrome.)
     defer queueBottomRule(state, strip);
     if (state.project_controller.projects.items.len == 0) return;
-    const project_index = state.project_controller.selected_index;
+    const in_companion = state.companionMainViewActive();
+    const context_index = state.contextWorkspaceIndex();
+    const project_index = context_index orelse state.project_controller.selected_index;
     const project = &state.project_controller.projects.items[project_index];
     const layout = &project.workspace_layout;
     const arena = state.palette_frame_text_arena.allocator();
-    const tab_buffer = arena.alloc(runtime.WorkspaceTab, layout.panes.items.len) catch return;
-    const tabs = runtime.workspace_tabs.collect(layout, tab_buffer);
-    const focused_tab_id = runtime.workspace_tabs.focusedTabId(layout);
+    const tab_buffer = arena.alloc(runtime.WorkspaceTab, if (context_index != null) layout.panes.items.len else 0) catch return;
+    const tabs = if (context_index != null) runtime.workspace_tabs.collect(layout, tab_buffer) else tab_buffer[0..0];
+    const focused_tab_id = if (context_index != null and !in_companion) runtime.workspace_tabs.focusedTabId(layout) else null;
     const gap = theme.scaledUi(TAB_GAP_UI);
-    // Hidden sidebar: a leading show-sidebar button takes the first slot so
-    // the rail can be brought back without a keybind or edge hover.
-    const leading_w = if (state.isSidebarHidden()) theme.scaledUi(PLUS_TAB_WIDTH_UI) + gap else 0.0;
-    const cap = tabWidthCap(strip.w - leading_w, tabs.len);
     const font_size = theme.scaledUi(LABEL_FONT_UI);
     const pad_x = theme.scaledUi(TAB_PAD_X_UI);
     const plus_w = theme.scaledUi(PLUS_TAB_WIDTH_UI);
     const strip_pad = theme.scaledUi(STRIP_PAD_X_UI);
     const icon_slot = theme.scaledUi(ICON_SLOT_UI);
     const icon_reserve = icon_slot + theme.scaledUi(ICON_GAP_UI);
+    // Hidden sidebar: a leading show-sidebar button takes the first slot so
+    // the rail can be brought back without a keybind or edge hover.
+    const leading_w = if (state.isSidebarHidden()) theme.scaledUi(PLUS_TAB_WIDTH_UI) + gap else 0.0;
+    // Companion main view: pin a leading active companion tab so real
+    // workspace tabs and "+" stay honest without stacking companion chrome.
+    const comp_name = if (in_companion) blk: {
+        const name = state.companion_controller.identity.name.slice();
+        break :blk if (name.len > 0) name else "Companion";
+    } else "";
+    const comp_tab_w: f32 = if (in_companion) blk: {
+        const label_w = runtime.paletteUiTextPrefixWidth(comp_name, font_size, comp_name.len);
+        break :blk theme.clampf(label_w + icon_reserve + pad_x * 1.5, theme.scaledUi(96.0), theme.scaledUi(170.0));
+    } else 0.0;
+    const comp_leading_w = if (in_companion) comp_tab_w + gap else 0.0;
+    const cap = tabWidthCap(strip.w - leading_w - comp_leading_w, tabs.len);
     // The side panel toggle owns the right edge; tabs may not run under it
     // or the "+" tab's reserved slot.
     const toggle_slot_w = plus_w + gap;
-    const tabs_right = strip.x + strip.w - strip_pad - toggle_slot_w - plus_w - gap;
+    const plus_reserve = if (context_index != null) plus_w + gap else 0.0;
+    const tabs_right = strip.x + strip.w - strip_pad - toggle_slot_w - plus_reserve;
     // Holding Ctrl reveals the Ctrl+N ordinal of each tab, mirroring the
     // sidebar pane rows; the badge takes a slot at the tab's right edge.
     const key_tip_w = theme.scaledUi(KEY_TIP_SIZE_UI) + theme.scaledUi(KEY_TIP_INSET_X_UI);
@@ -248,6 +263,24 @@ pub fn render(state: *runtime.AppState, strip: palette.Rect) void {
         const avoid = [_]palette.Rect{ toggle_rect, paneTitleBand(layout, strip) };
         sidebar.offerTooltipAvoiding(state, toggle_rect, tip, &avoid);
         x += leading_w;
+    }
+    if (in_companion) {
+        const comp_rect = tabRect(strip, x, comp_tab_w);
+        const comp_hovered = hovered_hit == strip_hit_count;
+        renderTab(state, comp_rect, strip, true, comp_hovered);
+        const cy = comp_rect.y + comp_rect.h * 0.5;
+        const avatar = theme.scaledUi(16.0);
+        const content_x = comp_rect.x + pad_x * 0.75;
+        companion_ui.drawChipAvatar(state, state.companion_controller.identity.appearance, .{ .x = content_x, .y = cy - avatar * 0.5, .w = avatar, .h = avatar }, strip);
+        const label_x = content_x + icon_reserve;
+        const label_w = @max(comp_rect.x + comp_rect.w - pad_x * 0.75 - label_x, 0.0);
+        var comp_buf: [LABEL_BUFFER_LEN]u8 = undefined;
+        const shown = truncatedLabel(&comp_buf, comp_name, label_w, font_size);
+        const line_h = font_size * LINE_HEIGHT_FACTOR;
+        queueText(state, .{ .x = label_x, .y = comp_rect.y + @max((comp_rect.h - line_h) * 0.5, 0.0), .w = label_w, .h = line_h }, shown, paletteColor(theme.COLOR_WHITE), font_size, strip);
+        addHit(comp_rect, .companion_tab, state.project_controller.selected_index, 0);
+        offerStripTooltip(state, comp_rect, sidebar.shortcutTooltip(state, "Active companion", "companion"));
+        x += comp_leading_w;
     }
 
     // Tabs scroll inside this viewport; the toggle, "+" and side panel
@@ -363,15 +396,17 @@ pub fn render(state: *runtime.AppState, strip: palette.Rect) void {
         renderOverflowChevron(state, right_chevron, strip, .right, right_slot, hidden.after);
     }
     // The "+" follows the last tab, or the right chevron while overflowing.
-    const plus_x = if (overflowing) right_chevron.x + right_chevron.w + gap else @min(x, viewport.x + viewport.w + gap);
-    const plus_rect = plusTabRect(strip, plus_x);
-    const plus_hovered = hovered_hit == strip_hit_count;
-    renderTab(state, plus_rect, strip, false, plus_hovered);
-    const plus_w_text = runtime.paletteUiTextPrefixWidth("+", font_size, 1);
-    const plus_color = if (plus_hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED;
-    queueCenteredText(state, plus_rect, "+", plus_w_text, paletteColor(plus_color), font_size, strip);
-    addHit(plus_rect, .add_tab, project_index, 0);
-    offerStripTooltip(state, plus_rect, "New tab");
+    if (context_index != null) {
+        const plus_x = if (overflowing) right_chevron.x + right_chevron.w + gap else @min(x, viewport.x + viewport.w + gap);
+        const plus_rect = plusTabRect(strip, plus_x);
+        const plus_hovered = hovered_hit == strip_hit_count;
+        renderTab(state, plus_rect, strip, false, plus_hovered);
+        const plus_w_text = runtime.paletteUiTextPrefixWidth("+", font_size, 1);
+        const plus_color = if (plus_hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED;
+        queueCenteredText(state, plus_rect, "+", plus_w_text, paletteColor(plus_color), font_size, strip);
+        addHit(plus_rect, .add_tab, project_index, 0);
+        offerStripTooltip(state, plus_rect, "New tab");
+    }
     renderSidePanelToggle(state, strip, tabRect(strip, strip.x + strip.w - strip_pad - plus_w, plus_w), project_index);
 }
 
@@ -624,7 +659,7 @@ fn backgroundActivityPip(state: *runtime.AppState, current: usize) ?BackgroundPi
     var working: usize = 0;
     var waiting: usize = 0;
     for (state.project_controller.projects.items, 0..) |*project, project_index| {
-        if (project_index == current) continue;
+        if (project_index == current or runtime.AppState.isCompanionsWorkspace(project)) continue;
         for (project.workspace_layout.panes.items) |*pane| {
             const pip = sidebar.panePip(state, project_index, project, pane) orelse continue;
             if (!pip.animated) continue;
@@ -826,10 +861,11 @@ pub fn activateHit(state: *runtime.AppState, hit: StripHit) void {
     if (hit.project_index >= state.project_controller.projects.items.len) return;
     switch (hit.kind) {
         .tab => state.focusWorkspaceOpenPaneFromSidebar(hit.project_index, hit.pane_id),
+        .companion_tab => state.openCompanion(),
         .add_tab => state.addWorkspaceTab(hit.project_index, null),
         .sidebar_toggle => state.setSidebarHidden(false),
         .side_panel_toggle => state.toggleSidePanel(),
-        .close_tab => _ = state.closeCurrentProjectWorkspacePane(hit.pane_id),
+        .close_tab => _ = state.closeWorkspacePane(hit.project_index, hit.pane_id),
         .scroll_left, .scroll_right => {
             scroll_x = pagedScroll(scroll_x, max_scroll_x, page_w, hit.kind == .scroll_right);
             state.markDirty();
@@ -1001,6 +1037,79 @@ test "workspace strip tabs follow tiles: a split tile is one tab and activation 
     // Tab labels resolve through the pane title (both tiled panes are chats).
     var term_title_buf: sidebar.TerminalTitleBuffer = undefined;
     try std.testing.expect(tabLabel(&state, 0, tabs[0], &term_title_buf).len > 0);
+}
+
+test "context-workspace rule excludes Companions workspace from strip, Active, Open, Files, and Changes" {
+    const companion_roster = @import("../state/companion_roster.zig");
+    const composer_mentions = @import("../state/composer_mentions.zig");
+    const file_viewer_controller = @import("../state/file_viewer_controller.zig");
+    const workspace_changes_controller = @import("../state/workspace_changes_controller.zig");
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, app_config.AppConfig{ .companion_enabled = true }, .{
+        .gl_texture_uploads_enabled = false,
+        .browser_textures_enabled = false,
+    });
+    defer {
+        composer_mentions.setNeedsListOpen(false);
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    for (state.project_controller.projects.items) |*project| project.deinit(allocator);
+    state.project_controller.projects.clearRetainingCapacity();
+    try state.project_controller.projects.append(allocator, try runtime.Project.init(allocator, companion_roster.HOME_WORKSPACE_ID, "Companions", "/tmp/companions", 0));
+    try state.project_controller.projects.append(allocator, try runtime.Project.init(allocator, "ws_real", "verde", "/tmp/verde", 0));
+    state.companion_roster = .{ .loaded = true, .count = 1 };
+    state.companion_roster.entries[0].id.set("cmp_j");
+    state.companion_roster.entries[0].name.set("Juniper");
+    state.companion_roster.entries[0].home_workspace_id.set(companion_roster.HOME_WORKSPACE_ID);
+    state.companion_controller.identity.name.set("Juniper");
+
+    // In companion main view, context workspace resolves to ws_real (index 1), never verde-companions (index 0).
+    state.project_controller.selected_index = 0;
+    state.companion_view_return_id.set("ws_real");
+    try std.testing.expect(state.companionMainViewActive());
+    try std.testing.expectEqual(@as(?usize, 1), state.contextWorkspaceIndex());
+    // Files and Changes resolve against ws_real, never verde-companions.
+    try std.testing.expectEqual(file_viewer_controller.RootsStatus.loading, file_viewer_controller.fileViewerRootsState(&state).status);
+    workspace_changes_controller.refreshWorkspaceChanges(&state, 0);
+    if (state.workspace_changes.workspace_id) |ws_id| {
+        try std.testing.expectEqualStrings("ws_real", ws_id);
+    }
+    // Needs-you overlay clears workspace pane selection so only Needs you highlights.
+    state.project_controller.selected_index = 1;
+    const real_pane = state.project_controller.projects.items[1].workspace_layout.focused_pane_id orelse return error.TestExpectedEqual;
+    try std.testing.expect(state.sidebarPaneSelected(1, real_pane));
+    composer_mentions.setNeedsListOpen(true);
+    try std.testing.expect(!state.sidebarPaneSelected(1, real_pane));
+    composer_mentions.setNeedsListOpen(false);
+
+    // Hidden sidebar strip in companion view renders a pinned companion tab plus real workspace tabs and "+".
+    state.project_controller.selected_index = 0;
+    state.sidebar_hidden = true;
+    render(&state, .{ .x = 0.0, .y = 0.0, .w = 960.0, .h = 32.0 });
+    var saw_companion_tab = false;
+    var saw_real_tab = false;
+    var saw_real_add = false;
+    for (strip_hits[0..strip_hit_count]) |hit| {
+        if (hit.kind == .companion_tab) saw_companion_tab = true;
+        if (hit.kind == .tab) {
+            try std.testing.expectEqual(@as(usize, 1), hit.project_index);
+            saw_real_tab = true;
+        }
+        if (hit.kind == .add_tab) {
+            try std.testing.expectEqual(@as(usize, 1), hit.project_index);
+            saw_real_add = true;
+        }
+    }
+    try std.testing.expect(saw_companion_tab);
+    try std.testing.expect(saw_real_tab);
+    try std.testing.expect(saw_real_add);
 }
 
 // The rail shares this module's test registration (desktop_test_root.zig
