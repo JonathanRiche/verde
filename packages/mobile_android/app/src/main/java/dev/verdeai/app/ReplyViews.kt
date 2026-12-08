@@ -16,29 +16,42 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.verdeai.core.ChatReply
@@ -59,6 +72,11 @@ internal const val REPLY_CHIP_CANCEL = "reply-chip-cancel"
 internal const val REPLY_QUOTE = "reply-quote"
 internal const val REPLY_QUOTE_SOURCE = "reply-quote-source"
 internal const val MESSAGE_REPLY = "message-reply"
+internal const val MESSAGE_REPLY_BLOCK = "message-reply-block"
+internal const val SELECT_TEXT = "select-text"
+internal const val SELECT_TEXT_REPLY = "select-text-reply"
+internal const val SELECT_TEXT_DONE = "select-text-done"
+internal const val SELECT_TEXT_PANEL = "select-text-panel"
 internal const val REPLY_MISSING = "Earlier message not loaded"
 
 /** The id a reply (like a reaction) names: the stored message id, else the row id. */
@@ -68,14 +86,27 @@ internal fun replyMessageId(row: ChatRow): String = row.message_id ?: row.id
 internal fun replyable(row: ChatRow, text: String, canReply: Boolean): Boolean =
     canReply && row.delivery == "committed" && text.isNotBlank()
 
+/** The selected passage to quote, trimmed (iOS `selectedQuote`); null when the selection is empty or blank. */
+internal fun selectedQuote(text: String, selection: TextRange): String? {
+    if (selection.collapsed) return null
+    val start = selection.min.coerceIn(0, text.length)
+    val end = selection.max.coerceIn(start, text.length)
+    return text.substring(start, end).trim().ifEmpty { null }
+}
+
+/** A message's visible text: the core's markdown as plain text (no `**`, backticks or link URLs), else the source. */
+internal fun renderedPlainText(text: String, model: MarkdownSource): String =
+    model.cachedMarkdown(text)?.value?.let(::markdownNodesPlainText) ?: text
+
 /** "Replying to Codex" (an unnamed author reads "Replying to a message"). */
 internal fun replyChipTitle(author: String): String =
     author.trim().let { if (it.isEmpty()) "Replying to a message" else "Replying to $it" }
 
-/** What TalkBack reads for the chip: "Replying to Codex: <excerpt>", cut near 300 characters. */
-internal fun replyChipDescription(reply: ChatReply): String {
+/** What TalkBack reads for the chip: "Replying to Codex[ on SLS]: <excerpt>", cut near 300 characters. */
+internal fun replyChipDescription(reply: ChatReply, device: String? = null): String {
     val quote = reply.quote.trim()
-    return replyChipTitle(reply.author) + ": " + if (quote.length > 300) quote.take(300) + "…" else quote
+    return replyChipTitle(reply.author) + (device?.takeIf { it.isNotBlank() }?.let { " on $it" } ?: "") + ": " +
+        if (quote.length > 300) quote.take(300) + "…" else quote
 }
 
 /** The device a quote came from when it isn't this chat's own; null for the same or an unknown device. */
@@ -93,22 +124,23 @@ internal fun replySourceRow(messageId: String, rows: List<ChatRow>): ChatRow? =
     rows.firstOrNull { it.message_id == messageId || it.id == messageId }
 
 /**
- * The composer's pending reply: who is quoted and up to three lines of the excerpt, with ✕ to
- * cancel (the draft is kept). A tap scrolls to the quoted message when it is loaded.
+ * The composer's pending reply: who is quoted (and the device, when not this chat's, as on the
+ * sent quote block) and up to three lines of the excerpt, with ✕ to cancel (the draft is kept).
+ * A tap scrolls to the quoted message when it is loaded.
  */
 @Composable
-internal fun ReplyChip(reply: ChatReply, onShow: () -> Boolean, onCancel: () -> Unit, modifier: Modifier = Modifier) {
+internal fun ReplyChip(reply: ChatReply, onShow: () -> Boolean, onCancel: () -> Unit, modifier: Modifier = Modifier, device: String? = null) {
     var missing by remember { mutableIntStateOf(0) }
     Row(modifier.fillMaxWidth().background(VerdeColors.PanelAlt, RoundedCornerShape(10.dp))
         .border(1.dp, VerdeColors.Border, RoundedCornerShape(10.dp)),
         verticalAlignment = Alignment.CenterVertically) {
         Row(Modifier.weight(1f).height(IntrinsicSize.Min).heightIn(min = 44.dp)
             .clickable(role = Role.Button, onClickLabel = "Show the quoted message") { if (!onShow()) missing++ }
-            .pointerHoverIcon(PointerIcon.Hand).testTag(REPLY_CHIP).nameOnly(replyChipDescription(reply))
+            .pointerHoverIcon(PointerIcon.Hand).testTag(REPLY_CHIP).nameOnly(replyChipDescription(reply, device))
             .padding(start = 10.dp, top = 6.dp, bottom = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Box(Modifier.width(3.dp).fillMaxHeight().background(VerdeColors.Accent, RoundedCornerShape(2.dp)))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(replyChipTitle(reply.author), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold,
+                Text(listOfNotNull(replyChipTitle(reply.author), device?.takeIf { it.isNotBlank() }).joinToString(" \u00b7 "), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold,
                     color = VerdeColors.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(reply.quote, style = MaterialTheme.typography.bodySmall, color = VerdeColors.Text, maxLines = 3, overflow = TextOverflow.Ellipsis)
             }
@@ -147,6 +179,50 @@ internal fun ReplyQuoteBlock(reply: ChatReplyTo, device: String?, onShow: () -> 
         }
     }
     MissingNote(missing)
+}
+
+/**
+ * A message menu's Reply items, beside React: "Reply" quotes the whole message's visible text;
+ * after a long-press on one block, "Reply to this paragraph" (list item, quote, code block, …)
+ * quotes only that block. Hidden when the message can't be quoted.
+ */
+@Composable
+internal fun ReplyMenuItems(row: ChatRow, text: String, author: String, block: BlockQuote?, model: TranscriptModel, close: () -> Unit) {
+    if (!replyable(row, text, model.latestComposer()?.can_reply == true)) return
+    DropdownMenuItem(text = { Text("Reply") }, modifier = Modifier.testTag(MESSAGE_REPLY),
+        onClick = { close(); model.composer.setReply(replyMessageId(row), text.trim(), author) })
+    block?.takeIf { it.text.isNotBlank() }?.let { picked ->
+        DropdownMenuItem(text = { Text("Reply to this ${picked.kind}") }, modifier = Modifier.testTag(MESSAGE_REPLY_BLOCK),
+            onClick = { close(); model.composer.setReply(replyMessageId(row), picked.text, author) })
+    }
+}
+
+/**
+ * Select text, in place of the message's body: its visible text (no markdown marks) in a
+ * read-only field whose selection is readable, so Reply quotes exactly the chosen passage
+ * (trimmed). The field keeps the system Copy and Select all, drag handles and keyboard selection
+ * (Shift+arrows); Esc or Done leaves the mode. [onReply] null hides Reply. Inline rather than a
+ * dialog so selection, Reply and the transcript stay in one window.
+ */
+@Composable
+internal fun SelectTextPanel(text: String, onReply: ((String) -> Unit)?, onDone: () -> Unit) {
+    var value by remember(text) { mutableStateOf(TextFieldValue(text)) }
+    val quote = selectedQuote(value.text, value.selection)
+    Column(Modifier.fillMaxWidth().testTag(SELECT_TEXT_PANEL), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(if (onReply == null) "Select text to copy" else "Select a passage, then Reply",
+            style = MaterialTheme.typography.labelSmall, color = VerdeColors.Muted)
+        BasicTextField(value, onValueChange = { value = it.copy(text = text) }, readOnly = true,
+            textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
+            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+            modifier = Modifier.fillMaxWidth().testTag(SELECT_TEXT)
+                .onPreviewKeyEvent { if (it.type == KeyEventType.KeyUp && it.key == Key.Escape) { onDone(); true } else false }
+                .semantics { contentDescription = "Message text" })
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            if (onReply != null) TextButton(onClick = { quote?.let(onReply) }, enabled = quote != null,
+                modifier = Modifier.pointerHoverIcon(PointerIcon.Hand).testTag(SELECT_TEXT_REPLY)) { Text("Reply") }
+            TextButton(onClick = onDone, modifier = Modifier.pointerHoverIcon(PointerIcon.Hand).testTag(SELECT_TEXT_DONE)) { Text("Done") }
+        }
+    }
 }
 
 /** "Earlier message not loaded" for a few seconds after a tap whose source isn't in the loaded rows (announced). */
