@@ -1368,6 +1368,21 @@ pub const AgentActivity = struct {
     }
 };
 
+/// Title of the newest saved card for `call_id` that resolved a real one.
+fn savedSubagentTitle(thread: *const app_state.ChatThread, call_id: ?[]const u8) ?[]const u8 {
+    const id = call_id orelse return null;
+    var index = thread.messages.items.len;
+    while (index > 0) {
+        index -= 1;
+        const message = thread.messages.items[index];
+        const message_id = message.tool_call_id orelse continue;
+        if (!std.mem.eql(u8, message_id, id) or !isSubagentTimelineEntry(message)) continue;
+        const parsed = chat_types.parseSubagentConversation(message.body);
+        if (!parsed.title_is_fallback) return parsed.title;
+    }
+    return null;
+}
+
 fn subagentEntryStatus(entry: anytype) linked_chats.Status {
     return switch (entry.tool_call_status orelse .unknown) {
         .pending, .in_progress => .running,
@@ -1430,7 +1445,10 @@ fn collectTurnAgentsLocked(
             }
             if (with_titles) {
                 const parsed = chat_types.parseSubagentConversation(event.body);
-                if (!agent.title.set(if (parsed.title.len > 0) parsed.title else "Subagent")) _ = agent.title.set("Subagent");
+                // An agent resumed from an earlier turn streams onto a card
+                // without its launch input; that turn's saved card has the title.
+                const title = if (parsed.title_is_fallback) savedSubagentTitle(thread, event.tool_call_id) orelse parsed.title else parsed.title;
+                if (!agent.title.set(title)) _ = agent.title.set("Subagent");
             }
             out[count] = agent;
             count += 1;
@@ -2052,6 +2070,9 @@ fn appendSidebarSubagent(state: *app_state.AppState, rows: *std.ArrayList(Sideba
         if (row.identity.set(id)) {
             for (rows.items) |*existing| {
                 if (std.mem.eql(u8, existing.identity.slice(), id)) {
+                    // A resumed agent's newer card can lack the launch input;
+                    // keep the title its earlier card already resolved.
+                    if (parsed.title_is_fallback) row.title = existing.title;
                     existing.* = row;
                     return;
                 }

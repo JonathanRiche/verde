@@ -215,7 +215,7 @@ pub fn looksLikeSubagentCard(author: []const u8, kind: ?provider_types.ToolCallK
 }
 
 /// Child-agent prompt/title/result parsed from a structured tool-call body.
-pub fn parseSubagentConversation(body: []const u8) struct { title: []const u8, prompt: []const u8, result: []const u8, session_id: ?[]const u8, transcript: ?[]const u8 } {
+pub fn parseSubagentConversation(body: []const u8) struct { title: []const u8, title_is_fallback: bool, prompt: []const u8, result: []const u8, session_id: ?[]const u8, transcript: ?[]const u8 } {
     const tool_title = toolBodyField(body, "Tool") orelse "";
     const input = toolBodyField(body, "Input") orelse "";
     const output = toolBodyField(body, "Output");
@@ -228,10 +228,14 @@ pub fn parseSubagentConversation(body: []const u8) struct { title: []const u8, p
     else if (tool_title.len > 0 and !provider_types.isSubagentToolName(tool_title))
         tool_title
     else
-        firstNonEmptyLine(if (prompt.len > 0) prompt else body);
+        // The streamed child transcript is never a title: a card that holds
+        // only `Transcript:` (an agent resumed from an earlier turn) would
+        // otherwise be titled by that header.
+        firstNonEmptyLine(if (prompt.len > 0) prompt else toolBodyWithoutTranscript(body));
     const raw_result = error_text orelse output orelse "";
     return .{
         .title = if (title.len > 0) title else "Subagent",
+        .title_is_fallback = title.len == 0,
         .prompt = if (prompt.len > 0) prompt else "No task prompt was stored.",
         .result = unwrapChildAgentResult(raw_result),
         .session_id = openCodeChildSessionId(output orelse input),
@@ -1266,6 +1270,13 @@ test "tool body sections keep blank lines until the next label" {
     try std.testing.expectEqualStrings("Input:\n{\"prompt\":\"plan\"}\n\nOutput:\nFirst paragraph.\n\nSecond paragraph.", toolBodyWithoutTranscript(body));
     try std.testing.expectEqualStrings("", toolBodyWithoutTranscript("Transcript:\n{}"));
     try std.testing.expectEqualStrings("Input:\nls", toolBodyWithoutTranscript("Input:\nls"));
+}
+
+test "a subagent card holding only its transcript is not titled by the section header" {
+    const parsed = parseSubagentConversation("Transcript:\n{\"type\":\"text\",\"text\":\"Back at it.\"}\n");
+    try std.testing.expectEqualStrings("Subagent", parsed.title);
+    try std.testing.expect(parsed.title_is_fallback);
+    try std.testing.expect(parsed.transcript != null);
 }
 
 test "looksLikeSubagentCard recovers persisted Claude and OpenCode rows" {

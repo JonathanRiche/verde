@@ -364,9 +364,26 @@ function truncateChildText(text) {
 // untracked status-less row; the earlier turn's card was already finalized.
 function openResumedClaudeSubagent(callId, subagentByToolUseId, nestedAncestorByToolUseId, backgroundState) {
   if (!backgroundState || subagentByToolUseId.has(callId) || nestedAncestorByToolUseId.has(callId)) return;
-  subagentByToolUseId.set(callId, "");
+  // This turn never saw the launch call; a task event may already have named it.
+  const title = backgroundState.subagentTitles.get(callId) ?? "";
+  subagentByToolUseId.set(callId, title);
   backgroundState.resumedSubagentIds.add(callId);
-  write({ type: "tool_call_event", call_id: callId, title: "", kind: "subagent", status: "in_progress" });
+  write({ type: "tool_call_event", call_id: callId, title, kind: "subagent", status: "in_progress" });
+}
+
+// The SDK's task events carry an agent's description even in a turn that did
+// not launch it. Remember it for a resumed card, and name one already opened
+// untitled, so its card is not left titled by its streamed transcript.
+function nameResumedClaudeSubagent(message, subagentByToolUseId, backgroundState) {
+  if (message?.type !== "system" || (message.subtype !== "task_started" && message.subtype !== "task_progress")) return;
+  const callId = message.tool_use_id;
+  const title = typeof message.description === "string" ? message.description.trim() : "";
+  if (typeof callId !== "string" || callId.length === 0 || title.length === 0) return;
+  backgroundState.subagentTitles.set(callId, title);
+  // Only a card opened untitled; launches in this turn already carry their title.
+  if (subagentByToolUseId.get(callId) !== "") return;
+  subagentByToolUseId.set(callId, title);
+  write({ type: "tool_call_event", call_id: callId, title, kind: "subagent" });
 }
 
 // Resumed agents have no launch result here, so their notification may name
@@ -1688,7 +1705,7 @@ async function handleClaudeSendPrompt(sdk, request) {
     let streamedText = "";
     let emittedText = "";
     let pendingBlockSeparator = "";
-    const backgroundState = { trackedToolUseIds: new Set(), scheduledToolUseIds: new Set(), pendingBackgrounds: [], taskToolUseIds: new Map(), liveBackgroundTasks: [], resumedSubagentIds: new Set() };
+    const backgroundState = { trackedToolUseIds: new Set(), scheduledToolUseIds: new Set(), pendingBackgrounds: [], taskToolUseIds: new Map(), liveBackgroundTasks: [], resumedSubagentIds: new Set(), subagentTitles: new Map() };
     const backgroundWorkDone = () => backgroundState.trackedToolUseIds.size === 0 && backgroundState.liveBackgroundTasks.length === 0;
     // With session state events, input closes on `idle` after a result that
     // no later steer has superseded. Older CLIs fall back to the result.
@@ -1760,6 +1777,7 @@ async function handleClaudeSendPrompt(sdk, request) {
       if (emitClaudeChildTranscript(message, subagentByToolUseId, nestedAncestorByToolUseId, backgroundState)) continue;
       // Claude auto-continues after background task notifications. Keep the
       // query open so it can inspect the result and finish the turn itself.
+      nameResumedClaudeSubagent(message, subagentByToolUseId, backgroundState);
       emitClaudeTaskNotification(message, commandByToolUseId, backgroundState, subagentByToolUseId);
       emitClaudeSdkMessage(message);
       emitClaudeToolEvents(message, commandByToolUseId, mcpByToolUseId, subagentByToolUseId, query, backgroundState);

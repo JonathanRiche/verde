@@ -313,6 +313,43 @@ for (const ending of ['notification', 'membership']) {
   });
 }
 
+for (const order of ['before', 'after']) {
+  test(`agent resumed from an earlier turn is named from its task event (${order} its first child message)`, { timeout: 2000 }, async () => {
+    const { context, events } = bridge();
+    const progress = { type: 'system', subtype: 'task_progress', task_id: 'task', tool_use_id: 'old-agent', description: 'Zero-copy frames', usage: { total_tokens: 1, tool_uses: 0, duration_ms: 1 } };
+    await context.handleClaudeSendPrompt({ async *query({ prompt }) {
+      const input = prompt[Symbol.asyncIterator]();
+      await input.next();
+      yield { type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 'task', task_type: 'local_agent', description: 'Zero-copy frames' }] };
+      if (order === 'before') yield progress;
+      yield { type: 'assistant', parent_tool_use_id: 'old-agent', message: { content: [{ type: 'text', text: 'Back at it.' }] } };
+      if (order === 'after') yield progress;
+      yield { type: 'assistant', parent_tool_use_id: 'old-agent', message: { content: [{ type: 'text', text: 'Still going.' }] } };
+      yield { type: 'system', subtype: 'background_tasks_changed', tasks: [] };
+      yield turn;
+      assert.equal((await input.next()).done, true);
+    } }, { prompt: 'test' });
+    const card = events.filter(e => e.call_id === 'old-agent');
+    const named = card.findIndex(e => e.title === 'Zero-copy frames');
+    assert.ok(named >= 0, 'the card gets the task description');
+    if (order === 'before') assert.equal(card[0].title, 'Zero-copy frames', 'the card opens already named');
+    // Once named, every later event for the call keeps the title.
+    assert.ok(card.slice(named).every(e => e.title === 'Zero-copy frames'));
+    assert.equal(card.at(-1).status, 'completed');
+  });
+}
+
+test('a task event does not rename an agent launched in this turn', { timeout: 2000 }, async () => {
+  const { context, events } = bridge();
+  await context.handleClaudeSendPrompt({ async *query() {
+    yield tool('Agent', { description: 'Build previews' });
+    yield { type: 'system', subtype: 'task_progress', task_id: 'task', tool_use_id: 'agent', description: 'Other text', usage: { total_tokens: 1, tool_uses: 0, duration_ms: 1 } };
+    yield result();
+    yield turn;
+  } }, { prompt: 'test' });
+  assert.ok(events.filter(e => e.call_id === 'agent').every(e => e.title === 'Build previews'));
+});
+
 for (const [label, info, expected] of [
   ['signed out', { tokenSource: 'none', apiProvider: 'firstParty' }, 'signed_out'],
   ['no account', null, 'signed_out'],
