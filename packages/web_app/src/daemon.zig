@@ -433,29 +433,32 @@ test "Unix transport preserves cancellation through buffered readers and writers
         fn connect(_: ?*anyopaque, _: *const std.Io.net.UnixAddress) std.Io.net.UnixAddress.ConnectError!std.Io.net.Socket.Handle {
             return 0;
         }
-        fn write(raw: ?*anyopaque, _: std.Io.net.Socket.Handle, header: []const u8, data: []const []const u8, splat: usize) std.Io.net.Stream.Writer.Error!usize {
+        fn operate(raw: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
-            if (self.cancel_write) return error.Canceled;
-            var count = header.len;
-            for (data, 0..) |bytes, index| count += bytes.len * (if (index + 1 == data.len) splat else 1);
-            return count;
+            switch (operation) {
+                .net_write => |write| {
+                    if (self.cancel_write) return error.Canceled;
+                    var count = write.header.len;
+                    for (write.data, 0..) |bytes, index| count += bytes.len * (if (index + 1 == write.data.len) write.splat else 1);
+                    return .{ .net_write = count };
+                },
+                .net_read => {
+                    self.reads += 1;
+                    return error.Canceled;
+                },
+                else => unreachable,
+            }
         }
-        fn read(raw: ?*anyopaque, _: std.Io.net.Socket.Handle, _: [][]u8) std.Io.net.Stream.Reader.Error!usize {
+        fn close(raw: ?*anyopaque, sockets: []const std.Io.net.Socket) void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
-            self.reads += 1;
-            return error.Canceled;
-        }
-        fn close(raw: ?*anyopaque, handles: []const std.Io.net.Socket.Handle) void {
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            self.closed += handles.len;
+            self.closed += sockets.len;
         }
     };
     // Replace only the OS socket operations, exercising the real buffered
     // Stream interfaces and transport cleanup without sockets or shared state.
     var vtable = std.testing.io.vtable.*;
     vtable.netConnectUnix = Fixture.connect;
-    vtable.netWrite = Fixture.write;
-    vtable.netRead = Fixture.read;
+    vtable.operate = Fixture.operate;
     vtable.netClose = Fixture.close;
     for ([_]bool{ false, true }) |cancel_write| {
         for ([_][]const u8{ "{}", &@as([8192]u8, @splat('x')) }) |request| {
