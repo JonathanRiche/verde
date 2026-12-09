@@ -856,7 +856,7 @@ pub const ui = struct {
 
     /// Refined accent border for focused text inputs and the active composer.
     pub fn borderFocus() [4]f32 {
-        return mix(borderMuted(), accent(), 0.78);
+        return mix(borderMuted(), accent(), if (isLightPalette()) 0.66 else 0.58);
     }
 
     /// Unified keyboard focus ring stroke color.

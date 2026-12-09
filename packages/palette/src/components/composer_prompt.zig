@@ -358,6 +358,10 @@ pub fn ComposerPrompt(comptime config: ComposerPromptConfig) type {
         focused: bool = false,
         show_directory_toggle: bool = false,
         show_runtime_toggle: bool = false,
+        /// Extra right-edge horizontal clearance reserved on the outside
+        /// directory/runtime footer strip (e.g. so a floating corner dock
+        /// never overlaps the trailing Local/Remote pill).
+        outside_strip_right_reserve: f32 = 0.0,
         show_fast_toggle: bool = true,
         show_reasoning_toggle: bool = true,
         show_access_toggle: bool = true,
@@ -486,6 +490,10 @@ pub fn ComposerPrompt(comptime config: ComposerPromptConfig) type {
 
         pub fn showRuntimeToggle(self: *const Component) bool {
             return self.show_runtime_toggle;
+        }
+
+        pub fn setOutsideStripRightReserve(self: *Component, reserve: f32) void {
+            self.outside_strip_right_reserve = @max(reserve, 0.0);
         }
 
         pub fn setShowFastToggle(self: *Component, show: bool) void {
@@ -862,7 +870,7 @@ pub fn ComposerPrompt(comptime config: ComposerPromptConfig) type {
             return snapRect(.{
                 .x = bounds_rect.x + inset,
                 .y = bounds_rect.y + bounds_rect.h - self.scaled(config.toolbar_height),
-                .w = @max(bounds_rect.w - inset * 2.0, 0.0),
+                .w = @max(bounds_rect.w - inset * 2.0 - self.outside_strip_right_reserve, 0.0),
                 .h = self.scaled(config.toolbar_height),
             });
         }
@@ -967,15 +975,19 @@ pub fn ComposerPrompt(comptime config: ComposerPromptConfig) type {
             if (self.show_directory_toggle and !self.directoryOutside()) {
                 try self.renderSeparator(allocator, batch, separatorX(geometry.directory, geometry.model), geometry.toolbar);
             }
-            if (self.show_reasoning_toggle) {
-                try self.renderSeparator(allocator, batch, separatorX(geometry.model, geometry.reasoning), geometry.toolbar);
-            }
-            if (self.show_fast_toggle) {
-                try self.renderSeparator(allocator, batch, separatorX(left_before_fast, geometry.fast), geometry.toolbar);
-            }
-            if (self.show_access_toggle) {
-                const left_before_access: draw.Rect = if (self.show_fast_toggle) geometry.fast else left_before_fast;
-                try self.renderSeparator(allocator, batch, separatorX(left_before_access, geometry.access), geometry.toolbar);
+            // Only draw vertical separators when controls render as bare text;
+            // rounded pill capsules already provide clear visual separation.
+            if (self.style.control_background_color.a <= 0.01) {
+                if (self.show_reasoning_toggle) {
+                    try self.renderSeparator(allocator, batch, separatorX(geometry.model, geometry.reasoning), geometry.toolbar);
+                }
+                if (self.show_fast_toggle) {
+                    try self.renderSeparator(allocator, batch, separatorX(left_before_fast, geometry.fast), geometry.toolbar);
+                }
+                if (self.show_access_toggle) {
+                    const left_before_access: draw.Rect = if (self.show_fast_toggle) geometry.fast else left_before_fast;
+                    try self.renderSeparator(allocator, batch, separatorX(left_before_access, geometry.access), geometry.toolbar);
+                }
             }
 
             if (self.show_directory_toggle) {

@@ -430,16 +430,18 @@ fn raisedSurface(amount: f32) [4]f32 {
 /// Cards sit above the drawer: lighter than it on dark palettes, and on light
 /// palettes the brightest surface (a darker card there read as a sunken well).
 fn cardSurface() [4]f32 {
-    if (theme.isLightPalette()) return theme.sink(theme.COLOR_PANEL, 0.03);
-    return raisedSurface(0.10);
+    if (theme.isLightPalette()) return theme.COLOR_PANEL;
+    return raisedSurface(0.08);
 }
 
 fn controlSurface() [4]f32 {
-    return raisedSurface(0.16);
+    if (theme.isLightPalette()) return theme.ui.surfaceInput();
+    return raisedSurface(0.14);
 }
 
 fn controlHoverSurface() [4]f32 {
-    return raisedSurface(0.22);
+    if (theme.isLightPalette()) return theme.ui.surfaceControlHover();
+    return raisedSurface(0.20);
 }
 
 fn metrics() Metrics {
@@ -1791,14 +1793,20 @@ pub fn render(state: *runtime.AppState, width: f32, height: f32) void {
     if (consumePendingRuntimesScroll(state, layout)) layout = computeLayout(state, width, height);
     state.settings_controller.scroll_y = theme.clampf(state.settings_controller.scroll_y, 0.0, layout.max_scroll_y);
     drawModalChrome(state, width, height, layout.modal);
+    // In light palettes, recess the settings body well onto the app canvas so
+    // white cards lift with clear elevation beside the white category rail.
+    if (theme.isLightPalette()) {
+        queueRoundedRect(state, layout.content, paletteColor(theme.ui.surfaceCanvas()), 0.0);
+    }
     drawHeaderBar(state, layout);
     drawCategoryNav(state, layout);
+    const nav_stroke = theme.ui.hairlineWidth();
     queueRoundedRect(state, .{
-        .x = layout.content.x - theme.scaledUi(1.0),
+        .x = @round(layout.content.x) - nav_stroke,
         .y = layout.content.y,
-        .w = theme.scaledUi(1.0),
+        .w = nav_stroke,
         .h = layout.content.h,
-    }, paletteColor(theme.withAlpha(theme.borderMuted(), 90)), 0.0);
+    }, paletteColor(theme.ui.dividerColor()), 0.0);
 
     const category = state.settings_controller.active_category;
     if (category == .appearance) {
@@ -3349,10 +3357,13 @@ fn drawModalChrome(state: *runtime.AppState, width: f32, height: f32, modal: pal
     // Scrim over the sidebar and workspace, like the other modals; the
     // full-window `modal_dismiss` hit makes a click on it close settings.
     queueRoundedRect(state, .{ .x = 0.0, .y = 0.0, .w = width, .h = height }, paletteColor(theme.scrim(SCRIM_ALPHA)), 0.0);
+    // Soft right-edge shadow so the drawer separates cleanly above the scrim in both light and dark themes.
+    const shadow_w = theme.scaledUi(14.0);
+    queueRoundedRect(state, .{ .x = modal.x + modal.w, .y = modal.y, .w = shadow_w, .h = modal.h }, paletteColor(theme.scrim(if (theme.isLightPalette()) 0.08 else 0.18)), 0.0);
     // One bordered panel with a whole-pixel stroke. The edge is mixed from the
     // panel and text colors so it stays neutral in themes whose border role
     // is accent-tinted (accent is reserved for focus and primary actions).
-    queuePanelClipped(state, modal, theme.COLOR_PANEL, theme.mix(theme.COLOR_PANEL, theme.COLOR_WHITE, 0.16), 0.0, .{ .x = 0.0, .y = 0.0, .w = width, .h = height });
+    queuePanelClipped(state, modal, theme.COLOR_PANEL, theme.ui.dividerColor(), 0.0, .{ .x = 0.0, .y = 0.0, .w = width, .h = height });
 }
 
 fn drawHeaderBar(state: *runtime.AppState, layout: SettingsLayout) void {
@@ -5337,15 +5348,11 @@ test "details disclosures toggle by identity and forget the oldest when full" {
 }
 
 fn drawCard(state: *runtime.AppState, rect: palette.Rect, clip: palette.Rect) void {
-    // Light palettes separate the white card from the drawer with a hairline;
-    // dark palettes already read by fill.
-    if (theme.isLightPalette()) {
-        // Opaque edge mixed from the card and text colours: a translucent
-        // text tint vanished against the near-white drawer.
-        queuePanelClipped(state, rect, cardSurface(), theme.mix(cardSurface(), theme.COLOR_WHITE, 0.18), radiusMd(), clip);
-        return;
-    }
-    queueRoundedRectClipped(state, rect, paletteColor(cardSurface()), radiusMd(), clip);
+    const border = if (theme.isLightPalette())
+        theme.ui.borderSubtle()
+    else
+        theme.mix(cardSurface(), theme.ui.borderSubtle(), 0.60);
+    queuePanelClipped(state, rect, cardSurface(), border, radiusMd(), clip);
 }
 
 fn drawCardTitle(state: *runtime.AppState, card: palette.Rect, title: []const u8, clip: palette.Rect) void {
@@ -5377,8 +5384,13 @@ fn drawThemeDropdown(state: *runtime.AppState, layout: SettingsLayout) void {
         controlHoverSurface()
     else
         controlSurface();
-    queueRoundedRectClipped(state, rect, paletteColor(background), radiusSm(), layout.body_clip);
-    queueBorderClipped(state, rect, paletteColor(if (state.settings_controller.theme_dropdown_open) theme.withAlpha(theme.accent(), 150) else theme.withAlpha(theme.COLOR_WHITE, 24)), radiusSm(), theme.scaledUi(1.0), layout.body_clip);
+    const border = if (state.settings_controller.theme_dropdown_open)
+        theme.ui.borderFocus()
+    else if (hovered)
+        theme.ui.borderControlHover()
+    else
+        theme.ui.borderControl();
+    queuePanelClipped(state, rect, background, border, radiusSm(), layout.body_clip);
 
     const selected = @min(state.settings_controller.draft.theme_choice, state.settingsThemeChoiceCount() - 1);
     queueText(state, .{
@@ -5651,7 +5663,14 @@ fn drawSwitchTrack(state: *runtime.AppState, track: palette.Rect, on: bool, hove
     if (on) {
         queueRoundedRectClipped(state, track, paletteColor(theme.withAlpha(theme.accent(), 200)), track_h * 0.5, clip);
     } else {
-        queuePanelClipped(state, track, if (hovered) controlHoverSurface() else controlSurface(), theme.withAlpha(theme.COLOR_WHITE, 34), track_h * 0.5, clip);
+        const off_track = if (theme.isLightPalette())
+            (if (hovered) theme.mix(theme.COLOR_PANEL_MUTED, theme.COLOR_WHITE, 0.14) else theme.COLOR_PANEL_MUTED)
+        else if (hovered)
+            controlHoverSurface()
+        else
+            controlSurface();
+        const off_border = if (theme.isLightPalette()) theme.ui.borderControl() else theme.withAlpha(theme.COLOR_WHITE, 34);
+        queuePanelClipped(state, track, off_track, off_border, track_h * 0.5, clip);
     }
 
     const knob_pad = theme.scaledUi(3.0);

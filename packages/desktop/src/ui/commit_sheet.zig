@@ -2359,7 +2359,7 @@ fn drawCounts(state: *runtime.AppState, right: f32, y: f32, additions: u64, dele
     var add_buf: [24]u8 = undefined;
     const add = std.fmt.bufPrint(&add_buf, "+{d}", .{additions}) catch "";
     var del_buf: [24]u8 = undefined;
-    const del = std.fmt.bufPrint(&del_buf, "\u{2212}{d}", .{deletions}) catch "";
+    const del = std.fmt.bufPrint(&del_buf, "-{d}", .{deletions}) catch "";
     const sep = " / ";
     const add_w = text_measure.textWidth(.mono, font, add);
     const sep_w = text_measure.textWidth(.mono, font, sep);

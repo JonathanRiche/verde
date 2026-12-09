@@ -818,6 +818,26 @@ pub fn occupiedRect(state: *runtime.AppState, width: f32, height: f32) ?palette.
     return if (open) geometry.panel else geometry.dock;
 }
 
+/// Horizontal clearance (in pixels) the composer's trailing outside footer pill
+/// (`Local ▾`) needs on the right so it never collides with the collapsed
+/// floating Companion dock when the sidebar is hidden or collapsed.
+pub fn floatingDockRightReserve(state: *runtime.AppState, composer_rect: palette.Rect) f32 {
+    if (!floatingDockVisible(state)) return 0.0;
+    const width = state.companion_controller.frame_width;
+    const height = state.companion_controller.frame_height;
+    if (width <= 0.0 or height <= 0.0) return 0.0;
+    const s = companionScale();
+    const dock = computeGeometry(state, width, height).dock;
+    const strip_bottom = composer_rect.y + composer_rect.h;
+    const strip_top = strip_bottom - 44.0 * s;
+    if (dock.y >= strip_bottom + 4.0 * s or dock.y + dock.h <= strip_top) return 0.0;
+    const gap = 12.0 * s;
+    const composer_right = composer_rect.x + composer_rect.w;
+    if (dock.x >= composer_right + gap) return 0.0;
+    if (dock.x + dock.w <= composer_rect.x + composer_rect.w * 0.45) return 0.0;
+    return @max(composer_right - (dock.x - gap), 0.0);
+}
+
 fn paneAreaRight(window_w: f32) f32 {
     if (pane_area.w <= 0.0) return window_w;
     return @min(pane_area.x + pane_area.w, window_w);
@@ -4172,29 +4192,108 @@ const FullTabLayout = struct {
     next_schedule: usize = 0,
 };
 
+const MAX_CARD_BODY_LINES: usize = 3;
+
+const WrappedCardLines = struct {
+    lines: [MAX_CARD_BODY_LINES][]const u8 = [_][]const u8{""} ** MAX_CARD_BODY_LINES,
+    count: usize = 0,
+};
+
+/// Wraps a Needs-you card summary/command across up to 3 lines using measured
+/// widths so approval commands and failure details stay legible even inside a
+/// narrow slide-over drawer.
+fn wrapCardLines(text: []const u8, role: palette.FontRole, font_size: f32, max_w: f32) WrappedCardLines {
+    var out: WrappedCardLines = .{};
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len == 0 or max_w <= 8.0) return out;
+    var rest = trimmed;
+    while (rest.len > 0 and out.count < MAX_CARD_BODY_LINES) {
+        rest = std.mem.trimStart(u8, rest, " \t");
+        if (rest.len == 0) break;
+        if (out.count == MAX_CARD_BODY_LINES - 1 or text_measure.textWidth(role, font_size, rest) <= max_w) {
+            out.lines[out.count] = rest;
+            out.count += 1;
+            break;
+        }
+        var end: usize = 0;
+        var last_break: usize = 0;
+        while (end < rest.len) {
+            const cp_len = std.unicode.utf8ByteSequenceLength(rest[end]) catch 1;
+            const next = @min(end + cp_len, rest.len);
+            if (text_measure.textWidth(role, font_size, rest[0..next]) > max_w) break;
+            if (rest[end] == ' ' or rest[end] == '/' or rest[end] == '-' or rest[end] == '_') last_break = next;
+            end = next;
+        }
+        if (end == 0) {
+            const cp_len = std.unicode.utf8ByteSequenceLength(rest[0]) catch 1;
+            end = @min(cp_len, rest.len);
+        }
+        const split = if (last_break > 0 and last_break < end) last_break else end;
+        out.lines[out.count] = std.mem.trimEnd(u8, rest[0..split], " \t");
+        out.count += 1;
+        rest = rest[split..];
+    }
+    return out;
+}
+
+fn needsCardBodyMetrics(card: *const controller.NeedsCard, card_w: f32, s: f32) struct {
+    role: palette.FontRole,
+    font_size: f32,
+    line_h: f32,
+    box_pad_y: f32,
+    lines: WrappedCardLines,
+    body_h: f32,
+    base_card_h: f32,
+} {
+    const is_cmd = card.kind == .approval;
+    const role: palette.FontRole = if (is_cmd) .mono else .ui;
+    const font_size = (if (is_cmd) @as(f32, 12.0) else @as(f32, 12.5)) * s;
+    const line_h = 17.5 * s;
+    const pad_x = 14.0 * s;
+    const box_pad_x = if (is_cmd) 8.0 * s else 0.0;
+    const box_pad_y = if (is_cmd) 6.0 * s else 0.0;
+    const avail_w = @max(card_w - pad_x * 2.0 - box_pad_x * 2.0, 40.0 * s);
+    const body_src = if (card.summary.slice().len > 0) card.summary.slice() else card.title.slice();
+    const lines = wrapCardLines(body_src, role, font_size, avail_w);
+    const line_count = @max(lines.count, 1);
+    const body_h = @as(f32, @floatFromInt(line_count)) * line_h + box_pad_y * 2.0;
+    // Top padding (12) + header badge/title row (20) + gap (8) + body + gap (10) + button (28) + bottom pad (12).
+    const base_card_h = 12.0 * s + 20.0 * s + 8.0 * s + body_h + 10.0 * s + 28.0 * s + 12.0 * s;
+    return .{
+        .role = role,
+        .font_size = font_size,
+        .line_h = line_h,
+        .box_pad_y = box_pad_y,
+        .lines = lines,
+        .body_h = body_h,
+        .base_card_h = base_card_h,
+    };
+}
+
 /// Lays out needs-you cards from `start_y`, keeping those `keep` accepts.
 fn layoutCards(state: *runtime.AppState, layout: *FullTabLayout, body: palette.Rect, start_y: f32, comptime keep: fn (controller.CardKind) bool) f32 {
     const s = companionScale();
     const companion = &state.companion_controller;
     const bottom = body.y + body.h;
-    const s_btn = 30.0 * s;
+    const s_btn = 28.0 * s;
     var y = start_y;
     layout.card_count = companion.card_count;
     for (companion.cards[0..companion.card_count], 0..) |*card, index| {
         layout.card_rects[index] = .{};
         layout.card_button_count[index] = 0;
         if (!keep(card.kind) or card.kind == .budget) continue;
-        const rect: palette.Rect = .{ .x = body.x, .y = y, .w = body.w, .h = CARD_H * s };
+        const m = needsCardBodyMetrics(card, body.w, s);
+        const rect: palette.Rect = .{ .x = body.x, .y = y, .w = body.w, .h = m.base_card_h };
         if (rect.y + rect.h > bottom) continue;
         layout.card_rects[index] = rect;
         var labels: [MAX_CARD_BUTTONS][]const u8 = undefined;
         const buttons = cardButtons(state, card, &labels);
-        var bx = rect.x + 16.0 * s;
+        var bx = rect.x + 14.0 * s;
         var by = rect.y + rect.h - s_btn - 12.0 * s;
         for (buttons, 0..) |label, b| {
-            const w = @min(text_measure.textWidth(.ui_bold, 12.0 * s, label) + 22.0 * s, rect.w - 28.0 * s);
-            if (bx + w > rect.x + rect.w - 12.0 * s and bx > rect.x + 16.0 * s) {
-                bx = rect.x + 16.0 * s;
+            const w = @min(text_measure.textWidth(.ui_bold, 12.0 * s, label) + 20.0 * s, rect.w - 28.0 * s);
+            if (bx + w > rect.x + rect.w - 14.0 * s and bx > rect.x + 14.0 * s) {
+                bx = rect.x + 14.0 * s;
                 by += s_btn + 6.0 * s;
                 layout.card_rects[index].h += s_btn + 6.0 * s;
             }
@@ -4532,17 +4631,17 @@ fn handleCardAction(state: *runtime.AppState, index: usize, choice: u8) void {
     state.resolveCompanionCard(index, choice);
 }
 
-/// A right-panel card (mockup §4): bordered surface with a 3px accent edge.
+/// A right-panel card: crisp opaque elevated surface with a subtle semantic
+/// hairline border (no muddy translucent wash or corner-clipping edge slab).
 fn renderRailCard(state: *runtime.AppState, rect: palette.Rect, accent: [4]f32) void {
     const s = companionScale();
-    const chrome = theme.companionChrome();
-    const radius = 10.0 * s;
-    queuePanel(state, rect, color(opaqueOver(surface(), theme.withAlpha(chrome.text, 8))), color(opaqueOver(surface(), theme.withAlpha(accent, 110))), radius, snappedStroke(1.0 * s));
-    const edge = @max(@round(3.0 * s), 2.0);
-    queueRoundedRectClipped(state, .{ .x = rect.x, .y = rect.y, .w = radius * 2.0, .h = rect.h }, color(accent), radius, .{ .x = rect.x, .y = rect.y, .w = edge, .h = rect.h });
+    const fill = if (theme.isLightPalette()) theme.COLOR_PANEL else theme.ui.surfaceElevated();
+    const border = theme.mix(theme.ui.borderSubtle(), accent, if (theme.isLightPalette()) 0.42 else 0.48);
+    queuePanel(state, theme.ui.snapEdges(rect), color(fill), color(border), theme.ui.RADIUS_MD * s, theme.ui.hairlineWidth());
 }
 
-/// A needs-you card: kind label, title, summary, and its buttons.
+/// A needs-you card: semantic badge + bold title, wrapped summary/command body,
+/// and accessible action buttons.
 fn renderNeedsCard(state: *runtime.AppState, rect: palette.Rect, card: *const controller.NeedsCard, buttons: []const palette.Rect) void {
     const s = companionScale();
     const chrome = theme.companionChrome();
@@ -4554,28 +4653,85 @@ fn renderNeedsCard(state: *runtime.AppState, rect: palette.Rect, card: *const co
     renderRailCard(state, rect, accent);
     const kind = switch (card.kind) {
         .approval => "Approval",
-        .routine_proposal => "Routine proposal",
-        .workspace_request => "Workspace request",
+        .routine_proposal => "Routine",
+        .workspace_request => "Workspace",
         .budget => "Budget",
         .blocked => "Blocked",
-        .self_change => "Wants to change",
+        .self_change => "Change",
         .decision => "Decision",
         .other => "Needs you",
     };
-    const text_x = rect.x + 16.0 * s;
-    const text_w = rect.w - 28.0 * s;
-    const dot = 7.0 * s;
-    queueRoundedRect(state, .{ .x = text_x, .y = rect.y + 14.0 * s + (16.0 * s - dot) * 0.5, .w = dot, .h = dot }, color(accent), dot * 0.5);
-    queueText(state, .{ .x = text_x + dot + 7.0 * s, .y = rect.y + 13.0 * s, .w = text_w - dot - 7.0 * s, .h = 17.0 * s }, truncatedText(state, .ui, 12.0 * s, text_w - dot - 7.0 * s, framePrint(state, "{s} · {s}", .{ kind, card.title.slice() })), color(chrome.text_muted), 12.0 * s, rect);
-    queueBoldText(state, .{ .x = text_x, .y = rect.y + 34.0 * s, .w = text_w, .h = 19.0 * s }, truncatedText(state, .ui_bold, 13.5 * s, text_w, if (card.summary.slice().len > 0) card.summary.slice() else card.title.slice()), color(chrome.text), 13.5 * s, rect);
+    const pad_x = 14.0 * s;
+    const text_x = rect.x + pad_x;
+    const text_w = @max(rect.w - pad_x * 2.0, 24.0 * s);
+    const header_y = rect.y + 12.0 * s;
+
+    // Compact semantic badge pill + bold card title on row 1.
+    const badge_font = 11.0 * s;
+    const badge_h = 20.0 * s;
+    const badge_w = @min(text_measure.textWidth(.ui_bold, badge_font, kind) + 14.0 * s, text_w * 0.45);
+    const badge_rect = theme.ui.snapEdges(palette.Rect{ .x = text_x, .y = header_y, .w = badge_w, .h = badge_h });
+    const card_bg = if (theme.isLightPalette()) theme.COLOR_PANEL else theme.ui.surfaceElevated();
+    const badge_fill = opaqueOver(card_bg, theme.wash(accent, 42));
+    const badge_border = theme.mix(theme.ui.borderSubtle(), accent, 0.50);
+    const badge_fg = theme.legibleOn(accent, badge_fill);
+    queuePanel(state, badge_rect, color(badge_fill), color(badge_border), badge_h * 0.5, theme.ui.hairlineWidth());
+    queueCenteredText(state, badge_rect, kind, color(badge_fg), badge_font, .ui_bold, badge_rect);
+
+    const title_x = badge_rect.x + badge_rect.w + 8.0 * s;
+    const title_w = @max(text_x + text_w - title_x, 0.0);
+    if (title_w > 12.0 * s) {
+        queueBoldText(
+            state,
+            .{ .x = title_x, .y = header_y + 1.0 * s, .w = title_w, .h = 18.0 * s },
+            truncatedText(state, .ui_bold, 13.0 * s, title_w, card.title.slice()),
+            color(chrome.text),
+            13.0 * s,
+            rect,
+        );
+    }
+
+    // Wrapped summary or recessed monospace command block on rows 2..4.
+    const m = needsCardBodyMetrics(card, rect.w, s);
+    const body_top = header_y + badge_h + 8.0 * s;
+    const is_cmd = card.kind == .approval;
+    const body_x = if (is_cmd) text_x + 8.0 * s else text_x;
+    const body_w = if (is_cmd) @max(text_w - 16.0 * s, 20.0 * s) else text_w;
+    if (is_cmd) {
+        const cmd_box = theme.ui.snapEdges(palette.Rect{ .x = text_x, .y = body_top, .w = text_w, .h = m.body_h });
+        queuePanel(state, cmd_box, color(theme.ui.surfaceInput()), color(theme.ui.borderSubtle()), theme.ui.RADIUS_SM * s, theme.ui.hairlineWidth());
+    }
+    var ly = body_top + m.box_pad_y;
+    for (0..m.lines.count) |line_idx| {
+        const line = m.lines.lines[line_idx];
+        const draw_line = if (line_idx == m.lines.count - 1)
+            truncatedText(state, m.role, m.font_size, body_w, line)
+        else
+            line;
+        state.palette_overlay_batch.roleText(
+            state.allocator,
+            nonNegativeRect(.{ .x = body_x, .y = ly, .w = body_w, .h = m.line_h }),
+            draw_line,
+            color(if (is_cmd) chrome.text else chrome.text_muted),
+            m.font_size,
+            m.role,
+            null,
+            nonNegativeRect(rect),
+        ) catch {};
+        ly += m.line_h;
+    }
+
     var labels: [MAX_CARD_BUTTONS][]const u8 = undefined;
     const names = cardButtons(state, card, &labels);
     for (buttons, names, 0..) |button, label, index| {
         const primary = index == 0 and !std.mem.eql(u8, label, "Open");
         const danger = std.mem.eql(u8, label, "Deny");
         const hovered = headerButtonHovered(state, button);
-        queuePanel(state, button, color(if (primary) chrome.accent else headerButtonFill(hovered)), color(if (primary) chrome.accent else chrome.border), 7.0 * s, 1.0 * s);
-        queueCenteredText(state, button, truncatedText(state, .ui_bold, 12.0 * s, button.w - 10.0 * s, label), color(if (primary) chrome.accent_fg else if (danger) chrome.danger else chrome.text), 12.0 * s, .ui_bold, button);
+        const btn_fill = if (primary) theme.ui.primaryButtonFill(hovered) else if (hovered) theme.ui.surfaceControlHover() else theme.ui.surfaceControl();
+        const btn_border = if (primary) theme.ui.primaryButtonBorder(hovered) else if (hovered) theme.ui.borderControlHover() else theme.ui.borderControl();
+        const btn_fg = if (primary) theme.ui.primaryButtonText() else if (danger) chrome.danger else chrome.text;
+        queuePanel(state, theme.ui.snapEdges(button), color(btn_fill), color(btn_border), theme.ui.RADIUS_SM * s, theme.ui.hairlineWidth());
+        queueCenteredText(state, button, truncatedText(state, .ui_bold, 12.0 * s, button.w - 10.0 * s, label), color(btn_fg), 12.0 * s, .ui_bold, button);
     }
 }
 

@@ -11559,7 +11559,7 @@ fn renderTranscriptBubbleFromParts(
     else if (role == .user)
         theme.border()
     else
-        theme.borderMuted();
+        theme.mix(bg, theme.borderMuted(), if (theme.isLightPalette()) 0.72 else 0.55);
     queueRoundedShellClipped(state, bubble, paletteColor(bg), paletteColor(border_color), rr, clip);
     var label_buf: [256]u8 = undefined;
     const label_max_w = bubble.w - theme.scaledUi(28.0) - (if (active) theme.scaledUi(18.0) else 0.0);
@@ -12244,6 +12244,7 @@ fn renderComposer(state: *app_state.AppState, rect: palette.Rect) void {
     state.syncPaletteComposerControls();
     // After the controls sync, which resets the default placeholder.
     syncAgentsWaitingPlaceholder(state);
+    state.composer_controller.composer.setOutsideStripRightReserve(companion_ui.floatingDockRightReserve(state, rect));
     state.setPaletteComposerBounds(.{ rect.x, rect.y }, .{ rect.x + rect.w, rect.y + rect.h });
     state.updateFileSearch();
     var composer_batch: palette.RenderBatch = .{};

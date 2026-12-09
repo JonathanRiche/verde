@@ -3620,7 +3620,10 @@ fn renderLeafWithin(state: *runtime.AppState, pane_id: runtime.WorkspacePaneId, 
         return;
     }
 
-    // Quiet panes retain the existing animated focus border.
+    // Quiet panes retain the existing animated focus border, except in
+    // single-pane companion main view where no split panes exist to
+    // disambiguate and a full-height green left edge reads as a stray stripe.
+    if (state.companionMainViewActive() and lone) return;
     const focus_alpha = focusBorderAlpha(pane_id);
     const alpha = @max(focus_alpha, if (maximized) @as(f32, 1.0) else @as(f32, 0.0));
     if (alpha > 0.01) {

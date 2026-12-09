@@ -362,7 +362,7 @@ fn renderStatsRow(state: *AppState, rect: palette.Rect, y: f32, result: changes.
     const adds = std.fmt.bufPrint(&add_buf, "+{d}", .{totals.additions}) catch "";
     x = queueLabelRun(state, x, text_y, adds, theme.statusSuccess(), font, clip) + theme.scaledUi(6.0);
     var del_buf: [32]u8 = undefined;
-    const dels = std.fmt.bufPrint(&del_buf, "\u{2212}{d}", .{totals.deletions}) catch "";
+    const dels = std.fmt.bufPrint(&del_buf, "-{d}", .{totals.deletions}) catch "";
     x = queueLabelRun(state, x, text_y, dels, theme.danger(), font, clip) + theme.scaledUi(10.0);
 
     var right = rect.x + rect.w - pad;
@@ -417,11 +417,30 @@ fn renderChips(state: *AppState, rect: palette.Rect, y_start: f32, clip: palette
     const max_label_w = theme.scaledUi(150.0);
     const y = y_start + theme.scaledUi(4.0);
     const button = chip_h;
+    const full_viewport = palette.Rect{ .x = rect.x + pad, .y = y, .w = @max(rect.w - pad * 2.0, 1.0), .h = chip_h };
     const previous = palette.Rect{ .x = rect.x + pad, .y = y, .w = button, .h = chip_h };
     const next = palette.Rect{ .x = rect.x + rect.w - pad - button, .y = y, .w = button, .h = chip_h };
-    chip_viewport = .{ .x = previous.x + button + gap, .y = y, .w = @max(next.x - gap - previous.x - button - gap, 1.0), .h = chip_h };
-    // Measure the whole strip before painting so shrinking/filtering cannot
-    // leave one frame at an out-of-range offset with no visible chips.
+    // Measure total natural chip width first so scroll arrows only appear when
+    // the strip actually overflows its available width.
+    var total_w: f32 = 0;
+    for (model.chips) |chip| {
+        var count_buf: [16]u8 = undefined;
+        const count = std.fmt.bufPrint(&count_buf, "{d}", .{chip.files}) catch "";
+        const count_w = text_measure.textWidth(.ui, font, count);
+        const raw: []const u8 = switch (chip.kind) {
+            .all => "All",
+            .unassigned => "Unassigned",
+            .thread => chip.title,
+        };
+        const label = elideEnd(state, raw, font, @min(max_label_w, @max(full_viewport.w - count_w - theme.scaledUi(26.0), 1)));
+        total_w += text_measure.textWidth(.ui, font, label) + count_w + theme.scaledUi(26.0) + gap;
+    }
+    const needs_scroll = total_w - gap > full_viewport.w + 0.5;
+    chip_viewport = if (needs_scroll)
+        .{ .x = previous.x + button + gap, .y = y, .w = @max(next.x - gap - previous.x - button - gap, 1.0), .h = chip_h }
+    else
+        full_viewport;
+    // Re-measure against the final viewport when scroll arrows take width.
     var content_w: f32 = 0;
     for (model.chips) |chip| {
         var count_buf: [16]u8 = undefined;
@@ -435,10 +454,10 @@ fn renderChips(state: *AppState, rect: palette.Rect, y_start: f32, clip: palette
         const label = elideEnd(state, raw, font, @min(max_label_w, @max(chip_viewport.w - count_w - theme.scaledUi(26.0), 1)));
         content_w += text_measure.textWidth(.ui, font, label) + count_w + theme.scaledUi(26.0) + gap;
     }
-    chip_max_scroll = @max(content_w - gap - chip_viewport.w, 0);
+    chip_max_scroll = if (needs_scroll) @max(content_w - gap - chip_viewport.w, 0) else 0;
     chip_scroll_x = std.math.clamp(chip_scroll_x, 0, chip_max_scroll);
     painted_chip_scroll_x = chip_scroll_x;
-    if (chip_scroll_x > 0) pushHit(previous, .chips_previous);
+    if (needs_scroll and chip_scroll_x > 0) pushHit(previous, .chips_previous);
     var x = chip_viewport.x - chip_scroll_x;
     for (model.chips, 0..) |chip, index| {
         var count_buf: [16]u8 = undefined;
@@ -459,24 +478,26 @@ fn renderChips(state: *AppState, rect: palette.Rect, y_start: f32, clip: palette
             .thread => model.filter_kind == .thread and std.mem.eql(u8, model.filter_thread orelse "", chip.thread_id),
         };
         const hovered = pointIn(chip_rect) and pointIn(chip_viewport);
-        const fill = if (selected) theme.wash(theme.accent(), 40) else if (hovered) theme.raise(theme.COLOR_PANEL_MUTED, 0.06) else theme.COLOR_PANEL_MUTED;
-        const border = if (selected) theme.withAlpha(theme.accent(), 170) else theme.borderMuted();
+        const fill = if (selected) theme.ui.surfaceSelected() else if (hovered) theme.ui.surfaceControlHover() else theme.ui.surfaceControl();
+        const border = if (selected) theme.ui.borderSelected() else if (hovered) theme.ui.borderControlHover() else theme.ui.borderSubtle();
         queueShell(state, chip_rect, paletteColor(fill), paletteColor(border), chip_h * 0.5, chip_viewport);
         const text_y = y + (chip_h - font * 1.4) * 0.5;
         const label_x = x + theme.scaledUi(10.0);
-        queueLabel(state, .{ .x = label_x, .y = text_y, .w = label_w, .h = font * 1.4 }, label, paletteColor(theme.COLOR_WHITE), font, chip_viewport);
-        queueLabel(state, .{ .x = label_x + label_w + theme.scaledUi(6.0), .y = text_y, .w = count_w, .h = font * 1.4 }, count, paletteColor(if (selected) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), font, chip_viewport);
+        queueLabel(state, .{ .x = label_x, .y = text_y, .w = label_w, .h = font * 1.4 }, label, paletteColor(if (selected or hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), font, chip_viewport);
+        queueLabel(state, .{ .x = label_x + label_w + theme.scaledUi(6.0), .y = text_y, .w = count_w, .h = font * 1.4 }, count, paletteColor(if (selected) theme.COLOR_WHITE else theme.COLOR_TEXT_SUBTLE), font, chip_viewport);
         pushClippedHit(chip_rect, .{ .chip = @intCast(index) }, chip_viewport);
         if (hovered) tooltip.queue(state, clippedRect(chip_rect, chip_viewport), label_raw);
         x += chip_w + gap;
     }
-    for ([_]struct { rect: palette.Rect, glyph: []const u8, kind: HitKind, enabled: bool }{
-        .{ .rect = previous, .glyph = NF_CHEVRON_RIGHT, .kind = .chips_previous, .enabled = chip_scroll_x > 0 },
-        .{ .rect = next, .glyph = NF_CHEVRON_RIGHT, .kind = .chips_next, .enabled = chip_scroll_x < chip_max_scroll },
-    }, 0..) |entry, index| {
-        if (pointIn(entry.rect)) queueRounded(state, entry.rect, paletteColor(theme.COLOR_PANEL_MUTED), theme.scaledUi(6), clip);
-        queueIcon(state, entry.rect, if (index == 0) "\u{EAB5}" else entry.glyph, paletteColor(if (entry.enabled) theme.COLOR_TEXT_MUTED else theme.borderMuted()), theme.scaledUi(14), clip);
-        if (entry.enabled and index == 1) pushHit(entry.rect, entry.kind);
+    if (needs_scroll) {
+        for ([_]struct { rect: palette.Rect, glyph: []const u8, kind: HitKind, enabled: bool }{
+            .{ .rect = previous, .glyph = NF_CHEVRON_RIGHT, .kind = .chips_previous, .enabled = chip_scroll_x > 0 },
+            .{ .rect = next, .glyph = NF_CHEVRON_RIGHT, .kind = .chips_next, .enabled = chip_scroll_x < chip_max_scroll },
+        }, 0..) |entry, index| {
+            if (entry.enabled and pointIn(entry.rect)) queueRounded(state, entry.rect, paletteColor(theme.ui.surfaceControlHover()), theme.scaledUi(theme.ui.RADIUS_SM), clip);
+            queueIcon(state, entry.rect, if (index == 0) "\u{EAB5}" else entry.glyph, paletteColor(if (entry.enabled) theme.COLOR_TEXT_MUTED else theme.borderMuted()), theme.scaledUi(14), clip);
+            if (entry.enabled and index == 1) pushHit(entry.rect, entry.kind);
+        }
     }
     return y + chip_h + theme.scaledUi(2.0);
 }
@@ -693,7 +714,7 @@ fn renderFileRow(
             right -= bar_w + theme.scaledUi(6.0);
         }
         var del_buf: [24]u8 = undefined;
-        const dels = std.fmt.bufPrint(&del_buf, "\u{2212}{d}", .{file.deletions}) catch "";
+        const dels = std.fmt.bufPrint(&del_buf, "-{d}", .{file.deletions}) catch "";
         const del_w = text_measure.textWidth(.ui, small, dels);
         if (file.deletions > 0) {
             queueLabel(state, .{ .x = right - del_w, .y = rect.y + (rect.h - small * 1.4) * 0.5, .w = del_w, .h = small * 1.4 }, dels, paletteColor(theme.danger()), small, clip);

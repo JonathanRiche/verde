@@ -2246,8 +2246,21 @@ fn renderRowBackground(state: *runtime.AppState, row_index: usize, rect: palette
     // doesn't poke into the input/footer chrome.
     const bg_rect = intersectRects(rect, row_clip);
     if (bg_rect.w <= 0.0 or bg_rect.h <= 0.0) return;
-    const fill = rowHighlightFill(selected, hovered) orelse return;
-    queueRoundedRect(state, bg_rect, paletteColor(fill), theme.scaledUi(7.0));
+    if (selected) {
+        const snapped = theme.ui.snapEdges(bg_rect);
+        state.palette_overlay_batch.panel(
+            state.allocator,
+            snapped,
+            paletteColor(theme.ui.surfaceSelected()),
+            paletteColor(theme.ui.borderSelected()),
+            theme.scaledUi(theme.ui.RADIUS_SM),
+            theme.ui.hairlineWidth(),
+        ) catch {};
+        return;
+    }
+    if (hovered) {
+        queueRoundedRect(state, bg_rect, paletteColor(theme.ui.surfaceRowHover()), theme.scaledUi(theme.ui.RADIUS_SM));
+    }
 }
 
 /// Shared list-row highlight for the palette, the workspace switcher and the
@@ -2704,20 +2717,57 @@ fn renderActionMenu(state: *runtime.AppState) void {
 }
 
 fn renderFooter(state: *runtime.AppState) void {
-    const font_size = theme.scaledUi(12.0);
-    const y = modal_rect.y + modal_rect.h - theme.scaledUi(FOOTER_H_CSS) + theme.scaledUi(6.0);
+    const stroke = theme.ui.hairlineWidth();
+    const footer_top = @round(modal_rect.y + modal_rect.h - theme.scaledUi(FOOTER_H_CSS));
     queueRect(state, .{
-        .x = modal_rect.x + theme.scaledUi(1.0),
-        .y = modal_rect.y + modal_rect.h - theme.scaledUi(FOOTER_H_CSS),
-        .w = modal_rect.w - theme.scaledUi(2.0),
-        .h = theme.scaledUi(1.0),
-    }, paletteColor(theme.borderMuted()));
-    queueText(state, .{
-        .x = modal_rect.x + theme.scaledUi(PAD_CSS),
-        .y = y,
-        .w = modal_rect.w - theme.scaledUi(PAD_CSS) * 2.0,
-        .h = font_size * 1.4,
-    }, "Enter new pane    " ++ keybinds.PRIMARY_MODIFIER_LABEL ++ "+Enter replace    Tab actions    Esc close", paletteColor(theme.COLOR_TEXT_MUTED), font_size, modal_rect);
+        .x = modal_rect.x + stroke,
+        .y = footer_top,
+        .w = @max(modal_rect.w - stroke * 2.0, 0.0),
+        .h = stroke,
+    }, paletteColor(theme.ui.dividerColor()));
+
+    const key_font = theme.scaledUi(theme.ui.FONT_MICRO);
+    const desc_font = theme.scaledUi(theme.ui.FONT_META);
+    const chip_h = @round(theme.scaledUi(18.0));
+    const chip_y = footer_top + @round((theme.scaledUi(FOOTER_H_CSS) - chip_h) * 0.5);
+    const desc_y = footer_top + @round((theme.scaledUi(FOOTER_H_CSS) - desc_font * 1.3) * 0.5);
+    const hints = [_]struct { key: []const u8, desc: []const u8 }{
+        .{ .key = "Enter", .desc = "new pane" },
+        .{ .key = keybinds.PRIMARY_MODIFIER_LABEL ++ "+Enter", .desc = "replace" },
+        .{ .key = "Tab", .desc = "actions" },
+        .{ .key = "Esc", .desc = "close" },
+    };
+    var x = modal_rect.x + theme.scaledUi(PAD_CSS);
+    const max_x = modal_rect.x + modal_rect.w - theme.scaledUi(PAD_CSS);
+    for (hints) |hint| {
+        const key_w = text_measure.textWidth(.ui_bold, key_font, hint.key);
+        const chip_w = @round(key_w + theme.scaledUi(12.0));
+        const desc_w = text_measure.textWidth(.ui_bold, desc_font, hint.desc);
+        if (x + chip_w + theme.scaledUi(6.0) + desc_w > max_x) break;
+        const chip = theme.ui.snapEdges(palette.Rect{ .x = x, .y = chip_y, .w = chip_w, .h = chip_h });
+        state.palette_overlay_batch.panel(
+            state.allocator,
+            chip,
+            paletteColor(theme.ui.surfaceControl()),
+            paletteColor(theme.ui.borderSubtle()),
+            theme.scaledUi(4.0),
+            stroke,
+        ) catch {};
+        queueText(state, .{
+            .x = chip.x + @round((chip.w - key_w) * 0.5),
+            .y = chip.y + @round((chip.h - key_font * 1.25) * 0.5),
+            .w = key_w + theme.scaledUi(4.0),
+            .h = key_font * 1.25,
+        }, hint.key, paletteColor(theme.COLOR_WHITE), key_font, chip);
+        x += chip.w + theme.scaledUi(6.0);
+        queueText(state, .{
+            .x = x,
+            .y = desc_y,
+            .w = desc_w + theme.scaledUi(4.0),
+            .h = desc_font * 1.3,
+        }, hint.desc, paletteColor(theme.COLOR_TEXT_SUBTLE), desc_font, modal_rect);
+        x += desc_w + theme.scaledUi(14.0);
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -3796,7 +3796,7 @@ fn isInlineWhitespace(byte: u8) bool {
 fn markdownFontRole(block_style: TextStyle, inline_style: InlineStyle) palette.FontRole {
     if (inline_style.code) return .mono;
     switch (block_style) {
-        .heading_1, .heading_2, .heading_3, .heading_4, .heading_5, .heading_6 => return .ui,
+        .heading_1, .heading_2, .heading_3, .heading_4, .heading_5, .heading_6 => return .ui_bold,
         else => {},
     }
     if (inline_style.strong and inline_style.emphasis) return .prose_bold_italic;

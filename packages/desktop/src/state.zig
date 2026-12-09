@@ -2632,7 +2632,7 @@ fn paletteComposerStyle() PaletteComposerPrompt.Style {
         .background_color = paletteColor(theme.withAlpha(theme.ui.surfaceElevated(), 248)),
         .border_color = paletteColor(theme.ui.borderSubtle()),
         .focus_border_color = paletteColor(theme.ui.borderFocus()),
-        .focus_border_width = 1.5,
+        .focus_border_width = 1.0,
         .control_background_color = paletteColor(theme.withAlpha(theme.COLOR_PANEL_MUTED, 86)),
         .control_hover_color = paletteColor(theme.withAlpha(theme.raise(theme.COLOR_PANEL_ALT, 0.08), 210)),
         .separator_color = paletteColor(theme.withAlpha(theme.COLOR_TEXT_SUBTLE, 90)),
@@ -16312,6 +16312,7 @@ pub const AppState = struct {
     /// The open, local workspace rooted at `path`, if any.
     pub fn openWorkspaceForPath(self: *const AppState, path: []const u8) ?*const Project {
         for (self.project_controller.projects.items) |*project| {
+            if (isCompanionsWorkspace(project)) continue;
             if (project.herdr_link != null or project.path.len == 0) continue;
             if (std.mem.eql(u8, project.path, path)) return project;
         }
