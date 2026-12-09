@@ -685,8 +685,8 @@ fn validateShape(comptime T: type, value: V) ApiError!void {
         },
         .@"struct" => |info| {
             if (value != .object) return error.InvalidArgument;
-            inline for (info.fields) |f| {
-                if (value.object.get(f.name)) |v| try validateShape(f.type, v);
+            inline for (info.field_names, info.field_types) |f_name, f_type| {
+                if (value.object.get(f_name)) |v| try validateShape(f_type, v);
             }
         },
         .pointer => |info| {
@@ -868,8 +868,8 @@ fn sameOperations(x: []const Receipt, y: []const Receipt) bool {
 fn same(comptime T: type, x: T, y: T) bool {
     return switch (@typeInfo(T)) {
         .optional => |info| if (x == null or y == null) x == null and y == null else same(info.child, x.?, y.?),
-        .@"struct" => |info| inline for (info.fields) |f| {
-            if (!same(f.type, @field(x, f.name), @field(y, f.name))) break false;
+        .@"struct" => |info| inline for (info.field_names, info.field_types) |f_name, f_type| {
+            if (!same(f_type, @field(x, f_name), @field(y, f_name))) break false;
         } else true,
         .pointer => eq(x, y),
         else => x == y,

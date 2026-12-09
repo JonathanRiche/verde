@@ -2477,7 +2477,7 @@ fn copyModalSelection(state: *runtime.AppState) void {
     const sel = modalSelectionRange(state, value) orelse return;
     const slice = value[sel.start..sel.end];
     if (slice.len == 0) return;
-    const z = state.allocator.dupeZ(u8, slice) catch return;
+    const z = state.allocator.dupeSentinel(u8, slice, 0) catch return;
     defer {
         if (isSecretModalFocus(state, state.palette_modal_text_focus)) {
             std.crypto.secureZero(u8, z);
@@ -3266,7 +3266,7 @@ pub fn handlePaletteKeyDown(state: *runtime.AppState, event: *const palette.even
             }
             if (state.transcriptSelectionBuffer()) |text| {
                 if (primary) {
-                    const clipboard_text = state.allocator.dupeZ(u8, text) catch return true;
+                    const clipboard_text = state.allocator.dupeSentinel(u8, text, 0) catch return true;
                     defer state.allocator.free(clipboard_text);
                     host.setClipboardText(clipboard_text) catch |err| {
                         runtime.log.warn("failed to set transcript selection clipboard text: {s}", .{@errorName(err)});

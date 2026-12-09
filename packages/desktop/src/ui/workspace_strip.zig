@@ -1803,8 +1803,8 @@ test "tabspace close control: accessible name, keyboard/pointer close, active/in
         t0.committed = true;
         try t0.messages.append(allocator, .{
             .role = .user,
-            .author = try allocator.dupeZ(u8, "You"),
-            .body = try allocator.dupeZ(u8, "Preserve this Alpha work"),
+            .author = try allocator.dupeSentinel(u8, "You", 0),
+            .body = try allocator.dupeSentinel(u8, "Preserve this Alpha work", 0),
         });
     }
     const alpha_id = try allocator.dupe(u8, state.project_controller.projects.items[0].threads.items[0].local_thread_id);
@@ -1819,8 +1819,8 @@ test "tabspace close control: accessible name, keyboard/pointer close, active/in
         t1.committed = true;
         try t1.messages.append(allocator, .{
             .role = .user,
-            .author = try allocator.dupeZ(u8, "You"),
-            .body = try allocator.dupeZ(u8, "Preserve this Beta work"),
+            .author = try allocator.dupeSentinel(u8, "You", 0),
+            .body = try allocator.dupeSentinel(u8, "Preserve this Beta work", 0),
         });
     }
     const beta_pane_id = state.project_controller.projects.items[0].workspace_layout.focused_pane_id.?;
@@ -1839,8 +1839,8 @@ test "tabspace close control: accessible name, keyboard/pointer close, active/in
         tg.committed = true;
         try tg.messages.append(allocator, .{
             .role = .user,
-            .author = try allocator.dupeZ(u8, "You"),
-            .body = try allocator.dupeZ(u8, "Preserve this Gamma work"),
+            .author = try allocator.dupeSentinel(u8, "You", 0),
+            .body = try allocator.dupeSentinel(u8, "Preserve this Gamma work", 0),
         });
     }
     const gamma_pane_id = state.project_controller.projects.items[0].workspace_layout.focused_pane_id.?;

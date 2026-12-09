@@ -3349,7 +3349,7 @@ fn applyUpdatedRows(self: anytype, local_thread_id: []const u8, rows: []const pr
             const id = message.message_id orelse continue;
             if (!std.mem.eql(u8, id, row.message_id)) continue;
             if (std.mem.eql(u8, message.body, row.body)) break;
-            const body = self.allocator.dupeZ(u8, row.body) catch break;
+            const body = self.allocator.dupeSentinel(u8, row.body, 0) catch break;
             self.allocator.free(message.body);
             message.body = body;
             if (index < thread.transcript_markdown_entries.items.len) {

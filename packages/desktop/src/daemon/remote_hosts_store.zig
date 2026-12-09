@@ -114,7 +114,7 @@ pub fn initialize(conn: zqlite.Conn) !void {
 
 fn ensureOptionalColumn(conn: zqlite.Conn, table_name: []const u8, col_name: []const u8, alter_sql: [:0]const u8) !void {
     var pragma_buf: [128]u8 = undefined;
-    const pragma_sql = std.fmt.bufPrintZ(&pragma_buf, "pragma table_info({s})", .{table_name}) catch return;
+    const pragma_sql = std.fmt.bufPrintSentinel(&pragma_buf, "pragma table_info({s})", .{table_name}, 0) catch return;
     var rows = try conn.rows(pragma_sql, .{});
     var any = false;
     var exists = false;

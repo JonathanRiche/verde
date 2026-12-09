@@ -2272,7 +2272,7 @@ fn hashRows(hasher: *std.hash.Wyhash, item: anytype) void {
             hasher.update(&.{1});
             hashRows(hasher, v);
         } else hasher.update(&.{0}),
-        .@"struct" => |info| inline for (info.fields) |field| hashRows(hasher, @field(item, field.name)),
+        .@"struct" => |info| inline for (info.field_names) |field_name| hashRows(hasher, @field(item, field_name)),
         .int, .bool => hasher.update(std.mem.asBytes(&item)),
         else => @compileError("unsupported row field: " ++ @typeName(T)),
     }

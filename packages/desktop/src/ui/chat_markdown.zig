@@ -813,7 +813,7 @@ pub fn renderSelectablePaletteBody(
     }
 
     if (copy_selection and copied_any_line) {
-        output.copied_text = allocator.dupeZ(u8, copy_builder.items) catch null;
+        output.copied_text = allocator.dupeSentinel(u8, copy_builder.items, 0) catch null;
     }
 
     return output;

@@ -836,7 +836,7 @@ fn parseModelEffortsAlloc(allocator: std.mem.Allocator, entry: std.json.Value) !
     for (efforts.array.items) |effort| {
         const value = acp.getOptionalObjectString(effort, "value") orelse acp.getOptionalObjectString(effort, "id") orelse continue;
         if (parseEffort(value) == null) continue;
-        try values.append(allocator, try allocator.dupeZ(u8, value));
+        try values.append(allocator, try allocator.dupeSentinel(u8, value, 0));
     }
     if (values.items.len == 0) {
         values.deinit(allocator);

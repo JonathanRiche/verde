@@ -19,9 +19,9 @@ pub fn clone(comptime T: type, a: A, source: T) error{OutOfMemory}!T {
         },
         .@"struct" => |info| blk: {
             var dest: T = undefined;
-            inline for (info.fields) |field| {
-                if (field.is_comptime) @compileError("state clone does not support comptime fields");
-                @field(dest, field.name) = try clone(field.type, a, @field(source, field.name));
+            inline for (info.field_names, info.field_types, info.field_attrs) |field_name, field_type, field_attrs| {
+                if (field_attrs.@"comptime") @compileError("state clone does not support comptime fields");
+                @field(dest, field_name) = try clone(field_type, a, @field(source, field_name));
             }
             break :blk dest;
         },
@@ -32,9 +32,9 @@ pub fn clone(comptime T: type, a: A, source: T) error{OutOfMemory}!T {
         },
         .@"union" => |info| blk: {
             if (info.tag_type == null) @compileError("state clone requires tagged unions");
-            inline for (info.fields) |field| {
-                if (std.meta.activeTag(source) == @field(info.tag_type.?, field.name))
-                    break :blk @unionInit(T, field.name, try clone(field.type, a, @field(source, field.name)));
+            inline for (info.field_names, info.field_types) |field_name, field_type| {
+                if (std.meta.activeTag(source) == @field(info.tag_type.?, field_name))
+                    break :blk @unionInit(T, field_name, try clone(field_type, a, @field(source, field_name)));
             }
             unreachable;
         },
@@ -159,17 +159,17 @@ pub fn equal(comptime T: type, left: T, right: T) bool {
             for (left, right) |l, r| if (!equal(info.child, l, r)) break :blk false;
             break :blk true;
         },
-        .@"struct" => |info| inline for (info.fields) |field| {
-            if (!equal(field.type, @field(left, field.name), @field(right, field.name))) break false;
+        .@"struct" => |info| inline for (info.field_names, info.field_types) |field_name, field_type| {
+            if (!equal(field_type, @field(left, field_name), @field(right, field_name))) break false;
         } else true,
         .array => |info| for (left, right) |l, r| {
             if (!equal(info.child, l, r)) break false;
         } else true,
         .@"union" => |info| blk: {
             if (std.meta.activeTag(left) != std.meta.activeTag(right)) break :blk false;
-            inline for (info.fields) |field| {
-                if (std.meta.activeTag(left) == @field(info.tag_type.?, field.name))
-                    break :blk equal(field.type, @field(left, field.name), @field(right, field.name));
+            inline for (info.field_names, info.field_types) |field_name, field_type| {
+                if (std.meta.activeTag(left) == @field(info.tag_type.?, field_name))
+                    break :blk equal(field_type, @field(left, field_name), @field(right, field_name));
             }
             unreachable;
         },

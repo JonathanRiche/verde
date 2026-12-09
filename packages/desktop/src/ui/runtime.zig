@@ -71,11 +71,11 @@ pub fn scaledImageSize(width: i32, height: i32, max_width: f32, max_height: f32)
 pub fn formatByteSize(buffer: *[32:0]u8, size: usize) [:0]const u8 {
     @memset(buffer, 0);
     if (size >= 1024 * 1024) {
-        _ = std.fmt.bufPrintZ(buffer, "{d:.1} MB", .{@as(f64, @floatFromInt(size)) / (1024.0 * 1024.0)}) catch {};
+        _ = std.fmt.bufPrintSentinel(buffer, "{d:.1} MB", .{@as(f64, @floatFromInt(size)) / (1024.0 * 1024.0)}, 0) catch {};
     } else if (size >= 1024) {
-        _ = std.fmt.bufPrintZ(buffer, "{d:.1} KB", .{@as(f64, @floatFromInt(size)) / 1024.0}) catch {};
+        _ = std.fmt.bufPrintSentinel(buffer, "{d:.1} KB", .{@as(f64, @floatFromInt(size)) / 1024.0}, 0) catch {};
     } else {
-        _ = std.fmt.bufPrintZ(buffer, "{d} B", .{size}) catch {};
+        _ = std.fmt.bufPrintSentinel(buffer, "{d} B", .{size}, 0) catch {};
     }
     return std.mem.sliceTo(buffer, 0);
 }

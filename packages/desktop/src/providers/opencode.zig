@@ -1613,7 +1613,7 @@ fn collectVariantKeysSortedAlloc(allocator: std.mem.Allocator, model_value: std.
         allocator.free(out);
     }
     for (names.items, 0..) |name, i| {
-        out[i] = try allocator.dupeZ(u8, name);
+        out[i] = try allocator.dupeSentinel(u8, name, 0);
     }
     return out;
 }

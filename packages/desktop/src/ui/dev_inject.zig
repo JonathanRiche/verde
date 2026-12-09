@@ -75,7 +75,7 @@ fn writeCursorReport(name: []const u8) void {
     if (comptime builtin.os.tag == .windows) return;
     const path = scriptPath() orelse return;
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const report = std.fmt.bufPrintZ(&buf, "{s}.cursor", .{path}) catch return;
+    const report = std.fmt.bufPrintSentinel(&buf, "{s}.cursor", .{path}, 0) catch return;
     const fd = std.c.open(report.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
     if (fd < 0) return;
     defer _ = std.c.close(fd);

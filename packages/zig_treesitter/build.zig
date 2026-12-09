@@ -58,7 +58,6 @@ fn configureModule(
         const api_level = b.fmt("{d}", .{target.result.os.version_range.linux.android});
         api.defineCMacro("__ANDROID_MIN_SDK_VERSION__", api_level);
         api.defineCMacro("__ANDROID_API__", api_level);
-        api.addCFlags(&.{"-U_FORTIFY_SOURCE"});
         api.defineCMacro("_Nonnull", "");
         api.defineCMacro("_Nullable", "");
         api.defineCMacro("_Null_unspecified", "");

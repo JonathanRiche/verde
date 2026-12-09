@@ -1457,7 +1457,7 @@ pub fn setImageModalOpen(self: anytype, open: bool) void {
 pub fn setTranscriptSelectionModalOpen(self: anytype, open: bool) void {
     if (open) {
         self.closeTranscriptSelectionModal();
-        self.transcript_controller.selection_text = self.allocator.dupeZ(u8, "Live transcript selection smoke") catch null;
+        self.transcript_controller.selection_text = self.allocator.dupeSentinel(u8, "Live transcript selection smoke", 0) catch null;
         self.transcript_controller.selection_modal_requested = true;
         self.browser_controller.inspector_menu_open = false;
         self.workspace_header_open_menu_open = false;
@@ -3784,7 +3784,7 @@ pub fn copyBrowserFocusedSelection(self: anytype, cut: bool) void {
 
 pub fn copyBrowserEvalResultToClipboard(self: anytype, result: []const u8) void {
     if (result.len == 0) return;
-    const z = self.allocator.dupeZ(u8, result) catch |err| {
+    const z = self.allocator.dupeSentinel(u8, result, 0) catch |err| {
         log.warn("failed to copy browser selection: {s}", .{@errorName(err)});
         return;
     };

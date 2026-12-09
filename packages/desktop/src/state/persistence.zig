@@ -738,22 +738,22 @@ pub fn buildThreadFromPersisted(allocator: std.mem.Allocator, persisted_thread: 
     thread.committed = persisted_thread.committed;
     if (persisted_thread.local_thread_id) |local_thread_id| {
         allocator.free(thread.local_thread_id);
-        thread.local_thread_id = try allocator.dupeZ(u8, local_thread_id);
+        thread.local_thread_id = try allocator.dupeSentinel(u8, local_thread_id, 0);
     }
     thread.last_activity_at = headless.store.threadActivitySeconds(persisted_thread.last_activity_at) orelse 0;
     thread.provider_thread_id = if (persisted_thread.provider_thread_id) |thread_id|
-        try allocator.dupeZ(u8, thread_id)
+        try allocator.dupeSentinel(u8, thread_id, 0)
     else
         null;
     if (thread.model_ref) |model_ref| allocator.free(model_ref);
     thread.model_ref = if (persisted_thread.model_ref) |model_ref|
-        try allocator.dupeZ(u8, model_ref)
+        try allocator.dupeSentinel(u8, model_ref, 0)
     else
         null;
     thread.reasoning_effort = persisted_thread.reasoning_effort;
     if (thread.opencode_reasoning_variant) |v| allocator.free(v);
     thread.opencode_reasoning_variant = if (persisted_thread.reasoning_variant) |rv|
-        try allocator.dupeZ(u8, rv)
+        try allocator.dupeSentinel(u8, rv, 0)
     else
         null;
     thread.fast_mode = persisted_thread.fast_mode orelse .off;
@@ -763,7 +763,7 @@ pub fn buildThreadFromPersisted(allocator: std.mem.Allocator, persisted_thread: 
     thread.tui_dock_id = persisted_thread.tui_dock_id;
     if (thread.cwd) |v| allocator.free(v);
     thread.cwd = if (persisted_thread.cwd) |cwd|
-        try allocator.dupeZ(u8, cwd)
+        try allocator.dupeSentinel(u8, cwd, 0)
     else
         null;
     try restoreThreadRuntimeRoute(allocator, &thread, persisted_thread);
@@ -778,8 +778,8 @@ pub fn buildThreadFromPersisted(allocator: std.mem.Allocator, persisted_thread: 
     for (persisted_thread.messages) |message| {
         try thread.messages.append(allocator, .{
             .role = message.role,
-            .author = try allocator.dupeZ(u8, message.author),
-            .body = try allocator.dupeZ(u8, message.body),
+            .author = try allocator.dupeSentinel(u8, message.author, 0),
+            .body = try allocator.dupeSentinel(u8, message.body, 0),
             .image = if (message.image) |image|
                 try ChatImageAttachment.init(allocator, image.path, image.mime, image.byte_size)
             else
@@ -1010,7 +1010,7 @@ fn hashPersistedValue(hasher: *std.hash.Wyhash, value: anytype) void {
             .one => hashPersistedValue(hasher, value.*),
             else => @compileError("unsupported pointer in persisted hash: " ++ @typeName(T)),
         },
-        .@"struct" => |info| inline for (info.fields) |field| hashPersistedValue(hasher, @field(value, field.name)),
+        .@"struct" => |info| inline for (info.field_names) |field_name| hashPersistedValue(hasher, @field(value, field_name)),
         .array => for (value) |item| hashPersistedValue(hasher, item),
         else => @compileError("unsupported type in persisted hash: " ++ @typeName(T)),
     }
@@ -1099,7 +1099,7 @@ pub fn applyPersistedReusing(
         var loaded_owned = true;
         errdefer if (loaded_owned) loaded.deinit(self.allocator);
         if (project.companion_thread_local_id) |local_id| {
-            loaded.companion_thread_local_id = try self.allocator.dupeZ(u8, local_id);
+            loaded.companion_thread_local_id = try self.allocator.dupeSentinel(u8, local_id, 0);
         }
         loaded.archived = project.archived;
         loaded.icon_index = project.icon_index;
@@ -1173,24 +1173,24 @@ pub fn applyPersistedReusing(
                 thread.committed = persisted_thread.committed;
                 if (persisted_thread.local_thread_id) |local_thread_id| {
                     self.allocator.free(thread.local_thread_id);
-                    thread.local_thread_id = try self.allocator.dupeZ(u8, local_thread_id);
+                    thread.local_thread_id = try self.allocator.dupeSentinel(u8, local_thread_id, 0);
                 }
                 thread.last_activity_at = headless.store.threadActivitySeconds(persisted_thread.last_activity_at) orelse 0;
                 thread.provider_thread_id = if (persisted_thread.provider_thread_id) |thread_id|
-                    try self.allocator.dupeZ(u8, thread_id)
+                    try self.allocator.dupeSentinel(u8, thread_id, 0)
                 else
                     null;
                 if (thread.model_ref) |model_ref| {
                     self.allocator.free(model_ref);
                 }
                 thread.model_ref = if (persisted_thread.model_ref) |model_ref|
-                    try self.allocator.dupeZ(u8, model_ref)
+                    try self.allocator.dupeSentinel(u8, model_ref, 0)
                 else
                     null;
                 thread.reasoning_effort = persisted_thread.reasoning_effort;
                 if (thread.opencode_reasoning_variant) |v| self.allocator.free(v);
                 thread.opencode_reasoning_variant = if (persisted_thread.reasoning_variant) |rv|
-                    try self.allocator.dupeZ(u8, rv)
+                    try self.allocator.dupeSentinel(u8, rv, 0)
                 else
                     null;
                 thread.fast_mode = persisted_thread.fast_mode orelse .off;
@@ -1200,7 +1200,7 @@ pub fn applyPersistedReusing(
                 thread.tui_dock_id = persisted_thread.tui_dock_id;
                 if (thread.cwd) |v| self.allocator.free(v);
                 thread.cwd = if (persisted_thread.cwd) |cwd|
-                    try self.allocator.dupeZ(u8, cwd)
+                    try self.allocator.dupeSentinel(u8, cwd, 0)
                 else
                     null;
                 try restoreThreadRuntimeRoute(self.allocator, &thread, persisted_thread);
@@ -2019,20 +2019,20 @@ test "message identities survive the genuine snapshot chain into a real store" {
     thread.committed = true;
     try thread.messages.append(allocator, .{
         .role = .user,
-        .author = try allocator.dupeZ(u8, "You"),
-        .body = try allocator.dupeZ(u8, "hello"),
+        .author = try allocator.dupeSentinel(u8, "You", 0),
+        .body = try allocator.dupeSentinel(u8, "hello", 0),
         .message_id = try allocator.dupe(u8, "gui-msg:ws-id:t:1"),
     });
     try thread.messages.append(allocator, .{
         .role = .assistant,
-        .author = try allocator.dupeZ(u8, "Codex"),
-        .body = try allocator.dupeZ(u8, "reply"),
+        .author = try allocator.dupeSentinel(u8, "Codex", 0),
+        .body = try allocator.dupeSentinel(u8, "reply", 0),
         .message_id = try allocator.dupe(u8, "turn:turn-x:msg:1"),
     });
     try thread.messages.append(allocator, .{
         .role = .system,
-        .author = try allocator.dupeZ(u8, "System"),
-        .body = try allocator.dupeZ(u8, "legacy row"),
+        .author = try allocator.dupeSentinel(u8, "System", 0),
+        .body = try allocator.dupeSentinel(u8, "legacy row", 0),
     });
 
     var arena_state = std.heap.ArenaAllocator.init(allocator);

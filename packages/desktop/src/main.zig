@@ -1098,14 +1098,14 @@ fn systemMathFontPath(allocator: std.mem.Allocator) !?[:0]u8 {
     };
     for (candidates) |candidate| {
         std.Io.Dir.cwd().access(io, candidate, .{}) catch continue;
-        return try allocator.dupeZ(u8, candidate);
+        return try allocator.dupeSentinel(u8, candidate, 0);
     }
 
     const home = std.c.getenv("HOME") orelse return null;
     const local_path = try std.fs.path.join(allocator, &.{ std.mem.span(home), ".local/share/fonts/NotoSansMath-Regular.ttf" });
     defer allocator.free(local_path);
     std.Io.Dir.cwd().access(io, local_path, .{}) catch return null;
-    return try allocator.dupeZ(u8, local_path);
+    return try allocator.dupeSentinel(u8, local_path, 0);
 }
 
 fn ghosttyFontFamily(allocator: std.mem.Allocator) !?[]u8 {
@@ -1179,7 +1179,7 @@ fn fontPathForFamily(allocator: std.mem.Allocator, family: []const u8) !?[:0]u8 
 fn allocFontCandidatePath(allocator: std.mem.Allocator, dir: []const u8, compact_name: []const u8) ![:0]u8 {
     const path = try std.fmt.allocPrint(allocator, "{s}/{s}-Regular.ttf", .{ dir, compact_name });
     defer allocator.free(path);
-    return try allocator.dupeZ(u8, path);
+    return try allocator.dupeSentinel(u8, path, 0);
 }
 
 fn unquoteGhosttyValue(raw_value: []const u8) []const u8 {

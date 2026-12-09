@@ -59,11 +59,11 @@ pub const Finder = struct {
         const history_db = try std.fmt.allocPrint(allocator, "{s}/{x}-history.mdb", .{ db_dir, path_hash });
         defer allocator.free(history_db);
 
-        const project_path_z = try allocator.dupeZ(u8, project_path);
+        const project_path_z = try allocator.dupeSentinel(u8, project_path, 0);
         defer allocator.free(project_path_z);
-        const frecency_db_z = try allocator.dupeZ(u8, frecency_db);
+        const frecency_db_z = try allocator.dupeSentinel(u8, frecency_db, 0);
         defer allocator.free(frecency_db_z);
-        const history_db_z = try allocator.dupeZ(u8, history_db);
+        const history_db_z = try allocator.dupeSentinel(u8, history_db, 0);
         defer allocator.free(history_db_z);
 
         const result_ptr = c.fff_create_instance(
@@ -88,7 +88,7 @@ pub const Finder = struct {
 
     /// Daemon indexes share the engine without sharing desktop history databases.
     pub fn initEphemeral(allocator: std.mem.Allocator, project_path: []const u8) !Finder {
-        const path = try allocator.dupeZ(u8, project_path);
+        const path = try allocator.dupeSentinel(u8, project_path, 0);
         defer allocator.free(path);
         const result = c.fff_create_instance(path.ptr, null, null, false, false, false) orelse return error.FffUnavailable;
         defer c.fff_free_result(result);
@@ -110,7 +110,7 @@ pub const Finder = struct {
         page_size: usize,
     ) !SearchResults {
         const handle = self.handle orelse return error.FffUnavailable;
-        const query_z = try allocator.dupeZ(u8, query);
+        const query_z = try allocator.dupeSentinel(u8, query, 0);
         defer allocator.free(query_z);
 
         const result_ptr = c.fff_search(
@@ -168,9 +168,9 @@ pub const Finder = struct {
 
     pub fn trackQuery(self: *Finder, allocator: std.mem.Allocator, query: []const u8, file_path: []const u8) void {
         const handle = self.handle orelse return;
-        const query_z = allocator.dupeZ(u8, query) catch return;
+        const query_z = allocator.dupeSentinel(u8, query, 0) catch return;
         defer allocator.free(query_z);
-        const file_path_z = allocator.dupeZ(u8, file_path) catch return;
+        const file_path_z = allocator.dupeSentinel(u8, file_path, 0) catch return;
         defer allocator.free(file_path_z);
 
         const result_ptr = c.fff_track_query(handle, query_z.ptr, file_path_z.ptr) orelse return;

@@ -122,46 +122,46 @@ fn declaration(comptime T: type, comptime name: []const u8, comptime lang: Langu
     comptime var out: []const u8 = "";
     switch (@typeInfo(T)) {
         .@"struct" => |info| {
-            inline for (info.fields) |field| out = out ++ nested(field.type, name ++ pascal(field.name), lang);
+            inline for (info.field_names, info.field_types) |field_name, field_type| out = out ++ nested(field_type, name ++ pascal(field_name), lang);
             if (lang == .kotlin) {
                 out = out ++ "@Serializable\n";
                 if (tag) |t| out = out ++ "@SerialName(\"" ++ t ++ "\")\n";
                 out = out ++ "data class " ++ name ++ "(\n";
-                inline for (info.fields) |field| {
-                    out = out ++ "    val `" ++ field.name ++ "`: " ++ typeName(field.type, name ++ pascal(field.name), lang);
-                    if (field.defaultValue()) |value| out = out ++ " = " ++ defaultLiteral(value, name ++ pascal(field.name), lang);
+                inline for (info.field_names, info.field_types, info.field_attrs) |field_name, field_type, field_attrs| {
+                    out = out ++ "    val `" ++ field_name ++ "`: " ++ typeName(field_type, name ++ pascal(field_name), lang);
+                    if (field_attrs.defaultValue(field_type)) |value| out = out ++ " = " ++ defaultLiteral(value, name ++ pascal(field_name), lang);
                     out = out ++ ",\n";
                 }
                 out = out ++ ")" ++ (if (parent) |p| " : " ++ p ++ "()" else "") ++ "\n\n";
             } else {
                 out = out ++ "struct " ++ name ++ ": Codable {\n";
-                inline for (info.fields) |field| {
-                    out = out ++ "    var `" ++ field.name ++ "`: " ++ typeName(field.type, name ++ pascal(field.name), lang);
-                    if (field.defaultValue()) |value| out = out ++ " = " ++ defaultLiteral(value, name ++ pascal(field.name), lang);
+                inline for (info.field_names, info.field_types, info.field_attrs) |field_name, field_type, field_attrs| {
+                    out = out ++ "    var `" ++ field_name ++ "`: " ++ typeName(field_type, name ++ pascal(field_name), lang);
+                    if (field_attrs.defaultValue(field_type)) |value| out = out ++ " = " ++ defaultLiteral(value, name ++ pascal(field_name), lang);
                     out = out ++ "\n";
                 }
                 out = out ++ "}\n\nextension " ++ name ++ " {\n    private enum CodingKeys: String, CodingKey {\n";
-                inline for (info.fields) |field| out = out ++ "        case `" ++ field.name ++ "`\n";
+                inline for (info.field_names) |field_name| out = out ++ "        case `" ++ field_name ++ "`\n";
                 out = out ++ "    }\n    init(from decoder: Decoder) throws {\n        let c = try decoder.container(keyedBy: CodingKeys.self)\n";
-                inline for (info.fields) |field| {
-                    const optional = @typeInfo(field.type) == .optional;
-                    const base = if (optional) @typeInfo(field.type).optional.child else field.type;
-                    const default = field.defaultValue();
-                    if (default) |value| out = out ++ "        if !c.contains(.`" ++ field.name ++ "`) { self.`" ++ field.name ++ "` = " ++ defaultLiteral(value, name ++ pascal(field.name), lang) ++ " } else {\n";
-                    out = out ++ "        self.`" ++ field.name ++ "` = try c." ++ (if (optional) "decodeIfPresent" else "decode") ++ "(" ++ typeName(base, name ++ pascal(field.name), lang) ++ ".self, forKey: .`" ++ field.name ++ "`)";
+                inline for (info.field_names, info.field_types, info.field_attrs) |field_name, field_type, field_attrs| {
+                    const optional = @typeInfo(field_type) == .optional;
+                    const base = if (optional) @typeInfo(field_type).optional.child else field_type;
+                    const default = field_attrs.defaultValue(field_type);
+                    if (default) |value| out = out ++ "        if !c.contains(.`" ++ field_name ++ "`) { self.`" ++ field_name ++ "` = " ++ defaultLiteral(value, name ++ pascal(field_name), lang) ++ " } else {\n";
+                    out = out ++ "        self.`" ++ field_name ++ "` = try c." ++ (if (optional) "decodeIfPresent" else "decode") ++ "(" ++ typeName(base, name ++ pascal(field_name), lang) ++ ".self, forKey: .`" ++ field_name ++ "`)";
                     out = out ++ "\n";
                     if (default != null) out = out ++ "        }\n";
                 }
                 out = out ++ "    }\n    func encode(to encoder: Encoder) throws {\n        var c = encoder.container(keyedBy: CodingKeys.self)\n";
                 // encode (not encodeIfPresent) preserves required explicit nulls.
-                inline for (info.fields) |field| out = out ++ "        try c.encode(self.`" ++ field.name ++ "`, forKey: .`" ++ field.name ++ "`)\n";
+                inline for (info.field_names) |field_name| out = out ++ "        try c.encode(self.`" ++ field_name ++ "`, forKey: .`" ++ field_name ++ "`)\n";
                 if (tag) |t| out = out ++ "        var tag = encoder.container(keyedBy: ModelDiscriminator.self)\n        try tag.encode(\"" ++ t ++ "\", forKey: .type)\n";
                 out = out ++ "    }\n}\n\n";
             }
         },
         .@"enum" => |info| {
             out = out ++ (if (lang == .kotlin) "@Serializable\nenum class " else "enum ") ++ name ++ (if (lang == .kotlin) " {\n" else ": String, Codable {\n");
-            inline for (info.fields) |field| out = out ++ (if (lang == .kotlin) "    `" else "    case `") ++ field.name ++ (if (lang == .kotlin) "`,\n" else "`\n");
+            inline for (info.field_names) |field_name| out = out ++ (if (lang == .kotlin) "    `" else "    case `") ++ field_name ++ (if (lang == .kotlin) "`,\n" else "`\n");
             out = out ++ "}\n\n";
         },
         .@"union" => |info| {
@@ -170,14 +170,14 @@ fn declaration(comptime T: type, comptime name: []const u8, comptime lang: Langu
                 out = out ++ "@Serializable\nsealed class " ++ name ++ "\n\n";
             } else {
                 out = out ++ "enum " ++ name ++ ": Codable {\n";
-                inline for (info.fields) |field| out = out ++ "    case `" ++ field.name ++ "`(" ++ name ++ pascal(field.name) ++ ")\n";
+                inline for (info.field_names) |field_name| out = out ++ "    case `" ++ field_name ++ "`(" ++ name ++ pascal(field_name) ++ ")\n";
                 out = out ++ "    init(from decoder: Decoder) throws {\n        let c = try decoder.container(keyedBy: ModelDiscriminator.self)\n        let tag = try c.decode(String.self, forKey: .type)\n        switch tag {\n";
-                inline for (info.fields) |field| out = out ++ "        case \"" ++ field.name ++ "\": self = .`" ++ field.name ++ "`(try " ++ name ++ pascal(field.name) ++ "(from: decoder))\n";
+                inline for (info.field_names) |field_name| out = out ++ "        case \"" ++ field_name ++ "\": self = .`" ++ field_name ++ "`(try " ++ name ++ pascal(field_name) ++ "(from: decoder))\n";
                 out = out ++ "        default: throw DecodingError.dataCorruptedError(forKey: .type, in: c, debugDescription: \"Unknown model tag\")\n        }\n    }\n    func encode(to encoder: Encoder) throws {\n        switch self {\n";
-                inline for (info.fields) |field| out = out ++ "        case .`" ++ field.name ++ "`(let value): try value.encode(to: encoder)\n";
+                inline for (info.field_names) |field_name| out = out ++ "        case .`" ++ field_name ++ "`(let value): try value.encode(to: encoder)\n";
                 out = out ++ "        }\n    }\n}\n\n";
             }
-            inline for (info.fields) |field| out = out ++ declaration(field.type, name ++ pascal(field.name), lang, name, field.name);
+            inline for (info.field_names, info.field_types) |field_name, field_type| out = out ++ declaration(field_type, name ++ pascal(field_name), lang, name, field_name);
         },
         else => @compileError("registry roots must be structs, enums or tagged unions"),
     }

@@ -450,7 +450,7 @@ const EndpointIsolation = struct {
         const prev_owned = try itGetEnvAlloc(allocator, sessionizer.SESSIONIZER_SOCKET_ENV_NAME);
         errdefer if (prev_owned) |v| allocator.free(v);
 
-        const endpoint_z = try allocator.dupeZ(u8, endpoint);
+        const endpoint_z = try allocator.dupeSentinel(u8, endpoint, 0);
         defer allocator.free(endpoint_z);
         try itSetEnv(sessionizer.SESSIONIZER_SOCKET_ENV_NAME, endpoint_z.ptr);
         return .{
@@ -461,7 +461,7 @@ const EndpointIsolation = struct {
 
     fn deinit(self: *EndpointIsolation, allocator: std.mem.Allocator) void {
         if (self.prev_socket) |value| {
-            const value_z = allocator.dupeZ(u8, value) catch {
+            const value_z = allocator.dupeSentinel(u8, value, 0) catch {
                 itUnsetEnv(sessionizer.SESSIONIZER_SOCKET_ENV_NAME);
                 allocator.free(value);
                 allocator.free(self.endpoint);
@@ -2162,7 +2162,7 @@ fn runStoreProductionOpenScenario(allocator: std.mem.Allocator, io: std.Io) !voi
     // Production DB must exist under the preference path (not a hermetic redirect).
     const db_path = try std.fs.path.join(allocator, &.{ pref_path, "state.sqlite" });
     defer allocator.free(db_path);
-    const db_path_z = try allocator.dupeZ(u8, db_path);
+    const db_path_z = try allocator.dupeSentinel(u8, db_path, 0);
     defer allocator.free(db_path_z);
     const flags = zqlite.OpenFlags.ReadOnly | zqlite.OpenFlags.EXResCode;
     var conn = try zqlite.open(db_path_z, flags);
@@ -2579,7 +2579,7 @@ fn runCliBinaryNotifyWithBinary(
         // surfaceStatusCode: idle=0, working=1, waiting=2, done=3, error=4.
         const db_path = try std.fs.path.join(allocator, &.{ pref_path, "state.sqlite" });
         defer allocator.free(db_path);
-        const db_path_z = try allocator.dupeZ(u8, db_path);
+        const db_path_z = try allocator.dupeSentinel(u8, db_path, 0);
         defer allocator.free(db_path_z);
         var conn = zqlite.open(db_path_z, zqlite.OpenFlags.ReadOnly | zqlite.OpenFlags.EXResCode) catch return false;
         defer conn.close();
@@ -2655,7 +2655,7 @@ fn runCliBinaryNotifyWithBinary(
 
         const db_path = try std.fs.path.join(allocator, &.{ pref_path, "state.sqlite" });
         defer allocator.free(db_path);
-        const db_path_z = try allocator.dupeZ(u8, db_path);
+        const db_path_z = try allocator.dupeSentinel(u8, db_path, 0);
         defer allocator.free(db_path_z);
         var conn = zqlite.open(db_path_z, zqlite.OpenFlags.ReadOnly | zqlite.OpenFlags.EXResCode) catch return false;
         defer conn.close();
@@ -2765,7 +2765,7 @@ fn runNotifyRequiresDaemonScenario(allocator: std.mem.Allocator, io: std.Io) !vo
     // No production DB must have been created by a direct writer fallback.
     const db_path = try std.fs.path.join(allocator, &.{ pref_path, "state.sqlite" });
     defer allocator.free(db_path);
-    const db_path_z = try allocator.dupeZ(u8, db_path);
+    const db_path_z = try allocator.dupeSentinel(u8, db_path, 0);
     defer allocator.free(db_path_z);
     const open_flags = zqlite.OpenFlags.ReadOnly | zqlite.OpenFlags.EXResCode;
     if (zqlite.open(db_path_z, open_flags)) |conn| {
@@ -3668,7 +3668,7 @@ fn runStoreDurableReopenScenario(allocator: std.mem.Allocator, io: std.Io) !void
             std.debug.print("headless-daemon-it: durable store file missing at {s}\n", .{db_path});
             return error.StoreDurableSqliteMissing;
         };
-        const db_path_z = try allocator.dupeZ(u8, db_path);
+        const db_path_z = try allocator.dupeSentinel(u8, db_path, 0);
         defer allocator.free(db_path_z);
         var conn = zqlite.open(db_path_z, zqlite.OpenFlags.ReadOnly | zqlite.OpenFlags.EXResCode) catch |err| {
             std.debug.print("headless-daemon-it: durable sqlite open failed at {s}: {s}\n", .{ db_path, @errorName(err) });
@@ -5507,7 +5507,7 @@ fn runM5P4WorkspaceBeltScenario(allocator: std.mem.Allocator, io: std.Io) !void 
     // ownership is gone, so a later snapshot cannot resurrect it.
     const db_path = try std.fs.path.join(allocator, &.{ store_dir, "state.sqlite" });
     defer allocator.free(db_path);
-    const db_path_z = try allocator.dupeZ(u8, db_path);
+    const db_path_z = try allocator.dupeSentinel(u8, db_path, 0);
     defer allocator.free(db_path_z);
     var conn = try zqlite.open(db_path_z, zqlite.OpenFlags.ReadOnly | zqlite.OpenFlags.EXResCode);
     defer conn.close();
@@ -6195,7 +6195,7 @@ fn runStoreBusyRetryScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     // BusyTimeout on the store is schema.BUSY_TIMEOUT_MS (5000); budget the IT.
     const db_path = try std.fs.path.join(allocator, &.{ store_dir, "state.sqlite" });
     defer allocator.free(db_path);
-    const db_path_z = try allocator.dupeZ(u8, db_path);
+    const db_path_z = try allocator.dupeSentinel(u8, db_path, 0);
     defer allocator.free(db_path_z);
 
     var parent_conn = zqlite.open(db_path_z, zqlite.OpenFlags.Create | zqlite.OpenFlags.EXResCode) catch |err| {
@@ -6362,7 +6362,7 @@ fn runStoreCrashBeforeCommitScenario(allocator: std.mem.Allocator, io: std.Io) !
     {
         const db_path = try std.fs.path.join(allocator, &.{ store_dir, "state.sqlite" });
         defer allocator.free(db_path);
-        const db_path_z = try allocator.dupeZ(u8, db_path);
+        const db_path_z = try allocator.dupeSentinel(u8, db_path, 0);
         defer allocator.free(db_path_z);
         var conn = try zqlite.open(db_path_z, zqlite.OpenFlags.ReadOnly | zqlite.OpenFlags.EXResCode);
         defer conn.close();
@@ -6438,7 +6438,7 @@ fn runStoreCrashBeforeCommitScenario(allocator: std.mem.Allocator, io: std.Io) !
         // Counts via zqlite: one workspace row + one receipt for the key.
         const db_path = try std.fs.path.join(allocator, &.{ store_dir, "state.sqlite" });
         defer allocator.free(db_path);
-        const db_path_z = try allocator.dupeZ(u8, db_path);
+        const db_path_z = try allocator.dupeSentinel(u8, db_path, 0);
         defer allocator.free(db_path_z);
         // Close the daemon writer before parent RO open for a clean snapshot.
         // The store is still open on the daemon; RO open of WAL is fine.
@@ -6540,7 +6540,7 @@ fn runStoreCrashAfterCommitScenario(allocator: std.mem.Allocator, io: std.Io) !v
     {
         const db_path = try std.fs.path.join(allocator, &.{ store_dir, "state.sqlite" });
         defer allocator.free(db_path);
-        const db_path_z = try allocator.dupeZ(u8, db_path);
+        const db_path_z = try allocator.dupeSentinel(u8, db_path, 0);
         defer allocator.free(db_path_z);
         var conn = try zqlite.open(db_path_z, zqlite.OpenFlags.ReadOnly | zqlite.OpenFlags.EXResCode);
         defer conn.close();
@@ -6613,7 +6613,7 @@ fn runStoreCrashAfterCommitScenario(allocator: std.mem.Allocator, io: std.Io) !v
 
         const db_path = try std.fs.path.join(allocator, &.{ store_dir, "state.sqlite" });
         defer allocator.free(db_path);
-        const db_path_z = try allocator.dupeZ(u8, db_path);
+        const db_path_z = try allocator.dupeSentinel(u8, db_path, 0);
         defer allocator.free(db_path_z);
         var conn = try zqlite.open(db_path_z, zqlite.OpenFlags.ReadOnly | zqlite.OpenFlags.EXResCode);
         defer conn.close();
@@ -6999,7 +6999,7 @@ fn runChatDisconnectedCommitScenario(allocator: std.mem.Allocator, io: std.Io) !
 
     const db_path = try std.fs.path.join(allocator, &.{ store_dir, "state.sqlite" });
     defer allocator.free(db_path);
-    const db_path_z = try allocator.dupeZ(u8, db_path);
+    const db_path_z = try allocator.dupeSentinel(u8, db_path, 0);
     defer allocator.free(db_path_z);
     var conn = try zqlite.open(db_path_z, zqlite.OpenFlags.ReadOnly | zqlite.OpenFlags.EXResCode);
     defer conn.close();
@@ -7135,7 +7135,7 @@ fn runChatDuplicateCommitReceiptScenario(allocator: std.mem.Allocator, io: std.I
 
     const db_path = try std.fs.path.join(allocator, &.{ store_dir, "state.sqlite" });
     defer allocator.free(db_path);
-    const db_path_z = try allocator.dupeZ(u8, db_path);
+    const db_path_z = try allocator.dupeSentinel(u8, db_path, 0);
     defer allocator.free(db_path_z);
     var conn = try zqlite.open(db_path_z, zqlite.OpenFlags.ReadOnly | zqlite.OpenFlags.EXResCode);
     defer conn.close();
@@ -7289,7 +7289,7 @@ fn runChatKillMidTurnScenario(allocator: std.mem.Allocator, io: std.Io) !void {
     {
         const db_path = try std.fs.path.join(allocator, &.{ store_dir, "state.sqlite" });
         defer allocator.free(db_path);
-        const db_path_z = try allocator.dupeZ(u8, db_path);
+        const db_path_z = try allocator.dupeSentinel(u8, db_path, 0);
         defer allocator.free(db_path_z);
         var conn = try zqlite.open(db_path_z, zqlite.OpenFlags.ReadOnly | zqlite.OpenFlags.EXResCode);
         defer conn.close();
@@ -8596,7 +8596,7 @@ fn runChatFocusedCompletionClearScenario(allocator: std.mem.Allocator, io: std.I
     // Daemon commit upserted the completion row unconditionally.
     const db_path = try std.fs.path.join(allocator, &.{ store_dir, "state.sqlite" });
     defer allocator.free(db_path);
-    const db_path_z = try allocator.dupeZ(u8, db_path);
+    const db_path_z = try allocator.dupeSentinel(u8, db_path, 0);
     defer allocator.free(db_path_z);
     {
         var conn = try zqlite.open(db_path_z, zqlite.OpenFlags.ReadOnly | zqlite.OpenFlags.EXResCode);
@@ -8748,7 +8748,7 @@ fn runChatCompletedTurnReplayRejectScenario(allocator: std.mem.Allocator, io: st
     // Ledger still single completed row.
     const db_path = try std.fs.path.join(allocator, &.{ store_dir, "state.sqlite" });
     defer allocator.free(db_path);
-    const db_path_z = try allocator.dupeZ(u8, db_path);
+    const db_path_z = try allocator.dupeSentinel(u8, db_path, 0);
     defer allocator.free(db_path_z);
     var conn = try zqlite.open(db_path_z, zqlite.OpenFlags.ReadOnly | zqlite.OpenFlags.EXResCode);
     defer conn.close();
@@ -10221,15 +10221,15 @@ fn runChatAdoptionRetryDurabilityScenario(allocator: std.mem.Allocator, io: std.
         var thread = try chat_types.ChatThread.init(allocator, "Adoption thread");
         defer thread.deinit(allocator);
         allocator.free(thread.local_thread_id);
-        thread.local_thread_id = try allocator.dupeZ(u8, local_thread_id);
+        thread.local_thread_id = try allocator.dupeSentinel(u8, local_thread_id, 0);
         for (committed.messages, 0..) |message, index| {
             const is_last = index == committed.messages.len - 1;
             const body: []const u8 = if (is_last) "still streaming" else message.body;
             const is_user = std.mem.eql(u8, message.role, "user");
             try thread.messages.append(allocator, .{
                 .role = if (is_user) .user else .assistant,
-                .author = try allocator.dupeZ(u8, if (is_user) "You" else "Assistant"),
-                .body = try allocator.dupeZ(u8, body),
+                .author = try allocator.dupeSentinel(u8, if (is_user) "You" else "Assistant", 0),
+                .body = try allocator.dupeSentinel(u8, body, 0),
             });
         }
 
@@ -10265,7 +10265,7 @@ fn runChatAdoptionRetryDurabilityScenario(allocator: std.mem.Allocator, io: std.
         {
             const last = &thread.messages.items[thread.messages.items.len - 1];
             allocator.free(last.body);
-            last.body = try allocator.dupeZ(u8, committed.messages[committed.messages.len - 1].body);
+            last.body = try allocator.dupeSentinel(u8, committed.messages[committed.messages.len - 1].body, 0);
         }
         if (chat_controller.adoptDaemonTranscriptIdentities(&adopt_self, 0, &thread) != .complete) {
             return error.AdoptRetryNotComplete;
@@ -11026,7 +11026,7 @@ fn version_skew_blocked_replacement_is_read_only_without_fallback(allocator: std
     // Read-only projection is allowed; Create/writer open is never the desktop fallback.
     const db_path = try std.fs.path.join(allocator, &.{ pref_path, "state.sqlite" });
     defer allocator.free(db_path);
-    const db_path_z = try allocator.dupeZ(u8, db_path);
+    const db_path_z = try allocator.dupeSentinel(u8, db_path, 0);
     defer allocator.free(db_path_z);
     var ro = try zqlite.open(db_path_z, zqlite.OpenFlags.ReadOnly | zqlite.OpenFlags.EXResCode);
     defer ro.close();
@@ -11191,7 +11191,7 @@ fn runDaemonUpgradeDeferredScenario(allocator: std.mem.Allocator, io: std.Io) !v
     // The state written on the old daemon is still there for the new one.
     const db_path = try std.fs.path.join(allocator, &.{ pref_path, "state.sqlite" });
     defer allocator.free(db_path);
-    const db_path_z = try allocator.dupeZ(u8, db_path);
+    const db_path_z = try allocator.dupeSentinel(u8, db_path, 0);
     defer allocator.free(db_path_z);
     var ro = try zqlite.open(db_path_z, zqlite.OpenFlags.ReadOnly | zqlite.OpenFlags.EXResCode);
     defer ro.close();
@@ -11263,7 +11263,7 @@ fn runDaemonForcedRestartMigrationScenario(allocator: std.mem.Allocator, io: std
 
     const db_path = try std.fs.path.join(allocator, &.{ pref_path, "state.sqlite" });
     defer allocator.free(db_path);
-    const db_path_z = try allocator.dupeZ(u8, db_path);
+    const db_path_z = try allocator.dupeSentinel(u8, db_path, 0);
     defer allocator.free(db_path_z);
     var ro = try zqlite.open(db_path_z, zqlite.OpenFlags.ReadOnly | zqlite.OpenFlags.EXResCode);
     defer ro.close();
@@ -11676,7 +11676,7 @@ fn runChatOrchestrationScenario(allocator: std.mem.Allocator, io: std.Io) !void 
     if (!busy_child.response.isOk()) return error.OrchestrationBusyChildStart;
     try waitChatTurnTerminal(io, &client, "busy-child-turn", true);
     const db_path = try std.fs.path.join(arena, &.{ pref, "state.sqlite" });
-    var conn = try zqlite.open(try arena.dupeZ(u8, db_path), zqlite.OpenFlags.ReadOnly | zqlite.OpenFlags.EXResCode);
+    var conn = try zqlite.open(try arena.dupeSentinel(u8, db_path, 0), zqlite.OpenFlags.ReadOnly | zqlite.OpenFlags.EXResCode);
     defer conn.close();
     {
         const row = (try conn.row("select m.image_path,m.extra_images_json from messages m join threads t on t.id=m.thread_id where t.local_thread_id='image-child' and m.role=0 and m.body='inspect both images'", .{})) orelse return error.LocalImagesNotPersisted;
@@ -12085,7 +12085,7 @@ fn runCompanionMcpReactionScenario(allocator: std.mem.Allocator, io: std.Io) !vo
     const prev_store_dir = try itGetEnvAlloc(allocator, sessionizer.SESSION_DAEMON_STORE_DIR_ENV_NAME);
     defer {
         if (prev_store_dir) |val| {
-            if (allocator.dupeZ(u8, val)) |z| {
+            if (allocator.dupeSentinel(u8, val, 0)) |z| {
                 defer allocator.free(z);
                 itSetEnv(sessionizer.SESSION_DAEMON_STORE_DIR_ENV_NAME, z.ptr) catch {};
             } else |_| {}
@@ -12097,7 +12097,7 @@ fn runCompanionMcpReactionScenario(allocator: std.mem.Allocator, io: std.Io) !vo
     const prev_chat_stub = try itGetEnvAlloc(allocator, sessionizer.SESSION_DAEMON_CHAT_STUB_ENV_NAME);
     defer {
         if (prev_chat_stub) |val| {
-            if (allocator.dupeZ(u8, val)) |z| {
+            if (allocator.dupeSentinel(u8, val, 0)) |z| {
                 defer allocator.free(z);
                 itSetEnv(sessionizer.SESSION_DAEMON_CHAT_STUB_ENV_NAME, z.ptr) catch {};
             } else |_| {}
@@ -12107,7 +12107,7 @@ fn runCompanionMcpReactionScenario(allocator: std.mem.Allocator, io: std.Io) !vo
         }
     }
     {
-        const store_dir_z = try allocator.dupeZ(u8, store_dir);
+        const store_dir_z = try allocator.dupeSentinel(u8, store_dir, 0);
         defer allocator.free(store_dir_z);
         try itSetEnv(sessionizer.SESSION_DAEMON_STORE_DIR_ENV_NAME, store_dir_z.ptr);
         try itSetEnv(sessionizer.SESSION_DAEMON_CHAT_STUB_ENV_NAME, "1");

@@ -129,7 +129,10 @@ fn addContractStep(
         contract_step.dependOn(&b.addFail("contract runs on Linux build hosts only").step);
         return;
     }
-    const prefix = b.pathJoin(&.{ b.install_prefix, "contract" });
+    // The suite embeds the staged executable paths at configure time, but Zig
+    // 0.17 resolves the install prefix only at make time, so stage under the
+    // package's own zig-out regardless of `--prefix`.
+    const prefix = b.root.joinString(b.allocator, b.pathJoin(&.{ "zig-out", "contract" })) catch @panic("OOM");
     const builds = [_]struct { dir: []const u8, args: []const []const u8 }{
         .{ .dir = "../daemon", .args = &.{"daemon-exe"} },
         .{ .dir = "../web_app", .args = &.{"install"} },
@@ -219,7 +222,7 @@ fn addIosSteps(b: *std.Build, optimize: std.builtin.OptimizeMode, options: *std.
     package.addFileArg(b.path("scripts/build-ios-xcframework.sh"));
     package.addArg(b.graph.zig_exe);
     package.addArg(@tagName(optimize));
-    package.addArg(b.install_prefix);
+    package.addDirectoryArg2(.{ .relative = .{ .base = .install_prefix } }, .{ .make_absolute = true });
     package.setCwd(b.path("."));
     package_step.dependOn(&package.step);
 
@@ -312,7 +315,8 @@ fn addCoreLibrary(b: *std.Build, module: *std.Build.Module) *std.Build.Step.Comp
 }
 
 /// Zig libc installation file pointing at the NDK's bionic headers and the
-/// API-level crt objects / stub libraries.
+/// API-level crt objects / stub libraries. Zig 0.17 requires `cc_dir` for
+/// Linux-kernel targets (crtbegin/crtend); the NDK ships them in `crt_dir`.
 fn androidLibcFile(b: *std.Build, sysroot: []const u8, triple: []const u8) []const u8 {
     return b.fmt(
         \\include_dir={s}/usr/include
@@ -320,9 +324,10 @@ fn androidLibcFile(b: *std.Build, sysroot: []const u8, triple: []const u8) []con
         \\crt_dir={s}/usr/lib/{s}/{d}
         \\msvc_lib_dir=
         \\kernel32_lib_dir=
-        \\gcc_dir=
+        \\cc_dir={s}/usr/lib/{s}/{d}
+        \\darwin_sdk_dir=
         \\
-    , .{ sysroot, sysroot, triple, sysroot, triple, android_api_level });
+    , .{ sysroot, sysroot, triple, sysroot, triple, android_api_level, sysroot, triple, android_api_level });
 }
 
 /// Reflection runs at comptime; generated cache files are compared without touching sources.
@@ -342,9 +347,9 @@ fn addModelSteps(b: *std.Build, options: *std.Build.Step.Options) void {
         run.addFileArg(b.path("scripts/models.sh"));
         run.addArg(mode);
         run.addFileArg(kotlin);
-        run.addArg(b.pathFromRoot("../mobile_android/app/src/main/java/dev/verdeai/core/CoreModels.kt"));
+        run.addArg(b.root.joinString(b.allocator, "../mobile_android/app/src/main/java/dev/verdeai/core/CoreModels.kt") catch @panic("OOM"));
         run.addFileArg(swift);
-        run.addArg(b.pathFromRoot("../mobile_ios/App/CoreModels.swift"));
+        run.addArg(b.root.joinString(b.allocator, "../mobile_ios/App/CoreModels.swift") catch @panic("OOM"));
         run.has_side_effects = true;
         b.step(b.fmt("models-{s}", .{mode}), b.fmt("{s} committed Kotlin and Swift models", .{mode})).dependOn(&run.step);
     }

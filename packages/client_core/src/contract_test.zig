@@ -582,7 +582,7 @@ fn stopChild(pid: c.pid_t, name: []const u8) bool {
         const r = c.waitpid(pid, &status, c.W.NOHANG);
         if (r == pid) {
             const d = exitDescription(status);
-            const graceful = (d.exited and d.code == 0) or (!d.exited and d.code == @intFromEnum(c.SIG.TERM));
+            const graceful = (d.exited and d.code == 0) or (!d.exited and d.code == @backingInt(c.SIG.TERM));
             if (!graceful) std.debug.print("contract: {s} exited {s} {d}\n", .{ name, if (d.exited) "with code" else "on signal", d.code });
             return graceful;
         }
@@ -641,7 +641,7 @@ const World = struct {
     }
 
     fn mkdir(p: []const u8) !void {
-        const z = try gpa.dupeZ(u8, p);
+        const z = try gpa.dupeSentinel(u8, p, 0);
         defer gpa.free(z);
         if (c.mkdir(z, 0o700) != 0) return error.MkdirFailed;
     }
@@ -741,7 +741,7 @@ const World = struct {
             defer std.crypto.secureZero(u8, &token);
             try file.writeStreamingAll(w.io, &token);
         }
-        const token_z = try gpa.dupeZ(u8, token_path);
+        const token_z = try gpa.dupeSentinel(u8, token_path, 0);
         defer gpa.free(token_z);
         if (c.chmod(token_z, 0o600) != 0) return error.ChmodFailed;
 

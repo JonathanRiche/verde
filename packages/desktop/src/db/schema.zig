@@ -140,7 +140,7 @@ pub fn initialize(conn: zqlite.Conn) !void {
 pub fn configureConnectionPragmas(conn: zqlite.Conn, cache_kib: i64, read_only: bool) !void {
     try conn.busyTimeout(BUSY_TIMEOUT_MS);
     var cache_buf: [64]u8 = undefined;
-    const cache_sql = std.fmt.bufPrintZ(&cache_buf, "pragma cache_size = -{d};", .{cache_kib}) catch unreachable;
+    const cache_sql = std.fmt.bufPrintSentinel(&cache_buf, "pragma cache_size = -{d};", .{cache_kib}, 0) catch unreachable;
     try conn.execNoArgs(cache_sql);
     try conn.execNoArgs("pragma temp_store = memory;");
     if (read_only) {

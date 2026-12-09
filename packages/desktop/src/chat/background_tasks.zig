@@ -166,7 +166,7 @@ pub fn backgroundTaskMetadataValue(body_raw: []const u8, label: []const u8) ?[]c
 pub fn allocPrintZCompat(allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) ![:0]u8 {
     const raw = try std.fmt.allocPrint(allocator, fmt, args);
     defer allocator.free(raw);
-    return try allocator.dupeZ(u8, raw);
+    return try allocator.dupeSentinel(u8, raw, 0);
 }
 
 pub fn backgroundTaskPidPathForId(allocator: std.mem.Allocator, task_id: []const u8) ![:0]const u8 {
@@ -176,7 +176,7 @@ pub fn backgroundTaskPidPathForId(allocator: std.mem.Allocator, task_id: []const
     defer allocator.free(filename);
     const joined = try std.fs.path.join(allocator, &.{ temp_dir, filename });
     defer allocator.free(joined);
-    return try allocator.dupeZ(u8, joined);
+    return try allocator.dupeSentinel(u8, joined, 0);
 }
 
 pub fn replaceOptionalZ(
@@ -190,7 +190,7 @@ pub fn replaceOptionalZ(
         if (std.mem.eql(u8, existing, raw)) return;
         allocator.free(existing);
     }
-    slot.* = try allocator.dupeZ(u8, raw);
+    slot.* = try allocator.dupeSentinel(u8, raw, 0);
 }
 
 pub fn refreshBackgroundTaskMetadata(task: *BackgroundTask, allocator: std.mem.Allocator, body_raw: []const u8) !void {
@@ -254,7 +254,7 @@ pub fn noteBackgroundTaskEvent(self: anytype, allocator: std.mem.Allocator, auth
     }
 
     var task: BackgroundTask = .{
-        .command = try allocator.dupeZ(u8, command),
+        .command = try allocator.dupeSentinel(u8, command, 0),
         .status = status,
         .started_at_ms = unixTimestampMs(),
         .updated_at_ms = unixTimestampMs(),

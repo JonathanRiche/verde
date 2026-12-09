@@ -931,7 +931,7 @@ fn applySessionOptions(allocator: std.mem.Allocator, model: *provider_types.Mode
         values.deinit(allocator);
     }
     var iterator = options.efforts.iterator();
-    while (iterator.next()) |effort| try values.append(allocator, try allocator.dupeZ(u8, @tagName(effort)));
+    while (iterator.next()) |effort| try values.append(allocator, try allocator.dupeSentinel(u8, @tagName(effort), 0));
     model.grok_effort_values = try values.toOwnedSlice(allocator);
 }
 

@@ -423,9 +423,9 @@ pub const Project = struct {
         terminal_dock.setDefaultFontSize(app_config.DEFAULT_TERMINAL_FONT_SIZE);
         errdefer terminal_dock.deinit(allocator);
         var project: Project = .{
-            .id = try allocator.dupeZ(u8, id),
-            .label = try allocator.dupeZ(u8, label),
-            .path = try allocator.dupeZ(u8, path),
+            .id = try allocator.dupeSentinel(u8, id, 0),
+            .label = try allocator.dupeSentinel(u8, label, 0),
+            .path = try allocator.dupeSentinel(u8, path, 0),
             .herdr_link = null,
             .archived = false,
             .unread_count = unread_count,
@@ -524,7 +524,7 @@ pub const Project = struct {
 
         var thread = try ChatThread.init(allocator, "Companion");
         errdefer thread.deinit(allocator);
-        const local_id = try allocator.dupeZ(u8, thread.local_thread_id);
+        const local_id = try allocator.dupeSentinel(u8, thread.local_thread_id, 0);
         errdefer allocator.free(local_id);
         try self.threads.append(allocator, thread);
         const appended = &self.threads.items[self.threads.items.len - 1];
@@ -1015,16 +1015,16 @@ fn copyChatSessionSettings(allocator: std.mem.Allocator, dest: *ChatThread, src:
     dest.reasoning_effort = src.reasoning_effort;
     if (dest.model_ref) |existing| allocator.free(existing);
     dest.model_ref = null;
-    dest.model_ref = if (src.model_ref) |model| try allocator.dupeZ(u8, model) else null;
+    dest.model_ref = if (src.model_ref) |model| try allocator.dupeSentinel(u8, model, 0) else null;
     if (dest.opencode_reasoning_variant) |existing| allocator.free(existing);
     dest.opencode_reasoning_variant = null;
     dest.opencode_reasoning_variant = if (src.opencode_reasoning_variant) |variant|
-        try allocator.dupeZ(u8, variant)
+        try allocator.dupeSentinel(u8, variant, 0)
     else
         null;
     if (dest.cwd) |existing| allocator.free(existing);
     dest.cwd = null;
-    dest.cwd = if (src.cwd) |cwd| try allocator.dupeZ(u8, cwd) else null;
+    dest.cwd = if (src.cwd) |cwd| try allocator.dupeSentinel(u8, cwd, 0) else null;
 }
 
 fn appendOwnedString(allocator: std.mem.Allocator, list: *std.ArrayList([]u8), value: []const u8) !void {
@@ -1130,7 +1130,7 @@ test "legacy Companion cleanup preserves every non-pristine owner" {
     try companion.setDraftImage(allocator, "/tmp/image.png", "image/png", 1);
     try std.testing.expect(!project.cleanupPristineLegacyCompanion(allocator));
     companion.clearDraftImage(allocator);
-    companion.provider_thread_id = try allocator.dupeZ(u8, "provider-thread");
+    companion.provider_thread_id = try allocator.dupeSentinel(u8, "provider-thread", 0);
     try std.testing.expect(!project.cleanupPristineLegacyCompanion(allocator));
     allocator.free(companion.provider_thread_id.?);
     companion.provider_thread_id = null;

@@ -228,11 +228,7 @@ const TERMINAL_GET_PGRP_IOCTL: ?c_int = switch (builtin.os.tag) {
 };
 const TerminalStream = @TypeOf((@as(*ghostty_vt.Terminal, undefined)).vtStream());
 const TerminalHandler = @TypeOf((@as(*ghostty_vt.Terminal, undefined)).vtHandler());
-// lib_vt does not re-export the clipboard module, so recover the OSC 52
-// write types from the effect signature to keep the pin the single source.
-const ClipboardWriteFn = @typeInfo(@typeInfo(@FieldType(@FieldType(TerminalHandler, "effects"), "clipboard_write")).optional.child).pointer.child;
-const ClipboardWrite = @typeInfo(ClipboardWriteFn).@"fn".params[1].type.?;
-const ClipboardWriteResult = @typeInfo(ClipboardWriteFn).@"fn".return_type.?;
+const ClipboardWrite = ghostty_vt.clipboard.Write;
 const DeviceAttributes = @typeInfo(
     std.meta.Child(std.meta.Child(@TypeOf(TerminalHandler.Effects.readonly.device_attributes))),
 ).@"fn".return_type.?;
@@ -4479,28 +4475,29 @@ const UnixSession = struct {
         }
     }
 
-    fn streamWritePty(handler: *TerminalHandler, data: [:0]const u8) void {
+    fn streamWritePty(handler: *TerminalHandler, data: []const u8) void {
         const session: *UnixSession = @fieldParentPtr("terminal", handler.terminal);
         if (session.suppress_pty_responses) return;
-        _ = session.writeRawInput(std.mem.sliceTo(data, 0)) catch |err| {
+        _ = session.writeRawInput(data) catch |err| {
             log.warn("failed to write terminal response to PTY: {s}", .{@errorName(err)});
         };
     }
 
-    fn streamClipboard(handler: *TerminalHandler, write: ClipboardWrite) ClipboardWriteResult {
+    fn streamClipboard(handler: *TerminalHandler, write: ClipboardWrite) void {
         // Contents arrive already base64-decoded and borrowed; read requests
         // are filtered upstream. An empty contents slice clears the clipboard.
         const allocator = handler.terminal.gpa();
         const text: []const u8 = for (write.contents) |content| {
             if (std.mem.startsWith(u8, content.mime, "text/")) break content.data;
         } else if (write.contents.len > 0) write.contents[0].data else "";
-        const text_z = allocator.dupeZ(u8, text) catch return .io_error;
+        const text_z = allocator.dupeSentinel(u8, text, 0) catch |err| {
+            log.warn("failed to copy OSC 52 clipboard text: {s}", .{@errorName(err)});
+            return;
+        };
         defer allocator.free(text_z);
         host.setClipboardText(text_z) catch |err| {
             log.warn("failed to set OSC 52 clipboard text: {s}", .{@errorName(err)});
-            return .io_error;
         };
-        return .success;
     }
 
     fn streamDeviceAttributes(_: *TerminalHandler) DeviceAttributes {
@@ -4719,7 +4716,7 @@ const UnixSession = struct {
 
     fn spawnCommand(allocator: std.mem.Allocator, options: SessionCreateOptions) !SpawnResult {
         if (!LOCAL_PTY_SUPPORTED) return error.UnsupportedPlatform;
-        const cwd_z = try allocator.dupeZ(u8, options.cwd);
+        const cwd_z = try allocator.dupeSentinel(u8, options.cwd, 0);
         defer allocator.free(cwd_z);
         const command = try commandForProfile(allocator, options.profile);
         defer freeCommand(allocator, command);
@@ -4759,23 +4756,23 @@ const UnixSession = struct {
         mcp_token: ?[:0]const u8 = null,
 
         fn init(allocator: std.mem.Allocator, options: SessionCreateOptions) !LocalIdentityEnv {
-            const project_id = try allocator.dupeZ(u8, options.project_id);
+            const project_id = try allocator.dupeSentinel(u8, options.project_id, 0);
             errdefer allocator.free(project_id);
-            const project_path = try allocator.dupeZ(u8, options.project_path);
+            const project_path = try allocator.dupeSentinel(u8, options.project_path, 0);
             errdefer allocator.free(project_path);
             const dock_id_text = try std.fmt.allocPrint(allocator, "{d}", .{options.dock_id});
             defer allocator.free(dock_id_text);
-            const dock_id = try allocator.dupeZ(u8, dock_id_text);
+            const dock_id = try allocator.dupeSentinel(u8, dock_id_text, 0);
             errdefer allocator.free(dock_id);
             const pane_id_text = try std.fmt.allocPrint(allocator, "{d}", .{options.pane_id});
             defer allocator.free(pane_id_text);
-            const pane_id = try allocator.dupeZ(u8, pane_id_text);
+            const pane_id = try allocator.dupeSentinel(u8, pane_id_text, 0);
             errdefer allocator.free(pane_id);
             // Running executable path so provider hooks call this exact binary.
             const cli_path = blk: {
-                const p = selfExePathAlloc(allocator) catch break :blk try allocator.dupeZ(u8, "verde");
+                const p = selfExePathAlloc(allocator) catch break :blk try allocator.dupeSentinel(u8, "verde", 0);
                 defer allocator.free(p);
-                break :blk try allocator.dupeZ(u8, p);
+                break :blk try allocator.dupeSentinel(u8, p, 0);
             };
             errdefer allocator.free(cli_path);
             const mcp_token = if (options.pref_path) |pref_path|
@@ -4785,7 +4782,7 @@ const UnixSession = struct {
             errdefer if (mcp_token) |value| allocator.free(value);
             var session_id: ?[:0]u8 = null;
             if (options.session_id) |id| {
-                session_id = try allocator.dupeZ(u8, id);
+                session_id = try allocator.dupeSentinel(u8, id, 0);
             }
             errdefer if (session_id) |value| allocator.free(value);
             var live_socket: ?[:0]u8 = null;
@@ -4793,11 +4790,11 @@ const UnixSession = struct {
             if (options.pref_path) |pref_path| {
                 const live_path = try std.fs.path.join(allocator, &.{ pref_path, daemon_client.LIVE_SOCKET_NAME });
                 defer allocator.free(live_path);
-                live_socket = try allocator.dupeZ(u8, live_path);
+                live_socket = try allocator.dupeSentinel(u8, live_path, 0);
                 errdefer if (live_socket) |value| allocator.free(value);
                 const sessionizer_path = try daemon_client.socketPath(allocator, pref_path);
                 defer allocator.free(sessionizer_path);
-                sessionizer_socket = try allocator.dupeZ(u8, sessionizer_path);
+                sessionizer_socket = try allocator.dupeSentinel(u8, sessionizer_path, 0);
             }
             return .{
                 .session_id = session_id,
@@ -5966,7 +5963,7 @@ fn dupeCommand(allocator: std.mem.Allocator, args: []const []const u8) ![][:0]u8
         allocator.free(command);
     }
     for (args, 0..) |arg, index| {
-        command[index] = try allocator.dupeZ(u8, arg);
+        command[index] = try allocator.dupeSentinel(u8, arg, 0);
         initialized += 1;
     }
     return command;
@@ -6415,6 +6412,7 @@ test "Claude background shell footer follows live screen and clears after comple
 /// Comptime replacement for the `**` string repetition removed in Zig 0.17.
 fn repeatString(comptime s: []const u8, comptime n: usize) *const [s.len * n:0]u8 {
     const repeated = comptime blk: {
+        @setEvalBranchQuota(1000 + 2 * n);
         var buf: [s.len * n:0]u8 = undefined;
         for (0..n) |i| @memcpy(buf[i * s.len ..][0..s.len], s);
         break :blk buf;

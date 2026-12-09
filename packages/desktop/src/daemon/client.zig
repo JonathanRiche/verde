@@ -1127,13 +1127,13 @@ pub fn daemonStdioAlloc(allocator: std.mem.Allocator, pref_path: []const u8) Dae
         return .{ .log_path = null };
     };
     defer allocator.free(path);
-    return .{ .log_path = allocator.dupeZ(u8, path) catch null };
+    return .{ .log_path = allocator.dupeSentinel(u8, path, 0) catch null };
 }
 
 /// fork + setsid + exec `daemon_exe __session-daemon` with `DaemonStdio`.
 pub fn spawnPosixDaemon(allocator: std.mem.Allocator, pref_path: []const u8, daemon_exe: []const u8) !void {
     comptime std.debug.assert(builtin.os.tag != .windows);
-    const daemon_exe_z = try allocator.dupeZ(u8, daemon_exe);
+    const daemon_exe_z = try allocator.dupeSentinel(u8, daemon_exe, 0);
     defer allocator.free(daemon_exe_z);
     const stdio = daemonStdioAlloc(allocator, pref_path);
     defer if (stdio.log_path) |path| allocator.free(path);
@@ -1298,7 +1298,7 @@ fn resolveDaemonOnPathAlloc(allocator: std.mem.Allocator) ![]u8 {
         if (dir.len == 0) continue;
         const candidate = try std.fs.path.join(allocator, &.{ dir, daemon_name });
         defer allocator.free(candidate);
-        const candidate_z = try allocator.dupeZ(u8, candidate);
+        const candidate_z = try allocator.dupeSentinel(u8, candidate, 0);
         defer allocator.free(candidate_z);
         if (std.c.access(candidate_z.ptr, std.c.X_OK) == 0) return allocator.dupe(u8, candidate);
     }
@@ -1311,7 +1311,7 @@ fn executableExists(path: []const u8) bool {
         std.Io.Dir.accessAbsolute(threaded.io(), path, .{}) catch return false;
         return true;
     }
-    const path_z = std.heap.smp_allocator.dupeZ(u8, path) catch return false;
+    const path_z = std.heap.smp_allocator.dupeSentinel(u8, path, 0) catch return false;
     defer std.heap.smp_allocator.free(path_z);
     return std.c.access(path_z.ptr, std.c.X_OK) == 0;
 }

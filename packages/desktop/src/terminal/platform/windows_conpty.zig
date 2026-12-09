@@ -82,10 +82,10 @@ pub fn commandForOptions(allocator: std.mem.Allocator, args: []const []const u8)
         for (command[0..initialized]) |arg| allocator.free(arg);
         allocator.free(command);
     }
-    command[0] = try allocator.dupeZ(u8, executable);
+    command[0] = try allocator.dupeSentinel(u8, executable, 0);
     initialized += 1;
     for (args[1..], 1..) |arg, index| {
-        command[index] = try allocator.dupeZ(u8, arg);
+        command[index] = try allocator.dupeSentinel(u8, arg, 0);
         initialized += 1;
     }
     return command;
@@ -798,7 +798,7 @@ fn dupeCommand(allocator: std.mem.Allocator, args: []const []const u8) ![][:0]u8
         allocator.free(command);
     }
     for (args, 0..) |arg, index| {
-        command[index] = try allocator.dupeZ(u8, arg);
+        command[index] = try allocator.dupeSentinel(u8, arg, 0);
         initialized += 1;
     }
     return command;

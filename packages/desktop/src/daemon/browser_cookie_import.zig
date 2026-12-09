@@ -313,7 +313,7 @@ fn readFirefoxCookies(arena: std.mem.Allocator, io: std.Io, db_path: []const u8)
 }
 
 fn readFirefoxFrom(arena: std.mem.Allocator, db_path: []const u8) ![]Cookie {
-    const path_z = try arena.dupeZ(u8, db_path);
+    const path_z = try arena.dupeSentinel(u8, db_path, 0);
     const flags = zqlite.OpenFlags.ReadOnly | zqlite.OpenFlags.EXResCode;
     var conn = try zqlite.open(path_z, flags);
     defer conn.close();
@@ -362,7 +362,7 @@ fn readChromiumCookies(
     const copy = try copyDatabase(arena, io, db_path);
     defer copy.cleanup(io);
 
-    const path_z = try arena.dupeZ(u8, copy.db_path);
+    const path_z = try arena.dupeSentinel(u8, copy.db_path, 0);
     const flags = zqlite.OpenFlags.ReadOnly | zqlite.OpenFlags.EXResCode;
     var conn = try zqlite.open(path_z, flags);
     defer conn.close();

@@ -55,7 +55,7 @@ pub fn snapshotRequested() bool {
     if (comptime @import("builtin").os.tag == .windows) return false;
     const path = snapshotPath() orelse return false;
     var request_buffer: [4096 + 16]u8 = undefined;
-    const request = std.fmt.bufPrintZ(&request_buffer, "{s}.request", .{path}) catch return false;
+    const request = std.fmt.bufPrintSentinel(&request_buffer, "{s}.request", .{path}, 0) catch return false;
     return std.c.access(request.ptr, 0) == 0;
 }
 
@@ -319,7 +319,7 @@ pub const Renderer = struct {
     fn maybeSnapshot(self: *Renderer, allocator: std.mem.Allocator, batch: *const palette.RenderBatch, framebuffer_width: f32, framebuffer_height: f32, clear: palette.Color, path: [:0]const u8) void {
         if (comptime @import("builtin").os.tag == .windows) return;
         var request_buffer: [4096 + 16]u8 = undefined;
-        const request = std.fmt.bufPrintZ(&request_buffer, "{s}.request", .{path}) catch return;
+        const request = std.fmt.bufPrintSentinel(&request_buffer, "{s}.request", .{path}, 0) catch return;
         if (std.c.access(request.ptr, 0) != 0) return;
         _ = std.c.unlink(request.ptr);
         const width: u32 = @intFromFloat(@max(framebuffer_width, 1));

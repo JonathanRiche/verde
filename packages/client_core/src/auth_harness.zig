@@ -163,7 +163,8 @@ test "auth denied trust and stale proposal never send secrets" {
     defer f.deinit();
     try f.loaded();
     _ = try f.discovery(true, true);
-    const id = f.host.state.auth.proposal.?.id;
+    // Copy: the proposal id borrows host state that the next event frees.
+    const id = try f.arena.allocator().dupe(u8, f.host.state.auth.proposal.?.id);
     try no(try f.event("trust_decision", .{ .intent_id = "deny", .proposal_id = id, .accept = false }), "http_request");
     try no(try f.event("retry_connection", .{ .intent_id = "retry" }), "http_request");
     const result = f.event("trust_decision", .{ .intent_id = "stale", .proposal_id = id, .accept = true });

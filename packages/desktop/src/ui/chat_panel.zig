@@ -7519,11 +7519,11 @@ test "finished background commands leave the pin stack" {
     defer thread.deinit(allocator);
 
     try thread.background_tasks.append(allocator, .{
-        .command = try allocator.dupeZ(u8, "n=0; while [ $n -lt 6 ]; do sleep 10; n=$((n+1)); done"),
+        .command = try allocator.dupeSentinel(u8, "n=0; while [ $n -lt 6 ]; do sleep 10; n=$((n+1)); done", 0),
         .status = .completed,
     });
     try thread.background_tasks.append(allocator, .{
-        .command = try allocator.dupeZ(u8, "zig build test --release=safe"),
+        .command = try allocator.dupeSentinel(u8, "zig build test --release=safe", 0),
         .status = .running,
     });
 
@@ -7570,12 +7570,12 @@ test "a running task with a pending detached event pins one card" {
     const body = command ++ "\n\nVerde task ID: vbgtest01\nOutput log: /tmp/verde-claude-bg-vbgtest01.log\nPID file: /tmp/verde-claude-bg-vbgtest01.pid";
     try thread.messages.append(allocator, .{
         .role = .user,
-        .author = try allocator.dupeZ(u8, "You"),
-        .body = try allocator.dupeZ(u8, "go"),
+        .author = try allocator.dupeSentinel(u8, "You", 0),
+        .body = try allocator.dupeSentinel(u8, "go", 0),
     });
     try thread.background_tasks.append(allocator, .{
-        .command = try allocator.dupeZ(u8, command),
-        .task_id = try allocator.dupeZ(u8, "vbgtest01"),
+        .command = try allocator.dupeSentinel(u8, command, 0),
+        .task_id = try allocator.dupeSentinel(u8, "vbgtest01", 0),
         .status = .running,
     });
     thread.send_state.status = .pending;
@@ -14576,7 +14576,7 @@ test "companion chat renders one live status and names streamed and completed re
     defer fixture.deinit(allocator);
     const state = fixture.state;
     const project = &state.project_controller.projects.items[0];
-    const home_id = try allocator.dupeZ(u8, companion_roster.HOME_WORKSPACE_ID);
+    const home_id = try allocator.dupeSentinel(u8, companion_roster.HOME_WORKSPACE_ID, 0);
     allocator.free(project.id);
     project.id = home_id;
     state.app_config.companion_enabled = true;

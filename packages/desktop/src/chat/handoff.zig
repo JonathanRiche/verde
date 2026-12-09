@@ -158,7 +158,7 @@ pub fn buildAlloc(allocator: std.mem.Allocator, input: PackageInput) ![:0]u8 {
         \\- Ask the user when authority is missing; do not infer approval from this handoff.
     );
 
-    return try allocator.dupeZ(u8, output.items);
+    return try allocator.dupeSentinel(u8, output.items, 0);
 }
 
 fn appendMessages(output: *std.ArrayList(u8), allocator: std.mem.Allocator, messages: []const MessageView, mode: ContextMode) !void {

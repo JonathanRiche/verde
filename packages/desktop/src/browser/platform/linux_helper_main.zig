@@ -246,7 +246,7 @@ fn applyCommand(allocator: std.mem.Allocator, browser: *RawBrowser, command: ipc
             _ = verde_browser_linux_set_device_scale(browser, command.scale);
             _ = verde_browser_linux_set_bounds(browser, command.screen_x, command.screen_y, @intCast(width), @intCast(height));
             if (command.payload) |payload| {
-                const owned = try allocator.dupeZ(u8, payload);
+                const owned = try allocator.dupeSentinel(u8, payload, 0);
                 defer allocator.free(owned);
                 _ = verde_browser_linux_show(browser, @intCast(width), @intCast(height), owned);
             } else {
@@ -276,7 +276,7 @@ fn applyCommand(allocator: std.mem.Allocator, browser: *RawBrowser, command: ipc
         },
         .navigate => {
             const payload = command.payload orelse return true;
-            const owned = try allocator.dupeZ(u8, payload);
+            const owned = try allocator.dupeSentinel(u8, payload, 0);
             defer allocator.free(owned);
             _ = verde_browser_linux_set_device_scale(browser, command.scale);
             _ = verde_browser_linux_set_bounds(
@@ -290,13 +290,13 @@ fn applyCommand(allocator: std.mem.Allocator, browser: *RawBrowser, command: ipc
         },
         .eval => {
             const payload = command.payload orelse return true;
-            const owned = try allocator.dupeZ(u8, payload);
+            const owned = try allocator.dupeSentinel(u8, payload, 0);
             defer allocator.free(owned);
             _ = verde_browser_linux_eval(browser, owned);
         },
         .post_json => {
             const payload = command.payload orelse return true;
-            const owned = try allocator.dupeZ(u8, payload);
+            const owned = try allocator.dupeSentinel(u8, payload, 0);
             defer allocator.free(owned);
             _ = verde_browser_linux_post_json(browser, owned);
         },
@@ -336,7 +336,7 @@ fn applyCommand(allocator: std.mem.Allocator, browser: *RawBrowser, command: ipc
         ),
         .text_input => {
             const payload = command.payload orelse return true;
-            const owned = try allocator.dupeZ(u8, payload);
+            const owned = try allocator.dupeSentinel(u8, payload, 0);
             defer allocator.free(owned);
             _ = verde_browser_linux_text_input(browser, owned, encodeModifierMask(command));
         },
@@ -455,13 +455,13 @@ fn importCookies(allocator: std.mem.Allocator, browser: *RawBrowser, payload: []
         const http_only = jsonBool(obj.get("http_only"));
         const same_site: i64 = jsonInt(obj.get("same_site")) orelse -1;
 
-        const host_z = allocator.dupeZ(u8, host) catch continue;
+        const host_z = allocator.dupeSentinel(u8, host, 0) catch continue;
         defer allocator.free(host_z);
-        const name_z = allocator.dupeZ(u8, name) catch continue;
+        const name_z = allocator.dupeSentinel(u8, name, 0) catch continue;
         defer allocator.free(name_z);
-        const value_z = allocator.dupeZ(u8, value) catch continue;
+        const value_z = allocator.dupeSentinel(u8, value, 0) catch continue;
         defer allocator.free(value_z);
-        const path_z = allocator.dupeZ(u8, path) catch continue;
+        const path_z = allocator.dupeSentinel(u8, path, 0) catch continue;
         defer allocator.free(path_z);
 
         const rc = verde_browser_linux_add_cookie(

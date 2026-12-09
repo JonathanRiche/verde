@@ -2290,7 +2290,7 @@ fn resolveConfiguredExecutableCanonicalAlloc(allocator: std.mem.Allocator, confi
 fn readLinuxProcExe(pid: u32, buffer: *[std.Io.Dir.max_path_bytes]u8) ?[]const u8 {
     if (builtin.os.tag != .linux or pid == 0) return null;
     var link_path_buf: [64]u8 = undefined;
-    const link_path = std.fmt.bufPrintZ(&link_path_buf, "/proc/{d}/exe", .{pid}) catch return null;
+    const link_path = std.fmt.bufPrintSentinel(&link_path_buf, "/proc/{d}/exe", .{pid}, 0) catch return null;
     const len = std.c.readlink(link_path.ptr, buffer.ptr, buffer.len);
     if (len <= 0) return null;
     return buffer[0..@intCast(len)];

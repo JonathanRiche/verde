@@ -730,7 +730,7 @@ fn appendReasoningModel(
         allocator.free(values);
     }
     for (reasoning_values, 0..) |value, index| {
-        values[index] = try allocator.dupeZ(u8, value);
+        values[index] = try allocator.dupeSentinel(u8, value, 0);
         initialized_len += 1;
     }
 

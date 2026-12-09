@@ -1376,7 +1376,7 @@ test "push scope migration preserves legacy credentials retries and masks while 
     try conn.execNoArgs("pragma foreign_keys=on");
     const legacy_sql = try std.mem.replaceOwned(u8, a, ACCESS_SCHEMA, "scopes <= 2047", "scopes <= 255");
     defer a.free(legacy_sql);
-    const legacy_z = try a.dupeZ(u8, legacy_sql);
+    const legacy_z = try a.dupeSentinel(u8, legacy_sql, 0);
     defer a.free(legacy_z);
     try conn.execNoArgs(legacy_z);
     var grant = try createPairingGrant(std.testing.io, conn, .{ .access_protocol_version = access.ACCESS_PROTOCOL_VERSION, .ttl_seconds = 60, .scopes = &.{"runtime:read"} }, 1000);
@@ -1424,7 +1424,7 @@ test "preset column migration keeps legacy masks and new defaults persist caps" 
     defer conn.close();
     const old = try std.mem.replaceOwned(u8, a, ACCESS_SCHEMA, "    preset text,\n    max_access_mode text,\n", "");
     defer a.free(old);
-    const old_z = try a.dupeZ(u8, old);
+    const old_z = try a.dupeSentinel(u8, old, 0);
     defer a.free(old_z);
     try conn.execNoArgs(old_z);
     try conn.exec("insert into runtime_pairing_grants (grant_id, verifier, scopes, created_at_ms, expires_at_ms) values (?1, ?2, 255, 1000, 60000)", .{ &@as([32]u8, @splat('a')), zqlite.blob(&(@as([32]u8, @splat(1)))) });

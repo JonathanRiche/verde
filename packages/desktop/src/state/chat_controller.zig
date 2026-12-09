@@ -136,7 +136,7 @@ pub const InitialSendSnapshot = struct {
             .message_count = thread.messages.items.len,
             .committed = thread.committed,
             .last_activity_at = thread.last_activity_at,
-            .title = if (thread.committed) null else try allocator.dupeZ(u8, thread.title),
+            .title = if (thread.committed) null else try allocator.dupeSentinel(u8, thread.title, 0),
         };
     }
 
@@ -551,7 +551,7 @@ pub fn titleGenerationWorker(request: *TitleGenerationRequest) void {
         finishTitleGenerationFailure(request.state, "The model returned an empty title.");
         return;
     };
-    const title = page_alloc.dupeZ(u8, title_text) catch |err| {
+    const title = page_alloc.dupeSentinel(u8, title_text, 0) catch |err| {
         finishTitleGenerationFailure(request.state, @errorName(err));
         return;
     };
@@ -939,7 +939,7 @@ test "real addressed control seams roll back missing daemon prerequisites" {
                 send_state.mutex.lock();
                 send_state.started_at_ms += 1;
                 if (thread.provider_thread_id) |old| self.allocator.free(old);
-                thread.provider_thread_id = self.allocator.dupeZ(u8, "replacement-provider") catch null;
+                thread.provider_thread_id = self.allocator.dupeSentinel(u8, "replacement-provider", 0) catch null;
                 send_state.stop_requested = true;
                 send_state.stop_signal_sent = false;
                 send_state.mutex.unlock();
@@ -1081,7 +1081,7 @@ test "real addressed control seams roll back missing daemon prerequisites" {
     thread.send_state.daemon_owned = false;
     thread.send_state.stop_signal_sent = false;
     thread.send_state.stop_requested = true;
-    thread.provider_thread_id = try allocator.dupeZ(u8, "provider-thread");
+    thread.provider_thread_id = try allocator.dupeSentinel(u8, "provider-thread", 0);
     issuePendingThreadStop(&fake, 0, "/tmp", &thread);
     try std.testing.expect(!thread.send_state.stop_requested);
     try std.testing.expect(!thread.send_state.stop_signal_sent);
@@ -1233,8 +1233,8 @@ test "failed dispatch restores retryable draft; async acceptance arms one addres
         ) !void {
             try thread.messages.append(self.allocator, .{
                 .role = role,
-                .author = try self.allocator.dupeZ(u8, author),
-                .body = try self.allocator.dupeZ(u8, body),
+                .author = try self.allocator.dupeSentinel(u8, author, 0),
+                .body = try self.allocator.dupeSentinel(u8, body, 0),
                 .extra_images = try self.allocator.alloc(ChatImageAttachment, 0),
             });
             thread.touch();
@@ -1468,8 +1468,8 @@ test "acceptance keeps the optimistic clear, retains message id, and restores re
     try thread.setDraftImage(allocator, "/tmp/submitted.png", "image/png", 17);
     try thread.messages.append(allocator, .{
         .role = .user,
-        .author = try allocator.dupeZ(u8, "You"),
-        .body = try allocator.dupeZ(u8, "submitted prompt"),
+        .author = try allocator.dupeSentinel(u8, "You", 0),
+        .body = try allocator.dupeSentinel(u8, "submitted prompt", 0),
         .extra_images = try allocator.alloc(ChatImageAttachment, 0),
     });
     const accepted = try makeDispatch(project_id, thread.local_thread_id, "submitted prompt", .accepted);
@@ -1498,8 +1498,8 @@ test "acceptance keeps the optimistic clear, retains message id, and restores re
     try thread.setDraftImage(allocator, "/tmp/retry.png", "image/png", 23);
     try thread.messages.append(allocator, .{
         .role = .user,
-        .author = try allocator.dupeZ(u8, "You"),
-        .body = try allocator.dupeZ(u8, "second prompt"),
+        .author = try allocator.dupeSentinel(u8, "You", 0),
+        .body = try allocator.dupeSentinel(u8, "second prompt", 0),
         .extra_images = try allocator.alloc(ChatImageAttachment, 0),
     });
     const rejected = try makeDispatch(project_id, thread.local_thread_id, "second prompt", .rejected);
@@ -1537,8 +1537,8 @@ test "acceptance keeps the optimistic clear, retains message id, and restores re
     }));
     try remote_thread.messages.append(allocator, .{
         .role = .user,
-        .author = try allocator.dupeZ(u8, "You"),
-        .body = try allocator.dupeZ(u8, "maybe accepted"),
+        .author = try allocator.dupeSentinel(u8, "You", 0),
+        .body = try allocator.dupeSentinel(u8, "maybe accepted", 0),
         .extra_images = try allocator.alloc(ChatImageAttachment, 0),
     });
     const ambiguous = try makeDispatch(remote_project.id, remote_thread.local_thread_id, "maybe accepted", .ambiguous);
@@ -4397,7 +4397,7 @@ test "launch reconciliation reattaches a live daemon turn once" {
     var thread = try ChatThread.init(allocator, "restored live turn");
     defer thread.deinit(allocator);
     allocator.free(thread.local_thread_id);
-    thread.local_thread_id = try allocator.dupeZ(u8, "thread-restored");
+    thread.local_thread_id = try allocator.dupeSentinel(u8, "thread-restored", 0);
     thread.provider = .cursor;
     const AttachState = struct {
         chat_controller: State = .{},
@@ -4770,7 +4770,7 @@ pub fn pollThreadTitleGeneration(self: anytype, project: *Project, thread: *Chat
     if (result) |generated_title| {
         defer std.heap.page_allocator.free(generated_title);
         if (!discard_result) {
-            const owned = self.allocator.dupeZ(u8, generated_title) catch |err| {
+            const owned = self.allocator.dupeSentinel(u8, generated_title, 0) catch |err| {
                 log.warn("failed to retain generated chat title: {s}", .{@errorName(err)});
                 return true;
             };
@@ -5095,7 +5095,7 @@ pub fn applySlashCommandResult(
         if (result.thread_id) |provider_thread_id| {
             const changed = thread.provider_thread_id == null or !std.mem.eql(u8, thread.provider_thread_id.?, provider_thread_id);
             if (changed) {
-                const owned = self.allocator.dupeZ(u8, provider_thread_id) catch |err| blk: {
+                const owned = self.allocator.dupeSentinel(u8, provider_thread_id, 0) catch |err| blk: {
                     log.warn("failed to persist slash command thread id: {s}", .{@errorName(err)});
                     break :blk null;
                 };
@@ -5501,7 +5501,7 @@ pub fn backgroundTaskCompletionBodyAlloc(allocator: std.mem.Allocator, task: *co
     if (task.provider) |value| try writer.writer.print("\nProvider: {s}", .{@tagName(value)});
     const owned = try writer.toOwnedSlice();
     defer allocator.free(owned);
-    return try allocator.dupeZ(u8, owned);
+    return try allocator.dupeSentinel(u8, owned, 0);
 }
 
 fn syncThreadBackgroundTasksFromPendingEvents(self: anytype, thread: *ChatThread) bool {
@@ -6228,9 +6228,9 @@ pub fn applyDaemonChatTurnTailValue(self: anytype, thread: *ChatThread, root: st
             if (!threadHasMessageId(thread, user_message_id)) {
                 // Agent-sent prompts carry their sender; only human prompts read "You".
                 const author = jsonValueString(result.object.get("user_author") orelse .null) orelse "You";
-                const owned_author = try self.allocator.dupeZ(u8, author);
+                const owned_author = try self.allocator.dupeSentinel(u8, author, 0);
                 errdefer self.allocator.free(owned_author);
-                const owned_body = try self.allocator.dupeZ(u8, user_prompt);
+                const owned_body = try self.allocator.dupeSentinel(u8, user_prompt, 0);
                 errdefer self.allocator.free(owned_body);
                 const owned_extra = try self.allocator.alloc(ChatImageAttachment, 0);
                 errdefer self.allocator.free(owned_extra);
@@ -6270,7 +6270,7 @@ pub fn applyDaemonChatTurnTailValue(self: anytype, thread: *ChatThread, root: st
         if (!std.mem.eql(u8, thread.title, generated_title) and
             canApplyDaemonGeneratedTitle(thread.title, expected_title, previous_title))
         {
-            const owned_title = try self.allocator.dupeZ(u8, generated_title);
+            const owned_title = try self.allocator.dupeSentinel(u8, generated_title, 0);
             self.allocator.free(thread.title);
             thread.title = owned_title;
             thread.committed = true;
@@ -7116,9 +7116,9 @@ fn appendStoreMessageToThread(
 
     const image = if (image_count > 0) try storeMessageImage(allocator, object, 0) else null;
     errdefer if (image) |owned| owned.deinit(allocator);
-    const owned_author = try allocator.dupeZ(u8, author);
+    const owned_author = try allocator.dupeSentinel(u8, author, 0);
     errdefer allocator.free(owned_author);
-    const owned_body = try allocator.dupeZ(u8, body);
+    const owned_body = try allocator.dupeSentinel(u8, body, 0);
     errdefer allocator.free(owned_body);
     const tool_call_id = if (jsonValueString(object.get("tool_call_id") orelse .null)) |value|
         try allocator.dupe(u8, value)
@@ -7906,13 +7906,13 @@ test "M4-P5 amendment: incomplete adoption retries to a single identity set" {
     defer thread.deinit(allocator);
     try thread.messages.append(allocator, .{
         .role = .user,
-        .author = try allocator.dupeZ(u8, "You"),
-        .body = try allocator.dupeZ(u8, "hello m4p5"),
+        .author = try allocator.dupeSentinel(u8, "You", 0),
+        .body = try allocator.dupeSentinel(u8, "hello m4p5", 0),
     });
     try thread.messages.append(allocator, .{
         .role = .assistant,
-        .author = try allocator.dupeZ(u8, "Assistant"),
-        .body = try allocator.dupeZ(u8, "still streaming"),
+        .author = try allocator.dupeSentinel(u8, "Assistant", 0),
+        .body = try allocator.dupeSentinel(u8, "still streaming", 0),
     });
 
     var store_parsed = try std.json.parseFromSlice(
@@ -7941,7 +7941,7 @@ test "M4-P5 amendment: incomplete adoption retries to a single identity set" {
     // The projection converges on the durable body; the retry completes and
     // adopts the remaining identity.
     allocator.free(thread.messages.items[1].body);
-    thread.messages.items[1].body = try allocator.dupeZ(u8, "stub-ok");
+    thread.messages.items[1].body = try allocator.dupeSentinel(u8, "stub-ok", 0);
     try std.testing.expectEqual(
         AdoptionOutcome.complete,
         adoptTranscriptIdentitiesFromStoreMessages(&state, &thread, store_rows),
@@ -7986,13 +7986,13 @@ test "terminal adoption hydrates the committed suffix of a bounded transcript" {
     thread.persisted_message_offset = 10;
     try thread.messages.append(allocator, .{
         .role = .user,
-        .author = try allocator.dupeZ(u8, "You"),
-        .body = try allocator.dupeZ(u8, "profile it"),
+        .author = try allocator.dupeSentinel(u8, "You", 0),
+        .body = try allocator.dupeSentinel(u8, "profile it", 0),
     });
     try thread.messages.append(allocator, .{
         .role = .assistant,
-        .author = try allocator.dupeZ(u8, "Codex"),
-        .body = try allocator.dupeZ(u8, "Still checking."),
+        .author = try allocator.dupeSentinel(u8, "Codex", 0),
+        .body = try allocator.dupeSentinel(u8, "Still checking.", 0),
     });
 
     var store_parsed = try std.json.parseFromSlice(
@@ -8037,7 +8037,7 @@ test "quiet assistant markers are dropped on turn completion without dropping tr
         allocator: std.mem.Allocator,
         dirty: bool = false,
         pub fn dupeZ(self: *@This(), value: []const u8) ![:0]u8 {
-            return self.allocator.dupeZ(u8, value);
+            return self.allocator.dupeSentinel(u8, value, 0);
         }
         pub fn markDirty(self: *@This()) void {
             self.dirty = true;
@@ -8054,8 +8054,8 @@ test "quiet assistant markers are dropped on turn completion without dropping tr
         ) !void {
             try thread.messages.append(self.allocator, .{
                 .role = role,
-                .author = try self.allocator.dupeZ(u8, author),
-                .body = try self.allocator.dupeZ(u8, body),
+                .author = try self.allocator.dupeSentinel(u8, author, 0),
+                .body = try self.allocator.dupeSentinel(u8, body, 0),
                 .image = null,
             });
         }
@@ -8076,15 +8076,15 @@ test "quiet assistant markers are dropped on turn completion without dropping tr
     defer events.deinit(allocator);
     try events.append(allocator, .{
         .role = .assistant,
-        .author = try allocator.dupeZ(u8, "Codex"),
-        .body = try allocator.dupeZ(u8, "  <no_reply /> \n"),
+        .author = try allocator.dupeSentinel(u8, "Codex", 0),
+        .body = try allocator.dupeSentinel(u8, "  <no_reply /> \n", 0),
     });
     defer allocator.free(events.items[0].author);
     defer allocator.free(events.items[0].body);
     try events.append(allocator, .{
         .role = .assistant,
-        .author = try allocator.dupeZ(u8, "Antigravity"),
-        .body = try allocator.dupeZ(u8, "Got it.\n\n<no_reply/>"),
+        .author = try allocator.dupeSentinel(u8, "Antigravity", 0),
+        .body = try allocator.dupeSentinel(u8, "Got it.\n\n<no_reply/>", 0),
     });
     defer allocator.free(events.items[1].author);
     defer allocator.free(events.items[1].body);
@@ -8099,8 +8099,8 @@ test "adoption refresh veto count survives clear/re-mint and stays terminal" {
     defer thread.deinit(allocator);
     try thread.messages.append(allocator, .{
         .role = .user,
-        .author = try allocator.dupeZ(u8, "You"),
-        .body = try allocator.dupeZ(u8, "veto body"),
+        .author = try allocator.dupeSentinel(u8, "You", 0),
+        .body = try allocator.dupeSentinel(u8, "veto body", 0),
     });
 
     // The marker's workspace is absent from every refresh snapshot, so each
@@ -8357,7 +8357,7 @@ pub fn capturePendingProviderThreadId(self: anytype, thread: *ChatThread) void {
     if (!send_state.mutex.tryLock()) return;
     const daemon_owned = send_state.daemon_owned;
     const thread_id = if (send_state.status == .pending and send_state.provisional_provider_thread_id != null)
-        self.allocator.dupeZ(u8, send_state.provisional_provider_thread_id.?) catch null
+        self.allocator.dupeSentinel(u8, send_state.provisional_provider_thread_id.?, 0) catch null
     else
         null;
     send_state.mutex.unlock();
@@ -9594,7 +9594,7 @@ pub fn applySendSuccess(
     if (thread.provider_thread_id) |thread_id| {
         self.allocator.free(thread_id);
     }
-    thread.provider_thread_id = try self.allocator.dupeZ(u8, result.provider_thread_id);
+    thread.provider_thread_id = try self.allocator.dupeSentinel(u8, result.provider_thread_id, 0);
     if (!append_reply_text) {
         thread.touch();
         if (persist_projection) self.markDirty();

@@ -916,7 +916,7 @@ fn copyAddressSelection(state: *app_state.AppState) void {
     const sel = addressSelectionRange(state, address) orelse return;
     const slice = address[sel.start..sel.end];
     if (slice.len == 0) return;
-    const z = state.allocator.dupeZ(u8, slice) catch return;
+    const z = state.allocator.dupeSentinel(u8, slice, 0) catch return;
     defer state.allocator.free(z);
     host.setClipboardText(z) catch |err| {
         app_state.log.warn("failed to copy URL bar selection: {s}", .{@errorName(err)});
@@ -925,7 +925,7 @@ fn copyAddressSelection(state: *app_state.AppState) void {
 
 fn copyCurrentUrl(state: *app_state.AppState) void {
     const url = state.browserState().current_url orelse return;
-    const value = state.allocator.dupeZ(u8, url) catch return;
+    const value = state.allocator.dupeSentinel(u8, url, 0) catch return;
     defer state.allocator.free(value);
     host.setClipboardText(value) catch |err| {
         app_state.log.warn("failed to copy current browser URL: {s}", .{@errorName(err)});

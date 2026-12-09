@@ -297,9 +297,9 @@ fn addDesktopCommand(
     appendStringOption(b, &argv, "webview2-loader-lib", options.webview2_loader_lib);
     appendStringOption(b, &argv, "webview2-loader-dll", options.webview2_loader_dll);
     appendTestFilters(b, &argv, options.test_filters);
-    appendInstallArgs(b, &argv);
 
     const cmd = b.addSystemCommand(argv.items);
+    addInstallArgs(cmd);
     cmd.setCwd(b.path("packages/desktop"));
 
     if (options.forward_runtime_args) {
@@ -352,9 +352,9 @@ fn addDaemonCommand(
     appendStringOption(b, &argv, "fff-import-lib", fff.fff_import_lib);
     appendStringOption(b, &argv, "fff-runtime-lib", fff.fff_runtime_lib);
     appendTestFilters(b, &argv, fff.test_filters);
-    appendInstallArgs(b, &argv);
 
     const cmd = b.addSystemCommand(argv.items);
+    addInstallArgs(cmd);
     cmd.setCwd(b.path("packages/daemon"));
     return cmd;
 }
@@ -379,9 +379,9 @@ fn addServerCommand(
     }
     appendStringOption(b, &argv, "cpu", cpu);
     appendStringOption(b, &argv, "version", version);
-    appendInstallArgs(b, &argv);
 
     const cmd = b.addSystemCommand(argv.items);
+    addInstallArgs(cmd);
     cmd.setCwd(b.path("packages/server"));
     return cmd;
 }
@@ -408,38 +408,19 @@ fn appendBoolOption(
     }
 }
 
-fn appendInstallArgs(b: *std.Build, argv: *std.ArrayList([]const u8)) void {
-    const default_install_prefix = if (b.dest_dir != null)
-        "/usr"
-    else
-        b.root.joinString(b.allocator, "zig-out") catch @panic("OOM");
-    defer if (b.dest_dir == null) b.allocator.free(default_install_prefix);
-
-    const default_install_path = if (b.dest_dir) |dest_dir|
-        b.pathJoin(&.{ dest_dir, default_install_prefix })
-    else
-        default_install_prefix;
-    defer if (b.dest_dir != null) b.allocator.free(default_install_path);
-
-    const default_lib_dir = b.pathJoin(&.{ default_install_path, "lib" });
-    defer b.allocator.free(default_lib_dir);
-
-    const default_exe_dir = b.pathJoin(&.{ default_install_path, "bin" });
-    defer b.allocator.free(default_exe_dir);
-
-    const default_include_dir = b.pathJoin(&.{ default_install_path, "include" });
-    defer b.allocator.free(default_include_dir);
-
-    argv.appendSlice(b.allocator, &.{ "-p", b.install_prefix }) catch @panic("OOM");
-    if (!std.mem.eql(u8, b.lib_dir, default_lib_dir)) {
-        argv.appendSlice(b.allocator, &.{ "--prefix-lib-dir", b.lib_dir }) catch @panic("OOM");
-    }
-    if (!std.mem.eql(u8, b.exe_dir, default_exe_dir)) {
-        argv.appendSlice(b.allocator, &.{ "--prefix-exe-dir", b.exe_dir }) catch @panic("OOM");
-    }
-    if (!std.mem.eql(u8, b.h_dir, default_include_dir)) {
-        argv.appendSlice(b.allocator, &.{ "--prefix-include-dir", b.h_dir }) catch @panic("OOM");
-    }
+/// Forwards this build's install layout to a nested `zig build`. Zig 0.17
+/// resolves install paths only at make time, so pass the deployed (pre-DESTDIR)
+/// paths; the child inherits DESTDIR and re-applies it exactly as this build would.
+fn addInstallArgs(cmd: *std.Build.Step.Run) void {
+    const absolute: std.Build.Step.Run.PathArgOptions = .{ .make_absolute = true };
+    cmd.addArg("-p");
+    cmd.addDirectoryArg2(.{ .relative = .{ .base = .deployed_prefix } }, absolute);
+    cmd.addArg("--prefix-lib-dir");
+    cmd.addDirectoryArg2(.{ .relative = .{ .base = .deployed_lib } }, absolute);
+    cmd.addArg("--prefix-exe-dir");
+    cmd.addDirectoryArg2(.{ .relative = .{ .base = .deployed_bin } }, absolute);
+    cmd.addArg("--prefix-include-dir");
+    cmd.addDirectoryArg2(.{ .relative = .{ .base = .deployed_include } }, absolute);
 }
 
 const BrowserBackendKind = enum {

@@ -102,9 +102,9 @@ const Audit = struct {
             if (isTestSource(entry.basename)) continue;
             const bytes = try dir.readFileAlloc(io, entry.path, self.allocator, .limited(4 * 1024 * 1024));
             defer self.allocator.free(bytes);
-            const source = try self.allocator.dupeZ(u8, bytes);
+            const source = try self.allocator.dupeSentinel(u8, bytes, 0);
             defer self.allocator.free(source);
-            var tree = try Ast.parse(self.allocator, source, .zig);
+            var tree = try Ast.parse(self.allocator, source, .{});
             defer tree.deinit(self.allocator);
             try std.testing.expectEqual(@as(usize, 0), tree.errors.len);
             try self.scanFile(&tree, entry.path, entry.basename);
@@ -116,12 +116,12 @@ const Audit = struct {
         var tests: std.ArrayList([2]Ast.TokenIndex) = .empty;
         defer tests.deinit(self.allocator);
         for (0..tree.nodes.len) |index| {
-            const node: Ast.Node.Index = @enumFromInt(index);
+            const node: Ast.Node.Index = @fromBackingInt(@intCast(index));
             if (tree.nodeTag(node) == .test_decl) try tests.append(self.allocator, .{ tree.firstToken(node), tree.lastToken(node) });
         }
 
         for (0..tree.nodes.len) |index| {
-            const node: Ast.Node.Index = @enumFromInt(index);
+            const node: Ast.Node.Index = @fromBackingInt(@intCast(index));
             if (tree.nodeTag(node) == .string_literal) {
                 if (std.mem.indexOf(u8, tree.getNodeSource(node), "/api/rpc") != null and !inTest(tests.items, tree.firstToken(node)) and !isEndpointFile(basename)) {
                     std.debug.print("\n{s} names /api/rpc; send RPCs through rpc.request\n", .{path});

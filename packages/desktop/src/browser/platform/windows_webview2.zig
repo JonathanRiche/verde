@@ -141,21 +141,21 @@ pub const Controller = struct {
 
     pub fn navigate(self: *Controller, url: []const u8) !void {
         const handle = try self.ensureWebView();
-        const z = try self.allocator.dupeZ(u8, url);
+        const z = try self.allocator.dupeSentinel(u8, url, 0);
         defer self.allocator.free(z);
         if (verde_windows_webview2_navigate(handle, z.ptr) == 0) return error.NavigateFailed;
     }
 
     pub fn eval(self: *Controller, js: []const u8) !void {
         const handle = try self.ensureWebView();
-        const z = try self.allocator.dupeZ(u8, js);
+        const z = try self.allocator.dupeSentinel(u8, js, 0);
         defer self.allocator.free(z);
         if (verde_windows_webview2_eval(handle, z.ptr) == 0) return error.EvalFailed;
     }
 
     pub fn postJson(self: *Controller, json: []const u8) !void {
         const handle = try self.ensureWebView();
-        const z = try self.allocator.dupeZ(u8, json);
+        const z = try self.allocator.dupeSentinel(u8, json, 0);
         defer self.allocator.free(z);
         if (verde_windows_webview2_post_json(handle, z.ptr) == 0) return error.EvalFailed;
     }
@@ -268,7 +268,7 @@ pub const Controller = struct {
         defer self.allocator.free(user_data);
         var threaded = std.Io.Threaded.init_single_threaded;
         try std.Io.Dir.cwd().createDirPath(threaded.io(), user_data);
-        const user_data_z = try self.allocator.dupeZ(u8, user_data);
+        const user_data_z = try self.allocator.dupeSentinel(u8, user_data, 0);
         defer self.allocator.free(user_data_z);
         const handle = verde_windows_webview2_create(host_window, user_data_z.ptr) orelse return error.BrowserUnavailable;
         self.handle = handle;

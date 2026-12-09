@@ -67,8 +67,10 @@ const Fixture = struct {
         };
         return n;
     }
+    /// Copies the call into the fixture arena: its slices borrow host state
+    /// that later transactions free, and tests hold calls across events.
     fn find(f: *Fixture, method: []const u8) !rpc.Call {
-        for (f.host.state.rpc.calls) |call| if (h.eq(call.method, method)) return call;
+        for (f.host.state.rpc.calls) |call| if (h.eq(call.method, method)) return @import("state_clone.zig").clone(rpc.Call, f.a(), call);
         return error.MissingRequest;
     }
     fn params(f: *Fixture, method: []const u8) !V {

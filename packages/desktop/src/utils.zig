@@ -1076,7 +1076,7 @@ fn executableTargetBasenameAlloc(allocator: std.mem.Allocator, resolved_path: []
         else => false,
     };
     if (use_realpath) {
-        const path_z = try allocator.dupeZ(u8, resolved_path);
+        const path_z = try allocator.dupeSentinel(u8, resolved_path, 0);
         defer allocator.free(path_z);
         var resolved_buf: [std.posix.PATH_MAX]u8 = undefined;
         if (std.c.realpath(path_z.ptr, resolved_buf[0..].ptr)) |p| {

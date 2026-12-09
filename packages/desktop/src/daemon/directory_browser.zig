@@ -77,7 +77,7 @@ pub fn openRoot(io: std.Io, path: []const u8) !std.Io.Dir {
 fn openBeneath(allocator: std.mem.Allocator, io: std.Io, root: std.Io.Dir, relative: []const u8) (std.mem.Allocator.Error || error{ FileNotFound, NotDir, PathOutsideRoots })!std.Io.Dir {
     if (builtin.os.tag == .linux) {
         const linux = std.os.linux;
-        const path_z = try allocator.dupeZ(u8, relative);
+        const path_z = try allocator.dupeSentinel(u8, relative, 0);
         defer allocator.free(path_z);
         const How = extern struct { flags: u64, mode: u64 = 0, resolve: u64 = 0x08 | 0x02 };
         const flags: linux.O = .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NONBLOCK = true, .NOCTTY = true, .DIRECTORY = true };

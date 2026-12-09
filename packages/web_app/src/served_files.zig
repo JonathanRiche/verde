@@ -96,7 +96,7 @@ fn openRoot(io: std.Io, path: []const u8) ConfineError!std.Io.Dir {
 fn openBeneath(allocator: std.mem.Allocator, io: std.Io, root: std.Io.Dir, relative: []const u8) ConfineError!std.Io.File {
     if (builtin.os.tag == .linux) {
         const linux = std.os.linux;
-        const path_z = try allocator.dupeZ(u8, relative);
+        const path_z = try allocator.dupeSentinel(u8, relative, 0);
         defer allocator.free(path_z);
         // Linux open_how ABI. std has no openat2 wrapper yet.
         const RESOLVE_BENEATH: u64 = 0x08;

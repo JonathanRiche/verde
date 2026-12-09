@@ -117,7 +117,7 @@ pub fn selectedCommittedThreadIndex(project: anytype) usize {
 /// Builds a short title from the first prompt text.
 pub fn makeThreadTitle(allocator: std.mem.Allocator, prompt: []const u8) ![:0]const u8 {
     const trimmed = std.mem.trim(u8, prompt, &std.ascii.whitespace);
-    if (trimmed.len == 0) return try allocator.dupeZ(u8, "New chat");
+    if (trimmed.len == 0) return try allocator.dupeSentinel(u8, "New chat", 0);
 
     var compact: [96]u8 = undefined;
     var count: usize = 0;
@@ -138,8 +138,8 @@ pub fn makeThreadTitle(allocator: std.mem.Allocator, prompt: []const u8) ![:0]co
     while (count > 0 and compact[count - 1] == ' ') {
         count -= 1;
     }
-    if (count == 0) return try allocator.dupeZ(u8, "New chat");
-    return try allocator.dupeZ(u8, compact[0..count]);
+    if (count == 0) return try allocator.dupeSentinel(u8, "New chat", 0);
+    return try allocator.dupeSentinel(u8, compact[0..count], 0);
 }
 
 /// Returns whether a title is one of Verde's reserved empty-thread labels.
@@ -178,7 +178,7 @@ pub fn makeGeneratedThreadTitle(allocator: std.mem.Allocator, response: []const 
     // If the byte limit lands inside UTF-8, omit the partial codepoint.
     while (count > 0 and !std.unicode.utf8ValidateSlice(compact[0..count])) count -= 1;
     if (count == 0) return null;
-    return try allocator.dupeZ(u8, compact[0..count]);
+    return try allocator.dupeSentinel(u8, compact[0..count], 0);
 }
 
 /// Builds the provider prompt shared by GUI and daemon-owned automatic title
@@ -259,7 +259,7 @@ pub fn makeGeneratedThreadDescription(allocator: std.mem.Allocator, response: []
         while (count > 0 and compact[count - 1] == ' ') count -= 1;
         while (count > 0 and !std.unicode.utf8ValidateSlice(compact[0..count])) count -= 1;
         if (count == 0) return null;
-        return try allocator.dupeZ(u8, compact[0..count]);
+        return try allocator.dupeSentinel(u8, compact[0..count], 0);
     }
     return null;
 }

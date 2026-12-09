@@ -142,7 +142,7 @@ fn checkExecutableAccess(allocator: std.mem.Allocator, path: []const u8) !void {
         return;
     }
 
-    const path_z = try allocator.dupeZ(u8, path);
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
     if (std.c.access(path_z.ptr, std.c.X_OK) == 0) return;
     return switch (@as(std.c.E, @enumFromInt(std.c._errno().*))) {
@@ -228,7 +228,7 @@ pub fn applyAugmentedPathToCurrentProcess(allocator: std.mem.Allocator) !void {
     defer env_map.deinit();
 
     const path = env_map.get("PATH") orelse return;
-    const path_z = try allocator.dupeZ(u8, path);
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
     // POSIX setenv copies both strings (unlike putenv), so the temporary
     // allocation remains caller-owned and must not leak on daemon shutdown.

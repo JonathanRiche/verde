@@ -194,7 +194,7 @@ test "probe reports granted, missing, and denied folders" {
         try tmp.dir.createDirPath(io, "Downloads");
         const downloads = try std.fmt.allocPrint(std.testing.allocator, "{s}/Downloads", .{home});
         defer std.testing.allocator.free(downloads);
-        const downloads_z = try std.testing.allocator.dupeZ(u8, downloads);
+        const downloads_z = try std.testing.allocator.dupeSentinel(u8, downloads, 0);
         defer std.testing.allocator.free(downloads_z);
         try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(downloads_z, 0o000));
         defer _ = std.c.chmod(downloads_z, 0o755);

@@ -2472,13 +2472,13 @@ pub fn createWorkspaceChatPane(
     var thread = try ChatThread.init(allocator, "New thread");
     var thread_owned = true;
     errdefer if (thread_owned) thread.deinit(allocator);
-    const owned_model_ref = try allocator.dupeZ(u8, model_ref);
+    const owned_model_ref = try allocator.dupeSentinel(u8, model_ref, 0);
     allocator.free(thread.model_ref.?);
     thread.model_ref = owned_model_ref;
     thread.provider = provider;
     thread.reasoning_effort = settings.reasoning_effort;
     thread.opencode_reasoning_variant = if (settings.reasoning_variant) |variant|
-        try allocator.dupeZ(u8, variant)
+        try allocator.dupeSentinel(u8, variant, 0)
     else
         null;
     thread.fast_mode = settings.fast_mode;

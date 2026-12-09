@@ -22,7 +22,7 @@ pub fn setProcessAppUserModelId() bool {
 
 /// Shows the native folder picker and returns a filesystem path as UTF-8.
 pub fn pickDirectoryAlloc(allocator: std.mem.Allocator, start_path: []const u8) PickerError![]u8 {
-    const start_z = try allocator.dupeZ(u8, start_path);
+    const start_z = try allocator.dupeSentinel(u8, start_path, 0);
     defer allocator.free(start_z);
     var selected: ?[*:0]u8 = null;
     const result = verde_windows_pick_directory(start_z.ptr, &selected);

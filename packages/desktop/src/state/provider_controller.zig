@@ -939,8 +939,8 @@ pub fn syncCustomAcpModelOptions(self: anytype) void {
     if (controller.custom_acp_options_hash == hash) return;
     clearCustomAcpModelOptions(controller, self.allocator);
     for (agents) |agent| {
-        const label = self.allocator.dupeZ(u8, agent.name) catch break;
-        const value = self.allocator.dupeZ(u8, agent.id) catch {
+        const label = self.allocator.dupeSentinel(u8, agent.name, 0) catch break;
+        const value = self.allocator.dupeSentinel(u8, agent.id, 0) catch {
             self.allocator.free(label);
             break;
         };
@@ -1674,7 +1674,7 @@ pub fn duplicateReasoningVariantKeys(allocator: std.mem.Allocator, src: ?[]const
         allocator.free(out);
     }
     for (keys, 0..) |k, i| {
-        out[i] = try allocator.dupeZ(u8, k);
+        out[i] = try allocator.dupeSentinel(u8, k, 0);
     }
     return out;
 }
@@ -1702,9 +1702,9 @@ pub fn populateOpencodeModelOptions(self: anytype, models: []const provider_type
         const preset_model_id = opencodeModelIdSuffixFromRef(preset_value) orelse continue;
         if (opencodeSortedModelsContainModelIdFromOrder(order, models, preset_model_id)) continue;
 
-        const preset_label = try self.allocator.dupeZ(u8, preset.label);
+        const preset_label = try self.allocator.dupeSentinel(u8, preset.label, 0);
         errdefer self.allocator.free(preset_label);
-        const preset_value_copy = try self.allocator.dupeZ(u8, preset_value);
+        const preset_value_copy = try self.allocator.dupeSentinel(u8, preset_value, 0);
         errdefer self.allocator.free(preset_value_copy);
         const preset_keys = try duplicateReasoningVariantKeys(self.allocator, preset.reasoning_variant_keys);
         errdefer if (preset_keys) |pk| {
@@ -1725,12 +1725,12 @@ pub fn populateOpencodeModelOptions(self: anytype, models: []const provider_type
         const provider_name = if (model.provider_name.len > 0) model.provider_name else model.provider_id;
         const label_text = try std.fmt.allocPrint(self.allocator, "{s} ({s})", .{ model_name, provider_name });
         defer self.allocator.free(label_text);
-        const label = try self.allocator.dupeZ(u8, label_text);
+        const label = try self.allocator.dupeSentinel(u8, label_text, 0);
         errdefer self.allocator.free(label);
 
         const value_text = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ model.provider_id, model.model_id });
         defer self.allocator.free(value_text);
-        const value = try self.allocator.dupeZ(u8, value_text);
+        const value = try self.allocator.dupeSentinel(u8, value_text, 0);
         errdefer self.allocator.free(value);
 
         const keys = try duplicateReasoningVariantKeys(self.allocator, model.reasoning_variant_keys);
@@ -1782,11 +1782,11 @@ pub fn populateCursorModelOptions(self: anytype, models: []const provider_types.
     for (models) |model| {
         if (model.model_id.len == 0) continue;
         const label_text = if (model.model_name.len > 0) model.model_name else model.model_id;
-        const label = try self.allocator.dupeZ(u8, provider_models.cursorModelLabel(model.model_id, label_text));
+        const label = try self.allocator.dupeSentinel(u8, provider_models.cursorModelLabel(model.model_id, label_text), 0);
         errdefer self.allocator.free(label);
-        const value = try self.allocator.dupeZ(u8, model.model_id);
+        const value = try self.allocator.dupeSentinel(u8, model.model_id, 0);
         errdefer self.allocator.free(value);
-        const reasoning_param_id = if (model.cursor_reasoning_param_id) |param_id| try self.allocator.dupeZ(u8, param_id) else null;
+        const reasoning_param_id = if (model.cursor_reasoning_param_id) |param_id| try self.allocator.dupeSentinel(u8, param_id, 0) else null;
         errdefer if (reasoning_param_id) |param_id| self.allocator.free(param_id);
         const cursor_reasoning_values = try duplicateReasoningVariantKeys(self.allocator, model.cursor_reasoning_values);
         errdefer if (cursor_reasoning_values) |values| {
@@ -1810,9 +1810,9 @@ pub fn populateClaudeModelOptions(self: anytype, models: []const provider_types.
     for (models) |model| {
         if (model.model_id.len == 0) continue;
         const label_text = if (model.model_name.len > 0) model.model_name else model.model_id;
-        const label = try self.allocator.dupeZ(u8, label_text);
+        const label = try self.allocator.dupeSentinel(u8, label_text, 0);
         errdefer self.allocator.free(label);
-        const value = try self.allocator.dupeZ(u8, model.model_id);
+        const value = try self.allocator.dupeSentinel(u8, model.model_id, 0);
         errdefer self.allocator.free(value);
         const effort_values = try duplicateReasoningVariantKeys(self.allocator, model.claude_effort_values);
         errdefer if (effort_values) |values| {
@@ -1836,9 +1836,9 @@ pub fn populatePiModelOptions(self: anytype, models: []const provider_types.Mode
     for (models) |model| {
         if (model.model_id.len == 0) continue;
         const label_text = if (model.model_name.len > 0) model.model_name else model.model_id;
-        const label = try self.allocator.dupeZ(u8, label_text);
+        const label = try self.allocator.dupeSentinel(u8, label_text, 0);
         errdefer self.allocator.free(label);
-        const value = try self.allocator.dupeZ(u8, model.model_id);
+        const value = try self.allocator.dupeSentinel(u8, model.model_id, 0);
         errdefer self.allocator.free(value);
         try self.pi_model_options.append(self.allocator, .{
             .label = label,
@@ -1855,9 +1855,9 @@ pub fn populateFxModelOptions(self: anytype, models: []const provider_types.Mode
     for (models) |model| {
         if (model.model_id.len == 0) continue;
         const label_text = if (model.model_name.len > 0) model.model_name else model.model_id;
-        const label = try self.allocator.dupeZ(u8, label_text);
+        const label = try self.allocator.dupeSentinel(u8, label_text, 0);
         errdefer self.allocator.free(label);
-        const value = try self.allocator.dupeZ(u8, model.model_id);
+        const value = try self.allocator.dupeSentinel(u8, model.model_id, 0);
         errdefer self.allocator.free(value);
         // The daemon probes each model's fx `effort` tiers into the shared
         // effort-catalog field and its Fast lane into the shared fast flag.
@@ -1881,9 +1881,9 @@ pub fn populateAntigravityModelOptions(self: anytype, models: []const provider_t
     for (models) |model| {
         if (model.model_id.len == 0) continue;
         const label_text = if (model.model_name.len > 0) model.model_name else model.model_id;
-        const label = try self.allocator.dupeZ(u8, label_text);
+        const label = try self.allocator.dupeSentinel(u8, label_text, 0);
         errdefer self.allocator.free(label);
-        const value = try self.allocator.dupeZ(u8, model.model_id);
+        const value = try self.allocator.dupeSentinel(u8, model.model_id, 0);
         errdefer self.allocator.free(value);
         // The daemon groups agy's folded ids per base model and lists each
         // model's thinking tiers in the shared effort-catalog field.
@@ -1910,9 +1910,9 @@ pub fn populateGrokModelOptions(self: anytype, models: []const provider_types.Mo
     for (models) |model| {
         if (model.model_id.len == 0) continue;
         const label_text = if (model.model_name.len > 0) model.model_name else model.model_id;
-        const label = try self.allocator.dupeZ(u8, label_text);
+        const label = try self.allocator.dupeSentinel(u8, label_text, 0);
         errdefer self.allocator.free(label);
-        const value = try self.allocator.dupeZ(u8, model.model_id);
+        const value = try self.allocator.dupeSentinel(u8, model.model_id, 0);
         errdefer self.allocator.free(value);
         const effort_values = try duplicateReasoningVariantKeys(self.allocator, model.grok_effort_values);
         errdefer if (effort_values) |values| {
@@ -1935,12 +1935,12 @@ pub fn populateMuseModelOptions(self: anytype, models: []const provider_types.Mo
     for (models) |model| {
         if (model.model_id.len == 0) continue;
         const label_text = if (model.model_name.len > 0) model.model_name else model.model_id;
-        const label = try self.allocator.dupeZ(u8, label_text);
+        const label = try self.allocator.dupeSentinel(u8, label_text, 0);
         errdefer self.allocator.free(label);
-        const value = try self.allocator.dupeZ(u8, model.model_id);
+        const value = try self.allocator.dupeSentinel(u8, model.model_id, 0);
         errdefer self.allocator.free(value);
         const description = if (model.description) |text|
-            if (text.len > 0) try self.allocator.dupeZ(u8, text) else null
+            if (text.len > 0) try self.allocator.dupeSentinel(u8, text, 0) else null
         else
             null;
         errdefer if (description) |owned| self.allocator.free(owned);
@@ -1956,11 +1956,11 @@ pub fn populateMuseModelOptions(self: anytype, models: []const provider_types.Mo
 // Dynamic rows own their strings, so the static default row is copied rather
 // than referenced to keep the clear path uniform.
 fn appendDefaultModelOption(self: anytype, list: *std.ArrayList(ModelOption), template: ModelOption) !void {
-    const label = try self.allocator.dupeZ(u8, template.label);
+    const label = try self.allocator.dupeSentinel(u8, template.label, 0);
     errdefer self.allocator.free(label);
-    const value = if (template.value) |v| try self.allocator.dupeZ(u8, v) else null;
+    const value = if (template.value) |v| try self.allocator.dupeSentinel(u8, v, 0) else null;
     errdefer if (value) |v| self.allocator.free(v);
-    const description = if (template.description) |text| try self.allocator.dupeZ(u8, text) else null;
+    const description = if (template.description) |text| try self.allocator.dupeSentinel(u8, text, 0) else null;
     errdefer if (description) |owned| self.allocator.free(owned);
     try list.append(self.allocator, .{
         .label = label,
@@ -2011,7 +2011,7 @@ pub fn normalizeCurrentOpencodeThreadModel(self: anytype) void {
         self.allocator.free(model_ref);
     }
 
-    thread.model_ref = self.allocator.dupeZ(u8, fallback_model_ref) catch null;
+    thread.model_ref = self.allocator.dupeSentinel(u8, fallback_model_ref, 0) catch null;
     self.normalizeOpencodeReasoningVariant(thread);
     self.markDirty();
 }
@@ -2043,12 +2043,12 @@ pub fn refreshOpencodeReasoningMenu(self: anytype, thread: *const ChatThread) !v
     const keys = opt.reasoning_variant_keys orelse return;
     if (keys.len == 0) return;
 
-    const default_label = try self.allocator.dupeZ(u8, "Default");
+    const default_label = try self.allocator.dupeSentinel(u8, "Default", 0);
     try self.opencode_reasoning_menu.append(self.allocator, .{ .label = default_label, .variant = null });
 
     for (keys) |key| {
-        const label = try self.allocator.dupeZ(u8, key);
-        const variant_copy = try self.allocator.dupeZ(u8, key);
+        const label = try self.allocator.dupeSentinel(u8, key, 0);
+        const variant_copy = try self.allocator.dupeSentinel(u8, key, 0);
         try self.opencode_reasoning_menu.append(self.allocator, .{ .label = label, .variant = variant_copy });
     }
 }
@@ -2058,13 +2058,13 @@ pub fn refreshCursorReasoningMenu(self: anytype, thread: *const ChatThread) !voi
     const values = opt.cursor_reasoning_values orelse return;
     if (values.len == 0) return;
 
-    const default_label = try self.allocator.dupeZ(u8, "Default");
+    const default_label = try self.allocator.dupeSentinel(u8, "Default", 0);
     try self.opencode_reasoning_menu.append(self.allocator, .{ .label = default_label, .variant = null });
 
     for (values) |value| {
         const label_text = cursorReasoningValueLabel(value);
-        const label = try self.allocator.dupeZ(u8, label_text);
-        const variant_copy = try self.allocator.dupeZ(u8, value);
+        const label = try self.allocator.dupeSentinel(u8, label_text, 0);
+        const variant_copy = try self.allocator.dupeSentinel(u8, value, 0);
         try self.opencode_reasoning_menu.append(self.allocator, .{ .label = label, .variant = variant_copy });
     }
 }
@@ -2074,9 +2074,9 @@ pub fn refreshCursorReasoningMenu(self: anytype, thread: *const ChatThread) !voi
 /// handler parses them back into reasoning_effort).
 pub fn refreshPiReasoningMenu(self: anytype) !void {
     for (provider_models.PI_REASONING_OPTIONS) |option| {
-        const label = try self.allocator.dupeZ(u8, option.label);
+        const label = try self.allocator.dupeSentinel(u8, option.label, 0);
         errdefer self.allocator.free(label);
-        const variant: ?[:0]u8 = if (option.value) |value| try self.allocator.dupeZ(u8, @tagName(value)) else null;
+        const variant: ?[:0]u8 = if (option.value) |value| try self.allocator.dupeSentinel(u8, @tagName(value), 0) else null;
         try self.opencode_reasoning_menu.append(self.allocator, .{ .label = label, .variant = variant });
     }
 }
@@ -2091,9 +2091,9 @@ pub fn refreshGrokReasoningMenu(self: anytype, thread: *const ChatThread) !void 
         if (option.value) |effort| {
             if (!provider_models.grokEffortSupported(values, effort)) continue;
         }
-        const label = try self.allocator.dupeZ(u8, option.label);
+        const label = try self.allocator.dupeSentinel(u8, option.label, 0);
         errdefer self.allocator.free(label);
-        const variant: ?[:0]u8 = if (option.value) |value| try self.allocator.dupeZ(u8, @tagName(value)) else null;
+        const variant: ?[:0]u8 = if (option.value) |value| try self.allocator.dupeSentinel(u8, @tagName(value), 0) else null;
         try self.opencode_reasoning_menu.append(self.allocator, .{ .label = label, .variant = variant });
     }
 }
@@ -2106,9 +2106,9 @@ pub fn refreshAntigravityReasoningMenu(self: anytype, thread: *const ChatThread)
         if (option.value) |effort| {
             if (!provider_models.antigravityEffortSupported(values, effort)) continue;
         }
-        const label = try self.allocator.dupeZ(u8, option.label);
+        const label = try self.allocator.dupeSentinel(u8, option.label, 0);
         errdefer self.allocator.free(label);
-        const variant: ?[:0]u8 = if (option.value) |value| try self.allocator.dupeZ(u8, @tagName(value)) else null;
+        const variant: ?[:0]u8 = if (option.value) |value| try self.allocator.dupeSentinel(u8, @tagName(value), 0) else null;
         try self.opencode_reasoning_menu.append(self.allocator, .{ .label = label, .variant = variant });
     }
 }
@@ -2122,18 +2122,18 @@ pub fn refreshFxReasoningMenu(self: anytype, thread: *const ChatThread) !void {
         if (entry.value) |effort| {
             if (!provider_models.fxEffortSupported(option, effort)) continue;
         }
-        const label = try self.allocator.dupeZ(u8, entry.label);
+        const label = try self.allocator.dupeSentinel(u8, entry.label, 0);
         errdefer self.allocator.free(label);
-        const variant: ?[:0]u8 = if (entry.value) |value| try self.allocator.dupeZ(u8, @tagName(value)) else null;
+        const variant: ?[:0]u8 = if (entry.value) |value| try self.allocator.dupeSentinel(u8, @tagName(value), 0) else null;
         try self.opencode_reasoning_menu.append(self.allocator, .{ .label = label, .variant = variant });
     }
 }
 
 pub fn refreshMuseReasoningMenu(self: anytype, thread: *const ChatThread) !void {
     for (provider_models.museReasoningOptions(thread.model_ref)) |option| {
-        const label = try self.allocator.dupeZ(u8, option.label);
+        const label = try self.allocator.dupeSentinel(u8, option.label, 0);
         errdefer self.allocator.free(label);
-        const variant: ?[:0]u8 = if (option.value) |value| try self.allocator.dupeZ(u8, @tagName(value)) else null;
+        const variant: ?[:0]u8 = if (option.value) |value| try self.allocator.dupeSentinel(u8, @tagName(value), 0) else null;
         try self.opencode_reasoning_menu.append(self.allocator, .{ .label = label, .variant = variant });
     }
 }
@@ -2144,14 +2144,14 @@ pub fn refreshClaudeReasoningMenu(self: anytype, thread: *const ChatThread) !voi
     const values = opt.claude_effort_values orelse CLAUDE_STANDARD_EFFORT_VALUES[0..];
     if (values.len == 0) return;
 
-    const default_label = try self.allocator.dupeZ(u8, "Default");
+    const default_label = try self.allocator.dupeSentinel(u8, "Default", 0);
     try self.opencode_reasoning_menu.append(self.allocator, .{ .label = default_label, .variant = null });
 
     for (values) |value| {
         if (parseReasoningEffort(value) == null) continue;
         const label_text = claudeEffortValueLabel(value);
-        const label = try self.allocator.dupeZ(u8, label_text);
-        const variant_copy = try self.allocator.dupeZ(u8, value);
+        const label = try self.allocator.dupeSentinel(u8, label_text, 0);
+        const variant_copy = try self.allocator.dupeSentinel(u8, value, 0);
         try self.opencode_reasoning_menu.append(self.allocator, .{ .label = label, .variant = variant_copy });
     }
 }
@@ -2500,11 +2500,11 @@ pub fn loadCursorModelOptionsDiskCache(self: anytype) !void {
     errdefer self.clearCursorModelOptions();
     for (parsed.value) |option| {
         if (option.label.len == 0 or option.value.len == 0) continue;
-        const label = try self.allocator.dupeZ(u8, provider_models.cursorModelLabel(option.value, option.label));
+        const label = try self.allocator.dupeSentinel(u8, provider_models.cursorModelLabel(option.value, option.label), 0);
         errdefer self.allocator.free(label);
-        const value = try self.allocator.dupeZ(u8, option.value);
+        const value = try self.allocator.dupeSentinel(u8, option.value, 0);
         errdefer self.allocator.free(value);
-        const reasoning_param_id = if (option.reasoning_param_id) |param_id| try self.allocator.dupeZ(u8, param_id) else null;
+        const reasoning_param_id = if (option.reasoning_param_id) |param_id| try self.allocator.dupeSentinel(u8, param_id, 0) else null;
         errdefer if (reasoning_param_id) |param_id| self.allocator.free(param_id);
         const reasoning_values = if (option.reasoning_values) |values| blk: {
             const out = try self.allocator.alloc([:0]const u8, values.len);
@@ -2512,7 +2512,7 @@ pub fn loadCursorModelOptionsDiskCache(self: anytype) !void {
                 for (out) |v| self.allocator.free(v);
                 self.allocator.free(out);
             }
-            for (values, 0..) |v, i| out[i] = try self.allocator.dupeZ(u8, v);
+            for (values, 0..) |v, i| out[i] = try self.allocator.dupeSentinel(u8, v, 0);
             break :blk out;
         } else null;
         errdefer if (reasoning_values) |values| {

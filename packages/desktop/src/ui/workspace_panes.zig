@@ -4195,7 +4195,7 @@ pub fn copyTranscriptSelectionToClipboard(state: *runtime.AppState) void {
         state.setSidebarNotice("No transcript text selected.");
         return;
     }
-    const z = state.allocator.dupeZ(u8, text) catch {
+    const z = state.allocator.dupeSentinel(u8, text, 0) catch {
         state.setSidebarNotice("Failed to copy selection.");
         return;
     };

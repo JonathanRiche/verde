@@ -624,7 +624,7 @@ fn canonicalPathAlloc(allocator: std.mem.Allocator, path: []const u8) ?[]u8 {
         else => false,
     };
     if (!use_realpath) return null;
-    const path_z = allocator.dupeZ(u8, path) catch return null;
+    const path_z = allocator.dupeSentinel(u8, path, 0) catch return null;
     defer allocator.free(path_z);
     var resolved_buf: [std.posix.PATH_MAX]u8 = undefined;
     const canon = std.c.realpath(path_z.ptr, resolved_buf[0..].ptr) orelse return null;

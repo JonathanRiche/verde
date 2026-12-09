@@ -262,7 +262,7 @@ fn resolveSocketOwners(candidates: []const Candidate, pids: *[MAX_CANDIDATES]i32
         const pid = std.fmt.parseInt(i32, pid_name, 10) catch continue;
 
         var fd_dir_path: [64]u8 = undefined;
-        const fd_dir = std.fmt.bufPrintZ(&fd_dir_path, "/proc/{d}/fd", .{pid}) catch continue;
+        const fd_dir = std.fmt.bufPrintSentinel(&fd_dir_path, "/proc/{d}/fd", .{pid}, 0) catch continue;
         // Other users' processes fail here; that is the expected filter.
         const dir = std.c.opendir(fd_dir.ptr) orelse continue;
         defer _ = std.c.closedir(dir);
@@ -270,7 +270,7 @@ fn resolveSocketOwners(candidates: []const Candidate, pids: *[MAX_CANDIDATES]i32
             const fd_name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&fd_entry.name)), 0);
             if (fd_name.len == 0 or fd_name[0] == '.') continue;
             var link_path: [96]u8 = undefined;
-            const link = std.fmt.bufPrintZ(&link_path, "/proc/{d}/fd/{s}", .{ pid, fd_name }) catch continue;
+            const link = std.fmt.bufPrintSentinel(&link_path, "/proc/{d}/fd/{s}", .{ pid, fd_name }, 0) catch continue;
             var target: [64]u8 = undefined;
             const target_len = std.c.readlink(link.ptr, &target, target.len);
             if (target_len <= 0) continue;
@@ -296,7 +296,7 @@ fn socketInode(target: []const u8) ?u64 {
 fn processLabel(pid: i32, buffer: *[256]u8) []const u8 {
     var path_buffer: [64]u8 = undefined;
     var comm: []const u8 = "";
-    if (std.fmt.bufPrintZ(&path_buffer, "/proc/{d}/comm", .{pid})) |comm_path| {
+    if (std.fmt.bufPrintSentinel(&path_buffer, "/proc/{d}/comm", .{pid}, 0)) |comm_path| {
         const fd = std.c.open(comm_path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
         if (fd >= 0) {
             defer _ = std.c.close(fd);
@@ -308,7 +308,7 @@ fn processLabel(pid: i32, buffer: *[256]u8) []const u8 {
 
     // The cwd lands after the comm bytes so a fallback to `comm` stays intact.
     const cwd_buffer = buffer[32..];
-    if (std.fmt.bufPrintZ(&path_buffer, "/proc/{d}/cwd", .{pid})) |cwd_path| {
+    if (std.fmt.bufPrintSentinel(&path_buffer, "/proc/{d}/cwd", .{pid}, 0)) |cwd_path| {
         const len = std.c.readlink(cwd_path.ptr, cwd_buffer.ptr, cwd_buffer.len);
         if (len > 0) {
             if (cwdLabel(cwd_buffer[0..@intCast(len)], homeDir())) |label| return label;

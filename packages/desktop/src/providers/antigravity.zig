@@ -1345,7 +1345,7 @@ fn parseAvailableModelsAlloc(allocator: std.mem.Allocator, value: std.json.Value
             break :blk models.items.len - 1;
         };
         if (split.effort) |tier| {
-            const owned = try allocator.dupeZ(u8, tier);
+            const owned = try allocator.dupeSentinel(u8, tier, 0);
             errdefer allocator.free(owned);
             try tiers.items[index].append(allocator, owned);
         }
@@ -1402,7 +1402,7 @@ fn parseConfigOptionModelsAlloc(allocator: std.mem.Allocator, result: std.json.V
             for (efforts) |opt| {
                 if (opt != .object) continue;
                 const val = acp.getOptionalObjectString(opt, "value") orelse continue;
-                try list.append(allocator, try allocator.dupeZ(u8, val));
+                try list.append(allocator, try allocator.dupeSentinel(u8, val, 0));
             }
             if (list.items.len > 0) {
                 effort_values = try list.toOwnedSlice(allocator);

@@ -482,7 +482,7 @@ pub const Store = struct {
         fault: StoreFault,
         runtime_identity: ?RuntimeIdentity,
     ) StoreError!Self {
-        const path = try allocator.dupeZ(u8, db_path);
+        const path = try allocator.dupeSentinel(u8, db_path, 0);
         errdefer allocator.free(path);
 
         const flags = zqlite.OpenFlags.Create | zqlite.OpenFlags.EXResCode;

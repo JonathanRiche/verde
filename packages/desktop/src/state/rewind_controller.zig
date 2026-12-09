@@ -661,7 +661,7 @@ fn applyThreadResult(self: anytype, workspace_id: []const u8, local_thread_id: [
     // also enforces this, see turn_rewind.authoritativeProviderThread).
     const provider_thread = thread_value.object.get("provider_thread_id");
     const next: ?[:0]const u8 = if (provider_thread) |id| switch (id) {
-        .string => |text| self.allocator.dupeZ(u8, text) catch return,
+        .string => |text| self.allocator.dupeSentinel(u8, text, 0) catch return,
         else => null,
     } else null;
     if (thread.provider_thread_id) |old| self.allocator.free(old);

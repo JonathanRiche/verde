@@ -588,6 +588,7 @@ test "companion update strips markdown and clips on a character boundary" {
 /// Comptime replacement for the `**` string repetition removed in Zig 0.17.
 fn repeatString(comptime s: []const u8, comptime n: usize) *const [s.len * n:0]u8 {
     const repeated = comptime blk: {
+        @setEvalBranchQuota(1000 + 2 * n);
         var buf: [s.len * n:0]u8 = undefined;
         for (0..n) |i| @memcpy(buf[i * s.len ..][0..s.len], s);
         break :blk buf;

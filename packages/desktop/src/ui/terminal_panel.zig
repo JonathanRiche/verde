@@ -2071,7 +2071,7 @@ fn copySelectionToClipboard(state: *app_state.AppState) bool {
     defer state.allocator.free(text);
     if (std.mem.trim(u8, text, " \t\r\n").len == 0) return true;
 
-    const clipboard_text = state.allocator.dupeZ(u8, text) catch return true;
+    const clipboard_text = state.allocator.dupeSentinel(u8, text, 0) catch return true;
     defer state.allocator.free(clipboard_text);
     host.setClipboardText(clipboard_text) catch |err| {
         app_state.log.warn("failed to set terminal selection clipboard text: {s}", .{@errorName(err)});
@@ -2157,7 +2157,7 @@ fn openPaneContextMenu(state: *app_state.AppState, target: PaneHitTarget, x: f32
 
 fn copyMenuLinkToClipboard(state: *app_state.AppState) void {
     if (hit_cache.menu_link_len == 0) return;
-    const text = state.allocator.dupeZ(u8, hit_cache.menu_link[0..hit_cache.menu_link_len]) catch return;
+    const text = state.allocator.dupeSentinel(u8, hit_cache.menu_link[0..hit_cache.menu_link_len], 0) catch return;
     defer state.allocator.free(text);
     host.setClipboardText(text) catch |err| {
         app_state.log.warn("failed to copy terminal link: {s}", .{@errorName(err)});

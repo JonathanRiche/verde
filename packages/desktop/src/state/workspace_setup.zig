@@ -990,7 +990,7 @@ fn rewriteCardMessage(self: anytype) void {
     const message = &found.thread.messages.items[found.index];
     const body = cardBodyAlloc(self.allocator, cardText(card)) catch return;
     defer self.allocator.free(body);
-    const owned = self.allocator.dupeZ(u8, body) catch return;
+    const owned = self.allocator.dupeSentinel(u8, body, 0) catch return;
     self.allocator.free(message.body);
     message.body = owned;
     card.body_addr = @intFromPtr(owned.ptr);
@@ -1901,13 +1901,13 @@ test "cancelling the setup card drops the row and every index that named it" {
             const thread = &state.project_controller.projects.items[0].threads.items[0];
             for (0..case.earlier_rows) |_| try thread.messages.append(gpa, .{
                 .role = .user,
-                .author = try gpa.dupeZ(u8, "You"),
-                .body = try gpa.dupeZ(u8, "hello"),
+                .author = try gpa.dupeSentinel(u8, "You", 0),
+                .body = try gpa.dupeSentinel(u8, "hello", 0),
             });
             try thread.messages.append(gpa, .{
                 .role = .system,
-                .author = try gpa.dupeZ(u8, CARD_AUTHOR),
-                .body = try gpa.dupeZ(u8, "richetech doesn't have \u{201C}verde\u{201D} yet."),
+                .author = try gpa.dupeSentinel(u8, CARD_AUTHOR, 0),
+                .body = try gpa.dupeSentinel(u8, "richetech doesn't have \u{201C}verde\u{201D} yet.", 0),
             });
             const rows = thread.messages.items.len;
             // What the last frame left behind: a valid layout covering every
@@ -2027,8 +2027,8 @@ test "a card whose text grows is re-measured so its buttons stay below the body"
             if (mode == .off_screen) state.project_controller.selected_index = 1;
             if (mode == .other_row_patched) state.pending_card_toggle_layout_patch = .{ .project_index = 0, .thread_index = 0, .message_index = 0 };
             const thread = &state.project_controller.projects.items[0].threads.items[0];
-            try thread.messages.append(gpa, .{ .role = .user, .author = try gpa.dupeZ(u8, "You"), .body = try gpa.dupeZ(u8, "hi") });
-            try thread.messages.append(gpa, .{ .role = .system, .author = try gpa.dupeZ(u8, CARD_AUTHOR), .body = try gpa.dupeZ(u8, "old body") });
+            try thread.messages.append(gpa, .{ .role = .user, .author = try gpa.dupeSentinel(u8, "You", 0), .body = try gpa.dupeSentinel(u8, "hi", 0) });
+            try thread.messages.append(gpa, .{ .role = .system, .author = try gpa.dupeSentinel(u8, CARD_AUTHOR, 0), .body = try gpa.dupeSentinel(u8, "old body", 0) });
             for (0..2) |index| try thread.transcript_layout_items.append(gpa, .{ .message_index = index, .group_end = index + 1, .top = -80.0 * @as(f32, @floatFromInt(2 - index)), .height = 80.0 });
             thread.transcript_layout_first_message_index = 0;
             thread.transcript_layout_message_count = 2;

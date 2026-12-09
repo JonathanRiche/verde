@@ -136,14 +136,14 @@ pub const ChatImageAttachment = struct {
     byte_size: usize,
 
     pub fn init(allocator: std.mem.Allocator, path: []const u8, mime: []const u8, byte_size: usize) !ChatImageAttachment {
-        const owned_path = try allocator.dupeZ(u8, path);
+        const owned_path = try allocator.dupeSentinel(u8, path, 0);
         errdefer allocator.free(owned_path);
-        const owned_file_name = try allocator.dupeZ(u8, std.fs.path.basename(path));
+        const owned_file_name = try allocator.dupeSentinel(u8, std.fs.path.basename(path), 0);
         errdefer allocator.free(owned_file_name);
         return .{
             .path = owned_path,
             .file_name = owned_file_name,
-            .mime = try allocator.dupeZ(u8, mime),
+            .mime = try allocator.dupeSentinel(u8, mime, 0),
             .byte_size = byte_size,
         };
     }
@@ -445,11 +445,11 @@ pub const ChatThread = struct {
         errdefer runtime_route.deinit(allocator);
 
         return .{
-            .title = try allocator.dupeZ(u8, title),
+            .title = try allocator.dupeSentinel(u8, title, 0),
             .local_thread_id = local_thread_id,
             .committed = false,
             .last_activity_at = 0,
-            .model_ref = try allocator.dupeZ(u8, DEFAULT_CODEX_MODEL),
+            .model_ref = try allocator.dupeSentinel(u8, DEFAULT_CODEX_MODEL, 0),
             .reasoning_effort = null,
             .fast_mode = .off,
             .access_mode = .full_access,
@@ -628,7 +628,7 @@ pub const ChatThread = struct {
 
     pub fn setTitleText(self: *ChatThread, allocator: std.mem.Allocator, title: []const u8) !void {
         if (std.mem.eql(u8, self.title, title)) return;
-        const owned = try allocator.dupeZ(u8, title);
+        const owned = try allocator.dupeSentinel(u8, title, 0);
         allocator.free(self.title);
         self.title = owned;
     }
@@ -652,9 +652,9 @@ pub const ChatThread = struct {
         self.clearMessages(allocator);
         errdefer self.clearMessages(allocator);
         for (rows) |row| {
-            const author = try allocator.dupeZ(u8, row.author);
+            const author = try allocator.dupeSentinel(u8, row.author, 0);
             errdefer allocator.free(author);
-            const body = try allocator.dupeZ(u8, row.body);
+            const body = try allocator.dupeSentinel(u8, row.body, 0);
             errdefer allocator.free(body);
             const call_id = if (row.tool_call_id) |id| try allocator.dupe(u8, id) else null;
             errdefer if (call_id) |id| allocator.free(id);
@@ -1250,13 +1250,13 @@ test "transcript rebuild completes Codex terminals a later snapshot no longer li
         "bun serve.ts\n\nProvider: codex\nCodex item ID: exec-1\nProcess ID: 27749\nProvider thread ID: thread-a\nCWD: /tmp";
     try thread.messages.append(allocator, .{
         .role = .system,
-        .author = try allocator.dupeZ(u8, "Background command"),
-        .body = try allocator.dupeZ(u8, command_body),
+        .author = try allocator.dupeSentinel(u8, "Background command", 0),
+        .body = try allocator.dupeSentinel(u8, command_body, 0),
     });
     try thread.messages.append(allocator, .{
         .role = .system,
-        .author = try allocator.dupeZ(u8, ChatThread.CODEX_BACKGROUND_SNAPSHOT_AUTHOR),
-        .body = try allocator.dupeZ(u8, "Provider thread ID: thread-a\nCodex item ID: exec-1"),
+        .author = try allocator.dupeSentinel(u8, ChatThread.CODEX_BACKGROUND_SNAPSHOT_AUTHOR, 0),
+        .body = try allocator.dupeSentinel(u8, "Provider thread ID: thread-a\nCodex item ID: exec-1", 0),
     });
 
     thread.rebuildBackgroundTasksFromMessages(allocator);
@@ -1266,8 +1266,8 @@ test "transcript rebuild completes Codex terminals a later snapshot no longer li
     // A snapshot for another provider thread says nothing about this task.
     try thread.messages.append(allocator, .{
         .role = .system,
-        .author = try allocator.dupeZ(u8, ChatThread.CODEX_BACKGROUND_SNAPSHOT_AUTHOR),
-        .body = try allocator.dupeZ(u8, "Provider thread ID: thread-b"),
+        .author = try allocator.dupeSentinel(u8, ChatThread.CODEX_BACKGROUND_SNAPSHOT_AUTHOR, 0),
+        .body = try allocator.dupeSentinel(u8, "Provider thread ID: thread-b", 0),
     });
     for (thread.background_tasks.items) |task| task.deinit(allocator);
     thread.background_tasks.clearRetainingCapacity();
@@ -1276,8 +1276,8 @@ test "transcript rebuild completes Codex terminals a later snapshot no longer li
 
     try thread.messages.append(allocator, .{
         .role = .system,
-        .author = try allocator.dupeZ(u8, ChatThread.CODEX_BACKGROUND_SNAPSHOT_AUTHOR),
-        .body = try allocator.dupeZ(u8, "Provider thread ID: thread-a"),
+        .author = try allocator.dupeSentinel(u8, ChatThread.CODEX_BACKGROUND_SNAPSHOT_AUTHOR, 0),
+        .body = try allocator.dupeSentinel(u8, "Provider thread ID: thread-a", 0),
     });
     for (thread.background_tasks.items) |task| task.deinit(allocator);
     thread.background_tasks.clearRetainingCapacity();

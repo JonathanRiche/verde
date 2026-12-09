@@ -145,7 +145,7 @@ pub fn continuationRetryBackoffMs(attempts: i64) i64 {
 
 fn hasColumn(conn: zqlite.Conn, table: []const u8, column: []const u8) !bool {
     var sql_buf: [128]u8 = undefined;
-    const sql = try std.fmt.bufPrintZ(&sql_buf, "pragma table_info({s})", .{table});
+    const sql = try std.fmt.bufPrintSentinel(&sql_buf, "pragma table_info({s})", .{table}, 0);
     var rows = try conn.rows(sql, .{});
     defer rows.deinit();
     while (rows.next()) |row| {

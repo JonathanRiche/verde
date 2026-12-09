@@ -713,7 +713,7 @@ pub fn buildCurrentTranscriptSelectionText(self: anytype) ![:0]u8 {
         try buffer.appendSlice(self.allocator, "No messages yet.");
     }
 
-    return try self.allocator.dupeZ(u8, buffer.items);
+    return try self.allocator.dupeSentinel(u8, buffer.items, 0);
 }
 
 pub fn requestTranscriptScrollToBottom(self: anytype) void {

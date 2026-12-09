@@ -1024,7 +1024,7 @@ fn firstVisibleLine(geometry: *const PaneGeometry) u32 {
 }
 
 fn copyToClipboard(state: *runtime.AppState, text: []const u8) void {
-    const terminated = state.allocator.dupeZ(u8, text) catch return;
+    const terminated = state.allocator.dupeSentinel(u8, text, 0) catch return;
     defer state.allocator.free(terminated);
     host.setClipboardText(terminated) catch {
         state.setSidebarNotice("Could not copy the selected lines.");

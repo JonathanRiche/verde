@@ -1354,11 +1354,11 @@ fn replacementTranscriptIsUnchangedCoveredRange(current: *const ChatThread, repl
 }
 
 fn cloneProjectionImage(allocator: std.mem.Allocator, source: ChatImageAttachment) !ChatImageAttachment {
-    const path = try allocator.dupeZ(u8, source.path);
+    const path = try allocator.dupeSentinel(u8, source.path, 0);
     errdefer allocator.free(path);
-    const file_name = try allocator.dupeZ(u8, source.file_name);
+    const file_name = try allocator.dupeSentinel(u8, source.file_name, 0);
     errdefer allocator.free(file_name);
-    const mime = try allocator.dupeZ(u8, source.mime);
+    const mime = try allocator.dupeSentinel(u8, source.mime, 0);
     return .{
         .path = path,
         .file_name = file_name,
@@ -1372,9 +1372,9 @@ fn cloneProjectionOptionalSlice(allocator: std.mem.Allocator, source: ?[]const u
 }
 
 fn cloneProjectionMessage(allocator: std.mem.Allocator, source: ChatMessage) !ChatMessage {
-    const author = try allocator.dupeZ(u8, source.author);
+    const author = try allocator.dupeSentinel(u8, source.author, 0);
     errdefer allocator.free(author);
-    const body = try allocator.dupeZ(u8, source.body);
+    const body = try allocator.dupeSentinel(u8, source.body, 0);
     errdefer allocator.free(body);
     const image = if (source.image) |attachment| try cloneProjectionImage(allocator, attachment) else null;
     errdefer if (image) |attachment| attachment.deinit(allocator);
@@ -1578,13 +1578,13 @@ test "lazy-tail refresh during a pending daemon turn keeps the live rows" {
     defer current.deinit(allocator);
     try current.messages.append(allocator, .{
         .role = .user,
-        .author = try allocator.dupeZ(u8, "You"),
-        .body = try allocator.dupeZ(u8, "prompt"),
+        .author = try allocator.dupeSentinel(u8, "You", 0),
+        .body = try allocator.dupeSentinel(u8, "prompt", 0),
     });
     try current.messages.append(allocator, .{
         .role = .assistant,
-        .author = try allocator.dupeZ(u8, "Codex"),
-        .body = try allocator.dupeZ(u8, "earlier reply"),
+        .author = try allocator.dupeSentinel(u8, "Codex", 0),
+        .body = try allocator.dupeSentinel(u8, "earlier reply", 0),
     });
     current.send_state.status = .pending;
     current.send_state.daemon_owned = true;
@@ -2216,14 +2216,14 @@ test "daemon projection replacement preserves live runtime by identity" {
     current_thread.persisted_message_offset = 0;
     try current_thread.messages.append(allocator, .{
         .role = .user,
-        .author = try allocator.dupeZ(u8, "You"),
-        .body = try allocator.dupeZ(u8, "hydrated older row"),
+        .author = try allocator.dupeSentinel(u8, "You", 0),
+        .body = try allocator.dupeSentinel(u8, "hydrated older row", 0),
         .message_id = try allocator.dupe(u8, "message:older"),
     });
     try current_thread.messages.append(allocator, .{
         .role = .assistant,
-        .author = try allocator.dupeZ(u8, "Assistant"),
-        .body = try allocator.dupeZ(u8, "stable tail row"),
+        .author = try allocator.dupeSentinel(u8, "Assistant", 0),
+        .body = try allocator.dupeSentinel(u8, "stable tail row", 0),
         .message_id = try allocator.dupe(u8, "message:tail"),
     });
     current_thread.transcript_scroll_valid = true;
@@ -2262,18 +2262,18 @@ test "daemon projection replacement preserves live runtime by identity" {
 
     var next_project = try project_state.Project.init(allocator, "viewport-project", "Replacement", "/tmp/current", 0);
     allocator.free(next_project.threads.items[0].local_thread_id);
-    next_project.threads.items[0].local_thread_id = try allocator.dupeZ(u8, current_thread.local_thread_id);
+    next_project.threads.items[0].local_thread_id = try allocator.dupeSentinel(u8, current_thread.local_thread_id, 0);
     next_project.threads.items[0].persisted_message_offset = 1;
     try next_project.threads.items[0].messages.append(allocator, .{
         .role = .assistant,
-        .author = try allocator.dupeZ(u8, "Assistant"),
-        .body = try allocator.dupeZ(u8, "stable tail row"),
+        .author = try allocator.dupeSentinel(u8, "Assistant", 0),
+        .body = try allocator.dupeSentinel(u8, "stable tail row", 0),
         .message_id = try allocator.dupe(u8, "message:tail"),
     });
     try next_project.threads.items[0].messages.append(allocator, .{
         .role = .assistant,
-        .author = try allocator.dupeZ(u8, "Assistant"),
-        .body = try allocator.dupeZ(u8, "new durable tail row"),
+        .author = try allocator.dupeSentinel(u8, "Assistant", 0),
+        .body = try allocator.dupeSentinel(u8, "new durable tail row", 0),
         .message_id = try allocator.dupe(u8, "message:new-tail"),
     });
     const replacement_pinned_pane_id = try next_project.workspace_layout.createChatPane(allocator, 0);
@@ -3155,7 +3155,7 @@ fn paletteComposerPromptEvent(context: ?*anyopaque, event: palette.ComposerPromp
             };
             if (matches) return;
             if (thread.opencode_reasoning_variant) |old| state.allocator.free(old);
-            thread.opencode_reasoning_variant = if (row.variant) |rv| state.allocator.dupeZ(u8, rv) catch null else null;
+            thread.opencode_reasoning_variant = if (row.variant) |rv| state.allocator.dupeSentinel(u8, rv, 0) catch null else null;
             state.rememberCurrentModelOptions();
             state.markDirty();
         },
@@ -3376,7 +3376,7 @@ fn paletteComposerGetClipboard(context: ?*anyopaque, allocator: std.mem.Allocato
 
 fn paletteComposerSetClipboard(context: ?*anyopaque, text: []const u8) bool {
     const state = appStateFromContext(context) orelse return false;
-    const terminated = state.allocator.dupeZ(u8, text) catch return false;
+    const terminated = state.allocator.dupeSentinel(u8, text, 0) catch return false;
     defer state.allocator.free(terminated);
     host.setClipboardText(terminated) catch |err| {
         log.warn("failed to copy composer selection: {s}", .{@errorName(err)});
@@ -7082,7 +7082,7 @@ pub const AppState = struct {
         if (isCompanionsWorkspace(&self.project_controller.projects.items[index])) return error.ProtectedWorkspace;
 
         const project = &self.project_controller.projects.items[index];
-        const copied = try self.allocator.dupeZ(u8, trimmed);
+        const copied = try self.allocator.dupeSentinel(u8, trimmed, 0);
         self.allocator.free(project.label);
         project.label = copied;
         if (self.project_controller.selected_index == index) self.syncRenameBuffer();
@@ -7665,11 +7665,11 @@ pub const AppState = struct {
         if (self.thread_import_provider != request.provider or self.thread_import_project_index != request.project_index) return;
         self.clearThreadImportThreads();
         for (threads) |thread| {
-            const owned_id = self.allocator.dupeZ(u8, thread.id) catch {
+            const owned_id = self.allocator.dupeSentinel(u8, thread.id, 0) catch {
                 self.setThreadImportNotice(failedToStoreThreadListNotice(request.provider));
                 return;
             };
-            const owned_title = self.allocator.dupeZ(u8, thread.title) catch {
+            const owned_title = self.allocator.dupeSentinel(u8, thread.title, 0) catch {
                 self.allocator.free(owned_id);
                 self.setThreadImportNotice(failedToStoreThreadListNotice(request.provider));
                 return;
@@ -7714,7 +7714,7 @@ pub const AppState = struct {
 
         if (std.mem.eql(u8, imported.title, requested_id)) {
             if (self.threadImportListTitleForId(requested_id)) |list_title| {
-                const title_copy = self.allocator.dupeZ(u8, list_title) catch {
+                const title_copy = self.allocator.dupeSentinel(u8, list_title, 0) catch {
                     self.setThreadImportNotice(failedCreateImportedThreadNotice(request.provider));
                     return;
                 };
@@ -7726,7 +7726,7 @@ pub const AppState = struct {
         imported.provider = request.provider;
         if (imported.model_ref) |model_ref| self.allocator.free(model_ref);
         const model_ref = imported_thread.model_id orelse self.cachedDefaultModelRefForProvider(request.provider);
-        imported.model_ref = self.allocator.dupeZ(u8, model_ref) catch {
+        imported.model_ref = self.allocator.dupeSentinel(u8, model_ref, 0) catch {
             self.setThreadImportNotice(failedCreateImportedThreadNotice(request.provider));
             return;
         };
@@ -7819,7 +7819,7 @@ pub const AppState = struct {
         const trimmed = std.mem.trim(u8, title, &std.ascii.whitespace);
         if (trimmed.len == 0) return error.EmptyThreadTitle;
 
-        const owned = try self.allocator.dupeZ(u8, trimmed);
+        const owned = try self.allocator.dupeSentinel(u8, trimmed, 0);
         const thread = &project.threads.items[thread_index];
         thread.discardPendingGeneratedTitle();
         self.allocator.free(thread.title);
@@ -8096,7 +8096,7 @@ pub const AppState = struct {
                 return false;
             };
         }
-        const owned_cwd: ?[:0]const u8 = if (pinned_cwd) |path| (self.allocator.dupeZ(u8, path) catch null) else null;
+        const owned_cwd: ?[:0]const u8 = if (pinned_cwd) |path| (self.allocator.dupeSentinel(u8, path, 0) catch null) else null;
         _ = self.lifecycle.cancelThreadClose(self.allocator, source.id, thread.local_thread_id);
 
         // Detach every pane showing the thread without routing through
@@ -8745,7 +8745,7 @@ pub const AppState = struct {
         const remembered = if (explicit_model == null and saved != null and self.providerSupportsModel(provider, saved.?.model)) saved else null;
         const configured_model = explicit_model orelse if (remembered) |entry| entry.model else composerDefaultModelRef(self, provider);
         const model = if (self.providerSupportsModel(provider, configured_model)) configured_model else composerDefaultModelRef(self, provider);
-        const owned_model = try self.allocator.dupeZ(u8, model);
+        const owned_model = try self.allocator.dupeSentinel(u8, model, 0);
         errdefer self.allocator.free(owned_model);
 
         var reasoning_effort: ?ReasoningEffort = null;
@@ -8812,7 +8812,7 @@ pub const AppState = struct {
                 .custom_acp => {},
             }
         }
-        const owned_variant = if (variant_value) |value| try self.allocator.dupeZ(u8, value) else null;
+        const owned_variant = if (variant_value) |value| try self.allocator.dupeSentinel(u8, value, 0) else null;
 
         if (thread.model_ref) |previous| self.allocator.free(previous);
         if (thread.provider_thread_id) |previous| self.allocator.free(previous);
@@ -10295,7 +10295,7 @@ pub const AppState = struct {
             self.allocator.free(thread_id);
             hydrated.provider_thread_id = null;
         }
-        hydrated.provider_thread_id = try self.allocator.dupeZ(u8, imported_thread.thread_id);
+        hydrated.provider_thread_id = try self.allocator.dupeSentinel(u8, imported_thread.thread_id, 0);
 
         if (existing_template) |existing| {
             hydrated.provider = existing.provider;
@@ -10303,7 +10303,7 @@ pub const AppState = struct {
             hydrated.reasoning_effort = existing.reasoning_effort;
             if (hydrated.opencode_reasoning_variant) |v| self.allocator.free(v);
             hydrated.opencode_reasoning_variant = if (existing.opencode_reasoning_variant) |v|
-                try self.allocator.dupeZ(u8, v)
+                try self.allocator.dupeSentinel(u8, v, 0)
             else
                 null;
             hydrated.fast_mode = existing.fast_mode;
@@ -10317,7 +10317,7 @@ pub const AppState = struct {
                 }
             }
             if (hydrated.cwd) |v| self.allocator.free(v);
-            hydrated.cwd = if (existing.cwd) |v| try self.allocator.dupeZ(u8, v) else null;
+            hydrated.cwd = if (existing.cwd) |v| try self.allocator.dupeSentinel(u8, v, 0) else null;
             hydrated.draft_mutation_generation = existing.draft_mutation_generation;
             hydrated.draft_mutation_ack_revision = existing.draft_mutation_ack_revision;
 
@@ -10325,7 +10325,7 @@ pub const AppState = struct {
                 self.allocator.free(model_ref);
             }
             hydrated.model_ref = if (existing.model_ref) |model_ref|
-                try self.allocator.dupeZ(u8, model_ref)
+                try self.allocator.dupeSentinel(u8, model_ref, 0)
             else
                 null;
 
@@ -10404,13 +10404,13 @@ pub const AppState = struct {
         // id; the local runtime keeps their bytes in the shared data path.
         var store_path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const load_path: [:0]const u8 = if (headless.attachment_protocol.referenceAttachmentId(path)) |id|
-            std.fmt.bufPrintZ(&store_path_buf, "{s}{c}{s}{c}{s}", .{
+            std.fmt.bufPrintSentinel(&store_path_buf, "{s}{c}{s}{c}{s}", .{
                 std.mem.trimEnd(u8, self.storage.pref_path, "/\\"),
                 std.fs.path.sep,
                 headless.attachment_protocol.ATTACHMENT_STORE_DIR_NAME,
                 std.fs.path.sep,
                 id,
-            }) catch path
+            }, 0) catch path
         else
             path;
 
@@ -10541,7 +10541,7 @@ pub const AppState = struct {
             }
             self.allocator.free(existing);
         }
-        self.modal_image_path = self.allocator.dupeZ(u8, path) catch return;
+        self.modal_image_path = self.allocator.dupeSentinel(u8, path, 0) catch return;
         self.modal_image_zoom = 1.0;
         self.resetImageModalPan();
     }
@@ -14723,7 +14723,7 @@ pub const AppState = struct {
         const level = levels[index];
         if (companionReasoningMatches(thread, level)) return;
         if (level.variant) |variant| {
-            const owned = self.allocator.dupeZ(u8, variant) catch return;
+            const owned = self.allocator.dupeSentinel(u8, variant, 0) catch return;
             if (thread.opencode_reasoning_variant) |old| self.allocator.free(old);
             thread.opencode_reasoning_variant = owned;
         } else {
@@ -17110,7 +17110,7 @@ pub const AppState = struct {
             self.setSidebarNotice("Wait for the current turn to finish before changing the working directory.");
             return;
         }
-        const owned: ?[:0]const u8 = if (next) |path| (self.allocator.dupeZ(u8, path) catch {
+        const owned: ?[:0]const u8 = if (next) |path| (self.allocator.dupeSentinel(u8, path, 0) catch {
             self.setSidebarNotice("Could not change the working directory.");
             return;
         }) else null;
@@ -18183,7 +18183,7 @@ pub const AppState = struct {
             return;
         }
 
-        thread.model_ref = if (value) |next| self.allocator.dupeZ(u8, next) catch null else null;
+        thread.model_ref = if (value) |next| self.allocator.dupeSentinel(u8, next, 0) catch null else null;
         self.normalizeOpencodeReasoningVariant(thread);
         if (thread.provider == .codex) {
             if (thread.reasoning_effort) |effort| {
@@ -18505,7 +18505,7 @@ pub const AppState = struct {
     }
 
     pub fn dupeZ(self: *AppState, value: []const u8) ![:0]const u8 {
-        return try self.allocator.dupeZ(u8, value);
+        return try self.allocator.dupeSentinel(u8, value, 0);
     }
 
     pub fn deinit(self: *AppState) void {
@@ -20110,7 +20110,7 @@ pub const AppState = struct {
             if (y < hit.rect.y or y > hit.rect.y + hit.rect.h) continue;
 
             const payload = self.palette_frame_text.items[hit.payload_offset .. hit.payload_offset + hit.payload_len];
-            const z = self.allocator.dupeZ(u8, payload) catch return true;
+            const z = self.allocator.dupeSentinel(u8, payload, 0) catch return true;
             defer self.allocator.free(z);
             host.setClipboardText(z) catch |err| {
                 log.warn("failed to copy code block to clipboard: {s}", .{@errorName(err)});
@@ -20243,14 +20243,14 @@ test "transcript suffix fill appends only rows past the newest live identity" {
     thread.persisted_message_offset = 10;
     try thread.messages.append(allocator, .{
         .role = .user,
-        .author = try allocator.dupeZ(u8, "You"),
-        .body = try allocator.dupeZ(u8, "prompt"),
+        .author = try allocator.dupeSentinel(u8, "You", 0),
+        .body = try allocator.dupeSentinel(u8, "prompt", 0),
         .message_id = try allocator.dupe(u8, "m:user"),
     });
     try thread.messages.append(allocator, .{
         .role = .assistant,
-        .author = try allocator.dupeZ(u8, "Codex"),
-        .body = try allocator.dupeZ(u8, "reply"),
+        .author = try allocator.dupeSentinel(u8, "Codex", 0),
+        .body = try allocator.dupeSentinel(u8, "reply", 0),
         .message_id = try allocator.dupe(u8, "m:reply"),
     });
     // The refresh reported durable end 13 while the live end is 12; a
@@ -20310,8 +20310,8 @@ test "async transcript hydration commits by identity into an unfocused thread ex
     thread_x.persisted_message_offset = 2;
     try thread_x.messages.append(allocator, .{
         .role = .user,
-        .author = try allocator.dupeZ(u8, "You"),
-        .body = try allocator.dupeZ(u8, "tail prompt"),
+        .author = try allocator.dupeSentinel(u8, "You", 0),
+        .body = try allocator.dupeSentinel(u8, "tail prompt", 0),
     });
     try thread_x.transcript_layout_items.append(allocator, .{
         .message_index = 0,
@@ -21873,8 +21873,8 @@ test "projection continuity keeps live rows past a lagging tail but not past a r
     const ids = [_][]const u8{ "m1", "turn:t1:msg:1", "m2", "turn:t2:msg:1" };
     for (ids) |id| try current.messages.append(allocator, .{
         .role = .assistant,
-        .author = try allocator.dupeZ(u8, "Claude"),
-        .body = try allocator.dupeZ(u8, id),
+        .author = try allocator.dupeSentinel(u8, "Claude", 0),
+        .body = try allocator.dupeSentinel(u8, id, 0),
         .message_id = try allocator.dupe(u8, id),
     });
 
@@ -21885,8 +21885,8 @@ test "projection continuity keeps live rows past a lagging tail but not past a r
     defer lagging.deinit(allocator);
     for (ids[0..2], 0..) |id, index| try lagging.messages.append(allocator, .{
         .role = .assistant,
-        .author = try allocator.dupeZ(u8, "Claude"),
-        .body = try allocator.dupeZ(u8, if (index == 1) "updated reply" else id),
+        .author = try allocator.dupeSentinel(u8, "Claude", 0),
+        .body = try allocator.dupeSentinel(u8, if (index == 1) "updated reply" else id, 0),
         .message_id = try allocator.dupe(u8, id),
     });
     try prepareProjectionTranscriptContinuity(allocator, &current, &lagging);
@@ -21898,8 +21898,8 @@ test "projection continuity keeps live rows past a lagging tail but not past a r
     defer rewound.deinit(allocator);
     try rewound.messages.append(allocator, .{
         .role = .system,
-        .author = try allocator.dupeZ(u8, "Rewind"),
-        .body = try allocator.dupeZ(u8, "Rewound 1 turn"),
+        .author = try allocator.dupeSentinel(u8, "Rewind", 0),
+        .body = try allocator.dupeSentinel(u8, "Rewound 1 turn", 0),
         .message_id = try allocator.dupe(u8, "rewind-1-a:note"),
     });
     rewound.persisted_message_offset = 2;
@@ -21987,7 +21987,7 @@ test "M5-P4 fix5 production repair failure writes a spool that the next AppState
     try closing.applyPersisted(.{ .projects = &initial_projects });
     const project = &closing.project_controller.projects.items[0];
     allocator.free(project.label);
-    project.label = try allocator.dupeZ(u8, "Recovered after failed shutdown");
+    project.label = try allocator.dupeSentinel(u8, "Recovered after failed shutdown", 0);
     const thread = &project.threads.items[project.currentThreadIndex()];
     thread.setDraft("unsaved draft");
     closing.lifecycle.dirty = true;

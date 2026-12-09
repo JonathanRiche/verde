@@ -923,18 +923,18 @@ fn selfExePathAlloc(allocator: std.mem.Allocator) ![:0]u8 {
 /// hooks. Windows packages keep the GUI and console subsystem executables in
 /// separate directories because their names collide on case-insensitive disks.
 fn sessionCliPathAlloc(allocator: std.mem.Allocator) ![:0]u8 {
-    const executable = selfExePathAlloc(allocator) catch return allocator.dupeZ(u8, "verde");
+    const executable = selfExePathAlloc(allocator) catch return allocator.dupeSentinel(u8, "verde", 0);
     defer allocator.free(executable);
     if (builtin.os.tag != .windows) {
         const resolved = try resolvePosixCliPathAlloc(allocator, builtin.os.tag, executable);
         defer allocator.free(resolved);
-        return allocator.dupeZ(u8, resolved);
+        return allocator.dupeSentinel(u8, resolved, 0);
     }
 
     const resolved = resolveWindowsCliPathAlloc(allocator, executable) catch
-        return allocator.dupeZ(u8, executable);
+        return allocator.dupeSentinel(u8, executable, 0);
     defer allocator.free(resolved);
-    return allocator.dupeZ(u8, resolved);
+    return allocator.dupeSentinel(u8, resolved, 0);
 }
 
 fn resolvePosixCliPathAlloc(
@@ -1083,7 +1083,7 @@ pub fn daemonExecutablePath(allocator: std.mem.Allocator, exe_path: []const u8) 
         if (dir.len == 0) continue;
         const candidate = try std.fs.path.join(allocator, &.{ dir, exe_path });
         defer allocator.free(candidate);
-        const candidate_z = try allocator.dupeZ(u8, candidate);
+        const candidate_z = try allocator.dupeSentinel(u8, candidate, 0);
         if (std.c.access(candidate_z.ptr, std.c.X_OK) == 0) {
             allocator.free(candidate_z);
             return allocator.dupe(u8, candidate);
@@ -1131,11 +1131,11 @@ const ChildIdentity = struct {
     mcp_token: ?[:0]u8,
 
     fn init(allocator: std.mem.Allocator, options: CreateOptions) !ChildIdentity {
-        const session_id = try allocator.dupeZ(u8, options.session_id);
+        const session_id = try allocator.dupeSentinel(u8, options.session_id, 0);
         errdefer allocator.free(session_id);
-        const project_id = try allocator.dupeZ(u8, options.project_id);
+        const project_id = try allocator.dupeSentinel(u8, options.project_id, 0);
         errdefer allocator.free(project_id);
-        const project_path = try allocator.dupeZ(u8, options.project_path);
+        const project_path = try allocator.dupeSentinel(u8, options.project_path, 0);
         errdefer allocator.free(project_path);
         const dock_id = try std.fmt.allocPrintSentinel(allocator, "{d}", .{options.dock_id}, 0);
         errdefer allocator.free(dock_id);
@@ -1144,11 +1144,11 @@ const ChildIdentity = struct {
 
         const live_endpoint_text = try platform_live_endpoint.alloc(allocator, options.pref_path);
         defer allocator.free(live_endpoint_text);
-        const live_endpoint = try allocator.dupeZ(u8, live_endpoint_text);
+        const live_endpoint = try allocator.dupeSentinel(u8, live_endpoint_text, 0);
         errdefer allocator.free(live_endpoint);
         const sessionizer_endpoint_text = try socketPath(allocator, options.pref_path);
         defer allocator.free(sessionizer_endpoint_text);
-        const sessionizer_endpoint = try allocator.dupeZ(u8, sessionizer_endpoint_text);
+        const sessionizer_endpoint = try allocator.dupeSentinel(u8, sessionizer_endpoint_text, 0);
         errdefer allocator.free(sessionizer_endpoint);
 
         const cli_path = try sessionCliPathAlloc(allocator);
@@ -1205,7 +1205,7 @@ const PosixPtyBackend = if (builtin.os.tag == .windows) struct {} else struct {
         cols: u16,
         rows: u16,
     ) !Self {
-        const cwd_z = try allocator.dupeZ(u8, cwd);
+        const cwd_z = try allocator.dupeSentinel(u8, cwd, 0);
         defer allocator.free(cwd_z);
 
         var master_fd: c_int = -1;
@@ -30624,26 +30624,26 @@ fn dupeCommand(allocator: std.mem.Allocator, args: []const []const u8) ![][:0]u8
         command[index] = if (index == 0)
             try resolveExecutableArg(allocator, arg)
         else
-            try allocator.dupeZ(u8, arg);
+            try allocator.dupeSentinel(u8, arg, 0);
         initialized += 1;
     }
     return command;
 }
 
 fn resolveExecutableArg(allocator: std.mem.Allocator, arg: []const u8) ![:0]u8 {
-    if (std.mem.indexOfScalar(u8, arg, '/') != null) return allocator.dupeZ(u8, arg);
-    const path_ptr = std.c.getenv("PATH") orelse return allocator.dupeZ(u8, arg);
+    if (std.mem.indexOfScalar(u8, arg, '/') != null) return allocator.dupeSentinel(u8, arg, 0);
+    const path_ptr = std.c.getenv("PATH") orelse return allocator.dupeSentinel(u8, arg, 0);
     const path_value = std.mem.span(path_ptr);
     var iterator = std.mem.splitScalar(u8, path_value, ':');
     while (iterator.next()) |dir| {
         if (dir.len == 0) continue;
         const candidate = try std.fs.path.join(allocator, &.{ dir, arg });
         defer allocator.free(candidate);
-        const candidate_z = try allocator.dupeZ(u8, candidate);
+        const candidate_z = try allocator.dupeSentinel(u8, candidate, 0);
         if (std.c.access(candidate_z.ptr, std.c.X_OK) == 0) return candidate_z;
         allocator.free(candidate_z);
     }
-    return allocator.dupeZ(u8, arg);
+    return allocator.dupeSentinel(u8, arg, 0);
 }
 
 fn freeCommand(allocator: std.mem.Allocator, command: []const [:0]u8) void {
@@ -33763,7 +33763,7 @@ test "durable turn commit is exactly once and interrupt sweep marks running rows
         .durability_pending = true,
         .error_message = try allocator.dupe(u8, "Provider login expired."),
         .failure_reason = .provider_not_authenticated,
-        .generated_title = try allocator.dupeZ(u8, "Generated Commit Title"),
+        .generated_title = try allocator.dupeSentinel(u8, "Generated Commit Title", 0),
         .user_message_id = try allocator.dupe(u8, "user-1"),
     };
     turn.appendStringEvent(allocator, "failed", "message", "Provider login expired.");

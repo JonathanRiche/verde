@@ -1197,7 +1197,7 @@ fn parseStringArrayField(allocator: std.mem.Allocator, value: std.json.Value, fi
     }
     for (field_value.array.items) |item| {
         if (item != .string) continue;
-        try items.append(allocator, try allocator.dupeZ(u8, item.string));
+        try items.append(allocator, try allocator.dupeSentinel(u8, item.string, 0));
     }
     return try items.toOwnedSlice(allocator);
 }

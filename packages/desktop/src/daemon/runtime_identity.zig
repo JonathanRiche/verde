@@ -154,7 +154,7 @@ fn classifyDatabase(
     if (stat.kind != .file) return error.InvalidRuntimeDatabase;
     if (stat.size == 0) return .fresh;
 
-    const path_z = try allocator.dupeZ(u8, db_path);
+    const path_z = try allocator.dupeSentinel(u8, db_path, 0);
     defer allocator.free(path_z);
     const conn = zqlite.open(path_z, zqlite.OpenFlags.ReadOnly | zqlite.OpenFlags.EXResCode) catch
         return error.InvalidRuntimeDatabase;
@@ -448,7 +448,7 @@ test "pre-v8 database without sidecar upgrades and crash retry reuses pair" {
     const paths = try testPaths(&tmp);
     defer freeTestPaths(paths);
 
-    const db_path_z = try std.testing.allocator.dupeZ(u8, paths.db);
+    const db_path_z = try std.testing.allocator.dupeSentinel(u8, paths.db, 0);
     defer std.testing.allocator.free(db_path_z);
     {
         const conn = try zqlite.open(db_path_z, zqlite.OpenFlags.Create | zqlite.OpenFlags.EXResCode);
@@ -487,7 +487,7 @@ test "sidecar-first crash seam remains recoverable before SQLite commit" {
 
     // SQLite may have created a zero-version header before the migration
     // transaction committed. It still has no authoritative identity pair.
-    const db_path_z = try std.testing.allocator.dupeZ(u8, paths.db);
+    const db_path_z = try std.testing.allocator.dupeSentinel(u8, paths.db, 0);
     defer std.testing.allocator.free(db_path_z);
     {
         const conn = try zqlite.open(db_path_z, zqlite.OpenFlags.Create | zqlite.OpenFlags.EXResCode);

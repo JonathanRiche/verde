@@ -342,25 +342,25 @@ const NodeNames = struct {
     fn moduleArgs(self: NodeNames, buffer: []u8) ?[:0]const u8 {
         // Low session priority keeps WirePlumber from making the virtual
         // nodes the system default while Live runs.
-        return std.fmt.bufPrintZ(buffer,
+        return std.fmt.bufPrintSentinel(buffer,
             \\{{ library.name = aec/libspa-aec-webrtc audio.channels = 1 audio.position = [ MONO ]
             \\ capture.props = {{ node.name = "verde-live-aec-capture-{d}" node.passive = true }}
             \\ source.props = {{ node.name = "verde-live-aec-source-{d}" node.description = "Verde Live (echo cancelled)" priority.session = 0 priority.driver = 0 }}
             \\ sink.props = {{ node.name = "verde-live-aec-sink-{d}" node.description = "Verde Live (echo reference)" priority.session = 0 priority.driver = 0 }}
             \\ playback.props = {{ node.name = "verde-live-aec-playback-{d}" node.passive = true }} }}
-        , .{ self.pid, self.pid, self.pid, self.pid }) catch null;
+        , .{ self.pid, self.pid, self.pid, self.pid }, 0) catch null;
     }
 
     fn streamProps(self: NodeNames, buffer: []u8, direction: enum { capture, playback }, echo_cancel: bool) ?[:0]const u8 {
         const category = if (direction == .capture) "Capture" else "Playback";
         const node = if (direction == .capture) "verde-live-mic" else "verde-live-voice";
         const target_kind = if (direction == .capture) "source" else "sink";
-        if (!echo_cancel) return std.fmt.bufPrintZ(buffer,
+        if (!echo_cancel) return std.fmt.bufPrintSentinel(buffer,
             \\media.type=Audio media.category={s} media.role=Communication application.name=Verde node.name={s}
-        , .{ category, node }) catch null;
-        return std.fmt.bufPrintZ(buffer,
+        , .{ category, node }, 0) catch null;
+        return std.fmt.bufPrintSentinel(buffer,
             \\media.type=Audio media.category={s} media.role=Communication application.name=Verde node.name={s} target.object=verde-live-aec-{s}-{d} node.dont-fallback=true
-        , .{ category, node, target_kind, self.pid }) catch null;
+        , .{ category, node, target_kind, self.pid }, 0) catch null;
     }
 };
 

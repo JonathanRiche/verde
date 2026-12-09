@@ -157,7 +157,7 @@ pub const Terminal = struct {
     fn deviceAttributes(_: *Handler) DeviceAttributes {
         return .{};
     }
-    fn reply(handler: *Handler, bytes: [:0]const u8) void {
+    fn reply(handler: *Handler, bytes: []const u8) void {
         const self: *Terminal = @fieldParentPtr("terminal", handler.terminal);
         if (self.replies.items.len + bytes.len > 65536) {
             self.reply_failed = true;
