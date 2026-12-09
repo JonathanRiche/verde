@@ -256,7 +256,7 @@ internal fun CompanionSheet(
                         CompanionConversation(transcript, active, knownThreads, voice, onBrain = { brainOnly = true },
                             onSelection = { companion.persistBrain(active, it) },
                             onCitation = { onCitation(active.workspace_id, it) },
-                            onOpenThread = { onOpenChat(active.workspace_id, it) },
+                            onOpenThread = { childId -> onOpenChat(knownThreads.find { it.thread_id == childId }?.workspace_id ?: active.workspace_id, childId) },
                             onRetry = { browse.refresh(); companion.refresh(); transcript.retry() })
                     }
                     state.view?.can_edit != true -> Centered {

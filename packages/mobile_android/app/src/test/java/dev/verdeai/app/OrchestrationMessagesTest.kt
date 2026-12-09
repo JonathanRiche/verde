@@ -85,4 +85,55 @@ class OrchestrationMessagesTest {
         val parsed = childNotifications("user", "$a\n\n$b")!!
         assertEquals(listOf("saw </child_reply> here", "ok"), parsed.map { it.reply })
     }
+
+    @Test fun companionCompactedHistoricalNotificationParsesAsChildCard() {
+        // Exact captured shape written by daemon `compactCompanionStoredBody` when a companion's
+        // stored `[Verde child status notification]` exceeds 4096 bytes.
+        val truncatedFenced = "[Verde child status notification]\n" +
+            "Child chat: cli-thread-1796756877156-4adba9f61a6f140c\n" +
+            "Turn: cli-turn-1796777298278-16280c4dc126aa95\n" +
+            "Status: completed\n" +
+            "<child_reply>\n" +
+            "We traced the slow open and shipped updated internal builds.\n\n" +
+            "### 1. Physical Evidence & Comparison\n\n" +
+            "**Physical read-only Lightning evidence** confirmed SQLite took 0.46 ms.\n" +
+            "\u2026 [truncated for transcript performance]\n" +
+            "</child_reply>"
+        val parsed = childNotification("user", truncatedFenced)!!
+        assertEquals("cli-thread-1796756877156-4adba9f61a6f140c", parsed.childId)
+        assertEquals(ChildStatus.Completed, parsed.status)
+        assertFalse(parsed.reply.contains("<child_reply>"))
+        assertFalse(parsed.reply.contains("</child_reply>"))
+        assertFalse(parsed.reply.contains("Child chat:"))
+        assertTrue(parsed.reply.startsWith("We traced the slow open and shipped updated internal builds."))
+        assertTrue(parsed.reply.endsWith("\u2026 [truncated for transcript performance]"))
+        assertEquals("We traced the slow open and shipped updated internal builds.", childReplySummary(parsed.reply))
+
+        // Bare legacy notification truncated without </child_reply>.
+        val truncatedBare = "[Verde child status notification]\n" +
+            "Child chat: child-bare\nTurn: turn-1\nStatus: failed\n" +
+            "Build failed on step 2\n\u2026 [truncated for transcript performance]"
+        val bare = childNotification("user", truncatedBare)!!
+        assertEquals("child-bare", bare.childId)
+        assertEquals(ChildStatus.Failed, bare.status)
+        assertEquals("Build failed on step 2\n\u2026 [truncated for transcript performance]", bare.reply)
+
+        // Truncated right inside the trailing orchestration footer after </child_reply>.
+        val cutInFooter = "[Verde child status notification]\n" +
+            "Child chat: child-edge\nTurn: turn-2\nStatus: completed\n" +
+            "<child_reply>\nAll checks passed.\n</child_reply>\n" +
+            "Continue orchestration using this res\n\u2026 [truncated for transcript performance]\n</child_reply>"
+        val edge = childNotification("user", cutInFooter)!!
+        assertEquals("All checks passed.", edge.reply)
+
+        // Batched delivery whose final envelope was compacted at 4 KiB.
+        val first = notice("<child_reply>\nfirst complete\n</child_reply>", child = "child-a")
+        val batch = childNotifications("user", "$first\n\n$truncatedFenced")!!
+        assertEquals(listOf("child-a", "cli-thread-1796756877156-4adba9f61a6f140c"), batch.map { it.childId })
+        assertEquals("first complete", batch[0].reply)
+        assertTrue(batch[1].reply.startsWith("We traced the slow open"))
+
+        // Real user messages quoting the prefix without the daemon's footer or truncation marker stay user messages.
+        assertNull(childNotification("user", "[Verde child status notification]\nChild chat: c\nTurn: t\nStatus: completed\n<child_reply>\nhello\n</child_reply>"))
+    }
 }

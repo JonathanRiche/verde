@@ -621,7 +621,7 @@ internal fun CompanionScreen(
                         // Inside a companion's own chat `@` offers files, not companions.
                         CompositionLocalProvider(LocalCompanionMentions provides emptyList(), LocalCompanionAsk provides null) {
                             CompanionConversation(transcript, entry, known, voice, onBrain = onEdit, onCitation = { onCitation(entry.workspace_id, it) },
-                                onOpenThread = { onOpenChat(entry.workspace_id, it) }, inline = inline,
+                                onOpenThread = { childId -> onOpenChat(known.find { it.thread_id == childId }?.workspace_id ?: entry.workspace_id, childId) }, inline = inline,
                                 onSelection = { companion.persistBrain(entry, it) }, onRetry = onRetry, onHosts = onHosts)
                         }
                     } else Column(Modifier.fillMaxSize().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally,
