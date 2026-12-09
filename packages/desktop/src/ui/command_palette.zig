@@ -747,7 +747,7 @@ fn computeSwitcherLayout(state: *runtime.AppState, width: f32, height: f32) void
     }
     const strip_anchor = @import("workspace_strip.zig").workspaceSwitcherAnchor();
     const sidebar_anchor = sidebar.workspaceSwitcherAnchor();
-    const anchor = if ((state.isSidebarHidden() or sidebar_anchor.w <= 0.0) and strip_anchor.w > 0.0)
+    const anchor = if (strip_anchor.w > 0.0)
         strip_anchor
     else
         sidebar_anchor;

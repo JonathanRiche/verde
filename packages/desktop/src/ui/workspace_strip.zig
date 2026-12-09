@@ -99,7 +99,7 @@ pub const HitKind = enum {
     scroll_right,
 };
 
-const StripHit = struct {
+pub const StripHit = struct {
     rect: palette.Rect,
     kind: HitKind,
     project_index: usize,
@@ -137,6 +137,10 @@ var revealed_viewport_w: f32 = 0.0;
 /// closed.
 pub fn workspaceSwitcherAnchor() palette.Rect {
     return workspace_switcher_anchor;
+}
+
+pub fn hitSliceForTest() []const StripHit {
+    return strip_hits[0..strip_hit_count];
 }
 
 pub fn hasKeyboardFocus() bool {
@@ -278,8 +282,10 @@ pub fn render(state: *runtime.AppState, strip: palette.Rect) void {
     const sep_gap = theme.scaledUi(6.0);
     const narrow = strip.w < theme.scaledUi(960.0);
     const show_terminal_btn = context_index != null and strip.w >= theme.scaledUi(680.0);
-    const show_sidebar_toggle = state.isSidebarHidden();
-    const show_settings_btn = state.isSidebarHidden();
+    // Keep the exact same top tab strip controls in both sidebar-open and
+    // sidebar-closed states so toggling the activity sidebar never shifts tabs.
+    const show_sidebar_toggle = true;
+    const show_settings_btn = true;
     const show_companion_btn = state.isCompanionEnabled();
     const companion_labeled = show_companion_btn and !narrow;
     const needs_total = if (show_companion_btn) companion_ui.sidebarNeedsYouTotal(state) else 0;
@@ -289,12 +295,24 @@ pub fn render(state: *runtime.AppState, strip: palette.Rect) void {
     if (show_sidebar_toggle) {
         const toggle_rect = tabRect(strip, x, btn_w);
         const toggle_hovered = hovered_hit == strip_hit_count;
-        if (toggle_hovered) queueRoundedRectClipped(state, toggle_rect, paletteColor(theme.ui.surfaceRowHover()), theme.scaledUi(TAB_RADIUS_UI), strip);
-        sidebar.queueSidebarToggleGlyph(state, toggle_rect, false, toggle_hovered, strip);
-        const background = if (has_projects) backgroundActivityPip(state, project_index) else null;
+        const sidebar_open = !state.isSidebarHidden();
+        if (sidebar_open) {
+            state.palette_overlay_batch.panel(
+                state.allocator,
+                theme.ui.snapEdges(toggle_rect),
+                paletteColor(theme.ui.surfaceSelected()),
+                paletteColor(theme.ui.borderSelected()),
+                theme.scaledUi(TAB_RADIUS_UI),
+                theme.ui.hairlineWidth(),
+            ) catch {};
+        } else if (toggle_hovered) {
+            queueRoundedRectClipped(state, toggle_rect, paletteColor(theme.ui.surfaceRowHover()), theme.scaledUi(TAB_RADIUS_UI), strip);
+        }
+        sidebar.queueSidebarToggleGlyph(state, toggle_rect, sidebar_open, toggle_hovered or sidebar_open, strip);
+        const background = if (!sidebar_open and has_projects) backgroundActivityPip(state, project_index) else null;
         if (background) |bg| queueCountBadge(state, toggle_rect, strip, bg.working + bg.waiting, bg.pip.color);
         addHit(toggle_rect, .sidebar_toggle, project_index, 0);
-        const toggle_tip = sidebar.shortcutTooltip(state, "Show sidebar", "toggle_sidebar_hidden");
+        const toggle_tip = sidebar.shortcutTooltip(state, if (sidebar_open) "Hide sidebar" else "Show sidebar", "toggle_sidebar_hidden");
         const tip = if (background) |bg| blk: {
             var activity_buf: [64]u8 = undefined;
             const activity = backgroundActivityLabel(&activity_buf, bg.working, bg.waiting);
@@ -1289,7 +1307,7 @@ pub fn handlePaletteMouseButton(state: *runtime.AppState, x: f32, y: f32, down: 
 
 pub fn activateHit(state: *runtime.AppState, hit: StripHit) void {
     switch (hit.kind) {
-        .sidebar_toggle => state.setSidebarHidden(false),
+        .sidebar_toggle => state.toggleSidebarHidden(),
         .workspace_switcher => state.openWorkspaceSwitcher(),
         .tab => {
             if (hit.project_index < state.project_controller.projects.items.len) {

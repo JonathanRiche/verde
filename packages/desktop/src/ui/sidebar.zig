@@ -112,6 +112,14 @@ const SidebarHitKind = enum {
     companion_row,
     /// "Companions here" strip entry (`project_index` = roster index).
     companion_here,
+    /// Activity sidebar thread row (`project_index`, `thread_index`): independent of pane layout.
+    activity_thread,
+    /// Activity sidebar terminal row (`project_index`, `thread_index` = dock_id).
+    activity_terminal,
+    /// Inline pin/unpin toggle on a thread activity row.
+    pin_thread,
+    /// Collapsible "Done" section header in the activity sidebar (collapsed by default).
+    done_section_toggle,
 };
 
 const SidebarHit = struct {
@@ -234,6 +242,7 @@ const SidebarContextMenuAction = enum {
     workspace_import_opencode,
     workspace_import_claude,
     workspace_archive,
+    thread_toggle_pin,
     thread_open_tui,
     thread_open_chat,
     thread_rename,
@@ -280,6 +289,17 @@ var sidebar_menu_key_visible: bool = false;
 
 var settings_hovered: bool = false;
 var add_workspace_hovered: bool = false;
+var done_section_expanded: bool = false;
+var done_toggle_hovered: bool = false;
+var hovered_pin_key: ?FocusKey = null;
+
+pub fn isDoneSectionExpanded() bool {
+    return done_section_expanded;
+}
+
+pub fn setDoneSectionExpanded(expanded: bool) void {
+    done_section_expanded = expanded;
+}
 /// Hovered COMPANIONS control (kind and row) to repaint only on change.
 var companions_hover: ?FocusKey = null;
 var terminal_action_hovered: ?usize = null;
@@ -494,8 +514,8 @@ fn addFocusStop(rect: palette.Rect, clip: palette.Rect, kind: SidebarHitKind, pr
 fn focusBand(kind: SidebarHitKind) u8 {
     return switch (kind) {
         .collapse, .companions, .companions_toggle, .companions_add, .companion_row, .companion_here, .workspace_switcher, .add_workspace, .command_palette, .new_thread, .new_terminal => 0,
-        .open_pane => 1, // ACTIVE cluster rows
-        .open_pane_reorder => 2, // OPEN rows
+        .open_pane => 1, // legacy ACTIVE cluster rows
+        .open_pane_reorder, .activity_thread, .activity_terminal, .pin_thread, .done_section_toggle => 2, // Activity list rows
         .settings => 3,
     };
 }
@@ -883,7 +903,8 @@ pub fn systemCursorAt(x: f32, y: f32) ?palette.platform.CursorShape {
 
 pub fn handlePaletteMouseMotion(state: *runtime.AppState, x: f32, y: f32) void {
     if (state.isSidebarHidden()) {
-        const reveal = x <= theme.scaledUi(HIDDEN_SIDEBAR_EDGE_REVEAL_CSS) or rectContainsPoint(palette_sidebar_rect, x, y);
+        const edge_min_y: f32 = if (workspace_strip.isVisible(state)) workspace_strip.height() else 0.0;
+        const reveal = (y >= edge_min_y and x <= theme.scaledUi(HIDDEN_SIDEBAR_EDGE_REVEAL_CSS)) or rectContainsPoint(palette_sidebar_rect, x, y);
         state.setSidebarHoverRevealed(reveal);
     }
 
@@ -895,6 +916,8 @@ pub fn handlePaletteMouseMotion(state: *runtime.AppState, x: f32, y: f32) void {
     var new_switcher_hover = false;
     var new_settings_hover = false;
     var new_add_workspace_hover = false;
+    var new_done_toggle_hover = false;
+    var new_pin_hover: ?FocusKey = null;
     var new_companions_hover: ?FocusKey = null;
     if (rectContainsPoint(palette_sidebar_rect, x, y)) {
         // Walk hits in reverse so later (visually-topmost) rows win when
@@ -915,6 +938,10 @@ pub fn handlePaletteMouseMotion(state: *runtime.AppState, x: f32, y: f32) void {
                 .add_workspace => new_add_workspace_hover = true,
                 .command_palette => new_search_hover = true,
                 .settings => new_settings_hover = true,
+                .done_section_toggle => new_done_toggle_hover = true,
+                .pin_thread => {
+                    if (new_pin_hover == null) new_pin_hover = .{ .kind = .pin_thread, .project_index = hit.project_index, .thread_index = hit.thread_index };
+                },
                 .companions, .companions_toggle, .companions_add, .companion_row, .companion_here => {
                     if (new_companions_hover == null) new_companions_hover = .{ .kind = hit.kind, .project_index = hit.project_index, .thread_index = 0 };
                 },
@@ -928,8 +955,13 @@ pub fn handlePaletteMouseMotion(state: *runtime.AppState, x: f32, y: f32) void {
     const search_changed = search_trigger_hovered != new_search_hover;
     const switcher_changed = switcher_trigger_hovered != new_switcher_hover;
     const settings_changed = settings_hovered != new_settings_hover;
-    const add_workspace_changed = add_workspace_hovered != new_add_workspace_hover or !std.meta.eql(companions_hover, new_companions_hover);
+    const add_workspace_changed = add_workspace_hovered != new_add_workspace_hover or
+        done_toggle_hovered != new_done_toggle_hover or
+        !std.meta.eql(hovered_pin_key, new_pin_hover) or
+        !std.meta.eql(companions_hover, new_companions_hover);
     companions_hover = new_companions_hover;
+    done_toggle_hovered = new_done_toggle_hover;
+    hovered_pin_key = new_pin_hover;
     var new_scrollbar_hover = false;
     for (scrollbar_bands[0..scrollbar_band_count]) |band| {
         if (rectContainsPoint(band, x, y)) new_scrollbar_hover = true;
@@ -985,13 +1017,12 @@ pub fn handlePaletteMouseButton(state: *runtime.AppState, x: f32, y: f32, down: 
 /// an open Companion (fully hidden when it is expanded), so it steps aside.
 fn stepCompanionAsideFor(state: *runtime.AppState, kind: SidebarHitKind) void {
     switch (kind) {
-        .open_pane, .open_pane_reorder, .new_thread, .new_terminal => if (state.isCompanionEnabled() and state.companion_controller.visibility == .sidecar_open) state.closeCompanion(),
+        .open_pane, .open_pane_reorder, .activity_thread, .activity_terminal, .new_thread, .new_terminal => if (state.isCompanionEnabled() and state.companion_controller.visibility == .sidecar_open) state.closeCompanion(),
         else => {},
     }
 }
 
 /// Runs a rail control's action: a click, or Enter/Space on its focus ring.
-/// A pane row (reorderable or not) focuses its pane.
 fn activatePaletteHit(state: *runtime.AppState, hit: SidebarHit) void {
     stepCompanionAsideFor(state, hit.kind);
     switch (hit.kind) {
@@ -1007,6 +1038,24 @@ fn activatePaletteHit(state: *runtime.AppState, hit: SidebarHit) void {
         },
         .open_pane, .open_pane_reorder => {
             state.focusWorkspaceOpenPaneFromSidebar(hit.project_index, @intCast(hit.thread_index));
+        },
+        .activity_thread => {
+            focusActivityThread(state, hit.project_index, hit.thread_index);
+        },
+        .activity_terminal => {
+            focusActivityTerminal(state, hit.project_index, @intCast(hit.thread_index));
+        },
+        .pin_thread => {
+            if (hit.project_index < state.project_controller.projects.items.len) {
+                const project = &state.project_controller.projects.items[hit.project_index];
+                if (hit.thread_index < project.threads.items.len) {
+                    _ = state.toggleSidebarThreadPinned(project.id, project.threads.items[hit.thread_index].local_thread_id);
+                }
+            }
+        },
+        .done_section_toggle => {
+            done_section_expanded = !done_section_expanded;
+            state.markDirty();
         },
         .command_palette => {
             state.openCommandPalette(null);
@@ -1087,6 +1136,26 @@ pub fn handlePaletteSecondaryMouseButton(state: *runtime.AppState, x: f32, y: f3
                 state.noteInteraction();
                 state.markDirty();
                 return true;
+            },
+            .activity_thread, .pin_thread => {
+                if (hit.project_index < state.project_controller.projects.items.len and
+                    hit.thread_index < state.project_controller.projects.items[hit.project_index].threads.items.len)
+                {
+                    state.workspace_header_open_menu_open = false;
+                    state.sidebar_context_menu_anchor_x = x;
+                    state.sidebar_context_menu_anchor_y = y;
+                    sidebar_menu_anchor_row = hit.rect;
+                    state.sidebar_context_menu_project_index = hit.project_index;
+                    state.sidebar_context_menu_thread_index = hit.thread_index;
+                    state.sidebar_context_menu_kind = .thread;
+                    state.sidebar_context_menu_open = true;
+                    sidebar_menu_key_index = null;
+                    sidebar_menu_key_visible = false;
+                    state.blurPaletteComposer();
+                    state.noteInteraction();
+                    state.markDirty();
+                    return true;
+                }
             },
             .open_pane, .open_pane_reorder => {
                 if (openPaneChatThreadIndex(state, hit.project_index, @intCast(hit.thread_index))) |thread_index| {
@@ -1552,6 +1621,14 @@ fn activateSidebarContextMenuRow(state: *runtime.AppState, idx: usize) void {
         .workspace_import_opencode => state.beginThreadImport(pi, .opencode),
         .workspace_import_claude => state.beginThreadImport(pi, .claude),
         .workspace_archive => state.closeProjectAtIndex(pi),
+        .thread_toggle_pin => {
+            if (pi < state.project_controller.projects.items.len) {
+                const project = &state.project_controller.projects.items[pi];
+                if (ti < project.threads.items.len) {
+                    _ = state.toggleSidebarThreadPinned(project.id, project.threads.items[ti].local_thread_id);
+                }
+            }
+        },
         .thread_open_tui => state.openThreadInTui(pi, ti),
         .thread_open_chat => state.openThreadInChat(pi, ti),
         .thread_rename => state.beginThreadRename(pi, ti),
@@ -1644,6 +1721,7 @@ fn appendSidebarContextMenuRow(action: SidebarContextMenuAction, enabled: bool, 
 /// terminal menus (comment = chat, terminal, edit = rename, close).
 fn sidebarMenuActionGlyph(action: SidebarContextMenuAction) []const u8 {
     return switch (action) {
+        .thread_toggle_pin => NF_COD_PINNED,
         .workspace_new_chat, .thread_open_chat => "\u{EA6B}", // comment
         .workspace_open_codex_tui, .workspace_open_terminal, .workspace_herdr_focus_terminal, .thread_open_tui => NF_COD_TERMINAL,
         .workspace_herdr_handoff => "\u{EAC3}", // cloud-upload
@@ -1781,6 +1859,7 @@ fn renderSidebarContextMenu(state: *runtime.AppState, sidebar_rect: palette.Rect
             var can_handoff = true;
             var provider: Provider = .opencode;
             var in_tui = false;
+            var is_pinned = false;
             if (pi < state.project_controller.projects.items.len) {
                 const proj = state.project_controller.projects.items[pi];
                 if (ti < proj.threads.items.len) {
@@ -1790,8 +1869,10 @@ fn renderSidebarContextMenu(state: *runtime.AppState, sidebar_rect: palette.Rect
                     can_handoff = !th.isSendPendingForUi();
                     provider = th.provider;
                     in_tui = state.threadIsOpenInTui(pi, ti);
+                    is_pinned = state.isSidebarThreadPinned(proj.id, th.local_thread_id);
                 }
             }
+            appendSidebarContextMenuRow(.thread_toggle_pin, true, if (is_pinned) "Unpin from sidebar" else "Pin to sidebar");
             appendSidebarContextMenuRow(.thread_rename, true, "Rename chat");
             appendSidebarContextMenuRow(.thread_regenerate_title, can_regenerate_title, "Regenerate title");
             appendSidebarContextMenuRow(.thread_sync, can_sync, "Sync thread");
@@ -1801,7 +1882,10 @@ fn renderSidebarContextMenu(state: *runtime.AppState, sidebar_rect: palette.Rect
             } else {
                 appendSidebarContextMenuRow(.thread_open_tui, can_sync, openTuiLabel(provider));
             }
-            appendSidebarContextMenuRow(.thread_close_pane, threadPaneId(state, pi, ti) != null, "Close pane");
+            // No pane-layout controls in the activity sidebar when the top tab strip is active.
+            if (!workspace_strip.isVisible(state)) {
+                appendSidebarContextMenuRow(.thread_close_pane, threadPaneId(state, pi, ti) != null, "Close pane");
+            }
         },
     }
 
@@ -1870,6 +1954,227 @@ fn renderSidebarContextMenu(state: *runtime.AppState, sidebar_rect: palette.Rect
 /// one header row tall and surface live work through the cluster. The cluster
 /// stays visible while the tree scrolls, and overflows internally after
 /// ~10 rows so a busy machine cannot bury the tree.
+pub const ActivityBucket = enum {
+    pinned,
+    active,
+    done,
+};
+
+pub const ActivityTarget = union(enum) {
+    thread: usize,
+    terminal: u32,
+};
+
+pub const ActivityRow = struct {
+    project_index: usize,
+    target: ActivityTarget,
+    bucket: ActivityBucket,
+    status: native_state.SurfaceStatus,
+    running: bool = false,
+    chat_background: bool = false,
+    has_agent_wait: bool = false,
+    pinned: bool = false,
+    pin_order: usize = 0,
+    sort_ms: i64 = 0,
+};
+
+pub const ActivityPartition = struct {
+    pinned: []const ActivityRow,
+    active: []const ActivityRow,
+    done: []const ActivityRow,
+};
+
+fn sidebarPinIndex(state: *const runtime.AppState, workspace_id: []const u8, local_thread_id: []const u8) ?usize {
+    if (workspace_id.len == 0 or local_thread_id.len == 0) return null;
+    for (state.sidebar_pinned_threads.items, 0..) |entry, idx| {
+        if (entry.len == workspace_id.len + 1 + local_thread_id.len and
+            entry[workspace_id.len] == '\t' and
+            std.mem.eql(u8, entry[0..workspace_id.len], workspace_id) and
+            std.mem.eql(u8, entry[workspace_id.len + 1 ..], local_thread_id))
+        {
+            return idx;
+        }
+    }
+    return null;
+}
+
+/// Collects sidebar activity items directly from threads and terminal surfaces,
+/// completely independent of workspace pane/tab layout.
+/// - `pinned`: user-pinned threads in pinned order, irrespective of activity or completion.
+/// - `active`: genuinely in-flight current work only (working/waiting/background/linked agents).
+/// - `done`: completed or settled work (collapsed by default in the sidebar).
+pub fn collectActivityRows(state: *runtime.AppState, all_scope: bool, out: []ActivityRow) ActivityPartition {
+    const projects = state.project_controller.projects.items;
+    const selected_index = state.sidebarProjectIndex();
+    var count: usize = 0;
+
+    for (projects, 0..) |*project, project_index| {
+        if (runtime.AppState.isCompanionsWorkspace(project)) continue;
+        if (!all_scope and project_index != selected_index) continue;
+
+        for (project.threads.items, 0..) |*thread, thread_index| {
+            if (count >= out.len) break;
+            if (thread.isSubagentView() or thread.archived) continue;
+            const pin_order = sidebarPinIndex(state, project.id, thread.local_thread_id);
+            const is_pinned = pin_order != null;
+            const activity = thread.activityStatusForUi();
+            const status = chatSurfaceStatusForUi(thread);
+            const agent_activity = chatAgentActivity(state, project, thread);
+            const running = activity == .working;
+            const chat_background = activity == .background;
+            const has_agent_wait = agent_activity.waiting();
+            const is_active = running or chat_background or activity == .waiting or
+                status == .working or status == .waiting or has_agent_wait;
+            const has_done_work = thread.committed or thread.completion_pending or
+                thread.messages.items.len > 0 or status == .@"error";
+
+            const bucket: ActivityBucket = if (is_pinned)
+                .pinned
+            else if (is_active)
+                .active
+            else if (has_done_work)
+                .done
+            else
+                continue;
+
+            const sort_ms: i64 = if (is_active)
+                @max(thread.sendStartedAtMsForUi() orelse 0, thread.last_activity_at *| std.time.ms_per_s)
+            else
+                @max(thread.completed_at_ms, thread.last_activity_at *| std.time.ms_per_s);
+
+            out[count] = .{
+                .project_index = project_index,
+                .target = .{ .thread = thread_index },
+                .bucket = bucket,
+                .status = status,
+                .running = running,
+                .chat_background = chat_background,
+                .has_agent_wait = has_agent_wait,
+                .pinned = is_pinned,
+                .pin_order = pin_order orelse 0,
+                .sort_ms = sort_ms,
+            };
+            count += 1;
+        }
+
+        for (project.terminal_docks.items) |*entry| {
+            if (count >= out.len) break;
+            const surface = state.projectTerminalSurface(project_index, entry.id) orelse continue;
+            const display_status = state.terminalSurfaceDisplayStatus(surface);
+            const running = !surface.completion_pending and surface.status == .working;
+            const bucket: ActivityBucket = switch (display_status) {
+                .working, .waiting => .active,
+                .done, .@"error" => .done,
+                .idle => continue,
+            };
+            const sort_ms: i64 = if (surface.completion_pending and surface.completed_at_ms > 0)
+                surface.completed_at_ms
+            else
+                surface.status_changed_at_ms;
+            out[count] = .{
+                .project_index = project_index,
+                .target = .{ .terminal = entry.id },
+                .bucket = bucket,
+                .status = display_status,
+                .running = running,
+                .sort_ms = sort_ms,
+            };
+            count += 1;
+        }
+    }
+
+    const slice = out[0..count];
+    std.sort.insertion(ActivityRow, slice, {}, activityRowLessThan);
+
+    var pinned_end: usize = 0;
+    while (pinned_end < slice.len and slice[pinned_end].bucket == .pinned) : (pinned_end += 1) {}
+    var active_end = pinned_end;
+    while (active_end < slice.len and slice[active_end].bucket == .active) : (active_end += 1) {}
+    return .{
+        .pinned = slice[0..pinned_end],
+        .active = slice[pinned_end..active_end],
+        .done = slice[active_end..],
+    };
+}
+
+fn activityRowLessThan(_: void, a: ActivityRow, b: ActivityRow) bool {
+    const ba = @intFromEnum(a.bucket);
+    const bb = @intFromEnum(b.bucket);
+    if (ba != bb) return ba < bb;
+    return switch (a.bucket) {
+        .pinned => a.pin_order < b.pin_order,
+        .active => blk: {
+            const a_wait = a.status == .waiting;
+            const b_wait = b.status == .waiting;
+            if (a_wait != b_wait) break :blk a_wait;
+            if (a.sort_ms != b.sort_ms) break :blk a.sort_ms > b.sort_ms;
+            if (a.project_index != b.project_index) break :blk a.project_index < b.project_index;
+            break :blk false;
+        },
+        .done => blk: {
+            if (a.sort_ms != b.sort_ms) break :blk a.sort_ms > b.sort_ms;
+            if (a.project_index != b.project_index) break :blk a.project_index < b.project_index;
+            break :blk false;
+        },
+    };
+}
+
+/// Focuses an activity thread without disturbing unrelated tabs or pane splits:
+/// if a pane already hosts the thread, focuses it; otherwise opens it in the workspace.
+fn focusActivityThread(state: *runtime.AppState, project_index: usize, thread_index: usize) void {
+    if (project_index >= state.project_controller.projects.items.len) return;
+    if (thread_index >= state.project_controller.projects.items[project_index].threads.items.len) return;
+    if (threadPaneId(state, project_index, thread_index)) |pane_id| {
+        state.focusWorkspaceOpenPaneFromSidebar(project_index, pane_id);
+        return;
+    }
+    state.selectThreadForProject(project_index, thread_index);
+}
+
+fn focusActivityTerminal(state: *runtime.AppState, project_index: usize, dock_id: u32) void {
+    if (project_index >= state.project_controller.projects.items.len) return;
+    const project = &state.project_controller.projects.items[project_index];
+    if (project.workspace_layout.visibleTerminalPaneIdForDock(dock_id)) |pane_id| {
+        state.focusWorkspaceOpenPaneFromSidebar(project_index, pane_id);
+        return;
+    }
+    _ = state.selectProjectAtIndex(project_index);
+    _ = state.openTerminalPaneForProjectIndex(project_index);
+}
+
+fn focusActivityRow(state: *runtime.AppState, row: ActivityRow) void {
+    switch (row.target) {
+        .thread => |ti| focusActivityThread(state, row.project_index, ti),
+        .terminal => |dock_id| focusActivityTerminal(state, row.project_index, dock_id),
+    }
+}
+
+fn isActivityRowSelected(state: *const runtime.AppState, row: ActivityRow) bool {
+    if (state.companionMainViewActive() or @import("needs_you_view.zig").isOpen()) return false;
+    if (row.project_index != state.sidebarProjectIndex()) return false;
+    if (row.project_index >= state.project_controller.projects.items.len) return false;
+    const project = &state.project_controller.projects.items[row.project_index];
+    const focused_pane_id = project.workspace_layout.focused_pane_id orelse return switch (row.target) {
+        .thread => |ti| ti == project.selected_thread_index,
+        .terminal => false,
+    };
+    const pane = project.workspace_layout.paneById(focused_pane_id) orelse return false;
+    return switch (row.target) {
+        .thread => |ti| switch (pane.ref) {
+            .chat => |ref| ref.thread_index == ti,
+            .terminal => |ref| ti < project.threads.items.len and project.threads.items[ti].tui_dock_id == ref.dock_id,
+            else => false,
+        },
+        .terminal => |dock_id| switch (pane.ref) {
+            .terminal => |ref| ref.dock_id == dock_id,
+            else => false,
+        },
+    };
+}
+
+/// Sidebar activity view: Search, Needs you + Companions, Activity scope filter,
+/// then a unified scrolling Activity list with Pinned, Active (current work only),
+/// and Done (collapsed by default). Completely independent of workspace pane layout.
 fn renderPaletteExpandedSidebar(state: *runtime.AppState, rect: palette.Rect) void {
     const pad_x = theme.scaledUi(SIDEBAR_PAD_X_CSS);
     const rail_w = @max(rect.w - pad_x * 2.0, theme.scaledUi(140.0));
@@ -1877,31 +2182,26 @@ fn renderPaletteExpandedSidebar(state: *runtime.AppState, rect: palette.Rect) vo
     const projects = state.project_controller.projects.items;
     const selected_index = state.sidebarProjectIndex();
     const has_selected = selected_index < projects.len;
-    // Feed switcher recency: the selected workspace is the one in use.
     if (has_selected) workspace_identity.noteUsed(projects[selected_index].id, unixTimestampMs());
     const all_scope = state.sidebar_all_workspaces or !has_selected;
+    const has_top_strip = workspace_strip.isVisible(state);
     open_rows_recency_sorted = all_scope;
+    open_rows_chip_every_row = all_scope;
 
-    // Pinned chrome, top to bottom: header (logo + toggle), search pill with
-    // new chat / new terminal, "Needs you" + COMPANIONS, then the workspace
-    // switcher between hairlines (it divides companions from the thread
-    // lists), "Companions here", and the lists. Chrome paints AFTER the list
-    // (over a panel strip) so rows scrolled into the band are covered.
+    // When the unified top tab strip is active, it owns the sidebar toggle,
+    // new chat/terminal actions, and Settings gear, so the sidebar omits those
+    // duplicated chrome rows and starts cleanly with Search & Activity.
     const header_top = rect.y + theme.scaledUi(14.0);
     const header_h = theme.scaledUi(32.0);
     const search_h = theme.scaledUi(30.0);
-    const search_top = header_top + header_h + theme.scaledUi(8.0);
+    const search_top = if (has_top_strip) rect.y + theme.scaledUi(10.0) else header_top + header_h + theme.scaledUi(8.0);
     const companions_h = if (state.companionSidebarEntryVisible()) companionsSectionHeight(state) else 0.0;
     const companions_top = search_top + search_h + theme.scaledUi(8.0);
     const switcher_h = theme.scaledUi(34.0);
-    // Clear space and a hairline above and below the switcher.
     const switcher_pad = theme.scaledUi(SIDEBAR_SWITCHER_PAD_CSS);
     const divider_above = (if (companions_h > 0.0) companions_top + companions_h else companions_top - theme.scaledUi(8.0)) + switcher_pad * 0.5;
     const switcher_top = divider_above + switcher_pad * 0.5;
     const divider_below = switcher_top + switcher_h + switcher_pad * 0.5;
-    // "Companions here" strip for the scoped workspace (R2.2 §5): suppress
-    // when a single companion has normal access (already listed directly above
-    // under COMPANIONS); keep whenever multiple companions or a scope block apply.
     const raw_here = if (state.companionSidebarEntryVisible() and has_selected and !all_scope) companion_ui.companionsHere(state, projects[selected_index].id) else companion_ui.Here{};
     const show_here = raw_here.count > 0 and (companion_ui.sidebarCompanionCount(state) > 1 or blk: {
         for (raw_here.entries[0..raw_here.count]) |entry| {
@@ -1913,110 +2213,170 @@ fn renderPaletteExpandedSidebar(state: *runtime.AppState, rect: palette.Rect) vo
     const here_h: f32 = if (here.count > 0) theme.scaledUi(20.0) + @as(f32, @floatFromInt(here.count)) * theme.scaledUi(26.0) + theme.scaledUi(6.0) else 0.0;
     const here_top = divider_below + switcher_pad * 0.5;
     const list_top = here_top + here_h + theme.scaledUi(4.0);
-    // Reserve a band at the bottom of the rail for the sticky footer; the list
-    // clip stops here so `sidebar_max_scroll_y` rests above it.
-    const footer_reserve = theme.scaledUi(SIDEBAR_FOOTER_RESERVE_CSS);
+    const footer_reserve: f32 = if (has_top_strip) 0.0 else theme.scaledUi(SIDEBAR_FOOTER_RESERVE_CSS);
     const list_bottom = @max(rect.y + rect.h - footer_reserve, list_top);
-    const available_list_h = @max(list_bottom - list_top, 0.0);
-
-    var cluster_rows: [palette_hits.len]AttentionClusterRow = undefined;
-    const cluster_row_count = collectAttentionClusterRows(state, &cluster_rows);
-    if (cluster_row_count > 0) sortAttentionClusterRows(cluster_rows[0..cluster_row_count]);
-    frame_active_rows = cluster_rows[0..cluster_row_count];
-    defer frame_active_rows = &.{};
-    // Identity chips mark rows from other workspaces (every row under All
-    // Workspaces); the selected workspace's own rows stay chip-free.
-    open_rows_chip_every_row = all_scope;
-    const cluster_layout = attentionClusterLayoutForRail(cluster_row_count, available_list_h);
-    const motion_t = attentionMotionStep(state);
-    attention_clip = .{
+    const list_clip: palette.Rect = .{
         .x = rect.x,
         .y = list_top,
         .w = rect.w,
-        .h = easedAttentionViewportH(cluster_layout.viewport_h, motion_t),
+        .h = @max(list_bottom - list_top, 0.0),
     };
 
-    // OPEN section: the scoped workspace's panes, or every open workspace's
-    // panes under All Workspaces. No workspace folder rows.
-    const open_top = list_top + cluster_layout.viewport_h;
-    const open_clip: palette.Rect = .{
-        .x = rect.x,
-        .y = open_top,
-        .w = rect.w,
-        .h = @max(list_bottom - open_top, 0.0),
-    };
+    var activity_buf: [palette_hits.len]ActivityRow = undefined;
+    const activity = collectActivityRows(state, all_scope, &activity_buf);
+    frame_active_rows = &.{};
+    pruneActiveRowSlots();
+
     const caption_h = theme.scaledUi(SIDEBAR_ACTIVE_LABEL_H_CSS);
-    // The OPEN caption stays pinned at the top of the band; only the rows
-    // beneath it scroll, clipped so they slide under the caption.
-    const rows_clip: palette.Rect = .{
-        .x = open_clip.x,
-        .y = open_clip.y + caption_h,
-        .w = open_clip.w,
-        .h = @max(open_clip.h - caption_h, 0.0),
-    };
-    const focused_pane_id = if (has_selected) projects[selected_index].workspace_layout.focused_pane_id else null;
-    const focus_changed = sidebar_revealed_project_index != selected_index or
-        sidebar_revealed_pane_id != focused_pane_id or sidebar_revealed_view_h != open_clip.h;
-    // One ordered list drives measuring, focus reveal, and rendering, so the
-    // three passes cannot disagree about row positions.
-    const open_units = collectOpenUnits(state, all_scope);
-    // OPEN lists every tab, including ones also shown in ACTIVE: a new chat
-    // must appear as a tab right away, not only once it leaves ACTIVE. The
-    // selected fill stays on the ACTIVE row (see `renderOpenPaneRow`).
-    var content_y = open_top + caption_h;
-    var focused_row: ?palette.Rect = null;
-    for (open_units) |unit| {
-        const unit_h = openUnitHeight(&projects[unit.project_index].workspace_layout, unit.pane_index);
-        if (unit.project_index == selected_index and focused_pane_id != null and
-            openUnitContainsPane(&projects[unit.project_index].workspace_layout, unit.pane_index, focused_pane_id.?))
-        {
-            focused_row = .{ .x = 0.0, .y = content_y, .w = 0.0, .h = unit_h.row };
+    const row_h = theme.scaledUi(SIDEBAR_THREAD_ROW_HEIGHT_CSS);
+    const row_step = theme.scaledUi(SIDEBAR_THREAD_ROW_STEP_CSS);
+    const section_gap = theme.scaledUi(10.0);
+    const hairline = @max(@round(theme.scaledUi(1.0)), 1.0);
+
+    // Measure total scrollable content height first to clamp scroll cleanly.
+    var total_h: f32 = 0.0;
+    if (activity.pinned.len > 0) {
+        total_h += caption_h + @as(f32, @floatFromInt(activity.pinned.len)) * row_step + section_gap;
+    }
+    total_h += caption_h;
+    if (activity.active.len > 0) {
+        total_h += @as(f32, @floatFromInt(activity.active.len)) * row_step;
+    } else {
+        total_h += theme.scaledUi(26.0);
+    }
+    if (activity.done.len > 0) {
+        total_h += section_gap + theme.scaledUi(28.0);
+        if (done_section_expanded) {
+            total_h += theme.scaledUi(4.0) + @as(f32, @floatFromInt(activity.done.len)) * row_step;
         }
-        content_y += unit_h.step;
     }
-    if (open_units.len > 0) content_y += theme.scaledUi(4.0);
-    sidebar_max_scroll_y = @max(0.0, content_y - (open_clip.y + open_clip.h) + theme.scaledUi(8.0));
+    sidebar_max_scroll_y = @max(0.0, total_h - list_clip.h + theme.scaledUi(12.0));
     sidebar_scroll_y = theme.clampf(sidebar_scroll_y, 0.0, sidebar_max_scroll_y);
-    if (focus_changed) {
-        if (focused_row) |row| {
-            sidebar_scroll_y = revealSidebarRow(sidebar_scroll_y, row.y, row.h, rows_clip, sidebar_max_scroll_y);
+
+    var y = list_clip.y - sidebar_scroll_y;
+    const arena = state.palette_frame_text_arena.allocator();
+
+    // 1. PINNED section (always shown when >= 1 pinned item exists, irrespective of activity).
+    if (activity.pinned.len > 0) {
+        const cap_rect: palette.Rect = .{ .x = x, .y = y, .w = rail_w, .h = caption_h };
+        if (rowVisible(cap_rect, list_clip)) {
+            const pin_caption = if (activity.pinned.len > 1)
+                (std.fmt.allocPrint(arena, "Pinned ({d})", .{activity.pinned.len}) catch "Pinned")
+            else
+                "Pinned";
+            queuePaletteText(state, .{ .x = x, .y = y, .w = rail_w, .h = theme.scaledUi(18.0) }, pin_caption, paletteColor(theme.COLOR_TEXT_MUTED), theme.scaledUi(SIDEBAR_SECTION_LABEL_FONT_CSS), list_clip);
         }
-        sidebar_revealed_project_index = selected_index;
-        sidebar_revealed_pane_id = focused_pane_id;
-        sidebar_revealed_view_h = open_clip.h;
+        y += caption_h;
+        for (activity.pinned) |row| {
+            const row_rect: palette.Rect = .{ .x = x, .y = y, .w = rail_w, .h = row_h };
+            renderActivityRow(state, row, row_rect, list_clip, null);
+            y += row_step;
+        }
+        const div_rect: palette.Rect = .{ .x = x, .y = @round(y + section_gap * 0.4), .w = rail_w, .h = hairline };
+        if (rowVisible(div_rect, list_clip)) {
+            queuePaletteRectClipped(state, div_rect, paletteColor(theme.borderMuted()), list_clip);
+        }
+        y += section_gap;
     }
 
-    var y = open_top + caption_h - sidebar_scroll_y;
-    const rows_top = y;
-    const selected_tabs: []const native_state.WorkspaceTab = if (has_selected) blk: {
-        const layout = &projects[selected_index].workspace_layout;
-        const buf = state.palette_frame_text_arena.allocator().alloc(native_state.WorkspaceTab, layout.panes.items.len) catch break :blk &.{};
-        break :blk native_state.workspace_tabs.collect(layout, buf);
-    } else &.{};
-    const row_ordinals = allWorkspacesOrderActive(state);
-    for (open_units, 0..) |unit, ordinal| {
-        y = renderOpenPaneUnit(state, unit, selected_tabs, if (row_ordinals) ordinal else null, x, rail_w, rows_clip, rows_clip, y);
-    }
-    if (open_units.len > 0) y += theme.scaledUi(4.0);
-    if (y == rows_top) {
-        queuePaletteText(state, .{ .x = x + theme.scaledUi(4.0), .y = y + theme.scaledUi(4.0), .w = rail_w, .h = theme.scaledUi(18.0) }, "No open panes", paletteColor(theme.withAlpha(theme.COLOR_TEXT_SUBTLE, 190)), theme.scaledUi(12.5), rows_clip);
-    }
-
-    // Scrollbar clips to the OPEN band so the thumb never extends behind the
-    // pinned ACTIVE cluster or chrome drawn below.
-    sidebar_max_scroll_y = @max(0.0, y + sidebar_scroll_y - (open_clip.y + open_clip.h) + theme.scaledUi(8.0));
-    sidebar_scroll_y = theme.clampf(sidebar_scroll_y, 0.0, sidebar_max_scroll_y);
-    renderSidebarOverflowScrollbar(state, rows_clip, sidebar_scroll_y, sidebar_max_scroll_y);
-
-    // Pinned OPEN caption, painted after the rows over a panel strip so a
-    // row scrolled up under it is covered (same approach as the chrome).
-    if (caption_h > 0.0 and open_clip.h > 0.0) {
-        queuePaletteRect(state, .{ .x = rect.x, .y = open_top, .w = rect.w - theme.scaledUi(1.0), .h = @min(caption_h, open_clip.h) }, paletteColor(theme.COLOR_PANEL));
-        queuePaletteText(state, .{ .x = x, .y = open_top, .w = rail_w, .h = theme.scaledUi(18.0) }, "Open", paletteColor(theme.COLOR_TEXT_MUTED), theme.scaledUi(SIDEBAR_SECTION_LABEL_FONT_CSS), open_clip);
+    // 2. ACTIVE section (current in-flight work ONLY — never completed/idle items).
+    {
+        const cap_rect: palette.Rect = .{ .x = x, .y = y, .w = rail_w, .h = caption_h };
+        if (rowVisible(cap_rect, list_clip)) {
+            const active_caption = if (activity.active.len > 0)
+                (std.fmt.allocPrint(arena, "Active ({d})", .{activity.active.len}) catch "Active")
+            else
+                "Active";
+            queuePaletteText(state, .{ .x = x, .y = y, .w = rail_w, .h = theme.scaledUi(18.0) }, active_caption, paletteColor(theme.COLOR_TEXT_MUTED), theme.scaledUi(SIDEBAR_SECTION_LABEL_FONT_CSS), list_clip);
+        }
+        y += caption_h;
+        if (activity.active.len == 0) {
+            const empty_rect: palette.Rect = .{ .x = x + theme.scaledUi(4.0), .y = y + theme.scaledUi(2.0), .w = rail_w, .h = theme.scaledUi(20.0) };
+            if (rowVisible(empty_rect, list_clip)) {
+                queuePaletteText(state, empty_rect, "No active work", paletteColor(theme.withAlpha(theme.COLOR_TEXT_SUBTLE, 200)), theme.scaledUi(12.5), list_clip);
+            }
+            y += theme.scaledUi(26.0);
+        } else {
+            for (activity.active, 0..) |row, active_idx| {
+                const row_rect: palette.Rect = .{ .x = x, .y = y, .w = rail_w, .h = row_h };
+                renderActivityRow(state, row, row_rect, list_clip, active_idx);
+                y += row_step;
+            }
+        }
     }
 
-    // Pinned footer band with the global settings gear.
-    if (list_bottom < rect.y + rect.h) {
+    // 3. DONE section (completed/settled work, COLLAPSED BY DEFAULT).
+    if (activity.done.len > 0) {
+        const div_rect: palette.Rect = .{ .x = x, .y = @round(y + section_gap * 0.4), .w = rail_w, .h = hairline };
+        if (rowVisible(div_rect, list_clip)) {
+            queuePaletteRectClipped(state, div_rect, paletteColor(theme.borderMuted()), list_clip);
+        }
+        y += section_gap;
+
+        const toggle_h = theme.scaledUi(28.0);
+        const toggle_rect: palette.Rect = .{ .x = x, .y = y, .w = rail_w, .h = toggle_h };
+        if (rowVisible(toggle_rect, list_clip)) {
+            if (done_toggle_hovered) {
+                queuePaletteRoundedRectClipped(state, toggle_rect, paletteColor(hoverFill()), theme.scaledUi(theme.ui.RADIUS_SM), list_clip);
+            }
+            const cy = toggle_rect.y + toggle_rect.h * 0.5;
+            const chev_sz = theme.scaledUi(12.0);
+            const chev_glyph = if (done_section_expanded) NF_COD_CHEVRON_DOWN else NF_COD_CHEVRON_RIGHT;
+            queuePaletteIcon(state, .{
+                .x = toggle_rect.x + theme.scaledUi(4.0),
+                .y = @round(cy - chev_sz * 0.6),
+                .w = chev_sz,
+                .h = chev_sz * 1.25,
+            }, chev_glyph, chev_sz, paletteColor(if (done_toggle_hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_SUBTLE), list_clip);
+            const label_font = theme.scaledUi(SIDEBAR_SECTION_LABEL_FONT_CSS);
+            queuePaletteText(state, .{
+                .x = toggle_rect.x + theme.scaledUi(20.0),
+                .y = @round(cy - label_font * 0.65),
+                .w = toggle_rect.w - theme.scaledUi(54.0),
+                .h = label_font * 1.3,
+            }, "Done", paletteColor(if (done_toggle_hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED), label_font, list_clip);
+            var count_buf: [16]u8 = undefined;
+            const count_str = std.fmt.bufPrint(&count_buf, "{d}", .{activity.done.len}) catch "";
+            if (count_str.len > 0) {
+                const badge_font = theme.scaledUi(11.0);
+                const tw = text_measure.textWidth(.ui, badge_font, count_str);
+                const pill_h = theme.scaledUi(17.0);
+                const pill_w = @max(tw + theme.scaledUi(10.0), pill_h);
+                const pill_rect: palette.Rect = .{
+                    .x = toggle_rect.x + toggle_rect.w - theme.scaledUi(6.0) - pill_w,
+                    .y = @round(cy - pill_h * 0.5),
+                    .w = pill_w,
+                    .h = pill_h,
+                };
+                queuePaletteRoundedRectClipped(state, pill_rect, paletteColor(theme.ui.surfaceControl()), pill_h * 0.5, list_clip);
+                queuePaletteUiText(state, .{
+                    .x = pill_rect.x + (pill_rect.w - tw) * 0.5,
+                    .y = @round(cy - badge_font * 0.65),
+                    .w = pill_rect.w,
+                    .h = badge_font * 1.3,
+                }, count_str, paletteColor(theme.COLOR_TEXT_MUTED), badge_font, list_clip);
+            }
+            addClippedPaletteHit(toggle_rect, list_clip, .done_section_toggle, 0, 0);
+            offerTooltip(state, toggle_rect, if (done_section_expanded) "Collapse completed work" else "Expand completed work");
+        } else {
+            addFocusStop(toggle_rect, list_clip, .done_section_toggle, 0, 0);
+        }
+        y += toggle_h;
+
+        if (done_section_expanded) {
+            y += theme.scaledUi(4.0);
+            for (activity.done) |row| {
+                const row_rect: palette.Rect = .{ .x = x, .y = y, .w = rail_w, .h = row_h };
+                renderActivityRow(state, row, row_rect, list_clip, null);
+                y += row_step;
+            }
+        }
+    }
+
+    renderSidebarOverflowScrollbar(state, list_clip, sidebar_scroll_y, sidebar_max_scroll_y);
+
+    // Pinned footer band with the global settings gear (legacy top-bar-disabled mode only).
+    if (!has_top_strip and list_bottom < rect.y + rect.h) {
         const footer_rect: palette.Rect = .{
             .x = rect.x,
             .y = list_bottom,
@@ -2041,38 +2401,24 @@ fn renderPaletteExpandedSidebar(state: *runtime.AppState, rect: palette.Rect) vo
         renderPaletteSettingsButton(state, btn_rect, footer_rect);
     }
 
-    // Pin ACTIVE after the OPEN list so any row scrolled into the cluster
-    // band is covered.
-    if (attention_clip.h > 0.0) {
-        queuePaletteRect(state, .{
-            .x = attention_clip.x,
-            .y = attention_clip.y,
-            .w = attention_clip.w - theme.scaledUi(1.0),
-            .h = attention_clip.h,
-        }, paletteColor(theme.COLOR_PANEL));
-        renderAttentionClusterSection(state, x, rail_w, cluster_rows[0..cluster_row_count], attention_clip, motion_t);
-    }
-    pruneActiveRowSlots();
-
-    // Pinned chrome, painted last.
+    // Pinned chrome above the scrolling Activity list, painted last so scrolled rows slide under it cleanly.
     queuePaletteRect(state, .{ .x = rect.x, .y = rect.y, .w = rect.w - theme.scaledUi(1.0), .h = list_top - rect.y }, paletteColor(theme.COLOR_PANEL));
-    const logo = theme.scaledUi(28.0);
-    queuePaletteLogoMark(state, .{ .x = x, .y = header_top + (header_h - logo) * 0.5, .w = logo, .h = logo });
-    const btn_w = theme.scaledUi(28.0);
-    const toggle_rect: palette.Rect = .{ .x = rect.x + rect.w - pad_x - btn_w, .y = header_top + (header_h - btn_w) * 0.5, .w = btn_w, .h = btn_w };
-    renderPaletteSidebarToggle(state, toggle_rect, !state.isSidebarHidden());
+    if (!has_top_strip) {
+        const logo = theme.scaledUi(28.0);
+        queuePaletteLogoMark(state, .{ .x = x, .y = header_top + (header_h - logo) * 0.5, .w = logo, .h = logo });
+        const btn_w = theme.scaledUi(28.0);
+        const toggle_rect: palette.Rect = .{ .x = rect.x + rect.w - pad_x - btn_w, .y = header_top + (header_h - btn_w) * 0.5, .w = btn_w, .h = btn_w };
+        renderPaletteSidebarToggle(state, toggle_rect, !state.isSidebarHidden());
+    }
 
-    // Registration order is the Tab order within the pinned band, so draw
-    // top to bottom: search + actions, companions, switcher, companions here.
     const action_w = theme.scaledUi(30.0);
     const action_gap = theme.scaledUi(2.0);
     const add_gap = theme.scaledUi(6.0);
 
-    // Search pill + new chat / new terminal. Under All Workspaces they target
-    // the selected (= most recently used) workspace.
-    const actions_w = if (has_selected) action_w * 2.0 + action_gap + theme.scaledUi(6.0) else 0.0;
+    // Search pill (full width when top bar owns + chat / >_ terminal).
+    const actions_w = if (!has_top_strip and has_selected) action_w * 2.0 + action_gap + theme.scaledUi(6.0) else 0.0;
     renderPaletteSearchTrigger(state, .{ .x = x, .y = search_top, .w = rail_w - actions_w, .h = search_h });
-    if (has_selected) {
+    if (!has_top_strip and has_selected) {
         const new_rect: palette.Rect = .{ .x = x + rail_w - action_w * 2.0 - action_gap, .y = search_top, .w = action_w, .h = search_h };
         const terminal_rect: palette.Rect = .{ .x = x + rail_w - action_w, .y = search_top, .w = action_w, .h = search_h };
         renderPaletteSidebarActionIcon(state, new_rect, NF_COD_EDIT, state.sidebar_new_thread_hover == selected_index, rect);
@@ -2086,8 +2432,7 @@ fn renderPaletteExpandedSidebar(state: *runtime.AppState, rect: palette.Rect) vo
     // "Needs you" + COMPANIONS.
     if (companions_h > 0.0) renderCompanionsSection(state, .{ .x = x, .y = companions_top, .w = rail_w, .h = companions_h }, rect);
 
-    // Switcher trigger with a trailing "+" (new workspace), between hairlines.
-    const hairline = @max(@round(theme.scaledUi(1.0)), 1.0);
+    // Activity scope selector between hairlines.
     for ([_]f32{ divider_above, divider_below }) |divider_y| {
         queuePaletteRect(state, .{ .x = x, .y = @round(divider_y), .w = rail_w, .h = hairline }, paletteColor(theme.borderMuted()));
     }
@@ -2098,6 +2443,259 @@ fn renderPaletteExpandedSidebar(state: *runtime.AppState, rect: palette.Rect) vo
     offerTooltip(state, add_rect, "New workspace");
 
     if (here.count > 0) renderCompanionsHere(state, here, .{ .x = x, .y = here_top, .w = rail_w, .h = here_h }, rect);
+}
+
+fn queuePaletteRectClipped(state: *runtime.AppState, rect: palette.Rect, color: palette.Color, clip: palette.Rect) void {
+    const visible = intersectRects(rect, clip) orelse return;
+    queuePaletteRect(state, visible, color);
+}
+
+fn renderActivityRow(
+    state: *runtime.AppState,
+    row: ActivityRow,
+    rect: palette.Rect,
+    clip: palette.Rect,
+    active_shortcut_index: ?usize,
+) void {
+    const projects = state.project_controller.projects.items;
+    if (row.project_index >= projects.len) return;
+    const project = &projects[row.project_index];
+
+    const hit_kind: SidebarHitKind = switch (row.target) {
+        .thread => .activity_thread,
+        .terminal => .activity_terminal,
+    };
+    const hit_id: usize = switch (row.target) {
+        .thread => |ti| ti,
+        .terminal => |dock_id| dock_id,
+    };
+
+    if (!rowVisible(rect, clip)) {
+        addFocusStop(rect, clip, hit_kind, row.project_index, hit_id);
+        return;
+    }
+
+    const focused = isActivityRowSelected(state, row);
+    const mx = state.transcript_controller.palette_mouse_x;
+    const my = state.transcript_controller.palette_mouse_y;
+    const hovered = state.transcript_controller.palette_mouse_in_workspace and
+        !state.sidebar_context_menu_open and
+        rectContainsPoint(clip, mx, my) and
+        rectContainsPoint(rect, mx, my);
+
+    if (focused) {
+        queuePaletteRoundedRectClipped(state, rect, paletteColor(selectedRowFill()), theme.scaledUi(8.0), clip);
+        const bar_w = @max(@round(theme.scaledUi(3.0)), 2.0);
+        const bar_inset = theme.scaledUi(6.0);
+        queuePaletteRoundedRectClipped(state, snapRect(.{
+            .x = rect.x,
+            .y = rect.y + bar_inset,
+            .w = bar_w,
+            .h = @max(rect.h - bar_inset * 2.0, bar_w),
+        }), paletteColor(selectedBarColor()), bar_w * 0.5, clip);
+    } else if (hovered) {
+        queuePaletteRoundedRectClipped(state, rect, paletteColor(hoverFill()), theme.scaledUi(8.0), clip);
+    }
+
+    // Register main row hit first; inline pin button registers after so it wins clicks on its rect.
+    addClippedPaletteHit(rect, clip, hit_kind, row.project_index, hit_id);
+
+    const cy = rect.y + rect.h * 0.5;
+    var cursor_x = rect.x + theme.scaledUi(10.0);
+    if (rowShowsWorkspaceChip(state, row.project_index)) {
+        const chip = theme.scaledUi(18.0);
+        queueWorkspaceChip(state, .{ .x = cursor_x, .y = cy - chip * 0.5, .w = chip, .h = chip }, project, false, clip);
+        cursor_x += chip + theme.scaledUi(6.0);
+    }
+
+    var title: []const u8 = "Chat";
+    var term_title_buf: TerminalTitleBuffer = undefined;
+    var comm_buf: [96]u8 = undefined;
+    var status_started_at_ms: ?i64 = null;
+    var lease_status: ?lease_run_status.Status = null;
+    var agent_activity: chat_panel.AgentActivity = .{};
+    var has_unsent_draft = false;
+    var show_pin_button = false;
+    var pin_thread_index: usize = 0;
+
+    switch (row.target) {
+        .thread => |ti| {
+            if (ti < project.threads.items.len) {
+                const thread = &project.threads.items[ti];
+                queuePaletteProviderGlyph(state, thread.provider, cursor_x, cy, clip);
+                title = chatDisplayTitle(thread.title);
+                has_unsent_draft = !focused and threadHasUnsentDraft(thread);
+                agent_activity = chatAgentActivity(state, project, thread);
+                if (row.running) {
+                    status_started_at_ms = thread.sendStartedAtMsForUi();
+                    lease_status = lease_run_status.forThread(state.storage.pref_path, thread.local_thread_id);
+                }
+                show_pin_button = row.pinned or hovered;
+                pin_thread_index = ti;
+            }
+        },
+        .terminal => |dock_id| {
+            const surface = state.projectTerminalSurface(row.project_index, dock_id);
+            if (surface) |s| {
+                if (row.running and s.status_changed_at_ms > 0) status_started_at_ms = s.status_changed_at_ms;
+            }
+            var foreground_process: ?[]const u8 = null;
+            var pinned_provider: ?[]const u8 = null;
+            if (state.projectTerminalDock(row.project_index, dock_id)) |dock| {
+                foreground_process = dock.activeForegroundProcessName(&comm_buf);
+                pinned_provider = dock.activeTabPinnedProvider();
+            }
+            const agent_provider = terminalAgentProviderForMetadata(
+                if (surface) |s| s.provider else null,
+                foreground_process,
+                pinned_provider,
+            );
+            if (agent_provider) |prov| {
+                queuePaletteAgentTerminalGlyph(state, prov, cursor_x, cy, theme.COLOR_WHITE, clip);
+            } else {
+                const slot = theme.scaledUi(SIDEBAR_THREAD_PROVIDER_GLYPH_CSS);
+                queueTerminalSlotGlyph(state, .{ .x = cursor_x, .y = cy - slot * 0.5, .w = slot, .h = slot }, theme.scaledUi(TERMINAL_SLOT_GLYPH_CSS), theme.COLOR_TEXT_MUTED, clip);
+            }
+            title = terminalPaneTitle(state, row.project_index, dock_id, &term_title_buf);
+        },
+    }
+
+    const title_x = cursor_x + theme.scaledUi(SIDEBAR_THREAD_PROVIDER_GLYPH_CSS) + theme.scaledUi(6.0);
+    var content_right = rect.x + rect.w;
+
+    // Inline pin/unpin button at the trailing edge of thread rows (always shown on
+    // pinned rows for 1-click unpin; shown on hover for Active/Done rows for 1-click pin).
+    if (show_pin_button) {
+        const pin_btn = theme.scaledUi(22.0);
+        const pin_rect: palette.Rect = .{
+            .x = @round(rect.x + rect.w - theme.scaledUi(6.0) - pin_btn),
+            .y = @round(cy - pin_btn * 0.5),
+            .w = pin_btn,
+            .h = pin_btn,
+        };
+        const pin_hovered = hovered_pin_key != null and
+            hovered_pin_key.?.project_index == row.project_index and
+            hovered_pin_key.?.thread_index == pin_thread_index;
+        if (pin_hovered) {
+            queuePaletteRoundedRectClipped(state, pin_rect, paletteColor(theme.ui.surfaceControlHover()), theme.scaledUi(5.0), clip);
+        }
+        const pin_size = theme.scaledUi(12.0);
+        const pin_w = text_measure.textWidth(.icon, pin_size, NF_COD_PINNED);
+        const pin_color = if (pin_hovered)
+            theme.COLOR_WHITE
+        else if (row.pinned)
+            theme.accent()
+        else
+            theme.COLOR_TEXT_MUTED;
+        queuePaletteIcon(state, .{
+            .x = @round(pin_rect.x + (pin_rect.w - pin_w) * 0.5),
+            .y = @round(cy - pin_size * 0.6),
+            .w = pin_w + theme.scaledUi(2.0),
+            .h = pin_size * 1.25,
+        }, NF_COD_PINNED, pin_size, paletteColor(pin_color), clip);
+        addClippedPaletteHit(pin_rect, clip, .pin_thread, row.project_index, pin_thread_index);
+        offerTooltip(state, pin_rect, if (row.pinned) "Unpin from sidebar" else "Pin to sidebar");
+        content_right = pin_rect.x - theme.scaledUi(2.0);
+    }
+
+    var shortcut_buf: [16]u8 = undefined;
+    const shortcut_label = if (state.ctrl_shortcut_hints_visible and state.shift_shortcut_hints_visible and active_shortcut_index != null)
+        if (state.command_controller.keyboard_config) |config|
+            keybinds.formatCtrlShiftKeyTipAt(&shortcut_buf, config.workspace_active_select, active_shortcut_index.?)
+        else
+            ""
+    else
+        "";
+
+    var status_buf: [24]u8 = undefined;
+    var agents_buf: [32]u8 = undefined;
+    const agent_wait_label = chat_panel.agentActivitySidebarLabel(&agents_buf, agent_activity);
+    const agents_label = if (agent_wait_label.len > 0)
+        agent_wait_label
+    else if (lease_status) |lease|
+        lease_run_status.label(&agents_buf, lease)
+    else
+        "";
+
+    // Pinned completed rows and Done rows show a quiet "Done" indicator when finished;
+    // Active rows show live Working/Waiting/Agent status.
+    const effective_status: ?native_state.SurfaceStatus = if (row.bucket == .done and row.status == .idle)
+        .done
+    else
+        row.status;
+    const status_label = if (agents_label.len > 0)
+        agents_label
+    else if (row.chat_background)
+        "Background"
+    else
+        paneStatusLabelText(&status_buf, effective_status, row.running, status_started_at_ms);
+    const passive_wait = row.chat_background or
+        (lease_status != null and lease_status.?.phase == .waiting and agent_wait_label.len == 0) or
+        (agent_activity.waiting() and agent_activity.attention == 0 and agent_wait_label.len > 0);
+    const status_font = theme.scaledUi(STATUS_TEXT_FONT_CSS);
+    const status_color_opt: ?[4]f32 = if (shortcut_label.len > 0)
+        null
+    else if (passive_wait)
+        theme.COLOR_TEXT_MUTED
+    else
+        paneStatusColor(effective_status, row.running) orelse
+            (if (agent_activity.waiting()) chat_panel.agentActivityColor(agent_activity) else null);
+
+    const trailing = rowTrailingLayout(.{
+        .row_right = content_right,
+        .key_tip = shortcut_label.len > 0,
+        .has_mark = status_color_opt != null,
+        .label_w = if (status_label.len > 0) text_measure.textWidth(SIDEBAR_ROW_TITLE_ROLE, status_font, status_label) else 0.0,
+        .min_column = if (shortcut_label.len > 0)
+            0.0
+        else if (agents_label.len > 0)
+            theme.scaledUi(SIDEBAR_AGENTS_STATUS_COLUMN_CSS)
+        else if (status_label.len > 0 and row.bucket == .active)
+            theme.scaledUi(SIDEBAR_STATUS_COLUMN_CSS)
+        else
+            0.0,
+        .scale = theme.scaledUi(1.0),
+    });
+
+    const title_font = theme.scaledUi(13.5);
+    var draft_title_buf: [192]u8 = undefined;
+    const display_title = if (has_unsent_draft)
+        std.fmt.bufPrint(&draft_title_buf, "\u{270E} {s}", .{title}) catch title
+    else
+        title;
+    var title_buf: [192]u8 = undefined;
+    const shown = workspace_strip.ellipsize(&title_buf, display_title, @max(trailing.title_right - title_x, 0.0), title_font, SIDEBAR_ROW_TITLE_ROLE);
+    const emphasis = focused or hovered or row.running;
+    const title_color = if (emphasis) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED;
+    const title_line = title_font * 1.30;
+    queuePaletteText(state, .{
+        .x = title_x,
+        .y = @round(rect.y + (rect.h - title_line) * 0.5),
+        .w = @max(trailing.title_right - title_x, 0.0),
+        .h = title_line,
+    }, shown, paletteColor(title_color), title_font, clip);
+
+    if (shortcut_label.len > 0) {
+        renderSidebarShortcutKeyTip(state, .{ .x = rect.x, .y = rect.y, .w = content_right - rect.x, .h = rect.h }, clip, shortcut_label);
+    } else if (status_color_opt) |status_color| {
+        const pip_color = if (agent_activity.attention > 0) theme.warning() else status_color;
+        const animated = row.running or agent_activity.waiting() or (if (effective_status) |s| s == .working or s == .waiting else false);
+        const pulse: f32 = if (animated) attentionPulse(state, row.project_index) else 1.0;
+        const mark_kind: StatusMark = if (agents_label.len > 0 or row.chat_background)
+            .dot
+        else
+            statusMarkFor(effective_status, row.running);
+        queueStatusMark(state, mark_kind, trailing.mark_cx, cy, pip_color, pulse, clip);
+        if (status_label.len > 0) {
+            const label_color = if (focused) theme.COLOR_WHITE else pip_color;
+            queuePaletteText(state, .{
+                .x = trailing.label_x,
+                .y = @round(cy - status_font * 0.65),
+                .w = trailing.label_w + theme.scaledUi(8.0),
+                .h = status_font * 1.3,
+            }, status_label, paletteColor(label_color), status_font, clip);
+        }
+    }
 }
 
 /// Clear space around the workspace switcher (split above and below its hairlines).
@@ -2409,11 +3007,12 @@ fn openUnitNewerFirst(_: void, a: OpenUnit, b: OpenUnit) bool {
     return a.recency_ms > b.recency_ms;
 }
 
-/// True while the visible sidebar lists every workspace. Keyboard ordinals
-/// (Ctrl+N) and tab-to-tab navigation then follow the sidebar's displayed
-/// cross-workspace order instead of the selected workspace's layout order,
-/// so what you press matches what you see.
+/// True only in legacy top-bar-disabled mode while the visible sidebar lists
+/// every workspace. When the unified top tab strip is active, Ctrl+1..0 and
+/// Ctrl+Tab always follow the top tab strip identically in both sidebar-open
+/// and sidebar-closed states.
 pub fn allWorkspacesOrderActive(state: *const runtime.AppState) bool {
+    if (workspace_strip.isVisible(state)) return false;
     return state.sidebar_all_workspaces and !state.isSidebarHidden() and state.project_controller.projects.items.len > 0;
 }
 
@@ -2759,57 +3358,34 @@ fn paneShownInActive(project_index: usize, pane_id: native_state.WorkspacePaneId
     return false;
 }
 
-/// Focuses the ACTIVE row at the same sorted position used by the sidebar.
+/// Focuses the Active row at the same sorted position used by the activity sidebar
+/// (current in-flight work only, independent of which panes/tabs are open).
 pub fn focusAttentionClusterRowAtIndex(state: *runtime.AppState, row_index: usize) bool {
-    var rows: [palette_hits.len]AttentionClusterRow = undefined;
-    const row_count = collectAttentionClusterRows(state, &rows);
-    if (row_index >= row_count) return false;
-    sortAttentionClusterRows(rows[0..row_count]);
-    const current_pane_id = if (state.sidebarProjectIndex() < state.project_controller.projects.items.len)
-        state.project_controller.projects.items[state.sidebarProjectIndex()].workspace_layout.focused_pane_id
-    else
-        null;
-    var current_row: ?usize = null;
-    if (current_pane_id) |pane_id| {
-        for (rows[0..row_count], 0..) |candidate, index| {
-            if (candidate.project_index == state.sidebarProjectIndex() and candidate.pane.id == pane_id) {
-                current_row = index;
-                break;
-            }
-        }
-    }
-    const row = rows[row_index];
-    state.focusWorkspaceOpenPaneFromSidebar(row.project_index, row.pane.id);
-    if (row.project_index < state.project_controller.projects.items.len) {
-        const direction: i8 = if (current_row) |from| (if (row_index >= from) 1 else -1) else 1;
-        state.project_controller.projects.items[row.project_index].workspace_layout.noteScrollSkipDirection(direction);
-    }
+    var buf: [palette_hits.len]ActivityRow = undefined;
+    const activity = collectActivityRows(state, true, &buf);
+    if (row_index >= activity.active.len) return false;
+    focusActivityRow(state, activity.active[row_index]);
     return true;
 }
 
-/// Cycles through only the rows currently shown in the global ACTIVE section.
+/// Cycles through only the rows currently shown in the global Active section.
 pub fn focusAdjacentAttentionClusterRow(state: *runtime.AppState, delta: i32) bool {
     if (delta == 0) return false;
-    var rows: [palette_hits.len]AttentionClusterRow = undefined;
-    const row_count = collectAttentionClusterRows(state, &rows);
-    if (row_count == 0) return false;
-    sortAttentionClusterRows(rows[0..row_count]);
-
-    const current_pane_id = if (state.sidebarProjectIndex() < state.project_controller.projects.items.len)
-        state.project_controller.projects.items[state.sidebarProjectIndex()].workspace_layout.focused_pane_id
-    else
-        null;
-    const target_index = adjacentAttentionClusterRowIndex(
-        rows[0..row_count],
-        state.sidebarProjectIndex(),
-        current_pane_id,
-        delta,
-    );
-    const row = rows[target_index];
-    state.focusWorkspaceOpenPaneFromSidebar(row.project_index, row.pane.id);
-    if (row.project_index < state.project_controller.projects.items.len) {
-        state.project_controller.projects.items[row.project_index].workspace_layout.noteScrollSkipDirection(if (delta > 0) 1 else -1);
+    var buf: [palette_hits.len]ActivityRow = undefined;
+    const activity = collectActivityRows(state, true, &buf);
+    if (activity.active.len == 0) return false;
+    var current_index: ?usize = null;
+    for (activity.active, 0..) |candidate, index| {
+        if (isActivityRowSelected(state, candidate)) {
+            current_index = index;
+            break;
+        }
     }
+    const target_index: usize = if (current_index) |idx|
+        (if (delta < 0) (if (idx == 0) activity.active.len - 1 else idx - 1) else (idx + 1) % activity.active.len)
+    else
+        (if (delta < 0) activity.active.len - 1 else 0);
+    focusActivityRow(state, activity.active[target_index]);
     return true;
 }
 
@@ -3962,6 +4538,7 @@ const NF_COD_HISTORY = "\u{EA82}";
 const NF_COD_SEARCH = "\u{EA6D}";
 const NF_COD_CHECK = "\u{EAB2}";
 const NF_COD_CLOSE = "\u{EA76}";
+const NF_COD_PINNED = "\u{EB2B}";
 // Font Awesome's overlapping-window mark. It badges floating panes without
 // replacing the pane-kind/provider glyph users already recognize.
 const NF_FA_WINDOW_RESTORE = "\u{F2D2}";
@@ -4769,4 +5346,194 @@ test "desktop sidebar unified multi-host roster: 0/1/2+, identical names, home d
     try std.testing.expectEqualStrings("Lightning", companion_ui.sidebarCompanion(&state, 1).host_label);
     try std.testing.expect(!companion_ui.sidebarCompanion(&state, 0).is_remote);
     try std.testing.expect(companion_ui.sidebarCompanion(&state, 1).is_remote);
+}
+
+test "activity sidebar: Active only current work, Done collapsed by default, pinned completed persists, completion keeps tab open, toggle preserves layout" {
+    const storage_mod = @import("../state/storage.zig");
+    const app_config = @import("../app/config.zig");
+    const layout_ui = @import("layout.zig");
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, app_config.AppConfig{ .companion_enabled = true }, .{
+        .gl_texture_uploads_enabled = false,
+        .browser_textures_enabled = false,
+    });
+    defer {
+        setDoneSectionExpanded(false);
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+    setDoneSectionExpanded(false);
+
+    for (state.project_controller.projects.items) |*project| project.deinit(allocator);
+    state.project_controller.projects.clearRetainingCapacity();
+    try state.project_controller.projects.append(allocator, try native_state.Project.init(allocator, "ws_act", "Workspace A", "/tmp/ws-act", 0));
+    state.project_controller.selected_index = 0;
+
+    // Thread 0: open tab, completed/settled (NOT active!).
+    {
+        const t0 = &state.project_controller.projects.items[0].threads.items[0];
+        try t0.setTitleText(allocator, "Settled Open Tab");
+        t0.committed = true;
+        t0.last_activity_at = 100;
+    }
+    // Thread 1: open tab, currently running (Active!).
+    state.createThreadForProject(0);
+    {
+        const t1 = &state.project_controller.projects.items[0].threads.items[1];
+        try t1.setTitleText(allocator, "Live Streaming Task");
+        t1.committed = true;
+        t1.send_state.status = .pending;
+        t1.last_activity_at = 200;
+    }
+    // Thread 2: NOT open in any workspace pane/tab, currently running in background (still Active!).
+    const t2_idx = try state.project_controller.projects.items[0].addThread(allocator);
+    {
+        const t2 = &state.project_controller.projects.items[0].threads.items[t2_idx];
+        try t2.setTitleText(allocator, "Headless Background Run");
+        t2.committed = true;
+        t2.send_state.status = .pending;
+        t2.last_activity_at = 300;
+    }
+    // Thread 3: open tab, completed with completion_pending (Done, NOT Active!).
+    state.createThreadForProject(0);
+    {
+        const t3 = &state.project_controller.projects.items[0].threads.items[3];
+        try t3.setTitleText(allocator, "Finished Review");
+        t3.committed = true;
+        t3.completion_pending = true;
+        t3.completed_at_ms = 400_000;
+        t3.last_activity_at = 400;
+    }
+
+    // Also create a horizontal split inside Thread 0's tab to verify sidebar toggle preserves split layout.
+    state.selectThreadForProject(0, 0);
+    const tab0_pane = state.project_controller.projects.items[0].workspace_layout.focused_pane_id.?;
+    try std.testing.expect(state.splitWorkspacePaneWithChatPlacement(0, tab0_pane, .horizontal, true));
+    // Focus Thread 1's tab and verify completion while tab stays open.
+    state.selectThreadForProject(0, 1);
+    const selected_pane_before = state.project_controller.projects.items[0].workspace_layout.focused_pane_id.?;
+    const pane_count_before = state.project_controller.projects.items[0].workspace_layout.panes.items.len;
+
+    // 1. Active contains ONLY current work (Thread 1 + un-opened Thread 2); Done contains completed work (Thread 3 + Thread 0).
+    var buf: [64]ActivityRow = undefined;
+    var part = collectActivityRows(&state, true, &buf);
+    try std.testing.expectEqual(@as(usize, 0), part.pinned.len);
+    try std.testing.expectEqual(@as(usize, 2), part.active.len);
+    try std.testing.expectEqual(@as(usize, 2), part.done.len);
+    var saw_t1_active = false;
+    var saw_t2_active = false;
+    for (part.active) |r| {
+        if (r.target == .thread and r.target.thread == 1) saw_t1_active = true;
+        if (r.target == .thread and r.target.thread == 2) saw_t2_active = true;
+    }
+    try std.testing.expect(saw_t1_active and saw_t2_active);
+
+    // 2. Completion while tab stays open: Thread 1 finishes -> leaves Active, enters Done, tab stays open & focused!
+    {
+        const t1 = &state.project_controller.projects.items[0].threads.items[1];
+        t1.send_state.status = .idle;
+        t1.completion_pending = true;
+        t1.completed_at_ms = 500_000;
+    }
+    part = collectActivityRows(&state, true, &buf);
+    try std.testing.expectEqual(@as(usize, 1), part.active.len); // only Thread 2 remains active
+    try std.testing.expectEqual(@as(usize, 3), part.done.len); // Thread 1 moved to Done
+    try std.testing.expectEqual(selected_pane_before, state.project_controller.projects.items[0].workspace_layout.focused_pane_id.?);
+    try std.testing.expectEqual(pane_count_before, state.project_controller.projects.items[0].workspace_layout.panes.items.len);
+
+    // 3. Pinned completed work stays in Pinned irrespective of completion and persists across reload.
+    const t3_id = state.project_controller.projects.items[0].threads.items[3].local_thread_id;
+    try std.testing.expect(state.toggleSidebarThreadPinned("ws_act", t3_id));
+    part = collectActivityRows(&state, true, &buf);
+    try std.testing.expectEqual(@as(usize, 1), part.pinned.len);
+    try std.testing.expectEqual(@as(usize, 3), part.pinned[0].target.thread);
+    try std.testing.expectEqual(@as(usize, 1), part.active.len);
+    try std.testing.expectEqual(@as(usize, 2), part.done.len); // NOT duplicated in Done
+    // Reload into a fresh AppState sharing the same pref_path -> pin survives!
+    {
+        var reloaded = try runtime.AppState.init(allocator, &storage, app_config.AppConfig{ .companion_enabled = true }, .{
+            .gl_texture_uploads_enabled = false,
+            .browser_textures_enabled = false,
+        });
+        defer {
+            reloaded.lifecycle.clearDirty();
+            reloaded.deinit();
+        }
+        try std.testing.expect(reloaded.isSidebarThreadPinned("ws_act", t3_id));
+    }
+
+    // 4. Done is collapsed by default; sidebar has NO pane-layout controls; toggling Done reveals completed rows.
+    try std.testing.expect(!isDoneSectionExpanded());
+    state.setSidebarHidden(false);
+    layout_ui.snapSidebarAnimationForTest();
+    state.palette_overlay_batch.clear();
+    renderPalette(&state, .{ .x = 0, .y = workspace_strip.height(), .w = 280, .h = 700 });
+    var activity_hits_collapsed: usize = 0;
+    var done_toggle_rect: ?palette.Rect = null;
+    var pin_hit_rect: ?palette.Rect = null;
+    for (palette_hits[0..palette_hit_count]) |hit| {
+        try std.testing.expect(hit.kind != .open_pane_reorder);
+        try std.testing.expect(hit.kind != .new_thread and hit.kind != .new_terminal and hit.kind != .collapse and hit.kind != .settings);
+        if (hit.kind == .activity_thread) activity_hits_collapsed += 1;
+        if (hit.kind == .done_section_toggle) done_toggle_rect = hit.rect;
+        if (hit.kind == .pin_thread and hit.thread_index == 3) pin_hit_rect = hit.rect;
+    }
+    try std.testing.expectEqual(@as(usize, 2), activity_hits_collapsed); // 1 Pinned + 1 Active (2 Done hidden!)
+    try std.testing.expect(done_toggle_rect != null);
+    try std.testing.expect(pin_hit_rect != null);
+    // Click Done toggle -> expands Done rows.
+    try std.testing.expect(handlePaletteMouseButton(&state, done_toggle_rect.?.x + 8.0, done_toggle_rect.?.y + 8.0, true));
+    try std.testing.expect(isDoneSectionExpanded());
+    state.palette_overlay_batch.clear();
+    renderPalette(&state, .{ .x = 0, .y = workspace_strip.height(), .w = 280, .h = 700 });
+    var activity_hits_expanded: usize = 0;
+    for (palette_hits[0..palette_hit_count]) |hit| {
+        if (hit.kind == .activity_thread) activity_hits_expanded += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 4), activity_hits_expanded); // 1 Pinned + 1 Active + 2 Done
+
+    // Clicking the inline unpin button unpins Thread 3 and moves it cleanly back to Done.
+    try std.testing.expect(handlePaletteMouseButton(&state, pin_hit_rect.?.x + 4.0, pin_hit_rect.?.y + 4.0, true));
+    try std.testing.expect(!state.isSidebarThreadPinned("ws_act", t3_id));
+    part = collectActivityRows(&state, true, &buf);
+    try std.testing.expectEqual(@as(usize, 0), part.pinned.len);
+    try std.testing.expectEqual(@as(usize, 3), part.done.len);
+
+    // 5. Same top tab strip in sidebar-open and sidebar-closed states + toggle preserves selected tab & split arrangement!
+    state.setSidebarHidden(true);
+    layout_ui.snapSidebarAnimationForTest();
+    state.palette_overlay_batch.clear();
+    layout_ui.renderRoot(&state, 1600.0, 960.0);
+    const closed_hits_slice = workspace_strip.hitSliceForTest();
+    var closed_hits_copy: [128]workspace_strip.StripHit = undefined;
+    const closed_count = closed_hits_slice.len;
+    @memcpy(closed_hits_copy[0..closed_count], closed_hits_slice);
+
+    state.toggleSidebarHidden();
+    try std.testing.expect(!state.isSidebarHidden());
+    layout_ui.snapSidebarAnimationForTest();
+    state.palette_overlay_batch.clear();
+    layout_ui.renderRoot(&state, 1600.0, 960.0);
+    const open_hits_slice = workspace_strip.hitSliceForTest();
+    try std.testing.expectEqual(closed_count, open_hits_slice.len);
+    for (closed_hits_copy[0..closed_count], open_hits_slice) |c_hit, o_hit| {
+        try std.testing.expectEqual(c_hit.kind, o_hit.kind);
+        try std.testing.expectEqual(c_hit.pane_id, o_hit.pane_id);
+        try std.testing.expectApproxEqAbs(c_hit.rect.x, o_hit.rect.x, 0.5);
+        try std.testing.expectApproxEqAbs(c_hit.rect.y, o_hit.rect.y, 0.5);
+        try std.testing.expectApproxEqAbs(c_hit.rect.w, o_hit.rect.w, 0.5);
+    }
+    try std.testing.expectEqual(selected_pane_before, state.project_controller.projects.items[0].workspace_layout.focused_pane_id.?);
+    try std.testing.expectEqual(pane_count_before, state.project_controller.projects.items[0].workspace_layout.panes.items.len);
+
+    state.toggleSidebarHidden();
+    try std.testing.expect(state.isSidebarHidden());
+    try std.testing.expectEqual(selected_pane_before, state.project_controller.projects.items[0].workspace_layout.focused_pane_id.?);
+    try std.testing.expectEqual(pane_count_before, state.project_controller.projects.items[0].workspace_layout.panes.items.len);
 }

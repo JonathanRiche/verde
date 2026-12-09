@@ -4639,6 +4639,7 @@ pub const APP_NAME: [:0]const u8 = "Native";
 pub const LEGACY_STATE_FILE_NAME = "state.json";
 const CURSOR_MODEL_CACHE_FILE_NAME = "cursor-models.json";
 const SIDEBAR_SCOPE_FILE_NAME = "sidebar-scope";
+const SIDEBAR_PINS_FILE_NAME = "sidebar-pins";
 pub const DEFAULT_CODEX_MODEL = provider_models.DEFAULT_CODEX_MODEL;
 pub const DEFAULT_OPENCODE_MODEL = provider_models.DEFAULT_OPENCODE_MODEL;
 pub const DEFAULT_CLAUDE_MODEL = provider_models.DEFAULT_CLAUDE_MODEL;
@@ -5147,6 +5148,9 @@ pub const AppState = struct {
     /// Sidebar list scope: true lists every open workspace (default); false
     /// lists only the selected workspace. Never changes the canvas.
     sidebar_all_workspaces: bool = true,
+    /// GUI-local pinned sidebar items (`"<workspace_id>\t<local_thread_id>"`),
+    /// kept in user-pinned order irrespective of thread activity or completion.
+    sidebar_pinned_threads: std.ArrayList([]u8) = .empty,
     /// Held Alt exposes small, non-layout-affecting shortcut key tips beside
     /// visible controls that own a plain Alt binding.
     alt_shortcut_hints_visible: bool,
@@ -5670,6 +5674,7 @@ pub const AppState = struct {
         // state, but a live turn must be visible immediately after relaunch.
         state.restoreDaemonChatTurnsOnLaunch();
         state.loadSidebarScope();
+        state.loadSidebarPins();
         state.loadCursorModelOptionsDiskCache() catch |err| {
             log.warn("failed to load Cursor model cache: {s}", .{@errorName(err)});
             state.clearCursorModelOptions();
@@ -8322,6 +8327,7 @@ pub const AppState = struct {
     /// round trip per palette open; nothing is held between opens.
     pub fn refreshPaletteHistory(self: *AppState) void {
         self.clearPaletteHistory();
+        self.clearSidebarPins();
         const started_ms = platform_runtime.unixTimestampMs();
         self.palette_history = self.storage.loadThreadHistory(self.allocator, PALETTE_HISTORY_LIMIT) catch |err| blk: {
             log.warn("palette history query failed: {s}", .{@errorName(err)});
@@ -11699,6 +11705,98 @@ pub const AppState = struct {
             self.sidebar_all_workspaces = false;
         } else if (std.mem.eql(u8, value, "all")) {
             self.sidebar_all_workspaces = true;
+        }
+    }
+
+    fn sidebarPinKeyMatches(entry: []const u8, workspace_id: []const u8, local_thread_id: []const u8) bool {
+        if (entry.len != workspace_id.len + 1 + local_thread_id.len) return false;
+        return entry[workspace_id.len] == '\t' and
+            std.mem.eql(u8, entry[0..workspace_id.len], workspace_id) and
+            std.mem.eql(u8, entry[workspace_id.len + 1 ..], local_thread_id);
+    }
+
+    pub fn isSidebarThreadPinned(self: *const AppState, workspace_id: []const u8, local_thread_id: []const u8) bool {
+        if (workspace_id.len == 0 or local_thread_id.len == 0) return false;
+        for (self.sidebar_pinned_threads.items) |entry| {
+            if (sidebarPinKeyMatches(entry, workspace_id, local_thread_id)) return true;
+        }
+        return false;
+    }
+
+    pub fn setSidebarThreadPinned(self: *AppState, workspace_id: []const u8, local_thread_id: []const u8, pinned: bool) void {
+        if (workspace_id.len == 0 or local_thread_id.len == 0) return;
+        for (self.sidebar_pinned_threads.items, 0..) |entry, idx| {
+            if (!sidebarPinKeyMatches(entry, workspace_id, local_thread_id)) continue;
+            if (pinned) return;
+            self.allocator.free(entry);
+            _ = self.sidebar_pinned_threads.orderedRemove(idx);
+            self.markDirty();
+            self.saveSidebarPins() catch |err| {
+                log.warn("failed to save sidebar pins: {s}", .{@errorName(err)});
+            };
+            return;
+        }
+        if (!pinned) return;
+        const key = std.fmt.allocPrint(self.allocator, "{s}\t{s}", .{ workspace_id, local_thread_id }) catch return;
+        self.sidebar_pinned_threads.append(self.allocator, key) catch {
+            self.allocator.free(key);
+            return;
+        };
+        self.markDirty();
+        self.saveSidebarPins() catch |err| {
+            log.warn("failed to save sidebar pins: {s}", .{@errorName(err)});
+        };
+    }
+
+    pub fn toggleSidebarThreadPinned(self: *AppState, workspace_id: []const u8, local_thread_id: []const u8) bool {
+        const next = !self.isSidebarThreadPinned(workspace_id, local_thread_id);
+        self.setSidebarThreadPinned(workspace_id, local_thread_id, next);
+        return next;
+    }
+
+    fn clearSidebarPins(self: *AppState) void {
+        for (self.sidebar_pinned_threads.items) |entry| self.allocator.free(entry);
+        self.sidebar_pinned_threads.deinit(self.allocator);
+        self.sidebar_pinned_threads = .empty;
+    }
+
+    fn saveSidebarPins(self: *AppState) !void {
+        if (self.storage.pref_path.len == 0) return;
+        const path = try std.fs.path.join(self.allocator, &.{ self.storage.pref_path, SIDEBAR_PINS_FILE_NAME });
+        defer self.allocator.free(path);
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(self.allocator);
+        for (self.sidebar_pinned_threads.items) |entry| {
+            try buf.appendSlice(self.allocator, entry);
+            try buf.append(self.allocator, '\n');
+        }
+        var threaded: std.Io.Threaded = .init(self.allocator, .{});
+        defer threaded.deinit();
+        var file = try std.Io.Dir.createFileAbsolute(threaded.io(), path, .{ .truncate = true });
+        defer file.close(threaded.io());
+        try file.writeStreamingAll(threaded.io(), buf.items);
+    }
+
+    fn loadSidebarPins(self: *AppState) void {
+        if (self.storage.pref_path.len == 0) return;
+        var threaded: std.Io.Threaded = .init(self.allocator, .{});
+        defer threaded.deinit();
+        var dir = std.Io.Dir.openDirAbsolute(threaded.io(), self.storage.pref_path, .{}) catch return;
+        defer dir.close(threaded.io());
+        const bytes = dir.readFileAlloc(threaded.io(), SIDEBAR_PINS_FILE_NAME, self.allocator, .limited(256 * 1024)) catch return;
+        defer self.allocator.free(bytes);
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        while (lines.next()) |raw| {
+            const line = std.mem.trim(u8, raw, " \t\r\n");
+            const sep = std.mem.indexOfScalar(u8, line, '\t') orelse continue;
+            const ws_id = line[0..sep];
+            const th_id = line[sep + 1 ..];
+            if (ws_id.len == 0 or th_id.len == 0) continue;
+            if (self.isSidebarThreadPinned(ws_id, th_id)) continue;
+            const owned = self.allocator.dupe(u8, line) catch continue;
+            self.sidebar_pinned_threads.append(self.allocator, owned) catch {
+                self.allocator.free(owned);
+            };
         }
     }
 
@@ -18425,6 +18523,7 @@ pub const AppState = struct {
         self.folder_browser.deinit(self.allocator);
         self.settings_controller.provider_setup.deinit(self.allocator);
         self.clearPaletteHistory();
+        self.clearSidebarPins();
         self.clearTiledWebThreads();
         self.clearPendingMovedThreadTiles();
         // Shutdown durability and worker settlement may take time. Remove the

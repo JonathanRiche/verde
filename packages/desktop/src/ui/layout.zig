@@ -248,17 +248,23 @@ pub fn renderRoot(state: *runtime.AppState, width: f32, height: f32) void {
     state.sidebar_pulse_animating = false;
     const root_layout = computeRootLayout(state, width, height);
     queueRootBackground(state, width, height);
-    // The workspace strip (collapsed/hidden sidebar only) takes its height off
-    // the top of the workspace rect here, once, so every pane layout below and
-    // the prefix overlays share the same content rect.
-    const split = workspace_strip.splitWorkspaceRect(state, root_layout.workspace);
-    if (split.strip) |strip| workspace_strip.render(state, strip);
+    // When the top tab strip is active, it spans the full window width at y=0
+    // so sidebar-open and sidebar-closed states show the exact same top strip
+    // without shifting tabs or controls; the sidebar and panes sit beneath it.
+    const content_rect: palette.Rect = if (workspace_strip.isVisible(state)) blk: {
+        const strip_h = @min(workspace_strip.height(), height);
+        workspace_strip.render(state, .{ .x = 0.0, .y = 0.0, .w = width, .h = strip_h });
+        break :blk root_layout.workspace;
+    } else blk: {
+        const split = workspace_strip.splitWorkspaceRect(state, root_layout.workspace);
+        break :blk split.content;
+    };
     if (state.isSidebarHidden()) {
-        workspace_panes.renderAtWithTranscriptLayoutWidth(state, split.content, root_layout.target_workspace_width);
+        workspace_panes.renderAtWithTranscriptLayoutWidth(state, content_rect, root_layout.target_workspace_width);
         sidebar.renderPalette(state, root_layout.sidebar);
     } else {
         sidebar.renderPalette(state, root_layout.sidebar);
-        workspace_panes.renderAtWithTranscriptLayoutWidth(state, split.content, root_layout.target_workspace_width);
+        workspace_panes.renderAtWithTranscriptLayoutWidth(state, content_rect, root_layout.target_workspace_width);
     }
     // Queue this root overlay only after scrolling panes have clipped their
     // local command range; the batch is z-sorted, so pre-queued high-z menu
@@ -267,7 +273,7 @@ pub fn renderRoot(state: *runtime.AppState, width: f32, height: f32) void {
     workspace_panes.renderPaneDragPreview(state);
     sidebar.renderFloatingDragPreview(state);
     // Needs-you list (sidebar "Needs you"): over the panes, under the Companion.
-    needs_you_view.render(state, split.content);
+    needs_you_view.render(state, content_rect);
     // R8 reaction picker: over the panes.
     reaction_picker.render(state);
     const companion_z = state.palette_overlay_batch.setZIndex(COMPANION_Z);
@@ -275,10 +281,10 @@ pub fn renderRoot(state: *runtime.AppState, width: f32, height: f32) void {
     state.companion_controller.workspace_left = root_layout.workspace.x;
     // The floating panel starts below the pane header row so the header's
     // actions (Commit, folder, split, more) stay visible and clickable.
-    companion.pane_header_bottom = split.content.y + chat_panel.paneHeaderHeight(split.content);
+    companion.pane_header_bottom = content_rect.y + chat_panel.paneHeaderHeight(content_rect);
     // ...and docks inside the pane area left of an open right side panel,
     // never over its rows (panes give up `companion.paneReserve`).
-    companion.pane_area = side_panel.split(state, split.content).content;
+    companion.pane_area = side_panel.split(state, content_rect).content;
     companion.render(state, width, height);
     state.palette_overlay_batch.restoreZIndex(companion_z);
     // The which-key panel must sit above pane-local layers (composer, pane
@@ -286,8 +292,8 @@ pub fn renderRoot(state: *runtime.AppState, width: f32, height: f32) void {
     const which_key_z = state.palette_overlay_batch.setZIndex(PALETTE_MODAL_Z);
     // Ask-agent popover floats over panes and the side panel, under modals.
     agent_prompt_popover.render(state, width, height);
-    renderPrefixStatusBar(state, split.content);
-    renderPrefixWhichKey(state, split.content);
+    renderPrefixStatusBar(state, content_rect);
+    renderPrefixWhichKey(state, content_rect);
     state.palette_overlay_batch.restoreZIndex(which_key_z);
     const modal_z = state.palette_overlay_batch.setZIndex(PALETTE_MODAL_Z);
     defer state.palette_overlay_batch.restoreZIndex(modal_z);
@@ -310,7 +316,7 @@ pub fn renderRoot(state: *runtime.AppState, width: f32, height: f32) void {
     renderRuntimeTrustModal(state, width, height);
     renderPairingApprovalModal(state, width, height);
     debug_window.render(state, width, height);
-    renderToasts(state, toastArea(state, split.content), width, height);
+    renderToasts(state, toastArea(state, content_rect), width, height);
 }
 
 /// Toasts sit just above pane content and composer overlays but below every
@@ -1579,12 +1585,14 @@ fn computeRootLayout(state: *runtime.AppState, width: f32, height: f32) RootLayo
         sidebar_anim_x = target_sidebar_x;
     }
 
+    const strip_h: f32 = if (workspace_strip.isVisible(state)) @min(workspace_strip.height(), height) else 0.0;
+    const body_h = @max(height - strip_h, 0.0);
     const layout_sidebar_width = if (hidden) 0.0 else sidebar_anim_width;
     const target_layout_sidebar_width = if (hidden) 0.0 else target_sidebar_width;
     const workspace_width = @max(width - layout_sidebar_width - gap, theme.scaledUi(320.0));
     return .{
-        .sidebar = .{ .x = sidebar_anim_x, .y = 0.0, .w = sidebar_anim_width, .h = height },
-        .workspace = .{ .x = layout_sidebar_width + gap, .y = 0.0, .w = workspace_width, .h = height },
+        .sidebar = .{ .x = sidebar_anim_x, .y = strip_h, .w = sidebar_anim_width, .h = body_h },
+        .workspace = .{ .x = layout_sidebar_width + gap, .y = strip_h, .w = workspace_width, .h = body_h },
         .target_workspace_width = @max(width - target_layout_sidebar_width - gap, theme.scaledUi(320.0)),
     };
 }

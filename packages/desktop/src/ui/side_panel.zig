@@ -2185,24 +2185,29 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
         try explorer.flatten(state.fileViewerRoots());
     }
 
+    // Pin the completed thread ("Review Light theme contrast") so open-sidebar
+    // captures show Pinned completed work + Active in-flight work + Done (collapsed/expanded).
+    state.setSidebarThreadPinned(ws_a.id, ws_a.threads.items[2].local_thread_id, true);
+
     defer {
+        @import("sidebar.zig").setDoneSectionExpanded(false);
         theme.applyConfigTheme(allocator, .{ .source = .verde_dark });
         theme.applyTheme(1.0);
     }
 
     const ScenarioKind = enum {
-        wide_dark_default,
-        wide_light_default_files,
+        wide_dark_closed,
+        wide_dark_open_done_collapsed,
+        wide_dark_open_done_expanded,
+        wide_light_closed_files,
+        wide_light_open_done_collapsed,
         wide_dark_switcher,
         wide_dark_companion,
         wide_light_companion,
-        fractional_dark_default,
+        fractional_dark_open,
         narrow_960_overflow,
         narrow_760_companion_slideover,
-        wide_dark_contextual_sidebar,
     };
-    // Run sidebar-closed scenarios first so the hidden sidebar stays settled at
-    // x = -width before opening the contextual sidebar at the end.
     const scenarios = [_]struct {
         name: []const u8,
         w: u32,
@@ -2211,15 +2216,17 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
         theme_source: theme.ThemeSource = .verde_dark,
         kind: ScenarioKind,
     }{
-        .{ .name = "01-wide-dark-default-chat-changes", .w = 1600, .h = 960, .kind = .wide_dark_default },
-        .{ .name = "02-wide-light-default-chat-files", .w = 1600, .h = 960, .theme_source = .verde_light, .kind = .wide_light_default_files },
-        .{ .name = "03-wide-dark-default-workspace-switcher", .w = 1600, .h = 960, .kind = .wide_dark_switcher },
-        .{ .name = "04-wide-dark-default-companion-needs", .w = 1600, .h = 960, .kind = .wide_dark_companion },
-        .{ .name = "05-wide-light-default-companion-needs", .w = 1600, .h = 960, .theme_source = .verde_light, .kind = .wide_light_companion },
-        .{ .name = "06-fractional-125-dark-default", .w = 1600, .h = 960, .scale = 1.25, .kind = .fractional_dark_default },
-        .{ .name = "07-narrow-960-dark-overflow", .w = 960, .h = 760, .kind = .narrow_960_overflow },
-        .{ .name = "08-narrow-760-dark-companion-slideover", .w = 760, .h = 760, .kind = .narrow_760_companion_slideover },
-        .{ .name = "09-wide-dark-contextual-sidebar-open", .w = 1600, .h = 960, .kind = .wide_dark_contextual_sidebar },
+        .{ .name = "01-wide-dark-sidebar-closed", .w = 1600, .h = 960, .kind = .wide_dark_closed },
+        .{ .name = "02-wide-dark-sidebar-open-done-collapsed", .w = 1600, .h = 960, .kind = .wide_dark_open_done_collapsed },
+        .{ .name = "03-wide-dark-sidebar-open-done-expanded", .w = 1600, .h = 960, .kind = .wide_dark_open_done_expanded },
+        .{ .name = "04-wide-light-sidebar-closed", .w = 1600, .h = 960, .theme_source = .verde_light, .kind = .wide_light_closed_files },
+        .{ .name = "05-wide-light-sidebar-open-done-collapsed", .w = 1600, .h = 960, .theme_source = .verde_light, .kind = .wide_light_open_done_collapsed },
+        .{ .name = "06-wide-dark-workspace-switcher", .w = 1600, .h = 960, .kind = .wide_dark_switcher },
+        .{ .name = "07-wide-dark-companion-needs", .w = 1600, .h = 960, .kind = .wide_dark_companion },
+        .{ .name = "08-wide-light-companion-needs", .w = 1600, .h = 960, .theme_source = .verde_light, .kind = .wide_light_companion },
+        .{ .name = "09-fractional-125-dark-sidebar-open", .w = 1600, .h = 960, .scale = 1.25, .kind = .fractional_dark_open },
+        .{ .name = "10-narrow-960-dark-overflow", .w = 960, .h = 760, .kind = .narrow_960_overflow },
+        .{ .name = "11-narrow-760-dark-companion-slideover", .w = 760, .h = 760, .kind = .narrow_760_companion_slideover },
     };
     var added_overflow_tabs = false;
     for (scenarios) |scenario| {
@@ -2234,7 +2241,12 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
         state.project_controller.show_creator = false;
         state.app_config.workspace_tabs = .always;
         state.app_config.reduced_motion.chrome = true;
-        state.setSidebarHidden(scenario.kind != .wide_dark_contextual_sidebar);
+        const sidebar_open = switch (scenario.kind) {
+            .wide_dark_open_done_collapsed, .wide_dark_open_done_expanded, .wide_light_open_done_collapsed, .fractional_dark_open => true,
+            else => false,
+        };
+        state.setSidebarHidden(!sidebar_open);
+        @import("sidebar.zig").setDoneSectionExpanded(scenario.kind == .wide_dark_open_done_expanded);
         @import("layout.zig").snapSidebarAnimationForTest();
         state.selectThreadForProject(1, 0);
         if (scenario.kind == .narrow_960_overflow and !added_overflow_tabs) {
@@ -2248,18 +2260,17 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
             state.selectThreadForProject(1, 0);
         }
         switch (scenario.kind) {
-            .wide_dark_default, .fractional_dark_default, .wide_dark_contextual_sidebar => {
+            .wide_dark_closed, .wide_dark_open_done_collapsed, .wide_dark_open_done_expanded, .fractional_dark_open => {
                 state.setSidePanelOpen(true);
                 state.setSidePanelView(.changes);
             },
-            .wide_light_default_files => {
+            .wide_light_closed_files, .wide_light_open_done_collapsed => {
                 state.setSidePanelOpen(true);
                 state.setSidePanelView(.files);
             },
             .wide_dark_switcher => {
                 state.setSidePanelOpen(true);
                 state.setSidePanelView(.changes);
-                // Render one frame first so top-bar workspaceSwitcherAnchor() is populated.
                 fixture.frame(@floatFromInt(scenario.w), @floatFromInt(scenario.h));
                 state.openWorkspaceSwitcher();
             },
