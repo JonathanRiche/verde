@@ -3,9 +3,10 @@
 Official pre-built libghostty-vt WebAssembly artifact, vendored verbatim.
 
 - Upstream: https://github.com/ghostty-org/ghostty
-- Pin: `d760ee96e54657416eb427b793c7e839f003df7d`
-- Source URL (immutable): https://tip.files.ghostty.org/d760ee96e54657416eb427b793c7e839f003df7d/ghostty-vt.wasm
-- SHA-256: `429a012aa07105f158a01676c5c02d852cc0b31a4ca6c04d95ab2338df3f837a`
+- Tag: `vt-1.0.2`
+- Pin: `573c4a21e02311ae87844af26b6a7a179f82858e`
+- Source URL (immutable): https://tip.files.ghostty.org/573c4a21e02311ae87844af26b6a7a179f82858e/ghostty-vt.wasm
+- SHA-256: `62210e602d6fac2019937f8d4f4b50a1923a08e33448d57907267f1785c0a9ab`
 - Requires WebAssembly SIMD128 (no scalar fallback build).
 
 To bump the pin: replace the commit hash in the URL, verify the new SHA-256,
