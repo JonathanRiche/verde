@@ -300,7 +300,8 @@ final class FileCitationRoutingTests: XCTestCase {
         editor.cancel()
         XCTAssertTrue(editor.confirmDiscard)
         XCTAssertTrue(editor.editing)
-        let saved = try XCTUnwrap(await editor.save())
+        let savedResult = await editor.save()
+        let saved = try XCTUnwrap(savedResult)
         await viewer.applySaved(saved, path: readmePath)
         XCTAssertEqual(viewer.text, "# Mirage Fall 2026\n\nUpdated from iPhone.")
         XCTAssertEqual(slsCore.saves.count, 1)
@@ -321,7 +322,8 @@ final class FileCitationRoutingTests: XCTestCase {
         let conflictSave = await editor.save()
         XCTAssertNil(conflictSave)
         XCTAssertTrue(editor.conflict)
-        let overwritten = try XCTUnwrap(await editor.overwrite())
+        let overwrittenResult = await editor.overwrite()
+        let overwritten = try XCTUnwrap(overwrittenResult)
         XCTAssertEqual(overwritten.text, "# Mirage Fall 2026\n\nResolved conflict.")
         XCTAssertEqual(slsCore.text(readmePath), "# Mirage Fall 2026\n\nResolved conflict.")
 
@@ -337,7 +339,8 @@ final class FileCitationRoutingTests: XCTestCase {
         XCTAssertTrue(makeEditor.canBegin(path: makefilePath, text: makeViewer.text, base: makeViewer.editBase, partial: makeViewer.partial != nil))
         makeEditor.begin(text: try XCTUnwrap(makeViewer.text), base: try XCTUnwrap(makeViewer.editBase))
         makeEditor.draft = "build:\n\tzig build --release=safe\n"
-        let makeSaved = try XCTUnwrap(await makeEditor.save())
+        let makeSavedResult = await makeEditor.save()
+        let makeSaved = try XCTUnwrap(makeSavedResult)
         XCTAssertEqual(makeSaved.text, "build:\n\tzig build --release=safe\n")
         XCTAssertEqual(lightningCore.text(makefilePath), "build:\n\tzig build --release=safe\n")
 
