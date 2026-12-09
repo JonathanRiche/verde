@@ -1664,6 +1664,8 @@ const ChatTurn = struct {
     followup_pending: bool = false,
     /// Optional client-supplied user message id staged at acceptance (M4-P2/P3).
     user_message_id: ?[]u8 = null,
+    /// Complete daemon-private recovery payload while waiting for its FIFO slot.
+    queued_start_params_json: ?[]u8 = null,
     /// Author of the staged user row ("You" or "Agent · <parent>"), mirrored
     /// so attach hydration labels agent-sent prompts like the durable row.
     user_author: ?[]u8 = null,
@@ -1745,6 +1747,7 @@ const ChatTurn = struct {
         for (self.steers.items) |*steer| steer.deinit(allocator);
         self.steers.deinit(allocator);
         if (self.user_message_id) |value| allocator.free(value);
+        if (self.queued_start_params_json) |value| allocator.free(value);
         if (self.user_author) |value| allocator.free(value);
         if (self.durability_error) |value| allocator.free(value);
         if (self.provider_thread_id) |value| allocator.free(value);
@@ -2594,7 +2597,7 @@ pub const Daemon = struct {
             turn.mutex.unlock();
             if (keep_alive) count += 1;
         }
-        return count;
+        return count + self.queued_agent_prompts.items.len;
     }
 
     /// Exit when prepareShutdown accepted a safe handoff, or when the optional
@@ -8370,6 +8373,12 @@ pub const Daemon = struct {
             self.mutex.unlock();
             return response;
         }
+        if (!(jsonBool(params.object.get("queued_delivery") orelse .null) orelse false)) {
+            if (queuedAgentPromptIndexLocked(self, turn_id)) |_| {
+                defer self.mutex.unlock();
+                return try okValueResponse(self.allocator, id_value, .{ .turn_id = turn_id, .created = false, .queued = true });
+            }
+        }
         // Pointer grab only — SQLite for the ledger guard is outside lockDaemon.
         // MINOR-1 (pre-M5-P3): bump in_flight under the same lockDaemon as the
         // staging/commit siblings so finalize's drain sees this borrow before
@@ -8592,11 +8601,10 @@ pub const Daemon = struct {
         }
         // Every check an idle start makes has passed; the turn is valid.
         const queued_delivery = jsonBool(params.object.get("queued_delivery") orelse .null) orelse false;
-        if (try self.queueAgentTurnIfThreadBusy(id_value, turn, queued_delivery)) |response| {
-            // Contract R6: queued agent prompts survive a daemon restart.
-            // Only the original request belongs in the durable queue,
-            // never a refused internal dispatch retry.
-            if (!queued_delivery) rememberQueuedAgentPrompt(self, turn_id, params);
+        var accepted_queued = false;
+        if (try self.queueAgentTurnIfThreadBusy(id_value, turn, queued_delivery, params, claimed_ptr, &accepted_queued)) |response| {
+            // Accepted queue entries own their uploads; refusals still roll back.
+            turn_launched = accepted_queued;
             return response;
         }
         if (turn.task_owner) |owner| {
@@ -8681,25 +8689,17 @@ pub const Daemon = struct {
     /// otherwise the response, having taken ownership of `turn`.
     /// Caller holds workspace_lifecycle_mutex, so this never dispatches; the
     /// scheduler thread picks up the due entry.
-    fn queueAgentTurnIfThreadBusy(self: *Daemon, id_value: std.json.Value, turn: *ChatTurn, queued_delivery: bool) !?[]u8 {
-        const owner = turn.task_owner orelse return null;
-        // Dispatch resolves settings outside the admission gate. A user turn
-        // may have started meanwhile; only an idle thread's FIFO head can
-        // bypass requeueing. The wire flag alone never grants priority.
+    fn queueAgentTurnIfThreadBusy(self: *Daemon, id_value: std.json.Value, turn: *ChatTurn, queued_delivery: bool, params: std.json.Value, claim: ?*const ClaimedAttachments, accepted: *bool) !?[]u8 {
+        // Queue dispatch now transfers the accepted object internally. A wire
+        // flag cannot authorize reconstructing or bypassing a queued identity.
         if (queued_delivery) {
-            lockDaemon(self);
-            defer self.mutex.unlock();
-            const head: ?[]const u8 = for (self.queued_agent_prompts.items) |queued| {
-                if (queued.forThread(turn.workspace_id, turn.local_thread_id)) break queued.turn.turn_id;
-            } else null;
-            if (!threadTurnBusyLocked(self, turn.workspace_id, turn.local_thread_id) and
-                (if (head) |id| std.mem.eql(u8, id, turn.turn_id) else false)) return null;
             const response = try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_CONFLICT, "queued turn must wait for its idle thread and earlier prompts");
             turn.deinit(self.allocator);
             return response;
         }
-        // Attachment sends never originate from MCP.
-        if (turn.owned_image_paths.len != 0 or turn.owned_images.len != 0) return null;
+        // Automatic wakeups already passed their alternating idle-slot gate.
+        if (std.mem.startsWith(u8, turn.turn_id, "child-event:") or
+            std.mem.startsWith(u8, turn.turn_id, "remote-child-event:")) return null;
         var duplicate = false;
         const service = blk: {
             lockDaemon(self);
@@ -8707,7 +8707,11 @@ pub const Daemon = struct {
             if (!threadTurnBusyLocked(self, turn.workspace_id, turn.local_thread_id) and
                 !queuedAgentPromptForThreadLocked(self, turn.workspace_id, turn.local_thread_id)) return null;
             duplicate = queuedAgentPromptIndexLocked(self, turn.turn_id) != null;
-            const svc = self.store_service orelse return null;
+            const svc = self.store_service orelse {
+                const response = try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_STORE_UNAVAILABLE, "queued chat admission requires the store");
+                turn.deinit(self.allocator);
+                return response;
+            };
             _ = svc.in_flight.fetchAdd(1, .monotonic);
             break :blk svc;
         };
@@ -8725,7 +8729,11 @@ pub const Daemon = struct {
             var thread_row = (try conn.row(
                 "select t.archived from threads t join workspaces w on w.id = t.workspace_id where w.workspace_id = ?1 and t.local_thread_id = ?2",
                 .{ turn.workspace_id, turn.local_thread_id },
-            )) orelse break :blk .{ .code = headless.protocol.ERR_RESOURCE_NOT_FOUND, .message = "chat thread not found" };
+            )) orelse {
+                // The first native turn can still be staging this fresh thread.
+                if (turn.task_owner == null) break :blk null;
+                break :blk .{ .code = headless.protocol.ERR_RESOURCE_NOT_FOUND, .message = "chat thread not found" };
+            };
             defer thread_row.deinit();
             if (thread_row.int(0) != 0) break :blk .{ .code = headless.protocol.ERR_INVALID_STATE, .message = "chat thread is archived; unarchive it before sending" };
             if (turn.parent_thread_id) |parent| if (turn.link != false) {
@@ -8734,8 +8742,10 @@ pub const Daemon = struct {
                 defer self.allocator.free(parent_workspace);
                 try chat_links.linkAcross(conn, self.allocator, parent_workspace, parent, turn.workspace_id, turn.local_thread_id);
             };
-            try chat_links.createTask(conn, turn.turn_id, turn.workspace_id, turn.local_thread_id, owner, turn.started_at_ms);
-            if (turn.parent_thread_id) |parent| try chat_links.setOrigin(conn, turn.turn_id, parent);
+            if (turn.task_owner) |owner| {
+                try chat_links.createTask(conn, turn.turn_id, turn.workspace_id, turn.local_thread_id, owner, turn.started_at_ms);
+                if (turn.parent_thread_id) |parent| try chat_links.setOrigin(conn, turn.turn_id, parent);
+            }
             publishCrewChange(self, service, turn.workspace_id, turn.local_thread_id);
             break :blk null;
         };
@@ -8746,12 +8756,26 @@ pub const Daemon = struct {
         }
         const response = try okValueResponse(self.allocator, id_value, .{ .turn_id = turn.turn_id, .created = false, .queued = true });
         errdefer self.allocator.free(response);
+        try prepareQueuedChatTurn(self, turn, params, claim);
+        {
+            lockStoreService(service);
+            defer service.mutex.unlock();
+            try agent_prompt_queue.remember(service.store.conn, turn.turn_id, turn.queued_start_params_json.?, turn.started_at_ms);
+        }
         log.info("chat turn queued behind running thread turn turn_id={s} thread={s}", .{ turn.turn_id, turn.local_thread_id });
         lockDaemon(self);
         defer self.mutex.unlock();
         // Due now: if the thread went idle meanwhile, the next scheduler
         // tick starts it; otherwise the running turn's commit does.
-        try self.queued_agent_prompts.append(self.allocator, .{ .turn = turn, .retry_at_ms = nowMs() });
+        self.queued_agent_prompts.append(self.allocator, .{ .turn = turn, .retry_at_ms = nowMs() }) catch |err| {
+            self.mutex.unlock();
+            lockStoreService(service);
+            agent_prompt_queue.forget(service.store.conn, turn.turn_id) catch {};
+            service.mutex.unlock();
+            lockDaemon(self);
+            return err;
+        };
+        accepted.* = true;
         return response;
     }
 
@@ -8773,6 +8797,13 @@ pub const Daemon = struct {
                 defer turn.mutex.unlock();
                 try writeChatTurnSummary(&s, turn);
             }
+        }
+        for (self.queued_agent_prompts.items) |queued| {
+            const turn = queued.turn;
+            if (workspace_filter) |wanted| if (!std.mem.eql(u8, wanted, turn.workspace_id)) continue;
+            lockTurn(turn);
+            defer turn.mutex.unlock();
+            try writeChatTurnSummary(&s, turn);
         }
         try s.endArray();
         try s.endObject();
@@ -8814,7 +8845,11 @@ pub const Daemon = struct {
             // below sees a stale expectation and returns immediately.
             const observed_signal = self.turn_events_signal.load(.acquire);
             lockDaemon(self);
-            if (self.findChatTurn(turn_id)) |turn| {
+            const visible = self.findChatTurn(turn_id) orelse if (queuedAgentPromptIndexLocked(self, turn_id)) |index|
+                self.queued_agent_prompts.items[index].turn
+            else
+                null;
+            if (visible) |turn| {
                 lockTurn(turn);
                 self.mutex.unlock();
                 const deliver = chatTailHasNews(turn, @intCast(after_seq)) or
@@ -8949,6 +8984,40 @@ pub const Daemon = struct {
         if (params != .object) return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "params must be an object");
         const turn_id = jsonString(params.object.get("turn_id") orelse .null) orelse
             return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "missing turn_id");
+        // Native followups opt into the existing thread-level steering
+        // contract while their accepted start is still waiting for its slot.
+        if (jsonBool(params.object.get("followup_if_queued") orelse .null) orelse false) {
+            var forward_arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer forward_arena.deinit();
+            const arena = forward_arena.allocator();
+            const key = blk: {
+                lockDaemon(self);
+                defer self.mutex.unlock();
+                const index = queuedAgentPromptIndexLocked(self, turn_id) orelse break :blk null;
+                const queued = self.queued_agent_prompts.items[index].turn;
+                break :blk @as(?struct { workspace: []const u8, thread: []const u8 }, .{
+                    .workspace = try arena.dupe(u8, queued.workspace_id),
+                    .thread = try arena.dupe(u8, queued.local_thread_id),
+                });
+            };
+            if (key) |target| {
+                const raw = try std.json.Stringify.valueAlloc(arena, params, .{});
+                var forwarded = try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{});
+                try putQueuedParam(arena, &forwarded, "workspace_id", target.workspace);
+                try putQueuedParam(arena, &forwarded, "local_thread_id", target.thread);
+                const response = try self.chatFollowupResponse(id_value, forwarded);
+                errdefer self.allocator.free(response);
+                const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{});
+                if (parsed.object.get("error")) |failure| {
+                    if (failure == .object and std.mem.eql(u8, jsonString(failure.object.get("message") orelse .null) orelse "", "thread has no running turn")) {
+                        const refused = try errorResponseAlloc(self.allocator, id_value, "invalid_state", "turn cannot accept steering now");
+                        self.allocator.free(response);
+                        return refused;
+                    }
+                }
+                return response;
+            }
+        }
         const prompt = jsonString(params.object.get("prompt") orelse .null) orelse "";
         const requested_steer_id = jsonString(params.object.get("steer_id") orelse .null);
         const image_paths = try jsonStringArray(self.allocator, params.object.get("image_paths") orelse .null);
@@ -9222,7 +9291,7 @@ pub const Daemon = struct {
 
     /// Resolve the running daemon turn by stable thread identity, then reuse
     /// the provider steering path. Detached clients never need GUI pane state.
-    fn chatFollowupResponse(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
+    fn chatFollowupResponse(self: *Daemon, id_value: std.json.Value, params: std.json.Value) anyerror![]u8 {
         lockDaemon(self);
         if (!self.accepting_mutations) {
             self.mutex.unlock();
@@ -9316,6 +9385,7 @@ pub const Daemon = struct {
                 lockStoreService(svc);
                 defer svc.mutex.unlock();
                 try svc.store.conn.exec("insert into terminal_turn_replay_guard (turn_id,status) values (?1,'aborted') on conflict(turn_id) do nothing", .{requested_id});
+                try agent_prompt_queue.forget(svc.store.conn, requested_id);
                 try chat_links.updateTask(svc.store.conn, requested_id, "aborted", "Stopped before starting", null, null, nowMs());
             }
             lockTurn(queued);
@@ -28257,14 +28327,13 @@ fn dispatchRemoteDecisionContinuationLocked(
     return finish.dispatched(daemon, arena, svc, decision, identity, .started, now);
 }
 
-/// An agent-sent prompt held by queueAgentTurnIfThreadBusy.
+/// An explicit turn held by queueAgentTurnIfThreadBusy.
 const QueuedAgentPrompt = struct {
     /// After one explicit launch, let an eligible automatic wakeup take the
     /// next idle slot. Busy-turn steering never consumes an idle slot.
     yield_to_automatic: bool = false,
-    /// Validated at admission but never launched: the queued start builds a
-    /// fresh turn from the thread's current settings under the same id. This
-    /// one becomes the failed record when the prompt cannot start.
+    /// The complete accepted object, transferred into chat_turns at launch.
+    /// Its request and snapshots survive deferral, retries and cancellation.
     turn: *ChatTurn,
     transient_failures: u8 = 0,
     /// Next attempt the scheduler thread triggers; 0 waits for a commit.
@@ -28351,6 +28420,7 @@ fn failQueuedAgentPrompt(daemon: *Daemon, svc: *StoreService, turn_id: []const u
         lockStoreService(svc);
         defer svc.mutex.unlock();
         agent_prompt_queue.forget(svc.store.conn, turn_id) catch {};
+        svc.store.conn.exec("insert into terminal_turn_replay_guard(turn_id,status) values (?1,'failed') on conflict(turn_id) do nothing", .{turn_id}) catch {};
     }
     {
         lockTurn(turn);
@@ -28382,33 +28452,163 @@ fn failQueuedAgentPrompt(daemon: *Daemon, svc: *StoreService, turn_id: []const u
     daemon.signalTurnEventWaiters();
 }
 
-/// Starts the oldest queued agent prompt of each idle thread as its own turn,
-/// with the thread's current provider session. Later prompts for that thread
-/// wait for the next dispatch, which follows the started turn's commit.
-/// Transient start failures retry with backoff (scheduler thread); a definite
-/// refusal or spent retries fail the prompt visibly. Runs only inside
-/// dispatchParentDeliveries; explicit cancellation can also remove a queued entry.
-/// Persists a prompt that `queueAgentTurnIfThreadBusy` just queued.
-fn rememberQueuedAgentPrompt(daemon: *Daemon, turn_id: []const u8, params: std.json.Value) void {
-    lockDaemon(daemon);
-    const queued = queuedAgentPromptIndexLocked(daemon, turn_id) != null;
-    const service = daemon.store_service;
-    if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
-    daemon.mutex.unlock();
-    const svc = service orelse return;
-    defer _ = svc.in_flight.fetchSub(1, .monotonic);
-    if (!queued) return;
-    const raw = std.json.Stringify.valueAlloc(daemon.allocator, params, .{}) catch return;
-    defer daemon.allocator.free(raw);
-    lockStoreService(svc);
-    defer svc.mutex.unlock();
-    agent_prompt_queue.remember(svc.store.conn, turn_id, raw, nowMs()) catch |err|
-        log.warn("queued agent prompt not persisted turn_id={s}: {s}", .{ turn_id, @errorName(err) });
+fn putQueuedParam(arena: std.mem.Allocator, params: *std.json.Value, key: []const u8, value: anytype) !void {
+    const raw = try std.json.Stringify.valueAlloc(arena, value, .{});
+    try params.object.put(arena, key, try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}));
 }
 
-/// Once per daemon: re-submits durable queued prompts left by a previous
-/// daemon (contract R6). Each goes through chat.turn.start again, so it
-/// queues behind a busy thread or starts now.
+/// Freeze the complete accepted request and attachment bytes before queue acceptance.
+fn prepareQueuedChatTurn(daemon: *Daemon, turn: *ChatTurn, params: std.json.Value, claim: ?*const ClaimedAttachments) !void {
+    const allocator = daemon.allocator;
+    const paths = try dupeStringArray(allocator, turn.owned_image_paths);
+    var owns_paths = true;
+    errdefer if (owns_paths) freeStringArray(allocator, paths);
+    for (paths, 0..) |path, index| {
+        const snapshot = try attachment_store.snapshotQueuedFile(allocator, daemon.pref_path, turn.turn_id, index, path, if (claim != null and index < turn.owned_images.len) turn.owned_images[index].path else null);
+        errdefer allocator.free(snapshot);
+        if (index < turn.owned_images.len and std.mem.eql(u8, turn.owned_images[index].path, path)) {
+            const metadata_path = try allocator.dupe(u8, snapshot);
+            allocator.free(turn.owned_images[index].path);
+            @constCast(turn.owned_images)[index].path = metadata_path;
+        }
+        allocator.free(path);
+        @constCast(paths)[index] = snapshot;
+    }
+    if (claim) |claimed| {
+        for (claimed.ids, 0..) |id, index| {
+            const source = blk: {
+                lockDaemon(daemon);
+                defer daemon.mutex.unlock();
+                const record = daemon.findStagedChatAttachment(id) orelse return error.ResourceNotFound;
+                if (record.file_name == null) continue;
+                break :blk try allocator.dupe(u8, record.path);
+            };
+            defer allocator.free(source);
+            const snapshot = try attachment_store.snapshotQueuedFile(allocator, daemon.pref_path, turn.turn_id, paths.len + index, source, null);
+            defer allocator.free(snapshot);
+            const prompt = try std.mem.replaceOwned(u8, allocator, turn.request.prompt, source, snapshot);
+            allocator.free(turn.request.prompt);
+            turn.request.prompt = prompt;
+        }
+    }
+    freeStringArray(allocator, turn.owned_image_paths);
+    turn.owned_image_paths = paths;
+    turn.request.image_paths = paths;
+    owns_paths = false;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const raw = try std.json.Stringify.valueAlloc(arena, params, .{});
+    var saved = try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{});
+    _ = saved.object.swapRemove("attachments");
+    _ = saved.object.swapRemove("queued_delivery");
+    try putQueuedParam(arena, &saved, "_queued_turn_v1", true);
+    try putQueuedParam(arena, &saved, "_queued_repository_id", turn.repository_id);
+    try putQueuedParam(arena, &saved, "_queued_repository_cwd", turn.repository_cwd);
+    try putQueuedParam(arena, &saved, "project_path", turn.request.project_path);
+    try putQueuedParam(arena, &saved, "prompt", turn.request.prompt);
+    try putQueuedParam(arena, &saved, "image_paths", turn.owned_image_paths);
+    try putQueuedParam(arena, &saved, "images", turn.owned_images);
+    try putQueuedParam(arena, &saved, "provider", @tagName(turn.request.provider));
+    try putQueuedParam(arena, &saved, "harness", @tagName(turn.request.harness_kind));
+    try putQueuedParam(arena, &saved, "model_ref", turn.request.model_ref);
+    try putQueuedParam(arena, &saved, "reasoning_effort", if (turn.request.reasoning_effort) |effort| @as(?[]const u8, @tagName(effort)) else null);
+    try putQueuedParam(arena, &saved, "fast_mode", turn.request.fast_mode == .on);
+    try putQueuedParam(arena, &saved, "access_mode", @tagName(turn.request.access_mode));
+    try putQueuedParam(arena, &saved, "_queued_started_at_ms", turn.started_at_ms);
+    try putQueuedParam(arena, &saved, "cwd", turn.request.cwd);
+    try putQueuedParam(arena, &saved, "task_owner", turn.task_owner);
+    try putQueuedParam(arena, &saved, "parent_thread_id", turn.parent_thread_id);
+    try putQueuedParam(arena, &saved, "orchestration_note", turn.orchestration_note);
+    turn.queued_start_params_json = try std.json.Stringify.valueAlloc(allocator, saved, .{});
+}
+
+/// Resume the accepted object itself, preserving attachments, author and message id.
+/// Lifecycle admission serializes cancellation and native/RPC starts with this launch.
+fn launchQueuedChatTurn(daemon: *Daemon, arena: std.mem.Allocator, svc: *StoreService, turn_id: []const u8, refusal: *?[]const u8, permanent: *bool) !ThreadPromptDelivery {
+    daemon.workspace_lifecycle_mutex.lock();
+    defer daemon.workspace_lifecycle_mutex.unlock();
+    const turn = blk: {
+        lockDaemon(daemon);
+        defer daemon.mutex.unlock();
+        const index = queuedAgentPromptIndexLocked(daemon, turn_id) orelse return .already_started;
+        const candidate = daemon.queued_agent_prompts.items[index].turn;
+        if (!daemon.accepting_mutations or threadTurnBusyLocked(daemon, candidate.workspace_id, candidate.local_thread_id)) return .deferred;
+        const head = queuedAgentPromptHeadLocked(daemon, candidate.workspace_id, candidate.local_thread_id).?;
+        if (head.turn != candidate) return .deferred;
+        break :blk candidate;
+    };
+    const settings = blk: {
+        lockStoreService(svc);
+        defer svc.mutex.unlock();
+        break :blk loadThreadGetResult(arena, &svc.store, .{ .workspace_id = turn.workspace_id, .local_thread_id = turn.local_thread_id, .message_limit = 0 }) catch |err| {
+            permanent.* = err == error.ResourceNotFound;
+            refusal.* = if (permanent.*) "chat thread not found" else @errorName(err);
+            return .deferred;
+        };
+    };
+    if (settings.thread.archived or try daemon.workspaceArchivedForAdmission(turn.workspace_id)) {
+        permanent.* = true;
+        refusal.* = if (settings.thread.archived) "chat thread is archived" else "workspace is archived";
+        return .deferred;
+    }
+    // The preceding turn committed the provider session while this one waited.
+    const provider_thread_id = if (std.mem.eql(u8, settings.thread.provider, @tagName(turn.request.provider)))
+        settings.thread.provider_thread_id
+    else
+        null;
+    const session = if (provider_thread_id) |id| try daemon.allocator.dupe(u8, id) else null;
+    lockDaemon(daemon);
+    defer daemon.mutex.unlock();
+    if (turn.request.provider_thread_id) |id| daemon.allocator.free(id);
+    turn.request.provider_thread_id = session;
+    try daemon.chat_turns.append(daemon.allocator, turn);
+    turn.durability_pending = true;
+    const worker = std.Thread.spawn(.{}, chatTurnThread, .{ daemon, turn }) catch |err| {
+        _ = daemon.chat_turns.pop();
+        turn.durability_pending = false;
+        return err;
+    };
+    turn.worker_thread = worker;
+    if (turn.queued_start_params_json) |json| daemon.allocator.free(json);
+    turn.queued_start_params_json = null;
+    const index = queuedAgentPromptIndexLocked(daemon, turn_id).?;
+    _ = daemon.queued_agent_prompts.orderedRemove(index);
+    return .started;
+}
+
+/// Private durable payloads contain already validated, runtime-owned paths.
+fn restoreQueuedChatTurn(daemon: *Daemon, params: std.json.Value) !void {
+    daemon.workspace_lifecycle_mutex.lock();
+    defer daemon.workspace_lifecycle_mutex.unlock();
+    const id = jsonString(params.object.get("turn_id") orelse .null) orelse return error.InvalidParams;
+    {
+        lockDaemon(daemon);
+        defer daemon.mutex.unlock();
+        if (daemon.findChatTurn(id) != null or queuedAgentPromptIndexLocked(daemon, id) != null) return;
+    }
+    const service = daemon.store_service orelse return error.StoreUnavailable;
+    if (try ledgerHasConsumedTurnId(service, id)) return;
+    const turn = try createChatTurnFromParams(daemon.allocator, params, null, null);
+    errdefer turn.deinit(daemon.allocator);
+    turn.repository_id = try optionalDupe(daemon.allocator, params, "_queued_repository_id");
+    turn.repository_cwd = try optionalDupe(daemon.allocator, params, "_queued_repository_cwd");
+    if (params.object.get("_queued_started_at_ms")) |started| if (started == .integer) {
+        turn.started_at_ms = started.integer;
+    };
+    var reply_arena = std.heap.ArenaAllocator.init(daemon.allocator);
+    defer reply_arena.deinit();
+    if (try message_replies.parseParam(reply_arena.allocator(), params.object.get("reply_to"), daemon.runtime_id)) |reply|
+        turn.user_reply_to = try message_replies.dupe(daemon.allocator, reply);
+    try applyCallerToTurn(daemon, turn, params);
+    try applyRoutineToTurn(daemon, turn);
+    turn.daemon = daemon;
+    turn.queued_start_params_json = try std.json.Stringify.valueAlloc(daemon.allocator, params, .{});
+    lockDaemon(daemon);
+    defer daemon.mutex.unlock();
+    try daemon.queued_agent_prompts.append(daemon.allocator, .{ .turn = turn, .retry_at_ms = nowMs() });
+}
+
 fn restoreQueuedAgentPrompts(daemon: *Daemon, svc: *StoreService) void {
     if (daemon.agent_prompt_queue_restored.swap(true, .acq_rel)) return;
     var arena_state = std.heap.ArenaAllocator.init(daemon.allocator);
@@ -28421,6 +28621,10 @@ fn restoreQueuedAgentPrompts(daemon: *Daemon, svc: *StoreService) void {
     };
     for (pending) |entry| {
         const params = std.json.parseFromSliceLeaky(std.json.Value, arena, entry.params_json, .{}) catch continue;
+        if (jsonBool(params.object.get("_queued_turn_v1") orelse .null) orelse false) {
+            restoreQueuedChatTurn(daemon, params) catch |err| log.warn("queued turn not restored turn_id={s}: {s}", .{ entry.turn_id, @errorName(err) });
+            continue;
+        }
         const response = daemon.chatTurnStartResponse(.{ .integer = 0 }, params) catch |err| {
             log.warn("queued agent prompt not restored turn_id={s}: {s}", .{ entry.turn_id, @errorName(err) });
             continue;
@@ -28433,15 +28637,19 @@ fn restoreQueuedAgentPrompts(daemon: *Daemon, svc: *StoreService) void {
 fn dispatchQueuedAgentPrompts(daemon: *Daemon, arena: std.mem.Allocator, svc: *StoreService) !void {
     restoreQueuedAgentPrompts(daemon, svc);
     const ThreadKey = struct { workspace_id: []const u8, local_thread_id: []const u8 };
-    const Next = struct { turn_id: []const u8, key: ThreadKey, prompt: []const u8, task_owner: []const u8, parent_thread_id: ?[]const u8, orchestration_note: ?[]const u8 };
+    const Next = struct { turn_id: []const u8, key: ThreadKey };
     var visited: std.ArrayList(ThreadKey) = .empty;
     var index: usize = 0;
+    lockDaemon(daemon);
+    var remaining = daemon.queued_agent_prompts.items.len;
+    daemon.mutex.unlock();
     const now = nowMs();
     while (true) {
         const next: Next = blk: {
             lockDaemon(daemon);
             defer daemon.mutex.unlock();
-            while (index < daemon.queued_agent_prompts.items.len) : (index += 1) {
+            while (remaining > 0 and index < daemon.queued_agent_prompts.items.len) : (index += 1) {
+                remaining -= 1;
                 const queued = &daemon.queued_agent_prompts.items[index];
                 const seen = for (visited.items) |prior| {
                     if (queued.forThread(prior.workspace_id, prior.local_thread_id)) break true;
@@ -28462,10 +28670,6 @@ fn dispatchQueuedAgentPrompts(daemon: *Daemon, arena: std.mem.Allocator, svc: *S
                 break :blk .{
                     .turn_id = try arena.dupe(u8, turn.turn_id),
                     .key = key,
-                    .prompt = try arena.dupe(u8, turn.request.prompt),
-                    .task_owner = try arena.dupe(u8, turn.task_owner orelse "verde"),
-                    .parent_thread_id = if (turn.parent_thread_id) |value| try arena.dupe(u8, value) else null,
-                    .orchestration_note = if (turn.orchestration_note) |value| try arena.dupe(u8, value) else null,
                 };
             }
             return;
@@ -28478,22 +28682,13 @@ fn dispatchQueuedAgentPrompts(daemon: *Daemon, arena: std.mem.Allocator, svc: *S
         }
         var refusal: ?[]const u8 = null;
         var permanent = false;
-        const outcome = deliverThreadPromptWithOptions(daemon, arena, svc, next.key.workspace_id, next.key.local_thread_id, next.turn_id, next.prompt, next.orchestration_note, .{
-            // The agent asked for this turn explicitly; it only waited.
-            .honor_stop = false,
-            .steer = false,
-            .task_owner = next.task_owner,
-            .parent_thread_id = next.parent_thread_id,
-            .refusal = &refusal,
-            .permanent = &permanent,
-        }) catch |err| blk: {
+        const outcome = launchQueuedChatTurn(daemon, arena, svc, next.turn_id, &refusal, &permanent) catch |err| blk: {
             refusal = @errorName(err);
             break :blk .deferred;
         };
         switch (outcome) {
             .started, .already_started, .steered => {
                 try visited.append(arena, next.key);
-                if (takeQueuedAgentPrompt(daemon, next.turn_id)) |turn| turn.deinit(daemon.allocator);
                 {
                     lockDaemon(daemon);
                     defer daemon.mutex.unlock();
@@ -28713,7 +28908,6 @@ fn deliverThreadPromptWithOptions(
             .repository_cwd = thread.repository_cwd,
             .task_owner = options.task_owner,
             .parent_thread_id = options.parent_thread_id,
-            .queued_delivery = options.task_owner != null,
         }, .{});
         var parsed = try std.json.parseFromSlice(std.json.Value, arena, raw, .{});
         if (thread.repository_id != null) {
@@ -30042,8 +30236,8 @@ test "chat admission FIFO prevents starvation in both directions with immediate 
                     .project_path = path,
                     .thread_title = "Fair",
                     .prompt = "explicit prompt",
-                    .provider = "claude",
-                    .model_ref = "claude:sonnet",
+                    .provider = "opencode",
+                    .model_ref = "opencode:test-model",
                     .queued_delivery = delivery,
                 },
             }, .{});
@@ -30130,6 +30324,307 @@ test "chat admission FIFO prevents starvation in both directions with immediate 
     }
     try std.testing.expect(explicit_count >= 3);
     try std.testing.expect(automatic_count >= 3);
+}
+
+test "chat admission native and RPC mixed attachments retain FIFO identity retries cancellation and recovery" {
+    const allocator = std.testing.allocator;
+    const Env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    if (Env.setenv(SESSION_DAEMON_CHAT_STUB_ENV_NAME, "1", 1) != 0) return error.SetEnvFailed;
+    defer _ = Env.unsetenv(SESSION_DAEMON_CHAT_STUB_ENV_NAME);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const root = root_buffer[0..root_len];
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.initWithPrefPath(allocator, root);
+    defer daemon.deinit();
+    try attachTestRuntimeStoreService(&daemon, db_path);
+    defer detachTestStoreService(&daemon);
+    daemon.delivering.store(true, .release);
+    defer {
+        for (daemon.chat_turns.items) |turn| if (turn.worker_thread) |worker| {
+            worker.join();
+            turn.worker_thread = null;
+        };
+    }
+    const svc = daemon.store_service.?;
+    _ = try svc.store.upsertWorkspace(.{
+        .mutation = .{ .request_key = "mixed-workspace", .client_id = "mixed-test" },
+        .workspace = .{ .workspace_id = "mixed-ws", .label = "Mixed", .path = root },
+    });
+    _ = try svc.store.upsertThread(.{
+        .mutation = .{ .request_key = "mixed-thread", .client_id = "mixed-test" },
+        .workspace_id = "mixed-ws",
+        .thread = .{ .local_thread_id = "local-thread", .title = "Mixed", .provider = "opencode", .harness = "local_cli", .model_ref = "opencode:test-model" },
+    });
+    _ = try svc.store.upsertWorkspaceRepositoryBinding(.{
+        .mutation = .{ .request_key = "mixed-binding", .client_id = "mixed-test" },
+        .workspace_id = "mixed-ws",
+        .repository_id = "primary",
+        .binding = .{ .runtime_id = daemon.runtime_id, .root_path = root },
+    });
+    const initial = try appendTestChatTurn(&daemon, allocator, "mixed-running", "mixed-ws", root, "Mixed", "original", .running, 1);
+    initial.use_stub = true;
+    var steer_calls: usize = 0;
+    initial.provider_invocation_count = &steer_calls;
+    const Fixture = struct {
+        daemon: *Daemon,
+        endpoint: []const u8,
+        ready: std.atomic.Value(u32) = .init(0),
+        stop: std.atomic.Value(bool) = .init(false),
+        fn signal(self: *@This(), value: u32) void {
+            self.ready.store(value, .release);
+            var io = std.Io.Threaded.init_single_threaded;
+            io.io().futexWake(u32, &self.ready.raw, std.math.maxInt(u32));
+        }
+        fn onReady(ctx: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.signal(1);
+        }
+        fn shouldStop(ctx: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.stop.load(.acquire);
+        }
+        fn handle(ctx: *anyopaque, request: []u8) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            defer self.daemon.allocator.free(request);
+            return handleSessionizerRequestBytes(self.daemon, request);
+        }
+        fn run(self: *@This()) void {
+            defer self.signal(2);
+            platform_ipc.serve(self.daemon.allocator, self.endpoint, .{
+                .context = self,
+                .handle_request = handle,
+                .should_stop = shouldStop,
+                .on_ready = onReady,
+            }, .{ .timeout_ms = 1000 }) catch {};
+        }
+        fn rpc(a: std.mem.Allocator, pref: []const u8, method: []const u8, params: anytype) !std.json.Value {
+            // This is the same native transport used by startDaemonChatTurn.
+            const response = try daemon_client.requestAlloc(std.testing.allocator, pref, method, params, 1);
+            defer std.testing.allocator.free(response);
+            return std.json.parseFromSliceLeaky(std.json.Value, a, response, .{ .allocate = .alloc_always });
+        }
+        fn start(a: std.mem.Allocator, pref: []const u8, id: []const u8, owner: ?[]const u8, image: bool, source: []const u8) !std.json.Value {
+            const paths: []const []const u8 = if (image) &.{source} else &.{};
+            const images: []const store_protocol.Attachment = if (image) &.{.{ .path = source, .mime = "image/png", .byte_size = 15 }} else &.{};
+            return rpc(a, pref, "chat.turn.start", .{
+                .turn_id = id,
+                .workspace_id = "mixed-ws",
+                .local_thread_id = "local-thread",
+                .provider = "opencode",
+                .harness = "local_cli",
+                .project_path = pref,
+                .prompt = "mixed prompt",
+                .thread_title = "Mixed",
+                .model_ref = "opencode:test-model",
+                .provider_thread_id = "stale-session",
+                .reasoning_effort = "high",
+                .access_mode = "full_access",
+                .message_id = try std.fmt.allocPrint(a, "native-message:{s}", .{id}),
+                .task_owner = owner,
+                .image_paths = paths,
+                .images = images,
+                .reply_to = .{ .host_id = "test-host", .workspace_id = "mixed-ws", .thread_id = "local-thread", .message_id = "quoted", .quote = "retained quote", .author = "You" },
+            });
+        }
+    };
+    const endpoint = if (builtin.os.tag == .windows)
+        try defaultSocketPath(allocator, root)
+    else
+        try std.fmt.allocPrint(allocator, "/tmp/verde-chat-fifo-{x}.sock", .{std.hash.Wyhash.hash(0, root)});
+    defer allocator.free(endpoint);
+    const endpoint_z = try allocator.dupeSentinel(u8, endpoint, 0);
+    defer allocator.free(endpoint_z);
+    const prior_endpoint = if (std.c.getenv(SESSIONIZER_SOCKET_ENV_NAME)) |value|
+        try allocator.dupeSentinel(u8, std.mem.span(value), 0)
+    else
+        null;
+    defer if (prior_endpoint) |value| allocator.free(value);
+    if (Env.setenv(SESSIONIZER_SOCKET_ENV_NAME, endpoint_z, 1) != 0) return error.SetEnvFailed;
+    defer {
+        if (prior_endpoint) |value| {
+            _ = Env.setenv(SESSIONIZER_SOCKET_ENV_NAME, value, 1);
+        } else _ = Env.unsetenv(SESSIONIZER_SOCKET_ENV_NAME);
+    }
+    var fixture: Fixture = .{ .daemon = &daemon, .endpoint = endpoint };
+    const server = try std.Thread.spawn(.{}, Fixture.run, .{&fixture});
+    defer {
+        fixture.stop.store(true, .release);
+        platform_ipc.wake(allocator, endpoint, .{ .timeout_ms = 250 });
+        server.join();
+    }
+    const deadline = nowMs() + 5_000;
+    var io = std.Io.Threaded.init_single_threaded;
+    while (fixture.ready.load(.acquire) == 0) {
+        const remaining = deadline - nowMs();
+        if (remaining <= 0) return error.TestServerDidNotBind;
+        io.io().futexWaitTimeout(u32, &fixture.ready.raw, 0, .{ .duration = .{ .raw = std.Io.Duration.fromMilliseconds(remaining), .clock = .awake } }) catch {};
+    }
+    try std.testing.expectEqual(@as(u32, 1), fixture.ready.load(.acquire));
+    const source = try std.fs.path.join(arena, &.{ root, "source.png" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "source.png", .data = "immutable bytes" });
+    const oldest = try Fixture.start(arena, root, "z-oldest-agent", "mcp", false, source);
+    try std.testing.expect(oldest.object.get("result").?.object.get("queued").?.bool);
+    // Both attachment classes cancel before launch without losing their ids.
+    for ([_]?[]const u8{ null, "mcp" }, 0..) |owner, index| {
+        const id = try std.fmt.allocPrint(arena, "cancel-image-{d}", .{index});
+        _ = try Fixture.start(arena, root, id, owner, true, source);
+        const cancelled = try Fixture.rpc(arena, root, "chat.turn.cancel", .{ .turn_id = id });
+        try std.testing.expect(cancelled.object.get("result").?.object.get("accepted").?.bool);
+        const tail = try Fixture.rpc(arena, root, "chat.turn.tail", .{ .turn_id = id });
+        try std.testing.expectEqualStrings("aborted", tail.object.get("result").?.object.get("status").?.string);
+        var refusal: ?[]const u8 = null;
+        var permanent = false;
+        const stale_dispatch = try launchQueuedChatTurn(&daemon, arena, svc, id, &refusal, &permanent);
+        try std.testing.expect(stale_dispatch == .already_started);
+        const replay = try Fixture.start(arena, root, id, owner, true, source);
+        try std.testing.expectEqualStrings(id, replay.object.get("result").?.object.get("turn_id").?.string);
+        _ = try Fixture.rpc(arena, root, "chat.turn.consume", .{ .turn_id = id });
+        lockDaemon(&daemon);
+        daemon.removeFinishedConsumedChatTurns();
+        daemon.mutex.unlock();
+        const consumed_replay = try Fixture.start(arena, root, id, owner, true, source);
+        try std.testing.expectEqualStrings("invalid_state", consumed_replay.object.get("error").?.object.get("code").?.string);
+    }
+    // Followup remains immediate while every class of new start queues.
+    for (0..2) |_| {
+        const native_steer = try Fixture.rpc(arena, root, "chat.turn.steer", .{
+            .turn_id = "z-oldest-agent",
+            .followup_if_queued = true,
+            .steer_id = "native-immediate",
+            .prompt = "change direction",
+        });
+        const accepted = native_steer.object.get("result").?.object;
+        try std.testing.expect(accepted.get("accepted").?.bool);
+        try std.testing.expectEqualStrings("mixed-running", accepted.get("turn_id").?.string);
+    }
+    try std.testing.expectEqual(@as(usize, 1), steer_calls);
+    const steering = try Fixture.rpc(arena, root, "chat.followup", .{ .workspace_id = "mixed-ws", .local_thread_id = "local-thread", .steer_id = "mixed-user", .prompt = "change direction" });
+    try std.testing.expect(steering.object.get("result").?.object.get("accepted").?.bool);
+    initial.status = .completed;
+    initial.worker_done = true;
+    const idle_steer = try Fixture.rpc(arena, root, "chat.turn.steer", .{
+        .turn_id = "z-oldest-agent",
+        .followup_if_queued = true,
+        .steer_id = "native-no-active",
+        .prompt = "change direction",
+    });
+    try std.testing.expectEqualStrings("turn cannot accept steering now", idle_steer.object.get("error").?.object.get("message").?.string);
+    setQueuedAgentPromptRetry(&daemon, "z-oldest-agent", nowMs() + 5000);
+    var expected: std.ArrayList([]const u8) = .empty;
+    try expected.append(arena, "z-oldest-agent");
+    for (0..8) |pass| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "source.png", .data = "immutable bytes" });
+        for (0..3) |kind| {
+            const id = try std.fmt.allocPrint(arena, "arrival-{d}-{d}", .{ pass, kind });
+            const queued = try Fixture.start(arena, root, id, if (kind == 2) "mcp" else null, kind != 0, source);
+            try std.testing.expect(queued.object.get("result").?.object.get("queued").?.bool);
+            try expected.append(arena, id);
+        }
+        try tmp.dir.deleteFile(std.testing.io, "source.png");
+        // A lost acceptance reply can be retried after the source disappears.
+        const retry_id = try std.fmt.allocPrint(arena, "arrival-{d}-1", .{pass});
+        const retry = try Fixture.start(arena, root, retry_id, null, true, source);
+        try std.testing.expect(retry.object.get("result").?.object.get("queued").?.bool);
+        const waiting = try Fixture.rpc(arena, root, "chat.turn.tail", .{ .turn_id = retry_id });
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "native-message:{s}", .{retry_id}), waiting.object.get("result").?.object.get("user_message_id").?.string);
+        if (pass == 0) {
+            const before = daemon.chat_turns.items.len;
+            try dispatchParentDeliveriesOnce(&daemon);
+            try std.testing.expectEqual(before, daemon.chat_turns.items.len);
+            setQueuedAgentPromptRetry(&daemon, "z-oldest-agent", nowMs() - 1);
+        }
+        const before = daemon.chat_turns.items.len;
+        try dispatchParentDeliveriesOnce(&daemon);
+        try std.testing.expectEqual(before + 1, daemon.chat_turns.items.len);
+        const started = daemon.chat_turns.items[before];
+        if (started.worker_thread) |worker| {
+            worker.join();
+            started.worker_thread = null;
+        }
+        try std.testing.expectEqualStrings(expected.items[pass], started.turn_id);
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "native-message:{s}", .{started.turn_id}), started.user_message_id.?);
+        try std.testing.expectEqualStrings("retained quote", started.user_reply_to.?.quote);
+        try std.testing.expectEqual(ChatTurnStatus.completed, started.status);
+        if (started.owned_image_paths.len > 0) {
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, started.owned_image_paths[0], arena, .limited(4096));
+            try std.testing.expectEqualStrings("immutable bytes", bytes);
+            try std.testing.expectEqualStrings("image/png", started.owned_images[0].mime);
+            try std.testing.expectEqual(@as(u64, 15), started.owned_images[0].byte_size);
+        }
+        if (pass == 2) {
+            // Recovery uses only daemon-owned snapshots, never vanished sources.
+            while (daemon.queued_agent_prompts.pop()) |queued| queued.turn.deinit(allocator);
+            daemon.agent_prompt_queue_restored.store(false, .release);
+            restoreQueuedAgentPrompts(&daemon, svc);
+            try std.testing.expectEqual(expected.items.len - pass - 1, daemon.queued_agent_prompts.items.len);
+        }
+        try std.testing.expect(daemon.queued_agent_prompts.items.len > 0);
+    }
+    var png: [16]u8 = @splat(0xAB);
+    @memcpy(png[0..8], "\x89PNG\r\n\x1a\n");
+    const image_id = try testUploadCommittedAttachmentAlloc(&daemon, "image/png", &png);
+    defer allocator.free(image_id);
+    const file_create = try Fixture.rpc(arena, root, "chat.attachment.create", .{ .mime = "text/plain", .name = "notes.txt", .byte_size = 5 });
+    const file_id = file_create.object.get("result").?.object.get("attachment_id").?.string;
+    _ = try Fixture.rpc(arena, root, "chat.attachment.append", .{ .attachment_id = file_id, .offset = 0, .data = "aGVsbG8=" });
+    _ = try Fixture.rpc(arena, root, "chat.attachment.commit", .{ .attachment_id = file_id });
+    const staged_params = .{
+        .turn_id = "staged-mixed",
+        .workspace_id = "mixed-ws",
+        .local_thread_id = "local-thread",
+        .repository_id = "primary",
+        .provider = "opencode",
+        .model_ref = "opencode:test-model",
+        .prompt = "read these",
+        .thread_title = "Mixed",
+        .task_owner = "mcp",
+        .message_id = "native-staged-message",
+        .attachments = &.{ image_id, file_id },
+    };
+    const staged = try Fixture.rpc(arena, root, "chat.turn.start", staged_params);
+    try std.testing.expect(staged.object.get("result").?.object.get("queued").?.bool);
+    try std.testing.expect(daemon.findStagedChatAttachment(image_id).?.state == .consumed);
+    const duplicate_staged = try Fixture.rpc(arena, root, "chat.turn.start", staged_params);
+    try std.testing.expect(duplicate_staged.object.get("result").?.object.get("queued").?.bool);
+    // Expiring consumed uploads cannot remove the accepted queue's own bytes.
+    for (daemon.chat_attachments.items) |record| record.updated_at_ms -= STAGED_ATTACHMENT_CONSUMED_TTL_MS + 1;
+    daemon.chat_attachment_sweep_due_ms = 0;
+    _ = daemon.maybeSweepStagedChatAttachments(nowMs());
+    while (!std.mem.eql(u8, daemon.queued_agent_prompts.items[0].turn.turn_id, "staged-mixed")) {
+        const id = try arena.dupe(u8, daemon.queued_agent_prompts.items[0].turn.turn_id);
+        _ = try Fixture.rpc(arena, root, "chat.turn.cancel", .{ .turn_id = id });
+    }
+    while (daemon.queued_agent_prompts.pop()) |queued| queued.turn.deinit(allocator);
+    daemon.agent_prompt_queue_restored.store(false, .release);
+    restoreQueuedAgentPrompts(&daemon, svc);
+    try std.testing.expectEqual(@as(usize, 1), daemon.queued_agent_prompts.items.len);
+    const restored = daemon.queued_agent_prompts.items[0].turn;
+    try std.testing.expectEqualStrings("primary", restored.repository_id.?);
+    const marker = "- notes.txt: ";
+    const begin = std.mem.indexOf(u8, restored.request.prompt, marker).? + marker.len;
+    const end = std.mem.indexOfScalarPos(u8, restored.request.prompt, begin, '\n').?;
+    const file_bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, restored.request.prompt[begin..end], arena, .limited(64));
+    try std.testing.expectEqualStrings("hello", file_bytes);
+    const image_bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, restored.owned_image_paths[0], arena, .limited(64));
+    try std.testing.expectEqualSlices(u8, &png, image_bytes);
+    try dispatchParentDeliveriesOnce(&daemon);
+    if (restored.worker_thread) |worker| {
+        worker.join();
+        restored.worker_thread = null;
+    }
+    try std.testing.expectEqual(ChatTurnStatus.completed, restored.status);
+    try std.testing.expectEqualStrings("native-staged-message", restored.user_message_id.?);
+    try std.testing.expectEqual(@as(usize, 0), daemon.queued_agent_prompts.items.len);
 }
 
 test "queued agent prompt start refusals retry only transient errors" {

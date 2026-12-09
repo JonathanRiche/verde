@@ -35,6 +35,32 @@ pub fn storePathAlloc(allocator: std.mem.Allocator, pref_path: []const u8, id: [
     return std.fs.path.join(allocator, &.{ pref_path, DIR_NAME, id });
 }
 
+/// A queued turn owns a stable copy, independent of upload TTLs and caller files.
+/// These copies use the image store's existing retention and private permissions.
+pub fn snapshotQueuedFile(allocator: std.mem.Allocator, pref_path: []const u8, turn_id: []const u8, index: usize, source: []const u8, reference: ?[]const u8) ![]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(turn_id, &digest, .{});
+    const id = if (reference) |value|
+        if (std.mem.startsWith(u8, value, REFERENCE_PREFIX))
+            try allocator.dupe(u8, value[REFERENCE_PREFIX.len..])
+        else
+            return error.InvalidParams
+    else
+        try std.fmt.allocPrint(allocator, "queued-{s}-{d}", .{ std.fmt.bytesToHex(digest[0..16].*, .lower), index });
+    defer allocator.free(id);
+    const target = try storePathAlloc(allocator, pref_path, id);
+    errdefer allocator.free(target);
+    if (!std.mem.eql(u8, source, target)) {
+        var threaded = std.Io.Threaded.init_single_threaded;
+        const cwd = std.Io.Dir.cwd();
+        try cwd.copyFile(source, cwd, target, threaded.io(), .{
+            .make_path = true,
+            .permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600),
+        });
+    }
+    return target;
+}
+
 /// Copies a claimed staged image into the durable store. Best effort: a
 /// failed copy only means that image has no preview later.
 pub fn persistClaimed(allocator: std.mem.Allocator, pref_path: []const u8, id: []const u8, staged_path: []const u8) void {

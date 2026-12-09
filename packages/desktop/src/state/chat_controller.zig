@@ -2522,6 +2522,8 @@ pub fn steerDaemonChatTurn(
     for (images) |image| try image_paths.append(self.allocator, image.path);
     const response = try daemon_client.requestAlloc(self.allocator, self.storage.pref_path, "chat.turn.steer", .{
         .turn_id = turn_id,
+        // A pending native send may now be waiting behind another turn.
+        .followup_if_queued = true,
         .steer_id = steer_id,
         .prompt = prompt,
         .image_paths = image_paths.items,

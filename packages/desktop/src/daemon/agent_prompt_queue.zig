@@ -41,7 +41,7 @@ pub fn takePending(conn: zqlite.Conn, arena: std.mem.Allocator, now_ms: i64) ![]
     try conn.exec("delete from agent_prompt_queue where created_at_ms < ?", .{now_ms - MAX_AGE_MS});
     try conn.execNoArgs("delete from agent_prompt_queue where turn_id in (select turn_id from chat_turns)");
     var out: std.ArrayList(Pending) = .empty;
-    var rows = try conn.rows("select turn_id, params_json from agent_prompt_queue order by created_at_ms, turn_id", .{});
+    var rows = try conn.rows("select turn_id, params_json from agent_prompt_queue order by created_at_ms, rowid", .{});
     defer rows.deinit();
     while (rows.next()) |row| try out.append(arena, .{ .turn_id = try arena.dupe(u8, row.text(0)), .params_json = try arena.dupe(u8, row.text(1)) });
     if (rows.err) |err| return err;
@@ -68,4 +68,19 @@ test "agent prompt queue keeps pending prompts and drops started or stale ones" 
     try std.testing.expectEqual(@as(usize, 1), pending.len);
     try std.testing.expectEqualStrings("t-pending", pending[0].turn_id);
     try std.testing.expectEqualStrings("{\"turn_id\":\"t-pending\"}", pending[0].params_json);
+}
+
+test "queued turns retain insertion order when acceptance timestamps tie" {
+    const conn = try zqlite.open(":memory:", zqlite.OpenFlags.Create | zqlite.OpenFlags.EXResCode);
+    defer conn.close();
+    try initialize(conn);
+    try conn.execNoArgs("create table chat_turns (turn_id text primary key)");
+    try remember(conn, "z-older", "{}", 100);
+    try remember(conn, "a-later", "{}", 100);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const pending = try takePending(conn, arena_state.allocator(), 101);
+    try std.testing.expectEqual(@as(usize, 2), pending.len);
+    try std.testing.expectEqualStrings("z-older", pending[0].turn_id);
+    try std.testing.expectEqualStrings("a-later", pending[1].turn_id);
 }
