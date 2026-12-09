@@ -49,10 +49,12 @@ Run commands from the repository root. Use the narrowest check during iteration.
 - New interactive UI (panels, modals, sheets, menus, settings pages, forms) must be fully keyboard operable on desktop, web, and mobile hardware keyboards: Tab/Shift+Tab reach every control in visual order, a visible focus ring appears on keyboard focus (not on mouse click), Enter/Space activates, arrows move within lists, menus, tab strips, and sliders, Escape closes the topmost layer, and focus scrolls into view. Keys go to the topmost layer only. A new control you can only reach with the pointer is unfinished. Desktop specifics: [UI rules](packages/desktop/src/ui/AGENTS.md#keyboard-access).
 - Pointer surfaces show the right cursor (desktop and web): an I-beam over selectable text and text inputs, a pointer (hand) over buttons, chips, dropdowns, links and clickable rows, resize/grab shapes for drag handles, and the arrow over plain chrome. A new clickable or selectable region without its cursor is unfinished. Desktop specifics: [UI rules](packages/desktop/src/ui/AGENTS.md#cursors).
 
-## Zig 0.16
+## Zig 0.17
 
 - Discover standard-library/dependency APIs with `zigdoc`; do not copy older Zig examples.
-- Use `std.Io`, `std.process.executablePathAlloc` / `executableDirPath`, and `std.mem.trimStart` / `trimEnd`.
+- Language removals in 0.17: no `@cImport` (use `extern "c"` declarations or the `translate_c` package), no `**` array/string repeat (use `@splat`), no `errdefer |err|` capture, and no `void{}` literal (use `{}`). `@hasDecl` matches only `pub` declarations.
+- Prefer 0.17 stdlib/builtin APIs: `std.Io`, `std.lang` (`std.lang.Optimize` tags `.debug`, `.safe`, `.fast`, `.small`), `allocator.print` / `printSentinel`, `@backingInt` / `@fromBackingInt`, `std.process.executablePathAlloc` / `executableDirPath`, `std.mem.trimStart` / `trimEnd`, `std.ascii.findIgnoreCase*`, `std.Io.net.HostName.fromUri`, `std.bit_set.{Static,Dynamic,Integer,Array}` (starting `.empty`), `std.heap.SafeAllocator`, `builtin.target.{os,cpu,abi,ofmt}`, and struct-of-arrays `@typeInfo` (`field_names`, `field_types`, `field_attrs`) for structs and unions.
+- In `build.zig`, use `b.root`, `run.addPassthruArgs()`, and `b.pathList(...)` for `addFmt`.
 - Containers start `.empty`; pass allocators to operations/deinit and use `errdefer` for fallible cleanup. `zig ast-check` checks syntax, not API compatibility.
 - Use `camelCase` functions, `snake_case` values, `PascalCase` types, `SCREAMING_SNAKE_CASE` constants, and explicit typed literals.
 - File order: module doc, optional `Self`, imports, logger. Methods: init/deinit, public API, helpers. Keep functions focused; comments explain why (`///` for public API). Follow existing inline-test registration.

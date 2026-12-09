@@ -3,9 +3,9 @@
 /// while preserving its public surface (`GhosttyTerminal` / `GhosttySnapshot`
 /// / `GhosttyColor`) so the paint path stays untouched.
 ///
-/// Pin: ghostty-org/ghostty@d760ee96e54657416eb427b793c7e839f003df7d
-/// Artifact: https://tip.files.ghostty.org/d760ee96e54657416eb427b793c7e839f003df7d/ghostty-vt.wasm
-/// SHA-256: 429a012aa07105f158a01676c5c02d852cc0b31a4ca6c04d95ab2338df3f837a
+/// Pin: ghostty-org/ghostty@vt-1.0.2 (573c4a21e02311ae87844af26b6a7a179f82858e)
+/// Artifact: https://tip.files.ghostty.org/573c4a21e02311ae87844af26b6a7a179f82858e/ghostty-vt.wasm
+/// SHA-256: 62210e602d6fac2019937f8d4f4b50a1923a08e33448d57907267f1785c0a9ab
 ///
 /// ABI rules (from include/ghostty/vt/*.h at the pin):
 /// - wasm32: pointers/size_t are u32, little-endian; structs pass by pointer.
@@ -84,7 +84,7 @@ const RESULT_OUT_OF_SPACE = -3
 
 // GhosttyTerminalData / GhosttyTerminalOption (terminal.h)
 const TERMINAL_DATA_SCROLLBAR = 9
-const TERMINAL_OPT_SCROLLBACK_MAX_LINES = 28
+const TERMINAL_OPT_SCROLLBACK_MAX_LINES = 29
 
 // GhosttyTerminalScrollViewportTag (terminal.h)
 const SCROLL_VIEWPORT_BOTTOM = 1
@@ -100,9 +100,10 @@ const RS_DATA_CURSOR_VISIBLE = 11
 const RS_DATA_CURSOR_VIEWPORT_HAS_VALUE = 14
 const RS_DATA_CURSOR_VIEWPORT_X = 15
 const RS_DATA_CURSOR_VIEWPORT_Y = 16
+const RS_DATA_COLORS = 19
 
 // GhosttyRenderStateOption (render.h)
-const RS_OPTION_DIRTY = 0
+const RS_OPTION_DIRTY = 1
 
 // GhosttyRenderStateRowData / GhosttyRenderStateRowCellsData (render.h)
 const ROW_DATA_CELLS = 3
@@ -124,21 +125,20 @@ interface GhosttyExports {
   ghostty_type_json(): number
   ghostty_wasm_alloc_opaque(): number
   ghostty_wasm_free_opaque(ptr: number): void
-  ghostty_wasm_alloc_u8_array(len: number): number
-  ghostty_wasm_free_u8_array(ptr: number, len: number): void
+  ghostty_wasm_alloc(len: number): number
+  ghostty_wasm_free(ptr: number, len: number): void
   ghostty_terminal_new(allocator: number, out: number, cols: number, rows: number): number
   ghostty_terminal_free(term: number): void
   ghostty_terminal_vt_write(term: number, ptr: number, len: number): void
   ghostty_terminal_resize(term: number, cols: number, rows: number, cell_w: number, cell_h: number): number
   ghostty_terminal_set(term: number, option: number, value: number): number
   ghostty_terminal_get(term: number, data: number, out: number): number
-  ghostty_terminal_scroll_viewport(term: number, behavior: number): void
+  ghostty_terminal_scroll_viewport(term: number, behavior: number): number
   ghostty_render_state_new(allocator: number, out: number): number
   ghostty_render_state_free(state: number): void
   ghostty_render_state_update(state: number, term: number): number
   ghostty_render_state_get(state: number, data: number, out: number): number
   ghostty_render_state_set(state: number, option: number, value: number): number
-  ghostty_render_state_colors_get(state: number, out: number): number
   ghostty_render_state_row_iterator_new(allocator: number, out: number): number
   ghostty_render_state_row_iterator_free(iterator: number): void
   ghostty_render_state_row_iterator_next(iterator: number): number
@@ -155,9 +155,20 @@ interface FieldLayout {
   type: string
 }
 
+interface BitLayout {
+  lsb: number
+  width: number
+  type: string
+}
+
 interface TypeLayout {
   size: number
-  fields: Record<string, FieldLayout>
+  fields?: Record<string, FieldLayout>
+  bits?: Record<string, BitLayout>
+}
+
+interface TypeJson {
+  types: Record<string, TypeLayout>
 }
 
 export interface GhosttyRuntime {
@@ -208,33 +219,37 @@ export async function instantiateGhostty(
 }
 
 function buildRuntime(exports: GhosttyExports): GhosttyRuntime {
-  // The type layout JSON is the ABI contract for struct offsets.
+  // The type layout JSON is the ABI contract for struct offsets and bitflags.
   const json_ptr = exports.ghostty_type_json()
   const json_bytes = new Uint8Array(exports.memory.buffer, json_ptr)
   const nul = json_bytes.indexOf(0)
-  const layouts = JSON.parse(decoder.decode(json_bytes.subarray(0, nul < 0 ? undefined : nul))) as Record<
-    string,
-    TypeLayout
-  >
+  const parsed = JSON.parse(decoder.decode(json_bytes.subarray(0, nul < 0 ? undefined : nul))) as TypeJson
+  const layouts = parsed.types
+  if (!layouts) throw new Error('ghostty-vt: missing types map in ghostty_type_json')
   const layout = (name: string): TypeLayout => {
     const found = layouts[name]
     if (!found) throw new Error(`ghostty-vt: missing type layout ${name}`)
     return found
   }
   const field = (name: string, field_name: string): FieldLayout => {
-    const found = layout(name).fields[field_name]
+    const found = layout(name).fields?.[field_name]
     if (!found) throw new Error(`ghostty-vt: missing field ${name}.${field_name}`)
     return found
+  }
+  const flagMask = (name: string, bit_name: string): number => {
+    const found = layout(name).bits?.[bit_name]
+    if (!found) throw new Error(`ghostty-vt: missing bit ${name}.${bit_name}`)
+    return 1 << found.lsb
   }
 
   const style_type = layout('GhosttyStyle')
   const style_fg = field('GhosttyStyle', 'fg_color')
   const style_bg = field('GhosttyStyle', 'bg_color')
-  const style_bold = field('GhosttyStyle', 'bold')
-  const style_faint = field('GhosttyStyle', 'faint')
-  const style_inverse = field('GhosttyStyle', 'inverse')
-  const style_invisible = field('GhosttyStyle', 'invisible')
-  const style_size = field('GhosttyStyle', 'size')
+  const style_flags = field('GhosttyStyle', 'flags')
+  const style_bold_mask = flagMask('GhosttyStyleFlags', 'bold')
+  const style_faint_mask = flagMask('GhosttyStyleFlags', 'faint')
+  const style_inverse_mask = flagMask('GhosttyStyleFlags', 'inverse')
+  const style_invisible_mask = flagMask('GhosttyStyleFlags', 'invisible')
   const color_tag = field('GhosttyStyleColor', 'tag')
   const color_value = field('GhosttyStyleColor', 'value')
   const colors_type = layout('GhosttyRenderStateColors')
@@ -258,7 +273,7 @@ function buildRuntime(exports: GhosttyExports): GhosttyRuntime {
 
   // Scratch arena for out-params, reused across calls (single-threaded).
   const scratch_size = Math.max(colors_type.size, style_type.size, scroll_type.size) + 64 + buffer_size + TEXT_CAP
-  const scratch = exports.ghostty_wasm_alloc_u8_array(scratch_size)
+  const scratch = exports.ghostty_wasm_alloc(scratch_size)
   if (!scratch) throw new Error('ghostty-vt: scratch allocation failed')
   const struct_ptr = scratch
   const small_ptr = scratch + Math.max(colors_type.size, style_type.size, scroll_type.size)
@@ -292,7 +307,7 @@ function buildRuntime(exports: GhosttyExports): GhosttyRuntime {
 
   const readStyleColor = (ptr: number): GhosttyColor | null => {
     const v = view()
-    const tag = v.getUint32(ptr + color_tag.offset, true)
+    const tag = color_tag.size === 1 ? v.getUint8(ptr + color_tag.offset) : v.getUint32(ptr + color_tag.offset, true)
     if (tag === STYLE_COLOR_PALETTE) return { kind: 'palette', index: v.getUint8(ptr + color_value.offset) }
     if (tag === STYLE_COLOR_RGB) return readRgb(ptr + color_value.offset)
     return null
@@ -314,7 +329,7 @@ function buildRuntime(exports: GhosttyExports): GhosttyRuntime {
       if (row_cells) exports.ghostty_render_state_row_cells_free(row_cells)
       if (row_iter) exports.ghostty_render_state_row_iterator_free(row_iter)
       if (state) exports.ghostty_render_state_free(state)
-      if (write_ptr) exports.ghostty_wasm_free_u8_array(write_ptr, write_cap)
+      if (write_ptr) exports.ghostty_wasm_free(write_ptr, write_cap)
       exports.ghostty_terminal_free(term)
       row_cells = row_iter = state = write_ptr = write_cap = 0
     }
@@ -368,16 +383,16 @@ function buildRuntime(exports: GhosttyExports): GhosttyRuntime {
     }
 
     const readCellStyle = (): GhosttyCellStyle => {
-      view().setUint32(struct_ptr + style_size.offset, style_type.size, true)
       check(exports.ghostty_render_state_row_cells_get(row_cells, CELL_DATA_STYLE, struct_ptr), 'cell style')
       const v = view()
+      const flags = v.getUint16(struct_ptr + style_flags.offset, true)
       return {
         foreground: readStyleColor(struct_ptr + style_fg.offset),
         background: readStyleColor(struct_ptr + style_bg.offset),
-        bold: v.getUint8(struct_ptr + style_bold.offset) !== 0,
-        inverse: v.getUint8(struct_ptr + style_inverse.offset) !== 0,
-        dim: v.getUint8(struct_ptr + style_faint.offset) !== 0,
-        invisible: v.getUint8(struct_ptr + style_invisible.offset) !== 0,
+        bold: (flags & style_bold_mask) !== 0,
+        inverse: (flags & style_inverse_mask) !== 0,
+        dim: (flags & style_faint_mask) !== 0,
+        invisible: (flags & style_invisible_mask) !== 0,
       }
     }
 
@@ -392,7 +407,7 @@ function buildRuntime(exports: GhosttyExports): GhosttyRuntime {
 
       // Defaults + palette in one sized-struct call.
       view().setUint32(struct_ptr + colors_size.offset, colors_type.size, true)
-      check(exports.ghostty_render_state_colors_get(state, struct_ptr), 'colors_get')
+      check(exports.ghostty_render_state_get(state, RS_DATA_COLORS, struct_ptr), 'colors_get')
       const v = view()
       const background = readRgb(struct_ptr + colors_background.offset)
       const foreground = readRgb(struct_ptr + colors_foreground.offset)
@@ -465,7 +480,7 @@ function buildRuntime(exports: GhosttyExports): GhosttyRuntime {
 
       // Consume dirty so an unchanged terminal can reuse this snapshot.
       view().setUint32(small_ptr, 0, true)
-      exports.ghostty_render_state_set(state, RS_OPTION_DIRTY, small_ptr)
+      check(exports.ghostty_render_state_set(state, RS_OPTION_DIRTY, small_ptr), 'clear dirty')
 
       cached = {
         cols: view_cols,
@@ -489,7 +504,7 @@ function buildRuntime(exports: GhosttyExports): GhosttyRuntime {
       new Uint8Array(exports.memory.buffer, base, scroll_type.size).fill(0)
       v.setUint32(base + scroll_tag.offset, tag, true)
       v.setInt32(base + scroll_value.offset, delta, true)
-      exports.ghostty_terminal_scroll_viewport(term, base)
+      check(exports.ghostty_terminal_scroll_viewport(term, base), 'scroll_viewport')
       cached = null
     }
 
@@ -499,9 +514,9 @@ function buildRuntime(exports: GhosttyExports): GhosttyRuntime {
         if (!data) return
         const encoded = encoder.encode(data)
         if (encoded.length > write_cap) {
-          if (write_ptr) exports.ghostty_wasm_free_u8_array(write_ptr, write_cap)
+          if (write_ptr) exports.ghostty_wasm_free(write_ptr, write_cap)
           write_cap = Math.max(8192, encoded.length)
-          write_ptr = exports.ghostty_wasm_alloc_u8_array(write_cap)
+          write_ptr = exports.ghostty_wasm_alloc(write_cap)
           if (!write_ptr) {
             write_cap = 0
             throw new Error('ghostty-vt: write buffer allocation failed')

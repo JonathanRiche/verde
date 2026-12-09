@@ -14,7 +14,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 60
     env:
-      ZIG_VERSION: 0.16.0
+      ZIG_VERSION: 0.17.1
       ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.cache/zig-global
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
