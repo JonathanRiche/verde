@@ -116,7 +116,7 @@ pub fn build(b: *std.Build) void {
 
     // Desktop Debug builds are not currently a valid smoke-test target on Linux
     // with Zig 0.16; use the same safe mode as the supported installable build.
-    const test_optimize: std.builtin.OptimizeMode = if (optimize == .Debug) .ReleaseSafe else optimize;
+    const test_optimize: std.builtin.OptimizeMode = if (optimize == .debug) .safe else optimize;
     const test_cmd = addDesktopCommand(b, test_optimize, .{
         .subcommand = "test",
         .forward_runtime_args = false,
@@ -169,7 +169,7 @@ pub fn build(b: *std.Build) void {
     var headless_argv: std.ArrayList([]const u8) = .empty;
     defer headless_argv.deinit(b.allocator);
     headless_argv.appendSlice(b.allocator, &.{ "zig", "build", "headless-test" }) catch @panic("OOM");
-    if (test_optimize != .Debug) {
+    if (test_optimize != .debug) {
         headless_argv.append(b.allocator, b.fmt("-Doptimize={s}", .{@tagName(test_optimize)})) catch @panic("OOM");
     }
     if (target) |value| {
@@ -267,7 +267,7 @@ fn addDesktopCommand(
     if (options.subcommand) |step_name| {
         argv.append(b.allocator, step_name) catch @panic("OOM");
     }
-    if (optimize != .Debug) {
+    if (optimize != .debug) {
         argv.append(b.allocator, b.fmt("-Doptimize={s}", .{@tagName(optimize)})) catch @panic("OOM");
     }
     if (options.target) |value| {
@@ -338,7 +338,7 @@ fn addDaemonCommand(
     defer argv.deinit(b.allocator);
 
     argv.appendSlice(b.allocator, &.{ "zig", "build", step_name }) catch @panic("OOM");
-    if (optimize != .Debug) {
+    if (optimize != .debug) {
         argv.append(b.allocator, b.fmt("-Doptimize={s}", .{@tagName(optimize)})) catch @panic("OOM");
     }
     if (target) |value| {
@@ -371,7 +371,7 @@ fn addServerCommand(
     defer argv.deinit(b.allocator);
 
     argv.appendSlice(b.allocator, &.{ "zig", "build", step_name }) catch @panic("OOM");
-    if (optimize != .Debug) {
+    if (optimize != .debug) {
         argv.append(b.allocator, b.fmt("-Doptimize={s}", .{@tagName(optimize)})) catch @panic("OOM");
     }
     if (target) |value| {

@@ -52,9 +52,9 @@ Run commands from the repository root. Use the narrowest check during iteration.
 ## Zig 0.17
 
 - Discover standard-library/dependency APIs with `zigdoc`; do not copy older Zig examples.
-- Language removals in 0.17: no `@cImport` (use `extern "c"` declarations or the `translate_c` package), no `**` array/string repeat (use `@splat`), no `errdefer |err|` capture, and no `void{}` literal (use `{}`). `@hasDecl` matches only `pub` declarations.
+- Language removals in 0.17: no `@cImport` (declare small APIs with `extern "c"`; translate headers in `build.zig` with `b.addTranslateC` and import the module), no `**` array/string repeat (use `@splat`), no `errdefer |err|` capture, and no `void{}` literal (use `{}`). `@hasDecl` matches only `pub` declarations.
 - Prefer 0.17 stdlib/builtin APIs: `std.Io`, `std.lang` (`std.lang.Optimize` tags `.debug`, `.safe`, `.fast`, `.small`), `allocator.print` / `printSentinel`, `@backingInt` / `@fromBackingInt`, `std.process.executablePathAlloc` / `executableDirPath`, `std.mem.trimStart` / `trimEnd`, `std.ascii.findIgnoreCase*`, `std.Io.net.HostName.fromUri`, `std.bit_set.{Static,Dynamic,Integer,Array}` (starting `.empty`), `std.heap.SafeAllocator`, `builtin.target.{os,cpu,abi,ofmt}`, and struct-of-arrays `@typeInfo` (`field_names`, `field_types`, `field_attrs`) for structs and unions.
-- In `build.zig`, use `b.root`, `run.addPassthruArgs()`, and `b.pathList(...)` for `addFmt`.
+- In `build.zig`, use `b.root`, `run.addPassthruArgs()`, and `b.pathList(...)` for `addFmt`. Install paths exist only at make time: pass `.{ .relative = .{ .base = .install_prefix } }` (or `deployed_*`) lazy paths instead of reading prefixes during configure.
 - Containers start `.empty`; pass allocators to operations/deinit and use `errdefer` for fallible cleanup. `zig ast-check` checks syntax, not API compatibility.
 - Use `camelCase` functions, `snake_case` values, `PascalCase` types, `SCREAMING_SNAKE_CASE` constants, and explicit typed literals.
 - File order: module doc, optional `Self`, imports, logger. Methods: init/deinit, public API, helpers. Keep functions focused; comments explain why (`///` for public API). Follow existing inline-test registration.

@@ -392,13 +392,13 @@ pub fn build(b: *std.Build) void {
     // executable's $ORIGIN runpath can resolve the installed sibling library.
     // Keep patchelf only for caller-supplied libraries that may lack one.
     if (target.result.os.tag == .linux and !build_fff_enabled) {
-        if (b.findProgram(&.{"patchelf"}, &.{})) |patchelf_path| {
+        if (b.findProgram(.{ .names = &.{"patchelf"} })) |patchelf_path| {
             inline for (.{ .{ gui_exe, install_gui }, .{ daemon_exe, install_daemon } }) |entry| {
                 const normalize = b.addSystemCommand(&.{ patchelf_path, "--replace-needed", fff_runtime_lib, fff.fffRuntimeName(.linux) });
                 normalize.addArtifactArg(entry[0]);
                 entry[1].step.dependOn(&normalize.step);
             }
-        } else |_| {}
+        }
     }
     const dev_build_step = b.step("dev-build", "Build and install the private desktop GUI executable, its browser helper and the fff runtime library");
     dev_build_step.dependOn(&install_gui.step);
@@ -433,24 +433,18 @@ pub fn build(b: *std.Build) void {
         }
     }
     if (target.result.os.tag == .linux) {
-        const desktop_entry = b.addWriteFiles();
-        const desktop_entry_path = desktop_entry.add("verde.desktop", b.fmt(
-            \\[Desktop Entry]
-            \\Version=1.0
-            \\Type=Application
-            \\Name=Verde
-            \\Comment=Desktop chat app for Codex and OpenCode
-            \\Exec={s}
-            \\Icon={s}
-            \\Terminal=false
-            \\Categories=Development;
-            \\StartupNotify=true
-            \\StartupWMClass=com.verde.native
-            \\
-        , .{
-            b.getInstallPath(.bin, "verde"),
-            b.getInstallPath(.{ .custom = "share/pixmaps" }, "verde.png"),
-        }));
+        // Zig 0.17 knows install locations only at make time, so the entry's
+        // absolute Exec/Icon paths (deployed, i.e. without DESTDIR) are filled
+        // in by a make-phase step.
+        const desktop_entry = b.addSystemCommand(&.{ "sh", "-c",
+            \\printf '%s\n' '[Desktop Entry]' 'Version=1.0' 'Type=Application' 'Name=Verde' \
+            \\  'Comment=Desktop chat app for Codex and OpenCode' "Exec=$1/verde" "Icon=$2/verde.png" \
+            \\  'Terminal=false' 'Categories=Development;' 'StartupNotify=true' 'StartupWMClass=com.verde.native' > "$3"
+        , "verde-desktop-entry" });
+        const absolute: std.Build.Step.Run.PathArgOptions = .{ .make_absolute = true };
+        desktop_entry.addDirectoryArg2(.{ .relative = .{ .base = .deployed_bin } }, absolute);
+        desktop_entry.addDirectoryArg2(.{ .relative = .{ .base = .deployed_prefix, .sub_path = "share/pixmaps" } }, absolute);
+        const desktop_entry_path = desktop_entry.addOutputFileArg("verde.desktop");
         b.getInstallStep().dependOn(&b.addInstallFileWithDir(
             desktop_entry_path,
             .{ .custom = "share/applications" },
@@ -465,10 +459,11 @@ pub fn build(b: *std.Build) void {
 
     // Run through the installed public launcher so sibling discovery exercises
     // the same layout used by desktop entries and packaged applications.
-    const run_cmd = b.addSystemCommand(&.{b.getInstallPath(
-        .bin,
-        if (target.result.os.tag == .windows) "verde.exe" else "verde",
-    )});
+    const run_cmd = b.addSystemCommand(&.{});
+    run_cmd.addFileArg(.{ .relative = .{
+        .base = .install_bin,
+        .sub_path = if (target.result.os.tag == .windows) "verde.exe" else "verde",
+    } });
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();
 

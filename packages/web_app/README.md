@@ -13,7 +13,7 @@ packages/web_app/
   dist/          bun run build output, served by verde-web
 ```
 
-Zig is the repository-pinned 0.16 toolchain from the root [`mise.toml`](../../mise.toml). Use `mise` from the repository root instead of a system Zig installation.
+Zig is the repository-pinned 0.17 toolchain from the root [`mise.toml`](../../mise.toml). Use `mise` from the repository root instead of a system Zig installation.
 
 ## Current security model
 

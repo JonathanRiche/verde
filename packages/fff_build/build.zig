@@ -63,7 +63,11 @@ pub fn addFffBuild(
             b.allocator,
             b.pathJoin(&.{ "..", "..", "scripts", "dev", "windows-toolchain-bin" }),
         ) catch @panic("OOM");
-        build_fff.addPathDir(toolchain_bin);
+        // Zig 0.17 dropped Run.addPathDir; prepend the wrapper directory to PATH.
+        build_fff.setEnvironmentVariable("PATH", if (b.graph.environ_map.get("PATH")) |path|
+            b.fmt("{s}{c}{s}", .{ toolchain_bin, std.Io.Dir.path.delimiter, path })
+        else
+            toolchain_bin);
         build_fff.setEnvironmentVariable(
             "ZIG",
             b.pathJoin(&.{ toolchain_bin, "verde-zig-windows-gnu" }),
