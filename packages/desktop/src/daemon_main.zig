@@ -18,6 +18,10 @@ const SIGNAL_DRAIN_RETRY_MS: i64 = 250;
 const SIGNAL_DRAIN_REQUEST_TIMEOUT_MS: u32 = 500;
 
 var termination_signal_requested = std.atomic.Value(bool).init(false);
+/// Async-signal-safe self-pipe write end (-1 when inactive) so the POSIX
+/// termination watcher blocks in `poll()` with zero idle wakeups instead of
+/// polling every 25ms.
+var termination_wake_fd = std.atomic.Value(c_int).init(-1);
 
 const TerminationWatcher = if (builtin.os.tag == .windows) struct {
     fn init(_: std.mem.Allocator, _: []const u8) @This() {
@@ -30,6 +34,7 @@ const TerminationWatcher = if (builtin.os.tag == .windows) struct {
     allocator: std.mem.Allocator,
     data_dir: []const u8,
     stop_requested: std.atomic.Value(bool) = .init(false),
+    wake_pipe: [2]std.posix.fd_t = .{ -1, -1 },
     thread: ?std.Thread = null,
     previous_interrupt: std.posix.Sigaction = undefined,
     previous_terminate: std.posix.Sigaction = undefined,
@@ -45,6 +50,18 @@ const TerminationWatcher = if (builtin.os.tag == .windows) struct {
     fn start(self: *@This()) !void {
         termination_signal_requested.store(false, .release);
         self.stop_requested.store(false, .release);
+        var fds: [2]std.posix.fd_t = .{ -1, -1 };
+        if (std.c.pipe(&fds) == 0) {
+            for (fds) |fd| {
+                const flags = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
+                if (flags >= 0) _ = std.c.fcntl(fd, std.c.F.SETFL, flags | @as(c_int, @bitCast(std.posix.O{ .NONBLOCK = true })));
+                const fd_flags = std.c.fcntl(fd, std.c.F.GETFD, @as(c_int, 0));
+                if (fd_flags >= 0) _ = std.c.fcntl(fd, std.c.F.SETFD, fd_flags | std.c.FD_CLOEXEC);
+            }
+            self.wake_pipe = fds;
+            termination_wake_fd.store(fds[1], .release);
+        }
+        errdefer self.closeWakePipe();
         const action: std.posix.Sigaction = .{
             .handler = .{ .handler = handleTerminationSignal },
             .mask = std.posix.sigemptyset(),
@@ -61,16 +78,36 @@ const TerminationWatcher = if (builtin.os.tag == .windows) struct {
     fn deinit(self: *@This()) void {
         if (!self.started) return;
         self.stop_requested.store(true, .release);
+        if (self.wake_pipe[1] >= 0) {
+            var byte = [1]u8{1};
+            _ = std.c.write(self.wake_pipe[1], &byte, 1);
+        }
         if (self.thread) |thread| thread.join();
         self.thread = null;
         std.posix.sigaction(.TERM, &self.previous_terminate, null);
         std.posix.sigaction(.INT, &self.previous_interrupt, null);
+        self.closeWakePipe();
         self.started = false;
     }
 
+    fn closeWakePipe(self: *@This()) void {
+        termination_wake_fd.store(-1, .release);
+        for (&self.wake_pipe) |*fd| {
+            if (fd.* >= 0) {
+                _ = std.c.close(fd.*);
+                fd.* = -1;
+            }
+        }
+    }
+
     fn handleTerminationSignal(_: std.posix.SIG) callconv(.c) void {
-        // Async-signal-safe by construction: no allocation, I/O, or locks.
+        // Async-signal-safe by construction: atomic store + non-blocking 1-byte write.
         termination_signal_requested.store(true, .release);
+        const fd = termination_wake_fd.load(.acquire);
+        if (fd >= 0) {
+            var byte = [1]u8{1};
+            _ = std.c.write(fd, &byte, 1);
+        }
     }
 
     fn watch(self: *@This()) void {
@@ -78,7 +115,18 @@ const TerminationWatcher = if (builtin.os.tag == .windows) struct {
         const io = threaded.io();
         while (!self.stop_requested.load(.acquire)) {
             if (!termination_signal_requested.load(.acquire)) {
-                std.Io.sleep(io, .fromMilliseconds(SIGNAL_WATCH_INTERVAL_MS), .awake) catch {};
+                if (self.wake_pipe[0] >= 0) {
+                    var pfd = [_]std.posix.pollfd{.{
+                        .fd = self.wake_pipe[0],
+                        .events = std.posix.POLL.IN,
+                        .revents = 0,
+                    }};
+                    _ = std.c.poll(&pfd, 1, -1);
+                    var drain_buf: [64]u8 = undefined;
+                    while (std.c.read(self.wake_pipe[0], &drain_buf, drain_buf.len) > 0) {}
+                } else {
+                    std.Io.sleep(io, .fromMilliseconds(SIGNAL_WATCH_INTERVAL_MS), .awake) catch {};
+                }
                 continue;
             }
 

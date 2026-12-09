@@ -444,6 +444,11 @@ pub const Store = struct {
     /// True when this open ran the one-time Companions v2 reset, so the
     /// daemon publishes a `companions` change once the store is serving.
     companions_v2_reset: bool = false,
+    /// True once `prepareSnapshotTargets` has created the session-scoped temp
+    /// tables on `self.conn`, avoiding 6 DDL parses per snapshot replace.
+    snapshot_temp_tables_ready: bool = false,
+    /// True once `reconcileWorkspaceRepositories` has created its temp tables.
+    repo_temp_tables_ready: bool = false,
 
     /// Open the exact database path as the sole store writer.
     pub fn init(allocator: std.mem.Allocator, db_path: []const u8) StoreError!Self {
@@ -542,6 +547,29 @@ pub const Store = struct {
     pub fn deinit(self: *Self) void {
         self.conn.close();
         self.allocator.free(self.path);
+    }
+
+    /// Lightweight read-only view bound to a caller-owned WAL reader connection.
+    /// Callers must invoke only read-only Store methods; SQLite enforces
+    /// `SQLITE_OPEN_READONLY` + `pragma query_only = on` on pooled connections.
+    pub fn readOnlyView(self: *const Self, read_conn: zqlite.Conn) Self {
+        return .{
+            .allocator = self.allocator,
+            .path = self.path,
+            .conn = read_conn,
+            .fault = .none,
+            .commit_hook = null,
+            .acceptance_test_hold = null,
+            .acceptance_test_fail_before_revision = false,
+            .companions_v2_reset = self.companions_v2_reset,
+        };
+    }
+
+    /// True when at least one row exists in `workspace_aliases`.
+    pub fn hasWorkspaceAliases(self: *const Self) bool {
+        const row = (self.conn.row("select exists(select 1 from workspace_aliases)", .{}) catch return true) orelse return false;
+        defer row.deinit();
+        return row.int(0) != 0;
     }
 
     /// Commit the open transaction, optionally applying the test-only fault hook.
@@ -932,6 +960,24 @@ pub const Store = struct {
         var transaction_open = true;
         defer if (transaction_open) self.conn.rollback();
 
+        const manifest = try self.loadWorkspaceRepositoryManifestInTransaction(workspace_id);
+        errdefer {
+            var owned = manifest;
+            owned.deinit(self.allocator);
+        }
+        self.conn.commit() catch |err| return mapStoreError(err);
+        transaction_open = false;
+        return manifest;
+    }
+
+    /// Load one bounded, allocator-owned manifest inside an already-open read
+    /// transaction (avoiding nested `begin` errors on WAL read snapshots).
+    pub fn loadWorkspaceRepositoryManifestInTransaction(
+        self: *Self,
+        workspace_id: []const u8,
+    ) StoreError!OwnedWorkspaceRepositoryManifest {
+        if (!validWorkspaceId(workspace_id)) return error.InvalidParams;
+
         const header = blk: {
             const workspace_row = (self.conn.row(
                 "select id, workspace_id, default_repository_id from workspaces where workspace_id = ?1",
@@ -965,8 +1011,6 @@ pub const Store = struct {
         }
         if (!found_primary or !found_default) return error.StoreCorrupt;
 
-        self.conn.commit() catch |err| return mapStoreError(err);
-        transaction_open = false;
         return .{
             .workspace_id = owned_workspace_id,
             .default_repository_id = default_repository_id,
@@ -2198,10 +2242,70 @@ pub const Store = struct {
         };
     }
 
+    /// Zero-allocation streaming SHA-256 writer matching `store_protocol.encode`
+    /// byte-for-byte without materializing multi-megabyte JSON buffers on heap.
+    const Sha256Writer = struct {
+        hasher: std.crypto.hash.sha2.Sha256 = std.crypto.hash.sha2.Sha256.init(.{}),
+        buf: [4096]u8 = undefined,
+        interface: std.Io.Writer = undefined,
+
+        fn init(self: *Sha256Writer) void {
+            self.hasher = std.crypto.hash.sha2.Sha256.init(.{});
+            self.interface = .{
+                .vtable = &.{ .drain = drain },
+                .buffer = &self.buf,
+                .end = 0,
+            };
+        }
+
+        fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+            const self: *Sha256Writer = @alignCast(@fieldParentPtr("interface", w));
+            if (w.end > 0) {
+                self.hasher.update(w.buffer[0..w.end]);
+                w.end = 0;
+            }
+            var consumed: usize = 0;
+            if (data.len > 1) {
+                for (data[0 .. data.len - 1]) |slice| {
+                    self.hasher.update(slice);
+                    consumed += slice.len;
+                }
+            }
+            if (data.len > 0) {
+                const last = data[data.len - 1];
+                for (0..splat) |_| {
+                    self.hasher.update(last);
+                }
+                consumed += last.len * splat;
+            }
+            return consumed;
+        }
+
+        fn finish(self: *Sha256Writer) [FINGERPRINT_LEN]u8 {
+            if (self.interface.end > 0) {
+                self.hasher.update(self.interface.buffer[0..self.interface.end]);
+                self.interface.end = 0;
+            }
+            var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+            self.hasher.final(&digest);
+            var out: [FINGERPRINT_LEN]u8 = undefined;
+            @memcpy(out[0..FINGERPRINT_PREFIX.len], FINGERPRINT_PREFIX);
+            const hex = std.fmt.bytesToHex(digest, .lower);
+            @memcpy(out[FINGERPRINT_PREFIX.len..], &hex);
+            return out;
+        }
+    };
+
+    fn fingerprintValueBuf(value: anytype) StoreError![FINGERPRINT_LEN]u8 {
+        var sha_writer: Sha256Writer = .{};
+        sha_writer.init();
+        var stringify: std.json.Stringify = .{ .writer = &sha_writer.interface, .options = .{} };
+        stringify.write(value) catch return error.Internal;
+        return sha_writer.finish();
+    }
+
     fn fingerprintValue(self: *const Self, value: anytype) StoreError![]u8 {
-        const encoded = try self.encodeValue(value);
-        defer self.allocator.free(encoded);
-        const fingerprint = fingerprintBytes(encoded);
+        const fingerprint = try fingerprintValueBuf(value);
         return self.allocator.dupe(u8, &fingerprint) catch error.OutOfMemory;
     }
 
@@ -2338,33 +2442,38 @@ pub const Store = struct {
     }
 
     fn prepareSnapshotTargets(self: *Self, snapshot: store_protocol.Snapshot) !void {
+        if (!self.snapshot_temp_tables_ready) {
+            try self.conn.execNoArgs(
+                \\create temp table if not exists snapshot_workspace_targets (
+                \\    workspace_id text primary key,
+                \\    sort_index integer not null
+                \\);
+                \\create temp table if not exists snapshot_thread_targets (
+                \\    workspace_id text not null,
+                \\    local_thread_id text not null,
+                \\    sort_index integer not null,
+                \\    primary key (workspace_id, local_thread_id)
+                \\);
+                \\create temp table if not exists snapshot_workspace_positions (
+                \\    workspace_row_id integer primary key,
+                \\    sort_index integer not null
+                \\);
+                \\create temp table if not exists snapshot_thread_positions (
+                \\    thread_row_id integer primary key,
+                \\    sort_index integer not null
+                \\);
+                \\create temp table if not exists snapshot_message_positions (
+                \\    message_row_id integer primary key,
+                \\    original_sort_index integer not null
+                \\);
+                \\create temp table if not exists snapshot_message_restore_positions (
+                \\    message_row_id integer primary key,
+                \\    sort_index integer not null
+                \\);
+            );
+            self.snapshot_temp_tables_ready = true;
+        }
         try self.conn.execNoArgs(
-            \\create temp table if not exists snapshot_workspace_targets (
-            \\    workspace_id text primary key,
-            \\    sort_index integer not null
-            \\);
-            \\create temp table if not exists snapshot_thread_targets (
-            \\    workspace_id text not null,
-            \\    local_thread_id text not null,
-            \\    sort_index integer not null,
-            \\    primary key (workspace_id, local_thread_id)
-            \\);
-            \\create temp table if not exists snapshot_workspace_positions (
-            \\    workspace_row_id integer primary key,
-            \\    sort_index integer not null
-            \\);
-            \\create temp table if not exists snapshot_thread_positions (
-            \\    thread_row_id integer primary key,
-            \\    sort_index integer not null
-            \\);
-            \\create temp table if not exists snapshot_message_positions (
-            \\    message_row_id integer primary key,
-            \\    original_sort_index integer not null
-            \\);
-            \\create temp table if not exists snapshot_message_restore_positions (
-            \\    message_row_id integer primary key,
-            \\    sort_index integer not null
-            \\);
             \\delete from snapshot_workspace_targets;
             \\delete from snapshot_thread_targets;
             \\delete from snapshot_workspace_positions;
@@ -2372,20 +2481,24 @@ pub const Store = struct {
             \\delete from snapshot_message_positions;
             \\delete from snapshot_message_restore_positions;
         );
+        const ws_stmt = try self.conn.prepare("insert into snapshot_workspace_targets (workspace_id, sort_index) values (?1, ?2)");
+        defer ws_stmt.deinit();
+        const th_stmt = try self.conn.prepare("insert into snapshot_thread_targets (workspace_id, local_thread_id, sort_index) values (?1, ?2, ?3)");
+        defer th_stmt.deinit();
         for (snapshot.workspaces, 0..) |workspace, workspace_index| {
             if (workspace.workspace_id.len == 0 or workspace.label.len == 0 or workspace.path.len == 0) {
                 return error.InvalidParams;
             }
-            try self.conn.exec(
-                "insert into snapshot_workspace_targets (workspace_id, sort_index) values (?1, ?2)",
-                .{ workspace.workspace_id, @as(i64, @intCast(workspace_index)) },
-            );
+            try ws_stmt.reset();
+            try ws_stmt.clearBindings();
+            try ws_stmt.bind(.{ workspace.workspace_id, @as(i64, @intCast(workspace_index)) });
+            try ws_stmt.stepToCompletion();
             for (workspace.threads, 0..) |thread, thread_index| {
                 if (thread.local_thread_id.len == 0) continue;
-                try self.conn.exec(
-                    "insert into snapshot_thread_targets (workspace_id, local_thread_id, sort_index) values (?1, ?2, ?3)",
-                    .{ workspace.workspace_id, thread.local_thread_id, @as(i64, @intCast(thread_index)) },
-                );
+                try th_stmt.reset();
+                try th_stmt.clearBindings();
+                try th_stmt.bind(.{ workspace.workspace_id, thread.local_thread_id, @as(i64, @intCast(thread_index)) });
+                try th_stmt.stepToCompletion();
             }
         }
     }
@@ -2517,8 +2630,18 @@ pub const Store = struct {
                 store_revision,
             );
         } else {
+            const lookup_stmt = try self.conn.prepare(
+                "select id, provider_thread_id from threads where workspace_id = ?1 and local_thread_id = ?2",
+            );
+            defer lookup_stmt.deinit();
+            const update_stmt = try self.conn.prepare(
+                "update threads set sort_index = ?1, title = ?2, archived = ?3, committed = ?4, last_activity_at = ?5, provider_thread_id = ?6, model_ref = ?7, reasoning_effort = ?8, reasoning_variant = ?9, fast_mode = ?10, access_mode = ?11, provider = ?12, harness = ?13, tui_dock_id = ?14, draft = ?15, draft_image_path = ?16, draft_image_mime = ?17, draft_image_byte_size = ?18, draft_images_json = ?19, cwd = ?20, profile_id = ?21, runtime_id = ?22, repository_id = ?23, repository_cwd = ?24 where id = ?25 and " ++
+                    "(sort_index, title, archived, committed, last_activity_at, provider_thread_id, model_ref, reasoning_effort, reasoning_variant, fast_mode, access_mode, provider, harness, tui_dock_id, draft, draft_image_path, draft_image_mime, draft_image_byte_size, draft_images_json, cwd, profile_id, runtime_id, repository_id, repository_cwd) is not " ++
+                    "(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+            );
+            defer update_stmt.deinit();
             for (workspace.threads, 0..) |thread, thread_index| {
-                try self.reconcileSnapshotThread(workspace_row_id, thread, thread_index, store_revision);
+                try self.reconcileSnapshotThread(workspace_row_id, workspace.workspace_id, thread, thread_index, store_revision, lookup_stmt, update_stmt);
             }
         }
 
@@ -2588,20 +2711,25 @@ pub const Store = struct {
     fn reconcileSnapshotThread(
         self: *Self,
         workspace_row_id: i64,
+        workspace_id: []const u8,
         thread: store_protocol.Thread,
         thread_index: usize,
         store_revision: i64,
+        lookup_stmt: zqlite.Stmt,
+        update_stmt: zqlite.Stmt,
     ) !void {
         var existing_thread_id: ?i64 = null;
+        var provider_thread_matches = false;
         if (thread.local_thread_id.len != 0) {
-            const existing = try self.conn.row(
-                "select id from threads where workspace_id = ?1 and local_thread_id = ?2",
-                .{ workspace_row_id, thread.local_thread_id },
-            );
-            if (existing) |row| {
+            try lookup_stmt.reset();
+            try lookup_stmt.clearBindings();
+            try lookup_stmt.bind(.{ workspace_row_id, thread.local_thread_id });
+            if (try lookup_stmt.step()) {
+                const row: zqlite.Row = .{ .stmt = lookup_stmt };
                 existing_thread_id = row.int(0);
-                row.deinit();
+                provider_thread_matches = optionalBytesEqual(row.nullableText(1), thread.provider_thread_id);
             }
+            try lookup_stmt.reset();
         }
         if (existing_thread_id == null) {
             try self.insertThread(
@@ -2645,40 +2773,41 @@ pub const Store = struct {
         const primary_draft_image = try firstAttachment(thread.draft_image, thread.draft_images);
         const draft_images_json = try encodeExtraImagesJson(self.allocator, thread.draft_images);
         defer if (draft_images_json) |value| self.allocator.free(value);
-        const provider_thread = try self.providerThreadIdForClientWrite(thread_row_id, thread.provider_thread_id);
+        const provider_thread: ClientProviderThread = if (provider_thread_matches)
+            .{ .value = thread.provider_thread_id, .owned = false }
+        else
+            try self.providerThreadIdForClientWrite(thread_row_id, thread.provider_thread_id);
         defer if (provider_thread.owned) self.allocator.free(provider_thread.value.?);
-        try self.conn.exec(
-            "update threads set sort_index = ?1, title = ?2, archived = ?3, committed = ?4, last_activity_at = ?5, provider_thread_id = ?6, model_ref = ?7, reasoning_effort = ?8, reasoning_variant = ?9, fast_mode = ?10, access_mode = ?11, provider = ?12, harness = ?13, tui_dock_id = ?14, draft = ?15, draft_image_path = ?16, draft_image_mime = ?17, draft_image_byte_size = ?18, draft_images_json = ?19, cwd = ?20, profile_id = ?21, runtime_id = ?22, repository_id = ?23, repository_cwd = ?24 where id = ?25 and " ++
-                "(sort_index, title, archived, committed, last_activity_at, provider_thread_id, model_ref, reasoning_effort, reasoning_variant, fast_mode, access_mode, provider, harness, tui_dock_id, draft, draft_image_path, draft_image_mime, draft_image_byte_size, draft_images_json, cwd, profile_id, runtime_id, repository_id, repository_cwd) is not " ++
-                "(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
-            .{
-                @as(i64, @intCast(thread_index)),
-                thread.title,
-                boolToInt(thread.archived),
-                boolToInt(thread.committed),
-                thread.last_activity_at,
-                provider_thread.value,
-                thread.model_ref,
-                reasoning_code,
-                thread.reasoning_variant,
-                fast_code,
-                access_code,
-                provider_code,
-                harness_code,
-                if (thread.tui_dock_id) |value| @as(i64, @intCast(value)) else null,
-                thread.draft,
-                if (primary_draft_image) |value| value.path else null,
-                if (primary_draft_image) |value| value.mime else null,
-                if (primary_draft_image) |value| @as(i64, @intCast(value.byte_size)) else null,
-                draft_images_json,
-                thread.cwd,
-                thread.profile_id,
-                thread.runtime_id,
-                thread.repository_id,
-                thread.repository_cwd,
-                thread_row_id,
-            },
-        );
+        try update_stmt.reset();
+        try update_stmt.clearBindings();
+        try update_stmt.bind(.{
+            @as(i64, @intCast(thread_index)),
+            thread.title,
+            boolToInt(thread.archived),
+            boolToInt(thread.committed),
+            thread.last_activity_at,
+            provider_thread.value,
+            thread.model_ref,
+            reasoning_code,
+            thread.reasoning_variant,
+            fast_code,
+            access_code,
+            provider_code,
+            harness_code,
+            if (thread.tui_dock_id) |value| @as(i64, @intCast(value)) else null,
+            thread.draft,
+            if (primary_draft_image) |value| value.path else null,
+            if (primary_draft_image) |value| value.mime else null,
+            if (primary_draft_image) |value| @as(i64, @intCast(value.byte_size)) else null,
+            draft_images_json,
+            thread.cwd,
+            thread.profile_id,
+            thread.runtime_id,
+            thread.repository_id,
+            thread.repository_cwd,
+            thread_row_id,
+        });
+        try update_stmt.stepToCompletion();
         // A bounded projection represents an unhydrated transcript as an
         // empty tail at a non-zero offset. That range carries no transcript
         // mutation, so reconciling it only rewrites SQLite bookkeeping for
@@ -2686,7 +2815,7 @@ pub const Store = struct {
         if (snapshotCarriesMessageTail(thread.message_offset, thread.messages.len) and
             !try self.snapshotMessageTailAlreadyStored(thread_row_id, thread.message_offset, thread.messages))
         {
-            try self.replaceSnapshotMessageTail(thread_row_id, thread.message_offset, thread.messages, store_revision);
+            try self.replaceSnapshotMessageTail(thread_row_id, workspace_id, thread.local_thread_id, thread.message_offset, thread.messages, store_revision);
         }
     }
 
@@ -2696,34 +2825,58 @@ pub const Store = struct {
         message_offset: usize,
         messages: []const store_protocol.Message,
     ) !bool {
-        if (messages.len == 0) return false;
-        for (messages, 0..) |message, message_index| {
-            if (message.message_id.len == 0) return false;
-            const fingerprint = self.fingerprintValue(message) catch |err| return err;
-            defer self.allocator.free(fingerprint);
-            const row = try self.conn.row(
-                \\select 1
-                \\from client_message_keys key
-                \\join messages message on message.thread_id = key.thread_id and message.message_id = key.message_id
-                \\where key.thread_id = ?1 and key.message_id = ?2
-                \\  and key.sort_index = ?3 and message.sort_index = ?3
-                \\  and key.message_fingerprint = ?4
-            , .{
-                thread_row_id,
-                message.message_id,
-                @as(i64, @intCast(message_offset + message_index)),
-                fingerprint,
-            });
-            if (row) |matched| {
-                matched.deinit();
-            } else return false;
+        if (messages.len == 0) {
+            // An empty draft thread with zero stored messages at/after offset
+            // needs no tail rewrite (previously triggered replaceSnapshotMessageTail
+            // on every empty draft thread on every GUI snapshot flush).
+            const existing = try self.conn.row(
+                "select 1 from messages where thread_id = ?1 and sort_index >= ?2 limit 1",
+                .{ thread_row_id, @as(i64, @intCast(message_offset)) },
+            );
+            if (existing) |row| {
+                row.deinit();
+                return false;
+            }
+            return true;
         }
-        return true;
+        for (messages) |message| {
+            if (message.message_id.len == 0) return false;
+        }
+        const start_index: i64 = @intCast(message_offset);
+        const end_index: i64 = @intCast(message_offset + messages.len);
+        var rows = try self.conn.rows(
+            \\select m.sort_index, m.message_id, k.message_fingerprint
+            \\from messages m
+            \\join client_message_keys k
+            \\  on k.thread_id = m.thread_id
+            \\ and k.message_id = m.message_id
+            \\ and k.sort_index = m.sort_index
+            \\where m.thread_id = ?1
+            \\  and m.sort_index >= ?2
+            \\  and m.sort_index < ?3
+            \\order by m.sort_index
+        , .{ thread_row_id, start_index, end_index });
+        defer rows.deinit();
+        var matched_count: usize = 0;
+        while (rows.next()) |row| {
+            if (matched_count >= messages.len) return false;
+            const message = messages[matched_count];
+            const expected_sort: i64 = @intCast(message_offset + matched_count);
+            if (row.int(0) != expected_sort) return false;
+            if (!std.mem.eql(u8, row.text(1), message.message_id)) return false;
+            const fingerprint = try fingerprintValueBuf(message);
+            if (!std.mem.eql(u8, row.text(2), &fingerprint)) return false;
+            matched_count += 1;
+        }
+        if (rows.err) |err| return err;
+        return matched_count == messages.len;
     }
 
     fn replaceSnapshotMessageTail(
         self: *Self,
         thread_row_id: i64,
+        workspace_id: []const u8,
+        local_thread_id: []const u8,
         message_offset: usize,
         snapshot_messages: []const store_protocol.Message,
         store_revision: i64,
@@ -2778,14 +2931,16 @@ pub const Store = struct {
             \\    m.message_id like 'turn:%'
             \\    or m.message_id in (
             \\        select user_message_id from chat_turns
-            \\        where user_message_id is not null and committed_store_revision is not null
+            \\        where workspace_id = ?3 and local_thread_id = ?4
+            \\          and user_message_id is not null and committed_store_revision is not null
             \\    )
             \\    or m.message_id in (
             \\        select note_message_id from chat_rewinds
-            \\        where note_message_id is not null and state in ('applied', 'expired')
+            \\        where workspace_id = ?3 and local_thread_id = ?4
+            \\          and note_message_id is not null and state in ('applied', 'expired')
             \\    )
             \\)
-        , .{ thread_row_id, offset });
+        , .{ thread_row_id, offset, workspace_id, local_thread_id });
 
         // Daemon-owned rows the GUI has not observed yet (another client's
         // turn, or one committed while the GUI followed a different turn).
@@ -2966,11 +3121,13 @@ pub const Store = struct {
     /// write carrying it keeps the stored session instead, so the thread row
     /// never disagrees with the rewind ledger. Returns the value to store;
     /// caller frees it with `self.allocator` when it differs from `incoming`.
+    const ClientProviderThread = struct { value: ?[]const u8, owned: bool };
+
     fn providerThreadIdForClientWrite(
         self: *Self,
         thread_row_id: i64,
         incoming: ?[]const u8,
-    ) !struct { value: ?[]const u8, owned: bool } {
+    ) !ClientProviderThread {
         const row = (try self.conn.row(
             \\select t.provider_thread_id from threads t
             \\join workspaces w on w.id = t.workspace_id
@@ -3660,13 +3817,18 @@ pub const Store = struct {
             return;
         }
 
+        if (!self.repo_temp_tables_ready) {
+            try self.conn.execNoArgs(
+                \\create temp table if not exists repository_manifest_targets (
+                \\    repository_id text primary key
+                \\);
+                \\create temp table if not exists repository_binding_targets (
+                \\    runtime_id text primary key
+                \\);
+            );
+            self.repo_temp_tables_ready = true;
+        }
         try self.conn.execNoArgs(
-            \\create temp table if not exists repository_manifest_targets (
-            \\    repository_id text primary key
-            \\);
-            \\create temp table if not exists repository_binding_targets (
-            \\    runtime_id text primary key
-            \\);
             \\delete from repository_manifest_targets;
             \\delete from repository_binding_targets;
         );
@@ -9821,4 +9983,91 @@ test "v18 stores upgrade to v19 with their data and gain the issue link ledger" 
         defer row.deinit();
         try std.testing.expectEqual(@as(i64, 1), row.int(0));
     }
+}
+
+test "streaming fingerprintValueBuf matches encodeValue+fingerprintBytes byte for byte" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testDbPath(&tmp);
+    defer allocator.free(db_path);
+    var store = try Store.init(allocator, db_path);
+    defer store.deinit();
+
+    const sample_messages = [_]store_protocol.Message{
+        .{ .sort_index = 0, .message_id = "m-1", .role = "user", .author = "You", .body = "Hello \"world\" \n\t unicode: café 🚀" },
+        .{ .sort_index = 1, .message_id = "m-2", .role = "assistant", .author = "Codex", .body = "Answer with \\ backslash and control chars." },
+    };
+    const sample_snapshot: store_protocol.Snapshot = .{
+        .selected_workspace_index = 0,
+        .sidebar_collapsed = true,
+        .store_revision = 42,
+        .workspaces = &.{.{
+            .workspace_id = "ws-fp",
+            .label = "FP Workspace",
+            .path = "/tmp/fp",
+            .threads = &.{.{
+                .local_thread_id = "t-fp",
+                .title = "Fingerprint test",
+                .provider = "codex",
+                .harness = "local_cli",
+                .messages = &sample_messages,
+            }},
+        }},
+    };
+
+    const encoded_snap = try store.encodeValue(.{ .snapshot = sample_snapshot, .bootstrap = false });
+    defer allocator.free(encoded_snap);
+    const expected_snap = fingerprintBytes(encoded_snap);
+    const actual_snap = try Store.fingerprintValueBuf(.{ .snapshot = sample_snapshot, .bootstrap = false });
+    try std.testing.expectEqualStrings(&expected_snap, &actual_snap);
+
+    for (sample_messages) |msg| {
+        const encoded_msg = try store.encodeValue(msg);
+        defer allocator.free(encoded_msg);
+        const expected_msg = fingerprintBytes(encoded_msg);
+        const actual_msg = try Store.fingerprintValueBuf(msg);
+        try std.testing.expectEqualStrings(&expected_msg, &actual_msg);
+    }
+}
+
+test "snapshotMessageTailAlreadyStored skips unchanged empty and populated tails and detects edits" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testDbPath(&tmp);
+    defer allocator.free(db_path);
+    var store = try Store.init(allocator, db_path);
+    defer store.deinit();
+
+    _ = try store.upsertWorkspace(.{
+        .mutation = .{ .request_key = "ws-tail", .client_id = "c1" },
+        .workspace = .{ .workspace_id = "ws-tail", .label = "Tail", .path = "/tmp/tail" },
+    });
+    _ = try store.upsertThread(.{
+        .mutation = .{ .request_key = "th-empty", .client_id = "c1" },
+        .workspace_id = "ws-tail",
+        .thread = .{ .local_thread_id = "t-empty", .title = "Empty", .provider = "codex", .harness = "local_cli" },
+    });
+    _ = try store.upsertThread(.{
+        .mutation = .{ .request_key = "th-pop", .client_id = "c1" },
+        .workspace_id = "ws-tail",
+        .thread = .{ .local_thread_id = "t-pop", .title = "Pop", .provider = "codex", .harness = "local_cli" },
+    });
+    const m0: store_protocol.Message = .{ .sort_index = 0, .message_id = "m0", .role = "user", .author = "You", .body = "first" };
+    const m1: store_protocol.Message = .{ .sort_index = 1, .message_id = "m1", .role = "assistant", .author = "Codex", .body = "second" };
+    _ = try store.appendMessage(.{ .mutation = .{ .request_key = "am0", .client_id = "c1" }, .workspace_id = "ws-tail", .thread_id = "t-pop", .message = m0 });
+    _ = try store.appendMessage(.{ .mutation = .{ .request_key = "am1", .client_id = "c1" }, .workspace_id = "ws-tail", .thread_id = "t-pop", .message = m1 });
+
+    const empty_row = (try store.conn.row("select id from threads where local_thread_id = 't-empty'", .{})).?;
+    defer empty_row.deinit();
+    const pop_row = (try store.conn.row("select id from threads where local_thread_id = 't-pop'", .{})).?;
+    defer pop_row.deinit();
+
+    try std.testing.expect(try store.snapshotMessageTailAlreadyStored(empty_row.int(0), 0, &.{}));
+    try std.testing.expect(!try store.snapshotMessageTailAlreadyStored(pop_row.int(0), 0, &.{}));
+    try std.testing.expect(try store.snapshotMessageTailAlreadyStored(pop_row.int(0), 0, &.{ m0, m1 }));
+    var edited_m1 = m1;
+    edited_m1.body = "changed";
+    try std.testing.expect(!try store.snapshotMessageTailAlreadyStored(pop_row.int(0), 0, &.{ m0, edited_m1 }));
 }

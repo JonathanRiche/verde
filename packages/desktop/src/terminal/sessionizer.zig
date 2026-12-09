@@ -19,6 +19,7 @@ const daemon_client = @import("../daemon/client.zig");
 const app_config = @import("../app/config.zig");
 const custom_acp_agents = @import("../app/custom_acp_agents.zig");
 const chat_threads = @import("../chat/threads.zig");
+const db_schema = @import("../db/schema.zig");
 const db_types = @import("../db/types.zig");
 const process_registry = @import("../daemon/process_registry.zig");
 const repository_path = @import("../daemon/repository_path.zig");
@@ -209,15 +210,197 @@ const FX_CLEAR_AUTHORITY_METHOD = "pane.clear_agent_authority";
 // uncancelable contract are unchanged; unrelated critical sections stay separate.
 const ParkingMutex = @import("../platform/fair_mutex.zig").Mutex;
 
-/// Store service spine: SQLite work runs under this mutex, never under lockDaemon.
+const READ_CONN_POOL_SIZE: usize = 8;
+
+/// Bounded WAL read-only connection pool so concurrent read RPCs execute in
+/// parallel without blocking or being blocked by the sole writer mutex.
+const ReadConnPool = struct {
+    mutex: ParkingMutex = .{},
+    slots: [READ_CONN_POOL_SIZE]?zqlite.Conn = @splat(null),
+    in_use: [READ_CONN_POOL_SIZE]bool = @splat(false),
+    enabled: bool = false,
+    closed: bool = false,
+    signal: std.atomic.Value(u32) = .init(0),
+
+    fn enable(self: *ReadConnPool, db_path: [:0]const u8) void {
+        if (db_path.len == 0 or std.mem.eql(u8, db_path, ":memory:")) return;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (!self.closed) self.enabled = true;
+    }
+
+    fn closeAll(self: *ReadConnPool) void {
+        self.mutex.lock();
+        self.closed = true;
+        self.enabled = false;
+        for (&self.slots) |*slot| {
+            if (slot.*) |conn| {
+                conn.close();
+                slot.* = null;
+            }
+        }
+        @memset(&self.in_use, false);
+        self.mutex.unlock();
+        _ = self.signal.fetchAdd(1, .release);
+        var threaded = std.Io.Threaded.init_single_threaded;
+        threaded.io().futexWake(u32, &self.signal.raw, std.math.maxInt(u32));
+    }
+
+    fn acquireSlot(self: *ReadConnPool, db_path: [:0]const u8) ?struct { slot: usize, conn: zqlite.Conn } {
+        var threaded = std.Io.Threaded.init_single_threaded;
+        const io = threaded.io();
+        while (true) {
+            self.mutex.lock();
+            if (!self.enabled or self.closed) {
+                self.mutex.unlock();
+                return null;
+            }
+            // Prefer an already-open idle reader connection.
+            for (0..READ_CONN_POOL_SIZE) |i| {
+                if (!self.in_use[i] and self.slots[i] != null) {
+                    self.in_use[i] = true;
+                    const conn = self.slots[i].?;
+                    self.mutex.unlock();
+                    return .{ .slot = i, .conn = conn };
+                }
+            }
+            // Otherwise claim an uninitialized slot and open lazily outside the lock.
+            var open_slot: ?usize = null;
+            for (0..READ_CONN_POOL_SIZE) |i| {
+                if (!self.in_use[i] and self.slots[i] == null) {
+                    self.in_use[i] = true;
+                    open_slot = i;
+                    break;
+                }
+            }
+            if (open_slot) |slot_idx| {
+                self.mutex.unlock();
+                const flags = zqlite.OpenFlags.ReadOnly | zqlite.OpenFlags.EXResCode;
+                const opened = zqlite.open(db_path, flags) catch {
+                    self.disableAndReleaseSlot(slot_idx);
+                    return null;
+                };
+                db_schema.configureConnectionPragmas(opened, 4096, true) catch {
+                    opened.close();
+                    self.disableAndReleaseSlot(slot_idx);
+                    return null;
+                };
+                self.mutex.lock();
+                if (self.closed) {
+                    self.in_use[slot_idx] = false;
+                    self.mutex.unlock();
+                    opened.close();
+                    self.notifyOne();
+                    return null;
+                }
+                self.slots[slot_idx] = opened;
+                self.mutex.unlock();
+                return .{ .slot = slot_idx, .conn = opened };
+            }
+            const observed = self.signal.load(.acquire);
+            self.mutex.unlock();
+            io.futexWaitUncancelable(u32, &self.signal.raw, observed);
+        }
+    }
+
+    fn disableAndReleaseSlot(self: *ReadConnPool, slot_idx: usize) void {
+        self.mutex.lock();
+        self.in_use[slot_idx] = false;
+        self.enabled = false;
+        self.mutex.unlock();
+        self.notifyAll();
+    }
+
+    fn releaseSlot(self: *ReadConnPool, slot_idx: usize) void {
+        self.mutex.lock();
+        self.in_use[slot_idx] = false;
+        self.mutex.unlock();
+        self.notifyOne();
+    }
+
+    fn notifyOne(self: *ReadConnPool) void {
+        _ = self.signal.fetchAdd(1, .release);
+        var threaded = std.Io.Threaded.init_single_threaded;
+        threaded.io().futexWake(u32, &self.signal.raw, 1);
+    }
+
+    fn notifyAll(self: *ReadConnPool) void {
+        _ = self.signal.fetchAdd(1, .release);
+        var threaded = std.Io.Threaded.init_single_threaded;
+        threaded.io().futexWake(u32, &self.signal.raw, std.math.maxInt(u32));
+    }
+};
+
+const StoreReadGuard = struct {
+    service: *StoreService,
+    slot: ?usize = null,
+    view: daemon_store.Store = undefined,
+    uses_writer_lock: bool = false,
+    txn_open: bool = false,
+
+    fn store(self: *StoreReadGuard) *daemon_store.Store {
+        return if (self.uses_writer_lock) &self.service.store else &self.view;
+    }
+
+    /// Begin a read transaction so multi-statement reads observe a single
+    /// consistent WAL snapshot even while writers commit concurrently.
+    fn beginSnapshot(self: *StoreReadGuard) daemon_store.StoreError!void {
+        if (self.uses_writer_lock or self.txn_open) return;
+        self.view.conn.execNoArgs("begin") catch return error.StoreUnavailable;
+        self.txn_open = true;
+    }
+
+    fn endSnapshot(self: *StoreReadGuard) void {
+        if (!self.txn_open) return;
+        self.view.conn.commit() catch self.view.conn.rollback();
+        self.txn_open = false;
+    }
+
+    fn deinit(self: *StoreReadGuard) void {
+        if (self.txn_open) {
+            self.view.conn.rollback();
+            self.txn_open = false;
+        }
+        if (self.uses_writer_lock) {
+            self.service.mutex.unlock();
+        } else if (self.slot) |slot_idx| {
+            self.service.read_pool.releaseSlot(slot_idx);
+            self.slot = null;
+        }
+    }
+};
+
+/// Store service spine: SQLite writes run under this mutex (never under lockDaemon);
+/// read RPCs borrow a WAL read-only connection from `read_pool` when available.
 const StoreService = struct {
     mutex: ParkingMutex = .{},
     store: daemon_store.Store,
+    read_pool: ReadConnPool = .{},
+    /// Fast-path guard for `resolveWorkspaceAliasParam`: when false, no
+    /// `workspace_aliases` rows exist so alias lookup skips SQLite completely.
+    /// Defaults true so unit tests constructing StoreService directly stay exact.
+    has_workspace_aliases: std.atomic.Value(bool) = .init(true),
     /// Mutators only; prepare-shutdown refuses while nonzero.
     in_flight: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     /// Read-side pointer borrows that must outlive service detachment/deinit.
     lifetime_pins: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     draining: bool = false, // set by prepare-shutdown in S3
+
+    fn acquireReadView(self: *StoreService) StoreReadGuard {
+        if (self.read_pool.acquireSlot(self.store.path)) |acquired| {
+            return .{
+                .service = self,
+                .slot = acquired.slot,
+                .view = self.store.readOnlyView(acquired.conn),
+                .uses_writer_lock = false,
+            };
+        }
+        lockStoreService(self);
+        return .{
+            .service = self,
+            .uses_writer_lock = true,
+        };
+    }
 };
 
 const AccessRequest = union(enum) {
@@ -2405,6 +2588,15 @@ pub const Daemon = struct {
     remote_task_gen: std.atomic.Value(u64) = .init(0),
     /// Set whenever a remote task starts or changes so the remote watcher wakes immediately.
     remote_watcher_wake: std.atomic.Value(bool) = .init(false),
+    /// Lock-free idle gate for `pushSenderThread`: starts true so any durable
+    /// outbox rows from before restart are checked once, then stays false with
+    /// zero lock/SQLite traffic until a push is enqueued.
+    push_outbox_pending: std.atomic.Value(bool) = .init(true),
+    push_outbox_gen: std.atomic.Value(u64) = .init(0),
+    push_next_due_ms: std.atomic.Value(i64) = .init(0),
+    /// Lock-free idle gate for `decisionContinuationsDue` inside `schedulerThread`.
+    decision_continuations_pending: std.atomic.Value(bool) = .init(true),
+    decision_continuations_gen: std.atomic.Value(u64) = .init(0),
 
     pub fn init(allocator: std.mem.Allocator) Daemon {
         return initWithPrefPath(allocator, "");
@@ -2801,6 +2993,76 @@ pub const Daemon = struct {
         self.bumpRegistryRevision(.{ .topic = .session, .resource_id = session.session_id, .workspace_id = workspace_id });
     }
 
+    /// Direct single-pass typed handler for `state.snapshot.replace`, avoiding
+    /// the generic `std.json.Value` DOM materialization on multi-megabyte GUI
+    /// snapshot flushes. Falls back to `handleRequest` on any malformed/schema
+    /// error so error envelopes and `invalid_request` vs `invalid_params`
+    /// classification stay byte-for-byte identical.
+    fn handleSnapshotReplaceRequest(self: *Daemon, request_json: []const u8) ![]u8 {
+        var arena_state: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const Envelope = struct {
+            id: std.json.Value = .null,
+            method: []const u8,
+            params: store_protocol.SnapshotReplaceRequest,
+            target: ?std.json.Value = null,
+        };
+        const envelope = std.json.parseFromSliceLeaky(Envelope, arena, request_json, .{
+            .ignore_unknown_fields = true,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return self.handleRequest(request_json),
+        };
+        if (!std.mem.eql(u8, envelope.method, store_protocol.METHOD_STATE_SNAPSHOT_REPLACE)) {
+            return self.handleRequest(request_json);
+        }
+        if (try self.requestTargetRejection(envelope.id, envelope.target)) |response| {
+            return response;
+        }
+
+        lockDaemon(self);
+        if (!self.accepting_mutations) {
+            self.mutex.unlock();
+            return try errorResponseAlloc(
+                self.allocator,
+                envelope.id,
+                headless.protocol.ERR_INVALID_STATE,
+                "daemon is preparing shutdown and is not accepting mutations",
+            );
+        }
+        const service = self.store_service orelse {
+            self.mutex.unlock();
+            return try errorResponseAlloc(
+                self.allocator,
+                envelope.id,
+                headless.protocol.ERR_CAPABILITY_UNAVAILABLE,
+                "store capability is unavailable",
+            );
+        };
+        if (self.registry.client(envelope.params.mutation.client_id) == null) {
+            self.mutex.unlock();
+            return try errorResponseAlloc(
+                self.allocator,
+                envelope.id,
+                headless.protocol.ERR_INVALID_PARAMS,
+                "unknown client_id",
+            );
+        }
+        _ = service.in_flight.fetchAdd(1, .monotonic);
+        self.mutex.unlock();
+        defer _ = service.in_flight.fetchSub(1, .monotonic);
+
+        lockStoreService(service);
+        const write_result = service.store.applyMutation(.{ .snapshot_replace = envelope.params }) catch |err| {
+            service.mutex.unlock();
+            return try storeErrorResponse(self.allocator, envelope.id, err);
+        };
+        service.mutex.unlock();
+        return try okValueResponse(self.allocator, envelope.id, write_result);
+    }
+
     pub fn handleRequest(self: *Daemon, request_json: []const u8) ![]u8 {
         var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, request_json, .{}) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -2857,10 +3119,11 @@ pub const Daemon = struct {
         self.mutex.unlock();
         const svc = service orelse return;
         defer _ = svc.lifetime_pins.fetchSub(1, .monotonic);
+        if (!svc.has_workspace_aliases.load(.acquire)) return;
         const canonical = blk: {
-            lockStoreService(svc);
-            defer svc.mutex.unlock();
-            break :blk svc.store.resolveWorkspaceAlias(arena, workspace_id) catch |err| switch (err) {
+            var read_guard = svc.acquireReadView();
+            defer read_guard.deinit();
+            break :blk read_guard.store().resolveWorkspaceAlias(arena, workspace_id) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return,
             };
@@ -3449,6 +3712,7 @@ pub const Daemon = struct {
                 .kind = "test",
                 .title = "Verde push test",
             }, nowMs()) catch |err| return pushErrorResponse(self.allocator, id_value, err);
+            notePushOutboxEnqueued(self);
         }
         return okValueResponse(self.allocator, id_value, .{ .accepted = true });
     }
@@ -5265,37 +5529,39 @@ pub const Daemon = struct {
             if (is_repository_manifest) _ = captureRepositoryOrigins(self, service, req.workspace_id, .refresh);
         }
 
-        // 3. Store work with NO daemon lock.
-        lockStoreService(service);
-        var store_locked = true;
-        defer if (store_locked) service.mutex.unlock();
-
+        // 3. Store reads borrow a WAL read-only connection (no writer mutex,
+        // and JSON serialization runs completely off the connection/lock).
         if (is_status) {
-            const store_revision = service.store.storeRevision() catch |err| {
-                return try storeErrorResponse(self.allocator, id_value, err);
-            };
-            // Store.init always opens at MAX_SUPPORTED_VERSION; read the live
-            // pragma under the service mutex so the status reflects the file.
-            // Range-check before cast: a corrupt/negative user_version maps to
-            // store_corrupt rather than panicking in Debug (requiredU32 style).
-            const schema_version: u32 = blk: {
-                const row_or_null = service.store.conn.row("pragma user_version", .{}) catch {
-                    return try storeErrorResponse(self.allocator, id_value, error.StoreUnavailable);
+            const result: store_protocol.StoreStatusResult = blk: {
+                var read_guard = service.acquireReadView();
+                defer read_guard.deinit();
+                const read_store = read_guard.store();
+                const store_revision = read_store.storeRevision() catch |err| {
+                    return try storeErrorResponse(self.allocator, id_value, err);
                 };
-                const row = row_or_null orelse {
-                    return try storeErrorResponse(self.allocator, id_value, error.StoreCorrupt);
+                // Store.init always opens at MAX_SUPPORTED_VERSION; read the live
+                // pragma so the status reflects the file. Range-check before cast:
+                // a corrupt/negative user_version maps to store_corrupt rather than
+                // panicking in Debug (requiredU32 style).
+                const schema_version: u32 = ver: {
+                    const row_or_null = read_store.conn.row("pragma user_version", .{}) catch {
+                        return try storeErrorResponse(self.allocator, id_value, error.StoreUnavailable);
+                    };
+                    const row = row_or_null orelse {
+                        return try storeErrorResponse(self.allocator, id_value, error.StoreCorrupt);
+                    };
+                    defer row.deinit();
+                    break :ver std.math.cast(u32, row.int(0)) orelse {
+                        return try storeErrorResponse(self.allocator, id_value, error.StoreCorrupt);
+                    };
                 };
-                defer row.deinit();
-                break :blk std.math.cast(u32, row.int(0)) orelse {
-                    return try storeErrorResponse(self.allocator, id_value, error.StoreCorrupt);
+                break :blk .{
+                    .schema_version = schema_version,
+                    .store_revision = store_revision,
+                    .writer_ready = !service_draining,
+                    .queued_mutation_count = service.in_flight.load(.monotonic),
+                    .drain_state = if (service_draining) "draining" else "open",
                 };
-            };
-            const result: store_protocol.StoreStatusResult = .{
-                .schema_version = schema_version,
-                .store_revision = store_revision,
-                .writer_ready = !service_draining,
-                .queued_mutation_count = service.in_flight.load(.monotonic),
-                .drain_state = if (service_draining) "draining" else "open",
             };
             return try okValueResponse(self.allocator, id_value, result);
         }
@@ -5307,8 +5573,14 @@ pub const Daemon = struct {
                 headless.protocol.ERR_INVALID_PARAMS,
                 "invalid params",
             );
-            const result = loadWorkspaceListResult(self.allocator, &service.store, self.runtime_id, req) catch |err| {
-                return try storeErrorResponse(self.allocator, id_value, err);
+            const result = blk: {
+                var read_guard = service.acquireReadView();
+                defer read_guard.deinit();
+                read_guard.beginSnapshot() catch |err| return try storeErrorResponse(self.allocator, id_value, err);
+                defer read_guard.endSnapshot();
+                break :blk loadWorkspaceListResult(self.allocator, read_guard.store(), self.runtime_id, req) catch |err| {
+                    return try storeErrorResponse(self.allocator, id_value, err);
+                };
             };
             defer freeWorkspaceListResult(self.allocator, result);
             return try okValueResponse(self.allocator, id_value, result);
@@ -5320,18 +5592,28 @@ pub const Daemon = struct {
                 headless.protocol.ERR_INVALID_PARAMS,
                 "invalid params",
             );
-            var manifest = service.store.loadWorkspaceRepositoryManifest(req.workspace_id) catch |err| {
-                return try storeErrorResponse(self.allocator, id_value, err);
+            const loaded = blk: {
+                var read_guard = service.acquireReadView();
+                defer read_guard.deinit();
+                read_guard.beginSnapshot() catch |err| return try storeErrorResponse(self.allocator, id_value, err);
+                defer read_guard.endSnapshot();
+                const read_store = read_guard.store();
+                var manifest = read_store.loadWorkspaceRepositoryManifestInTransaction(req.workspace_id) catch |err| {
+                    return try storeErrorResponse(self.allocator, id_value, err);
+                };
+                errdefer manifest.deinit(self.allocator);
+                const store_revision = read_store.storeRevision() catch |err| {
+                    return try storeErrorResponse(self.allocator, id_value, err);
+                };
+                break :blk .{ .manifest = manifest, .store_revision = store_revision };
             };
+            var manifest = loaded.manifest;
             defer manifest.deinit(self.allocator);
-            const store_revision = service.store.storeRevision() catch |err| {
-                return try storeErrorResponse(self.allocator, id_value, err);
-            };
             const result: store_protocol.WorkspaceRepositoryManifestResult = .{
                 .workspace_id = manifest.workspace_id,
                 .default_repository_id = manifest.default_repository_id,
                 .repositories = manifest.repositories,
-                .store_revision = store_revision,
+                .store_revision = loaded.store_revision,
             };
             return try okValueResponse(self.allocator, id_value, result);
         }
@@ -5342,10 +5624,16 @@ pub const Daemon = struct {
                 headless.protocol.ERR_INVALID_PARAMS,
                 "invalid params",
             );
-            const result = loadThreadGetResult(self.allocator, &service.store, req) catch |err| {
-                return try storeErrorResponse(self.allocator, id_value, err);
+            const result = blk: {
+                var read_guard = service.acquireReadView();
+                defer read_guard.deinit();
+                read_guard.beginSnapshot() catch |err| return try storeErrorResponse(self.allocator, id_value, err);
+                defer read_guard.endSnapshot();
+                break :blk loadThreadGetResultBounded(arena, read_guard.store(), req, MAX_RESPONSE_BYTES) catch |err| switch (err) {
+                    error.ResponseTooLarge => return error.ResponseTooLarge,
+                    else => |store_err| return try storeErrorResponse(self.allocator, id_value, store_err),
+                };
             };
-            defer freeThreadGetResult(self.allocator, result);
             return try okValueResponse(self.allocator, id_value, result);
         }
         if (is_thread_list) {
@@ -5355,10 +5643,15 @@ pub const Daemon = struct {
                 headless.protocol.ERR_INVALID_PARAMS,
                 "invalid params",
             );
-            const result = loadThreadListResult(self.allocator, &service.store, req) catch |err| {
-                return try storeErrorResponse(self.allocator, id_value, err);
+            const result = blk: {
+                var read_guard = service.acquireReadView();
+                defer read_guard.deinit();
+                read_guard.beginSnapshot() catch |err| return try storeErrorResponse(self.allocator, id_value, err);
+                defer read_guard.endSnapshot();
+                break :blk loadThreadListResult(arena, read_guard.store(), req) catch |err| {
+                    return try storeErrorResponse(self.allocator, id_value, err);
+                };
             };
-            defer freeThreadListResult(self.allocator, result);
             return try okValueResponse(self.allocator, id_value, result);
         }
         if (is_message_list) {
@@ -5368,10 +5661,15 @@ pub const Daemon = struct {
                 headless.protocol.ERR_INVALID_PARAMS,
                 "invalid params",
             );
-            const result = loadMessageListResult(self.allocator, &service.store, req) catch |err| {
-                return try storeErrorResponse(self.allocator, id_value, err);
+            const result = blk: {
+                var read_guard = service.acquireReadView();
+                defer read_guard.deinit();
+                read_guard.beginSnapshot() catch |err| return try storeErrorResponse(self.allocator, id_value, err);
+                defer read_guard.endSnapshot();
+                break :blk loadMessageListResult(arena, read_guard.store(), req) catch |err| {
+                    return try storeErrorResponse(self.allocator, id_value, err);
+                };
             };
-            defer freeMessageListResult(self.allocator, result);
             return try okValueResponse(self.allocator, id_value, result);
         }
         if (is_turn_record) {
@@ -5381,10 +5679,13 @@ pub const Daemon = struct {
                 headless.protocol.ERR_INVALID_PARAMS,
                 "invalid params",
             );
-            const result = loadTurnRecord(self.allocator, &service.store, req) catch |err| {
-                return try storeErrorResponse(self.allocator, id_value, err);
+            const result = blk: {
+                var read_guard = service.acquireReadView();
+                defer read_guard.deinit();
+                break :blk loadTurnRecord(arena, read_guard.store(), req) catch |err| {
+                    return try storeErrorResponse(self.allocator, id_value, err);
+                };
             };
-            defer freeTurnRecord(self.allocator, result);
             return try okValueResponse(self.allocator, id_value, result);
         }
         if (is_surface_observe) {
@@ -5394,13 +5695,20 @@ pub const Daemon = struct {
                 headless.protocol.ERR_INVALID_PARAMS,
                 "invalid params",
             );
-            const result: store_protocol.SurfaceCompletionObserveResult = .{
-                .store_revision = service.store.storeRevision() catch |err| {
-                    return try storeErrorResponse(self.allocator, id_value, err);
-                },
-                .matches = service.store.surfaceStateMatches(req.surface) catch |err| {
-                    return try storeErrorResponse(self.allocator, id_value, err);
-                },
+            const result: store_protocol.SurfaceCompletionObserveResult = blk: {
+                var read_guard = service.acquireReadView();
+                defer read_guard.deinit();
+                read_guard.beginSnapshot() catch |err| return try storeErrorResponse(self.allocator, id_value, err);
+                defer read_guard.endSnapshot();
+                const read_store = read_guard.store();
+                break :blk .{
+                    .store_revision = read_store.storeRevision() catch |err| {
+                        return try storeErrorResponse(self.allocator, id_value, err);
+                    },
+                    .matches = read_store.surfaceStateMatches(req.surface) catch |err| {
+                        return try storeErrorResponse(self.allocator, id_value, err);
+                    },
+                };
             };
             return try okValueResponse(self.allocator, id_value, result);
         }
@@ -5411,25 +5719,35 @@ pub const Daemon = struct {
                 headless.protocol.ERR_INVALID_PARAMS,
                 "invalid params",
             );
-            const receipt_matches = service.store.committedReceiptMatches(
-                req.request_key,
-                req.operation,
-                req.fingerprint,
-                req.store_revision,
-            ) catch |err| return try storeErrorResponse(self.allocator, id_value, err);
-            var classification: []const u8 = "invalid";
-            if (receipt_matches) {
+            const classification: []const u8 = blk: {
+                var read_guard = service.acquireReadView();
+                defer read_guard.deinit();
+                read_guard.beginSnapshot() catch |err| return try storeErrorResponse(self.allocator, id_value, err);
+                defer read_guard.endSnapshot();
+                const read_store = read_guard.store();
+                const receipt_matches = read_store.committedReceiptMatches(
+                    req.request_key,
+                    req.operation,
+                    req.fingerprint,
+                    req.store_revision,
+                ) catch |err| return try storeErrorResponse(self.allocator, id_value, err);
+                if (!receipt_matches) break :blk "invalid";
                 const current = if (req.surface) |surface|
-                    service.store.surfaceStateMatches(surface) catch |err| return try storeErrorResponse(self.allocator, id_value, err)
+                    read_store.surfaceStateMatches(surface) catch |err| return try storeErrorResponse(self.allocator, id_value, err)
                 else if (req.cleared_session_id) |session_id|
-                    service.store.surfaceStateAbsent(session_id) catch |err| return try storeErrorResponse(self.allocator, id_value, err)
+                    read_store.surfaceStateAbsent(session_id) catch |err| return try storeErrorResponse(self.allocator, id_value, err)
                 else
                     false;
-                classification = if (current) "current" else "superseded";
-            }
+                break :blk if (current) "current" else "superseded";
+            };
             const result: store_protocol.SurfaceCommitProofClassifyResult = .{ .classification = classification };
             return try okValueResponse(self.allocator, id_value, result);
         }
+
+        // 4. Store writes run serially under the writer mutex with NO daemon lock.
+        lockStoreService(service);
+        var store_locked = true;
+        defer if (store_locked) service.mutex.unlock();
 
         const mutation = decoded_mutation orelse return try errorResponseAlloc(
             self.allocator,
@@ -5620,13 +5938,14 @@ pub const Daemon = struct {
         const registry_revision = self.registry.registry_revision;
         self.mutex.unlock();
 
-        // (3) Durable revision under the store mutex, after the journal drain.
-        lockStoreService(service);
-        const store_revision = service.store.storeRevision() catch |err| {
-            service.mutex.unlock();
-            return try storeErrorResponse(self.allocator, id_value, err);
+        // (3) Durable revision via WAL read connection, after the journal drain.
+        const store_revision = blk: {
+            var read_guard = service.acquireReadView();
+            defer read_guard.deinit();
+            break :blk read_guard.store().storeRevision() catch |err| {
+                return try storeErrorResponse(self.allocator, id_value, err);
+            };
         };
-        service.mutex.unlock();
 
         // (4) Assembly off every lock. An empty window (immediate check,
         // exhausted long-poll, over-cap degradation, or drain pre-park) is
@@ -5730,15 +6049,15 @@ pub const Daemon = struct {
             if (include_turns) turns_json = try serializeTurnsFragment(arena, self, request.workspace_id);
         }
 
-        // (3) Durable half in ONE read transaction on the store queue: the
+        // (3) Durable half in ONE read transaction on a WAL read connection: the
         // snapshot contents and its store_revision are the same committed state.
         var loaded: LoadedStoreSnapshot = undefined;
         {
-            lockStoreService(service);
-            defer service.mutex.unlock();
+            var read_guard = service.acquireReadView();
+            defer read_guard.deinit();
             loaded = loadStoreSnapshotTxn(
                 arena,
-                &service.store,
+                read_guard.store(),
                 request.workspace_id,
                 include_store,
                 include_workspaces,
@@ -7810,6 +8129,7 @@ pub const Daemon = struct {
                     // blocker reaches the user through attention alone.
                     if (reported.delegated) try chat_links.updateTask(svc.store.conn, task, "blocked", reason, null, null, nowMs());
                     enqueueAttentionPush(svc.store.conn, attention_arena.allocator(), threaded.io(), reported.payload, nowMs()) catch |err| log.warn("attention enqueue failed: {s}", .{@errorName(err)});
+                    notePushOutboxEnqueued(self);
                 }
                 self.signalTurnEventWaiters();
                 if (reported.delegated) dispatchParentDeliveries(self);
@@ -8846,27 +9166,36 @@ pub const Daemon = struct {
         const svc = service orelse return try errorResponseAlloc(self.allocator, id_value, "not_found", "turn not found");
         defer _ = svc.lifetime_pins.fetchSub(1, .monotonic);
 
-        lockStoreService(svc);
-        const record = loadTurnRecord(self.allocator, &svc.store, .{ .turn_id = turn_id }) catch |err| {
-            if (err == error.ResourceNotFound) {
-                var remote_arena = std.heap.ArenaAllocator.init(self.allocator);
-                defer remote_arena.deinit();
-                const remote_task = remote_hosts_store.findRemoteTask(svc.store.conn, remote_arena.allocator(), turn_id) catch null;
-                svc.mutex.unlock();
-                if (remote_task) |task| {
-                    return try forwardRemoteTurnRpc(self, svc, id_value, task, "chat.turn.tail", params);
+        var remote_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer remote_arena.deinit();
+        const DurableLookup = struct {
+            record: ?store_protocol.TurnRecord = null,
+            reply: ?[]u8 = null,
+            remote_task: ?remote_hosts_store.RemoteTask = null,
+        };
+        const durable_lookup: DurableLookup = blk: {
+            var read_guard = svc.acquireReadView();
+            defer read_guard.deinit();
+            const read_store = read_guard.store();
+            const record = loadTurnRecord(self.allocator, read_store, .{ .turn_id = turn_id }) catch |err| {
+                if (err == error.ResourceNotFound) {
+                    const remote_task = remote_hosts_store.findRemoteTask(read_store.conn, remote_arena.allocator(), turn_id) catch null;
+                    break :blk .{ .remote_task = remote_task };
                 }
-                return try errorResponseAlloc(self.allocator, id_value, "not_found", "turn not found");
+                return err;
+            };
+            errdefer freeTurnRecord(self.allocator, record);
+            const reply = try loadDurableTurnReply(self.allocator, read_store, record);
+            break :blk .{ .record = record, .reply = reply };
+        };
+        if (durable_lookup.record == null) {
+            if (durable_lookup.remote_task) |task| {
+                return try forwardRemoteTurnRpc(self, svc, id_value, task, "chat.turn.tail", params);
             }
-            svc.mutex.unlock();
-            return err;
-        };
-        const reply = loadDurableTurnReply(self.allocator, &svc.store, record) catch |err| {
-            svc.mutex.unlock();
-            freeTurnRecord(self.allocator, record);
-            return err;
-        };
-        svc.mutex.unlock();
+            return try errorResponseAlloc(self.allocator, id_value, "not_found", "turn not found");
+        }
+        const record = durable_lookup.record.?;
+        const reply = durable_lookup.reply;
         defer freeTurnRecord(self.allocator, record);
         defer if (reply) |text| self.allocator.free(text);
         if (!durableTurnRecordIsTerminal(record))
@@ -12268,6 +12597,8 @@ pub fn maybeInitStoreService(daemon: *Daemon) !void {
     if (service.store.companions_v2_reset) {
         daemon.appendJournalEntry(.companions, "*", null, .{ .store = service.store.storeRevision() catch 0 });
     }
+    service.has_workspace_aliases.store(service.store.hasWorkspaceAliases(), .release);
+    service.read_pool.enable(service.store.path);
 
     lockDaemon(daemon);
     daemon.store_service = service;
@@ -12756,6 +13087,7 @@ fn commitChatTurnDurable(daemon: *Daemon, turn: *ChatTurn) !void {
             .title = generated_title orelse thread_title,
             .snippet = error_message orelse pushPreviewText(arena, messages, reply_text),
         }, nowMs()) catch |err| log.warn("attention enqueue failed: {s}", .{@errorName(err)});
+        notePushOutboxEnqueued(daemon);
     }
     const generated_title_applied = if (generated_title) |title|
         try service.store.threadTitleEquals(workspace_id, local_thread_id, title)
@@ -12913,11 +13245,56 @@ fn providerSyncMessagesAlloc(
     return messages;
 }
 
+const MESSAGE_SELECT_BASE_COLS =
+    \\select m.sort_index, m.message_id, m.role, m.author, m.body, m.image_path, m.image_mime,
+    \\       m.image_byte_size, m.extra_images_json, m.created_at_ms, m.updated_at_ms,
+    \\       m.tool_call_id, m.tool_call_kind, m.tool_call_status,
+    \\       s.kind, s.companion_id,
+    \\       case when s.kind = 'routine' then coalesce(sc.name, '') else s.name end,
+    \\       s.schedule_id,
+    \\       rep.source_host_id, rep.source_workspace_id, rep.source_thread_id,
+    \\       rep.source_message_id, rep.quote, rep.author,
+;
+
+const MESSAGE_SELECT_JOINS =
+    \\ from messages m
+    \\ left join message_senders s on s.message_id = m.message_id
+    \\ left join schedules sc on s.kind = 'routine' and sc.id = s.schedule_id
+    \\ left join message_replies rep on rep.message_id = m.message_id
+;
+
+const MESSAGE_REACTIONS_GUARDED_COL =
+    "       case when exists (select 1 from message_reactions mr where mr.message_id = m.message_id) then " ++
+    "(select json_group_array(json_object('emoji',r.emoji,'kind',r.reactor_kind,'id',r.reactor_id,'name',coalesce(c.name,r.name))) " ++
+    "from (select * from message_reactions where message_id = m.message_id order by created_at_ms, rowid) r " ++
+    "left join companions c on r.reactor_kind = 'companion' and c.id = r.reactor_id) else null end\n";
+
+const MESSAGE_SELECT_WITH_REACTIONS = MESSAGE_SELECT_BASE_COLS ++ MESSAGE_REACTIONS_GUARDED_COL ++ MESSAGE_SELECT_JOINS;
+const MESSAGE_SELECT_NO_REACTIONS = MESSAGE_SELECT_BASE_COLS ++ "       null\n" ++ MESSAGE_SELECT_JOINS;
+
+fn storeHasAnyReactions(conn: zqlite.Conn) bool {
+    const row = (conn.row("select exists(select 1 from message_reactions)", .{}) catch return true) orelse return false;
+    defer row.deinit();
+    return row.int(0) != 0;
+}
+
 fn loadThreadGetResult(
     allocator: std.mem.Allocator,
     store: *daemon_store.Store,
     request: store_protocol.ThreadGetRequest,
 ) daemon_store.StoreError!store_protocol.ThreadGetResult {
+    return loadThreadGetResultBounded(allocator, store, request, null) catch |err| switch (err) {
+        error.ResponseTooLarge => unreachable,
+        else => |store_err| return store_err,
+    };
+}
+
+fn loadThreadGetResultBounded(
+    allocator: std.mem.Allocator,
+    store: *daemon_store.Store,
+    request: store_protocol.ThreadGetRequest,
+    max_wire_bytes: ?usize,
+) (daemon_store.StoreError || error{ResponseTooLarge})!store_protocol.ThreadGetResult {
     if (request.workspace_id.len == 0 or request.local_thread_id.len == 0) return error.InvalidParams;
     const meta_or_null = store.conn.row(
         \\select t.local_thread_id, t.title, t.archived, t.committed, t.last_activity_at,
@@ -12934,6 +13311,32 @@ fn loadThreadGetResult(
     defer meta.deinit();
 
     const thread_row_id = meta.int(13);
+    const exclude_tools = request.include_tools != null and !request.include_tools.?;
+    const tail_limit: ?i64 = if (request.last_n) |n| @as(i64, @intCast(@min(n, 500))) else null;
+    const head_limit: i64 = if (request.message_limit) |limit| @as(i64, limit) else @as(i64, -1);
+
+    // Fast oversized pre-check: `octet_length(body)` reads SQLite record headers
+    // without touching overflow pages, rejecting >MAX_RESPONSE_BYTES unbounded
+    // threads in sub-millisecond time instead of reading and serializing 50+ MiB.
+    if (max_wire_bytes) |limit_bytes| {
+        const unbounded_bodies = tail_limit == null and head_limit < 0 and
+            (request.max_body_bytes == null or request.max_body_bytes.? == 0);
+        if (unbounded_bodies) {
+            const size_sql = if (exclude_tools)
+                "select count(*), coalesce(sum(octet_length(body)), 0) from messages where thread_id = ?1 and role != 2"
+            else
+                "select count(*), coalesce(sum(octet_length(body)), 0) from messages where thread_id = ?1";
+            if (store.conn.row(size_sql, .{thread_row_id}) catch return error.StoreUnavailable) |sz_row| {
+                defer sz_row.deinit();
+                const row_count: u64 = @intCast(@max(sz_row.int(0), 0));
+                const body_bytes: u64 = @intCast(@max(sz_row.int(1), 0));
+                // Strict lower bound: raw body bytes + minimal per-row JSON keys (~64B).
+                const min_bytes = body_bytes +| (row_count *| 64);
+                if (min_bytes > limit_bytes) return error.ResponseTooLarge;
+            }
+        }
+    }
+
     const local_thread_id = allocator.dupe(u8, meta.text(0)) catch return error.OutOfMemory;
     errdefer allocator.free(local_thread_id);
     const title = allocator.dupe(u8, meta.text(1)) catch return error.OutOfMemory;
@@ -12969,39 +13372,55 @@ fn loadThreadGetResult(
         for (messages_list.items) |message| freeOwnedMessage(allocator, message);
         messages_list.deinit(allocator);
     }
-    const exclude_tools = request.include_tools != null and !request.include_tools.?;
-    const tail_limit: ?i64 = if (request.last_n) |n| @as(i64, @intCast(@min(n, 500))) else null;
-    const head_limit: i64 = if (request.message_limit) |limit| @as(i64, limit) else @as(i64, -1);
-    const select_cols =
-        \\select sort_index, message_id, role, author, body, image_path, image_mime,
-        \\       image_byte_size, extra_images_json, created_at_ms, updated_at_ms,
-        \\       tool_call_id, tool_call_kind, tool_call_status,
-    ++ "       " ++ message_senders.SENDER_JSON_COLUMN ++ ",\n" ++ "       " ++ message_reactions.REACTIONS_JSON_COLUMN ++ ",\n" ++ "       " ++ message_replies.REPLY_JSON_COLUMN ++ "\n";
+    const has_reactions = storeHasAnyReactions(store.conn);
     var rows = (if (tail_limit) |limit| blk: {
         if (exclude_tools) {
             break :blk store.conn.rows(
-                select_cols ++ "from messages where thread_id = ?1 and role != 2 order by sort_index desc limit ?2",
+                if (has_reactions)
+                    MESSAGE_SELECT_WITH_REACTIONS ++ " where m.thread_id = ?1 and m.role != 2 order by m.sort_index desc limit ?2"
+                else
+                    MESSAGE_SELECT_NO_REACTIONS ++ " where m.thread_id = ?1 and m.role != 2 order by m.sort_index desc limit ?2",
                 .{ thread_row_id, limit },
             );
         }
         break :blk store.conn.rows(
-            select_cols ++ "from messages where thread_id = ?1 order by sort_index desc limit ?2",
+            if (has_reactions)
+                MESSAGE_SELECT_WITH_REACTIONS ++ " where m.thread_id = ?1 order by m.sort_index desc limit ?2"
+            else
+                MESSAGE_SELECT_NO_REACTIONS ++ " where m.thread_id = ?1 order by m.sort_index desc limit ?2",
             .{ thread_row_id, limit },
         );
     } else blk: {
         if (exclude_tools) {
             break :blk store.conn.rows(
-                select_cols ++ "from messages where thread_id = ?1 and role != 2 order by sort_index limit ?2",
+                if (has_reactions)
+                    MESSAGE_SELECT_WITH_REACTIONS ++ " where m.thread_id = ?1 and m.role != 2 order by m.sort_index limit ?2"
+                else
+                    MESSAGE_SELECT_NO_REACTIONS ++ " where m.thread_id = ?1 and m.role != 2 order by m.sort_index limit ?2",
                 .{ thread_row_id, head_limit },
             );
         }
         break :blk store.conn.rows(
-            select_cols ++ "from messages where thread_id = ?1 order by sort_index limit ?2",
+            if (has_reactions)
+                MESSAGE_SELECT_WITH_REACTIONS ++ " where m.thread_id = ?1 order by m.sort_index limit ?2"
+            else
+                MESSAGE_SELECT_NO_REACTIONS ++ " where m.thread_id = ?1 order by m.sort_index limit ?2",
             .{ thread_row_id, head_limit },
         );
     }) catch return error.StoreUnavailable;
     defer rows.deinit();
+    var min_wire_bytes: usize = 128 + title.len + draft.len;
     while (rows.next()) |row| {
+        if (max_wire_bytes) |limit_bytes| {
+            const raw_body_len = row.text(4).len;
+            const eff_body_len = if (request.max_body_bytes) |cap|
+                (if (cap > 0 and raw_body_len > cap) cap + 16 else raw_body_len)
+            else
+                raw_body_len;
+            const msg_id_len: usize = if (row.nullableText(1)) |id| id.len else 0;
+            min_wire_bytes +|= 64 + eff_body_len + row.text(3).len + msg_id_len;
+            if (min_wire_bytes > limit_bytes) return error.ResponseTooLarge;
+        }
         var message = try decodeOwnedMessage(allocator, row);
         errdefer freeOwnedMessage(allocator, message);
         if (request.max_body_bytes) |cap| {
@@ -13127,6 +13546,44 @@ fn decodeOwnedMessage(
     else
         null;
     errdefer if (tool_call_status) |value| allocator.free(value);
+    const sender: ?store_protocol.MessageSender = if (row.columnCount() > 17) blk: {
+        const kind_raw = row.nullableText(14) orelse break :blk null;
+        const is_routine = std.mem.eql(u8, kind_raw, message_senders.ROUTINE_KIND);
+        const duped = message_senders.dupe(allocator, .{
+            .kind = kind_raw,
+            .companion_id = if (is_routine) "" else (row.nullableText(15) orelse ""),
+            .name = row.nullableText(16) orelse "",
+            .schedule_id = if (is_routine) (row.nullableText(17) orelse "") else "",
+        }) catch return error.OutOfMemory;
+        break :blk .{
+            .kind = duped.kind,
+            .companion_id = duped.companion_id,
+            .name = duped.name,
+            .schedule_id = duped.schedule_id,
+        };
+    } else null;
+    errdefer if (sender) |s| {
+        allocator.free(s.kind);
+        allocator.free(s.companion_id);
+        allocator.free(s.name);
+        allocator.free(s.schedule_id);
+    };
+    const reply_to: ?store_protocol.MessageReplyTo = if (row.columnCount() > 23) blk: {
+        const src_msg_id = row.nullableText(21) orelse break :blk null;
+        break :blk message_replies.dupe(allocator, .{
+            .host_id = row.nullableText(18) orelse "",
+            .workspace_id = row.nullableText(19) orelse "",
+            .thread_id = row.nullableText(20) orelse "",
+            .message_id = src_msg_id,
+            .quote = row.nullableText(22) orelse "",
+            .author = row.nullableText(23) orelse "",
+        }) catch return error.OutOfMemory;
+    } else null;
+    errdefer if (reply_to) |rep| message_replies.free(allocator, rep);
+    const reactions: []const store_protocol.MessageReaction = if (row.columnCount() > 24)
+        message_reactions.parseColumnAlloc(allocator, row.nullableText(24)) catch return error.OutOfMemory
+    else
+        &.{};
     return .{
         .sort_index = std.math.cast(usize, row.int(0)) orelse return error.StoreCorrupt,
         .message_id = message_id,
@@ -13140,12 +13597,9 @@ fn decodeOwnedMessage(
         .tool_call_id = tool_call_id,
         .tool_call_kind = tool_call_kind,
         .tool_call_status = tool_call_status,
-        // Companion sender (R6), when the projection carries the column.
-        .sender = if (row.columnCount() > 14) senderFromColumn(allocator, row.nullableText(14)) catch return error.OutOfMemory else null,
-        // Emoji reactions (R8), when the projection carries the column.
-        .reactions = if (row.columnCount() > 15) message_reactions.parseColumnAlloc(allocator, row.nullableText(15)) catch return error.OutOfMemory else &.{},
-        // Quoted passage (`chat.reply_to.v1`), when the projection carries the column.
-        .reply_to = if (row.columnCount() > 16) message_replies.parseColumnAlloc(allocator, row.nullableText(16)) catch return error.OutOfMemory else null,
+        .sender = sender,
+        .reactions = reactions,
+        .reply_to = reply_to,
     };
 }
 
@@ -13337,7 +13791,7 @@ fn loadWorkspaceListResult(
         errdefer allocator.free(path);
         // The stored manifest owns all bindings, including secondary checkouts.
         // Transfer its allocations into the list item after append succeeds.
-        var manifest = try store.loadWorkspaceRepositoryManifest(workspace_id);
+        var manifest = try store.loadWorkspaceRepositoryManifestInTransaction(workspace_id);
         errdefer manifest.deinit(allocator);
         const aliases = try store.loadWorkspaceAliases(allocator, workspace_id);
         errdefer {
@@ -13624,28 +14078,23 @@ fn loadMessageListResultBudgeted(
         for (messages.items) |message| freeOwnedMessage(allocator, message);
         messages.deinit(allocator);
     }
+    const has_reactions = storeHasAnyReactions(store.conn);
     var rows = (if (is_backward)
         store.conn.rows(
-            \\select sort_index, message_id, role, author, body, image_path, image_mime,
-            \\       image_byte_size, extra_images_json, created_at_ms, updated_at_ms,
-            \\       tool_call_id, tool_call_kind, tool_call_status,
-        ++ "       " ++ message_senders.SENDER_JSON_COLUMN ++ ",\n" ++ "       " ++ message_reactions.REACTIONS_JSON_COLUMN ++ ",\n" ++ "       " ++ message_replies.REPLY_JSON_COLUMN ++ "\n" ++
-            \\from messages
-            \\where thread_id = ?1 and sort_index < ?2
-            \\order by sort_index desc
-            \\limit ?3
-        , .{ thread_row_id, boundary, fetch_limit })
+            if (has_reactions)
+                MESSAGE_SELECT_WITH_REACTIONS ++ " where m.thread_id = ?1 and m.sort_index < ?2 order by m.sort_index desc limit ?3"
+            else
+                MESSAGE_SELECT_NO_REACTIONS ++ " where m.thread_id = ?1 and m.sort_index < ?2 order by m.sort_index desc limit ?3",
+            .{ thread_row_id, boundary, fetch_limit },
+        )
     else
         store.conn.rows(
-            \\select sort_index, message_id, role, author, body, image_path, image_mime,
-            \\       image_byte_size, extra_images_json, created_at_ms, updated_at_ms,
-            \\       tool_call_id, tool_call_kind, tool_call_status,
-        ++ "       " ++ message_senders.SENDER_JSON_COLUMN ++ ",\n" ++ "       " ++ message_reactions.REACTIONS_JSON_COLUMN ++ ",\n" ++ "       " ++ message_replies.REPLY_JSON_COLUMN ++ "\n" ++
-            \\from messages
-            \\where thread_id = ?1 and sort_index > ?2
-            \\order by sort_index asc
-            \\limit ?3
-        , .{ thread_row_id, boundary, fetch_limit })) catch return error.StoreUnavailable;
+            if (has_reactions)
+                MESSAGE_SELECT_WITH_REACTIONS ++ " where m.thread_id = ?1 and m.sort_index > ?2 order by m.sort_index asc limit ?3"
+            else
+                MESSAGE_SELECT_NO_REACTIONS ++ " where m.thread_id = ?1 and m.sort_index > ?2 order by m.sort_index asc limit ?3",
+            .{ thread_row_id, boundary, fetch_limit },
+        )) catch return error.StoreUnavailable;
     defer rows.deinit();
     var budget_used: usize = 0;
     var budget_truncated = false;
@@ -15015,7 +15464,7 @@ fn connectBootstrapResponse(
 /// S2/S3 store routing so store/normal cannot disagree about lock ownership.
 /// `unlocked_method` is for handlers that manage their own short lockDaemon
 /// windows (chat.turn.start needs a store-seam ledger read without nesting).
-const ServerRequestClass = enum { slow_registry, store, unlocked_method, normal };
+const ServerRequestClass = enum { slow_registry, store_snapshot_replace, store, unlocked_method, normal };
 
 fn methodRunsUnlocked(method: []const u8) bool {
     // M4-P4: ledger identity guard on accept must read SQLite under the store
@@ -15219,6 +15668,7 @@ fn classifyServerRequest(allocator: std.mem.Allocator, request: []const u8) !Ser
             else => return error.InvalidRequest,
         };
         if (methodNeedsSlowWork(method)) break .slow_registry;
+        if (std.mem.eql(u8, method, store_protocol.METHOD_STATE_SNAPSHOT_REPLACE)) return .store_snapshot_replace;
         if (isStoreMethod(method)) break .store;
         if (methodRunsUnlocked(method)) break .unlocked_method;
         break .normal;
@@ -15370,6 +15820,8 @@ fn handleSessionizerRequestBytes(daemon: *Daemon, request: []u8) anyerror![]u8 {
     switch (class) {
         .slow_registry => return daemon.handleSlowRegistryRequest(daemon.allocator, request) catch |err|
             errorResponseAlloc(daemon.allocator, .null, "internal_error", @errorName(err)),
+        .store_snapshot_replace => return daemon.handleSnapshotReplaceRequest(trimmed) catch |err|
+            errorResponseAlloc(daemon.allocator, .null, "internal_error", @errorName(err)),
         .store => return daemon.handleRequest(trimmed) catch |err|
             errorResponseAlloc(daemon.allocator, .null, "internal_error", @errorName(err)),
         // chat.turn.start: handler owns short lockDaemon sections + store seam.
@@ -15452,6 +15904,7 @@ fn drainSessionsThread(context: DrainThreadContext) void {
         const program_status_publications = daemon.collectProgramStatusPublications(program_status_arena.allocator(), now_ms);
         daemon.reapOrphanedSessions(now_ms);
         const should_exit = daemon.shouldExitForIdle();
+        const fast_poll = daemon.sessions.items.len != 0 or daemon.idle_exit_ms != null;
         daemon.mutex.unlock();
         daemon.publishProgramStatus(program_status_publications);
         // Staged-attachment TTL sweep: file deletion must never run under
@@ -15468,15 +15921,32 @@ fn drainSessionsThread(context: DrainThreadContext) void {
             harness.shutdownOwnedProviderProcesses();
             return;
         }
-        sleepMs(20);
+        sleepMs(if (fast_poll) 20 else 250);
     }
+}
+
+fn notePushOutboxEnqueued(daemon: *Daemon) void {
+    _ = daemon.push_outbox_gen.fetchAdd(1, .acq_rel);
+    daemon.push_next_due_ms.store(0, .release);
+    daemon.push_outbox_pending.store(true, .release);
+}
+
+fn noteDecisionContinuationPending(daemon: *Daemon) void {
+    _ = daemon.decision_continuations_gen.fetchAdd(1, .acq_rel);
+    daemon.decision_continuations_pending.store(true, .release);
 }
 
 fn pushSenderThread(context: *SessionizerServerContext) void {
     const daemon = context.daemon;
     while (!context.stop_requested.load(.acquire)) {
-        if (daemon.push_relay_url.len != 0) sendNextPush(daemon);
-        sleepMs(200);
+        if (daemon.push_relay_url.len != 0 and daemon.push_outbox_pending.load(.acquire)) {
+            const due_at = daemon.push_next_due_ms.load(.acquire);
+            if (due_at == 0 or nowMs() >= due_at) {
+                sendNextPush(daemon);
+                continue;
+            }
+        }
+        sleepMs(500);
     }
 }
 
@@ -15492,10 +15962,29 @@ fn sendNextPush(daemon: *Daemon) void {
     defer _ = svc.in_flight.fetchSub(1, .monotonic);
     var arena = std.heap.ArenaAllocator.init(daemon.allocator);
     defer arena.deinit();
+    const gen_before = daemon.push_outbox_gen.load(.acquire);
+    const now = nowMs();
     lockStoreService(svc);
-    const delivery = push.next(svc.store.conn, arena.allocator(), nowMs()) catch null;
+    const delivery = push.next(svc.store.conn, arena.allocator(), now) catch null;
+    const next_due: ?i64 = if (delivery == null) blk: {
+        const row = (svc.store.conn.row(
+            "select min(next_attempt_at) from device_push_outbox where done = 0",
+            .{},
+        ) catch null) orelse break :blk null;
+        defer row.deinit();
+        break :blk row.nullableInt(0);
+    } else null;
     svc.mutex.unlock();
-    const item = delivery orelse return;
+    const item = delivery orelse {
+        if (daemon.push_outbox_gen.load(.acquire) == gen_before) {
+            if (next_due) |ts| {
+                daemon.push_next_due_ms.store(ts, .release);
+            } else {
+                daemon.push_outbox_pending.store(false, .release);
+            }
+        }
+        return;
+    };
     const status = push.send(daemon.allocator, daemon.push_relay_url, item) catch null;
     lockStoreService(svc);
     defer svc.mutex.unlock();
@@ -15619,6 +16108,7 @@ fn finalizeSessionizerStore(context: *SessionizerServerContext) void {
         }
     }
 
+    service.read_pool.closeAll();
     service.store.deinit();
     context.daemon.allocator.destroy(service);
 }
@@ -18964,6 +19454,7 @@ fn applyRemoteTaskJson(
         publishCompanionsChange(daemon, svc, task.companion_id);
         if (mapped.shouldDeliver()) {
             enqueueRemoteCrewPush(svc.store.conn, arena, local_runtime_id, task, mapped, summary, now_ms);
+            notePushOutboxEnqueued(daemon);
         }
     }
     svc.mutex.unlock();
@@ -19039,6 +19530,7 @@ fn applyRemoteTailJson(
         publishCompanionsChange(daemon, svc, task.companion_id);
         if (mapped.shouldDeliver()) {
             enqueueRemoteCrewPush(svc.store.conn, arena, local_runtime_id, task, mapped, summary, now_ms);
+            notePushOutboxEnqueued(daemon);
         }
     }
     svc.mutex.unlock();
@@ -20373,6 +20865,7 @@ fn companionDecisionsResponse(daemon: *Daemon, id_value: std.json.Value, method:
         var continuation_dispatched = final_decision.continuation_dispatched_at_ms != null;
         var continuation_outcome: ?[]const u8 = if (continuation_dispatched) "already_started" else null;
         if (resolved_step.res.should_dispatch_continuation) {
+            noteDecisionContinuationPending(daemon);
             const dispatched = dispatchDecisionContinuationOne(daemon, arena, svc, final_decision);
             final_decision = dispatched.decision;
             continuation_dispatched = dispatched.dispatched;
@@ -20471,6 +20964,7 @@ fn companionDecisionsResponse(daemon: *Daemon, id_value: std.json.Value, method:
                         .title = created.decision.title,
                         .snippet = created.decision.question,
                     }, now) catch |err| log.warn("decision push enqueue failed: {s}", .{@errorName(err)});
+                    notePushOutboxEnqueued(daemon);
                 }
             }
         }
@@ -20831,7 +21325,7 @@ fn schedulerThread(context: *SessionizerServerContext) void {
         }
         // Queued agent prompts or resolved-decision continuations due now: newly queued or backing off.
         if (queuedAgentPromptsDue(daemon) or decisionContinuationsDue(daemon)) dispatchParentDeliveries(daemon);
-        sleepMs(250);
+        sleepMs(500);
     }
 }
 
@@ -22505,10 +22999,12 @@ fn workspaceAttachWithEnvironment(daemon: *Daemon, id_value: std.json.Value, par
                 const revision = blk: {
                     lockStoreService(service);
                     defer service.mutex.unlock();
-                    break :blk service.store.setWorkspaceAlias(request.workspace_id, existing, platform_runtime.unixTimestampMs()) catch |err| switch (err) {
+                    const alias_rev = service.store.setWorkspaceAlias(request.workspace_id, existing, platform_runtime.unixTimestampMs()) catch |err| switch (err) {
                         error.Conflict => return try errorResponseAlloc(allocator, id_value, protocol.ERR_CONFLICT, "workspace_id already names a different workspace on this runtime"),
                         else => |e| return try storeErrorResponse(allocator, id_value, e),
                     };
+                    service.has_workspace_aliases.store(true, .release);
+                    break :blk alias_rev;
                 };
                 if (revision) |value| daemon.appendJournalEntry(.workspace, existing, existing, .{ .store = value });
                 workspace_id = existing;
@@ -27640,6 +28136,7 @@ fn publishTurnAttention(daemon: *Daemon, turn: *ChatTurn, kind: []const u8) !voi
     lockStoreService(svc);
     defer svc.mutex.unlock();
     try enqueueAttentionPush(svc.store.conn, arena_state.allocator(), threaded.io(), payload, nowMs());
+    notePushOutboxEnqueued(daemon);
 }
 
 /// Attention push with the companion avatar fields and title rules (a
@@ -27921,15 +28418,33 @@ const DecisionContinuationDispatchResult = struct {
 };
 
 fn decisionContinuationsDue(daemon: *Daemon) bool {
+    if (!daemon.decision_continuations_pending.load(.acquire)) return false;
     lockDaemon(daemon);
     const service = if (daemon.accepting_mutations) daemon.store_service else null;
     if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
     daemon.mutex.unlock();
     const svc = service orelse return false;
     defer _ = svc.in_flight.fetchSub(1, .monotonic);
-    lockStoreService(svc);
-    defer svc.mutex.unlock();
-    return companion_decisions.hasPendingContinuationsDue(svc.store.conn, nowMs()) catch false;
+    const gen_before = daemon.decision_continuations_gen.load(.acquire);
+    var read_guard = svc.acquireReadView();
+    defer read_guard.deinit();
+    const conn = read_guard.store().conn;
+    const due = companion_decisions.hasPendingContinuationsDue(conn, nowMs()) catch return false;
+    if (due) return true;
+    // If no unresolved continuations exist at all (even backed off), stay idle
+    // lock-free until a decision resolves.
+    const any_pending = blk: {
+        const row = (conn.row(
+            "select 1 from companion_decisions where status='resolved' and continuation_state='pending' and continuation_dispatched_at_ms is null limit 1",
+            .{},
+        ) catch break :blk true) orelse break :blk false;
+        row.deinit();
+        break :blk true;
+    };
+    if (!any_pending and daemon.decision_continuations_gen.load(.acquire) == gen_before) {
+        daemon.decision_continuations_pending.store(false, .release);
+    }
+    return false;
 }
 
 pub fn dispatchDecisionContinuationsForTest(daemon: *Daemon) void {
@@ -37481,4 +37996,104 @@ test "companion polish: silent replies stripped, companion bloat capped, and bou
     try std.testing.expectEqualStrings("assistant", res.thread.messages[1].role);
     try std.testing.expect(std.mem.indexOf(u8, res.thread.messages[0].body, "truncated") != null);
     try std.testing.expect(std.mem.indexOf(u8, res.thread.messages[1].body, "truncated") != null);
+
+    // Oversized early-abort via octet_length pre-check and row-loop bound.
+    try std.testing.expectError(error.ResponseTooLarge, loadThreadGetResultBounded(allocator, &store, .{
+        .workspace_id = "ws-bounded",
+        .local_thread_id = "t-bounded",
+    }, 64));
+    try std.testing.expectError(error.ResponseTooLarge, loadThreadGetResultBounded(allocator, &store, .{
+        .workspace_id = "ws-bounded",
+        .local_thread_id = "t-bounded",
+        .last_n = 5,
+    }, 64));
+}
+
+test "WAL read pool serves concurrent workspace.list and reads alongside writes without nested begin" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+
+    var service: StoreService = .{
+        .store = try daemon_store.Store.init(allocator, db_path),
+    };
+    defer {
+        service.read_pool.closeAll();
+        service.store.deinit();
+    }
+    service.read_pool.enable(service.store.path);
+
+    _ = try service.store.upsertWorkspace(.{
+        .mutation = .{ .request_key = "ws-pool-1", .client_id = "c1" },
+        .workspace = .{ .workspace_id = "ws-pool-1", .label = "Pool WS", .path = "/tmp/pool-ws" },
+    });
+    _ = try service.store.upsertThread(.{
+        .mutation = .{ .request_key = "th-pool-1", .client_id = "c1" },
+        .workspace_id = "ws-pool-1",
+        .thread = .{ .local_thread_id = "t-pool-1", .title = "Pool Thread", .provider = "codex", .harness = "local_cli" },
+    });
+
+    const Reader = struct {
+        service: *StoreService,
+        failed: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena_state.deinit();
+            for (0..16) |_| {
+                var guard = self.service.acquireReadView();
+                defer guard.deinit();
+                guard.beginSnapshot() catch {
+                    self.failed.store(true, .release);
+                    return;
+                };
+                defer guard.endSnapshot();
+                const ws_list = loadWorkspaceListResult(std.testing.allocator, guard.store(), "rt-test", .{}) catch {
+                    self.failed.store(true, .release);
+                    return;
+                };
+                freeWorkspaceListResult(std.testing.allocator, ws_list);
+                var manifest = guard.store().loadWorkspaceRepositoryManifestInTransaction("ws-pool-1") catch {
+                    self.failed.store(true, .release);
+                    return;
+                };
+                manifest.deinit(std.testing.allocator);
+                _ = loadThreadGetResultBounded(arena_state.allocator(), guard.store(), .{
+                    .workspace_id = "ws-pool-1",
+                    .local_thread_id = "t-pool-1",
+                }, MAX_RESPONSE_BYTES) catch {
+                    self.failed.store(true, .release);
+                    return;
+                };
+            }
+        }
+    };
+
+    var reader: Reader = .{ .service = &service };
+    var threads: [4]?std.Thread = @splat(null);
+    defer for (threads) |t| if (t) |th| th.join();
+    for (&threads) |*slot| {
+        slot.* = try std.Thread.spawn(.{}, Reader.run, .{&reader});
+    }
+    for (0..10) |i| {
+        var req_buf: [32]u8 = undefined;
+        var msg_buf: [32]u8 = undefined;
+        const rk = std.fmt.bufPrint(&req_buf, "pool-w-{d}", .{i}) catch unreachable;
+        const mid = std.fmt.bufPrint(&msg_buf, "pool-m-{d}", .{i}) catch unreachable;
+        lockStoreService(&service);
+        defer service.mutex.unlock();
+        _ = try service.store.appendMessage(.{
+            .mutation = .{ .request_key = rk, .client_id = "c1" },
+            .workspace_id = "ws-pool-1",
+            .thread_id = "t-pool-1",
+            .message = .{ .message_id = mid, .role = "assistant", .author = "Codex", .body = "concurrent write" },
+        });
+    }
+    for (&threads) |*slot| {
+        slot.*.?.join();
+        slot.* = null;
+    }
+    try std.testing.expect(!reader.failed.load(.acquire));
 }

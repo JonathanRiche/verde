@@ -134,6 +134,26 @@ pub fn initialize(conn: zqlite.Conn) !void {
 /// The normal desktop writer deliberately requests v1. The daemon store is
 /// the only caller that requests the newer versions while the store remains
 /// dormant in production.
+/// Apply performance pragmas that preserve full WAL durability while avoiding
+/// tiny default caches and temp-file spills. Safe on both writer and read-only
+/// connections; `mmap_size` failure is ignored on platforms/VFSs without mmap.
+pub fn configureConnectionPragmas(conn: zqlite.Conn, cache_kib: i64, read_only: bool) !void {
+    try conn.busyTimeout(BUSY_TIMEOUT_MS);
+    var cache_buf: [64]u8 = undefined;
+    const cache_sql = std.fmt.bufPrintZ(&cache_buf, "pragma cache_size = -{d};", .{cache_kib}) catch unreachable;
+    try conn.execNoArgs(cache_sql);
+    try conn.execNoArgs("pragma temp_store = memory;");
+    if (read_only) {
+        try conn.execNoArgs("pragma query_only = on;");
+    } else {
+        try conn.execNoArgs(
+            \\pragma foreign_keys = on;
+            \\pragma journal_mode = wal;
+        );
+    }
+    conn.execNoArgs("pragma mmap_size = 268435456;") catch {};
+}
+
 pub fn initializeToVersion(conn: zqlite.Conn, target_version: i64) !void {
     if (target_version < CURRENT_VERSION or target_version > MAX_SUPPORTED_VERSION) {
         return error.DatabaseSchemaInvalid;
@@ -146,10 +166,7 @@ pub fn initializeToVersion(conn: zqlite.Conn, target_version: i64) !void {
         try migrateToVersion(conn, target_version, .none);
     }
 
-    try conn.execNoArgs(
-        \\pragma foreign_keys = on;
-        \\pragma journal_mode = wal;
-    );
+    try configureConnectionPragmas(conn, 16384, false);
 }
 
 /// Initialize the authoritative daemon store and bind it to one identity.
@@ -178,10 +195,7 @@ pub fn initializeStoreWithRuntimeIdentity(conn: zqlite.Conn, identity: RuntimeId
         try conn.commit();
     }
 
-    try conn.execNoArgs(
-        \\pragma foreign_keys = on;
-        \\pragma journal_mode = wal;
-    );
+    try configureConnectionPragmas(conn, 16384, false);
 }
 
 /// Validate that a read-only connection can consume the schema without
