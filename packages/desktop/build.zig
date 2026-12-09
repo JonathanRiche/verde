@@ -15,7 +15,9 @@ pub fn build(b: *std.Build) void {
     const ui_debug = b.option(bool, "ui-debug", "Show the desktop UI debug window") orelse false;
     const dev_trace = b.option(bool, "dev-trace", "Compile GUI flow-trace log lines (frame, RPC, paste, refresh breadcrumbs); dev builds only") orelse false;
     const browser_backend = b.option(BrowserBackendKind, "browser-backend", "Browser backend: native_webview or stub") orelse .native_webview;
-    const browser_linux_fdo = b.option(bool, "browser-linux-fdo", "Linux browser helper: include the legacy wpebackend-fdo + EGL/GLES backend (VERDE_BROWSER_LINUX_BACKEND=fdo)") orelse true;
+    // Off by default: distros are dropping wpebackend-fdo and WPE's legacy libwpe
+    // API (Arch's wpewebkit 2.54), and releases already ship without it.
+    const browser_linux_fdo = b.option(bool, "browser-linux-fdo", "Linux browser helper: include the legacy wpebackend-fdo + EGL/GLES backend (VERDE_BROWSER_LINUX_BACKEND=fdo)") orelse false;
     const terminal_backend = b.option(bool, "terminal_backend", "Enable the native terminal backend") orelse true;
     const local_ipc = b.option(bool, "local_ipc", "Enable the local live-control IPC backend") orelse true;
     const windows_integrations = b.option(bool, "windows_integrations", "Enable native Windows shell/clipboard/application integrations") orelse
@@ -397,7 +399,7 @@ pub fn build(b: *std.Build) void {
             }
         } else |_| {}
     }
-    const dev_build_step = b.step("dev-build", "Build and install the private desktop GUI executable and its browser helper");
+    const dev_build_step = b.step("dev-build", "Build and install the private desktop GUI executable, its browser helper and the fff runtime library");
     dev_build_step.dependOn(&install_gui.step);
     b.getInstallStep().dependOn(&install_gui.step);
     b.getInstallStep().dependOn(&install_cli.step);
@@ -421,6 +423,9 @@ pub fn build(b: *std.Build) void {
     const install_fff = b.addInstallBinFile(.{ .cwd_relative = fff_runtime_lib }, fff.fffRuntimeName(target.result.os.tag));
     if (build_fff) |build_step| install_fff.step.dependOn(&build_step.step);
     b.getInstallStep().dependOn(&install_fff.step);
+    // verde-gui needs libfff_c beside it ($ORIGIN runpath); without this a
+    // dev-build from a clean checkout produces a GUI that cannot start.
+    dev_build_step.dependOn(&install_fff.step);
     if (target.result.os.tag == .windows) {
         if (browser_backend == .native_webview) {
             installWindowsRuntime(b, webview2_loader_dll, "WebView2Loader.dll");
@@ -914,8 +919,10 @@ pub fn testFilters(b: *std.Build) []const []const u8 {
 /// relocations), and the self-hosted x86 backend miscompiles Verde. Mach-O
 /// has no LLD and keeps Zig's own linker.
 /// The WPE WebKit browser helper: the WPE Platform API display (default) plus,
-/// unless `-Dbrowser-linux-fdo=false`, the legacy wpebackend-fdo + EGL/GLES
-/// backend selected with VERDE_BROWSER_LINUX_BACKEND=fdo.
+/// with `-Dbrowser-linux-fdo=true`, the legacy wpebackend-fdo + EGL/GLES
+/// backend selected with VERDE_BROWSER_LINUX_BACKEND=fdo. JavaScriptCore comes
+/// from WPE WebKit itself (`wpe-webkit-2.0/jsc`, exported by libWPEWebKit), so
+/// no separate javascriptcoregtk (WebKitGTK) package is needed.
 fn addLinuxBrowserHelperSources(b: *std.Build, module: *std.Build.Module, testing: bool, fdo: bool) void {
     module.link_libc = true;
     const fdo_flag = if (fdo) "-DVERDE_BROWSER_LINUX_WITH_FDO=1" else "-DVERDE_BROWSER_LINUX_WITH_FDO=0";
@@ -925,7 +932,7 @@ fn addLinuxBrowserHelperSources(b: *std.Build, module: *std.Build.Module, testin
         .flags = if (testing) &.{ "-std=gnu11", fdo_flag, "-DVERDE_BROWSER_LINUX_TESTING=1" } else &.{ "-std=gnu11", fdo_flag },
     });
     module.addIncludePath(b.path("src/browser/platform"));
-    inline for (.{ "wpe-webkit-2.0", "wpe-platform-2.0", "javascriptcoregtk-6.0" }) |lib| {
+    inline for (.{ "wpe-webkit-2.0", "wpe-platform-2.0" }) |lib| {
         module.linkSystemLibrary(lib, .{ .use_pkg_config = .force });
     }
     if (fdo) inline for (.{ "wpebackend-fdo-1.0", "egl", "glesv2" }) |lib| {

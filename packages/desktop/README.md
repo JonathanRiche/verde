@@ -5,7 +5,8 @@ This package contains Verde's standalone Zig desktop app. It runs on [`palette`]
 ## Prerequisites
 
 - Zig `0.16.0` through the repo-root [`mise.toml`](../../mise.toml)
-- Linux: WPE WebKit 2.0 with the WPE Platform API (`wpe-webkit-2.0`, `wpe-platform-2.0`), plus `wpebackend-fdo-1.0`, EGL and GLESv2 for the fdo fallback (`-Dbrowser-linux-fdo=false` drops them); a Vulkan driver at runtime
+- Bun, Rust and libclang for the provider bridge and the vendored `fff` library; `mise run setup` installs or checks them
+- Linux: WPE WebKit 2.0 with the WPE Platform API (`wpe-webkit-2.0`, `wpe-platform-2.0`; Arch `wpewebkit`, Debian/Ubuntu `libwpewebkit-2.0-dev`); a Vulkan driver at runtime. The legacy fdo fallback is opt-in with `-Dbrowser-linux-fdo=true` and also needs `wpebackend-fdo-1.0`, EGL and GLESv2
 - Provider setup for the providers you want to use:
   - Codex: `codex` on your `PATH` and `codex login`
   - Claude Code: Claude Code installed and logged in locally; Verde talks to it through Anthropic's Claude Agent SDK
@@ -28,7 +29,7 @@ mise run dev
 
 Common tasks:
 
-- `mise run setup`: checks desktop build dependencies.
+- `mise run setup`: installs (Linux, with sudo) and checks desktop build dependencies, then installs the provider bridge's `node_modules`.
 - `mise run dev`: builds and runs Verde from the repo-local Zig build output with the native webview backend.
 - `mise run run`: builds and launches Verde in development mode.
 - `mise run debug`: launches Verde with the in-app diagnostics window enabled.

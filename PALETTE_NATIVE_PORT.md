@@ -7,7 +7,7 @@ Branch `desktop/palette-native`, based on master `aa8a4f7c`. palette-native vend
 
 - **Build**: SDL3, SDL3_ttf, zsdl and wayland-client are gone from `packages/desktop`. Libc-linked
   executables use `.use_llvm = true, .use_lld = true`. The Linux browser helper builds
-  `linux_wpe.c`, `linux_wpe_platform.c` and `frame_socket.c` (option `browser-linux-fdo`, default on).
+  `linux_wpe.c`, `linux_wpe_platform.c` and `frame_socket.c` (option `browser-linux-fdo`, default off).
 - **Platform**: the main loop runs on `palette.platform.App`/`Window`. That covers events, keyboard,
   text input and pre-edit, mouse and wheel, focus, resize and scale, theme, `waitEvent` with timeout,
   and cross-thread wakeup through `App.wakeup` (`runtime/loop_wakeup.zig`). `ui/host.zig` provides

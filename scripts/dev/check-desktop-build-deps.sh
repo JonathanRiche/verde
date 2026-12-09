@@ -1,36 +1,37 @@
 #!/usr/bin/env bash
+# Preflight for the desktop build tasks. Lists every missing dependency with
+# the command that fixes it; `mise run setup` installs all of them.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# What the Linux browser helper links (packages/desktop/build.zig).
+WEBVIEW_PKG_CONFIG=(wpe-webkit-2.0 wpe-platform-2.0)
+WPE_MIN_VERSION="2.52"
 
-need_cmd() {
-  if ! command -v "$1" >/dev/null 2>&1; then
-    echo "missing required command: $1" >&2
-    case "$1" in
-      bun)
-        echo "install Bun first: https://bun.sh/docs/installation" >&2
-        ;;
-      cargo)
-        echo "run: mise install (installs the Rust toolchain pinned in mise.toml)" >&2
-        ;;
-    esac
-    exit 1
+problems=()
+
+for cmd in zig bun cargo; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    problems+=("missing $cmd: run \`mise install\` (Zig, Bun and Rust are pinned in mise.toml)")
   fi
-}
-
-need_cmd bun
-need_cmd cargo
+done
 
 if [[ ! -d "$REPO_ROOT/node_modules/@anthropic-ai/claude-agent-sdk" ]]; then
-  echo "missing provider bridge build dependencies in node_modules" >&2
-  echo "run: BUN_TMPDIR=/tmp/verde-bun-tmp bun install --production" >&2
-  exit 1
+  problems+=("missing provider bridge dependencies in node_modules: run \`mise run setup\` (or \`bun install --frozen-lockfile --production\`)")
 fi
 
 if [[ "$(uname -s)" == "Linux" && "${VERDE_BROWSER_BACKEND:-native_webview}" == "native_webview" ]]; then
-  if ! pkg-config --exists wpe-webkit-2.0 wpebackend-fdo-1.0 egl glesv2 javascriptcoregtk-6.0; then
-    echo "missing native webview build dependencies: WPE WebKit, WPEBackend-fdo, EGL, GLESv2, and JavaScriptCoreGTK 6.0" >&2
-    echo "install the WPE WebKit development packages for your distro" >&2
-    exit 1
+  if ! command -v pkg-config >/dev/null 2>&1; then
+    problems+=("missing pkg-config and WPE WebKit 2.0: run \`mise run setup\`")
+  elif ! pkg-config --exists "${WEBVIEW_PKG_CONFIG[@]}"; then
+    problems+=("missing WPE WebKit 2.0 with the WPE Platform API (pkg-config ${WEBVIEW_PKG_CONFIG[*]}): run \`mise run setup\` (Arch: wpewebkit, Debian/Ubuntu: libwpewebkit-2.0-dev, Fedora: wpewebkit-devel)")
+  elif ! pkg-config --atleast-version="$WPE_MIN_VERSION" wpe-webkit-2.0; then
+    problems+=("WPE WebKit $(pkg-config --modversion wpe-webkit-2.0) is too old; Verde needs >= $WPE_MIN_VERSION")
   fi
+fi
+
+if ((${#problems[@]} > 0)); then
+  echo "desktop build dependencies are not ready:" >&2
+  printf '  - %s\n' "${problems[@]}" >&2
+  exit 1
 fi

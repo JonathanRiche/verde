@@ -2,6 +2,8 @@
 zig = "0.16.0"
 zls = "0.16.0"
 rust = "stable"
+# Provider bridge bundling; bun.lock is the release lockfile.
+bun = "1"
 # zls = "0.15.2"
 
 [tasks.tail]

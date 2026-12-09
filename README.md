@@ -378,14 +378,18 @@ Example stack and full `verde.json` schema: [Configuration & state](https://verd
 
 ## Development
 
-Source builds live in [`packages/desktop/`](packages/desktop). Use [`mise`](https://mise.jdx.dev/) from the repo root (Zig `0.16.0` is pinned in [`mise.toml`](mise.toml)):
+> Just want to use Verde? Use [Install](#install) above. A source checkout is only for working on Verde itself.
+
+Source builds live in [`packages/desktop/`](packages/desktop). You need `git` and [`mise`](https://mise.jdx.dev/); mise installs the pinned Zig `0.16.0`, Rust and Bun from [`mise.toml`](mise.toml). From the repo root:
 
 ```bash
-mise install
-mise run setup      # install + check build dependencies (Linux uses sudo for WPE WebKit packages)
-mise run dev-build  # routine desktop development build
+mise trust          # once per checkout
+mise run setup      # toolchain, system packages, provider bridge node_modules; safe to re-run
+mise run dev-build  # builds zig-out/bin/verde-gui and its browser helper
 mise run dev        # build + run (native webview)
 ```
+
+On Linux, `setup` installs `pkg-config`, `clang` and WPE WebKit 2.0 (≥ 2.52, with the WPE Platform API) through `pacman`, `apt` or `dnf`, so it asks for your sudo password once. Without a terminal it prints the exact `sudo` command to run instead (Arch: `sudo pacman -S --needed pkgconf clang wpewebkit gst-plugins-good`).
 
 | Task | Command |
 | --- | --- |
