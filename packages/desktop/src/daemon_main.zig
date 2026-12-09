@@ -276,8 +276,13 @@ pub fn main(init: std.process.Init) void {
     defer {
         if (builtin.mode == .Debug) _ = debug_allocator.deinit();
     }
+    // Use libc malloc in linked release builds (matching SQLite) so freed burst
+    // allocations obey `malloc_trim(0)` and return to the OS instead of staying
+    // pinned in SmpAllocator's never-unmapped per-CPU 64 KiB slabs.
     const allocator = if (builtin.mode == .Debug)
         debug_allocator.allocator()
+    else if (builtin.link_libc)
+        std.heap.c_allocator
     else
         std.heap.smp_allocator;
 

@@ -13893,7 +13893,9 @@ pub const AppState = struct {
                         self.companion_controller.sheet.error_text.set(outcome.error_message.slice());
                     }
                 }
-                self.markDirty();
+                // Remote companion sync only updates in-memory roster/UI state
+                // (never persisted in `state.snapshot.replace`), so it must
+                // not mark persistence dirty on its 10s poll cadence.
             }
         }
     }
@@ -13905,7 +13907,8 @@ pub const AppState = struct {
         };
         self.resolveCompanionHomes();
         self.requestCompanionReads();
-        self.markDirty();
+        // Companion roster lives in daemon tables (`companions`), not in
+        // `state.snapshot.replace`; avoid scheduling full snapshot writes on list refreshes.
     }
 
     /// R2 reads for the main view: the crew index and the active companion's
@@ -14038,7 +14041,8 @@ pub const AppState = struct {
                 panel.memory_len = len;
             },
         }
-        self.markDirty();
+        // Companion crew/needs/activity/memory reads populate transient UI
+        // state only; do not trigger a full `state.snapshot.replace` write.
     }
 
     fn appendMemorySection(out: []u8, start: usize, title: []const u8, body: []const u8) usize {

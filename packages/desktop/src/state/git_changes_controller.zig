@@ -4283,7 +4283,8 @@ pub fn pollGitChanges(self: anytype) void {
             .summary => |parsed| {
                 result.payload = .none;
                 if (state.storeSummary(parsed)) {
-                    self.markDirty();
+                    // Git working-tree summary is transient UI state, never
+                    // persisted in `state.snapshot.replace`.
                     refreshFocusedStatus(self, done.request.tag);
                 }
             },
@@ -4305,7 +4306,8 @@ pub fn pollGitChanges(self: anytype) void {
             .status => |parsed| {
                 result.payload = .none;
                 state.storeStatus(parsed);
-                self.markDirty();
+                // Git working-tree status is transient UI state, never
+                // persisted in `state.snapshot.replace`.
             },
             else => if (isUnknownMethod(result.err_code)) {
                 state.status_disabled = true;

@@ -1186,7 +1186,9 @@ pub fn poll(state: anytype) void {
                 state.companion_sync.requestRead(.crew, "");
             },
         }
-        state.markDirty();
+        // Poll completions update transient cards/crew/activity or already
+        // persisted daemon RPCs (`restoreDraft` marks draft dirty via `setDraft`);
+        // do not schedule full `state.snapshot.replace` writes here.
     }
 }
 
@@ -1440,4 +1442,53 @@ test "decision needs-you card parses metadata and dispatches snooze and dismiss"
     const dismiss_req = (try cardRequestAlloc(allocator, card, .dismiss)) orelse return error.TestExpectedEqual;
     defer allocator.free(dismiss_req.params_json);
     try std.testing.expect(std.mem.indexOf(u8, dismiss_req.params_json, "\"action\":\"dismiss\"") != null);
+}
+
+test "composer_mentions poll for read-only jobs does not mark snapshot persistence dirty" {
+    reset();
+    defer reset();
+    const page = std.heap.page_allocator;
+    const job = try page.create(Job);
+    job.* = .{
+        .kind = .needs_list,
+        .tag = .{},
+        .done = std.atomic.Value(bool).init(true),
+        .pref_path = try page.dupe(u8, "/tmp"),
+        .params_json = try page.dupe(u8, "{}"),
+        .draft = try page.dupe(u8, ""),
+        .result_json = try page.dupe(u8, "{\"cards\":[]}"),
+    };
+    session.jobs[0] = job;
+    session.needs_in_flight = true;
+
+    const State = struct {
+        allocator: std.mem.Allocator = std.testing.allocator,
+        dirty_calls: usize = 0,
+        project_controller: struct {
+            projects: struct { items: []const u8 = &.{} } = .{},
+        } = .{},
+        companion_sync: struct {
+            fn requestList(_: *@This()) void {}
+            fn requestRead(_: *@This(), _: anytype, _: []const u8) void {}
+        } = .{},
+        fn currentProject(_: *@This()) struct { id: []const u8 = "" } {
+            return .{};
+        }
+        fn currentThread(_: *@This()) struct { committed: bool = false, local_thread_id: []const u8 = "" } {
+            return .{};
+        }
+        fn currentDraft(_: *@This()) []const u8 {
+            return "";
+        }
+        fn setDraft(_: *@This(), _: []const u8) void {}
+        fn syncPaletteComposerFromDraft(_: *@This()) void {}
+        fn setSidebarNotice(_: *@This(), _: []const u8) void {}
+        fn markDirty(self: *@This()) void {
+            self.dirty_calls += 1;
+        }
+    };
+    var state: State = .{};
+    poll(&state);
+    try std.testing.expect(!session.needs_in_flight);
+    try std.testing.expectEqual(@as(usize, 0), state.dirty_calls);
 }

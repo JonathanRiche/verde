@@ -211,6 +211,27 @@ const FX_CLEAR_AUTHORITY_METHOD = "pane.clear_agent_authority";
 const ParkingMutex = @import("../platform/fair_mutex.zig").Mutex;
 
 const READ_CONN_POOL_SIZE: usize = 8;
+/// Pooled read-only SQLite page cache per slot (KiB). Clean pages already map
+/// zero-copy through `mmap_size`, so 1 MiB keeps burst memory bounded while
+/// preserving hot-read speed.
+const READ_CONN_CACHE_KIB: u32 = 1024;
+/// Number of warm read-only connections kept open across idle periods.
+const READ_CONN_WARM_KEEP: usize = 1;
+/// Idle duration (ms) before excess pooled readers close and SQLite page caches
+/// shrink back to the OS.
+const IDLE_SQLITE_SHRINK_MS: i64 = 5_000;
+
+const glibc_malloc_trim = if (builtin.os.tag == .linux and builtin.abi.isGnu())
+    struct {
+        extern "c" fn malloc_trim(pad: usize) c_int;
+        fn trim() void {
+            _ = malloc_trim(0);
+        }
+    }
+else
+    struct {
+        fn trim() void {}
+    };
 
 /// Bounded WAL read-only connection pool so concurrent read RPCs execute in
 /// parallel without blocking or being blocked by the sole writer mutex.
@@ -218,6 +239,8 @@ const ReadConnPool = struct {
     mutex: ParkingMutex = .{},
     slots: [READ_CONN_POOL_SIZE]?zqlite.Conn = @splat(null),
     in_use: [READ_CONN_POOL_SIZE]bool = @splat(false),
+    last_used_ms: [READ_CONN_POOL_SIZE]i64 = @splat(0),
+    shrunk: [READ_CONN_POOL_SIZE]bool = @splat(true),
     enabled: bool = false,
     closed: bool = false,
     signal: std.atomic.Value(u32) = .init(0),
@@ -240,10 +263,65 @@ const ReadConnPool = struct {
             }
         }
         @memset(&self.in_use, false);
+        @memset(&self.last_used_ms, 0);
+        @memset(&self.shrunk, true);
         self.mutex.unlock();
         _ = self.signal.fetchAdd(1, .release);
         var threaded = std.Io.Threaded.init_single_threaded;
         threaded.io().futexWake(u32, &self.signal.raw, std.math.maxInt(u32));
+    }
+
+    /// Close excess idle readers beyond `READ_CONN_WARM_KEEP` and shrink the
+    /// remaining warm reader once after `idle_ttl_ms` so repeated read bursts
+    /// return SQLite page-cache and redundant mmap pages back to the OS.
+    fn reapIdle(self: *ReadConnPool, now_ms: i64, idle_ttl_ms: i64) bool {
+        var to_close: [READ_CONN_POOL_SIZE]?zqlite.Conn = @splat(null);
+        var close_count: usize = 0;
+        var shrink_slot: ?struct { slot: usize, conn: zqlite.Conn } = null;
+
+        self.mutex.lock();
+        if (!self.enabled or self.closed) {
+            self.mutex.unlock();
+            return false;
+        }
+        var kept_warm: usize = 0;
+        for (0..READ_CONN_POOL_SIZE) |i| {
+            const conn = self.slots[i] orelse continue;
+            if (self.in_use[i]) {
+                kept_warm += 1;
+                continue;
+            }
+            const idle_for = now_ms - self.last_used_ms[i];
+            if (kept_warm < READ_CONN_WARM_KEEP) {
+                kept_warm += 1;
+                if (!self.shrunk[i] and idle_for >= idle_ttl_ms and shrink_slot == null) {
+                    self.in_use[i] = true;
+                    shrink_slot = .{ .slot = i, .conn = conn };
+                }
+                continue;
+            }
+            if (idle_for >= idle_ttl_ms) {
+                self.slots[i] = null;
+                self.last_used_ms[i] = 0;
+                self.shrunk[i] = true;
+                to_close[close_count] = conn;
+                close_count += 1;
+            }
+        }
+        self.mutex.unlock();
+
+        for (to_close[0..close_count]) |maybe_conn| {
+            if (maybe_conn) |conn| conn.close();
+        }
+        if (shrink_slot) |target| {
+            target.conn.execNoArgs("pragma shrink_memory;") catch {};
+            self.mutex.lock();
+            self.shrunk[target.slot] = true;
+            self.in_use[target.slot] = false;
+            self.mutex.unlock();
+            self.notifyOne();
+        }
+        return close_count > 0 or shrink_slot != null;
     }
 
     fn acquireSlot(self: *ReadConnPool, db_path: [:0]const u8) ?struct { slot: usize, conn: zqlite.Conn } {
@@ -259,6 +337,7 @@ const ReadConnPool = struct {
             for (0..READ_CONN_POOL_SIZE) |i| {
                 if (!self.in_use[i] and self.slots[i] != null) {
                     self.in_use[i] = true;
+                    self.shrunk[i] = false;
                     const conn = self.slots[i].?;
                     self.mutex.unlock();
                     return .{ .slot = i, .conn = conn };
@@ -280,7 +359,7 @@ const ReadConnPool = struct {
                     self.disableAndReleaseSlot(slot_idx);
                     return null;
                 };
-                db_schema.configureConnectionPragmas(opened, 4096, true) catch {
+                db_schema.configureConnectionPragmas(opened, READ_CONN_CACHE_KIB, true) catch {
                     opened.close();
                     self.disableAndReleaseSlot(slot_idx);
                     return null;
@@ -294,6 +373,7 @@ const ReadConnPool = struct {
                     return null;
                 }
                 self.slots[slot_idx] = opened;
+                self.shrunk[slot_idx] = false;
                 self.mutex.unlock();
                 return .{ .slot = slot_idx, .conn = opened };
             }
@@ -312,7 +392,9 @@ const ReadConnPool = struct {
     }
 
     fn releaseSlot(self: *ReadConnPool, slot_idx: usize) void {
+        const now = nowMs();
         self.mutex.lock();
+        self.last_used_ms[slot_idx] = now;
         self.in_use[slot_idx] = false;
         self.mutex.unlock();
         self.notifyOne();
@@ -380,6 +462,12 @@ const StoreService = struct {
     /// `workspace_aliases` rows exist so alias lookup skips SQLite completely.
     /// Defaults true so unit tests constructing StoreService directly stay exact.
     has_workspace_aliases: std.atomic.Value(bool) = .init(true),
+    /// Fast-path guard for `storeHasAnyReactions`: when false, no rows exist in
+    /// `message_reactions` so message reads skip the existence subquery.
+    has_message_reactions: std.atomic.Value(bool) = .init(true),
+    /// Writer idle-shrink tracking so post-burst SQLite caches return to the OS.
+    last_write_ms: std.atomic.Value(i64) = .init(0),
+    writer_shrunk: std.atomic.Value(bool) = .init(true),
     /// Mutators only; prepare-shutdown refuses while nonzero.
     in_flight: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     /// Read-side pointer borrows that must outlive service detachment/deinit.
@@ -387,19 +475,44 @@ const StoreService = struct {
     draining: bool = false, // set by prepare-shutdown in S3
 
     fn acquireReadView(self: *StoreService) StoreReadGuard {
+        const has_reactions = self.has_message_reactions.load(.acquire);
         if (self.read_pool.acquireSlot(self.store.path)) |acquired| {
+            var view = self.store.readOnlyView(acquired.conn);
+            view.has_message_reactions = has_reactions;
             return .{
                 .service = self,
                 .slot = acquired.slot,
-                .view = self.store.readOnlyView(acquired.conn),
+                .view = view,
                 .uses_writer_lock = false,
             };
         }
         lockStoreService(self);
+        self.store.has_message_reactions = has_reactions;
         return .{
             .service = self,
             .uses_writer_lock = true,
         };
+    }
+
+    fn reapIdleMemory(self: *StoreService, now_ms: i64) void {
+        var released = self.read_pool.reapIdle(now_ms, IDLE_SQLITE_SHRINK_MS);
+        if (!self.writer_shrunk.load(.acquire) and
+            self.in_flight.load(.acquire) == 0 and
+            now_ms - self.last_write_ms.load(.acquire) >= IDLE_SQLITE_SHRINK_MS)
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            if (!self.draining and
+                !self.writer_shrunk.load(.acquire) and
+                self.in_flight.load(.acquire) == 0 and
+                now_ms - self.last_write_ms.load(.acquire) >= IDLE_SQLITE_SHRINK_MS)
+            {
+                self.store.conn.execNoArgs("pragma shrink_memory;") catch {};
+                self.writer_shrunk.store(true, .release);
+                released = true;
+            }
+        }
+        if (released) glibc_malloc_trim.trim();
     }
 };
 
@@ -457,6 +570,8 @@ const ConnectRequest = union(enum) {
 
 fn lockStoreService(service: *StoreService) void {
     service.mutex.lock();
+    service.last_write_ms.store(nowMs(), .release);
+    service.writer_shrunk.store(false, .release);
 }
 const TERMINAL_WINSIZE_IOCTL: c_int = switch (builtin.os.tag) {
     .macos => @bitCast(@as(u32, 0x80087467)),
@@ -2597,6 +2712,28 @@ pub const Daemon = struct {
     /// Lock-free idle gate for `decisionContinuationsDue` inside `schedulerThread`.
     decision_continuations_pending: std.atomic.Value(bool) = .init(true),
     decision_continuations_gen: std.atomic.Value(u64) = .init(0),
+    /// Shared futex wake word for idle background threads (`drainSessionsThread`,
+    /// `pushSenderThread`, `remoteWatcherThread`, `schedulerThread`).
+    bg_wake_signal: std.atomic.Value(u32) = .init(0),
+
+    fn signalBackgroundThreads(self: *Daemon) void {
+        _ = self.bg_wake_signal.fetchAdd(1, .release);
+        var threaded = std.Io.Threaded.init_single_threaded;
+        threaded.io().futexWake(u32, &self.bg_wake_signal.raw, std.math.maxInt(u32));
+    }
+
+    fn waitBackgroundSignalMs(self: *Daemon, stop_requested: *const std.atomic.Value(bool), observed: u32, max_ms: i64) void {
+        if (stop_requested.load(.acquire)) return;
+        if (self.bg_wake_signal.load(.acquire) != observed) return;
+        var threaded = std.Io.Threaded.init_single_threaded;
+        if (max_ms <= 0) {
+            threaded.io().futexWait(u32, &self.bg_wake_signal.raw, observed) catch {};
+            return;
+        }
+        threaded.io().futexWaitTimeout(u32, &self.bg_wake_signal.raw, observed, .{
+            .duration = .{ .raw = std.Io.Duration.fromMilliseconds(max_ms), .clock = .awake },
+        }) catch {};
+    }
 
     pub fn init(allocator: std.mem.Allocator) Daemon {
         return initWithPrefPath(allocator, "");
@@ -5583,7 +5720,7 @@ pub const Daemon = struct {
                 };
             };
             defer freeWorkspaceListResult(self.allocator, result);
-            return try okValueResponse(self.allocator, id_value, result);
+            return try okValueResponseWithCapacity(self.allocator, id_value, result, 4096);
         }
         if (is_repository_manifest) {
             const req = decoded_repository_manifest orelse return try errorResponseAlloc(
@@ -5634,7 +5771,8 @@ pub const Daemon = struct {
                     else => |store_err| return try storeErrorResponse(self.allocator, id_value, store_err),
                 };
             };
-            return try okValueResponse(self.allocator, id_value, result);
+            const est = estimateMessagesResponseCapacity(result.thread.messages);
+            return try okValueResponseWithCapacity(self.allocator, id_value, result, est);
         }
         if (is_thread_list) {
             const req = decoded_thread_list orelse return try errorResponseAlloc(
@@ -5652,7 +5790,8 @@ pub const Daemon = struct {
                     return try storeErrorResponse(self.allocator, id_value, err);
                 };
             };
-            return try okValueResponse(self.allocator, id_value, result);
+            const est = @min(@max(result.threads.len * 320 + 512, 2048), MAX_RESPONSE_BYTES);
+            return try okValueResponseWithCapacity(self.allocator, id_value, result, est);
         }
         if (is_message_list) {
             const req = decoded_message_list orelse return try errorResponseAlloc(
@@ -5670,7 +5809,8 @@ pub const Daemon = struct {
                     return try storeErrorResponse(self.allocator, id_value, err);
                 };
             };
-            return try okValueResponse(self.allocator, id_value, result);
+            const est = estimateMessagesResponseCapacity(result.messages);
+            return try okValueResponseWithCapacity(self.allocator, id_value, result, est);
         }
         if (is_turn_record) {
             const req = decoded_turn_record orelse return try errorResponseAlloc(
@@ -6068,7 +6208,7 @@ pub const Daemon = struct {
         }
 
         // (4) Assembly off every lock.
-        var writer: std.Io.Writer.Allocating = .init(self.allocator);
+        var writer = try std.Io.Writer.Allocating.initCapacity(self.allocator, 64 * 1024);
         errdefer writer.deinit();
         var s: std.json.Stringify = .{ .writer = &writer.writer, .options = .{} };
         try beginOk(&s, id_value);
@@ -9047,6 +9187,7 @@ pub const Daemon = struct {
             return err;
         };
         accepted.* = true;
+        self.signalBackgroundThreads();
         return response;
     }
 
@@ -12160,6 +12301,7 @@ fn sessionizerServerDraining(raw_context: *anyopaque) void {
 fn sessionizerServerClosing(raw_context: *anyopaque) void {
     const context: *SessionizerServerContext = @ptrCast(@alignCast(raw_context));
     context.stop_requested.store(true, .release);
+    context.daemon.signalBackgroundThreads();
     joinDrainThread(context);
     joinPushThread(context);
     joinSchedulerThread(context);
@@ -12600,6 +12742,7 @@ pub fn maybeInitStoreService(daemon: *Daemon) !void {
         daemon.appendJournalEntry(.companions, "*", null, .{ .store = service.store.storeRevision() catch 0 });
     }
     service.has_workspace_aliases.store(service.store.hasWorkspaceAliases(), .release);
+    service.has_message_reactions.store(storeHasAnyReactions(&service.store), .release);
     service.read_pool.enable(service.store.path);
 
     lockDaemon(daemon);
@@ -13274,8 +13417,9 @@ const MESSAGE_REACTIONS_GUARDED_COL =
 const MESSAGE_SELECT_WITH_REACTIONS = MESSAGE_SELECT_BASE_COLS ++ MESSAGE_REACTIONS_GUARDED_COL ++ MESSAGE_SELECT_JOINS;
 const MESSAGE_SELECT_NO_REACTIONS = MESSAGE_SELECT_BASE_COLS ++ "       null\n" ++ MESSAGE_SELECT_JOINS;
 
-fn storeHasAnyReactions(conn: zqlite.Conn) bool {
-    const row = (conn.row("select exists(select 1 from message_reactions)", .{}) catch return true) orelse return false;
+fn storeHasAnyReactions(store: *const daemon_store.Store) bool {
+    if (store.has_message_reactions) |cached| return cached;
+    const row = (store.conn.row("select exists(select 1 from message_reactions)", .{}) catch return true) orelse return false;
     defer row.deinit();
     return row.int(0) != 0;
 }
@@ -13374,7 +13518,7 @@ fn loadThreadGetResultBounded(
         for (messages_list.items) |message| freeOwnedMessage(allocator, message);
         messages_list.deinit(allocator);
     }
-    const has_reactions = storeHasAnyReactions(store.conn);
+    const has_reactions = storeHasAnyReactions(store);
     var rows = (if (tail_limit) |limit| blk: {
         if (exclude_tools) {
             break :blk store.conn.rows(
@@ -14080,7 +14224,7 @@ fn loadMessageListResultBudgeted(
         for (messages.items) |message| freeOwnedMessage(allocator, message);
         messages.deinit(allocator);
     }
-    const has_reactions = storeHasAnyReactions(store.conn);
+    const has_reactions = storeHasAnyReactions(store);
     var rows = (if (is_backward)
         store.conn.rows(
             if (has_reactions)
@@ -15671,8 +15815,8 @@ fn classifyServerRequest(allocator: std.mem.Allocator, request: []const u8) !Ser
         };
         if (methodNeedsSlowWork(method)) break .slow_registry;
         if (std.mem.eql(u8, method, store_protocol.METHOD_STATE_SNAPSHOT_REPLACE)) return .store_snapshot_replace;
-        if (isStoreMethod(method)) break .store;
-        if (methodRunsUnlocked(method)) break .unlocked_method;
+        if (isStoreMethod(method)) return .store;
+        if (methodRunsUnlocked(method)) return .unlocked_method;
         break .normal;
     };
     // Validate the remainder so a syntax error after "method" still reports
@@ -15808,7 +15952,7 @@ fn handleSessionizerServerRequest(raw_context: *anyopaque, request: []u8) anyerr
 
 /// Dispatch and erase borrowed transport bytes before the owner releases them.
 fn handleSessionizerRequestBytes(daemon: *Daemon, request: []u8) anyerror![]u8 {
-    defer std.crypto.secureZero(u8, request);
+    defer platform_ipc.secureZeroBytes(request);
     const trimmed = std.mem.trim(u8, request, "\r");
 
     // One envelope parse outside lockDaemon classifies W5 slow-work vs store vs
@@ -15890,8 +16034,9 @@ const DrainThreadContext = struct {
 };
 
 fn drainSessionsThread(context: DrainThreadContext) void {
+    const daemon = context.daemon;
     while (!context.stop_requested.load(.acquire)) {
-        const daemon = context.daemon;
+        const observed_wake = daemon.bg_wake_signal.load(.acquire);
         lockDaemon(daemon);
         const now_ms = nowMs();
         // Run every bounded registry retention rule once per tick, even when
@@ -15907,7 +16052,13 @@ fn drainSessionsThread(context: DrainThreadContext) void {
         daemon.reapOrphanedSessions(now_ms);
         const should_exit = daemon.shouldExitForIdle();
         const fast_poll = daemon.sessions.items.len != 0 or daemon.idle_exit_ms != null;
+        const service = daemon.store_service;
+        if (service) |svc| _ = svc.lifetime_pins.fetchAdd(1, .monotonic);
         daemon.mutex.unlock();
+        if (service) |svc| {
+            defer _ = svc.lifetime_pins.fetchSub(1, .monotonic);
+            svc.reapIdleMemory(now_ms);
+        }
         daemon.publishProgramStatus(program_status_publications);
         // Staged-attachment TTL sweep: file deletion must never run under
         // lockDaemon, so it lives outside the locked bookkeeping above and
@@ -15915,6 +16066,7 @@ fn drainSessionsThread(context: DrainThreadContext) void {
         _ = daemon.maybeSweepStagedChatAttachments(now_ms);
         if (should_exit) {
             context.stop_requested.store(true, .release);
+            daemon.signalBackgroundThreads();
             platform_ipc.wake(daemon.allocator, context.endpoint, .{
                 .max_message_bytes = SESSIONIZER_MAX_MESSAGE_BYTES,
                 .max_response_bytes = SESSIONIZER_MAX_MESSAGE_BYTES,
@@ -15923,7 +16075,7 @@ fn drainSessionsThread(context: DrainThreadContext) void {
             harness.shutdownOwnedProviderProcesses();
             return;
         }
-        sleepMs(if (fast_poll) 20 else 250);
+        daemon.waitBackgroundSignalMs(context.stop_requested, observed_wake, if (fast_poll) 20 else 1_000);
     }
 }
 
@@ -15931,24 +16083,32 @@ fn notePushOutboxEnqueued(daemon: *Daemon) void {
     _ = daemon.push_outbox_gen.fetchAdd(1, .acq_rel);
     daemon.push_next_due_ms.store(0, .release);
     daemon.push_outbox_pending.store(true, .release);
+    daemon.signalBackgroundThreads();
 }
 
 fn noteDecisionContinuationPending(daemon: *Daemon) void {
     _ = daemon.decision_continuations_gen.fetchAdd(1, .acq_rel);
     daemon.decision_continuations_pending.store(true, .release);
+    daemon.signalBackgroundThreads();
 }
 
 fn pushSenderThread(context: *SessionizerServerContext) void {
     const daemon = context.daemon;
     while (!context.stop_requested.load(.acquire)) {
+        const observed_wake = daemon.bg_wake_signal.load(.acquire);
         if (daemon.push_relay_url.len != 0 and daemon.push_outbox_pending.load(.acquire)) {
             const due_at = daemon.push_next_due_ms.load(.acquire);
-            if (due_at == 0 or nowMs() >= due_at) {
+            const now = nowMs();
+            if (due_at == 0 or now >= due_at) {
                 sendNextPush(daemon);
                 continue;
             }
+            const wait_ms = @max(@min(due_at - now, 30_000), 50);
+            daemon.waitBackgroundSignalMs(context.stop_requested, observed_wake, wait_ms);
+            continue;
         }
-        sleepMs(500);
+        // Park indefinitely with zero idle wakeups until push work or shutdown arrives.
+        daemon.waitBackgroundSignalMs(context.stop_requested, observed_wake, 0);
     }
 }
 
@@ -16023,6 +16183,7 @@ fn joinDrainThread(context: *SessionizerServerContext) void {
 /// (error-path fallback when serve fails before the accept loop).
 fn finishSessionizerServer(context: *SessionizerServerContext) void {
     context.stop_requested.store(true, .release);
+    context.daemon.signalBackgroundThreads();
     stopMcpHttpServer(context);
     joinDrainThread(context);
     joinPushThread(context);
@@ -16527,8 +16688,25 @@ fn okSessionResponse(allocator: std.mem.Allocator, id_value: std.json.Value, ses
     return try writer.toOwnedSlice();
 }
 
+fn estimateMessagesResponseCapacity(messages: []const store_protocol.Message) usize {
+    var total: usize = 1024;
+    for (messages) |message| {
+        total += 256 + message.body.len + message.body.len / 8;
+    }
+    return @min(total, MAX_RESPONSE_BYTES);
+}
+
 fn okValueResponse(allocator: std.mem.Allocator, id_value: std.json.Value, value: anytype) ![]u8 {
-    var writer: std.Io.Writer.Allocating = .init(allocator);
+    return okValueResponseWithCapacity(allocator, id_value, value, 1024);
+}
+
+fn okValueResponseWithCapacity(
+    allocator: std.mem.Allocator,
+    id_value: std.json.Value,
+    value: anytype,
+    initial_capacity: usize,
+) ![]u8 {
+    var writer = try std.Io.Writer.Allocating.initCapacity(allocator, initial_capacity);
     errdefer writer.deinit();
     var s: std.json.Stringify = .{ .writer = &writer.writer, .options = .{} };
     try beginOk(&s, id_value);
@@ -18927,6 +19105,7 @@ fn markRemoteTasksActive(daemon: *Daemon) void {
     _ = daemon.remote_task_gen.fetchAdd(1, .acq_rel);
     daemon.remote_active_tasks.store(true, .release);
     daemon.remote_watcher_wake.store(true, .release);
+    daemon.signalBackgroundThreads();
 }
 
 fn joinRemoteWatcherThread(context: *SessionizerServerContext) void {
@@ -18942,8 +19121,9 @@ fn remoteWatcherThread(context: *SessionizerServerContext) void {
     const daemon = context.daemon;
     var next_poll_ms: i64 = 0;
     while (!context.stop_requested.load(.acquire)) {
+        const observed_wake = daemon.bg_wake_signal.load(.acquire);
         if (!daemon.remote_active_tasks.load(.acquire) and !daemon.remote_watcher_wake.load(.acquire)) {
-            sleepMs(500);
+            daemon.waitBackgroundSignalMs(context.stop_requested, observed_wake, 0);
             continue;
         }
         const woke = daemon.remote_watcher_wake.swap(false, .acq_rel);
@@ -18954,7 +19134,11 @@ fn remoteWatcherThread(context: *SessionizerServerContext) void {
             };
             next_poll_ms = nowMs() + @as(i64, @intCast(remote_hosts.WATCHER_MIN_POLL_INTERVAL_MS));
         }
-        sleepMs(500);
+        const wait_ms = if (daemon.remote_active_tasks.load(.acquire))
+            @max(@min(next_poll_ms - nowMs(), 500), 50)
+        else
+            0;
+        daemon.waitBackgroundSignalMs(context.stop_requested, observed_wake, wait_ms);
     }
 }
 
@@ -20029,7 +20213,10 @@ fn companionOpsResponse(daemon: *Daemon, id_value: std.json.Value, method: []con
                 else => return try companionErrorResponse(allocator, id_value, err),
             };
             _ = companions.touch(conn) catch {};
-            if (std.mem.eql(u8, proposed.state, "active")) daemon.schedule_wake.store(true, .release);
+            if (std.mem.eql(u8, proposed.state, "active")) {
+                daemon.schedule_wake.store(true, .release);
+                daemon.signalBackgroundThreads();
+            }
             publishCompanionsChange(daemon, svc, companion.id);
             return try okValueResponse(allocator, id_value, .{ .companion_id = companion.id, .schedule_id = proposed.schedule_id, .state = proposed.state });
         }
@@ -20295,7 +20482,10 @@ fn companionOpsResponse(daemon: *Daemon, id_value: std.json.Value, method: []con
                 else => return try companionErrorResponse(allocator, id_value, err),
             };
             const next = companions.touch(conn) catch |err| return try companionErrorResponse(allocator, id_value, err);
-            if (approve) daemon.schedule_wake.store(true, .release);
+            if (approve) {
+                daemon.schedule_wake.store(true, .release);
+                daemon.signalBackgroundThreads();
+            }
             publishCompanionsChange(daemon, svc, companion.id);
             return try okValueResponse(allocator, id_value, .{ .revision = next, .schedule_id = schedule_id, .state = state });
         }
@@ -21240,6 +21430,7 @@ fn scheduleResponse(daemon: *Daemon, id_value: std.json.Value, method: []const u
                 break :blk schedules.update(svc.store.conn, arena, .local, id, patch, now, &diag) catch |err| return try scheduleErrorResponse(allocator, id_value, err, &diag);
             };
             daemon.schedule_wake.store(true, .release);
+            daemon.signalBackgroundThreads();
             try beginOk(&s, id_value);
             try s.objectField("result");
             try s.beginObject();
@@ -21324,6 +21515,7 @@ fn schedulerThread(context: *SessionizerServerContext) void {
     var catch_up = true;
     var next_tick_ms: i64 = 0;
     while (!context.stop_requested.load(.acquire)) {
+        const observed_wake = daemon.bg_wake_signal.load(.acquire);
         const woke = daemon.schedule_wake.swap(false, .acq_rel);
         if (woke or nowMs() >= next_tick_ms) {
             if (runScheduleTick(daemon, catch_up)) |ran| {
@@ -21333,7 +21525,15 @@ fn schedulerThread(context: *SessionizerServerContext) void {
         }
         // Queued agent prompts or resolved-decision continuations due now: newly queued or backing off.
         if (queuedAgentPromptsDue(daemon) or decisionContinuationsDue(daemon)) dispatchParentDeliveries(daemon);
-        sleepMs(500);
+        const now = nowMs();
+        var wait_ms = @max(@min(next_tick_ms - now, schedules.TICK_MS), 50);
+        if (nextQueuedAgentPromptDelayMs(daemon, now)) |retry_wait_ms| {
+            wait_ms = @min(wait_ms, @max(retry_wait_ms, 50));
+        }
+        if (daemon.decision_continuations_pending.load(.acquire)) {
+            wait_ms = @min(wait_ms, 500);
+        }
+        daemon.waitBackgroundSignalMs(context.stop_requested, observed_wake, wait_ms);
     }
 }
 
@@ -22125,6 +22325,7 @@ fn chatMessageReactResponse(daemon: *Daemon, id_value: std.json.Value, params: s
             else => return try storeErrorResponse(allocator, id_value, error.StoreUnavailable),
         };
         if (changed) {
+            svc.has_message_reactions.store(true, .release);
             conn.execNoArgs("update store_state set store_revision = store_revision + 1 where id = 1") catch {};
             revision = svc.store.storeRevision() catch null;
         }
@@ -29017,6 +29218,20 @@ fn queuedAgentPromptsDue(daemon: *Daemon) bool {
     defer daemon.mutex.unlock();
     for (daemon.queued_agent_prompts.items) |queued| if (queued.retry_at_ms != 0 and queued.retry_at_ms <= now) return true;
     return false;
+}
+
+/// Shortest positive delay until a queued agent prompt retry becomes due, or
+/// null when no timed retry is scheduled.
+fn nextQueuedAgentPromptDelayMs(daemon: *Daemon, now: i64) ?i64 {
+    lockDaemon(daemon);
+    defer daemon.mutex.unlock();
+    var soonest: ?i64 = null;
+    for (daemon.queued_agent_prompts.items) |queued| {
+        if (queued.retry_at_ms == 0) continue;
+        const delta = @max(queued.retry_at_ms - now, 0);
+        soonest = if (soonest) |cur| @min(cur, delta) else delta;
+    }
+    return soonest;
 }
 
 fn takeQueuedAgentPrompt(daemon: *Daemon, turn_id: []const u8) ?*ChatTurn {
@@ -38129,4 +38344,30 @@ test "WAL read pool serves concurrent workspace.list and reads alongside writes 
         slot.* = null;
     }
     try std.testing.expect(!reader.failed.load(.acquire));
+
+    // Reap idle readers after TTL: keep at most READ_CONN_WARM_KEEP warm slot and mark shrunk.
+    const future_ms = nowMs() + IDLE_SQLITE_SHRINK_MS + 1000;
+    try std.testing.expect(service.read_pool.reapIdle(future_ms, IDLE_SQLITE_SHRINK_MS));
+    var open_after_reap: usize = 0;
+    for (service.read_pool.slots) |slot| if (slot != null) {
+        open_after_reap += 1;
+    };
+    try std.testing.expect(open_after_reap <= READ_CONN_WARM_KEEP);
+    // Reads continue seamlessly after reaping.
+    var post_reap_guard = service.acquireReadView();
+    defer post_reap_guard.deinit();
+    _ = try post_reap_guard.store().storeRevision();
+}
+
+test "platform_ipc.secureZeroBytes erases all alignment offsets and lengths" {
+    var raw: [97]u8 = undefined;
+    for (0..8) |offset| {
+        for ([_]usize{ 0, 1, 3, 7, 8, 9, 15, 16, 31, 64, raw.len - offset }) |len| {
+            @memset(&raw, 0xA5);
+            platform_ipc.secureZeroBytes(raw[offset .. offset + len]);
+            for (raw[0..offset]) |b| try std.testing.expectEqual(@as(u8, 0xA5), b);
+            for (raw[offset .. offset + len]) |b| try std.testing.expectEqual(@as(u8, 0), b);
+            for (raw[offset + len ..]) |b| try std.testing.expectEqual(@as(u8, 0xA5), b);
+        }
+    }
 }

@@ -444,6 +444,9 @@ pub const Store = struct {
     /// True when this open ran the one-time Companions v2 reset, so the
     /// daemon publishes a `companions` change once the store is serving.
     companions_v2_reset: bool = false,
+    /// Optional cached hint from StoreService indicating whether any row exists
+    /// in `message_reactions`; `null` falls back to querying SQLite directly.
+    has_message_reactions: ?bool = null,
     /// True once `prepareSnapshotTargets` has created the session-scoped temp
     /// tables on `self.conn`, avoiding 6 DDL parses per snapshot replace.
     snapshot_temp_tables_ready: bool = false,
@@ -562,6 +565,7 @@ pub const Store = struct {
             .acceptance_test_hold = null,
             .acceptance_test_fail_before_revision = false,
             .companions_v2_reset = self.companions_v2_reset,
+            .has_message_reactions = self.has_message_reactions,
         };
     }
 

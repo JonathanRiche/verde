@@ -311,6 +311,28 @@ const UnixWorkerPool = struct {
     }
 };
 
+/// Volatile-zeros `bytes` in aligned `u64` chunks (with byte-granularity ends)
+/// so large IPC buffers avoid byte-by-byte volatile loops while keeping
+/// compiler-barrier erasure identical to `std.crypto.secureZero(u8, ...)`.
+pub fn secureZeroBytes(bytes: []u8) void {
+    var offset: usize = 0;
+    if (bytes.len >= @sizeOf(u64)) {
+        const misalign = @intFromPtr(bytes.ptr) & (@alignOf(u64) - 1);
+        const lead = if (misalign == 0) 0 else @alignOf(u64) - misalign;
+        if (lead > 0 and lead <= bytes.len) {
+            std.crypto.secureZero(u8, bytes[0..lead]);
+            offset = lead;
+        }
+        const word_count = (bytes.len - offset) / @sizeOf(u64);
+        if (word_count > 0) {
+            const words: [*]volatile u64 = @ptrCast(@alignCast(bytes.ptr + offset));
+            @memset(words[0..word_count], 0);
+            offset += word_count * @sizeOf(u64);
+        }
+    }
+    if (offset < bytes.len) std.crypto.secureZero(u8, bytes[offset..]);
+}
+
 /// Fast-fail an accepted connection when workers and queue are saturated
 /// (Q7). The reply is written without reading the request — the peer gets a
 /// definitive structured busy signal instead of an opaque stall — and the
@@ -318,8 +340,7 @@ const UnixWorkerPool = struct {
 pub fn rejectBusyUnix(io: std.Io, stream: std.Io.net.Stream) void {
     defer stream.close(io);
     const deadline = deadlineFromNow(BUSY_WRITE_TIMEOUT_MS);
-    writeUnixAllWithDeadline(stream, BUSY_RESPONSE, deadline) catch return;
-    writeUnixAllWithDeadline(stream, "\n", deadline) catch {};
+    writeUnixLineWithDeadline(stream, BUSY_RESPONSE, deadline) catch return;
 }
 
 fn handleUnixClient(
@@ -339,7 +360,7 @@ fn handleUnixClient(
     ) catch return;
     const response = callbacks.handle_request(callbacks.context, request) catch return;
     defer {
-        std.crypto.secureZero(u8, response);
+        secureZeroBytes(response);
         allocator.free(response);
     }
     const response_to_write = if (response.len <= options.max_response_bytes)
@@ -349,38 +370,57 @@ fn handleUnixClient(
 
     // Keep a stalled peer from holding the single-threaded accept loop hostage.
     const deadline = deadlineFromNow(options.timeout_ms);
-    writeUnixAllWithDeadline(stream, response_to_write, deadline) catch return;
-    writeUnixAllWithDeadline(stream, "\n", deadline) catch return;
+    writeUnixLineWithDeadline(stream, response_to_write, deadline) catch return;
 }
 
-fn writeUnixAllWithDeadline(stream: std.Io.net.Stream, bytes: []const u8, deadline: u64) !void {
+fn writeUnixLineWithDeadline(stream: std.Io.net.Stream, bytes: []const u8, deadline: u64) !void {
     comptime if (builtin.os.tag == .windows) @compileError("Unix transport helper on Windows");
 
-    var remaining = bytes;
-    while (remaining.len > 0) {
-        var poll_fds = [_]std.posix.pollfd{.{
-            .fd = stream.socket.handle,
-            .events = std.posix.POLL.OUT,
-            .revents = 0,
-        }};
-        _ = try pollUnixUntilDeadline(&poll_fds, deadline);
-        if (poll_fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL) != 0) {
-            return error.ConnectionResetByPeer;
-        }
-
-        const written_raw = std.c.send(
+    const newline = "\n";
+    var iov = [2]std.posix.iovec_const{
+        .{ .base = bytes.ptr, .len = bytes.len },
+        .{ .base = newline.ptr, .len = newline.len },
+    };
+    var iov_idx: usize = if (bytes.len == 0) 1 else 0;
+    while (iov_idx < iov.len) {
+        var msg: std.posix.msghdr_const = std.mem.zeroes(std.posix.msghdr_const);
+        msg.iov = iov[iov_idx..].ptr;
+        msg.iovlen = @intCast(iov.len - iov_idx);
+        const written_raw = std.c.sendmsg(
             stream.socket.handle,
-            remaining.ptr,
-            remaining.len,
+            &msg,
             std.posix.MSG.NOSIGNAL | std.posix.MSG.DONTWAIT,
         );
-        if (written_raw < 0) switch (std.posix.errno(written_raw)) {
-            .AGAIN, .INTR => continue,
-            else => return error.ConnectionResetByPeer,
-        };
-        const written: usize = @intCast(written_raw);
+        if (written_raw < 0) {
+            switch (std.posix.errno(written_raw)) {
+                .INTR => continue,
+                .AGAIN => {
+                    var poll_fds = [_]std.posix.pollfd{.{
+                        .fd = stream.socket.handle,
+                        .events = std.posix.POLL.OUT,
+                        .revents = 0,
+                    }};
+                    _ = try pollUnixUntilDeadline(&poll_fds, deadline);
+                    if (poll_fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL) != 0) {
+                        return error.ConnectionResetByPeer;
+                    }
+                    continue;
+                },
+                else => return error.ConnectionResetByPeer,
+            }
+        }
+        var written: usize = @intCast(written_raw);
         if (written == 0) return error.ConnectionResetByPeer;
-        remaining = remaining[written..];
+        while (iov_idx < iov.len and written > 0) {
+            if (written < iov[iov_idx].len) {
+                iov[iov_idx].base += written;
+                iov[iov_idx].len -= written;
+                written = 0;
+            } else {
+                written -= iov[iov_idx].len;
+                iov_idx += 1;
+            }
+        }
     }
 }
 
@@ -423,37 +463,58 @@ fn readUnixLineAllocWithDeadline(
     deadline: u64,
     cancel: ?*const std.atomic.Value(bool),
 ) ![]u8 {
+    _ = io;
     var bytes: std.ArrayList(u8) = .empty;
     errdefer {
-        std.crypto.secureZero(u8, bytes.items);
+        secureZeroBytes(bytes.items);
         bytes.deinit(allocator);
     }
-    var buffer: [4096]u8 = undefined;
-    defer std.crypto.secureZero(u8, buffer[0..]);
+    var buffer: [16384]u8 = undefined;
+    var max_read: usize = 0;
+    defer if (max_read > 0) secureZeroBytes(buffer[0..max_read]);
 
     while (bytes.items.len <= max_bytes) {
         if (cancel) |flag| if (flag.load(.acquire)) return error.RequestCanceled;
-        const remaining_ms = remainingTimeoutMs(deadline) orelse return error.ConnectionTimedOut;
-        const wait_ms = if (cancel != null) @min(remaining_ms, CANCEL_POLL_SLICE_MS) else remaining_ms;
-        const timeout: std.Io.Timeout = .{ .duration = .{
-            .raw = std.Io.Duration.fromMilliseconds(wait_ms),
-            .clock = .awake,
-        } };
-        const message = stream.socket.receiveTimeout(io, &buffer, timeout) catch |err| switch (err) {
-            // A slice expiring is not the request deadline; loop to re-check
-            // cancellation and the remaining budget.
-            error.Timeout => if (wait_ms < remaining_ms) continue else return error.ConnectionTimedOut,
-            else => return err,
-        };
-        if (message.data.len == 0) return error.ConnectionAborted;
-        if (std.mem.indexOfScalar(u8, message.data, '\n')) |newline| {
+        const n_raw = std.c.recv(stream.socket.handle, &buffer, buffer.len, std.posix.MSG.DONTWAIT);
+        if (n_raw < 0) {
+            switch (std.posix.errno(n_raw)) {
+                .INTR => continue,
+                .AGAIN => {
+                    const remaining_ms = remainingTimeoutMs(deadline) orelse return error.ConnectionTimedOut;
+                    const wait_ms = if (cancel != null) @min(remaining_ms, CANCEL_POLL_SLICE_MS) else remaining_ms;
+                    const wait_deadline = deadlineFromNow(@intCast(@min(wait_ms, std.math.maxInt(u32))));
+                    var poll_fds = [_]std.posix.pollfd{.{
+                        .fd = stream.socket.handle,
+                        .events = std.posix.POLL.IN,
+                        .revents = 0,
+                    }};
+                    _ = pollUnixUntilDeadline(&poll_fds, wait_deadline) catch |err| switch (err) {
+                        error.ConnectionTimedOut => if (wait_ms < remaining_ms) continue else return error.ConnectionTimedOut,
+                        else => return err,
+                    };
+                    if (poll_fds[0].revents & std.posix.POLL.NVAL != 0) return error.ConnectionResetByPeer;
+                    continue;
+                },
+                else => return error.ConnectionResetByPeer,
+            }
+        }
+        const n: usize = @intCast(n_raw);
+        if (n == 0) return error.ConnectionAborted;
+        if (n > max_read) max_read = n;
+        const data = buffer[0..n];
+        if (std.mem.indexOfScalar(u8, data, '\n')) |newline| {
+            if (bytes.items.len == 0) {
+                if (newline > max_bytes) return error.MessageTooLarge;
+                const line = if (newline > 0 and data[newline - 1] == '\r') data[0 .. newline - 1] else data[0..newline];
+                return try allocator.dupe(u8, line);
+            }
             if (bytes.items.len + newline > max_bytes) return error.MessageTooLarge;
-            try bytes.appendSlice(allocator, message.data[0..newline]);
+            try bytes.appendSlice(allocator, data[0..newline]);
             trimTrailingCarriageReturn(&bytes);
             return try bytes.toOwnedSlice(allocator);
         }
-        if (bytes.items.len + message.data.len > max_bytes) return error.MessageTooLarge;
-        try bytes.appendSlice(allocator, message.data);
+        if (bytes.items.len + data.len > max_bytes) return error.MessageTooLarge;
+        try bytes.appendSlice(allocator, data);
     }
     return error.MessageTooLarge;
 }
@@ -470,8 +531,7 @@ fn requestUnixAlloc(
     const stream = try connectUnixWithDeadline(endpoint, deadline);
     defer stream.close(io);
 
-    try writeUnixAllWithDeadline(stream, request, deadline);
-    try writeUnixAllWithDeadline(stream, "\n", deadline);
+    try writeUnixLineWithDeadline(stream, request, deadline);
     return readUnixLineAllocWithDeadline(allocator, io, stream, options.max_response_bytes, deadline, options.cancel);
 }
 

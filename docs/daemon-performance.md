@@ -149,7 +149,72 @@ Deterministic seed: `70.12 MiB` SQLite DB on `/dev/nvme0n1p2` (`btrfs`, real `fs
 
 ## 5. Remaining Limits & Next Opportunities
 
-1. **NVMe `fsync` floor (`~2.9–3.5 ms` per write commit):** With `PRAGMA synchronous = FULL`, every durable write transaction commits an `fsync` to `/dev/nvme0n1p2`. This is an intentional durability guarantee; further write-throughput gains under heavy concurrent mutations would require group-commit batching inside `StoreService` rather than weakening durability.
-2. **GUI-driven `state.snapshot.replace` cadence (`~12.6 ms` isolated / `12,580` flushes in 32 h):** The GUI still flushes full snapshots every 1–6 s (`skip_self_echo` batches of ~81 journal entries). Moving remaining GUI mutations to granular RPCs (`chat.draft.set`, `state.app.set`, etc.) would eliminate redundant snapshot flushes altogether.
-3. **One request per Unix socket connection:** Transport workers open/close a Unix stream socket per RPC (`~30 µs` floor). Keeping one-request-per-connection preserves current transport simplicity and isolation; pipelined/persistent local connections would only matter beyond ~3,000 ops/s.
-4. **Live verification pending relaunch:** Because live Verde on Lightning was intentionally not restarted, the installed `zig-out/bin/verde-daemon` will take effect after Juniper/user relaunches Verde.
+*(Superseded by the follow-up profiling and optimization pass in Section 6 below.)*
+
+---
+
+## 6. Follow-Up Profiling & Optimization Pass (Baseline `8625c50f`)
+
+### 6.1 Live Lightning Process Split (Read-Only 10.26 s Sample)
+Before restarting the live pre-`cbe6b1e0` daemon on Lightning, read-only `/proc` + `smaps_rollup` sampling split CPU and physical memory (`PSS`) across active Verde components:
+
+| Category | Procs | User CPU | Kernel CPU | Total CPU | `vctx/s` | Total `PSS` | `Pss_Anon` | `Pss_File` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`verde-gui` (PID `3984665`)** | 1 | 5.36% | 5.46% | **10.82%** | 158.8 | 127.99 MiB | 111.22 MiB | 16.77 MiB |
+| **`verde-daemon` (PID `3984668` + helper)** | 2 | 1.66% | 3.41% | **5.07%** | 53.5 | 146.60 MiB | 132.76 MiB | 13.52 MiB |
+| **Provider workers (`agy`, `opencode`, `codex`, `claude`)** | 15 | 2.53% | 0.29% | **2.82%** | 7.9 | 1,845.08 MiB | 1,453.06 MiB | 391.85 MiB |
+| **`verde-web` (PID `3984485`)** | 1 | 0.29% | 0.19% | **0.48%** | 0.4 | 75.31 MiB | 74.68 MiB | 0.63 MiB |
+
+### 6.2 Root Cause of ~12,580 Full Desktop Snapshot Saves in 32 h
+Symbolizing `full_dirty_caller` from `verde.stderr.log` against live `verde-gui` (`/proc/3984665/exe`) accounted for **2,841** full `state.snapshot.replace` flushes in ~7.8 h (~364/h, ~11,650 in 32 h). **`AppState.markDirty()` schedules a full SQLite `state.snapshot.replace` write (not a UI redraw)**, yet **96.2% (2,734 / 2,841)** of flushes were triggered by four read-only background pollers updating transient UI/daemon-owned state:
+
+| Live `full_dirty_caller` | Flushes (`pid=3984665`) | Share | Root Cause |
+| --- | ---: | ---: | --- |
+| `AppState.pollCompanionSync` (`state.zig:13897`) | 1,776 | **62.5%** | 10 s remote companion roster poll called `self.markDirty()` |
+| `AppState.applyCompanionRead` / `applyCompanionList` (`state.zig:13909, 14042`) | 501 | **17.6%** | Read-only crew/needs/activity/memory/roster reads called `self.markDirty()` |
+| `composer_mentions.poll` (`composer_mentions.zig:1189`) | 333 | **11.7%** | Unconditional `state.markDirty()` on every `.needs_list`/`.crew_list`/`.activity_list` completion |
+| `git_changes_controller.pollGitChanges` (`git_changes_controller.zig:4286, 4308`) | 124 | **4.4%** | Read-only `git.changes.summary` and `git.changes.status` polls called `self.markDirty()` |
+| **Total eliminated redundant full snapshots** | **2,734 / 2,841** | **96.2%** | None of these fields are persisted in `state.snapshot.replace` |
+
+At `10.0 ms` daemon CPU (`12.0 ms` wall + NVMe `fsync` + 90 journal entries) per 593 KiB `state.snapshot.replace`, removing these 6 spurious `markDirty()` calls eliminates ~11,200 full snapshot writes per 32 h (~112 s daemon CPU, ~11,200 `fsync`s, >1M self-echo journal entries, and the matching GUI serialization work).
+
+### 6.3 Daemon Improvements Implemented on Baseline `8625c50f`
+1. **Unix IPC transport fast paths (`packages/desktop/src/platform/ipc.zig`):** Replaced `poll + send + poll + send` (4 syscalls/response) with optimistic `MSG_DONTWAIT` 2-`iovec` `sendmsg` (`response + "\n"` in 1 syscall, falling back to `poll(POLLOUT)` only on `EAGAIN`); upgraded `readUnixLineAllocWithDeadline` to a 16 KiB buffer with optimistic `recv(MSG_DONTWAIT)` and single-allocation fast path; replaced byte-by-byte volatile `std.crypto.secureZero(u8, ...)` on request/response buffers with aligned `u64` volatile zeroing (`secureZeroBytes`, preserving identical compiler-barrier erasure).
+2. **Allocator & post-burst memory retention (`packages/desktop/src/daemon_main.zig`, `packages/desktop/src/terminal/sessionizer.zig`):**
+   - Switched release `verde-daemon` from `std.heap.smp_allocator` (whose per-CPU 64 KiB slabs never `munmap()`, causing monotonic post-burst `Pss_Anon` creep across `/proc/<pid>/smaps` 64K-multiple VMAs) to `std.heap.c_allocator` (matching SQLite so freed burst allocations obey `malloc_trim(0)` and recycle without repeated `mmap`/`munmap` TLB shootdowns).
+   - Reduced pooled read-only SQLite `cache_size` from `4096` to `1024 KiB` (clean pages already map zero-copy via `mmap_size = 256 MiB`), added `ReadConnPool.reapIdle` (closes excess idle readers beyond 1 warm slot and runs `PRAGMA shrink_memory` after 5 s idle) + writer idle `PRAGMA shrink_memory` + `malloc_trim(0)`.
+3. **Zero-copy/allocation & query trim (`packages/desktop/src/terminal/sessionizer.zig`, `packages/desktop/src/daemon/store.zig`):** Pre-sized JSON response buffers (`okValueResponseWithCapacity` and 64 KiB `core.snapshot` writer), cached `StoreService.has_message_reactions` to skip per-read `exists(select 1 from message_reactions)`, and early-returned `.store`/`.unlocked_method` in `classifyServerRequest`.
+4. **Futex-parked idle background threads (`packages/desktop/src/terminal/sessionizer.zig`):** Replaced fixed 250–500 ms `sleepMs` loops in `pushSenderThread`, `remoteWatcherThread`, `schedulerThread`, and `drainSessionsThread` with futex-based `waitBackgroundSignalMs` woken immediately on new work or shutdown.
+
+### 6.4 Controlled Before (`8625c50f`) vs After Measurements (Disposable NVMe Store, 70.12 MiB)
+
+#### CPU Time per Completed Operation (Fixed Offered Load & Saturation)
+| Workload | Metric | Baseline `8625c50f` | After (final leak-free binary) | Improvement |
+| --- | --- | ---: | ---: | ---: |
+| **Idle (30 threads, 6 s)** | Wakeups (`vctx/s`) / CPU | `10.0 vctx/s` (4 threads) / `0.0%` | **`1.0 vctx/s`** (29/30 threads `0.0`) / `0.0%` | **10.0× fewer wakeups** (101× vs pre-`cbe6b1e0`) |
+| **Fixed 150 ops/s** (N=1,200, 0 err) | Total / User / Kernel CPU per op | `875.0` (`475.0` u / `400.0` s) µs/op | **`683.4`** (`516.7` u / **`166.7` s**) µs/op | **−21.9% total / −58.3% kernel CPU** |
+| **Fixed 150 ops/s** | `msg_list` p50 / p99; `vctx/s` | `1.38 / 3.21 ms`; `744.6 /s` | **`0.88 / 1.66 ms`; `493.0 /s`** | **−36.2% p50 / −48.3% p99 / −33.8% vctx** |
+| **Fixed 400 ops/s** (N=3,200, 0 err) | Total / User / Kernel CPU per op | `784.4` (`468.8` u / `315.6` s) µs/op | **`640.6`** (`487.5` u / **`153.1` s**) µs/op | **−18.3% total / −51.5% kernel CPU** |
+| **Fixed 400 ops/s** | `msg_list` p50 / p99; `vctx/s` | `1.26 / 3.39 ms`; `1,660.1 /s` | **`0.82 / 1.74 ms`; `1,312.3 /s`** | **−34.9% p50 / −48.7% p99 / −21.0% vctx** |
+| **Saturation (8w)** (N=24,117, 0 err) | Throughput; Total / User / Kernel CPU per op | `2,947.1 ops/s`; `736.3` (`447.7` u / `288.6` s) µs/op | **`3,008.3 ops/s`; `614.1`** (`432.3` u / **`181.8` s**) µs/op | **−16.6% total / −37.0% kernel CPU** |
+| **Sustained ADE (`benchmark-daemon.py`, 12 s)** | Throughput (0 err) / CPU (u / s) | `2,832.5 ops/s` / `219.9%` (`151.8` / `68.0`) | **`3,147.1 ops/s` / `201.8%` (`161.5` / `40.2`)** | **+11.1% ops/s, −40.8% kernel CPU** |
+| **Burst (40+8 parked) & Fairness (N=60)** | Burst p50 / p95; Fairness p50 / p95 | `9.27 / 16.57 ms`; `0.21 / 1.47 ms` | **`4.85 / 14.42 ms`; `0.19 / 1.08 ms`** | **−47.7% burst p50 / −26.5% fairness p95** |
+| **Change-delivery wake (N=30)** | Commit / Wake / E2E p50 | `3.50 / 0.06 / 3.63 ms` | **`3.54 / 0.05 / 3.65 ms`** | Sub-0.1 ms post-commit wake preserved |
+
+#### Repeated 4-Wave Burst / Recovery Soak (4 s Heavy Burst + 8 s Idle × 4 Waves)
+| Phase | Baseline `8625c50f` (`VmRSS` / `Pss` / `Pss_Anon` / `Pss_File`) | After (`VmRSS` / `Pss` / `Pss_Anon` / `Pss_File`) |
+| --- | ---: | ---: |
+| Pre-soak idle (post-saturation) | `73.78 / 67.14 / 40.87 / 26.27 MiB` | **`68.91 / 63.68 / 32.45 / 31.22 MiB`** |
+| Wave 1 peak → post-8s idle | `Pss_Anon`: `48.51 → 44.76 MiB` (`VmRSS` `289.16 MiB`) | **`Pss_Anon`: `36.64 → 21.14 MiB` (`VmRSS` `57.71 MiB`, `Pss` `52.66 MiB`)** |
+| Wave 2 peak → post-8s idle | `Pss_Anon`: `54.55 → 48.22 MiB` (`VmRSS` `374.62 MiB`) | **`Pss_Anon`: `35.66 → 20.88 MiB` (`VmRSS` `54.14 MiB`, `Pss` `50.85 MiB`)** |
+| Wave 3 peak → post-8s idle | `Pss_Anon`: `54.34 → 51.39 MiB` (`VmRSS` `353.14 MiB`) | **`Pss_Anon`: `35.00 → 22.99 MiB` (`VmRSS` `87.57 MiB`, `Pss` `83.22 MiB`)** |
+| **Wave 4 peak → post-8s idle** | **`Pss_Anon`: `58.56 → 54.31 MiB` (`VmRSS` `428.10`, `Pss` `117.96 MiB`)** | **`Pss_Anon`: `35.64 → 22.82 MiB` (`VmRSS` `90.91`, `Pss` `70.62 MiB`)** |
+
+Post-idle anonymous memory dropped **−58.0%** (`54.31 → 22.82 MiB`, **2.38× lower**) and peak burst anonymous memory dropped **−39.1%** (`58.56 → 35.64 MiB`) with flat wave-to-wave recovery instead of monotonic creep; post-idle `VmRSS` dropped **4.71×** (`428.10 → 90.91 MiB`) and total physical `PSS` dropped **−40.1%** (`117.96 → 70.62 MiB`).
+
+### 6.5 Where Further Daemon Tuning Stops Paying Off
+1. **NVMe `PRAGMA synchronous = FULL` write floor (`~2.9–3.5 ms` per commit):** Durable writes spend >85% of wall latency in kernel `fsync` (`~250–500 µs` CPU vs `~3.0 ms` wall). Pushing write throughput higher requires batching/group-commit semantics rather than micro-optimizing SQLite or Zig code.
+2. **One Unix socket connection per RPC (`~35–50 µs` floor on `status`/`daemon.storeStatus`):** At `3,147 ops/s` (`623 µs` total CPU/op on a 16-thread host = ~2 cores at synthetic saturation; `10.6%` of 1 core at 150 ops/s), `accept()` + `close()` + JSON stringify dominates tiny RPCs, while live Lightning load is only ~10–30 ops/s. Persistent/pipelined local sockets add protocol complexity with negligible real-world payoff.
+3. **Remaining `Pss_File` (`~61 MiB` on a `70.12 MiB` DB):** This is shared OS page-cache mapping of `state.sqlite` (not private heap) that directly eliminates `pread64` copies; disabling `mmap_size` would trade shared clean page-cache pages for 200× more read syscalls and higher CPU.
+4. **Remaining `1.0 vctx/s` idle wakeup (`drainSessionsThread` 1 Hz):** 29 of 30 threads sit at `0.00 vctx/s`, and `1.0 vctx/s` consumes `< 0.01%` CPU while keeping 1 s lease/orphan reaping exact.
+5. **Where future wins live instead:** With `verde-gui` burning **10.82% CPU** live on Lightning (2.1× the old daemon, and ~10× the new daemon at live load) and provider workers holding **1.85 GiB PSS**, further user-visible efficiency gains will come from desktop UI/frame pacing and provider lifecycle management rather than deeper daemon micro-tuning.
