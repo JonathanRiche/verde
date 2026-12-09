@@ -238,32 +238,28 @@ const TerminalImageTexture = struct {
     terminal_id: usize = 0,
     image_id: u32 = 0,
     texture_id: u32 = 0,
-    /// The storage's `dirty` counter when this texture was uploaded.
-    kitty_dirty: u64 = 0,
+    /// Ghostty's process-unique pixel stamp (`Image.generation`) for the
+    /// uploaded bytes; a retransmitted image or a new animation frame gets
+    /// a fresh stamp, so a mismatch means the texture is stale.
+    generation: u64 = 0,
 };
 
 const TerminalImageTextureCache = struct {
     entries: [MAX_TERMINAL_IMAGE_TEXTURES]TerminalImageTexture = @as([MAX_TERMINAL_IMAGE_TEXTURES]TerminalImageTexture, @splat(.{})),
     next_recycle: usize = 0,
 
-    fn find(self: *TerminalImageTextureCache, terminal_id: usize, image_id: u32) ?u32 {
+    /// Returns the cached texture for exactly these pixels. An entry for the
+    /// same image with an older generation is released, since its pixels can
+    /// never be drawn again. Generations are unique process-wide, so a
+    /// recycled terminal address cannot match a dead session's entry.
+    fn find(self: *TerminalImageTextureCache, state: *app_state.AppState, terminal_id: usize, image_id: u32, generation: u64) ?u32 {
         for (&self.entries) |*entry| {
-            if (entry.active and entry.terminal_id == terminal_id and entry.image_id == image_id) {
-                return entry.texture_id;
-            }
-        }
-        return null;
-    }
-
-    /// Ghostty's image storage exposes a wrapping change counter that
-    /// consumers compare instead of clearing; drop textures uploaded under
-    /// any other value.
-    fn invalidateChanged(self: *TerminalImageTextureCache, state: *app_state.AppState, terminal_id: usize, kitty_dirty: u64) void {
-        for (&self.entries) |*entry| {
-            if (!entry.active or entry.terminal_id != terminal_id or entry.kitty_dirty == kitty_dirty) continue;
+            if (!entry.active or entry.terminal_id != terminal_id or entry.image_id != image_id) continue;
+            if (entry.generation == generation) return entry.texture_id;
             state.releaseTexture(entry.texture_id);
             entry.* = .{};
         }
+        return null;
     }
 
     fn store(self: *TerminalImageTextureCache, state: *app_state.AppState, entry: TerminalImageTexture) void {
@@ -997,9 +993,6 @@ fn renderPane(state: *app_state.AppState, dock: anytype, pane_id: u32, rect: pal
 
 fn renderViewport(state: *app_state.AppState, pane_id: u32, render_state: *const ghostty_vt.RenderState, terminal_model: ?*ghostty_vt.Terminal, rect: palette.Rect, font_scale: f32, viewport_clip: palette.Rect, scroll_row: usize) void {
     if (render_state.rows == 0 or render_state.cols == 0) return;
-    if (terminal_model) |model| {
-        image_texture_cache.invalidateChanged(state, @intFromPtr(model), model.screens.active.kitty_images.dirty);
-    }
     const dock_id = hit_cache.dock_id;
     const cache = draw_cache.entryFor(dock_id, pane_id);
     const selection_dynamic = selectionAffectsPane(dock_id, pane_id);
@@ -1281,7 +1274,7 @@ fn renderTerminalImages(state: *app_state.AppState, render_state: *const ghostty
         switch (placement.protocol) {
             .kitty => {},
         }
-        if (placement.width == 0 or placement.height == 0) continue;
+        if (placement.width == 0 or placement.height == 0 or placement.source_width == 0 or placement.source_height == 0) continue;
         var image = storage.imageById(placement.image_id) orelse continue;
         const texture_id = ensureTerminalImageTexture(state, model, &image) orelse continue;
         const dest: palette.Rect = .{
@@ -1307,7 +1300,7 @@ fn terminalImageUv(image: *const ghostty_vt.kitty.graphics.Image, x: u32, y: u32
 
 fn ensureTerminalImageTexture(state: *app_state.AppState, model: *const ghostty_vt.Terminal, image: *const ghostty_vt.kitty.graphics.Image) ?u32 {
     const terminal_id = @intFromPtr(model);
-    if (image_texture_cache.find(terminal_id, image.id)) |texture_id| return texture_id;
+    if (image_texture_cache.find(state, terminal_id, image.id, image.generation)) |texture_id| return texture_id;
     const rgba = terminalImageRgba(state.allocator, image) orelse return null;
     defer if (rgba.owned) state.allocator.free(rgba.pixels);
     const texture = state.uploadRgbaTexture(image.width, image.height, rgba.pixels) orelse {
@@ -1319,7 +1312,7 @@ fn ensureTerminalImageTexture(state: *app_state.AppState, model: *const ghostty_
         .terminal_id = terminal_id,
         .image_id = image.id,
         .texture_id = texture.texture_id,
-        .kitty_dirty = model.screens.active.kitty_images.dirty,
+        .generation = image.generation,
     });
     return texture.texture_id;
 }
@@ -1332,9 +1325,10 @@ const TerminalRgbaPixels = struct {
 fn terminalImageRgba(allocator: std.mem.Allocator, image: *const ghostty_vt.kitty.graphics.Image) ?TerminalRgbaPixels {
     const pixel_count = std.math.mul(usize, image.width, image.height) catch return null;
     const rgba_len = std.math.mul(usize, pixel_count, 4) catch return null;
-    // Image.Data is a union at the pin: a still-pending transmission has no
-    // bytes yet and cannot be rendered this frame.
-    const data = image.data.bytes() orelse return null;
+    // renderData is the active animation frame (or the base image). It is a
+    // union at the pin: a still-pending transmission has no bytes yet and
+    // cannot be rendered this frame.
+    const data = image.renderData().bytes() orelse return null;
     if (image.format == .rgba) {
         if (data.len != rgba_len) return null;
         return .{ .pixels = data, .owned = false };

@@ -11094,7 +11094,7 @@ test "MCP companion R9 tools: listed, caller-token only, argument checks" {
             } else false;
             try std.testing.expect(listed);
         }
-        try std.testing.expectEqual(@as(usize, 6), seen);
+        try std.testing.expectEqual(@as(usize, 10), seen);
     }
     // Refused before any daemon call: no token, update without id, bad status.
     const requests = [_][]const u8{

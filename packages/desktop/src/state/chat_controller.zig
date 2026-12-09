@@ -8043,10 +8043,11 @@ test "quiet assistant markers are dropped on turn completion without dropping tr
             self.dirty = true;
         }
         pub fn setSidebarNotice(_: *@This(), _: []const u8) void {}
+        pub fn reconcileCodexBackgroundSnapshot(_: *@This(), _: *ChatThread, _: []const u8) !void {}
         pub fn appendProjectedMessageToThread(
             self: *@This(),
             thread: *ChatThread,
-            role: chat_types.ChatRole,
+            role: provider_models.ChatRole,
             author: []const u8,
             body: []const u8,
             _: ?*const ChatImageAttachment,
@@ -8076,15 +8077,15 @@ test "quiet assistant markers are dropped on turn completion without dropping tr
     defer events.deinit(allocator);
     try events.append(allocator, .{
         .role = .assistant,
-        .author = try allocator.dupeSentinel(u8, "Codex", 0),
-        .body = try allocator.dupeSentinel(u8, "  <no_reply /> \n", 0),
+        .author = try allocator.dupe(u8, "Codex"),
+        .body = try allocator.dupe(u8, "  <no_reply /> \n"),
     });
     defer allocator.free(events.items[0].author);
     defer allocator.free(events.items[0].body);
     try events.append(allocator, .{
         .role = .assistant,
-        .author = try allocator.dupeSentinel(u8, "Antigravity", 0),
-        .body = try allocator.dupeSentinel(u8, "Got it.\n\n<no_reply/>", 0),
+        .author = try allocator.dupe(u8, "Antigravity"),
+        .body = try allocator.dupe(u8, "Got it.\n\n<no_reply/>"),
     });
     defer allocator.free(events.items[1].author);
     defer allocator.free(events.items[1].body);

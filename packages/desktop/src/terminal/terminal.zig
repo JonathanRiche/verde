@@ -4490,14 +4490,20 @@ const UnixSession = struct {
         const text: []const u8 = for (write.contents) |content| {
             if (std.mem.startsWith(u8, content.mime, "text/")) break content.data;
         } else if (write.contents.len > 0) write.contents[0].data else "";
+        // Writes are synchronous: answer before returning. OSC 52 discards
+        // the reply; the kitty clipboard protocol (OSC 5522) reports it.
         const text_z = allocator.dupeSentinel(u8, text, 0) catch |err| {
-            log.warn("failed to copy OSC 52 clipboard text: {s}", .{@errorName(err)});
+            log.warn("failed to copy clipboard text: {s}", .{@errorName(err)});
+            write.reply(.io_error);
             return;
         };
         defer allocator.free(text_z);
         host.setClipboardText(text_z) catch |err| {
-            log.warn("failed to set OSC 52 clipboard text: {s}", .{@errorName(err)});
+            log.warn("failed to set clipboard text: {s}", .{@errorName(err)});
+            write.reply(.io_error);
+            return;
         };
+        write.reply(.{ .success = .{} });
     }
 
     fn streamDeviceAttributes(_: *TerminalHandler) DeviceAttributes {
@@ -4547,9 +4553,12 @@ const UnixSession = struct {
         terminal.colors.background = ghostty_vt.color.DynamicRGB.init(terminal_theme.background);
         terminal.colors.foreground = ghostty_vt.color.DynamicRGB.init(terminal_theme.foreground);
         terminal.colors.cursor = ghostty_vt.color.DynamicRGB.init(terminal_theme.cursor);
-        terminal.colors.palette.changeDefault(allocator, terminal_theme.palette) catch |err| {
+        // The palette must use the allocator Terminal.deinit frees it with,
+        // and RenderState only recopies it when the palette is marked dirty.
+        terminal.colors.palette.changeDefault(terminal.gpa(), terminal_theme.palette) catch |err| {
             log.warn("failed to apply terminal palette: {s}", .{@errorName(err)});
         };
+        terminal.flags.dirty.palette = true;
     }
 
     fn defaultTerminalTheme() TerminalTheme {

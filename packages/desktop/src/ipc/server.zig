@@ -4703,6 +4703,8 @@ test "pane close response matches the next durable projection" {
     state.project_controller.projects = .empty;
     state.project_controller.selected_index = 1;
     state.lifecycle = .{};
+    // Closing the last pane of a thread consults the sidebar pins.
+    state.sidebar_pinned_threads = .empty;
     @memset(&state.sidebar_notice_storage, 0);
     defer {
         for (state.project_controller.projects.items) |*project| project.deinit(allocator);

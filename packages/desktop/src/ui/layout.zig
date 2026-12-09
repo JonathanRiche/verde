@@ -5447,7 +5447,15 @@ test "runtime trust requires the explicit confirmation button" {
     const keys_end = std.mem.indexOfPos(u8, source, keys_start, "fn dismissTopModal").?;
     const key_path = source[keys_start..keys_end];
     try std.testing.expect(std.mem.indexOf(u8, key_path, "state.runtimeTrustProposal() != null") != null);
-    try std.testing.expect(std.mem.indexOf(u8, key_path, "confirmRuntimeTrust") == null);
+    // The keyboard may confirm only by activating the confirm button after
+    // explicitly focusing it (Tab), never with a bare Enter.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, key_path, "confirmRuntimeTrust"));
+    const focused_confirm =
+        \\                .confirm => {
+        \\                    runtime_trust_focus = .none;
+        \\                    state.confirmRuntimeTrust();
+    ;
+    try std.testing.expect(std.mem.indexOf(u8, key_path, focused_confirm) != null);
 
     const pointer_start = std.mem.indexOf(u8, source, "pub fn handlePaletteMouseButton").?;
     const pointer_end = std.mem.indexOfPos(u8, source, pointer_start, "fn focusModalInput").?;

@@ -1496,7 +1496,7 @@ test "GitHub notes and readiness follow the probe" {
     var entries = [_]remote_github.Entry{
         .{ .profile_id = @constCast("cloud"), .probed_at_ms = 5, .status = .signed_out },
     };
-    setup.github_probes = .{ .items = &entries, .capacity = entries.len };
+    setup.github_probes = .{ .items = &entries, .capacity = entries.len, .pointer_stability = .{} };
     defer setup.github_probes = .empty;
     try std.testing.expectEqual(@as(?remote_github.Status, .signed_out), githubStatus(&setup, "cloud"));
     try std.testing.expectEqual(@as(?remote_github.Status, null), githubStatus(&setup, "other"));
@@ -1528,7 +1528,7 @@ test "probe results override unknown remote sign-in only" {
         .{ .profile_id = @constCast("other"), .provider = .opencode, .probed_at_ms = 5, .result = .signed_in },
         .{ .profile_id = @constCast("cloud"), .provider = .codex, .probed_at_ms = 5, .result = .signed_in },
     };
-    setup.auth_probes = .{ .items = &entries, .capacity = entries.len };
+    setup.auth_probes = .{ .items = &entries, .capacity = entries.len, .pointer_stability = .{} };
     defer setup.auth_probes = .empty;
     const snapshot = effectiveRemoteSnapshot(&setup);
     try std.testing.expectEqual(ProviderReadiness.ready, snapshot.forProvider(.claude));

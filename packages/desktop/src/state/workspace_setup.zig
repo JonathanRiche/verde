@@ -1862,6 +1862,7 @@ test "cancelling the setup card drops the row and every index that named it" {
             selected_index: usize = 0,
         } = .{},
         selection_clears: usize = 0,
+        lifecycle: struct { dirty_generation: u64 = 0 } = .{},
 
         pub fn projectThreadIndexByLocalId(self: *@This(), workspace_id: []const u8, local_thread_id: []const u8) ?struct { project_index: usize, thread_index: usize } {
             for (self.project_controller.projects.items, 0..) |*project, project_index| {

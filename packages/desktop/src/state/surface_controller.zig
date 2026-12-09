@@ -674,7 +674,7 @@ test "terminal surface lookup excludes stale sessions in a reused dock" {
         .{ .session_id = @constCast("current-session"), .workspace_id = @constCast("workspace-a"), .dock_id = 4, .status = .idle },
     };
     var state: FakeState = .{
-        .surface_controller = .{ .surfaces = .{ .items = surfaces[0..1], .capacity = surfaces.len } },
+        .surface_controller = .{ .surfaces = .{ .items = surfaces[0..1], .capacity = surfaces.len, .pointer_stability = .{} } },
         .project_controller = .{ .projects = .{ .items = &projects } },
     };
     try std.testing.expect(projectTerminalSurface(&state, 0, 4) == null);
