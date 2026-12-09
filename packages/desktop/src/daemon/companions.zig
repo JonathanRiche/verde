@@ -210,11 +210,11 @@ pub fn initialize(conn: zqlite.Conn) !bool {
     }
     try conn.execNoArgs("begin immediate");
     errdefer conn.rollback();
-    try resetV1(conn);
+    const had_v1 = try resetV1(conn);
     try conn.execNoArgs(SCHEMA_SQL);
     try conn.execNoArgs("update companions_meta set v2_reset_done=1 where id=1");
     try conn.commit();
-    return true;
+    return had_v1;
 }
 
 /// Labels older crew prompts a companion provably sent (contract R6).
@@ -226,9 +226,12 @@ fn backfillSenders(conn: zqlite.Conn) !void {
 
 /// Deletes every v1 companion conversation (current and remembered threads
 /// named in the old roster blob) with the links where it was the parent, then
-/// drops the v1 tables. Nothing is migrated.
-fn resetV1(conn: zqlite.Conn) !void {
-    if (try tableExists(conn, "companion_roster")) roster: {
+/// drops the v1 tables. Nothing is migrated. Returns true only when v1 tables
+/// were actually present (so a fresh store does not emit a spurious reset).
+fn resetV1(conn: zqlite.Conn) !bool {
+    const had_roster = try tableExists(conn, "companion_roster");
+    const had_handoffs = try tableExists(conn, "companion_handoffs");
+    if (had_roster) roster: {
         var row = (try conn.row("select roster_json from companion_roster where id=1", .{})) orelse break :roster;
         defer row.deinit();
         var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -263,6 +266,7 @@ fn resetV1(conn: zqlite.Conn) !void {
     }
     try conn.execNoArgs("drop table if exists companion_roster");
     try conn.execNoArgs("drop table if exists companion_handoffs");
+    return had_roster or had_handoffs;
 }
 
 fn tableExists(conn: zqlite.Conn, name: []const u8) !bool {
@@ -1442,6 +1446,8 @@ test "companions v2 reset deletes v1 companion threads and links, then drops v1 
     var env: TestEnv = undefined;
     try env.init();
     defer env.deinit();
+    // A fresh store has no v1 tables and must not report a v1 reset.
+    try std.testing.expect(!env.store.companions_v2_reset);
     const conn = env.store.conn;
     try env.addWorkspace("ws");
     for ([_][]const u8{ "old-current", "old-past", "keep" }) |thread_id| {

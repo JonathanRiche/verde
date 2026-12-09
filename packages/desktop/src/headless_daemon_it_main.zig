@@ -11726,14 +11726,30 @@ fn runChatOrchestrationScenario(allocator: std.mem.Allocator, io: std.Io) !void 
         }
     }
     {
+        // Queued turns are observable via chat.turn.tail while waiting, but
+        // must remain visibly queued with no provider execution or ledger row
+        // until the running turn finishes.
         var early = try client.call("chat.turn.tail", .{ .turn_id = "queued-agent-turn" });
-        if (early.response.isOk()) return error.OrchestrationAgentPromptRanInParallel;
+        if (!early.response.isOk()) return error.OrchestrationQueuedTailMissing;
+        const early_result = early.response.result orelse return error.OrchestrationQueuedTailMissing;
+        const early_queued = if (jsonObjectField(early_result, "queued")) |val| (val == .bool and val.bool) else false;
+        const early_durability_pending = if (jsonObjectField(early_result, "durability_pending")) |val| (val == .bool and val.bool) else false;
+        const early_events = jsonObjectField(early_result, "events") orelse return error.OrchestrationQueuedTailMissing;
+        if (!early_queued or early_durability_pending or early_events != .array or early_events.array.items.len != 0)
+            return error.OrchestrationAgentPromptRanInParallel;
+        const ledger_row = (try conn.row("select (select count(*) from chat_turns where turn_id='queued-agent-turn'), (select count(*) from agent_prompt_queue where turn_id='queued-agent-turn')", .{})) orelse return error.OrchestrationQueuedLedgerMissing;
+        defer ledger_row.deinit();
+        if (ledger_row.int(0) != 0 or ledger_row.int(1) != 1) return error.OrchestrationAgentPromptRanInParallel;
     }
     try waitChatTurnTerminal(io, &client, "queued-parent-turn", true);
     const queued_deadline = platform_runtime.unixTimestampMs() + 10000;
     while (true) {
         var tail = try client.call("chat.turn.tail", .{ .turn_id = "queued-agent-turn" });
-        if (tail.response.isOk()) break;
+        if (tail.response.isOk()) {
+            const result = tail.response.result orelse return error.OrchestrationQueuedPromptNeverStarted;
+            const still_queued = if (jsonObjectField(result, "queued")) |val| (val == .bool and val.bool) else false;
+            if (!still_queued) break;
+        }
         if (platform_runtime.unixTimestampMs() >= queued_deadline) return error.OrchestrationQueuedPromptNeverStarted;
         try io.sleep(.fromMilliseconds(10), .awake);
     }

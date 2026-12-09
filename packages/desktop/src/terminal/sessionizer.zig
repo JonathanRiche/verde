@@ -9655,6 +9655,8 @@ pub const Daemon = struct {
             queued.status = .aborted;
             queued.worker_done = true;
             queued.finished_at_ms = nowMs();
+            if (queued.queued_start_params_json) |json| self.allocator.free(json);
+            queued.queued_start_params_json = null;
             queued.appendEvent(self.allocator, "aborted", "{}");
             queued.mutex.unlock();
             const service = self.store_service;
@@ -16669,6 +16671,8 @@ fn writeChatTurnSummary(s: *std.json.Stringify, turn: *const ChatTurn) !void {
     if (turn.committed_store_revision) |value| try s.write(value) else try s.write(null);
     try s.objectField("durability_pending");
     try s.write(turn.durability_pending);
+    try s.objectField("queued");
+    try s.write(turn.queued_start_params_json != null);
     try s.endObject();
 }
 
@@ -16783,6 +16787,8 @@ fn writeChatTurnTail(
     try s.write(null);
     try s.objectField("durability_pending");
     try s.write(turn.durability_pending);
+    try s.objectField("queued");
+    try s.write(turn.queued_start_params_json != null);
     try s.objectField("durability_error");
     if (turn.durability_error) |value| try s.write(value) else try s.write(null);
     try s.endObject();
@@ -16869,6 +16875,8 @@ fn durableChatTurnTailResponse(
     try s.objectField("events_compacted_before_seq");
     try s.write(null);
     try s.objectField("durability_pending");
+    try s.write(false);
+    try s.objectField("queued");
     try s.write(false);
     try s.objectField("durability_error");
     try s.write(null);
@@ -29055,6 +29063,8 @@ fn failQueuedAgentPrompt(daemon: *Daemon, svc: *StoreService, turn_id: []const u
         lockTurn(turn);
         defer turn.mutex.unlock();
         turn.status = .failed;
+        if (turn.queued_start_params_json) |json| allocator.free(json);
+        turn.queued_start_params_json = null;
         if (turn.error_message) |old| allocator.free(old);
         turn.error_message = allocator.dupe(u8, reason) catch null;
         turn.appendStringEvent(allocator, "failed", "message", turn.error_message orelse "queued prompt could not start");
@@ -29187,22 +29197,36 @@ fn launchQueuedChatTurn(daemon: *Daemon, arena: std.mem.Allocator, svc: *StoreSe
     else
         null;
     const session = if (provider_thread_id) |id| try daemon.allocator.dupe(u8, id) else null;
-    lockDaemon(daemon);
-    defer daemon.mutex.unlock();
-    if (turn.request.provider_thread_id) |id| daemon.allocator.free(id);
-    turn.request.provider_thread_id = session;
-    try daemon.chat_turns.append(daemon.allocator, turn);
-    turn.durability_pending = true;
-    const worker = std.Thread.spawn(.{}, chatTurnThread, .{ daemon, turn }) catch |err| {
-        _ = daemon.chat_turns.pop();
-        turn.durability_pending = false;
-        return err;
-    };
-    turn.worker_thread = worker;
-    if (turn.queued_start_params_json) |json| daemon.allocator.free(json);
-    turn.queued_start_params_json = null;
-    const index = queuedAgentPromptIndexLocked(daemon, turn_id).?;
-    _ = daemon.queued_agent_prompts.orderedRemove(index);
+    var session_transferred = false;
+    errdefer if (!session_transferred) if (session) |id| daemon.allocator.free(id);
+    {
+        lockDaemon(daemon);
+        defer daemon.mutex.unlock();
+        try daemon.chat_turns.append(daemon.allocator, turn);
+        lockTurn(turn);
+        const previous_started_at_ms = turn.started_at_ms;
+        // Execution starts now (after the prior turn committed), not at queue
+        // admission; keep chat_turns.started_at_ms and message timestamps ordered.
+        turn.started_at_ms = @max(previous_started_at_ms, nowMs());
+        turn.durability_pending = true;
+        if (turn.request.provider_thread_id) |id| daemon.allocator.free(id);
+        turn.request.provider_thread_id = session;
+        session_transferred = true;
+        const worker = std.Thread.spawn(.{}, chatTurnThread, .{ daemon, turn }) catch |err| {
+            _ = daemon.chat_turns.pop();
+            turn.started_at_ms = previous_started_at_ms;
+            turn.durability_pending = false;
+            turn.mutex.unlock();
+            return err;
+        };
+        turn.worker_thread = worker;
+        if (turn.queued_start_params_json) |json| daemon.allocator.free(json);
+        turn.queued_start_params_json = null;
+        turn.mutex.unlock();
+        const index = queuedAgentPromptIndexLocked(daemon, turn_id).?;
+        _ = daemon.queued_agent_prompts.orderedRemove(index);
+    }
+    daemon.signalTurnEventWaiters();
     return .started;
 }
 
@@ -31288,6 +31312,7 @@ test "chat admission native and RPC mixed attachments retain FIFO identity retri
         try std.testing.expect(cancelled.object.get("result").?.object.get("accepted").?.bool);
         const tail = try Fixture.rpc(arena, root, "chat.turn.tail", .{ .turn_id = id });
         try std.testing.expectEqualStrings("aborted", tail.object.get("result").?.object.get("status").?.string);
+        try std.testing.expect(!tail.object.get("result").?.object.get("queued").?.bool);
         var refusal: ?[]const u8 = null;
         var permanent = false;
         const stale_dispatch = try launchQueuedChatTurn(&daemon, arena, svc, id, &refusal, &permanent);
@@ -31342,13 +31367,18 @@ test "chat admission native and RPC mixed attachments retain FIFO identity retri
         const retry = try Fixture.start(arena, root, retry_id, null, true, source);
         try std.testing.expect(retry.object.get("result").?.object.get("queued").?.bool);
         const waiting = try Fixture.rpc(arena, root, "chat.turn.tail", .{ .turn_id = retry_id });
+        try std.testing.expect(waiting.object.get("result").?.object.get("queued").?.bool);
+        try std.testing.expect(!waiting.object.get("result").?.object.get("durability_pending").?.bool);
         try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "native-message:{s}", .{retry_id}), waiting.object.get("result").?.object.get("user_message_id").?.string);
         if (pass == 0) {
             const before = daemon.chat_turns.items.len;
             try dispatchParentDeliveriesOnce(&daemon);
             try std.testing.expectEqual(before, daemon.chat_turns.items.len);
             setQueuedAgentPromptRetry(&daemon, "z-oldest-agent", nowMs() - 1);
+            // Simulate waiting behind a slower prior turn so execution start advances past queue admission.
+            daemon.queued_agent_prompts.items[0].turn.started_at_ms -= 5_000;
         }
+        const launch_floor_ms = nowMs();
         const before = daemon.chat_turns.items.len;
         try dispatchParentDeliveriesOnce(&daemon);
         try std.testing.expectEqual(before + 1, daemon.chat_turns.items.len);
@@ -31357,6 +31387,9 @@ test "chat admission native and RPC mixed attachments retain FIFO identity retri
             worker.join();
             started.worker_thread = null;
         }
+        try std.testing.expect(started.started_at_ms >= launch_floor_ms);
+        const launched_tail = try Fixture.rpc(arena, root, "chat.turn.tail", .{ .turn_id = started.turn_id });
+        try std.testing.expect(!launched_tail.object.get("result").?.object.get("queued").?.bool);
         try std.testing.expectEqualStrings(expected.items[pass], started.turn_id);
         try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "native-message:{s}", .{started.turn_id}), started.user_message_id.?);
         try std.testing.expectEqualStrings("retained quote", started.user_reply_to.?.quote);
