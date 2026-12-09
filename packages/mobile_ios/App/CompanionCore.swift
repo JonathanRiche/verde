@@ -322,12 +322,19 @@ final class CoreCompanionRPC: CompanionRPC {
         let deadline = ContinuousClock.now.advanced(by: Self.timeout)
         var operation: CoreOperation?
         repeat {
-            if operation == nil || operation?.state == "pending" {
+            let (seq, storeOp, storeComp) = await MainActor.run {
+                (session.store.currentApplySeq,
+                 session.store.operations?.data?.items.first { $0.intent_id == intent },
+                 decodeCompanionView(session.store.snapshots["companion"]))
+            }
+            if let storeOp {
+                operation = storeOp
+            } else if operation == nil || operation?.state == "pending" {
                 let data = try? await host.query("operations")
                 operation = data.flatMap { try? JSONDecoder().decode(OperationsQuery.self, from: $0) }?
                     .data?.items.first { $0.intent_id == intent }
             }
-            let view = decodeCompanionView(try? await host.query("companion"))
+            let view = storeComp ?? decodeCompanionView(try? await host.query("companion"))
             // A brain switch answers as soon as the view shows it under way (the brief can take a while).
             if method == .brainSwitch, let state = view?.brain_switch, state.intent_id == intent, state.status != "pending" {
                 return try companionReply(method, operation: operation ?? CoreOperation(intent_id: intent, state: "succeeded", error: nil),
@@ -338,7 +345,17 @@ final class CoreCompanionRPC: CompanionRPC {
                     return try companionReply(method, operation: operation, view: view, context: context)
                 }
             }
-            try await Task.sleep(for: Self.step)
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            guard remaining > .zero else { break }
+            let cap = remaining < .milliseconds(250) ? remaining : .milliseconds(250)
+            let store = session.store
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { await store.waitForNextApply(after: seq) }
+                group.addTask { try? await Task.sleep(for: cap) }
+                _ = await group.next()
+                group.cancelAll()
+            }
+            try Task.checkCancellation()
         } while ContinuousClock.now < deadline
         throw CompanionRPCError.remote(code: "timeout")
     }

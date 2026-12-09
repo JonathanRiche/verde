@@ -10,8 +10,8 @@ pub const Mutex = struct {
     serving: std.atomic.Value(u32) = .init(0),
 
     pub fn lock(self: *Mutex) void {
-        const ticket = self.next_ticket.fetchAdd(1, .monotonic);
-        var current = self.serving.load(.acquire);
+        const ticket = self.next_ticket.fetchAdd(1, .seq_cst);
+        var current = self.serving.load(.seq_cst);
         if (current == ticket) return;
         var threaded = std.Io.Threaded.init_single_threaded;
         const io = threaded.io();
@@ -23,7 +23,11 @@ pub const Mutex = struct {
 
     pub fn unlock(self: *Mutex) void {
         std.debug.assert(self.serving.load(.monotonic) != self.next_ticket.load(.monotonic));
-        _ = self.serving.fetchAdd(1, .release);
+        const next = self.serving.fetchAdd(1, .seq_cst) +% 1;
+        // Fast path: if no waiter has enrolled a ticket beyond ours, skip the
+        // futexWake syscall completely. `.seq_cst` pairs with `lock()` so a
+        // racing waiter either sees `serving == ticket` or we see `next_ticket != next`.
+        if (self.next_ticket.load(.seq_cst) == next) return;
         var threaded = std.Io.Threaded.init_single_threaded;
         // A futex wake need not choose the next ticket. Wake all so a later
         // waiter cannot consume its wake and leave the eligible one parked.

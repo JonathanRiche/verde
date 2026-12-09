@@ -740,7 +740,14 @@ internal class CompanionModel(
         sessionFlow.value = null
         core = null
         planner = null
-        mutableState.value = CompanionUiState(hostId = id)
+        // Seed synchronously from the live CoreHost view when switching to an already-loaded host
+        // so cross-host companion switches never flash a blank "Loading…" screen.
+        val cachedView = id?.let { hostId ->
+            hosts.currentCoreOrNull(hostId)?.views?.value?.get(COMPANION_SELECTOR)?.let { raw ->
+                try { CoreJson.decodeFromJsonElement<CompanionQuery>(raw).data } catch (_: Exception) { null }
+            }
+        }
+        mutableState.value = CompanionUiState(hostId = id, view = cachedView)
         mutableSchedules.value = ScheduleUiState()
         if (id == null) return@coroutineScope
         val host = try { hosts.core(id) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
@@ -767,12 +774,20 @@ internal class CompanionModel(
         }
         // The list is live through the core; poll it (and the crew) only while Verde is in the
         // foreground and the host is ready: slowly behind the bubble, faster with the sheet open.
+        // Skip an immediate redundant poll when switching intervals right after a fresh loaded view.
+        var lastPollElapsedMs = 0L
         launch {
             combine(visible, sheetOpen, browse.map { ready(it) }.distinctUntilChanged()) { shown, open, ready ->
                 if (shown && ready) (if (open) openPollMs else pollMs) else 0L
             }.distinctUntilChanged().collectLatest { interval ->
-                while (interval > 0) {
+                if (interval <= 0) return@collectLatest
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (mutableState.value.view?.loaded == true && lastPollElapsedMs > 0L && now - lastPollElapsedMs < openPollMs) {
+                    delay(interval)
+                }
+                while (true) {
                     poll(current)
+                    lastPollElapsedMs = android.os.SystemClock.elapsedRealtime()
                     delay(interval)
                 }
             }
@@ -917,7 +932,12 @@ internal class CompanionModel(
 
     fun update(id: String, patch: CompanionPatch, onSaved: () -> Unit = {}) = save({ it.update(id, patch) }) { onSaved() }
 
-    fun switchTo(id: String) = save({ it.setActive(id) })
+    fun switchTo(id: String) {
+        val current = session ?: return
+        scope.launch {
+            try { current.setActive(id) } catch (e: CancellationException) { throw e } catch (_: Exception) { }
+        }
+    }
 
     fun remove(id: String, onSaved: () -> Unit = {}) = save({ it.delete(id) }) { onSaved() }
 

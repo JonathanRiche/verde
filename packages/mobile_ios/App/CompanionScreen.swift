@@ -44,16 +44,27 @@ final class CompanionSurfaceState {
         current.input.flushNow()
     }
 
+    /// Pure read-only lookup for an already-cached conversation (safe to call from SwiftUI `body`).
+    func cachedConversation(hostID: String, workspace: String, thread: String) -> TranscriptModel? {
+        let key = hostID + "\n" + workspace + "\n" + thread
+        guard let existing = conversations[key], !existing.closed else { return nil }
+        return existing
+    }
+
     /// The companion chat's model, kept across presentations of the same host and thread.
-    func conversation(browse: BrowseModel, workspace: String, thread: String) -> TranscriptModel {
-        let key = (browse.hostID ?? "") + "\n" + workspace + "\n" + thread
+    /// Always binds to a host-pinned BrowseModel so switching to another host never wipes
+    /// cached rows, composer state, or unsent drafts.
+    func conversation(browse: BrowseModel, hostID: String? = nil, workspace: String, thread: String) -> TranscriptModel {
+        let resolvedHost = hostID ?? browse.hostID ?? ""
+        let key = resolvedHost + "\n" + workspace + "\n" + thread
         if activeConversationKey != key, let previous = conversations[activeConversationKey], !previous.closed {
             previous.input.flushNow()
             scroll.reset()
         }
         activeConversationKey = key
         if let existing = conversations[key], !existing.closed { return existing }
-        let next = TranscriptModel(browse: browse, workspaceID: workspace, threadID: thread)
+        let scopedBrowse = resolvedHost.isEmpty ? browse : browse.pinned(resolvedHost)
+        let next = TranscriptModel(browse: scopedBrowse, workspaceID: workspace, threadID: thread)
         next.start()
         conversations[key] = next
         scroll.reset()
@@ -149,11 +160,13 @@ struct CompanionSheet: View {
         return browse.hostID == targetHostID
     }
     private var resolvedEntry: CompanionRow? {
-        guard hostMatches, !targetHostRevoked, !targetHostMissing else { return nil }
+        guard !targetHostRevoked, !targetHostMissing else { return nil }
         if let wanted = effectiveCompanionID {
-            return model.companions.first(where: { $0.id == wanted })
+            if hostMatches, let live = model.companions.first(where: { $0.id == wanted }) { return live }
+            if let hostID = effectiveHostID, let cached = roster?.find(hostID: hostID, companionID: wanted)?.row { return cached }
+            return nil
         }
-        return model.active
+        return hostMatches ? model.active : nil
     }
 
     var body: some View {
@@ -206,9 +219,11 @@ struct CompanionSheet: View {
             // The header's count of enabled tasks; the Scheduled screen keeps it fresh while open.
             .task(id: browse.hostID) { await model.schedules.refresh() }
             // R2: the crew index and the active companion's panels (live afterwards).
-            .task(id: (browse.hostID ?? "") + "/" + (model.active?.id ?? "")) {
-                await model.loadCrewIndex()
-                if let id = model.active?.id { await model.loadPanels(id) }
+            .task(id: (browse.hostID ?? "") + "/" + (resolvedEntry?.id ?? model.active?.id ?? "")) {
+                let id = resolvedEntry?.id ?? model.active?.id
+                async let crew: Void = model.loadCrewIndex()
+                async let panels: Void = { if let id { await model.loadPanels(id) } }()
+                _ = await (crew, panels)
             }
             // The call bar opens the full view or voice settings over this sheet's own sheets.
             .onChange(of: pill.sheetRequest) { _, request in
@@ -381,17 +396,19 @@ struct CompanionSheet: View {
     }
 
     private func conversationView(_ active: CompanionRow, workspace: String, thread: String) -> some View {
-        let hostPrefix = browse.hostID ?? ""
+        let hostPrefix = effectiveHostID ?? browse.hostID ?? ""
+        let scopedBrowse = hostPrefix.isEmpty ? browse : browse.pinned(hostPrefix)
         let viewID = "\(hostPrefix)/\(workspace)/\(thread)"
         let extras = companionTranscriptExtras(model: model, row: active, open: open)
         let liveStatus = CompanionLiveStatus(appearance: active.appearance, name: active.name)
         return CompanionConversation(
-            browse: browse, voice: voice, name: active.name, workspaceID: workspace,
+            browse: scopedBrowse, voice: voice, name: active.name, workspaceID: workspace,
             threadID: thread, pendingPrompt: $surface.pendingPrompt, onHosts: onHosts,
             openBrain: { brainPicker = true }, surface: surface, brainResolved: { model.resolvedBrainName = $0 },
             selectionChanged: { picked, effort, speed in
                 Task { await model.saveBrainSettings(model: picked, effort: effort, speed: speed) }
-            }
+            },
+            hostID: hostPrefix.isEmpty ? nil : hostPrefix
         )
         .id(viewID)
         // R2: crew pills, crew approval cards and Remembered chips among the messages.
@@ -819,12 +836,20 @@ struct CompanionConversation: View {
     var brainResolved: (String?) -> Void = { _ in }
     /// R3: the composer's model, effort or speed changed; the companion's brain follows.
     var selectionChanged: (_ model: String?, _ effort: String?, _ speed: String?) -> Void = { _, _, _ in }
+    /// Explicit home host so cached companion TranscriptModels stay pinned across host switches.
+    var hostID: String? = nil
     @State private var model: TranscriptModel?
     @AppStorage(CompanionVoiceStore.readAloudKey) private var readAloud = ""
 
+    private var activeModel: TranscriptModel? {
+        if let model, !model.closed { return model }
+        let resolvedHost = hostID ?? browse.hostID ?? ""
+        return surface?.cachedConversation(hostID: resolvedHost, workspace: workspaceID, thread: threadID)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            if let model {
+            if let model = activeModel {
                 TranscriptBody(model: model, browse: browse, onHosts: onHosts, compactComposer: composer(model))
                     .environment(\.compactChat, true)
                     .environment(\.companionSpeaker, name)
@@ -847,9 +872,10 @@ struct CompanionConversation: View {
         .onAppear {
             if model == nil || model?.closed == true {
                 if let surface {
-                    model = surface.conversation(browse: browse, workspace: workspaceID, thread: threadID)
+                    model = surface.conversation(browse: browse, hostID: hostID, workspace: workspaceID, thread: threadID)
                 } else {
-                    let next = TranscriptModel(browse: browse, workspaceID: workspaceID, threadID: threadID)
+                    let scoped = (hostID ?? browse.hostID).map { browse.pinned($0) } ?? browse
+                    let next = TranscriptModel(browse: scoped, workspaceID: workspaceID, threadID: threadID)
                     model = next
                     next.start()
                 }

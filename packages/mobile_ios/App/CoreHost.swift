@@ -70,6 +70,34 @@ final class CoreViewStore {
     private(set) var synced = false
     /// Platform observers (host catalog, warm-start cache) run after each publication.
     @ObservationIgnored var onApply: (() -> Void)?
+    @ObservationIgnored private var applySeq: UInt64 = 0
+    @ObservationIgnored private var applyWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    var currentApplySeq: UInt64 { applySeq }
+
+    func waitForNextApply(after seq: UInt64) async {
+        guard applySeq == seq else { return }
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if applySeq != seq {
+                    continuation.resume()
+                } else {
+                    applyWaiters[id] = continuation
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.applyWaiters.removeValue(forKey: id)?.resume()
+            }
+        }
+    }
+
+    private func wakeApplyWaiters() {
+        applySeq &+= 1
+        let waiters = applyWaiters.values
+        applyWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
 
     func apply(_ updates: [String: Data], notifications: [EffectNotify], threads: [String: ThreadSnapshot] = [:]) {
         do {
@@ -99,8 +127,9 @@ final class CoreViewStore {
             self.notifications.append(contentsOf: notifications)
         } catch { failed = true }
         onApply?()
+        wakeApplyWaiters()
     }
-    func markFailed() { failed = true; onApply?() }
+    func markFailed() { failed = true; onApply?(); wakeApplyWaiters() }
     func dismissNotifications() { notifications.removeAll() }
 }
 

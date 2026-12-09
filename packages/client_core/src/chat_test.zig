@@ -199,10 +199,8 @@ test "chat send freezes draft, stages ordered chunks, and preserves newer typing
     const revision = p.s(p.get(p.get(try f.query("composer"), "data"), "draft"), "revision");
     _ = try f.intent("send", .{ .draft_revision = revision });
     try expect(f.host.state.chat.threads[0].overlay.len == 1);
-    try f.reply("daemon.client.register", .{ .client_id = "fixture-client" });
-    const upsert = try f.params("chat.thread.upsert");
-    try expect(p.rows(p.get(p.get(upsert, "thread"), "messages")).len == 0);
-    try f.reply("chat.thread.upsert", .{ .store_revision = 100 });
+    try expect(countRpc(&f, "daemon.client.register") == 0);
+    try expect(countRpc(&f, "chat.thread.upsert") == 0);
     try f.reply("chat.attachment.create", .{ .attachment_id = "abc", .max_chunk_bytes = 4 });
     try eql("YWJjZA==", p.s(try f.params("chat.attachment.append"), "data"));
     try f.reply("chat.attachment.append", .{ .received_bytes = 4 });
@@ -486,8 +484,6 @@ test "phone-sized image survives draft persistence restore and chunk upload" {
     const t = restored.host.state.chat.threads[0];
     try eql(f.host.state.chat.threads[0].saved.inputs[0].bytes_base64, t.saved.inputs[0].bytes_base64);
     _ = try restored.intent("send", .{ .draft_revision = try std.fmt.allocPrint(restored.a(), "{d}", .{t.saved.revision}) });
-    try restored.reply("daemon.client.register", .{ .client_id = "fixture-client" });
-    try restored.reply("chat.thread.upsert", .{ .store_revision = 100 });
     try restored.reply("chat.attachment.create", .{ .attachment_id = "large", .max_chunk_bytes = 48 * 1024 });
     var received: usize = 0;
     while (received < image.len) {
@@ -531,8 +527,6 @@ test "photos too large for the draft record stay in memory and upload" {
     try expect(both.saved.inputs.len == 2);
     try eql(both.saved.inputs[0].bytes_base64, both.saved.inputs[1].bytes_base64);
     _ = try f.intent("send", .{ .draft_revision = try std.fmt.allocPrint(f.a(), "{d}", .{both.saved.revision}) });
-    try f.reply("daemon.client.register", .{ .client_id = "fixture-client" });
-    try f.reply("chat.thread.upsert", .{ .store_revision = 100 });
     try f.reply("chat.attachment.create", .{ .attachment_id = "first", .max_chunk_bytes = 256 * 1024 });
     var received: usize = 0;
     while (received < image.len) {
@@ -561,8 +555,6 @@ test "files that are not images attach only on a host that stages them, and uplo
     try expect(f.host.state.chat.threads[0].saved.inputs.len == 1);
     const revision = p.s(p.get(p.get(try f.query("composer"), "data"), "draft"), "revision");
     _ = try f.intent("send", .{ .draft_revision = revision });
-    try f.reply("daemon.client.register", .{ .client_id = "fixture-client" });
-    try f.reply("chat.thread.upsert", .{ .store_revision = 100 });
     const create = try f.params("chat.attachment.create");
     try eql("application/pdf", p.s(create, "mime"));
     try eql("notes.pdf", p.s(create, "name"));
@@ -821,8 +813,6 @@ test "turns without repository metadata route through the workspace manifest so 
     _ = try f.storage(null, false);
     const revision = p.s(p.get(p.get(try f.query("composer"), "data"), "draft"), "revision");
     _ = try f.intent("send", .{ .draft_revision = revision });
-    try f.reply("daemon.client.register", .{ .client_id = "fixture-client" });
-    try f.reply("chat.thread.upsert", .{ .store_revision = 100 });
     try f.reply("chat.attachment.create", .{ .attachment_id = "abc", .max_chunk_bytes = 16 });
     try f.reply("chat.attachment.append", .{ .received_bytes = 3 });
     try f.reply("chat.attachment.commit", .{ .attachment_id = "abc" });
@@ -2128,8 +2118,6 @@ test "send again is single-flight with a fresh follow-up id and steer id and sen
     _ = try f.intent("followup_send_again", .{ .followup_id = original.id });
     _ = try f.intent("followup_send_again", .{ .followup_id = sending.id });
     while (f.host.state.chat.threads[0].storage_id != null) _ = try f.storage(null, false);
-    try f.reply("daemon.client.register", .{ .client_id = "fixture-client" });
-    try f.reply("chat.thread.upsert", .{ .store_revision = 100 });
     try expect(countRpc(&f, "chat.turn.start") == 1);
     try expect(countRpc(&f, "chat.turn.steer") == 0);
     const start = try f.params("chat.turn.start");
@@ -2353,8 +2341,6 @@ test "chat send carries reply_to, shows it on the optimistic row and clears it o
     try eql("the passage", row.reply_to.?.quote);
     try eql("m-assistant", row.reply_to.?.message_id);
     try eql(ws, row.reply_to.?.workspace_id);
-    try f.reply("daemon.client.register", .{ .client_id = "fixture-client" });
-    try f.reply("chat.thread.upsert", .{ .store_revision = 100 });
     const start = try f.params("chat.turn.start");
     try eql("agreed", p.s(start, "prompt"));
     const reply_to = p.get(start, "reply_to");
@@ -2379,8 +2365,6 @@ test "chat send without a reply is unchanged and a failed reply send keeps it" {
     try f.draft("plain");
     _ = try f.intent("send", .{ .draft_revision = try draftRevision(&f) });
     try expect(f.host.state.chat.threads[0].overlay[0].reply_to == null);
-    try f.reply("daemon.client.register", .{ .client_id = "fixture-client" });
-    try f.reply("chat.thread.upsert", .{ .store_revision = 100 });
     const plain = try f.params("chat.turn.start");
     try expect(plain.object.get("reply_to") == null);
     try f.reply("chat.turn.start", .{ .turn_id = p.s(plain, "turn_id") });
@@ -2392,8 +2376,6 @@ test "chat send without a reply is unchanged and a failed reply send keeps it" {
     _ = try g.intent("composer_reply", .{ .message_id = "m-assistant", .quote = "the passage", .author = "Claude" });
     _ = try g.storage(null, false);
     _ = try g.intent("send", .{ .draft_revision = try draftRevision(&g) });
-    try g.reply("daemon.client.register", .{ .client_id = "fixture-client" });
-    try g.reply("chat.thread.upsert", .{ .store_revision = 100 });
     _ = try g.response("chat.turn.start", .null, .{ .code = "invalid_params", .message = "refused" });
     const t = g.host.state.chat.threads[0];
     try expect(t.send == null);
@@ -2539,4 +2521,73 @@ test "focus while offline and cancelled/retryable initial page recover automatic
     _ = try g.find("chat.message.list");
     try g.recorded("chat.message.list", @embedFile("fixtures/chat/page-0.json"));
     try expect(p.rows(p.get(p.get(try g.query("thread"), "data"), "rows")).len > 0);
+}
+
+test "fast send skips register and upsert on committed unchanged thread and upserts on settings change" {
+    // 1) Committed thread with unchanged settings goes straight to chat.turn.start (1 RTT).
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    try f.draft("fast reply");
+    _ = try f.intent("send", .{ .draft_revision = try draftRevision(&f) });
+    try expect(countRpc(&f, "daemon.client.register") == 0);
+    try expect(countRpc(&f, "chat.thread.upsert") == 0);
+    const start = try f.params("chat.turn.start");
+    try eql("fast reply", p.s(start, "prompt"));
+    try f.reply("chat.turn.start", .{ .turn_id = p.s(start, "turn_id") });
+    _ = try f.find("chat.turn.tail");
+
+    // 2) An uncommitted draft thread or changed thread settings still persists via register + upsert first.
+    var g = try Fixture.init();
+    defer g.deinit();
+    try g.open();
+    @constCast(&g.host.state.chat.threads[0]).metadata.committed = false;
+    try g.draft("new thread reply");
+    _ = try g.intent("send", .{ .draft_revision = try draftRevision(&g) });
+    try g.reply("daemon.client.register", .{ .client_id = "fixture-client" });
+    const upsert = try g.params("chat.thread.upsert");
+    try expect(p.yes(p.get(p.get(upsert, "thread"), "committed")));
+    try g.reply("chat.thread.upsert", .{ .store_revision = 101 });
+    const start2 = try g.params("chat.turn.start");
+    try eql("new thread reply", p.s(start2, "prompt"));
+}
+
+test "idle wall_time_ms ticks do not re-emit thread scopes and repeat focus reuses cached dynamic models" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    // Switch to a model-discovery provider ("claude") and populate dynamic_models once.
+    @constCast(&f.host.state.chat.threads[0]).saved.selection.provider = "claude";
+    _ = try f.intent("focus", .{ .terminal_id = @as(?[]const u8, null) });
+    try f.recorded("chat.message.list", @embedFile("fixtures/chat/page-0.json"));
+    try f.reply("provider.models.list", .{ .models = .{.{ .id = "claude-sonnet-4-6", .label = "Claude Sonnet 4.6" }} });
+    try expect(f.host.state.chat.threads[0].dynamic_models != .null);
+    const models_before = countRpc(&f, "provider.models.list");
+
+    // Repeat focus (switching back to the same companion/chat) must reuse cached dynamic_models.
+    _ = try f.intent("focus", .{ .terminal_id = @as(?[]const u8, null) });
+    try f.recorded("chat.message.list", @embedFile("fixtures/chat/page-0.json"));
+    try expect(countRpc(&f, "provider.models.list") == models_before);
+
+    // Idle wall_time_ms advance on a focused thread must NOT re-announce thread/composer scopes.
+    f.now += 250;
+    const batch = try f.event("foreground", .{});
+    var saw_thread_scope = false;
+    for (p.rows(p.get(batch, "effects"))) |ef| {
+        if (h.eq(p.s(ef, "type"), "state_changed")) {
+            for (p.rows(p.get(ef, "scopes"))) |sc| {
+                if (std.mem.startsWith(u8, sc.string, "thread:")) saw_thread_scope = true;
+            }
+        }
+    }
+    try expect(!saw_thread_scope);
+
+    // Cold sync (no snapshot yet) reports "loading", while a background refresh on an
+    // already-synced host keeps sync_state == "ready" so focus never stalls.
+    f.host.state.sync.loading = true;
+    const cold_hosts = try h.parseLimit(f.a(), try f.host.query("hosts", f.a()), h.MAX_HTTP_INPUT);
+    try eql("loading", p.s(p.rows(p.get(p.get(cold_hosts, "data"), "items"))[0], "sync_state"));
+    f.host.state.sync.snapshot = .{ .object = .empty };
+    const warm_hosts = try h.parseLimit(f.a(), try f.host.query("hosts", f.a()), h.MAX_HTTP_INPUT);
+    try eql("ready", p.s(p.rows(p.get(p.get(warm_hosts, "data"), "items"))[0], "sync_state"));
 }

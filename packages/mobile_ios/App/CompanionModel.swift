@@ -381,15 +381,25 @@ final class CompanionModel {
         return error
     }
 
+    @ObservationIgnored private var selectingID: String?
+
     func select(_ id: String) async {
         resetIfHostChanged()
-        guard id != active?.id else { return }
+        guard id != active?.id, selectingID != id else { return }
+        guard let host = browse.hostID, let rpc = rpc(host) else { return }
+        selectingID = id
+        defer { if selectingID == id { selectingID = nil } }
         crewLinks = []
-        if let error = await mutate({ client in
-            let reply = try await client.setActive(id)
+        // Adopt the new active_id directly from `companion.set_active` without blocking on a
+        // serial `refresh()` round-trip; the core already tracks live roster updates.
+        do {
+            let reply = try await CompanionClient(rpc: rpc).setActive(id)
+            guard browse.hostID == host else { return }
             adopt(revision: reply.revision) { $0.active_id = reply.activeID }
-        }) { notice = error }
-        await refresh()
+            notice = nil
+        } catch {
+            notice = companionErrorText(error)
+        }
     }
 
     /// Triggers a non-blocking `companion_refresh` intent on any connected host's core
@@ -448,11 +458,15 @@ final class CompanionModel {
         _ = await perform(.crewIndexRefresh, [:])
     }
 
-    /// Reads one companion's Activity, Memory and Needs-you panels.
-    func loadPanels(_ id: String) async {
-        async let activity = perform(.activityRefresh, ["id": .string(id)])
-        async let memory = perform(.memoryRefresh, ["id": .string(id)])
-        async let needs = perform(.needsYouRefresh, ["id": .string(id)])
+    /// Reads one companion's Activity, Memory and Needs-you panels, skipping any already loaded
+    /// for `id` (the core keeps loaded panels live on `companions` changes).
+    func loadPanels(_ id: String, force: Bool = false) async {
+        let needActivity = force || activityView?.companion_id != id || activityView?.loaded != true
+        let needMemory = force || memoryView?.companion_id != id || memoryView?.loaded != true
+        let needNeeds = force || needsYouView?.companion_id != id || needsYouView?.loaded != true
+        async let activity: String? = needActivity ? perform(.activityRefresh, ["id": .string(id)]) : nil
+        async let memory: String? = needMemory ? perform(.memoryRefresh, ["id": .string(id)]) : nil
+        async let needs: String? = needNeeds ? perform(.needsYouRefresh, ["id": .string(id)]) : nil
         _ = await (activity, memory, needs)
     }
 

@@ -429,6 +429,7 @@ internal fun CompanionScreen(
     hostRevoked: Boolean = false,
     hostMissing: Boolean = false,
     showHostLabel: Boolean = false,
+    fallbackEntry: CompanionEntry? = null,
 ) {
     val state by companion.state.collectAsState()
     val index by companion.crewIndex.collectAsState()
@@ -441,14 +442,17 @@ internal fun CompanionScreen(
     val liveSupported = live?.voice?.collectAsState()?.value?.supported != false
     val cards by companion.needsYouCards.collectAsState()
     val hostMatches = hostId.isEmpty() || (state.hostId == hostId && browse.hostId == hostId)
-    val entry = if (hostMatches && !hostRevoked && !hostMissing) state.companions?.firstOrNull { it.id == id } else null
+    val entry = if (!hostRevoked && !hostMissing) {
+        (if (hostMatches) state.companions?.firstOrNull { it.id == id } else null) ?: fallbackEntry
+    } else null
     LaunchedEffect(hostId, id, entry != null, hostMatches) {
         if (!hostMatches || entry == null) return@LaunchedEffect
         if (state.active?.id != id) companion.switchTo(id)
-        companion.refreshCrewIndex()
-        companion.refreshNeedsYou(id)
+        if (index?.loaded != true) companion.refreshCrewIndex()
+        if (cards?.companion_id != id || cards?.loaded != true) companion.refreshNeedsYou(id)
         // `chat_opened` times place the crew pills in the conversation.
-        companion.refreshActivity(id)
+        val act = companion.activity.value
+        if (act?.companion_id != id || act.loaded != true) companion.refreshActivity(id)
     }
     val host = browse.host
     val online = hostMatches && host?.phase == "ready" && browse.networkAvailable
@@ -477,7 +481,7 @@ internal fun CompanionScreen(
         }
         return
     }
-    if (!hostMatches || entry == null) {
+    if (entry == null) {
         Column(Modifier.fillMaxSize().then(headerTop).padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 LocalSidebarToggle.current?.let { SidebarToggleButton(it) }
@@ -514,9 +518,10 @@ internal fun CompanionScreen(
     val commitmentsView by companion.commitments.collectAsState()
     val noRules = rulesHidden(rulesView?.takeIf { it.companion_id == id }, commitmentsView?.takeIf { it.companion_id == id })
     val tabs = CompanionTab.entries.filter { it != CompanionTab.Rules || !noRules }
-    LaunchedEffect(id) {
-        companion.loadRules(id)
-        companion.loadCommitments(id)
+    LaunchedEffect(id, hostMatches) {
+        if (!hostMatches) return@LaunchedEffect
+        if (rulesView?.companion_id != id) companion.loadRules(id)
+        if (commitmentsView?.companion_id != id) companion.loadCommitments(id)
     }
     if (tab !in tabs) tab = CompanionTab.Chat
     var menu by remember { mutableStateOf(false) }
@@ -611,7 +616,7 @@ internal fun CompanionScreen(
                     // The call bar's companion, dots or captions open Live's full view in place of the conversation.
                     if (live != null && isActive && liveUi?.active == true && liveExpanded) {
                         LivePanel(live, entry.name.ifBlank { "your companion" }, onCollapse = { onLiveExpanded(false) })
-                    } else if (transcript != null && isActive) {
+                    } else if (transcript != null) {
                         val known = remember(workspaces) { workspaces.flatMap { it.threads } }
                         // Inside a companion's own chat `@` offers files, not companions.
                         CompositionLocalProvider(LocalCompanionMentions provides emptyList(), LocalCompanionAsk provides null) {

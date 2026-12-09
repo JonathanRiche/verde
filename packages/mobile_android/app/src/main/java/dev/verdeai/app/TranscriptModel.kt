@@ -189,12 +189,17 @@ internal class TranscriptModel(
         var lastReady = false
         var lastSyncReady = false
         var lastCatalogHasThread = false
-        val hasCatalogThread = host.views.map { views ->
-            val wsView = views["workspaces"]?.let {
-                try { CoreJson.decodeFromJsonElement<WorkspacesQuery>(it).data } catch (_: Exception) { null }
+        val hasCatalogThread = host.views
+            .map { it["workspaces"] }
+            .distinctUntilChanged()
+            .map { raw ->
+                val wsView = raw?.let {
+                    try { CoreJson.decodeFromJsonElement<WorkspacesQuery>(it).data } catch (_: Exception) { null }
+                }
+                wsView?.items?.any { ws -> ws.workspace_id == workspaceId && ws.threads.any { it.thread_id == threadId } } == true
             }
-            wsView?.items?.any { ws -> ws.workspace_id == workspaceId && ws.threads.any { it.thread_id == threadId } } == true
-        }.distinctUntilChanged()
+            .flowOn(Dispatchers.Default)
+            .distinctUntilChanged()
         combine(
             visible,
             host.hosts,

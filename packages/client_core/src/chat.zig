@@ -412,6 +412,26 @@ fn metadata(t: *const Thread) store.Thread {
     out.fast_mode = t.saved.selection.speed;
     return out;
 }
+fn optEq(a_opt: ?[]const u8, b_opt: ?[]const u8) bool {
+    if (a_opt == null and b_opt == null) return true;
+    if (a_opt == null or b_opt == null) return false;
+    return eq(a_opt.?, b_opt.?);
+}
+/// Skip the extra `daemon.client.register` + `chat.thread.upsert` RTTs when the
+/// thread is already committed on the host with unchanged settings and no host draft:
+/// `chat.turn.start` already carries and persists the thread's full metadata.
+fn needsUpsert(t: *const Thread, settings: store.Thread) bool {
+    if (!t.metadata.committed) return true;
+    if (t.metadata.draft.len > 0) return true;
+    if (!eq(t.metadata.provider, settings.provider)) return true;
+    if (!eq(t.metadata.title, settings.title)) return true;
+    if (!optEq(t.metadata.model_ref, settings.model_ref)) return true;
+    if (!optEq(t.metadata.reasoning_effort, settings.reasoning_effort)) return true;
+    if (!optEq(t.metadata.reasoning_variant, settings.reasoning_variant)) return true;
+    if (!optEq(t.metadata.access_mode, settings.access_mode)) return true;
+    if (!optEq(t.metadata.fast_mode, settings.fast_mode)) return true;
+    return false;
+}
 fn upsert(tx: *h.Transaction, i: usize) E!void {
     const t = &tx.state.chat.threads[i];
     const send = t.send orelse return;
@@ -430,7 +450,7 @@ fn beginSend(tx: *h.Transaction, i: usize, intent_id: []const u8, followup: bool
     t.send_intent = intent_id;
     t.overlay = &.{};
     try add(m.Row, a, &t.overlay, .{ .id = message_id, .role = "user", .body = t.send.?.text, .delivery = "optimistic", .created_at_ms = tx.state.wall_time_ms, .attachments = try attachments(a, t.send.?.inputs), .reply_to = if (t.send.?.reply) |reply| replyRow(t, reply) else null });
-    try upsert(tx, i);
+    if (needsUpsert(t, t.send.?.settings)) try upsert(tx, i) else try uploadNext(tx, i);
 }
 /// Largest attached file. Its base64 has to fit one `draft_set` event (`h.MAX_HTTP_INPUT`).
 pub const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
@@ -820,7 +840,7 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
         } else {
             try page(tx, i, false, id);
         }
-        if (scope(tx, "runtime:read") and c.supportsModelDiscovery(t.saved.selection.provider orelse t.metadata.provider) and !exists(tx, i, .model_list)) try call(tx, i, .model_list, "provider.models.list", .{ .provider = t.saved.selection.provider orelse t.metadata.provider, .project_path = t.cwd }, false, "");
+        if (t.dynamic_models == .null and scope(tx, "runtime:read") and c.supportsModelDiscovery(t.saved.selection.provider orelse t.metadata.provider) and !exists(tx, i, .model_list)) try call(tx, i, .model_list, "provider.models.list", .{ .provider = t.saved.selection.provider orelse t.metadata.provider, .project_path = t.cwd }, false, "");
         return true;
     }
     if (eq(tag, "thread_load_older")) {
@@ -2300,8 +2320,8 @@ pub fn scopes(tx: *h.Transaction, before: *const h.State, host_changed: bool) E!
             break;
         };
         const receipt_changed = if (t.send_intent) |id| !equal(?h.Operation, sendReceipt(before, id), sendReceipt(after, id)) else false;
-        if (!context_changed and previous != null and equal(Thread, previous.?, t) and !receipt_changed and
-            !(t.focused and before.wall_time_ms != after.wall_time_ms)) continue;
+        const wall_elapsed_changed = t.focused and active(&t) and @divFloor(before.wall_time_ms, 1000) != @divFloor(after.wall_time_ms, 1000);
+        if (!context_changed and previous != null and equal(Thread, previous.?, t) and !receipt_changed and !wall_elapsed_changed) continue;
         try add([]const u8, tx.allocator(), &out, try selectorFor(tx.allocator(), "thread", t.workspace_id, t.id));
         try add([]const u8, tx.allocator(), &out, try selectorFor(tx.allocator(), "composer", t.workspace_id, t.id));
     }

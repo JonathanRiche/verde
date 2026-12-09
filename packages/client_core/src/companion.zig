@@ -236,6 +236,9 @@ pub const State = struct {
     crew_intent: []const u8 = "",
     /// A `companions` change arrived: re-read a loaded crew too.
     crew_dirty: bool = false,
+    /// Deadline until which one `companions` journal bounce from our own
+    /// `companion_set_active` skips invalidating panels/rules/crew.
+    set_active_echo_until_ms: i64 = 0,
     brain_id: ?u64 = null,
     /// The switch's companion and target provider, to notice when it has taken effect.
     brain_companion: []const u8 = "",
@@ -466,8 +469,14 @@ pub fn pump(tx: *h.Transaction) E!void {
 /// Live sync: the daemon published the `companions` topic (any device's
 /// mutation). Called by the sync feed; the next pump re-reads a loaded list.
 pub fn topicChanged(tx: *h.Transaction) void {
-    tx.state.companion.dirty = true;
-    tx.state.companion.crew_dirty = true;
+    const s = &tx.state.companion;
+    const now = tx.state.now_ms orelse 0;
+    if (s.set_active_echo_until_ms > 0 and now <= s.set_active_echo_until_ms) {
+        s.set_active_echo_until_ms = 0;
+        return;
+    }
+    s.dirty = true;
+    s.crew_dirty = true;
     panels.topicChanged(tx);
     rules.topicChanged(tx);
     changes.topicChanged(tx);
@@ -646,6 +655,7 @@ fn mutated(tx: *h.Transaction, op: Op, result: rpc.Result) E!void {
     } else if (eq(op.kind, "companion_set_active")) {
         const active = p.get(v, "active_id");
         s.view.active_id = if (active == .string) active.string else op.companion_id;
+        s.set_active_echo_until_ms = (tx.state.now_ms orelse 0) + 5_000;
     } else if (try parseCompanion(a, p.get(v, "companion"), "")) |c| {
         try upsertRow(tx, c);
         if (c.lead) try clearOtherLeads(tx, c.id);

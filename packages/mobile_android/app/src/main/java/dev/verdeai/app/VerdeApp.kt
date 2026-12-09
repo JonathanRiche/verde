@@ -264,14 +264,20 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
     // by the bubble's hold-to-talk and the sheet.
     val voiceContext = bubbleContext.applicationContext
     val voice: CompanionVoice = viewModel(key = "companion-voice", factory = viewModelFactory { initializer { CompanionVoice(voiceContext) } })
-    val transcriptCompanion = if (onCompanionScreen && routeCompanionId != null && (routeCompanionHost == null || routeCompanionHost == browseState.hostId) && companionState.hostId == browseState.hostId) {
-        companionState.companions?.firstOrNull { it.id == routeCompanionId } ?: companionActive
+    val targetCompanionHost = if (onCompanionScreen) (routeCompanionHost ?: browseState.hostId) else browseState.hostId
+    val transcriptCompanion = if (onCompanionScreen && routeCompanionId != null) {
+        (if (companionState.hostId == targetCompanionHost) companionState.companions?.firstOrNull { it.id == routeCompanionId } else null)
+            ?: targetCompanionHost?.let { unifiedRoster.find(it, routeCompanionId)?.entry }
+            ?: companionActive
     } else companionActive
     val companionTranscript: TranscriptModel? = transcriptCompanion?.takeIf {
-        companionState.available && companionState.hostId == browseState.hostId && it.workspace_id.isNotEmpty() && it.thread_id.isNotEmpty()
+        val hostReady = (companionState.available && companionState.hostId == targetCompanionHost) ||
+            (targetCompanionHost != null && unifiedRoster.find(targetCompanionHost, it.id) != null)
+        hostReady && targetCompanionHost != null && it.workspace_id.isNotEmpty() && it.thread_id.isNotEmpty()
     }?.let { a ->
-        viewModel<TranscriptModel>(key = "companion:${browseState.hostId}:${a.workspace_id}:${a.thread_id}",
-            factory = viewModelFactory { initializer { TranscriptModel(hosts, browse.state, a.workspace_id, a.thread_id, targetHostId = browseState.hostId) } })
+        val thHost = targetCompanionHost!!
+        viewModel<TranscriptModel>(key = "companion:$thHost:${a.workspace_id}:${a.thread_id}",
+            factory = viewModelFactory { initializer { TranscriptModel(hosts, browse.state, a.workspace_id, a.thread_id, targetHostId = thHost) } })
     }
     // Flush any unsent draft immediately when switching companions or hosts so each home stays isolated.
     DisposableEffect(companionTranscript) {
@@ -555,6 +561,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             hostRevoked = hostRevoked,
             hostMissing = hostMissing,
             showHostLabel = pairedDevices(devices.devices).size > 1,
+            fallbackEntry = unifiedRoster.find(targetHost, id)?.entry,
         )
     }
     val workspaceNames = remember(browseState.workspaces?.items) { workspaceLabels(browseState.workspaces?.items.orEmpty()) }

@@ -465,8 +465,7 @@ struct CompanionMainScreen: View {
     var body: some View {
         Group {
             if let row {
-                if model.active?.id == row.id { content(row) }
-                else { VStack { Spacer(); ProgressView("Opening \(row.name)…"); Spacer() }.frame(maxWidth: .infinity) }
+                content(row)
             } else {
                 Text("This companion was removed.").foregroundStyle(VerdeTheme.muted).frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -496,9 +495,10 @@ struct CompanionMainScreen: View {
             }
         }
         .task(id: companionID) {
-            if model.active?.id != companionID { await model.select(companionID) }
-            await model.loadCrewIndex()
-            await model.loadPanels(companionID)
+            async let activate: Void = { if model.active?.id != companionID { await model.select(companionID) } }()
+            async let crew: Void = model.loadCrewIndex()
+            async let panels: Void = model.loadPanels(companionID)
+            _ = await (activate, crew, panels)
         }
         .accessibleSheet(isPresented: $scopeSheet) { if let row { CompanionScopeSheet(model: model, row: row) } }
         .accessibleSheet(isPresented: $brainSheet) { CompanionBrainSheet(model: model, browse: browse) }

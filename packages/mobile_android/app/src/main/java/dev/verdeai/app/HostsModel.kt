@@ -189,36 +189,41 @@ internal class HostsModel(private val store: SecureStore,
     fun select(id: String, onSelected: () -> Unit = {}) {
         if (state.value.loading || closed) return
         if (catalog.hosts.none { it.id == id }) return
-        if (selecting) {
-            // Latest selection wins so rapid A -> B -> A switches are never dropped.
-            pendingSelection = id to onSelected
-            return
-        }
-        if (state.value.busy) return
         if (catalog.active == id && state.value.active == id && state.value.pairing == null) {
             onSelected()
             return
         }
+        // Apply the in-memory host switch and navigate immediately; persist the catalog in order
+        // off the UI path so encrypted disk writes never stall cross-host switching. If persisting
+        // fails (e.g. locked keystore), roll active back to the last persisted host.
+        val previousActive = catalog.active
+        val nextCatalog = catalog.copy(active = id)
+        catalog = nextCatalog
+        mutableState.update { it.copy(active = id, pairing = null, busy = true, error = null) }
+        onSelected()
+        if (selecting) {
+            // Latest selection wins so rapid A -> B -> A switches persist the final host.
+            pendingSelection = id to {}
+            return
+        }
         selecting = true
-        mutableState.update { it.copy(busy = true, error = null) }
         scope.launch {
-            var next: Pair<String, () -> Unit>? = id to onSelected
+            var lastSavedActive = previousActive
+            var next: Pair<String, () -> Unit>? = id to {}
             try {
                 while (next != null) {
-                    val (targetId, callback) = next
+                    val (targetId, _) = next
                     if (catalog.hosts.any { it.id == targetId }) {
-                        if (catalog.active != targetId) persist(catalog.copy(active = targetId))
-                        if (pendingSelection == null) {
-                            mutableState.update { it.copy(active = targetId, pairing = null) }
-                            callback()
-                        }
+                        store.put(CATALOG_KEY, CoreJson.encodeToString(catalog.copy(active = targetId)))
+                        lastSavedActive = targetId
                     }
                     next = pendingSelection
                     pendingSelection = null
                 }
             } catch (_: Exception) {
                 pendingSelection = null
-                mutableState.update { it.copy(error = "Could not save hosts. Unlock your phone and retry.") }
+                catalog = catalog.copy(active = lastSavedActive)
+                mutableState.update { it.copy(active = lastSavedActive, error = "Could not save hosts. Unlock your phone and retry.") }
             } finally {
                 selecting = false
                 mutableState.update { it.copy(busy = false) }

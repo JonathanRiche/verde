@@ -34,9 +34,28 @@ pub const Manager = struct {
     mutex: std.Io.Mutex = .init,
     entries: [auth.MAX_ACCESS_TOKENS]Entry = @splat(.{}),
 
+    pub const VerifiedPolicy = struct {
+        max_access_mode: ?access.AccessMode = null,
+    };
+
     /// Re-read the durable device policy for every execution request. Tokens
     /// carry scopes, never a cached cap that could outlive a policy change.
     pub fn forward(self: *Manager, allocator: std.mem.Allocator, io: std.Io, claims: auth.PairClaims, raw: []const u8, daemon: anytype) ![]u8 {
+        return self.forwardWithPolicy(allocator, io, claims, raw, daemon, null);
+    }
+
+    /// Forward an already-authorized paired RPC. When `verified` carries the
+    /// policy just returned by `daemon.device.authorize` on this request, reuse
+    /// it instead of executing a duplicate daemon IPC round-trip.
+    pub fn forwardWithPolicy(
+        self: *Manager,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        claims: auth.PairClaims,
+        raw: []const u8,
+        daemon: anytype,
+        verified: ?VerifiedPolicy,
+    ) ![]u8 {
         var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{ .allocate = .alloc_always });
         defer parsed.deinit();
         const root = &parsed.value.object;
@@ -48,31 +67,34 @@ pub const Manager = struct {
             protocol.parseRequestTarget(value) catch return self.forwardUnchecked(allocator, io, claims, raw, daemon)
         else
             null;
-        const required = access.requiredScopeMaskForRpc(method).?;
-        const scopes = try access.scopeNamesAlloc(allocator, required);
-        defer allocator.free(scopes);
-        const query = try std.json.Stringify.valueAlloc(allocator, .{
-            .id = root.get("id") orelse .null,
-            .target = target,
-            .method = access.METHOD_DAEMON_DEVICE_AUTHORIZE,
-            .params = access.DeviceAuthorizeRequest{
-                .access_protocol_version = access.ACCESS_PROTOCOL_VERSION,
-                .device_id = &claims.device_id,
-                .required_scopes = scopes,
-            },
-        }, .{ .emit_null_optional_fields = false });
-        defer allocator.free(query);
-        const authorized = try daemon.callRaw(query);
-        defer allocator.free(authorized.json);
-        var response = try std.json.parseFromSlice(std.json.Value, allocator, authorized.json, .{});
-        defer response.deinit();
-        const result = response.value.object.get("result") orelse return allocator.dupe(u8, authorized.json);
-        var policy = try std.json.parseFromValue(access.DeviceAuthorizationResult, allocator, result, .{});
-        defer policy.deinit();
-        if (policy.value.access_protocol_version != access.ACCESS_PROTOCOL_VERSION or
-            !std.mem.eql(u8, policy.value.device_id, &claims.device_id) or
-            try access.scopeMask(policy.value.scopes) != required) return error.InvalidDevicePolicy;
-        if (policy.value.max_access_mode != .supervised)
+        const max_access_mode: ?access.AccessMode = if (verified) |v| v.max_access_mode else blk: {
+            const required = access.requiredScopeMaskForRpc(method).?;
+            const scopes = try access.scopeNamesAlloc(allocator, required);
+            defer allocator.free(scopes);
+            const query = try std.json.Stringify.valueAlloc(allocator, .{
+                .id = root.get("id") orelse .null,
+                .target = target,
+                .method = access.METHOD_DAEMON_DEVICE_AUTHORIZE,
+                .params = access.DeviceAuthorizeRequest{
+                    .access_protocol_version = access.ACCESS_PROTOCOL_VERSION,
+                    .device_id = &claims.device_id,
+                    .required_scopes = scopes,
+                },
+            }, .{ .emit_null_optional_fields = false });
+            defer allocator.free(query);
+            const authorized = try daemon.callRaw(query);
+            defer allocator.free(authorized.json);
+            var response = try std.json.parseFromSlice(std.json.Value, allocator, authorized.json, .{});
+            defer response.deinit();
+            const result = response.value.object.get("result") orelse return allocator.dupe(u8, authorized.json);
+            var policy = try std.json.parseFromValue(access.DeviceAuthorizationResult, allocator, result, .{});
+            defer policy.deinit();
+            if (policy.value.access_protocol_version != access.ACCESS_PROTOCOL_VERSION or
+                !std.mem.eql(u8, policy.value.device_id, &claims.device_id) or
+                try access.scopeMask(policy.value.scopes) != required) return error.InvalidDevicePolicy;
+            break :blk policy.value.max_access_mode;
+        };
+        if (max_access_mode != .supervised)
             return self.forwardUnchecked(allocator, io, claims, raw, daemon);
         const params = root.getPtr("params") orelse return self.forwardUnchecked(allocator, io, claims, raw, daemon);
         if (params.* != .object) return self.forwardUnchecked(allocator, io, claims, raw, daemon);

@@ -846,7 +846,7 @@ fn hostItem(a: A, s: *const State) ApiError![]u8 {
         .phase = if (s.auth.proposal != null or s.auth.blocked or s.auth.retry != null) s.auth.phase else if (s.rpc.bearer != null) @tagName(s.rpc.phase) else s.auth.phase,
         .lifecycle = if (link.holding(s)) "background" else @tagName(s.lifecycle),
         .auth_state = s.auth_state,
-        .sync_state = if (s.sync.loading) "loading" else if (s.stale) "stale" else if (s.sync.snapshot != .null) "ready" else "empty",
+        .sync_state = if (s.sync.loading and s.sync.snapshot == .null) "loading" else if (s.stale) "stale" else if (s.sync.snapshot != .null) "ready" else "empty",
         .capabilities = s.rpc.runtime_capabilities,
         .scopes = if (s.auth.credential) |c| c.scopes else &.{},
         .retry_at_ms = s.auth.retry_at_ms,

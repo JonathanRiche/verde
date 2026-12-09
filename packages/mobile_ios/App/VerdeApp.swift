@@ -233,12 +233,13 @@ struct RootView: View {
                                               hideList: column ? { sidebarCollapsed = true } : nil))
     }
 
-    /// Re-reads companion rosters across every paired host whenever any host connects or reconnects.
+    /// Re-reads companion rosters across every paired host whenever any host connects or reconnects
+    /// (excluding `browse.hostID` so switching active hosts never triggers a multi-host refresh storm).
     private var allHostsCompanionKey: String {
         let parts = hosts.rows.map { row in
             "\(row.saved.id):\(row.view?.phase ?? ""):\(row.view?.auth_state ?? ""):\(row.view?.instance_id ?? "")"
         }
-        return (browse.hostID ?? "") + "|" + parts.joined(separator: ",")
+        return parts.joined(separator: ",")
     }
 
     /// Per-host inputs for unified companion roster and sidebar retention.
@@ -362,7 +363,6 @@ struct RootView: View {
             companionSurface.retainedSidebarCompanion = RetainedSidebarCompanion(hostID: found.hostID, companionID: found.row.id, entry: found)
         }
         if hosts.active != hostID { _ = hosts.select(hostID) }
-        Task { await companion.select(companionID) }
         if fromList {
             navigation.openCompanionTarget(host: hostID, companionID: companionID)
         } else {

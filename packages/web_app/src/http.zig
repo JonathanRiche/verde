@@ -1787,6 +1787,7 @@ fn handleRpc(
         try respondJson(request, .not_implemented, unsupported);
         return;
     }
+    var verified_policy: ?@import("paired_clients.zig").Manager.VerifiedPolicy = null;
     if (auth_context == .pair) {
         // Feed controls only exist on the WebSocket that owns the feed.
         const policy: PairedRpcPolicy = if (websocketOnlyRpcMethod(parsed.request.method))
@@ -1810,7 +1811,8 @@ fn handleRpc(
                 return;
             },
             .authorize => |required_mask| {
-                if (!try authorizeApiContext(allocator, daemon, auth, auth_context, required_mask, request)) return;
+                const verified = try authorizeApiContextPolicy(allocator, daemon, auth, auth_context, required_mask, request) orelse return;
+                verified_policy = verified;
             },
         }
     }
@@ -1827,7 +1829,7 @@ fn handleRpc(
     }
 
     const result = (if (auth_context == .pair)
-        callPairedRpc(allocator, daemon, auth, auth_context.pair, trimmed)
+        callPairedRpcWithPolicy(allocator, daemon, auth, auth_context.pair, trimmed, verified_policy)
     else
         daemon.callRaw(trimmed)) catch |err| {
         if (err == error.Canceled) return error.Canceled;
@@ -2563,7 +2565,18 @@ fn pairedRpcPolicy(method: []const u8, scope_mask: u16) PairedRpcPolicy {
 }
 
 fn callPairedRpc(allocator: std.mem.Allocator, daemon: *daemon_mod.Daemon, auth: *auth_mod.Service, claims: auth_mod.PairClaims, raw: []const u8) !daemon_mod.CallResult {
-    return .{ .json = try auth.paired_clients.forward(allocator, daemon.io, claims, raw, daemon) };
+    return callPairedRpcWithPolicy(allocator, daemon, auth, claims, raw, null);
+}
+
+fn callPairedRpcWithPolicy(
+    allocator: std.mem.Allocator,
+    daemon: *daemon_mod.Daemon,
+    auth: *auth_mod.Service,
+    claims: auth_mod.PairClaims,
+    raw: []const u8,
+    verified: ?@import("paired_clients.zig").Manager.VerifiedPolicy,
+) !daemon_mod.CallResult {
+    return .{ .json = try auth.paired_clients.forwardWithPolicy(allocator, daemon.io, claims, raw, daemon, verified) };
 }
 
 /// Clear access tokens and tickets immediately after a successful revoke.
@@ -2596,16 +2609,29 @@ fn authorizeApiContext(
     required_mask: u16,
     request: *std.http.Server.Request,
 ) !bool {
+    return (try authorizeApiContextPolicy(allocator, daemon, auth, context, required_mask, request)) != null;
+}
+
+fn authorizeApiContextPolicy(
+    allocator: std.mem.Allocator,
+    daemon: *daemon_mod.Daemon,
+    auth: *auth_mod.Service,
+    context: AuthContext,
+    required_mask: u16,
+    request: *std.http.Server.Request,
+) !?@import("paired_clients.zig").Manager.VerifiedPolicy {
     switch (context) {
-        .owner_bearer, .owner_session => return true,
+        .owner_bearer, .owner_session => return .{},
         .pair => |claims| {
-            if (!headless.access_protocol.scopeMaskContains(claims.scope_mask, required_mask) or
-                !authorizePairClaims(allocator, daemon, auth, claims, required_mask))
-            {
+            if (!headless.access_protocol.scopeMaskContains(claims.scope_mask, required_mask)) {
                 try respondJson(request, .forbidden, "{\"ok\":false,\"error\":\"insufficient_scope\"}");
-                return false;
+                return null;
             }
-            return true;
+            const policy = authorizePairClaimsPolicy(allocator, daemon, auth, claims, required_mask) orelse {
+                try respondJson(request, .forbidden, "{\"ok\":false,\"error\":\"insufficient_scope\"}");
+                return null;
+            };
+            return policy;
         },
     }
 }
@@ -2617,8 +2643,18 @@ fn authorizePairClaims(
     claims: auth_mod.PairClaims,
     required_mask: u16,
 ) bool {
-    if (claims.deadline_ms <= auth_mod.nowMillis(daemon.io)) return false;
-    const scope_names = headless.access_protocol.scopeNamesAlloc(allocator, required_mask) catch return false;
+    return authorizePairClaimsPolicy(allocator, daemon, auth, claims, required_mask) != null;
+}
+
+fn authorizePairClaimsPolicy(
+    allocator: std.mem.Allocator,
+    daemon: *daemon_mod.Daemon,
+    auth: *auth_mod.Service,
+    claims: auth_mod.PairClaims,
+    required_mask: u16,
+) ?@import("paired_clients.zig").Manager.VerifiedPolicy {
+    if (claims.deadline_ms <= auth_mod.nowMillis(daemon.io)) return null;
+    const scope_names = headless.access_protocol.scopeNamesAlloc(allocator, required_mask) catch return null;
     defer allocator.free(scope_names);
     const params: headless.access_protocol.DeviceAuthorizeRequest = .{
         .access_protocol_version = headless.access_protocol.ACCESS_PROTOCOL_VERSION,
@@ -2630,7 +2666,7 @@ fn authorizePairClaims(
         daemon,
         headless.access_protocol.METHOD_DAEMON_DEVICE_AUTHORIZE,
         params,
-    ) catch return false;
+    ) catch return null;
     defer {
         std.crypto.secureZero(u8, result.json);
         allocator.free(result.json);
@@ -2641,7 +2677,7 @@ fn authorizePairClaims(
         claims.device_id[0..],
         required_mask,
     )) {
-        .authorized => true,
+        .authorized => |max_mode| .{ .max_access_mode = max_mode },
         .rejected => rejected: {
             auth.pair_credentials.clearDeviceCredentials(
                 daemon.io,
@@ -2650,13 +2686,17 @@ fn authorizePairClaims(
             auth.paired_clients.closeDevice(allocator, daemon.io, daemon, &claims.device_id) catch |err| {
                 if (err == error.Canceled) daemon.io.recancel();
             };
-            break :rejected false;
+            break :rejected null;
         },
-        .unavailable => false,
+        .unavailable => null,
     };
 }
 
-const DeviceAuthorizationStatus = enum { authorized, rejected, unavailable };
+const DeviceAuthorizationStatus = union(enum) {
+    authorized: ?headless.access_protocol.AccessMode,
+    rejected,
+    unavailable,
+};
 
 fn deviceAuthorizationStatus(
     allocator: std.mem.Allocator,
@@ -2681,7 +2721,7 @@ fn deviceAuthorizationStatus(
     if (typed.value.access_protocol_version != headless.access_protocol.ACCESS_PROTOCOL_VERSION or
         !std.mem.eql(u8, typed.value.device_id, expected_device_id)) return .unavailable;
     const actual_mask = headless.access_protocol.scopeMask(typed.value.scopes) catch return .unavailable;
-    return if (actual_mask == expected_mask) .authorized else .unavailable;
+    return if (actual_mask == expected_mask) .{ .authorized = typed.value.max_access_mode } else .unavailable;
 }
 
 const RequestEnvelope = enum {
