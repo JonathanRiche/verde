@@ -398,7 +398,8 @@ final class CompanionModel {
             adopt(revision: reply.revision) { $0.active_id = reply.activeID }
             notice = nil
         } catch {
-            notice = companionErrorText(error)
+            if case .unsupported? = error as? CompanionRPCError { failed(error, host: host) }
+            notice = companionErrorText((error as? CompanionRPCError)?.code)
         }
     }
 
