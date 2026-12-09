@@ -7284,7 +7284,7 @@ fn utf8FloorIndex(text: []const u8, index: usize) usize {
 }
 
 fn companionScale() f32 {
-    return theme.displayScaleFactor();
+    return theme.companionScaleFactor();
 }
 
 fn companionScaled(value: f32) f32 {

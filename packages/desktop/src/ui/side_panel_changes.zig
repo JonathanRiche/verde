@@ -734,25 +734,35 @@ fn renderFileRow(
         right -= bin_w + theme.scaledUi(8.0);
     }
 
-    // Path: dimmed directory, bright name; the directory elides first.
+    // Path: filename-first in bold so scanning stays aligned at narrow widths,
+    // followed by the dimmed relative directory (which elides first).
     const path_w = @max(right - x, 0.0);
     const dir = if (std.fs.path.dirname(file.path)) |value| value else "";
-    const name_w = @min(text_measure.textWidth(.ui, font, name), path_w);
     const name_shown = elideFilename(state.palette_frame_text_arena.allocator(), name, font, path_w);
-    const dir_room = path_w - name_w;
+    const name_w = @min(text_measure.textWidth(.ui_bold, font, name_shown), path_w);
+    const dir_gap = theme.scaledUi(6.0);
+    const dir_room = @max(path_w - name_w - dir_gap, 0.0);
     var dir_shown: []const u8 = "";
-    if (dir.len > 0 and dir_room > 0.0) {
-        const with_slash = std.fmt.allocPrint(state.palette_frame_text_arena.allocator(), "{s}/", .{dir}) catch "";
-        dir_shown = elideDirectory(state.palette_frame_text_arena.allocator(), with_slash, font, dir_room);
+    if (dir.len > 0 and dir_room > theme.scaledUi(24.0)) {
+        dir_shown = elideDirectory(state.palette_frame_text_arena.allocator(), dir, small, dir_room);
     }
-    const dir_w = text_measure.textWidth(.ui, font, dir_shown);
-    const path_rect = palette.Rect{ .x = x, .y = rect.y + theme.scaledUi(4.0), .w = dir_w + name_w, .h = rect.h - theme.scaledUi(8.0) };
+    const dir_w = if (dir_shown.len > 0) @min(text_measure.textWidth(.ui, small, dir_shown), dir_room) else 0.0;
+    const total_path_w = if (dir_w > 0.0) name_w + dir_gap + dir_w else name_w;
+    const path_rect = palette.Rect{ .x = x, .y = rect.y + theme.scaledUi(4.0), .w = total_path_w, .h = rect.h - theme.scaledUi(8.0) };
     const path_hovered = pointIn(path_rect);
-    if (name_w < text_measure.textWidth(.ui, font, name) or (dir.len > 0 and (dir_shown.len != dir.len + 1 or !std.mem.startsWith(u8, dir_shown, dir)))) tooltip.queue(state, path_rect, file.path);
-    if (dir_shown.len > 0) queueLabel(state, .{ .x = x, .y = text_y, .w = dir_w, .h = font * 1.4 }, dir_shown, paletteColor(theme.COLOR_TEXT_SUBTLE), font, clip);
-    queueLabel(state, .{ .x = x + dir_w, .y = text_y, .w = name_w, .h = font * 1.4 }, name_shown, paletteColor(if (path_hovered) theme.accent() else theme.COLOR_WHITE), font, clip);
+    if (!std.mem.eql(u8, name_shown, name) or (dir.len > 0 and !std.mem.eql(u8, dir_shown, dir))) tooltip.queue(state, path_rect, file.path);
+    state.palette_overlay_batch.roleText(state.allocator, snapRect(.{
+        .x = x,
+        .y = text_y,
+        .w = name_w + 1.0,
+        .h = font * 1.4,
+    }), stableText(state, name_shown), paletteColor(if (path_hovered) theme.accent() else theme.COLOR_WHITE), font, .ui_bold, null, clip) catch {};
     if (path_hovered) {
-        queueRect(state, .{ .x = x + dir_w, .y = text_y + font * 1.3, .w = name_w, .h = @max(theme.scaledUi(1.0), 1.0) }, paletteColor(theme.withAlpha(theme.accent(), 160)), clip);
+        queueRect(state, .{ .x = x, .y = text_y + font * 1.3, .w = name_w, .h = @max(theme.scaledUi(1.0), 1.0) }, paletteColor(theme.withAlpha(theme.accent(), 160)), clip);
+    }
+    if (dir_shown.len > 0) {
+        const dir_y = rect.y + (rect.h - small * 1.4) * 0.5;
+        queueLabel(state, .{ .x = x + name_w + dir_gap, .y = dir_y, .w = dir_w, .h = small * 1.4 }, dir_shown, paletteColor(theme.COLOR_TEXT_SUBTLE), small, clip);
     }
     // Pushed after the row hit so it wins the lookup (hits search backwards).
     pushClippedHit(path_rect, .{ .open_file = ref }, clip);

@@ -22,6 +22,7 @@ const browser_panel = @import("browser.zig");
 const chat_panel = @import("chat_panel.zig");
 const companion = @import("companion.zig");
 const companion_controller = @import("../state/companion_controller.zig");
+const workspace_changes_ctrl = @import("../state/workspace_changes_controller.zig");
 const workspace_panes = @import("workspace_panes.zig");
 const changes_view = @import("side_panel_changes.zig");
 const files_view = @import("side_panel_files.zig");
@@ -47,6 +48,11 @@ const RESIZE_GRIP_UI: f32 = 4.0;
 /// Below these widths the panel stays hidden (its open state is kept).
 const MIN_PANEL_W_UI: f32 = 280.0;
 const MIN_CONTENT_W_UI: f32 = 360.0;
+/// Below 1000px workspace width, present the open inspector as an elevated
+/// right-aligned overlay drawer with a dismissible scrim so the chat reading
+/// column keeps full comfortable width instead of squeezing.
+const SLIDE_OVER_THRESHOLD_W_UI: f32 = 1000.0;
+const SLIDE_OVER_MAX_W_UI: f32 = 400.0;
 const EMPTY_BUTTON_W_UI: f32 = 150.0;
 const EMPTY_BUTTON_H_UI: f32 = theme.ui.CONTROL_LG;
 /// Docked file tabs: natural width is capped, and they shrink to the
@@ -65,13 +71,15 @@ const NF_COD_HUBOT = "\u{EB08}";
 const NF_COD_SOURCE_CONTROL = "\u{EA68}";
 const NF_COD_FOLDER = "\u{EA83}";
 
-/// View tabs in header order.
-const VIEW_TABS = [_]struct { view: SidePanelView, hint: []const u8, glyph: []const u8 }{
-    .{ .view = .browser, .hint = "Browser · Ctrl+F6 for panel controls", .glyph = NF_COD_GLOBE },
-    .{ .view = .agents, .hint = "Agents · Ctrl+F6 for panel controls", .glyph = NF_COD_HUBOT },
-    .{ .view = .changes, .hint = "Changes · Ctrl+F6 for panel controls", .glyph = NF_COD_SOURCE_CONTROL },
-    .{ .view = .files, .hint = "Files · Ctrl+F6 for panel controls", .glyph = NF_COD_FOLDER },
+/// View tabs in header order (labelled to match companion mode).
+const VIEW_TABS = [_]struct { view: SidePanelView, label: []const u8, hint: []const u8, glyph: []const u8 }{
+    .{ .view = .changes, .label = "Changes", .hint = "Changes · Ctrl+F6 for panel controls", .glyph = NF_COD_SOURCE_CONTROL },
+    .{ .view = .files, .label = "Files", .hint = "Files · Ctrl+F6 for panel controls", .glyph = NF_COD_FOLDER },
+    .{ .view = .browser, .label = "Browser", .hint = "Browser · Ctrl+F6 for panel controls", .glyph = NF_COD_GLOBE },
+    .{ .view = .agents, .label = "Agents", .hint = "Agents · Ctrl+F6 for panel controls", .glyph = NF_COD_HUBOT },
 };
+
+const TabBadgeTone = enum { warning, neutral };
 
 pub const HitKind = enum { view_tab, companion_tab, companion_more, companion_menu_item, file_tab, file_close, pop_out, close, open_browser };
 
@@ -153,8 +161,9 @@ pub const Split = struct {
 };
 
 /// Carves the focused tab's panel off the right of the workspace rect.
-/// Below `min_panel * 2` (~560px), presents the open panel as a right-aligned
-/// slide-over drawer over full-width content so `[◨]` never fails silently.
+/// Below `SLIDE_OVER_THRESHOLD_W_UI` (1000px), presents the open panel as a
+/// right-aligned slide-over drawer with a backdrop scrim over full-width
+/// content so the chat column stays readable at narrow widths.
 pub fn split(state: *runtime.AppState, rect: palette.Rect) Split {
     const none: Split = .{ .content = rect, .panel = null };
     const panel = state.currentSidePanel() orelse return none;
@@ -162,8 +171,11 @@ pub fn split(state: *runtime.AppState, rect: palette.Rect) Split {
     const layout = &state.project_controller.projects.items[state.project_controller.selected_index].workspace_layout;
     const min_panel = theme.scaledUi(MIN_PANEL_W_UI);
     const min_content = theme.scaledUi(MIN_CONTENT_W_UI);
-    if (rect.w < min_panel * 2.0) {
-        const drawer_w = @round(@min(min_panel, @max(rect.w - theme.scaledUi(24.0), rect.w * 0.85)));
+    if (rect.w < theme.scaledUi(SLIDE_OVER_THRESHOLD_W_UI)) {
+        const max_drawer = @min(theme.scaledUi(SLIDE_OVER_MAX_W_UI), @max(rect.w - theme.scaledUi(48.0), rect.w * 0.85));
+        const min_drawer = @min(min_panel, max_drawer);
+        const preferred = @max(rect.w * layout.side_panel_ratio, @min(theme.scaledUi(340.0), max_drawer));
+        const drawer_w = @round(theme.clampf(preferred, min_drawer, max_drawer));
         if (drawer_w <= 0.0) return none;
         return .{
             .content = rect,
@@ -213,13 +225,15 @@ pub fn render(state: *runtime.AppState, workspace: palette.Rect, rect: palette.R
     workspace_rect = workspace;
     panel_rect = rect;
     const panel = state.currentSidePanel() orelse return false;
-    slide_over_active = workspace.w < theme.scaledUi(MIN_PANEL_W_UI) * 2.0;
+    slide_over_active = workspace.w < theme.scaledUi(SLIDE_OVER_THRESHOLD_W_UI);
     const prev_slide_z: ?i32 = if (slide_over_active) state.palette_overlay_batch.setZIndex(SLIDE_OVER_Z) else null;
     defer if (prev_slide_z) |z| state.palette_overlay_batch.restoreZIndex(z);
     if (slide_over_active) {
         const scrim_w = @max(rect.x - workspace.x, 0.0);
         if (scrim_w > 0.0) {
-            queueRect(state, .{ .x = workspace.x, .y = workspace.y, .w = scrim_w, .h = workspace.h }, paletteColor(theme.scrim(0.32)));
+            queueRect(state, .{ .x = workspace.x, .y = workspace.y, .w = scrim_w, .h = workspace.h }, paletteColor(theme.scrim(0.36)));
+            const shadow_w = @min(theme.scaledUi(10.0), scrim_w);
+            queueRect(state, .{ .x = rect.x - shadow_w, .y = workspace.y, .w = shadow_w, .h = workspace.h }, paletteColor(theme.scrim(0.14)));
         }
     }
     const stroke = @max(@round(theme.scaledUi(1.0)), 1.0);
@@ -237,7 +251,7 @@ pub fn render(state: *runtime.AppState, workspace: palette.Rect, rect: palette.R
     // A `.file` view whose docked file is gone shows the list it came from.
     const file_pane = state.sidePanelFilePaneId();
     const view: SidePanelView = if (panel.view == .file and file_pane == null) panel.return_view else panel.view;
-    const header_h = if (state.companionMainViewActive()) inspectorHeaderHeight(state, rect) else @round(theme.scaledUi(HEADER_H_UI));
+    const header_h = inspectorHeaderHeight(state, rect);
     header_rect = .{ .x = rect.x + stroke, .y = rect.y, .w = rect.w - stroke, .h = header_h };
     renderHeader(state, header_rect, view, file_pane);
     queueRect(state, .{ .x = header_rect.x, .y = rect.y + header_h, .w = header_rect.w, .h = stroke }, paletteColor(theme.borderMuted()));
@@ -333,53 +347,27 @@ test "side panel viewport reserves launcher safe area and clamps small panels" {
     try std.testing.expectEqual(@as(f32, 0), tiny.h);
 }
 
+fn changesFileCount(state: *const runtime.AppState) usize {
+    const result = state.workspace_changes.result() orelse return 0;
+    return workspace_changes_ctrl.totals(result, .{}).files;
+}
+
 fn renderHeader(state: *runtime.AppState, rect: palette.Rect, view: SidePanelView, file_pane: ?WorkspacePaneId) void {
     if (state.companionMainViewActive()) {
         renderCompanionHeader(state, rect, view, file_pane);
         return;
     }
     const pad = theme.scaledUi(HEADER_PAD_X_UI);
-    const icon_font = theme.scaledUi(ICON_FONT_UI);
     const tab_h = theme.scaledUi(VIEW_TAB_H_UI);
-    const tab_y = rect.y + (rect.h - tab_h) * 0.5;
-    const gap = theme.scaledUi(VIEW_TAB_GAP_UI);
+    const row_h = @min(@round(theme.scaledUi(HEADER_H_UI)), rect.h);
+    const tab_y = rect.y + (row_h - tab_h) * 0.5;
+    const button = theme.scaledUi(ICON_BUTTON_UI);
     var file_buffer: [64]WorkspacePaneId = undefined;
     const files = dockedFiles(state, &file_buffer);
 
-    // Stable icon tabs leave docked file names room without changing targets.
-    var x = rect.x + pad;
-    for (VIEW_TABS) |entry| {
-        const tab = snap(.{ .x = x, .y = tab_y, .w = theme.scaledUi(VIEW_TAB_W_UI), .h = tab_h });
-        const selected = entry.view == view;
-        const hovered = mouseIn(state, tab);
-        if (selected) {
-            state.palette_overlay_batch.panel(
-                state.allocator,
-                tab,
-                paletteColor(theme.ui.surfaceSelected()),
-                paletteColor(theme.ui.borderSelected()),
-                theme.scaledUi(VIEW_TAB_RADIUS_UI),
-                theme.ui.hairlineWidth(),
-            ) catch {};
-        } else if (hovered) {
-            queueRounded(state, tab, paletteColor(theme.ui.surfaceRowHover()), theme.scaledUi(VIEW_TAB_RADIUS_UI), rect);
-        }
-        const color = if (selected) theme.COLOR_WHITE else if (hovered) theme.raise(theme.COLOR_TEXT_MUTED, 0.12) else theme.COLOR_TEXT_MUTED;
-        queueIcon(state, .{
-            .x = tab.x + (tab.w - icon_font) * 0.5,
-            .y = tab.y + (tab.h - icon_font) * 0.5,
-            .w = icon_font,
-            .h = icon_font,
-        }, entry.glyph, paletteColor(color), icon_font, rect);
-        tooltip.queueAvoiding(state, tab, entry.hint, &.{rect});
-        addHit(.{ .rect = tab, .kind = .view_tab, .view = entry.view });
-        x = tab.x + tab.w + gap;
-    }
-
     // Actions hug the right edge: close, then "move to own tab".
-    const button = theme.scaledUi(ICON_BUTTON_UI);
     var right = rect.x + rect.w - pad;
-    const close_rect = snap(.{ .x = right - button, .y = rect.y + (rect.h - button) * 0.5, .w = button, .h = button });
+    const close_rect = snap(.{ .x = right - button, .y = rect.y + (row_h - button) * 0.5, .w = button, .h = button });
     renderIconButton(state, close_rect, NF_COD_CLOSE, rect);
     addHit(.{ .rect = close_rect, .kind = .close });
     tooltip.queueAvoiding(state, close_rect, "Close side panel", &.{rect});
@@ -389,14 +377,58 @@ fn renderHeader(state: *runtime.AppState, rect: palette.Rect, view: SidePanelVie
         renderIconButton(state, pop_rect, NF_COD_LINK_EXTERNAL, rect);
         addHit(.{ .rect = pop_rect, .kind = .pop_out });
         tooltip.queueAvoiding(state, pop_rect, "Move to own tab", &.{rect});
+        right = pop_rect.x - theme.scaledUi(4.0);
+    }
+
+    // Unified labelled inspector tabs matching companion mode:
+    // Changes [N] · Files · Browser · Agents, adapting padding cleanly at narrow widths.
+    const font = theme.scaledUi(theme.ui.FONT_META);
+    const changes_count = changesFileCount(state);
+    const avail = @max(right - (rect.x + pad) - theme.scaledUi(4.0), 0.0);
+    var tab_pad = theme.scaledUi(8.0);
+    var gap = theme.scaledUi(4.0);
+    var widths: [VIEW_TABS.len]f32 = undefined;
+    var badges: [VIEW_TABS.len]usize = undefined;
+    var total_w: f32 = 0.0;
+    for (VIEW_TABS, 0..) |entry, idx| {
+        const badge: usize = if (entry.view == .changes) changes_count else 0;
+        badges[idx] = badge;
+        const badge_extra: f32 = if (badge > 0) theme.scaledUi(20.0) else 0.0;
+        widths[idx] = @round(runtime.paletteUiTextPrefixWidth(entry.label, font, entry.label.len) + tab_pad * 2.0 + badge_extra);
+        total_w += widths[idx];
+    }
+    total_w += gap * @as(f32, @floatFromInt(VIEW_TABS.len - 1));
+    if (total_w > avail and avail > 0.0) {
+        tab_pad = theme.scaledUi(5.5);
+        gap = theme.scaledUi(2.0);
+        total_w = 0.0;
+        for (VIEW_TABS, 0..) |entry, idx| {
+            const badge_extra: f32 = if (badges[idx] > 0) theme.scaledUi(18.0) else 0.0;
+            widths[idx] = @round(runtime.paletteUiTextPrefixWidth(entry.label, font, entry.label.len) + tab_pad * 2.0 + badge_extra);
+            total_w += widths[idx];
+        }
+        total_w += gap * @as(f32, @floatFromInt(VIEW_TABS.len - 1));
+    }
+    if (total_w > avail and avail > 0.0) {
+        const gaps_total = gap * @as(f32, @floatFromInt(VIEW_TABS.len - 1));
+        const scale = @max((avail - gaps_total) / @max(total_w - gaps_total, 1.0), 0.25);
+        for (&widths) |*w| w.* = @floor(w.* * scale);
+    }
+
+    var x = rect.x + pad;
+    for (VIEW_TABS, 0..) |entry, idx| {
+        const remaining = @max(right - theme.scaledUi(2.0) - x, 0.0);
+        const tab_w = @min(widths[idx], remaining);
+        if (tab_w <= 0.0) break;
+        const tab = snap(.{ .x = x, .y = tab_y, .w = tab_w, .h = tab_h });
+        renderLabeledTabWithPad(state, .{ .rect = tab, .kind = .view_tab, .view = entry.view }, entry.label, badges[idx], .neutral, tab_pad, view, rect);
+        tooltip.queueAvoiding(state, tab, entry.hint, &.{rect});
+        x = tab.x + tab.w + gap;
     }
 
     if (files.len > 0) {
-        const divider_h = tab_h * 0.6;
-        const stroke = @max(@round(theme.scaledUi(1.0)), 1.0);
-        queueRect(state, snap(.{ .x = x + gap, .y = rect.y + (rect.h - divider_h) * 0.5, .w = stroke, .h = divider_h }), paletteColor(theme.borderMuted()));
-        const strip: palette.Rect = .{ .x = x + gap * 2.0 + stroke, .y = rect.y, .w = @max(close_rect.x - button - theme.scaledUi(8.0) - (x + gap * 2.0 + stroke), 0.0), .h = rect.h };
-        renderFileTabs(state, strip, tab_y, tab_h, files, if (view == .file) file_pane else null);
+        const strip = palette.Rect{ .x = rect.x + pad, .y = rect.y + rect.h - row_h, .w = @max(rect.w - pad * 2.0, 0.0), .h = row_h };
+        renderFileTabs(state, strip, strip.y + (row_h - tab_h) * 0.5, tab_h, files, if (view == .file) file_pane else null);
     }
     if (headerFocusHit(state)) |hit| {
         state.palette_overlay_batch.panel(state.allocator, hit.rect, .{ .a = 0 }, paletteColor(theme.ui.focusRingColor()), theme.scaledUi(VIEW_TAB_RADIUS_UI), theme.ui.focusRingWidth()) catch {};
@@ -481,6 +513,10 @@ fn tabSelected(state: *runtime.AppState, hit: Hit, view: SidePanelView) bool {
 }
 
 fn renderLabeledTab(state: *runtime.AppState, hit: Hit, label: []const u8, badge_count: usize, view: SidePanelView, clip: palette.Rect) void {
+    renderLabeledTabWithPad(state, hit, label, badge_count, .warning, theme.scaledUi(8.0), view, clip);
+}
+
+fn renderLabeledTabWithPad(state: *runtime.AppState, hit: Hit, label: []const u8, badge_count: usize, badge_tone: TabBadgeTone, pad_x: f32, view: SidePanelView, clip: palette.Rect) void {
     const selected = tabSelected(state, hit, view);
     const hover = mouseIn(state, hit.rect);
     if (selected) {
@@ -496,7 +532,6 @@ fn renderLabeledTab(state: *runtime.AppState, hit: Hit, label: []const u8, badge
         queueRounded(state, hit.rect, paletteColor(theme.ui.surfaceRowHover()), theme.scaledUi(VIEW_TAB_RADIUS_UI), clip);
     }
     const font = theme.scaledUi(theme.ui.FONT_META);
-    const pad_x = theme.scaledUi(8.0);
     const line_h = font * 1.3;
     const text_color = if (selected) theme.COLOR_WHITE else if (hover) theme.raise(theme.COLOR_TEXT_MUTED, 0.14) else theme.COLOR_TEXT_MUTED;
     const label_w = runtime.paletteUiTextPrefixWidth(label, font, label.len);
@@ -505,24 +540,32 @@ fn renderLabeledTab(state: *runtime.AppState, hit: Hit, label: []const u8, badge
         .y = hit.rect.y + (hit.rect.h - line_h) * 0.5,
         .w = @min(label_w + 2.0, @max(hit.rect.w - pad_x * 2.0, 0.0)),
         .h = line_h,
-    }, label, paletteColor(text_color), font, clip);
+    }, label, paletteColor(text_color), font, intersect(hit.rect, clip));
     if (badge_count > 0) {
         var buf: [8]u8 = undefined;
-        const text = if (badge_count > 9) "9+" else std.fmt.bufPrint(&buf, "{d}", .{badge_count}) catch "9+";
+        const text = if (badge_count > 99) "99+" else if (badge_tone == .warning and badge_count > 9) "9+" else std.fmt.bufPrint(&buf, "{d}", .{badge_count}) catch "9+";
         const bfont = theme.scaledUi(10.0);
         const bh = theme.scaledUi(15.0);
         const bw = @max(bh, runtime.paletteUiTextPrefixWidth(text, bfont, text.len) + theme.scaledUi(7.0));
         const bx = hit.rect.x + pad_x + label_w + theme.scaledUi(5.0);
         if (bx + bw <= hit.rect.x + hit.rect.w - theme.scaledUi(3.0)) {
             const brect = snap(.{ .x = bx, .y = hit.rect.y + (hit.rect.h - bh) * 0.5, .w = bw, .h = bh });
-            queueRounded(state, brect, paletteColor(theme.warning()), bh * 0.5, clip);
+            const badge_fill = switch (badge_tone) {
+                .warning => theme.warning(),
+                .neutral => if (selected) theme.wash(theme.accent(), 42) else theme.ui.surfaceRecessed(),
+            };
+            const badge_fg = switch (badge_tone) {
+                .warning => theme.foregroundOn(theme.warning()),
+                .neutral => if (selected) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED,
+            };
+            queueRounded(state, brect, paletteColor(badge_fill), bh * 0.5, clip);
             const tw = runtime.paletteUiTextPrefixWidth(text, bfont, text.len);
             queueText(state, .{
                 .x = brect.x + (brect.w - tw) * 0.5,
                 .y = brect.y + (brect.h - bfont * 1.3) * 0.5,
                 .w = tw + 1.0,
                 .h = bfont * 1.3,
-            }, text, paletteColor(theme.foregroundOn(theme.warning())), bfont, clip);
+            }, text, paletteColor(badge_fg), bfont, clip);
         }
     }
     addHit(hit);
@@ -1372,20 +1415,30 @@ test "side panel header keeps icon targets stable and releases keyboard ownershi
         for (hits[0..hit_count]) |hit| {
             if (hit.kind != .view_tab) continue;
             try std.testing.expectEqual(VIEW_TABS[tabs].view, hit.view);
-            try std.testing.expectApproxEqAbs(theme.scaledUi(VIEW_TAB_W_UI), hit.rect.w, 1);
-            try std.testing.expect(hit.rect.x + hit.rect.w < rect.x + rect.w - theme.scaledUi(ICON_BUTTON_UI));
+            try std.testing.expect(hit.rect.w > 20.0);
+            try std.testing.expect(hit.rect.x + hit.rect.w <= rect.x + rect.w - theme.scaledUi(ICON_BUTTON_UI) - theme.scaledUi(HEADER_PAD_X_UI));
             tabs += 1;
         }
         try std.testing.expectEqual(@as(usize, 4), tabs);
-        var icons: usize = 0;
+        var labels: usize = 0;
+        var close_icons: usize = 0;
         for (state.palette_overlay_batch.commands.items[start..]) |command| {
             if (command.kind != .text) continue;
-            try std.testing.expectEqual(palette.FontRole.icon, command.font_role.?);
-            if (icons < VIEW_TABS.len) try std.testing.expectEqualStrings(VIEW_TABS[icons].glyph, command.text);
-            icons += 1;
+            if (command.font_role == .ui) {
+                try std.testing.expectEqualStrings(VIEW_TABS[labels].label, command.text);
+                labels += 1;
+            } else if (command.font_role == .icon) {
+                close_icons += 1;
+            }
         }
-        try std.testing.expectEqual(@as(usize, 5), icons); // Four views and Close.
+        try std.testing.expectEqual(@as(usize, 4), labels);
+        try std.testing.expectEqual(@as(usize, 1), close_icons); // Close button.
     }
+    // Verify narrow (<1000px) uses slide-over overlay drawer and wide (>=1000px) docks.
+    state.setSidePanelOpen(true);
+    try std.testing.expect(split(&state, .{ .x = 0, .y = 0, .w = 760, .h = 760 }).slide_over);
+    try std.testing.expect(split(&state, .{ .x = 0, .y = 0, .w = 960, .h = 760 }).slide_over);
+    try std.testing.expect(!split(&state, .{ .x = 0, .y = 0, .w = 1280, .h = 760 }).slide_over);
     const enter = palette.event.KeyEvent{ .key = .f6, .mod = .{ .ctrl = true } };
     try std.testing.expect(!handleHeaderKeyDown(&state, &.{ .key = .tab }));
     try std.testing.expect(handleHeaderKeyDown(&state, &enter));
@@ -2096,7 +2149,7 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
     const primary_thread = &ws_a.threads.items[0];
     try primary_thread.setTitleText(std.testing.allocator, "Fix Unconfirmed Steer Cards");
     try state.appendProjectedMessageToThread(primary_thread, .user, "You", "Move primary Herdr-style navigation across the top bar by default so core switching works cleanly with the sidebar closed.", null, &.{});
-    try state.appendProjectedMessageToThread(primary_thread, .system, "Bash · zig build test", "314 passed; 0 skipped; 0 failed (ReleaseSafe, native_webview)", null, &.{});
+    try state.appendProjectedMessageToThread(primary_thread, .system, "Shell", "zig build test --release=safe\n314 passed; 0 skipped; 0 failed (ReleaseSafe, native_webview)", null, &.{});
     try state.appendProjectedMessageToThread(primary_thread, .assistant, "Claude", "## Top-bar navigation ready\n\n- **Workspace switching**: `[Workspace A ▾]` in the top bar opens the switcher popover directly beneath it (`Alt+1..9`).\n- **Herdr tabs & overflow**: Active tabs, draft cues, `+` chat, and `>_` terminal stay reachable at wide and narrow widths.\n- **Companion & utilities**: Search, `Juniper` (with Needs-you count), Settings, and Right Inspector sit in one calm top strip.\n\n```zig\npub const STRIP_H: f32 = 38.0;\n```", null, &.{});
 
     state.createThreadForProject(1);
@@ -2193,6 +2246,7 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
         @import("sidebar.zig").setDoneSectionExpanded(false);
         theme.applyConfigTheme(allocator, .{ .source = .verde_dark });
         theme.applyTheme(1.0);
+        theme.setFontSize(theme.DEFAULT_FONT_SIZE);
     }
 
     const ScenarioKind = enum {
@@ -2210,12 +2264,15 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
         narrow_760_light_companion_slideover,
         busy_dark_open,
         busy_light_open,
+        wide_dark_font26,
+        narrow_960_changes_drawer,
     };
     const scenarios = [_]struct {
         name: []const u8,
         w: u32,
         h: u32,
         scale: f32 = 1.0,
+        font_size: f32 = theme.DEFAULT_FONT_SIZE,
         theme_source: theme.ThemeSource = .verde_dark,
         kind: ScenarioKind,
     }{
@@ -2233,12 +2290,15 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
         .{ .name = "12-narrow-760-light-companion-slideover", .w = 760, .h = 760, .theme_source = .verde_light, .kind = .narrow_760_light_companion_slideover },
         .{ .name = "13-busy-dark-sidebar-open", .w = 1600, .h = 960, .kind = .busy_dark_open },
         .{ .name = "14-busy-light-sidebar-open", .w = 1600, .h = 960, .theme_source = .verde_light, .kind = .busy_light_open },
+        .{ .name = "15-wide-dark-font26-changes", .w = 1600, .h = 960, .font_size = 26.0, .kind = .wide_dark_font26 },
+        .{ .name = "16-narrow-960-dark-changes-drawer", .w = 960, .h = 760, .kind = .narrow_960_changes_drawer },
     };
     var added_overflow_tabs = false;
     var added_busy_sessions = false;
     for (scenarios) |scenario| {
         theme.applyConfigTheme(allocator, .{ .source = scenario.theme_source });
         theme.applyTheme(scenario.scale);
+        theme.setFontSize(scenario.font_size);
         state.cancelSettingsModal();
         state.settings_controller.modal_visible = false;
         state.settings_controller.modal_closing = false;
@@ -2293,7 +2353,7 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
             state.selectThreadForProject(1, 0);
         }
         switch (scenario.kind) {
-            .wide_dark_closed, .wide_dark_open_done_collapsed, .wide_dark_open_done_expanded, .fractional_dark_open, .busy_dark_open, .busy_light_open => {
+            .wide_dark_closed, .wide_dark_open_done_collapsed, .wide_dark_open_done_expanded, .fractional_dark_open, .busy_dark_open, .busy_light_open, .wide_dark_font26, .narrow_960_changes_drawer => {
                 state.setSidePanelOpen(true);
                 state.setSidePanelView(.changes);
             },

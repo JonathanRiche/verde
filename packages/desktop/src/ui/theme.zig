@@ -703,11 +703,13 @@ pub const TRANSCRIPT_BUBBLE_ROUNDING: f32 = 12.0;
 /// inventing local radii, header heights, border colors, or focus styles.
 pub const ui = struct {
     // Shared typography hierarchy (CSS px, scaled via `theme.scaledUi`).
-    pub const FONT_TITLE: f32 = 16.0;
-    pub const FONT_SECTION: f32 = 13.5;
-    pub const FONT_BODY: f32 = 13.0;
-    pub const FONT_META: f32 = 12.0;
-    pub const FONT_MICRO: f32 = 11.0;
+    // Balanced against 18px transcript prose so chrome reads crisply without
+    // feeling microscopic at default (24px) or larger (26px) font sizes.
+    pub const FONT_TITLE: f32 = 16.5;
+    pub const FONT_SECTION: f32 = 14.5;
+    pub const FONT_BODY: f32 = 13.5;
+    pub const FONT_META: f32 = 12.5;
+    pub const FONT_MICRO: f32 = 11.5;
 
     // Shared spacing cadence (CSS px).
     pub const SPACE_XS: f32 = 4.0;
@@ -799,6 +801,11 @@ pub const ui = struct {
     /// Elevated floating/card surface (cards, menus, popovers, command palette).
     pub fn surfaceElevated() [4]f32 {
         return if (isLightPalette()) background() else COLOR_PANEL_ALT;
+    }
+
+    /// Quiet recessed well (compact tool rows, neutral count pills, code blocks).
+    pub fn surfaceRecessed() [4]f32 {
+        return COLOR_PANEL_ALT;
     }
 
     /// Sunken text-input well (filter boxes, search fields, modal text inputs).
@@ -958,6 +965,20 @@ pub fn uiScaleFactor() f32 {
 /// the combined font-size-aware `uiScaleFactor`.
 pub fn displayScaleFactor() f32 {
     return current_ui_scale;
+}
+
+/// Gentle font-size-coupled scale for Companion chrome so higher configured
+/// `ui.font_size` (e.g. 26px) lifts Companion labels proportionally without
+/// blowing out its compact card geometry.
+pub fn companionScaleFactor() f32 {
+    const font_lift = clampf(1.0 + (current_font_size - DEFAULT_FONT_SIZE) * 0.025, 0.90, 1.25);
+    return current_ui_scale * font_lift;
+}
+
+pub fn setFontSize(font_size: f32) void {
+    current_font_size = if (std.math.isFinite(font_size) and font_size > 0.0) font_size else DEFAULT_FONT_SIZE;
+    heading_font_size = current_font_size * 1.28;
+    terminal_font_size = current_font_size * 0.86;
 }
 
 pub fn scaledUi(value: f32) f32 {
@@ -1681,10 +1702,12 @@ test "running status never shares success's hue" {
 test "shared ui design tokens enforce crisp whole-pixel strokes and readable states across themes" {
     const saved = current_colors;
     const saved_scale = current_ui_scale;
+    const saved_font = current_font_size;
     defer {
         current_colors = saved;
         syncLegacyColors();
         applyTheme(saved_scale);
+        setFontSize(saved_font);
     }
     for ([_]f32{ 1.0, 1.25, 1.5, 2.0 }) |scale| {
         applyTheme(scale);
@@ -1695,6 +1718,15 @@ test "shared ui design tokens enforce crisp whole-pixel strokes and readable sta
         try std.testing.expect(hairline >= 1.0);
         try std.testing.expect(ring >= 2.0);
     }
+    // Companion chrome gently follows configured `ui.font_size` without unbounded bloat.
+    applyTheme(1.0);
+    setFontSize(DEFAULT_FONT_SIZE);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), companionScaleFactor(), 0.001);
+    setFontSize(26.0);
+    try std.testing.expect(companionScaleFactor() > 1.03 and companionScaleFactor() < 1.08);
+    setFontSize(48.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.25), companionScaleFactor(), 0.001);
+    setFontSize(DEFAULT_FONT_SIZE);
     const Rect = struct { x: f32, y: f32, w: f32, h: f32 };
     const snapped = ui.snapEdges(Rect{ .x = 10.4, .y = 20.6, .w = 99.7, .h = 30.2 });
     try std.testing.expectEqual(@as(f32, 10.0), snapped.x);

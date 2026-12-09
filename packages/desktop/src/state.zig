@@ -2619,7 +2619,7 @@ pub const PaletteModalTextFocus = enum {
 /// the transcript's bubble body text keys off it (`chat_panel.zig`) so the
 /// prompt box and the chat thread always read at the same size.
 pub const PALETTE_COMPOSER_FONT_SIZE: f32 = 18.0;
-pub const PALETTE_COMPOSER_TOOLBAR_FONT_SIZE: f32 = 15.0;
+pub const PALETTE_COMPOSER_TOOLBAR_FONT_SIZE: f32 = 13.5;
 const PALETTE_COMPOSER_ICON_FONT_SIZE: f32 = 18.0;
 const PALETTE_COMPOSER_TEXT_ADVANCE_SCALE: f32 = 1.0;
 
@@ -2696,50 +2696,36 @@ fn companionComposerStyle() CompanionComposerPrompt.Style {
 }
 
 pub const PaletteComposerPrompt = palette.composerPrompt(.{
-    // Geometry retuned for the 15pt toolbar / 16pt body fonts. Earlier numbers
-    // assumed ~24pt pills and looked over-padded after the type-scale change.
-    .padding_x = 16.0,
-    .padding_y = 14.0,
-    .toolbar_height = 32.0,
-    // The working-directory pill renders on its own strip beneath the
-    // framed editor; model/run/send stay inside. `toolbar_gap` also spaces
-    // that strip from the frame.
-    .directory_outside = true,
-    .toolbar_gap = 10.0,
+    // Single integrated composer control row inside the frame: Model, Run/Access,
+    // Workspace directory, and Runtime sit cleanly alongside Send with zero
+    // separate footer strip underneath.
+    .padding_x = 14.0,
+    .padding_y = 12.0,
+    .toolbar_height = 30.0,
+    .directory_outside = false,
+    .toolbar_gap = 8.0,
     .control_gap = 6.0,
-    .pill_padding_x = 13.0,
-    // `pill_overlay_icon_reserve + pill_icon_gap` must clear the host-drawn
-    // toolbar icon AND leave breathing room at 1× display scale. Provider
-    // PNG is 26 CSS px, fast/access codicons 22 CSS px. Sum kept ≥ 38 so the
-    // label doesn't kiss the glyph on a laptop screen at 1×.
-    .pill_icon_gap = 12.0,
-    // Kept tight: the chevron column already centers its ink with air on both
-    // sides, so a wide gap here reads as dead space after the trailing glyph.
-    .pill_chevron_gap = 8.0,
-    // The folder glyph is host-drawn in the pill's overlay reserve (see
-    // `renderComposerToolbarIcons`); the label is the directory basename so
-    // the pill stays compact next to long model names.
+    .pill_padding_x = 10.0,
+    // `pill_overlay_icon_reserve + pill_icon_gap` clears the host-drawn
+    // toolbar icon (20 CSS px) with crisp breathing room at 1x scale.
+    .pill_icon_gap = 7.0,
+    .pill_chevron_gap = 6.0,
     .directory_icon = "",
-    .directory_min_width = 96.0,
-    .directory_max_width = 200.0,
-    .model_min_width = 112.0,
+    .directory_min_width = 76.0,
+    .directory_max_width = 176.0,
+    .runtime_min_width = 64.0,
+    .runtime_max_width = 132.0,
+    .model_min_width = 96.0,
     // Long OpenCode labels include the provider, e.g. "GPT-5.4 (OpenAI)"; cap high enough for measured pill width.
-    .model_max_width = 270.0,
-    .reasoning_min_width = 74.0,
-    // The run pill now shows a "Reasoning · Speed · Access" summary, so it
-    // needs far more room than the old single reasoning label.
-    // Wide enough for the summary text plus three embedded state-glyph cells
-    // (COMPOSER_RUN_PILL_ICON_CELL each).
-    .reasoning_max_width = 360.0,
-    .fast_min_width = 80.0,
-    .fast_max_width = 180.0,
-    .access_min_width = 138.0,
-    // Toolbar label + lock icon + padding; keep above natural measured width for "Full access".
-    .access_max_width = 212.0,
-    // Space after `pill_padding_x` until label: ~scaled toolbar icon width
-    // minus `pill_icon_gap`. Provider PNG slot is 26 CSS px; reserve + gap
-    // gives label-start at icon-end + ~12 CSS px on the smallest screens.
-    .pill_overlay_icon_reserve = 26.0,
+    .model_max_width = 250.0,
+    .reasoning_min_width = 70.0,
+    // Wide enough for the summary text plus embedded state-glyph cells.
+    .reasoning_max_width = 320.0,
+    .fast_min_width = 76.0,
+    .fast_max_width = 160.0,
+    .access_min_width = 120.0,
+    .access_max_width = 196.0,
+    .pill_overlay_icon_reserve = 20.0,
     // Toolbar labels measure with real shaped advances (paletteCachedGlyphAdvance),
     // so this only needs to cover renderer rounding, not font-substitution error.
     .pill_label_width_fudge = 3.0,
@@ -2858,7 +2844,7 @@ pub const CompanionComposerPrompt = palette.composerPrompt(.{
 /// drawn, centered). The ~8px spare splits into the word-side and
 /// separator-side gaps, so widening this spaces the glyph away from both
 /// neighbors; mirrors the sizing convention of `pill_overlay_icon_reserve`.
-pub const COMPOSER_RUN_PILL_ICON_CELL: f32 = 30.0;
+pub const COMPOSER_RUN_PILL_ICON_CELL: f32 = 22.0;
 const COMPOSER_MODEL_PICKER_WIDTH: f32 = 430.0;
 /// Width of the provider-icon rail on the picker's left edge; the popover's
 /// total width is body + rail.

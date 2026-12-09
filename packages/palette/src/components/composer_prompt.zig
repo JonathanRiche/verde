@@ -971,12 +971,8 @@ pub fn ComposerPrompt(comptime config: ComposerPromptConfig) type {
         fn renderToolbar(self: *const Component, allocator: std.mem.Allocator, batch: *draw.RenderBatch) !void {
             const geometry = self.toolbarGeometry();
             const left_before_fast: draw.Rect = if (self.show_reasoning_toggle) geometry.reasoning else geometry.model;
-            // Draw separators under pills so divider lines cannot cover trailing chevrons in the gap.
-            if (self.show_directory_toggle and !self.directoryOutside()) {
-                try self.renderSeparator(allocator, batch, separatorX(geometry.directory, geometry.model), geometry.toolbar);
-            }
-            // Only draw vertical separators when controls render as bare text;
-            // rounded pill capsules already provide clear visual separation.
+            // Draw separators under pills only when controls render as bare
+            // text; rounded pill capsules already provide clear separation.
             if (self.style.control_background_color.a <= 0.01) {
                 if (self.show_reasoning_toggle) {
                     try self.renderSeparator(allocator, batch, separatorX(geometry.model, geometry.reasoning), geometry.toolbar);
@@ -987,6 +983,15 @@ pub fn ComposerPrompt(comptime config: ComposerPromptConfig) type {
                 if (self.show_access_toggle) {
                     const left_before_access: draw.Rect = if (self.show_fast_toggle) geometry.fast else left_before_fast;
                     try self.renderSeparator(allocator, batch, separatorX(left_before_access, geometry.access), geometry.toolbar);
+                }
+                if (self.show_directory_toggle and !self.directoryOutside()) {
+                    const left_before_dir: draw.Rect = if (self.show_access_toggle)
+                        geometry.access
+                    else if (self.show_fast_toggle)
+                        geometry.fast
+                    else
+                        left_before_fast;
+                    try self.renderSeparator(allocator, batch, separatorX(left_before_dir, geometry.directory), geometry.toolbar);
                 }
             }
 
@@ -2061,19 +2066,22 @@ pub fn ComposerPrompt(comptime config: ComposerPromptConfig) type {
                 .{ .x = send.x, .y = send.y, .w = 0.0, .h = 0.0 };
             // Extra air before the rightmost action control so the rightmost pill is not visually glued to the button.
             const action_left = if (self.show_stop_button) stop.x else send.x;
-            const max_x = action_left - self.scaled(config.control_gap) * 2.0;
+            const directory_outside = self.directoryOutside();
+            const inline_right_reserve = if (!directory_outside) self.outside_strip_right_reserve else 0.0;
+            const max_x = @max(action_left - self.scaled(config.control_gap) * 2.0 - inline_right_reserve, toolbar.x);
             const avail_total = @max(max_x - toolbar.x, 0.0);
 
-            // The directory pill sits ahead of the shared four-pill budget: it
-            // takes its natural width first and only gives ground once the
-            // other pills have already collapsed to their floors.
             var directory_w: f32 = if (self.show_directory_toggle)
                 self.pillWidth(true, 0.0, config.directory_icon, self.directoryLabel(), config.chevron_icon, config.directory_min_width, config.directory_max_width)
             else
                 0.0;
-            const directory_outside = self.directoryOutside();
+            var inline_runtime_w: f32 = if (!directory_outside and self.show_runtime_toggle)
+                self.pillWidth(true, 0.0, config.runtime_icon, self.runtimeLabel(), config.chevron_icon, config.runtime_min_width, config.runtime_max_width)
+            else
+                0.0;
             const directory_span = if (self.show_directory_toggle and !directory_outside) directory_w + self.scaled(config.control_gap) else 0.0;
-            const avail = @max(avail_total - directory_span, 0.0);
+            const runtime_span_inline = if (!directory_outside and self.show_runtime_toggle) inline_runtime_w + self.scaled(config.control_gap) else 0.0;
+            const avail = @max(avail_total - directory_span - runtime_span_inline, 0.0);
 
             var model_w = self.pillWidth(true, 0.0, config.model_icon, self.modelLabel(), config.chevron_icon, config.model_min_width, config.model_max_width);
             var reasoning_w: f32 = if (self.show_reasoning_toggle)
@@ -2090,15 +2098,49 @@ pub fn ComposerPrompt(comptime config: ComposerPromptConfig) type {
                 0.0;
 
             self.shrinkToolbarPillWidthsToFit(avail, &model_w, &reasoning_w, &fast_w, &access_w);
-            if (self.show_directory_toggle and !directory_outside) {
+            if (!directory_outside and (self.show_directory_toggle or self.show_runtime_toggle)) {
                 const rest = self.toolbarPillsTotalWidth(model_w, reasoning_w, fast_w, access_w);
-                const overflow = rest - avail;
-                if (overflow > 0.5) {
-                    directory_w = @max(directory_w - overflow, self.scaled(config.directory_min_width));
+                var overflow = rest - avail;
+                if (overflow > 0.5 and self.show_directory_toggle) {
+                    const floor_dir = self.scaled(config.directory_min_width);
+                    const cut = @min(overflow, @max(directory_w - floor_dir, 0.0));
+                    directory_w -= cut;
+                    overflow -= cut;
+                }
+                if (overflow > 0.5 and self.show_runtime_toggle) {
+                    const floor_rt = self.scaled(config.runtime_min_width);
+                    const cut = @min(overflow, @max(inline_runtime_w - floor_rt, 0.0));
+                    inline_runtime_w -= cut;
                 }
             }
 
             var x = toolbar.x;
+            const model: draw.Rect = snapRect(.{ .x = x, .y = y, .w = model_w, .h = control_h });
+            x += model_w + self.scaled(config.control_gap);
+
+            const reasoning: draw.Rect = snapRect(.{ .x = x, .y = y, .w = reasoning_w, .h = control_h });
+            x += reasoning_w;
+
+            var fast: draw.Rect = undefined;
+            if (self.show_fast_toggle) {
+                x += self.scaled(config.control_gap);
+                fast = snapRect(.{ .x = x, .y = y, .w = fast_w, .h = control_h });
+                x += fast_w;
+            } else {
+                fast = snapRect(.{ .x = x, .y = y, .w = 0.0, .h = control_h });
+            }
+
+            var access: draw.Rect = undefined;
+            if (self.show_access_toggle) {
+                x += self.scaled(config.control_gap);
+                const access_max_fit = @max(0.0, max_x - x);
+                access_w = @min(access_w, access_max_fit);
+                access = snapRect(.{ .x = x, .y = y, .w = access_w, .h = control_h });
+                x += access_w;
+            } else {
+                access = snapRect(.{ .x = x, .y = y, .w = 0.0, .h = control_h });
+            }
+
             var directory: draw.Rect = undefined;
             var runtime: draw.Rect = snapRect(.{ .x = toolbar.x + toolbar.w, .y = y, .w = 0.0, .h = control_h });
             if (directory_outside) {
@@ -2129,32 +2171,22 @@ pub fn ComposerPrompt(comptime config: ComposerPromptConfig) type {
                     .w = strip_directory_w,
                     .h = strip_control_h,
                 });
-            } else if (self.show_directory_toggle) {
-                directory = snapRect(.{ .x = x, .y = y, .w = directory_w, .h = control_h });
-                x += directory_w + self.scaled(config.control_gap);
             } else {
-                directory = snapRect(.{ .x = x, .y = y, .w = 0.0, .h = control_h });
+                if (self.show_directory_toggle) {
+                    x += self.scaled(config.control_gap);
+                    const dir_fit = @min(directory_w, @max(max_x - x, 0.0));
+                    directory = snapRect(.{ .x = x, .y = y, .w = dir_fit, .h = control_h });
+                    x += dir_fit;
+                } else {
+                    directory = snapRect(.{ .x = x, .y = y, .w = 0.0, .h = control_h });
+                }
+                if (self.show_runtime_toggle) {
+                    x += self.scaled(config.control_gap);
+                    const rt_fit = @min(inline_runtime_w, @max(max_x - x, 0.0));
+                    runtime = snapRect(.{ .x = x, .y = y, .w = rt_fit, .h = control_h });
+                    x += rt_fit;
+                }
             }
-            const model: draw.Rect = snapRect(.{ .x = x, .y = y, .w = model_w, .h = control_h });
-            x += model_w + self.scaled(config.control_gap);
-
-            const reasoning: draw.Rect = snapRect(.{ .x = x, .y = y, .w = reasoning_w, .h = control_h });
-            x += reasoning_w;
-
-            var fast: draw.Rect = undefined;
-            if (self.show_fast_toggle) {
-                x += self.scaled(config.control_gap);
-                fast = snapRect(.{ .x = x, .y = y, .w = fast_w, .h = control_h });
-                x += fast_w + self.scaled(config.control_gap);
-            } else {
-                fast = snapRect(.{ .x = x, .y = y, .w = 0.0, .h = control_h });
-                x += self.scaled(config.control_gap);
-            }
-
-            // If widths still exceed the budget (all pills at mins), never let the access pill run under the send control.
-            const access_max_fit = @max(0.0, max_x - x);
-            access_w = @min(access_w, access_max_fit);
-            const access: draw.Rect = snapRect(.{ .x = x, .y = y, .w = access_w, .h = control_h });
 
             return .{
                 .toolbar = toolbar,

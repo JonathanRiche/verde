@@ -100,12 +100,12 @@ const COMPOSER_FILE_SEARCH_Z: i32 = 150;
 /// context menu (`workspace_panes.PANE_CONTEXT_MENU_Z`), above toasts.
 const HEADER_MENU_Z: i32 = 180;
 /// Must match `PaletteComposerPrompt` `pill_padding_x` in `state.zig` so toolbar glyphs align with label insets.
-const COMPOSER_TOOLBAR_PILL_PAD_X: f32 = 13.0;
+const COMPOSER_TOOLBAR_PILL_PAD_X: f32 = 10.0;
 /// Provider logo slot in the model pill.
-const COMPOSER_PROVIDER_LOGO_SLOT_CSS: f32 = 26.0;
+const COMPOSER_PROVIDER_LOGO_SLOT_CSS: f32 = 20.0;
 /// Folder glyph size inside the directory pill; a touch under the provider
 /// logo slot so the codicon's ink weight matches the neighbouring logos.
-const COMPOSER_DIRECTORY_GLYPH_CSS: f32 = 17.0;
+const COMPOSER_DIRECTORY_GLYPH_CSS: f32 = 15.0;
 /// codicon-layers: the directory pill's glyph when the chat runs in an
 /// open workspace root.
 /// codicon-device-desktop: the composer runtime-route pill's glyph.
@@ -7688,9 +7688,9 @@ fn transcriptCommandEventHeight(
 ) f32 {
     // A child agent's streamed transcript belongs to its own pane.
     const body_raw = chat_types.toolBodyWithoutTranscript(body_raw_full);
-    const pad_x = theme.scaledUi(14.0);
-    const pad_y = theme.scaledUi(9.0);
-    const font_size = theme.scaledUi(15.0);
+    const pad_x = theme.scaledUi(10.0);
+    const pad_y = theme.scaledUi(5.5);
+    const font_size = theme.scaledUi(theme.ui.FONT_BODY);
     const line_h = font_size * 1.28;
     const header_h = line_h + pad_y * 2.0;
 
@@ -10910,18 +10910,18 @@ fn toolCallGroupHeight(
     base_message_index: usize,
     column_width: f32,
 ) f32 {
-    const header_h = theme.scaledUi(48.0);
+    const header_h = theme.scaledUi(34.0);
     const failed_count = toolCallGroupFailureCount(entries, start, end);
     const failed = failed_count > 0;
     const default_expanded = toolCallGroupDefaultExpanded(state, failed);
     if (!state.isCardExpandedDefault(toolCallGroupKey(base_message_index + start), default_expanded)) return header_h;
 
-    const inset = theme.scaledUi(10.0);
+    const inset = theme.scaledUi(8.0);
     const child_width = @max(column_width - inset * 2.0, theme.scaledUi(80.0));
-    var height = header_h + theme.scaledUi(8.0);
+    var height = header_h + theme.scaledUi(6.0);
     for (entries[start..end], start..) |entry, index| {
         height += transcriptCommandEventHeight(state, base_message_index + index, entry.author, entry.body, child_width, toolCallEntryStatus(entry));
-        height += theme.scaledUi(8.0);
+        height += theme.scaledUi(6.0);
     }
     return height + theme.scaledUi(2.0);
 }
@@ -10954,21 +10954,30 @@ fn renderToolCallGroup(
     const key = toolCallGroupKey(base_message_index + start);
     const expanded = state.isCardExpandedDefault(key, default_expanded);
     const bubble = palette.Rect{ .x = column.x, .y = y, .w = column.w, .h = height };
+    const group_hovered = rectContains(bubble, state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y);
+    const group_fill = if (expanded or group_hovered)
+        theme.ui.surfaceRecessed()
+    else
+        theme.mix(theme.ui.surfaceCanvas(), theme.ui.surfaceRecessed(), 0.55);
+    const group_border = if (expanded or group_hovered)
+        theme.ui.borderSubtle()
+    else
+        theme.withAlpha(theme.ui.borderSubtle(), 145);
     queueRoundedShellClipped(
         state,
         bubble,
-        paletteColor(theme.withAlpha(theme.COLOR_PANEL_ALT, 235)),
+        paletteColor(group_fill),
         // The shell stays neutral in every state: running is carried by the
         // accent status dot, a failure by the danger dot and "failed" count,
         // so the focused composer remains the only accent-outlined box.
-        paletteColor(theme.borderMuted()),
-        transcriptBubbleCornerRadius(),
+        paletteColor(group_border),
+        theme.scaledUi(theme.ui.RADIUS_SM),
         clip,
     );
 
-    const header_h = theme.scaledUi(48.0);
-    const pad_x = theme.scaledUi(14.0);
-    const status_dia = theme.scaledUi(9.0);
+    const header_h = theme.scaledUi(34.0);
+    const pad_x = theme.scaledUi(10.0);
+    const status_dia = theme.scaledUi(8.0);
     const status_rect: palette.Rect = .{
         .x = bubble.x + pad_x,
         .y = bubble.y + (header_h - status_dia) * 0.5,
@@ -11011,14 +11020,15 @@ fn renderToolCallGroup(
     const lead_len = @min(lead_text.len, summary.len);
     const lead_color = if (lead) |value| value.color else theme.statusRunning();
 
-    const chev_w = theme.scaledUi(22.0);
-    const text_x = bubble.x + pad_x + status_dia + theme.scaledUi(11.0);
-    const summary_font = theme.scaledUi(14.0);
+    const chev_w = theme.scaledUi(18.0);
+    const text_x = bubble.x + pad_x + status_dia + theme.scaledUi(9.0);
+    const summary_font = theme.scaledUi(theme.ui.FONT_BODY);
+    const summary_h = summary_font * 1.3;
     const summary_rect: palette.Rect = .{
         .x = text_x,
-        .y = bubble.y + theme.scaledUi(14.0),
+        .y = bubble.y + (header_h - summary_h) * 0.5,
         .w = @max(bubble.w - (text_x - bubble.x) - pad_x - chev_w, theme.scaledUi(40.0)),
-        .h = theme.scaledUi(20.0),
+        .h = summary_h,
     };
     const summary_clip = intersectClipRect(clip, summary_rect);
     queueToolGroupSummary(state, summary_rect, summary, lead_len, lead_color, failed_count, summary_font, summary_clip);
@@ -11032,14 +11042,14 @@ fn renderToolCallGroup(
     });
 
     if (!expanded) return;
-    const inset = theme.scaledUi(10.0);
+    const inset = theme.scaledUi(8.0);
     const child_column = palette.Rect{
         .x = column.x + inset,
         .y = column.y,
         .w = @max(column.w - inset * 2.0, theme.scaledUi(80.0)),
         .h = column.h,
     };
-    var child_y = y + header_h + theme.scaledUi(8.0);
+    var child_y = y + header_h + theme.scaledUi(6.0);
     for (entries[start..end], start..) |entry, index| {
         const message_index = base_message_index + index;
         const child_h = transcriptCommandEventHeight(state, message_index, entry.author, entry.body, child_column.w, toolCallEntryStatus(entry));
@@ -11062,7 +11072,7 @@ fn renderToolCallGroup(
             null,
             null,
         );
-        child_y += child_h + theme.scaledUi(8.0);
+        child_y += child_h + theme.scaledUi(6.0);
     }
 }
 
@@ -11091,11 +11101,11 @@ fn renderCommandEventRow(
     live_task_index: ?usize,
     lead: ?ToolGroupLead,
 ) void {
-    // Command transcript card, including controls for tracked background tasks.
-    // A child agent's streamed transcript belongs to its own pane.
+    // Command transcript row (compact low-chrome one-line strip when collapsed,
+    // expanding cleanly into full output on click or failure).
     const body_raw = chat_types.toolBodyWithoutTranscript(body_raw_full);
     const bubble = palette.Rect{ .x = column.x, .y = y, .w = column.w, .h = height };
-    const rr = if (grouped) theme.scaledUi(8.0) else transcriptBubbleCornerRadius();
+    const rr = theme.scaledUi(theme.ui.RADIUS_SM);
     const is_running = if (tool_call_status) |status|
         status == .pending or status == .in_progress
     else
@@ -11103,10 +11113,22 @@ fn renderCommandEventRow(
     const failed = commandEventFailed(original_author) or (tool_call_status orelse .unknown) == .failed;
     const stopped = std.mem.eql(u8, original_author, "Background task stopped") or (tool_call_status orelse .unknown) == .cancelled;
     const subagent_row = chat_types.looksLikeSubagentCard(original_author, tool_call_kind, body_raw);
+    const key = commandCardKey(message_index);
+    const default_expanded = failed;
+    const expanded = state.isCardExpandedDefault(key, default_expanded);
+    const row_hovered = rectContains(bubble, state.transcript_controller.palette_mouse_x, state.transcript_controller.palette_mouse_y);
     const fill_color = if (subagent_row)
-        theme.mix(theme.background(), theme.accent(), 0.07)
-    else if (grouped) theme.sink(theme.background(), 0.035) else theme.COLOR_PANEL_ALT;
-    const resting_border = if (grouped) theme.withAlpha(theme.borderMuted(), 185) else theme.borderMuted();
+        theme.mix(theme.ui.surfaceCanvas(), theme.accent(), 0.07)
+    else if (expanded or row_hovered)
+        (if (grouped) theme.sink(theme.ui.surfaceCanvas(), 0.04) else theme.ui.surfaceRecessed())
+    else if (grouped)
+        theme.mix(theme.ui.surfaceCanvas(), theme.ui.surfaceRecessed(), 0.32)
+    else
+        theme.mix(theme.ui.surfaceCanvas(), theme.ui.surfaceRecessed(), 0.52);
+    const resting_border = if (expanded or row_hovered)
+        theme.ui.borderSubtle()
+    else
+        theme.withAlpha(theme.ui.borderSubtle(), if (grouped) 115 else 140);
     queueRoundedShellClipped(
         state,
         bubble,
@@ -11119,15 +11141,11 @@ fn renderCommandEventRow(
         clip,
     );
 
-    const pad_x = theme.scaledUi(14.0);
-    const pad_y = theme.scaledUi(9.0);
-    const font_size = theme.scaledUi(15.0);
+    const pad_x = theme.scaledUi(10.0);
+    const pad_y = theme.scaledUi(5.5);
+    const font_size = theme.scaledUi(theme.ui.FONT_BODY);
     const line_h = font_size * 1.28;
     const header_h = line_h + pad_y * 2.0;
-
-    const key = commandCardKey(message_index);
-    const default_expanded = failed;
-    const expanded = state.isCardExpandedDefault(key, default_expanded);
 
     const body = std.mem.trim(u8, body_raw, "\n\r\t ");
     // A folded live turn (see `pendingStreamFoldsIntoRow`) swaps the action
@@ -11152,25 +11170,25 @@ fn renderCommandEventRow(
         theme.statusDone();
     sidebar.queueStatusMark(state, status_kind, status_cx, status_cy, status_color, if (is_running) linkedChatStatusPulse(state, .running) else 1.0, clip);
 
-    const copy_w = theme.scaledUi(56.0);
-    const copy_h = theme.scaledUi(26.0);
-    const copy_gap = theme.scaledUi(8.0);
-    const chev_box_w = theme.scaledUi(18.0);
+    const copy_w = theme.scaledUi(48.0);
+    const copy_h = theme.scaledUi(22.0);
+    const copy_gap = theme.scaledUi(6.0);
+    const chev_box_w = theme.scaledUi(16.0);
     const chev_cx = bubble.x + bubble.w - pad_x - chev_box_w * 0.5;
     const chev_cy = status_cy;
     queueCardChevron(state, chev_cx, chev_cy, expanded, paletteColor(theme.COLOR_TEXT_SUBTLE), clip);
 
-    const text_x = status_cx + status_dia * 0.5 + theme.scaledUi(10.0);
+    const text_x = status_cx + status_dia * 0.5 + theme.scaledUi(8.0);
     const backgrounded = chat_types.ChatThread.isBackgroundCommandEvent(original_author);
     const live_background = backgrounded or live_task_index != null;
     const local_bang = (std.mem.eql(u8, original_author, "Ran command") or std.mem.eql(u8, original_author, "Command failed")) and std.mem.startsWith(u8, body, "$ ");
     const command_end = std.mem.indexOfScalar(u8, body, '\n') orelse body.len;
     const retry_command = if (local_bang) std.mem.trim(u8, body[2..command_end], " \t\r") else "";
-    const action_w = theme.scaledUi(58.0);
+    const action_w = theme.scaledUi(54.0);
     const action_gap = theme.scaledUi(6.0);
     const show_output = live_background and bubble.w >= theme.scaledUi(330.0);
     const output_label = if (std.mem.indexOf(u8, body, "\nOutput log:") != null) "Output" else "Details";
-    const show_copy = !live_background or !is_running or bubble.w >= theme.scaledUi(210.0);
+    const show_copy = (expanded or row_hovered or live_background) and (!live_background or !is_running or bubble.w >= theme.scaledUi(210.0));
     const action_right = bubble.x + bubble.w - pad_x - chev_box_w - copy_gap;
     const stop_visible = live_background and is_running;
     const stop_rect = snapRect(palette.Rect{
@@ -11207,7 +11225,7 @@ fn renderCommandEventRow(
         .w = action_w,
         .h = copy_h,
     });
-    const leftmost_action_x = if (show_open) open_rect.x else if (show_output) output_rect.x else if (local_bang) retry_rect.x else if (show_copy) copy_rect.x else stop_rect.x;
+    const leftmost_action_x = if (show_open) open_rect.x else if (show_output) output_rect.x else if (local_bang) retry_rect.x else if (show_copy) copy_rect.x else if (stop_visible) stop_rect.x else action_right;
     const text_right = leftmost_action_x - copy_gap;
     const header_text_clip = intersectClipRect(clip, .{
         .x = text_x,
@@ -11233,11 +11251,11 @@ fn renderCommandEventRow(
     if (show_copy) {
         queueRoundedClipped(state, copy_rect, paletteColor(copy_bg), theme.scaledUi(5.0), clip);
         queueFixedTextLine(state, .{
-            .x = copy_rect.x + theme.scaledUi(10.0),
+            .x = copy_rect.x + theme.scaledUi(8.0),
             .y = copy_rect.y + (copy_rect.h - copy_label_h) * 0.5,
-            .w = copy_rect.w - theme.scaledUi(20.0),
+            .w = copy_rect.w - theme.scaledUi(16.0),
             .h = copy_label_h,
-        }, "Copy", paletteColor(copy_text_color), theme.scaledUi(11.5), clip);
+        }, "Copy", paletteColor(copy_text_color), theme.scaledUi(11.0), clip);
         state.recordTranscriptCopyHit(copy_rect, copy_payload, toolCopyIdentity(message_index, copy_payload));
     }
 
@@ -13670,7 +13688,7 @@ fn renderComposerToolbarIcons(state: *app_state.AppState) void {
     const model_rect = state.composer_controller.composer.modelRect();
     const fast_rect = state.composer_controller.composer.fastRect();
     const access_rect = state.composer_controller.composer.accessRect();
-    const icon_size = theme.scaledUi(22.0);
+    const icon_size = theme.scaledUi(18.0);
     const provider_slot = theme.scaledUi(COMPOSER_PROVIDER_LOGO_SLOT_CSS);
     // Pad must match the composer's scaled `pill_padding_x` so the logo sits
     // inside the pill's scaled leading reserve instead of over the label.
@@ -13681,10 +13699,34 @@ fn renderComposerToolbarIcons(state: *app_state.AppState) void {
         .h = provider_slot,
     };
 
-    const provider_icon = state.providerLogoTexture(state.currentThread().provider);
+    const provider = state.currentThread().provider;
+    const provider_icon = state.providerLogoTexture(provider);
     if (provider_icon) |cached| {
         const r = utils.snapImageRectToPixels(utils.imageRectContain(cached.width, cached.height, model_icon_slot.x, model_icon_slot.y, model_icon_slot.w, model_icon_slot.h));
-        queueProviderLogo(state, .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h }, cached, state.currentThread().provider, model_rect);
+        queueProviderLogo(state, .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h }, cached, provider, model_rect);
+    } else {
+        // Fallback monogram badge when a provider has no uploaded texture
+        // (e.g. Pi/FX or headless offscreen rendering), so the leading slot
+        // never reads as an empty hole inside the model pill.
+        const badge_size = @round(@min(model_icon_slot.w, model_icon_slot.h));
+        const badge_rect: palette.Rect = .{
+            .x = @round(model_icon_slot.x + (model_icon_slot.w - badge_size) * 0.5),
+            .y = @round(model_icon_slot.y + (model_icon_slot.h - badge_size) * 0.5),
+            .w = badge_size,
+            .h = badge_size,
+        };
+        queueRoundedClipped(state, badge_rect, paletteColor(theme.withAlpha(theme.COLOR_PANEL_MUTED, 145)), badge_size * 0.5, model_rect);
+        const label = utils.providerLabel(provider);
+        const mono_letter = if (label.len > 0) label[0..1] else "?";
+        const bfont = theme.scaledUi(10.5);
+        const bw = text_measure.textWidth(.ui_bold, bfont, mono_letter);
+        const bh = bfont * 1.25;
+        state.palette_overlay_batch.roleText(state.allocator, snapRect(.{
+            .x = badge_rect.x + (badge_rect.w - bw) * 0.5,
+            .y = badge_rect.y + (badge_rect.h - bh) * 0.5,
+            .w = bw + 1.0,
+            .h = bh,
+        }), stableText(state, mono_letter), paletteColor(theme.COLOR_TEXT_MUTED), bfont, .ui_bold, null, model_rect) catch {};
     }
     renderComposerProviderNotReadyBadge(state, model_icon_slot, model_rect);
 
