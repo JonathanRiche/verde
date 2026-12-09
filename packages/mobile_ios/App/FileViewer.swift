@@ -250,7 +250,11 @@ final class FileViewerModel: HighlightSource {
     private(set) var original = false
     /// Set when the host sent only the file's first bytes (shown as a banner; Download fetches the whole file).
     private(set) var partial: FilePartial?
-    /// `sha256` of `text` when the core said this device may edit and save it (Files-tab reads only).
+    /// True while fetching the complete source (`full = true`) to upgrade a truncated preview before editing.
+    var loadingFullForEdit = false
+    /// Last failure when trying to load the complete source before editing.
+    var loadFullError: String?
+    /// `sha256` of `text` when the core said this device may edit and save it.
     private(set) var editBase: String?
     private var host: CoreHost?
     private var highlights = RenderLRU<RenderResult<[RenderSpan]>>(64)
@@ -263,7 +267,14 @@ final class FileViewerModel: HighlightSource {
         cachedLines = (split, lines)
         return lines
     }
-    private func language(_ path: String) -> String { (path as NSString).pathExtension.lowercased() }
+    private func language(_ path: String) -> String {
+        let ext = (path as NSString).pathExtension.lowercased()
+        switch ext {
+        case "svg": return "xml"
+        case "htm": return "html"
+        default: return ext
+        }
+    }
     /// Syntax ranges for the editor's `draft` of `path`, highlighted like the viewer.
     func editorSyntax(_ draft: String, path: String) async -> [DiffRange]? {
         let language = language(path)
@@ -284,7 +295,7 @@ final class FileViewerModel: HighlightSource {
         }
         return any ? highlightRanges(text, spans) : nil
     }
-    func clear() { previewAccess?.close(); previewAccess = nil; audio = nil; unsupported = nil; syntax = nil; cachedLines = nil; bytes = nil; original = false; partial = nil; editBase = nil; svg = nil; text = nil; blocks = nil; image = nil; pdf = nil; host = nil; highlights = RenderLRU(64); cachedSplit = nil }
+    func clear() { previewAccess?.close(); previewAccess = nil; audio = nil; unsupported = nil; syntax = nil; cachedLines = nil; bytes = nil; original = false; partial = nil; loadingFullForEdit = false; loadFullError = nil; editBase = nil; svg = nil; text = nil; blocks = nil; image = nil; pdf = nil; host = nil; highlights = RenderLRU(64); cachedSplit = nil }
     /// `text` split into display lines once, for the line-selectable viewer.
     func split() -> FileSplit? {
         guard let text else { return nil }
@@ -303,18 +314,26 @@ final class FileViewerModel: HighlightSource {
             var read: Data?
             var cut: FilePartial?
             var base: String?
-            if let reader, kind != .audio && kind != .image && kind != .html {
+            if let reader, kind != .audio && kind != .image {
                 switch try await reader(host) {
                 case .bytes(let bytes, let sha256): read = bytes; base = sha256
-                case .partial(let bytes, let partial): read = bytes; cut = partial
+                case .partial(let bytes, let partial):
+                    // SVGs above the 2 MiB edit cap still fall back to /api/file (up to 16 MiB) for full vector preview.
+                    if !(kind == .svg && !partial.canLoadFull) {
+                        read = bytes; cut = partial
+                    }
                 case .problem(let problem): throw problem
                 case .unsupported(let size, let type): unsupported = "\(FilePartial.label(size)) · \(type)"; return
                 case nil: break
                 }
             }
             let data: Data
-            if let read { data = read }
-            else {
+            if let read {
+                if kind == .html, let file = try? await host.fetchFile(path: path, kind: .html, limit: kind.limit) {
+                    previewAccess = file.takePreviewAccess()
+                }
+                data = read
+            } else {
                 do {
                     let file = try await host.fetchFile(path: path, kind: ViewerKind.fetchKind(path), limit: kind.limit)
                     if kind == .audio { audio = file; return }
@@ -325,7 +344,7 @@ final class FileViewerModel: HighlightSource {
             }
             try Task.checkCancellation()
             bytes = data; original = kind != .office && cut == nil; partial = cut
-            if kind == .text || kind == .markdown { editBase = base }
+            if cut == nil && (kind == .text || kind == .markdown || kind == .html || kind == .svg) { editBase = base }
             switch kind {
             case .pdf, .office:
                 guard let document = PDFDocument(data: data), document.pageCount > 0 else { throw FileProblem.unreadable }
@@ -333,7 +352,12 @@ final class FileViewerModel: HighlightSource {
             case .svg:
                 guard !data.isEmpty else { throw FileProblem.unreadable }
                 svg = data
-                text = String(data: data, encoding: .utf8)
+                if !data.contains(0), let decoded = String(data: data, encoding: .utf8) {
+                    text = decoded
+                    try await decorate(decoded, kind: kind, path: path)
+                } else {
+                    editBase = nil
+                }
             case .image:
                 guard let source = CGImageSourceCreateWithData(data as CFData, nil),
                       let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 4096] as CFDictionary) else { throw FileProblem.unreadable }
@@ -347,9 +371,61 @@ final class FileViewerModel: HighlightSource {
         } catch is CancellationError { clear() }
         catch { clear(); problem = (error as? FileProblem) ?? .failed }
     }
-    /// Syntax colours (S13: plain-text and markdown source use the shared palette) and the markdown preview of `decoded`.
+    /// Upgrades a truncated text/markdown/HTML/SVG preview (`partial.canLoadFull == true`) to the
+    /// complete source (`full = true`) before entering edit mode. Never clears `partial` or permits
+    /// editing if the host still returns a truncated or non-UTF-8 result.
+    func loadFullForEdit(path: String, fullReader: () async throws -> WorkspaceReadOutcome?) async -> Bool {
+        guard !loading, !loadingFullForEdit, let existingPartial = partial, existingPartial.canLoadFull else { return false }
+        let kind = ViewerKind.of(path)
+        guard kind == .text || kind == .markdown || kind == .html || kind == .svg else { return false }
+        loadingFullForEdit = true
+        loadFullError = nil
+        defer { loadingFullForEdit = false }
+        do {
+            guard let outcome = try await fullReader() else {
+                loadFullError = FileProblem.failed.detail
+                return false
+            }
+            try Task.checkCancellation()
+            switch outcome {
+            case .bytes(let data, let sha256):
+                guard let sha256, !sha256.isEmpty else {
+                    loadFullError = "This file is read-only on this device."
+                    return false
+                }
+                guard !data.contains(0), let decoded = String(data: data, encoding: .utf8) else {
+                    loadFullError = "Only complete UTF-8 text files can be edited."
+                    return false
+                }
+                bytes = data
+                original = true
+                partial = nil
+                editBase = sha256
+                text = decoded
+                if kind == .svg { svg = data }
+                syntax = nil; cachedLines = nil; blocks = nil
+                try await decorate(decoded, kind: kind, path: path)
+                return true
+            case .partial:
+                loadFullError = "This file is too large to load completely for editing on the phone."
+                return false
+            case .unsupported:
+                loadFullError = "Only complete UTF-8 text files can be edited."
+                return false
+            case .problem(let p):
+                loadFullError = p.detail
+                return false
+            }
+        } catch is CancellationError {
+            return false
+        } catch {
+            loadFullError = (error as? FileProblem)?.detail ?? FileProblem.failed.detail
+            return false
+        }
+    }
+    /// Syntax colours (S13: plain-text, markdown, HTML, and SVG source use the shared palette) and the markdown preview of `decoded`.
     private func decorate(_ decoded: String, kind: ViewerKind, path: String) async throws {
-        if (kind == .text || kind == .markdown), !language(path).isEmpty {
+        if (kind == .text || kind == .markdown || kind == .html || kind == .svg), !language(path).isEmpty {
             let ranges = await fileSyntax(decoded, language: language(path))
             try Task.checkCancellation()
             if let ranges, text == decoded { syntax = ranges }
@@ -389,9 +465,11 @@ final class FileViewerModel: HighlightSource {
     /// Shows the text a save just wrote in place; its hash is the base of the next save.
     func applySaved(_ saved: FileSaved, path: String) async {
         let kind = ViewerKind.of(path)
-        guard kind == .text || kind == .markdown else { return }
+        guard kind == .text || kind == .markdown || kind == .html || kind == .svg else { return }
+        let encoded = Data(saved.text.utf8)
         text = saved.text
-        bytes = Data(saved.text.utf8); original = true; partial = nil
+        bytes = encoded; original = true; partial = nil; loadFullError = nil
+        if kind == .svg { svg = encoded }
         editBase = saved.sha256
         // The old colours and preview describe the old text.
         syntax = nil; cachedLines = nil; blocks = nil
@@ -455,6 +533,7 @@ struct FileViewer: View {
     @State private var download: Task<Void, Never>?
     @State private var downloadProblem: FileProblem?
     @State private var editor: FileEditor?
+    @State private var activeEditTarget: FileEditTarget?
     @State private var linkedFile: ViewerRequest?
     @State private var ambiguousLink: AmbiguousFileChoice?
     private var path: String? { resolveFilePath(citation.path, root: browse.state.workspaces?.items.first { $0.workspace_id == workspaceID }?.path) }
@@ -476,16 +555,25 @@ struct FileViewer: View {
         }
         .tint(VerdeTheme.accent).foregroundStyle(VerdeTheme.text).font(VerdeTheme.ui())
         .task(id: loadTaskID) {
-            let activeTarget = resolvedEditTarget
-            if let activeTarget, editor?.target != activeTarget, editor?.editing != true {
-                editor = FileEditor(browse: browse, target: activeTarget)
-            }
             source = citation.line != nil
             if !htmlChoiceLoaded { htmlPreview = ViewerPreferences.htmlPreview; htmlChoiceLoaded = true }
             guard path != nil || reader != nil, let session = browse.session else { model.problem = .unresolved; return }
             await session.start()
             guard let host = session.host else { self.host = nil; model.problem = .unavailable; return }
             self.host = host
+            var activeTarget = resolvedEditTarget
+            if activeTarget == nil, reader == nil, let resolvedPath = path {
+                activeTarget = await resolveWorkspaceEditTarget(
+                    host: host,
+                    absPath: resolvedPath,
+                    preferredWorkspaceID: workspaceID,
+                    workspaces: browse.state.workspaces?.items ?? []
+                )
+            }
+            activeEditTarget = activeTarget
+            if let activeTarget, editor?.target != activeTarget, editor?.editing != true {
+                editor = FileEditor(browse: browse, target: activeTarget)
+            }
             let activeReader: ((CoreHost) async throws -> WorkspaceReadOutcome?)? = reader ?? activeTarget.map { target in
                 { host in
                     try await host.readWorkspaceFile(workspaceID: target.workspaceID, root: target.root, path: target.path, limit: ViewerKind.of(target.path).limit)
@@ -652,11 +740,20 @@ struct FileViewer: View {
             }
         }
         ToolbarItemGroup(placement: .primaryAction) {
-            if canEdit, let editor {
+            if model.loadingFullForEdit {
+                ProgressView()
+                    .frame(minWidth: 44, minHeight: 44)
+                    .accessibilityLabel("Loading full file for editing")
+            } else if canEdit, let editor {
                 BarButton("Edit") { beginEdit(editor) }
                     .keyboardShortcut("e", modifiers: .command)
                     .accessibilityLabel("Edit file")
                     .accessibilityIdentifier("file-edit")
+            } else if canLoadFullForEdit, let editor {
+                BarButton("Edit") { loadFullAndBeginEdit(editor) }
+                    .keyboardShortcut("e", modifiers: .command)
+                    .accessibilityLabel("Load full file to edit")
+                    .accessibilityIdentifier("file-edit-load-full")
             }
             if ViewerKind.of(citation.path) == .html, model.text != nil {
                 Button { htmlPreview.toggle(); ViewerPreferences.htmlPreview = htmlPreview } label: { Label(htmlPreview ? "Source" : "Preview", systemImage: htmlPreview ? "chevron.left.forwardslash.chevron.right" : "eye").frame(minWidth: 44, minHeight: 44) }
@@ -687,16 +784,45 @@ struct FileViewer: View {
     }
     /// Edit is offered for complete text the core marked editable, outside any load or problem.
     private var canEdit: Bool {
-        guard let editor, !model.loading, model.problem == nil, model.unsupported == nil else { return false }
+        guard let editor, !model.loading, !model.loadingFullForEdit, model.problem == nil, model.unsupported == nil else { return false }
         return editor.canBegin(path: citation.path, text: model.text, base: model.editBase, partial: model.partial != nil)
+    }
+    /// Truncated preview that can safely load the complete file (`full = true`) before opening the editor.
+    private var canLoadFullForEdit: Bool {
+        guard let editor, !editor.editing, !editor.blocked,
+              !model.loading, !model.loadingFullForEdit,
+              model.problem == nil, model.unsupported == nil,
+              model.text != nil,
+              let partial = model.partial, partial.canLoadFull,
+              host != nil, (activeEditTarget ?? resolvedEditTarget) != nil else { return false }
+        let kind = ViewerKind.of(citation.path)
+        return kind == .text || kind == .markdown || kind == .html || kind == .svg
     }
     private func beginEdit(_ editor: FileEditor) {
         guard canEdit, let text = model.text, let base = model.editBase else { return }
         editor.begin(text: text, base: base)
     }
+    private func loadFullAndBeginEdit(_ editor: FileEditor) {
+        guard canLoadFullForEdit, let host, let target = activeEditTarget ?? resolvedEditTarget else { return }
+        Task {
+            let loaded = await model.loadFullForEdit(path: path ?? citation.path) {
+                try await host.readWorkspaceFile(
+                    workspaceID: target.workspaceID,
+                    root: target.root,
+                    path: target.path,
+                    limit: ViewerKind.of(target.path).limit,
+                    full: true
+                )
+            }
+            if loaded, canEdit, let text = model.text, let base = model.editBase {
+                editor.begin(text: text, base: base)
+            }
+        }
+    }
     /// Save (or Overwrite after a conflict); a success shows the saved text in place.
     private func saveEdit(overwrite: Bool) {
-        guard let editor, editor.editing, !editor.saving else { return }
+        // Belt-and-suspenders guard: never save over a truncated preview.
+        guard model.partial == nil, let editor, editor.editing, !editor.saving else { return }
         guard overwrite || editor.canSave else { return }
         Task {
             let saved = overwrite ? await editor.overwrite() : await editor.save()
@@ -710,14 +836,28 @@ struct FileViewer: View {
             .padding(.horizontal, 12).padding(.vertical, 6).frame(minHeight: 36)
             .background(VerdeTheme.alternate).accessibilityIdentifier("file-save-error")
     }
-    /// One line above a cut file, with the toolbar's share/download for the whole file.
+    /// One line above a cut file, with full-source edit upgrade (when within the edit cap) and download.
     private func partialBanner(_ partial: FilePartial) -> some View {
-        HStack(spacing: 8) {
-            Text(partial.text).font(VerdeTheme.ui(13)).foregroundStyle(VerdeTheme.muted).lineLimit(1).truncationMode(.tail)
-            Spacer(minLength: 0)
-            if canDownload {
-                Button { export() } label: { if download != nil { ProgressView() } else { Text("Download") } }
-                    .font(VerdeTheme.ui(13, bold: true)).disabled(download != nil)
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text(partial.text).font(VerdeTheme.ui(13)).foregroundStyle(VerdeTheme.muted).lineLimit(1).truncationMode(.tail)
+                Spacer(minLength: 0)
+                if model.loadingFullForEdit {
+                    ProgressView().accessibilityLabel("Loading full file")
+                } else if canLoadFullForEdit, let editor {
+                    Button("Load full to edit") { loadFullAndBeginEdit(editor) }
+                        .font(VerdeTheme.ui(13, bold: true))
+                        .accessibilityIdentifier("file-partial-load-full")
+                }
+                if canDownload {
+                    Button { export() } label: { if download != nil { ProgressView() } else { Text("Download") } }
+                        .font(VerdeTheme.ui(13, bold: true)).disabled(download != nil)
+                }
+            }
+            if let loadError = model.loadFullError {
+                Text(loadError).font(VerdeTheme.ui(12)).foregroundStyle(VerdeTheme.danger)
+                    .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                    .accessibilityIdentifier("file-partial-load-error")
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 6).frame(minHeight: 36)

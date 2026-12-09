@@ -84,10 +84,10 @@ pub const MAX_TEXT_BYTES: u64 = 4 * 1024 * 1024;
 /// Default and maximum raw image bytes returned (base64 grows them by 4/3).
 pub const DEFAULT_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_IMAGE_BYTES: u64 = 6 * 1024 * 1024;
-/// Largest file `write` replaces, before and after: matches the paired
-/// clients' text read cap and leaves room under the 1 MiB transport limit
-/// for JSON escaping.
-pub const MAX_WRITE_BYTES: u64 = 512 * 1024;
+/// Largest file `write` replaces, before and after: matches `DEFAULT_TEXT_BYTES`
+/// (2 MiB) so full-source edits of files above the 512 KiB preview cap stay
+/// safely inside the 8 MiB RPC transport ceiling even after JSON escaping.
+pub const MAX_WRITE_BYTES: u64 = 2 * 1024 * 1024;
 /// Leading bytes inspected for NUL when sniffing binary content.
 pub const SNIFF_BYTES: usize = 8192;
 
@@ -237,7 +237,7 @@ pub fn normalizeRelative(arena: std.mem.Allocator, raw: []const u8) std.mem.Allo
 
 const image_exts = [_][]const u8{ "png", "jpg", "jpeg", "gif", "webp", "bmp" };
 const markdown_exts = [_][]const u8{ "md", "markdown", "mdx" };
-const external_exts = [_][]const u8{ "pdf", "svg", "pptx", "ppt", "odp", "docx", "doc", "odt", "xlsx", "xls", "ods", "rtf", "zip", "gz", "tgz", "xz", "zst", "7z", "rar", "jar", "exe", "dll", "so", "dylib", "o", "a", "wasm", "mp3", "mp4", "mov", "webm", "wav", "ogg", "flac", "ttf", "otf", "woff", "woff2", "ico", "sqlite", "db" };
+const external_exts = [_][]const u8{ "pdf", "pptx", "ppt", "odp", "docx", "doc", "odt", "xlsx", "xls", "ods", "rtf", "zip", "gz", "tgz", "xz", "zst", "7z", "rar", "jar", "exe", "dll", "so", "dylib", "o", "a", "wasm", "mp3", "mp4", "mov", "webm", "wav", "ogg", "flac", "ttf", "otf", "woff", "woff2", "ico", "sqlite", "db" };
 
 /// Lower-case extension without the dot; empty for none or dotfiles.
 pub fn extension(path: []const u8, buffer: *[16]u8) []const u8 {
@@ -322,4 +322,13 @@ test "sha256 hex and writable text" {
     try std.testing.expect(writableText("caf\xc3\xa9\n"));
     try std.testing.expect(!writableText("a\x00b"));
     try std.testing.expect(!writableText("a\xc3"));
+}
+
+test "html and svg classify as writable text while keeping svg mime" {
+    try std.testing.expectEqual(ContentKind.text, kindForPath("index.html"));
+    try std.testing.expectEqual(ContentKind.text, kindForPath("page.htm"));
+    try std.testing.expectEqual(ContentKind.text, kindForPath("logo.svg"));
+    try std.testing.expectEqualStrings("image/svg+xml", mimeForPath("logo.svg").?);
+    try std.testing.expectEqual(ContentKind.image, kindForPath("photo.png"));
+    try std.testing.expectEqual(ContentKind.external, kindForPath("report.pdf"));
 }

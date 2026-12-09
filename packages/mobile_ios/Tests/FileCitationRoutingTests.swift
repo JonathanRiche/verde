@@ -366,6 +366,170 @@ final class FileCitationRoutingTests: XCTestCase {
 
         await hosts.close()
     }
+
+    @MainActor
+    func testHtmlSvgSecondaryRootLazyDiscoveryAndTruncatedFullSourceEditParity() async throws {
+        let htmlPath = "/home/rtg/development/clients/mirage/bi-platform/report-bundles/2026-fall/report.html"
+        let svgPath = "/home/rtg/development/clients/mirage/bi-platform/report-bundles/2026-fall/diagram.svg"
+        let legacySvgPath = "/home/rtg/development/clients/mirage/bi-platform/report-bundles/2026-fall/legacy.svg"
+        let secondaryPath = "/srv/shared-docs/notes/runbook.html"
+        let largePath = "/home/rtg/development/clients/mirage/bi-platform/report-bundles/2026-fall/large.md"
+        let hugePath = "/home/rtg/development/clients/mirage/bi-platform/report-bundles/2026-fall/huge.log"
+
+        let initialHtml = "<!doctype html><html><body><h1>Initial</h1></body></html>"
+        let initialSvg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><circle r=\"4\"/></svg>"
+        let previewPrefix = "# Large Report\n" + String(repeating: "a", count: 200)
+        let fullLarge = previewPrefix + "\n## Complete Tail\nDone.\n"
+
+        let slsCore = EditableHostCore(
+            saved: SavedHost(id: "sls", label: "SLS"),
+            workspaces: [workspace("b9fb95249045d321", "mirage", "/home/rtg/development/clients/mirage")],
+            extraRoots: [
+                "b9fb95249045d321": [
+                    ExplorerRoot(id: "home", name: "mirage", path: "/home/rtg/development/clients/mirage", home: true),
+                    ExplorerRoot(id: "shared-docs", name: "shared-docs", path: "/srv/shared-docs", home: false),
+                ],
+            ],
+            files: [
+                htmlPath: .init(text: initialHtml),
+                svgPath: .init(text: initialSvg),
+                legacySvgPath: .init(text: initialSvg, kind: "external"),
+                secondaryPath: .init(text: "<html><body>Runbook v1</body></html>"),
+                largePath: .init(text: previewPrefix, truncated: true, totalSize: 700_000, canLoadFull: true, fullText: fullLarge),
+                hugePath: .init(text: "truncated-over-2mb\n", truncated: true, totalSize: 3_500_000, canLoadFull: false),
+            ]
+        )
+
+        let storage = MemoryStorage()
+        storage.set(HostsModel.catalogKey, try encoded(HostCatalog(hosts: [SavedHost(id: "sls", label: "SLS")], active: "sls")))
+        let hosts = HostsModel(storage: storage, cache: nil, deviceLabel: "Test iPhone") { saved, store in
+            CoreHost(core: slsCore, store: store, transport: NullTransport(), storage: HostScopedStorage(base: storage, hostID: saved.id))
+        }
+        let browse = BrowseModel(hosts: hosts)
+        hosts.foreground(true)
+        hosts.network(NetworkState(available: true, id: "net-1"))
+        hosts.begin()
+        try await waitUntil("sls ready", timeout: 10) { hosts.rows.first?.view?.phase == "ready" }
+        if let session = browse.session { await session.start() }
+        let slsHost = try XCTUnwrap(browse.session?.host)
+        let slsWorkspaces = browse.state.workspaces?.items ?? []
+
+        // 1. HTML open -> edit -> save -> reopen.
+        let htmlTarget = try XCTUnwrap(resolveWorkspaceFileTarget(absPath: htmlPath, preferredWorkspaceID: "b9fb95249045d321", workspaces: slsWorkspaces))
+        let htmlViewer = FileViewerModel()
+        await htmlViewer.load(host: slsHost, path: htmlPath) { host in
+            try await host.readWorkspaceFile(workspaceID: htmlTarget.workspaceID, root: htmlTarget.root, path: htmlTarget.path, limit: ViewerKind.of(htmlTarget.path).limit)
+        }
+        XCTAssertEqual(htmlViewer.text, initialHtml)
+        let htmlBase = try XCTUnwrap(htmlViewer.editBase)
+        let htmlEditor = FileEditor(browse: browse, target: htmlTarget)
+        XCTAssertTrue(htmlEditor.canBegin(path: htmlPath, text: htmlViewer.text, base: htmlBase, partial: htmlViewer.partial != nil))
+        htmlEditor.begin(text: try XCTUnwrap(htmlViewer.text), base: htmlBase)
+        htmlEditor.draft = "<!doctype html><html><body><h1>Updated</h1></body></html>"
+        let savedHtmlResult = await htmlEditor.save()
+        let savedHtml = try XCTUnwrap(savedHtmlResult)
+        await htmlViewer.applySaved(savedHtml, path: htmlPath)
+        XCTAssertEqual(htmlViewer.text, "<!doctype html><html><body><h1>Updated</h1></body></html>")
+        XCTAssertEqual(slsCore.text(htmlPath), "<!doctype html><html><body><h1>Updated</h1></body></html>")
+
+        // 2. SVG open -> edit -> save refreshes SVG preview bytes & source; older host (kind=external) stays read-only.
+        let svgTarget = try XCTUnwrap(resolveWorkspaceFileTarget(absPath: svgPath, preferredWorkspaceID: "b9fb95249045d321", workspaces: slsWorkspaces))
+        let svgViewer = FileViewerModel()
+        await svgViewer.load(host: slsHost, path: svgPath) { host in
+            try await host.readWorkspaceFile(workspaceID: svgTarget.workspaceID, root: svgTarget.root, path: svgTarget.path, limit: ViewerKind.of(svgTarget.path).limit)
+        }
+        XCTAssertEqual(svgViewer.text, initialSvg)
+        XCTAssertEqual(svgViewer.svg, Data(initialSvg.utf8))
+        let svgEditor = FileEditor(browse: browse, target: svgTarget)
+        XCTAssertTrue(svgEditor.canBegin(path: svgPath, text: svgViewer.text, base: svgViewer.editBase, partial: svgViewer.partial != nil))
+        svgEditor.begin(text: try XCTUnwrap(svgViewer.text), base: try XCTUnwrap(svgViewer.editBase))
+        let updatedSvg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 20 20\"><rect width=\"10\" height=\"10\"/></svg>"
+        svgEditor.draft = updatedSvg
+        let savedSvgResult = await svgEditor.save()
+        let savedSvg = try XCTUnwrap(savedSvgResult)
+        await svgViewer.applySaved(savedSvg, path: svgPath)
+        XCTAssertEqual(svgViewer.text, updatedSvg)
+        XCTAssertEqual(svgViewer.svg, Data(updatedSvg.utf8))
+        XCTAssertEqual(slsCore.text(svgPath), updatedSvg)
+
+        // Older host returning kind="external" yields nil from readWorkspaceFile (falls back read-only).
+        let legacyTarget = try XCTUnwrap(resolveWorkspaceFileTarget(absPath: legacySvgPath, preferredWorkspaceID: "b9fb95249045d321", workspaces: slsWorkspaces))
+        let legacyOutcome = try await slsHost.readWorkspaceFile(workspaceID: legacyTarget.workspaceID, root: legacyTarget.root, path: legacyTarget.path, limit: ViewerKind.of(legacyTarget.path).limit)
+        XCTAssertNil(legacyOutcome)
+
+        // 3. Secondary workspace root resolves lazily via workspace.files.list even when Files tab was never visited.
+        XCTAssertNil(resolveWorkspaceFileTarget(absPath: secondaryPath, preferredWorkspaceID: "b9fb95249045d321", workspaces: slsWorkspaces))
+        let resolvedSecondary = await resolveWorkspaceEditTarget(
+            host: slsHost,
+            absPath: secondaryPath,
+            preferredWorkspaceID: "b9fb95249045d321",
+            workspaces: slsWorkspaces
+        )
+        let secondaryTarget = try XCTUnwrap(resolvedSecondary)
+        XCTAssertEqual(secondaryTarget, FileEditTarget(workspaceID: "b9fb95249045d321", root: "shared-docs", path: "notes/runbook.html"))
+        let secViewer = FileViewerModel()
+        await secViewer.load(host: slsHost, path: secondaryPath) { host in
+            try await host.readWorkspaceFile(workspaceID: secondaryTarget.workspaceID, root: secondaryTarget.root, path: secondaryTarget.path, limit: ViewerKind.of(secondaryTarget.path).limit)
+        }
+        XCTAssertEqual(secViewer.text, "<html><body>Runbook v1</body></html>")
+        let secEditor = FileEditor(browse: browse, target: secondaryTarget)
+        secEditor.begin(text: try XCTUnwrap(secViewer.text), base: try XCTUnwrap(secViewer.editBase))
+        secEditor.draft = "<html><body>Runbook v2</body></html>"
+        let savedSecResult = await secEditor.save()
+        _ = try XCTUnwrap(savedSecResult)
+        XCTAssertEqual(slsCore.saves.last?.root, "shared-docs")
+        XCTAssertEqual(slsCore.saves.last?.path, "notes/runbook.html")
+        XCTAssertEqual(slsCore.text(secondaryPath), "<html><body>Runbook v2</body></html>")
+
+        // 4. Truncated preview (> 512 KiB, <= 2 MiB) never edits truncated buffer, upgrades safely via full=true.
+        let largeTarget = try XCTUnwrap(resolveWorkspaceFileTarget(absPath: largePath, preferredWorkspaceID: "b9fb95249045d321", workspaces: slsWorkspaces))
+        let largeViewer = FileViewerModel()
+        await largeViewer.load(host: slsHost, path: largePath) { host in
+            try await host.readWorkspaceFile(workspaceID: largeTarget.workspaceID, root: largeTarget.root, path: largeTarget.path, limit: ViewerKind.of(largeTarget.path).limit)
+        }
+        XCTAssertEqual(largeViewer.partial?.canLoadFull, true)
+        XCTAssertNil(largeViewer.editBase)
+        XCTAssertFalse(FileEditor.offers(path: largePath, text: largeViewer.text, base: largeViewer.editBase, partial: largeViewer.partial != nil))
+
+        // If full read still returns truncated, never clear partial or expose editBase.
+        let rejected = await largeViewer.loadFullForEdit(path: largePath) {
+            .partial(Data(previewPrefix.utf8), FilePartial(shown: 215, total: 3_500_000, canLoadFull: false))
+        }
+        XCTAssertFalse(rejected)
+        XCTAssertNotNil(largeViewer.partial)
+        XCTAssertNil(largeViewer.editBase)
+        XCTAssertNotNil(largeViewer.loadFullError)
+
+        // Real full=true read upgrades to complete source + sha256 and saves cleanly.
+        let upgraded = await largeViewer.loadFullForEdit(path: largePath) {
+            try await slsHost.readWorkspaceFile(workspaceID: largeTarget.workspaceID, root: largeTarget.root, path: largeTarget.path, limit: ViewerKind.of(largeTarget.path).limit, full: true)
+        }
+        XCTAssertTrue(upgraded)
+        XCTAssertNil(largeViewer.partial)
+        XCTAssertEqual(largeViewer.text, fullLarge)
+        XCTAssertTrue(slsCore.reads.contains { $0.full && $0.path == largeTarget.path })
+
+        let largeEditor = FileEditor(browse: browse, target: largeTarget)
+        largeEditor.begin(text: try XCTUnwrap(largeViewer.text), base: try XCTUnwrap(largeViewer.editBase))
+        largeEditor.draft = fullLarge + "Appended.\n"
+        let savedLargeResult = await largeEditor.save()
+        _ = try XCTUnwrap(savedLargeResult)
+        XCTAssertEqual(slsCore.text(largePath), fullLarge + "Appended.\n")
+
+        // Files above 2 MiB (canLoadFull = false) refuse loadFullForEdit.
+        let hugeTarget = try XCTUnwrap(resolveWorkspaceFileTarget(absPath: hugePath, preferredWorkspaceID: "b9fb95249045d321", workspaces: slsWorkspaces))
+        let hugeViewer = FileViewerModel()
+        await hugeViewer.load(host: slsHost, path: hugePath) { host in
+            try await host.readWorkspaceFile(workspaceID: hugeTarget.workspaceID, root: hugeTarget.root, path: hugeTarget.path, limit: ViewerKind.of(hugeTarget.path).limit)
+        }
+        XCTAssertEqual(hugeViewer.partial?.canLoadFull, false)
+        let hugeUpgraded = await hugeViewer.loadFullForEdit(path: hugePath) {
+            try await slsHost.readWorkspaceFile(workspaceID: hugeTarget.workspaceID, root: hugeTarget.root, path: hugeTarget.path, limit: ViewerKind.of(hugeTarget.path).limit, full: true)
+        }
+        XCTAssertFalse(hugeUpgraded)
+
+        await hosts.close()
+    }
 }
 
 private final class EditableHostCore: HostCore {
@@ -374,11 +538,15 @@ private final class EditableHostCore: HostCore {
         var truncated: Bool = false
         var totalSize: UInt64? = nil
         var kind: String? = nil
+        var canLoadFull: Bool = false
+        var fullText: String? = nil
     }
 
     private let lock = NSLock()
     private var hostRow: HostView
     private let workspaces: [Workspace]
+    private let extraRoots: [String: [ExplorerRoot]]
+    private var loadedRoots: [String: [ExplorerRoot]] = [:]
     private var files: [String: Entry]
     private var operations: [String: CoreOperation] = [:]
     private var lastRead: ExplorerFileView?
@@ -388,8 +556,9 @@ private final class EditableHostCore: HostCore {
     private var _saves: [EventWorkspaceFileSave] = []
     private var sequence = 0
 
-    init(saved: SavedHost, workspaces: [Workspace], files: [String: Entry]) {
+    init(saved: SavedHost, workspaces: [Workspace], extraRoots: [String: [ExplorerRoot]] = [:], files: [String: Entry]) {
         self.workspaces = workspaces
+        self.extraRoots = extraRoots
         self.files = files
         self.hostRow = HostView(
             host_id: saved.id,
@@ -424,8 +593,14 @@ private final class EditableHostCore: HostCore {
     }
 
     private func resolveAbs(workspaceID: String, root: String, path: String) -> String? {
-        guard root == homeRoot, let ws = workspaces.first(where: { $0.workspace_id == workspaceID }) else { return nil }
-        let base = ws.path.hasSuffix("/") ? String(ws.path.dropLast()) : ws.path
+        let rootPath: String?
+        if root == homeRoot {
+            rootPath = workspaces.first(where: { $0.workspace_id == workspaceID })?.path
+        } else {
+            rootPath = extraRoots[workspaceID]?.first(where: { $0.id == root })?.path
+        }
+        guard let rootPath else { return nil }
+        let base = rootPath.hasSuffix("/") ? String(rootPath.dropLast()) : rootPath
         return base + "/" + path
     }
 
@@ -433,11 +608,20 @@ private final class EditableHostCore: HostCore {
         lock.lock(); defer { lock.unlock() }
         let event = try JSONDecoder().decode(Event.self, from: bytes)
         switch event {
+        case .workspace_files_list(let list):
+            let roots = extraRoots[list.workspace_id]
+                ?? workspaces.first(where: { $0.workspace_id == list.workspace_id }).map { [ExplorerRoot(id: homeRoot, name: $0.label, path: $0.path, home: true)] }
+                ?? []
+            loadedRoots[list.workspace_id] = roots
+            operations[list.intent_id] = CoreOperation(intent_id: list.intent_id, state: "succeeded", error: nil)
         case .workspace_file_read(let read):
             _reads.append(read)
             if let abs = resolveAbs(workspaceID: read.workspace_id, root: read.root, path: read.path), let entry = files[abs] {
                 let kind = entry.kind ?? ((read.path as NSString).pathExtension.lowercased() == "md" ? "markdown" : "text")
-                let hash = (!entry.truncated && (kind == "text" || kind == "markdown")) ? sha256Hex(entry.text) : nil
+                let servedFull = read.full && entry.fullText != nil
+                let servedText = servedFull ? entry.fullText! : entry.text
+                let truncated = servedFull ? false : entry.truncated
+                let hash = (!truncated && (kind == "text" || kind == "markdown")) ? sha256Hex(servedText) : nil
                 lastRead = ExplorerFileView(
                     workspace_id: read.workspace_id,
                     root: read.root,
@@ -447,14 +631,15 @@ private final class EditableHostCore: HostCore {
                     result: ExplorerReadResult(
                         root: read.root,
                         path: read.path,
-                        size: entry.totalSize ?? UInt64(entry.text.utf8.count),
+                        size: servedFull ? UInt64(servedText.utf8.count) : (entry.totalSize ?? UInt64(servedText.utf8.count)),
                         kind: kind,
-                        encoding: kind == "image" ? "none" : "utf8",
-                        content: entry.text,
-                        truncated: entry.truncated,
+                        encoding: (kind == "image" || kind == "external") ? "none" : "utf8",
+                        content: (kind == "image" || kind == "external") ? "" : servedText,
+                        truncated: truncated,
                         sha256: hash
                     ),
-                    can_edit: _canEdit && !entry.truncated && hash != nil,
+                    can_edit: _canEdit && !truncated && hash != nil,
+                    can_load_full: _canEdit && truncated && entry.canLoadFull,
                     error: nil
                 )
                 operations[read.intent_id] = CoreOperation(intent_id: read.intent_id, state: "succeeded", error: nil)
@@ -473,12 +658,15 @@ private final class EditableHostCore: HostCore {
                 operations[save.intent_id] = CoreOperation(intent_id: save.intent_id, state: "failed", error: LocalError(domain: "explorer", code: "not_found", message: "Not found."))
                 break
             }
-            if !save.overwrite, save.base_sha256 != sha256Hex(entry.text) {
+            let authoritativeText = entry.fullText ?? entry.text
+            if !save.overwrite, save.base_sha256 != sha256Hex(authoritativeText) {
                 operations[save.intent_id] = CoreOperation(intent_id: save.intent_id, state: "failed", error: LocalError(domain: "explorer", code: "conflict", message: "Changed on host."))
                 break
             }
             entry.text = save.content
             entry.truncated = false
+            entry.canLoadFull = false
+            entry.fullText = nil
             entry.totalSize = UInt64(save.content.utf8.count)
             files[abs] = entry
             let newHash = sha256Hex(save.content)
@@ -503,6 +691,11 @@ private final class EditableHostCore: HostCore {
 
     func query(_ selector: String) throws -> Data {
         lock.lock(); defer { lock.unlock() }
+        if selector.hasPrefix("workspace_files:") {
+            let wsID = String(selector.dropFirst("workspace_files:".count))
+            let view = loadedRoots[wsID].map { ExplorerFilesView(workspace_id: wsID, supported: true, loading: false, loaded: true, roots: $0, dirs: [], error: nil) }
+            return try JSONEncoder().encode(ExplorerFilesQuery(api_version: 1, revision: "\(sequence)", data: view, error: nil))
+        }
         switch selector {
         case "hosts":
             return try JSONEncoder().encode(HostsQuery(api_version: 1, revision: "\(sequence)", data: HostsView(items: [hostRow], operations: Array(operations.values)), error: nil))

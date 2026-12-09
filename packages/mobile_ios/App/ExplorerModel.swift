@@ -102,6 +102,7 @@ struct FilePartial: Equatable {
     static let readTextBytes: UInt64 = 512 * 1024
     let shown: UInt64
     let total: UInt64
+    var canLoadFull: Bool = false
     var text: String { "Showing the first \(Self.label(shown))" + (total > shown ? " of \(Self.label(total))" : "") }
     static func label(_ bytes: UInt64) -> String { bytes < 1024 ? "\(bytes) B" : bytes >= 1024 * 1024 ? "\(bytes / (1024 * 1024)) MB" : "\(bytes / 1024) KB" }
 }
@@ -136,7 +137,7 @@ func readOutcome(_ view: ExplorerFileView, limit: UInt32 = ViewerKind.text.limit
             guard let decoded = Data(base64Encoded: result.content) else { return .problem(.unreadable) }
             data = decoded
         } else { data = Data(result.content.utf8) }
-        if result.truncated { return .partial(data, FilePartial(shown: FilePartial.readTextBytes, total: result.size)) }
+        if result.truncated { return .partial(data, FilePartial(shown: FilePartial.readTextBytes, total: result.size, canLoadFull: view.can_load_full)) }
         let editable = view.can_edit && result.kind != "image" && result.encoding != "base64"
         return .bytes(data, sha256: editable ? result.sha256 : nil)
     case "binary": return .unsupported(result.size, result.mime ?? fileTypeLabel(result.path))
@@ -150,7 +151,7 @@ extension CoreHost {
     /// Reads one workspace file through the core (`workspace.files.read`), then always closes the
     /// preview so the body isn't held in core state. Throws only on cancellation.
     func readWorkspaceFile(workspaceID: String, root: String, path: String, limit: UInt32,
-                           wait: Duration = .seconds(30)) async throws -> WorkspaceReadOutcome? {
+                           full: Bool = false, wait: Duration = .seconds(30)) async throws -> WorkspaceReadOutcome? {
         let id = UUID().uuidString
         defer {
             _ = try? send(.workspace_preview_close(EventWorkspacePreviewClose(now_ms: 0, wall_time_ms: 0,
@@ -158,7 +159,7 @@ extension CoreHost {
         }
         do {
             try send(.workspace_file_read(EventWorkspaceFileRead(now_ms: 0, wall_time_ms: 0, intent_id: id,
-                workspace_id: workspaceID, root: root, path: path)))
+                workspace_id: workspaceID, root: root, path: path, full: full)))
             let deadline = ContinuousClock.now.advanced(by: wait)
             repeat {
                 try Task.checkCancellation()
@@ -178,6 +179,39 @@ extension CoreHost {
             return .problem(.failed)
         } catch {
             return .problem(.unavailable)
+        }
+    }
+
+    /// Loads the authoritative root list (`home` + enabled `verde.toml` secondary roots) for
+    /// `workspaceID`, reusing cached `workspace_files:<workspaceID>` roots when already loaded.
+    func loadWorkspaceRoots(workspaceID: String, wait: Duration = .seconds(30)) async throws -> [ExplorerRoot] {
+        guard !workspaceID.isEmpty else { return [] }
+        let selector = "workspace_files:\(workspaceID)"
+        if let data = try? query(selector),
+           let cached = try? JSONDecoder().decode(ExplorerFilesQuery.self, from: data).data,
+           cached.loaded, !cached.roots.isEmpty {
+            return cached.roots
+        }
+        let id = UUID().uuidString
+        do {
+            try send(.workspace_files_list(EventWorkspaceFilesList(now_ms: 0, wall_time_ms: 0,
+                intent_id: id, workspace_id: workspaceID, root: nil, path: nil)))
+            let deadline = ContinuousClock.now.advanced(by: wait)
+            repeat {
+                try Task.checkCancellation()
+                let operations = try JSONDecoder().decode(OperationsQuery.self, from: query("operations"))
+                if let op = operations.data?.items.first(where: { $0.intent_id == id }), op.state != "pending" {
+                    guard op.state == "succeeded" else { return [] }
+                    let data = try query(selector)
+                    return (try? JSONDecoder().decode(ExplorerFilesQuery.self, from: data).data?.roots) ?? []
+                }
+                try await Task.sleep(for: .milliseconds(50))
+            } while ContinuousClock.now < deadline
+            return []
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return []
         }
     }
 }

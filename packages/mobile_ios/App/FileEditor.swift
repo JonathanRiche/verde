@@ -77,10 +77,10 @@ final class FileEditor {
     }
 
     /// The viewer shows complete text the core marked editable (`can_edit`, carried as `base`):
-    /// plain text, code or markdown, never images, PDFs, SVG/HTML previews, audio or cut reads.
+    /// plain text, code, markdown, HTML, or SVG source; never raster images, PDFs, audio, or cut reads.
     static func offers(path: String, text: String?, base: String?, partial: Bool) -> Bool {
         guard text != nil, !partial, let base, !base.isEmpty else { return false }
-        return [.text, .markdown].contains(ViewerKind.of(path))
+        return [.text, .markdown, .html, .svg].contains(ViewerKind.of(path))
     }
 
     /// Edit is shown: the file qualifies and no save said this device can't edit.

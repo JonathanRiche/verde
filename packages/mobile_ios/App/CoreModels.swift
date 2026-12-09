@@ -5922,6 +5922,7 @@ struct EventWorkspaceFileRead: Codable {
     var `workspace_id`: String
     var `root`: String
     var `path`: String
+    var `full`: Bool = false
 }
 
 extension EventWorkspaceFileRead {
@@ -5933,6 +5934,7 @@ extension EventWorkspaceFileRead {
         case `workspace_id`
         case `root`
         case `path`
+        case `full`
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -5945,6 +5947,9 @@ extension EventWorkspaceFileRead {
         self.`workspace_id` = try c.decode(String.self, forKey: .`workspace_id`)
         self.`root` = try c.decode(String.self, forKey: .`root`)
         self.`path` = try c.decode(String.self, forKey: .`path`)
+        if !c.contains(.`full`) { self.`full` = false } else {
+        self.`full` = try c.decode(Bool.self, forKey: .`full`)
+        }
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -5955,6 +5960,7 @@ extension EventWorkspaceFileRead {
         try c.encode(self.`workspace_id`, forKey: .`workspace_id`)
         try c.encode(self.`root`, forKey: .`root`)
         try c.encode(self.`path`, forKey: .`path`)
+        try c.encode(self.`full`, forKey: .`full`)
         var tag = encoder.container(keyedBy: ModelDiscriminator.self)
         try tag.encode("workspace_file_read", forKey: .type)
     }
@@ -13364,6 +13370,7 @@ struct ExplorerFileView: Codable {
     var `loading`: Bool = false
     var `result`: ExplorerReadResult? = nil
     var `can_edit`: Bool = false
+    var `can_load_full`: Bool = false
     var `error`: LocalError? = nil
 }
 
@@ -13376,6 +13383,7 @@ extension ExplorerFileView {
         case `loading`
         case `result`
         case `can_edit`
+        case `can_load_full`
         case `error`
     }
     init(from decoder: Decoder) throws {
@@ -13401,6 +13409,9 @@ extension ExplorerFileView {
         if !c.contains(.`can_edit`) { self.`can_edit` = false } else {
         self.`can_edit` = try c.decode(Bool.self, forKey: .`can_edit`)
         }
+        if !c.contains(.`can_load_full`) { self.`can_load_full` = false } else {
+        self.`can_load_full` = try c.decode(Bool.self, forKey: .`can_load_full`)
+        }
         if !c.contains(.`error`) { self.`error` = nil } else {
         self.`error` = try c.decodeIfPresent(LocalError.self, forKey: .`error`)
         }
@@ -13414,6 +13425,7 @@ extension ExplorerFileView {
         try c.encode(self.`loading`, forKey: .`loading`)
         try c.encode(self.`result`, forKey: .`result`)
         try c.encode(self.`can_edit`, forKey: .`can_edit`)
+        try c.encode(self.`can_load_full`, forKey: .`can_load_full`)
         try c.encode(self.`error`, forKey: .`error`)
     }
 }

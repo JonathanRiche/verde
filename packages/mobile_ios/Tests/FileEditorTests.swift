@@ -46,11 +46,11 @@ final class FileEditorTests: XCTestCase {
         LocalError(domain: "explorer", code: code, message: message, retryable: retryable)
     }
 
-    private func fileView(kind: String = "text", path: String = "src/a.swift", truncated: Bool = false, canEdit: Bool = true) -> ExplorerFileView {
+    private func fileView(kind: String = "text", path: String = "src/a.swift", truncated: Bool = false, canEdit: Bool = true, canLoadFull: Bool = false) -> ExplorerFileView {
         ExplorerFileView(workspace_id: "w", root: "home", path: path,
                          result: ExplorerReadResult(root: "home", path: path, size: 5, kind: kind, encoding: "utf8", content: "hello",
                                                     truncated: truncated, sha256: truncated ? nil : baseHash),
-                         can_edit: canEdit)
+                         can_edit: canEdit, can_load_full: canLoadFull)
     }
 
     func testEditIsOfferedOnlyForCompleteEditableText() {
@@ -58,12 +58,13 @@ final class FileEditorTests: XCTestCase {
         XCTAssertEqual(readOutcome(fileView()), .bytes(hello, sha256: baseHash))
         XCTAssertEqual(readOutcome(fileView(kind: "markdown", path: "README.md")), .bytes(hello, sha256: baseHash))
         XCTAssertEqual(readOutcome(fileView(canEdit: false)), .bytes(hello))
-        guard case .partial? = readOutcome(fileView(truncated: true)) else { return XCTFail("A cut read is partial") }
+        guard case .partial(_, let cut)? = readOutcome(fileView(truncated: true, canEdit: false, canLoadFull: true)) else { return XCTFail("A cut read is partial") }
+        XCTAssertTrue(cut.canLoadFull)
 
-        for path in ["src/a.swift", "README.md", "Makefile", "notes.txt", "/w/src/main.zig"] {
+        for path in ["src/a.swift", "README.md", "Makefile", "notes.txt", "/w/src/main.zig", "logo.svg", "index.html", "report.htm"] {
             XCTAssertTrue(FileEditor.offers(path: path, text: "x", base: baseHash, partial: false), path)
         }
-        for path in ["logo.svg", "index.html", "a.png", "doc.pdf", "voice.mp3", "plan.docx"] {
+        for path in ["a.png", "doc.pdf", "voice.mp3", "plan.docx"] {
             XCTAssertFalse(FileEditor.offers(path: path, text: "x", base: baseHash, partial: false), path)
         }
         XCTAssertFalse(FileEditor.offers(path: "a.swift", text: "x", base: baseHash, partial: true))

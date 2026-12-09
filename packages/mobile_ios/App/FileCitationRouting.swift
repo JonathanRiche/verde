@@ -82,6 +82,61 @@ func resolveWorkspaceFileTarget(
     return best
 }
 
+/// Resolves `absPath` to an authoritative `(workspaceID, root, relativePath)` target, lazily
+/// querying `workspace.files.list` (roots only) when `absPath` lies outside workspace home roots
+/// and the Files tab has not been visited yet. Root IDs come strictly from the host's root listing.
+func resolveWorkspaceEditTarget(
+    host: CoreHost,
+    absPath: String?,
+    preferredWorkspaceID: String,
+    workspaces: [Workspace],
+    knownRoots: [ExplorerRoot] = [],
+    loadRoots: ((CoreHost, String) async throws -> [ExplorerRoot])? = nil
+) async -> FileEditTarget? {
+    if let direct = resolveWorkspaceFileTarget(
+        absPath: absPath,
+        preferredWorkspaceID: preferredWorkspaceID,
+        workspaces: workspaces,
+        explorerRoots: knownRoots
+    ) {
+        return direct
+    }
+    guard let absPath, let normPath = normalizeAbsolutePath(absPath) else { return nil }
+    var candidates: [String] = []
+    func appendCandidate(_ id: String) {
+        guard !id.isEmpty, id != companionsWorkspaceID, !candidates.contains(id) else { return }
+        candidates.append(id)
+    }
+    appendCandidate(preferredWorkspaceID)
+    for ws in workspaces {
+        let matchesBinding = ws.repositories.contains { repo in
+            repo.bindings.contains { $0.availability == "available" && pathWithinRoot(normPath, root: $0.root_path) }
+        }
+        if matchesBinding { appendCandidate(ws.workspace_id) }
+    }
+    for ws in workspaces {
+        appendCandidate(ws.workspace_id)
+    }
+    for wsID in candidates {
+        let roots: [ExplorerRoot]
+        if let loadRoots {
+            roots = (try? await loadRoots(host, wsID)) ?? []
+        } else {
+            roots = (try? await host.loadWorkspaceRoots(workspaceID: wsID)) ?? []
+        }
+        guard !roots.isEmpty else { continue }
+        if let matched = resolveWorkspaceFileTarget(
+            absPath: normPath,
+            preferredWorkspaceID: wsID,
+            workspaces: [],
+            explorerRoots: roots
+        ) {
+            return matched
+        }
+    }
+    return nil
+}
+
 /// Lexical path-boundary check mirroring gateway `served_files.pathWithinRoot` and desktop `locate`:
 /// `/w/mirage` contains `/w/mirage` and `/w/mirage/a`, never `/w/mirage-other/a`.
 func pathWithinRoot(_ absPath: String, root: String) -> Bool {

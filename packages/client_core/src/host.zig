@@ -143,7 +143,7 @@ pub const Host = struct {
         defer tx.deinit();
         const event = try parseLimit(tx.allocator(), input, MAX_HTTP_INPUT);
         // A draft carries one attached file's bytes per event (chat.MAX_FILE_BYTES).
-        if (input.len > MAX_INPUT and !eq(try string(event, "type"), "http_response") and !eq(try string(event, "type"), "ws_message") and !eq(try string(event, "type"), "draft_set")) return error.ResourceLimit;
+        if (input.len > MAX_INPUT and !eq(try string(event, "type"), "http_response") and !eq(try string(event, "type"), "ws_message") and !eq(try string(event, "type"), "draft_set") and !eq(try string(event, "type"), "workspace_file_save")) return error.ResourceLimit;
         try tx.apply(event);
         try sync.pump(&tx);
         try terminal.pump(&tx);

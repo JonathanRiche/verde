@@ -41,13 +41,14 @@ pub const MAX_PATH_BYTES = 4096;
 pub const MAX_ROOT_ID_BYTES = 256;
 /// Enough unchanged context to show a whole file around its changes.
 pub const MAX_CONTEXT_LINES: u32 = 1_000_000;
-/// Paired clients have a 1 MiB transport cap: leave room for JSON escaping
-/// and base64's 4/3 growth.
+/// Paired clients default preview read cap (fast initial preview).
 pub const READ_TEXT_BYTES: u64 = 512 * 1024;
 pub const READ_IMAGE_BYTES: u64 = 600 * 1024;
-/// Largest text a save sends: the read cap, so a file that was read whole
-/// can be saved (the daemon's `MAX_WRITE_BYTES`).
-pub const SAVE_TEXT_BYTES: u64 = READ_TEXT_BYTES;
+/// Full-source read/write cap for editing files that exceed the 512 KiB preview cap
+/// (matches the daemon's `DEFAULT_TEXT_BYTES` and `MAX_WRITE_BYTES`, staying safely
+/// under the 8 MiB RPC ceiling after JSON escaping).
+pub const EDIT_TEXT_BYTES: u64 = 2 * 1024 * 1024;
+pub const SAVE_TEXT_BYTES: u64 = EDIT_TEXT_BYTES;
 pub const HOME_ROOT_ID = "home";
 /// Runtime capability of hosts that serve `workspace.files.write`.
 pub const WRITE_CAPABILITY = "workspace.files.write.v1";
@@ -141,6 +142,10 @@ pub const FileView = struct {
     /// markdown, not truncated, with a `sha256`, on a host that serves
     /// `workspace.files.write` and a device with `chat:write`.
     can_edit: bool = false,
+    /// True when a preview read was truncated at `READ_TEXT_BYTES` but the
+    /// complete UTF-8 file fits within `EDIT_TEXT_BYTES` and this device is
+    /// authorized to load the complete source for editing (`full: true`).
+    can_load_full: bool = false,
     @"error": ?h.LocalError = null,
 };
 
@@ -208,7 +213,8 @@ pub fn owns(tag: []const u8) bool {
 }
 
 pub fn receiptFields(tag: []const u8) ?[]const u8 {
-    if (eq(tag, "workspace_files_list") or eq(tag, "workspace_file_read")) return "workspace_id root path";
+    if (eq(tag, "workspace_files_list")) return "workspace_id root path";
+    if (eq(tag, "workspace_file_read")) return "workspace_id root path full";
     if (eq(tag, "workspace_changes_open") or eq(tag, "workspace_changes_close") or eq(tag, "workspace_preview_close")) return "workspace_id";
     if (eq(tag, "workspace_file_patch")) return "workspace_id root path context_lines";
     if (eq(tag, "workspace_file_save")) return "workspace_id root path content base_sha256 overwrite";
@@ -216,7 +222,7 @@ pub fn receiptFields(tag: []const u8) ?[]const u8 {
 }
 
 const ListIntent = struct { root: ?[]const u8 = null, path: ?[]const u8 = null };
-const ReadIntent = struct { root: []const u8, path: []const u8 };
+const ReadIntent = struct { root: []const u8, path: []const u8, full: bool = false };
 const SaveIntent = struct { root: []const u8, path: []const u8, content: []const u8, base_sha256: ?[]const u8 = null, overwrite: bool = false };
 
 pub fn validate(a: A, tag: []const u8, v: V) E!void {
@@ -287,7 +293,12 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, v: V) E!void {
         if (!s.file.supported) return receipt(tx, id, "failed", failure("unsupported", "Update verde on the computer to preview files."));
         // A newer preview replaces the one on screen; the older response is dropped.
         s.file = .{ .workspace_id = try a.dupe(u8, ws), .root = r.root, .path = r.path, .loading = true };
-        s.file_id = try rpc.request(tx, "workspace.files.read", .{ .workspace_id = ws, .root = r.root, .path = r.path, .max_bytes = READ_TEXT_BYTES, .max_image_bytes = READ_IMAGE_BYTES }, read);
+        s.file_id = try rpc.request(
+            tx,
+            "workspace.files.read",
+            .{ .workspace_id = ws, .root = r.root, .path = r.path, .max_bytes = if (r.full) EDIT_TEXT_BYTES else READ_TEXT_BYTES, .max_image_bytes = if (r.full) @as(u64, 0) else READ_IMAGE_BYTES },
+            if (r.full) read_full else read,
+        );
         return track(tx, .read, id, ws, r.root, r.path, s.file_id.?);
     }
     if (saving) {
@@ -306,7 +317,7 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, v: V) E!void {
         if (!r.overwrite) return sendSave(tx, id, ws, r.root, r.path, r.content, r.base_sha256.?);
         // Overwrite: read the file's current hash, then save over it.
         s.save_content = r.content;
-        const read_id = rpc.request(tx, "workspace.files.read", .{ .workspace_id = ws, .root = r.root, .path = r.path, .max_bytes = READ_TEXT_BYTES, .max_image_bytes = 0 }, read) catch |err|
+        const read_id = rpc.request(tx, "workspace.files.read", .{ .workspace_id = ws, .root = r.root, .path = r.path, .max_bytes = EDIT_TEXT_BYTES, .max_image_bytes = 0 }, read_full) catch |err|
             return saveRequestFailed(tx, id, err);
         s.save_id = read_id;
         return track(tx, .save_read, id, ws, r.root, r.path, read_id);
@@ -406,7 +417,7 @@ pub fn query(a: A, s: *const h.State, selector: []const u8) E!?V {
         return try h.parse(a, try h.encode(a, ChangesView{ .workspace_id = ws }));
     }
     if (eq(selector, "workspace_patch")) return try h.parse(a, try h.encode(a, e.patch));
-    if (eq(selector, "workspace_file")) return try h.parse(a, try h.encode(a, e.file));
+    if (eq(selector, "workspace_file")) return try h.parseLimit(a, try h.encode(a, e.file), h.MAX_HTTP_INPUT);
     if (eq(selector, "workspace_file_save")) return try h.parse(a, try h.encode(a, e.save));
     return null;
 }
@@ -447,9 +458,10 @@ fn hasChanges(s: *const State, ws: []const u8) bool {
 }
 
 const read: rpc.Options = .{ .mutation = false, .intent_id = "@explore" };
+const read_full: rpc.Options = .{ .mutation = false, .intent_id = "@explore", .timeout_ms = 30_000, .large_payload = true };
 /// A save is not replayed after an auth refresh; the hash guard makes a retry
 /// by the user safe (an applied save then answers `conflict`).
-const write: rpc.Options = .{ .mutation = true, .retry_auth = false, .intent_id = "@explore", .timeout_ms = 30_000 };
+const write: rpc.Options = .{ .mutation = true, .retry_auth = false, .intent_id = "@explore", .timeout_ms = 30_000, .large_payload = true };
 
 fn track(tx: *h.Transaction, kind: Kind, intent_id: []const u8, ws: []const u8, root: []const u8, path: []const u8, id: u64) E!void {
     try add(Request, tx.allocator(), &tx.state.explorer.requests, .{ .id = id, .kind = kind, .intent_id = intent_id, .workspace_id = ws, .root = root, .path = path });
@@ -549,6 +561,7 @@ fn readFile(tx: *h.Transaction, r: Request, result: rpc.Result) E!void {
     }
     s.file.result = data;
     s.file.can_edit = editable(&tx.state, data);
+    s.file.can_load_full = loadableFullForEdit(&tx.state, data);
     s.file.@"error" = null;
     receipt(tx, r.intent_id, "succeeded", null);
 }
@@ -641,6 +654,15 @@ fn hostWrites(state: *const h.State) bool {
 /// This device may save `data` back to this host.
 fn editable(state: *const h.State, data: ReadResult) bool {
     return editableResult(data) and hostWrites(state) and scoped(state, "repository:read") and scoped(state, "chat:write");
+}
+
+/// A truncated preview read can be safely upgraded to a full-source read for editing
+/// when the complete UTF-8 file fits within `EDIT_TEXT_BYTES` and this device has write access.
+fn loadableFullForEdit(state: *const h.State, data: ReadResult) bool {
+    if (!data.truncated) return false;
+    if (!(eq(data.kind, "text") or eq(data.kind, "markdown")) or !eq(data.encoding, "utf8")) return false;
+    if (data.size == 0 or data.size > EDIT_TEXT_BYTES) return false;
+    return hostWrites(state) and scoped(state, "repository:read") and scoped(state, "chat:write");
 }
 
 /// Complete text the host hashed whole and a save may replace.

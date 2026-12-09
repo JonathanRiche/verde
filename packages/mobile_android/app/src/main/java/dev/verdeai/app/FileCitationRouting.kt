@@ -69,6 +69,46 @@ internal fun resolveWorkspaceFileTarget(
     return best
 }
 
+/**
+ * Resolves [absPath] to an authoritative `(workspaceId, root, relativePath)` target, lazily
+ * querying `workspace.files.list` (roots only) when [absPath] lies outside workspace home roots
+ * and the Files tab has not been visited yet. Preserves server-side root authorization: root IDs
+ * come strictly from the host's own root listing.
+ */
+internal suspend fun resolveWorkspaceEditTarget(
+    host: dev.verdeai.core.CoreHost,
+    absPath: String?,
+    preferredWorkspaceId: String,
+    workspaces: List<Workspace>,
+    knownRoots: List<ExplorerRoot> = emptyList(),
+    loadRoots: suspend (dev.verdeai.core.CoreHost, String) -> List<ExplorerRoot> = ::loadWorkspaceRoots,
+): WorkspaceFileTarget? {
+    resolveWorkspaceFileTarget(absPath, preferredWorkspaceId, workspaces, knownRoots)?.let { return it }
+    val normPath = absPath?.let(::normalizeAbsolutePath) ?: return null
+    val candidates = LinkedHashSet<String>()
+    if (preferredWorkspaceId.isNotEmpty() && preferredWorkspaceId != COMPANIONS_WORKSPACE_ID) {
+        candidates += preferredWorkspaceId
+    }
+    // Check workspaces whose repository bindings advertise a matching root first, then remaining workspaces.
+    for (ws in workspaces) {
+        val matchesBinding = ws.repositories.any { repo ->
+            repo.bindings.any { it.availability == "available" && pathWithinRoot(normPath, it.root_path) }
+        }
+        if (matchesBinding) candidates += ws.workspace_id
+    }
+    for (ws in workspaces) {
+        if (ws.workspace_id.isNotEmpty() && ws.workspace_id != COMPANIONS_WORKSPACE_ID) {
+            candidates += ws.workspace_id
+        }
+    }
+    for (wsId in candidates) {
+        val roots = loadRoots(host, wsId)
+        if (roots.isEmpty()) continue
+        resolveWorkspaceFileTarget(normPath, wsId, emptyList(), roots)?.let { return it }
+    }
+    return null
+}
+
 /** One authorized `(host, workspace)` candidate whose shared root contains an absolute file path. */
 internal data class FileCitationTarget(
     val hostId: String,

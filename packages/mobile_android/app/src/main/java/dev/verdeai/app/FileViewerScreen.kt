@@ -130,6 +130,10 @@ internal fun FileRoute(
                     reader = editTarget?.let { t -> { host -> readWorkspaceFile(host, t.workspaceId, t.root, t.path) } },
                     previewRoot = root,
                     saver = editTarget?.let { t -> { host, save -> saveWorkspaceFile(host, t.workspaceId, t.root, t.path, save) } },
+                    fullReader = editTarget?.let { t -> { host -> readWorkspaceFile(host, t.workspaceId, t.root, t.path, full = true) } },
+                    targetResolver = if (editTarget == null && resolved != null) {
+                        { host -> resolveWorkspaceEditTarget(host, resolved, workspaceId, workspaces?.items.orEmpty(), explorerRoots) }
+                    } else null,
                 )
             }
         })
@@ -200,8 +204,15 @@ internal fun FileViewerScreen(
             else TextButton(onClick = { model.saveEdit() }, enabled = dirty && state.editBase != null,
                 modifier = buttonModifier.named("Save file")) { Text("Save") }
         } else {
-            if (model.canEdit(state)) TextButton(onClick = { selection?.clear(); model.startEdit() },
-                modifier = buttonModifier.named("Edit file")) { Text("Edit") }
+            if (state.loadingFullForEdit) {
+                CircularProgressIndicator(Modifier.padding(12.dp).size(24.dp).named("Loading full file"), strokeWidth = 2.dp)
+            } else if (model.canEdit(state)) {
+                TextButton(onClick = { selection?.clear(); model.startEdit() },
+                    modifier = buttonModifier.named("Edit file")) { Text("Edit") }
+            } else if (model.canLoadFullForEdit(state)) {
+                TextButton(onClick = { selection?.clear(); model.loadFullAndStartEdit() },
+                    modifier = buttonModifier.named("Load full file to edit")) { Text("Edit") }
+            }
             if (showWidthToggle) TextButton(
                 onClick = { fullWidth = !fullWidth; ViewerPreferences.markdownFullWidth = fullWidth },
                 modifier = buttonModifier.named(if (fullWidth) "Readable width" else "Full width").testTag(FILE_WIDTH_TOGGLE_TAG),
@@ -218,7 +229,16 @@ internal fun FileViewerScreen(
         when {
             content != null && editing -> edit?.let { TextEditor(model, it) }
             content != null -> Column(Modifier.fillMaxSize()) {
-                state.partial?.let { PartialBanner(it, if (model.path != null) download else null, saving) }
+                state.partial?.let {
+                    PartialBanner(
+                        partial = it,
+                        onLoadFull = if (model.canLoadFullForEdit(state) || state.loadingFullForEdit) model::loadFullAndStartEdit else null,
+                        loadingFull = state.loadingFullForEdit,
+                        loadFullError = state.loadFullError,
+                        onDownload = if (model.path != null) download else null,
+                        saving = saving,
+                    )
+                }
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     when (content) {
                         is FileContent.Text -> TextFile(content, target)
@@ -407,14 +427,34 @@ internal fun downloadFailureText(problem: FileProblem): String = when (problem) 
 internal fun partialText(partial: FilePartial): String =
     "Showing the first ${sizeLabel(partial.shown)}" + if (partial.total > partial.shown) " of ${sizeLabel(partial.total)}" else ""
 
-/** One line above a cut file, with the toolbar's Download for the whole file. */
+/** One line above a cut file, with optional full-source load for editing and Download for the whole file. */
 @Composable
-private fun PartialBanner(partial: FilePartial, onDownload: (() -> Unit)?, saving: Boolean) {
-    Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant).heightIn(min = 40.dp)
-        .padding(start = 12.dp, end = 4.dp).testTag(FILE_PARTIAL_TAG), verticalAlignment = Alignment.CenterVertically) {
-        Text(partialText(partial), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, maxLines = 1,
-            overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        if (onDownload != null) TextButton(onClick = onDownload, enabled = !saving) { Text("Download") }
+private fun PartialBanner(
+    partial: FilePartial,
+    onLoadFull: (() -> Unit)?,
+    loadingFull: Boolean,
+    loadFullError: String?,
+    onDownload: (() -> Unit)?,
+    saving: Boolean,
+) {
+    Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant).testTag(FILE_PARTIAL_TAG)) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 40.dp).padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(partialText(partial), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, maxLines = 1,
+                overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (onLoadFull != null) {
+                TextButton(onClick = onLoadFull, enabled = !loadingFull && !saving) {
+                    Text(if (loadingFull) "Loading…" else "Load full to edit")
+                }
+            }
+            if (onDownload != null) TextButton(onClick = onDownload, enabled = !saving) { Text("Download") }
+        }
+        loadFullError?.let { message ->
+            SelectionContainer(modifier = Modifier.pointerHoverIcon(PointerIcon.Text)) {
+                Text(message, Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.errorContainer)
+                    .padding(horizontal = 12.dp, vertical = 6.dp).testTag(FILE_EDIT_ERROR_TAG),
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer)
+            }
+        }
     }
 }
 

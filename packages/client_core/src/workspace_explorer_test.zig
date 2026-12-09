@@ -77,8 +77,8 @@ const Fixture = struct {
     }
     fn params(f: *Fixture, method: []const u8) !V {
         const call = try f.find(method);
-        const bytes = try @import("auth.zig").decode64(f.a(), call.body_base64);
-        return p.get(try h.parse(f.a(), bytes), "params");
+        const bytes = try @import("auth.zig").decode64Limit(f.a(), call.body_base64, h.MAX_HTTP_INPUT);
+        return p.get(try h.parseLimit(f.a(), bytes, h.MAX_HTTP_INPUT), "params");
     }
     fn respond(f: *Fixture, call: rpc.Call, body: []const u8) !V {
         return f.event("http_response", .{ .effect_id = call.effect_id, .generation = try std.fmt.allocPrint(f.a(), "{d}", .{f.host.state.generation}), .status = 200, .headers = .{}, .body_base64 = try rpc.encodeBase64(f.a(), body), .@"error" = @as(?u8, null) });
@@ -92,7 +92,7 @@ const Fixture = struct {
         return f.respond(call, try h.encode(f.a(), .{ .jsonrpc = "2.0", .id = call.id, .@"error" = .{ .code = code, .message = "rejected" } }));
     }
     fn query(f: *Fixture, selector: []const u8) !V {
-        const q = try h.parse(f.a(), try f.host.query(selector, f.a()));
+        const q = try h.parseLimit(f.a(), try f.host.query(selector, f.a()), h.MAX_HTTP_INPUT);
         try expect(p.get(q, "error") == .null);
         return p.get(q, "data");
     }
@@ -368,7 +368,7 @@ test "file save refuses without chat:write, on old hosts and for bad input" {
     try eql("unsupported", (try g.receipt(old)).@"error".?.code);
     g.host.state.rpc.runtime_capabilities = write_capabilities;
     const Bad = struct { root: []const u8 = "home", path: []const u8 = "a", content: []const u8 = "x", base_sha256: ?[]const u8 = hash_a, code: []const u8 };
-    const big = try g.a().alloc(u8, 512 * 1024 + 1);
+    const big = try g.a().alloc(u8, 2 * 1024 * 1024 + 1);
     @memset(big, 'a');
     for ([_]Bad{
         .{ .path = "../a", .code = "invalid_path" },
@@ -391,4 +391,65 @@ test "file save refuses without chat:write, on old hosts and for bad input" {
     try expect(!p.yes(p.get(try g.query("workspace_file_save"), "supported")));
     const again = try g.intent("workspace_file_save", .{ .workspace_id = "ws-1", .root = "home", .path = "a", .content = "x", .base_sha256 = hash_a });
     try eql("unsupported", (try g.receipt(again)).@"error".?.code);
+}
+
+test "truncated preview above 512 KiB offers full-source read and safe edit up to 2 MiB" {
+    var f = try Fixture.init(read_scopes);
+    defer f.deinit();
+    f.host.state.rpc.runtime_capabilities = write_capabilities;
+
+    // 1) Initial preview read at 512 KiB cap returns truncated=true: can_edit=false, can_load_full=true.
+    _ = try f.intent("workspace_file_read", .{ .workspace_id = "ws-1", .root = "home", .path = "large.html" });
+    try expect(p.uint(p.get(try f.params("workspace.files.read"), "max_bytes")).? == 512 * 1024);
+    _ = try f.replyJson("workspace.files.read",
+        \\{"root":"home","path":"large.html","size":700000,"kind":"text","encoding":"utf8","content":"<html>preview","truncated":true}
+    );
+    const preview = try f.query("workspace_file");
+    try expect(!p.yes(p.get(preview, "can_edit")));
+    try expect(p.yes(p.get(preview, "can_load_full")));
+
+    // 2) Full-source read (`full: true`) uses 2 MiB max_bytes and large_payload (8 MiB response cap).
+    const full_len: usize = 600 * 1024;
+    const full_body = try f.a().alloc(u8, full_len);
+    @memset(full_body, 'x');
+    _ = try f.intent("workspace_file_read", .{ .workspace_id = "ws-1", .root = "home", .path = "large.html", .full = true });
+    try expect(p.uint(p.get(try f.params("workspace.files.read"), "max_bytes")).? == 2 * 1024 * 1024);
+    const full_reply = try std.fmt.allocPrint(
+        f.a(),
+        "{{\"root\":\"home\",\"path\":\"large.html\",\"size\":{d},\"kind\":\"text\",\"encoding\":\"utf8\",\"content\":\"{s}\",\"truncated\":false,\"sha256\":\"{s}\"}}",
+        .{ full_len, full_body, hash_a },
+    );
+    _ = try f.replyJson("workspace.files.read", full_reply);
+    const full_view = try f.query("workspace_file");
+    try expect(p.yes(p.get(full_view, "can_edit")));
+    try expect(!p.yes(p.get(full_view, "can_load_full")));
+
+    // 3) Saving complete > 512 KiB source succeeds with base_sha256 guard.
+    const save_id = try f.intent("workspace_file_save", .{ .workspace_id = "ws-1", .root = "home", .path = "large.html", .content = full_body, .base_sha256 = hash_a });
+    try eql(hash_a, p.s(try f.params("workspace.files.write"), "base_sha256"));
+    _ = try f.replyJson("workspace.files.write",
+        \\{"root":"home","path":"large.html","size":614400,"sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+    );
+    try eql("succeeded", (try f.receipt(save_id)).state);
+
+    // 4) Files larger than 2 MiB never advertise can_load_full.
+    _ = try f.intent("workspace_file_read", .{ .workspace_id = "ws-1", .root = "home", .path = "huge.log" });
+    _ = try f.replyJson("workspace.files.read",
+        \\{"root":"home","path":"huge.log","size":3000000,"kind":"text","encoding":"utf8","content":"head","truncated":true}
+    );
+    const huge = try f.query("workspace_file");
+    try expect(!p.yes(p.get(huge, "can_edit")));
+    try expect(!p.yes(p.get(huge, "can_load_full")));
+
+    // 5) Read-only device (no chat:write) never advertises can_load_full.
+    var ro = try Fixture.init(&.{ "chat:read", "repository:read" });
+    defer ro.deinit();
+    ro.host.state.rpc.runtime_capabilities = write_capabilities;
+    _ = try ro.intent("workspace_file_read", .{ .workspace_id = "ws-1", .root = "home", .path = "large.svg" });
+    _ = try ro.replyJson("workspace.files.read",
+        \\{"root":"home","path":"large.svg","size":700000,"kind":"text","mime":"image/svg+xml","encoding":"utf8","content":"<svg>","truncated":true}
+    );
+    const ro_view = try ro.query("workspace_file");
+    try expect(!p.yes(p.get(ro_view, "can_edit")));
+    try expect(!p.yes(p.get(ro_view, "can_load_full")));
 }

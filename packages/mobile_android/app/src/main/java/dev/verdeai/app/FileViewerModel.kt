@@ -286,8 +286,14 @@ internal data class FileViewState(
     val retryable: Boolean = false,
     /** Set when the host sent only the file's first bytes. */
     val partial: FilePartial? = null,
-    /** Set when this complete text may be edited and saved back (Files tab, `can_edit`). */
+    /** Set when this complete text may be edited and saved back (`can_edit`). */
     val editBase: EditBase? = null,
+    /** True when a truncated preview can be upgraded to a complete full-source read for editing. */
+    val canLoadFullForEdit: Boolean = false,
+    /** True while loading the complete source before opening the editor. */
+    val loadingFullForEdit: Boolean = false,
+    /** Inline error if upgrading a truncated preview to full source failed (never opens truncated editor). */
+    val loadFullError: String? = null,
 )
 
 /**
@@ -413,11 +419,15 @@ internal class FileViewerModel(
     val path: String?,
     private val decoders: FileDecoders = AndroidFileDecoders,
     private val waitMs: Long = WAIT_MS,
-    /** Alternate source (Files tab: `workspace.files.read`): bytes, a failed state, or null for the `/api/file` fetch. */
+    /** Alternate source (`workspace.files.read`): bytes, a failed state, or null for the `/api/file` fetch. */
     private val reader: (suspend (CoreHost) -> Any?)? = null,
     val previewRoot: String? = null,
-    /** Saves edited text (Files tab: `workspace.files.write`); null means the file is read-only here. */
+    /** Saves edited text (`workspace.files.write`); null means the file is read-only here unless [targetResolver] resolves one. */
     private val saver: (suspend (CoreHost, FileSave) -> SaveOutcome)? = null,
+    /** Full-source reader (`workspace.files.read` with `full = true`) for files above the 512 KiB preview cap. */
+    private val fullReader: (suspend (CoreHost) -> Any?)? = null,
+    /** Lazy resolver for authorized secondary workspace roots when Files has not been visited yet. */
+    private val targetResolver: (suspend (CoreHost) -> WorkspaceFileTarget?)? = null,
 ) : ViewModel(), HighlightSource {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mutableState = MutableStateFlow(FileViewState(loading = path != null,
@@ -427,6 +437,8 @@ internal class FileViewerModel(
     val limit = viewerLimit(kind)
     private var core: CoreHost? = null
     private var job: Job? = null
+    private var fullLoadJob: Job? = null
+    private var resolvedTarget: WorkspaceFileTarget? = null
     private val highlights = RenderCache(64).highlight
     private val highlightLock = Any()
     private val mutableDownload = MutableStateFlow<DownloadStatus>(DownloadStatus.Idle)
@@ -499,8 +511,22 @@ internal class FileViewerModel(
     /** Clears a reported save result. */
     fun downloadShown() { if (download.value != DownloadStatus.Saving) mutableDownload.value = DownloadStatus.Idle }
 
-    /** Edit is offered for complete Text/Markdown/code the host said this device may save. */
-    fun canEdit(s: FileViewState = state.value) = saver != null && s.editBase != null && !s.loading && s.partial == null &&
+    private fun activeReader(): (suspend (CoreHost) -> Any?)? =
+        reader ?: resolvedTarget?.let { t -> { host -> readWorkspaceFile(host, t.workspaceId, t.root, t.path) } }
+
+    private fun activeFullReader(): (suspend (CoreHost) -> Any?)? =
+        fullReader ?: resolvedTarget?.let { t -> { host -> readWorkspaceFile(host, t.workspaceId, t.root, t.path, full = true) } }
+
+    private fun activeSaver(): (suspend (CoreHost, FileSave) -> SaveOutcome)? =
+        saver ?: resolvedTarget?.let { t -> { host, save -> saveWorkspaceFile(host, t.workspaceId, t.root, t.path, save) } }
+
+    /** Edit is offered for complete Text/Markdown/HTML/SVG/code the host said this device may save. */
+    fun canEdit(s: FileViewState = state.value) = activeSaver() != null && s.editBase != null && !s.loading && s.partial == null &&
+        s.problem == null && editableText(s.content) != null
+
+    /** Truncated preview that may be safely upgraded to a complete full-source read before opening the editor. */
+    fun canLoadFullForEdit(s: FileViewState = state.value) = activeSaver() != null && activeFullReader() != null &&
+        !editBlocked && !s.loading && !s.loadingFullForEdit && s.partial != null && s.canLoadFullForEdit &&
         s.problem == null && editableText(s.content) != null
 
     fun startEdit() {
@@ -509,13 +535,76 @@ internal class FileViewerModel(
         val text = editableText(s.content) ?: return
         draft = text
         // The viewer's colours were computed for this exact text, so editing opens already colored.
-        draftSpans = (s.content as? FileContent.Text)?.let { DraftSpans(text, editSpans(text, it.spans)) } ?: DraftSpans.Empty
+        val source = editableSource(s.content)
+        draftSpans = source?.let { DraftSpans(text, editSpans(text, it.spans)) } ?: DraftSpans.Empty
         mutableEdit.value = FileEdit(original = text)
+    }
+
+    /**
+     * Loads the complete non-truncated file source (`workspace.files.read` with `full = true`)
+     * before entering edit mode. Never opens the editor on a truncated buffer or saves partial text.
+     */
+    fun loadFullAndStartEdit() {
+        val s = state.value
+        val host = core ?: return
+        val loadFull = activeFullReader() ?: return
+        if (!canLoadFullForEdit(s) || edit.value != null) return
+        fullLoadJob?.cancel()
+        mutableState.update { it.copy(loadingFullForEdit = true, loadFullError = null) }
+        fullLoadJob = scope.launch {
+            val outcome = try { loadFull(host) }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) { null }
+            if (outcome !is EditableBytes) {
+                val message = when (outcome) {
+                    is PartialBytes -> "This file is too large to edit here."
+                    is FileViewState -> outcome.problem?.let { problemText(it, limit).second } ?: "Couldn't load the full file to edit."
+                    is FileContent.Unsupported -> "Only plain text files can be edited."
+                    else -> "Couldn't load the full file to edit."
+                }
+                mutableState.update { it.copy(loadingFullForEdit = false, loadFullError = message) }
+                return@launch
+            }
+            val existingPreview = (state.value.content as? FileContent.Html)?.access
+            val decoded = try { withContext(Dispatchers.Default) { decode(host, outcome.bytes) } }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) { null }
+            val nextContent = when (decoded) {
+                is FileContent.Html -> FileContent.Html(decoded.source, existingPreview)
+                is FileContent -> decoded
+                else -> null
+            }
+            if (nextContent == null || editableText(nextContent) == null) {
+                mutableState.update { it.copy(loadingFullForEdit = false, loadFullError = "Only plain text files can be edited.") }
+                return@launch
+            }
+            // Keep existingPreview alive when upgrading HTML to full source; only close replaced non-HTML content.
+            if (existingPreview != null && nextContent is FileContent.Html) {
+                mutableState.value = FileViewState(
+                    loading = false,
+                    content = nextContent,
+                    partial = null,
+                    editBase = outcome.base,
+                    canLoadFullForEdit = false,
+                )
+            } else {
+                replace(
+                    FileViewState(
+                        loading = false,
+                        content = nextContent,
+                        partial = null,
+                        editBase = outcome.base,
+                        canLoadFullForEdit = false,
+                    ),
+                )
+            }
+            startEdit()
+        }
     }
 
     /** Re-highlights [text] (the draft when it was typed) and keeps the result if it is still current. */
     suspend fun highlightDraft(text: String) {
-        val language = path?.let(::diffLanguage) ?: return
+        val language = path?.let(::editorHighlightLanguage) ?: return
         if (edit.value == null || draftSpans.text == text) return
         val spans = highlightFile(text, language) ?: return
         if (edit.value != null && draft == text) draftSpans = DraftSpans(text, editSpans(text, spans))
@@ -535,9 +624,11 @@ internal class FileViewerModel(
      */
     fun saveEdit(overwrite: Boolean = false) {
         val e = edit.value ?: return
+        // Belt-and-suspenders guard: never allow saving over a truncated preview.
+        if (state.value.partial != null) return
         val base = state.value.editBase ?: return
         val host = core ?: return
-        val write = saver ?: return
+        val write = activeSaver() ?: return
         if (e.saving || (!overwrite && draft == e.original)) return
         val text = draft
         mutableEdit.value = e.copy(saving = true, error = null, conflict = false)
@@ -545,17 +636,37 @@ internal class FileViewerModel(
             val content = (if (base.bom) "\uFEFF" else "") + text
             when (val outcome = write(host, FileSave(content, if (overwrite) null else base.sha256, overwrite))) {
                 is SaveOutcome.Saved -> {
+                    val existingPreview = (state.value.content as? FileContent.Html)?.access
                     val shown = try { withContext(Dispatchers.Default) { decode(host, text.encodeToByteArray()) } }
                         catch (c: CancellationException) { throw c } catch (_: Exception) { null }
-                    replace(state.value.copy(content = shown as? FileContent ?: FileContent.Text(text, lineStarts(text), emptyList()),
-                        editBase = base.copy(sha256 = outcome.sha256)))
+                    val updatedContent = when (shown) {
+                        is FileContent.Html -> FileContent.Html(shown.source, existingPreview)
+                        is FileContent -> shown
+                        else -> FileContent.Text(text, lineStarts(text), emptyList())
+                    }
+                    if (existingPreview != null && updatedContent is FileContent.Html) {
+                        // Preserve the live HTML PreviewAccess session across saves so toggling back to Preview works.
+                        mutableState.value = state.value.copy(
+                            content = updatedContent,
+                            partial = null,
+                            editBase = base.copy(sha256 = outcome.sha256),
+                            canLoadFullForEdit = false,
+                        )
+                    } else {
+                        replace(state.value.copy(
+                            content = updatedContent,
+                            partial = null,
+                            editBase = base.copy(sha256 = outcome.sha256),
+                            canLoadFullForEdit = false,
+                        ))
+                    }
                     saveJob = null
                     dropEdit()
                 }
                 is SaveOutcome.Failed -> {
                     if (outcome.code in EDIT_BLOCKING_CODES) {
                         editBlocked = true
-                        mutableState.update { it.copy(editBase = null) }
+                        mutableState.update { it.copy(editBase = null, canLoadFullForEdit = false) }
                     }
                     val conflict = outcome.code == "conflict"
                     mutableEdit.update { it?.copy(saving = false, conflict = conflict, error = if (conflict) null else outcome.message) }
@@ -586,15 +697,23 @@ internal class FileViewerModel(
         draftSpans = DraftSpans.Empty
     }
 
-    private fun editableText(content: FileContent?) = when (content) {
-        is FileContent.Text -> content.text
-        is FileContent.Markdown -> content.source.text
+    private fun editableSource(content: FileContent?): FileContent.Text? = when (content) {
+        is FileContent.Text -> content
+        is FileContent.Markdown -> content.source
+        is FileContent.Html -> content.source
+        is FileContent.Svg -> content.source
         else -> null
     }
+
+    private fun editableText(content: FileContent?) = editableSource(content)?.text
+
+    private fun editorHighlightLanguage(path: String): String? =
+        if (fileExtension(path) == "svg") "xml" else diffLanguage(path)
 
     private fun load(host: CoreHost) {
         val target = path ?: return
         job?.cancel()
+        fullLoadJob?.cancel()
         dropEdit()
         replace(FileViewState(loading = true))
         job = scope.launch {
@@ -633,36 +752,71 @@ internal class FileViewerModel(
 
     private suspend fun fetch(host: CoreHost, target: String): FileViewState {
         var partial: FilePartial? = null
+        var canLoadFull = false
         var preview: PreviewAccess? = null
         var editBase: EditBase? = null
-        val bytes = when (val body = (if (kind in setOf(ViewerKind.Audio, ViewerKind.Image, ViewerKind.Html)) null else reader?.invoke(host)) ?: fetchBytes(host, target, viewerFetchKind(target), limit)) {
+        if (reader == null && saver == null && resolvedTarget == null && targetResolver != null) {
+            resolvedTarget = try { targetResolver.invoke(host) }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) { null }
+        }
+        val effectiveReader = activeReader()
+        val effectiveSaver = activeSaver()
+        val body: Any = if (kind == ViewerKind.Html && effectiveReader != null) {
+            val rpcResult = effectiveReader.invoke(host)
+            // Keep previewAccess alive so HTML Preview mode resolves relative CSS/JS/images.
+            val httpResult = try { fetchBytes(host, target, FileKind.html, limit) }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) { null }
+            if (httpResult is FileBody) {
+                preview = httpResult.takePreviewAccess()
+                if (rpcResult == null) httpResult else { httpResult.close(); rpcResult }
+            } else {
+                rpcResult ?: httpResult ?: FileViewState(loading = false, problem = FileProblem.Failed, retryable = true)
+            }
+        } else {
+            val rpcResult = if (kind in setOf(ViewerKind.Audio, ViewerKind.Image)) null else effectiveReader?.invoke(host)
+            // SVGs above the 2 MiB edit ceiling still render full vector preview via /api/file up to 16 MiB (read-only).
+            if (kind == ViewerKind.Svg && rpcResult is PartialBytes && !rpcResult.canLoadFull) {
+                fetchBytes(host, target, viewerFetchKind(target), limit)
+            } else {
+                rpcResult ?: fetchBytes(host, target, viewerFetchKind(target), limit)
+            }
+        }
+        val bytes = when (body) {
             is FileBody -> {
                 if (kind == ViewerKind.Audio) return FileViewState(loading = false, content = FileContent.Audio(body))
-                if (kind == ViewerKind.Html) preview = body.takePreviewAccess()
+                if (kind == ViewerKind.Html && preview == null) preview = body.takePreviewAccess()
                 body.use { it.bytes }
             }
             is ByteArray -> body
-            is PartialBytes -> body.bytes.also { partial = body.partial }
-            is EditableBytes -> body.bytes.also { if (saver != null && !editBlocked) editBase = body.base }
-            is FileContent.Unsupported -> return FileViewState(loading = false, content = body)
-            else -> return body as FileViewState
+            is PartialBytes -> body.bytes.also { partial = body.partial; canLoadFull = body.canLoadFull }
+            is EditableBytes -> body.bytes.also { if (effectiveSaver != null && !editBlocked) editBase = body.base }
+            is FileContent.Unsupported -> { preview?.close(); return FileViewState(loading = false, content = body) }
+            else -> { preview?.close(); return body as FileViewState }
         }
         val content = try { withContext(Dispatchers.Default) { decode(host, bytes) } }
-            catch (e: CancellationException) { throw e }
-            catch (_: PdfUnsupported) { return FileViewState(loading = false, problem = FileProblem.PdfNeedsNewerAndroid) }
-            catch (_: OutOfMemoryError) { return FileViewState(loading = false, problem = FileProblem.TooLarge) }
-            catch (_: Exception) { return FileViewState(loading = false, problem = FileProblem.Unreadable) }
+            catch (e: CancellationException) { preview?.close(); throw e }
+            catch (_: PdfUnsupported) { preview?.close(); return FileViewState(loading = false, problem = FileProblem.PdfNeedsNewerAndroid) }
+            catch (_: OutOfMemoryError) { preview?.close(); return FileViewState(loading = false, problem = FileProblem.TooLarge) }
+            catch (_: Exception) { preview?.close(); return FileViewState(loading = false, problem = FileProblem.Unreadable) }
         if (content !is FileContent.Html) preview?.close()
-        return if (content is FileContent) FileViewState(loading = false, content = if (content is FileContent.Html) FileContent.Html(content.source, preview) else content, partial = partial,
-                editBase = editBase?.takeIf { content is FileContent.Text || content is FileContent.Markdown })
-            else FileViewState(loading = false, problem = content as FileProblem)
+        val editableKind = content is FileContent.Text || content is FileContent.Markdown || content is FileContent.Html || content is FileContent.Svg
+        return if (content is FileContent) FileViewState(
+            loading = false,
+            content = if (content is FileContent.Html) FileContent.Html(content.source, preview) else content,
+            partial = partial,
+            editBase = editBase?.takeIf { editableKind },
+            canLoadFullForEdit = canLoadFull && editableKind && effectiveSaver != null && !editBlocked,
+        ) else FileViewState(loading = false, problem = content as FileProblem)
     }
 
     /** Returns a [FileContent] or a [FileProblem]. */
     private suspend fun decode(host: CoreHost, bytes: ByteArray): Any = when (kind) {
         ViewerKind.Image -> decoders.image(bytes)?.let { FileContent.Image(it) } ?: FileProblem.Unreadable
         ViewerKind.Svg -> decodeText(bytes)?.takeIf { it.isNotBlank() }?.let { text ->
-            FileContent.Svg(FileContent.Text(text, lineStarts(text), emptyList()),
+            val spans = highlightFile(text, "xml").orEmpty()
+            FileContent.Svg(FileContent.Text(text, lineStarts(text), spans),
                 java.util.Base64.getEncoder().encodeToString(bytes))
         } ?: FileProblem.Unreadable
         ViewerKind.Pdf, ViewerKind.Office ->

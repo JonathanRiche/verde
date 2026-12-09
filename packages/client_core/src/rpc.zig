@@ -63,6 +63,8 @@ pub const Options = struct {
     timeout_ms: ?u32 = null,
     page_items: ?u32 = null,
     legacy_snapshot: bool = false,
+    /// Full-source workspace file read/write above the 512 KiB preview cap (up to 8 MiB RPC ceiling).
+    large_payload: bool = false,
 };
 
 /// K-07 calls only after durable trust and token validation. Values are copied.
@@ -108,8 +110,12 @@ pub fn request(tx: *host.Transaction, method: []const u8, params: anytype, optio
     if (options.parked_wait_ms > s.limits.max_parked_wait_ms) return error.ResourceLimit;
     if (options.page_items) |count| if (count == 0 or count > s.limits.max_page_items) return error.ResourceLimit;
     if (options.legacy_snapshot and !eq(u8, method, "core.snapshot")) return error.InvalidArgument;
+    if (options.large_payload and !eq(u8, method, "workspace.files.read") and !eq(u8, method, "workspace.files.write")) return error.InvalidArgument;
     const params_bytes = try std.json.Stringify.valueAlloc(a, params, .{});
-    var params_value = try host.parse(a, params_bytes);
+    var params_value = if (options.large_payload)
+        try host.parseLimit(a, params_bytes, protocol.MAX_MESSAGE_BYTES)
+    else
+        try host.parse(a, params_bytes);
     if (params_value == .array and params_value.array.items.len == 0) params_value = .{ .object = .empty };
     if (params_value != .object) return error.InvalidArgument;
     inline for (.{ "wait_ms", "limit" }) |key| {
@@ -123,8 +129,9 @@ pub fn request(tx: *host.Transaction, method: []const u8, params: anytype, optio
     if (!status) c.request_target = codec.ConfiguredRequestTarget.init(.{ .runtime_id = s.runtime_id.?, .instance_id = s.instance_id.? }) catch return error.InvalidArgument;
     const id = s.next_id;
     const bytes = c.encodeRequestWithId(id, method, params_value) catch |err| return host.mapError(err);
-    if (bytes.len > s.limits.max_request_bytes) return error.ResourceLimit;
-    const cap = if (options.legacy_snapshot) protocol.MAX_MESSAGE_BYTES else s.limits.max_response_bytes;
+    const req_cap = if (options.large_payload) protocol.MAX_MESSAGE_BYTES else s.limits.max_request_bytes;
+    if (bytes.len > req_cap) return error.ResourceLimit;
+    const cap = if (options.legacy_snapshot or options.large_payload) protocol.MAX_MESSAGE_BYTES else s.limits.max_response_bytes;
     const origin = tx.state.config.https_url orelse return error.InvalidLifecycle;
     const effect_id = try tx.emit("http_request", .{
         .method = "POST",

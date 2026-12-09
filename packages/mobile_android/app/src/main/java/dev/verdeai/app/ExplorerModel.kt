@@ -122,7 +122,7 @@ internal fun readFailure(code: String?, retryable: Boolean): Any? = when (code) 
 internal const val READ_TEXT_BYTES = 512L * 1024
 
 /** The leading bytes of a file the host cut at its read cap; the viewer says so above the content. */
-internal class PartialBytes(val bytes: ByteArray, val partial: FilePartial)
+internal class PartialBytes(val bytes: ByteArray, val partial: FilePartial, val canLoadFull: Boolean = false)
 
 /** A complete text read this phone may save back (`can_edit`); [base] is the version that was read. */
 internal class EditableBytes(val bytes: ByteArray, val base: EditBase)
@@ -151,7 +151,7 @@ internal fun readOutcome(view: ExplorerFileView): Any? {
             val hash = result.sha256
             when {
                 it !is ByteArray -> it
-                result.truncated -> PartialBytes(it, FilePartial(READ_TEXT_BYTES, result.size.toLong()))
+                result.truncated -> PartialBytes(it, FilePartial(READ_TEXT_BYTES, result.size.toLong()), view.can_load_full)
                 view.can_edit && hash != null && result.kind != "image" && result.encoding != "base64" ->
                     EditableBytes(it, EditBase(hash, result.content.startsWith('\uFEFF')))
                 else -> it
@@ -172,11 +172,18 @@ private class ReadBox(val value: Any?)
  * viewer must fall back to `/api/file` or `/api/preview`, e.g. PDF/Office/older hosts); a timeout
  * is retryable.
  */
-internal suspend fun readWorkspaceFile(host: CoreHost, workspaceId: String, root: String, path: String, waitMs: Long = READ_WAIT_MS): Any? {
+internal suspend fun readWorkspaceFile(
+    host: CoreHost,
+    workspaceId: String,
+    root: String,
+    path: String,
+    full: Boolean = false,
+    waitMs: Long = READ_WAIT_MS,
+): Any? {
     val intent = UUID.randomUUID().toString()
     return try {
         (withTimeoutOrNull(waitMs) {
-            host.send { n, w -> EventWorkspaceFileRead(now_ms = n, wall_time_ms = w, intent_id = intent, workspace_id = workspaceId, root = root, path = path) }
+            host.send { n, w -> EventWorkspaceFileRead(now_ms = n, wall_time_ms = w, intent_id = intent, workspace_id = workspaceId, root = root, path = path, full = full) }
             val op = host.operations.map { q -> q?.data?.items?.find { it.intent_id == intent } }.first { it != null && it.state != "pending" }!!
             if (op.state != "succeeded") return@withTimeoutOrNull ReadBox(readFailure(op.error?.code, op.error?.retryable == true))
             val view = CoreJson.decodeFromJsonElement<ExplorerFileQuery>(host.query("workspace_file")).data
@@ -188,6 +195,33 @@ internal suspend fun readWorkspaceFile(host: CoreHost, workspaceId: String, root
             catch (_: Exception) { }
         }
     }
+}
+
+/**
+ * Loads the authoritative root list (`home` + enabled `verde.toml` secondary roots) for
+ * [workspaceId], reusing cached `workspace_files:<workspaceId>` roots when already loaded.
+ * Used when opening a file citation before the user has ever visited the Files tab.
+ */
+internal suspend fun loadWorkspaceRoots(
+    host: CoreHost,
+    workspaceId: String,
+    waitMs: Long = READ_WAIT_MS,
+): List<ExplorerRoot> {
+    if (workspaceId.isEmpty()) return emptyList()
+    val selector = "workspace_files:$workspaceId"
+    try {
+        val cached = CoreJson.decodeFromJsonElement<ExplorerFilesQuery>(host.query(selector)).data
+        if (cached != null && cached.loaded && cached.roots.isNotEmpty()) return cached.roots
+    } catch (e: CancellationException) { throw e } catch (_: Exception) { }
+    val intent = UUID.randomUUID().toString()
+    return try {
+        withTimeoutOrNull(waitMs) {
+            host.send { n, w -> EventWorkspaceFilesList(now_ms = n, wall_time_ms = w, intent_id = intent, workspace_id = workspaceId, root = null, path = null) }
+            val op = host.operations.map { q -> q?.data?.items?.find { it.intent_id == intent } }.first { it != null && it.state != "pending" }!!
+            if (op.state != "succeeded") return@withTimeoutOrNull emptyList()
+            CoreJson.decodeFromJsonElement<ExplorerFilesQuery>(host.query(selector)).data?.roots.orEmpty()
+        }.orEmpty()
+    } catch (e: CancellationException) { throw e } catch (_: Exception) { emptyList() }
 }
 
 /** One save of the whole edited text: against [base] (the read's hash), or over whatever is there now. */

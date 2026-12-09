@@ -285,6 +285,7 @@ class FileCitationRoutingTest {
         slsFiles: MutableMap<String, MockFile> = ConcurrentHashMap(),
         slsCanEdit: Boolean = true,
         lightningCanEdit: Boolean = true,
+        slsExtraRoots: Map<String, List<ExplorerRoot>> = emptyMap(),
     ): Pair<HostsModel, BrowseModel> {
         val sinks = ConcurrentHashMap<String, FileSink>()
         val lightningSink = FileSink().also { sinks["lightning"] = it }
@@ -306,6 +307,7 @@ class FileCitationRoutingTest {
                 "b9fb95249045d321" to "/home/rtg/development/clients/mirage",
                 "baaa819e66d8f3be" to "/home/rtg/development/verde",
             ),
+            extraRoots = slsExtraRoots,
             files = slsFiles,
             canEdit = slsCanEdit,
         )
@@ -532,6 +534,206 @@ class FileCitationRoutingTest {
         assertFalse(forbiddenModel.canEdit())
     }
 
+    @Test fun htmlAndSvgCitationsOpenEditSaveReopenWithPreviewAndOlderHostFallback() {
+        val htmlPath = "/home/rtg/development/clients/mirage/bi-platform/report-bundles/2026-fall/report.html"
+        val svgPath = "/home/rtg/development/clients/mirage/bi-platform/report-bundles/2026-fall/diagram.svg"
+        val legacySvgPath = "/home/rtg/development/clients/mirage/bi-platform/report-bundles/2026-fall/legacy.svg"
+        val initialHtml = "<!doctype html><html><body><h1>Initial</h1></body></html>"
+        val initialSvg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><circle r=\"4\"/></svg>"
+        val slsFiles = ConcurrentHashMap<String, MockFile>().apply {
+            put(htmlPath, MockFile(initialHtml.encodeToByteArray()))
+            put(svgPath, MockFile(initialSvg.encodeToByteArray()))
+            put(legacySvgPath, MockFile(initialSvg.encodeToByteArray(), kind = "external"))
+        }
+        val (hosts, browse) = setupTwoHosts(slsFiles = slsFiles)
+        val slsCore = cores["sls"]!!
+        val slsWorkspaces = slsDevice.workspaces!!.items
+
+        // 1. HTML opens via workspace.files.read + keeps preview access, edits, saves, and reopens.
+        val htmlTarget = resolveWorkspaceFileTarget(htmlPath, "b9fb95249045d321", slsWorkspaces)!!
+        val htmlModel = FileViewerModel(
+            hosts = hosts,
+            hostId = "sls",
+            path = htmlPath,
+            reader = { host -> readWorkspaceFile(host, htmlTarget.workspaceId, htmlTarget.root, htmlTarget.path) },
+            fullReader = { host -> readWorkspaceFile(host, htmlTarget.workspaceId, htmlTarget.root, htmlTarget.path, full = true) },
+            saver = { host, save -> saveWorkspaceFile(host, htmlTarget.workspaceId, htmlTarget.root, htmlTarget.path, save) },
+            decoders = TestDecoders,
+        )
+        await { !htmlModel.state.value.loading }
+        val loadedHtml = htmlModel.state.value.content as FileContent.Html
+        assertEquals(initialHtml, loadedHtml.source.text)
+        assertTrue(htmlModel.canEdit())
+        htmlModel.startEdit()
+        val updatedHtml = "<!doctype html><html><body><h1>Updated</h1></body></html>"
+        htmlModel.updateDraft(updatedHtml)
+        htmlModel.saveEdit()
+        await { htmlModel.edit.value == null }
+        assertEquals(updatedHtml, (htmlModel.state.value.content as FileContent.Html).source.text)
+        assertEquals(updatedHtml, slsFiles[htmlPath]!!.bytes.decodeToString())
+
+        // 2. SVG opens via workspace.files.read as writable text, edits, refreshes SVG preview base64, and saves.
+        val svgTarget = resolveWorkspaceFileTarget(svgPath, "b9fb95249045d321", slsWorkspaces)!!
+        val svgModel = FileViewerModel(
+            hosts = hosts,
+            hostId = "sls",
+            path = svgPath,
+            reader = { host -> readWorkspaceFile(host, svgTarget.workspaceId, svgTarget.root, svgTarget.path) },
+            fullReader = { host -> readWorkspaceFile(host, svgTarget.workspaceId, svgTarget.root, svgTarget.path, full = true) },
+            saver = { host, save -> saveWorkspaceFile(host, svgTarget.workspaceId, svgTarget.root, svgTarget.path, save) },
+            decoders = TestDecoders,
+        )
+        await { !svgModel.state.value.loading }
+        val loadedSvg = svgModel.state.value.content as FileContent.Svg
+        assertEquals(initialSvg, loadedSvg.source.text)
+        assertTrue(svgModel.canEdit())
+        svgModel.startEdit()
+        val updatedSvg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 20 20\"><rect width=\"10\" height=\"10\"/></svg>"
+        svgModel.updateDraft(updatedSvg)
+        svgModel.saveEdit()
+        await { svgModel.edit.value == null }
+        val savedSvg = svgModel.state.value.content as FileContent.Svg
+        assertEquals(updatedSvg, savedSvg.source.text)
+        assertNotEquals(loadedSvg.base64, savedSvg.base64)
+        assertEquals(updatedSvg, slsFiles[svgPath]!!.bytes.decodeToString())
+
+        // 3. Older host returning kind="external" for SVG falls back cleanly to read-only /api/file preview.
+        val legacyTarget = resolveWorkspaceFileTarget(legacySvgPath, "b9fb95249045d321", slsWorkspaces)!!
+        val legacySvgModel = FileViewerModel(
+            hosts = hosts,
+            hostId = "sls",
+            path = legacySvgPath,
+            reader = { host -> readWorkspaceFile(host, legacyTarget.workspaceId, legacyTarget.root, legacyTarget.path) },
+            saver = { host, save -> saveWorkspaceFile(host, legacyTarget.workspaceId, legacyTarget.root, legacyTarget.path, save) },
+            decoders = TestDecoders,
+        )
+        await { !legacySvgModel.state.value.loading }
+        assertTrue(legacySvgModel.state.value.content is FileContent.Svg)
+        assertFalse(legacySvgModel.canEdit())
+        assertTrue(slsCore.fileOpens.any { it.path == legacySvgPath })
+        assertTrue(browse.state.value.hostId == "lightning")
+    }
+
+    @Test fun secondaryWorkspaceRootResolvesLazilyWithoutVisitingFilesTabAndSavesToAuthoritativeRoot() {
+        val secondaryPath = "/srv/shared-docs/notes/runbook.html"
+        val slsFiles = ConcurrentHashMap<String, MockFile>().apply {
+            put(secondaryPath, MockFile("<html><body>Runbook v1</body></html>".encodeToByteArray()))
+        }
+        val extraRoots = mapOf(
+            "b9fb95249045d321" to listOf(
+                ExplorerRoot("home", "mirage", "/home/rtg/development/clients/mirage", true),
+                ExplorerRoot("shared-docs", "shared-docs", "/srv/shared-docs", false),
+            ),
+        )
+        val (hosts, _) = setupTwoHosts(slsFiles = slsFiles, slsExtraRoots = extraRoots)
+        val slsCore = cores["sls"]!!
+        val slsWorkspaces = slsDevice.workspaces!!.items
+
+        // Before Files tab is ever visited, synchronous resolution cannot see /srv/shared-docs.
+        assertNull(resolveWorkspaceFileTarget(secondaryPath, "b9fb95249045d321", slsWorkspaces))
+
+        val model = FileViewerModel(
+            hosts = hosts,
+            hostId = "sls",
+            path = secondaryPath,
+            targetResolver = { host -> resolveWorkspaceEditTarget(host, secondaryPath, "b9fb95249045d321", slsWorkspaces) },
+            decoders = TestDecoders,
+        )
+        await { !model.state.value.loading }
+        assertTrue("Expected lazy workspace.files.list root query", slsCore.filesLists.isNotEmpty())
+        assertEquals("<html><body>Runbook v1</body></html>", (model.state.value.content as FileContent.Html).source.text)
+        assertTrue(model.canEdit())
+
+        model.startEdit()
+        model.updateDraft("<html><body>Runbook v2</body></html>")
+        model.saveEdit()
+        await { model.edit.value == null }
+
+        assertEquals(1, slsCore.workspaceSaves.size)
+        assertEquals("shared-docs", slsCore.workspaceSaves.single().root)
+        assertEquals("notes/runbook.html", slsCore.workspaceSaves.single().path)
+        assertEquals("<html><body>Runbook v2</body></html>", slsFiles[secondaryPath]!!.bytes.decodeToString())
+    }
+
+    @Test fun truncatedPreviewAbovePreviewCapUpgradesSafelyToFullSourceAndNeverSavesTruncatedBuffer() {
+        val largePath = "/home/rtg/development/clients/mirage/bi-platform/report-bundles/2026-fall/large.md"
+        val hugePath = "/home/rtg/development/clients/mirage/bi-platform/report-bundles/2026-fall/huge.log"
+        val previewPrefix = "# Large Report\n" + "a".repeat(200)
+        val fullSource = "# Large Report\n" + "a".repeat(200) + "\n## Tail Section\nComplete ending.\n"
+        val slsFiles = ConcurrentHashMap<String, MockFile>().apply {
+            put(
+                largePath,
+                MockFile(
+                    bytes = previewPrefix.encodeToByteArray(),
+                    truncated = true,
+                    totalSize = 700_000L,
+                    canLoadFull = true,
+                    fullBytes = fullSource.encodeToByteArray(),
+                ),
+            )
+            put(
+                hugePath,
+                MockFile(
+                    bytes = "truncated-over-2mb\n".encodeToByteArray(),
+                    truncated = true,
+                    totalSize = 3_500_000L,
+                    canLoadFull = false,
+                ),
+            )
+        }
+        val (hosts, _) = setupTwoHosts(slsFiles = slsFiles)
+        val slsCore = cores["sls"]!!
+        val slsWorkspaces = slsDevice.workspaces!!.items
+        val largeTarget = resolveWorkspaceFileTarget(largePath, "b9fb95249045d321", slsWorkspaces)!!
+
+        val model = FileViewerModel(
+            hosts = hosts,
+            hostId = "sls",
+            path = largePath,
+            reader = { host -> readWorkspaceFile(host, largeTarget.workspaceId, largeTarget.root, largeTarget.path) },
+            fullReader = { host -> readWorkspaceFile(host, largeTarget.workspaceId, largeTarget.root, largeTarget.path, full = true) },
+            saver = { host, save -> saveWorkspaceFile(host, largeTarget.workspaceId, largeTarget.root, largeTarget.path, save) },
+            decoders = TestDecoders,
+        )
+        await { !model.state.value.loading }
+        assertNotNull(model.state.value.partial)
+        assertFalse("Must never open editor directly on truncated buffer", model.canEdit())
+        assertTrue("Files within 2 MiB edit cap should offer Load full to edit", model.canLoadFullForEdit())
+        model.startEdit()
+        assertNull("startEdit must ignore truncated preview", model.edit.value)
+
+        // Upgrade via full=true read -> enters edit mode with full source, never truncated prefix.
+        model.loadFullAndStartEdit()
+        await { model.edit.value != null }
+        assertNull(model.state.value.partial)
+        assertEquals(fullSource, model.draft)
+        assertTrue(slsCore.workspaceReads.any { it.full && it.path == largeTarget.path })
+
+        val updated = fullSource + "Edited cleanly.\n"
+        model.updateDraft(updated)
+        model.saveEdit()
+        await { model.edit.value == null }
+        assertEquals(updated, slsFiles[largePath]!!.bytes.decodeToString())
+
+        // Files above 2 MiB (canLoadFull = false) stay read-only and never offer full-source editing.
+        val hugeTarget = resolveWorkspaceFileTarget(hugePath, "b9fb95249045d321", slsWorkspaces)!!
+        val hugeModel = FileViewerModel(
+            hosts = hosts,
+            hostId = "sls",
+            path = hugePath,
+            reader = { host -> readWorkspaceFile(host, hugeTarget.workspaceId, hugeTarget.root, hugeTarget.path) },
+            fullReader = { host -> readWorkspaceFile(host, hugeTarget.workspaceId, hugeTarget.root, hugeTarget.path, full = true) },
+            saver = { host, save -> saveWorkspaceFile(host, hugeTarget.workspaceId, hugeTarget.root, hugeTarget.path, save) },
+            decoders = TestDecoders,
+        )
+        await { !hugeModel.state.value.loading }
+        assertNotNull(hugeModel.state.value.partial)
+        assertFalse(hugeModel.canEdit())
+        assertFalse(hugeModel.canLoadFullForEdit())
+        hugeModel.loadFullAndStartEdit()
+        assertNull(hugeModel.edit.value)
+    }
+
     private class MemoryStore : SecureStore {
         val values = mutableMapOf<String, String>()
         override suspend fun get(key: String) = values[key]
@@ -546,6 +748,8 @@ class FileCitationRoutingTest {
         val truncated: Boolean = false,
         val totalSize: Long? = null,
         val kind: String? = null,
+        val canLoadFull: Boolean = false,
+        val fullBytes: ByteArray? = null,
     )
 
     private object TestDecoders : FileDecoders {
@@ -562,13 +766,16 @@ class FileCitationRoutingTest {
         private val saved: SavedHost,
         private val sink: FileSink,
         private val workspaceRoots: Map<String, String>,
+        private val extraRoots: Map<String, List<ExplorerRoot>> = emptyMap(),
         private val files: MutableMap<String, MockFile> = ConcurrentHashMap(),
         @Volatile var canEdit: Boolean = true,
     ) : CoreBridge {
         val fileOpens = CopyOnWriteArrayList<EventFileOpen>()
+        val filesLists = CopyOnWriteArrayList<EventWorkspaceFilesList>()
         val workspaceReads = CopyOnWriteArrayList<EventWorkspaceFileRead>()
         val workspaceSaves = CopyOnWriteArrayList<EventWorkspaceFileSave>()
         private val operations = ConcurrentHashMap<String, Operation>()
+        private val loadedRoots = ConcurrentHashMap<String, List<ExplorerRoot>>()
         @Volatile private var lastReadView: ExplorerFileView? = null
         @Volatile private var lastSaveView: ExplorerSaveView? = null
         private var seq = 0
@@ -581,17 +788,23 @@ class FileCitationRoutingTest {
         override fun create(config: ByteArray) = 1L
 
         private fun resolveWsAbs(wsId: String, root: String, relPath: String): String? {
-            if (root != HOME_ROOT) return null
-            val base = workspaceRoots[wsId] ?: return null
+            val base = if (root == HOME_ROOT) {
+                workspaceRoots[wsId]
+            } else {
+                extraRoots[wsId]?.firstOrNull { it.id == root }?.path
+            } ?: return null
             return base.trimEnd('/') + "/" + relPath
         }
+
+        private fun allAllowedRoots(): List<String> =
+            workspaceRoots.values.toList() + extraRoots.values.flatten().map { it.path }
 
         override fun handle(host: Long, event: ByteArray): ByteArray {
             val decoded = CoreJson.decodeFromString<Event>(event.decodeToString())
             when (decoded) {
                 is EventFileOpen -> {
                     fileOpens += decoded
-                    val allowed = workspaceRoots.values.any { pathWithinRoot(decoded.path, it) }
+                    val allowed = allAllowedRoots().any { pathWithinRoot(decoded.path, it) }
                     val file = files[decoded.path]
                     operations[decoded.intent_id] = when {
                         !allowed -> Operation(decoded.intent_id, "failed", LocalError("file", "forbidden", "This file is outside the host's workspaces."))
@@ -605,6 +818,14 @@ class FileCitationRoutingTest {
                         }
                     }
                 }
+                is EventWorkspaceFilesList -> {
+                    filesLists += decoded
+                    val roots = extraRoots[decoded.workspace_id]
+                        ?: workspaceRoots[decoded.workspace_id]?.let { listOf(ExplorerRoot("home", decoded.workspace_id, it, true)) }
+                        ?: emptyList()
+                    loadedRoots[decoded.workspace_id] = roots
+                    operations[decoded.intent_id] = Operation(decoded.intent_id, "succeeded", null)
+                }
                 is EventWorkspaceFileRead -> {
                     workspaceReads += decoded
                     val abs = resolveWsAbs(decoded.workspace_id, decoded.root, decoded.path)
@@ -615,10 +836,14 @@ class FileCitationRoutingTest {
                         operations[decoded.intent_id] = Operation(decoded.intent_id, "failed", LocalError("explorer", "not_found", "File not found."))
                     } else {
                         val kind = file.kind ?: if (fileExtension(decoded.path) in setOf("md", "markdown")) "markdown" else "text"
-                        val text = if (kind == "external" || kind == "binary") "" else file.bytes.decodeToString()
-                        val size = (file.totalSize ?: file.bytes.size.toLong()).toULong()
-                        val hash = if (!file.truncated && (kind == "text" || kind == "markdown")) sha256(file.bytes) else null
-                        val editable = canEdit && !file.truncated && hash != null
+                        val servedFull = decoded.full && file.fullBytes != null
+                        val servedBytes = if (servedFull) file.fullBytes!! else file.bytes
+                        val truncated = if (servedFull) false else file.truncated
+                        val text = if (kind == "external" || kind == "binary") "" else servedBytes.decodeToString()
+                        val size = (if (servedFull) servedBytes.size.toLong() else (file.totalSize ?: servedBytes.size.toLong())).toULong()
+                        val hash = if (!truncated && (kind == "text" || kind == "markdown")) sha256(servedBytes) else null
+                        val editable = canEdit && !truncated && hash != null
+                        val loadableFull = canEdit && truncated && file.canLoadFull
                         lastReadView = ExplorerFileView(
                             workspace_id = decoded.workspace_id,
                             root = decoded.root,
@@ -632,10 +857,11 @@ class FileCitationRoutingTest {
                                 kind = kind,
                                 encoding = if (kind == "external" || kind == "binary") "none" else "utf8",
                                 content = text,
-                                truncated = file.truncated,
+                                truncated = truncated,
                                 sha256 = hash,
                             ),
                             can_edit = editable,
+                            can_load_full = loadableFull,
                             error = null,
                         )
                         operations[decoded.intent_id] = Operation(decoded.intent_id, "succeeded", null)
@@ -648,15 +874,16 @@ class FileCitationRoutingTest {
                     workspaceSaves += decoded
                     val abs = resolveWsAbs(decoded.workspace_id, decoded.root, decoded.path)
                     val existing = abs?.let { files[it] }
+                    val authoritativeBytes = existing?.fullBytes ?: existing?.bytes
                     when {
                         !canEdit -> operations[decoded.intent_id] = Operation(decoded.intent_id, "failed", LocalError("explorer", "scope_denied", "No write access."))
-                        abs == null || existing == null -> operations[decoded.intent_id] = Operation(decoded.intent_id, "failed", LocalError("explorer", "not_found", "File not found."))
-                        !decoded.overwrite && decoded.base_sha256 != sha256(existing.bytes) ->
+                        abs == null || existing == null || authoritativeBytes == null -> operations[decoded.intent_id] = Operation(decoded.intent_id, "failed", LocalError("explorer", "not_found", "File not found."))
+                        !decoded.overwrite && decoded.base_sha256 != sha256(authoritativeBytes) ->
                             operations[decoded.intent_id] = Operation(decoded.intent_id, "failed", LocalError("explorer", "conflict", "Changed on host."))
                         else -> {
                             val nextBytes = decoded.content.encodeToByteArray()
                             val nextHash = sha256(nextBytes)
-                            files[abs] = existing.copy(bytes = nextBytes, truncated = false, totalSize = nextBytes.size.toLong())
+                            files[abs] = existing.copy(bytes = nextBytes, truncated = false, totalSize = nextBytes.size.toLong(), canLoadFull = false, fullBytes = null)
                             lastSaveView = ExplorerSaveView(
                                 workspace_id = decoded.workspace_id,
                                 root = decoded.root,
@@ -678,6 +905,12 @@ class FileCitationRoutingTest {
             selector == "operations" -> CoreJson.encodeToString(OperationsQuery(1, "1", OperationsView(operations.values.toList()), null))
             selector == "workspace_file" -> CoreJson.encodeToString(ExplorerFileQuery(1, "1", lastReadView, null))
             selector == "workspace_file_save" -> CoreJson.encodeToString(ExplorerSaveQuery(1, "1", lastSaveView, null))
+            selector.startsWith("workspace_files:") -> {
+                val wsId = selector.removePrefix("workspace_files:")
+                val roots = loadedRoots[wsId]
+                val view = roots?.let { ExplorerFilesView(wsId, true, false, true, it, emptyList(), null) }
+                CoreJson.encodeToString(ExplorerFilesQuery(1, "1", view, null))
+            }
             selector.startsWith("{") -> {
                 val q = CoreJson.parseToJsonElement(selector).jsonObject
                 if ((q["utility"] as JsonPrimitive).content == "markdown") {

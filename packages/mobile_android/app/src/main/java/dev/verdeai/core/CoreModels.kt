@@ -1418,6 +1418,7 @@ data class EventWorkspaceFileRead(
     val `workspace_id`: String,
     val `root`: String,
     val `path`: String,
+    val `full`: Boolean = false,
 ) : Event()
 
 @Serializable
@@ -3225,6 +3226,7 @@ data class ExplorerFileView(
     val `loading`: Boolean = false,
     val `result`: ExplorerReadResult? = null,
     val `can_edit`: Boolean = false,
+    val `can_load_full`: Boolean = false,
     val `error`: LocalError? = null,
 )
 
