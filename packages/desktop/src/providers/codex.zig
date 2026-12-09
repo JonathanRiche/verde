@@ -148,6 +148,9 @@ const SharedServerState = struct {
     /// upgrades or relocations of `codex` recycle an idle server automatically.
     executable_bytes: [std.Io.Dir.max_path_bytes]u8 = undefined,
     executable_len: usize = 0,
+    /// Set when a running turn observes a missing sibling helper such as
+    /// `codex-code-mode-host`, so the server recycles as soon as it goes idle.
+    needs_recycle: bool = false,
 };
 
 var shared_server_state: SharedServerState = .{};
@@ -1346,6 +1349,9 @@ pub const Client = struct {
         // a dead connection or a turn wedged behind stale app-server state.
         var saw_turn_activity = false;
         var saw_mcp_tool_call = false;
+        var last_delta_item_id: ?[]u8 = null;
+        defer if (last_delta_item_id) |id| allocator.free(id);
+        var had_non_text_item_since_delta = false;
 
         while (true) {
             const wait: ReadWait = .{
@@ -1369,11 +1375,19 @@ pub const Client = struct {
             // Only messages read after the turn/start response processed in a
             // prior iteration count as turn activity.
             if (turn_started) saw_turn_activity = true;
+            if (std.mem.indexOf(u8, message, "codex-code-mode-host") != null) {
+                markOwnedServerNeedsRecycle();
+            }
 
             var parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, message, .{});
             defer parsed.deinit();
 
             const root = parsed.value;
+            if (request.on_input_tokens) |on_input_tokens| {
+                if (extractNotificationInputTokens(root)) |tokens| {
+                    on_input_tokens(request.stream_context, tokens);
+                }
+            }
             if (try self.maybeHandleServerRequest(root, request)) {
                 continue;
             }
@@ -1405,14 +1419,31 @@ pub const Client = struct {
             if (try self.handleCollabChildItemsResponse(&collab_agents, root, request)) continue;
 
             saw_mcp_tool_call = saw_mcp_tool_call or isMcpToolCallNotification(root);
+            if (isNonAgentMessageItemEvent(root)) {
+                had_non_text_item_since_delta = true;
+            }
 
             try emitNotificationEvent(self, root, &collab_agents, request);
 
-            if (try appendNotificationDelta(root, allocator, &reply)) {
-                if (request.on_stream_delta) |on_stream_delta| {
-                    if (extractNotificationDelta(root)) |delta| {
+            if (isAgentMessageDeltaNotification(root)) {
+                if (extractNotificationDelta(root)) |delta| {
+                    const item_id = extractAgentMessageDeltaItemId(root);
+                    if (try maybeInsertAgentMessageSeparator(
+                        allocator,
+                        &reply,
+                        &last_delta_item_id,
+                        item_id,
+                        had_non_text_item_since_delta,
+                    )) |sep| {
+                        if (request.on_stream_delta) |on_stream_delta| {
+                            on_stream_delta(request.stream_context, sep);
+                        }
+                    }
+                    try reply.appendSlice(allocator, delta);
+                    if (request.on_stream_delta) |on_stream_delta| {
                         on_stream_delta(request.stream_context, delta);
                     }
+                    had_non_text_item_since_delta = false;
                 }
                 continue;
             }
@@ -2141,6 +2172,7 @@ fn ownedChildRunningLocked(url: []const u8) bool {
     shared_server_state.url_len = 0;
     shared_server_state.executable_len = 0;
     shared_server_state.active_clients = 0;
+    shared_server_state.needs_recycle = false;
     shared_server_state.generation +%= 1;
     return false;
 }
@@ -2158,6 +2190,21 @@ fn releaseOwnedClientRef(generation: u64) void {
     defer shared_server_state.mutex.unlock();
     if (shared_server_state.generation == generation and shared_server_state.active_clients > 0) {
         shared_server_state.active_clients -= 1;
+        if (shared_server_state.active_clients == 0 and shared_server_state.needs_recycle and shared_server_state.owns_child) {
+            runtime_log.diagnostic("codex owned app-server flagged for recycle; stopping idle server", .{});
+            stopOwnedServerLocked();
+        }
+    }
+}
+
+fn markOwnedServerNeedsRecycle() void {
+    shared_server_state.mutex.lock();
+    defer shared_server_state.mutex.unlock();
+    if (!shared_server_state.owns_child or shared_server_state.child == null) return;
+    shared_server_state.needs_recycle = true;
+    if (shared_server_state.active_clients == 0) {
+        runtime_log.diagnostic("codex owned app-server missing sibling helper; stopping idle server", .{});
+        stopOwnedServerLocked();
     }
 }
 
@@ -2170,6 +2217,7 @@ fn recycleIdleStaleOwnedServer(allocator: std.mem.Allocator, configured_executab
     var recorded_len: usize = 0;
     var snapshot_generation: u64 = 0;
     var snapshot_pid: ?u32 = null;
+    var forced_recycle = false;
 
     {
         shared_server_state.mutex.lock();
@@ -2178,6 +2226,7 @@ fn recycleIdleStaleOwnedServer(allocator: std.mem.Allocator, configured_executab
         if (shared_server_state.active_clients > 0) return;
         snapshot_generation = shared_server_state.generation;
         snapshot_pid = if (shared_server_state.child) |child| child.processId() else null;
+        forced_recycle = shared_server_state.needs_recycle;
         recorded_len = shared_server_state.executable_len;
         if (recorded_len > 0) {
             @memcpy(recorded_buf[0..recorded_len], shared_server_state.executable_bytes[0..recorded_len]);
@@ -2190,7 +2239,7 @@ fn recycleIdleStaleOwnedServer(allocator: std.mem.Allocator, configured_executab
     const current_executable = resolveConfiguredExecutableCanonicalAlloc(allocator, configured_executable);
     defer if (current_executable) |path| allocator.free(path);
 
-    if (!executableIdentityStale(recorded_buf[0..recorded_len], current_executable, proc_exe)) return;
+    if (!forced_recycle and !executableIdentityStale(recorded_buf[0..recorded_len], current_executable, proc_exe)) return;
 
     shared_server_state.mutex.lock();
     defer shared_server_state.mutex.unlock();
@@ -2264,6 +2313,7 @@ fn stopOwnedServerLocked() void {
     shared_server_state.url_len = 0;
     shared_server_state.executable_len = 0;
     shared_server_state.active_clients = 0;
+    shared_server_state.needs_recycle = false;
     shared_server_state.generation +%= 1;
     if (shared_server_state.child) |*child| {
         if (shared_server_state.owns_child) {
@@ -3269,6 +3319,94 @@ fn appendNotificationDelta(
     }
 
     return true;
+}
+
+fn isAgentMessageDeltaNotification(root: std.json.Value) bool {
+    const method = getOptionalObjectString(root, "method") orelse return false;
+    return std.mem.eql(u8, method, "item/agentMessage/delta");
+}
+
+fn extractAgentMessageDeltaItemId(root: std.json.Value) ?[]const u8 {
+    if (!isAgentMessageDeltaNotification(root)) return null;
+    const params = getObjectField(root, "params") orelse return null;
+    return getOptionalObjectString(params, "itemId") orelse
+        getOptionalObjectString(params, "item_id") orelse
+        findFirstStringByPath(params, &.{ "item", "id" });
+}
+
+fn isNonAgentMessageItemEvent(root: std.json.Value) bool {
+    const method = getOptionalObjectString(root, "method") orelse return false;
+    if (!std.mem.eql(u8, method, "item/started") and !std.mem.eql(u8, method, "item/completed")) return false;
+    const params = getObjectField(root, "params") orelse return false;
+    const item = getObjectField(params, "item") orelse return false;
+    const item_type = getOptionalObjectString(item, "type") orelse return false;
+    return !std.mem.eql(u8, item_type, "agentMessage");
+}
+
+/// Inserts a paragraph break when Codex starts streaming a distinct
+/// `agentMessage` item without an intervening tool/command event, preventing
+/// commentary and final-answer segments from gluing together without spaces.
+fn maybeInsertAgentMessageSeparator(
+    allocator: std.mem.Allocator,
+    reply: *std.ArrayList(u8),
+    last_item_id: *?[]u8,
+    item_id: ?[]const u8,
+    had_non_text_item_since_delta: bool,
+) !?[]const u8 {
+    const current_id = item_id orelse return null;
+    var sep: ?[]const u8 = null;
+    if (last_item_id.*) |prev_id| {
+        if (!std.mem.eql(u8, prev_id, current_id)) {
+            if (!had_non_text_item_since_delta and reply.items.len > 0) {
+                if (std.mem.endsWith(u8, reply.items, "\n\n")) {
+                    sep = null;
+                } else if (std.mem.endsWith(u8, reply.items, "\n")) {
+                    sep = "\n";
+                } else {
+                    sep = "\n\n";
+                }
+            }
+            const next_owned = try allocator.dupe(u8, current_id);
+            allocator.free(prev_id);
+            last_item_id.* = next_owned;
+        }
+    } else {
+        last_item_id.* = try allocator.dupe(u8, current_id);
+    }
+    if (sep) |value| try reply.appendSlice(allocator, value);
+    return sep;
+}
+
+fn extractNotificationInputTokens(root: std.json.Value) ?i64 {
+    const method = getOptionalObjectString(root, "method") orelse return null;
+    const params = getObjectField(root, "params") orelse return null;
+    if (std.mem.eql(u8, method, "thread/tokenUsage/updated") or std.mem.eql(u8, method, "turn/completed")) {
+        const paths = [_][]const []const u8{
+            &.{ "tokenUsage", "last", "inputTokens" },
+            &.{ "tokenUsage", "last", "totalTokens" },
+            &.{ "tokenUsage", "total", "inputTokens" },
+            &.{ "usage", "input_tokens" },
+            &.{ "usage", "inputTokens" },
+            &.{ "turn", "usage", "input_tokens" },
+            &.{ "turn", "usage", "inputTokens" },
+        };
+        for (paths) |path| {
+            var cur = params;
+            var ok = true;
+            for (path) |key| {
+                if (cur != .object) {
+                    ok = false;
+                    break;
+                }
+                cur = cur.object.get(key) orelse {
+                    ok = false;
+                    break;
+                };
+            }
+            if (ok and cur == .integer and cur.integer > 0) return cur.integer;
+        }
+    }
+    return null;
 }
 
 fn extractNotificationDelta(root: std.json.Value) ?[]const u8 {
@@ -5568,4 +5706,36 @@ test "codex owned server client ref count ignores releases from older generation
     try std.testing.expectEqual(@as(usize, 0), shared_server_state.active_clients);
     releaseOwnedClientRef(41);
     try std.testing.expectEqual(@as(usize, 0), shared_server_state.active_clients);
+}
+
+test "codex delta separator prevents glued agentMessage items without intervening tool events" {
+    const allocator = std.testing.allocator;
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(allocator);
+    var last_id: ?[]u8 = null;
+    defer if (last_id) |id| allocator.free(id);
+
+    // First item streams commentary.
+    try std.testing.expectEqual(@as(?[]const u8, null), try maybeInsertAgentMessageSeparator(allocator, &reply, &last_id, "item-1", false));
+    try reply.appendSlice(allocator, "I'll check that.");
+    // Same item continues without a separator.
+    try std.testing.expectEqual(@as(?[]const u8, null), try maybeInsertAgentMessageSeparator(allocator, &reply, &last_id, "item-1", false));
+    // Distinct item with no tool card between them inserts a paragraph break.
+    const sep = try maybeInsertAgentMessageSeparator(allocator, &reply, &last_id, "item-2", false);
+    try std.testing.expectEqualStrings("\n\n", sep.?);
+    try reply.appendSlice(allocator, "Done.");
+    try std.testing.expectEqualStrings("I'll check that.\n\nDone.", reply.items);
+
+    // Intervening tool event suppresses redundant separator.
+    try std.testing.expectEqual(@as(?[]const u8, null), try maybeInsertAgentMessageSeparator(allocator, &reply, &last_id, "item-3", true));
+}
+
+test "codex extracts input token counts from tokenUsage and turn completion notifications" {
+    const allocator = std.testing.allocator;
+    const payload =
+        \\{"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"last":{"inputTokens":48200,"outputTokens":310}}}}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(?i64, 48200), extractNotificationInputTokens(parsed.value));
 }

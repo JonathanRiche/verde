@@ -11,6 +11,7 @@
 const std = @import("std");
 const zqlite = @import("zqlite");
 const companions = @import("companions.zig");
+const companion_ops = @import("companion_ops.zig");
 const companion_rules = @import("companion_rules.zig");
 const companion_decisions = @import("companion_decisions.zig");
 
@@ -36,6 +37,12 @@ pub const SCHEMA_SQL: [:0]const u8 =
 pub const FULL_EVERY_TURNS: i64 = 12;
 /// Each of SOUL.md and USER.md is clipped to this many bytes in the profile.
 pub const PROFILE_FILE_CAP: usize = 1536;
+/// MEMORY.md durable facts clipped to this many bytes at session start.
+pub const MEMORY_FILE_CAP: usize = 1024;
+/// Compact per-turn voice/style reminder distilled from SOUL.md.
+pub const COMPACT_VOICE_CAP: usize = 180;
+/// Maximum live crew digest rows injected per turn.
+pub const MAX_CREW_DIGEST_ROWS: usize = 8;
 /// The compact block's commitment lines.
 pub const MAX_COMPACT_COMMITMENTS: usize = 5;
 
@@ -172,11 +179,46 @@ pub const ContextText = struct {
     commitments: []const u8 = "",
     /// `<pending_decisions>…</pending_decisions>` (due + quietly tracked).
     decisions: []const u8 = "",
+    /// `<crew>…</crew>` compact live digest of active/blocked/failed crew chats.
+    crew_digest: []const u8 = "",
     /// `<recovery_snapshot …>…</recovery_snapshot>` (session-start block only).
     snapshot: []const u8 = "",
     /// Persona bullets for the rule, commitment, decision and checkpoint tools.
     tools_note: []const u8 = "",
 };
+
+fn buildCrewDigestAlloc(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: []const u8) ![]const u8 {
+    const entries = companion_ops.crewList(conn, arena, &.{}) catch return "";
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    var written: usize = 0;
+    var extra_done: usize = 0;
+    for (entries) |entry| {
+        if (!std.mem.eql(u8, entry.companion_id, companion_id)) continue;
+        const important = std.mem.eql(u8, entry.attention, "running") or
+            std.mem.eql(u8, entry.attention, "approval") or
+            std.mem.eql(u8, entry.attention, "blocked") or
+            std.mem.eql(u8, entry.attention, "failed");
+        if (!important) {
+            extra_done += 1;
+            continue;
+        }
+        if (written == 0) try w.writeAll("<crew>\n");
+        if (written < MAX_CREW_DIGEST_ROWS) {
+            const title = if (entry.title.len > 0) clip(entry.title, 64) else entry.thread_id;
+            if (entry.host_label) |host| {
+                try w.print("- [{s}] {s} ({s} on {s})\n", .{ entry.attention, title, entry.thread_id, host });
+            } else {
+                try w.print("- [{s}] {s} ({s})\n", .{ entry.attention, title, entry.thread_id });
+            }
+            written += 1;
+        }
+    }
+    if (written == 0) return "";
+    if (extra_done > 0) try w.print("({d} older done/idle crew chat(s); unlink obsolete failed/done chats with clear_linked_chats)\n", .{extra_done});
+    try w.writeAll("</crew>");
+    return out.written();
+}
 
 /// Loads the companion's prompt context from the R9 tables (all of its
 /// rules: every one constrains what it does from its own thread) and pending
@@ -185,11 +227,13 @@ fn loadContextText(conn: zqlite.Conn, arena: std.mem.Allocator, companion_id: []
     var ctx = try companion_rules.promptContextAlloc(conn, arena, companion_id, null, null);
     defer ctx.deinit();
     const decisions_block = companion_decisions.promptBlockForTurnAlloc(conn, arena, companion_id, resurface, record_reminders) catch "";
+    const crew_digest = try buildCrewDigestAlloc(conn, arena, companion_id);
     const tools_note = try std.fmt.allocPrint(arena, "{s}\n{s}", .{ companion_rules.PERSONA_TOOLS_NOTE, companion_decisions.PERSONA_TOOLS_NOTE });
     return .{
         .rules = try ctx.rulesTextAlloc(arena),
         .commitments = try ctx.commitmentsTextAlloc(arena),
         .decisions = decisions_block,
+        .crew_digest = crew_digest,
         .snapshot = try ctx.snapshotTextAlloc(arena, now_ms),
         .tools_note = tools_note,
     };
@@ -201,9 +245,12 @@ pub const Inputs = struct {
     companion: companions.Companion,
     memory_dir: []const u8,
     scope: []const companions.ScopeWorkspace = &.{},
-    /// The companion's own SOUL.md / USER.md (unclipped; the builder clips).
+    /// The companion's own SOUL.md / USER.md / MEMORY.md (unclipped; the builder clips).
     soul: []const u8 = "",
     user: []const u8 = "",
+    memory: []const u8 = "",
+    /// Host local `YYYY-MM-DD HH:MM` when known (real epoch timestamp).
+    local_time: []const u8 = "",
     context: ContextText = .{},
     /// True only when at least one paired remote host exists on this machine.
     has_paired_hosts: bool = false,
@@ -238,16 +285,76 @@ fn autonomyLine(autonomy: []const u8) []const u8 {
     return "Autonomy: steady (act on clear requests; ask first only for destructive, expensive or ambiguous work).";
 }
 
-fn writeProfileFile(w: *std.Io.Writer, tag: []const u8, file_name: []const u8, memory_dir: []const u8, body_raw: []const u8) !void {
+fn writeProfileFile(w: *std.Io.Writer, tag: []const u8, file_name: []const u8, memory_dir: []const u8, body_raw: []const u8, cap: usize) !void {
     const body = std.mem.trim(u8, body_raw, " \t\r\n");
     if (body.len == 0) return;
-    const clipped = clip(body, PROFILE_FILE_CAP);
+    const clipped = clip(body, cap);
     try w.print("<{s}>\n{s}\n", .{ tag, clipped });
     if (clipped.len < body.len) try w.print("(clipped; read {s}/{s} for the rest)\n", .{ memory_dir, file_name });
     try w.print("</{s}>\n", .{tag});
 }
 
+/// True when MEMORY.md contains actual saved facts beyond the blank template.
+fn hasCustomMemoryFacts(body_raw: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, body_raw, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0) continue;
+        if (std.mem.startsWith(u8, line, "#")) continue;
+        if (std.mem.startsWith(u8, line, "Durable facts worth remembering")) continue;
+        return true;
+    }
+    return false;
+}
+
+/// Extracts a concise single-line voice/style reminder from user-customized
+/// SOUL.md lines so warm turns keep the user's preferred tone without resending
+/// the full profile.
+fn extractCompactVoiceAlloc(arena: std.mem.Allocator, soul_raw: []const u8) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    var lines = std.mem.splitScalar(u8, soul_raw, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0) continue;
+        if (std.mem.startsWith(u8, line, "#")) continue;
+        if (std.mem.startsWith(u8, line, "Who I am:")) continue;
+        if (std.mem.startsWith(u8, line, "watching them, and reporting back")) continue;
+        if (std.mem.startsWith(u8, line, "(Edit this file")) continue;
+        const preferred = std.mem.indexOf(u8, line, "Voice:") != null or
+            std.mem.indexOf(u8, line, "teammate") != null or
+            std.mem.indexOf(u8, line, "Talk ") != null or
+            std.mem.indexOf(u8, line, "concise") != null or
+            std.mem.indexOf(u8, line, "brief") != null or
+            std.mem.indexOf(u8, line, "short") != null or
+            std.mem.indexOf(u8, line, "natural") != null or
+            std.mem.indexOf(u8, line, "first person") != null;
+        if (!preferred) continue;
+        if (out.written().len > 0) try w.writeAll(" ");
+        try w.writeAll(line);
+        if (out.written().len >= COMPACT_VOICE_CAP) break;
+    }
+    return clip(out.written(), COMPACT_VOICE_CAP);
+}
+
+fn hasCustomProfileContent(body_raw: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, body_raw, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0) continue;
+        if (std.mem.startsWith(u8, line, "#")) continue;
+        if (std.mem.startsWith(u8, line, "Who I am:")) continue;
+        if (std.mem.startsWith(u8, line, "watching them, and reporting back")) continue;
+        if (std.mem.startsWith(u8, line, "(Edit this file")) continue;
+        if (std.mem.startsWith(u8, line, "What I have learned about the user")) continue;
+        return true;
+    }
+    return false;
+}
+
 fn writeRulesAndCommitments(w: *std.Io.Writer, context: ContextText) !void {
+    const crew_digest = std.mem.trim(u8, context.crew_digest, "\r\n");
+    if (crew_digest.len > 0) try w.print("{s}\n", .{crew_digest});
     const rules = std.mem.trim(u8, context.rules, "\r\n");
     if (rules.len > 0) try w.print("Rules from the user (always follow; Verde enforces them):\n{s}\n", .{rules});
     const commitments = std.mem.trim(u8, context.commitments, "\r\n");
@@ -292,9 +399,13 @@ pub fn sessionStartAlloc(allocator: std.mem.Allocator, inputs: Inputs) ![]u8 {
         \\<profile>
         \\
     , .{ companion.name, thread_id, thread_id, inputs.memory_dir });
-    try writeProfileFile(w, "soul", "SOUL.md", inputs.memory_dir, inputs.soul);
-    try writeProfileFile(w, "user", "USER.md", inputs.memory_dir, inputs.user);
+    try writeProfileFile(w, "soul", "SOUL.md", inputs.memory_dir, inputs.soul, PROFILE_FILE_CAP);
+    try writeProfileFile(w, "user", "USER.md", inputs.memory_dir, inputs.user, PROFILE_FILE_CAP);
+    if (hasCustomMemoryFacts(inputs.memory)) {
+        try writeProfileFile(w, "memory", "MEMORY.md", inputs.memory_dir, inputs.memory, MEMORY_FILE_CAP);
+    }
     try w.writeAll("</profile>\n");
+    if (inputs.local_time.len > 0) try w.print("Now: {s} (host local time)\n", .{inputs.local_time});
     if (std.mem.eql(u8, companion.scope, "selected")) {
         try w.writeAll("You may work only in these workspaces; tell the user when a request falls outside them:\n");
         for (inputs.scope) |workspace| try w.print("- {s} ({s}), workspace_id {s}\n", .{ workspace.label, workspace.path, workspace.workspace_id });
@@ -318,14 +429,15 @@ pub fn sessionStartAlloc(allocator: std.mem.Allocator, inputs: Inputs) ![]u8 {
     if (snapshot.len > 0) try w.print("Your last verified state (re-check before relying on anything time-sensitive):\n{s}\n", .{snapshot});
     try w.print(
         \\Tool guide (the Verde MCP schemas list the tools; this is what they do not say):
+        \\- Call list_models before guessing a provider model ID for open_chat; use read_chat_thread with last_n and include_tools: false for long threads.
         \\- link: true on send_chat_message / queue_chat_followup when you hand a chat work you will watch (it joins
         \\  your crew and reports back); link: false for a one-off note to a chat that is not yours; omit otherwise.
         \\- React (react) instead of replying when a message needs no answer ("thanks", "ok"); answer in words for any
         \\  question, decision or report.
         \\- A chat linked to an issue means work already started: steer it. Take leases before shared builds, ports or
         \\  browser work. Routines: propose_routine with thread_id "{s}".
-        \\- Memory and self: remember / forget / journal, update_soul / update_user, update_profile, set_autonomy and
-        \\  set_scope (lowering applies now; raising asks the user), request_workspace.
+        \\- Memory and self: save durable facts (SSH routes, device names, preferences) with remember; use forget / journal,
+        \\  update_soul / update_user, update_profile, set_autonomy and set_scope (lowering applies now; raising asks the user), request_workspace.
         \\- Phone app questions (version, missing notifications): get_client_info; all: true for every paired device.
         \\
     , .{thread_id});
@@ -333,13 +445,14 @@ pub fn sessionStartAlloc(allocator: std.mem.Allocator, inputs: Inputs) ![]u8 {
     if (tools_note.len > 0) try w.print("{s}\n", .{tools_note});
     try w.print(
         \\How to work:
-        \\- When a crew chat reports back, review it before telling the user it is done: read what changed, run the
-        \\  workspace's check if it is cheap, and give a one-line verdict (ship it / needs another pass / needs you).
+        \\- Match the voice and brevity in SOUL.md/USER.md. Never pad routine replies with robotic boilerplate ("Verification is pending", "Nothing needs your input").
+        \\- When a crew update or worker ping changes nothing the user needs to know or act on right now, handle any needed tool calls and reply with ONLY `<no_reply/>` to stay quiet.
+        \\- Unlink obsolete or replaced failed crew chats with clear_linked_chats so Needs you stays clean.
+        \\- When a crew chat reports back with a real milestone, verify what actually shipped vs. what is still open and tell the user plainly.
         \\- When a chat needs approval or input, tell the user exactly which chat and what it needs.
         \\- To close panes the user asks about, inspect list_panes and call close_pane; clear_linked_chats only unlinks.
         \\- If the user asks what happened while they were away, summarize by workspace: what finished, what is still
         \\  running, and what needs them, newest first.
-        \\- Keep replies short and conversational: what you did, what is running, what needs the user.
         \\{s}
         \\{s}
     , .{ autonomyClause(companion.autonomy), TOOL_DISCOVERY_LINE });
@@ -362,6 +475,13 @@ pub fn compactAlloc(allocator: std.mem.Allocator, inputs: Inputs) ![]u8 {
         \\{s} Real work goes to crew chats (open_chat with parent_thread_id = your thread id); your session-start notes still apply.
         \\
     , .{ companion.name, companion.thread_id, autonomyLine(companion.autonomy) });
+    if (inputs.local_time.len > 0) try w.print("Now: {s} (local)\n", .{inputs.local_time});
+    if (inputs.soul.len > 0) {
+        var voice_arena = std.heap.ArenaAllocator.init(allocator);
+        defer voice_arena.deinit();
+        const voice_hint = try extractCompactVoiceAlloc(voice_arena.allocator(), inputs.soul);
+        if (voice_hint.len > 0) try w.print("Style: {s}\n", .{voice_hint});
+    }
     try writeRulesAndCommitments(w, inputs.context);
     try w.writeAll(TOOL_DISCOVERY_LINE);
     // Setup must finish even across a warm session.
@@ -404,12 +524,23 @@ fn loadInputsWithResurface(conn: zqlite.Conn, arena: std.mem.Allocator, io: std.
         if (rows.err) |err| return err;
     }
     const memory_dir = try companions.memoryDirAlloc(arena, pref_path, companion.id);
+    const soul_text = readProfileFile(io, arena, memory_dir, "SOUL.md");
+    const user_text = if (profile) readProfileFile(io, arena, memory_dir, "USER.md") else "";
+    const memory_text = if (profile) readProfileFile(io, arena, memory_dir, "MEMORY.md") else "";
+    // Real epoch timestamps (> 2001-09-09) produce a readable local clock; tiny
+    // synthetic timestamps in unit tests stay omitted to keep test outputs stable.
+    const local_time: []const u8 = if (now_ms >= 1_000_000_000_000) blk: {
+        const stamp = companion_ops.localStamp(.local, now_ms);
+        break :blk try std.fmt.allocPrint(arena, "{s} {s}", .{ stamp.day, stamp.time });
+    } else "";
     return .{
         .companion = companion,
         .memory_dir = memory_dir,
         .scope = scope.items,
-        .soul = if (profile) readProfileFile(io, arena, memory_dir, "SOUL.md") else "",
-        .user = if (profile) readProfileFile(io, arena, memory_dir, "USER.md") else "",
+        .soul = soul_text,
+        .user = user_text,
+        .memory = memory_text,
+        .local_time = local_time,
         .context = try loadContextText(conn, arena, companion.id, now_ms, resurface, record_reminders),
     };
 }
@@ -470,6 +601,18 @@ pub fn noteForTurnAlloc(conn: zqlite.Conn, allocator: std.mem.Allocator, pref_pa
         .local_minute_of_day = options.local_minute_of_day,
         .notifications_enabled = options.notifications_enabled,
     }, true)) orelse return null;
+    // Auto-complete onboarding once the companion has personalized profile notes
+    // and moved into real work (>= 4 turns or active crew), preventing stale
+    // "getting to know you" headers from lingering for days.
+    if (std.mem.eql(u8, inputs.companion.setup_state, "pending") and
+        (current_turn >= 4 or inputs.context.crew_digest.len > 0))
+    {
+        const user_for_check = if (inputs.user.len > 0) inputs.user else readProfileFile(io, arena, inputs.memory_dir, "USER.md");
+        if (hasCustomProfileContent(inputs.soul) or hasCustomProfileContent(user_for_check)) {
+            _ = companions.finishSetup(conn, inputs.companion.id, options.now_ms) catch {};
+            inputs.companion.setup_state = "done";
+        }
+    }
     inputs.has_paired_hosts = options.has_paired_hosts;
     const block = switch (tier) {
         .session_start => try sessionStartAlloc(arena, inputs),
@@ -477,7 +620,11 @@ pub fn noteForTurnAlloc(conn: zqlite.Conn, allocator: std.mem.Allocator, pref_pa
     };
     // Also consumes a pending handoff once the new provider has a session.
     const handoff = try companions.handoffContextAlloc(conn, arena, inputs.companion.id, inputs.companion.name, workspace_id, thread_id);
-    try advance(conn, workspace_id, thread_id, state, reason, session_id, options.provider, options.now_ms);
+    const is_automated_wake = std.mem.startsWith(u8, options.turn_id, "child-event:") or
+        std.mem.startsWith(u8, options.turn_id, "remote-child-event:");
+    if (!is_automated_wake or tier == .session_start) {
+        try advance(conn, workspace_id, thread_id, state, reason, session_id, options.provider, options.now_ms);
+    }
     log.debug("companion prompt thread={s} tier={s} reason={s}", .{ thread_id, @tagName(tier), @tagName(reason) });
     const text = if (handoff) |value| try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ block, value }) else try allocator.dupe(u8, block);
     return .{ .text = text, .reason = reason };
@@ -990,4 +1137,47 @@ test "companion prompt: remote hosts note appears only when paired hosts exist a
     defer std.testing.allocator.free(none_hosts);
     try std.testing.expect(std.mem.indexOf(u8, none_hosts, "host_access: none") != null);
     try std.testing.expect(std.mem.indexOf(u8, none_hosts, "list_hosts") == null);
+}
+
+test "companion prompt polish: compact voice hint, memory injection, local time and auto finish_setup" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const conn = env.store.conn;
+    const arena = env.arena();
+    const created = try companions.create(&env.store, std.testing.io, arena, env.pref, .{ .name = "Juniper", .provider = "codex", .model = "gpt-5" }, 1_000);
+    const juniper = created.companion;
+    const memory_dir = try companions.memoryDirAlloc(arena, env.pref, juniper.id);
+    const cwd = std.Io.Dir.cwd();
+    try cwd.writeFile(std.testing.io, .{
+        .sub_path = try std.fs.path.join(arena, &.{ memory_dir, "SOUL.md" }),
+        .data = "# Juniper\n\nTalk like a startup teammate. Keep replies brief.\n",
+    });
+    try cwd.writeFile(std.testing.io, .{
+        .sub_path = try std.fs.path.join(arena, &.{ memory_dir, "MEMORY.md" }),
+        .data = "# Memory\n\nDurable facts worth remembering across conversations, newest first.\n\n- Mac SSH goes via rtg@richetech.\n",
+    });
+
+    const real_ts: i64 = 1_796_767_800_000;
+    const n1 = try env.turn(juniper.thread_id, "codex", real_ts);
+    defer std.testing.allocator.free(n1.text);
+    try std.testing.expect(std.mem.indexOf(u8, n1.text, "<memory>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, n1.text, "rtg@richetech") != null);
+    try std.testing.expect(std.mem.indexOf(u8, n1.text, "Now: ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, n1.text, "list_models") != null);
+
+    try env.setSession(juniper.thread_id, "codex-s1");
+    const n2 = try env.turn(juniper.thread_id, "codex", real_ts + 60_000);
+    defer std.testing.allocator.free(n2.text);
+    try std.testing.expect(std.mem.indexOf(u8, n2.text, "Style: Talk like a startup teammate") != null);
+    try std.testing.expect(std.mem.indexOf(u8, n2.text, "Now: ") != null);
+
+    // Turns 3 and 4 auto-finish onboarding once profile is customized.
+    const n3 = try env.turn(juniper.thread_id, "codex", real_ts + 120_000);
+    defer std.testing.allocator.free(n3.text);
+    const n4 = try env.turn(juniper.thread_id, "codex", real_ts + 180_000);
+    defer std.testing.allocator.free(n4.text);
+    try std.testing.expect(std.mem.indexOf(u8, n4.text, "<onboarding>") == null);
+    const updated = (try companions.find(conn, arena, juniper.id)).?;
+    try std.testing.expectEqualStrings("done", updated.setup_state);
 }

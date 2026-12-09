@@ -870,6 +870,13 @@ pub const ThreadGetRequest = struct {
     /// need thread settings (and whether any message exists) pass a small
     /// limit so long transcripts stay under the response cap.
     message_limit: ?u32 = null,
+    /// Return at most this many of the newest messages (in chronological order).
+    /// Useful for MCP/companion reads of long threads without hitting transport limits.
+    last_n: ?u32 = null,
+    /// When false, omit system/tool messages (role=system) and return only user/assistant messages.
+    include_tools: ?bool = null,
+    /// Optional per-message body byte cap; longer bodies are truncated cleanly.
+    max_body_bytes: ?u32 = null,
 };
 
 /// A bounded thread-list row. Messages are deliberately absent from this DTO.

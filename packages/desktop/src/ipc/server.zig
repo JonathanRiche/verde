@@ -1324,7 +1324,7 @@ fn chatOpenResponse(allocator: std.mem.Allocator, id_value: std.json.Value, stat
     if (validate_only) {
         const selected_model = model_ref orelse state.cachedDefaultModelRefForProvider(provider);
         if (!state.providerSupportsModel(provider, selected_model)) {
-            return try errorResponseAlloc(allocator, id_value, "invalid_model", "model is not available for the requested provider");
+            return try errorResponseAlloc(allocator, id_value, "invalid_model", "model is not available for the requested provider (call list_models to see valid model IDs)");
         }
         const settings = state.resolveChatCreationSettings(.{
             .provider = provider,
@@ -1358,7 +1358,7 @@ fn chatOpenResponse(allocator: std.mem.Allocator, id_value: std.json.Value, stat
     }) catch |err| switch (err) {
         error.ProjectNotFound => return try errorResponseAlloc(allocator, id_value, "not_found", "workspace not found"),
         error.TargetPaneNotFound => return try errorResponseAlloc(allocator, id_value, "not_found", "target pane not found"),
-        error.InvalidModel => return try errorResponseAlloc(allocator, id_value, "invalid_model", "model is not available for the requested provider"),
+        error.InvalidModel => return try errorResponseAlloc(allocator, id_value, "invalid_model", "model is not available for the requested provider (call list_models to see valid model IDs)"),
         error.ConflictingReasoningSettings => return try errorResponseAlloc(allocator, id_value, "unsupported_combination", "reasoning_effort and reasoning_variant cannot both be set"),
         error.UnsupportedReasoningEffort => return try errorResponseAlloc(allocator, id_value, "unsupported_combination", "reasoning_effort is not supported by the requested provider and model"),
         error.UnsupportedReasoningVariant => return try errorResponseAlloc(allocator, id_value, "unsupported_combination", "reasoning_variant is not supported by the requested provider and model"),

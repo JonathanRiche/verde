@@ -261,6 +261,7 @@ pub const live_capabilities = [_][]const u8{
 /// Stable chat-tool names exposed by the stdio MCP bridge.
 pub const mcp_chat_tools = [_][]const u8{
     "list_hosts",
+    "list_models",
     "get_client_info",
     "open_chat",
     "present_chat",

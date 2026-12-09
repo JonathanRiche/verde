@@ -9925,20 +9925,32 @@ pub const Daemon = struct {
     /// methodRunsUnlocked): provider discovery may block on the OpenCode
     /// server, cursor-agent CLI, or Claude bridge. Unreachable providers and
     /// Codex (static catalog only) return provider_unavailable; clients fall
-    /// back to their static tables.
+    /// back to their static tables. Passing `include_static: true` (used by
+    /// MCP `list_models`) falls back to Verde's built-in catalog and allows
+    /// omitting `provider` to list all providers at once.
     fn providerModelsListResponse(self: *Daemon, id_value: std.json.Value, params: std.json.Value) ![]u8 {
         if (params != .object) return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "params must be an object");
-        const provider_name = jsonString(params.object.get("provider") orelse .null) orelse
-            return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "missing provider");
+        const include_static = if (params.object.get("include_static")) |v| (v == .bool and v.bool) else false;
+        const provider_name_opt = jsonString(params.object.get("provider") orelse .null);
+        const project_path = jsonString(params.object.get("project_path") orelse .null) orelse
+            if (include_static) "." else return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "missing project_path");
+
+        if (provider_name_opt == null) {
+            if (!include_static) return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "missing provider");
+            return try staticAllProviderModelsResponse(self.allocator, id_value);
+        }
+        const provider_name = provider_name_opt.?;
         const provider = parseEnum(harness.Provider, provider_name) orelse
             return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "unknown provider");
-        const project_path = jsonString(params.object.get("project_path") orelse .null) orelse
-            return try errorResponseAlloc(self.allocator, id_value, "invalid_params", "missing project_path");
 
         const models = send_runner.listModels(self.allocator, provider, project_path) catch |err| {
+            if (include_static) return try staticProviderModelsResponse(self.allocator, id_value, provider, provider_name);
             return try errorResponseAlloc(self.allocator, id_value, headless.protocol.ERR_PROVIDER_UNAVAILABLE, @errorName(err));
         };
         defer harness.freeModelInfos(self.allocator, models);
+        if (include_static and models.len == 0) {
+            return try staticProviderModelsResponse(self.allocator, id_value, provider, provider_name);
+        }
         return try okValueResponse(self.allocator, id_value, .{
             .provider = provider_name,
             .models = models,
@@ -12379,11 +12391,12 @@ fn stageAcceptedChatTurn(daemon: *Daemon, turn: *ChatTurn) !AcceptanceOwnership 
         const title = row.text(0);
         break :blk if (title.len == 0) "Agent" else try std.fmt.allocPrint(arena, "Agent \u{00B7} {s}", .{title});
     } else "You";
+    const is_companion_acceptance = std.mem.eql(u8, workspace_id, companions.HOME_WORKSPACE_ID);
     const user_message: store_protocol.Message = turn.acceptance_message_override orelse .{
         .message_id = user_message_id,
         .role = "user",
         .author = user_author,
-        .body = prompt,
+        .body = if (is_companion_acceptance) try compactCompanionStoredBody(arena, "user", user_author, prompt) else prompt,
         .image = if (staged_images.len != 0) staged_images[0] else null,
         .images = staged_images,
         .created_at_ms = started_at_ms,
@@ -12603,24 +12616,32 @@ fn commitChatTurnDurable(daemon: *Daemon, turn: *ChatTurn) !void {
         .followup_pending = followup_pending,
     };
     const applied = try transcript_apply.apply(arena, events, outcome);
+    const is_companion_thread = std.mem.eql(u8, workspace_id, companions.HOME_WORKSPACE_ID);
+    const is_automated_companion_turn = is_companion_thread and (std.mem.startsWith(u8, turn_id, "child-event:") or
+        std.mem.startsWith(u8, turn_id, "remote-child-event:") or
+        turn.agent_sent);
+    const silent_companion_reply = is_automated_companion_turn and
+        status == .completed and
+        isSilentCompanionReply(finalAssistantReply(applied, reply_text));
     // Amendment-2 F1: terminal commit is self-healing for the user row.
     // insertTurnMessages is idempotent by message_id (skip existing non-conflict),
     // so a successful staging leaves this prepend as a no-op; a missed staging
     // still lands the acceptance-keyed user message in the same transaction.
-    const messages: []const store_protocol.Message = blk: {
+    const raw_messages: []const store_protocol.Message = blk: {
         const uid = user_message_id orelse break :blk applied;
         var all = try arena.alloc(store_protocol.Message, applied.len + 1);
         all[0] = .{
             .message_id = uid,
             .role = "user",
             .author = "You",
-            .body = prompt,
+            .body = if (is_companion_thread) try compactCompanionStoredBody(arena, "user", "You", prompt) else prompt,
             .created_at_ms = started_at_ms,
             .updated_at_ms = started_at_ms,
         };
         @memcpy(all[1..], applied);
         break :blk all;
     };
+    const messages = try prepareCommittedTurnMessages(arena, raw_messages, is_companion_thread, silent_companion_reply);
 
     // 2. Short lockDaemon for service pointer + in_flight only (MINOR-5(a)).
     lockDaemon(daemon);
@@ -12705,11 +12726,25 @@ fn commitChatTurnDurable(daemon: *Daemon, turn: *ChatTurn) !void {
         } else null,
         .client_id = "daemon",
     });
-    // A parent's interim replies to child notifications are not worth a
-    // push; only the reply once every linked child has settled is.
-    const interim_orchestration_reply = (std.mem.startsWith(u8, turn_id, "child-event:") or std.mem.startsWith(u8, turn_id, "remote-child-event:")) and
+    // Keep at most the newest Codex background-task snapshot marker per thread
+    // so long-lived threads (especially companions) don't accumulate hundreds
+    // of redundant 56-byte snapshot rows. Replay semantics are preserved
+    // because the latest snapshot supersedes every earlier one.
+    pruneSupersededCodexBackgroundSnapshots(service.store.conn, workspace_id, local_thread_id);
+    // A parent's interim replies to child notifications or worker pings are not
+    // worth a push while linked children are still running; only a milestone
+    // update or final wrap-up (non-silent) should notify the user. Routine
+    // `completed` pushes from companion-owned crew children are also suppressed
+    // so the companion acts as the single filter (approvals/failures still push).
+    const is_child_or_agent_orchestration =
+        std.mem.startsWith(u8, turn_id, "child-event:") or
+        std.mem.startsWith(u8, turn_id, "remote-child-event:") or
+        (is_companion_thread and turn.agent_sent);
+    const interim_orchestration_reply = is_child_or_agent_orchestration and
         (chat_links.activeChildCount(service.store.conn, workspace_id, local_thread_id, null) catch 0) != 0;
-    if (chatTurnStatusIsTerminal(status) and !interim_orchestration_reply) {
+    const suppress_crew_child_completed_push = (status == .completed and blocked_reason == null) and
+        ((companions.parentForCrewChild(service.store.conn, arena, workspace_id, local_thread_id) catch null) != null);
+    if (chatTurnStatusIsTerminal(status) and !interim_orchestration_reply and !silent_companion_reply and !suppress_crew_child_completed_push) {
         var threaded: std.Io.Threaded = .init(daemon.allocator, .{});
         defer threaded.deinit();
         enqueueAttentionPush(service.store.conn, arena, threaded.io(), .{
@@ -12934,22 +12969,55 @@ fn loadThreadGetResult(
         for (messages_list.items) |message| freeOwnedMessage(allocator, message);
         messages_list.deinit(allocator);
     }
-    var rows = store.conn.rows(
+    const exclude_tools = request.include_tools != null and !request.include_tools.?;
+    const tail_limit: ?i64 = if (request.last_n) |n| @as(i64, @intCast(@min(n, 500))) else null;
+    const head_limit: i64 = if (request.message_limit) |limit| @as(i64, limit) else @as(i64, -1);
+    const select_cols =
         \\select sort_index, message_id, role, author, body, image_path, image_mime,
         \\       image_byte_size, extra_images_json, created_at_ms, updated_at_ms,
         \\       tool_call_id, tool_call_kind, tool_call_status,
-    ++ "       " ++ message_senders.SENDER_JSON_COLUMN ++ ",\n" ++ "       " ++ message_reactions.REACTIONS_JSON_COLUMN ++ ",\n" ++ "       " ++ message_replies.REPLY_JSON_COLUMN ++ "\n" ++
-        \\from messages where thread_id = ?1 order by sort_index limit ?2
-    ,
-        .{ thread_row_id, if (request.message_limit) |limit| @as(i64, limit) else @as(i64, -1) },
-    ) catch return error.StoreUnavailable;
+    ++ "       " ++ message_senders.SENDER_JSON_COLUMN ++ ",\n" ++ "       " ++ message_reactions.REACTIONS_JSON_COLUMN ++ ",\n" ++ "       " ++ message_replies.REPLY_JSON_COLUMN ++ "\n";
+    var rows = (if (tail_limit) |limit| blk: {
+        if (exclude_tools) {
+            break :blk store.conn.rows(
+                select_cols ++ "from messages where thread_id = ?1 and role != 2 order by sort_index desc limit ?2",
+                .{ thread_row_id, limit },
+            );
+        }
+        break :blk store.conn.rows(
+            select_cols ++ "from messages where thread_id = ?1 order by sort_index desc limit ?2",
+            .{ thread_row_id, limit },
+        );
+    } else blk: {
+        if (exclude_tools) {
+            break :blk store.conn.rows(
+                select_cols ++ "from messages where thread_id = ?1 and role != 2 order by sort_index limit ?2",
+                .{ thread_row_id, head_limit },
+            );
+        }
+        break :blk store.conn.rows(
+            select_cols ++ "from messages where thread_id = ?1 order by sort_index limit ?2",
+            .{ thread_row_id, head_limit },
+        );
+    }) catch return error.StoreUnavailable;
     defer rows.deinit();
     while (rows.next()) |row| {
-        const message = try decodeOwnedMessage(allocator, row);
+        var message = try decodeOwnedMessage(allocator, row);
         errdefer freeOwnedMessage(allocator, message);
+        if (request.max_body_bytes) |cap| {
+            if (cap > 0 and message.body.len > cap) {
+                const prefix = truncateUtf8Prefix(message.body, cap);
+                const truncated = std.fmt.allocPrint(allocator, "{s}\n… [truncated]", .{prefix}) catch return error.OutOfMemory;
+                allocator.free(message.body);
+                message.body = truncated;
+            }
+        }
         messages_list.append(allocator, message) catch return error.OutOfMemory;
     }
     if (rows.err) |_| return error.StoreUnavailable;
+    if (tail_limit != null) {
+        std.mem.reverse(store_protocol.Message, messages_list.items);
+    }
 
     const thread_issues = try store.threadIssueLinks(allocator, request.workspace_id, request.local_thread_id);
     errdefer daemon_store.freeIssueRefs(allocator, thread_issues);
@@ -17587,6 +17655,9 @@ fn remoteHostsCallResponse(daemon: *Daemon, id_value: std.json.Value, params: st
     } else if (std.mem.eql(u8, tool_name, "read_chat_thread")) {
         try rpc_params.put(arena, "workspace_id", .{ .string = req_workspace_id orelse "" });
         try rpc_params.put(arena, "local_thread_id", .{ .string = req_thread_id orelse "" });
+        if (args_obj.get("last_n")) |v| if (v == .integer) try rpc_params.put(arena, "last_n", v);
+        if (args_obj.get("include_tools")) |v| if (v == .bool) try rpc_params.put(arena, "include_tools", v);
+        if (args_obj.get("max_body_bytes")) |v| if (v == .integer) try rpc_params.put(arena, "max_body_bytes", v);
     } else if (std.mem.eql(u8, tool_name, "list_issues")) {
         try rpc_params.put(arena, "workspace_id", .{ .string = req_workspace_id orelse "" });
         try rpc_params.put(arena, "filter", .{ .string = jsonString(args_obj.get("filter") orelse .null) orelse "assigned" });
@@ -27242,7 +27313,7 @@ fn providerTurnPromptAlloc(daemon: *Daemon, allocator: std.mem.Allocator, turn: 
     const companion_prompt = if (companion_note) |note| std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ base_prompt, note }) catch null else null;
     defer if (companion_prompt) |text| allocator.free(text);
     const user_prompt = companion_prompt orelse base_prompt;
-    return std.fmt.allocPrint(allocator, "{s}\n\n<verde_orchestration>\nYour Verde workspace_id is {s}; this chat's thread id is {s}; your current turn_id is {s}. When you delegate with open_chat or send_chat_message, pass this chat's thread id as parent_thread_id so the child links back here. Verde delivers child completion and input-needed status automatically; no timed wait loop is necessary. Wait on your own subagents and commands through their background completion notices, never a foreground polling or sleep loop. When the user sends a message mid-turn, answer it in visible text before your next tool call. Once you no longer need a child's updates, call clear_linked_chats with its link_id to unlink it. If blocked on a missing decision or dependency, call report_chat_blocked with your turn_id and the precise reason, then yield. When you point the user to a file, write its full absolute path in backticks, one per file (never a bare file name under a folder heading), so it opens from Verde's desktop and mobile apps.\n</verde_orchestration>", .{ user_prompt, turn.workspace_id, turn.local_thread_id, turn.turn_id }) catch null;
+    return std.fmt.allocPrint(allocator, "{s}\n\n<verde_orchestration>\nYour Verde workspace_id is {s}; this chat's thread id is {s}; your current turn_id is {s}. When you delegate with open_chat or send_chat_message, pass this chat's thread id as parent_thread_id so the child links back here. Verde delivers child completion and input-needed status automatically; no timed wait loop is necessary. Wait on your own subagents and commands through their background completion notices, never a foreground polling or sleep loop. When the user sends a message mid-turn, answer it in visible text before your next tool call. Once you no longer need a child's updates, call clear_linked_chats with its link_id to unlink it. If blocked on a missing decision or dependency, call report_chat_blocked with your turn_id and the precise reason, then yield. When you point the user to a file, place user-facing reports or screenshots inside the workspace (never in private scratch folders outside the workspace) and write its full absolute path in backticks, one per file (never a bare file name under a folder heading), so it opens from Verde's desktop and mobile apps.\n</verde_orchestration>", .{ user_prompt, turn.workspace_id, turn.local_thread_id, turn.turn_id }) catch null;
 }
 
 fn chatTurnThread(daemon: *Daemon, turn: *ChatTurn) void {
@@ -27316,6 +27387,7 @@ fn chatTurnThread(daemon: *Daemon, turn: *ChatTurn) void {
             .on_stream_delta = chatSinkDelta,
             .on_stream_event = chatSinkEvent,
             .on_answer_ready = chatSinkAnswerReady,
+            .on_input_tokens = chatSinkInputTokens,
             .on_failure = chatSinkFailure,
             .on_should_stop = chatSinkShouldStop,
             .on_approval_request = chatSinkApproval,
@@ -28695,7 +28767,90 @@ fn childNotificationEnvelopeAlloc(arena: std.mem.Allocator, child: []const u8, t
 fn orchestrationReplyNoteAlloc(arena: std.mem.Allocator, active_children: usize) ![]u8 {
     const shared = "Your reply to this notice is shown to the human as the newest message in this chat. Write it for the human, not for an agent: never acknowledge the notice or address the child chat here (use send_chat_message to act on a child). If a child is blocked on a decision only the human can make, ask the human plainly.";
     if (active_children == 0) return std.fmt.allocPrint(arena, "<verde_reply_guidance>\nAll linked chats have now finished or stopped; this is likely the last update of this run, and your reply is what the human reads when they come back. {s} Lead with the overall outcome in plain language, then anything the human needs to do, then what is still open.\n</verde_reply_guidance>", .{shared});
-    return std.fmt.allocPrint(arena, "<verde_reply_guidance>\n{d} linked chat(s) are still working. {s} If this update changes nothing the human needs to know or do, reply with one short plain-language status line.\n</verde_reply_guidance>", .{ active_children, shared });
+    return std.fmt.allocPrint(arena, "<verde_reply_guidance>\n{d} linked chat(s) are still working. {s} If this update changes nothing the human needs to know or act on right now (for example, routine progress, queue waits, or internal worker coordination), handle any needed tool calls and reply with ONLY `<no_reply/>` so Verde stays quiet instead of interrupting the human.\n</verde_reply_guidance>", .{ active_children, shared });
+}
+
+/// Companion-thread stored body cap for bulky MCP tool outputs and raw child
+/// notification dumps. Keeping transcripts compact speeds up mobile/desktop
+/// hydration and streaming while the provider turn still sees full data.
+const COMPANION_STORED_TOOL_BODY_CAP: usize = 4096;
+const COMPANION_STORED_CHILD_NOTIFY_CAP: usize = 4096;
+const COMPANION_TRUNCATED_SUFFIX = "\n… [truncated for transcript performance]";
+
+/// True when a companion explicitly elected to stay quiet on a routine crew
+/// notification or worker ping instead of posting a visible status bubble.
+fn isSilentCompanionReply(text: []const u8) bool {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n`");
+    if (trimmed.len == 0) return false;
+    const sentinels = [_][]const u8{ "<no_reply/>", "<no_reply />", "[no_reply]", "<silent/>", "no_reply" };
+    for (sentinels) |sentinel| {
+        if (std.ascii.eqlIgnoreCase(trimmed, sentinel)) return true;
+    }
+    return false;
+}
+
+fn truncateUtf8Prefix(text: []const u8, max_bytes: usize) []const u8 {
+    if (text.len <= max_bytes) return text;
+    var end = max_bytes;
+    while (end > 0 and (text[end] & 0xC0) == 0x80) end -= 1;
+    return text[0..end];
+}
+
+fn compactCompanionStoredBody(
+    arena: std.mem.Allocator,
+    role: []const u8,
+    author: []const u8,
+    body: []const u8,
+) ![]const u8 {
+    if (std.mem.eql(u8, role, "system") and std.mem.eql(u8, author, "MCP tool") and body.len > COMPANION_STORED_TOOL_BODY_CAP) {
+        const prefix = truncateUtf8Prefix(body, COMPANION_STORED_TOOL_BODY_CAP);
+        return std.fmt.allocPrint(arena, "{s}{s}", .{ prefix, COMPANION_TRUNCATED_SUFFIX });
+    }
+    if (std.mem.eql(u8, role, "user") and std.mem.startsWith(u8, body, "[Verde child status notification]") and body.len > COMPANION_STORED_CHILD_NOTIFY_CAP) {
+        const prefix = truncateUtf8Prefix(body, COMPANION_STORED_CHILD_NOTIFY_CAP);
+        const footer = if (std.mem.indexOf(u8, body, "</child_reply>") != null) "\n</child_reply>" else "";
+        return std.fmt.allocPrint(arena, "{s}{s}{s}", .{ prefix, COMPANION_TRUNCATED_SUFFIX, footer });
+    }
+    return body;
+}
+
+fn prepareCommittedTurnMessages(
+    arena: std.mem.Allocator,
+    messages: []const store_protocol.Message,
+    is_companion_thread: bool,
+    strip_silent_assistant: bool,
+) ![]const store_protocol.Message {
+    if (!is_companion_thread and !strip_silent_assistant) return messages;
+    var out: std.ArrayListUnmanaged(store_protocol.Message) = .empty;
+    try out.ensureTotalCapacity(arena, messages.len);
+    for (messages) |msg| {
+        if (strip_silent_assistant and std.mem.eql(u8, msg.role, "assistant") and isSilentCompanionReply(msg.body)) {
+            continue;
+        }
+        var copy = msg;
+        if (is_companion_thread) {
+            copy.body = try compactCompanionStoredBody(arena, msg.role, msg.author, msg.body);
+        }
+        out.appendAssumeCapacity(copy);
+    }
+    return out.items;
+}
+
+fn pruneSupersededCodexBackgroundSnapshots(conn: zqlite.Conn, workspace_id: []const u8, local_thread_id: []const u8) void {
+    conn.exec(
+        \\delete from messages
+        \\where thread_id = (
+        \\  select t.id from threads t
+        \\  join workspaces w on w.id = t.workspace_id
+        \\  where w.workspace_id = ?1 and t.local_thread_id = ?2
+        \\)
+        \\and author = '__verde_codex_background_snapshot'
+        \\and sort_index < (
+        \\  select max(m2.sort_index) from messages m2
+        \\  where m2.thread_id = messages.thread_id
+        \\  and m2.author = '__verde_codex_background_snapshot'
+        \\)
+    , .{ workspace_id, local_thread_id }) catch {};
 }
 
 const ThreadPromptDelivery = union(enum) {
@@ -29080,6 +29235,100 @@ fn chatSinkDelta(context: ?*anyopaque, delta: []const u8) void {
 
 /// Muse (and similar hosts) may finish the visible answer before the provider
 /// process settles. Publish GUI completion now; the worker still drains.
+fn chatSinkInputTokens(context: ?*anyopaque, input_tokens: i64) void {
+    const turn = chatTurnFromContext(context) orelse return;
+    if (input_tokens <= 0) return;
+    const daemon = turn.daemon orelse return;
+    if (!std.mem.eql(u8, turn.workspace_id, companions.HOME_WORKSPACE_ID)) return;
+    lockDaemon(daemon);
+    const service = daemon.store_service;
+    if (service) |svc| _ = svc.in_flight.fetchAdd(1, .monotonic);
+    daemon.mutex.unlock();
+    const svc = service orelse return;
+    defer _ = svc.in_flight.fetchSub(1, .monotonic);
+    lockStoreService(svc);
+    defer svc.mutex.unlock();
+    _ = companion_prompt_tiers.recordInputTokens(svc.store.conn, turn.workspace_id, turn.local_thread_id, input_tokens, nowMs()) catch |err| {
+        log.warn("companion input tokens record failed: {s}", .{@errorName(err)});
+    };
+}
+
+fn staticModelOptionsForProvider(provider: harness.Provider) []const provider_models.ModelOption {
+    return switch (provider) {
+        .codex => provider_models.CODEX_MODEL_OPTIONS[0..],
+        .claude => provider_models.CLAUDE_MODEL_OPTIONS[0..],
+        .antigravity => provider_models.ANTIGRAVITY_MODEL_OPTIONS[0..],
+        .opencode => provider_models.OPENCODE_MODEL_OPTIONS[0..],
+        .cursor => provider_models.CURSOR_MODEL_OPTIONS[0..],
+        .pi => provider_models.PI_MODEL_OPTIONS[0..],
+        .fx => provider_models.FX_MODEL_OPTIONS[0..],
+        .grok => provider_models.GROK_MODEL_OPTIONS[0..],
+        .muse => provider_models.MUSE_MODEL_OPTIONS[0..],
+        .custom_acp => &.{},
+    };
+}
+
+fn staticProviderModelsResponse(allocator: std.mem.Allocator, id_value: std.json.Value, provider: harness.Provider, provider_name: []const u8) ![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const opts = staticModelOptionsForProvider(provider);
+    var infos: std.ArrayListUnmanaged(harness.ModelInfo) = .empty;
+    for (opts) |opt| {
+        const model_id = opt.value orelse continue;
+        try infos.append(arena, .{
+            .provider_id = provider_name,
+            .provider_name = provider_name,
+            .model_id = model_id,
+            .model_name = opt.label,
+            .description = opt.description,
+            .reasoning_supported = opt.reasoning_supported,
+            .cursor_fast_supported = opt.cursor_fast_supported,
+            .claude_effort_values = opt.claude_effort_values,
+        });
+    }
+    return try okValueResponse(allocator, id_value, .{
+        .provider = provider_name,
+        .source = "static_catalog",
+        .models = infos.items,
+    });
+}
+
+fn staticAllProviderModelsResponse(allocator: std.mem.Allocator, id_value: std.json.Value) ![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ProviderEntry = struct {
+        provider: []const u8,
+        models: []const harness.ModelInfo,
+    };
+    const all_providers = [_]harness.Provider{ .codex, .claude, .antigravity, .opencode, .cursor, .pi, .fx, .grok, .muse };
+    var entries: std.ArrayListUnmanaged(ProviderEntry) = .empty;
+    for (all_providers) |provider| {
+        const pname = @tagName(provider);
+        const opts = staticModelOptionsForProvider(provider);
+        var infos: std.ArrayListUnmanaged(harness.ModelInfo) = .empty;
+        for (opts) |opt| {
+            const model_id = opt.value orelse continue;
+            try infos.append(arena, .{
+                .provider_id = pname,
+                .provider_name = pname,
+                .model_id = model_id,
+                .model_name = opt.label,
+                .description = opt.description,
+                .reasoning_supported = opt.reasoning_supported,
+                .cursor_fast_supported = opt.cursor_fast_supported,
+                .claude_effort_values = opt.claude_effort_values,
+            });
+        }
+        try entries.append(arena, .{ .provider = pname, .models = infos.items });
+    }
+    return try okValueResponse(allocator, id_value, .{
+        .source = "static_catalog",
+        .providers = entries.items,
+    });
+}
+
 fn chatSinkAnswerReady(context: ?*anyopaque, reply_text: []const u8) void {
     const turn = chatTurnFromContext(context) orelse return;
     const allocator = turn.allocator;
@@ -37078,4 +37327,73 @@ test "voice durable handoff tail recovers exact turn findings after eviction and
         try std.testing.expectEqualStrings("The companion redesign shipped; the broader redesign is deferred.", result.get("result_reply_text").?.string);
         try std.testing.expect(!result.get("has_more_events").?.bool);
     }
+}
+
+test "companion polish: silent replies stripped, companion bloat capped, and bounded thread read filters work" {
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try std.testing.expect(isSilentCompanionReply("<no_reply/>"));
+    try std.testing.expect(isSilentCompanionReply("  <no_reply /> \n"));
+    try std.testing.expect(isSilentCompanionReply("NO_REPLY"));
+    try std.testing.expect(!isSilentCompanionReply("All done."));
+
+    const huge_tool = try arena.alloc(u8, COMPANION_STORED_TOOL_BODY_CAP + 512);
+    @memset(huge_tool, 'x');
+    const sample = [_]store_protocol.Message{
+        .{ .message_id = "m1", .role = "system", .author = "MCP tool", .body = huge_tool },
+        .{ .message_id = "m2", .role = "assistant", .author = "Codex", .body = "<no_reply/>" },
+    };
+    const compacted = try prepareCommittedTurnMessages(arena, &sample, true, true);
+    try std.testing.expectEqual(@as(usize, 1), compacted.len);
+    try std.testing.expect(compacted[0].body.len < huge_tool.len);
+    try std.testing.expect(std.mem.indexOf(u8, compacted[0].body, "truncated for transcript performance") != null);
+
+    // Bounded loadThreadGetResult with last_n, include_tools=false, max_body_bytes.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try testStoreDbPath(&tmp);
+    defer allocator.free(db_path);
+    var store = try daemon_store.Store.init(allocator, db_path);
+    defer store.deinit();
+    _ = try store.upsertWorkspace(.{
+        .mutation = .{ .request_key = "ws-bounded", .client_id = "test" },
+        .workspace = .{ .workspace_id = "ws-bounded", .label = "Bounded", .path = "/tmp/bounded" },
+    });
+    _ = try store.upsertThread(.{
+        .mutation = .{ .request_key = "th-bounded", .client_id = "test" },
+        .workspace_id = "ws-bounded",
+        .thread = .{ .local_thread_id = "t-bounded", .title = "Bounded", .provider = "codex", .harness = "local_cli" },
+    });
+    const rows = [_]struct { role: []const u8, author: []const u8, body: []const u8 }{
+        .{ .role = "user", .author = "You", .body = "first question" },
+        .{ .role = "system", .author = "MCP tool", .body = "giant tool dump" },
+        .{ .role = "assistant", .author = "Codex", .body = "first answer" },
+        .{ .role = "user", .author = "You", .body = "second question with extra detail" },
+        .{ .role = "assistant", .author = "Codex", .body = "final answer with extra detail" },
+    };
+    for (rows, 0..) |row, idx| {
+        const mid = try std.fmt.allocPrint(arena, "bm-{d}", .{idx});
+        _ = try store.appendMessage(.{
+            .mutation = .{ .request_key = mid, .client_id = "test" },
+            .workspace_id = "ws-bounded",
+            .thread_id = "t-bounded",
+            .message = .{ .message_id = mid, .role = row.role, .author = row.author, .body = row.body, .sort_index = idx },
+        });
+    }
+    const res = try loadThreadGetResult(allocator, &store, .{
+        .workspace_id = "ws-bounded",
+        .local_thread_id = "t-bounded",
+        .last_n = 2,
+        .include_tools = false,
+        .max_body_bytes = 12,
+    });
+    defer freeThreadGetResult(allocator, res);
+    try std.testing.expectEqual(@as(usize, 2), res.thread.messages.len);
+    try std.testing.expectEqualStrings("user", res.thread.messages[0].role);
+    try std.testing.expectEqualStrings("assistant", res.thread.messages[1].role);
+    try std.testing.expect(std.mem.indexOf(u8, res.thread.messages[0].body, "truncated") != null);
+    try std.testing.expect(std.mem.indexOf(u8, res.thread.messages[1].body, "truncated") != null);
 }

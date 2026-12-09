@@ -323,6 +323,9 @@ pub const SendPromptRequest = struct {
     /// Fired when the visible answer is complete but the provider may still be
     /// draining housekeeping. The daemon can publish GUI completion here.
     on_answer_ready: ?*const fn (?*anyopaque, []const u8) void = null,
+    /// Optional provider-reported input token count for this turn, used by
+    /// companion prompt tiering to detect silent context compaction.
+    on_input_tokens: ?*const fn (?*anyopaque, i64) void = null,
     on_failure: ?*const fn (?*anyopaque, []const u8) void = null,
     on_should_stop: ?*const fn (?*anyopaque) bool = null,
     on_approval_request: ?*const fn (?*anyopaque, ApprovalRequest) ApprovalDecision = null,

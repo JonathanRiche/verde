@@ -28,10 +28,10 @@ const RESPONSE_TOO_LARGE_RESPONSE = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":
 /// population (GUI display-rate chat/terminal pollers, web gateway, several
 /// MCP servers, CLI): at 4 workers the pool measurably saturated and GUI
 /// transcript polls queued for seconds, rendering streamed text in chunks.
-pub const TRANSPORT_WORKER_COUNT: usize = 16;
+pub const TRANSPORT_WORKER_COUNT: usize = 24;
 /// Bounds accepted-but-unassigned connections. Overflow receives the fast
 /// structured busy response below instead of queueing unboundedly.
-pub const TRANSPORT_ACCEPT_QUEUE_CAP: usize = 16;
+pub const TRANSPORT_ACCEPT_QUEUE_CAP: usize = 32;
 /// At most half the pool may be parked in a long-poll so short requests
 /// always find a free worker. This bounds the SHARED total across every
 /// parking handler (`core.changes` and `chat.turn.tail wait_ms` share one
