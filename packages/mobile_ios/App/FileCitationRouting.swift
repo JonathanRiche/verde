@@ -1,0 +1,156 @@
+import Foundation
+
+/// One authorized `(host, workspace)` candidate whose shared root contains an absolute file path.
+struct FileCitationTarget: Identifiable, Equatable {
+    let hostID: String
+    let hostLabel: String
+    let workspaceID: String
+    let workspaceLabel: String?
+    let matchedRoot: String
+    let offline: Bool
+    var id: String { "\(hostID):\(workspaceID)" }
+}
+
+/// Resolution of a tapped `FileCitation` across paired hosts without widening access boundaries.
+enum FileCitationResolution: Equatable {
+    /// Route directly to a single authorized host and workspace (or fall back to origin).
+    case direct(hostID: String?, workspaceID: String, hostLabel: String?)
+    /// Multiple authorized paired hosts share a matching root for this absolute path; ask the user.
+    case ambiguous(citation: FileCitation, candidates: [FileCitationTarget])
+
+    static func == (lhs: FileCitationResolution, rhs: FileCitationResolution) -> Bool {
+        switch (lhs, rhs) {
+        case (.direct(let lh, let lw, let ll), .direct(let rh, let rw, let rl)):
+            return lh == rh && lw == rw && ll == rl
+        case (.ambiguous(let lc, let lcand), .ambiguous(let rc, let rcand)):
+            return lc.path == rc.path && lc.line == rc.line && lc.end_line == rc.end_line && lcand == rcand
+        default:
+            return false
+        }
+    }
+}
+
+/// Sheet/dialog payload for an ambiguous cross-host file citation.
+struct AmbiguousFileChoice: Identifiable {
+    let id = UUID()
+    let citation: FileCitation
+    let candidates: [FileCitationTarget]
+}
+
+/// Lexical path-boundary check mirroring gateway `served_files.pathWithinRoot` and desktop `locate`:
+/// `/w/mirage` contains `/w/mirage` and `/w/mirage/a`, never `/w/mirage-other/a`.
+func pathWithinRoot(_ absPath: String, root: String) -> Bool {
+    guard let normPath = normalizeAbsolutePath(absPath),
+          let normRoot = normalizeAbsolutePath(root) else { return false }
+    if normRoot == "/" { return normPath.hasPrefix("/") }
+    if normPath == normRoot { return true }
+    return normPath.hasPrefix(normRoot + "/")
+}
+
+private func normalizeAbsolutePath(_ raw: String) -> String? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard trimmed.hasPrefix("/"),
+          !trimmed.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }) else { return nil }
+    let segments = trimmed.split(separator: "/", omittingEmptySubsequences: true)
+    if segments.contains(where: { $0 == ".." || $0 == "." }) { return nil }
+    return segments.isEmpty ? "/" : "/" + segments.joined(separator: "/")
+}
+
+/// A paired host is eligible for cross-host file citation routing only while paired and not missing
+/// `repository:read` in its reported scopes. Server-side gateway authorization remains authoritative.
+func isEligibleFileHost(_ slice: DeviceSlice) -> Bool {
+    guard let view = slice.state.host, view.auth_state == "paired" else { return false }
+    if !view.scopes.isEmpty && !view.scopes.contains("repository:read") { return false }
+    return true
+}
+
+/// All valid absolute roots that `slice`'s gateway serves for `workspace`, mirroring
+/// `served_files.collectRootsFromResponse` (`workspace.path` plus serving-runtime available bindings).
+private func workspaceServedRoots(_ workspace: Workspace, runtimeID: String?) -> [String] {
+    var roots: [String] = []
+    if let root = normalizeAbsolutePath(workspace.path) { roots.append(root) }
+    if let runtimeID, !runtimeID.isEmpty {
+        for repo in workspace.repositories {
+            for binding in repo.bindings where binding.availability == "available" && binding.runtime_id == runtimeID {
+                if let root = normalizeAbsolutePath(binding.root_path) { roots.append(root) }
+            }
+        }
+    }
+    return roots
+}
+
+/// Resolves a tapped `citation` from `(originHostID, originWorkspaceID)` across authorized paired
+/// devices (exact parity with Android `resolveFileCitation`):
+/// - Relative or malformed (`..`/control-char) paths stay strictly on `(originHostID, originWorkspaceID)`.
+/// - Absolute paths are matched against each eligible paired host's served workspace & repository
+///   roots using longest-prefix path-boundary matching.
+/// - A single matching host opens directly on that host/workspace (fixing e.g. Moss on Lightning
+///   linking files inside `mirage` on SLS) without switching the active chat host.
+/// - Multiple matching hosts stay direct when the path belongs to the originating non-companion
+///   workspace on `originHostID`; otherwise returns `.ambiguous` so the user picks the machine.
+/// - Zero matches fall back to `(originHostID, originWorkspaceID)` so archived workspaces on the
+///   origin host still work and out-of-workspace paths still hit the origin gateway's `No access`.
+func resolveFileCitation(
+    _ citation: FileCitation,
+    originHostID: String?,
+    originWorkspaceID: String,
+    slices: [DeviceSlice]
+) -> FileCitationResolution {
+    guard let normalized = normalizeAbsolutePath(citation.path) else {
+        return .direct(hostID: originHostID, workspaceID: originWorkspaceID, hostLabel: nil)
+    }
+
+    var matches: [(Int, FileCitationTarget)] = []
+    for (index, slice) in slices.enumerated() {
+        guard isEligibleFileHost(slice), let workspaces = slice.state.workspaces?.items, !workspaces.isEmpty else { continue }
+        let runtimeID = slice.state.host?.runtime_id
+        var best: FileCitationTarget?
+        for ws in workspaces {
+            for root in workspaceServedRoots(ws, runtimeID: runtimeID) {
+                guard pathWithinRoot(normalized, root: root) else { continue }
+                let better = best == nil ||
+                    root.count > best!.matchedRoot.count ||
+                    (root.count == best!.matchedRoot.count && slice.id == originHostID && ws.workspace_id == originWorkspaceID)
+                if better {
+                    let trimmedLabel = ws.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                    best = FileCitationTarget(
+                        hostID: slice.id,
+                        hostLabel: slice.label,
+                        workspaceID: ws.workspace_id,
+                        workspaceLabel: trimmedLabel.isEmpty ? nil : trimmedLabel,
+                        matchedRoot: root,
+                        offline: slice.state.host?.phase != "ready"
+                    )
+                }
+            }
+        }
+        if let best { matches.append((index, best)) }
+    }
+
+    if matches.isEmpty {
+        return .direct(hostID: originHostID, workspaceID: originWorkspaceID, hostLabel: nil)
+    }
+    if matches.count == 1 {
+        let target = matches[0].1
+        return .direct(
+            hostID: target.hostID,
+            workspaceID: target.workspaceID,
+            hostLabel: target.hostID != originHostID ? target.hostLabel : nil
+        )
+    }
+
+    if let originHostID, !originWorkspaceID.isEmpty, originWorkspaceID != companionsWorkspaceID,
+       let originMatch = matches.first(where: { $0.1.hostID == originHostID && $0.1.workspaceID == originWorkspaceID })?.1 {
+        return .direct(hostID: originMatch.hostID, workspaceID: originMatch.workspaceID, hostLabel: nil)
+    }
+
+    let ordered = matches.sorted { lhs, rhs in
+        let lOrigin = lhs.1.hostID == originHostID
+        let rOrigin = rhs.1.hostID == originHostID
+        if lOrigin != rOrigin { return lOrigin }
+        if lhs.1.offline != rhs.1.offline { return !lhs.1.offline }
+        if lhs.1.matchedRoot.count != rhs.1.matchedRoot.count { return lhs.1.matchedRoot.count > rhs.1.matchedRoot.count }
+        return lhs.0 < rhs.0
+    }.map(\.1)
+    return .ambiguous(citation: citation, candidates: ordered)
+}

@@ -40,10 +40,10 @@ import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
 
-/** One [ExplorerModel] per back-stack entry, bound to the host selected when the screen opened. */
+/** One [ExplorerModel] per back-stack entry, bound to the explicit or currently selected host. */
 @Composable
-internal fun rememberExplorer(hosts: HostsModel, browse: BrowseModel, workspaceId: String): Pair<ExplorerModel, String?> {
-    val hostId = remember { browse.state.value.hostId }
+internal fun rememberExplorer(hosts: HostsModel, browse: BrowseModel, workspaceId: String, explicitHostId: String? = null): Pair<ExplorerModel, String?> {
+    val hostId = remember(explicitHostId) { explicitHostId?.takeIf { it.isNotEmpty() } ?: browse.state.value.hostId }
     val model: ExplorerModel = viewModel(key = "explorer:$hostId:$workspaceId", factory = viewModelFactory {
         initializer { ExplorerModel(workspaceId) { hostId?.let { hosts.core(it) }?.let(::HostExplorerConnection) } }
     })
@@ -543,13 +543,27 @@ internal fun WorkspaceFileRoute(hosts: HostsModel, browse: BrowseModel, workspac
 
 /** The FILE route with ask-agent line selection around the existing viewer. */
 @Composable
-internal fun SelectableFileRoute(hosts: HostsModel, browse: BrowseModel, workspaceId: String, rawPath: String, line: Long?, endLine: Long?,
-    onCitation: (FileCitation) -> Unit, onOpenThread: (String, String) -> Unit, onBack: () -> Unit) {
-    val (model, hostId) = rememberExplorer(hosts, browse, workspaceId)
-    val workspace = browse.state.collectAsState().value.workspaces?.items?.find { it.workspace_id == workspaceId }
+internal fun SelectableFileRoute(
+    hosts: HostsModel,
+    browse: BrowseModel,
+    workspaceId: String,
+    rawPath: String,
+    line: Long?,
+    endLine: Long?,
+    onCitation: (FileCitation) -> Unit,
+    onOpenThread: (String, String) -> Unit,
+    hostId: String? = null,
+    devices: List<DeviceProjection> = emptyList(),
+    onBack: () -> Unit,
+) {
+    val (model, resolvedHostId) = rememberExplorer(hosts, browse, workspaceId, explicitHostId = hostId)
+    val browseState by browse.state.collectAsState()
+    val device = remember(devices, resolvedHostId) { devices.find { it.hostId == resolvedHostId } }
+    val workspace = device?.workspaces?.items?.find { it.workspace_id == workspaceId }
+        ?: browseState.workspaces?.items?.takeIf { browseState.hostId == resolvedHostId }?.find { it.workspace_id == workspaceId }
     val resolved = remember(rawPath, workspace?.path) { resolveFilePath(rawPath, workspace?.path) }
-    SelectionScope(model, hostId, resolved, workspace, onOpenThread) {
-        FileRoute(hosts, browse, workspaceId, rawPath, line, endLine, onCitation, onBack)
+    SelectionScope(model, resolvedHostId, resolved, workspace, onOpenThread) {
+        FileRoute(hosts, browse, workspaceId, rawPath, line, endLine, onCitation, onBack, hostId = resolvedHostId, devices = devices)
     }
 }
 

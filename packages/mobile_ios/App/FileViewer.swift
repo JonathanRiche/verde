@@ -421,7 +421,13 @@ final class FileViewerModel: HighlightSource {
     static var markdownFullWidth = false
 }
 
-struct ViewerRequest: Identifiable { let id = UUID(); let citation: FileCitation }
+struct ViewerRequest: Identifiable {
+    let id = UUID()
+    let citation: FileCitation
+    var hostID: String? = nil
+    var workspaceID: String? = nil
+    var hostLabel: String? = nil
+}
 struct FileViewer: View {
     let browse: BrowseModel
     let workspaceID: String
@@ -433,6 +439,8 @@ struct FileViewer: View {
     var embedded = false
     /// Files-tab files the core may save back (`workspace_file_save`); nil for citations (no Edit).
     var editTarget: FileEditTarget? = nil
+    /// Shown as a compact subtitle when the file was routed to another paired device.
+    var hostLabel: String? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.lineSelection) private var lineSelection
     @Environment(\.adaptive) private var adaptive
@@ -447,6 +455,8 @@ struct FileViewer: View {
     @State private var download: Task<Void, Never>?
     @State private var downloadProblem: FileProblem?
     @State private var editor: FileEditor?
+    @State private var linkedFile: ViewerRequest?
+    @State private var ambiguousLink: AmbiguousFileChoice?
     private var path: String? { resolveFilePath(citation.path, root: browse.state.workspaces?.items.first { $0.workspace_id == workspaceID }?.path) }
     var body: some View {
         Group {
@@ -470,7 +480,44 @@ struct FileViewer: View {
         .alert(downloadProblem?.title ?? "", isPresented: Binding(get: { downloadProblem != nil }, set: { if !$0 { downloadProblem = nil } }), presenting: downloadProblem) { _ in
             Button("OK", role: .cancel) {}
         } message: { problem in Text(problem.detail) }
-        .environment(\.openURL, OpenURLAction { url in safeLinkUrl(url.absoluteString) != nil ? .systemAction : .discarded })
+        .environment(\.openURL, OpenURLAction { url in
+            if url.scheme == citationScheme, let cited = citation(from: url) {
+                switch resolveFileCitation(cited, originHostID: browse.hostID, originWorkspaceID: workspaceID, slices: deviceSlices(browse)) {
+                case .direct(let hostID, let ws, let label):
+                    linkedFile = ViewerRequest(citation: cited, hostID: hostID, workspaceID: ws, hostLabel: label)
+                case .ambiguous(let cited, let candidates):
+                    ambiguousLink = AmbiguousFileChoice(citation: cited, candidates: candidates)
+                }
+                return .handled
+            }
+            return safeLinkUrl(url.absoluteString) != nil ? .systemAction : .discarded
+        })
+        .confirmationDialog(
+            "Choose device for \(ambiguousLink.map { ($0.citation.path as NSString).lastPathComponent } ?? "file")",
+            isPresented: Binding(get: { ambiguousLink != nil }, set: { if !$0 { ambiguousLink = nil } }),
+            titleVisibility: .visible
+        ) {
+            if let choice = ambiguousLink {
+                ForEach(choice.candidates) { target in
+                    let detail = [target.workspaceLabel, target.offline ? "Offline" : nil].compactMap { $0 }.joined(separator: " · ")
+                    let label = detail.isEmpty ? target.hostLabel : "\(target.hostLabel) · \(detail)"
+                    Button(label) {
+                        ambiguousLink = nil
+                        linkedFile = ViewerRequest(
+                            citation: choice.citation,
+                            hostID: target.hostID,
+                            workspaceID: target.workspaceID,
+                            hostLabel: target.hostID != browse.hostID ? target.hostLabel : nil
+                        )
+                    }
+                }
+                Button("Cancel", role: .cancel) { ambiguousLink = nil }
+            }
+        }
+        .accessibleSheet(item: $linkedFile) { request in
+            let targetBrowse = request.hostID.map { browse.pinned($0) } ?? browse
+            FileViewer(browse: targetBrowse, workspaceID: request.workspaceID ?? workspaceID, citation: request.citation, hostLabel: request.hostLabel)
+        }
     }
     private var editing: Bool { editor?.editing == true }
     private var page: some View {
@@ -568,6 +615,14 @@ struct FileViewer: View {
     }
     @ToolbarContentBuilder private var viewToolbar: some ToolbarContent {
         if !embedded { ToolbarItem(placement: .cancellationAction) { BarButton("Done", bold: true) { dismiss() } } }
+        if let hostLabel, !hostLabel.isEmpty {
+            ToolbarItem(placement: .principal) {
+                VStack(spacing: 0) {
+                    Text((citation.path as NSString).lastPathComponent).font(VerdeTheme.ui(15, bold: true)).lineLimit(1)
+                    Text(hostLabel).font(VerdeTheme.ui(12)).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+        }
         ToolbarItemGroup(placement: .primaryAction) {
             if canEdit, let editor {
                 BarButton("Edit") { beginEdit(editor) }

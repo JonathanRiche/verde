@@ -99,21 +99,26 @@ internal fun FileRoute(
     endLine: Long?,
     onCitation: (FileCitation) -> Unit,
     onBack: () -> Unit,
+    hostId: String? = null,
+    devices: List<DeviceProjection> = emptyList(),
 ) {
     val browseState by browse.state.collectAsState()
-    val hostId = remember { browse.state.value.hostId }
-    val root = browseState.workspaces?.items?.find { it.workspace_id == workspaceId }?.path
+    val targetHostId = remember(hostId) { hostId?.takeIf { it.isNotEmpty() } ?: browse.state.value.hostId }
+    val device = remember(devices, targetHostId) { devices.find { it.hostId == targetHostId } }
+    val workspaces = device?.workspaces ?: browseState.workspaces?.takeIf { browseState.hostId == targetHostId }
+    val root = workspaces?.items?.find { it.workspace_id == workspaceId }?.path
     val relative = !rawPath.trim().startsWith("/")
-    if (relative && root == null && browseState.workspaces == null && browseState.hostId == hostId) {
+    if (relative && root == null && workspaces == null) {
         // The workspace list (and so the root to resolve against) is still loading.
         FileScaffold(basename(rawPath), null, onBack) { Centered { CircularProgressIndicator() } }
         return
     }
     val resolved = remember(rawPath, root) { resolveFilePath(rawPath, root) }
-    val model: FileViewerModel = viewModel(key = "file:$hostId:${resolved ?: rawPath}",
-        factory = viewModelFactory { initializer { FileViewerModel(hosts, hostId, resolved, previewRoot = root) } })
-    // Relative citations inside a viewed markdown file resolve against the same workspace.
-    FileViewerScreen(model, LineTarget.of(line, endLine), onCitation, onBack, title = basename(rawPath))
+    val model: FileViewerModel = viewModel(key = "file:$targetHostId:${resolved ?: rawPath}",
+        factory = viewModelFactory { initializer { FileViewerModel(hosts, targetHostId, resolved, previewRoot = root) } })
+    val crossHostLabel = device?.label?.takeIf { targetHostId != null && targetHostId != browseState.hostId }
+    // Relative citations inside a viewed markdown file resolve against the same workspace and host.
+    FileViewerScreen(model, LineTarget.of(line, endLine), onCitation, onBack, title = basename(rawPath), hostLabel = crossHostLabel)
 }
 
 @Composable
@@ -123,6 +128,7 @@ internal fun FileViewerScreen(
     onCitation: (FileCitation) -> Unit,
     onBack: () -> Unit,
     title: String = model.path?.let(::basename) ?: "File",
+    hostLabel: String? = null,
 ) {
     val state by model.state.collectAsState()
     val saving = model.download.collectAsState().value == DownloadStatus.Saving
@@ -138,7 +144,8 @@ internal fun FileViewerScreen(
         else -> null
     }
     val showWidthToggle = state.content is FileContent.Markdown && formatted && wide
-    val subtitle = target?.let { if (it.end != null && it.end > it.line) "Lines ${it.line}–${it.end}" else "Line ${it.line}" }
+    val lineSubtitle = target?.let { if (it.end != null && it.end > it.line) "Lines ${it.line}–${it.end}" else "Line ${it.line}" }
+    val subtitle = listOfNotNull(hostLabel, lineSubtitle).joinToString(" · ").ifEmpty { null }
     // Text editing (Files tab): the editor replaces the view until Save succeeds or the edit is
     // cancelled. Leaving with a changed draft asks first; nothing typed is ever logged.
     val edit by model.edit.collectAsState()

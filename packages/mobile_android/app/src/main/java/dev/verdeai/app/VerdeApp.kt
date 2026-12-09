@@ -57,8 +57,8 @@ internal object Routes {
     const val THREAD = "thread/{ws}/{thread}?host={host}"
     const val TERMINAL = "terminal/{ws}/{terminal}"
     const val NEW_TERMINAL = "terminal-new/{ws}"
-    /** D-12 viewer; the path is one encoded segment and 0 means "no line". */
-    const val FILE = "file/{ws}/{line}/{end}/{path}"
+    /** D-12 viewer; the path is one encoded segment, 0 means "no line", and optional `host` pins the target device. */
+    const val FILE = "file/{ws}/{line}/{end}/{path}?host={host}"
     const val SECURITY = "settings/security"
     const val CHANGES = "changes/{ws}"
     const val FILES = "files/{ws}"
@@ -78,8 +78,9 @@ internal object Routes {
         "thread/${Uri.encode(ws)}/${Uri.encode(thread)}" + (host?.takeIf { it.isNotEmpty() }?.let { "?host=${Uri.encode(it)}" }.orEmpty())
     fun terminal(ws: String, terminal: String) = "terminal/${Uri.encode(ws)}/${Uri.encode(terminal)}"
     fun newTerminal(ws: String) = "terminal-new/${Uri.encode(ws)}"
-    fun file(ws: String, citation: FileCitation) =
-        "file/${Uri.encode(ws)}/${citation.line ?: 0UL}/${citation.end_line ?: 0UL}/${Uri.encode(citation.path)}"
+    fun file(ws: String, citation: FileCitation, host: String? = null) =
+        "file/${Uri.encode(ws)}/${citation.line ?: 0UL}/${citation.end_line ?: 0UL}/${Uri.encode(citation.path)}" +
+            (host?.takeIf { it.isNotEmpty() }?.let { "?host=${Uri.encode(it)}" }.orEmpty())
 }
 
 /** One companion's full screen, over wherever you are (Back returns there); repeat opens don't stack. */
@@ -513,6 +514,13 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             canCreateMore = canCreateMore,
         )
     }
+    var ambiguousFile by remember { mutableStateOf<FileCitationResolution.Ambiguous?>(null) }
+    val openCitation: (String?, String, FileCitation) -> Unit = { originHost, originWs, citation ->
+        when (val resolved = resolveFileCitation(citation, originHost ?: browseState.hostId, originWs, devicesModel.state.value.devices)) {
+            is FileCitationResolution.Direct -> nav.navigate(Routes.file(resolved.workspaceId, citation, resolved.hostId))
+            is FileCitationResolution.Ambiguous -> ambiguousFile = resolved
+        }
+    }
     val companionScreen: @Composable (String?, String) -> Unit = { requestedHost, id ->
         val targetHost = requestedHost?.takeIf { it.isNotEmpty() } ?: browseState.hostId.orEmpty()
         val hostProjection = devices.devices.find { it.hostId == targetHost }
@@ -541,7 +549,7 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
                 }
             },
             onOpenChat = { ws, chat -> nav.navigate(Routes.thread(ws, chat, targetHost)) },
-            onCitation = { ws, citation -> nav.navigate(Routes.file(ws, citation)) },
+            onCitation = { ws, citation -> openCitation(targetHost, ws, citation) },
             onEdit = { companionEditing = true },
             onNewCompanion = { companionCreateInitialHost = targetHost; companionCreating = true },
             onRoutines = { companionRoutines = true },
@@ -753,7 +761,8 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
                     LocalCompanionMentions provides companionState.companions.orEmpty(), LocalCompanionOrigin provides companionOrigin,
                     LocalCompanionAsk provides (if (companionState.available) companion::ask else null), LocalCompanionAsked provides companionAskedChips,
                     LocalBubbleReserve provides (if (bubbleShown) BUBBLE_RESERVE else 0.dp), LocalBackVisible provides backVisible) {
-                    Graph(nav, hosts, browse, manage, companionsTab, companionScreen,
+                    Graph(nav, hosts, browse, manage, devices.devices, companionsTab, companionScreen,
+                        openCitation = openCitation,
                         // The list is the root on one-pane windows; beside it, the empty detail.
                         home = { if (docked) DetailPlaceholder() else chatList(Modifier, null) },
                         onUse = { nav.popBackStack(Routes.HOME, inclusive = false) }) { thread, action -> setThreadAction(thread to action) }
@@ -788,6 +797,17 @@ private fun Shell(hosts: HostsModel, browse: BrowseModel, hostsState: HostsState
             onDismiss = { companionRoutines = false })
     }
     devicePick?.let { (title, action) -> DevicePickerDialog(title, devices, onPick = { devicePick = null; action(it) }) { devicePick = null } }
+    ambiguousFile?.let { choice ->
+        AmbiguousFileHostDialog(
+            citation = choice.citation,
+            candidates = choice.candidates,
+            onPick = { picked ->
+                ambiguousFile = null
+                nav.navigate(Routes.file(picked.workspaceId, choice.citation, picked.hostId))
+            },
+            onDismiss = { ambiguousFile = null },
+        )
+    }
     if (addingDevice) AddHostDialog(onAdd = { hosts.add(it); open(Routes.HOSTS) }, onDismiss = { addingDevice = false })
     }
 }
@@ -810,7 +830,9 @@ private fun DevicePickerDialog(title: String, devices: DevicesState, onPick: (St
 
 @Composable
 private fun Graph(nav: NavHostController, hosts: HostsModel, browse: BrowseModel, manage: ManageModel,
+    devices: List<DeviceProjection>,
     companionsTab: @Composable () -> Unit, companionScreen: @Composable (String?, String) -> Unit,
+    openCitation: (String?, String, FileCitation) -> Unit,
     home: @Composable () -> Unit, onUse: () -> Unit,
     onThreadAction: (ThreadSummary, String) -> Unit) {
     val openPane: (Pane) -> Unit = { pane ->
@@ -822,7 +844,7 @@ private fun Graph(nav: NavHostController, hosts: HostsModel, browse: BrowseModel
     val openThread: (ThreadSummary) -> Unit = { nav.navigate(Routes.thread(it.workspace_id, it.thread_id)) }
     val openWorkspace: (String) -> Unit = { nav.navigate(Routes.workspace(it)) }
     val showHosts: () -> Unit = { nav.navigate(Routes.HOSTS) { launchSingleTop = true } }
-    val openFile: (String, FileCitation) -> Unit = { ws, citation -> nav.navigate(Routes.file(ws, citation)) }
+    val openFile: (String, FileCitation) -> Unit = { ws, citation -> openCitation(null, ws, citation) }
     val openAsked: (String, String) -> Unit = { ws, thread -> nav.navigate(Routes.thread(ws, thread)) }
     val pair: () -> Unit = {
         browse.state.value.hostId?.let { id -> if (browse.state.value.row?.view?.auth_state != "signing_out") hosts.showPairing(id) }
@@ -867,7 +889,8 @@ private fun Graph(nav: NavHostController, hosts: HostsModel, browse: BrowseModel
             val args = entry.arguments
             val ws = args?.getString("ws").orEmpty()
             val expectedHost = args?.getString("host").orEmpty()
-            ThreadRoute(hosts, browse, manage, ws, args?.getString("thread").orEmpty(), showHosts, onCitation = { openFile(ws, it) }, onThreadAction = onThreadAction,
+            ThreadRoute(hosts, browse, manage, ws, args?.getString("thread").orEmpty(), showHosts,
+                onCitation = { openCitation(expectedHost.takeIf { h -> h.isNotEmpty() }, ws, it) }, onThreadAction = onThreadAction,
                 onOpenThread = { nav.navigate(Routes.thread(ws, it, expectedHost)) }, onOpenAgent = { childWs, child -> nav.navigate(Routes.thread(childWs, child, expectedHost)) },
                 hostId = expectedHost.takeIf { it.isNotEmpty() }) { nav.popBackStack() }
         }
@@ -877,12 +900,15 @@ private fun Graph(nav: NavHostController, hosts: HostsModel, browse: BrowseModel
             TerminalScreen(hosts, browse, ws, args?.getString("terminal").orEmpty(),
                 onRelaunch = { nav.navigate(Routes.newTerminal(ws)) { popUpTo(Routes.TERMINAL) { inclusive = true } } }) { nav.popBackStack() }
         }
-        composable(Routes.FILE) { entry ->
+        composable(Routes.FILE, arguments = listOf(navArgument("host") { defaultValue = "" })) { entry ->
             val args = entry.arguments
             val ws = args?.getString("ws").orEmpty()
+            val targetHost = args?.getString("host")?.takeIf { it.isNotEmpty() }
             SelectableFileRoute(hosts, browse, ws, args?.getString("path").orEmpty(),
                 args?.getString("line")?.toLongOrNull()?.takeIf { it > 0 }, args?.getString("end")?.toLongOrNull()?.takeIf { it > 0 },
-                onCitation = { openFile(ws, it) }, onOpenThread = openAsked) { nav.popBackStack() }
+                hostId = targetHost, devices = devices,
+                onCitation = { openCitation(targetHost, ws, it) },
+                onOpenThread = { childWs, child -> nav.navigate(Routes.thread(childWs, child, targetHost)) }) { nav.popBackStack() }
         }
         composable(Routes.CHANGES) { entry ->
             val ws = entry.arguments?.getString("ws").orEmpty()

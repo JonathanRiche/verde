@@ -41,6 +41,8 @@ final class BrowseModel {
     private var pendingSave: Task<Void, Never>?
     /// Per-host models, created on first use and kept so screens keep their identity.
     @ObservationIgnored private var children: [String: BrowseModel] = [:]
+    /// The root model when this instance was created via `pinned(_:)`; forwards cross-host `pinned` lookups.
+    @ObservationIgnored private weak var root: BrowseModel?
 
     init(hosts: HostsModel, cache: ViewCache? = nil,
          wallClock: @escaping () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
@@ -56,12 +58,13 @@ final class BrowseModel {
     }
 
     /// A model fixed to `host`; the root model forwards that host's store changes to it.
-    private init(pinned host: String, hosts: HostsModel, cache: ViewCache?, wallClock: @escaping () -> Int64,
+    private init(pinned host: String, root: BrowseModel, hosts: HostsModel, cache: ViewCache?, wallClock: @escaping () -> Int64,
                  saveInterval: TimeInterval) {
         self.hosts = hosts
         self.cache = cache
         self.wallClock = wallClock
         self.saveInterval = saveInterval
+        self.root = root
         pinnedHost = host
         activeChanged()
     }
@@ -71,12 +74,13 @@ final class BrowseModel {
     /// The host's name on this phone ("SLS"), shown to people as the device.
     var hostLabel: String? { hostID.flatMap { hosts.row($0)?.saved.label } }
 
-    /// The model for one host's routes and rows. Asking a pinned model for another host goes
-    /// through nothing: only the root model owns children.
+    /// The model for one host's routes and rows. Pinned models delegate to the root so every
+    /// route shares the same live-updated per-host child.
     func pinned(_ host: String) -> BrowseModel {
         if pinnedHost == host { return self }
+        if let root { return root.pinned(host) }
         if let existing = children[host] { return existing }
-        let child = BrowseModel(pinned: host, hosts: hosts, cache: cache, wallClock: wallClock, saveInterval: saveInterval)
+        let child = BrowseModel(pinned: host, root: self, hosts: hosts, cache: cache, wallClock: wallClock, saveInterval: saveInterval)
         children[host] = child
         return child
     }

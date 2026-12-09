@@ -186,6 +186,7 @@ extension EnvironmentValues {
 /// Banner, transcript and composer for one thread; also the Companion sheet's conversation.
 struct TranscriptBody: View {
     @State private var file: ViewerRequest?
+    @State private var ambiguousFile: AmbiguousFileChoice?
     let model: TranscriptModel
     let browse: BrowseModel
     let onHosts: () -> Void
@@ -240,12 +241,44 @@ struct TranscriptBody: View {
         }
         .environment(\.openURL, OpenURLAction { url in
             if url.scheme == citationScheme {
-                if let citation = citation(from: url) { file = ViewerRequest(citation: citation) }
+                if let citation = citation(from: url) {
+                    switch resolveFileCitation(citation, originHostID: browse.hostID, originWorkspaceID: model.workspaceID, slices: deviceSlices(browse)) {
+                    case .direct(let hostID, let ws, let hostLabel):
+                        file = ViewerRequest(citation: citation, hostID: hostID, workspaceID: ws, hostLabel: hostLabel)
+                    case .ambiguous(let cited, let candidates):
+                        ambiguousFile = AmbiguousFileChoice(citation: cited, candidates: candidates)
+                    }
+                }
                 return .handled
             }
             return safeLinkUrl(url.absoluteString) != nil ? .systemAction : .discarded
         })
-        .accessibleSheet(item: $file) { request in FileViewer(browse: browse, workspaceID: model.workspaceID, citation: request.citation) }
+        .confirmationDialog(
+            "Choose device for \(ambiguousFile.map { ($0.citation.path as NSString).lastPathComponent } ?? "file")",
+            isPresented: Binding(get: { ambiguousFile != nil }, set: { if !$0 { ambiguousFile = nil } }),
+            titleVisibility: .visible
+        ) {
+            if let choice = ambiguousFile {
+                ForEach(choice.candidates) { target in
+                    let detail = [target.workspaceLabel, target.offline ? "Offline" : nil].compactMap { $0 }.joined(separator: " · ")
+                    let label = detail.isEmpty ? target.hostLabel : "\(target.hostLabel) · \(detail)"
+                    Button(label) {
+                        ambiguousFile = nil
+                        file = ViewerRequest(
+                            citation: choice.citation,
+                            hostID: target.hostID,
+                            workspaceID: target.workspaceID,
+                            hostLabel: target.hostID != browse.hostID ? target.hostLabel : nil
+                        )
+                    }
+                }
+                Button("Cancel", role: .cancel) { ambiguousFile = nil }
+            }
+        }
+        .accessibleSheet(item: $file) { request in
+            let targetBrowse = request.hostID.map { browse.pinned($0) } ?? browse
+            FileViewer(browse: targetBrowse, workspaceID: request.workspaceID ?? model.workspaceID, citation: request.citation, hostLabel: request.hostLabel)
+        }
     }
 }
 
