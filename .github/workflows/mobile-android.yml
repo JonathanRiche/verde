@@ -27,7 +27,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      ZIG_VERSION: 0.16.0
+      ZIG_VERSION: 0.17.1
       ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.cache/zig-global
       NDK_VERSION: 30.0.16248370
     steps:

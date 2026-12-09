@@ -367,7 +367,7 @@ Example stack and full `verde.json` schema: [Configuration & state](https://verd
 
 ## Under the hood
 
-- **Zig 0.16**: a native executable with no Electron shell.
+- **Zig 0.17**: a native executable with no Electron shell.
 - **[Palette](packages/palette)**: our in-tree Zig GUI framework. It handles windowing, input, fonts and GPU rendering, with its own Wayland/AppKit/Win32 platform layer and a Vulkan/Metal/Direct3D 11 renderer.
 - **Headless session daemon**: owns chat turns and PTYs. The GUI, web gateway, mobile apps, CLI and MCP are all clients, so agent work survives window restarts.
 - **[Ghostty](https://github.com/ghostty-org/ghostty) / libghostty-vt**: the embedded terminal engine, pinned to upstream rather than a vendored fork.
@@ -380,7 +380,7 @@ Example stack and full `verde.json` schema: [Configuration & state](https://verd
 
 > Just want to use Verde? Use [Install](#install) above. A source checkout is only for working on Verde itself.
 
-Source builds live in [`packages/desktop/`](packages/desktop). You need `git` and [`mise`](https://mise.jdx.dev/); mise installs the pinned Zig `0.16.0`, Rust and Bun from [`mise.toml`](mise.toml). From the repo root:
+Source builds live in [`packages/desktop/`](packages/desktop). You need `git` and [`mise`](https://mise.jdx.dev/); mise installs the pinned Zig `0.17.1`, Rust and Bun from [`mise.toml`](mise.toml). From the repo root:
 
 ```bash
 mise trust          # once per checkout
