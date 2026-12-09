@@ -608,6 +608,8 @@ private final class EditableHostCore: HostCore {
         lock.lock(); defer { lock.unlock() }
         let event = try JSONDecoder().decode(Event.self, from: bytes)
         switch event {
+        case .file_open(let open):
+            operations[open.intent_id] = CoreOperation(intent_id: open.intent_id, state: "failed", error: LocalError(domain: "file", code: "unsupported", message: "No HTTP transport in test."))
         case .workspace_files_list(let list):
             let roots = extraRoots[list.workspace_id]
                 ?? workspaces.first(where: { $0.workspace_id == list.workspace_id }).map { [ExplorerRoot(id: homeRoot, name: $0.label, path: $0.path, home: true)] }
