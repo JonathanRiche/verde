@@ -907,7 +907,7 @@ private struct MessageRow: View {
     private var attribution: RowAttribution {
         let roster = (companionLauncher?.model.companions ?? []).map { (id: $0.id, name: $0.name, thread: $0.thread_id) }
         return rowAttribution(role: row.role, body: row.body, rowID: row.id, messageID: row.message_id, senderKind: row.sender?.kind,
-                              senderID: row.sender?.companion_id, senderName: row.sender?.name, companions: roster)
+                              senderID: row.sender?.companion_id, senderName: row.sender?.name, companions: roster, author: row.author)
     }
 
     var body: some View {
@@ -934,7 +934,8 @@ private struct MessageRow: View {
                 Text(name).font(.caption.weight(.medium)).foregroundStyle(VerdeTheme.accent)
             }
         case .agent:
-            Label("Agent", systemImage: "arrow.turn.down.right").font(.caption.weight(.medium)).foregroundStyle(VerdeTheme.accent)
+            let label = row.author.hasPrefix("Agent \u{00b7} ") ? row.author : "Agent"
+            Label(label, systemImage: "arrow.turn.down.right").font(.caption.weight(.medium)).foregroundStyle(VerdeTheme.accent)
         case .you, .assistant:
             Text(mine ? "You" : (row.author.isEmpty ? "Assistant" : row.author)).font(.caption.weight(.medium))
                 .foregroundStyle(.secondary)
@@ -1195,8 +1196,8 @@ private struct CompactMessageRow: View {
 private func childStatusColor(_ status: ChildStatus) -> Color {
     switch status {
     case .completed: return VerdeTheme.accent
-    case .blocked, .waiting_approval: return VerdeTheme.warning
-    case .failed: return VerdeTheme.danger
+    case .blocked, .waiting_approval, .lost, .unreachable: return VerdeTheme.warning
+    case .failed, .access_revoked: return VerdeTheme.danger
     default: return VerdeTheme.muted
     }
 }
@@ -1214,12 +1215,18 @@ private struct ChildResultRow: View {
 
     var body: some View {
         let child = model.linkedThread(notification.childID)
-        let title = childTitle(childID: notification.childID, knownTitle: child?.title)
+        let preferredTitle = notification.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = (preferredTitle?.isEmpty == false && preferredTitle != notification.childID)
+            ? preferredTitle!
+            : childTitle(childID: notification.childID, knownTitle: child?.title)
+        let hostLabel = notification.hostLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canOpenLocal = (hostLabel?.isEmpty ?? true) || child != nil
         // Per message and child, held by the transcript model for this screen session.
         let key = "\(row.id):child:\(index)"
         let fallback = notification.status.expandedByDefault
         let expanded = model.disclosure.flag(key, fallback)
         let reply = notification.reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasExpandable = !reply.isEmpty || canOpenLocal
         VStack(alignment: .leading, spacing: 6) {
             Button { model.disclosure.toggle(key, fallback) } label: {
                 VStack(alignment: .leading, spacing: 4) {
@@ -1227,16 +1234,23 @@ private struct ChildResultRow: View {
                         StatusDot(color: childStatusColor(notification.status), label: notification.status.label)
                         Text(title).font(VerdeTheme.ui(15, bold: true)).lineLimit(1).truncationMode(.tail)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                        if let hostLabel, !hostLabel.isEmpty {
+                            Text(hostLabel).font(VerdeTheme.ui(11)).foregroundStyle(.secondary).lineLimit(1).fixedSize()
+                        }
                         Text(notification.status.label).font(VerdeTheme.ui(12))
                             .foregroundStyle(childStatusColor(notification.status)).lineLimit(1).fixedSize()
-                        Image(systemName: "chevron.down").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                            .rotationEffect(.degrees(expanded ? 180 : 0))
+                        if hasExpandable {
+                            Image(systemName: "chevron.down").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                                .rotationEffect(.degrees(expanded ? 180 : 0))
+                        }
                     }
                     if !expanded {
                         let summary = childReplySummary(notification.reply)
-                        Text(summary.isEmpty ? "No reply" : summary).font(VerdeTheme.ui(13))
-                            .foregroundStyle(summary.isEmpty ? VerdeTheme.muted : Color.secondary)
-                            .lineLimit(1).truncationMode(.tail).padding(.leading, 17)
+                        if !summary.isEmpty || (hostLabel?.isEmpty ?? true) {
+                            Text(summary.isEmpty ? "No reply" : summary).font(VerdeTheme.ui(13))
+                                .foregroundStyle(summary.isEmpty ? VerdeTheme.muted : Color.secondary)
+                                .lineLimit(1).truncationMode(.tail).padding(.leading, 17)
+                        }
                     }
                 }
                 .contentShape(Rectangle())
@@ -1245,19 +1259,21 @@ private struct ChildResultRow: View {
             .accessibilityElement(children: .combine)
             .accessibilityHint(expanded ? "Collapse" : "Expand")
             if expanded {
-                if reply.isEmpty {
-                    Text("No reply").font(VerdeTheme.ui(13)).foregroundStyle(VerdeTheme.muted)
-                } else {
+                if !reply.isEmpty {
                     MarkdownText(text: reply, model: model)
+                } else if hostLabel?.isEmpty ?? true {
+                    Text("No reply").font(VerdeTheme.ui(13)).foregroundStyle(VerdeTheme.muted)
                 }
-                HStack {
-                    Spacer()
-                    Button("Open chat") {
-                        openRoute(.thread(workspace: child?.workspace_id ?? model.workspaceID, thread: notification.childID))
+                if canOpenLocal {
+                    HStack {
+                        Spacer()
+                        Button("Open chat") {
+                            openRoute(.thread(workspace: child?.workspace_id ?? model.workspaceID, thread: notification.childID))
+                        }
+                        .accessibilityIdentifier("child-open-chat")
                     }
-                    .accessibilityIdentifier("child-open-chat")
+                    .font(VerdeTheme.ui(13)).foregroundStyle(VerdeTheme.accent).buttonStyle(.plain)
                 }
-                .font(VerdeTheme.ui(13)).foregroundStyle(VerdeTheme.accent).buttonStyle(.plain)
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 9)

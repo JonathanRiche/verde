@@ -226,4 +226,119 @@ class ChildNotificationCardUiTest {
         compose.onNodeWithText("Open chat").performScrollTo().assertIsDisplayed().performClick()
         assertEquals(listOf(childWorkspaceId to childThreadId), opened)
     }
+
+    @Test fun mossRemoteChildUpdateAndTrailingQuietMarkerRenderCleanlyWhileKeepingHumanSteer() {
+        val humanSteerBody = "It's all using alchemy. To deploy so it would just needs its own dir in the monorpep with zones set up anyway"
+        val mossLostBody = "[Verde remote child update]\n" +
+            "Chat \"Plan private per-dealer report pages (dealers.reporting.miragefloors.dev)\" on richetech lost: Remote turn is no longer present on host\n" +
+            "host.runtime_id=91b7b4b9cce1f8487cb771563096f9fb host.label=richetech workspace_id=b9fb95249045d321 local_thread_id=remote-thread-1796833061188-9bd375cfd895d3ee turn_id=remote-turn-1796833082836-b06786f7f7b19fda status=lost"
+        val mossDoneBody = "[Verde remote child update]\n" +
+            "Chat \"Plan private per-dealer report pages (dealers.reporting.miragefloors.dev)\" on richetech completed\n" +
+            "host.runtime_id=91b7b4b9cce1f8487cb771563096f9fb host.label=richetech workspace_id=b9fb95249045d321 local_thread_id=remote-thread-1796833061188-9bd375cfd895d3ee turn_id=remote-turn-1796833070861-cfaa358aa52397de status=completed"
+        val mossRealText = "Got it\u2014queued that Alchemy + monorepo directory / zone context into the planning chat so it's baked into the proposal."
+        val mossTrailingQuiet = "$mossRealText\n\n<no_reply/>"
+        val userLiteralQuote = "Why did <no_reply/> show up after the reply?"
+        val assistantLiteralExplain = "`<no_reply/>` is supposed to leave the chat quiet."
+
+        val rows = listOf(
+            ChatRow(id = "s-human", role = "system", author = "Steering current turn", body = humanSteerBody,
+                message_id = "turn:m:steer:mobile-followup:1", created_at_ms = 1_000L),
+            ChatRow(id = "s-remote-lost", role = "system", author = "Steering current turn", body = mossLostBody,
+                message_id = "turn:m:steer:remote-child-event:r1:c1:2", created_at_ms = 2_000L),
+            ChatRow(id = "a-moss-trailing", role = "assistant", author = "Antigravity", body = mossTrailingQuiet,
+                created_at_ms = 3_000L),
+            ChatRow(id = "a-juniper-quiet-committed", role = "assistant", author = "Codex", body = "<no_reply/>",
+                created_at_ms = 4_000L),
+            ChatRow(id = "a-juniper-quiet-streaming", role = "assistant", author = "Codex", body = "<no_rep",
+                delivery = "streaming", created_at_ms = 5_000L),
+            ChatRow(id = "u-remote-done", role = "user", author = "You", body = mossDoneBody,
+                message_id = "turn:remote-child-event:r2:c1:2:user", created_at_ms = 6_000L),
+            ChatRow(id = "u-literal", role = "user", author = "You", body = userLiteralQuote,
+                created_at_ms = 7_000L),
+            ChatRow(id = "a-explain", role = "assistant", author = "Codex", body = assistantLiteralExplain,
+                created_at_ms = 8_000L),
+        )
+        val view = ChatThreadView(
+            thread = ThreadSummary("__verde_companions", "companion-moss", "Moss", "antigravity", "gemini", "", true, false, 8_000L, "idle", "Today"),
+            rows = rows,
+            page = ChatPage(false, null, false),
+            turn = null,
+            approval = null,
+            usage = null,
+            stale = false,
+            error = null,
+        )
+        val items = transcriptItems(view)
+        // Both standalone quiet assistant rows (committed <no_reply/> and streaming <no_rep) are suppressed.
+        assertEquals(
+            listOf(
+                TranscriptItem.Notice::class,      // legitimate human steer
+                TranscriptItem.ChildNotice::class, // steered remote child lost card
+                TranscriptItem.Message::class,     // Moss reply with trailing <no_reply/> stripped
+                TranscriptItem.ChildNotice::class, // idle remote child completed card
+                TranscriptItem.Message::class,     // user literal <no_reply/> quote
+                TranscriptItem.Message::class,     // assistant backtick <no_reply/> explanation
+            ),
+            items.map { it::class },
+        )
+        assertEquals(mossRealText, (items[2] as TranscriptItem.Message).row.body)
+
+        store.values[HostsModel.CATALOG_KEY] = CoreJson.encodeToString(HostCatalog(listOf(SavedHost("lightning", "Lightning")), "lightning"))
+        lateinit var transcriptModel: TranscriptModel
+        compose.runOnUiThread {
+            fun <T : ViewModel> factory(make: () -> T) = object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <V : ViewModel> create(modelClass: Class<V>): V = make() as V
+            }
+            val hosts = ViewModelProvider(models, factory {
+                HostsModel(store) { saved ->
+                    CoreHost.create(Config(1, saved.id, saved.label, null, null, 1, "", 0uL), EffectExecutor(store, saved.id), MarkdownFixtureCore(saved))
+                }
+            })[HostsModel::class.java]
+            val browse = MutableStateFlow(BrowseState(hostId = "lightning"))
+            transcriptModel = ViewModelProvider(models, factory {
+                TranscriptModel(hosts, browse, "__verde_companions", "companion-moss")
+            })[TranscriptModel::class.java]
+        }
+        val ctx = TranscriptContext(model = transcriptModel, now = 9_000L, onCitation = {}, threads = emptyList())
+
+        compose.setContent {
+            VerdeTheme {
+                CompositionLocalProvider(LocalUiClock provides UiClock(now = { 9_000L }, ticking = false)) {
+                    Column(Modifier.verticalScroll(rememberScrollState())) {
+                        items.forEach { item ->
+                            when (item) {
+                                is TranscriptItem.ChildNotice -> ChildNotificationCard(item, ctx)
+                                is TranscriptItem.Notice -> NoticeRow(item.row, ctx)
+                                is TranscriptItem.Message -> MessageRow(item.row, ctx)
+                                else -> Unit
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        compose.waitForIdle()
+
+        // Legitimate human steering survives as the sole "Steering current turn" notice.
+        assertEquals(1, compose.onAllNodesWithText("Steering current turn").fetchSemanticsNodes().size)
+        compose.onNodeWithText(humanSteerBody).performScrollTo().assertIsDisplayed()
+
+        // Remote child update renders as a crew card with meaningful Lost status & host name, never raw metadata.
+        assertEquals(2, compose.onAllNodesWithText("Plan private per-dealer report pages (dealers.reporting.miragefloors.dev)").fetchSemanticsNodes().size)
+        assertEquals(2, compose.onAllNodesWithText("richetech").fetchSemanticsNodes().size)
+        compose.onNodeWithText("Lost").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Done").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Remote turn is no longer present on host").performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithText("[Verde remote child update]", substring = true).assertCountEquals(0)
+        compose.onAllNodesWithText("host.runtime_id", substring = true).assertCountEquals(0)
+
+        // Preceding Moss assistant text renders without trailing <no_reply/>.
+        compose.onNodeWithText(mossRealText).performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithText("<no_reply/>").assertCountEquals(0)
+
+        // Literal user message and assistant explanation mentioning <no_reply/> stay intact.
+        compose.onNodeWithText(userLiteralQuote).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText(assistantLiteralExplain).performScrollTo().assertIsDisplayed()
+    }
 }

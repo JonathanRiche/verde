@@ -32,9 +32,15 @@ pub const Status = enum {
     failed,
     aborted,
     interrupted,
+    lost,
+    access_revoked,
+    unreachable_state,
     unknown,
 
     pub fn fromWire(text: []const u8) Status {
+        if (std.mem.eql(u8, text, "canceled") or std.mem.eql(u8, text, "cancelled")) return .aborted;
+        if (std.mem.eql(u8, text, "sending")) return .running;
+        if (std.mem.eql(u8, text, "unreachable")) return .unreachable_state;
         return std.meta.stringToEnum(Status, text) orelse .unknown;
     }
 
@@ -48,6 +54,9 @@ pub const Status = enum {
             .failed => "Failed",
             .aborted => "Stopped",
             .interrupted => "Interrupted",
+            .lost => "Lost",
+            .access_revoked => "Access revoked",
+            .unreachable_state => "Unreachable",
             .unknown => "Unknown",
         };
     }
@@ -55,8 +64,8 @@ pub const Status = enum {
     /// True once the daemon reports the latest turn as no longer in flight.
     pub fn isFinished(self: Status) bool {
         return switch (self) {
-            .completed, .failed, .aborted, .interrupted => true,
-            .idle, .running, .waiting_approval, .blocked, .unknown => false,
+            .completed, .failed, .aborted, .interrupted, .lost, .access_revoked => true,
+            .idle, .running, .waiting_approval, .blocked, .unreachable_state, .unknown => false,
         };
     }
 
@@ -67,7 +76,7 @@ pub const Status = enum {
     /// Urgency rank (lower is more urgent); tints the collapsed rail badge.
     pub fn rank(self: Status) u8 {
         return switch (self) {
-            .waiting_approval, .blocked => 0,
+            .waiting_approval, .blocked, .access_revoked, .lost, .unreachable_state => 0,
             .running => 1,
             .failed, .aborted, .interrupted => 2,
             .completed => 3,

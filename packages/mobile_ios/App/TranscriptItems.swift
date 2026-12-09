@@ -420,6 +420,21 @@ func transcriptItems(_ view: ChatThreadView) -> [TranscriptItem] {
             out.append(.childNotification(row, notifications))
             continue
         }
+        if row.role == "assistant" {
+            let streaming = row.delivery == "streaming"
+            let cleaned = stripAssistantQuietMarker(row.body, streaming: streaming)
+            if cleaned.isEmpty && !row.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                flush()
+                continue
+            }
+            if cleaned != row.body {
+                flush()
+                var copy = row
+                copy.body = cleaned
+                out.append(.message(copy))
+                continue
+            }
+        }
         if isCommandRow(row) && !isDiffRow(row) {
             flushFinished()
             let subagent = isSubagentRow(row)

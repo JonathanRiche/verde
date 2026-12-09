@@ -9,6 +9,7 @@ const provider_types = headless.provider_types;
 const app_config = @import("../app/config.zig");
 const bang_commands = @import("../workspace/bang_commands.zig");
 const chat_threads = @import("../chat/threads.zig");
+const quiet_markers = @import("../chat/quiet_markers.zig");
 const db_types = @import("../db/types.zig");
 const notifier = @import("../app/notifier.zig");
 const runtime_log = @import("../runtime/log.zig");
@@ -8030,6 +8031,68 @@ test "terminal adoption hydrates the committed suffix of a bounded transcript" {
     try std.testing.expectEqual(@as(usize, 4), thread.messages.items.len);
 }
 
+test "quiet assistant markers are dropped on turn completion without dropping trailing-marker replies" {
+    const allocator = std.testing.allocator;
+    const StubState = struct {
+        allocator: std.mem.Allocator,
+        dirty: bool = false,
+        pub fn dupeZ(self: *@This(), value: []const u8) ![:0]u8 {
+            return self.allocator.dupeZ(u8, value);
+        }
+        pub fn markDirty(self: *@This()) void {
+            self.dirty = true;
+        }
+        pub fn setSidebarNotice(_: *@This(), _: []const u8) void {}
+        pub fn appendProjectedMessageToThread(
+            self: *@This(),
+            thread: *ChatThread,
+            role: chat_types.ChatRole,
+            author: []const u8,
+            body: []const u8,
+            _: ?*const ChatImageAttachment,
+            _: []const ChatImageAttachment,
+        ) !void {
+            try thread.messages.append(self.allocator, .{
+                .role = role,
+                .author = try self.allocator.dupeZ(u8, author),
+                .body = try self.allocator.dupeZ(u8, body),
+                .image = null,
+            });
+        }
+    };
+    var state: StubState = .{ .allocator = allocator };
+    var thread = try ChatThread.init(allocator, "Juniper quiet turn");
+    defer thread.deinit(allocator);
+
+    // 1. Standalone <no_reply/> via applySendSuccess (Juniper live-to-committed bug) is dropped.
+    try applySendSuccess(&state, &thread, .{
+        .provider_thread_id = "pt-1",
+        .reply_text = "<no_reply/>",
+    }, true, false);
+    try std.testing.expectEqual(@as(usize, 0), thread.messages.items.len);
+
+    // 2. Standalone <no_reply/> via applyPendingTimelineEvents is dropped, while real reply + trailing <no_reply/> is preserved for display-time stripping.
+    var events: std.ArrayListUnmanaged(PendingTimelineEvent) = .empty;
+    defer events.deinit(allocator);
+    try events.append(allocator, .{
+        .role = .assistant,
+        .author = try allocator.dupeZ(u8, "Codex"),
+        .body = try allocator.dupeZ(u8, "  <no_reply /> \n"),
+    });
+    defer allocator.free(events.items[0].author);
+    defer allocator.free(events.items[0].body);
+    try events.append(allocator, .{
+        .role = .assistant,
+        .author = try allocator.dupeZ(u8, "Antigravity"),
+        .body = try allocator.dupeZ(u8, "Got it.\n\n<no_reply/>"),
+    });
+    defer allocator.free(events.items[1].author);
+    defer allocator.free(events.items[1].body);
+    try applyPendingTimelineEvents(&state, &thread, &events, false);
+    try std.testing.expectEqual(@as(usize, 1), thread.messages.items.len);
+    try std.testing.expectEqualStrings("Got it.\n\n<no_reply/>", thread.messages.items[0].body);
+}
+
 test "adoption refresh veto count survives clear/re-mint and stays terminal" {
     const allocator = std.testing.allocator;
     var thread = try ChatThread.init(allocator, "Veto thread");
@@ -9539,7 +9602,8 @@ pub fn applySendSuccess(
         self.setSidebarNotice(providerNotice(&notice_buf, thread.provider, "session updated.", "Provider session updated."));
         return;
     }
-    if (std.mem.trim(u8, result.reply_text, &std.ascii.whitespace).len > 0 and thread.messages.items.len > 0) {
+    const reply_trimmed = std.mem.trim(u8, result.reply_text, &std.ascii.whitespace);
+    if (reply_trimmed.len > 0 and !quiet_markers.isSuppressedQuietAssistant(result.reply_text, false) and thread.messages.items.len > 0) {
         const last_message = thread.messages.items[thread.messages.items.len - 1];
         if (last_message.role != .assistant or !std.mem.eql(u8, last_message.body, result.reply_text)) {
             try thread.messages.append(self.allocator, .{
@@ -9549,7 +9613,7 @@ pub fn applySendSuccess(
                 .image = null,
             });
         }
-    } else if (std.mem.trim(u8, result.reply_text, &std.ascii.whitespace).len > 0) {
+    } else if (reply_trimmed.len > 0 and !quiet_markers.isSuppressedQuietAssistant(result.reply_text, false)) {
         try thread.messages.append(self.allocator, .{
             .role = .assistant,
             .author = try self.dupeZ(chat_threads.providerLabel(thread.provider)),
@@ -9581,6 +9645,9 @@ pub fn applyPendingTimelineEvents(
         // compare to hold across restarts. The GUI-only side effects still
         // run (below); hiding these rows is display-time only, via
         // shouldHideBackgroundTranscriptRow in the transcript renderer.
+        if (event.role == .assistant and quiet_markers.isSuppressedQuietAssistant(event.body, false)) {
+            continue;
+        }
         if (ChatThread.isCodexBackgroundSnapshotEvent(event.author)) {
             try self.reconcileCodexBackgroundSnapshot(thread, event.body);
         }

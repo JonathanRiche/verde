@@ -843,8 +843,8 @@ internal fun RoutineRow(row: ChatRow, now: Long) {
 @Composable
 internal fun childStatusColor(status: ChildStatus): Color = when (status) {
     ChildStatus.Running, ChildStatus.Completed -> MaterialTheme.colorScheme.primary
-    ChildStatus.WaitingApproval, ChildStatus.Blocked -> VerdeColors.Warning
-    ChildStatus.Failed -> MaterialTheme.colorScheme.error
+    ChildStatus.WaitingApproval, ChildStatus.Blocked, ChildStatus.Lost, ChildStatus.Unreachable -> VerdeColors.Warning
+    ChildStatus.Failed, ChildStatus.AccessRevoked -> MaterialTheme.colorScheme.error
     ChildStatus.Idle, ChildStatus.Aborted, ChildStatus.Interrupted -> MaterialTheme.colorScheme.outline
 }
 
@@ -871,7 +871,8 @@ internal fun ChildNotificationCard(item: TranscriptItem.ChildNotice, ctx: Transc
 private fun ChildResultRow(notification: ChildNotification, key: String, ctx: TranscriptContext) {
     @Suppress("DEPRECATION") val clipboard = LocalClipboardManager.current
     val child = ctx.threads.find { it.thread_id == notification.childId }
-    val title = childTitle(notification.childId, child?.title)
+    val title = notification.title?.trim()?.takeIf { it.isNotEmpty() && it != notification.childId }
+        ?: childTitle(notification.childId, child?.title)
     var menu by remember { mutableStateOf(false) }
     // Keyed per message and child index, so the choice survives scrolling for the screen session.
     val disclosure = rememberDisclosure(key, notification.status.expandedByDefault)
@@ -879,7 +880,8 @@ private fun ChildResultRow(notification: ChildNotification, key: String, ctx: Tr
     val summary = remember(notification.reply) { childReplySummary(notification.reply) }
     val colors = MaterialTheme.colorScheme
     val statusColor = childStatusColor(notification.status)
-    val open = ctx.onOpenThread?.let { { it(notification.childId) } }
+    val open = if (notification.hostLabel == null || child != null) ctx.onOpenThread?.let { { it(notification.childId) } } else null
+    val hasReply = notification.reply.trim().isNotEmpty()
     Box(Modifier.fillMaxWidth()) {
         Column(Modifier.fillMaxWidth().then(disclosure.track)
             .combinedClickable(onClickLabel = if (expanded) "Collapse" else "Expand", onClick = { disclosure.toggle() },
@@ -889,20 +891,27 @@ private fun ChildResultRow(notification: ChildNotification, key: String, ctx: Tr
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 StatusPip(statusColor, size = 8.dp, active = notification.status == ChildStatus.Running)
                 Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                notification.hostLabel?.takeIf { it.isNotBlank() }?.let { host ->
+                    Text(host, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant, maxLines = 1)
+                }
                 Text(notification.status.label, style = MaterialTheme.typography.labelMedium, color = statusColor, maxLines = 1)
-                Icon(Icons.Filled.KeyboardArrowDown, contentDescription = null, tint = colors.onSurfaceVariant,
-                    modifier = Modifier.size(20.dp).rotate(if (expanded) 180f else 0f))
+                if (hasReply || open != null) {
+                    Icon(Icons.Filled.KeyboardArrowDown, contentDescription = null, tint = colors.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp).rotate(if (expanded) 180f else 0f))
+                }
             }
             if (!expanded) {
-                Text(summary.ifEmpty { "No reply" }, Modifier.padding(start = 16.dp, end = 4.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (summary.isEmpty()) colors.outline else colors.onSurfaceVariant,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (summary.isNotEmpty() || notification.hostLabel == null) {
+                    Text(summary.ifEmpty { "No reply" }, Modifier.padding(start = 16.dp, end = 4.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (summary.isEmpty()) colors.outline else colors.onSurfaceVariant,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             } else {
                 Column(Modifier.fillMaxWidth().padding(top = 4.dp, end = 4.dp)) {
                     val text = notification.reply.trim()
                     if (text.isNotEmpty()) MarkdownText(text, ctx.model, ctx.onCitation)
-                    else Text("No reply", style = MaterialTheme.typography.bodySmall, color = colors.outline)
+                    else if (notification.hostLabel == null) Text("No reply", style = MaterialTheme.typography.bodySmall, color = colors.outline)
                 }
                 if (open != null) TextButton(onClick = open, Modifier.align(Alignment.End), contentPadding = PaddingValues(horizontal = 8.dp)) {
                     Text("Open chat", style = MaterialTheme.typography.labelMedium)

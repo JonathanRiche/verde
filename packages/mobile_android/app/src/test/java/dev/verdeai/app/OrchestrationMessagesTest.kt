@@ -136,4 +136,90 @@ class OrchestrationMessagesTest {
         // Real user messages quoting the prefix without the daemon's footer or truncation marker stay user messages.
         assertNull(childNotification("user", "[Verde child status notification]\nChild chat: c\nTurn: t\nStatus: completed\n<child_reply>\nhello\n</child_reply>"))
     }
+
+    @Test fun remoteChildUpdatesParseAsCrewCardsAndPreserveHumanSteering() {
+        // Exact captured Moss steered remote child update (lost on richetech).
+        val mossLost = "[Verde remote child update]\n" +
+            "Chat \"Plan private per-dealer report pages (dealers.reporting.miragefloors.dev)\" on richetech lost: Remote turn is no longer present on host\n" +
+            "host.runtime_id=91b7b4b9cce1f8487cb771563096f9fb host.label=richetech workspace_id=b9fb95249045d321 local_thread_id=remote-thread-1796833061188-9bd375cfd895d3ee turn_id=remote-turn-1796833082836-b06786f7f7b19fda status=lost"
+        val parsedLost = childNotification("system", mossLost)!!
+        assertEquals("remote-thread-1796833061188-9bd375cfd895d3ee", parsedLost.childId)
+        assertEquals("Plan private per-dealer report pages (dealers.reporting.miragefloors.dev)", parsedLost.title)
+        assertEquals("richetech", parsedLost.hostLabel)
+        assertEquals(ChildStatus.Lost, parsedLost.status)
+        assertEquals("Lost", parsedLost.status.label)
+        assertTrue(parsedLost.status.expandedByDefault)
+        assertEquals("Remote turn is no longer present on host", parsedLost.reply)
+        assertFalse(parsedLost.reply.contains("host.runtime_id"))
+
+        // Exact captured Moss idle remote child update (completed on richetech).
+        val mossDone = "[Verde remote child update]\n" +
+            "Chat \"Plan private per-dealer report pages (dealers.reporting.miragefloors.dev)\" on richetech completed\n" +
+            "host.runtime_id=91b7b4b9cce1f8487cb771563096f9fb host.label=richetech workspace_id=b9fb95249045d321 local_thread_id=remote-thread-1796833061188-9bd375cfd895d3ee turn_id=remote-turn-1796833070861-cfaa358aa52397de status=completed"
+        val parsedDone = childNotification("user", mossDone)!!
+        assertEquals(ChildStatus.Completed, parsedDone.status)
+        assertFalse(parsedDone.status.expandedByDefault)
+        assertEquals("richetech", parsedDone.hostLabel)
+        assertEquals("", parsedDone.reply)
+
+        // Waiting approval with call_id + approval_request, plus space-containing host label, plus batching.
+        val remoteApproval = "[Verde remote child update]\n" +
+            "Chat \"Deploy preview\" on Mac Studio needs approval\n" +
+            "host.runtime_id=rt-2 host.label=Mac Studio workspace_id=ws-1 local_thread_id=rt-thread-2 turn_id=rt-turn-2 status=waiting_approval\n" +
+            "call_id=call-7\n" +
+            "approval_request: Run terraform apply?"
+        val parsedApproval = childNotification("system", remoteApproval)!!
+        assertEquals(ChildStatus.WaitingApproval, parsedApproval.status)
+        assertEquals("Mac Studio", parsedApproval.hostLabel)
+        assertEquals("Run terraform apply?", parsedApproval.reply)
+
+        val batched = childNotifications("system", "$mossLost\n\n$mossDone")!!
+        assertEquals(listOf(ChildStatus.Lost, ChildStatus.Completed), batched.map { it.status })
+
+        // Legitimate human steer and quoted prose without daemon metadata stay ordinary rows.
+        assertNull(childNotifications("system", "It's all using alchemy. To deploy so it would just needs its own dir in the monorpep with zones set up anyway"))
+        assertNull(childNotifications("user", "[Verde remote child update]\nChat \"foo\" on bar lost"))
+        assertNull(childNotifications("assistant", mossLost))
+    }
+
+    @Test fun quietMarkerSuppressionPreservesRealTextAndLiteralExamples() {
+        // Standalone quiet markers (committed + live streaming prefixes).
+        assertEquals("", stripAssistantQuietMarker("<no_reply/>", streaming = false))
+        assertEquals("", stripAssistantQuietMarker("  <no_reply /> \n", streaming = false))
+        assertEquals("", stripAssistantQuietMarker("[no_reply]", streaming = false))
+        assertEquals("", stripAssistantQuietMarker("<silent/>", streaming = false))
+        assertEquals("", stripAssistantQuietMarker("NO_REPLY", streaming = false))
+        assertTrue(isSuppressedQuietAssistant("<no_reply/>", streaming = false))
+        assertEquals("", stripAssistantQuietMarker("<no_rep", streaming = true))
+        assertEquals("<no_rep", stripAssistantQuietMarker("<no_rep", streaming = false))
+
+        // Exact captured Moss reply with trailing <no_reply/> after genuine assistant prose.
+        val mossReply = "Got it\u2014queued that Alchemy + monorepo directory / zone context into the planning chat so it's baked into the proposal.\n\n<no_reply/>"
+        val expected = "Got it\u2014queued that Alchemy + monorepo directory / zone context into the planning chat so it's baked into the proposal."
+        assertEquals(expected, stripAssistantQuietMarker(mossReply, streaming = false))
+        assertEquals(expected, stripAssistantQuietMarker("$expected\n\n<no_r", streaming = true))
+
+        // Literal backtick code, mid-line prose, fenced code blocks, and trailing bare words stay intact.
+        val juniperExplain = "`<no_reply/>` is supposed to leave the chat quiet."
+        assertEquals(juniperExplain, stripAssistantQuietMarker(juniperExplain, streaming = false))
+        assertEquals("`<no_reply/>`", stripAssistantQuietMarker("`<no_reply/>`", streaming = false))
+        assertEquals("Reply with <no_reply/>", stripAssistantQuietMarker("Reply with <no_reply/>", streaming = false))
+        val fenced = "Example:\n```xml\n<no_reply/>\n```"
+        assertEquals(fenced, stripAssistantQuietMarker(fenced, streaming = false))
+        val openFence = "Example:\n```xml\n<no_reply/>"
+        assertEquals(openFence, stripAssistantQuietMarker(openFence, streaming = true))
+        assertEquals("Supported keys:\nno_reply", stripAssistantQuietMarker("Supported keys:\nno_reply", streaming = false))
+    }
+
+    @Test fun agentAuthoredUserRowsAttributeAsAgentNotHuman() {
+        val row = dev.verdeai.core.ChatRow(
+            id = "turn:cli-turn-1796833055128-5161547e868550ec:user",
+            role = "user",
+            author = "Agent",
+            body = "[Early findings — Desktop Visual & Interaction Review v2]",
+        )
+        val author = messageAuthor(row, { null }, { null })
+        assertTrue(author is MessageAuthor.Agent)
+        assertEquals("Agent", authorLabel(author, "Assistant"))
+    }
 }

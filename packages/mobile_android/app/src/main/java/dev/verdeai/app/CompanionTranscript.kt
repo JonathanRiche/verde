@@ -116,7 +116,8 @@ private fun CompactMessageRow(row: ChatRow, ctx: TranscriptContext) {
     // Attachments and parent-agent steers keep the full renderer (rare in the companion chat).
     // R6: steers and companion-sent rows also keep it (they show who they're from).
     if (row.attachments.isNotEmpty() || parentSteerBody(row.role, row.body) != null || row.sender != null ||
-        row.message_id?.contains(":steer:") == true) return MessageRow(row, ctx)
+        row.message_id?.contains(":steer:") == true ||
+        (row.role == "user" && (row.author == "Agent" || row.author.startsWith("Agent \u00b7 ")))) return MessageRow(row, ctx)
     @Suppress("DEPRECATION") val clipboard = LocalClipboardManager.current
     var menu by remember { mutableStateOf(false) }
     // As in MessageRow: the long-pressed block (Reply to just it) and the inline Select text mode.

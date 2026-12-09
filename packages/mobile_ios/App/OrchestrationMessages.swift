@@ -6,7 +6,15 @@ import Foundation
 /// Matching is byte-exact on UTF-8 so "\r\n" graphemes can't hide a separator.
 
 enum ChildStatus: String, CaseIterable {
-    case idle, running, waiting_approval, blocked, completed, failed, aborted, interrupted
+    case idle, running, waiting_approval, blocked, completed, failed, aborted, interrupted, lost, access_revoked, unreachable
+
+    static func parse(_ wire: String) -> ChildStatus? {
+        switch wire {
+        case "canceled", "cancelled": return .aborted
+        case "sending": return .running
+        default: return ChildStatus(rawValue: wire)
+        }
+    }
 
     var label: String {
         switch self {
@@ -18,6 +26,9 @@ enum ChildStatus: String, CaseIterable {
         case .failed: return "Failed"
         case .aborted: return "Stopped"
         case .interrupted: return "Interrupted"
+        case .lost: return "Lost"
+        case .access_revoked: return "Access revoked"
+        case .unreachable: return "Unreachable"
         }
     }
 }
@@ -27,6 +38,10 @@ struct ChildNotification: Equatable {
     let status: ChildStatus
     /// The child's reply (markdown), unfenced and un-escaped for display.
     let reply: String
+    /// Display title supplied by a remote child update envelope, if any.
+    var title: String? = nil
+    /// Remote host label supplied by a remote child update envelope, if any.
+    var hostLabel: String? = nil
 }
 
 private let notificationPrefix = Array("[Verde child status notification]\nChild chat: ".utf8)
@@ -37,6 +52,16 @@ private let statusPrefix = Array("Status: ".utf8)
 private let replyOpen = Array("<child_reply>\n".utf8)
 private let replyClose = Array("\n</child_reply>".utf8)
 private let notificationTruncatedFencedSuffix = notificationTruncatedMarker + replyClose
+private let remoteNotificationPrefix = Array("[Verde remote child update]\nChat \"".utf8)
+private let remoteBatchSeparator = Array("\n\n[Verde remote child update]\n".utf8)
+private let remoteMetaMarker = Array("\nhost.runtime_id=".utf8)
+private let remoteHostLabelKey = Array(" host.label=".utf8)
+private let remoteWorkspaceKey = Array(" workspace_id=".utf8)
+private let remoteThreadKey = Array(" local_thread_id=".utf8)
+private let remoteTurnKey = Array(" turn_id=".utf8)
+private let remoteStatusKey = Array(" status=".utf8)
+private let remoteCallIDPrefix = Array("call_id=".utf8)
+private let remoteApprovalPrefix = Array("approval_request: ".utf8)
 private let steerOpen = Array("<verde_parent_message from_thread=\"".utf8)
 private let steerHeaderEnd = Array("\">\n".utf8)
 private let steerClose = Array("\n</verde_parent_message>".utf8)
@@ -86,18 +111,96 @@ func childNotification(role: String, body: String) -> ChildNotification? {
 func childNotifications(role: String, body: String) -> [ChildNotification]? {
     guard role == "user" || role == "system" else { return nil }
     // Cheap rejection before copying a possibly large body.
-    guard body.utf8.starts(with: notificationPrefix) else { return nil }
-    let all = Array(body.utf8)
-    var out: [ChildNotification] = []
-    var start = 0
-    while true {
-        let separator = find(all[...], batchSeparator, from: start)
-        let end = separator.map { $0 + notificationSuffix.count } ?? all.count
-        guard let notification = singleChildNotification(all[start..<end], allowTruncated: separator == nil) else { return nil }
-        out.append(notification)
-        guard let separator else { return out }
-        start = separator + notificationSuffix.count + 2
+    if body.utf8.starts(with: notificationPrefix) {
+        let all = Array(body.utf8)
+        var out: [ChildNotification] = []
+        var start = 0
+        while true {
+            let separator = find(all[...], batchSeparator, from: start)
+            let end = separator.map { $0 + notificationSuffix.count } ?? all.count
+            guard let notification = singleChildNotification(all[start..<end], allowTruncated: separator == nil) else { return nil }
+            out.append(notification)
+            guard let separator else { return out }
+            start = separator + notificationSuffix.count + 2
+        }
     }
+    if body.utf8.starts(with: remoteNotificationPrefix) {
+        let all = Array(body.utf8)
+        var out: [ChildNotification] = []
+        var start = 0
+        while true {
+            let separator = find(all[...], remoteBatchSeparator, from: start)
+            let end = separator ?? all.count
+            guard let notification = singleRemoteChildNotification(all[start..<end]) else { return nil }
+            out.append(notification)
+            guard let separator else { return out }
+            start = separator + 2
+        }
+    }
+    return nil
+}
+
+/// Parses one `[Verde remote child update]` envelope emitted by daemon
+/// `remote_hosts_store.formatRemoteDeliveryAlloc` (both busy-parent steered system rows and
+/// idle-parent user rows). Requires all six daemon metadata fields so ordinary prose never matches.
+private func singleRemoteChildNotification(_ all: ArraySlice<UInt8>) -> ChildNotification? {
+    guard starts(all, remoteNotificationPrefix) else { return nil }
+    guard let metaAt = find(all, remoteMetaMarker, from: all.startIndex + remoteNotificationPrefix.count) else { return nil }
+    let headline = text(all[(all.startIndex + remoteNotificationPrefix.count)..<metaAt])
+    let metaStart = metaAt + 1
+    let metaEnd = all[metaStart...].firstIndex(of: newline) ?? all.endIndex
+    let metaLine = all[metaStart..<metaEnd]
+
+    guard let hlAt = find(metaLine, remoteHostLabelKey, from: metaLine.startIndex),
+          let wsAt = find(metaLine, remoteWorkspaceKey, from: hlAt + remoteHostLabelKey.count),
+          let thAt = find(metaLine, remoteThreadKey, from: wsAt + remoteWorkspaceKey.count),
+          let tuAt = find(metaLine, remoteTurnKey, from: thAt + remoteThreadKey.count),
+          let stAt = find(metaLine, remoteStatusKey, from: tuAt + remoteTurnKey.count) else { return nil }
+
+    let hostLabel = text(metaLine[(hlAt + remoteHostLabelKey.count)..<wsAt]).trimmingCharacters(in: .whitespacesAndNewlines)
+    let childID = text(metaLine[(thAt + remoteThreadKey.count)..<tuAt]).trimmingCharacters(in: .whitespacesAndNewlines)
+    let turnID = text(metaLine[(tuAt + remoteTurnKey.count)..<stAt]).trimmingCharacters(in: .whitespacesAndNewlines)
+    let statusRaw = text(metaLine[(stAt + remoteStatusKey.count)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !hostLabel.isEmpty, !childID.isEmpty, !turnID.isEmpty, !statusRaw.isEmpty,
+          let status = ChildStatus.parse(statusRaw) else { return nil }
+
+    var title: String? = nil
+    var summary = ""
+    let onMarker = "\" on \(hostLabel) "
+    if let onRange = headline.range(of: onMarker) {
+        let rawTitle = String(headline[..<onRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rawTitle.isEmpty && rawTitle != childID { title = rawTitle }
+        let verbAndSummary = headline[onRange.upperBound...]
+        if let colonRange = verbAndSummary.range(of: ": ") {
+            summary = String(verbAndSummary[colonRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
+    var approvalRequest = ""
+    if metaEnd < all.endIndex {
+        var tail = all[(metaEnd + 1)...]
+        if starts(tail, remoteCallIDPrefix) {
+            if let nl = tail.firstIndex(of: newline) {
+                tail = tail[(nl + 1)...]
+            } else {
+                tail = tail[tail.endIndex..<tail.endIndex]
+            }
+        }
+        if starts(tail, remoteApprovalPrefix) {
+            approvalRequest = text(tail[(tail.startIndex + remoteApprovalPrefix.count)...])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
+    let reply: String
+    if !approvalRequest.isEmpty && !summary.isEmpty && approvalRequest != summary {
+        reply = summary + "\n\n" + approvalRequest
+    } else if !approvalRequest.isEmpty {
+        reply = approvalRequest
+    } else {
+        reply = summary
+    }
+    return ChildNotification(childID: childID, status: status, reply: reply, title: title, hostLabel: hostLabel)
 }
 
 private func singleChildNotification(_ all: ArraySlice<UInt8>, allowTruncated: Bool) -> ChildNotification? {
@@ -210,7 +313,7 @@ struct RowAttribution: Equatable {
 
 /// `companions` are (id, name, thread id) from the roster, for the current name and `from_thread`.
 func rowAttribution(role: String, body: String, rowID: String, messageID: String?, senderKind: String?, senderID: String?,
-                    senderName: String?, companions: [(id: String, name: String, thread: String)]) -> RowAttribution {
+                    senderName: String?, companions: [(id: String, name: String, thread: String)], author: String? = nil) -> RowAttribution {
     let fenced = parentSteerBody(role: role, body: body)
     let steered = fenced != nil || rowID.contains(":steer:") || (messageID ?? "").contains(":steer:")
     let shown = fenced ?? body
@@ -225,21 +328,167 @@ func rowAttribution(role: String, body: String, rowID: String, messageID: String
         }
         return RowAttribution(speaker: .agent, steered: true, shown: shown)
     }
+    if role == "user", let author, author == "Agent" || author.hasPrefix("Agent \u{00b7} ") {
+        return RowAttribution(speaker: .agent, steered: steered, shown: shown)
+    }
     return RowAttribution(speaker: role == "user" || steered ? .you : .assistant, steered: steered, shown: shown)
 }
 
 /// The text a transcript row displays (and copies): the unwrapped reply (batched replies joined
-/// by blank lines) or steer, else the body.
+/// by blank lines) or steer, else the body (with genuine assistant quiet markers stripped).
 func orchestrationDisplayBody(role: String, body: String) -> String {
     if let notifications = childNotifications(role: role, body: body) {
         return notifications.map(\.reply).joined(separator: "\n\n")
+    }
+    if role == "assistant" {
+        return stripAssistantQuietMarker(body, streaming: false)
     }
     return parentSteerBody(role: role, body: body) ?? body
 }
 
 extension ChildStatus {
     /// Statuses where the human must act; their result rows open expanded.
-    var expandedByDefault: Bool { self == .waiting_approval || self == .blocked || self == .failed }
+    var expandedByDefault: Bool {
+        self == .waiting_approval || self == .blocked || self == .failed ||
+            self == .lost || self == .access_revoked || self == .unreachable
+    }
+}
+
+private let explicitQuietTagSentinels = ["<no_reply/>", "<no_reply />", "[no_reply]", "<silent/>", "<silent />"]
+
+private func isExplicitQuietTag(_ trimmed: String) -> Bool {
+    explicitQuietTagSentinels.contains { trimmed.caseInsensitiveCompare($0) == .orderedSame }
+}
+
+private func isStandaloneQuietSentinel(_ trimmed: String) -> Bool {
+    isExplicitQuietTag(trimmed) || trimmed.caseInsensitiveCompare("no_reply") == .orderedSame
+}
+
+private func isStreamingQuietTagPrefix(_ trimmed: String, minLength: Int) -> Bool {
+    guard trimmed.utf8.count >= minLength, let first = trimmed.utf8.first, first == UInt8(ascii: "<") || first == UInt8(ascii: "[") else {
+        return false
+    }
+    return explicitQuietTagSentinels.contains { sentinel in
+        trimmed.utf8.count <= sentinel.utf8.count &&
+            trimmed.caseInsensitiveCompare(String(sentinel.prefix(trimmed.count))) == .orderedSame
+    }
+}
+
+private func parseFenceOpening(_ line: String) -> (Character, Int)? {
+    var idx = line.startIndex
+    var spaces = 0
+    while idx < line.endIndex && spaces < 3 && line[idx] == " " {
+        idx = line.index(after: idx)
+        spaces += 1
+    }
+    guard idx < line.endIndex else { return nil }
+    let ch = line[idx]
+    guard ch == "`" || ch == "~" else { return nil }
+    var count = 0
+    var cursor = idx
+    while cursor < line.endIndex && line[cursor] == ch {
+        cursor = line.index(after: cursor)
+        count += 1
+    }
+    guard count >= 3 else { return nil }
+    if ch == "`" && line[cursor...].contains("`") { return nil }
+    return (ch, count)
+}
+
+private func isFenceClosing(_ line: String, fenceChar: Character, fenceLen: Int) -> Bool {
+    var idx = line.startIndex
+    var spaces = 0
+    while idx < line.endIndex && spaces < 3 && line[idx] == " " {
+        idx = line.index(after: idx)
+        spaces += 1
+    }
+    guard idx < line.endIndex, line[idx] == fenceChar else { return false }
+    var count = 0
+    var cursor = idx
+    while cursor < line.endIndex && line[cursor] == fenceChar {
+        cursor = line.index(after: cursor)
+        count += 1
+    }
+    guard count >= fenceLen else { return false }
+    return line[cursor...].allSatisfy { $0 == " " || $0 == "\t" || $0 == "\r" }
+}
+
+/// Presentation-only suppression of genuine assistant quiet-turn markers (desktop `quiet_markers.zig`
+/// and Android parity). Callers MUST invoke this only on `role == "assistant"` rows:
+/// - Standalone `<no_reply/>`, `<no_reply />`, `[no_reply]`, `<silent/>`, `<silent />`, or `no_reply`
+///   returns `""` so the transcript hides the bubble completely.
+/// - Trailing explicit quiet tag line(s) after real assistant prose strip only the trailing marker
+///   lines, leaving all preceding prose intact.
+/// - While `streaming` is true, partial quiet tag prefixes (e.g. `<no_r`) are held back so markers
+///   never flicker live.
+/// - Fenced code blocks, inline backtick spans (`` `<no_reply/>` ``), and mid-line prose stay literal.
+func stripAssistantQuietMarker(_ body: String, streaming: Bool = false) -> String {
+    guard !body.isEmpty else { return "" }
+    let bytes = Array(body.utf8)
+    var inFence = false
+    var fenceChar: Character = "\0"
+    var fenceLen = 0
+    var nonBlankCount = 0
+    var onlyTrimmed = ""
+    var onlyInFence = false
+    var lastKeptEnd: Int? = nil
+    var trailingQuietCount = 0
+
+    var pos = 0
+    while pos <= bytes.count {
+        let lineStart = pos
+        let nl = bytes[pos...].firstIndex(of: newline)
+        let rawEnd = nl ?? bytes.count
+        let lineEnd = (rawEnd > lineStart && bytes[rawEnd - 1] == UInt8(ascii: "\r")) ? rawEnd - 1 : rawEnd
+        let line = String(decoding: bytes[lineStart..<lineEnd], as: UTF8.self)
+
+        var lineInFence = inFence
+        if !inFence {
+            if let (ch, count) = parseFenceOpening(line) {
+                inFence = true
+                fenceChar = ch
+                fenceLen = count
+                lineInFence = true
+            }
+        } else if isFenceClosing(line, fenceChar: fenceChar, fenceLen: fenceLen) {
+            inFence = false
+            lineInFence = true
+        }
+
+        let trimmed = line.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+        if !trimmed.isEmpty {
+            nonBlankCount += 1
+            if nonBlankCount == 1 {
+                onlyTrimmed = trimmed
+                onlyInFence = lineInFence
+            }
+            let isTrailingQuiet = !lineInFence && (isExplicitQuietTag(trimmed) ||
+                (streaming && isStreamingQuietTagPrefix(trimmed, minLength: 2)))
+            if isTrailingQuiet {
+                trailingQuietCount += 1
+            } else {
+                lastKeptEnd = lineEnd
+                trailingQuietCount = 0
+            }
+        }
+        if let nl { pos = nl + 1 } else { break }
+    }
+
+    if nonBlankCount == 0 { return body }
+    if nonBlankCount == 1 && !onlyInFence {
+        if isStandaloneQuietSentinel(onlyTrimmed) || (streaming && isStreamingQuietTagPrefix(onlyTrimmed, minLength: 1)) {
+            return ""
+        }
+        return body
+    }
+    if trailingQuietCount == 0 { return body }
+    guard let keptEnd = lastKeptEnd else { return "" }
+    return String(decoding: bytes[0..<keptEnd], as: UTF8.self)
+}
+
+func isSuppressedQuietAssistant(_ body: String, streaming: Bool = false) -> Bool {
+    !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        stripAssistantQuietMarker(body, streaming: streaming).isEmpty()
 }
 
 let childFallbackTitle = "Linked chat"

@@ -18,15 +18,28 @@ internal enum class ChildStatus(val id: String, val label: String) {
     Completed("completed", "Done"),
     Failed("failed", "Failed"),
     Aborted("aborted", "Stopped"),
-    Interrupted("interrupted", "Interrupted");
+    Interrupted("interrupted", "Interrupted"),
+    Lost("lost", "Lost"),
+    AccessRevoked("access_revoked", "Access revoked"),
+    Unreachable("unreachable", "Unreachable");
 
     companion object {
-        fun parse(id: String): ChildStatus? = entries.firstOrNull { it.id == id }
+        fun parse(id: String): ChildStatus? = when (id) {
+            "canceled", "cancelled" -> Aborted
+            "sending" -> Running
+            else -> entries.firstOrNull { it.id == id }
+        }
     }
 }
 
 /** A child chat's status report in its parent; [reply] is the child's markdown, unescaped. */
-internal data class ChildNotification(val childId: String, val status: ChildStatus, val reply: String)
+internal data class ChildNotification(
+    val childId: String,
+    val status: ChildStatus,
+    val reply: String,
+    val title: String? = null,
+    val hostLabel: String? = null,
+)
 
 private const val CHILD_PREFIX = "[Verde child status notification]\nChild chat: "
 private const val CHILD_SUFFIX =
@@ -35,6 +48,8 @@ private const val CHILD_TRUNCATED_MARKER = "\n\u2026 [truncated for transcript p
 private const val REPLY_OPEN = "<child_reply>\n"
 private const val REPLY_CLOSE = "\n</child_reply>"
 private const val CHILD_TRUNCATED_FENCED_SUFFIX = CHILD_TRUNCATED_MARKER + REPLY_CLOSE
+private const val REMOTE_PREFIX = "[Verde remote child update]\nChat \""
+private const val REMOTE_BATCH_SEPARATOR = "\n\n[Verde remote child update]\n"
 private const val STEER_OPEN = "<verde_parent_message from_thread=\""
 private const val STEER_CLOSE = "\n</verde_parent_message>"
 private const val BATCH_SEPARATOR = CHILD_SUFFIX + "\n\n" + CHILD_PREFIX
@@ -55,16 +70,93 @@ internal fun childNotification(role: String, body: String): ChildNotification? =
  */
 internal fun childNotifications(role: String, body: String): List<ChildNotification>? {
     if (role != "user" && role != "system") return null
-    if (!body.startsWith(CHILD_PREFIX)) return null
-    val out = ArrayList<ChildNotification>(1)
-    var start = 0
-    while (true) {
-        val sep = body.indexOf(BATCH_SEPARATOR, start)
-        val end = if (sep >= 0) sep + CHILD_SUFFIX.length else body.length
-        out.add(singleChildNotification(body.substring(start, end), allowTruncated = sep < 0) ?: return null)
-        if (sep < 0) return out
-        start = sep + CHILD_SUFFIX.length + 2
+    if (body.startsWith(CHILD_PREFIX)) {
+        val out = ArrayList<ChildNotification>(1)
+        var start = 0
+        while (true) {
+            val sep = body.indexOf(BATCH_SEPARATOR, start)
+            val end = if (sep >= 0) sep + CHILD_SUFFIX.length else body.length
+            out.add(singleChildNotification(body.substring(start, end), allowTruncated = sep < 0) ?: return null)
+            if (sep < 0) return out
+            start = sep + CHILD_SUFFIX.length + 2
+        }
     }
+    if (body.startsWith(REMOTE_PREFIX)) {
+        val out = ArrayList<ChildNotification>(1)
+        var start = 0
+        while (true) {
+            val sep = body.indexOf(REMOTE_BATCH_SEPARATOR, start)
+            val end = if (sep >= 0) sep else body.length
+            out.add(singleRemoteChildNotification(body.substring(start, end)) ?: return null)
+            if (sep < 0) return out
+            start = sep + 2
+        }
+    }
+    return null
+}
+
+/**
+ * Parses one `[Verde remote child update]` envelope emitted by daemon
+ * `remote_hosts_store.formatRemoteDeliveryAlloc` (both busy-parent steered system rows and
+ * idle-parent user rows). Requires all six daemon metadata fields so ordinary prose never matches.
+ */
+private fun singleRemoteChildNotification(body: String): ChildNotification? {
+    if (!body.startsWith(REMOTE_PREFIX)) return null
+    val metaMarker = "\nhost.runtime_id="
+    val metaAt = body.indexOf(metaMarker, REMOTE_PREFIX.length).takeIf { it >= 0 } ?: return null
+    val headline = body.substring(REMOTE_PREFIX.length, metaAt)
+    val metaStart = metaAt + 1
+    val metaEnd = body.indexOf('\n', metaStart).let { if (it >= 0) it else body.length }
+    val metaLine = body.substring(metaStart, metaEnd)
+
+    val hostLabelKey = " host.label="
+    val workspaceKey = " workspace_id="
+    val threadKey = " local_thread_id="
+    val turnKey = " turn_id="
+    val statusKey = " status="
+    val hlAt = metaLine.indexOf(hostLabelKey).takeIf { it >= 0 } ?: return null
+    val wsAt = metaLine.indexOf(workspaceKey, hlAt + hostLabelKey.length).takeIf { it >= 0 } ?: return null
+    val thAt = metaLine.indexOf(threadKey, wsAt + workspaceKey.length).takeIf { it >= 0 } ?: return null
+    val tuAt = metaLine.indexOf(turnKey, thAt + threadKey.length).takeIf { it >= 0 } ?: return null
+    val stAt = metaLine.indexOf(statusKey, tuAt + turnKey.length).takeIf { it >= 0 } ?: return null
+
+    val hostLabel = metaLine.substring(hlAt + hostLabelKey.length, wsAt).trim()
+    val childId = metaLine.substring(thAt + threadKey.length, tuAt).trim()
+    val turnId = metaLine.substring(tuAt + turnKey.length, stAt).trim()
+    val statusRaw = metaLine.substring(stAt + statusKey.length).trim()
+    if (hostLabel.isEmpty() || childId.isEmpty() || turnId.isEmpty() || statusRaw.isEmpty()) return null
+    val status = ChildStatus.parse(statusRaw) ?: return null
+
+    var title: String? = null
+    var summary = ""
+    val onMarker = "\" on $hostLabel "
+    val onAt = headline.indexOf(onMarker)
+    if (onAt >= 0) {
+        title = headline.substring(0, onAt).trim().takeIf { it.isNotEmpty() && it != childId }
+        val verbAndSummary = headline.substring(onAt + onMarker.length)
+        val colonAt = verbAndSummary.indexOf(": ")
+        if (colonAt >= 0) {
+            summary = verbAndSummary.substring(colonAt + 2).trim()
+        }
+    }
+
+    var approvalRequest = ""
+    if (metaEnd < body.length) {
+        var tail = body.substring(metaEnd + 1)
+        if (tail.startsWith("call_id=")) {
+            val nl = tail.indexOf('\n')
+            tail = if (nl >= 0) tail.substring(nl + 1) else ""
+        }
+        if (tail.startsWith("approval_request: ")) {
+            approvalRequest = tail.substring("approval_request: ".length).trim()
+        }
+    }
+    val reply = when {
+        approvalRequest.isNotEmpty() && summary.isNotEmpty() && approvalRequest != summary -> "$summary\n\n$approvalRequest"
+        approvalRequest.isNotEmpty() -> approvalRequest
+        else -> summary
+    }
+    return ChildNotification(childId = childId, status = status, reply = reply, title = title, hostLabel = hostLabel)
 }
 
 private fun singleChildNotification(body: String, allowTruncated: Boolean): ChildNotification? {
@@ -148,7 +240,123 @@ internal fun parentSteerBody(role: String, body: String): String? {
 
 /** Statuses where the human must act; their result rows open expanded. */
 internal val ChildStatus.expandedByDefault: Boolean
-    get() = this == ChildStatus.WaitingApproval || this == ChildStatus.Blocked || this == ChildStatus.Failed
+    get() = this == ChildStatus.WaitingApproval || this == ChildStatus.Blocked || this == ChildStatus.Failed ||
+        this == ChildStatus.Lost || this == ChildStatus.AccessRevoked || this == ChildStatus.Unreachable
+
+private val EXPLICIT_QUIET_TAG_SENTINELS = listOf("<no_reply/>", "<no_reply />", "[no_reply]", "<silent/>", "<silent />")
+
+private fun isExplicitQuietTag(trimmed: String): Boolean =
+    EXPLICIT_QUIET_TAG_SENTINELS.any { trimmed.equals(it, ignoreCase = true) }
+
+private fun isStandaloneQuietSentinel(trimmed: String): Boolean =
+    isExplicitQuietTag(trimmed) || trimmed.equals("no_reply", ignoreCase = true)
+
+private fun isStreamingQuietTagPrefix(trimmed: String, minLen: Int): Boolean {
+    if (trimmed.length < minLen) return false
+    val first = trimmed[0]
+    if (first != '<' && first != '[') return false
+    return EXPLICIT_QUIET_TAG_SENTINELS.any { trimmed.length <= it.length && trimmed.equals(it.substring(0, trimmed.length), ignoreCase = true) }
+}
+
+private fun parseFenceOpening(line: String): Pair<Char, Int>? {
+    var i = 0
+    while (i < line.length && i < 3 && line[i] == ' ') i++
+    if (i >= line.length) return null
+    val ch = line[i]
+    if (ch != '`' && ch != '~') return null
+    var count = 0
+    while (i + count < line.length && line[i + count] == ch) count++
+    if (count < 3) return null
+    if (ch == '`' && line.indexOf('`', i + count) >= 0) return null
+    return ch to count
+}
+
+private fun isFenceClosing(line: String, fenceChar: Char, fenceLen: Int): Boolean {
+    var i = 0
+    while (i < line.length && i < 3 && line[i] == ' ') i++
+    if (i >= line.length || line[i] != fenceChar) return false
+    var count = 0
+    while (i + count < line.length && line[i + count] == fenceChar) count++
+    if (count < fenceLen) return false
+    return line.substring(i + count).trim { it == ' ' || it == '\t' || it == '\r' }.isEmpty()
+}
+
+/**
+ * Presentation-only suppression of genuine assistant quiet-turn markers (desktop `quiet_markers.zig`
+ * parity). Callers MUST invoke this only on `role == "assistant"` rows:
+ * - Standalone `<no_reply/>`, `<no_reply />`, `[no_reply]`, `<silent/>`, `<silent />`, or `no_reply`
+ *   returns `""` so the transcript hides the bubble completely.
+ * - Trailing explicit quiet tag line(s) after real assistant prose strip only the trailing marker
+ *   lines, leaving all preceding prose intact.
+ * - While [streaming] is true, partial quiet tag prefixes (e.g. `<no_r`) are held back so markers
+ *   never flicker live.
+ * - Fenced code blocks, inline backtick spans (`` `<no_reply/>` ``), and mid-line prose stay literal.
+ */
+internal fun stripAssistantQuietMarker(body: String, streaming: Boolean = false): String {
+    if (body.isEmpty()) return ""
+    var inFence = false
+    var fenceChar = '\u0000'
+    var fenceLen = 0
+    var nonBlankCount = 0
+    var onlyTrimmed = ""
+    var onlyInFence = false
+    var lastKeptEnd: Int? = null
+    var trailingQuietCount = 0
+
+    var pos = 0
+    while (pos <= body.length) {
+        val lineStart = pos
+        val nl = body.indexOf('\n', pos)
+        val rawEnd = if (nl >= 0) nl else body.length
+        val lineEnd = if (rawEnd > lineStart && body[rawEnd - 1] == '\r') rawEnd - 1 else rawEnd
+        val line = body.substring(lineStart, lineEnd)
+
+        var lineInFence = inFence
+        if (!inFence) {
+            parseFenceOpening(line)?.let { (ch, count) ->
+                inFence = true
+                fenceChar = ch
+                fenceLen = count
+                lineInFence = true
+            }
+        } else if (isFenceClosing(line, fenceChar, fenceLen)) {
+            inFence = false
+            lineInFence = true
+        }
+
+        val trimmed = line.trim { it == ' ' || it == '\t' }
+        if (trimmed.isNotEmpty()) {
+            nonBlankCount++
+            if (nonBlankCount == 1) {
+                onlyTrimmed = trimmed
+                onlyInFence = lineInFence
+            }
+            val isTrailingQuiet = !lineInFence && (isExplicitQuietTag(trimmed) ||
+                (streaming && isStreamingQuietTagPrefix(trimmed, 2)))
+            if (isTrailingQuiet) {
+                trailingQuietCount++
+            } else {
+                lastKeptEnd = lineEnd
+                trailingQuietCount = 0
+            }
+        }
+        if (nl >= 0) pos = nl + 1 else break
+    }
+
+    if (nonBlankCount == 0) return body
+    if (nonBlankCount == 1 && !onlyInFence) {
+        if (isStandaloneQuietSentinel(onlyTrimmed) || (streaming && isStreamingQuietTagPrefix(onlyTrimmed, 1))) {
+            return ""
+        }
+        return body
+    }
+    if (trailingQuietCount == 0) return body
+    val keptEnd = lastKeptEnd ?: return ""
+    return body.substring(0, keptEnd)
+}
+
+internal fun isSuppressedQuietAssistant(body: String, streaming: Boolean = false): Boolean =
+    body.trim().isNotEmpty() && stripAssistantQuietMarker(body, streaming).isEmpty()
 
 internal const val CHILD_FALLBACK_TITLE = "Linked chat"
 
@@ -212,8 +420,8 @@ internal sealed interface MessageAuthor {
     data class Human(override val steered: Boolean = false) : MessageAuthor
     /** A companion: its avatar and name. */
     data class Companion(val name: String, val avatar: AvatarSpec?, override val steered: Boolean) : MessageAuthor
-    /** Another agent ("Agent · steered" for a fenced steer with no known sender). */
-    data class Agent(override val steered: Boolean) : MessageAuthor
+    /** Another agent ("Agent", "Agent · Title", or "Agent · steered"). */
+    data class Agent(override val steered: Boolean, val label: String = "Agent") : MessageAuthor
     /** The chat's own assistant. */
     data object Assistant : MessageAuthor { override val steered = false }
 }
@@ -222,7 +430,8 @@ internal sealed interface MessageAuthor {
  * R6 attribution: a body fenced in `<verde_parent_message …>` always comes from an agent (its
  * companion `sender`, else a companion whose thread is `from_thread`, else "Agent · steered");
  * only an unfenced steer (message id with `:steer:`) reads as "You · steered". A user row with a
- * companion sender is that companion; other user rows are "You".
+ * companion sender is that companion; a user row stored by the daemon with author "Agent" or
+ * "Agent · …" reads as an agent; other user rows are "You".
  */
 internal fun messageAuthor(row: ChatRow, companionById: (String) -> CompanionEntry?, companionByThread: (String) -> CompanionEntry?): MessageAuthor {
     val sender = row.sender?.takeIf { it.kind == "companion" }
@@ -235,7 +444,13 @@ internal fun messageAuthor(row: ChatRow, companionById: (String) -> CompanionEnt
             ?: steerFromThread(row.body)?.let(companionByThread)?.let { MessageAuthor.Companion(it.displayName, it.avatar, true) }
             ?: MessageAuthor.Agent(true)
     }
-    if (row.role == "user") return companion(false) ?: MessageAuthor.Human(steered = row.message_id?.contains(":steer:") == true)
+    if (row.role == "user") {
+        companion(false)?.let { return it }
+        if (row.author == "Agent" || row.author.startsWith("Agent \u00b7 ")) {
+            return MessageAuthor.Agent(steered = row.message_id?.contains(":steer:") == true, label = row.author)
+        }
+        return MessageAuthor.Human(steered = row.message_id?.contains(":steer:") == true)
+    }
     return companion(false) ?: MessageAuthor.Assistant
 }
 
@@ -244,7 +459,7 @@ internal fun authorLabel(author: MessageAuthor, assistant: String): String {
     val base = when (author) {
         is MessageAuthor.Human -> "You"
         is MessageAuthor.Companion -> author.name
-        is MessageAuthor.Agent -> "Agent"
+        is MessageAuthor.Agent -> author.label
         MessageAuthor.Assistant -> assistant
     }
     return if (author.steered) "$base \u00b7 steered" else base

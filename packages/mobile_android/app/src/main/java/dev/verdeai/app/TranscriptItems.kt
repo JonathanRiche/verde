@@ -240,6 +240,19 @@ internal fun transcriptItems(view: ChatThreadView): List<TranscriptItem> {
             out.add(TranscriptItem.ChildNotice(row, it))
             return@forEachIndexed
         }
+        if (row.role == "assistant") {
+            val streaming = row.delivery == "streaming"
+            val cleaned = stripAssistantQuietMarker(row.body, streaming = streaming)
+            if (cleaned.isEmpty() && row.body.trim().isNotEmpty()) {
+                flush()
+                return@forEachIndexed
+            }
+            if (cleaned != row.body) {
+                flush()
+                out.add(TranscriptItem.Message(row.copy(body = cleaned)))
+                return@forEachIndexed
+            }
+        }
         if (isCommandRow(row) && !isDiffRow(row)) {
             val subagent = isSubagentRow(row)
             if (run.isNotEmpty() && subagent != runSubagent) flush()
