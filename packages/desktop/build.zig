@@ -459,7 +459,7 @@ pub fn build(b: *std.Build) void {
 
     // Run through the installed public launcher so sibling discovery exercises
     // the same layout used by desktop entries and packaged applications.
-    const run_cmd = b.addSystemCommand(&.{});
+    const run_cmd = std.Build.Step.Run.create(b, "run verde");
     run_cmd.addFileArg(.{ .relative = .{
         .base = .install_bin,
         .sub_path = if (target.result.os.tag == .windows) "verde.exe" else "verde",

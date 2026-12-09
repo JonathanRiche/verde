@@ -1058,13 +1058,14 @@ fn checkHealth(allocator: std.mem.Allocator, base_url: []const u8, username: ?[]
 fn probeHealthBounded(allocator: std.mem.Allocator, base_url: []const u8, username: ?[]const u8, password: ?[]const u8) !bool {
     const uri = try std.Uri.parse(base_url);
     var host_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
-    const host = try std.Io.net.HostName.fromUri(uri, &host_buffer);
+    // Raw host like 0.16 Uri.getHost: HostName.fromUri rejects IP literals.
+    const host = (uri.host orelse return error.UriMissingHost).toRaw(&host_buffer) catch return error.NameTooLong;
     const port: u16 = uri.port orelse 80;
 
     // The service registers a literal loopback address; a hostname needing
     // DNS is never expected, so report unhealthy rather than fall back to an
     // unbounded fetch.
-    const address = try std.Io.net.IpAddress.parse(host.bytes, port);
+    const address = try std.Io.net.IpAddress.parse(host, port);
 
     var threaded: std.Io.Threaded = .init(std.heap.page_allocator, .{});
     defer threaded.deinit();
@@ -1082,13 +1083,13 @@ fn probeHealthBounded(allocator: std.mem.Allocator, base_url: []const u8, userna
         try std.fmt.allocPrint(
             allocator,
             "GET /api/info HTTP/1.1\r\nHost: {s}:{d}\r\n{s}: {s}\r\nConnection: close\r\n\r\n",
-            .{ host.bytes, port, header.name, header.value },
+            .{ host, port, header.name, header.value },
         )
     else
         try std.fmt.allocPrint(
             allocator,
             "GET /api/info HTTP/1.1\r\nHost: {s}:{d}\r\nConnection: close\r\n\r\n",
-            .{ host.bytes, port },
+            .{ host, port },
         );
     defer allocator.free(request);
 

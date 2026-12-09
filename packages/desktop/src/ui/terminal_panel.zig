@@ -238,6 +238,8 @@ const TerminalImageTexture = struct {
     terminal_id: usize = 0,
     image_id: u32 = 0,
     texture_id: u32 = 0,
+    /// The storage's `dirty` counter when this texture was uploaded.
+    kitty_dirty: u64 = 0,
 };
 
 const TerminalImageTextureCache = struct {
@@ -253,9 +255,12 @@ const TerminalImageTextureCache = struct {
         return null;
     }
 
-    fn invalidateTerminal(self: *TerminalImageTextureCache, state: *app_state.AppState, terminal_id: usize) void {
+    /// Ghostty's image storage exposes a wrapping change counter that
+    /// consumers compare instead of clearing; drop textures uploaded under
+    /// any other value.
+    fn invalidateChanged(self: *TerminalImageTextureCache, state: *app_state.AppState, terminal_id: usize, kitty_dirty: u64) void {
         for (&self.entries) |*entry| {
-            if (!entry.active or entry.terminal_id != terminal_id) continue;
+            if (!entry.active or entry.terminal_id != terminal_id or entry.kitty_dirty == kitty_dirty) continue;
             state.releaseTexture(entry.texture_id);
             entry.* = .{};
         }
@@ -993,9 +998,7 @@ fn renderPane(state: *app_state.AppState, dock: anytype, pane_id: u32, rect: pal
 fn renderViewport(state: *app_state.AppState, pane_id: u32, render_state: *const ghostty_vt.RenderState, terminal_model: ?*ghostty_vt.Terminal, rect: palette.Rect, font_scale: f32, viewport_clip: palette.Rect, scroll_row: usize) void {
     if (render_state.rows == 0 or render_state.cols == 0) return;
     if (terminal_model) |model| {
-        if (model.screens.active.kitty_images.dirty) {
-            image_texture_cache.invalidateTerminal(state, @intFromPtr(model));
-        }
+        image_texture_cache.invalidateChanged(state, @intFromPtr(model), model.screens.active.kitty_images.dirty);
     }
     const dock_id = hit_cache.dock_id;
     const cache = draw_cache.entryFor(dock_id, pane_id);
@@ -1081,8 +1084,7 @@ fn renderViewport(state: *app_state.AppState, pane_id: u32, render_state: *const
         cache.noteRendered(dock_id, pane_id, render_state, rect, font_scale, row_start, visible_rows, selection_dynamic);
     }
     if (terminal_model) |model| {
-        renderTerminalImages(state, model, grid_rect, rect, cell_w, cell_h);
-        model.screens.active.kitty_images.dirty = false;
+        renderTerminalImages(state, render_state, model, grid_rect, rect, cell_w, cell_h);
     }
 }
 
@@ -1263,62 +1265,32 @@ fn translatedPoint(point: palette.draw.Vec2, offset: palette.draw.Vec2) palette.
     return .{ .x = point.x + offset.x, .y = point.y + offset.y };
 }
 
-/// Renders Kitty image placements stored by Ghostty VT into the terminal grid.
-fn renderTerminalImages(state: *app_state.AppState, model: *const ghostty_vt.Terminal, grid_rect: palette.Rect, clip: palette.Rect, cell_w: f32, cell_h: f32) void {
+/// Renders the Kitty image placements Ghostty VT resolved in the last render
+/// state update (fixed, relative and Unicode-placeholder placements alike).
+fn renderTerminalImages(state: *app_state.AppState, render_state: *const ghostty_vt.RenderState, model: *const ghostty_vt.Terminal, grid_rect: palette.Rect, clip: palette.Rect, cell_w: f32, cell_h: f32) void {
     const storage = &model.screens.active.kitty_images;
-    if (storage.images.count() == 0 or storage.placements.count() == 0) return;
+    if (storage.images.count() == 0) return;
     const model_cell_w = model.width_px / @max(model.cols, 1);
     const model_cell_h = model.height_px / @max(model.rows, 1);
     if (model_cell_w == 0 or model_cell_h == 0) return;
     const scale_x = cell_w / @as(f32, @floatFromInt(model_cell_w));
     const scale_y = cell_h / @as(f32, @floatFromInt(model_cell_h));
 
-    renderPinnedTerminalImages(state, model, storage, grid_rect, clip, scale_x, scale_y);
-
-    const top = model.screens.active.pages.getTopLeft(.viewport);
-    const bottom = model.screens.active.pages.getBottomRight(.viewport) orelse return;
-    var iterator = ghostty_vt.kitty.graphics.unicode.placementIterator(top, bottom);
-    while (iterator.next()) |virtual_placement| {
-        var image = storage.imageById(virtual_placement.image_id) orelse continue;
-        const placement = virtual_placement.renderPlacement(storage, &image, model_cell_w, model_cell_h) catch continue;
-        if (placement.dest_width == 0 or placement.dest_height == 0) continue;
-        const viewport = model.screens.active.pages.pointFromPin(.viewport, placement.top_left) orelse continue;
+    var iterator = render_state.imagePlacementIterator();
+    while (iterator.next()) |placement| {
+        switch (placement.protocol) {
+            .kitty => {},
+        }
+        if (placement.width == 0 or placement.height == 0) continue;
+        var image = storage.imageById(placement.image_id) orelse continue;
         const texture_id = ensureTerminalImageTexture(state, model, &image) orelse continue;
         const dest: palette.Rect = .{
-            .x = grid_rect.x + @as(f32, @floatFromInt(viewport.viewport.x)) * cell_w + @as(f32, @floatFromInt(placement.offset_x)) * scale_x,
-            .y = grid_rect.y + @as(f32, @floatFromInt(viewport.viewport.y)) * cell_h + @as(f32, @floatFromInt(placement.offset_y)) * scale_y,
-            .w = @as(f32, @floatFromInt(placement.dest_width)) * scale_x,
-            .h = @as(f32, @floatFromInt(placement.dest_height)) * scale_y,
+            .x = grid_rect.x + @as(f32, @floatFromInt(placement.x)) * cell_w + @as(f32, @floatFromInt(placement.offset_x)) * scale_x,
+            .y = grid_rect.y + @as(f32, @floatFromInt(placement.y)) * cell_h + @as(f32, @floatFromInt(placement.offset_y)) * scale_y,
+            .w = @as(f32, @floatFromInt(placement.width)) * scale_x,
+            .h = @as(f32, @floatFromInt(placement.height)) * scale_y,
         };
         queueTerminalImage(state, dest, texture_id, terminalImageUv(&image, placement.source_x, placement.source_y, placement.source_width, placement.source_height), clip);
-    }
-}
-
-/// Renders non-virtual Kitty placements anchored directly to terminal pins.
-fn renderPinnedTerminalImages(state: *app_state.AppState, model: *const ghostty_vt.Terminal, storage: *const ghostty_vt.kitty.graphics.ImageStorage, grid_rect: palette.Rect, clip: palette.Rect, scale_x: f32, scale_y: f32) void {
-    var iterator = storage.placements.iterator();
-    while (iterator.next()) |entry| {
-        const placement = entry.value_ptr;
-        const pin = switch (placement.location) {
-            .pin => |value| value,
-            .virtual => continue,
-        };
-        var image = storage.imageById(entry.key_ptr.image_id) orelse continue;
-        const viewport = model.screens.active.pages.pointFromPin(.viewport, pin.*) orelse continue;
-        const size = placement.pixelSize(image, model);
-        if (size.width == 0 or size.height == 0) continue;
-        const texture_id = ensureTerminalImageTexture(state, model, &image) orelse continue;
-        const source_x = @min(placement.source_x, image.width);
-        const source_y = @min(placement.source_y, image.height);
-        const source_width = @min(if (placement.source_width > 0) placement.source_width else image.width, image.width - source_x);
-        const source_height = @min(if (placement.source_height > 0) placement.source_height else image.height, image.height - source_y);
-        const dest: palette.Rect = .{
-            .x = grid_rect.x + @as(f32, @floatFromInt(viewport.viewport.x)) * (scale_x * @as(f32, @floatFromInt(model.width_px / @max(model.cols, 1)))) + @as(f32, @floatFromInt(placement.x_offset)) * scale_x,
-            .y = grid_rect.y + @as(f32, @floatFromInt(viewport.viewport.y)) * (scale_y * @as(f32, @floatFromInt(model.height_px / @max(model.rows, 1)))) + @as(f32, @floatFromInt(placement.y_offset)) * scale_y,
-            .w = @as(f32, @floatFromInt(size.width)) * scale_x,
-            .h = @as(f32, @floatFromInt(size.height)) * scale_y,
-        };
-        queueTerminalImage(state, dest, texture_id, terminalImageUv(&image, source_x, source_y, source_width, source_height), clip);
     }
 }
 
@@ -1347,6 +1319,7 @@ fn ensureTerminalImageTexture(state: *app_state.AppState, model: *const ghostty_
         .terminal_id = terminal_id,
         .image_id = image.id,
         .texture_id = texture.texture_id,
+        .kitty_dirty = model.screens.active.kitty_images.dirty,
     });
     return texture.texture_id;
 }
@@ -2313,12 +2286,12 @@ fn cellWidthCells(cell: ghostty_vt.Cell) u2 {
 
 fn styleForCell(cell: ghostty_vt.Cell, styles: []const ghostty_vt.Style, index: usize) ghostty_vt.Style {
     return switch (cell.content_tag) {
-        .bg_color_palette => .{ .bg_color = .{ .palette = cell.content.color_palette.data } },
-        .bg_color_rgb => .{ .bg_color = .{ .rgb = .{
+        .bg_color_palette => .{ .bg_color = .palette(cell.content.color_palette.data) },
+        .bg_color_rgb => .{ .bg_color = .rgb(.{
             .r = cell.content.color_rgb.r,
             .g = cell.content.color_rgb.g,
             .b = cell.content.color_rgb.b,
-        } } },
+        }) },
         else => if (cell.hasStyling()) styles[index] else .{},
     };
 }

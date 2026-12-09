@@ -20797,6 +20797,11 @@ test "browser origin comparison preserves same-site runtime only" {
     try std.testing.expect(!browserUrlsHaveSameOrigin("http://example.com/", "https://example.com/"));
     try std.testing.expect(!browserUrlsHaveSameOrigin("https://example.com/", "https://example.org/"));
     try std.testing.expect(!browserUrlsHaveSameOrigin("https://example.com:8443/", "https://example.com/"));
+    // IP literals and non-DNS host names are valid origins (Zig 0.17's
+    // HostName.fromUri would reject both).
+    try std.testing.expect(browserUrlsHaveSameOrigin("http://[::1]:3000/a", "http://[::1]:3000/b"));
+    try std.testing.expect(!browserUrlsHaveSameOrigin("http://[::1]:3000/a", "http://[::2]:3000/a"));
+    try std.testing.expect(browserUrlsHaveSameOrigin("http://my_app:3000/a", "http://my_app:3000/b"));
 }
 
 test "projection-only chat updates do not schedule persistence" {

@@ -4476,7 +4476,7 @@ const UnixSession = struct {
     }
 
     fn streamWritePty(handler: *TerminalHandler, data: []const u8) void {
-        const session: *UnixSession = @fieldParentPtr("terminal", handler.terminal);
+        const session: *UnixSession = @alignCast(@fieldParentPtr("terminal", handler.terminal));
         if (session.suppress_pty_responses) return;
         _ = session.writeRawInput(data) catch |err| {
             log.warn("failed to write terminal response to PTY: {s}", .{@errorName(err)});
@@ -4505,7 +4505,7 @@ const UnixSession = struct {
     }
 
     fn streamSize(handler: *TerminalHandler) ?ghostty_vt.size_report.Size {
-        const session: *UnixSession = @fieldParentPtr("terminal", handler.terminal);
+        const session: *UnixSession = @alignCast(@fieldParentPtr("terminal", handler.terminal));
         return .{
             .rows = session.rows,
             .columns = session.cols,
@@ -4547,7 +4547,9 @@ const UnixSession = struct {
         terminal.colors.background = ghostty_vt.color.DynamicRGB.init(terminal_theme.background);
         terminal.colors.foreground = ghostty_vt.color.DynamicRGB.init(terminal_theme.foreground);
         terminal.colors.cursor = ghostty_vt.color.DynamicRGB.init(terminal_theme.cursor);
-        terminal.colors.palette.changeDefault(terminal_theme.palette);
+        terminal.colors.palette.changeDefault(allocator, terminal_theme.palette) catch |err| {
+            log.warn("failed to apply terminal palette: {s}", .{@errorName(err)});
+        };
     }
 
     fn defaultTerminalTheme() TerminalTheme {

@@ -512,8 +512,9 @@ pub fn spkiSha256(
         return error.InvalidTailscaleIntent;
     }
     var hostname_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
-    const hostname = try std.Io.net.HostName.fromUri(uri, &hostname_buffer);
-    if (hostname.bytes.len == 0 or std.mem.indexOfAny(u8, hostname.bytes, "/?#@:") != null) return error.InvalidTailscaleIntent;
+    // Raw host like 0.16 Uri.getHost; the checks below define what is accepted.
+    const hostname = (uri.host orelse return error.UriMissingHost).toRaw(&hostname_buffer) catch return error.NameTooLong;
+    if (hostname.len == 0 or std.mem.indexOfAny(u8, hostname, "/?#@:") != null) return error.InvalidTailscaleIntent;
     var random: [8]u8 = undefined;
     try io.randomSecure(&random);
     const suffix = std.fmt.bytesToHex(random, .lower);
@@ -524,7 +525,7 @@ pub fn spkiSha256(
     defer allocator.free(key_path);
     defer std.Io.Dir.cwd().deleteFile(io, key_path) catch {};
     var result = try runner.run(allocator, &.{
-        "tailscale", "cert", "--cert-file", cert_path, "--key-file", key_path, hostname.bytes,
+        "tailscale", "cert", "--cert-file", cert_path, "--key-file", key_path, hostname,
     });
     defer result.deinit(allocator);
     if (result.code != 0) return error.TailscaleCertificateFailed;
@@ -1160,14 +1161,15 @@ fn redactTarget(allocator: std.mem.Allocator, target: []const u8) ![]u8 {
         }
     }
     var host_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
-    const host = std.Io.net.HostName.fromUri(uri, &host_buffer) catch return allocator.dupe(u8, "configured");
-    if (host.bytes.len == 0 or std.mem.indexOfAny(u8, host.bytes, "\r\n/?#@") != null) {
+    // Raw host like 0.16 Uri.getHost: HostName.fromUri rejects IP literals.
+    const host = (uri.host orelse return allocator.dupe(u8, "configured")).toRaw(&host_buffer) catch return allocator.dupe(u8, "configured");
+    if (host.len == 0 or std.mem.indexOfAny(u8, host, "\r\n/?#@") != null) {
         return allocator.dupe(u8, "configured");
     }
-    const display_host = if (std.mem.indexOfScalar(u8, host.bytes, ':') != null)
-        try std.fmt.allocPrint(allocator, "[{s}]", .{host.bytes})
+    const display_host = if (std.mem.indexOfScalar(u8, host, ':') != null)
+        try std.fmt.allocPrint(allocator, "[{s}]", .{host})
     else
-        try allocator.dupe(u8, host.bytes);
+        try allocator.dupe(u8, host);
     defer allocator.free(display_host);
     return if (uri.port) |port|
         std.fmt.allocPrint(allocator, "{s}://{s}:{d}", .{ uri.scheme, display_host, port })

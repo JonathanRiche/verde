@@ -222,7 +222,7 @@ fn addIosSteps(b: *std.Build, optimize: std.builtin.OptimizeMode, options: *std.
     package.addFileArg(b.path("scripts/build-ios-xcframework.sh"));
     package.addArg(b.graph.zig_exe);
     package.addArg(@tagName(optimize));
-    package.addDirectoryArg2(.{ .relative = .{ .base = .install_prefix } }, .{ .make_absolute = true });
+    package.addDirectoryArg2(.{ .relative = .{ .base = .deployed_prefix } }, .{ .make_absolute = true });
     package.setCwd(b.path("."));
     package_step.dependOn(&package.step);
 

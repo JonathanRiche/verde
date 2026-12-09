@@ -856,11 +856,11 @@ pub const Client = struct {
             return err;
         };
         var host_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
-        const host_name = std.Io.net.HostName.fromUri(uri, &host_buffer) catch |err| {
+        // Raw host like 0.16 Uri.getHost: HostName.fromUri rejects IP literals.
+        const host = rawUriHost(uri, &host_buffer) catch |err| {
             runtime_log.diagnostic("codex.connectWebSocket getHost failed: {s}", .{@errorName(err)});
             return err;
         };
-        const host = host_name.bytes;
 
         if (!std.ascii.eqlIgnoreCase(uri.scheme, "ws")) {
             return error.UnsupportedWebSocketScheme;
@@ -999,7 +999,7 @@ pub const Client = struct {
         if (!ownedChildRunning(url, caller_holds_lock)) return null;
         const uri = try std.Uri.parse(url);
         var host_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
-        const host = (try std.Io.net.HostName.fromUri(uri, &host_buffer)).bytes;
+        const host = try rawUriHost(uri, &host_buffer);
         const port = uri.port orelse return error.MissingWebSocketPort;
         const stream = (if (attempts <= 1)
             try self.tryConnectWebSocket(uri, host, port)
@@ -5738,4 +5738,11 @@ test "codex extracts input token counts from tokenUsage and turn completion noti
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{});
     defer parsed.deinit();
     try std.testing.expectEqual(@as(?i64, 48200), extractNotificationInputTokens(parsed.value));
+}
+
+/// The URI's raw host (IP literals and underscores allowed, as with Zig 0.16
+/// `Uri.getHost`); `std.Io.net.HostName.fromUri` accepts only RFC 1123 names.
+fn rawUriHost(uri: std.Uri, buffer: *[std.Io.net.HostName.max_len]u8) error{ UriMissingHost, NameTooLong }![]const u8 {
+    const component = uri.host orelse return error.UriMissingHost;
+    return component.toRaw(buffer) catch error.NameTooLong;
 }
