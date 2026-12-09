@@ -66,6 +66,16 @@ pub fn build(b: *std.Build) void {
     const dev_build_step = b.step("dev-build", "Build only the private desktop GUI executable");
     dev_build_step.dependOn(&dev_build_cmd.step);
 
+    const cli_build_cmd = addDesktopCommand(b, optimize, .{
+        .subcommand = "cli-build",
+        .forward_runtime_args = false,
+        .target = target,
+        .version = version,
+        .browser_backend = browser_backend,
+    });
+    const cli_build_step = b.step("cli-build", "Build and install only the public launcher/CLI");
+    cli_build_step.dependOn(&cli_build_cmd.step);
+
     const daemon_cmd = addDaemonCommand(b, optimize, "daemon", target, cpu, version, .{ .build_fff = build_fff, .fff_cargo_target = fff_cargo_target, .fff_lib_dir = fff_lib_dir, .fff_import_lib = fff_import_lib, .fff_runtime_lib = fff_runtime_lib });
     const daemon_step = b.step("daemon", "Build and install the GUI-free Verde daemon");
     daemon_step.dependOn(&daemon_cmd.step);

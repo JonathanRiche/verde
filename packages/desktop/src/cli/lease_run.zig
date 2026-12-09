@@ -293,6 +293,23 @@ pub const Record = struct {
         return false;
     }
 
+    fn sameResourceSet(self: Record, other: Record) bool {
+        if (!std.mem.eql(u8, self.workspace_id, other.workspace_id)) return false;
+        for (self.resources) |left| {
+            const found = for (other.resources) |right| {
+                if (std.mem.eql(u8, left, right)) break true;
+            } else false;
+            if (!found) return false;
+        }
+        for (other.resources) |right| {
+            const found = for (self.resources) |left| {
+                if (std.mem.eql(u8, left, right)) break true;
+            } else false;
+            if (!found) return false;
+        }
+        return true;
+    }
+
     /// Queued before `other` (ties broken by run id).
     fn ahead(self: Record, other: Record) bool {
         if (self.queued_ms != other.queued_ms) return self.queued_ms < other.queued_ms;
@@ -320,6 +337,8 @@ pub const Decision = union(enum) {
     join: usize,
     /// An identical run already succeeded on this exact checkout.
     reuse: usize,
+    /// Oldest live waiter ahead of us for the same resource set.
+    queued_behind: usize,
     /// Nothing to reuse or wait for locally: try to take the lease.
     acquire,
 };
@@ -340,8 +359,17 @@ pub fn decide(me: Record, others: []const Record, now_ms: i64, reuse: bool, stal
         }
         if (latestReusable(me, others, now_ms)) |index| return .{ .reuse = index };
     }
-    // No local queue: a waiter holds nothing, and lining up behind one that
-    // is itself blocked is how waits turned into hour-long cycles.
+    // Only live wrappers participate, never the app's process classifications.
+    // Equal sets queue locally; partial overlaps go to the daemon, which can
+    // tell whether a multi-resource waiter is eligible. Every local waiting
+    // edge points to an earlier arrival and cannot form a cycle.
+    var first: ?usize = null;
+    for (others, 0..) |other, index| {
+        if (other.state != .waiting or !recordLive(other, now_ms)) continue;
+        if (!other.sameResourceSet(me) or !other.ahead(me)) continue;
+        if (first == null or other.ahead(others[first.?])) first = index;
+    }
+    if (first) |index| return .{ .queued_behind = index };
     return .acquire;
 }
 
@@ -452,7 +480,7 @@ const Live = struct {
         return std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{ .allocate = .alloc_always }) catch null;
     }
 
-    fn release(self: *Live, arena: std.mem.Allocator, workspace_id: []const u8, owner: []const u8, lease_id: []const u8) void {
+    fn release(self: *Live, arena: std.mem.Allocator, workspace_id: []const u8, owner: []const u8, lease_id: ?[]const u8) void {
         _ = self.daemonCall(arena, "lease.release", .{
             .workspace = .{ .workspace_id = workspace_id },
             .owner = owner,
@@ -666,6 +694,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, out: output.Output, rest: [
         try out.stderr("verde lease: `{s}` needs no shared resource (pass --resource to lease one); running it directly.\n", .{command});
         return runUnleased(io, options.argv);
     }
+    // A canceled/failed waiter must relinquish its daemon queue position as
+    // well as its local record. This owner is unique to this wrapper.
+    defer live.release(arena, workspace_id, owner, null);
 
     var me: Record = .{
         .run_id = run_id,
@@ -737,6 +768,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, out: output.Output, rest: [
                 return 0;
             },
             .acquire => {},
+            .queued_behind => |index| {
+                try reporter.busy(try std.fmt.allocPrint(tick, "earlier queued `{s}` ({s})", .{ others[index].command, others[index].owner }));
+                platform_runtime.sleepMillis(WAIT_TICK_MS);
+                continue;
+            },
         }
 
         const lease_id = switch (try acquire(tick, &live, workspace_id, owner, command, resources, now_ms)) {
@@ -905,6 +941,13 @@ fn runLeased(
     me.heartbeat_ms = me.finished_ms;
     me.exit_code = exit_code;
     runs.write(allocator, io, me.*) catch {};
+
+    try out.stderr("verde lease: exit {d}; queue_ms={d} execution_ms={d} total_ms={d}.\n", .{
+        exit_code,
+        me.started_ms - me.queued_ms,
+        me.finished_ms - me.started_ms,
+        me.finished_ms - me.queued_ms,
+    });
 
     if (me.changed_during_run) {
         try out.stderr("verde lease: {d} file(s) changed while `{s}` ran (yours or another agent's), so this result may not include them:\n", .{ changed.len, me.command });
@@ -1087,4 +1130,50 @@ test "lease run follows an identical run only when sources are unchanged" {
     running.finished_ms = 9_000;
     me.inputs = clean;
     try std.testing.expectEqual(Decision{ .reuse = 0 }, decide(me, &.{running}, 10_000, true, &stale));
+}
+
+test "lease run serves oldest live shared-resource waiter without starving or cycling" {
+    const now: i64 = 40_000;
+    const oldest: Record = .{
+        .run_id = "a",
+        .pid = platform_runtime.processId(),
+        .workspace_id = "ws",
+        .command = "core tests",
+        .resources = &.{"build"},
+        .queued_ms = 1,
+        .heartbeat_ms = now,
+    };
+    var middle = oldest;
+    middle.run_id = "b";
+    middle.command = "desktop build";
+    middle.queued_ms = 2;
+    var newest = middle;
+    newest.run_id = "c";
+    newest.queued_ms = 3;
+    var stale: ?usize = null;
+    // Directory enumeration order must not decide who runs next. Disabling
+    // result reuse must not disable fairness either.
+    try std.testing.expectEqual(Decision{ .queued_behind = 1 }, decide(newest, &.{ middle, oldest }, now, false, &stale));
+    try std.testing.expectEqual(Decision{ .queued_behind = 0 }, decide(middle, &.{oldest}, now, true, &stale));
+    try std.testing.expectEqual(Decision.acquire, decide(oldest, &.{ middle, newest }, now, true, &stale));
+    var finished = oldest;
+    finished.state = .done;
+    try std.testing.expectEqual(Decision.acquire, decide(middle, &.{ finished, newest }, now, true, &stale));
+    // Dead/stale wrappers and unrelated resources/workspaces cannot block us.
+    var unrelated = oldest;
+    unrelated.resources = &.{"deps"};
+    var multi = oldest;
+    multi.resources = &.{ "build", "deps" };
+    var elsewhere = oldest;
+    elsewhere.workspace_id = "elsewhere";
+    var expired = oldest;
+    expired.heartbeat_ms = 1;
+    var dead = oldest;
+    dead.pid = 0;
+    try std.testing.expectEqual(Decision.acquire, decide(newest, &.{ unrelated, elsewhere, expired, dead }, now, false, &stale));
+    try std.testing.expectEqual(Decision.acquire, decide(newest, &.{multi}, now, false, &stale));
+    // Equal timestamps still establish a strict order.
+    newest.queued_ms = oldest.queued_ms;
+    try std.testing.expectEqual(Decision{ .queued_behind = 0 }, decide(newest, &.{oldest}, now, false, &stale));
+    try std.testing.expectEqual(Decision.acquire, decide(oldest, &.{newest}, now, false, &stale));
 }

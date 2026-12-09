@@ -147,6 +147,7 @@ pub const appendOwnedString = process_registry.appendOwnedString;
 
 pub fn pruneExpiredLeases(project: *Project, allocator: std.mem.Allocator, now_ms: i64) void {
     _ = process_registry.pruneExpiredLeaseList(&project.workspace_leases, allocator, now_ms);
+    _ = process_registry.pruneExpiredLeaseList(&project.workspace_lease_waiters, allocator, now_ms);
 }
 
 pub fn acquireLease(
@@ -161,6 +162,16 @@ pub fn acquireLease(
 ) !*WorkspaceLease {
     if (owner.len == 0) return error.LeaseOwnerRequired;
     if (resources.len == 0) return error.LeaseResourcesRequired;
+    pruneExpiredLeases(project, allocator, now_ms);
+    try process_registry.admitLeaseAcquire(allocator, &project.workspace_leases, &project.workspace_lease_waiters, &project.next_workspace_lease_id, .{
+        .workspace_id = project.id,
+        .owner = owner,
+        .command = command,
+        .resources = resources,
+        .force = force,
+        .now_ms = now_ms,
+        .namespace = "desktop",
+    });
     const lease_index = try process_registry.acquireLeaseInList(
         &project.workspace_leases,
         allocator,
@@ -174,19 +185,26 @@ pub fn acquireLease(
         "",
         &project.next_workspace_lease_id,
     );
+    process_registry.finishLeaseAcquire(allocator, &project.workspace_lease_waiters, owner, resources);
     return &project.workspace_leases.items[lease_index];
 }
 
 pub fn releaseLease(project: *Project, allocator: std.mem.Allocator, owner: []const u8, lease_id: ?[]const u8, now_ms: i64) usize {
     if (owner.len == 0) return 0;
-    _ = process_registry.pruneExpiredLeaseList(&project.workspace_leases, allocator, now_ms);
-    return process_registry.releaseLeaseList(&project.workspace_leases, allocator, owner, lease_id);
+    pruneExpiredLeases(project, allocator, now_ms);
+    const released = process_registry.releaseLeaseList(&project.workspace_leases, allocator, owner, lease_id);
+    const canceled = if (lease_id == null or released == 0)
+        process_registry.releaseLeaseList(&project.workspace_lease_waiters, allocator, owner, lease_id)
+    else
+        0;
+    return released + canceled;
 }
 
 pub fn releaseLeasesForExactOwner(project: *Project, allocator: std.mem.Allocator, owner: []const u8, now_ms: i64) usize {
     if (owner.len == 0) return 0;
-    _ = process_registry.pruneExpiredLeaseList(&project.workspace_leases, allocator, now_ms);
-    return process_registry.releaseLeasesForExactOwnerList(&project.workspace_leases, allocator, owner);
+    pruneExpiredLeases(project, allocator, now_ms);
+    return process_registry.releaseLeasesForExactOwnerList(&project.workspace_leases, allocator, owner) +
+        process_registry.releaseLeasesForExactOwnerList(&project.workspace_lease_waiters, allocator, owner);
 }
 
 pub fn ensureCurrentProjectWorkspace(self: anytype) void {

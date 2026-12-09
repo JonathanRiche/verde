@@ -204,53 +204,10 @@ const FX_PANE_RENAME_METHOD = "pane.rename";
 const FX_AGENT_RENAME_METHOD = "agent.rename";
 const FX_CLEAR_AUTHORITY_METHOD = "pane.clear_agent_authority";
 
-/// Futex-parking mutex with Io-free lock()/unlock() signatures. Zig 0.16 has
-/// no std.Thread.Mutex; the previous `while (!tryLock()) spinLoopHint()` spin
-/// burned a full core for the entire hold time whenever a store request
-/// contended with a multi-second state.snapshot.replace apply. This is the
-/// exact 3-state algorithm of std.Io.Mutex; the ephemeral Threaded instance
-/// is the sanctioned way to reach futexWait/futexWake from an arbitrary
-/// thread (see signalChangesWaiters). Lock ordering is unchanged from the
-/// spin era: lockDaemon → lockTurn and lockDaemon → journal_mutex; store
-/// service mutex → journal_mutex; the journal is a leaf; the store spine is
-/// never taken under lockDaemon.
-const ParkingMutex = struct {
-    state: std.atomic.Value(State) = std.atomic.Value(State).init(.unlocked),
-
-    const State = enum(u32) { unlocked, locked_once, contended };
-
-    fn lock(m: *ParkingMutex) void {
-        const initial_state = m.state.cmpxchgStrong(
-            .unlocked,
-            .locked_once,
-            .acquire,
-            .monotonic,
-        ) orelse {
-            @branchHint(.likely);
-            return;
-        };
-        var threaded = std.Io.Threaded.init_single_threaded;
-        const io = threaded.io();
-        if (initial_state == .contended) {
-            io.futexWaitUncancelable(State, &m.state.raw, .contended);
-        }
-        while (m.state.swap(.contended, .acquire) != .unlocked) {
-            io.futexWaitUncancelable(State, &m.state.raw, .contended);
-        }
-    }
-
-    fn unlock(m: *ParkingMutex) void {
-        switch (m.state.swap(.unlocked, .release)) {
-            .unlocked => unreachable,
-            .locked_once => {},
-            .contended => {
-                @branchHint(.unlikely);
-                var threaded = std.Io.Threaded.init_single_threaded;
-                threaded.io().futexWake(State, &m.state.raw, 1);
-            },
-        }
-    }
-};
+// FIFO admission prevents hot transport/provider workers from repeatedly
+// reacquiring ahead of an older RPC or store request. Lock ordering and the
+// uncancelable contract are unchanged; unrelated critical sections stay separate.
+const ParkingMutex = @import("../platform/fair_mutex.zig").Mutex;
 
 /// Store service spine: SQLite work runs under this mutex, never under lockDaemon.
 const StoreService = struct {
@@ -7101,17 +7058,6 @@ pub const Daemon = struct {
 
         var conflicts: std.ArrayList(process_registry.LeaseConflictInfo) = .empty;
         defer conflicts.deinit(self.allocator);
-        self.registry.checkLeaseConflicts(
-            self.allocator,
-            workspace.id,
-            request.owner,
-            request.resources,
-            nowMs(),
-            &conflicts,
-        ) catch |err| return self.registryErrorResponse(id_value, err);
-        if (!request.force and conflicts.items.len != 0) {
-            return try leaseConflictErrorResponse(self, id_value, workspace, conflicts.items);
-        }
 
         const renewed_in_place = leaseResourcesMatch(workspace.leases.items, request.owner, request.resources);
         const client_id = self.effectiveLeaseClientId(request.client_id, request.owner, nowMs()) catch |err| return self.registryErrorResponse(id_value, err);
@@ -7125,7 +7071,12 @@ pub const Daemon = struct {
             request.force,
             process_registry.clampLeaseTtl(request.ttl_ms),
             nowMs(),
-        ) catch |err| return self.registryErrorResponse(id_value, err);
+        ) catch |err| {
+            if (err != error.LeaseConflict) return self.registryErrorResponse(id_value, err);
+            self.registry.checkLeaseConflicts(self.allocator, workspace.id, request.owner, request.resources, nowMs(), &conflicts) catch |failure|
+                return self.registryErrorResponse(id_value, failure);
+            return leaseConflictErrorResponse(self, id_value, workspace, conflicts.items);
+        };
         defer acquired.deinit(self.allocator);
 
         const lease = acquired.lease;
@@ -10913,6 +10864,12 @@ fn writeLeaseConflict(
         expires_at_ms = lease.expires_at_ms;
         break;
     }
+    for (workspace.lease_waiters.items) |waiter| {
+        if (!std.mem.eql(u8, waiter.id, conflict.lease_id)) continue;
+        created_at_ms = waiter.created_at_ms;
+        expires_at_ms = waiter.expires_at_ms;
+        break;
+    }
     try s.beginObject();
     try s.objectField("kind");
     try s.write("lease");
@@ -10929,7 +10886,7 @@ fn writeLeaseConflict(
     try s.objectField("command");
     try s.write(conflict.command);
     try s.objectField("status");
-    try s.write("leased");
+    try s.write(if (std.mem.startsWith(u8, conflict.lease_id, "waiting:")) "queued" else "leased");
     try s.objectField("cancel_method");
     try s.write("workspace.releaseLease (owner only)");
     try s.objectField("session_id");
@@ -31294,6 +31251,123 @@ test "process.wait is a bounded immediate check" {
         headless.registry.ERR_RESOURCE_NOT_FOUND,
         unknown_parsed.value.object.get("error").?.object.get("code").?.string,
     );
+}
+
+test "lease acquire RPC respects enrolled daemon request order" {
+    const a = std.testing.allocator;
+    var daemon = Daemon.init(a);
+    defer daemon.deinit();
+    _ = try daemon.registry.ensureWorkspace(a, "rpc-admission");
+    const Fixture = struct {
+        daemon: *Daemon,
+        responses: [16]?[]u8 = @splat(null),
+
+        fn run(self: *@This(), index: usize) void {
+            const body = std.fmt.allocPrint(self.daemon.allocator, "{{\"id\":1,\"method\":\"lease.acquire\",\"params\":{{\"workspace\":{{\"workspace_id\":\"rpc-admission\"}},\"owner\":\"caller-{d}\",\"command\":\"test\",\"resources\":[\"build\"]}}}}", .{index}) catch return;
+            defer self.daemon.allocator.free(body);
+            self.responses[index] = handleSessionizerRequestBytes(self.daemon, body) catch null;
+        }
+    };
+    var fixture: Fixture = .{ .daemon = &daemon };
+    defer for (fixture.responses) |response| if (response) |bytes| a.free(bytes);
+    daemon.mutex.lock();
+    var held = true;
+    var workers: [16]?std.Thread = @splat(null);
+    defer {
+        if (held) daemon.mutex.unlock();
+        for (workers) |worker| if (worker) |thread| thread.join();
+    }
+    const first_ticket = daemon.mutex.next_ticket.load(.acquire);
+    const deadline = std.Io.Clock.awake.now(std.testing.io).nanoseconds + 5 * std.time.ns_per_s;
+    for (&workers, 0..) |*worker, index| {
+        worker.* = try std.Thread.spawn(.{}, Fixture.run, .{ &fixture, index });
+        while (daemon.mutex.next_ticket.load(.acquire) < first_ticket + index + 1) {
+            if (std.Io.Clock.awake.now(std.testing.io).nanoseconds >= deadline) return error.Timeout;
+            std.atomic.spinLoopHint();
+        }
+    }
+    daemon.mutex.unlock();
+    held = false;
+    for (&workers) |*worker| {
+        worker.*.?.join();
+        worker.* = null;
+    }
+    for (fixture.responses, 0..) |response, index| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, response orelse return error.MissingResponse, .{});
+        defer parsed.deinit();
+        if (index == 0) {
+            try std.testing.expect(parsed.value.object.get("result") != null);
+        } else {
+            try std.testing.expectEqualStrings(headless.registry.ERR_CONFLICT, parsed.value.object.get("error").?.object.get("code").?.string);
+        }
+    }
+}
+
+test "lease acquire RPC prevents sustained bypass and preserves cancellation and independent resources" {
+    const allocator = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var daemon = Daemon.init(allocator);
+    defer daemon.deinit();
+    _ = try daemon.registry.ensureWorkspace(allocator, "fair-leases");
+    const H = struct {
+        fn request(d: *Daemon, a: std.mem.Allocator, method: []const u8, owner: []const u8, resources: ?[]const []const u8) !std.json.Value {
+            const extra = if (resources) |values| try std.fmt.allocPrint(a, ",\"command\":\"test\",\"resources\":{s}", .{try std.json.Stringify.valueAlloc(a, values, .{})}) else "";
+            const body = try std.fmt.allocPrint(a, "{{\"id\":1,\"method\":\"lease.{s}\",\"params\":{{\"workspace\":{{\"workspace_id\":\"fair-leases\"}},\"owner\":\"{s}\"{s}}}}}", .{ method, owner, extra });
+            const response = try handleSessionizerRequestBytes(d, body);
+            defer d.allocator.free(response);
+            return std.json.parseFromSliceLeaky(std.json.Value, a, response, .{ .allocate = .alloc_always });
+        }
+        fn acquire(d: *Daemon, a: std.mem.Allocator, owner: []const u8, resource: []const u8, succeeds: bool) !std.json.Value {
+            const response = try request(d, a, "acquire", owner, &.{resource});
+            if (succeeds) {
+                try std.testing.expect(response.object.get("result") != null);
+            } else {
+                try std.testing.expectEqualStrings(headless.registry.ERR_CONFLICT, response.object.get("error").?.object.get("code").?.string);
+            }
+            return response;
+        }
+    };
+    _ = try H.acquire(&daemon, arena, "holder", "build", true);
+    _ = try H.acquire(&daemon, arena, "older", "build", false);
+    // A busy build does not serialize unrelated work.
+    _ = try H.acquire(&daemon, arena, "independent", "deps", true);
+    _ = try H.request(&daemon, arena, "release", "holder", null);
+    // Even when the resource is free, a stream of later requests cannot take
+    // the older caller's place. Each rejected newcomer can cancel immediately.
+    for (0..32) |i| {
+        const owner = try std.fmt.allocPrint(arena, "newcomer-{d}", .{i});
+        const response = try H.acquire(&daemon, arena, owner, "build", false);
+        const conflict = response.object.get("error").?.object.get("data").?.object.get("conflicts").?.array.items[0].object;
+        try std.testing.expectEqualStrings("older", conflict.get("owner").?.string);
+        try std.testing.expectEqualStrings("queued", conflict.get("status").?.string);
+        _ = try H.request(&daemon, arena, "release", owner, null);
+    }
+    _ = try H.acquire(&daemon, arena, "older", "build", true);
+    _ = try H.acquire(&daemon, arena, "canceled", "build", false);
+    _ = try H.acquire(&daemon, arena, "survivor", "build", false);
+    // Renewal remains legitimate priority for the holder.
+    _ = try H.acquire(&daemon, arena, "older", "build", true);
+    _ = try H.request(&daemon, arena, "release", "canceled", null);
+    _ = try H.request(&daemon, arena, "release", "older", null);
+    _ = try H.acquire(&daemon, arena, "survivor", "build", true);
+    // Simulate abandonment without sleeping or using persistent daemon state.
+    _ = try H.acquire(&daemon, arena, "abandoned", "build", false);
+    daemon.registry.workspace("fair-leases").?.lease_waiters.items[0].expires_at_ms = nowMs() - 1;
+    _ = try H.request(&daemon, arena, "release", "survivor", null);
+    _ = try H.acquire(&daemon, arena, "after-expiry", "build", true);
+    _ = try H.request(&daemon, arena, "release", "independent", null);
+    const waiting_multi = try H.request(&daemon, arena, "acquire", "multi", &.{ "build", "deps" });
+    try std.testing.expect(waiting_multi.object.get("error") != null);
+    // Multi is blocked on build, so it must not reserve the free deps resource.
+    _ = try H.acquire(&daemon, arena, "opportunistic", "deps", true);
+    _ = try H.request(&daemon, arena, "release", "after-expiry", null);
+    _ = try H.request(&daemon, arena, "release", "opportunistic", null);
+    // Once both resources are available, later arrivals cannot bypass multi.
+    _ = try H.acquire(&daemon, arena, "later-deps", "deps", false);
+    const admitted_multi = try H.request(&daemon, arena, "acquire", "multi", &.{ "deps", "build" });
+    try std.testing.expect(admitted_multi.object.get("result") != null);
 }
 
 test "lease acquire returns conflict data with options" {

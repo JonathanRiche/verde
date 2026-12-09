@@ -26,6 +26,10 @@ pub const NOTIFICATION_SESSION_MAX: usize = 32;
 pub const NOTIFICATION_GLOBAL_MAX: usize = 256;
 pub const NOTIFICATION_TTL_MS: i64 = 15 * std.time.ms_per_min;
 pub const REGISTRY_JOB_QUEUE_MAX: usize = 64;
+/// Retried acquire requests keep their place; abandoned requests cannot pin a
+/// resource indefinitely. Owners may cancel immediately with lease.release.
+pub const LEASE_WAITER_TTL_MS: i64 = 30_000;
+pub const LEASE_WAITER_MAX: usize = 64;
 
 /// Clamp client-provided lease lifetimes before they reach expiry arithmetic.
 pub fn clampLeaseTtl(ttl_ms: i64) i64 {
@@ -552,8 +556,15 @@ pub fn workspaceResourcesOverlap(left: anytype, right: anytype) bool {
     return false;
 }
 
+fn containsResource(resources: anytype, wanted: []const u8) bool {
+    for (resources) |resource| if (std.mem.eql(u8, resource, wanted)) return true;
+    return false;
+}
+
 fn workspaceLeaseResourcesEqual(left: anytype, right: anytype) bool {
-    if (left.len != right.len) return false;
+    for (right) |candidate| {
+        if (!containsResource(left, candidate)) return false;
+    }
     for (left) |resource| {
         var found = false;
         for (right) |candidate| {
@@ -945,6 +956,101 @@ pub const LeaseAcquireResult = struct {
     }
 };
 
+pub const LeaseAdmission = struct {
+    workspace_id: []const u8,
+    client_id: []const u8 = "",
+    owner: []const u8,
+    command: []const u8,
+    resources: []const []const u8,
+    force: bool,
+    now_ms: i64,
+    namespace: []const u8,
+};
+
+// Only eligible older requests reserve resources. An ineligible multi-resource
+// head must not serialize unrelated work on a resource which is currently free.
+fn eligibleLeaseWaiters(leases: anytype, waiters: []const LeaseRecord, owner: []const u8, resources: []const []const u8, indices: *[LEASE_WAITER_MAX]usize) usize {
+    var count: usize = 0;
+    for (waiters, 0..) |waiter, index| {
+        if (std.mem.eql(u8, waiter.owner, owner)) {
+            if (workspaceLeaseResourcesEqual(waiter.resources.items, resources)) break;
+            continue;
+        }
+        const held = for (leases.items) |lease| {
+            if (!std.mem.eql(u8, lease.owner, waiter.owner) and workspaceResourcesOverlap(lease.resources.items, waiter.resources.items)) break true;
+        } else false;
+        if (held) continue;
+        const reserved = for (indices[0..count]) |prior| {
+            if (workspaceResourcesOverlap(waiters[prior].resources.items, waiter.resources.items)) break true;
+        } else false;
+        if (reserved) continue;
+        indices[count] = index;
+        count += 1;
+    }
+    return count;
+}
+
+/// Retains retry order among overlapping requests without holding a resource.
+/// Call under the owning registry/state lock before acquiring the actual lease.
+pub fn admitLeaseAcquire(allocator: std.mem.Allocator, leases: anytype, waiters: *std.ArrayList(LeaseRecord), next_id: *u64, request: LeaseAdmission) !void {
+    const owner = request.owner;
+    const resources = request.resources;
+    const workspace_id = request.workspace_id;
+    const client_id = request.client_id;
+    const command = request.command;
+    const force = request.force;
+    const now_ms = request.now_ms;
+    _ = pruneExpiredLeaseList(waiters, allocator, now_ms);
+    var normalized = try normalizeResources(allocator, resources);
+    defer deinitOwnedStringList(allocator, &normalized);
+    if (normalized.items.len == 0) return error.LeaseResourcesRequired;
+    const renewing = for (leases.*.items) |lease| {
+        if (std.mem.eql(u8, lease.owner, owner) and workspaceLeaseResourcesEqual(lease.resources.items, normalized.items)) break true;
+    } else false;
+    if (!force and !renewing) {
+        var blocked = false;
+        var indices: [LEASE_WAITER_MAX]usize = undefined;
+        const count = eligibleLeaseWaiters(leases, waiters.items, owner, normalized.items, &indices);
+        for (indices[0..count]) |index| {
+            const waiter = waiters.items[index];
+            if (workspaceResourcesOverlap(waiter.resources.items, normalized.items)) blocked = true;
+        }
+        for (leases.*.items) |lease| {
+            if (!std.mem.eql(u8, lease.owner, owner) and workspaceResourcesOverlap(lease.resources.items, normalized.items)) blocked = true;
+        }
+        if (blocked) {
+            for (waiters.*.items) |*waiter| {
+                if (!std.mem.eql(u8, waiter.owner, owner)) continue;
+                if (workspaceLeaseResourcesEqual(waiter.resources.items, normalized.items)) {
+                    waiter.expires_at_ms = now_ms + LEASE_WAITER_TTL_MS;
+                    return error.LeaseConflict;
+                }
+            }
+            if (waiters.*.items.len >= LEASE_WAITER_MAX) return error.LeaseConflict;
+            const waiter_id = try std.fmt.allocPrint(allocator, "waiting:{s}:{d}", .{ request.namespace, next_id.* });
+            next_id.* +%= 1;
+            if (next_id.* == 0) next_id.* = 1;
+            {
+                var waiter = try LeaseRecord.init(allocator, workspace_id, waiter_id, owner, client_id, command, normalized.items, now_ms);
+                errdefer waiter.deinit(allocator);
+                waiter.expires_at_ms = now_ms + LEASE_WAITER_TTL_MS;
+                try waiters.*.append(allocator, waiter);
+            }
+            return error.LeaseConflict;
+        }
+    }
+}
+
+/// Drops only the acquired request; other requests from this owner stay queued.
+pub fn finishLeaseAcquire(allocator: std.mem.Allocator, waiters: *std.ArrayList(LeaseRecord), owner: []const u8, resources: []const []const u8) void {
+    for (waiters.items, 0..) |waiter, index| {
+        if (!std.mem.eql(u8, waiter.owner, owner) or !workspaceLeaseResourcesEqual(waiter.resources.items, resources)) continue;
+        var removed = waiters.orderedRemove(index);
+        removed.deinit(allocator);
+        break;
+    }
+}
+
 pub const WorkspaceRecord = struct {
     id: []u8,
     canonical_path: ?[]u8 = null,
@@ -955,6 +1061,7 @@ pub const WorkspaceRecord = struct {
     external_processes: std.ArrayList(ExternalProcess) = .empty,
     terminal_process_outcomes: std.ArrayList(TerminalProcessOutcome) = .empty,
     leases: std.ArrayList(LeaseRecord) = .empty,
+    lease_waiters: std.ArrayList(LeaseRecord) = .empty,
     notifications: NotificationMailbox = .{},
     retained_turns: std.ArrayList(RetainedTurn) = .empty,
     next_terminal_generation: u64 = 1,
@@ -978,6 +1085,8 @@ pub const WorkspaceRecord = struct {
         self.terminal_process_outcomes.deinit(allocator);
         for (self.leases.items) |*lease| lease.deinit(allocator);
         self.leases.deinit(allocator);
+        for (self.lease_waiters.items) |*waiter| waiter.deinit(allocator);
+        self.lease_waiters.deinit(allocator);
         self.notifications.deinit(allocator);
         for (self.retained_turns.items) |*turn| turn.deinit(allocator);
         self.retained_turns.deinit(allocator);
@@ -1522,8 +1631,9 @@ pub const ProcessRegistry = struct {
 
     pub fn pruneExpiredLeases(self: *ProcessRegistry, allocator: std.mem.Allocator, workspace_id: []const u8, now_ms: i64) usize {
         const workspace_record = self.workspace(workspace_id) orelse return 0;
+        const waiters_removed = pruneExpiredLeaseList(&workspace_record.lease_waiters, allocator, now_ms);
         const removed = pruneExpiredLeaseList(&workspace_record.leases, allocator, now_ms);
-        if (removed != 0) self.bumpRevision(.{ .topic = .lease, .resource_id = workspace_id, .workspace_id = workspace_id });
+        if (removed != 0 or waiters_removed != 0) self.bumpRevision(.{ .topic = .lease, .resource_id = workspace_id, .workspace_id = workspace_id });
         return removed;
     }
 
@@ -1547,6 +1657,24 @@ pub const ProcessRegistry = struct {
         if (resources.len == 0) return error.LeaseResourcesRequired;
         const workspace_record = try self.ensureWorkspace(allocator, workspace_id);
         _ = self.pruneExpiredLeases(allocator, workspace_id, now_ms);
+
+        const waiter_count = workspace_record.lease_waiters.items.len;
+        admitLeaseAcquire(allocator, &workspace_record.leases, &workspace_record.lease_waiters, &self.next_lease_counter, .{
+            .workspace_id = workspace_id,
+            .client_id = client_id,
+            .owner = owner,
+            .command = command,
+            .resources = resources,
+            .force = force,
+            .now_ms = now_ms,
+            .namespace = self.instance_nonce,
+        }) catch |err| {
+            // A new reservation changes availability even though acquire
+            // returns conflict. Heartbeat retries do not churn the journal.
+            if (workspace_record.lease_waiters.items.len != waiter_count)
+                self.bumpRevision(.{ .topic = .lease, .resource_id = workspace_id, .workspace_id = workspace_id });
+            return err;
+        };
 
         var result: LeaseAcquireResult = .{ .lease = undefined };
         errdefer result.deinit(allocator);
@@ -1578,6 +1706,7 @@ pub const ProcessRegistry = struct {
             }
         }
         result.lease = &workspace_record.leases.items[lease_index];
+        finishLeaseAcquire(allocator, &workspace_record.lease_waiters, owner, resources);
         self.bumpRevision(.{ .topic = .lease, .resource_id = result.lease.id, .workspace_id = workspace_id });
         return result;
     }
@@ -1634,6 +1763,19 @@ pub const ProcessRegistry = struct {
                 .resources = existing.resources.items,
             });
         }
+        var indices: [LEASE_WAITER_MAX]usize = undefined;
+        const count = eligibleLeaseWaiters(&workspace_record.leases, workspace_record.lease_waiters.items, owner, normalized.items, &indices);
+        for (indices[0..count]) |index| {
+            const waiter = workspace_record.lease_waiters.items[index];
+            if (!workspaceResourcesOverlap(waiter.resources.items, normalized.items)) continue;
+            try conflicts.append(allocator, .{
+                .owner = waiter.owner,
+                .client_id = waiter.client_id,
+                .lease_id = waiter.id,
+                .command = waiter.command,
+                .resources = waiter.resources.items,
+            });
+        }
     }
 
     pub fn releaseLease(
@@ -1648,12 +1790,16 @@ pub const ProcessRegistry = struct {
         const workspace_record = self.workspace(workspace_id) orelse return 0;
         _ = self.pruneExpiredLeases(allocator, workspace_id, now_ms);
         const released = releaseLeaseList(&workspace_record.leases, allocator, owner, lease_id);
-        if (released != 0) self.bumpRevision(.{
+        const canceled = if (lease_id == null or released == 0)
+            releaseLeaseList(&workspace_record.lease_waiters, allocator, owner, lease_id)
+        else
+            0;
+        if (released + canceled != 0) self.bumpRevision(.{
             .topic = .lease,
             .resource_id = lease_id orelse workspace_id,
             .workspace_id = workspace_id,
         });
-        return released;
+        return released + canceled;
     }
 
     pub fn activeLeaseCount(self: *ProcessRegistry, allocator: std.mem.Allocator, workspace_id: []const u8, now_ms: i64) usize {
@@ -1669,6 +1815,16 @@ pub const ProcessRegistry = struct {
         var released: usize = 0;
         for (self.workspaces.items) |*workspace_record| {
             _ = self.pruneExpiredLeases(allocator, workspace_record.id, now_ms);
+            var waiting_index: usize = 0;
+            while (waiting_index < workspace_record.lease_waiters.items.len) {
+                if (!std.mem.eql(u8, workspace_record.lease_waiters.items[waiting_index].client_id, client_id)) {
+                    waiting_index += 1;
+                    continue;
+                }
+                var canceled = workspace_record.lease_waiters.orderedRemove(waiting_index);
+                canceled.deinit(allocator);
+                released += 1;
+            }
             var index: usize = 0;
             while (index < workspace_record.leases.items.len) {
                 if (!std.mem.eql(u8, workspace_record.leases.items[index].client_id, client_id)) {
@@ -1851,6 +2007,7 @@ fn workspaceRecordHasLiveReferences(workspace_record: *const WorkspaceRecord) bo
         workspace_record.external_processes.items.len != 0 or
         workspace_record.terminal_process_outcomes.items.len != 0 or
         workspace_record.leases.items.len != 0 or
+        workspace_record.lease_waiters.items.len != 0 or
         workspace_record.notifications.entries.items.len != 0 or
         workspace_record.retained_turns.items.len != 0;
 }
@@ -2197,6 +2354,83 @@ fn pruneOutcomeList(outcomes: *std.ArrayList(TerminalProcessOutcome), allocator:
         removed_count += 1;
     }
     return removed_count;
+}
+
+test "registry lease waiter admission and expiry publish availability revisions" {
+    const a = std.testing.allocator;
+    var registry = try ProcessRegistry.init(a, "revisions");
+    defer registry.deinit(a);
+    var holder = try registry.acquireLease(a, "ws", "holder", "h", "build", &.{"build"}, false, 0, 0);
+    holder.deinit(a);
+    const before = registry.registry_revision;
+    try std.testing.expectError(error.LeaseConflict, registry.acquireLease(a, "ws", "waiting", "w", "test", &.{"build"}, false, 0, 1));
+    try std.testing.expect(registry.registry_revision > before);
+    const queued = registry.registry_revision;
+    try std.testing.expectError(error.LeaseConflict, registry.acquireLease(a, "ws", "waiting", "w", "test", &.{"build"}, false, 0, 2));
+    try std.testing.expectEqual(queued, registry.registry_revision);
+    try std.testing.expectEqual(@as(usize, 0), registry.pruneExpiredLeases(a, "ws", LEASE_WAITER_TTL_MS + 3));
+    try std.testing.expectEqual(@as(usize, 0), registry.workspace("ws").?.lease_waiters.items.len);
+    try std.testing.expect(registry.registry_revision > queued);
+}
+
+test "registry lease admission lets independent work pass ineligible multi-resource heads" {
+    const a = std.testing.allocator;
+    var registry = try ProcessRegistry.init(a, "independent");
+    defer registry.deinit(a);
+    var holder = try registry.acquireLease(a, "ws", "holder", "h", "build", &.{"build"}, false, 0, 0);
+    holder.deinit(a);
+    try std.testing.expectError(error.LeaseConflict, registry.acquireLease(a, "ws", "oldest", "c1", "build", &.{"build"}, false, 0, 1));
+    try std.testing.expectError(error.LeaseConflict, registry.acquireLease(a, "ws", "multi", "c2", "both", &.{ "build", "deps" }, false, 0, 2));
+    // Both heads are ineligible while build is held. Neither reserves deps.
+    var independent = try registry.acquireLease(a, "ws", "independent", "c3", "deps", &.{"deps"}, false, 0, 3);
+    independent.deinit(a);
+    _ = registry.releaseLease(a, "ws", "holder", null, 4);
+    _ = registry.releaseLease(a, "ws", "independent", null, 4);
+    // Oldest now reserves build. Multi is still ineligible behind it, so
+    // deps remains independently usable instead of being reserved transitively.
+    var again = try registry.acquireLease(a, "ws", "independent", "c3", "deps", &.{"deps"}, false, 0, 5);
+    again.deinit(a);
+    _ = registry.releaseLease(a, "ws", "independent", null, 6);
+    _ = registry.releaseLease(a, "ws", "oldest", null, 6);
+    // Once eligible, multi has priority over every later deps request.
+    try std.testing.expectError(error.LeaseConflict, registry.acquireLease(a, "ws", "later", "c4", "deps", &.{"deps"}, false, 0, 7));
+    var multi = try registry.acquireLease(a, "ws", "multi", "c2", "both", &.{ "deps", "build" }, false, 0, 8);
+    multi.deinit(a);
+}
+
+test "registry lease waiters retain retry order and release with their client" {
+    const a = std.testing.allocator;
+    var registry = try ProcessRegistry.init(a, "fair");
+    defer registry.deinit(a);
+    var holder = try registry.acquireLease(a, "ws", "holder", "h", "build", &.{"build"}, false, 0, 0);
+    holder.deinit(a);
+    try std.testing.expectError(error.LeaseConflict, registry.acquireLease(a, "ws", "first", "c1", "test", &.{"build"}, false, 0, 1));
+    try std.testing.expectError(error.LeaseConflict, registry.acquireLease(a, "ws", "second", "c2", "test", &.{"build"}, false, 0, 2));
+    // A retry refreshes liveness without moving the request behind newcomers.
+    try std.testing.expectError(error.LeaseConflict, registry.acquireLease(a, "ws", "first", "c1", "test", &.{"build"}, false, 0, 3));
+    try std.testing.expectEqualStrings("first", registry.workspace("ws").?.lease_waiters.items[0].owner);
+    // The same owner may renew another resource without losing its waiter.
+    var independent = try registry.acquireLease(a, "ws", "first", "c1", "deps", &.{"deps"}, false, 0, 4);
+    independent.deinit(a);
+    var renewed = try registry.acquireLease(a, "ws", "first", "c1", "deps", &.{"deps"}, false, 0, 5);
+    renewed.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), registry.workspace("ws").?.lease_waiters.items.len);
+    var other_holder = try registry.acquireLease(a, "ws", "other-holder", "h2", "browser", &.{"browser"}, false, 0, 5);
+    other_holder.deinit(a);
+    try std.testing.expectError(error.LeaseConflict, registry.acquireLease(a, "ws", "first", "c1", "browser", &.{"browser"}, false, 0, 5));
+    _ = registry.releaseLease(a, "ws", "holder", null, 5);
+    var admitted = try registry.acquireLease(a, "ws", "first", "c1", "test", &.{"build"}, false, 0, 5);
+    // The ID may borrow the active record being removed; releasing it must
+    // not reuse that freed ID to search this owner's separate waiter list.
+    try std.testing.expectEqual(@as(usize, 1), registry.releaseLease(a, "ws", "first", admitted.lease.id, 5));
+    admitted.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), registry.workspace("ws").?.lease_waiters.items.len);
+    try std.testing.expectEqual(@as(usize, 2), registry.releaseLeasesForClient(a, "c1", 6));
+    try std.testing.expectEqual(@as(usize, 1), registry.workspace("ws").?.lease_waiters.items.len);
+    _ = registry.releaseLease(a, "ws", "holder", null, 7);
+    var next = try registry.acquireLease(a, "ws", "second", "c2", "test", &.{"build"}, false, 0, 8);
+    next.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), registry.workspace("ws").?.lease_waiters.items.len);
 }
 
 test "registry lease acquire renew conflict force release and expiry rules" {

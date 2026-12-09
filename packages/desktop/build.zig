@@ -383,6 +383,8 @@ pub fn build(b: *std.Build) void {
 
     const install_gui = b.addInstallArtifact(gui_exe, .{});
     const install_cli = b.addInstallArtifact(cli_exe, .{});
+    const cli_build_step = b.step("cli-build", "Build and install only the public launcher/CLI");
+    cli_build_step.dependOn(&install_cli.step);
     // Normal Linux builds give the Rust cdylib a stable SONAME, so the
     // executable's $ORIGIN runpath can resolve the installed sibling library.
     // Keep patchelf only for caller-supplied libraries that may lack one.

@@ -11,6 +11,7 @@ const herdr_types = @import("herdr_types.zig");
 const muse_tui = @import("muse_tui.zig");
 const provider_models = @import("provider_models.zig");
 const workspace_layout = @import("workspace_layout.zig");
+const process_registry = @import("../daemon/process_registry.zig");
 
 const ChatRole = provider_models.ChatRole;
 const Provider = provider_models.Provider;
@@ -382,6 +383,7 @@ pub const Project = struct {
     terminal_docks: std.ArrayList(TerminalDockEntry) = .empty,
     managed_processes: std.ArrayList(ManagedProcess) = .empty,
     workspace_leases: std.ArrayList(WorkspaceLease) = .empty,
+    workspace_lease_waiters: std.ArrayList(process_registry.LeaseRecord) = .empty,
     tracked_terminal_processes: std.ArrayList(TrackedTerminalProcess) = .empty,
     terminal_process_outcomes: std.ArrayList(TerminalProcessOutcome) = .empty,
     pending_terminal_teardowns: std.ArrayList(terminal.SessionTeardown) = .empty,
@@ -927,6 +929,8 @@ pub const Project = struct {
         self.managed_processes.deinit(allocator);
         for (self.workspace_leases.items) |*lease| lease.deinit(allocator);
         self.workspace_leases.deinit(allocator);
+        for (self.workspace_lease_waiters.items) |*waiter| waiter.deinit(allocator);
+        self.workspace_lease_waiters.deinit(allocator);
         for (self.tracked_terminal_processes.items) |*process| process.deinit(allocator);
         self.tracked_terminal_processes.deinit(allocator);
         for (self.terminal_process_outcomes.items) |*outcome| outcome.deinit(allocator);

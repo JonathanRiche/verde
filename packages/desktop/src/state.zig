@@ -21057,9 +21057,29 @@ test "workspace leases reject conflicts, renew, expire, and enforce ownership" {
     try std.testing.expectEqual(@as(usize, 0), state.releaseWorkspaceLease(0, "agent-b", renewed.id));
     try std.testing.expectEqual(@as(usize, 1), state.releaseWorkspaceLease(0, "agent-a", renewed.id));
 
+    // The desktop fallback must not let later callers race past the waiter
+    // after a resource becomes free. Exercise its actual public entry point.
+    for (0..32) |i| {
+        const owner = try std.fmt.allocPrint(allocator, "lease-later-{d}", .{i});
+        defer allocator.free(owner);
+        try std.testing.expectError(error.LeaseConflict, state.acquireWorkspaceLease(0, owner, "test", &resources, 60_000, false));
+        try std.testing.expectEqual(@as(usize, 1), state.releaseWorkspaceLease(0, owner, null));
+    }
+    _ = try state.acquireWorkspaceLease(0, "agent-b", "cargo test", &resources, 60_000, false);
+    try std.testing.expectEqual(@as(usize, 1), state.releaseWorkspaceLease(0, "agent-b", null));
+
     const expiring = try state.acquireWorkspaceLease(0, "agent-a", "mise run build", &resources, 60_000, false);
     expiring.expires_at_ms = 0;
     try std.testing.expectEqual(@as(usize, 0), state.activeWorkspaceLeaseCount(0));
+    const deps = [_][]const u8{"deps"};
+    const both = [_][]const u8{ "build", "deps" };
+    _ = try state.acquireWorkspaceLease(0, "gate", "deps", &deps, 60_000, false);
+    try std.testing.expectError(error.LeaseConflict, state.acquireWorkspaceLease(0, "multi", "both", &both, 60_000, false));
+    _ = try state.acquireWorkspaceLease(0, "independent", "build", &resources, 60_000, false);
+    _ = state.releaseWorkspaceLease(0, "gate", null);
+    _ = state.releaseWorkspaceLease(0, "independent", null);
+    try std.testing.expectError(error.LeaseConflict, state.acquireWorkspaceLease(0, "later", "build", &resources, 60_000, false));
+    _ = try state.acquireWorkspaceLease(0, "multi", "both", &both, 60_000, false);
 }
 
 test "terminal teardown releases leases for only the exact session owner" {
