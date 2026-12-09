@@ -488,7 +488,7 @@ func stripAssistantQuietMarker(_ body: String, streaming: Bool = false) -> Strin
 
 func isSuppressedQuietAssistant(_ body: String, streaming: Bool = false) -> Bool {
     !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-        stripAssistantQuietMarker(body, streaming: streaming).isEmpty()
+        stripAssistantQuietMarker(body, streaming: streaming).isEmpty
 }
 
 let childFallbackTitle = "Linked chat"
