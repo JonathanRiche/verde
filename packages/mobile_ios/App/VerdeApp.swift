@@ -193,10 +193,15 @@ struct RootView: View {
             }
             // The active companion's chat keeps streaming beside whatever chat has focus (`chat_watch`).
             .onChange(of: companionWatchKey, initial: true) { _, _ in Task { await companion.updateWatch() } }
+            // Keep the active host's CompanionModel loaded without triggering a multi-host storm.
+            .task(id: "\(browse.hostID ?? ""):\(browse.state.host?.phase ?? "")") {
+                guard browse.state.host?.phase == "ready" else { return }
+                companion.syncFromActiveHostStoreIfNeeded()
+                if companion.list == nil { await companion.refresh() }
+            }
             // Read the companion roster across every ready paired host (initial connect & reconnect),
             // reusing the per-host core sessions and live `companions` subscriptions.
             .task(id: allHostsCompanionKey) {
-                if browse.state.host?.phase == "ready" { await companion.refresh() }
                 for row in hosts.rows {
                     guard row.view?.phase == "ready", row.view?.auth_state == "paired",
                           let session = hosts.session(row.saved.id) else { continue }

@@ -179,6 +179,17 @@ final class CompanionModel {
         notice = nil
     }
 
+    /// Seeds `snapshot` synchronously from the active host's already-synced core view so switching
+    /// back to a loaded host has zero blank/loading frame and needs no redundant `companion.list` RPC.
+    func syncFromActiveHostStoreIfNeeded() {
+        resetIfHostChanged()
+        guard snapshot == nil, let host = browse.hostID,
+              let view = decodeCompanionView(browse.hosts.session(host)?.store.snapshots["companion"]),
+              view.loaded else { return }
+        snapshot = view.list
+        notice = nil
+    }
+
     private func failed(_ error: Error, host: String) {
         guard browse.hostID == host else { return }
         switch error as? CompanionRPCError {
