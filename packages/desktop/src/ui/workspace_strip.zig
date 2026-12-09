@@ -105,6 +105,10 @@ pub const StripHit = struct {
     project_index: usize,
     /// Pane focused when the tab is activated; unused for non-tab hits.
     pane_id: runtime.WorkspacePaneId,
+    /// Tabspace ID targeted by tab/close actions.
+    tab_id: runtime.workspace_tabs.WorkspaceTabId = 0,
+    /// Explicit accessible name for controls (e.g. "Close Fix Unconfirmed Steer Cards").
+    accessible_name: []const u8 = "",
 };
 
 const FocusKey = struct {
@@ -460,6 +464,8 @@ pub fn render(state: *runtime.AppState, strip: palette.Rect) void {
         const show_close = closable and key_tip.len == 0;
         const close_slot = strip_hit_count;
         const tab_slot = if (show_close) strip_hit_count + 1 else strip_hit_count;
+        const close_focused = keyboard_focus != null and keyboard_focus.?.kind == .close_tab and keyboard_focus.?.pane_id == tab.preferred_pane_id;
+        const tab_focused = keyboard_focus != null and keyboard_focus.?.kind == .tab and keyboard_focus.?.pane_id == tab.preferred_pane_id;
         const close_hovered = show_close and hovered_hit == close_slot;
         const hovered = hovered_hit == tab_slot or close_hovered;
         renderTab(state, rect, clip, selected, hovered);
@@ -487,8 +493,8 @@ pub fn render(state: *runtime.AppState, strip: palette.Rect) void {
         const line_h = font_size * LINE_HEIGHT_FACTOR;
         queueText(state, .{ .x = content_x, .y = rect.y + @max((rect.h - line_h) * 0.5, 0.0), .w = @max(label_right - content_x, 0.0), .h = line_h }, label, paletteColor(text_color), font_size, clip);
         if (key_tip.len > 0) renderTabKeyTip(state, rect, clip, key_tip);
-        if (show_close) renderTabClose(state, rect, clip, project_index, tab.preferred_pane_id, selected or hovered, close_hovered);
-        addHit(visible, .tab, project_index, tab.preferred_pane_id);
+        if (show_close) renderTabClose(state, rect, clip, project_index, tab.id, tab.preferred_pane_id, title, selected or hovered or tab_focused or close_focused, close_hovered or close_focused);
+        addTabHit(visible, .tab, project_index, tab.id, tab.preferred_pane_id, arena.dupe(u8, title) catch title);
         if (label.ptr != title.ptr or label.len != title.len or visible.w < rect.w) offerStripTooltip(state, visible, title);
     }
     if (overflowing) {
@@ -696,14 +702,15 @@ fn renderCompanionButton(state: *runtime.AppState, rect: palette.Rect, strip: pa
 fn renderKeyboardFocusRing(state: *runtime.AppState, strip: palette.Rect) void {
     const target = keyboard_focus orelse return;
     for (strip_hits[0..strip_hit_count]) |hit| {
-        if (hit.kind == target.kind and (hit.kind != .tab or hit.pane_id == target.pane_id)) {
+        const matches_pane = (hit.kind != .tab and hit.kind != .close_tab) or hit.pane_id == target.pane_id;
+        if (hit.kind == target.kind and matches_pane and hit.rect.w > 0.0 and hit.rect.h > 0.0) {
             const ring = theme.ui.focusRingRect(hit.rect, 1.0);
             state.palette_overlay_batch.panel(
                 state.allocator,
                 ring,
                 .{ .a = 0 },
                 paletteColor(theme.ui.focusRingColor()),
-                theme.scaledUi(TAB_RADIUS_UI) + 1.0,
+                theme.scaledUi(if (hit.kind == .close_tab) KEY_TIP_RADIUS_UI else TAB_RADIUS_UI) + 1.0,
                 theme.ui.focusRingWidth(),
             ) catch {};
             _ = strip;
@@ -712,11 +719,29 @@ fn renderKeyboardFocusRing(state: *runtime.AppState, strip: palette.Rect) void {
     }
 }
 
-fn isFocusableHit(kind: HitKind) bool {
-    return switch (kind) {
-        .close_tab, .scroll_left, .scroll_right => false,
+fn isFocusableHit(hit: StripHit) bool {
+    if (hit.rect.w <= 0.0 or hit.rect.h <= 0.0) return false;
+    return switch (hit.kind) {
+        .scroll_left, .scroll_right => false,
         else => true,
     };
+}
+
+fn focusNextControlAfterTabClose(state: *runtime.AppState, project_index: usize, closed_tab_id: runtime.workspace_tabs.WorkspaceTabId) void {
+    if (project_index < state.project_controller.projects.items.len) {
+        const layout = &state.project_controller.projects.items[project_index].workspace_layout;
+        if (layout.focused_pane_id) |next_pane_id| {
+            _ = closed_tab_id;
+            keyboard_focus = .{ .kind = .tab, .pane_id = next_pane_id };
+            keyboard_focus_return = .none;
+            state.markDirty();
+            return;
+        }
+    }
+    // Last tabspace closed: land keyboard focus on "+" (New chat) so the user is never stranded.
+    keyboard_focus = .{ .kind = .add_tab, .pane_id = 0 };
+    keyboard_focus_return = .none;
+    state.markDirty();
 }
 
 fn leaveKeyboardFocus(state: *runtime.AppState) void {
@@ -760,7 +785,7 @@ pub fn handleKeyboardFocusKeyDown(state: *runtime.AppState, event: *const palett
             }
         }
         for (strip_hits[0..strip_hit_count]) |hit| {
-            if (isFocusableHit(hit.kind)) {
+            if (isFocusableHit(hit)) {
                 keyboard_focus = .{ .kind = hit.kind, .pane_id = hit.pane_id };
                 state.markDirty();
                 return true;
@@ -780,14 +805,35 @@ pub fn handleKeyboardFocusKeyDown(state: *runtime.AppState, event: *const palett
 
     var focusable: [128]usize = undefined;
     var count: usize = 0;
-    var current: ?usize = null;
     for (strip_hits[0..strip_hit_count], 0..) |hit, slot| {
-        if (!isFocusableHit(hit.kind)) continue;
-        if (keyboard_focus) |fk| {
-            if (hit.kind == fk.kind and (hit.kind != .tab or hit.pane_id == fk.pane_id)) current = count;
-        }
+        if (!isFocusableHit(hit)) continue;
         focusable[count] = slot;
         count += 1;
+    }
+    // Pointer hit order puts .close_tab before its enclosing .tab so clicks on
+    // the X win; swap each adjacent pair so keyboard Tab/Arrows visit the tab
+    // first and its X close button immediately after in visual order.
+    var pair_i: usize = 0;
+    while (pair_i + 1 < count) : (pair_i += 1) {
+        const a = strip_hits[focusable[pair_i]];
+        const b = strip_hits[focusable[pair_i + 1]];
+        if (a.kind == .close_tab and b.kind == .tab and a.pane_id == b.pane_id) {
+            const tmp = focusable[pair_i];
+            focusable[pair_i] = focusable[pair_i + 1];
+            focusable[pair_i + 1] = tmp;
+            pair_i += 1;
+        }
+    }
+    var current: ?usize = null;
+    if (keyboard_focus) |fk| {
+        for (focusable[0..count], 0..) |slot, pos| {
+            const hit = strip_hits[slot];
+            const matches_pane = (hit.kind != .tab and hit.kind != .close_tab) or hit.pane_id == fk.pane_id;
+            if (hit.kind == fk.kind and matches_pane) {
+                current = pos;
+                break;
+            }
+        }
     }
     if (count == 0) {
         leaveKeyboardFocus(state);
@@ -822,10 +868,24 @@ pub fn handleKeyboardFocusKeyDown(state: *runtime.AppState, event: *const palett
             keyboard_focus = .{ .kind = hit.kind, .pane_id = hit.pane_id };
             state.markDirty();
         },
+        .delete, .backspace => {
+            if (event.repeat) return true;
+            const pos = current orelse return true;
+            const hit = strip_hits[focusable[pos]];
+            if (hit.kind == .tab or hit.kind == .close_tab) {
+                _ = state.closeWorkspaceTab(hit.project_index, hit.tab_id);
+                focusNextControlAfterTabClose(state, hit.project_index, hit.tab_id);
+            }
+        },
         .@"return", .kp_enter, .space => {
             if (event.repeat) return true;
             const pos = current orelse return true;
             const hit = strip_hits[focusable[pos]];
+            if (hit.kind == .close_tab) {
+                _ = state.closeWorkspaceTab(hit.project_index, hit.tab_id);
+                focusNextControlAfterTabClose(state, hit.project_index, hit.tab_id);
+                return true;
+            }
             keyboard_focus = null;
             keyboard_focus_return = .none;
             activateHit(state, hit);
@@ -1178,23 +1238,28 @@ fn renderTabKeyTip(state: *runtime.AppState, tab: palette.Rect, clip: palette.Re
     queueCenteredText(state, rect, label, text_w, paletteColor(theme.accent()), font_size, clip);
 }
 
-/// File viewer tabs and one-shot task terminals (provider sign-in/install,
-/// editor tasks: `purpose == .editor`) carry a close X; other kinds close
-/// from their pane. A task terminal that is the only pane is never
-/// auto-closed when its command exits, so it needs a visible way out.
+/// Every tabspace in the top strip exposes a discoverable close control that
+/// closes the tabspace view while preserving underlying chat work/history and
+/// sidebar pins.
 fn tabClosable(layout: *const runtime.WorkspaceLayout, tab: runtime.WorkspaceTab) bool {
-    const pane = layout.paneById(tab.preferred_pane_id) orelse return false;
-    return switch (pane.ref) {
-        .file => true,
-        .terminal => |terminal_ref| terminal_ref.purpose == .editor,
-        else => false,
-    };
+    return layout.paneById(tab.preferred_pane_id) != null;
 }
 
-/// Close X at the tab's right edge (where the key tip goes while Ctrl is
-/// held). Registers the `close_tab` hit; the glyph shows on the selected or
-/// hovered tab only, so idle tabs stay quiet.
-fn renderTabClose(state: *runtime.AppState, tab: palette.Rect, clip: palette.Rect, project_index: usize, pane_id: runtime.WorkspacePaneId, visible: bool, hovered: bool) void {
+/// Discoverable close X at each tabspace's trailing edge (temporarily yielded
+/// to Ctrl+N key tips while Ctrl is held). Carries an explicit accessible name
+/// ("Close <title>") and tooltip, and stays subtly visible on idle tabs while
+/// brightening on active, hovered, or keyboard-focused tabs.
+fn renderTabClose(
+    state: *runtime.AppState,
+    tab: palette.Rect,
+    clip: palette.Rect,
+    project_index: usize,
+    tab_id: runtime.workspace_tabs.WorkspaceTabId,
+    pane_id: runtime.WorkspacePaneId,
+    tab_title: []const u8,
+    emphasized: bool,
+    hovered: bool,
+) void {
     const size = @min(theme.scaledUi(CLOSE_SIZE_UI), tab.h);
     const rect: palette.Rect = .{
         .x = tab.x + tab.w - size - theme.scaledUi(CLOSE_INSET_X_UI),
@@ -1202,14 +1267,25 @@ fn renderTabClose(state: *runtime.AppState, tab: palette.Rect, clip: palette.Rec
         .w = size,
         .h = size,
     };
+    const arena = state.palette_frame_text_arena.allocator();
+    const accessible_name = std.fmt.allocPrint(arena, "Close {s}", .{tab_title}) catch "Close tab";
     // Always register (possibly empty) so the tab's hit slot stays `+1`.
     const hit_rect = intersect(rect, clip) orelse palette.Rect{ .x = rect.x, .y = rect.y, .w = 0.0, .h = 0.0 };
-    addHit(hit_rect, .close_tab, project_index, pane_id);
-    if (!visible) return;
-    if (hovered) queueRoundedRectClipped(state, rect, paletteColor(theme.withAlpha(theme.COLOR_WHITE, 30)), theme.scaledUi(KEY_TIP_RADIUS_UI), clip);
+    addTabHit(hit_rect, .close_tab, project_index, tab_id, pane_id, accessible_name);
+    if (hit_rect.w > 0.0 and hit_rect.h > 0.0) {
+        offerStripTooltip(state, hit_rect, accessible_name);
+    }
+    if (hovered) {
+        queueRoundedRectClipped(state, rect, paletteColor(theme.ui.surfaceControlHover()), theme.scaledUi(KEY_TIP_RADIUS_UI), clip);
+    }
     const glyph_size = theme.scaledUi(CLOSE_GLYPH_UI);
     const glyph_w = text_measure.textWidth(.icon, glyph_size, NF_COD_CLOSE);
-    const color = if (hovered) theme.COLOR_WHITE else theme.COLOR_TEXT_MUTED;
+    const color = if (hovered)
+        theme.COLOR_WHITE
+    else if (emphasized)
+        theme.COLOR_TEXT_MUTED
+    else
+        theme.withAlpha(theme.COLOR_TEXT_SUBTLE, 175);
     state.palette_overlay_batch.roleText(state.allocator, .{
         .x = rect.x + (rect.w - glyph_w) * 0.5,
         .y = rect.y + (rect.h - glyph_size * 1.3) * 0.5,
@@ -1337,7 +1413,7 @@ pub fn activateHit(state: *runtime.AppState, hit: StripHit) void {
         .side_panel_toggle => state.toggleSidePanel(),
         .close_tab => {
             if (hit.project_index < state.project_controller.projects.items.len) {
-                _ = state.closeWorkspacePane(hit.project_index, hit.pane_id);
+                _ = state.closeWorkspaceTab(hit.project_index, if (hit.tab_id != 0) hit.tab_id else hit.pane_id);
             }
         },
         .scroll_left, .scroll_right => {
@@ -1373,8 +1449,26 @@ fn hitAt(x: f32, y: f32) ?StripHit {
 }
 
 fn addHit(rect: palette.Rect, kind: HitKind, project_index: usize, pane_id: runtime.WorkspacePaneId) void {
+    addTabHit(rect, kind, project_index, 0, pane_id, "");
+}
+
+fn addTabHit(
+    rect: palette.Rect,
+    kind: HitKind,
+    project_index: usize,
+    tab_id: runtime.workspace_tabs.WorkspaceTabId,
+    pane_id: runtime.WorkspacePaneId,
+    accessible_name: []const u8,
+) void {
     if (strip_hit_count >= strip_hits.len) return;
-    strip_hits[strip_hit_count] = .{ .rect = rect, .kind = kind, .project_index = project_index, .pane_id = pane_id };
+    strip_hits[strip_hit_count] = .{
+        .rect = rect,
+        .kind = kind,
+        .project_index = project_index,
+        .pane_id = pane_id,
+        .tab_id = tab_id,
+        .accessible_name = accessible_name,
+    };
     strip_hit_count += 1;
 }
 
@@ -1668,6 +1762,161 @@ test "top navigation bar is default with sidebar closed, handles narrow overflow
     var esc_key = palette.event.KeyEvent{ .key = .escape, .down = true };
     try std.testing.expect(handleKeyboardFocusKeyDown(&state, &esc_key));
     try std.testing.expect(!hasKeyboardFocus());
+}
+
+test "tabspace close control: accessible name, keyboard/pointer close, active/inactive/last tab focus, preserves work and sidebar pins" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, app_config.AppConfig{ .companion_enabled = true }, .{
+        .gl_texture_uploads_enabled = false,
+        .browser_textures_enabled = false,
+    });
+    defer {
+        clearKeyboardFocus(&state);
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+
+    for (state.project_controller.projects.items) |*project| project.deinit(allocator);
+    state.project_controller.projects.clearRetainingCapacity();
+    try state.project_controller.projects.append(allocator, try runtime.Project.init(allocator, "ws_close", "Workspace A", "/tmp/ws-close", 0));
+    state.project_controller.selected_index = 0;
+
+    // Tab 0 ("Alpha Work"): committed, has message history, AND pinned in sidebar.
+    {
+        const t0 = &state.project_controller.projects.items[0].threads.items[0];
+        try t0.setTitleText(allocator, "Alpha Work");
+        t0.committed = true;
+        try t0.messages.append(allocator, .{
+            .role = .user,
+            .author = try allocator.dupeZ(u8, "You"),
+            .body = try allocator.dupeZ(u8, "Preserve this Alpha work"),
+        });
+    }
+    const alpha_id = try allocator.dupe(u8, state.project_controller.projects.items[0].threads.items[0].local_thread_id);
+    defer allocator.free(alpha_id);
+    state.setSidebarThreadPinned("ws_close", alpha_id, true);
+
+    // Tab 1 ("Beta Split"): multi-pane split tabspace with committed chat work.
+    state.createThreadForProject(0);
+    {
+        const t1 = &state.project_controller.projects.items[0].threads.items[1];
+        try t1.setTitleText(allocator, "Beta Split");
+        t1.committed = true;
+        try t1.messages.append(allocator, .{
+            .role = .user,
+            .author = try allocator.dupeZ(u8, "You"),
+            .body = try allocator.dupeZ(u8, "Preserve this Beta work"),
+        });
+    }
+    const beta_pane_id = state.project_controller.projects.items[0].workspace_layout.focused_pane_id.?;
+    try std.testing.expect(state.splitWorkspacePaneWithChatPlacement(0, beta_pane_id, .horizontal, true));
+    const beta_split_pane_id = state.project_controller.projects.items[0].workspace_layout.focused_pane_id.?;
+    try std.testing.expect(state.project_controller.projects.items[0].workspace_layout.joinPaneToScrollGroup(beta_pane_id, beta_split_pane_id));
+    // Re-focus primary pane of Beta Split so its title is "Beta Split".
+    _ = state.focusWorkspacePane(0, beta_pane_id);
+
+    // Tab 2 ("Gamma Task"): committed chat work.
+    state.createThreadForProject(0);
+    const gamma_thread_idx = state.project_controller.projects.items[0].threads.items.len - 1;
+    {
+        const tg = &state.project_controller.projects.items[0].threads.items[gamma_thread_idx];
+        try tg.setTitleText(allocator, "Gamma Task");
+        tg.committed = true;
+        try tg.messages.append(allocator, .{
+            .role = .user,
+            .author = try allocator.dupeZ(u8, "You"),
+            .body = try allocator.dupeZ(u8, "Preserve this Gamma work"),
+        });
+    }
+    const gamma_pane_id = state.project_controller.projects.items[0].workspace_layout.focused_pane_id.?;
+
+    // 1. Discoverable X close control with accessible name and pointer cursor in BOTH sidebar-closed and sidebar-open states.
+    for ([_]bool{ true, false }) |sidebar_hidden| {
+        state.setSidebarHidden(sidebar_hidden);
+        render(&state, .{ .x = 0.0, .y = 0.0, .w = 1280.0, .h = height() });
+        var saw_alpha_close = false;
+        var saw_beta_close = false;
+        var saw_gamma_close = false;
+        for (strip_hits[0..strip_hit_count]) |hit| {
+            if (hit.kind != .close_tab) continue;
+            try std.testing.expect(hit.rect.w > 0.0 and hit.rect.h > 0.0);
+            try std.testing.expectEqual(@as(?palette.platform.CursorShape, .pointer), systemCursorAt(hit.rect.x + hit.rect.w * 0.5, hit.rect.y + hit.rect.h * 0.5));
+            if (std.mem.eql(u8, hit.accessible_name, "Close Alpha Work")) saw_alpha_close = true;
+            if (std.mem.eql(u8, hit.accessible_name, "Close Beta Split")) saw_beta_close = true;
+            if (std.mem.eql(u8, hit.accessible_name, "Close Gamma Task")) saw_gamma_close = true;
+        }
+        try std.testing.expect(saw_alpha_close and saw_beta_close and saw_gamma_close);
+    }
+
+    // 2. Close INACTIVE tab ("Alpha Work") via pointer click: active tab stays "Gamma Task", work & sidebar pin preserved!
+    var alpha_close_rect: ?palette.Rect = null;
+    for (strip_hits[0..strip_hit_count]) |hit| {
+        if (hit.kind == .close_tab and std.mem.eql(u8, hit.accessible_name, "Close Alpha Work")) {
+            alpha_close_rect = hit.rect;
+            break;
+        }
+    }
+    try std.testing.expect(alpha_close_rect != null);
+    try std.testing.expect(handlePaletteMouseButton(&state, alpha_close_rect.?.x + alpha_close_rect.?.w * 0.5, alpha_close_rect.?.y + alpha_close_rect.?.h * 0.5, true));
+    try std.testing.expectEqual(gamma_pane_id, state.project_controller.projects.items[0].workspace_layout.focused_pane_id.?);
+    try std.testing.expect(state.isSidebarThreadPinned("ws_close", alpha_id));
+    // Verify Alpha Work's underlying thread & message history remain intact and pinned in sidebar.
+    var alpha_found = false;
+    for (state.project_controller.projects.items[0].threads.items) |*th| {
+        if (std.mem.eql(u8, th.local_thread_id, alpha_id)) {
+            alpha_found = true;
+            try std.testing.expectEqual(@as(usize, 1), th.messages.items.len);
+        }
+    }
+    try std.testing.expect(alpha_found);
+    var act_buf: [64]sidebar.ActivityRow = undefined;
+    const pinned_after = sidebar.collectActivityRows(&state, true, &act_buf).pinned;
+    try std.testing.expectEqual(@as(usize, 1), pinned_after.len);
+
+    // 3. Close ACTIVE multi-pane split tabspace ("Beta Split") via keyboard (with sidebar OPEN, Alt+F6 -> Right/Tab -> Enter on .close_tab):
+    _ = state.focusWorkspacePane(0, beta_pane_id);
+    state.setSidebarHidden(false);
+    render(&state, .{ .x = 0.0, .y = 0.0, .w = 1280.0, .h = height() });
+    var alt_f6 = palette.event.KeyEvent{ .key = .f6, .down = true, .mod = .{ .alt = true } };
+    try std.testing.expect(handleKeyboardFocusKeyDown(&state, &alt_f6));
+    var reached_beta_close = false;
+    var step: usize = 0;
+    while (step < 16) : (step += 1) {
+        if (keyboard_focus) |fk| {
+            if (fk.kind == .close_tab and fk.pane_id == beta_pane_id) {
+                reached_beta_close = true;
+                break;
+            }
+        }
+        var tab_key = palette.event.KeyEvent{ .key = .tab, .down = true };
+        try std.testing.expect(handleKeyboardFocusKeyDown(&state, &tab_key));
+    }
+    try std.testing.expect(reached_beta_close);
+    var enter_key2 = palette.event.KeyEvent{ .key = .@"return", .down = true };
+    try std.testing.expect(handleKeyboardFocusKeyDown(&state, &enter_key2));
+    // Whole split tabspace (both panes) closed; adjacent "Gamma Task" is now focused!
+    try std.testing.expectEqual(@as(usize, 1), state.project_controller.projects.items[0].workspace_layout.panes.items.len);
+    try std.testing.expectEqual(gamma_pane_id, state.project_controller.projects.items[0].workspace_layout.focused_pane_id.?);
+    try std.testing.expect(keyboard_focus != null and keyboard_focus.?.kind == .tab and keyboard_focus.?.pane_id == gamma_pane_id);
+
+    // 4. Close the LAST tabspace ("Gamma Task") via keyboard Delete: 0 open tabs, focus cleared cleanly on pane, keyboard focus lands on "+" (add_tab), history still preserved!
+    render(&state, .{ .x = 0.0, .y = 0.0, .w = 1280.0, .h = height() });
+    var del_key = palette.event.KeyEvent{ .key = .delete, .down = true };
+    try std.testing.expect(handleKeyboardFocusKeyDown(&state, &del_key));
+    try std.testing.expectEqual(@as(usize, 0), state.project_controller.projects.items[0].workspace_layout.panes.items.len);
+    try std.testing.expectEqual(@as(?runtime.WorkspacePaneId, null), state.project_controller.projects.items[0].workspace_layout.focused_pane_id);
+    try std.testing.expect(!state.composer_controller.focused);
+    try std.testing.expect(!state.terminal_controller.focused);
+    try std.testing.expect(keyboard_focus != null and keyboard_focus.?.kind == .add_tab);
+    // Underlying committed work & sidebar pin remain preserved after closing every open tabspace.
+    try std.testing.expect(state.project_controller.projects.items[0].threads.items.len >= 3);
+    try std.testing.expect(state.isSidebarThreadPinned("ws_close", alpha_id));
 }
 
 // The rail shares this module's test registration (desktop_test_root.zig

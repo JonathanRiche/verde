@@ -8030,6 +8030,7 @@ pub const AppState = struct {
         if (project.hasChatPaneForThread(thread_index)) return false;
         const thread = &project.threads.items[thread_index];
         if (project.isCompanionThread(thread)) return false;
+        if (self.isSidebarThreadPinned(project.id, thread.local_thread_id)) return false;
         if (thread.isSendPending() or threadHasRunningBackgroundTasks(thread)) return false;
 
         var removed = project.removeThreadAtIndex(thread_index);
@@ -13372,6 +13373,7 @@ pub const AppState = struct {
     pub const clearWorkspacePaneMaximized = workspace_controller.clearWorkspacePaneMaximized;
     pub const closeCurrentProjectWorkspacePane = workspace_controller.closeCurrentProjectWorkspacePane;
     pub const closeWorkspacePane = workspace_controller.closeWorkspacePane;
+    pub const closeWorkspaceTab = workspace_controller.closeWorkspaceTab;
     pub const clearHerdrClosedPaneMetadata = workspace_controller.clearHerdrClosedPaneMetadata;
     pub const closeFocusedWorkspacePane = workspace_controller.closeFocusedWorkspacePane;
     pub const splitCurrentProjectWorkspacePaneWithChat = workspace_controller.splitCurrentProjectWorkspacePaneWithChat;

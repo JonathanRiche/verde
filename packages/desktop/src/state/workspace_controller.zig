@@ -11,6 +11,7 @@ const chat_types = @import("chat_types.zig");
 const utils = @import("../utils.zig");
 const provider_models = @import("provider_models.zig");
 const workspace_layout = @import("workspace_layout.zig");
+const workspace_tabs = @import("workspace_tabs.zig");
 const platform_runtime = @import("platform_runtime");
 const log = std.log.scoped(.native_shell);
 
@@ -1415,6 +1416,157 @@ pub fn closeWorkspacePane(self: anytype, project_index: usize, pane_id: Workspac
     if (self.project_controller.selected_index == project_index) {
         if (layout.focused_pane_id) |focused_pane_id| {
             _ = self.focusWorkspacePane(project_index, focused_pane_id);
+        } else {
+            self.terminal_controller.focused = false;
+            self.composer_controller.focused = false;
+            self.composer_controller.composer.focused = false;
+            self.unfocusBrowserPane();
+            self.browser_controller.address_focused = false;
+        }
+    }
+    self.markWorkspaceDirty(project_index);
+    return true;
+}
+
+/// Closes a targeted tabspace view (every pane in `tab_id`'s scroll group),
+/// preserving underlying chat work/history and sidebar pins. Closing an
+/// inactive tab keeps focus on the active tab; closing the active tab focuses
+/// the next adjacent tab (or previous if last); closing the final tab clears
+/// pane focus cleanly without stranding state.
+pub fn closeWorkspaceTab(self: anytype, project_index: usize, tab_id: workspace_tabs.WorkspaceTabId) bool {
+    if (project_index >= self.project_controller.projects.items.len) return false;
+    var project = &self.project_controller.projects.items[project_index];
+    var layout = &project.workspace_layout;
+
+    // 1. Collect all panes belonging to this tabspace before mutating layout.
+    var tab_panes: [64]WorkspacePaneId = undefined;
+    var tab_pane_count: usize = 0;
+    for (layout.panes.items) |pane| {
+        if (layout.isDockedPane(pane.id)) continue;
+        const pane_tab = workspace_tabs.tabIdForPane(layout, pane.id) orelse continue;
+        if (pane_tab != tab_id) continue;
+        if (tab_pane_count < tab_panes.len) {
+            tab_panes[tab_pane_count] = pane.id;
+            tab_pane_count += 1;
+        }
+    }
+    if (tab_pane_count == 0) {
+        if (layout.paneById(tab_id) != null) {
+            tab_panes[0] = tab_id;
+            tab_pane_count = 1;
+        } else {
+            return false;
+        }
+    }
+
+    // 2. Determine active vs inactive close and next focus target in tab order.
+    const previous_focused = layout.focused_pane_id;
+    var closing_was_active = false;
+    if (previous_focused) |fp| {
+        for (tab_panes[0..tab_pane_count]) |pid| {
+            if (pid == fp) {
+                closing_was_active = true;
+                break;
+            }
+        }
+    }
+    var next_focus_pane: ?WorkspacePaneId = null;
+    if (closing_was_active) {
+        var tab_buf: [128]workspace_tabs.WorkspaceTab = undefined;
+        const tabs = workspace_tabs.collect(layout, tab_buf[0..@min(tab_buf.len, layout.panes.items.len)]);
+        if (workspace_tabs.indexOfTab(tabs, tab_id)) |idx| {
+            if (idx + 1 < tabs.len) {
+                next_focus_pane = tabs[idx + 1].preferred_pane_id;
+            } else if (idx > 0) {
+                next_focus_pane = tabs[idx - 1].preferred_pane_id;
+            }
+        }
+    } else {
+        next_focus_pane = previous_focused;
+    }
+
+    // 3. Remove each pane in the tabspace while preserving underlying chat history & pins.
+    var closed_any = false;
+    var closed_chat_preserved = false;
+    for (tab_panes[0..tab_pane_count]) |pane_id| {
+        var removed_ref = layout.closePaneWithZoomScope(self.allocator, pane_id, self.workspaceScrollingStripActive(layout)) orelse continue;
+        defer deinitWorkspacePaneRef(&removed_ref, self.allocator);
+        closed_any = true;
+        switch (removed_ref) {
+            .chat => |ref| {
+                if (ref.thread_index < project.threads.items.len) {
+                    const thread = &project.threads.items[ref.thread_index];
+                    const is_pinned = self.isSidebarThreadPinned(project.id, thread.local_thread_id);
+                    const has_work = thread.committed or thread.completion_pending or thread.messages.items.len > 0 or thread.isSendPending();
+                    if (!is_pinned and !has_work) {
+                        _ = self.closeThreadAfterPaneClose(project_index, ref.thread_index);
+                    } else {
+                        closed_chat_preserved = true;
+                    }
+                }
+            },
+            .terminal => |ref| {
+                const preserve_agent_history = self.workspaceAgentTuiHistoryAt(project_index, ref.dock_id) != 0;
+                if (shouldTearDownClosedTerminalDock(layout.hasTerminalDockPane(ref.dock_id), preserve_agent_history)) {
+                    if (ref.dock_id == 0) {
+                        self.syncTerminalDockProcessLifecycle(project_index, ref.dock_id, &project.terminal_dock, pane_id);
+                        _ = self.finishTerminalSessionsForTeardown(project_index, &project.terminal_dock, .pane_closed);
+                        project.terminal_dock.visible = false;
+                    } else if (project.terminalDockEntryById(ref.dock_id)) |entry| {
+                        self.syncTerminalDockProcessLifecycle(project_index, ref.dock_id, &entry.dock, pane_id);
+                        const teardown_owned = self.finishTerminalSessionsForTeardown(project_index, &entry.dock, .pane_closed);
+                        if (!preserve_agent_history and teardown_owned) _ = project.removeTerminalDockById(self.allocator, ref.dock_id);
+                    }
+                }
+                if (preserve_agent_history) {
+                    if (project.managedProcessByDockId(ref.dock_id)) |process| process.pane_id = null;
+                    if (self.projectTerminalDock(project_index, ref.dock_id)) |dock| {
+                        if (dock.activeSessionId()) |session_id| {
+                            if (self.surfaceBySessionId(session_id)) |surface| surface.pane_id = null;
+                        }
+                    }
+                }
+                if (self.project_controller.selected_index == project_index and !layout.hasVisiblePaneKind(.terminal)) {
+                    self.terminal_controller.focused = false;
+                }
+            },
+            .browser => self.reconcileBrowserRuntimeAfterPaneRemoval(project_index, pane_id),
+            .file => {},
+        }
+        self.clearHerdrClosedPaneMetadata(project_index, pane_id, removed_ref);
+    }
+    if (!closed_any) return false;
+
+    while (layout.orphanDockedPaneId()) |orphan_id| {
+        var orphan_ref = layout.closePaneWithZoomScope(self.allocator, orphan_id, self.workspaceScrollingStripActive(layout)) orelse break;
+        deinitWorkspacePaneRef(&orphan_ref, self.allocator);
+        self.reconcileBrowserRuntimeAfterPaneRemoval(project_index, orphan_id);
+    }
+    _ = layout.pruneSidePanels();
+    if (layout.root == null) {
+        if (layout.firstVisiblePaneId()) |next_id| {
+            layout.replaceRootWithLeaf(self.allocator, next_id) catch {
+                layout.focused_pane_id = next_id;
+            };
+        }
+    }
+
+    if (closed_chat_preserved) {
+        self.setSidebarNotice("Tab closed. Work preserved in sidebar & search.");
+    }
+
+    // 4. Restore clean focus: inactive close preserves current focus; active close
+    // moves to adjacent tab; closing the last tab clears pane focus cleanly.
+    const valid_next: ?WorkspacePaneId = if (next_focus_pane) |pid|
+        (if (layout.paneById(pid) != null and !layout.isDockedPane(pid)) pid else layout.firstVisiblePaneId())
+    else
+        layout.firstVisiblePaneId();
+    layout.focused_pane_id = valid_next;
+    if (self.project_controller.selected_index == project_index) {
+        if (valid_next) |focused_pane_id| {
+            if (closing_was_active) {
+                _ = self.focusWorkspacePane(project_index, focused_pane_id);
+            }
         } else {
             self.terminal_controller.focused = false;
             self.composer_controller.focused = false;
