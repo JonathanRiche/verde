@@ -4,7 +4,7 @@ pub fn build(b: *std.Build) void {
     const target = b.option([]const u8, "target", "Target triple forwarded to packages/desktop");
     const cpu = b.option([]const u8, "cpu", "CPU model forwarded to standalone daemon and server builds");
     const version = b.option([]const u8, "version", "Version embedded in the desktop binaries") orelse
-        b.graph.environ_map.get("VERDE_VERSION");
+        envVar(b, "VERDE_VERSION");
     const optimize = b.standardOptimizeOption(.{});
     const ui_debug = b.option(bool, "ui-debug", "Show the desktop UI debug window");
     const dev_trace = b.option(bool, "dev-trace", "Compile GUI flow-trace log lines (frame, RPC, paste, refresh breadcrumbs); dev builds only");
@@ -427,3 +427,12 @@ const BrowserBackendKind = enum {
     native_webview,
     stub,
 };
+
+/// Zig 0.17 caches the build configuration without hashing the environment,
+/// so a cached configuration would keep stale values. Reading the environment
+/// therefore opts this build out of that cache, matching Zig 0.16 where
+/// `build()` always ran.
+fn envVar(b: *std.Build, name: []const u8) ?[]const u8 {
+    b.graph.poisonCache();
+    return b.graph.environ_map.get(name);
+}

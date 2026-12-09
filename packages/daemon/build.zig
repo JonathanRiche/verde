@@ -13,14 +13,14 @@ pub fn build(b: *std.Build) void {
     const fff_c_module = fff.addFffCModule(b, b.path("../../vendor/fff"), target, optimize);
     const build_fff = b.option(bool, "build-fff", "Build fff-c with Cargo") orelse true;
     const cargo_target = b.option([]const u8, "fff-cargo-target", "Rust target for fff-c") orelse
-        b.graph.environ_map.get("VERDE_FFF_CARGO_TARGET") orelse fff.windowsRustTarget(target.result);
+        envVar(b, "VERDE_FFF_CARGO_TARGET") orelse fff.windowsRustTarget(target.result);
     const lib_dir = b.option([]const u8, "fff-lib-dir", "Target-matched fff-c library directory") orelse
-        b.graph.environ_map.get("VERDE_FFF_LIB_DIR") orelse
+        envVar(b, "VERDE_FFF_LIB_DIR") orelse
         if (cargo_target) |t| b.pathJoin(&.{ "../../vendor/fff/target", t, "release" }) else "../../vendor/fff/target/release";
     const import_lib = b.option([]const u8, "fff-import-lib", "Windows fff-c import library") orelse
-        b.graph.environ_map.get("VERDE_FFF_IMPORT_LIB") orelse fff.defaultWindowsFffImportLibrary(b, target.result, lib_dir);
+        envVar(b, "VERDE_FFF_IMPORT_LIB") orelse fff.defaultWindowsFffImportLibrary(b, target.result, lib_dir);
     const runtime_lib = b.option([]const u8, "fff-runtime-lib", "Target-matched fff-c runtime") orelse
-        b.graph.environ_map.get("VERDE_FFF_RUNTIME_LIB") orelse b.pathJoin(&.{ lib_dir, fff.fffRuntimeName(target.result.os.tag) });
+        envVar(b, "VERDE_FFF_RUNTIME_LIB") orelse b.pathJoin(&.{ lib_dir, fff.fffRuntimeName(target.result.os.tag) });
     // A native Rust library cannot satisfy a cross-target/glibc-pinned deployment.
     // The container builder supplies a cargo-zigbuild library for those targets.
     if (build_fff and (target.query.glibc_version != null or
@@ -28,7 +28,7 @@ pub fn build(b: *std.Build) void {
         @panic("Cross-target daemon builds need -Dbuild-fff=false and -Dfff-lib-dir pointing to a target-matched fff-c library (see docs/daemon-deployment.md)");
     const cargo = if (build_fff) fff.addFffBuild(b, b.path("../../vendor/fff"), target, cargo_target) else null;
     const version = b.option([]const u8, "version", "Version embedded in verde-daemon") orelse
-        b.graph.environ_map.get("VERDE_VERSION") orelse
+        envVar(b, "VERDE_VERSION") orelse
         "0.0.0";
     const version_z: [:0]const u8 = b.allocator.dupeSentinel(u8, version, 0) catch @panic("OOM");
 
@@ -182,4 +182,13 @@ fn addTestArtifact(
     } else {
         step.dependOn(&tests.step);
     }
+}
+
+/// Zig 0.17 caches the build configuration without hashing the environment,
+/// so a cached configuration would keep stale values. Reading the environment
+/// therefore opts this build out of that cache, matching Zig 0.16 where
+/// `build()` always ran.
+fn envVar(b: *std.Build, name: []const u8) ?[]const u8 {
+    b.graph.poisonCache();
+    return b.graph.environ_map.get(name);
 }

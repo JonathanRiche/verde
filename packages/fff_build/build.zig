@@ -34,7 +34,7 @@ pub fn addFffBuild(
     const cargo_subcommand = if (target.result.os.tag == .linux)
         "rustc"
     else
-        b.graph.environ_map.get("VERDE_FFF_CARGO_SUBCOMMAND") orelse
+        envVar(b, "VERDE_FFF_CARGO_SUBCOMMAND") orelse
             if (cross_compiling_windows) "zigbuild" else "build";
     build_fff.addArg(cargo_subcommand);
     build_fff.addArgs(&.{
@@ -55,7 +55,7 @@ pub fn addFffBuild(
         // retaining an escape hatch for deliberate toolchain upgrades.
         build_fff.setEnvironmentVariable(
             "RUSTUP_TOOLCHAIN",
-            b.graph.environ_map.get("VERDE_FFF_RUST_TOOLCHAIN") orelse "1.95.0",
+            envVar(b, "VERDE_FFF_RUST_TOOLCHAIN") orelse "1.95.0",
         );
     }
     if (cross_compiling_windows and target.result.abi == .gnu) {
@@ -64,7 +64,7 @@ pub fn addFffBuild(
             b.pathJoin(&.{ "..", "..", "scripts", "dev", "windows-toolchain-bin" }),
         ) catch @panic("OOM");
         // Zig 0.17 dropped Run.addPathDir; prepend the wrapper directory to PATH.
-        build_fff.setEnvironmentVariable("PATH", if (b.graph.environ_map.get("PATH")) |path|
+        build_fff.setEnvironmentVariable("PATH", if (envVar(b, "PATH")) |path|
             b.fmt("{s}{c}{s}", .{ toolchain_bin, std.Io.Dir.path.delimiter, path })
         else
             toolchain_bin);
@@ -79,12 +79,12 @@ pub fn addFffBuild(
         // SOURCE_DATE_EPOCH and permit that deterministic expansion.
         build_fff.setEnvironmentVariable(
             "SOURCE_DATE_EPOCH",
-            b.graph.environ_map.get("SOURCE_DATE_EPOCH") orelse "0",
+            envVar(b, "SOURCE_DATE_EPOCH") orelse "0",
         );
         const reproducible_cflags = "-Wno-error=date-time";
         build_fff.setEnvironmentVariable(
             "CFLAGS_x86_64_pc_windows_gnu",
-            if (b.graph.environ_map.get("CFLAGS_x86_64_pc_windows_gnu")) |value|
+            if (envVar(b, "CFLAGS_x86_64_pc_windows_gnu")) |value|
                 b.fmt("{s} {s}", .{ value, reproducible_cflags })
             else
                 reproducible_cflags,
@@ -149,4 +149,13 @@ pub fn fffRuntimeName(target_os: std.Target.Os.Tag) []const u8 {
         .macos => "libfff_c.dylib",
         else => "libfff_c.so",
     };
+}
+
+/// Zig 0.17 caches the build configuration without hashing the environment,
+/// so a cached configuration would keep stale values. Reading the environment
+/// therefore opts this build out of that cache, matching Zig 0.16 where
+/// `build()` always ran.
+fn envVar(b: *std.Build, name: []const u8) ?[]const u8 {
+    b.graph.poisonCache();
+    return b.graph.environ_map.get(name);
 }

@@ -56,7 +56,7 @@ pub fn build(b: *std.Build) void {
     });
     addTestStep(b, target, optimize, options, remote, test_filters);
     addContractStep(b, target, optimize, options);
-    addAndroidStep(b, optimize, options, ndk_option orelse b.graph.environ_map.get("ANDROID_NDK_HOME"));
+    addAndroidStep(b, optimize, options, ndk_option orelse envVar(b, "ANDROID_NDK_HOME"));
     addJvmStep(b, optimize);
 }
 
@@ -353,4 +353,13 @@ fn addModelSteps(b: *std.Build, options: *std.Build.Step.Options) void {
         run.has_side_effects = true;
         b.step(b.fmt("models-{s}", .{mode}), b.fmt("{s} committed Kotlin and Swift models", .{mode})).dependOn(&run.step);
     }
+}
+
+/// Zig 0.17 caches the build configuration without hashing the environment,
+/// so a cached configuration would keep stale values. Reading the environment
+/// therefore opts this build out of that cache, matching Zig 0.16 where
+/// `build()` always ran.
+fn envVar(b: *std.Build, name: []const u8) ?[]const u8 {
+    b.graph.poisonCache();
+    return b.graph.environ_map.get(name);
 }

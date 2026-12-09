@@ -9,7 +9,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{ .default_target = .{ .cpu_model = .baseline } });
     const optimize = b.standardOptimizeOption(.{});
     const version = b.option([]const u8, "version", "Version embedded in verde-server") orelse
-        b.graph.environ_map.get("VERDE_VERSION") orelse
+        envVar(b, "VERDE_VERSION") orelse
         "0.0.0";
     const version_z: [:0]const u8 = b.allocator.dupeSentinel(u8, version, 0) catch @panic("OOM");
     const build_options = b.addOptions();
@@ -61,4 +61,13 @@ pub fn build(b: *std.Build) void {
     } else {
         test_step.dependOn(&tests.step);
     }
+}
+
+/// Zig 0.17 caches the build configuration without hashing the environment,
+/// so a cached configuration would keep stale values. Reading the environment
+/// therefore opts this build out of that cache, matching Zig 0.16 where
+/// `build()` always ran.
+fn envVar(b: *std.Build, name: []const u8) ?[]const u8 {
+    b.graph.poisonCache();
+    return b.graph.environ_map.get(name);
 }

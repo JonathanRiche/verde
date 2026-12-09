@@ -5,7 +5,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const version = b.option([]const u8, "version", "Version embedded in the desktop binaries") orelse
-        b.graph.environ_map.get("VERDE_VERSION") orelse
+        envVar(b, "VERDE_VERSION") orelse
         "0.0.0";
     if (!isValidVersion(version)) {
         @panic("version must start with an ASCII letter or digit and contain only letters, digits, dot, underscore, plus, and dash");
@@ -24,27 +24,27 @@ pub fn build(b: *std.Build) void {
         (target.result.os.tag == .windows);
     const build_fff_enabled = b.option(bool, "build-fff", "Build the vendored fff-c library with Cargo") orelse true;
     const fff_cargo_target = b.option([]const u8, "fff-cargo-target", "Rust target triple used to build fff-c") orelse
-        b.graph.environ_map.get("VERDE_FFF_CARGO_TARGET") orelse
+        envVar(b, "VERDE_FFF_CARGO_TARGET") orelse
         fff.windowsRustTarget(target.result);
     const fff_target_dir = if (fff_cargo_target) |cargo_target|
         b.pathJoin(&.{ "../../vendor/fff/target", cargo_target, "release" })
     else
         b.pathJoin(&.{ "../../vendor/fff/target", "release" });
     const fff_lib_dir = b.option([]const u8, "fff-lib-dir", "Directory containing the fff-c link library") orelse
-        b.graph.environ_map.get("VERDE_FFF_LIB_DIR") orelse
+        envVar(b, "VERDE_FFF_LIB_DIR") orelse
         fff_target_dir;
     const fff_import_lib = b.option([]const u8, "fff-import-lib", "Exact fff-c import library for Windows builds") orelse
-        b.graph.environ_map.get("VERDE_FFF_IMPORT_LIB") orelse
+        envVar(b, "VERDE_FFF_IMPORT_LIB") orelse
         fff.defaultWindowsFffImportLibrary(b, target.result, fff_lib_dir);
     const fff_runtime_lib = b.option([]const u8, "fff-runtime-lib", "Path to the fff-c runtime library to install") orelse
-        b.graph.environ_map.get("VERDE_FFF_RUNTIME_LIB") orelse
+        envVar(b, "VERDE_FFF_RUNTIME_LIB") orelse
         b.pathJoin(&.{ fff_lib_dir, fff.fffRuntimeName(target.result.os.tag) });
     const webview2_include_dir = b.option([]const u8, "webview2-include-dir", "Directory containing WebView2.h") orelse
-        b.graph.environ_map.get("WEBVIEW2_INCLUDE_DIR");
+        envVar(b, "WEBVIEW2_INCLUDE_DIR");
     const webview2_loader_lib = b.option([]const u8, "webview2-loader-lib", "Exact WebView2 loader import library") orelse
-        b.graph.environ_map.get("WEBVIEW2_LOADER_LIB");
+        envVar(b, "WEBVIEW2_LOADER_LIB");
     const webview2_loader_dll = b.option([]const u8, "webview2-loader-dll", "Path to WebView2Loader.dll to install beside the executable") orelse
-        b.graph.environ_map.get("WEBVIEW2_LOADER_DLL");
+        envVar(b, "WEBVIEW2_LOADER_DLL");
     const fff_root = b.path("../../vendor/fff");
     const fff_c_module = fff.addFffCModule(b, fff_root, target, optimize);
 
@@ -123,7 +123,7 @@ pub fn build(b: *std.Build) void {
     });
     // Opt-in native composition supplied by a separately maintained build.
     // Default artifacts have no external source, payload or system dependency.
-    const integration_source = b.graph.environ_map.get("VERDE_RUNTIME_INTEGRATION_SOURCE");
+    const integration_source = envVar(b, "VERDE_RUNTIME_INTEGRATION_SOURCE");
     const build_options = b.addOptions();
     build_options.addOption([:0]const u8, "version", version_z);
     build_options.addOption(bool, "ui_debug", ui_debug);
@@ -303,7 +303,7 @@ pub fn build(b: *std.Build) void {
             addWindowsSystemLibraries(gui_exe);
         },
         .macos => {
-            if (b.graph.environ_map.get("SDKROOT")) |sdkroot| {
+            if (envVar(b, "SDKROOT")) |sdkroot| {
                 gui_exe.root_module.addFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sdkroot, "System", "Library", "Frameworks" }) });
                 gui_exe.root_module.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdkroot, "usr", "include" }) });
             }
@@ -369,11 +369,11 @@ pub fn build(b: *std.Build) void {
     if (integration_source) |source| {
         if (!std.fs.path.isAbsolute(source)) @panic("Runtime integration source must be absolute");
         const integration_options = b.addOptions();
-        integration_options.addOption([]const u8, "payload_path", b.graph.environ_map.get("VERDE_RUNTIME_INTEGRATION_PAYLOAD") orelse "");
-        integration_options.addOption([]const u8, "payload_sha256", b.graph.environ_map.get("VERDE_RUNTIME_INTEGRATION_PAYLOAD_SHA256") orelse "");
+        integration_options.addOption([]const u8, "payload_path", envVar(b, "VERDE_RUNTIME_INTEGRATION_PAYLOAD") orelse "");
+        integration_options.addOption([]const u8, "payload_sha256", envVar(b, "VERDE_RUNTIME_INTEGRATION_PAYLOAD_SHA256") orelse "");
         const integration_module = b.createModule(.{ .root_source_file = .{ .cwd_relative = source }, .target = target, .optimize = optimize, .link_libc = true });
         integration_module.addImport("runtime_integration_options", integration_options.createModule());
-        if (b.graph.environ_map.get("VERDE_RUNTIME_INTEGRATION_LIBRARIES")) |libraries| {
+        if (envVar(b, "VERDE_RUNTIME_INTEGRATION_LIBRARIES")) |libraries| {
             var names = std.mem.splitScalar(u8, libraries, ',');
             while (names.next()) |name| {
                 if (name.len == 0) @panic("Empty runtime integration library");
@@ -743,7 +743,7 @@ fn windowsCppFlags(compile: *std.Build.Step.Compile) []const []const u8 {
 
 fn addMsvcSystemIncludePaths(b: *std.Build, compile: *std.Build.Step.Compile) void {
     if (compile.rootModuleTarget().abi != .msvc) return;
-    const include_paths = b.graph.environ_map.get("INCLUDE") orelse return;
+    const include_paths = envVar(b, "INCLUDE") orelse return;
     var paths = std.mem.splitScalar(u8, include_paths, ';');
     while (paths.next()) |path| {
         if (!std.ascii.endsWithIgnoreCase(path, "\\winrt") and
@@ -1030,7 +1030,7 @@ fn addMacOSWebViewTestStub(b: *std.Build, compile: *std.Build.Step.Compile) void
 }
 
 fn macOSSDKRoot(b: *std.Build) []const u8 {
-    if (b.graph.environ_map.get("SDKROOT")) |sdkroot| return sdkroot;
+    if (envVar(b, "SDKROOT")) |sdkroot| return sdkroot;
     const candidates = [_][]const u8{
         "/Library/Developer/CommandLineTools/SDKs/MacOSX14.5.sdk",
         "/Library/Developer/CommandLineTools/SDKs/MacOSX14.sdk",
@@ -1041,4 +1041,13 @@ fn macOSSDKRoot(b: *std.Build) []const u8 {
         return sdkroot;
     }
     return "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk";
+}
+
+/// Zig 0.17 caches the build configuration without hashing the environment,
+/// so a cached configuration would keep stale values. Reading the environment
+/// therefore opts this build out of that cache, matching Zig 0.16 where
+/// `build()` always ran.
+fn envVar(b: *std.Build, name: []const u8) ?[]const u8 {
+    b.graph.poisonCache();
+    return b.graph.environ_map.get(name);
 }
