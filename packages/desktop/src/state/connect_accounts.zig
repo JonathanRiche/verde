@@ -898,10 +898,10 @@ const FakeBackend = struct {
             .allocator = a,
             .runtime_id = try a.dupe(u8, row.runtime_id),
             .instance_id = try a.dupe(u8, row.instance_id),
-            .device_id = try a.dupe(u8, "d" ** 32),
-            .device_credential = try a.dupe(u8, "c" ** 64),
+            .device_id = try a.dupe(u8, &@as([32]u8, @splat('d'))),
+            .device_credential = try a.dupe(u8, &@as([64]u8, @splat('c'))),
             .selection = .{
-                .link_id = try a.dupe(u8, "lnk_" ++ "9" ** 32),
+                .link_id = try a.dupe(u8, "lnk_" ++ &@as([32]u8, @splat('9'))),
                 .https_url = try a.dupe(u8, row.https_url),
                 .wss_url = try a.dupe(u8, row.wss_url),
                 .spki_sha256 = try a.dupe(u8, row.spki_sha256),
@@ -1016,11 +1016,11 @@ fn fixtureRow(comptime n: u8, label: []const u8) connect_client.RuntimeRow {
     return .{
         .selection_key = @constCast("ws-" ++ [_]u8{n}),
         .link_id = @constCast(""),
-        .runtime_id = @constCast(&([_]u8{n} ** 32)),
-        .instance_id = @constCast("e" ** 32),
+        .runtime_id = @constCast(&(@as([32]u8, @splat(n)))),
+        .instance_id = @constCast(&@as([32]u8, @splat('e'))),
         .https_url = @constCast("https://w-pilot-0" ++ [_]u8{n} ++ ".example"),
         .wss_url = @constCast("wss://w-pilot-0" ++ [_]u8{n} ++ ".example/ws"),
-        .spki_sha256 = @constCast("A" ** 43),
+        .spki_sha256 = @constCast(&@as([43]u8, @splat('A'))),
         .label = @constCast(label),
     };
 }
@@ -1033,7 +1033,7 @@ test "an existing Connect profile becomes one account; its other machines link w
     var host: FakeHost = .{ .allocator = a, .backend = &backend };
     defer host.deinit();
     // Migration: today's single profile bound to pilot-02, labeled for the account.
-    const existing = try host.add("Verde Cloud", "https://cloud.verdeai.dev", &([_]u8{'2'} ** 32), "https://w-pilot-02.example");
+    const existing = try host.add("Verde Cloud", "https://cloud.verdeai.dev", &(@as([32]u8, @splat('2'))), "https://w-pilot-02.example");
     defer a.free(existing);
     a.free(try host.add("Home lab", "https://connect.example", null, null));
 
@@ -1087,7 +1087,7 @@ test "a refused bootstrap removes the profile it created and the wizard can borr
     var backend: FakeBackend = .{ .allocator = a, .rows = &rows, .destroyed = &destroyed };
     var host: FakeHost = .{ .allocator = a, .backend = &backend };
     defer host.deinit();
-    const existing = try host.add("Verde Cloud", "https://cloud.verdeai.dev", &([_]u8{'2'} ** 32), "https://w-pilot-02.example");
+    const existing = try host.add("Verde Cloud", "https://cloud.verdeai.dev", &(@as([32]u8, @splat('2'))), "https://w-pilot-02.example");
     defer a.free(existing);
     var state: State = .{};
     defer state.deinit(a);

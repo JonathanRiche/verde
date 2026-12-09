@@ -85,8 +85,7 @@ fn load(
     errdefer std.crypto.secureZero(u8, &encryption_secret);
     const signing = std.crypto.sign.Ed25519.KeyPair.generateDeterministic(signing_seed) catch
         return error.InvalidConnectKeyFile;
-    const encryption_public = std.crypto.dh.X25519.recoverPublicKey(encryption_secret) catch
-        return error.InvalidConnectKeyFile;
+    const encryption_public = std.crypto.dh.X25519.recoverPublicKey(encryption_secret);
     return .{
         .signing = signing,
         .encryption = .{ .secret_key = encryption_secret, .public_key = encryption_public },

@@ -196,7 +196,7 @@ test "externally encoded fixture" {
 
 test "header validation and limits" {
     const gpa = testing.allocator;
-    const px = [_]u8{0} ** (4 * 4 * 4);
+    const px = @as([4 * 4 * 4]u8, @splat(0));
     const enc = try png.encodeRgba(gpa, &px, 4, 4, .{});
     defer gpa.free(enc);
     try testing.expectError(error.ImageTooLarge, png.decode(gpa, enc, .{ .max_width = 3 }));

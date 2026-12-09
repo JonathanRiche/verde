@@ -856,7 +856,7 @@ pub const Client = struct {
             return err;
         };
         var host_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
-        const host_name = uri.getHost(&host_buffer) catch |err| {
+        const host_name = std.Io.net.HostName.fromUri(uri, &host_buffer) catch |err| {
             runtime_log.diagnostic("codex.connectWebSocket getHost failed: {s}", .{@errorName(err)});
             return err;
         };
@@ -999,7 +999,7 @@ pub const Client = struct {
         if (!ownedChildRunning(url, caller_holds_lock)) return null;
         const uri = try std.Uri.parse(url);
         var host_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
-        const host = (try uri.getHost(&host_buffer)).bytes;
+        const host = (try std.Io.net.HostName.fromUri(uri, &host_buffer)).bytes;
         const port = uri.port orelse return error.MissingWebSocketPort;
         const stream = (if (attempts <= 1)
             try self.tryConnectWebSocket(uri, host, port)
@@ -5623,7 +5623,7 @@ test "child transcript entries cap oversized tool output" {
     var writer: std.Io.Writer.Allocating = .init(allocator);
     defer writer.deinit();
 
-    const output = "x" ** (CHILD_TRANSCRIPT_OUTPUT_LIMIT + 32);
+    const output = &@as([CHILD_TRANSCRIPT_OUTPUT_LIMIT + 32]u8, @splat('x'));
     try writeChildToolResultEntry(allocator, &writer.writer, "child-cmd-2", true, output);
 
     const line = writer.written();

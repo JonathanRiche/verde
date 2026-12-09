@@ -71,7 +71,7 @@ fn rememberModelEfforts(models: []const provider_types.ModelInfo, current_model:
     defer effort_cache.mutex.unlock();
     for (models) |model| {
         const values = model.grok_effort_values orelse continue;
-        var set: EffortSet = .initEmpty();
+        var set: EffortSet = .empty;
         for (values) |value| {
             if (parseEffort(value)) |effort| set.insert(effort);
         }
@@ -951,7 +951,7 @@ test "parseAvailableModelsAlloc keeps per-model reasoning efforts and clamps req
     try std.testing.expectEqual(ReasoningEffort.low, clampEffortForModel(cachedModelEfforts("grok-4.6"), .minimal));
     // Unknown models keep the request.
     try std.testing.expectEqual(ReasoningEffort.xhigh, clampEffortForModel(cachedModelEfforts("grok-mini"), .xhigh));
-    var high_only: EffortSet = .initEmpty();
+    var high_only: EffortSet = .empty;
     high_only.insert(.high);
     try std.testing.expectEqual(ReasoningEffort.high, clampEffortForModel(high_only, .low));
 }

@@ -297,13 +297,13 @@ const TestTransport = struct {
         if (params != .object or parsed.request.target == null) return error.InvalidRequest;
         if (std.mem.eql(u8, parsed.request.method, access_protocol.METHOD_DAEMON_PAIRING_EXCHANGE)) {
             try std.testing.expectEqualStrings(
-                "a" ** access_protocol.SECRET_HEX_BYTES,
+                &@as([access_protocol.SECRET_HEX_BYTES]u8, @splat('a')),
                 params.object.get("pairing_token").?.string,
             );
-            try std.testing.expectEqualStrings("c" ** 32, params.object.get("client_nonce").?.string);
+            try std.testing.expectEqualStrings(&@as([32]u8, @splat('c')), params.object.get("client_nonce").?.string);
         } else if (std.mem.eql(u8, parsed.request.method, access_protocol.METHOD_DAEMON_DEVICE_AUTHENTICATE)) {
             try std.testing.expectEqualStrings(
-                "b" ** access_protocol.SECRET_HEX_BYTES,
+                &@as([access_protocol.SECRET_HEX_BYTES]u8, @splat('b')),
                 params.object.get("device_credential").?.string,
             );
         } else if (std.mem.eql(u8, parsed.request.method, connect_protocol.METHOD_BOOTSTRAP_CONSUME)) {
@@ -331,9 +331,9 @@ test "access bridges deliberately reveal only transient daemon request secrets" 
     const pairing_request: access_protocol.PairingGrantExchangeRequest = .{
         .access_protocol_version = access_protocol.ACCESS_PROTOCOL_VERSION,
         .grant_id = "fedcba9876543210fedcba9876543210",
-        .pairing_token = .{ .bytes = "a" ** access_protocol.SECRET_HEX_BYTES },
+        .pairing_token = .{ .bytes = &@as([access_protocol.SECRET_HEX_BYTES]u8, @splat('a')) },
         .device_label = "Test device",
-        .client_nonce = "c" ** 32,
+        .client_nonce = &@as([32]u8, @splat('c')),
     };
     const generic = try protocol.encodeTargetedRequest(
         std.testing.allocator,
@@ -343,7 +343,7 @@ test "access bridges deliberately reveal only transient daemon request secrets" 
         target,
     );
     defer std.testing.allocator.free(generic);
-    try std.testing.expect(std.mem.indexOf(u8, generic, "a" ** access_protocol.SECRET_HEX_BYTES) == null);
+    try std.testing.expect(std.mem.indexOf(u8, generic, &@as([access_protocol.SECRET_HEX_BYTES]u8, @splat('a'))) == null);
     try std.testing.expect(std.mem.indexOf(u8, generic, access_protocol.REDACTED_SECRET) != null);
 
     var daemon = testDaemon();
@@ -357,7 +357,7 @@ test "access bridges deliberately reveal only transient daemon request secrets" 
     const authenticate_request: access_protocol.DeviceAuthenticateRequest = .{
         .access_protocol_version = access_protocol.ACCESS_PROTOCOL_VERSION,
         .device_id = "0123456789abcdef0123456789abcdef",
-        .device_credential = .{ .bytes = "b" ** access_protocol.SECRET_HEX_BYTES },
+        .device_credential = .{ .bytes = &@as([access_protocol.SECRET_HEX_BYTES]u8, @splat('b')) },
         .requested_scopes = &.{"runtime:read"},
     };
     const authenticate_result = try daemon.callSecretMethodTargetedWith(
@@ -458,7 +458,7 @@ test "Unix transport preserves cancellation through buffered readers and writers
     vtable.netRead = Fixture.read;
     vtable.netClose = Fixture.close;
     for ([_]bool{ false, true }) |cancel_write| {
-        for ([_][]const u8{ "{}", "x" ** 8192 }) |request| {
+        for ([_][]const u8{ "{}", &@as([8192]u8, @splat('x')) }) |request| {
             var fixture: Fixture = .{ .cancel_write = cancel_write };
             const io: std.Io = .{ .userdata = &fixture, .vtable = &vtable };
             try std.testing.expectError(error.Canceled, tryUnix(io, std.testing.allocator, "/hermetic-unused.sock", request));

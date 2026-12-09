@@ -121,7 +121,7 @@ pub fn open(
     const ciphertext = raw[HEADER_LEN .. raw.len - TAG_LENGTH];
     const tag = raw[raw.len - TAG_LENGTH ..][0..TAG_LENGTH].*;
 
-    const recipient_public = X25519.recoverPublicKey(recipient_secret) catch return error.AuthenticationFailed;
+    const recipient_public = X25519.recoverPublicKey(recipient_secret);
     const shared = X25519.scalarmult(recipient_secret, ephemeral_public) catch return error.InvalidEnvelope;
     var keys = deriveKeys(shared, ephemeral_public, recipient_public);
     defer keys.clear();
@@ -148,7 +148,7 @@ fn sealWithEphemeralSeed(
 ) SealError![]u8 {
     if (plaintext.len > MAX_PLAINTEXT_LEN) return error.PlaintextTooLarge;
 
-    var ephemeral = KeyPair.generateDeterministic(ephemeral_seed) catch return error.WeakPublicKey;
+    var ephemeral = KeyPair.generateDeterministic(ephemeral_seed);
     defer std.crypto.secureZero(u8, &ephemeral.secret_key);
     const shared = X25519.scalarmult(ephemeral.secret_key, recipient_public) catch return error.WeakPublicKey;
     var keys = deriveKeys(shared, ephemeral.public_key, recipient_public);
@@ -234,7 +234,7 @@ fn tamperedEnvelope(allocator: std.mem.Allocator, envelope: []const u8, index: u
 }
 
 test "push seal matches the fixed vector" {
-    const recipient = try KeyPair.generateDeterministic(vector_recipient_secret);
+    const recipient = KeyPair.generateDeterministic(vector_recipient_secret);
     try testing.expectEqualSlices(u8, &vector_recipient_public, &recipient.public_key);
 
     const envelope = try sealWithEphemeralSeed(testing.allocator, vector_recipient_public, vector_plaintext, vector_ephemeral_seed);

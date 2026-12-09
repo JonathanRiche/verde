@@ -725,7 +725,7 @@ test "pull request eligibility needs a pushed GitHub feature branch ahead of the
     try testing.expect(validateText("Add dark mode", "body") == null);
     try testing.expectEqualStrings("invalid_params", validateText("  ", "").?.code);
     try testing.expect(validateText("two\nlines", "") != null);
-    try testing.expect(validateText("t" ** (MAX_TITLE_BYTES + 1), "") != null);
+    try testing.expect(validateText(&@as([MAX_TITLE_BYTES + 1]u8, @splat('t')), "") != null);
 }
 
 test "gh arguments never prompt, push or guess the repository" {

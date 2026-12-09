@@ -204,7 +204,7 @@ test "emoji validation accepts single emoji and rejects text" {
             return error.TestExpectedValid;
         }
     }
-    for ([_][]const u8{ "", "a", "ok", "👍👍", "👍 ", " 👍", "🇫", "👍a", "\u{200D}", "\u{FE0F}", "<b>", "x" ** 70 }) |text| {
+    for ([_][]const u8{ "", "a", "ok", "👍👍", "👍 ", " 👍", "🇫", "👍a", "\u{200D}", "\u{FE0F}", "<b>", &@as([70]u8, @splat('x')) }) |text| {
         if (validEmoji(text)) {
             std.debug.print("accepted {s}\n", .{text});
             return error.TestExpectedInvalid;

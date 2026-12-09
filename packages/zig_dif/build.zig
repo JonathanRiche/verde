@@ -26,6 +26,6 @@ pub fn build(b: *std.Build) void {
     exe_tests.root_module.addImport("zig_treesitter", zig_treesitter.module("zig_treesitter"));
     test_step.dependOn(&b.addRunArtifact(exe_tests).step);
 
-    const fmt_check = b.addFmt(.{ .paths = &.{ "src", "build.zig", "build.zig.zon" }, .check = true });
+    const fmt_check = b.addFmt(.{ .paths = b.pathList(&.{ "src", "build.zig", "build.zig.zon" }), .check = true });
     test_step.dependOn(&fmt_check.step);
 }

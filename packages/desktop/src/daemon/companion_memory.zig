@@ -213,7 +213,7 @@ fn matchEntry(line: []const u8, memory_id: ?[]const u8, text: ?[]const u8) ?[16]
     if (memory_id) |wanted| return if (std.mem.eql(u8, wanted, &entry_id)) entry_id else null;
     const wanted = text orelse return null;
     const entry = std.mem.trim(u8, std.mem.trimStart(u8, line[0..marker], "- "), " \t");
-    if (wanted.len > 0 and (std.ascii.eqlIgnoreCase(entry, wanted) or std.ascii.indexOfIgnoreCase(entry, wanted) != null)) return entry_id;
+    if (wanted.len > 0 and (std.ascii.eqlIgnoreCase(entry, wanted) or std.ascii.findIgnoreCase(entry, wanted) != null)) return entry_id;
     return null;
 }
 

@@ -103,7 +103,7 @@ pub fn buildCandidates(roster: *const companion_roster, context: Context, query:
     for (roster.items(), 0..) |*entry, index| {
         const name = entry.name.slice();
         if (name.len == 0) continue;
-        if (query.len > 0 and std.ascii.indexOfIgnoreCase(name, query) == null) continue;
+        if (query.len > 0 and std.ascii.findIgnoreCase(name, query) == null) continue;
         var candidate: Candidate = .{ .index = index };
         candidate.started = context.started_by.len > 0 and entry.id.eql(context.started_by);
         candidate.disabled = !candidate.started and !inScope(entry, context.workspace_id);
@@ -739,7 +739,7 @@ pub const Remembered = struct {
 pub fn parseRemembered(role_is_system: bool, author: []const u8, body: []const u8, failed: bool) ?Remembered {
     if (!role_is_system or failed) return null;
     const head = body[0..@min(body.len, 200)];
-    if (std.ascii.indexOfIgnoreCase(author, "remember") == null and std.ascii.indexOfIgnoreCase(head, "remember") == null) return null;
+    if (std.ascii.findIgnoreCase(author, "remember") == null and std.ascii.findIgnoreCase(head, "remember") == null) return null;
     const memory_id = jsonStringField(body, "memory_id") orelse return null;
     if (memory_id.len < 6 or memory_id.len > 32) return null;
     for (memory_id) |byte| if (!std.ascii.isHex(byte)) return null;
@@ -770,8 +770,8 @@ pub fn parseSelfTool(role_is_system: bool, author: []const u8, body: []const u8,
         .{ .token = "set_scope", .tool = .scope },
     };
     // "forget" is a common word: only the tool title (or a body that starts with it) counts.
-    if (std.ascii.indexOfIgnoreCase(author, "forget") != null or std.ascii.startsWithIgnoreCase(head, "forget")) {
-        if (std.ascii.indexOfIgnoreCase(author, "update_") == null) {
+    if (std.ascii.findIgnoreCase(author, "forget") != null or std.ascii.startsWithIgnoreCase(head, "forget")) {
+        if (std.ascii.findIgnoreCase(author, "update_") == null) {
             // Nothing matched: no change, no chip.
             const none = std.mem.indexOf(u8, body, "\"forgotten\":false") != null or std.mem.indexOf(u8, body, "\"forgotten\":0") != null or
                 std.mem.indexOf(u8, body, "\"forgotten\": false") != null or std.mem.indexOf(u8, body, "\"forgotten\": 0") != null;
@@ -779,7 +779,7 @@ pub fn parseSelfTool(role_is_system: bool, author: []const u8, body: []const u8,
         }
     }
     for (names) |entry| {
-        if (std.ascii.indexOfIgnoreCase(author, entry.token) == null and std.ascii.indexOfIgnoreCase(head, entry.token) == null) continue;
+        if (std.ascii.findIgnoreCase(author, entry.token) == null and std.ascii.findIgnoreCase(head, entry.token) == null) continue;
         if (entry.tool == .look) {
             if (jsonStringField(body, "name")) |name| if (name.len > 0) return .{ .tool = .rename, .name = name };
         }
@@ -792,7 +792,7 @@ pub fn parseSelfTool(role_is_system: bool, author: []const u8, body: []const u8,
 pub fn openChatMatchesThread(role_is_system: bool, author: []const u8, body: []const u8, failed: bool, thread_id: []const u8) bool {
     if (!role_is_system or failed or thread_id.len == 0) return false;
     const head = body[0..@min(body.len, 200)];
-    if (std.ascii.indexOfIgnoreCase(author, "open_chat") == null and std.ascii.indexOfIgnoreCase(head, "open_chat") == null) return false;
+    if (std.ascii.findIgnoreCase(author, "open_chat") == null and std.ascii.findIgnoreCase(head, "open_chat") == null) return false;
     return jsonHasStringField(body, "local_thread_id", thread_id) or jsonHasStringField(body, "thread_id", thread_id);
 }
 
@@ -994,7 +994,7 @@ pub const Captured = struct {
 };
 
 const Session = struct {
-    jobs: [MAX_JOBS]?*Job = [_]?*Job{null} ** MAX_JOBS,
+    jobs: [MAX_JOBS]?*Job = @splat(null),
     asked: [MAX_ASKED]Asked = undefined,
     asked_count: usize = 0,
     cards: [MAX_CARDS]Card = undefined,

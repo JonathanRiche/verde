@@ -112,7 +112,7 @@ fn addTestStep(
     run_smoke.expectExitCode(0);
     test_step.dependOn(&run_smoke.step);
 
-    const fmt_check = b.addFmt(.{ .paths = &.{ "src", "build.zig", "build.zig.zon" }, .check = true });
+    const fmt_check = b.addFmt(.{ .paths = b.pathList(&.{ "src", "build.zig", "build.zig.zon" }), .check = true });
     unit_step.dependOn(&fmt_check.step);
 }
 

@@ -46,7 +46,7 @@ test "push open agrees with the A-12 daemon vector through the stored record" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const pair = try seal.KeyPair.generateDeterministic(vector_secret);
+    const pair = seal.KeyPair.generateDeterministic(vector_secret);
     try expect(std.mem.eql(u8, &pair.public_key, &vector_public));
     const stored = try record(a, pair, runtime_id);
     // Cross-implementation decrypt: the record's secret opens the daemon vector.
@@ -66,8 +66,8 @@ test "push open rejects tamper, wrong key, newer version and foreign runtime gen
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const device = try seal.KeyPair.generateDeterministic(hex("3333333333333333333333333333333333333333333333333333333333333333"));
-    const wrong = try seal.KeyPair.generateDeterministic(hex("4444444444444444444444444444444444444444444444444444444444444444"));
+    const device = seal.KeyPair.generateDeterministic(hex("3333333333333333333333333333333333333333333333333333333333333333"));
+    const wrong = seal.KeyPair.generateDeterministic(hex("4444444444444444444444444444444444444444444444444444444444444444"));
     const keys = [_]push.OpenKey{.{ .host_id = "home", .record_base64 = try record(a, device, runtime_id) }};
     const envelope = try seal.seal(a, std.testing.io, device.public_key, try daemonPayload(a, "failed", runtime_id, "boom"));
 
@@ -79,7 +79,7 @@ test "push open rejects tamper, wrong key, newer version and foreign runtime gen
         .{ .envelope = envelope, .keys = &.{}, .code = "no_key" },
         .{ .envelope = envelope, .keys = &.{.{ .host_id = "home", .record_base64 = "bm90IGEgcmVjb3Jk" }}, .code = "no_key" },
         .{ .envelope = "not base64!", .keys = &keys, .code = "invalid_envelope" },
-        .{ .envelope = "A" ** (seal.MAX_ENVELOPE_LEN + 1), .keys = &keys, .code = "envelope_too_large" },
+        .{ .envelope = &@as([seal.MAX_ENVELOPE_LEN + 1]u8, @splat('A')), .keys = &keys, .code = "envelope_too_large" },
     };
     for (cases) |case| {
         const model = try push.open(a, try request(a, case.envelope, case.keys, &.{}));
@@ -117,7 +117,7 @@ test "push open dedupes against recently shown keys and exports through the C AB
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const device = try seal.KeyPair.generateDeterministic(hex("5555555555555555555555555555555555555555555555555555555555555555"));
+    const device = seal.KeyPair.generateDeterministic(hex("5555555555555555555555555555555555555555555555555555555555555555"));
     const keys = [_]push.OpenKey{.{ .host_id = "home", .record_base64 = try record(a, device, runtime_id) }};
     const envelope = try seal.seal(a, std.testing.io, device.public_key, try daemonPayload(a, "input_needed", runtime_id, "Which branch?"));
     const first = try push.open(a, try request(a, envelope, &keys, &.{"home:turn-0:input_needed"}));
@@ -251,7 +251,7 @@ fn count(batch: V, tag: []const u8) usize {
 test "push_register stores one key per host and registers the public key" {
     var f = try Fixture.init(&.{ "chat:read", "device:write" });
     defer f.deinit();
-    const seed = [_]u8{9} ** 32;
+    const seed = @as([32]u8, @splat(9));
     const seed64 = try @import("auth.zig").encode64(f.a(), &seed);
     var batch = try f.intent("push_register", .{ .platform = "android", .send_token = "relay-send-token", .key_seed_base64 = seed64 });
     const get = find(batch, "secure_store_get", "/home/push").?;
@@ -260,7 +260,7 @@ test "push_register stores one key per host and registers the public key" {
     const stored = try @import("auth.zig").decode64(f.a(), p.s(put, "value_base64"));
     try expect(std.mem.indexOf(u8, stored, "relay-send-token") == null);
     const parsed = push.parseRecord(f.a(), stored).?;
-    const expected = try seal.KeyPair.generateDeterministic(seed);
+    const expected = seal.KeyPair.generateDeterministic(seed);
     var public_text: [43]u8 = undefined;
     try eql(b64url.Encoder.encode(&public_text, &expected.public_key), parsed.public_key);
     try eql(runtime_id, parsed.runtime_id);
@@ -284,7 +284,7 @@ test "push_register stores one key per host and registers the public key" {
     try eql("All green", model.body);
 
     // A token refresh reuses the stored key without rewriting it.
-    batch = try f.intent("push_register", .{ .platform = "android", .send_token = "rotated", .key_seed_base64 = try @import("auth.zig").encode64(f.a(), &([_]u8{7} ** 32)) });
+    batch = try f.intent("push_register", .{ .platform = "android", .send_token = "rotated", .key_seed_base64 = try @import("auth.zig").encode64(f.a(), &(@as([32]u8, @splat(7)))) });
     batch = try f.answer(find(batch, "secure_store_get", "/home/push").?, try @import("auth.zig").decode64(f.a(), p.s(put, "value_base64")));
     try expect(find(batch, "secure_store_put", "/push") == null);
     const again = try h.parse(f.a(), try @import("auth.zig").decode64(f.a(), f.host.state.rpc.calls[f.host.state.rpc.calls.len - 1].body_base64));
@@ -315,7 +315,7 @@ test "sign out wipes chat drafts, push key, attention and the chat index" {
     var f = try Fixture.init(&.{"chat:read"});
     defer f.deinit();
     // One chat record indexed in a previous process, one live loaded thread.
-    const indexed = "ab" ** 32;
+    const indexed = repeatString("ab", 32);
     var tx = try h.Transaction.init(&f.host);
     var threads = try tx.allocator().alloc(chat.Thread, 1);
     threads[0] = .{ .workspace_id = "ws", .id = "t1", .metadata = .{ .local_thread_id = "t1", .title = "Fix build" }, .cwd = "/repo", .loaded = true };
@@ -495,7 +495,7 @@ test "push open passes the companion avatar through and degrades unknown values"
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const device = try seal.KeyPair.generateDeterministic(hex("5555555555555555555555555555555555555555555555555555555555555555"));
+    const device = seal.KeyPair.generateDeterministic(hex("5555555555555555555555555555555555555555555555555555555555555555"));
     const keys = [_]push.OpenKey{.{ .host_id = "home", .record_base64 = try record(a, device, runtime_id) }};
     const Case = struct { companion: ?[]const u8, expect_id: ?[]const u8 = null, look: []const u8 = "cubby", shape: []const u8 = "cube", color: []const u8 = "auto", crew: bool = false };
     const cases = [_]Case{
@@ -525,4 +525,14 @@ test "push open passes the companion avatar through and degrades unknown values"
     }
     // The generic (unopened) model never carries one.
     try expect(push.generic("no_key").companion == null);
+}
+
+/// Comptime replacement for the `**` string repetition removed in Zig 0.17.
+fn repeatString(comptime s: []const u8, comptime n: usize) *const [s.len * n:0]u8 {
+    const repeated = comptime blk: {
+        var buf: [s.len * n:0]u8 = undefined;
+        for (0..n) |i| @memcpy(buf[i * s.len ..][0..s.len], s);
+        break :blk buf;
+    };
+    return &repeated;
 }

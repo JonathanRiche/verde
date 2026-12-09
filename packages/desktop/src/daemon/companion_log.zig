@@ -366,7 +366,7 @@ test "companion log: activity events land in the month file as scrubbed JSON lin
         .summary = "Done.\nUsed key sk-abcdefghijklmnop1234 and token ABCDEFGHIJ0123456789abcdefghij0123 here",
         .outcome = "completed",
     });
-    try appendActivityChecked(io, std.testing.allocator, dir.pref, "cmp_a", .{ .ts_ms = january + 31 * std.time.ms_per_day, .kind = .@"error", .summary = "x" ** 400 });
+    try appendActivityChecked(io, std.testing.allocator, dir.pref, "cmp_a", .{ .ts_ms = january + 31 * std.time.ms_per_day, .kind = .@"error", .summary = &@as([400]u8, @splat('x')) });
 
     const bytes = try dir.read("companions/cmp_a/activity/2026-01.jsonl");
     defer std.testing.allocator.free(bytes);

@@ -920,7 +920,7 @@ pub fn matchApproval(query: []const u8, candidates: []const ApprovalCandidate) A
         if (std.ascii.eqlIgnoreCase(candidate.thread_id, q) or std.ascii.eqlIgnoreCase(title, q)) {
             exact = candidate;
             exact_count += 1;
-        } else if (std.ascii.indexOfIgnoreCase(title, q) != null) {
+        } else if (std.ascii.findIgnoreCase(title, q) != null) {
             partial = candidate;
             partial_count += 1;
         }

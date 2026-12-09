@@ -82,8 +82,8 @@ fn defaultLiteral(comptime value: anytype, comptime suggested: []const u8, compt
         // missing key decodes to the same value the core would send.
         const name = typeName(T, suggested, lang);
         comptime var out: []const u8 = name ++ "(";
-        inline for (@typeInfo(T).@"struct".fields, 0..) |field, i| {
-            out = out ++ (if (i > 0) ", " else "") ++ "`" ++ field.name ++ "`" ++ (if (lang == .kotlin) " = " else ": ") ++ defaultLiteral(@field(value, field.name), name ++ pascal(field.name), lang);
+        inline for (@typeInfo(T).@"struct".field_names, 0..) |field_name, i| {
+            out = out ++ (if (i > 0) ", " else "") ++ "`" ++ field_name ++ "`" ++ (if (lang == .kotlin) " = " else ": ") ++ defaultLiteral(@field(value, field_name), name ++ pascal(field_name), lang);
         }
         return out ++ ")";
     }

@@ -10,6 +10,7 @@ pub fn build(b: *std.Build) void {
     // explicit `-Dcpu=native`.
     const target = b.standardTargetOptions(.{ .default_target = .{ .cpu_model = .baseline } });
     const optimize = b.standardOptimizeOption(.{});
+    const fff_c_module = fff.addFffCModule(b, b.path("../../vendor/fff"), target, optimize);
     const build_fff = b.option(bool, "build-fff", "Build fff-c with Cargo") orelse true;
     const cargo_target = b.option([]const u8, "fff-cargo-target", "Rust target for fff-c") orelse
         b.graph.environ_map.get("VERDE_FFF_CARGO_TARGET") orelse fff.windowsRustTarget(target.result);
@@ -99,7 +100,7 @@ pub fn build(b: *std.Build) void {
     });
     configureDaemonArtifact(daemon_exe, target.result.os.tag);
     if (cargo) |run| daemon_exe.step.dependOn(&run.step);
-    daemon_exe.root_module.addIncludePath(b.path("../../vendor/fff/crates/fff-c/include"));
+    daemon_exe.root_module.addImport("fff_c", fff_c_module);
     fff.addFffLink(daemon_exe, target.result.os.tag, lib_dir, import_lib);
 
     const install_daemon = b.addInstallArtifact(daemon_exe, .{});
@@ -147,7 +148,7 @@ pub fn build(b: *std.Build) void {
     configureDaemonArtifact(daemon_tests, target.result.os.tag);
     daemon_tests.each_lib_rpath = true;
     if (cargo) |run| daemon_tests.step.dependOn(&run.step);
-    daemon_tests.root_module.addIncludePath(b.path("../../vendor/fff/crates/fff-c/include"));
+    daemon_tests.root_module.addImport("fff_c", fff_c_module);
     fff.addFffLink(daemon_tests, target.result.os.tag, lib_dir, import_lib);
     const daemon_test_step = b.step("daemon-test", "Run GUI-free Verde daemon tests");
     addTestArtifact(b, daemon_test_step, daemon_tests, target);

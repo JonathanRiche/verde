@@ -743,7 +743,7 @@ test "Connect bootstrap uses only the explicit secret wire path" {
             "\"runtime_id\":\"0123456789abcdef0123456789abcdef\"," ++
             "\"instance_id\":\"abcdef0123456789abcdef0123456789\"," ++
             "\"device_id\":\"00112233445566778899aabbccddeeff\"," ++
-            "\"device_credential\":\"" ++ ("a" ** access_protocol.SECRET_HEX_BYTES) ++ "\"," ++
+            "\"device_credential\":\"" ++ (&@as([access_protocol.SECRET_HEX_BYTES]u8, @splat('a'))) ++ "\"," ++
             "\"scopes\":[\"runtime:read\",\"chat:write\"]}}",
     );
     defer allocator.free(response);
@@ -780,9 +780,9 @@ test "access result decoders are strict and keep generic secret rendering redact
     defer parsed.deinit();
     var result = try client.decodePairingGrantCreate(&parsed);
     defer std.crypto.secureZero(u8, @constCast(result.pairing_token.reveal()));
-    try std.testing.expectEqualStrings("a" ** access_protocol.SECRET_HEX_BYTES, result.pairing_token.reveal());
+    try std.testing.expectEqualStrings(&@as([access_protocol.SECRET_HEX_BYTES]u8, @splat('a')), result.pairing_token.reveal());
     const generic = try std.json.Stringify.valueAlloc(arena, result, .{});
-    try std.testing.expect(std.mem.indexOf(u8, generic, "a" ** access_protocol.SECRET_HEX_BYTES) == null);
+    try std.testing.expect(std.mem.indexOf(u8, generic, &@as([access_protocol.SECRET_HEX_BYTES]u8, @splat('a'))) == null);
     try std.testing.expect(std.mem.indexOf(u8, generic, access_protocol.REDACTED_SECRET) != null);
 
     const unknown_response =

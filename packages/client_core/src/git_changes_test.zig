@@ -330,7 +330,7 @@ test "git pull request blank create waits for the text, validates, and re-checks
     defer f.deinit();
     _ = try f.intent("git_pr_prepare", .{ .workspace_id = "ws-1", .thread_id = "thread" });
     try f.reply("git.changes.pr_prepare", prepared);
-    const too_long = try f.intent("git_pr_create", .{ .text = "x" ** 257 });
+    const too_long = try f.intent("git_pr_create", .{ .text = &@as([257]u8, @splat('x')) });
     try eql("invalid_title", (try f.receipt(too_long)).@"error".?.code);
     try expect(f.pending("git.changes.pr_create") == 0);
 

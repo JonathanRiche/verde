@@ -152,7 +152,7 @@ queue_len: usize = 0,
 list_wanted: bool = true,
 /// R2 reads wanted, with the companion id they are for (activity, memory,
 /// needs-you take one; crew lists every companion).
-reads_wanted: std.EnumSet(Read) = .initEmpty(),
+reads_wanted: std.EnumSet(Read) = .empty,
 read_id: [96]u8 = undefined,
 read_id_len: usize = 0,
 last_list_started_ms: i64 = 0,

@@ -26,12 +26,12 @@ pub const Reaction = struct {
     count: u32 = 0,
     mine: bool = false,
     /// Companion reactors (shown by avatar).
-    reactors: [MAX_REACTORS]Reactor = [_]Reactor{.{}} ** MAX_REACTORS,
+    reactors: [MAX_REACTORS]Reactor = @as([MAX_REACTORS]Reactor, @splat(.{})),
     reactor_count: usize = 0,
 };
 
 pub const Reactions = struct {
-    items: [MAX_PER_MESSAGE]Reaction = [_]Reaction{.{}} ** MAX_PER_MESSAGE,
+    items: [MAX_PER_MESSAGE]Reaction = @as([MAX_PER_MESSAGE]Reaction, @splat(.{})),
     count: usize = 0,
 
     pub fn slice(self: *const Reactions) []const Reaction {

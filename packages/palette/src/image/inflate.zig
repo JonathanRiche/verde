@@ -40,7 +40,7 @@ const Huffman = struct {
     value: [288]u16,
 
     fn build(h: *Huffman, lens: []const u8) Error!void {
-        var counts = [_]u16{0} ** 17;
+        var counts = @as([17]u16, @splat(0));
         var next_code: [16]u32 = undefined;
         @memset(&h.fast, 0);
         for (lens) |l| counts[l] += 1;
@@ -192,7 +192,7 @@ const fixed_tables = blk: {
     var lit: Huffman = undefined;
     lit.build(&lens) catch unreachable;
     var dist: Huffman = undefined;
-    dist.build(&([_]u8{5} ** 30)) catch unreachable;
+    dist.build(&(@as([30]u8, @splat(5)))) catch unreachable;
     const final = [2]Huffman{ lit, dist };
     break :blk final;
 };
@@ -266,7 +266,7 @@ fn readDynamic(br: *BitReader, lit: *Huffman, dist: *Huffman) Error!void {
     const hdist = br.bits(5) + 1;
     const hclen = br.bits(4) + 4;
     if (hlit > 286 or hdist > 30) return error.InvalidHuffmanTable;
-    var cl_lens = [_]u8{0} ** 19;
+    var cl_lens = @as([19]u8, @splat(0));
     for (0..hclen) |i| cl_lens[order[i]] = @intCast(try br.take(3));
     var cl: Huffman = undefined;
     try cl.build(&cl_lens);

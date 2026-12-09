@@ -1538,13 +1538,13 @@ test "companion validation rejects bad names, enums, colors and a ninth companio
     try env.init();
     defer env.deinit();
     try std.testing.expectError(error.InvalidName, env.create(.{ .name = "   " }));
-    try std.testing.expectError(error.InvalidName, env.create(.{ .name = "x" ** 33 }));
+    try std.testing.expectError(error.InvalidName, env.create(.{ .name = &@as([33]u8, @splat('x')) }));
     try std.testing.expectError(error.InvalidLook, env.create(.{ .name = "A", .look = "vireo" }));
     try std.testing.expectError(error.InvalidShape, env.create(.{ .name = "A", .shape = "star" }));
     try std.testing.expectError(error.InvalidColor, env.create(.{ .name = "A", .color = "#12345" }));
     try std.testing.expectError(error.InvalidColor, env.create(.{ .name = "A", .color = "red" }));
     try std.testing.expectError(error.InvalidParams, env.create(.{ .name = "A", .autonomy = "wild" }));
-    try std.testing.expectError(error.InvalidParams, env.create(.{ .name = "A", .orders = "x" ** 1025 }));
+    try std.testing.expectError(error.InvalidParams, env.create(.{ .name = "A", .orders = &@as([1025]u8, @splat('x')) }));
     try std.testing.expectError(error.InvalidName, parseCreate(.{ .object = .empty }));
     // R1: an explicit brain is required; no "new-chat default".
     try std.testing.expectError(error.InvalidParams, env.create(.{ .name = "A", .provider = "" }));
@@ -1719,7 +1719,7 @@ test "voice context is bounded chronological scoped and excludes tool output" {
     try std.testing.expectEqualStrings("line-4", lines[0].object.get("body").?.string);
     try std.testing.expectEqualStrings("line-11", lines[7].object.get("body").?.string);
     try std.testing.expectEqualStrings("user", lines[0].object.get("role").?.string);
-    try conn.exec("insert into messages(thread_id,sort_index,role,body) values(1,100,1,?)", .{"é" ** 2000});
+    try conn.exec("insert into messages(thread_id,sort_index,role,body) values(1,100,1,?)", .{repeatString("é", 2000)});
     const clipped = try voiceContextAlloc(conn, a, "ws", "moss");
     defer a.free(clipped);
     try std.testing.expect(std.unicode.utf8ValidateSlice(clipped));
@@ -2213,4 +2213,14 @@ test "companion R6: backfill labels only rows a companion provably sent" {
     try message_senders.record(conn, "own-row", HOME_WORKSPACE_ID, a.thread_id, .{ .companion_id = a.id, .name = "Juniper" }, 7);
     _ = try delete(&env.store, std.testing.io, env.arena(), env.pref, a.id);
     try std.testing.expectEqual(@as(i64, 0), try countRows(conn, "select count(*) from message_senders where message_id='own-row'", .{}));
+}
+
+/// Comptime replacement for the `**` string repetition removed in Zig 0.17.
+fn repeatString(comptime s: []const u8, comptime n: usize) *const [s.len * n:0]u8 {
+    const repeated = comptime blk: {
+        var buf: [s.len * n:0]u8 = undefined;
+        for (0..n) |i| @memcpy(buf[i * s.len ..][0..s.len], s);
+        break :blk buf;
+    };
+    return &repeated;
 }

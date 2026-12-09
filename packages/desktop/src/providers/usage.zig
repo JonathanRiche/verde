@@ -765,7 +765,7 @@ test "usage oneLineAlloc keeps the first line and never splits a UTF-8 sequence"
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try std.testing.expectEqualStrings("first", try oneLineAlloc(arena, "  first \nsecond"));
-    const long = "·" ** 150; // 300 bytes of two-byte sequences
+    const long = repeatString("·", 150); // 300 bytes of two-byte sequences
     const cut = try oneLineAlloc(arena, long);
     try std.testing.expect(cut.len <= MAX_LINE_BYTES);
     try std.testing.expect(std.unicode.utf8ValidateSlice(cut));
@@ -823,4 +823,14 @@ test "fx usage reads AI Gateway Token Pass, Codex limits, Grok limits, and sign-
 
     const broken = try fxUsage(arena, null, null, 500);
     try std.testing.expectEqualStrings(Status.@"error", broken.status);
+}
+
+/// Comptime replacement for the `**` string repetition removed in Zig 0.17.
+fn repeatString(comptime s: []const u8, comptime n: usize) *const [s.len * n:0]u8 {
+    const repeated = comptime blk: {
+        var buf: [s.len * n:0]u8 = undefined;
+        for (0..n) |i| @memcpy(buf[i * s.len ..][0..s.len], s);
+        break :blk buf;
+    };
+    return &repeated;
 }

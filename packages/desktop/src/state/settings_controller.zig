@@ -191,7 +191,7 @@ pub const Draft = struct {
     chat_title_provider: app_config.ChatTitleProvider = .codex,
     new_chat_provider: app_config.ChatProvider = .codex,
     /// Indexed by `app_config.ChatProvider`, like `AppConfig.disabled_providers`.
-    disabled_providers: [std.meta.fields(app_config.ChatProvider).len]bool = @splat(false),
+    disabled_providers: [@typeInfo(app_config.ChatProvider).@"enum".field_names.len]bool = @splat(false),
     new_chat_reasoning: app_config.ChatReasoning = .provider_default,
     new_chat_pane_behavior: app_config.NewChatPaneBehavior = .new_pane,
     check_for_updates_automatically: bool = true,

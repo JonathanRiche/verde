@@ -755,12 +755,12 @@ test "program status ignores unknown or missing state" {
 
 test "program status enforces limits and id grammar" {
     try testing.expect(testParse("state=working:abcdefghijklmnopq=1") == .ignored);
-    try testing.expect(testParse("state=working:app=" ++ "a" ** 33) == .ignored);
-    try testing.expect(testParse("state=working:title=" ++ "QUFB" ** 65) == .ignored);
-    try testing.expect(testParse("state=working:msg=" ++ "QUFB" ** 684) == .ignored);
+    try testing.expect(testParse("state=working:app=" ++ &@as([33]u8, @splat('a'))) == .ignored);
+    try testing.expect(testParse("state=working:title=" ++ repeatString("QUFB", 65)) == .ignored);
+    try testing.expect(testParse("state=working:msg=" ++ repeatString("QUFB", 684)) == .ignored);
     try testing.expect(testParse("state=working:id=a/b/c/d/e/f/g/h").report.state.? == .working);
     try testing.expect(testParse("state=working:id=a/b/c/d/e/f/g/h/i") == .ignored);
-    try testing.expect(testParse("state=working:id=" ++ "a" ** 33) == .ignored);
+    try testing.expect(testParse("state=working:id=" ++ &@as([33]u8, @splat('a'))) == .ignored);
     try testing.expect(testParse("state=working:id=a//b") == .ignored);
     try testing.expect(testParse("state=working:id=a,b") == .ignored);
     try testing.expectEqualStrings("build/test", testParse("state=working:id=build/test").report.id);
@@ -1005,8 +1005,8 @@ test "program status names providers and notification titles" {
         try testing.expect(std.meta.stringToEnum(db_types.SurfaceProvider, provider) != null);
     }
     try testing.expect(surfaceProviderForApp("terraform") == null);
-    inline for (@typeInfo(SurfaceStatus).@"enum".fields) |field| {
-        try testing.expect(std.meta.stringToEnum(db_types.SurfaceStatus, field.name) != null);
+    inline for (@typeInfo(SurfaceStatus).@"enum".field_names) |field_name| {
+        try testing.expect(std.meta.stringToEnum(db_types.SurfaceStatus, field_name) != null);
     }
     var buffer: [96]u8 = undefined;
     try testing.expectEqualStrings("Claude Code needs permission", eventTitle(&buffer, "claude-code", .{ .status = .waiting, .kind = .permission }));
@@ -1018,4 +1018,14 @@ test "program status keeps a bounded, bidi-free message" {
     var buffer: [8]u8 = undefined;
     try testing.expectEqualStrings("ab", keptDisplayText("a\u{202e}b", &buffer));
     try testing.expectEqualStrings("ééé", keptDisplayText("éééé", buffer[0..7]));
+}
+
+/// Comptime replacement for the `**` string repetition removed in Zig 0.17.
+fn repeatString(comptime s: []const u8, comptime n: usize) *const [s.len * n:0]u8 {
+    const repeated = comptime blk: {
+        var buf: [s.len * n:0]u8 = undefined;
+        for (0..n) |i| @memcpy(buf[i * s.len ..][0..s.len], s);
+        break :blk buf;
+    };
+    return &repeated;
 }

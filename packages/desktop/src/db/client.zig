@@ -777,8 +777,8 @@ fn dupeOptionalText(allocator: std.mem.Allocator, value: ?[]const u8) !?[]const 
 fn decodeOptionalEnum(comptime Enum: type, raw: ?i64) ?Enum {
     const value = raw orelse return null;
     const enum_value: u8 = @intCast(value);
-    inline for (std.meta.fields(Enum)) |field| {
-        if (field.value == enum_value) return @enumFromInt(enum_value);
+    inline for (@typeInfo(Enum).@"enum".field_values) |field_value| {
+        if (field_value == enum_value) return @enumFromInt(enum_value);
     }
     return null;
 }
@@ -795,8 +795,8 @@ fn optionalTextEqual(actual: ?[]const u8, expected: ?[]const u8) bool {
 
 fn decodeEnumOr(comptime Enum: type, raw: i64, fallback: Enum) Enum {
     const enum_value: u8 = @intCast(raw);
-    inline for (std.meta.fields(Enum)) |field| {
-        if (field.value == enum_value) return @enumFromInt(enum_value);
+    inline for (@typeInfo(Enum).@"enum".field_values) |field_value| {
+        if (field_value == enum_value) return @enumFromInt(enum_value);
     }
     return fallback;
 }

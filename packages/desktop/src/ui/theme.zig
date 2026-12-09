@@ -1310,14 +1310,14 @@ fn parseOmarchyLine(line: []const u8, section: *TomlSection, parsed: *OmarchyPal
     const color = parseHexColor(value) orelse return;
     switch (section.*) {
         .verde => {
-            inline for (std.meta.fields(ThemeColorOverrides)) |field| {
-                if (std.mem.eql(u8, key, field.name)) @field(roles, field.name) = color;
+            inline for (@typeInfo(ThemeColorOverrides).@"struct".field_names) |field_name| {
+                if (std.mem.eql(u8, key, field_name)) @field(roles, field_name) = color;
             }
         },
         .top_level => {
-            inline for (std.meta.fields(OmarchyPalette)) |field| {
-                if (field.type != ?[4]f32) continue;
-                if (std.mem.eql(u8, key, field.name)) @field(parsed, field.name) = color;
+            inline for (@typeInfo(OmarchyPalette).@"struct".field_names, @typeInfo(OmarchyPalette).@"struct".field_types) |field_name, field_type| {
+                if (field_type != ?[4]f32) continue;
+                if (std.mem.eql(u8, key, field_name)) @field(parsed, field_name) = color;
             }
         },
         .other => {},
@@ -1383,8 +1383,8 @@ fn applyOmarchyPalette(parsed: OmarchyPalette, target: *ThemeColors) void {
 }
 
 fn applyRoleOverrides(roles: ThemeColorOverrides, target: *ThemeColors) void {
-    inline for (std.meta.fields(ThemeColorOverrides)) |field| {
-        if (@field(roles, field.name)) |value| @field(target, field.name) = value;
+    inline for (@typeInfo(ThemeColorOverrides).@"struct".field_names) |field_name| {
+        if (@field(roles, field_name)) |value| @field(target, field_name) = value;
     }
 }
 

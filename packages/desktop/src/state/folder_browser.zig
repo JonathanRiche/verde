@@ -58,7 +58,7 @@ pub const FolderBrowser = struct {
     dir: std.ArrayList(u8) = .empty,
     entries: std.ArrayList(Entry) = .empty,
     /// Filter text, or a path when it starts with `/` or `~`.
-    query_storage: [QUERY_CAPACITY + 1]u8 = [_]u8{0} ** (QUERY_CAPACITY + 1),
+    query_storage: [QUERY_CAPACITY + 1]u8 = @as([QUERY_CAPACITY + 1]u8, @splat(0)),
     cursor: usize = 0,
     /// Highlighted row in the filtered list; null means "this folder".
     highlighted: ?usize = null,
@@ -341,7 +341,7 @@ pub const FolderBrowser = struct {
         for (self.entries.items, 0..) |entry, index| {
             if (count == out.len) break;
             if (entry.hidden and !want_hidden) continue;
-            if (text.len > 0 and std.ascii.indexOfIgnoreCase(entry.name, text) == null) continue;
+            if (text.len > 0 and std.ascii.findIgnoreCase(entry.name, text) == null) continue;
             out[count] = index;
             count += 1;
         }

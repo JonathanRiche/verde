@@ -360,7 +360,17 @@ test "ghMessage picks the error line, never gh's advice or a suggested command" 
     // Nothing but advice: a generic line, not the command.
     try testing.expectEqualStrings("gh did not succeed.", ghMessage("  gh pr checkout 4 && git merge origin/main\n"));
     try testing.expectEqualStrings("gh did not succeed.", ghMessage(" \n"));
-    const long = "error: " ++ "\xc3\xa9" ** 200;
+    const long = "error: " ++ repeatString("\xc3\xa9", 200);
     try testing.expect(ghMessage(long).len <= GH_MESSAGE_MAX_BYTES);
     try testing.expect(std.unicode.utf8ValidateSlice(ghMessage(long)));
+}
+
+/// Comptime replacement for the `**` string repetition removed in Zig 0.17.
+fn repeatString(comptime s: []const u8, comptime n: usize) *const [s.len * n:0]u8 {
+    const repeated = comptime blk: {
+        var buf: [s.len * n:0]u8 = undefined;
+        for (0..n) |i| @memcpy(buf[i * s.len ..][0..s.len], s);
+        break :blk buf;
+    };
+    return &repeated;
 }

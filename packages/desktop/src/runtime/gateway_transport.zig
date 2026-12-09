@@ -298,7 +298,7 @@ test "call validation rejects unsafe credentials and unbounded frames" {
     try std.testing.expectError(error.RequestTooLarge, validateCall(.{
         .local_port = 43127,
         .bearer_token = valid_token,
-        .rpc_json = &([_]u8{'x'} ** (MAX_RPC_FRAME_BYTES + 1)),
+        .rpc_json = &(@as([MAX_RPC_FRAME_BYTES + 1]u8, @splat('x'))),
     }));
     try std.testing.expectError(error.InvalidTimeout, validateCall(.{
         .local_port = 43127,

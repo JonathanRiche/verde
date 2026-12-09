@@ -266,7 +266,7 @@ const FrameMetrics = struct {
 const SharedFrame = struct {
     mutex: Mutex = .{},
     slots: [FRAME_SLOT_COUNT][]align(std.heap.page_size_min) u8 = undefined,
-    slot_ready: [FRAME_SLOT_COUNT]bool = [_]bool{false} ** FRAME_SLOT_COUNT,
+    slot_ready: [FRAME_SLOT_COUNT]bool = @as([FRAME_SLOT_COUNT]bool, @splat(false)),
     current_slot: ?u8 = null,
     /// The latest frame came over the frame socket (no shm pixels).
     current_dmabuf: bool = false,

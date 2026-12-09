@@ -46,6 +46,7 @@ pub fn build(b: *std.Build) void {
     const webview2_loader_dll = b.option([]const u8, "webview2-loader-dll", "Path to WebView2Loader.dll to install beside the executable") orelse
         b.graph.environ_map.get("WEBVIEW2_LOADER_DLL");
     const fff_root = b.path("../../vendor/fff");
+    const fff_c_module = fff.addFffCModule(b, fff_root, target, optimize);
 
     if (target.result.os.tag == .windows and (!terminal_backend or !local_ipc or !windows_integrations)) {
         @panic("installable Windows builds require -Dterminal_backend=true -Dlocal_ipc=true -Dwindows_integrations=true");
@@ -263,7 +264,7 @@ pub fn build(b: *std.Build) void {
     const build_fff = if (build_fff_enabled) fff.addFffBuild(b, fff_root, target, fff_cargo_target) else null;
     if (build_fff) |build_step| gui_exe.step.dependOn(&build_step.step);
     if (build_fff) |build_step| daemon_exe.step.dependOn(&build_step.step);
-    daemon_exe.root_module.addIncludePath(b.path("../../vendor/fff/crates/fff-c/include"));
+    daemon_exe.root_module.addImport("fff_c", fff_c_module);
     fff.addFffLink(daemon_exe, target.result.os.tag, fff_lib_dir, fff_import_lib);
     switch (target.result.os.tag) {
         .linux => daemon_exe.root_module.addRPathSpecial("$ORIGIN"),
@@ -273,7 +274,7 @@ pub fn build(b: *std.Build) void {
     gui_exe.root_module.link_libc = true;
     useLibcLinker(gui_exe);
     gui_exe.root_module.addIncludePath(b.path("../../vendor"));
-    gui_exe.root_module.addIncludePath(b.path("../../vendor/fff/crates/fff-c/include"));
+    gui_exe.root_module.addImport("fff_c", fff_c_module);
     fff.addFffLink(gui_exe, target.result.os.tag, fff_lib_dir, fff_import_lib);
     gui_exe.root_module.addCSourceFile(.{
         .file = b.path("../../vendor/stb_image_impl.c"),
@@ -469,9 +470,7 @@ pub fn build(b: *std.Build) void {
         if (target.result.os.tag == .windows) "verde.exe" else "verde",
     )});
     run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| {
-        run_cmd.addArgs(args);
-    }
+    run_cmd.addPassthruArgs();
 
     const run_step = b.step("run", "Run the application");
     run_step.dependOn(&run_cmd.step);
@@ -519,7 +518,7 @@ pub fn build(b: *std.Build) void {
     runtime_tests.root_module.addImport("runtime_integration_test_options", integration_test_options.createModule());
     if (runtime_integration_module) |module| runtime_tests.root_module.addImport("runtime_integration", module);
     if (build_fff) |build_step| runtime_tests.step.dependOn(&build_step.step);
-    runtime_tests.root_module.addIncludePath(b.path("../../vendor/fff/crates/fff-c/include"));
+    runtime_tests.root_module.addImport("fff_c", fff_c_module);
     fff.addFffLink(runtime_tests, target.result.os.tag, fff_lib_dir, fff_import_lib);
     const runtime_test_step = b.step("runtime-test", "Run remote-runtime infrastructure tests (no GUI deps)");
     addTestArtifact(b, runtime_test_step, runtime_tests, target);
@@ -545,7 +544,12 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .link_libc = true,
         });
-        frame_layout_module.addIncludePath(b.path("src/browser/platform"));
+        const frame_socket_c = b.addTranslateC(.{
+            .root_source_file = b.path("src/browser/platform/frame_socket.h"),
+            .target = target,
+            .optimize = optimize,
+        });
+        frame_layout_module.addImport("frame_socket_c", frame_socket_c.createModule());
         const frame_layout_tests = b.addTest(.{ .root_module = frame_layout_module });
         useLibcLinker(frame_layout_tests);
         addTestArtifact(b, test_step, frame_layout_tests, target);
@@ -584,7 +588,7 @@ pub fn build(b: *std.Build) void {
     if (runtime_integration_module) |module| exe_tests.root_module.addImport("runtime_integration", module);
     if (build_fff) |build_step| exe_tests.step.dependOn(&build_step.step);
     exe_tests.root_module.addIncludePath(b.path("../../vendor"));
-    exe_tests.root_module.addIncludePath(b.path("../../vendor/fff/crates/fff-c/include"));
+    exe_tests.root_module.addImport("fff_c", fff_c_module);
     fff.addFffLink(exe_tests, target.result.os.tag, fff_lib_dir, fff_import_lib);
     exe_tests.root_module.addCSourceFile(.{
         .file = b.path("../../vendor/stb_image_impl.c"),
@@ -644,7 +648,7 @@ pub fn build(b: *std.Build) void {
     headless_daemon_it_exe.build_id = .sha1;
     if (build_fff) |build_step| headless_daemon_it_exe.step.dependOn(&build_step.step);
     headless_daemon_it_exe.root_module.addIncludePath(b.path("../../vendor"));
-    headless_daemon_it_exe.root_module.addIncludePath(b.path("../../vendor/fff/crates/fff-c/include"));
+    headless_daemon_it_exe.root_module.addImport("fff_c", fff_c_module);
     fff.addFffLink(headless_daemon_it_exe, target.result.os.tag, fff_lib_dir, fff_import_lib);
     headless_daemon_it_exe.root_module.addCSourceFile(.{
         .file = b.path("../../vendor/stb_image_impl.c"),
@@ -684,7 +688,7 @@ pub fn build(b: *std.Build) void {
         headless_daemon_it_step.dependOn(&headless_daemon_it_exe.step);
     }
 
-    const fmt_check = b.addFmt(.{ .paths = &.{ "src", "build.zig", "build.zig.zon" } });
+    const fmt_check = b.addFmt(.{ .paths = b.pathList(&.{ "src", "build.zig", "build.zig.zon" }) });
     test_step.dependOn(&fmt_check.step);
     test_compile_step.dependOn(&fmt_check.step);
 }
@@ -848,7 +852,7 @@ fn addWindowsManifest(b: *std.Build, version: []const u8) std.Build.LazyPath {
 }
 
 fn windowsNumericVersion(version: []const u8) [4]u16 {
-    const zero = [_]u16{0} ** 4;
+    const zero = @as([4]u16, @splat(0));
     const numeric_version = if (version.len > 1 and
         (version[0] == 'v' or version[0] == 'V') and
         version[1] >= '0' and version[1] <= '9')

@@ -145,8 +145,8 @@ pub fn CascadeMenu(comptime config: CascadeMenuConfig) type {
         item_count: usize = config.item_count orelse 0,
         open: bool = false,
         active_depth: usize = 1,
-        highlighted: DepthArray = [_]?usize{null} ** config.max_depth,
-        scroll_y: ScrollArray = [_]f32{0.0} ** config.max_depth,
+        highlighted: DepthArray = @splat(null),
+        scroll_y: ScrollArray = @as([config.max_depth]f32, @splat(0.0)),
         dragging_scrollbar_depth: ?usize = null,
         scrollbar_drag_offset_y: f32 = 0.0,
         font_metrics: ?text_layout.FontMetrics = null,
@@ -887,7 +887,7 @@ fn rectIntersects(a: draw.Rect, b: draw.Rect) bool {
 test "cascade menu shifts child above forbidden rect and hit tests final rect" {
     const Context = struct {
         selected_path_len: usize = 0,
-        selected_path: [3]usize = [_]usize{99} ** 3,
+        selected_path: [3]usize = @as([3]usize, @splat(99)),
         selected_index: usize = 99,
 
         fn label(_: ?*anyopaque, path: []const usize, index: usize) []const u8 {

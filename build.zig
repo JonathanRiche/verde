@@ -303,10 +303,10 @@ fn addDesktopCommand(
     cmd.setCwd(b.path("packages/desktop"));
 
     if (options.forward_runtime_args) {
-        if (b.args) |args| {
-            cmd.addArg("--");
-            cmd.addArgs(args);
-        }
+        // Zig 0.17 hides `zig build -- <args>` from the configure phase, so
+        // always forward the separator and let the runner append them.
+        cmd.addArg("--");
+        cmd.addPassthruArgs();
     }
 
     return cmd;
@@ -412,7 +412,7 @@ fn appendInstallArgs(b: *std.Build, argv: *std.ArrayList([]const u8)) void {
     const default_install_prefix = if (b.dest_dir != null)
         "/usr"
     else
-        b.build_root.join(b.allocator, &.{"zig-out"}) catch @panic("OOM");
+        b.root.joinString(b.allocator, "zig-out") catch @panic("OOM");
     defer if (b.dest_dir == null) b.allocator.free(default_install_prefix);
 
     const default_install_path = if (b.dest_dir) |dest_dir|

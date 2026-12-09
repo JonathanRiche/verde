@@ -18,7 +18,7 @@ const ev = @import("../../event.zig");
 
 /// set-1 scancode (low byte) → evdev, for keys without the E0 prefix.
 const plain = blk: {
-    var t = [_]u16{0} ** 128;
+    var t = @as([128]u16, @splat(0));
     // 0x01..0x58 coincide with evdev KEY_ESC..KEY_F12 (both derive from the AT set-1 order).
     for (0x01..0x59) |i| t[i] = i;
     t[0x45] = 119; // Pause (Windows drops the E1 1D prefix) → KEY_PAUSE
@@ -45,7 +45,7 @@ const plain = blk: {
 
 /// set-1 scancode (low byte) → evdev, for E0-prefixed (extended) keys.
 const extended = blk: {
-    var t = [_]u16{0} ** 128;
+    var t = @as([128]u16, @splat(0));
     const pairs = [_][2]u16{
         .{ 0x10, 165 }, // previous track
         .{ 0x19, 163 }, // next track

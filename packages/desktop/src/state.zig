@@ -2888,7 +2888,7 @@ const PaletteAdvanceCacheEntry = struct {
 };
 
 var palette_advance_cache: [PALETTE_ADVANCE_CACHE_SLOTS]PaletteAdvanceCacheEntry =
-    .{PaletteAdvanceCacheEntry{}} ** PALETTE_ADVANCE_CACHE_SLOTS;
+    @splat(PaletteAdvanceCacheEntry{});
 var palette_advance_cache_stamp: u64 = 0;
 
 fn paletteCachedGlyphAdvance(text: []const u8, byte_offset: usize, font_size: f32) f32 {

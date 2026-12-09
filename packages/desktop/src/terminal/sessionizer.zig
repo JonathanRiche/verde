@@ -1382,7 +1382,7 @@ const PosixPtyBackend = if (builtin.os.tag == .windows) struct {} else struct {
             _ = setenv("LANG", lang.ptr, 1);
         }
 
-        var argv: [64:null]?[*:0]const u8 = [_:null]?[*:0]const u8{null} ** 64;
+        var argv: [64:null]?[*:0]const u8 = @splat(null);
         const count = @min(command.len, argv.len - 1);
         for (command[0..count], 0..) |arg, index| argv[index] = arg.ptr;
         if (count > 0) _ = std.c.execve(command[0].ptr, &argv, std.c.environ);
@@ -12636,8 +12636,8 @@ fn storeFaultFromEnv(allocator: std.mem.Allocator) !daemon_store.StoreFault {
     defer allocator.free(raw);
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0) return .none;
-    inline for (std.meta.fields(daemon_store.StoreFault)) |field| {
-        if (std.mem.eql(u8, trimmed, field.name)) return @enumFromInt(field.value);
+    inline for (@typeInfo(daemon_store.StoreFault).@"enum".field_names, @typeInfo(daemon_store.StoreFault).@"enum".field_values) |field_name, field_value| {
+        if (std.mem.eql(u8, trimmed, field_name)) return @enumFromInt(field_value);
     }
     return error.InvalidParams;
 }
@@ -14514,8 +14514,8 @@ fn applyConfigUiPatch(config: *app_config.AppConfig, patch: store_protocol.Confi
     config.workspace_scroll_direction = direction;
     config.workspace_scroll_mode = mode;
     if (patch.reduced_motion_parts) |parts| {
-        inline for (std.meta.fields(store_protocol.ConfigReducedMotionPartsPatch)) |field| {
-            if (@field(parts, field.name)) |enabled| @field(config.reduced_motion, field.name) = enabled;
+        inline for (@typeInfo(store_protocol.ConfigReducedMotionPartsPatch).@"struct".field_names) |field_name| {
+            if (@field(parts, field_name)) |enabled| @field(config.reduced_motion, field_name) = enabled;
         }
     }
 }
@@ -22750,9 +22750,9 @@ fn companionMcpIntegration(provider: []const u8) ?provider_mcp.Provider {
 }
 
 test "every harness except custom ACP agents can carry the Verde MCP tools to a companion" {
-    inline for (std.meta.fields(harness.Provider)) |field| {
-        const integration = companionMcpIntegration(field.name);
-        if (std.mem.eql(u8, field.name, "custom_acp")) {
+    inline for (@typeInfo(harness.Provider).@"enum".field_names) |field_name| {
+        const integration = companionMcpIntegration(field_name);
+        if (std.mem.eql(u8, field_name, "custom_acp")) {
             try std.testing.expect(integration == null);
         } else {
             try std.testing.expect(integration != null);
@@ -30501,8 +30501,8 @@ fn jsonBool(value: std.json.Value) ?bool {
 }
 
 fn parseEnum(comptime T: type, text: []const u8) ?T {
-    inline for (std.meta.fields(T)) |field| {
-        if (std.mem.eql(u8, field.name, text)) return @enumFromInt(field.value);
+    inline for (@typeInfo(T).@"enum".field_names, @typeInfo(T).@"enum".field_values) |field_name, field_value| {
+        if (std.mem.eql(u8, field_name, text)) return @enumFromInt(field_value);
     }
     return null;
 }
@@ -32973,7 +32973,7 @@ test "wrong request targets scrub access secrets before rejection" {
     var daemon = Daemon.init(allocator);
     defer daemon.deinit();
     const wrong_runtime = mismatchedTestIdentity(daemon.runtime_id);
-    const secret = "f" ** access_protocol.SECRET_HEX_BYTES;
+    const secret = &@as([access_protocol.SECRET_HEX_BYTES]u8, @splat('f'));
     const cases = [_]struct { method: []const u8, field: []const u8 }{
         .{ .method = access_protocol.METHOD_DAEMON_PAIRING_EXCHANGE, .field = "pairing_token" },
         .{ .method = access_protocol.METHOD_DAEMON_DEVICE_AUTHENTICATE, .field = "device_credential" },
@@ -34293,7 +34293,7 @@ test "Connect bootstrap RPC secret copies are erased and retry is bounded" {
     defer parsed.deinit();
     const secret = parsed.value.object.get("grant_jwt").?.string;
     eraseConnectSecretParams(connect_protocol.METHOD_BOOTSTRAP_CONSUME, parsed.value);
-    try std.testing.expectEqualSlices(u8, &([_]u8{0} ** "secret-bootstrap-grant".len), secret);
+    try std.testing.expectEqualSlices(u8, &@as(["secret-bootstrap-grant".len]u8, @splat(0)), secret);
 
     var attempt: u16 = 0;
     while (attempt < 1_024) : (attempt += 1) {
@@ -34380,9 +34380,9 @@ test "thread sync commit persists across reload and rejects stale provider reads
 
 test "bounded transcript tail keeps the newest rows and never drops the last" {
     const rows = [_]store_protocol.Message{
-        .{ .sort_index = 0, .role = "user", .author = "You", .body = "a" ** 400 },
-        .{ .sort_index = 1, .role = "assistant", .author = "Bot", .body = "b" ** 400 },
-        .{ .sort_index = 2, .role = "assistant", .author = "Bot", .body = "c" ** 400 },
+        .{ .sort_index = 0, .role = "user", .author = "You", .body = &@as([400]u8, @splat('a')) },
+        .{ .sort_index = 1, .role = "assistant", .author = "Bot", .body = &@as([400]u8, @splat('b')) },
+        .{ .sort_index = 2, .role = "assistant", .author = "Bot", .body = &@as([400]u8, @splat('c')) },
     };
     const two_rows = transcriptMessageWireBytes(rows[1]) + transcriptMessageWireBytes(rows[2]);
     const tail = boundedTranscriptTail(&rows, two_rows);
@@ -34592,7 +34592,7 @@ test "pair preset and cap survive create exchange device list and self responses
         defer grant.deinit();
         const grant_result = grant.value.object.get("result").?;
         try expectPresetResponse(grant_result, preset);
-        const exchange = try std.json.Stringify.valueAlloc(a, .{ .id = 2, .method = access_protocol.METHOD_DAEMON_PAIRING_EXCHANGE, .params = .{ .access_protocol_version = 1, .grant_id = grant_result.object.get("grant_id").?.string, .pairing_token = grant_result.object.get("pairing_token").?.string, .device_label = "Preset fixture", .client_nonce = "a" ** 32 } }, .{});
+        const exchange = try std.json.Stringify.valueAlloc(a, .{ .id = 2, .method = access_protocol.METHOD_DAEMON_PAIRING_EXCHANGE, .params = .{ .access_protocol_version = 1, .grant_id = grant_result.object.get("grant_id").?.string, .pairing_token = grant_result.object.get("pairing_token").?.string, .device_label = "Preset fixture", .client_nonce = &@as([32]u8, @splat('a')) } }, .{});
         defer a.free(exchange);
         for (0..2) |_| {
             const exchanged = try daemon.handleRequest(exchange);
@@ -35437,7 +35437,7 @@ test "approval pairing submit list allow deliver once and deny" {
         try expectPairingResponseContains(replay, "\"status\":\"expired\"");
         try std.testing.expect(std.mem.indexOf(u8, replay, grant.object.get("pairing_token").?.string) == null);
     }
-    const exchange = try std.json.Stringify.valueAlloc(a, .{ .id = 5, .method = access_protocol.METHOD_DAEMON_PAIRING_EXCHANGE, .params = .{ .access_protocol_version = 1, .grant_id = grant.object.get("grant_id").?.string, .pairing_token = grant.object.get("pairing_token").?.string, .device_label = "lightning", .client_nonce = "b" ** 32 } }, .{});
+    const exchange = try std.json.Stringify.valueAlloc(a, .{ .id = 5, .method = access_protocol.METHOD_DAEMON_PAIRING_EXCHANGE, .params = .{ .access_protocol_version = 1, .grant_id = grant.object.get("grant_id").?.string, .pairing_token = grant.object.get("pairing_token").?.string, .device_label = "lightning", .client_nonce = &@as([32]u8, @splat('b')) } }, .{});
     defer a.free(exchange);
     const exchanged = try daemon.handleRequest(exchange);
     defer a.free(exchanged);
@@ -36597,7 +36597,7 @@ test "companion standing rules: Richetech manual-only blocks links, watching and
     try std.testing.expectEqualStrings("m-rule", committed.get("source_message_id").?.string);
     const snapshot = (try H.ok(try testPrRpc(&daemon, arena, companion_rules.METHOD_SNAPSHOT_SET, .{ .caller_token = token, .task = "Richetech v0.10.0", .verified_state = "Android build passed", .commitment_id = committed.get("id").?.string }))).get("snapshot").?.object;
     try std.testing.expectEqualStrings("Richetech v0.10.0", snapshot.get("task").?.string);
-    try std.testing.expectEqualStrings("invalid_params", testPrErrorCode(try testPrRpc(&daemon, arena, companion_rules.METHOD_SNAPSHOT_SET, .{ .caller_token = token, .task = "x" ** 401, .verified_state = "ok" })));
+    try std.testing.expectEqualStrings("invalid_params", testPrErrorCode(try testPrRpc(&daemon, arena, companion_rules.METHOD_SNAPSHOT_SET, .{ .caller_token = token, .task = &@as([401]u8, @splat('x')), .verified_state = "ok" })));
     const resolved = (try H.ok(try testPrRpc(&daemon, arena, companion_rules.METHOD_COMMITMENT_UPDATE, .{ .caller_token = token, .id = committed.get("id").?.string, .status = "done" }))).get("commitment").?.object;
     try std.testing.expectEqualStrings("done", resolved.get("status").?.string);
     try std.testing.expectEqual(@as(usize, 0), (try H.ok(try testPrRpc(&daemon, arena, companion_rules.METHOD_COMMITMENT_LIST, .{ .companion_id = companion.id }))).get("commitments").?.array.items.len);

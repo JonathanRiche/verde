@@ -1562,7 +1562,7 @@ test "terminal names: shell · cwd with a duplicate ordinal" {
     try std.testing.expectEqualStrings("fish · verde_workspace (2)", withDuplicateOrdinal(&buf, again.len, 2));
     try std.testing.expectEqualStrings("Terminal", formatTerminalName(&buf, "Terminal", ""));
     // A name that fills the buffer gives up its tail to the suffix.
-    const long = [_]u8{'a'} ** 120;
+    const long = @as([120]u8, @splat('a'));
     const clipped = formatTerminalName(&buf, &long, "");
     try std.testing.expectEqual(buf.len, clipped.len);
     const suffixed = withDuplicateOrdinal(&buf, clipped.len, 3);

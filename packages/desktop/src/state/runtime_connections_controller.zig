@@ -158,7 +158,7 @@ pub const DecodedRowAction = struct { row: usize, action: RowAction };
 
 pub fn decodeRowAction(index: usize) ?DecodedRowAction {
     const raw: usize = index & ((@as(usize, 1) << ACTION_BITS) - 1);
-    if (raw >= @typeInfo(RowAction).@"enum".fields.len) return null;
+    if (raw >= @typeInfo(RowAction).@"enum".field_names.len) return null;
     return .{ .row = index >> ACTION_BITS, .action = @enumFromInt(raw) };
 }
 
@@ -2882,8 +2882,8 @@ test "readiness state machine serializes manifest before providers" {
 }
 
 test "row action encoding round-trips every action for the last profile row and account machines" {
-    inline for (@typeInfo(RowAction).@"enum".fields) |field| {
-        const action: RowAction = @enumFromInt(field.value);
+    inline for (@typeInfo(RowAction).@"enum".field_values) |field_value| {
+        const action: RowAction = @enumFromInt(field_value);
         const decoded = decodeRowAction(encodeRowAction(profile.MAX_PROFILES, action)).?;
         try std.testing.expectEqual(profile.MAX_PROFILES, decoded.row);
         try std.testing.expectEqual(action, decoded.action);
@@ -2901,7 +2901,7 @@ test "pair grant validation follows the access protocol and reset wipes the code
     try std.testing.expectEqual(WizardField.grant_id, validatePairGrantForm(&rc).?.field);
     fillZ(&rc.grant_id_storage, "0123456789abcdef0123456789abcdef");
     try std.testing.expectEqual(WizardField.pairing_code, validatePairGrantForm(&rc).?.field);
-    fillZ(&rc.pairing_code_storage, "ab" ** 32);
+    fillZ(&rc.pairing_code_storage, repeatString("ab", 32));
     try std.testing.expectEqual(WizardField.device_label, validatePairGrantForm(&rc).?.field);
     fillZ(&rc.device_label_storage, "Laptop");
     try std.testing.expect(validatePairGrantForm(&rc) == null);
@@ -2927,8 +2927,8 @@ test "connect form validation rejects non-https control planes" {
 
 test "pair link default name is the host's first label" {
     var buffer: [URL_CAPACITY]u8 = undefined;
-    const grant = "6" ** 32;
-    const code = "7" ** 64;
+    const grant = &@as([32]u8, @splat('6'));
+    const code = &@as([64]u8, @splat('7'));
     try std.testing.expectEqualStrings("richetech", pairLinkDefaultLabel(
         "verde://pair?host=https%3A%2F%2Frichetech.tailc28f01.ts.net&grant_id=" ++ grant ++ "#code=" ++ code,
         &buffer,
@@ -2958,7 +2958,7 @@ test "Pair link import is exact and wipes fragment staging" {
     var rc: State = .{};
     defer rc.deinit(std.testing.allocator);
     const grant = "0123456789abcdef0123456789abcdef";
-    const code = "ab" ** 32;
+    const code = repeatString("ab", 32);
     fillZ(&rc.control_plane_url_storage, "verde://pair?host=https%3A%2F%2Fruntime.example&grant_id=" ++ grant ++ "#code=" ++ code);
     try importPairLink(&rc);
     try std.testing.expectEqualStrings("https://runtime.example", rc.fieldValue(.control_plane_url));
@@ -2970,7 +2970,7 @@ test "Pair link rejects query secrets duplicates and non-origin hosts" {
     var rc: State = .{};
     defer rc.deinit(std.testing.allocator);
     const grant = "0123456789abcdef0123456789abcdef";
-    const code = "ab" ** 32;
+    const code = repeatString("ab", 32);
     const invalid = [_][]const u8{
         "verde://pair?host=https%3A%2F%2Fruntime.example&grant_id=" ++ grant ++ "&code=" ++ code ++ "#code=" ++ code,
         "verde://pair?host=https%3A%2F%2Fruntime.example&host=https%3A%2F%2Fother.example&grant_id=" ++ grant ++ "#code=" ++ code,
@@ -2993,4 +2993,14 @@ test "nearby method focus walks rows, refresh, then methods in display order" {
     try std.testing.expect(!methodFocusEql(.{ .method = .pair }, .rescan));
     try std.testing.expectEqualStrings("richetech", runtimeNameFromUrl("https://richetech.tail1.ts.net"));
     try std.testing.expectEqualStrings("cloud", runtimeNameFromUrl("https://cloud.verdeai.dev:8443/x"));
+}
+
+/// Comptime replacement for the `**` string repetition removed in Zig 0.17.
+fn repeatString(comptime s: []const u8, comptime n: usize) *const [s.len * n:0]u8 {
+    const repeated = comptime blk: {
+        var buf: [s.len * n:0]u8 = undefined;
+        for (0..n) |i| @memcpy(buf[i * s.len ..][0..s.len], s);
+        break :blk buf;
+    };
+    return &repeated;
 }

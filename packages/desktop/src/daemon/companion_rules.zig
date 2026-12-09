@@ -1016,7 +1016,7 @@ test "companion rules: idempotent upserts, stable ids, validation and limits" {
         .{ .input = .{ .scope = "thread", .workspace_id = "ws-rt", .text = "x" } },
         .{ .input = .{ .scope = "global", .text = "   " } },
         .{ .input = .{ .scope = "global", .text = "a\nb" } },
-        .{ .input = .{ .scope = "global", .text = "x" ** 501 } },
+        .{ .input = .{ .scope = "global", .text = &@as([501]u8, @splat('x')) } },
         .{ .input = .{ .id = "rule_nothex", .scope = "global", .text = "x" } },
     }) |case| try std.testing.expectError(error.InvalidParams, upsertRule(conn, arena, juniper.id, case.input, "user", 20));
     // An unknown id without a scope cannot be inserted.
@@ -1157,10 +1157,10 @@ test "companion commitments and snapshot: caps, idempotence, prompt context, pur
     try std.testing.expectEqual(@as(usize, MAX_OPEN_COMMITMENTS + 1), (try listCommitments(conn, arena, juniper.id, true, 0)).len);
 
     // Snapshot caps (refused, not clipped) and replacement.
-    try std.testing.expectError(error.InvalidParams, setSnapshot(conn, arena, juniper.id, .{ .task = "x" ** 401, .verified_state = "ok" }, 200));
-    try std.testing.expectError(error.InvalidParams, setSnapshot(conn, arena, juniper.id, .{ .task = "release", .verified_state = "y" ** 1201 }, 200));
+    try std.testing.expectError(error.InvalidParams, setSnapshot(conn, arena, juniper.id, .{ .task = &@as([401]u8, @splat('x')), .verified_state = "ok" }, 200));
+    try std.testing.expectError(error.InvalidParams, setSnapshot(conn, arena, juniper.id, .{ .task = "release", .verified_state = &@as([1201]u8, @splat('y')) }, 200));
     try std.testing.expectError(error.NotFound, setSnapshot(conn, arena, juniper.id, .{ .task = "release", .verified_state = "ok", .commitment_id = "cmt_0000000000000000" }, 200));
-    _ = try setSnapshot(conn, arena, juniper.id, .{ .task = "x" ** 400, .verified_state = "y" ** 1200 }, 200);
+    _ = try setSnapshot(conn, arena, juniper.id, .{ .task = &@as([400]u8, @splat('x')), .verified_state = &@as([1200]u8, @splat('y')) }, 200);
     const snap = try setSnapshot(conn, arena, juniper.id, .{ .task = "Richetech v0.10.0 release", .verified_state = "Android build passed\niOS pending", .commitment_id = first.commitment.id, .workspace_id = "ws-rt" }, 300);
     try std.testing.expectEqualStrings("Richetech v0.10.0 release", snap.task);
     try std.testing.expectEqual(@as(i64, 300), snap.verified_at_ms);

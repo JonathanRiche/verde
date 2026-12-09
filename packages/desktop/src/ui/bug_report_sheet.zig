@@ -416,7 +416,7 @@ fn appendHit(state: *runtime.AppState, rect: palette.Rect, action: runtime.Palet
 
 /// Runs a clicked or keyboard-activated control.
 pub fn applyControl(state: *runtime.AppState, index: usize) void {
-    if (index >= std.meta.fields(Control).len) return;
+    if (index >= @typeInfo(Control).@"enum".field_names.len) return;
     activate(state, @enumFromInt(index));
 }
 
@@ -438,7 +438,7 @@ pub fn noteClickedHit(state: *runtime.AppState, action: runtime.PaletteModalActi
     const controller = &state.bug_report;
     switch (action) {
         .bug_report_describe_input => controller.focus = .describe,
-        .bug_report_control => if (index < std.meta.fields(Control).len) {
+        .bug_report_control => if (index < @typeInfo(Control).@"enum".field_names.len) {
             controller.focus = @enumFromInt(index);
         },
         else => return,

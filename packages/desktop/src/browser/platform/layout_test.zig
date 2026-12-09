@@ -1,12 +1,12 @@
 //! The Zig mirror (frame_protocol.zig) must match frame_socket.h byte for byte.
 const std = @import("std");
 const p = @import("frame_protocol.zig");
-const c = @cImport(@cInclude("frame_socket.h"));
+const c = @import("frame_socket_c");
 
 fn same(comptime Z: type, comptime C: type) !void {
     try std.testing.expectEqual(@sizeOf(C), @sizeOf(Z));
-    inline for (std.meta.fields(Z)) |f| {
-        try std.testing.expectEqual(@offsetOf(C, f.name), @offsetOf(Z, f.name));
+    inline for (@typeInfo(Z).@"struct".field_names) |f_name| {
+        try std.testing.expectEqual(@offsetOf(C, f_name), @offsetOf(Z, f_name));
     }
 }
 

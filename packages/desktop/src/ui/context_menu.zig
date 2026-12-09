@@ -206,7 +206,7 @@ pub const KeyReleaseCapture = struct {
                 self.code == event.key;
         }
     };
-    keys: [16]?Key = .{null} ** 16,
+    keys: [16]?Key = @splat(null),
 
     pub fn capture(self: *KeyReleaseCapture, event: *const palette.event.KeyEvent) void {
         // A repeat may belong to a key pressed in the webview before the

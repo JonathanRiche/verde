@@ -105,7 +105,7 @@ pub const LiveCommand = struct {
 };
 
 const LiveCommandSlot = struct { commands: []LiveCommand = &.{} };
-const LIVE_COMMAND_SLOTS = std.meta.fields(provider_diagnostics.ErrorCategory).len;
+const LIVE_COMMAND_SLOTS = @typeInfo(provider_diagnostics.ErrorCategory).@"enum".field_names.len;
 /// Latest advertised list per harness (keyed by diagnostics category), kept
 /// for the daemon's lifetime so `provider.slash.list` can merge it with the
 /// static catalog. Refilled by the next session setup after a restart.
@@ -2565,7 +2565,7 @@ fn isAuthError(message: []const u8) bool {
         std.mem.indexOf(u8, message, "unauthorized") != null or
         std.mem.indexOf(u8, message, "sign-in") != null or
         std.mem.indexOf(u8, message, "sign in") != null or
-        std.ascii.indexOfIgnoreCase(message, "credential") != null;
+        std.ascii.findIgnoreCase(message, "credential") != null;
 }
 
 const TEST_HARNESS: Harness = .{

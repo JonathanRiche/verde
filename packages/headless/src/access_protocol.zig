@@ -1042,7 +1042,7 @@ test "access scopes use frozen names and reject aliases or duplicates" {
 test "opaque access identifiers and pairing TTLs are canonical" {
     try validateGrantId("0123456789abcdef0123456789abcdef");
     try validateDeviceId("fedcba9876543210fedcba9876543210");
-    try validateSecret("a" ** SECRET_HEX_BYTES);
+    try validateSecret(&@as([SECRET_HEX_BYTES]u8, @splat('a')));
     try std.testing.expectError(
         error.InvalidGrantId,
         validateGrantId("0123456789ABCDEF0123456789ABCDEF"),
@@ -1075,7 +1075,7 @@ test "pair exchange and WebSocket ticket DTOs have stable object shapes" {
     defer parsed.deinit();
     try std.testing.expectEqual(ACCESS_PROTOCOL_VERSION, parsed.value.access_protocol_version);
     try std.testing.expectEqualStrings("0123456789abcdef0123456789abcdef", parsed.value.grant_id);
-    try std.testing.expectEqualStrings("a" ** SECRET_HEX_BYTES, parsed.value.pairing_token.reveal());
+    try std.testing.expectEqualStrings(&@as([SECRET_HEX_BYTES]u8, @splat('a')), parsed.value.pairing_token.reveal());
     try std.testing.expectEqualStrings("Laptop", parsed.value.device_label);
     try std.testing.expectError(
         error.UnknownField,

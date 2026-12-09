@@ -535,7 +535,7 @@ fn containsPick(list: []const Pick, workspace_id: []const u8, thread_id: []const
 
 fn pickMatches(query: []const u8, title: []const u8, where: []const u8) bool {
     if (query.len == 0) return true;
-    return std.ascii.indexOfIgnoreCase(title, query) != null or std.ascii.indexOfIgnoreCase(where, query) != null;
+    return std.ascii.findIgnoreCase(title, query) != null or std.ascii.findIgnoreCase(where, query) != null;
 }
 
 /// Up/Down (or Left/Right) on the picker move its highlighted row.

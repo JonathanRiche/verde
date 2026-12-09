@@ -88,10 +88,10 @@ const Api = struct {
         var lib = std.DynLib.open(LIBRARY) catch return null;
         var api: Api = undefined;
         api.lib = lib;
-        inline for (@typeInfo(Api).@"struct".fields) |field| {
-            if (comptime std.mem.eql(u8, field.name, "lib")) continue;
-            const symbol = "pw_" ++ field.name;
-            @field(api, field.name) = lib.lookup(field.type, symbol) orelse {
+        inline for (@typeInfo(Api).@"struct".field_names, @typeInfo(Api).@"struct".field_types) |field_name, field_type| {
+            if (comptime std.mem.eql(u8, field_name, "lib")) continue;
+            const symbol = "pw_" ++ field_name;
+            @field(api, field_name) = lib.lookup(field_type, symbol) orelse {
                 log.warn("PipeWire is missing {s}", .{symbol});
                 lib.close();
                 return null;

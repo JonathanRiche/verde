@@ -894,7 +894,7 @@ fn computeLayout(state: *runtime.AppState, width: f32, height: f32) SettingsLayo
     const workspace_tabs_always: palette.Rect = .{ .x = workspace_tabs_automatic.x + workspace_tabs_w, .y = workspace_tabs_y, .w = workspace_tabs_w, .h = m.row_h };
     const workspace_tabs_disabled: palette.Rect = .{ .x = workspace_tabs_always.x + workspace_tabs_w, .y = workspace_tabs_y, .w = workspace_tabs_w, .h = m.row_h };
     const open_y = workspace_tabs_y + m.row_h + m.row_gap + m.label_h + m.inner_gap;
-    const open_cells = [_]palette.Rect{.{ .x = 0.0, .y = offscreen_y, .w = 0.0, .h = 0.0 }} ** OPEN_CHOICES.len;
+    const open_cells = @as([OPEN_CHOICES.len]palette.Rect, @splat(.{ .x = 0.0, .y = offscreen_y, .w = 0.0, .h = 0.0 }));
     const custom_open: ?palette.Rect = null;
     const new_chat_label_y = open_y + m.row_h + m.row_gap;
     const new_chat_y = new_chat_label_y + m.label_h + m.inner_gap;
@@ -3478,10 +3478,10 @@ const MCP_AUTO_APPROVE_NOTE = "In Codex, Verde's tools are set to auto-approve (
 fn mcpProviderNames(buf: []u8, summary: anytype, status: @TypeOf(summary.codex)) []const u8 {
     var writer: std.Io.Writer = .fixed(buf);
     var count: usize = 0;
-    inline for (std.meta.fields(@TypeOf(summary))) |field| {
-        if (@field(summary, field.name) == status) {
+    inline for (@typeInfo(@TypeOf(summary)).@"struct".field_names) |field_name| {
+        if (@field(summary, field_name) == status) {
             if (count > 0) writer.writeAll(", ") catch {};
-            writer.writeAll(mcpProviderName(field.name)) catch {};
+            writer.writeAll(mcpProviderName(field_name)) catch {};
             count += 1;
         }
     }
@@ -4931,7 +4931,7 @@ fn connLineHeight(font: f32) f32 {
 /// layout, hit testing and drawing every frame and their "·" lines take the
 /// GPU shaping path, so uncached measurement made the page lag on hover.
 const ConnWidthSlot = struct { key: u64 = 0, width: f32 = 0.0 };
-var conn_width_cache: [512]ConnWidthSlot = [_]ConnWidthSlot{.{}} ** 512;
+var conn_width_cache: [512]ConnWidthSlot = @as([512]ConnWidthSlot, @splat(.{}));
 
 /// `settingsTextWidth`, memoized per font size, font generation and text.
 fn connTextWidth(font_size: f32, value: []const u8) f32 {

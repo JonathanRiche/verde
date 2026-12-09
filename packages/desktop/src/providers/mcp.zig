@@ -205,7 +205,7 @@ pub fn install(allocator: std.mem.Allocator) !Summary {
 pub fn uninstall(allocator: std.mem.Allocator) !Summary {
     const home = try platform_paths.userHome(allocator);
     defer allocator.free(home);
-    var failed = [_]bool{false} ** ALL_PROVIDERS.len;
+    var failed = @as([ALL_PROVIDERS.len]bool, @splat(false));
     for (ALL_PROVIDERS, 0..) |provider, index| {
         removeProviderAtHome(allocator, home, provider) catch |err| {
             log.warn("failed to remove {s} MCP registration: {s}", .{ @tagName(provider), @errorName(err) });
@@ -275,7 +275,7 @@ fn installAtHome(
     endpoint: *const mcp_endpoint.Endpoint,
     detected: [ALL_PROVIDERS.len]bool,
 ) !Summary {
-    var failed = [_]bool{false} ** ALL_PROVIDERS.len;
+    var failed = @as([ALL_PROVIDERS.len]bool, @splat(false));
     for (ALL_PROVIDERS, 0..) |provider, index| {
         if (!detected[index]) continue;
         installProviderAtHome(allocator, home, endpoint, provider) catch |err| switch (err) {

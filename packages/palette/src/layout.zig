@@ -385,7 +385,7 @@ fn tupleLen(comptime T: type) comptime_int {
     if (info != .@"struct" or !info.@"struct".is_tuple) {
         @compileError("expected a tuple");
     }
-    return info.@"struct".fields.len;
+    return info.@"struct".field_names.len;
 }
 
 test "flex row grows and honors margins gaps and padding" {

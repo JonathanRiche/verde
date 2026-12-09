@@ -47,7 +47,7 @@ const Stop = struct { rect: palette.Rect, action: StopAction };
 
 const MAX_DISMISSED_BLOCKED: usize = 32;
 var dismissed_blocked_ids: [MAX_DISMISSED_BLOCKED][96]u8 = undefined;
-var dismissed_blocked_lens: [MAX_DISMISSED_BLOCKED]usize = [_]usize{0} ** MAX_DISMISSED_BLOCKED;
+var dismissed_blocked_lens: [MAX_DISMISSED_BLOCKED]usize = @as([MAX_DISMISSED_BLOCKED]usize, @splat(0));
 var dismissed_blocked_count: usize = 0;
 
 fn isBlockedDismissed(id: []const u8) bool {
@@ -192,7 +192,7 @@ pub fn render(state: *runtime.AppState, rect: palette.Rect) void {
     view.body_rect = body;
     var y = body.y + theme.scaledUi(16.0) - view.scroll_y;
     const roster = &state.companion_roster;
-    var grouped: [composer_mentions.MAX_CARDS]bool = [_]bool{false} ** composer_mentions.MAX_CARDS;
+    var grouped: [composer_mentions.MAX_CARDS]bool = @as([composer_mentions.MAX_CARDS]bool, @splat(false));
     for (roster.items(), 0..) |*entry, roster_index| {
         var count: usize = 0;
         for (cards) |*card| {

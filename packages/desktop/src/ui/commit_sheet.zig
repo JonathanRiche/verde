@@ -943,7 +943,7 @@ const PrStatusGeometry = struct {
     details: palette.Rect = .{},
     // Merge step.
     method_label_y: f32 = 0.0,
-    chips: [3]palette.Rect = [_]palette.Rect{.{}} ** 3,
+    chips: [3]palette.Rect = @as([3]palette.Rect, @splat(.{})),
     chip_count: usize = 0,
     delete_row: palette.Rect = .{},
     auto_row: palette.Rect = .{},
@@ -1547,7 +1547,7 @@ pub fn registerHits(state: *runtime.AppState, width: f32, height: f32, queue_hit
 /// Applies a `commit_sheet_control` hit.
 pub fn applyControl(state: *runtime.AppState, index: usize) void {
     if (index >= PR_CHECK_INDEX_BASE) return state.prSheetOpenCheck(index - PR_CHECK_INDEX_BASE);
-    if (index >= @typeInfo(Control).@"enum".fields.len) return;
+    if (index >= @typeInfo(Control).@"enum".field_names.len) return;
     const control: Control = @enumFromInt(index);
     switch (control) {
         .cancel => state.closeCommitSheet(),

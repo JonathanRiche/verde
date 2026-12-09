@@ -605,7 +605,7 @@ pub const Index = struct {
         const base = primary_fallback.len;
         for (late_fallback, 0..) |name, k| if (eqlFamily(e.family, name)) return base + 3 + k;
         const lateish = [_][]const u8{ "Symbol", "Math", "Emoji", "Nerd", "Icon", "Awesome", "Codicon", "Dingbat" };
-        for (lateish) |w| if (std.ascii.indexOfIgnoreCase(e.family, w) != null) return base + 3 + late_fallback.len;
+        for (lateish) |w| if (std.ascii.findIgnoreCase(e.family, w) != null) return base + 3 + late_fallback.len;
         if (e.monospace) return base + 2;
         if (familyHasPrefix(e.family, "Noto Sans")) return base;
         return base + 1;

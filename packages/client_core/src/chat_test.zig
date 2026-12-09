@@ -634,7 +634,7 @@ test "tool rows parse title, one-line summary and body sections without changing
     const legacy = try tb.parse(a, "execute", "Ran command", "git status --short");
     try eql("Ran command", legacy.title.?);
     try expect(legacy.summary == null and legacy.input == null and legacy.output == null);
-    const long = try tb.parse(a, "execute", "Ran command", "Input:\n" ++ "é" ** 200);
+    const long = try tb.parse(a, "execute", "Ran command", "Input:\n" ++ repeatString("é", 200));
     try expect(long.summary.?.len <= tb.MAX_SUMMARY and std.unicode.utf8ValidateSlice(long.summary.?));
 }
 
@@ -2322,7 +2322,7 @@ test "chat reply is set, cleared, bounded and survives a restart with the draft"
     // A long quote ends with "…" within the byte bound, cut on a UTF-8 boundary.
     const long = try f.a().alloc(u8, 3000);
     for (long, 0..) |*b, n| b.* = "\xC3\xA9"[n % 2];
-    const bounded = try chat.boundedReply(f.a(), "m", long, "a" ** 200);
+    const bounded = try chat.boundedReply(f.a(), "m", long, &@as([200]u8, @splat('a')));
     try expect(bounded.quote.len <= chat.MAX_REPLY_QUOTE_BYTES);
     try expect(std.mem.endsWith(u8, bounded.quote, "\u{2026}"));
     try expect(std.unicode.utf8ValidateSlice(bounded.quote));
@@ -3055,4 +3055,14 @@ test "benchmark streaming cadence across local WAN and long threads" {
             },
         );
     }
+}
+
+/// Comptime replacement for the `**` string repetition removed in Zig 0.17.
+fn repeatString(comptime s: []const u8, comptime n: usize) *const [s.len * n:0]u8 {
+    const repeated = comptime blk: {
+        var buf: [s.len * n:0]u8 = undefined;
+        for (0..n) |i| @memcpy(buf[i * s.len ..][0..s.len], s);
+        break :blk buf;
+    };
+    return &repeated;
 }

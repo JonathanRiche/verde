@@ -101,17 +101,17 @@ fn parseThemeColors(object: std.json.ObjectMap) !theme.ThemeColorOverrides {
     }
 
     var colors: theme.ThemeColorOverrides = .{};
-    inline for (std.meta.fields(theme.ThemeColorOverrides)) |field| {
-        if (value.object.get(field.name)) |color_value| {
-            @field(colors, field.name) = parseColor(color_value) orelse return error.InvalidThemeColor;
+    inline for (@typeInfo(theme.ThemeColorOverrides).@"struct".field_names) |field_name| {
+        if (value.object.get(field_name)) |color_value| {
+            @field(colors, field_name) = parseColor(color_value) orelse return error.InvalidThemeColor;
         }
     }
     return colors;
 }
 
 fn isKnownColor(name: []const u8) bool {
-    inline for (std.meta.fields(theme.ThemeColorOverrides)) |field| {
-        if (std.mem.eql(u8, name, field.name)) return true;
+    inline for (@typeInfo(theme.ThemeColorOverrides).@"struct".field_names) |field_name| {
+        if (std.mem.eql(u8, name, field_name)) return true;
     }
     return false;
 }
@@ -213,9 +213,9 @@ pub fn exportAlloc(
     try json.write("default");
     try json.objectField("colors");
     try json.beginObject();
-    inline for (std.meta.fields(theme.ThemeColors)) |field| {
-        try json.objectField(field.name);
-        try writeColor(&json, @field(theme.current_colors, field.name));
+    inline for (@typeInfo(theme.ThemeColors).@"struct".field_names) |field_name| {
+        try json.objectField(field_name);
+        try writeColor(&json, @field(theme.current_colors, field_name));
     }
     try json.endObject();
     try json.endObject();

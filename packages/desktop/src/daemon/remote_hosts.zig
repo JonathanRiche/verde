@@ -2133,7 +2133,7 @@ test "remote hosts: mixed foreground and background Router calls preserve FIFO f
     const TEST_RUNTIME_ID = "11111111111111111111111111111111";
     const TEST_INSTANCE_ID = "22222222222222222222222222222222";
     const TEST_DEVICE_ID = "33333333333333333333333333333333";
-    const TEST_CREDENTIAL = "a" ** access_protocol.SECRET_HEX_BYTES;
+    const TEST_CREDENTIAL = &@as([access_protocol.SECRET_HEX_BYTES]u8, @splat('a'));
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2172,7 +2172,7 @@ test "remote hosts: mixed foreground and background Router calls preserve FIFO f
             return std.json.Stringify.valueAlloc(alloc, .{
                 .access_protocol_version = access_protocol.ACCESS_PROTOCOL_VERSION,
                 .token_type = access_protocol.ACCESS_TOKEN_TYPE,
-                .access_token = "b" ** access_protocol.SECRET_HEX_BYTES,
+                .access_token = &@as([access_protocol.SECRET_HEX_BYTES]u8, @splat('b')),
                 .expires_at_ms = @as(i64, 9_999_999_999_999),
                 .scopes = &[_][]const u8{ "repository:read", "chat:read", "chat:write" },
             }, .{}) catch return error.OutOfMemory;

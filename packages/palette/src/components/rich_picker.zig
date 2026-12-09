@@ -1040,11 +1040,11 @@ pub fn RichPicker(comptime config: RichPickerConfig) type {
             if (query.len == 0) return 0;
             const context = self.callbacks.context;
             const label = itemText(config.item_label, context, index);
-            if (std.ascii.indexOfIgnoreCase(label, query)) |pos| return 1000 - @as(i32, @intCast(@min(pos, 500)));
+            if (std.ascii.findIgnoreCase(label, query)) |pos| return 1000 - @as(i32, @intCast(@min(pos, 500)));
             const description = itemText(config.item_description, context, index);
-            if (std.ascii.indexOfIgnoreCase(description, query)) |pos| return 500 - @as(i32, @intCast(@min(pos, 400)));
+            if (std.ascii.findIgnoreCase(description, query)) |pos| return 500 - @as(i32, @intCast(@min(pos, 400)));
             const group = itemText(config.item_group, context, index);
-            if (std.ascii.indexOfIgnoreCase(group, query)) |pos| return 400 - @as(i32, @intCast(@min(pos, 300)));
+            if (std.ascii.findIgnoreCase(group, query)) |pos| return 400 - @as(i32, @intCast(@min(pos, 300)));
             if (subsequenceGaps(label, query)) |gaps| return 200 - @as(i32, @intCast(@min(gaps, 150)));
             return null;
         }

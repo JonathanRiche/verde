@@ -42,8 +42,8 @@ pub const ChatProvider = enum {
     antigravity,
 
     pub fn parse(value: []const u8) ?ChatProvider {
-        inline for (std.meta.fields(ChatProvider)) |field| {
-            if (std.mem.eql(u8, value, field.name)) return @enumFromInt(field.value);
+        inline for (@typeInfo(ChatProvider).@"enum".field_names, @typeInfo(ChatProvider).@"enum".field_values) |field_name, field_value| {
+            if (std.mem.eql(u8, value, field_name)) return @enumFromInt(field_value);
         }
         return null;
     }
@@ -60,8 +60,8 @@ pub const ChatReasoning = enum {
 
     pub fn parse(value: []const u8) ?ChatReasoning {
         if (std.mem.eql(u8, value, "default")) return .provider_default;
-        inline for (std.meta.fields(ChatReasoning)) |field| {
-            if (std.mem.eql(u8, value, field.name)) return @enumFromInt(field.value);
+        inline for (@typeInfo(ChatReasoning).@"enum".field_names, @typeInfo(ChatReasoning).@"enum".field_values) |field_name, field_value| {
+            if (std.mem.eql(u8, value, field_name)) return @enumFromInt(field_value);
         }
         return null;
     }
@@ -134,8 +134,8 @@ pub const CommitMessageProvider = enum {
     opencode,
 
     pub fn parse(value: []const u8) ?CommitMessageProvider {
-        inline for (std.meta.fields(CommitMessageProvider)) |field| {
-            if (std.mem.eql(u8, value, field.name)) return @enumFromInt(field.value);
+        inline for (@typeInfo(CommitMessageProvider).@"enum".field_names, @typeInfo(CommitMessageProvider).@"enum".field_values) |field_name, field_value| {
+            if (std.mem.eql(u8, value, field_name)) return @enumFromInt(field_value);
         }
         return null;
     }
@@ -312,14 +312,14 @@ pub const ReducedMotion = struct {
     }
 
     pub fn all(self: ReducedMotion) bool {
-        inline for (std.meta.fields(ReducedMotion)) |field| {
-            if (!@field(self, field.name)) return false;
+        inline for (@typeInfo(ReducedMotion).@"struct".field_names) |field_name| {
+            if (!@field(self, field_name)) return false;
         }
         return true;
     }
 
     pub fn setAll(self: *ReducedMotion, enabled: bool) void {
-        inline for (std.meta.fields(ReducedMotion)) |field| @field(self, field.name) = enabled;
+        inline for (@typeInfo(ReducedMotion).@"struct".field_names) |field_name| @field(self, field_name) = enabled;
     }
 
     pub fn eql(a: ReducedMotion, b: ReducedMotion) bool {
@@ -436,8 +436,8 @@ pub const AppConfig = struct {
     new_chat_reasoning: ChatReasoning = .provider_default,
     last_chat_provider: ?ChatProvider = null,
     /// Providers hidden from the model picker and new-chat defaults; indexed by ChatProvider.
-    disabled_providers: [std.meta.fields(ChatProvider).len]bool = @splat(false),
-    remembered_models: [std.meta.fields(ChatProvider).len]?RememberedModel = @splat(null),
+    disabled_providers: [@typeInfo(ChatProvider).@"enum".field_names.len]bool = @splat(false),
+    remembered_models: [@typeInfo(ChatProvider).@"enum".field_names.len]?RememberedModel = @splat(null),
     favorite_models: []FavoriteModel = &.{},
     /// User-defined ACP agents (`chat.custom_acp_agents`); see custom_acp_agents.zig.
     custom_acp_agents: []custom_acp_agents.Agent = &.{},
@@ -809,8 +809,8 @@ fn writeUiSection(allocator: std.mem.Allocator, object: *std.json.ObjectMap, con
     // per-area object refines it.
     try ui_object.put(allocator, "reduced_motion", .{ .bool = config.reduced_motion.all() });
     var motion_parts: std.json.ObjectMap = .empty;
-    inline for (std.meta.fields(ReducedMotion)) |field| {
-        try motion_parts.put(allocator, field.name, .{ .bool = @field(config.reduced_motion, field.name) });
+    inline for (@typeInfo(ReducedMotion).@"struct".field_names) |field_name| {
+        try motion_parts.put(allocator, field_name, .{ .bool = @field(config.reduced_motion, field_name) });
     }
     try ui_object.put(allocator, "reduced_motion_parts", .{ .object = motion_parts });
     try ui_object.put(allocator, "workspace_tabs", .{ .string = @tagName(config.workspace_tabs) });
@@ -833,16 +833,16 @@ fn writeThemeSection(allocator: std.mem.Allocator, object: *std.json.ObjectMap, 
     }
 
     var has_color_override = false;
-    inline for (std.meta.fields(theme.ThemeColorOverrides)) |field| {
-        if (@field(config.theme_config.colors, field.name) != null) has_color_override = true;
+    inline for (@typeInfo(theme.ThemeColorOverrides).@"struct".field_names) |field_name| {
+        if (@field(config.theme_config.colors, field_name) != null) has_color_override = true;
     }
 
     if (has_color_override) {
         var colors_object: std.json.ObjectMap = .empty;
-        inline for (std.meta.fields(theme.ThemeColorOverrides)) |field| {
-            if (@field(config.theme_config.colors, field.name)) |value| {
+        inline for (@typeInfo(theme.ThemeColorOverrides).@"struct".field_names) |field_name| {
+            if (@field(config.theme_config.colors, field_name)) |value| {
                 const hex = try colorToHex(allocator, value);
-                try colors_object.put(allocator, field.name, .{ .string = hex });
+                try colors_object.put(allocator, field_name, .{ .string = hex });
             }
         }
         try theme_object.put(allocator, "colors", .{ .object = colors_object });
@@ -863,10 +863,10 @@ fn writeInstalledThemesSection(allocator: std.mem.Allocator, object: *std.json.O
         try package_theme.put(allocator, "theme", .{ .string = installed.theme_config.source.configName() });
         var colors_object: std.json.ObjectMap = .empty;
         var has_colors = false;
-        inline for (std.meta.fields(theme.ThemeColorOverrides)) |field| {
-            if (@field(installed.theme_config.colors, field.name)) |value| {
+        inline for (@typeInfo(theme.ThemeColorOverrides).@"struct".field_names) |field_name| {
+            if (@field(installed.theme_config.colors, field_name)) |value| {
                 const hex = try colorToHex(allocator, value);
-                try colors_object.put(allocator, field.name, .{ .string = hex });
+                try colors_object.put(allocator, field_name, .{ .string = hex });
                 has_colors = true;
             }
         }
@@ -971,18 +971,18 @@ fn writeChatSection(allocator: std.mem.Allocator, object: *std.json.ObjectMap, c
         _ = chat_object.swapRemove("last_provider");
     }
     var disabled = std.json.Array.init(allocator);
-    inline for (std.meta.fields(ChatProvider)) |field| {
-        if (config.disabled_providers[field.value]) try disabled.append(.{ .string = field.name });
+    inline for (@typeInfo(ChatProvider).@"enum".field_names, @typeInfo(ChatProvider).@"enum".field_values) |field_name, field_value| {
+        if (config.disabled_providers[field_value]) try disabled.append(.{ .string = field_name });
     }
     try chat_object.put(allocator, "disabled_providers", .{ .array = disabled });
     var remembered: std.json.ObjectMap = .empty;
-    inline for (std.meta.fields(ChatProvider)) |field| {
-        if (config.remembered_models[field.value]) |entry| {
+    inline for (@typeInfo(ChatProvider).@"enum".field_names, @typeInfo(ChatProvider).@"enum".field_values) |field_name, field_value| {
+        if (config.remembered_models[field_value]) |entry| {
             var selection: std.json.ObjectMap = .empty;
             try selection.put(allocator, "model", .{ .string = entry.model });
             try selection.put(allocator, "reasoning", if (entry.reasoning) |value| .{ .string = value } else .null);
             try selection.put(allocator, "fast", .{ .bool = entry.fast });
-            try remembered.put(allocator, field.name, .{ .object = selection });
+            try remembered.put(allocator, field_name, .{ .object = selection });
         }
     }
     try chat_object.put(allocator, "remembered_models", .{ .object = remembered });
@@ -1432,12 +1432,12 @@ fn parseThemeSource(raw: []const u8) ?theme.ThemeSource {
 }
 
 fn applyThemeColorOverrides(theme_config: *theme.ThemeConfig, object: std.json.ObjectMap) void {
-    inline for (std.meta.fields(theme.ThemeColorOverrides)) |field| {
-        if (object.get(field.name)) |value| {
+    inline for (@typeInfo(theme.ThemeColorOverrides).@"struct".field_names) |field_name| {
+        if (object.get(field_name)) |value| {
             if (parseConfigColor(value)) |parsed| {
-                @field(theme_config.colors, field.name) = parsed;
+                @field(theme_config.colors, field_name) = parsed;
             } else {
-                log.warn("theme.colors.{s} must be a hex string or RGB/RGBA number array", .{field.name});
+                log.warn("theme.colors.{s} must be a hex string or RGB/RGBA number array", .{field_name});
             }
         }
     }
@@ -1615,12 +1615,12 @@ fn applyUiOverrides(config: *AppConfig, ui_value: std.json.Value) void {
     }
     if (ui_value.object.get("reduced_motion_parts")) |parts_value| {
         if (parts_value == .object) {
-            inline for (std.meta.fields(ReducedMotion)) |field| {
-                if (parts_value.object.get(field.name)) |part| {
+            inline for (@typeInfo(ReducedMotion).@"struct".field_names) |field_name| {
+                if (parts_value.object.get(field_name)) |part| {
                     if (part == .bool) {
-                        @field(config.reduced_motion, field.name) = part.bool;
+                        @field(config.reduced_motion, field_name) = part.bool;
                     } else {
-                        log.warn("ui.reduced_motion_parts." ++ field.name ++ " must be a boolean when provided", .{});
+                        log.warn("ui.reduced_motion_parts." ++ field_name ++ " must be a boolean when provided", .{});
                     }
                 }
             }

@@ -1058,7 +1058,7 @@ fn checkHealth(allocator: std.mem.Allocator, base_url: []const u8, username: ?[]
 fn probeHealthBounded(allocator: std.mem.Allocator, base_url: []const u8, username: ?[]const u8, password: ?[]const u8) !bool {
     const uri = try std.Uri.parse(base_url);
     var host_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
-    const host = try uri.getHost(&host_buffer);
+    const host = try std.Io.net.HostName.fromUri(uri, &host_buffer);
     const port: u16 = uri.port orelse 80;
 
     // The service registers a literal loopback address; a hostname needing
@@ -2102,7 +2102,7 @@ fn errorRequiresSignIn(value: std.json.Value) bool {
             inline for (.{ "type", "name" }) |field| {
                 const kind = getOptionalObjectString(error_value, field) orelse "";
                 if (std.ascii.eqlIgnoreCase(kind, "provider.no-route") or
-                    std.ascii.indexOfIgnoreCase(kind, "auth") != null) return true;
+                    std.ascii.findIgnoreCase(kind, "auth") != null) return true;
             }
             break :blk getOptionalObjectString(error_value, "message") orelse return false;
         },
@@ -2117,7 +2117,7 @@ fn errorRequiresSignIn(value: std.json.Value) bool {
         "missing api key",
     };
     for (markers) |marker| {
-        if (std.ascii.indexOfIgnoreCase(message, marker) != null) return true;
+        if (std.ascii.findIgnoreCase(message, marker) != null) return true;
     }
     return false;
 }

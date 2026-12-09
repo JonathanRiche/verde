@@ -489,7 +489,7 @@ test "HTTP request policy rejects redirects, proxies by construction, and oversi
     try std.testing.expectError(error.ControlPlaneRequestTooLarge, validateRequest(.{
         .method = .POST,
         .url = "https://connect.example.test/v1/runtime-links",
-        .body = &([_]u8{'x'} ** (MAX_REQUEST_BYTES + 1)),
+        .body = &(@as([MAX_REQUEST_BYTES + 1]u8, @splat('x'))),
     }));
     try std.testing.expect(isRedirect(.temporary_redirect));
 }

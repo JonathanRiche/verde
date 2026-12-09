@@ -19,7 +19,7 @@ const log = std.log.scoped(.native_shell);
 const provider_types = headless.provider_types;
 const Provider = provider_models.Provider;
 /// Sizes per-provider arrays indexed by `@intFromEnum(provider)`.
-pub const PROVIDER_COUNT = std.meta.fields(Provider).len;
+pub const PROVIDER_COUNT = @typeInfo(Provider).@"enum".field_names.len;
 const ModelOption = provider_models.ModelOption;
 const ChatThread = chat_types.ChatThread;
 const Mutex = state_sync.Mutex;
@@ -147,7 +147,7 @@ const UPDATE_SHELL_BYTES = 192;
 
 /// First line of a provider CLI's `--version`, copied out of the daemon response.
 pub const ProviderHarnessVersion = struct {
-    bytes: [HARNESS_VERSION_BYTES]u8 = .{0} ** HARNESS_VERSION_BYTES,
+    bytes: [HARNESS_VERSION_BYTES]u8 = @splat(0),
     len: u8 = 0,
 
     pub fn slice(self: *const ProviderHarnessVersion) []const u8 {
@@ -162,7 +162,7 @@ pub const ProviderHarnessVersion = struct {
 };
 
 const ProviderUpdateShell = struct {
-    bytes: [UPDATE_SHELL_BYTES]u8 = .{0} ** UPDATE_SHELL_BYTES,
+    bytes: [UPDATE_SHELL_BYTES]u8 = @splat(0),
     len: u8 = 0,
 
     pub fn slice(self: *const ProviderUpdateShell) []const u8 {

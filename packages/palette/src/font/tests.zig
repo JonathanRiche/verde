@@ -246,7 +246,7 @@ test "malformed: truncations and random corruption never crash" {
         }
     }
     // Pure garbage and tiny inputs.
-    const tiny = [_][]const u8{ "", "\x00\x01\x00\x00", "ttcf\x00\x01\x00\x00\xff\xff\xff\xff", "OTTO\x00\xff" ++ "\x00" ** 10 };
+    const tiny = [_][]const u8{ "", "\x00\x01\x00\x00", "ttcf\x00\x01\x00\x00\xff\xff\xff\xff", "OTTO\x00\xff" ++ &@as([10]u8, @splat('\x00')) };
     for (tiny) |d| try testing.expect(std.meta.isError(sfnt.Font.init(d, 0)));
     for (0..200) |_| {
         const n = rnd.uintLessThan(usize, 2048);

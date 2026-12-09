@@ -29,9 +29,9 @@ pub const Form = struct {
     open: bool = false,
     /// Index into `AppConfig.custom_acp_agents` being edited; null adds.
     editing_index: ?usize = null,
-    name_storage: [NAME_CAPACITY + 1]u8 = [_]u8{0} ** (NAME_CAPACITY + 1),
-    command_storage: [COMMAND_CAPACITY + 1]u8 = [_]u8{0} ** (COMMAND_CAPACITY + 1),
-    env_storage: [ENV_CAPACITY + 1]u8 = [_]u8{0} ** (ENV_CAPACITY + 1),
+    name_storage: [NAME_CAPACITY + 1]u8 = @as([NAME_CAPACITY + 1]u8, @splat(0)),
+    command_storage: [COMMAND_CAPACITY + 1]u8 = @as([COMMAND_CAPACITY + 1]u8, @splat(0)),
+    env_storage: [ENV_CAPACITY + 1]u8 = @as([ENV_CAPACITY + 1]u8, @splat(0)),
     name_cursor: usize = 0,
     command_cursor: usize = 0,
     env_cursor: usize = 0,

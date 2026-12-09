@@ -216,7 +216,7 @@ const TerminalPaneDrawCache = struct {
 const MAX_TERMINAL_PANE_DRAW_CACHES = 96;
 
 const TerminalDrawCache = struct {
-    entries: [MAX_TERMINAL_PANE_DRAW_CACHES]TerminalPaneDrawCache = [_]TerminalPaneDrawCache{.{}} ** MAX_TERMINAL_PANE_DRAW_CACHES,
+    entries: [MAX_TERMINAL_PANE_DRAW_CACHES]TerminalPaneDrawCache = @as([MAX_TERMINAL_PANE_DRAW_CACHES]TerminalPaneDrawCache, @splat(.{})),
     next_recycle: usize = 0,
 
     fn entryFor(self: *TerminalDrawCache, dock_id: u32, pane_id: u32) *TerminalPaneDrawCache {
@@ -241,7 +241,7 @@ const TerminalImageTexture = struct {
 };
 
 const TerminalImageTextureCache = struct {
-    entries: [MAX_TERMINAL_IMAGE_TEXTURES]TerminalImageTexture = [_]TerminalImageTexture{.{}} ** MAX_TERMINAL_IMAGE_TEXTURES,
+    entries: [MAX_TERMINAL_IMAGE_TEXTURES]TerminalImageTexture = @as([MAX_TERMINAL_IMAGE_TEXTURES]TerminalImageTexture, @splat(.{})),
     next_recycle: usize = 0,
 
     fn find(self: *TerminalImageTextureCache, terminal_id: usize, image_id: u32) ?u32 {
@@ -385,9 +385,9 @@ const ContextMenuHit = struct {
 
 const TerminalHitCache = struct {
     pane_count: usize = 0,
-    panes: [MAX_PANE_HITS]PaneHit = [_]PaneHit{.{}} ** MAX_PANE_HITS,
+    panes: [MAX_PANE_HITS]PaneHit = @as([MAX_PANE_HITS]PaneHit, @splat(.{})),
     tab_count: usize = 0,
-    tabs: [MAX_TAB_HITS]TabHit = [_]TabHit{.{}} ** MAX_TAB_HITS,
+    tabs: [MAX_TAB_HITS]TabHit = @as([MAX_TAB_HITS]TabHit, @splat(.{})),
     menu_open: bool = false,
     menu_focus_action: ?TerminalContextMenuAction = null,
     menu_kind: TerminalContextMenuKind = .pane,
@@ -396,7 +396,7 @@ const TerminalHitCache = struct {
     menu_anchor: palette.Rect = .{},
     menu_panel: palette.Rect = .{},
     menu_count: usize = 0,
-    menu_hits: [14]ContextMenuHit = [_]ContextMenuHit{.{}} ** 14,
+    menu_hits: [14]ContextMenuHit = @as([14]ContextMenuHit, @splat(.{})),
     menu_dock_id: u32 = 0,
     /// Link under the right-click that opened the pane menu ("Copy link").
     menu_link_len: usize = 0,

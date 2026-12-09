@@ -134,7 +134,7 @@ pub const TerminalTheme = struct {
     background: [4]f32 = rgb(0x0d, 0x12, 0x13),
     foreground: [4]f32 = rgb(240, 240, 245),
     cursor: [4]f32 = rgb(185, 187, 195),
-    palette: [16][4]f32 = [_][4]f32{rgb(0, 0, 0)} ** 16,
+    palette: [16][4]f32 = @as([16][4]f32, @splat(rgb(0, 0, 0))),
 };
 
 pub const Resolved = struct {
@@ -429,14 +429,14 @@ fn parseOmarchyLine(line: []const u8, section: *TomlSection, parsed: *OmarchyPal
     const color = parseHex(value) orelse return;
     switch (section.*) {
         .verde => {
-            inline for (std.meta.fields(ColorOverrides)) |field| {
-                if (std.mem.eql(u8, key, field.name)) @field(roles, field.name) = color;
+            inline for (@typeInfo(ColorOverrides).@"struct".field_names) |field_name| {
+                if (std.mem.eql(u8, key, field_name)) @field(roles, field_name) = color;
             }
         },
         .top_level => {
-            inline for (std.meta.fields(OmarchyPalette)) |field| {
-                if (field.type != ?[4]f32) continue;
-                if (std.mem.eql(u8, key, field.name)) @field(parsed, field.name) = color;
+            inline for (@typeInfo(OmarchyPalette).@"struct".field_names, @typeInfo(OmarchyPalette).@"struct".field_types) |field_name, field_type| {
+                if (field_type != ?[4]f32) continue;
+                if (std.mem.eql(u8, key, field_name)) @field(parsed, field_name) = color;
             }
         },
         .other => {},
@@ -492,16 +492,16 @@ fn applyOmarchyPalette(parsed: OmarchyPalette, target: *Colors) void {
 }
 
 fn applyRoleOverrides(roles: ColorOverrides, target: *Colors) void {
-    inline for (std.meta.fields(ColorOverrides)) |field| {
-        if (@field(roles, field.name)) |value| @field(target, field.name) = value;
+    inline for (@typeInfo(ColorOverrides).@"struct".field_names) |field_name| {
+        if (@field(roles, field_name)) |value| @field(target, field_name) = value;
     }
 }
 
 fn applyJsonOverrides(overrides: *ColorOverrides, value: std.json.Value) void {
     if (value != .object) return;
-    inline for (std.meta.fields(ColorOverrides)) |field| {
-        if (value.object.get(field.name)) |entry| {
-            if (jsonColor(entry)) |parsed| @field(overrides, field.name) = parsed;
+    inline for (@typeInfo(ColorOverrides).@"struct".field_names) |field_name| {
+        if (value.object.get(field_name)) |entry| {
+            if (jsonColor(entry)) |parsed| @field(overrides, field_name) = parsed;
         }
     }
 }

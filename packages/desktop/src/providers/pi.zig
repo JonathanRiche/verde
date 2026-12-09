@@ -1518,7 +1518,7 @@ test "pi title truncation respects UTF-8 boundaries" {
     try std.testing.expectEqualStrings("short", truncateTitle("short"));
     try std.testing.expectEqualStrings("first", truncateTitle("first\nsecond"));
     // 79 ASCII bytes then a two-byte codepoint straddling the 80-byte cap.
-    const long = "a" ** 79 ++ "é" ++ "tail";
+    const long = &@as([79]u8, @splat('a')) ++ "é" ++ "tail";
     const truncated = truncateTitle(long);
     try std.testing.expectEqual(@as(usize, 79), truncated.len);
     try std.testing.expect(std.unicode.utf8ValidateSlice(truncated));

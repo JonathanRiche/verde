@@ -3,6 +3,22 @@ const std = @import("std");
 
 pub fn build(_: *std.Build) void {}
 
+/// Translate `fff.h` for Zig callers (Zig 0.17 removed `@cImport`). Import the
+/// result as `fff_c` from every root that compiles `workspace/file_search.zig`.
+pub fn addFffCModule(
+    b: *std.Build,
+    fff_root: std.Build.LazyPath,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Module {
+    const translate = b.addTranslateC(.{
+        .root_source_file = fff_root.path(b, "crates/fff-c/include/fff.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    return translate.createModule();
+}
+
 /// Build the vendored C ABI library with the shared release/toolchain settings.
 pub fn addFffBuild(
     b: *std.Build,
@@ -43,9 +59,9 @@ pub fn addFffBuild(
         );
     }
     if (cross_compiling_windows and target.result.abi == .gnu) {
-        const toolchain_bin = b.build_root.join(
+        const toolchain_bin = b.root.joinString(
             b.allocator,
-            &.{ "..", "..", "scripts", "dev", "windows-toolchain-bin" },
+            b.pathJoin(&.{ "..", "..", "scripts", "dev", "windows-toolchain-bin" }),
         ) catch @panic("OOM");
         build_fff.addPathDir(toolchain_bin);
         build_fff.setEnvironmentVariable(

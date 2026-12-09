@@ -273,8 +273,18 @@ test "provider listing parses ids, keys-present flags, and voices" {
 
 test "labels never split a UTF-8 sequence" {
     var text: Text = .{};
-    text.set("é" ** 30);
+    text.set(repeatString("é", 30));
     try std.testing.expect(std.unicode.utf8ValidateSlice(text.slice()));
     var listing: Listing = .{};
     try std.testing.expect(!parseListing(.null, &listing));
+}
+
+/// Comptime replacement for the `**` string repetition removed in Zig 0.17.
+fn repeatString(comptime s: []const u8, comptime n: usize) *const [s.len * n:0]u8 {
+    const repeated = comptime blk: {
+        var buf: [s.len * n:0]u8 = undefined;
+        for (0..n) |i| @memcpy(buf[i * s.len ..][0..s.len], s);
+        break :blk buf;
+    };
+    return &repeated;
 }

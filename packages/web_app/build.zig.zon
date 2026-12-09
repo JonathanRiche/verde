@@ -2,7 +2,7 @@
     .name = .web_app,
     .version = "0.0.0",
     .fingerprint = 0xaa293d364349a925,
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.1",
     .paths = .{
         "build.zig",
         "build.zig.zon",

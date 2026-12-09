@@ -305,8 +305,8 @@ test "handoff redacts likely credentials" {
 }
 
 test "full transcript package stays within the GUI draft capacity" {
-    const body = "x" ** (20 * 1024);
-    const messages = [_]MessageView{.{ .role = .assistant, .author = "Agent", .body = body }} ** 8;
+    const body = &@as([20 * 1024]u8, @splat('x'));
+    const messages = @as([8]MessageView, @splat(.{ .role = .assistant, .author = "Agent", .body = body }));
     const package = try buildAlloc(std.testing.allocator, .{
         .workspace_id = "w",
         .workspace_label = "W",

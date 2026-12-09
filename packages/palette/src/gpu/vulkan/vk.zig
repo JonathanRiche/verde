@@ -1444,17 +1444,17 @@ pub const DeviceDispatch = struct {
 /// the driver does not expose produce `error.VulkanEntryPointMissing`.
 pub fn loadDispatch(comptime T: type, handle: anytype, getProcAddr: anytype) error{VulkanEntryPointMissing}!T {
     var table: T = undefined;
-    inline for (@typeInfo(T).@"struct".fields) |field| {
-        const raw = getProcAddr(handle, field.name ++ "");
-        const is_optional = @typeInfo(field.type) == .optional;
+    inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |field_name, field_type| {
+        const raw = getProcAddr(handle, field_name ++ "");
+        const is_optional = @typeInfo(field_type) == .optional;
         if (is_optional) {
-            @field(table, field.name) = if (raw) |p| @ptrCast(p) else null;
+            @field(table, field_name) = if (raw) |p| @ptrCast(p) else null;
         } else {
             const p = raw orelse {
-                std.log.scoped(.gpu).err("missing Vulkan entry point {s}", .{field.name});
+                std.log.scoped(.gpu).err("missing Vulkan entry point {s}", .{field_name});
                 return error.VulkanEntryPointMissing;
             };
-            @field(table, field.name) = @ptrCast(p);
+            @field(table, field_name) = @ptrCast(p);
         }
     }
     return table;

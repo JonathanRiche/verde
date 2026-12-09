@@ -27,7 +27,7 @@ var stderr_log_path: ?[]const u8 = null;
 var last_crash_log_path: ?[]const u8 = null;
 var log_mutex: std.atomic.Mutex = .unlocked;
 var log_file_mutex: std.atomic.Mutex = .unlocked;
-var log_entries: [LOG_ENTRY_CAPACITY]LogEntry = [_]LogEntry{LogEntry.empty()} ** LOG_ENTRY_CAPACITY;
+var log_entries: [LOG_ENTRY_CAPACITY]LogEntry = @as([LOG_ENTRY_CAPACITY]LogEntry, @splat(LogEntry.empty()));
 var log_sequence: u64 = 0;
 var log_total: usize = 0;
 
@@ -219,7 +219,7 @@ pub fn clearLogEntries() void {
     while (!log_mutex.tryLock()) std.atomic.spinLoopHint();
     defer log_mutex.unlock();
 
-    log_entries = [_]LogEntry{LogEntry.empty()} ** LOG_ENTRY_CAPACITY;
+    log_entries = @as([LOG_ENTRY_CAPACITY]LogEntry, @splat(LogEntry.empty()));
     log_total = 0;
 }
 

@@ -151,10 +151,10 @@ const FakeAdapter = struct {
 test "connector reconciliation is single-owner across restart and unlink" {
     var fake: FakeAdapter = .{};
     var first = Reconciler.init(fake.connector(), "runtime-a");
-    var secret = [_]u8{0xa5} ** 32;
+    var secret = @as([32]u8, @splat(0xa5));
     try std.testing.expectEqual(Outcome.started, try first.reconcile(.linked, &secret, 1_000));
     try std.testing.expect(fake.observed_secret_nonzero);
-    try std.testing.expectEqualSlices(u8, &([_]u8{0} ** 32), &secret);
+    try std.testing.expectEqualSlices(u8, &(@as([32]u8, @splat(0))), &secret);
     try std.testing.expectEqual(Outcome.steady, try first.reconcile(.linked, null, 1_001));
     try std.testing.expectEqual(@as(usize, 1), fake.starts);
 
@@ -164,7 +164,7 @@ test "connector reconciliation is single-owner across restart and unlink" {
     var restarted = Reconciler.init(fake.connector(), "runtime-a");
     try std.testing.expectEqual(Outcome.steady, try restarted.reconcile(.linked, null, 2_000));
     fake.is_running = false;
-    var recovered_secret = [_]u8{0x5a} ** 32;
+    var recovered_secret = @as([32]u8, @splat(0x5a));
     try std.testing.expectEqual(Outcome.started, try restarted.reconcile(.linked, &recovered_secret, 2_001));
     try std.testing.expectEqual(@as(usize, 2), fake.starts);
     try std.testing.expectEqual(Outcome.stopped, try restarted.reconcile(.unlinked, null, 3_000));

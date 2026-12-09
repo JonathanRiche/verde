@@ -111,7 +111,7 @@ test "caller tokens round-trip and reject forgeries" {
     try std.testing.expectEqualStrings("companion-thread-1", caller.thread_id);
 
     // Another key, a swapped thread, a bad tag, junk: all refused.
-    const other_key = [_]u8{7} ** 32;
+    const other_key = @as([32]u8, @splat(7));
     const foreign = try mintWithSecret(a, &other_key, "verde-companions", "companion-thread-1");
     defer a.free(foreign);
     try std.testing.expect((try verifyAlloc(a, foreign)) == null);

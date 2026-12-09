@@ -45,8 +45,8 @@ pub fn codex(allocator: std.mem.Allocator) State {
 fn codexStatusFromOutput(code: u8, stdout: []const u8, stderr: []const u8) State {
     if (code == 0) return .signed_in;
     const not_logged_in = "Not logged in";
-    if (std.ascii.indexOfIgnoreCase(stdout, not_logged_in) != null or
-        std.ascii.indexOfIgnoreCase(stderr, not_logged_in) != null) return .signed_out;
+    if (std.ascii.findIgnoreCase(stdout, not_logged_in) != null or
+        std.ascii.findIgnoreCase(stderr, not_logged_in) != null) return .signed_out;
     return .unknown;
 }
 

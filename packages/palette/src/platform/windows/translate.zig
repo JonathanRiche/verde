@@ -50,7 +50,7 @@ pub fn Translator(comptime Host: type) type {
         mod_keys: ev.ModKeys = .{},
         /// Keys currently held (evdev code), to tell auto-repeat from a new press and to
         /// suppress repeats of modifier keys (the Wayland backend does not repeat them).
-        held: std.StaticBitSet(256) = .initEmpty(),
+        held: std.StaticBitSet(256) = .empty,
         /// The fake Left Ctrl that Windows sends before AltGr was swallowed.
         fake_lctrl: bool = false,
         print_screen_down: bool = false,
@@ -104,7 +104,7 @@ pub fn Translator(comptime Host: type) type {
         /// Forgets held keys and buttons (focus lost).
         pub fn resetKeyboard(t: *Self) void {
             t.mod_keys = .{};
-            t.held = .initEmpty();
+            t.held = .empty;
             t.fake_lctrl = false;
             t.high_surrogate = 0;
         }

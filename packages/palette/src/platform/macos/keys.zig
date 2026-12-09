@@ -53,7 +53,7 @@ const none: Entry = .{ .evdev = 0, .key = .unknown, .fixed = true };
 
 /// Indexed by Mac virtual key code (0..127).
 pub const table: [128]Entry = blk: {
-    var t = [_]Entry{none} ** 128;
+    var t = @as([128]Entry, @splat(none));
     t[0x00] = e(30, .a);
     t[0x01] = e(31, .s);
     t[0x02] = e(32, .d);

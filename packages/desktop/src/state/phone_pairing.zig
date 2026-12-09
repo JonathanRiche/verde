@@ -344,7 +344,7 @@ test "phone pairing local RPC grant becomes an App Link and local QR" {
             try std.testing.expectEqualStrings(@tagName(expected.*), params.get("preset").?.string);
             try std.testing.expectEqual(@as(i64, 1), params.get("access_protocol_version").?.integer);
             try std.testing.expect(params.get("scopes") == null);
-            return std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"access_protocol_version\":1,\"runtime_id\":\"" ++ "a" ** 32 ++ "\",\"instance_id\":\"" ++ "b" ** 32 ++ "\",\"grant_id\":\"" ++ "c" ** 32 ++ "\",\"pairing_token\":\"" ++ "d" ** 64 ++ "\",\"expires_at_ms\":{d},\"scopes\":[\"runtime:read\"]}}}}", .{clock.unixTimestampMs() + 60000});
+            return std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"access_protocol_version\":1,\"runtime_id\":\"" ++ &@as([32]u8, @splat('a')) ++ "\",\"instance_id\":\"" ++ &@as([32]u8, @splat('b')) ++ "\",\"grant_id\":\"" ++ &@as([32]u8, @splat('c')) ++ "\",\"pairing_token\":\"" ++ &@as([64]u8, @splat('d')) ++ "\",\"expires_at_ms\":{d},\"scopes\":[\"runtime:read\"]}}}}", .{clock.unixTimestampMs() + 60000});
         }
     };
     for (PAIRING_PRESETS) |preset| {
@@ -356,7 +356,7 @@ test "phone pairing local RPC grant becomes an App Link and local QR" {
         var client = headless.Client.init(allocator, &context, Fixture.send);
         try job.runClient(&client);
         try std.testing.expect(std.mem.startsWith(u8, job.link.?, "https://verdeai.dev/pair?host=https%3A%2F%2Ffixture.ts.net&grant_id="));
-        try std.testing.expect(std.mem.endsWith(u8, job.link.?, "#code=" ++ "d" ** 64));
+        try std.testing.expect(std.mem.endsWith(u8, job.link.?, "#code=" ++ &@as([64]u8, @splat('d'))));
         try std.testing.expect(job.qr != null and job.qr.?.size > 0);
     }
 }

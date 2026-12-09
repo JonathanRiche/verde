@@ -1220,10 +1220,10 @@ test "pair link encodes the host and carries the code only in the fragment" {
     try std.testing.expect(!validPairLinkHost("http://runtime.example"));
     try std.testing.expect(!validPairLinkHost("https://runtime.example/path"));
     try std.testing.expect(!validPairLinkHost("https://user@runtime.example"));
-    const link = try pairLinkAlloc(allocator, "https://richetech.tailc28f01.ts.net/", "6" ** 32, "7" ** 64);
+    const link = try pairLinkAlloc(allocator, "https://richetech.tailc28f01.ts.net/", &@as([32]u8, @splat('6')), &@as([64]u8, @splat('7')));
     defer allocator.free(link);
     try std.testing.expectEqualStrings(
-        "verde://pair?host=https%3A%2F%2Frichetech.tailc28f01.ts.net&grant_id=" ++ "6" ** 32 ++ "#code=" ++ "7" ** 64,
+        "verde://pair?host=https%3A%2F%2Frichetech.tailc28f01.ts.net&grant_id=" ++ &@as([32]u8, @splat('6')) ++ "#code=" ++ &@as([64]u8, @splat('7')),
         link,
     );
 }

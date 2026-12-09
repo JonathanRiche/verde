@@ -26,7 +26,7 @@ const public_authority = "runtime.contract.test";
 const public_origin = "https://" ++ public_authority;
 const public_wss = "wss://" ++ public_authority ++ "/ws";
 /// Stands in for the proxy certificate's SPKI pin; every effect must echo it.
-const fake_pin = "c0ffee" ++ "0" ** 58;
+const fake_pin = "c0ffee" ++ &@as([58]u8, @splat('0'));
 /// Documentation-range client address supplied as X-Forwarded-For.
 const forwarded_client = "192.0.2.7";
 const workspace_id = "contract-ws";

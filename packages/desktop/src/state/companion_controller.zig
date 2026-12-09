@@ -478,9 +478,9 @@ pub const Inspector = struct {
     output: InspectorText = .{},
     locations: InspectorText = .{},
     raw: InspectorText = .{},
-    files: [MAX_INSPECTOR_FILES]InspectorText = [_]InspectorText{.{}} ** MAX_INSPECTOR_FILES,
+    files: [MAX_INSPECTOR_FILES]InspectorText = @as([MAX_INSPECTOR_FILES]InspectorText, @splat(.{})),
     file_count: usize = 0,
-    resources: [MAX_INSPECTOR_RESOURCES]InspectorText = [_]InspectorText{.{}} ** MAX_INSPECTOR_RESOURCES,
+    resources: [MAX_INSPECTOR_RESOURCES]InspectorText = @as([MAX_INSPECTOR_RESOURCES]InspectorText, @splat(.{})),
     resource_count: usize = 0,
     started_at_ms: ?i64 = null,
     updated_at_ms: ?i64 = null,
@@ -579,9 +579,9 @@ pub const Frame = struct {
     provider_error: PresentationText = .{},
     control_error: PresentationText = .{},
     ui_error: PresentationText = .{},
-    operations: [MAX_OPERATIONS]Operation = [_]Operation{.{}} ** MAX_OPERATIONS,
+    operations: [MAX_OPERATIONS]Operation = @as([MAX_OPERATIONS]Operation, @splat(.{})),
     operation_count: usize = 0,
-    activity: [MAX_ACTIVITY]ActivityItem = [_]ActivityItem{.{}} ** MAX_ACTIVITY,
+    activity: [MAX_ACTIVITY]ActivityItem = @as([MAX_ACTIVITY]ActivityItem, @splat(.{})),
     activity_count: usize = 0,
 
     pub fn setOwner(self: *Frame, workspace_id: []const u8, local_thread_id: []const u8) bool {
@@ -865,7 +865,7 @@ pub const Sheet = struct {
     scroll_y: f32 = 0.0,
     max_scroll: f32 = 0.0,
     /// Workspaces offered by "Only selected", filled when the sheet opens.
-    workspaces: [MAX_SHEET_WORKSPACES]SheetWorkspace = [_]SheetWorkspace{.{}} ** MAX_SHEET_WORKSPACES,
+    workspaces: [MAX_SHEET_WORKSPACES]SheetWorkspace = @as([MAX_SHEET_WORKSPACES]SheetWorkspace, @splat(.{})),
     workspace_count: usize = 0,
 
     pub fn addStop(self: *Sheet, stop: SheetStop) void {
@@ -1269,9 +1269,9 @@ has_failure: bool = false,
 ui_error: ?[]const u8 = null,
 presentation: Presentation = .{},
 identity: Identity = .{},
-crew: [MAX_CREW]ChatRow = [_]ChatRow{.{}} ** MAX_CREW,
+crew: [MAX_CREW]ChatRow = @as([MAX_CREW]ChatRow, @splat(.{})),
 crew_count: usize = 0,
-inbox: [MAX_INBOX]ChatRow = [_]ChatRow{.{}} ** MAX_INBOX,
+inbox: [MAX_INBOX]ChatRow = @as([MAX_INBOX]ChatRow, @splat(.{})),
 inbox_count: usize = 0,
 /// Crew list shown under its one-line summary. Collapsed by default; opens
 /// itself when a crew row starts needing the user (see `setCrew`).
@@ -1282,14 +1282,14 @@ crew_done_open: bool = false,
 crew_show_all: bool = false,
 /// Rows that needed the user at the last `setCrew`, keyed by chat and
 /// attention, so only a new need re-opens a manually collapsed list.
-crew_need_keys: [MAX_CREW]u64 = [_]u64{0} ** MAX_CREW,
+crew_need_keys: [MAX_CREW]u64 = @as([MAX_CREW]u64, @splat(0)),
 crew_need_count: usize = 0,
 /// Crew chats opened from the list (ring buffer of chat keys).
-crew_opened: [MAX_CREW_OPENED]u64 = [_]u64{0} ** MAX_CREW_OPENED,
+crew_opened: [MAX_CREW_OPENED]u64 = @as([MAX_CREW_OPENED]u64, @splat(0)),
 crew_opened_count: usize = 0,
 crew_opened_next: usize = 0,
 /// Conversation wrap cache; see `WrapCacheEntry`.
-wrap_cache: [WRAP_CACHE_SLOTS]WrapCacheEntry = [_]WrapCacheEntry{.{}} ** WRAP_CACHE_SLOTS,
+wrap_cache: [WRAP_CACHE_SLOTS]WrapCacheEntry = @as([WRAP_CACHE_SLOTS]WrapCacheEntry, @splat(.{})),
 wrap_cache_misses: usize = 0,
 wrap_cache_clock: u64 = 0,
 /// Signature of the last projected companion frame; an unchanged thread
@@ -1303,7 +1303,7 @@ live_details_open: bool = false,
 /// Tail glide while a reply streams (see `easeConversationTail`).
 tail_glide_last_ms: i64 = 0,
 tail_gliding: bool = false,
-roster_rows: [MAX_ROSTER_ROWS]RosterRow = [_]RosterRow{.{}} ** MAX_ROSTER_ROWS,
+roster_rows: [MAX_ROSTER_ROWS]RosterRow = @as([MAX_ROSTER_ROWS]RosterRow, @splat(.{})),
 roster_row_count: usize = 0,
 /// The open create/edit sheet (`menu` is `.create` or `.edit`).
 sheet: Sheet = .{},
@@ -1316,11 +1316,11 @@ main_focus_visible: bool = false,
 /// Right-panel tab of the full (expanded) companion view.
 full_tab: FullTab = .needs_you,
 /// R2 data behind the main view (daemon reads; empty on an older daemon).
-crew_index: [MAX_CREW_INDEX]CrewIndexRow = [_]CrewIndexRow{.{}} ** MAX_CREW_INDEX,
+crew_index: [MAX_CREW_INDEX]CrewIndexRow = @as([MAX_CREW_INDEX]CrewIndexRow, @splat(.{})),
 crew_index_count: usize = 0,
-cards: [MAX_CARDS]NeedsCard = [_]NeedsCard{.{}} ** MAX_CARDS,
+cards: [MAX_CARDS]NeedsCard = @as([MAX_CARDS]NeedsCard, @splat(.{})),
 card_count: usize = 0,
-activity_events: [MAX_ACTIVITY_EVENTS]ActivityEvent = [_]ActivityEvent{.{}} ** MAX_ACTIVITY_EVENTS,
+activity_events: [MAX_ACTIVITY_EVENTS]ActivityEvent = @as([MAX_ACTIVITY_EVENTS]ActivityEvent, @splat(.{})),
 activity_event_count: usize = 0,
 activity_loaded: bool = false,
 /// Companion memory as one read-only text (SOUL, USER, MEMORY, topics, journal).
@@ -1342,7 +1342,7 @@ remove_armed: bool = false,
 /// The empty-roster Create sheet opened itself during this panel open; it
 /// never reopens until the panel closes (so Cancel/Escape stick).
 create_auto_opened: bool = false,
-brain_providers: [MAX_BRAIN_PROVIDERS]BrainProvider = [_]BrainProvider{.{}} ** MAX_BRAIN_PROVIDERS,
+brain_providers: [MAX_BRAIN_PROVIDERS]BrainProvider = @as([MAX_BRAIN_PROVIDERS]BrainProvider, @splat(.{})),
 brain_provider_count: usize = 0,
 /// Provider tab the brain menu is browsing (index into `brain_providers`).
 brain_provider_index: usize = 0,
@@ -1358,7 +1358,7 @@ recap_available: bool = false,
 recap_minutes: u32 = 0,
 /// Conversation or the scheduled-tasks list, below the header.
 view: PanelView = .conversation,
-schedules: [MAX_SCHEDULE_ROWS]ScheduleRow = [_]ScheduleRow{.{}} ** MAX_SCHEDULE_ROWS,
+schedules: [MAX_SCHEDULE_ROWS]ScheduleRow = @as([MAX_SCHEDULE_ROWS]ScheduleRow, @splat(.{})),
 schedule_count: usize = 0,
 /// Schedules the daemon has, which may exceed what the panel keeps.
 schedule_total: usize = 0,
@@ -1382,7 +1382,7 @@ conversation_scroll_y: f32 = 0.0,
 conversation_max_scroll: f32 = 0.0,
 conversation_follow_tail: bool = true,
 conversation_content_count: usize = 0,
-pointer_captured_buttons: [256]bool = [_]bool{false} ** 256,
+pointer_captured_buttons: [256]bool = @as([256]bool, @splat(false)),
 escape_key_captured: bool = false,
 /// Collapsed bubble position as logical-unit distances from the window's
 /// right and bottom edges, so it follows that corner when the window resizes.
@@ -1780,7 +1780,7 @@ pub fn ownsPointerRelease(self: *const Self, button: u8) bool {
 }
 
 pub fn resetInputCaptures(self: *Self) void {
-    self.pointer_captured_buttons = [_]bool{false} ** 256;
+    self.pointer_captured_buttons = @as([256]bool, @splat(false));
     self.dock_press = null;
     self.escape_key_captured = false;
 }
@@ -2176,7 +2176,7 @@ test "exact routing text rejects empty NUL and overflow without truncating" {
     try std.testing.expect(text.set("thread-1"));
     try std.testing.expect(!text.set(""));
     try std.testing.expect(!text.set("bad\x00id"));
-    const long = [_]u8{'x'} ** (PRESENTATION_TEXT_CAPACITY + 4);
+    const long = @as([PRESENTATION_TEXT_CAPACITY + 4]u8, @splat('x'));
     try std.testing.expect(!text.set(&long));
     try std.testing.expectEqualStrings("thread-1", text.slice());
 }
@@ -2487,7 +2487,7 @@ test "schedule ids are exact or rejected" {
     try std.testing.expect(id.isEmpty());
     try std.testing.expect(id.set("sch-1792430000000-ab12"));
     try std.testing.expect(!id.set(""));
-    try std.testing.expect(!id.set("a" ** 80));
+    try std.testing.expect(!id.set(&@as([80]u8, @splat('a'))));
     try std.testing.expectEqualStrings("sch-1792430000000-ab12", id.slice());
     const empty: ScheduleId = .{};
     try std.testing.expect(!empty.eql(&empty));

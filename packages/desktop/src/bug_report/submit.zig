@@ -239,7 +239,7 @@ fn findByMarker(arena: std.mem.Allocator, runner: Runner, cwd: []const u8, id: [
 
 fn neverConnected(output: []const u8) bool {
     for ([_][]const u8{ "dial tcp", "no such host", "could not resolve", "connection refused", "network is unreachable" }) |needle| {
-        if (std.ascii.indexOfIgnoreCase(output, needle) != null) return true;
+        if (std.ascii.findIgnoreCase(output, needle) != null) return true;
     }
     return false;
 }

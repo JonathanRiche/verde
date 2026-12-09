@@ -1134,7 +1134,7 @@ const Job = enum { summary, status, review, commit_message, commit, push, pull_p
 /// `pr` serves pull request status (sheet refresh, background watch, Send
 /// failures to chat) so polling never holds up the sheet's own actions.
 const LaneId = enum(u3) { summary, sheet, message, config, status, quick, quick_message, pr };
-const LANE_COUNT = @typeInfo(LaneId).@"enum".fields.len;
+const LANE_COUNT = @typeInfo(LaneId).@"enum".field_names.len;
 
 const Status = enum { idle, pending, completed };
 
@@ -1455,7 +1455,7 @@ pub const Sheet = struct {
 
     /// What the user typed. Empty means "use the generated message", which
     /// the field shows as placeholder text.
-    message_storage: [MESSAGE_CAPACITY + 1]u8 = [_]u8{0} ** (MESSAGE_CAPACITY + 1),
+    message_storage: [MESSAGE_CAPACITY + 1]u8 = @as([MESSAGE_CAPACITY + 1]u8, @splat(0)),
     message_cursor: usize = 0,
     /// Last message the provider wrote (placeholder and empty-box commit).
     generated_storage: [MESSAGE_CAPACITY]u8 = undefined,
@@ -1897,7 +1897,7 @@ pub const PrSend = struct {
 };
 
 pub const State = struct {
-    lanes: [LANE_COUNT]Lane = [_]Lane{.{}} ** LANE_COUNT,
+    lanes: [LANE_COUNT]Lane = @as([LANE_COUNT]Lane, @splat(.{})),
     summaries: std.ArrayList(SummaryEntry) = .empty,
     /// Workspaces waiting for a summary call while one is in flight.
     summary_queue: std.ArrayList([]u8) = .empty,

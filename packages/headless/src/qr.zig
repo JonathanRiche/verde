@@ -191,8 +191,8 @@ const Symbol = struct {
         return .{
             .size = @intCast(@as(u16, version) * 4 + 17),
             .version = version,
-            .modules = .initEmpty(),
-            .function = .initEmpty(),
+            .modules = .empty,
+            .function = .empty,
         };
     }
 
@@ -699,7 +699,7 @@ test "byte-mode symbols match qrcodegen reference matrices" {
         },
         .{
             // Pair App Link shape with placeholder host, grant, and code.
-            .data = "https://verdeai.dev/pair?host=https%3A%2F%2Fruntime.example.ts.net&grant_id=0123456789abcdef0123456789abcdef#code=" ++ "ab" ** 32,
+            .data = "https://verdeai.dev/pair?host=https%3A%2F%2Fruntime.example.ts.net&grant_id=0123456789abcdef0123456789abcdef#code=" ++ repeatString("ab", 32),
             .version = 9,
             .mask = 2,
             .matrix =
@@ -826,4 +826,14 @@ test "version and mask selection match the reference across versions and ECC lev
         try std.testing.expectEqual(case.mask, code.mask);
         try std.testing.expectEqualStrings(case.sha256, &testDigestHex(&code));
     }
+}
+
+/// Comptime replacement for the `**` string repetition removed in Zig 0.17.
+fn repeatString(comptime s: []const u8, comptime n: usize) *const [s.len * n:0]u8 {
+    const repeated = comptime blk: {
+        var buf: [s.len * n:0]u8 = undefined;
+        for (0..n) |i| @memcpy(buf[i * s.len ..][0..s.len], s);
+        break :blk buf;
+    };
+    return &repeated;
 }

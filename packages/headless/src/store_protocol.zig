@@ -336,18 +336,18 @@ pub const Message = struct {
     /// fingerprints from before R6 still match.
     pub fn jsonStringify(self: Message, s: anytype) !void {
         try s.beginObject();
-        inline for (std.meta.fields(Message)) |field| {
-            const value = @field(self, field.name);
-            const skip = if (comptime std.mem.eql(u8, field.name, "sender") or std.mem.eql(u8, field.name, "reply_to"))
+        inline for (@typeInfo(Message).@"struct".field_names, @typeInfo(Message).@"struct".field_types) |field_name, field_type| {
+            const value = @field(self, field_name);
+            const skip = if (comptime std.mem.eql(u8, field_name, "sender") or std.mem.eql(u8, field_name, "reply_to"))
                 value == null
-            else if (comptime std.mem.eql(u8, field.name, "reactions"))
+            else if (comptime std.mem.eql(u8, field_name, "reactions"))
                 value.len == 0
-            else if (comptime @typeInfo(field.type) == .optional)
+            else if (comptime @typeInfo(field_type) == .optional)
                 value == null and !s.options.emit_null_optional_fields
             else
                 false;
             if (!skip) {
-                try s.objectField(field.name);
+                try s.objectField(field_name);
                 try s.write(value);
             }
         }

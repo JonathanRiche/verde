@@ -245,7 +245,7 @@ test "reply_to param: null is an ordinary send, bad shapes are rejected" {
         "{\"workspace_id\":\"ws\",\"thread_id\":\"t\",\"message_id\":7,\"quote\":\"q\"}",
     };
     for (bad) |json| try std.testing.expectError(error.InvalidReplyTo, parseTestParam(arena, json));
-    const long_id = try std.fmt.allocPrint(arena, "{{\"workspace_id\":\"ws\",\"thread_id\":\"t\",\"message_id\":\"{s}\",\"quote\":\"q\"}}", .{"x" ** (MAX_ID_BYTES + 1)});
+    const long_id = try std.fmt.allocPrint(arena, "{{\"workspace_id\":\"ws\",\"thread_id\":\"t\",\"message_id\":\"{s}\",\"quote\":\"q\"}}", .{&@as([MAX_ID_BYTES + 1]u8, @splat('x'))});
     try std.testing.expectError(error.InvalidReplyTo, parseTestParam(arena, long_id));
 }
 
@@ -264,17 +264,17 @@ test "reply_to param: trims, defaults the host, truncates at a UTF-8 boundary" {
     try std.testing.expectEqualStrings("", other_host.author);
 
     // A 3-byte "€" straddles the cut (byte MAX - ellipsis): it is dropped whole.
-    const long_quote = "a" ** (MAX_QUOTE_BYTES - 4) ++ "\u{20AC}" ++ "tail";
-    const long_json = try std.fmt.allocPrint(arena, "{{\"workspace_id\":\"ws\",\"thread_id\":\"t\",\"message_id\":\"m\",\"quote\":\"{s}\",\"author\":\"{s}\"}}", .{ long_quote, "\u{20AC}" ** 50 });
+    const long_quote = &@as([MAX_QUOTE_BYTES - 4]u8, @splat('a')) ++ "\u{20AC}" ++ "tail";
+    const long_json = try std.fmt.allocPrint(arena, "{{\"workspace_id\":\"ws\",\"thread_id\":\"t\",\"message_id\":\"m\",\"quote\":\"{s}\",\"author\":\"{s}\"}}", .{ long_quote, repeatString("\u{20AC}", 50) });
     const cut = (try parseTestParam(arena, long_json)).?;
     try std.testing.expect(std.unicode.utf8ValidateSlice(cut.quote));
-    try std.testing.expectEqualStrings("a" ** (MAX_QUOTE_BYTES - 4) ++ ELLIPSIS, cut.quote);
+    try std.testing.expectEqualStrings(&@as([MAX_QUOTE_BYTES - 4]u8, @splat('a')) ++ ELLIPSIS, cut.quote);
     // 150 bytes of "€": cut back to the last whole code point under 128.
     try std.testing.expect(std.unicode.utf8ValidateSlice(cut.author));
     try std.testing.expectEqual(@as(usize, 126), cut.author.len);
 
     // Exactly at the limit is kept whole.
-    const exact = try std.fmt.allocPrint(arena, "{{\"workspace_id\":\"ws\",\"thread_id\":\"t\",\"message_id\":\"m\",\"quote\":\"{s}\"}}", .{"b" ** MAX_QUOTE_BYTES});
+    const exact = try std.fmt.allocPrint(arena, "{{\"workspace_id\":\"ws\",\"thread_id\":\"t\",\"message_id\":\"m\",\"quote\":\"{s}\"}}", .{&@as([MAX_QUOTE_BYTES]u8, @splat('b'))});
     try std.testing.expectEqual(MAX_QUOTE_BYTES, (try parseTestParam(arena, exact)).?.quote.len);
 }
 
@@ -353,4 +353,14 @@ test "reply_to quote reaches the prompt block exactly: markdown-ish text, newlin
         "<verde_reply_quote message_id=\"m-7\" author=\"Claude\">\n" ++ excerpt ++ "\n</verde_reply_quote>\n\nwhy & how?",
         prompt,
     );
+}
+
+/// Comptime replacement for the `**` string repetition removed in Zig 0.17.
+fn repeatString(comptime s: []const u8, comptime n: usize) *const [s.len * n:0]u8 {
+    const repeated = comptime blk: {
+        var buf: [s.len * n:0]u8 = undefined;
+        for (0..n) |i| @memcpy(buf[i * s.len ..][0..s.len], s);
+        break :blk buf;
+    };
+    return &repeated;
 }

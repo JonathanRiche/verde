@@ -1463,14 +1463,14 @@ test "inventory parsing rejects unpinnable endpoints and keeps valid rows" {
         shared.clearRuntimes();
         shared.runtimes.deinit(allocator);
     }
-    const spki = "A" ** 43;
+    const spki = &@as([43]u8, @splat('A'));
     const good =
-        "{\"contract_version\":\"1\",\"request_id\":\"req_0\",\"runtimes\":[{\"link_id\":\"lnk_" ++ "0" ** 32 ++ "\",\"status\":\"ready\",\"linked_at\":\"x\",\"descriptor\":{\"runtime_id\":\"" ++ "1" ** 32 ++ "\",\"instance_id\":\"" ++ "2" ** 32 ++ "\",\"https_url\":\"https://rt.test\",\"wss_url\":\"wss://rt.test/ws\",\"tls_identity\":{\"kind\":\"spki_sha256\",\"sha256\":\"" ++ spki ++ "\"}}}]}";
+        "{\"contract_version\":\"1\",\"request_id\":\"req_0\",\"runtimes\":[{\"link_id\":\"lnk_" ++ &@as([32]u8, @splat('0')) ++ "\",\"status\":\"ready\",\"linked_at\":\"x\",\"descriptor\":{\"runtime_id\":\"" ++ &@as([32]u8, @splat('1')) ++ "\",\"instance_id\":\"" ++ &@as([32]u8, @splat('2')) ++ "\",\"https_url\":\"https://rt.test\",\"wss_url\":\"wss://rt.test/ws\",\"tls_identity\":{\"kind\":\"spki_sha256\",\"sha256\":\"" ++ spki ++ "\"}}}]}";
     try parseInventory(&shared, good);
     try std.testing.expectEqual(@as(usize, 1), shared.runtimes.items.len);
     try std.testing.expectEqualStrings("https://rt.test", shared.runtimes.items[0].https_url);
     shared.clearRuntimes();
     const bad =
-        "{\"runtimes\":[{\"link_id\":\"lnk_" ++ "0" ** 32 ++ "\",\"descriptor\":{\"runtime_id\":\"" ++ "1" ** 32 ++ "\",\"instance_id\":\"" ++ "2" ** 32 ++ "\",\"https_url\":\"http://rt.test\",\"wss_url\":\"wss://rt.test/ws\",\"tls_identity\":{\"kind\":\"spki_sha256\",\"sha256\":\"" ++ spki ++ "\"}}}]}";
+        "{\"runtimes\":[{\"link_id\":\"lnk_" ++ &@as([32]u8, @splat('0')) ++ "\",\"descriptor\":{\"runtime_id\":\"" ++ &@as([32]u8, @splat('1')) ++ "\",\"instance_id\":\"" ++ &@as([32]u8, @splat('2')) ++ "\",\"https_url\":\"http://rt.test\",\"wss_url\":\"wss://rt.test/ws\",\"tls_identity\":{\"kind\":\"spki_sha256\",\"sha256\":\"" ++ spki ++ "\"}}}]}";
     try std.testing.expectError(error.InvalidUrl, parseInventory(&shared, bad));
 }

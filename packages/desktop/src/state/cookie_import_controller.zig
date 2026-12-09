@@ -95,7 +95,7 @@ pub const State = struct {
     notice_buf: [160]u8 = undefined,
     notice_len: usize = 0,
 
-    search_storage: [129]u8 = [_]u8{0} ** 129,
+    search_storage: [129]u8 = @as([129]u8, @splat(0)),
     search_cursor: usize = 0,
 
     pub fn deinit(self: *State) void {

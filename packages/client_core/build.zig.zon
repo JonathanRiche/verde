@@ -2,11 +2,11 @@
     .name = .verde_client_core,
     .version = "0.1.0",
     .fingerprint = 0xfe79e8a9e166a459,
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .ghostty = .{
-            .url = "https://github.com/ghostty-org/ghostty/archive/d760ee96e54657416eb427b793c7e839f003df7d.tar.gz",
-            .hash = "ghostty-1.3.2-dev-5UdBC_6FQgWGrD6VNNvHKYwtJ0pHa2PRFlw8OIVsvdKY",
+            .url = "https://github.com/ghostty-org/ghostty/archive/573c4a21e02311ae87844af26b6a7a179f82858e.tar.gz",
+            .hash = "ghostty-1.4.1-dev-5UdBCxbdqAWvTbEDu8LHIX61u3JHpYit3s8zjCphO4mh",
         },
         .zig_markdown = .{ .path = "../zig_markdown" },
         .zig_dif = .{ .path = "../zig_dif" },

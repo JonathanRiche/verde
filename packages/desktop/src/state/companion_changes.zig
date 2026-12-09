@@ -329,8 +329,8 @@ pub const Captured = struct {
 };
 
 const Session = struct {
-    entries: [MAX_ENTRIES]?*Entry = [_]?*Entry{null} ** MAX_ENTRIES,
-    jobs: [MAX_JOBS]?*Job = [_]?*Job{null} ** MAX_JOBS,
+    entries: [MAX_ENTRIES]?*Entry = @splat(null),
+    jobs: [MAX_JOBS]?*Job = @splat(null),
     stamp: u64 = 0,
     capture: bool = false,
     captured: [8]Captured = undefined,

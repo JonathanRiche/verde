@@ -7,9 +7,9 @@ const a = std.testing.allocator;
 // Native codecs flatten tagged unions: discriminate first, then decode payload.
 fn checkEffect(value: std.json.Value) !void {
     const tag = value.object.get("type").?.string;
-    inline for (@typeInfo(wire.Effect).@"union".fields) |field| {
-        if (std.mem.eql(u8, tag, field.name)) {
-            const decoded = try std.json.parseFromValue(field.type, a, value, .{ .ignore_unknown_fields = true });
+    inline for (@typeInfo(wire.Effect).@"union".field_names, @typeInfo(wire.Effect).@"union".field_types) |field_name, field_type| {
+        if (std.mem.eql(u8, tag, field_name)) {
+            const decoded = try std.json.parseFromValue(field_type, a, value, .{ .ignore_unknown_fields = true });
             defer decoded.deinit();
             return;
         }

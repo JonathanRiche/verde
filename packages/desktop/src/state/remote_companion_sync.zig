@@ -55,7 +55,7 @@ pub const DraftEntry = struct {
 /// identically named companions across hosts (or on the same host) never leaks
 /// or discards unsent text.
 pub const DraftStore = struct {
-    slots: [MAX_ISOLATED_DRAFTS]DraftEntry = [_]DraftEntry{.{}} ** MAX_ISOLATED_DRAFTS,
+    slots: [MAX_ISOLATED_DRAFTS]DraftEntry = @as([MAX_ISOLATED_DRAFTS]DraftEntry, @splat(.{})),
 
     pub fn save(self: *DraftStore, host_id: []const u8, companion_id: []const u8, value: []const u8) void {
         if (host_id.len == 0 or companion_id.len == 0) return;
@@ -132,9 +132,9 @@ pub const RemoteModelOption = struct {
 /// Provider/model choices bound strictly to the currently selected remote Home machine.
 pub const RemoteCreateCatalog = struct {
     host_id: roster_mod.Text(64) = .{},
-    providers: [MAX_REMOTE_PROVIDERS]RemoteProviderOption = [_]RemoteProviderOption{.{}} ** MAX_REMOTE_PROVIDERS,
+    providers: [MAX_REMOTE_PROVIDERS]RemoteProviderOption = @as([MAX_REMOTE_PROVIDERS]RemoteProviderOption, @splat(.{})),
     provider_count: usize = 0,
-    models: [MAX_REMOTE_MODELS]RemoteModelOption = [_]RemoteModelOption{.{}} ** MAX_REMOTE_MODELS,
+    models: [MAX_REMOTE_MODELS]RemoteModelOption = @as([MAX_REMOTE_MODELS]RemoteModelOption, @splat(.{})),
     model_count: usize = 0,
     loading: bool = false,
     loaded: bool = false,
@@ -195,7 +195,7 @@ pub const RemoteChatView = struct {
     companion_id: roster_mod.Text(64) = .{},
     workspace_id: roster_mod.Ref = .{},
     thread_id: roster_mod.Ref = .{},
-    messages: [MAX_REMOTE_MESSAGES]RemoteMessage = [_]RemoteMessage{.{}} ** MAX_REMOTE_MESSAGES,
+    messages: [MAX_REMOTE_MESSAGES]RemoteMessage = @as([MAX_REMOTE_MESSAGES]RemoteMessage, @splat(.{})),
     message_count: usize = 0,
     loading: bool = false,
     sending: bool = false,
@@ -219,7 +219,7 @@ pub const RemoteChatView = struct {
     }
 };
 
-trackers: [MAX_REMOTE_PROFILES]ProfileTracker = [_]ProfileTracker{.{}} ** MAX_REMOTE_PROFILES,
+trackers: [MAX_REMOTE_PROFILES]ProfileTracker = @as([MAX_REMOTE_PROFILES]ProfileTracker, @splat(.{})),
 tracker_count: usize = 0,
 drafts: DraftStore = .{},
 active_remote_chat: RemoteChatView = .{},

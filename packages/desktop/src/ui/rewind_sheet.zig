@@ -689,12 +689,12 @@ fn utf8SafePrefix(text: []const u8, max_bytes: usize) []const u8 {
 }
 
 test "rewind sheet status labels cover every file status" {
-    inline for (std.meta.fields(protocol.FileStatus)) |field| {
+    inline for (@typeInfo(protocol.FileStatus).@"enum".field_values) |field_value| {
         const file: protocol.PreviewFile = .{
             .root = "/r",
             .repo_name = "r",
             .path = "a",
-            .status = @enumFromInt(field.value),
+            .status = @enumFromInt(field_value),
             .action = .write,
             .attribution = .mine,
             .default_selected = false,

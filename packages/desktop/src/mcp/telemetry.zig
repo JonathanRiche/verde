@@ -94,7 +94,7 @@ pub fn reportAlloc(
     };
     defer allocator.free(bytes);
 
-    var counts = [_]ClientCount{.{}} ** CLIENT_NAMES.len;
+    var counts = @as([CLIENT_NAMES.len]ClientCount, @splat(.{}));
     var calls: usize = 0;
     var failures: usize = 0;
     var malformed: usize = 0;

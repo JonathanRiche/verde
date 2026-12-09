@@ -3533,7 +3533,7 @@ fn resourcesBusy(state: *app_state.AppState, project_index: usize, owner: []cons
 
 const ResourceWaiterChecker = struct {
     state: *app_state.AppState,
-    polled: std.StaticBitSet(64) = .initEmpty(),
+    polled: std.StaticBitSet(64) = .empty,
 
     pub fn busy(self: *ResourceWaiterChecker, workspace_id: []const u8, owner: []const u8, resources: []const []const u8) ?bool {
         for (self.state.project_controller.projects.items, 0..) |project, index| {
@@ -4620,22 +4620,22 @@ fn paramIsNonNull(params: std.json.Value, name: []const u8) bool {
 }
 
 fn parseSurfaceStatus(value: []const u8) ?app_state.SurfaceStatus {
-    inline for (std.meta.fields(app_state.SurfaceStatus)) |field| {
-        if (std.mem.eql(u8, value, field.name)) return @enumFromInt(field.value);
+    inline for (@typeInfo(app_state.SurfaceStatus).@"enum".field_names, @typeInfo(app_state.SurfaceStatus).@"enum".field_values) |field_name, field_value| {
+        if (std.mem.eql(u8, value, field_name)) return @enumFromInt(field_value);
     }
     return null;
 }
 
 fn parseProvider(value: []const u8) ?app_state.Provider {
-    inline for (std.meta.fields(app_state.Provider)) |field| {
-        if (std.mem.eql(u8, value, field.name)) return @enumFromInt(field.value);
+    inline for (@typeInfo(app_state.Provider).@"enum".field_names, @typeInfo(app_state.Provider).@"enum".field_values) |field_name, field_value| {
+        if (std.mem.eql(u8, value, field_name)) return @enumFromInt(field_value);
     }
     return null;
 }
 
 fn parseSurfaceProvider(value: []const u8) ?app_state.SurfaceProvider {
-    inline for (std.meta.fields(app_state.SurfaceProvider)) |field| {
-        if (std.mem.eql(u8, value, field.name)) return @enumFromInt(field.value);
+    inline for (@typeInfo(app_state.SurfaceProvider).@"enum".field_names, @typeInfo(app_state.SurfaceProvider).@"enum".field_values) |field_name, field_value| {
+        if (std.mem.eql(u8, value, field_name)) return @enumFromInt(field_value);
     }
     return null;
 }

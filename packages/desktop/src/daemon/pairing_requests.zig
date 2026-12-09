@@ -139,7 +139,7 @@ pub const PollOutcome = union(enum) {
 };
 
 pub const Queue = struct {
-    entries: [CAPACITY]Entry = [_]Entry{.{}} ** CAPACITY,
+    entries: [CAPACITY]Entry = @as([CAPACITY]Entry, @splat(.{})),
 
     pub fn deinit(self: *Queue) void {
         for (&self.entries) |*entry| entry.clear();
@@ -316,7 +316,7 @@ fn sameRequester(entry: *const Entry, login: []const u8, address: []const u8) bo
 const TEST_ID_A = "0123456789abcdef0123456789abcdef";
 const TEST_ID_B = "fedcba9876543210fedcba9876543210";
 const TEST_GRANT = "00112233445566778899aabbccddeeff";
-const TEST_TOKEN = "a" ** access.SECRET_HEX_BYTES;
+const TEST_TOKEN = &@as([access.SECRET_HEX_BYTES]u8, @splat('a'));
 
 fn testRequest(id: []const u8, login: []const u8) access.PairingRequestSubmitRequest {
     return .{

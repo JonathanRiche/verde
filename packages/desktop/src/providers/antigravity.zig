@@ -1073,8 +1073,8 @@ fn desiredEffort(requested_model: ?[]const u8, requested_effort: ?provider_types
     if (requested_effort) |effort| return effort;
     if (requested_model) |model| {
         if (splitModelId(model).effort) |tier| {
-            inline for (std.meta.fields(provider_types.ReasoningEffort)) |field| {
-                if (std.mem.eql(u8, field.name, tier)) return @enumFromInt(field.value);
+            inline for (@typeInfo(provider_types.ReasoningEffort).@"enum".field_names, @typeInfo(provider_types.ReasoningEffort).@"enum".field_values) |field_name, field_value| {
+                if (std.mem.eql(u8, field_name, tier)) return @enumFromInt(field_value);
             }
         }
     }
@@ -1707,7 +1707,7 @@ test "concurrent antigravity sessions keep separate interrupt and steer targets"
     active_process_state.unlock();
 
     try std.testing.expect(!registerSession(&first, null, "", false));
-    try std.testing.expect(!registerSession(&first, null, "x" ** (MAX_SESSION_ID_BYTES + 1), false));
+    try std.testing.expect(!registerSession(&first, null, &@as([MAX_SESSION_ID_BYTES + 1]u8, @splat('x')), false));
 }
 
 test "stopping an antigravity turn that never acknowledges cancel ends only that turn" {

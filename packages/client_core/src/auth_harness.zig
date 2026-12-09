@@ -5,13 +5,13 @@ const h = @import("host.zig");
 const auth = @import("auth.zig");
 const V = std.json.Value;
 const expect = std.testing.expect;
-const runtime_id = "1" ** 32;
-const instance_id = "2" ** 32;
-const device_id = "3" ** 32;
-const secret = "4" ** 64;
-const pin = "5" ** 64;
+const runtime_id = &@as([32]u8, @splat('1'));
+const instance_id = &@as([32]u8, @splat('2'));
+const device_id = &@as([32]u8, @splat('3'));
+const secret = &@as([64]u8, @splat('4'));
+const pin = &@as([64]u8, @splat('5'));
 const scopes = [_][]const u8{ "runtime:read", "chat:read", "terminal:read", "repository:read" };
-const link = "https://verdeai.dev/pair?host=https%3A%2F%2Fhost.example&grant_id=" ++ "6" ** 32 ++ "#code=" ++ "7" ** 64;
+const link = "https://verdeai.dev/pair?host=https%3A%2F%2Fhost.example&grant_id=" ++ &@as([32]u8, @splat('6')) ++ "#code=" ++ &@as([64]u8, @splat('7'));
 const Fixture = struct {
     arena: std.heap.ArenaAllocator,
     host: h.Host,
@@ -43,7 +43,7 @@ const Fixture = struct {
         }
     }
     fn pair(f: *Fixture) !V {
-        return f.event("pair", .{ .intent_id = "pair", .link = link, .device_label = "Phone", .client_nonce = "8" ** 32 });
+        return f.event("pair", .{ .intent_id = "pair", .link = link, .device_label = "Phone", .client_nonce = &@as([32]u8, @splat('8')) });
     }
     fn response(f: *Fixture, effect: V, status: u16, body: anytype) !V {
         return f.event("http_response", .{ .effect_id = get(effect, "effect_id").string, .generation = get(effect, "generation").string, .status = status, .headers = .{}, .body_base64 = try auth.encode64(f.arena.allocator(), try h.encode(f.arena.allocator(), body)), .@"error" = @as(?u8, null) });
@@ -113,7 +113,7 @@ test "auth happy path persists before minting, ticket subprotocols, and refresh 
     _ = try f.token(refreshed);
     const query = try f.host.query("hosts", f.arena.allocator());
     try expect(std.mem.indexOf(u8, query, secret) == null);
-    try expect(std.mem.indexOf(u8, query, "7" ** 64) == null);
+    try expect(std.mem.indexOf(u8, query, &@as([64]u8, @splat('7'))) == null);
 }
 test "auth lost exchange response retries identical nonce and grant then succeeds" {
     var f = try Fixture.init();
@@ -150,8 +150,8 @@ test "auth pair parser accepts native and App Link, rejects query secrets and am
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     _ = try auth.parseLink(arena.allocator(), link);
-    _ = try auth.parseLink(arena.allocator(), "verde://pair?host=https%3A%2F%2Fhost.example&grant_id=" ++ "6" ** 32 ++ "#code=" ++ "7" ** 64);
-    const bad = [_][]const u8{ "https://evil.example/pair?host=x#code=x", "verde://pair?host=https://host.example&code=x#code=x", link ++ "&code=other", "verde://pair?host=http://host.example&grant_id=" ++ "6" ** 32 ++ "#code=" ++ "7" ** 64 };
+    _ = try auth.parseLink(arena.allocator(), "verde://pair?host=https%3A%2F%2Fhost.example&grant_id=" ++ &@as([32]u8, @splat('6')) ++ "#code=" ++ &@as([64]u8, @splat('7')));
+    const bad = [_][]const u8{ "https://evil.example/pair?host=x#code=x", "verde://pair?host=https://host.example&code=x#code=x", link ++ "&code=other", "verde://pair?host=http://host.example&grant_id=" ++ &@as([32]u8, @splat('6')) ++ "#code=" ++ &@as([64]u8, @splat('7')) };
     for (bad) |value| {
         const result = auth.parseLink(arena.allocator(), value);
         try expect(if (result) |_| false else |_| true);
@@ -176,7 +176,7 @@ test "auth changed TLS pin requires durable retrust before credential reuse" {
     _ = try f.credential(try f.exchange(true));
     _ = try f.event("background", .{});
     const probe = try find(try f.event("foreground", .{}), "tls_probe");
-    const discover = try find(try f.event("tls_peer", .{ .effect_id = get(probe, "effect_id").string, .generation = get(probe, "generation").string, .origin = "https://host.example", .spki_sha256 = "9" ** 64, .system_trusted = true }), "http_request");
+    const discover = try find(try f.event("tls_peer", .{ .effect_id = get(probe, "effect_id").string, .generation = get(probe, "generation").string, .origin = "https://host.example", .spki_sha256 = &@as([64]u8, @splat('9')), .system_trusted = true }), "http_request");
     const batch = try f.response(discover, 200, .{ .access_protocol_version = 1, .runtime_id = runtime_id, .instance_id = instance_id, .https_url = "https://host.example", .wss_url = "wss://host.example/ws", .capabilities = [_][]const u8{ "access.pair.v1", "access.pair.idempotent.v1" } });
     try no(batch, "http_request");
     try expect(f.host.state.auth.proposal != null);
@@ -283,7 +283,7 @@ test "sign out correlates revoke then waits for both deletes and permits re-pair
     _ = try find(batch, "cancel_timer");
     try finishRemoval(&f, try find(batch, "secure_store_delete"));
     // A new operation ID on the same profile can start a complete new pairing.
-    const probe = try find(try f.event("pair", .{ .intent_id = "pair-again", .link = link, .device_label = "Phone", .client_nonce = "9" ** 32 }), "tls_probe");
+    const probe = try find(try f.event("pair", .{ .intent_id = "pair-again", .link = link, .device_label = "Phone", .client_nonce = &@as([32]u8, @splat('9')) }), "tls_probe");
     const discovery = try find(try f.event("tls_peer", .{ .effect_id = get(probe, "effect_id").string, .generation = get(probe, "generation").string, .origin = "https://host.example", .spki_sha256 = pin, .system_trusted = true }), "http_request");
     _ = try f.response(discovery, 200, .{ .access_protocol_version = 1, .runtime_id = runtime_id, .instance_id = instance_id, .https_url = "https://host.example", .wss_url = "wss://host.example/ws", .capabilities = .{"access.pair.v1"} });
     const write = try find(try f.event("trust_decision", .{ .intent_id = "trust-again", .proposal_id = f.host.state.auth.proposal.?.id, .accept = true }), "secure_store_put");

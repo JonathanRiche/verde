@@ -20,7 +20,7 @@ const Role = api.Role;
 const ShapedGlyph = api.ShapedGlyph;
 
 pub const max_chain = 16;
-const n_roles = std.meta.fields(Role).len;
+const n_roles = @typeInfo(Role).@"enum".field_names.len;
 
 pub const AdvanceMode = enum {
     /// Each glyph advance is rounded to whole pixels; kerning stays fractional. Reproduces the

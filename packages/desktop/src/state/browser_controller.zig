@@ -177,8 +177,8 @@ pub fn browserUrlsHaveSameOrigin(left: []const u8, right: []const u8) bool {
 
     var left_host_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
     var right_host_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
-    const left_host = left_uri.getHost(&left_host_buffer) catch return false;
-    const right_host = right_uri.getHost(&right_host_buffer) catch return false;
+    const left_host = std.Io.net.HostName.fromUri(left_uri, &left_host_buffer) catch return false;
+    const right_host = std.Io.net.HostName.fromUri(right_uri, &right_host_buffer) catch return false;
     if (!std.ascii.eqlIgnoreCase(left_host.bytes, right_host.bytes)) return false;
 
     return browserUriEffectivePort(left_uri) == browserUriEffectivePort(right_uri);

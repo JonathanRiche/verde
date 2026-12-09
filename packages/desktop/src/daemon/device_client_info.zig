@@ -437,7 +437,7 @@ test "client info report: allowlist, enums, bounds and sensitive keys" {
     try expectRejected(&f, "{\"platform\":\"ios\",\"app_version\":\"1\",\"build\":\"1\",\"device_model\":\"https://10.0.0.2:8443\"}", "device_model");
     try expectRejected(&f, "{\"platform\":\"ios\",\"app_version\":\"1 2\",\"build\":\"1\"}", "app_version");
     try expectRejected(&f, "{\"platform\":\"ios\",\"app_version\":\"1\",\"build\":\"1\",\"locale\":\"en US\"}", "locale");
-    const long_model = try std.fmt.allocPrint(f.arena.allocator(), "{{\"platform\":\"ios\",\"app_version\":\"1\",\"build\":\"1\",\"device_model\":\"{s}\"}}", .{"x" ** 65});
+    const long_model = try std.fmt.allocPrint(f.arena.allocator(), "{{\"platform\":\"ios\",\"app_version\":\"1\",\"build\":\"1\",\"device_model\":\"{s}\"}}", .{&@as([65]u8, @splat('x'))});
     try expectRejected(&f, long_model, "device_model");
     try expectRejected(&f, "{\"platform\":\"ios\",\"app_version\":1,\"build\":\"1\"}", "app_version");
 }

@@ -278,9 +278,9 @@ fn hostSelection(meta: store.Thread) m.Selection {
     return .{ .provider = meta.provider, .model = meta.model_ref, .effort = meta.reasoning_effort orelse meta.reasoning_variant, .access = meta.access_mode, .speed = meta.fast_mode };
 }
 fn sameSelection(left: m.Selection, right: m.Selection) bool {
-    inline for (std.meta.fields(m.Selection)) |field| {
-        const l = @field(left, field.name);
-        const r = @field(right, field.name);
+    inline for (@typeInfo(m.Selection).@"struct".field_names) |field_name| {
+        const l = @field(left, field_name);
+        const r = @field(right, field_name);
         if ((l == null) != (r == null)) return false;
         if (l) |v| if (!eq(v, r.?)) return false;
     }

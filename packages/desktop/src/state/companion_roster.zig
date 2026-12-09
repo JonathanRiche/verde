@@ -245,7 +245,7 @@ pub const Companion = struct {
     shape: Shape = .cube,
     color: Color = .auto,
     scope: Scope = .all,
-    scope_workspace_ids: [MAX_SCOPE_WORKSPACES]Ref = [_]Ref{.{}} ** MAX_SCOPE_WORKSPACES,
+    scope_workspace_ids: [MAX_SCOPE_WORKSPACES]Ref = @as([MAX_SCOPE_WORKSPACES]Ref, @splat(.{})),
     scope_workspace_count: usize = 0,
     autonomy: Autonomy = .steady,
     /// Preferred brain; empty means "use the new-chat defaults".
@@ -398,7 +398,7 @@ pub const RemoteHostSlot = struct {
     loading: bool = false,
     revision: i64 = 0,
     active_id: Text(ID_CAPACITY) = .{},
-    entries: [MAX_COMPANIONS]RemoteCompanion = [_]RemoteCompanion{.{}} ** MAX_COMPANIONS,
+    entries: [MAX_COMPANIONS]RemoteCompanion = @as([MAX_COMPANIONS]RemoteCompanion, @splat(.{})),
     count: usize = 0,
 
     pub fn canonicalId(self: *const RemoteHostSlot) []const u8 {
@@ -414,7 +414,7 @@ pub const SidebarAction = union(enum) {
 };
 
 /// Unified projected roster across local + authorized connected remote Verde daemons.
-entries: [MAX_UNIFIED_COMPANIONS]Companion = [_]Companion{.{}} ** MAX_UNIFIED_COMPANIONS,
+entries: [MAX_UNIFIED_COMPANIONS]Companion = @as([MAX_UNIFIED_COMPANIONS]Companion, @splat(.{})),
 count: usize = 0,
 active_index: usize = 0,
 /// True once at least one authorized host's `companion.list` result arrived.
@@ -423,7 +423,7 @@ loaded: bool = false,
 revision: i64 = 0,
 
 /// Local daemon backing slot (merged first in `rebuildUnified`).
-local_entries: [MAX_COMPANIONS]Companion = [_]Companion{.{}} ** MAX_COMPANIONS,
+local_entries: [MAX_COMPANIONS]Companion = @as([MAX_COMPANIONS]Companion, @splat(.{})),
 local_count: usize = 0,
 local_active_id: Text(ID_CAPACITY) = .{},
 local_runtime_id: Text(ID_CAPACITY) = .{},
@@ -431,7 +431,7 @@ local_label: Text(NAME_CAPACITY) = .{},
 local_loaded: bool = false,
 
 /// Connected/authorized remote daemon backing slots.
-remote_hosts: [MAX_REMOTE_HOSTS]RemoteHostSlot = [_]RemoteHostSlot{.{}} ** MAX_REMOTE_HOSTS,
+remote_hosts: [MAX_REMOTE_HOSTS]RemoteHostSlot = @as([MAX_REMOTE_HOSTS]RemoteHostSlot, @splat(.{})),
 remote_host_count: usize = 0,
 
 pub fn init() Self {
@@ -515,7 +515,7 @@ pub fn eligibleCreateHomes(self: *const Self, out: *[MAX_REMOTE_HOSTS + 1]Create
     out[n] = local_home;
     n += 1;
 
-    var best_slot: [MAX_REMOTE_HOSTS]?usize = [_]?usize{null} ** MAX_REMOTE_HOSTS;
+    var best_slot: [MAX_REMOTE_HOSTS]?usize = @splat(null);
     var canonicals: [MAX_REMOTE_HOSTS][]const u8 = undefined;
     var canon_count: usize = 0;
 
@@ -811,7 +811,7 @@ const WireList = struct {
 pub fn applyList(self: *Self, allocator: std.mem.Allocator, result_json: []const u8) !void {
     const parsed = try std.json.parseFromSlice(WireList, allocator, result_json, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
-    var next_entries: [MAX_COMPANIONS]Companion = [_]Companion{.{}} ** MAX_COMPANIONS;
+    var next_entries: [MAX_COMPANIONS]Companion = @as([MAX_COMPANIONS]Companion, @splat(.{}));
     var next_count: usize = 0;
     for (parsed.value.companions) |*wire| {
         if (next_count >= MAX_COMPANIONS) break;
@@ -989,7 +989,7 @@ pub fn rebuildUnified(self: *Self) void {
     // pointing to the local daemon, and among duplicate remote routes pick the
     // best-ranked online/loaded route).
     const rcount = @min(self.remote_host_count, MAX_REMOTE_HOSTS);
-    var best_for_slot = [_]bool{false} ** MAX_REMOTE_HOSTS;
+    var best_for_slot = @as([MAX_REMOTE_HOSTS]bool, @splat(false));
     for (0..rcount) |i| {
         const slot = &self.remote_hosts[i];
         if (slot.revoked or !slot.loaded) continue;

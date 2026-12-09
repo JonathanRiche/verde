@@ -455,7 +455,7 @@ fn decryptChromiumValue(
     errdefer arena.free(buf);
 
     const ctx = std.crypto.core.aes.Aes128.initDec(key);
-    var iv = [_]u8{0x20} ** 16;
+    var iv = @as([16]u8, @splat(0x20));
     var offset: usize = 0;
     while (offset < body.len) : (offset += 16) {
         var block: [16]u8 = undefined;
@@ -613,7 +613,7 @@ fn encryptV10(a: std.mem.Allocator, key: [16]u8, plaintext: []const u8) ![]const
     const pad: u8 = @intCast(padded_len - plaintext.len);
     @memset(padded[plaintext.len..], pad);
     const enc_ctx = std.crypto.core.aes.Aes128.initEnc(key);
-    var iv = [_]u8{0x20} ** 16;
+    var iv = @as([16]u8, @splat(0x20));
     const cipher = try a.alloc(u8, padded_len);
     var off: usize = 0;
     while (off < padded_len) : (off += 16) {

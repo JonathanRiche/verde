@@ -144,7 +144,7 @@ pub const SessionManager = struct {
     };
 
     mutex: std.Io.Mutex = .init,
-    entries: [MAX_SESSIONS]Entry = [_]Entry{.{}} ** MAX_SESSIONS,
+    entries: [MAX_SESSIONS]Entry = @as([MAX_SESSIONS]Entry, @splat(.{})),
     max_sessions: usize,
     ttl_ms: i64,
 
@@ -312,7 +312,7 @@ pub const LoginRateLimiter = struct {
     };
 
     mutex: std.Io.Mutex = .init,
-    buckets: [MAX_RATE_LIMIT_CLIENTS]Bucket = [_]Bucket{.{}} ** MAX_RATE_LIMIT_CLIENTS,
+    buckets: [MAX_RATE_LIMIT_CLIENTS]Bucket = @as([MAX_RATE_LIMIT_CLIENTS]Bucket, @splat(.{})),
     options: RateLimitOptions,
 
     pub fn init(options: RateLimitOptions) !LoginRateLimiter {
@@ -489,8 +489,8 @@ pub const PairCredentialManager = struct {
     const TicketEntry = AccessEntry;
 
     mutex: std.Io.Mutex = .init,
-    access_entries: [MAX_ACCESS_TOKENS]AccessEntry = [_]AccessEntry{.{}} ** MAX_ACCESS_TOKENS,
-    ticket_entries: [MAX_WEBSOCKET_TICKETS]TicketEntry = [_]TicketEntry{.{}} ** MAX_WEBSOCKET_TICKETS,
+    access_entries: [MAX_ACCESS_TOKENS]AccessEntry = @as([MAX_ACCESS_TOKENS]AccessEntry, @splat(.{})),
+    ticket_entries: [MAX_WEBSOCKET_TICKETS]TicketEntry = @as([MAX_WEBSOCKET_TICKETS]TicketEntry, @splat(.{})),
     options: PairCredentialOptions,
 
     pub fn init(options: PairCredentialOptions) !PairCredentialManager {

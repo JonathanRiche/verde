@@ -293,8 +293,8 @@ pub fn score(path: []const u8, query: []const u8) ?i32 {
 
     if (std.ascii.eqlIgnoreCase(name, query)) total += 1000;
     if (std.ascii.startsWithIgnoreCase(name, query)) total += 400;
-    if (std.ascii.indexOfIgnoreCase(name, query) != null) total += 250;
-    if (std.ascii.indexOfIgnoreCase(path, query) != null) total += 120;
+    if (std.ascii.findIgnoreCase(name, query) != null) total += 250;
+    if (std.ascii.findIgnoreCase(path, query) != null) total += 120;
 
     // Prefer matching entirely inside the basename when the query has no '/'.
     const has_slash = std.mem.indexOfScalar(u8, query, '/') != null;

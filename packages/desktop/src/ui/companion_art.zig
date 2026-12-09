@@ -706,7 +706,7 @@ const Entry = struct {
 const Retired = struct { texture: u32, at_ms: i64 };
 
 const Cache = struct {
-    entries: [24]Entry = [_]Entry{.{}} ** 24,
+    entries: [24]Entry = @as([24]Entry, @splat(.{})),
     /// Replaced textures stay alive until a later frame, since this frame's batch may use them.
     retired: [32]Retired = undefined,
     retired_len: usize = 0,

@@ -288,7 +288,7 @@ test "constructor uses shared mobile URL rules, limits nesting, and keeps 64 bit
     f.host.state.revision = 9007199254740993;
     const snapshot = try f.query("hosts");
     try eql("9007199254740993", get(snapshot, "revision").string);
-    const deep = "[" ** 65 ++ "0" ++ "]" ** 65;
+    const deep = &@as([65]u8, @splat('[')) ++ "0" ++ &@as([65]u8, @splat(']'));
     try std.testing.expectError(error.ResourceLimit, f.event(deep));
     _ = try f.event(start);
     const before = f.host.state.revision;

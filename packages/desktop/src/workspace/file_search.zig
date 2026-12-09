@@ -2,9 +2,8 @@
 
 const std = @import("std");
 
-const c = @cImport({
-    @cInclude("fff.h");
-});
+/// Translated from vendor/fff/crates/fff-c/include/fff.h by the build graph.
+const c = @import("fff_c");
 
 pub const SearchItem = struct {
     path: []u8,

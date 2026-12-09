@@ -75,7 +75,7 @@ pub const State = struct {
     focus: Control = .describe,
     /// The focus ring shows only after keyboard input.
     keyboard_focus: bool = false,
-    description_storage: [DESCRIPTION_CAPACITY + 1]u8 = [_]u8{0} ** (DESCRIPTION_CAPACITY + 1),
+    description_storage: [DESCRIPTION_CAPACITY + 1]u8 = @as([DESCRIPTION_CAPACITY + 1]u8, @splat(0)),
     description_cursor: usize = 0,
     draft: ?std.json.Parsed(DraftEnvelope) = null,
     url_buf: [256]u8 = undefined,

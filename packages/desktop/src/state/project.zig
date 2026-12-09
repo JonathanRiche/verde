@@ -341,7 +341,7 @@ pub const CompanionExtraIds = struct {
     const CAPACITY = 64;
     const ID_CAPACITY = 160;
     ids: [CAPACITY][ID_CAPACITY]u8 = undefined,
-    lens: [CAPACITY]usize = [_]usize{0} ** CAPACITY,
+    lens: [CAPACITY]usize = @as([CAPACITY]usize, @splat(0)),
     count: usize = 0,
 
     pub fn append(self: *CompanionExtraIds, id: []const u8) void {

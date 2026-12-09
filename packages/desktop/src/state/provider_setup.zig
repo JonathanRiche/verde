@@ -138,7 +138,7 @@ pub const Setup = struct {
     /// Setup terminals whose command was still running when closed; kept
     /// until their session ends so the process is never orphaned mid-teardown.
     closing: std.ArrayList(*terminal.Dock) = .empty,
-    notes: [std.meta.fields(Provider).len]RowNote = @splat(.none),
+    notes: [@typeInfo(Provider).@"enum".field_names.len]RowNote = @splat(.none),
     /// When the current "Copied" note clears; 0 when none is showing.
     copied_until_ms: i64 = 0,
     last_recheck_ms: i64 = 0,

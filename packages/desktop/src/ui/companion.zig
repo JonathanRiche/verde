@@ -202,7 +202,7 @@ pub const Geometry = struct {
     /// Right panel (Needs you · Activity · Crew · Routines · Memory · ⚙︎);
     /// zero-sized when the full view is too narrow for it.
     right_panel: palette.Rect = .{},
-    tabs: [FULL_TAB_COUNT]palette.Rect = [_]palette.Rect{.{}} ** FULL_TAB_COUNT,
+    tabs: [FULL_TAB_COUNT]palette.Rect = @as([FULL_TAB_COUNT]palette.Rect, @splat(.{})),
     tab_body: palette.Rect = .{},
 };
 
@@ -1035,7 +1035,7 @@ fn computeGeometryAt(state: *runtime.AppState, width: f32, height: f32, s: f32) 
         .budget_meter = full_controls.budget,
         .more_button = full_controls.more,
         .right_panel = if (right_panel_on) crew_column else .{},
-        .tabs = if (right_panel_on) fullTabRects(state, crew_column, s) else [_]palette.Rect{.{}} ** FULL_TAB_COUNT,
+        .tabs = if (right_panel_on) fullTabRects(state, crew_column, s) else @as([FULL_TAB_COUNT]palette.Rect, @splat(.{})),
         .tab_body = tab_body,
     };
 }
@@ -2339,7 +2339,7 @@ fn renderFooter(state: *runtime.AppState, geometry: Geometry) void {
 // ---- conversation -----------------------------------------------------------
 
 const WrappedText = struct {
-    lines: [MAX_WRAP_LINES][]const u8 = [_][]const u8{""} ** MAX_WRAP_LINES,
+    lines: [MAX_WRAP_LINES][]const u8 = @as([MAX_WRAP_LINES][]const u8, @splat("")),
     count: usize = 0,
     truncated: bool = false,
 };
@@ -3845,7 +3845,7 @@ fn mainViewGeometry(state: *runtime.AppState) ?Geometry {
         .budget_meter = empty,
         .more_button = more_button,
         .right_panel = rail,
-        .tabs = [_]palette.Rect{.{}} ** FULL_TAB_COUNT,
+        .tabs = @as([FULL_TAB_COUNT]palette.Rect, @splat(.{})),
         .tab_body = tab_body,
     };
 }
@@ -4196,7 +4196,7 @@ const FullTabLayout = struct {
 const MAX_CARD_BODY_LINES: usize = 3;
 
 const WrappedCardLines = struct {
-    lines: [MAX_CARD_BODY_LINES][]const u8 = [_][]const u8{""} ** MAX_CARD_BODY_LINES,
+    lines: [MAX_CARD_BODY_LINES][]const u8 = @as([MAX_CARD_BODY_LINES][]const u8, @splat("")),
     count: usize = 0,
 };
 
@@ -4372,7 +4372,7 @@ fn fullTabLayout(state: *runtime.AppState, geometry: Geometry) FullTabLayout {
         .crew => {
             // CREW BY WORKSPACE: rows grouped under their workspace.
             if (companion.crew_count > 0) y += 24.0 * s;
-            var placed = [_]bool{false} ** controller.MAX_CREW;
+            var placed = @as([controller.MAX_CREW]bool, @splat(false));
             for (0..companion.crew_count) |first| {
                 if (placed[first]) continue;
                 const workspace = companion.crew[first].workspace_id.slice();

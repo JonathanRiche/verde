@@ -3165,7 +3165,7 @@ test "branch names sanitize like feature slugs and avoid collisions" {
     try testing.expectEqualStrings("feature/fix/x", try sanitizeFeatureBranchName(arena, "fix/x"));
     try testing.expectEqualStrings(BRANCH_FALLBACK, try sanitizeFeatureBranchName(arena, " ..// "));
     try testing.expectEqualStrings("feature/caf", try sanitizeFeatureBranchName(arena, "`café`"));
-    const long = try sanitizeFeatureBranchName(arena, "a" ** 63 ++ "-bbbb");
+    const long = try sanitizeFeatureBranchName(arena, &@as([63]u8, @splat('a')) ++ "-bbbb");
     try testing.expectEqual(BRANCH_PREFIX.len + 63, long.len);
     try testing.expect(!std.mem.endsWith(u8, long, "-"));
 

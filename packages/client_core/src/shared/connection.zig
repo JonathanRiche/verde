@@ -991,16 +991,16 @@ test "handshake classifies transport identity and protocol failures" {
 
 test "handshake rejects allocation amplification and unsafe advertised limits" {
     var oversized_version = validStatus();
-    oversized_version.server_version = &([_]u8{'v'} ** (MAX_SERVER_VERSION_BYTES + 1));
+    oversized_version.server_version = &(@as([MAX_SERVER_VERSION_BYTES + 1]u8, @splat('v')));
     try expectStatusProtocolFailure(oversized_version);
 
     var too_many_capabilities = validStatus();
-    too_many_capabilities.runtime_capabilities = &([_][]const u8{"cap.v1"} ** (MAX_RUNTIME_CAPABILITIES + 1));
+    too_many_capabilities.runtime_capabilities = &(@as([MAX_RUNTIME_CAPABILITIES + 1][]const u8, @splat("cap.v1")));
     try expectStatusProtocolFailure(too_many_capabilities);
 
     var oversized_capability = validStatus();
     oversized_capability.runtime_capabilities = &.{
-        &([_]u8{'x'} ** (MAX_RUNTIME_CAPABILITY_BYTES + 1)),
+        &(@as([MAX_RUNTIME_CAPABILITY_BYTES + 1]u8, @splat('x'))),
     };
     try expectStatusProtocolFailure(oversized_capability);
 

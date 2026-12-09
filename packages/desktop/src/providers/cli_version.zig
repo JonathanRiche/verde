@@ -480,11 +480,11 @@ pub const UpdatePlan = struct {
 
     managed: bool = false,
     latest: Latest = .official,
-    shell: [192]u8 = .{0} ** 192,
+    shell: [192]u8 = @splat(0),
     shell_len: u8 = 0,
-    arg: [80]u8 = .{0} ** 80,
+    arg: [80]u8 = @splat(0),
     arg_len: u8 = 0,
-    npm: [160]u8 = .{0} ** 160,
+    npm: [160]u8 = @splat(0),
     npm_len: u8 = 0,
 
     pub fn shellSlice(self: *const UpdatePlan) []const u8 {

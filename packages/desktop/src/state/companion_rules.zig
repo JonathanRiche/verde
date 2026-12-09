@@ -725,9 +725,9 @@ pub fn parseToolRow(role_is_system: bool, author: []const u8, body: []const u8, 
         .{ .token = "remove_rule", .action = .removed },
     };
     const action = for (names) |entry| {
-        if (std.ascii.indexOfIgnoreCase(author, entry.token) != null) break entry.action;
+        if (std.ascii.findIgnoreCase(author, entry.token) != null) break entry.action;
     } else for (names) |entry| {
-        if (std.ascii.indexOfIgnoreCase(head, entry.token) != null) break entry.action;
+        if (std.ascii.findIgnoreCase(head, entry.token) != null) break entry.action;
     } else return null;
     var call: ToolCall = .{ .action = action };
     call.id = stringField(body, "id") orelse stringField(body, "rule_id") orelse "";

@@ -89,8 +89,8 @@ pub const TerminalKey = enum {
     @"9",
 
     pub fn parse(value: []const u8) ?TerminalKey {
-        inline for (std.meta.fields(TerminalKey)) |field| {
-            if (std.ascii.eqlIgnoreCase(value, field.name)) return @enumFromInt(field.value);
+        inline for (@typeInfo(TerminalKey).@"enum".field_names, @typeInfo(TerminalKey).@"enum".field_values) |field_name, field_value| {
+            if (std.ascii.eqlIgnoreCase(value, field_name)) return @enumFromInt(field_value);
         }
         return null;
     }
@@ -4863,7 +4863,7 @@ const UnixSession = struct {
             _ = setenv("LANG", lang.ptr, 1);
         }
 
-        var argv: [32:null]?[*:0]const u8 = [_:null]?[*:0]const u8{null} ** 32;
+        var argv: [32:null]?[*:0]const u8 = @splat(null);
         const count = @min(command.len, argv.len - 1);
         for (command[0..count], 0..) |arg, index| {
             argv[index] = arg.ptr;
@@ -6401,7 +6401,7 @@ test "Claude background shell footer follows live screen and clears after comple
     defer model.deinit(allocator);
     var stream = model.vtStream();
     defer stream.deinit();
-    stream.nextSlice("old output\r\n" ** 20);
+    stream.nextSlice(repeatString("old output\r\n", 20));
     stream.nextSlice("\x1b[9;1Hbypass permissions on · 1 shell · ← for agents");
     try std.testing.expect(claudeBackgroundShells(&model));
     model.scrollViewport(.top);
@@ -6410,4 +6410,14 @@ test "Claude background shell footer follows live screen and clears after comple
     try std.testing.expect(!claudeBackgroundShells(&model));
     stream.nextSlice("\x1b[2;1Hbypass permissions on · 1 shell · ← for agents");
     try std.testing.expect(!claudeBackgroundShells(&model));
+}
+
+/// Comptime replacement for the `**` string repetition removed in Zig 0.17.
+fn repeatString(comptime s: []const u8, comptime n: usize) *const [s.len * n:0]u8 {
+    const repeated = comptime blk: {
+        var buf: [s.len * n:0]u8 = undefined;
+        for (0..n) |i| @memcpy(buf[i * s.len ..][0..s.len], s);
+        break :blk buf;
+    };
+    return &repeated;
 }

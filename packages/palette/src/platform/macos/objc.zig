@@ -195,16 +195,16 @@ fn needsStret(comptime R: type) bool {
 }
 
 fn MsgFn(comptime R: type, comptime Args: type, comptime Recv: type) type {
-    const fields = @typeInfo(Args).@"struct".fields;
-    var params: [fields.len + 2]type = undefined;
+    const info = @typeInfo(Args).@"struct";
+    var params: [info.field_types.len + 2]type = undefined;
     params[0] = Recv;
     params[1] = Sel;
-    for (fields, 0..) |f, i| {
-        if (f.type == comptime_int or f.type == comptime_float)
-            @compileError("msgSend argument " ++ f.name ++ " must have a runtime type (use @as)");
-        params[i + 2] = f.type;
+    for (info.field_names, info.field_types, 0..) |f_name, f_type, i| {
+        if (f_type == comptime_int or f_type == comptime_float)
+            @compileError("msgSend argument " ++ f_name ++ " must have a runtime type (use @as)");
+        params[i + 2] = f_type;
     }
-    const attrs: [fields.len + 2]std.builtin.Type.Fn.Param.Attributes = @splat(.{});
+    const attrs: [info.field_types.len + 2]std.lang.Type.Fn.ParamAttributes = @splat(.{});
     return @Fn(&params, &attrs, R, .{ .@"callconv" = .c });
 }
 

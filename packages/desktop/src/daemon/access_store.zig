@@ -1099,7 +1099,7 @@ test "pairing grant exchange is one-time, scoped, revocable, and verifier-only" 
     );
 
     var nonce_replay = exchange_request;
-    nonce_replay.client_nonce = "c" ** 32;
+    nonce_replay.client_nonce = &@as([32]u8, @splat('c'));
     try std.testing.expectError(error.PairingGrantRejected, exchangePairingGrant(std.testing.io, conn, nonce_replay, 2_002));
 
     const requested_mask = try access.scopeMask(&.{ "runtime:read", "chat:write" });
@@ -1125,7 +1125,7 @@ test "pairing grant exchange is one-time, scoped, revocable, and verifier-only" 
         authenticateDevice(
             conn,
             device.device_id[0..],
-            "0" ** access.SECRET_HEX_BYTES,
+            &@as([access.SECRET_HEX_BYTES]u8, @splat('0')),
             &.{"runtime:read"},
             3_001,
         ),
@@ -1216,12 +1216,12 @@ test "pairing nonce recovers a lost response across connections only within TTL"
     row.deinit();
     try std.testing.expectError(error.PairingGrantRejected, exchangePairingGrant(std.testing.io, conn, request, 61_000));
     const original_nonce = request.client_nonce;
-    request.client_nonce = "f" ** 32;
+    request.client_nonce = &@as([32]u8, @splat('f'));
     try std.testing.expectError(error.PairingGrantRejected, exchangePairingGrant(std.testing.io, conn, request, 3_000));
     request.client_nonce = null;
     try std.testing.expectError(error.PairingGrantRejected, exchangePairingGrant(std.testing.io, conn, request, 3_000));
     request.client_nonce = original_nonce;
-    request.pairing_token = .{ .bytes = "0" ** access.SECRET_HEX_BYTES };
+    request.pairing_token = .{ .bytes = &@as([access.SECRET_HEX_BYTES]u8, @splat('0')) };
     try std.testing.expectError(error.PairingGrantRejected, exchangePairingGrant(std.testing.io, conn, request, 3_000));
     request.pairing_token = .{ .bytes = &grant.pairing_token };
     try std.testing.expect(try revokeDevice(conn, &first.device_id, 3_000));
@@ -1381,7 +1381,7 @@ test "push scope migration preserves legacy credentials retries and masks while 
     try conn.execNoArgs(legacy_z);
     var grant = try createPairingGrant(std.testing.io, conn, .{ .access_protocol_version = access.ACCESS_PROTOCOL_VERSION, .ttl_seconds = 60, .scopes = &.{"runtime:read"} }, 1000);
     defer grant.clear();
-    const request: access.PairingGrantExchangeRequest = .{ .access_protocol_version = access.ACCESS_PROTOCOL_VERSION, .grant_id = &grant.grant_id, .pairing_token = .{ .bytes = &grant.pairing_token }, .device_label = "Legacy", .client_nonce = "a" ** 32 };
+    const request: access.PairingGrantExchangeRequest = .{ .access_protocol_version = access.ACCESS_PROTOCOL_VERSION, .grant_id = &grant.grant_id, .pairing_token = .{ .bytes = &grant.pairing_token }, .device_label = "Legacy", .client_nonce = &@as([32]u8, @splat('a')) };
     var device = try exchangePairingGrant(std.testing.io, conn, request, 2000);
     defer device.clear();
     var connect_device = try issueConnectDeviceLocked(std.testing.io, conn, .{ .connect_grant_id = "legacy-grant", .connect_device_id = "remote-phone", .device_key_thumbprint = "thumbprint", .issuer = "https://fixture.test", .device_label = "Legacy Connect", .scope_mask = access.scopeBit(.runtime_read), .now_ms = 2000 });
@@ -1427,11 +1427,11 @@ test "preset column migration keeps legacy masks and new defaults persist caps" 
     const old_z = try a.dupeZ(u8, old);
     defer a.free(old_z);
     try conn.execNoArgs(old_z);
-    try conn.exec("insert into runtime_pairing_grants (grant_id, verifier, scopes, created_at_ms, expires_at_ms) values (?1, ?2, 255, 1000, 60000)", .{ "a" ** 32, zqlite.blob(&(@as([32]u8, @splat(1)))) });
-    try conn.exec("insert into runtime_devices (device_id, grant_id, credential_verifier, label, scopes, created_at_ms) values (?1, ?2, ?3, 'Legacy', 255, 2000)", .{ "b" ** 32, "a" ** 32, zqlite.blob(&(@as([32]u8, @splat(2)))) });
+    try conn.exec("insert into runtime_pairing_grants (grant_id, verifier, scopes, created_at_ms, expires_at_ms) values (?1, ?2, 255, 1000, 60000)", .{ &@as([32]u8, @splat('a')), zqlite.blob(&(@as([32]u8, @splat(1)))) });
+    try conn.exec("insert into runtime_devices (device_id, grant_id, credential_verifier, label, scopes, created_at_ms) values (?1, ?2, ?3, 'Legacy', 255, 2000)", .{ &@as([32]u8, @splat('b')), &@as([32]u8, @splat('a')), zqlite.blob(&(@as([32]u8, @splat(2)))) });
     try initialize(conn);
     try initialize(conn);
-    var old_device = try getDevice(a, conn, "b" ** 32);
+    var old_device = try getDevice(a, conn, &@as([32]u8, @splat('b')));
     defer old_device.deinit(a);
     try std.testing.expectEqual(@as(u16, 255), old_device.scope_mask);
     try std.testing.expect(old_device.preset == null and old_device.max_access_mode == null);

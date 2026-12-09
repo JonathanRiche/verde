@@ -96,11 +96,11 @@ pub const FaceSet = struct {
     pub fn fromDir(dir: []const u8, buf: []u8) !FaceSet {
         var set: FaceSet = .{};
         var used: usize = 0;
-        inline for (std.meta.fields(@TypeOf(file_names))) |f| {
-            const name = @field(file_names, f.name);
+        inline for (@typeInfo(@TypeOf(file_names)).@"struct".field_names) |f_name| {
+            const name = @field(file_names, f_name);
             const p = try std.fmt.bufPrint(buf[used..], "{s}/{s}", .{ dir, name });
             used += p.len;
-            @field(set, f.name) = .{ .path = p };
+            @field(set, f_name) = .{ .path = p };
         }
         set.emoji = blk: {
             const p = try std.fmt.bufPrint(buf[used..], "{s}/NotoEmoji-Regular.ttf", .{dir});
@@ -131,7 +131,7 @@ pub const Fonts = struct {
     device_scale: f32 = 1.0,
     contexts: [n_roles]MetricsContext = undefined,
 
-    const n_roles = std.meta.fields(Role).len;
+    const n_roles = @typeInfo(Role).@"enum".field_names.len;
 
     const MetricsContext = struct {
         fonts: *Fonts,

@@ -1389,8 +1389,8 @@ fn recordFrameWithStallDiagnostic(frame_sample: profiler.FrameSample) void {
     if (frame_sample.active_ns > UI_THREAD_STALL_LOG_THRESHOLD_NS) {
         var slowest: profiler.Section = .event_handling;
         var slowest_ns = frame_sample.sectionNs(slowest);
-        inline for (@typeInfo(profiler.Section).@"enum".fields) |field| {
-            const section: profiler.Section = @enumFromInt(field.value);
+        inline for (@typeInfo(profiler.Section).@"enum".field_values) |field_value| {
+            const section: profiler.Section = @enumFromInt(field_value);
             const section_ns = frame_sample.sectionNs(section);
             if (section_ns > slowest_ns) {
                 slowest = section;
@@ -3157,7 +3157,7 @@ fn legacyKeyCode(event: *const palette.event.KeyEvent) u32 {
 }
 
 const printable_ascii_by_key = blk: {
-    var table = [_]u8{0} ** (@typeInfo(palette.event.Keycode).@"enum".fields.len);
+    var table = @as([@typeInfo(palette.event.Keycode).@"enum".field_names.len]u8, @splat(0));
     var ch: u8 = 0x20;
     while (ch <= 0x7e) : (ch += 1) {
         if (ch >= 'A' and ch <= 'Z') continue;

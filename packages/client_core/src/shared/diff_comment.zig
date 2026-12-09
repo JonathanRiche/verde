@@ -344,12 +344,12 @@ test "diff comment caps quoted lines and bytes" {
     try std.testing.expect(std.mem.endsWith(u8, draft, "+line 39\n```\n(\u{2026} 5 more lines not shown)\n"));
 
     // Byte cap: whole lines only, and one huge line is cut on a UTF-8 boundary.
-    const wide = "+" ++ "é" ** 2500 ++ "\n+short\n";
+    const wide = "+" ++ repeatString("é", 2500) ++ "\n+short\n";
     const wide_kept = capSnippet(wide);
     try std.testing.expectEqual(@as(usize, 1), wide_kept.omitted);
     try std.testing.expect(wide_kept.text.len <= MAX_SNIPPET_BYTES);
     try std.testing.expect(std.unicode.utf8ValidateSlice(wide_kept.text));
-    const two = "+" ++ "a" ** 3000 ++ "\n+" ++ "b" ** 3000 ++ "\n";
+    const two = "+" ++ &@as([3000]u8, @splat('a')) ++ "\n+" ++ &@as([3000]u8, @splat('b')) ++ "\n";
     const two_kept = capSnippet(two);
     try std.testing.expectEqual(@as(usize, 1), two_kept.omitted);
     try std.testing.expectEqual(@as(usize, 3001), two_kept.text.len);
@@ -401,4 +401,14 @@ test "diff comment query picks the side, relativizes and appends" {
     try std.testing.expectError(error.InvalidInput, query(a, .{ .path = "" }));
     try std.testing.expectError(error.InvalidInput, query(a, .{ .path = "/w/a", .new_first = 0 }));
     try std.testing.expectError(error.InvalidInput, query(a, .{ .path = "/w/a", .snippet = "\xff" }));
+}
+
+/// Comptime replacement for the `**` string repetition removed in Zig 0.17.
+fn repeatString(comptime s: []const u8, comptime n: usize) *const [s.len * n:0]u8 {
+    const repeated = comptime blk: {
+        var buf: [s.len * n:0]u8 = undefined;
+        for (0..n) |i| @memcpy(buf[i * s.len ..][0..s.len], s);
+        break :blk buf;
+    };
+    return &repeated;
 }

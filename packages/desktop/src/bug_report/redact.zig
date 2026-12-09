@@ -379,7 +379,7 @@ pub fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
 }
 
 fn indexOfIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {
-    return std.ascii.indexOfIgnoreCase(haystack, needle);
+    return std.ascii.findIgnoreCase(haystack, needle);
 }
 
 // ---------------------------------------------------------------------------
@@ -423,7 +423,7 @@ test "bug report redaction removes identity and keeps the line readable" {
 test "bug report redaction strips control bytes and bounds line length" {
     try expectRedacted("red text", "\x1b[31mred\x1b[0m\ttext\x07", .{});
     try expectRedacted("bad ? byte", "bad \xff byte", .{});
-    const long = "x " ** 400;
+    const long = repeatString("x ", 400);
     const actual = try redactAlloc(testing.allocator, long, .{});
     defer testing.allocator.free(actual);
     try testing.expect(actual.len <= MAX_LINE_BYTES + 3);
@@ -433,7 +433,7 @@ test "bug report redaction strips control bytes and bounds line length" {
 
 test "bug report redaction is idempotent and leaves long prose lines whole" {
     const context: Context = .{ .home = "/home/ada", .user = "ada", .host = "lovelace" };
-    const input = "token=abc123 password: hunter2 {\"api_key\":\"s3cr3t\"} Authorization: Bearer x /home/ada/x ada@example.org https://u:p@h.example/a?b=1\n" ++ ("word " ** 300);
+    const input = "token=abc123 password: hunter2 {\"api_key\":\"s3cr3t\"} Authorization: Bearer x /home/ada/x ada@example.org https://u:p@h.example/a?b=1\n" ++ (repeatString("word ", 300));
     const once = try redactProseAlloc(testing.allocator, input, context);
     defer testing.allocator.free(once);
     const twice = try redactProseAlloc(testing.allocator, once, context);
@@ -447,4 +447,14 @@ test "bug report markdown neutralizing blocks fences, comments and mentions" {
     const actual = try neutralizeMarkdownAlloc(testing.allocator, "```\n@octocat <!-- x --> a@b");
     defer testing.allocator.free(actual);
     try testing.expectEqualStrings("'''\n(at)octocat <!- - x --> a@b", actual);
+}
+
+/// Comptime replacement for the `**` string repetition removed in Zig 0.17.
+fn repeatString(comptime s: []const u8, comptime n: usize) *const [s.len * n:0]u8 {
+    const repeated = comptime blk: {
+        var buf: [s.len * n:0]u8 = undefined;
+        for (0..n) |i| @memcpy(buf[i * s.len ..][0..s.len], s);
+        break :blk buf;
+    };
+    return &repeated;
 }

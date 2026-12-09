@@ -464,8 +464,8 @@ test "paired identities canonicalize targets and close on expiry revocation and 
             try std.testing.expectEqualStrings("daemon.client.close", method);
             if (self.unavailable) return error.Unavailable;
             const target = try protocol.parseRequestTarget(request.value.object.get("target").?);
-            try std.testing.expectEqualStrings("a" ** 32, target.runtime_id);
-            try std.testing.expectEqualStrings("b" ** 32, target.instance_id);
+            try std.testing.expectEqualStrings(&@as([32]u8, @splat('a')), target.runtime_id);
+            try std.testing.expectEqualStrings(&@as([32]u8, @splat('b')), target.instance_id);
             self.closes += 1;
             return .{ .json = try std.testing.allocator.dupe(u8, "{\"result\":{}}") };
         }
@@ -561,9 +561,9 @@ test "paired execution clamps defaults and elevated modes with durable notices a
             const method = root.get("method").?.string;
             const params = root.get("params").?.object;
             if (std.mem.eql(u8, method, access.METHOD_DAEMON_DEVICE_AUTHORIZE)) {
-                try std.testing.expectEqualStrings("a" ** 32, params.get("device_id").?.string);
+                try std.testing.expectEqualStrings(&@as([32]u8, @splat('a')), params.get("device_id").?.string);
                 if (self.reject_device) return .{ .json = try a.dupe(u8, "{\"error\":{\"code\":\"authentication_rejected\"}}") };
-                return .{ .json = try std.json.Stringify.valueAlloc(a, .{ .result = .{ .access_protocol_version = 1, .device_id = "a" ** 32, .scopes = params.get("required_scopes").?, .max_access_mode = self.cap } }, .{}) };
+                return .{ .json = try std.json.Stringify.valueAlloc(a, .{ .result = .{ .access_protocol_version = 1, .device_id = &@as([32]u8, @splat('a')), .scopes = params.get("required_scopes").?, .max_access_mode = self.cap } }, .{}) };
             }
             if (std.mem.eql(u8, method, "daemon.client.register")) return .{ .json = try a.dupe(u8, "{\"result\":{\"client_id\":\"fixture\"}}") };
             if (std.mem.eql(u8, method, "chat.message.append")) {

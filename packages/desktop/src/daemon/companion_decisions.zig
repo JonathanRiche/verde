@@ -1286,7 +1286,7 @@ pub fn classifyReply(reply: []const u8, open_decisions: []const Decision) ReplyC
 
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     if (needle.len == 0 or needle.len > haystack.len) return false;
-    return std.ascii.indexOfIgnoreCase(haystack, needle) != null;
+    return std.ascii.findIgnoreCase(haystack, needle) != null;
 }
 
 fn containsAnyWordOrPhrase(text: []const u8, phrases: []const []const u8) bool {
@@ -1300,7 +1300,7 @@ fn containsWholePhraseIgnoreCase(haystack: []const u8, needle: []const u8) bool 
     if (needle.len == 0 or needle.len > haystack.len) return false;
     var start: usize = 0;
     while (start + needle.len <= haystack.len) {
-        const rel = std.ascii.indexOfIgnoreCase(haystack[start..], needle) orelse return false;
+        const rel = std.ascii.findIgnoreCase(haystack[start..], needle) orelse return false;
         const pos = start + rel;
         const end = pos + needle.len;
         const left_ok = pos == 0 or !std.ascii.isAlphanumeric(haystack[pos - 1]);

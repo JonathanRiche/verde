@@ -731,7 +731,7 @@ test "R9 rule add is optimistic, confirmed by the reply, and validated locally" 
     try eql("invalid_scope", (try f.receipt(try f.intent("companion_rule_upsert", .{ .companion_id = "cmp_a", .scope = "thread", .workspace_id = "ws1", .text = "x" }))).@"error".?.code);
     try eql("invalid_params", (try f.receipt(try f.intent("companion_rule_upsert", .{ .companion_id = "cmp_a", .scope = "global", .text = "  " }))).@"error".?.code);
     try eql("invalid_params", (try f.receipt(try f.intent("companion_rule_upsert", .{ .companion_id = "cmp_a", .scope = "global", .text = "two\nlines" }))).@"error".?.code);
-    try eql("invalid_params", (try f.receipt(try f.intent("companion_rule_upsert", .{ .companion_id = "cmp_a", .scope = "global", .text = "x" ** 501 }))).@"error".?.code);
+    try eql("invalid_params", (try f.receipt(try f.intent("companion_rule_upsert", .{ .companion_id = "cmp_a", .scope = "global", .text = &@as([501]u8, @splat('x')) }))).@"error".?.code);
     try eql("not_found", (try f.receipt(try f.intent("companion_rule_upsert", .{ .companion_id = "cmp_a", .id = "rule_missing", .scope = "global", .text = "x" }))).@"error".?.code);
     try eql("not_found", (try f.receipt(try f.intent("companion_rule_upsert", .{ .companion_id = "cmp_zz", .scope = "global", .text = "x" }))).@"error".?.code);
     try expect(f.pending("companion.rule.upsert") == 0);

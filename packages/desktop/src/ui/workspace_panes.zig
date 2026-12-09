@@ -166,7 +166,7 @@ const WorkspacePaneHit = struct {
 
 const WorkspacePaneHitCache = struct {
     count: usize = 0,
-    hits: [MAX_WORKSPACE_PANE_HITS]WorkspacePaneHit = [_]WorkspacePaneHit{.{}} ** MAX_WORKSPACE_PANE_HITS,
+    hits: [MAX_WORKSPACE_PANE_HITS]WorkspacePaneHit = @as([MAX_WORKSPACE_PANE_HITS]WorkspacePaneHit, @splat(.{})),
 };
 
 var hit_cache: WorkspacePaneHitCache = .{};

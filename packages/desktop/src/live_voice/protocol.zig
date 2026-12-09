@@ -578,9 +578,19 @@ test "companion update strips markdown and clips on a character boundary" {
     const short = try companionUpdateAlloc(allocator, "## Done\n\n- **Tests** pass\n```\ncode\n```\n");
     defer allocator.free(short);
     try testing.expectEqualStrings("companion_update: Done Tests pass", short);
-    const long_text = "é" ** 10000;
+    const long_text = repeatString("é", 10000);
     const long = try companionUpdateAlloc(allocator, long_text);
     defer allocator.free(long);
     try testing.expect(std.unicode.utf8ValidateSlice(long));
     try testing.expect(std.mem.endsWith(u8, long, "…"));
+}
+
+/// Comptime replacement for the `**` string repetition removed in Zig 0.17.
+fn repeatString(comptime s: []const u8, comptime n: usize) *const [s.len * n:0]u8 {
+    const repeated = comptime blk: {
+        var buf: [s.len * n:0]u8 = undefined;
+        for (0..n) |i| @memcpy(buf[i * s.len ..][0..s.len], s);
+        break :blk buf;
+    };
+    return &repeated;
 }

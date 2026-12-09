@@ -1435,9 +1435,9 @@ fn prefixHelpMatches(binding: keybinds.PrefixBinding, query: []const u8) bool {
     var key_buf: [32]u8 = undefined;
     var label_buf: [96]u8 = undefined;
     const label = keybinds.prefixTargetLabel(&label_buf, binding.target);
-    if (std.ascii.indexOfIgnoreCase(label, query) != null) return true;
+    if (std.ascii.findIgnoreCase(label, query) != null) return true;
     const key = keybinds.formatKeybind(&key_buf, binding.key);
-    return std.ascii.indexOfIgnoreCase(key, query) != null;
+    return std.ascii.findIgnoreCase(key, query) != null;
 }
 
 /// Writes the indexes of rows matching `query` into `out`, in table order.
@@ -2685,7 +2685,7 @@ pub fn handlePaletteMouseButton(state: *runtime.AppState, x: f32, y: f32, down: 
             .runtime_wizard_submit => state.submitRuntimeConnectionWizard(),
             .runtime_wizard_connect => state.runtimeConnectionWizardConnect(),
             .runtime_wizard_done => state.cancelRuntimeConnectionWizard(),
-            .runtime_wizard_method => state.chooseRuntimeWizardMethod(@enumFromInt(@min(hit.index, @typeInfo(runtime_connections.WizardMethod).@"enum".fields.len - 1))),
+            .runtime_wizard_method => state.chooseRuntimeWizardMethod(@enumFromInt(@min(hit.index, @typeInfo(runtime_connections.WizardMethod).@"enum".field_names.len - 1))),
             .runtime_wizard_select => state.selectRuntimeWizardConnectRuntime(hit.index),
             .runtime_wizard_nearby => {
                 state.runtime_connections.method_focus_visible = false;
@@ -3650,7 +3650,7 @@ fn focusedTextLen(state: *runtime.AppState) usize {
 const WizardField = runtime_connections.WizardField;
 
 fn runtimeWizardFocusForIndex(index: usize) runtime.PaletteModalTextFocus {
-    const field: WizardField = @enumFromInt(@min(index, @typeInfo(WizardField).@"enum".fields.len - 1));
+    const field: WizardField = @enumFromInt(@min(index, @typeInfo(WizardField).@"enum".field_names.len - 1));
     return switch (field) {
         .label => .runtime_wizard_label,
         .host => .runtime_wizard_host,
@@ -3673,7 +3673,7 @@ fn runtimeWizardOwnsKeys(state: *const runtime.AppState) bool {
 }
 
 /// Method cards on the chooser step.
-const WIZARD_METHOD_COUNT: usize = @typeInfo(runtime_connections.WizardMethod).@"enum".fields.len;
+const WIZARD_METHOD_COUNT: usize = @typeInfo(runtime_connections.WizardMethod).@"enum".field_names.len;
 /// Inventory rows shown on the Connect step before the list is clipped;
 /// a count of hidden rows is rendered instead of a scroll surface.
 const WIZARD_INVENTORY_VISIBLE_ROWS: usize = 5;
@@ -3686,7 +3686,7 @@ const WizardLayout = struct {
     content_w: f32,
     /// Indexed by `WizardField` ordinal; only the current step's fields are
     /// positioned meaningfully.
-    fields: [@typeInfo(WizardField).@"enum".fields.len]palette.Rect,
+    fields: [@typeInfo(WizardField).@"enum".field_names.len]palette.Rect,
     methods: [WIZARD_METHOD_COUNT]palette.Rect,
     inventory: [WIZARD_INVENTORY_VISIBLE_ROWS]palette.Rect,
     inventory_y: f32,

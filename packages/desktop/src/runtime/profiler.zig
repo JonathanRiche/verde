@@ -22,7 +22,7 @@ pub const Section = enum {
     swap_window,
 };
 
-pub const section_count = @typeInfo(Section).@"enum".fields.len;
+pub const section_count = @typeInfo(Section).@"enum".field_names.len;
 
 pub const FrameSample = struct {
     sequence: u64 = 0,
@@ -30,7 +30,7 @@ pub const FrameSample = struct {
     active_ns: u64 = 0,
     waited_ns: u64 = 0,
     rendered: bool = false,
-    sections: [section_count]u64 = [_]u64{0} ** section_count,
+    sections: [section_count]u64 = @as([section_count]u64, @splat(0)),
 
     pub fn add(self: *FrameSample, section: Section, ns: u64) void {
         self.sections[@intFromEnum(section)] +|= ns;
@@ -64,7 +64,7 @@ const Mutex = struct {
 };
 
 var mutex: Mutex = .{};
-var samples: [FRAME_CAPACITY]FrameSample = [_]FrameSample{.{}} ** FRAME_CAPACITY;
+var samples: [FRAME_CAPACITY]FrameSample = @as([FRAME_CAPACITY]FrameSample, @splat(.{}));
 var total: usize = 0;
 var sequence: u64 = 0;
 

@@ -297,7 +297,7 @@ pub const Scancode = enum(u16) {
 };
 
 const evdev_table = blk: {
-    var table = [_]Scancode{.unknown} ** 256;
+    var table = @as([256]Scancode, @splat(.unknown));
     const pairs = [_]struct { u8, Scancode }{
         .{ 1, .escape },          .{ 2, .@"1" },                 .{ 3, .@"2" },            .{ 4, .@"3" },               .{ 5, .@"4" },               .{ 6, .@"5" },
         .{ 7, .@"6" },            .{ 8, .@"7" },                 .{ 9, .@"8" },            .{ 10, .@"9" },              .{ 11, .@"0" },              .{ 12, .minus },
@@ -361,7 +361,7 @@ pub fn lowerLatin(cp: u21) u21 {
 /// on `focus_gained` call `syncModifiers(app.modKeys())` to pick up modifiers pressed while
 /// another window had focus.
 pub const State = struct {
-    down: std.StaticBitSet(Scancode.count) = .initEmpty(),
+    down: std.StaticBitSet(Scancode.count) = .empty,
 
     pub fn isDown(s: *const State, sc: Scancode) bool {
         const i: usize = @intFromEnum(sc);
@@ -379,7 +379,7 @@ pub const State = struct {
             },
             .focus_lost => {
                 const any = s.down.count() > 0;
-                s.down = .initEmpty();
+                s.down = .empty;
                 return any;
             },
             else => return false,
@@ -396,7 +396,7 @@ pub const State = struct {
                 n += 1;
             }
         }
-        s.down = .initEmpty();
+        s.down = .empty;
         return out[0..n];
     }
 

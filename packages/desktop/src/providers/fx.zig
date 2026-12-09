@@ -876,7 +876,7 @@ const SessionOptions = struct {
     steering: bool = false,
     /// Verde-named tiers the active model offers; fx's `auto` (model default)
     /// and `ultra` have no Verde equivalent and are skipped.
-    efforts: std.EnumSet(provider_types.ReasoningEffort) = .initEmpty(),
+    efforts: std.EnumSet(provider_types.ReasoningEffort) = .empty,
     /// True when fx's effort selector offers `"auto"` so Verde's Default
     /// setting can reset a previously chosen effort back to model default.
     has_auto_effort: bool = false,

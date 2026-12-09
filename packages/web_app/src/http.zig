@@ -3715,7 +3715,7 @@ test "target query parsing and blocked internal RPC methods" {
 
 test "device authorization and WebSocket ticket headers are exact" {
     const device_id = "0123456789abcdef0123456789abcdef";
-    const credential = "a" ** headless.access_protocol.SECRET_HEX_BYTES;
+    const credential = &@as([headless.access_protocol.SECRET_HEX_BYTES]u8, @splat('a'));
     const value = headless.access_protocol.DEVICE_AUTHORIZATION_SCHEME ++ " " ++ device_id ++ "." ++ credential;
     const parsed = parseDeviceAuthorization(value).?;
     try std.testing.expectEqualStrings(device_id, parsed.device_id);
@@ -3723,7 +3723,7 @@ test "device authorization and WebSocket ticket headers are exact" {
     try std.testing.expect(parseDeviceAuthorization("verdedevice " ++ device_id ++ "." ++ credential) == null);
     try std.testing.expect(parseDeviceAuthorization(headless.access_protocol.DEVICE_AUTHORIZATION_SCHEME ++ "  " ++ device_id ++ "." ++ credential) == null);
 
-    const ticket = "b" ** auth_mod.PAIR_TOKEN_BYTES;
+    const ticket = &@as([auth_mod.PAIR_TOKEN_BYTES]u8, @splat('b'));
     const protocols = headless.access_protocol.WEBSOCKET_PROTOCOL_NAME ++ ", " ++
         headless.access_protocol.WEBSOCKET_TICKET_PROTOCOL_PREFIX ++ ticket;
     try std.testing.expectEqualStrings(ticket, parsePairWebSocketProtocolValue(protocols).?);
@@ -3733,7 +3733,7 @@ test "device authorization and WebSocket ticket headers are exact" {
     ) == null);
     try std.testing.expect(parsePairWebSocketProtocolValue(
         headless.access_protocol.WEBSOCKET_PROTOCOL_NAME ++ ", " ++
-            headless.access_protocol.WEBSOCKET_TICKET_PROTOCOL_PREFIX ++ ("B" ** auth_mod.PAIR_TOKEN_BYTES),
+            headless.access_protocol.WEBSOCKET_TICKET_PROTOCOL_PREFIX ++ (&@as([auth_mod.PAIR_TOKEN_BYTES]u8, @splat('B'))),
     ) == null);
 }
 
@@ -4037,7 +4037,7 @@ test "paired gateway dispatches every allowlisted RPC and binds process ownershi
         const raw = try std.json.Stringify.valueAlloc(allocator, .{
             .id = 42,
             .method = entry.method,
-            .target = .{ .runtime_id = "a" ** 32, .instance_id = "b" ** 32 },
+            .target = .{ .runtime_id = &@as([32]u8, @splat('a')), .instance_id = &@as([32]u8, @splat('b')) },
             .params = .{ .client_id = "forged-owner", .persistent = true },
         }, .{});
         defer allocator.free(raw);
@@ -4056,7 +4056,7 @@ test "paired gateway dispatches every allowlisted RPC and binds process ownershi
         } else {
             try std.testing.expectEqualStrings(entry.method, parsed.value.object.get("method").?.string);
             try std.testing.expectEqual(@as(i64, 42), parsed.value.object.get("id").?.integer);
-            try std.testing.expectEqualStrings("b" ** 32, parsed.value.object.get("target").?.object.get("instance_id").?.string);
+            try std.testing.expectEqualStrings(&@as([32]u8, @splat('b')), parsed.value.object.get("target").?.object.get("instance_id").?.string);
             if (entry.scope_mask == access.scopeBit(.process_write)) {
                 try std.testing.expectEqualStrings("paired-client", parsed.value.object.get("params").?.object.get("client_id").?.string);
             }
@@ -4187,8 +4187,8 @@ test "successful self and owner revoke invalidate the next token call and ticket
     defer auth.deinit();
     const a = std.testing.allocator;
     const io = std.testing.io;
-    const device = "a" ** 32;
-    const other = "b" ** 32;
+    const device = &@as([32]u8, @splat('a'));
+    const other = &@as([32]u8, @splat('b'));
     for ([_][]const u8{ "device.self.revoke", "device.revoke" }) |method| {
         var token = try auth.pair_credentials.issueAccessToken(io, device, 1, 1000, 1000);
         defer token.clear();

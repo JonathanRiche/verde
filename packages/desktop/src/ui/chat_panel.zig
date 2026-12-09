@@ -149,7 +149,7 @@ const TranscriptHit = struct {
 };
 
 var transcript_hit_count: usize = 0;
-var transcript_hits: [MAX_TRANSCRIPT_HITS]TranscriptHit = [_]TranscriptHit{.{}} ** MAX_TRANSCRIPT_HITS;
+var transcript_hits: [MAX_TRANSCRIPT_HITS]TranscriptHit = @as([MAX_TRANSCRIPT_HITS]TranscriptHit, @splat(.{}));
 
 const FollowupPinHit = struct {
     pane_id: ?app_state.WorkspacePaneId = null,
@@ -158,7 +158,7 @@ const FollowupPinHit = struct {
 
 const MAX_FOLLOWUP_PIN_HITS = 16;
 var followup_pin_hit_count: usize = 0;
-var followup_pin_hits: [MAX_FOLLOWUP_PIN_HITS]FollowupPinHit = [_]FollowupPinHit{.{}} ** MAX_FOLLOWUP_PIN_HITS;
+var followup_pin_hits: [MAX_FOLLOWUP_PIN_HITS]FollowupPinHit = @as([MAX_FOLLOWUP_PIN_HITS]FollowupPinHit, @splat(.{}));
 
 const BackgroundTaskPinHit = struct {
     pane_id: ?app_state.WorkspacePaneId = null,
@@ -167,7 +167,7 @@ const BackgroundTaskPinHit = struct {
 
 const MAX_BACKGROUND_TASK_PIN_HITS = 16;
 var background_task_pin_hit_count: usize = 0;
-var background_task_pin_hits: [MAX_BACKGROUND_TASK_PIN_HITS]BackgroundTaskPinHit = [_]BackgroundTaskPinHit{.{}} ** MAX_BACKGROUND_TASK_PIN_HITS;
+var background_task_pin_hits: [MAX_BACKGROUND_TASK_PIN_HITS]BackgroundTaskPinHit = @as([MAX_BACKGROUND_TASK_PIN_HITS]BackgroundTaskPinHit, @splat(.{}));
 
 const PinnedBackgroundCommand = struct {
     message_index: usize,
@@ -188,7 +188,7 @@ var empty_add_workspace_rect: palette.Rect = .{};
 
 const MAX_USAGE_ACTION_HITS = 16;
 var usage_action_hit_count: usize = 0;
-var usage_action_hits: [MAX_USAGE_ACTION_HITS]UsageActionHit = [_]UsageActionHit{.{}} ** MAX_USAGE_ACTION_HITS;
+var usage_action_hits: [MAX_USAGE_ACTION_HITS]UsageActionHit = @as([MAX_USAGE_ACTION_HITS]UsageActionHit, @splat(.{}));
 
 /// One button of the live workspace setup card.
 const WorkspaceSetupHit = struct {
@@ -197,7 +197,7 @@ const WorkspaceSetupHit = struct {
     index: usize = 0,
 };
 var workspace_setup_hit_count: usize = 0;
-var workspace_setup_hits: [app_state.workspace_setup.MAX_CARD_BUTTONS]WorkspaceSetupHit = [_]WorkspaceSetupHit{.{}} ** app_state.workspace_setup.MAX_CARD_BUTTONS;
+var workspace_setup_hits: [app_state.workspace_setup.MAX_CARD_BUTTONS]WorkspaceSetupHit = @as([app_state.workspace_setup.MAX_CARD_BUTTONS]WorkspaceSetupHit, @splat(.{}));
 
 const DiffFileOpenHit = struct {
     rect: palette.Rect = .{},
@@ -205,7 +205,7 @@ const DiffFileOpenHit = struct {
 };
 const MAX_DIFF_FILE_OPEN_HITS = 64;
 var diff_file_open_hit_count: usize = 0;
-var diff_file_open_hits: [MAX_DIFF_FILE_OPEN_HITS]DiffFileOpenHit = [_]DiffFileOpenHit{.{}} ** MAX_DIFF_FILE_OPEN_HITS;
+var diff_file_open_hits: [MAX_DIFF_FILE_OPEN_HITS]DiffFileOpenHit = @as([MAX_DIFF_FILE_OPEN_HITS]DiffFileOpenHit, @splat(.{}));
 
 /// One "Comment" hit per diff-card file row; carries the row's +/- counts so
 /// the prefilled composer draft can name the specific edit being discussed.
@@ -219,7 +219,7 @@ const DiffFileCommentHit = struct {
     patch: []const u8 = "",
 };
 var diff_file_comment_hit_count: usize = 0;
-var diff_file_comment_hits: [MAX_DIFF_FILE_OPEN_HITS]DiffFileCommentHit = [_]DiffFileCommentHit{.{}} ** MAX_DIFF_FILE_OPEN_HITS;
+var diff_file_comment_hits: [MAX_DIFF_FILE_OPEN_HITS]DiffFileCommentHit = @as([MAX_DIFF_FILE_OPEN_HITS]DiffFileCommentHit, @splat(.{}));
 
 const DiffLayoutHit = struct {
     rect: palette.Rect = .{},
@@ -227,7 +227,7 @@ const DiffLayoutHit = struct {
 };
 const MAX_DIFF_LAYOUT_HITS = 32;
 var diff_layout_hit_count: usize = 0;
-var diff_layout_hits: [MAX_DIFF_LAYOUT_HITS]DiffLayoutHit = [_]DiffLayoutHit{.{}} ** MAX_DIFF_LAYOUT_HITS;
+var diff_layout_hits: [MAX_DIFF_LAYOUT_HITS]DiffLayoutHit = @as([MAX_DIFF_LAYOUT_HITS]DiffLayoutHit, @splat(.{}));
 const MAX_BANG_RETRY_HITS = 64;
 const BangRetryHit = struct { rect: palette.Rect = .{}, command: []const u8 = "" };
 /// "Rewind" on the user's own messages and "Undo" on a rewind's note row.
@@ -251,9 +251,9 @@ pub const RewindHit = struct {
     }
 };
 var rewind_hit_count: usize = 0;
-var rewind_hits: [MAX_REWIND_HITS]RewindHit = [_]RewindHit{.{}} ** MAX_REWIND_HITS;
+var rewind_hits: [MAX_REWIND_HITS]RewindHit = @as([MAX_REWIND_HITS]RewindHit, @splat(.{}));
 var bang_retry_hit_count: usize = 0;
-var bang_retry_hits: [MAX_BANG_RETRY_HITS]BangRetryHit = [_]BangRetryHit{.{}} ** MAX_BANG_RETRY_HITS;
+var bang_retry_hits: [MAX_BANG_RETRY_HITS]BangRetryHit = @as([MAX_BANG_RETRY_HITS]BangRetryHit, @splat(.{}));
 const MAX_GIT_COMMIT_HITS = 32;
 /// Commit card controls. The payload (URL or thread id) is copied: the row
 /// body it came from can be swapped when a push marks the row pushed.
@@ -268,7 +268,7 @@ const GitCommitHit = struct {
     }
 };
 var git_commit_hit_count: usize = 0;
-var git_commit_hits: [MAX_GIT_COMMIT_HITS]GitCommitHit = [_]GitCommitHit{.{}} ** MAX_GIT_COMMIT_HITS;
+var git_commit_hits: [MAX_GIT_COMMIT_HITS]GitCommitHit = @as([MAX_GIT_COMMIT_HITS]GitCommitHit, @splat(.{}));
 
 fn appendGitCommitHit(rect: palette.Rect, kind: @FieldType(GitCommitHit, "kind"), value: []const u8) void {
     if (git_commit_hit_count >= git_commit_hits.len or value.len > git_commit_hits[0].buf.len) return;
@@ -285,7 +285,7 @@ const TranscriptImageHit = struct {
     path: [:0]const u8 = "",
 };
 var transcript_image_hit_count: usize = 0;
-var transcript_image_hits: [MAX_TRANSCRIPT_IMAGE_HITS]TranscriptImageHit = [_]TranscriptImageHit{.{}} ** MAX_TRANSCRIPT_IMAGE_HITS;
+var transcript_image_hits: [MAX_TRANSCRIPT_IMAGE_HITS]TranscriptImageHit = @as([MAX_TRANSCRIPT_IMAGE_HITS]TranscriptImageHit, @splat(.{}));
 
 /// Geometry of the transcript scrollbar from the last paint. Captured during
 /// render so the mouse handlers can do hit-testing without rebuilding the
@@ -388,7 +388,7 @@ test "runtime banner hit cache fails closed on an over-long profile id" {
     try std.testing.expectEqualStrings("profile-fits", runtime_banner_hits.profile_id[0..runtime_banner_hits.profile_id_len]);
     try std.testing.expectEqual(RuntimeBannerAction.primary, runtimeBannerActionAt(20.0, 20.0).?);
 
-    const too_long = [_]u8{'x'} ** (@sizeOf(@FieldType(RuntimeBannerHitCache, "profile_id")) + 1);
+    const too_long = @as([@sizeOf(@FieldType(RuntimeBannerHitCache, "profile_id")) + 1]u8, @splat('x'));
     publishRuntimeBannerHits(rendered, &too_long);
     try std.testing.expectEqual(@as(usize, 0), runtime_banner_hits.profile_id_len);
     try std.testing.expectEqual(@as(f32, 0.0), runtime_banner_hits.primary_rect.w);
@@ -435,8 +435,8 @@ const ApprovalAction = enum {
 const FileSearchHitCache = struct {
     panel_rect: palette.Rect = .{},
     row_count: usize = 0,
-    row_rects: [8]palette.Rect = [_]palette.Rect{.{ .x = 0, .y = 0, .w = 0, .h = 0 }} ** 8,
-    row_indices: [8]usize = [_]usize{0} ** 8,
+    row_rects: [8]palette.Rect = @as([8]palette.Rect, @splat(.{ .x = 0, .y = 0, .w = 0, .h = 0 })),
+    row_indices: [8]usize = @as([8]usize, @splat(0)),
 };
 
 var file_search_hits: FileSearchHitCache = .{};
@@ -444,8 +444,8 @@ var file_search_hits: FileSearchHitCache = .{};
 const SlashPickerHitCache = struct {
     panel_rect: palette.Rect = .{},
     row_count: usize = 0,
-    row_rects: [8]palette.Rect = [_]palette.Rect{.{ .x = 0, .y = 0, .w = 0, .h = 0 }} ** 8,
-    row_indices: [8]usize = [_]usize{0} ** 8,
+    row_rects: [8]palette.Rect = @as([8]palette.Rect, @splat(.{ .x = 0, .y = 0, .w = 0, .h = 0 })),
+    row_indices: [8]usize = @as([8]usize, @splat(0)),
 };
 
 var slash_picker_hits: SlashPickerHitCache = .{};
@@ -472,14 +472,14 @@ const WorkspaceHeaderHitCache = struct {
     git_thread_len: usize = 0,
     git_menu_panel_rect: palette.Rect = .{},
     git_menu_row_count: usize = 0,
-    git_menu_row_rects: [GIT_MENU_MAX_ROWS]palette.Rect = [_]palette.Rect{.{ .x = 0, .y = 0, .w = 0, .h = 0 }} ** GIT_MENU_MAX_ROWS,
-    git_menu_row_kind: [GIT_MENU_MAX_ROWS]GitMenuRow = [_]GitMenuRow{.commit} ** GIT_MENU_MAX_ROWS,
-    git_menu_row_enabled: [GIT_MENU_MAX_ROWS]bool = [_]bool{false} ** GIT_MENU_MAX_ROWS,
+    git_menu_row_rects: [GIT_MENU_MAX_ROWS]palette.Rect = @as([GIT_MENU_MAX_ROWS]palette.Rect, @splat(.{ .x = 0, .y = 0, .w = 0, .h = 0 })),
+    git_menu_row_kind: [GIT_MENU_MAX_ROWS]GitMenuRow = @as([GIT_MENU_MAX_ROWS]GitMenuRow, @splat(.commit)),
+    git_menu_row_enabled: [GIT_MENU_MAX_ROWS]bool = @as([GIT_MENU_MAX_ROWS]bool, @splat(false)),
     menu_panel_rect: palette.Rect = .{},
     menu_row_count: usize = 0,
-    menu_row_rects: [5]palette.Rect = [_]palette.Rect{.{ .x = 0, .y = 0, .w = 0, .h = 0 }} ** 5,
-    menu_row_kind: [5]WorkspaceHeaderOpenMenuRow = [_]WorkspaceHeaderOpenMenuRow{.folder} ** 5,
-    menu_row_enabled: [5]bool = [_]bool{false} ** 5,
+    menu_row_rects: [5]palette.Rect = @as([5]palette.Rect, @splat(.{ .x = 0, .y = 0, .w = 0, .h = 0 })),
+    menu_row_kind: [5]WorkspaceHeaderOpenMenuRow = @as([5]WorkspaceHeaderOpenMenuRow, @splat(.folder)),
+    menu_row_enabled: [5]bool = @as([5]bool, @splat(false)),
     /// Linked-issue badge (`#123`) and its menu, for the chat in
     /// `issue_thread_buf` of workspace `issue_workspace_buf`.
     issue_badge_rect: palette.Rect = .{},
@@ -493,7 +493,7 @@ const WorkspaceHeaderHitCache = struct {
     issue_workspace_len: usize = 0,
     issue_menu_panel_rect: palette.Rect = .{},
     issue_menu_row_count: usize = 0,
-    issue_menu_row_rects: [ISSUE_MENU_ROWS.len]palette.Rect = [_]palette.Rect{.{ .x = 0, .y = 0, .w = 0, .h = 0 }} ** ISSUE_MENU_ROWS.len,
+    issue_menu_row_rects: [ISSUE_MENU_ROWS.len]palette.Rect = @as([ISSUE_MENU_ROWS.len]palette.Rect, @splat(.{ .x = 0, .y = 0, .w = 0, .h = 0 })),
 };
 
 /// The header issue badge's menu rows, in order.
@@ -659,7 +659,7 @@ fn runGitMenuRow(state: *app_state.AppState, kind: GitMenuRow, thread_id: []cons
 
 const MAX_WORKSPACE_HEADER_HITS = 8;
 var workspace_header_hit_count: usize = 0;
-var workspace_header_hits: [MAX_WORKSPACE_HEADER_HITS]WorkspaceHeaderHitCache = [_]WorkspaceHeaderHitCache{.{}} ** MAX_WORKSPACE_HEADER_HITS;
+var workspace_header_hits: [MAX_WORKSPACE_HEADER_HITS]WorkspaceHeaderHitCache = @as([MAX_WORKSPACE_HEADER_HITS]WorkspaceHeaderHitCache, @splat(.{}));
 
 pub fn renderWorkspace(state: *app_state.AppState, width: f32, height: f32) void {
     renderWorkspaceAt(state, .{ .x = estimateWorkspaceOriginX(state, width), .y = 0.0, .w = width, .h = height });
@@ -6885,7 +6885,7 @@ test "transcript hits are clipped to the content below the pinned-status strip" 
 /// Threads whose pinned status showed last frame (see A1 in
 /// `renderTranscriptContent`). Keyed by thread address; a handful of panes
 /// can stream at once, and a full table just forgets the oldest key.
-var sticky_strip_keys: [8]usize = [_]usize{0} ** 8;
+var sticky_strip_keys: [8]usize = @as([8]usize, @splat(0));
 
 fn stickyStripActive(key: usize) bool {
     for (sticky_strip_keys) |entry| {

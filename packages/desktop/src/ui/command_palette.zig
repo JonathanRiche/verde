@@ -1186,7 +1186,7 @@ fn matchThread(thread: anytype, description: []const u8, query: []const u8) ?i32
     // Body scan budget: enough to cover long threads without making each
     // keystroke scan megabytes across every workspace.
     var budget: usize = 64 * 1024;
-    var found = std.StaticBitSet(fuzzy_match.MAX_TOKENS).initEmpty();
+    var found = std.StaticBitSet(fuzzy_match.MAX_TOKENS).empty;
     for (thread.messages.items) |*message| {
         const body = message.body[0..@min(message.body.len, budget)];
         for (tokens, 0..) |token, index| {

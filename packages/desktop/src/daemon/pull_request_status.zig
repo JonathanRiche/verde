@@ -98,8 +98,8 @@ pub fn mergeableOf(value: []const u8) Mergeable {
 
 /// gh's `bucket`, or the same mapping from `state` for a gh without it.
 pub fn bucketOf(bucket: []const u8, state: []const u8) Bucket {
-    inline for (@typeInfo(Bucket).@"enum".fields) |field| {
-        if (std.ascii.eqlIgnoreCase(bucket, field.name)) return @field(Bucket, field.name);
+    inline for (@typeInfo(Bucket).@"enum".field_names) |field_name| {
+        if (std.ascii.eqlIgnoreCase(bucket, field_name)) return @field(Bucket, field_name);
     }
     const fail_states = [_][]const u8{ "FAILURE", "ERROR", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE" };
     for (fail_states) |candidate| if (std.ascii.eqlIgnoreCase(state, candidate)) return .fail;
@@ -1473,9 +1473,9 @@ test "gh arguments pin the repository and never touch the local checkout" {
     // No `gh pr merge` can carry `--auto` (gh would merge at once whenever
     // GitHub could), `--delete-branch` or `-d`: `MergeArgs` has no field for
     // them, and every method, with or without a head, is checked here.
-    inline for (@typeInfo(Method).@"enum".fields) |field| {
+    inline for (@typeInfo(Method).@"enum".field_names) |field_name| {
         for ([_]?[]const u8{ null, "", "abc" }) |head| {
-            const args = try mergeArgs(arena, .{ .repo_slug = "r", .number = "1", .method = @field(Method, field.name), .match_head = head });
+            const args = try mergeArgs(arena, .{ .repo_slug = "r", .number = "1", .method = @field(Method, field_name), .match_head = head });
             try testing.expectEqualStrings("pr", args[0]);
             try testing.expectEqualStrings("merge", args[1]);
             for (args) |arg| {

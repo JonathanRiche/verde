@@ -396,7 +396,7 @@ test "push relay config accepts only HTTPS base URLs or an unset value" {
 test "push payload carries a compact companion object and stays inside the budget" {
     const a = std.testing.allocator;
     const companion: CompanionRef = .{ .id = "cmp_1", .name = "Juniper", .look = "cubby", .shape = "heart", .color = "#a1b2c3", .crew = true };
-    const bytes = try encodePayload(a, .{ .runtime_id = "runtime", .kind = "done", .title = "Juniper · Fix CI", .snippet = "x" ** 4000, .companion = companion });
+    const bytes = try encodePayload(a, .{ .runtime_id = "runtime", .kind = "done", .title = "Juniper · Fix CI", .snippet = &@as([4000]u8, @splat('x')), .companion = companion });
     defer a.free(bytes);
     try std.testing.expect(bytes.len <= MAX_PLAINTEXT_BYTES);
     const parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
@@ -439,7 +439,7 @@ test "push payload: a companion push targets the companion chat, keeping the cre
 
 test "push payload truncates snippet then title with escaped UTF-8 inside budget" {
     const a = std.testing.allocator;
-    const bytes = try encodePayload(a, .{ .runtime_id = "runtime", .kind = "done", .title = "é" ** 2000, .snippet = "\"\n" ** 2000 });
+    const bytes = try encodePayload(a, .{ .runtime_id = "runtime", .kind = "done", .title = repeatString("é", 2000), .snippet = repeatString("\"\n", 2000) });
     defer a.free(bytes);
     try std.testing.expect(bytes.len <= MAX_PLAINTEXT_BYTES);
     var parsed = try std.json.parseFromSlice(Payload, a, bytes, .{});
@@ -453,7 +453,7 @@ test "push payload truncates snippet then title with escaped UTF-8 inside budget
     defer a.free(opened);
     try std.testing.expectEqualStrings(bytes, opened);
     // Payload as delivered by APNs, including its fixed placeholder and collapse key.
-    const wire = try std.json.Stringify.valueAlloc(a, .{ .aps = .{ .alert = "A Verde chat needs attention", .@"mutable-content" = 1 }, .ciphertext = sealed, .collapse_id = "0" ** 64 }, .{});
+    const wire = try std.json.Stringify.valueAlloc(a, .{ .aps = .{ .alert = "A Verde chat needs attention", .@"mutable-content" = 1 }, .ciphertext = sealed, .collapse_id = &@as([64]u8, @splat('0')) }, .{});
     defer a.free(wire);
     try std.testing.expect(wire.len < 4096);
 }
@@ -547,7 +547,7 @@ test "push outbox delivers through loopback retries dedupes survives reopen and 
     const key = seal.generateKeyPair(std.testing.io);
     var key_buffer: [43]u8 = undefined;
     const public_key = std.base64.url_safe_no_pad.Encoder.encode(&key_buffer, &key.public_key);
-    try std.testing.expectError(error.InvalidPublicKey, register(store.conn, a, std.testing.io, &device.device_id, "android", "fixture-token", "A" ** 43));
+    try std.testing.expectError(error.InvalidPublicKey, register(store.conn, a, std.testing.io, &device.device_id, "android", "fixture-token", &@as([43]u8, @splat('A'))));
     try std.testing.expectError(error.InvalidPublicKey, register(store.conn, a, std.testing.io, &device.device_id, "android", "fixture-token", "bad"));
     try register(store.conn, a, std.testing.io, &device.device_id, "android", "fixture-token", public_key);
     const payload: Payload = .{ .runtime_id = "fixture", .kind = "done", .title = "Test only" };
@@ -617,4 +617,14 @@ test "push outbox delivers through loopback retries dedupes survives reopen and 
     try std.testing.expect(try access_store.revokeDevice(store.conn, &connected.device_id, 10000));
     try std.testing.expect(try next(store.conn, arena.allocator(), 10000) == null);
     try std.testing.expectError(error.PushNotRegistered, enqueue(store.conn, a, std.testing.io, &connected.device_id, "connect-turn-2", payload, 10000));
+}
+
+/// Comptime replacement for the `**` string repetition removed in Zig 0.17.
+fn repeatString(comptime s: []const u8, comptime n: usize) *const [s.len * n:0]u8 {
+    const repeated = comptime blk: {
+        var buf: [s.len * n:0]u8 = undefined;
+        for (0..n) |i| @memcpy(buf[i * s.len ..][0..s.len], s);
+        break :blk buf;
+    };
+    return &repeated;
 }

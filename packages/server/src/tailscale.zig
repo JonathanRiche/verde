@@ -512,7 +512,7 @@ pub fn spkiSha256(
         return error.InvalidTailscaleIntent;
     }
     var hostname_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
-    const hostname = try uri.getHost(&hostname_buffer);
+    const hostname = try std.Io.net.HostName.fromUri(uri, &hostname_buffer);
     if (hostname.bytes.len == 0 or std.mem.indexOfAny(u8, hostname.bytes, "/?#@:") != null) return error.InvalidTailscaleIntent;
     var random: [8]u8 = undefined;
     try io.randomSecure(&random);
@@ -1160,7 +1160,7 @@ fn redactTarget(allocator: std.mem.Allocator, target: []const u8) ![]u8 {
         }
     }
     var host_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
-    const host = uri.getHost(&host_buffer) catch return allocator.dupe(u8, "configured");
+    const host = std.Io.net.HostName.fromUri(uri, &host_buffer) catch return allocator.dupe(u8, "configured");
     if (host.bytes.len == 0 or std.mem.indexOfAny(u8, host.bytes, "\r\n/?#@") != null) {
         return allocator.dupe(u8, "configured");
     }

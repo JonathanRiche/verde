@@ -1625,15 +1625,15 @@ test "Pair URL keeps the one-time code in the fragment" {
         std.testing.allocator,
         "https://runtime.tail.ts.net",
         "0123456789abcdef0123456789abcdef",
-        "ab" ** 32,
+        repeatString("ab", 32),
     );
     defer std.testing.allocator.free(url);
     try std.testing.expectEqualStrings(
-        "verde://pair?host=https%3A%2F%2Fruntime.tail.ts.net&grant_id=0123456789abcdef0123456789abcdef#code=" ++ "ab" ** 32,
+        "verde://pair?host=https%3A%2F%2Fruntime.tail.ts.net&grant_id=0123456789abcdef0123456789abcdef#code=" ++ repeatString("ab", 32),
         url,
     );
     const query_end = std.mem.indexOfScalar(u8, url, '#').?;
-    try std.testing.expect(std.mem.indexOf(u8, url[0..query_end], "ab" ** 8) == null);
+    try std.testing.expect(std.mem.indexOf(u8, url[0..query_end], repeatString("ab", 8)) == null);
 }
 
 test "App Link escapes the HTTPS origin and keeps the code only in the fragment" {
@@ -1641,20 +1641,20 @@ test "App Link escapes the HTTPS origin and keeps the code only in the fragment"
         std.testing.allocator,
         "https://runtime.tail.ts.net:8443",
         "0123456789abcdef0123456789abcdef",
-        "ab" ** 32,
+        repeatString("ab", 32),
     );
     defer std.testing.allocator.free(url);
     try std.testing.expectEqualStrings(
-        "https://verdeai.dev/pair?host=https%3A%2F%2Fruntime.tail.ts.net%3A8443&grant_id=0123456789abcdef0123456789abcdef#code=" ++ "ab" ** 32,
+        "https://verdeai.dev/pair?host=https%3A%2F%2Fruntime.tail.ts.net%3A8443&grant_id=0123456789abcdef0123456789abcdef#code=" ++ repeatString("ab", 32),
         url,
     );
     const fragment = std.mem.indexOfScalar(u8, url, '#').?;
-    try std.testing.expect(std.mem.indexOf(u8, url[0..fragment], "ab" ** 8) == null);
+    try std.testing.expect(std.mem.indexOf(u8, url[0..fragment], repeatString("ab", 8)) == null);
     try std.testing.expectError(error.InvalidPairGrantResponse, appLinkUrlAlloc(
         std.testing.allocator,
         "https://runtime.tail.ts.net",
         "invalid",
-        "ab" ** 32,
+        repeatString("ab", 32),
     ));
 }
 
@@ -1685,4 +1685,14 @@ test "public readiness requires the frozen runtime metadata" {
     try std.testing.expect(runtimeMetadataMatches(std.testing.allocator,
         \\{"access_protocol_version":1,"runtime_id":"0123456789abcdef0123456789abcdef","instance_id":"00112233445566778899aabbccddeeff","https_url":"https://runtime.tail.ts.net","wss_url":"wss://runtime.tail.ts.net/ws","capabilities":["access.pair.v1","access.pair.idempotent.v1","access.pair.request.v1"]}
     , origin));
+}
+
+/// Comptime replacement for the `**` string repetition removed in Zig 0.17.
+fn repeatString(comptime s: []const u8, comptime n: usize) *const [s.len * n:0]u8 {
+    const repeated = comptime blk: {
+        var buf: [s.len * n:0]u8 = undefined;
+        for (0..n) |i| @memcpy(buf[i * s.len ..][0..s.len], s);
+        break :blk buf;
+    };
+    return &repeated;
 }

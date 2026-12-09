@@ -162,7 +162,7 @@ pub fn parseRecord(a: A, bytes: []const u8) ?Record {
     var public: [32]u8 = undefined;
     decodeKey(record.secret_key, &secret) catch return null;
     decodeKey(record.public_key, &public) catch return null;
-    const derived = X25519.recoverPublicKey(secret) catch return null;
+    const derived = X25519.recoverPublicKey(secret);
     if (!std.mem.eql(u8, &derived, &public)) return null;
     return record;
 }
@@ -410,10 +410,7 @@ pub fn complete(tx: *h.Transaction, p: h.Pending, event: V) E!bool {
         const decoded = try @import("auth.zig").decode64(a, s.seed_base64);
         @memcpy(&seed, decoded);
         std.crypto.secureZero(u8, @constCast(decoded));
-        const pair = X25519.KeyPair.generateDeterministic(seed) catch {
-            finish(tx, "failed", fail("invalid_key_seed"));
-            return true;
-        };
+        const pair = X25519.KeyPair.generateDeterministic(seed);
         var public_text: [43]u8 = undefined;
         var secret_text: [43]u8 = undefined;
         defer std.crypto.secureZero(u8, &secret_text);

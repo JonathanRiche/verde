@@ -99,13 +99,15 @@ pub const Message = struct {
         if (m.iface != T.interface_id) return error.InvalidMessage;
         var r: Reader = .{ .buf = m.payload };
         var fd_index: usize = 0;
-        inline for (@typeInfo(E).@"union".fields, 0..) |field, opcode| {
+        const event_info = @typeInfo(E).@"union";
+        inline for (event_info.field_names, event_info.field_types, 0..) |field_name, Payload, opcode| {
             if (m.opcode == opcode) {
-                var payload: field.type = undefined;
-                inline for (@typeInfo(field.type).@"struct".fields) |f| {
-                    @field(payload, f.name) = try r.read(f.type, m, &fd_index);
+                var payload: Payload = undefined;
+                const payload_info = @typeInfo(Payload).@"struct";
+                inline for (payload_info.field_names, payload_info.field_types) |f_name, f_type| {
+                    @field(payload, f_name) = try r.read(f_type, m, &fd_index);
                 }
-                return @unionInit(E, field.name, payload);
+                return @unionInit(E, field_name, payload);
             }
         }
         return error.InvalidMessage;
@@ -186,8 +188,8 @@ fn argSize(arg: anytype) usize {
 
 fn countFds(comptime Args: type) usize {
     var n: usize = 0;
-    for (@typeInfo(Args).@"struct".fields) |f| {
-        if (f.type == Fd) n += 1;
+    for (@typeInfo(Args).@"struct".field_types) |f_type| {
+        if (f_type == Fd) n += 1;
     }
     return n;
 }
@@ -350,7 +352,7 @@ pub const Connection = struct {
         const T = @TypeOf(obj);
         const msg = comptime T.interface.requests[opcode];
         comptime {
-            const n = @typeInfo(@TypeOf(args)).@"struct".fields.len;
+            const n = @typeInfo(@TypeOf(args)).@"struct".field_names.len;
             if (n != sigLen(msg.signature))
                 @compileError("argument count mismatch for " ++ T.interface_name ++ "." ++ msg.name);
         }
