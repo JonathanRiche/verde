@@ -80,6 +80,7 @@ pub fn defaultAgentTui(provider: stack_config.AgentProvider) ?DefaultAgentTui {
         .opencode => .{ .name = "opencode", .command = OPENCODE_TUI_COMMAND, .provider = .opencode, .notify = true, .hooks = true },
         // `cursor-agent`, not `agent`: Grok installs an `agent` that can shadow Cursor's.
         .cursor => .{ .name = "cursor", .command = "cursor-agent", .provider = .cursor, .notify = true, .hooks = true },
+        .fx => .{ .name = "fx", .command = "fx", .provider = .fx, .notify = true, .mcp = true, .hooks = false },
         .grok => .{ .name = "grok", .command = GROK_TUI_COMMAND, .provider = .grok, .notify = true, .hooks = true },
         .amp => .{ .name = "amp", .command = "amp", .provider = .amp, .notify = true, .hooks = true },
         // Stable Muse does not expose third-party hooks yet. Verde projects
@@ -98,6 +99,7 @@ pub fn isKnownDefaultAgentTuiCommand(provider: stack_config.AgentProvider, comma
         .opencode => std.mem.eql(u8, command, "opencode") or std.mem.eql(u8, command, "opencode2") or
             std.mem.eql(u8, command, OPENCODE_TUI_COMMAND),
         .cursor => std.mem.eql(u8, command, "cursor-agent") or std.mem.eql(u8, command, "agent"),
+        .fx => std.mem.eql(u8, command, "fx"),
         .grok => std.mem.eql(u8, command, "grok") or
             std.mem.eql(u8, command, LEGACY_GROK_TUI_COMMAND) or
             std.mem.eql(u8, command, LEGACY_GROK_NO_SUBAGENTS_TUI_COMMAND) or
@@ -115,6 +117,7 @@ pub fn agentTuiProviderLabel(provider: ?stack_config.AgentProvider) []const u8 {
         .claude => "Claude",
         .opencode => "OpenCode",
         .cursor => "Cursor",
+        .fx => "FX",
         .grok => "Grok",
         .amp => "Amp",
         .muse => "Muse",
@@ -133,6 +136,7 @@ fn agentTuiProviderFromStack(provider: stack_config.AgentProvider) ?AgentTuiProv
         .claude => .claude,
         .opencode => .opencode,
         .cursor => .cursor,
+        .fx => .fx,
         .grok => .grok,
         .amp => .amp,
         .muse => .muse,

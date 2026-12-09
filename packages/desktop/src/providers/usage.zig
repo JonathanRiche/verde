@@ -41,7 +41,7 @@ pub fn providerLabel(provider: Provider) []const u8 {
 
 /// Providers whose limits or plan tier Verde reads without running a model turn.
 pub fn supportsTurnFreeRead(provider: Provider) bool {
-    return provider == .claude or provider == .codex or provider == .antigravity;
+    return provider == .claude or provider == .codex or provider == .antigravity or provider == .fx;
 }
 
 /// Why no limits are shown for a provider Verde cannot read turn-free.
@@ -82,6 +82,251 @@ pub fn antigravityUsage(arena: std.mem.Allocator, tier_name: ?[]const u8, fetche
         .message = "Antigravity shows detailed quota limits in its own /usage view.",
         .fetched_at_ms = fetched_at_ms,
     };
+}
+
+/// Builds FX usage from `fx usage --json` and `fx credits --json` payloads.
+/// Supports AI Gateway (credits, Token Pass, budget), Codex (ChatGPT plan
+/// windows), and Grok (allowance, product shares, prepaid/on-demand credits).
+pub fn fxUsage(arena: std.mem.Allocator, usage_payload: ?[]const u8, credits_payload: ?[]const u8, fetched_at_ms: i64) !ProviderUsage {
+    var result: ProviderUsage = .{
+        .provider = "fx",
+        .label = providerLabel(.fx),
+        .status = Status.ok,
+        .fetched_at_ms = fetched_at_ms,
+    };
+    const usage_root = if (usage_payload) |bytes| parseLoose(arena, bytes) else null;
+    const credits_root = if (credits_payload) |bytes| parseLoose(arena, bytes) else null;
+    const usage_obj = if (usage_root) |val| (if (val == .object) val else null) else null;
+    const credits_obj = if (credits_root) |val| (if (val == .object) val else null) else null;
+
+    if (usage_obj == null and credits_obj == null) {
+        return failure(arena, .fx, "FX did not return usage or credits.", fetched_at_ms);
+    }
+
+    var windows: std.ArrayList(UsageWindow) = .empty;
+    var has_credits_data = false;
+
+    if (credits_obj) |credits| {
+        if (stringField(credits, "error") == null) {
+            if (stringField(credits, "plan")) |plan_raw| {
+                result.plan = try planLabelAlloc(arena, plan_raw);
+            }
+            const balance = numberField(credits, "balance");
+            const used = numberField(credits, "used");
+            var token_pass_remaining: ?f64 = null;
+            var token_pass_note: ?[]const u8 = null;
+            if (credits.object.get("token_pass")) |tp| if (tp == .object) {
+                token_pass_remaining = numberField(tp, "remaining");
+                if (stringField(tp, "resets_at")) |resets_at| {
+                    const clean = try oneLineAlloc(arena, resets_at);
+                    if (clean.len > 0) token_pass_note = try std.fmt.allocPrint(arena, "Token Pass resets {s}", .{clean});
+                }
+            };
+            if (token_pass_remaining != null) {
+                result.credits = .{
+                    .label = "Token Pass",
+                    .balance = token_pass_remaining,
+                    .used = used,
+                    .currency = "USD",
+                    .note = token_pass_note,
+                };
+                has_credits_data = true;
+            } else if (balance != null or used != null) {
+                result.credits = .{
+                    .label = "AI Gateway",
+                    .balance = balance,
+                    .used = used,
+                    .currency = "USD",
+                };
+                has_credits_data = true;
+            }
+        }
+    }
+
+    if (usage_obj) |u| {
+        const source = stringField(u, "source") orelse "ai_gateway";
+        const u_status = stringField(u, "status") orelse "ready";
+        const reason = stringField(u, "reason");
+        if (integerField(u, "fetched_at_ms")) |ms| {
+            if (ms > 0) result.fetched_at_ms = ms;
+        }
+
+        if (std.mem.eql(u8, u_status, "unavailable")) {
+            if (reason) |r| {
+                if (std.mem.eql(u8, r, "no_gateway_sign_in")) {
+                    if (!has_credits_data) {
+                        result.status = Status.not_signed_in;
+                        result.message = "Sign in to FX (`fx login`) to see usage and credits.";
+                        return result;
+                    }
+                } else if (std.mem.eql(u8, r, "refresh_needed")) {
+                    if (!has_credits_data) {
+                        result.status = Status.not_signed_in;
+                        result.message = "FX sign-in expired; run `fx login` or send a message to refresh.";
+                        return result;
+                    }
+                } else if (std.mem.eql(u8, r, "no_team")) {
+                    if (!has_credits_data) {
+                        result.status = Status.unavailable;
+                        result.message = "Select a Vercel team (`fx teams`) to see AI Gateway usage.";
+                        return result;
+                    }
+                } else if (!has_credits_data) {
+                    result.status = Status.unavailable;
+                    result.message = "Usage is unavailable for the active FX provider.";
+                    return result;
+                }
+            }
+        } else if (std.mem.eql(u8, u_status, "failed")) {
+            if (!has_credits_data) {
+                if (reason) |r| if (std.mem.eql(u8, r, "refused")) {
+                    result.status = Status.not_signed_in;
+                    result.message = "FX sign-in was refused; run `fx login`.";
+                    return result;
+                };
+                return failure(arena, .fx, "Could not read FX usage.", result.fetched_at_ms);
+            }
+        }
+
+        if (std.mem.eql(u8, source, "chatgpt")) {
+            if (u.object.get("codex")) |codex_val| if (codex_val == .object) {
+                if (stringField(codex_val, "plan")) |plan_raw| {
+                    result.plan = try planLabelAlloc(arena, plan_raw);
+                }
+                if (codex_val.object.get("limits")) |limits_val| if (limits_val == .array) {
+                    for (limits_val.array.items, 0..) |limit_item, idx| {
+                        if (limit_item != .object) continue;
+                        const name = stringField(limit_item, "name");
+                        const scope: ?[]const u8 = if (name) |n| (if (n.len > 0 and !std.ascii.eqlIgnoreCase(n, "codex")) n else null) else null;
+                        const slots = [_]struct { []const u8, []const u8 }{ .{ "primary", "Primary" }, .{ "secondary", "Secondary" } };
+                        for (slots) |slot| {
+                            if (windows.items.len >= MAX_WINDOWS) break;
+                            const win = limit_item.object.get(slot[0]) orelse continue;
+                            if (win != .object) continue;
+                            const used_pct = numberField(win, "used_percent") orelse continue;
+                            const secs = integerField(win, "window_seconds");
+                            const mins: ?i64 = if (secs) |s| (if (s > 0) @divTrunc(s, 60) else null) else null;
+                            const base = if (mins) |m| try windowLabelAlloc(arena, m) else slot[1];
+                            const label = if (scope) |sc| try std.fmt.allocPrint(arena, "{s} · {s}", .{ base, try oneLineAlloc(arena, sc) }) else base;
+                            try windows.append(arena, .{
+                                .id = try std.fmt.allocPrint(arena, "codex:{d}:{s}", .{ idx, slot[0] }),
+                                .label = label,
+                                .used_percent = used_pct,
+                                .resets_at_ms = integerField(win, "resets_at_ms"),
+                                .window_minutes = mins,
+                            });
+                        }
+                    }
+                };
+                if (codex_val.object.get("credits")) |c| if (c == .object) {
+                    const unlimited = boolField(c, "unlimited") orelse false;
+                    const has_c = boolField(c, "has_credits") orelse false;
+                    if (unlimited or has_c) {
+                        result.credits = .{
+                            .label = "Credits",
+                            .unlimited = unlimited,
+                            .balance = if (unlimited) null else numberField(c, "balance"),
+                        };
+                        has_credits_data = true;
+                    }
+                };
+            };
+        } else if (std.mem.eql(u8, source, "grok")) {
+            if (u.object.get("grok")) |grok_val| if (grok_val == .object) {
+                if (grok_val.object.get("settings")) |settings| if (settings == .object) {
+                    if (stringField(settings, "plan")) |plan_raw| {
+                        result.plan = try oneLineAlloc(arena, plan_raw);
+                    }
+                };
+                if (numberField(grok_val, "used_percent")) |used_pct| {
+                    const period = stringField(grok_val, "period") orelse "";
+                    const label: []const u8 = if (std.mem.eql(u8, period, "weekly"))
+                        "Weekly"
+                    else if (std.mem.eql(u8, period, "monthly"))
+                        "Monthly"
+                    else
+                        "Allowance";
+                    try windows.append(arena, .{
+                        .id = "grok:allowance",
+                        .label = label,
+                        .used_percent = used_pct,
+                        .resets_at_ms = integerField(grok_val, "resets_at_ms"),
+                        .window_minutes = if (std.mem.eql(u8, period, "weekly")) MINUTES_PER_WEEK else if (std.mem.eql(u8, period, "monthly")) 30 * MINUTES_PER_DAY else null,
+                    });
+                }
+                if (grok_val.object.get("products")) |products| if (products == .array) {
+                    for (products.array.items, 0..) |prod, idx| {
+                        if (windows.items.len >= MAX_WINDOWS) break;
+                        if (prod != .object) continue;
+                        const name = stringField(prod, "name") orelse continue;
+                        const used_pct = numberField(prod, "used_percent") orelse continue;
+                        try windows.append(arena, .{
+                            .id = try std.fmt.allocPrint(arena, "grok:product:{d}", .{idx}),
+                            .label = try oneLineAlloc(arena, name),
+                            .used_percent = used_pct,
+                        });
+                    }
+                };
+                const prepaid = integerField(grok_val, "prepaid_cents");
+                const od_used = integerField(grok_val, "on_demand_used_cents");
+                const od_cap = integerField(grok_val, "on_demand_cap_cents");
+                if (prepaid != null or od_used != null or od_cap != null) {
+                    result.credits = .{
+                        .label = if (od_cap != null and od_cap.? > 0) "Pay as you go" else "Credits",
+                        .balance = if (prepaid) |c| @as(f64, @floatFromInt(c)) / 100.0 else null,
+                        .used = if (od_used) |c| @as(f64, @floatFromInt(c)) / 100.0 else null,
+                        .limit = if (od_cap) |c| (if (c > 0) @as(f64, @floatFromInt(c)) / 100.0 else null) else null,
+                        .currency = "USD",
+                    };
+                    has_credits_data = true;
+                }
+            };
+        } else {
+            // AI Gateway usage: optional budget window + period spend.
+            if (u.object.get("budget")) |budget_val| if (budget_val == .object) {
+                const limit = numberField(budget_val, "limit");
+                const spent = numberField(budget_val, "spent");
+                if (limit != null and spent != null and limit.? > 0) {
+                    const period = stringField(budget_val, "period") orelse "monthly";
+                    const label: []const u8 = if (std.mem.eql(u8, period, "daily"))
+                        "Daily budget"
+                    else if (std.mem.eql(u8, period, "weekly"))
+                        "Weekly budget"
+                    else
+                        "Monthly budget";
+                    try windows.append(arena, .{
+                        .id = "gateway:budget",
+                        .label = label,
+                        .used_percent = (spent.? / limit.?) * 100.0,
+                        .window_minutes = if (std.mem.eql(u8, period, "daily")) MINUTES_PER_DAY else if (std.mem.eql(u8, period, "weekly")) MINUTES_PER_WEEK else 30 * MINUTES_PER_DAY,
+                    });
+                }
+            };
+            if (!has_credits_data) {
+                if (u.object.get("totals")) |totals| if (totals == .object) {
+                    if (numberField(totals, "cost")) |cost| {
+                        result.credits = .{
+                            .label = "AI Gateway (month)",
+                            .used = cost,
+                            .currency = "USD",
+                        };
+                        has_credits_data = true;
+                    }
+                };
+            }
+        }
+    }
+
+    result.windows = windows.items;
+    if (result.windows.len == 0 and result.credits == null and result.plan == null and result.message == null) {
+        if (credits_obj) |credits| {
+            if (stringField(credits, "error")) |err_msg| {
+                return failure(arena, .fx, err_msg, result.fetched_at_ms);
+            }
+        }
+        result.message = "FX reported no usage windows or credits for this account.";
+    }
+    return result;
 }
 
 /// An `error` row with a one-line reason.
@@ -524,4 +769,58 @@ test "usage oneLineAlloc keeps the first line and never splits a UTF-8 sequence"
     const cut = try oneLineAlloc(arena, long);
     try std.testing.expect(cut.len <= MAX_LINE_BYTES);
     try std.testing.expect(std.unicode.utf8ValidateSlice(cut));
+}
+
+test "fx usage reads AI Gateway Token Pass, Codex limits, Grok limits, and sign-out states" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const gw_usage =
+        \\{"kind":"usage","schema_version":2,"source":"ai_gateway","period":"month","status":"ready","reason":null,"fetched_at_ms":1000,
+        \\"budget":{"limit":100.0,"spent":25.0,"period":"monthly"},"totals":{"cost":25.0},"models":[],"codex":null,"grok":null}
+    ;
+    const gw_credits =
+        \\{"kind":"credits","balance":"42.50","used":"25.00","plan":"pro","token_pass":{"remaining":"75.00","resets_at":"2026-12-31"}}
+    ;
+    const gw = try fxUsage(arena, gw_usage, gw_credits, 500);
+    try std.testing.expectEqualStrings(Status.ok, gw.status);
+    try std.testing.expectEqualStrings("Pro", gw.plan.?);
+    try std.testing.expectEqual(@as(usize, 1), gw.windows.len);
+    try std.testing.expectEqualStrings("Monthly budget", gw.windows[0].label);
+    try std.testing.expectEqual(@as(f64, 25.0), gw.windows[0].used_percent.?);
+    try std.testing.expectEqualStrings("Token Pass", gw.credits.?.label);
+    try std.testing.expectEqual(@as(f64, 75.0), gw.credits.?.balance.?);
+    try std.testing.expectEqualStrings("Token Pass resets 2026-12-31", gw.credits.?.note.?);
+
+    const codex_usage_json =
+        \\{"kind":"usage","schema_version":2,"source":"chatgpt","period":"month","status":"ready","reason":null,"fetched_at_ms":2000,
+        \\"budget":null,"totals":{},"models":[],"codex":{"plan":"plus","limits":[{"name":"codex","primary":{"used_percent":40,"window_seconds":18000,"resets_at_ms":9000}}],"credits":{"has_credits":false,"unlimited":true,"balance":null}},"grok":null}
+    ;
+    const cx = try fxUsage(arena, codex_usage_json, null, 500);
+    try std.testing.expectEqualStrings(Status.ok, cx.status);
+    try std.testing.expectEqualStrings("Plus", cx.plan.?);
+    try std.testing.expectEqual(@as(usize, 1), cx.windows.len);
+    try std.testing.expectEqualStrings("5-hour", cx.windows[0].label);
+    try std.testing.expect(cx.credits.?.unlimited);
+
+    const grok_usage_json =
+        \\{"kind":"usage","schema_version":2,"source":"grok","period":"month","status":"ready","reason":null,"fetched_at_ms":3000,
+        \\"budget":null,"totals":{},"models":[],"codex":null,"grok":{"used_percent":15,"period":"weekly","resets_at_ms":8000,"products":[{"name":"grok build","used_percent":12}],"prepaid_cents":500,"on_demand_used_cents":125,"on_demand_cap_cents":2000,"settings":{"plan":"SuperGrok Heavy"}}}
+    ;
+    const gk = try fxUsage(arena, grok_usage_json, null, 500);
+    try std.testing.expectEqualStrings(Status.ok, gk.status);
+    try std.testing.expectEqualStrings("SuperGrok Heavy", gk.plan.?);
+    try std.testing.expectEqual(@as(usize, 2), gk.windows.len);
+    try std.testing.expectEqualStrings("Weekly", gk.windows[0].label);
+    try std.testing.expectEqualStrings("grok build", gk.windows[1].label);
+    try std.testing.expectEqual(@as(f64, 5.0), gk.credits.?.balance.?);
+    try std.testing.expectEqual(@as(f64, 1.25), gk.credits.?.used.?);
+    try std.testing.expectEqual(@as(f64, 20.0), gk.credits.?.limit.?);
+
+    const signed_out = try fxUsage(arena, "{\"kind\":\"usage\",\"status\":\"unavailable\",\"reason\":\"no_gateway_sign_in\"}", null, 500);
+    try std.testing.expectEqualStrings(Status.not_signed_in, signed_out.status);
+
+    const broken = try fxUsage(arena, null, null, 500);
+    try std.testing.expectEqualStrings(Status.@"error", broken.status);
 }

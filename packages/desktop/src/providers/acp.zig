@@ -11,6 +11,7 @@
 //! error messaging remains unchanged.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const provider_diagnostics = @import("diagnostics.zig");
 const platform_process = @import("../platform/process.zig");
 const platform_runtime = @import("platform_runtime");
@@ -374,6 +375,9 @@ pub const Capabilities = struct {
     /// `sessionCapabilities.additionalDirectories`: agent accepts
     /// `additionalDirectories` in `session/new`, `session/load`, and `session/resume`.
     additional_directories: bool = false,
+    /// `sessionCapabilities.systemPrompt`: agent accepts standard ACP
+    /// `systemPrompt` + `systemPromptMode: "append"` on `session/new`.
+    session_system_prompt: bool = false,
     /// `agentCapabilities.auth.logout`: agent accepts `auth/logout`.
     logout: bool = false,
     /// `agentCapabilities._meta.antigravity.systemPrompt.append`: agent accepts
@@ -428,11 +432,18 @@ pub const SendPromptState = struct {
     /// Hash of the last plan published this turn. Agents resend the whole
     /// plan on every change, so identical resends are not repeated as cards.
     last_plan_hash: ?u64 = null,
+    /// True while a live `_meta.fx.modelResponseRecovery` retry row is open.
+    recovery_active: bool = false,
+    /// Call ids marked `_meta.fx.toolCall.internal: true` so their follow-up
+    /// `tool_call_update` frames stay hidden alongside the initial call.
+    internal_tool_call_ids: std.ArrayList([]u8) = .empty,
 
     pub fn deinit(self: *SendPromptState, allocator: std.mem.Allocator) void {
         if (self.session_id) |session_id| allocator.free(session_id);
         self.reply.deinit(allocator);
         self.thought_text.deinit(allocator);
+        for (self.internal_tool_call_ids.items) |call_id| allocator.free(call_id);
+        self.internal_tool_call_ids.deinit(allocator);
         self.cursor.deinit(allocator);
     }
 };
@@ -517,6 +528,7 @@ pub fn handleSendPromptLine(
     defer parsed.deinit();
     failIfJsonRpcError(harness, parsed.value) catch |err| {
         finishThinking(request, state);
+        finishRecovery(request, state);
         reportJsonRpcFailure(request, parsed.value);
         return err;
     };
@@ -570,19 +582,36 @@ pub fn handleSendPromptLine(
         }
         if (id == 3) {
             finishThinking(request, state);
+            finishRecovery(request, state);
             // ACP reports agent-side turn failures (unknown model for the
-            // active provider, gateway HTTP errors) as a successful response
-            // with stopReason "refused"; the only diagnostic is the streamed
-            // text, so fail the turn instead of committing it as a reply.
+            // active provider, gateway HTTP errors, content filter blocks) as
+            // a successful response with stopReason "refusal" (ACP v1) or
+            // "refused" (older agents); fail the turn instead of committing
+            // any diagnostic text as an ordinary reply.
             if (getObjectField(parsed.value, "result")) |result| {
                 if (getOptionalObjectString(result, "stopReason")) |stop_reason| {
-                    if (std.mem.eql(u8, stop_reason, "refused")) {
+                    if (std.mem.eql(u8, stop_reason, "refused") or std.mem.eql(u8, stop_reason, "refusal")) {
                         provider_diagnostics.logError(
                             harness.diagnostics_category,
                             null,
                             "prompt refused by agent; streamed reply text carries the reason",
                         );
                         return error.AcpRefused;
+                    }
+                    if (std.mem.eql(u8, stop_reason, "max_tokens") or std.mem.eql(u8, stop_reason, "max_output_tokens")) {
+                        if (request.on_stream_event) |on_stream_event| {
+                            on_stream_event(request.stream_context, .{ .message = .{
+                                .title = "Stopped",
+                                .body = "Reached the model output token limit.",
+                            } });
+                        }
+                    } else if (std.mem.eql(u8, stop_reason, "max_turn_requests") or std.mem.eql(u8, stop_reason, "max_model_turns")) {
+                        if (request.on_stream_event) |on_stream_event| {
+                            on_stream_event(request.stream_context, .{ .message = .{
+                                .title = "Stopped",
+                                .body = "Reached the turn step limit.",
+                            } });
+                        }
                     }
                 }
             }
@@ -612,6 +641,14 @@ pub fn handleSendPromptLine(
 }
 
 pub fn makeInitializeRequestAlloc(allocator: std.mem.Allocator, id: i64) ![]u8 {
+    return makeInitializeRequestWithMetaAlloc(allocator, id, null);
+}
+
+pub fn makeInitializeRequestWithMetaAlloc(
+    allocator: std.mem.Allocator,
+    id: i64,
+    client_caps_meta: ?SessionMetaWriter,
+) ![]u8 {
     var writer: std.Io.Writer.Allocating = .init(allocator);
     errdefer writer.deinit();
     var stringify: std.json.Stringify = .{ .writer = &writer.writer, .options = .{} };
@@ -632,12 +669,25 @@ pub fn makeInitializeRequestAlloc(allocator: std.mem.Allocator, id: i64) ![]u8 {
     try stringify.endObject();
     try stringify.objectField("terminal");
     try stringify.write(false);
+    try stringify.objectField("session");
+    try stringify.beginObject();
+    try stringify.objectField("notices");
+    try stringify.beginObject();
+    try stringify.endObject();
+    try stringify.endObject();
     try stringify.objectField("elicitation");
     try stringify.beginObject();
     try stringify.objectField("form");
     try stringify.beginObject();
     try stringify.endObject();
+    try stringify.objectField("url");
+    try stringify.beginObject();
     try stringify.endObject();
+    try stringify.endObject();
+    if (client_caps_meta) |write_meta| {
+        try stringify.objectField("_meta");
+        try write_meta(&stringify);
+    }
     try stringify.endObject();
     try stringify.objectField("clientInfo");
     try stringify.beginObject();
@@ -680,12 +730,12 @@ const McpServer = union(enum) {
 
 pub fn makeSessionNewRequestAlloc(allocator: std.mem.Allocator, id: i64, cwd: []const u8, mcp_executable: ?[]const u8) ![]u8 {
     const server: ?McpServer = if (mcp_executable) |executable| .{ .stdio = executable } else null;
-    return makeSessionSetupRequestAlloc(allocator, id, "session/new", null, cwd, &.{}, server, null, null, null);
+    return makeSessionSetupRequestAlloc(allocator, id, "session/new", null, cwd, &.{}, null, server, null, null, null);
 }
 
 pub fn makeSessionLoadRequestAlloc(allocator: std.mem.Allocator, id: i64, session_id: []const u8, cwd: []const u8, mcp_executable: ?[]const u8) ![]u8 {
     const server: ?McpServer = if (mcp_executable) |executable| .{ .stdio = executable } else null;
-    return makeSessionSetupRequestAlloc(allocator, id, "session/load", session_id, cwd, &.{}, server, null, null, null);
+    return makeSessionSetupRequestAlloc(allocator, id, "session/load", session_id, cwd, &.{}, null, server, null, null, null);
 }
 
 pub fn makeSessionNewRequestWithHttpMcpAlloc(
@@ -694,7 +744,7 @@ pub fn makeSessionNewRequestWithHttpMcpAlloc(
     cwd: []const u8,
     server: ?McpHttpServer,
 ) ![]u8 {
-    return makeSessionSetupRequestAlloc(allocator, id, "session/new", null, cwd, &.{}, if (server) |value| .{ .http = value } else null, null, null, null);
+    return makeSessionSetupRequestAlloc(allocator, id, "session/new", null, cwd, &.{}, null, if (server) |value| .{ .http = value } else null, null, null, null);
 }
 
 pub fn makeSessionLoadRequestWithHttpMcpAlloc(
@@ -704,7 +754,7 @@ pub fn makeSessionLoadRequestWithHttpMcpAlloc(
     cwd: []const u8,
     server: ?McpHttpServer,
 ) ![]u8 {
-    return makeSessionSetupRequestAlloc(allocator, id, "session/load", session_id, cwd, &.{}, if (server) |value| .{ .http = value } else null, null, null, null);
+    return makeSessionSetupRequestAlloc(allocator, id, "session/load", session_id, cwd, &.{}, null, if (server) |value| .{ .http = value } else null, null, null, null);
 }
 
 /// Writes the value of a session request's `_meta` field (an object).
@@ -716,6 +766,9 @@ pub const SessionSetup = struct {
     cwd: []const u8,
     /// Extra workspace roots; dropped unless `sessionCapabilities.additionalDirectories` is advertised.
     additional_directories: []const []const u8 = &.{},
+    /// Standard ACP append-mode system prompt on `session/new`; dropped unless
+    /// `sessionCapabilities.systemPrompt` is advertised.
+    system_prompt: ?[]const u8 = null,
     /// Continue this session; null starts a new one.
     session_id: ?[]const u8 = null,
     /// Dropped unless the agent advertised `mcpCapabilities.http`.
@@ -742,7 +795,11 @@ pub fn makeTurnSessionRequestAlloc(
         "session/resume"
     else
         "session/load";
-    return makeSessionSetupRequestAlloc(allocator, id, method, setup.session_id, setup.cwd, extra_dirs, server, setup.meta, setup.meta_context, setup.meta_with_context);
+    const system_prompt = if (setup.session_id == null and capabilities.session_system_prompt)
+        setup.system_prompt
+    else
+        null;
+    return makeSessionSetupRequestAlloc(allocator, id, method, setup.session_id, setup.cwd, extra_dirs, system_prompt, server, setup.meta, setup.meta_context, setup.meta_with_context);
 }
 
 pub fn makePromptRequestAlloc(
@@ -1018,6 +1075,7 @@ pub fn parseCapabilities(value: std.json.Value) Capabilities {
         .resume_session = if (sessions) |s| sessionCapabilityPresent(s, "resume") else false,
         .close_session = if (sessions) |s| sessionCapabilityPresent(s, "close") else false,
         .additional_directories = if (sessions) |s| sessionCapabilityPresent(s, "additionalDirectories") else false,
+        .session_system_prompt = if (sessions) |s| sessionCapabilityPresent(s, "systemPrompt") else false,
         .logout = if (auth) |a| sessionCapabilityPresent(a, "logout") else false,
         .system_prompt_append = if (sys_prompt) |sp| getOptionalObjectBool(sp, "append") orelse false else false,
         .mcp_http = if (mcp) |m| getOptionalObjectBool(m, "http") orelse false else false,
@@ -1188,6 +1246,11 @@ fn handleLiveSessionUpdate(
                 if (request.on_thread_title) |on_thread_title| on_thread_title(request.stream_context, trimmed);
             }
         }
+        handleRecoveryUpdate(update, request, state);
+        return;
+    }
+    if (std.mem.eql(u8, kind, "notice")) {
+        try emitNoticeUpdate(allocator, harness, update, request, state);
         return;
     }
     if (std.mem.eql(u8, kind, "plan")) {
@@ -1208,6 +1271,7 @@ fn handleLiveSessionUpdate(
         return;
     }
     if (std.mem.eql(u8, kind, "tool_call") or std.mem.eql(u8, kind, "tool_call_update")) {
+        if (try shouldSuppressInternalToolCall(allocator, update, state)) return;
         finishThinking(request, state);
         const event = (try toolEventAlloc(allocator, update)) orelse return;
         defer event.deinit(allocator);
@@ -1226,6 +1290,147 @@ fn handleLiveSessionUpdate(
             emitDiffUpdate(allocator, update, event.output, request.stream_context, on_stream_event);
         }
     }
+}
+
+/// ACP v1 Session Notice: shown to the user as a system message event rather
+/// than assistant prose.
+fn emitNoticeUpdate(
+    allocator: std.mem.Allocator,
+    harness: Harness,
+    update: std.json.Value,
+    request: provider_types.SendPromptRequest,
+    state: *SendPromptState,
+) !void {
+    const on_stream_event = request.on_stream_event orelse return;
+    const raw_title = getOptionalObjectString(update, "title") orelse "";
+    const raw_body = getOptionalObjectString(update, "body") orelse getOptionalObjectString(update, "message") orelse "";
+    const title_trimmed = std.mem.trim(u8, raw_title, " \t\r\n");
+    const body_trimmed = std.mem.trim(u8, raw_body, " \t\r\n");
+    if (title_trimmed.len == 0 and body_trimmed.len == 0) return;
+
+    const severity = getOptionalObjectString(update, "severity") orelse "info";
+    const event_title = if (std.mem.eql(u8, severity, "warning") or std.mem.eql(u8, severity, "error"))
+        harness.diagnostic_event_title
+    else
+        "Notice";
+
+    finishThinking(request, state);
+    if (title_trimmed.len > 0 and body_trimmed.len > 0 and !std.mem.eql(u8, title_trimmed, body_trimmed)) {
+        const combined = try std.fmt.allocPrint(allocator, "{s}\n{s}", .{ title_trimmed, body_trimmed });
+        defer allocator.free(combined);
+        on_stream_event(request.stream_context, .{ .message = .{ .title = event_title, .body = combined } });
+    } else {
+        on_stream_event(request.stream_context, .{ .message = .{
+            .title = event_title,
+            .body = if (title_trimmed.len > 0) title_trimmed else body_trimmed,
+        } });
+    }
+}
+
+/// fx streams live retry status in `session_info_update` under
+/// `_meta.fx.modelResponseRecovery` (or `_meta["sh.fx/modelResponseRecovery"]`),
+/// and clears it with `null`. Track it as one in-place tool row so multi-attempt
+/// retries update cleanly instead of spamming transcript cards.
+fn handleRecoveryUpdate(
+    update: std.json.Value,
+    request: provider_types.SendPromptRequest,
+    state: *SendPromptState,
+) void {
+    const meta = getObjectField(update, "_meta") orelse return;
+    const recovery = blk: {
+        if (getObjectField(meta, "fx")) |fx_meta| {
+            if (getObjectField(fx_meta, "modelResponseRecovery")) |value| break :blk value;
+        }
+        if (getObjectField(meta, "sh.fx/modelResponseRecovery")) |value| break :blk value;
+        return;
+    };
+    if (recovery == .null) {
+        finishRecovery(request, state);
+        return;
+    }
+    const raw_message = getOptionalObjectString(recovery, "message") orelse getOptionalObjectString(recovery, "state") orelse return;
+    const message = std.mem.trim(u8, raw_message, " \t\r\n");
+    if (message.len == 0) return;
+    state.recovery_active = true;
+    const on_stream_event = request.on_stream_event orelse return;
+    on_stream_event(request.stream_context, .{ .tool_call = .{
+        .call_id = "acp-recovery",
+        .title = "Retrying",
+        .kind = .other,
+        .status = .in_progress,
+        .output = message,
+    } });
+}
+
+fn finishRecovery(request: provider_types.SendPromptRequest, state: *SendPromptState) void {
+    if (!state.recovery_active) return;
+    state.recovery_active = false;
+    const on_stream_event = request.on_stream_event orelse return;
+    on_stream_event(request.stream_context, .{ .tool_call = .{
+        .call_id = "acp-recovery",
+        .title = "Retried",
+        .kind = .other,
+        .status = .completed,
+    } });
+}
+
+/// Hides fx internal discovery/bookkeeping calls (`_meta.fx.toolCall.internal: true`)
+/// along with their subsequent `tool_call_update` frames.
+fn shouldSuppressInternalToolCall(
+    allocator: std.mem.Allocator,
+    update: std.json.Value,
+    state: *SendPromptState,
+) !bool {
+    const call_id = toolCallId(update) orelse "";
+    if (fxToolCallMeta(update)) |tool_meta| {
+        if (getOptionalObjectBool(tool_meta, "internal") orelse false) {
+            if (call_id.len > 0 and state.internal_tool_call_ids.items.len < 64) {
+                var exists = false;
+                for (state.internal_tool_call_ids.items) |existing| {
+                    if (std.mem.eql(u8, existing, call_id)) {
+                        exists = true;
+                        break;
+                    }
+                }
+                if (!exists) try state.internal_tool_call_ids.append(allocator, try allocator.dupe(u8, call_id));
+            }
+            return true;
+        }
+    }
+    if (call_id.len == 0) return false;
+    for (state.internal_tool_call_ids.items, 0..) |existing, index| {
+        if (!std.mem.eql(u8, existing, call_id)) continue;
+        if (toolStatus(update)) |status| {
+            if (status == .completed or status == .failed or status == .cancelled) {
+                allocator.free(existing);
+                _ = state.internal_tool_call_ids.swapRemove(index);
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+fn fxToolCallMeta(update: std.json.Value) ?std.json.Value {
+    const meta = getObjectField(update, "_meta") orelse return null;
+    if (getObjectField(meta, "fx")) |fx_meta| {
+        if (getObjectField(fx_meta, "toolCall")) |tc| if (tc == .object) return tc;
+    }
+    if (getObjectField(meta, "sh.fx/toolCall")) |tc| if (tc == .object) return tc;
+    return null;
+}
+
+const FxMcpIdentity = struct {
+    server: []const u8,
+    tool: []const u8,
+};
+
+fn fxMcpIdentity(update: std.json.Value) ?FxMcpIdentity {
+    const tc = fxToolCallMeta(update) orelse return null;
+    const mcp = getObjectField(tc, "mcp") orelse return null;
+    const server = getTrimmedObjectString(mcp, "server") orelse return null;
+    const tool = getTrimmedObjectString(mcp, "tool") orelse return null;
+    return .{ .server = server, .tool = tool };
 }
 
 /// ACP `plan` updates carry the complete entry list each time. Publish it as
@@ -1619,6 +1824,35 @@ fn elicitationResponseAlloc(
     }
     const callback = request.on_approval_request orelse return elicitationActionAlloc(allocator, id, "decline");
     const message = getOptionalObjectString(params, "message") orelse harness.permission_default_title;
+
+    const mode = getOptionalObjectString(params, "mode") orelse "";
+    if (std.mem.eql(u8, mode, "url") or getOptionalObjectString(params, "url") != null) {
+        const raw_url = getOptionalObjectString(params, "url") orelse return elicitationActionAlloc(allocator, id, "decline");
+        const url = std.mem.trim(u8, raw_url, " \t\r\n");
+        if (!isSafeBrowserUrl(url)) return elicitationActionAlloc(allocator, id, "decline");
+        const call_id = try std.json.Stringify.valueAlloc(allocator, id, .{});
+        defer allocator.free(call_id);
+        const prompt_body = try std.fmt.allocPrint(allocator, "{s}\n\nOpen URL: {s}", .{ message, url });
+        defer allocator.free(prompt_body);
+        const decision = callback(request.stream_context, .{
+            .call_id = call_id,
+            .title = harness.assistant_author,
+            .body = prompt_body,
+        });
+        if (request.on_should_stop) |should_stop| {
+            if (should_stop(request.stream_context)) return elicitationActionAlloc(allocator, id, "cancel");
+        }
+        if (decision != .approve) return elicitationActionAlloc(allocator, id, "decline");
+        if (request.on_stream_event) |on_stream_event| {
+            on_stream_event(request.stream_context, .{ .message = .{
+                .title = "Browser sign-in",
+                .body = prompt_body,
+            } });
+        }
+        if (!builtin.is_test) openUrlBestEffort(allocator, url);
+        return elicitationActionAlloc(allocator, id, "accept");
+    }
+
     const schema = getObjectField(params, "requestedSchema") orelse .null;
     const props_value = getObjectField(schema, "properties");
 
@@ -1745,6 +1979,32 @@ fn elicitationActionAlloc(allocator: std.mem.Allocator, id: std.json.Value, acti
     return std.json.Stringify.valueAlloc(allocator, .{ .jsonrpc = "2.0", .id = id, .result = .{ .action = action } }, .{});
 }
 
+fn isSafeBrowserUrl(url: []const u8) bool {
+    if (url.len == 0 or url.len > 2048) return false;
+    if (!std.mem.startsWith(u8, url, "https://") and !std.mem.startsWith(u8, url, "http://")) return false;
+    for (url) |byte| {
+        if (byte < 0x20 or byte == 0x7f) return false;
+    }
+    return true;
+}
+
+fn openUrlBestEffort(allocator: std.mem.Allocator, url: []const u8) void {
+    var threaded: std.Io.Threaded = .init(allocator, .{});
+    defer threaded.deinit();
+    const argv: []const []const u8 = switch (builtin.os.tag) {
+        .macos => &.{ "open", url },
+        .windows => &.{ "cmd", "/c", "start", "", url },
+        else => &.{ "xdg-open", url },
+    };
+    var child = std.process.spawn(threaded.io(), .{
+        .argv = argv,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch return;
+    _ = child.wait(threaded.io()) catch {};
+}
+
 fn permissionOptionId(params: std.json.Value, decision: provider_types.ApprovalDecision) ?[]const u8 {
     const options = getObjectField(params, "options") orelse return null;
     if (options != .array) return null;
@@ -1853,7 +2113,7 @@ fn toolCallId(update: std.json.Value) ?[]const u8 {
 }
 
 fn toolKind(update: std.json.Value) ?provider_types.ToolCallKind {
-    if (mcpToolName(update) != null) return .mcp;
+    if (mcpToolName(update) != null or fxMcpIdentity(update) != null) return .mcp;
     const explicit_kind = getTrimmedObjectString(update, "kind") orelse nested: {
         const tool_call = getObjectField(update, "toolCall") orelse break :nested null;
         break :nested getTrimmedObjectString(tool_call, "kind");
@@ -1928,6 +2188,13 @@ fn toolTitle(update: std.json.Value) ?[]const u8 {
 fn toolTitleAlloc(allocator: std.mem.Allocator, update: std.json.Value) ![]u8 {
     if (mcpToolName(update)) |tool_name| {
         return std.fmt.allocPrint(allocator, "MCP: {s}", .{tool_name});
+    }
+    if (fxMcpIdentity(update)) |identity| {
+        if (toolTitle(update)) |title| {
+            if (std.ascii.startsWithIgnoreCase(title, "mcp")) return allocator.dupe(u8, title);
+            return std.fmt.allocPrint(allocator, "MCP: {s} ({s})", .{ title, identity.server });
+        }
+        return std.fmt.allocPrint(allocator, "MCP: {s}/{s}", .{ identity.server, identity.tool });
     }
     if (toolTitle(update)) |title| {
         if (provider_types.isSubagentToolName(title)) {
@@ -2120,6 +2387,7 @@ fn makeSessionSetupRequestAlloc(
     session_id: ?[]const u8,
     cwd: []const u8,
     additional_directories: []const []const u8,
+    system_prompt: ?[]const u8,
     mcp_server: ?McpServer,
     meta: ?SessionMetaWriter,
     meta_context: ?*const anyopaque,
@@ -2138,6 +2406,22 @@ fn makeSessionSetupRequestAlloc(
     }
     try stringify.objectField("cwd");
     try stringify.write(cwd);
+    if (system_prompt) |raw_prompt| {
+        const trimmed = std.mem.trim(u8, raw_prompt, " \t\r\n");
+        if (trimmed.len > 0) {
+            try stringify.objectField("systemPrompt");
+            try stringify.beginArray();
+            try stringify.beginObject();
+            try stringify.objectField("type");
+            try stringify.write("text");
+            try stringify.objectField("text");
+            try stringify.write(trimmed);
+            try stringify.endObject();
+            try stringify.endArray();
+            try stringify.objectField("systemPromptMode");
+            try stringify.write("append");
+        }
+    }
     if (hasAdditionalDirectories(cwd, additional_directories)) {
         try stringify.objectField("additionalDirectories");
         try stringify.beginArray();
@@ -2950,4 +3234,158 @@ test "invoke_subagent maps to subagent kind with Role title and stream_thought_t
     _ = try handleSendPromptLine(allocator, agy_harness, subagent, req, &state, null);
     try std.testing.expectEqual(provider_types.ToolCallKind.subagent, capture.kind.?);
     try std.testing.expectEqualStrings("Codebase Researcher", capture.title[0..capture.title_len]);
+}
+
+test "ACP v1 stop reasons, notices, recovery, fx toolCall meta, systemPrompt, and URL elicitation" {
+    const allocator = std.testing.allocator;
+
+    const init_line = try makeInitializeRequestAlloc(allocator, 1);
+    defer allocator.free(init_line);
+    try std.testing.expect(std.mem.indexOf(u8, init_line, "\"session\":{\"notices\":{}}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, init_line, "\"elicitation\":{\"form\":{},\"url\":{}}") != null);
+
+    const caps_json =
+        \\{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{},"close":{},"systemPrompt":{}}}}}
+    ;
+    var parsed_caps = try std.json.parseFromSlice(std.json.Value, allocator, caps_json, .{});
+    defer parsed_caps.deinit();
+    const caps = parseCapabilities(parsed_caps.value);
+    try std.testing.expect(caps.session_system_prompt);
+
+    const new_with_sys = try makeTurnSessionRequestAlloc(allocator, 2, caps, .{
+        .cwd = "/w",
+        .system_prompt = "Workspace context",
+    });
+    defer allocator.free(new_with_sys);
+    try std.testing.expect(std.mem.indexOf(u8, new_with_sys, "\"systemPrompt\":[{\"type\":\"text\",\"text\":\"Workspace context\"}]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, new_with_sys, "\"systemPromptMode\":\"append\"") != null);
+
+    // Resuming an existing session omits systemPrompt.
+    const resume_no_sys = try makeTurnSessionRequestAlloc(allocator, 2, caps, .{
+        .cwd = "/w",
+        .session_id = "s-1",
+        .system_prompt = "Workspace context",
+    });
+    defer allocator.free(resume_no_sys);
+    try std.testing.expect(std.mem.indexOf(u8, resume_no_sys, "systemPrompt") == null);
+
+    const Capture = struct {
+        msg_count: usize = 0,
+        last_title: [64]u8 = undefined,
+        last_title_len: usize = 0,
+        last_body: [256]u8 = undefined,
+        last_body_len: usize = 0,
+        tool_count: usize = 0,
+        last_tool_kind: ?provider_types.ToolCallKind = null,
+        last_tool_status: ?provider_types.ToolCallStatus = null,
+        last_tool_title: [128]u8 = undefined,
+        last_tool_title_len: usize = 0,
+
+        fn onEvent(ctx: ?*anyopaque, event: provider_types.StreamEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            switch (event) {
+                .message => |msg| {
+                    self.msg_count += 1;
+                    self.last_title_len = @min(msg.title.len, self.last_title.len);
+                    @memcpy(self.last_title[0..self.last_title_len], msg.title[0..self.last_title_len]);
+                    self.last_body_len = @min(msg.body.len, self.last_body.len);
+                    @memcpy(self.last_body[0..self.last_body_len], msg.body[0..self.last_body_len]);
+                },
+                .tool_call => |call| {
+                    self.tool_count += 1;
+                    self.last_tool_kind = call.kind;
+                    self.last_tool_status = call.status;
+                    self.last_tool_title_len = @min(call.title.len, self.last_tool_title.len);
+                    @memcpy(self.last_tool_title[0..self.last_tool_title_len], call.title[0..self.last_tool_title_len]);
+                },
+                else => {},
+            }
+        }
+        fn approve(_: ?*anyopaque, _: provider_types.ApprovalRequest) provider_types.ApprovalDecision {
+            return .approve;
+        }
+    };
+    var capture: Capture = .{};
+    var state: SendPromptState = .{ .prompt_submitted = true };
+    defer state.deinit(allocator);
+    const req = provider_types.SendPromptRequest{
+        .prompt = "hi",
+        .stream_context = &capture,
+        .on_stream_event = Capture.onEvent,
+        .on_approval_request = Capture.approve,
+    };
+
+    // ACP v1 notice update
+    const notice =
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"notice","severity":"warning","title":"Context compacted."}}}
+    ;
+    _ = try handleSendPromptLine(allocator, TEST_HARNESS, notice, req, &state, null);
+    try std.testing.expectEqual(@as(usize, 1), capture.msg_count);
+    try std.testing.expectEqualStrings("Agent warning", capture.last_title[0..capture.last_title_len]);
+    try std.testing.expectEqualStrings("Context compacted.", capture.last_body[0..capture.last_body_len]);
+
+    // Live modelResponseRecovery opens and closes an in-place row
+    const retrying =
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"session_info_update","_meta":{"fx":{"modelResponseRecovery":{"state":"waiting","attempt":2,"message":"Rate limited · retrying in 4s"}}}}}}
+    ;
+    _ = try handleSendPromptLine(allocator, TEST_HARNESS, retrying, req, &state, null);
+    try std.testing.expect(state.recovery_active);
+    try std.testing.expectEqual(provider_types.ToolCallStatus.in_progress, capture.last_tool_status.?);
+
+    const recovered =
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"session_info_update","_meta":{"fx":{"modelResponseRecovery":null}}}}}
+    ;
+    _ = try handleSendPromptLine(allocator, TEST_HARNESS, recovered, req, &state, null);
+    try std.testing.expect(!state.recovery_active);
+    try std.testing.expectEqual(provider_types.ToolCallStatus.completed, capture.last_tool_status.?);
+
+    // Internal fx tool calls and their follow-up updates are suppressed
+    const tools_before = capture.tool_count;
+    const internal_start =
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":"tb-1","title":"Searching skills","kind":"other","status":"pending","_meta":{"fx":{"toolCall":{"internal":true}}}}}}
+    ;
+    const internal_done =
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call_update","toolCallId":"tb-1","status":"completed"}}}
+    ;
+    _ = try handleSendPromptLine(allocator, TEST_HARNESS, internal_start, req, &state, null);
+    _ = try handleSendPromptLine(allocator, TEST_HARNESS, internal_done, req, &state, null);
+    try std.testing.expectEqual(tools_before, capture.tool_count);
+    try std.testing.expectEqual(@as(usize, 0), state.internal_tool_call_ids.items.len);
+
+    // External MCP tool call metadata sets .mcp kind and clean title
+    const mcp_call =
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":"m-1","title":"Search docs","kind":"other","status":"pending","_meta":{"fx":{"toolCall":{"internal":false,"mcp":{"server":"linear","tool":"search"}}}}}}}
+    ;
+    _ = try handleSendPromptLine(allocator, TEST_HARNESS, mcp_call, req, &state, null);
+    try std.testing.expectEqual(provider_types.ToolCallKind.mcp, capture.last_tool_kind.?);
+    try std.testing.expectEqualStrings("MCP: Search docs (linear)", capture.last_tool_title[0..capture.last_tool_title_len]);
+
+    // ACP v1 "refusal" fails with AcpRefused; "max_tokens" emits a Stopped notice
+    const refusal =
+        \\{"jsonrpc":"2.0","id":3,"result":{"stopReason":"refusal"}}
+    ;
+    try std.testing.expectError(error.AcpRefused, handleSendPromptLine(allocator, TEST_HARNESS, refusal, req, &state, null));
+
+    const max_tokens =
+        \\{"jsonrpc":"2.0","id":3,"result":{"stopReason":"max_tokens"}}
+    ;
+    try std.testing.expectEqual(SendLineAction.prompt_done, try handleSendPromptLine(allocator, TEST_HARNESS, max_tokens, req, &state, null));
+    try std.testing.expectEqualStrings("Stopped", capture.last_title[0..capture.last_title_len]);
+
+    // URL elicitation accepts safe https URLs and declines non-http(s) schemes
+    var safe_url = try std.json.parseFromSlice(std.json.Value, allocator,
+        \\{"mode":"url","message":"Sign in to Linear","url":"https://linear.app/oauth/authorize"}
+    , .{});
+    defer safe_url.deinit();
+    const safe_resp = try elicitationResponseAlloc(allocator, TEST_HARNESS, .{ .integer = 50 }, safe_url.value, req);
+    defer allocator.free(safe_resp);
+    try std.testing.expect(std.mem.indexOf(u8, safe_resp, "\"action\":\"accept\"") != null);
+
+    var bad_url = try std.json.parseFromSlice(std.json.Value, allocator,
+        \\{"mode":"url","message":"Bad link","url":"javascript:alert(1)"}
+    , .{});
+    defer bad_url.deinit();
+    const bad_resp = try elicitationResponseAlloc(allocator, TEST_HARNESS, .{ .integer = 51 }, bad_url.value, req);
+    defer allocator.free(bad_resp);
+    try std.testing.expect(std.mem.indexOf(u8, bad_resp, "\"action\":\"decline\"") != null);
 }

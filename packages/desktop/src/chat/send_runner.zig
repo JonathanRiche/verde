@@ -56,7 +56,7 @@ pub fn run(allocator: std.mem.Allocator, request: Request, sink: Sink) !Result {
     if (workspace.configured) try workspace_folders.sync(allocator, request.project_path);
     const requested_cwd = request.cwd orelse request.project_path;
     const request_cwd = if (std.mem.eql(u8, requested_cwd, request.project_path)) workspace.cwd else requested_cwd;
-    const use_system_prompt_append = request.provider == .antigravity;
+    const use_system_prompt_append = request.provider == .antigravity or request.provider == .fx;
     const contextual_prompt = if (workspace.configured and !use_system_prompt_append)
         try std.fmt.allocPrint(allocator, "{s}\n{s}", .{ request.prompt, workspace.context })
     else

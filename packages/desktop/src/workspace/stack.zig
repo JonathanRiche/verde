@@ -32,6 +32,7 @@ pub const AgentProvider = enum {
     claude,
     opencode,
     cursor,
+    fx,
     grok,
     amp,
     muse,

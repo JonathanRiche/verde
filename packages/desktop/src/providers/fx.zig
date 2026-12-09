@@ -1,37 +1,49 @@
 //! FX provider harness backed by the fx CLI ACP server (`fx acp`).
 //! Generic ACP transport/protocol machinery lives in `acp.zig`; this module
-//! owns fx binary discovery, argv construction, fx's handshake-based
-//! auth/model discovery, and fx's ACP extensions (0.0.16):
-//! - `configOptions` carry per-model `effort` (reasoning) and `fast` selects,
-//!   set per session with `session/set_config_option`. Model discovery reads
-//!   them from ACP rather than `fx models --json`, which prints the whole
-//!   gateway catalog with exit 0 when signed out and omits Codex/Grok tiers.
+//! owns fx binary discovery, argv construction, fast status/usage/fork CLI
+//! probes, handshake-based model discovery, and fx's ACP extensions (0.0.18+):
+//! - `configOptions` carry per-model `effort` (reasoning), `fast`, and
+//!   `ultrafast` selects, set per session with `session/set_config_option`.
+//!   Model discovery reads them from ACP rather than `fx models --json`,
+//!   which prints the whole gateway catalog with exit 0 when signed out and
+//!   omits Codex/Grok tiers.
 //! - `_meta.fx.steering` in initialize: a `session/prompt` with
 //!   `_meta.fx.steer` joins the running turn at its next safe boundary.
-//! Permission modes are deliberately left alone: fx persists `session/set_mode`
-//! into its global settings, so switching them would change the user's CLI.
+//! - `clientCapabilities._meta.fx.configOptionUpdates: true` on prompt turns
+//!   so `session/new` / `session/resume` answer without blocking on catalog
+//!   refreshes.
+//! - `--permission-mode <ask|full-access>` and `--add-dir <path>` override
+//!   permission policy and extra workspace roots per process without mutating
+//!   fx's global `~/.fx/settings.json`.
 
 const std = @import("std");
 const acp = @import("acp.zig");
 const platform_process = @import("../platform/process.zig");
+const platform_runtime = @import("platform_runtime");
 const provider_mcp = @import("mcp.zig");
 const process_env = @import("../platform/env.zig");
 const provider_types = @import("types.zig");
 const runtime_log = @import("../runtime/log.zig");
+
+const log = std.log.scoped(.fx);
 
 const DEFAULT_EXECUTABLE = "fx";
 // The fx installer (`curl -fsSL https://fx.sh/setup.sh | bash`) places the
 // binary here, which desktop launch environments often lack on PATH.
 const INSTALL_FALLBACK_RELATIVE = ".local/bin/fx";
 
-/// Auth probes spawn the full ACP agent; a wedged handshake must end before
-/// the next readiness poll instead of piling up.
+/// Short-lived CLI/ACP probes must finish before the next readiness or usage
+/// poll instead of piling up.
 const AUTH_PROBE_DEADLINE_MS: u64 = 10_000;
+const CLI_PROBE_DEADLINE_MS: u64 = 10_000;
+const MAX_CLI_JSON_BYTES: usize = 2 * 1024 * 1024;
 
 /// Request ids outside the shared 1/2/3 sequence (initialize, session setup,
 /// prompt), so fx-only replies never reach the shared turn handler.
 const SET_EFFORT_REQUEST_ID: i64 = 10;
 const SET_FAST_REQUEST_ID: i64 = 11;
+const SET_ULTRAFAST_REQUEST_ID: i64 = 12;
+const SESSION_CLOSE_REQUEST_ID: i64 = 15;
 /// Model discovery switches its throwaway session through each catalog model.
 const MODEL_PROBE_REQUEST_ID_BASE: i64 = 100;
 const MAX_PROBED_MODELS: usize = 512;
@@ -42,19 +54,30 @@ const ACP_HARNESS: acp.Harness = .{
     .diagnostics_category = .fx_acp,
     .assistant_author = "FX",
     .permission_default_title = "FX permission request",
-    // fx prefixes its first chunk with skill-loader diagnostics that would
-    // otherwise be committed as the start of the assistant reply.
+    // fx < 0.0.17 prefixes its first chunk with skill-loader diagnostics;
+    // fx 0.0.18+ uses ACP v1 `notice` updates instead.
     .diagnostic_chunk_prefix = "skill discovery warning:",
     .diagnostic_event_title = "FX warning",
+    .stream_thought_text = true,
 };
 
+/// Guards `active_sessions`. Its own single child slot is unused so concurrent
+/// FX chats each retain independent Stop and steering targets.
 var active_process_state: acp.ActiveProcessState = .{};
 
-/// Steering bookkeeping for the registered turn, guarded by
-/// `active_process_state`'s mutex. `child` scopes it to one fx process so a
-/// newer turn's steers never hold an older turn open.
+const MAX_ACTIVE_SESSIONS: usize = 32;
+const MAX_SESSION_ID_BYTES: usize = 128;
+
+/// How long a stopped turn may take to finish after `session/cancel` before
+/// its process tree is terminated politely and then force-killed.
+const CANCEL_ACK_GRACE_MS: u64 = 8_000;
+const CANCEL_FORCE_GRACE_MS: u64 = 3_000;
+var cancel_ack_grace_ms: u64 = CANCEL_ACK_GRACE_MS;
+var cancel_force_grace_ms: u64 = CANCEL_FORCE_GRACE_MS;
+var next_session_generation: u64 = 1;
+
+/// Steering bookkeeping for one running `fx acp` turn.
 const SteerState = struct {
-    child: ?*platform_process.OwnedChild = null,
     supported: bool = false,
     next_id: i64 = STEER_REQUEST_ID_BASE,
     /// Steering prompts written but not yet answered. fx answers each when
@@ -63,11 +86,165 @@ const SteerState = struct {
     /// attached until all of them settle.
     pending: u32 = 0,
 };
-var steer_state: SteerState = .{};
+
+const ActiveSession = struct {
+    child: *platform_process.OwnedChild,
+    stdin: ?std.Io.File = null,
+    session_id_buffer: [MAX_SESSION_ID_BYTES]u8 = undefined,
+    session_id_len: usize = 0,
+    steer: SteerState = .{},
+    generation: u64 = 0,
+    cancel_watchdog_armed: bool = false,
+
+    fn sessionId(self: *const ActiveSession) []const u8 {
+        return self.session_id_buffer[0..self.session_id_len];
+    }
+};
+
+var active_sessions: [MAX_ACTIVE_SESSIONS]?ActiveSession = @splat(null);
+
+fn sessionForIdLocked(session_id: []const u8) ?*ActiveSession {
+    for (&active_sessions) |*slot| {
+        if (slot.*) |*session| {
+            if (std.mem.eql(u8, session.sessionId(), session_id)) return session;
+        }
+    }
+    return null;
+}
+
+fn sessionForChildLocked(child: *platform_process.OwnedChild) ?*ActiveSession {
+    for (&active_sessions) |*slot| {
+        if (slot.*) |*session| {
+            if (session.child == child) return session;
+        }
+    }
+    return null;
+}
+
+fn sessionForGenerationLocked(generation: u64) ?*ActiveSession {
+    for (&active_sessions) |*slot| {
+        if (slot.*) |*session| {
+            if (session.generation == generation) return session;
+        }
+    }
+    return null;
+}
+
+fn registerSession(
+    child: *platform_process.OwnedChild,
+    stdin: ?std.Io.File,
+    session_id: []const u8,
+    steering_supported: bool,
+) bool {
+    if (session_id.len == 0 or session_id.len > MAX_SESSION_ID_BYTES) return false;
+    active_process_state.lock();
+    defer active_process_state.unlock();
+    clearRegistrationLocked(child);
+    for (&active_sessions) |*slot| {
+        if (slot.*) |*session| {
+            if (std.mem.eql(u8, session.sessionId(), session_id)) slot.* = null;
+        }
+    }
+    for (&active_sessions) |*slot| {
+        if (slot.* != null) continue;
+        var entry: ActiveSession = .{
+            .child = child,
+            .stdin = stdin,
+            .steer = .{ .supported = steering_supported },
+        };
+        @memcpy(entry.session_id_buffer[0..session_id.len], session_id);
+        entry.session_id_len = session_id.len;
+        entry.generation = next_session_generation;
+        next_session_generation += 1;
+        slot.* = entry;
+        return true;
+    }
+    return false;
+}
+
+fn clearRegistration(child: *platform_process.OwnedChild) void {
+    active_process_state.lock();
+    defer active_process_state.unlock();
+    clearRegistrationLocked(child);
+}
+
+fn clearRegistrationLocked(child: *platform_process.OwnedChild) void {
+    for (&active_sessions) |*slot| {
+        if (slot.*) |*session| {
+            if (session.child == child) slot.* = null;
+        }
+    }
+}
+
+fn interruptSession(session_id: []const u8) !void {
+    active_process_state.lock();
+    defer active_process_state.unlock();
+
+    const session = sessionForIdLocked(session_id) orelse return;
+    const child = session.child;
+    const stdin = session.stdin orelse {
+        child.terminateTree();
+        return;
+    };
+    const line = try acp.makeCancelNotificationAlloc(std.heap.page_allocator, session.sessionId());
+    defer std.heap.page_allocator.free(line);
+    acp.writeJsonLineToFile(std.heap.page_allocator, stdin, line) catch {
+        child.terminateTree();
+        return;
+    };
+    if (session.cancel_watchdog_armed) return;
+    session.cancel_watchdog_armed = true;
+    const thread = std.Thread.spawn(.{}, cancelAckWatchdog, .{session.generation}) catch {
+        child.terminateTree();
+        return;
+    };
+    thread.detach();
+}
+
+fn cancelAckWatchdog(generation: u64) void {
+    platform_runtime.sleepMillis(cancel_ack_grace_ms);
+    {
+        active_process_state.lock();
+        defer active_process_state.unlock();
+        const session = sessionForGenerationLocked(generation) orelse return;
+        log.warn("fx turn did not stop within {d} ms of cancel; terminating its process tree", .{cancel_ack_grace_ms});
+        session.child.terminateTree();
+    }
+    platform_runtime.sleepMillis(cancel_force_grace_ms);
+    active_process_state.lock();
+    defer active_process_state.unlock();
+    const session = sessionForGenerationLocked(generation) orelse return;
+    log.warn("fx turn ignored terminate; force-killing its process tree", .{});
+    session.child.forceTerminateTree();
+}
+
+/// fx natively handles `/compact` over ACP (`available_commands_update`);
+/// seeding it here ensures the picker shows it even before the first turn.
+const FX_SLASH_COMMANDS = [_]provider_types.ProviderSlashCommand{
+    .{
+        .id = .compact,
+        .name = "/compact",
+        .summary = "Summarize FX conversation context into a fresh window.",
+        .usage = "/compact",
+        .requires_thread = true,
+    },
+};
 
 pub fn providerSlashCommands() []const provider_types.ProviderSlashCommand {
-    return &.{};
+    return FX_SLASH_COMMANDS[0..];
 }
+
+pub const UsagePayloads = struct {
+    usage_json: ?[]u8 = null,
+    credits_json: ?[]u8 = null,
+};
+
+const SpawnOptions = struct {
+    model: ?[]const u8 = null,
+    permission_mode: ?[]const u8 = null,
+    cwd: ?[]const u8 = null,
+    additional_directories: []const []const u8 = &.{},
+};
 
 pub const Config = struct {
     executable: []const u8 = DEFAULT_EXECUTABLE,
@@ -93,22 +270,139 @@ pub const Client = struct {
         return providerSlashCommands();
     }
 
+    /// Runs an FX ACP slash command (currently `/compact` plus any live
+    /// command fx advertises). fx triggers manual ACP compaction only on a
+    /// bare `"/compact"` text prompt.
     pub fn runSlashCommand(
         self: *Client,
         allocator: std.mem.Allocator,
         request: provider_types.RunSlashCommandRequest,
     ) !provider_types.RunSlashCommandResult {
-        _ = self;
-        _ = allocator;
-        _ = request;
-        return error.UnsupportedOperation;
+        const command_name = acp.slashCommandRoot(request.raw_text) orelse return error.UnsupportedOperation;
+        const is_compact = request.command == .compact or std.mem.eql(u8, command_name, "/compact");
+        if (is_compact and request.thread_id == null) return error.UnsupportedOperation;
+        const prompt = if (is_compact) "/compact" else std.mem.trim(u8, request.raw_text, " \t\r\n");
+
+        const reply = try self.sendPrompt(allocator, .{
+            .thread_id = request.thread_id,
+            .prompt = prompt,
+            .cwd = request.cwd,
+        });
+        errdefer allocator.free(reply.thread_id);
+        defer allocator.free(reply.reply_text);
+
+        const body = std.mem.trim(u8, reply.reply_text, " \t\r\n");
+        const fallback = if (is_compact) "Context compacted." else "Done.";
+        const transcript_body = try allocator.dupe(u8, if (body.len == 0) fallback else body);
+        errdefer allocator.free(transcript_body);
+        const transcript_title = try allocator.dupe(u8, command_name);
+        errdefer allocator.free(transcript_title);
+        const notice = try std.fmt.allocPrint(allocator, "FX ran {s}.", .{command_name});
+
+        return .{
+            .handled = true,
+            .thread_id = reply.thread_id,
+            .notice = notice,
+            .transcript_title = transcript_title,
+            .transcript_body = transcript_body,
+        };
     }
 
-    // fx has no status subcommand; ACP initialize is the auth probe. It fails
-    // with a "Run fx login ..." JSON-RPC error when no usable Vercel AI
-    // Gateway credential exists, which the shared layer maps to AcpSignedOut.
+    /// Prefers the fast turn-free `fx status --json` probe and falls back to
+    /// an ACP `initialize` handshake for older fx binaries.
     pub fn authState(self: *Client) !provider_types.AuthState {
-        var proc = self.spawnAcp(self.allocator, null) catch |err| switch (err) {
+        const status_state = self.probeStatusAuthState() catch |err| switch (err) {
+            error.FileNotFound => return .unknown,
+            else => null,
+        };
+        if (status_state) |state| return state;
+        return self.authStateAcp();
+    }
+
+    /// Reads `fx usage --json` and `fx credits --json` without running a model
+    /// turn. Returned slices live in `arena`.
+    pub fn readUsagePayloadsAlloc(self: *Client, arena: std.mem.Allocator) !UsagePayloads {
+        const usage_json = self.runCliJsonAlloc(arena, &.{ "usage", "--json" }) catch |err| switch (err) {
+            error.FileNotFound => return err,
+            else => null,
+        };
+        const credits_json = self.runCliJsonAlloc(arena, &.{ "credits", "--json" }) catch |err| switch (err) {
+            error.FileNotFound => return err,
+            else => null,
+        };
+        return .{
+            .usage_json = usage_json,
+            .credits_json = credits_json,
+        };
+    }
+
+    /// Forks a saved or live FX session into a new session ID (`fx session fork --id <id> --json`).
+    pub fn forkSessionAlloc(self: *Client, allocator: std.mem.Allocator, thread_id: []const u8) ![]u8 {
+        const json = try self.runCliJsonAlloc(allocator, &.{ "session", "fork", "--id", thread_id, "--json" });
+        defer allocator.free(json);
+        return parseSessionForkIdAlloc(allocator, json) orelse error.FxAcpFailed;
+    }
+
+    pub fn listThreads(self: *Client, allocator: std.mem.Allocator) ![]provider_types.ChatThreadSummary {
+        return self.listThreadsAcp(allocator) catch |err| return mapAcpError(err);
+    }
+
+    pub fn listModels(self: *Client, allocator: std.mem.Allocator) ![]provider_types.ModelInfo {
+        return self.listModelsAcp(allocator) catch |err| return mapAcpError(err);
+    }
+
+    pub fn readThread(
+        self: *Client,
+        allocator: std.mem.Allocator,
+        thread_id: []const u8,
+    ) !provider_types.ReadThreadResult {
+        return self.readThreadAcp(allocator, thread_id) catch |err| return mapAcpError(err);
+    }
+
+    pub fn sendPrompt(
+        self: *Client,
+        allocator: std.mem.Allocator,
+        request: provider_types.SendPromptRequest,
+    ) !provider_types.SendPromptResult {
+        return self.sendPromptAcp(allocator, request) catch |err| return mapAcpError(err);
+    }
+
+    pub fn interruptThread(self: *Client, request: provider_types.InterruptThreadRequest) !void {
+        _ = self;
+        try interruptSession(request.thread_id);
+    }
+
+    /// Writes a `_meta.fx.steer` prompt into the running turn. fx defers its
+    /// reply until that turn ends, so delivery is confirmed by the write
+    /// alone. `SteerNotDelivered` (no steerable turn, images) lets callers
+    /// queue the message as the next turn instead.
+    pub fn steerThread(self: *Client, request: provider_types.SteerThreadRequest) !void {
+        _ = self;
+        // fx steering takes text blocks only; images wait for the next turn.
+        if (request.images.len > 0) return error.SteerNotDelivered;
+        if (std.mem.trim(u8, request.prompt, &std.ascii.whitespace).len == 0) return error.SteerNotDelivered;
+
+        active_process_state.lock();
+        defer active_process_state.unlock();
+        const session = sessionForIdLocked(request.thread_id) orelse return error.SteerNotDelivered;
+        const stdin = session.stdin orelse return error.SteerNotDelivered;
+        if (!session.steer.supported) return error.SteerNotDelivered;
+
+        const line = try makeSteerPromptRequestAlloc(std.heap.page_allocator, session.steer.next_id, session.sessionId(), request.prompt);
+        defer std.heap.page_allocator.free(line);
+        try acp.writeJsonLineToFile(std.heap.page_allocator, stdin, line);
+        session.steer.next_id += 1;
+        session.steer.pending += 1;
+    }
+
+    fn probeStatusAuthState(self: *Client) !?provider_types.AuthState {
+        const json = try self.runCliJsonAlloc(self.allocator, &.{ "status", "--json" });
+        defer self.allocator.free(json);
+        return parseStatusAuthState(self.allocator, json);
+    }
+
+    fn authStateAcp(self: *Client) !provider_types.AuthState {
+        var proc = self.spawnAcp(self.allocator, .{}) catch |err| switch (err) {
             error.FileNotFound => return .unknown,
             else => return err,
         };
@@ -143,76 +437,58 @@ pub const Client = struct {
         }
     }
 
-    pub fn listThreads(self: *Client, allocator: std.mem.Allocator) ![]provider_types.ChatThreadSummary {
-        return self.listThreadsAcp(allocator) catch |err| return mapAcpError(err);
-    }
+    fn runCliJsonAlloc(self: *Client, allocator: std.mem.Allocator, sub_args: []const []const u8) ![]u8 {
+        var env_map = try process_env.buildAugmentedEnvMap(allocator);
+        defer env_map.deinit();
+        const executable = try resolveFxExecutableAlloc(allocator, &env_map, self.config.executable);
+        defer allocator.free(executable);
 
-    pub fn listModels(self: *Client, allocator: std.mem.Allocator) ![]provider_types.ModelInfo {
-        return self.listModelsAcp(allocator) catch |err| return mapAcpError(err);
-    }
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(allocator);
+        try argv.append(allocator, executable);
+        try argv.appendSlice(allocator, sub_args);
 
-    pub fn readThread(
-        self: *Client,
-        allocator: std.mem.Allocator,
-        thread_id: []const u8,
-    ) !provider_types.ReadThreadResult {
-        return self.readThreadAcp(allocator, thread_id) catch |err| return mapAcpError(err);
-    }
+        var threaded: std.Io.Threaded = .init(allocator, .{});
+        defer threaded.deinit();
+        var child = try platform_process.spawn(allocator, threaded.io(), .{
+            .argv = argv.items,
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .ignore,
+            .cwd = if (self.config.cwd) |path| .{ .path = path } else .inherit,
+            .environ_map = &env_map,
+        });
+        defer child.kill(threaded.io());
 
-    pub fn sendPrompt(
-        self: *Client,
-        allocator: std.mem.Allocator,
-        request: provider_types.SendPromptRequest,
-    ) !provider_types.SendPromptResult {
-        return self.sendPromptAcp(allocator, request) catch |err| return mapAcpError(err);
-    }
+        var deadline: acp.ProcessDeadline = .{ .child = &child, .deadline_ms = CLI_PROBE_DEADLINE_MS };
+        try deadline.start();
+        defer deadline.finish();
 
-    pub fn interruptThread(self: *Client, request: provider_types.InterruptThreadRequest) !void {
-        _ = self;
-        active_process_state.lock();
-        defer active_process_state.unlock();
-
-        const child = active_process_state.child orelse return;
-        const session_id = active_process_state.session_id orelse return;
-        if (!std.mem.eql(u8, session_id, request.thread_id)) return;
-        if (active_process_state.stdin) |stdin| {
-            const line = try acp.makeCancelNotificationAlloc(std.heap.page_allocator, session_id);
-            defer std.heap.page_allocator.free(line);
-            acp.writeJsonLineToFile(std.heap.page_allocator, stdin, line) catch {
-                child.terminateTree();
-            };
-        } else {
-            child.terminateTree();
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        errdefer out.deinit();
+        var read_buffer: [8 * 1024]u8 = undefined;
+        var reader = child.child.stdout.?.reader(threaded.io(), &read_buffer);
+        while (true) {
+            const raw_line = try acp.takeLineAlloc(allocator, &reader) orelse break;
+            defer allocator.free(raw_line);
+            if (out.written().len + raw_line.len + 1 > MAX_CLI_JSON_BYTES) break;
+            try out.writer.writeAll(raw_line);
+            try out.writer.writeByte('\n');
         }
-    }
-
-    /// Writes a `_meta.fx.steer` prompt into the running turn. fx defers its
-    /// reply until that turn ends, so delivery is confirmed by the write
-    /// alone. `SteerNotDelivered` (no steerable turn, images) lets callers
-    /// queue the message as the next turn instead.
-    pub fn steerThread(self: *Client, request: provider_types.SteerThreadRequest) !void {
-        _ = self;
-        // fx steering takes text blocks only; images wait for the next turn.
-        if (request.images.len > 0) return error.SteerNotDelivered;
-        if (std.mem.trim(u8, request.prompt, &std.ascii.whitespace).len == 0) return error.SteerNotDelivered;
-
-        active_process_state.lock();
-        defer active_process_state.unlock();
-        const child = active_process_state.child orelse return error.SteerNotDelivered;
-        const session_id = active_process_state.session_id orelse return error.SteerNotDelivered;
-        const stdin = active_process_state.stdin orelse return error.SteerNotDelivered;
-        if (!std.mem.eql(u8, session_id, request.thread_id)) return error.SteerNotDelivered;
-        if (steer_state.child != child or !steer_state.supported) return error.SteerNotDelivered;
-
-        const line = try makeSteerPromptRequestAlloc(std.heap.page_allocator, steer_state.next_id, session_id, request.prompt);
-        defer std.heap.page_allocator.free(line);
-        try acp.writeJsonLineToFile(std.heap.page_allocator, stdin, line);
-        steer_state.next_id += 1;
-        steer_state.pending += 1;
+        deadline.finish();
+        if (deadline.expired.load(.acquire)) return error.Timeout;
+        const trimmed = std.mem.trim(u8, out.written(), " \t\r\n");
+        if (trimmed.len == 0) {
+            out.deinit();
+            return error.AcpFailed;
+        }
+        const copy = try allocator.dupe(u8, trimmed);
+        out.deinit();
+        return copy;
     }
 
     fn listThreadsAcp(self: *Client, allocator: std.mem.Allocator) ![]provider_types.ChatThreadSummary {
-        var proc = try self.spawnAcp(allocator, null);
+        var proc = try self.spawnAcp(allocator, .{});
         defer proc.deinit();
 
         var state: acp.ListThreadsState = .{};
@@ -238,12 +514,14 @@ pub const Client = struct {
     }
 
     // fx publishes its model catalog only in the `configOptions` of a
-    // session response, and each model's reasoning tiers and Fast lane only
-    // once that model is selected. A fresh session is free to probe: fx does
-    // not save a session until its first prompt, so switching the throwaway
-    // session through every model touches no saved session or setting.
+    // session response, and each model's reasoning tiers and Fast/Ultrafast
+    // lanes only once that model is selected. A fresh session is free to
+    // probe: fx does not save a session until its first prompt, so switching
+    // the throwaway session through every model touches no saved session or
+    // setting. Omit `configOptionUpdates` here so `session/new` waits for the
+    // full catalog.
     fn listModelsAcp(self: *Client, allocator: std.mem.Allocator) ![]provider_types.ModelInfo {
-        var proc = try self.spawnAcp(allocator, null);
+        var proc = try self.spawnAcp(allocator, .{});
         defer proc.deinit();
 
         const cwd = try self.cwdAbsoluteAlloc(allocator);
@@ -252,8 +530,11 @@ pub const Client = struct {
         try proc.writeLine(try acp.makeInitializeRequestAlloc(allocator, 1));
         try proc.writeLine(try acp.makeSessionNewRequestAlloc(allocator, 2, cwd, null));
 
+        var capabilities: acp.Capabilities = .{};
         var models: []provider_types.ModelInfo = &.{};
         errdefer provider_types.freeModelInfos(allocator, models);
+        var probed_session_id: ?[]u8 = null;
+        defer if (probed_session_id) |sid| allocator.free(sid);
         var probe_count: usize = 0;
         var probed: usize = 0;
 
@@ -268,18 +549,19 @@ pub const Client = struct {
             const id = acp.responseId(parsed.value) orelse continue;
             if (id == 1) {
                 try acp.failIfJsonRpcError(ACP_HARNESS, parsed.value);
+                capabilities = acp.parseCapabilities(parsed.value);
                 continue;
             }
             if (id == 2) {
                 try acp.failIfJsonRpcError(ACP_HARNESS, parsed.value);
                 models = try parseModelConfigOptionsAlloc(allocator, parsed.value);
                 const session_id = acp.parseSessionId(parsed.value) orelse break;
+                probed_session_id = try allocator.dupe(u8, session_id);
                 probe_count = @min(models.len, MAX_PROBED_MODELS);
                 for (models[0..probe_count], 0..) |model, index| {
                     const probe_id = MODEL_PROBE_REQUEST_ID_BASE + @as(i64, @intCast(index));
                     try proc.writeLine(try acp.makeSetConfigOptionRequestAlloc(allocator, probe_id, session_id, "model", model.model_id));
                 }
-                try proc.closeStdin();
                 if (probe_count == 0) break;
                 continue;
             }
@@ -294,6 +576,10 @@ pub const Client = struct {
             probed += 1;
             if (probed == probe_count) break;
         }
+        if (capabilities.close_session) {
+            if (probed_session_id) |session_id| closeSessionBestEffort(allocator, &proc, session_id);
+        }
+        proc.closeStdin() catch {};
         proc.stop();
         if (models.len == 0) return error.AcpFailed;
         return models;
@@ -304,7 +590,7 @@ pub const Client = struct {
         allocator: std.mem.Allocator,
         thread_id: []const u8,
     ) !provider_types.ReadThreadResult {
-        var proc = try self.spawnAcp(allocator, null);
+        var proc = try self.spawnAcp(allocator, .{});
         defer proc.deinit();
 
         const cwd = try self.cwdAbsoluteAlloc(allocator);
@@ -322,10 +608,10 @@ pub const Client = struct {
 
         var state: acp.ReadThreadState = .{};
         errdefer state.deinit(allocator);
+        var close_supported = false;
 
         try proc.writeLine(try acp.makeInitializeRequestAlloc(allocator, 1));
         try proc.writeLine(try acp.makeSessionLoadRequestWithHttpMcpAlloc(allocator, 2, thread_id, cwd, mcp_http));
-        try proc.closeStdin();
 
         var read_buffer: [16 * 1024]u8 = undefined;
         var reader = proc.process.child.stdout.?.reader(proc.threaded.io(), &read_buffer);
@@ -333,9 +619,20 @@ pub const Client = struct {
             defer allocator.free(raw_line);
             const line = std.mem.trim(u8, raw_line, " \t\r");
             if (line.len == 0) continue;
+            if (!close_supported and std.mem.indexOf(u8, line, "\"close\"") != null) {
+                var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch null;
+                if (parsed) |*owned| {
+                    defer owned.deinit();
+                    if (acp.responseId(owned.value) == @as(?i64, 1)) {
+                        close_supported = acp.parseCapabilities(owned.value).close_session;
+                    }
+                }
+            }
             if (try acp.handleReadThreadLine(allocator, ACP_HARNESS, line, thread_id, &state)) break;
         }
 
+        if (close_supported) closeSessionBestEffort(allocator, &proc, thread_id);
+        proc.closeStdin() catch {};
         proc.stop();
         const messages = try state.messages.toOwnedSlice(allocator);
         state.messages = .empty;
@@ -354,20 +651,27 @@ pub const Client = struct {
         request: provider_types.SendPromptRequest,
     ) !provider_types.SendPromptResult {
         // `fx acp --model <id>` overrides the session's stored model for this
-        // process; effort and Fast are session config options applied once
-        // the session is ready. "default" is Verde's sentinel for deferring
-        // to fx's own persisted model selection.
+        // process; effort and Fast/Ultrafast are session config options
+        // applied once the session is ready. "default" is Verde's sentinel for
+        // deferring to fx's own persisted model selection.
         const requested_model = request.model orelse self.config.model;
         const model_arg = if (requested_model) |model|
             (if (std.mem.eql(u8, model, "default")) null else model)
         else
             null;
 
-        var proc = try self.spawnAcp(allocator, model_arg);
-        defer proc.deinit();
-
         const cwd = try self.cwdAbsoluteAllocForRequest(allocator, request);
         defer allocator.free(cwd);
+
+        var proc = try self.spawnAcp(allocator, .{
+            .model = model_arg,
+            .permission_mode = permissionModeArg(request.approval_policy),
+            .cwd = cwd,
+            .additional_directories = request.workspace_roots,
+        });
+        defer proc.deinit();
+        defer clearRegistration(&proc.process);
+
         var mcp_connection = if (provider_mcp.isInstalled(allocator, .fx))
             try provider_mcp.loadHttpConnection(allocator)
         else
@@ -384,7 +688,7 @@ pub const Client = struct {
         var session_options: SessionOptions = .{};
         var awaiting_steers = false;
 
-        try proc.writeLine(try acp.makeInitializeRequestAlloc(allocator, 1));
+        try proc.writeLine(try acp.makeInitializeRequestWithMetaAlloc(allocator, 1, writeClientCapsMeta));
 
         var read_buffer: [16 * 1024]u8 = undefined;
         var reader = proc.process.child.stdout.?.reader(proc.threaded.io(), &read_buffer);
@@ -402,22 +706,23 @@ pub const Client = struct {
                 .continue_reading => {},
                 .initialized => try proc.writeLine(try acp.makeTurnSessionRequestAlloc(allocator, 2, state.capabilities, .{
                     .cwd = cwd,
+                    .additional_directories = request.workspace_roots,
+                    .system_prompt = request.system_prompt_append,
                     .session_id = request.thread_id,
                     .mcp_http = mcp_http,
                     .meta = writeSessionMeta,
                 })),
                 .session_ready => {
                     if (state.session_id) |session_id| {
-                        active_process_state.lock();
-                        steer_state = .{ .child = &proc.process, .supported = session_options.steering };
-                        active_process_state.unlock();
-                        active_process_state.register(&proc.process, proc.process.child.stdin, session_id);
+                        if (!registerSession(&proc.process, proc.process.child.stdin, session_id, session_options.steering)) {
+                            log.warn("fx turn is not interruptible: session registry full or id too long", .{});
+                        }
                         if (request.on_thread_id) |on_thread_id| on_thread_id(request.stream_context, session_id);
                         if (request.on_turn_id) |on_turn_id| on_turn_id(request.stream_context, session_id);
                         // fx handles requests in order, so these settle
                         // before the prompt starts.
                         try writeTurnSettings(allocator, &proc, session_id, request, session_options);
-                        try proc.writeLine(try acp.makePromptRequestAlloc(allocator, 3, session_id, request, state.capabilities.image));
+                        try proc.writeLine(try acp.makePromptRequestWithCapabilitiesAlloc(allocator, 3, session_id, request, state.capabilities));
                         state.prompt_submitted = true;
                     }
                 },
@@ -439,7 +744,10 @@ pub const Client = struct {
             }
         }
 
-        active_process_state.unregister(&proc.process);
+        clearRegistration(&proc.process);
+        if (state.capabilities.close_session) {
+            if (state.session_id) |session_id| closeSessionBestEffort(allocator, &proc, session_id);
+        }
         try proc.closeStdin();
         proc.stop();
 
@@ -453,22 +761,23 @@ pub const Client = struct {
         };
     }
 
-    fn spawnAcp(self: *Client, allocator: std.mem.Allocator, model_arg: ?[]const u8) !acp.Process {
+    fn spawnAcp(self: *Client, allocator: std.mem.Allocator, options: SpawnOptions) !acp.Process {
         var env_map = try process_env.buildAugmentedEnvMap(allocator);
         errdefer env_map.deinit();
         const executable = try resolveFxExecutableAlloc(allocator, &env_map, self.config.executable);
         errdefer allocator.free(executable);
 
+        var argv = try buildAcpArgvAlloc(allocator, executable, options);
+        defer argv.deinit(allocator);
+
         var threaded: std.Io.Threaded = .init(allocator, .{});
         errdefer threaded.deinit();
-        const argv_with_model = [_][]const u8{ executable, "acp", "--model", model_arg orelse "" };
-        const argv_default = [_][]const u8{ executable, "acp" };
         var child = try platform_process.spawn(allocator, threaded.io(), .{
-            .argv = if (model_arg != null) argv_with_model[0..] else argv_default[0..],
+            .argv = argv.items,
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .inherit,
-            .cwd = if (self.config.cwd) |path| .{ .path = path } else .inherit,
+            .cwd = if (options.cwd orelse self.config.cwd) |path| .{ .path = path } else .inherit,
             .environ_map = &env_map,
         });
         errdefer child.kill(threaded.io());
@@ -479,7 +788,7 @@ pub const Client = struct {
             .process = child,
             .env_map = env_map,
             .executable = executable,
-            .active_state = &active_process_state,
+            .active_state = null,
         };
     }
 
@@ -496,6 +805,63 @@ pub const Client = struct {
     }
 };
 
+fn buildAcpArgvAlloc(
+    allocator: std.mem.Allocator,
+    executable: []const u8,
+    options: SpawnOptions,
+) !std.ArrayList([]const u8) {
+    var argv: std.ArrayList([]const u8) = .empty;
+    errdefer argv.deinit(allocator);
+    try argv.append(allocator, executable);
+    // Launch-wide flags (`--add-dir`) precede the `acp` subcommand in fx.
+    for (options.additional_directories, 0..) |dir, index| {
+        if (dir.len == 0) continue;
+        if (options.cwd) |cwd| if (std.mem.eql(u8, dir, cwd)) continue;
+        var duplicate = false;
+        for (options.additional_directories[0..index]) |prev| {
+            if (std.mem.eql(u8, prev, dir)) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) continue;
+        try argv.append(allocator, "--add-dir");
+        try argv.append(allocator, dir);
+    }
+    try argv.append(allocator, "acp");
+    if (options.model) |model| {
+        try argv.append(allocator, "--model");
+        try argv.append(allocator, model);
+    }
+    if (options.permission_mode) |mode| {
+        try argv.append(allocator, "--permission-mode");
+        try argv.append(allocator, mode);
+    }
+    return argv;
+}
+
+/// Maps Verde's approval policy onto fx's process-scoped `--permission-mode`
+/// flag (never persists into `~/.fx/settings.json`).
+fn permissionModeArg(policy: ?provider_types.ApprovalPolicy) ?[]const u8 {
+    return switch (policy orelse return null) {
+        .never => "full-access",
+        .on_request => "ask",
+    };
+}
+
+/// Releases an open fx session cleanly so rapid follow-up turns do not race
+/// with fx's session lock (`Session is busy`).
+fn closeSessionBestEffort(allocator: std.mem.Allocator, proc: *acp.Process, session_id: []const u8) void {
+    const line = acp.makeSessionCloseRequestAlloc(allocator, SESSION_CLOSE_REQUEST_ID, session_id) catch return;
+    proc.writeLine(line) catch {};
+}
+
+// fx v0.0.18+: advertising `configOptionUpdates` lets `session/new` and
+// `session/resume` answer without blocking on a network catalog refresh.
+fn writeClientCapsMeta(stringify: *std.json.Stringify) std.json.Stringify.Error!void {
+    try stringify.write(.{ .fx = .{ .configOptionUpdates = true } });
+}
+
 // fx v0.0.13+ ignores the user's own `~/.fx/mcp.json` servers over ACP unless
 // the client opts in; Verde passes its own server separately, so opt in to
 // keep the user's servers available in GUI threads too.
@@ -511,9 +877,14 @@ const SessionOptions = struct {
     /// Verde-named tiers the active model offers; fx's `auto` (model default)
     /// and `ultra` have no Verde equivalent and are skipped.
     efforts: std.EnumSet(provider_types.ReasoningEffort) = .initEmpty(),
+    /// True when fx's effort selector offers `"auto"` so Verde's Default
+    /// setting can reset a previously chosen effort back to model default.
+    has_auto_effort: bool = false,
     current_effort: ?provider_types.ReasoningEffort = null,
     fast_available: bool = false,
     fast_on: bool = false,
+    ultrafast_available: bool = false,
+    ultrafast_on: bool = false,
 };
 
 fn parseSessionOptions(value: std.json.Value) SessionOptions {
@@ -530,21 +901,28 @@ fn parseSessionOptions(value: std.json.Value) SessionOptions {
             if (entries != .array) continue;
             for (entries.array.items) |entry| {
                 const tier = acp.getOptionalObjectString(entry, "value") orelse continue;
-                if (std.meta.stringToEnum(provider_types.ReasoningEffort, tier)) |effort| options.efforts.insert(effort);
+                if (std.mem.eql(u8, tier, "auto")) {
+                    options.has_auto_effort = true;
+                } else if (std.meta.stringToEnum(provider_types.ReasoningEffort, tier)) |effort| {
+                    options.efforts.insert(effort);
+                }
             }
             if (current) |tier| options.current_effort = std.meta.stringToEnum(provider_types.ReasoningEffort, tier);
         } else if (std.mem.eql(u8, option_id, "fast")) {
             options.fast_available = true;
             options.fast_on = if (current) |flag| std.mem.eql(u8, flag, "true") else false;
+        } else if (std.mem.eql(u8, option_id, "ultrafast")) {
+            options.ultrafast_available = true;
+            options.ultrafast_on = if (current) |flag| std.mem.eql(u8, flag, "true") else false;
         }
     }
     return options;
 }
 
 /// Records a probed model's tiers in the shared per-model effort field and
-/// its Fast lane in the shared fast flag.
+/// its Fast/Ultrafast lane in the shared fast flag.
 fn applySessionOptions(allocator: std.mem.Allocator, model: *provider_types.ModelInfo, options: SessionOptions) !void {
-    model.cursor_fast_supported = options.fast_available;
+    model.cursor_fast_supported = options.fast_available or options.ultrafast_available;
     model.reasoning_supported = options.efforts.count() > 0;
     if (!model.reasoning_supported) return;
     var values: std.ArrayList([:0]const u8) = .empty;
@@ -559,8 +937,9 @@ fn applySessionOptions(allocator: std.mem.Allocator, model: *provider_types.Mode
 
 /// Applies Verde's effort and Fast choices to the session before the prompt.
 /// fx keeps both per session, so Fast is written whenever it differs (Verde's
-/// toggle is authoritative) while a "Default" effort leaves fx's tier alone.
-/// Tiers the model does not offer are skipped rather than failing the turn.
+/// toggle is authoritative) and switching effort back to Default resets fx to
+/// `auto` when the session previously persisted a named tier. Tiers the model
+/// does not offer are skipped rather than failing the turn.
 fn writeTurnSettings(
     allocator: std.mem.Allocator,
     proc: *acp.Process,
@@ -573,11 +952,18 @@ fn writeTurnSettings(
         if (options.efforts.contains(effort) and !already_set) {
             try proc.writeLine(try acp.makeSetConfigOptionRequestAlloc(allocator, SET_EFFORT_REQUEST_ID, session_id, "effort", @tagName(effort)));
         }
+    } else if (options.has_auto_effort and options.current_effort != null) {
+        try proc.writeLine(try acp.makeSetConfigOptionRequestAlloc(allocator, SET_EFFORT_REQUEST_ID, session_id, "effort", "auto"));
     }
+
+    const want_fast = if (request.service_tier) |tier| tier == .fast else false;
     if (options.fast_available) {
-        const want_fast = if (request.service_tier) |tier| tier == .fast else false;
         if (want_fast != options.fast_on) {
             try proc.writeLine(try acp.makeSetConfigOptionRequestAlloc(allocator, SET_FAST_REQUEST_ID, session_id, "fast", if (want_fast) "true" else "false"));
+        }
+    } else if (options.ultrafast_available) {
+        if (want_fast != options.ultrafast_on) {
+            try proc.writeLine(try acp.makeSetConfigOptionRequestAlloc(allocator, SET_ULTRAFAST_REQUEST_ID, session_id, "ultrafast", if (want_fast) "true" else "false"));
         }
     }
 }
@@ -585,8 +971,8 @@ fn writeTurnSettings(
 const Intercept = enum { forward, consumed, turn_finished };
 
 /// Reads fx-specific response details before the shared handler sees the
-/// line, and keeps replies to fx-only requests (settings, steering) away from
-/// it: the shared handler fails the turn on any JSON-RPC error.
+/// line, and keeps replies to fx-only requests (settings, steering, close)
+/// away from it: the shared handler fails the turn on any JSON-RPC error.
 fn interceptFxResponse(
     allocator: std.mem.Allocator,
     line: []const u8,
@@ -615,19 +1001,27 @@ fn interceptFxResponse(
             }
             return .forward;
         },
-        SET_EFFORT_REQUEST_ID, SET_FAST_REQUEST_ID => {
-            if (failed) emitRejection(request, if (id == SET_EFFORT_REQUEST_ID) "FX reasoning effort not applied" else "FX Fast mode not applied", parsed.value);
+        SET_EFFORT_REQUEST_ID, SET_FAST_REQUEST_ID, SET_ULTRAFAST_REQUEST_ID => {
+            if (failed) {
+                const title = switch (id) {
+                    SET_EFFORT_REQUEST_ID => "FX reasoning effort not applied",
+                    SET_ULTRAFAST_REQUEST_ID => "FX Ultrafast mode not applied",
+                    else => "FX Fast mode not applied",
+                };
+                emitRejection(request, title, parsed.value);
+            }
             return .consumed;
         },
+        SESSION_CLOSE_REQUEST_ID => return .consumed,
         else => {},
     }
     if (id < STEER_REQUEST_ID_BASE) return .forward;
     if (failed) emitRejection(request, "FX steering failed", parsed.value);
     active_process_state.lock();
     defer active_process_state.unlock();
-    if (steer_state.child != child) return if (awaiting_steers) .turn_finished else .consumed;
-    steer_state.pending -|= 1;
-    if (!awaiting_steers or steer_state.pending > 0) return .consumed;
+    const session = sessionForChildLocked(child) orelse return if (awaiting_steers) .turn_finished else .consumed;
+    session.steer.pending -|= 1;
+    if (!awaiting_steers or session.steer.pending > 0) return .consumed;
     clearRegistrationLocked(child);
     return .turn_finished;
 }
@@ -638,26 +1032,24 @@ fn interceptFxResponse(
 fn finishTurnUnlessSteering(child: *platform_process.OwnedChild) bool {
     active_process_state.lock();
     defer active_process_state.unlock();
-    if (steer_state.child == child and steer_state.pending > 0) return false;
+    if (sessionForChildLocked(child)) |session| {
+        if (session.steer.pending > 0) return false;
+    }
     clearRegistrationLocked(child);
     return true;
-}
-
-fn clearRegistrationLocked(child: *platform_process.OwnedChild) void {
-    if (steer_state.child == child) steer_state = .{};
-    if (active_process_state.child == child) {
-        active_process_state.child = null;
-        active_process_state.stdin = null;
-        active_process_state.session_id = null;
-    }
 }
 
 fn initializeAdvertisesSteering(value: std.json.Value) bool {
     const result = acp.getObjectField(value, "result") orelse return false;
     const agent = acp.getObjectField(result, "agentCapabilities") orelse return false;
     const meta = acp.getObjectField(agent, "_meta") orelse return false;
-    const fx_meta = acp.getObjectField(meta, "fx") orelse return false;
-    return acp.getOptionalObjectBool(fx_meta, "steering") orelse false;
+    if (acp.getObjectField(meta, "fx")) |fx_meta| {
+        if (acp.getOptionalObjectBool(fx_meta, "steering")) |supported| return supported;
+    }
+    if (acp.getObjectField(meta, "sh.fx/promptDelivery")) |delivery| {
+        return acp.getObjectField(delivery, "steer") != null;
+    }
+    return false;
 }
 
 fn emitRejection(request: provider_types.SendPromptRequest, title: []const u8, value: std.json.Value) void {
@@ -689,7 +1081,10 @@ fn makeSteerPromptRequestAlloc(allocator: std.mem.Allocator, id: i64, session_id
 pub fn shutdownOwnedServer() void {
     active_process_state.lock();
     defer active_process_state.unlock();
-    if (active_process_state.child) |child| child.terminateTree();
+    for (&active_sessions) |*slot| {
+        if (slot.*) |session| session.child.terminateTree();
+        slot.* = null;
+    }
 }
 
 /// Maps provider-neutral ACP errors to FX error names so user-facing error
@@ -703,6 +1098,37 @@ fn mapAcpError(err: anyerror) anyerror {
         error.AcpAttachmentsUnsupported => error.FxAttachmentsUnsupported,
         else => err,
     };
+}
+
+/// Parses `fx status --json` into an AuthState without spawning `fx acp`.
+/// Returns null if the output does not match fx's status schema so callers
+/// fall back to ACP `initialize`.
+fn parseStatusAuthState(allocator: std.mem.Allocator, payload: []const u8) ?provider_types.AuthState {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, payload, .{}) catch return null;
+    defer parsed.deinit();
+    const kind = acp.getOptionalObjectString(parsed.value, "kind") orelse return null;
+    if (!std.mem.eql(u8, kind, "status")) return null;
+    const auth = acp.getOptionalObjectString(parsed.value, "auth") orelse return null;
+    const trimmed = std.mem.trim(u8, auth, " \t\r\n");
+    if (trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, "missing") or std.ascii.eqlIgnoreCase(trimmed, "none")) {
+        return .signed_out;
+    }
+    const expired = acp.getOptionalObjectBool(parsed.value, "auth_expired") orelse false;
+    const refreshable = acp.getOptionalObjectBool(parsed.value, "auth_refreshable") orelse false;
+    if (expired and !refreshable) return .signed_out;
+    return .signed_in;
+}
+
+/// Parses `fork_id` from `fx session fork --id <id> --json`.
+fn parseSessionForkIdAlloc(allocator: std.mem.Allocator, payload: []const u8) ?[]u8 {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, payload, .{}) catch return null;
+    defer parsed.deinit();
+    const kind = acp.getOptionalObjectString(parsed.value, "kind") orelse return null;
+    if (!std.mem.eql(u8, kind, "session_fork")) return null;
+    const fork_id = acp.getOptionalObjectString(parsed.value, "fork_id") orelse return null;
+    const trimmed = std.mem.trim(u8, fork_id, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    return allocator.dupe(u8, trimmed) catch null;
 }
 
 // Parses the `configOptions` model select from a session/new or session/load
@@ -806,14 +1232,15 @@ test "parseModelConfigOptionsAlloc reads fx configOptions model select" {
     try std.testing.expectError(error.AcpFailed, parseModelConfigOptionsAlloc(std.testing.allocator, missing.value));
 }
 
-test "parseSessionOptions maps fx effort tiers and the fast select" {
+test "parseSessionOptions maps fx effort tiers, auto reset, fast, and ultrafast selects" {
     const payload =
         \\{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-1","configOptions":[
         \\{"id":"model","type":"select","currentValue":"gpt-6.1-sol","options":[{"value":"gpt-6.1-sol","name":"gpt-6.1-sol"}]},
         \\{"id":"effort","category":"thought_level","type":"select","currentValue":"high","options":[
         \\{"value":"auto","name":"default"},{"value":"low","name":"low"},{"value":"high","name":"high"},
         \\{"value":"max","name":"max"},{"value":"ultra","name":"ultra"}]},
-        \\{"id":"fast","category":"model","type":"select","currentValue":"true","options":[{"value":"false","name":"off"},{"value":"true","name":"on"}]}
+        \\{"id":"fast","category":"model","type":"select","currentValue":"true","options":[{"value":"false","name":"off"},{"value":"true","name":"on"}]},
+        \\{"id":"ultrafast","category":"model","type":"select","currentValue":"false","options":[{"value":"false","name":"off"},{"value":"true","name":"on"}]}
         \\]}}
     ;
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, payload, .{});
@@ -824,9 +1251,12 @@ test "parseSessionOptions maps fx effort tiers and the fast select" {
     try std.testing.expect(options.efforts.contains(.max));
     try std.testing.expect(!options.efforts.contains(.medium));
     try std.testing.expectEqual(@as(usize, 3), options.efforts.count());
+    try std.testing.expect(options.has_auto_effort);
     try std.testing.expectEqual(@as(?provider_types.ReasoningEffort, .high), options.current_effort);
     try std.testing.expect(options.fast_available);
     try std.testing.expect(options.fast_on);
+    try std.testing.expect(options.ultrafast_available);
+    try std.testing.expect(!options.ultrafast_on);
 
     var model: provider_types.ModelInfo = .{
         .provider_id = try std.testing.allocator.dupe(u8, "fx"),
@@ -844,14 +1274,15 @@ test "parseSessionOptions maps fx effort tiers and the fast select" {
     try std.testing.expectEqualStrings("high", tiers[1]);
     try std.testing.expectEqualStrings("max", tiers[2]);
 
-    // A model without an effort select reports no reasoning control.
-    var bare = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
-        \\{"jsonrpc":"2.0","id":101,"result":{"configOptions":[{"id":"model","type":"select","currentValue":"m","options":[]}]}}
+    // A model with only ultrafast still exposes the speed toggle.
+    var uf_only = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
+        \\{"jsonrpc":"2.0","id":101,"result":{"configOptions":[{"id":"ultrafast","type":"select","currentValue":"true","options":[{"value":"false","name":"off"},{"value":"true","name":"on"}]}]}}
     , .{});
-    defer bare.deinit();
-    const bare_options = parseSessionOptions(bare.value);
-    try std.testing.expectEqual(@as(usize, 0), bare_options.efforts.count());
-    try std.testing.expect(!bare_options.fast_available);
+    defer uf_only.deinit();
+    const uf_options = parseSessionOptions(uf_only.value);
+    try std.testing.expect(!uf_options.fast_available);
+    try std.testing.expect(uf_options.ultrafast_available);
+    try std.testing.expect(uf_options.ultrafast_on);
 }
 
 test "steering prompts carry the fx steer flag and text only" {
@@ -867,6 +1298,11 @@ test "steering prompts carry the fx steer flag and text only" {
     , .{});
     defer init.deinit();
     try std.testing.expect(initializeAdvertisesSteering(init.value));
+    var sh_fx = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
+        \\{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"loadSession":true,"_meta":{"sh.fx/promptDelivery":{"steer":{},"queue":{}}}}}}
+    , .{});
+    defer sh_fx.deinit();
+    try std.testing.expect(initializeAdvertisesSteering(sh_fx.value));
     var old = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
         \\{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"loadSession":true}}}
     , .{});
@@ -874,42 +1310,108 @@ test "steering prompts carry the fx steer flag and text only" {
     try std.testing.expect(!initializeAdvertisesSteering(old.value));
 }
 
-test "fx-only replies stay away from the shared handler and steering holds the turn open" {
-    var child: platform_process.OwnedChild = undefined;
+test "fx-only replies stay away from the shared handler and concurrent sessions track steering independently" {
+    var child_a: platform_process.OwnedChild = undefined;
+    var child_b: platform_process.OwnedChild = undefined;
     const request: provider_types.SendPromptRequest = .{ .prompt = "hi" };
     var options: SessionOptions = .{};
     defer {
-        active_process_state.lock();
-        clearRegistrationLocked(&child);
-        active_process_state.unlock();
+        clearRegistration(&child_a);
+        clearRegistration(&child_b);
     }
 
     // initialize records steering support and still reaches the shared handler.
     try std.testing.expectEqual(Intercept.forward, try interceptFxResponse(std.testing.allocator,
         \\{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"_meta":{"fx":{"steering":true}}}}}
-    , request, &options, &child, false));
+    , request, &options, &child_a, false));
     try std.testing.expect(options.steering);
-    // A rejected setting is consumed, so it cannot fail the turn.
+    // Rejected settings and close replies are consumed so they cannot fail the turn.
     try std.testing.expectEqual(Intercept.consumed, try interceptFxResponse(std.testing.allocator,
         \\{"jsonrpc":"2.0","id":10,"error":{"code":-32602,"message":"Reasoning effort is not available for the active model"}}
-    , request, &options, &child, false));
+    , request, &options, &child_a, false));
+    try std.testing.expectEqual(Intercept.consumed, try interceptFxResponse(std.testing.allocator,
+        \\{"jsonrpc":"2.0","id":12,"error":{"code":-32602,"message":"Ultrafast mode is not available"}}
+    , request, &options, &child_a, false));
+    try std.testing.expectEqual(Intercept.consumed, try interceptFxResponse(std.testing.allocator,
+        \\{"jsonrpc":"2.0","id":15,"result":{}}
+    , request, &options, &child_a, false));
     // Notifications skip the pre-parse.
     try std.testing.expectEqual(Intercept.forward, try interceptFxResponse(std.testing.allocator,
         \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk"}}}
-    , request, &options, &child, false));
+    , request, &options, &child_a, false));
 
+    // Register two concurrent FX sessions; finishing session B leaves session A intact.
+    try std.testing.expect(registerSession(&child_a, null, "sess-a", true));
+    try std.testing.expect(registerSession(&child_b, null, "sess-b", true));
     active_process_state.lock();
-    steer_state = .{ .child = &child, .supported = true, .pending = 2 };
+    sessionForChildLocked(&child_a).?.steer.pending = 2;
+    sessionForChildLocked(&child_b).?.steer.pending = 1;
     active_process_state.unlock();
-    try std.testing.expect(!finishTurnUnlessSteering(&child));
-    // First steer reply while the prompt is still running: consumed.
+
+    try std.testing.expect(!finishTurnUnlessSteering(&child_a));
+    try std.testing.expect(!finishTurnUnlessSteering(&child_b));
+    try std.testing.expectEqual(Intercept.turn_finished, try interceptFxResponse(std.testing.allocator,
+        \\{"jsonrpc":"2.0","id":1000000,"result":{"stopReason":"end_turn"}}
+    , request, &options, &child_b, true));
+    // Session A still has 2 pending steers and remains registered.
+    try std.testing.expect(!finishTurnUnlessSteering(&child_a));
     try std.testing.expectEqual(Intercept.consumed, try interceptFxResponse(std.testing.allocator,
         \\{"jsonrpc":"2.0","id":1000000,"result":{"stopReason":"end_turn"}}
-    , request, &options, &child, false));
-    // Last steer reply after the prompt finished ends the turn.
+    , request, &options, &child_a, false));
     try std.testing.expectEqual(Intercept.turn_finished, try interceptFxResponse(std.testing.allocator,
         \\{"jsonrpc":"2.0","id":1000001,"result":{"stopReason":"end_turn"}}
-    , request, &options, &child, true));
-    try std.testing.expectEqual(@as(?*platform_process.OwnedChild, null), steer_state.child);
-    try std.testing.expect(finishTurnUnlessSteering(&child));
+    , request, &options, &child_a, true));
+    try std.testing.expect(finishTurnUnlessSteering(&child_a));
+}
+
+test "buildAcpArgvAlloc places --add-dir before acp and maps permission modes" {
+    const allocator = std.testing.allocator;
+    const roots = [_][]const u8{ "/work/main", "/work/extra", "/work/extra", "", "/work/docs" };
+    var argv = try buildAcpArgvAlloc(allocator, "/usr/local/bin/fx", .{
+        .model = "anthropic/claude-sonnet-5",
+        .permission_mode = permissionModeArg(.never),
+        .cwd = "/work/main",
+        .additional_directories = &roots,
+    });
+    defer argv.deinit(allocator);
+    try std.testing.expectEqualSlices([]const u8, &.{
+        "/usr/local/bin/fx",
+        "--add-dir",
+        "/work/extra",
+        "--add-dir",
+        "/work/docs",
+        "acp",
+        "--model",
+        "anthropic/claude-sonnet-5",
+        "--permission-mode",
+        "full-access",
+    }, argv.items);
+    try std.testing.expectEqualStrings("ask", permissionModeArg(.on_request).?);
+    try std.testing.expect(permissionModeArg(null) == null);
+}
+
+test "parseStatusAuthState and parseSessionForkIdAlloc decode fx CLI JSON" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectEqual(
+        @as(?provider_types.AuthState, .signed_in),
+        parseStatusAuthState(allocator, "{\"kind\":\"status\",\"auth\":\"fx login\",\"auth_refreshable\":true}"),
+    );
+    try std.testing.expectEqual(
+        @as(?provider_types.AuthState, .signed_out),
+        parseStatusAuthState(allocator, "{\"kind\":\"status\",\"auth\":\"missing\",\"auth_refreshable\":false}"),
+    );
+    try std.testing.expectEqual(
+        @as(?provider_types.AuthState, .signed_out),
+        parseStatusAuthState(allocator, "{\"kind\":\"status\",\"auth\":\"fx login\",\"auth_expired\":true,\"auth_refreshable\":false}"),
+    );
+    try std.testing.expectEqual(
+        @as(?provider_types.AuthState, .signed_in),
+        parseStatusAuthState(allocator, "{\"kind\":\"status\",\"auth\":\"fx login\",\"auth_expired\":true,\"auth_refreshable\":true}"),
+    );
+    try std.testing.expect(parseStatusAuthState(allocator, "not json") == null);
+
+    const forked = parseSessionForkIdAlloc(allocator, "{\"kind\":\"session_fork\",\"source_id\":\"s-1\",\"fork_id\":\"s-2\",\"workspace_root\":\"/w\",\"history_turns\":4,\"copied_agents\":1,\"files_complete\":true}").?;
+    defer allocator.free(forked);
+    try std.testing.expectEqualStrings("s-2", forked);
+    try std.testing.expect(parseSessionForkIdAlloc(allocator, "{\"kind\":\"other\"}") == null);
 }

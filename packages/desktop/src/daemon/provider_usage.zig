@@ -277,6 +277,12 @@ fn productionRead(arena: std.mem.Allocator, provider: Provider, now_ms: i64) any
             };
             return usage.antigravityUsage(arena, tier, now_ms);
         },
+        .fx => {
+            var client = try send_runner.connectProvider(client_allocator, .fx, "", false);
+            defer client.deinit();
+            const payloads = try client.fx.readUsagePayloadsAlloc(arena);
+            return usage.fxUsage(arena, payloads.usage_json, payloads.credits_json, now_ms);
+        },
         else => return usage.unsupported(provider),
     }
 }

@@ -375,8 +375,9 @@ fn prepareTuiHandoffTarget(self: anytype, preview: []const u8) !WorkspacePaneId 
         .opencode => .opencode,
         .claude => .claude,
         .cursor => .cursor,
-        // Pi and FX have no agent-TUI stack profile yet; the caller reports the error.
-        .pi, .fx, .custom_acp => return error.UnsupportedOperation,
+        .fx => .fx,
+        // Pi and custom ACP agents have no agent-TUI stack profile yet; the caller reports the error.
+        .pi, .custom_acp => return error.UnsupportedOperation,
         .grok => .grok,
         .muse => .muse,
         .antigravity => .antigravity,

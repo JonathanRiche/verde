@@ -2323,12 +2323,14 @@ fn agentCommandResponse(allocator: std.mem.Allocator, id_value: std.json.Value, 
             .opencode
         else if (std.mem.eql(u8, provider_name, "cursor"))
             .cursor
+        else if (std.mem.eql(u8, provider_name, "fx"))
+            .fx
         else if (std.mem.eql(u8, provider_name, "grok"))
             .grok
         else if (std.mem.eql(u8, provider_name, "antigravity"))
             .antigravity
         else
-            return try errorResponseAlloc(allocator, id_value, "unsupported_provider", "agent.open provider must be one of: codex, claude, opencode, cursor, grok, antigravity");
+            return try errorResponseAlloc(allocator, id_value, "unsupported_provider", "agent.open provider must be one of: codex, claude, opencode, cursor, fx, grok, antigravity");
         const changed = try state.openAgentTui(project_index, provider);
         if (!changed) {
             if (provider == .grok and !app_state.AppState.grokTuiInstalled()) {
@@ -2336,6 +2338,9 @@ fn agentCommandResponse(allocator: std.mem.Allocator, id_value: std.json.Value, 
             }
             if (provider == .antigravity and !app_state.AppState.antigravityTuiInstalled()) {
                 return try errorResponseAlloc(allocator, id_value, "provider_not_installed", "Antigravity CLI is not installed; see https://antigravity.google/docs/getting-started?tab=cli");
+            }
+            if (provider == .fx and !app_state.AppState.fxTuiInstalled()) {
+                return try errorResponseAlloc(allocator, id_value, "provider_not_installed", "FX CLI is not installed; install with `curl -fsSL https://fx.sh/setup.sh | bash`");
             }
             return try errorResponseAlloc(allocator, id_value, "not_found", "workspace not found");
         }

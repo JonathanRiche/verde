@@ -12480,7 +12480,7 @@ pub const AppState = struct {
             .opencode => .opencode,
             .amp => .amp,
             .antigravity => .antigravity,
-            .muse, .other => return,
+            .fx, .muse, .other => return,
         };
         setProviderHooks(self.allocator, self.storage.pref_path, provider) catch |err| {
             log.warn("could not install {s} lifecycle integration through daemon: {s}", .{ @tagName(provider), @errorName(err) });
@@ -12513,6 +12513,10 @@ pub const AppState = struct {
         return process_env.commandExists("agy");
     }
 
+    pub fn fxTuiInstalled() bool {
+        return process_env.commandExists("fx");
+    }
+
     pub fn openAntigravitySetupGuide(self: *AppState) void {
         utils.openUrlInDefaultBrowser(self.allocator, "https://antigravity.google/docs/getting-started?tab=cli") catch |err| {
             log.warn("failed to open Antigravity CLI setup guide: {s}", .{@errorName(err)});
@@ -12539,6 +12543,10 @@ pub const AppState = struct {
         }
         if (provider == .antigravity and !antigravityTuiInstalled()) {
             self.setSidebarNotice("Antigravity CLI is not installed. Run “Set Up Antigravity CLI” from the command palette.");
+            return false;
+        }
+        if (provider == .fx and !fxTuiInstalled()) {
+            self.setSidebarNotice("FX CLI is not installed. Install it with `curl -fsSL https://fx.sh/setup.sh | bash`.");
             return false;
         }
         const defaults = defaultAgentTui(provider) orelse return false;
@@ -12652,6 +12660,7 @@ pub const AppState = struct {
             .claude => .claude,
             .opencode => .opencode,
             .cursor => .cursor,
+            .fx => .fx,
             .grok => .grok,
             .amp => .amp,
             .muse => .muse,
