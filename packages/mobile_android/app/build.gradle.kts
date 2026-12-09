@@ -128,6 +128,8 @@ tasks.withType<Test>().configureEach {
         .withPathSensitivity(PathSensitivity.RELATIVE)
     systemProperty("java.library.path", coreDirectory.dir("zig-out/lib/jvm").asFile.absolutePath)
     systemProperty("verde.core.fixtures", coreDirectory.dir("src/fixtures").asFile.absolutePath)
+    systemProperty("robolectric.dependency.repo.url", "https://maven-central.storage-download.googleapis.com/maven2")
+    systemProperty("robolectric.dependency.repo.id", "google-maven-central")
 }
 
 dependencies {

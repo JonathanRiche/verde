@@ -52,7 +52,10 @@ jobs:
             .cache/zig-global
             ~/.gradle/caches
             ~/.gradle/wrapper
+            ~/.m2/repository
           key: android-zig-${{ env.ZIG_VERSION }}-${{ hashFiles('packages/client_core/build.zig', 'packages/client_core/build.zig.zon', 'packages/mobile_android/gradle/**', 'packages/mobile_android/**/*.gradle.kts') }}
+          restore-keys: |
+            android-zig-${{ env.ZIG_VERSION }}-
 
       - name: Test Android app
         working-directory: packages/mobile_android
