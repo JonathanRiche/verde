@@ -150,7 +150,7 @@ open until the installer finishes. You can also use the install command on the
 
 ## Source-build errors
 
-Source builds require Zig `0.16.0`; the UI toolkit is pure Zig, so no
+Source builds require Zig `0.17.1`; the UI toolkit is pure Zig, so no
 windowing or font libraries are needed. The default browser backend uses the host platform webview instead
 of bundled Chromium. Linux builds also require WPE WebKit development
 packages. The supported invocation from the repo root is:

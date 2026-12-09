@@ -4,7 +4,7 @@ This package contains Verde's standalone Zig desktop app. It runs on [`palette`]
 
 ## Prerequisites
 
-- Zig `0.16.0` through the repo-root [`mise.toml`](../../mise.toml)
+- Zig `0.17.1` through the repo-root [`mise.toml`](../../mise.toml)
 - Bun, Rust and libclang for the provider bridge and the vendored `fff` library; `mise run setup` installs or checks them
 - Linux: WPE WebKit 2.0 with the WPE Platform API (`wpe-webkit-2.0`, `wpe-platform-2.0`; Arch `wpewebkit`, Debian/Ubuntu `libwpewebkit-2.0-dev`); a Vulkan driver at runtime. The legacy fdo fallback is opt-in with `-Dbrowser-linux-fdo=true` and also needs `wpebackend-fdo-1.0`, EGL and GLESv2
 - Provider setup for the providers you want to use:
