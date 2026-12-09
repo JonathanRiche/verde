@@ -76,6 +76,9 @@ func citation(from url: URL) -> FileCitation? {
     return FileCitation(path: path, line: number("line"), end_line: number("end"))
 }
 
+/// Non-shadowing alias for views that also hold a `citation` property (e.g. `FileViewer`).
+func parseCitationURL(_ url: URL) -> FileCitation? { citation(from: url) }
+
 // MARK: - AST → blocks
 
 func markdownBlocks(_ nodes: [MarkdownNode]) -> [MdBlock] {

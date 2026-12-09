@@ -481,7 +481,7 @@ struct FileViewer: View {
             Button("OK", role: .cancel) {}
         } message: { problem in Text(problem.detail) }
         .environment(\.openURL, OpenURLAction { url in
-            if url.scheme == citationScheme, let cited = VerdeApp.citation(from: url) {
+            if url.scheme == citationScheme, let cited = parseCitationURL(url) {
                 switch resolveFileCitation(cited, originHostID: browse.hostID, originWorkspaceID: workspaceID, slices: deviceSlices(browse)) {
                 case .direct(let hostID, let ws, let label):
                     linkedFile = ViewerRequest(citation: cited, hostID: hostID, workspaceID: ws, hostLabel: label)
