@@ -262,6 +262,8 @@ class CoreHost private constructor(
      */
     private fun threadView(selector: String): JsonElement {
         val liveSelector = "thread_live:" + selector.removePrefix(THREAD)
+        var prefetchedLive: JsonElement? = null
+        var prefetchedData: LiveData? = null
         liveBases[selector]?.let { base ->
             val live = read(liveSelector)
             val data = liveData(live)
@@ -269,9 +271,20 @@ class CoreHost private constructor(
                 val view = JsonObject(data.view - "live_from" - "prefix_digest" + ("rows" to JsonArray(base.rows + data.rows)))
                 return JsonObject(live.jsonObject + ("data" to view))
             }
+            prefetchedLive = live
+            prefetchedData = data
+        }
+        // When `live_from == 0` (e.g. a Turn #1 running thread with no committed rows), the
+        // `thread_live:` answer already carries every row; skip the redundant full `thread:` read.
+        val liveHit = prefetchedLive
+        val liveMeta = prefetchedData
+        if (liveHit != null && liveMeta != null && liveMeta.from == 0) {
+            liveBases[selector] = LiveBase(emptyList(), 0, liveMeta.digest)
+            val view = JsonObject(liveMeta.view - "live_from" - "prefix_digest")
+            return JsonObject(liveHit.jsonObject + ("data" to view))
         }
         val full = read(selector)
-        val data = liveData(read(liveSelector))
+        val data = liveMeta ?: liveData(read(liveSelector))
         val rows = ((full as? JsonObject)?.get("data") as? JsonObject)?.get("rows") as? JsonArray
         if (data != null && rows != null && data.from <= rows.size) liveBases[selector] = LiveBase(rows.subList(0, data.from), data.from, data.digest)
         else liveBases.remove(selector)

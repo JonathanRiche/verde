@@ -69,10 +69,38 @@ private fun decodeComposer(value: JsonElement?): ChatComposerView? = value?.let 
  * core thread and conflated: a slow decode skips to the newest view rather than queueing. Live
  * reply text reaches the screen through here once per applied tail page.
  */
-internal fun threadViews(views: Flow<Map<String, JsonElement>>, threadSelector: String, composerSelector: String): Flow<Pair<ChatThreadView?, ChatComposerView?>> = flow {
+internal fun threadViews(
+    views: Flow<Map<String, JsonElement>>,
+    threadSelector: String,
+    composerSelector: String,
+    initialThreadRaw: JsonElement? = null,
+    initialThreadDecoded: ChatThreadView? = null,
+    initialComposerRaw: JsonElement? = null,
+    initialComposerDecoded: ChatComposerView? = null,
+): Flow<Pair<ChatThreadView?, ChatComposerView?>> = flow {
     val decoder = ThreadViewDecoder()
+    var seededThreadRaw = initialThreadRaw
+    var seededThreadDecoded = initialThreadDecoded
+    var seededComposerRaw = initialComposerRaw
+    var seededComposerDecoded = initialComposerDecoded
     views.map { it[threadSelector] to it[composerSelector] }.distinctUntilChanged()
-        .collect { (thread, composer) -> emit(decoder.decode(thread) to decodeComposer(composer)) }
+        .collect { (thread, composer) ->
+            val decodedThread = if (thread != null && thread === seededThreadRaw) {
+                seededThreadDecoded
+            } else {
+                seededThreadRaw = null
+                seededThreadDecoded = null
+                decoder.decode(thread)
+            }
+            val decodedComposer = if (composer != null && composer === seededComposerRaw) {
+                seededComposerDecoded
+            } else {
+                seededComposerRaw = null
+                seededComposerDecoded = null
+                decodeComposer(composer)
+            }
+            emit(decodedThread to decodedComposer)
+        }
 }.flowOn(Dispatchers.Default).conflate()
 
 /**
@@ -122,26 +150,47 @@ internal class TranscriptModel(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     val threadSelector = chatSelector("thread", workspaceId, threadId)
     val composerSelector = chatSelector("composer", workspaceId, threadId)
+    private var seededHostId: String? = null
+    private var seededThreadRaw: JsonElement? = null
+    private var seededComposerRaw: JsonElement? = null
     private val mutableState = MutableStateFlow(initialTranscriptState())
     val state = mutableState.asStateFlow()
     private val visible = MutableStateFlow(false)
 
-    private fun cachedViewsFor(hostId: String?): Pair<ChatThreadView?, ChatComposerView?> {
-        val views = hostId?.let(hosts::currentCoreOrNull)?.views?.value ?: return null to null
-        val thread = views[threadSelector]?.let { ThreadViewDecoder().decode(it) }
-        val composer = decodeComposer(views[composerSelector])
-        return thread to composer
+    private data class SeededViews(
+        val threadRaw: JsonElement?,
+        val thread: ChatThreadView?,
+        val composerRaw: JsonElement?,
+        val composer: ChatComposerView?,
+    )
+
+    private fun cachedViewsFor(hostId: String?): SeededViews {
+        val views = hostId?.let(hosts::currentCoreOrNull)?.views?.value
+            ?: return SeededViews(null, null, null, null)
+        val threadRaw = views[threadSelector]
+        val composerRaw = views[composerSelector]
+        // Reuse the initial synchronous decode when observe() immediately binds the same host
+        // with unchanged view references instead of decoding the full transcript twice on Main.
+        val current = if (hostId == seededHostId) mutableState.value else null
+        val thread = if (current != null && threadRaw != null && threadRaw === seededThreadRaw) current.thread
+            else threadRaw?.let { ThreadViewDecoder().decode(it) }
+        val composer = if (current != null && composerRaw != null && composerRaw === seededComposerRaw) current.composer
+            else decodeComposer(composerRaw)
+        return SeededViews(threadRaw, thread, composerRaw, composer)
     }
 
     private fun initialTranscriptState(): TranscriptState {
         val initialHost = targetHostId ?: browse.value.hostId
-        val (cachedThread, cachedComposer) = cachedViewsFor(initialHost)
+        val seeded = cachedViewsFor(initialHost)
+        seededHostId = initialHost
+        seededThreadRaw = seeded.threadRaw
+        seededComposerRaw = seeded.composerRaw
         return TranscriptState(
             workspaceId = workspaceId,
             threadId = threadId,
             browse = scopedBrowse(browse.value, initialHost?.let(hosts::currentCoreOrNull)?.hosts?.value?.data?.items?.firstOrNull()),
-            thread = cachedThread,
-            composer = cachedComposer,
+            thread = seeded.thread,
+            composer = seeded.composer,
         )
     }
 
@@ -186,12 +235,15 @@ internal class TranscriptModel(
 
     private suspend fun observe(id: String?) = coroutineScope {
         core = null; connected.value = null; focused = false; focusIntent = null; focusEpoch = -1; readyEpoch = 0; requestedCursor = null
-        val (seededThread, seededComposer) = cachedViewsFor(id)
+        val seeded = cachedViewsFor(id)
+        seededHostId = id
+        seededThreadRaw = seeded.threadRaw
+        seededComposerRaw = seeded.composerRaw
         mutableState.update {
             it.copy(
                 browse = scopedBrowse(browse.value, id?.let(hosts::currentCoreOrNull)?.hosts?.value?.data?.items?.firstOrNull()),
-                thread = seededThread,
-                composer = seededComposer,
+                thread = seeded.thread,
+                composer = seeded.composer,
                 focusError = null,
                 fatal = false,
             )
@@ -202,7 +254,15 @@ internal class TranscriptModel(
         core = host
         connected.value = host
         launch {
-            threadViews(host.views, threadSelector, composerSelector)
+            threadViews(
+                host.views,
+                threadSelector,
+                composerSelector,
+                initialThreadRaw = seeded.threadRaw,
+                initialThreadDecoded = seeded.thread,
+                initialComposerRaw = seeded.composerRaw,
+                initialComposerDecoded = seeded.composer,
+            )
                 .collect { (thread, composer) ->
                     mutableState.update { it.copy(thread=thread, composer=composer) }
                 }
@@ -217,16 +277,10 @@ internal class TranscriptModel(
         var lastReady = false
         var lastSyncReady = false
         var lastCatalogHasThread = false
-        val hasCatalogThread = host.views
-            .map { it["workspaces"] }
-            .distinctUntilChanged()
-            .map { raw ->
-                val wsView = raw?.let {
-                    try { CoreJson.decodeFromJsonElement<WorkspacesQuery>(it).data } catch (_: Exception) { null }
-                }
-                wsView?.items?.any { ws -> ws.workspace_id == workspaceId && ws.threads.any { it.thread_id == threadId } } == true
+        val hasCatalogThread = host.workspaces
+            .map { query ->
+                query?.data?.items?.any { ws -> ws.workspace_id == workspaceId && ws.threads.any { it.thread_id == threadId } } == true
             }
-            .flowOn(Dispatchers.Default)
             .distinctUntilChanged()
         combine(
             visible,

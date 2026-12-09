@@ -32,6 +32,13 @@ struct ThreadViewCache {
             live.data = view
             return ThreadSnapshot(query: live, bytes: liveBytes)
         }
+        // When `live_from == 0` (e.g. a Turn #1 running thread with no committed rows), the
+        // `thread_live:` answer already carries every row; skip the redundant full `thread:` read.
+        if let metadata, metadata.live_from == 0,
+           let live = try? decoder.decode(ThreadQuery.self, from: liveBytes), live.data != nil {
+            bases[selector] = Base(rows: [], from: 0, digest: metadata.prefix_digest)
+            return ThreadSnapshot(query: live, bytes: liveBytes)
+        }
         let bytes = try query(selector)
         let full = try decoder.decode(ThreadQuery.self, from: bytes)
         if let metadata, let rows = full.data?.rows, metadata.live_from >= 0, metadata.live_from <= rows.count {

@@ -2704,3 +2704,72 @@ test "benchmark opening running thread with 24 tool calls across tail pages" {
     });
     try expect(f.host.state.chat.threads[0].overlay.len >= 24);
 }
+
+test "tail coalesces consecutive deltas, drops transient thinks, trims settled tools in thread_live, and skips idle replay" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    try f.seedTurn();
+    const a = f.a();
+
+    const EventWire = struct { seq: u64, kind: []const u8, payload_json: []const u8 };
+    var evs: std.ArrayList(EventWire) = .empty;
+    var seq: u64 = 1;
+    // 6 settled execute tools + 40 transient contentless thinks + 20 metadata pings + 1 in_progress tool.
+    for (0..7) |i| {
+        const call_id = try std.fmt.allocPrint(a, "c-{d}", .{i});
+        const payload = try h.encode(a, .{
+            .call_id = call_id,
+            .title = try std.fmt.allocPrint(a, "Step {d}", .{i}),
+            .kind = "execute",
+            .status = if (i < 6) "completed" else "in_progress",
+            .output = "settled output payload",
+        });
+        try evs.append(a, .{ .seq = seq, .kind = "tool_call", .payload_json = payload });
+        seq += 1;
+        for (0..6) |_| {
+            try evs.append(a, .{ .seq = seq, .kind = "tool_call", .payload_json = "{\"call_id\":\"t\",\"kind\":\"think\",\"status\":\"in_progress\"}" });
+            seq += 1;
+        }
+        try evs.append(a, .{ .seq = seq, .kind = "thread_title", .payload_json = "{\"title\":\"Running\"}" });
+        seq += 1;
+    }
+    // 50 consecutive assistant_delta tokens in one page.
+    for (0..50) |_| {
+        try evs.append(a, .{ .seq = seq, .kind = "assistant_delta", .payload_json = "{\"text\":\"tok \"}" });
+        seq += 1;
+    }
+    try f.tail(.{ .status = "running", .user_message_id = "u-c", .user_prompt = "Run Lightning bench", .events = evs.items, .has_more_events = false });
+
+    // Only the 7 real tool_calls + 1 coalesced assistant_delta should remain in t.events (not 106).
+    const t = f.host.state.chat.threads[0];
+    try expect(t.events.len == 8);
+    try expect(t.after_seq == seq - 1);
+
+    // A second page with more assistant_delta tokens coalesces into the same trailing delta entry.
+    try f.tick(100);
+    try f.tail(.{ .status = "running", .events = .{
+        .{ .seq = seq, .kind = "assistant_delta", .payload_json = "{\"text\":\"more \"}" },
+        .{ .seq = seq + 1, .kind = "assistant_delta", .payload_json = "{\"text\":\"done\"}" },
+    }, .has_more_events = false });
+    try expect(f.host.state.chat.threads[0].events.len == 8);
+
+    // An idle long-poll response (0 new events, same status) preserves overlay cleanly.
+    try f.tick(160);
+    try f.tail(.{ .status = "running", .events = .{}, .has_more_events = false });
+    try expect(f.host.state.chat.threads[0].overlay.len == 9); // user + 7 tools + 1 assistant
+
+    // `thread_live:` trims the 6 settled tools into the hashed prefix, leaving only the in_progress
+    // tool + streaming assistant row (2 rows), and `mergeLive` reconstructs `thread:` byte-for-byte.
+    const base = try f.query("thread");
+    const base_live = try f.query("thread_live");
+    try expect(p.rows(p.get(p.get(base_live, "data"), "rows")).len == 2);
+    const merged = (try mergeLive(&f, base, base_live, base_live)).?;
+    try eql(try h.encode(a, base), try h.encode(a, merged));
+
+    // Verify all 50 + 2 assistant deltas arrived intact in the final assistant row.
+    const rows = p.rows(p.get(p.get(base, "data"), "rows"));
+    const last_body = p.s(rows[rows.len - 1], "body");
+    try expect(std.mem.count(u8, last_body, "tok ") == 50);
+    try expect(std.mem.endsWith(u8, last_body, "more done"));
+}

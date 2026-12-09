@@ -186,6 +186,83 @@ class RunningThreadOpenBenchmarkTest {
         assertEquals("Warm cross-host reopen must not race a background catalog refresh before cached history renders", 0, warmRetryDuringFirstHistory)
     }
 
+    @Test fun benchmarkLightningLargeStreamingThreadVsMirageCrossHostWarmReopen() {
+        launch()
+        val lightning = cores["lightning"]!!
+        val mirage = cores["mirage"]!!
+
+        // Start on Mirage running thread so we first test cold cross-host open into Lightning's
+        // large running streaming thread (40-msg / ~258 KB tail with 32 collapsed tool calls +
+        // 24 live streaming tool calls + 243-thread Lightning catalog).
+        compose.onNode(listRow("mirage", MIRAGE_WS, MIRAGE_THREAD), useUnmergedTree = true).performClick()
+        await { hasTextVisible("Earlier SLS territory brief") && hasDescVisible("24 tool calls") }
+        compose.waitForIdle()
+
+        // --- 1) Cold cross-host open: Mirage running -> Lightning large running streaming thread ---
+        val lRetryBeforeCold = lightning.retryConnectionCount.get()
+        val lLoadOlderBeforeCold = lightning.loadOlderCount.get()
+        val tLightningCold = System.nanoTime()
+        compose.onNode(listRow("lightning", "ws_lightning", LIGHTNING_RUNNING_THREAD), useUnmergedTree = true).performClick()
+        var lightningColdHistoryMs = -1L
+        var lightningColdRetryDuringHistory = -1
+        await {
+            if (lightningColdHistoryMs < 0 && hasTextVisible("Checkpoint summary 7")) {
+                lightningColdHistoryMs = (System.nanoTime() - tLightningCold) / 1_000_000
+                lightningColdRetryDuringHistory = lightning.retryConnectionCount.get() - lRetryBeforeCold
+            }
+            hasTextVisible("Lightning live streaming progress")
+        }
+        val lightningColdLiveMs = (System.nanoTime() - tLightningCold) / 1_000_000
+        Thread.sleep(100)
+        shadowOf(Looper.getMainLooper()).idle()
+        compose.waitForIdle()
+        val lightningColdLoadOlder = lightning.loadOlderCount.get() - lLoadOlderBeforeCold
+
+        // --- 2) Cross-host warm reopen: Lightning running -> Mirage running (warm) -> Lightning running (warm) ---
+        val tMirageWarm = System.nanoTime()
+        var mirageWarmLoading = false
+        compose.onNode(listRow("mirage", MIRAGE_WS, MIRAGE_THREAD), useUnmergedTree = true).performClick()
+        await {
+            if (hasTextVisible("Loading conversation")) mirageWarmLoading = true
+            hasTextVisible("Earlier SLS territory brief") && hasDescVisible("24 tool calls")
+        }
+        val mirageWarmMs = (System.nanoTime() - tMirageWarm) / 1_000_000
+        compose.waitForIdle()
+
+        val lPageBeforeWarm = lightning.pageFetchCount.get()
+        val lRetryBeforeWarm = lightning.retryConnectionCount.get()
+        val tLightningWarm = System.nanoTime()
+        var lightningWarmLoading = false
+        var lightningWarmFirstMs = -1L
+        var lightningWarmRetryDuringFirst = -1
+        compose.onNode(listRow("lightning", "ws_lightning", LIGHTNING_RUNNING_THREAD), useUnmergedTree = true).performClick()
+        await {
+            if (hasTextVisible("Loading conversation")) lightningWarmLoading = true
+            if (lightningWarmFirstMs < 0 && hasTextVisible("Lightning live streaming progress")) {
+                lightningWarmFirstMs = (System.nanoTime() - tLightningWarm) / 1_000_000
+                lightningWarmRetryDuringFirst = lightning.retryConnectionCount.get() - lRetryBeforeWarm
+            }
+            lightningWarmFirstMs >= 0 && lightning.pageFetchCount.get() > lPageBeforeWarm
+        }
+        val lightningWarmRefreshMs = (System.nanoTime() - tLightningWarm) / 1_000_000
+        compose.waitForIdle()
+
+        println(
+            "LIGHTNING_VS_MIRAGE_BENCHMARK " +
+                "lightningColdHistoryMs=$lightningColdHistoryMs lightningColdLiveMs=$lightningColdLiveMs " +
+                "lightningColdLoadOlder=$lightningColdLoadOlder lightningColdRetryDuringHistory=$lightningColdRetryDuringHistory " +
+                "mirageWarmMs=$mirageWarmMs mirageWarmLoading=$mirageWarmLoading " +
+                "lightningWarmFirstMs=$lightningWarmFirstMs lightningWarmRefreshMs=$lightningWarmRefreshMs " +
+                "lightningWarmLoading=$lightningWarmLoading lightningWarmRetryDuringFirst=$lightningWarmRetryDuringFirst"
+        )
+
+        assertEquals("Lightning 32-collapsed-tool tail must not fire unsolicited loadOlder on open", 0, lightningColdLoadOlder)
+        assertEquals("Lightning returning refresh must yield until initial history loads", 0, lightningColdRetryDuringHistory)
+        assertFalse("Warm reopen to Mirage running thread must not flash loading spinner", mirageWarmLoading)
+        assertFalse("Warm reopen to Lightning large running thread must not flash loading spinner", lightningWarmLoading)
+        assertEquals("Warm reopen to Lightning must not race returningRefresh before cached history renders", 0, lightningWarmRetryDuringFirst)
+    }
+
     private class BenchSignals : AppSignals {
         override val foreground = MutableStateFlow(true)
         override val network = MutableStateFlow(NetworkState(true, "wifi"))
@@ -284,9 +361,11 @@ class RunningThreadOpenBenchmarkTest {
                             operations[e.intent_id] = Operation(e.intent_id, "succeeded", null)
                             listOf(EffectStateChanged("s-${nextRev()}", "1", rev.toString(), listOf(threadSel, compSel, "operations")))
                         }
-                        // 2) For running Mirage threads, chain 3 chat.turn.tail pages (8 tools/page = 24 tools total).
-                        // First tail page takes 2x RTT to mirror a large 1 MiB event batch over WAN.
-                        if (saved.id == "mirage" && (th == MIRAGE_THREAD || th == TURN1_THREAD) && (tailPagesLoaded[th] ?: 0) < 3) {
+                        // 2) For running threads on either host (Mirage or Lightning), chain 3 chat.turn.tail pages
+                        // (8 tools/page = 24 tools total) with a 2x RTT first page mirroring a ~1 MiB event batch.
+                        val isRunningThread = (saved.id == "mirage" && (th == MIRAGE_THREAD || th == TURN1_THREAD)) ||
+                            (saved.id == "lightning" && th == LIGHTNING_RUNNING_THREAD)
+                        if (isRunningThread && (tailPagesLoaded[th] ?: 0) < 3) {
                             fun scheduleTail(pageNum: Int): EffectSetTimer = timer(if (pageNum == 1) rttMs * 2 else rttMs, "tail:$th:$pageNum") {
                                 tailFetchCount.incrementAndGet()
                                 tailPagesLoaded[th] = pageNum
@@ -318,8 +397,11 @@ class RunningThreadOpenBenchmarkTest {
                         open = true,
                         panes = emptyList(),
                         threads = listOf(
+                            ThreadSummary("ws_lightning", LIGHTNING_RUNNING_THREAD, LIGHTNING_RUNNING_TITLE, "antigravity", "gemini-2.5-pro", "/home/volt/verde", true, false, NOW - 500, "running", "Today"),
                             ThreadSummary("ws_lightning", LIGHTNING_THREAD, LIGHTNING_TITLE, "codex", "gpt-5", "/home/volt/verde", true, false, NOW - 5_000, "idle", "Today"),
-                        ),
+                        ) + (1..241).map { idx ->
+                            ThreadSummary("ws_lightning", "th_l_hist_$idx", "Lightning archived task $idx", "codex", "gpt-5", "/home/volt/verde", true, false, NOW - (idx + 10) * 60_000L, "idle", "Older")
+                        },
                     ),
                 )
             } else {
@@ -369,12 +451,32 @@ class RunningThreadOpenBenchmarkTest {
         private fun threadViewFor(ws: String, th: String): ThreadQuery {
             val base = CoreJson.decodeFromString<ThreadQuery>(BASE_THREAD)
             val data = base.data!!
-            val isMirageRunning = saved.id == "mirage" && (th == MIRAGE_THREAD || th == TURN1_THREAD)
+            val isRunning = (saved.id == "mirage" && (th == MIRAGE_THREAD || th == TURN1_THREAD)) ||
+                (saved.id == "lightning" && th == LIGHTNING_RUNNING_THREAD)
             val rows = mutableListOf<ChatRow>()
             if (historyLoaded[th] == true) {
                 if (th == LIGHTNING_THREAD) {
                     rows += ChatRow(id = "l-1", kind = "message", role = "user", author = "You", body = "Check Lightning status", delivery = "sent", message_id = "m-l1")
                     rows += ChatRow(id = "l-2", kind = "message", role = "assistant", author = "Codex", body = "Lightning baseline reply", delivery = "sent", message_id = "m-l2")
+                } else if (th == LIGHTNING_RUNNING_THREAD) {
+                    // Mirror our real Lightning thread 252 last-40 page: 32 tool calls + 7 assistant + 1 user (~258 KB).
+                    rows += ChatRow(id = "lr-u1", kind = "message", role = "user", author = "You", body = "Lightning 258KB tail anchor", delivery = "committed", message_id = "m-lr-u1")
+                    val filler = "Diagnostic output line for Lightning thread 252 verification.\n".repeat(115) // ~6.9 KB
+                    for (idx in 1..32) {
+                        rows += ChatRow(
+                            id = "lr-hist-tool-$idx",
+                            kind = "tool",
+                            role = "system",
+                            author = "Run command",
+                            body = "Tool:\nrun_command\n\nOutput:\n$filler",
+                            delivery = "committed",
+                            message_id = "m-lr-t$idx",
+                            tool = ChatTool("hist-call-$idx", "execute", "completed", title = "Inspect step $idx", output = filler),
+                        )
+                    }
+                    for (idx in 1..7) {
+                        rows += ChatRow(id = "lr-a$idx", kind = "message", role = "assistant", author = "Antigravity", body = "Checkpoint summary $idx: verified latency and transport behavior.", delivery = "committed", message_id = "m-lr-a$idx")
+                    }
                 } else if (th == MIRAGE_THREAD) {
                     rows += ChatRow(id = "m-h1", kind = "message", role = "user", author = "You", body = "Earlier SLS territory brief", delivery = "sent", message_id = "m-h1")
                     rows += ChatRow(id = "m-h2", kind = "message", role = "assistant", author = "Claude", body = "Ready to package Fall 2026 BI PDFs.", delivery = "sent", message_id = "m-h2")
@@ -382,23 +484,38 @@ class RunningThreadOpenBenchmarkTest {
                 // TURN1_THREAD intentionally has 0 committed history rows in chat.message.list!
             }
             val loadedTailPages = tailPagesLoaded[th] ?: 0
-            if (isMirageRunning && loadedTailPages > 0) {
+            if (isRunning && loadedTailPages > 0) {
                 rows += ChatRow(
                     id = "$th-user",
                     kind = "message",
                     role = "user",
                     author = "You",
-                    body = if (th == TURN1_THREAD) "Package Turn 1 territory PDFs" else MIRAGE_TITLE,
+                    body = when (th) {
+                        TURN1_THREAD -> "Package Turn 1 territory PDFs"
+                        LIGHTNING_RUNNING_THREAD -> LIGHTNING_RUNNING_TITLE
+                        else -> MIRAGE_TITLE
+                    },
                     delivery = "streaming",
                 )
                 rows += buildToolRows(th, loadedTailPages * 8)
+                if (th == LIGHTNING_RUNNING_THREAD && loadedTailPages >= 3) {
+                    rows += ChatRow(
+                        id = "$th-assistant-live",
+                        kind = "message",
+                        role = "assistant",
+                        author = "Antigravity",
+                        body = "Lightning live streaming progress after 24 tool calls.",
+                        delivery = "streaming",
+                    )
+                }
             }
             val title = when (th) {
                 LIGHTNING_THREAD -> LIGHTNING_TITLE
+                LIGHTNING_RUNNING_THREAD -> LIGHTNING_RUNNING_TITLE
                 MIRAGE_THREAD -> MIRAGE_TITLE
                 else -> TURN1_TITLE
             }
-            val hasOlder = th == MIRAGE_THREAD && historyLoaded[th] == true
+            val hasOlder = (th == MIRAGE_THREAD || th == LIGHTNING_RUNNING_THREAD) && historyLoaded[th] == true
             return base.copy(
                 revision = rev.toString(),
                 data = data.copy(
@@ -406,8 +523,8 @@ class RunningThreadOpenBenchmarkTest {
                         workspace_id = ws,
                         thread_id = th,
                         title = title,
-                        status = if (isMirageRunning) "running" else "idle",
-                        provider = if (saved.id == "mirage") "claude" else "codex",
+                        status = if (isRunning) "running" else "idle",
+                        provider = if (saved.id == "mirage") "claude" else if (th == LIGHTNING_RUNNING_THREAD) "antigravity" else "codex",
                     ),
                     rows = rows,
                     page = data.page.copy(
@@ -415,7 +532,7 @@ class RunningThreadOpenBenchmarkTest {
                         cursor = if (hasOlder) "cur-older-1" else null,
                         loading = loadingPage[th] == true,
                     ),
-                    turn = if (isMirageRunning) ChatTurn(turn_id = "turn-$th", status = "running", after_seq = "0", stop_pending = false, started_at_ms = NOW - 30_000L, elapsed_ms = 30_000L) else null,
+                    turn = if (isRunning) ChatTurn(turn_id = "turn-$th", status = "running", after_seq = "0", stop_pending = false, started_at_ms = NOW - 30_000L, elapsed_ms = 30_000L) else null,
                     approval = null,
                     error = null,
                 ),
@@ -434,6 +551,8 @@ class RunningThreadOpenBenchmarkTest {
                         items = emptyList(),
                         count = 0,
                         loading = false,
+                        running = listOf(AttentionChat("ws_lightning", LIGHTNING_RUNNING_THREAD, LIGHTNING_RUNNING_TITLE, "", AttentionChatState.running, "running", NOW - 500)),
+                        running_count = 1,
                         recent = listOf(AttentionChat("ws_lightning", LIGHTNING_THREAD, LIGHTNING_TITLE, "", AttentionChatState.idle, "idle", NOW - 5_000)),
                     ) else AttentionView(
                         items = emptyList(),
@@ -473,6 +592,8 @@ class RunningThreadOpenBenchmarkTest {
         private const val NOW = 1_796_777_160_000L
         private const val LIGHTNING_THREAD = "th_lightning_1"
         private const val LIGHTNING_TITLE = "Lightning verification thread"
+        private const val LIGHTNING_RUNNING_THREAD = "th_lightning_streaming"
+        private const val LIGHTNING_RUNNING_TITLE = "Fix slow companion switching and delayed first replies"
         private const val MIRAGE_WS = "ws_sls"
         private const val MIRAGE_THREAD = "th_mirage_bi_pdfs"
         private const val MIRAGE_TITLE = "Package Mirage Fall 2026 BI PDFs by territory (visible pages only)"

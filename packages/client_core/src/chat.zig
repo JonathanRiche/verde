@@ -1485,10 +1485,14 @@ fn receiveTail(tx: *h.Transaction, i: usize, result: V) E!void {
         if (!t.loading) try page(tx, i, false, "");
         return;
     };
+    const prev_status = t.turn.?.status;
     const incoming_events = p.rows(p.get(result, "events"));
     var events_list: std.ArrayList(apply.ChatEvent) = .empty;
-    try events_list.ensureTotalCapacity(tx.allocator(), t.events.len + incoming_events.len);
+    try events_list.ensureTotalCapacity(tx.allocator(), t.events.len + incoming_events.len + 1);
     events_list.appendSliceAssumeCapacity(t.events);
+    var events_mutated = false;
+    var pending_delta: std.ArrayList(u8) = .empty;
+    var has_pending_delta = false;
     for (incoming_events) |event| {
         const seq = p.uint(p.get(event, "seq")) orelse {
             t.@"error" = err("invalid_tail_sequence");
@@ -1529,59 +1533,107 @@ fn receiveTail(tx: *h.Transaction, i: usize, result: V) E!void {
             operation(tx, t.followup_intent, "succeeded", null);
             try persist(tx, i);
         };
+        // Metadata-only events and contentless transient think ticks produce no rows in
+        // `transcript_apply.apply`; dropping them after validation avoids cloning and re-parsing
+        // hundreds of no-op JSON entries on every live streaming poll.
+        if (isNoopTailEvent(kind) or (eq(kind, "tool_call") and isTransientThinkEvent(decoded))) {
+            t.after_seq = seq;
+            continue;
+        }
+        // Coalesce consecutive `assistant_delta` chunks into one event so long streaming turns
+        // stay O(bursts) instead of O(tokens) across `state_clone` and `transcript_apply`.
+        if (eq(kind, "assistant_delta")) {
+            if (p.get(decoded, "text") == .string) {
+                const chunk = decoded.object.get("text").?.string;
+                if (chunk.len > 0) {
+                    if (!has_pending_delta and events_list.items.len > 0 and eq(events_list.items[events_list.items.len - 1].kind, "assistant_delta")) {
+                        const prev = events_list.pop().?;
+                        if (h.parse(tx.allocator(), prev.payload_json)) |prev_decoded| {
+                            if (p.get(prev_decoded, "text") == .string) {
+                                try pending_delta.appendSlice(tx.allocator(), prev_decoded.object.get("text").?.string);
+                            }
+                        } else |e| if (e == error.OutOfMemory) return e;
+                    }
+                    try pending_delta.appendSlice(tx.allocator(), chunk);
+                    has_pending_delta = true;
+                    events_mutated = true;
+                }
+            }
+            t.after_seq = seq;
+            continue;
+        }
+        if (has_pending_delta) {
+            events_list.appendAssumeCapacity(.{ .kind = "assistant_delta", .payload_json = try h.encode(tx.allocator(), .{ .text = pending_delta.items }) });
+            pending_delta.clearRetainingCapacity();
+            has_pending_delta = false;
+        }
         // Keep unknown provider events readable rather than silently dropping them.
-        const known = eq(kind, "assistant_delta") or eq(kind, "message") or eq(kind, "steer") or eq(kind, "tool_call") or eq(kind, "diff") or eq(kind, "completed") or eq(kind, "failed") or eq(kind, "aborted") or eq(kind, "thread_id") or eq(kind, "turn_id") or eq(kind, "approval") or eq(kind, "thread_title");
+        const known = eq(kind, "message") or eq(kind, "steer") or eq(kind, "tool_call") or eq(kind, "diff");
         events_list.appendAssumeCapacity(.{ .kind = if (known) kind else "message", .payload_json = if (known) payload else try h.encode(tx.allocator(), .{ .title = kind, .body = if (p.s(decoded, "text").len > 0) p.s(decoded, "text") else payload }) });
+        events_mutated = true;
         t.after_seq = seq;
+    }
+    if (has_pending_delta) {
+        events_list.appendAssumeCapacity(.{ .kind = "assistant_delta", .payload_json = try h.encode(tx.allocator(), .{ .text = pending_delta.items }) });
     }
     t.events = events_list.items;
     t.retry_count = 0;
     // New events or a status change are activity the host may not stamp on the thread.
-    if (t.after_seq != applied_from or !eq(t.turn.?.status, status)) t.activity_ms = tx.state.wall_time_ms;
+    if (t.after_seq != applied_from or !eq(prev_status, status)) t.activity_ms = tx.state.wall_time_ms;
     t.turn.?.status = status;
     t.turn.?.after_seq = try decimal(tx.allocator(), t.after_seq);
     t.turn.?.started_at_ms = p.num(p.get(result, "started_at_ms"));
     if (p.get(result, "provider_thread_id") == .string) t.metadata.provider_thread_id = p.s(result, "provider_thread_id");
     approvalFromTurn(t, result);
-    var overlay_list: std.ArrayList(m.Row) = .empty;
-    for (t.overlay) |r| if (eq(r.role, "user")) {
-        try overlay_list.append(tx.allocator(), r);
-    };
     const user_sender = senderOf(p.get(result, "user_sender"));
     const user_reply_to = replyToOf(p.get(result, "user_reply_to"));
-    if (overlay_list.items.len == 0 and p.get(result, "user_prompt") == .string) {
-        try overlay_list.append(tx.allocator(), .{ .id = p.s(result, "user_message_id"), .role = "user", .body = p.s(result, "user_prompt"), .delivery = "streaming", .sender = user_sender, .reply_to = user_reply_to });
-    } else if (user_sender != null or user_reply_to != null) for (overlay_list.items) |*r| if (eq(r.id, p.s(result, "user_message_id"))) {
-        if (user_sender != null) r.sender = user_sender;
-        // The host's copy confirms the optimistic row's quote.
-        if (user_reply_to != null) r.reply_to = user_reply_to;
+    var has_user_row = false;
+    for (t.overlay) |r| if (eq(r.role, "user")) {
+        has_user_row = true;
+        break;
     };
-    const output = apply.apply(tx.allocator(), t.events, .{ .streaming = !terminal(status), .status = if (eq(status, "failed")) .failed else if (eq(status, "aborted") or eq(status, "interrupted")) .aborted else .completed, .provider = t.saved.selection.provider orelse t.metadata.provider, .reply_text = p.s(result, "result_reply_text"), .failure_message = if (p.get(result, "error_message") == .string) p.s(result, "error_message") else null }) catch |e| return h.mapError(e);
-    // Steer (and message) events carry their sender; the applied rows keep the event's message_id.
-    var senders: std.ArrayList(SentBy) = .empty;
-    // Steer events also carry the passage they reply to.
-    var replies: std.ArrayList(RepliedBy) = .empty;
-    for (t.events) |event| if (eq(event.kind, "steer") or eq(event.kind, "message")) {
-        const decoded = h.parse(tx.allocator(), event.payload_json) catch continue;
-        const message_id = p.s(decoded, "message_id");
-        if (message_id.len == 0) continue;
-        if (replyToOf(p.get(decoded, "reply_to"))) |reply_to| try replies.append(tx.allocator(), .{ .message_id = message_id, .reply_to = reply_to });
-        const sender = senderOf(p.get(decoded, "sender")) orelse continue;
-        try senders.append(tx.allocator(), .{ .message_id = message_id, .sender = sender });
-    };
-    try overlay_list.ensureUnusedCapacity(tx.allocator(), output.len);
-    for (output, 0..) |message, index| {
-        const id = try std.fmt.allocPrint(tx.allocator(), "turn:{s}:msg:{d}", .{ t.turn.?.turn_id, index + 1 });
-        var row = try messageRow(tx.allocator(), message, id, "streaming");
-        for (senders.items) |s| if (eq(s.message_id, message.message_id)) {
-            row.sender = s.sender;
+    const needs_replay = events_mutated or !eq(prev_status, status) or terminal(status) or t.overlay.len == 0 or
+        (!has_user_row and p.get(result, "user_prompt") == .string) or user_sender != null or user_reply_to != null or
+        p.s(result, "result_reply_text").len > 0 or p.get(result, "error_message") == .string;
+    if (needs_replay) {
+        var overlay_list: std.ArrayList(m.Row) = .empty;
+        for (t.overlay) |r| if (eq(r.role, "user")) {
+            try overlay_list.append(tx.allocator(), r);
         };
-        for (replies.items) |r| if (eq(r.message_id, message.message_id)) {
-            row.reply_to = r.reply_to;
+        if (overlay_list.items.len == 0 and p.get(result, "user_prompt") == .string) {
+            try overlay_list.append(tx.allocator(), .{ .id = p.s(result, "user_message_id"), .role = "user", .body = p.s(result, "user_prompt"), .delivery = "streaming", .sender = user_sender, .reply_to = user_reply_to });
+        } else if (user_sender != null or user_reply_to != null) for (overlay_list.items) |*r| if (eq(r.id, p.s(result, "user_message_id"))) {
+            if (user_sender != null) r.sender = user_sender;
+            // The host's copy confirms the optimistic row's quote.
+            if (user_reply_to != null) r.reply_to = user_reply_to;
         };
-        overlay_list.appendAssumeCapacity(row);
+        const output = apply.apply(tx.allocator(), t.events, .{ .streaming = !terminal(status), .status = if (eq(status, "failed")) .failed else if (eq(status, "aborted") or eq(status, "interrupted")) .aborted else .completed, .provider = t.saved.selection.provider orelse t.metadata.provider, .reply_text = p.s(result, "result_reply_text"), .failure_message = if (p.get(result, "error_message") == .string) p.s(result, "error_message") else null }) catch |e| return h.mapError(e);
+        // Steer (and message) events carry their sender; the applied rows keep the event's message_id.
+        var senders: std.ArrayList(SentBy) = .empty;
+        // Steer events also carry the passage they reply to.
+        var replies: std.ArrayList(RepliedBy) = .empty;
+        for (t.events) |event| if (eq(event.kind, "steer") or eq(event.kind, "message")) {
+            const decoded = h.parse(tx.allocator(), event.payload_json) catch continue;
+            const message_id = p.s(decoded, "message_id");
+            if (message_id.len == 0) continue;
+            if (replyToOf(p.get(decoded, "reply_to"))) |reply_to| try replies.append(tx.allocator(), .{ .message_id = message_id, .reply_to = reply_to });
+            const sender = senderOf(p.get(decoded, "sender")) orelse continue;
+            try senders.append(tx.allocator(), .{ .message_id = message_id, .sender = sender });
+        };
+        try overlay_list.ensureUnusedCapacity(tx.allocator(), output.len);
+        for (output, 0..) |message, index| {
+            const id = try std.fmt.allocPrint(tx.allocator(), "turn:{s}:msg:{d}", .{ t.turn.?.turn_id, index + 1 });
+            var row = try messageRow(tx.allocator(), message, id, "streaming");
+            for (senders.items) |s| if (eq(s.message_id, message.message_id)) {
+                row.sender = s.sender;
+            };
+            for (replies.items) |r| if (eq(r.message_id, message.message_id)) {
+                row.reply_to = r.reply_to;
+            };
+            overlay_list.appendAssumeCapacity(row);
+        }
+        t.overlay = overlay_list.items;
     }
-    t.overlay = overlay_list.items;
     t.@"error" = null;
     if (t.saved.followup) |*f| if (eq(f.next_turn_id, t.turn.?.turn_id)) {
         f.delivery = "accepted";
@@ -2226,16 +2278,37 @@ fn hashRows(hasher: *std.hash.Wyhash, item: anytype) void {
         else => @compileError("unsupported row field: " ++ @typeName(T)),
     }
 }
+fn isNoopTailEvent(kind: []const u8) bool {
+    return eq(kind, "completed") or eq(kind, "failed") or eq(kind, "aborted") or
+        eq(kind, "thread_id") or eq(kind, "turn_id") or eq(kind, "approval") or eq(kind, "thread_title");
+}
+/// Matches `transcript_apply.ToolUpdate.isTransientThink`: contentless in-progress think ticks
+/// produce no transcript rows, so retaining them in `t.events` only bloats clones and replays.
+fn isTransientThinkEvent(decoded: V) bool {
+    if (decoded != .object) return false;
+    if (!eq(p.s(decoded, "kind"), "think")) return false;
+    const status = p.s(decoded, "status");
+    if (!eq(status, "pending") and !eq(status, "in_progress")) return false;
+    inline for (.{ "input", "output", "error_text", "locations", "raw", "transcript" }) |field| {
+        if (std.mem.trim(u8, p.s(decoded, field), " \t\r\n").len > 0) return false;
+    }
+    return true;
+}
 /// Start of the trailing rows that come from the live turn's overlay. Any split is exact (the
-/// digest covers everything before it); this one keeps the live view small.
+/// digest covers everything before it); for long multi-tool turns, settled non-subagent tool rows
+/// join the hashed prefix so each streaming delta only transfers the active trailing rows.
 fn liveFrom(t: *const Thread, rows: []const m.Row) usize {
+    const trim_settled_tools = t.overlay.len > 4;
     var from = rows.len;
     while (from > 0) : (from -= 1) {
-        const id = rows[from - 1].id;
+        const row = rows[from - 1];
         const overlay = for (t.overlay) |r| {
-            if (eq(r.id, id)) break true;
+            if (eq(r.id, row.id)) break true;
         } else false;
         if (!overlay) break;
+        if (trim_settled_tools) if (row.tool) |tool| {
+            if (!eq(tool.kind, "subagent") and (eq(tool.status, "completed") or eq(tool.status, "failed") or eq(tool.status, "cancelled"))) break;
+        };
     }
     return from;
 }

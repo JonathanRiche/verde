@@ -408,4 +408,38 @@ final class HostsModelTests: XCTestCase {
         XCTAssertEqual(transcriptPlaceholder(transcript.state), nil)
         XCTAssertNotEqual(composerFieldPlaceholder(view: transcript.composer, state: transcript.state, followup: nil), "Loading…")
     }
+
+    func testWarmReopenPreservesCachedTranscriptImmediatelyWithoutLoadingFlash() async throws {
+        try seed()
+        let model = try await launch()
+        let browse = BrowseModel(hosts: model)
+        let slsBrowse = browse.pinned("beta")
+        let slsCore = core("beta")
+        slsCore.enableThread = true
+        slsCore.catalogReady = true
+        slsCore.publishCatalog(ws: "ws-mirage", thread: "th-pipeline", title: "Fall Email Data Pipeline")
+
+        let first = TranscriptModel(browse: slsBrowse, workspaceID: "ws-mirage", threadID: "th-pipeline")
+        first.start()
+        first.setVisible(true)
+        try await waitUntil("initial transcript hydrated") {
+            first.thread?.rows.first?.body == "SLS transcript body" && first.composer?.can_send == true
+        }
+        first.setVisible(false)
+        first.stop()
+
+        // Warm reopen: init() + start()/bind() must preserve the cached transcript synchronously
+        // on Frame 1 with zero "Loading conversation…" flash and bind the warm host immediately.
+        let reopened = TranscriptModel(browse: slsBrowse, workspaceID: "ws-mirage", threadID: "th-pipeline")
+        defer { reopened.stop() }
+        XCTAssertEqual(reopened.thread?.rows.first?.body, "SLS transcript body")
+        XCTAssertEqual(transcriptPlaceholder(reopened.state), nil)
+
+        reopened.start()
+        reopened.setVisible(true)
+        XCTAssertEqual(reopened.thread?.rows.first?.body, "SLS transcript body")
+        XCTAssertEqual(reopened.composer?.can_send, true)
+        XCTAssertEqual(transcriptPlaceholder(reopened.state), nil)
+        XCTAssertNotNil(reopened.host)
+    }
 }

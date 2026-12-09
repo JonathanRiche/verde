@@ -386,17 +386,53 @@ final class TranscriptModel: DiffRenderSource {
         lastReady = false
         lastSyncReady = false
         lastCatalogHasThread = false
-        threadData = nil
-        threadSnapshot = nil
-        composerData = nil
-        if thread != nil { thread = nil }
-        if composer != nil { composer = nil }
-        if !items.isEmpty { items = [] }
+        // Re-seed synchronously from the bound session's already-cached projection so warm
+        // reopens render Frame 1 without wiping init()'s seeded rows or flashing "Loading…".
+        if let store = session?.store {
+            if let snapshot = store.threadViews[threadSelector], let cached = snapshot.query.data {
+                let raw = store.snapshots[threadSelector]
+                if threadSnapshot !== snapshot || threadData != raw || thread == nil {
+                    threadSnapshot = snapshot
+                    threadData = raw
+                    thread = cached
+                    items = removedFailures.isEmpty ? transcriptItems(cached) : transcriptItems(cached).filter { item in
+                        if case .message(let row) = item { return !(row.delivery == "failed" && removedFailures.contains(row.id)) }
+                        return true
+                    }
+                }
+            } else {
+                threadData = nil
+                threadSnapshot = nil
+                if thread != nil { thread = nil }
+                if !items.isEmpty { items = [] }
+            }
+            if let compBytes = store.snapshots[composerSelector] {
+                if composerData != compBytes || composer == nil {
+                    composerData = compBytes
+                    composer = (try? JSONDecoder().decode(ComposerQuery.self, from: compBytes))?.data
+                    input.adopt(composer)
+                }
+            } else {
+                composerData = nil
+                if composer != nil { composer = nil }
+            }
+        } else {
+            threadData = nil
+            threadSnapshot = nil
+            composerData = nil
+            if thread != nil { thread = nil }
+            if composer != nil { composer = nil }
+            if !items.isEmpty { items = [] }
+        }
         if focusError != nil { focusError = nil }
         if fatal { fatal = false }
         approvals.reset()
         // A missing session surfaces through `BrowseState.fatal`.
         guard let session else { return }
+        if let existingHost = session.host {
+            self.host = existingHost
+            return
+        }
         opening = Task { [weak self] in
             await session.start()
             guard let self, !Task.isCancelled, !self.closed, self.boundSession == identity else { return }

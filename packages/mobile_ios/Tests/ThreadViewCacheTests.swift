@@ -68,4 +68,19 @@ final class ThreadViewCacheTests: XCTestCase {
         _ = try read("two", from: 2)
         XCTAssertEqual(reads, 4)
     }
+
+    func testLiveFromZeroSkipsRedundantFullThreadRead() throws {
+        var full = SharedFixtures.thread("d06", "thread-streaming")
+        full.data!.rows = [ChatRow(id: "live", role: "assistant", body: "Turn 1 live", delivery: "streaming")]
+        var cache = ThreadViewCache()
+        var fullReads = 0
+        let suffix = try bytes(full, from: 0, digest: "empty")
+        let result = try cache.read(selector) { name in
+            if name == self.selector { fullReads += 1; return try self.bytes(full) }
+            XCTAssertEqual(name, "thread_live:fixture")
+            return suffix
+        }
+        XCTAssertEqual(fullReads, 0)
+        XCTAssertEqual(result.query.data?.rows.map(\.body), ["Turn 1 live"])
+    }
 }
