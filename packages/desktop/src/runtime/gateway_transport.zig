@@ -269,6 +269,7 @@ fn validateStatus(status: std.http.Status) !void {
         .unauthorized => return error.AuthenticationRequired,
         .forbidden => return error.PermissionDenied,
         .payload_too_large => return error.RequestTooLarge,
+        .too_many_requests => return error.RateLimited,
         .not_found, .method_not_allowed, .unsupported_media_type => return error.WrongService,
         .moved_permanently, .found, .see_other, .temporary_redirect, .permanent_redirect => return error.RedirectRejected,
         else => {},
@@ -321,6 +322,7 @@ test "RPC status validation distinguishes 401 authentication from 403 permission
     try validateStatus(.ok);
     try std.testing.expectError(error.AuthenticationRequired, validateStatus(.unauthorized));
     try std.testing.expectError(error.PermissionDenied, validateStatus(.forbidden));
+    try std.testing.expectError(error.RateLimited, validateStatus(.too_many_requests));
     // Auth endpoints still treat both 401 and 403 as credential/grant rejection.
     try std.testing.expectError(error.AuthenticationRequired, validateAuthStatus(.unauthorized));
     try std.testing.expectError(error.AuthenticationRequired, validateAuthStatus(.forbidden));

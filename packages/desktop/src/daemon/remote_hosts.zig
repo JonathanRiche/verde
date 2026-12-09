@@ -39,6 +39,10 @@ pub const INITIAL_CONNECT_WAIT_MS: u64 = 2 * 500;
 /// Minimum interval between automatic auth re-probes from `readyServiceLocked`
 /// for a paired profile in non-revoked `.failed` / `.authentication` state.
 pub const AUTH_REPROBE_COOLDOWN_MS: u64 = 2_000;
+/// Minimum interval between automatic protocol re-probes from `readyServiceLocked`
+/// for a paired profile in `.failed` / `.protocol` state so upgraded or transiently
+/// wedged hosts recover cleanly while genuinely incompatible peers stay rejected.
+pub const PROTOCOL_REPROBE_COOLDOWN_MS: u64 = 5_000;
 /// Minimum interval between idle background watcher polls per host.
 pub const WATCHER_MIN_POLL_INTERVAL_MS: u64 = 2_000;
 /// Unreachable threshold before a remote crew row shows `unreachable`.
@@ -507,6 +511,7 @@ const CachedHostMeta = struct {
     watcher_next_poll_ms: u64 = 0,
     watcher_failures: u8 = 0,
     last_auth_reprobe_ms: u64 = 0,
+    last_protocol_reprobe_ms: ?u64 = null,
 
     fn deinit(self: *CachedHostMeta, allocator: std.mem.Allocator) void {
         for (self.capabilities.items) |item| allocator.free(item);
@@ -566,6 +571,8 @@ pub const Config = struct {
     initial_connect_wait_ms: u64 = INITIAL_CONNECT_WAIT_MS,
     /// Optional cooldown between automatic auth re-probes in `readyServiceLocked` (ms).
     auth_reprobe_cooldown_ms: u64 = AUTH_REPROBE_COOLDOWN_MS,
+    /// Optional cooldown between automatic protocol re-probes in `readyServiceLocked` (ms).
+    protocol_reprobe_cooldown_ms: u64 = PROTOCOL_REPROBE_COOLDOWN_MS,
     /// Optional RPC timeout override (ms).
     rpc_timeout_ms: u64 = DEFAULT_RPC_TIMEOUT_MS,
 };
@@ -964,10 +971,12 @@ pub const Router = struct {
             }
         }
         const auth_reprobed = self.recoverAuthFailuresLocked(service);
+        const protocol_reprobed = self.recoverProtocolFailuresLocked(service);
+        const reprobed = auth_reprobed or protocol_reprobed;
         // Give connecting/reconnecting profiles a brief bounded wall-clock window
         // so list_hosts or a tool call observes freshly connected hosts promptly.
-        if ((just_initialized or auth_reprobed or anyProfileConnecting(service, self.allocator)) and self.config.initial_connect_wait_ms > 0) {
-            const wait_ms = if (auth_reprobed) @max(self.config.initial_connect_wait_ms, 1_500) else self.config.initial_connect_wait_ms;
+        if ((just_initialized or reprobed or anyProfileConnecting(service, self.allocator)) and self.config.initial_connect_wait_ms > 0) {
+            const wait_ms = if (reprobed) @max(self.config.initial_connect_wait_ms, 1_500) else self.config.initial_connect_wait_ms;
             const wait_deadline = self.realNowMs() + wait_ms;
             while (self.realNowMs() < wait_deadline) {
                 if (!anyProfileConnecting(service, self.allocator)) break;
@@ -1046,9 +1055,56 @@ pub const Router = struct {
         return true;
     }
 
+    /// True when a paired-device profile is in `.failed` / `.protocol` state
+    /// while holding a loaded device credential. Re-probing on a bounded
+    /// cooldown lets a peer recover after a transient protocol glitch or
+    /// gateway upgrade while still running the full version handshake so
+    /// genuinely incompatible protocol versions stay rejected.
+    fn isRecoverableProtocolFailure(snap: Service.Snapshot) bool {
+        if (snap.access != .paired_device) return false;
+        if (snap.phase != .failed) return false;
+        if (snap.failure != .protocol) return false;
+        if (!snap.manual_retry_available) return false;
+        if (!snap.device_credential_held or snap.credential_hydration != .loaded) return false;
+        if (snap.failure_reason) |reason| {
+            if (reason != .invalid_protocol_response and reason != .wrong_service) return false;
+        }
+        return true;
+    }
+
+    fn recoverProtocolFailuresLocked(self: *Router, service: *Service) bool {
+        const snaps = service.snapshotsAlloc(self.allocator) catch return false;
+        defer self.allocator.free(snaps);
+        const now = self.nowMs();
+        var reprobed = false;
+        for (snaps) |snap| {
+            if (!isRecoverableProtocolFailure(snap)) continue;
+            if (self.isHostRevoked(snap.profile_id)) continue;
+            if (!self.claimProtocolReprobeWindow(snap.profile_id, now)) continue;
+            service.retry(snap.profile_id, now) catch continue;
+            reprobed = true;
+        }
+        return reprobed;
+    }
+
+    fn claimProtocolReprobeWindow(self: *Router, profile_id: []const u8, now: u64) bool {
+        self.cache_mutex.lock();
+        defer self.cache_mutex.unlock();
+        const entry = self.ensureMetaEntryLocked(profile_id) catch return false;
+        if (entry.revoked) return false;
+        if (entry.last_protocol_reprobe_ms) |prev| {
+            if (now -| prev < self.config.protocol_reprobe_cooldown_ms) {
+                return false;
+            }
+        }
+        entry.last_protocol_reprobe_ms = now;
+        return true;
+    }
+
     fn observeSettledSnapshotsLocked(self: *Router, service: *const Service) void {
         const snaps = service.snapshotsAlloc(self.allocator) catch return;
         defer self.allocator.free(snaps);
+        const now = self.nowMs();
         for (snaps) |snap| {
             if (snap.failure_reason != null and snap.failure_reason.? == .device_credential_revoked) {
                 self.markHostRevoked(snap.profile_id);
@@ -1056,7 +1112,16 @@ pub const Router = struct {
                 self.cache_mutex.lock();
                 if (self.meta_by_profile.getPtr(snap.profile_id)) |meta| {
                     meta.last_auth_reprobe_ms = 0;
+                    meta.last_protocol_reprobe_ms = null;
                 }
+                self.cache_mutex.unlock();
+            } else if (isRecoverableProtocolFailure(snap)) {
+                self.cache_mutex.lock();
+                if (self.ensureMetaEntryLocked(snap.profile_id)) |meta| {
+                    if (meta.last_protocol_reprobe_ms == null) {
+                        meta.last_protocol_reprobe_ms = now;
+                    }
+                } else |_| {}
                 self.cache_mutex.unlock();
             }
         }
@@ -2350,4 +2415,194 @@ test "remote hosts: mixed foreground and background Router calls preserve FIFO f
     for (specs, 0..) |spec, i| {
         try std.testing.expectEqual(spec.tag[0], backend.order_tags[i]);
     }
+}
+
+test "remote hosts: incompatible protocol stays rejected, upgraded peer auto-recovers after cooldown, and oversized user RPC never wedges host" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const profile_mod = @import("../runtime/profile.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(tmp_path);
+    const profiles_path = try std.fs.path.join(allocator, &.{ tmp_path, "runtime-profiles.json" });
+    defer allocator.free(profiles_path);
+
+    const TEST_RUNTIME_ID = "0123456789abcdef0123456789abcdef";
+    const TEST_INSTANCE_ID = "fedcba9876543210fedcba9876543210";
+    const TEST_DEVICE_ID = "abcdef0123456789abcdef0123456789";
+    const TEST_CREDENTIAL = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    var prof = try profile_mod.Profile.createPairedDirect(allocator, io, "richetech", "https://richetech.tail.test", null);
+    defer prof.deinit(allocator);
+    try prof.setPairedDevice(allocator, TEST_DEVICE_ID, "verde-runtime/proto/device");
+    try prof.setExpectedIdentity(allocator, TEST_RUNTIME_ID, TEST_INSTANCE_ID);
+    prof.desired_enabled = true;
+    try profiles.saveAtPath(allocator, io, profiles_path, &.{prof});
+
+    const TestClock = struct {
+        now_ms: std.atomic.Value(u64) = .init(10_000),
+        fn now(ctx: ?*anyopaque) u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return self.now_ms.load(.acquire);
+        }
+        fn advance(self: *@This(), delta: u64) void {
+            _ = self.now_ms.fetchAdd(delta, .acq_rel);
+        }
+    };
+    var clock: TestClock = .{};
+
+    const ProtoBackend = struct {
+        protocol_major: std.atomic.Value(u32) = .init(99),
+        oversize_next_tail: std.atomic.Value(bool) = .init(false),
+        status_calls: std.atomic.Value(u32) = .init(0),
+
+        fn retain(_: ?*anyopaque) void {}
+        fn release(_: ?*anyopaque) void {}
+
+        fn accessCall(
+            _: ?*anyopaque,
+            alloc: std.mem.Allocator,
+            _: manager_mod.TransportTarget,
+            path: []const u8,
+            _: ?[]const u8,
+            _: []const u8,
+        ) pair_client.Error![]u8 {
+            if (!std.mem.eql(u8, path, access_protocol.HTTP_ACCESS_TOKEN_PATH)) return error.ProtocolRejected;
+            return std.json.Stringify.valueAlloc(alloc, .{
+                .access_protocol_version = access_protocol.ACCESS_PROTOCOL_VERSION,
+                .access_token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                .token_type = access_protocol.ACCESS_TOKEN_TYPE,
+                .expires_at_ms = @as(i64, 4_102_444_800_000),
+                .scopes = &access_protocol.DEFAULT_SCOPE_NAMES,
+            }, .{}) catch return error.OutOfMemory;
+        }
+
+        fn rpcCall(
+            raw_ctx: ?*anyopaque,
+            alloc: std.mem.Allocator,
+            _: manager_mod.TransportTarget,
+            _: []const u8,
+            raw_body: []const u8,
+        ) connection.TransportError![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+            var parsed = headless.parseRequest(alloc, raw_body) catch return error.ProtocolRejected;
+            defer parsed.deinit();
+            const method = parsed.request.method;
+            if (std.mem.eql(u8, method, "core.status")) {
+                _ = self.status_calls.fetchAdd(1, .acq_rel);
+                const status: headless.StatusResult = .{
+                    .runtime_id = TEST_RUNTIME_ID,
+                    .instance_id = TEST_INSTANCE_ID,
+                    .server_version = "0.0.0",
+                    .protocol = .{ .major = self.protocol_major.load(.acquire), .minor = 0 },
+                    .runtime_capabilities = &.{ "rpc.target.v1", "chat.turns.v1" },
+                    .limits = .{},
+                    .headless_protocol_version = headless.HEADLESS_PROTOCOL_VERSION,
+                    .min_supported = headless.MIN_SUPPORTED_PROTOCOL_VERSION,
+                    .max_supported = headless.MAX_SUPPORTED_PROTOCOL_VERSION,
+                    .protocol_version = 29,
+                    .pid = 42,
+                    .session_count = 1,
+                    .chat_turn_count = 0,
+                    .capabilities = headless.Capabilities.phase1(),
+                };
+                return headless.encodeOkResponse(alloc, parsed.request.id, status) catch return error.OutOfMemory;
+            }
+            if (std.mem.eql(u8, method, "chat.turn.tail") and self.oversize_next_tail.swap(false, .acq_rel)) {
+                const big = alloc.alloc(u8, headless.protocol.RUNTIME_MAX_MESSAGE_BYTES + 128) catch return error.OutOfMemory;
+                @memset(big, 'z');
+                return big;
+            }
+            return headless.encodeOkResponse(alloc, parsed.request.id, .{ .workspaces = &[_]u8{} }) catch return error.OutOfMemory;
+        }
+    };
+
+    var backend: ProtoBackend = .{};
+    var router = Router.init(allocator, .{
+        .profile_path = profiles_path,
+        .clock_ctx = &clock,
+        .clock_fn = TestClock.now,
+        .enabled_override = true,
+        .initial_connect_wait_ms = 500,
+        .protocol_reprobe_cooldown_ms = 1_000,
+        .rpc_timeout_ms = 2_000,
+        .dependencies = .{
+            .rpc_backend = .{
+                .context = &backend,
+                .call = ProtoBackend.rpcCall,
+                .retain_context = ProtoBackend.retain,
+                .release_context = ProtoBackend.release,
+            },
+            .access_backend = .{
+                .context = &backend,
+                .call = ProtoBackend.accessCall,
+                .retain_context = ProtoBackend.retain,
+                .release_context = ProtoBackend.release,
+            },
+            .durable_credentials = false,
+        },
+    });
+    defer router.deinit();
+    try router.hydrateDeviceCredential(prof.id, TEST_CREDENTIAL);
+
+    // 1. Genuinely incompatible major version (99) is rejected as host_not_ready / unsupported (non-retryable).
+    {
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const hosts = try router.listPairedHostsAlloc(arena, false);
+        try std.testing.expectEqual(@as(usize, 1), hosts.len);
+        try std.testing.expect(!hosts[0].ready);
+        try std.testing.expectEqualStrings("unsupported", hosts[0].not_ready_reason.?);
+        const err = (try validateHostReady(arena, hosts[0])).?;
+        try std.testing.expectEqual(ErrorCode.host_not_ready, err.code);
+        try std.testing.expectEqualStrings("unsupported", err.reason.?);
+        try std.testing.expect(!err.retryable);
+    }
+    const calls_after_initial = backend.status_calls.load(.acquire);
+    try std.testing.expect(calls_after_initial >= 1);
+
+    // 2. Within cooldown, incompatible peer is not hammered and stays rejected.
+    {
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const hosts = try router.listPairedHostsAlloc(arena_state.allocator(), false);
+        try std.testing.expect(!hosts[0].ready);
+        try std.testing.expectEqualStrings("unsupported", hosts[0].not_ready_reason.?);
+        try std.testing.expectEqual(calls_after_initial, backend.status_calls.load(.acquire));
+    }
+
+    // 3. Past cooldown while STILL incompatible (major=99): re-probe runs and STILL rejects it!
+    clock.advance(1_500);
+    {
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const hosts = try router.listPairedHostsAlloc(arena_state.allocator(), false);
+        try std.testing.expect(!hosts[0].ready);
+        try std.testing.expectEqualStrings("unsupported", hosts[0].not_ready_reason.?);
+        try std.testing.expect(backend.status_calls.load(.acquire) > calls_after_initial);
+    }
+
+    // 4. Peer upgrades to compatible protocol major=1; after cooldown, router auto-recovers!
+    backend.protocol_major.store(headless.protocol.RUNTIME_PROTOCOL_MAJOR, .release);
+    clock.advance(1_500);
+    {
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const hosts = try router.listPairedHostsAlloc(arena_state.allocator(), false);
+        try std.testing.expect(hosts[0].ready);
+        try std.testing.expect(hosts[0].not_ready_reason == null);
+    }
+
+    // 5. An oversized user RPC (> 1 MiB) returns `response_too_large` and MUST NOT wedge host!
+    backend.oversize_next_tail.store(true, .release);
+    var big_out = try router.call(.background, prof.id, TEST_RUNTIME_ID, TEST_INSTANCE_ID, "chat.turn.tail", .{ .object = .empty });
+    defer big_out.deinit(allocator);
+    try std.testing.expectEqualStrings("response_too_large", big_out.rpc_error_code.?);
+
+    var next_out = try router.call(.foreground, prof.id, TEST_RUNTIME_ID, TEST_INSTANCE_ID, "workspace.list", .{ .object = .empty });
+    defer next_out.deinit(allocator);
+    try std.testing.expect(next_out.rpc_error_code == null);
 }

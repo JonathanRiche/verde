@@ -189,6 +189,10 @@ const GatewayBridge = struct {
     access_delay_ms: std.atomic.Value(u32) = .init(0),
     rpc_delay_ms: std.atomic.Value(u32) = .init(0),
     return_403_on_scope_denial: std.atomic.Value(bool) = .init(false),
+    override_protocol_major: std.atomic.Value(u32) = .init(0),
+    oversize_next_unbounded_thread_get: std.atomic.Value(bool) = .init(false),
+    tail_calls_without_max_bytes: std.atomic.Value(u32) = .init(0),
+    tail_calls_with_max_bytes: std.atomic.Value(u32) = .init(0),
     override_runtime_id: ?[]const u8 = null,
     override_instance_id: ?[]const u8 = null,
 
@@ -258,6 +262,28 @@ const GatewayBridge = struct {
                 if (parsed.value == .object) {
                     method = jsonStr(parsed.value.object.get("method")) orelse "";
                     req_id = parsed.value.object.get("id") orelse .null;
+                    if (std.mem.eql(u8, method, "chat.turn.tail")) {
+                        if (parsed.value.object.get("params")) |p| {
+                            if (p == .object and p.object.get("max_bytes") != null) {
+                                _ = self.bridge.tail_calls_with_max_bytes.fetchAdd(1, .acq_rel);
+                            } else {
+                                _ = self.bridge.tail_calls_without_max_bytes.fetchAdd(1, .acq_rel);
+                            }
+                        } else {
+                            _ = self.bridge.tail_calls_without_max_bytes.fetchAdd(1, .acq_rel);
+                        }
+                    }
+                    if (std.mem.eql(u8, method, "chat.thread.get") and self.bridge.oversize_next_unbounded_thread_get.load(.acquire)) {
+                        const has_last_n = if (parsed.value.object.get("params")) |p|
+                            (p == .object and p.object.get("last_n") != null)
+                        else
+                            false;
+                        if (!has_last_n and self.bridge.oversize_next_unbounded_thread_get.swap(false, .acq_rel)) {
+                            const big = try self.allocator.alloc(u8, headless.protocol.RUNTIME_MAX_MESSAGE_BYTES + 256);
+                            @memset(big, 'x');
+                            return .{ .json = big };
+                        }
+                    }
                     if (std.mem.eql(u8, method, "chat.turn.start")) {
                         if (parsed.value.object.get("params")) |p| {
                             if (p == .object) {
@@ -302,8 +328,9 @@ const GatewayBridge = struct {
                 return error.ConnectionClosed;
             }
 
-            // Rewrite `core.status` / `core.capabilities` for T11 / T13 fault tests when armed.
-            if ((std.mem.eql(u8, method, "core.status") and (self.bridge.override_runtime_id != null or self.bridge.override_instance_id != null or self.bridge.strip_new_capabilities.load(.acquire))) or
+            // Rewrite `core.status` / `core.capabilities` for T11 / T13 / P7 fault tests when armed.
+            const proto_override = self.bridge.override_protocol_major.load(.acquire);
+            if ((std.mem.eql(u8, method, "core.status") and (proto_override != 0 or self.bridge.override_runtime_id != null or self.bridge.override_instance_id != null or self.bridge.strip_new_capabilities.load(.acquire))) or
                 (std.mem.eql(u8, method, "core.capabilities") and self.bridge.strip_new_capabilities.load(.acquire)))
             {
                 defer self.allocator.free(raw_resp);
@@ -311,6 +338,13 @@ const GatewayBridge = struct {
                 if (rparsed.value == .object) {
                     if (rparsed.value.object.getPtr("result")) |res| {
                         if (res.* == .object) {
+                            if (proto_override != 0 and std.mem.eql(u8, method, "core.status")) {
+                                if (res.object.getPtr("protocol")) |proto| {
+                                    if (proto.* == .object) {
+                                        try proto.object.put(arena, "major", .{ .integer = @intCast(proto_override) });
+                                    }
+                                }
+                            }
                             if (self.bridge.override_runtime_id) |rid| {
                                 try res.object.put(arena, "runtime_id", .{ .string = rid });
                             }
@@ -2119,6 +2153,114 @@ pub fn run(
                 }
                 try waitTurnTerminalOnClient(io, &client_b, p6_turn_2);
                 std.debug.print("remote_hosts_it: PASS P6 (open_chat + heartbeat/multi-eviction send_chat_message & wedged auth auto-recovery)\n", .{});
+            }
+
+            // P7: Mixed-build fallback (`chat.turn.tail` with `max_bytes`), oversized single RPC
+            // non-wedging (`read_chat_thread` fallback + host stays ready), intentional incompatible
+            // `protocol.major` rejection (`host_not_ready` / `unsupported`), and post-upgrade recovery.
+            {
+                // P7a: Mixed-build B without `companion.remote_hosts.v1` + oversized `read_chat_thread`
+                // response (> 1 MiB) must fall back to compact read and NEVER wedge the host in
+                // `host_not_ready` / `unsupported`.
+                bridge.strip_new_capabilities.store(true, .release);
+                bridge.tail_calls_without_max_bytes.store(0, .release);
+                bridge.tail_calls_with_max_bytes.store(0, .release);
+                defer {
+                    bridge.strip_new_capabilities.store(false, .release);
+                    bridge.override_protocol_major.store(0, .release);
+                    bridge.oversize_next_unbounded_thread_get.store(false, .release);
+                }
+
+                // Refresh cached capabilities so A observes the mixed-build B capability set.
+                runner_a.daemon().remote_hosts.invalidateHostCache(
+                    (try runner_a.daemon().remote_hosts.listPairedHostsAlloc(arena, false))[0].profile_id,
+                    false,
+                );
+                _ = try callMcpTool(arena, io, "list_hosts", EMPTY_OBJ, cmp_token);
+
+                // Trigger an oversized (> 1 MiB) `chat.thread.get` on `read_chat_thread`; A must
+                // automatically fall back to compact read AND keep B ready for `list_workspaces`.
+                bridge.oversize_next_unbounded_thread_get.store(true, .release);
+                const p7_read = try callMcpTool(arena, io, "read_chat_thread", .{
+                    .host = "richetech",
+                    .workspace_id = "ws-b",
+                    .local_thread_id = "thread-b-read",
+                }, cmp_token);
+                if (p7_read.is_error) {
+                    std.debug.print("P7a read_chat_thread failed after oversized primary: {s}\n", .{p7_read.raw_text});
+                    return error.P7OversizedReadFailed;
+                }
+                const p7_ws_after_big = try callMcpTool(arena, io, "list_workspaces", .{ .host = "richetech" }, cmp_token);
+                if (p7_ws_after_big.is_error) {
+                    std.debug.print("P7a list_workspaces wedged after oversized RPC: {s}\n", .{p7_ws_after_big.raw_text});
+                    return error.P7HostWedgedAfterOversizedRpc;
+                }
+
+                // Remote `tail_chat_turn` and watcher fallback `chat.turn.tail` MUST send `max_bytes`.
+                const p7_tail = try callMcpTool(arena, io, "tail_chat_turn", .{
+                    .host = "richetech",
+                    .turn_id = "remote-it-p6-send-2",
+                }, cmp_token);
+                if (p7_tail.is_error) return error.P7TailChatTurnFailed;
+                if (bridge.tail_calls_without_max_bytes.load(.acquire) != 0 or
+                    bridge.tail_calls_with_max_bytes.load(.acquire) == 0)
+                {
+                    return error.P7UnboundedRemoteTailCall;
+                }
+
+                // P7b: Intentional incompatible `protocol.major = 99` MUST fail heartbeat/handshake
+                // and reject `list_workspaces` with `host_not_ready` / `reason = "unsupported"`,
+                // `retryable = false`!
+                bridge.override_protocol_major.store(99, .release);
+                var saw_unsupported = false;
+                var incompat_attempts: usize = 0;
+                while (incompat_attempts < 6) : (incompat_attempts += 1) {
+                    clock.advance(16_000);
+                    const ws_incompat = try callMcpTool(arena, io, "list_workspaces", .{ .host = "richetech" }, cmp_token);
+                    if (ws_incompat.is_error) {
+                        const err_obj = jsonObjField(ws_incompat.payload, "error");
+                        const code = jsonStr(jsonObjField(err_obj, "code")) orelse "";
+                        const reason = jsonStr(jsonObjField(err_obj, "reason")) orelse "";
+                        const retryable = jsonBool(jsonObjField(err_obj, "retryable")) orelse true;
+                        if (std.mem.eql(u8, code, "host_not_ready") and
+                            std.mem.eql(u8, reason, "unsupported") and
+                            !retryable)
+                        {
+                            saw_unsupported = true;
+                            break;
+                        }
+                    }
+                    try io.sleep(.fromMilliseconds(30), .awake);
+                }
+                if (!saw_unsupported) return error.P7IncompatibleVersionNotRejected;
+
+                // Even after advancing past protocol re-probe cooldown, while B still advertises
+                // `protocol.major = 99`, it MUST stay rejected!
+                clock.advance(6_000);
+                const ws_still_incompat = try callMcpTool(arena, io, "list_workspaces", .{ .host = "richetech" }, cmp_token);
+                if (!ws_still_incompat.is_error or !std.mem.eql(u8, errorCodeOf(ws_still_incompat) orelse "", "host_not_ready")) {
+                    return error.P7IncompatibleVersionAcceptedAfterCooldown;
+                }
+
+                // P7c: Once B upgrades back to compatible `protocol.major = 1`, after cooldown A
+                // auto-recovers without restarting Daemon A and serves `list_workspaces` + `read_chat_thread`.
+                bridge.override_protocol_major.store(0, .release);
+                clock.advance(6_000);
+                const ws_recovered = try callMcpTool(arena, io, "list_workspaces", .{ .host = "richetech" }, cmp_token);
+                if (ws_recovered.is_error) {
+                    std.debug.print("P7c list_workspaces failed to recover after upgrade: {s}\n", .{ws_recovered.raw_text});
+                    return error.P7ProtocolRecoveryFailed;
+                }
+                const read_recovered = try callMcpTool(arena, io, "read_chat_thread", .{
+                    .host = "richetech",
+                    .workspace_id = "ws-b",
+                    .local_thread_id = "thread-b-read",
+                }, cmp_token);
+                if (read_recovered.is_error) {
+                    std.debug.print("P7c read_chat_thread failed after recovery: {s}\n", .{read_recovered.raw_text});
+                    return error.P7ReadAfterRecoveryFailed;
+                }
+                std.debug.print("remote_hosts_it: PASS P7 (mixed-build bounded tail, oversized RPC non-wedging, incompatible version rejection & post-upgrade recovery)\n", .{});
             }
 
             // P4a: Intentional revocation of A's peer device on B sticks!

@@ -17686,6 +17686,26 @@ fn remoteHostsCallResponse(daemon: *Daemon, id_value: std.json.Value, params: st
     };
     defer outcome.deinit(allocator);
 
+    // Match local read_chat_thread fallback: if an unbounded chat.thread.get
+    // exceeded the runtime message limit, retry with a compact recent window
+    // instead of failing the read or invalidating the host connection.
+    if (std.mem.eql(u8, tool_name, "read_chat_thread") and
+        args_obj.get("last_n") == null and
+        outcome.rpc_error_code != null and
+        std.mem.eql(u8, outcome.rpc_error_code.?, "response_too_large"))
+    {
+        var compact_params: std.json.ObjectMap = .empty;
+        try compact_params.put(arena, "workspace_id", .{ .string = req_workspace_id orelse "" });
+        try compact_params.put(arena, "local_thread_id", .{ .string = req_thread_id orelse "" });
+        try compact_params.put(arena, "last_n", .{ .integer = 40 });
+        try compact_params.put(arena, "include_tools", .{ .bool = false });
+        try compact_params.put(arena, "max_body_bytes", .{ .integer = 4096 });
+        if (daemon.remote_hosts.call(.foreground, resolved.profile_id, host_runtime_id, null, rpc_method, .{ .object = compact_params })) |compact_outcome| {
+            outcome.deinit(allocator);
+            outcome = compact_outcome;
+        } else |_| {}
+    }
+
     if (outcome.rpc_error_code) |code| {
         if (std.mem.eql(u8, code, "insufficient_scope") or std.mem.eql(u8, code, "forbidden")) {
             const err_info = if (covered.required_scope) |sc|
@@ -18193,6 +18213,8 @@ fn remoteTurnControlResponse(
     try rpc_params.put(arena, "turn_id", .{ .string = turn_id });
     if (std.mem.eql(u8, tool_name, "tail_chat_turn")) {
         try rpc_params.put(arena, "after_seq", .{ .integer = jsonI64(args_obj.get("after_seq") orelse .null) orelse 0 });
+        const requested_max = jsonI64(args_obj.get("max_bytes") orelse .null) orelse REMOTE_CHAT_TAIL_MAX_BYTES;
+        try rpc_params.put(arena, "max_bytes", .{ .integer = @min(@max(requested_max, 1), REMOTE_CHAT_TAIL_MAX_BYTES) });
     } else if (std.mem.eql(u8, tool_name, "approve_chat_turn")) {
         const call_id = jsonString(args_obj.get("call_id") orelse .null) orelse
             return try errorResponseAlloc(allocator, id_value, headless.protocol.ERR_INVALID_PARAMS, "approve_chat_turn requires call_id");
@@ -18329,7 +18351,8 @@ fn forwardRemoteTurnRpc(
         if (std.mem.eql(u8, rpc_method, "chat.turn.tail")) {
             if (params.object.get("after_seq")) |v| try forward_params.put(arena, "after_seq", v);
             if (params.object.get("wait_ms")) |v| try forward_params.put(arena, "wait_ms", v);
-            if (params.object.get("max_bytes")) |v| try forward_params.put(arena, "max_bytes", v);
+            const requested_max = jsonI64(params.object.get("max_bytes") orelse .null) orelse REMOTE_CHAT_TAIL_MAX_BYTES;
+            try forward_params.put(arena, "max_bytes", .{ .integer = @min(@max(requested_max, 1), REMOTE_CHAT_TAIL_MAX_BYTES) });
         } else if (std.mem.eql(u8, rpc_method, "chat.turn.approve")) {
             if (params.object.get("call_id")) |v| try forward_params.put(arena, "call_id", v);
             if (params.object.get("decision")) |v| try forward_params.put(arena, "decision", v);
@@ -18624,6 +18647,29 @@ pub fn runRemoteWatcherTick(daemon: *Daemon, force_poll: bool) !usize {
 
 const ReconcileOutcome = enum { changed, unchanged, host_revoked, host_lost, host_offline };
 
+/// Byte budget for remote `chat.turn.tail` calls so responses stay safely under
+/// `headless.protocol.RUNTIME_MAX_MESSAGE_BYTES` (1 MiB), even on mixed-build
+/// peers without `companion.remote_hosts.v1` / `chat.tasks.watch`.
+const REMOTE_CHAT_TAIL_MAX_BYTES: i64 = @intCast(headless.protocol.RUNTIME_MAX_MESSAGE_BYTES / 2);
+/// Upper bound on `chat.turn.tail` pages drained in a single background poll.
+const REMOTE_CHAT_TAIL_MAX_PAGES_PER_POLL: usize = 8;
+
+const RemoteTailPageCursor = struct {
+    page_last_seq: ?i64 = null,
+    has_more_events: bool = false,
+};
+
+fn parseRemoteTailPageCursor(arena: std.mem.Allocator, raw_json: []const u8) RemoteTailPageCursor {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, raw_json, .{}) catch return .{};
+    const res = if (parsed == .object) parsed.object.get("result") else null;
+    if (res == null or res.? != .object) return .{};
+    const obj = res.?.object;
+    return .{
+        .page_last_seq = jsonI64(obj.get("page_last_seq") orelse .null),
+        .has_more_events = jsonBool(obj.get("has_more_events") orelse .null) orelse false,
+    };
+}
+
 fn reconcileSendingRemoteTask(
     daemon: *Daemon,
     svc: *StoreService,
@@ -18633,91 +18679,108 @@ fn reconcileSendingRemoteTask(
     now_ms: i64,
 ) ReconcileOutcome {
     // 1. Check whether B already accepted `task.turn_id`.
-    var tail_params: std.json.ObjectMap = .empty;
-    tail_params.put(arena, "turn_id", .{ .string = task.turn_id }) catch return .unchanged;
-    tail_params.put(arena, "after_seq", .{ .integer = 0 }) catch return .unchanged;
-    tail_params.put(arena, "wait_ms", .{ .integer = 0 }) catch return .unchanged;
-
     const exp_inst: ?[]const u8 = if (task.instance_id.len > 0) task.instance_id else null;
-    if (daemon.remote_hosts.call(.background, task.profile_id, task.runtime_id, exp_inst, "chat.turn.tail", .{ .object = tail_params })) |outcome_val| {
-        var outcome = outcome_val;
-        defer outcome.deinit(daemon.allocator);
-        if (outcome.rpc_error_code == null) {
-            if (applyRemoteTailJson(daemon, svc, arena, local_runtime_id, task, outcome.json, now_ms)) return .changed;
-            // Turn exists on B even if still running -> transition sending -> running.
-            lockStoreService(svc);
-            const moved = remote_hosts_store.transitionTask(svc.store.conn, .{
-                .turn_id = task.turn_id,
-                .state = .running,
-                .summary = "",
-                .now_ms = now_ms,
-            }) catch false;
-            if (moved) publishCompanionsChange(daemon, svc, task.companion_id);
-            svc.mutex.unlock();
-            return if (moved) .changed else .unchanged;
-        }
-        // If not_found on B, resend with the same turn_id within retry bounds.
-        if (std.mem.eql(u8, outcome.rpc_error_code.?, "not_found") or std.mem.eql(u8, outcome.rpc_error_code.?, "resource_not_found")) {
-            const can_retry = blk: {
-                lockStoreService(svc);
-                defer svc.mutex.unlock();
-                break :blk remote_hosts_store.bumpSendAttempt(svc.store.conn, task.turn_id, now_ms, "Reconciling unknown send outcome") catch false;
-            };
-            if (!can_retry or task.prompt_json == null) {
+    var after_seq: i64 = @max(task.remote_revision, 0);
+    var page_idx: usize = 0;
+    while (page_idx < REMOTE_CHAT_TAIL_MAX_PAGES_PER_POLL) : (page_idx += 1) {
+        var tail_params: std.json.ObjectMap = .empty;
+        tail_params.put(arena, "turn_id", .{ .string = task.turn_id }) catch return .unchanged;
+        tail_params.put(arena, "after_seq", .{ .integer = after_seq }) catch return .unchanged;
+        tail_params.put(arena, "wait_ms", .{ .integer = 0 }) catch return .unchanged;
+        tail_params.put(arena, "max_bytes", .{ .integer = REMOTE_CHAT_TAIL_MAX_BYTES }) catch return .unchanged;
+
+        if (daemon.remote_hosts.call(.background, task.profile_id, task.runtime_id, exp_inst, "chat.turn.tail", .{ .object = tail_params })) |outcome_val| {
+            var outcome = outcome_val;
+            defer outcome.deinit(daemon.allocator);
+            if (outcome.rpc_error_code == null) {
+                const cursor = parseRemoteTailPageCursor(arena, outcome.json);
+                if (cursor.has_more_events) {
+                    if (cursor.page_last_seq) |next_seq| {
+                        if (next_seq > after_seq and page_idx + 1 < REMOTE_CHAT_TAIL_MAX_PAGES_PER_POLL) {
+                            after_seq = next_seq;
+                            continue;
+                        }
+                    }
+                }
+                const saved_seq: ?i64 = if (cursor.page_last_seq) |seq| @max(seq, after_seq) else if (after_seq > 0) after_seq else null;
+                if (applyRemoteTailJson(daemon, svc, arena, local_runtime_id, task, outcome.json, saved_seq, now_ms)) return .changed;
+                // Turn exists on B even if still running -> transition sending -> running.
                 lockStoreService(svc);
                 const moved = remote_hosts_store.transitionTask(svc.store.conn, .{
                     .turn_id = task.turn_id,
-                    .state = .failed,
-                    .summary = "Could not confirm remote turn start after retries",
-                    .last_error = "send_retry_exhausted",
+                    .state = .running,
+                    .summary = "",
+                    .remote_revision = saved_seq,
                     .now_ms = now_ms,
                 }) catch false;
                 if (moved) publishCompanionsChange(daemon, svc, task.companion_id);
                 svc.mutex.unlock();
                 return if (moved) .changed else .unchanged;
             }
-            const parsed_prompt = std.json.parseFromSliceLeaky(std.json.Value, arena, task.prompt_json.?, .{}) catch return .unchanged;
-            if (daemon.remote_hosts.call(.background, task.profile_id, task.runtime_id, exp_inst, "chat.turn.start", parsed_prompt)) |send_out_val| {
-                var send_out = send_out_val;
-                defer send_out.deinit(daemon.allocator);
-                if (send_out.rpc_error_code == null or (std.mem.eql(u8, send_out.rpc_error_code.?, headless.protocol.ERR_INVALID_STATE) and
-                    std.mem.indexOf(u8, send_out.rpc_error_message orelse "", "already consumed") != null))
-                {
+            // If not_found on B, resend with the same turn_id within retry bounds.
+            if (std.mem.eql(u8, outcome.rpc_error_code.?, "not_found") or std.mem.eql(u8, outcome.rpc_error_code.?, "resource_not_found")) {
+                const can_retry = blk: {
+                    lockStoreService(svc);
+                    defer svc.mutex.unlock();
+                    break :blk remote_hosts_store.bumpSendAttempt(svc.store.conn, task.turn_id, now_ms, "Reconciling unknown send outcome") catch false;
+                };
+                if (!can_retry or task.prompt_json == null) {
                     lockStoreService(svc);
                     const moved = remote_hosts_store.transitionTask(svc.store.conn, .{
                         .turn_id = task.turn_id,
-                        .state = .running,
-                        .summary = "",
+                        .state = .failed,
+                        .summary = "Could not confirm remote turn start after retries",
+                        .last_error = "send_retry_exhausted",
                         .now_ms = now_ms,
                     }) catch false;
                     if (moved) publishCompanionsChange(daemon, svc, task.companion_id);
                     svc.mutex.unlock();
                     return if (moved) .changed else .unchanged;
                 }
-                // If B rejected permanently (e.g. invalid_params / insufficient_scope), fail once.
-                lockStoreService(svc);
-                const moved = remote_hosts_store.transitionTask(svc.store.conn, .{
-                    .turn_id = task.turn_id,
-                    .state = .failed,
-                    .summary = send_out.rpc_error_message orelse send_out.rpc_error_code.?,
-                    .last_error = send_out.rpc_error_code.?,
-                    .now_ms = now_ms,
-                }) catch false;
-                if (moved) publishCompanionsChange(daemon, svc, task.companion_id);
-                svc.mutex.unlock();
-                return if (moved) .changed else .unchanged;
-            } else |err| return switch (err) {
-                error.HostAccessRevoked => .host_revoked,
-                error.HostInstanceChanged, error.HostIdentityChanged => .host_lost,
-                else => .host_offline,
-            };
-        }
-        return .unchanged;
-    } else |err| return switch (err) {
-        error.HostAccessRevoked => .host_revoked,
-        error.HostInstanceChanged, error.HostIdentityChanged => .host_lost,
-        else => .host_offline,
-    };
+                const parsed_prompt = std.json.parseFromSliceLeaky(std.json.Value, arena, task.prompt_json.?, .{}) catch return .unchanged;
+                if (daemon.remote_hosts.call(.background, task.profile_id, task.runtime_id, exp_inst, "chat.turn.start", parsed_prompt)) |send_out_val| {
+                    var send_out = send_out_val;
+                    defer send_out.deinit(daemon.allocator);
+                    if (send_out.rpc_error_code == null or (std.mem.eql(u8, send_out.rpc_error_code.?, headless.protocol.ERR_INVALID_STATE) and
+                        std.mem.indexOf(u8, send_out.rpc_error_message orelse "", "already consumed") != null))
+                    {
+                        lockStoreService(svc);
+                        const moved = remote_hosts_store.transitionTask(svc.store.conn, .{
+                            .turn_id = task.turn_id,
+                            .state = .running,
+                            .summary = "",
+                            .now_ms = now_ms,
+                        }) catch false;
+                        if (moved) publishCompanionsChange(daemon, svc, task.companion_id);
+                        svc.mutex.unlock();
+                        return if (moved) .changed else .unchanged;
+                    }
+                    // If B rejected permanently (e.g. invalid_params / insufficient_scope), fail once.
+                    lockStoreService(svc);
+                    const moved = remote_hosts_store.transitionTask(svc.store.conn, .{
+                        .turn_id = task.turn_id,
+                        .state = .failed,
+                        .summary = send_out.rpc_error_message orelse send_out.rpc_error_code.?,
+                        .last_error = send_out.rpc_error_code.?,
+                        .now_ms = now_ms,
+                    }) catch false;
+                    if (moved) publishCompanionsChange(daemon, svc, task.companion_id);
+                    svc.mutex.unlock();
+                    return if (moved) .changed else .unchanged;
+                } else |err| return switch (err) {
+                    error.HostAccessRevoked => .host_revoked,
+                    error.HostInstanceChanged, error.HostIdentityChanged => .host_lost,
+                    else => .host_offline,
+                };
+            }
+            return .unchanged;
+        } else |err| return switch (err) {
+            error.HostAccessRevoked => .host_revoked,
+            error.HostInstanceChanged, error.HostIdentityChanged => .host_lost,
+            else => .host_offline,
+        };
+    }
+    return .unchanged;
 }
 
 const BatchPollOutcome = union(enum) {
@@ -18780,41 +18843,58 @@ fn pollRemoteHostBatch(
         // fall through to per-task `chat.turn.tail` polling for this batch.
     }
 
-    // Fallback path (`chat.turns.v1` compatible): poll each task via `chat.turn.tail`.
+    // Fallback path (`chat.turns.v1` compatible): poll each task via bounded,
+    // paged `chat.turn.tail` so verbose turns never exceed RUNTIME_MAX_MESSAGE_BYTES.
     var changes: usize = 0;
     for (tasks) |task| {
-        var tail_params: std.json.ObjectMap = .empty;
-        tail_params.put(arena, "turn_id", .{ .string = task.turn_id }) catch continue;
-        tail_params.put(arena, "after_seq", .{ .integer = 0 }) catch continue;
-        tail_params.put(arena, "wait_ms", .{ .integer = 0 }) catch continue;
+        var after_seq: i64 = @max(task.remote_revision, 0);
+        var page_idx: usize = 0;
+        while (page_idx < REMOTE_CHAT_TAIL_MAX_PAGES_PER_POLL) : (page_idx += 1) {
+            var tail_params: std.json.ObjectMap = .empty;
+            tail_params.put(arena, "turn_id", .{ .string = task.turn_id }) catch break;
+            tail_params.put(arena, "after_seq", .{ .integer = after_seq }) catch break;
+            tail_params.put(arena, "wait_ms", .{ .integer = 0 }) catch break;
+            tail_params.put(arena, "max_bytes", .{ .integer = REMOTE_CHAT_TAIL_MAX_BYTES }) catch break;
 
-        var outcome = daemon.remote_hosts.call(.background, task.profile_id, task.runtime_id, exp_inst, "chat.turn.tail", .{ .object = tail_params }) catch |err| {
-            return switch (err) {
-                error.HostAccessRevoked => .host_revoked,
-                error.HostInstanceChanged, error.HostIdentityChanged => .host_lost,
-                else => .{ .host_offline = @errorName(err) },
+            var outcome = daemon.remote_hosts.call(.background, task.profile_id, task.runtime_id, exp_inst, "chat.turn.tail", .{ .object = tail_params }) catch |err| {
+                return switch (err) {
+                    error.HostAccessRevoked => .host_revoked,
+                    error.HostInstanceChanged, error.HostIdentityChanged => .host_lost,
+                    else => .{ .host_offline = @errorName(err) },
+                };
             };
-        };
-        defer outcome.deinit(daemon.allocator);
-        if (outcome.rpc_error_code) |code| {
-            if (std.mem.eql(u8, code, "not_found") or std.mem.eql(u8, code, "resource_not_found")) {
-                // Task vanished on B (e.g. B recreated state or purged thread).
-                lockStoreService(svc);
-                const moved = remote_hosts_store.transitionTask(svc.store.conn, .{
-                    .turn_id = task.turn_id,
-                    .state = .lost,
-                    .summary = "Remote turn is no longer present on host",
-                    .last_error = code,
-                    .now_ms = now_ms,
-                }) catch false;
-                if (moved) publishCompanionsChange(daemon, svc, task.companion_id);
-                svc.mutex.unlock();
-                if (moved) changes += 1;
+            defer outcome.deinit(daemon.allocator);
+            if (outcome.rpc_error_code) |code| {
+                if (std.mem.eql(u8, code, "not_found") or std.mem.eql(u8, code, "resource_not_found")) {
+                    // Task vanished on B (e.g. B recreated state or purged thread).
+                    lockStoreService(svc);
+                    const moved = remote_hosts_store.transitionTask(svc.store.conn, .{
+                        .turn_id = task.turn_id,
+                        .state = .lost,
+                        .summary = "Remote turn is no longer present on host",
+                        .last_error = code,
+                        .now_ms = now_ms,
+                    }) catch false;
+                    if (moved) publishCompanionsChange(daemon, svc, task.companion_id);
+                    svc.mutex.unlock();
+                    if (moved) changes += 1;
+                }
+                break;
             }
-            continue;
-        }
-        if (applyRemoteTailJson(daemon, svc, arena, local_runtime_id, task, outcome.json, now_ms)) {
-            changes += 1;
+            const cursor = parseRemoteTailPageCursor(arena, outcome.json);
+            if (cursor.has_more_events) {
+                if (cursor.page_last_seq) |next_seq| {
+                    if (next_seq > after_seq and page_idx + 1 < REMOTE_CHAT_TAIL_MAX_PAGES_PER_POLL) {
+                        after_seq = next_seq;
+                        continue;
+                    }
+                }
+            }
+            const saved_seq: ?i64 = if (cursor.page_last_seq) |seq| @max(seq, after_seq) else if (after_seq > 0) after_seq else null;
+            if (applyRemoteTailJson(daemon, svc, arena, local_runtime_id, task, outcome.json, saved_seq, now_ms)) {
+                changes += 1;
+            }
+            break;
         }
     }
     return .{ .ok = changes };
@@ -18897,6 +18977,7 @@ fn applyRemoteTailJson(
     local_runtime_id: []const u8,
     task: remote_hosts_store.RemoteTask,
     raw_json: []const u8,
+    remote_revision: ?i64,
     now_ms: i64,
 ) bool {
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, raw_json, .{}) catch return false;
@@ -18915,6 +18996,9 @@ fn applyRemoteTailJson(
     }
     const err_msg = jsonString(obj.get("error_message") orelse .null) orelse "";
     var summary: []const u8 = err_msg;
+    if (summary.len == 0) {
+        if (jsonString(obj.get("result_reply_text") orelse .null)) |rt| summary = rt;
+    }
     if (summary.len == 0) {
         if (jsonString(obj.get("reply_text") orelse .null)) |rt| summary = rt;
     }
@@ -18947,6 +19031,7 @@ fn applyRemoteTailJson(
         .state = mapped,
         .summary = summary,
         .approval_json = approval_json,
+        .remote_revision = remote_revision,
         .clear_unreachable = true,
         .now_ms = now_ms,
     }) catch false;
