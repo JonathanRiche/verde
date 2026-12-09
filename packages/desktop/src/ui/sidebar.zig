@@ -4258,17 +4258,24 @@ fn renderSidebarShortcutKeyTip(state: *runtime.AppState, row_rect: palette.Rect,
 /// Formats a pane row's live status label; empty when the pane is quiet.
 /// Working panes show elapsed time ("Working · 1:20", or "h:mm:ss" once the
 /// word no longer fits alongside an hours-long timer).
+const MAX_SANE_ELAPSED_SECONDS: u64 = 48 * 3600;
+
 fn paneStatusLabelText(buf: []u8, status: ?native_state.SurfaceStatus, running: bool, started_at_ms: ?i64) []const u8 {
     const working = running or (if (status) |s| s == .working else false);
     if (working) {
         if (started_at_ms) |start| {
             if (start > 0) {
-                const total_seconds: u64 = @intCast(@max(@divTrunc(unixTimestampMs() - start, std.time.ms_per_s), 0));
-                const hours = total_seconds / 3600;
-                const minutes = (total_seconds / 60) % 60;
-                const seconds = total_seconds % 60;
-                if (hours > 0) return std.fmt.bufPrint(buf, "{d}:{d:0>2}:{d:0>2}", .{ hours, minutes, seconds }) catch "Working";
-                return std.fmt.bufPrint(buf, "Working · {d}:{d:0>2}", .{ minutes, seconds }) catch "Working";
+                const elapsed_ms = unixTimestampMs() - start;
+                if (elapsed_ms >= 0) {
+                    const total_seconds: u64 = @intCast(@divTrunc(elapsed_ms, std.time.ms_per_s));
+                    if (total_seconds <= MAX_SANE_ELAPSED_SECONDS) {
+                        const hours = total_seconds / 3600;
+                        const minutes = (total_seconds / 60) % 60;
+                        const seconds = total_seconds % 60;
+                        if (hours > 0) return std.fmt.bufPrint(buf, "{d}:{d:0>2}:{d:0>2}", .{ hours, minutes, seconds }) catch "Working";
+                        return std.fmt.bufPrint(buf, "Working · {d}:{d:0>2}", .{ minutes, seconds }) catch "Working";
+                    }
+                }
             }
         }
         return "Working";
@@ -5109,6 +5116,20 @@ test "live Amp process wins over stale Cursor terminal metadata" {
         TerminalAgentProvider.amp,
         terminalAgentProviderForMetadata(.cursor, "amp", "cursor").?,
     );
+}
+
+test "paneStatusLabelText clamps bogus or >48h elapsed timers back to Working" {
+    var buf: [32]u8 = undefined;
+    const now_ms = unixTimestampMs();
+    // Seconds accidentally passed as milliseconds (~499,000h ago) must never render bogus hours.
+    try std.testing.expectEqualStrings("Working", paneStatusLabelText(&buf, .working, true, @divTrunc(now_ms, 1000)));
+    // Over 48h clamps cleanly to "Working".
+    try std.testing.expectEqualStrings("Working", paneStatusLabelText(&buf, .working, true, now_ms - 49 * 3600 * 1000));
+    // Future skew clamps cleanly to "Working".
+    try std.testing.expectEqualStrings("Working", paneStatusLabelText(&buf, .working, true, now_ms + 60_000));
+    // Normal in-flight duration renders cleanly.
+    const recent = paneStatusLabelText(&buf, .working, true, now_ms - 135_000);
+    try std.testing.expect(std.mem.startsWith(u8, recent, "Working · 2:"));
 }
 
 test "ACTIVE rows put durable completions first in finish order" {

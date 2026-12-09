@@ -8537,7 +8537,6 @@ pub const AppState = struct {
                 };
                 self.requestComposerFocus();
                 self.syncRenameBuffer();
-                self.setSidebarNotice("New chat pane ready.");
                 self.markDirty();
                 return;
             }

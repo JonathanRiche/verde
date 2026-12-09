@@ -159,22 +159,21 @@ pub const verde_dark_colors: ThemeColors = .{
     .selection = hexColor("#245A40"),
 };
 
-/// Verde Light `[verde]` roles, baked in from the approved colors.toml.
-/// Light surface ladder: page < composer/tool cards (`panel_alt`) < message
-/// cards (`panel`), each a visible step apart, with a firmer hairline. Text
-/// tiers still clear 4.5:1 on every rung (see the contrast-floor test).
+/// Verde Light `[verde]` roles: brightest white reading canvas (`background`)
+/// framed by soft sage-tinted structural chrome (`panel`) and recessed code/tool
+/// wells (`panel_alt`), keeping all text tiers >= 4.5:1 on every rung.
 pub const verde_light_colors: ThemeColors = .{
-    .background = hexColor("#EDF1EF"),
-    .panel = hexColor("#FFFFFF"),
-    .panel_alt = hexColor("#F6F8F7"),
-    .panel_muted = hexColor("#DCE2DF"),
+    .background = hexColor("#FFFFFF"),
+    .panel = hexColor("#F4F7F5"),
+    .panel_alt = hexColor("#EDF2EF"),
+    .panel_muted = hexColor("#DCE3DF"),
     .text = hexColor("#0F1715"),
     .text_muted = hexColor("#3B4743"),
     .text_subtle = hexColor("#5C6964"),
     .accent = hexColor("#15803D"),
     .accent_dim = hexColor("#15803D1F"),
     .border = hexColor("#A6D4B8"),
-    .border_muted = hexColor("#B4BEBA"),
+    .border_muted = hexColor("#CCD4D0"),
     .warning = hexColor("#B45309"),
     .diff_add = hexColor("#1A7F43"),
     .diff_remove = hexColor("#C4302B"),
@@ -799,22 +798,22 @@ pub const ui = struct {
 
     /// Elevated floating/card surface (cards, menus, popovers, command palette).
     pub fn surfaceElevated() [4]f32 {
-        return COLOR_PANEL_ALT;
+        return if (isLightPalette()) background() else COLOR_PANEL_ALT;
     }
 
     /// Sunken text-input well (filter boxes, search fields, modal text inputs).
     pub fn surfaceInput() [4]f32 {
-        return if (isLightPalette()) COLOR_PANEL_ALT else sink(COLOR_PANEL_ALT, 0.04);
+        return if (isLightPalette()) background() else sink(COLOR_PANEL_ALT, 0.04);
     }
 
     /// Neutral interactive button/chip fill at rest.
     pub fn surfaceControl() [4]f32 {
-        return if (isLightPalette()) raise(COLOR_PANEL, 0.05) else mix(background(), COLOR_WHITE, 0.08);
+        return if (isLightPalette()) background() else mix(background(), COLOR_WHITE, 0.08);
     }
 
     /// Neutral interactive button/chip fill on hover.
     pub fn surfaceControlHover() [4]f32 {
-        return if (isLightPalette()) raise(COLOR_PANEL, 0.10) else mix(background(), COLOR_WHITE, 0.14);
+        return if (isLightPalette()) COLOR_PANEL_ALT else mix(background(), COLOR_WHITE, 0.14);
     }
 
     /// Quiet hover wash for list rows, tabs, and icon buttons on chrome surfaces.
@@ -1620,10 +1619,11 @@ test "readable text tiers clear the contrast floors on Omarchy-derived palettes"
     var light = verde_light_colors;
     ensureReadableTextTiers(&light);
     try std.testing.expectEqual(verde_light_colors.text_subtle, light.text_subtle);
-    // The light ladder's rungs stay visibly apart: page, composer, card.
-    try std.testing.expect(relativeLuma(verde_light_colors.background) < relativeLuma(verde_light_colors.panel_alt));
-    try std.testing.expect(relativeLuma(verde_light_colors.panel_alt) < relativeLuma(verde_light_colors.panel));
-    try std.testing.expect(contrastRatio(verde_light_colors.panel, verde_light_colors.background) >= 1.12);
+    // The light ladder's rungs stay visibly apart: brightest white reading canvas
+    // (`background`) > soft-tinted chrome (`panel`) > recessed code/tool wells (`panel_alt`).
+    try std.testing.expect(relativeLuma(verde_light_colors.background) > relativeLuma(verde_light_colors.panel));
+    try std.testing.expect(relativeLuma(verde_light_colors.panel) > relativeLuma(verde_light_colors.panel_alt));
+    try std.testing.expect(contrastRatio(verde_light_colors.background, verde_light_colors.panel_alt) >= 1.12);
     for ([_]ThemeColors{ verde_dark_colors, verde_light_colors, verde_legacy_colors }) |palette_colors| {
         var tiers = palette_colors;
         ensureReadableTextTiers(&tiers);

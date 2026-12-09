@@ -1688,7 +1688,6 @@ pub fn openWorkspaceChat(
         self.syncPaletteComposerFromDraft();
         self.syncRenameBuffer();
     }
-    self.setSidebarNotice("New chat pane ready.");
     self.markDirty();
     return result;
 }
@@ -2436,7 +2435,6 @@ pub fn splitWorkspacePaneWithChatPlacementAndFocus(self: anytype, project_index:
         self.requestComposerFocus();
         self.syncRenameBuffer();
     }
-    self.setSidebarNotice("New chat pane ready.");
     self.markDirty();
     return true;
 }

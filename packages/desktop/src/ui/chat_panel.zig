@@ -11728,22 +11728,28 @@ fn renderTranscriptBubbleFromParts(
     // A human's own steer (R6: "You · steering") takes the user surface.
     const steering = isSteeringAuthor(role, role_label) or std.mem.eql(u8, role_label, HUMAN_STEER_LABEL);
     const user_surface = human_user or steering;
-    const bg = if (user_surface)
-        theme.userBubbleFill()
-    else switch (role) {
-        .user, .assistant => theme.withAlpha(theme.COLOR_PANEL, 250),
-        .system => theme.COLOR_PANEL_ALT,
-    };
-    const rr = transcriptBubbleCornerRadius();
-    // A live reply keeps a neutral edge; its pulsing dot and label carry the
-    // accent so the focused composer stays the only accent-outlined box.
-    const border_color = if (user_surface)
-        theme.userBubbleBorder()
-    else if (role == .user)
-        theme.border()
-    else
-        theme.mix(bg, theme.borderMuted(), if (theme.isLightPalette()) 0.72 else 0.55);
-    queueRoundedShellClipped(state, bubble, paletteColor(bg), paletteColor(border_color), rr, clip);
+    // Calm reading canvas (Option B): assistant prose sits directly on the page
+    // surface without an outer card box so headings, prose, and boxed code blocks
+    // establish clear visual hierarchy instead of box-in-box framing.
+    const flat_assistant = role == .assistant and !steering;
+    if (!flat_assistant) {
+        const bg = if (user_surface)
+            theme.userBubbleFill()
+        else switch (role) {
+            .user, .assistant => theme.withAlpha(theme.COLOR_PANEL, 250),
+            .system => theme.COLOR_PANEL_ALT,
+        };
+        const rr = transcriptBubbleCornerRadius();
+        // A live reply keeps a neutral edge; its pulsing dot and label carry the
+        // accent so the focused composer stays the only accent-outlined box.
+        const border_color = if (user_surface)
+            theme.userBubbleBorder()
+        else if (role == .user)
+            theme.border()
+        else
+            theme.mix(bg, theme.borderMuted(), if (theme.isLightPalette()) 0.72 else 0.55);
+        queueRoundedShellClipped(state, bubble, paletteColor(bg), paletteColor(border_color), rr, clip);
+    }
     var label_buf: [256]u8 = undefined;
     const label_max_w = bubble.w - theme.scaledUi(28.0) - (if (active) theme.scaledUi(18.0) else 0.0);
     const display_label = truncateRoleLabel(&label_buf, if (steering) HUMAN_STEER_LABEL else role_label, label_max_w, theme.scaledUi(13.0), .prose_bold);

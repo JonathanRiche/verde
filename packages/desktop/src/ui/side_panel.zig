@@ -2207,6 +2207,9 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
         fractional_dark_open,
         narrow_960_overflow,
         narrow_760_companion_slideover,
+        narrow_760_light_companion_slideover,
+        busy_dark_open,
+        busy_light_open,
     };
     const scenarios = [_]struct {
         name: []const u8,
@@ -2227,8 +2230,12 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
         .{ .name = "09-fractional-125-dark-sidebar-open", .w = 1600, .h = 960, .scale = 1.25, .kind = .fractional_dark_open },
         .{ .name = "10-narrow-960-dark-overflow", .w = 960, .h = 760, .kind = .narrow_960_overflow },
         .{ .name = "11-narrow-760-dark-companion-slideover", .w = 760, .h = 760, .kind = .narrow_760_companion_slideover },
+        .{ .name = "12-narrow-760-light-companion-slideover", .w = 760, .h = 760, .theme_source = .verde_light, .kind = .narrow_760_light_companion_slideover },
+        .{ .name = "13-busy-dark-sidebar-open", .w = 1600, .h = 960, .kind = .busy_dark_open },
+        .{ .name = "14-busy-light-sidebar-open", .w = 1600, .h = 960, .theme_source = .verde_light, .kind = .busy_light_open },
     };
     var added_overflow_tabs = false;
+    var added_busy_sessions = false;
     for (scenarios) |scenario| {
         theme.applyConfigTheme(allocator, .{ .source = scenario.theme_source });
         theme.applyTheme(scenario.scale);
@@ -2242,7 +2249,7 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
         state.app_config.workspace_tabs = .always;
         state.app_config.reduced_motion.chrome = true;
         const sidebar_open = switch (scenario.kind) {
-            .wide_dark_open_done_collapsed, .wide_dark_open_done_expanded, .wide_light_open_done_collapsed, .fractional_dark_open => true,
+            .wide_dark_open_done_collapsed, .wide_dark_open_done_expanded, .wide_light_open_done_collapsed, .fractional_dark_open, .busy_dark_open, .busy_light_open => true,
             else => false,
         };
         state.setSidebarHidden(!sidebar_open);
@@ -2259,8 +2266,34 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
             }
             state.selectThreadForProject(1, 0);
         }
+        if ((scenario.kind == .busy_dark_open or scenario.kind == .busy_light_open) and !added_busy_sessions) {
+            added_busy_sessions = true;
+            const now_ms = @import("platform_runtime").unixTimestampMs();
+            // Activate 3 additional working chats in Workspace A + 2 in Workspace B for a 6-active busy sidebar.
+            for ([_]struct { idx: usize, ago_ms: i64 }{
+                .{ .idx = 3, .ago_ms = 48_000 },
+                .{ .idx = 4, .ago_ms = 245_000 },
+                .{ .idx = 5, .ago_ms = 760_000 },
+            }) |entry| {
+                if (entry.idx < state.project_controller.projects.items[1].threads.items.len) {
+                    state.project_controller.projects.items[1].threads.items[entry.idx].send_state.status = .pending;
+                    state.project_controller.projects.items[1].threads.items[entry.idx].send_state.started_at_ms = now_ms - entry.ago_ms;
+                }
+            }
+            for ([_]struct { title: []const u8, ago_ms: i64 }{
+                .{ .title = "iOS TestFlight archive", .ago_ms = 92_000 },
+                .{ .title = "Android keystore rotation", .ago_ms = 410_000 },
+            }) |b_task| {
+                const ti = try state.project_controller.projects.items[2].addThread(std.testing.allocator);
+                try state.project_controller.projects.items[2].threads.items[ti].setTitleText(std.testing.allocator, b_task.title);
+                state.project_controller.projects.items[2].threads.items[ti].committed = true;
+                state.project_controller.projects.items[2].threads.items[ti].send_state.status = .pending;
+                state.project_controller.projects.items[2].threads.items[ti].send_state.started_at_ms = now_ms - b_task.ago_ms;
+            }
+            state.selectThreadForProject(1, 0);
+        }
         switch (scenario.kind) {
-            .wide_dark_closed, .wide_dark_open_done_collapsed, .wide_dark_open_done_expanded, .fractional_dark_open => {
+            .wide_dark_closed, .wide_dark_open_done_collapsed, .wide_dark_open_done_expanded, .fractional_dark_open, .busy_dark_open, .busy_light_open => {
                 state.setSidePanelOpen(true);
                 state.setSidePanelView(.changes);
             },
@@ -2274,7 +2307,7 @@ test "desktop top-bar default workflow captures: wide, light, switcher, companio
                 fixture.frame(@floatFromInt(scenario.w), @floatFromInt(scenario.h));
                 state.openWorkspaceSwitcher();
             },
-            .wide_dark_companion, .wide_light_companion, .narrow_760_companion_slideover => {
+            .wide_dark_companion, .wide_light_companion, .narrow_760_companion_slideover, .narrow_760_light_companion_slideover => {
                 companion.openFullView(state, 0, .needs_you);
                 state.setSidePanelOpen(true);
                 state.companion_controller.inspector_page = .companion;
