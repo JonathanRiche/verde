@@ -211,8 +211,8 @@ pub const Host = struct {
             data = try manage.query(a, s);
         } else if (try attention.query(a, s, selector)) |attention_view| {
             data = attention_view;
-        } else if (try chat.query(a, s, selector)) |chat_view| {
-            data = chat_view;
+        } else if (try chat.queryJson(a, s, selector)) |chat_json| {
+            return std.fmt.allocPrint(output_allocator, "{{\"api_version\":1,\"revision\":\"{d}\",\"data\":{s},\"error\":null}}", .{ s.revision, chat_json });
         } else {
             failure = .{ .code = "not_found", .message = "Unknown selector or resource." };
             if (std.mem.startsWith(u8, std.mem.trimStart(u8, selector, " \t\r\n"), "{")) {

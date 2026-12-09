@@ -71,7 +71,9 @@ class EffectExecutor(
         val key = Pair("${url.scheme}://${url.host}:${url.port}", tls.spki_sha256)
         if (key != poolKey) {
             trustedPool?.evictAll()
-            trustedPool = ConnectionPool()
+            // Cap idle keep-alive to 60s (instead of OkHttp's 5-minute default) so stale
+            // half-open NAT/Tailscale flows are not silently reused after minutes of idle time.
+            trustedPool = ConnectionPool(5, 60, TimeUnit.SECONDS)
             poolKey = key
         }
         return trustedPool!!
@@ -189,8 +191,10 @@ class EffectExecutor(
             .cookieJar(CookieJar.NO_COOKIES).cache(null).authenticator(Authenticator.NONE)
             .proxyAuthenticator(Authenticator.NONE)
             .certificatePinner(CertificatePinner.Builder().add(url.host, okhttpPin).build())
-            // Parked chat tails may wait 25s before sending headers. OkHttp's
-            // default 10s read timeout must not undercut the core's deadline.
+            // Bound connect/write timeouts at 5s so dead half-open sockets fail fast instead of
+            // hanging 10s; parked chat tails still get their full `timeout` for read/call.
+            .connectTimeout(timeout.coerceIn(1, 5_000), TimeUnit.MILLISECONDS)
+            .writeTimeout(timeout.coerceIn(1, 5_000), TimeUnit.MILLISECONDS)
             .readTimeout(timeout.coerceAtLeast(1), TimeUnit.MILLISECONDS)
             .callTimeout(timeout.coerceAtLeast(1), TimeUnit.MILLISECONDS)
             .build().also { clients.add(it) }
@@ -234,7 +238,7 @@ class EffectExecutor(
                 override fun onFailure(call: Call, error: IOException) {
                     recordTiming()
                     calls.remove(e.effect_id); release(active)
-                    evictPool()
+                    if (!call.isCanceled()) evictPool()
                     httpDone(e, null, emptyList(), null, if (call.isCanceled()) failure(TransportFailureKind.cancelled, TransportFailureCode.cancelled) else transport(error))
                 }
                 override fun onResponse(call: Call, response: Response) {

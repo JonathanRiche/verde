@@ -100,6 +100,7 @@ func transcriptPlaceholder(_ state: TranscriptState) -> TranscriptPlaceholder? {
     if let thread, !thread.rows.isEmpty { return nil }
     if thread?.page.loading == true { return .loading }
     if thread?.error != nil { return .error }
+    if state.turn != nil { return .loading }
     if let thread, !thread.page.loading { return .empty }
     if state.focusError == "thread_unavailable" { return .missing }
     if state.unavailable || !state.browse.networkAvailable || host?.phase == "failed" || needsPairing(state.browse)
@@ -264,6 +265,19 @@ final class TranscriptModel: DiffRenderSource {
         composerSelector = chatSelector("composer", workspaceID, threadID)
         approvals = ApprovalController(workspaceID: workspaceID, threadID: threadID, host: { [weak self] in self?.host },
             operations: { [weak self] in self?.store?.operations?.data?.items }, outcomeDelay: outcomeDelay)
+        // Seed synchronously from the host's already-cached projection so warm reopen renders Frame 1
+        // with zero "Loading conversation…" flash.
+        if let hostID = browse.hostID, let initialStore = browse.hosts.session(hostID)?.store {
+            if let snapshot = initialStore.threadViews[threadSelector], let cached = snapshot.query.data {
+                threadSnapshot = snapshot
+                threadData = initialStore.snapshots[threadSelector]
+                thread = cached
+                items = transcriptItems(cached)
+            }
+            if let compBytes = initialStore.snapshots[composerSelector] {
+                composer = (try? JSONDecoder().decode(ComposerQuery.self, from: compBytes))?.data
+            }
+        }
     }
 
     var state: TranscriptState {

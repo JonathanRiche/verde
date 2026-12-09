@@ -265,8 +265,8 @@ fn receive(tx: *host.Transaction, call: Call, event: V) host.ApiError!void {
         tx.changed = true;
         return;
     }
-    // The response DOM is freed below; copy it into the transaction arena.
-    const value = if (parsed.response.result) |v| (std.json.parseFromSliceLeaky(V, a, try std.json.Stringify.valueAlloc(a, v, .{}), .{ .allocate = .alloc_always }) catch |err| return host.mapError(err)) else .null;
+    // The response DOM is freed below; clone it directly into the transaction arena without re-stringifying.
+    const value = if (parsed.response.result) |v| try @import("state_clone.zig").clone(V, a, v) else .null;
     try finish(tx, call, value, null);
 }
 

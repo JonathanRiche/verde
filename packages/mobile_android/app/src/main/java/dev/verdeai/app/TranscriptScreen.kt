@@ -151,6 +151,7 @@ internal fun transcriptPlaceholder(state: TranscriptState): TranscriptPlaceholde
         thread != null && thread.rows.isNotEmpty() -> null
         thread?.page?.loading == true -> TranscriptPlaceholder.Loading
         thread?.error != null -> TranscriptPlaceholder.Error
+        state.turn != null -> TranscriptPlaceholder.Loading
         thread != null && !thread.page.loading -> TranscriptPlaceholder.Empty
         state.focusError == "thread_unavailable" -> TranscriptPlaceholder.Missing
         state.fatal || state.browse.row?.fatal == true || !state.browse.networkAvailable || host?.phase == "failed" || unreachable || needsPairing(state.browse) -> TranscriptPlaceholder.Offline
@@ -579,9 +580,13 @@ internal fun TranscriptList(items: List<TranscriptItem>, state: TranscriptState,
     }
     val page = state.thread?.page
     LaunchedEffect(list, page) {
-        snapshotFlow { list.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }
+        snapshotFlow { Triple(follow, list.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0, list.layoutInfo.totalItemsCount) }
             .distinctUntilChanged()
-            .collect { top -> if (top >= list.layoutInfo.totalItemsCount - PREFETCH_ITEMS) ctx.model.loadOlder() }
+            .collect { (following, top, total) ->
+                // Only auto-prefetch older pages once the reader has scrolled up away from the live tail,
+                // so opening a thread with collapsed tool calls never triggers an unsolicited history fetch.
+                if (!following && total > 0 && top >= total - PREFETCH_ITEMS) ctx.model.loadOlder()
+            }
     }
     val anchor = remember(list, scope) { DisclosureAnchor(list, scope) }
     val disclosures = rememberSaveable(saver = DisclosureStore.Saver) { DisclosureStore() }

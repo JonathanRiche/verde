@@ -2591,3 +2591,116 @@ test "idle wall_time_ms ticks do not re-emit thread scopes and repeat focus reus
     const warm_hosts = try h.parseLimit(f.a(), try f.host.query("hosts", f.a()), h.MAX_HTTP_INPUT);
     try eql("ready", p.s(p.rows(p.get(p.get(warm_hosts, "data"), "items"))[0], "sync_state"));
 }
+
+test "benchmark opening running thread with 24 tool calls across tail pages" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.open();
+    try f.seedTurn();
+
+    // Build 3 realistic tail pages for a running turn with 24 tool calls (~1,200 events, ~1.2 MB total):
+    // 8 tool calls per page, each with pending + in_progress + completed (16 KB output) + 45 deltas.
+    const a = f.a();
+    const out_buf = try a.alloc(u8, 16 * 1024);
+    for (out_buf, 0..) |*ch, idx| ch.* = if (idx % 80 == 79) '\n' else 'a' + @as(u8, @intCast(idx % 26));
+    const TailEvent = struct { seq: u64, kind: []const u8, payload_json: []const u8 };
+    const total_pages: usize = 3;
+    const tools_per_page: usize = 8;
+    var seq: u64 = 1;
+    var pages_events: [total_pages][]TailEvent = undefined;
+    for (0..total_pages) |page_idx| {
+        var evs: std.ArrayList(TailEvent) = .empty;
+        for (0..tools_per_page) |k| {
+            const tool_num = page_idx * tools_per_page + k + 1;
+            const call_id = try std.fmt.allocPrint(a, "call-bi-pdf-{d}", .{tool_num});
+            const title = try std.fmt.allocPrint(a, "Package territory {d} PDF", .{tool_num});
+            const pending_payload = try h.encode(a, .{
+                .call_id = call_id,
+                .title = title,
+                .kind = "execute",
+                .status = "pending",
+                .input = "{\"cmd\":\"python3 package_pdfs.py --territory north\"}",
+            });
+            try evs.append(a, .{ .seq = seq, .kind = "tool_call", .payload_json = pending_payload });
+            seq += 1;
+            const running_payload = try h.encode(a, .{
+                .call_id = call_id,
+                .title = title,
+                .kind = "execute",
+                .status = "in_progress",
+                .input = "{\"cmd\":\"python3 package_pdfs.py --territory north\"}",
+            });
+            try evs.append(a, .{ .seq = seq, .kind = "tool_call", .payload_json = running_payload });
+            seq += 1;
+            const done_payload = try h.encode(a, .{
+                .call_id = call_id,
+                .title = title,
+                .kind = "execute",
+                .status = if (page_idx == total_pages - 1 and k == tools_per_page - 1) "in_progress" else "completed",
+                .input = "{\"cmd\":\"python3 package_pdfs.py --territory north\"}",
+                .output = out_buf,
+            });
+            try evs.append(a, .{ .seq = seq, .kind = "tool_call", .payload_json = done_payload });
+            seq += 1;
+            for (0..45) |_| {
+                try evs.append(a, .{ .seq = seq, .kind = "tool_call", .payload_json = "{\"call_id\":\"think-1\",\"kind\":\"think\",\"status\":\"in_progress\"}" });
+                seq += 1;
+            }
+        }
+        pages_events[page_idx] = try evs.toOwnedSlice(a);
+    }
+
+    const ws_id = f.host.state.chat.threads[0].workspace_id;
+    const th_id = f.host.state.chat.threads[0].id;
+    const selector = try chat.selectorFor(a, "thread", ws_id, th_id);
+    const live_selector = try chat.selectorFor(a, "thread_live", ws_id, th_id);
+    var total_tail_ms: f64 = 0;
+    var total_query_ms: f64 = 0;
+    for (0..total_pages) |page_idx| {
+        const t0 = std.Io.Clock.awake.now(std.testing.io);
+        try f.tail(.{
+            .status = "running",
+            .user_message_id = "u-1",
+            .user_prompt = "Package Mirage Fall 2026 BI PDFs by territory (visible pages only)",
+            .events = pages_events[page_idx],
+            .has_more_events = page_idx + 1 < total_pages,
+        });
+        const handle_ms = elapsedMs(t0);
+        total_tail_ms += handle_ms;
+
+        const q0 = std.Io.Clock.awake.now(std.testing.io);
+        const live_bytes = try f.host.query(live_selector, a);
+        const live_ms = elapsedMs(q0);
+        total_query_ms += live_ms;
+        std.debug.print("TAIL_PAGE {d}/{d}: events={d} handle_ms={d:.2} thread_live_ms={d:.2} live_bytes={d}\n", .{ page_idx + 1, total_pages, pages_events[page_idx].len, handle_ms, live_ms, live_bytes.len });
+    }
+
+    const q_full0 = std.Io.Clock.awake.now(std.testing.io);
+    const full_bytes = try f.host.query(selector, a);
+    const full_ms = elapsedMs(q_full0);
+
+    // Measure one more live streaming delta after all 24 tool calls are in t.events.
+    try f.tick(100);
+    const d0 = std.Io.Clock.awake.now(std.testing.io);
+    try f.tail(.{
+        .status = "running",
+        .user_message_id = "u-1",
+        .user_prompt = "Package Mirage Fall 2026 BI PDFs by territory (visible pages only)",
+        .events = .{.{ .seq = seq, .kind = "assistant_delta", .payload_json = "{\"text\":\"Done checking.\"}" }},
+        .has_more_events = false,
+    });
+    const delta_ms = elapsedMs(d0);
+    const ql0 = std.Io.Clock.awake.now(std.testing.io);
+    const live_delta_bytes = try f.host.query(live_selector, a);
+    const live_delta_ms = elapsedMs(ql0);
+
+    // Measure warm reopen (unfocus + focus).
+    try focusAway(&f);
+    const r0 = std.Io.Clock.awake.now(std.testing.io);
+    _ = try f.intent("focus", .{ .terminal_id = @as(?[]const u8, null) });
+    const reopen_focus_ms = elapsedMs(r0);
+    std.debug.print("SUMMARY_24_TOOLS: total_events={d} total_tail_ms={d:.2} total_live_query_ms={d:.2} full_query_ms={d:.2} full_bytes={d} single_delta_handle_ms={d:.2} single_delta_live_ms={d:.2} live_delta_bytes={d} warm_reopen_focus_ms={d:.2}\n", .{
+        seq - 1, total_tail_ms, total_query_ms, full_ms, full_bytes.len, delta_ms, live_delta_ms, live_delta_bytes.len, reopen_focus_ms,
+    });
+    try expect(f.host.state.chat.threads[0].overlay.len >= 24);
+}

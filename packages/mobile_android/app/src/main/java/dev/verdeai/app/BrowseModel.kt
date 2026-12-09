@@ -223,11 +223,17 @@ internal class BrowseModel(
                 val recoverableFailure = (view.phase == "failed" || view.connection == "failed") &&
                     (view.error == null || view.error.code !in TERMINAL_HOST_ERRORS)
                 val hasSyncError = home?.error != null || workspaces?.error != null
-                val idleUnsynced = view.phase == "ready" && view.sync_state in setOf("empty", "stale")
+                val idleUnsynced = view.phase in setOf("ready", "disabled") && view.sync_state in setOf("empty", "stale")
                 val returningRefresh = isSwitch && view.phase == "ready" && view.sync_state == "ready"
                 if (inBackoff || recoverableFailure || hasSyncError || idleUnsynced || returningRefresh) {
                     autoWoke = true
+                    val urgentWake = inBackoff || recoverableFailure || hasSyncError || idleUnsynced
                     launch {
+                        // On an already live, healthy host, yield briefly so a cross-host thread tap's
+                        // EventFocus (`chat.message.list` + `chat.turn.tail`) gets first use of the
+                        // socket, core thread, and daemon store lock before background catalog refresh.
+                        if (!urgentWake) withContext(Dispatchers.Default) { delay(400) }
+                        if (!active()) return@launch
                         try {
                             core.send { n, w -> EventRetryConnection(now_ms = n, wall_time_ms = w, intent_id = UUID.randomUUID().toString()) }
                         } catch (e: CancellationException) { throw e }

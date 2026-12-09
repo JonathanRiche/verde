@@ -474,8 +474,9 @@ private struct TranscriptList: View {
                     .frame(maxWidth: .infinity)
                     .id(item.id)
                     .onAppear {
-                        // An eager stack shows every row at once; it pages from the scroll position instead.
-                        if lazy && index < prefetchItems { model.loadOlder() }
+                        // Only auto-prefetch older pages once the reader has scrolled up away from the live tail,
+                        // so opening a thread with collapsed tool calls never triggers an unsolicited history fetch.
+                        if lazy && !follow && index < prefetchItems { model.loadOlder() }
                         if case .approval = item { cardVisible = true }
                     }
                     .onDisappear { if case .approval = item { cardVisible = false } }

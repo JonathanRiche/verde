@@ -86,6 +86,7 @@ pub const Thread = struct {
     confirmation: ?m.ShellConfirmation = null,
     confirmation_route: []const u8 = "",
     retry_at: i64 = 0,
+    retry_count: u8 = 0,
     /// Monotonic ms the newest `chat.turn.tail` was sent; paces the next one (`paceTail`).
     tail_sent_ms: i64 = 0,
     @"error": ?h.LocalError = null,
@@ -828,6 +829,7 @@ pub fn intent(tx: *h.Transaction, tag: []const u8, event: V) E!bool {
     if (eq(tag, "thread_open") or eq(tag, "focus")) {
         t.focused = true;
         t.retry_at = 0;
+        t.retry_count = 0;
         if (!t.loaded and t.storage_id == null) {
             const storage_key = try key(tx, t);
             const effect = try tx.emit("secure_store_get", .{ .key = storage_key });
@@ -1382,34 +1384,40 @@ fn receivePage(tx: *h.Transaction, request: Request, result: V) E!void {
         t.@"error" = err("invalid_transcript");
         return;
     }
-    var next: []const m.Row = &.{};
-    for (p.rows(p.get(source, "messages")), 0..) |item, index| {
+    const raw_messages = p.rows(p.get(source, "messages"));
+    var next_list: std.ArrayList(m.Row) = .empty;
+    try next_list.ensureTotalCapacity(tx.allocator(), raw_messages.len + t.rows.len);
+    for (raw_messages, 0..) |item, index| {
         const message = std.json.parseFromValueLeaky(store.Message, tx.allocator(), item, .{ .ignore_unknown_fields = true }) catch |e| return h.mapError(e);
         const id = try std.fmt.allocPrint(tx.allocator(), "legacy:{s}:{d}", .{ t.id, message.sort_index + index });
         var converted = try messageRow(tx.allocator(), message, id, "committed");
         converted.reactions = try reactionsOf(tx.allocator(), p.get(item, "reactions"));
         converted.reply_to = replyToOf(p.get(item, "reply_to"));
         var duplicate = false;
-        for (next) |r| if (eq(r.id, converted.id)) {
+        for (next_list.items) |r| if (eq(r.id, converted.id)) {
             duplicate = true;
+            break;
         };
-        if (!duplicate) try add(m.Row, tx.allocator(), &next, converted);
+        if (!duplicate) next_list.appendAssumeCapacity(converted);
     }
     // Fresh server rows replace matching IDs without reversing older history.
-    var unmatched: []const m.Row = &.{};
+    var unmatched_list: std.ArrayList(m.Row) = .empty;
+    try unmatched_list.ensureTotalCapacity(tx.allocator(), t.rows.len + next_list.items.len);
     for (t.rows) |old| {
         var duplicate = false;
-        for (next) |r| if (eq(r.id, old.id)) {
+        for (next_list.items) |r| if (eq(r.id, old.id)) {
             duplicate = true;
+            break;
         };
-        if (!duplicate) try add(m.Row, tx.allocator(), &unmatched, old);
+        if (!duplicate) unmatched_list.appendAssumeCapacity(old);
     }
-    if (request.cursor != null) {
-        for (unmatched) |old| try add(m.Row, tx.allocator(), &next, old);
-    } else {
-        for (next) |fresh| try add(m.Row, tx.allocator(), &unmatched, fresh);
-        next = unmatched;
-    }
+    const next: []const m.Row = if (request.cursor != null) blk: {
+        next_list.appendSliceAssumeCapacity(unmatched_list.items);
+        break :blk next_list.items;
+    } else blk: {
+        unmatched_list.appendSliceAssumeCapacity(next_list.items);
+        break :blk unmatched_list.items;
+    };
     const cursor = p.get(result, "next_cursor");
     if (cursor != .null) {
         if (cursor != .string or cursor.string.len == 0) {
@@ -1424,6 +1432,7 @@ fn receivePage(tx: *h.Transaction, request: Request, result: V) E!void {
         try add([]const u8, tx.allocator(), &t.seen_cursors, cursor.string);
     }
     t.rows = next;
+    t.retry_count = 0;
     // The page is the host's current reaction state; keep only overrides a pending react still owns.
     var kept: []const ReactionOverride = &.{};
     for (t.reaction_overrides) |o| for (t.reaction_pending) |pending| if (eq(pending.message_id, o.message_id)) {
@@ -1476,7 +1485,11 @@ fn receiveTail(tx: *h.Transaction, i: usize, result: V) E!void {
         if (!t.loading) try page(tx, i, false, "");
         return;
     };
-    for (p.rows(p.get(result, "events"))) |event| {
+    const incoming_events = p.rows(p.get(result, "events"));
+    var events_list: std.ArrayList(apply.ChatEvent) = .empty;
+    try events_list.ensureTotalCapacity(tx.allocator(), t.events.len + incoming_events.len);
+    events_list.appendSliceAssumeCapacity(t.events);
+    for (incoming_events) |event| {
         const seq = p.uint(p.get(event, "seq")) orelse {
             t.@"error" = err("invalid_tail_sequence");
             return;
@@ -1518,9 +1531,11 @@ fn receiveTail(tx: *h.Transaction, i: usize, result: V) E!void {
         };
         // Keep unknown provider events readable rather than silently dropping them.
         const known = eq(kind, "assistant_delta") or eq(kind, "message") or eq(kind, "steer") or eq(kind, "tool_call") or eq(kind, "diff") or eq(kind, "completed") or eq(kind, "failed") or eq(kind, "aborted") or eq(kind, "thread_id") or eq(kind, "turn_id") or eq(kind, "approval") or eq(kind, "thread_title");
-        try add(apply.ChatEvent, tx.allocator(), &t.events, .{ .kind = if (known) kind else "message", .payload_json = if (known) payload else try h.encode(tx.allocator(), .{ .title = kind, .body = if (p.s(decoded, "text").len > 0) p.s(decoded, "text") else payload }) });
+        events_list.appendAssumeCapacity(.{ .kind = if (known) kind else "message", .payload_json = if (known) payload else try h.encode(tx.allocator(), .{ .title = kind, .body = if (p.s(decoded, "text").len > 0) p.s(decoded, "text") else payload }) });
         t.after_seq = seq;
     }
+    t.events = events_list.items;
+    t.retry_count = 0;
     // New events or a status change are activity the host may not stamp on the thread.
     if (t.after_seq != applied_from or !eq(t.turn.?.status, status)) t.activity_ms = tx.state.wall_time_ms;
     t.turn.?.status = status;
@@ -1528,44 +1543,45 @@ fn receiveTail(tx: *h.Transaction, i: usize, result: V) E!void {
     t.turn.?.started_at_ms = p.num(p.get(result, "started_at_ms"));
     if (p.get(result, "provider_thread_id") == .string) t.metadata.provider_thread_id = p.s(result, "provider_thread_id");
     approvalFromTurn(t, result);
-    var overlay: []const m.Row = &.{};
+    var overlay_list: std.ArrayList(m.Row) = .empty;
     for (t.overlay) |r| if (eq(r.role, "user")) {
-        try add(m.Row, tx.allocator(), &overlay, r);
+        try overlay_list.append(tx.allocator(), r);
     };
     const user_sender = senderOf(p.get(result, "user_sender"));
     const user_reply_to = replyToOf(p.get(result, "user_reply_to"));
-    if (overlay.len == 0 and p.get(result, "user_prompt") == .string) {
-        try add(m.Row, tx.allocator(), &overlay, .{ .id = p.s(result, "user_message_id"), .role = "user", .body = p.s(result, "user_prompt"), .delivery = "streaming", .sender = user_sender, .reply_to = user_reply_to });
-    } else if (user_sender != null or user_reply_to != null) for (@constCast(overlay)) |*r| if (eq(r.id, p.s(result, "user_message_id"))) {
+    if (overlay_list.items.len == 0 and p.get(result, "user_prompt") == .string) {
+        try overlay_list.append(tx.allocator(), .{ .id = p.s(result, "user_message_id"), .role = "user", .body = p.s(result, "user_prompt"), .delivery = "streaming", .sender = user_sender, .reply_to = user_reply_to });
+    } else if (user_sender != null or user_reply_to != null) for (overlay_list.items) |*r| if (eq(r.id, p.s(result, "user_message_id"))) {
         if (user_sender != null) r.sender = user_sender;
         // The host's copy confirms the optimistic row's quote.
         if (user_reply_to != null) r.reply_to = user_reply_to;
     };
     const output = apply.apply(tx.allocator(), t.events, .{ .streaming = !terminal(status), .status = if (eq(status, "failed")) .failed else if (eq(status, "aborted") or eq(status, "interrupted")) .aborted else .completed, .provider = t.saved.selection.provider orelse t.metadata.provider, .reply_text = p.s(result, "result_reply_text"), .failure_message = if (p.get(result, "error_message") == .string) p.s(result, "error_message") else null }) catch |e| return h.mapError(e);
     // Steer (and message) events carry their sender; the applied rows keep the event's message_id.
-    var senders: []const SentBy = &.{};
+    var senders: std.ArrayList(SentBy) = .empty;
     // Steer events also carry the passage they reply to.
-    var replies: []const RepliedBy = &.{};
+    var replies: std.ArrayList(RepliedBy) = .empty;
     for (t.events) |event| if (eq(event.kind, "steer") or eq(event.kind, "message")) {
         const decoded = h.parse(tx.allocator(), event.payload_json) catch continue;
         const message_id = p.s(decoded, "message_id");
         if (message_id.len == 0) continue;
-        if (replyToOf(p.get(decoded, "reply_to"))) |reply_to| try add(RepliedBy, tx.allocator(), &replies, .{ .message_id = message_id, .reply_to = reply_to });
+        if (replyToOf(p.get(decoded, "reply_to"))) |reply_to| try replies.append(tx.allocator(), .{ .message_id = message_id, .reply_to = reply_to });
         const sender = senderOf(p.get(decoded, "sender")) orelse continue;
-        try add(SentBy, tx.allocator(), &senders, .{ .message_id = message_id, .sender = sender });
+        try senders.append(tx.allocator(), .{ .message_id = message_id, .sender = sender });
     };
+    try overlay_list.ensureUnusedCapacity(tx.allocator(), output.len);
     for (output, 0..) |message, index| {
         const id = try std.fmt.allocPrint(tx.allocator(), "turn:{s}:msg:{d}", .{ t.turn.?.turn_id, index + 1 });
         var row = try messageRow(tx.allocator(), message, id, "streaming");
-        for (senders) |s| if (eq(s.message_id, message.message_id)) {
+        for (senders.items) |s| if (eq(s.message_id, message.message_id)) {
             row.sender = s.sender;
         };
-        for (replies) |r| if (eq(r.message_id, message.message_id)) {
+        for (replies.items) |r| if (eq(r.message_id, message.message_id)) {
             row.reply_to = r.reply_to;
         };
-        try add(m.Row, tx.allocator(), &overlay, row);
+        overlay_list.appendAssumeCapacity(row);
     }
-    t.overlay = overlay;
+    t.overlay = overlay_list.items;
     t.@"error" = null;
     if (t.saved.followup) |*f| if (eq(f.next_turn_id, t.turn.?.turn_id)) {
         f.delivery = "accepted";
@@ -1640,16 +1656,19 @@ fn failed(tx: *h.Transaction, request: Request, failure: h.LocalError, fallback:
     operation(tx, request.intent, if (eq(failure.delivery orelse "", "uncertain")) "uncertain" else "failed", failure);
     if (request.kind == .page or request.kind == .legacy) {
         t.loading = false;
+        const backoff_ms: u32 = if (t.retry_count == 0) 150 else 1000;
         const auto_retry = (failure.retryable or rpc.cancelled(failure)) and request.cursor == null and (t.focused or t.watched);
         if (auto_retry) {
             // Cancelled or transient initial/reconcile page loads must keep reconciling so
             // `chat_retry` or reconnect automatically re-fetches instead of stranding blank.
             t.reconcile = true;
-            t.retry_at = (tx.state.now_ms orelse 0) + 1000;
-            if (online(tx)) try tx.setTimer("chat_retry", 1000);
+            t.retry_count +|= 1;
+            t.retry_at = (tx.state.now_ms orelse 0) + backoff_ms;
+            if (online(tx)) try tx.setTimer("chat_retry", backoff_ms);
         } else {
-            t.retry_at = if (failure.retryable) (tx.state.now_ms orelse 0) + 1000 else std.math.maxInt(i64);
-            if (failure.retryable and online(tx)) try tx.setTimer("chat_retry", 1000);
+            if (failure.retryable) t.retry_count +|= 1;
+            t.retry_at = if (failure.retryable) (tx.state.now_ms orelse 0) + backoff_ms else std.math.maxInt(i64);
+            if (failure.retryable and online(tx)) try tx.setTimer("chat_retry", backoff_ms);
         }
         const code = failure.rpc_code orelse "";
         if (eq(code, "revision_expired")) {
@@ -1661,8 +1680,10 @@ fn failed(tx: *h.Transaction, request: Request, failure: h.LocalError, fallback:
         }
     } else if (request.kind == .tail) {
         if (failure.retryable) {
-            t.retry_at = (tx.state.now_ms orelse 0) + 1000;
-            if (online(tx)) try tx.setTimer("chat_retry", 1000);
+            const backoff_ms: u32 = if (t.retry_count == 0) 150 else 1000;
+            t.retry_count +|= 1;
+            t.retry_at = (tx.state.now_ms orelse 0) + backoff_ms;
+            if (online(tx)) try tx.setTimer("chat_retry", backoff_ms);
         } else {
             t.retry_at = std.math.maxInt(i64);
             t.reconcile = true;
@@ -2073,8 +2094,9 @@ pub fn holdsIntent(state: *const State, id: []const u8) bool {
     }
     return false;
 }
-/// Pure query using the revision-1 workspace-qualified identity.
-pub fn query(a: A, state: *const h.State, selector: []const u8) E!?V {
+/// Single-pass JSON projection for `thread:`, `thread_live:`, and `composer:` selectors.
+/// Avoids encoding to JSON, re-parsing into `std.json.Value`, and encoding a second time.
+pub fn queryJson(a: A, state: *const h.State, selector: []const u8) E!?[]u8 {
     const composer = std.mem.startsWith(u8, selector, "composer:");
     // `thread_live:` is `thread:` for a client that already holds the transcript: see `liveView`.
     const live = std.mem.startsWith(u8, selector, "thread_live:");
@@ -2113,16 +2135,20 @@ pub fn query(a: A, state: *const h.State, selector: []const u8) E!?V {
         if (state.auth.credential) |credential| for (credential.scopes) |s| if (eq(s, "chat:write")) {
             can_write = true;
         };
-        return try value(a, m.ComposerView{ .draft = .{ .revision = try decimal(a, t.saved.revision), .text = t.saved.text, .attachments = if (t.send != null and t.send.?.revision == t.saved.revision) try sendAttachments(a, t.send.?) else try attachments(a, t.saved.inputs), .persisted = t.loaded and !t.dirty and t.storage_id == null }, .selection = t.saved.selection, .catalogs = try c.favorites(a, try c.catalogs(a, t.saved.selection, t.dynamic_models, t.slash), t.saved.selection.provider orelse t.metadata.provider, p.get(state.sync.snapshot, "config")), .mentions = t.mentions, .provider_ready = state.rpc.phase == .ready, .can_send = can_write and state.rpc.bearer != null and state.rpc.phase == .ready and state.lifecycle == .foreground and t.loaded and t.send == null and !active(t), .can_stop = can_write and active(t) and !t.turn.?.stop_pending, .send_operation = op, .followup = followup, .shell_confirmation = t.confirmation, .@"error" = t.@"error", .reply = t.saved.reply, .can_reply = replySupported(state) });
+        return try h.encode(a, m.ComposerView{ .draft = .{ .revision = try decimal(a, t.saved.revision), .text = t.saved.text, .attachments = if (t.send != null and t.send.?.revision == t.saved.revision) try sendAttachments(a, t.send.?) else try attachments(a, t.saved.inputs), .persisted = t.loaded and !t.dirty and t.storage_id == null }, .selection = t.saved.selection, .catalogs = try c.favorites(a, try c.catalogs(a, t.saved.selection, t.dynamic_models, t.slash), t.saved.selection.provider orelse t.metadata.provider, p.get(state.sync.snapshot, "config")), .mentions = t.mentions, .provider_ready = state.rpc.phase == .ready, .can_send = can_write and state.rpc.bearer != null and state.rpc.phase == .ready and state.lifecycle == .foreground and t.loaded and t.send == null and !active(t), .can_stop = can_write and active(t) and !t.turn.?.stop_pending, .send_operation = op, .followup = followup, .shell_confirmation = t.confirmation, .@"error" = t.@"error", .reply = t.saved.reply, .can_reply = replySupported(state) });
     }
-    var rows = t.rows;
+    var rows_list: std.ArrayList(m.Row) = .empty;
+    try rows_list.ensureTotalCapacity(a, t.rows.len + t.overlay.len);
+    rows_list.appendSliceAssumeCapacity(t.rows);
     for (t.overlay) |overlay| {
         var duplicate = false;
-        for (rows) |r| if (eq(r.id, overlay.id)) {
+        for (rows_list.items) |r| if (eq(r.id, overlay.id)) {
             duplicate = true;
+            break;
         };
-        if (!duplicate) try add(m.Row, a, &rows, overlay);
+        if (!duplicate) rows_list.appendAssumeCapacity(overlay);
     }
+    var rows: []const m.Row = rows_list.items;
     // Routine runs show their prompt, never the scheduler's envelope.
     for (rows, 0..) |r, index| if (r.sender) |sender| if (eq(sender.kind, "routine")) {
         const copy = try a.dupe(m.Row, rows);
@@ -2154,21 +2180,34 @@ pub fn query(a: A, state: *const h.State, selector: []const u8) E!?V {
     // Saved rows can keep a stale running status after a turn ends; only the live turn waits on them.
     if (active(t)) try @import("orchestration.zig").countRunningSubagents(a, &agents);
     const from = if (live) liveFrom(t, background.rows) else 0;
-    var view = try value(a, m.ThreadView{ .orchestration = agents, .thread = try summary(a, t, state.wall_time_ms), .rows = background.rows[from..], .page = .{ .has_older = t.cursor != null, .cursor = t.cursor, .loading = t.loading or (t.reconcile and t.rows.len == 0 and t.@"error" == null and state.lifecycle == .foreground and state.network_available and state.rpc.phase == .ready) }, .turn = turn, .approval = t.approval, .usage = usage_, .stale = state.stale, .@"error" = t.@"error", .background_tasks = background.running });
-    if (live) try liveView(a, &view, background.rows, from);
-    return view;
-}
-/// A live reply changes only the rows at the transcript's end, yet `thread:` re-encodes every
-/// loaded row (megabytes on a long chat) for each streamed page. `thread_live:` is the same
-/// view with only `rows[live_from..]`, plus `prefix_digest`, a hash of `rows[0..live_from]`.
-/// A client holding an earlier `thread:` view whose `thread_live:` reported the same
-/// `live_from` and digest rebuilds the full view exactly as its own `rows[0..live_from]`
-/// followed by these rows; any other answer means the earlier rows changed: read `thread:`.
-fn liveView(a: A, view: *V, rows: []const m.Row, from: usize) E!void {
+    const thread_summary = try summary(a, t, state.wall_time_ms);
+    const page_view: m.Page = .{ .has_older = t.cursor != null, .cursor = t.cursor, .loading = t.loading or (t.reconcile and t.rows.len == 0 and t.@"error" == null and state.lifecycle == .foreground and state.network_available and state.rpc.phase == .ready) };
+    if (!live) {
+        return try h.encode(a, m.ThreadView{ .orchestration = agents, .thread = thread_summary, .rows = background.rows[from..], .page = page_view, .turn = turn, .approval = t.approval, .usage = usage_, .stale = state.stale, .@"error" = t.@"error", .background_tasks = background.running });
+    }
     var hasher = std.hash.Wyhash.init(0);
-    hashRows(&hasher, rows[0..from]);
-    try view.object.put(a, "live_from", .{ .integer = @intCast(from) });
-    try view.object.put(a, "prefix_digest", .{ .string = try std.fmt.allocPrint(a, "{x:0>16}", .{hasher.final()}) });
+    hashRows(&hasher, background.rows[0..from]);
+    const digest = try std.fmt.allocPrint(a, "{x:0>16}", .{hasher.final()});
+    const LiveThreadView = struct {
+        thread: p.ThreadSummary,
+        rows: []const m.Row,
+        page: m.Page,
+        turn: ?m.Turn,
+        approval: ?m.Approval,
+        usage: ?m.Usage,
+        stale: bool,
+        @"error": ?h.LocalError,
+        background_tasks: []const m.BackgroundTask = &.{},
+        orchestration: ?m.Orchestration = null,
+        live_from: usize,
+        prefix_digest: []const u8,
+    };
+    return try h.encode(a, LiveThreadView{ .orchestration = agents, .thread = thread_summary, .rows = background.rows[from..], .page = page_view, .turn = turn, .approval = t.approval, .usage = usage_, .stale = state.stale, .@"error" = t.@"error", .background_tasks = background.running, .live_from = from, .prefix_digest = digest });
+}
+/// Pure query using the revision-1 workspace-qualified identity.
+pub fn query(a: A, state: *const h.State, selector: []const u8) E!?V {
+    const raw = (try queryJson(a, state, selector)) orelse return null;
+    return try h.parseLimit(a, raw, h.MAX_HTTP_INPUT);
 }
 /// Every field of a row value, strings fed whole (byte-wise hashing costs ~10 ms on 5 MB).
 fn hashRows(hasher: *std.hash.Wyhash, item: anytype) void {

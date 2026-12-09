@@ -120,11 +120,30 @@ internal class TranscriptModel(
     private val targetHostId: String? = null,
 ) : ViewModel(), MarkdownSource {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val mutableState = MutableStateFlow(TranscriptState(workspaceId, threadId))
-    val state = mutableState.asStateFlow()
-    private val visible = MutableStateFlow(false)
     val threadSelector = chatSelector("thread", workspaceId, threadId)
     val composerSelector = chatSelector("composer", workspaceId, threadId)
+    private val mutableState = MutableStateFlow(initialTranscriptState())
+    val state = mutableState.asStateFlow()
+    private val visible = MutableStateFlow(false)
+
+    private fun cachedViewsFor(hostId: String?): Pair<ChatThreadView?, ChatComposerView?> {
+        val views = hostId?.let(hosts::currentCoreOrNull)?.views?.value ?: return null to null
+        val thread = views[threadSelector]?.let { ThreadViewDecoder().decode(it) }
+        val composer = decodeComposer(views[composerSelector])
+        return thread to composer
+    }
+
+    private fun initialTranscriptState(): TranscriptState {
+        val initialHost = targetHostId ?: browse.value.hostId
+        val (cachedThread, cachedComposer) = cachedViewsFor(initialHost)
+        return TranscriptState(
+            workspaceId = workspaceId,
+            threadId = threadId,
+            browse = scopedBrowse(browse.value, initialHost?.let(hosts::currentCoreOrNull)?.hosts?.value?.data?.items?.firstOrNull()),
+            thread = cachedThread,
+            composer = cachedComposer,
+        )
+    }
 
     private var core: CoreHost? = null
     private val connected = MutableStateFlow<CoreHost?>(null)
@@ -167,9 +186,18 @@ internal class TranscriptModel(
 
     private suspend fun observe(id: String?) = coroutineScope {
         core = null; connected.value = null; focused = false; focusIntent = null; focusEpoch = -1; readyEpoch = 0; requestedCursor = null
-        mutableState.update { it.copy(browse = scopedBrowse(browse.value), thread=null, composer=null, focusError=null, fatal=false) }
+        val (seededThread, seededComposer) = cachedViewsFor(id)
+        mutableState.update {
+            it.copy(
+                browse = scopedBrowse(browse.value, id?.let(hosts::currentCoreOrNull)?.hosts?.value?.data?.items?.firstOrNull()),
+                thread = seededThread,
+                composer = seededComposer,
+                focusError = null,
+                fatal = false,
+            )
+        }
         if (id == null) return@coroutineScope
-        val host = try { hosts.core(id) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+        val host = hosts.currentCoreOrNull(id) ?: try { hosts.core(id) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
         if (host == null) { mutableState.update { it.copy(fatal=true) }; return@coroutineScope }
         core = host
         connected.value = host
