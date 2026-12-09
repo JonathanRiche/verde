@@ -1602,8 +1602,9 @@ test "live reply streams smoothly: LAN round trip" {
     var stats = try playStream(&f, s, 2, null);
     try stats.print(f.a(), "short rtt=4");
     try eql(s.full, stats.final);
-    // A fast link is still paced: several deltas per page, not one request per token.
-    try expect(stats.pages * 2 < s.at.len * 3 / 2 and try StreamStats.pct(f.a(), stats.gaps.items, 50) >= 40);
+    // A fast LAN link delivers promptly without spinning faster than the 25 ms tail pace.
+    try expect(stats.pages <= s.at.len + 2 and try StreamStats.pct(f.a(), stats.gaps.items, 50) >= 25);
+    try expect(try StreamStats.pct(f.a(), stats.lags.items, 95) <= 35);
     try expect(stats.reads <= stats.pages + 4);
 }
 
@@ -1795,7 +1796,7 @@ test "live reply cost on large transcripts stays bounded: small live view, bound
         if (print_stream_bench) std.debug.print("stream-bench cost rows={d} body_bytes={d}: page_handle_ms={d:.2} timer_handle_ms={d:.2} thread_query_ms={d:.2} thread_query_bytes={d} live_query_ms={d:.2} live_query_bytes={d} pace_ms={d}\n", .{ f.host.state.chat.threads[0].rows.len, c.view_bytes, c.handle_ms, c.idle_ms, c.query_ms, c.query_bytes, c.live_ms, c.live_bytes, c.pace_ms });
         // The streamed page re-sends the live rows only, and pages space out with size.
         try expect(c.live_bytes < 64 * 1024);
-        try expect(c.pace_ms == @min(100, @max(50, @as(i64, @intCast(c.view_bytes / 25_000)))));
+        try expect(c.pace_ms == @min(50, @max(25, @as(i64, @intCast(c.view_bytes / 50_000)))));
     }
 }
 
@@ -2772,4 +2773,286 @@ test "tail coalesces consecutive deltas, drops transient thinks, trims settled t
     const last_body = p.s(rows[rows.len - 1], "body");
     try expect(std.mem.count(u8, last_body, "tok ") == 50);
     try expect(std.mem.endsWith(u8, last_body, "more done"));
+}
+
+fn desktopRevealStep(revealed: usize, total: usize, dt_ms: f64) usize {
+    if (revealed >= total) return total;
+    const backlog = total - revealed;
+    if (backlog > 4096) return total;
+    if (revealed == 0) {
+        const initial: usize = @intFromFloat(@ceil(@max(1.0, 0.09 * dt_ms)));
+        return @min(total, initial);
+    }
+    const alpha = 1.0 - @exp(-dt_ms / 140.0);
+    const exp_step = @as(f64, @floatFromInt(backlog)) * alpha;
+    const min_step = 0.09 * dt_ms;
+    const advance: usize = @intFromFloat(@ceil(@max(1.0, @max(exp_step, min_step))));
+    return @min(total, revealed + advance);
+}
+
+test "benchmark streaming cadence across local WAN and long threads" {
+    const scenarios = [_]struct {
+        label: []const u8,
+        one_way_ms: i64,
+        long_thread: bool,
+        chunky_provider: bool,
+    }{
+        .{ .label = "local_small_rtt4", .one_way_ms = 2, .long_thread = false, .chunky_provider = false },
+        .{ .label = "local_2.5MB_rtt4", .one_way_ms = 2, .long_thread = true, .chunky_provider = false },
+        .{ .label = "wan_small_rtt80", .one_way_ms = 40, .long_thread = false, .chunky_provider = false },
+        .{ .label = "wan_2.5MB_rtt80", .one_way_ms = 40, .long_thread = true, .chunky_provider = false },
+        .{ .label = "wan_acp_chunky_rtt80", .one_way_ms = 40, .long_thread = false, .chunky_provider = true },
+    };
+
+    const md_tokens = [_][]const u8{
+        "Here ",      "is ",        "the ",              "**streaming** ", "cadence ",  "diagnosis ", "across ",    "desktop ",      "and ",         "mobile.\n\n",
+        "- First, ",  "check ",     "`chat.turn.tail` ", "pacing ",        "on ",       "long ",      "threads ",   "with ",         "heavy ",       "history.\n",
+        "- Second, ", "eliminate ", "redundant ",        "`composer:` ",   "and ",      "empty ",     "`thread:` ", "publications ", "per ",         "tick.\n",
+        "- Third, ",  "move ",      "**stateless** ",    "Markdown ",      "and ",      "highlight ", "queries ",   "off ",          "the ",         "serial ",
+        "core ",      "lane.\n\n",  "```zig\n",          "pub ",           "fn ",       "step(",      "revealed: ", "usize, ",       "total: ",      "usize) ",
+        "usize {\n",  "    if ",    "(revealed ",        ">= ",            "total) ",   "return ",    "total;\n",   "    return ",   "@min(total, ", "revealed ",
+        "+ ",         "4);\n",      "}\n",               "```\n\n",        "Finally, ", "pace ",      "visible ",   "character ",    "reveal ",      "at ",
+        "60 fps ",    "so ",        "even ",             "over ",          "an ",       "80 ms ",     "WAN ",       "link ",         "text ",        "flows ",
+        "smoothly ",  "without ",   "stalling ",         "or ",            "dropping ", "final ",     "bytes.",
+    };
+
+    for (scenarios) |sc| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        try f.open();
+        const a = f.a();
+
+        if (sc.long_thread) {
+            var tx = try h.Transaction.init(&f.host);
+            defer tx.deinit();
+            const ta = tx.allocator();
+            const count: usize = 500;
+            const rows = try ta.alloc(m.Row, count);
+            const prose = try ta.alloc(u8, 5000);
+            for (prose, 0..) |*ch, idx| ch.* = "Lorem ipsum dolor sit amet, consectetur.\n"[idx % 41];
+            for (rows, 0..) |*r, idx| {
+                r.* = .{
+                    .id = try std.fmt.allocPrint(ta, "hist-{d}", .{idx}),
+                    .role = if (idx % 2 == 0) "user" else "assistant",
+                    .body = try ta.dupe(u8, prose),
+                };
+            }
+            tx.state.chat.threads[0].rows = rows;
+            _ = try tx.commit(&f.host, a);
+        }
+
+        try f.seedTurn();
+
+        // Build deterministic source deltas (token-by-token every 25 ms, or ACP-style 5-token chunks every 125 ms).
+        var src_at: std.ArrayList(i64) = .empty;
+        var src_text: std.ArrayList([]const u8) = .empty;
+        var full_buf: std.ArrayList(u8) = .empty;
+        const start_ms = f.now + 100;
+        if (sc.chunky_provider) {
+            var idx: usize = 0;
+            var chunk_n: i64 = 0;
+            while (idx < md_tokens.len) : (chunk_n += 1) {
+                const end = @min(md_tokens.len, idx + 5);
+                var joined: std.ArrayList(u8) = .empty;
+                for (md_tokens[idx..end]) |tok| {
+                    try joined.appendSlice(a, tok);
+                    try full_buf.appendSlice(a, tok);
+                }
+                try src_at.append(a, start_ms + chunk_n * 125);
+                try src_text.append(a, joined.items);
+                idx = end;
+            }
+        } else {
+            for (md_tokens, 0..) |tok, idx| {
+                try src_at.append(a, start_ms + @as(i64, @intCast(idx)) * 25);
+                try src_text.append(a, tok);
+                try full_buf.appendSlice(a, tok);
+            }
+        }
+        const s: Stream = .{ .at = src_at.items, .text = src_text.items, .full = full_buf.items };
+
+        const Arrival = struct { at_ms: i64, bytes: usize, delta_bytes: usize };
+        var arrivals: std.ArrayList(Arrival) = .empty;
+        var tail_gaps: std.ArrayList(i64) = .empty;
+        var batch_bytes: std.ArrayList(i64) = .empty;
+        var thread_scopes: usize = 0;
+        var wasted_thread_scopes: usize = 0;
+        var composer_scopes: usize = 0;
+        var pages: usize = 0;
+        var total_handle_ms: f64 = 0;
+        var handle_calls: usize = 0;
+
+        var last_effect: []const u8 = "";
+        var sent_at: i64 = f.now;
+        var shown: usize = 0;
+        var last_shown_at: i64 = 0;
+        const done_at = s.at[s.at.len - 1] + 5;
+
+        while (true) {
+            const t = &f.host.state.chat.threads[0];
+            const call = f.find("chat.turn.tail") catch {
+                f.now = @max(f.now, t.retry_at);
+                const timer = for (f.host.state.pending) |pending| {
+                    if (pending.kind == .timer and h.eq(pending.purpose, "chat_retry")) break pending;
+                } else return error.MissingTimer;
+                const t0 = std.Io.Clock.awake.now(std.testing.io);
+                const tb = try f.event("timer_fired", .{ .timer_id = timer.id, .generation = try std.fmt.allocPrint(a, "{d}", .{timer.generation}) });
+                total_handle_ms += elapsedMs(t0);
+                handle_calls += 1;
+                const th_n = scopeReads(tb, "thread:");
+                thread_scopes += th_n;
+                wasted_thread_scopes += th_n;
+                composer_scopes += scopeReads(tb, "composer:");
+                continue;
+            };
+            if (!h.eq(call.effect_id, last_effect)) {
+                last_effect = try a.dupe(u8, call.effect_id);
+                sent_at = f.now;
+            }
+            const after: usize = @intCast(p.uint(p.get(try f.params("chat.turn.tail"), "after_seq")).?);
+            const arrive = sent_at + sc.one_way_ms;
+            const answer = if (after < s.at.len) @max(arrive, s.at[after]) else @max(arrive, done_at);
+            var events: std.ArrayList(V) = .empty;
+            var i = after;
+            while (i < s.at.len and s.at[i] <= answer) : (i += 1) {
+                try events.append(a, try f.value(.{ .seq = i + 1, .kind = "assistant_delta", .payload_json = try h.encode(a, .{ .text = s.text[i] }) }));
+            }
+            const finished = i == s.at.len and answer >= done_at;
+            if (finished) try events.append(a, try f.value(.{ .seq = s.at.len + 1, .kind = "completed", .payload_json = "{}" }));
+            f.now = @max(f.now, answer + sc.one_way_ms);
+
+            const t0 = std.Io.Clock.awake.now(std.testing.io);
+            const rb = try f.response("chat.turn.tail", try f.value(.{
+                .status = if (finished) "completed" else "running",
+                .events = events.items,
+                .has_more_events = false,
+                .result_reply_text = if (finished) s.full else null,
+            }), null);
+            total_handle_ms += elapsedMs(t0);
+            handle_calls += 1;
+            pages += 1;
+
+            const th_n = scopeReads(rb, "thread:");
+            thread_scopes += th_n;
+            composer_scopes += scopeReads(rb, "composer:");
+
+            var body: []const u8 = "";
+            for (f.host.state.chat.threads[0].overlay) |r| if (h.eq(r.role, "assistant")) {
+                body = r.body;
+            };
+            if (body.len > shown) {
+                const delta = body.len - shown;
+                try arrivals.append(a, .{ .at_ms = f.now, .bytes = body.len, .delta_bytes = delta });
+                try batch_bytes.append(a, @intCast(delta));
+                if (shown > 0) try tail_gaps.append(a, f.now - last_shown_at);
+                shown = body.len;
+                last_shown_at = f.now;
+            } else if (!finished) {
+                wasted_thread_scopes += th_n;
+            }
+            if (finished) {
+                try eql(s.full, body);
+                break;
+            }
+        }
+
+        // Simulate 60 fps display cadence: raw (no smoother) vs Desktop-parity exponential reveal.
+        var smooth_gaps: std.ArrayList(i64) = .empty;
+        var smooth_bytes: std.ArrayList(i64) = .empty;
+        var revealed: usize = 0;
+        var arr_idx: usize = 0;
+        var target: usize = 0;
+        var smooth_first_ms: i64 = 0;
+        var smooth_last_ms: i64 = 0;
+        var last_frame_update_ms: i64 = 0;
+        const first_src = s.at[0];
+        const last_src = s.at[s.at.len - 1];
+        const finished_at = arrivals.items[arrivals.items.len - 1].at_ms;
+        var frame_ms = first_src;
+        while (frame_ms <= finished_at + 1000) : (frame_ms += 16) {
+            while (arr_idx < arrivals.items.len and arrivals.items[arr_idx].at_ms <= frame_ms) : (arr_idx += 1) {
+                target = arrivals.items[arr_idx].bytes;
+            }
+            const next = if (frame_ms >= finished_at and arr_idx == arrivals.items.len)
+                target
+            else
+                desktopRevealStep(revealed, target, 16.0);
+            if (next > revealed) {
+                const diff = next - revealed;
+                try smooth_bytes.append(a, @intCast(diff));
+                if (revealed == 0) smooth_first_ms = frame_ms - first_src else try smooth_gaps.append(a, frame_ms - last_frame_update_ms);
+                last_frame_update_ms = frame_ms;
+                smooth_last_ms = frame_ms;
+                revealed = next;
+            }
+            if (revealed == s.full.len and arr_idx == arrivals.items.len) break;
+        }
+        try expect(revealed == s.full.len);
+
+        // Measure JNI Transaction clone cost (simulating Android hostQuery BEFORE) vs direct host.query + markdown.
+        const live_sel = try chat.selectorFor(a, "thread_live", ws, thread);
+        const clone_t0 = std.Io.Clock.awake.now(std.testing.io);
+        for (0..10) |_| {
+            var tx = try h.Transaction.init(&f.host);
+            tx.deinit();
+        }
+        const jni_clone_ms = elapsedMs(clone_t0) / 10.0;
+
+        const q_t0 = std.Io.Clock.awake.now(std.testing.io);
+        for (0..10) |_| {
+            _ = try f.host.query(live_sel, a);
+        }
+        const direct_live_q_ms = elapsedMs(q_t0) / 10.0;
+
+        const md_req = try h.encode(a, .{ .utility = "markdown", .text = s.full, .streaming = true });
+        const md_t0 = std.Io.Clock.awake.now(std.testing.io);
+        for (0..10) |_| {
+            const out = try @import("rendering.zig").renderQueryJson(a, md_req);
+            try expect(out.len > 0);
+        }
+        const md_host_q_ms = elapsedMs(md_t0) / 10.0;
+
+        // Streaming deltas must not churn composer scopes (at most 1 on turn completion).
+        try expect(composer_scopes <= 1);
+        try expect(wasted_thread_scopes == 0);
+
+        const raw_first_ms = arrivals.items[0].at_ms - first_src;
+        const raw_final_ms = finished_at - last_src;
+        const smooth_final_ms = smooth_last_ms - last_src;
+        const mean_raw_bytes = @as(f64, @floatFromInt(s.full.len)) / @as(f64, @floatFromInt(batch_bytes.items.len));
+        const mean_smooth_bytes = @as(f64, @floatFromInt(s.full.len)) / @as(f64, @floatFromInt(smooth_bytes.items.len));
+
+        std.debug.print(
+            "CADENCE {s}: pages={d} thread_scopes={d} wasted_thread={d} composer_scopes={d} avg_handle_ms={d:.2} jni_clone_ms={d:.2} direct_live_q_ms={d:.2} md_host_q_ms={d:.2} | RAW first={d}ms final={d}ms updates={d} gap_p50={d} gap_p95={d} gap_max={d} bytes_mean={d:.1} bytes_p95={d} bytes_max={d} | SMOOTH first={d}ms final={d}ms updates={d} gap_p50={d} gap_p95={d} gap_max={d} bytes_mean={d:.1} bytes_p95={d} bytes_max={d}\n",
+            .{
+                sc.label,
+                pages,
+                thread_scopes,
+                wasted_thread_scopes,
+                composer_scopes,
+                total_handle_ms / @as(f64, @floatFromInt(handle_calls)),
+                jni_clone_ms,
+                direct_live_q_ms,
+                md_host_q_ms,
+                raw_first_ms,
+                raw_final_ms,
+                batch_bytes.items.len,
+                try StreamStats.pct(a, tail_gaps.items, 50),
+                try StreamStats.pct(a, tail_gaps.items, 95),
+                try StreamStats.pct(a, tail_gaps.items, 100),
+                mean_raw_bytes,
+                try StreamStats.pct(a, batch_bytes.items, 95),
+                try StreamStats.pct(a, batch_bytes.items, 100),
+                smooth_first_ms,
+                smooth_final_ms,
+                smooth_bytes.items.len,
+                try StreamStats.pct(a, smooth_gaps.items, 50),
+                try StreamStats.pct(a, smooth_gaps.items, 95),
+                try StreamStats.pct(a, smooth_gaps.items, 100),
+                mean_smooth_bytes,
+                try StreamStats.pct(a, smooth_bytes.items, 95),
+                try StreamStats.pct(a, smooth_bytes.items, 100),
+            },
+        );
+    }
 }

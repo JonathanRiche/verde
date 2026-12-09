@@ -183,3 +183,33 @@ fn hasKind(spans: []const rendering.Span, kind: []const u8) bool {
     for (spans) |span| if (rendering.eq(span.kind, kind)) return true;
     return false;
 }
+
+test "streaming markdown holds unstable syntax and styles unclosed emphasis via stateless vc_render_query" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Unclosed bold gets optimistic strong styling when streaming=true.
+    const bold = try rendering.markdown.renderOptions(a, "Hello **world", true);
+    try expect(find(bold.nodes, "strong") != null);
+
+    // Incomplete link tail is held back while streaming instead of flashing raw `[label](ht`.
+    const partial_link = try rendering.markdown.renderOptions(a, "Check [docs](https://ex", true);
+    const para = find(partial_link.nodes, "paragraph").?;
+    const txt = find(para.children, "text").?.text.?;
+    try eql("Check ", txt);
+
+    // Final non-streaming render keeps full text.
+    const committed = try rendering.markdown.renderOptions(a, "Check [docs](https://example.com)", false);
+    try expect(find(committed.nodes, "link") != null);
+
+    // Stateless C ABI works without any host instance.
+    var buf: abi.Buf = .{};
+    const req = "{\"utility\":\"markdown\",\"text\":\"**live\",\"streaming\":true}";
+    try expect(abi.vcRenderQuery(req.ptr, req.len, &buf) == 0);
+    defer abi.vcBufFree(buf);
+    const parsed = try host.parse(a, buf.ptr.?[0..buf.len]);
+    try expect(parsed.object.get("error").? == .null);
+    const nodes = parsed.object.get("data").?.object.get("nodes").?.array.items;
+    try expect(nodes.len == 1);
+}

@@ -100,6 +100,29 @@ pub fn hostHandle(env: Env, _: jclass, token: i64, array: jobject, out_status: j
 pub fn hostQuery(env: Env, _: jclass, token: i64, array: jobject, out_status: jobject) callconv(.c) jobject {
     return hostCall(env, token, array, out_status, true);
 }
+/// Kotlin: @JvmStatic external fun renderQuery(selector: ByteArray, status: IntArray): ByteArray?
+/// Pure K-11 rendering utility query; needs no host handle and is safe off the serial core thread.
+pub fn renderQuery(env: Env, _: jclass, array: jobject, out_status: jobject) callconv(.c) jobject {
+    if (!setStatus(env, out_status, 1)) return null;
+    const input = copyInput(env, array, core.MAX_INPUT) catch |err| {
+        _ = setStatus(env, out_status, abi.status(err));
+        return null;
+    };
+    defer std.heap.c_allocator.free(input);
+    var buf: abi.Buf = .{};
+    const code = abi.vcRenderQuery(input.ptr, input.len, &buf);
+    defer abi.vcBufFree(buf);
+    if (code != 0) {
+        _ = setStatus(env, out_status, code);
+        return null;
+    }
+    const result = copyOutput(env, buf.ptr.?[0..buf.len]) orelse {
+        _ = setStatus(env, out_status, 3);
+        return null;
+    };
+    if (!setStatus(env, out_status, 0)) return null;
+    return result;
+}
 /// Kotlin: @JvmStatic external fun pushOpen(json: ByteArray, status: IntArray): ByteArray?
 /// Pure K-17 decrypt for the messaging service; no host handle is needed.
 pub fn pushOpen(env: Env, _: jclass, array: jobject, out_status: jobject) callconv(.c) jobject {
@@ -135,6 +158,22 @@ fn hostCall(env: Env, token: i64, array: jobject, out_status: jobject, query: bo
         return null;
     };
     defer std.heap.c_allocator.free(input);
+    if (query) {
+        // Queries are pure reads and never mutate host state; skip cloning the full state.
+        var buf: abi.Buf = .{};
+        const code = abi.vcHostQuery(host, input.ptr, input.len, &buf);
+        defer abi.vcBufFree(buf);
+        if (code != 0) {
+            _ = setStatus(env, out_status, code);
+            return null;
+        }
+        const result = copyOutput(env, buf.ptr.?[0..buf.len]) orelse {
+            _ = setStatus(env, out_status, 3);
+            return null;
+        };
+        if (!setStatus(env, out_status, 0)) return null;
+        return result;
+    }
     // Stage a private host until the JVM also owns a complete result. JNI OOM
     // cannot consume the event or lose the batch after the C allocation succeeds.
     const tx = core.Transaction.init(host) catch |err| {
@@ -153,7 +192,7 @@ fn hostCall(env: Env, token: i64, array: jobject, out_status: jobject, query: bo
         staged.blobs = .empty;
     };
     var buf: abi.Buf = .{};
-    const code = if (query) abi.vcHostQuery(&staged, input.ptr, input.len, &buf) else abi.vcHostHandle(&staged, input.ptr, input.len, &buf);
+    const code = abi.vcHostHandle(&staged, input.ptr, input.len, &buf);
     defer abi.vcBufFree(buf);
     if (code != 0) {
         _ = setStatus(env, out_status, code);
@@ -164,12 +203,10 @@ fn hostCall(env: Env, token: i64, array: jobject, out_status: jobject, query: bo
         return null;
     };
     if (!setStatus(env, out_status, 0)) return null;
-    if (!query) {
-        const old = host.*;
-        host.* = staged;
-        staged = old;
-        adopted = true;
-    }
+    const old = host.*;
+    host.* = staged;
+    staged = old;
+    adopted = true;
     return result;
 }
 
@@ -247,6 +284,11 @@ test "JNI host wrappers copy inputs and outputs and roll back JVM allocation fai
     try std.testing.expect(termResize(&table, null, term_token, 0, 2) == 1);
     try std.testing.expect(termResize(&table, null, term_token, 10, 2) == 0);
     try std.testing.expect(termScroll(&table, null, term_token, 1) == 0);
+
+    // Stateless renderQuery needs no host handle and preserves streaming markdown options.
+    Vm.input = "{\"utility\":\"markdown\",\"text\":\"**live\",\"streaming\":true}";
+    try std.testing.expect(renderQuery(&table, null, input, out_status) != null and Vm.code == 0);
+    try std.testing.expect(std.mem.indexOf(u8, Vm.output[0..Vm.output_len], "\"kind\":\"strong\"") != null);
 }
 
 fn termPointer(token: i64) ?*abi.terminal.Terminal {

@@ -20,6 +20,7 @@ comptime {
     @export(&vcHostFree, .{ .name = "vc_host_free" });
     @export(&vcHostHandle, .{ .name = "vc_host_handle" });
     @export(&vcHostQuery, .{ .name = "vc_host_query" });
+    @export(&vcRenderQuery, .{ .name = "vc_render_query" });
     @export(&vcTermNew, .{ .name = "vc_term_new" });
     @export(&vcTermFree, .{ .name = "vc_term_free" });
     @export(&vcTermWrite, .{ .name = "vc_term_write" });
@@ -40,6 +41,7 @@ comptime {
         @export(&jni.hostFree, .{ .name = "Java_dev_verdeai_core_Native_hostFree" });
         @export(&jni.hostHandle, .{ .name = "Java_dev_verdeai_core_Native_hostHandle" });
         @export(&jni.hostQuery, .{ .name = "Java_dev_verdeai_core_Native_hostQuery" });
+        @export(&jni.renderQuery, .{ .name = "Java_dev_verdeai_core_Native_renderQuery" });
         @export(&javaNativeVersion, .{ .name = "Java_dev_verdeai_core_Native_version" });
         @export(&jni.pushOpen, .{ .name = "Java_dev_verdeai_core_Native_pushOpen" });
     }
@@ -125,6 +127,16 @@ pub fn vcHostQuery(host: ?*engine.Host, ptr: ?[*]const u8, len: usize, out: ?*Bu
     const h = host orelse return 1;
     const input = inputSlice(ptr, len) catch |err| return status(err);
     const bytes = h.query(input, std.heap.c_allocator) catch |err| return status(err);
+    result.* = .{ .ptr = bytes.ptr, .len = bytes.len };
+    return 0;
+}
+/// Pure K-11 rendering utility query (markdown, highlight, diff, diff_index); no host state,
+/// safe to call concurrently from background threads without serializing on `vc_host`.
+pub fn vcRenderQuery(ptr: ?[*]const u8, len: usize, out: ?*Buf) callconv(.c) i32 {
+    const result = out orelse return 1;
+    result.* = .{};
+    const input = inputSlice(ptr, len) catch |err| return status(err);
+    const bytes = @import("rendering.zig").renderQueryJson(std.heap.c_allocator, input) catch |err| return status(err);
     result.* = .{ .ptr = bytes.ptr, .len = bytes.len };
     return 0;
 }

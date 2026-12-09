@@ -27,6 +27,8 @@ interface CoreBridge {
     fun handle(host: Long, event: ByteArray): ByteArray
     fun query(host: Long, selector: String): ByteArray
     fun free(host: Long)
+    /** Stateless K-11 rendering query (safe off the serial core thread); null falls back to [query]. */
+    fun renderQuery(selector: String): ByteArray? = null
 }
 
 class CoreFailure(val status: Int) : Exception("core_call_failed")
@@ -48,6 +50,12 @@ object JniCoreBridge : CoreBridge {
     override fun query(host: Long, selector: String): ByteArray {
         val status = IntArray(1)
         val bytes = Native.hostQuery(host, selector.encodeToByteArray(), status)
+        if (status[0] != 0 || bytes == null) throw CoreFailure(status[0])
+        return bytes
+    }
+    override fun renderQuery(selector: String): ByteArray {
+        val status = IntArray(1)
+        val bytes = Native.renderQuery(selector.encodeToByteArray(), status)
         if (status[0] != 0 || bytes == null) throw CoreFailure(status[0])
         return bytes
     }
@@ -223,6 +231,16 @@ class CoreHost private constructor(
         catch (_: Exception) { throw CoreFailure(-1) }
     }
 
+    /** Stateless K-11 rendering utility query (markdown, highlight, diff, diff_index) off the serial core thread. */
+    suspend fun renderQuery(selector: String): JsonElement {
+        check(!closed) { "host_closed" }
+        val direct = withContext(Dispatchers.Default) {
+            try { core.renderQuery(selector)?.let { CoreJson.parseToJsonElement(it.decodeToString()) } }
+            catch (_: Exception) { throw CoreFailure(-1) }
+        }
+        return direct ?: query(selector)
+    }
+
     /**
      * Re-reads Home and Workspaces after an open chat's turn or approval changes. The core folds the
      * live chat turn into those projections (a resolved approval clears "needs you" at once), but
@@ -354,6 +372,7 @@ class CoreHost private constructor(
         check(batch.api_version == 1L) { "unsupported_core_revision" }
         for (effect in batch.effects) {
             if (effect is EffectStateChanged) {
+                if (effect.scopes.isEmpty()) continue
                 val updated = mutableViews.value.toMutableMap()
                 var nextHosts = mutableHosts.value
                 var nextOperations = mutableOperations.value

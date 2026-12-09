@@ -720,7 +720,7 @@ internal fun MessageRow(row: ChatRow, ctx: TranscriptContext) {
                 // transcriptBodyUsesMarkdown), so `code` and **bold** in a prompt render. It is safe
                 // by construction: only http(s)/mailto links are tappable and remote images never load.
                 CompositionLocalProvider(LocalBlockPress provides pressBlock) {
-                    MarkdownText(streamTail(row.copy(body = body)), ctx.model, ctx.onCitation)
+                    MarkdownText(streamTail(row.copy(body = body)), ctx.model, ctx.onCitation, streaming = row.delivery == "streaming")
                 }
             }
             ReactionChips(row)
@@ -769,7 +769,7 @@ internal fun ThinkCard(row: ChatRow, ctx: TranscriptContext) {
             Chevron(disclosure.expanded)
         }
         if (disclosure.expanded && row.body.isNotEmpty()) {
-            MarkdownText(streamTail(row), ctx.model, ctx.onCitation, Modifier.padding(start = 12.dp, top = 4.dp))
+            MarkdownText(streamTail(row), ctx.model, ctx.onCitation, Modifier.padding(start = 12.dp, top = 4.dp), streaming = row.delivery == "streaming")
         }
     }
 }

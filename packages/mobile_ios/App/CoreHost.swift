@@ -8,6 +8,13 @@ protocol HostCore: AnyObject {
     func handle(_ event: Data) throws -> Data
     func query(_ selector: String) throws -> Data
     func close()
+    /// True when stateless rendering utilities (`markdown`, `highlight`, `diff`, `diff_index`)
+    /// can bypass the serialized actor and call `vc_render_query` directly on any thread.
+    var supportsDirectRenderQuery: Bool { get }
+}
+
+extension HostCore {
+    var supportsDirectRenderQuery: Bool { false }
 }
 
 private struct RejectedEvent: Error { let status: Int32 }
@@ -27,8 +34,24 @@ final class NativeHostCore: HostCore {
         guard status == 0 else { throw CoreBridgeError.status(status) }
     }
 
+    var supportsDirectRenderQuery: Bool { true }
+
     func handle(_ event: Data) throws -> Data { try call(event, query: false) }
     func query(_ selector: String) throws -> Data { try call(Data(selector.utf8), query: true) }
+
+    /// Stateless K-11 rendering utility query (`vc_render_query`): thread-safe and off-actor.
+    static func renderQuery(_ selector: String) throws -> Data {
+        let input = Data(selector.utf8)
+        var output = vc_buf(ptr: nil, len: 0)
+        defer { vc_buf_free(output) }
+        let status = input.withUnsafeBytes { bytes in
+            let pointer = bytes.bindMemory(to: UInt8.self).baseAddress
+            return vc_render_query(pointer, input.count, &output)
+        }
+        guard status == 0 else { throw CoreBridgeError.status(status) }
+        guard let pointer = output.ptr else { throw CoreBridgeError.invalidOutput }
+        return Data(bytes: pointer, count: output.len)
+    }
     private func call(_ input: Data, query: Bool) throws -> Data {
         guard let handle else { throw CoreBridgeError.closed }
         var output = vc_buf(ptr: nil, len: 0)
@@ -164,6 +187,7 @@ extension CoreTransport {
 
 actor CoreHost {
     private let core: HostCore
+    nonisolated let supportsDirectRenderQuery: Bool
     private let transport: CoreTransport
     private let storage: SecureStorage
     private let store: CoreViewStore
@@ -187,6 +211,7 @@ actor CoreHost {
          terminals: TerminalBridge = NativeTerminalBridge.shared,
          uptimeMs: @escaping () -> Int64 = { Int64(ProcessInfo.processInfo.systemUptime * 1000) }) {
         self.core = core
+        self.supportsDirectRenderQuery = core.supportsDirectRenderQuery
         self.store = store
         self.transport = transport
         self.storage = storage

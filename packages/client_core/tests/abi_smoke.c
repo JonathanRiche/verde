@@ -68,6 +68,12 @@ int main(int argc, char **argv) {
     const unsigned char utility[] = "{\"utility\":\"markdown\",\"text\":\"# hello\"}";
     vc_buf rendered = {0};
     if (vc_host_query(host, utility, sizeof(utility)-1, &rendered) || !rendered.len) return 9;
+    const unsigned char stream_utility[] = "{\"utility\":\"markdown\",\"text\":\"**hello\",\"streaming\":true}";
+    vc_buf stream_rendered = {0};
+    if (vc_render_query(stream_utility, sizeof(stream_utility)-1, &stream_rendered) || !stream_rendered.len) return 25;
+    if (!contains(stream_rendered, "\"kind\":\"strong\"")) return 26;
+    vc_buf_free(stream_rendered);
+    if (vc_render_query(NULL, 1, &stream_rendered) != 1 || stream_rendered.ptr) return 27;
     if (vc_host_handle(host, stop, sizeof(stop)-1, &batch)) return 6;
     vc_buf_free(batch);
     vc_host_free(host);

@@ -24,11 +24,21 @@ pub const Node = struct {
 pub const Markdown = struct { nodes: []const Node };
 
 pub fn render(a: A, source: []const u8) Error!Markdown {
+    return renderOptions(a, source, false);
+}
+
+/// Streaming renders hold back incomplete trailing syntax (`zig_markdown.streamingHoldLength`)
+/// and optimistically close unclosed inline markers (`parseStreaming`), matching desktop.
+pub fn renderOptions(a: A, source: []const u8, streaming: bool) Error!Markdown {
+    const visible = if (streaming) blk: {
+        const hold = @min(source.len, md.streamingHoldLength(source));
+        break :blk source[0 .. source.len - hold];
+    } else source;
     // Bound recursive work before entering the shared parser (which has no
     // configurable nesting limit). Long prose/code lines remain unrestricted.
     var paragraph_markers: usize = 0;
     var fence: ?u8 = null;
-    var lines = std.mem.splitScalar(u8, source, '\n');
+    var lines = std.mem.splitScalar(u8, visible, '\n');
     while (lines.next()) |line| {
         const trimmed = std.mem.trimStart(u8, line, " \t>");
         if (std.mem.startsWith(u8, trimmed, "```") or std.mem.startsWith(u8, trimmed, "~~~")) {
@@ -52,19 +62,19 @@ pub fn render(a: A, source: []const u8) Error!Markdown {
     // Protect directive attributes from markdown emphasis (filenames may contain
     // underscores, brackets, or stars). Equal-length masking preserves offsets;
     // code and text leaves are restored from the original source below.
-    const masked = try a.dupe(u8, source);
+    const masked = try a.dupe(u8, visible);
     var search: usize = 0;
-    while (std.mem.indexOfPos(u8, source, search, ":codex-file-citation{")) |pos| {
-        const end = std.mem.indexOfScalarPos(u8, source, pos, '}') orelse break;
-        if (std.mem.indexOfScalar(u8, source[pos..end], '\n') == null) @memset(masked[pos .. end + 1], 'X');
+    while (std.mem.indexOfPos(u8, visible, search, ":codex-file-citation{")) |pos| {
+        const end = std.mem.indexOfScalarPos(u8, visible, pos, '}') orelse break;
+        if (std.mem.indexOfScalar(u8, visible[pos..end], '\n') == null) @memset(masked[pos .. end + 1], 'X');
         search = end + 1;
     }
-    var document = try md.parse(a, masked);
+    var document = if (streaming) try md.parseStreaming(a, masked) else try md.parse(a, masked);
     defer document.deinit(a);
-    var builder: Builder = .{ .a = a, .source = source, .masked = masked };
+    var builder: Builder = .{ .a = a, .source = visible, .masked = masked };
     const children = try builder.blocks(document.blocks, 0);
     const nodes = try a.alloc(Node, 1);
-    nodes[0] = .{ .kind = "document", .start = 0, .end = source.len, .children = children };
+    nodes[0] = .{ .kind = "document", .start = 0, .end = visible.len, .children = children };
     return .{ .nodes = nodes };
 }
 

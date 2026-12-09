@@ -17,17 +17,58 @@ pub const MAX_OUTPUT = 1024 * 1024;
 pub const Span = struct { start: usize, end: usize, kind: []const u8 };
 pub const Highlight = struct { spans: []const Span };
 pub const Result = struct { data: V = .null, failure: ?host.LocalError = null };
+pub const JsonResult = struct { data_json: ?[]const u8 = null, failure: ?host.LocalError = null };
 pub const Error = error{ OutOfMemory, InvalidInput, ResourceLimit };
 
 pub fn query(a: A, request: V) host.ApiError!Result {
-    return queryInner(a, request) catch |err| switch (err) {
+    const json_res = try queryJsonInner(a, request);
+    if (json_res.failure) |f| return .{ .failure = f };
+    const bytes = json_res.data_json orelse return .{};
+    const parsed = std.json.parseFromSliceLeaky(V, a, bytes, .{}) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => .{ .failure = .{ .code = "invalid_input", .message = "Malformed rendering input." } },
+    };
+    return .{ .data = parsed };
+}
+
+/// Single-pass query envelope for `vc_host_query` and stateless `vc_render_query`.
+/// Avoids parsing the freshly serialized AST/spans back into `std.json.Value` just to re-encode.
+pub fn queryEnvelope(output_allocator: A, a: A, revision: u64, selector: []const u8) host.ApiError![]u8 {
+    const request = try host.parse(a, selector);
+    const res = try queryJsonInner(a, request);
+    if (res.failure) |f| {
+        const rev = std.fmt.allocPrint(a, "{d}", .{revision}) catch return error.OutOfMemory;
+        return host.encode(output_allocator, .{ .api_version = 1, .revision = rev, .data = @as(V, .null), .@"error" = f });
+    }
+    return std.fmt.allocPrint(output_allocator, "{{\"api_version\":1,\"revision\":\"{d}\",\"data\":{s},\"error\":null}}", .{ revision, res.data_json orelse "null" }) catch return error.OutOfMemory;
+}
+
+/// Stateless entry point for `vc_render_query`: runs on any thread without touching `Host`.
+pub fn renderQueryJson(output_allocator: A, selector: []const u8) host.ApiError![]u8 {
+    var arena = std.heap.ArenaAllocator.init(output_allocator);
+    defer arena.deinit();
+    return queryEnvelope(output_allocator, arena.allocator(), 0, selector);
+}
+
+fn queryJsonInner(a: A, request: V) host.ApiError!JsonResult {
+    return queryInnerBytes(a, request) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.ResourceLimit => .{ .failure = .{ .code = "resource_limit", .message = "Rendering budget exceeded." } },
         error.InvalidInput => .{ .failure = .{ .code = "invalid_input", .message = "Malformed rendering input." } },
     };
 }
 
-fn queryInner(a: A, request: V) Error!Result {
+fn optionalBool(v: V, key: []const u8) Error!bool {
+    if (v != .object) return error.InvalidInput;
+    const f = v.object.get(key) orelse return false;
+    return switch (f) {
+        .bool => |b| b,
+        .null => false,
+        else => error.InvalidInput,
+    };
+}
+
+fn queryInnerBytes(a: A, request: V) Error!JsonResult {
     const utility = try string(request, "utility");
     if (eq(utility, "selection_prompt")) {
         const parsed = std.json.parseFromValueLeaky(selection_prompt.Request, a, request, .{ .ignore_unknown_fields = true }) catch |err| return switch (err) {
@@ -35,9 +76,7 @@ fn queryInner(a: A, request: V) Error!Result {
             else => error.InvalidInput,
         };
         const text = try selection_prompt.format(a, parsed);
-        var object: std.json.ObjectMap = .empty;
-        try object.put(a, "text", .{ .string = text });
-        return .{ .data = .{ .object = object } };
+        return .{ .data_json = try encode(a, .{ .text = text }) };
     }
     if (eq(utility, "diff_comment")) {
         const parsed = std.json.parseFromValueLeaky(diff_comment.QueryRequest, a, request, .{ .ignore_unknown_fields = true }) catch |err| return switch (err) {
@@ -45,10 +84,7 @@ fn queryInner(a: A, request: V) Error!Result {
             else => error.InvalidInput,
         };
         const result = try diff_comment.query(a, parsed);
-        var object: std.json.ObjectMap = .empty;
-        try object.put(a, "text", .{ .string = result.text });
-        try object.put(a, "target_thread_id", if (result.target_thread_id) |id| .{ .string = id } else .null);
-        return .{ .data = .{ .object = object } };
+        return .{ .data_json = try encode(a, .{ .text = result.text, .target_thread_id = result.target_thread_id }) };
     }
     if (!eq(utility, "markdown") and !eq(utility, "highlight") and !eq(utility, "diff") and !eq(utility, "diff_index"))
         return .{ .failure = .{ .code = "unsupported", .message = "Unknown rendering utility." } };
@@ -59,15 +95,12 @@ fn queryInner(a: A, request: V) Error!Result {
     const bytes = if (eq(utility, "diff_index"))
         try encode(a, try diff.index(a, text))
     else if (eq(utility, "markdown"))
-        try encode(a, try markdown.render(a, text))
+        try encode(a, try markdown.renderOptions(a, text, try optionalBool(request, "streaming")))
     else if (eq(utility, "diff"))
         try encode(a, try diff.render(a, text))
     else
         try encode(a, try highlight(a, text, try string(request, "language")));
-    return .{ .data = std.json.parseFromSliceLeaky(V, a, bytes, .{}) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.InvalidInput,
-    } };
+    return .{ .data_json = bytes };
 }
 
 fn encode(a: A, value: anytype) Error![]const u8 {

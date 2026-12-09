@@ -138,12 +138,13 @@ private struct UtilitySelector: Encodable {
     let utility: String
     let text: String
     var language: String?
+    var streaming: Bool? = nil
 }
 
-private func utilitySelector(_ utility: String, _ text: String, language: String? = nil) -> String {
+private func utilitySelector(_ utility: String, _ text: String, language: String? = nil, streaming: Bool? = nil) -> String {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.withoutEscapingSlashes]
-    let data = (try? encoder.encode(UtilitySelector(utility: utility, text: text, language: language))) ?? Data()
+    let data = (try? encoder.encode(UtilitySelector(utility: utility, text: text, language: language, streaming: streaming))) ?? Data()
     return String(decoding: data, as: UTF8.self)
 }
 
@@ -646,6 +647,16 @@ final class TranscriptModel: DiffRenderSource {
         return result
     }
 
+    /// Streaming tail render: uses `streaming: true` (stable hold + optimistic inline styles)
+    /// and skips LRU cache insertion so ephemeral streaming prefixes never evict settled messages.
+    func markdownStreaming(_ text: String) async -> RenderResult<[MdBlock]> {
+        if let cached = markdownCache[text] { return cached }
+        guard let host else { return RenderResult(nil) }
+        return RenderResult(await utility(host, utilitySelector("markdown", text, streaming: true)) { data in
+            try JSONDecoder().decode(MarkdownQuery.self, from: data).data.map { markdownBlocks($0.nodes) }
+        })
+    }
+
     func cachedHighlight(_ code: String, language: String) -> RenderResult<[RenderSpan]>? { highlightCache[language + "\u{0}" + code] }
 
     func highlight(_ code: String, language: String) async -> RenderResult<[RenderSpan]> {
@@ -657,6 +668,16 @@ final class TranscriptModel: DiffRenderSource {
         })
         highlightCache[key] = result
         return result
+    }
+
+    /// Streaming code-block highlight: skips LRU insertion for ephemeral streaming code prefixes.
+    func highlightStreaming(_ code: String, language: String) async -> RenderResult<[RenderSpan]> {
+        let key = language + "\u{0}" + code
+        if let cached = highlightCache[key] { return cached }
+        guard let host else { return RenderResult(nil) }
+        return RenderResult(await utility(host, utilitySelector("highlight", code, language: language)) { data in
+            try JSONDecoder().decode(HighlightQuery.self, from: data).data?.spans
+        })
     }
 
     func cachedDiff(_ text: String) -> RenderResult<DiffView>? { diffCache[text] }
@@ -686,7 +707,14 @@ final class TranscriptModel: DiffRenderSource {
 
     private func utility<T>(_ host: CoreHost, _ selector: String, limit: Int = TranscriptModel.maxRenderSelector,
                             _ transform: @escaping (Data) throws -> T?) async -> T? {
-        guard selector.utf8.count <= limit, let data = try? await host.query(selector) else { return nil }
+        guard selector.utf8.count <= limit else { return nil }
+        if host.supportsDirectRenderQuery {
+            return await Task.detached(priority: .userInitiated) {
+                guard let data = try? NativeHostCore.renderQuery(selector) else { return nil }
+                return try? transform(data)
+            }.value ?? nil
+        }
+        guard let data = try? await host.query(selector) else { return nil }
         return await decodeDetached(data, transform)
     }
 }

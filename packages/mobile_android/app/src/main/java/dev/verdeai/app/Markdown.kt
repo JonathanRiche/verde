@@ -1,5 +1,7 @@
 package dev.verdeai.app
 
+import android.animation.ValueAnimator
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.conflate
 
 import androidx.compose.foundation.background
@@ -53,11 +55,13 @@ internal data class MdStyle(val link: Color, val codeBackground: Color, val code
 internal interface HighlightSource {
     fun cachedHighlight(code: String, language: String): RenderResult<List<RenderSpan>>?
     suspend fun highlight(code: String, language: String): RenderResult<List<RenderSpan>>
+    suspend fun highlightStreaming(code: String, language: String): RenderResult<List<RenderSpan>> = highlight(code, language)
 }
 
 internal interface MarkdownSource : HighlightSource {
     fun cachedMarkdown(text: String): RenderResult<List<MarkdownNode>>?
     suspend fun markdown(text: String): RenderResult<List<MarkdownNode>>
+    suspend fun markdownStreaming(text: String): RenderResult<List<MarkdownNode>> = markdown(text)
 }
 
 /** Only the link schemes the core admits are ever made tappable. */
@@ -246,35 +250,115 @@ internal const val PLAIN_TAG = "plain-text"
 
 /** Renders [text] from the core's markdown AST, falling back to the literal source. */
 @Composable
-internal fun MarkdownText(text: String, model: MarkdownSource, onCitation: (FileCitation) -> Unit, modifier: Modifier = Modifier) {
-    val latestText by rememberUpdatedState(text)
-    // Let one parse finish, then take the newest body. Restarting on every delta
-    // leaves obsolete native queries ahead of input and may starve rendering.
-    val result by produceState(model.cachedMarkdown(text), model) {
-        snapshotFlow { latestText }.conflate().collect { value = model.markdown(it) }
+internal fun MarkdownText(
+    text: String,
+    model: MarkdownSource,
+    onCitation: (FileCitation) -> Unit,
+    modifier: Modifier = Modifier,
+    streaming: Boolean = false,
+) {
+    if (!streaming) {
+        val latestText by rememberUpdatedState(text)
+        // Let one parse finish, then take the newest body. Restarting on every delta
+        // leaves obsolete native queries ahead of input and may starve rendering.
+        val result by produceState(model.cachedMarkdown(text), model) {
+            snapshotFlow { latestText }.conflate().collect { value = model.markdown(it) }
+        }
+        val nodes = result?.value
+        if (nodes == null) {
+            // Pending (first frame) or unrenderable: the source text, never re-parsed in Kotlin.
+            Text(text, modifier.testTag(PLAIN_TAG), style = MaterialTheme.typography.bodyMedium)
+            return
+        }
+        val colors = MaterialTheme.colorScheme
+        val callback by rememberUpdatedState(onCitation)
+        // S3: inline code is one neutral token (surfaceVariant fill, onSurface text) on every platform.
+        val blocks = remember(nodes, colors) { markdownBlocks(nodes, MdStyle(colors.primary, colors.surfaceVariant, colors.onSurface)) { callback(it) } }
+        MarkdownBlocks(blocks, model, modifier.testTag(MARKDOWN_TAG))
+        return
     }
-    val nodes = result?.value
-    if (nodes == null) {
-        // Pending (first frame) or unrenderable: the source text, never re-parsed in Kotlin.
-        Text(text, modifier.testTag(PLAIN_TAG), style = MaterialTheme.typography.bodyMedium)
+
+    // Streaming path: preserve instant first text and warm reopens (initial mount shows full
+    // existing text), then ease subsequent delta bursts at display refresh rate using Desktop's
+    // exponential curve, splitting settled paragraphs (LRU cached) from the live trailing block.
+    val latestText by rememberUpdatedState(text)
+    val animatorsEnabled = remember { runCatching { ValueAnimator.areAnimatorsEnabled() }.getOrDefault(true) }
+    var revealedLen by remember { mutableIntStateOf(text.length) }
+    if (!animatorsEnabled || revealedLen > text.length) {
+        revealedLen = text.length
+    }
+    LaunchedEffect(animatorsEnabled, text.length > revealedLen) {
+        if (!animatorsEnabled) {
+            revealedLen = latestText.length
+            return@LaunchedEffect
+        }
+        var lastFrameNs = 0L
+        while (revealedLen < latestText.length) {
+            withFrameNanos { frameNs ->
+                val dtMs = if (lastFrameNs == 0L) 16f else ((frameNs - lastFrameNs) / 1_000_000f)
+                lastFrameNs = frameNs
+                val target = latestText.length
+                revealedLen = if (revealedLen > target) target else streamRevealStep(revealedLen, target, dtMs)
+            }
+        }
+    }
+
+    val visible = remember(text, revealedLen) {
+        if (revealedLen >= text.length) text else text.substring(0, utf16SafeBoundary(text, revealedLen))
+    }
+    val (stablePrefix, activeTail) = remember(visible) { splitStreamingMarkdown(visible) }
+    val latestStable by rememberUpdatedState(stablePrefix)
+    val latestTail by rememberUpdatedState(activeTail)
+
+    val stableResult by produceState(if (stablePrefix.isEmpty()) null else model.cachedMarkdown(stablePrefix), model) {
+        snapshotFlow { latestStable }.conflate().collect { prefix ->
+            value = if (prefix.isEmpty()) null else model.markdown(prefix)
+        }
+    }
+    val tailResult by produceState<RenderResult<List<MarkdownNode>>?>(if (activeTail.isEmpty()) null else model.cachedMarkdown(activeTail), model) {
+        snapshotFlow { latestTail }.conflate().collect { tail ->
+            value = if (tail.isEmpty()) null else model.markdownStreaming(tail)
+        }
+    }
+
+    val stableNodes = if (stablePrefix.isEmpty()) emptyList() else (model.cachedMarkdown(stablePrefix) ?: stableResult)?.value
+    val tailNodes = if (activeTail.isEmpty()) emptyList() else (model.cachedMarkdown(activeTail) ?: tailResult)?.value
+    if ((stablePrefix.isNotEmpty() && stableNodes == null) || (activeTail.isNotEmpty() && tailNodes == null)) {
+        val fallback = tailResult?.value
+        if (fallback != null) {
+            val colors = MaterialTheme.colorScheme
+            val callback by rememberUpdatedState(onCitation)
+            val blocks = remember(fallback, colors) { markdownBlocks(fallback, MdStyle(colors.primary, colors.surfaceVariant, colors.onSurface)) { callback(it) } }
+            MarkdownBlocks(blocks, model, modifier.testTag(MARKDOWN_TAG), streaming = true)
+            return
+        }
+        Text(visible, modifier.testTag(PLAIN_TAG), style = MaterialTheme.typography.bodyMedium)
         return
     }
     val colors = MaterialTheme.colorScheme
     val callback by rememberUpdatedState(onCitation)
-    // S3: inline code is one neutral token (surfaceVariant fill, onSurface text) on every platform.
-    val blocks = remember(nodes, colors) { markdownBlocks(nodes, MdStyle(colors.primary, colors.surfaceVariant, colors.onSurface)) { callback(it) } }
-    MarkdownBlocks(blocks, model, modifier.testTag(MARKDOWN_TAG))
-}
-
-@Composable
-internal fun MarkdownBlocks(blocks: List<MdBlock>, model: HighlightSource, modifier: Modifier = Modifier) {
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        blocks.forEach { MdBlockView(it, model) }
+    val style = remember(colors) { MdStyle(colors.primary, colors.surfaceVariant, colors.onSurface) }
+    val stableBlocks = remember(stableNodes, style) {
+        if (stableNodes.isNullOrEmpty()) emptyList() else markdownBlocks(stableNodes, style) { callback(it) }
+    }
+    val tailBlocks = remember(tailNodes, style) {
+        if (tailNodes.isNullOrEmpty()) emptyList() else markdownBlocks(tailNodes, style) { callback(it) }
+    }
+    Column(modifier.testTag(MARKDOWN_TAG), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        stableBlocks.forEach { MdBlockView(it, model, streaming = false) }
+        tailBlocks.forEach { MdBlockView(it, model, streaming = true) }
     }
 }
 
 @Composable
-private fun MdBlockView(block: MdBlock, model: HighlightSource) {
+internal fun MarkdownBlocks(blocks: List<MdBlock>, model: HighlightSource, modifier: Modifier = Modifier, streaming: Boolean = false) {
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        blocks.forEach { MdBlockView(it, model, streaming) }
+    }
+}
+
+@Composable
+private fun MdBlockView(block: MdBlock, model: HighlightSource, streaming: Boolean = false) {
     val type = MaterialTheme.typography
     when (block) {
         is MdBlock.Paragraph -> Text(block.text, Modifier.blockPress("paragraph") { block.text.text }, style = type.bodyMedium)
@@ -288,15 +372,15 @@ private fun MdBlockView(block: MdBlock, model: HighlightSource) {
                 // Each item is one block: what it contains (paragraphs, nested lists) takes no press of its own.
                 Row(Modifier.blockPress("list item") { plainItem(item) }) {
                     Text(if (block.ordered) "${index + 1}." else "\u2022", Modifier.widthIn(min = 20.dp), style = type.bodyMedium)
-                    CompositionLocalProvider(LocalBlockPress provides null) { MarkdownBlocks(item, model, Modifier.weight(1f)) }
+                    CompositionLocalProvider(LocalBlockPress provides null) { MarkdownBlocks(item, model, Modifier.weight(1f), streaming) }
                 }
             }
         }
         is MdBlock.Quote -> Row(Modifier.blockPress("quote") { markdownPlainText(block.blocks) }.height(IntrinsicSize.Min)) {
             Box(Modifier.width(3.dp).fillMaxHeight().background(MaterialTheme.colorScheme.outlineVariant))
-            CompositionLocalProvider(LocalBlockPress provides null) { MarkdownBlocks(block.blocks, model, Modifier.padding(start = 8.dp).weight(1f)) }
+            CompositionLocalProvider(LocalBlockPress provides null) { MarkdownBlocks(block.blocks, model, Modifier.padding(start = 8.dp).weight(1f), streaming) }
         }
-        is MdBlock.Code -> Box(Modifier.blockPress("code block") { plainBlock(block) }) { CodeBlock(block.code, block.language, model) }
+        is MdBlock.Code -> Box(Modifier.blockPress("code block") { plainBlock(block) }) { CodeBlock(block.code, block.language, model, streaming) }
         MdBlock.Rule -> HorizontalDivider()
         is MdBlock.Table -> Box(Modifier.blockPress("table") { plainBlock(block) }) { MarkdownTable(block.rows) }
     }
@@ -371,10 +455,20 @@ internal fun ScrollMoreHint(scroll: androidx.compose.foundation.ScrollState, mod
 internal const val CODE_BLOCK_TAG = "code-block"
 
 @Composable
-internal fun CodeBlock(code: String, language: String?, model: HighlightSource) {
+internal fun CodeBlock(code: String, language: String?, model: HighlightSource, streaming: Boolean = false) {
     @Suppress("DEPRECATION") val clipboard = LocalClipboardManager.current
-    val spans by produceState(language?.let { model.cachedHighlight(code, it) }, code, language) {
-        value = language?.let { model.highlight(code, it) }
+    val latestCode by rememberUpdatedState(code)
+    val latestStreaming by rememberUpdatedState(streaming)
+    val spans by produceState(language?.let { model.cachedHighlight(code, it) }, language, model) {
+        val lang = language ?: run { value = null; return@produceState }
+        snapshotFlow { latestCode to latestStreaming }.conflate().collect { (src, live) ->
+            if (live) {
+                value = model.highlightStreaming(src, lang)
+                delay(120)
+            } else {
+                value = model.highlight(src, lang)
+            }
+        }
     }
     val style = tokenStyle()
     // Spans index the exact code the core highlighted; only the trailing newline is dropped for display.

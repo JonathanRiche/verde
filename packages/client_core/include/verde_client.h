@@ -38,6 +38,9 @@ vc_status vc_host_handle(vc_host *host, const unsigned char *json, size_t len, v
 /* Pure query; selectors also accept JSON markdown/highlight/diff utilities.
  * See docs/rendering.md for byte offsets, budgets, and query-envelope errors. */
 vc_status vc_host_query(vc_host *host, const unsigned char *selector, size_t len, vc_buf *out);
+/* Stateless K-11 rendering utility query (markdown, highlight, diff, diff_index).
+ * Needs no host and is thread-safe, so callers may parse off the serial host lane. */
+vc_status vc_render_query(const unsigned char *selector, size_t len, vc_buf *out);
 void vc_buf_free(vc_buf buf);
 /* Pure push decrypt (K-17): no host, clock or entropy; safe in a notification
  * extension. Input is JSON {api_version:1, envelope, keys:[{host_id,

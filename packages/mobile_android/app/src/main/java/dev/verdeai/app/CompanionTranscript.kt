@@ -175,7 +175,7 @@ private fun CompactMessageRow(row: ChatRow, ctx: TranscriptContext) {
             quote()
             if (selecting) selectPanel()
             else if (row.body.isNotEmpty()) CompositionLocalProvider(LocalBlockPress provides pressBlock) {
-                MarkdownText(streamTail(row), ctx.model, ctx.onCitation)
+                MarkdownText(streamTail(row), ctx.model, ctx.onCitation, streaming = row.delivery == "streaming")
             }
             delivery?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = VerdeColors.Subtle) }
             ReactionChips(row)

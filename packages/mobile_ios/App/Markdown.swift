@@ -36,6 +36,13 @@ struct RenderResult<T> {
 protocol HighlightSource: AnyObject {
     func cachedHighlight(_ code: String, language: String) -> RenderResult<[RenderSpan]>?
     func highlight(_ code: String, language: String) async -> RenderResult<[RenderSpan]>
+    func highlightStreaming(_ code: String, language: String) async -> RenderResult<[RenderSpan]>
+}
+
+extension HighlightSource {
+    func highlightStreaming(_ code: String, language: String) async -> RenderResult<[RenderSpan]> {
+        await highlight(code, language: language)
+    }
 }
 
 /// Only the link schemes the core admits are ever made tappable.
@@ -288,34 +295,201 @@ func highlighted(_ code: String, _ spans: [RenderSpan]) -> AttributedString {
 struct MarkdownText: View {
     let text: String
     let model: TranscriptModel
+    var streaming: Bool = false
     @Environment(\.compactChat) private var compact
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var result: RenderResult<[MdBlock]>?
+    @State private var stableResult: RenderResult<[MdBlock]>?
     @State private var requested: String?
     @State private var rendering: Task<Void, Never>?
+    @State private var stableRequested: String?
+    @State private var stableRendering: Task<Void, Never>?
+    @State private var revealedLen: Int = -1
+    @State private var revealTask: Task<Void, Never>?
+    @State private var latestText: String = ""
+    @State private var latestStreaming: Bool = false
+
+    private var instantReveal: Bool {
+        !streaming || reduceMotion || AppearanceSettings.shared.reducedMotion
+    }
+
+    private func instantRevealFor(_ isStreaming: Bool) -> Bool {
+        !isStreaming || reduceMotion || AppearanceSettings.shared.reducedMotion
+    }
+
+    private var visibleText: String {
+        visibleTextFor(text, isStreaming: streaming, revealed: revealedLen)
+    }
+
+    private func visibleTextFor(_ source: String, isStreaming: Bool, revealed: Int) -> String {
+        if instantRevealFor(isStreaming) { return source }
+        let total = source.utf16.count
+        let effective = revealed < 0 || revealed >= total ? total : revealed
+        return utf16SafePrefix(source, utf16Length: effective)
+    }
 
     var body: some View {
-        // A newer body keeps showing the previous render until its own arrives (no plain flash
-        // while streaming); a cached render is used at once.
-        let current = model.cachedMarkdown(text) ?? result
         Group {
-            if let blocks = current?.value {
-                MarkdownBlocks(blocks: blocks, source: model).accessibilityIdentifier("markdown")
+            if !streaming {
+                // A newer body keeps showing the previous render until its own arrives (no plain flash
+                // while streaming); a cached render is used at once.
+                let current = model.cachedMarkdown(text) ?? result
+                if let blocks = current?.value {
+                    MarkdownBlocks(blocks: blocks, source: model).accessibilityIdentifier("markdown")
+                } else {
+                    // Pending (first frame) or unrenderable: the source text, never re-parsed in Swift.
+                    Text(text).font(VerdeTheme.ui(compact ? 14 : 15)).textSelection(.enabled).accessibilityIdentifier("plain-text")
+                }
             } else {
-                // Pending (first frame) or unrenderable: the source text, never re-parsed in Swift.
-                Text(text) .font(VerdeTheme.ui(compact ? 14 : 15)).textSelection(.enabled).accessibilityIdentifier("plain-text")
+                streamingContent
             }
         }
-        .onAppear { schedule() }
-        .onChange(of: text) { _, _ in schedule() }
-        .onDisappear { rendering?.cancel(); rendering = nil; requested = nil }
+        .onAppear {
+            latestText = text
+            latestStreaming = streaming
+            revealedLen = text.utf16.count
+            syncRevealAndRender()
+        }
+        .onChange(of: text) { _, next in
+            latestText = next
+            syncRevealAndRender()
+        }
+        .onChange(of: streaming) { _, next in
+            latestStreaming = next
+            syncRevealAndRender()
+        }
+        .onDisappear { cancelTasks() }
     }
-    private func schedule() {
-        requested = text
+
+    @ViewBuilder
+    private var streamingContent: some View {
+        let visible = visibleText
+        let split = splitStreamingMarkdown(visible)
+        let stableCurrent: RenderResult<[MdBlock]>? = split.stable.isEmpty ? nil : (model.cachedMarkdown(split.stable) ?? stableResult)
+        let tailCurrent: RenderResult<[MdBlock]>? = split.tail.isEmpty ? nil : (model.cachedMarkdown(split.tail) ?? result)
+        let stableBlocks = split.stable.isEmpty ? [] : stableCurrent?.value
+        let tailBlocks = split.tail.isEmpty ? [] : tailCurrent?.value
+
+        if let sBlocks = stableBlocks, let tBlocks = tailBlocks {
+            VStack(alignment: .leading, spacing: 6) {
+                if !sBlocks.isEmpty {
+                    MarkdownBlocks(blocks: sBlocks, source: model, streaming: false)
+                }
+                if !tBlocks.isEmpty {
+                    MarkdownBlocks(blocks: tBlocks, source: model, streaming: true)
+                }
+            }
+            .accessibilityIdentifier("markdown")
+        } else if let fallback = result?.value {
+            // Keep showing the previous rendered AST on the first paragraph split so there is no plain flash.
+            MarkdownBlocks(blocks: fallback, source: model, streaming: true).accessibilityIdentifier("markdown")
+        } else {
+            Text(visible).font(VerdeTheme.ui(compact ? 14 : 15)).textSelection(.enabled).accessibilityIdentifier("plain-text")
+        }
+    }
+
+    private func cancelTasks() {
+        revealTask?.cancel(); revealTask = nil
+        rendering?.cancel(); rendering = nil; requested = nil
+        stableRendering?.cancel(); stableRendering = nil; stableRequested = nil
+    }
+
+    private func syncRevealAndRender() {
+        let currentText = latestText
+        let isStreaming = latestStreaming
+        let total = currentText.utf16.count
+        if instantRevealFor(isStreaming) || revealedLen < 0 || revealedLen > total {
+            revealTask?.cancel(); revealTask = nil
+            revealedLen = total
+        } else if revealedLen < total, revealTask == nil {
+            startRevealLoop()
+        }
+        scheduleVisible(currentText, isStreaming: isStreaming, revealed: revealedLen)
+    }
+
+    private func startRevealLoop() {
+        revealTask?.cancel()
+        revealTask = Task { @MainActor in
+            var lastTick = ProcessInfo.processInfo.systemUptime
+            while !Task.isCancelled {
+                let current = latestText
+                let isStreaming = latestStreaming
+                let target = current.utf16.count
+                if instantRevealFor(isStreaming) || revealedLen >= target {
+                    revealedLen = target
+                    scheduleVisible(current, isStreaming: isStreaming, revealed: revealedLen)
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(16))
+                guard !Task.isCancelled else { break }
+                let now = ProcessInfo.processInfo.systemUptime
+                let dtMs = (now - lastTick) * 1000.0
+                lastTick = now
+                let newest = latestText
+                let newestStreaming = latestStreaming
+                let latestTarget = newest.utf16.count
+                if instantRevealFor(newestStreaming) || revealedLen > latestTarget {
+                    revealedLen = latestTarget
+                } else {
+                    revealedLen = streamRevealStep(revealed: revealedLen, total: latestTarget, dtMs: dtMs)
+                }
+                scheduleVisible(newest, isStreaming: newestStreaming, revealed: revealedLen)
+                if revealedLen >= latestTarget { break }
+            }
+            revealTask = nil
+        }
+    }
+
+    private func scheduleVisible(_ source: String, isStreaming: Bool, revealed: Int) {
+        if !isStreaming {
+            stableRequested = nil
+            scheduleTail(source, isStreaming: false)
+            return
+        }
+        let split = splitStreamingMarkdown(visibleTextFor(source, isStreaming: true, revealed: revealed))
+        if !split.stable.isEmpty {
+            scheduleStable(split.stable)
+        } else {
+            stableRequested = nil
+        }
+        if !split.tail.isEmpty {
+            scheduleTail(split.tail, isStreaming: true)
+        } else {
+            requested = nil
+        }
+    }
+
+    private func scheduleStable(_ prefix: String) {
+        if let cached = model.cachedMarkdown(prefix) {
+            stableResult = cached
+            stableRequested = nil
+            return
+        }
+        stableRequested = prefix
+        guard stableRendering == nil else { return }
+        stableRendering = Task { @MainActor in
+            while let next = stableRequested, !Task.isCancelled {
+                stableRequested = nil
+                let decoded = await model.markdown(next)
+                guard !Task.isCancelled else { return }
+                stableResult = decoded
+            }
+            stableRendering = nil
+        }
+    }
+
+    private func scheduleTail(_ body: String, isStreaming: Bool) {
+        if !isStreaming, let cached = model.cachedMarkdown(body) {
+            result = cached
+            requested = nil
+            return
+        }
+        requested = body
         guard rendering == nil else { return }
         rendering = Task { @MainActor in
             while let next = requested, !Task.isCancelled {
                 requested = nil
-                let decoded = await model.markdown(next)
+                let decoded = isStreaming ? await model.markdownStreaming(next) : await model.markdown(next)
                 guard !Task.isCancelled else { return }
                 result = decoded
             }
@@ -327,10 +501,11 @@ struct MarkdownText: View {
 struct MarkdownBlocks: View {
     let blocks: [MdBlock]
     let source: HighlightSource
+    var streaming: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in MdBlockView(block: block, source: source) }
+            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in MdBlockView(block: block, source: source, streaming: streaming) }
         }
     }
 }
@@ -338,6 +513,7 @@ struct MarkdownBlocks: View {
 private struct MdBlockView: View {
     let block: MdBlock
     let source: HighlightSource
+    var streaming: Bool = false
     @Environment(\.compactChat) private var compact
 
     var body: some View {
@@ -353,18 +529,18 @@ private struct MdBlockView: View {
                 ForEach(Array(items.enumerated()), id: \.offset) { index, item in
                     HStack(alignment: .firstTextBaseline, spacing: 4) {
                         Text(ordered ? "\(index + 1)." : "•") .font(VerdeTheme.ui(compact ? 14 : 15)).frame(minWidth: 20, alignment: .leading)
-                        MarkdownBlocks(blocks: item, source: source)
+                        MarkdownBlocks(blocks: item, source: source, streaming: streaming)
                     }
                 }
             }
         case .quote(let blocks):
             HStack(alignment: .top, spacing: 8) {
                 RoundedRectangle(cornerRadius: 1.5).fill(VerdeTheme.border).frame(width: 3)
-                MarkdownBlocks(blocks: blocks, source: source)
+                MarkdownBlocks(blocks: blocks, source: source, streaming: streaming)
             }
             .fixedSize(horizontal: false, vertical: true)
         case .code(let code, let language):
-            CodeBlock(code: code, language: language, source: source)
+            CodeBlock(code: code, language: language, source: source, streaming: streaming)
         case .rule:
             Divider()
         case .table(let rows):
@@ -524,9 +700,10 @@ struct CodeBlock: View {
     let code: String
     let language: String?
     let source: HighlightSource
+    var streaming: Bool = false
     @State private var spans: RenderResult<[RenderSpan]>?
 
-    private var key: String { (language ?? "") + "\u{0}" + code }
+    private var key: String { (language ?? "") + "\u{0}" + (streaming ? "1" : "0") + "\u{0}" + code }
 
     var body: some View {
         let current = language.flatMap { source.cachedHighlight(code, language: $0) } ?? spans
@@ -553,7 +730,13 @@ struct CodeBlock: View {
         .accessibilityIdentifier("code-block")
         .task(id: key) {
             guard let language else { return }
-            spans = await source.highlight(code, language: language)
+            if streaming {
+                if spans != nil { try? await Task.sleep(for: .milliseconds(120)) }
+                guard !Task.isCancelled else { return }
+                spans = await source.highlightStreaming(code, language: language)
+            } else {
+                spans = await source.highlight(code, language: language)
+            }
         }
     }
 }

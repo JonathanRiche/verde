@@ -366,14 +366,13 @@ fn tail(tx: *h.Transaction, i: usize) E!void {
 /// pause after every page showed the reply in ~200 ms bursts). On a LAN the pace still batches
 /// a few deltas per page rather than a request (and a core transaction) per token. A page with nothing new (an expired park, or a daemon that does not park) keeps
 /// the idle pause, so an idle turn never spins. `pump` sends the tail once due.
-const TAIL_PACE_MS: i64 = 50;
-const TAIL_MAX_PACE_MS: i64 = 100;
+const TAIL_PACE_MS: i64 = 25;
+const TAIL_MAX_PACE_MS: i64 = 50;
 const TAIL_IDLE_MS: i64 = 160;
 /// Every core event deep-copies the loaded transcripts (about 1 ms per MB on a desktop, several
-/// on a phone), so long chats space their pages out: 1 ms of pace per 25 KB loaded (40 ms/MB)
-/// gives large state copies some headroom. Bound that budget: an uncapped history-based pause
-/// reached 335–448 ms on real transcript sizes and exposed each page as a large text burst.
-const TAIL_PACE_BYTES_PER_MS: usize = 25_000;
+/// on a phone), so long chats space their pages out: 1 ms of pace per 50 KB loaded (20 ms/MB),
+/// capped at `TAIL_MAX_PACE_MS` (50 ms) so long threads stay responsive instead of jumping in 100 ms bursts.
+const TAIL_PACE_BYTES_PER_MS: usize = 50_000;
 fn paceTail(tx: *h.Transaction, i: usize, progressed: bool) void {
     var loaded: usize = 0;
     for (tx.state.chat.threads) |thread| for (thread.rows) |r| {
@@ -2417,25 +2416,75 @@ fn childSessionId(text: []const u8) ?[]const u8 {
     }
     return null;
 }
+fn sameTurnView(a: ?m.Turn, b: ?m.Turn) bool {
+    if (a == null and b == null) return true;
+    if (a == null or b == null) return false;
+    const x = a.?;
+    const y = b.?;
+    return eq(x.turn_id, y.turn_id) and eq(x.status, y.status) and x.started_at_ms == y.started_at_ms and x.stop_pending == y.stop_pending;
+}
+
+fn sameThreadView(a: Thread, b: Thread) bool {
+    const equal = @import("state_clone.zig").equal;
+    return eq(a.workspace_id, b.workspace_id) and eq(a.id, b.id) and eq(a.cwd, b.cwd) and
+        optEq(a.saved.selection.provider, b.saved.selection.provider) and
+        optEq(a.saved.selection.model, b.saved.selection.model) and
+        equal(store.Thread, a.metadata, b.metadata) and
+        equal([]const m.Row, a.rows, b.rows) and
+        equal([]const m.Row, a.overlay, b.overlay) and
+        optEq(a.cursor, b.cursor) and
+        a.loading == b.loading and a.reconcile == b.reconcile and
+        sameTurnView(a.turn, b.turn) and
+        equal(?m.Approval, a.approval, b.approval) and
+        a.activity_ms == b.activity_ms and
+        equal([]const ReactionOverride, a.reaction_overrides, b.reaction_overrides) and
+        equal(?h.LocalError, a.@"error", b.@"error");
+}
+
+fn sameComposerView(a: Thread, b: Thread, before: *const h.State, before_idx: usize, after: *const h.State, after_idx: usize) bool {
+    const equal = @import("state_clone.zig").equal;
+    const a_stop = if (a.turn) |turn| turn.stop_pending else false;
+    const b_stop = if (b.turn) |turn| turn.stop_pending else false;
+    return equal(Saved, a.saved, b.saved) and
+        a.loaded == b.loaded and a.dirty == b.dirty and optEq(a.storage_id, b.storage_id) and
+        equal(?Send, a.send, b.send) and optEq(a.send_intent, b.send_intent) and
+        equal(?FollowupCheck, a.followup_check, b.followup_check) and
+        equal(V, a.dynamic_models, b.dynamic_models) and equal(V, a.slash, b.slash) and
+        equal([]const m.Mention, a.mentions, b.mentions) and
+        equal(?m.ShellConfirmation, a.confirmation, b.confirmation) and
+        equal(?h.LocalError, a.@"error", b.@"error") and
+        eq(a.metadata.provider, b.metadata.provider) and
+        active(&a) == active(&b) and a_stop == b_stop and
+        hasInFlightSend(before, before_idx, &a) == hasInFlightSend(after, after_idx, &b);
+}
+
 /// Include precise chat selectors in the coalesced host notification.
+/// Tail bookkeeping (`tail_sent_ms`, `retry_at`, `retry_count`, `after_seq`) never triggers
+/// re-reads, and streaming deltas announce `thread:` without churning `composer:`.
 pub fn scopes(tx: *h.Transaction, before: *const h.State, host_changed: bool) E![]const []const u8 {
     const equal = @import("state_clone.zig").equal;
     const after = &tx.state;
-    const context_changed = @import("orchestration.zig").changed(before, after) or host_changed or before.stale != after.stale or
-        before.rpc.phase != after.rpc.phase or (before.rpc.bearer == null) != (after.rpc.bearer == null) or
-        !equal(V, p.get(before.sync.snapshot, "config"), p.get(after.sync.snapshot, "config"));
+    const thread_context_changed = @import("orchestration.zig").changed(before, after) or host_changed or before.stale != after.stale or
+        before.lifecycle != after.lifecycle or before.network_available != after.network_available or before.rpc.phase != after.rpc.phase;
+    const composer_context_changed = host_changed or before.lifecycle != after.lifecycle or before.rpc.phase != after.rpc.phase or
+        (before.rpc.bearer == null) != (after.rpc.bearer == null) or
+        !equal(V, p.get(before.sync.snapshot, "config"), p.get(after.sync.snapshot, "config")) or
+        !equal([]const []const u8, before.rpc.runtime_capabilities, after.rpc.runtime_capabilities);
     var out: []const []const u8 = &.{};
-    for (after.chat.threads) |t| {
+    for (after.chat.threads, 0..) |t, after_idx| {
         var previous: ?Thread = null;
-        for (before.chat.threads) |old| if (eq(old.workspace_id, t.workspace_id) and eq(old.id, t.id)) {
+        var before_idx: usize = 0;
+        for (before.chat.threads, 0..) |old, idx| if (eq(old.workspace_id, t.workspace_id) and eq(old.id, t.id)) {
             previous = old;
+            before_idx = idx;
             break;
         };
-        const receipt_changed = if (t.send_intent) |id| !equal(?h.Operation, sendReceipt(before, id), sendReceipt(after, id)) else false;
         const wall_elapsed_changed = t.focused and active(&t) and @divFloor(before.wall_time_ms, 1000) != @divFloor(after.wall_time_ms, 1000);
-        if (!context_changed and previous != null and equal(Thread, previous.?, t) and !receipt_changed and !wall_elapsed_changed) continue;
-        try add([]const u8, tx.allocator(), &out, try selectorFor(tx.allocator(), "thread", t.workspace_id, t.id));
-        try add([]const u8, tx.allocator(), &out, try selectorFor(tx.allocator(), "composer", t.workspace_id, t.id));
+        const thread_changed = thread_context_changed or previous == null or wall_elapsed_changed or !sameThreadView(previous.?, t);
+        const receipt_changed = if (t.send_intent) |id| !equal(?h.Operation, sendReceipt(before, id), sendReceipt(after, id)) else false;
+        const composer_changed = composer_context_changed or previous == null or receipt_changed or !sameComposerView(previous.?, t, before, before_idx, after, after_idx);
+        if (thread_changed) try add([]const u8, tx.allocator(), &out, try selectorFor(tx.allocator(), "thread", t.workspace_id, t.id));
+        if (composer_changed) try add([]const u8, tx.allocator(), &out, try selectorFor(tx.allocator(), "composer", t.workspace_id, t.id));
     }
     return out;
 }

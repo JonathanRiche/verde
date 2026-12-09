@@ -426,10 +426,7 @@ private struct TranscriptList: View {
 
     /// Changes whenever the bottom of the transcript grows (new row, streaming delta, turn state).
     private func tailKey(_ items: [TranscriptItem]) -> String {
-        var key = "\(items.count)|\(items.last?.id ?? "")"
-        if case .message(let row) = items.last { key += "|\(row.body.utf16.count)" }
-        if case .working(let turn, let waiting) = items.last { key += "|\(turn.status)|\(waiting)" }
-        return key
+        transcriptTailKey(items)
     }
 
     private var wantsLatest: Bool { !atBottom && !follow && !model.items.isEmpty }
@@ -701,8 +698,10 @@ private struct TailFollower: ViewModifier {
 
 /// Re-anchors allowed per layout before following gives up; new output or dimensions reset it.
 private let tailReanchors = 3
-/// Quiet time before a settled geometry is re-anchored.
+/// Quiet time before a settled geometry is re-anchored after a viewport resize/reflow.
 private let tailSettle: Duration = .milliseconds(150)
+/// Bounded cadence for following streaming content growth without starving on rapid frames.
+private let tailGrowthCadence: Duration = .milliseconds(32)
 /// Chats up to this many rows are laid out eagerly (I6-1).
 let eagerTranscriptLimit = 160
 
@@ -733,6 +732,7 @@ private final class TailState {
     var geometry: TailGeometry?
     var allowance = tailReanchors
     var pending: Task<Void, Never>?
+    var pendingIsGrowth = false
 }
 
 @available(iOS 18.0, *)
@@ -762,26 +762,41 @@ private struct TailFollowerGeometry: ViewModifier {
                 if previous.content != next.content || previous.container != next.container || previous.width != next.width {
                     tail.allowance = tailReanchors
                 }
+                let contentGrew = next.content > previous.content && previous.container == next.container && previous.width == next.width
                 if next.nearTop && !previous.nearTop && !follow { nearTop() }
                 let bottom = transcriptAtBottom(atBottom, gap: next.gap)
                 if bottom != atBottom { atBottom = bottom }
-                schedule()
+                schedule(contentGrew: contentGrew)
             }
             .onChange(of: follow) { _, following in
-                if following { tail.allowance = tailReanchors } else { tail.pending?.cancel() }
+                if following { tail.allowance = tailReanchors } else { tail.pending?.cancel(); tail.pending = nil; tail.pendingIsGrowth = false }
             }
             .onChange(of: output) { tail.allowance = tailReanchors }
-            .onDisappear { tail.pending?.cancel() }
+            .onDisappear { tail.pending?.cancel(); tail.pending = nil; tail.pendingIsGrowth = false }
     }
 
-    /// Restarts the settle timer on each change, so a burst of layout passes anchors once. When the
-    /// allowance is spent the transcript stops following and shows Jump to latest instead.
-    private func schedule() {
+    /// Re-anchors while following the bottom. Streaming content growth runs on a bounded
+    /// non-starving cadence (`tailGrowthCadence`) instead of endlessly resetting `tailSettle`,
+    /// while viewport/width reflows still debounce cleanly for `tailSettle`.
+    private func schedule(contentGrew: Bool = false) {
+        guard follow, tail.phase == .idle, abs(tail.geometry?.gap ?? 0) > bottomSlack else {
+            tail.pending?.cancel()
+            tail.pending = nil
+            tail.pendingIsGrowth = false
+            return
+        }
+        if contentGrew, tail.pending != nil, tail.pendingIsGrowth {
+            // A growth anchor is already queued; let it fire instead of starving on rapid frames.
+            return
+        }
         tail.pending?.cancel()
-        guard follow, tail.phase == .idle, abs(tail.geometry?.gap ?? 0) > bottomSlack else { return }
         let tail = tail
+        tail.pendingIsGrowth = contentGrew
+        let delay = contentGrew ? tailGrowthCadence : tailSettle
         tail.pending = Task { @MainActor in
-            try? await Task.sleep(for: tailSettle)
+            try? await Task.sleep(for: delay)
+            tail.pending = nil
+            tail.pendingIsGrowth = false
             guard !Task.isCancelled, follow, tail.phase == .idle, abs(tail.geometry?.gap ?? 0) > bottomSlack else { return }
             if tail.allowance > 0 {
                 tail.allowance -= 1
@@ -965,7 +980,7 @@ private struct MessageRow: View {
                 }
                 if !shown.isEmpty {
                     // Prompts and replies both go through the core's markdown AST (desktop parity).
-                    MarkdownText(text: mine || agentStyled ? shown : streamTail(row), model: model)
+                    MarkdownText(text: mine || agentStyled ? shown : streamTail(row), model: model, streaming: !mine && !agentStyled && row.delivery == "streaming")
                 }
                 if mine && row.delivery == "failed" { FailedSendBar(row: row, model: model) }
                 ReactionChips(row: row, model: model)
@@ -1171,7 +1186,7 @@ private struct CompactMessageRow: View {
                             .background(VerdeTheme.user, in: RoundedRectangle(cornerRadius: 12))
                     } else {
                         // I12-4: replies sit in their own bubble, inset like yours, not on the pane's edge.
-                        MarkdownText(text: streamTail(row), model: model)
+                        MarkdownText(text: streamTail(row), model: model, streaming: row.delivery == "streaming")
                             .padding(.horizontal, 10).padding(.vertical, 8)
                             .background(VerdeTheme.assistant, in: RoundedRectangle(cornerRadius: 12))
                     }
@@ -1310,7 +1325,7 @@ private struct ThinkCard: View {
             .buttonStyle(.plain)
             .accessibilityHint(expanded ? "Collapse" : "Expand")
             if expanded && !row.body.isEmpty {
-                MarkdownText(text: streamTail(row), model: model).padding(.leading, 12).foregroundStyle(.secondary)
+                MarkdownText(text: streamTail(row), model: model, streaming: row.delivery == "streaming").padding(.leading, 12).foregroundStyle(.secondary)
             }
         }
         .padding(.horizontal, 4).padding(.vertical, 2)

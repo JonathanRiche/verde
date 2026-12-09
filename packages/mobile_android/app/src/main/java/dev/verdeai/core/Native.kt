@@ -9,6 +9,7 @@ object Native {
     @JvmStatic external fun hostFree(host: Long)
     @JvmStatic external fun hostHandle(host: Long, json: ByteArray, status: IntArray): ByteArray?
     @JvmStatic external fun hostQuery(host: Long, selector: ByteArray, status: IntArray): ByteArray?
+    @JvmStatic external fun renderQuery(selector: ByteArray, status: IntArray): ByteArray?
     @JvmStatic external fun termNew(json: ByteArray, status: IntArray): Long
     @JvmStatic external fun termFree(term: Long)
     @JvmStatic external fun termWrite(term: Long, bytes: ByteArray): Int

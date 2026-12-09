@@ -512,11 +512,24 @@ internal class TranscriptModel(
         result.also { renders.markdown[text] = it }
     }
 
+    /** Streaming tail render: uses `streaming: true` (stable hold + optimistic inline styles) and skips LRU cache insertion. */
+    override suspend fun markdownStreaming(text: String): RenderResult<List<MarkdownNode>> =
+        renders.markdown[text] ?: utility<MarkdownQuery, List<MarkdownNode>>(
+            buildJsonObject { put("utility", "markdown"); put("text", text); put("streaming", true) }.toString(),
+        ) { it.data?.nodes }
+
     override fun cachedHighlight(code: String, language: String): RenderResult<List<RenderSpan>>? = renders.highlight[language + "\u0000" + code]
     override suspend fun highlight(code: String, language: String): RenderResult<List<RenderSpan>> = renders.highlight[language + "\u0000" + code] ?: run {
         val result = utility<HighlightQuery, List<RenderSpan>>(buildJsonObject { put("utility", "highlight"); put("text", code); put("language", language) }.toString()) { it.data?.spans }
         result.also { renders.highlight[language + "\u0000" + code] = it }
     }
+
+    /** Streaming code-block highlight: skips LRU insertion so ephemeral code prefixes never evict settled blocks. */
+    override suspend fun highlightStreaming(code: String, language: String): RenderResult<List<RenderSpan>> =
+        renders.highlight[language + "\u0000" + code]
+            ?: utility<HighlightQuery, List<RenderSpan>>(
+                buildJsonObject { put("utility", "highlight"); put("text", code); put("language", language) }.toString(),
+            ) { it.data?.spans }
 
     fun cachedDiff(text: String): RenderResult<DiffView>? = renders.diff[text]
     suspend fun diff(text: String): RenderResult<DiffView> = renders.diff[text] ?: run {
@@ -535,7 +548,7 @@ internal class TranscriptModel(
         if (selector.length > limit) return RenderResult(null)
         val host = core ?: return RenderResult(null)
         return try {
-            val response = host.query(selector)
+            val response = host.renderQuery(selector)
             withContext(Dispatchers.Default) { RenderResult(data(CoreJson.decodeFromJsonElement<Q>(response))) }
         } catch (e: CancellationException) { throw e } catch (_: Exception) { RenderResult(null) }
     }
