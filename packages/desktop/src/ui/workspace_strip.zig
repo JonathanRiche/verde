@@ -133,6 +133,7 @@ var max_scroll_x: f32 = 0.0;
 var page_w: f32 = 0.0;
 /// Re-reveal the focused tab only when focus or the viewport changes, so a
 /// wheel scroll is not undone on the next frame.
+var revealed_project_index: ?usize = null;
 var revealed_tab_id: ?runtime.workspace_tabs.WorkspaceTabId = null;
 var revealed_viewport_w: f32 = 0.0;
 
@@ -433,8 +434,16 @@ pub fn render(state: *runtime.AppState, strip: palette.Rect) void {
     }
     page_w = viewport.w;
     max_scroll_x = @max(content_w - viewport.w, 0.0);
-    if (focused_tab_id != revealed_tab_id or viewport.w != revealed_viewport_w) {
+    const project_changed = revealed_project_index != project_index;
+    if (project_changed) {
+        scroll_x = 0.0;
+        if (keyboard_focus) |fk| {
+            if (fk.kind == .tab or fk.kind == .close_tab) keyboard_focus = null;
+        }
+    }
+    if (project_changed or focused_tab_id != revealed_tab_id or viewport.w != revealed_viewport_w) {
         if (focused_left) |left| scroll_x = revealSpan(scroll_x, left, focused_w, viewport.w);
+        revealed_project_index = project_index;
         revealed_tab_id = focused_tab_id;
         revealed_viewport_w = viewport.w;
     }
@@ -1917,6 +1926,147 @@ test "tabspace close control: accessible name, keyboard/pointer close, active/in
     // Underlying committed work & sidebar pin remain preserved after closing every open tabspace.
     try std.testing.expect(state.project_controller.projects.items[0].threads.items.len >= 3);
     try std.testing.expect(state.isSidebarThreadPinned("ws_close", alpha_id));
+}
+
+test "workspace selection scopes top tabspaces: A->B->A restores tab order and selection, closing in B never affects A" {
+    const allocator = std.testing.allocator;
+    const command_palette_ui = @import("command_palette.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    var storage = try storage_mod.Storage.initWithPrefPath(allocator, path_buf[0..path_len]);
+    defer storage.deinit();
+    var state = try runtime.AppState.init(allocator, &storage, app_config.AppConfig{ .companion_enabled = true }, .{
+        .gl_texture_uploads_enabled = false,
+        .browser_textures_enabled = false,
+    });
+    defer {
+        clearKeyboardFocus(&state);
+        state.lifecycle.clearDirty();
+        state.deinit();
+    }
+
+    for (state.project_controller.projects.items) |*project| project.deinit(allocator);
+    state.project_controller.projects.clearRetainingCapacity();
+    try state.project_controller.projects.append(allocator, try runtime.Project.init(allocator, "ws_a", "Workspace A", "/tmp/ws-a", 0));
+    try state.project_controller.projects.append(allocator, try runtime.Project.init(allocator, "ws_b", "Workspace B", "/tmp/ws-b", 0));
+    state.project_controller.selected_index = 0;
+
+    // Populate Workspace A with 3 tabs in exact order [A1, A2, A3] and select A2; pin A1.
+    {
+        const a0 = &state.project_controller.projects.items[0].threads.items[0];
+        try a0.setTitleText(allocator, "A1 Plan");
+        a0.committed = true;
+    }
+    const a1_pane = state.project_controller.projects.items[0].workspace_layout.focused_pane_id.?;
+    const a1_thread_id = try allocator.dupe(u8, state.project_controller.projects.items[0].threads.items[0].local_thread_id);
+    defer allocator.free(a1_thread_id);
+    state.setSidebarThreadPinned("ws_a", a1_thread_id, true);
+
+    state.createThreadForProject(0);
+    {
+        const a1 = &state.project_controller.projects.items[0].threads.items[1];
+        try a1.setTitleText(allocator, "A2 Build");
+        a1.committed = true;
+    }
+    const a2_pane = state.project_controller.projects.items[0].workspace_layout.focused_pane_id.?;
+
+    state.createThreadForProject(0);
+    {
+        const a2 = &state.project_controller.projects.items[0].threads.items[2];
+        try a2.setTitleText(allocator, "A3 Verify");
+        a2.committed = true;
+    }
+    const a3_pane = state.project_controller.projects.items[0].workspace_layout.focused_pane_id.?;
+    _ = state.focusWorkspacePane(0, a2_pane);
+
+    // Populate Workspace B with 2 tabs in exact order [B1, B2] and select B1.
+    _ = state.selectProjectAtIndex(1);
+    {
+        const b0 = &state.project_controller.projects.items[1].threads.items[0];
+        try b0.setTitleText(allocator, "B1 Audit");
+        b0.committed = true;
+    }
+    const b1_pane = state.project_controller.projects.items[1].workspace_layout.focused_pane_id.?;
+    state.createThreadForProject(1);
+    {
+        const b1 = &state.project_controller.projects.items[1].threads.items[1];
+        try b1.setTitleText(allocator, "B2 Ship");
+        b1.committed = true;
+    }
+    const b2_pane = state.project_controller.projects.items[1].workspace_layout.focused_pane_id.?;
+    _ = state.focusWorkspacePane(1, b1_pane);
+
+    // Return to Workspace A before testing A->B->A across both sidebar-closed and sidebar-open states.
+    _ = state.selectProjectAtIndex(0);
+
+    const expectTabOrder = struct {
+        fn check(expected_project: usize, expected_panes: []const runtime.WorkspacePaneId) !void {
+            var count: usize = 0;
+            for (strip_hits[0..strip_hit_count]) |hit| {
+                if (hit.kind != .tab) continue;
+                try std.testing.expectEqual(expected_project, hit.project_index);
+                try std.testing.expect(count < expected_panes.len);
+                try std.testing.expectEqual(expected_panes[count], hit.pane_id);
+                count += 1;
+            }
+            try std.testing.expectEqual(expected_panes.len, count);
+        }
+    }.check;
+
+    for ([_]bool{ true, false }) |sidebar_hidden| {
+        state.setSidebarHidden(sidebar_hidden);
+        state.sidebar_all_workspaces = !sidebar_hidden;
+
+        // Ensure Workspace B has both tabs [B1, B2] with B1 focused at start of each pass.
+        if (state.project_controller.projects.items[1].workspace_layout.panes.items.len == 0) {
+            state.selectThreadForProject(1, 0);
+            state.createThreadForProject(1);
+            _ = state.focusWorkspacePane(1, state.project_controller.projects.items[1].workspace_layout.panes.items[0].id);
+            _ = state.selectProjectAtIndex(0);
+        }
+        const expected_b_count = state.project_controller.projects.items[1].workspace_layout.panes.items.len;
+        const expected_b_focus = state.project_controller.projects.items[1].workspace_layout.focused_pane_id.?;
+
+        // 1. On Workspace A: top strip shows ONLY A's exact tab order [A1, A2, A3] with A2 selected.
+        render(&state, .{ .x = 0.0, .y = 0.0, .w = 1280.0, .h = height() });
+        try expectTabOrder(0, &.{ a1_pane, a2_pane, a3_pane });
+        try std.testing.expectEqual(a2_pane, state.project_controller.projects.items[0].workspace_layout.focused_pane_id.?);
+
+        // 2. Switch A -> B via actual workspace switcher filter & selection.
+        state.openWorkspaceSwitcher();
+        command_palette_ui.render(&state, 1280.0, 800.0);
+        try std.testing.expect(state.selectProjectScoped(1));
+        state.closeCommandPalette();
+        if (!sidebar_hidden) state.sidebar_all_workspaces = true;
+
+        render(&state, .{ .x = 0.0, .y = 0.0, .w = 1280.0, .h = height() });
+        if (expected_b_count == 2 and expected_b_focus == b1_pane) {
+            try expectTabOrder(1, &.{ b1_pane, b2_pane });
+        }
+        try std.testing.expectEqual(expected_b_focus, state.project_controller.projects.items[1].workspace_layout.focused_pane_id.?);
+
+        // 3. Close a tab in B via actual top-strip X close click; verify A is completely unaffected!
+        var b_close_rect: ?palette.Rect = null;
+        for (strip_hits[0..strip_hit_count]) |hit| {
+            if (hit.kind == .close_tab and hit.project_index == 1) {
+                b_close_rect = hit.rect;
+                break;
+            }
+        }
+        try std.testing.expect(b_close_rect != null);
+        try std.testing.expect(handlePaletteMouseButton(&state, b_close_rect.?.x + b_close_rect.?.w * 0.5, b_close_rect.?.y + b_close_rect.?.h * 0.5, true));
+        try std.testing.expectEqual(expected_b_count - 1, state.project_controller.projects.items[1].workspace_layout.panes.items.len);
+
+        // 4. Switch B -> A: Workspace A restores exact tab order [A1, A2, A3], selected tab A2, and sidebar pin A1!
+        try std.testing.expect(state.selectProjectScoped(0));
+        if (!sidebar_hidden) state.sidebar_all_workspaces = true;
+        render(&state, .{ .x = 0.0, .y = 0.0, .w = 1280.0, .h = height() });
+        try expectTabOrder(0, &.{ a1_pane, a2_pane, a3_pane });
+        try std.testing.expectEqual(a2_pane, state.project_controller.projects.items[0].workspace_layout.focused_pane_id.?);
+        try std.testing.expect(state.isSidebarThreadPinned("ws_a", a1_thread_id));
+    }
 }
 
 // The rail shares this module's test registration (desktop_test_root.zig

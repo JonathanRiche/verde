@@ -790,11 +790,15 @@ var switcher_seeded: bool = false;
 
 fn seedSwitcherSelection(state: *runtime.AppState) void {
     if (state.commandPaletteQuery().len > 0) return;
+    const active_ctx = state.contextWorkspaceIndex();
     var i: usize = 0;
     while (i < result_count) : (i += 1) {
         const current = switch (results[i].ref) {
-            .all_workspaces => state.sidebar_all_workspaces,
-            .workspace => |pi| !state.sidebar_all_workspaces and pi == state.project_controller.selected_index,
+            .all_workspaces => !state.isSidebarHidden() and state.sidebar_all_workspaces,
+            .workspace => |pi| if (state.isSidebarHidden())
+                (active_ctx != null and active_ctx.? == pi)
+            else
+                (!state.sidebar_all_workspaces and pi == state.project_controller.selected_index),
             else => false,
         };
         if (!current) continue;
@@ -2610,7 +2614,7 @@ fn renderSwitcherRow(state: *runtime.AppState, row_index: usize, rect: palette.R
             sidebar.queueWorkspaceChip(state, chip_rect, null, false, row_clip);
             const hint = switcherShowAllHint(state);
             queueText(state, .{ .x = label_x, .y = text_y, .w = slots.hint_x - label_x - theme.scaledUi(4.0), .h = line_h }, "All workspaces", text_color, font_size, row_clip);
-            if (state.sidebar_all_workspaces) queueSwitcherIcon(state, slots.check_x, rect, SWITCHER_CHECK_GLYPH, theme.COLOR_GREEN, row_clip);
+            if (!state.isSidebarHidden() and state.sidebar_all_workspaces) queueSwitcherIcon(state, slots.check_x, rect, SWITCHER_CHECK_GLYPH, theme.COLOR_GREEN, row_clip);
             if (hint.len > 0) queueSwitcherHint(state, slots, text_y, line_h, hint, row_clip);
         },
         .workspace => |pi| {
@@ -2618,10 +2622,26 @@ fn renderSwitcherRow(state: *runtime.AppState, row_index: usize, rect: palette.R
             const project = &state.project_controller.projects.items[pi];
             sidebar.queueWorkspaceChip(state, chip_rect, project, false, row_clip);
             const gear = gear_rects[row_index] orelse rect;
-            const current = !state.sidebar_all_workspaces and pi == state.project_controller.selected_index;
+            const active_ctx = state.contextWorkspaceIndex();
+            const current = if (state.isSidebarHidden())
+                (active_ctx != null and active_ctx.? == pi)
+            else
+                (!state.sidebar_all_workspaces and pi == state.project_controller.selected_index);
             var hint_buf_local: [32]u8 = undefined;
             const hint = workspaceSelectHintFor(state, &hint_buf_local, pi);
-            if (current) queueSwitcherIcon(state, slots.check_x, rect, SWITCHER_CHECK_GLYPH, theme.COLOR_GREEN, row_clip);
+            if (current) {
+                queueSwitcherIcon(state, slots.check_x, rect, SWITCHER_CHECK_GLYPH, theme.COLOR_GREEN, row_clip);
+            } else if (workspaceActivityDotColor(state, pi)) |dot_color| {
+                // Rex-inspired glanceable activity dot: shows running/waiting work in
+                // background workspaces right inside the filterable switcher.
+                const dot_sz = theme.scaledUi(7.0);
+                queueRoundedRect(state, .{
+                    .x = @round(slots.check_x + (theme.scaledUi(20.0) - dot_sz) * 0.5),
+                    .y = @round(rect.y + (rect.h - dot_sz) * 0.5),
+                    .w = dot_sz,
+                    .h = dot_sz,
+                }, paletteColor(dot_color), dot_sz * 0.5);
+            }
             if (hint.len > 0) queueSwitcherHint(state, slots, text_y, line_h, hint, row_clip);
             queueText(state, .{ .x = label_x, .y = text_y, .w = slots.hint_x - label_x - theme.scaledUi(4.0), .h = line_h }, project.label, text_color, font_size, row_clip);
             const gear_hovered = hovered_gear != null and hovered_gear.? == row_index;
@@ -2684,6 +2704,27 @@ fn queueSwitcherIcon(state: *runtime.AppState, x: f32, row: palette.Rect, glyph:
     ) catch |err| {
         log.warn("failed to queue switcher icon: {s}", .{@errorName(err)});
     };
+}
+
+fn workspaceActivityDotColor(state: *const runtime.AppState, project_index: usize) ?[4]f32 {
+    if (project_index >= state.project_controller.projects.items.len) return null;
+    const project = &state.project_controller.projects.items[project_index];
+    var saw_working = false;
+    for (project.threads.items) |*thread| {
+        if (thread.isSubagentView() or thread.archived) continue;
+        const activity = thread.activityStatusForUi();
+        if (activity == .waiting) return theme.warning();
+        if (activity == .working or activity == .background) saw_working = true;
+    }
+    for (project.terminal_docks.items) |*entry| {
+        const surface = state.projectTerminalSurface(project_index, entry.id) orelse continue;
+        switch (state.terminalSurfaceDisplayStatus(surface)) {
+            .waiting => return theme.warning(),
+            .working => saw_working = true,
+            else => {},
+        }
+    }
+    return if (saw_working) theme.statusRunning() else null;
 }
 
 fn switcherShowAllHint(state: *runtime.AppState) []const u8 {
