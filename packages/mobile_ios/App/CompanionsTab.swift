@@ -495,7 +495,7 @@ struct CompanionMainScreen: View {
             }
         }
         .task(id: companionID) {
-            async let activate: Void = { if model.active?.id != companionID { await model.select(companionID) } }()
+            async let activate: Void = model.select(companionID)
             async let crew: Void = model.loadCrewIndex()
             async let panels: Void = model.loadPanels(companionID)
             _ = await (activate, crew, panels)
