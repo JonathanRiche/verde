@@ -334,7 +334,12 @@ final class CoreCompanionRPC: CompanionRPC {
                 operation = data.flatMap { try? JSONDecoder().decode(OperationsQuery.self, from: $0) }?
                     .data?.items.first { $0.intent_id == intent }
             }
-            let view = storeComp ?? decodeCompanionView(try? await host.query("companion"))
+            let view: CompanionViewState?
+            if let storeComp {
+                view = storeComp
+            } else {
+                view = decodeCompanionView(try? await host.query("companion"))
+            }
             // A brain switch answers as soon as the view shows it under way (the brief can take a while).
             if method == .brainSwitch, let state = view?.brain_switch, state.intent_id == intent, state.status != "pending" {
                 return try companionReply(method, operation: operation ?? CoreOperation(intent_id: intent, state: "succeeded", error: nil),
